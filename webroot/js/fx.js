@@ -1,21 +1,74 @@
-/* HNC WebUI · fx.js —— 动效与物理引擎: 四大视觉模式(Liquid / Frosted / Default / Cyber)专属 120fps 曲线与弹簧矩阵、低端机自动降级(PERF)、可打断弹簧(Spring)、动画开关(FX)、主题应用(applyTheme)、液态玻璃(Hyalite)挂载、大标题滚动 */
+/* Motion preferences, route transitions, shared spring dynamics and appearance. */
 'use strict';
 
-/* ═════════════════════ 弹簧曲线与四大视觉模式物理矩阵 ═════════════════════ */
-function springCurve(zeta, omega, ms) {
-  var wd = omega * Math.sqrt(1 - zeta * zeta), pts = [], n = 48;
-  for (var i = 0; i <= n; i++) {
-    var t = i / n * ms / 1000;
-    pts.push(+(1 - Math.exp(-zeta * omega * t) * (Math.cos(wd * t) + zeta * omega / wd * Math.sin(wd * t))).toFixed(4));
-  }
-  pts[n] = 1;
-  return 'linear(' + pts.join(',') + ')';
+var motionParams = { speed: 1, stiffness: 1, damping: 1, stretch: 1, zoom: 1.08 };
+var liveEffects = new Set();
+var cssPlayback = typeof document.getAnimations === 'function' &&
+  typeof CSSAnimation !== 'undefined' && typeof CSSTransition !== 'undefined';
+
+function syncPlaybackRate(effect) {
+  if (effect.updatePlaybackRate) effect.updatePlaybackRate(motionParams.speed);
+  else effect.playbackRate = motionParams.speed;
 }
+function syncCssRates(host) {
+  if (!cssPlayback || !host || !host.getAnimations) return;
+  host.getAnimations().forEach(function (effect) {
+    if (effect instanceof CSSAnimation || effect instanceof CSSTransition) syncPlaybackRate(effect);
+  });
+}
+function onCssStart(event) {
+  if (motionParams.speed !== 1) syncCssRates(event.target);
+}
+if (cssPlayback) {
+  document.addEventListener('animationstart', onCssStart, true);
+  document.addEventListener('transitionrun', onCssStart, true);
+}
+window.HNCMotion = (function () {
+  var limits = { speed: [.25, 2.5], stiffness: [.3, 2], damping: [.3, 2], stretch: [0, 2], zoom: [1, 1.25] };
+  var defaults = Object.assign({}, motionParams);
+  function get() { return Object.assign({}, motionParams); }
+  function set(values) {
+    var oldRate = motionParams.speed;
+    Object.keys(limits).forEach(function (key) {
+      var value = values && values[key], bounds = limits[key];
+      if (typeof value === 'number' && isFinite(value)) motionParams[key] = clamp(value, bounds[0], bounds[1]);
+    });
+    if (oldRate !== motionParams.speed) {
+      liveEffects.forEach(syncPlaybackRate);
+      syncCssRates(document);
+    }
+    applyMotion();
+    if (typeof paintLens === 'function' && typeof L !== 'undefined' && L) paintLens();
+    return get();
+  }
+  return { get: get, set: set, reset: function () { return set(defaults); } };
+})();
+
+/* Exact unit-mass spring solution, valid for all three damping regimes. A new
+   destination is just a change of origin. The current velocity is preserved.
+   All coordinates use CSS pixels (or a normalized fraction) and seconds. */
+function advanceSpring(x, v, to, k, c, dt) {
+  k *= motionParams.stiffness;
+  var half = c * motionParams.damping * .5;
+  var d = x - to, q = half * half - k, a, b;
+  var t = clamp(dt, 0, .25) * motionParams.speed;
+  if (q > 1e-6) {
+    var gap = Math.sqrt(q);
+    var slow = Math.exp((-half + gap) * t), fast = Math.exp((-half - gap) * t);
+    a = (slow + fast) * .5;
+    b = (slow - fast) / (2 * gap);
+  } else {
+    var decay = Math.exp(-half * t), w = Math.sqrt(Math.max(0, -q));
+    a = decay * Math.cos(w * t);
+    b = decay * (w < .001 ? t : Math.sin(w * t) / w);
+  }
+  return { x: to + d * a + (v + d * half) * b, v: v * a - (d * k + v * half) * b };
+}
+
 var _HAS_LINEAR = false;
 try { _HAS_LINEAR = !!(window.CSS && CSS.supports && CSS.supports('transition-timing-function', 'linear(0, 1)')); } catch (_) {}
-var _CY_EASE = _HAS_LINEAR ? 'linear(0, 0.78 38%, 0.96 72%, 1)' : 'cubic-bezier(.08,.94,.16,1)';
-
-var EASE = { q: 'cubic-bezier(.22,1.26,.36,1)', soft: 'cubic-bezier(.20,.96,.32,1)' };
+var _CY_EASE = _HAS_LINEAR ? 'linear(0, .17 12%, .78 47%, .86 65%, 1)' : 'cubic-bezier(.2,.8,.26,1)';
+var EASE = { q: 'ease-out', soft: 'ease-out' };
 
 function motionTheme() {
   var r = document.documentElement;
@@ -29,64 +82,47 @@ function motionTheme() {
 
 function themePhys(mode) {
   var m = mode || motionTheme(), bouncy = typeof FX !== 'undefined' && FX.spring === 'bouncy';
-  if (m === 'liquid') {
-    return {
-      mode: 'liquid',
-      q: bouncy ? 'cubic-bezier(.22,1.34,.36,1)' : 'cubic-bezier(.22,1.26,.36,1)',
-      soft: 'cubic-bezier(.20,.96,.32,1)',
-      lens: { k: bouncy ? 480 : 550, c: bouncy ? 34 : 39.5, dk: 960, dc: 60, sk: 520, sc: 32, tapV: 1.18, dragS: 1.042, maxSp: .068, dragSp: .084, sqRatio: .46, wallBounce: .52, rigid: false },
-      sheet: { k: bouncy ? 290 : 340, c: bouncy ? 27 : 32.5 },
-      foldMs: 320,
-      page: { dur: 250, step: 18, y: 9, scale: .992, op: .62, ease: 'cubic-bezier(.20,.96,.32,1)', scan: false },
-      stagger: { max: 10, delay: 24, dur: 350, y: 11, scale: .988, op: .26, ease: 'cubic-bezier(.20,.96,.32,1)' },
-      seg: { mode: 'liquid', dur: 320, ease: 'cubic-bezier(.22,1,.36,1)' },
-      numDur: 380,
-      numSteps: 0
-    };
-  }
-  if (m === 'frosted') {
-    return {
-      mode: 'frosted',
-      q: bouncy ? 'cubic-bezier(.24,1.06,.36,1)' : 'cubic-bezier(.25,1,.38,1)',
-      soft: 'cubic-bezier(.25,.94,.35,1)',
-      lens: { k: 680, c: 50, dk: 980, dc: 62, sk: 680, sc: 50, tapV: .42, dragS: 1.02, maxSp: .020, dragSp: .028, sqRatio: .35, wallBounce: 0, rigid: false },
-      sheet: { k: 400, c: 39 },
-      foldMs: 270,
-      page: { dur: 215, step: 15, y: 6, scale: 1, op: .68, ease: 'cubic-bezier(.25,1,.38,1)', scan: false },
-      stagger: { max: 8, delay: 20, dur: 280, y: 8, scale: 1, op: .32, ease: 'cubic-bezier(.25,1,.38,1)' },
-      seg: { mode: 'frosted', dur: 250, ease: 'cubic-bezier(.25,1,.38,1)' },
-      numDur: 300,
-      numSteps: 0
-    };
-  }
-  if (m === 'cyber') {
-    return {
-      mode: 'cyber',
-      q: _CY_EASE,
-      soft: 'cubic-bezier(.10,.92,.18,1)',
-      lens: { k: 1480, c: 79, dk: 1680, dc: 84, sk: 1400, sc: 76, tapV: 0, dragS: 1, maxSp: 0, dragSp: 0, sqRatio: 0, wallBounce: 0, rigid: true },
-      sheet: { k: 1120, c: 68.5 },
-      foldMs: 135,
-      page: { dur: 130, step: 8, y: 3.5, scale: 1, op: .78, ease: 'cubic-bezier(.08,.94,.16,1)', scan: true },
-      stagger: { max: 12, delay: 12, dur: 130, y: 4, scale: 1, op: .45, ease: 'cubic-bezier(.08,.94,.16,1)' },
-      seg: { mode: 'cyber', dur: 125, ease: 'cubic-bezier(.08,.94,.16,1)' },
-      numDur: 135,
-      numSteps: 4
-    };
-  }
-  return {
-    mode: 'default',
-    q: 'cubic-bezier(.16,1,.3,1)',
-    soft: 'cubic-bezier(.16,1,.3,1)',
-    lens: { k: 960, c: 62, dk: 1160, dc: 68, sk: 980, sc: 63, tapV: -.38, dragS: .99, maxSp: 0, dragSp: 0, sqRatio: 0, wallBounce: 0, rigid: false },
-    sheet: { k: 660, c: 51.5 },
-    foldMs: 185,
-    page: { dur: 175, step: 10, y: 4.5, scale: 1, op: .74, ease: 'cubic-bezier(.16,1,.3,1)', scan: false },
-    stagger: { max: 10, delay: 15, dur: 180, y: 5, scale: 1, op: .38, ease: 'cubic-bezier(.16,1,.3,1)' },
-    seg: { mode: 'default', dur: 175, ease: 'cubic-bezier(.16,1,.3,1)' },
-    numDur: 180,
-    numSteps: 0
+  var profiles = {
+    liquid: {
+      q: bouncy ? 'cubic-bezier(.19,1.12,.36,1)' : 'cubic-bezier(.2,1.04,.33,1)',
+      soft: 'cubic-bezier(.2,.83,.27,1)',
+      lens: { k: bouncy ? 500 : 670, c: bouncy ? 34 : 43 },
+      sheet: { k: bouncy ? 350 : 425, c: bouncy ? 31 : 38 },
+      foldMs: 330, page: { dur: 310, step: 17, y: 12 },
+      stagger: { max: 9, delay: 21, dur: 340, y: 10 },
+      seg: { dur: 290 }, numDur: 375
+    },
+    frosted: {
+      q: 'cubic-bezier(.22,.95,.34,1)', soft: 'cubic-bezier(.28,.83,.25,1)',
+      lens: { k: 525, c: 46 }, sheet: { k: 355, c: 38.5 },
+      foldMs: 345, page: { dur: 295, step: 12, y: 7 },
+      stagger: { max: 8, delay: 18, dur: 290, y: 6 },
+      seg: { dur: 265 }, numDur: 300
+    },
+    cyber: {
+      q: _CY_EASE, soft: 'cubic-bezier(.12,.86,.17,1)',
+      lens: { k: 1740, c: 83.5 }, sheet: { k: 1260, c: 71 },
+      foldMs: 170, page: { dur: 156, step: 9, y: 4 },
+      stagger: { max: 12, delay: 14, dur: 145, y: 3 },
+      seg: { dur: 145 }, numDur: 155, numSteps: 5
+    },
+    default: {
+      q: 'cubic-bezier(.17,.85,.25,1)', soft: 'cubic-bezier(.16,.82,.3,1)',
+      lens: { k: 1280, c: 72 }, sheet: { k: 885, c: 59.5 },
+      foldMs: 180, page: { dur: 155, step: 0, y: 3 },
+      stagger: { max: 8, delay: 10, dur: 145, y: 3 },
+      seg: { dur: 140 }, numDur: 150
+    }
   };
+  var p = profiles[m] || profiles.default;
+  p.mode = m;
+  p.seg.ease = p.q;
+  if (m === 'liquid') {
+    var variant = document.documentElement.getAttribute('data-lg-variant');
+    if (variant === 'pure') { p.lens.k *= 1.18; p.lens.c *= 1.15; }
+    if (variant === 'dew') { p.lens.k *= .85; p.lens.c *= .86; }
+  }
+  return p;
 }
 
 // 实时响应系统级「减少动态效果」切换，无需刷新页面即刻降级/恢复
@@ -106,27 +142,55 @@ function motionOn() {
 function anim(el, frames, opt) {
   if (!el || !el.animate || !motionOn()) return null;
   var tp = themePhys();
-  try { return el.animate(frames, Object.assign({ duration: tp.page.dur, easing: tp.q }, opt)); } catch (_) { return null; }
+  try {
+    var a = el.animate(frames, Object.assign({ duration: tp.page.dur, easing: tp.q }, opt));
+    a.playbackRate = motionParams.speed;
+    liveEffects.add(a);
+    function clear() { liveEffects.delete(a); }
+    a.addEventListener('finish', clear, { once: true });
+    a.addEventListener('cancel', clear, { once: true });
+    return a;
+  } catch (_) { return null; }
 }
+
+/* Use individual translate to leave transform-based layout and optical layers
+   intact. Only opaque themes use a reveal mask on groups of controls. */
+function enterItem(el, p, i, tp) {
+  var active = el._entrance && el._entrance.playState === 'running';
+  var move = '0px ' + p.y + 'px', fade = tp.mode === 'frosted' ? .63 : .72, cut = 'inset(0 0 85% 0)';
+  if (active) {
+    var css = getComputedStyle(el);
+    move = css.translate || move;
+    fade = css.opacity;
+    cut = css.clipPath;
+    el._entrance.cancel();
+  }
+  var frames;
+  switch (tp.mode) {
+    case 'liquid':
+      frames = [{ translate: move }, { translate: '0px 0px' }];
+      break;
+    case 'cyber':
+      frames = [{ translate: move, clipPath: cut }, { translate: '0px 0px', clipPath: 'inset(0)' }];
+      break;
+    case 'frosted':
+      frames = [{ translate: move, opacity: fade }, { translate: '0px 0px', opacity: 1 }];
+      break;
+    default:
+      frames = [{ opacity: fade }, { opacity: 1 }];
+  }
+  el._entrance = anim(el, frames, {
+    duration: p.dur, delay: active ? 0 : i * (p.step || p.delay || 0), fill: 'backwards', easing: tp.q
+  });
+}
+
 function stagger(root, max) {
-  var kids = root ? root.children : [];
-  if (!motionOn() || (typeof fxOn === 'function' && !fxOn('list'))) return;
-  var tp = themePhys(), sp = tp.stagger;
-  var cap = document.documentElement.classList.contains('lowfx') ? 4 : Math.min(max || sp.max, sp.max);
-  var startTf = 'translate3d(0,' + sp.y + 'px,0)' + (sp.scale !== 1 ? ' scale(' + sp.scale + ')' : '');
-  for (var i = 0; i < kids.length && i < cap; i++) {
-    var el = kids[i];
-    if (el.hidden) continue;
-    if (el._stAnim) { try { el._stAnim.cancel(); } catch (_) {} }
-    el._stAnim = anim(el, [
-      { opacity: sp.op, transform: startTf },
-      { opacity: 1, transform: 'none' }
-    ], { delay: i * sp.delay, duration: sp.dur, easing: sp.ease, fill: 'backwards' });
-    if (tp.mode === 'cyber' && i < 4 && el.classList) {
-      el.classList.remove('cy-lock-in');
-      void el.offsetWidth;
-      el.classList.add('cy-lock-in');
-    }
+  if (!root || !fxOn('list') || lowFx()) return;
+  var tp = themePhys(), count = 0;
+  var cap = Math.min(max || tp.stagger.max, tp.stagger.max);
+  for (var i = 0; i < root.children.length && count < cap; i++) {
+    var child = root.children[i];
+    if (!child.hidden) enterItem(child, tp.stagger, count++, tp);
   }
 }
 var _scrollBusyUntil = 0;
@@ -144,7 +208,7 @@ function tween(el, to, dec) {
   var numOn = typeof fxOn !== 'function' || fxOn('num');
   var tp = themePhys();
   var from = parseFloat(el.textContent) || 0, t0 = performance.now();
-  var dur = motionOn() && numOn && !(typeof PERF !== 'undefined' && PERF.low) ? tp.numDur : 0;
+  var dur = motionOn() && numOn && !(typeof PERF !== 'undefined' && PERF.low) ? tp.numDur / (typeof motionParams === 'undefined' ? 1 : motionParams.speed) : 0;
   if (!dur || Math.abs(to - from) < Math.pow(10, -dec)) {
     el.textContent = Number(to).toFixed(dec);
     return;
@@ -212,7 +276,7 @@ function readTranslateX(el, fallback) {
 function placeSegs(root) {
   $$('.seg', root || document).forEach(function (s) {
     var on = $('button.on', s), th = $('.thumb', s);
-    if (!on || !on.offsetWidth) { if (th) th.style.width = '0px'; return; }
+    if (!th || !on || !on.offsetWidth) { if (th) th.style.width = '0px'; return; }
     var nx = on.offsetLeft, nw = on.offsetWidth, w = nw + 'px', tf = 'translate3d(' + nx + 'px,0,0)';
     var prevX = th._lx;
     var first = prevX == null || !th.style.transform || th.style.width === '0px';
@@ -267,37 +331,16 @@ function placeSegs(root) {
       ];
     }
     try {
-      var segAnim = th.animate(frames, { duration: tp.seg.dur, easing: tp.seg.ease });
+      var segAnim = anim(th, frames, { duration: tp.seg.dur, easing: tp.seg.ease });
       th._segAnim = segAnim;
       var clearSegAnim = function () { if (th._segAnim === segAnim) th._segAnim = null; };
       segAnim.onfinish = clearSegAnim;
       segAnim.oncancel = clearSegAnim;
     } catch (_) {}
   });
-  if (typeof lgOn !== 'undefined' && lgOn && typeof normLgVariant === 'function' && normLgVariant(S.lgVariant) === 'prism' && typeof rebindHyaliteTargets === 'function') {
+  if (typeof lgOn !== 'undefined' && lgOn && typeof rebindHyaliteTargets === 'function') {
     rebindHyaliteTargets(null, false);
   }
-}
-
-/* ── 无水平漂移、零 Backdrop-Root 破坏的四模式专属切页引擎 ── */
-var _cyScanEl = null, _cyScanAnim = null;
-function triggerCyberScan() {
-  if (!motionOn() || (typeof PERF !== 'undefined' && PERF.low)) return;
-  if (!_cyScanEl && document.body) {
-    _cyScanEl = document.createElement('div');
-    _cyScanEl.id = 'hnc-cy-scan';
-    _cyScanEl.setAttribute('aria-hidden', 'true');
-    document.body.appendChild(_cyScanEl);
-  }
-  if (!_cyScanEl || !_cyScanEl.animate) return;
-  if (_cyScanAnim) { try { _cyScanAnim.cancel(); } catch (_) {} }
-  try {
-    _cyScanAnim = _cyScanEl.animate([
-      { opacity: 0.92, transform: 'translate3d(0, 54px, 0) scaleY(1)' },
-      { opacity: 0.55, transform: 'translate3d(0, 52vh, 0) scaleY(1.2)', offset: 0.58 },
-      { opacity: 0, transform: 'translate3d(0, 92vh, 0) scaleY(0.6)' }
-    ], { duration: 145, easing: 'cubic-bezier(.08,.88,.18,1)' });
-  } catch (_) {}
 }
 
 function pageEnterTargets(pg) {
@@ -317,89 +360,66 @@ function pageEnterTargets(pg) {
 }
 
 function runPageEnterFx(to) {
-  if (typeof lgOn !== 'undefined' && lgOn && typeof normLgVariant === 'function' && normLgVariant(S.lgVariant) === 'prism' && typeof rebindHyaliteTargets === 'function') {
-    rebindHyaliteTargets(null, false);
-  }
-  if (!to || !motionOn() || (typeof fxOn === 'function' && !fxOn('page')) || (typeof PERF !== 'undefined' && PERF.low)) return;
-  // 严禁对 .page 施加 transform / filter / opacity<1，彻底守护子层 .glass 的 backdrop-filter 采样根与零水平溢出
-  to.style.transform = '';
-  to.style.opacity = '';
-  var tp = themePhys(), p = tp.page;
-  if (p.scan) triggerCyberScan();
-  var items = pageEnterTargets(to);
-  var startTf = 'translate3d(0,' + p.y + 'px,0)' + (p.scale !== 1 ? ' scale(' + p.scale + ')' : '');
-  for (var i = 0; i < items.length; i++) {
-    var el = items[i];
-    if (el._pgAnim) { try { el._pgAnim.cancel(); } catch (_) {} el._pgAnim = null; }
-    try {
-      el._pgAnim = el.animate([
-        { opacity: p.op, transform: startTf },
-        { opacity: 1, transform: 'none' }
-      ], { duration: p.dur, delay: i * p.step, easing: p.ease, fill: 'backwards' });
-    } catch (_) {}
-  }
+  if (!to || !fxOn('page') || lowFx()) return;
+  var tp = themePhys();
+  pageEnterTargets(to).forEach(function (el, i) { enterItem(el, tp.page, i, tp); });
 }
 
-/* ═════════════════════ 低端机自动降级 ═════════════════════
-   启动时测 40 帧; 运行中每段弹簧动画统计掉帧(>45ms 的帧占比 >55%), 连续三段且在低核小内存设备上才简化:
-   关掉毛玻璃、共享元素展开, 列表浮现只做前 4 行。可在 设置 → 外观 里恢复。 */
-// v5.35.0: 自动清理旧版冷启动探针静默误写的 hnc6.lowfx='1'（仅保留用户主动点击「手动简化」设置的 hnc6.lowfx_manual='1'）
-if (LS.get('hnc6.lowfx', '') === '1' && LS.get('hnc6.lowfx_manual', '') !== '1') LS.del('hnc6.lowfx');
-var PERF = { low: LS.get('hnc6.lowfx', '') === '1' && LS.get('hnc6.lowfx_manual', '') === '1', auto: LS.get('hnc6.lowfx_manual', '') !== '1' && LS.get('hnc6.lowfx', '') !== '0', frames: 0, slow: 0, strikes: 0, probe: '' };
+/* A slow launch or a backgrounded tab must never change the user's choice. */
+var PERF = { low: LS.get('hnc6.lowfx', '') === '1' && LS.get('hnc6.lowfx_manual', '') === '1' };
 function lowFx() { return PERF.low; }
-function perfFrame(dt) { PERF.frames++; if (dt > 45) PERF.slow++; }
-function perfEnd() {
-  if (PERF.frames >= 16) { if (PERF.slow / PERF.frames > .55) PERF.strikes++; else PERF.strikes = Math.max(0, PERF.strikes - 1); if (PERF.strikes >= 3 && !PERF.low && PERF.auto && (navigator.hardwareConcurrency || 8) <= 4 && (navigator.deviceMemory || 8) <= 2) setLowFx(true, true); }
-  PERF.frames = PERF.slow = 0;
-}
-function setLowFx(on, auto) {
+function setLowFx(on, temporary) {
   PERF.low = !!on;
-  if (!auto) { PERF.auto = false; LS.set('hnc6.lowfx_manual', on ? '1' : '0'); LS.set('hnc6.lowfx', on ? '1' : '0'); }
-  document.documentElement.classList.toggle('lowfx', !!on);
+  if (!temporary) {
+    LS.set('hnc6.lowfx_manual', on ? '1' : '0');
+    LS.set('hnc6.lowfx', on ? '1' : '0');
+  }
+  document.documentElement.classList.toggle('lowfx', PERF.low);
   if (typeof liquidGlass === 'function') liquidGlass();
-  if (typeof applyMotion === 'function') applyMotion();
-  if (auto && on) setTimeout(function () { toast('检测到低配设备持续掉帧，已临时简化动画（可在 设置 → 外观 恢复）', 'warn'); }, 50);
+  applyMotion();
 }
 document.documentElement.classList.toggle('lowfx', PERF.low);
-setTimeout(function probe() {
-  if (PERF.low || !PERF.auto || !window.requestAnimationFrame) return;
-  var n = 0, t0 = 0, slow = 0, last = 0;
-  requestAnimationFrame(function f(t) {
-    if (last) { if (t - last > 42) slow++; n++; } else t0 = t;
-    last = t;
-    if (n < 40) { requestAnimationFrame(f); return; }
-    var avg = (t - t0) / n, weak = (navigator.hardwareConcurrency || 8) <= 2 && (navigator.deviceMemory || 8) <= 2;
-    PERF.probe = Math.round(1000 / avg) + ' fps';
-    if (weak && avg > 40 && slow > 24) setLowFx(true, true);
-  });
-}, 1800);
 
-/* ═════════════════════ 可打断半隐式欧拉弹簧 + 四主题弹层物理引擎 ═════════════════════
-   Spring: 每帧 6 个辛欧拉子步(适配 60~120Hz 与高刚度 Cyber 弹簧 k=1480), go() 中途改目标保留速度 → 随时可打断。
-   弹层 #sheet: 保持背景 1:1 不缩放(守护 backdrop-filter 120fps), 弹层 y 与 #scrim 遮罩透明度跟手联动, 松手继承手指速度甩出或回弹。 */
-function Spring(p, onFrame, onRest) { this.k = p.k; this.c = p.c; this.x = 0; this.v = 0; this.to = 0; this.raf = 0; this.last = 0; this.onFrame = onFrame; this.onRest = onRest; this.eps = .4; }
-Spring.prototype.set = function (x) { this.stop(); this.x = this.to = x; this.v = 0; this.onFrame(x); };
+function Spring(p, onFrame, onRest) {
+  this.k = p.k;
+  this.c = p.c;
+  this.x = this.v = this.to = this.raf = this.last = 0;
+  this.onFrame = onFrame;
+  this.onRest = onRest;
+  this.eps = .3;
+  this.tick = this.step.bind(this);
+}
+Spring.prototype.set = function (x) {
+  this.stop();
+  this.x = this.to = x;
+  this.v = 0;
+  this.onFrame(x);
+};
 Spring.prototype.stop = function () {
   if (this.raf) cancelAnimationFrame(this.raf);
-  this.raf = 0;
-  this.last = 0;
-  if (typeof PERF !== 'undefined' && PERF) { PERF.frames = 0; PERF.slow = 0; }
+  this.raf = this.last = 0;
 };
 Spring.prototype.go = function (to, v, p) {
-  this.to = to; if (v != null) this.v = v; if (p) { this.k = p.k; this.c = p.c; }
-  if (!motionOn()) { this.x = to; this.v = 0; this.onFrame(to); this.stop(); if (this.onRest) this.onRest(); return; }
-  if (!this.raf) { var me = this; this.raf = requestAnimationFrame(function f(t) { me.step(t); }); }
+  this.to = to;
+  if (v != null) this.v = v;
+  if (p) { this.k = p.k; this.c = p.c; }
+  if (!motionOn()) {
+    this.set(to);
+    if (this.onRest) this.onRest();
+  } else if (!this.raf) this.raf = requestAnimationFrame(this.tick);
 };
 Spring.prototype.step = function (t) {
-  var dt = this.last ? Math.min(.032, (t - this.last) / 1000) : 1 / 120, n = 6, h = dt / n, me = this;
-  if (this.last) perfFrame(t - this.last);
+  var next = advanceSpring(this.x, this.v, this.to, this.k, this.c, this.last ? (t - this.last) / 1000 : 1 / 120);
   this.last = t;
-  for (var i = 0; i < n; i++) { this.v += (-this.k * (this.x - this.to) - this.c * this.v) * h; this.x += this.v * h; }
-  if (Math.abs(this.x - this.to) < this.eps && Math.abs(this.v) < this.eps * 10) {
-    this.x = this.to; this.v = 0; this.onFrame(this.x); this.raf = 0; this.last = 0; perfEnd(); if (this.onRest) this.onRest(); return;
+  this.x = next.x;
+  this.v = next.v;
+  if (!motionOn() || (Math.abs(this.x - this.to) < this.eps && Math.abs(this.v) < this.eps * 10)) {
+    this.set(this.to);
+    if (this.onRest) this.onRest();
+  } else {
+    this.raf = requestAnimationFrame(this.tick);
+    this.onFrame(this.x);
   }
-  this.onFrame(this.x);
-  this.raf = requestAnimationFrame(function f(t2) { me.step(t2); });
 };
 function springP() { return themePhys().sheet; }
 function appleSheet() { return motionOn() && !lowFx(); }
@@ -407,6 +427,7 @@ var SM = { open: false, closing: false, h: 520 };
 var shSpring = new Spring({ k: 340, c: 32.5 }, function (y) {
   var sh = $('#sheet');
   if (!sh) return;
+  y = Math.max(-20, y);
   sh.style.transform = 'translate3d(-50%,' + y.toFixed(2) + 'px,0)';
   if (SM.open && !SM.closing) {
     var sc = $('#scrim');
@@ -430,7 +451,7 @@ var shSpring = new Spring({ k: 340, c: 32.5 }, function (y) {
    title/haptic 不算"动画"(滚动驱动 / 震动), 不受「界面动画」总开关和系统「减少动态效果」影响;
    其余效果在总开关关闭或系统要求减少动态效果时一律停用。 */
 var FX_LIST = [
-  ['title', '大标题收起', '滚动时大标题收成顶栏居中小标题（液态玻璃 / 毛玻璃）'],
+  ['title', '大标题收起', '滚动时将页面标题收进顶栏（液态玻璃 / 毛玻璃）'],
   ['page', '页面切换', '切换标签时按当前主题动效语言原地浮现'],
   ['sheet', '弹层跟手物理', '弹层支持跟手下拉阻尼与速度继承丝滑收起'],
   ['morph', '共享元素展开', '弹层从点击位置平滑展开'],
@@ -440,7 +461,7 @@ var FX_LIST = [
   ['haptic', '触感反馈', '开关、长按、确认时轻震一下']
 ];
 var FX_PRESETS = {
-  calm: { title: true, page: true, sheet: true, morph: false, press: true, list: false, num: true, haptic: true, spring: 'light' },
+  calm: { title: true, page: false, sheet: true, morph: false, press: false, list: false, num: false, haptic: true, spring: 'light' },
   std: { title: true, page: true, sheet: true, morph: false, press: true, list: false, num: true, haptic: true, spring: 'light' },
   lively: { title: true, page: true, sheet: true, morph: true, press: true, list: true, num: true, haptic: true, spring: 'bouncy' }
 };
@@ -460,24 +481,24 @@ function fxPreset() {
 }
 function canVib() { return !!(navigator.vibrate && (!navigator.userActivation || navigator.userActivation.hasBeenActive)); }
 function haptic(ms) { if (fxOn('haptic') && canVib()) try { navigator.vibrate(ms || 10); } catch (_) {} }
-/* 弹簧参数 → CSS linear() 曲线。轻: stiffness 300 / damping 30; 弹: 200 / 20(质量 1) */
-var SPRING = { light: { k: 300, c: 30 }, bouncy: { k: 200, c: 20 } };
-function springKC(p) {
-  var w = Math.sqrt(p.k), z = p.c / (2 * w), ms = clamp(Math.log(1000) / (z * w) * 1000, 300, 1200);
-  return { curve: springCurve(z, w, ms), ms: Math.round(ms) };
-}
-var EASE0 = { q: EASE.q, soft: EASE.soft };
 function applyMotion() {
   var r = document.documentElement, tp = themePhys();
   EASE.q = tp.q; EASE.soft = tp.soft;
   r.style.setProperty('--q', tp.q);
   r.style.setProperty('--q-soft', tp.soft);
+  // Engines without CSSAnimation fall back to scaling durations in CSS.
+  var cssTime = cssPlayback ? 1 : 1 / motionParams.speed;
+  r.style.setProperty('--motion-time', cssTime.toFixed(4));
+  r.style.setProperty('--fold-ms', (motionOn() && !lowFx() ? Math.round(tp.foldMs * cssTime) : 0) + 'ms');
+  r.style.setProperty('--fold-ease', tp.soft);
+  r.style.setProperty('--fold-lift', tp.mode === 'liquid' ? '-7px' : '-3px');
   r.classList.toggle('fx-nopress', !fxOn('press'));
+  r.classList.toggle('fx-nopage', !fxOn('page'));
+  r.classList.toggle('fx-nofold', !motionOn() || lowFx());
   if (!motionOn()) {
     if (typeof resetScrollVel === 'function') resetScrollVel();
-    if (typeof clearTabbarNavPop === 'function' && typeof document.getElementById === 'function') {
-      clearTabbarNavPop(document.getElementById('tabbar'));
-    }
+    liveEffects.forEach(function (a) { a.cancel(); });
+    if (typeof L !== 'undefined' && L && typeof finishLens === 'function') finishLens();
   }
   // 弹层打开或收起途中若关闭动画 / 开启低配简化: 立即清理弹簧与内联属性，交回静态 CSS
   if ((SM.open || SM.closing) && !appleSheet()) {
@@ -501,9 +522,9 @@ function resolveEffectiveTheme(mode) {
   return sysDark ? 'dark' : 'light';
 }
 var LG_VARIANTS = [
-  { id: 'pure',  name: '纯透无框', desc: '还原旧版无白框空气感，86% 纯透融景与极轻呼吸顶光' },
-  { id: 'prism', name: '棱镜色散', desc: '主卡与底栏启用真实三通道 RGB 折射，边缘高光随树叶与天空实景动态色散' },
-  { id: 'dew',   name: '凝脂水滴', desc: '水珠表面张力弯月面柔光与微凹水窝子格，温润饱满无硬线' }
+  { id: 'pure',  name: '纯透无框', desc: '轻微柔化背景，边缘较薄，透镜快速归位' },
+  { id: 'prism', name: '棱镜色散', desc: '在支持的浏览器上分别折射红、绿、蓝通道，高对比边缘更明显' },
+  { id: 'dew',   name: '凝脂水滴', desc: '较宽的圆弧边缘，柔和散焦与略慢的回弹' }
 ];
 function lgVariantLabel(v) {
   var id = typeof normLgVariant === 'function' ? normLgVariant(v) : ((v === 'prism' || v === 'dew' || v === 'pure') ? v : 'pure');
@@ -561,6 +582,15 @@ function applyTheme() {
   if (typeof liquidGlass === 'function') liquidGlass();
   r.classList.toggle('calm', !S.motion);
   applyMotion();
+  if (typeof drawSpark === 'function') {
+    requestAnimationFrame(function () {
+      drawSpark();
+      if (typeof layoutLens === 'function') layoutLens();
+      if (S.page) placeSegs(document.getElementById('p-' + S.page));
+      var sheetEl = document.querySelector('#sheet.show');
+      if (sheetEl) placeSegs(sheetEl);
+    });
+  }
 }
 function setGlassMode(mode) {
   S.glassMode = mode === 'frosted' ? 'frosted' : 'liquid';
@@ -582,202 +612,11 @@ var GX_T = [[10, '清透'], [40, '偏清透'], [60, '标准'], [90, '偏着色']
 function glassTintLabel(v) { for (var i = 0; i < GX_T.length; i++) if (v < GX_T[i][0]) return GX_T[i][1]; return '着色'; }
 function apple() { return S.style === 'liquid'; }
 
-/* 解决 Android content:// WebView（MT 管理器等非安全上下文）下 navigator.userAgentData 缺失导致 Hyalite.supported() 误判问题 */
-function ensureHyaliteBlinkSupport() {
-  if (typeof window === 'undefined' || !window.Hyalite || typeof Hyalite.force !== 'function') return false;
-  try {
-    if (typeof Hyalite.supported === 'function' && Hyalite.supported()) return true;
-    var cssOk = typeof CSS !== 'undefined' && !!CSS.supports &&
-      (CSS.supports('backdrop-filter', 'url(#hnc-p)') || CSS.supports('-webkit-backdrop-filter', 'url(#hnc-p)'));
-    var ua = (typeof navigator !== 'undefined' && navigator && navigator.userAgent) || '';
-    var blinkOk = (typeof window.chrome !== 'undefined' || /Chrome\/|Chromium\/|CriOS\/|EdgA\/|Edg\/|\bwv\b/.test(ua)) &&
-      !/Firefox\/|FxiOS\//.test(ua);
-    if (cssOk && blinkOk) {
-      Hyalite.force(true);
-      return true;
-    }
-  } catch (_) {}
-  return typeof Hyalite.supported === 'function' ? !!Hyalite.supported() : false;
-}
-
-var LG_OPTS = {
-  tabbar: { shape: 'squircle', bevel: 18, slope: 1.08, thickness: 28, blur: 4, sat: 1, rim: .42, edge: 0, dispersion: 0, settle: 160 }
-};
-var lgOn = false;
-var _lgHandles = [];
-var _lgTabHandle = null;
-
 function hasWpActive() {
   if (typeof S !== 'undefined' && S && S.wpId && S.wpId !== 'none') return true;
   var r = typeof document !== 'undefined' ? document.documentElement : null;
   if (!r || !r.getAttribute) return false;
   return r.getAttribute('data-has-wp') === '1' || r.getAttribute('data-has-wallpaper') === '1' || !!(r.classList && r.classList.contains('has-wallpaper'));
-}
-
-function isHyaliteNodeDisconnected(el) {
-  if (!el) return true;
-  if ('isConnected' in el) return !el.isConnected;
-  if (typeof document !== 'undefined' && document.body && typeof document.body.contains === 'function') {
-    return !document.body.contains(el);
-  }
-  return false;
-}
-
-function _detachHyaliteItem(item) {
-  if (!item) return;
-  var el = item.el, handle = item.handle;
-  if (handle && typeof handle.detach === 'function') {
-    try { handle.detach(); } catch (_) {}
-  }
-  if (el && typeof window !== 'undefined' && window.Hyalite && typeof Hyalite.detach === 'function') {
-    try { Hyalite.detach(el); } catch (_) {}
-  }
-  if (el) {
-    el.__lgSig = '';
-    if (el.style && typeof el.style.removeProperty === 'function') {
-      el.style.removeProperty('--hyalite');
-      el.style.removeProperty('--hyalite-edge');
-    }
-  }
-}
-
-function pruneDisconnectedHyalite() {
-  if (!_lgHandles.length) return;
-  var alive = [];
-  for (var i = 0; i < _lgHandles.length; i++) {
-    var item = _lgHandles[i];
-    if (!item || isHyaliteNodeDisconnected(item.el)) {
-      _detachHyaliteItem(item);
-    } else {
-      alive.push(item);
-    }
-  }
-  _lgHandles = alive;
-}
-
-function detachAllHyaliteTargets() {
-  for (var i = 0; i < _lgHandles.length; i++) {
-    _detachHyaliteItem(_lgHandles[i]);
-  }
-  _lgHandles = [];
-  _lgTabHandle = null;
-  lgOn = false;
-  var ln = typeof $ === 'function' ? $('#lens') : (typeof document !== 'undefined' && document.querySelector ? document.querySelector('#lens') : null);
-  if (ln) {
-    if (typeof window !== 'undefined' && window.Hyalite && typeof Hyalite.detach === 'function') {
-      try { Hyalite.detach(ln); } catch (_) {}
-    }
-    if (ln.style && typeof ln.style.removeProperty === 'function') {
-      ln.style.removeProperty('--hyalite');
-      ln.style.removeProperty('--hyalite-edge');
-    }
-  }
-}
-
-function lgOptsFor(kind, g) {
-  var variant = typeof normLgVariant === 'function' ? normLgVariant(S.lgVariant) : 'pure';
-  var hasWp = hasWpActive();
-  var dk = false;
-  try { dk = document.documentElement.getAttribute('data-theme') === 'dark'; } catch (_) {}
-  var o;
-  if (kind === 'lens') {
-    o = {
-      shape: 'circle',
-      bevel: 16,
-      slope: 1.16,
-      thickness: 30,
-      blur: 0.8,
-      sat: 1,
-      rim: 0.34,
-      edge: 0,
-      dispersion: variant === 'prism' ? 2.3 : (variant === 'dew' ? 0.65 : 0.25),
-      settle: 120
-    };
-  } else if (variant === 'prism') {
-    if (kind === 'hero') {
-      o = { shape: 'squircle', bevel: 24, slope: 1.15, thickness: 40, blur: hasWp ? 4.8 : 4.2, edgeBlur: 1.2, sat: 1, rim: .48, edge: 0, dispersion: 2.35, settle: 120 };
-    } else if (kind === 'seg') {
-      o = { shape: 'squircle', bevel: 16, slope: 1.12, thickness: 28, blur: hasWp ? 4.8 : 4.2, edgeBlur: 1.2, sat: 1, rim: .42, edge: 0, dispersion: 1.75, settle: 120 };
-    } else {
-      o = { shape: 'squircle', bevel: 22, slope: 1.14, thickness: 36, blur: hasWp ? 4.8 : 4.2, edgeBlur: 1.2, sat: 1, rim: .46, edge: 0, dispersion: 2.15, settle: 120 };
-    }
-  } else if (variant === 'dew') {
-    o = { shape: 'lip', bevel: 24, slope: 1.06, thickness: 34, blur: hasWp ? 6.0 : 4.5, sat: 1, rim: .32, edge: 0, dispersion: .28, settle: 160 };
-  } else {
-    o = { shape: 'squircle', bevel: 18, slope: hasWp ? 1.0 : 1.08, thickness: 28, blur: hasWp ? 6.5 : 4, sat: 1, rim: hasWp ? .20 : .42, edge: 0, dispersion: 0, settle: 160 };
-  }
-  var gv = g || (typeof glassTintVars === 'function' ? glassTintVars(S.glassTint) : { up: 0, dn: 0 });
-  if (kind !== 'lens' && gv && gv.up > 0) {
-    o.blur = +(o.blur + gv.up * 3.0).toFixed(2);
-  }
-  if (dk) {
-    o.rim = +(o.rim * 0.55).toFixed(2);
-    o.edge = 0;
-    o.theme = 'dark';
-  } else {
-    o.theme = 'light';
-  }
-  return o;
-}
-
-function lgTargets() {
-  var variant = typeof normLgVariant === 'function' ? normLgVariant(S.lgVariant) : 'pure';
-  var out = [], seen = [];
-  function pushTarget(kind, el) {
-    if (!el || el.hidden || isHyaliteNodeDisconnected(el) || seen.indexOf(el) >= 0) return false;
-    seen.push(el);
-    out.push([kind, el]);
-    return true;
-  }
-  var tbBg = (typeof document !== 'undefined' && document.querySelector) ? document.querySelector('#tabbar > .tabbar-bg') : null;
-  var rawTb = (typeof $ === 'function') ? $('#tabbar') : (typeof document !== 'undefined' && document.querySelector ? document.querySelector('#tabbar') : null);
-  if (tbBg && rawTb && rawTb !== tbBg) {
-    if (typeof window !== 'undefined' && window.Hyalite && typeof Hyalite.detach === 'function') {
-      try { Hyalite.detach(rawTb); } catch (_) {}
-    }
-    if (rawTb.style && typeof rawTb.style.removeProperty === 'function') {
-      rawTb.style.removeProperty('--hyalite');
-      rawTb.style.removeProperty('--hyalite-edge');
-    }
-  }
-  pushTarget('tabbar', tbBg || rawTb);
-  var ln = (typeof document !== 'undefined' && document.querySelector) ? document.querySelector('#lens') : (typeof $ === 'function' ? $('#lens') : null);
-  pushTarget('lens', ln);
-  if (variant === 'prism' && typeof document !== 'undefined' && typeof document.querySelectorAll === 'function') {
-    try {
-      var heroes = document.querySelectorAll('.page.on .hero, .page.on .ahero, .page.on .pu, .page.on .dpihero');
-      var hCount = 0;
-      for (var i = 0; heroes && i < heroes.length && hCount < 2; i++) {
-        if (pushTarget('hero', heroes[i])) hCount++;
-      }
-    } catch (_) {}
-    try {
-      var segs = document.querySelectorAll('.page.on > .wrap > .seg:not(.small)');
-      if (!segs || !segs.length) {
-        segs = document.querySelectorAll('.page.on > .dev-split > .wrap > .seg:not(.small)');
-      }
-      for (var j = 0; segs && j < segs.length; j++) {
-        if (pushTarget('seg', segs[j])) break;
-      }
-    } catch (_) {}
-  }
-  return out;
-}
-
-function wrapHyaliteHandle(el, rawHandle) {
-  if (rawHandle && typeof rawHandle.detach === 'function') return rawHandle;
-  return {
-    detach: function () {
-      if (typeof window !== 'undefined' && window.Hyalite && typeof Hyalite.detach === 'function') {
-        try { Hyalite.detach(el); } catch (_) {}
-      }
-    },
-    refresh: function () {
-      if (typeof window !== 'undefined' && window.Hyalite && typeof Hyalite.refresh === 'function') {
-        try { Hyalite.refresh(el); } catch (_) {}
-      }
-    }
-  };
 }
 
 // HTTP 索引才有占位符。重试保留内容版本，独立地址避免再次等同一条挂起的请求。
@@ -798,89 +637,8 @@ function loadOptionalAsset(stub, attempt, ready, done) {
   document.head.appendChild(el);
 }
 
-var hyaliteRequested = false, hyaliteAttempts = 0;
-function rebindHyaliteTargets(g, forceRefresh, retry) {
-  pruneDisconnectedHyalite();
-  var isLow = !!(S.lowfx || (typeof PERF !== 'undefined' && PERF.low));
-  if (S.style !== 'liquid' || S.glassMode === 'frosted' || isLow) {
-    detachAllHyaliteTargets();
-    return;
-  }
-  if (!window.Hyalite) {
-    var placeholder = document.querySelector('script[data-hnc-src^="hyalite.js?"]');
-    // 首次失败后只在重新连接、切页或主动切换外观时重试，重绘和动画帧不触发下载。
-    if (placeholder && !hyaliteRequested && (!hyaliteAttempts || retry)) {
-      hyaliteRequested = true;
-      loadOptionalAsset(placeholder, hyaliteAttempts++, function () { return !!window.Hyalite; }, function (error) {
-        hyaliteRequested = false;
-        if (!error) rebindHyaliteTargets(null, false);
-      });
-    }
-    return;
-  }
-  var supported = ensureHyaliteBlinkSupport();
-  lgOn = true;
-  var targets = lgTargets();
-  var nextPlan = [];
-  for (var i = 0; i < targets.length; i++) {
-    var kind = targets[i][0], el = targets[i][1];
-    if (!el || isHyaliteNodeDisconnected(el)) continue;
-    var opts = lgOptsFor(kind, g);
-    nextPlan.push({ kind: kind, el: el, opts: opts, sig: kind + ':' + JSON.stringify(opts) });
-  }
-  var kept = [];
-  for (var j = 0; j < _lgHandles.length; j++) {
-    var prev = _lgHandles[j];
-    var keep = false;
-    if (prev && prev.el && !isHyaliteNodeDisconnected(prev.el)) {
-      for (var m = 0; m < nextPlan.length; m++) {
-        if (nextPlan[m].el === prev.el && nextPlan[m].sig === prev.sig) {
-          keep = true;
-          break;
-        }
-      }
-    }
-    if (keep) kept.push(prev);
-    else _detachHyaliteItem(prev);
-  }
-  var nextHandles = [];
-  var nextTabHandle = null;
-  for (var k = 0; k < nextPlan.length; k++) {
-    var plan = nextPlan[k], existing = null;
-    for (var n = 0; n < kept.length; n++) {
-      if (kept[n].el === plan.el) { existing = kept[n]; break; }
-    }
-    var lostFilter = !!(existing && supported && plan.el.offsetWidth >= 4 && plan.el.offsetHeight >= 4 &&
-      plan.el.style && typeof plan.el.style.getPropertyValue === 'function' && !plan.el.style.getPropertyValue('--hyalite'));
-    if (existing && !lostFilter) {
-      if (forceRefresh) {
-        try {
-          if (existing.handle && typeof existing.handle.refresh === 'function') existing.handle.refresh();
-          else if (typeof Hyalite.refresh === 'function') Hyalite.refresh(plan.el);
-        } catch (_) {}
-      }
-      nextHandles.push(existing);
-      if (plan.kind === 'tabbar') nextTabHandle = existing.handle || plan.el;
-    } else {
-      if (existing) _detachHyaliteItem(existing);
-      try {
-        var h = wrapHyaliteHandle(plan.el, Hyalite.attach(plan.el, plan.opts));
-        plan.el.__lgSig = plan.sig;
-        var entry = { kind: plan.kind, el: plan.el, handle: h, sig: plan.sig };
-        nextHandles.push(entry);
-        if (plan.kind === 'tabbar') nextTabHandle = h;
-      } catch (_) {}
-    }
-  }
-  _lgHandles = nextHandles;
-  _lgTabHandle = nextTabHandle;
-}
-function refreshHyaliteTargets() { rebindHyaliteTargets(null, true); }
-function syncHyaliteTint(g) { rebindHyaliteTargets(g, false); }
-function initLiquidGlass() { rebindHyaliteTargets(null, false); }
-function liquidGlass() { rebindHyaliteTargets(null, false, true); }
-
-/* 大标题滚动插值 —— --lt 大标题淡出缩小, --st 顶栏小标题浮现, --hp 顶栏毛玻璃出现 (严守 v530_frontend.js nav_solid 单测契约) */
+/* 标题直接跟随页面滚动位置。--lt 控制页面大标题，--st 控制顶栏小标题。
+   关闭动态效果时只切换两个端点。关掉标题收起时，顶栏保留品牌。 */
 var NAV_T = { devices: '设备', apps: '应用', vector: '智能护航', stats: '分析', settings: '设置' }, navRaf = 0;
 function navSync() {
   var hdr = document.querySelector('.header'), ht = document.getElementById('htitle'); if (!hdr || !ht) return;
@@ -888,10 +646,10 @@ function navSync() {
   if (ht.textContent !== curTitle) ht.textContent = curTitle;
   var pg = document.getElementById('p-' + S.page), y = pg ? pg.scrollTop : 0, isAp = apple(), tOn = fxOn('title'), on = isAp && tOn;
   document.documentElement.classList.toggle('fx-notitle', isAp && !tOn);
-  var travel = clamp(y / 72, 0, 1);
-  var smooth = on && (typeof motionOn !== 'function' || motionOn()) && !(typeof PERF !== 'undefined' && PERF.low);
-  var st = !on ? 1 : smooth ? travel * travel * (3 - 2 * travel) : (y >= 48 ? 1 : 0);
-  var lt = on ? clamp((y - 2) / 24, 0, 1) : 1, hp = on ? clamp((y - 4) / 26, 0, 1) : 1;
+  var travel = clamp(y / 56, 0, 1);
+  var smooth = on && (typeof motionOn !== 'function' || motionOn());
+  var st = !on ? 0 : smooth ? travel * travel * (3 - 2 * travel) : (y >= 42 ? 1 : 0);
+  var lt = smooth ? clamp((y - 3) / 21, 0, 1) : st, hp = on ? clamp((y - 4) / 26, 0, 1) : 1;
   var hs = clamp((y - (on ? 56 : 8)) / 20, 0, 1), sp = travel;
   var ltS = lt.toFixed(3), stS = st.toFixed(3), hpS = hp.toFixed(3), hsS = hs.toFixed(3), spS = sp.toFixed(3);
   var nk = (S.page || '') + '|' + (on ? 1 : 0) + '|' + ltS + '|' + stS + '|' + hpS + '|' + hsS + '|' + spS;
@@ -977,20 +735,6 @@ document.addEventListener('scroll', function (e) {
     if (apple() && !navRaf) navRaf = requestAnimationFrame(function () { navRaf = 0; navSync(); });
   }
 }, { capture: true, passive: true });
-
-/* ── 清理 #tabbar 入场 navPop 动画残留，避免 animation-fill-mode:both 维持多余合成层阻断 #lens 采样 ── */
-function clearTabbarNavPop(tb) {
-  if (!tb || tb._navPopCleaned) return;
-  tb._navPopCleaned = true;
-  if (tb.style) {
-    tb.style.animation = 'none';
-    tb.style.webkitAnimation = 'none';
-    if (typeof tb.style.removeProperty === 'function') {
-      tb.style.removeProperty('opacity');
-      tb.style.removeProperty('will-change');
-    }
-  }
-}
 
 /* WebView 可能缩放布局、只缩小可视区域，或让软键盘直接覆盖内容。
    编辑时保留底栏几何尺寸以免打断透镜定位，不改变输入法或窗口的工作模式。 */
@@ -1090,32 +834,7 @@ function clearTabbarNavPop(tb) {
   if (vk && vk.addEventListener) vk.addEventListener('geometrychange', schedule);
 })();
 
-(function initTabbarSettleAndLensSync() {
-  if (typeof document === 'undefined') return;
-  writeScrollVelVars(0, 0);
-  var onTabbarAnimEnd = function (e) {
-    var tgt = e && e.target;
-    if (tgt && tgt.id === 'tabbar' && (!e.animationName || e.animationName === 'navPop')) {
-      clearTabbarNavPop(tgt);
-      if (lgOn) rebindHyaliteTargets(null, true);
-    }
-  };
-  document.addEventListener('animationend', onTabbarAnimEnd, true);
-  document.addEventListener('webkitAnimationEnd', onTabbarAnimEnd, true);
-  var tbInit = document.getElementById ? document.getElementById('tabbar') : null;
-  if (tbInit && !motionOn()) clearTabbarNavPop(tbInit);
-  setTimeout(function () {
-    var tb = document.getElementById ? document.getElementById('tabbar') : null;
-    if (tb) clearTabbarNavPop(tb);
-    if (lgOn) rebindHyaliteTargets(null, false);
-  }, 1200);
-  if (typeof requestAnimationFrame === 'function') {
-    requestAnimationFrame(function () {
-      if (lgOn) rebindHyaliteTargets(null, false);
-    });
-  }
-})();
-
+writeScrollVelVars(0, 0);
 if (typeof window !== 'undefined' && window.__HNC_MOCK_META && !S.sel) S.sel = '1e:52:a8:0c:77:3d';
 
 applyTheme();

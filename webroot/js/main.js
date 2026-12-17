@@ -68,25 +68,25 @@ function onEnter(name) {
     statsEntryPending = document.hidden;
     if (statsEntryPending) return;
   }
-  var syncPrismPage = function () {
-    if (S.style === 'liquid' && S.lgVariant === 'prism' && typeof rebindHyaliteTargets === 'function') rebindHyaliteTargets();
+  var syncOpticsPage = function () {
+    if (S.style === 'liquid' && S.glassMode !== 'frosted' && typeof rebindHyaliteTargets === 'function') rebindHyaliteTargets();
     scheduleWpSceneSync();
   };
-  if (name === 'devices') { paintHero(true); loadOnlineHours(); loadUsage(); if (typeof v6RefreshSummarySilent === 'function') v6RefreshSummarySilent(); syncPrismPage(); }
-  if (name === 'apps') loadApps().then(function () { if (S.page === 'apps') { renderApps(false); syncPrismPage(); } });
+  if (name === 'devices') { paintHero(true); loadOnlineHours(); loadUsage(); if (typeof v6RefreshSummarySilent === 'function') v6RefreshSummarySilent(); syncOpticsPage(); }
+  if (name === 'apps') loadApps().then(function () { if (S.page === 'apps') { renderApps(false); syncOpticsPage(); } });
   if (name === 'vector') {
     if (!vectorReady) { ensureVectorScript(); return; }
     if (typeof onEnterVectorPage === 'function') onEnterVectorPage();
-    syncPrismPage();
+    syncOpticsPage();
   }
-  if (name === 'stats') { afterAseg(); syncPrismPage(); }
+  if (name === 'stats') { afterAseg(); syncOpticsPage(); }
   if (name === 'settings' && !window.HNCSettingsPanel) {
     if (!settingsPanelError) requestSettingsPanel();
     else renderSettings(false);
     schedulePoll(50);
     return;
   }
-  if (name === 'settings') loadSettingsData().then(function () { if (S.page === 'settings') { renderSettings(false); syncPrismPage(); } if (S.cfg.clsact_bpf_mode === 'on' && !S.clsact) clsactCheck(true); });
+  if (name === 'settings') loadSettingsData().then(function () { if (S.page === 'settings') { renderSettings(false); syncOpticsPage(); } if (S.cfg.clsact_bpf_mode === 'on' && !S.clsact) clsactCheck(true); });
   schedulePoll(50);
 }
 var enterT = 0, statsEntryPending = false;
@@ -133,7 +133,7 @@ function go(name) {
     placeSegs(to);
   }
   if (name === 'apps' && typeof paintAppsDot === 'function') paintAppsDot();
-  if (S.style === 'liquid' && S.lgVariant === 'prism' && typeof rebindHyaliteTargets === 'function') {
+  if (S.style === 'liquid' && S.glassMode !== 'frosted' && typeof rebindHyaliteTargets === 'function') {
     rebindHyaliteTargets(null, false, true);
   }
   scheduleWpSceneSync();
@@ -143,180 +143,266 @@ function go(name) {
   enterT = setTimeout(function () { enterT = 0; if (S.page === name) onEnter(name); }, 90);
 }
 
-/* ═════════════════════ 底栏: 微信 / iOS 26 液态玻璃滑动膨胀放大折射引擎 + 根治卡片展开乱滑 ═════════════════════ */
+/* Natural width comes from the tab track, independent of viewport or safe
+   area. The mirror is only used by themes that cut labels out of a solid bar. */
 var TABS = [['devices', '设备', 'dev'], ['apps', '应用', 'apps'], ['vector', '护航', 'vector'], ['stats', '分析', 'stats'], ['settings', '设置', 'gear']];
-try { document.documentElement.style.setProperty('--tab-n', String(TABS.length)); } catch (_) {}
+var bar = $('#tabbar'), lens = $('#lens'), lensIn = $('#lens-in'), tabsEl = $('#tabs');
+
 function buildTabItems(filled) {
   return TABS.map(function (t) {
-    var ic = typeof tabSvg === 'function' ? tabSvg(t[2], filled) : ico(t[2]);
-    var dotHtml = (t[0] === 'apps' ? '<span class="dot" hidden></span>' : (t[0] === 'vector' ? '<span class="dot v6-tab-dot" hidden></span>' : ''));
-    return '<div class="tab" role="' + (filled ? 'presentation' : 'tab') + '" tabindex="-1" data-tab="' + t[0] + '">' + ic + t[1] + dotHtml + '</div>';
+    var name = t[0], title = t[1];
+    var role = filled ? 'role="presentation"' :
+      'role="tab" id="tab-' + name + '" tabindex="-1" aria-label="' + NAV_T[name] + '" aria-controls="p-' + name + '"';
+    var dot = name === 'apps' ? '<span class="dot" hidden></span>' :
+      name === 'vector' ? '<span class="dot v6-tab-dot" hidden></span>' : '';
+    return '<div class="tab" ' + role + ' data-tab="' + name + '">' +
+      tabSvg(t[2], filled) + title + dot + '</div>';
   }).join('');
 }
-$('#tabs').innerHTML = buildTabItems(false);
-$('#lens-in').innerHTML = buildTabItems(true);
-var bar = $('#tabbar'), lens = $('#lens'), lensIn = $('#lens-in'), tabsEl = $('#tabs');
-var L = { x: 6, v: 0, tx: 6, s: 1, sv: 0, ts: 1, drag: false, down: false, hitIdx: 0, raf: 0, last: 0, gx: 0, moved: 0, fx0: 0, fx: 0, ft: 0, fv: 0, lockT: 0 };
-function lensPhys() {
-  return (typeof themePhys === 'function' ? themePhys() : { mode: 'default', lens: { k: 960, c: 62, dk: 1160, dc: 68, sk: 980, sc: 63, tapV: -.38, dragS: 1.08, maxSp: .12, dragSp: .16, sqRatio: .28, wallBounce: .18, rigid: false } }).lens;
-}
-function pulseCyberLens() {
-  if (!lens || !motionOn() || (typeof motionTheme === 'function' && motionTheme() !== 'cyber')) return;
-  lens.classList.remove('cy-lens-lock');
-  void lens.offsetWidth;
-  lens.classList.add('cy-lens-lock');
-  clearTimeout(L.lockT);
-  L.lockT = setTimeout(function () { lens.classList.remove('cy-lens-lock'); }, 150);
-}
-function tabGeom() {
-  /* 使用不受入场 navPop scale(.9) 缩放污染的布局盒尺寸，彻底根治第 5 个 Tab「设置」被透镜裁半边问题 */
-  var padL = tabsEl.offsetWidth > 0 ? Math.max(0, tabsEl.offsetLeft) : 5;
-  var totalW = tabsEl.offsetWidth > 0 ? tabsEl.offsetWidth : Math.max(160, bar.clientWidth - padL * 2);
-  var w = totalW / TABS.length;
-  var minX = padL, maxX = padL + (TABS.length - 1) * w;
-  return { padL: padL, w: w, totalW: totalW, minX: minX, maxX: maxX };
-}
-function hitTabIdx(clientX, g) {
-  g = g || tabGeom();
-  var tr = tabsEl.getBoundingClientRect();
-  var slotScreenW = tr.width > 0 ? (tr.width / TABS.length) : g.w;
-  return clamp(Math.floor((clientX - tr.left) / slotScreenW), 0, TABS.length - 1);
-}
-function slotW() { return tabGeom().w; }
-function layoutLens() {
-  var g = tabGeom();
-  lens.style.width = g.w.toFixed(2) + 'px';
-  if (lensIn) lensIn.style.width = g.totalW.toFixed(2) + 'px';
-  var curIdx = Math.max(0, ORDER.indexOf(S.page));
-  L.tx = g.padL + curIdx * g.w;
-  if (!L.drag && !L.raf) { L.x = L.tx; paintLens(); }
-}
-function paintLens() {
-  var g = tabGeom(), lp = lensPhys();
-  var dragOver = lp.rigid ? 0 : 6;
-  var px = L.drag ? clamp(L.x, g.minX - dragOver, g.maxX + dragOver) : clamp(L.x, g.minX, g.maxX);
-  var relX = px - g.padL;
-  // 动态挖空底层轮廓标签，让液态透镜内部的放大实心折射层独享视野，绝不重影
-  tabsEl.style.setProperty('--ml', Math.max(0, relX + 2).toFixed(1) + 'px');
-  tabsEl.style.setProperty('--mr', Math.min(g.totalW, relX + g.w - 2).toFixed(1) + 'px');
+bar.style.setProperty('--tab-n', String(TABS.length));
+tabsEl.setAttribute('role', 'tablist');
+tabsEl.innerHTML = buildTabItems(false);
+lensIn.innerHTML = buildTabItems(true);
+TABS.forEach(function (item) {
+  var pane = document.getElementById('p-' + item[0]);
+  pane.setAttribute('role', 'tabpanel');
+  pane.setAttribute('aria-labelledby', 'tab-' + item[0]);
+});
 
-  var sxs = 1, sys = 1;
-  if (!lp.rigid && motionOn() && !(typeof lowFx === 'function' && lowFx())) {
-    var capSp = L.drag ? Math.max(.14, lp.dragSp) : Math.max(.08, lp.maxSp);
-    var rawSp = capSp > 0 ? Math.min(Math.abs(L.v) / (L.drag ? 2400 : 2800), capSp) : 0;
-    var pressInflateX = L.drag ? 1.14 : L.down ? 1.08 : 1.0;
-    var pressInflateY = L.drag ? 1.26 : L.down ? 1.15 : 1.0;
-    sxs = L.s * pressInflateX * (1 + rawSp * .65);
-    sys = L.s * pressInflateY * (1 - rawSp * .22);
-    var tilt = clamp(L.v / 1700, -1, 1);
-    lens.style.setProperty('--lens-v', rawSp.toFixed(3));
-    lens.style.setProperty('--lens-tilt', tilt.toFixed(3));
-  } else {
-    lens.style.setProperty('--lens-v', '0');
-    lens.style.setProperty('--lens-tilt', '0');
-  }
-  lens.style.transform = 'translate3d(' + px.toFixed(2) + 'px,0,0) scale(' + sxs.toFixed(4) + ',' + sys.toFixed(4) + ')';
-  if (lensIn) {
-    // 反向平移以锁定世界坐标系下的 4 个标签位置，同时抵消外层椭圆非等比形变以保持字体不拉伸
-    var invX = 1 / Math.max(.7, sxs), invY = 1 / Math.max(.7, sys);
-    var mag = L.drag ? 1.13 : L.down ? 1.08 : 1.02;
-    lensIn.style.transformOrigin = (relX + g.w * .5).toFixed(1) + 'px 50%';
-    lensIn.style.transform = 'translate3d(' + (-relX).toFixed(2) + 'px,0,0) scale(' + (invX * mag).toFixed(4) + ',' + (invY * mag).toFixed(4) + ')';
-  }
+var L = {
+  x: 0, v: 0, tx: 0, contact: 0, contactV: 0, contactTo: 0,
+  down: false, drag: false, pointer: null, index: 0,
+  raf: 0, last: 0, layout: null, offset: 0, start: 0, lastX: 0, lastTime: 0, speed: 0
+};
+
+function tabGeom() {
+  var track = tabsEl.getBoundingClientRect(), box = bar.getBoundingClientRect();
+  var w = Math.max(1, track.width / TABS.length);
+  var left = track.left - box.left - bar.clientLeft;
+  return { w: w, totalW: track.width, padL: left, maxX: left + (TABS.length - 1) * w, screenLeft: track.left };
 }
-function stepLens(t) {
-  var dt = L.last ? Math.min(.030, (t - L.last) / 1000) : 1 / 120; L.last = t;
-  var lp = lensPhys(), k = L.drag ? lp.dk : lp.k, c = L.drag ? lp.dc : lp.c, n = 6, h = dt / n, g = tabGeom();
-  for (var i = 0; i < n; i++) {
-    L.v += (-k * (L.x - L.tx) - c * L.v) * h; L.x += L.v * h;
-    if (lp.rigid) { L.s = 1; L.sv = 0; }
-    else { L.sv += (-lp.sk * (L.s - L.ts) - lp.sc * L.sv) * h; L.s += L.sv * h; }
-  }
-  if (!L.drag) {
-    if (L.x < g.minX) {
-      if (lp.wallBounce && L.v < -45) L.sv -= Math.min(.45, Math.abs(L.v) / 1050) * lp.wallBounce;
-      L.x = g.minX; if (L.v < 0) L.v = 0;
-    } else if (L.x > g.maxX) {
-      if (lp.wallBounce && L.v > 45) L.sv -= Math.min(.45, Math.abs(L.v) / 1050) * lp.wallBounce;
-      L.x = g.maxX; if (L.v > 0) L.v = 0;
-    }
+
+function layoutLens() {
+  var g = tabGeom(), before = L.layout;
+  L.layout = g;
+  lens.style.width = g.w + 'px';
+  lensIn.style.width = g.totalW + 'px';
+  if (!before || (!L.down && !L.raf)) {
+    L.x = L.tx = g.padL + Math.max(0, ORDER.indexOf(S.page)) * g.w;
+  } else {
+    var ratio = g.w / before.w;
+    L.x = g.padL + (L.x - before.padL) * ratio;
+    L.tx = g.padL + (L.tx - before.padL) * ratio;
+    L.v *= ratio;
   }
   paintLens();
-  if (!L.down && !L.drag && Math.abs(L.x - L.tx) < .18 && Math.abs(L.v) < 2.2 && Math.abs(L.s - L.ts) < .0018 && Math.abs(L.sv) < .018) {
-    L.x = L.tx; L.v = 0; L.s = L.ts; L.sv = 0; paintLens(); L.raf = 0; L.last = 0; return;
+}
+
+function paintLens() {
+  var g = L.layout || tabGeom();
+  var liquid = motionTheme() === 'liquid';
+  var dynamic = liquid && fxOn('press') && !lowFx();
+  var press = dynamic ? clamp(L.contact, 0, 1) : 0;
+  var velocity = dynamic ? Math.tanh(L.v / (g.w * 16)) : 0;
+  var energy = Math.abs(velocity), stretch = motionParams.stretch;
+  var shape = S.lgVariant === 'dew' ? 1.18 : S.lgVariant === 'pure' ? .74 : 1;
+  var strain = energy * stretch * shape;
+  var sx = 1 + press * .052 * stretch + .116 * strain;
+  var sy = 1 + press * .076 * stretch - .055 * strain;
+  var travel = clamp(L.x, g.padL, g.maxX);
+  var rel = travel - g.padL;
+  var center = rel / g.w;
+  var pull = clamp(velocity * .028 * g.w * strain, -.06 * g.w, .06 * g.w);
+  var edge = Math.max(0, g.w * (sx - 1) / 2 - g.padL - 1);
+  var x = clamp(travel + pull, g.padL + edge, g.maxX - edge);
+
+  lens.style.transform = 'translate3d(' + x.toFixed(2) + 'px,0,0) scale(' + sx.toFixed(4) + ',' + sy.toFixed(4) + ')';
+  if (liquid) {
+    lens.style.setProperty('--contact', press.toFixed(3));
+    for (var i = 0; i < TABS.length; i++) {
+      var t = Math.max(0, 1 - Math.abs(i - center));
+      var cover = t * t * (3 - 2 * t);
+      var item = tabsEl.children[i];
+      item.style.setProperty('--cover', cover.toFixed(3));
+      item.style.setProperty('--tab-zoom', (1 + cover * press * (motionParams.zoom - 1)).toFixed(4));
+    }
+    if (window.HNCOptics) HNCOptics.lens(Math.min(1, energy * .87 + press * .24));
+  } else {
+    tabsEl.style.setProperty('--ml', rel.toFixed(2) + 'px');
+    tabsEl.style.setProperty('--mr', (rel + g.w).toFixed(2) + 'px');
+    lensIn.style.transform = 'translate3d(' + (-rel).toFixed(2) + 'px,0,0)';
   }
+}
+
+function finishLens() {
+  if (L.raf) cancelAnimationFrame(L.raf);
+  L.raf = L.last = L.v = L.contactV = 0;
+  L.x = L.tx;
+  L.contact = L.contactTo;
+  paintLens();
+  var locked = !L.down && motionTheme() === 'cyber' && !lowFx() && fxOn('press');
+  if (locked && lens.dataset.locked !== S.page) {
+    lens.dataset.locked = S.page;
+    lens.classList.add('cy-lens-lock');
+  }
+}
+lens.addEventListener('animationend', function (e) {
+  if (e.animationName === 'cy-latch') lens.classList.remove('cy-lens-lock');
+});
+
+function stepLens(time) {
+  L.raf = 0;
+  if (!motionOn() || lowFx()) return finishLens();
+  var dt = L.last ? (time - L.last) / 1000 : 1 / 120;
+  L.last = time;
+  // While dragging use a quicker tracking spring. On release its velocity
+  // carries into the slower, theme-specific detent, including interruptions.
+  var p = L.drag ? { k: 8100, c: 174 } : themePhys().lens;
+  var slide = advanceSpring(L.x, L.v, L.tx, p.k, p.c, dt);
+  var contact = advanceSpring(L.contact, L.contactV, L.contactTo, L.down ? 1250 : 700, L.down ? 64 : 40, dt);
+  L.x = slide.x;
+  L.v = slide.v;
+  L.contact = contact.x;
+  L.contactV = contact.v;
+  if (Math.abs(L.x - L.tx) < .08 && Math.abs(L.v) < 1.8 &&
+      Math.abs(L.contact - L.contactTo) < .001 && Math.abs(L.contactV) < .018) {
+    finishLens();
+    return;
+  }
+  paintLens();
   L.raf = requestAnimationFrame(stepLens);
 }
-function kick() { if (!motionOn()) { L.x = L.tx; L.s = L.ts; L.v = L.sv = 0; paintLens(); return; } if (!L.raf) { L.last = 0; L.raf = requestAnimationFrame(stepLens); } }
-function idxAtX(x, g) { g = g || tabGeom(); return clamp(Math.round((x - g.padL) / g.w), 0, TABS.length - 1); }
-function localLensX(e, g) { g = g || tabGeom(); var r = bar.getBoundingClientRect(); var sx = bar.offsetWidth > 0 ? (r.width / bar.offsetWidth) : 1; return (e.clientX - r.left) / (sx || 1) - (bar.clientLeft || 0) - g.w / 2; }
+
+function kick() {
+  if (!motionOn() || lowFx()) return finishLens();
+  if (!L.raf) {
+    L.last = 0;
+    L.raf = requestAnimationFrame(stepLens);
+  }
+}
+
+function previewTab(index) {
+  if (index === L.index) return;
+  L.index = index;
+  for (var i = 0; i < TABS.length; i++) {
+    tabsEl.children[i].classList.toggle('on', i === index);
+    lensIn.children[i].classList.toggle('on', i === index);
+  }
+  if (L.drag) haptic(6);
+}
+
+function nearestSlot(local, g) {
+  return clamp(Math.round(local / g.w), 0, TABS.length - 1);
+}
+function syncTab(name, instant) {
+  var g = L.layout || tabGeom();
+  L.index = Math.max(0, ORDER.indexOf(name));
+  markTabBtn(name);
+  L.tx = g.padL + L.index * g.w;
+  L.contactTo = 0;
+  if (instant) finishLens();
+  else kick();
+}
+
 bar.addEventListener('pointerdown', function (e) {
-  if (e.button != null && e.button !== 0) return;
+  if (L.down || e.isPrimary === false || e.button !== 0) return;
   e.preventDefault();
+  if (tabsEl.contains(document.activeElement)) document.activeElement.blur();
   try { bar.setPointerCapture(e.pointerId); } catch (_) {}
-  var g = tabGeom(), x = localLensX(e, g), hit = hitTabIdx(e.clientX, g);
-  L.down = true; L.drag = false; L.hitIdx = hit; L.moved = 0; L.fx0 = L.fx = x; L.ft = performance.now(); L.fv = 0;
-  L.gx = Math.abs(x - L.x) < g.w * .55 ? L.x - x : 0;
+  layoutLens();
+  var g = L.layout, finger = e.clientX - g.screenLeft - g.w / 2;
+  L.pointer = e.pointerId;
+  L.down = true;
+  L.drag = false;
+  L.start = L.lastX = e.clientX;
+  L.lastTime = performance.now();
+  L.speed = 0;
+  var anchor = L.x - g.padL - finger;
+  L.offset = Math.abs(anchor) <= g.w / 2 ? anchor : 0;
   bar.classList.add('pressing');
+  var hit = nearestSlot(finger, g);
+  previewTab(hit);
   L.tx = g.padL + hit * g.w;
-  markTabBtn(TABS[hit][0]);
-  var lp = lensPhys();
-  if (motionOn() && fxOn('press') && !(typeof lowFx === 'function' && lowFx())) {
-    if (lp.rigid) pulseCyberLens();
-    else { L.sv = 0.22; kick(); }
-  } else paintLens();
-});
-bar.addEventListener('pointermove', function (e) {
-  if (!L.down) return;
-  var g = tabGeom(), fx = localLensX(e, g), lp = lensPhys();
-  var now = performance.now(), dt = Math.max(1, now - L.ft);
-  L.fv = L.fv * .4 + (fx - L.fx) / dt * 1000 * .6; L.fx = fx; L.ft = now;
-  L.moved = Math.max(L.moved, Math.abs(fx - L.fx0));
-  if (!L.drag) {
-    if (L.moved < 6) return;
-    L.drag = true; L.ts = 1.03; bar.classList.add('drag');
-  }
-  var dragPad = lp.rigid ? 0 : 6;
-  var raw = clamp(fx + L.gx, g.minX - dragPad, g.maxX + dragPad);
-  var prev = idxAtX(L.tx, g), cur = idxAtX(raw, g); L.tx = raw;
-  if (cur !== prev) {
-    markTabBtn(TABS[cur][0]);
-    pulseCyberLens();
-    if (typeof haptic === 'function') haptic(6);
-  }
+  L.contactTo = fxOn('press') && motionTheme() === 'liquid' ? .68 : 0;
   kick();
 });
-function releaseLens(e) {
-  if (!L.down) return;
-  var wasDrag = L.drag;
-  L.down = false; L.drag = false; bar.classList.remove('drag', 'pressing');
-  var g = tabGeom(), i;
-  if (!wasDrag || L.moved < 6) {
-    i = e && e.clientX != null && e.type !== 'pointercancel'
-      ? hitTabIdx(e.clientX, g)
-      : L.hitIdx;
-  } else {
-    var fv = performance.now() - L.ft < 120 ? L.fv : 0, af = Math.abs(fv);
-    var fling = af > 700 ? (fv > 0 ? 1 : -1) * Math.min(g.w * .45, (af - 700) * .05) : 0;
-    i = idxAtX(L.tx + fling, g);
+
+function followLens(e) {
+  if (!L.down || e.pointerId !== L.pointer) return;
+  var dx = e.clientX - L.start;
+  if (!L.drag && Math.abs(dx) < 4) return;
+  var now = performance.now(), elapsed = Math.max(4, now - L.lastTime);
+  var sample = clamp((e.clientX - L.lastX) * 1000 / elapsed, -2800, 2800);
+  L.speed += (sample - L.speed) * (1 - Math.exp(-elapsed / 20));
+  L.lastX = e.clientX;
+  L.lastTime = now;
+  if (!L.drag) {
+    L.drag = true;
+    L.contactTo = fxOn('press') && motionTheme() === 'liquid' ? 1 : 0;
+    bar.classList.add('drag');
   }
-  var prevIdx = ORDER.indexOf(S.page);
-  L.tx = g.padL + i * g.w; L.ts = 1;
-  if (i !== prevIdx) pulseCyberLens();
-  markTabBtn(TABS[i][0]);
-  kick(); go(TABS[i][0]);
+  var g = L.layout;
+  var retained = L.offset * Math.exp(-Math.abs(dx) / g.w);
+  var local = e.clientX - g.screenLeft - g.w / 2 + retained;
+  L.tx = clamp(g.padL + local, g.padL, g.maxX);
+  previewTab(nearestSlot(local, g));
+  kick();
 }
-bar.addEventListener('pointerup', releaseLens);
-bar.addEventListener('pointercancel', releaseLens);
-function syncTab(name, instant) {
-  var g = tabGeom(), idx = Math.max(0, ORDER.indexOf(name));
-  markTabBtn(name); L.tx = g.padL + idx * g.w; L.ts = 1;
-  if (instant) { L.x = L.tx; L.v = 0; L.s = 1; L.sv = 0; paintLens(); } else kick();
+
+function releaseLens(e) {
+  if (!L.down || (e.pointerId != null && e.pointerId !== L.pointer)) return;
+  var cancelled = e.type !== 'pointerup';
+  if (!cancelled && e.clientX !== L.lastX) followLens(e);
+  var g = L.layout, index = L.index, dragged = L.drag;
+  if (dragged && !cancelled) {
+    var speed = L.speed * Math.exp(-(performance.now() - L.lastTime) / 52);
+    var lead = clamp(speed * .022, -.22 * g.w, .22 * g.w);
+    index = nearestSlot(L.tx - g.padL + lead, g);
+    L.v = clamp(L.v * .65 + speed * .35, -1500, 1500);
+  }
+  L.down = L.drag = false;
+  L.pointer = null;
+  bar.classList.remove('drag', 'pressing');
+  if (cancelled || (dragged && TABS[index][0] === S.page)) syncTab(S.page);
+  else go(TABS[index][0]);
 }
+
+window.addEventListener('pointermove', followLens, { passive: true });
+window.addEventListener('pointerup', releaseLens);
+window.addEventListener('pointercancel', releaseLens);
+window.addEventListener('blur', releaseLens);
+bar.addEventListener('lostpointercapture', releaseLens);
+document.addEventListener('visibilitychange', function (e) {
+  if (!document.hidden) return;
+  releaseLens(e);
+  finishLens();
+});
+
+tabsEl.addEventListener('keydown', function (e) {
+  var target = evEl(e).closest('[data-tab]');
+  if (!target) return;
+  var i = ORDER.indexOf(target.dataset.tab), n = ORDER.length;
+  if (e.key === 'ArrowRight') i = (i + 1) % n;
+  else if (e.key === 'ArrowLeft') i = (i + n - 1) % n;
+  else if (e.key === 'Home') i = 0;
+  else if (e.key === 'End') i = n - 1;
+  else if (e.key !== 'Enter' && e.key !== ' ') return;
+  e.preventDefault();
+  go(ORDER[i]);
+  tabsEl.children[i].focus();
+});
+tabsEl.addEventListener('click', function (e) {
+  // Assistive technology can dispatch a click without any pointer events.
+  if (e.detail !== 0) return;
+  var target = evEl(e).closest('[data-tab]');
+  if (target) go(target.dataset.tab);
+});
 if (typeof ResizeObserver === 'function') {
-  try { new ResizeObserver(function () { layoutLens(); if (typeof refreshHyaliteTargets === 'function') refreshHyaliteTargets(); }).observe(bar); } catch (_) {}
+  var tabObserver = new ResizeObserver(layoutLens);
+  tabObserver.observe(tabsEl);
+  tabObserver.observe(bar);
 }
-bar.addEventListener('animationend', function (e) { if (e.target === bar) { layoutLens(); if (typeof refreshHyaliteTargets === 'function') refreshHyaliteTargets(); } });
+
 /* v5.38.0 根治乱滑: 展开设备卡(.dev)绝不因卡片总高超出底栏而强制大幅滚走页面，仅当卡片标题头本身被底栏遮挡时微调 */
 function ensureAboveTabbar(el) {
   if (!el || !bar) return;
@@ -344,7 +430,7 @@ function ensureAboveTabbar(el) {
   }
   // 告警表单同步展开。避免聚焦输入框后再触发一次滚动。
   if (immediate) align();
-  else setTimeout(align, !motionOn() ? 30 : (typeof themePhys === 'function' ? themePhys().foldMs : 220));
+  else setTimeout(align, !motionOn() ? 30 : (typeof themePhys === 'function' ? themePhys().foldMs / motionParams.speed : 220));
 }
 
 /* ═══ 顶栏热点手机本机 5G-A / Wi-Fi 7 MLO 全频段实时胶囊与双轨样条波形·四维干扰诊断弹层 ═══ */
@@ -1121,7 +1207,6 @@ var _wpSceneGrid = null;
 var _wpRowLum = null;
 var _wpSceneCv = null;
 var _wpSceneRaf = 0;
-var _prismDirtyEls = [];
 
 var WP_SCENE_PRESET_STOPS = {
   aurora: [[[12, 38, 76], [14, 96, 150]], [[24, 142, 188], [45, 196, 178]], [[16, 84, 136], [76, 92, 196]]],
@@ -1273,22 +1358,6 @@ function sampleDrawableToWpScene(drawable) {
   }
 }
 
-function clearPrismInlineVars() {
-  for (var i = 0; i < _prismDirtyEls.length; i++) {
-    var el = _prismDirtyEls[i];
-    if (!el) continue;
-    el._prismKey = '';
-    el._prismTracked = false;
-    if (el.style) {
-      el.style.removeProperty('--prism-hi');
-      el.style.removeProperty('--prism-hi-side');
-      el.style.removeProperty('--prism-lo');
-      el.style.removeProperty('--prism-lo-side');
-    }
-  }
-  _prismDirtyEls.length = 0;
-}
-
 function clearBtZoneAttrs() {
   var zoned = document.querySelectorAll('[data-bt-zone]');
   for (var i = 0; i < zoned.length; i++) {
@@ -1301,13 +1370,9 @@ function clearWpSceneAll() {
   _wpSceneGrid = null;
   _wpRowLum = null;
   clearBtZoneAttrs();
-  clearPrismInlineVars();
 }
 
 var BT_ZONE_SEL = 'div.sec, #fresh, #apps-sub > .dsec, .set-top-meta, .foot.hnc-build-wm, #p-stats > .wrap > .note, #p-stats > .wrap > #aseg-body > .note';
-var PRISM_CARD_SEL = '.glass:not(#tabbar), .search, .qpill:not(.on), .toolbar > .chip:not(.on)';
-var _biSampleTL = { r: 0, g: 0, b: 0, lum: 0 };
-var _biSampleBR = { r: 0, g: 0, b: 0, lum: 0 };
 var _biSampleBT = { r: 0, g: 0, b: 0, lum: 0 };
 
 function _sampleWpBilinear(x, y, vw, vh, out) {
@@ -1335,7 +1400,6 @@ function _sampleWpBilinear(x, y, vw, vh, out) {
 function syncWpSceneZonesNow() {
   if (!_wpRowLum || !_wpSceneGrid || _wpSceneGrid.length !== 32) {
     clearBtZoneAttrs();
-    if (_prismDirtyEls.length) clearPrismInlineVars();
     return;
   }
   var activePage = document.querySelector('.page.on');
@@ -1368,84 +1432,6 @@ function syncWpSceneZonesNow() {
     }
   }
 
-  // 功能 B：版本 2（prism）2D 双线性连续光谱 + 滚速色偏增益 + 原地双指针零 GC 压缩
-  var prismActive = S.style === 'liquid' && S.glassMode !== 'frosted' && S.lgVariant === 'prism';
-  if (!prismActive) {
-    if (_prismDirtyEls.length) clearPrismInlineVars();
-    return;
-  }
-
-  if (_prismDirtyEls.length) {
-    var writeIdx = 0;
-    for (var k = 0; k < _prismDirtyEls.length; k++) {
-      var tracked = _prismDirtyEls[k];
-      if (!tracked || !tracked.isConnected) continue;
-      if ((tracked.classList.contains('qpill') || tracked.classList.contains('chip')) && tracked.classList.contains('on')) {
-        tracked._prismKey = '';
-        tracked._prismTracked = false;
-        tracked.style.removeProperty('--prism-hi');
-        tracked.style.removeProperty('--prism-hi-side');
-        tracked.style.removeProperty('--prism-lo');
-        tracked.style.removeProperty('--prism-lo-side');
-        continue;
-      }
-      _prismDirtyEls[writeIdx++] = tracked;
-    }
-    _prismDirtyEls.length = writeIdx;
-  }
-
-  var rootStyle = document.documentElement && document.documentElement.style;
-  var rawVyStr = (rootStyle && rootStyle.getPropertyValue('--scroll-vy-abs')) || (activePage.style && activePage.style.getPropertyValue('--scroll-vy-abs')) || '';
-  var rawVy = Math.abs(num(rawVyStr, 0));
-  var vyNorm = rawVy > 10 ? clamp(rawVy / 2200, 0, 1) : clamp(rawVy > 1 ? rawVy / 3 : rawVy, 0, 1);
-
-  var gNodes = activePage.querySelectorAll(PRISM_CARD_SEL);
-  var satBoost = 1.48 + vyNorm * 0.44;
-  var dispGain = 1 + vyNorm * 0.65;
-  var warmShiftR = 14 * dispGain, warmShiftG = 6, warmShiftB = -10 * dispGain;
-  var coolShiftR = -10 * dispGain, coolShiftG = 6 + 4 * vyNorm, coolShiftB = 18 * dispGain;
-
-  for (var j = 0; j < gNodes.length; j++) {
-    var card = gNodes[j];
-    if (card.offsetParent === null) continue;
-    var r = card.getBoundingClientRect();
-    if (r.width <= 0 || r.height <= 0 || r.bottom <= -40 || r.top >= vh + 40) continue;
-
-    var cTL = _sampleWpBilinear(r.left, r.top, vw, vh, _biSampleTL);
-    var cBR = _sampleWpBilinear(r.right, r.bottom, vw, vh, _biSampleBR);
-
-    var grayTL = 0.2126 * cTL.r + 0.7152 * cTL.g + 0.0722 * cTL.b;
-    var hiR = clamp(Math.round(grayTL + (cTL.r - grayTL) * satBoost + warmShiftR), 0, 255);
-    var hiG = clamp(Math.round(grayTL + (cTL.g - grayTL) * satBoost + warmShiftG), 0, 255);
-    var hiB = clamp(Math.round(grayTL + (cTL.b - grayTL) * satBoost + warmShiftB), 0, 255);
-
-    var grayBR = 0.2126 * cBR.r + 0.7152 * cBR.g + 0.0722 * cBR.b;
-    var loR = clamp(Math.round(grayBR + (cBR.r - grayBR) * satBoost + coolShiftR), 0, 255);
-    var loG = clamp(Math.round(grayBR + (cBR.g - grayBR) * satBoost + coolShiftG), 0, 255);
-    var loB = clamp(Math.round(grayBR + (cBR.b - grayBR) * satBoost + coolShiftB), 0, 255);
-
-    var qHiR = Math.min(255, (hiR + 4) & ~7), qHiG = Math.min(255, (hiG + 4) & ~7), qHiB = Math.min(255, (hiB + 4) & ~7);
-    var qLoR = Math.min(255, (loR + 4) & ~7), qLoG = Math.min(255, (loG + 4) & ~7), qLoB = Math.min(255, (loB + 4) & ~7);
-    var qLumTL = Math.round(cTL.lum * 25), qLumBR = Math.round(cBR.lum * 25);
-    var pKey = qHiR + ',' + qHiG + ',' + qHiB + ',' + qLumTL + '|' + qLoR + ',' + qLoG + ',' + qLoB + ',' + qLumBR;
-
-    if (card._prismKey !== pKey) {
-      if (!card._prismTracked) {
-        card._prismTracked = true;
-        _prismDirtyEls.push(card);
-      }
-      card._prismKey = pKey;
-      var lumBoost = 1 + vyNorm * 0.18;
-      var aHi = clamp((0.07 + 0.36 * cTL.lum) * lumBoost, 0.05, 0.56).toFixed(3);
-      var aHiSide = clamp((0.04 + 0.19 * cTL.lum) * lumBoost, 0.03, 0.32).toFixed(3);
-      var aLo = clamp((0.06 + 0.30 * cBR.lum) * lumBoost, 0.04, 0.48).toFixed(3);
-      var aLoSide = clamp((0.03 + 0.15 * cBR.lum) * lumBoost, 0.02, 0.28).toFixed(3);
-      card.style.setProperty('--prism-hi', 'rgba(' + qHiR + ',' + qHiG + ',' + qHiB + ',' + aHi + ')');
-      card.style.setProperty('--prism-hi-side', 'rgba(' + qHiR + ',' + qHiG + ',' + qHiB + ',' + aHiSide + ')');
-      card.style.setProperty('--prism-lo', 'rgba(' + qLoR + ',' + qLoG + ',' + qLoB + ',' + aLo + ')');
-      card.style.setProperty('--prism-lo-side', 'rgba(' + qLoR + ',' + qLoG + ',' + qLoB + ',' + aLoSide + ')');
-    }
-  }
 }
 
 function scheduleWpSceneSync() {
@@ -1474,7 +1460,6 @@ function setLgVariant(rawVal) {
   var vv = $('#lg-variant-v');
   if (vv) vv.textContent = varLbl;
   syncLookCardSub();
-  if (v !== 'prism' && _prismDirtyEls.length) clearPrismInlineVars();
   if (typeof rebindHyaliteTargets === 'function') rebindHyaliteTargets(null, false, true);
   scheduleWpSceneSync();
   if (typeof haptic === 'function') haptic(6);
@@ -1521,7 +1506,7 @@ function syncLookPicker() {
   var hex = $('#sheet #look-hex');
   if (!hex) return;
   hex.value = lookAccent.toUpperCase();
-  var fallback = { liquid:'#2157d4', frosted:'#5148c4', cyber:'#016492', 'default':'#2157d4' }[style];
+  var fallback = getComputedStyle(document.documentElement).getPropertyValue('--theme-accent').trim() || { liquid:'#2157d4', frosted:'#5148c4', cyber:'#016492', 'default':'#2157d4' }[style];
   hex.placeholder = fallback.toUpperCase();
   $('#look-picker-color').value = lookAccent || fallback;
   $$('#sheet [data-accent]').forEach(function (el) {
@@ -1530,6 +1515,10 @@ function syncLookPicker() {
   var custom = !!lookAccent && !$('#sheet [data-accent="' + lookAccent + '"]');
   $('#sheet .color-wheel').classList.toggle('picked', custom);
   $('#sheet .look-glass').hidden = S.style !== 'liquid';
+  $('#sheet .look-formula').hidden = style !== 'liquid';
+  $$('#sheet [data-lg-variant-pick]').forEach(function (b) {
+    b.setAttribute('aria-checked', String(b.dataset.lgVariantPick === S.lgVariant));
+  });
   $$('#sheet [data-look-tint]').forEach(function (el) {
     el.setAttribute('aria-pressed', String(glassTintLabel(+el.dataset.lookTint) === glassTintLabel(S.glassTint)));
   });
@@ -1549,12 +1538,15 @@ function setStyle(v, x, y) {
     S.style = v === 'cyber' ? 'cyber' : 'default';
   }
   LS.set('hnc6.style', S.style);
-  syncLookPicker();
   var activeKey = S.style === 'liquid' ? (S.glassMode === 'frosted' ? 'frosted' : 'liquid') : S.style;
-  revealApply(function () { applyTheme(); if (typeof navSync === 'function') navSync(); syncLookCardSub(); scheduleWpSceneSync(); }, x, y);
+  revealApply(function () {
+    applyTheme();
+    syncLookPicker();
+    syncLookCardSub();
+    scheduleWpSceneSync();
+  }, x, y);
   $$('[data-style-pick]').forEach(function (b) { b.classList.toggle('on', b.getAttribute('data-style-pick') === activeKey); });
   if (S.page === 'settings' && typeof renderSettings === 'function') setTimeout(function () { renderSettings(false); }, 70);
-  setTimeout(function () { placeSegs(); layoutLens(); syncTab(S.page, true); scheduleWpSceneSync(); }, 60);
 }
 function syncLookCardSub() {
   var subTxt = typeof appearanceSubLabel === 'function'
@@ -1570,9 +1562,9 @@ function syncLookCardSub() {
 }
 function setTheme(t, x, y) {
   S.theme = t; LS.set('hnc6.theme', t);
-  syncLookPicker();
   revealApply(function () {
     applyTheme();
+    syncLookPicker();
     syncLookCardSub();
     rebuildEffectiveWpScene();
     scheduleWpSceneSync();
@@ -1582,17 +1574,25 @@ function setTheme(t, x, y) {
   rebuildEffectiveWpScene();
   scheduleWpSceneSync();
 }
-// 圆形扩散切换(主题 / 界面风格共用; Cyber 采用极速战术快切)
+// Display-mode transitions use the destination theme's motion profile.
 function revealApply(fn, x, y) {
   if (document.startViewTransition && motionOn() && !(typeof lowFx === 'function' && lowFx()) && x != null) {
     var r = Math.hypot(Math.max(x, innerWidth - x), Math.max(y, innerHeight - y));
     var vt = document.startViewTransition(fn);
     var isCy = S.style === 'cyber';
     vt.ready.then(function () {
-      document.documentElement.animate({ clipPath: ['circle(0px at ' + x + 'px ' + y + 'px)', 'circle(' + r + 'px at ' + x + 'px ' + y + 'px)'] },
-        { duration: isCy ? 260 : 480, easing: isCy ? 'cubic-bezier(.08,.94,.16,1)' : 'cubic-bezier(.22,1,.36,1)', fill: 'forwards', pseudoElement: '::view-transition-new(root)' });
+      var tp = themePhys();
+      var effect = {
+        liquid: { clipPath: ['circle(0px at ' + x + 'px ' + y + 'px)', 'circle(' + r + 'px at ' + x + 'px ' + y + 'px)'] },
+        frosted: { opacity: [.12, 1] },
+        cyber: { clipPath: ['inset(0 0 100% 0)', 'inset(0 0 0% 0)'] },
+        default: { opacity: [0, 1] }
+      }[tp.mode];
+      var duration = { liquid: 420, frosted: 295, cyber: 210, default: 128 }[tp.mode];
+      anim(document.documentElement, effect, { duration: duration, easing: isCy ? tp.q : tp.soft,
+        pseudoElement: '::view-transition-new(root)' });
     }).catch(function () {});
-    setTimeout(function () { try { vt.skipTransition(); } catch (_) {} }, 1000);
+    setTimeout(function () { try { vt.skipTransition(); } catch (_) {} }, 1200 / motionParams.speed);
   } else fn();
 }
 function isDark() { var a = document.documentElement.getAttribute('data-theme'); return a === 'dark' || (a !== 'light' && matchMedia('(prefers-color-scheme: dark)').matches); }
@@ -1807,9 +1807,9 @@ document.addEventListener('click', function (e) {
   if ((q = t.closest('[data-theme-pick]'))) { var r = q.getBoundingClientRect(); setTheme(q.getAttribute('data-theme-pick'), r.left + r.width / 2, r.top + r.height / 2); return; }
   if ((q = t.closest('[data-lg-variant-pick]'))) { setLgVariant(q.dataset ? q.dataset.lgVariantPick : q.getAttribute('data-lg-variant-pick')); return; }
   if ((q = t.closest('[data-gx-tint]'))) { setGlassTint(q.getAttribute('data-gx-tint')); return; }
-  if ((q = t.closest('[data-wp-blur]'))) { LS.set('hnc6.wp_blur_manual', '1'); setWpBlur(q.getAttribute('data-wp-blur')); return; }
+  if ((q = t.closest('[data-wp-blur]'))) { setWpBlur(q.getAttribute('data-wp-blur')); return; }
   if ((q = t.closest('[data-wp-dim]'))) { setWpDim(q.getAttribute('data-wp-dim')); return; }
-  if ((q = t.closest('[data-wp-step]'))) { var sp0 = String(q.getAttribute('data-wp-step') || '').split(':'); if (sp0[0] === 'blur') { LS.set('hnc6.wp_blur_manual', '1'); setWpBlur(Math.round(num(S.wpBlur, 0)) + num(sp0[1], 0)); } else if (sp0[0] === 'dim') setWpDim(Math.round(num(S.wpDim, 12)) + num(sp0[1], 0)); return; }
+  if ((q = t.closest('[data-wp-step]'))) { var sp0 = String(q.getAttribute('data-wp-step') || '').split(':'); if (sp0[0] === 'blur') { setWpBlur(Math.round(num(S.wpBlur, 0)) + num(sp0[1], 0)); } else if (sp0[0] === 'dim') setWpDim(Math.round(num(S.wpDim, 12)) + num(sp0[1], 0)); return; }
   if ((q = t.closest('[data-qh-fix]'))) { execQuickHealthFix(q.getAttribute('data-qh-fix'), q.getAttribute('data-qh-params') || '', q); return; }
   if ((q = t.closest('[data-qh-jump]'))) { var qCard = q.closest('[data-qh-id]'); jumpQuickHealthTarget(q.getAttribute('data-qh-jump'), qCard ? qCard.getAttribute('data-qh-id') : ''); return; }
   if ((q = t.closest('[data-al]'))) { var row = q.closest('[data-alid]'); alertAction(q.getAttribute('data-al'), row.getAttribute('data-alid'), row.getAttribute('data-almac')); return; }
@@ -1915,7 +1915,7 @@ document.addEventListener('click', function (e) {
     case 'merge-no': if (d && d.merge) dismissMerge(d.mac, d.merge.old_mac, d.merge.old_name || d.merge.old_mac); break;
     case 'device-unmerge': if (d) unmergeSheet(d.mergedInto || d.mac, d.mergedInto ? d.mac : (d.mergedFrom || '')); break;
     case 'fx-demo': fxDemo(a.getAttribute('data-demo')); break;
-    case 'fx-perf': setLowFx(!PERF.low, false); PERF.strikes = 0; fxRefresh(); toast(PERF.low ? '已切到简化动画' : '已恢复完整动画'); break;
+    case 'fx-perf': setLowFx(!PERF.low, false); fxRefresh(); toast(PERF.low ? '已切到简化动画' : '已恢复完整动画'); break;
     case 'self-conns': selfConnSheet(); break;
     case 'quick-health': openQuickHealthSheet(false); break;
     case 'qh-refresh': openQuickHealthSheet(true); break;
@@ -2177,9 +2177,26 @@ document.addEventListener('change', function (e) {
 document.addEventListener('input', function (e) {
   if (e.target.id === 'q') { S.q = e.target.value; renderDevList(false); }
 });
-function setGlassTint(rawVal) {
+// Only visual values are continuously adjustable. Numeric control rules use
+// their original input, validation and explicit confirmation paths.
+function appearanceRange(key, label, value, limit) {
+  return '<input type="range" class="appearance-range" id="appearance-' + key +
+    '" aria-label="' + label + '" min="0" max="' + limit + '" step="1" value="' + value + '">';
+}
+function syncAppearanceRange(key, value) {
+  var range = document.getElementById('appearance-' + key);
+  if (range && +range.value !== value) range.value = value;
+}
+document.addEventListener('input', function (event) {
+  var input = event.target;
+  if (input.id === 'appearance-tint') setGlassTint(input.value, true);
+  if (input.id === 'appearance-blur') setWpBlur(input.value, true);
+  if (input.id === 'appearance-dim') setWpDim(input.value, true);
+});
+function setGlassTint(rawVal, continuous) {
   var v = clamp(Math.round(num(rawVal, 50)), 0, 100);
   S.glassTint = v;
+  syncAppearanceRange('tint', v);
   LS.set('hnc6.glass_tint', String(v));
   applyGlassTint(v);
   var lbl = glassTintLabel(v);
@@ -2190,7 +2207,7 @@ function setGlassTint(rawVal) {
     b.classList.toggle('on', on);
     b.setAttribute('aria-pressed', String(on));
   });
-  if (typeof haptic === 'function') haptic(6);
+  if (!continuous && typeof haptic === 'function') haptic(6);
 }
 function syncWpNumericVars() {
   var r = document.documentElement;
@@ -2201,9 +2218,10 @@ function syncWpNumericVars() {
   if (blurPx > 0) r.setAttribute('data-wp-blurred', '1');
   else r.removeAttribute('data-wp-blurred');
 }
-function setWpBlur(rawVal) {
+function setWpBlur(rawVal, continuous) {
   var v = clamp(Math.round(num(rawVal, 0)), 0, 24);
   S.wpBlur = v;
+  syncAppearanceRange('blur', v);
   syncWpNumericVars();
   clearTimeout(S._wpBlurT);
   S._wpBlurT = setTimeout(function () { LS.set('hnc6.wp_blur', String(v)); }, 180);
@@ -2217,11 +2235,12 @@ function setWpBlur(rawVal) {
     b.classList.toggle('on', on);
     b.setAttribute('aria-pressed', String(on));
   });
-  if (typeof haptic === 'function') haptic(6);
+  if (!continuous && typeof haptic === 'function') haptic(6);
 }
-function setWpDim(rawVal) {
+function setWpDim(rawVal, continuous) {
   var v = clamp(Math.round(num(rawVal, 12)), 0, 75);
   S.wpDim = v;
+  syncAppearanceRange('dim', v);
   syncWpNumericVars();
   clearTimeout(S._wpDimT);
   S._wpDimT = setTimeout(function () { LS.set('hnc6.wp_dim', String(v)); }, 180);
@@ -2234,7 +2253,7 @@ function setWpDim(rawVal) {
   });
   if (typeof rebuildEffectiveWpScene === 'function') rebuildEffectiveWpScene();
   if (typeof scheduleWpSceneSync === 'function') scheduleWpSceneSync();
-  if (typeof haptic === 'function') haptic(6);
+  if (!continuous && typeof haptic === 'function') haptic(6);
 }
 document.addEventListener('keydown', function (e) {
   var el = e.target; if (e.key !== 'Enter' || !el.closest) return;
@@ -2799,104 +2818,89 @@ function showRollbackBanner(rb) {
   body.insertBefore(bar, body.firstChild);
 }
 
-/* === v5.33.1 Enhancement Layer 1: Optical Spotlight & Control Center Bento Delegation === */
-/* A restrained, pointer-following reflection, with no additional animation loop. */
-(function(){
- /* Pointer-following radial-gradient disabled to avoid per-frame getBoundingClientRect style recalculation */
- /* The draggable original tab bar remains draggable; these semantics also make it keyboard-operable. */
- if (S.sel && S.devTab[S.sel] === 'conn' && (devBy(S.sel) || {}).online) refreshConnMini(S.sel);
- var host=document.getElementById('tabs');host.setAttribute('role','tablist');
-
-  /* ═══ Preset Pills & Control Center Bento Tiles (Zero-Slider Discrete Architecture) ═══ */
-  // 1. 零重排 rAF 驱动光学流转高光 (--spot-x / --spot-y) 与 Liquid 微倾张力 / Cyber 战术定位脉冲
-  var spotCtx = null;
-  function writeSpotFrame() {
-    if (!spotCtx) return;
-    spotCtx.raf = 0;
-    var r = spotCtx.rect, g = spotCtx.el;
-    var nx = clamp((spotCtx.cx - r.left) / Math.max(1, r.width), 0, 1);
-    var ny = clamp((spotCtx.cy - r.top) / Math.max(1, r.height), 0, 1);
-    g.style.setProperty('--spot-x', (nx * 100).toFixed(1) + '%');
-    g.style.setProperty('--spot-y', (ny * 100).toFixed(1) + '%');
-    if (spotCtx.tilt) {
-      var ry = ((nx - 0.5) * 2.4).toFixed(2) + 'deg';
-      var rx = ((0.5 - ny) * 1.9).toFixed(2) + 'deg';
-      g.style.setProperty('--tilt-rx', rx);
-      g.style.setProperty('--tilt-ry', ry);
+/* A contact compresses the nearer side of the control and nudges its centre
+   with the finger. No artificial light or colour is painted over the surface.
+   Passive listeners leave native scrolling and existing hold handling intact. */
+(function bindPressure() {
+  var active;
+  var reactions = new WeakMap();
+  function animateContact(el, event) {
+    var p = reactions.get(el);
+    if (!p) {
+      p = { el: el };
+      p.spring = new Spring({ k: 1180, c: 65 }, function (f) {
+        if (!el.isConnected) {
+          p.spring.stop();
+          clean();
+          return;
+        }
+        var force = clamp(f, -.12, 1);
+        var wide = Math.min(1, 90 / p.rect.width);
+        var liquid = p.mode === 'liquid', soft = p.mode === 'frosted';
+        var shift = liquid ? 1.7 : soft ? .62 : 0;
+        var scale = liquid ? .039 : soft ? .023 : .008;
+        var x = shift * p.u * force;
+        var y = force * (p.mode === 'cyber' ? 1.3 : .55 + shift * p.v);
+        var sx = 1 - force * wide * scale;
+        var sy = 1 - force * scale * (liquid ? 1.24 : 1);
+        el.style.setProperty('--contact-translation', x.toFixed(2) + 'px ' + y.toFixed(2) + 'px');
+        el.style.setProperty('--contact-scale', sx.toFixed(4) + ' ' + sy.toFixed(4));
+      }, function () { if (p.spring.to === 0) clean(); });
+      p.spring.eps = .001;
+      reactions.set(el, p);
     }
+    function clean() {
+      el.removeAttribute('data-pressure');
+      el.style.removeProperty('--contact-translation');
+      el.style.removeProperty('--contact-scale');
+      reactions.delete(el);
+    }
+    p.mode = motionTheme();
+    p.id = event.pointerId;
+    p.x = event.clientX;
+    p.y = event.clientY;
+    p.rect = el.getBoundingClientRect();
+    p.u = clamp((p.x - p.rect.left) / Math.max(1, p.rect.width) * 2 - 1, -1, 1);
+    p.v = clamp((p.y - p.rect.top) / Math.max(1, p.rect.height) * 2 - 1, -1, 1);
+    el.setAttribute('data-pressure', '');
+    p.spring.go(1, null, { k: 1900, c: 83 });
+    return p;
   }
-  function clearSpotCtx() {
-    if (!spotCtx) return;
-    if (spotCtx.raf) cancelAnimationFrame(spotCtx.raf);
-    var g = spotCtx.el;
-    g.classList.remove('is-spotting', 'is-gliding', 'is-tilting');
-    g.style.removeProperty('--tilt-rx');
-    g.style.removeProperty('--tilt-ry');
-    spotCtx = null;
+  function release(e) {
+    if (!active || (e.pointerId != null && e.pointerId !== active.id)) return;
+    var p = active;
+    active = null;
+    var releaseProfile = {
+      liquid: { k: 640, c: FX.spring === 'bouncy' ? 31 : 37 },
+      frosted: { k: 575, c: 48 },
+      cyber: { k: 1780, c: 84 },
+      default: { k: 1550, c: 79 }
+    };
+    // Very fast taps can finish before the first display frame.
+    var impulse = e.type === 'pointerup' && p.spring.x < .1 ? 20 : null;
+    p.spring.go(0, impulse, releaseProfile[p.mode]);
   }
-
-  var _spotHoldT = 0, _spotDownX = 0, _spotDownY = 0;
-  function cancelPendingSpot() { if (_spotHoldT) { clearTimeout(_spotHoldT); _spotHoldT = 0; } }
   document.addEventListener('pointerdown', function (e) {
-    cancelPendingSpot();
-    var pt = evEl(e);
-    if (!pt || !pt.closest) return;
-    var mode = typeof motionTheme === 'function' ? motionTheme() : 'default';
-    if ((mode === 'liquid' || mode === 'cyber') && motionOn() && !(typeof lowFx === 'function' && lowFx())) {
-      var g = pt.closest('.glass:not(.seg):not(.search):not(#tabbar):not(.hbtn)');
-      if (g && !g.closest('#sheet')) {
-        clearSpotCtx();
-        _spotDownX = e.clientX; _spotDownY = e.clientY;
-        var armFn = function () {
-          _spotHoldT = 0;
-          var gr = g.getBoundingClientRect();
-          if (mode === 'liquid') {
-            var wpOn = typeof hasWpActive === 'function' && hasWpActive();
-            var canTilt = !wpOn && fxOn('press') && !g.classList.contains('open') && gr.height < 240 && !pt.closest('input,textarea,select,.toggle,.seg');
-            g.classList.add('is-spotting');
-            if (canTilt) g.classList.add('is-tilting');
-            spotCtx = { el: g, rect: gr, pid: e.pointerId, cx: e.clientX, cy: e.clientY, x0: e.clientX, y0: e.clientY, tilt: canTilt, raf: 0 };
-            writeSpotFrame();
-          } else {
-            var px = clamp((e.clientX - gr.left) / Math.max(1, gr.width) * 100, 0, 100).toFixed(1) + '%';
-            var py = clamp((e.clientY - gr.top) / Math.max(1, gr.height) * 100, 0, 100).toFixed(1) + '%';
-            g.style.setProperty('--spot-x', px);
-            g.style.setProperty('--spot-y', py);
-            g.classList.remove('cy-card-ping');
-            void g.offsetWidth;
-            g.classList.add('cy-card-ping');
-            clearTimeout(g._cyPingT);
-            g._cyPingT = setTimeout(function () { g.classList.remove('cy-card-ping'); }, 170);
-          }
-        };
-        if (e.pointerType === 'mouse' || mode === 'cyber') armFn();
-        else _spotHoldT = setTimeout(armFn, 85);
-      }
-    }
-  }, { passive: true });
-
+    if (e.isPrimary === false || e.button !== 0 || !fxOn('press') || lowFx()) return;
+    var target = evEl(e);
+    if (!target || !target.closest || target.closest('input,textarea,select,.grab,.tabbar')) return;
+    var el = target.closest('button,.press,.dev-h,.dfold-h,.scard-h,.cc-tile,[role="button"],summary');
+    if (!el || el.disabled || el.matches('[aria-disabled="true"]') || el.offsetHeight > 158) return;
+    if (active) release({});
+    active = animateContact(el, e);
+  }, { passive: true, capture: true });
   document.addEventListener('pointermove', function (e) {
-    if (_spotHoldT && (Math.abs(e.clientX - _spotDownX) > 5 || Math.abs(e.clientY - _spotDownY) > 5)) {
-      cancelPendingSpot();
-    }
-    if (spotCtx && e.pointerId === spotCtx.pid) {
-      spotCtx.cx = e.clientX;
-      spotCtx.cy = e.clientY;
-      if (!spotCtx.el.classList.contains('is-gliding') && Math.hypot(e.clientX - spotCtx.x0, e.clientY - spotCtx.y0) > 6) {
-        spotCtx.el.classList.add('is-gliding');
-      }
-      if (!spotCtx.raf) spotCtx.raf = requestAnimationFrame(writeSpotFrame);
-    }
-  }, { passive: true });
+    if (!active || active.id !== e.pointerId) return;
+    if (Math.hypot(e.clientX - active.x, e.clientY - active.y) > 10) release(e);
+  }, { passive: true, capture: true });
+  ['pointerup', 'pointercancel', 'scroll', 'visibilitychange'].forEach(function (type) {
+    document.addEventListener(type, release, { passive: true, capture: true });
+  });
+  window.addEventListener('blur', release);
+})();
 
-  function endSpotDrag() {
-    cancelPendingSpot();
-    clearSpotCtx();
-  }
-  document.addEventListener('pointerup', endSpotDrag);
-  document.addEventListener('pointercancel', endSpotDrag);
-  document.addEventListener('scroll', function () { cancelPendingSpot(); clearSpotCtx(); }, { capture: true, passive: true });
-
+(function () {
+  if (S.sel && S.devTab[S.sel] === 'conn' && (devBy(S.sel) || {}).online) refreshConnMini(S.sel);
   // Wire preset pills & Control Center 3-tile Bento toggles
   document.addEventListener('click', function (e) {
     var ct = evEl(e);
@@ -2955,9 +2959,6 @@ function showRollbackBanner(rb) {
       return;
     }
   });
- function tabState(){host.querySelectorAll('[data-tab]').forEach(function(el){var name=el.getAttribute('data-tab'),on=name===S.page;el.setAttribute('role','tab');el.setAttribute('aria-label',NAV_T[name]);el.setAttribute('aria-selected',String(on));el.setAttribute('aria-controls','p-'+name);el.tabIndex=on?0:-1;});}
- var originalSync=syncTab;syncTab=function(name,instant){originalSync(name,instant);tabState();};tabState();
- host.addEventListener('keydown',function(e){var kt=evEl(e),el=kt&&kt.closest?kt.closest('[data-tab]'):null;if(!el)return;var n=ORDER.indexOf(el.getAttribute('data-tab'));var len=ORDER.length;if(e.key==='ArrowRight')n=(n+1)%len;else if(e.key==='ArrowLeft')n=(n+len-1)%len;else if(e.key==='Home')n=0;else if(e.key==='End')n=len-1;else if(e.key!=='Enter'&&e.key!==' ')return;e.preventDefault();go(ORDER[n]);host.querySelector('[data-tab="'+ORDER[n]+'"]').focus();});
 })();
 
 /* === v5.33.1 Enhancement Layer 2: Dual RX/TX Bezier Sparkline, Filter Pills & Live Settings Search === */
@@ -3050,16 +3051,21 @@ function showRollbackBanner(rb) {
     window.appsSub = function() {
       var html = _origAppsSub();
       if (S.appsSub === 'active') {
-        var rows = appRows().filter(function(r){ return !r.a.is_system && r.bytes > 0; }).slice(0, 6);
+        // The graph ranks a copy. Filtering or sorting the app list cannot
+        // reorder the selected data in place or change any traffic counters.
+        var rows = appRows().filter(function (r) { return !r.a.is_system && r.bytes > 0; })
+          .sort(function (a, b) { return b.bytes - a.bytes; }).slice(0, 6);
         var tot = rows.reduce(function(s, r){ return s + r.bytes; }, 0);
         if (tot > 0) {
+          var palette = ['#1474dc', '#0e9389', '#ed8a38', '#865ad5', '#d95171', '#44647e'];
+          var swatch = function (i) { return 'var(--chart-' + i + ',' + palette[i] + ')'; };
           var barHtml = '<div class="glass app-cat-card" data-mkey="apps-traffic">' +
-            '<div style="display:flex;justify-content:space-between;font-size:12px;font-weight:650"><span>本机主力应用流量占比</span><span class="num">Top ' + rows.length + ' · ' + bytes(tot) + '</span></div>' +
-            '<div class="app-cat-bar">' + rows.map(function(r){
-              return '<i style="width:' + (r.bytes / tot * 100).toFixed(1) + '%;background:' + appColor(r.a.pkg || r.name) + '"></i>';
+            '<div class="app-cat-head"><span>本机主力应用流量占比</span><span class="num">前 ' + rows.length + ' 款 · ' + bytes(tot) + '</span></div>' +
+            '<div class="app-cat-bar">' + rows.map(function(r, i){
+              return '<i style="width:' + (r.bytes / tot * 100).toFixed(1) + '%;background:' + swatch(i) + '"></i>';
             }).join('') + '</div>' +
-            '<div class="app-cat-leg">' + rows.map(function(r){
-              return '<span><i style="background:' + appColor(r.a.pkg || r.name) + '"></i>' + esc(r.name) + ' ' + Math.round(r.bytes / tot * 100) + '%</span>';
+            '<div class="app-cat-leg">' + rows.map(function(r, i){
+              return '<span><i style="background:' + swatch(i) + '"></i>' + esc(r.name) + ' ' + Math.round(r.bytes / tot * 100) + '%</span>';
             }).join('') + '</div></div>';
           html = barHtml + html;
         } else {
@@ -3313,12 +3319,14 @@ function showRollbackBanner(rb) {
     r.setAttribute('data-wp-top', topT);
     r.setAttribute('data-wp-tone', midT);
     r.setAttribute('data-wp-bot', botT);
+    r.toggleAttribute('data-wp-texture', !!(tones && tones.texture));
     if (vivid) r.setAttribute('data-wp-vivid', '1');
     else r.removeAttribute('data-wp-vivid');
     if (persist) {
       try {
         LS.set('hnc6.wp_tones', topT + ',' + midT + ',' + botT);
         LS.set('hnc6.wp_vivid', vivid ? '1' : '0');
+        LS.set('hnc6.wp_texture', tones && tones.texture ? '1' : '0');
       } catch (_) {}
     }
   }
@@ -3342,12 +3350,17 @@ function showRollbackBanner(rb) {
     var d = ctx.getImageData(0, 0, W, H).data;
     var sumMid = 0, nMid = 0, sumTop = 0, nTop = 0, sumBot = 0, nBot = 0;
     var darkTop = 0, darkMid = 0;
+    // Adjacent luminance changes in the visible crop, independent of saturation.
+    var last = new Float32Array(W), edges = 0, left;
     var sumSat = 0, vividCnt = 0, totPx = W * H;
     for (var y = 0; y < H; y++) {
       for (var x = 0; x < W; x++) {
         var idx = (y * W + x) * 4;
         var r8 = d[idx], g8 = d[idx + 1], b8 = d[idx + 2];
         var lum = 0.2126 * r8 + 0.7152 * g8 + 0.0722 * b8;
+        if (x && Math.abs(lum - left) > 55) edges++;
+        if (y && Math.abs(lum - last[x]) > 55) edges++;
+        last[x] = left = lum;
         var mxC = Math.max(r8, g8, b8), mnC = Math.min(r8, g8, b8);
         var sat = mxC > 12 ? (mxC - mnC) / mxC : 0;
         sumSat += sat;
@@ -3367,6 +3380,7 @@ function showRollbackBanner(rb) {
       top: ((nTop ? sumTop / nTop : 110) < 118 || darkTopRatio > 0.24) ? 'dark' : 'light',
       tone: ((nMid ? sumMid / nMid : 128) < 108 || darkMidRatio > 0.24 || darkUpperRatio > 0.24) ? 'dark' : 'light',
       bot: (nBot ? sumBot / nBot : 110) < 108 ? 'dark' : 'light',
+      texture: edges > (2 * totPx - W - H) * .17,
       vivid: avgSat >= 0.36 || vividRatio >= 0.28
     };
   }
@@ -3722,6 +3736,7 @@ function showRollbackBanner(rb) {
       r.removeAttribute('data-wp-blurred');
       r.removeAttribute('data-wp-css-blur');
       r.removeAttribute('data-wp-vivid');
+      r.removeAttribute('data-wp-texture');
       r.classList.remove('has-wallpaper');
       r.removeAttribute('data-wp-text');
       r.removeAttribute('data-wp-tone');
@@ -3758,7 +3773,7 @@ function showRollbackBanner(rb) {
       var cached = String(LS.get('hnc6.wp_tones', '') || '').split(',');
       var cachedVivid = LS.get('hnc6.wp_vivid', '0') === '1';
       if (cached.length === 3) {
-        var cTones = { top: cached[0], tone: cached[1], bot: cached[2], vivid: cachedVivid };
+        var cTones = { top: cached[0], tone: cached[1], bot: cached[2], vivid: cachedVivid, texture: LS.get('hnc6.wp_texture', '0') === '1' };
         setWpToneAttrs(cTones, false);
         if (!_wpRowLum) { seedWpSceneFromTones(cTones); scheduleWpSceneSync(); }
       } else if (PRESET_TONES[S.wpId]) {
@@ -3845,7 +3860,6 @@ function showRollbackBanner(rb) {
       '<div class="note" style="margin-bottom:-2px">背景壁纸' + customBadge + '</div>' +
       '<div class="wp-presets">' + preBtns + '</div>' +
       '<div class="wp-actions">' +
-        '<input type="file" id="wp-file" accept="image/*" hidden>' +
         '<button type="button" class="btn sec press" data-act="wp-upload">导入本地图片</button>' +
         '<span class="note" style="margin:0;flex:1">图片保存在本机</span>' +
       '</div>' +
@@ -3856,6 +3870,7 @@ function showRollbackBanner(rb) {
             '<button type="button" class="wp-mpill press' + (S.wpTextMode === 'capsule' ? ' on' : '') + '" data-wp-tmode="capsule">半透明</button>' +
           '</span></div>' +
         '<div class="note" style="margin-bottom:-2px">背景景深模糊 · <span id="wp-blur-v">' + curBlur + ' px</span></div>' +
+        appearanceRange('blur', '背景景深模糊', curBlur, 24) +
         '<div class="gx-step-bar" id="wp-blur" role="group" aria-label="背景景深模糊">' +
           '<button type="button" class="gx-btn press" data-wp-step="blur:-2" aria-label="减弱背景模糊">' + svgMinus + '</button>' +
           [[0, '0px'], [8, '8px'], [14, '14px'], [24, '24px']].map(function (it) {
@@ -3865,6 +3880,7 @@ function showRollbackBanner(rb) {
           '<button type="button" class="gx-btn press" data-wp-step="blur:2" aria-label="增强背景模糊">' + svgPlus + '</button>' +
         '</div>' +
         '<div class="note" style="margin-bottom:-2px">遮罩护眼浓度 · <span id="wp-dim-v">' + curDim + '%</span>（花哨壁纸调高可保证文字锐利清晰）</div>' +
+        appearanceRange('dim', '遮罩护眼浓度', curDim, 75) +
         '<div class="gx-step-bar" id="wp-dim" role="group" aria-label="遮罩护眼浓度">' +
           '<button type="button" class="gx-btn press" data-wp-step="dim:-5" aria-label="降低遮罩浓度">' + svgMinus + '</button>' +
           [[12, '12%'], [22, '22%'], [40, '40%'], [65, '65%']].map(function (it) {
@@ -3933,7 +3949,7 @@ function showRollbackBanner(rb) {
         savedTier = i;
         break;
       } catch (_) {
-        chosenUrl = candidate;
+        // In a storage-free WebView keep the first, highest-quality decode in memory.
       }
     }
     if (savedTier < 0) {
@@ -3961,15 +3977,11 @@ function showRollbackBanner(rb) {
         S.wpCustom = res.dataUrl;
         S.wpId = 'custom';
         _wpCurKey = '';
-        if (LS.get('hnc6.wp_blur_manual', '0') !== '1' && !(S.wpBlur > 0)) {
-          setWpBlur(8);
-          LS.set('hnc6.wp_blur', '8');
-        }
         applyWallpaper();
         syncWpUi();
         if (res.tier === 0) toast('已应用自定义本地壁纸');
         else if (res.tier > 0) toast('本地存储空间较紧，已自动优化分辨率并保存壁纸');
-        else toast('本地存储空间已满，壁纸仅本次会话生效', 'warn');
+        else toast('本地存储不可用，壁纸仅本次打开有效', 'warn');
       } finally {
         if (cleanupUrl) try { URL.revokeObjectURL(cleanupUrl); } catch (_) {}
       }

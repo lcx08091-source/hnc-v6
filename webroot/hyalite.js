@@ -1,184 +1,51 @@
-/*!
- * hyalite v0.5.0 — real refraction "liquid glass" for the web.
- * https://github.com/VII-Cae/hyalite--liquid-glass · MIT © 2026 VII-Cae (VII)
+/*! Hyalite v0.5.0 · HNC optical adaptation
+ * https://github.com/VII-Cae/hyalite--liquid-glass
+ * MIT License
  *
- * How it works
- *   The element is treated as a slab of glass with a bevelled edge. For its exact size and corner
- *   radii we compute a displacement map (R = x offset, G = y offset, B = a signed edge profile),
- *   feed it to an SVG filter, and let the browser bend whatever is *behind* the element through
- *   `backdrop-filter: url(#…)`. The centre stays clear; the edge pulls the world inward, darkens
- *   where it magnifies, and catches a line of light along the rim. Only Chromium runs SVG backdrop
- *   filters; everywhere else the CSS fallback in `var(--hyalite, blur(6px))` takes over — and the
- *   rim, which is CSS, still shows up.
+ * Copyright (c) 2026 VII-Cae (VII)
  *
- * Usage
- *   CSS:  .glass {
- *           backdrop-filter: var(--hyalite, blur(6px));
- *           -webkit-backdrop-filter: var(--hyalite, blur(6px));
- *           box-shadow: var(--hyalite-edge, none);      ← the sharp rim, see `edge`
- *         }
- *   JS:   const w = Hyalite.watch(document.body, '.glass', { bevel: 24, thickness: 40 });  w.stop()
- *         Hyalite.attach(el, opts) / Hyalite.detach(el) / Hyalite.refresh(el)
- *         Hyalite.setOpts({ blur: 1 })      // retune everything, returns a Promise (a newer call cancels an older one)
- *         Hyalite.info()                    // geometry, both map URLs, and the sampled edge profile of the last build
- *         Hyalite.supported()               // true only where SVG backdrop filters really render (Chromium)
- *         Hyalite.force(true|false|null)    // override that verdict; null goes back to sniffing
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
  *
- * Options (all clamped to sane ranges)
- *   bevel        width of the bent zone along the edge, px. Clamped to half the short side — *not*
- *                to the corner radius any more, so a circle can bend all the way to its centre
- *   thickness    glass thickness, px — drives how far the edge pulls the backdrop inward
- *   slope        cap on how fast the displacement decays, px/px. At 1 the sampling point stands
- *                still (infinite stretch); above it the field *folds* — the same backdrop shows up
- *                twice and the rim fills with the liquid swirls Apple's glass has. Folding also
- *                rules out the two-pass anti-staircase (see `smooth`), so it wants blur and
- *                dispersion to cover for it, and a bevel narrow enough to keep the mess contained
- *   shape        'circle' | 'squircle' | 'lip' — the bevel's cross-section. squircle meets the slab
- *                more gently than a quarter circle; lip is raised at the rim and dipped behind it,
- *                which reverses the tilt in the middle and adds a second pair of light/dark bands
- *   blur         frost in the centre, px (feGaussianBlur stdDeviation)
- *   dispersion   chromatic aberration in *pixels* of channel separation — a material constant of the
- *                glass, unrelated to how strong the lens is. `0` is a single pass and cheaper
- *   shade        how much the edge darkens, 0–2. Two things at once, in the ratio they were tuned:
- *                the caustic (the edge magnifies the backdrop, so its energy is spread thin) and
- *                the Fresnel transmission loss. `0` leaves the refraction unshaded
- *   rim          how much light the edge sends back, 0–4. A wide Fresnel sheen plus a tight
- *                specular line, again in a fixed ratio. This is *inside* the filter — for the
- *                pixel-sharp outer line see `edge`
- *   edgeW        px — how far in the shading and the sheen reach. Absolute on purpose: the bright
- *                line and the dark hairline under it are a pixel or two of real glass whatever the
- *                bevel is, and scaling them with the bevel turns a wide rim into a grey band
- *   sat          saturation inside the bevel ring, 0–3. Folding plus dispersion muddies the colour
- *                along the rim; below 1 cleans it up. The centre is never touched. 1 = off (and the
- *                seven filter nodes it costs are skipped)
- *   edge         strength of the CSS rim written to `--hyalite-edge`, 0–2. Inset shadows on the
- *                element itself, so they stay crisp where a filter-drawn line would not — and they
- *                work in browsers that get no refraction at all. `0` writes `none`
- *   light        light direction in degrees: 0 = straight above, positive = clockwise
- *   smooth       px — blur that hides Chromium's nearest-neighbour staircase along the rim (rule 4).
- *                Only the bevel ring sees it, never the centre. Ignored when the field folds
- *                (`slope` > 1), where no two-pass split exists. `0` = one pass, no hiding
- *   materialize  ms — on attach, ramp displacement, shade and rim from 0 (Apple's "materialize")
- *   settle       ms — coalesce resizes: rebuild once, `settle` ms after the last size change. Until
- *                then the browser stretches the current map over the new box (the filter region
- *                follows the element), so the glass never drops out. 0 = live: the first change of a
- *                burst rebuilds before that frame paints, then at most one rebuild per 90 ms while
- *                the size keeps moving, and a last one once it stops. Live is right for anything that
- *                grows in steps (a chat bubble); `settle` is for a box someone is dragging
- *   self         true when the element uses `filter:` on itself instead of `backdrop-filter`
- *                (displacement only: no blur, no dispersion, no shading — see notes)
- *   onBuild(info) called after every *map* build (a filter rebuilt from a cached map does not build one)
+ * The above copyright notice and this permission notice shall be included in all
+ * copies or substantial portions of the Software.
  *
- * Rules learned the hard way (each one leaves a visible artifact if broken)
- *   1. Past a decay slope of 1 the displacement folds. Until 0.4.0 that was forbidden; it is now an
- *      option, because folding is where the liquid look comes from. It is still a cliff: the folded
- *      zone has infinite stretch, so keep it inside a narrow bevel and cover it.
- *   2. Direction is taken from a larger rounded rect (radius + bevel), so the turn from "pull down"
- *      to "pull right" is spread along a longer arc — otherwise corners look like a ridge. That
- *      widened radius is capped at *half the short side*: past it makeSDF's rounded-rect formula
- *      stops holding (W/2 − R goes negative) and the gradient flips sign across the axes. A circle
- *      sits exactly at the limit — before 0.3.1 it rendered with a cross-shaped seam.
- *   3. Geometry scales, optics does not. The bevel and the displacement are proportions of the
- *      element; the dispersion, the bright line and the dark band under it are fixed pixel counts.
- *      Mixing the two is what turns a thick lens into a radial rainbow and a wide rim into grey mud.
- *   4. Chromium samples the bent picture nearest-neighbour: Skia's displacement effect is pinned to
- *      kNearest (skbug.com/40045448), so a 6.7× stretch at the rim copies every source pixel into a
- *      6.7px block and any hard edge behind the glass turns into stairs. Where the field does not
- *      fold it is split into two displacement passes of equal stretch that compose *exactly* to the
- *      one-pass field (the inner table is the inverse of the outer one, not a halving), with a
- *      `smooth`-px blur between them masked to the bevel ring. The centre is untouched.
- *   5. The filter chain interpolates in sRGB, so a linear-light ratio has to be re-encoded before it
- *      is multiplied in. Skipping that (^1/2.2) turns a caustic gain of 0.15 into a near-black
- *      outline instead of a shade.
- *   6. Never leave the glass on a resize. Until 0.4.0 the filter region was pinned to the size the
- *      map was built for, so the moment a chat bubble grew a line Chromium painted it unfiltered,
- *      and the "settle" mode papered over that with a plain blur plus a ramp back — which is a
- *      lens → frost → lens flicker at every pause in a streaming reply. The region is now the
- *      element's own box (objectBoundingBox), so between rebuilds the old map is merely stretched,
- *      and the rebuild itself is a single-frame swap: a freshly built filter renders correctly on
- *      its first frame, verified frame by frame.
- *   7. Pin the blurred backdrop opaque before the dispersion sum. The backdrop a reference filter
- *      receives ends at the element's box, so the blur fades the outermost rows to partial alpha,
- *      and summing three premultiplied channel passes there clamps the alpha while tripling the
- *      colour — a white hairline along the rim on the frames where the rim still samples its own
- *      boundary (the start of a materialize ramp). One feColorMatrix that sets alpha to 1 keeps the
- *      blurred colour and drops the fade; not applied in `self` mode, where the source is meant to
- *      be translucent.
- *
- * Caching, in two levels
- *   A *map* depends on geometry + bevel + thickness + slope + shape + shade + rim + edgeW + light;
- *   a *filter* adds blur, dispersion, smooth and self. A map build always produces both PNGs (outer
- *   and inner), so `smooth` can be toggled without a rebuild. So `setOpts({ blur })` rebuilds a
- *   handful of DOM nodes and reuses every map. Map sizes are bucketed (≤ 2 % per side; elements up
- *   to QZ_MIN px stay exact) so a column of chat bubbles a few pixels apart shares one map. The
- *   radii are deliberately *not* rescaled to match — that would put the element's own width back
- *   into the key and defeat the bucket; feImage squeezes the map by up to 2 % instead, which pulls
- *   the outline in by under half a pixel at ordinary radii. Maps whose last user went away stay
- *   warm (MAX_IDLE_MAPS of them), then go oldest-first.
- *
- * Notes
- *   · The materialize ramp runs on a private clone of the shared filter, so animating one element
- *     never touches another.
- *   · `self` mode exists because the 3-pass dispersion sum is only valid for opaque sources.
- *     On a translucent layer alpha is added three times and clamped, which darkens the colour.
- *   · `--hyalite` and `--hyalite-edge` are inherited custom properties: consume them only on the
- *     attached element.
- *   · Maps for large elements are downsampled (MAX_MAP_PX); the field is smooth, feImage stretches
- *     it back without visible loss. With four equal corners only one quadrant is computed and the
- *     other three are mirrored — the lit half of the edge profile is not symmetric, but recovering
- *     it costs one dot product.
- *   · Sizes come from offsetWidth/Height (layout box, transform-proof). Corner radii follow the CSS
- *     overlap rule — one shared shrink factor, not a per-corner clamp — so a 320×40 card with
- *     `border-radius: 24px 24px 0 0` really gets 24px corners. Elliptical radii use their horizontal
- *     value; % radii resolve against the shorter side.
- *   · Nothing is written to `--hyalite` when unsupported, so the CSS fallback wins. Firefox renders
- *     the element unfiltered for SVG backdrop filters; Safari keeps the blur only (a WebKit
- *     implementation is in review). When it ships, `Hyalite.force(true)` or
- *     `<html data-hyalite="force">` turns the engine on without editing this file.
- *   · Respects prefers-reduced-motion (no ramps).
- *   · feImage uses a data: URL — a strict CSP needs `img-src data:`.
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
  */
+/* 针对 HNC 的近场光学实现，保留上游的尺寸观测、几何缓存、圆角 SDF 和挂载协议。
+ * 1. 法线贴图仅存位移方向与边缘权重。滤镜的 SourceGraphic 始终是合成器提供的
+ *    背景，滚动、壁纸、叠层变化无需重画贴图，也不会采样玻璃前景的数字和图标。
+ * 2. 反射光来自局部大尺度背景颜色。相邻像素都是同一种颜色时不会凭空生成亮边。
+ * 3. 交互透镜有独立滤镜，拖动时只修改几个 SVG 数值。普通等尺寸表面共享滤镜。
+ *    用法为 backdrop-filter:var(--hyalite,blur(2px))，不支持的引擎保留 CSS 方案。 */
 (function (root) {
   'use strict';
   if (root.Hyalite) return;
 
-  const VAR = '--hyalite', VAR_EDGE = '--hyalite-edge';
-  const N_GLASS = 1.5;             // refractive index of ordinary glass
-  /* Defaults are the set VII-Cae tuned by eye on 2026-09-10: a narrow bevel over a very thick slab,
-     with a folding slope. The centre stays clear while the edge concentrates the backdrop into a
-     coloured band; the folding is confined to that narrow rim, where blur and dispersion cover the
-     staircase Chromium's nearest-neighbour sampler leaves behind. */
-  const DEFAULTS = { bevel: 37, thickness: 59, slope: 2.7, shape: 'squircle', blur: 1, edgeBlur: null, dispersion: 1.6,
-                     shade: 0.46, rim: 1.76, edgeW: 8, sat: 0.86, edge: 0.32, light: -140, smooth: 1,
-                     materialize: 0, settle: 0, self: false };
-  const LIMITS = { bevel: [1, 400], thickness: [0, 400], slope: [0.2, 4], blur: [0, 64], dispersion: [0, 8],
-                   shade: [0, 2], rim: [0, 4], edgeW: [0.5, 64], sat: [0, 3], edge: [0, 2], light: [-180, 180],
-                   smooth: [0, 4], materialize: [0, 10000], settle: [0, 10000] };
-  /* Ratios inside `shade` and `rim`, and the three constants that came out of the same tuning pass.
-     They are deliberately not options: the *balance* between them is what took the tuning, and two
-     knobs that have to move together are worse than one. Change them here if you disagree.
-     `sat` is an option rather than a constant because it fights a different thing — folding plus
-     dispersion muddies the colour along the rim, and how much depends on what is behind the glass. */
-  const ABSORB = 0.50 / 0.46;      // Fresnel transmission loss, as a share of `shade`
-  const GLOW = 0.40 / 1.76;        // the wide Fresnel glow, as a share of `rim`
-  const SHARP = 44;                // exponent of the tight specular line
-  const LIP = 0.3;                 // how far the lip profile dips in the middle
-  /* Bevel surface height H(x): x = 0 at the outer rim (lowest), 1 at the inner edge where it meets
-     the slab. Only H' matters for the tilt; H itself gives the glass left above the ray. */
-  const Hc = (t) => Math.sqrt(Math.max(0, 1 - (1 - t) * (1 - t)));            // quarter circle
-  const Hs = (t) => Math.pow(Math.max(0, 1 - Math.pow(1 - t, 4)), 0.25);      // squircle — Apple's
-  const SHAPES = {
-    circle: Hc,
-    squircle: Hs,
-    /* A raised rim over a shallow dip: sin^2(pi*t)*cos(pi*t) has zero value and derivative at t = 0 and 1. */
-    lip: (t) => Hc(t) + LIP * Math.pow(Math.sin(Math.PI * t), 2) * Math.cos(Math.PI * t),
-  };
-  Object.assign(SHAPES, { pill: SHAPES.squircle });
-  const AA_SLOPE = 0.3;            // rule 4: the ring blur is fully on where the inner pass still stretches ≥ ~1.4×
+  const VAR = '--hyalite', N_GLASS = 1.5;
+  const DEFAULTS = { bevel: 13, thickness: 12, slope: 1.13, shape: 'squircle', blur: 2,
+    edgeBlur: null, dispersion: .75, refraction: 1, curvature: 1, shade: .08, rim: .48,
+    edgeW: 9, fresnel: 1, light: -24, saturation: 1, brightness: 1,
+    materialize: 0, settle: 0, live: false };
+  const LIMITS = { bevel: [1, 160], thickness: [0, 160], slope: [.2, 4], blur: [0, 64],
+    dispersion: [0, 8], refraction: [0, 5], curvature: [0, 5], shade: [0, 2], rim: [0, 4],
+    edgeW: [.5, 64], fresnel: [0, 5], light: [-180, 180], saturation: [0, 5], brightness: [0, 5],
+    materialize: [0, 10000], settle: [0, 10000] };
+  const Hc = t => Math.sqrt(Math.max(0, 1 - (1 - t) * (1 - t)));
+  const Hs = t => Math.pow(Math.max(0, 1 - Math.pow(1 - t, 4)), .25);
+  const SHAPES = { circle: Hc, squircle: Hs };
   const LIVE_MIN_MS = 90;          // live mode: at most one rebuild per this many ms while the size keeps moving
   const MAX_MAP_PX = 320000;       // ≈ 565×565: larger elements get a downsampled map
-  const QZ = 1.02, QZ_MIN = 64;    // map size buckets: ≤ 2 % per side; elements this small stay exact
-  const LOG_QZ = Math.log(QZ);
   const MAX_IDLE_MAPS = 24;        // maps nobody uses stay warm this many deep, then go oldest-first
 
   let host = null;                 // hidden <svg> holding every <filter>
@@ -191,9 +58,8 @@
 
   /* Light direction from an angle: 0° = straight above, positive = clockwise (screen y points down) */
   const lightOf = (deg) => { const a = deg * Math.PI / 180; return [Math.sin(a), -Math.cos(a)]; };
-  /* Size bucket: monotone, never below v, within QZ of it. Small elements are returned untouched. */
-  const qz = (v) => v <= QZ_MIN ? v : Math.max(v, Math.ceil(Math.pow(QZ, Math.ceil(Math.log(v) / LOG_QZ - 1e-9))));
-
+  // 小型控件在高分屏保留半像素曲率。大表面按像素预算等比例生成。
+  const density = () => Math.max(1, Math.min(2, root.devicePixelRatio || 1));
   function sanitize(o) {
     const s = Object.assign({}, o);
     for (const k in LIMITS) if (k in s) {
@@ -207,10 +73,9 @@
         s.edgeBlur = Number.isFinite(eb) ? Math.min(64, Math.max(0, eb)) : null;
       }
     }
-    if ('self' in s) s.self = !!s.self;
+    if ('live' in s) s.live = !!s.live;
     if ('shape' in s) {
       if (!Object.prototype.hasOwnProperty.call(SHAPES, s.shape)) s.shape = DEFAULTS.shape;
-      else if (s.shape === 'pill') s.shape = 'squircle';
     }
     return s;
   }
@@ -250,137 +115,92 @@
     const rs = Math.sin(a - b) / Math.sin(a + b), rp = Math.tan(a - b) / Math.tan(a + b);
     return Math.min(1, (rs * rs + rp * rp) / 2);
   }
-  /* Refraction profile (Snell's law): a slab of thickness T0 under a bevel of width and height B.
-     A vertical view ray refracts toward the surface normal, then crosses the glass left above it:
-     offset = remaining thickness × tan(α − β). With `lip` the tilt goes negative in the middle and
-     the offset pushes outward instead — the height used for the thickness stays the monotone
-     quarter-circle envelope, since only the tilt reverses, not the amount of glass. */
-  function profile(d, B, T0, H) {
-    const x = Math.min(1, Math.max(0, d / B)), e = 1e-3;
-    const x1 = Math.min(1, x + e), x0 = Math.max(0, x - e);
-    const alpha = Math.atan((H(x1) - H(x0)) / (x1 - x0));
-    const beta = Math.sign(alpha) * Math.asin(Math.min(1, Math.sin(Math.abs(alpha)) / N_GLASS));
-    return { disp: (T0 + B * Hc(x)) * Math.tan(alpha - beta), alpha };
+  /* 轴向截面。法线倾角 α = atan(dh/dx)，Snell 角 β = asin(sin(α)/n)。
+     控制厚度改变玻璃中传播距离，控制曲率改变表面导数。最后用斜率上限
+     限制高曲率处的反向折叠，防止形成厚的重复条带。 */
+  function profile(d, width, thickness, curve, curvature) {
+    const x = Math.min(1, d / width);
+    const hi = Math.min(1, x + .001), lo = Math.max(0, x - .001);
+    const alpha = Math.atan(curvature * (curve(hi) - curve(lo)) / (hi - lo));
+    const beta = Math.asin(Math.sin(alpha) / N_GLASS);
+    return { offset: thickness * (.72 + .35 * Hc(x)) * Math.tan(alpha - beta), alpha };
   }
 
-  /* Build the maps. Returns { url, maxd, inner: { url, maxd }, split, twoPass }
-     `url` is the one-pass field: R/G = offset ÷ maxd, B = the signed edge profile (128 = neutral,
-     above = additive light, below = multiplicative shade). `inner` is the first pass of rule 4. */
   function buildMap(W, H, radii, o) {
-    /* Rule 2 used to clamp the bevel to the largest corner radius. It no longer does: Apple's glass
-       is a lens across the whole element — a circular key bends all the way to its centre — and a
-       bevel locked to the radius can never get there. The clamp is the short side's half; near a
-       corner tighter than the bevel the depth field still kinks on the medial axis, but the
-       direction field below is taken from a larger rectangle, so the crease stays faint. */
-    const B = Math.max(1, Math.min(o.bevel, Math.floor(Math.min(W, H) / 2) - 1));
-    const Hf = heightFn(o.shape);
-    // Displacement table with the slope constraint, built from the inner edge outward. Above 1 the
-    // field folds: the same backdrop appears twice, which is where the liquid swirls come from.
-    const STEP = 0.25, N = Math.ceil(B / STEP);
-    const tab = new Float64Array(N + 1); tab[N] = 0;
-    for (let i = N - 1; i >= 0; i--) tab[i] = Math.min(profile(i * STEP, B, o.thickness, Hf).disp, tab[i + 1] + o.slope * STEP);
-    const MAXD = Math.max(...Array.from(tab, Math.abs), 1e-6);
-    const lerp = (t, d) => { const f = Math.min(N - 1e-6, Math.max(0, d) / STEP), i = Math.floor(f), u = f - i; return t[i] * (1 - u) + t[i + 1] * u; };
-    const mAt = (d) => lerp(tab, d);
-
-    /* The signed edge profile. Positive is added as light, negative multiplies the backdrop down.
-       · caustic — the screen point at depth d samples d + m(d), so ds/dd = 1 + m′ < 1: the backdrop
-         is magnified and its energy spread thin. Derived from the field, not a taste knob. The
-         filter chain interpolates in sRGB, so the linear-light ratio has to be re-encoded (^1/2.2)
-         or a gain of 0.15 comes out as a near-black outline instead of a shade.
-       · loss — the share Fresnel reflects away instead of transmitting.
-       · glow + line — what comes back: a wide Fresnel sheen and a tight specular line at the rim.
-       All four are windowed to `edgeW` px. That window is in absolute pixels on purpose: a white
-       line and the dark hairline under it are one or two pixels of real glass whatever the bevel
-       is, and scaling them with the bevel is what turns a 41px rim into a grey band. */
-    const edge = new Float64Array(N + 1), gains = new Float64Array(N + 1);
-    for (let i = 0; i <= N; i++) {
-      const d = i * STEP, p = profile(d, B, o.thickness, Hf);
-      const gain = Math.max(0.02, 1 + (tab[Math.min(N, i + 1)] - tab[i]) / STEP);
-      const gainS = Math.pow(gain, 1 / 2.2); gains[i] = gainS;
-      const win = Math.exp(-2.5 * d / o.edgeW);
-      const t = Math.max(0, Math.sin(p.alpha));            // only an outward-facing slope catches the light
-      edge[i] = ((fresnel(p.alpha) * o.rim * GLOW + Math.pow(t, SHARP) * o.rim)
-               - ((1 - gainS) * o.shade + fresnel(p.alpha) * o.shade * ABSORB)) * win;
+    const bevel = Math.max(1, Math.min(o.bevel, Math.min(W, H) * .5 - 1));
+    const n = Math.ceil(bevel * 8), step = bevel / n;
+    const m = new Float64Array(n + 1), shade = new Float64Array(n + 1);
+    const reflected = new Float64Array(n + 1);
+    const curve = heightFn(o.shape);
+    for (let i = n - 1; i >= 0; --i) {
+      const d = i * step;
+      const p = profile(d, bevel, o.thickness, curve, o.curvature);
+      m[i] = Math.min(p.offset, m[i + 1] + o.slope * step);
+      const ratio = 1 + (m[i + 1] - m[i]) / step;
+      const loss = 1 - Math.pow(Math.max(.02, ratio), 1 / 2.2);
+      const F = fresnel(p.alpha) * o.fresnel;
+      const win = Math.exp(-2.85 * d / o.edgeW);
+      shade[i] = (.56 * loss + .67 * F) * o.shade * win;
+      reflected[i] = (F + .30 * Math.pow(Math.sin(p.alpha), 3.5)) * o.rim * win;
     }
-    const eAt = (d) => lerp(edge, d);
-
-    // Rule 4 (two passes that melt the nearest-neighbour staircase) needs the field to be
-    // invertible; once it folds there is no split that composes back. Fold ⇒ single pass.
-    const twoPass = o.slope <= 1;
-    let sMax = 0;
-    for (let i = 0; i < N; i++) sMax = Math.max(sMax, (tab[i] - tab[i + 1]) / STEP);
-    const split = twoPass && sMax > 1e-6 ? (1 - Math.sqrt(1 - sMax)) / sMax : 0.5;
-    const tab1 = new Float64Array(N + 1);
-    if (twoPass) for (let j = 0; j <= N; j++) {
-      const y = j * STEP;
-      let lo = 0, hi = y <= split * MAXD ? 0 : B;
-      for (let it = 0; it < 24 && hi > lo; it++) { const mid = (lo + hi) / 2; if (mid + split * mAt(mid) < y) lo = mid; else hi = mid; }
-      tab1[j] = (1 - split) * mAt(hi);
-    }
-    const MAXD1 = Math.max(tab1[0], 1e-6);
-    const m1At = (d) => lerp(tab1, d);
-    const wAt = (d) => { const i = Math.floor(Math.min(N - 1e-6, Math.max(0, d) / STEP)); return Math.min(1, (tab1[i] - tab1[i + 1]) / STEP / AA_SLOPE); };
-
+    const maxd = m[0];
     const sdf = makeSDF(W, H, radii);
-    /* Rule 3 widens the radii to smooth the direction field, capped at half the short side: past
-       that makeSDF's rounded-rect formula stops holding (W/2 − R goes negative) and the gradient
-       turns discontinuous on the axes — a circle showed it as a cross-shaped seam. */
-    const cap = Math.min(W, H) / 2 - 0.5;
-    const sdfDir = makeSDF(W, H, radii.map((R) => Math.min(R + B, cap)));
-    const k = Math.min(1, Math.sqrt(MAX_MAP_PX / (W * H)));
-    const MW = Math.max(2, Math.round(W * k)), MH = Math.max(2, Math.round(H * k));
-    const c = document.createElement('canvas'); c.width = MW; c.height = MH;
-    const ctx = c.getContext('2d');
-    const img = ctx.createImageData(MW, MH), d = img.data;
-    const img1 = ctx.createImageData(MW, MH), d1 = img1.data;
-    const e = 0.5, L = lightOf(o.light);
-    let m = 0, m1 = 0, w = 0, ee = 0;
-    const put = (x, y, ux, uy, lit) => {
-      const i = (y * MW + x) * 4;
-      d[i] = Math.round(128 + ux * m / MAXD * 127);
-      d[i + 1] = Math.round(128 + uy * m / MAXD * 127);
-      d[i + 2] = Math.round(Math.max(0, Math.min(255, 128 + lit * 127)));   // signed: 128 = neutral
-      d[i + 3] = 255;
-      d1[i] = Math.round(128 + ux * m1 / MAXD1 * 127);
-      d1[i + 1] = Math.round(128 + uy * m1 / MAXD1 * 127);
-      d1[i + 2] = Math.round(255 * w);
-      d1[i + 3] = 255;
-    };
-    /* Only the lit half is steered by the light — a shade is what the geometry took away and is the
-       same all round. Not mirror-symmetric, but recovering it costs one dot product per quadrant. */
-    const litOf = (gx, gy) => { if (ee <= 0) return ee; const f = gx * L[0] + gy * L[1]; return ee * (Math.max(0, f) * 0.78 + Math.max(0, -f) * 0.30); };
-    const sym = radii[0] === radii[1] && radii[1] === radii[2] && radii[2] === radii[3];
-    const XN = sym ? Math.ceil(MW / 2) : MW, YN = sym ? Math.ceil(MH / 2) : MH;
-    for (let y = 0; y < YN; y++) for (let x = 0; x < XN; x++) {
-      const px = (x + .5) / k, py = (y + .5) / k;
-      const depth = -sdf(px, py);
-      let gx = 0, gy = 0;
-      m = 0; m1 = 0; w = 0; ee = 0;
-      if (depth < B) {
-        const dd = Math.max(0, depth);
-        m = mAt(dd); m1 = twoPass ? m1At(dd) : 0; w = twoPass ? wAt(dd) : 0; ee = eAt(dd);
-        gx = (sdfDir(px + e, py) - sdfDir(px - e, py)) / (2 * e);
-        gy = (sdfDir(px, py + e) - sdfDir(px, py - e)) / (2 * e);
-        const gl = Math.hypot(gx, gy) || 1; gx /= gl; gy /= gl;   // outward normal
-      }
-      put(x, y, -gx, -gy, litOf(gx, gy));                          // sample inward → the rim magnifies
-      if (sym) {
-        const mx = MW - 1 - x, my = MH - 1 - y;
-        if (mx !== x) put(mx, y, gx, -gy, litOf(-gx, gy));
-        if (my !== y) put(x, my, -gx, gy, litOf(gx, -gy));
-        if (mx !== x && my !== y) put(mx, my, gx, gy, litOf(-gx, -gy));
+    const cap = Math.min(W, H) / 2 - .5;
+    const normal = makeSDF(W, H, radii.map(r => Math.min(r + bevel * .45, cap)));
+    const light = lightOf(o.light);
+    const k = Math.min(density(), Math.sqrt(MAX_MAP_PX / (W * H)));
+    const mw = Math.max(2, Math.round(W * k)), mh = Math.max(2, Math.round(H * k));
+    const canvas = document.createElement('canvas');
+    canvas.width = mw; canvas.height = mh;
+    const ctx = canvas.getContext('2d');
+    const field = ctx.createImageData(mw, mh), lighting = ctx.createImageData(mw, mh);
+    const projection = o.live ? ctx.createImageData(mw, mh) : null;
+    const vec = field.data, env = lighting.data;
+    const size = Math.max(W, H);
+    // 中央区域不偏移采样点，只有底栏移动透镜另有可驱动的近轴放大场。
+    for (let y = 0; y < mh; ++y) {
+      const py = (y + .5) * H / mh;
+      for (let x = 0; x < mw; ++x) {
+        const px = (x + .5) * W / mw;
+        const idx = (y * mw + x) * 4;
+        if (projection) {
+          projection.data[idx] = 128 + (W / 2 - px) / size * 254;
+          projection.data[idx + 1] = 128 + (H / 2 - py) / size * 254;
+          projection.data[idx + 3] = 255;
+        }
+        vec[idx] = vec[idx + 1] = 128;
+        vec[idx + 3] = env[idx + 3] = 255;
+        const d = Math.max(0, -sdf(px, py));
+        if (d >= bevel) continue;
+        const f = d / step, a = Math.min(n - 1, Math.floor(f)), b = f - a;
+        const lerp = table => table[a] + (table[a + 1] - table[a]) * b;
+        let nx = normal(px + .5, py) - normal(px - .5, py);
+        let ny = normal(px, py + .5) - normal(px, py - .5);
+        const mag = Math.hypot(nx, ny) || 1;
+        nx /= mag; ny /= mag;
+        const amp = maxd ? lerp(m) / maxd : 0;
+        vec[idx] = 128 - nx * amp * 127;
+        vec[idx + 1] = 128 - ny * amp * 127;
+        const t = Math.max(0, (d / bevel - .24) / .76);
+        vec[idx + 2] = 255 * (1 - t * t * (3 - 2 * t));
+        const dot = nx * light[0] + ny * light[1];
+        const incidence = .18 + .82 * Math.max(0, dot) + .31 * Math.max(0, -dot);
+        env[idx] = 255 * lerp(shade);
+        env[idx + 1] = 255 * lerp(reflected) * incidence;
       }
     }
-    ctx.putImageData(img, 0, 0);
-    const url = c.toDataURL('image/png');
-    let url1 = '';
-    if (twoPass) { ctx.putImageData(img1, 0, 0); url1 = c.toDataURL('image/png'); }
-    lastInfo = { maxDisplacement: MAXD, bevel: B, mapSize: [MW, MH], radii: radii.slice(),
-                 map: url, mapInner: url1, split, twoPass, folds: o.slope > 1,
-                 // sampled every STEP px from the outer rim inward — enough to plot the edge
-                 profile: { step: STEP, m: Array.from(tab), edge: Array.from(edge), gain: Array.from(gains) } };
-    return { url, maxd: MAXD, inner: { url: url1, maxd: MAXD1 }, split, twoPass };
+    function imageData(img) {
+      ctx.putImageData(img, 0, 0);
+      return canvas.toDataURL('image/png');
+    }
+    const result = { url: imageData(field), environment: imageData(lighting), maxd,
+      zoom: projection ? imageData(projection) : null, size };
+    // canvas 的 GPU backing store 不需要留到 GC。
+    canvas.width = canvas.height = 1;
+    lastInfo = { maxDisplacement: maxd * o.refraction, bevel, mapSize: [mw, mh], radii: radii.slice(),
+      map: result.url, lightMap: result.environment, profile: { step, m: Array.from(m),
+        shade: Array.from(shade), reflected: Array.from(reflected) } };
+    return result;
   }
 
   const SVG = 'http://www.w3.org/2000/svg';
@@ -393,170 +213,111 @@
                  G: '0 0 0 0 0  0 1 0 0 0  0 0 0 0 0  0 0 0 1 0',
                  B: '0 0 0 0 0  0 0 0 0 0  0 0 1 0 0  0 0 0 1 0' };
 
-  /* Assemble a <filter>: map → blur → [inner displacement → ring blur (rule 4)] → outer displacement
-     (one pass per channel when dispersion > 0) → the edge profile, shade first then light.
-     `self` mode is displacement only (see notes).
-     The region is the element's own box (objectBoundingBox 0 0 1 1), not the pixel size the map was
-     built for: a feImage with no subregion of its own fills the region, and `preserveAspectRatio:
-     none` stretches the map to it — so an element that grows keeps its glass, stretched, until the
-     next rebuild (rule 6). The primitives stay in user space: blur radii and displacement scales
-     are pixels. */
+  /* SVG 滤镜范围跟随真实元素。primitiveUnits 保持 CSS px，DPR 由 Blink 换算。
+     先分别柔化中心和薄边。三通道分离仅作用于薄边，中心不参与混色。 */
   function buildFilter(id, map, o) {
     const f = prim('filter', { id, filterUnits: 'objectBoundingBox', primitiveUnits: 'userSpaceOnUse',
-                               x: 0, y: 0, width: 1, height: 1, 'color-interpolation-filters': 'sRGB' });
-    const image = (url, result) => {
-      const img = prim('feImage', { preserveAspectRatio: 'none', result });
+      x: 0, y: 0, width: 1, height: 1, 'color-interpolation-filters': 'sRGB' });
+    function node(name, attrs) { return f.appendChild(prim(name, attrs)); }
+    function image(url, result) {
+      const img = node('feImage', { preserveAspectRatio: 'none', result });
       img.setAttribute('href', url);
       img.setAttributeNS('http://www.w3.org/1999/xlink', 'xlink:href', url);
-      return img;
-    };
-    f.appendChild(image(map.url, 'map'));
-    const S = 2 * map.maxd;
-    if (o.self) {
-      f.appendChild(prim('feDisplacementMap', { in: 'SourceGraphic', in2: 'map', scale: S.toFixed(2),
-                                                xChannelSelector: 'R', yChannelSelector: 'G' }));
-      return f;
     }
-    const eb = (o.edgeBlur !== null && o.edgeBlur !== undefined) ? o.edgeBlur : o.blur;
-    const splitEdgeBlur = eb < o.blur - 0.05;
-    f.appendChild(prim('feGaussianBlur', { in: 'SourceGraphic', stdDeviation: o.blur, result: 'softA' }));
-    /* Rule 7: the backdrop handed to a reference filter stops dead at the element's box, so the blur
-       fades its outermost rows into transparency. The dispersion pass sums three premultiplied
-       images, which is only exact for opaque pixels — on those rows the alpha is clamped and the
-       colour comes out up to three times too bright: a white hairline along the rim whenever the
-       rim samples its own boundary, i.e. while the displacement is still near zero at the start of
-       a materialize ramp (one or two frames, caught on a frame-by-frame recording of the island).
-       feColorMatrix works on unpremultiplied colour, so pinning alpha to 1 here keeps the blurred
-       colour and simply drops the fade — the rows are extended, not darkened. */
-    f.appendChild(prim('feColorMatrix', { in: 'softA', type: 'matrix', values: '1 0 0 0 0  0 1 0 0 0  0 0 1 0 0  0 0 0 0 1', result: 'soft' }));
-    let dispSrc = 'soft';
-    if (splitEdgeBlur) {
-      if (eb > 0) {
-        f.appendChild(prim('feGaussianBlur', { in: 'SourceGraphic', stdDeviation: eb, result: 'edgeSoftA' }));
-        f.appendChild(prim('feColorMatrix', { in: 'edgeSoftA', type: 'matrix', values: '1 0 0 0 0  0 1 0 0 0  0 0 1 0 0  0 0 0 0 1', result: 'edgeSoft' }));
-      } else {
-        f.appendChild(prim('feColorMatrix', { in: 'SourceGraphic', type: 'matrix', values: '1 0 0 0 0  0 1 0 0 0  0 0 1 0 0  0 0 0 0 1', result: 'edgeSoft' }));
+    function matrix(input, values, result) {
+      node('feColorMatrix', { in: input, type: 'matrix', values, result });
+    }
+    // RGB 分离前钉住不透明度，否则预乘通道相加会在贴图边界产生白色细线。
+    // 最后一遍用原 SourceAlpha 裁切，兼容父玻璃内部的半透明 Backdrop Root。
+    function blur(input, radius, result) {
+      let source = input;
+      if (radius > 0) {
+        source = result + 'Blur';
+        node('feGaussianBlur', { in: input, stdDeviation: radius, edgeMode: 'duplicate', result: source });
       }
-      dispSrc = 'edgeSoft';
+      matrix(source, '1 0 0 0 0  0 1 0 0 0  0 0 1 0 0  0 0 0 0 1', result);
     }
-    let src = dispSrc, scale = S;
-    if (map.twoPass && o.smooth > 0) {                             // rule 4: inner pass, ring blur, then the outer pass
-      f.appendChild(image(map.inner.url, 'inner'));
-      f.appendChild(prim('feDisplacementMap', { in: dispSrc, in2: 'inner', scale: (2 * map.inner.maxd).toFixed(2),
-                                                xChannelSelector: 'R', yChannelSelector: 'G', result: 'bent' }));
-      f.appendChild(prim('feGaussianBlur', { in: 'bent', stdDeviation: o.smooth, result: 'bentSoft' }));
-      f.appendChild(prim('feColorMatrix', { in: 'inner', type: 'matrix', values: '0 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0 0 1 0 0', result: 'ring' }));
-      const inv = prim('feComponentTransfer', { in: 'ring', result: 'ringInv' });
-      inv.appendChild(prim('feFuncA', { type: 'table', tableValues: '1 0' }));
-      f.appendChild(inv);
-      f.appendChild(prim('feComposite', { in: 'bentSoft', in2: 'ring', operator: 'in', result: 'ringIn' }));
-      f.appendChild(prim('feComposite', { in: 'bent', in2: 'ringInv', operator: 'in', result: 'ringOut' }));
-      f.appendChild(prim('feComposite', { in: 'ringIn', in2: 'ringOut', operator: 'arithmetic', k1: 0, k2: 1, k3: 1, k4: 0, result: 'mid' }));
-      src = 'mid'; scale = S * map.split;
+    const project = (input, field, scale, result) => node('feDisplacementMap', {
+      in: input, in2: field, xChannelSelector: 'R', yChannelSelector: 'G',
+      scale: scale.toFixed(3), result
+    });
+    const composite = (a, b, operator, result) => node('feComposite', { in: a, in2: b, operator, result });
+    const add = (a, b, result) => node('feComposite', { in: a, in2: b, operator: 'arithmetic',
+      k1: 0, k2: 1, k3: 1, k4: 0, result });
+
+    image(map.url, 'field');
+    image(map.environment, 'env');
+    let incident = 'SourceGraphic';
+    if (map.zoom) {
+      image(map.zoom, 'projection');
+      project(incident, 'projection', map.size * .014 * o.refraction, 'magnified');
+      incident = 'magnified';
     }
-    /* Dispersion is a fixed number of pixels, not a share of the displacement: the refractive index
-       of glass differs between red and blue by a material constant, which has nothing to do with how
-       strong the lens is. A scale difference of 2·sep moves the sample by sep. */
-    if (o.dispersion > 0) {
-      const d2 = 2 * o.dispersion;
-      const scales = { R: scale - d2, G: scale, B: scale + d2 };
-      for (const ch of ['R', 'G', 'B']) {
-        f.appendChild(prim('feDisplacementMap', { in: src, in2: 'map', scale: scales[ch].toFixed(2),
-                                                  xChannelSelector: 'R', yChannelSelector: 'G', result: 'd' + ch }));
-        f.appendChild(prim('feColorMatrix', { in: 'd' + ch, type: 'matrix', values: ONLY[ch], result: 'c' + ch }));
-      }
-      f.appendChild(prim('feComposite', { in: 'cR', in2: 'cG', operator: 'arithmetic', k1: 0, k2: 1, k3: 1, k4: 0, result: 'cRG' }));
-      f.appendChild(prim('feComposite', { in: 'cRG', in2: 'cB', operator: 'arithmetic', k1: 0, k2: 1, k3: 1, k4: 0, result: 'glass' }));
+    blur(incident, o.blur, 'center');
+    const eb = o.edgeBlur == null ? o.blur : Math.min(o.edgeBlur, o.blur);
+    if (eb !== o.blur) blur(incident, eb, 'edge');
+    const sharp = eb !== o.blur ? 'edge' : 'center';
+    const base = 2 * map.maxd * o.refraction;
+    // 通道偏移沿局部法线，随表面斜率平滑归零。偏移量有上限，以免
+    // 调低折射时红色通道反向越过贴图边界，产生固定红蓝边。
+    const delta = Math.min(2 * o.dispersion, base * .64);
+    if (delta > .03) {
+      ['R', 'G', 'B'].forEach((ch, i) => {
+        project(sharp, 'field', base + (i - 1) * delta, 'ray' + ch);
+        matrix('ray' + ch, ONLY[ch], 'channel' + ch);
+      });
+      add('channelR', 'channelG', 'rg');
+      add('rg', 'channelB', 'bent');
     } else {
-      f.appendChild(prim('feDisplacementMap', { in: src, in2: 'map', scale: scale.toFixed(2),
-                                                xChannelSelector: 'R', yChannelSelector: 'G', result: 'glass' }));
+      project(sharp, 'field', base, 'bent');
     }
-    let glassOut = 'glass';
-    if (splitEdgeBlur) {
-      for (const [ch, row] of [['R', '1 0 0 0 0'], ['G', '0 1 0 0 0']]) {
-        f.appendChild(prim('feColorMatrix', { in: 'map', type: 'matrix',
-          values: `0 0 0 0 1  0 0 0 0 1  0 0 0 0 1  ${row}`, result: 'ebRg' + ch }));
-        const tf = prim('feComponentTransfer', { in: 'ebRg' + ch, result: 'ebM' + ch });
-        tf.appendChild(prim('feFuncA', { type: 'table', tableValues: '1 0 1' }));
-        f.appendChild(tf);
-      }
-      f.appendChild(prim('feComposite', { in: 'ebMR', in2: 'ebMG', operator: 'arithmetic', k1: 0, k2: 1, k3: 1, k4: 0, result: 'ebRaw' }));
-      const ebBoost = prim('feComponentTransfer', { in: 'ebRaw', result: 'ebRing' });
-      ebBoost.appendChild(prim('feFuncA', { type: 'linear', slope: 8, intercept: -0.08 }));
-      f.appendChild(ebBoost);
-      const ebInv = prim('feComponentTransfer', { in: 'ebRing', result: 'ebRingInv' });
-      ebInv.appendChild(prim('feFuncA', { type: 'table', tableValues: '1 0' }));
-      f.appendChild(ebInv);
-      f.appendChild(prim('feComposite', { in: 'glass', in2: 'ebRing', operator: 'in', result: 'ebIn' }));
-      f.appendChild(prim('feComposite', { in: 'soft', in2: 'ebRingInv', operator: 'in', result: 'ebOut' }));
-      f.appendChild(prim('feComposite', { in: 'ebIn', in2: 'ebOut', operator: 'arithmetic', k1: 0, k2: 1, k3: 1, k4: 0, result: 'glassMerged' }));
-      glassOut = 'glassMerged';
+    matrix('field', '0 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0 0 1 0 0', 'ring');
+    composite('bent', 'ring', 'in', 'rim');
+    composite('rim', 'center', 'over', 'transmitted');
+
+    // 微弱的能量损失和反射分开计算。反射取半径更大的入射环境色，
+    // 方向和角度由法线贴图决定，不绘制白色描边、渐变或固定高光。
+    matrix('env', '0 0 0 0 0  0 0 0 0 0  0 0 0 0 0  1 0 0 0 0', 'shade');
+    composite('shade', 'transmitted', 'over', 'shaded');
+    matrix('env', '0 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0 1 0 0 0', 'reflectivity');
+    blur('SourceGraphic', Math.max(3, o.blur * 2.2), 'ambient');
+    composite('ambient', 'reflectivity', 'in', 'localReflection');
+    composite('localReflection', 'shaded', 'over', 'glass');
+    let color = 'glass';
+    if (o.saturation !== 1) {
+      node('feColorMatrix', { in: color, type: 'saturate', values: o.saturation, result: 'tint' });
+      color = 'tint';
     }
-    /* The edge profile lives in the map's blue channel, signed around 128. Below neutral it darkens,
-       and it has to darken by *multiplying*: subtracting would drive an already dark backdrop
-       negative. feBlend multiply is used rather than feComposite arithmetic because arithmetic
-       multiplies alpha too, and dimming the backdrop's alpha punches a hole in it. */
-    f.appendChild(prim('feColorMatrix', { in: 'map', type: 'matrix',
-      values: '0 0 1 0 0  0 0 1 0 0  0 0 1 0 0  0 0 0 0 1', result: 'edgeRGB' }));   // RGB ← B, A ← 1
-    const sh = prim('feComponentTransfer', { in: 'edgeRGB', result: 'shadeLayer' });
-    for (const ch of ['R', 'G', 'B']) sh.appendChild(prim('feFunc' + ch, { type: 'table', tableValues: '0 1 1' }));
-    f.appendChild(sh);
-    f.appendChild(prim('feBlend', { in: glassOut, in2: 'shadeLayer', mode: 'multiply', result: 'shaded' }));
-    /* Saturation, inside the bevel ring only. Folding shows the same backdrop twice and dispersion
-       pulls the channels apart, which together muddy the colour along the rim; pulling saturation
-       down there cleans it without touching the centre (rule 1 of the recipe: never restyle what is
-       behind the glass). The ring mask needs no extra channel — the centre has zero displacement,
-       so |R − ½| + |G − ½| *is* the ring. */
-    let base = 'shaded';
-    if (Math.abs((o.sat || 1) - 1) > 0.08) {
-      for (const [ch, row] of [['R', '1 0 0 0 0'], ['G', '0 1 0 0 0']]) {
-        f.appendChild(prim('feColorMatrix', { in: 'map', type: 'matrix',
-          values: `0 0 0 0 1  0 0 0 0 1  0 0 0 0 1  ${row}`, result: 'rg' + ch }));   // RGB ← white, A ← that channel
-        const tf = prim('feComponentTransfer', { in: 'rg' + ch, result: 'ring' + ch });
-        tf.appendChild(prim('feFuncA', { type: 'table', tableValues: '1 0 1' }));      // |v − ½| × 2
-        f.appendChild(tf);
-      }
-      f.appendChild(prim('feComposite', { in: 'ringR', in2: 'ringG', operator: 'arithmetic', k1: 0, k2: 1, k3: 1, k4: 0, result: 'ring' }));
-      f.appendChild(prim('feColorMatrix', { in: 'shaded', type: 'saturate', values: o.sat, result: 'satd' }));
-      const inv = prim('feComponentTransfer', { in: 'ring', result: 'ringInv' });
-      inv.appendChild(prim('feFuncA', { type: 'table', tableValues: '1 0' }));
-      f.appendChild(inv);
-      f.appendChild(prim('feComposite', { in: 'satd', in2: 'ring', operator: 'in', result: 'satIn' }));
-      f.appendChild(prim('feComposite', { in: 'shaded', in2: 'ringInv', operator: 'in', result: 'satOut' }));
-      f.appendChild(prim('feComposite', { in: 'satIn', in2: 'satOut', operator: 'arithmetic', k1: 0, k2: 1, k3: 1, k4: 0, result: 'glassSat' }));
-      base = 'glassSat';
+    if (o.brightness !== 1) {
+      const v = o.brightness;
+      matrix(color, [v,0,0,0,0, 0,v,0,0,0, 0,0,v,0,0, 0,0,0,1,0].join(' '), 'light');
+      color = 'light';
     }
-    // Above neutral it is light the glass sends back, so it adds. The table takes the upper half;
-    // the linear pass after it is what `materialize` ramps.
-    f.appendChild(prim('feColorMatrix', { in: 'map', type: 'matrix',
-      values: '0 0 0 0 1  0 0 0 0 1  0 0 0 0 1  0 0 1 0 0', result: 'litA' }));      // RGB ← white, A ← B
-    const lt = prim('feComponentTransfer', { in: 'litA', result: 'litHalf' });
-    lt.appendChild(prim('feFuncA', { type: 'table', tableValues: '0 0 1' }));
-    f.appendChild(lt);
-    const lg = prim('feComponentTransfer', { in: 'litHalf', result: 'litLayer' });
-    lg.appendChild(prim('feFuncA', { type: 'linear', slope: 1, intercept: 0 }));
-    f.appendChild(lg);
-    f.appendChild(prim('feComposite', { in: 'litLayer', in2: base, operator: 'over' }));
+    composite(color, 'SourceAlpha', 'in', 'surface');
     return f;
   }
 
-  /* The sharp outer line is CSS, not filter: feImage downsamples large maps and Chromium samples the
-     bent picture nearest-neighbour, and a half-pixel line survives neither. Inset shadows are drawn
-     on the element itself, so they stay crisp and follow border-radius for free — and they show up
-     in Safari and Firefox too, which get no refraction at all. */
-  function edgeShadow(o) {
-    let a = o.edge;
-    if (a <= 0) return 'none';
-    let isDark = false;
-    try { isDark = document.documentElement.getAttribute('data-theme') === 'dark'; } catch (_) {}
-    if (isDark) a *= 0.18; // OLED Dark Mode: whisper-subtle crystal hairline instead of chalky white ring
-    const rad = o.light * Math.PI / 180, dx = Math.sin(rad).toFixed(2), dy = (-Math.cos(rad)).toFixed(2);
-    return [
-      `inset 0 0 0 .5px rgba(255,255,255,${(0.72 * a).toFixed(3)})`,
-      `inset ${dx}px ${dy}px 0 .5px rgba(255,255,255,${(0.55 * a).toFixed(3)})`,
-      `inset 0 0 0 1.5px rgba(0,0,0,${(isDark ? 0.42 : 0.16 * a).toFixed(3)})`,
-      `inset 0 0 6px 2px rgba(255,255,255,${(0.06 * a).toFixed(3)})`,
-    ].join(',');
+  // 交互时只改变取样距离。材料图和背景本身不经 JS，适用于拖动和弹簧回位。
+  function drive(el, energy) {
+    const st = bound.get(el);
+    if (!st || !st.opts.live) return;
+    st.energy = Math.max(0, Math.min(+energy || 0, 1));
+    const rec = filters.get(st.key);
+    if (!rec) return;
+    if (!rec.rays) {
+      const green = rec.el.querySelector('[result="rayG"]');
+      const center = green ? +green.getAttribute('scale') : null;
+      rec.rays = Array.from(rec.el.querySelectorAll('feDisplacementMap')).map(n => {
+        const s = +n.getAttribute('scale');
+        const zoom = n.getAttribute('result') === 'magnified';
+        const variation = zoom ? s * 3.1 : s * .14 + (center === null ? 0 : (s - center) * .36);
+        return { n, s, variation };
+      });
+    }
+    for (const ray of rec.rays) {
+      const scale = (ray.s + ray.variation * st.energy).toFixed(3);
+      if (ray.n.getAttribute('scale') !== scale) ray.n.setAttribute('scale', scale);
+    }
   }
 
   /* Corner radii in px. Computed values may be "16px", "50%" or "16px 20px" (elliptical — the
@@ -584,22 +345,18 @@
     return [Math.round(W), Math.round(H)];
   }
 
-  /* A map depends only on geometry + bevel + thickness + light, so a filter rebuilt for a new blur
-     or rim reuses it. Sizes go into buckets so that near-identical elements — a column of chat
-     bubbles, say — share one map. The radii are *not* rescaled to match: pre-scaling them would put
-     the element's own width back into the key and defeat the whole thing. feImage squeezes the map
-     by up to QZ instead, which shrinks the outline by under half a pixel at ordinary radii. */
+  // 精确共享同尺寸的法线场，修改色散、模糊或亮度时可直接复用。
   function acquireMap(W, H, radii, o) {
-    const BW = qz(W), BH = qz(H);
-    const br = radii.map((r) => +r.toFixed(2));                    // quantised so the key and the map agree
-    const key = `${BW}x${BH}|${br.join(',')}|${o.bevel}|${o.thickness}|${o.slope}|${o.shape}|${o.shade}|${o.rim}|${o.edgeW}|${o.light}`;
+    const br = radii.map(r => +r.toFixed(2));
+    const key = [W, H, density(), br.join(','), o.bevel, o.thickness, o.slope, o.shape,
+      o.shade, o.rim, o.edgeW, o.light, o.curvature, o.fresnel, o.live].join('|');
     let rec = maps.get(key);
     if (rec) idleMaps.delete(key);
     else {
-      rec = buildMap(BW, BH, br, o);
+      rec = buildMap(W, H, br, o);
       rec.refs = 0; rec.key = key;
       maps.set(key, rec);
-      lastInfo.radii = radii.slice();          // report the element's own radii, not the bucketed ones
+      lastInfo.radii = radii.slice();
       if (typeof o.onBuild === 'function') o.onBuild(lastInfo);
     }
     rec.refs++;
@@ -620,9 +377,14 @@
     if (!rec) {
       const id = 'hyalite-' + (++seq);
       const map = acquireMap(W, H, radii, o);
-      rec = { id, refs: 0, el: buildFilter(id, map, o), mapKey: map.key };
-      ensureHost().appendChild(rec.el);
-      filters.set(key, rec);
+      try {
+        rec = { id, refs: 0, el: buildFilter(id, map, o), mapKey: map.key };
+        ensureHost().appendChild(rec.el);
+        filters.set(key, rec);
+      } catch (error) {
+        releaseMap(map.key);
+        throw error;
+      }
     }
     rec.refs++;
     return rec;
@@ -633,7 +395,7 @@
     if (--rec.refs <= 0) { rec.el.remove(); filters.delete(key); releaseMap(rec.mapKey); }
   }
 
-  const setFallback = (el, st) => el.style.setProperty(VAR, st.opts.self ? 'none' : `blur(${st.opts.blur}px)`);
+  const setFallback = (el, st) => el.style.setProperty(VAR, `blur(${st.opts.blur}px)`);
   const reducedMotion = () => { try { return matchMedia('(prefers-reduced-motion: reduce)').matches; } catch (e) { return false; } };
 
   /* (Re)build for the current geometry and point the element at its filter. `ramp` > 0 animates in. */
@@ -641,56 +403,63 @@
     const st = bound.get(el);
     if (!st) return;
     const [W, H] = sizeOf(el);
-    if (W < 4 || H < 4) return;                       // not laid out yet / hidden
+    st.w = W; st.h = H;
+    // 极长日志等只使用浏览器原生柔化，避免合成器分配超出单张纹理上限的多遍中间表面。
+    const scale = root.devicePixelRatio || 1;
+    if (W < 4 || H < 4 || Math.max(W, H) * scale > 8192 || W * H * scale * scale > 16777216) {
+      if (st.key) release(st.key);
+      st.key = '';
+      setFallback(el, st);
+      return;
+    }
     const radii = radiiOf(el, W, H);
     const o = st.opts;
     const eb = (o.edgeBlur !== null && o.edgeBlur !== undefined) ? o.edgeBlur : o.blur;
-    const key = `${W}x${H}|${radii.join(',')}|${o.bevel}|${o.thickness}|${o.slope}|${o.shape}|${o.shade}|${o.rim}|${o.edgeW}|${o.sat}|${o.blur}|${eb}|${o.dispersion}|${o.light}|${o.smooth}|${o.self ? 'self' : 'back'}`;
-    st.w = W; st.h = H;
+    const key = [W, H, density(), radii.join(','), o.bevel, o.thickness, o.slope, o.shape, o.shade,
+      o.rim, o.edgeW, o.curvature, o.fresnel, o.refraction, o.blur, eb, o.dispersion,
+      o.light, o.saturation, o.brightness, (o.live || o.materialize) ? st.uid : 'shared'].join('|');
     let rec;
     if (key === st.key) rec = filters.get(key);       // same geometry (e.g. back from a settle): just re-point
     else { rec = acquire(key, W, H, radii, o); if (st.key) release(st.key); st.key = key; }
     if (!rec) return;
-    const es = o.self ? '' : edgeShadow(o);
-    if (es && es !== 'none') el.style.setProperty(VAR_EDGE, es);
-    else el.style.removeProperty(VAR_EDGE);
-    if (ramp > 0 && !reducedMotion()) materialize(el, st, rec, ramp);
-    else el.style.setProperty(VAR, `url(#${rec.id})`);
+    if (o.live) drive(el, st.energy);
+    el.style.setProperty(VAR, `url(#${rec.id})`);
+    if (ramp > 0) transition(el, true);
+    else if (o.materialize && st.phase !== 1) renderPhase(rec, st.phase);
   }
 
-  /* Materialize: Apple's glass doesn't fade in, its lensing ramps up. Displacement and rim light go
-     from 0 to target together on a private clone of the shared filter, then the element switches to
-     the shared one. Blur is left alone — keep the pre-attach fallback at the same blur, or the
-     element will "pull focus". */
-  function materialize(el, st, rec, ms) {
-    const tmp = rec.el.cloneNode(true);
-    tmp.id = `${rec.id}-m${++seq}`;
-    const dms = Array.from(tmp.querySelectorAll('feDisplacementMap')).map((n) => ({ n, s: +n.getAttribute('scale') }));
-    // the light is the linear pass after the half-table; the shade is the three tables that multiply
-    const litN = tmp.querySelector('[result="litLayer"] feFuncA');
-    const shadeN = Array.from(tmp.querySelectorAll('[result="shadeLayer"] > *'));
-    dms.forEach(({ n }) => n.setAttribute('scale', '0'));
-    if (litN) litN.setAttribute('slope', '0');
-    shadeN.forEach((n) => n.setAttribute('tableValues', '1 1 1'));   // 1 = multiply by one = no shade
-    ensureHost().appendChild(tmp);
-    el.style.setProperty(VAR, `url(#${tmp.id})`);
-    const key = st.key;
-    let t0 = -1;      // taken from the first frame's own clock: a rAF timestamp can trail performance.now(), and a negative t would flip the displacement outward for a frame
-    const step = (now) => {
-      // rebuilt or detached meanwhile: whoever did that owns the variable now
-      if (bound.get(el) !== st || st.key !== key) { tmp.remove(); return; }
-      if (t0 < 0) t0 = now;
-      const t = Math.min(1, (now - t0) / ms), k = 1 - Math.pow(1 - t, 3);
-      dms.forEach(({ n, s }) => n.setAttribute('scale', (s * k).toFixed(2)));
-      if (litN) litN.setAttribute('slope', k.toFixed(3));
-      shadeN.forEach((n) => n.setAttribute('tableValues', `${(1 - k).toFixed(3)} 1 1`));
-      if (t < 1) requestAnimationFrame(step);
-      else { el.style.setProperty(VAR, `url(#${rec.id})`); tmp.remove(); }
+  // 弹层滤镜独立于同尺寸卡片。中断时从当前样本的折射率和柔化范围继承。
+  function renderPhase(rec, k) {
+    if (!rec.optics) {
+      rec.optics = Array.from(rec.el.querySelectorAll('feDisplacementMap,feGaussianBlur')).map(n => {
+        const ray = n.hasAttribute('scale');
+        const name = ray ? 'scale' : 'stdDeviation';
+        return { n, name, ray, value: +n.getAttribute(name) };
+      });
+    }
+    for (const { n, name, ray, value } of rec.optics) {
+      n.setAttribute(name, (value * (ray ? k : .73 + .27 * k)).toFixed(3));
+    }
+  }
+  function transition(el, reveal) {
+    const st = bound.get(el);
+    if (!st || !st.opts.materialize) return;
+    if (st.frame) cancelAnimationFrame(st.frame);
+    const from = st.phase, to = reveal ? 1 : 0;
+    const ms = reducedMotion() ? 0 : st.opts.materialize * Math.abs(to - from);
+    const start = performance.now();
+    const step = now => {
+      if (bound.get(el) !== st) return;
+      const t = ms ? Math.max(0, Math.min(1, (now - start) / ms)) : 1;
+      st.phase = to + (from - to) * Math.pow(1 - t, 3);
+      const rec = filters.get(st.key);
+      if (rec) renderPhase(rec, st.phase);
+      st.frame = t < 1 ? requestAnimationFrame(step) : 0;
     };
-    requestAnimationFrame(step);
+    step(start);
   }
 
-  /* Size changes (rule 6: the glass stays on throughout — the region follows the element, so the
+  /* Size changes (the region follows the element, so the
      current map is stretched until the rebuild). settle > 0 coalesces: one rebuild, `settle` ms
      after the last change. settle = 0 is live: the first change of a burst rebuilds right here,
      inside the ResizeObserver callback — that runs after layout and before paint, so the frame that
@@ -722,10 +491,11 @@
 
   function attach(el, opts, watcher) {
     if (bound.has(el) || !supported()) return;      // unsupported: write nothing, the CSS fallback wins
-    const st = { key: '', opts: sanitize(Object.assign({}, DEFAULTS, opts || {})), ro: null, timer: 0, pending: false,
+    const st = { key: '', uid: ++seq, energy: 0, opts: sanitize(Object.assign({}, DEFAULTS, opts || {})), ro: null, timer: 0, pending: false,
                  last: 0, w: 0, h: 0, watcher: watcher || null };
+    st.phase = st.opts.materialize && !st.opts.alreadyShown ? 0 : 1;
     bound.set(el, st);
-    apply(el, st.opts.materialize);
+    apply(el, st.phase === 0 ? st.opts.materialize : 0);
     st.ro = new ResizeObserver(() => onResize(el));
     st.ro.observe(el);
   }
@@ -733,10 +503,10 @@
     const st = bound.get(el);
     if (!st) return;
     if (st.ro) st.ro.disconnect();
+    if (st.frame) cancelAnimationFrame(st.frame);
     if (st.timer) clearTimeout(st.timer);
     if (st.key) release(st.key);
     el.style.removeProperty(VAR);
-    el.style.removeProperty(VAR_EDGE);
     bound.delete(el);
   }
   /* Force a rebuild (e.g. after a border-radius change that did not change the size) */
@@ -830,12 +600,8 @@
   }
   const info = () => lastInfo;
 
-  /* CSS.supports says yes on Firefox too, but Firefox paints the element unfiltered for
-     backdrop-filter:url() and Safari keeps only the blur. So we also require a Chromium engine
-     (Chrome, Edge, Arc, Brave, Electron…). That sniff is a snapshot of September 2026 and there is
-     no way to read back what a backdrop filter painted, so it needs an escape hatch: WebKit has an
-     implementation in review, and the day it ships `Hyalite.force(true)` or `<html data-hyalite="force">`
-     turns the engine on without editing this file. `force(null)` goes back to sniffing. */
+  /* CSS.supports 只验证语法。Safari、Firefox 和 iOS 包壳浏览器不能可靠
+     合成 SVG 背景滤镜，退回原生 blur。content:// 中 userAgentData 可能为空。 */
   let supportedMemo = null, forced = null;
   const supported = () => {
     if (forced !== null) return forced;
@@ -844,16 +610,16 @@
       const flag = document.documentElement.getAttribute('data-hyalite');
       if (flag === 'force' || flag === 'off') return (supportedMemo = flag === 'force');
       const css = CSS.supports('backdrop-filter', 'url(#x)') || CSS.supports('-webkit-backdrop-filter', 'url(#x)');
-      const uad = navigator.userAgentData;
-      const chromium = uad && uad.brands ? uad.brands.some((b) => /Chromium/i.test(b.brand))
-                     : /Chrome\/\d+/.test(navigator.userAgent) && /Google Inc/.test(navigator.vendor || '');
-      supportedMemo = !!(css && chromium);
-    } catch (e) { supportedMemo = false; }
+      const data = navigator.userAgentData;
+      const blink = (data && data.brands && data.brands.some(b => /Chromium/i.test(b.brand)))
+        || /(?:Chrome|Chromium|EdgA?)\/\d+/.test(navigator.userAgent);
+      supportedMemo = !!(css && blink && root.ResizeObserver);
+    } catch (_) { supportedMemo = false; }
     return supportedMemo;
   };
   function force(v) { forced = (v === null || v === undefined) ? null : !!v; supportedMemo = null; return supported(); }
 
-  const API = { watch, unwatch, attach, detach, refresh, setOpts, info, supported, force, DEFAULTS, version: '0.5.0' };
+  const API = { drive, transition, watch, unwatch, attach, detach, refresh, setOpts, info, supported, force, DEFAULTS, version: '0.5.0' };
   root.Hyalite = API;
   if (typeof module !== 'undefined' && module.exports) module.exports = API;
 })(typeof window !== 'undefined' ? window : globalThis);

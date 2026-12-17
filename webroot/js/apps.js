@@ -318,11 +318,11 @@ function ifaceChips() {
   var out = [];
   var hsAct = S.hotspot && S.hotspot.active === true;
   if (hsAct && d.ap_iface && !/^(vgate|veth|tun|ppp|dummy|lo)/i.test(d.ap_iface)) {
-    out.push('<span class="chip" title="当前热点接口">' + esc(d.ap_iface) + ' · 热点</span>');
+    out.push('<span class="chip" data-optic="off" title="当前热点接口">' + esc(d.ap_iface) + ' · 热点</span>');
   }
   d.ifaces.filter(function (x) { return x.eligible; }).slice(0, 6).forEach(function (x) {
     var k = /^(rmnet|ccmni)/.test(x.name) ? ' · 移动网络' : /^wlan/.test(x.name) ? ' · WiFi' : /^eth/.test(x.name) ? ' · 以太网' : '';
-    out.push('<span class="chip' + (verified && x.capture_open === true ? ' on' : '') + '" title="' +
+    out.push('<span class="chip' + (verified && x.capture_open === true ? ' on' : '') + '" data-optic="off" title="' +
       (verified && x.capture_open === true ? '接口已打开' : '候选接口') + ' · 接收计数 ' + bytes(x.rx_bytes) + '">' + esc(x.name) + k + '</span>');
   });
   return out.length ? '<div class="chips" data-mkey="app-ifaces">' + out.join('') + '</div>' : empty;
@@ -358,7 +358,7 @@ function appMatchQuery(text) {
   return String(text || '').toLowerCase().indexOf(q) >= 0;
 }
 function appsSearchBarHtml(ph) {
-  return '<label class="glass search app-search-bar" style="margin:8px 0 10px">' + ico('search') +
+  return '<label class="glass search app-search-bar">' + ico('search') +
     '<input id="app-q" type="search" placeholder="' + esc(ph || '搜索活跃应用名称 · 包名 · UID') + '" value="' + esc(S.appQ || '') + '" autocomplete="off"></label>';
 }
 function appsSub() {
@@ -454,13 +454,33 @@ function appsSub() {
       '<div class="btns" style="flex-wrap:wrap"><button class="btn sec press" data-act="rules-update">检查在线更新</button><button class="btn dan press" data-act="rules-reset">恢复内置</button></div><div class="out" id="rules-out" hidden></div></div></div></div></div>';
 }
 
+
+// Prefer an application-family pictogram over an ambiguous first letter. The
+// label remains the authoritative identity, including unknown/system UIDs.
+var appGlyphs = [
+  [/微信|wechat|tencent\.mm/i, '#09845e', 'M16 13a7 7 0 1 0-10 3l-1 3 4-2m12-1a5 5 0 1 0-3 4.6L21 22l-.7-3.5Z M7 9h.1M11.4 9h.1'],
+  [/telegram|电报/i, '#0980ae', 'M3 10.5 21 3l-4 18-6-5-3 3v-5Zm5 3.5L17 7l-6 9'],
+  [/哔哩|bilibili/i, '#ce4876', 'm8 3 4 4 4-4M6 7h12q3 0 3 3v7q0 3-3 3H6q-3 0-3-3v-7q0-3 3-3ZM8 12v3m8-3v3'],
+  [/抖音|douyin|aweme|音乐|music/i, '#5a48bb', 'M10 17V6l10-2v11m-10 2a3 3 0 1 1-3-3h3m10 1a3 3 0 1 1-3-3h3M10 10l10-2'],
+  [/youtube|netflix|视频|video/i, '#ca3949', 'M5 5h14q3 0 3 3v8q0 3-3 3H5q-3 0-3-3V8q0-3 3-3Zm5 4 5 3-5 3Z'],
+  [/浏览器|chrome|browser|firefox/i, '#1766c7', 'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0ZM3 12h18m-9-9q-8 9 0 18 8-9 0-18Z'],
+  [/原神|steam|王者|和平精英|game/i, '#285882', 'M5 18q-3 2-3-1l2-9q.5-3 4-2l4 1 4-1q3-1 4 2l2 9q0 3-3 1l-3-3H8ZM6 11h4m-2-2v4m7-1h.2m2-2h.2'],
+  [/会议|zoom|meet/i, '#106cbf', 'M5 6h8q2 0 2 2v8q0 2-2 2H5q-2 0-2-2V8q0-2 2-2Zm10 4 6-3v10l-6-3'],
+  [/QQ|消息|chat/i, '#177caf', 'M21 11a9 8 0 0 1-10 8l-6 2 .8-4a9 8 0 1 1 15.2-6ZM8 10h8m-8 4h4']
+];
+function appGlyph(name, pkg) {
+  var hit = appGlyphs.find(function (row) {return row[0].test(name+' '+(pkg||''));});
+  var color = hit ? hit[1] : appColor(pkg || name);
+  var mark = hit ? '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"><path d="' + hit[2] + '"/></svg>' : esc(Array.from(name)[0] || '?');
+  return '<span class="appi" aria-hidden="true" style="--app-color:' + color + '">' + mark + '</span>';
+}
 function appRow(r, mx) {
-  var a = r.a, key = 'app' + r.uid, nm = r.name, c = appColor(a.pkg || nm);
+  var a = r.a, key = 'app' + r.uid, nm = r.name;
   var isExcl = !!(a.flywheel_excluded || (a.pkg && S.cfg && Array.isArray(S.cfg.flywheel_exclude_user) && S.cfg.flywheel_exclude_user.indexOf(a.pkg) >= 0));
   var snis = (a.top_snis || []).slice(0, 6), rules = (a.top_rules || []).slice(0, 4), hits = a.rule_hit_counts || {};
   var val = r.bytes ? bytes(r.bytes) : num(a.total_conns) + ' 次';
   return '<div class="row-wrap' + (S.open[key] ? ' open' : '') + '" data-foldkey="' + esc(key) + '"><button class="row-h" data-act="fold" data-key="' + esc(key) + '">' +
-    '<span class="appi" style="background:' + c + ';background:linear-gradient(145deg,' + c + ',color-mix(in srgb,' + c + ' 60%,#000))">' + esc(nm.charAt(0).toUpperCase()) + '</span>' +
+    appGlyph(nm,a.pkg) +
     '<span class="tx"><div class="dev-name" style="font-size:14.5px"><span class="nm">' + esc(nm) + '</span>' + (isExcl ? '<span class="badge b-gray">已排除代理</span>' : '') + '</div>' +
       (r.bytes ? '<div class="bar1"><i style="width:' + Math.max(2, r.bytes / mx * 100).toFixed(1) + '%"></i></div>' : '<div class="s">' + (a.last_seen ? '最近 ' + ago(a.last_seen) : '') + '</div>') + '</span>' +
     '<span style="text-align:right"><div class="num" style="font-size:13px;font-weight:700">' + val + '</div><div style="font-size:11px;color:var(--text-3)">' + num(a.active_conns) + ' 连接</div></span>' + ico('chev', 'chev') + '</button>' +

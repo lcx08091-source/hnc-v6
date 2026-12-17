@@ -1,0 +1,619 @@
+/*
+ * 极简精密 · 速率采样图与设备明细表
+ * 默认主题沿用持久化值 default，根元素不带 data-style。所有实体面、字色、留白均在此定义。
+ * 组件不以壁纸为对比色来源，即使使用亮色照片也保留读数、状态与表格的分隔。
+ */
+:root:not([data-style]) {
+  --font:Inter,"Helvetica Neue",Arial,"Noto Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif;
+  --mono:"SFMono-Regular","Roboto Mono",Consolas,"Liberation Mono",monospace;
+  --bg:#f7f8f9;
+  --card:#fff; --card-bg:var(--card); --card-2:var(--card); --card-solid:var(--card);
+  --text-1:#15171b; --text-2:#494e58; --text-3:#616772; --text-4:#999fa9;
+  --stroke:#e1e3e7; --stroke-2:#ccd0d7; --divider:#e9eaed;
+  --input:#f2f3f5; --lg-sub:var(--input);
+  --theme-accent:#3f50cf; --ink-brand:var(--theme-accent); --blue:var(--ink-brand);
+  --rx:var(--ink-brand); --tx:var(--text-2);
+  --chart-0:#424ec0; --chart-1:#228881; --chart-2:#a88043; --chart-3:#7985da;
+  --chart-4:#3c516a; --chart-5:#b46d7c; --chart-6:#607da8; --chart-7:#989ca7;
+  --green:#17865c; --red:#c9343c; --orange:#ab6500;
+  --badge-acc:#3443ad; --badge-acc-bg:#edeffe;
+  --badge-ok:#00704b; --badge-ok-bg:#e5f5ef;
+  --badge-warn:#8c5200; --badge-warn-bg:#fff1dc;
+  --badge-red:#af2430; --badge-red-bg:#feecec;
+  --badge-gray:var(--text-2); --badge-gray-bg:var(--input);
+  --scrim:rgb(18 20 26 / .32);
+  --r-lg:9px; --r-md:6px; --panel-radius:var(--r-lg); --control-radius:var(--r-md);
+  --shadow:none; --shadow-2:none; --shadow-3:0 8px 25px rgb(10 15 25 / .13);
+  --page-pad:clamp(10px,3.2vw,20px); --pr-gap:clamp(11px,3.6vw,18px);
+  --pr-selected:#f0f2fc;
+  font-variant-numeric:tabular-nums;
+}
+:root:not([data-style])[data-theme="dark"] {
+  --bg:#101113; --card:#191a1d;
+  --text-1:#f4f5f7; --text-2:#c3c5ce; --text-3:#a2a6b2; --text-4:#858a96;
+  --stroke:#303238; --stroke-2:#45474e; --divider:#2c2e34; --input:#24262b;
+  --theme-accent:#a7afff; --green:#41ca98; --red:#ff6d77; --orange:#ffba56;
+  --chart-0:#a4acff; --chart-1:#58c3b6; --chart-2:#d5b37d; --chart-3:#6777dd;
+  --chart-4:#7a9bba; --chart-5:#df9bab; --chart-6:#5e7dbd; --chart-7:#a8adb8;
+  --badge-acc:#bec4ff; --badge-acc-bg:#2c3050;
+  --badge-ok:#67ddb4; --badge-ok-bg:#123529;
+  --badge-warn:#f7c081; --badge-warn-bg:#402e16;
+  --badge-red:#ff9099; --badge-red-bg:#47242a;
+  --scrim:rgb(0 0 0 / .56); --shadow-3:0 8px 25px rgb(0 0 0 / .22);
+  --pr-selected:#272a40;
+}
+:root:not([data-style]) .mesh { display:none }
+:root:not([data-style]) body { font-size:14px }
+/* 调光层继续由壁纸管理器控制。将图像及其调光结果叠回纸面，保护无卡片区域的文字。 */
+:root:not([data-style])[data-has-wp="1"] #hnc-wallpaper { opacity:.16 }
+:root:not([data-style])[data-has-wp="1"] { --text-3:var(--text-2) }
+:root:not([data-style]) #pages .page { padding-top:12px }
+:root:not([data-style]) #pages .page::before {
+  padding:5px 0 0; font:700 23px/1.25 var(--font); letter-spacing:-.025em
+}
+:root:not([data-style]) #pages :is(.wrap,.cols,.subview,.v6-shell,.v6-grid) { gap:12px }
+:root:not([data-style]) .glass {
+  border:1px solid var(--stroke); background:var(--card); border-radius:var(--r-lg); box-shadow:none
+}
+:root:not([data-style]) :is(.num,.mono,.v6-mono-badge,.dev-rate,.axis,.hbar .v,.pu-sim .v) {
+  font-family:var(--mono); font-variant-numeric:tabular-nums slashed-zero; letter-spacing:-.025em
+}
+:root:not([data-style]) :is(.sec:not(.btn),.dsec) { padding-inline:0; color:var(--text-1); font-size:14px }
+:root:not([data-style]) :is(.sec small,.note,.row .s,.row-h .s,.pu-ns,.dev-meta) {
+  color:var(--text-3); font-weight:400; line-height:1.55
+}
+:root:not([data-style]) :is(.note.err,.hint-a.danger) { color:var(--badge-red) }
+:root:not([data-style]) :is(.note.warn,.hint-a.warn) { color:var(--badge-warn) }
+:root:not([data-style]) .gi {
+  width:23px; height:23px; background:none; color:var(--text-2); box-shadow:none; border-radius:0
+}
+:root:not([data-style]) .gi.red { color:var(--badge-red) }
+:root:not([data-style]) :is(.gi,.av,.hbtn,.tool-rack) svg { stroke-linecap:round; stroke-width:1.7 }
+:root:not([data-style]) :is(.gi,.av,.hbtn) svg [fill-opacity^=".1"] { fill-opacity:0 }
+:root:not([data-style]) :is(.badge,.v6-seg-cnt,.dtag,.v6-mono-badge,.cn .p,.dev-apps .a,.fg-mini-tag) {
+  border-radius:4px; padding:2px 5px; font-size:10.5px; line-height:1.35; font-weight:550
+}
+:root:not([data-style]) :is(.v6-dot,.breathe) { box-shadow:none; animation:none }
+
+/* 顶栏以细分隔线将状态和工具分开。 */
+:root:not([data-style]) .header {
+  min-height:54px; gap:2px; padding-inline:max(var(--page-pad),env(safe-area-inset-left),calc(50% - 590px));
+  padding-block:4px; border-bottom:1px solid var(--stroke); background:var(--card); box-shadow:none
+}
+:root:not([data-style]) .header .brand { flex:none; margin-right:6px }
+:root:not([data-style]) .header .brand-title {
+  font:800 19px/1 var(--font); letter-spacing:-.05em; color:var(--text-1); gap:5px
+}
+:root:not([data-style]) .header .brand-title svg { color:var(--text-1); width:21px }
+:root:not([data-style]) .header #sig-pill {
+  font-size:11.5px; padding:0 4px; gap:5px; margin-right:auto; color:var(--text-2); background:none
+}
+:root:not([data-style]) .header #sig-pill svg { color:var(--text-1); width:14px }
+:root:not([data-style]) #mode-pill:not([hidden]) {
+  display:inline-flex; align-items:center; justify-content:center; min-height:36px; padding:0 5px;
+  margin-inline:auto 4px; font-size:11px; color:var(--text-2); font-weight:550; background:none
+}
+:root:not([data-style]) .header .hbtn {
+  width:42px; height:42px; min-width:0; flex:0 0 42px; border:0;
+  color:var(--text-1); background:none; box-shadow:none; border-radius:var(--r-md)
+}
+:root:not([data-style]) .header .hbtn svg { width:20px; height:20px }
+:root:not([data-style]) .header .hbadge {
+  right:-1px; top:1px; font:600 10px/15px var(--mono); min-width:15px; height:15px;
+  padding-inline:3px; background:#c83240; box-shadow:0 0 0 1.5px var(--card)
+}
+@media (max-width:369px) {
+  :root:not([data-style]) .header .hbtn { flex-basis:36px }
+  :root:not([data-style]) .header .brand-title { font-size:17px }
+  :root:not([data-style]) #mode-pill:not([hidden]) { margin-inline:0 2px }
+}
+
+/* 顶端速率读数与曲线共用一行，背景只标出真实离散采样。 */
+:root:not([data-style]) .net-overview {
+  display:grid; grid-template-columns:minmax(114px,37%) minmax(0,1fr); align-items:center;
+  padding:0 var(--pr-gap); gap:10px 8px
+}
+:root:not([data-style]) .net-overview > :is(.net-head,#hero-spark-hud,.net-feedback) {
+  grid-column:1/-1; margin:0
+}
+:root:not([data-style]) .net-head {
+  min-height:39px; border-bottom:1px solid var(--divider); font-size:12px; gap:6px
+}
+:root:not([data-style]) .net-head .net-online { gap:4px }
+:root:not([data-style]) .net-head .breathe { width:6px; height:6px; margin-right:3px }
+:root:not([data-style]) #h-on { font:700 14px var(--mono); color:var(--text-1) }
+:root:not([data-style]) #fresh { font-size:11px; color:var(--text-3); line-height:1.4 }
+:root:not([data-style]) .net-rates { margin:0; display:grid; grid-template-columns:1fr; gap:9px }
+:root:not([data-style]) .net-rates > div { padding:0; min-width:0 }
+:root:not([data-style]) .net-rates .net-label {
+  color:var(--rx); font:550 11px/1.25 var(--font); letter-spacing:.025em; gap:3px
+}
+:root:not([data-style]) .net-rates > div+div .net-label { color:var(--tx) }
+:root:not([data-style]) .net-rates .net-label svg { width:13px; height:13px }
+:root:not([data-style]) .net-readout { display:flex; align-items:baseline; gap:5px; margin-top:1px }
+:root:not([data-style]) .net-readout b.num {
+  color:var(--text-1); font:650 clamp(21px,6.4vw,28px)/1.13 var(--mono); letter-spacing:-.055em
+}
+:root:not([data-style]) .net-readout small { font:500 11px/1.1 var(--mono); color:var(--text-3) }
+:root:not([data-style]) #spark { width:100%; height:100px; background:none; touch-action:pan-y; cursor:crosshair }
+:root:not([data-style]) #spark .pr-grid { fill:none; stroke:var(--stroke); stroke-dasharray:2 3 }
+:root:not([data-style]) #spark .pr-line { fill:none; stroke:currentColor; stroke-width:1.7; stroke-linejoin:round }
+:root:not([data-style]) #spark .pr-line circle { fill:currentColor; stroke:var(--card); stroke-width:1 }
+:root:not([data-style]) #spark .pr-area { fill:currentColor; fill-opacity:.09; stroke:none }
+:root:not([data-style]) #spark .pr-receive { color:var(--rx) }
+:root:not([data-style]) #spark .pr-send { color:var(--tx) }
+:root:not([data-style]) #spark .pr-probe { pointer-events:none; stroke:var(--text-3); stroke-width:1 }
+:root:not([data-style]) #spark .pr-probe circle { stroke:var(--card); stroke-width:1.5; fill:var(--rx) }
+:root:not([data-style]) #spark .pr-probe circle.pr-send { fill:var(--tx) }
+:root:not([data-style]) #hero-spark-hud {
+  min-height:16px; align-items:center; margin:-4px 0 0; font-size:11px;
+  color:var(--text-3); padding-bottom:1px; font-variant-numeric:tabular-nums
+}
+:root:not([data-style]) #hero-spark-hud b { font:550 11px/1.4 var(--mono) }
+:root:not([data-style]) #hero-spark-hud b:nth-of-type(2) { color:var(--tx) }
+:root:not([data-style]) .net-feedback { border-top:1px solid var(--divider) }
+:root:not([data-style]) .net-feedback .v6-dev-banner-l .txt {
+  font-weight:500; font-size:11.5px; text-wrap:balance; word-break:keep-all
+}
+:root:not([data-style]) .net-feedback .v6-dev-banner-r { color:var(--ink-brand); font-size:11.5px }
+:root:not([data-style]) .net-feedback .v6-dev-banner { min-height:38px }
+:root:not([data-style]) .net-feedback .v6-dev-banner button { min-height:38px }
+@media (max-width:360px) {
+  :root:not([data-style]) .net-head .net-online { gap:3px; font-size:11px }
+  :root:not([data-style]) #fresh { font-size:10.5px }
+  :root:not([data-style]) .net-head { flex-wrap:wrap; gap:2px 8px; padding-block:5px }
+}
+
+/* 设备筛选与表格。设备信息和速率两列对齐，打开后恢复应用明细、硬件地址及连接信息。 */
+:root:not([data-style]) #pages #p-devices > .wrap > .wrap { gap:0 }
+:root:not([data-style]) #p-devices .device-console.glass {
+  margin:10px calc(-1 * var(--page-pad)) 0; padding:0 var(--page-pad);
+  border:0; border-radius:0; background:var(--bg)
+}
+:root:not([data-style]) .device-heading h2 { font-size:17px; letter-spacing:-.01em }
+:root:not([data-style]) .device-heading .device-actions { gap:3px }
+:root:not([data-style]) #pages .device-actions button {
+  color:var(--text-2); min-height:40px; padding-inline:7px; font:500 12px/1 var(--font); border-radius:5px
+}
+:root:not([data-style]) #pages .device-actions :is(button.on,button[aria-expanded="true"]) { color:var(--ink-brand); font-weight:700 }
+:root:not([data-style]) .device-query { gap:7px; margin:3px 0 0 }
+:root:not([data-style]) #pages :is(.dd-btn,.search) {
+  min-height:39px; height:39px; padding-inline:10px; border:1px solid var(--stroke-2);
+  background:var(--card); border-radius:var(--r-md); box-shadow:none; color:var(--text-2); font-weight:500
+}
+:root:not([data-style]) #pages .dd-btn { font-size:12px }
+:root:not([data-style]) #pages .search input { font:400 13px/1.4 var(--font); color:var(--text-1) }
+:root:not([data-style]) #pages .search svg { width:15px; color:var(--text-2) }
+:root:not([data-style]) #pages .search:focus-within { border-color:var(--ink-brand); box-shadow:0 0 0 2px var(--pr-selected) }
+:root:not([data-style]) #pages #qpill-bar { justify-content:flex-start; gap:clamp(11px,3.5vw,22px); margin:3px 0 0 }
+:root:not([data-style]) #qpill-bar .qpill {
+  min-height:38px; font-weight:500; font-size:12px; padding-inline:0; color:var(--text-3); gap:5px
+}
+:root:not([data-style]) #qpill-bar .qpill.on { color:var(--text-1); font-weight:650 }
+:root:not([data-style]) #qpill-bar .qpill.on::after { bottom:0; left:0; right:0; border-radius:0; height:2px }
+:root:not([data-style]) #qpill-bar .qpill.on b {
+  background:var(--stroke); color:var(--text-2); padding:2px 4px; font:550 10px/1.2 var(--mono); border-radius:4px
+}
+:root:not([data-style]) #pages #dev-list {
+  gap:0; border-block:1px solid var(--stroke); margin-inline:calc(-1 * var(--page-pad));
+  background:var(--card); min-width:0; grid-template-columns:minmax(0,1fr)
+}
+:root:not([data-style]) #dev-list .dev {
+  background:none; border:0; border-radius:0; box-shadow:none; transition:background-color .13s
+}
+:root:not([data-style]) #dev-list .dev + .dev { border-top:1px solid var(--divider) }
+:root:not([data-style]) #dev-list :is(.dev.open,.dev.sel,.dev.picked) {
+  background:var(--pr-selected); box-shadow:inset 2px 0 var(--ink-brand)
+}
+:root:not([data-style]) #dev-list .dev-h {
+  gap:10px; padding:11px var(--page-pad); min-height:66px; align-items:center
+}
+:root:not([data-style]) #dev-list .dev-h .av {
+  background:none; border:0; color:var(--text-2); height:26px; width:26px
+}
+:root:not([data-style]) #dev-list .av svg { width:22px; height:22px; color:inherit }
+:root:not([data-style]) #dev-list .av .dot {
+  width:10px; height:10px; right:-2px; bottom:-1px; border:2px solid var(--card)
+}
+:root:not([data-style]) #dev-list .dev-h .dev-name { gap:4px 5px }
+:root:not([data-style]) #dev-list .dev-h .dev-name .nm {
+  font:600 14px/1.36 var(--font); color:var(--text-1); letter-spacing:-.01em
+}
+:root:not([data-style]) #dev-list .dev-h .dev-name .badge { max-width:100%; white-space:normal; overflow-wrap:anywhere }
+:root:not([data-style]) #dev-list .dev-h .dev-meta { font-size:11.5px; margin-top:3px; line-height:1.35 }
+:root:not([data-style]) #dev-list .dev-h .dev-rate { font:500 12px/1.45 var(--mono); gap:2px }
+:root:not([data-style]) #dev-list .dev:not(.open) .dev-rate { min-width:75px }
+:root:not([data-style]) #dev-list .dev-rate .d { color:var(--rx) }
+:root:not([data-style]) #dev-list .dev-rate .u { color:var(--tx) }
+:root:not([data-style]) #dev-list .dev-rate b { font-weight:600 }
+:root:not([data-style]) #dev-list .dev-h .dev-rate .chev { display:none }
+:root:not([data-style]) #dev-list .dev:not(.open) .dev-apps :is(.lb,.fg-mini-tag) { display:none }
+:root:not([data-style]) #dev-list .dev:not(.open) .dev-address { display:none }
+:root:not([data-style]) #dev-list .dev:not(.open) .dev-info .dev-meta:not(.extra,.mono) {
+  grid-column:1/-1; grid-row:3; margin-top:2px; white-space:normal; overflow-wrap:anywhere
+}
+:root:not([data-style]) #dev-list .dev:not(.open) .dev-meta:not(.extra,.mono) + .dev-apps { display:none }
+:root:not([data-style]) #dev-list .dev.open .dev-meta.extra { -webkit-line-clamp:unset }
+:root:not([data-style]) #dev-list .dev.open .dev-apps { gap:4px; margin-top:5px }
+:root:not([data-style]) #dev-list .dev-apps :is(.tt,.fg-mini-tag) {
+  color:var(--badge-acc); background:var(--badge-acc-bg); border-radius:4px
+}
+:root:not([data-style]) #dev-list .dev.open .dev-h .nm { white-space:normal; overflow-wrap:anywhere }
+:root:not([data-style]) #dev-list .dev.open .dev-body { padding-inline:var(--page-pad) }
+:root:not([data-style]) #dev-list .check { width:19px; height:19px; border-radius:4px; border-width:1px }
+:root:not([data-style]) #p-devices .batchbar { margin:6px 0 }
+:root:not([data-style]) #p-devices .batchbar .btns {
+  display:grid; grid-template-columns:repeat(6,minmax(0,1fr)); gap:6px
+}
+:root:not([data-style]) #p-devices .batchbar .btn { grid-column:span 2; padding:0 4px; min-height:37px }
+:root:not([data-style]) #p-devices .batchbar .btn:nth-child(n+4) { grid-column:span 3 }
+@media (min-width:490px) {
+  :root:not([data-style]) #p-devices .batchbar .btns { grid-template-columns:repeat(5,minmax(0,1fr)) }
+  :root:not([data-style]) #p-devices .batchbar .btn:nth-child(n) { grid-column:auto }
+}
+@media (max-width:659px) {
+  :root:not([data-style]) #dev-list .dev:not(.open) .dev-info {
+    display:grid; grid-template-columns:minmax(0,max-content) minmax(0,1fr); align-items:center; column-gap:8px
+  }
+  :root:not([data-style]) #dev-list .dev:not(.open) .dev-name { grid-column:1/-1 }
+  :root:not([data-style]) #dev-list .dev:not(.open) .dev-meta.mono { max-width:130px }
+  :root:not([data-style]) #dev-list .dev:not(.open) .dev-apps { margin:3px 0 0 }
+  :root:not([data-style]) #dev-list .dev:not(.open) .dev-apps .a {
+    background:none; padding:0; font-size:11px; font-weight:500; color:var(--text-3)
+  }
+  :root:not([data-style]) #dev-list .dev:not(.open) .dev-apps small { display:none }
+}
+@media (min-width:660px) {
+  :root:not([data-style]) #p-devices .device-console.glass {
+    margin-inline:0; padding-inline:var(--pr-gap); border-radius:var(--r-lg) var(--r-lg) 0 0
+  }
+  :root:not([data-style]) #pages #dev-list {
+    margin-inline:0; border:1px solid var(--stroke); border-radius:0 0 var(--r-lg) var(--r-lg)
+  }
+  :root:not([data-style]) #dev-list .dev:not(.open) .dev-info {
+    display:grid; grid-template-columns:minmax(0,1fr) minmax(0,35%); align-items:center; gap:3px 10px
+  }
+  :root:not([data-style]) #dev-list .dev:not(.open) .dev-meta { grid-row:2; color:var(--text-3) }
+  :root:not([data-style]) #dev-list .dev:not(.open) .dev-apps { grid-column:2; grid-row:1/3; margin:0 }
+}
+@media (max-width:350px) {
+  :root:not([data-style]) #dev-list .dev-h { gap:7px }
+  :root:not([data-style]) #dev-list .dev:not(.open) .dev-rate { min-width:65px }
+  :root:not([data-style]) #dev-list .dev-h .dev-rate { font-size:11px }
+  :root:not([data-style]) #dev-list .dev-h .dev-name .nm { font-size:13px }
+  :root:not([data-style]) #dev-list .dev-h .av { width:22px; height:22px }
+  :root:not([data-style]) .device-heading h2 { font-size:15px }
+  :root:not([data-style]) #pages .device-actions button { padding-inline:5px }
+}
+@media (min-width:900px) {
+  :root:not([data-style]) .dev-side {
+    max-height:calc(100dvh - var(--hnc-safe-top) - 130px - env(safe-area-inset-bottom,0px));
+    border-radius:var(--r-lg); border-bottom:1px solid var(--stroke)
+  }
+}
+
+/* 底部工具条。滑动指示线由导航引擎定位，所有命中区域仍然等宽。 */
+:root:not([data-style]) #tabbar {
+  --nav-inset:0px; width:100%; max-width:680px; height:57px;
+  bottom:env(safe-area-inset-bottom,0px); border-radius:0
+}
+:root:not([data-style]) .tabbar-bg {
+  background:var(--card); border-top:1px solid var(--stroke-2);
+  left:-50vw; right:-50vw; bottom:calc(-1 * env(safe-area-inset-bottom,0px))
+}
+:root:not([data-style]) #tabs { -webkit-mask:none; mask:none }
+:root:not([data-style]) #lens { z-index:1; height:2px; top:0; bottom:auto }
+:root:not([data-style]) #lens .lens-tint { background:var(--text-1) }
+:root:not([data-style]) #lens-in { display:none }
+:root:not([data-style]) #tabs .tab { color:var(--text-3); font-weight:500; gap:3px; transition:color .13s }
+:root:not([data-style]) #tabs .tab.on { color:var(--text-1); font-weight:700 }
+:root:not([data-style]) #tabs .tab .dot { width:6px; height:6px; left:calc(50% + 9px) }
+@supports (-webkit-mask-image:linear-gradient(black,black)) {
+  :root:not([data-style]) #tabs .tab-ic { display:none }
+  :root:not([data-style]) #tabs .tab::before {
+    content:""; width:21px; height:21px; background:currentColor; pointer-events:none;
+    -webkit-mask:var(--pr-icon) center / contain no-repeat; mask:var(--pr-icon) center / contain no-repeat
+  }
+  :root:not([data-style]) #tabs [data-tab="devices"] {
+    --pr-icon:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linejoin='round'%3E%3Cpath d='M2 4h20v13H2zM12 17v3M7 20h10M5.5 13h3'/%3E%3C/svg%3E")
+  }
+  :root:not([data-style]) #tabs [data-tab="apps"] {
+    --pr-icon:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linejoin='round'%3E%3Cpath d='M3 3h7v7H3zM3 14h7v7H3zM14 14h7v7h-7zM14 6.5h7M17.5 3v7'/%3E%3C/svg%3E")
+  }
+  :root:not([data-style]) #tabs [data-tab="vector"] {
+    --pr-icon:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linejoin='round'%3E%3Cpath d='M12 2l8 3v8q0 4-8 9-8-5-8-9V5zM8 11l3 3 5-5'/%3E%3C/svg%3E")
+  }
+  :root:not([data-style]) #tabs [data-tab="stats"] {
+    --pr-icon:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linejoin='round'%3E%3Cpath d='M3 3v17h18M6 15l5-6 4 3 6-8M17 4h4v4'/%3E%3C/svg%3E")
+  }
+  :root:not([data-style]) #tabs [data-tab="settings"] {
+    --pr-icon:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linejoin='round'%3E%3Cpath d='M2 6h4m5 0h11M6 3.5h5v5H6zM2 17h11m5 0h4M13 14.5h5v5h-5z'/%3E%3C/svg%3E")
+  }
+}
+@media (min-width:550px),(max-height:500px) {
+  :root:not([data-style]) #tabs .tab {
+    display:flex; align-items:center; justify-content:center; gap:8px; font-size:13px
+  }
+  :root:not([data-style]) #tabs .tab .dot { left:calc(50% + 27px); top:calc(50% - 10px) }
+  :root:not([data-style]) #tabbar { height:49px }
+}
+@media (max-height:500px) {
+  :root:not([data-style]) .header { min-height:44px; padding-block:0 }
+  :root:not([data-style]) .net-overview { gap:7px 16px }
+}
+
+/* 输入与动作。主操作始终使用互为反色的前景与纸面。 */
+:root:not([data-style]) :is(.btn,.chip,.dchip,.box,.selbox,.bw-pre-pill,.v6-dev-pill,.pu-sim-act,.pu-sim-editor,.dev-v6-strip button,.dbox,.count,.conn-strip button) {
+  border-radius:var(--r-md); box-shadow:none
+}
+:root:not([data-style]) :is(.btn,.chip,.dchip) { font-weight:550; text-align:center }
+:root:not([data-style]) :is(.chip,.btn.sec,.dchip,.pu-sim-act,.bw-pre-pill,.v6-dev-pill:not(.is-auto)) {
+  color:var(--text-1); background:var(--card); border:1px solid var(--stroke-2)
+}
+:root:not([data-style]) :is(.btn.pri,.chip.on,.dchip.on,.bw-pre-pill.on,.v6-dev-pill.on) {
+  color:var(--card); background:var(--text-1); border-color:var(--text-1)
+}
+:root:not([data-style]) .btn.dan { color:var(--badge-red); background:var(--badge-red-bg) }
+:root:not([data-style]) .btn { padding-inline:13px; font-size:13px }
+:root:not([data-style]) .linkish { font-size:12px; font-weight:550 }
+:root:not([data-style]) :is(.box,.selbox,.dev-pane .bw-card .bw-box,.scard-rows .field .box) {
+  border-radius:var(--r-md); background:var(--card); border-color:var(--stroke-2); box-shadow:none
+}
+:root:not([data-style]) :is(.box,.selbox):focus-within {
+  outline:0; box-shadow:0 0 0 2px var(--pr-selected); border-color:var(--ink-brand)
+}
+:root:not([data-style]) .box input { font-weight:500; font-size:15px }
+:root:not([data-style]) .dev-pane .bw-card { background:none; box-shadow:none; border:none }
+:root:not([data-style]) .dev-pane .bw-pre-pill { font:550 11px var(--mono) }
+:root:not([data-style]) .dd-menu { background:var(--card); border:1px solid var(--stroke); border-radius:var(--r-md); box-shadow:var(--shadow-3) }
+:root:not([data-style]) .dd-menu button { min-height:40px; font-size:13px; font-weight:500 }
+:root:not([data-style]) .dd-menu button.on { color:var(--ink-brand); background:var(--pr-selected) }
+:root:not([data-style]) .toggle {
+  width:38px; height:22px; border-radius:7px; background:var(--text-4); transition:background-color .13s
+}
+:root:not([data-style]) .toggle::before {
+  position:absolute; content:""; inset:-10px 0; background:transparent; border-radius:inherit
+}
+:root:not([data-style]) .toggle::after {
+  width:16px; height:16px; top:3px; left:3px; box-shadow:none; border-radius:4px; background:#fff;
+  transition:transform .16s ease-out
+}
+:root:not([data-style]) .toggle[aria-checked="true"] { background:var(--ink-brand) }
+:root:not([data-style]) .toggle[aria-checked="true"]::after { transform:translateX(16px); background:var(--card) }
+:root:not([data-style]) input[type="range"] {
+  -webkit-appearance:none; appearance:none; background:none; cursor:pointer; accent-color:var(--text-1)
+}
+:root:not([data-style]) input[type="range"]::-webkit-slider-runnable-track {
+  height:4px; border:0; border-radius:1px; background:var(--stroke-2)
+}
+:root:not([data-style]) input[type="range"]::-webkit-slider-thumb {
+  -webkit-appearance:none; appearance:none; width:15px; height:22px; margin-top:-9px; border-radius:4px;
+  border:2px solid var(--card); background:var(--text-1); box-shadow:0 0 0 1px var(--stroke-2)
+}
+:root:not([data-style]) .seg {
+  padding:0; background:none; border:0; border-radius:0; border-bottom:1px solid var(--stroke-2)
+}
+:root:not([data-style]) .seg .thumb { top:auto; bottom:-1px; height:2px; background:var(--text-1); border-radius:0; box-shadow:none }
+:root:not([data-style]) .seg button { min-height:38px; color:var(--text-3); font-size:13px; font-weight:500 }
+:root:not([data-style]) .seg button.on { color:var(--text-1); font-weight:650 }
+:root:not([data-style]) .seg.small {
+  padding:3px; background:var(--input); border:1px solid var(--stroke); border-radius:var(--r-md)
+}
+:root:not([data-style]) .seg.small .thumb {
+  height:auto; top:2px; bottom:2px; border:1px solid var(--stroke); background:var(--card);
+  border-radius:4px; box-shadow:0 1px 2px #0001
+}
+:root:not([data-style]) .seg.small button { min-height:31px; font-size:12px }
+
+/* 应用与流量分类。四项概况保持在同一标尺上，来源说明独占一行。 */
+:root:not([data-style]) #p-apps .ahero { padding:0; overflow:hidden }
+:root:not([data-style]) .ahero .stats { grid-template-columns:repeat(4,minmax(0,1fr)); gap:0 }
+:root:not([data-style]) .ahero .hero-div { display:none }
+:root:not([data-style]) .ahero .stats > :not(.hero-div) {
+  padding:13px 4px; display:grid; align-content:start; text-align:center; gap:6px
+}
+:root:not([data-style]) .ahero .stats > :not(:first-child) { border-left:1px solid var(--divider) }
+:root:not([data-style]) .ahero .stats .l { font:500 11px/1.4 var(--font); letter-spacing:0; white-space:normal }
+:root:not([data-style]) .ahero .stats .v { font-size:20px; line-height:1.2; margin:0 }
+:root:not([data-style]) .ahero .stats .v:not(.num) { font-size:14px; line-height:24px }
+:root:not([data-style]) .ahero .foot2 {
+  margin:0; padding:10px var(--pr-gap); font-size:11.5px; font-weight:450; line-height:1.55
+}
+:root:not([data-style]) #p-apps .ahero .foot2 > span:last-child { white-space:normal!important; text-wrap:pretty }
+:root:not([data-style]) .app-cat-card { gap:12px; padding:var(--pr-gap); margin:0 }
+:root:not([data-style]) .app-cat-bar { height:12px; gap:2px; border-radius:2px; background:transparent }
+:root:not([data-style]) .app-cat-leg {
+  display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:7px;
+  font-size:11.5px; font-variant-numeric:tabular-nums
+}
+:root:not([data-style]) .app-cat-leg span { font-weight:500; white-space:normal; overflow-wrap:anywhere }
+:root:not([data-style]) .app-cat-leg i { border-radius:1px; flex:none }
+:root:not([data-style]) #apps-sub > .chips { gap:4px }
+:root:not([data-style]) #apps-sub > .chips span.chip {
+  color:var(--text-2); font:500 11px/1.4 var(--mono); height:auto; padding:3px 5px; border:0; background:var(--stroke)
+}
+:root:not([data-style]) #apps-sub > .chips span.chip.on { background:var(--badge-ok-bg); color:var(--badge-ok) }
+:root:not([data-style]) #p-apps .appi {
+  width:32px; height:32px; border-radius:6px; box-shadow:none; font-size:14px; font-weight:600; filter:saturate(.66)
+}
+:root:not([data-style]) :is(.hbar,.hbar-btn,.row-wrap,.tbl) { font-size:13px }
+:root:not([data-style]) .hbar:not(.is-dual) { grid-template-columns:minmax(0,1fr) minmax(20%,.9fr) minmax(99px,auto); gap:10px }
+:root:not([data-style]) .hbar .n { font-weight:550; white-space:normal; overflow-wrap:anywhere }
+:root:not([data-style]) .hbar .v { font-size:11.5px; text-align:right }
+:root:not([data-style]) .hbar .b { display:block; height:6px; border-radius:1px; background:var(--rx) }
+:root:not([data-style]) .rk-dot.on { box-shadow:none }
+:root:not([data-style]) .hbar-btn { min-height:41px; border-radius:0 }
+:root:not([data-style]) .bar1 { height:4px; border-radius:1px }
+:root:not([data-style]) .bar1 i { background:var(--rx); border-radius:1px }
+:root:not([data-style]) :is(.bar1 i,.hbar .b,.pbar > i) { animation-duration:.18s }
+@media (min-width:700px) {
+  :root:not([data-style]) .app-cat-leg { grid-template-columns:repeat(6,minmax(0,1fr)) }
+}
+@media (max-width:365px) {
+  :root:not([data-style]) .app-cat-leg { grid-template-columns:repeat(2,minmax(0,1fr)) }
+  :root:not([data-style]) #pages .hbar:not(.is-dual) {
+    grid-template-columns:minmax(0,1fr) auto; gap:5px 8px
+  }
+  :root:not([data-style]) #pages .hbar:not(.is-dual) > span:nth-child(2) { grid-area:2 / 1 / 3 / -1 }
+  :root:not([data-style]) #pages .hbar:not(.is-dual) .b { height:4px }
+  :root:not([data-style]) .ahero .stats { grid-template-columns:repeat(2,minmax(0,1fr)) }
+  :root:not([data-style]) .ahero .stats > :not(.hero-div) { padding-block:10px }
+  :root:not([data-style]) .ahero .stats > :nth-child(n+4) { border-top:1px solid var(--divider) }
+}
+
+/* 护航：状态、策略和连接汇总按信息优先级纵向排列；三个快捷动作使用表行。 */
+:root:not([data-style]) #v6-hero-card { padding:var(--pr-gap); gap:10px }
+:root:not([data-style]) .v6-hero-title { font-size:15px; font-weight:600; letter-spacing:0 }
+:root:not([data-style]) .v6-hero-sub { font-size:11.5px; color:var(--text-3) }
+:root:not([data-style]) :is(.v6-health-pill,.v6-conn-pill,.v6-lat-cmp,.v6-adv-fold,.v6-kpi-row,.v6-fw-pill,.v6-dev-pill) {
+  border-radius:var(--r-md); box-shadow:none
+}
+:root:not([data-style]) .v6-lat-cmp { padding:10px 12px; border:0; background:var(--input) }
+:root:not([data-style]) .v6-conn-pair { gap:0; border:1px solid var(--stroke); border-radius:var(--r-md) }
+:root:not([data-style]) .v6-conn-pill { border:0; border-radius:0; background:none; min-height:39px }
+:root:not([data-style]) .v6-conn-pill + .v6-conn-pill { border-left:1px solid var(--stroke) }
+:root:not([data-style]) .v6-conn-pill-r { font:600 15px var(--mono) }
+:root:not([data-style]) .cc-bento-row { gap:6px }
+:root:not([data-style]) .cc-bento-row .cc-tile {
+  background:var(--card); border:1px solid var(--stroke-2); border-radius:var(--r-md); box-shadow:none; gap:5px
+}
+:root:not([data-style]) .cc-bento-row .cc-tile.on { background:var(--pr-selected); border-color:var(--stroke-2) }
+:root:not([data-style]) #pages .cc-bento-row .cc-tile .cc-orb {
+  width:20px; height:20px; background:none; box-shadow:none; color:var(--text-2)
+}
+:root:not([data-style]) #pages .cc-bento-row .cc-tile.on .cc-orb { color:var(--ink-brand) }
+:root:not([data-style]) #pages .cc-bento-row .cc-tile.th-warn .cc-orb { color:var(--badge-warn) }
+:root:not([data-style]) #pages .cc-bento-row .cc-tile.th-hot .cc-orb { color:var(--badge-red) }
+:root:not([data-style]) .cc-bento-row .cc-txt b { font-size:12px; color:var(--text-1); font-weight:550; line-height:1.45 }
+:root:not([data-style]) .cc-bento-row .cc-txt small { font-size:11px; color:var(--text-3); line-height:1.45 }
+:root:not([data-style]) #v6-hero-card .cc-bento-row {
+  grid-template-columns:1fr; gap:0; margin:0; border-block:1px solid var(--divider)
+}
+:root:not([data-style]) #v6-hero-card .cc-tile {
+  min-height:41px; display:grid; grid-template-columns:21px 1fr; align-items:center;
+  padding:5px 1px; gap:8px; border:0; border-radius:0; background:none
+}
+:root:not([data-style]) #v6-hero-card .cc-tile + .cc-tile { border-top:1px solid var(--divider) }
+:root:not([data-style]) #v6-hero-card .cc-txt {
+  display:flex; align-items:center; justify-content:space-between; text-align:right; gap:10px
+}
+:root:not([data-style]) #v6-hero-card .cc-txt b { flex:none; font-size:13px }
+:root:not([data-style]) #v6-hero-card .cc-txt small { white-space:normal; font-size:11.5px }
+:root:not([data-style]) #v6-nav-mount .seg { border-bottom:1px solid var(--stroke-2) }
+:root:not([data-style]) .v6-seg-cnt { padding:1px 4px; font:500 10px/1.35 var(--mono) }
+:root:not([data-style]) .v6-seg-cnt.unread { background:var(--badge-red-bg); color:var(--badge-red) }
+:root:not([data-style]) .v6-adv-fold { background:var(--input); border:0 }
+
+/* 分析。指标并排成一张表，普通读数和超额警报保留各自的语义色。 */
+:root:not([data-style]) .counters {
+  margin:0; gap:0; border:1px solid var(--stroke); border-radius:var(--r-lg); overflow:hidden; background:var(--card)
+}
+:root:not([data-style]) .counters .counter {
+  background:none; border:0; border-radius:0; padding:12px 2px;
+  display:flex; flex-direction:column-reverse; align-items:center; gap:5px
+}
+:root:not([data-style]) .counter + .counter { border-left:1px solid var(--divider) }
+:root:not([data-style]) .counter .n { font:600 21px/1.2 var(--mono) }
+:root:not([data-style]) .counter .l { font-size:11.5px; font-weight:500; margin:0 }
+:root:not([data-style]) .pu { padding:var(--pr-gap) }
+:root:not([data-style]) .pu :is(.pu-cyc,.pu-ns) { font-size:11.5px }
+:root:not([data-style]) .pu-cal { gap:6px 10px }
+:root:not([data-style]) .pu-sim .h .v { font-size:15px }
+:root:not([data-style]) .pu-sim .n { font-size:13px }
+:root:not([data-style]) .pu-sim .pu-sim-act { padding:3px 7px; font-size:11.5px; font-weight:500 }
+:root:not([data-style]) .pu-tiles {
+  gap:0; padding-block:6px; border-block:1px solid var(--divider)
+}
+:root:not([data-style]) .pu-tile { padding:5px; border-radius:0; background:transparent }
+:root:not([data-style]) .pu-tile + .pu-tile { border-left:1px solid var(--divider); padding-left:10px }
+:root:not([data-style]) .pu-tile .v { font:550 13px/1.4 var(--mono) }
+:root:not([data-style]) :is(.pbar,.pbar > i,.hbar-track,.mini-bars i,.bar) { border-radius:1px }
+:root:not([data-style]) .chart { padding:var(--pr-gap) }
+:root:not([data-style]) .chart-h h3 { font-size:14px; font-weight:600 }
+:root:not([data-style]) #pu-dev-rank .hbar-btn .rk-nm { white-space:normal; overflow-wrap:anywhere }
+@media (max-width:530px) {
+  :root:not([data-style]) #pu-dev-rank .hbar-btn {
+    grid-template-columns:minmax(0,1fr) auto; gap:6px 8px; padding-block:8px
+  }
+  :root:not([data-style]) #pu-dev-rank .hbar-btn > span:nth-child(2) { grid-area:2 / 1 / 3 / -1 }
+  :root:not([data-style]) #pu-dev-rank .hbar-btn .b { height:4px }
+}
+:root:not([data-style]) .bar.rx, :root:not([data-style]) .mini-bars i { background:var(--rx) }
+:root:not([data-style]) .bar.tx { background:var(--tx) }
+:root:not([data-style]) .axis { font:500 10px/1 var(--mono) }
+:root:not([data-style]) .legend { font-size:11.5px }
+:root:not([data-style]) .tbl { font-variant-numeric:tabular-nums }
+:root:not([data-style]) .dpihero { padding:var(--pr-gap) }
+:root:not([data-style]) .dpi-ring-svg { stroke-linecap:butt }
+:root:not([data-style]) .dpi-client-card { gap:9px; padding:12px var(--pr-gap) }
+:root:not([data-style]) .dpi-dev-av { width:23px; height:23px; background:none; border:none; color:var(--text-2) }
+:root:not([data-style]) .dpi-dev-nm { white-space:normal; font-size:13.5px; font-weight:600 }
+:root:not([data-style]) .dpi-conf-wrap { flex:none }
+:root:not([data-style]) :is(.dpi-mpill,.dpi-conf-track) { border-radius:3px }
+:root:not([data-style]) .spark-mini { opacity:.9 }
+@media (min-width:530px) {
+  :root:not([data-style]) .pu-sim .h .n { flex:1 1 240px }
+}
+
+/* 设置采用两列工具目录和无装饰的分组索引。 */
+:root:not([data-style]) #p-settings .tool-rack { grid-template-columns:repeat(2,minmax(0,1fr)) }
+:root:not([data-style]) #p-settings .tool-rack.searching { grid-template-columns:1fr }
+:root:not([data-style]) #p-settings .tool-rack button:not([hidden]) {
+  display:grid; grid-template-columns:20px minmax(0,1fr); gap:5px 8px; align-content:start;
+  text-align:left; font-size:13.5px; padding:12px; min-height:76px; border-radius:0
+}
+:root:not([data-style]) #p-settings .tool-rack button > svg:first-child { color:var(--text-1); width:19px; height:19px; grid-row:1 }
+:root:not([data-style]) #p-settings .tool-rack small { grid-column:1/-1; text-align:left; font-size:11px; color:var(--text-3) }
+:root:not([data-style]) .tool-rack .tool-arrow, :root:not([data-style]) .tool-rack button::before { display:none }
+:root:not([data-style]) .tool-rack:not(.searching) button:nth-child(even) { border-left:1px solid var(--divider) }
+:root:not([data-style]) .tool-rack button:nth-child(n+3) { border-top:1px solid var(--divider) }
+:root:not([data-style]) .set-top-bar { gap:12px }
+:root:not([data-style]) .scard-stack > .scard { border:0; border-radius:0 }
+:root:not([data-style]) .scard-stack .scard-h { min-height:57px; gap:10px; padding:10px var(--pr-gap) }
+:root:not([data-style]) .scard-h b { font-size:14px; font-weight:600 }
+:root:not([data-style]) .scard-h small { font-size:11.5px; font-weight:400 }
+:root:not([data-style]) .scard-h .badge { font:500 11px/1.45 var(--font) }
+:root:not([data-style]) .scard-stack .scard.open > .scard-h { background:var(--pr-selected) }
+:root:not([data-style]) .scard-stack .scard-rows { --set-pad:var(--pr-gap) }
+:root:not([data-style]) .scard-rows .row .t, :root:not([data-style]) .scard-rows .row-h .t { font-size:13px }
+:root:not([data-style]) .scard-rows .set-body { padding:0 var(--pr-gap) var(--pr-gap) }
+
+/* 弹窗、抽屉和状态。 */
+:root:not([data-style]) #sheet.sheet, :root:not([data-style]) .v6-drawer {
+  --sheet-base:var(--card); --sheet-wash:var(--card);
+  border:1px solid var(--stroke); border-radius:var(--r-lg); box-shadow:var(--shadow-3); background:var(--card)
+}
+:root:not([data-style]) #sheet.sheet .grab { border-radius:2px; height:3px; width:42px; background:var(--text-4) }
+:root:not([data-style]) #sheet.sheet #sheet-body > h3:first-child { font-size:18px; text-align:left }
+:root:not([data-style]) #sheet #sheet-body .btn.pri { color:var(--card); background:var(--text-1) }
+:root:not([data-style]) #sheet #sheet-body .btn.sec { color:var(--text-1); background:var(--card); border:1px solid var(--stroke-2) }
+:root:not([data-style]) #sheet :is(.look-grid button,.look-modes,.look-tones,.look-row input,.look-modes button,.look-tones button,.look-grid i,.radio-cells) { border-radius:var(--r-md) }
+:root:not([data-style]) :is(.toast,.undo-pill) {
+  background:var(--text-1); color:var(--card); border-radius:var(--r-md); font-size:13px;
+  font-weight:500; border:0; box-shadow:var(--shadow-3)
+}
+:root:not([data-style]) .banner { border-radius:var(--r-md); padding:11px 12px }
+:root:not([data-style]) .banner .bi { width:18px; height:18px; border-radius:4px }
+:root:not([data-style]) .empty {
+  padding:32px var(--pr-gap); color:var(--text-3); font:450 13px/1.6 var(--font); text-align:center
+}
+:root:not([data-style]) #dev-list .empty { border:none }
+:root:not([data-style]) .skel {
+  border:0; border-bottom:1px solid var(--stroke); border-radius:0; height:65px;
+  background:linear-gradient(var(--stroke),var(--stroke)) 50px 15px / 37% 12px no-repeat,
+    linear-gradient(var(--input),var(--input)) 50px 37px / 25% 10px no-repeat,var(--card)
+}
+:root:not([data-style]) .skel::after { animation-duration:.9s; opacity:.45 }
+@media (hover:hover) {
+  :root:not([data-style]) :is(.row,.hbtn,.tab,.scard-h,.dev-h,.device-actions button,.tool-rack button,.dd-menu button):hover {
+    background:var(--input)
+  }
+}
+:root:not([data-style]) :is(.dev-h,.row,.tab,.scard-h,.hbtn,.device-actions button):active { background:var(--pr-selected) }
+:root:not([data-style]) :is(.btn,.chip,.dd-btn,.press) { transition:background-color .1s, color .1s, border-color .1s }
+:root:not([data-style]) .btn:active { filter:brightness(.91) }
+@media (prefers-reduced-motion:reduce) {
+  :root:not([data-style]) :is(.toggle,.btn,.chip,.bar1 i,.hbar .b,.pbar > i),
+  :root:not([data-style]) .toggle::after,
+  :root:not([data-style]) .skel::after { transition:none; animation:none }
+}

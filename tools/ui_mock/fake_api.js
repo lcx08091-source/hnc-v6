@@ -4,10 +4,10 @@
  *  - 覆盖 core.js 的 req(): 所有 /api/* 请求都在内存里应答(随机 40~150ms 延迟)。没有模拟的接口一律
  *    HttpError('演示模式未提供此接口', 404), api.getSafe 会按默认值兜底。
  *  - 数据全部虚构: 设备名、MAC(本地管理地址)、IP、流量、告警都是编的, 与任何真实的人和设备无关。
- *    速率按随机游走变化, 页面看起来是"活"的; 改名 / 限速 / 开关这类写操作会改内存里的状态(刷新页面后复原)。
+ *    速率由 traffic.js 的应用负载曲线驱动; 改名 / 限速 / 开关这类写操作会改内存里的状态(刷新页面后复原)。
  *  - 拦下预览里用不了的东西: SSE(EventSource)、退出登录跳 /pair、下载导出文件、glass.html 原型链接;
  *    changelog.html 用 build.js 内嵌的副本(window.__HNC_MOCK_CHANGELOG)应答。
- *  - 顶栏 #mode-pill 固定显示「演示数据」(窄屏也显示), 免得被当成真实数据。
+ *  - 顶栏 #mode-pill 固定保留调试按钮及演示数据说明, 免得被当成真实数据。
  */
 (function () {
   'use strict';
@@ -22,7 +22,10 @@
   var IFACE = 'wlan2', GW = '192.168.43.1', MOCK_HS_ACTIVE = true;
 
   /* ═════════════ 小工具 ═════════════ */
-  function now() { return Math.floor(Date.now() / 1000); }
+  // 只冻结模拟时间。真实定时器、交互动画、按压与弹层均继续运行。
+  var pausedAt = null, skippedMs = 0, sampledAt = 0;
+  function clockMs() { return sampledAt || ((pausedAt == null ? Date.now() : pausedAt) - skippedMs); }
+  function now() { return Math.floor(clockMs() / 1000); }
   function rnd(a, b) { return a + Math.random() * (b - a); }
   function lim(v, a, b) { return Math.max(a, Math.min(b, v)); }
   function clone(o) { return o === undefined ? undefined : JSON.parse(JSON.stringify(o)); }
@@ -33,7 +36,7 @@
     return function () { a = (a + 0x6D2B79F5) | 0; var t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
   }
   function p2(n) { return (n < 10 ? '0' : '') + n; }
-  function dayAt(off) { var d = new Date(); d.setHours(0, 0, 0, 0); d.setDate(d.getDate() - off); return d; }
+  function dayAt(off) { var d = new Date(clockMs()); d.setHours(0, 0, 0, 0); d.setDate(d.getDate() - off); return d; }
   function ymd(d) { return d.getFullYear() + p2(d.getMonth() + 1) + p2(d.getDate()); }
   function ymdDash(d) { return d.getFullYear() + '-' + p2(d.getMonth() + 1) + '-' + p2(d.getDate()); }
   function mdDash(d) { return p2(d.getMonth() + 1) + '-' + p2(d.getDate()); }
@@ -48,13 +51,21 @@
 
   /* ═════════════ 应用目录(id → 名称 / 类别 / 常见域名) ═════════════ */
   var APP = {
+    qq: ['QQ', 'social', ['im.qq.com', 'qpic.cn']],
+    telegram: ['Telegram', 'social', ['web.telegram.org', 'telegram.org']],
+    steam: ['Steam', 'download', ['cdn.steamcontent.com', 'store.steampowered.com']],
+    youtube: ['YouTube', 'video', ['rr3.googlevideo.com', 'www.youtube.com']],
+    netflix: ['Netflix', 'video', ['api.netflix.com', 'cdn.nflxvideo.net']],
+    chrome: ['Chrome', 'browser', ['update.googleapis.com', 'www.chromium.org']],
+    playstation: ['PlayStation Network', 'game', ['auth.api.sonyentertainmentnetwork.com', 'psn-rsc.prod.dl.playstation.net']],
+    mihome: ['米家', 'iot', ['api.io.mi.com']],
     douyin: ['抖音', 'video', ['v26-dy.douyinvod.com', 'api5-normal-lq.amemv.com', 'p26-sign.douyinpic.com']],
     kuaishou: ['快手', 'video', ['txmov2.a.kwimgs.com', 'api.gifshow.com']],
     wechat: ['微信', 'social', ['szextshort.weixin.qq.com', 'mmsns.qpic.cn', 'wx.qlogo.cn']],
     honor_of_kings: ['王者荣耀', 'game', ['pvp.qq.com', 'gamesafe.qq.com']],
     genshin: ['原神', 'game', ['hk4e-sdk.mihoyo.com', 'autopatchcn.yuanshen.com']],
     peacekeeper: ['和平精英', 'game', ['gp.qq.com']],
-    bilibili: ['B站', 'video', ['upos-sz-mirrorcos.bilivideo.com', 'api.bilibili.com', 'i0.hdslb.com']],
+    bilibili: ['哔哩哔哩', 'video', ['upos-sz-mirrorcos.bilivideo.com', 'api.bilibili.com', 'i0.hdslb.com']],
     iqiyi: ['爱奇艺', 'video', ['data.video.iqiyi.com', 'cache.m.iqiyi.com', 'msg.qy.net']],
     tencent_video: ['腾讯视频', 'video', ['vd6.l.qq.com']],
     xiaomi_store: ['小米应用商店', 'download', ['f5.market.xiaomi.com', 'file.market.mi-img.com']],
@@ -79,41 +90,41 @@
   /* ═════════════ 设备(全部虚构; MAC 用本地管理地址) ═════════════ */
   var T = now();
   var DEVS = [
-    { mac: '0a:7f:3c:41:9e:21', ip: '192.168.43.23', hostname: '小米 14', hostname_src: 'manual', vendor: 'Xiaomi', online: true, mark_id: 1, randomized_mac: true, auto_inherited_from: 'ce:41:7a:09:3b:62', auto_inherited_name: '小米 14', auto_inherited_score: 94,
+    { mac: '0a:7f:3c:41:9e:21', ip: '192.168.43.23', hostname: 'Xiaomi 15 Ultra', hostname_src: 'manual', vendor: 'Xiaomi', online: true, mark_id: 1, randomized_mac: true, auto_inherited_from: 'ce:41:7a:09:3b:62', auto_inherited_name: 'Xiaomi 15 Ultra', auto_inherited_score: 94,
       base: [1.1 * MB, 115 * KB], usage8: 5.2 * GB, onlineMin: [312, 288, 351, 240, 402, 198, 267],
-      ident: { type: 'phone', os: 'Android', os_ver: '15', brand: '小米', model: 'Xiaomi 14', confidence: 93, hostname: 'Xiaomi-14', hostname_src: 'dhcp',
-        evidence: [{ src: 'dhcp', detail: 'option 60 = android-dhcp-15' }, { src: 'hostname', detail: 'Xiaomi-14' }, { src: 'sni', detail: '*.miui.com · *.xiaomi.net' }, { src: 'ja4', detail: 'Android 15 系统 TLS 栈' }] },
+      ident: { type: 'phone', os: 'Android', os_ver: '15', brand: '小米', model: 'Xiaomi 15 Ultra', confidence: 93, hostname: 'Xiaomi-15-Ultra', hostname_src: 'dhcp',
+        evidence: [{ src: 'dhcp', detail: 'option 60 = android-dhcp-15' }, { src: 'hostname', detail: 'Xiaomi-15-Ultra' }, { src: 'sni', detail: '*.miui.com · *.xiaomi.net' }, { src: 'ja4', detail: 'Android 15 系统 TLS 栈' }] },
       live: [['xiaomi_store', 0.72], ['honor_of_kings', 0.15], ['wechat', 0.09]], hist: ['honor_of_kings', 'wechat', 'douyin', 'genshin', 'xiaomi_store'],
       fg: { state: 'active', screen_state: 'active', app_id: 'honor_of_kings', name: '王者荣耀', confidence: 0.94, label: '正在用：王者荣耀', evidence_tags: ['DSCP实时标', '触控微突发'], companion: { app_id: 'wechat', name: '微信', mode: 'call', label: '语音开黑中', bps: 64000 }, dual_stack: { v6_pct: 82, qos_cov: 'dual_stack_ok', escape_alert: false, actual_mbps: 1.4 }, bg_label: '后台：应用商店更新（CS1 降权已压制）',
         reasons: ['UDP 小包双向持续，每秒 30+ 个包', '包长稳定、间隔均匀（对战特征）', '握手 SNI 命中 *.pvp.qq.com'] },
       traffic_type: { type: 'game', label: '实时对战' }, app_qos: true },
-    { mac: '1e:52:a8:0c:77:3d', ip: '192.168.43.45', hostname: 'iPad Air', hostname_src: 'manual', vendor: 'Apple', online: true, mark_id: 5,
+    { mac: '1e:52:a8:0c:77:3d', ip: '192.168.43.45', hostname: 'iPad Pro M4', hostname_src: 'manual', vendor: 'Apple', online: true, mark_id: 5,
       base: [2.0 * MB, 140 * KB], usage8: 8.3 * GB, onlineMin: [145, 210, 186, 95, 260, 300, 172],
       limit_enabled: true, down_mbps: 24, up_mbps: 8,
-      ident: { type: 'tablet', os: 'iPadOS', os_ver: '18.6', brand: 'Apple', model: 'iPad Air', confidence: 88, hostname: 'iPad', hostname_src: 'mdns',
-        services: ['_airplay._tcp', '_companion-link._tcp', '_rdlink._tcp'], evidence: [{ src: 'mdns', detail: '_companion-link._tcp · model=iPad13,16' }, { src: 'dhcp', detail: 'option 55 = 1,121,3,6,15,108,114,119,252' }, { src: 'oui', detail: 'Apple（随机 MAC 前缀已关闭）' }] },
+      ident: { type: 'tablet', os: 'iPadOS', os_ver: '18.6', brand: 'Apple', model: 'iPad Pro M4', confidence: 88, hostname: 'iPad', hostname_src: 'mdns',
+        services: ['_airplay._tcp', '_companion-link._tcp', '_rdlink._tcp'], evidence: [{ src: 'mdns', detail: '_companion-link._tcp · model=iPad16,5' }, { src: 'dhcp', detail: 'option 55 = 1,121,3,6,15,108,114,119,252' }, { src: 'oui', detail: 'Apple（随机 MAC 前缀已关闭）' }] },
       live: [['douyin', 0.78], ['bilibili', 0.12], ['wechat', 0.05]], hist: ['douyin', 'bilibili', 'wechat', 'xiaohongshu'],
       fg: { state: 'active', screen_state: 'active', app_id: 'douyin', name: '抖音', confidence: 0.93, label: '正在用：抖音', evidence_tags: ['即时连接', '触控划屏'], companion: { app_id: 'qqmusic', name: 'QQ音乐', mode: 'audio', label: '后台音频播放', bps: 192000 }, dual_stack: { v6_pct: 88, qos_cov: 'dual_stack_ok', escape_alert: false, limit_mbps: 24, actual_mbps: 16.2 }, reasons: ['域名解析后 22ms 立即连接，流量呈连续上划刷视频特征', '域名命中 *.douyinvod.com（IPv4/IPv6 双栈限速均已生效）', '播放缓冲充足，视频流畅播放保护中'] },
       traffic_type: { type: 'short_video', label: '刷短视频' },
       app_time_limits: [{ app_id: 'douyin', name: '抖音', category: 'video', minutes: 60, used_sec: 3120, used_min: 52, exhausted: false, enforced: true }],
       category_blocks: [{ category: 'game', app_count: 6, ts: T - 3 * 86400, enforced: true }],
       blocks: [{ kind: 'domain', value: 'yuanshen.com', label: '原神', source: 'category', ref: 'game' }, { kind: 'domain', value: 'pvp.qq.com', label: '王者荣耀', source: 'category', ref: 'game' }] },
-    { mac: '3a:91:d4:6b:02:5f', ip: '192.168.43.31', hostname: 'MacBook Pro', hostname_src: 'manual', vendor: 'Apple', online: true, mark_id: 4,
+    { mac: '3a:91:d4:6b:02:5f', ip: '192.168.43.31', hostname: '公司 MacBook Pro M4', hostname_src: 'manual', vendor: 'Apple', online: true, mark_id: 4,
       base: [420 * KB, 310 * KB], usage8: 3.7 * GB, onlineMin: [236, 410, 388, 0, 0, 455, 402],
       sqm_enabled: true, whitelist: true,
-      ident: { type: 'pc', os: 'macOS', os_ver: '15.6', brand: 'Apple', model: 'MacBook Pro', confidence: 90, hostname: 'MacBook-Pro', hostname_src: 'mdns',
-        services: ['_ssh._tcp', '_smb._tcp', '_companion-link._tcp'], evidence: [{ src: 'mdns', detail: 'model=Mac15,6' }, { src: 'dhcp', detail: 'macOS DHCP 指纹' }, { src: 'ja4', detail: 'Safari / macOS TLS 栈' }] },
+      ident: { type: 'pc', os: 'macOS', os_ver: '15.6', brand: 'Apple', model: 'MacBook Pro M4', confidence: 90, hostname: 'MacBook-Pro', hostname_src: 'mdns',
+        services: ['_ssh._tcp', '_smb._tcp', '_companion-link._tcp'], evidence: [{ src: 'mdns', detail: 'model=Mac16,1' }, { src: 'dhcp', detail: 'macOS DHCP 指纹' }, { src: 'ja4', detail: 'Safari / macOS TLS 栈' }] },
       live: [['tencent_meeting', 0.82], ['feishu', 0.1], ['icloud', 0.05]], hist: ['tencent_meeting', 'feishu', 'wechat', 'icloud'],
       fg: { state: 'active', screen_state: 'active', app_id: 'tencent_meeting', name: '腾讯会议', confidence: 0.96, label: '正在用：腾讯会议', evidence_tags: ['DSCP实时标', 'STUN/SRTP'], dual_stack: { v6_pct: 76, qos_cov: 'dual_stack_ok', escape_alert: false, actual_mbps: 5.8 }, reasons: ['上行携带 WebRTC EF(46)/AF41 原生实时 DSCP 标记', 'RFC 8489 STUN + SRTP 双向 50Hz 对称媒体流', '域名命中 *.meeting.qq.com'] },
       traffic_type: { type: 'call', label: '视频会议' }, live_call: { label: '腾讯会议', kind: 'video', since: T - 23 * 60 } },
-    { mac: '5e:20:b7:3a:c4:18', ip: '192.168.43.52', hostname: '任天堂 Switch', hostname_src: 'manual', vendor: 'Nintendo', online: true, mark_id: 6,
+    { mac: '5e:20:b7:3a:c4:18', ip: '192.168.43.52', hostname: 'Nintendo Switch', hostname_src: 'manual', vendor: 'Nintendo', online: true, mark_id: 6,
       base: [1.8 * MB, 40 * KB], usage8: 7.1 * GB, onlineMin: [88, 120, 64, 302, 245, 0, 90],
       ident: { type: 'console', os: 'Horizon', brand: '任天堂', model: 'Switch OLED', confidence: 82, hostname: 'Nintendo-Switch', hostname_src: 'dhcp',
         evidence: [{ src: 'dhcp', detail: 'vendor class = Nintendo' }, { src: 'sni', detail: '*.d4c.nintendo.net' }] },
       live: [['nintendo_eshop', 0.93], ['nintendo_online', 0.05]], hist: ['nintendo_eshop', 'nintendo_online'],
       traffic_type: { type: 'download', label: '下载游戏更新' },
       schedule: { windows: [{ days: [1, 2, 3, 4, 5], start: '02:00', end: '06:00', down_mbps: 12, up_mbps: 4, block: false }, { days: [0, 6], start: '02:30', end: '06:30', down_mbps: 12, up_mbps: 4, block: false }] } },
-    { mac: '6a:0e:55:b1:9c:42', ip: '192.168.43.67', hostname: '客厅电视', hostname_src: 'manual', vendor: 'Xiaomi', online: true, mark_id: 7,
+    { mac: '6a:0e:55:b1:9c:42', ip: '192.168.43.67', hostname: '小米智能电视', hostname_src: 'manual', vendor: 'Xiaomi', online: true, mark_id: 7,
       base: [2.3 * MB, 60 * KB], usage8: 12.8 * GB, onlineMin: [190, 245, 160, 330, 410, 380, 205],
       ident: { type: 'tv', os: 'Android TV', os_ver: '11', brand: '小米', model: 'Redmi 智能电视 X65', confidence: 86, hostname: 'MiTV-AXSU', hostname_src: 'dhcp',
         services: ['_googlecast._tcp', '_miio._udp'], evidence: [{ src: 'mdns', detail: '_googlecast._tcp' }, { src: 'ssdp', detail: 'urn:schemas-upnp-org:device:MediaRenderer:1' }] },
@@ -125,40 +136,94 @@
       ident: { type: 'iot', os: 'Linux', brand: '小米', model: '小爱音箱 Pro', confidence: 76, hostname: 'xiaomi-wifispeaker-l15a', hostname_src: 'dhcp',
         evidence: [{ src: 'dhcp', detail: 'xiaomi-wifispeaker-l15a' }, { src: 'mdns', detail: '_miio._udp' }] },
       live: [['qqmusic', 0.85], ['netease_music', 0.12]], hist: ['qqmusic', 'netease_music'], traffic_type: { type: 'music', label: '在线音乐' } },
-    { mac: '8a:3d:62:f0:11:c9', ip: '192.168.43.38', hostname: '华为 MatePad', hostname_src: 'manual', vendor: 'Huawei', online: true, mark_id: 9,
+    { mac: '8a:3d:62:f0:11:c9', ip: '192.168.43.38', hostname: 'HUAWEI MatePad', hostname_src: 'manual', vendor: 'Huawei', online: true, mark_id: 9,
       status: 'allowed', base: [640 * KB, 52 * KB], usage8: 1.3 * GB, onlineMin: [112, 85, 120, 60, 95, 140, 96],
       ident: { type: 'tablet', os: 'HarmonyOS', os_ver: '4.2', brand: '华为', model: 'MatePad 11.5', confidence: 84, hostname: 'HUAWEI_MatePad', hostname_src: 'dhcp',
         evidence: [{ src: 'dhcp', detail: 'HUAWEI_MatePad' }, { src: 'sni', detail: '*.dbankcloud.cn · *.hicloud.com' }] },
       live: [['kuaishou', 0.74], ['wechat', 0.18]], hist: ['kuaishou', 'peacekeeper', 'wechat'],
       fg: { state: 'active', screen_state: 'active', app_id: 'kuaishou', name: '快手', confidence: 0.90, label: '正在用：快手', evidence_tags: ['短视频流', 'QUIC连接'], dual_stack: { v6_pct: 84, qos_cov: 'dual_stack_ok', escape_alert: false, actual_mbps: 5.1 }, reasons: ['HTTPS/QUIC 分片连续拉流，命中 *.kwimgs.com', '上划切换特征明显'] },
       traffic_type: { type: 'short_video', label: '刷短视频' } },
-    { mac: 'a6:5b:0f:93:7e:24', ip: '192.168.43.84', hostname: 'ThinkPad', hostname_src: 'manual', vendor: 'Lenovo', online: true, mark_id: 10,
+    { mac: 'a6:5b:0f:93:7e:24', ip: '192.168.43.84', hostname: 'Windows 11 PC', hostname_src: 'manual', vendor: 'Lenovo', online: true, mark_id: 10,
       base: [780 * KB, 160 * KB], usage8: 4.6 * GB, onlineMin: [410, 455, 0, 0, 380, 420, 396],
       ident: { type: 'pc', os: 'Windows', os_ver: '11', brand: '联想', model: 'ThinkPad X1 Carbon', confidence: 89, hostname: 'ThinkPad-X1', hostname_src: 'dhcp',
         services: ['_smb._tcp'], evidence: [{ src: 'dhcp', detail: 'MSFT 5.0' }, { src: 'nbns', detail: 'THINKPAD-X1' }, { src: 'sni', detail: '*.windowsupdate.com' }] },
       live: [['_tunnel', 0.62], ['windows_update', 0.22], ['teams', 0.08]], hist: ['_tunnel', 'windows_update', 'teams', 'wechat'],
       traffic_type: { type: 'tunnel', label: 'VPN 隧道' },
       vpn: { level: 'certain', reason: 'WireGuard（udp 51820）', share: 0.62, bytes: 48 * MB, dst: '203.0.113.18', window_sec: 300 },
-      quota: { daily_gb: 5, monthly_gb: 60, action: 'throttle', throttle_mbps: 4, throttle_up_mbps: 2, used_today: 4.1 * GB, used_month: 4.6 * GB, billing_day: 1 },
+      seedToday: 4.43, quota: { daily_gb: 5, monthly_gb: 60, action: 'throttle', throttle_mbps: 4, throttle_up_mbps: 2 },
       blocks: [{ kind: 'domain', value: 'steampowered.com', label: 'Steam' }] },
     { mac: 'd2:6e:4a:8c:15:f3', ip: '192.168.43.96', hostname: '', hostname_src: 'mac', vendor: '', online: true, randomized_mac: true, first_seen: T - 6 * 60, mark_id: 11,
       base: [210 * KB, 24 * KB], usage8: 0.05 * GB, onlineMin: [6, 0, 0, 0, 0, 0, 0],
       ident: { type: 'phone', os: 'Android', confidence: 35, evidence: [{ src: 'dhcp', detail: 'option 60 = android-dhcp-14' }] },
       live: [['xiaohongshu', 0.6], ['wechat', 0.2], ['amap', 0.12]], hist: ['xiaohongshu', 'wechat', 'amap'],
-      merge_suggestion: { old_mac: 'ae:14:7c:2b:90:d5', old_name: 'Redmi K60', score: 68, old_last_seen: T - 120,
+      merge_suggestion: { old_mac: 'ae:14:7c:2b:90:d5', old_name: 'Redmi K80 Pro', score: 68, old_last_seen: T - 120,
         reasons: ['DHCP 指纹相同（android-dhcp-14）', 'TLS 指纹相同（3 个）', '常用应用重合：微信、小红书、高德地图', '主机名不同（新 MAC 没上报主机名）'] } },
-    { mac: 'ae:14:7c:2b:90:d5', ip: '192.168.43.60', hostname: 'Redmi-K60', hostname_src: 'dhcp', vendor: 'Xiaomi', online: true, mark_id: 13,
+    { mac: 'ae:14:7c:2b:90:d5', ip: '192.168.43.60', hostname: 'Redmi K80 Pro', hostname_src: 'dhcp', vendor: 'Xiaomi', online: true, mark_id: 13,
       base: [340 * KB, 42 * KB], usage8: 1.8 * GB, onlineMin: [128, 165, 92, 140, 110, 180, 135],
-      ident: { type: 'phone', os: 'Android', os_ver: '14', brand: '小米', model: 'Redmi K60', confidence: 80, hostname: 'Redmi-K60', hostname_src: 'dhcp',
-        evidence: [{ src: 'dhcp', detail: 'option 60 = android-dhcp-14' }, { src: 'hostname', detail: 'Redmi-K60' }, { src: 'sni', detail: '*.bilivideo.com · *.xiaohongshu.com' }] },
+      ident: { type: 'phone', os: 'Android', os_ver: '14', brand: '小米', model: 'Redmi K80 Pro', confidence: 80, hostname: 'Redmi K80 Pro', hostname_src: 'dhcp',
+        evidence: [{ src: 'dhcp', detail: 'option 60 = android-dhcp-14' }, { src: 'hostname', detail: 'Redmi K80 Pro' }, { src: 'sni', detail: '*.bilivideo.com · *.xiaohongshu.com' }] },
       live: [['bilibili', 0.65], ['wechat', 0.22], ['amap', 0.08]], hist: ['bilibili', 'wechat', 'xiaohongshu', 'amap'],
-      fg: { state: 'active', screen_state: 'active', app_id: 'bilibili', name: 'B站', confidence: 0.89, label: '正在用：B站', evidence_tags: ['弹幕长连', '视频分片'], dual_stack: { v6_pct: 79, qos_cov: 'dual_stack_ok', escape_alert: false, actual_mbps: 2.7 }, reasons: ['SNI 命中 upos-sz-mirrorcos.bilivideo.com 与 api.bilibili.com'] },
+      fg: { state: 'active', screen_state: 'active', app_id: 'bilibili', name: '哔哩哔哩', confidence: 0.89, label: '正在用：哔哩哔哩', evidence_tags: ['弹幕长连', '视频分片'], dual_stack: { v6_pct: 79, qos_cov: 'dual_stack_ok', escape_alert: false, actual_mbps: 2.7 }, reasons: ['SNI 命中 upos-sz-mirrorcos.bilivideo.com 与 api.bilibili.com'] },
       traffic_type: { type: 'video', label: '在线视频' } }
   ];
+  // 可重复的审核现场。visit 为 [上线秒, 离线秒, 周期秒]，只改变访客，固定设备保留编辑上下文。
+  function station(id, name, vendor, os, kind, downKB, upKB, weeklyGB, apps, extra) {
+    var ipv6 = 'fd43:8c2b:50::' + id;
+    var active = apps[0], label = appName(active), category = appCat(active);
+    var hw = name.replace(/ /g, '-');
+    var d = {
+      mac: 'b2:39:7a:1f:ce:' + id, ip: '192.168.43.' + id, ipv6: ipv6,
+      hostname: name, hostname_src: 'manual', vendor: vendor, online: true, mark_id: id,
+      base: [downKB * KB, upKB * KB], usage8: weeklyGB * GB,
+      onlineMin: [148, 193, 240, 315, 167, 127, 224],
+      ident: { type: kind, os: os, brand: vendor, model: name, confidence: 88, hostname: hw, hostname_src: 'dhcp',
+        evidence: [{src:'dhcp',detail:hw}, {src:'sni',detail:APP[active][2][0]}] },
+      live: [[active, .88], [apps[1], .12]], hist: apps,
+      traffic_type: { type: category, label: label },
+      fg: { state: 'active', screen_state: 'active', app_id: active, name: label, confidence: .93,
+        label: '正在用：' + label, evidence_tags: ['域名匹配', '流量特征'],
+        dual_stack: { v6_pct: 57 + id % 30, qos_cov: 'dual_stack_ok', escape_alert: false },
+        reasons: ['域名命中 ' + APP[active][2][0]] }
+    };
+    DEVS.push(Object.assign(d, extra || {}));
+  }
+  station(16, 'iPhone 17 Pro Max', 'Apple', 'iOS', 'phone', 1344, 166, 7.8, ['youtube', 'wechat', 'icloud', 'telegram'], { hostname: '安 · iPhone 17 Pro Max' });
+  station(19, 'iPhone 16 Pro', 'Apple', 'iOS', 'phone', 144, 52, 2.8, ['wechat','icloud','qq'], {
+    seedToday: 2, quota: { daily_gb: 2, monthly_gb: 15, action: 'block', throttle_mbps: 1, throttle_up_mbps: .5 }
+  });
+  station(22, 'iPhone 15 Pro Max', 'Apple', 'iOS', 'phone', 160, 22, 3.1, ['telegram','youtube','bilibili'], {
+    online: false, last_seen: T - 49 * 60, visit: [42, 116, 180]
+  });
+  station(24, 'Samsung Galaxy S25 Ultra', 'Samsung', 'Android', 'phone', 512, 78, 2.2, ['genshin','qq','youtube'], {
+    delay_ms: 96, jitter_ms: 18, loss_pct: 1.5
+  });
+  station(28, 'OPPO Find X8 Pro', 'OPPO', 'Android', 'phone', 312, 54, 1.2, ['douyin','wechat','qq'], {
+    status: 'blocked'
+  });
+  station(30, 'OnePlus 13', 'OnePlus', 'Android', 'phone', 80, 55, 3.5, ['peacekeeper','wechat','bilibili'], {
+    visit: [0, 84, 138]
+  });
+  station(32, 'realme GT 7 Pro', 'realme', 'Android', 'phone', 240, 44, 1.5, ['honor_of_kings','qq','wechat'], {
+    online: false, last_seen: T - 2 * 86400
+  });
+  station(33, 'vivo X200 Pro', 'vivo', 'Android', 'phone', 320, 58, 4, ['chrome','qq','wechat'], {
+    ip: 'fd43:8c2b:50::33'
+  });
+  station(34, 'Huawei Mate 70 Pro', 'Huawei', 'HarmonyOS', 'phone', 12, 4, 1.8, ['wechat','qq','amap'], {
+    online: false, last_seen: T - 18 * 3600, visit: [110, 188, 260]
+  });
+  station(35, 'PlayStation 5', 'Sony', 'Orbis', 'console', 240, 71, 4.6, ['playstation','netflix','youtube'], { hostname: '客厅 PlayStation 5' });
+  station(36, '米家智能网关', 'Xiaomi', 'Linux', 'iot', .7, 1.4, .012, ['mihome','xiaomi_store'], {
+    traffic_type: { type: 'idle', label: '空闲在线' }, fg: null
+  });
+  station(39, 'Steam Deck OLED', 'Valve', 'SteamOS', 'console', 4740, 132, 12.4, ['steam','chrome','telegram'], {
+    traffic_type: { type: 'download', label: '游戏更新' }
+  });
   DEVS.forEach(function (d) {
+    if (d.ip.indexOf(':') >= 0 && d.fg) d.fg.dual_stack.v6_pct = 100;
     ['down_mbps', 'up_mbps', 'delay_ms', 'jitter_ms', 'loss_pct'].forEach(function (k) { d[k] = d[k] || 0; });
-    d.status = d.status || 'allowed'; d.k = [1, 1]; d.cur = [0, 0]; d.auto = [d.hostname, d.hostname_src];
-    d.blocks = d.blocks || []; d.rx_bytes = d.usage8 * 0.12; d.tx_bytes = d.usage8 * 0.01;
+    d.status = d.status || 'allowed'; d.cur = [0, 0]; d.auto = [d.hostname, d.hostname_src];
+    d.blocks = d.blocks || []; d.rx_bytes = d.tx_bytes = 0;
     d.app_time_limits = d.app_time_limits || []; d.category_blocks = d.category_blocks || [];
     if (d.auto[1] === 'manual') d.auto = [d.ident && d.ident.hostname || '', d.ident && d.ident.hostname_src || 'dhcp'];
   });
@@ -168,7 +233,7 @@
   /* 分时段: 当前命中第几个窗口(跨午夜的窗口属于开始那天) */
   function schedIdx(d) {
     var s = d.schedule; if (!s || !s.windows) return -1;
-    var t = new Date(), wd = t.getDay(), yd = (wd + 6) % 7, m = t.getHours() * 60 + t.getMinutes();
+    var t = new Date(clockMs()), wd = t.getDay(), yd = (wd + 6) % 7, m = t.getHours() * 60 + t.getMinutes();
     var hm = function (x) { var a = String(x).split(':'); return (+a[0]) * 60 + (+a[1] || 0); };
     for (var i = 0; i < s.windows.length; i++) {
       var w = s.windows[i], ds = w.days && w.days.length ? w.days : [0, 1, 2, 3, 4, 5, 6], a = hm(w.start), b = hm(w.end);
@@ -193,8 +258,7 @@
     return { state: p >= 1 ? 'exceeded' : p >= 0.8 ? 'warn' : 'ok', period: p >= 1 ? (a >= 1 ? 'daily' : 'monthly') : '' };
   }
 
-  /* 速率随机游走: 围绕基准值上下浮动, 偶尔冲高; 受限速 / 封锁 / 时段断网约束 */
-  var lastStep = 0, LOAD = 1;   // LOAD: 全体共用的负载系数(慢变), 让顶部总速率和曲线有明显起伏
+  /* 速率与访问控制 */
   function isDevActive(d) {
     return !!(d && d.online && (MOCK_HS_ACTIVE || (SIM && SIM.enabled && d.sim)));
   }
@@ -202,51 +266,44 @@
     var simOn = !!(SIM && SIM.enabled);
     return DEVS.filter(function (d) { return simOn || !d.sim; });
   }
-  function stepRates() {
-    var t = Date.now(); if (t - lastStep < 650) return;
-    var dt = lastStep ? Math.min(5, (t - lastStep) / 1000) : 1; lastStep = t;
-    LOAD = lim(LOAD + (1 - LOAD) * 0.08 + (Math.random() - 0.5) * 0.22, 0.45, 1.5);
-    DEVS.forEach(function (d) {
-      for (var i = 0; i < 2; i++) {
-        d.k[i] += (1 - d.k[i]) * 0.2 + (Math.random() - 0.5) * 0.45;
-        if (Math.random() < 0.05) d.k[i] *= rnd(1.3, 1.9);
-        d.k[i] = lim(d.k[i], 0.25, 2.3);
-      }
-      var e = effective(d), rx = d.base[0] * d.k[0] * LOAD, tx = d.base[1] * d.k[1] * LOAD;
-      if (!isDevActive(d) || e.blocked) rx = tx = 0;
-      if (e.down_mbps > 0) rx = Math.min(rx, e.down_mbps * 125000 * rnd(0.9, 0.97));
-      if (e.up_mbps > 0) tx = Math.min(tx, e.up_mbps * 125000 * rnd(0.9, 0.97));
-      d.cur = [round(rx), round(tx)];
-      d.rx_bytes += rx * dt; d.tx_bytes += tx * dt;
-      if (d.sim && SIM && Array.isArray(SIM.devices)) {
-        for (var si = 0; si < SIM.devices.length; si++) {
-          if (SIM.devices[si].mac === d.mac) {
-            SIM.devices[si].cur_rx_bps = d.cur[0];
-            SIM.devices[si].cur_tx_bps = d.cur[1];
-            SIM.devices[si].online = true;
-          }
-        }
-      }
-    });
+  function appCap(d, id) {
+    var blocked = d.category_blocks.some(function (b) { return b.category === appCat(id); }) ||
+      d.app_time_limits.some(function (a) { return a.app_id === id && a.exhausted; }) ||
+      d.blocks.some(function (b) {
+        return APP[id] && APP[id][2].some(function (host) {
+          return b.kind === 'domain' ? host === b.value || host.endsWith('.' + b.value) :
+            b.kind === 'ip' && fakeIp(host) === b.value;
+        });
+      });
+    if (blocked) return 0;
+    var cap = APP_LIMITS.find(function (x) { return x.mac === d.mac && x.app_id === id; });
+    return cap ? Math.floor(cap.down_mbps * 125000) : Infinity;
   }
   function liveApps(d) {
-    if (!isDevActive(d) || !d.live.length) return [];
-    var tot = d.cur[0] + d.cur[1];
-    return d.live.map(function (x) {
-      var c = appCat(x[0]);
-      return { id: x[0], name: appName(x[0]), category: c, bps: round(tot * x[1] * rnd(0.88, 1.12)), share: x[1], system: /^system|cloud/.test(c) };
+    var total = d.cur[0] + d.cur[1];
+    if (!isDevActive(d) || !total) return [];
+    return d.appRates.map(function (x) {
+      var c = appCat(x.id);
+      return { id: x.id, name: appName(x.id), category: c, bps: x.rx + x.tx,
+        share: (x.rx + x.tx) / total, system: /^system|cloud/.test(c) };
     }).filter(function (a) { return a.bps > 0; }).sort(function (a, b) { return b.bps - a.bps; });
   }
   function devRow(d) {
     var e = effective(d), t = now(), isOn = isDevActive(d);
+    var hasDelay = d.delay_ms > 0 || d.jitter_ms > 0 || d.loss_pct > 0;
+    var hasLimit = d.limit_enabled !== false && (d.down_mbps > 0 || d.up_mbps > 0);
+    e.manual_limit = { down_mbps: d.down_mbps, up_mbps: d.up_mbps };
+    e.sim = true;
     var r = {
       mac: d.mac, ip: d.ip, hostname: d.hostname, hostname_src: d.hostname_src, vendor: d.vendor, iface: d.sim ? 'sim' : IFACE,
       sim: !!d.sim, status: d.status, online: isOn, last_seen: isOn ? t - 1 - (hashStr(d.mac) % 3) : (d.last_seen || T - 60),
       cleanup_has_entry: hasCleanupEntry(d),
       rx_bps: isOn ? d.cur[0] : 0, tx_bps: isOn ? d.cur[1] : 0, rx_bytes: round(d.rx_bytes), tx_bytes: round(d.tx_bytes),
       randomized_mac: !!d.randomized_mac, mark_id: d.mark_id,
-      limit_enabled: d.limit_enabled !== false && (d.down_mbps > 0 || d.up_mbps > 0), down_mbps: d.down_mbps, up_mbps: d.up_mbps,
-      delay_enabled: d.delay_ms > 0 || d.jitter_ms > 0 || d.loss_pct > 0, delay_ms: d.delay_ms, jitter_ms: d.jitter_ms, loss_pct: d.loss_pct,
+      limit_enabled: hasLimit, down_mbps: d.down_mbps, up_mbps: d.up_mbps,
+      limit_pending_sync: false, limit_apply_mode: hasLimit ? 'full' : 'none',
+      delay_pending_sync: false, delay_apply_mode: hasDelay ? 'full' : 'none',
+      delay_enabled: hasDelay, delay_ms: d.delay_ms, jitter_ms: d.jitter_ms, loss_pct: d.loss_pct,
       sqm_enabled: !!d.sqm_enabled, whitelist: !!d.whitelist, app_qos: !!d.app_qos,
       ident: d.ident || null, effective: e,
       quota: null, schedule: null,
@@ -254,9 +311,15 @@
       live_apps: liveApps(d)
     };
     if (d.sim_type) r.sim_type = d.sim_type;
-    if (isOn && d.fg) r.fg = d.fg;
-    if (isOn && d.traffic_type) r.traffic_type = d.traffic_type;
-    if (isOn && d.live_call) r.live_call = d.live_call;
+    if (isOn && d.fg && r.live_apps.some(function (a) { return a.id === d.fg.app_id; })) {
+      r.fg = clone(d.fg);
+      if (r.fg.dual_stack) {
+        r.fg.dual_stack.actual_mbps = +(r.rx_bps / 125000).toFixed(2);
+        r.fg.dual_stack.limit_mbps = e.down_mbps;
+      }
+    }
+    if (isOn && r.live_apps.length && d.traffic_type) r.traffic_type = d.traffic_type;
+    if (isOn && r.live_apps.length && d.live_call) r.live_call = d.live_call;
     if (d.vpn) r.vpn = d.vpn;
     if (d.merge_suggestion) r.merge_suggestion = d.merge_suggestion;
     if (d.auto_inherited_from) {
@@ -271,7 +334,7 @@
       var mArch = MERGE_ARCHIVES[mFromList[0]];
       r.merged_from_name = (mArch && mArch.from_name) || d.auto_inherited_name || mFromList[0];
     }
-    if (d.quota) { var qs = quotaState(d.quota); r.quota = Object.assign({}, d.quota, { state: qs.state, exceeded_period: qs.period, applied: e.reason === 'quota', month_start: Math.floor(new Date(new Date().getFullYear(), new Date().getMonth(), 1).getTime() / 1000) }); }
+    if (d.quota) { var qs = quotaState(d.quota); r.quota = Object.assign({}, d.quota, { state: qs.state, exceeded_period: qs.period, applied: e.reason === 'quota', triggered: e.reason === 'quota', history_status: 'available', month_start: Math.floor(cycleStart().getTime() / 1000) }); }
     if (d.schedule) r.schedule = { windows: d.schedule.windows, active_window_index: schedIdx(d) };
     if (d.app_time_limits.length) r.app_time_limits = d.app_time_limits;
     if (d.category_blocks.length) r.category_blocks = d.category_blocks;
@@ -282,7 +345,8 @@
     var simOn = !!(SIM && SIM.enabled);
     return hashStr((MOCK_HS_ACTIVE ? '1#' : '0#') + (simOn ? 'S#' : '_') + visibleDevs().map(function (d) {
       return [d.mac, d.ip, isDevActive(d), d.status, d.down_mbps, d.up_mbps, d.delay_ms, d.jitter_ms, d.loss_pct, d.sqm_enabled, d.whitelist, d.app_qos, d.hostname,
-        JSON.stringify(d.quota || ''), JSON.stringify(d.schedule || ''), JSON.stringify(d.app_time_limits), JSON.stringify(d.category_blocks), d.merge_suggestion ? 1 : 0, schedIdx(d)].join('|');
+        JSON.stringify(d.quota && [d.quota.daily_gb, d.quota.monthly_gb, d.quota.action, d.quota.throttle_mbps, d.quota.throttle_up_mbps, quotaState(d.quota).state]),
+        JSON.stringify(d.schedule || ''), JSON.stringify(d.app_time_limits.map(function (x) { return [x.app_id, x.minutes, x.exhausted]; })), JSON.stringify(d.category_blocks), d.merge_suggestion ? 1 : 0, schedIdx(d)].join('|');
     }).join('#') + '@' + JSON.stringify(ALIASES)).toString(16) + 'c0ffee';
   }
   // 演示快照仅用于本地预览，不依赖实时速率或时间。
@@ -291,16 +355,18 @@
   }
   function previewRevision() { return ('0'.repeat(64) + devSig()).slice(-64); }
   function devicesPayload() {
-    stepRates();
     var simOn = !!(SIM && SIM.enabled);
     var rows = visibleDevs().sort(function (a, b) { return ipNum(a.ip) - ipNum(b.ip); }).map(devRow);
-    return { devices: rows, cleanup_revision: previewRevision(), whitelist_mode: CFG.whitelist_mode, remote_enabled: CFG.remote_enabled, sim: simOn, sim_active: simOn, hotspot_active: MOCK_HS_ACTIVE, hotspot_iface: MOCK_HS_ACTIVE ? IFACE : (simOn ? 'sim' : ''), hotspot_ip: MOCK_HS_ACTIVE ? GW : '', devices_sig: devSig() };
+    return { devices: rows, devices_available: true, rules_available: true, app_controls_available: true, app_controls_sync_pending: false, cleanup_revision: previewRevision(), whitelist_mode: CFG.whitelist_mode, remote_enabled: CFG.remote_enabled, sim: simOn, sim_active: simOn, hotspot_active: MOCK_HS_ACTIVE, hotspot_iface: MOCK_HS_ACTIVE ? IFACE : (simOn ? 'sim' : ''), hotspot_ip: MOCK_HS_ACTIVE ? GW : '', devices_sig: devSig() };
   }
   function liveSummary() {
-    stepRates();
     var simOn = !!(SIM && SIM.enabled);
     var list = visibleDevs(), on = 0, rx = 0, tx = 0;
     list.forEach(function (d) { if (isDevActive(d)) { on++; rx += d.cur[0]; tx += d.cur[1]; } });
+    AUTORATE.actual_down_mbps = +(rx / 125000).toFixed(3); AUTORATE.actual_up_mbps = +(tx / 125000).toFixed(3);
+    AUTORATE.load_down = AUTORATE.actual_down_mbps / AUTORATE.cur_down_mbps;
+    AUTORATE.load_up = AUTORATE.actual_up_mbps / AUTORATE.cur_up_mbps;
+    AUTORATE.rtt_sample_ok = true; AUTORATE.rtt_sampled_at = now(); AUTORATE.updated_at = now();
     var hsFlows = typeof v6MockComputeHotspotFlows === 'function' ? v6MockComputeHotspotFlows() : (on > 0 ? 18 : 0);
     var hostFlows = typeof v6MockComputeHostFlows === 'function' ? v6MockComputeHostFlows() : 25;
     return { hotspot_active: MOCK_HS_ACTIVE, sim: simOn, sim_active: simOn, iface: MOCK_HS_ACTIVE ? IFACE : (simOn ? 'sim' : ''), hotspot_iface: MOCK_HS_ACTIVE ? IFACE : (simOn ? 'sim' : ''), hotspot_ip: MOCK_HS_ACTIVE ? GW : '', iface_method: 'tethering', online: on, total: list.length,
@@ -321,7 +387,7 @@
     enabled: true,
     unknown_device: { enabled: true, quiet_hour_start: 23, quiet_hour_end: 7, min_interval_sec: 1800 },
     anomaly_traffic: { enabled: true, ratio_threshold: 3, min_bytes: 50 * MB },
-    monthly_quota: { enabled: true, limit_bytes: 15 * GB, warn_at_pct: 80 }
+    monthly_quota: { enabled: true, limit_bytes: 40 * GB, warn_at_pct: 80 }
   };
   var HOTSPOT_FEATURES = {
     ok: true, local: true, revision: 'preview-0',
@@ -352,7 +418,7 @@
   var MOCK_SIGNAL = {
     available: true, mode: 'cellular', rat: '5G SA', display_rat: '5G-A', is_5ga: true,
     dual_sim: true, max_slots: 2,
-    slot: 2, sub_id: 2, carrier: '中国移动', custom_name: '中国移不动', carrier_short: '移动', mcc_mnc: '46000',
+    slot: 2, sub_id: 2, carrier: '中国移动', custom_name: '中国移动', carrier_short: '移动', mcc_mnc: '46000',
     sharing_mode: '2.6GHz+700MHz 移广双载波共享', upstream_iface: 'rmnet_data2',
     band: 'n41', bandwidth_mhz: 100, pcc_bw_mhz: 100, scc_bw_mhz: 30,
     band_combo: 'n41+n28', total_bw_mhz: 130, ca_count: 2,
@@ -372,7 +438,7 @@
     ],
     sim_slots: [
       { slot: 1, sub_id: 1, carrier: '中国联通', carrier_short: '联通', rat: '5G SA', display_rat: '5G SA', is_5ga: false, band: 'n78', bandwidth_mhz: 100, total_bw_mhz: 100, ca_count: 1, rsrp_dbm: -88, rsrq_db: -9, has_rsrq: true, sinr_db: 19, has_sinr: true, bars: 4, is_default_data: false, standby_sa: true },
-      { slot: 2, sub_id: 2, carrier: '中国移动', custom_name: '中国移不动', carrier_short: '移动', rat: '5G SA', display_rat: '5G-A', is_5ga: true, band: 'n41', bandwidth_mhz: 100, band_combo: 'n41+n28', total_bw_mhz: 130, ca_count: 2, cell_bandwidths_mhz: [100, 30], rsrp_dbm: -84, rsrq_db: -8, has_rsrq: true, sinr_db: 21, has_sinr: true, bars: 4, is_default_data: true, standby_sa: true }
+      { slot: 2, sub_id: 2, carrier: '中国移动', custom_name: '中国移动', carrier_short: '移动', rat: '5G SA', display_rat: '5G-A', is_5ga: true, band: 'n41', bandwidth_mhz: 100, band_combo: 'n41+n28', total_bw_mhz: 130, ca_count: 2, cell_bandwidths_mhz: [100, 30], rsrp_dbm: -84, rsrq_db: -8, has_rsrq: true, sinr_db: 21, has_sinr: true, bars: 4, is_default_data: true, standby_sa: true }
     ],
     wifi_mlo_supported: true,
     handover_count: 1, jitter_db: 4, min_dbm: -87, max_dbm: -83, avg_dbm: -85,
@@ -495,9 +561,10 @@
     }
     _recalcMockSignalMeta();
   })();
-  var _lastSigStepMs = Date.now();
+  var _lastSigStepMs = clockMs();
   function stepMockSignal(force) {
-    var nowMs = Date.now();
+    if (pausedAt != null) return;
+    var nowMs = clockMs();
     if (!force && nowMs - _lastSigStepMs < 1800) return;
     _lastSigStepMs = nowMs;
     var h = MOCK_SIGNAL.history;
@@ -538,7 +605,7 @@
     MOCK_WIFI_MLO_SIGNAL.updated_at = nextTs;
     _recalcMockSignalMeta();
   }
-  var PU_CFG = { billing_day: 1, warn_percent: 80, plan_sim1_gb: 30, plan_sim2_gb: 100, anchor_sim1_gb: 0, anchor_sim2_gb: 0, use_netstats: 'auto' };
+  var PU_CFG = { billing_day: 1, warn_percent: 80, plan_sim1_gb: 30, plan_sim2_gb: 500, anchor_sim1_gb: 0, anchor_sim2_gb: 0, use_netstats: 'auto' };
   var SELF_ON = { toggle: true, auto_expand: true, auto_promote: false }, evalCleared = false;
   var DNS = { enabled: false, block_mode: 'nxdomain', log_queries: false, log_redact: true };
   var FG_ENGINE = 'hmm';
@@ -549,20 +616,20 @@
     'ce:41:7a:09:3b:62': {
       from_mac: 'ce:41:7a:09:3b:62',
       to_mac: '0a:7f:3c:41:9e:21',
-      from_name: '小米 14 (第二台/旧MAC)',
-      to_name: '小米 14',
+      from_name: 'Xiaomi 15 Ultra (第二台/旧MAC)',
+      to_name: 'Xiaomi 15 Ultra',
       merged_at: T - 3600,
       has_archive: true,
       auto_inherit: true,
       score: 94,
       snap: {
-        mac: 'ce:41:7a:09:3b:62', ip: '192.168.43.88', hostname: 'Xiaomi-14-B', hostname_src: 'dhcp',
+        mac: 'ce:41:7a:09:3b:62', ip: '192.168.43.88', hostname: 'Xiaomi-15-Ultra-B', hostname_src: 'dhcp',
         vendor: 'Xiaomi', online: false, last_seen: T - 3600, mark_id: 12, randomized_mac: true,
         status: 'allowed', down_mbps: 0, up_mbps: 0, delay_ms: 0, jitter_ms: 0, loss_pct: 0,
-        k: [1, 1], cur: [0, 0], auto: ['Xiaomi-14-B', 'dhcp'], blocks: [],
+        k: [1, 1], cur: [0, 0], auto: ['Xiaomi-15-Ultra-B', 'dhcp'], blocks: [],
         base: [0, 0], usage8: 0.42 * GB, rx_bytes: 0.05 * GB, tx_bytes: 0.004 * GB,
         onlineMin: [42, 0, 0, 0, 0, 0, 0], app_time_limits: [], category_blocks: [],
-        ident: { type: 'phone', os: 'Android', os_ver: '15', brand: '小米', model: 'Xiaomi 14', confidence: 88 },
+        ident: { type: 'phone', os: 'Android', os_ver: '15', brand: '小米', model: 'Xiaomi 15 Ultra', confidence: 88 },
         live: [], hist: ['wechat', 'douyin']
       }
     }
@@ -579,7 +646,7 @@
   ];
   var TOKENS = [
     { token_id: '7f3a9c21d0e84b6f', label: '书房 MacBook · Safari', ip_hint: '192.168.43.31', last_seen: T - 320 },
-    { token_id: 'c41e08b9a27d5f13', label: 'iPad Air · Safari', ip_hint: '192.168.43.45', last_seen: T - 2 * 86400 }
+    { token_id: 'c41e08b9a27d5f13', label: 'iPad Pro M4 · Safari', ip_hint: '192.168.43.45', last_seen: T - 2 * 86400 }
   ];
   var CANDS = [
     { apex: 'xhscdn.net', tier: 'high', uid: '10288', app: '小红书', hits: 46, windows: 7 },
@@ -615,71 +682,56 @@
   /* ═════════════ 流量统计(确定性: 按日期生成, 同一天每次一样) ═════════════ */
   var HW = [.22, .12, .08, .06, .05, .07, .14, .32, .5, .58, .62, .68, .8, .7, .62, .66, .78, .95, 1.25, 1.55, 1.75, 1.6, 1.15, .55];
   var HWS = HW.reduce(function (a, b) { return a + b; }, 0);
-  function dayStat(off) {
-    var d = dayAt(off), r = srand('hnc-day-' + ymd(d)), wk = d.getDay() === 0 || d.getDay() === 6;
-    var full = { hs: (3.8 + r() * 2.8) * (wk ? 1.3 : 1) * GB, lc: (0.6 + r() * 0.8) * GB, lw: (0.12 + r() * 0.45) * GB };
-    var c = new Date(), ch = c.getHours(), cf = (c.getMinutes() * 60 + c.getSeconds()) / 3600;
-    var o = { d: d, hs: 0, lc: 0, lw: 0, h: [] };
-    for (var h = 0; h < 24; h++) {
-      var k = off > 0 || h < ch ? 1 : h === ch ? cf : 0, s = HW[h] / HWS * (0.8 + r() * 0.4) * k;
-      var x = { hs: full.hs * s, lc: full.lc * s, lw: full.lw * s };
-      o.h.push(x); o.hs += x.hs; o.lc += x.lc; o.lw += x.lw;
-    }
-    return o;
-  }
+  function dayStat(off) { return traffic.day(off); }
   function statsRange(range) {
-    if (range === 'today') return dayStat(0).h.map(function (x, i) { return { label: p2(i) + ':00', rx: round(x.hs * 0.93), tx: round(x.hs * 0.07) }; });
+    if (range === 'today') return dayStat(0).h.map(function (x, i) { return { label: p2(i) + ':00', rx: x.rx, tx: x.tx, sampled: i <= new Date(clockMs()).getHours() }; });
     var n = range === 'week' ? 7 : range === 'all' ? 90 : 30, out = [];
-    for (var off = n - 1; off >= 0; off--) { var s = dayStat(off); out.push({ label: mdDash(s.d), rx: round(s.hs * 0.93), tx: round(s.hs * 0.07) }); }
+    for (var off = n - 1; off >= 0; off--) { var s = dayStat(off); out.push({ label: mdDash(s.d), rx: s.rx, tx: s.tx }); }
     return out;
   }
-  function sumDays(n, k) { var t = 0; for (var i = 0; i < n; i++) t += dayStat(i)[k || 'hs']; return t; }
-  var SHARE = [['iqiyi', .19], ['douyin', .16], ['nintendo_eshop', .11], ['bilibili', .085], ['_unknown', .065], ['xiaomi_store', .055], ['genshin', .05],
-    ['wechat', .045], ['_tunnel', .042], ['honor_of_kings', .035], ['tencent_meeting', .03], ['windows_update', .028], ['xiaohongshu', .024], ['tencent_video', .02],
-    ['icloud', .012], ['_local', .011], ['qqmusic', .01], ['feishu', .008], ['amap', .006], ['taobao', .005], ['kuaishou', .004]];
-  var ACT_H = { douyin: 2.4, iqiyi: 2.1, bilibili: 1.3, honor_of_kings: 1.1, genshin: 0.8, wechat: 3.2, tencent_meeting: 0.9, xiaohongshu: 0.7, qqmusic: 5.5,
+  var ACT_H = { steam: .9, chrome: .8, qq: .7, telegram: .3, youtube: 1.2, netflix: .9, peacekeeper: .5, playstation: 1.1,  douyin: 2.4, iqiyi: 2.1, bilibili: 1.3, honor_of_kings: 1.1, genshin: 0.8, wechat: 3.2, tencent_meeting: 0.9, xiaohongshu: 0.7, qqmusic: 5.5,
     nintendo_eshop: 0.6, nintendo_online: 0.9, xiaomi_store: 0.3, amap: 0.2, tencent_video: 0.4, feishu: 1.6, taobao: 0.3, kuaishou: 0.4, teams: 1.2 };
-  function dayFrac() { var c = new Date(); return Math.max(0.05, (c.getHours() * 3600 + c.getMinutes() * 60) / 86400); }
+  function dayFrac() { var c = new Date(clockMs()); return Math.max(0.05, (c.getHours() * 3600 + c.getMinutes() * 60) / 86400); }
   function appUsage(days) {
-    var tot = sumDays(days), r = srand('au' + days + ymd(dayAt(0))), act = days === 1 ? dayFrac() : days - 1 + dayFrac();
-    var apps = SHARE.map(function (x) {
-      var v = tot * x[1] * (0.85 + r() * 0.3), up = x[0] === 'tencent_meeting' || x[0] === '_tunnel' ? 0.35 : x[0] === 'icloud' ? 0.4 : 0.06;
-      var o = { id: x[0], name: appName(x[0]), category: appCat(x[0]), up: round(v * up), down: round(v * (1 - up)) };
-      if (ACT_H[x[0]]) o.active_sec = round(ACT_H[x[0]] * 3600 * act * (0.8 + r() * 0.4));
-      if (x[0] === 'wechat' || x[0] === 'douyin') o.inferred_bytes = round(v * 0.04);
+    var totals = traffic.totals(days), act = days - 1 + dayFrac();
+    var apps = Object.keys(totals.apps).map(function (id) {
+      var a = totals.apps[id], o = { id: id, name: appName(id), category: appCat(id), up: a.tx, down: a.rx };
+      if (ACT_H[id]) o.active_sec = round(ACT_H[id] * 3600 * act);
+      if (id === 'wechat' || id === 'douyin') o.inferred_bytes = round((a.rx + a.tx) * .04);
       return o;
-    }).sort(function (a, b) { return (b.up + b.down) - (a.up + a.down); });
-    var out = { ok: true, days: days, readable: true, acct: true, by_app: apps, total_up: 0, total_down: 0, inferred_bytes: 0 };
-    apps.forEach(function (a) { out.total_up += a.up; out.total_down += a.down; out.inferred_bytes += a.inferred_bytes || 0; });
-    if (days === 1) out.by_hour = dayStat(0).h.map(function (x, i) { return { h: i, up: round(x.hs * 0.07), down: round(x.hs * 0.93) }; });
+    }).filter(function (x) { return x.down + x.up > 0; }).sort(function (a, b) { return b.up + b.down - a.up - a.down; });
+    var out = { ok: true, days: days, readable: true, acct: true, history_status: apps.length ? 'available' : 'empty',
+      by_app: apps, total_up: totals.tx, total_down: totals.rx, inferred_bytes: 0 };
+    apps.forEach(function (a) { out.inferred_bytes += a.inferred_bytes || 0; });
+    if (days === 1) out.by_hour = totals.h.map(function (x, i) { return { h: i, up: x.tx, down: x.rx }; });
     return out;
   }
   function dpiHistory(days, mac) {
-    var share = 1, d = mac ? dev(mac) : null;
-    if (d) share = Math.max(0.002, d.usage8 / (48 * GB));
-    var by = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-    for (var i = 0; i < days; i++) dayStat(i).h.forEach(function (x, h) { by[h] += x.hs * share * 0.86; });
-    var tot = by.reduce(function (a, b) { return a + b; }, 0), r = srand('dh' + days + (mac || ''));
-    var list = d ? d.hist.map(function (id, i) { return [id, [0.5, 0.25, 0.12, 0.08, 0.05][i] || 0.03]; }) : SHARE.filter(function (x) { return x[0].charAt(0) !== '_'; });
+    var t = traffic.totals(days, mac);
     return {
-      ok: true, history_status: 'available', history_reason: '', generated_at: now(), days_requested: days, window_start: ymdDash(dayAt(days - 1)), window_end: ymdDash(dayAt(0)), sample_count: 96 * days - 3,
-      total_rx: round(tot * 0.93), total_tx: round(tot * 0.07),
-      by_app: list.map(function (x) { var v = tot * x[1] * (0.85 + r() * 0.3); return { app_id: x[0], name: appName(x[0]), cat: appCat(x[0]), rx: round(v * 0.93), tx: round(v * 0.07) }; }),
-      by_hour: by.map(function (v, h) { return { hour: h, rx: round(v * 0.93), tx: round(v * 0.07) }; })
+      ok: true, history_status: t.rx + t.tx ? 'available' : 'empty', history_reason: '', generated_at: now(), days_requested: days,
+      window_start: ymdDash(dayAt(days - 1)), window_end: ymdDash(dayAt(0)), sample_count: (days - 1) * 96 + Math.ceil(96 * dayFrac()),
+      total_rx: t.rx, total_tx: t.tx,
+      by_app: Object.keys(t.apps).map(function (id) {
+        return { app_id: id, name: appName(id), cat: appCat(id), rx: t.apps[id].rx, tx: t.apps[id].tx };
+      }).sort(function (a, b) { return b.rx + b.tx - a.rx - a.tx; }),
+      by_hour: t.h.map(function (v, h) { return { hour: h, rx: v.rx, tx: v.tx }; })
     };
   }
   function dpiUnknown(days) {
-    var tot = sumDays(days) * 0.065;
+    var u = appUsage(days);
+    function bytes(id) { var x = u.by_app.find(function (a) { return a.id === id; }); return x ? x.down + x.up : 0; }
+    var tot = bytes('_unknown');
     var items = [['svc-gw.cn', 'domain', 'u3.svc-gw.cn', .21, ['a6:5b:0f:93:7e:24']], ['203.0.113.42', 'ip', '', .16, ['5e:20:b7:3a:c4:18']], ['dewucdn.com', 'domain', 'h5static.dewucdn.com', .12, ['0a:7f:3c:41:9e:21', 'd2:6e:4a:8c:15:f3']],
       ['fqnovel.com', 'domain', 'api.fqnovel.com', .09, ['1e:52:a8:0c:77:3d']], ['198.51.100.23', 'ip', '', .07, ['6a:0e:55:b1:9c:42']], ['tuiaimg.com', 'domain', 'yun.tuiaimg.com', .05, ['1e:52:a8:0c:77:3d', '0a:7f:3c:41:9e:21']],
       ['hixiaoyu.cn', 'domain', 'static.hixiaoyu.cn', .04, ['7e:c4:19:20:5a:8b']]];
-    return { ok: true, days: days, cap_per_day: 300, total_unknown_bytes: round(tot), tunnel_bytes: round(sumDays(days) * 0.042), inferred_bytes: round(sumDays(days) * 0.009),
+    return { ok: true, days: days, cap_per_day: 300, total_unknown_bytes: round(tot), tunnel_bytes: bytes('_tunnel'), inferred_bytes: u.inferred_bytes,
       items: items.map(function (x) { return { name_or_ip: x[0], kind: x[1], sample: x[2] || x[0], bytes: round(tot * x[3]), devices: x[4].length, macs: x[4] }; }) };
   }
 
   /* ═════════════ 本机 / 热点月流量 ═════════════ */
   function cycleStart() {
-    var bd = PU_CFG.billing_day, t = new Date(), y = t.getFullYear(), m = t.getMonth();
+    var bd = PU_CFG.billing_day, t = new Date(clockMs()), y = t.getFullYear(), m = t.getMonth();
     if (t.getDate() < bd) m -= 1;
     return new Date(y, m, bd);
   }
@@ -687,27 +739,44 @@
     var cs = cycleStart(), ce = new Date(cs.getFullYear(), cs.getMonth() + 1, cs.getDate()), today0 = dayAt(0);
     var cycDays = Math.round((today0 - cs) / 86400000) + 1;
     var n = period === 'today' ? 1 : period === '7d' ? 7 : period === '30d' ? 30 : cycDays;
-    var days = [], i, tot = { hs: 0, lc: 0, lw: 0 }, cyc = 0;
-    for (i = n - 1; i >= 0; i--) { var s = dayStat(i); days.push(s); tot.hs += s.hs; tot.lc += s.lc; tot.lw += s.lw; }
-    for (i = 0; i < cycDays; i++) { var s2 = dayStat(i); cyc += s2.hs + s2.lc; }
-    var trio = function (v, up) { return { rx: round(v * (1 - up)), tx: round(v * up), total: round(v) }; };
-    var cell = tot.hs + tot.lc, sim1c = 0.36 * GB * Math.min(1, cycDays / 3), sim1t = period === 'today' ? round(24 * MB * dayFrac()) : round(sim1c), plan1 = PU_CFG.plan_sim1_gb * GB, plan2 = PU_CFG.plan_sim2_gb * GB;
-    var unattrBytes = round(14.6 * MB);
+    var days = [], i, tot = { hs: 0, lc: 0, lw: 0, rx: 0, tx: 0 }, cyc = 0;
+    for (i = n - 1; i >= 0; i--) { var s = dayStat(i); days.push(s); tot.rx += s.rx; tot.tx += s.tx; tot.hs += s.hs; tot.lc += s.lc; tot.lw += s.lw; }
+    var sim1c = 0, sim1t = 0;
+    // 备用 SIM 承担少量本机流量，热点走主卡。逐日拆分，使双卡合计可与图表核对。
+    var secondary = function (s) { return round(s.lc * .06); };
+    days.forEach(function (s) { sim1t += secondary(s); });
+    for (i = 0; i < cycDays; i++) {
+      var s2 = dayStat(i);
+      sim1c += secondary(s2); cyc += s2.hs + s2.lc - secondary(s2);
+    }
+    var local = function (v, tx) { return { rx: v - tx, tx: tx, total: v }; };
+    var h = traffic.localHistory(n, 0, HOST_TRAFFIC), txCell = 0, txWifi = 0;
+    Object.keys(h).forEach(function (uid) {
+      txCell += h[uid].cell[1] + h[uid].cell[3]; txWifi += h[uid].wifi[1] + h[uid].wifi[3];
+    });
+    var l1 = local(sim1t, tot.lc ? round(txCell * sim1t / tot.lc) : 0);
+    var l2 = local(tot.lc - sim1t, txCell - l1.tx), w = local(tot.lw, txWifi), cell = tot.hs + l2.total;
+    var plan1 = PU_CFG.plan_sim1_gb * GB, plan2 = PU_CFG.plan_sim2_gb * GB;
+    var unattrBytes = 0;
     var r = {
       period: period, since: Math.floor((period === 'cycle' || period === 'month' ? cs : dayAt(n - 1)).getTime() / 1000), until: now(),
       billing_day: PU_CFG.billing_day, cycle_start: Math.floor(cs.getTime() / 1000), cycle_end: Math.floor(ce.getTime() / 1000), config: clone(PU_CFG),
       max_slots: 2,
       unattributed_cycle_bytes: unattrBytes,
-      totals: { cellular: trio(cell + sim1t, 0.08), wifi: trio(tot.lw, 0.1), hotspot: trio(tot.hs, 0.07), local: trio(tot.lc + tot.lw, 0.1) },
-      hotspot_via: { cell: trio(tot.hs, 0.07), wifi: trio(0, 0), unknown: trio(0, 0) },
+      totals: {
+        cellular: { rx: tot.rx+l1.rx+l2.rx, tx: tot.tx+l1.tx+l2.tx, total: cell+sim1t }, wifi: w,
+        hotspot: { rx: tot.rx, tx: tot.tx, total: tot.hs },
+        local: { rx: l1.rx+l2.rx+w.rx, tx: l1.tx+l2.tx+w.tx, total: tot.lc+tot.lw }
+      },
+      hotspot_via: { cell: { rx: tot.rx, tx: tot.tx, total: tot.hs }, wifi: local(0,0), unknown: local(0,0) },
       by_sim: [
-        { slot: 1, sub_id: 1, carrier: '中国联通', carriers: ['中国联通'], rat: '5G SA', display_rat: '5G SA', band: 'n78', total: sim1t, rx: round(sim1t * 0.9), tx: round(sim1t * 0.1), local_rx: round(sim1t * 0.9), local_tx: round(sim1t * 0.1),
+        { slot: 1, sub_id: 1, carrier: '中国联通', carriers: ['中国联通'], rat: '5G SA', display_rat: '5G SA', band: 'n78', total: sim1t, rx: l1.rx, tx: l1.tx, local_rx: l1.rx, local_tx: l1.tx,
           hotspot_total: 0, cycle_used: round(sim1c), netstats_cycle_used: round(sim1c * 1.018), plan_bytes: plan1, used_pct: plan1 ? sim1c / plan1 * 100 : null, is_default_data: false },
-        { slot: 2, sub_id: 2, carrier: '中国移动', custom_name: '中国移不动', carriers: ['中国移动'], rat: '5G SA', display_rat: '5G-A', is_5ga: true, band: 'n41+n28', total: round(cell), rx: round(cell * 0.92), tx: round(cell * 0.08), local_rx: round(tot.lc * 0.9), local_tx: round(tot.lc * 0.1),
+        { slot: 2, sub_id: 2, carrier: '中国移动', custom_name: '中国移动', carriers: ['中国移动'], rat: '5G SA', display_rat: '5G-A', is_5ga: true, band: 'n41+n28', total: round(cell), rx: tot.rx+l2.rx, tx: tot.tx+l2.tx, local_rx: l2.rx, local_tx: l2.tx,
           hotspot_total: round(tot.hs), cycle_used: round(cyc), netstats_cycle_used: round(cyc * 1.013), plan_bytes: plan2, used_pct: plan2 ? cyc / plan2 * 100 : null, is_default_data: true }
       ],
       by_day: days.map(function (s) { return { date: ymdDash(s.d), cell: round(s.hs + s.lc), wifi: round(s.lw), hotspot: round(s.hs), local: round(s.lc + s.lw) }; }),
-      default_sim: { slot: 2, carrier: '中国移动', custom_name: '中国移不动', sub_id: 2, rat: '5G SA', display_rat: '5G-A', is_5ga: true },
+      default_sim: { slot: 2, carrier: '中国移动', custom_name: '中国移动', sub_id: 2, rat: '5G SA', display_rat: '5G-A', is_5ga: true },
       sources: { sim_detect: 'ok', sim_source: 'isub', max_slots: 2, hotspot_iface: IFACE, upstream: 'cell', counters: '/proc/net/dev', last_sample: now() - 37 },
       primary_source: PU_CFG.use_netstats === 'prefer' ? 'netstats' : 'hnc',
       calibration: PU_CFG.use_netstats === 'off' ? { status: 'unavailable', reason: 'disabled' } :
@@ -719,9 +788,8 @@
 
   /* ═════════════ 实时连接 ═════════════ */
   function devConns(d) {
-    stepRates();
     var isOn = isDevActive(d);
-    var t = now(), list = [], tot = isOn ? d.cur[0] + d.cur[1] : 0, rxShare = tot ? d.cur[0] / tot : 0.9;
+    var t = now(), list = [];
     var mk = function (o) { list.push(o); return o; };
     d.live.forEach(function (x) {
       var id = x[0], doms = APP[id] ? APP[id][2] : [], cat = appCat(id), udp = cat === 'game' || id === 'tencent_meeting';
@@ -748,10 +816,17 @@
       mk({ proto: 'tcp', dst: fakeIp(b.value), dport: 443, sport: 50000 + hashStr(b.value) % 9000, name: 'api.' + b.value, svc: 'HTTPS', state: 'SYN_SENT', unreplied: true, blocked: true,
         app: b.label || '', app_id: '', w: 0, bytes: 0 });
     });
+    if (!isOn) list = [];
+    (d.appRates || []).forEach(function (x) {
+      var rows = list.filter(function (c) { return c.app_id === x.id && c.w; });
+      var weights = rows.map(function (c) { return c.w; });
+      var rx = traffic.split(x.rx, weights), tx = traffic.split(x.tx, weights);
+      rows.forEach(function (c, i) { c.down_bps = rx[i]; c.up_bps = tx[i]; });
+    });
     var bps = 0, dn = 0, up = 0, groups = {};
     list.forEach(function (c) {
-      var v = isOn ? tot * c.w * rnd(0.8, 1.2) : 0; delete c.w;
-      c.down_bps = round(v * rxShare); c.up_bps = round(v * (1 - rxShare));
+      delete c.w;
+      c.down_bps = c.down_bps || 0; c.up_bps = c.up_bps || 0;
       c.down_bytes = round(c.bytes * 0.93); c.up_bytes = round(c.bytes * 0.07); delete c.bytes;
       if (c.app_conf === undefined) delete c.app_conf;
       bps += c.down_bps + c.up_bps; dn += c.down_bytes; up += c.up_bytes;
@@ -778,27 +853,41 @@
 
   /* ═════════════ DPI 状态(dpid) + 本机应用归因 ═════════════ */
   var DPI_UP0 = 7 * 3600 + 23 * 60;
-  function selfState() {
-    var t = now(), up = (Date.now() - PAGE_T0) / 1000;
-    var A = [
+  var SELF_PROFILES = [
       ['10234', 'com.ss.android.ugc.aweme', '抖音', 3, 412, 1.24 * GB, ['v26-dy.douyinvod.com', 'api5-normal-lq.amemv.com', 'p26-sign.douyinpic.com'], ['douyin'], { douyin: 388 }],
       ['10198', 'com.tencent.mm', '微信', 3, 1286, 412 * MB, ['szextshort.weixin.qq.com', 'mmsns.qpic.cn', 'wx.qlogo.cn', 'dns.weixin.qq.com'], ['wechat'], { wechat: 1204 }],
-      ['10311', 'tv.danmaku.bili', 'B站', 3, 201, 655 * MB, ['upos-sz-mirrorcos.bilivideo.com', 'api.bilibili.com'], ['bilibili'], { bilibili: 190 }],
+      ['10311', 'tv.danmaku.bili', '哔哩哔哩', 3, 201, 655 * MB, ['upos-sz-mirrorcos.bilivideo.com', 'api.bilibili.com'], ['bilibili'], { bilibili: 190 }],
       ['10287', 'com.autonavi.minimap', '高德地图', 2, 96, 38 * MB, ['m5.amap.com', 'webrd01.is.autonavi.com'], ['amap'], { amap: 91 }],
       ['10342', 'com.taobao.taobao', '淘宝', 1, 154, 96 * MB, ['acs.m.taobao.com', 'gw.alicdn.com'], ['taobao'], { taobao: 6 }],
       ['10405', 'com.tencent.tmgp.sgame', '王者荣耀', 1, 58, 210 * MB, ['pvp.qq.com', 'gamesafe.qq.com'], ['honor_of_kings'], { honor_of_kings: 52 }],
       ['10377', 'com.netease.cloudmusic', '网易云音乐', 1, 33, 74 * MB, ['interface.music.163.com'], ['netease_music'], { netease_music: 29 }],
+      ['10423', 'com.tencent.mobileqq', 'QQ', 2, 218, 123 * MB, APP.qq[2], ['qq'], { qq: 205 }],
+      ['10424', 'com.google.android.youtube', 'YouTube', 2, 125, 872 * MB, APP.youtube[2], ['youtube'], { youtube: 123 }],
+      ['10425', 'com.android.chrome', 'Chrome', 4, 467, 72 * MB, APP.chrome[2], ['chrome'], { chrome: 445 }],
+      ['10426', 'com.netflix.mediaclient', 'Netflix', 0, 109, 458 * MB, APP.netflix[2], ['netflix'], { netflix: 95 }],
+      ['10427', 'org.telegram.messenger', 'Telegram', 1, 41, 27 * MB, APP.telegram[2], ['telegram'], { telegram: 34 }],
+      ['10428', 'com.tencent.tmgp.pubgmhd', '和平精英', 0, 73, 291 * MB, APP.peacekeeper[2], ['peacekeeper'], { peacekeeper: 71 }],
+      ['10429', 'com.miHoYo.Yuanshen', '原神', 0, 63, 206 * MB, APP.genshin[2], ['genshin'], { genshin: 58 }],
+      ['10430', 'com.valvesoftware.android.steam.community', 'Steam', 1, 40, 22 * MB, APP.steam[2], ['steam'], { steam: 37 }],
       ['10420', 'com.example.proxyclient', '代理客户端', 1, 12, 156 * MB, [], [], {}, true],
       ['1000', 'android', 'Android 系统', 2, 640, 22 * MB, ['connectivitycheck.gstatic.com', 'time.android.com'], [], {}, false, true],
       ['10045', 'com.heytap.market', '软件商店', 2, 41, 180 * MB, ['api-cn.store.heytapmobi.com'], [], {}, false, true],
       ['10052', 'com.coloros.weather.service', '天气', 1, 19, 3 * MB, ['weather.heytapmobi.com'], [], {}, false, true]
-    ];
+  ];
+  function selfState() {
+    var t = now(), up = (clockMs() - PAGE_T0) / 1000;
     var apps = {};
-    A.forEach(function (x, i) {
-      apps[x[0]] = { uid: +x[0], pkg: x[1], display_name: x[2], active_conns: x[3], total_conns: x[4], rx_bytes: round(x[5] * 0.92), tx_bytes: round(x[5] * 0.08),
-        first_seen: t - 6 * 3600, last_seen: x[3] ? t - 3 : t - 600 * (i + 1), top_snis: x[6], top_rules: x[7], rule_hit_counts: x[8], flywheel_excluded: !!x[9], is_system: !!x[10] };
+    v6LocalAppsTrafficPayload({ period: 'boot', include_system: true }).apps.forEach(function (a, i) {
+      var x = SELF_PROFILES.find(function (p) { return +p[0] === a.uid; }) || [];
+      apps[a.uid] = {
+        uid: a.uid, pkg: a.pkg, display_name: a.app_name, active_conns: a.active_conns,
+        total_conns: x[4] || 84, rx_bytes: a.bg_rx_bytes + a.fg_rx_bytes, tx_bytes: a.bg_tx_bytes + a.fg_tx_bytes,
+        first_seen: T - DPI_UP0, last_seen: a.active_conns ? t - 3 : T - 600 * (i+1), top_snis: a.top_domains,
+        top_rules: x[7] || [], rule_hit_counts: x[8] || {}, flywheel_excluded: !!x[9], is_system: a.is_system
+      };
     });
     return {
+      attribution_status: SELF_ON.toggle ? 'active' : 'disabled', observed_at: t, attribution_sources: 4, attribution_expected: 4, package_map_available: true,
       enabled: SELF_ON.toggle, reason: SELF_ON.toggle ? '' : '用户关闭', last_attrib_tick: t - 4, app_label_source: 'pm_live', live_label_count: 186, byte_sampler_source: 'bpf_map',
       interfaces: [{ name: 'rmnet_data2', started_at: t - DPI_UP0, restarts: 0, packets: round(410000 + up * 120), tls_events: round(5120 + up * 0.6), dns_events: round(8300 + up * 0.9) },
         { name: 'wlan0', started_at: t - DPI_UP0, restarts: 1, packets: round(32000 + up * 8), tls_events: round(410 + up * 0.05), dns_events: round(820 + up * 0.1) }],
@@ -808,10 +897,9 @@
       candidate_high: CANDS.filter(function (c) { return c.tier === 'high' && !c.promoted; }).length, candidate_samples: CANDS, auto_promote_on: SELF_ON.auto_promote
     };
   }
-  var PAGE_T0 = Date.now();
+  var PAGE_T0 = clockMs();
   function dpiState() {
-    stepRates();
-    var t = now(), up = DPI_UP0 + (Date.now() - PAGE_T0) / 1000;
+    var t = now(), up = DPI_UP0 + (clockMs() - PAGE_T0) / 1000;
     var stats = { packets: round(up * 942 + 3100 * Math.sin(up / 37)), dns_events: round(up * 3.1 + 40 * Math.sin(up / 23)), tls_events: round(up * 2.2 + 30 * Math.sin(up / 29)),
       kernel_drops: round(up * 0.004 + 3 * Math.sin(up / 41) + 3), bytes: round(up * 9.5 * MB) };
     var clients = {};
@@ -822,13 +910,14 @@
       var doms = []; d.hist.forEach(function (id) { (APP[id] ? APP[id][2] : []).forEach(function (x) { doms.push(x); }); });
       var r = srand('cl' + d.mac);
       clients[d.mac] = {
-        client_mac: d.mac, client_ip: d.ip, client_ips: [d.ip, '2408:8456:3c10:9a2:' + d.mac.slice(-5).replace(':', '') + ':1'], last_seen: isOn ? t - 2 : (d.last_seen || t - 60), last_hostname: d.hostname || '',
+        client_mac: d.mac, client_ip: d.ip, client_ips: d.ip.indexOf(':') >= 0 ? [d.ip] : [d.ip, d.ipv6 || 'fd43:8c2b:50::' + d.mac.slice(-5).replace(':', '')], last_seen: isOn ? t - 2 : (d.last_seen || t - 60), last_hostname: d.hostname || '',
         sim: !!d.sim,
-        dns_events: round(300 + r() * 2400), tls_events: round(200 + r() * 1800), rx_bytes: round((d.usage8 || 0.5 * GB) / 8 * 0.93), tx_bytes: round((d.usage8 || 0.5 * GB) / 8 * 0.07), last_sni: doms[0] || '',
+        dns_events: round(300 + r() * 2400), tls_events: round(200 + r() * 1800), rx_bytes: d.rx_bytes, tx_bytes: d.tx_bytes, last_sni: doms[0] || '',
         top_apps: top, top_hostnames: doms.slice(0, 6).map(function (x, i) { return { name: x, count: 120 - i * 15 }; }), top_sni: doms.slice(0, 4).map(function (x, i) { return { name: x, count: 80 - i * 12 }; })
       };
     });
-    var idb = 0.89;
+    var current = traffic.totals(1), unknown = current.apps._unknown || { rx: 0, tx: 0 };
+    var unknownBytes = unknown.rx + unknown.tx, totalBytes = current.rx + current.tx;
     var MOCK_L3_SUBS = [
       'hnc-curated-v6.3.0-alpha.3-dedup#00-core-meta',
       'hnc-curated-v6.3.0-alpha.3#01-short-video', 'hnc-curated-v6.3.0-alpha.3#02-video-live', 'hnc-curated-v6.3.0-alpha.3#03-social-im',
@@ -847,11 +936,13 @@
     return {
       available: true,
       state: {
+        capture_status: MOCK_HS_ACTIVE || SIM.enabled ? 'active' : 'idle', capture_available: true, capture_checked_at: t,
+        stats_sampled_at: t - 2, last_capture_event_at: t - 2, alive: true,
         schema_version: '2.0', generated_at: t - 2, version: VER, mode: 'af_packet', interface: MOCK_HS_ACTIVE ? IFACE : ((SIM && SIM.enabled) ? 'sim' : ''), tls_reassembly: true, ipv6_capture: true, offload_hint: false,
         uptime_s: round(up), stats: stats, clients: clients, client_count: Object.keys(clients).length, health: 'ok', rebind_count: 1,
         unique_hostnames: 2610 + round(up / 300), unique_sni: 1843 + round(up / 400), unique_ja4: 96, l3_enabled: true, l3_rule_version: 'external-d:' + MOCK_L3_SUBS.join(','), dfp_enabled: true, dfp_rule_version: 'hnc-dfp-v6.3.0-alpha.3',
         conntrack_available: true, conntrack_readable: true, conntrack_path: '/proc/net/nf_conntrack', conntrack_flows: 412,
-        unidentified_ratio: { total_bytes: round(sumDays(1)), identified_bytes: round(sumDays(1) * idb), ratio: 1 - idb },
+        unidentified_ratio: { total_bytes: totalBytes, identified_bytes: totalBytes - unknownBytes, ratio: unknownBytes / Math.max(1, totalBytes) },
         evidence_summary: { total: 48211 + round(up / 10), by_source: { sni: 31022, dns: 12840, ja4: 2210, ip_owner: 2139 } },
         top_unknown: [{ name: 'cfg.taptapdada.com', count: 41 }, { name: 'u3.svc-gw.cn', count: 23 }, { name: 'sdk.tuiaimg.com', count: 19 }, { name: 'static.hixiaoyu.cn', count: 12 }, { name: 'api.huoshan-gw.net', count: 9 }],
         self: selfState(), candidate_high: 1, auto_promote_on: SELF_ON.auto_promote,
@@ -862,11 +953,13 @@
 
   /* ═════════════ 应用时长 / 前台时间线 ═════════════ */
   var CATS = [
-    ['video', ['douyin', '抖音'], ['kuaishou', '快手'], ['weishi', '微视'], ['bilibili', 'B站'], ['iqiyi', '爱奇艺'], ['tencent_video', '腾讯视频'], ['youku', '优酷'], ['douyu', '斗鱼'], ['huya', '虎牙']],
+    ['video', ['youtube', 'YouTube'], ['netflix', 'Netflix'], ['douyin', '抖音'], ['kuaishou', '快手'], ['weishi', '微视'], ['bilibili', '哔哩哔哩'], ['iqiyi', '爱奇艺'], ['tencent_video', '腾讯视频'], ['youku', '优酷'], ['douyu', '斗鱼'], ['huya', '虎牙']],
     ['game', ['honor_of_kings', '王者荣耀'], ['genshin', '原神'], ['peacekeeper', '和平精英'], ['eggy_party', '蛋仔派对'], ['mc', '我的世界'], ['nintendo_online', 'Nintendo Switch Online']],
-    ['social', ['wechat', '微信'], ['xiaohongshu', '小红书'], ['weibo', '微博'], ['qq', 'QQ']],
+    ['social', ['telegram','Telegram'], ['wechat', '微信'], ['xiaohongshu', '小红书'], ['weibo', '微博'], ['qq', 'QQ']],
     ['shopping', ['taobao', '淘宝'], ['jd', '京东'], ['pdd', '拼多多']],
     ['music', ['qqmusic', 'QQ音乐'], ['netease_music', '网易云音乐']],
+    ['download', ['steam','Steam'], ['nintendo_eshop','任天堂 eShop']],
+    ['browser', ['chrome','Chrome']],
     ['reading', ['zhihu', '知乎'], ['fanqie', '番茄小说']]
   ];
   function appTime(mac, days) {
@@ -874,7 +967,7 @@
     var f = (days > 1 ? days - 1 : 0) + dayFrac(), r = srand('at' + (mac || '') + days);
     var apps = list.map(function (id, i) {
       var sec = round(ACT_H[id] * 3600 * f * (d ? [0.9, 0.4, 0.25, 0.15, 0.1][i] || 0.08 : 1) * (0.8 + r() * 0.4));
-      if (d && id === 'douyin') { var tl = d.app_time_limits.filter(function (x) { return x.app_id === 'douyin'; })[0]; if (tl) sec = tl.used_sec; }
+      if (d && days === 1) { var tl = d.app_time_limits.find(function (x) { return x.app_id === id; }); if (tl) sec = tl.used_sec; }
       return { id: id, name: appName(id), category: appCat(id), active_sec: sec, first_seen: midnight() + 7 * 3600, last_seen: now() - 60 };
     }).filter(function (a) { return a.active_sec > 0; }).sort(function (a, b) { return b.active_sec - a.active_sec; });
     var tot = apps.reduce(function (s, a) { return s + a.active_sec; }, 0);
@@ -921,8 +1014,8 @@
     return { available: true, running: false, generated_at: SC_AT, duration_ms: 18640, version: VER, redacted: false, summary: sum, sections: sections };
   }
 
-  /* ═════════════ v5.40.0 数据面真机命中核验仿真 (100% 对齐 dataplane_verify.go JSON 契约) ═════════════ */
-  var DPV_SNAP = { lastMs: Date.now() - 3200, runs: 1, resyncs: 0, byKey: {} };
+  /* ═════════════ 数据面核验演示（仅读取模拟账本，不探测设备内核） ═════════════ */
+  var DPV_SNAP = { runs: 1, byKey: {} };
   function dpvMarkHex(mid) {
     var m = +mid || 0;
     if (m <= 0) return '';
@@ -937,19 +1030,9 @@
   }
   function dataplaneVerifyPayload(opts) {
     opts = opts || {};
-    stepRates();
-    var nowMs = Date.now();
-    var isResync = !!opts.resync;
     var hsOrSim = MOCK_HS_ACTIVE || !!(SIM && SIM.enabled);
-    if (opts.reset_baseline) {
-      DPV_SNAP.byKey = {};
-    }
-    if (isResync) {
-      DPV_SNAP.resyncs += 1;
-    }
-    var dtSec = Math.min(12, Math.max(0.45, (nowMs - DPV_SNAP.lastMs) / 1000));
-    DPV_SNAP.lastMs = nowMs;
-    if (opts.manual || isResync) DPV_SNAP.runs += 1;
+    if (opts.reset_baseline) DPV_SNAP.byKey = {};
+    if (opts.manual || opts.resync) DPV_SNAP.runs += 1;
 
     var appByMac = {};
     APP_LIMITS.forEach(function (al, gIdx) {
@@ -961,164 +1044,79 @@
 
     var sortedDevs = visibleDevs().slice().sort(function (a, b) { return a.mac < b.mac ? -1 : (a.mac > b.mac ? 1 : 0); });
     var devicesOut = [];
-    var hitCnt = 0, idleCnt = 0, errCnt = 0, onlineMarked = 0;
+    var hitCnt = 0, ruleCnt = 0, idleCnt = 0, onlineMarked = 0;
 
-    sortedDevs.forEach(function (d, idx) {
-      var isBlacklisted = d.status === 'blocked';
-      var hasRateLimit = d.limit_enabled !== false && (d.down_mbps > 0 || d.up_mbps > 0);
-      var hasDelay = (d.delay_ms > 0 || d.jitter_ms > 0 || d.loss_pct > 0);
+    sortedDevs.forEach(function (d) {
+      var policy = effective(d), blacklisted = d.status === 'blocked';
+      var limited = policy.down_mbps > 0 || policy.up_mbps > 0;
+      var delayed = d.delay_ms > 0 || d.jitter_ms > 0 || d.loss_pct > 0;
       var devApps = appByMac[d.mac] || [];
-      var isControlled = isBlacklisted || hasRateLimit || !!d.app_qos || !!d.sqm_enabled || hasDelay || devApps.length > 0;
-      if (!isControlled) return;
+      if (!policy.blocked && !limited && !d.app_qos && !d.sqm_enabled && !delayed && !devApps.length) return;
+      var online = isDevActive(d), mid = Math.max(0, Math.floor(+d.mark_id || 0));
+      var ready = online && !policy.blocked && mid > 0, cid = dpvClassId(mid);
+      if (online && mid > 0) onlineMarked += 1;
 
-      var devOnline = isDevActive(d);
-      var mid = (+d.mark_id > 0) ? Math.floor(+d.mark_id) : 0;
-      var cid = mid > 0 ? dpvClassId(mid) : '';
-      var mhex = mid > 0 ? dpvMarkHex(mid) : '';
-      if (devOnline && mid > 0) onlineMarked += 1;
-
-      var activeFlow = devOnline && !isBlacklisted;
-      var snap = DPV_SNAP.byKey[d.mac];
-      if (!snap) {
-        var seed = idx + 1;
-        snap = {
-          downSent: activeFlow && mid > 0 ? (32845824 * seed) : 0,
-          upSent: activeFlow && mid > 0 ? (6422528 * seed) : 0,
-          downDrops: activeFlow && hasRateLimit && mid > 0 ? (12 * seed) : 0,
-          upDrops: activeFlow && hasRateLimit && mid > 0 ? (2 * seed) : 0,
-          downOver: activeFlow && (hasRateLimit || d.app_qos) && mid > 0 ? (860 * seed) : 0,
-          upOver: activeFlow && hasRateLimit && mid > 0 ? (145 * seed) : 0,
-          appSent: {},
-          appDrops: {},
-          appOver: {}
-        };
-        devApps.forEach(function (ap, j) {
-          snap.appSent[ap.app_id] = activeFlow ? Math.floor(14680064 * (j + 1)) : 0;
-          snap.appDrops[ap.app_id] = activeFlow ? (3 * (j + 1)) : 0;
-          snap.appOver[ap.app_id] = activeFlow ? (310 * (j + 1)) : 0;
-        });
-        DPV_SNAP.byKey[d.mac] = snap;
-      }
-
-      var boost = isResync ? 2.1 : (opts.manual ? 1.65 : 1.0);
-      var rxBps = activeFlow && mid > 0 ? Math.max(82000, d.cur[0] || 640000) : 0;
-      var txBps = activeFlow && mid > 0 ? Math.max(18000, d.cur[1] || 96000) : 0;
-      var downDelta = activeFlow && mid > 0 ? Math.max(49152, round(rxBps * dtSec * boost)) : 0;
-      var upDelta = activeFlow && mid > 0 ? Math.max(12288, round(txBps * dtSec * boost)) : 0;
-      var downDropDelta = activeFlow && hasRateLimit && mid > 0 && (opts.manual || isResync) ? 1 : 0;
-      var upDropDelta = 0;
-
-      snap.downSent += downDelta;
-      snap.upSent += upDelta;
-      snap.downDrops += downDropDelta;
-      snap.upDrops += upDropDelta;
-      if (activeFlow && mid > 0 && (hasRateLimit || d.app_qos)) {
-        snap.downOver += Math.max(4, Math.floor(downDelta / 32768));
-        snap.upOver += Math.max(1, Math.floor(upDelta / 32768));
-      }
-
-      var downObsKbps = activeFlow && mid > 0 ? Math.round((downDelta * 8) / (dtSec * 1000) * 100) / 100 : 0;
-      var upObsKbps = activeFlow && mid > 0 ? Math.round((upDelta * 8) / (dtSec * 1000) * 100) / 100 : 0;
-
-      var anyAppHit = false;
-      var appSentSum = 0, appDeltaSum = 0, appDropsSum = 0, appOverSum = 0;
+      // 读取核验页不放大流量。速率取当前样本，差值由前后两次读取的同一本账得出。
+      var current = traffic.totals(1,d.mac), prev = DPV_SNAP.byKey[d.mac] || current;
+      var downDelta = ready ? Math.max(0,current.rx-prev.rx) : 0;
+      var upDelta = ready ? Math.max(0,current.tx-prev.tx) : 0;
+      var dn = ready ? d.cur[0] : 0, up = ready ? d.cur[1] : 0;
+      DPV_SNAP.byKey[d.mac] = current;
+      function observed(rate) { return round(rate * .8) / 100; }
       var appClasses = devApps.map(function (ap) {
-        var appCid = '1:' + (0x9001 + ap.globalIdx).toString(16);
-        var baseFlowDelta = downDelta > 0 ? downDelta : (activeFlow ? Math.max(49152, round(480000 * dtSec * boost)) : 0);
-        var aDelta = activeFlow ? Math.max(16384, round(baseFlowDelta * 0.58)) : 0;
-        snap.appSent[ap.app_id] = (snap.appSent[ap.app_id] || 0) + aDelta;
-        if (activeFlow) snap.appOver[ap.app_id] = (snap.appOver[ap.app_id] || 0) + Math.max(2, Math.floor(aDelta / 24576));
-        var aKbps = activeFlow ? Math.round((aDelta * 8) / (dtSec * 1000) * 100) / 100 : 0;
-        var aHit = devOnline && (aDelta > 0 || snap.appSent[ap.app_id] > 0);
-        if (aHit) anyAppHit = true;
-        appSentSum += snap.appSent[ap.app_id];
-        appDeltaSum += aDelta;
-        appDropsSum += (snap.appDrops[ap.app_id] || 0);
-        appOverSum += (snap.appOver[ap.app_id] || 0);
+        var live = d.appRates.find(function (r) { return r.id === ap.app_id; });
+        var appRx = ready && live ? live.rx : 0;
+        var sent = (current.apps[ap.app_id] || {}).rx || 0;
+        var prior = (prev.apps[ap.app_id] || {}).rx || 0;
         return {
-          app_id: ap.app_id,
-          class_id: appCid,
-          parent_class_id: cid || '1:1',
-          down_limit_mbps: ap.down_mbps,
-          class_present: hsOrSim,
-          sent_bytes: snap.appSent[ap.app_id],
-          delta_bytes: aDelta,
-          drops: snap.appDrops[ap.app_id] || 0,
-          delta_drops: 0,
-          overlimits: snap.appOver[ap.app_id] || 0,
-          observed_kbps: aKbps,
-          verdict: aHit ? 'hit' : 'idle'
+          app_id: ap.app_id, app_name: appName(ap.app_id),
+          class_id: '1:' + (0x9001 + ap.globalIdx).toString(16),
+          parent_class_id: cid || '1:1', down_limit_mbps: ap.down_mbps, class_present: hsOrSim,
+          sent_bytes: sent, delta_bytes: ready ? Math.max(0,sent-prior) : 0,
+          observed_kbps_ready: ready, observed_kbps: observed(appRx),
+          verdict: appRx ? 'hit' : 'idle'
         };
       });
 
-      var outDownSent = snap.downSent, outDownDelta = downDelta, outDownDrops = snap.downDrops, outDownOver = snap.downOver;
-      if (!hasRateLimit && !d.app_qos && appClasses.length > 0 && mid <= 0) {
-        outDownSent = appSentSum;
-        outDownDelta = appDeltaSum;
-        outDownDrops = appDropsSum;
-        outDownOver = appOverSum;
+      var verdict = 'idle', label = '模拟规则就绪', reason = '等待模拟设备产生流量';
+      var ruleOnly = policy.blocked && hsOrSim;
+      if (!hsOrSim) {
+        reason = '模拟热点未开启';
+      } else if (ruleOnly) {
+        verdict = 'hit'; ruleCnt++;
+        reason = (blacklisted ? '模拟黑名单' : policy.reason === 'quota' ? '模拟配额' : '模拟时段') +
+          '规则已登记，仅停止该设备的模拟流量';
+      } else if (!online) {
+        reason = '模拟设备离线，重新接入后继续采样';
+      } else if (dn + up > 0) {
+        var controls = [];
+        if (limited) controls.push('设备限速');
+        if (d.app_qos) controls.push('应用优先');
+        if (d.sqm_enabled) controls.push('低延迟队列');
+        if (delayed) controls.push('弱网');
+        if (devApps.length) controls.push('应用限速');
+        verdict = 'hit'; label = '模拟队列命中'; hitCnt++;
+        reason = '模拟策略 · ' + controls.join('、') + '。今日设备流量 ' +
+          ((current.rx+current.tx) / MB).toFixed(2) + ' MB，仅供界面预览';
       }
-
-      var verdict = 'idle', statusLabel = '规则就绪（空闲）', reason = '限速规则已准备就绪，等待设备产生流量';
-      if (isBlacklisted && hsOrSim) {
-        verdict = 'hit';
-        statusLabel = '黑名单阻断生效';
-        reason = '双栈防火墙设备阻断规则已生效，正在拦截该设备转发流量';
-      } else if (devOnline && (outDownDelta + upDelta > 0 || outDownSent + snap.upSent > 0 || anyAppHit)) {
-        verdict = 'hit';
-        statusLabel = '限速真实生效';
-        var totalMb = ((outDownSent + snap.upSent) / MB).toFixed(2);
-        var shapeCnt = outDownOver + outDownDrops + snap.upOver + snap.upDrops;
-        reason = '限速规则已真实命中该设备流量（累计转发 ' + totalMb + ' MB，超速压制 ' + shapeCnt + ' 次）';
-      } else if (!devOnline) {
-        verdict = 'idle';
-        statusLabel = '就绪（设备离线）';
-        reason = '限速规则已准备就绪，当前设备离线，重连上网后自动生效';
-      }
-
-      if (verdict === 'hit') hitCnt += 1;
-      else if (verdict === 'idle') idleCnt += 1;
-      else errCnt += 1;
-
-      var entry = {
-        mac: d.mac,
-        name: d.hostname || d.mac,
-        ip: d.ip,
-        online: devOnline,
-        mark_id: mid,
-        mark_hex: mhex,
-        class_id: cid,
-        down_limit_mbps: hasRateLimit ? d.down_mbps : 0,
-        up_limit_mbps: hasRateLimit ? d.up_mbps : 0,
-        app_qos: !!d.app_qos,
-        app_limits_count: devApps.length,
-        down_sent_bytes: outDownSent,
-        down_delta_bytes: outDownDelta,
-        down_drops: outDownDrops,
-        down_delta_drops: downDropDelta,
-        down_overlimits: outDownOver,
-        down_observed_kbps: downObsKbps,
-        up_sent_bytes: snap.upSent,
-        up_delta_bytes: upDelta,
-        up_drops: snap.upDrops,
-        up_delta_drops: upDropDelta,
-        up_overlimits: snap.upOver,
-        up_observed_kbps: upObsKbps,
-        verdict: verdict,
-        status_label: statusLabel,
-        reason: reason,
-        app_classes: appClasses
-      };
-      if (isBlacklisted) entry.blacklisted = true;
-      devicesOut.push(entry);
+      if (verdict === 'idle') idleCnt++;
+      devicesOut.push({
+        mac: d.mac, name: d.hostname || d.ip, ip: d.ip, online: online,
+        mark_id: mid, mark_hex: dpvMarkHex(mid), class_id: cid,
+        down_limit_mbps: policy.down_mbps || 0, up_limit_mbps: policy.up_mbps || 0,
+        limit_apply_mode: limited ? 'full' : 'none', delay_apply_mode: delayed ? 'full' : 'none',
+        app_qos: !!d.app_qos, app_limits_count: devApps.length,
+        down_sent_bytes: current.rx, down_delta_bytes: downDelta,
+        down_observed_kbps_ready: ready, down_observed_kbps: observed(dn),
+        up_sent_bytes: current.tx, up_delta_bytes: upDelta,
+        up_observed_kbps_ready: ready, up_observed_kbps: observed(up),
+        verdict: verdict, status_label: label, reason: reason, blacklisted: blacklisted,
+        evidence: ruleOnly ? 'rule_ready' : '', app_classes: appClasses
+      });
     });
-
-    var overall = !hsOrSim ? 'idle' : (errCnt > 0 ? 'warn' : (hitCnt > 0 ? 'ok' : 'idle'));
-    var headline = !hsOrSim
-      ? '热点当前未开启，开启热点后可实时核验内核 HTB 限速队列命中计数'
-      : (hitCnt > 0
-        ? ('限速规则真实生效：' + hitCnt + '/' + devicesOut.length + ' 台受控设备正在按规则限速（其余 ' + idleCnt + ' 台空闲待命）')
-        : ('全部 ' + devicesOut.length + ' 台受控设备的限速规则已准备就绪，等待设备上网产生流量'));
+    var overall = hsOrSim && (hitCnt || ruleCnt) ? 'ok' : 'idle';
+    var headline = !hsOrSim ? '模拟热点未开启' : '离线演示 · ' + hitCnt + ' 台模拟队列命中，' +
+      ruleCnt + ' 台模拟封锁规则就绪，' + idleCnt + ' 台等待流量';
 
     var clsOn = hsOrSim && CFG.clsact_bpf_mode !== 'off';
     var out = {
@@ -1132,6 +1130,11 @@
       netd_low16_protected: true,
       ipv6_quic_controlled: !!CFG.quic_block,
       bpf_maps: {
+        bpf_map_readable: hsOrSim,
+        tether_bpf_detected: hsOrSim,
+        tether_limit_readable: hsOrSim,
+        clsact_check_available: hsOrSim,
+        clsact_reason: !hsOrSim ? 'not_applicable' : clsOn ? 'ok' : 'not_attached',
         mac_mark_entries: onlineMarked,
         ip_mark_entries: onlineMarked,
         tether_limit_zeroed: clsOn,
@@ -1146,8 +1149,9 @@
       summary: {
         controlled_devices: devicesOut.length,
         hitting_count: hitCnt,
+        rule_ready_count: ruleCnt,
         idle_count: idleCnt,
-        bypass_or_missing_count: errCnt,
+        bypass_or_missing_count: 0,
         overall_status: overall,
         headline: headline
       },
@@ -1181,8 +1185,8 @@
     return o;
   }
   function logText() {
-    var t = Date.now(), L = [], fmt = function (ms) { var d = new Date(ms); return ymdDash(d) + ' ' + p2(d.getHours()) + ':' + p2(d.getMinutes()) + ':' + p2(d.getSeconds()); };
-    var M = ['[service] HNC ' + VER + ' 启动完成 · 热点接口 ' + IFACE, '[hotspotd] 新设备 d2:6e:4a:8c:15:f3 → 192.168.43.96（无主机名）', '[tc] class 1:5 rate 24mbit ceil 24mbit（iPad Air）',
+    var t = clockMs(), L = [], fmt = function (ms) { var d = new Date(ms); return ymdDash(d) + ' ' + p2(d.getHours()) + ':' + p2(d.getMinutes()) + ':' + p2(d.getSeconds()); };
+    var M = ['[service] HNC ' + VER + ' 启动完成 · 热点接口 ' + IFACE, '[hotspotd] 新设备 d2:6e:4a:8c:15:f3 → 192.168.43.96（无主机名）', '[tc] class 1:5 rate 24mbit ceil 24mbit（iPad Pro M4）',
       '[watchdog] 规则巡检通过 · tc 46 条 · iptables 31 条', '[dpid] 绑定 ' + IFACE + ' · AF_PACKET · 规则库 ' + VER, '[apply] app_qos on 0a:7f:3c:41:9e:21 · 3 档优先级',
       '[stats] 采样 10 台设备 · 用时 38ms', '[detect] 低延迟队列: sch_fq_codel 可用 → 默认启用 fq_codel', '[tc] leaf qdisc fq_codel quantum 1514 target 5ms（零缓冲膨胀）',
       '[hotspotd] 5e:20:b7:3a:c4:18 计数器 +312MB（下载中）', '[watchdog] 心跳 ok · 14s', '[dpid] 前台推断: 1e:52:a8:0c:77:3d → 抖音 0.93'];
@@ -1283,7 +1287,10 @@
         timestamp: now(),
         overall: 'ok',
         json_doctor_rc: '0',
-        json_doctor_message: 'all managed json files valid',
+        json_doctor_message: '演示数据 · 配置文件均可解析',
+        stats: { health_summary_raw: { status: 'ok', components: {
+          stats_diag: 'ok', stats_identity: 'ok', stats_retention: 'ok'
+        } } },
         files: {
           'rules.json': 'ok',
           'device_names.json': 'ok',
@@ -1350,8 +1357,7 @@
       return { days: n, online_min: om, hours: hrs };
     },
     '/api/usage_month': function () {
-      var o = {}, cs = cycleStart(), f = dayFrac();
-      visibleDevs().forEach(function (d) { if (d.usage8) o[d.mac] = { rx: round(d.usage8 * (0.97 + f * 0.03) * 0.93 + d.rx_bytes * 0.02), tx: round(d.usage8 * 0.07) }; });
+      var o = traffic.month(), cs = cycleStart();
       return { ok: true, since: Math.floor(cs.getTime() / 1000), oldest_data: Math.floor(cs.getTime() / 1000), devices: o };
     },
     '/api/encdns': function () {
@@ -1381,7 +1387,7 @@
     },
     '/api/self/attrib': function () {
       var t = now(), C = [['com.ss.android.ugc.aweme', 10234, 'v26-dy.douyinvod.com', '抖音'], ['com.ss.android.ugc.aweme', 10234, 'api5-normal-lq.amemv.com', '抖音'], ['com.tencent.mm', 10198, 'szextshort.weixin.qq.com', '微信'],
-        ['com.tencent.mm', 10198, 'mmsns.qpic.cn', '微信'], ['com.tencent.mm', 10198, 'dns.weixin.qq.com', '微信'], ['tv.danmaku.bili', 10311, 'api.bilibili.com', 'B站'], ['com.autonavi.minimap', 10287, 'm5.amap.com', '高德地图'],
+        ['com.tencent.mm', 10198, 'mmsns.qpic.cn', '微信'], ['com.tencent.mm', 10198, 'dns.weixin.qq.com', '微信'], ['tv.danmaku.bili', 10311, 'api.bilibili.com', '哔哩哔哩'], ['com.autonavi.minimap', 10287, 'm5.amap.com', '高德地图'],
         ['android', 1000, 'time.android.com', ''], ['com.example.proxyclient', 10420, '', '']];
       return { file: 'self_attrib.' + ymd(dayAt(0)) + '.jsonl', t: t - 4, conns: C.map(function (c, i) { return { pkg: c[0], uid: c[1], name: c[2], remote: fakeIp(c[2] + i) + ':443', app: c[3], proto: i === 7 ? 'udp' : 'tcp', state: i === 7 ? '' : 'ESTABLISHED' }; }) };
     },
@@ -1461,7 +1467,7 @@
       return { user_rules: FP_RULES, stats: { usable: 5, flows_seen: 182340, flows_attributed_by_fp: 2311 }, learned: [
         { name: '抖音', app_id: 'douyin', ja4: 't13d1516h2_8daaf6152771_e5627efa2ab1', port_class: 'tls443', usable: true, purity: 0.97, devices: 3 },
         { name: '微信', app_id: 'wechat', ja4: 't13d1715h2_5b57614c22b0_7121afd63204', port_class: 'tls443', usable: true, purity: 0.95, devices: 4 },
-        { name: 'B站', app_id: 'bilibili', ja4: 'q13d0310h3_55b375c5d22e_cd85d2d88918', port_class: 'quic443', qtp: 'qtp1_7d3c19a0e4b2', usable: true, purity: 0.93, devices: 2 },
+        { name: '哔哩哔哩', app_id: 'bilibili', ja4: 'q13d0310h3_55b375c5d22e_cd85d2d88918', port_class: 'quic443', qtp: 'qtp1_7d3c19a0e4b2', usable: true, purity: 0.93, devices: 2 },
         { name: '王者荣耀', app_id: 'honor_of_kings', ja4: 't13d1312h2_a09f3c656075_14788d8d241b', port_class: 'tls443', usable: true, purity: 0.99, devices: 2 },
         { name: '爱奇艺', app_id: 'iqiyi', ja4: 't12d1209h2_d34a8e72043a_b39be8c56a14', port_class: 'tls443', usable: true, purity: 0.91, devices: 1 },
         { name: '小红书', app_id: 'xiaohongshu', ja4: 't13d1516h2_8daaf6152771_02713d6af862', port_class: 'tls443', usable: false, purity: 0.72, devices: 1 }] };
@@ -1487,7 +1493,7 @@
     '/api/fg_compare': function (q) { return { ok: true, engine: FG_ENGINE, days: Number(q && q.days) || 1, rounds: 2880, agree_rounds: 2506, device_hours: 8.0, classic: { switches: 59, switches_per_hour: 7.4, short_segments: 19, short_per_hour: 2.4 }, hmm: { switches: 33, switches_per_hour: 4.1, short_segments: 6, short_per_hour: 0.75 }, agree_pct: 87 }; },
     '/api/dpi_rulepack': function () { return { ok: true, exportable: { domain_rules: 38, fingerprints: 12, startup: 7 }, imported: { domain_rules: 0, fingerprints: 0, startup: 0, suffixes: 0 },
       sources: { auto_expanded: { rules: 21 }, auto_promoted: { rules: 6 }, user_custom: { rules: 3 }, user_corrections: { domain: 8 } } }; },
-    '/api/dpi_startup': function () { return { ok: true, stats: { events_total: 342 }, learned: [['抖音', 'douyin', 14, 5], ['微信', 'wechat', 22, 4], ['B站', 'bilibili', 9, 4], ['王者荣耀', 'honor_of_kings', 6, 3], ['高德地图', 'amap', 5, 3], ['小红书', 'xiaohongshu', 4, 3], ['淘宝', 'taobao', 3, 2]].map(function (x) { return { name: x[0], app_id: x[1], starts: x[2], feat: x[3], usable: true }; }) }; },
+    '/api/dpi_startup': function () { return { ok: true, stats: { events_total: 342 }, learned: [['抖音', 'douyin', 14, 5], ['微信', 'wechat', 22, 4], ['哔哩哔哩', 'bilibili', 9, 4], ['王者荣耀', 'honor_of_kings', 6, 3], ['高德地图', 'amap', 5, 3], ['小红书', 'xiaohongshu', 4, 3], ['淘宝', 'taobao', 3, 2]].map(function (x) { return { name: x[0], app_id: x[1], starts: x[2], feat: x[3], usable: true }; }) }; },
     '/api/whoami': function () { return { ok: true, authenticated: true, token_id: '7f3a9c21', session_label: '演示浏览器 · Safari', label: '演示浏览器 · Safari', ip_hint: '192.168.43.31', created: T - 86400, last_seen: now() }; },
     '/api/module_update': function (q) {
       var meta = window.__HNC_MOCK_META || {}, dev = q.channel === 'dev';
@@ -1512,7 +1518,7 @@
         ], tips: ['演示样本中守护进程总 CPU 占用低于 1%。'] };
     },
     '/api/dns/log': function () {
-      var ms = Date.now();
+      var ms = clockMs();
       return { ok: true, log_queries: !!DNS.log_queries, entries: DNS.log_queries ? [
         { ts: ms - 4000, mac: DEVS[0].mac, ip: DEVS[0].ip, qname: 'pvp.qq.com', qtype: 'A', rcode: 'NOERROR', answers: ['183.3.226.35'], ms: 11, proto: 'udp', blocked: false },
         { ts: ms - 9000, mac: DEVS[1].mac, ip: DEVS[1].ip, qname: 'v26-dy.douyinvod.com', qtype: 'AAAA', rcode: 'NOERROR', answers: ['2408:871a:2100::12'], ms: 18, proto: 'udp', blocked: false },
@@ -1564,7 +1570,7 @@
   var AUTORATE = { enabled: true, down_min_mbps: 24, down_max_mbps: 320, up_min_mbps: 8, up_max_mbps: 80, rtt_delta_ms: 25, state: 'active', hotspot_iface: IFACE, upstream_iface: 'rmnet_data2', cur_down_mbps: 186, cur_up_mbps: 52, actual_down_mbps: 31.4, actual_up_mbps: 4.8, load_down: 0.17, load_up: 0.09, base_rtt_ms: 24.5, rtt_ms: 31.2, delta_rtt_ms: 6.7, scale_events_up: 18, scale_events_down: 4, updated_at: T };
   var RMAC_POL = { auto_inherit: true, auto_inherit_score: 85, guard_mode: 'limit', guard_down_mbps: 16, guard_up_mbps: 8, client_isolation: false, ephemeral_gc_minutes: 30 };
   function pushExport(name, size) {
-    var t = new Date();
+    var t = new Date(clockMs());
     EXPORTS = EXPORTS.filter(function (x) { return x.name !== name; });
     EXPORTS.unshift({ name: name, size: size || 48620, modified: ymdDash(t) + 'T' + p2(t.getHours()) + ':' + p2(t.getMinutes()) + ':' + p2(t.getSeconds()) + '+08:00' });
   }
@@ -1706,9 +1712,9 @@
     app_limit_clear: function (p) { var mac = String(p.mac).toLowerCase(), n = APP_LIMITS.length; APP_LIMITS = APP_LIMITS.filter(function (i) { return !(i.mac === mac && (!p.app_id || i.app_id === p.app_id)); }); return 'cleared ' + (n - APP_LIMITS.length) + ' entry(s)'; },
     app_limit_shared_ips_set: function (p) { APP_LIMIT_SHARED = bool(p.enabled); return ''; },
     quota_set: function (p) {
-      var d = needDev(p.mac), q = d.quota || { used_today: 0.6 * GB, used_month: d.usage8 || 1.2 * GB, billing_day: PU_CFG.billing_day };
+      var d = needDev(p.mac), q = d.quota || {};
       q.daily_gb = +p.daily_gb || 0; q.monthly_gb = +p.monthly_gb || 0; q.action = p.action === 'block' ? 'block' : 'throttle';
-      q.throttle_mbps = +p.throttle_mbps || 1; q.throttle_up_mbps = q.throttle_mbps / 2; d.quota = q; return 'quota saved';
+      q.throttle_mbps = +p.throttle_mbps || 1; q.throttle_up_mbps = +p.throttle_up_mbps || q.throttle_mbps / 2; d.quota = q; return 'quota saved';
     },
     quota_clear: function (p) { var d = needDev(p.mac); var had = !!d.quota; d.quota = null; return had ? 'cleared' : 'nothing to clear'; },
     schedule_set: function (p) { var d = needDev(p.mac), w; try { w = JSON.parse(p.windows); } catch (_) { throw err('bad params'); } d.schedule = { windows: w }; return 'schedule saved'; },
@@ -1716,7 +1722,8 @@
     app_time_limit_set: function (p) {
       var d = needDev(p.mac), m = +p.minutes || 0, x = d.app_time_limits.filter(function (i) { return i.app_id === p.app_id; })[0];
       if (!m) { d.app_time_limits = d.app_time_limits.filter(function (i) { return i !== x; }); return 'deleted'; }
-      var used = x ? x.used_sec : round(rnd(0.2, 0.6) * m * 60);
+      var prior = appTime(d.mac, 1).apps.find(function (a) { return a.id === p.app_id; });
+      var used = x ? x.used_sec : prior ? prior.active_sec : 0;
       if (!x) { x = { app_id: p.app_id, name: appName(p.app_id), category: appCat(p.app_id), enforced: true }; d.app_time_limits.push(x); }
       x.minutes = m; x.used_sec = used; x.used_min = Math.floor(used / 60); x.exhausted = used >= m * 60; return 'saved';
     },
@@ -1918,7 +1925,7 @@
       CFG.sim_enabled = true;
       if (pk === 'busy') {
         SIM.devices = [
-          { mac: '02:5e:00:11:22:31', ip: '192.168.43.211', name: '模拟-4K客厅电视', type: 'tv', app_id: 'iqiyi', app_name: '爱奇艺', online: true, cur_rx_bps: 3145728, cur_tx_bps: 92160 },
+          { mac: '02:5e:00:11:22:31', ip: '192.168.43.211', name: '模拟-4K小米智能电视', type: 'tv', app_id: 'iqiyi', app_name: '爱奇艺', online: true, cur_rx_bps: 3145728, cur_tx_bps: 92160 },
           { mac: '02:5e:00:11:22:32', ip: '192.168.43.212', name: '模拟-电竞手机', type: 'phone', app_id: 'honor_of_kings', app_name: '王者荣耀', online: true, cur_rx_bps: 286720, cur_tx_bps: 143360 },
           { mac: '02:5e:00:11:22:33', ip: '192.168.43.213', name: '模拟-会议笔记本', type: 'laptop', app_id: 'tencent_meeting', app_name: '腾讯会议', online: true, cur_rx_bps: 786432, cur_tx_bps: 524288 },
           { mac: '02:5e:00:11:22:34', ip: '192.168.43.214', name: '模拟-游戏主机下载', type: 'game', app_id: 'nintendo_eshop', app_name: '任天堂 eShop', online: true, cur_rx_bps: 2621440, cur_tx_bps: 65536, down_mbps: 20, up_mbps: 5 }
@@ -1930,9 +1937,9 @@
         ];
       } else {
         SIM.devices = [
-          { mac: '02:5e:00:11:22:33', ip: '192.168.43.210', name: '模拟-客厅电视', type: 'tv', app_id: 'iqiyi', app_name: '爱奇艺', online: true, cur_rx_bps: 2621440, cur_tx_bps: 81920 },
+          { mac: '02:5e:00:11:22:33', ip: '192.168.43.210', name: '模拟-小米智能电视', type: 'tv', app_id: 'iqiyi', app_name: '爱奇艺', online: true, cur_rx_bps: 2621440, cur_tx_bps: 81920 },
           { mac: '02:5e:00:11:22:35', ip: '192.168.43.211', name: '模拟-家人手机', type: 'phone', app_id: 'douyin', app_name: '抖音', online: true, cur_rx_bps: 1310720, cur_tx_bps: 73728 },
-          { mac: '02:5e:00:11:22:36', ip: '192.168.43.212', name: '模拟-书房平板', type: 'tablet', app_id: 'bilibili', app_name: 'B站', online: true, cur_rx_bps: 917504, cur_tx_bps: 49152 }
+          { mac: '02:5e:00:11:22:36', ip: '192.168.43.212', name: '模拟-书房平板', type: 'tablet', app_id: 'bilibili', app_name: '哔哩哔哩', online: true, cur_rx_bps: 917504, cur_tx_bps: 49152 }
         ];
       }
       syncSimToDevs();
@@ -1940,6 +1947,7 @@
     },
     sim_device_add: function (p) {
       var idx = SIM.devices.length;
+      if (idx >= 32) throw err('最多添加 32 台模拟设备');
       var mac = '02:5e:00:12:34:' + p2(10 + (idx % 80));
       while (SIM.devices.some(function (x) { return x.mac === mac; })) { idx++; mac = '02:5e:00:12:34:' + p2(10 + (idx % 80)); }
       var tp = String((p && p.type) || 'phone').toLowerCase();
@@ -2074,6 +2082,12 @@
     var name = body && body.action, p = (body && body.params) || {}, fn = name ? ACT[name] : null;
     if (!fn) throw err('unknown action', 400, { detail: String(name || '') });
     var det = fn(p);
+    if (/^(rule_set|rule_clear|template_apply|delay_set|delay_clear|rule_sqm)$/.test(name)) {
+      return { ok: true, status: 'verified', detail: det, steps: { config: 'verified', down: 'verified', up: 'verified', readback: 'verified' } };
+    }
+    if (/^(cleanup_rules|bl_add|bl_del|app_qos_set|app_limit_set|app_limit_clear|quota_set|quota_clear|schedule_set|schedule_clear)$/.test(name)) {
+      return { ok: true, status: 'verified', detail: det, steps: { config: 'verified', readback: 'verified' } };
+    }
     if (name === 'cleanup_offline_confirmed') return { ok: true, status: 'verified', steps: { cleanup: 'verified' }, detail: det };
     if (name === 'dpi_eval_clear') return { ok: true, status: 'verified', steps: { data: 'verified', run: 'verified', cache: 'verified' } };
     if (/^(whitelist_set|device_whitelist_set|quic_block_set|encdns_set|conn_block_add|conn_block_del|category_block_set|app_time_limit_set|app_time_limit_del)$/.test(name)) {
@@ -2139,7 +2153,7 @@
       return { ok: true, result: clone(NOTIFICATIONS.last) };
     },
     '/api/export': function (b) {
-      var t = new Date(), name = 'hnc-export-' + ymd(t) + '-' + p2(t.getHours()) + p2(t.getMinutes()) + p2(t.getSeconds()) + '.zip', size = 300000 + Math.floor(Math.random() * 500000);
+      var t = new Date(clockMs()), name = 'hnc-export-' + ymd(t) + '-' + p2(t.getHours()) + p2(t.getMinutes()) + p2(t.getSeconds()) + '.zip', size = 300000 + Math.floor(Math.random() * 500000);
       EXPORTS.unshift({ name: name, size: size, modified: ymdDash(t) + 'T' + p2(t.getHours()) + ':' + p2(t.getMinutes()) + ':' + p2(t.getSeconds()) + '+08:00' });
       var tr = { dpi_state: { included: true, file_count: 1 }, self_attrib: { included: true, file_count: 1 }, stats: { included: true, file_count: 2 }, ip_app_map: { included: true, file_count: 1 }, dpi_rules: { included: true, file_count: 3 } };
       return { status: 'ok', name: name, size_bytes: size, download_url: '/api/exports/' + name, manifest: { schema_version: '3', generated_at: now(), hnc_version: VER, tracks: tr, notes: (b && b.notes) || [] } };
@@ -2304,6 +2318,20 @@
     }
   ];
 
+  // UID 归属、应用详情、排障连接与双卡账单从同一套画像和流量表读取。
+  // 电量页只展示有电池采样的子集。
+  var HOST_TRAFFIC = V6_HOST_APPS_CATALOG.slice();
+  SELF_PROFILES.forEach(function (p) {
+    var uid = +p[0];
+    if (HOST_TRAFFIC.some(function (a) { return a.uid === uid; })) return;
+    var bg = p[10] ? .94 : .18;
+    HOST_TRAFFIC.push({
+      uid: uid, pkg: p[1], app_name: p[2], is_system: !!p[10], supplementary: true,
+      state: p[3] ? 'background' : 'cached', active_conns: p[3], top_domains: p[6],
+      bg_rx: p[5]*bg*.89, bg_tx: p[5]*bg*.11, fg_rx: p[5]*(1-bg)*.93, fg_tx: p[5]*(1-bg)*.07,
+      wifi_share: .26 + (uid % 6) / 10
+    });
+  });
   var V6_SELF_FW = {
     updated_at: T - 120,
     apply_commits: 3,
@@ -2325,8 +2353,8 @@
   };
 
   function v6FindHostAppMeta(uid, fallbackPkg, fallbackName) {
-    for (var i = 0; i < V6_HOST_APPS_CATALOG.length; i++) {
-      if (V6_HOST_APPS_CATALOG[i].uid === uid) return V6_HOST_APPS_CATALOG[i];
+    for (var i = 0; i < HOST_TRAFFIC.length; i++) {
+      if (HOST_TRAFFIC[i].uid === uid) return HOST_TRAFFIC[i];
     }
     return { uid: uid, pkg: fallbackPkg || ('uid:' + uid), app_name: fallbackName || fallbackPkg || ('UID ' + uid), is_system: uid < 10000 };
   }
@@ -2557,6 +2585,22 @@
     return total;
   }
 
+  function hostRates() {
+    var flows = v6BuildScalpelFlows({ scope: 'host' });
+    return HOST_TRAFFIC.map(function (a) {
+      var row = { uid: a.uid, background: a.state !== 'foreground', count: 0, cell: [], wifi: [] };
+      var rule = V6_SELF_FW.uid_rules[String(a.uid)];
+      var share = rule && rule.mode === 'block_cellular' ? 1 : a.wifi_share;
+      var rx = 0, tx = 0;
+      flows.forEach(function (f) {
+        if (f.uid !== a.uid) return;
+        row.count++; rx += f.down_bps; tx += f.up_bps;
+      });
+      row.wifi = [round(rx*share), round(tx*share)];
+      row.cell = [rx-row.wifi[0], tx-row.wifi[1]];
+      return row;
+    });
+  }
   function v6LocalAppsTrafficPayload(q) {
     q = q || {};
     var period = String(q.period || 'boot').trim().toLowerCase();
@@ -2570,28 +2614,33 @@
     else if (sortRaw === 'bg') sortBy = 'bg_bytes';
     else if (sortRaw === 'total') sortBy = 'total_bytes';
     var includeSystem = bool(q.include_system);
-    var pMul = period === 'today' ? 0.62 : (period === '24h' ? 0.78 : (period === '7d' ? 4.3 : (period === '30d' || period === 'cycle' || period === 'month' ? 14.6 : 1.0)));
-
+    var n = Math.round((dayAt(0) - cycleStart()) / 86400000) + 1, since = 0;
+    if (period === 'today') n = 1;
+    if (period === '7d') n = 7;
+    if (period === '30d') n = 30;
+    if (period === 'boot' || period === '24h') {
+      since = period === 'boot' ? PAGE_T0 - DPI_UP0 * 1000 : clockMs() - 86400000;
+      n = Math.min(90, Math.ceil((clockMs() - since) / 86400000) + 1);
+    }
+    var history = traffic.localHistory(n, since, HOST_TRAFFIC), live = hostRates();
     var rows = [];
     var sumRxBps = 0, sumTxBps = 0, sumTotB = 0, sumBgB = 0, sumFgB = 0, activeConnApps = 0;
-    V6_HOST_APPS_CATALOG.forEach(function (a) {
+    function amount(row, index) {
+      return (netF === 'cell' ? 0 : row.wifi[index]) + (netF === 'wifi' ? 0 : row.cell[index]);
+    }
+    HOST_TRAFFIC.forEach(function (a, i) {
       if (!includeSystem && a.is_system) return;
       var rule = V6_SELF_FW.uid_rules[String(a.uid)] || null;
       var fwMode = rule ? rule.mode : 'allow';
-      var netShare = netF === 'wifi' ? a.wifi_share : (netF === 'cell' ? (1 - a.wifi_share) : 1.0);
       var isBlockedNow = fwMode === 'block_all' || (fwMode === 'block_cellular' && netF === 'cell');
-      var jitter = 0.88 + ((hashStr(a.pkg + Math.floor(Date.now() / 2000)) % 25) / 100);
-      var rxBps = isBlockedNow ? 0 : round(a.rx_bps * jitter * (netF === 'all' ? 1 : netShare));
-      var txBps = isBlockedNow ? 0 : round(a.tx_bps * jitter * (netF === 'all' ? 1 : netShare));
-      var bgRx = round(a.bg_rx * pMul * netShare);
-      var bgTx = round(a.bg_tx * pMul * netShare);
-      var fgRx = round(a.fg_rx * pMul * netShare);
-      var fgTx = round(a.fg_tx * pMul * netShare);
+      var rxBps = amount(live[i],0), txBps = amount(live[i],1);
+      var h = history[a.uid];
+      var bgRx = amount(h,0), bgTx = amount(h,1), fgRx = amount(h,2), fgTx = amount(h,3);
       var bgTot = bgRx + bgTx;
       var fgTot = fgRx + fgTx;
       var totB = bgTot + fgTot;
       var bgPct = totB > 0 ? round((bgTot * 1000) / totB) / 10 : 0;
-      var liveConns = typeof v6BuildScalpelFlows === 'function' ? v6BuildScalpelFlows({ scope: 'host', uid: a.uid }).length : a.active_conns;
+      var liveConns = live[i].count;
       var conns = isBlockedNow ? 0 : liveConns;
       if (conns === 0) { rxBps = 0; txBps = 0; }
       var flags = (a.cleartext_flags || []).filter(function (fl) {
@@ -2953,7 +3002,7 @@
         origin: 'hotspot',
         ts: T - 18,
         mac: '0a:7f:3c:41:9e:21',
-        device_name: '小米 14',
+        device_name: 'Xiaomi 15 Ultra',
         src_ip: '192.168.43.23',
         src_port: 51428,
         dst_ip: '114.118.24.66',
@@ -2965,9 +3014,9 @@
         hit_count: 3,
         method: 'POST',
         path: '/v2/collect?mobile=13800138000&channel=mi',
-        user_agent: 'Dalvik/2.1.0 (Linux; U; Android 15; Xiaomi 14)',
+        user_agent: 'Dalvik/2.1.0 (Linux; U; Android 15; Xiaomi 15 Ultra)',
         is_blocked: false,
-        raw_snippet: 'POST /v2/collect?mobile=13800138000&channel=mi HTTP/1.1\r\nHost: sdk-report.example-ad.cn\r\nUser-Agent: Dalvik/2.1.0 (Linux; U; Android 15; Xiaomi 14)\r\nContent-Type: application/x-www-form-urlencoded\r\n\r\nuid=demo_9021&phone=13800138000&net=wifi'
+        raw_snippet: 'POST /v2/collect?mobile=13800138000&channel=mi HTTP/1.1\r\nHost: sdk-report.example-ad.cn\r\nUser-Agent: Dalvik/2.1.0 (Linux; U; Android 15; Xiaomi 15 Ultra)\r\nContent-Type: application/x-www-form-urlencoded\r\n\r\nuid=demo_9021&phone=13800138000&net=wifi'
       },
       {
         id: 'lg_host_02',
@@ -2998,7 +3047,7 @@
         origin: 'hotspot',
         ts: T - 47,
         mac: '3a:91:d4:6b:02:5f',
-        device_name: 'MacBook Pro',
+        device_name: '公司 MacBook Pro M4',
         src_ip: '192.168.43.31',
         src_port: 58310,
         dst_ip: '120.55.89.14',
@@ -3065,7 +3114,7 @@
         origin: 'hotspot',
         ts: T - 265,
         mac: '6a:0e:55:b1:9c:42',
-        device_name: '客厅电视',
+        device_name: '小米智能电视',
         src_ip: '192.168.43.67',
         src_port: 39820,
         dst_ip: '106.11.43.88',
@@ -3273,7 +3322,7 @@
       {
         session_key: '5e:20:b7:3a:c4:18|atum.hac.lp1.d4c.nintendo.net',
         mac: '5e:20:b7:3a:c4:18',
-        device_name: '任天堂 Switch',
+        device_name: 'Nintendo Switch',
         src_ip: '192.168.43.52',
         dst_host: 'atum.hac.lp1.d4c.nintendo.net',
         dst_ip: '104.111.42.88',
@@ -3289,7 +3338,7 @@
       {
         session_key: 'a6:5b:0f:93:7e:24|tlu.dl.delivery.mp.microsoft.com',
         mac: 'a6:5b:0f:93:7e:24',
-        device_name: 'ThinkPad',
+        device_name: 'Windows 11 PC',
         src_ip: '192.168.43.84',
         dst_host: 'tlu.dl.delivery.mp.microsoft.com',
         dst_ip: '13.107.4.52',
@@ -3355,7 +3404,7 @@
 
   function v6ThermoPayload() {
     var exActive = v6ExpressPayload().active;
-    var wave = Math.sin(Date.now() / 45000) * 0.2;
+    var wave = Math.sin(clockMs() / 45000) * 0.2;
     var shellTc = round((V6_TH_STATE.shell_temp_c + wave) * 10) / 10;
     var batTc = round((V6_TH_STATE.battery_temp_c + wave * 0.8) * 10) / 10;
     var effTc = V6_TH_STATE.shell_temp_available ? shellTc : batTc;
@@ -3408,7 +3457,6 @@
 
   function v6BuildScalpelFlows(q) {
     q = q || {};
-    stepRates();
     var nowSec = now();
     V6_SC_STATE.frozen_rules = V6_SC_STATE.frozen_rules.filter(function (r) { return r.expires_at > nowSec; });
     var frozenMap = {};
@@ -3417,25 +3465,25 @@
     });
 
     var hsFlows = !MOCK_HS_ACTIVE ? [] : [
-      { flow_key: 'sc_01', scope: 'hotspot', mac: '0a:7f:3c:41:9e:21', device_name: '小米 14', proto: 'udp', src_ip: '192.168.43.23', sport: 55120, dst_ip: '183.3.226.35', dport: 10012, domain: 'pvp.qq.com', app_name: '王者荣耀', state: 'ASSURED', down_bps: 148000, up_bps: 72000, down_bytes: 18 * MB, up_bytes: 7 * MB, cleartext_risk: '' },
-      { flow_key: 'sc_02', scope: 'hotspot', mac: '0a:7f:3c:41:9e:21', device_name: '小米 14', proto: 'tcp', src_ip: '192.168.43.23', sport: 51428, dst_ip: '114.118.24.66', dport: 80, domain: 'sdk-report.example-ad.cn', app_name: '广告遥测 SDK', state: 'ESTABLISHED', down_bps: 4200, up_bps: 1800, down_bytes: 64 * KB, up_bytes: 28 * KB, cleartext_risk: 'http_cleartext' },
-      { flow_key: 'sc_03', scope: 'hotspot', mac: '3a:91:d4:6b:02:5f', device_name: 'MacBook Pro', proto: 'udp', src_ip: '192.168.43.31', sport: 60412, dst_ip: '119.147.82.44', dport: 3480, domain: 'avc.meeting.qq.com', app_name: '腾讯会议', state: 'ASSURED', down_bps: 420000, up_bps: 310000, down_bytes: 192 * MB, up_bytes: 148 * MB, cleartext_risk: '' },
-      { flow_key: 'sc_04', scope: 'hotspot', mac: '3a:91:d4:6b:02:5f', device_name: 'MacBook Pro', proto: 'tcp', src_ip: '192.168.43.31', sport: 58310, dst_ip: '120.55.89.14', dport: 80, domain: 'legacy-api.devtool-sync.net', app_name: '命令行工具', state: 'ESTABLISHED', down_bps: 2400, up_bps: 1200, down_bytes: 42 * KB, up_bytes: 19 * KB, cleartext_risk: 'http_cleartext' },
-      { flow_key: 'sc_05', scope: 'hotspot', mac: '1e:52:a8:0c:77:3d', device_name: 'iPad Air', proto: 'quic', src_ip: '192.168.43.45', sport: 52890, dst_ip: '111.225.148.29', dport: 443, domain: 'v26-dy.douyinvod.com', app_name: '抖音', state: 'ASSURED', down_bps: 1940000, up_bps: 68000, down_bytes: 412 * MB, up_bytes: 14 * MB, cleartext_risk: '' },
-      { flow_key: 'sc_06', scope: 'hotspot', mac: '5e:20:b7:3a:c4:18', device_name: '任天堂 Switch', proto: 'tcp', src_ip: '192.168.43.52', sport: 49218, dst_ip: '104.111.42.88', dport: 443, domain: 'atum.hac.lp1.d4c.nintendo.net', app_name: '任天堂 eShop', state: 'ESTABLISHED', down_bps: 185000, up_bps: 9200, down_bytes: 648 * MB, up_bytes: 9 * MB, cleartext_risk: '' },
-      { flow_key: 'sc_07', scope: 'hotspot', mac: '6a:0e:55:b1:9c:42', device_name: '客厅电视', proto: 'quic', src_ip: '192.168.43.67', sport: 43106, dst_ip: '36.110.188.72', dport: 443, domain: 'data.video.iqiyi.com', app_name: '爱奇艺', state: 'ASSURED', down_bps: 2310000, up_bps: 42000, down_bytes: 1120 * MB, up_bytes: 21 * MB, cleartext_risk: '' },
-      { flow_key: 'sc_08', scope: 'hotspot', mac: '6a:0e:55:b1:9c:42', device_name: '客厅电视', proto: 'tcp', src_ip: '192.168.43.67', sport: 39820, dst_ip: '106.11.43.88', dport: 80, domain: 'adtrack-legacy.example.cn', app_name: '电视开屏 SDK', state: 'TIME_WAIT', down_bps: 0, up_bps: 0, down_bytes: 128 * KB, up_bytes: 24 * KB, cleartext_risk: 'http_cleartext' },
+      { flow_key: 'sc_01', scope: 'hotspot', mac: '0a:7f:3c:41:9e:21', device_name: 'Xiaomi 15 Ultra', proto: 'udp', src_ip: '192.168.43.23', sport: 55120, dst_ip: '183.3.226.35', dport: 10012, domain: 'pvp.qq.com', app_name: '王者荣耀', state: 'ASSURED', down_bps: 148000, up_bps: 72000, down_bytes: 18 * MB, up_bytes: 7 * MB, cleartext_risk: '' },
+      { flow_key: 'sc_02', scope: 'hotspot', mac: '0a:7f:3c:41:9e:21', device_name: 'Xiaomi 15 Ultra', proto: 'tcp', src_ip: '192.168.43.23', sport: 51428, dst_ip: '114.118.24.66', dport: 80, domain: 'sdk-report.example-ad.cn', app_name: '广告遥测 SDK', state: 'ESTABLISHED', down_bps: 4200, up_bps: 1800, down_bytes: 64 * KB, up_bytes: 28 * KB, cleartext_risk: 'http_cleartext' },
+      { flow_key: 'sc_03', scope: 'hotspot', mac: '3a:91:d4:6b:02:5f', device_name: '公司 MacBook Pro M4', proto: 'udp', src_ip: '192.168.43.31', sport: 60412, dst_ip: '119.147.82.44', dport: 3480, domain: 'avc.meeting.qq.com', app_name: '腾讯会议', state: 'ASSURED', down_bps: 420000, up_bps: 310000, down_bytes: 192 * MB, up_bytes: 148 * MB, cleartext_risk: '' },
+      { flow_key: 'sc_04', scope: 'hotspot', mac: '3a:91:d4:6b:02:5f', device_name: '公司 MacBook Pro M4', proto: 'tcp', src_ip: '192.168.43.31', sport: 58310, dst_ip: '120.55.89.14', dport: 80, domain: 'legacy-api.devtool-sync.net', app_name: '命令行工具', state: 'ESTABLISHED', down_bps: 2400, up_bps: 1200, down_bytes: 42 * KB, up_bytes: 19 * KB, cleartext_risk: 'http_cleartext' },
+      { flow_key: 'sc_05', scope: 'hotspot', mac: '1e:52:a8:0c:77:3d', device_name: 'iPad Pro M4', proto: 'quic', src_ip: '192.168.43.45', sport: 52890, dst_ip: '111.225.148.29', dport: 443, domain: 'v26-dy.douyinvod.com', app_name: '抖音', state: 'ASSURED', down_bps: 1940000, up_bps: 68000, down_bytes: 412 * MB, up_bytes: 14 * MB, cleartext_risk: '' },
+      { flow_key: 'sc_06', scope: 'hotspot', mac: '5e:20:b7:3a:c4:18', device_name: 'Nintendo Switch', proto: 'tcp', src_ip: '192.168.43.52', sport: 49218, dst_ip: '104.111.42.88', dport: 443, domain: 'atum.hac.lp1.d4c.nintendo.net', app_name: '任天堂 eShop', state: 'ESTABLISHED', down_bps: 185000, up_bps: 9200, down_bytes: 648 * MB, up_bytes: 9 * MB, cleartext_risk: '' },
+      { flow_key: 'sc_07', scope: 'hotspot', mac: '6a:0e:55:b1:9c:42', device_name: '小米智能电视', proto: 'quic', src_ip: '192.168.43.67', sport: 43106, dst_ip: '36.110.188.72', dport: 443, domain: 'data.video.iqiyi.com', app_name: '爱奇艺', state: 'ASSURED', down_bps: 2310000, up_bps: 42000, down_bytes: 1120 * MB, up_bytes: 21 * MB, cleartext_risk: '' },
+      { flow_key: 'sc_08', scope: 'hotspot', mac: '6a:0e:55:b1:9c:42', device_name: '小米智能电视', proto: 'tcp', src_ip: '192.168.43.67', sport: 39820, dst_ip: '106.11.43.88', dport: 80, domain: 'adtrack-legacy.example.cn', app_name: '电视开屏 SDK', state: 'TIME_WAIT', down_bps: 0, up_bps: 0, down_bytes: 128 * KB, up_bytes: 24 * KB, cleartext_risk: 'http_cleartext' },
       { flow_key: 'sc_08a', scope: 'hotspot', mac: '7e:c4:19:20:5a:8b', device_name: '小爱音箱', proto: 'tcp', src_ip: '192.168.43.71', sport: 46120, dst_ip: '183.3.226.92', dport: 443, domain: 'isure.stream.qqmusic.qq.com', app_name: 'QQ音乐', state: 'ESTABLISHED', down_bps: 42000, up_bps: 6400, down_bytes: 96 * MB, up_bytes: 4 * MB, cleartext_risk: '' },
       { flow_key: 'sc_08b', scope: 'hotspot', mac: '7e:c4:19:20:5a:8b', device_name: '小爱音箱', proto: 'tcp', src_ip: '192.168.43.71', sport: 47204, dst_ip: '42.62.94.19', dport: 80, domain: 'connect.rom.miui.com', app_name: '系统连通检测', state: 'ESTABLISHED', down_bps: 1200, up_bps: 520, down_bytes: 640 * KB, up_bytes: 190 * KB, cleartext_risk: 'http_cleartext' },
-      { flow_key: 'sc_08c', scope: 'hotspot', mac: '8a:3d:62:f0:11:c9', device_name: '华为 MatePad', proto: 'quic', src_ip: '192.168.43.38', sport: 53410, dst_ip: '121.29.44.86', dport: 443, domain: 'txmov2.a.kwimgs.com', app_name: '快手', state: 'ASSURED', down_bps: 590000, up_bps: 44000, down_bytes: 312 * MB, up_bytes: 18 * MB, cleartext_risk: '' },
-      { flow_key: 'sc_08d', scope: 'hotspot', mac: '8a:3d:62:f0:11:c9', device_name: '华为 MatePad', proto: 'tcp', src_ip: '192.168.43.38', sport: 53488, dst_ip: '183.47.102.19', dport: 443, domain: 'szextshort.weixin.qq.com', app_name: '微信', state: 'ESTABLISHED', down_bps: 48000, up_bps: 8200, down_bytes: 28 * MB, up_bytes: 6 * MB, cleartext_risk: '' },
-      { flow_key: 'sc_09', scope: 'hotspot', mac: 'a6:5b:0f:93:7e:24', device_name: 'ThinkPad', proto: 'udp', src_ip: '192.168.43.84', sport: 51820, dst_ip: '203.0.113.18', dport: 51820, domain: 'wg-gateway.corp-demo.net', app_name: 'VPN/代理隧道', state: 'ASSURED', down_bps: 540000, up_bps: 145000, down_bytes: 186 * MB, up_bytes: 52 * MB, cleartext_risk: '' },
+      { flow_key: 'sc_08c', scope: 'hotspot', mac: '8a:3d:62:f0:11:c9', device_name: 'HUAWEI MatePad', proto: 'quic', src_ip: '192.168.43.38', sport: 53410, dst_ip: '121.29.44.86', dport: 443, domain: 'txmov2.a.kwimgs.com', app_name: '快手', state: 'ASSURED', down_bps: 590000, up_bps: 44000, down_bytes: 312 * MB, up_bytes: 18 * MB, cleartext_risk: '' },
+      { flow_key: 'sc_08d', scope: 'hotspot', mac: '8a:3d:62:f0:11:c9', device_name: 'HUAWEI MatePad', proto: 'tcp', src_ip: '192.168.43.38', sport: 53488, dst_ip: '183.47.102.19', dport: 443, domain: 'szextshort.weixin.qq.com', app_name: '微信', state: 'ESTABLISHED', down_bps: 48000, up_bps: 8200, down_bytes: 28 * MB, up_bytes: 6 * MB, cleartext_risk: '' },
+      { flow_key: 'sc_09', scope: 'hotspot', mac: 'a6:5b:0f:93:7e:24', device_name: 'Windows 11 PC', proto: 'udp', src_ip: '192.168.43.84', sport: 51820, dst_ip: '203.0.113.18', dport: 51820, domain: 'wg-gateway.corp-demo.net', app_name: 'VPN/代理隧道', state: 'ASSURED', down_bps: 540000, up_bps: 145000, down_bytes: 186 * MB, up_bytes: 52 * MB, cleartext_risk: '' },
       { flow_key: 'sc_10', scope: 'hotspot', mac: 'd2:6e:4a:8c:15:f3', device_name: '192.168.43.96', proto: 'tcp', src_ip: '192.168.43.96', sport: 44912, dst_ip: '180.97.33.108', dport: 80, domain: 'weather-loc.iot-probe.cn', app_name: '天气定位组件', state: 'ESTABLISHED', down_bps: 1600, up_bps: 800, down_bytes: 18 * KB, up_bytes: 9 * KB, cleartext_risk: 'http_cleartext' },
-      { flow_key: 'sc_11', scope: 'hotspot', mac: 'ae:14:7c:2b:90:d5', device_name: 'Redmi-K60', proto: 'quic', src_ip: '192.168.43.60', sport: 49812, dst_ip: '119.28.64.118', dport: 443, domain: 'upos-sz-mirrorcos.bilivideo.com', app_name: 'B站', state: 'ASSURED', down_bps: 310000, up_bps: 34000, down_bytes: 245 * MB, up_bytes: 14 * MB, cleartext_risk: '' },
-      { flow_key: 'sc_12', scope: 'hotspot', mac: 'ae:14:7c:2b:90:d5', device_name: 'Redmi-K60', proto: 'tcp', src_ip: '192.168.43.60', sport: 49860, dst_ip: '183.47.102.19', dport: 443, domain: 'szextshort.weixin.qq.com', app_name: '微信', state: 'ESTABLISHED', down_bps: 28000, up_bps: 7400, down_bytes: 19 * MB, up_bytes: 4 * MB, cleartext_risk: '' }
+      { flow_key: 'sc_11', scope: 'hotspot', mac: 'ae:14:7c:2b:90:d5', device_name: 'Redmi K80 Pro', proto: 'quic', src_ip: '192.168.43.60', sport: 49812, dst_ip: '119.28.64.118', dport: 443, domain: 'upos-sz-mirrorcos.bilivideo.com', app_name: '哔哩哔哩', state: 'ASSURED', down_bps: 310000, up_bps: 34000, down_bytes: 245 * MB, up_bytes: 14 * MB, cleartext_risk: '' },
+      { flow_key: 'sc_12', scope: 'hotspot', mac: 'ae:14:7c:2b:90:d5', device_name: 'Redmi K80 Pro', proto: 'tcp', src_ip: '192.168.43.60', sport: 49860, dst_ip: '183.47.102.19', dport: 443, domain: 'szextshort.weixin.qq.com', app_name: '微信', state: 'ESTABLISHED', down_bps: 28000, up_bps: 7400, down_bytes: 19 * MB, up_bytes: 4 * MB, cleartext_risk: '' }
     ];
 
-    visibleDevs().forEach(function (sd) {
+    if (q.scope !== 'host') visibleDevs().forEach(function (sd) {
       if (!isDevActive(sd)) return;
       var dc = devConns(sd).conns || [];
       var usedKey = {};
@@ -3526,6 +3574,20 @@
       { flow_key: 'sc_h11b', scope: 'host', uid: 1000, is_system: true, package: 'android', pkg: 'android', host_app_name: 'Android 系统', mac: '', device_name: '本机 · Android 系统', proto: 'udp', src_ip: '10.68.14.92', sport: 37488, dst_ip: '216.239.35.4', dport: 123, domain: 'time.android.com', app_name: 'Android 系统 (NTP)', state: 'ASSURED', down_bps: 500, up_bps: 320, down_bytes: 2 * MB, up_bytes: 1 * MB, cleartext_risk: '' }
     ];
 
+    if (q.scope !== 'hotspot') HOST_TRAFFIC.forEach(function (a) {
+      if (!a.supplementary) return;
+      for (var j=0; j<a.active_conns; j++) {
+        var domain = a.top_domains[j % a.top_domains.length] || '';
+        var size = (a.uid % 7 + 1) * 1300;
+        hostFlows.push({
+          flow_key: 'sc_app_' + a.uid + '_' + j, scope: 'host', uid: a.uid, is_system: a.is_system,
+          package: a.pkg, pkg: a.pkg, host_app_name: a.app_name, mac: '', device_name: '本机 · ' + a.app_name,
+          proto: 'tcp', src_ip: '10.68.14.92', sport: 20000 + a.uid + 1500*j, dst_ip: domain ? fakeIp(domain) : '203.0.113.50',
+          dport: 443, domain: domain, app_name: a.app_name, state: 'ESTABLISHED',
+          down_bps: size, up_bps: size / 4, down_bytes: size * 1200, up_bytes: size * 110, cleartext_risk: ''
+        });
+      }
+    });
     var fScope = String(q.scope || 'all').trim().toLowerCase();
     if (fScope !== 'hotspot' && fScope !== 'host') fScope = 'all';
     var fMac = String(q.mac || '').toLowerCase();
@@ -3533,8 +3595,10 @@
     var fUid = (q.uid != null && q.uid !== '') ? round(+q.uid) : -1;
 
     var seedFlows = fScope === 'hotspot' ? hsFlows : (fScope === 'host' ? hostFlows : hsFlows.concat(hostFlows));
-    var out = [];
+    var out = [], perDevice = Object.create(null);
     seedFlows.forEach(function (f) {
+      var station = f.scope === 'hotspot' ? dev(f.mac) : null;
+      if (f.scope === 'hotspot' && !isDevActive(station)) return;
       var pNorm = (f.proto === 'udp' || f.proto === 'quic') ? 'udp' : 'tcp';
       var k5 = pNorm + '|' + f.src_ip + ':' + f.sport + '|' + f.dst_ip + ':' + f.dport;
       if (V6_SC_STATE.killed_keys[k5]) return;
@@ -3554,16 +3618,30 @@
       if (fUid >= 0 && f.uid !== fUid) return;
       var k4 = pNorm + '|' + f.src_ip + '|' + f.dst_ip + '|' + f.dport;
       var copy = clone(f);
+      if (station) copy.device_name = station.hostname || station.ip;
       if (frozenMap[k4]) {
         copy.frozen_until = frozenMap[k4];
         copy.down_bps = 0;
         copy.up_bps = 0;
         copy.state = 'FROZEN';
+      } else if (station) {
+        (perDevice[f.mac] || (perDevice[f.mac] = [])).push(copy);
       } else {
-        copy.down_bps = round(copy.down_bps * rnd(0.86, 1.16));
-        copy.up_bps = round(copy.up_bps * rnd(0.86, 1.16));
+        var phase = hashStr(f.flow_key) % 60;
+        copy.down_bps = round(copy.down_bps * (1 + .14 * Math.sin(now() * .38 + phase)));
+        copy.up_bps = round(copy.up_bps * (1 + .14 * Math.cos(now() * .41 + phase)));
       }
       out.push(copy);
+    });
+    // 护航的排障样本包含独立协议与事件详情，流量仍受同一设备策略约束。
+    Object.keys(perDevice).forEach(function (mac) {
+      var flows = perDevice[mac], station = dev(mac);
+      ['down_bps','up_bps'].forEach(function (key, direction) {
+        var weights = flows.map(function (flow) { return flow[key]; });
+        if (weights.every(function (w) { return !w; })) weights[0] = 1;
+        var rates = traffic.split(station.cur[direction], weights);
+        flows.forEach(function (flow, i) { flow[key] = rates[i]; });
+      });
     });
     return out;
   }
@@ -3604,8 +3682,8 @@
         reason: 'rtt_and_bw_spike',
         cause_dim: 'device_hog',
         cause_label_zh: '设备大流量抢网',
-        verdict_zh: '任天堂 Switch（任天堂 eShop）突发大流量下载，挤占热点带宽引起卡顿',
-        root_cause_zh: '任天堂 Switch（任天堂 eShop）瞬时占用了 78% 的热点流量，已由后台限速平滑压制',
+        verdict_zh: 'Nintendo Switch（任天堂 eShop）突发大流量下载，挤占热点带宽引起卡顿',
+        root_cause_zh: 'Nintendo Switch（任天堂 eShop）瞬时占用了 78% 的热点流量，已由后台限速平滑压制',
         peak_rtt_ms: 46.2,
         delta_rtt_ms: 21.7,
         jitter_ms: 28.4,
@@ -3615,7 +3693,7 @@
         culprit_is_hog: true,
         culprit_mac: '5e:20:b7:3a:c4:18',
         culprit_ip: '192.168.43.52',
-        culprit_name: '任天堂 Switch',
+        culprit_name: 'Nintendo Switch',
         culprit_share_pct: 78,
         active_app_id: 'nintendo_eshop',
         active_app_name: '任天堂 eShop'
@@ -3651,8 +3729,8 @@
         cause_dim: 'uplink_saturated',
         cause_label_zh: '手机上行占满',
         secondary_dims: ['device_hog'],
-        verdict_zh: 'MacBook Pro（飞书）正在大量上传数据，占满上行通道引起跳 Ping',
-        root_cause_zh: 'MacBook Pro（飞书）突发大流量上传挤满上行带宽，导致其他设备确认包排队延迟飙升',
+        verdict_zh: 'MacBook Pro M4（飞书）正在大量上传数据，占满上行通道引起跳 Ping',
+        root_cause_zh: 'MacBook Pro M4（飞书）突发大流量上传挤满上行带宽，导致其他设备确认包排队延迟飙升',
         peak_rtt_ms: 63.4,
         delta_rtt_ms: 38.9,
         jitter_ms: 26.8,
@@ -3662,7 +3740,7 @@
         culprit_is_hog: true,
         culprit_mac: '3a:91:d4:6b:02:5f',
         culprit_ip: '192.168.43.31',
-        culprit_name: 'MacBook Pro',
+        culprit_name: 'MacBook Pro M4',
         culprit_share_pct: 84,
         active_app_id: 'feishu',
         active_app_name: '飞书'
@@ -3692,9 +3770,9 @@
 
   function v6BlackboxPayload() {
     V6_BB_STATE.total_ticks += 3;
-    V6_BB_STATE.latest_jitter_ms = round((4.2 + Math.abs(Math.sin(Date.now() / 9000)) * 3.6) * 10) / 10;
+    V6_BB_STATE.latest_jitter_ms = round((4.2 + Math.abs(Math.sin(clockMs() / 9000)) * 3.6) * 10) / 10;
     var rttActive = !!(AUTORATE && AUTORATE.enabled);
-    var latestRtt = rttActive ? round((21.5 + Math.sin(Date.now() / 11000) * 2.4) * 10) / 10 : 0;
+    var latestRtt = rttActive ? round((21.5 + Math.sin(clockMs() / 11000) * 2.4) * 10) / 10 : 0;
     return {
       ok: true,
       rtt_probe_active: true,
@@ -3846,6 +3924,8 @@
     return v;
   }
 
+  // 每次聚合都现场重新生成。暂停流量时观测内容保持不变，读取序号仍递增。
+  var syncSequence = 0;
   GET['/api/vector_sync'] = function () {
     var lv = GET['/api/live']({});
     var dv = GET['/api/devices']();
@@ -3879,8 +3959,9 @@
       version: VER,
       version_code: VCODE,
       backend_version: VER,
+      seq: ++syncSequence, generated_at: now(),
       healthy: true,
-      core_uptime_sec: 14820 + Math.floor((Date.now() - PAGE_T0) / 1000),
+      core_uptime_sec: 14820 + Math.floor((clockMs() - PAGE_T0) / 1000),
       dataplane_tier: dpTier.active_tier,
       dataplane: {
         tier: dpTier.active_tier,
@@ -4067,7 +4148,7 @@
       if (!(reqUid > 0) && !reqPkg) throw err('valid uid or pkg is required for scope=app_host_type', 400);
     }
     var item = {
-      id: 'ig_' + Date.now() + '_' + Math.floor(Math.random() * 1000),
+      id: 'ig_' + clockMs() + '_' + Math.floor(Math.random() * 1000),
       scope: scope,
       dst_host: host,
       leak_type: (scope === 'host_type' || scope === 'device_host_type' || scope === 'app_host_type') ? lType : '',
@@ -4269,7 +4350,7 @@
         }
       }
       var effUndoScope = (targetScope === 'both' && kind !== 'domain' && hostUndoUid === 0) ? 'hotspot' : targetScope;
-      undoId = 'ub_' + Date.now() + '_' + Math.floor(Math.random() * 1000);
+      undoId = 'ub_' + clockMs() + '_' + Math.floor(Math.random() * 1000);
       V6_LG_STATE.undo_stack = V6_LG_STATE.undo_stack.filter(function (u) {
         var us = String(u.target_scope || u.origin || 'hotspot').toLowerCase();
         return !(String(u.dst_host || '').toLowerCase() === host && us === effUndoScope && (u.uid || 0) === hostUndoUid);
@@ -4560,7 +4641,7 @@
   };
   POST['/api/v6/native_subtrees'] = function () {
     V6_SUBTREES_RESTORES += 1;
-    mockRestoreReport = { complete: true, restored_at_ms: Date.now(), app_limit_pending: 0 };
+    mockRestoreReport = { complete: true, restored_at_ms: clockMs(), app_limit_pending: 0 };
     return Object.assign({ report: mockRestoreReport }, v6SubtreesPayload());
   };
   POST['/api/backup'] = function (b) {
@@ -4746,23 +4827,77 @@
   };
   POST['/api/restore'] = POST['/api/backup'];
 
-  /* ═════════════ 预置曲线历史 ═════════════
-   * 顶部「近 60 秒下行」曲线和 DPI 计数小曲线都是前端按轮询结果一点点攒的, 刚打开时是一条直线;
-   * 这里先按同样的随机游走补上前 29 个点(S 是 core.js 的全局状态), 首屏就有起伏 */
-  (function seedHistory() {
-    try {
-      var hist = [], up = [];
-      for (var i = 0; i < 29; i++) {
-        lastStep = 0; stepRates();
-        var rx = 0, tx = 0;
-        DEVS.forEach(function (d) { rx += d.cur[0]; tx += d.cur[1]; });
-        hist.push(rx); up.push(tx);
-      }
-      if (typeof S === 'object' && S && Array.isArray(S.spark) && !S.spark.length) {
-        S.spark = hist; S.sparkTx = up;
-      }
-    } catch (_) {}
-  })();
+  var traffic = HNCPreviewTraffic({
+    now: clockMs, day: dayAt, random: srand, cycleStart: cycleStart,
+    atTime: function (ms, apply) {
+      var saved = sampledAt;
+      sampledAt = ms;
+      try { apply(); } finally { sampledAt = saved; }
+    },
+    devices: visibleDevs, hostRates: hostRates, policy: effective, active: isDevActive, category: appCat, appCap: appCap,
+    allowed: function (d) { return !CFG.whitelist_mode || d.sim || d.whitelist; },
+    networkCap: function () {
+      if (CFG.global_shaper_enabled) return [parseRate(CFG.global_shaper_down), parseRate(CFG.global_shaper_up)];
+      return AUTORATE.enabled ? [AUTORATE.cur_down_mbps, AUTORATE.cur_up_mbps] : [0, 0];
+    },
+    setRate: function (d, p) {
+      if (!d.sim) return;
+      var sd = SIM.devices.find(function (v) { return v.mac === d.mac; });
+      if (sd) { sd.cur_rx_bps = p.rx; sd.cur_tx_bps = p.tx; sd.online = d.online; }
+    }
+  });
+  traffic.tick(true);
+  // 过去的点和当前点使用同一分布，只采样，不重复入账。
+  if (typeof S === 'object' && S && Array.isArray(S.spark) && !S.spark.length) {
+    for (var ago = 29; ago > 0; ago--) {
+      var sample = traffic.sample(-ago);
+      S.spark.push(sample.rx); S.sparkTx.push(sample.tx);
+    }
+  }
+  // 暂停期间继续接收表单回执与手动刷新，但重复快照不挤走历史曲线。
+  var ingest = window.applyLive;
+  window.applyLive = function (l) {
+    var preserve = pausedAt != null && S.live && l.hotspot_active === S.live.hotspot_active;
+    var hist = preserve && S.spark.slice(), up = preserve && S.sparkTx.slice();
+    ingest(l);
+    if (preserve) { S.spark = hist; S.sparkTx = up; }
+  };
+  // 生产组件会根据距上次读取的墙钟间隔将旧快照标为失效。暂停仅扣除
+  // 人为冻结的区间，保留每个模拟样本暂停前已有的年龄和原本的过期状态。
+  var anchorAt = 0;
+  function holdSampleAges() {
+    if (pausedAt == null || !window.S) return;
+    var t = Date.now();
+    ['dpiReadAt', 'studioReadAt'].forEach(function (field) {
+      if (S[field]) S[field] += Math.max(0, t - Math.max(anchorAt, S[field]));
+    });
+    if (S.coreSnap) {
+      ['observedAt','lastSeenAt'].forEach(function (field) {
+        if (S.coreSnap[field]) S.coreSnap[field] += Math.max(0, t - Math.max(anchorAt, S.coreSnap[field]));
+      });
+    }
+    anchorAt = t;
+  }
+  window.HNCMock = Object.freeze({
+    get paused() { return pausedAt != null; },
+    pause: function () {
+      if (pausedAt == null) { pausedAt = anchorAt = Date.now(); traffic.tick(); }
+    },
+    resume: function () {
+      if (pausedAt == null) return;
+      holdSampleAges();
+      skippedMs += Date.now() - pausedAt; pausedAt = null;
+      if (typeof schedulePoll === 'function') schedulePoll(60);
+    },
+    reset: function () { location.reload(); },
+    jsonHealth: function () {
+      var state = GET['/api/json_health']();
+      sheet('<h3>JSON 健康面板</h3><p class="note">离线演示 · 仅检查模拟配置</p>' +
+        '<div class="jh">' + HNCJsonReport.html(state) + '</div>' +
+        '<button class="btn sec wide press" data-close>完成</button>');
+    }
+  });
+
   /* DPI 计数小曲线: 等第一次进「分析 → DPI 分析」时再补(前端只在这个子页轮询时攒点, 间隔约 15 秒),
    * 补的最后一个点在「此刻 − 15 秒」, 和随后真实轮询的点衔接上 */
   var dpiSeeded = false;
@@ -4771,7 +4906,7 @@
       if (dpiSeeded || typeof S !== 'object' || !S || S.page !== 'stats' || S.aseg !== 'dpi') return;
       var ds = S.dpiSpark; dpiSeeded = true;
       if (!ds || ds.packets.length) return;
-      var up0 = DPI_UP0 + (Date.now() - PAGE_T0) / 1000;
+      var up0 = DPI_UP0 + (clockMs() - PAGE_T0) / 1000;
       for (var j = 29; j >= 1; j--) {
         var u = up0 - j * 15, w = 0.35 * Math.sin(j / 2.3) + 0.2 * Math.sin(j * 1.7);
         ds.packets.push(round(u * 942 + 3100 * Math.sin(u / 37) + w * 2200));
@@ -4788,7 +4923,16 @@
     if (i >= 0) new URLSearchParams(path.slice(i + 1)).forEach(function (v, k) { q[k] = v; });
     var tbl = method === 'POST' ? POST : GET, fn = tbl[p];
     if (!fn) throw HttpError('演示模式未提供此接口', 404, { error: 'not found in mock' });
-    return method === 'POST' ? fn(body || {}, q) : fn(q);
+    // 整次读取（包括聚合响应的子查询）共享一个不可变采样时刻。
+    holdSampleAges();
+    sampledAt = clockMs();
+    try {
+      traffic.tick();
+      if (method !== 'POST') return fn(q);
+      var result = fn(body || {}, q);
+      traffic.tick(true);
+      return result;
+    } finally { sampledAt = 0; }
   }
   window.req = function (method, path, body) {
     var wait = 40 + Math.random() * 110;
@@ -4831,14 +4975,13 @@
   FakeEventSource.prototype.close = function () { this.readyState = 2; };
   window.EventSource = FakeEventSource;
   // fetch: 只应答 changelog.html(内嵌副本), 其它一律不联网
-  var realFetch = window.fetch;
+  window.XMLHttpRequest = function () { throw new Error('演示模式不联网'); };
   window.fetch = function (url) {
     var u = String(url && url.url || url || '');
     if (/(^|\/)changelog\.html(\?|$)/.test(u)) {
       var html = window.__HNC_MOCK_CHANGELOG || '<h2>更新日志</h2><p>预览版没有内嵌更新日志。</p>';
       return Promise.resolve({ ok: true, status: 200, text: function () { return Promise.resolve(html); }, json: function () { return Promise.reject(new Error('not json')); } });
     }
-    void realFetch;
     return Promise.reject(new TypeError('演示模式不联网：' + u));
   };
   // 点击拦截(捕获阶段, 早于 main.js 的委托)
@@ -4848,27 +4991,24 @@
     if (a) {
       var h = a.getAttribute('href') || '';
       if (/(^|\/)glass\.html/.test(h)) { e.preventDefault(); e.stopPropagation(); toast('预览版里不包含 HNC Glass 原型', 'warn'); return; }
-      if (/^\/|^json-health|^[a-z0-9_-]+\.html/i.test(h)) { e.preventDefault(); e.stopPropagation(); toast('演示模式：不会真的下载 / 跳转（' + (a.getAttribute('download') || h).slice(0, 40) + '）', 'warn'); return; }
+      if (!/^(#|blob:|data:)/i.test(h)) { e.preventDefault(); e.stopPropagation(); toast('演示模式：不会真的下载 / 跳转（' + (a.getAttribute('download') || h).slice(0, 40) + '）', 'warn'); return; }
     }
-    var b = t.closest('[data-act="logout"], [data-act="json-health"]');
-    if (b) { e.preventDefault(); e.stopPropagation(); toast(b.getAttribute('data-act') === 'logout' ? '演示模式：没有登录状态，不用退出' : '演示模式：预览里没有 JSON 健康面板', 'warn'); }
+    var b = t.closest('[data-act="logout"], [data-act="json-health"], [data-act="url-share"]');
+    if (b) {
+      e.preventDefault(); e.stopPropagation();
+      if (b.getAttribute('data-act') === 'logout') toast('演示模式：没有登录状态，不用退出', 'warn');
+      else if (b.getAttribute('data-act') === 'url-share') toast('演示模式不会分享模拟热点地址', 'warn');
+      else window.HNCMock.jsonHealth();
+    }
   }, true);
 
   /* ═════════════ 「演示数据」标记 ═════════════ */
-  var st = document.createElement('style');
-  st.textContent = '#mode-pill.sample{display:inline-block!important;color:var(--orange,#FF9500);background:color-mix(in srgb,var(--orange,#FF9500) 14%,transparent);' +
-    'box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--orange,#FF9500) 35%,transparent);position:relative;z-index:1;transition:opacity .15s ease}' +
-    // 生产端有信号时会隐藏窄屏模式标签。预览首屏仍需明确数据为演示。
-    '@media(max-width:460px){.header #sig-pill:not([hidden]) + #mode-pill.sample{display:inline-block!important;padding:4px 5px;font-size:10px;flex:0 0 auto}}' +
-    '[data-style="apple"] .header #mode-pill.sample{opacity:calc(1 - var(--st,0))}' +
-    ':root .header #mode-pill.sample:not([hidden]) {font-weight:500;padding:4px 5px;letter-spacing:0;font-size:10px;color:#905108;background:#fff3d5}' +
-    ':root[data-theme="dark"] .header #mode-pill.sample:not([hidden]) {color:#ffcd7d;background:#352b20}' +
-    '.header.hs-on #mode-pill.sample{opacity:0!important;pointer-events:none!important}';
-  (document.head || document.documentElement).appendChild(st);
   function demoPill() {
     var p = document.getElementById('mode-pill'); if (!p) return;
+    p.classList.add('sample');
+    p.setAttribute('aria-label', '演示数据 · 打开视觉调试');
     var fix = function () {
-      if (p.textContent !== '演示数据') p.textContent = '演示数据';
+      if (p.textContent !== '调试') p.textContent = '调试';
       if (p.hidden) p.hidden = false;
       if (!p.title) p.title = '界面预览：所有设备、流量和告警都是虚构的演示数据，不连接任何真实后端';
     };

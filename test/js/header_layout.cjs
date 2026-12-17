@@ -1,5 +1,5 @@
 // node test/js/header_layout.cjs [预览 HTML]
-// 只使用拦截后的本地预览，分别验证原始页面样式和演示专属样式。
+// 只使用拦截后的本地预览，分别验证四种主题的顶栏、分区标题、调试入口、忙态保护与设备缓存标记。
 'use strict';
 const pausePreview = require('./preview_idle.cjs');
 const assert = require('node:assert/strict');
@@ -9,8 +9,11 @@ const path = require('node:path'), fs = require('node:fs'), os = require('node:o
 
 async function check(page,html) {
   const url='http://hnc.invalid/', errors=[];
-  await page.route('**/*',r=>r.request().url()===url ?
-    r.fulfill({path:html,contentType:'text/html;charset=utf-8'}) : r.abort());
+  await page.route('**/*',r=>{
+    if (r.request().url()===url) return r.fulfill({path:html,contentType:'text/html;charset=utf-8'});
+    errors.push('外部请求 ' + r.request().url());
+    return r.abort();
+  });
   page.on('pageerror',e=>errors.push(String(e)));
   await page.goto(url);
   await pausePreview(page, 'signal');
@@ -21,95 +24,127 @@ async function check(page,html) {
     // 信号有多个频段时保留完整文本，由 CSS 省略过长的部分。
     S.signal={...S.signal, available:true, is_5ga:true, display_rat:'5G-A', band_combo:'n41+n78+n79+n28'};
     paintSignalPill();
-    window.demoStyle=Array.from(document.styleSheets).find(s=>s.ownerNode.textContent.includes('#mode-pill.sample'));
-    if (!window.demoStyle) throw Error('未找到预览样式表');
+    HNCMock.pause();
   });
+  await page.locator('#mode-pill').tap();
+  await page.locator('#visual-lab:not([hidden])').waitFor();
+  await page.locator('#lab-close').tap();
   const bad=[];
-  for (const width of [320,340,360,375,390,412,430,460,480,481,540,768,769,810,900,960,1024,1280]) {
+  const widths=[320,340,360,375,390,412,430,460,480,481,540,768,769,810,900,960,1024,1280];
+  for (const width of widths) {
     await page.setViewportSize({width,height:844});
-    const results=await page.evaluate(()=>{
-      const root=document.documentElement, header=document.querySelector('.header');
-      const title=document.querySelector('#htitle'), signal=document.querySelector('#sig-pill');
-      const mode=document.querySelector('#mode-pill');
-      const failures=[];
-      header.classList.add('hs-on');
-      header.style.setProperty('--st',1);
-      for (const glass of ['liquid','frosted']) for (const preview of [false,true]) {
-        root.dataset.glass=glass;
-        demoStyle.disabled=!preview;
-        if (!preview) mode.style.display='none';
-        else mode.style.removeProperty('display');
-        for (const name of ['设置','智能护航']) for (const hidden of [false,true]) {
-          title.textContent=name;
-          signal.hidden=hidden;
-          const box=title.getBoundingClientRect();
-          if (!preview && getComputedStyle(header).paddingLeft==='60px' && innerWidth<=600) throw Error('预览覆盖样式仍有效');
-          const info=[glass,preview?'预览':'生产样式',name,hidden?'无信号':'有信号'];
-          if (preview) {
-            header.classList.remove('hs-on');
-            header.style.setProperty('--st',0);
-            const r=mode.getBoundingClientRect(), css=getComputedStyle(mode);
-            if (r.width<36 || r.height<12 || +css.opacity<0.9 || css.visibility!=='visible' ||
-                mode.scrollWidth>mode.clientWidth || r.left<0 || r.right>innerWidth)
-              failures.push([...info,'首屏演示标识不可见']);
-            for(const child of header.querySelectorAll('.hbtn, #sig-pill, .brand')) {
-              const c=child.getBoundingClientRect();
-              if(c.width&&c.right>r.left&&c.left<r.right)failures.push([...info,'演示标识遮挡',child.id||'brand']);
+    const results=await page.evaluate(async()=>{
+      const issues=[];
+      for (const style of ['liquid','frosted','default','cyber']) {
+        setStyle(style);
+        // 等待主题的 DOM 观察器更新图标。所有宽度直接测量实际 CSS 布局。
+        await Promise.resolve();
+        if (motionTheme()!==style) throw Error('主题没有切换到 ' + style);
+        const header=document.querySelector('.header'), brand=header.querySelector('.brand');
+        const signal=document.querySelector('#sig-pill'), mode=document.querySelector('#mode-pill');
+        const failures=[];
+        // 模拟层只负责显示调试入口。关闭入口后使用同一套生产样式和真实图标。
+        for (const preview of [false,true]) for (const hasSignal of [false,true]) {
+          mode.hidden=!preview;
+          signal.hidden=!hasSignal;
+          const info=[preview?'预览':'生产布局',hasSignal?'有信号':'无信号'];
+          const controls=[brand,signal,mode,...header.querySelectorAll('.hbtn')];
+          const boxes=[];
+          const shell=header.getBoundingClientRect();
+          if (shell.left<0 || shell.right>innerWidth || header.scrollWidth>header.clientWidth)
+            failures.push([...info,'顶栏溢出',header.scrollWidth,header.clientWidth]);
+          if (preview && (mode.textContent!=='调试' || !mode.getAttribute('aria-label')?.includes('演示数据')))
+            failures.push([...info,'调试标识缺失']);
+          for (const child of controls) {
+            const id=child.id||'品牌', r=child.getBoundingClientRect(), css=getComputedStyle(child);
+            if (child.hidden) {
+              if (r.width || r.height) failures.push([...info,id,'隐藏后仍占位']);
+              continue;
             }
-            header.classList.add('hs-on');
-            header.style.setProperty('--st',1);
+            const minWidth=child===mode?32:child===signal?42:36;
+            const minHeight=child===brand?18:child===mode?30:36;
+            if (r.width<minWidth || r.height<minHeight || css.visibility!=='visible' || +css.opacity<.9)
+              failures.push([...info,id,'尺寸不足或隐藏',r.width,r.height]);
+            if (r.left<shell.left || r.right>shell.right || r.top<shell.top || r.bottom>shell.bottom)
+              failures.push([...info,id,'超出顶栏']);
+            if ((child===brand || child===mode) && child.scrollWidth>child.clientWidth)
+              failures.push([...info,id,'文字溢出']);
+            if (child!==brand && !child.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2)))
+              failures.push([...info,id,'中心无法点击']);
+            for (const prior of boxes) {
+              if (r.right>prior.r.left && prior.r.right>r.left && r.bottom>prior.r.top && prior.r.bottom>r.top)
+                failures.push([...info,id,'与'+prior.id+'重叠']);
+            }
+            boxes.push({id,r});
           }
-          if (box.width<29 || title.scrollWidth>title.clientWidth || Math.abs((box.left+box.right-innerWidth)/2)>1)
-            failures.push([...info,'标题截断或偏移']);
-          for (const child of header.querySelectorAll('.hbtn, #sig-pill, .brand')) {
-            const r=child.getBoundingClientRect();
-            if (r.width && r.right>box.left-4 && r.left<box.right+4)
-              failures.push([...info,child.id||'brand','遮挡或距离小于 4px',Math.round(r.left),Math.round(r.right),Math.round(box.left),Math.round(box.right)]);
-            if (child.classList.contains('hbtn') && (r.width<36 || r.left<0 || r.right>innerWidth))
-              failures.push([...info,child.id,'触控目标被挤压']);
-          }
-          if (!hidden && signal.getBoundingClientRect().width<42) failures.push([...info,'信号按钮不可用']);
         }
-        if (preview && mode.textContent!=='演示数据') failures.push([glass,'缺少预览标识']);
+        mode.hidden=false;
+        signal.hidden=false;
+        // 标题位于各自的滚动页，使用实际伪元素样式计算完整文字所需宽度。
+        const old=document.querySelector('.page.on');
+        old.classList.remove('on');
+        for (const [id,label] of [['settings','设置'],['vector','智能护航']]) {
+          const section=document.getElementById('p-'+id);
+          section.classList.add('on');
+          const css=getComputedStyle(section,'::before');
+          const sample=document.createElement('span');
+          Object.assign(sample.style,{position:'fixed',whiteSpace:'nowrap',visibility:'hidden',
+            fontFamily:css.fontFamily,fontWeight:css.fontWeight,fontSize:css.fontSize,letterSpacing:css.letterSpacing});
+          sample.textContent=label;
+          document.body.appendChild(sample);
+          const needed=sample.getBoundingClientRect().width;
+          const padding=css.boxSizing==='border-box'?parseFloat(css.paddingLeft)+parseFloat(css.paddingRight):0;
+          if (section.dataset.title!==label || !css.content.includes(label) || css.display==='none' ||
+              css.visibility!=='visible' || parseFloat(css.width)-padding<needed ||
+              section.getBoundingClientRect().top<header.getBoundingClientRect().bottom)
+            failures.push([label,'分区标题被截断或遮挡',css.content,css.width,needed,css.display,css.visibility,
+              section.getBoundingClientRect().top,header.getBoundingClientRect().bottom]);
+          sample.remove();
+          section.classList.remove('on');
+        }
+        old.classList.add('on');
+        // 使用真实设备卡验证混合列表中的模拟标签与忙态保护。
+        const sample={...S.devices[0],sim:true,blocked:false,limitOn:true,down:10,sqm:false,appQos:true,name:'测试用模拟设备'};
+        const list=document.getElementById('dev-list');
+        for(const source of ['devicesStale','rulesStale']) {
+          S[source]=true;
+          S.open[sample.mac]=true;
+          S.busy[sample.mac]=true;
+          list.innerHTML=devCard(sample);
+          const title=list.querySelector('.dev-h');
+          const labels=Array.from(title.querySelectorAll('.badge'));
+          const text=labels.map(x=>x.textContent);
+          if(!text.includes('模拟')||!text.includes('缓存')||text.length!==2) failures.push([source,'缓存标记错误',text]);
+          const parent=title.getBoundingClientRect();
+          for(const item of labels){
+            const r=item.getBoundingClientRect(),css=getComputedStyle(item);
+            if(!r.width||!r.height||css.visibility!=='visible'||+css.opacity<0.9||r.left<parent.left||r.right>parent.right)
+              failures.push([source,'标签不可见',item.textContent]);
+          }
+          if(!title.innerText.includes('待刷新')) failures.push([source,'过期速率仍可见']);
+          if(!wide()){
+            if(!list.innerText.includes('这是模拟设备'))failures.push([source,'展开模拟警告缺失']);
+            if(!list.querySelector('[data-cc-tog="sqm"]:disabled'))failures.push([source,'冲突时仍可开启 SQM']);
+            for(const action of ['apply-limit','clear-limit','apply-delay','clear-delay']){
+              if(!list.querySelector('[data-act="'+action+'"]:disabled'))failures.push([source,'设备忙但按钮可用',action]);
+            }
+          }
+          S[source]=false;
+          delete S.busy[sample.mac];
+          delete S.open[sample.mac];
+        }
+        if (failures.length) issues.push({style,count:failures.length,examples:failures.slice(0,3)});
       }
-      // 预览角标仅适用于预览。关闭其专用样式，用实际设备卡验证混合列表中的模拟标签。
-      demoStyle.disabled=true;
-      const sample={...S.devices[0],sim:true,blocked:false,limitOn:true,down:10,sqm:false,appQos:true,name:'测试用模拟设备'};
-      const list=document.getElementById('dev-list');
-      for(const source of ['devicesStale','rulesStale']) {
-        S[source]=true;
-        S.open[sample.mac]=true;
-        S.busy[sample.mac]=true;
-        list.innerHTML=devCard(sample);
-        const title=list.querySelector('.dev-h');
-        const labels=Array.from(title.querySelectorAll('.badge'));
-        const text=labels.map(x=>x.textContent);
-        if(!text.includes('模拟')||!text.includes('缓存')||text.length!==2) failures.push([source,'缓存标记错误',text]);
-        const parent=title.getBoundingClientRect();
-        for(const item of labels){
-          const r=item.getBoundingClientRect(),css=getComputedStyle(item);
-          if(!r.width||!r.height||css.visibility!=='visible'||+css.opacity<0.9||r.left<parent.left||r.right>parent.right)
-            failures.push([source,'标签不可见',item.textContent]);
-        }
-        if(!title.innerText.includes('待刷新')) failures.push([source,'过期速率仍可见']);
-        if(!wide()){
-          if(!list.innerText.includes('这是模拟设备'))failures.push([source,'展开模拟警告缺失']);
-          if(!list.querySelector('[data-cc-tog="sqm"]:disabled'))failures.push([source,'冲突时仍可开启 SQM']);
-          for(const action of ['apply-limit','clear-limit','apply-delay','clear-delay']){
-            if(!list.querySelector('[data-act="'+action+'"]:disabled'))failures.push([source,'设备忙但按钮可用',action]);
-          }
-        }
-        S[source]=false;
-        delete S.busy[sample.mac];
-        delete S.open[sample.mac];
-      }
-      return failures;
+      return issues;
     });
-    if (results.length) bad.push({width, count:results.length, examples:results.slice(0,3)});
+    if (results.length) {
+      console.error('顶栏异常',width,JSON.stringify(results));
+      bad.push({width,results});
+    }
   }
   assert.deepEqual(errors,[]);
   assert.equal(bad.length,0,JSON.stringify(bad));
-  console.log('PASS 生产样式与预览顶栏，液态与磨砂玻璃，18 种宽度，长短标题与有无信号，模拟与缓存标识及忙态保护');
+  console.log('PASS 四套主题 × 18 种宽度，生产布局与预览顶栏、触控遮挡、分区标题、有无信号、模拟与缓存标识及忙态保护');
 }
 
 async function main() {

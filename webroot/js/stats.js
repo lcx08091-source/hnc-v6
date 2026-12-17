@@ -325,7 +325,7 @@ function afterAseg() {
   }
 }
 function statsBody() {
-  return '<div class="counters">' + counts().map(function (c) { return '<div class="glass counter"><div class="n num" data-cnt>' + c[0] + '</div><div class="l">' + c[1] + '</div></div>'; }).join('') + '</div>' +
+  return '<div class="counters">' + counts().map(function (c) { return '<div class="glass counter" data-optic="digit"><div class="n num" data-cnt>' + c[0] + '</div><div class="l">' + c[1] + '</div></div>'; }).join('') + '</div>' +
     '<div class="sec"><span>本月流量 <small>本机 · 热点</small></span>' + seg('pu-period', [['cycle', '本期'], ['today', '今天'], ['7d', '7天'], ['30d', '30天']], S.puPeriod, 'small') + '</div>' +
     '<div class="glass pu"><div id="pu-body" style="display:grid;gap:12px">' + puBodyHtml() + '</div><div class="pu-set dfold' + (S.open.puset ? ' open' : '') + '" data-foldkey="puset"><button class="ctrl-t dfold-h" data-act="fold" data-key="puset"><i style="background:var(--green)"></i><span class="dft">套餐与计费日</span><span class="dfs" id="pu-set-s">' + esc(puSetSummary()) + '</span>' + ico('chev', 'chev') + '</button><div class="fold"><div><div class="fold-in dfold-in" id="pu-set">' + puSetHtml() + '</div></div></div></div></div>' +
     '<div class="note" style="margin:2px 4px 10px">热点用量按可见的内核计数增量汇总，包含未识别应用。硬件分流或采样中断时可能漏计。</div>' +
@@ -602,7 +602,8 @@ function loadProcHealth() {
 }
 var HIST_COLORS_CYBER = ['#38BDF8', '#F59E0B', '#34D399', '#A78BFA', '#FB7185', '#2DD4BF', '#60A5FA', '#FBBF24'];
 function activeHistColors() {
-  return (S && S.style === 'cyber') ? HIST_COLORS_CYBER : HIST_COLORS;
+  var palette = S && S.style === 'cyber' ? HIST_COLORS_CYBER : HIST_COLORS;
+  return palette.map(function (color, i) { return 'var(--chart-' + i + ',' + color + ')'; });
 }
 function hsMonthRankHtml() {
   if (S.usageUnavailable) return '<div class="note warn">本计费周期用量暂不可用，请检查结算日配置或稍后刷新。</div>';

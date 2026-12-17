@@ -163,11 +163,11 @@ grep -q "__HNC_HTTP__%{http_code}" "$SRC" && ok "bridge curl reads HTTP status" 
 grep -q "return blockDevice(d)" "$SRC" && ok "alert block goes through gateway guard" || bad "alert block bypasses gateway guard"
 grep -q "paintOnlineHours()" "$SRC" && ok "online hours painted after render" || bad "online hours never painted"
 
-# v6.1.0-rc.1: 静态零拖动滑条门禁 (全站禁止 <input type=range> 与 .gx-range)
-if grep -qiE '<input[^>]*type=["'"'"']?range' "$SRC"; then
-  bad "WebUI still contains forbidden <input type=range> slider"
+# 外观可以连续预览。管控参数仍须通过原数值字段及明确提交。
+if grep -iE '<input[^>]*type=["'"'"']?range' "$SRC" | grep -qv 'class="appearance-range" id="appearance-'; then
+  bad "Unexpected slider outside appearance settings"
 else
-  ok "zero <input type=range> sliders in WebUI"
+  ok "Sliders limited to presentation controls"
 fi
 if grep -qF 'gx-range' "$SRC"; then
   bad "WebUI still contains forbidden .gx-range slider class/selector"

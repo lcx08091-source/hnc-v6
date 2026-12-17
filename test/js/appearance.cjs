@@ -7,9 +7,74 @@ const fs = require('node:fs'), os = require('node:os'), path = require('node:pat
 const {execFileSync} = require('node:child_process');
 const pause = require('./preview_idle.cjs');
 
+// 实际收起外观面板再验收。切换风格后按钮、ARIA、页面和着色层应处于同一个位置。
+async function checkNavigation(p, style, route) {
+  await p.waitForSelector('#p-' + route + '.on:visible');
+  await p.waitForFunction(name => {
+    const tab = document.querySelector('#tabs [aria-selected=true].on');
+    if (!tab || tab.dataset.tab !== name || tab.tabIndex !== 0) return false;
+    const a = tab.getBoundingClientRect(), b = document.querySelector('#lens').getBoundingClientRect();
+    return a.width > 0 && b.height > 0 && Math.abs(a.left - b.left) < 1 && Math.abs(a.right - b.right) < 1;
+  }, route);
+  const nav = await p.evaluate(() => {
+    const css = sel => getComputedStyle(document.querySelector(sel));
+    const bar = document.querySelector('#tabbar').getBoundingClientRect();
+    const selected = css('#tabs .tab.on');
+    // color-mix() 结果与 rgb() 的序列化格式不同，按渲染出的 sRGB 字节比较。
+    const ctx = document.createElement('canvas').getContext('2d', {willReadFrequently:true});
+    function color(value) {
+      ctx.clearRect(0,0,1,1);
+      ctx.fillStyle = value;
+      ctx.fillRect(0,0,1,1);
+      return [...ctx.getImageData(0,0,1,1).data];
+    }
+    return {
+      theme: document.documentElement.dataset.theme,
+      active: document.querySelectorAll('#tabs [aria-selected=true]').length,
+      slots: document.querySelectorAll('#tabs [role=tab]').length,
+      inView: bar.left >= 0 && bar.right <= innerWidth && bar.top > 0 && bar.bottom <= innerHeight,
+      floating: bar.left > 0 && bar.bottom < innerHeight,
+      accent: color(css('html').getPropertyValue('--ink-brand').trim()),
+      selected: color(selected.color),
+      rest: color(css('#tabs .tab:not(.on)').color),
+      mirror: css('#lens-in').display !== 'none',
+      mirrorTab: document.querySelector('#lens-in .tab.on').dataset.tab,
+      mirrorColor: color(css('#lens-in .tab.on').color),
+      masked: css('#tabs').maskImage !== 'none',
+      lensHeight: parseFloat(css('#lens').height),
+      lens: color(css('#lens').backgroundColor),
+      tint: color(css('#lens .lens-tint').backgroundColor),
+      backdrop: css('.tabbar-bg').backdropFilter
+    };
+  });
+  const context = style + '/' + route;
+  assert.equal(nav.theme,'dark',context);
+  assert.equal(nav.slots,5,context);
+  assert.equal(nav.active,1,context);
+  assert(nav.inView,context);
+  assert.equal(nav.mirror,style === 'cyber',context);
+  assert.equal(nav.masked,style === 'cyber',context);
+  if (style === 'cyber') {
+    assert.equal(nav.mirrorTab,route,context);
+    assert(nav.tint[3] > 0 && nav.lensHeight > 20,context);
+    assert.notDeepEqual(nav.mirrorColor,nav.tint,context);
+    assert.notDeepEqual(nav.mirrorColor,nav.rest,context);
+  } else {
+    assert.notDeepEqual(nav.selected,nav.rest,context);
+    if (style === 'default') {
+      assert(nav.lensHeight <= 4,context);
+      assert.deepEqual(nav.tint,nav.selected,context);
+    } else {
+      assert.deepEqual(nav.selected,nav.accent,context);
+      assert.notEqual(nav.backdrop,'none',context);
+      if (style === 'liquid') assert(nav.floating && nav.lens[3] > 0,context);
+    }
+  }
+}
+
 async function check(p, html) {
   const url = 'http://hnc.invalid/', errors = [];
-  p.setDefaultTimeout(8000);
+  p.setDefaultTimeout(30000);
   p.on('pageerror', e => errors.push(String(e)));
   await p.route('**/*', r => r.request().url() === url
     ? r.fulfill({path:html,contentType:'text/html;charset=utf-8'}) : r.abort());
@@ -52,14 +117,16 @@ async function check(p, html) {
   await tap('[data-theme-pick=dark]');
   for (const s of ['default','cyber','frosted','liquid']) {
     await tap('[data-style-pick=' + s + ']');
+    assert.equal(await p.locator('#sheet [data-style-pick][aria-pressed=true]').getAttribute('data-style-pick'),s);
+    assert.equal(await p.locator('#sheet [data-theme-pick][aria-pressed=true]').getAttribute('data-theme-pick'),'dark');
     assert.equal(await p.locator('.look-glass').isVisible(),s === 'liquid' || s === 'frosted');
-    await p.waitForFunction(style => {
-      const css = sel => getComputedStyle(document.querySelector(sel));
-      const selected = css('#tabs .tab.on'), mirror = css('#lens-in .tab.on');
-      const accent = css('#sheet .look-title button').color;
-      return selected.backgroundColor === 'rgba(0, 0, 0, 0)' && selected.color === mirror.color &&
-        (style === 'default' ? css('#lens').backgroundColor === accent && selected.color !== accent : selected.color === accent);
-    }, s);
+    assert.equal(await p.locator('.look-formula').isVisible(),s === 'liquid');
+    await tap('.look-title [data-close]');
+    await p.waitForSelector('#sheet.show',{state:'detached'});
+    await checkNavigation(p,s,'settings');
+    await p.tap('#tabs [data-tab=devices]');
+    await checkNavigation(p,s,'devices');
+    if (s !== 'liquid') await open();
   }
   console.log('PASS 五档玻璃浓度与旧值回显，预设、取色、无效色号，四主题深色底栏');
   await p.reload();

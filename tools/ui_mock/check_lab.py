@@ -1,0 +1,97 @@
+"""Run the offline preview in Chromium and export editable reference presets.
+
+python tools/ui_mock/check_lab.py preview.html output-directory
+"""
+import argparse
+import json
+from pathlib import Path
+
+from check_matrix import launch, open_preview, sync_playwright
+
+
+def run(browser, html, folder):
+    page, errors = open_preview(browser, html)
+    page.on("console", lambda msg: errors.append(msg.text[:200]) if msg.type == "error" else None)
+
+    def tap(selector):
+        page.locator(selector).tap()
+
+    def preset():
+        return page.evaluate("HNCLab.snapshot()")
+
+    tap("#mode-pill")
+    tap("#lab-pause")
+    assert not page.evaluate("HNCMock.paused")
+    tap("#lab-pause")
+    assert page.evaluate("HNCMock.paused")
+    page.locator("#lab-mode").select_option("light")
+    assert page.locator("input[data-adjust]").count() == 19
+    assert page.locator("input[data-adjust]:disabled").count() == 0
+    # Use the same JSON export path as a person reviewing the design.
+    for recipe in ["pure", "dew", "prism"]:
+        page.locator("#lab-recipe").select_option(recipe)
+        tap("[data-group=files]")
+        with page.expect_download() as download:
+            tap("#lab-export")
+        path = folder / download.value.suggested_filename
+        download.value.save_as(path)
+        assert json.loads(path.read_text()) == preset()
+        assert preset()["recipe"] == recipe
+        tap("[data-group=scene]")
+    defaults = preset()
+    for group, name in [("optics", "blur"), ("motion", "zoom")]:
+        tap("[data-group=" + group + "]")
+        page.locator("input[data-adjust=" + name + "]").press("ArrowRight")
+    modified = preset()
+    assert modified["values"]["zoom"] == page.evaluate("HNCMotion.get().zoom") == 1.09
+    assert modified["values"]["blur"] == 2.1
+    tap("[data-group=files]")
+    page.locator("#lab-name").fill("实验 01")
+    tap("#lab-save")
+    assert page.locator("#lab-list option").first.inner_text() == "实验 01"
+    tap("#lab-default")
+    assert preset()["values"] == defaults["values"]
+    tap("#lab-read")
+    assert preset() == modified
+    # Both partial and out-of-range data must be rejected atomically.
+    assert not page.evaluate("HNCLab.read({})")
+    assert not page.evaluate("() => {const p=HNCLab.snapshot();p.values.blur=15;return HNCLab.read(p)}")
+    assert preset() == modified
+    page.locator("#lab-json").set_input_files(folder / "HNC-prism.json")
+    page.get_by_text("已应用预设", exact=True).wait_for()
+    assert preset() == defaults
+    tap("#lab-dock")
+    tap("#lab-close")
+    assert not page.locator("#visual-lab").is_visible()
+    page.reload()
+    page.wait_for_selector("#dev-list .dev-h")
+    tap("#mode-pill")
+    tap("[data-group=files]")
+    tap("#lab-read")
+    assert preset() == modified
+    tap("[data-group=scene]")
+    tap("#lab-clear")
+    with page.expect_navigation():
+        tap("#lab-confirm")
+    page.wait_for_selector("#dev-list .dev-h")
+    assert not page.evaluate("HNCMock.paused")
+    page.evaluate("HNCMock.jsonHealth()")
+    page.locator("#sheet .jh-stats").wait_for()
+    assert page.locator("#sheet .jh-files .jh-row").count() == 5
+    assert page.locator("#sheet .jh-tests .ok").count() == 4
+    assert not errors, errors
+    page.close()
+    print("PASS 18 parameters + tint, pause/resume, 3 exported presets, import, validation, "
+          "save/reload, demo reset, no external requests or page errors")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("preview", type=Path)
+    parser.add_argument("output", type=Path)
+    args = parser.parse_args()
+    args.output.mkdir(parents=True, exist_ok=True)
+    with sync_playwright() as pw:
+        instance = launch(pw)
+        run(instance, args.preview.read_text(), args.output)
+        instance.close()

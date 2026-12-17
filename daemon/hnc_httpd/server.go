@@ -368,9 +368,13 @@ var webrootDiskDir = "/data/adb/modules/hotspot_network_control/webroot/"
 // 与 index.html 的 <link>/<script src> 保持一致(test/unit/test_webui_v6.sh 校验);
 // isPublicPath 按 /css/、/js/ 前缀放行 —— 纯静态代码, 不含任何数据。
 var webuiAssets = []string{
-	"css/base.css", "css/apple.css", "css/liquid.css", "css/dashboard.css",
-	"js/core.js", "js/fx.js", "js/devices.js", "js/apps.js",
-	"js/stats.js", "js/settings.js", "js/settings_panel.js", "js/sheets.js", "js/vector_v6.js", "js/radio.js", "js/main.js",
+	"css/base.css", "css/components.css", "css/diagnostics.css", "css/dashboard.css",
+	"css/navigation.css",
+	"css/liquid.css", "css/frosted.css", "css/precision.css", "css/cyber.css",
+	"js/core.js", "js/fx.js", "js/optics.js", "js/devices.js",
+	"js/apps.js", "js/stats.js", "js/settings.js", "js/settings_panel.js",
+	"js/sheets.js", "js/vector_v6.js", "js/radio.js", "js/liquid.js",
+	"js/frosted.js", "js/precision.js", "js/cyber.js", "js/main.js",
 }
 
 var webuiVersionedAssets = append([]string{"hyalite.js"}, webuiAssets...)

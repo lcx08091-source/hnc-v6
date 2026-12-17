@@ -286,6 +286,7 @@ function renderSettingsPanel(anim1) {
       }).join('') +
     '</div>' : '') +
     '<div class="note" style="margin:8px 0 -2px">透光度 · <span id="glass-tint-v">' + gxLbl + '</span>' + (typeof PERF !== 'undefined' && PERF.low ? '（已手动简化特效）' : '') + '</div>' +
+    appearanceRange('tint', '玻璃浓度', S.glassTint, 100) +
     '<div class="gx-pills-5" id="glass-tint" role="group" aria-label="玻璃浓度">' +
       [[0, '清透'], [25, '偏清透'], [50, '标准'], [75, '偏着色'], [100, '着色']].map(function (g) {
         var isOn = gxLbl === g[1];
@@ -1875,7 +1876,9 @@ function dpvRenderDeviceItemHtml(dev, iface) {
     '  <div class="dpv-dev-meta">' +
     (dev.class_id && dev.class_id !== '—' ? '<span class="dpv-mono-tag">HTB ' + dpvEsc(dev.class_id) + ' (mid=' + dpvInt(dev.mark_id) + ')</span>' : '') +
     (dev.mark_hex && dev.mark_hex !== '—' ? '<span class="dpv-mono-tag">Mark ' + dpvEsc(dev.mark_hex) + '</span>' : '') +
-    '    <span class="dpv-mono-tag">限速 ↓' + dpvEsc(dpvRateMbps(dev.down_limit_mbps)) + ' / ↑' + dpvEsc(dpvRateMbps(dev.up_limit_mbps)) + '</span>' +
+    (dev.down_limit_mbps === 0 && dev.up_limit_mbps === 0
+      ? '<span class="dpv-mono-tag">无设备限速</span>'
+      : '<span class="dpv-mono-tag">限速 ↓' + dpvEsc(dpvRateMbps(dev.down_limit_mbps)) + ' / ↑' + dpvEsc(dpvRateMbps(dev.up_limit_mbps)) + '</span>') +
     (dev.down_calibrated_kbps ? '<span class="dpv-mono-tag">校准后下行 ' +
       dpvEsc(dpvRateMbps(dev.down_calibrated_kbps / 1000)) + '（' + dpvInt(dev.down_scale_percent) + '%）</span>' : '') +
     (dev.down_kernel_ceil_kbps || dev.up_kernel_ceil_kbps ? '<span class="dpv-mono-tag">内核上限 ↓' +

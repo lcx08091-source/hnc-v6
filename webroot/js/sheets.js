@@ -125,9 +125,20 @@ function sheetFxOn() {
   return appleSheet() && (typeof fxOn !== 'function' || fxOn('sheet'));
 }
 
+// If a shared-origin reveal is interrupted, inherit its displayed position
+// before cancelling the compositor animation.
+function takeSheetPosition(sh) {
+  if (!sh || !sh._morphAnim) return;
+  var y = 0;
+  try { y = new DOMMatrixReadOnly(getComputedStyle(sh).transform).m42; } catch (_) {}
+  sh._morphAnim.cancel();
+  sh._morphAnim = null;
+  shSpring.set(y);
+}
 function sheetOpenFx(already) {
   var sh = $('#sheet'), sc = $('#scrim');
-  if (sh && sh._morphAnim) { try { sh._morphAnim.cancel(); } catch (_) {} sh._morphAnim = null; }
+  var resuming = !!(sh && (shSpring.raf || sh._morphAnim || sh.classList.contains('is-dragging')));
+  takeSheetPosition(sh);
   if (!sh || !sheetFxOn()) {
     SM.open = false; SM.closing = false;
     shSpring.stop();
@@ -140,7 +151,7 @@ function sheetOpenFx(already) {
   if (sc) sc.style.opacity = '';
   SM.h = Math.max(260, sh.offsetHeight || 520);
   SM.open = true;
-  var mor = !already && fxOn('morph') && !lowFx() && morphFrom();
+  var mor = !already && !resuming && fxOn('morph') && !lowFx() && morphFrom();
   if (mor) {
     sh.classList.add('is-spring');
     shSpring.stop();
@@ -151,23 +162,24 @@ function sheetOpenFx(already) {
     morphSheet(sh, mor);
     return true;
   }
-  if (already && !shSpring.raf) {
+  if (already && !resuming) {
     sh.classList.remove('is-spring');
     shSpring.set(0);
     sh.style.transform = 'translate3d(-50%,0,0)';
     return true;
   }
   sh.classList.add('is-spring');
-  if (!already && (!shSpring.raf || shSpring.x > 180)) {
-    shSpring.set(Math.min(Math.round((SM.h || 360) * 0.38), 168));
+  if (!resuming) {
+    shSpring.set(Math.max(1, window.innerHeight - sh.offsetTop + 8));
   }
-  shSpring.go(0, 0, springP());
+  shSpring.go(0, null, springP());
   return true;
 }
 
 function sheetCloseFx(v) {
   var sh = $('#sheet'), sc = $('#scrim');
-  if (sh && sh._morphAnim) { try { sh._morphAnim.cancel(); } catch (_) {} sh._morphAnim = null; }
+  if (sh && SM.closing && shSpring.raf) return true;
+  takeSheetPosition(sh);
   if (!sh || !SM.open || !sheetFxOn()) {
     SM.open = false; SM.closing = false;
     shSpring.stop();
@@ -180,7 +192,9 @@ function sheetCloseFx(v) {
   if (sc) sc.style.opacity = '';
   sh.classList.remove('is-dragging');
   sh.classList.add('closing', 'is-spring');
-  shSpring.go((SM.h || sh.offsetHeight || 480) + 48, v || 0, springP());
+  SM.h = Math.max(260, sh.offsetHeight || SM.h || 520);
+  var outY = Math.max(SM.h, window.innerHeight - sh.offsetTop) + 12;
+  shSpring.go(outY, v || null, springP());
   return true;
 }
 
@@ -263,9 +277,9 @@ var sheetCloseAt = 0;
 function sheetSettled(v) {
   var tp = typeof themePhys === 'function' ? themePhys() : { mode: 'default' };
   var holdMs = !motionOn() ? 0 : tp.mode === 'cyber' ? 160 : tp.mode === 'default' ? 210 : tp.mode === 'frosted' ? 320 : 380;
-  var left = sheetCloseAt + holdMs - performance.now();
+  var left = sheetCloseAt + holdMs / motionParams.speed - performance.now();
   if ($('#sheet').classList.contains('show') || left <= 0) return Promise.resolve(v);
-  return new Promise(function (res) { setTimeout(function () { res(v); }, Math.min(420, left)); });
+  return new Promise(function (res) { setTimeout(function () { res(v); }, Math.min(1600, left)); });
 }
 
 function closeSheet(v, fromPop) {
@@ -306,21 +320,32 @@ $('#scrim').addEventListener('click', function () { closeSheet(0); });
   function beginDrag(y, onGrab, pid, targetEl) {
     if (!sh.classList.contains('show') || SM.closing) return false;
     if (!onGrab && sheetScrollBlocked(targetEl, sh)) return false;
-    if (sh._morphAnim) { try { sh._morphAnim.cancel(); } catch (_) {} sh._morphAnim = null; }
     SM.h = Math.max(260, sh.offsetHeight || 520);
     var useJs = sheetFxOn();
-    if (useJs) { shSpring.stop(); SM.open = true; }
     st = {
-      y0: y, ly: y, dy: 0, v: 0,
+      y0: y, ly: y, dy: 0, v: 0, startY: 0,
       t0: performance.now(), lt: performance.now(),
       onGrab: !!onGrab, active: !!onGrab, js: useJs, pid: pid, target: targetEl || null
     };
-    if (onGrab) sh.classList.add('is-dragging');
+    if (onGrab) activateDrag();
     return true;
+  }
+
+  // A touch on a button or the scroll view must not stop an opening sheet.
+  // Claim the spring only once we actually start dragging.
+  function activateDrag() {
+    if (st.js) {
+      takeSheetPosition(sh);
+      st.startY = shSpring.x;
+      shSpring.stop();
+      SM.open = true;
+    }
+    sh.classList.add('is-dragging');
   }
 
   function moveDrag(cy, ev) {
     if (!st) return;
+    if (SM.closing || !sh.classList.contains('show')) { st = null; return; }
     var now = performance.now(), dt = Math.max(1, now - st.lt);
     st.v = st.v * 0.32 + ((cy - st.ly) / dt * 1000) * 0.68;
     st.ly = cy; st.lt = now;
@@ -333,24 +358,27 @@ $('#scrim').addEventListener('click', function () { closeSheet(0); });
       }
       if (st.dy < 5) return;
       st.active = true;
-      sh.classList.add('is-dragging');
+      activateDrag();
     }
-    applyDragY(st.dy);
+    applyDragY(st.startY + st.dy);
     if (ev && ev.cancelable) ev.preventDefault();
   }
 
-  function endDrag() {
+  function endDrag(event) {
     if (!st) return;
+    var cancelled = event && /cancel|lostpointercapture/.test(event.type);
     var wasActive = st.active, dy = st.dy, useJs = st.js;
     var v = performance.now() - st.lt < 100 ? st.v : 0;
     var elapsed = Math.max(1, performance.now() - st.t0);
     st = null;
     sh.classList.remove('is-dragging');
-    if (!wasActive) return;
+    if (!wasActive || SM.closing || !sh.classList.contains('show')) return;
+    if (cancelled) v = 0;
+    v = clamp(v, -2400, 2400);
 
     var thresh = Math.min(96, Math.max(64, (SM.h || 520) * 0.22));
     var flick = (v > 560 && dy > 18) || (dy > 32 && dy / elapsed > 0.62);
-    var shouldClose = dy > thresh || flick;
+    var shouldClose = !cancelled && (dy > thresh || flick);
 
     if (useJs) {
       if (shouldClose) {
@@ -400,10 +428,10 @@ $('#scrim').addEventListener('click', function () { closeSheet(0); });
     moveDrag(e.clientY, e);
   });
   sh.addEventListener('pointerup', function (e) {
-    if (st && st.pid != null && e.pointerId === st.pid) endDrag();
+    if (st && st.pid != null && e.pointerId === st.pid) endDrag(e);
   });
   sh.addEventListener('pointercancel', function (e) {
-    if (st && st.pid != null && e.pointerId === st.pid) endDrag();
+    if (st && st.pid != null && e.pointerId === st.pid) endDrag(e);
   });
 })();
 
@@ -699,7 +727,7 @@ function alertAction(kind, id, mac) {
   }
 }
 
-/* v6 连接抽屉跟手下拉关闭（上拉橡皮筋阻尼 + 实时测速甩出 + 6 子步辛欧拉弹簧回弹）与 Android 侧滑返回统一历史栈拦截 */
+/* v6 连接抽屉跟手下拉关闭（上拉橡皮筋阻尼 + 实时测速甩出 + 弹簧回弹）与 Android 侧滑返回统一历史栈拦截 */
 (function () {
   var dr = document.getElementById('v6-scalpel-drawer'), sc = document.getElementById('v6-scalpel-scrim'), ds = null;
   var drClosing = false, drH = 460, drCleanT = 0;
@@ -716,14 +744,6 @@ function alertAction(kind, id, mac) {
     if (sc) {
       sc.style.transition = '';
       sc.style.opacity = '';
-    }
-  }
-
-  function stepSymplectic6(stObj, dtSec) {
-    var n = 6, h = dtSec / n;
-    for (var i = 0; i < n; i++) {
-      stObj.v += (-stObj.k * (stObj.x - stObj.to) - stObj.c * stObj.v) * h;
-      stObj.x += stObj.v * h;
     }
   }
 
@@ -744,32 +764,7 @@ function alertAction(kind, id, mac) {
     clearDrInline();
   }
 
-  var drSpring = typeof Spring === 'function'
-    ? new Spring({ k: 340, c: 32.5 }, onDrSpringFrame, onDrSpringRest)
-    : (function () {
-        var fb = {
-          k: 340, c: 32.5, x: 0, v: 0, to: 0, raf: 0, last: 0, eps: 0.4,
-          stop: function () { if (fb.raf) cancelAnimationFrame(fb.raf); fb.raf = 0; fb.last = 0; },
-          set: function (x) { fb.stop(); fb.x = fb.to = x; fb.v = 0; onDrSpringFrame(x); },
-          go: function (to, v, p) {
-            fb.to = to; if (v != null) fb.v = v; if (p) { fb.k = p.k; fb.c = p.c; }
-            if (!motionOn()) { fb.x = to; fb.v = 0; onDrSpringFrame(to); fb.stop(); onDrSpringRest(); return; }
-            if (!fb.raf) {
-              fb.raf = requestAnimationFrame(function step(t) {
-                var dt = fb.last ? Math.min(0.032, (t - fb.last) / 1000) : (1 / 120);
-                fb.last = t;
-                stepSymplectic6(fb, dt);
-                if (Math.abs(fb.x - fb.to) < fb.eps && Math.abs(fb.v) < fb.eps * 10) {
-                  fb.x = fb.to; fb.v = 0; onDrSpringFrame(fb.x); fb.raf = 0; fb.last = 0; onDrSpringRest(); return;
-                }
-                onDrSpringFrame(fb.x);
-                fb.raf = requestAnimationFrame(step);
-              });
-            }
-          }
-        };
-        return fb;
-      })();
+  var drSpring = new Spring({ k: 340, c: 32.5 }, onDrSpringFrame, onDrSpringRest);
 
   function dampScalpelY(dy) {
     return dy < 0 ? dy * 0.22 : dy;
@@ -858,7 +853,7 @@ function alertAction(kind, id, mac) {
     if (ev && ev.cancelable) ev.preventDefault();
   }
 
-  function endDrDrag(capId) {
+  function endDrDrag(capId, cancelled) {
     if (!ds) return;
     if (capId !== undefined && ds.pid != null && capId !== ds.pid) return;
     var wasDrag = ds.drag, dy = ds.dy, y = ds.y, pid = ds.pid, hadCap = ds.cap;
@@ -870,7 +865,8 @@ function alertAction(kind, id, mac) {
     if (dr) dr.classList.remove('is-dragging');
     if (!wasDrag) return;
 
-    var shouldClose = (vy > 0.55 && dy > 0) || dy > 88;
+    if (cancelled) vy = 0;
+    var shouldClose = !cancelled && ((vy > 0.55 && dy > 0) || dy > 88);
     if (!motionOn()) {
       drSpring.stop();
       if (shouldClose && typeof closeScalpelDrawer === 'function') {
@@ -940,7 +936,7 @@ function alertAction(kind, id, mac) {
       if (ds && ds.pid == null) endDrDrag(undefined);
     });
     dr.addEventListener('touchcancel', function () {
-      if (ds && ds.pid == null) endDrDrag(undefined);
+      if (ds && ds.pid == null) endDrDrag(undefined, true);
     });
 
     // 桌面鼠标 / 触控笔拖拽
@@ -967,10 +963,10 @@ function alertAction(kind, id, mac) {
       if (ds && ds.pid != null && e.pointerId === ds.pid) endDrDrag(e.pointerId);
     });
     dr.addEventListener('pointercancel', function (e) {
-      if (ds && ds.pid != null && e.pointerId === ds.pid) endDrDrag(e.pointerId);
+      if (ds && ds.pid != null && e.pointerId === ds.pid) endDrDrag(e.pointerId, true);
     });
     dr.addEventListener('lostpointercapture', function (e) {
-      if (ds && ds.pid != null && e.pointerId === ds.pid) endDrDrag(e.pointerId);
+      if (ds && ds.pid != null && e.pointerId === ds.pid) endDrDrag(e.pointerId, true);
     });
   }
   window.addEventListener('popstate', function () {

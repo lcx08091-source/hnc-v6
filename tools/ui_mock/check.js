@@ -131,24 +131,26 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
       // 启动: 演示标记 + 设备列表画出来 + 速率已经有数
       await page.waitForFunction(() => {
         const p = document.getElementById('mode-pill');
-        return p && p.textContent === '演示数据' && document.querySelectorAll('#dev-list .dev').length >= 5 && parseFloat((document.getElementById('h-dn') || {}).textContent) > 0;
+        return p && p.getAttribute('aria-label') === '演示数据 · 打开视觉调试' && document.querySelectorAll('#dev-list .dev').length >= 5 && parseFloat((document.getElementById('h-dn') || {}).textContent) > 0;
       }, null, { timeout: 15000 });
       await settle(1800);
 
-      if (!await page.locator('#mode-pill').isVisible()) problems.push(tag('首屏演示数据标识不可见'));
+      if (!await page.locator('#mode-pill').isVisible()) problems.push(tag('首屏调试按钮不可见'));
 
       // ── 设备 ──
       await scrollShots('devices', 5);
       await page.evaluate(() => { const p = document.querySelector('.page.on'); if (p) p.scrollTop = 0; });
       await settle(300);
-      // 展开一台规则最多的在线设备(演示数据里的 iPad Air: 限速 + 应用限时 + 类别封锁 + 按应用限速); 找不到就展开第一台
+      // 展开一台规则最多的在线设备(演示数据里的 iPad Pro M4: 限速 + 应用限时 + 类别封锁 + 按应用限速); 找不到就展开第一台
       const card = (await page.locator('#dev-list .dev[data-dev="1e:52:a8:0c:77:3d"]').count()) ? '#dev-list .dev[data-dev="1e:52:a8:0c:77:3d"]' : '#dev-list .dev';
       await click(card + ' .dev-h', 1500);
-      await page.waitForFunction(() => { const d = document.querySelector('#dev-list .dev.open [data-conn-mini]'); return d && /条/.test(d.textContent); }, null, { timeout: 8000 });
+      await page.locator('#dev-list .dev.open [data-dev-pane="limit"]').waitFor({ state: 'visible', timeout: 8000 });
       // 切换设备卡片紧凑 3-Tab 抽屉 (限速分流 -> 应用配额 -> 连接画像 -> 限速分流)
       for (const dt of ['quota', 'conn', 'limit']) {
         const sel = '#dev-list .dev.open [data-seg="dev-tab"] button[data-v="' + dt + '"]';
-        if (await page.locator(sel).count()) { await click(sel, 500); await checkText('device-tab-' + dt); }
+        await click(sel, 500);
+        await page.locator('#dev-list .dev.open [data-dev-pane="' + dt + '"]').waitFor({ state: 'visible', timeout: 8000 });
+        await checkText('device-tab-' + dt);
       }
       await page.waitForFunction(() => { const a = document.querySelector('#dev-list .dev.open [data-at]'); return !a || !/加载中/.test(a.textContent); }, null, { timeout: 8000 }).catch(() => {});
       await page.evaluate(() => { const d = document.querySelector('#dev-list .dev.open'); const p = document.querySelector('.page.on'); if (d && p) p.scrollTop += d.getBoundingClientRect().top - 70; });
@@ -159,6 +161,9 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
         await settle(500); await shot('device-card-' + i);
       }
       await checkText('device-card');
+      // 连接按需加载，只有进入连接详情后才会请求。
+      await click('#dev-list .dev.open [data-seg="dev-tab"] button[data-v="conn"]', 500);
+      await page.waitForFunction(() => { const d = document.querySelector('#dev-list .dev.open [data-conn-mini]'); return d && /条/.test(d.textContent); }, null, { timeout: 8000 });
       await click('#dev-list .dev.open [data-act="conns"]', 1600);   // 实时连接弹层
       await page.waitForFunction(() => /条/.test((document.getElementById('cn-body') || {}).textContent || ''), null, { timeout: 8000 });
       await shot('device-conns'); await checkText('device-conns'); await closeSheet();
@@ -237,7 +242,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
       await settle(2500);
       await shot('devices-again'); await checkText('devices-again');
     } catch (e) {
-      problems.push(tag('流程中断: ' + (e && e.message || e)));
+      problems.push(tag('流程中断: ' + (e && e.stack || e)));
       try { await shot('failure'); } catch (_) {}
     }
     await ctx.close();

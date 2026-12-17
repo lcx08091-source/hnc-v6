@@ -12,15 +12,7 @@ if ! command -v test_start >/dev/null 2>&1; then
     . "$HNC_REPO_ROOT/test/lib.sh"
 fi
 
-# 当前 sanity gate 强制要求的全部文件 (跟 bin/artifact_sanity_check.sh 一致)
-# v5.11: 直接从 artifact_sanity_check.sh 的 "for req in ..." 读必需文件清单,
-# 不再手抄一份(此前手抄清单落后于 gate —— 缺 clsact 产物等, 测试恒 FAIL)。
-_REQ_FILES=$(sed -n 's/^for req in \(.*\); do$/\1/p' "$HNC_REPO_ROOT/bin/artifact_sanity_check.sh" | head -1)
-[ -n "$_REQ_FILES" ] || _REQ_FILES="webroot/index.html"
-case " $_REQ_FILES " in
-    *" LICENSE "*) ;;
-    *) _REQ_FILES="$_REQ_FILES LICENSE" ;;
-esac
+. "$HNC_REPO_ROOT/test/helpers/artifact_manifest.sh"
 
 make_repo_fixture() {
     root="$1"
@@ -29,8 +21,6 @@ make_repo_fixture() {
 version=v5.1.0-rc1-hotfix20.9
 versionCode=509209
 PROP
-    echo '<html></html>' > "$root/webroot/index.html"
-    echo '<html></html>' > "$root/webroot/json-health.html"
     : > "$root/daemon/hnc_httpd/hnc_httpd"
     chmod 755 "$root/daemon/hnc_httpd/hnc_httpd"
     for f in json_guard.sh json_set.sh json_doctor.sh json_diag_bundle.sh json_set_batch.sh tc_manager.sh watchdog.sh; do
@@ -43,12 +33,10 @@ PROP
     chmod 755 "$root/bin/json_regression_test.sh"
     cp "$HNC_REPO_ROOT/bin/ci_preflight.sh" "$root/bin/ci_preflight.sh"
     chmod 755 "$root/bin/ci_preflight.sh"
-    # v5.11: 其余 bin/*.sh 用仓库真文件(gate 还会检查 stats_health_summary 等脚本存在且可执行),
-    # json-health.html 也用真文件(gate 检查其中的统计诊断卡片)。
+    # 其余 bin/*.sh 用仓库真文件，WebUI 由下方清单完整复制。
     for f in "$HNC_REPO_ROOT"/bin/*.sh; do
         [ -f "$root/bin/$(basename "$f")" ] || { cp "$f" "$root/bin/"; chmod 755 "$root/bin/$(basename "$f")"; }
     done
-    cp "$HNC_REPO_ROOT/webroot/json-health.html" "$root/webroot/json-health.html"
     # 源码树里没有 CI 现编的 ARM 二进制: 写一个最小 AArch64 ELF 头(e_machine=0xB7)占位
     for elf in bin/hnc_dpid bin/hnc_watchdog bin/hnc_launcher bin/fork_probe \
                bin/hotspotd bin/hnc_ipc bin/mdns_resolve bin/hnc_clsact_ctl \
@@ -86,6 +74,11 @@ _zip_ok_artifact() {
 }
 
 _run_cpag_tests() {
+    if ! _REQ_FILES=$(artifact_fixture_manifest "$HNC_REPO_ROOT"); then
+        test_start "preflight and artifact manifests match WebUI source files"
+        test_fail "unreadable or outdated WebUI asset manifest"
+        return 0
+    fi
     if ! command -v zip >/dev/null 2>&1 || ! command -v unzip >/dev/null 2>&1; then
         test_start "ci_preflight artifact gate requires zip/unzip"
         test_skip "zip/unzip unavailable"
@@ -101,6 +94,23 @@ _run_cpag_tests() {
     assert_eq "0" "$rc" "preflight should pass matching artifact" \
         && assert_contains "$out" "artifact version matches source" \
         && test_pass
+
+    test_start "artifact_sanity_check rejects missing WebUI styles, scripts and optical library license"
+    repo="$HNC_TEST_DIR/repo_web"
+    make_repo_fixture "$repo"
+    _zip_ok_artifact "$repo" "$HNC_TEST_DIR/web.zip"
+    zip -qd "$HNC_TEST_DIR/web.zip" 'webroot/css/*' 'webroot/js/*' webroot/hyalite.js webroot/LICENSE-hyalite \
+        || { test_fail "unable to remove WebUI resources from fixture"; return 0; }
+    out_web="$(sh "$HNC_REPO_ROOT/bin/artifact_sanity_check.sh" "$HNC_TEST_DIR/web.zip" 2>&1)"
+    rc_web=$?
+    assert_ne "0" "$rc_web" "sanity gate must reject missing WebUI resources" || return 0
+    for asset in $_REQ_FILES; do
+        case "$asset" in
+            webroot/css/*|webroot/js/*|webroot/hyalite.js|webroot/LICENSE-hyalite)
+                assert_contains "$out_web" "required file missing at ZIP root path: $asset" || return 0 ;;
+        esac
+    done
+    test_pass
 
     test_start "artifact_sanity_check rejects legacy DEX without the USB helper"
     repo="$HNC_TEST_DIR/repo_legacy"

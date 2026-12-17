@@ -44,22 +44,23 @@ _v530_case glass_tint_apply "玻璃浓度写 / 删 <html> 上的变量, 标准�
 _v530_case glass_tint_label "玻璃浓度档位名"
 _v530_case glass_tint_pick "玻璃浓度档位点选: setGlassTint 立即生效、持久化与边界钳制"
 _v530_case wp_blur_dim_step "壁纸景深与遮罩步进: syncWpNumericVars / setWpBlur / setWpDim"
-_v530_case webroot_zero_range "前端零拖动滑条: webroot 零 <input type=range> 与零旧滑条类名"
-_v530_case liquid_tint_css "液态玻璃填充按浓度插值, 标准档 = 旧版数值"
+_v530_case appearance_ranges "仅玻璃浓度和壁纸景深、遮罩可以连续调节，网络规则保留原有输入"
+_v530_case liquid_tint_css "液态玻璃三配方、明暗主题和壁纸浓度响应"
 _v530_case nav_solid "液态玻璃顶栏: 内容滚到下面时变统一实底"
 _v530_case lg_variants "液态玻璃三版本辅助函数: normLgVariant / lgVariantLabel 归一化与文案"
 
-test_start "v5.30 前端: webroot 包含 pure / prism / dew 三版本样式选择器"
+test_start "v5.30 前端: 光学引擎注册 pure / prism / dew，页面三种配方均可选取"
 _lg_miss=""
 for _lg_v in pure prism dew; do
-    if ! grep -q "data-lg-variant=\"$_lg_v\"" "$HNC_REPO_ROOT/webroot/index.html" "$HNC_REPO_ROOT/webroot/css/liquid.css" 2>/dev/null; then
-        _lg_miss="${_lg_miss:+$_lg_miss, }data-lg-variant=\"$_lg_v\""
+    if ! grep -q "data-lg-variant-pick=\"$_lg_v\"" "$HNC_REPO_ROOT/webroot/index.html" ||
+       ! grep -Eq "^[[:space:]]*$_lg_v:[[:space:]]*\\{" "$HNC_REPO_ROOT/webroot/js/optics.js"; then
+        _lg_miss="${_lg_miss:+$_lg_miss, }$_lg_v"
     fi
 done
 if [ -z "$_lg_miss" ]; then
     test_pass
 else
-    test_fail "webroot/index.html 与 webroot/css/liquid.css 均缺少: $_lg_miss"
+    test_fail "配方未注册或缺少切换入口: $_lg_miss"
 fi
 
 test_start "v5.30 前端: webroot/js/settings_panel.js 包含 data-lg-variant-pick 版本切换控件"

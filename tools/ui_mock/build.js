@@ -4,8 +4,8 @@
  * 用法: node tools/ui_mock/build.js [--variant=pure|prism|dew] [out.html]
  *
  * 按 webroot/index.html 里的顺序内联:
- *   css/base.css -> css/apple.css -> css/liquid.css(<style>)
- *   hyalite.js -> js/core.js -> [fake_api.js] -> js/fx.js -> ... -> js/main.js(内联 <script>)
+ *   生产样式表按 index.html 声明顺序内联 → 预览调参面板
+ *   hyalite.js → js/core.js (移除 Root 与默认传输) → traffic.js + fake_api.js → 其余生产脚本 → lab.js
  * 另外:
  *   - <html> 静态预置 data-style="apple" data-glass="liquid" data-lg-variant="<variant>"
  *   - 首帧主题脚本之前注入兼容 content:// 沙箱 WebView 的无异常预设脚本
@@ -30,7 +30,7 @@ const VARIANT_TITLES = {
 
 function normVariant(v) {
   const s = String(v || '').trim().toLowerCase();
-  return VALID_VARIANTS[s] ? s : 'pure';
+  return Object.prototype.hasOwnProperty.call(VALID_VARIANTS, s) ? s : 'prism';
 }
 
 let rawVariant = '';
@@ -105,17 +105,47 @@ if (firstInline < 0) {
 if (firstInline < 0) throw new Error('index.html 里没找到首帧主题脚本(<script>(function () { try { var r = document.documentElement ...))');
 const vJson = JSON.stringify(variant);
 const styleDefault = '<!-- 界面预览: 首帧预设液态玻璃与版本(' + variant + '), 兼容 content:// 沙箱 WebView -->\n' +
-  '<script>(function(){var p={"hnc6.style":"liquid","hnc6.glass_mode":"liquid","hnc6.lg_variant":' + vJson + '};' +
+  '<script>window.__HNC_MOCK_PREVIEW__=true;(function(){var p={"hnc6.style":"liquid","hnc6.glass_mode":"liquid","hnc6.lg_variant":' + vJson + '};' +
   'window.__HNC_PREVIEW_VARIANT__=' + vJson + ';window.__HNC_BOOT_PREFS__=p;' +
   'try{if(!localStorage.getItem("hnc6.style"))localStorage.setItem("hnc6.style","liquid");' +
   'if(!localStorage.getItem("hnc6.glass_mode"))localStorage.setItem("hnc6.glass_mode","liquid");' +
+  (rawVariant ? '' : 'if(/^(pure|prism|dew)$/.test(localStorage.getItem("hnc6.lg_variant")))window.__HNC_PREVIEW_VARIANT__=null;else ') +
   'localStorage.setItem("hnc6.lg_variant",' + vJson + ');}catch(e){}})();</script>\n';
 html = html.slice(0, firstInline) + styleDefault + html.slice(firstInline);
 
 // 4) 外链脚本 -> 内联; js/core.js 之后插入内嵌数据 + fake_api.js
-let sawCore = false;
+// 保留生产 API 契约、错误处理和 UI。仅替换传输实现，生成文件不包含任何 Root 入口。
+// HTTP 回执测试会在 Playwright 隔离上下文里替换 fetch，复用 fetchReq 的响应解析逻辑。
+// 正常预览的 req、fetch、XHR 和 SSE 均只在内存里处理。模拟层加载失败时也不回退到网络。
+function previewCore(source) {
+  const a = source.indexOf('var API_BASE = ');
+  const b = source.indexOf('function HttpError(');
+  const c = source.indexOf('function splitShellBody(');
+  const d = source.indexOf('function fetchReq(');
+  const e = source.indexOf('function req(');
+  const f = source.indexOf('function qs(');
+  if (!(a > 0 && a < b && b < c && c < d && d < e && e < f)) {
+    throw new Error('生产传输层结构已变化，请核对预览隔离边界');
+  }
+  const stub = `
+var KSU = false, IS_LOCAL = true;
+function execRaw() { return Promise.resolve({ code: -1, out: '', err: '离线预览没有 Root 桥接' }); }
+function req() { return Promise.reject(HttpError('演示数据未就绪', 503)); }
+`;
+  return source.slice(0, a) + stub + source.slice(b, source.lastIndexOf('}', c) + 1) + '\n' +
+    source.slice(d, e) + source.slice(f);
+}
+// Only the stateless renderer is shared. Never bundle the standalone page's
+// control script, transport, export path or any of its initialisation.
+const report = read(path.join(WEB, 'json-health.html')).match(/<script data-health-view>([\s\S]*?)<\/script>/);
+if (!report || /\b(?:window|document|fetch|ksu|XMLHttpRequest|location|localStorage)\b/.test(report[1])) {
+  throw new Error('JSON 健康报告缺少独立的展示脚本');
+}
+let sawCore = false, sawMain = false;
 const meta = (() => {
-  const o = { builtAt: new Date().toISOString(), variant };
+  const epoch = process.env.SOURCE_DATE_EPOCH;
+  const builtAt = (epoch ? new Date(Number(epoch) * 1000) : new Date()).toISOString();
+  const o = { builtAt, variant };
   try {
     const mp = read(path.join(ROOT, 'module.prop'));
     const v = /^version=(.*)$/m.exec(mp), c = /^versionCode=(.*)$/m.exec(mp);
@@ -128,7 +158,10 @@ html = html.replace(/<script\s+src="([^"]+)"\s*><\/script>/g, (m, src) => {
   const f = path.join(WEB, src);
   if (!fs.existsSync(f)) throw new Error('找不到脚本: ' + src);
   used.push(src);
-  let s = '<script>/* ' + src + ' */\n' + safeJs(read(f)) + '\n</script>';
+  let code = src === 'js/core.js' ? previewCore(read(f)) : read(f);
+  code = code.replace(/location\.href\s*=\s*['"]json-health\.html['"]/g, 'HNCMock.jsonHealth()');
+  if (/window\s*\.\s*ksu\b/i.test(code)) throw new Error('离线预览不允许 Root 桥接 ' + src);
+  let s = '<script>/* ' + src + ' */\n' + safeJs(code) + '\n</script>';
   if (src === 'js/core.js') {
     sawCore = true;
     let cl = '';
@@ -141,14 +174,24 @@ html = html.replace(/<script\s+src="([^"]+)"\s*><\/script>/g, (m, src) => {
       }
     } catch (_) {}
     s += '\n<script>/* 界面预览: 内嵌数据(版本号 + changelog.html 副本) */\nwindow.__HNC_MOCK_PREVIEW__ = true;\nwindow.__HNC_MOCK_META = ' + jsStr(meta) + ';\nwindow.__HNC_MOCK_CHANGELOG = ' + jsStr(cl) + ';\n</script>';
+    s += '\n<script>/* JSON health summary */\n' + safeJs(report[1]) + '\n</script>';
+    s += '\n<script>/* tools/ui_mock/traffic.js */\n' + safeJs(read(path.join(__dirname, 'traffic.js'))) + '\n</script>';
     s += '\n<script>/* tools/ui_mock/fake_api.js */\n' + safeJs(read(path.join(__dirname, 'fake_api.js'))) + '\n</script>';
+  }
+  if (src === 'js/main.js') {
+    sawMain = true;
+    const css = path.join(__dirname, 'lab.css'), js = path.join(__dirname, 'lab.js');
+    s += '\n<style>/* tools/ui_mock/lab.css */\n' + safeCss(read(css)) + '\n</style>';
+    s += '\n<script>/* tools/ui_mock/lab.js */\n' + safeJs(read(js)) + '\n</script>';
   }
   return s;
 });
+if (!sawMain) throw new Error('index.html 缺少 main.js');
 if (!sawCore) throw new Error('index.html 里没找到 <script src="js/core.js">, fake_api.js 无处插入');
 
 // 5) 头部加一行说明
-html = html.replace(/<head>/, '<head>\n<!-- HNC 界面预览(' + variant + '): 由 tools/ui_mock/build.js 生成于 ' + meta.builtAt + ' · 所有数据都是虚构的演示数据, 不连接任何后端 -->');
+const policy = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; worker-src blob:; connect-src 'self'; object-src 'none'; form-action 'none'; base-uri 'none'";
+html = html.replace(/<head>/, '<head>\n<meta http-equiv="Content-Security-Policy" content="' + policy + '">\n<!-- HNC 界面预览(' + variant + '): 由 tools/ui_mock/build.js 生成于 ' + meta.builtAt + ' · 所有数据都是虚构的演示数据, 不连接任何后端 -->');
 
 // 6) 自检: 强制校验 hyalite.js 已内联, 且不能再有引用文件的 <script src> / <link href> / <img src>
 const skeleton = html.replace(/<script>[\s\S]*?<\/script>/g, '<script></script>').replace(/<style>[\s\S]*?<\/style>/g, '<style></style>');
@@ -166,4 +209,4 @@ if (leftover.length) throw new Error('产物里还有外部引用: ' + leftover.
 
 fs.mkdirSync(path.dirname(path.resolve(out)), { recursive: true });
 fs.writeFileSync(out, html);
-console.log('已生成 ' + path.resolve(out) + ' · variant=' + variant + ' · ' + (Buffer.byteLength(html) / 1024).toFixed(0) + ' KB · 内联 ' + used.length + ' 个文件 + fake_api.js' + (meta.version ? ' · ' + meta.version : ''));
+console.log('已生成 ' + path.resolve(out) + ' · variant=' + variant + ' · ' + (Buffer.byteLength(html) / 1024).toFixed(0) + ' KB · 内联 ' + used.length + ' 个文件 + 演示数据与调试面板' + (meta.version ? ' · ' + meta.version : ''));

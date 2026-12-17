@@ -4,7 +4,7 @@
 const fs = require('fs');
 const vm = require('vm');
 const path = require('path');
-const { load } = require('./extract_fns.js');
+const { extract, load } = require('./extract_fns.js');
 
 const root = process.argv[2] || path.resolve(__dirname, '../..');
 const which = process.argv[3] || '__all__';
@@ -103,7 +103,7 @@ const cases = {
     eq(c.glassTintVars(300), { up: 1, dn: 0 }, '上限');
     eq(c.glassTintVars('x'), { up: 0, dn: 0 }, '坏值 → 标准');
   },
-  // UI: applyGlassTint 写 / 删 <html> 上的两个变量(标准档全删 = 旧版数值)
+  // UI: applyGlassTint 写 / 删 <html> 上的两个变量，标准档恢复各配方默认值。
   glass_tint_apply() {
     const k = load(core, ['num', 'clamp']);
     const props = {};
@@ -125,11 +125,11 @@ const cases = {
   glass_tint_pick() {
     const k = load(core, ['num', 'clamp']);
     const props = {}, attrs = {}, ls = {}, lb = { textContent: '' }, S = { glassTint: 50 };
+    const slider = {value: '50'};
     let buzz = 0;
     const mkBtn = (v) => ({
-      dataset: { gxPick: String(v), glassTint: String(v), val: String(v) },
-      getAttribute: (n) => (n === 'data-gx-pick' || n === 'data-glass-tint' || n === 'data-val' ? String(v) : null),
-      setAttribute() {},
+      getAttribute: (n) => n === 'data-gx-tint' ? String(v) : null,
+      setAttribute(n, val) { this[n] = val; },
       removeAttribute() {},
       classList: { toggle() {}, add() {}, remove() {} },
     });
@@ -142,13 +142,12 @@ const cases = {
     };
     const doc = {
       documentElement: rootEl,
-      getElementById: (id) => (id === 'glass-tint-v' ? lb : null),
+      getElementById: (id) => (id === 'appearance-tint' ? slider : id === 'glass-tint-v' ? lb : null),
       querySelector: (q) => (q === '#glass-tint-v' ? lb : null),
       querySelectorAll: () => btns,
     };
     const f = load(fxjs, ['glassTintVars', 'applyGlassTint', 'glassTintLabel'], { num: k.num, clamp: k.clamp, document: doc, S, GX_T: gxTable() });
-    const srcFile = [mainjs, fxjs, path.join(root, 'webroot/js/settings.js')].find((p) => /(^|\n)function setGlassTint\s*\(/.test(fs.readFileSync(p, 'utf8'))) || mainjs;
-    const m = load(srcFile, ['setGlassTint'], {
+    const m = load(mainjs, ['syncAppearanceRange', 'setGlassTint'], {
       num: k.num, clamp: k.clamp, S, document: doc,
       LS: { set: (a, b) => { ls[a] = String(b); }, get: (a, d) => (a in ls ? ls[a] : d) },
       $: (q) => (q === '#glass-tint-v' ? lb : null),
@@ -167,6 +166,14 @@ const cases = {
     eq([S.glassTint, ls['hnc6.glass_tint']], [100, '100'], '上限钳制 100');
     m.setGlassTint(-20);
     eq([S.glassTint, ls['hnc6.glass_tint']], [0, '0'], '下限钳制 0');
+    eq([+slider.value, buzz], [0, 5], '点选同步滑杆并按次提供触觉反馈');
+    for (const value of ['13', '51', '76']) {
+      slider.value = value;
+      m.setGlassTint(value, true);
+      eq([S.glassTint, ls['hnc6.glass_tint'], buzz], [+value, value, 5], '连续调节不触发逐帧振动');
+    }
+    eq([props, lb.textContent], [{'--gx-up':'0.520'}, '偏着色'], '拖动联动浓度变量与标签');
+    eq(btns.map(b => b['aria-pressed']), ['false','false','false','true','false'], '联动档位选中态');
   },
   // UI: 壁纸模糊与遮罩步进/档位 —— syncWpNumericVars / setWpBlur / setWpDim
   wp_blur_dim_step() {
@@ -180,23 +187,24 @@ const cases = {
       removeAttribute: (a) => { delete attrs[a]; },
       classList: { toggle() {}, add() {}, remove() {} },
     };
-    const qEl = (q) => (q === '#wp-blur-v' || q === 'wp-blur-v' ? blurLb : q === '#wp-dim-v' || q === 'wp-dim-v' ? dimLb : null);
+    const sliders = {'appearance-blur': {value: '0'}, 'appearance-dim': {value: '12'}};
+    const qEl = (q) => sliders[q] || (q === '#wp-blur-v' || q === 'wp-blur-v' ? blurLb : q === '#wp-dim-v' || q === 'wp-dim-v' ? dimLb : null);
     const doc = {
       documentElement: rootEl,
       getElementById: qEl,
       querySelector: qEl,
       querySelectorAll: () => [],
     };
-    let sceneRebuilt = 0, sceneSynced = 0;
+    let sceneRebuilt = 0, sceneSynced = 0, buzz = 0;
     const globals = {
       num: k.num, clamp: k.clamp, S, document: doc,
       LS: { set: (a, b) => { ls[a] = String(b); }, get: (a, d) => (a in ls ? ls[a] : d) },
-      $: qEl, $$: () => [], haptic: () => {},
+      $: qEl, $$: () => [], haptic: () => { buzz++; },
       rebuildEffectiveWpScene: () => { sceneRebuilt++; },
       scheduleWpSceneSync: () => { sceneSynced++; },
       setTimeout: (fn) => { fn(); return 1; }, clearTimeout: () => {},
     };
-    const m = load(mainjs, ['syncWpNumericVars', 'setWpBlur', 'setWpDim'], globals);
+    const m = load(mainjs, ['syncAppearanceRange', 'syncWpNumericVars', 'setWpBlur', 'setWpDim'], globals);
     m.syncWpNumericVars();
     eq([props['--wp-blur'], props['--wp-dim'], 'data-wp-blurred' in attrs], ['0px', '0.12', false], '初始 0px 不标 data-wp-blurred');
     m.setWpBlur(12);
@@ -211,9 +219,15 @@ const cases = {
     eq([S.wpDim, props['--wp-dim'], ls['hnc6.wp_dim']], [75, '0.75', '75'], '遮罩上限钳制 75%');
     m.setWpDim(-8);
     eq([S.wpDim, props['--wp-dim'], ls['hnc6.wp_dim']], [0, '0.00', '0'], '遮罩下限钳制 0%');
+    eq([+sliders['appearance-blur'].value, +sliders['appearance-dim'].value, buzz], [0, 0, 6], '壁纸步进同步滑杆和反馈');
+    m.setWpBlur('7', true);
+    m.setWpDim('21', true);
+    eq([props['--wp-blur'], props['--wp-dim'], blurLb.textContent, dimLb.textContent, buzz],
+      ['7px', '0.21', '7 px', '21%', 6], '连续调节立即更新壁纸与读数，避免重复振动');
+    eq([ls['hnc6.wp_blur'], ls['hnc6.wp_dim']], ['7','21'], '拖动落盘');
   },
-  // UI: 前端零拖动滑条 —— webroot 运行时代码零 <input type=range>、零旧滑条类名、零 glassTintInput
-  webroot_zero_range() {
+  // 只有外观参数可以通过滑杆连续写入，网络规则仍须独立输入、验证和确认。
+  appearance_ranges() {
     const webDir = path.join(root, 'webroot');
     const walk = (dir) => {
       const out = [];
@@ -225,30 +239,78 @@ const cases = {
       return out;
     };
     const legacyRangeCls = 'gx-' + 'range';
-    const hits = [];
+    const calls = [], hits = [];
+    const main = fs.readFileSync(mainjs, 'utf8');
+    const factory = extract(main, 'appearanceRange');
     for (const fp of walk(webDir)) {
       const rel = path.relative(root, fp);
-      const txt = fs.readFileSync(fp, 'utf8');
-      if (/<input[^>]*\btype\s*=\s*["']?range\b/i.test(txt)) hits.push(rel + ':<input type=range>');
+      const src = fs.readFileSync(fp, 'utf8');
+      const txt = fp === mainjs ? src.replace(factory, '') : src;
+      if (/<input[^>]*\btype\s*=\s*["']?range\b|\.type\s*=\s*["']range["']|\.setAttribute\(\s*['"]type['"]\s*,\s*['"]range['"]/i.test(txt)) hits.push(rel + ':range');
+      for (const match of txt.matchAll(/\bappearanceRange\s*\(([^)]*)\)/g)) {
+        const [key, , , limit] = match[1].split(',').map(s => s.trim());
+        calls.push([path.basename(fp), key.replace(/["']/g, ''), Number(limit)]);
+      }
       if (txt.indexOf(legacyRangeCls) >= 0) hits.push(rel + ':' + legacyRangeCls);
       if (/\bfunction\s+glassTintInput\b/.test(txt)) hits.push(rel + ':glassTintInput');
     }
-    eq(hits, [], 'webroot 应零拖动滑条残留');
-  },
-  // UI: liquid.css 的填充按 --gx-up / --gx-dn 插值; 两个都 0 时等于旧版数值; 两端不越界; 降低透明度 → 着色
-  liquid_tint_css() {
-    const css = fs.readFileSync(liquidcss, 'utf8');
-    const re = /--(card|card-2|lg-fill|lg-fill-2|lg-tint):rgba\((\d+,\d+,\d+),calc\(([.\d]+) \+ var\(--gx-up,0\)\*([.\d]+) - var\(--gx-dn,0\)\*([.\d]+)\)\)/g;
-    const got = [];
-    let m;
-    while ((m = re.exec(css))) got.push([m[1], m[2], +m[3], +m[4], +m[5]]);
-    const old = [['card', '255,255,255', 0.62], ['card-2', '255,255,255', 0.74], ['lg-fill', '255,255,255', 0.26], ['lg-fill-2', '255,255,255', 0.5], ['lg-tint', '255,255,255', 0.34]];
-    const oldDark = [['card', '44,44,52', 0.5], ['card-2', '56,56,64', 0.56], ['lg-fill', '40,40,48', 0.3], ['lg-fill-2', '60,60,70', 0.46], ['lg-tint', '255,255,255', 0.12]];
-    eq(got.map((g) => [g[0], g[1], g[2]]), old.concat(oldDark, oldDark), '标准档 = 旧版数值(浅色 + 两处深色)');
-    for (const g of got) {
-      if (!(g[2] + g[3] <= 0.95 && g[3] > 0 && g[2] - g[4] >= 0.05 && g[4] > 0)) { console.log('越界: ' + JSON.stringify(g)); process.exit(1); }
+    eq(hits, [], '外观工厂之外不得引入滑杆或旧事件');
+    eq(calls.sort(), [['main.js','blur',24], ['main.js','dim',75], ['settings_panel.js','tint',100]], '外观滑杆来源、类型和上限');
+    const {appearanceRange} = load(mainjs, ['appearanceRange']);
+    for (const [,key,max] of calls) {
+      const html = appearanceRange(key, '外观', 8, max);
+      eq((html.match(/<input\b/g) || []).length, 1, '单个控件');
+      for (const [attr, value] of Object.entries({type:'range', id:'appearance-' + key, 'aria-label':'外观', min:0, max, step:1, value:8})) {
+        eq(html.includes(' ' + attr + '="' + value + '"'), true, key + ' ' + attr);
+      }
     }
-    if (!/@media \(prefers-reduced-transparency: reduce\)\{ :root\[data-glass="liquid"\]\{--gx-up:1!important;--gx-dn:0!important\} \}/.test(css)) { console.log('缺少降低透明度规则'); process.exit(1); }
+    // 在真实委托监听器中派发 input，防止退回仅松手生效的 change 事件。
+    const listeners = main.match(/document\.addEventListener\(['"]input['"],[\s\S]*?\n\}\);/g) || [];
+    const events = [], seen = [];
+    const record = key => (value, continuous) => seen.push([key, value, continuous]);
+    const context = vm.createContext({
+      document: {addEventListener: (_, fn) => events.push(fn)},
+      setGlassTint: record('tint'), setWpBlur: record('blur'), setWpDim: record('dim')
+    });
+    for (const listener of listeners) if (listener.includes('appearance-')) vm.runInContext(listener, context);
+    for (const id of ['appearance-blur', 'appearance-dim', 'appearance-tint', 'down']) {
+      for (const fn of events) fn({target: {id, value: '8'}});
+    }
+    eq(seen, calls.map(([,key]) => [key, '8', true]), 'input 只分发外观变更并传递连续调节标记');
+  },
+  // 读取配方基值与亮暗修正系数，验证 0–100 每个档位的实际梯度及覆盖顺序。
+  liquid_tint_css() {
+    const css = fs.readFileSync(liquidcss, 'utf8').replace(/\/\*[\s\S]*?\*\/|[\s"']/g, '');
+    const rule = suffix => {
+      const selector = ':root[data-glass=liquid]' + suffix;
+      const block = css.split(selector + '{')[1];
+      if (!block) throw Error('缺少规则 ' + selector);
+      return block.split('}')[0];
+    };
+    const volume = suffix => Number(/--volume:([\d.]+)/.exec(rule(suffix))[1]);
+    const volumes = [volume('[data-lg-variant=pure]'), volume(''), volume('[data-lg-variant=dew]')];
+    eq(volumes[0] < volumes[1] && volumes[1] < volumes[2], true, '清透、棱镜、凝脂基础浓度依次增加');
+    const k = load(core, ['num', 'clamp']);
+    const {glassTintVars} = load(fxjs, ['glassTintVars'], {num:k.num, clamp:k.clamp});
+    for (const suffix of ['', '[data-theme=dark]']) {
+      const tone = /--tone-delta:calc\((?:([\d.]+)\+)?([\d.]+)\*var\(--gx-up,0\)-([\d.]+)\*var\(--gx-dn,0\)\)/.exec(rule(suffix));
+      if (!tone) throw Error('缺少亮暗浓度双向插值 ' + suffix);
+      for (const base of volumes) {
+        const standard = base + Number(tone[1] || 0);
+        let previous = 0;
+        for (let v = 0; v <= 100; v++) {
+          const {up, dn} = glassTintVars(v);
+          const density = standard + up * tone[2] - dn * tone[3];
+          eq(density > previous && density < 1, true, '默认场景浓度单调且保留透射 ' + [suffix, base, v]);
+          if (v === 50) eq(density, standard, '标准档不偏移配方基值');
+          previous = density;
+        }
+      }
+    }
+    eq(rule('').includes('--density:calc((var(--volume)+var(--tone-delta))*var(--glass-opacity,1))'), true, '调试透明度与配方组合');
+    eq(rule('[data-has-wp=1]').includes('--density:calc((var(--volume)+var(--tone-delta)+var(--adapt,'), true, '壁纸自适应保留浓度响应');
+    eq(rule('').includes('--card:rgb(var(--glass-rgb)/var(--density))'), true, '浓度驱动玻璃填充');
+    eq(/@media\(prefers-reduced-transparency:reduce\)\{[^}]*background-color:var\(--card-solid\)[^}]*backdrop-filter:none/.test(css), true, '减少透明度时采用实底');
   },
   // UI: 顶栏实底 —— 大标题收起(56px)后 20px 内渐变到实底; 关了大标题动效则滚 8px 起
   nav_solid() {

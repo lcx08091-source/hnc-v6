@@ -14,25 +14,7 @@ if ! command -v test_start >/dev/null 2>&1; then
     . "$HNC_REPO_ROOT/test/lib.sh"
 fi
 
-# 当前 artifact_sanity_check.sh 强制要求的所有文件
-# v5.22: 直接从 artifact_sanity_check.sh 的 "for req in ..." 读(与
-# test_ci_preflight_artifact_gate.sh 同法) —— 手抄清单曾落后于 gate(缺 clsact 产物、
-# WebUI 的 css/js), 一有 hnc_httpd 二进制本用例就恒 FAIL。
-_REQUIRED_FILES_v5_3_rc5=$(sed -n 's/^for req in \(.*\); do$/\1/p' "$HNC_REPO_ROOT/bin/artifact_sanity_check.sh" | head -1)
-[ -n "$_REQUIRED_FILES_v5_3_rc5" ] || _REQUIRED_FILES_v5_3_rc5="
-LICENSE
-webroot/index.html
-webroot/json-health.html
-bin/capability_probe.sh
-daemon/hnc_httpd/hnc_httpd
-bin/hnc_dpid
-bin/dpi_rules_import.sh
-data/dpi_rules.d/00-core-meta.json
-"
-case " $_REQUIRED_FILES_v5_3_rc5 " in
-    *" LICENSE "*) ;;
-    *) _REQUIRED_FILES_v5_3_rc5="$_REQUIRED_FILES_v5_3_rc5 LICENSE" ;;
-esac
+. "$HNC_REPO_ROOT/test/helpers/artifact_manifest.sh"
 
 _rc5_detect_httpd_ver() {
     local bin="$1" cur_ver="$2" v=""
@@ -93,7 +75,7 @@ make_minimal_module_zip_rc5() {
                     chmod 755 "$dst"
                     ;;
                 bin/hnc_applabel.dex)
-                    printf 'dex\n035\0io/hnc/applabel/AppLabel\n' > "$dst"
+                    printf 'dex\n035\0Lio/hnc/applabel/AppLabel;\0Lio/hnc/applabel/UsbTether;\0' > "$dst"
                     chmod 644 "$dst"
                     ;;
                 *)
@@ -106,6 +88,10 @@ make_minimal_module_zip_rc5() {
 }
 
 _rc5_check_prereq() {
+    if ! _REQUIRED_FILES_v5_3_rc5=$(artifact_fixture_manifest "$HNC_REPO_ROOT"); then
+        test_fail "unreadable or outdated WebUI asset manifest"
+        return 1
+    fi
     if ! command -v zip >/dev/null 2>&1 || ! command -v unzip >/dev/null 2>&1; then
         test_skip "zip/unzip unavailable"
         return 1

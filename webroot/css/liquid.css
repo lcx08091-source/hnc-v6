@@ -1,300 +1,260 @@
-/* HNC WebUI · liquid.css —— 液态玻璃(html[data-glass="liquid"], 叠在苹果风之上) */
-/* ═══ 液态玻璃(data-glass="liquid", 叠在苹果风之上) ═══
-   材质: 白色底 + 极淡的彩色环境光(玻璃要有东西可折射); 功能层(底栏 / 顶栏按钮 / 弹层 / 提示)用 Hyalite 真折射
-   (边缘把背景往里弯、色散、菲涅尔暗边 + 高光); 内容层(卡片)用磨砂玻璃 + 边缘高光, 滚动不卡。低端机全部退回实色。
-   v5.30 玻璃浓度(iOS 27 的「清透 ↔ 着色」): 各层填充的不透明度 = 标准值 + --gx-up × (到着色的差) − --gx-dn × (到清透的差);
-   两个量由 fx.js applyGlassTint 按设置里的滑块写在 <html> 上(0–1, 一个为 0), 都为 0 = 标准(即旧版数值)。 */
-:root[data-glass="liquid"]{
-  --bg:#F8F9FC; --ap-grouped:#F8F9FC; --card:rgba(255,255,255,calc(.62 + var(--gx-up,0)*.30 - var(--gx-dn,0)*.24)); --card-bg:var(--card); --card-2:rgba(255,255,255,calc(.74 + var(--gx-up,0)*.20 - var(--gx-dn,0)*.24)); --card-solid:#fff;
-  --input:rgba(118,118,128,.10); --ap-inset:rgba(118,118,128,.08); --ap-fill-2:rgba(120,120,128,.18);
-  --lg-fill:rgba(255,255,255,calc(.26 + var(--gx-up,0)*.56 - var(--gx-dn,0)*.16)); --lg-fill-2:rgba(255,255,255,calc(.5 + var(--gx-up,0)*.40 - var(--gx-dn,0)*.22)); --lg-tint:rgba(255,255,255,calc(.34 + var(--gx-up,0)*.30 - var(--gx-dn,0)*.16));
-  --lg-sub:rgba(255,255,255,calc(.44 + var(--gx-up,0)*.24 - var(--gx-dn,0)*.14)); --lg-sub-2:rgba(255,255,255,calc(.52 + var(--gx-up,0)*.22 - var(--gx-dn,0)*.14));
-  --lg-rim:inset 0 1px 0 #fff,inset 0 2px 3px -2px rgba(255,255,255,.9),inset 0 -1px 0 rgba(255,255,255,.45),inset 1px 0 0 rgba(255,255,255,.7),inset -1px 0 0 rgba(255,255,255,.7),0 0 0 .5px rgba(20,30,60,.16),0 0 0 1.5px rgba(20,30,60,.04);
-  --lg-drop:0 12px 32px -10px rgba(30,45,90,.20),0 2px 6px rgba(30,45,90,.06);
-  --lg-sheen:linear-gradient(165deg,rgba(255,255,255,.84) 0%,rgba(255,255,255,.16) 32%,rgba(255,255,255,0) 55%);
-  --amb-1:rgba(70,145,255,.42); --amb-2:rgba(255,110,185,.34); --amb-3:rgba(70,215,185,.32); --amb-4:rgba(255,180,70,.32);
+/* Liquid Glass · tint and transmitted light are independent. A surface never
+   copies the wallpaper. Hyalite only modifies the composited backdrop. */
+:root[data-glass=liquid] {
+  --chart-0:#1270e4;--chart-1:#039b90;--chart-2:#ff9148;--chart-3:#885de7;
+  --chart-4:#db5074;--chart-5:#268db4;--chart-6:#626fc8;--chart-7:#719395;
+  --theme-accent:#075fcb;--blue:var(--theme-accent);--rx:#065dc9;--tx:#006e69;
+  --green:#19b67d;--orange:#b95415;--red:#c32d40;
+  --text-1:#10203a;--text-2:#31435f;--text-3:#475875;--text-4:#50607d80;
+  --bg:#d5eaff;--glass-rgb:251 254 255;--volume:.445;
+  --sub-rgb:12 41 80;--depth:33 52 92;--sheet-on:white;--glass-ink:#0d213f;
+  --input:rgb(var(--sub-rgb)/.066);--stroke:rgb(var(--sub-rgb)/.095);
+  --divider:rgb(var(--sub-rgb)/.125);--lg-sub:var(--input);
+  --card-solid:#f7fbff;--tone-delta:calc(.34 * var(--gx-up,0) - .235 * var(--gx-dn,0));
+  --density:calc((var(--volume) + var(--tone-delta)) * var(--glass-opacity,1));
+  --card:rgb(var(--glass-rgb)/var(--density));--card-bg:var(--card);
+  --card-2:rgb(var(--glass-rgb)/calc(var(--density) + .17));
+  --elevation:calc(.13 * var(--shade-factor,1));
+  --shadow:0 2px 5px -2px rgb(var(--depth)/var(--elevation)),0 8px 26px -9px rgb(var(--depth)/var(--elevation));
+  --shadow-2:0 3px 5px -2px rgb(var(--depth)/var(--elevation)),0 14px 38px -10px rgb(var(--depth)/calc(var(--elevation) * 1.36));
+  --shadow-3:0 16px 52px -8px rgb(var(--depth)/calc(var(--elevation) * 2.15));
+  --page-pad:clamp(12px,3.6vw,20px);--space:13px;--roundness:28px;
+  --r-lg:calc(var(--roundness)*var(--radius-factor,1));--r-md:calc(var(--r-lg)*.56);
+  --scrim:rgba(8,17,34,.22)
 }
-@media (prefers-color-scheme: dark){
-  :root[data-glass="liquid"]:not([data-theme="light"]){
-    --bg:#040406; --ap-grouped:#040406; --card:rgba(44,44,52,calc(.50 + var(--gx-up,0)*.38 - var(--gx-dn,0)*.22)); --card-bg:var(--card); --card-2:rgba(56,56,64,calc(.56 + var(--gx-up,0)*.34 - var(--gx-dn,0)*.22)); --card-solid:#1C1C1E;
-    --input:rgba(118,118,128,.22); --ap-inset:rgba(118,118,128,.16);
-    --lg-fill:rgba(40,40,48,calc(.30 + var(--gx-up,0)*.54 - var(--gx-dn,0)*.16)); --lg-fill-2:rgba(60,60,70,calc(.46 + var(--gx-up,0)*.42 - var(--gx-dn,0)*.20)); --lg-tint:rgba(255,255,255,calc(.12 + var(--gx-up,0)*.10 - var(--gx-dn,0)*.06));
-    --lg-sub:rgba(16,24,40,calc(.46 + var(--gx-up,0)*.24 - var(--gx-dn,0)*.14)); --lg-sub-2:rgba(20,30,48,calc(.52 + var(--gx-up,0)*.22 - var(--gx-dn,0)*.14));
-    --lg-rim:inset 0 1px 0 rgba(255,255,255,.38),inset 0 2px 3px -2px rgba(255,255,255,.22),inset 0 -1px 0 rgba(255,255,255,.08),inset 1px 0 0 rgba(255,255,255,.16),inset -1px 0 0 rgba(255,255,255,.16),0 0 0 .5px rgba(0,0,0,.72),0 0 0 1.5px rgba(0,0,0,.2);
-    --lg-drop:0 14px 36px -10px rgba(0,0,0,.6),0 2px 6px rgba(0,0,0,.3);
-    --lg-sheen:linear-gradient(165deg,rgba(255,255,255,.22) 0%,rgba(255,255,255,.04) 32%,rgba(255,255,255,0) 55%);
-    --amb-1:rgba(40,110,255,.34); --amb-2:rgba(210,60,160,.26); --amb-3:rgba(30,170,150,.24); --amb-4:rgba(230,140,40,.20);
+:root[data-glass=liquid][data-lg-variant=pure] {--volume:.345;--roundness:24px}
+:root[data-glass=liquid][data-lg-variant=dew] {--volume:.56;--roundness:35px}
+:root[data-glass=liquid][data-theme=dark] {
+  --texture-tint:.265;--bg:#101b38;--glass-rgb:12 23 44;--sub-rgb:217 235 255;--depth:0 4 17;
+  --theme-accent:#9ad6ff;--rx:#96daff;--tx:#75efd9;--orange:#ffb967;--red:#ff8690;
+  --text-1:#f9fcff;--text-2:#dfedff;--text-3:#c6d6eb;--text-4:#c6d6eb90;
+  --sheet-on:#092342;--glass-ink:#f0f7ff;--card-solid:#15213a;
+  --input:rgb(var(--sub-rgb)/.11);--divider:rgb(var(--sub-rgb)/.17);
+  --tone-delta:calc(.09 + .31 * var(--gx-up,0) - .215 * var(--gx-dn,0));
+  --elevation:calc(.25 * var(--shade-factor,1));--scrim:rgba(6,12,27,.42)
+}
+/* Inverted or highly textured scenes need more transmitted white/black. */
+:root[data-glass=liquid][data-has-wp="1"] {
+  --density:calc((var(--volume) + var(--tone-delta) + var(--adapt,.055)) * var(--glass-opacity,1))
+}
+:root[data-glass=liquid][data-wp-tone=dark][data-theme=light]{--adapt:.235}
+:root[data-glass=liquid][data-wp-tone=light][data-theme=dark]{--adapt:.19}
+/* Keep the glass near the silhouettes thin. Only data surfaces gain a
+   stronger reading layer over high-frequency, alternating light and dark. */
+:root[data-glass=liquid][data-wp-texture] :is(.glass,.search,.quick-pills,.device-query .dd-btn,.device-heading) {
+  --density:calc((var(--volume) + var(--tone-delta) + var(--texture-tint,.31)) * var(--glass-opacity,1));
+  --card:rgb(var(--glass-rgb)/var(--density));
+  --card-bg:var(--card);
+}
+:root[data-glass=liquid][data-wp-texture] .device-heading {
+  background:var(--card);border-radius:var(--r-md);padding-inline:12px;margin-bottom:8px
+}
+:root[data-glass=liquid][data-wp-texture] .device-heading :is(h2,button){color:var(--text-1);text-shadow:none}
+[data-glass=liquid] .mesh .current {display:block;width:100%;height:100%}
+[data-glass=liquid] .mesh {background:var(--bg)}
+[data-glass=liquid] .mesh::after{content:"";position:absolute;inset:0;background:linear-gradient(transparent 31%,rgb(var(--glass-rgb)/.22) 49%,transparent 78%)}
+:root.lowfx[data-glass=liquid] :is(.glass,.hbtn,.seg,.sheet,.search,.dd-menu,.toast,.quick-pills,.tabbar-bg) {
+  background:var(--card-solid);backdrop-filter:none;-webkit-backdrop-filter:none
+}
+@media(prefers-reduced-motion:no-preference){
+  [data-glass=liquid]:not(.calm):not(.lowfx):not([data-wp-ready]) .mesh .current {
+    animation:tidal 42s ease-in-out infinite alternate;animation-play-state:var(--scene-play,running);transform-origin:60% 54%
   }
 }
-:root[data-glass="liquid"][data-theme="dark"]{
-  --bg:#040406; --ap-grouped:#040406; --card:rgba(44,44,52,calc(.50 + var(--gx-up,0)*.38 - var(--gx-dn,0)*.22)); --card-bg:var(--card); --card-2:rgba(56,56,64,calc(.56 + var(--gx-up,0)*.34 - var(--gx-dn,0)*.22)); --card-solid:#1C1C1E;
-  --input:rgba(118,118,128,.22); --ap-inset:rgba(118,118,128,.16);
-  --lg-fill:rgba(40,40,48,calc(.30 + var(--gx-up,0)*.54 - var(--gx-dn,0)*.16)); --lg-fill-2:rgba(60,60,70,calc(.46 + var(--gx-up,0)*.42 - var(--gx-dn,0)*.20)); --lg-tint:rgba(255,255,255,calc(.12 + var(--gx-up,0)*.10 - var(--gx-dn,0)*.06));
-  --lg-sub:rgba(16,24,40,calc(.46 + var(--gx-up,0)*.24 - var(--gx-dn,0)*.14)); --lg-sub-2:rgba(20,30,48,calc(.52 + var(--gx-up,0)*.22 - var(--gx-dn,0)*.14));
-  --lg-rim:inset 0 1px 0 rgba(255,255,255,.38),inset 0 2px 3px -2px rgba(255,255,255,.22),inset 0 -1px 0 rgba(255,255,255,.08),inset 1px 0 0 rgba(255,255,255,.16),inset -1px 0 0 rgba(255,255,255,.16),0 0 0 .5px rgba(0,0,0,.72),0 0 0 1.5px rgba(0,0,0,.2);
-  --lg-drop:0 14px 36px -10px rgba(0,0,0,.6),0 2px 6px rgba(0,0,0,.3);
-  --lg-sheen:linear-gradient(165deg,rgba(255,255,255,.22) 0%,rgba(255,255,255,.04) 32%,rgba(255,255,255,0) 55%);
-  --amb-1:rgba(40,110,255,.34); --amb-2:rgba(210,60,160,.26); --amb-3:rgba(30,170,150,.24); --amb-4:rgba(230,140,40,.20);
-}
-/* 环境光: 白底上四团极淡的色光, 缓慢漂移(减少动态 / 低端机静止) */
-[data-glass="liquid"] .mesh{display:block;top:-25%;right:-25%;bottom:-25%;left:-25%;inset:-25%;filter:blur(60px) saturate(140%);opacity:1;
-  background:radial-gradient(34% 30% at 14% 10%,var(--amb-1),transparent 70%),radial-gradient(30% 28% at 88% 24%,var(--amb-2),transparent 70%),
-             radial-gradient(34% 30% at 18% 78%,var(--amb-3),transparent 70%),radial-gradient(30% 30% at 86% 92%,var(--amb-4),transparent 70%);
-  animation:lgDrift 38s ease-in-out infinite alternate}
-:root.calm[data-glass="liquid"] .mesh,:root.lowfx[data-glass="liquid"] .mesh{animation:none}
-/* 内容层卡片: 磨砂玻璃 + 四边高光 + 左上镜面反光; 大圆角 */
-[data-glass="liquid"] .glass{isolation:isolate;background:var(--card);-webkit-backdrop-filter:blur(26px) saturate(190%);backdrop-filter:blur(26px) saturate(190%);
-  box-shadow:var(--lg-rim),var(--lg-drop);border-radius:22px}
-[data-glass="liquid"] .glass::before{display:block;padding:0;background:var(--lg-sheen);-webkit-mask:none;mask:none;z-index:-1;opacity:.9}
-[data-glass="liquid"] .seg.glass::before,[data-glass="liquid"] .sheet .glass::before{display:none}
-/* 底栏: 一整条真折射的玻璃胶囊; 选中处是一滴清玻璃(透镜), 不再是色块 */
-[data-glass="liquid"] .tabbar{height:64px;border-radius:32px;background:var(--lg-fill);
-  -webkit-backdrop-filter:var(--hyalite, blur(10px) saturate(190%) brightness(1.04));backdrop-filter:var(--hyalite, blur(10px) saturate(190%) brightness(1.04));
-  box-shadow:var(--hyalite-edge, var(--lg-rim)),var(--lg-drop)}
-[data-glass="liquid"] .tabbar::after{content:"";position:absolute;top:0;right:0;bottom:0;left:0;inset:0;border-radius:inherit;pointer-events:none;background:var(--lg-sheen);opacity:.8}
-[data-glass="liquid"] .lens{top:5px;height:54px;border-radius:27px;box-shadow:var(--lg-rim),0 4px 14px -4px rgba(30,45,90,.22)}
-[data-glass="liquid"] .lens-tint{background:var(--lg-tint)}
-[data-glass="liquid"] .lens-in{height:54px}
-[data-glass="liquid"] .tab{color:var(--text-1);opacity:.78;font-weight:500}
-[data-glass="liquid"] .lens-in .tab{color:var(--blue);opacity:1;font-weight:600}
-[data-glass="liquid"] .tabbar.drag .lens-tint{opacity:.05}
-/* 顶栏: 边缘渐隐的模糊(iOS 26 滚动边缘效果), 按钮是一颗颗玻璃圆 */
-[data-glass="liquid"] .header::before{bottom:-8px;background:linear-gradient(to bottom,rgba(248,249,252,.92) 0%,rgba(248,249,252,.80) 55%,rgba(248,249,252,0));background:linear-gradient(to bottom,color-mix(in srgb,var(--bg) 92%,transparent) 0%,color-mix(in srgb,var(--bg) 80%,transparent) 55%,color-mix(in srgb,var(--bg) 0%,transparent));box-shadow:none;
-  -webkit-backdrop-filter:blur(14px) saturate(180%);backdrop-filter:blur(14px) saturate(180%);
-  -webkit-mask-image:linear-gradient(to bottom,#000 76%,transparent);mask-image:linear-gradient(to bottom,#000 76%,transparent);
-  opacity:calc(var(--hp,0) * (1 - var(--hs,0)))}
-/* 内容真正滚到顶栏下面(大标题收起之后): 渐隐边缘换成一条统一的实底顶栏 + 底部细线(iOS 27), 文字不再透出来。
-   --hs 由 fx.js navSync 按滚动距离写; .hs-on 只在 --hs > 0 时挂, 平时不多画一层磨砂 */
-[data-glass="liquid"] .header.hs-on::after{content:"";position:absolute;top:0;right:0;bottom:0;left:0;inset:0;z-index:-1;pointer-events:none;
-  background:var(--card);background:color-mix(in srgb,var(--bg) 94%,transparent);-webkit-backdrop-filter:blur(20px) saturate(180%);backdrop-filter:blur(20px) saturate(180%);
-  box-shadow:0 .5px 0 var(--divider);opacity:var(--hs,0)}
-:root.lowfx[data-glass="liquid"] .header.hs-on::after{-webkit-backdrop-filter:none;backdrop-filter:none;background:var(--bg)}
-[data-glass="liquid"] .hbtn{width:40px;height:40px;margin-left:4px;color:var(--text-1);background:var(--lg-fill);
-  -webkit-backdrop-filter:var(--hyalite, blur(8px) saturate(190%));backdrop-filter:var(--hyalite, blur(8px) saturate(190%));
-  box-shadow:var(--hyalite-edge, var(--lg-rim)),0 6px 16px -6px rgba(30,45,90,.25)}
-[data-glass="liquid"] .hbtn svg{width:20px;height:20px}
-/* 弹层: 悬浮的玻璃面板(四角大圆角、离边 8px), 高磨砂保证文字可读 */
-[data-glass="liquid"] .sheet{bottom:calc(env(safe-area-inset-bottom,0px) + 8px);width:min(640px,calc(100% - 16px));border-radius:34px;padding:10px 18px 22px;overflow:hidden!important;display:flex;flex-direction:column;
-  background:var(--lg-fill-2);-webkit-backdrop-filter:var(--hyalite, blur(34px) saturate(190%));backdrop-filter:var(--hyalite, blur(34px) saturate(190%));
-  box-shadow:var(--hyalite-edge, var(--lg-rim)),0 24px 60px -12px rgba(20,30,60,.32)}
-[data-glass="liquid"] .sheet .glass{background:rgba(255,255,255,.42);-webkit-backdrop-filter:none;backdrop-filter:none;box-shadow:var(--lg-rim)}
-:root[data-glass="liquid"][data-theme="dark"] .sheet .glass{background:rgba(255,255,255,.06)}
-@media (prefers-color-scheme: dark){ :root[data-glass="liquid"]:not([data-theme="light"]) .sheet .glass{background:rgba(255,255,255,.06)} }
-[data-glass="liquid"] .toast{background:var(--lg-fill-2);border-radius:999px;-webkit-backdrop-filter:var(--hyalite, blur(24px) saturate(190%));backdrop-filter:var(--hyalite, blur(24px) saturate(190%));
-  box-shadow:var(--hyalite-edge, var(--lg-rim)),var(--lg-drop)}
-[data-glass="liquid"] .dd-menu{background:var(--lg-fill-2);-webkit-backdrop-filter:blur(30px) saturate(190%);backdrop-filter:blur(30px) saturate(190%);box-shadow:var(--lg-rim),var(--shadow-3);border-radius:20px}
-/* 控件: 胶囊形; 主按钮是蓝色染色玻璃(顶部高光 + 底部暗边), 次要按钮是白玻璃 */
-[data-glass="liquid"] .btn{border-radius:999px}
-[data-glass="liquid"] .btn.pri{background:linear-gradient(180deg,#2B93FF,#0A74F5);
-  box-shadow:inset 0 1px 0 rgba(255,255,255,.55),inset 0 -1px 0 rgba(0,0,0,.10),inset 0 0 0 .5px rgba(255,255,255,.25),0 8px 20px -8px rgba(0,122,255,.65)}
-[data-glass="liquid"] .btn.sec,[data-glass="liquid"] .btn.dan,[data-glass="liquid"] .btn.ok{background:var(--lg-fill-2);box-shadow:var(--lg-rim)}
-[data-glass="liquid"] .chip{border-radius:999px;background:var(--lg-fill-2);box-shadow:var(--lg-rim)}
-[data-glass="liquid"] .chip.on{background:linear-gradient(180deg,#2B93FF,#0A74F5);box-shadow:inset 0 1px 0 rgba(255,255,255,.5),0 6px 14px -6px rgba(0,122,255,.6)}
-[data-glass="liquid"] .seg,[data-glass="liquid"] .seg.glass,[data-glass="liquid"] .seg.small{border-radius:999px;background:var(--input);box-shadow:inset 0 .5px 1px rgba(0,0,0,.06)}
-[data-glass="liquid"] .seg .thumb,[data-glass="liquid"] .seg.small .thumb{border-radius:999px;background:rgba(255,255,255,.92);box-shadow:var(--lg-rim),0 3px 10px rgba(30,45,90,.16)}
-:root[data-glass="liquid"][data-theme="dark"] .seg .thumb{background:rgba(120,120,130,.55)}
-@media (prefers-color-scheme: dark){ :root[data-glass="liquid"]:not([data-theme="light"]) .seg .thumb{background:rgba(120,120,130,.55)} }
-[data-glass="liquid"] .box,[data-glass="liquid"] .selbox,[data-glass="liquid"] .dd-btn{border-radius:14px}
-/* 开关: 按住时滑块变成一颗被拉长的清玻璃(iOS 26) */
-[data-glass="liquid"] .toggle::after{transition:transform .5s var(--q),width .35s var(--q),background-color .25s,box-shadow .25s}
-[data-glass="liquid"] .toggle:active::after{width:38px;background:rgba(255,255,255,.38);-webkit-backdrop-filter:blur(2px) saturate(180%);backdrop-filter:blur(2px) saturate(180%);
-  box-shadow:inset 0 1px 0 rgba(255,255,255,.95),inset 0 0 0 .5px rgba(255,255,255,.7),0 4px 12px rgba(0,0,0,.18)}
-[data-glass="liquid"] .toggle[aria-checked="true"]:active::after{transform:translateX(9px)}
-/* 按下: 玻璃控件是"鼓起来"(放大), 不是缩下去 */
-[data-glass="liquid"] .hbtn.press:active,[data-glass="liquid"] .chip.press:active{transform:scale(1.1);transition:transform .18s var(--q)}
-[data-glass="liquid"] .hbtn.press,[data-glass="liquid"] .chip.press{transition:transform .55s var(--q)}
-[data-glass="liquid"] .gi{border-radius:9px;box-shadow:inset 0 1px 0 rgba(255,255,255,.4),inset 0 -1px 0 rgba(0,0,0,.08)}
-[data-glass="liquid"] .dev.open{background:var(--card-2)}
-/* 低端机: 全部实色, 不做折射与磨砂 */
-:root.lowfx[data-glass="liquid"] .glass,:root.lowfx[data-glass="liquid"] .hbtn,:root.lowfx[data-glass="liquid"] .sheet,:root.lowfx[data-glass="liquid"] .dd-menu{-webkit-backdrop-filter:none!important;backdrop-filter:none!important;background:var(--card-solid)}
-:root.lowfx[data-glass="liquid"] .tabbar,:root.lowfx[data-glass="liquid"] .toast{background:var(--card-solid)}
-[data-glass="liquid"] .pu-tile{background:var(--lg-fill-2,var(--input));box-shadow:var(--lg-rim)}
-[data-glass="liquid"] .banner.thin{border-radius:999px}
-[data-glass="liquid"] .enc-cnt>div,[data-glass="liquid"] .mm-cmp>div{background:var(--lg-fill-2,var(--input));box-shadow:var(--lg-rim)}
-/* v5.30 设置 → 外观 → 玻璃浓度: 只在液态玻璃风格下出现 */
-.lg-only{display:none}
-[data-glass="liquid"] .lg-only{display:block}
-/* 系统开了「降低透明度」: 一律按着色处理(盖过档位写在 <html> 上的值) */
-@media (prefers-reduced-transparency: reduce){ :root[data-glass="liquid"]{--gx-up:1!important;--gx-dn:0!important} }
-/* ==========================================================================
- * HNC v6.1.0-rc.5 · 液态玻璃 120fps GPU 合成层减负与微晶内嵌层统一变量继承
- * ========================================================================== */
-[data-glass="liquid"] .glass,
-[data-glass="liquid"] .sgrp.scard,
-[data-glass="liquid"] .dev {
-  contain: layout style;
-}
+@keyframes tidal{from{transform:scale(1.04)}to{transform:scale(1.21) translate(-3%,3%)}}
 
-/* 卡片内部子组件统一继承 --lg-sub，免除二次嵌套 backdrop-filter */
-[data-glass="liquid"] .v6-conn-pill,
-[data-glass="liquid"] .v6-ov-cell,
-[data-glass="liquid"] .v6-kpi,
-[data-glass="liquid"] .v6-flow-item,
-[data-glass="liquid"] .v6-dev-pill:not(.on):not(.is-auto),
-[data-glass="liquid"] .lgd-summary-line,
-[data-glass="liquid"] .lgd-item,
-[data-glass="liquid"] .lgd-tchip:not(.on),
-[data-glass="liquid"] .lgd-search-mini,
-[data-glass="liquid"] .v6-drawer .v6-tuple-row,
-[data-glass="liquid"] .v6-fw-btn:not(.on) {
-  -webkit-backdrop-filter: none !important;
-  backdrop-filter: none !important;
-  border: 0;
-  background: var(--lg-sub);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .72), 0 0 0 .5px rgba(20, 30, 60, .06);
+[data-glass=liquid] .glass {border:0}
+[data-glass=liquid] :is(.glass,.hbtn,.seg,.sheet,.search,.dd-menu,.toast,.quick-pills){-webkit-backdrop-filter:blur(2px);backdrop-filter:blur(2px)}
+[data-glass=liquid] .glass :is(.glass,.seg,.chip):not([data-material]){-webkit-backdrop-filter:none;backdrop-filter:none;box-shadow:none}
+:root[data-glass=liquid] [data-material] {
+  -webkit-backdrop-filter:var(--hyalite,blur(2px));
+  backdrop-filter:var(--hyalite,blur(2px))
 }
+[data-glass=liquid] .num {font-family:var(--font);letter-spacing:-.025em;font-variant-numeric:tabular-nums}
+[data-glass=liquid] .header {min-height:66px;padding-block:12px 8px;gap:7px}
+[data-glass=liquid] .hbtn {border-radius:50%;background:var(--card);box-shadow:var(--shadow)}
+[data-glass=liquid] .hbadge{background:#d72c43;color:white;box-shadow:none;font-size:10px}
+[data-glass=liquid] .sample {height:34px;border-radius:22px;background:var(--card);color:var(--text-2)}
+[data-glass=liquid] .brand-title {font-size:23px;letter-spacing:-.055em}
+[data-glass=liquid] .page::before {font-size:29px;letter-spacing:-.035em;font-weight:720;padding-left:5px}
+[data-glass=liquid] .net-overview {padding:18px 21px 11px;box-shadow:var(--shadow-2);border-radius:calc(var(--r-lg) + 5px)}
+[data-glass=liquid] .net-rates {gap:12px;margin-top:21px;margin-bottom:9px}
+[data-glass=liquid] .net-readout b.num {font:600 clamp(28px,9.6vw,46px)/1.16 var(--font);font-variant-numeric:tabular-nums;letter-spacing:-.055em}
+[data-glass=liquid] .net-readout small{font-size:12px}
+[data-glass=liquid] .net-label{font-size:13px;gap:3px}
+[data-glass=liquid] .net-label svg{background:color-mix(in srgb,currentColor 10%,transparent);border-radius:50%;padding:2px}
+[data-glass=liquid] .net-online {gap:4px}
+[data-glass=liquid] .net-chart {height:72px;touch-action:pan-y;background:none;cursor:crosshair;overflow:visible}
+[data-glass=liquid] .net-chart * {pointer-events:none}
+[data-glass=liquid] #hero-spark-hud{min-height:18px;font-size:11px;margin-top:3px}
+[data-glass=liquid] .net-feedback {margin:12px 0 -6px}
+[data-glass=liquid] .v6-dev-banner {margin:0}
+[data-glass=liquid] .device-console.glass {padding:0;background:none;box-shadow:none;backdrop-filter:none;-webkit-backdrop-filter:none}
+[data-glass=liquid] .device-heading {padding-inline:5px 6px;gap:3px}
+[data-glass=liquid] .device-heading h2 {font-size:20px;font-weight:700;letter-spacing:-.03em}
+[data-glass=liquid] .device-actions button {color:var(--text-1);font-weight:580}
+[data-glass=liquid]:not([data-wp-ready]) .device-heading {text-shadow:0 0 6px var(--card)}
+[data-glass=liquid] .device-query {margin:3px 0 10px}
+[data-glass=liquid] :is(.search,.device-query .dd-btn,.quick-pills) {
+  border:none;background:rgb(var(--glass-rgb)/calc(var(--density) + .11));box-shadow:var(--shadow);
+  border-radius:40px;min-width:0
+}
+[data-glass=liquid] .search {height:44px;padding:0 15px}
+[data-glass=liquid] .search input {font-size:14px;font-weight:450;min-width:0;color:var(--text-1)}
+[data-glass=liquid] .search input::placeholder {color:var(--text-2)}
+[data-glass=liquid] .device-query .dd-btn {padding:0 14px;height:44px}
+[data-glass=liquid] .quick-pills {min-height:40px;gap:0;padding:3px;align-items:stretch;scroll-snap-type:x proximity}
+[data-glass=liquid] .quick-pills .qpill {border-radius:20px;justify-content:center;flex:1 0 auto;font-size:12px;min-height:34px;padding-inline:6px;scroll-snap-align:center}
+[data-glass=liquid] .quick-pills .qpill.on {background:var(--input);color:var(--ink-brand)}
+[data-glass=liquid] .quick-pills .qpill.on:after{content:none}
+[data-glass=liquid] #dev-list {gap:10px}
+[data-glass=liquid] .dev {background:rgb(var(--glass-rgb)/calc(var(--density) + .095));border-radius:calc(.89 * var(--r-lg))}
+[data-glass=liquid] .dev:is(.open,.sel){background:var(--card-2);box-shadow:var(--shadow-2)}
+[data-glass=liquid] .dev.sel {outline:2px solid var(--ink-brand);outline-offset:1px}
+[data-glass=liquid] .dev-h {padding:14px 17px 14px 14px;gap:12px}
+[data-glass=liquid] .dev-h .av{width:46px;height:46px;border-radius:50%;background:rgb(var(--glass-rgb)/.41);color:var(--ink-brand)}
+[data-glass=liquid] .av .dot {right:0;bottom:0;width:12px;height:12px;border:2px solid var(--card-solid)}
+[data-glass=liquid] .dev-name {gap:4px}
+[data-glass=liquid] .dev-h .nm {font-size:15px;white-space:normal;overflow-wrap:anywhere;font-weight:660;letter-spacing:-.018em}
+[data-glass=liquid] .dev-h .dev-meta {font-family:var(--font);letter-spacing:0;line-height:1.45;font-size:12px}
+[data-glass=liquid] .dev-h .dev-rate {font-size:12px;gap:3px;font-weight:550;white-space:nowrap}
+[data-glass=liquid] .dev-rate b{font-weight:660;font-size:14px}
+[data-glass=liquid] .dev-apps{margin-top:3px;gap:6px}
+[data-glass=liquid] .dev-h .dev-apps .a {background:none;color:var(--ink-brand);padding:0}
+[data-glass=liquid] .dev-meta.extra {white-space:normal;overflow-wrap:anywhere}
+[data-glass=liquid] .dev-body .ctrl {border:0}
+[data-glass=liquid] .bw-box {border-radius:var(--r-md)}
+[data-glass=liquid] .dev-pane .bw-pre-pill {border-radius:16px}
 
-:root[data-glass="liquid"][data-theme="dark"] .v6-conn-pill,
-:root[data-glass="liquid"][data-theme="dark"] .v6-ov-cell,
-:root[data-glass="liquid"][data-theme="dark"] .v6-kpi,
-:root[data-glass="liquid"][data-theme="dark"] .v6-flow-item,
-:root[data-glass="liquid"][data-theme="dark"] .v6-dev-pill:not(.on):not(.is-auto),
-:root[data-glass="liquid"][data-theme="dark"] .lgd-summary-line,
-:root[data-glass="liquid"][data-theme="dark"] .lgd-item,
-:root[data-glass="liquid"][data-theme="dark"] .lgd-tchip:not(.on),
-:root[data-glass="liquid"][data-theme="dark"] .lgd-search-mini,
-:root[data-glass="liquid"][data-theme="dark"] .v6-drawer .v6-tuple-row,
-:root[data-glass="liquid"][data-theme="dark"] .v6-fw-btn:not(.on) {
-  background: var(--lg-sub);
-  box-shadow: inset 0 1px 0 rgba(220, 238, 255, .12), 0 0 0 .5px rgba(190, 225, 255, .09);
+/* Content hierarchy per route. */
+[data-glass=liquid] .ahero {padding:17px 19px}
+[data-glass=liquid] .ahero .stats {grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+[data-glass=liquid] .ahero .v{font-size:23px;line-height:1.2;letter-spacing:-.035em}
+[data-glass=liquid] .ahero .stats>div:last-child .v{font-size:18px}
+[data-glass=liquid] .ahero .l {font-size:12px;color:var(--text-2);font-weight:500}
+[data-glass=liquid] .app-cat-card {gap:12px;margin:0}
+[data-glass=liquid] [data-mkey="app-ifaces"] {gap:4px 12px;align-items:center;padding:0 6px}
+[data-glass=liquid] [data-mkey="app-ifaces"] .chip {
+  background:none;box-shadow:none;border:0;padding:0;height:22px;gap:4px;
+  font:550 11px var(--font);color:var(--text-1)
 }
-@media (prefers-color-scheme: dark) {
-  :root[data-glass="liquid"]:not([data-theme="light"]) .v6-conn-pill,
-  :root[data-glass="liquid"]:not([data-theme="light"]) .v6-ov-cell,
-  :root[data-glass="liquid"]:not([data-theme="light"]) .v6-kpi,
-  :root[data-glass="liquid"]:not([data-theme="light"]) .v6-flow-item,
-  :root[data-glass="liquid"]:not([data-theme="light"]) .v6-dev-pill:not(.on):not(.is-auto),
-  :root[data-glass="liquid"]:not([data-theme="light"]) .lgd-summary-line,
-  :root[data-glass="liquid"]:not([data-theme="light"]) .lgd-item,
-  :root[data-glass="liquid"]:not([data-theme="light"]) .lgd-tchip:not(.on),
-  :root[data-glass="liquid"]:not([data-theme="light"]) .lgd-search-mini,
-  :root[data-glass="liquid"]:not([data-theme="light"]) .v6-drawer .v6-tuple-row,
-  :root[data-glass="liquid"]:not([data-theme="light"]) .v6-fw-btn:not(.on) {
-    background: var(--lg-sub);
-    box-shadow: inset 0 1px 0 rgba(220, 238, 255, .12), 0 0 0 .5px rgba(190, 225, 255, .09);
-  }
+[data-glass=liquid] [data-mkey="app-ifaces"] .chip::before {
+  content:"";width:6px;height:6px;border-radius:50%;background:var(--text-3)
 }
+[data-glass=liquid] [data-mkey="app-ifaces"] .chip.on::before{background:var(--green)}
+[data-glass=liquid][data-wp-ready] [data-mkey="app-ifaces"] {
+  background:var(--card-2);border-radius:var(--r-md);padding:7px 13px
+}
+[data-glass=liquid] .app-cat-bar {height:12px;gap:3px}
+[data-glass=liquid] .app-cat-leg{font-size:12px}
+[data-glass=liquid] .appi {border-radius:13px;box-shadow:none;background:var(--app-color);background:linear-gradient(155deg,color-mix(in srgb,var(--app-color) 70%,white),var(--app-color) 77%)}
+[data-glass=liquid] .bar1 i {background:var(--rx)}
+[data-glass=liquid] .v6-hero {padding:18px}
+[data-glass=liquid] .v6-hero :is(.cc-tile,.v6-conn-pill,.v6-lat-card){box-shadow:none;border:0;background:rgb(var(--glass-rgb)/.34);border-radius:var(--r-md)}
+[data-glass=liquid] .v6-dot {box-shadow:none}
+[data-glass=liquid] .cc-tile .cc-orb {border-radius:50%;box-shadow:none}
+[data-glass=liquid] .v6-hero .cc-tile {padding:10px}
+[data-glass=liquid] .counter{padding-block:15px;border-radius:calc(var(--r-lg)*.73)}
+[data-glass=liquid] .counter .n {font-weight:600;font-size:29px}
+[data-glass=liquid] .counter .l {font-weight:500;color:var(--text-2)}
+[data-glass=liquid] .pu {padding:17px 18px}
+[data-glass=liquid] .hbar i {border-radius:9px}
+[data-glass=liquid] .tool-rack button:not([hidden]) {min-height:56px}
+[data-glass=liquid] .scard-stack {background:var(--card);border-radius:var(--r-lg);box-shadow:var(--shadow)}
+[data-glass=liquid] .scard-stack>.scard{background:none;box-shadow:none;border-radius:0}
+[data-glass=liquid] .scard-h>.gi {color:var(--ink-brand)}
+[data-glass=liquid] .set-lv-hd {font-size:17px}
+[data-glass=liquid] .scard-stack .scard-h {padding-block:15px}
+[data-glass=liquid] .row .t {font-weight:600}
+[data-glass=liquid] .sheet,[data-glass=liquid] .v6-drawer:where(.glass),[data-glass=liquid] .dd-menu {
+  background:rgb(var(--glass-rgb)/clamp(.64,calc(var(--density) + .38),.96));
+  border:0;box-shadow:var(--shadow-3);border-radius:calc(var(--r-lg) + 5px)
+}
+[data-glass=liquid] .sheet {width:min(520px,calc(100% - 18px));padding:18px 19px}
+[data-glass=liquid] .dd-menu {border-radius:var(--r-md)}
+[data-glass=liquid] :is(.toast,.undo-pill) {background:rgb(var(--glass-rgb)/.82);color:var(--text-1);border:0;box-shadow:var(--shadow-3)}
+[data-glass=liquid] :is(.box,.btn,.selbox,.gx-btn,.chip){border-radius:var(--r-md);box-shadow:none}
+[data-glass=liquid] .box {min-height:44px;border:1px solid transparent}
+[data-glass=liquid] .box:focus-within {border-color:var(--ink-brand);background:var(--card)}
+[data-glass=liquid] .btn {height:auto;min-height:40px;font-size:13px;font-weight:620;padding:9px 14px;white-space:normal;line-height:1.4;text-align:center}
+[data-glass=liquid] :is(.btn.pri,.chip.on) {background:var(--ink-brand);color:var(--sheet-on);border-color:transparent}
+[data-glass=liquid] .btn.sec {background:var(--input);color:var(--ink-brand);border:0}
+[data-glass=liquid] .seg {background:var(--card);border:0;border-radius:35px}
+[data-glass=liquid] .seg .thumb {background:rgb(var(--glass-rgb)/.7);border-radius:inherit;box-shadow:0 2px 9px rgb(var(--depth)/.095)}
+[data-glass=liquid] .seg button {font-weight:550;min-width:0;padding-inline:4px;transition:color .2s}
+[data-glass=liquid] .seg button.on {color:var(--ink-brand);font-weight:680}
+[data-glass=liquid] .seg.small{background:var(--input)}
+[data-glass=liquid] .seg.small button{height:31px;padding-inline:9px}
+[data-glass=liquid] .toggle {background:rgb(var(--sub-rgb)/.19);width:50px;height:30px;border-radius:20px}
+[data-glass=liquid] .toggle::after {width:28px;height:26px;border-radius:16px;background:#fcfdff;box-shadow:0 2px 5px #10254421;transition:width .24s var(--q-soft),transform .32s var(--q-soft)}
+[data-glass=liquid] .toggle[aria-checked=true]{background:var(--green)}
+[data-glass=liquid] .toggle:active::after {width:34px;background:#ffffffe6}
+[data-glass=liquid] input[type=range]{appearance:none;background:none;accent-color:var(--ink-brand);border-radius:18px}
+[data-glass=liquid] input[type=range]::-webkit-slider-runnable-track{height:6px;border-radius:8px;background:var(--input)}
+[data-glass=liquid] input[type=range]::-webkit-slider-thumb{appearance:none;width:28px;height:22px;margin-top:-8px;border-radius:20px;background:var(--card-solid);box-shadow:var(--shadow-2)}
+[data-glass=liquid] .empty{color:var(--text-2);padding:35px 18px}
+[data-glass=liquid] .empty::before{content:"";display:block;width:31px;height:31px;margin:0 auto 12px;border:2px dashed var(--text-3);border-radius:50%;opacity:.54}
+[data-glass=liquid] .skel{border:0;background:var(--card)}
+[data-glass=liquid] .banner {border:0;border-radius:var(--r-md);box-shadow:var(--shadow)}
 
-[data-glass="liquid"] .lgd-tchip.on {
-  background: linear-gradient(180deg, #1982FF 0%, #006CE6 100%) !important;
-  color: #fff !important;
-  border-color: transparent !important;
-  box-shadow: inset 0 .75px 0 rgba(255, 255, 255, .24), 0 4px 12px -4px rgba(0, 110, 230, .32);
+/* Preserve text against the scene outside a surface. The wallpaper analyser
+   supplies independent bands for the header and unframed section labels. */
+[data-glass=liquid][data-wp-ready] :is(.header,.device-heading) {
+  --caption:#142039;
+  --halo:rgba(255,255,255,.9)
 }
-
-[data-glass="liquid"] .v6-drawer,
-[data-glass="frosted"] .v6-drawer {
-  position: fixed !important;
-  z-index: 81;
-  bottom: calc(env(safe-area-inset-bottom, 0px) + 8px);
-  width: min(760px, calc(100% - 16px));
-  padding-bottom: 18px;
-  border: 0;
-  border-radius: 32px;
-  background: var(--lg-fill-2);
-  -webkit-backdrop-filter: blur(26px) saturate(190%);
-  backdrop-filter: blur(26px) saturate(190%);
-  box-shadow: var(--lg-rim), 0 24px 58px -12px rgba(16, 32, 68, .34);
+[data-glass=liquid][data-wp-top=dark] .header,
+[data-glass=liquid][data-wp-tone=dark] .device-heading {--caption:#fff;--halo:rgba(6,13,27,.9)}
+[data-glass=liquid][data-wp-ready] :is(.brand-title,.sig-pill,.device-heading h2,.device-actions button){
+  color:var(--caption);text-shadow:0 1px 4px var(--halo),0 0 12px var(--halo)
 }
-:root.lowfx[data-glass="liquid"] .v6-drawer {
-  -webkit-backdrop-filter: none !important;
-  backdrop-filter: none !important;
-  background: var(--card-solid);
+[data-glass=liquid][data-wp-ready] .brand-title svg{color:currentColor}
+[data-glass=liquid][data-wp-ready] .hbtn,[data-glass=liquid][data-wp-ready] .sample{background:var(--card-2)}
+[data-glass=liquid][data-wp-ready] .page::before,
+[data-glass=liquid][data-wp-ready] :is(.wrap,.subview,.set-lv-sec,.cols>div)>:is(div.sec,.set-lv-hd,.set-top-meta,.dsec,.foot) {
+  background:rgb(var(--glass-rgb)/.78);color:var(--text-1);border-radius:var(--r-md);padding:8px 13px
 }
-
-/* 自定义壁纸下深色护航主标题与统计对比度保护 */
-:root[data-has-wp="1"][data-glass][data-theme="dark"] .v6-hero-title,
-:root[data-has-wp="1"][data-glass][data-theme="dark"] .v6-conn-pill b,
-:root[data-has-wp="1"][data-glass][data-theme="dark"] .lgd-dev {
-  text-shadow: 0 1px 2px rgba(2, 6, 18, .62);
+[data-glass=liquid][data-wp-ready] .page::before {width:fit-content;font-size:21px;margin-inline:max(0px,calc((100% - var(--rail)) / 2))}
+[data-glass=liquid][data-wp-text=capsule] .device-heading {background:var(--card-2);border-radius:var(--r-md);padding-inline:12px;margin-bottom:8px}
+[data-glass=liquid][data-wp-text=capsule] .device-heading :is(h2,button){color:var(--text-1);text-shadow:none}
+@media(max-width:390px) {
+ [data-glass=liquid] .header{gap:5px}
+ [data-glass=liquid] .net-overview{padding-inline:17px}
+ [data-glass=liquid] .net-readout b.num{font-size:clamp(27px,8.9vw,35px)}
+ [data-glass=liquid] .dev-h{gap:9px;padding-inline:13px}
+ [data-glass=liquid] .dev-h .av{width:39px;height:39px}
+ [data-glass=liquid] .quick-pills .qpill{padding-inline:4px}
+ [data-glass=liquid] .device-actions button{padding-inline:6px}
 }
-
-/* 液态玻璃信号双轨图与四维干扰拆解高对比度内嵌层 */
-[data-glass="liquid"] .sig-wave-card,
-[data-glass="liquid"] .sig-intf-card,
-[data-glass="liquid"] .sig-4d-cell,
-[data-glass="liquid"] .sig-hero-bar {
-  -webkit-backdrop-filter: none !important;
-  backdrop-filter: none !important;
-  border: 0;
-  background: rgba(255, 255, 255, .58);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .86), 0 0 0 .5px rgba(20, 30, 60, .09);
+@media(max-width:355px) {
+ [data-glass=liquid] .header{gap:3px}
+ [data-glass=liquid] .brand-title{font-size:18px}
+ [data-glass=liquid] .device-heading h2{font-size:17px}
+ [data-glass=liquid] .net-overview{padding-inline:14px}
+ [data-glass=liquid] .net-rates{margin-top:12px}
+ [data-glass=liquid] .net-overview #fresh{font-size:10px}
+ [data-glass=liquid] .net-online>span:last-child{font-size:11px}
+ [data-glass=liquid] .net-readout small{font-size:10px}
+ [data-glass=liquid] .net-feedback .v6-dev-banner-l>span.txt{font-size:11px}
+ [data-glass=liquid] .net-feedback .v6-dev-banner-r{font-size:11px}
+ [data-glass=liquid] .net-feedback .v6-dev-banner{gap:3px}
+ [data-glass=liquid] .net-feedback .v6-dev-banner-l{gap:3px}
+ [data-glass=liquid] .quick-pills .qpill{font-size:11px}
+ [data-glass=liquid] .dev-h .dev-rate{font-size:11px}
+ [data-glass=liquid] .dev-h .nm{white-space:normal;overflow-wrap:anywhere}
+ [data-glass=liquid] .counter .l{font-size:10px}
 }
-[data-glass="liquid"] .sig-intf-row {
-  background: rgba(255, 255, 255, .74);
-  border-color: rgba(20, 30, 60, .09);
+@media(min-width:900px) {
+ [data-glass=liquid] .dev-split{grid-template-columns:minmax(0,1fr) minmax(380px,44%)}
+ [data-glass=liquid] .ahero .stats{grid-template-columns:repeat(4,1fr)}
+ [data-glass=liquid] .dev-split .dev-side{border-radius:var(--r-lg)}
 }
-[data-glass="liquid"] .sig-wave-svg {
-  background: rgba(255, 255, 255, .64);
-  border-color: rgba(20, 30, 60, .09);
+@media(max-height:500px) {
+ [data-glass=liquid] .header{min-height:46px;padding-block:4px}
+ [data-glass=liquid] .net-rates{margin:4px 0}
+ [data-glass=liquid] .net-rates>div{display:flex;align-items:center;gap:10px}
+ [data-glass=liquid] .net-readout b.num{font-size:26px}
 }
-:root[data-glass="liquid"][data-theme="dark"] .sig-wave-card,
-:root[data-glass="liquid"][data-theme="dark"] .sig-intf-card,
-:root[data-glass="liquid"][data-theme="dark"] .sig-4d-cell,
-:root[data-glass="liquid"][data-theme="dark"] .sig-hero-bar {
-  background: rgba(16, 24, 40, .58);
-  box-shadow: inset 0 1px 0 rgba(220, 238, 255, .14), 0 0 0 .5px rgba(190, 225, 255, .11);
-}
-:root[data-glass="liquid"][data-theme="dark"] .sig-intf-row,
-:root[data-glass="liquid"][data-theme="dark"] .sig-wave-svg {
-  background: rgba(12, 18, 32, .62);
-  border-color: rgba(190, 225, 255, .12);
-}
-@media (prefers-color-scheme: dark) {
-  :root[data-glass="liquid"]:not([data-theme="light"]) .sig-wave-card,
-  :root[data-glass="liquid"]:not([data-theme="light"]) .sig-intf-card,
-  :root[data-glass="liquid"]:not([data-theme="light"]) .sig-4d-cell,
-  :root[data-glass="liquid"]:not([data-theme="light"]) .sig-hero-bar {
-    background: rgba(16, 24, 40, .58);
-    box-shadow: inset 0 1px 0 rgba(220, 238, 255, .14), 0 0 0 .5px rgba(190, 225, 255, .11);
-  }
-  :root[data-glass="liquid"]:not([data-theme="light"]) .sig-intf-row,
-  :root[data-glass="liquid"]:not([data-theme="light"]) .sig-wave-svg {
-    background: rgba(12, 18, 32, .62);
-    border-color: rgba(190, 225, 255, .12);
-  }
-}
-:root[data-has-wp="1"][data-glass="liquid"] .sig-wave-card,
-:root[data-has-wp="1"][data-glass="liquid"] .sig-intf-card,
-:root[data-has-wp="1"][data-glass="liquid"] .sig-4d-cell,
-:root[data-has-wp="1"][data-glass="liquid"] .sig-hero-bar {
-  background: var(--lg-sub);
-  box-shadow: var(--lg-rim-inner, inset 0 1px .5px rgba(255, 255, 255, .46));
-}
-:root[data-has-wp="1"][data-glass="liquid"] .sig-intf-row,
-:root[data-has-wp="1"][data-glass="liquid"] .sig-wave-svg {
-  background: var(--lg-sub-2, var(--lg-sub));
-}
-
-/* 老内核 WebView 不支持 backdrop-filter / color-mix 时的实底可读性兜底 */
-@supports not ((-webkit-backdrop-filter: blur(1px)) or (backdrop-filter: blur(1px))) {
-  [data-glass="liquid"] .glass,
-  [data-glass="liquid"] .hbtn,
-  [data-glass="liquid"] .sheet,
-  [data-glass="liquid"] .dd-menu,
-  [data-glass="liquid"] .tabbar,
-  [data-glass="liquid"] .toast,
-  [data-glass="liquid"] .v6-drawer,
-  [data-glass="frosted"] .v6-drawer {
-    background: var(--card-solid);
-  }
-  [data-glass="liquid"] .header.hs-on::after {
-    background: var(--bg);
-  }
-}
-@supports not (background: color-mix(in srgb, #000 50%, transparent)) {
-  [data-glass="liquid"] .header::before {
-    background: linear-gradient(to bottom, rgba(248, 249, 252, .92) 0%, rgba(248, 249, 252, .80) 55%, rgba(248, 249, 252, 0));
-  }
-  :root[data-glass="liquid"][data-theme="dark"] .header::before {
-    background: linear-gradient(to bottom, rgba(4, 4, 6, .92) 0%, rgba(4, 4, 6, .80) 55%, rgba(4, 4, 6, 0));
-  }
-  @media (prefers-color-scheme: dark) {
-    :root[data-glass="liquid"]:not([data-theme="light"]) .header::before {
-      background: linear-gradient(to bottom, rgba(4, 4, 6, .92) 0%, rgba(4, 4, 6, .80) 55%, rgba(4, 4, 6, 0));
-    }
-  }
-  [data-glass="liquid"] .header.hs-on::after {
-    background: var(--card);
-  }
+@media(prefers-reduced-transparency:reduce) {
+ [data-glass=liquid] [data-material]{background-color:var(--card-solid);-webkit-backdrop-filter:none!important;backdrop-filter:none!important}
 }

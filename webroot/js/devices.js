@@ -1202,7 +1202,7 @@ function renderDevices(anim1) {
     '<div id="hero-spark-hud"></div>' +
     '<div class="net-feedback"><div id="hero-limiter-slot">' + activeLimiterBarHtml() + '</div>' +
     '<div id="v6-dev-strip-mount">' + (typeof v6DevicesStripHtml === 'function' ? v6DevicesStripHtml() : '') + '</div></div></section>' +
-    '<section class="device-console glass" aria-label="设备列表与筛选"><div class="device-heading"><h2>设备列表</h2>' +
+    '<section class="device-console glass" data-optic="off" aria-label="设备列表与筛选"><div class="device-heading"><h2>设备列表</h2>' +
       '<div class="device-actions"><button type="button" class="press' + (S.batch ? ' on' : '') + '" data-act="batch">' + (S.batch ? '退出' : '批量') + '</button>' +
       '<button type="button" class="press" data-act="tpl">模板</button>' +
       '<button type="button" class="press" data-act="quick-health" aria-label="省电体检">体检</button>' +
@@ -1210,7 +1210,7 @@ function renderDevices(anim1) {
     '<div class="device-query"><label class="search">' + ico('search') + '<input id="q" type="search" aria-label="搜索设备、IP、MAC" placeholder="名称 / IP / MAC" value="' + esc(S.q) + '" autocomplete="off"></label>' +
       '<div class="dd"><button class="dd-btn press" data-act="dd" aria-label="设备过滤：' + esc(fl[2]) + '"><span>' + fl[1] + '</span>' + ico('chev') + '</button><div class="dd-menu">' +
       FILTERS.map(function (f) { return '<button data-filter="' + f[0] + '" class="' + (f[0] === S.filter ? 'on' : '') + '">' + f[1] + ico('check') + '</button>'; }).join('') + '</div></div></div>' +
-    '<div class="quick-pills" id="qpill-bar" role="group" aria-label="筛选设备"></div>' +
+    '<div class="quick-pills" data-optic="track" id="qpill-bar" role="group" aria-label="筛选设备"></div>' +
     '<div class="device-tally" aria-live="polite"><span id="list-on">' + on + '</span> 在线 · <span id="list-count">' + devListCount() + '</span></div></section>' +
     '<div class="glass gops' + (S.open.gops ? ' open' : '') + '" id="gops">' +
       '<div class="fold"><div><div class="fold-in rows">' +
@@ -1345,6 +1345,10 @@ function drawSpark() {
     hud.textContent = rx.length < 2 && S.connected && !S.ratesStale && !S.devicesStale && S.live && S.live.devices_available !== false ? '等待连续采样' : '速率曲线暂不可用';
     return;
   }
+  // Themes receive the same ordered samples. Missing readings stay unavailable.
+  var view = { default: window.HNCPrecision, cyber: window.HNCCyber,
+    frosted: window.HNCFrosted, liquid: window.HNCLiquid }[motionTheme()];
+  if (view && view.spark && view.spark(el, hud, rx, tx)) return;
   var w = Math.max(40, Math.round(el.clientWidth)), h = 60, dx = (w - 10) / (rx.length - 1);
   var peak = Math.max.apply(null, rx), max = Math.max(peak, Math.max.apply(null, tx)) || 1;
   function series(values, key) {
