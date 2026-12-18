@@ -117,11 +117,19 @@ async function run() {
         const apps = await get('app_usage', { days });
         check(apps.total_down === add(s.buckets, 'rx') && apps.total_up === add(s.buckets, 'tx'), '周/月与应用总量');
       }
+      const tipMatches = () => S.spark[S.spark.length-1] === S.live.rx_bps &&
+        S.sparkTx[S.sparkTx.length-1] === S.live.tx_bps;
+      check(tipMatches() && S.live.rx_bps === a.rx_bps, '暂停时曲线末点与模拟下行速率不同步');
       const spark = JSON.stringify([S.spark,S.sparkTx]);
       await new Promise(r => setTimeout(r,1500));
       const b = await read();
       check(JSON.stringify(a.devices) === JSON.stringify(b.devices), '暂停期间设备仍在变化');
       check(spark === JSON.stringify([S.spark,S.sparkTx]), '暂停期间曲线被重复读数冲掉');
+      const savedLive = S.live;
+      applyLive({...savedLive, rx_bps: 333, tx_bps: 111});
+      check(tipMatches() && S.spark.length === 30, '同一模拟时刻变更规则后应替换曲线末点');
+      applyLive(savedLive);
+      check(spark === JSON.stringify([S.spark,S.sparkTx]), '同一模拟时刻的更改不能挤掉历史');
       const sync = await get('vector_sync');
       noteCoreSnap(sync, Date.now());
       window.jump += 125000;

@@ -90,7 +90,7 @@ def check(page, file):
             touch("End")
             settled(4)
 
-    for mode in ("liquid", "frosted", "default", "cyber"):
+    for mode in ("liquid", "frosted", "default", "cyber", "alpha2"):
         page.evaluate("m => setStyle(m)", mode)
         page.wait_for_function("m => motionTheme() === m", arg=mode)
         page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")

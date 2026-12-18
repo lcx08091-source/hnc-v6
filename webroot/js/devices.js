@@ -982,7 +982,7 @@ function deviceTint(d) {
   return d.blocked ? 'blocked' : d.online ? ((d.limitOn || d.hasDelay) ? 'shaped' : (num(d.rx) + num(d.tx) > 524288 ? 'active' : 'online')) : 'offline';
 }
 function devCard(d) {
-  var r = bps(d.rx), t = bps(d.tx), open = !wide() && S.open[d.mac], closing = !open && !wide() && S.closingAt && Date.now() - (S.closingAt[d.mac] || 0) < 800;
+  var r = bps(d.rx), t = bps(d.tx), open = !wide() && S.open[d.mac], closing = !open && !wide() && S.closingUntil && S.closingUntil[d.mac] > Date.now();
   var meta = d.online ? esc(d.idShort || d.vendor || '在线') :
     (d.idShort ? esc(d.idShort) + ' · ' : '') + '<span data-offline-seen>' + esc(offlineDeviceText(d)) + '</span>';
   var tintState = deviceTint(d), apps = appsLine(d);
@@ -991,8 +991,8 @@ function devCard(d) {
     '<button class="dev-h" data-act="toggle-dev" aria-expanded="' + !!open + '"><span class="check">' + ico('check') + '</span>' +
       '<span class="av">' + d.icon + '<span class="dot ' + (d.blocked ? 'blocked' : d.online ? 'online' : 'offline') + '"></span></span>' +
       '<span class="dev-info"><span class="dev-name"><span class="nm">' + esc(d.name) + '</span>' + badges(d) + '</span>' +
-        '<span class="dev-meta mono" style="display:block">' + esc(d.ip || '—') + '<span class="dev-address"> · ' + macEsc + '</span></span>' +
-        '<span class="dev-meta' + (d.online ? ' extra' : '') + '" style="display:block">' + meta + '<span id="ct-' + macId + '">' + connCountText(d) + '</span><span id="oh-' + macId + '"></span><span id="mu-' + macId + '"></span></span>' +
+        '<span class="dev-meta mono">' + esc(d.ip || '—') + '<span class="dev-address"> · ' + macEsc + '</span></span>' +
+        '<span class="dev-meta' + (d.online ? ' extra' : '') + '">' + meta + '<span id="ct-' + macId + '">' + connCountText(d) + '</span><span id="oh-' + macId + '"></span><span id="mu-' + macId + '"></span></span>' +
         '<span class="dev-apps" data-apps' + (apps ? '' : ' hidden') + '>' + apps + '</span>' +
       '</span>' +
       (S.devicesStale || S.rulesStale ? '<span class="dev-rate"><span class="off">待刷新</span></span>' : d.online ? '<span class="dev-rate num"><span class="d">↓ <b data-rx>' + r.v + '</b> ' + r.u + '</span><span class="u">↑ <b data-tx>' + t.v + '</b> ' + t.u + '</span>' + ico(wide() ? 'right' : 'chev', 'chev') + '</span>'
@@ -1217,7 +1217,7 @@ function renderDevices(anim1) {
       '<button type="button" class="press direct-tool" data-act="quick-health" aria-label="省电体检">体检</button>' +
       '<button type="button" class="press" data-act="fold" data-key="gops" aria-label="全局操作" aria-controls="gops" aria-expanded="' + !!S.open.gops + '">操作' + ico('chev') + '</button></div></div>' +
     '<div class="device-query"><label class="search">' + ico('search') + '<input id="q" type="search" aria-label="搜索设备、IP、MAC" placeholder="名称 / IP / MAC" value="' + esc(S.q) + '" autocomplete="off"></label>' +
-      '<div class="dd"><button class="dd-btn press" data-act="dd" aria-label="设备过滤：' + esc(fl[2]) + '"><span>' + fl[1] + '</span>' + ico('chev') + '</button><div class="dd-menu">' +
+      '<div class="dd"><button class="dd-btn press" data-act="dd" aria-controls="device-filter" aria-expanded="false" aria-label="设备过滤：' + esc(fl[2]) + '"><span>' + fl[1] + '</span>' + ico('chev') + '</button><div id="device-filter" class="dd-menu">' +
       FILTERS.map(function (f) { return '<button data-filter="' + f[0] + '" class="' + (f[0] === S.filter ? 'on' : '') + '">' + f[1] + ico('check') + '</button>'; }).join('') + '</div></div></div>' +
     '<div class="quick-pills" data-optic="track" id="qpill-bar" role="group" aria-label="筛选设备"></div>' +
     '<div class="device-tally" aria-live="polite"><span id="list-on">' + on + '</span> 在线 · <span id="list-count">' + devListCount() + '</span></div></section>' +
@@ -1300,24 +1300,45 @@ function devListCount() {
   var count = visibleDevs().length;
   return (count < S.devices.length ? '显示 ' + count + ' / ' : '') + '共 ' + S.devices.length;
 }
-function renderDevList(animate) {
+function renderDevList(animate, options) {
   if (S.fgMac) refreshFgReason();
   var list = $('#dev-list'); if (!list) return;
   var count = $('#list-count'); if (count) count.textContent = devListCount();
-  var before = {}, flip = !animate && motionOn() && !(S.scrollBusyUntil > performance.now()) && list.firstElementChild;
-  if (flip) $$('#dev-list > .dev').forEach(function (c) { before[c.getAttribute('data-dev')] = c.getBoundingClientRect().top; });
+  var before = {}, flip = !animate && !(options && options.entering) && motionOn() &&
+    !(S.scrollBusyUntil > performance.now()) && list.firstElementChild;
+  if (flip || animate) {
+    var previous = $$('#dev-list > .dev');
+    if (flip) previous.forEach(function (c) { before[c.getAttribute('data-dev')] = c.getBoundingClientRect().top; });
+    // Search and quick filters can interrupt one another before the
+    // next frame. Retire any old row move before starting a stagger.
+    previous.forEach(function (c) { if (c._moveRow) { c._moveRow.cancel(); c._moveRow = null; } });
+  }
   // 卡片元素复用 → 正在输入的框、焦点、光标位置天然保留(此前整表 innerHTML 要先快照再还原)
   morph(list, devListHtml()); watchDeviceRows(); syncDirtyBwControls(list); placeSegs(list); paintOnlineHours(); paintSimBanner();
   var lo = $('#list-on'); if (lo) lo.textContent = S.devicesStale || S.rulesStale || !S.devLoaded ? '—' : (S.hotspot.active === false && !simOn()) ? 0 : S.devices.filter(function (d) { return d.online; }).length;
   var lf = $('#list-hs-flows'); if (lf) lf.textContent = devHotspotFlows();
   if (wide()) { var sd = $('#dev-side'); if (sd) { morph(sd, devSide()); syncDirtyBwControls(sd); placeSegs(sd); } }
   if (animate) { stagger(list); return; }
-  if (flip) $$('#dev-list > .dev').forEach(function (c) {
-    var m = c.getAttribute('data-dev'), y0 = before[m];
-    if (y0 == null) { anim(c, [{ opacity: 0 }, { opacity: 1 }], { duration: 220, easing: 'ease-out' }); return; }
-    var dy = y0 - c.getBoundingClientRect().top;
-    if (Math.abs(dy) > 2) anim(c, [{ transform: 'translateY(' + dy.toFixed(1) + 'px)' }, { transform: 'none' }], { duration: 320, easing: EASE.soft });
-  });
+  if (flip) {
+    var rows = $$('#dev-list > .dev'), changed = rows.length !== previous.length ||
+      rows.some(function (c) { return before[c.getAttribute('data-dev')] == null; });
+    var positions = rows.map(function (c) { return c.getBoundingClientRect(); });
+    rows.forEach(function (c, i) {
+      var y0 = before[c.getAttribute('data-dev')], r = positions[i];
+      if (r.bottom < 0 || r.top > innerHeight) return;
+      if (c._entrance && c._entrance.playState === 'running') return;
+      var dy = y0 == null ? 6 : y0 - r.top;
+      if (Math.abs(dy) < 2) return;
+      // 筛选后原位置可能已在收起的面板外。只在行内接续，保留整块底材和边缘。
+      if (changed || Math.abs(dy) > Math.min(148, r.height * 1.3)) {
+        c._moveRow = anim($('.dev-h', c), [
+          { translate: '0 ' + clamp(dy, -6, 6) + 'px', opacity: .38 }, { translate: '0 0', opacity: 1 }
+        ], { duration: 240, easing: EASE.soft });
+      } else {
+        c._moveRow = anim(c, [{ translate: '0 ' + dy.toFixed(1) + 'px' }, { translate: '0 0' }], { duration: 320, easing: EASE.soft });
+      }
+    });
+  }
 }
 function paintHero(tw) {
   var isSim = simOn(), heroOff = S.hotspot.active === false && !isSim;

@@ -208,7 +208,7 @@
 }
 :root[data-glass="frosted"] .header :is(.hbtn,#sig-pill,#mode-pill) {
   border-radius:10px;
-  color:var(--text-1);
+  color:var(--rf-tone,var(--text-1));
   background:none;
   box-shadow:none;
 }
@@ -234,6 +234,11 @@
   height:60px;
   bottom:env(safe-area-inset-bottom,0px);
   --nav-inset:5px;
+}
+:root[data-glass="frosted"] .tabbar::before {
+  content:"";position:absolute;inset:0;pointer-events:none;border-radius:inherit;
+  -webkit-backdrop-filter:var(--fr-preblur,blur(3px));
+  backdrop-filter:var(--fr-preblur,blur(3px));
 }
 :root[data-glass="frosted"] .tabbar-bg {
   bottom:calc(-1 * env(safe-area-inset-bottom,0px));
@@ -612,7 +617,7 @@
   background:var(--input);
 }
 :root[data-glass="frosted"] #aseg-body > .sec,
-:root[data-glass="frosted"] #apps-sub > .sec,
+:root[data-glass="frosted"] #apps-sub > :is(.sec,.dsec),
 :root[data-glass="frosted"] #p-settings .set-top-meta {
   border-radius:14px;
   background:var(--card);
@@ -1020,11 +1025,11 @@
 }
 :root.lowfx[data-glass="frosted"] {
   --card:var(--card-solid); --card-2:var(--card-solid); --fr-list:var(--card-solid);
-  --fr-window:none; --fr-raised:none; --fr-toolbar:none;
+  --fr-window:none; --fr-raised:none; --fr-toolbar:none; --fr-preblur:none;
 }
 @media(prefers-reduced-transparency:reduce) {
   :root[data-glass="frosted"] {
     --card:var(--card-solid); --card-2:var(--card-solid); --fr-list:var(--card-solid);
-    --fr-window:none; --fr-raised:none; --fr-toolbar:none;
+    --fr-window:none; --fr-raised:none; --fr-toolbar:none; --fr-preblur:none;
   }
 }

@@ -34,6 +34,16 @@
   // Two cached capsule profiles suffice for all the small controls. The
   // image is a field of offsets, never a snapshot of the wallpaper or UI.
   // Chromium resolves SourceGraphic against the moving track underneath.
+  let lensDepth = 12;
+  function tune(variant, params) {
+    const rate = variant==='pure' ? .51 : variant==='dew' ? 1.18 : 1;
+    const strength = 12*Math.min(1.45,rate*params.thickness*params.refraction);
+    if (strength===lensDepth) return;
+    lensDepth = strength;
+    for (const layer of symbols.querySelectorAll('feDisplacementMap')) {
+      layer.setAttribute('scale',lensDepth.toFixed(3));
+    }
+  }
   function contactFilter(type) {
     const id = 'hnc-fluid-' + type;
     if (document.getElementById(id)) return true;
@@ -66,15 +76,198 @@
     filter.setAttribute('width','1'); filter.setAttribute('height','1');
     filter.setAttribute('color-interpolation-filters','sRGB');
     filter.innerHTML = '<feImage preserveAspectRatio="none" result="normals"/>' +
-      '<feDisplacementMap in="SourceGraphic" in2="normals" xChannelSelector="R" yChannelSelector="G" scale="12"/>';
+      '<feDisplacementMap in="SourceGraphic" in2="normals" xChannelSelector="R" yChannelSelector="G" scale="'+lensDepth.toFixed(3)+'"/>';
     filter.firstElementChild.setAttribute('href',field.toDataURL());
     symbols.querySelector('defs').appendChild(filter);
     return true;
   }
 
-  // Keep the browser's range drag, keyboard operation and switch semantics.
-  // This visual spring never captures a pointer or writes a control value.
-  let contact = null, pointer = null;
+  // Both kinds of rail move one piece of glass under stationary labels.
+  // Read the currently presented bounds before cancelling the old trip,
+  // then sample the same spring as the dock on the compositor. Keeping
+  // the final width in layout avoids reflowing the track on every frame.
+  const rolling = new Map(), interval = .018;
+  const center = box => box.x + box.width / 2;
+  function pose(base, dx, sx, sy) {
+    return 'translate3d('+dx.toFixed(3)+'px,0,0) '+base+' scale('+sx.toFixed(4)+','+sy.toFixed(4)+')';
+  }
+  function takeVelocity(rail) {
+    const prior = rail._sweep, speeds = rolling.get(prior);
+    if (!prior) return 0;
+    const velocity = speeds && speeds[Math.round(prior.currentTime/(interval*1000))] || 0;
+    prior.cancel();
+    rail._sweep = null;
+    rolling.delete(prior);
+    return velocity;
+  }
+  function sweep(rail, cap, before) {
+    let v = takeVelocity(rail);
+    if (drag && drag.spring && drag.rail === rail) v = drag.spring.v;
+    const box = cap.getBoundingClientRect();
+    if (!before.width || !box.width || !box.height) return box;
+    // A quick filter has its own label/count width. Hand over the active
+    // displacement map without restarting the press spring.
+    if (cap !== contact && contact && rail.contains(contact)) {
+      clearCap();
+      contact = cap;
+      activate('segment');
+    }
+    const base = cap.style.transform, dx = center(before)-center(box);
+    const w = before.width / box.width, h = before.height / box.height;
+    if (Math.abs(dx)<.2 && Math.abs(w-1)<.003 && Math.abs(h-1)<.003 && Math.abs(v)<4) return box;
+    const {k,c} = themePhys().lens, dt = interval / motionParams.speed;
+    const frames = [], velocities = [];
+    let pos = {x:dx,v:clamp(v,-1250,1250)}, ratio = {x:1,v:0};
+    // Lab presets can produce heavily overdamped motion. Keep sampling
+    // to rest in that case too, so the last frame doesn't snap into place.
+    for (let i=0; i<160; i++) {
+      const rate = Math.tanh(Math.abs(pos.v) / (box.width * 14));
+      const strain = i ? rate * .14 * motionParams.stretch : 0;
+      const sx = 1 + (w-1)*ratio.x + strain, sy = 1 + (h-1)*ratio.x - .45*strain;
+      frames.push({transform:pose(base,pos.x,sx,sy)});
+      velocities.push(pos.v);
+      if (i>10 && Math.abs(pos.x)<.2 && Math.abs(pos.v)<4 && Math.abs(ratio.x)<.003) break;
+      pos = advanceSpring(pos.x,pos.v,0,k,c,dt);
+      ratio = advanceSpring(ratio.x,ratio.v,0,k,c,dt);
+      const stop = clamp(pos.x,Math.min(dx,0)-3,Math.max(dx,0)+3);
+      if (pos.x!==stop) {
+        pos = {x:stop,v:0};
+        if (stop*dx<=0) ratio = {x:-.025,v:0};
+      }
+    }
+    frames.push({transform:pose(base,0,1,1)});
+    const travel = anim(cap,frames,{duration:velocities.length*interval*1000,easing:'linear'});
+    if (travel) {
+      rail._sweep = travel;
+      rolling.set(travel,velocities);
+      travel.oncancel = travel.onfinish = () => {
+        rolling.delete(travel);
+        if (rail._sweep === travel) rail._sweep = null;
+      };
+    }
+    return box;
+  }
+
+  // If the filter row overflows, the native horizontal scroller takes
+  // precedence. ResizeObserver also covers font and orientation changes.
+  let filters, firstFilter;
+  const filterSize = typeof ResizeObserver === 'function' && new ResizeObserver(() => {
+    const first = filters.firstElementChild, last = filters.lastElementChild;
+    if (!first) return;
+    // offsetWidth excludes the travelling lens, which can briefly extend
+    // past the end stop while the selected button changes its count.
+    const width = last.offsetLeft+last.offsetWidth-first.offsetLeft;
+    filters.toggleAttribute('data-slide',width>0 && width<=filters.clientWidth);
+  });
+  function observeFilters(rail) {
+    if (!filterSize || (filters === rail && firstFilter===rail.firstElementChild)) return;
+    filters = rail;
+    firstFilter = rail.firstElementChild;
+    filterSize.disconnect();
+    filterSize.observe(rail);
+    for (const btn of rail.children) filterSize.observe(btn);
+  }
+  // Sliding a navigation control changes a view once, through its normal
+  // click handler. Configuration and network actions remain tap-only.
+  const views = new Set(['apps-sub','aseg','range','hist','pu-period','dflt','dev-tab',
+    'connv','fgdays','eval-days','set-lv','v6-tab','v6-host-mode','v6-host-period',
+    'v6-host-net','v6-sc-scope']);
+  let contact = null, pointer = null, drag = null, consumed = null;
+  const blocked = el => !el || !!el.closest(':disabled,[aria-disabled=true],.pending,.busy,[inert]');
+  function moveChoice(e, peek) {
+    if (!drag || e.pointerId !== pointer) return;
+    const d = drag, dx = e.clientX-d.x, dy = e.clientY-d.y;
+    if (!d.rail) {
+      // Native range dragging remains in control of its value. The lens
+      // leans slightly under lateral pressure and straightens on release.
+      const strain = Math.tanh((e.clientX-d.last)/9);
+      d.last = e.clientX;
+      lean.go(0,clamp(lean.v + strain*18,-30,30));
+      return;
+    }
+    if (!peek && !d.dragged) {
+      if (Math.abs(dx)<7 || Math.abs(dx)<Math.abs(dy)*1.25) return;
+      d.dragged = true;
+      try { d.rail.setPointerCapture(pointer); } catch (_) {}
+    }
+    if (!d.spring) {
+      if (!contact.isConnected || blocked(d.rail) || !d.rail.hasAttribute('data-slide')) return;
+      const initial = contact.getBoundingClientRect();
+      const velocity = takeVelocity(d.rail);
+      d.items = Array.from(d.rail.querySelectorAll('button'), btn => ({btn,box:btn.getBoundingClientRect()}))
+        .filter(item => item.box.width);
+      if (!d.items.length) return;
+      d.box = contact.getBoundingClientRect();
+      d.base = contact.style.transform;
+      if (!d.box.width) return;
+      d.rail.setAttribute('data-sliding','');
+      d.spring = new Spring({k:3900,c:112}, x => {
+        const speed = Math.tanh(Math.abs(d.spring.v)/1200)*motionParams.stretch;
+        const i = d.items.findIndex(item => center(item.box)>=x);
+        const right = d.items[i===-1 ? d.items.length-1 : i].box;
+        const left = i>0 ? d.items[i-1].box : right;
+        const t = (x-center(left))/Math.max(1,center(right)-center(left));
+        const scale = (left.width+(right.width-left.width)*t)/d.box.width;
+        contact.style.transform = pose(d.base,x-center(d.box),scale+.14*speed,1-.055*speed);
+      });
+      d.spring.x = center(initial);
+      d.spring.v = clamp(velocity,-1250,1250);
+      // Keep the exact presented frame until the next spring tick, even
+      // when re-grabbing a lens halfway between unequal-width stops.
+      contact.style.transform = pose(d.base,d.spring.x-center(d.box),
+        initial.width/d.box.width, initial.height/d.box.height);
+    }
+    const last = d.items[d.items.length-1];
+    const x = clamp(e.clientX,center(d.items[0].box),center(last.box));
+    const slot = d.items.find(item => x<=item.box.right) || last;
+    const next = slot.btn;
+    d.spring.go(peek ? center(slot.box) : x);
+    if (d.over !== next) {
+      if (d.over) d.over.removeAttribute('data-over');
+      d.over = next;
+      d.over.setAttribute('data-over','');
+    }
+  }
+  function finishChoice(e) {
+    const d = drag;
+    if (d && d.spring) {
+      d.releasing = true;
+      d.spring.stop();
+      d.rail.removeAttribute('data-sliding');
+      d.over.removeAttribute('data-over');
+      const cap = contact;
+      if (e && e.type==='pointerup' && d.dragged) {
+        consumed = {rail:d.rail, id:e.pointerId};
+        const r = d.rail.getBoundingClientRect();
+        if (d.over.isConnected && !blocked(d.over) && !d.over.classList.contains('on') &&
+            e.clientY>=r.top-10 && e.clientY<=r.bottom+10 && e.clientX>=r.left-10 && e.clientX<=r.right+10) {
+          d.over.click();
+        }
+      }
+      // A cancelled swipe or a return to the original slot has no click
+      // to place the indicator. Restore its anchor and coast back to rest.
+      if (d.on.classList.contains('on')) {
+        const before = e && cap.getBoundingClientRect();
+        cap.style.transform = d.base;
+        if (before && cap.isConnected) sweep(d.rail,cap,before);
+      } else if (cap.classList.contains('qpill-fill')) cap.style.transform = d.base;
+    }
+    drag = null;
+  }
+  window.addEventListener('click', e => {
+    if (!consumed || !e.isTrusted || !e.detail || !consumed.rail.contains(e.target)) return;
+    if (e.pointerId>0 && consumed.id!==e.pointerId) return;
+    consumed = null;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+  },true);
+  const lean = new Spring({k:750,c:32}, x => {
+    if (!contact) return;
+    const slip = clamp(x,-1,1)*motionParams.stretch;
+    contact.style.setProperty('--lean',slip.toFixed(3));
+    contact.style.setProperty('--strain',Math.abs(slip).toFixed(3));
+  });
+  lean.eps = .005;
   const press = { k:1050, c:48 }, release = { k:555, c:32 };
   const lift = new Spring(press, x => {
     if (contact) contact.style.setProperty('--lift',clamp(x,-.1,1.16).toFixed(3));
@@ -82,45 +275,103 @@
     if (!lift.to) resetContact();
   });
   lift.eps = .003;
-  function resetContact() {
-    if (!contact) return;
-    lift.stop();
-    lift.x = lift.v = 0;
+  // morphAttrs may replace the whole style attribute during a live poll.
+  // Restore only the short-lived optical state, never a checked value.
+  const lens = {sync() {
+    if (lens.type) contact.setAttribute('data-contact',lens.type);
+    lift.onFrame(lift.x);
+    if (lean.x) lean.onFrame(lean.x);
+    if (drag && drag.spring && !drag.releasing) {
+      const d = drag;
+      d.rail.setAttribute('data-sliding','');
+      // Sibling label attributes are reconciled after the thumb.
+      Promise.resolve().then(() => {
+        if (drag===d && d.over) d.over.setAttribute('data-over','');
+      });
+    }
+  }};
+  function activate(type) {
+    lens.type = contactFilter(type) ? type : '';
+    contact._hncContact = lens;
+    lens.sync();
+  }
+  function clearCap() {
+    if (contact._hncContact === lens) delete contact._hncContact;
     contact.removeAttribute('data-contact');
     contact.style.removeProperty('--lift');
+    contact.style.removeProperty('--lean');
+    contact.style.removeProperty('--strain');
+  }
+  function resetContact() {
+    if (!contact) return;
+    finishChoice(null);
+    lift.stop();
+    lean.stop();
+    lean.x = lean.v = 0;
+    lift.x = lift.v = 0;
+    clearCap();
     contact = pointer = null;
   }
   function releaseContact(e) {
     if (pointer !== e.pointerId) return;
+    if (drag && drag.dragged && e.type==='pointerup') moveChoice(e);
     pointer = null;
     if (!contact.isConnected || !fxOn('press')) return resetContact();
+    finishChoice(e);
     // A quick tap can finish before the first animation frame.
-    const kick = e.type==='pointerup' && lift.x<.1 ? 22 : null;
-    lift.go(0,kick,release);
+    if (e.type==='pointerup') lift.go(0,lift.x<.1 ? 25 : null,release);
+    else lift.go(0,0,press);
   }
   const passive = {capture:true,passive:true};
   const reducedTransparency = matchMedia('(prefers-reduced-transparency: reduce)');
+  const canLift = () => root.dataset.glass==='liquid' && !lowFx() && fxOn('press') &&
+    !root.hasAttribute('data-optics-lite') && !reducedTransparency.matches;
+  // Building the two normal fields can cost the first touch a frame. Use
+  // spare time after first paint, with on-demand creation as the fallback.
+  if (window.requestIdleCallback) {
+    for (const shape of ['segment','knob']) {
+      requestIdleCallback(deadline => {
+        if (!document.hidden && deadline.timeRemaining()>5 && canLift()) contactFilter(shape);
+      });
+    }
+  }
   document.addEventListener('pointerdown', e => {
-    if (root.dataset.glass!=='liquid' || e.isPrimary===false || e.button!==0 ||
-        lowFx() || !fxOn('press') || root.hasAttribute('data-optics-lite') ||
-        reducedTransparency.matches) return;
+    consumed = null;
+    if (e.isPrimary===false || e.button!==0 || !canLift()) return;
     const el = evEl(e);
-    const target = el && el.closest && el.closest('.toggle,.appearance-range,.seg button');
-    if (!target || target.matches(':disabled,[aria-disabled=true],.pending')) return;
-    const segment = target.closest('.seg');
-    const cap = segment ? segment.querySelector('.thumb') : target;
+    const target = el && el.closest && el.closest('.toggle,.appearance-range,.seg button,.qpill');
+    if (blocked(target)) return;
+    const segment = target.closest('.seg,.quick-pills');
+    const cap = segment ? segment.querySelector('.thumb,.qpill.on .qpill-fill') : target;
     if (!cap) return;
-    if (cap !== contact) resetContact();
+    if (cap !== contact || pointer!==null) resetContact();
     contact = cap;
     pointer = e.pointerId;
     const type = segment ? 'segment' : 'knob';
-    if (contactFilter(type)) contact.setAttribute('data-contact',type);
+    activate(type);
+    const on = segment && segment.querySelector('button.on');
+    drag = !segment || (on && segment.hasAttribute('data-slide')) ?
+      {x:e.clientX,y:e.clientY,last:e.clientX,rail:segment,on} : null;
+    // Preview the touched option, not the old selection. The original
+    // button still owns an ordinary tap, even with reduced frame rates.
+    if (drag && on && on!==target) moveChoice(e,true);
     lift.go(1,null,press);
   }, passive);
+  window.addEventListener('pointermove',moveChoice,passive);
   window.addEventListener('pointerup',releaseContact,passive);
   window.addEventListener('pointercancel',releaseContact,passive);
   window.addEventListener('blur',resetContact);
-  document.addEventListener('visibilitychange',resetContact);
+  function stopMotion() {
+    consumed = null;
+    resetContact();
+    for (const effect of rolling.keys()) effect.cancel();
+    rolling.clear();
+  }
+  document.addEventListener('visibilitychange',stopMotion);
+  if (reducedTransparency.addEventListener) reducedTransparency.addEventListener('change',stopMotion);
+  new MutationObserver(() => {
+    if (!canLift()) stopMotion();
+  }).observe(root,{attributes:true,attributeFilter:['class','data-glass','data-optics-lite']});
 
   // Paint the default scene at source resolution. One scene for the
   // viewport, independent of the number, positions or shapes of glass panels.
@@ -151,34 +402,32 @@
       ctx.fillRect(-30,-30,60,60);
       ctx.restore();
     }
-    const mix=(night,day)=>dark?night:day;
-    paint('',[[0,mix('#2a76b5','#6db4fc')],[.58,mix('#0e3c76','#bcdcfa')],[1,mix('#071c45','#e8f6ff')]],-.62,403,310,490,278);
-    paint('',[[0,mix('#4dcdef','#b9fdff')],[.48,mix('#0c85d7','#92ecff')],[.79,mix('#1637a0a0','#72acff8e')],[1,'#1f6bda00']],-1.14,36,308,292,104);
-    const top='M-30 354C10 354 96 290 125 229S162 93 225 36C288 -21 344 -58 440 -45V864H-30Z';
-    paint(top,[[0,mix('#031532','#4583f4')],[.5,mix('#081f55','#699dfe')],[.8,mix('#183a8a','#c5e0ff')],[1,mix('#3f94d6','#edfdff')]],-.73,321,221,339,222);
-    const sweep='M-15 426C72 409 117 340 184 238C218 187 285 101 418 74V864H-15Z';
-    paint(sweep,[[0,mix('#0b1e51','#7a76e5')],[.29,mix('#173590','#9494fa')],[.68,mix('#4098eb','#abcafa')],[.91,mix('#9bd8fb','#fff3db')],[1,mix('#bcdafc','#fff5db')]],-.91,317,310,343,137);
-    paint(sweep,[[0,mix('#ffa486','#ff9387')],[.37,mix('#ff806bbe','#ffb78fce')],[1,'#ff85cc00']],-.72,340,89,227,149);
-    const arc='M-30 477C55 460 123 432 170 365C249 252 261 208 410 158L410 865H-30Z';
-    paint(arc,[[0,mix('#061a51','#5587dc')],[.44,mix('#162a7e','#729ee5')],[.68,mix('#5552ae','#8ba8fc')],[.92,mix('#ee8a84','#ffbb9f')],[1,mix('#ffc59d','#ffeabf')]],-.83,287,448,349,161);
-    const crest='M-25 397C91 365 218 461 317 346C348 310 384 300 414 295V873H-25Z';
-    paint(crest,[[0,mix('#060e32','#2950c8')],[.56,mix('#101959','#467de4')],[.87,mix('#554788','#c2beff')],[1,mix('#e3a1b6','#ffe0e7')]],-.23,180,654,462,265);
-    paint(crest,[[0,mix('#a5edf7','#dfffff')],[.41,mix('#389ae2','#87eafd')],[1,'#7c64ec00']],.36,-31,411,321,142);
-    const sea='M-20 417C120 437 138 548 296 484C341 466 398 406 418 402V869H-20Z';
-    paint(sea,[[0,mix('#060e3a','#639fff')],[.55,mix('#193d87','#afddff')],[.84,mix('#5d91d4','#d1fff9')],[1,mix('#728de7','#fff4fc')]],-.42,240,787,421,259);
-    const base='M-25 495C71 511 167 681 445 519V882H-25Z';
-    paint(base,[[0,mix('#051f50','#657ae6')],[.45,mix('#12377c','#7daafb')],[.74,mix('#1858b8','#99d0ff')],[1,mix('#d094ae','#e4edff')]],.42,160,756,365,221);
-    paint(base,[[0,mix('#ff7c76','#ff9d89')],[.42,mix('#f57ec2a6','#fbcf93c4')],[1,'#9483f500']],-.84,394,539,242,162);
+    // Broad arcs of daylight cross the middle band. Keep the top-left and
+    // lower edge quiet so that title text and navigation have a stable value.
+    const hue=(night,day)=>dark?night:day;
+    paint('',[[0,hue('#344c51','#d8fffa')],[.62,hue('#20282f','#e5f0fc')],[1,hue('#101218','#f2f3f6')]],-.5,365,230,391,400);
+    paint('',[[0,hue('#8e9e9b','#b3ebdb')],[.58,hue('#455466','#b8d8ed')],[1,hue('#4c5a6600','#adbee500')]],-1,89,402,338,144);
+    const high='M-30 465C51 431 89 289 138 194C201 71 290 48 427 -24V868H-30Z';
+    paint(high,[[0,hue('#0e171c','#c0d7f0')],[.72,hue('#253034','#b6e2eb')],[.86,hue('#497675','#8ed9da')],[1,hue('#7fb5b1','#cef4e7')]],-.65,387,334,342,251);
+    paint(high,[[0,hue('#445950','#f7d4aa')],[1,hue('#3f444800','#fae1c300')]],-.6,337,55,220,172);
+    const crest='M-35 372C48 380 127 360 181 288C235 215 288 147 433 138V873H-35Z';
+    paint(crest,[[0,hue('#17181e','#c2c8e1')],[.49,hue('#3a3745','#c9bee4')],[.75,hue('#716477','#dfc4dd')],[1,hue('#cdada2','#ffe8d1')]],-.79,344,439,390,244);
+    paint(crest,[[0,hue('#699798','#e0fcfc')],[.43,hue('#3c686e','#9de1e1')],[1,hue('#57868700','#91cfcd00')]],.52,6,378,297,123);
+    const ridge='M-27 421C82 408 147 505 240 463C311 430 371 312 429 313V867H-27Z';
+    paint(ridge,[[0,hue('#17181c','#d5d8f0')],[.48,hue('#26303a','#bfd6ee')],[.8,hue('#4b6675','#addfee')],[1,hue('#749799','#e3fbf5')]],-.44,273,683,414,231);
+    paint(ridge,[[0,hue('#ba8c79','#fff0d8')],[.5,hue('#814f4085','#f6d4c5a9')],[1,hue('#76432400','#ffe8d100')]],-.38,423,322,350,246);
+    const low='M-31 481C128 462 241 653 425 481V880H-31Z';
+    paint(low,[[0,hue('#0d0e15','#d1ddf3')],[.52,hue('#171e27','#c0cfee')],[.91,hue('#42455b','#c8c7e3')],[1,hue('#a49297','#ffede1')]],.27,126,805,409,282);
     scene.replaceChildren(node);
   }
   let resizeFrame;
   window.addEventListener('resize',()=>{
+    if (drag && drag.rail) resetContact();
     cancelAnimationFrame(resizeFrame);
     resizeFrame=requestAnimationFrame(background);
   });
   background();
   new MutationObserver(() => {
-    if (root.dataset.glass!=='liquid') resetContact();
     background();
     requestAnimationFrame(() => { if (S.page === 'devices') drawSpark(); });
   }).observe(root,{attributes:true,attributeFilter:['data-theme','data-style','data-glass','data-wp-ready']});
@@ -209,7 +458,7 @@
           ' '+(b-step/3).toFixed(2)+' '+(y(data[i])-tangent(i)/3).toFixed(2)+' '+b+' '+y(data[i]);
       }
       const dot = idx < first ? '' : '<circle cx="'+x(idx)+'" cy="'+y(data[idx-first])+'" r="3.5" stroke="var(--card-solid)" stroke-width="1.4" fill="currentColor"/>';
-      return '<g class="line-'+channel+'"><linearGradient id="lg-'+channel+'" x1="0" x2="0" y1="0" y2="1"><stop stop-color="currentColor" stop-opacity=".34"/><stop offset="1" stop-color="currentColor" stop-opacity=".015"/></linearGradient>'+
+      return '<g class="line-'+channel+'"><linearGradient id="lg-'+channel+'" x1="0" x2="0" y1="0" y2="1"><stop stop-color="currentColor" stop-opacity="var(--plot-opacity,.25)"/><stop offset="1" stop-color="currentColor" stop-opacity=".015"/></linearGradient>'+
         '<path d="'+path+'V72H'+x(first)+'Z" fill="url(#lg-'+channel+')"/><path d="'+path+'" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>'+dot+'</g>';
     }
     const marker=position === null ? '' : '<path d="M'+x(idx)+' 0V72" stroke="var(--text-2)" stroke-dasharray="2 3"/>';
@@ -240,5 +489,5 @@
   document.addEventListener('lostpointercapture',()=>{
     if (position!==null) {position=null;drawSpark()}
   });
-  window.HNCLiquid={spark:plot};
+  window.HNCLiquid={spark:plot,contactFilter,tune,sweep,observeFilters,canSlide:s=>views.has(s.dataset.seg)};
 })();

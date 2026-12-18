@@ -3,10 +3,91 @@
 python tools/ui_mock/check_lab.py preview.html output-directory
 """
 import argparse
+import base64
 import json
 from pathlib import Path
 
-from check_matrix import launch, open_preview, sync_playwright
+from check_matrix import SKINS, launch, open_preview, sync_playwright
+
+
+def check_appearance(page, folder):
+    """Compare the layered and legacy materials from one paused device list."""
+    initial = page.evaluate("HNCLab.snapshot()")
+    wp = page.evaluate("S.wpId")
+    assert page.locator("#lab-style option").evaluate_all("a=>a.map(o=>o.value)") == SKINS
+    ids = page.evaluate("(window.__HNC_USER_WALLPAPERS || []).map(x=>x.id)")
+    assert page.locator("#lab-scenes button").count() == len(ids)
+    if ids:
+        # A custom import is decoded asynchronously by the production UI.
+        # A quick wallpaper button must not stay selected after it finishes.
+        encoded = page.evaluate("HNCLab.probeImage('bands',180,360).toDataURL().split(',')[1]")
+        page.locator("#wp-file").set_input_files({
+            "name": "scene.png", "mimeType": "image/png", "buffer": base64.b64decode(encoded)
+        })
+        page.wait_for_function("""() => S.wpId==='custom' && document.querySelector('#lab-bg').value==='custom' &&
+          !document.querySelector('#lab-scenes button[aria-pressed=true]')""")
+        for key in reversed(ids):
+            btn = page.locator(f"#lab-scenes button[data-scene={key}]")
+            btn.tap()
+            page.wait_for_function("id=>S.wpId===id && document.documentElement.dataset.wpReady==='1'", arg=key)
+            assert btn.get_attribute("aria-pressed") == "true"
+            assert btn.locator("img").evaluate("img=>img.decode().then(()=>img.naturalWidth>0)")
+        assert page.evaluate("S.wpId") == wp
+    for key in ("frosted", "default", "cyber", "liquid"):
+        page.locator("#lab-style").select_option(key)
+        assert page.evaluate("motionTheme()") == key
+        assert page.locator("#lab-scope").is_visible() == (key == "liquid")
+        assert page.locator("[data-adjust=tint]").is_enabled() == (key in ("liquid", "frosted"))
+    switch = page.locator("#lab-alpha2").bounding_box()
+    page.tap("#lab-alpha2")
+    page.wait_for_function("""() => motionTheme()==='alpha2' && S.style==='alpha2' &&
+      document.documentElement.dataset.style==='alpha2' && !document.documentElement.hasAttribute('data-glass') &&
+      !document.querySelector('#hnc-optics,[data-refract]')""")
+    assert page.locator("#lab-style").input_value() == "alpha2"
+    assert abs(page.locator("#lab-liquid").bounding_box()["y"] - switch["y"]) < 1
+    assert page.is_hidden("#lab-recipe") and page.is_hidden("#lab-scope")
+    if ids:
+        blur = page.locator("#lab-wall-blur")
+        assert blur.input_value() == "8"
+        blur.press("End")
+        assert page.evaluate("S.wpBlurManual && S.wpBlur===24")
+        page.tap("#lab-wall-reset")
+        assert page.evaluate("!S.wpBlurManual && S.wpBlur===8")
+        assert blur.input_value() == "8"
+    page.tap("#lab-invert")
+    assert page.locator("#lab-mode").input_value() == "dark"
+    assert page.get_by_role("button", name="切到浅色", exact=True).count() == 1
+    # The reference Alpha 2 screenshot uses daylight. The switch itself
+    # preserves whichever appearance the reviewer is comparing.
+    page.tap("#lab-invert")
+    assert page.locator("#lab-mode").input_value() == "light"
+    page.locator("[data-adjust=tint]").press("ArrowRight")
+    assert page.evaluate("S.glassTint") == initial["tint"] + 1
+    page.locator("[data-adjust=tint]").press("ArrowLeft")
+    legacy = page.evaluate("HNCLab.snapshot()")
+    assert legacy["tint"] == initial["tint"]
+    assert legacy["style"] == "alpha2" and legacy["mode"] == "light"
+    page.tap("[data-group=files]")
+    with page.expect_download() as download:
+        page.tap("#lab-export")
+    path = folder / "HNC-alpha2.json"
+    assert download.value.suggested_filename == path.name
+    download.value.save_as(path)
+    assert json.loads(path.read_text()) == legacy
+    page.tap("[data-group=scene]")
+    page.tap("#lab-liquid")
+    assert page.evaluate("!S.wpBlurManual && S.wpBlur===0")
+    page.wait_for_selector(".top-tools[data-refract]")
+    page.tap("[data-group=files]")
+    page.locator("#lab-json").set_input_files(path)
+    page.get_by_text("已应用预设", exact=True).wait_for()
+    assert page.evaluate("HNCLab.snapshot()") == legacy
+    assert page.evaluate("p=>HNCLab.read(p)", initial)
+    page.tap("[data-group=scene]")
+    page.wait_for_selector(".top-tools[data-refract]")
+    assert page.evaluate("HNCLab.snapshot()") == initial
+    assert page.evaluate("S.wpId") == wp and page.evaluate("HNCMock.paused")
+    return len(ids)
 
 
 def check_perf_panel(page):
@@ -83,6 +164,7 @@ def run(browser, html, folder):
         assert page.locator(f"[data-scope={kind}]").get_attribute("aria-pressed") == "true"
         assert page.evaluate("initialCanvas===document.querySelector('#hnc-optics') && HNCMock.paused")
         assert preset() == scope_snapshot
+    count = check_appearance(page, folder)
     # Use the same JSON export path as a person reviewing the design.
     for recipe in ["pure", "dew", "prism"]:
         page.locator("#lab-recipe").select_option(recipe)
@@ -164,9 +246,11 @@ def run(browser, html, folder):
     tap("#mode-pill")
     tap("[data-group=scene]")
     tap("[data-scope=controls]" if initial=="full" else "[data-scope=full]")
+    tap("#lab-alpha2")
     page.reload()
     page.wait_for_selector("#dev-list .dev-h")
     assert page.evaluate("document.documentElement.dataset.lgScope") == initial
+    assert page.evaluate("motionTheme()") == "alpha2"
     tap("#mode-pill")
     tap("[data-group=files]")
     tap("#lab-read")
@@ -183,7 +267,8 @@ def run(browser, html, folder):
     assert page.locator("#sheet .jh-tests .ok").count() == 4
     assert not errors, errors
     page.close()
-    print("PASS both scopes, 18 parameters + tint, pause/resume, 3 exported presets, import, validation, "
+    print(f"PASS five themes, quick day/night, {count} bundled wallpapers, both scopes, 18 parameters + tint, "
+          "pause/resume, 4 exported presets, import, validation, "
           "rAF sampler, render mode, 4 charts, "
           "save/reload, demo reset, no external requests or page errors")
 

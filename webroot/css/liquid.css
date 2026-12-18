@@ -1,88 +1,102 @@
-/* The foreground owns the ink. Small optical windows receive transmitted
-   light from #hnc-optics. Reading surfaces share a quiet, continuous tone. */
+/* Tabular digits remain stable when Android replaces the system font.
+   Inter subset · SIL OFL 1.1 · see tools/ui_mock/readout_font.py */
+@font-face {
+  font-family:"HNC Readout";font-style:normal;font-weight:400 720;font-display:swap;
+  unicode-range:U+002C,U+002E,U+0030-0039;
+  src:url("data:font/woff;base64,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") format("woff")
+}
+
+/* The reading plane is pigment. Only navigation, search and control
+   surfaces sample moving content. Keep foreground ink out of the lens. */
 :root[data-glass=liquid] {
-  --chart-0:#1270e4;--chart-1:#039b90;--chart-2:#ff9148;--chart-3:#885de7;
-  --chart-4:#db5074;--chart-5:#268db4;--chart-6:#626fc8;--chart-7:#719395;
-  --theme-accent:#075fcb;--blue:var(--theme-accent);--rx:#065dc9;--tx:#006e69;
-  --green:#19b67d;--orange:#b95415;--red:#c32d40;
-  --text-1:#10203a;--text-2:#31435f;--text-3:#475875;--text-4:#50607d80;
-  --bg:#d5eaff;--glass-rgb:251 254 255;--volume:.36;
-  --sub-rgb:12 41 80;--depth:33 52 92;--sheet-on:white;--glass-ink:#0d213f;
+  --chart-0:#2272df;--chart-1:#149982;--chart-2:#e39438;--chart-3:#845dde;
+  --chart-4:#d45176;--chart-5:#398cb5;--chart-6:#626fc8;--chart-7:#719395;
+  --theme-accent:#095fc7;--blue:var(--theme-accent);--rx:#0962cd;--tx:#047668;
+  --green:#22b477;--orange:#b4550c;--red:#c92c3b;--alert-fill:#cf243e;
+  --text-1:#191a1e;--text-2:#414349;--text-3:#56585f;--text-4:#70717c64;
+  --bg:#eeeff2;--glass-rgb:255 255 255;--volume:.36;
+  --sub-rgb:23 24 32;--depth:19 22 30;--sheet-on:var(--ink-on-brand);--glass-ink:#141519;
   --input:rgb(var(--sub-rgb)/.066);--stroke:rgb(var(--sub-rgb)/.095);
-  --divider:rgb(var(--sub-rgb)/.125);--lg-sub:var(--input);
-  --card-solid:#f7fbff;--tone-delta:calc(.34 * var(--gx-up,0) - .235 * var(--gx-dn,0));
+  --divider:rgb(var(--sub-rgb)/.105);--lg-sub:var(--input);
+  --card-solid:#fbfbfc;--tone-delta:calc(.34 * var(--gx-up,0) - .235 * var(--gx-dn,0));
   --density:calc((var(--volume) + var(--tone-delta)) * var(--glass-opacity,1));
   --card:rgb(var(--glass-rgb)/var(--density));--card-bg:var(--card);
   --card-2:rgb(var(--glass-rgb)/calc(var(--density) + .17));
-  --elevation:calc(.13 * var(--shade-factor,1));
+  --elevation:calc(.145 * var(--shade-factor,1));
   --shadow:0 2px 5px -2px rgb(var(--depth)/var(--elevation)),0 8px 26px -9px rgb(var(--depth)/var(--elevation));
   --shadow-2:0 3px 5px -2px rgb(var(--depth)/var(--elevation)),0 14px 38px -10px rgb(var(--depth)/calc(var(--elevation) * 1.36));
   --shadow-3:0 16px 52px -8px rgb(var(--depth)/calc(var(--elevation) * 2.15));
   --page-pad:clamp(12px,3.9vw,22px);--space:15px;--roundness:30px;
   --r-lg:calc(var(--roundness)*var(--radius-factor,1));--r-md:calc(var(--r-lg)*.56);
-  --scrim:rgba(8,17,34,.22)
+  --scrim:rgb(22 22 26/.22);
+  --lg-control-ink:#131418;--lg-thumb:rgb(255 255 255/.84);--lg-thumb-ink:var(--ink-brand);
+  --lg-filter-base:.41;--lg-busy-boost:.14;
+  --lg-control:rgb(var(--glass-rgb)/calc((var(--lg-filter-base) + var(--lg-filter-lift,0) + var(--lg-finish,0) + var(--tone-delta)*.72) * var(--glass-opacity,1)));
+  --lg-digits:"HNC Readout",var(--font);
+  --lg-blend:#9093a0;--lg-quiet:#bfc1cb
 }
-:root[data-glass=liquid][data-lg-variant=pure] {--volume:.27;--roundness:24px}
-:root[data-glass=liquid][data-lg-variant=dew] {--volume:.465;--roundness:35px}
+:root[data-glass=liquid][data-lg-variant=pure] {--volume:.27;--roundness:24px;--lg-finish:-.07}
+:root[data-glass=liquid][data-lg-variant=dew] {--volume:.465;--roundness:35px;--lg-finish:.095}
 :root[data-glass=liquid][data-theme=dark] {
-  --texture-tint:.30;--bg:#101b38;--glass-rgb:10 19 35;--sub-rgb:217 235 255;--depth:0 4 17;
-  --theme-accent:#9ad6ff;--rx:#83dfff;--tx:#75f4d3;--orange:#ffb967;--red:#ff8690;
-  --text-1:#f9fcff;--text-2:#dfedff;--text-3:#c6d6eb;--text-4:#c6d6eb90;
-  --sheet-on:#092342;--glass-ink:#f0f7ff;--card-solid:#15213a;
-  --input:rgb(var(--sub-rgb)/.11);--divider:rgb(var(--sub-rgb)/.17);
+  --texture-tint:.30;--bg:#101012;--glass-rgb:19 19 22;--sub-rgb:247 247 249;--depth:0 0 0;
+  --theme-accent:#87baff;--rx:#82baff;--tx:#6ad6bc;
+  --orange:#ffb56c;--red:#ff8282;--green:#31bf79;--badge-red:#ff978d;
+  --chart-0:#71a8f6;--chart-1:#58bfa9;--chart-2:#f6ac58;--chart-3:#a194eb;
+  --chart-4:#ed7b96;--chart-5:#64b7ca;--chart-6:#8a98e4;--chart-7:#8db1ac;
+  --text-1:#f7f7f8;--text-2:#dcdddf;--text-3:#bfc0c6;--text-4:#b4b5bf72;
+  --plot-opacity:.27;--glass-ink:#fbfbfc;--card-solid:#1d1d20;
+  --input:rgb(var(--sub-rgb)/.096);--divider:rgb(var(--sub-rgb)/.13);
   --tone-delta:calc(-.015 + .35 * var(--gx-up,0) - .215 * var(--gx-dn,0));
-  --elevation:calc(.25 * var(--shade-factor,1));--scrim:rgba(6,12,27,.42)
+  --lg-control-ink:#fafafa;--lg-thumb:rgb(148 194 255/.235);--lg-thumb-ink:#f6faff;
+  --lg-filter-base:.48;--lg-busy-boost:.065;
+  --lg-blend:#3b3d46;--lg-quiet:#282a32;
+  --elevation:calc(.26 * var(--shade-factor,1));--scrim:rgb(0 0 0/.41)
 }
-/* The controls-only layout separates the reading plane from the optical
-   plane. Only the first uses these opaque colours. Changing the amount
-   of tint on a floating control can't bleach a chart or a table. */
+/* The same transmission factor is sent to the wallpaper and the optics
+   renderer. Night dimming is optional and honours a zero user setting. */
+:root[data-glass=liquid] #hnc-wallpaper .wp-scrim {background:rgb(0 0 0 / var(--wp-dim,0))}
+:root[data-glass=liquid][data-theme=dark] #hnc-wallpaper .wp-scrim {background:rgb(0 0 0 / var(--lg-night-dim,var(--wp-dim,0)))}
+:root[data-glass=liquid][data-has-wp="1"] {
+  --adapt:max(var(--lg-scrub,.012),var(--lg-balance,.012));
+  --density:calc((var(--volume) + var(--tone-delta) + var(--adapt,.012)) * var(--glass-opacity,1));
+  --lg-filter-lift:calc(.055 + var(--lg-busy-boost)*var(--lg-complexity,.55));
+  --lg-scrub:calc(.24 * var(--lg-complexity,.55));
+  --lg-blend:var(--lg-sky,#a7acb5);--lg-quiet:var(--lg-ground,#b4b5bd)
+}
+:root[data-glass=liquid][data-wp-tone=dark][data-theme=light]{
+  --lg-balance:.21;--lg-filter-lift:max(.133,calc(.055 + var(--lg-busy-boost)*var(--lg-complexity,.55)))
+}
+:root[data-glass=liquid][data-wp-tone=light][data-theme=dark]{--lg-balance:.22}
+:root[data-glass=liquid][data-wp-texture] {
+  --lg-filter-lift:.215;--lg-balance:var(--texture-tint,.28);--lg-scrub:.28
+}
+/* Two bounded tints come from the imported photo once, not the current
+   scroll position. Opaque reading surfaces are stable across frames. */
 [data-glass=liquid][data-lg-scope=controls] {
-  --lg-paper:#f8faff;--lg-inset:#eaf0fa;--lg-selection:#e5efff;
-  --lg-summary:var(--lg-paper) linear-gradient(155deg,#f8fbff 18%,#e3efff 76%,#e0f4f3);
-  --lg-summary-foot:#f1f6fe;--lg-rule:#cfdbed;--lg-surface-filter:none;
-  --lg-avatar:#dfeeff;--lg-info:#48617f;--lg-secondary:#344f70;
-  --rx:#0060d6;--tx:#017564;--input:#e9eff8;
-  --card-solid:var(--lg-paper);--panel-radius:calc(24px*var(--radius-factor,1));
-  --space:14px
+  --lg-paper:#fcfcfd;--lg-inset:#f1f1f3;--lg-selection:#f3f5f8;
+  --lg-base:#fff;--lg-rule:#e2e2e5;--lg-wash:4%;--lg-surface-filter:none;
+  --lg-avatar:#e9f1fc;--lg-info:#65666c;--lg-secondary:#4e4f56;
+  --input:#efeff2;--card-solid:var(--lg-paper);
+  --lg-summary:var(--lg-base);--lg-float:#f8f8fa;
+  --panel-radius:calc(25px*var(--radius-factor,1));--space:14px;
+  --badge-gray-bg:#ececef;--badge-gray:#595962;--badge-ok-bg:#e6f5ed;--badge-ok:#106842;
+  --badge-acc-bg:#e8f0fc;--badge-acc:#1258a0
 }
 [data-glass=liquid][data-lg-scope=controls][data-theme=dark] {
-  --lg-paper:#182538;--lg-inset:#243449;--lg-selection:#213953;
-  --lg-summary:var(--lg-paper) linear-gradient(155deg,#223756 12%,#163354 70%,#153e50);
-  --lg-summary-foot:#1b2d45;--lg-rule:#314761;
-  --lg-avatar:#243f5f;--lg-info:#a9bfd8;--lg-secondary:#cbdaed;
-  --rx:#73ceff;--tx:#5ee3bd;--input:#28394f
+  --lg-paper:#1c1c1e;--lg-inset:#2c2c2f;--lg-selection:#27292e;
+  --lg-base:#222225;--lg-rule:#38383c;--lg-wash:6%;--lg-float:#28282b;
+  --lg-avatar:#293542;--lg-info:#b6b6bc;--lg-secondary:#d1d1d5;
+  --input:#303033;--badge-ok-bg:#1e3a2f;--badge-ok:#83deae;
+  --badge-acc-bg:#263649;--badge-acc:#91c1ff;--badge-gray-bg:#333337;--badge-gray:#c5c5ce
 }
-
-/* Inverted or highly textured scenes need more transmitted white/black. */
-:root[data-glass=liquid][data-has-wp="1"] {
-  --density:calc((var(--volume) + var(--tone-delta) + var(--adapt,.012)) * var(--glass-opacity,1))
+@supports (color:color-mix(in srgb, red, blue)) {
+  [data-glass=liquid][data-lg-scope=controls] {
+    --lg-summary:linear-gradient(124deg,
+      color-mix(in srgb,var(--lg-blend) var(--lg-wash),var(--lg-base)),var(--lg-base) 55%,
+      color-mix(in srgb,var(--lg-quiet) var(--lg-wash),var(--lg-base)));
+    --lg-avatar:color-mix(in srgb,var(--ink-brand) 11%,var(--lg-paper));
+  }
 }
-:root[data-glass=liquid][data-wp-tone=dark][data-theme=light]{--adapt:.21}
-:root[data-glass=liquid][data-wp-tone=light][data-theme=dark]{--adapt:.22}
-/* The photograph can be dark while the reading surface stays light.
-   Use the measured band behind each group for the floating controls.
-   Opaque data, the visual lab and controls inside sheets keep their ink. */
-:root[data-glass=liquid][data-theme=light][data-wp-ready][data-wp-top=dark]:not(.lowfx,[data-wp-texture],[data-probe]) :is(.sample,.top-tools),
-:root[data-glass=liquid][data-theme=light][data-wp-ready][data-wp-tone=dark]:not(.lowfx,[data-wp-texture],[data-probe]) :is(.page .search,.quick-pills,.device-query .dd-btn,.device-actions) {
-  --card:rgb(9 20 42/calc((.49 + var(--tone-delta)) * var(--glass-opacity,1)));--card-solid:#15213a;
-  --text-1:#fbfcff;--text-2:#ebf5ff;--text-3:#d4ecff;--subtle:#edf5ff;
-  --readout:var(--text-1);--ink-brand:#9ad6ff;--sub-rgb:218 235 255;--divider:#dfedff38;
-  color:var(--text-1);text-shadow:0 1px 4px #05102c99
-}
-/* Keep the glass near the silhouettes thin. Only data surfaces gain a
-   stronger reading layer over high-frequency, alternating light and dark. */
-:root[data-glass=liquid][data-wp-texture] :is(.glass,.search,.quick-pills,.device-query .dd-btn,.device-heading,#dev-list,.sample,.top-tools) {
-  --density:calc((var(--volume) + var(--tone-delta) + var(--texture-tint,.28)) * var(--glass-opacity,1));
-  --card:rgb(var(--glass-rgb)/var(--density));
-  --card-bg:var(--card);
-  --clear:var(--card);
-  --data:rgb(var(--glass-rgb)/min(.96,calc(var(--density) + .22 * var(--glass-opacity,1))));
-  --reading:rgb(var(--glass-rgb)/min(.91,calc(var(--density) + .14 * var(--glass-opacity,1))));
-}
-:root[data-glass=liquid][data-wp-texture] .device-heading {
-  background:var(--card);border-radius:var(--r-md);padding-inline:12px;margin-bottom:8px
-}
-:root[data-glass=liquid][data-wp-texture] .device-heading :is(h2,button){color:var(--text-1);text-shadow:none}
 [data-glass=liquid] .mesh .current {display:block;width:100%;height:100%}
 [data-glass=liquid] .mesh {background:var(--bg)}
 #hnc-optics {position:fixed;inset:0;pointer-events:none;z-index:-1;width:100%;height:100%}
@@ -93,11 +107,18 @@
   --read-blur:blur(var(--listblur,2.46px)) var(--transmit);
   --regular:blur(calc(4px + var(--microblur,1.6px))) var(--transmit);
   --lip:inset 0 .65px .45px rgba(255,255,255,.23),inset 0 -.7px .6px rgb(var(--depth)/.11);
-  --clear:rgb(var(--glass-rgb)/max(0,calc(var(--density) - .09 * var(--glass-opacity,1))));
+  --clear:rgb(var(--glass-rgb)/max(0,calc(var(--density) - .078 * var(--glass-opacity,1))));
   --reading:rgb(var(--glass-rgb)/min(.94,calc(var(--density) + .18 * var(--glass-opacity,1))));
   --data:rgb(var(--glass-rgb)/min(.96,calc(var(--density) + .285 * var(--glass-opacity,1))))
 }
 [data-glass=liquid] .glass {border:0;background:var(--lg-paper,var(--data))}
+/* One tint across tools at rest and under pressure. The rail's own glass
+   controls foreground contrast, independently of the content behind it. */
+[data-glass=liquid] :is(.sample,.top-tools,.device-actions,.page .search,.device-query .dd-btn,.quick-pills) {
+  --subtle:var(--lg-control-ink);--readout:var(--lg-control-ink);
+  color:var(--lg-control-ink);background:var(--lg-control);box-shadow:var(--lip),var(--shadow)
+}
+[data-glass=liquid] .top-tools .hbtn {color:inherit}
 /* Optical state controls sampling only. Keep the same ink and tint with
    WebGL, while scrolling, on a context loss and in lightweight mode. */
 [data-glass=liquid] :where(.ahero,.app-cat-card,#v6-hero-card,.pu,.tool-rack,.scard-stack).glass {
@@ -117,30 +138,41 @@
 :root.lowfx[data-glass=liquid] :is(.glass,.top-tools,.sample,.seg,.sheet,.search,.dd-menu,.toast,.quick-pills,.tabbar-bg) {
   background:var(--card-solid);backdrop-filter:none;-webkit-backdrop-filter:none
 }
-[data-glass=liquid] .num {font-family:var(--font);letter-spacing:-.025em;font-variant-numeric:tabular-nums}
-[data-glass=liquid] .pages{overflow:hidden;overflow:clip}
-[data-glass=liquid] .header {min-height:70px;padding-block:15px 9px;gap:5px}
-[data-glass=liquid] .top-tools {display:flex;flex:none;gap:1px;margin-left:auto;border-radius:30px;padding:2px 4px;background:var(--card);box-shadow:var(--lip),var(--shadow)}
+[data-glass=liquid] .num {font-family:var(--lg-digits);letter-spacing:-.012em;font-variant-numeric:tabular-nums}
+/* A thin crop of the live scene softens this edge. Never mask .pages:
+   a new backdrop root would leave menus unable to blur the controls behind. */
+[data-glass=liquid] .pages {overflow:hidden;overflow:clip}
+[data-glass=liquid] .page {padding-top:19px;scroll-padding-top:29px}
+[data-glass=liquid] #lg-scroll-edge {
+  position:absolute;inset:0 0 auto;z-index:24;width:100%;height:19px;pointer-events:none
+}
+[data-glass=liquid] .header {min-height:61px;padding-block:15px 1px;gap:5px}
+[data-glass=liquid] .top-tools {display:flex;flex:none;gap:1px;margin-left:auto;border-radius:30px;padding:2px 4px}
 [data-glass=liquid] .hbtn {border-radius:50%;width:39px;height:40px}
 [data-glass=liquid] .symbol-base{display:none}
 [data-glass=liquid] .symbol-fluid{display:inline}
 [data-glass=liquid] .dev-h .av>.dev-svg{width:25px;height:25px;color:inherit}
 [data-glass=liquid] .hbtn svg{width:22px;height:22px}
-[data-glass=liquid] .hbtn:active {background:var(--input)}
-[data-glass=liquid] .hbadge{background:#ef374e;color:white;box-shadow:none;font-size:10px;top:-5px;right:-2px}
-[data-glass=liquid] .sample {height:38px;border-radius:24px;background:var(--card);box-shadow:var(--lip),var(--shadow);color:var(--text-1);font-weight:540}
-[data-glass=liquid] .brand-title {font-size:24px;letter-spacing:-.055em}
+[data-glass=liquid] .hbadge{background:var(--alert-fill);color:white;box-shadow:none;font-size:10px;top:-5px;right:-2px}
+[data-glass=liquid] .sample {height:38px;border-radius:24px;font-weight:565}
+[data-glass=liquid] .brand-title {font-size:23px;letter-spacing:-.04em}
 [data-glass=liquid] .page::before {font-size:29px;letter-spacing:-.035em;font-weight:720;padding-left:5px}
 [data-glass=liquid] .net-overview {padding:20px 21px 13px;box-shadow:var(--lip),var(--shadow-2);border-radius:calc(var(--r-lg) + 7px);background:var(--clear)}
+/* The unframed graph needs a little more pigment behind its annotations.
+   The broad centre and the two bevels still read from the optical scene. */
+[data-glass=liquid][data-wp-ready][data-lg-scope=full] .net-overview {
+  --annotation:rgb(var(--glass-rgb)/calc(var(--lg-scrub,0) * var(--glass-opacity,1)));
+  background:linear-gradient(var(--annotation),transparent 38%,transparent 57%,var(--annotation)),var(--clear)
+}
 [data-glass=liquid] .net-rates {gap:8px;margin-top:20px;margin-bottom:9px}
-[data-glass=liquid] .net-readout b.num[id] {font:510 clamp(28px,10vw,46px)/1.16 var(--font);font-variant-numeric:tabular-nums;letter-spacing:-.055em}
-[data-glass=liquid] .net-readout small{font-size:12px;margin-left:2px;font-weight:520}
+[data-glass=liquid] .net-readout b.num[id] {font:535 clamp(28px,10vw,46px)/1.16 var(--lg-digits);font-variant-numeric:tabular-nums;letter-spacing:-.022em}
+[data-glass=liquid] .net-readout small{font-size:12px;margin-left:1px;font-weight:510}
 [data-glass=liquid] .net-label{font-size:13px;gap:4px;font-weight:620}
 [data-glass=liquid] .net-label svg{width:15px;height:15px}
 [data-glass=liquid] .net-online {gap:4px}
 [data-glass=liquid] .net-head #fresh{color:var(--text-2)}
-[data-glass=liquid][data-theme=light][data-wp-tone=dark] .net-overview {--clear:var(--card);--text-2:#172a43;--rx:#004ba9;--tx:#005451}
-[data-glass=liquid][data-theme=dark] :is(.net-overview,.dev-h,.search,.dd-btn,.top-tools,.sample){text-shadow:0 1px 5px #030e2194}
+[data-glass=liquid][data-theme=light][data-wp-tone=dark]:not([data-lg-scope=controls]) .net-overview {--clear:var(--card);--text-2:#232329;--rx:#074d9e;--tx:#005451}
+[data-glass=liquid][data-theme=dark] :is(.net-overview,.dev-h,.search,.dd-btn,.top-tools,.sample,.device-actions,.quick-pills){text-shadow:0 1px 3px #0005}
 [data-glass=liquid][data-theme=dark] .net-chart{filter:drop-shadow(0 1px 2px #0516315c)}
 [data-glass=liquid] .net-chart {height:72px;touch-action:pan-y;background:none;cursor:crosshair;overflow:visible}
 [data-glass=liquid] .net-chart * {pointer-events:none}
@@ -150,9 +182,9 @@
 [data-glass=liquid] .v6-dev-banner {margin:0}
 [data-glass=liquid] .device-console.glass {padding:0;background:none;box-shadow:none;backdrop-filter:none;-webkit-backdrop-filter:none}
 [data-glass=liquid] .device-heading {padding-inline:6px 0;gap:3px}
-[data-glass=liquid] .device-heading h2 {font-size:23px;font-weight:700;letter-spacing:-.03em}
-[data-glass=liquid] .device-actions {background:var(--card);border-radius:26px;padding:0 7px;box-shadow:var(--lip),var(--shadow)}
-[data-glass=liquid] .device-actions button {color:var(--text-1);font-weight:570;padding-inline:10px;min-height:37px}
+[data-glass=liquid] .device-heading h2 {font-size:22px;font-weight:695;letter-spacing:-.02em;position:relative;isolation:isolate}
+[data-glass=liquid] .device-actions {border-radius:26px;padding:0 7px}
+[data-glass=liquid] .device-actions button {color:inherit;font-weight:585;padding-inline:10px;min-height:39px}
 [data-glass=liquid] .device-actions button.on{color:var(--ink-brand)}
 [data-glass=liquid] .device-actions .direct-tool{display:none}
 [data-glass=liquid] .device-actions button:last-child{position:relative;padding-inline-end:7px}
@@ -161,19 +193,28 @@
 [data-glass=liquid]:not([data-wp-ready]) .device-heading {text-shadow:0 1px 5px var(--card-solid)}
 [data-glass=liquid] .device-query {margin:12px 0 9px}
 [data-glass=liquid] :is(.search,.device-query .dd-btn,.quick-pills) {
-  border:none;background:var(--card);box-shadow:var(--lip),var(--shadow);
+  border:none;
   border-radius:40px;min-width:0
 }
 [data-glass=liquid] .search {height:46px;padding:0 16px}
-[data-glass=liquid] .search input {font-size:14px;font-weight:450;min-width:0;color:var(--text-1)}
-[data-glass=liquid] .search input::placeholder {color:var(--text-2)}
+[data-glass=liquid] .search input {font-size:14px;font-weight:480;min-width:0;color:var(--lg-control-ink)}
+[data-glass=liquid] .page .search input::placeholder {color:var(--lg-control-ink);opacity:.95}
 [data-glass=liquid] .device-query .dd-btn {padding:0 15px;height:46px;position:relative;z-index:15}
-[data-glass=liquid] .quick-pills {min-height:40px;gap:0;padding:3px;align-items:stretch;scroll-snap-type:x proximity}
-[data-glass=liquid] .quick-pills .qpill {border-radius:20px;isolation:isolate;justify-content:center;flex:1 0 auto;font-size:12px;min-height:34px;padding-inline:6px;scroll-snap-align:center}
-[data-glass=liquid] .quick-pills .qpill.on {color:var(--text-1);font-weight:660}
+/* Stable centres when the count moves between filters. Wide labels get
+   their own column; larger text can still overflow into the native rail. */
+[data-glass=liquid] .quick-pills {
+  --short:minmax(max-content,1fr);--wide:minmax(max-content,1.58fr);
+  display:grid;grid-template-columns:repeat(3,var(--short)) var(--wide) var(--short) var(--wide);
+  min-height:40px;gap:0;padding:3px;align-items:stretch;scroll-snap-type:x proximity
+}
+[data-glass=liquid] .quick-pills .qpill {
+  border-radius:20px;isolation:isolate;justify-content:center;gap:3px;
+  font-size:12px;min-height:34px;padding-inline:3px;scroll-snap-align:center;white-space:nowrap
+}
+[data-glass=liquid] .quick-pills .qpill.on {color:var(--lg-thumb-ink,var(--text-1));font-weight:660}
+[data-glass=liquid] .quick-pills .qpill:not(.on) {z-index:1}
 [data-glass=liquid] .qpill.on .qpill-fill {
-  display:block;position:absolute;inset:0;z-index:-1;border-radius:inherit;
-  background:rgb(var(--sub-rgb)/.14);box-shadow:inset 0 .7px 1px rgb(255 255 255/.15),0 2px 4px rgb(var(--depth)/.07)
+  display:block;position:absolute;inset:0;z-index:-1;border-radius:inherit;pointer-events:none
 }
 [data-glass=liquid] .quick-pills .qpill.on:after{content:none}
 [data-glass=liquid] #dev-list:not(:empty) {gap:0;background:var(--lg-paper,var(--reading));border-radius:var(--r-lg);box-shadow:var(--shadow)}
@@ -188,7 +229,7 @@
 [data-glass=liquid] .av .dot {right:0;bottom:0;width:12px;height:12px;border:2px solid var(--card-solid)}
 [data-glass=liquid] .dev-name {gap:4px}
 [data-glass=liquid] .dev-h .nm {font-size:15px;white-space:normal;overflow-wrap:anywhere;font-weight:660;letter-spacing:-.018em}
-[data-glass=liquid] .dev-h .dev-meta {font-family:var(--font);letter-spacing:0;line-height:1.45;font-size:12px}
+[data-glass=liquid] .dev-h .dev-meta {font-family:var(--lg-digits);letter-spacing:0;line-height:1.45;font-size:12px}
 [data-glass=liquid] .dev-h .dev-rate {font-size:12px;gap:3px;font-weight:550;white-space:nowrap}
 [data-glass=liquid] .dev-rate b{font-weight:660;font-size:14px}
 [data-glass=liquid] .dev-apps{margin-top:3px;gap:6px}
@@ -216,15 +257,14 @@
 @media(min-height:501px) {
  [data-glass=liquid][data-lg-scope=controls] .net-rates {margin:17px 0 6px}
 }
-[data-glass=liquid][data-lg-scope=controls] .net-readout b.num[id] {font-weight:610}
+[data-glass=liquid][data-lg-scope=controls] .net-readout b.num[id] {font-weight:555}
 [data-glass=liquid][data-lg-scope=controls] .net-chart {filter:none}
 [data-glass=liquid][data-lg-scope=controls] #hero-spark-hud {margin-bottom:12px}
 [data-glass=liquid][data-lg-scope=controls] .net-feedback {
-  margin:0 calc(-1*var(--gutter));padding:1px var(--gutter);background:var(--lg-summary-foot)
+  margin:0;padding:1px 0;border-color:var(--lg-rule)
 }
 [data-glass=liquid][data-lg-scope=controls] .net-feedback .v6-dev-banner-l>span.txt {word-break:keep-all}
 [data-glass=liquid][data-lg-scope=controls] .dev-h {text-shadow:none;padding-block:14px}
-[data-glass=liquid][data-lg-scope=controls] .dev.open .dev-meta.extra {-webkit-line-clamp:unset}
 [data-glass=liquid][data-lg-scope=controls] .dev-h .av {
   box-shadow:none;background:var(--lg-avatar);border-radius:32%
 }
@@ -232,8 +272,25 @@
 [data-glass=liquid][data-lg-scope=controls] [data-tint=blocked] .dev-h .av {color:var(--badge-red);background:var(--badge-red-bg)}
 [data-glass=liquid][data-lg-scope=controls] .dev-h .av .dot {box-shadow:none}
 [data-glass=liquid][data-lg-scope=controls] .dev-pane .bw-card {background:none;box-shadow:none}
-[data-glass=liquid][data-lg-scope=controls] .dev-h .nm {font-size:15.5px;font-weight:630}
+[data-glass=liquid][data-lg-scope=controls] .dev-h .nm {font-size:15.5px;font-weight:615;letter-spacing:0}
 
+/* The coloured glyphs sit on a pigment of the same hue. Reserve the
+   saturated fills for actions and status lights, not static row icons. */
+[data-glass=liquid] :is(.gi,.cc-tile .cc-orb) {
+  --mark:var(--a,var(--ink-brand));background:var(--input);
+  color:var(--mark);box-shadow:none;border:0
+}
+[data-glass=liquid] .gi.green {--mark:var(--tx)}
+[data-glass=liquid] .gi.purple {--mark:var(--badge-pur)}
+[data-glass=liquid] .gi.cyan {--mark:var(--rx)}
+[data-glass=liquid] .gi.indigo {--mark:#5146bc}
+[data-glass=liquid][data-theme=dark] .gi.indigo {--mark:#ada9ff}
+[data-glass=liquid] .gi svg {width:19px;height:19px}
+@supports (color:color-mix(in srgb,red,blue)) {
+  [data-glass=liquid] :is(.gi,.cc-tile .cc-orb) {
+    background:color-mix(in srgb,var(--mark) 11%,transparent)
+  }
+}
 /* Content hierarchy per route. */
 [data-glass=liquid] .ahero {padding:17px 19px}
 [data-glass=liquid] .ahero .stats {grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
@@ -258,9 +315,10 @@
 [data-glass=liquid] .appi {border-radius:13px;box-shadow:none;background:var(--app-color);background:linear-gradient(155deg,color-mix(in srgb,var(--app-color) 70%,white),var(--app-color) 77%)}
 [data-glass=liquid] .bar1 i {background:var(--rx)}
 [data-glass=liquid] .v6-hero {padding:18px}
-[data-glass=liquid] .v6-hero :is(.cc-tile,.v6-conn-pill,.v6-lat-card){box-shadow:none;border:0;background:rgb(var(--glass-rgb)/.34);border-radius:var(--r-md)}
+[data-glass=liquid] .v6-hero :is(.cc-tile,.v6-conn-pill,.v6-lat-card){box-shadow:none;border:0;background:var(--lg-inset,rgb(var(--glass-rgb)/.34));border-radius:var(--r-md)}
 [data-glass=liquid] .v6-dot {box-shadow:none}
-[data-glass=liquid] .cc-tile .cc-orb {border-radius:50%;box-shadow:none}
+[data-glass=liquid] .cc-tile .cc-orb {--mark:var(--text-3);border-radius:50%}
+[data-glass=liquid] .cc-tile.on .cc-orb {--mark:var(--orb-tone)}
 [data-glass=liquid] .v6-hero .cc-tile {padding:10px}
 [data-glass=liquid] .counter{padding-block:15px;border-radius:calc(var(--r-lg)*.73);background:var(--reading);backdrop-filter:var(--lg-surface-filter,var(--micro));-webkit-backdrop-filter:var(--lg-surface-filter,var(--micro))}
 [data-glass=liquid] .counter .n {font-weight:600;font-size:29px}
@@ -274,39 +332,59 @@
 [data-glass=liquid] .set-lv-hd {font-size:17px}
 [data-glass=liquid] .scard-stack .scard-h {padding-block:15px}
 [data-glass=liquid] .row .t {font-weight:600}
-[data-glass=liquid] .sheet,[data-glass=liquid] .v6-drawer:where(.glass),[data-glass=liquid] .dd-menu {
+[data-glass=liquid] #gops {
+  background:rgb(var(--glass-rgb)/clamp(.74,calc(.67 + var(--tone-delta) + var(--lg-filter-lift,.09)),.94));
+  box-shadow:var(--lip),var(--shadow-2)
+}
+[data-glass=liquid] #gops:not([data-refract]) {
+  -webkit-backdrop-filter:var(--regular);backdrop-filter:var(--regular)
+}
+[data-glass=liquid] .sheet,[data-glass=liquid] #v6-scalpel-drawer,[data-glass=liquid] .dd-menu {
   background:rgb(var(--glass-rgb)/clamp(.64,calc(var(--density) + .38),.96));
   border:0;box-shadow:var(--shadow-3);border-radius:calc(var(--r-lg) + 5px)
 }
 [data-glass=liquid] .sheet {width:min(520px,calc(100% - 18px));padding:18px 19px}
+[data-glass=liquid] .v6-drawer > .grab {
+  flex:none;width:34px;height:4px;margin:1px auto 8px;border-radius:3px;
+  background:var(--subtle);opacity:.36
+}
+[data-glass=liquid] :is(.sheet,.v6-drawer) > .grab {
+  transition:transform .25s var(--panel-edge),opacity .2s
+}
+[data-glass=liquid] :is(.sheet,.v6-drawer).is-dragging > .grab {
+  transform:scaleX(1.2);opacity:.66
+}
+[data-glass=liquid] .v6-drawer-head [data-v6-act=scalpel-close] {
+  min-height:44px;min-width:44px;flex:none;
+  font:600 14px/1.4 var(--font);color:var(--ink-brand);border:0;background:none
+}
 /* Grow the popover from the actual filter capsule. Keep the type at 1:1
    and clip it at the moving edge. CSS reverses from the presented size. */
 [data-glass=liquid] .dd-menu {
-  --drop:52px;--shift:0px;--unfold:cubic-bezier(.21,.85,.3,1);--fold:cubic-bezier(.35,.08,.32,1);
   top:0;right:0;min-width:0;width:100%;max-height:46px;overflow:hidden;
-  contain:layout;visibility:hidden;transform:translateY(0);
+  contain:layout;visibility:hidden;transform:translateY(0);overscroll-behavior:contain;scrollbar-width:none;
   border-radius:23px;box-shadow:var(--lip),var(--shadow-3);
-  transition:width .2s var(--fold),max-height .19s var(--fold),transform .21s var(--fold),
-    right .21s var(--fold),border-radius .17s,opacity .12s .05s,visibility 0s .21s
+  transition:width .2s var(--panel-close),max-height .19s var(--panel-close),transform .21s var(--panel-close),
+    right .21s var(--panel-close),border-radius .17s,opacity .12s .05s,visibility 0s .21s
 }
 [data-glass=liquid] .dd.open .dd-menu {
-  width:max(180px,100%);max-height:240px;right:var(--shift);transform:translateY(var(--drop));visibility:visible;
+  width:max(180px,100%);max-height:var(--dd-limit,240px);right:var(--dd-shift,0px);
+  transform:translateY(var(--dd-drop,52px));visibility:visible;overflow-y:auto;
   border-radius:calc(var(--r-md) + 4px);
-  transition:width .29s var(--unfold),max-height .34s cubic-bezier(.29,.44,.26,1),transform .36s cubic-bezier(.19,.88,.26,1.06),
-    right .32s var(--unfold),border-radius .29s,opacity .09s,visibility 0s
+  transition:width .29s var(--panel-growth),max-height .34s var(--panel-expand),transform .36s var(--panel-edge),
+    right .32s var(--panel-growth),border-radius .29s,opacity .09s,visibility 0s
 }
 [data-glass=liquid] .dd-menu button {
   white-space:nowrap;border-radius:calc(var(--r-md) - 2px);opacity:0;translate:0 -6px;
   transition:opacity .09s,translate .16s
 }
 [data-glass=liquid] .dd.open .dd-menu button {
-  opacity:1;translate:0 0;transition:opacity .14s .025s,translate .25s var(--unfold) .025s
+  opacity:1;translate:0 0;transition:opacity .14s .025s,translate .25s var(--panel-growth) .025s
 }
 [data-glass=liquid] .dd-menu button.on {background:rgb(var(--sub-rgb)/.08)}
-/* Short landscape screens have more room beside the trigger than
-   below it, where the dock would cover the last item. */
-@media(min-width:510px) and (max-height:620px) {
-  [data-glass=liquid] .dd-menu {--drop:calc(23px - 50%);--shift:calc(100% + 6px)}
+:root[data-glass=liquid].fx-nofold .dd .dd-menu,
+:root[data-glass=liquid].fx-nofold .dd .dd-menu button {
+  transition:none
 }
 [data-glass=liquid] :is(.toast,.undo-pill) {background:rgb(var(--glass-rgb)/.82);color:var(--text-1);border:0;box-shadow:var(--shadow-3)}
 [data-glass=liquid] :is(.box,.btn,.selbox,.gx-btn,.chip){border-radius:var(--r-md);box-shadow:none}
@@ -315,47 +393,105 @@
 [data-glass=liquid] .btn {height:auto;min-height:40px;font-size:13px;font-weight:620;padding:9px 14px;white-space:normal;line-height:1.4;text-align:center}
 [data-glass=liquid] :is(.btn.pri,.chip.on) {background:var(--ink-brand);color:var(--sheet-on);border-color:transparent}
 [data-glass=liquid] .btn.sec {background:var(--input);color:var(--ink-brand);border:0}
-[data-glass=liquid] .seg {background:var(--reading);border:0;border-radius:35px}
-/* The native controls keep their hit targets. The lens is a separate layer
-   below segment labels and has a filter only while it's being handled. */
+[data-glass=liquid] .seg {
+  background:var(--lg-control,var(--reading));border:0;border-radius:35px;
+  box-shadow:var(--lip),var(--shadow)
+}
+[data-glass=liquid] :is(.glass .seg,.seg.small,.sheet .seg) {
+  background:var(--input);box-shadow:none;
+  --lg-control-ink:var(--text-2);--lg-thumb-ink:var(--ink-brand);--lg-thumb:rgb(255 255 255/.78)
+}
+[data-glass=liquid][data-theme=dark] :is(.glass .seg,.seg.small,.sheet .seg) {
+  --lg-thumb:rgb(128 179 250/.185);--lg-thumb-ink:#dcecff
+}
+[data-glass=liquid][data-theme=dark] :is(.seg button,.quick-pills .qpill):not(.on) {color:#e1e3e7}
+@supports (color:color-mix(in srgb,red,blue)) {
+  [data-glass=liquid][data-theme=dark] :is(.seg,.quick-pills) {
+    --lg-thumb:color-mix(in srgb,var(--ink-brand) 23%,transparent)
+  }
+  [data-glass=liquid][data-theme=dark] :is(.glass .seg,.seg.small,.sheet .seg) {
+    --lg-thumb:color-mix(in srgb,var(--ink-brand) 18%,transparent);
+    --lg-thumb-ink:color-mix(in srgb,var(--ink-brand) 28%,white)
+  }
+}
+/* One lens beneath the labels, independent of the travel animation
+   and native hit targets. Only a handled lens needs a displacement map. */
 [data-glass=liquid] .seg .thumb {
-  --lift:0;--cap-tint:rgb(255 255 255 / calc(.72 - .32 * var(--lift)));
   background:none;box-shadow:none;border-radius:inherit;pointer-events:none
 }
-[data-glass=liquid][data-theme=dark] .seg .thumb {
-  --cap-tint:rgb(191 221 255 / calc(.17 + .06 * var(--lift)))
+[data-glass=liquid] :is(.seg .thumb,.qpill-fill) {--lift:0}
+[data-glass=liquid] :is(.seg .thumb,.qpill-fill)::before,
+[data-glass=liquid] [data-contact=segment]::after {
+  content:"";position:absolute;inset:0;border-radius:inherit;
+  transform:scale(calc(1 + .044 * var(--lift)),calc(1 + .145 * var(--lift)))
 }
-[data-glass=liquid] .seg .thumb::after {
-  content:"";position:absolute;inset:0;border-radius:inherit;background:var(--cap-tint);
-  transform:scale(calc(1 + .044 * var(--lift)),calc(1 + .16 * var(--lift)));
-  box-shadow:inset 0 .6px .7px rgb(255 255 255/.16),0 2px 9px rgb(var(--depth)/calc(.11 + .085 * var(--lift)));
+[data-glass=liquid] :is(.seg .thumb,.qpill-fill)::before {
+  background:var(--lg-thumb,rgb(var(--sub-rgb)/.15));
+  box-shadow:inset 0 .6px .7px rgb(255 255 255/.13),0 2px 8px rgb(var(--depth)/calc(.09 + .10 * var(--lift)))
+}
+/* The paint stays in place when contact ends. Only the displacement
+   fades with the spring, avoiding a last-frame change at the rim. */
+[data-glass=liquid] [data-contact=segment]::after {
+  opacity:clamp(0,var(--lift),1);
   backdrop-filter:var(--contact-optics,none)
 }
-[data-glass=liquid] .seg button {font-weight:550;min-width:0;padding-inline:4px;transition:color .2s}
-[data-glass=liquid] .seg button.on {color:var(--ink-brand);font-weight:680}
-[data-glass=liquid] .seg.small{background:var(--input)}
+@supports (color:color-mix(in srgb,red,blue)) {
+  [data-glass=liquid] :is(.seg .thumb,.qpill-fill)::before {
+    background:color-mix(in srgb,var(--lg-thumb),transparent clamp(0%,calc(var(--lift)*32%),36%))
+  }
+  [data-glass=liquid][data-theme=dark] :is(.seg .thumb,.qpill-fill)::before {
+    background:color-mix(in srgb,var(--lg-thumb),rgb(var(--sub-rgb)/.32) clamp(0%,calc(var(--lift)*43%),50%))
+  }
+}
+[data-glass=liquid] .seg button {
+  color:var(--lg-control-ink,var(--text-2));font-weight:550;min-width:0;padding-inline:4px;
+  transition:color .16s
+}
+[data-glass=liquid] .seg button.on {color:var(--lg-thumb-ink,var(--ink-brand));font-weight:680}
+[data-glass=liquid] .seg:not([data-slide]) button:not(.on):active {
+  background:rgb(var(--sub-rgb)/.085);border-radius:inherit
+}
+[data-glass=liquid] :is(.seg,.quick-pills)[data-slide] {
+  touch-action:pan-y pinch-zoom;user-select:none;-webkit-user-select:none
+}
+[data-glass=liquid] :is(.seg,.quick-pills)[data-sliding] button.on {
+  color:var(--lg-control-ink,var(--text-2));font-weight:550
+}
+[data-glass=liquid] :is(.seg,.quick-pills)[data-sliding] button[data-over] {
+  color:var(--lg-thumb-ink,var(--text-1));font-weight:665
+}
+[data-glass=liquid] .quick-pills[data-sliding] .qpill.on:not([data-over]) b {display:none}
+[data-glass=liquid] .quick-pills[data-sliding] .qpill[data-over] b {display:block}
 [data-glass=liquid] .seg.small button{height:31px;padding-inline:9px}
+/* Leave room for asymmetric labels such as 明文与防火墙. The moving
+   indicator measures each actual button rather than assuming equal slots. */
+[data-glass=liquid] .seg.small:is([data-seg=v6-host-mode],[data-seg=v6-sc-scope],
+  [data-seg=dns-bm],[data-seg=studio-mode],[data-seg=encdns-dev],[data-seg=fxspring]) button {
+  flex:1 1 auto;min-height:34px;height:auto;padding:4px 6px;line-height:1.35;
+  white-space:normal;text-wrap:balance;overflow-wrap:anywhere
+}
 [data-glass=liquid] :is(.toggle,.appearance-range) {
-  --lift:0;--cap-tint:rgb(251 253 255 / calc(.96 - .69 * var(--lift)));
-  --cap-shadow:0 1px 3px #10254426,0 3px 9px -2px rgb(var(--depth)/calc(.23 + .12 * var(--lift))),
-    inset 0 1px 1.5px rgb(255 255 255 / calc(.18 + .19 * var(--lift))),
-    inset 0 -1px 2px rgb(var(--depth)/.10)
+  --lift:0;--strain:0;--lean:0;
+  --cap-tint:rgb(255 255 255 / calc(.93 - .65 * var(--lift)));
+  --cap-shadow:0 1px 3px rgb(var(--depth)/.13),0 3px 9px -2px rgb(var(--depth)/calc(.20 + .12 * var(--lift))),
+    inset 0 .8px 1px rgb(255 255 255 / calc(.14 + .1 * var(--lift))),inset 0 -1px 2px rgb(var(--depth)/.08);
+  --knob:translateX(calc(var(--lean)*1.5px)) scale(calc(1 + .32*var(--lift) + .12*var(--strain)),calc(1 + .34*var(--lift) - .06*var(--strain)))
 }
 [data-glass=liquid] .toggle {
+  --sheet-on:var(--cap-tint);--ink-brand:var(--green);
   background:rgb(var(--sub-rgb)/.23);width:50px;height:30px;border-radius:20px;
   box-shadow:inset 0 1px 2px rgb(var(--depth)/.09)
 }
-[data-glass=liquid] .toggle[aria-checked]::after {
+:root[data-glass=liquid] .toggle[aria-checked]::after {
   width:28px;height:26px;border-radius:16px;background:var(--cap-tint);
-  translate:0;transform:scale(calc(1 + .42 * var(--lift)),calc(1 + .38 * var(--lift)));
+  translate:0;transform:var(--knob);
   box-shadow:var(--cap-shadow);backdrop-filter:var(--contact-optics,none);
   transition:translate .33s cubic-bezier(.2,1.16,.31,1)
 }
 [data-glass=liquid] .toggle[aria-checked=true]{background:var(--green)}
-[data-glass=liquid] .toggle[aria-checked=true]::after {translate:18px}
-[data-glass=liquid] #sheet-body .toggle {--sheet-on:rgb(var(--glass-rgb) / calc(.96 - .65 * var(--lift)))}
+:root[data-glass=liquid] .toggle[aria-checked=true]::after {translate:18px}
 @supports not (translate:18px) {
-  [data-glass=liquid] .toggle[aria-checked=true]::after {transform:translateX(18px)}
+  :root[data-glass=liquid] .toggle[aria-checked=true]::after {transform:translateX(18px) var(--knob)}
 }
 [data-glass=liquid] input.appearance-range {
   --end:calc(15px + (100% - 30px) * var(--range-fill,.5));
@@ -367,16 +503,18 @@
 }
 [data-glass=liquid] input.appearance-range::-webkit-slider-thumb {
   appearance:none;width:30px;height:22px;margin-top:-8px;border-radius:20px;
-  transform:scale(calc(1 + .30 * var(--lift)),calc(1 + .38 * var(--lift)));
+  transform:var(--knob);
   background:var(--cap-tint);box-shadow:var(--cap-shadow)
 }
 /* A #filter reference from Blink's native thumb cannot see document SVGs.
    Overlay the lens on the host while keeping the original hit area and drag. */
-[data-glass=liquid] input.appearance-range[data-contact=knob]::-webkit-slider-thumb {opacity:0}
+[data-glass=liquid] input.appearance-range[data-contact=knob]::-webkit-slider-thumb {
+  opacity:clamp(0,calc(1 - var(--lift)),1)
+}
 [data-glass=liquid] input.appearance-range[data-contact=knob]::after {
   content:"";position:absolute;pointer-events:none;top:50%;left:var(--end);
   width:30px;height:22px;border-radius:20px;
-  transform:translate(-50%,-50%) scale(calc(1 + .30 * var(--lift)),calc(1 + .38 * var(--lift)));
+  transform:translate(-50%,-50%) var(--knob);opacity:clamp(0,var(--lift),1);
   background:var(--cap-tint);box-shadow:var(--cap-shadow);backdrop-filter:var(--contact-optics,none)
 }
 [data-glass=liquid] [data-contact=knob] {
@@ -400,10 +538,10 @@
 [data-glass=liquid][data-lg-scope=controls] .counter {padding-block:0;background:none;box-shadow:none;border-radius:0}
 [data-glass=liquid][data-lg-scope=controls] .counter+.counter {border-inline-start:1px solid var(--lg-rule)}
 [data-glass=liquid][data-lg-scope=controls] .counter .n {font-weight:650;letter-spacing:-.03em}
-[data-glass=liquid][data-lg-scope=controls] #pu-dev-rank .hbar-btn {
+[data-glass=liquid] #pu-dev-rank .hbar-btn {
   grid-template-columns:minmax(128px,28%) minmax(0,1fr) auto;border-radius:0;min-height:44px
 }
-[data-glass=liquid][data-lg-scope=controls] :is(#pu-dev-rank .rk-nm,.hbar[data-mkey^="aub:"] .n) {
+[data-glass=liquid] :is(#pu-dev-rank .rk-nm,.hbar[data-mkey^="aub:"] .n) {
   white-space:normal;overflow-wrap:anywhere;text-align:left
 }
 [data-glass=liquid][data-lg-scope=controls] .rk-dot.on {box-shadow:none}
@@ -412,14 +550,14 @@
   padding-left:16px;border-inline-start:1px solid var(--lg-rule)
 }
 [data-glass=liquid][data-lg-scope=controls] .ahero .v {margin-top:4px;font-weight:660}
-[data-glass=liquid][data-lg-scope=controls] .cc-bento-row .cc-txt :is(b,small) {
+[data-glass=liquid] .cc-bento-row .cc-txt :is(b,small) {
   white-space:normal;overflow-wrap:anywhere;line-height:1.45
 }
 [data-glass=liquid][data-lg-scope=controls] :is(.subview>.note,.subview>.empty,#set-empty) {
   background:var(--lg-paper);color:var(--lg-info);padding:12px 16px;border-radius:var(--r-md)
 }
-[data-glass=liquid][data-lg-scope=controls] .set-top-meta .linkish {
-  background:var(--lg-paper);border-radius:28px;padding-inline:12px
+[data-glass=liquid] .set-top-meta .linkish {
+  background:var(--lg-control);color:var(--lg-control-ink);box-shadow:var(--lip),var(--shadow);border-radius:28px;padding-inline:12px
 }
 [data-glass=liquid][data-lg-scope=controls] .set-lv-sec {
   gap:0;background:var(--lg-paper);border-radius:var(--panel-radius)
@@ -435,13 +573,15 @@
   border-top-left-radius:0;border-top-right-radius:0;box-shadow:none
 }
 [data-glass=liquid][data-lg-scope=controls] .scard-stack .scard-h {padding-block:13px}
-[data-glass=liquid][data-lg-scope=controls] .scard-h small {white-space:normal;overflow-wrap:anywhere}
-[data-glass=liquid][data-lg-scope=controls] .pu-sim-act {
-  color:var(--ink-brand);background:var(--lg-inset);border:0;font-size:12px;min-height:32px;padding:4px 10px
+[data-glass=liquid] .scard-h small {white-space:normal;overflow-wrap:anywhere}
+[data-glass=liquid] .pu-sim-act {
+  color:var(--ink-brand);background:var(--lg-inset,var(--input));border:0;font-size:12px;min-height:32px;padding:4px 10px
 }
-[data-glass=liquid][data-lg-scope=controls] .pu-sim .h .n svg {color:var(--ink-brand)}
-[data-glass=liquid][data-lg-scope=controls] :is(.sheet,.v6-drawer) {
-  background:var(--lg-paper);-webkit-backdrop-filter:none;backdrop-filter:none
+[data-glass=liquid] .pu-sim .h .n svg {color:var(--ink-brand)}
+[data-glass=liquid][data-lg-scope=controls] .sheet,
+[data-glass=liquid][data-lg-scope=controls] #v6-scalpel-drawer {
+  --sheet-base:var(--lg-float);background:var(--sheet-base);
+  -webkit-backdrop-filter:none;backdrop-filter:none
 }
 [data-glass=liquid][data-lg-scope=controls] .sheet :is(.tool-block,.notify-categories,.notify-choice) {
   background:var(--lg-inset)
@@ -450,32 +590,58 @@
 /* Preserve text against the scene outside a surface. The wallpaper analyser
    supplies independent bands for the header and unframed section labels. */
 [data-glass=liquid][data-wp-ready] :is(.header,.device-heading) {
-  --caption:#142039;
+  --caption:#17171a;
   --halo:rgba(255,255,255,.9)
 }
-[data-glass=liquid][data-wp-top=dark] .header,
-[data-glass=liquid][data-wp-tone=dark] .device-heading {--caption:#fff;--halo:rgba(6,13,27,.9)}
+[data-glass=liquid][data-lg-head=dark] .header,
+[data-glass=liquid][data-lg-title=dark] .device-heading {--caption:#fff;--halo:rgba(6,13,27,.9)}
+[data-glass=liquid][data-wp-ready] .header:before,
+[data-glass=liquid][data-wp-ready][data-wp-text=adaptive] .device-heading h2:before {
+  position:absolute;inset:-10px -24px;content:"";pointer-events:none;z-index:-1;
+  background:radial-gradient(ellipse closest-side,var(--lg-title-veil,transparent) 53%,transparent)
+}
+[data-glass=liquid][data-wp-ready] .header:before {
+  inset:-10px auto -4px max(-66px,calc((100% - var(--rail))/2 - 66px));
+  width:min(76%,330px);
+  background:radial-gradient(ellipse closest-side,var(--lg-header-veil,transparent) 54%,transparent)
+}
 [data-glass=liquid][data-wp-ready] :is(.brand-title,.sig-pill,.device-heading h2){
   color:var(--caption);text-shadow:0 1px 4px var(--halo),0 0 12px var(--halo)
 }
 [data-glass=liquid][data-wp-ready] .brand-title svg{color:currentColor}
+[data-glass=liquid][data-wp-ready] #sig-pill .sig-ic {color:var(--rf-tone,currentColor);filter:drop-shadow(0 1px 2px var(--halo))}
+[data-glass=liquid][data-lg-head=dark] #sig-pill {--rf-good:#8beccc;--rf-fair:#ffd478;--rf-poor:#ff9fa9}
+[data-glass=liquid][data-lg-head=light] #sig-pill {--rf-good:#005538;--rf-fair:#734000;--rf-poor:#992136}
 
 [data-glass=liquid][data-wp-ready] :is(.wrap,.subview,.set-lv-sec,.cols>div)>:is(div.sec,.set-lv-hd,.set-top-meta,.dsec,.foot) {
   background:var(--lg-paper,var(--reading));color:var(--text-1);border-radius:var(--r-md);padding:8px 13px;backdrop-filter:var(--lg-surface-filter,var(--micro));-webkit-backdrop-filter:var(--lg-surface-filter,var(--micro))
 }
-[data-glass=liquid][data-wp-ready] .page::before {color:#142039;text-shadow:0 1px 6px #ffffffa6}
-[data-glass=liquid][data-wp-top=dark] .page::before {color:#fff;text-shadow:0 1px 6px #081728ad}
-[data-glass=liquid][data-wp-texture] .page::before {background:var(--data);color:var(--text-1);text-shadow:none;padding:8px 13px;border-radius:var(--r-md)}
-[data-glass=liquid][data-wp-text=capsule] .device-heading {background:var(--card-2);border-radius:var(--r-md);padding-inline:12px;margin-bottom:8px}
+/* The title belongs to the wallpaper plane, like the device heading.
+   Feather only behind the glyphs. Keep each pane's ink during a glide. */
+[data-glass=liquid][data-wp-ready] .page::before {
+  --lg-route-origin:1.17em;--route-halo:rgba(255,255,255,.84);
+  padding-block:9px;margin-block:-9px 6px;
+  color:#17171a;text-shadow:0 1px 4px var(--route-halo),0 0 12px var(--route-halo);
+  background:radial-gradient(ellipse closest-side at var(--lg-route-origin) center,var(--lg-route-veil,transparent) 52%,transparent)
+}
+[data-glass=liquid][data-wp-ready] .page[data-page=vector]::before {--lg-route-origin:2.12em}
+[data-glass=liquid][data-wp-ready] .page[data-lg-route=dark]::before {
+  --route-halo:rgba(6,13,27,.9);color:#fff
+}
+[data-glass=liquid][data-wp-ready][data-wp-text=capsule] .page::before {
+  background:var(--data);color:var(--text-1);text-shadow:none;
+  padding:8px 13px;margin-block:0 15px;border-radius:var(--r-md)
+}
+[data-glass=liquid][data-wp-text=capsule] .device-heading {background:var(--lg-control);border-radius:var(--r-md);padding-inline:12px;margin-bottom:8px}
 [data-glass=liquid][data-wp-text=capsule] .device-heading :is(h2,button){color:var(--text-1);text-shadow:none}
 @media(max-width:570px) {
- [data-glass=liquid][data-lg-scope=controls] #pu-dev-rank .hbar-btn {
+ [data-glass=liquid] #pu-dev-rank .hbar-btn {
    grid-template-columns:minmax(0,1fr) auto;gap:6px 8px;padding:10px 3px;border-top:none
  }
- [data-glass=liquid][data-lg-scope=controls] #pu-dev-rank .hbar-btn>span:nth-child(2) {
+ [data-glass=liquid] #pu-dev-rank .hbar-btn>span:nth-child(2) {
    grid-row:2;grid-column:1/-1;background:var(--lg-inset);border-radius:4px
  }
- [data-glass=liquid][data-lg-scope=controls] #pu-dev-rank .b {height:6px}
+ [data-glass=liquid] #pu-dev-rank .b {height:6px}
 }
 @media(max-width:390px) {
  [data-glass=liquid] .header{gap:5px}
@@ -483,7 +649,7 @@
  [data-glass=liquid] .net-readout b.num[id]{font-size:clamp(27px,9.7vw,38px)}
  [data-glass=liquid] .dev-h{gap:9px;padding-inline:13px}
  [data-glass=liquid] .dev-h .av{width:39px;height:39px}
- [data-glass=liquid] .quick-pills .qpill{padding-inline:4px}
+ [data-glass=liquid] .quick-pills .qpill{padding-inline:2px;gap:2px}
  [data-glass=liquid] .device-actions button{padding-inline:6px}
 }
 @media(max-width:375px) {
@@ -508,6 +674,7 @@
  [data-glass=liquid] .net-feedback .v6-dev-banner{gap:3px}
  [data-glass=liquid] .net-feedback .v6-dev-banner-l{gap:3px}
  [data-glass=liquid] .quick-pills .qpill{font-size:11px}
+ [data-glass=liquid] .quick-pills .qpill b{font-size:10px}
  [data-glass=liquid] .dev-h .dev-rate{font-size:11px}
  [data-glass=liquid] .dev-h .nm{white-space:normal;overflow-wrap:anywhere}
  [data-glass=liquid] .counter .l{font-size:10px}
@@ -516,7 +683,7 @@
  [data-glass=liquid] .dev-split{grid-template-columns:minmax(0,1fr) minmax(380px,44%)}
  [data-glass=liquid] .ahero .stats{grid-template-columns:repeat(4,1fr)}
  [data-glass=liquid][data-lg-scope=controls] .ahero .stats>div:nth-child(5){padding-left:16px;border-inline-start:1px solid var(--lg-rule)}
- [data-glass=liquid] .dev-split .dev-side{border-radius:var(--r-lg)}
+ [data-glass=liquid] .dev-split .dev-side{top:16px}
  [data-glass=liquid][data-lg-scope=controls] #p-settings .tool-rack:not(.searching) {
    grid-template-columns:repeat(2,minmax(0,1fr))
  }
@@ -529,10 +696,12 @@
  }
 }
 @media(max-height:500px) {
- [data-glass=liquid] .header{min-height:46px;padding-block:4px}
+ [data-glass=liquid] .header{min-height:46px;padding-block:6px 0}
  [data-glass=liquid] .net-rates{margin:4px 0}
- [data-glass=liquid] .net-rates>div{display:flex;align-items:center;gap:10px}
  [data-glass=liquid] .net-readout b.num[id]{font-size:26px}
+}
+@media(max-height:500px) and (min-width:600px) {
+ [data-glass=liquid] .net-rates>div{display:flex;align-items:center;gap:10px}
 }
 @media(prefers-reduced-transparency:reduce) {
  [data-glass=liquid] :is(.glass,.sample,.top-tools,.sheet,.tabbar-bg,#dev-list,.search,.device-query .dd-btn,.quick-pills){background-color:var(--card-solid)!important;-webkit-backdrop-filter:none!important;backdrop-filter:none!important}

@@ -23,6 +23,7 @@
   --card:#fbfcfa; --card-solid:#fbfcfa; --card-2:#f3f6f4; --card-bg:var(--card);
   --input:#e7ebea; --lg-sub:var(--input);
   --divider:#17272523; --stroke:#c7cecc; --stroke-2:#a9b5b3;
+  --rf-good:var(--green);
   --theme-accent:#006671; --ink-brand:var(--theme-accent); --blue:var(--ink-brand); --green:#02694c;
   --orange:#954508; --red:#b21e2f; --indigo:#2f597d; --purple:#744587;
   --mint:#116554; --cyan:#005d73; --yellow:#895900; --pink:#9b4067;
@@ -81,7 +82,7 @@
 :root[data-style="cyber"] .sec:not(.btn) > span:first-child {
   padding-left:10px; background:linear-gradient(var(--cy-focus),var(--cy-focus)) left center/3px 1em no-repeat;
 }
-:root[data-style="cyber"][data-has-wp="1"] :is(.wrap,.subview,.set-lv-sec) > :is(.sec,.note) {
+:root[data-style="cyber"][data-has-wp="1"] :is(.wrap,.subview,.set-lv-sec) > :is(.sec,.dsec,.note) {
   background-color:var(--card);padding:7px 9px;
 }
 
@@ -110,7 +111,6 @@
   background:var(--input);border:1px solid var(--stroke);border-radius:2px;font-size:11px;padding:0 4px;
 }
 :root[data-style="cyber"] .header #sig-pill:not([hidden]) {font:650 11.5px/1.4 var(--mono);gap:4px}
-:root[data-style="cyber"] .header #sig-pill:is(.q-excellent,.q-good) {color:var(--green)}
 :root[data-style="cyber"] .header #sig-pill .sig-carrier {font-family:var(--font)}
 :root[data-style="cyber"] .header #sig-pill .sig-ic {width:18px;height:18px}
 
@@ -395,9 +395,7 @@
 
 /* 护航策略键和连接仪表 */
 :root[data-style="cyber"] .v6-shell .scard-h small {white-space:normal}
-:root[data-style="cyber"] #v6-leakguard-card .scard-head {flex-wrap:wrap}
 :root[data-style="cyber"] #v6-leakguard-card .scard-head .tx {flex:1 1 206px}
-:root[data-style="cyber"] #lgd-head-acts {margin-left:auto}
 :root[data-style="cyber"] .lgd-r1-r {margin-left:auto}
 :root[data-style="cyber"] .lgd-r1-l > * {max-width:100%;white-space:normal;overflow-wrap:anywhere}
 :root[data-style="cyber"] .lgd-tchip.on {border-color:var(--cy-yellow);background:var(--cy-yellow);color:var(--cy-black)}

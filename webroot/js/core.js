@@ -561,6 +561,8 @@ function morphAttrs(a, b) {
   if (segDir && a.style.getPropertyValue('--seg-dir') !== segDir) {
     a.style.setProperty('--seg-dir', segDir);
   }
+  // 轮询与展开重绘可能替换整条 style。业务属性按新数据更新，再续上此刻的按压状态。
+  if (a._hncContact) a._hncContact.sync();
   if (a.nodeName === 'INPUT' && (a.type === 'checkbox' || a.type === 'radio')) {
     var ck = b.hasAttribute('checked');
     if (a.defaultChecked !== ck) { if (a !== activeEl) a.checked = ck; a.defaultChecked = ck; }
@@ -1124,7 +1126,7 @@ var S = {
   filter: LS.get('hnc_device_filter', 'recent'), q: '', batch: false, picked: {}, open: {}, sel: null, busy: {},
   refreshMode: LS.get('hnc.refresh-mode', 'balanced'),
   statsRange: 'today', aseg: 'stats', appsSub: 'active', devTab: {}, puEditSlot: 0, signal: null,
-  theme: LS.get('hnc6.theme', 'auto'), motion: LS.get('hnc6.motion', '1') !== '0', glassTint: clamp(Math.round(num(LS.get('hnc6.glass_tint', '50'), 50)), 0, 100), style: (function(){ var sv = LS.get('hnc6.style', 'default'); if (sv === 'apple') sv = 'cyber'; return ['cyber', 'liquid'].indexOf(sv) >= 0 ? sv : 'default'; })(),
+  theme: LS.get('hnc6.theme', 'auto'), motion: LS.get('hnc6.motion', '1') !== '0', glassTint: clamp(Math.round(num(LS.get('hnc6.glass_tint', '50'), 50)), 0, 100), style: (function(){ var sv = LS.get('hnc6.style', 'default'); if (sv === 'apple') sv = 'cyber'; return ['cyber', 'liquid', 'alpha2'].indexOf(sv) >= 0 ? sv : 'default'; })(),
   lgVariant: normLgVariant((typeof window !== 'undefined' && window.__HNC_PREVIEW_VARIANT__) || LS.get('hnc6.lg_variant', 'pure')),
   dpi: null, probe: null, dpiHist: {}, dpiDays: 1, dpiFilter: 'all', dpiSpark: { packets: [], dns_events: [], tls_events: [], kernel_drops: [] },
   self: null, selfCfg: {}, logFile: 'combined',

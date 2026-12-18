@@ -1,0 +1,102 @@
+/* Short-lived contact feedback. The spring moves the foreground of
+   fixed optical windows and keeps the real controls under the finger. */
+[data-pressure=key] {
+  translate:var(--contact-translation,0 0);
+  scale:var(--contact-scale,1)
+}
+[data-glass=liquid] [data-pressure] {
+  --load:var(--contact-load,0);
+  --follow-x:calc(var(--contact-u,0)*var(--load)*1.9px);
+  --follow-y:calc(var(--contact-v,0)*var(--load)*1.45px)
+}
+[data-glass=liquid] [data-pressure=key] {
+  transform-origin:calc(50% + 28%*var(--contact-u)) calc(50% + 38%*var(--contact-v))
+}
+[data-glass=liquid] :where([data-pressure=cap],[data-pressure=row],[data-pressure=field]) {
+  position:relative;
+  isolation:isolate
+}
+[data-glass=liquid] :where([data-pressure=cap],[data-pressure=row],[data-pressure=field])::after,
+[data-glass=liquid] [data-pressure=pill]::before {
+  content:"";
+  position:absolute;
+  pointer-events:none;
+  z-index:-1;
+  opacity:clamp(0,var(--load),1)
+}
+
+/* A single small, transparent lens inside the existing control. A
+   displacement map samples its backdrop, never the symbol or badge. */
+[data-glass=liquid] [data-pressure=cap]::after {
+  inset:1px;
+  border-radius:999px;
+  background:rgb(var(--sub-rgb)/.093);
+  box-shadow:inset 0 -.7px .8px rgb(var(--depth)/.10),0 3px 8px -3px rgb(var(--depth)/.14);
+  transform:translate(var(--follow-x),var(--follow-y))
+    scale(calc(.88 + .16*var(--load)),calc(.82 + .23*var(--load)))
+}
+[data-glass=liquid]:not([data-optics-lite]) [data-pressure=cap]::after {
+  -webkit-backdrop-filter:var(--contact-lens,none);
+  backdrop-filter:var(--contact-lens,none)
+}
+[data-glass=liquid] .device-actions [data-pressure=cap]::after {inset:1px 0}
+[data-glass=liquid] :is(.dd-btn,.sample)[data-pressure=cap]::after {inset:2px 4px}
+[data-glass=liquid] [data-pressure=pill]::before {
+  inset:1px;
+  border-radius:inherit;
+  background:rgb(var(--sub-rgb)/.10);
+  transform:translate(var(--follow-x),var(--follow-y)) scale(calc(.85 + .15*var(--load)))
+}
+
+/* Wide reading rows flex locally. Their text, dividers and hit bounds
+   are stationary. Only the nearest end carries the stronger tint. */
+[data-glass=liquid] [data-pressure=row]::after {
+  inset:3px 5px;
+  border-radius:min(var(--r-md),19px);
+  background:radial-gradient(ellipse 78% 140% at calc(50% + 50%*var(--contact-u)) 50%,
+    rgb(var(--sub-rgb)/.105),rgb(var(--sub-rgb)/.035));
+  transform-origin:calc(50% + 50%*var(--contact-u)) center;
+  transform:scale(calc(.96 + .04*var(--load)),calc(.84 + .16*var(--load)))
+}
+[data-glass=liquid] .dev-h[data-pressure=row]::after {
+  inset:5px;
+  border-radius:calc(var(--panel-radius) - 5px)
+}
+[data-glass=liquid] [data-pressure=field]::after {
+  inset:1px;
+  border-radius:inherit;
+  box-shadow:inset 0 0 0 1.5px var(--divider)
+}
+/* Keep the chart scale and the measured height of each bar unchanged. */
+[data-glass=liquid] [data-pressure=bar] > .bar {
+  scale:calc(1 + var(--load)*.12) 1
+}
+[data-glass=liquid] :where([data-pressure=key]:is(.btn,.cc-tile,.pu-tile,.v6-mini-btn,.chip,.v6-dev-pill,.gx-btn,.bw-pre-pill,.wp-mpill,.lgd-act-btn,.lgd-tchip,.pu-sim-act)) {
+  position:relative;
+  isolation:isolate
+}
+[data-glass=liquid] [data-pressure=key]:is(.btn,.cc-tile,.pu-tile,.v6-mini-btn,.chip,.v6-dev-pill,.gx-btn,.bw-pre-pill,.wp-mpill,.lgd-act-btn,.lgd-tchip,.pu-sim-act)::after {
+  content:"";
+  position:absolute;
+  inset:0;
+  pointer-events:none;
+  z-index:-1;
+  border-radius:inherit;
+  opacity:clamp(0,var(--load),1);
+  background:radial-gradient(ellipse farthest-corner at calc(50% + 50%*var(--contact-u)) calc(50% + 50%*var(--contact-v)),rgb(var(--sub-rgb)/.11),transparent)
+}
+[data-glass=liquid] [data-pressure] > :is(.av,.gi,.appi,.cc-orb,.v6-app-ic,svg) {
+  translate:var(--follow-x) var(--follow-y);
+  scale:calc(1 + .086*var(--load))
+}
+[data-glass=liquid] [data-pressure=cap].hbtn > svg {
+  scale:calc(1 + .135*var(--load))
+}
+[data-glass=liquid] [data-pressure=row] > :is(.tool-arrow,.chev) {
+  translate:calc(1.8px*var(--load)) 0
+}
+@media (prefers-reduced-transparency:reduce) {
+  [data-glass=liquid]:not([data-optics-lite]) [data-pressure=cap]::after {
+    -webkit-backdrop-filter:none;backdrop-filter:none
+  }
+}

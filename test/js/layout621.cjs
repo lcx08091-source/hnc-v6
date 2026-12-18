@@ -93,7 +93,7 @@ async function insets(page) {
   await page.evaluate(() => localStorage.setItem('hnc6.top_inset','800'));
   await settings(page);
   await check(0);
-  for (const style of ['frosted','default','cyber','liquid']) {
+  for (const style of ['frosted','default','cyber','alpha2','liquid']) {
     await page.evaluate(style => {
       S.style = style === 'frosted' ? 'liquid' : style;
       S.glassMode = style === 'frosted' ? 'frosted' : 'liquid';
@@ -104,7 +104,7 @@ async function insets(page) {
     await setTop(45); await check(45);
     await setTop(0); await check(0);
   }
-  console.log('PASS 四主题顶栏按钮与内容同步下移，取较大安全区，刷新保留、恢复自动及非法值回退');
+  console.log('PASS 五主题顶栏按钮与内容同步下移，取较大安全区，刷新保留、恢复自动及非法值回退');
 }
 
 async function immediateEdit(page, reducedMotion) {

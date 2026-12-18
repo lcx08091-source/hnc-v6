@@ -7,8 +7,12 @@ var cssPlayback = typeof document.getAnimations === 'function' &&
   typeof CSSAnimation !== 'undefined' && typeof CSSTransition !== 'undefined';
 
 function syncPlaybackRate(effect) {
-  if (effect.updatePlaybackRate) effect.updatePlaybackRate(motionParams.speed);
-  else effect.playbackRate = motionParams.speed;
+  // 持续按住进度表示真实的 800ms，不跟随可调的视觉动画速度。
+  var target = effect.effect && effect.effect.target;
+  if (target && target.matches && target.matches('.hold .fill')) return;
+  var rate = effect.playbackRate < 0 ? -motionParams.speed : motionParams.speed;
+  if (effect.updatePlaybackRate) effect.updatePlaybackRate(rate);
+  else effect.playbackRate = rate;
 }
 function syncCssRates(host) {
   if (!cssPlayback || !host || !host.getAnimations) return;
@@ -77,6 +81,7 @@ function motionTheme() {
   if (g === 'liquid') return 'liquid';
   if (g === 'frosted') return 'frosted';
   if (r.getAttribute('data-style') === 'cyber') return 'cyber';
+  if (r.getAttribute('data-style') === 'alpha2') return 'alpha2';
   return 'default';
 }
 
@@ -87,10 +92,20 @@ function themePhys(mode) {
       q: bouncy ? 'cubic-bezier(.19,1.12,.36,1)' : 'cubic-bezier(.2,1.04,.33,1)',
       soft: 'cubic-bezier(.2,.83,.27,1)',
       lens: { k: bouncy ? 580 : 760, c: bouncy ? 31 : 38 },
-      sheet: { k: bouncy ? 350 : 425, c: bouncy ? 31 : 38 },
+      sheet: { k: bouncy ? 440 : 510, c: bouncy ? 32 : 37 },
       foldMs: 330, page: { dur: 310, step: 17, y: 12 },
       stagger: { max: 9, delay: 21, dur: 340, y: 10 },
       seg: { dur: 290 }, numDur: 375
+    },
+    // Preserve the 6.3.0 Alpha 2 lens and sheet timing on the current spring solver.
+    alpha2: {
+      q: bouncy ? 'cubic-bezier(.22,1.34,.36,1)' : 'cubic-bezier(.22,1.26,.36,1)',
+      soft: 'cubic-bezier(.20,.96,.32,1)',
+      lens: { k: bouncy ? 480 : 550, c: bouncy ? 34 : 39.5 },
+      sheet: { k: bouncy ? 290 : 340, c: bouncy ? 27 : 32.5 },
+      foldMs: 320, page: { dur: 250, step: 18, y: 9 },
+      stagger: { max: 10, delay: 24, dur: 350, y: 11 },
+      seg: { dur: 320 }, numDur: 380
     },
     frosted: {
       q: 'cubic-bezier(.22,.95,.34,1)', soft: 'cubic-bezier(.28,.83,.25,1)',
@@ -168,6 +183,7 @@ function enterItem(el, p, i, tp) {
   var frames;
   switch (tp.mode) {
     case 'liquid':
+    case 'alpha2':
       frames = [{ translate: move }, { translate: '0px 0px' }];
       break;
     case 'cyber':
@@ -276,7 +292,7 @@ function readTranslateX(el, fallback) {
   return fallback;
 }
 
-/* ── 四模式分段控制器滑块物理覆写 (实时在途坐标起跳 + data-spring="1" 屏蔽 CSS transition 抢控制权) ── */
+/* 分段控制器。data-spring="1" 避免 CSS transition 和当前动画抢控制权。 */
 function placeSegs(root) {
   $$('.seg', root || document).forEach(function (s) {
     var on = $('button.on', s), th = $('.thumb', s);
@@ -284,6 +300,18 @@ function placeSegs(root) {
     var nx = on.offsetLeft, nw = on.offsetWidth, w = nw + 'px', tf = 'translate3d(' + nx + 'px,0,0)';
     var prevX = th._lx;
     var first = prevX == null || !th.style.transform || th.style.width === '0px';
+    if (motionTheme() === 'liquid' && window.HNCLiquid) {
+      s.toggleAttribute('data-slide',HNCLiquid.canSlide(s));
+      if (!th.hasAttribute('data-spring')) th.setAttribute('data-spring', '1');
+      if (!first && prevX === nx && th.style.width === w) return;
+      var before = !first && fxOn('press') && !lowFx() && th.getBoundingClientRect();
+      if (th._segAnim) th._segAnim.cancel();
+      th._lx = nx;
+      th.style.width = w;
+      th.style.transform = tf;
+      if (before) HNCLiquid.sweep(s, th, before);
+      return;
+    }
     if (!first && !th._segAnim && th.style.width === w && th.style.transform === tf) return;
     // 连点打断时在 cancel() 前读取当前实时合成帧 translateX，杜绝跳回旧终点 th._lx
     var startX = first ? nx : readTranslateX(th, prevX);
@@ -312,7 +340,7 @@ function placeSegs(root) {
     if ((adx <= 1.5 && dw <= 1.5) || (typeof PERF !== 'undefined' && PERF.low) || !th.animate) return;
     var startW = prevW + 'px';
     var frames;
-    if (tp.mode === 'liquid' && adx > 4) {
+    if (tp.mode === 'alpha2' && adx > 4) {
       var stretch = Math.min(1.10, 1 + adx / 380), squash = Math.max(0.92, 1 - (stretch - 1) * 0.52);
       var midX = startX + dx * 0.50, overX = nx + (dx > 0 ? 1.2 : -1.2);
       frames = [
@@ -480,27 +508,61 @@ Spring.prototype.step = function (t) {
 };
 function springP() { return themePhys().sheet; }
 function appleSheet() { return motionOn() && !lowFx(); }
-var SM = { open: false, closing: false, h: 520 };
-var shSpring = new Spring({ k: 340, c: 32.5 }, function (y) {
-  var sh = $('#sheet');
-  if (!sh) return;
-  y = Math.max(-20, y);
-  sh.style.transform = 'translate3d(-50%,' + y.toFixed(2) + 'px,0)';
-  if (SM.open && !SM.closing) {
-    var sc = $('#scrim');
-    if (sc && y > 0) sc.style.opacity = String(clamp(1 - y / Math.max(240, SM.h * 0.95), 0, 1).toFixed(3));
-    else if (sc) sc.style.opacity = '';
+// Move the shell and reveal its contents at full resolution. Only the last
+// part of the travel narrows the leading edge; keep the resting shadow clear.
+function paintPanelY(el, y, height) {
+  el.style.transform = 'translate3d(-50%,' + y.toFixed(2) + 'px,0)';
+  var p = clamp(y / Math.max(1, height), 0, 1);
+  var liquid = motionTheme() === 'liquid' && appleSheet();
+  // Keep the labels clear of the converging corners at the bottom edge.
+  var content = el.lastElementChild;
+  if (content) content.style.opacity = liquid && p > .63 ? clamp((.87 - p) / .24, 0, 1).toFixed(3) : '';
+  if (p < .08 || !liquid) {
+    el.style.clipPath = '';
+    return;
   }
-}, function () {
+  var outside = Math.max(0, .30 - p) * 160;
+  var side = 'calc(' + (Math.pow(p, 5)*32).toFixed(2) + '% - ' + outside.toFixed(1) + 'px)';
+  el.style.clipPath = 'inset(' + (-outside).toFixed(1) + 'px ' + side + ' round calc(var(--r-lg) + 5px))';
+}
+function clearSheetMotion(sh, sc) {
+  SM.floor = -20;
+  if (sh) {
+    // Switching to simplified motion can leave WAAPI running over static CSS.
+    if (sh._morphAnim) { sh._morphAnim.cancel(); sh._morphAnim = null; }
+    if (sh._resizeAnim) { sh._resizeAnim.cancel(); sh._resizeAnim = null; }
+    sh.classList.remove('closing', 'is-spring', 'is-dragging');
+    sh.style.transform = sh.style.opacity = sh.style.transition = sh.style.clipPath = sh.style.height = '';
+    if (sh.lastElementChild) sh.lastElementChild.style.opacity = '';
+  }
+  if (sc) sc.style.transition = sc.style.opacity = '';
+}
+var SM = { open: false, closing: false, h: 520, floor: -20 };
+function paintSheetY(y) {
   var sh = $('#sheet'), sc = $('#scrim');
+  if (!sh) return;
+  y = Math.max(SM.floor, y);
+  paintPanelY(sh, y, SM.h);
+  if (!sc) return;
+  if (motionTheme() === 'liquid' && (SM.open || SM.closing)) {
+    // The finger/spring is the clock. A CSS fade on every frame lags
+    // behind a reversal, and can leave the scrim up after a short flick.
+    sc.style.transition = 'none';
+    sc.style.opacity = clamp(1 - y / SM.h, 0, 1).toFixed(3);
+  } else if (SM.open && !SM.closing) {
+    sc.style.opacity = y > 0 ? clamp(1 - y / Math.max(240, SM.h * .95), 0, 1).toFixed(3) : '';
+  }
+}
+var shSpring = new Spring({ k: 340, c: 32.5 }, paintSheetY, function () {
+  var sh = $('#sheet'), sc = $('#scrim');
+  SM.floor = -20;
   if (SM.closing) {
     SM.closing = false;
-    if (sh) { sh.classList.remove('closing', 'is-spring', 'is-dragging'); sh.style.transform = ''; sh.style.opacity = ''; sh.style.transition = ''; }
-    if (sc) sc.style.opacity = '';
+    clearSheetMotion(sh, sc);
   } else if (sh) {
     sh.classList.remove('is-spring');
     if (SM.open && Math.abs(shSpring.x) < .5) sh.style.transform = 'translate3d(-50%,0,0)';
-    if (sc) sc.style.opacity = '';
+    if (sc) sc.style.transition = sc.style.opacity = '';
   }
 });
 
@@ -508,7 +570,7 @@ var shSpring = new Spring({ k: 340, c: 32.5 }, function (y) {
    title/haptic 不算"动画"(滚动驱动 / 震动), 不受「界面动画」总开关和系统「减少动态效果」影响;
    其余效果在总开关关闭或系统要求减少动态效果时一律停用。 */
 var FX_LIST = [
-  ['title', '大标题收起', '滚动时将页面标题收进顶栏（液态玻璃 / 毛玻璃）'],
+  ['title', '大标题收起', '玻璃主题滚动时将页面标题收进顶栏'],
   ['page', '页面切换', '液态玻璃横向滑动，其他主题按各自的动效切换'],
   ['sheet', '弹层跟手物理', '弹层支持跟手下拉阻尼与速度继承丝滑收起'],
   ['morph', '共享元素展开', '弹层从点击位置平滑展开'],
@@ -556,6 +618,7 @@ function applyMotion() {
     if (window.HNCOptics) HNCOptics.rebind(true);
   }
   r.classList.toggle('fx-nofold', !motionOn() || lowFx());
+  r.classList.toggle('fx-sheet-spring', tp.mode === 'liquid' && !lowFx() && fxOn('sheet'));
   if (!motionOn()) {
     liveEffects.forEach(function (a) { a.cancel(); });
     if (typeof L !== 'undefined' && L && typeof finishLens === 'function') finishLens();
@@ -564,9 +627,7 @@ function applyMotion() {
   if ((SM.open || SM.closing) && !appleSheet()) {
     SM.open = false; SM.closing = false;
     shSpring.stop();
-    var sh = document.getElementById('sheet'), sc = document.getElementById('scrim');
-    if (sh) { sh.classList.remove('closing', 'is-spring', 'is-dragging'); sh.style.transform = ''; sh.style.opacity = ''; sh.style.transition = ''; }
-    if (sc) sc.style.opacity = '';
+    clearSheetMotion(document.getElementById('sheet'), document.getElementById('scrim'));
   }
   if (typeof navSync === 'function' && typeof NAV_T !== 'undefined') navSync();
 }
@@ -630,12 +691,14 @@ function applyTheme() {
   var tMode = (S.theme === 'light' || S.theme === 'dark') ? S.theme : 'auto';
   r.setAttribute('data-theme', resolveEffectiveTheme(tMode));
   r.setAttribute('data-theme-mode', tMode);
+  if (typeof window !== 'undefined' && window.hncSyncSystemBar) window.hncSyncSystemBar();
   if (typeof applyLookAccent === 'function') applyLookAccent();
   r.setAttribute('data-lg-variant', typeof normLgVariant === 'function' ? normLgVariant(S.lgVariant) : 'pure');
   if (S.style === 'liquid') r.setAttribute('data-style', 'apple');
-  else if (S.style === 'cyber') r.setAttribute('data-style', 'cyber');
+  else if (S.style === 'cyber' || S.style === 'alpha2') r.setAttribute('data-style', S.style);
   else r.removeAttribute('data-style');
   if (ga) r.setAttribute('data-glass', ga); else r.removeAttribute('data-glass');
+  if (typeof syncStyleWpBlur === 'function') syncStyleWpBlur();
   var hdr0 = typeof document.querySelector === 'function' ? document.querySelector('.header') : null;
   if (hdr0) hdr0._navKey = '';
   applyGlassTint();
@@ -659,7 +722,7 @@ function setGlassMode(mode) {
   applyTheme();
   if (typeof refreshHyaliteTargets === 'function') refreshHyaliteTargets();
 }
-/* 玻璃浓度(液态玻璃专用, 0 清透 … 50 标准 … 100 着色) → <html> 上的 --gx-up / --gx-dn(liquid.css 头注释);
+/* 玻璃浓度(液态玻璃、经典毛玻璃与初代玻璃共用, 0 清透 … 50 标准 … 100 着色) → <html> 上的 --gx-up / --gx-dn(liquid.css 头注释);
    标准档两个都删掉 = 旧版数值。严守 v530_frontend.js 单测契约 */
 function glassTintVars(v) { v = clamp(num(v, 50), 0, 100); return { up: v > 50 ? (v - 50) / 50 : 0, dn: v < 50 ? (50 - v) / 50 : 0 }; }
 function applyGlassTint(v) {
@@ -670,7 +733,7 @@ function applyGlassTint(v) {
 }
 var GX_T = [[10, '清透'], [40, '偏清透'], [60, '标准'], [90, '偏着色'], [101, '着色']];
 function glassTintLabel(v) { for (var i = 0; i < GX_T.length; i++) if (v < GX_T[i][0]) return GX_T[i][1]; return '着色'; }
-function apple() { return S.style === 'liquid'; }
+function apple() { return S.style === 'liquid' || S.style === 'alpha2'; }
 
 function hasWpActive() {
   if (typeof S !== 'undefined' && S && S.wpId && S.wpId !== 'none') return true;
@@ -700,6 +763,68 @@ function loadOptionalAsset(stub, attempt, ready, done) {
 /* 标题直接跟随页面滚动位置。--lt 控制页面大标题，--st 控制顶栏小标题。
    关闭动态效果时只切换两个端点。关掉标题收起时，顶栏保留品牌。 */
 var NAV_T = { devices: '设备', apps: '应用', vector: '智能护航', stats: '分析', settings: '设置' }, navRaf = 0;
+// A short scroll can stop with two translucent titles. Finish that handoff
+// on the header alone. Keep the last painted position as the new anchor
+// when a finger interrupts, without snapping the actual scroll offset.
+var navRest = { timer:0, raf:0, page:null, origin:0, value:0, held:false, pending:null };
+function trackTitleTouch(e) {
+  navRest.held = !!(e.touches && e.touches.length);
+  if (!navRest.held && navRest.pending) navRest.pending();
+}
+['touchstart','touchend','touchcancel'].forEach(function(type) {
+  document.addEventListener(type,trackTitleTouch,{capture:true,passive:true});
+});
+window.addEventListener('blur',trackTitleTouch);
+function paintTitleProgress(hdr, pg, small, large) {
+  hdr.style.setProperty('--st', small.toFixed(3));
+  if (!pg || pg.id === 'p-devices') return;
+  // The compact title appears at 1/3. On reversal after settling its
+  // progress no longer equals raw scroll, so fade the large one with it.
+  var value = clamp(Math.max(large,(small-.13) / .20),0,1).toFixed(3);
+  if (pg._ltVal !== value) {
+    pg._ltVal = value;
+    pg.style.setProperty('--lt',value);
+  }
+}
+function navTitleProgress(hdr, pg, position, smooth, large) {
+  clearTimeout(navRest.timer);
+  cancelAnimationFrame(navRest.raf);
+  navRest.timer = navRest.raf = 0;
+  navRest.pending = null;
+  if (!smooth || !pg || position <= 0 || position >= 1) {
+    navRest.page = null;
+    return position;
+  }
+  var value = position;
+  if (navRest.page === pg) {
+    var x = navRest.origin, p = navRest.value;
+    value = position < x ? p * position/x : p + (1-p) * (position-x)/(1-x);
+  } else navRest.page = null;
+  var target = position >= .5 ? 1 : 0;
+  if (Math.abs(target-value) < .001) return value;
+  var y = pg.scrollTop;
+  function settle() {
+    navRest.pending = null;
+    if (navRest.held) { navRest.pending = settle; return; }
+    var start = 0, frames = 0;
+    var duration = 155 / Math.max(.25,motionParams.speed);
+    function tick(now) {
+      if (pg.scrollTop !== y || !pg.classList.contains('on') || !motionOn() || !fxOn('title')) return;
+      // A slow compositor must not read a missed frame as a stopped pan.
+      if (++frames < 3) { navRest.raf = requestAnimationFrame(tick); return; }
+      if (!start) start = now;
+      var t = clamp((now-start)/duration,0,1);
+      navRest.page = pg;
+      navRest.origin = position;
+      navRest.value = value + (target-value) * (1-Math.pow(1-t,3));
+      paintTitleProgress(hdr,pg,navRest.value,large);
+      navRest.raf = t < 1 ? requestAnimationFrame(tick) : 0;
+    }
+    navRest.raf = requestAnimationFrame(tick);
+  }
+  navRest.timer = setTimeout(settle,155);
+  return value;
+}
 function navSync() {
   var hdr = document.querySelector('.header'), ht = document.getElementById('htitle'); if (!hdr || !ht) return;
   var curTitle = NAV_T[S.page] || '';
@@ -712,11 +837,10 @@ function navSync() {
   var lt = smooth ? clamp((y - 3) / 21, 0, 1) : st;
   var hs = clamp((y - (on ? 56 : 8)) / 20, 0, 1);
   var ltS = lt.toFixed(3), stS = st.toFixed(3), hsS = hs.toFixed(3);
-  var nk = (S.page || '') + '|' + (on ? 1 : 0) + '|' + ltS + '|' + stS + '|' + hsS;
-  if (hdr._navKey === nk && (!pg || pg._ltVal === ltS)) return;
+  var nk = (S.page || '') + '|' + (smooth ? 2 : on ? 1 : 0) + '|' + ltS + '|' + stS + '|' + hsS;
+  if (hdr._navKey === nk) return;
   hdr._navKey = nk;
-  if (pg && pg._ltVal !== ltS) { pg._ltVal = ltS; pg.style.setProperty('--lt', ltS); }
-  hdr.style.setProperty('--st', stS);
+  paintTitleProgress(hdr, pg, navTitleProgress(hdr, pg, st, smooth, lt), lt);
   hdr.style.setProperty('--hs', hsS);
   hdr.classList.toggle('hs-on', hs > 0);
 }
@@ -763,13 +887,21 @@ document.addEventListener('scroll', function (e) {
     }
   }
   function reveal(el, bottom) {
-    var host = el.closest('#sheet-body, .page');
+    var host = el.closest('#sheet-body, #dev-side, .page');
     if (!host) return;
     var rect = el.getBoundingClientRect(), area = host.getBoundingClientRect();
     var head = host.id === 'sheet-body' ? null : document.querySelector('.header');
     var top = Math.max(area.top, vv && vv.offsetTop || 0, head ? head.getBoundingClientRect().bottom : 0) + 16;
+    if (host.id === 'dev-side') {
+      var label = host.querySelector('.side-head');
+      if (label) top = Math.max(top, label.getBoundingClientRect().bottom + 6);
+    }
     var limit = Math.min(area.bottom, bottom) - 18;
     if (limit <= top) return;
+    // 搜索后还要看见首条结果。横屏高度不足时，仍以完整露出输入框为先。
+    if (el.id === 'q' || el.id === 'app-q') {
+      limit = Math.min(limit, Math.max(top + rect.height, limit - (el.id === 'q' ? 168 : 126)));
+    }
     var delta = rect.bottom > limit ? rect.bottom - limit : Math.min(0, rect.top - top);
     if (Math.abs(delta) >= 1) host.scrollTop += delta;
     if (feedback) {

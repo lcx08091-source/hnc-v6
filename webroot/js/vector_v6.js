@@ -4415,7 +4415,7 @@ function v6RenderPrivacySubviewHtml() {
     '<div class="sgrp-h scard-h scard-head">' +
       gi('red', 'eye') +
       '<span class="tx"><b>隐私明文安检 <span id="lgd-stream-mode">' + v6StreamModeBadgeHtml() + '</span></b><small>不安装证书、不解密 HTTPS，实时抓出本机与热点裸奔发送敏感信息的明文请求</small></span>' +
-      '<div id="lgd-head-acts" style="display:inline-flex;gap:6px;flex-wrap:wrap">' +
+      '<div id="lgd-head-acts">' +
         (undoCnt > 0 ? '<button type="button" class="v6-mini-btn warn press" data-v6-act="lgd-undo-block">撤销 (' + undoCnt + ')</button>' : '') +
         '<button type="button" class="v6-mini-btn press" data-v6-act="lgd-refresh">刷新</button>' +
         '<button type="button" class="v6-mini-btn dan press" data-v6-act="lgd-clear">清空</button>' +
@@ -5162,7 +5162,10 @@ function closeScalpelDrawer(fromPop) {
   if (sc) sc.classList.remove('show');
   if (dr) {
     dr.classList.remove('show');
-    setTimeout(function () { if (!V6.scalpel.open) dr.hidden = true; }, 260);
+    clearTimeout(dr._hideTimer);
+    dr._hideTimer = setTimeout(function () { if (!V6.scalpel.open) dr.hidden = true; },
+      typeof drawerExitDelay === 'function' ? drawerExitDelay() : 260);
+    if (sc && typeof shieldPanelExit === 'function') shieldPanelExit(dr, sc, true);
   }
   if (typeof window.__hncSyncModalHistory === 'function') {
     V6.scalpel._pushedHist = false;

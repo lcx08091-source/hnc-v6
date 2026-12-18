@@ -1,5 +1,5 @@
 // node test/js/dashboard.cjs [preview.html]
-// 拦截预览页的全部请求，验证四种外观、触控入口和速率缺样。真实 HTTP 契约另测。
+// 拦截预览页的全部请求，验证五种外观、触控入口和速率缺样。真实 HTTP 契约另测。
 'use strict';
 const {chromium} = require('playwright');
 const {execFileSync} = require('node:child_process');
@@ -23,7 +23,7 @@ async function inspect(page, file, width) {
     await page.locator('#sheet.show').waitFor({state:'hidden'});
   };
   const tools = ['radio','notify','hotspot','look'];
-  const styles = ['liquid','frosted','default','cyber'];
+  const styles = ['liquid','frosted','default','alpha2','cyber'];
   const rack = tab => page.locator('#p-'+tab+' .tool-rack button:visible').evaluateAll(nodes=>nodes.map(n=>n.dataset.tool));
   const fit = async (selector,ctx) => {
     const bad = await page.locator(selector).evaluateAll(nodes=>nodes.filter(b=>{
@@ -86,23 +86,27 @@ async function inspect(page, file, width) {
       c.fillStyle='#2887ed'; c.fillRect(0,320,320,320);
       return el.toDataURL().split(',')[1];
     });
+    // .set-top-meta 只负责布局。分别检查实际显示背景的分段控件和分组标题。
+    const surfaces = ['.set-top-meta .seg','.set-lv-hd'];
     // 在就绪标记变更时同步取样，避免 Playwright 的下一次往返错过首帧。
-    await page.evaluate(()=>{
+    await page.evaluate(surfaces=>{
       const root=document.documentElement;
       const observer=new MutationObserver(()=>{
         if (root.dataset.wpReady!=='1') return;
         observer.disconnect();
-        window.firstWallpaperRadii=['.set-top-meta','.set-lv-hd'].map(selector=>
+        window.firstWallpaperRadii=surfaces.map(selector=>
           getComputedStyle(document.querySelector('#p-settings '+selector)).borderTopLeftRadius);
       });
       observer.observe(root,{attributes:true,attributeFilter:['data-wp-ready']});
-    });
+    },surfaces);
     await page.locator('#wp-file').setInputFiles({name:'contrast.png',mimeType:'image/png',buffer:Buffer.from(png,'base64')});
     await page.waitForFunction(()=>S.wpId==='custom' && document.documentElement.dataset.wpReady==='1',null,{timeout:8000});
-    assert.deepEqual(await page.evaluate(()=>window.firstWallpaperRadii),['24px','12px'],'壁纸就绪首帧应立即显示两处设置圆角');
-    for (const selector of ['.set-top-meta', '.set-lv-hd']) {
-      const radius = await page.locator('#p-settings '+selector).first().evaluate(el=>parseFloat(getComputedStyle(el).borderTopLeftRadius));
-      assert.ok(radius > 0,'壁纸模式下设置分组的圆角消失 '+selector);
+    const first = await page.evaluate(()=>window.firstWallpaperRadii);
+    assert.equal(first.length,surfaces.length);
+    for (const [i,selector] of surfaces.entries()) {
+      const radius = await page.locator('#p-settings '+selector).first().evaluate(el=>getComputedStyle(el).borderTopLeftRadius);
+      assert.ok(parseFloat(radius) > 0,'壁纸模式下设置分组的圆角消失 '+selector);
+      assert.equal(first[i],radius,'壁纸就绪首帧的圆角应与稳定后相同 '+selector);
     }
     await tap('#tabs [data-tab=devices]');
     await home();
@@ -121,7 +125,9 @@ async function inspect(page, file, width) {
         return (d.glass || d.style || 'default') === s && d.theme === t;
       },[style,tone],{timeout:4500});
       assert.deepEqual(await page.locator('#sheet [data-style-pick][aria-pressed=true], #sheet [data-theme-pick][aria-pressed=true]').evaluateAll(els => els.map(e=>e.dataset.stylePick||e.dataset.themePick)),[style,tone]);
-      await fit('#sheet .look-grid button, #sheet .look-modes button',ctx);
+      assert.equal(await page.locator('#sheet .look-grid button:visible').count(),5);
+      assert.equal(await page.locator('#sheet .look-modes button:visible').count(),style==='liquid' ? 8 : 3);
+      await fit('#sheet .look-grid button, #sheet .look-modes button:visible',ctx);
       await tap('#sheet [data-close]');
       await page.locator('#sheet.show').waitFor({state:'hidden'});
       await fit('#p-settings .tool-rack [data-tool]',ctx);
@@ -149,7 +155,7 @@ async function inspect(page, file, width) {
       await close();
     }
   }
-  console.log('PASS', width, '四主题深浅模式、双列速率、设置直达四项、信号直达及宽度检查');
+  console.log('PASS', width, '五主题深浅模式、双列速率、设置直达四项、信号直达及宽度检查');
   await tap('[aria-controls=gops]');
   await page.locator('#gops.open [data-tool=hotspot]').waitFor();
   await tap('[aria-controls=gops]');
@@ -167,7 +173,7 @@ async function inspect(page, file, width) {
     assert.equal(await page.locator('#p-devices .device-query .dd-btn span').innerText(),key==='recent'?'近 7 天活跃':'只看在线');
   }
   await settings();
-  for (const [text,key] of [['锁频段','radio'],['锁频点','radio'],['PCI','radio'],['4G','radio'],['免打扰','notify'],['通知栏','notify'],['USB','hotspot'],['赛博','look']]) {
+  for (const [text,key] of [['锁频段','radio'],['锁频点','radio'],['PCI','radio'],['4G','radio'],['免打扰','notify'],['通知栏','notify'],['USB','hotspot'],['赛博','look'],['初代','look'],['Alpha 2','look'],['分层玻璃','look']]) {
     await page.fill('#set-q',text);
     await page.locator('#p-settings .searching [data-tool='+key+']:visible').waitFor({timeout:3000});
     assert.deepEqual(await rack('settings'),[key]);
@@ -187,7 +193,8 @@ async function inspect(page, file, width) {
       applyLive({...S.live,hotspot_active:true,rx_bps:rx,tx_bps:tx,hotspot_iface:iface,devices_available:available});
       S.devicesStale=false;
       drawSpark(); paintHero(false);
-      return [!!$('#spark .line-rx'),!!$('#spark .line-tx'),$('#h-up').textContent,$('#hero-spark-hud').textContent];
+      // 只检查实际画出的系列，赛博主题的 <defs> 中即便没有数据也有渐变。
+      return [!!$('#spark g.line-rx path'),!!$('#spark g.line-tx path'),$('#h-up').textContent,$('#hero-spark-hud').textContent];
     }
     return [sample(20,30,'test0'),sample(21,0,'test0'),sample(22,null,'test0'),sample(23,34,'test0'),
       sample(24,35,'test0'),sample(25,36,'test1'),sample(0,0,'test1',false)];
@@ -195,7 +202,7 @@ async function inspect(page, file, width) {
   assert.deepEqual(results.map(x=>x.slice(0,2)), [[false,false],[true,true],[true,false],[true,false],[true,true],[false,false],[false,false]]);
   assert.equal(results[1][2],'0.00');
   assert.equal(results[2][2],'—');
-  assert.match(results[4][3],/5 次采样/);
+  assert.match(results[4][3],/5 次采样|采样 5 次/);
   assert.match(results[6][3],/不可用/);
   assert.deepEqual(errors,[]);
   console.log('PASS', width, '展开和收起全局操作、切换设备过滤、关键词与空结果、缺样、真实零值、切换接口时重置历史、未发起外部请求');

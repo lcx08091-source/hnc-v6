@@ -23,7 +23,7 @@ from playwright.sync_api import sync_playwright
 RECIPES = ("pure", "prism", "dew")
 URL = "https://optics.invalid/"
 # 靶面宽高与底图的移动距离都对齐到 32 px，避免低分辨率纹理的采样相位改变。
-TARGET = """<!doctype html><html lang="zh-CN">
+TARGET = """<!doctype html><html lang="zh-CN" data-lg-scope="full">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <style>
 body{margin:0;overflow:hidden}
@@ -208,8 +208,23 @@ def check_preview(page, args, preview, errors):
       HNCMock.pause(); setStyle('liquid'); setTheme('light'); setGlassTint(50);
       HNCOptics.mode('auto'); HNCLab.probe('grid');
     }""")
+    # The default layered page must keep its controls refractive without
+    # allocating an optical window for the reading surfaces. Continue with
+    # the existing large-panel measurements on the same canvas in full mode.
+    page.evaluate("setLgScope('controls')")
+    wait(page, """HNCOptics.info.path==='webgl' &&
+      document.querySelector('.search[data-refract]') && document.querySelector('.top-tools[data-refract]') &&
+      !document.querySelector('.net-overview[data-refract], #dev-list[data-refract]')""")
+    page.evaluate("window.initialCanvas=document.querySelector('#hnc-optics')")
+    for variant in RECIPES:
+        page.evaluate("v=>setLgVariant(v)", variant)
+        capture(page, args, "layered-" + variant)
+        assert page.locator("#dock-bend feDisplacementMap").count() == (3 if variant == "prism" else 1)
+        assert not page.locator(".net-overview[data-refract],#dev-list[data-refract]").count()
+    page.evaluate("setLgScope('full')")
     active = "HNCOptics.info.path==='webgl' && !!document.querySelector('.net-overview[data-refract]')"
     wait(page, active)
+    assert page.evaluate("initialCanvas===document.querySelector('#hnc-optics')")
     page.wait_for_timeout(500)
     assert not page.locator(".dev[data-refract],.dev [data-refract],#tabbar [data-refract]").count()
     for variant in RECIPES:

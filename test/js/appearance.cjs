@@ -52,13 +52,20 @@ async function checkNavigation(p, style, route) {
   assert.equal(nav.slots,5,context);
   assert.equal(nav.active,1,context);
   assert(nav.inView,context);
-  assert.equal(nav.mirror,style === 'cyber',context);
-  assert.equal(nav.masked,style === 'cyber',context);
+  const mirrored = style === 'cyber' || style === 'alpha2';
+  assert.equal(nav.mirror,mirrored,context);
+  assert.equal(nav.masked,mirrored,context);
   if (style === 'cyber') {
     assert.equal(nav.mirrorTab,route,context);
     assert(nav.tint[3] > 0 && nav.lensHeight > 20,context);
     assert.notDeepEqual(nav.mirrorColor,nav.tint,context);
     assert.notDeepEqual(nav.mirrorColor,nav.rest,context);
+  } else if (style === 'alpha2') {
+    assert.equal(nav.mirrorTab,route,context);
+    assert.deepEqual(nav.mirrorColor,nav.accent,context);
+    assert.notDeepEqual(nav.mirrorColor,nav.rest,context);
+    assert(nav.floating && nav.lensHeight > 20,context);
+    assert.notEqual(nav.backdrop,'none',context);
   } else {
     assert.notDeepEqual(nav.selected,nav.rest,context);
     if (style === 'default') {
@@ -91,6 +98,16 @@ async function check(p, html) {
   await p.goto(url);
   await open();
   await tap('[data-style-pick=liquid]');
+  const initialScope = await p.locator('html').getAttribute('data-lg-scope');
+  const scope = p.locator('#sheet [data-lg-scope-pick][aria-pressed=true]');
+  assert.equal(await scope.getAttribute('data-lg-scope-pick'),initialScope);
+  for (const option of ['controls','full']) {
+    await tap('[data-lg-scope-pick='+option+']');
+    assert.equal(await scope.getAttribute('data-lg-scope-pick'),option);
+    assert.equal(await p.locator('html').getAttribute('data-lg-scope'),option);
+    assert.equal(await p.evaluate(()=>localStorage.getItem('hnc6.lg_scope')),null);
+  }
+  // 分层方案有意让数据面板保持实底。全域方案的主面板应该支持五档浓度。
   // 旧版连续值处于两档之间，打开面板必须有回显且不能改写。
   await p.evaluate(() => { setGlassTint(38); syncLookPicker(); });
   assert.equal(await tint.getAttribute('data-look-tint'), '25');
@@ -115,20 +132,38 @@ async function check(p, html) {
   await enter('#12xxx');
   assert.equal(await hex.inputValue(),'#D42E51');
   await tap('[data-theme-pick=dark]');
-  for (const s of ['default','cyber','frosted','liquid']) {
+  for (const s of ['default','cyber','frosted','alpha2','liquid']) {
     await tap('[data-style-pick=' + s + ']');
     assert.equal(await p.locator('#sheet [data-style-pick][aria-pressed=true]').getAttribute('data-style-pick'),s);
     assert.equal(await p.locator('#sheet [data-theme-pick][aria-pressed=true]').getAttribute('data-theme-pick'),'dark');
-    assert.equal(await p.locator('.look-glass').isVisible(),s === 'liquid' || s === 'frosted');
+    assert.equal(await p.locator('.look-glass').isVisible(),['liquid','frosted','alpha2'].includes(s));
+    assert.equal(await p.locator('.look-scope').isVisible(),s === 'liquid');
     assert.equal(await p.locator('.look-formula').isVisible(),s === 'liquid');
     await tap('.look-title [data-close]');
     await p.waitForSelector('#sheet.show',{state:'detached'});
     await checkNavigation(p,s,'settings');
     await p.tap('#tabs [data-tab=devices]');
     await checkNavigation(p,s,'devices');
+    if (s === 'alpha2') {
+      assert.deepEqual(await p.evaluate(()=>[S.style,motionTheme(),S.wpBlur,S.wpBlurManual]),['alpha2','alpha2',8,false]);
+      assert.equal(await p.locator('html').getAttribute('data-glass'),null);
+      assert.equal(await p.locator('[data-refract]').count(),0);
+      assert.equal(await p.evaluate(()=>HNCOptics.info.path),'off');
+      await p.reload();
+      await pause(p);
+      assert.equal(await p.locator('html').getAttribute('data-lg-scope'),initialScope);
+      assert.deepEqual(await p.evaluate(()=>[S.style,S.wpBlur,localStorage.getItem('hnc6.wp_blur')]),['alpha2',8,null]);
+      await p.evaluate(()=>{ setWpBlur(0); setStyle('liquid'); setStyle('alpha2'); });
+      assert.deepEqual(await p.evaluate(()=>[S.wpBlur,S.wpBlurManual]),[0,true]);
+      await p.evaluate(()=>{ setWpBlur(6,true); resetWpBlur(); });
+      await p.waitForTimeout(220);
+      assert.deepEqual(await p.evaluate(()=>[S.wpBlur,S.wpBlurManual,localStorage.getItem('hnc6.wp_blur')]),[8,false,null]);
+    } else if (s === 'liquid') {
+      assert.equal(await p.evaluate(()=>S.wpBlur),0);
+    }
     if (s !== 'liquid') await open();
   }
-  console.log('PASS 五档玻璃浓度与旧值回显，预设、取色、无效色号，四主题深色底栏');
+  console.log('PASS 五档玻璃浓度与旧值回显，预设、取色、无效色号，五主题深色底栏、分层与全域，以及初代玻璃默认模糊');
   await p.reload();
   await open();
   assert.equal(await hex.inputValue(),'#D42E51');

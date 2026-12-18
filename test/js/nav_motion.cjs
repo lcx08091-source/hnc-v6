@@ -21,12 +21,11 @@ async function trace(page, glass, mode) {
       await frame();
     };
     S.motion = mode !== 'manual';
-    S.glassMode = glass;
-    applyTheme();
+    setStyle(glass);
     await document.fonts.ready;
     await frame();
     await settle();
-    if (motionOn() !== (mode === 'normal') || document.documentElement.dataset.glass !== glass)
+    if (motionOn() !== (mode === 'normal') || motionTheme() !== glass)
       throw Error('未切换至目标主题或动画模式');
     const read = () => {
       const children = [...hdr.querySelectorAll('.brand,#sig-pill,#mode-pill,#htitle,.hbtn')];
@@ -44,8 +43,12 @@ async function trace(page, glass, mode) {
       const r = signal.getBoundingClientRect();
       const active = signal.contains(document.elementFromPoint(r.left+r.width/2,r.top+r.height/2));
       const alpha = name=>boxes.find(b=>b.name===name).alpha;
+      const tools = [...hdr.querySelectorAll('#sig-pill,#mode-pill,.hbtn')].map(el=>{
+        const box=el.getBoundingClientRect(), x=box.left+box.width/2, y=box.top+box.height/2;
+        return {name:el.id,x,y,active:el.contains(document.elementFromPoint(x,y))};
+      });
       return {y:scroller.scrollTop,x:Math.round(r.left),title:title.textContent,
-        st:alpha('htitle'),brand:alpha('brand'),demo:alpha('mode-pill'),hits,
+        st:alpha('htitle'),brand:alpha('brand'),demo:alpha('mode-pill'),hits,tools,
         available:r.width>=42 && r.left>=0 && r.right<=innerWidth && alpha('sig-pill')>.9 && active,
         running:changes().map(a=>a.transitionProperty || a.animationName || 'animation')};
     };
@@ -59,7 +62,7 @@ async function trace(page, glass, mode) {
       points.push(read());
     }
     // 快速甩动或点按回顶时，浏览器可在一帧内跨过整个区间。按动画的实际
-    // 时间轴取样，否则慢速 CI 可能恰好跳过标题和演示标识同时可见的那一帧。
+    // 时间轴取样，否则慢速 CI 可能恰好跳过品牌和标题发生遮挡的那一帧。
     const fling=[];
     if (mode==='normal') for (const y of [56,0,144,0]) {
       scroller.scrollTop=y;
@@ -85,7 +88,8 @@ async function changeMotionWhileIdle(page) {
     await frame(); await frame();
     const changes=header.getAnimations({subtree:true}).filter(a=>a.playState==='running' && Number.isFinite(a.effect.getTiming().iterations));
     await Promise.all(changes.map(a=>a.finished.catch(()=>{})));
-    return {x:signal.getBoundingClientRect().left,y:document.querySelector('#p-devices').scrollTop};
+    return {x:signal.getBoundingClientRect().left,y:document.querySelector('#p-devices').scrollTop,
+      title:+getComputedStyle(document.getElementById('htitle')).opacity};
   });
   const scroll = y => page.locator('#p-devices').evaluate((el,n)=>{el.scrollTop=n;},y);
   // 上一个用例已切换为系统减少动效。
@@ -95,7 +99,8 @@ async function changeMotionWhileIdle(page) {
   await page.waitForFunction(()=>motionOn());
   await scroll(42);
   const mid=await sample();
-  assert.ok(mid.x<start.x-5 && mid.y===42,'需要在顶栏缩进途中开始切换动效');
+  assert.ok(Math.abs(mid.x-start.x)<1 && mid.y===42 && mid.title>.1 && mid.title<.9,
+    '需要在标题交接途中开始切换动效 '+JSON.stringify(mid));
   for (const setting of ['system','lowfx']) {
     const toggle = async on => {
       if (setting==='system') {
@@ -105,12 +110,16 @@ async function changeMotionWhileIdle(page) {
     };
     await toggle(true);
     const reduced=await sample();
-    assert.ok(reduced.y===mid.y && Math.abs(reduced.x-start.x)<1,setting+' 停在旧的中间位置 '+JSON.stringify(reduced));
+    // 系统减少动态效果切换到紧凑端点。低配模式保留手指直接驱动的透明度。
+    const target=setting==='system'?1:mid.title;
+    assert.ok(reduced.y===mid.y && Math.abs(reduced.x-start.x)<1 && Math.abs(reduced.title-target)<.01,
+      setting+' 原地切换时标题进度错误 '+JSON.stringify(reduced));
     await toggle(false);
     const restored=await sample();
-    assert.ok(restored.y===mid.y && Math.abs(restored.x-mid.x)<1,setting+' 未恢复当前滚动位置对应的进度');
+    assert.ok(restored.y===mid.y && Math.abs(restored.x-mid.x)<1 && Math.abs(restored.title-mid.title)<.01,
+      setting+' 未恢复当前滚动位置对应的进度');
   }
-  console.log('PASS 静止时切换系统减少动态效果与低配模式，信号位置立即同步');
+  console.log('PASS 静止时切换系统减少动态效果与低配模式，标题进度立即同步，信号原位保留');
 }
 
 async function closeAppearance(page) {
@@ -139,24 +148,35 @@ async function check(page, html) {
     r.fulfill({path:html,contentType:'text/html;charset=utf-8'}) : r.abort());
   await page.goto(url);
   await pausePreview(page,'signal');
+  const glassThemes=['liquid','frosted'];
+  // 旧版审核文件没有第五主题。两版共用同一套定位与交接断言。
+  if (await page.locator('#look-picker').evaluate(t=>!!t.content.querySelector('[data-style-pick=alpha2]'))) {
+    glassThemes.push('alpha2');
+  }
   for (const width of [320,390]) {
     await page.setViewportSize({width,height:844});
-    for (const glass of ['liquid','frosted']) {
+    for (const glass of glassThemes) {
       for (const mode of ['normal','manual','system']) {
         const {points,fling} = await trace(page,glass,mode);
         const start=points[0], end=points.at(-1), index=points.findIndex(p=>p.y===144);
         const compact=points[index], label = [width,glass,mode].join(' ');
-        console.log(label, points.map(p=>p.x).join(' '));
-        assert.ok(compact && start.x-compact.x>24 && Math.abs(start.x-end.x)<=1,label+' 信号未收拢或未回顶');
+        // navigation.css 让 HNC 标识和紧凑标题共享左侧位置。信号、预览
+        // 按钮和三个工具键在往返滚动及中途甩动的每一帧都必须原位可点。
+        assert.ok(compact && start.y===0 && end.y===0,label+' 未到达紧凑端点或未回顶');
         for (const p of [start,end]) assert.ok(p.brand>.9 && p.demo>.9 && p.st<.1,label+' 品牌与演示标识未恢复');
-        assert.ok(compact.st>.9 && compact.brand<.1 && compact.demo<.1 && compact.title==='设备',label+' 紧凑标题错误');
-        const bad=points.concat(fling).find(p=>p.hits.length || !p.available || (mode!=='normal' && p.running.length));
-        assert.ok(!bad,label+' 遮挡、不可点或减弱动效残留 '+JSON.stringify(bad));
+        assert.ok(compact.st>.9 && compact.brand<.1 && compact.title==='设备',label+' 紧凑标题错误');
+        assert.equal(start.tools.length,5,label+' 顶栏操作缺失');
+        const bad=points.concat(fling).find(p=>p.hits.length || !p.available || p.demo<.9 ||
+          p.tools.some((b,i)=>!b.active || Math.abs(b.x-start.tools[i].x)>1 || Math.abs(b.y-start.tools[i].y)>1) ||
+          (mode!=='normal' && (p.running.length || ![0,1].includes(p.st) || ![0,1].includes(p.brand))));
+        assert.ok(!bad,label+' 遮挡、操作漂移、不可点或减弱动效残留 '+JSON.stringify(bad));
         if (mode==='normal') {
           for (const seq of [points.slice(0,index+1),points.slice(index).reverse()]) {
-            const xs=seq.map(p=>p.x), span=start.x-compact.x;
-            assert.ok(new Set(xs.filter(x=>x>compact.x+2 && x<start.x-2)).size>=3 &&
-              xs.slice(1).every((x,i)=>x<=xs[i]+1 && xs[i]-x<span*.6),label+' 信号位置跳变');
+            for (const values of [seq.map(p=>p.st),seq.map(p=>1-p.brand)]) {
+              assert.ok(new Set(values.filter(x=>x>.03 && x<.97)).size>=3 &&
+                values.slice(1).every((x,i)=>x>=values[i] && x-values[i]<.35),
+                label+' 标题交接跳变 '+values.join(' '));
+            }
           }
         }
       }
@@ -167,8 +187,9 @@ async function check(page, html) {
     await page.locator('#sheet.show .sg-panel').waitFor();
     await page.tap('#sheet [data-close]');
     await page.locator('#sheet.show').waitFor({state:'hidden'});
-    console.log('PASS',width,'液态与磨砂往返、快速回顶、演示标识、减弱动效、紧凑信号点击');
+    console.log('PASS',width,glassThemes.join('/'),'标题交接、快速回顶、固定按键、减弱动效、紧凑信号点击');
   }
+  await page.evaluate(()=>setStyle('liquid'));
   await changeMotionWhileIdle(page);
   await closeAppearance(page);
   assert.deepEqual(errors,[]);

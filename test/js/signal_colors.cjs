@@ -48,7 +48,7 @@ async function exercise(p, file) {
   };
   for (const width of [390,320]) {
     await p.setViewportSize({width,height:width===390 ? 844 : 680});
-    for (const style of ['liquid','frosted','default','cyber']) {
+    for (const style of ['liquid','frosted','default','cyber','alpha2']) {
       for (const theme of ['light','dark']) {
         await p.evaluate(([s,t,accent])=>{setStyle(s);setTheme(t);setLookAccent(accent);},[style,theme,width===320?'#BB0044':'']);
         const state = await sample('fair');
@@ -77,7 +77,7 @@ async function exercise(p, file) {
         assert.deepEqual(unknown.labels,['未上报','未上报','未上报']);
       }
     }
-    console.log('PASS',width,'四主题及明暗模式，分项和综合质量独立变色，刷新成未知时清除旧颜色');
+    console.log('PASS',width,'五主题及明暗模式，分项和综合质量独立变色，刷新成未知时清除旧颜色');
   }
   assert.deepEqual(errors,[]);
 }

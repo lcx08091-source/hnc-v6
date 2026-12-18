@@ -1,6 +1,13 @@
 # Third-Party Notices
 
-本文件列出 HNC 模块中包含的、来自第三方的数据或代码及其许可。
+本文件列出 HNC 模块中包含的第三方数据、字体与代码及其许可。
+
+## Inter 数字子集
+
+Copyright 2020 The Inter Project Authors (https://github.com/rsms/inter)
+
+[Inter](https://github.com/google/fonts/tree/main/ofl/inter) 按 [SIL Open Font License 1.1](LICENSES/Inter-OFL.txt) 授权。
+WebUI 中的 HNC Readout 为改名后的数字与小数点子集，采用 24 光学字号，保留等宽数字和部分字重轴。生成脚本与输入文件校验值见 `tools/ui_mock/readout_font.py`。内嵌字体的许可元数据保留完整许可。
 
 ## v2fly/domain-list-community
 

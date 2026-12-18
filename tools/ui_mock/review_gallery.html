@@ -35,7 +35,15 @@ figure{margin:0}figcaption{font-weight:630;text-align:center;margin:6px 0 9px}
 body:not(.compare) #compare,body.compare #grid,[hidden]{display:none}
 body:not(.compare) main{max-width:1160px}
 @media(min-width:840px){#grid{grid-template-columns:repeat(4,minmax(0,1fr))}}
+@media(min-width:1060px){#grid.five{grid-template-columns:repeat(5,minmax(0,1fr))}}
 @media(max-width:560px){#grid{grid-template-columns:minmax(0,390px)} nav{gap:14px} button,select{font-size:13px}}
+@media(max-width:410px){nav{justify-content:space-between;gap:5px;padding-inline:10px}nav button{font-size:clamp(12px,3.7vw,14px)}}
+@media(max-width:800px){
+  .harmony nav{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:1px 8px;margin-block:9px 13px}
+  .harmony nav button{font-size:clamp(12px,3.45vw,14px);padding:9px 0}
+  .harmony nav button[aria-pressed=true]{background:var(--paper);border-radius:9px 9px 0 0}
+  .harmony nav button:only-child{grid-column:1/-1}
+}
 @media(prefers-color-scheme:dark){body{--ink:#e9eff2;--muted:#bccbd4;--bg:#141a21;--paper:#202d3a;--accent:#91c9ff;color-scheme:dark}}
 </style>
 </head>
@@ -60,9 +68,13 @@ const byId=id=>document.getElementById(id);
 const scene=byId('scene'),mode=byId('mode'),grid=byId('grid'),split=byId('split');
 const pages={devices:'设备',apps:'应用',vector:'智能护航',stats:'分析',settings:'设置'};
 const themes={liquid:'液态玻璃',frosted:'经典毛玻璃',default:'极简精密',cyber:'赛博机甲'};
+const fifth=!!source['pages/alpha2-dark-devices.png'];
+if(fifth)themes.alpha2='初代玻璃 · Alpha 2';
 const recipes={pure:'纯透无框',prism:'棱镜色散',dew:'凝脂水滴'};
 const walls={none:'默认背景',clouds:'蓝天白云',forest:'森林',night:'夜景',portrait:'人物',fern:'蕨叶',lake:'湖面',flat:'纯灰',grid:'黑白网格',bands:'彩色斜纹',vivid:'高饱和色'};
+if(fifth)Object.assign(walls,{canopy:'林间晴空',mountains:'雪山暮色'});
 const details={expanded:'设备详情',delay:'延迟与丢包',quota:'应用与配额',appearance:'主题外观',lab:'预览设置','lab-optics':'光学调试','json-panel':'配置健康检查'};
+if(fifth)Object.assign(details,{menu:'筛选菜单',actions:'操作面板',alerts:'通知与告警',signal:'蜂窝信号',privacy:'隐私安检'});
 const dual=!!source['dual/full-dark-devices.png'];
 const sets=[
   pages,
@@ -156,17 +168,100 @@ function select(i){
   scene.replaceChildren(...Object.entries(group).map(([k,title])=>new Option(title,k)));
   show();
 }
-for(const [i,name] of tabs.entries()){
-  const b=document.createElement('button');b.textContent=name;b.onclick=()=>select(i);
-  document.querySelector('nav').append(b);
+// A single-build review supplies all five themes. Only offer comparisons
+// present in the bundle, so a partial capture never requests a missing file.
+function compareThemes(){
+  document.body.classList.add('harmony');
+  const sheet=(id,tone,key)=>'pages/'+id+'-'+tone+'-'+key+'.png';
+  const records=(group,file)=>Object.entries(group).map(([id,title])=>[title,file(id)]);
+  const groups=[
+    {title:'分层与初代',options:pages,pair:true,
+      shots:(key,t)=>[['分层玻璃',sheet('liquid',t,key)],['初代玻璃',sheet('alpha2',t,key)]]},
+    {title:'昼夜对照',options:pages,pair:true,fixed:true,
+      shots:key=>[['浅色分层',sheet('liquid','light',key)],['深色分层',sheet('liquid','dark',key)]]},
+    {title:'玻璃范围',options:pages,pair:true,
+      shots:(key,t)=>[['分层玻璃',sheet('liquid',t,key)],['全域玻璃',sheet('full',t,key)]]},
+    {title:'新旧对照',options:pages,pair:true,
+      shots:(key,t)=>[['上次审核版','before/'+t+'-'+key+'.png'],['新版分层',sheet('liquid',t,key)]]},
+    {title:'五套主题',options:pages,
+      shots:(key,t)=>records(themes,id=>sheet(id,t,key))},
+    {title:'全域配方',options:pairs,pair:true,
+      shots:(key,t)=>key.split('-').map(id=>[recipes[id],'recipes/'+t+'-'+id+'.png'])},
+    {title:'壁纸',shots:(_,t)=>records(walls,id=>'wallpapers/'+id+'-'+t+'.png')},
+    {title:'控件',fixed:true,shots:()=>records(details,id=>'controls/'+id+'.png')}
+  ];
+  function files(view,key,tone){
+    return view.shots(key,tone).filter(([,file])=>source[file]);
+  }
+  function available(view,tone){
+    return Object.entries(view.options||{all:''}).filter(([key])=>{
+      const n=files(view,key,tone).length;
+      return view.pair?n===2:n>0;
+    });
+  }
+  function present(view){
+    const shots=files(view,scene.value,mode.value);
+    grid.replaceChildren();
+    if(view.pair){
+      const [a,b]=shots;
+      byId('tip').textContent='左侧 '+a[0]+'　·　拖动分界线　·　右侧 '+b[0];
+      picture(byId('left'),a[1],a[0]);
+      picture(byId('right'),b[1],b[0]);
+      return;
+    }
+    grid.classList.toggle('five',shots.length===5);
+    for(const [title,file] of shots){
+      const fig=document.createElement('figure'),caption=document.createElement('figcaption');
+      const img=new Image();img.loading='lazy';img.width=390;img.style.aspectRatio='390/844';
+      caption.textContent=title;picture(img,file,title);fig.append(caption,img);grid.appendChild(fig);
+    }
+  }
+  let current,route='devices';
+  function menu(){
+    const items=available(current,mode.value);
+    const key=current.options===pages?route:scene.value;
+    scene.replaceChildren(...items.map(([id,title])=>new Option(title,id)));
+    if(items.some(([id])=>id===key))scene.value=key;
+    scene.hidden=!current.options||items.length<2;
+    present(current);
+  }
+  function choose(view){
+    current=view;
+    document.body.classList.toggle('compare',!!view.pair);
+    for(const button of document.querySelectorAll('nav button')){
+      button.setAttribute('aria-pressed',String(button.textContent===view.title));
+    }
+    for(const option of mode.options)option.disabled=!available(view,option.value).length;
+    if(mode.selectedOptions[0].disabled)mode.value=Array.from(mode.options).find(option=>!option.disabled).value;
+    mode.hidden=!!view.fixed;menu();
+  }
+  mode.value='dark';
+  document.querySelector('h1').textContent='HNC　玻璃对照';
+  document.title='HNC · 分层玻璃与初代玻璃对照';
+  for(const view of groups){
+    if(!available(view,'light').length&&!available(view,'dark').length)continue;
+    const b=document.createElement('button');b.textContent=view.title;b.onclick=()=>choose(view);
+    document.querySelector('nav').append(b);
+    if(!current)current=view;
+  }
+  mode.onchange=menu;
+  scene.onchange=()=>{if(current.options===pages)route=scene.value;present(current)};
+  choose(current);
 }
 split.oninput=()=>byId('stage').style.setProperty('--x',split.value+'%');
-scene.onchange=mode.onchange=show;
-if(dual) {
-  mode.value='dark';
-  document.querySelector('h1').textContent='HNC　双版对照';
-  document.title='HNC · 全域与分层玻璃对照';
+if(fifth)compareThemes();
+else{
+  for(const [i,name] of tabs.entries()){
+    const b=document.createElement('button');b.textContent=name;b.onclick=()=>select(i);
+    document.querySelector('nav').append(b);
+  }
+  scene.onchange=mode.onchange=show;
+  if(dual) {
+    mode.value='dark';
+    document.querySelector('h1').textContent='HNC　双版对照';
+    document.title='HNC · 全域与分层玻璃对照';
+  }
+  select(0);
 }
-select(0);
 </script>
 </body></html>

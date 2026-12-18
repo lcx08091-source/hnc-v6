@@ -4860,7 +4860,17 @@
     var preserve = pausedAt != null && S.live && l.hotspot_active === S.live.hotspot_active;
     var hist = preserve && S.spark.slice(), up = preserve && S.sparkTx.slice();
     ingest(l);
-    if (preserve) { S.spark = hist; S.sparkTx = up; }
+    // A paused clock can receive a different sample when a simulated rule
+    // changes. Update the final point without consuming the next time slot.
+    // Respect applyLive clearing the history on a source or hotspot change.
+    if (preserve && hist.length && S.spark.length > 1) {
+      hist[hist.length - 1] = S.spark[S.spark.length - 1];
+      S.spark = hist;
+    }
+    if (preserve && up.length && S.sparkTx.length > 1) {
+      up[up.length - 1] = S.sparkTx[S.sparkTx.length - 1];
+      S.sparkTx = up;
+    }
   };
   // 生产组件会根据距上次读取的墙钟间隔将旧快照标为失效。暂停仅扣除
   // 人为冻结的区间，保留每个模拟样本暂停前已有的年龄和原本的过期状态。
@@ -4881,7 +4891,16 @@
   window.HNCMock = Object.freeze({
     get paused() { return pausedAt != null; },
     pause: function () {
-      if (pausedAt == null) { pausedAt = anchorAt = Date.now(); traffic.tick(); }
+      if (pausedAt != null) return;
+      pausedAt = anchorAt = Date.now();
+      traffic.tick();
+      // Pause can fall between two polls. Commit the frozen sample now
+      // so a screenshot and a subsequent manual refresh show the same tip.
+      if (S.booted && S.live) {
+        window.applyLive(clone(GET['/api/live']({})));
+        if (S.page === 'devices') { paintHero(false); drawSpark(); }
+        if (typeof schedulePoll === 'function') schedulePoll(0);
+      }
     },
     resume: function () {
       if (pausedAt == null) return;

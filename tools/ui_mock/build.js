@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /* HNC WebUI 界面预览 · build.js —— 把真实的 webroot 界面 + 假后端(fake_api.js)打成一个自包含的 HTML
  *
- * 用法: node tools/ui_mock/build.js [--scope=full|controls] [--variant=pure|prism|dew] [--photo=scene.webp] [out.html]
+ * 用法: node tools/ui_mock/build.js [--sealed] [--scope=controls|full] [--variant=pure|prism|dew] [--photo=scene.webp] [--alternate=other.webp] [out.html]
  *
  * 按 webroot/index.html 里的顺序内联:
  *   生产样式表按 index.html 声明顺序内联 → 预览调参面板
@@ -29,16 +29,20 @@ function normVariant(v) {
   return Object.prototype.hasOwnProperty.call(VARIANTS, s) ? s : 'prism';
 }
 
-let scope = 'full', rawVariant = '', photo = '';
-let outFile = '';
+let scope = 'controls', rawVariant = '', photo = '', alternate = '', photoName = '', alternateName = '';
+let outFile = '', sealed = false;
 const cliArgs = process.argv.slice(2);
 for (let i = 0; i < cliArgs.length; i++) {
   const a = cliArgs[i];
   if (a === '-h' || a === '--help') {
-    console.error('用法: node tools/ui_mock/build.js [--scope=full|controls] [--variant=pure|prism|dew] [--photo=scene.webp] [out.html]');
+    console.error('用法: node tools/ui_mock/build.js [--sealed] [--scope=controls|full] [--variant=pure|prism|dew] [--photo=scene.webp] [--alternate=other.webp] [out.html]');
+    console.error('默认分层玻璃，照片仅内嵌在预览。可用 --photo-name= 和 --alternate-name= 设置壁纸名称。');
+    console.error('--sealed 额外禁止同源网络连接，适合离线交付。省略时保留契约测试的本地回执通道。');
     process.exit(0);
   }
-  if (a === '--scope' || a.startsWith('--scope=')) {
+  if (a === '--sealed') {
+    sealed = true;
+  } else if (a === '--scope' || a.startsWith('--scope=')) {
     scope = a === '--scope' ? cliArgs[++i] : a.slice('--scope='.length);
     if (!Object.prototype.hasOwnProperty.call(SCOPES, scope)) {
       console.error('--scope 仅支持 full 或 controls');
@@ -53,7 +57,13 @@ for (let i = 0; i < cliArgs.length; i++) {
       rawVariant = '';
     }
   } else if (a.startsWith('--photo=')) {
-    photo = a.slice(8);
+    photo = a.slice('--photo='.length);
+  } else if (a.startsWith('--alternate=')) {
+    alternate = a.slice('--alternate='.length);
+  } else if (a.startsWith('--photo-name=')) {
+    photoName = a.slice('--photo-name='.length).trim();
+  } else if (a.startsWith('--alternate-name=')) {
+    alternateName = a.slice('--alternate-name='.length).trim();
   } else if (a.indexOf('--') === 0) {
     // 忽略其它未知 -- 选项
   } else if (!outFile) {
@@ -108,19 +118,29 @@ if (firstInline < 0) {
 }
 if (firstInline < 0) throw new Error('index.html 里没找到首帧主题脚本(<script>(function () { try { var r = document.documentElement ...))');
 const vJson = JSON.stringify(variant);
-// Optional private review wallpaper. Production has no dependency on it.
-const wallpaper = photo ? fs.readFileSync(photo) : null;
-if (wallpaper && (wallpaper.toString('ascii', 0, 4) !== 'RIFF' || wallpaper.toString('ascii', 8, 12) !== 'WEBP')) throw Error('审核背景需要 WebP 图片');
-const review = !wallpaper ? '' :
-  'Object.assign(p,{"hnc6.theme":"dark","hnc6.wp_id":"mountains","hnc6.wp_dim":"4","hnc6.wp_init_v537":"1"});' +
-  'window.__HNC_USER_WALLPAPERS=[{id:"mountains",label:"雪山暮色",tones:{top:"dark",tone:"dark",bot:"dark"},src:"data:image/webp;base64,' + wallpaper.toString('base64') + '"}];';
+// Optional review photos. Store only their IDs in preferences. The production
+// sampler computes the actual luminance and texture of each image on decode.
+function scene(file, id, label) {
+  const bytes = fs.readFileSync(file);
+  if (bytes.toString('ascii', 0, 4) !== 'RIFF' || bytes.toString('ascii', 8, 12) !== 'WEBP') {
+    throw Error('审核背景需要 WebP 图片: ' + file);
+  }
+  return {id, label, src:'data:image/webp;base64,' + bytes.toString('base64')};
+}
+if (alternate && !photo) throw Error('--alternate 需要配合 --photo 使用');
+const photos = [];
+if (photo) photos.push(scene(photo, alternate ? 'canopy' : 'mountains', photoName || (alternate ? '林间晴空' : '雪山暮色')));
+if (alternate) photos.push(scene(alternate, 'mountains', alternateName || '雪山暮色'));
+const prefs = {
+  'hnc6.style':'liquid', 'hnc6.glass_mode':'liquid', 'hnc6.lg_variant':variant,
+  'hnc6.glass_tint':'38', 'hnc6.theme':photo ? 'dark' : 'light'
+};
+if (photo) Object.assign(prefs, {'hnc6.wp_id':photos[0].id, 'hnc6.wp_dim':'4', 'hnc6.wp_init_v537':'1'});
 const styleDefault = '<!-- 界面预览: 首帧预设液态玻璃与版本(' + variant + '), 兼容 content:// 沙箱 WebView -->\n' +
-  '<script>window.__HNC_MOCK_PREVIEW__=true;(function(){var p={"hnc6.style":"liquid","hnc6.glass_mode":"liquid","hnc6.lg_variant":' + vJson + '};' + review +
-  'window.__HNC_PREVIEW_VARIANT__=' + vJson + ';window.__HNC_BOOT_PREFS__=p;' +
-  'try{if(!localStorage.getItem("hnc6.style"))localStorage.setItem("hnc6.style","liquid");' +
-  'if(!localStorage.getItem("hnc6.glass_mode"))localStorage.setItem("hnc6.glass_mode","liquid");' +
-  (rawVariant ? '' : 'if(/^(pure|prism|dew)$/.test(localStorage.getItem("hnc6.lg_variant")))window.__HNC_PREVIEW_VARIANT__=null;else ') +
-  'localStorage.setItem("hnc6.lg_variant",' + vJson + ');}catch(e){}})();</script>\n';
+  '<script>window.__HNC_MOCK_PREVIEW__=true;' +
+  'window.__HNC_BOOT_PREFS__=' + jsStr(prefs) + ';' +
+  'window.__HNC_PREVIEW_VARIANT__=' + (rawVariant ? vJson : 'null') + ';' +
+  (photos.length ? 'window.__HNC_USER_WALLPAPERS=' + jsStr(photos) + ';' : '') + '</script>\n';
 html = html.slice(0, firstInline) + styleDefault + html.slice(firstInline);
 
 // 4) 外链脚本 -> 内联; js/core.js 之后插入内嵌数据 + fake_api.js
@@ -200,7 +220,7 @@ if (!sawMain) throw new Error('index.html 缺少 main.js');
 if (!sawCore) throw new Error('index.html 里没找到 <script src="js/core.js">, fake_api.js 无处插入');
 
 // 5) 头部加一行说明
-const policy = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; worker-src blob:; connect-src 'self'; object-src 'none'; form-action 'none'; base-uri 'none'";
+const policy = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; worker-src blob:; connect-src '" + (sealed ? 'none' : 'self') + "'; object-src 'none'; form-action 'none'; base-uri 'none'";
 html = html.replace(/<head>/, '<head>\n<meta http-equiv="Content-Security-Policy" content="' + policy + '">\n<!-- HNC 界面预览(' + variant + '): 由 tools/ui_mock/build.js 生成于 ' + meta.builtAt + ' · 所有数据都是虚构的演示数据, 不连接任何后端 -->');
 
 // 6) 自检: 强制校验 hyalite.js 已内联, 且不能再有引用文件的 <script src> / <link href> / <img src>

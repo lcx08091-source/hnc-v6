@@ -1,13 +1,13 @@
 /* Title handoff follows scroll, so reversing direction has no transition lag.
    An absolutely positioned flex child starts at the brand's static position.
    Reusing this space keeps the signal, preview and action buttons stationary. */
-[data-glass]:not(.fx-notitle) .page::before {
+:is([data-glass],[data-style="alpha2"]):not(.fx-notitle) .page::before {
   transform-origin: left center;
   transform: scale(calc(1 - .16 * var(--lt, 0)));
   opacity: calc(1 - var(--lt, 0));
 }
-[data-glass] .header { position: relative }
-[data-glass]:not(.fx-notitle) .header > .htitle {
+:is([data-glass],[data-style="alpha2"]) .header { position: relative }
+:is([data-glass],[data-style="alpha2"]):not(.fx-notitle) .header > .htitle {
   display: block;
   position: absolute;
   pointer-events: none;
@@ -17,23 +17,23 @@
   letter-spacing: -.025em;
   min-width: 4em;
   color: var(--caption, var(--text-1));
-  opacity: clamp(0, calc(1.5 * var(--st, 0) - .5), 1);
-  transform: translateY(calc((1 - var(--st, 0)) * 23px));
+  opacity: clamp(0, calc(1.5 * var(--st, 0) - .45), 1);
+  transform: translateY(calc((1 - var(--st, 0)) * 25px));
 }
 [data-glass="liquid"][data-wp-ready] .htitle {
   text-shadow: 0 1px 4px var(--halo), 0 0 12px var(--halo);
 }
-[data-glass]:not(.fx-notitle) .header > .brand {
-  opacity: clamp(0, calc(1 - 1.6 * var(--st, 0)), 1);
-  transform: translateY(calc(-23px * var(--st, 0)));
+:is([data-glass],[data-style="alpha2"]):not(.fx-notitle) .header > .brand {
+  opacity: clamp(0, calc(1.15 - 1.5 * var(--st, 0)), 1);
+  transform: translateY(calc(-25px * var(--st, 0)));
 }
 @media (min-width: 760px) {
-  [data-glass]:not(.fx-notitle) .header > .brand { opacity: 1; transform: none }
-  [data-glass]:not(.fx-notitle) .header > .htitle {
+  :is([data-glass],[data-style="alpha2"]):not(.fx-notitle) .header > .brand { opacity: 1; transform: none }
+  :is([data-glass],[data-style="alpha2"]):not(.fx-notitle) .header > .htitle {
     left: 50%;
     transform: translate(-50%, calc((1 - var(--st, 0)) * 8px));
   }
-  [data-glass] .header > .sig-pill { max-width: max(0px, calc(50% - 210px)) }
+  :is([data-glass],[data-style="alpha2"]) .header > .sig-pill { max-width: max(0px, calc(50% - 210px)) }
 }
 
 /* A single coordinate system for the five routes. The optical surface and lens
@@ -126,12 +126,12 @@
 [data-glass="liquid"] .nav-solid { display: inline }
 [data-glass="liquid"] .nav-outline { display: none }
 [data-glass="liquid"] .tabbar {
-  --nav-ink: #161820;
-  --nav-tone: 250 252 255;
+  --nav-ink: #171719;
+  --nav-tone: 255 255 255;
   --nav-density: .59;
   --dock-soft: 8.5px;
   --dock-pad: 13px;
-  --seat-tone: 14 44 79;
+  --seat-tone: 39 42 49;
   --seat-density: .082;
   --raised-tone: 255 255 255;
   --raised-density: .44;
@@ -144,11 +144,11 @@
 }
 [data-theme="dark"][data-glass="liquid"] .tabbar {
   --nav-ink: #fff;
-  --nav-tone: 11 20 34;
-  --nav-density: .56;
-  --seat-tone: 228 244 255;
-  --seat-density: .139;
-  --raised-tone: 50 81 112;
+  --nav-tone: 26 26 29;
+  --nav-density: .64;
+  --seat-tone: 249 249 255;
+  --seat-density: .15;
+  --raised-tone: 81 82 88;
   --raised-density: .29;
   --contact-light: .31;
 }
@@ -161,8 +161,8 @@
   clip-path: inset(var(--dock-pad) round 99px);
   background: rgb(var(--nav-tone) /
     calc((var(--nav-density) + .22 * var(--gx-up, 0) - .14 * var(--gx-dn, 0)) * var(--glass-opacity, 1)));
-  -webkit-backdrop-filter: blur(var(--dock-soft)) saturate(1.45);
-  backdrop-filter: blur(var(--dock-soft)) saturate(1.45);
+  -webkit-backdrop-filter: blur(var(--dock-soft)) saturate(1.24);
+  backdrop-filter: blur(var(--dock-soft)) saturate(1.24);
 }
 [data-glass="liquid"] .tabbar::after {
   content: "";
@@ -263,16 +263,52 @@
 
 /* Intrinsic height transitions reverse at their live interpolated value,
    including when device data changes midway through opening a section. */
+[data-glass=liquid] {
+  --panel-growth:cubic-bezier(.21,.85,.30,1);
+  --panel-edge:cubic-bezier(.19,.88,.26,1.06);
+  --panel-expand:cubic-bezier(.29,.44,.26,1);
+  --panel-close:cubic-bezier(.35,.08,.32,1)
+}
+[data-glass=liquid] :is(.chev,.dd-btn svg,[data-key=gops] svg,.v6-adv-chev) {
+  transition:transform var(--fold-ms,330ms) var(--panel-edge)
+}
 .fold {
-  transition: grid-template-rows var(--fold-ms, 240ms) var(--fold-ease, ease-out);
+  transition: grid-template-rows var(--fold-ms, 240ms) var(--panel-close,var(--fold-ease,ease-out));
+}
+/* A fractional grid track is smaller than its intrinsic-height grid during
+   the transition. Clip the grid once, not the track a second time. */
+[data-glass=liquid] .fold {overflow:clip}
+[data-glass=liquid] .open > .fold {transition-timing-function:var(--panel-expand)}
+@supports (overflow:clip) {
+  [data-glass=liquid] .fold > div {overflow:visible}
 }
 .fold > div { visibility: hidden; transition: visibility 0s var(--fold-ms, 240ms) }
 .open > .fold > div { visibility: visible; transition-delay: 0s }
-[data-glass] .fold > div > .fold-in {
-  translate: 0 var(--fold-lift, -4px);
-  transition: translate var(--fold-ms, 240ms) var(--fold-ease, ease-out);
+/* Skip only the contents of closed settings groups. Keep them painted
+   throughout a close, and reveal synchronously before the grid expands.
+   A duration on the discrete change can suppress an interrupted reveal. */
+@supports (transition-behavior:allow-discrete) {
+  :where(:root:not(.calm) .scard:not(.open)) > .fold > div {
+    content-visibility:hidden;
+    transition:visibility 0s var(--fold-ms,240ms),content-visibility 0s var(--fold-ms,240ms) allow-discrete
+  }
 }
-[data-glass] .open > .fold > div > .fold-in { translate: 0 0 }
+:is([data-glass],[data-style="alpha2"]) .fold > div > .fold-in {
+  translate: 0 var(--fold-lift, -4px);
+  transition: translate var(--fold-ms, 240ms) var(--panel-edge,var(--fold-ease,ease-out));
+}
+:is([data-glass],[data-style="alpha2"]) .open > .fold > div > .fold-in { translate: 0 0 }
+/* Native details in the signal sheet, diagnostics and guard views keep
+   their semantics. Older WebViews use their built-in instant disclosure. */
+@supports selector(details::details-content) and (interpolate-size:allow-keywords) {
+  [data-glass=liquid] details::details-content {
+    interpolate-size:allow-keywords;
+    height:0;overflow:clip;
+    transition:height var(--fold-ms) var(--panel-growth),
+      content-visibility var(--fold-ms) allow-discrete
+  }
+  [data-glass=liquid] details[open]::details-content {height:auto}
+}
 :root[data-style="cyber"] .fold { transition-timing-function: var(--q) }
 :root.calm .fold, :root.calm .fold > div, :root.calm .fold > div > .fold-in {
   transition-duration: 0s;
@@ -282,12 +318,8 @@
   .fold, .fold > div, .fold > div > .fold-in { transition-duration: 0s; transition-delay: 0s }
 }
 
-[data-pressure] {
-  translate: var(--contact-translation, 0 0);
-  scale: var(--contact-scale, 1);
-}
-.sheet .grab { position: relative }
-.sheet .grab::before {
+:where(.sheet,[data-glass=liquid] .v6-drawer) .grab { position: relative }
+:where(.sheet,[data-glass=liquid] .v6-drawer) .grab::before {
   content: "";
   position: absolute;
   inset: -12px -24px;

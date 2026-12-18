@@ -1,5 +1,5 @@
 // node test/js/header_layout.cjs [预览 HTML]
-// 只使用拦截后的本地预览，分别验证四种主题的顶栏、分区标题、调试入口、忙态保护与设备缓存标记。
+// 只使用拦截后的本地预览，分别验证五种主题的顶栏、分区标题、调试入口、忙态保护与设备缓存标记。
 'use strict';
 const pausePreview = require('./preview_idle.cjs');
 const assert = require('node:assert/strict');
@@ -35,7 +35,7 @@ async function check(page,html) {
     await page.setViewportSize({width,height:844});
     const results=await page.evaluate(async()=>{
       const issues=[];
-      for (const style of ['liquid','frosted','default','cyber']) {
+      for (const style of ['liquid','frosted','default','cyber','alpha2']) {
         setStyle(style);
         // 等待主题的 DOM 观察器更新图标。所有宽度直接测量实际 CSS 布局。
         await Promise.resolve();
@@ -144,7 +144,7 @@ async function check(page,html) {
   }
   assert.deepEqual(errors,[]);
   assert.equal(bad.length,0,JSON.stringify(bad));
-  console.log('PASS 四套主题 × 18 种宽度，生产布局与预览顶栏、触控遮挡、分区标题、有无信号、模拟与缓存标识及忙态保护');
+  console.log('PASS 五套主题 × 18 种宽度，生产布局与预览顶栏、触控遮挡、分区标题、有无信号、模拟与缓存标识及忙态保护');
 }
 
 async function main() {

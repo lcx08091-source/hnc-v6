@@ -1,0 +1,374 @@
+/* 初代玻璃 · 6.3.0 Alpha 2
+   旧版面板、工具条和独立卡片沿用 dashboard.css 的结构。
+   本文件只负责旧版材质、字阶与层次，所有尺寸都使用 CSS 像素。 */
+:root[data-style="alpha2"] {
+  --theme-accent:#5148c4;
+  --ink-brand:var(--theme-accent);
+  --ink-on-brand:#fff;
+  --blue:var(--ink-brand);
+  --accent:var(--ink-brand);
+  --readout:#13213a;
+  --subtle:#485b73;
+  --text-1:var(--readout);
+  --text-2:var(--subtle);
+  --text-3:var(--subtle);
+  --rx:#5040b6;
+  --tx:#047466;
+  --line-in:var(--rx);
+  --line-out:var(--tx);
+  --hairline:#28426b1c;
+  --divider:var(--hairline);
+  --bg:#f2f3f7;
+  --page-pad:clamp(12px,4.1vw,20px);
+  --panel-radius:21px;
+  --control-radius:14px;
+  --r-md:12px;
+  --r-lg:14px;
+  --q:cubic-bezier(.25,1,.38,1);
+  --q-soft:cubic-bezier(.25,.94,.35,1);
+  --a2-surface:rgb(255 255 255 / calc(.80 + .16 * var(--gx-up,0) - .16 * var(--gx-dn,0)));
+  --a2-rim:0 0 0 .5px #0f172a11,inset 0 .5px 0 #ffffffd9,0 8px 24px -10px #0f172a14,0 2px 6px -2px #0f172a0a;
+  --a2-title:rgb(242 243 247 / .83);
+  --a2-tile:#455e8513;
+  --a2-raised:#ffffffa6;
+  --a2-quiet:#ffffff75;
+  --a2-thumb:#fff;
+  --a2-inner:inset 0 .5px 0 #ffffff5c;
+  --a2-dialog:rgb(248 251 255 / .95);
+  --a2-dock:rgb(255 255 255 / calc(.68 + .18 * var(--gx-up,0) - .14 * var(--gx-dn,0)));
+  --a2-seat:#ffffff70;
+  --a2-seat-shadow:inset 0 1px 0 #ffffffcf,0 3px 10px -4px #0f1e3c24;
+  --a2-window:blur(20px) saturate(1.8);
+  --a2-toolbar:blur(19px) saturate(1.15);
+  --a2-nav:blur(22px) saturate(1.6);
+  --a2-popover:blur(26px) saturate(1.65);
+  --field:var(--a2-solid-tile,var(--a2-tile));
+  --input:var(--field);
+  --lg-sub:var(--field);
+  --lg-sub-2:var(--field);
+  --ui-muted:var(--subtle);
+  --card:var(--a2-solid,var(--a2-surface));
+  --card-bg:var(--card);
+  --card-2:var(--a2-solid,var(--a2-dialog));
+  --ui-card:var(--card);
+}
+:root[data-style="alpha2"][data-theme="dark"] {
+  --theme-accent:#b8b9ff;
+  --ink-on-brand:#111326;
+  --readout:#f1f6ff;
+  --subtle:#bdcade;
+  --rx:#83baff;
+  --tx:#60e4c7;
+  --hairline:#b1caff24;
+  --bg:#0c121e;
+  --card-solid:#1c2432;
+  --a2-surface:rgb(28 37 53 / calc(.85 + .13 * var(--gx-up,0) - .19 * var(--gx-dn,0)));
+  --a2-rim:inset 0 1px 0 #ffffff26,0 0 0 .5px #b4d2f518,0 7px 20px -10px #0109167d;
+  --a2-title:rgb(10 18 30 / .75);
+  --a2-tile:#b1cdff17;
+  --a2-raised:#d5e8ff19;
+  --a2-quiet:#d5e8ff0d;
+  --a2-thumb:#9dc7ff3d;
+  --a2-inner:inset 0 .5px 0 #ffffff16;
+  --a2-dialog:rgb(20 29 43 / .95);
+  --a2-dock:rgb(14 22 38 / calc(.72 + .15 * var(--gx-up,0) - .10 * var(--gx-dn,0)));
+  --a2-seat:radial-gradient(115% 95% at 50% 12%,#7dd3fc38,#38bdf81a 55%,#0ea5e926);
+  --a2-seat-shadow:inset 0 .5px 0 #e0f2ff47,0 4px 14px -4px #0ea5e933;
+}
+
+/* 自定义壁纸使用原版 21px 柔化。暗底上也保留浅色底栏和深色图标的组合。 */
+:root[data-style="alpha2"][data-wp-ready] {
+  --a2-window:blur(21px) saturate(1.15);
+  --a2-dim:.58;
+}
+:root[data-style="alpha2"][data-wp-ready][data-wp-vivid] { --a2-dim:.28 }
+:root[data-style="alpha2"][data-wp-ready][data-theme="light"] {
+  --a2-surface:rgb(251 253 255 / calc(.68 + .18 * var(--gx-up,0) - .10 * var(--gx-dn,0)));
+  --a2-title:rgb(248 251 255 / .70);
+  --a2-tile:rgb(250 253 255 / .48);
+  --a2-rim:inset 0 1px 0 #ffffffb5,0 0 0 .5px #fff8,0 6px 22px -11px #2039573d;
+  --a2-thumb:rgb(255 255 255 / .84);
+  --a2-dock:rgb(246 250 255 / calc(.66 + .18 * var(--gx-up,0) - .14 * var(--gx-dn,0)));
+  --a2-seat:radial-gradient(115% 95% at 50% 12%,#ffffff52,#38bdf81a 55%,#007aff24);
+  --a2-seat-shadow:inset 0 .5px 0 #ffffff6b,0 4px 12px -4px #007aff2e;
+  --subtle:#384859;
+  --rx:#064cad;
+  --tx:#005e57;
+}
+:root[data-style="alpha2"][data-wp-ready][data-theme="light"][data-wp-bot="dark"] {
+  --a2-dock:rgb(246 250 255 / calc(.76 + .14 * var(--gx-up,0) - .10 * var(--gx-dn,0)));
+}
+:root[data-style="alpha2"][data-wp-ready][data-theme="dark"] {
+  --a2-surface:rgb(15 23 36 / calc(.76 + .16 * var(--gx-up,0) - .09 * var(--gx-dn,0)));
+  --a2-tile:#d2e9ff16;
+  --subtle:#dae6f8;
+  --rx:#9dccff;
+  --tx:#76f5d8;
+}
+:root[data-style="alpha2"] #hnc-wallpaper .wp-scrim { background:rgb(6 12 24 / calc(var(--wp-dim,.12) * var(--a2-dim,.58))) }
+:root[data-style="alpha2"][data-theme="dark"] #hnc-wallpaper .wp-scrim { background:rgb(6 7 10 / calc(.36 + var(--wp-dim,.12) * .52)) }
+
+/* 顶栏采用单片贯穿式玻璃。旧波形标志和标题同列，信号紧随其后。 */
+:root[data-style="alpha2"] body { font-size:17px;line-height:1.35;letter-spacing:-.01em }
+:where(:root[data-style="alpha2"]) .num { font-family:var(--font);letter-spacing:-.01em }
+:root[data-style="alpha2"] .header {
+  gap:0;
+  padding:6px max(8px,env(safe-area-inset-right),calc((100% - var(--rail)) / 2)) 6px max(10px,env(safe-area-inset-left),calc((100% - var(--rail)) / 2));
+  color:var(--readout);
+  background:var(--a2-solid,var(--a2-title));
+  -webkit-backdrop-filter:var(--a2-filter,var(--a2-toolbar));
+  backdrop-filter:var(--a2-filter,var(--a2-toolbar));
+  box-shadow:0 1px 0 var(--hairline);
+}
+:root[data-style="alpha2"] .brand { flex:none;margin:0 6px 0 3px }
+:root[data-style="alpha2"] .brand-title { gap:4px;letter-spacing:-.8px;font-size:18px }
+:root[data-style="alpha2"] .brand-title svg { width:21px }
+:root[data-style="alpha2"] .brand-title path:not(.alpha2-mark) { display:none }
+:root[data-style="alpha2"] .brand-title .alpha2-mark { display:block }
+:root[data-style="alpha2"] .sig-pill {
+  min-width:44px;
+  max-width:min(37vw,245px);
+  margin-right:auto;
+  height:46px;
+  padding-inline:4px;
+  font-weight:650;
+  border-radius:15px;
+}
+:root[data-style="alpha2"] .sample {
+  margin-inline:auto 3px;
+  border-radius:99px;
+  font-size:11px;
+  background:var(--a2-raised);
+  box-shadow:var(--a2-inner);
+}
+:root[data-style="alpha2"] .hbtn { width:44px;height:46px;border-radius:15px }
+:root[data-style="alpha2"] .hbtn svg { width:22px;height:22px }
+:root[data-style="alpha2"] .hbadge { top:0;right:0;background:#df3146 }
+:root[data-style="alpha2"] :is(.hbtn,.sig-pill):active { background:var(--field) }
+
+/* 面板保留分离的设备行。组内控件只叠色，不重复模糊同一背景。 */
+:root[data-style="alpha2"] .page { padding-top:8px }
+:root[data-style="alpha2"] #p-devices > .wrap > .wrap { row-gap:14px }
+:root[data-style="alpha2"] .glass {
+  background:var(--card);
+  border:none;
+  border-radius:var(--panel-radius);
+  box-shadow:var(--a2-rim);
+  -webkit-backdrop-filter:var(--a2-filter,var(--a2-window));
+  backdrop-filter:var(--a2-filter,var(--a2-window));
+}
+:root[data-style="alpha2"] :is(.glass,.sheet) .glass {
+  background:var(--field);
+  border-radius:var(--r-md);
+  box-shadow:var(--a2-inner);
+  -webkit-backdrop-filter:none;
+  backdrop-filter:none;
+}
+:root[data-style="alpha2"] .dev.sel { box-shadow:0 0 0 2px var(--ink-brand),var(--a2-rim) }
+:root[data-style="alpha2"] .dev-h .av { box-shadow:var(--a2-inner) }
+:root[data-style="alpha2"] .dev-h .av > svg { color:var(--rx) }
+:root[data-style="alpha2"] .dev[data-tint="offline"] .av > svg { color:var(--subtle) }
+:root[data-style="alpha2"] .dev[data-tint="blocked"] .av > svg { color:var(--badge-red) }
+:root[data-style="alpha2"] .dev-list:not(.batch) .dev.open .dev-h { align-items:start;row-gap:5px }
+:root[data-style="alpha2"] .dev-list:not(.batch) .dev.open .dev-info { display:contents }
+:root[data-style="alpha2"] .dev-list:not(.batch) .dev.open .av { grid-row:1/3;align-self:center }
+:root[data-style="alpha2"] .dev-list:not(.batch) .dev.open .dev-name { grid-area:1/2;min-width:0 }
+:root[data-style="alpha2"] .dev-list:not(.batch) .dev.open .dev-rate { grid-area:1/3/3/4;align-self:center }
+:root[data-style="alpha2"] .dev-list:not(.batch) .dev.open :is(.dev-meta,.dev-apps) { grid-column:1/-1;margin-top:0 }
+:root[data-style="alpha2"] .dev-list:not(.batch) .dev.open .dev-meta.mono { grid-area:2/2 }
+:root[data-style="alpha2"] .dev.open .dev-name .nm { white-space:normal;overflow-wrap:anywhere }
+:root[data-style="alpha2"] .dev.open .dev-apps .a { font-size:11px }
+:root[data-style="alpha2"] .net-overview #fresh { padding-inline:4px;font-weight:650 }
+:root[data-style="alpha2"] .search { height:44px;padding-inline:12px;border-radius:var(--control-radius) }
+:root[data-style="alpha2"] .search input { font-size:14px }
+:root[data-style="alpha2"] .device-query .search { height:42px;border-radius:12px }
+:root[data-style="alpha2"] .device-query .search input { font-size:13px }
+:root[data-style="alpha2"] :is(.search,.box):focus-within { outline:2px solid var(--ink-brand);outline-offset:1px }
+:root[data-style="alpha2"] .gops .rows { border:none }
+:root[data-style="alpha2"] :is(.lgd-search-mini,.search,.box) input::placeholder { color:var(--subtle);opacity:.85 }
+
+/* 应用统计和护航快捷键使用面板内的浅凹层。 */
+:root[data-style="alpha2"] .ahero { --orange:var(--badge-warn);--green:var(--badge-ok) }
+:root[data-style="alpha2"] .ahero .stats { grid-template-columns:repeat(2,minmax(0,1fr));gap:6px }
+@media (min-width:600px) {
+  :root[data-style="alpha2"] .ahero .stats { grid-template-columns:repeat(4,minmax(0,1fr)) }
+}
+:root[data-style="alpha2"][data-wp-ready] .ahero .stats > div:not(.hero-div) {
+  background:var(--a2-quiet);
+  padding:5px;
+  border-radius:5px;
+}
+:root[data-style="alpha2"] .cc-tile {
+  background:var(--a2-quiet);
+  box-shadow:var(--a2-inner),0 3px 10px -6px #08142e1f;
+}
+:root[data-style="alpha2"] .cc-tile.on { background:var(--a2-raised) }
+:root[data-style="alpha2"] .cc-txt :is(b,small) { white-space:normal;overflow-wrap:anywhere }
+:root[data-style="alpha2"] [data-mkey="app-ifaces"] .chip { padding-inline:9px;font-size:12.5px }
+:root[data-style="alpha2"][data-wp-ready] [data-mkey="app-ifaces"] .chip:not(.on) { background:var(--card) }
+
+/* 旧系统图标为单色圆角底，设置页的线框图标沿用公共布局。 */
+:root[data-style="alpha2"] :where(.gops,.dev-list,.v6-shell,#apps-sub,.sheet .rows) .gi {
+  width:29px;
+  height:29px;
+  border-radius:7px;
+  background:var(--a);
+  box-shadow:none;
+}
+:root[data-style="alpha2"] .gi.blue { --a:#1975e3 }
+:root[data-style="alpha2"] .gi.orange { --a:#df8200 }
+:root[data-style="alpha2"] .gi.green { --a:#34c759 }
+:root[data-style="alpha2"] [data-mkey="dev-host-standby"] .s { font-size:13px }
+
+/* 分栏开关、输入与选择器 */
+:root[data-style="alpha2"] .seg:not(.small) { padding:2px }
+:root[data-style="alpha2"] .seg:not(.small) button { min-width:0;height:32px;color:var(--readout);font-weight:550 }
+:root[data-style="alpha2"] .seg button.on { color:var(--readout);font-weight:700 }
+:root[data-style="alpha2"] .seg .thumb {
+  top:2px;
+  bottom:2px;
+  border-radius:7px;
+  background:var(--a2-thumb);
+  box-shadow:var(--a2-inner),0 2px 8px -2px #040c1c29;
+}
+:root[data-style="alpha2"] .seg.small .thumb { top:3px;bottom:3px }
+:root[data-style="alpha2"] .toggle { width:51px;height:31px;border-radius:16px }
+:root[data-style="alpha2"] .toggle:not([aria-checked="true"]) { background:#78788042 }
+:root[data-style="alpha2"] .toggle::after { width:27px;height:27px;border-radius:14px }
+:root[data-style="alpha2"] .toggle[aria-checked="true"]::after { transform:translateX(20px) }
+:root[data-style="alpha2"] .toggle:active::after { width:33px }
+:root[data-style="alpha2"] .toggle[aria-checked="true"]:active::after { transform:translateX(14px) }
+:root[data-style="alpha2"] :is(.chip,.btn.sec) { border:none;background:var(--field);box-shadow:var(--a2-inner) }
+:root[data-style="alpha2"] :is(.btn.pri,.chip.on,.gx-btn.on) { background:var(--ink-brand);color:var(--ink-on-brand);box-shadow:var(--a2-inner) }
+:root[data-style="alpha2"] :is(.btn,.chip) { font-weight:600 }
+:root[data-style="alpha2"] .btn { border-radius:10px }
+:root[data-style="alpha2"] .chip { height:34px }
+
+/* 标题在壁纸上单独托底，维持五页一致的读色。 */
+:root[data-style="alpha2"][data-wp-ready] .page:not(#p-devices)::before,
+:root[data-style="alpha2"][data-wp-ready] .set-lv-hd {
+  width:fit-content;
+  color:var(--readout);
+  background:var(--a2-solid,var(--a2-title));
+  border-radius:var(--control-radius);
+  padding:9px 16px;
+}
+:root[data-style="alpha2"][data-wp-ready] .page:not(#p-devices)::before {
+  font-size:20px;
+  margin:0 max(0px,calc((100% - var(--rail))/2)) 12px;
+}
+:root[data-style="alpha2"][data-wp-ready] .set-lv-hd { padding:5px 12px }
+:root[data-style="alpha2"][data-wp-ready] :is(.set-top-meta,.foot.hnc-build-wm) {
+  border-radius:var(--panel-radius);
+  background:var(--card);
+  padding-inline:6px 12px;
+}
+:root[data-style="alpha2"][data-wp-ready] :is(#apps-sub,#aseg-body) > :is(.note,.dsec,div.sec) {
+  background:var(--a2-solid,var(--a2-title));
+  padding:7px 12px;
+  border-radius:var(--control-radius);
+  color:var(--readout);
+}
+:root[data-style="alpha2"][data-wp-ready] :is(.set-top-meta,.foot.hnc-build-wm,.set-lv-hd),
+:root[data-style="alpha2"][data-wp-ready] :is(#apps-sub,#aseg-body) > :is(.note,.dsec,div.sec) {
+  -webkit-backdrop-filter:var(--a2-filter,var(--a2-toolbar));
+  backdrop-filter:var(--a2-filter,var(--a2-toolbar));
+}
+:root[data-style="alpha2"][data-wp-text="capsule"] :is(#apps-sub,#aseg-body) > :is(.note,.dsec,div.sec) {
+  border-radius:var(--panel-radius);
+  background:var(--a2-solid,var(--a2-dialog));
+}
+:root[data-style="alpha2"][data-wp-ready] .set-top-meta .seg { background:transparent;box-shadow:none;-webkit-backdrop-filter:none;backdrop-filter:none }
+:root[data-style="alpha2"] .set-top-meta .linkish { white-space:nowrap }
+
+/* 导航上的选中层与图标均复用同一套坐标，适配反向拖动。 */
+:root[data-style="alpha2"] .tabbar {
+  --nav-inset:5px;
+  bottom:calc(env(safe-area-inset-bottom,0px) + 14px);
+  width:calc(100% - 24px);
+  height:64px;
+  border-radius:32px;
+}
+/* Some Chromium compositors leave a sharp copy of the last few rows
+   near the viewport edge at large sigma. Prefilter just the dock, then
+   feather the original tint at the two exposed ends of the blur. */
+:root[data-style="alpha2"] .tabbar::before {
+  content:"";position:absolute;inset:0;pointer-events:none;border-radius:inherit;
+  -webkit-backdrop-filter:var(--a2-filter,blur(3px));
+  backdrop-filter:var(--a2-filter,blur(3px));
+}
+:root[data-style="alpha2"] .tabbar-bg {
+  background:var(--a2-solid,linear-gradient(var(--a2-dock),transparent 24%,transparent 76%,var(--a2-dock)),var(--a2-dock));
+  -webkit-backdrop-filter:var(--a2-filter,var(--a2-nav));
+  backdrop-filter:var(--a2-filter,var(--a2-nav));
+  box-shadow:var(--a2-inner),0 14px 34px -10px #08142e33;
+}
+:root[data-style="alpha2"] .tab { color:var(--readout);font-size:10.5px;gap:4px }
+:root[data-style="alpha2"] .tab-ic { width:21px;height:21px }
+:root[data-style="alpha2"] .lens {
+  border-radius:27px;
+  background:var(--a2-seat);
+  box-shadow:var(--a2-seat-shadow);
+}
+:root[data-style="alpha2"] .lens-in .tab { color:var(--ink-brand);font-weight:700 }
+:root[data-style="alpha2"] .lens-in .tab-ic { fill-opacity:.09 }
+:root[data-style="alpha2"] .tabbar.drag .lens { box-shadow:var(--a2-seat-shadow),0 6px 18px -6px #08142e40 }
+
+/* 浮层保持独立可读，避免弹窗内再次捕获毛玻璃。 */
+:root[data-style="alpha2"] :is(.dd-menu,.toast,.undo-pill,#sheet,#v6-scalpel-drawer) {
+  background:var(--a2-solid,var(--a2-dialog));
+  border:none;
+  box-shadow:var(--a2-inner),0 20px 48px -12px #040c1c4a;
+  -webkit-backdrop-filter:var(--a2-filter,var(--a2-popover));
+  backdrop-filter:var(--a2-filter,var(--a2-popover));
+}
+:root[data-style="alpha2"] #sheet { border-radius:25px;padding:10px 16px 20px }
+:root[data-style="alpha2"] .dd-menu { border-radius:13px }
+:root[data-style="alpha2"] .toast { border-radius:99px }
+
+/* 紧凑侧边栏、全面屏手势和横屏 */
+@media (min-width:640px) {
+  :root[data-style="alpha2"] .tabbar { max-width:490px }
+}
+@media (max-width:403px) {
+  :root[data-style="alpha2"] .hbtn { width:40px }
+}
+@media (max-width:380px) {
+  :root[data-style="alpha2"] .hbtn { width:37px }
+  :root[data-style="alpha2"] .sample { font-size:10px;padding-inline:6px }
+  :root[data-style="alpha2"] .sig-pill { padding-inline:2px;font-size:11px }
+  :root[data-style="alpha2"] .device-query .search input { font-size:12px }
+  :root[data-style="alpha2"] .net-overview #fresh { padding-inline:0 }
+}
+@media (max-height:500px) {
+  :root[data-style="alpha2"] .header { padding-block:0 }
+  :root[data-style="alpha2"] .hbtn,
+  :root[data-style="alpha2"] .sig-pill { height:42px }
+  :root[data-style="alpha2"] .tabbar { height:50px;bottom:calc(6px + env(safe-area-inset-bottom,0px)) }
+  :root[data-style="alpha2"] .tab { display:flex;align-items:center;justify-content:center;gap:6px }
+  :root[data-style="alpha2"] .tab .dot { top:calc(50% - 11px);left:calc(50% - 7px) }
+  :root[data-style="alpha2"] .net-overview { padding-block:10px }
+  :root[data-style="alpha2"] .net-rates { margin-block:5px 0 }
+  :root[data-style="alpha2"] .net-feedback { margin-top:6px }
+  :root[data-style="alpha2"] .net-readout b.num[id] { font-size:30px }
+  :root[data-style="alpha2"] #hero-spark-hud { margin-top:3px }
+}
+/* 用单一开关替换半透明载体，保留图表、字色和内层前后关系。 */
+:root.lowfx[data-style="alpha2"] {
+  --a2-filter:none;
+  --a2-solid:var(--card-solid);
+  --a2-solid-tile:var(--stroke);
+}
+@media (prefers-reduced-transparency:reduce) {
+  :root[data-style="alpha2"] {
+    --a2-filter:none;
+    --a2-solid:var(--card-solid);
+    --a2-solid-tile:var(--stroke);
+  }
+}
+@supports not ((backdrop-filter:blur(2px)) or (-webkit-backdrop-filter:blur(2px))) {
+  :root[data-style="alpha2"] {
+    --a2-solid:var(--card-solid);
+    --a2-solid-tile:var(--stroke);
+  }
+}

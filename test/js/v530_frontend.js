@@ -319,7 +319,11 @@ const cases = {
     const hdr = { style: { setProperty: (a, b) => { hp[a] = b; } }, classList: { toggle: (c, on) => { cls[c] = !!on; } } };
     let titleOn = true;
     const doc = { querySelector: (q) => (q === '.header' ? hdr : null), getElementById: (id) => (id === 'htitle' ? { textContent: '' } : id === 'p-devices' ? pg : null), documentElement: { classList: { toggle() {} } } };
-    const c = load(fxjs, ['navSync'], { document: doc, S: { page: 'devices' }, NAV_T: { devices: '设备' }, apple: () => true, fxOn: () => titleOn, clamp: k.clamp });
+    const c = load(fxjs, ['paintTitleProgress', 'navTitleProgress', 'navSync'], {
+      document: doc, S: { page: 'devices' }, NAV_T: { devices: '设备' },
+      apple: () => true, fxOn: () => titleOn, clamp: k.clamp,
+      navRest: {}, clearTimeout, cancelAnimationFrame() {}
+    });
     const at = (y) => { pg.scrollTop = y; c.navSync(); return [hp['--hs'], cls['hs-on']]; };
     eq([at(0), at(56), at(66), at(200)], [['0.000', false], ['0.000', false], ['0.500', true], ['1.000', true]], '大标题开');
     titleOn = false;

@@ -125,7 +125,7 @@
 .dpv-bpf-item { flex-wrap:wrap;font-size:12px;gap:4px 8px;padding-block:7px }
 .dpv-bpf-item+.dpv-bpf-item { border-top:1px solid var(--hairline) }
 .dpv-bpf-val,.dpv-selfcheck-title,.dpv-leak-title,.dpv-sheet-count,.dpv-subapp-name { font-weight:650 }
-.dpv-sheet-count,.dpv-selfcheck-title,.dpv-leak-title>span:first-of-type,.sheet[data-kind=dpv] .sub {
+.dpv-sheet-count,.dpv-selfcheck-title,.dpv-leak-title>span:first-of-type,.sheet[data-sheet-visual=dpv] .sub {
   text-wrap:balance;
 }
 .dpv-selfcheck-bar,.dpv-leak-box,.dpv-dev-card,.dpv-empty {

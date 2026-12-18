@@ -418,7 +418,7 @@ function appsSub() {
   var unm = (self && self.unmatched_sni_samples) || [];
   var candGrp = function (title, list, acts) {
     if (!list.length) return '';
-    return '<div class="dsec" style="margin:8px 2px 4px">' + title + ' · ' + list.length + '</div><div class="glass sni">' + list.map(function (c) {
+    return '<div class="glass sni"><h3 class="sni-title">' + esc(title) + ' · ' + list.length + '</h3>' + list.map(function (c) {
       var inf = typeof classifyInfraHost === 'function' ? classifyInfraHost(c.apex) : null;
       return '<div class="sni-row" data-apex="' + esc(c.apex) + '"><span class="dw"><span class="d" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap"><span class="mono">' + esc(c.apex) + '</span>' + (inf ? infraBadgeHtml(inf) : '') + '</span><span class="c">' + esc(c.app || (c.uid ? 'uid ' + c.uid : '未知应用')) + ' · 命中 ' + num(c.hits) + ' 次 · ' + num(c.windows) + ' 窗口 · 置信' + ({ high: '高', med: '中', low: '低', shared: '共享' }[c.tier] || esc(c.tier)) + '</span></span>' + acts(c) + '</div>';
     }).join('') + '</div>';

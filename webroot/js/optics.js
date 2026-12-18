@@ -10,7 +10,7 @@ var HNCOptics = (function () {
   // CSS px: bevel, thickness, blur relative to 2px, channel split, light.
   var materials = {
     panel:[17,21,.79,.94,1.0], search:[12,15,.93,.86,1],
-    round:[12,14,.67,.87,1], segment:[10,13,.88,.71,.91],
+    round:[12,14,.67,.87,1], segment:[10,13,.88,.71,.91], menu:[13,15,2.12,.69,.87],
     control:[11,14,.78,.8,1], list:[13,14,1.23,.55,.76], readout:[14,16,1.16,.68,.81]
   };
   var shape = {
@@ -19,14 +19,14 @@ var HNCOptics = (function () {
     dew:   [1.35,1.39,1.68,.35,.88,1.05,1.04]
   };
   var routes = {
-    devices: {'.net-overview':'panel','.device-query .search':'search','.device-query .dd-btn':'control','.quick-pills':'segment','#dev-list':'list','.device-actions':'control'},
+    devices: {'.net-overview':'panel','.device-query .search':'search','.device-query .dd-btn':'control','.quick-pills':'segment','#dev-list':'list','.device-actions':'control','#gops':'menu'},
     apps: {'.ahero':'panel','.seg':'segment','.app-cat-card':'readout','.search':'search'},
     vector: {'#v6-hero-card':'readout','.seg':'segment'},
     stats: {'.seg:not(.small)':'segment','.pu':'readout'},
     settings: {'.search':'search','.tool-rack':'readout','.seg':'segment','.scard-stack':'readout'}
   };
   var canvas, renderer, pending, attempts=0, failed=false;
-  var surface, surfaceKey='', texture, src='', sourceImage;
+  var surface, surfaceKey='', texture, src='', sourceImage, edge, edgeKey='';
   var frame=0, key='', lastTuning='', page, visible=[], ro, mo, sceneObserver;
   var gesture, lastMode, surfaceNodes=[], isolated=null, power=0;
   var reduced=typeof matchMedia==='function' ? matchMedia('(prefers-reduced-transparency: reduce)') : null;
@@ -41,6 +41,7 @@ var HNCOptics = (function () {
   }
   function clear() {
     if (canvas) canvas.hidden=true;
+    if (edge) edge.hidden=true;
     visible.forEach(function(el){el.removeAttribute('data-refract')});
     visible=[];
     info.windows=0;
@@ -50,6 +51,7 @@ var HNCOptics = (function () {
     clear();
     if (renderer) renderer.destroy(true);
     if (canvas) canvas.remove();
+    if (edge) { edge.remove(); edge=null; edgeKey=''; }
     gpuActive=false;
     renderer=canvas=texture=surface=null;
     surfaceKey='';
@@ -124,15 +126,26 @@ var HNCOptics = (function () {
     if (!renderer) { failed=true; dispose(); return false; }
     return true;
   }
-  function wallpaper(url) {
+  function wallpaper(url, decoded) {
     if (url===src) return;
     src=url;
     sourceImage=null;
     if (!url) { request(); return; }
-    // The CSS wallpaper is already decoded by commitTextureToScreen. Never
-    // fetch an external URL or retain superseded thumbnail rasters.
+    // The blurred wallpaper already exists in the inactive/active canvas
+    // pair. Retain its identity on renderer remount without URL encoding.
+    if (url instanceof HTMLCanvasElement) {
+      texture=null; edgeKey='';
+      if (eligible()) { sourceImage=url; request(); }
+      return;
+    }
+    // Never fetch an external URL or retain superseded thumbnail rasters.
     if (!/^(?:data:image\/|blob:)/i.test(url)) { fallback(); return; }
     if (!eligible()) return;
+    if (decoded && decoded.width && decoded.height) {
+      sourceImage=decoded;
+      request();
+      return;
+    }
     var img=new Image();
     img.onload=function(){if(eligible() && src===url){sourceImage=img;request()}};
     img.onerror=function(){if(src===url) fallback()};
@@ -144,7 +157,9 @@ var HNCOptics = (function () {
     var dpr=Math.min(2,devicePixelRatio||1,Math.sqrt(1800000/(w*h)));
     var probe=root.dataset.probe;
     var paper=root.hasAttribute('data-wp-ready');
-    var dim=paper && !probe ? Math.max(0,Math.min(.75,+S.wpDim/100||0)) : 0;
+    var shade=root.dataset.theme==='dark' && S.lgNightDim!=null ? S.lgNightDim : +S.wpDim/100;
+    var dim=paper && !probe ? Math.max(0,Math.min(.75,shade||0)) : 0;
+    info.dim=dim;
     var stamp=[w,h,dpr,probe].join('/');
     if (probe && window.HNCLab && HNCLab.probeImage) {
       if (!surface || surfaceKey!==stamp) surface=HNCLab.probeImage(probe,w,h,dpr);
@@ -157,6 +172,38 @@ var HNCOptics = (function () {
     }
     renderer.shade(dim);
     return true;
+  }
+  // Alpha lives in this 19 CSS px crop, never on an ancestor of a popover.
+  // Match the exact wallpaper cover transform and scrim. No screen readback,
+  // layout per scroll, clone of the DOM, or full-page intermediate texture.
+  function backdropEdge(top) {
+    var id=info.uploads+'/'+info.dim+'/'+top;
+    if (edge && edgeKey===id) { if (edge.hidden) edge.hidden=false; return; }
+    if (!edge) {
+      var host=document.getElementById('pages');
+      if (!host) return;
+      edge=document.createElement('canvas');
+      edge.id='lg-scroll-edge';
+      edge.setAttribute('aria-hidden','true');
+      host.appendChild(edge);
+    }
+    var dpr=Math.min(2,devicePixelRatio||1), w=innerWidth, h=innerHeight;
+    var sw=surface.naturalWidth||surface.width, sh=surface.naturalHeight||surface.height;
+    var fit=Math.max(w/sw,h/sh);
+    edge.width=Math.round(w*dpr);
+    edge.height=Math.round(19*dpr);
+    var ctx=edge.getContext('2d');
+    if (!ctx) { edge.hidden=true; return; }
+    ctx.drawImage(surface,(sw-w/fit)/2,(sh-h/fit)/2+top/fit,w/fit,19/fit,0,0,edge.width,edge.height);
+    ctx.fillStyle='rgba(0,0,0,'+info.dim+')';
+    ctx.fillRect(0,0,edge.width,edge.height);
+    var fade=ctx.createLinearGradient(0,0,0,edge.height);
+    fade.addColorStop(0,'#000');fade.addColorStop(.08,'#000');
+    fade.addColorStop(.86,'rgba(0,0,0,.04)');fade.addColorStop(1,'transparent');
+    ctx.globalCompositeOperation='destination-in';
+    ctx.fillStyle=fade;
+    ctx.fillRect(0,0,edge.width,edge.height);
+    edge.hidden=false;edgeKey=id;
   }
   function field(kind) {
     var a=materials[kind], b=shape[normLgVariant(S.lgVariant)] || shape.pure;
@@ -210,8 +257,9 @@ var HNCOptics = (function () {
       if (!isolated && surfaceNodes.some(function(pair){return !pair[0].isConnected})) collect();
       if (!prepare()) return fallback();
       var sliding=!isolated && page && page.hasAttribute('data-glide');
-      var items=[], nodes=[], signature=[lastTuning,S.wpDim];
+      var items=[], nodes=[], signature=[lastTuning,info.dim];
       var clip=page && page.getBoundingClientRect();
+      if (clip && !isolated) backdropEdge(clip.top);
       var pressure=0;
       if (gesture) {
         var t=Math.min(1,Math.max(0,now-gesture.time)/(gesture.release?230:95));
@@ -397,6 +445,7 @@ var HNCOptics = (function () {
     if (changed) {
       lastTuning=signature;
       if (on && window.HNCDock) HNCDock.tune(S.lgVariant,params);
+      if (on && window.HNCLiquid && HNCLiquid.tune) HNCLiquid.tune(S.lgVariant,params);
       var v=field('panel');
       root.style.setProperty('--microblur',v.blur.toFixed(2)+'px');
       root.style.setProperty('--listblur',field('list').blur.toFixed(2)+'px');

@@ -109,6 +109,7 @@ function markTabBtn(name) {
 }
 function go(name) {
   if (ORDER.indexOf(name) < 0) return;
+  if (S.page === 'devices') cancelActionAlign($('#gops'));
   markTabBtn(name);
   if (name === S.page) {
     if (name === 'vector' && !vectorReady) onEnter(name);
@@ -119,16 +120,34 @@ function go(name) {
     scheduleWpSceneSync();
     return;
   }
+  if (holdP) holdCancel();
   if (S.page === 'devices') S.cleanupView = (S.cleanupView || 0) + 1;
   if (S.page === 'stats') { statsEntryPending = false; statsRefreshSeq++; }
   // 导航离开时取消尚未消费的深链，否则晚到的旧请求会抢回用户新选的子页。
   if (S.page === 'vector' && window.__pendingV6Subtab) window.__pendingV6Subtab = null;
   var from = $('#p-' + S.page), to = $('#p-' + name);
+  // Hidden tabs can receive a new device snapshot without updating any
+  // rows. Compare layout and policy only, never fluctuating counters.
+  if (S.page === 'devices') from._deviceShape = shapeOf(true);
+  // Leave the native scroll range intact while a resting tab's subtree
+  // skips style/layout. Its real content height takes over before a glide.
+  var last = from && from.firstElementChild;
+  if (last && last.classList.contains('wrap') && 'containIntrinsicBlockSize' in last.style) {
+    last.style.containIntrinsicBlockSize = Math.ceil(last.offsetHeight) + 'px';
+  }
   S.page = name; closeDD(); syncTab(name); LS.set('hnc6.page', name); navSync();
   to.classList.add('on'); from.classList.remove('on');
-  if (!to.firstElementChild || (name === 'settings' && to.querySelector('[data-settings-placeholder]')) ||
+  // The hidden panes keep their scroll position, but their column layout
+  // can become stale while another tab is in front during a rotation.
+  var reflow = (name === 'devices' && !!to.querySelector('.dev-split') !== wide()) ||
+      (name === 'settings' && to.querySelector('.set-lv-sec') && !!to.querySelector('.set-lv-sec > .cols') !== wide());
+  if (reflow || !to.firstElementChild || (name === 'settings' && to.querySelector('[data-settings-placeholder]')) ||
       (name === 'vector' && to.querySelector('[data-vector-placeholder]'))) {
     RENDER[name](false);
+  } else if (name === 'devices' && to._deviceShape !== shapeOf(true)) {
+    // Reconcile by MAC before the page slides in. A second row animation
+    // from positions in the old list would conflict with the page glide.
+    renderDevList(false, { entering: true });
   } else {
     placeSegs(to);
   }
@@ -431,34 +450,66 @@ if (typeof ResizeObserver === 'function') {
   tabObserver.observe(bar);
 }
 
-/* v5.38.0 根治乱滑: 展开设备卡(.dev)绝不因卡片总高超出底栏而强制大幅滚走页面，仅当卡片标题头本身被底栏遮挡时微调 */
+function cancelActionAlign(el) {
+  if (!el) return;
+  clearTimeout(el._alignFold);
+  if (el._cancelAlign) el._cancelAlign();
+}
+
+/* 设备卡只为第一组操作让位，不按整个详情的高度滚动。
+   标题始终留在视野内，视窗过短时优先保留设备名称。 */
 function ensureAboveTabbar(el) {
   if (!el || !bar) return;
   if (el.classList && el.classList.contains('dev')) {
     var hdr = $('.dev-h', el);
     if (!hdr) return;
-    var hr = hdr.getBoundingClientRect(), br0 = bar.getBoundingClientRect();
-    if (hr.bottom > br0.top - 8) {
-      var pg0 = $('#p-' + S.page);
-      if (pg0) pg0.scrollBy({ top: Math.min(120, hr.bottom - br0.top + 28), behavior: motionOn() ? 'smooth' : 'auto' });
-    }
+    var hr = hdr.getBoundingClientRect(), tabs = $('[data-seg="dev-tab"]', el);
+    var edge = bar.getBoundingClientRect().top;
+    var room = hr.top - $('.header').getBoundingClientRect().bottom - 10;
+    var show = tabs ? Math.max(102, tabs.getBoundingClientRect().bottom - hr.bottom + 42) : 28;
+    var distance = Math.min(188, room, hr.bottom + show - edge);
+    var pg0 = $('#p-' + S.page);
+    if (pg0 && distance > 1) pg0.scrollBy({ top: distance, behavior: motionOn() ? 'smooth' : 'auto' });
     return;
   }
   var pg = $('#p-' + S.page);
   var immediate = el.closest('[data-foldkey="scard-alert"]');
+  var action = el.id === 'gops' && motionTheme() === 'liquid' && $('[aria-controls=gops]');
+  var start = pg && pg.scrollTop;
   function align() {
     if (!pg || !pg.contains(el) || pg.id !== 'p-' + S.page) return;
     if (!el.open && !el.classList.contains('open')) return; // 原生 details 或 HNC 折叠卡
+    if (action && Math.abs(pg.scrollTop - start) > 2) return; // user already scrolled
     var er = el.getBoundingClientRect(), br = bar.getBoundingClientRect();
     var overlap = er.bottom - (br.top - 16);
     var header = $('.header');
     var top = header ? Math.max(76, header.getBoundingClientRect().bottom + 8) : 76;
     var maxUp = Math.min(320, Math.max(0, er.top - top));
-    if (overlap > 0 && maxUp > 0) pg.scrollBy({ top: Math.min(overlap, maxUp), behavior: !immediate && motionOn() ? 'smooth' : 'auto' });
+    // 让展开按钮留在顶栏下方，尤其是可用高度不足以放下整张操作面板的横屏。
+    if (action) maxUp = Math.max(0, Math.min(maxUp, action.getBoundingClientRect().top - top));
+    if (overlap <= 0 || maxUp <= 0) return;
+    var smooth = !immediate && motionOn();
+    if (action && smooth) {
+      // Stop only the scroll we started. Clear ownership on scrollend,
+      // including a bounded fallback for WebViews without that event.
+      var timeout = setTimeout(done, 1000);
+      function done() {
+        clearTimeout(timeout);
+        pg.removeEventListener('scrollend', done);
+        el._cancelAlign = null;
+      }
+      el._cancelAlign = function () {
+        done();
+        pg.scrollTo({ top: pg.scrollTop, behavior: 'auto' });
+      };
+      pg.addEventListener('scrollend', done);
+    }
+    pg.scrollBy({ top: Math.min(overlap, maxUp), behavior: smooth ? 'smooth' : 'auto' });
   }
   // 告警表单同步展开。避免聚焦输入框后再触发一次滚动。
+  clearTimeout(el._alignFold);
   if (immediate) align();
-  else setTimeout(align, !motionOn() ? 30 : (typeof themePhys === 'function' ? themePhys().foldMs / motionParams.speed : 220));
+  else el._alignFold = setTimeout(align, !motionOn() ? 30 : (typeof themePhys === 'function' ? themePhys().foldMs / motionParams.speed : 220));
 }
 
 /* ═══ 顶栏热点手机本机 5G-A / Wi-Fi 7 MLO 全频段实时胶囊与双轨样条波形·四维干扰诊断弹层 ═══ */
@@ -1233,7 +1284,7 @@ function signalSheet() {
 var _wpRawSceneGrid = null;
 var _wpSceneGrid = null;
 var _wpRowLum = null;
-var _wpSceneCv = null;
+var _wpSceneCv = null, _wpLabelSample = null, _wpAmbient = null;
 var _wpSceneRaf = 0;
 
 var WP_SCENE_PRESET_STOPS = {
@@ -1252,6 +1303,56 @@ if (typeof S === 'object' && S) {
   try { document.documentElement.setAttribute('data-lg-variant', S.lgVariant); } catch (_) {}
 }
 
+// Use the decoded, centre-cropped wallpaper. Only the 32 cached samples
+// are needed when appearance or dimming changes. Nothing runs per scroll.
+// The endpoints are bounded, opaque colour tints, never a copied backdrop.
+function updateLiquidEnvironment(grid, dim) {
+  var style = document.documentElement.style;
+  var wallpaper = document.getElementById('hnc-wallpaper');
+  if (!grid) {
+    _wpAmbient = null;
+    if (wallpaper) wallpaper.style.removeProperty('--lg-night-dim');
+    var header = document.querySelector('.header'), title = document.querySelector('.device-heading h2');
+    if (header) header.style.removeProperty('--lg-header-veil');
+    if (title) title.style.removeProperty('--lg-title-veil');
+    ['--lg-sky','--lg-ground','--lg-complexity'].forEach(function (prop) {
+      style.removeProperty(prop);
+    });
+    document.documentElement.removeAttribute('data-lg-head');
+    document.documentElement.removeAttribute('data-lg-title');
+    S.lgNightDim = null;
+    return;
+  }
+  var sum = 0, square = 0, chroma = 0, top = [0,0,0], bottom = [0,0,0];
+  for (var i=0; i<grid.length; i++) {
+    var p = grid[i], band = i < 16 ? top : bottom;
+    band[0] += p.r; band[1] += p.g; band[2] += p.b;
+    var luma = (.2126*p.r + .7152*p.g + .0722*p.b) / 255;
+    sum += luma;
+    square += luma*luma;
+    chroma += (Math.max(p.r,p.g,p.b) - Math.min(p.r,p.g,p.b)) / 255;
+  }
+  function ambient(band) {
+    var values = band.map(function (n) { return n/16; });
+    var mid = (values[0]+values[1]+values[2])/3;
+    return 'rgb(' + values.map(function (v) {
+      return Math.round(clamp(108 + (v-mid)*1.1, 34, 202));
+    }).join(' ') + ')';
+  }
+  var avg = sum / 32;
+  var variation = Math.sqrt(Math.max(0,square/32 - avg*avg));
+  var contrast = clamp(variation*3.1 + chroma/32*.93, 0, 1);
+  // Darken a sunlit wallpaper more than a night scene. At zero dimming
+  // both paths show the original photograph, including optical test charts.
+  var lift = clamp((avg + .4*variation - .095)*.55,0,.32);
+  var night = dim + (S.wpAutoNight ? lift * (1-dim/.75) * Math.min(1,dim/.04) : 0);
+  S.lgNightDim = +night.toFixed(4);
+  if (wallpaper) wallpaper.style.setProperty('--lg-night-dim', S.lgNightDim);
+  style.setProperty('--lg-complexity', contrast.toFixed(3));
+  style.setProperty('--lg-sky', ambient(top));
+  style.setProperty('--lg-ground', ambient(bottom));
+}
+
 function rebuildEffectiveWpScene() {
   if (!_wpRawSceneGrid || _wpRawSceneGrid.length !== 32) {
     _wpSceneGrid = null;
@@ -1259,10 +1360,12 @@ function rebuildEffectiveWpScene() {
     return;
   }
   var dimRatio = clamp(num(S.wpDim, 12), 0, 75) / 100;
+  updateLiquidEnvironment(_wpAmbient ? _wpAmbient.grid : _wpRawSceneGrid, dimRatio);
   var darkNow = isDark();
   var scrimAlpha = darkNow
     ? clamp(0.46 + dimRatio * 0.60, 0.42, 0.88)
     : clamp(dimRatio, 0, 0.78);
+  if (S.style === 'liquid' && S.glassMode !== 'frosted') scrimAlpha = darkNow ? S.lgNightDim : dimRatio;
   var keep = 1 - scrimAlpha;
   var grid = new Array(32);
   var rowLum = new Array(8);
@@ -1283,6 +1386,81 @@ function rebuildEffectiveWpScene() {
   _wpSceneGrid = grid;
   _wpRowLum = rowLum;
 }
+
+// Reuse the wallpaper’s 32 × 64 RGBA grid for the crop under a visible
+// title. Recheck the moving label after scrolling settles, with hysteresis
+// near mid-grey. No per-frame readback from the viewport.
+function syncLiquidLabels(page, vw, vh) {
+  var root = document.documentElement;
+  if (root.dataset.glass !== 'liquid' || !root.hasAttribute('data-wp-ready')) return;
+  var raw = _wpLabelSample && _wpLabelSample.grid === _wpRawSceneGrid ? _wpLabelSample.pixels : null;
+  var dark = isDark();
+  var transmission = 1 - (dark ? S.lgNightDim : S.wpDim / 100);
+  var title = page.id === 'p-devices' && page.querySelector('.device-heading h2');
+  var rect = title && title.getBoundingClientRect();
+  var bar = document.querySelector('.header');
+  var head = bar.getBoundingClientRect();
+  var brand = bar.querySelector('.brand');
+  var left = brand ? brand.getBoundingClientRect().left : head.left + 12;
+  function label(key, name, x1, y1, x2, y2) {
+    var values = [];
+    var width = raw ? 32 : 4, height = raw ? 64 : 8;
+    var x0 = clamp(Math.floor(x1 * width / vw), 0, width-1);
+    var y0 = clamp(Math.floor(y1 * height / vh), 0, height-1);
+    var endX = clamp(Math.ceil(x2 * width / vw), x0+1, width);
+    var endY = clamp(Math.ceil(y2 * height / vh), y0+1, height);
+    for (var row=y0; row<endY; row++) {
+      for (var col=x0; col<endX; col++) {
+        var i = row*width + col;
+        if (raw) {
+          i *= 4;
+          values.push((raw[i]*.2126 + raw[i+1]*.7152 + raw[i+2]*.0722)*transmission/255);
+        } else values.push(_wpSceneGrid[i].lum);
+      }
+    }
+    values.sort(function (a,b) { return a-b; });
+    var low = values[Math.floor(values.length*.16)], high = values[Math.floor(values.length*.84)];
+    var median = values[values.length >> 1], threshold = dark ? .61 : .5;
+    var light = median > threshold;
+    if (key === 'title' && page.scrollTop > 0 && Math.abs(median-threshold) < .045 && root.dataset.lgTitle) {
+      light = root.dataset.lgTitle === 'light';
+    }
+    var veil = light ? clamp((.56-low)/Math.max(.01,1-low),0,.33)
+                     : clamp(1-.424/Math.max(.01,high),0,.4);
+    var attr = 'data-lg-' + key, tone = light ? 'light' : 'dark';
+    // A returning and a departing page can be visible at once.
+    var owner = key === 'route' ? page : root;
+    if (owner.getAttribute(attr) !== tone) owner.setAttribute(attr, tone);
+    (key === 'head' ? bar : key === 'route' ? page : title).style.setProperty('--lg-' + name + '-veil', 'rgb(' +
+      (light ? '255 255 255' : '7 9 14') + ' / ' + veil.toFixed(3) + ')');
+  }
+  label('head', 'header', left,head.top+15,left + Math.min(195,vw*.49),head.bottom-9);
+  if (page.id !== 'p-devices' && page.dataset.title) {
+    // The large route title lives in ::before. Sample its resting line at
+    // the left of the layout rail, even if this pane remembers a scroll.
+    var pgStyle = getComputedStyle(page), pseudo = getComputedStyle(page, '::before');
+    var h = parseFloat(pseudo.fontSize) || 29;
+    var start = Math.max(parseFloat(pgStyle.paddingLeft) || 0,
+                         (vw - (parseFloat(pseudo.maxWidth) || vw)) / 2);
+    var top = page.getBoundingClientRect().top + (parseFloat(pgStyle.paddingTop) || 0);
+    label('route', 'route', start + 5, top, start + 5 + h*page.dataset.title.length, top + h*1.25);
+  }
+  if (rect && rect.width && rect.bottom > head.bottom && rect.top < vh && !_wpPanTimer) {
+    // During a tab change the page is translated horizontally. Choose
+    // the ink for its destination, not the transient strip at the edge.
+    var dx = page.hasAttribute('data-glide') ? page.getBoundingClientRect().left : 0;
+    label('title', 'title', rect.left-dx,Math.max(rect.top,head.bottom),rect.right-dx,Math.min(vh,rect.bottom));
+  }
+}
+var _wpPanTimer = 0;
+document.addEventListener('scroll', function (event) {
+  if (event.target.id !== 'p-devices' || document.documentElement.dataset.glass !== 'liquid' || !_wpLabelSample) return;
+  clearTimeout(_wpPanTimer);
+  _wpPanTimer = setTimeout(function () {
+    _wpPanTimer = 0;
+    if (S.page === 'devices') scheduleWpSceneSync();
+  }, 105);
+}, {capture:true, passive:true});
 
 function applyPresetToWpScene(presetId) {
   var stops = WP_SCENE_PRESET_STOPS[presetId];
@@ -1334,7 +1512,7 @@ function applyPresetOrFallbackWpScene(wpId, tones) {
   }
 }
 
-function sampleDrawableToWpScene(drawable) {
+function readWpCrop(drawable) {
   if (!drawable) return false;
   try {
     if (!_wpSceneCv) {
@@ -1378,9 +1556,7 @@ function sampleDrawableToWpScene(drawable) {
         };
       }
     }
-    _wpRawSceneGrid = raw;
-    rebuildEffectiveWpScene();
-    return true;
+    return { grid:raw, pixels:data };
   } catch (_) {
     return false;
   }
@@ -1394,6 +1570,8 @@ function clearBtZoneAttrs() {
 }
 
 function clearWpSceneAll() {
+  _wpLabelSample = null;
+  updateLiquidEnvironment(null);
   _wpRawSceneGrid = null;
   _wpSceneGrid = null;
   _wpRowLum = null;
@@ -1435,6 +1613,7 @@ function syncWpSceneZonesNow() {
   var vh = Math.max(1, window.innerHeight || document.documentElement.clientHeight || 844);
   var vw = Math.max(1, window.innerWidth || document.documentElement.clientWidth || 390);
   var darkTheme = isDark();
+  syncLiquidLabels(activePage, vw, vh);
 
   // 功能 A：裸文字零底框 2D 双线性亮度插值 + [0.47, 0.53] 迟滞防闪烁
   var btNodes = activePage.querySelectorAll(BT_ZONE_SEL);
@@ -1485,6 +1664,7 @@ function setLgVariant(rawVal) {
     b.classList.toggle('on', on);
     b.setAttribute('aria-checked', on ? 'true' : 'false');
   });
+  syncLookCaps();
   var vv = $('#lg-variant-v');
   if (vv) vv.textContent = varLbl;
   syncLookCardSub();
@@ -1493,6 +1673,19 @@ function setLgVariant(rawVal) {
   if (typeof haptic === 'function') haptic(6);
 }
 window.setLgVariant = setLgVariant;
+
+// The optical layer already watches this attribute. The preview and the
+// appearance sheet share the same selection without touching device settings.
+function setLgScope(value) {
+  var root = document.documentElement;
+  var scope = value === 'full' ? 'full' : 'controls';
+  if (root.getAttribute('data-lg-scope') === scope) return;
+  root.setAttribute('data-lg-scope', scope);
+  if (!window.__HNC_MOCK_PREVIEW__) LS.set('hnc6.lg_scope', scope);
+  syncLookPicker();
+  if (typeof drawSpark === 'function') requestAnimationFrame(drawSpark);
+  if (typeof haptic === 'function') haptic(6);
+}
 
 /* ═════════════════════ 主题(圆形扩散 / 战术瞬切) ═════════════════════ */
 function visibleSettingsCards() {
@@ -1526,6 +1719,31 @@ document.addEventListener('change', function (e) {
 document.addEventListener('keydown', function (e) {
   if (e.target.id === 'look-hex' && e.key === 'Enter') { e.preventDefault(); e.target.blur(); }
 });
+// Share the same interrupted spring as the page filters. Percentage travel
+// keeps each selection aligned as its sheet resizes or the keyboard opens.
+function syncLookCaps() {
+  if (motionTheme() !== 'liquid') return;
+  $$('#sheet .look-modes,#sheet .look-tones').forEach(function (rail) {
+    if (rail.hidden) return;
+    var items = $$('button', rail);
+    var index = items.findIndex(function (item) {
+      return item.getAttribute('aria-checked') === 'true' || item.getAttribute('aria-pressed') === 'true';
+    });
+    if (index < 0) return;
+    var cap = $('.look-cap', rail);
+    if (cap && cap._choice === index) return;
+    var before = cap && fxOn('press') && !lowFx() && cap.getBoundingClientRect();
+    if (!cap) {
+      cap = document.createElement('i');
+      cap.className = 'look-cap';
+      cap.setAttribute('aria-hidden','true');
+      rail.prepend(cap);
+    }
+    cap._choice = index;
+    cap.style.transform = 'translate3d(calc(' + index * 100 + '% + ' + index * 2 + 'px),0,0)';
+    if (before && window.HNCLiquid && HNCLiquid.sweep) HNCLiquid.sweep(rail, cap, before);
+  });
+}
 function syncLookPicker() {
   var style = S.style === 'liquid' ? S.glassMode : S.style;
   $$('#sheet [data-style-pick],#sheet [data-theme-pick]').forEach(function (el) {
@@ -1534,7 +1752,7 @@ function syncLookPicker() {
   var hex = $('#sheet #look-hex');
   if (!hex) return;
   hex.value = lookAccent.toUpperCase();
-  var fallback = getComputedStyle(document.documentElement).getPropertyValue('--theme-accent').trim() || { liquid:'#2157d4', frosted:'#5148c4', cyber:'#016492', 'default':'#2157d4' }[style];
+  var fallback = getComputedStyle(document.documentElement).getPropertyValue('--theme-accent').trim() || { liquid:'#2157d4', frosted:'#5148c4', cyber:'#016492', alpha2:'#5148c4', 'default':'#2157d4' }[style];
   hex.placeholder = fallback.toUpperCase();
   $('#look-picker-color').value = lookAccent || fallback;
   $$('#sheet [data-accent]').forEach(function (el) {
@@ -1542,7 +1760,11 @@ function syncLookPicker() {
   });
   var custom = !!lookAccent && !$('#sheet [data-accent="' + lookAccent + '"]');
   $('#sheet .color-wheel').classList.toggle('picked', custom);
-  $('#sheet .look-glass').hidden = S.style !== 'liquid';
+  $('#sheet .look-glass').hidden = S.style !== 'liquid' && S.style !== 'alpha2';
+  $('#sheet .look-scope').hidden = style !== 'liquid';
+  $$('#sheet [data-lg-scope-pick]').forEach(function (el) {
+    el.setAttribute('aria-pressed', String(el.dataset.lgScopePick === document.documentElement.dataset.lgScope));
+  });
   $('#sheet .look-formula').hidden = style !== 'liquid';
   $$('#sheet [data-lg-variant-pick]').forEach(function (b) {
     b.setAttribute('aria-checked', String(b.dataset.lgVariantPick === S.lgVariant));
@@ -1550,6 +1772,7 @@ function syncLookPicker() {
   $$('#sheet [data-look-tint]').forEach(function (el) {
     el.setAttribute('aria-pressed', String(glassTintLabel(+el.dataset.lookTint) === glassTintLabel(S.glassTint)));
   });
+  syncLookCaps();
   $('#sheet .look-wp [data-wp-pick]').hidden = !S.wpId || S.wpId === 'none';
   $('#sheet .look-wp [data-act="wp-upload"]').textContent = S.wpId && S.wpId !== 'none' ? '更换图片' : '选择图片';
 }
@@ -1563,7 +1786,7 @@ function setStyle(v, x, y) {
     S.glassMode = 'liquid';
     LS.set('hnc6.glass_mode', 'liquid');
   } else {
-    S.style = v === 'cyber' ? 'cyber' : 'default';
+    S.style = v === 'cyber' || v === 'alpha2' ? v : 'default';
   }
   LS.set('hnc6.style', S.style);
   var activeKey = S.style === 'liquid' ? (S.glassMode === 'frosted' ? 'frosted' : 'liquid') : S.style;
@@ -1580,9 +1803,9 @@ function syncLookCardSub() {
   var subTxt = typeof appearanceSubLabel === 'function'
     ? appearanceSubLabel()
     : (function () {
-        var sk = S.style === 'liquid' ? (S.glassMode === 'frosted' ? 'frosted' : 'liquid') : (S.style === 'cyber' ? 'cyber' : 'default');
+        var sk = S.style === 'liquid' ? (S.glassMode === 'frosted' ? 'frosted' : 'liquid') : S.style;
         var vLbl = typeof lgVariantLabel === 'function' ? lgVariantLabel(S.lgVariant) : ({ prism: '棱镜色散', dew: '凝脂水滴', pure: '纯透无框' }[S.lgVariant] || '纯透无框');
-        var sn = sk === 'liquid' ? ('液态玻璃 · ' + vLbl) : ({ frosted: '经典毛玻璃', cyber: '赛博机甲', default: '极简精密' }[sk] || '液态玻璃');
+        var sn = sk === 'liquid' ? ('液态玻璃 · ' + vLbl) : ({ frosted: '经典毛玻璃', cyber: '赛博机甲', alpha2: '初代玻璃 · Alpha 2', default: '极简精密' }[sk] || '液态玻璃');
         return sn + ' · ' + ({ auto: '跟随系统', light: '浅色', dark: '深色' }[S.theme] || '浅色') + ' · 自定义壁纸与视觉引擎';
       })();
   var subEl = $('#appearance-sub') || $('#p-settings [data-foldkey="scard-look"] > .scard-h .tx small');
@@ -1610,13 +1833,15 @@ function revealApply(fn, x, y) {
     var isCy = S.style === 'cyber';
     vt.ready.then(function () {
       var tp = themePhys();
+      var circle = { clipPath: ['circle(0px at ' + x + 'px ' + y + 'px)', 'circle(' + r + 'px at ' + x + 'px ' + y + 'px)'] };
       var effect = {
-        liquid: { clipPath: ['circle(0px at ' + x + 'px ' + y + 'px)', 'circle(' + r + 'px at ' + x + 'px ' + y + 'px)'] },
+        liquid: circle,
+        alpha2: circle,
         frosted: { opacity: [.12, 1] },
         cyber: { clipPath: ['inset(0 0 100% 0)', 'inset(0 0 0% 0)'] },
         default: { opacity: [0, 1] }
       }[tp.mode];
-      var duration = { liquid: 420, frosted: 295, cyber: 210, default: 128 }[tp.mode];
+      var duration = { liquid: 420, alpha2: 335, frosted: 295, cyber: 210, default: 128 }[tp.mode];
       anim(document.documentElement, effect, { duration: duration, easing: isCy ? tp.q : tp.soft,
         pseudoElement: '::view-transition-new(root)' });
     }).catch(function () {});
@@ -1632,6 +1857,7 @@ var sigPillEl = $('#sig-pill'); if (sigPillEl) sigPillEl.addEventListener('click
 /* ═════════════════════ 事件委托 ═════════════════════ */
 function foldToggle(el, key) {
   if (!el) return;
+  if (key === 'gops') cancelActionAlign(el);
   var on = !el.classList.contains('open'); el.classList.toggle('open', on); S.open[key] = on;
   if (on) {
     if (motionOn() && typeof motionTheme === 'function' && motionTheme() === 'cyber') {
@@ -1803,6 +2029,15 @@ document.addEventListener('click', function (e) {
       q._togFxT = setTimeout(function () { q.classList.remove('tog-on-fx', 'tog-off-fx'); }, 360);
     }
     var ta = q.getAttribute('data-act');
+    if (q.hasAttribute('data-wp-night')) {
+      S.wpAutoNight = nv;
+      LS.set('hnc6.wp_night', nv ? '1' : '0');
+      $$('[data-wp-night]').forEach(function (el) { el.setAttribute('aria-checked', String(nv)); });
+      rebuildEffectiveWpScene();
+      scheduleWpSceneSync();
+      if (window.HNCOptics) HNCOptics.rebind(true);
+      return;
+    }
     if (q.hasAttribute('data-set')) { setToggleCfg(q.getAttribute('data-set'), q); return; }
     if (q.hasAttribute('data-selftog')) { selfToggle(q, q.getAttribute('data-selftog')); return; }
     if (q.getAttribute('data-local') === 'rmac-auto') {
@@ -1816,7 +2051,22 @@ document.addEventListener('click', function (e) {
     if (ta === 'wl') deviceWhitelist(tc.d, nv, q);
     return;
   }
-  if ((q = t.closest('[data-filter]'))) { S.filter = q.getAttribute('data-filter'); LS.set('hnc_device_filter', S.filter); closeDD(); listFreezeUntil = 0; renderDevList(false); renderDevices(false); return; }
+  if ((q = t.closest('[data-filter]'))) {
+    closeDD();
+    var choice = FILTERS.find(function (f) { return f[0] === q.dataset.filter; });
+    if (!choice || S.filter === choice[0]) return;
+    S.filter = choice[0];
+    LS.set('hnc_device_filter', S.filter);
+    // Only the menu and the roster change. Keep the closing surface,
+    // chart history and in-flight row movements attached to the same DOM.
+    var menu = q.closest('.dd'), trigger = $('.dd-btn', menu);
+    trigger.setAttribute('aria-label', '设备过滤：' + choice[2]);
+    $('span', trigger).textContent = choice[1];
+    $$('[data-filter]', menu).forEach(function (row) { row.classList.toggle('on', row === q); });
+    listFreezeUntil = 0;
+    renderDevList(false);
+    return;
+  }
   if ((q = t.closest('[data-tool]'))) {
     if (hncControlBlocked()) return;
     switch (q.dataset.tool) {
@@ -1833,8 +2083,14 @@ document.addEventListener('click', function (e) {
   if ((q = t.closest('#sheet [data-look-tint]'))) { setGlassTint(q.dataset.lookTint); syncLookPicker(); return; }
   if ((q = t.closest('[data-style-pick]'))) { var rs = q.getBoundingClientRect(); setStyle(q.getAttribute('data-style-pick'), rs.left + rs.width / 2, rs.top + rs.height / 2); return; }
   if ((q = t.closest('[data-theme-pick]'))) { var r = q.getBoundingClientRect(); setTheme(q.getAttribute('data-theme-pick'), r.left + r.width / 2, r.top + r.height / 2); return; }
+  if ((q = t.closest('[data-lg-scope-pick]'))) { setLgScope(q.dataset.lgScopePick); return; }
   if ((q = t.closest('[data-lg-variant-pick]'))) { setLgVariant(q.dataset ? q.dataset.lgVariantPick : q.getAttribute('data-lg-variant-pick')); return; }
   if ((q = t.closest('[data-gx-tint]'))) { setGlassTint(q.getAttribute('data-gx-tint')); return; }
+  if ((q = t.closest('[data-wp-blur-follow]'))) {
+    if (S.wpBlurManual) { resetWpBlur(); haptic(6); }
+    else setWpBlur(S.wpBlur);
+    return;
+  }
   if ((q = t.closest('[data-wp-blur]'))) { setWpBlur(q.getAttribute('data-wp-blur')); return; }
   if ((q = t.closest('[data-wp-dim]'))) { setWpDim(q.getAttribute('data-wp-dim')); return; }
   if ((q = t.closest('[data-wp-step]'))) { var sp0 = String(q.getAttribute('data-wp-step') || '').split(':'); if (sp0[0] === 'blur') { setWpBlur(Math.round(num(S.wpBlur, 0)) + num(sp0[1], 0)); } else if (sp0[0] === 'dim') setWpDim(Math.round(num(S.wpDim, 12)) + num(sp0[1], 0)); return; }
@@ -1897,7 +2153,7 @@ document.addEventListener('click', function (e) {
   var a = t.closest('[data-act]'); if (!a || a.disabled) return;
   var act = a.getAttribute('data-act'), cx2 = ctxDev(a), d = cx2.d, box = cx2.box;
   switch (act) {
-    case 'dd': var dd = a.closest('.dd'), was = dd.classList.contains('open'); closeDD(); dd.classList.toggle('open', !was); break;
+    case 'dd': toggleDD(a); break;
     case 'set-fold-toggle':
       var visibleCards = visibleSettingsCards();
       var hasOpen = visibleCards.some(function (c) { return c.classList.contains('open'); });
@@ -1926,14 +2182,27 @@ document.addEventListener('click', function (e) {
       if (S.batch) { if (S.picked[d.mac]) delete S.picked[d.mac]; else S.picked[d.mac] = 1; box.classList.toggle('picked', !!S.picked[d.mac]); var pn = $('#picked-n'); if (pn) pn.textContent = Object.keys(S.picked).length; anim(box, [{ transform: 'scale(.97)' }, { transform: 'none' }], { duration: 260, easing: 'ease-out' }); break; }
       if (wide()) {
         var same = S.sel === d.mac; S.sel = d.mac; $$('.dev.sel').forEach(function (x) { x.classList.remove('sel'); }); box.classList.add('sel');
-        var sd = $('#dev-side'); if (same) morph(sd, devSide()); else sd.innerHTML = devSide();   // 换设备才播侧栏滑入; 点同一台只就地刷新
+        var sd = $('#dev-side');
+        if (same) morph(sd, devSide());
+        else {
+          // 换设备先显示它的名称和地址。不能把上一台的操作区留在指尖下方。
+          sd.innerHTML = devSide();
+          sd.scrollTop = 0;
+        }
         placeSegs(sd); if (d.online && S.devTab[d.mac] === 'conn') refreshConnMini(d.mac);
       }
       else {
         var fi = $('.fold-in', box); if (!S.open[d.mac]) { fi.innerHTML = devBody(d); }
         foldToggle(box, d.mac); a.setAttribute('aria-expanded', String(!!S.open[d.mac])); placeSegs(box);
         if (S.open[d.mac] && d.online && S.devTab[d.mac] === 'conn') refreshConnMini(d.mac);
-        if (!S.open[d.mac]) { (S.closingAt = S.closingAt || {})[d.mac] = Date.now(); freezeList(900); }   // 收起动画期间后台刷新不清空卡片内容   // 收起后等折叠动画走完, 再把顺序过时的列表平滑重排
+        if (!S.open[d.mac]) {
+          // 调试时慢放也必须在收拢完成后才能替换内容、恢复排序。
+          var holdFold = Math.max(800, themePhys().foldMs / motionParams.speed + 80);
+          var now = Date.now(), closing = S.closingUntil || (S.closingUntil = Object.create(null));
+          Object.keys(closing).forEach(function (mac) { if (closing[mac] <= now) delete closing[mac]; });
+          closing[d.mac] = now + holdFold;
+          freezeList(holdFold + 100);
+        }
       }
       break;
     case 'conns': if (d) connSheet(d); break;
@@ -2244,21 +2513,43 @@ function syncWpNumericVars() {
   var r = document.documentElement;
   var blurPx = clamp(num(S.wpBlur, 0), 0, 24);
   var dimRatio = (clamp(num(S.wpDim, 12), 0, 75) / 100).toFixed(2);
-  r.style.setProperty('--wp-blur', blurPx + 'px');
-  r.style.setProperty('--wp-dim', dimRatio);
-  if (blurPx > 0) r.setAttribute('data-wp-blurred', '1');
+  var wall = document.getElementById('hnc-wallpaper') || r;
+  wall.style.setProperty('--wp-blur', blurPx + 'px');
+  wall.style.setProperty('--wp-dim', dimRatio);
+  if (blurPx > 0 && S.wpId !== 'none') r.setAttribute('data-wp-blurred', '1');
   else r.removeAttribute('data-wp-blurred');
 }
-function setWpBlur(rawVal, continuous) {
+// Alpha 2 used a softer wallpaper. Only apply its default until the first
+// manual choice, including an explicit zero. Never persist theme defaults.
+function defaultWpBlur() { return S.style === 'alpha2' ? 8 : 0; }
+function syncStyleWpBlur() {
+  if (S.wpBlurManual || S.wpBlur == null || S.wpBlur === defaultWpBlur()) return;
+  setWpBlur(defaultWpBlur(), true, true);
+}
+function resetWpBlur() {
+  clearTimeout(S._wpBlurT);
+  LS.del('hnc6.wp_blur');
+  S.wpBlurManual = false;
+  setWpBlur(defaultWpBlur(), true, true);
+}
+function setWpBlur(rawVal, continuous, fromStyle) {
   var v = clamp(Math.round(num(rawVal, 0)), 0, 24);
   S.wpBlur = v;
   syncAppearanceRange('blur', v);
   syncWpNumericVars();
-  clearTimeout(S._wpBlurT);
-  S._wpBlurT = setTimeout(function () { LS.set('hnc6.wp_blur', String(v)); }, 180);
+  if (!fromStyle) {
+    S.wpBlurManual = true;
+    clearTimeout(S._wpBlurT);
+    if (continuous) S._wpBlurT = setTimeout(function () { LS.set('hnc6.wp_blur', String(v)); }, 180);
+    else LS.set('hnc6.wp_blur', String(v));
+  }
   if (typeof window !== 'undefined' && typeof window.__hncUpdateWpBlurTex === 'function') {
     window.__hncUpdateWpBlurTex(v);
   }
+  $$('[data-wp-blur-follow]').forEach(function (button) {
+    button.classList.toggle('on', !S.wpBlurManual);
+    button.setAttribute('aria-pressed', String(!S.wpBlurManual));
+  });
   var bv = $('#wp-blur-v');
   if (bv) bv.textContent = v + ' px';
   $$('#wp-blur [data-wp-blur]').forEach(function (b) {
@@ -2321,19 +2612,30 @@ document.addEventListener('pointerdown', function (e) { if (e.target.closest && 
 var holdT = 0, holdP = null, swallowClick = false;
 // 长按生效后, 这次手势结束时产生的 click 一律吞掉; 下一次按下即复位(不按时间算, 按多久都可靠)
 document.addEventListener('click', function (e) { if (swallowClick) { swallowClick = false; e.stopPropagation(); e.preventDefault(); } }, true);
-document.addEventListener('pointerdown', function () { swallowClick = false; }, true);
+document.addEventListener('pointerdown', function () {
+  swallowClick = false;
+  if (holdP) holdCancel();
+}, true);
 function holdCancel() { clearTimeout(holdT); holdT = 0; holdP = null; $$('.hold.run').forEach(function (b) { b.classList.remove('run'); }); }
 document.addEventListener('pointerdown', function (e) {
-  var hb = e.target.closest('[data-act="hold"]'); if (!hb || hb.disabled) return;
+  var hb = e.target.closest('[data-act="hold"]');
+  if (!hb || hb.disabled || e.isPrimary === false || e.button !== 0) return;
   var d = ctxDev(hb).d; if (!d) return;
-  holdCancel(); hb.classList.add('run'); holdP = { id: e.pointerId, x: e.clientX, y: e.clientY };
+  hb.classList.add('run');
+  var contact = holdP = { id: e.pointerId, x: e.clientX, y: e.clientY, mac: d.mac };
   holdT = setTimeout(function () {
+    if (holdP !== contact) return;
     holdT = 0; holdP = null; hb.classList.remove('run');
+    // 按下与触发之间，可能已经切页、换设备、打开抽屉或失去焦点。
+    if (document.hidden || !hb.isConnected || hb.disabled || S.page !== 'devices') return;
+    var current = ctxDev(hb).d;
+    if (!current || current.mac !== contact.mac || hb.dataset.act !== 'hold' ||
+        !hb.contains(document.elementFromPoint(contact.x, contact.y))) return;
     // 长按触发后吞掉松手时的那次 click —— 封锁后卡片就地重绘, 同一位置变成「解除封锁」,
     // 手指多按一会儿再松开会点中它 → 刚封锁就被解封(网关确认弹窗时则会点到遮罩关掉弹窗)
     swallowClick = true;
     if (typeof canVib === 'function' && canVib()) try { navigator.vibrate(15); } catch (_) {}
-    blockDevice(d);
+    blockDevice(current);
   }, 800);
 });
 document.addEventListener('pointermove', function (e) {
@@ -2341,6 +2643,9 @@ document.addEventListener('pointermove', function (e) {
 }, true);
 ['pointerup', 'pointercancel'].forEach(function (ev) { document.addEventListener(ev, function (e) { if (holdP && e.pointerId === holdP.id) holdCancel(); }, true); });
 document.addEventListener('scroll', function () { if (holdP) holdCancel(); }, true);
+window.addEventListener('blur', function () { if (holdP) holdCancel(); });
+window.addEventListener('pagehide', function () { if (holdP) holdCancel(); });
+document.addEventListener('visibilitychange', function () { if (document.hidden && holdP) holdCancel(); });
 
 /* ═════════════════════ 轮询 ═════════════════════
  * 主循环 setTimeout 链; 页面不可见时停, 回前台立刻补一次。
@@ -2845,85 +3150,143 @@ function showRollbackBanner(rb) {
   body.insertBefore(bar, body.firstChild);
 }
 
-/* A contact compresses the nearer side of the control and nudges its centre
-   with the finger. No artificial light or colour is painted over the surface.
-   Passive listeners leave native scrolling and existing hold handling intact. */
+/* One pressure spring per touched element. Native controls, long press and
+   scroll arbitration still own the pointer. Layout and hit targets stay
+   fixed on refracting surfaces and list rows throughout a gesture. */
 (function bindPressure() {
-  var active;
-  var reactions = new WeakMap();
-  function animateContact(el, event) {
-    var p = reactions.get(el);
-    if (!p) {
-      p = { el: el };
-      p.spring = new Spring({ k: 1180, c: 65 }, function (f) {
-        if (!el.isConnected) {
-          p.spring.stop();
-          clean();
-          return;
-        }
-        var force = clamp(f, -.12, 1);
-        var wide = Math.min(1, 90 / p.rect.width);
-        var liquid = p.mode === 'liquid', soft = p.mode === 'frosted';
-        var shift = liquid ? 1.7 : soft ? .62 : 0;
-        var scale = liquid ? .039 : soft ? .023 : .008;
-        var x = shift * p.u * force;
-        var y = force * (p.mode === 'cyber' ? 1.3 : .55 + shift * p.v);
-        var sx = 1 - force * wide * scale;
-        var sy = 1 - force * scale * (liquid ? 1.24 : 1);
-        el.style.setProperty('--contact-translation', x.toFixed(2) + 'px ' + y.toFixed(2) + 'px');
-        el.style.setProperty('--contact-scale', sx.toFixed(4) + ' ' + sy.toFixed(4));
-      }, function () { if (p.spring.to === 0) clean(); });
-      p.spring.eps = .001;
-      reactions.set(el, p);
+  var active, live = new Set(), passive = { passive: true, capture: true };
+  var reduceGlass = matchMedia('(prefers-reduced-transparency: reduce)');
+  var root = document.documentElement;
+  var off = new MutationObserver(function () {
+    live.forEach(function (p) {
+      if (!fxOn('press') || lowFx() || motionTheme() !== p.mode) clear(p);
+    });
+  });
+  var releases = {
+    liquid: { k: 625, c: 27 }, alpha2: { k: 595, c: 32 },
+    frosted: { k: 575, c: 48 }, cyber: { k: 1780, c: 84 }, default: { k: 1550, c: 79 }
+  };
+  var compression = { k: 1900, c: 83 };
+  function clear(p) {
+    if (active === p) active = null;
+    p.spring.stop();
+    live.delete(p);
+    if (!live.size) off.disconnect();
+    if (p.el._hncContact === p) delete p.el._hncContact;
+    p.el.removeAttribute('data-pressure');
+    ['--contact-load', '--contact-u', '--contact-v', '--contact-lens',
+     '--contact-translation', '--contact-scale'].forEach(function (name) {
+      p.el.style.removeProperty(name);
+    });
+  }
+  function kind(el) {
+    if (el.matches('.hbtn,.device-actions button,.dd-btn,.sig-pill,.sample')) return 'cap';
+    if (el.matches('.dev-h,.row-h,.card-h,.dfold-h,.scard-h,.row,[data-tool],.v6-app-row,.hbar,.dd-menu button,.disc-entry,.dg,.v6-dev-banner-l,.v6-dev-banner-r,.cn,[data-apps-host-jump]')) return 'row';
+    if (el.matches('.search,.box')) return 'field';
+    if (el.matches('.bcol')) return 'bar';
+    if (el.matches('.qpill')) return 'pill';
+    return 'key';
+  }
+  function create(el, mode) {
+    var liquid = mode === 'liquid';
+    var p = { el: el, mode: mode, kind: liquid ? kind(el) : 'key' };
+    // Reuse the existing displacement maps only on the control in contact.
+    // No screenshot, live-list filter or additional WebGL context is needed.
+    if (p.kind === 'cap' && !root.hasAttribute('data-optics-lite') &&
+        !reduceGlass.matches && window.HNCLiquid && HNCLiquid.contactFilter) {
+      var shape = el.matches('.hbtn,.sample') ? 'knob' : 'segment';
+      if (HNCLiquid.contactFilter(shape)) p.lens = 'url(#hnc-fluid-' + shape + ')';
     }
-    function clean() {
-      el.removeAttribute('data-pressure');
-      el.style.removeProperty('--contact-translation');
-      el.style.removeProperty('--contact-scale');
-      reactions.delete(el);
+    p.sync = function () {
+      el.setAttribute('data-pressure', p.kind);
+      if (p.lens) el.style.setProperty('--contact-lens', p.lens);
+      paint(p.spring.x);
+    };
+    function paint(f) {
+      if (!el.isConnected) return clear(p);
+      var force = clamp(f, -.16, 1.08);
+      if (liquid) {
+        el.style.setProperty('--contact-load', force.toFixed(3));
+        el.style.setProperty('--contact-u', p.u.toFixed(3));
+        el.style.setProperty('--contact-v', p.v.toFixed(3));
+      }
+      if (p.kind !== 'key') return;
+      var soft = mode === 'frosted' || mode === 'alpha2';
+      var shift = liquid ? 1.7 : soft ? .62 : 0;
+      var scale = liquid ? .049 : soft ? .023 : .008;
+      var x = shift * p.u * force;
+      var y = force * (mode === 'cyber' ? 1.3 : .55 + shift * p.v);
+      var sx = 1 - force * Math.min(1,90 / p.rect.width) * scale;
+      var sy = 1 - force * Math.min(1,60 / p.rect.height) * scale * (liquid ? 1.24 : 1);
+      el.style.setProperty('--contact-translation', x.toFixed(2) + 'px ' + y.toFixed(2) + 'px');
+      el.style.setProperty('--contact-scale', sx.toFixed(4) + ' ' + sy.toFixed(4));
     }
-    p.mode = motionTheme();
-    p.id = event.pointerId;
-    p.x = event.clientX;
-    p.y = event.clientY;
-    p.rect = el.getBoundingClientRect();
-    p.u = clamp((p.x - p.rect.left) / Math.max(1, p.rect.width) * 2 - 1, -1, 1);
-    p.v = clamp((p.y - p.rect.top) / Math.max(1, p.rect.height) * 2 - 1, -1, 1);
-    el.setAttribute('data-pressure', '');
-    p.spring.go(1, null, { k: 1900, c: 83 });
+    p.spring = new Spring(compression, paint, function () { if (!p.spring.to) clear(p); });
+    p.spring.eps = .003;
+    el._hncContact = p;
+    if (!live.size) off.observe(root, {attributes: true, attributeFilter: ['class','data-style','data-glass']});
+    live.add(p);
     return p;
+  }
+  function aim(p, x, y) {
+    p.u = clamp((x - p.rect.left) * 2 / p.rect.width - 1, -1, 1);
+    p.v = clamp((y - p.rect.top) * 2 / p.rect.height - 1, -1, 1);
   }
   function release(e) {
     if (!active || (e.pointerId != null && e.pointerId !== active.id)) return;
     var p = active;
     active = null;
-    var releaseProfile = {
-      liquid: { k: 590, c: FX.spring === 'bouncy' ? 24 : 29 },
-      frosted: { k: 575, c: 48 },
-      cyber: { k: 1780, c: 84 },
-      default: { k: 1550, c: 79 }
-    };
-    // Very fast taps can finish before the first display frame.
-    var impulse = e.type === 'pointerup' && p.spring.x < .1 ? 20 : null;
-    p.spring.go(0, impulse, releaseProfile[p.mode]);
+    var tap = e.type === 'pointerup' || e.type === 'keyup';
+    var profile = p.mode === 'liquid' && FX.spring === 'bouncy' ? { k: 595, c: 23 } : releases[p.mode];
+    // A tap can finish before the first frame. Give it enough initial speed
+    // to be felt, while scroll cancellation settles without a second bounce.
+    var kick = tap && p.spring.x < .35 ? Math.max(p.spring.v, (p.mode === 'liquid' ? 31 : 20) - p.spring.x * 24) : null;
+    p.spring.go(0, tap ? kick : 0, tap ? profile : compression);
   }
-  document.addEventListener('pointerdown', function (e) {
-    if (e.isPrimary === false || e.button !== 0 || !fxOn('press') || lowFx()) return;
+  function start(e) {
+    if (!fxOn('press') || lowFx() || e.isPrimary === false || e.button > 0) return;
+    var key = e.type === 'keydown', mode = motionTheme(), liquid = mode === 'liquid';
     var target = evEl(e);
-    if (!target || !target.closest || target.closest('input,textarea,select,.grab,.tabbar')) return;
-    var el = target.closest('button,.press,.dev-h,.dfold-h,.scard-h,.cc-tile,[role="button"],summary');
-    if (!el || el.disabled || el.matches('[aria-disabled="true"]') || el.offsetHeight > 158) return;
+    if (!target || !target.closest || target.closest('textarea,select,.grab,.tabbar,[contenteditable=true],:disabled,[aria-disabled=true],.pending,[inert]')) return;
+    if (target.closest('input') && (!liquid || key || !target.closest('.search,.box'))) return;
+    if (liquid && target.closest('.toggle,.seg button,.appearance-range')) return;
+    var el = target.closest('button,.press,[role=button],summary,a[href]' + (liquid ? ',.search,.box,.bcol' : ''));
+    if (!el || (el._hncContact && !el._hncContact.spring)) return;
+    var rect = el.getBoundingClientRect();
+    // A device row can exceed 158px on a narrow screen as its badges wrap.
+    if (!rect.width || !rect.height || (!liquid && rect.height > 158)) return;
     if (active) release({});
-    active = animateContact(el, e);
-  }, { passive: true, capture: true });
+    var p = active = el._hncContact || create(el, mode);
+    p.id = key ? e.key : e.pointerId;
+    p.x = key ? rect.left + rect.width / 2 : e.clientX;
+    p.y = key ? rect.top + rect.height / 2 : e.clientY;
+    p.rect = rect;
+    aim(p, p.x, p.y);
+    p.sync();
+    p.spring.go(1, null, liquid ? { k: 1670, c: 55 } : compression);
+  }
+  document.addEventListener('pointerdown', start, passive);
   document.addEventListener('pointermove', function (e) {
     if (!active || active.id !== e.pointerId) return;
-    if (Math.hypot(e.clientX - active.x, e.clientY - active.y) > 10) release(e);
-  }, { passive: true, capture: true });
-  ['pointerup', 'pointercancel', 'scroll', 'visibilitychange'].forEach(function (type) {
-    document.addEventListener(type, release, { passive: true, capture: true });
-  });
-  window.addEventListener('blur', release);
+    if (Math.hypot(e.clientX - active.x, e.clientY - active.y) > 10) return release(e);
+    if (active.mode !== 'liquid') return;
+    aim(active, e.clientX, e.clientY);
+    // A held press sleeps at rest. Wake it only for a new contact position.
+    if (!active.spring.raf) active.spring.go(1);
+  }, passive);
+  document.addEventListener('keydown', function (e) {
+    if (!e.repeat && !e.altKey && !e.metaKey && !e.ctrlKey && (e.key === 'Enter' || e.key === ' ')) start(e);
+  }, passive);
+  document.addEventListener('keyup', function (e) {
+    if (active && active.id === e.key) release(e);
+  }, passive);
+  window.addEventListener('pointerup', release, passive);
+  window.addEventListener('pointercancel', release, passive);
+  document.addEventListener('scroll', release, passive);
+  function reset() { live.forEach(clear); }
+  document.addEventListener('visibilitychange', reset);
+  window.addEventListener('pagehide', reset);
+  window.addEventListener('blur', reset);
 })();
 
 (function () {
@@ -3041,7 +3404,10 @@ function showRollbackBanner(rb) {
       searchEl.insertAdjacentHTML('afterend','<div class="quick-pills" id="qpill-bar" role="group" aria-label="筛选设备"></div>');
       bar=$('#qpill-bar');
     }
-    // Keep the buttons, focus and scroll offset intact across polling ticks.
+    // The server-state template contains only the empty mount point. This
+    // presenter owns the six labels and updates their counts below. Keep
+    // focus, pointer capture and the moving lens through full-page morphs.
+    if (!bar.hasAttribute('data-keep')) bar.setAttribute('data-keep', '');
     if (bar.childElementCount!==pills.length) {
       bar.innerHTML=pills.map(function(p) {
         return '<button type="button" class="qpill press" data-qpill="'+p[0]+'">'+
@@ -3065,21 +3431,12 @@ function showRollbackBanner(rb) {
         btn.setAttribute('aria-pressed',String(selected));
       }
     });
-    if (animate && start.width) {
+    if (window.HNCLiquid) HNCLiquid.observeFilters(bar);
+    if (animate && start.width && window.HNCLiquid) {
       var selected=bar.querySelector('.qpill.on');
       if (!selected) return;
-      var el=selected.firstElementChild;
-      if (bar._sweep) bar._sweep.cancel();
-      var box=el.getBoundingClientRect(), dx=start.x-box.x+(start.width-box.width)/2;
+      var box=HNCLiquid.sweep(bar,selected.firstElementChild,start);
       if (!box.width) return;
-      var travel=Math.min(1,Math.abs(dx)/130);
-      function at(x,sx,sy) {return 'translate3d('+x+'px,0,0) scale('+sx+','+sy+')'}
-      bar._sweep=anim(el,[
-        {transform:at(dx,start.width/box.width,1)},
-        {transform:at(dx*.55,1+travel*.18,.94),offset:.42},
-        {transform:at(-Math.sign(dx)*1.8,.98,1.025),offset:.84},
-        {transform:at(0,1,1)}
-      ],{duration:360,easing:'cubic-bezier(.22,.66,.24,1)'});
       var rail=bar.getBoundingClientRect();
       if (box.left<rail.left || box.right>rail.right) {
         bar.scrollBy({left:box.left<rail.left?box.left-rail.left-4:box.right-rail.right+4,behavior:'smooth'});
@@ -3095,8 +3452,8 @@ function showRollbackBanner(rb) {
   };
 
   var _origRenderDevList = window.renderDevList;
-  window.renderDevList = function(animate) {
-    _origRenderDevList(animate);
+  window.renderDevList = function(animate, options) {
+    _origRenderDevList(animate, options);
     injectQuickPills();
     if (typeof scheduleWpSceneSync === 'function') scheduleWpSceneSync();
   };
@@ -3155,7 +3512,7 @@ function showRollbackBanner(rb) {
   function applySetSearch() {
     var q = (S.setQ || '').trim().toLowerCase();
     var rack = $('#p-settings .tool-rack'), empty = $('#set-empty');
-    var terms = {radio:'锁频 锁频段 锁频点 锁小区 锁pci 基站 邻区 频段锁定 小区锁定 信号 5g偏好 时延 4g切换 5g切换',notify:'消息 通知栏 提醒 shell',hotspot:'usb共享 usb自动共享 rps 热点增强 共享',look:'外观主题 自定义 强调色 配色 壁纸 深色 浅色 液态玻璃 毛玻璃 极简精密 赛博机甲'};
+    var terms = {radio:'锁频 锁频段 锁频点 锁小区 锁pci 基站 邻区 频段锁定 小区锁定 信号 5g偏好 时延 4g切换 5g切换',notify:'消息 通知栏 提醒 shell',hotspot:'usb共享 usb自动共享 rps 热点增强 共享',look:'外观主题 自定义 强调色 配色 壁纸 深色 浅色 液态玻璃 分层玻璃 全域玻璃 毛玻璃 极简精密 赛博机甲 初代玻璃 alpha2'};
     if (rack) {
       rack.classList.toggle('searching', !!q);
       $$('[data-tool]',rack).forEach(function (b) {
@@ -3247,8 +3604,12 @@ function showRollbackBanner(rb) {
     if (!t2 || !t2.closest) return;
     var qp = t2.closest('[data-qpill]');
     if (qp) {
-      S.qpill = qp.getAttribute('data-qpill');
-      renderDevList(false);
+      var next = qp.getAttribute('data-qpill');
+      if (next === S.qpill) return;
+      S.qpill = next;
+      // Choose either stagger or FLIP for this update. Never move a
+      // header and its parent card independently in the same frame.
+      renderDevList(fxOn('list') && !lowFx() && !(S.scrollBusyUntil > performance.now()));
       return;
     }
     var setLvBtn = t2.closest('[data-seg="set-lv"] button');
@@ -3316,8 +3677,11 @@ function showRollbackBanner(rb) {
 
   S.wpId = LS.get('hnc6.wp_id', 'none');
   S.wpCustom = LS.get('hnc6.wp_custom', '');
-  S.wpBlur = num(LS.get('hnc6.wp_blur', '0'), 0);
+  var savedBlur = LS.get('hnc6.wp_blur', null);
+  S.wpBlurManual = savedBlur != null;
+  S.wpBlur = S.wpBlurManual ? num(savedBlur, 0) : defaultWpBlur();
   S.wpDim = num(LS.get('hnc6.wp_dim', '12'), 12);
+  S.wpAutoNight = LS.get('hnc6.wp_night', '1') !== '0';
   // v5.36.0: 默认启用无界自适应排版 ('adaptive')，消除实心白底膏药胶囊；用 wp_text_v2 平滑升级旧缓存
   S.wpTextMode = LS.get('hnc6.wp_text_v2', '') === 'capsule' ? 'capsule' : 'adaptive';
   S.hideSharedUnk = LS.get('hnc6.hide_shared_unk', '0') === '1';
@@ -3396,23 +3760,10 @@ function showRollbackBanner(rb) {
     }
   }
 
-  function sampleImageTonesAndVivid(im) {
-    var W = 24, H = 36, cv = document.createElement('canvas');
-    cv.width = W; cv.height = H;
-    var ctx = cv.getContext('2d');
-    var nw = im.naturalWidth || im.width || 0, nh = im.naturalHeight || im.height || 0;
-    var vw = (typeof window !== 'undefined' && window.innerWidth) || 390;
-    var vh = (typeof window !== 'undefined' && window.innerHeight) || 844;
-    if (nw > 0 && nh > 0 && vw > 0 && vh > 0) {
-      var imgR = nw / nh, vpR = vw / vh;
-      var sx = 0, sy = 0, sw = nw, sh = nh;
-      if (imgR > vpR) { sw = Math.max(1, nh * vpR); sx = (nw - sw) * 0.5; }
-      else if (imgR < vpR) { sh = Math.max(1, nw / vpR); sy = (nh - sh) * 0.5; }
-      ctx.drawImage(im, sx, sy, sw, sh, 0, 0, W, H);
-    } else {
-      ctx.drawImage(im, 0, 0, W, H);
-    }
-    var d = ctx.getImageData(0, 0, W, H).data;
+  // Use the same cover crop already read for the header and material grid.
+  // A second canvas read here used to stall the compositor on every input.
+  function sampleImageTonesAndVivid(d) {
+    var W = 32, H = 64;
     var sumMid = 0, nMid = 0, sumTop = 0, nTop = 0, sumBot = 0, nBot = 0;
     var darkTop = 0, darkMid = 0;
     // Adjacent luminance changes in the visible crop, independent of saturation.
@@ -3430,8 +3781,8 @@ function showRollbackBanner(rb) {
         var sat = mxC > 12 ? (mxC - mnC) / mxC : 0;
         sumSat += sat;
         if (sat > 0.48 && mxC > 60 && lum > 25 && lum < 238) vividCnt++;
-        if (y < 9) { sumTop += lum; nTop++; if (lum < 95) darkTop++; }
-        else if (y < 27) { sumMid += lum; nMid++; if (lum < 95) darkMid++; }
+        if (y < H/4) { sumTop += lum; nTop++; if (lum < 95) darkTop++; }
+        else if (y < 3*H/4) { sumMid += lum; nMid++; if (lum < 95) darkMid++; }
         else { sumBot += lum; nBot++; }
       }
     }
@@ -3537,12 +3888,13 @@ function showRollbackBanner(rb) {
     }
   }
 
-  /* 60fps 零透明闪烁双缓冲高清散景壁纸管线：
-   * 1) 原图内存解码后缓存短边 540px（长边上限 1080px）等比高清缩略源图，按视口短边换算模糊半径并做边缘像素夹紧无缩放预模糊；
-   * 2) A/B 双层 .wp-img 待新纹理 onload/decode() 真正就绪后在单帧切换 opacity 并置 :root[data-wp-ready="1"] 隐藏 .mesh，零透明白板帧！ */
+  /* Keep one decoded wallpaper and at most two working rasters. The layer
+     being painted is never the one currently behind the glass. Each slider
+     frame has one producer shared by CSS, colour sampling and the GPU. */
   var _wpLayers = null, _wpActiveIdx = 0, _wpHasReadyLayer = false, _wpWasActive = null;
-  var _wpLoadSeq = 0, _wpSwapSeq = 0, _wpCurKey = '', _wpCurRawSrc = '', _wpSourceReady = false, _wpTainted = false;
-  var _wpThumbCv = null, _wpPadCv = null, _wpOutCv = null, _wpThumbBaseBytes = null, _wpBlurCache = {};
+  var _wpLoadSeq = 0, _wpSwapFrame = 0, _wpCurKey = '', _wpCurRawSrc = '', _wpSourceReady = false, _wpTainted = false;
+  var _wpOriginal = null, _wpThumbCv = null, _wpPadCv = null, _wpThumbBaseBytes = null;
+  var _wpVisibleRaster = null, _wpVisibleRadius = 0;
 
   function styleWpLayer(el, taintedFallback, blurPx) {
     if (!el) return;
@@ -3655,130 +4007,177 @@ function showRollbackBanner(rb) {
     return _wpPadCv;
   }
 
-  function buildBlurredTexUrl(blurPx) {
-    var b = clamp(Math.round(num(blurPx, 0)), 0, 24);
-    if (b <= 0 || !_wpThumbCv || _wpTainted) return _wpCurRawSrc;
-    if (_wpBlurCache[b]) return _wpBlurCache[b];
-    var tw = _wpThumbCv.width, th = _wpThumbCv.height;
-    if (!_wpOutCv) _wpOutCv = document.createElement('canvas');
-    if (_wpOutCv.width !== tw || _wpOutCv.height !== th) {
-      _wpOutCv.width = tw; _wpOutCv.height = th;
+  function blurRadius(b) {
+    if (!b || !_wpThumbCv) return 0;
+    var w = window.innerWidth || 390, h = window.innerHeight || 844;
+    // Preserve the short-side sizing of the original Alpha 2 material.
+    // A manually chosen radius is measured in CSS px across all themes.
+    if (S.style === 'alpha2' && !S.wpBlurManual) {
+      return Math.max(1, b * Math.min(_wpThumbCv.width, _wpThumbCv.height) / clamp(Math.min(w, h),320,900));
     }
-    var octx = _wpOutCv.getContext('2d', { alpha: false });
-    var vw = (typeof window !== 'undefined' && window.innerWidth) || 390;
-    var vh = (typeof window !== 'undefined' && window.innerHeight) || 844;
-    var vpShort = clamp(Math.min(vw, vh), 320, 900);
-    var rScaled = Math.max(1, b * (Math.min(tw, th) / vpShort));
+    return Math.max(.5,Math.round(b / Math.max(w/_wpThumbCv.width,h/_wpThumbCv.height) * 10) / 10);
+  }
+
+  // Lower frequencies need fewer samples. Keep a single downsampled
+  // derivative, reused across nearby radii. The display, soft edge and
+  // optical sampler all use the same resulting raster and cover crop.
+  var _wpSoftBase;
+  function blurSource(radius) {
+    var step = radius >= 7 ? 4 : radius >= 2.8 ? 2 : 1;
+    if (step === 1) return _wpThumbCv;
+    var small = _wpSoftBase || (_wpSoftBase = document.createElement('canvas'));
+    if (small._wpGeneration !== _wpLoadSeq || small._step !== step) {
+      small.width = Math.max(1, Math.round(_wpThumbCv.width/step));
+      small.height = Math.max(1, Math.round(_wpThumbCv.height/step));
+      var ctx = small.getContext('2d', {alpha:false});
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(_wpThumbCv,0,0,small.width,small.height);
+      small._wpGeneration = _wpLoadSeq;
+      small._step = step;
+    }
+    return small;
+  }
+
+  function paintWallpaperLayer(layer, radius) {
+    var cv = layer.firstElementChild;
+    if (!radius || _wpTainted) {
+      if (cv) cv.hidden = true;
+      return null;
+    }
     try {
+      if (!cv) cv = layer.appendChild(document.createElement('canvas'));
+      cv.hidden = false;
+      if (cv._wpGeneration === _wpLoadSeq && cv._wpRadius === radius) return cv;
+      var source = blurSource(radius);
+      var w = source.width, h = source.height;
+      var sigma = radius * w / _wpThumbCv.width;
+      if (cv.width !== w || cv.height !== h) { cv.width = w; cv.height = h; }
+      var ctx = cv.getContext('2d', {alpha:false});
       if (canUseCanvasFilter()) {
-        var pad = Math.max(4, Math.ceil(rScaled * 2.5));
-        var padCv = drawClampedPadCanvas(_wpThumbCv, tw, th, pad);
-        octx.filter = 'none';
-        octx.drawImage(_wpThumbCv, 0, 0, tw, th);
-        octx.filter = 'blur(' + rScaled.toFixed(2) + 'px)';
-        octx.drawImage(padCv, -pad, -pad, tw + pad * 2, th + pad * 2);
-        octx.filter = 'none';
+        var pad = Math.max(4, Math.ceil(sigma * 2.5));
+        var padded = drawClampedPadCanvas(source,w,h,pad);
+        ctx.filter = 'none';
+        ctx.drawImage(source,0,0);
+        ctx.filter = 'blur(' + sigma.toFixed(2) + 'px)';
+        ctx.drawImage(padded,-pad,-pad);
+        ctx.filter = 'none';
       } else {
-        if (!_wpThumbBaseBytes) {
-          var rawD = _wpThumbCv.getContext('2d').getImageData(0, 0, tw, th).data;
-          _wpThumbBaseBytes = new Uint8ClampedArray(rawD);
+        if (!_wpThumbBaseBytes || _wpThumbBaseBytes.length !== 4*w*h) {
+          _wpThumbBaseBytes = source.getContext('2d').getImageData(0,0,w,h).data;
         }
-        var workImg = octx.createImageData(tw, th);
-        workImg.data.set(_wpThumbBaseBytes);
-        boxBlur3PassRGBA(workImg.data, tw, th, Math.max(1, Math.round(rScaled * 0.85)));
-        octx.putImageData(workImg, 0, 0);
+        var pixels = ctx.createImageData(w,h);
+        pixels.data.set(_wpThumbBaseBytes);
+        boxBlur3PassRGBA(pixels.data,w,h,Math.max(1,Math.round(sigma*.85)));
+        ctx.putImageData(pixels,0,0);
       }
-      var outUrl = '';
-      try { outUrl = _wpOutCv.toDataURL('image/webp', 0.90); } catch (_) {}
-      if (!outUrl || outUrl.indexOf('data:image/webp') !== 0) {
-        outUrl = _wpOutCv.toDataURL('image/jpeg', 0.92);
-      }
-      _wpBlurCache[b] = outUrl;
-      return outUrl;
+      cv._wpGeneration = _wpLoadSeq;
+      cv._wpRadius = radius;
+      return cv;
     } catch (_) {
+      if (cv) cv.hidden = true;
       _wpTainted = true;
-      return _wpCurRawSrc;
+      return null;
     }
   }
 
-  function commitTextureToScreen(texRawSrc, skipPreDecode, blurPx) {
-    if (!texRawSrc) return Promise.resolve(false);
-    var swapSeq = ++_wpSwapSeq;
-    var isInlineSvg = /^\s*data:image\/svg\+xml/i.test(String(texRawSrc));
-    var p = isInlineSvg
-      ? Promise.resolve(true)
-      : (skipPreDecode
-        ? Promise.resolve(true)
-        : decodeImgSrc(texRawSrc).then(function (im) {
-            return !!(im && (im.naturalWidth || im.width) > 0 && (im.naturalHeight || im.height) > 0);
-          }, function () {
-            return false;
-          }));
-    return p.then(function (decodedOk) {
-      if (!decodedOk || swapSeq !== _wpSwapSeq) return false;
-      requestAnimationFrame(function () {
-        if (swapSeq !== _wpSwapSeq) return;
-        var layers = ensureWpLayers();
-        var r = document.documentElement;
-        if (!layers) return;
-        var nextIdx = _wpHasReadyLayer ? (1 - _wpActiveIdx) : 0;
-        var curIdx = 1 - nextIdx;
-        var nextLayer = layers[nextIdx], curLayer = layers[curIdx];
-        var cssUri = 'url("' + escCssUrl(texRawSrc) + '")';
-        styleWpLayer(nextLayer, _wpTainted, blurPx);
-        if (_wpTainted) r.setAttribute('data-wp-css-blur', '1');
-        else r.removeAttribute('data-wp-css-blur');
-        nextLayer.style.backgroundImage = cssUri;
-        nextLayer.style.zIndex = '2';
-        nextLayer.style.opacity = '1';
-        if (curLayer && curLayer !== nextLayer) {
-          curLayer.style.zIndex = '1';
-          curLayer.style.opacity = '0';
-        }
-        _wpActiveIdx = nextIdx;
-        _wpHasReadyLayer = true;
-        r.setAttribute('data-has-wp', '1');
-        r.setAttribute('data-has-wallpaper', '1');
-        r.classList.add('has-wallpaper');
-        r.setAttribute('data-wp-text', S.wpTextMode === 'capsule' ? 'capsule' : 'adaptive');
-        r.setAttribute('data-wp-ready', '1');
-        if (window.HNCOptics && HNCOptics.wallpaper) HNCOptics.wallpaper(_wpTainted ? '' : texRawSrc);
-        r.style.removeProperty('--wp-image');
-        if (_wpWasActive !== true) {
-          _wpWasActive = true;
-          if (typeof refreshHyaliteTargets === 'function') refreshHyaliteTargets();
-        }
+  function sampleVisibleWallpaper(persist) {
+    if (_wpTainted || !_wpVisibleRaster) return false;
+    // Keep paper tints tied to the image crop throughout a blur gesture.
+    // Only the moving labels and their veils need the newly softened pixels.
+    var stamp = [_wpLoadSeq,innerWidth,innerHeight].join('/');
+    if (!_wpAmbient || _wpAmbient.stamp !== stamp) {
+      var raw = readWpCrop(_wpThumbCv);
+      if (!raw) return false;
+      _wpAmbient = {stamp:stamp, grid:raw.grid, sample:raw};
+    }
+    var visible = _wpVisibleRaster === _wpThumbCv ? _wpAmbient.sample : readWpCrop(_wpVisibleRaster);
+    if (!visible) return false;
+    _wpLabelSample = visible;
+    _wpRawSceneGrid = visible.grid;
+    rebuildEffectiveWpScene();
+    if (S.wpId === 'custom' || (WP_PRESETS[S.wpId] && WP_PRESETS[S.wpId].rawSrc)) {
+      setWpToneAttrs(sampleImageTonesAndVivid(_wpLabelSample.pixels),persist);
+    } else if (PRESET_TONES[S.wpId]) {
+      setWpToneAttrs(PRESET_TONES[S.wpId], persist);
+    }
+    return true;
+  }
+
+  function scheduleWallpaperCommit(blurPx) {
+    if (!_wpSourceReady || !_wpCurRawSrc) return;
+    var b = clamp(Math.round(num(blurPx,0)),0,24);
+    cancelAnimationFrame(_wpSwapFrame);
+    _wpSwapFrame = requestAnimationFrame(function () {
+      _wpSwapFrame = 0;
+      var layers = ensureWpLayers(), root = document.documentElement;
+      if (!layers || !_wpSourceReady) return;
+      var next = _wpHasReadyLayer ? 1 - _wpActiveIdx : 0;
+      var layer = layers[next], previous = layers[1-next];
+      var radius = blurRadius(b);
+      if (_wpHasReadyLayer && previous._wpGeneration === _wpLoadSeq && _wpVisibleRadius === radius) {
         scheduleWpSceneSync();
-      });
-      return true;
+        return;
+      }
+      var sourceChanged = !_wpHasReadyLayer || previous._wpGeneration !== _wpLoadSeq;
+      var raster = paintWallpaperLayer(layer, radius);
+      _wpVisibleRadius = radius;
+      _wpVisibleRaster = _wpTainted ? null : raster || _wpThumbCv;
+      if (!sampleVisibleWallpaper(sourceChanged)) {
+        applyPresetOrFallbackWpScene(S.wpId, PRESET_TONES[S.wpId]);
+      }
+      styleWpLayer(layer,_wpTainted,b);
+      if (_wpTainted) root.setAttribute('data-wp-css-blur','1');
+      else root.removeAttribute('data-wp-css-blur');
+      layer._wpGeneration = _wpLoadSeq;
+      layer.style.backgroundImage = raster ? 'none' : 'url("' + escCssUrl(_wpCurRawSrc) + '")';
+      layer.style.zIndex = '2';
+      layer.style.opacity = '1';
+      previous.style.zIndex = '1';
+      previous.style.opacity = '0';
+      if (previous._wpGeneration !== _wpLoadSeq) previous.style.backgroundImage = 'none';
+      _wpActiveIdx = next;
+      _wpHasReadyLayer = true;
+      if (!root.hasAttribute('data-wp-ready')) {
+        root.setAttribute('data-has-wp','1');
+        root.setAttribute('data-has-wallpaper','1');
+        root.classList.add('has-wallpaper');
+        root.setAttribute('data-wp-text',S.wpTextMode === 'capsule' ? 'capsule' : 'adaptive');
+      }
+      // Keep the previous image visible while decoding. Notify appearance
+      // observers on source changes, once per image, never per blur step.
+      if (sourceChanged) root.setAttribute('data-wp-ready','1');
+      if (window.HNCOptics) HNCOptics.wallpaper(_wpTainted ? '' : raster || _wpCurRawSrc,_wpOriginal);
+      root.style.removeProperty('--wp-image');
+      if (_wpWasActive !== true) {
+        _wpWasActive = true;
+        if (typeof refreshHyaliteTargets === 'function') refreshHyaliteTargets();
+      }
+      scheduleWpSceneSync();
     });
   }
 
-  window.__hncUpdateWpBlurTex = function (blurVal) {
-    if (!_wpSourceReady || !_wpCurRawSrc) return;
-    var b = clamp(Math.round(num(blurVal, 0)), 0, 24);
-    var r = document.documentElement;
-    if (_wpTainted) {
-      r.setAttribute('data-wp-css-blur', '1');
-      var layers = ensureWpLayers();
-      if (layers && layers[_wpActiveIdx]) styleWpLayer(layers[_wpActiveIdx], true, b);
-      scheduleWpSceneSync();
-      return;
-    }
-    var texUrl = buildBlurredTexUrl(b);
-    if (_wpTainted) {
-      r.setAttribute('data-wp-css-blur', '1');
-      var layers2 = ensureWpLayers();
-      if (layers2 && layers2[_wpActiveIdx]) styleWpLayer(layers2[_wpActiveIdx], true, b);
-      scheduleWpSceneSync();
-      return;
-    }
-    r.removeAttribute('data-wp-css-blur');
-    sampleDrawableToWpScene((b > 0 && _wpOutCv) ? _wpOutCv : _wpThumbCv);
-    commitTextureToScreen(texUrl, b <= 0, b);
-  };
+  // Re-crop after rotation or a resized WebView, not on every resize frame.
+  var _wpCropTimer;
+  window.addEventListener('resize', function () {
+    clearTimeout(_wpCropTimer);
+    _wpCropTimer = setTimeout(function () {
+      if (!_wpSourceReady || _wpTainted || !_wpThumbCv) return;
+      if (S.wpBlur && _wpVisibleRadius !== blurRadius(S.wpBlur)) {
+        window.__hncUpdateWpBlurTex(S.wpBlur);
+      } else if (sampleVisibleWallpaper(false)) {
+        scheduleWpSceneSync();
+        if (window.HNCOptics) HNCOptics.tune({});
+      }
+    }, 120);
+  });
 
-  window.applyWallpaper = function() {
+  window.__hncUpdateWpBlurTex = scheduleWallpaperCommit;
+
+  // A file chooser first has to decode the raw file, *before* it becomes
+  // a wallpaper source. A later selection supersedes that stage as well.
+  var wpImportSeq = 0;
+  window.applyWallpaper = function(keepImport) {
+    if (keepImport !== true) ++wpImportSeq;
     var r = document.documentElement;
     if (S.wpCustom && isBlockedWpUri(S.wpCustom)) {
       S.wpCustom = '';
@@ -3793,9 +4192,10 @@ function showRollbackBanner(rb) {
     }
     var activeNow = !!rawSrc;
     if (!activeNow) {
-      ++_wpLoadSeq; ++_wpSwapSeq;
+      ++_wpLoadSeq; cancelAnimationFrame(_wpSwapFrame);
       _wpCurKey = ''; _wpCurRawSrc = ''; _wpSourceReady = false; _wpTainted = false;
-      _wpHasReadyLayer = false; _wpBlurCache = {}; _wpThumbBaseBytes = null;
+      _wpHasReadyLayer = false; _wpOriginal = _wpThumbBaseBytes = _wpSoftBase = null;
+      _wpVisibleRaster = null; _wpVisibleRadius = 0;
       r.removeAttribute('data-wp-ready');
       r.removeAttribute('data-has-wp');
       r.removeAttribute('data-has-wallpaper');
@@ -3816,6 +4216,7 @@ function showRollbackBanner(rb) {
         for (var k = 0; k < ls0.length; k++) {
           ls0[k].style.opacity = '0';
           ls0[k].style.backgroundImage = 'none';
+          if (ls0[k].firstElementChild) ls0[k].firstElementChild.remove();
         }
       }
       if (_wpWasActive !== false) {
@@ -3833,10 +4234,10 @@ function showRollbackBanner(rb) {
       r.removeAttribute('data-wp-ready');
     }
 
-    if (S.wpId !== 'custom' && PRESET_TONES[S.wpId] && !WP_PRESETS[S.wpId].rawSrc) {
+    if (!_wpHasReadyLayer && S.wpId !== 'custom' && PRESET_TONES[S.wpId] && !WP_PRESETS[S.wpId].rawSrc) {
       setWpToneAttrs(PRESET_TONES[S.wpId], true);
       if (applyPresetToWpScene(S.wpId)) scheduleWpSceneSync();
-    } else {
+    } else if (!_wpHasReadyLayer) {
       var cached = String(LS.get('hnc6.wp_tones', '') || '').split(',');
       var cachedVivid = LS.get('hnc6.wp_vivid', '0') === '1';
       if (cached.length === 3) {
@@ -3850,19 +4251,19 @@ function showRollbackBanner(rb) {
     }
 
     var wpKey = S.wpId + '|' + rawSrc.length + ':' + rawSrc.slice(0, 64);
-    if (_wpCurKey === wpKey && _wpSourceReady) {
+    if (_wpCurKey === wpKey && _wpCurRawSrc === rawSrc && _wpSourceReady) {
       window.__hncUpdateWpBlurTex(S.wpBlur);
       return;
     }
 
     _wpSourceReady = false;
-    ++_wpSwapSeq;
+    cancelAnimationFrame(_wpSwapFrame);
     var seq = ++_wpLoadSeq;
     decodeImgSrc(rawSrc).then(function (im) {
       if (seq !== _wpLoadSeq) return;
       _wpCurKey = wpKey;
       _wpCurRawSrc = rawSrc;
-      _wpBlurCache = {};
+      _wpOriginal = im;
       _wpThumbBaseBytes = null;
       _wpTainted = false;
 
@@ -3880,27 +4281,13 @@ function showRollbackBanner(rb) {
 
       try {
         tctx.drawImage(im, 0, 0, tw, th);
-        if (S.wpId === 'custom' || (WP_PRESETS[S.wpId] && WP_PRESETS[S.wpId].rawSrc)) {
-          setWpToneAttrs(sampleImageTonesAndVivid(im), true);
-        } else {
-          // 检验内置预设画布可读性（同源 SVG DataURI 正常可读）
-          tctx.getImageData(0, 0, 1, 1);
-        }
+        tctx.getImageData(0, 0, 1, 1);
       } catch (_) {
         _wpTainted = true;
       }
 
       _wpSourceReady = true;
-      var curB = clamp(Math.round(num(S.wpBlur, 0)), 0, 24);
-      var firstTex = (!_wpTainted && curB > 0) ? buildBlurredTexUrl(curB) : rawSrc;
-      if (!_wpTainted) {
-        if (!sampleDrawableToWpScene((curB > 0 && _wpOutCv) ? _wpOutCv : (_wpThumbCv || im))) {
-          applyPresetOrFallbackWpScene(S.wpId, PRESET_TONES[S.wpId]);
-        }
-      } else {
-        applyPresetOrFallbackWpScene(S.wpId, PRESET_TONES[S.wpId]);
-      }
-      commitTextureToScreen(firstTex, firstTex === rawSrc, curB);
+      scheduleWallpaperCommit(S.wpBlur);
     }).catch(function () {
       if (seq !== _wpLoadSeq) return;
       toast('壁纸图片解码失败，已恢复默认背景', 'warn');
@@ -3936,7 +4323,8 @@ function showRollbackBanner(rb) {
             '<button type="button" class="wp-mpill press' + (S.wpTextMode !== 'capsule' ? ' on' : '') + '" data-wp-tmode="adaptive">自适应</button>' +
             '<button type="button" class="wp-mpill press' + (S.wpTextMode === 'capsule' ? ' on' : '') + '" data-wp-tmode="capsule">半透明</button>' +
           '</span></div>' +
-        '<div class="note" style="margin-bottom:-2px">背景景深模糊 · <span id="wp-blur-v">' + curBlur + ' px</span></div>' +
+        '<div class="wp-mode-row"><span class="note">背景景深模糊 · <span id="wp-blur-v">' + curBlur + ' px</span></span>' +
+          '<button type="button" class="wp-mpill press' + (S.wpBlurManual ? '' : ' on') + '" data-wp-blur-follow aria-pressed="' + !S.wpBlurManual + '" aria-label="壁纸模糊随主题切换">随主题</button></div>' +
         appearanceRange('blur', '背景景深模糊', curBlur, 24) +
         '<div class="gx-step-bar" id="wp-blur" role="group" aria-label="背景景深模糊">' +
           '<button type="button" class="gx-btn press" data-wp-step="blur:-2" aria-label="减弱背景模糊">' + svgMinus + '</button>' +
@@ -3946,7 +4334,9 @@ function showRollbackBanner(rb) {
           }).join('') +
           '<button type="button" class="gx-btn press" data-wp-step="blur:2" aria-label="增强背景模糊">' + svgPlus + '</button>' +
         '</div>' +
-        '<div class="note" style="margin-bottom:-2px">遮罩护眼浓度 · <span id="wp-dim-v">' + curDim + '%</span>（花哨壁纸调高可保证文字锐利清晰）</div>' +
+        '<div class="wp-mode-row wp-auto-night"><span class="note">深色模式下随壁纸亮度自动调暗</span>' +
+          '<button type="button" class="toggle" data-wp-night role="switch" aria-label="夜间自动调暗壁纸" aria-checked="' + String(S.wpAutoNight) + '"></button></div>' +
+        '<div class="note" style="margin-bottom:-2px">遮罩护眼浓度 · <span id="wp-dim-v">' + curDim + '%</span></div>' +
         appearanceRange('dim', '遮罩护眼浓度', curDim, 75) +
         '<div class="gx-step-bar" id="wp-dim" role="group" aria-label="遮罩护眼浓度">' +
           '<button type="button" class="gx-btn press" data-wp-step="dim:-5" aria-label="降低遮罩浓度">' + svgMinus + '</button>' +
@@ -4004,33 +4394,38 @@ function showRollbackBanner(rb) {
   function persistCustomWpWithQuotaRetry(img) {
     var tiers = [[1600, 0.84], [1280, 0.80], [960, 0.74], [720, 0.68], [540, 0.60]];
     var chosenUrl = '', savedTier = -1;
+    var imageKey = 'hnc6.wp_custom', idKey = 'hnc6.wp_id';
     for (var i = 0; i < tiers.length; i++) {
       var candidate = encodeWpAtTier(img, tiers[i][0], tiers[i][1]);
       if (!chosenUrl) chosenUrl = candidate;
       try {
-        localStorage.setItem('hnc6.wp_custom', candidate);
-        localStorage.setItem('hnc6.wp_id', 'custom');
-        LS.set('hnc6.wp_custom', candidate);
-        LS.set('hnc6.wp_id', 'custom');
+        var previous = localStorage.getItem(imageKey);
+        localStorage.setItem(imageKey, candidate);
+        try {
+          localStorage.setItem(idKey, 'custom');
+        } catch (selectionError) {
+          // Keep the old pair intact if even the new selection cannot fit.
+          if (previous == null) localStorage.removeItem(imageKey);
+          else localStorage.setItem(imageKey, previous);
+          throw selectionError;
+        }
         chosenUrl = candidate;
         savedTier = i;
         break;
-      } catch (_) {
-        // In a storage-free WebView keep the first, highest-quality decode in memory.
+      } catch (error) {
+        // A blocked store will reject every size. Only retry for real quotas.
+        if (!error || (error.name !== 'QuotaExceededError' && error.name !== 'NS_ERROR_DOM_QUOTA_REACHED')) break;
       }
     }
-    if (savedTier < 0) {
-      // 极端存储配额已满：写入内存 LS 保证当前会话正常显示
-      LS.set('hnc6.wp_custom', chosenUrl);
-      LS.set('hnc6.wp_id', 'custom');
-    }
+    _memLS[imageKey] = chosenUrl;
+    _memLS[idKey] = 'custom';
     return { dataUrl: chosenUrl, tier: savedTier };
   }
 
   document.addEventListener('change', function(e) {
     var t = e.target;
     if (!t || t.id !== 'wp-file' || !t.files || !t.files[0]) return;
-    var file = t.files[0];
+    var file = t.files[0], entry = ++wpImportSeq;
     if (/svg/i.test(file.type || '') || /\.svg$/i.test(file.name || '')) {
       toast('不支持 SVG 格式图片作为壁纸', 'warn');
       t.value = '';
@@ -4038,10 +4433,12 @@ function showRollbackBanner(rb) {
     }
     var finishDecode = function(img, cleanupUrl) {
       try {
+        if (entry !== wpImportSeq) return;
         var res = persistCustomWpWithQuotaRetry(img);
         _wpSourceReady = false;
-        ++_wpSwapSeq;
+        cancelAnimationFrame(_wpSwapFrame);
         S.wpCustom = res.dataUrl;
+        S.wpSessionOnly = res.tier < 0;
         S.wpId = 'custom';
         _wpCurKey = '';
         applyWallpaper();
@@ -4059,15 +4456,17 @@ function showRollbackBanner(rb) {
       imgFast.onload = function() { finishDecode(imgFast, tmpObjUrl); };
       imgFast.onerror = function() {
         try { URL.revokeObjectURL(tmpObjUrl); } catch (_) {}
-        toast('图片格式无法解析', 'err');
+        if (entry === wpImportSeq) toast('图片格式无法解析', 'err');
       };
       imgFast.src = tmpObjUrl;
     } else {
       var reader = new FileReader();
+      reader.onerror = function() { if (entry === wpImportSeq) toast('无法读取图片', 'err'); };
       reader.onload = function(ev) {
+        if (entry !== wpImportSeq) return;
         var img = new Image();
         img.onload = function() { finishDecode(img, ''); };
-        img.onerror = function() { toast('图片格式无法解析', 'err'); };
+        img.onerror = function() { if (entry === wpImportSeq) toast('图片格式无法解析', 'err'); };
         img.src = ev.target.result;
       };
       reader.readAsDataURL(file);
@@ -4150,7 +4549,7 @@ function showRollbackBanner(rb) {
       var wid = wpPick.getAttribute('data-wp-pick');
       if (!wid || !WP_PRESETS[wid]) return;
       _wpSourceReady = false;
-      ++_wpSwapSeq;
+      cancelAnimationFrame(_wpSwapFrame);
       S.wpId = wid;
       LS.set('hnc6.wp_id', wid);
       applyWallpaper();
@@ -4163,13 +4562,6 @@ function showRollbackBanner(rb) {
       var wf = $('#wp-file');
       if (wf) wf.click();
       return;
-    }
-    var qp = t3.closest('[data-qpill]');
-    if (qp && typeof stagger === 'function') {
-      requestAnimationFrame(function() {
-        var dl = $('#dev-list');
-        if (dl) stagger(dl, 8);
-      });
     }
     var cc = t3.closest('.cc-tile');
     var c0 = cc && cc.closest('.dev, .swap'), m0 = c0 && (c0.getAttribute('data-dev') || c0.getAttribute('data-side'));
@@ -4248,7 +4640,7 @@ function showRollbackBanner(rb) {
       S.wpTextMode = tm.getAttribute('data-wp-tmode') === 'capsule' ? 'capsule' : 'adaptive';
       LS.set('hnc6.wp_text_v2', S.wpTextMode);
       LS.set('hnc6.wp_text', S.wpTextMode);
-      applyWallpaper();
+      applyWallpaper(true);
       $$('[data-wp-tmode]').forEach(function(b){
         b.classList.toggle('on', b.getAttribute('data-wp-tmode') === S.wpTextMode);
       });

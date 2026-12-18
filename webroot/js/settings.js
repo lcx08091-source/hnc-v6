@@ -23,15 +23,16 @@ function resolveLgVariantDesc(v) {
   return typeof lgVariantDesc === 'function' ? lgVariantDesc(id) : (LG_VARIANT_FALLBACK_DESCS[id] || LG_VARIANT_FALLBACK_DESCS.pure);
 }
 function appearanceStyleTitle() {
-  var sk = (S.style === 'liquid' && S.glassMode !== 'frosted') ? 'liquid' : (S.style === 'liquid' ? 'frosted' : (S.style === 'cyber' ? 'cyber' : 'default'));
+  var sk = S.style === 'liquid' ? (S.glassMode === 'frosted' ? 'frosted' : 'liquid') : S.style;
   if (sk === 'liquid') {
     var vLbl = typeof lgVariantLabel === 'function' ? lgVariantLabel(S.lgVariant) : (LG_VARIANT_FALLBACK_LABELS[resolveLgVariantId(S.lgVariant)] || '纯透无框');
     return '液态玻璃 · ' + vLbl;
   }
-  return { frosted: '经典毛玻璃', cyber: '赛博机甲', default: '极简精密' }[sk] || '液态玻璃';
+  return { frosted: '经典毛玻璃', cyber: '赛博机甲', alpha2: '初代玻璃 · Alpha 2', default: '极简精密' }[sk] || '液态玻璃';
 }
 function appearanceSubLabel() {
-  return (S.style === 'liquid' && S.glassMode !== 'frosted' ? '玻璃质感 · ' : '') + '壁纸 · 动画 · 顶部留白';
+  var glass = S.style === 'liquid' || S.style === 'alpha2';
+  return (glass ? (S.style === 'liquid' && S.glassMode !== 'frosted' ? '玻璃质感 · ' : '玻璃浓度 · ') : '') + '壁纸 · 动画 · 顶部留白';
 }
 
 /* ═══ VPN / 代理检测 · 随机 MAC 合并建议 ═══ */

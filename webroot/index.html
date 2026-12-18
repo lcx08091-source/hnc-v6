@@ -3,9 +3,8 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta name="theme-color" content="#F5F5F7" media="(prefers-color-scheme: light)">
+<meta name="theme-color" id="system-bar" content="#F5F5F7">
 <meta name="color-scheme" content="light dark">
-<meta name="theme-color" content="#08090C" media="(prefers-color-scheme: dark)">
 <title>HNC · Hotspot Network Control</title>
 <!-- HNC WebUI v6 · 结构 → 业务组件 → 导航 → 互斥主题。经典脚本共享 HNC 业务状态。 -->
 <link rel="stylesheet" href="css/base.css">
@@ -17,6 +16,8 @@
 <link rel="stylesheet" href="css/frosted.css">
 <link rel="stylesheet" href="css/precision.css">
 <link rel="stylesheet" href="css/cyber.css">
+<link rel="stylesheet" href="css/alpha2.css">
+<link rel="stylesheet" href="css/contact.css">
 
 <!-- 首帧先读取本地偏好，外链脚本加载后由 applyTheme 接管。 -->
 <script>
@@ -34,6 +35,9 @@
     var theme = read('hnc6.theme');
     var style = read('hnc6.style');
     var variant = window.__HNC_PREVIEW_VARIANT__ || read('hnc6.lg_variant');
+    // A review file carries its own initial scope. Production remembers the choice on this device.
+    var scope = window.__HNC_MOCK_PREVIEW__ ? r.getAttribute('data-lg-scope') : read('hnc6.lg_scope');
+    r.setAttribute('data-lg-scope', scope === 'full' ? 'full' : 'controls');
     var wp = read('hnc6.wp_id');
     var dark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
     var manual = theme === 'light' || theme === 'dark';
@@ -45,11 +49,22 @@
       r.setAttribute('data-glass', read('hnc6.glass_mode') === 'frosted' ? 'frosted' : 'liquid');
     } else {
       r.removeAttribute('data-glass');
-      if (style === 'cyber' || style === 'apple') r.setAttribute('data-style', 'cyber');
+      if (style === 'alpha2') r.setAttribute('data-style', 'alpha2');
+      else if (style === 'cyber' || style === 'apple') r.setAttribute('data-style', 'cyber');
       else r.removeAttribute('data-style');
     }
+    // A supporting browser can follow an explicit in-app night choice
+    // even if the phone itself stays in light mode.
+    var systemBar = document.getElementById && document.getElementById('system-bar');
+    if (systemBar) {
+      window.hncSyncSystemBar = function () {
+        systemBar.content = r.getAttribute('data-theme') === 'dark' ? '#161618' : '#F5F5F7';
+      };
+      window.hncSyncSystemBar();
+    }
     if (wp && wp !== 'none' && (wp !== 'custom' || read('hnc6.wp_custom'))) {
-      if (parseFloat(read('hnc6.wp_blur')) > 0) r.setAttribute('data-wp-blurred', '1');
+      var blur = read('hnc6.wp_blur');
+      if ((blur == null && style === 'alpha2') || parseFloat(blur) > 0) r.setAttribute('data-wp-blurred', '1');
       r.setAttribute('data-has-wp', '1');
       r.setAttribute('data-has-wallpaper', '1');
       r.classList.add('has-wallpaper');
@@ -125,26 +140,28 @@
       <path fill="currentColor" d="M6 7h30l4 4v8H6z"/><path d="M7 27h26M7 32h18M7 37h30" stroke="#b0c4c1" stroke-width="2"/><path d="M49 7v34m8-34v34m8-34v34m8-34v34m8-34v34m8-34v34m8-34v34m8-34v34m8-34v34" stroke="#384046" stroke-width="1"/>
       <path d="M48 26h6v-6h8V9h8v4h8v15h8v-8h8v-8h10v6h7v-4h10" stroke="currentColor" stroke-width="2"/><path d="M48 38h21v-3h9v4h25v-6h16" stroke="#69dfeb" stroke-width="1.5"/>
     </svg></i><span>赛博机甲</span></button>
+    <button type="button" data-style-pick="alpha2" aria-label="初代玻璃 · 6.3.0 Alpha 2"><i aria-hidden="true"><small>6.3.0 Alpha 2</small><svg viewBox="0 0 130 48" fill="none">
+      <rect x="6" y="4" width="118" height="23" rx="6" fill="#ffffff9e"/>
+      <rect x="6" y="30" width="118" height="14" rx="6" fill="#ffffffb0"/>
+      <g stroke="currentColor" stroke-linecap="round">
+        <path d="M14 12h20m-20 7h12m6 0h8" stroke-width="3"/>
+        <path d="M56 20C70 20 72 8 80 11s13 9 19 5 8-9 17-5" stroke="#0867c8" stroke-width="2"/>
+        <path d="M56 23h60" stroke="#047964" stroke-width="1.6"/>
+        <path d="M14 37h19m12 0h12m12 0h12m12 0h10" stroke-width="2"/>
+        <path d="M14 42h14" stroke-width="2.5"/>
+      </g>
+    </svg></i><span>初代玻璃</span></button>
   </div>
   <div class="look-modes" role="group" aria-label="显示模式">
     <button type="button" data-theme-pick="auto">跟随系统</button>
     <button type="button" data-theme-pick="light">浅色</button>
     <button type="button" data-theme-pick="dark">深色</button>
   </div>
+  <div class="look-modes look-scope" role="group" aria-label="液态玻璃范围">
+    <button type="button" data-lg-scope-pick="controls">分层玻璃<small>导航与控件</small></button>
+    <button type="button" data-lg-scope-pick="full">全域玻璃<small>内容面板与控件</small></button>
+  </div>
   <div class="look-custom">
-    <div class="look-row">
-      <label for="look-hex">自定义强调色</label>
-      <input id="look-hex" spellcheck="false" maxlength="7" autocomplete="off" type="text" placeholder="#2157D4" aria-label="六位十六进制颜色">
-      <button type="button" data-accent="" class="press" aria-label="恢复主题配色">随主题</button>
-    </div>
-    <div class="look-colors" aria-label="强调色" role="group">
-      <button type="button" data-accent="#2271e8" style="--swatch:#2271e8" aria-label="湖蓝" aria-pressed="false"></button>
-      <button type="button" data-accent="#00887e" style="--swatch:#00887e" aria-label="青绿" aria-pressed="false"></button>
-      <button type="button" data-accent="#8055d9" style="--swatch:#8055d9" aria-label="鸢紫" aria-pressed="false"></button>
-      <button type="button" data-accent="#d33d75" style="--swatch:#d33d75" aria-label="玫红" aria-pressed="false"></button>
-      <button type="button" data-accent="#c46616" style="--swatch:#c46616" aria-label="琥珀" aria-pressed="false"></button>
-      <label class="color-wheel"><input type="color" id="look-picker-color" aria-label="选取自定义颜色"></label>
-    </div>
     <div class="look-modes look-formula" role="radiogroup" aria-label="玻璃配方">
       <button type="button" role="radio" data-lg-variant-pick="pure">纯透无框</button>
       <button type="button" role="radio" data-lg-variant-pick="prism">棱镜色散</button>
@@ -160,6 +177,19 @@
         <button type="button" data-look-tint="100">浓郁</button>
       </div>
     </div>
+    <div class="look-row">
+      <label for="look-hex">自定义强调色</label>
+      <input id="look-hex" spellcheck="false" maxlength="7" autocomplete="off" type="text" placeholder="#2157D4" aria-label="六位十六进制颜色">
+      <button type="button" data-accent="" class="press" aria-label="恢复主题配色">随主题</button>
+    </div>
+    <div class="look-colors" aria-label="强调色" role="group">
+      <button type="button" data-accent="#2271e8" style="--swatch:#2271e8" aria-label="湖蓝" aria-pressed="false"></button>
+      <button type="button" data-accent="#00887e" style="--swatch:#00887e" aria-label="青绿" aria-pressed="false"></button>
+      <button type="button" data-accent="#8055d9" style="--swatch:#8055d9" aria-label="鸢紫" aria-pressed="false"></button>
+      <button type="button" data-accent="#d33d75" style="--swatch:#d33d75" aria-label="玫红" aria-pressed="false"></button>
+      <button type="button" data-accent="#c46616" style="--swatch:#c46616" aria-label="琥珀" aria-pressed="false"></button>
+      <label class="color-wheel"><input type="color" id="look-picker-color" aria-label="选取自定义颜色"></label>
+    </div>
     <div class="look-row look-wp">
       <span>壁纸</span>
       <button type="button" class="press" data-wp-pick="none">移除</button>
@@ -170,6 +200,7 @@
 
 <header class="header">
   <div class="brand"><div class="brand-title"><svg aria-hidden="true" width="26" height="26" viewBox="0 0 28 28" fill="none" stroke="currentColor" stroke-width="3.9" stroke-linecap="round">
+      <path class="alpha2-mark" display="none" d="M5 11v7m6-12v16m6-13v10m6-7v4" stroke-width="4"/>
       <path d="M4 9v10M24 9v10M10.7 4.5v19M17.3 4.5v19"/><path d="M11 14h6" stroke-width="3.25"/>
     </svg>HNC</div><div class="brand-sub">HOTSPOT NETWORK CONTROL</div></div>
   <div class="htitle" id="htitle" aria-hidden="true"></div>

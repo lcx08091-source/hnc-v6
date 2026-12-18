@@ -1,4 +1,4 @@
-/* HNC WebUI · sheets.js —— 弹层: 打开/关闭(四主题差异化可打断弹簧 + 共享元素展开)、亚像素跟手下拉与橡皮筋阻尼、确认框、告警列表 */
+/* HNC WebUI · sheets.js —— 弹层: 打开/关闭(分主题可打断弹簧 + 共享元素展开)、亚像素跟手下拉与橡皮筋阻尼、确认框、告警列表 */
 'use strict';
 
 var sheetOnClose = null;
@@ -125,31 +125,65 @@ function sheetFxOn() {
   return appleSheet() && (typeof fxOn !== 'function' || fxOn('sheet'));
 }
 
+function sheetHeight(sh) {
+  var height = sh.offsetHeight || 520;
+  return motionTheme() === 'liquid' ? height : Math.max(260, height);
+}
+
+// A tap during the origin reveal reverses the same edge and translation.
+// Cancelling first would briefly expose the full rectangular sheet.
+function directSheetMorph(sh, open) {
+  var a = sh && sh._morphAnim;
+  if (!a || motionTheme() !== 'liquid' || !sheetFxOn() || a.playState === 'idle') return false;
+  SM.open = open; SM.closing = !open;
+  sh.classList.toggle('closing', !open);
+  SM.h = sheetHeight(sh);
+  if ((a.playbackRate > 0) !== open) {
+    if (!open && !a.currentTime) {
+      a.cancel();
+      sh._morphAnim = null;
+      SM.closing = false;
+      clearSheetMotion(sh, $('#scrim'));
+      return true;
+    }
+    a.playbackRate = open ? motionParams.speed : -motionParams.speed;
+    a.play();
+  }
+  return true;
+}
+
 // If a shared-origin reveal is interrupted, inherit its displayed position
 // before cancelling the compositor animation.
 function takeSheetPosition(sh) {
   if (!sh || !sh._morphAnim) return;
-  var y = 0;
-  try { y = new DOMMatrixReadOnly(getComputedStyle(sh).transform).m42; } catch (_) {}
+  var y = 0, css = getComputedStyle(sh), edge = css.clipPath;
+  try { y = new DOMMatrixReadOnly(css.transform).m42; } catch (_) {}
   sh._morphAnim.cancel();
   sh._morphAnim = null;
+  if (motionTheme() === 'liquid') {
+    SM.floor = Math.min(-20, y - 16);
+    if (edge && edge !== 'none' && sheetFxOn()) {
+      anim(sh, [{clipPath:edge}, {clipPath:'inset(0 round ' + css.borderRadius + ')'}],
+        {duration:125, easing:'ease-out'});
+    }
+  }
   shSpring.set(y);
 }
 function sheetOpenFx(already) {
   var sh = $('#sheet'), sc = $('#scrim');
+  if (directSheetMorph(sh, true)) return true;
   var resuming = !!(sh && (shSpring.raf || sh._morphAnim || sh.classList.contains('is-dragging')));
   takeSheetPosition(sh);
   if (!sh || !sheetFxOn()) {
     SM.open = false; SM.closing = false;
     shSpring.stop();
-    if (sh) { sh.classList.remove('closing', 'is-spring', 'is-dragging'); sh.style.transform = ''; sh.style.opacity = ''; sh.style.transition = ''; }
-    if (sc) sc.style.opacity = '';
+    clearSheetMotion(sh, sc);
     return false;
   }
   SM.closing = false;
   sh.classList.remove('closing', 'is-dragging');
-  if (sc) sc.style.opacity = '';
-  SM.h = Math.max(260, sh.offsetHeight || 520);
+  if (sc && !resuming) sc.style.transition = sc.style.opacity = '';
+  SM.h = sheetHeight(sh);
   SM.open = true;
   var mor = !already && !resuming && fxOn('morph') && !lowFx() && morphFrom();
   if (mor) {
@@ -171,28 +205,29 @@ function sheetOpenFx(already) {
   sh.classList.add('is-spring');
   if (!resuming) {
     shSpring.set(Math.max(1, window.innerHeight - sh.offsetTop + 8));
-  }
+  } else if (motionTheme() === 'liquid') paintSheetY(shSpring.x);
   shSpring.go(0, null, springP());
   return true;
 }
 
 function sheetCloseFx(v) {
   var sh = $('#sheet'), sc = $('#scrim');
-  if (sh && SM.closing && shSpring.raf) return true;
+  if (sh && SM.closing && (shSpring.raf || sh._morphAnim)) return true;
+  if (directSheetMorph(sh, false)) return true;
   takeSheetPosition(sh);
   if (!sh || !SM.open || !sheetFxOn()) {
     SM.open = false; SM.closing = false;
     shSpring.stop();
-    if (sh) { sh.classList.remove('closing', 'is-spring', 'is-dragging'); sh.style.transform = ''; sh.style.opacity = ''; sh.style.transition = ''; }
-    if (sc) sc.style.opacity = '';
+    clearSheetMotion(sh, sc);
     return false;
   }
   SM.open = false;
   SM.closing = true;
-  if (sc) sc.style.opacity = '';
   sh.classList.remove('is-dragging');
   sh.classList.add('closing', 'is-spring');
-  SM.h = Math.max(260, sh.offsetHeight || SM.h || 520);
+  SM.h = sheetHeight(sh);
+  if (motionTheme() === 'liquid') paintSheetY(shSpring.x);
+  else if (sc) sc.style.transition = sc.style.opacity = '';
   var outY = Math.max(SM.h, window.innerHeight - sh.offsetTop) + 12;
   shSpring.go(outY, v || null, springP());
   return true;
@@ -203,6 +238,7 @@ var lastTap = null;
 document.addEventListener('pointerdown', function (e) {
   var t0 = evEl(e);
   var el = t0 && t0.closest && t0.closest('.chip, .btn, .cn, .dg, .row, .sni-row, .v6-app-row, [data-v6-act], .client, .dev-h, .cc-tile, [data-act]');
+  if (!el && t0 && t0.closest && motionTheme() === 'liquid') el = t0.closest('.hbtn, #sig-pill, [data-tool]');
   if (!el || el.id === 'v6-host-list-card' || el.classList.contains('glass') || el.classList.contains('scard') || (el.closest('#sheet') && !el.closest('.cn, .row, .dg, .btn, .v6-app-row, [data-v6-act]'))) { lastTap = null; return; }
   var r = el.getBoundingClientRect();
   if (r.height > Math.max(320, (window.innerHeight || 800) * 0.5)) { lastTap = null; return; }
@@ -216,7 +252,7 @@ function morphSheet(sh, from) {
   sh.style.transform = 'translate3d(-50%,0,0)';
   void sh.offsetWidth;
   var fr = sh.getBoundingClientRect(), s = from.r, dy = s.top - fr.top;
-  SM.h = Math.max(260, Math.round(fr.height) || sh.offsetHeight || 520);
+  SM.h = sheetHeight(sh);
   var l = Math.max(0, s.left - fr.left), rgt = Math.max(0, fr.right - s.right), b = Math.max(0, fr.height - s.height);
   var endRad = getComputedStyle(sh).borderRadius || '24px 24px 0 0';
   var tp = typeof themePhys === 'function' ? themePhys() : { mode: 'default', q: EASE.q, page: { dur: 260 } };
@@ -224,12 +260,17 @@ function morphSheet(sh, from) {
   var a = anim(sh, [
     { transform: 'translate3d(-50%,' + dy.toFixed(1) + 'px,0)', clipPath: 'inset(0 ' + rgt.toFixed(1) + 'px ' + b.toFixed(1) + 'px ' + l.toFixed(1) + 'px round ' + from.rad + 'px)' },
     { transform: 'translate3d(-50%,0,0)', clipPath: 'inset(0 0 0 0 round ' + endRad + ')' }
-  ], { duration: dur, easing: tp.q });
+  ], { duration: dur, easing: tp.q, fill:tp.mode === 'liquid' ? 'both' : 'none' });
   if (a) {
     sh._morphAnim = a;
     var doneMorph = function () {
-      if (sh._morphAnim === a) sh._morphAnim = null;
-      if (!sh._morphAnim && !shSpring.raf && !SM.closing && !sh.classList.contains('is-dragging')) {
+      if (sh._morphAnim !== a) return;
+      sh._morphAnim = null;
+      if (a.playState === 'finished') a.cancel();
+      if (SM.closing && !shSpring.raf) {
+        SM.closing = false;
+        clearSheetMotion(sh, $('#scrim'));
+      } else if (!shSpring.raf && !sh.classList.contains('is-dragging')) {
         sh.classList.remove('is-spring');
       }
     };
@@ -238,32 +279,46 @@ function morphSheet(sh, from) {
   } else if (!shSpring.raf && !SM.closing && !sh.classList.contains('is-dragging')) {
     sh.classList.remove('is-spring');
   }
-  anim($('#sheet-body'), [{ opacity: 0 }, { opacity: 1 }], { duration: Math.round(dur * 0.58), delay: Math.round(dur * 0.16), easing: 'ease-out', fill: 'backwards' });
+  anim($('#sheet-body'), [{ opacity: tp.mode === 'liquid' ? .28 : 0 }, { opacity: 1 }], { duration: Math.round(dur * 0.58), delay: Math.round(dur * 0.16), easing: 'ease-out', fill: 'backwards' });
   lastTap = null;
   return a;
 }
 
 function sheet(html, opt) {
   opt = opt || {};
-  var sh = $('#sheet'), sb = sheetBodyEl();
+  var sh = $('#sheet'), sb = sheetBodyEl(), sc = $('#scrim');
+  if (sc._releaseExit) sc._releaseExit();
+  var already = sh.classList.contains('show') && !SM.closing;
+  var oldHeight = (already || SM.closing) && motionTheme() === 'liquid' && sheetFxOn() ? sh.offsetHeight : 0;
+  if (sh._resizeAnim) sh._resizeAnim.cancel();
+  sh.style.height = '';
   sh.classList.toggle('tall', !!opt.tall); sh.dataset.kind = opt.kind || '';
   // 关闭时立即失效业务标记，视觉布局保留至下次打开，避免收起前改变高度。
+  sh.dataset.sheetVisual = sh.dataset.kind;
   sh.classList.toggle('is-appearance', opt.kind === 'appearance');
-  var already = sh.classList.contains('show') && !SM.closing;
   var prevClose = sheetOnClose; sheetOnClose = null;
   if (already && prevClose) { try { prevClose(); } catch (_) {} }
   sb.innerHTML = html; sheetOnClose = opt.onClose || null;
   SM.closing = false;
-  $('#scrim').classList.add('show'); sh.classList.add('show');
+  sc.classList.add('show'); sh.classList.add('show');
   sb.scrollTop = 0;
   syncModalHistory();
   placeSegs(sh);
   var usedSpring = sheetOpenFx(already);
+  // A loading view, a detail view and its confirmation share the same
+  // bottom edge. Fit the shell to the new content without scaling glyphs.
+  if (oldHeight && Math.abs(oldHeight - SM.h) > 2) {
+    var fit = sh._resizeAnim = anim(sh, [{height:oldHeight + 'px'}, {height:SM.h + 'px'}],
+      {duration:290, easing:'cubic-bezier(.21,.85,.3,1)'});
+    if (fit) fit.onfinish = fit.oncancel = function () {
+      if (sh._resizeAnim === fit) sh._resizeAnim = null;
+    };
+  }
   if (already && motionOn()) {
     var tp = typeof themePhys === 'function' ? themePhys() : { mode: 'default' };
     var dur = tp.mode === 'cyber' ? 130 : tp.mode === 'default' ? 170 : 230;
     anim(sb, [
-      { opacity: 0, transform: tp.mode === 'liquid' || tp.mode === 'frosted' ? 'translate3d(0,6px,0)' : 'translate3d(0,3px,0)' },
+      { opacity: tp.mode === 'liquid' ? .65 : 0, transform: tp.mode === 'liquid' || tp.mode === 'frosted' ? 'translate3d(0,6px,0)' : 'translate3d(0,3px,0)' },
       { opacity: 1, transform: 'none' }
     ], { duration: dur, easing: tp.soft || 'ease-out' });
   } else if (!usedSpring && !already && motionOn() && typeof themePhys === 'function' && themePhys().mode === 'cyber') {
@@ -282,15 +337,65 @@ function sheetSettled(v) {
   return new Promise(function (res) { setTimeout(function () { res(v); }, Math.min(1600, left)); });
 }
 
+// 业务与历史栈立即关闭。退场中的第二次按下仍归遮罩，避免点中下面的设备操作。
+// 弹簧与共享元素在结束或中断时清除 .closing，连接抽屉用 hidden 结束。再等 CSS 过渡。
+function shieldPanelExit(panel, sc, drawer) {
+  var observer, fallback;
+  if (sc._releaseExit) sc._releaseExit();
+  if (!motionOn()) return;
+  sc.classList.add('dismissing');
+  function release() {
+    if (sc._releaseExit !== release) return;
+    sc._releaseExit = null;
+    if (observer) observer.disconnect();
+    if (fallback) clearTimeout(fallback);
+    sc.classList.remove('dismissing');
+  }
+  sc._releaseExit = release;
+  function waitForFade() {
+    if (panel.classList.contains('show') || !motionOn()) return release();
+    if (drawer ? !panel.hidden : panel.classList.contains('closing')) {
+      if (!observer) {
+        observer = new MutationObserver(waitForFade);
+        observer.observe(panel, { attributes: true, attributeFilter: ['class', 'hidden'] });
+      }
+      return;
+    }
+    if (observer) observer.disconnect();
+    if (!sc.getAnimations || typeof CSSTransition === 'undefined') {
+      fallback = setTimeout(release, drawer ? 220 : 700);
+      return;
+    }
+    var effects = sc.getAnimations().concat(panel.getAnimations()).filter(function (a) {
+      return a instanceof CSSTransition && /^(opacity|transform|visibility)$/.test(a.transitionProperty);
+    });
+    if (!effects.length) return release();
+    Promise.all(effects.map(function (a) { return a.finished.catch(function () {}); })).then(release);
+  }
+  waitForFade();
+}
 function closeSheet(v, fromPop) {
-  if ($('#sheet').classList.contains('show')) sheetCloseAt = performance.now();
-  $('#scrim').classList.remove('show');
-  var sh = $('#sheet'); sh.classList.remove('show'); sh.dataset.kind = '';
+  var sh = $('#sheet'), sc = $('#scrim'), wasOpen = sh.classList.contains('show');
+  if (wasOpen) sheetCloseAt = performance.now();
+  sc.classList.remove('show');
+  sh.classList.remove('show'); sh.dataset.kind = '';
+  if (sh._resizeAnim) {
+    sh.style.height = sh.offsetHeight + 'px';
+    sh._resizeAnim.cancel();
+  }
   sheetCloseFx(typeof v === 'number' ? v : 0);
+  if (wasOpen) shieldPanelExit(sh, sc, false);
   syncModalHistory(fromPop);
   var f = sheetOnClose; sheetOnClose = null; if (f) try { f(); } catch (_) {}
 }
-$('#scrim').addEventListener('click', function () { closeSheet(0); });
+function guardExitTouch(e) {
+  // 按下时仍在退场、松手时遮罩已消失，移动浏览器可能在松手坐标补发 click。
+  if (this._releaseExit && !this.classList.contains('show') && e.cancelable) e.preventDefault();
+}
+$('#scrim').addEventListener('touchstart', guardExitTouch, { passive: false });
+$('#scrim').addEventListener('click', function () {
+  if (this.classList.contains('show')) closeSheet(0);
+});
 
 /* 弹层跟手下拉与拉手拖拽关闭 —— 亚像素 1:1 跟手 + 向上橡皮筋阻尼 + #scrim 联动渐隐 + 松手速度继承 */
 (function () {
@@ -306,9 +411,13 @@ $('#scrim').addEventListener('click', function () { closeSheet(0); });
 
   function applyDragY(dy) {
     var y = dy >= 0 ? dy : rubberUp(dy);
+    if (st.js && st.startY < 0 && motionTheme() === 'liquid') {
+      y = dy >= st.startY ? dy : st.startY + rubberUp(dy - st.startY);
+    }
     if (st.js) {
       shSpring.x = shSpring.to = y;
       shSpring.v = 0;
+      if (motionTheme() === 'liquid') return paintSheetY(y);
     }
     sh.style.transform = 'translate3d(-50%,' + y.toFixed(2) + 'px,0)';
     if (sc && motionOn()) {
@@ -320,7 +429,7 @@ $('#scrim').addEventListener('click', function () { closeSheet(0); });
   function beginDrag(y, onGrab, pid, targetEl) {
     if (!sh.classList.contains('show') || SM.closing) return false;
     if (!onGrab && sheetScrollBlocked(targetEl, sh)) return false;
-    SM.h = Math.max(260, sh.offsetHeight || 520);
+    SM.h = sheetHeight(sh);
     var useJs = sheetFxOn();
     st = {
       y0: y, ly: y, dy: 0, v: 0, startY: 0,
@@ -427,12 +536,12 @@ $('#scrim').addEventListener('click', function () { closeSheet(0); });
     if (!st || st.pid == null || e.pointerId !== st.pid) return;
     moveDrag(e.clientY, e);
   });
-  sh.addEventListener('pointerup', function (e) {
+  function endPointerDrag(e) {
     if (st && st.pid != null && e.pointerId === st.pid) endDrag(e);
-  });
-  sh.addEventListener('pointercancel', function (e) {
-    if (st && st.pid != null && e.pointerId === st.pid) endDrag(e);
-  });
+  }
+  sh.addEventListener('pointerup', endPointerDrag);
+  sh.addEventListener('pointercancel', endPointerDrag);
+  sh.addEventListener('lostpointercapture', endPointerDrag);
 })();
 
 $('#sheet').addEventListener('click', function (e) { var t = evEl(e); if (t && t.closest && t.closest('[data-close]')) closeSheet(0); });
@@ -459,7 +568,46 @@ function copyText(t) {
     function fb() { try { var ta = document.createElement('textarea'); ta.value = t; ta.style.position = 'fixed'; ta.style.opacity = '0'; document.body.appendChild(ta); ta.select(); var ok = document.execCommand('copy'); ta.remove(); resolve(ok); } catch (_) { resolve(false); } }
   });
 }
-function closeDD() { $$('.dd.open').forEach(function (d) { d.classList.remove('open'); }); }
+function closeDD() {
+  $$('.dd.open').forEach(function (d) {
+    d.classList.remove('open');
+    $('.dd-btn', d).setAttribute('aria-expanded', 'false');
+  });
+}
+
+// Keep the same capsule-to-menu motion even when a safe area or the dock
+// leaves no room underneath. Measure once on open, never during the reveal.
+function toggleDD(button) {
+  var dd = button.closest('.dd'), wasOpen = dd.classList.contains('open');
+  closeDD();
+  if (wasOpen) return;
+  if (motionTheme() === 'liquid') {
+    var menu = $('.dd-menu', dd), rect = dd.getBoundingClientRect();
+    var top = $('.header').getBoundingClientRect().bottom + 6;
+    var bottom = $('#tabbar').getBoundingClientRect().top - 6;
+    var above = rect.top - top - 6, below = bottom - rect.bottom - 6;
+    var height = menu.scrollHeight, limit = 240, shift = '0px', drop = '52px';
+    if (below < height) {
+      if (above >= height) {
+        drop = 'calc(-100% - 6px)';
+      } else if (rect.left >= Math.max(rect.width, 180) + 12) {
+        limit = Math.min(limit, bottom - top);
+        var half = Math.min(limit, height) / 2;
+        var y = clamp(rect.top + rect.height / 2, top + half, bottom - half);
+        shift = 'calc(100% + 6px)';
+        drop = 'calc(' + (y - rect.top) + 'px - 50%)';
+      } else {
+        limit = Math.max(above, below);
+        if (above > below) drop = 'calc(-100% - 6px)';
+      }
+    }
+    dd.style.setProperty('--dd-limit', Math.max(54, limit) + 'px');
+    dd.style.setProperty('--dd-shift', shift);
+    dd.style.setProperty('--dd-drop', drop);
+  }
+  button.setAttribute('aria-expanded', 'true');
+  dd.classList.add('open');
+}
 
 /* 只在打开或核对时读取。切换弹层后，旧请求不得重绘新面板或重发通知。 */
 (function () {
@@ -728,6 +876,9 @@ function alertAction(kind, id, mac) {
 }
 
 /* v6 连接抽屉跟手下拉关闭（上拉橡皮筋阻尼 + 实时测速甩出 + 弹簧回弹）与 Android 侧滑返回统一历史栈拦截 */
+function drawerExitDelay() {
+  return motionTheme() === 'liquid' ? (appleSheet() ? 260 / motionParams.speed : 0) : 260;
+}
 (function () {
   var dr = document.getElementById('v6-scalpel-drawer'), sc = document.getElementById('v6-scalpel-scrim'), ds = null;
   var drClosing = false, drH = 460, drCleanT = 0;
@@ -739,6 +890,8 @@ function alertAction(kind, id, mac) {
       dr.classList.remove('is-dragging', 'is-spring');
       dr.style.transition = '';
       dr.style.transform = '';
+      dr.style.clipPath = '';
+      if (dr.lastElementChild) dr.lastElementChild.style.opacity = '';
       dr.style.pointerEvents = '';
     }
     if (sc) {
@@ -749,8 +902,10 @@ function alertAction(kind, id, mac) {
 
   function onDrSpringFrame(curY) {
     if (!dr) return;
-    dr.style.transform = 'translate3d(-50%,' + curY.toFixed(2) + 'px,0)';
-    if (!drClosing && sc && motionOn()) {
+    paintPanelY(dr, curY, drH);
+    if (motionTheme() === 'liquid' && sc && motionOn()) {
+      sc.style.opacity = clamp(1 - curY / drH, 0, 1).toFixed(3);
+    } else if (!drClosing && sc && motionOn()) {
       if (curY > 0) {
         var op = clamp(1 - curY / Math.max(240, drH * 0.92), 0.08, 1);
         sc.style.opacity = op.toFixed(3);
@@ -767,6 +922,7 @@ function alertAction(kind, id, mac) {
   var drSpring = new Spring({ k: 340, c: 32.5 }, onDrSpringFrame, onDrSpringRest);
 
   function dampScalpelY(dy) {
+    if (dy < 0 && motionTheme() === 'liquid') return -Math.min(16, Math.pow(-dy, .68) * 1.35);
     return dy < 0 ? dy * 0.22 : dy;
   }
 
@@ -787,7 +943,7 @@ function alertAction(kind, id, mac) {
     if (!canDragScalpelFrom(targetEl, onGrab)) return false;
     drH = Math.max(260, dr.offsetHeight || 460);
     var baseY = 0;
-    if (drSpring.raf) {
+    if (drSpring.raf && motionTheme() !== 'liquid') {
       baseY = drSpring.x || 0;
       drSpring.stop();
     }
@@ -806,12 +962,24 @@ function alertAction(kind, id, mac) {
       cap: false,
       target: targetEl || null
     };
-    if (ds.drag) {
-      dr.classList.add('is-dragging');
-      dr.style.transition = 'none';
-      if (sc) sc.style.transition = 'none';
-    }
+    if (ds.drag) activateDrDrag();
     return true;
+  }
+
+  function activateDrDrag() {
+    var liquid = motionTheme() === 'liquid';
+    if (liquid) {
+      // A second pull can interrupt either the entry transition or the
+      // rebound. Capture the presented position before cancelling either.
+      var y = drSpring.raf ? drSpring.x : 0;
+      try { y = new DOMMatrixReadOnly(getComputedStyle(dr).transform).m42; } catch (_) {}
+      drSpring.stop();
+      ds.baseY = ds.dy = ds.y = y;
+    }
+    dr.classList.add('is-dragging');
+    dr.style.transition = 'none';
+    if (sc) sc.style.transition = 'none';
+    if (liquid) onDrSpringFrame(ds.baseY);
   }
 
   function moveDrDrag(cy, ev, capId) {
@@ -830,9 +998,8 @@ function alertAction(kind, id, mac) {
       if (Math.abs(rawDy) < (ds.onGrab ? 4 : 6)) return;
       if (!ds.onGrab && rawDy < 6) return;
       ds.drag = true;
-      dr.classList.add('is-dragging');
-      dr.style.transition = 'none';
-      if (sc) sc.style.transition = 'none';
+      activateDrDrag();
+      rawDy = ds.baseY + (cy - ds.y0);
       if (capId != null && typeof dr.setPointerCapture === 'function') {
         try { dr.setPointerCapture(capId); ds.cap = true; } catch (_) {}
       }
@@ -842,13 +1009,10 @@ function alertAction(kind, id, mac) {
     ds.y = y;
     drSpring.x = drSpring.to = y;
     drSpring.v = 0;
-    dr.style.transform = 'translate3d(-50%,' + y.toFixed(2) + 'px,0)';
-    if (sc) {
-      if (y > 0 && motionOn()) {
-        sc.style.opacity = clamp(1 - y / Math.max(240, drH * 0.92), 0.08, 1).toFixed(3);
-      } else {
-        sc.style.opacity = y > 0 ? String(Math.max(0.15, 1 - y / 320)) : '1';
-      }
+    if (motionOn()) onDrSpringFrame(y);
+    else {
+      dr.style.transform = 'translate3d(-50%,' + y.toFixed(2) + 'px,0)';
+      if (sc) sc.style.opacity = y > 0 ? String(Math.max(0.15, 1 - y / 320)) : '1';
     }
     if (ev && ev.cancelable) ev.preventDefault();
   }
@@ -858,16 +1022,21 @@ function alertAction(kind, id, mac) {
     if (capId !== undefined && ds.pid != null && capId !== ds.pid) return;
     var wasDrag = ds.drag, dy = ds.dy, y = ds.y, pid = ds.pid, hadCap = ds.cap;
     var vy = (performance.now() - ds.lt < 100) ? ds.vy : 0;
+    if (motionTheme() === 'liquid') {
+      dy -= ds.baseY;
+      vy = clamp(vy, -2.4, 2.4);
+    }
     ds = null;
     if (hadCap && pid != null && typeof dr.releasePointerCapture === 'function') {
       try { if (!dr.hasPointerCapture || dr.hasPointerCapture(pid)) dr.releasePointerCapture(pid); } catch (_) {}
     }
     if (dr) dr.classList.remove('is-dragging');
     if (!wasDrag) return;
+    if (!dr.classList.contains('show')) { clearDrInline(); return; }
 
     if (cancelled) vy = 0;
     var shouldClose = !cancelled && ((vy > 0.55 && dy > 0) || dy > 88);
-    if (!motionOn()) {
+    if (!motionOn() || (motionTheme() === 'liquid' && !sheetFxOn())) {
       drSpring.stop();
       if (shouldClose && typeof closeScalpelDrawer === 'function') {
         clearDrInline();
@@ -887,7 +1056,7 @@ function alertAction(kind, id, mac) {
       drClosing = true;
       var outY = Math.max(280, dr.offsetHeight || drH || 460) + 48;
       var outV = Math.max(vy * 1000, 280);
-      if (sc) { sc.style.transition = ''; sc.style.opacity = ''; }
+      if (sc && motionTheme() !== 'liquid') { sc.style.transition = ''; sc.style.opacity = ''; }
       dr.classList.add('is-spring');
       dr.style.transition = 'opacity .18s ease';
       dr.style.pointerEvents = 'none';
@@ -895,7 +1064,7 @@ function alertAction(kind, id, mac) {
       drSpring.x = y;
       drSpring.go(outY, outV, sp);
       if (drCleanT) clearTimeout(drCleanT);
-      drCleanT = setTimeout(function () { drSpring.stop(); clearDrInline(); }, 255);
+      drCleanT = setTimeout(function () { drSpring.stop(); clearDrInline(); }, Math.max(0, drawerExitDelay() - 5));
       return;
     }
 
@@ -908,6 +1077,7 @@ function alertAction(kind, id, mac) {
   }
 
   if (dr) {
+    if (sc) sc.addEventListener('touchstart', guardExitTouch, { passive: false });
     if (typeof MutationObserver === 'function') {
       try {
         new MutationObserver(function () {

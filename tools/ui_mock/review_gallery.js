@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 // node tools/ui_mock/review_gallery.js <capture_review.py output> <gallery.html>
-// Put baseline 390x844 screenshots in before/{devices,apps,vector,stats,settings}.png.
+// Use capture_review.py --section before for the old build, --section all for
+// the new one, with the same --freeze-time and output directory for both.
+// Older four-theme galleries use before/{devices,apps,vector,stats,settings}.png.
 // An optional screens/ directory supplies Liquid Glass comparison pairs.
 // The portable copy uses WebP. Preserve original PNGs separately to inspect dispersion.
 'use strict';
