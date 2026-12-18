@@ -9,6 +9,12 @@ physical scan-out or Android hardware. Run on an otherwise idle host. Peaks abov
 100% CPU represent more than one core. Optional ablations affect only the
 isolated test page. Backdrop counts sample visible DOM elements before input,
 excluding pseudo-elements. They don't measure GPU render passes.
+
+--input-trace adds page-side observers for a separate diagnostic run. It records
+event delivery, frame callbacks, lens targets and long tasks on the same time
+axis as display_ms. Keep it off for uninstrumented comparisons.
+--thread-trace adds Chromium task timing, including thread CPU where available.
+An elapsed interval can include waiting or time when the thread wasn't running.
 """
 import argparse
 import asyncio
@@ -29,6 +35,50 @@ FRAME_EVENT = "Display::FrameDisplayed"
 WINDOW = {"width": 390, "height": 844}
 STEPS = 108
 HZ = 60
+
+
+# Attach only in the diagnostic run, without reading styles or forcing layout.
+# Use a fixed-size time window: stop the loop on the end mark, disconnect the
+# observer, and drain queued entries after the final frame.
+TRACE_START = """name => {
+  const start = performance.mark(name + '-start').startTime;
+  const relative = t => Math.round((t - start) * 100) / 100;
+  const data = {events:[], frames:[], long_tasks:[]};
+  const types = ['pointerdown','pointermove','pointerup','pointercancel','scroll'];
+  function listen(e) {
+    data.events.push([e.type, relative(e.timeStamp), relative(performance.now())]);
+  }
+  for (const type of types) window.addEventListener(type, listen, {capture:true, passive:true});
+  function record(entries) {
+    for (const entry of entries) {
+      if (entry.startTime + entry.duration > start)
+        data.long_tasks.push([relative(entry.startTime), entry.duration]);
+    }
+  }
+  let observer;
+  if (PerformanceObserver.supportedEntryTypes.includes('longtask')) {
+    observer = new PerformanceObserver(list => record(list.getEntries()));
+    observer.observe({type:'longtask'});
+  }
+  let id;
+  function sample() {
+    const x = name === 'drag' && typeof L !== 'undefined' ? L.tx : null;
+    data.frames.push([relative(performance.now()), x, window.HNCOptics?.info?.draws ?? null]);
+    id = requestAnimationFrame(sample);
+  }
+  id = requestAnimationFrame(sample);
+  window.endHncTrace = () => {
+    performance.mark(name + '-end');
+    cancelAnimationFrame(id);
+    for (const type of types) window.removeEventListener(type, listen, true);
+    if (observer) {
+      record(observer.takeRecords());
+      observer.disconnect();
+    }
+    delete window.endHncTrace;
+    return data;
+  };
+}"""
 
 
 def intervals(timestamps):
@@ -71,15 +121,18 @@ async def counters(cdp, browser_cdp):
             "time": time.monotonic()}
 
 
-async def phase(page, cdp, browser_cdp, name, path=None):
+async def phase(page, cdp, browser_cdp, name, path=None, trace=False):
     snapshot = await counters(cdp, browser_cdp)
-    await page.evaluate("n=>performance.mark(n + '-start')", name)
+    await page.evaluate(TRACE_START if trace else "n=>performance.mark(n + '-start')", name)
     details = {}
     if path:
         details = await gesture(cdp, path)
     else:
         await asyncio.sleep(3)
-    await page.evaluate("n=>performance.mark(n + '-end')", name)
+    if trace:
+        details["input_trace"] = await page.evaluate("endHncTrace()")
+    else:
+        await page.evaluate("n=>performance.mark(n + '-end')", name)
     after = await counters(cdp, browser_cdp)
     for key in snapshot:
         if key != "time":
@@ -102,6 +155,28 @@ def summarize(events, result):
                              "display_ms": [round((t - start) / 1000, 2) for t in times]})
         if name != "idle" and len(times) < 2:
             raise RuntimeError("Insufficient display feedback during " + name)
+
+
+def slow_tasks(events, result):
+    """Report elapsed and on-thread CPU for tasks longer than one 60 Hz frame."""
+    stamps = {e["name"]: e for e in events if e["cat"] == "blink.user_timing"}
+    threads = {(e["pid"], e["tid"]): e["args"]["name"] for e in events if e["name"] == "thread_name"}
+    for name in ("scroll", "drag"):
+        mark = stamps[name + "-start"]
+        start, end = mark["ts"], stamps[name + "-end"]["ts"]
+        slow = []
+        for e in events:
+            if e.get("dur", 0) < 1e6 / HZ or e["name"] != "ThreadControllerImpl::RunTask":
+                continue
+            if e["ts"] >= end or e["ts"] + e["dur"] <= start:
+                continue
+            thread = threads.get((e["pid"], e["tid"]))
+            if e["pid"] != mark["pid"] and thread not in ("CrBrowserMain", "CrGpuMain", "VizCompositorThread"):
+                continue
+            slow.append({"thread": thread, "start_ms": round((e["ts"] - start) / 1000, 2),
+                         "elapsed_ms": round(e["dur"] / 1000, 2),
+                         "cpu_ms": round(e["tdur"] / 1000, 2) if "tdur" in e else None})
+        result[name]["slow_tasks"] = sorted(slow, key=lambda task: task["start_ms"])
 
 
 async def measure(browser, browser_cdp, html, wallpaper, args):
@@ -178,14 +253,17 @@ async def measure(browser, browser_cdp, html, wallpaper, args):
     completed = asyncio.Event()
     cdp.on("Tracing.dataCollected", lambda data: events.extend(data["value"]))
     cdp.on("Tracing.tracingComplete", lambda _: completed.set())
-    await cdp.send("Tracing.start", {
-        "categories": "blink.user_timing,disabled-by-default-display.framedisplayed",
-        "transferMode": "ReportEvents"})
+    categories = "blink.user_timing,disabled-by-default-display.framedisplayed"
+    if args.thread_trace:
+        categories += ",toplevel"
+    await cdp.send("Tracing.start", {"categories": categories, "transferMode": "ReportEvents"})
     result["idle"] = await phase(page, cdp, browser_cdp, "idle")
-    # Freeze counters for the two gestures only. Do not alter the animation clock.
-    await page.evaluate("HNCMock.pause()")
+    # By default freeze counters during gestures. Do not alter the animation clock.
+    if not args.live:
+        await page.evaluate("HNCMock.pause()")
     await page.wait_for_timeout(600)
-    result["scroll"] = await phase(page, cdp, browser_cdp, "scroll", lambda t: (220, 690 - 450 * t))
+    result["scroll"] = await phase(page, cdp, browser_cdp, "scroll",
+                                   lambda t: (220, 690 - 450 * t), trace=args.input_trace)
     await page.wait_for_timeout(650)
     distance = await page.evaluate("document.querySelector('.page.on').scrollTop")
     result["scroll"]["distance_px"] = distance
@@ -203,7 +281,8 @@ async def measure(browser, browser_cdp, html, wallpaper, args):
       return [d.x+d.width*.5,d.y+d.height*.5,s.x+s.width*.5];
     }''')
     result["drag"] = await phase(page, cdp, browser_cdp, "drag",
-                                 lambda t: (x + (final_x - x) * (1 - abs(2 * t - 1)), y))
+                                 lambda t: (x + (final_x - x) * (1 - abs(2 * t - 1)), y),
+                                 trace=args.input_trace)
     await page.wait_for_timeout(550)
     travel = await page.evaluate("travelSample")
     assert travel["maxX"] > (final_x - x) * .65, ("Lens did not travel", travel)
@@ -211,6 +290,8 @@ async def measure(browser, browser_cdp, html, wallpaper, args):
     await cdp.send("Tracing.end")
     await asyncio.wait_for(completed.wait(), 15)
     summarize(events, result)
+    if args.thread_trace:
+        slow_tasks(events, result)
     assert not errors, errors
     await page.close()
     return result
@@ -220,7 +301,13 @@ async def run(args):
     results = {"dpr": args.dpr, "viewport": WINDOW, "css_backdrops_disabled": args.no_backdrop,
                "list_backdrop_disabled": args.no_list_backdrop, "dock_backdrop_disabled": args.no_dock_backdrop,
                "css_motion_disabled": args.no_css_motion,
+               "live_simulation": args.live, "input_trace": args.input_trace, "thread_trace": args.thread_trace,
                "hyalite_disabled": args.no_hyalite, "touch_hz": HZ, "touch_steps": STEPS, "trials": []}
+    if args.input_trace:
+        results["trace_columns"] = {
+            "events": ["type", "event_timestamp_ms", "handler_start_ms"],
+            "frames": ["raf_entry_ms", "drag_target_css_px", "optical_draw_count"],
+            "long_tasks": ["start_ms", "duration_ms"]}
     if args.wallpaper:
         results["wall_sha256"] = hashlib.sha256(args.wallpaper.read_bytes()).hexdigest()
     snapshots = {f: f.read_bytes() for f in args.files}
@@ -272,6 +359,9 @@ if __name__ == "__main__":
     parser.add_argument("--no-list-backdrop", action="store_true", help="Remove the device list backdrop")
     parser.add_argument("--no-dock-backdrop", action="store_true", help="Remove dock and lens backdrops")
     parser.add_argument("--no-css-motion", action="store_true", help="Remove DOM CSS animations and transitions")
+    parser.add_argument("--input-trace", action="store_true", help="Log gesture timing inside the page")
+    parser.add_argument("--thread-trace", action="store_true", help="Log long Chromium tasks and CPU time")
+    parser.add_argument("--live", action="store_true", help="Keep mock traffic updates running during gestures")
     parser.add_argument("--compare-fixed", action="store_true",
                         help="Alternate the default renderer with a test-only full quality draw")
     parser.add_argument("--no-hyalite", action="store_true")
