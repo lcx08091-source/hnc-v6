@@ -62,7 +62,8 @@ def check(page):
           const backdrop=getComputedStyle(document.querySelector('.tabbar-bg')).backdropFilter;
           if (!backdrop.includes('blur') || backdrop.includes('url(')) failures.push('nav backdrop');
           if (Hyalite.supported() && (HNCOptics.info.path!=='webgl' ||
-              !route.querySelector('.net-overview[data-refract]') || !document.getElementById('hnc-optics') ||
+              (route.id==='p-devices' && route.scrollTop===0 && !route.querySelector('.net-overview[data-refract]')) ||
+              !document.querySelector('[data-refract]') || !document.getElementById('hnc-optics') ||
               document.getElementById('hnc-optics').hidden)) failures.push('optical surface');
         }
         return failures;

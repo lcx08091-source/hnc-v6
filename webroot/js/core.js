@@ -473,6 +473,7 @@ function morphAttrs(a, b) {
   }
   for (i = a.attributes.length - 1; i >= 0; i--) {
     at = a.attributes[i].name;
+    if (at === "data-refract") continue;  // 光学标记由合成器随可见性清理。
     if (b.hasAttribute(at) || (at === 'style' && (a.classList.contains('thumb') || !!segDir))) continue;
     if (keepDirty && (at === 'data-dirty' || at === 'data-dirty-base')) continue;
     if (frozen && (at === 'class' || at === 'aria-checked' || at === 'disabled' || at === 'aria-busy')) continue;

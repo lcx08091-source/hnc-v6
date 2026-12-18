@@ -48,3 +48,32 @@
 :root[data-probe] .device-heading{background:var(--card-solid);border-radius:var(--control-radius);padding-inline:10px;margin-bottom:6px}
 #visual-lab .lab-scale input::-webkit-slider-runnable-track{background:transparent;height:auto}
 #visual-lab .lab-scale input::-webkit-slider-thumb{appearance:auto;margin:0}
+
+/* Clear optical specimen. It is only a transparent receiver for the same
+   physical field as a page panel, with a local shadow for separation. */
+:root[data-studying] body>:is(.header,.pages,.tabbar,#toast,.undo-pill){visibility:hidden;pointer-events:none}
+#lab-study {
+  position:fixed;inset:0;z-index:201;touch-action:none;user-select:none;
+  cursor:crosshair;-webkit-tap-highlight-color:transparent;
+}
+#study-lens {
+  position:absolute;top:0;left:0;border-radius:50vmax;pointer-events:none;
+  box-shadow:0 3px 10px -3px rgb(0 8 28 / calc(.26 * var(--shade-factor,1))),0 15px 39px -10px rgb(5 15 26 / calc(.2 * var(--shade-factor,1)));
+}
+#study-lens:not([data-refract]){-webkit-backdrop-filter:var(--micro);backdrop-filter:var(--micro)}
+#lab-study .study-head,#lab-study .study-foot>div {display:flex;justify-content:space-between;gap:5px}
+#lab-study .study-head {position:absolute;z-index:2;inset:calc(16px + env(safe-area-inset-top)) max(15px,env(safe-area-inset-right)) auto max(15px,env(safe-area-inset-left))}
+#lab-study .study-foot {
+  position:absolute;bottom:calc(env(safe-area-inset-bottom) + 18px);left:50%;
+  transform:translateX(-50%);width:min(355px,calc(100% - 30px))
+}
+#lab-study button,#lab-study .study-foot>div,#lab-study p {
+  color:white;border-radius:32px;background:rgb(18 25 35 / .8);
+  font:550 13px/1.4 system-ui,sans-serif;text-align:center;
+}
+#lab-study .study-foot>div {padding:4px}
+#lab-study .study-foot button {flex:1;background:none}
+#lab-study button {min-height:42px;padding:0 13px;white-space:nowrap}
+#lab-study button[aria-pressed=true] {background:white;color:#12233a}
+#lab-study p {width:fit-content;margin:0 auto 9px;padding:6px 14px;font-size:12px}
+@media (max-height:420px){#lab-study p{display:none}#lab-study .study-foot{bottom:calc(env(safe-area-inset-bottom) + 6px)}}

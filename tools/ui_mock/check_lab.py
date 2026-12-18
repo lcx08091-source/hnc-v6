@@ -77,6 +77,30 @@ def run(browser, html, folder):
         assert json.loads(path.read_text()) == preset()
         assert preset()["recipe"] == recipe
         tap("[data-group=scene]")
+    # Inspect the real optical field and switch shapes without a second context.
+    tap("[data-group=optics]")
+    tap("#lab-inspect")
+    page.wait_for_selector("#study-lens[data-refract]")
+    assert page.locator("#hnc-optics").count() == 1
+    assert page.evaluate("HNCOptics.info.windows === 1")
+    uploads = page.evaluate("HNCOptics.info.uploads")
+    page.mouse.move(130, 260)
+    page.mouse.down()
+    page.mouse.move(230, 440, steps=8)
+    page.mouse.up()
+    page.wait_for_timeout(320)
+    rect = page.locator("#study-lens").bounding_box()
+    assert abs(rect["x"] + rect["width"]/2 - 230) < 1
+    tap("#study-shape")
+    rect = page.locator("#study-lens").bounding_box()
+    assert rect["width"] > 2 * rect["height"]
+    for choice in ("pure","dew","prism"):
+        tap(f"#lab-study [data-recipe={choice}]")
+        assert preset()["recipe"] == choice
+    assert page.evaluate("HNCOptics.info.uploads") == uploads
+    tap("#study-back")
+    page.wait_for_selector(".net-overview[data-refract]")
+    assert page.is_hidden("#lab-study")
     defaults = preset()
     for group, name in [("optics", "blur"), ("motion", "zoom")]:
         tap("[data-group=" + group + "]")
@@ -99,6 +123,22 @@ def run(browser, html, folder):
     page.locator("#lab-json").set_input_files(folder / "HNC-prism.json")
     page.get_by_text("已应用预设", exact=True).wait_for()
     assert preset() == defaults
+    page.evaluate("RENDER[S.page](false)")
+    page.wait_for_timeout(170)
+    assert page.evaluate("HNCOptics.info.windows === document.querySelectorAll('[data-refract]').length")
+    # Exercise an actual lost context while a user keeps scrolling.
+    page.evaluate("""() => {
+      window.recovery = document.getElementById('hnc-optics').getContext('webgl2')
+        .getExtension('WEBGL_lose_context');
+      recovery.loseContext();
+    }""")
+    page.wait_for_selector("#hnc-optics[hidden]",state="attached")
+    page.evaluate("document.getElementById('p-devices').scrollTop=165")
+    page.wait_for_timeout(270)
+    assert page.evaluate("HNCOptics.info.path==='native' && !document.querySelector('[data-refract]')")
+    page.evaluate("recovery.restoreContext()")
+    page.wait_for_selector("#hnc-optics:not([hidden])",state="attached")
+    page.evaluate("document.getElementById('p-devices').scrollTop=0")
     check_perf_panel(page)
     assert preset() == defaults
     tap("#lab-dock")

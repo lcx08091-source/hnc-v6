@@ -71,13 +71,22 @@ with sync_playwright() as playwright:
     page.route('**/*',lambda route: route.fulfill(path=args.preview,content_type='text/html; charset=utf-8')
         if route.request.url == url else route.abort())
     page.clock.install()
+    def ready(expr):
+        # Check via DevTools without adding unsafe-eval to the offline page.
+        end = time.monotonic() + 25
+        while time.monotonic() < end:
+            if page.evaluate(expr):
+                return
+            page.wait_for_timeout(40)
+        raise AssertionError((expr, errors))
+
     page.goto(url)
-    page.wait_for_function('() => !!window.__HNC_MOCK_PREVIEW__ && !!window.S && S.booted && !L.raf')
+    ready("window.__HNC_MOCK_PREVIEW__ && window.S && S.booted && !L.raf")
     page.evaluate("HNCLab.probe('none')")
     page.locator('#wp-file').set_input_files(args.wall)
-    page.wait_for_function('() => document.documentElement.dataset.wpReady === "1"')
+    ready("document.documentElement.dataset.wpReady === '1'")
     page.evaluate('([t,d])=>{setTheme(d?"dark":"light");setLgVariant("prism");setGlassTint(t);}',[args.tint,args.dark])
-    page.wait_for_function('() => HNCOptics.info.path==="webgl" && !!document.querySelector(".net-overview[data-refract]")')
+    ready('HNCOptics.info.path==="webgl" && !!document.querySelector(".net-overview[data-refract]")')
     page.wait_for_timeout(450)
     review_time=dt.datetime.fromtimestamp(page.evaluate("Date.now()")/1000,dt.timezone.utc)+dt.timedelta(seconds=4)
     page.clock.pause_at(review_time)
@@ -145,6 +154,24 @@ with sync_playwright() as playwright:
         ease(duration,lambda f:page.evaluate("y=>document.querySelector('.page.on').scrollTop=y", old+(top-old)*f))
 
     hold(.65)
+    if not args.light:
+        # Show how the same material bends the background without any text.
+        tap('#mode-pill', .08)
+        tap('#visual-lab [data-group=optics]', .08)
+        tap('#lab-inspect', .08)
+        hold(.35)
+        assert page.evaluate("HNCOptics.info.windows === 1")
+        page.mouse.move(195, 304)
+        page.mouse.down()
+        ease(1.10, lambda f: page.mouse.move(195+82*math.sin(math.pi*f),304+213*f))
+        ease(1.20, lambda f: page.mouse.move(195-99*math.sin(math.pi*f),517-275*f))
+        page.mouse.up()
+        hold(.30)
+        tap('#study-shape')
+        hold(.38)
+        tap('#study-back', .08)
+        tap('#lab-close', .08)
+        hold(.42)
     scrollTo(154, .87)
     hold(.25)
     tap('.dev-h')

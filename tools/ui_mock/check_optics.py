@@ -1,15 +1,18 @@
-"""Liquid Glass 光学测试靶。需要 Python Playwright、Chromium、Pillow 和 NumPy。
+"""在 Chromium 中检查离线预览和同一份 WebGL 光学引擎。
 
-python tools/ui_mock/check_optics.py --dpr 3 --out dist/optics --background forest.jpg
+python tools/ui_mock/check_optics.py --preview dist/preview.html --background forest.jpg
+python tools/ui_mock/check_optics.py --dpr 3 --out dist/optics-3
 
-加载生产引擎，使用无染色、无阴影的样片测量背景通道。与全页截图分开，
-避免把壁纸上原有的颜色、文字或主题配色误判为色散。
+需要 Python Playwright、Chromium、Pillow、NumPy，未指定预览时用 Node 构建。
+整页截图保留真实合成和触控路径。独立灰阶靶去掉 CSS 染色和阴影，测量
+通道偏移，避免把壁纸和前景自身的颜色误算为色散。所有坐标为 CSS px。
 """
 import argparse
-import base64
 import json
-import mimetypes
 import shutil
+import subprocess
+import tempfile
+import time
 from pathlib import Path
 
 import numpy as np
@@ -17,137 +20,263 @@ from PIL import Image
 from playwright.sync_api import sync_playwright
 
 
-WEB = Path(__file__).resolve().parents[2] / "webroot"
-TARGET = """<!doctype html>
-<html lang="zh-CN" data-theme="light" data-glass="liquid">
+RECIPES = ("pure", "prism", "dew")
+URL = "https://optics.invalid/"
+# 靶面宽高与底图的移动距离都对齐到 32 px，避免低分辨率纹理的采样相位改变。
+TARGET = """<!doctype html><html lang="zh-CN">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <style>
 body{margin:0;overflow:hidden}
-#source{position:absolute;inset:0;overflow:auto;scrollbar-width:none}
-#back{position:absolute;top:-160px;left:-80px;width:560px;height:1000px}
-[data-material]{backdrop-filter:var(--hyalite,blur(2px))}
-#probe{position:absolute;left:24px;top:36px;width:342px;height:220px;border-radius:36px}
-#tabbar{position:absolute;left:20px;width:350px;top:448px;height:64px;border-radius:40px}
-.tabbar-bg{position:absolute;inset:0;border-radius:inherit}
-#lens{position:absolute;left:4px;top:4px;bottom:4px;width:72px;border-radius:36px}
-#circle{position:absolute;left:40px;top:278px;width:126px;height:126px;border-radius:50%}
-#device{position:absolute;left:194px;top:278px;width:178px;height:126px;border-radius:24px}
+canvas,#p-devices{position:fixed;inset:0;width:100%;height:100%}
+canvas{pointer-events:none}
+.net-overview{position:absolute;left:24px;top:36px;width:336px;height:220px;border-radius:36px}
+.sample{position:absolute;left:40px;top:278px;width:126px;height:126px;border-radius:50%}
+.search{position:absolute;left:194px;top:318px;width:178px;height:46px;border-radius:24px}
 #front{position:absolute;left:98px;top:76px;color:#000;font:700 34px/36px sans-serif;
   background:#eee;padding:10px;width:100px}
 </style>
-<div id="source"><div id="back"></div></div>
-<div id="probe" data-optic="panel"><div id="front">21.56</div></div>
-<div id="circle" data-optic="round"></div>
-<div id="device" class="dev"><div class="glass"><span class="chip"></span></div></div>
-<div id="tabbar"><div class="tabbar-bg"></div><div id="lens"></div></div>
+<div class="mesh"></div>
+<div id="p-devices">
+  <div class="net-overview"><div id="front">21.56</div></div>
+  <div class="sample"></div><div class="device-query"><div class="search"></div></div>
+</div>
 <script>
-var S={style:'liquid',glassMode:'liquid',lgVariant:'prism',glassTint:50};
-var normLgVariant=v=>v, glassTintVars=()=>({up:0,dn:0}),motionOn=()=>false;
+const S={style:'liquid',glassMode:'liquid',lgVariant:'prism',glassTint:50,page:'devices'};
+const normLgVariant=v=>v, glassTintVars=()=>({up:0,dn:0}), motionOn=()=>true, fxOn=()=>true;
+function scene(kind,dy=0) {
+  const c=document.createElement('canvas'), d=Math.min(devicePixelRatio,2);
+  c.width=innerWidth*d; c.height=innerHeight*d; c.className='current';
+  const g=c.getContext('2d',{alpha:false});
+  g.scale(d,d);
+  g.fillStyle=kind==='flat'?'#797979':'white';
+  g.fillRect(0,0,innerWidth,innerHeight);
+  g.translate(0,-dy);
+  if(kind==='grid') {
+    g.fillStyle='black';
+    for(let i=0;i<600;i+=12){g.fillRect(i,0,2,600);g.fillRect(0,i,400,2)}
+  }
+  function stripes(degrees,width,colors) {
+    g.save();
+    g.rotate(degrees*Math.PI/180);
+    for(let i=-96/width;i<800/width;i++) {
+      g.fillStyle=colors[(i+colors.length*100)%colors.length];
+      g.fillRect(width*i,-600,width,1300);
+    }
+    g.restore();
+  }
+  if(kind==='diag')stripes(31,8,['#111','#eee']);
+  if(kind==='color')stripes(27,32,['#e23','#64f','#ffc231','#0de','#000','#fff']);
+  if(kind==='texture') {
+    stripes(14,32,['#1d4052','#d3daa2','#57816b']);
+    stripes(78,1,['#0008','transparent']);
+    stripes(17,1,['#fff5','transparent','transparent']);
+  }
+  document.querySelector('.mesh').replaceChildren(c);
+}
 </script></html>"""
-GRID = ("repeating-linear-gradient(90deg,#000 0 2px,transparent 2px 12px),"
-        "repeating-linear-gradient(0deg,#000 0 2px,transparent 2px 12px),white")
-MONO = "repeating-linear-gradient(31deg,#111 0 9px,#eee 9px 18px)"
-COLOR = ("repeating-linear-gradient(27deg,#e23 0 32px,#64f 32px 64px,#ffc231 64px 96px,"
-         "#0de 96px 128px,#000 128px 160px,#fff 160px 192px)")
-TEXTURE = ("repeating-linear-gradient(78deg,#0008 0 1px,transparent 1px 2px),"
-           "repeating-linear-gradient(17deg,#fff5 0 1px,transparent 1px 3px),"
-           "repeating-linear-gradient(98deg,#1d4052 0 12px,#d3daa2 12px 30px,#57816b 30px 66px)")
 
 
-def collect(page, args):
-    failures = []
-    page.on("pageerror", lambda err: failures.append(str(err)))
-    page.set_content(TARGET)
-    for script in ["hyalite.js", "js/optics.js"]:
-        page.add_script_tag(content=(WEB / script).read_text(encoding="utf-8"))
-    page.evaluate("liquidGlass()")
-    page.wait_for_function("getComputedStyle(probe).backdropFilter.includes('hyalite')")
-    assert page.locator("#device [data-material]").count() == 0
+def wait(page, expr, timeout=10):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if page.evaluate(expr):
+            return
+        page.wait_for_timeout(40)
+    state = page.evaluate("window.HNCOptics && HNCOptics.info")
+    raise AssertionError(f"等待超时 {expr}，光学状态 {state}。请检查 WebGL 2 支持。")
 
-    def background(value):
-        page.evaluate("v => { back.style.background = v }", value)
 
-    def capture(name):
-        page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
-        page.screenshot(path=args.out / (name + ".png"))
+def frames(page):
+    page.evaluate("() => new Promise(ok=>requestAnimationFrame(()=>requestAnimationFrame(ok)))")
 
-    background(GRID)
-    for variant in ("pure", "prism", "dew"):
-        page.evaluate("v => { S.lgVariant=v; liquidGlass() }", variant)
-        capture("grid-" + variant)
-    page.evaluate("S.lgVariant='prism'; liquidGlass()")
-    background("#797979")
-    capture("flat")
-    background(MONO)
-    capture("diag")
-    page.evaluate("HNCOptics.tune({dispersion:0})")
-    capture("diag-neutral")
-    page.evaluate("HNCOptics.tune({refraction:0})")
-    capture("diag-none")
-    page.evaluate("probe.dataset.optic='off'")
-    capture("reference")
-    page.evaluate("probe.dataset.optic='panel'; HNCOptics.tune({dispersion:1,refraction:1})")
-    page.wait_for_function("getComputedStyle(probe).backdropFilter.includes('hyalite')")
-    background(COLOR)
-    capture("color")
-    page.evaluate("source.scrollTop=14")
-    capture("color-scroll")
-    page.evaluate("source.scrollTop=0; lens.style.transform='translateX(174px)'")
-    capture("color-move")
-    page.evaluate("HNCOptics.lens(1)")
-    capture("color-drive")
-    background(TEXTURE)
-    capture("texture")
+
+def capture(page, args, name):
+    frames(page)
+    page.screenshot(path=args.out / (name + ".png"))
+
+
+def touch(session, event, x=0, y=0):
+    points = [] if event in ("End", "Cancel") else [{"x": x, "y": y, "id": 1}]
+    session.send("Input.dispatchTouchEvent", {"type": "touch" + event, "touchPoints": points})
+
+
+def check_gestures(page, args):
+    session = page.context.new_cdp_session(page)
+    info = "HNCOptics.info"
+    box = page.locator(".net-overview").bounding_box()
+    before = page.evaluate(info)
+    touch(session, "Start", box["x"] + 14, box["y"] + 48)
+    wait(page, f"HNCOptics.info.draws>{before['draws']}")
+    page.wait_for_timeout(120)
+    capture(page, args, "press")
+    pressed = page.evaluate(info)
+    touch(session, "End")
+    page.wait_for_timeout(300)
+    capture(page, args, "release")
+    released = page.evaluate(info)
+    assert released["draws"] > pressed["draws"] and released["uploads"] == before["uploads"], released
+
+    # 在实际滚动事件里读取，避免截图或进程通信较慢时已恢复到静止态。
+    page.evaluate("""() => {
+      const p=document.querySelector('#p-devices');
+      p.addEventListener('scroll',()=>{window.testScroll={...HNCOptics.info,
+        hidden:document.querySelector('#hnc-optics').hidden,
+        count:document.querySelectorAll('[data-refract]').length}},{once:true});
+      let steps=0;
+      function move(){
+        p.scrollTop=32+Math.round(6*Math.sin(++steps*.2));
+        if(steps<300)window.testFrame=requestAnimationFrame(move);
+      }
+      move();
+    }""")
+    wait(page, "!!window.testScroll")
+    moving = page.evaluate("testScroll")
+    assert moving["path"] == "native" and moving["hidden"] and not moving["count"], moving
+    capture(page, args, "scroll-native")
+    page.evaluate("cancelAnimationFrame(testFrame); document.querySelector('#p-devices').scrollTop=32")
+    wait(page, "HNCOptics.info.path==='webgl' && document.querySelector('.net-overview[data-refract]')")
+    capture(page, args, "scrolled")
+    rest = page.evaluate(info)
+    new_box = page.locator(".net-overview").bounding_box()
+    assert abs(box["y"] - new_box["y"] - 32) < 1, (box, new_box)
+    assert rest["draws"] > moving["draws"] and rest["uploads"] == before["uploads"], rest
+    page.wait_for_timeout(250)
+    assert page.evaluate(info) == rest, "静止时仍在重绘"
+    page.evaluate("document.querySelector('#p-devices').scrollTop=0")
+    frames(page)
+    wait(page, "HNCOptics.info.path==='webgl'")
+    capture(page, args, "restored")
+
+    def center(tab):
+        rect = page.locator(f"#tabs [data-tab={tab}]").bounding_box()
+        return rect["x"] + rect["width"] / 2, rect["y"] + rect["height"] / 2
+
+    x, y = center("devices")
+    dest, _ = center("stats")
+    lens = page.locator("#lens")
+    start = lens.bounding_box()
+    touch(session, "Start", x, y)
+    wait(page, "L.down && !L.drag && L.contact>.5")
+    capture(page, args, "lens-held")
+    assert lens.bounding_box()["width"] > start["width"]
+    for i in range(1, 7):
+        touch(session, "Move", x + (dest - x) * i / 6, y)
+    wait(page, "L.down && L.drag && L.contact>.8 && Math.abs(L.x-L.tx)<5")
+    capture(page, args, "lens-drag")
+    drag = lens.bounding_box()
+    assert drag["width"] > start["width"] and page.evaluate("S.page==='devices'"), drag
+    touch(session, "End")
+    wait(page, "S.page==='stats' && !L.raf && !L.down && HNCOptics.info.path==='webgl'")
+    capture(page, args, "lens-snapped")
+    end = lens.bounding_box()
+    assert abs(end["width"] - start["width"]) < 1
+    assert abs(end["x"] + end["width"] / 2 - dest) < 1
+    assert abs(drag["x"] + drag["width"] / 2 - dest) < 7
+    session.detach()
+    return {"before": before, "pressed": pressed, "released": released, "scroll": moving,
+            "settled": rest, "panel": box, "lens": [start, drag, end]}
+
+
+def check_preview(page, args, preview, errors):
+    def route(r):
+        if r.request.url == URL:
+            r.fulfill(path=preview, content_type="text/html; charset=utf-8")
+        else:
+            errors.append("意外网络请求 " + r.request.url[:120])
+            r.abort()
+
+    page.route("**/*", route)
+    page.goto(URL)
+    wait(page, "window.HNCMock && S.booted && S.devLoaded && window.HNCLab")
+    page.evaluate("""() => {
+      HNCMock.pause(); setStyle('liquid'); setTheme('light'); setGlassTint(50);
+      HNCOptics.mode('auto'); HNCLab.probe('grid');
+    }""")
+    active = "HNCOptics.info.path==='webgl' && !!document.querySelector('.net-overview[data-refract]')"
+    wait(page, active)
+    page.wait_for_timeout(500)
+    assert not page.locator(".dev[data-refract],.dev [data-refract],#tabbar [data-refract]").count()
+    for variant in RECIPES:
+        page.evaluate("v=>setLgVariant(v)", variant)
+        capture(page, args, "preview-" + variant)
+    page.evaluate("setLgVariant('prism')")
+    for kind in ("flat", "vivid", "bands"):
+        uploads = page.evaluate("HNCOptics.info.uploads")
+        page.evaluate("kind=>HNCLab.probe(kind)", kind)
+        wait(page, f"{active} && HNCOptics.info.uploads>{uploads}")
+        capture(page, args, "preview-" + kind)
+    motion = check_gestures(page, args)
+    page.evaluate("go('devices'); HNCLab.probe('none')")
+    wait(page, active)
+    capture(page, args, "default")
     if args.background:
-        mime = mimetypes.guess_type(str(args.background))[0]
-        if mime not in ("image/png", "image/jpeg", "image/webp"):
-            raise ValueError("背景需要 PNG、JPEG 或 WebP")
-        data = base64.b64encode(args.background.read_bytes()).decode()
-        background(f"center/cover url(data:{mime};base64,{data})")
-        capture("wallpaper")
-    # 模板增量更新、超长文档、切出液态玻璃和不支持 SVG 背景滤镜的路径。
-    page.evaluate("probe.removeAttribute('data-material'); probe.removeAttribute('style')")
-    page.wait_for_function("getComputedStyle(probe).backdropFilter.includes('hyalite')")
-    page.evaluate("probe.style.height='10000px'")
-    page.wait_for_function("getComputedStyle(probe).backdropFilter.startsWith('blur')")
-    page.evaluate("probe.style.height=''")
-    page.wait_for_function("getComputedStyle(probe).backdropFilter.includes('hyalite')")
-    for i in range(6):
+        uploads = page.evaluate("HNCOptics.info.uploads")
+        page.locator("#wp-file").set_input_files(args.background)
+        wait(page, "document.documentElement.dataset.wpReady==='1'")
+        wait(page, f"{active} && HNCOptics.info.uploads>{uploads}")
+        page.wait_for_selector("#toast", state="hidden")
+        capture(page, args, "wallpaper")
+    page.evaluate("HNCOptics.mode('lite')")
+    assert page.evaluate("HNCOptics.info.path==='native' && !document.querySelector('#hnc-optics,[data-refract]')")
+    capture(page, args, "preview-native")
+    page.evaluate("HNCOptics.mode('auto')")
+    wait(page, active)
+    return motion
+
+
+def check_target(page, args, scripts):
+    page.set_content(TARGET)
+    for script in scripts:
+        page.add_script_tag(content=script)
+    page.evaluate("scene('grid'); liquidGlass()")
+    wait(page, "HNCOptics.info.path==='webgl' && HNCOptics.info.windows===3")
+
+    def sample(name, code):
+        page.evaluate(code)
+        capture(page, args, name)
+
+    for recipe in RECIPES:
+        sample("grid-" + recipe, f"S.lgVariant='{recipe}'; liquidGlass()")
+    sample("flat", "S.lgVariant='prism'; liquidGlass(); scene('flat')")
+    sample("diag", "scene('diag')")
+    sample("diag-neutral", "HNCOptics.tune({dispersion:0})")
+    sample("diag-none", "HNCOptics.tune({refraction:0})")
+    sample("reference", "HNCOptics.mode('lite')")
+    sample("color", "HNCOptics.tune({dispersion:1,refraction:1}); HNCOptics.mode('auto'); scene('color')")
+    sample("color-scroll", "scene('color',32)")
+    sample("color-flat-scroll", "HNCOptics.tune({refraction:0})")
+    sample("color-flat", "scene('color')")
+    sample("texture", "HNCOptics.tune({refraction:1}); scene('texture')")
+    for _ in range(6):
         page.evaluate("S.style='cyber'; liquidGlass()")
-        assert page.locator("filter,[data-material]").count() == 0
-        if i == 5:
-            page.evaluate("Hyalite.force(false)")
+        assert not page.locator("#hnc-optics,[data-refract]").count()
         page.evaluate("S.style='liquid'; liquidGlass()")
-        page.wait_for_selector("#probe[data-material]")
-    assert page.locator("filter").count() == 0
-    assert page.evaluate("getComputedStyle(probe).backdropFilter.startsWith('blur')")
-    assert not failures, failures
+        wait(page, "HNCOptics.info.path==='webgl'")
+        assert page.locator("#hnc-optics").count() == 1
+    # 模拟 WebGL 2 不可用，应该返回原生路径而不留下半初始化的画布。
+    page.evaluate("HNCOptics.mode('lite'); Hyalite.supported=()=>false; HNCOptics.mode('auto')")
+    frames(page)
+    assert page.evaluate("HNCOptics.info.path==='native' && !document.querySelector('#hnc-optics,[data-refract]')")
 
 
-def measure(args):
-    def pixels(name):
-        with Image.open(args.out / (name + ".png")) as img:
-            return np.asarray(img.convert("RGB"), dtype=np.int16)
+def measure(args, motion):
+    def crop(name, box):
+        x, y, w, h = [round(v * args.dpr) for v in box]
+        with Image.open(args.out / (name + ".png")) as image:
+            return np.asarray(image.crop((x, y, x+w, y+h)).convert("RGB"), dtype=np.int16)
 
-    def crop(frame, box):
-        x, y, w, h = [v * args.dpr for v in box]
-        return frame[y:y+h, x:x+w]
-
-    def diff(first, second, box):
-        delta = np.abs(crop(pixels(first), box) - crop(pixels(second), box))
-        return {"max": int(delta.max()), "mean": round(float(delta.mean()), 2),
+    def diff(a, b, box):
+        delta = np.abs(crop(a, box) - crop(b, box))
+        return {"max": int(delta.max()), "mean": round(float(delta.mean()), 3),
                 "pct": round(100 * np.count_nonzero(delta) / delta.size, 2)}
 
-    edge = (62, 36, 266, 8)
+    edge = (62, 36, 260, 8)
     center = (82, 174, 210, 48)
     foreground = (123, 113, 115, 53)
-    lens = (198, 452, 72, 56)
-    log = {"dpr": args.dpr}
+    log = {"dpr": args.dpr, "motion": motion}
     for name in ["diag", "diag-neutral", "diag-none", "reference", "flat",
                  "grid-pure", "grid-prism", "grid-dew", "texture"]:
-        frame = pixels(name)
-        rim = crop(frame, edge)
-        inner = crop(frame, center)
+        rim, inner = crop(name, edge), crop(name, center)
         spread = np.ptp(rim, axis=-1)
         log[name] = {
             "edge-channel-max": int(spread.max()),
@@ -157,24 +286,38 @@ def measure(args):
             "edge-range": [int(rim.min()), int(rim.max())],
         }
     log["refraction"] = diff("diag-neutral", "diag-none", edge)
-    log["refraction-center"] = diff("diag-neutral", "diag-none", center)
+    log["refraction-corner"] = diff("diag-neutral", "diag-none", (24, 36, 36, 36))
+    log["refraction-center"] = diff("diag-neutral", "diag-none", (172, 100, 40, 12))
     log["foreground"] = diff("diag", "reference", foreground)
+    log["foreground-scroll"] = diff("color-scroll", "reference", foreground)
     log["scroll"] = diff("color", "color-scroll", edge)
-    # 固定表面、底图上移 14 CSS px。取未进入曲面边缘的同一块景物比较，
-    # 检测背景采样发生变化但偏离真实滚动距离的情况。
-    before = crop(pixels("color"), (center[0], center[1] + 14, center[2], center[3]))
-    after = crop(pixels("color-scroll"), center)
-    log["scroll-alignment"] = {"offset": 14, "max": int(np.abs(before - after).max())}
-    log["lens-motion"] = diff("color", "color-move", lens)
-    log["lens-energy"] = diff("color-move", "color-drive", lens)
+    # 仅底图上移 32 px。关闭放大时要求逐像素对齐，开启时取靠近光轴且避开
+    # 文字的区域比较，不把靠近边缘处真实的透镜放大误判为底图漂移。
+    x, y, w, h = 248, 100, 65, 60
+    delta = crop("color-flat", (x, y+32, w, h)) - crop("color-flat-scroll", (x, y, w, h))
+    after = crop("color-scroll", (x, y, w, h))
+    errors = {dy: round(float(np.abs(crop("color", (x, y+dy, w, h))-after).mean()), 3)
+              for dy in range(29, 36)}
+    log["scroll-alignment"] = {"offset": min(errors, key=errors.get), "mae": errors,
+                               "flat-max": int(np.abs(delta).max()), "flat-mae": round(float(np.abs(delta).mean()), 3)}
+    panel = motion["panel"]
+    panel_edge = (panel["x"], panel["y"] + 24, 12, 64)
+    log["press"] = diff("press", "release", panel_edge)
+    log["restored"] = diff("release", "restored", panel_edge)
+    start = motion["lens"][0]
+    lens = (start["x"], start["y"], start["width"], start["height"])
+    log["lens-motion"] = diff("restored", "lens-drag", lens)
+    log["lens-energy"] = diff("restored", "lens-held", lens)
     return log
 
 
 def verify(log):
     assert log["refraction"]["mean"] > 3
-    assert log["refraction-center"]["max"] <= 1
-    assert log["foreground"]["max"] <= 1
-    assert log["scroll-alignment"]["max"] <= 1
+    assert log["refraction-corner"]["mean"] > 3
+    assert log["refraction-center"]["mean"] < log["refraction"]["mean"]
+    assert max(log["foreground"]["max"], log["foreground-scroll"]["max"]) <= 1
+    assert abs(log["scroll-alignment"]["offset"] - 32) <= 1
+    assert log["scroll-alignment"]["flat-max"] <= 2 and log["scroll-alignment"]["flat-mae"] < .1
     assert log["diag"]["edge-channel-mean"] > 1
     assert log["diag"]["center-channel-max"] <= 1
     assert log["diag-neutral"]["edge-channel-max"] <= 1
@@ -183,25 +326,50 @@ def verify(log):
     contrast = [log["grid-" + recipe]["center-std"] for recipe in ["dew", "prism", "pure"]]
     assert 0 < contrast[0] < contrast[1] < contrast[2]
     assert 0 < log["diag"]["center-std"] < log["reference"]["center-std"]
-    for test in ["scroll", "lens-motion", "lens-energy"]:
+    assert log["restored"]["mean"] < 1
+    for test in ["scroll", "lens-motion", "lens-energy", "press"]:
         assert log[test]["mean"] > 0.25, test
 
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--out", type=Path, default=Path("dist/optics"))
-    parser.add_argument("--dpr", type=int, choices=(1, 2, 3), default=2)
-    parser.add_argument("--background", type=Path)
-    parser.add_argument("--chromium", default=shutil.which("chromium"))
-    args = parser.parse_args()
-    args.out.mkdir(exist_ok=True, parents=True)
+def run(args, preview):
+    errors = []
     with sync_playwright() as pw:
-        browser = pw.chromium.launch(executable_path=args.chromium)
-        page = browser.new_page(viewport={"width": 390, "height": 560}, device_scale_factor=args.dpr,
-                                is_mobile=True, offline=True)
-        collect(page, args)
-        result = {**measure(args), "chromium": browser.version}
+        browser = pw.chromium.launch(executable_path=args.chromium, args=["--disable-dev-shm-usage"])
+
+        def mobile(width, height):
+            page = browser.new_page(viewport={"width": width, "height": height}, has_touch=True,
+                                    device_scale_factor=args.dpr, is_mobile=True, offline=True, locale="zh-CN")
+            page.on("pageerror", lambda err: errors.append(str(err)))
+            return page
+
+        preview_page = mobile(390, 844)
+        motion = check_preview(preview_page, args, preview, errors)
+        # 靶和成品使用完全相同的内联代码，支持在仓库外复核指定版本。
+        scripts = preview_page.evaluate("""() => ['hyalite.js','js/optics.js'].map(name=>
+          Array.from(document.scripts).find(s=>s.textContent.startsWith('/* '+name+' */')).textContent)""")
+        preview_page.close()
+        check_target(mobile(384, 544), args, scripts)
+        assert not errors, errors
+        result = {**measure(args, motion), "chromium": browser.version, "wallpaper": bool(args.background)}
         browser.close()
     (args.out / "metrics.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     verify(result)
     print(f"通过 {args.dpr}× 检查。截图与测量结果位于 {args.out}")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--preview", type=Path, help="指定完整的离线预览 HTML，默认临时构建")
+    parser.add_argument("--out", type=Path, default=Path("dist/optics"))
+    parser.add_argument("--dpr", type=int, choices=(1, 2, 3), default=2)
+    parser.add_argument("--background", type=Path, help="通过壁纸导入控件加载本地照片")
+    parser.add_argument("--chromium", default=shutil.which("chromium"))
+    args = parser.parse_args()
+    args.out.mkdir(exist_ok=True, parents=True)
+    if args.preview:
+        run(args, args.preview)
+    else:
+        with tempfile.TemporaryDirectory() as temp:
+            html = Path(temp) / "preview.html"
+            subprocess.run(["node", Path(__file__).resolve().with_name("build.js"), html], check=True)
+            run(args, html)

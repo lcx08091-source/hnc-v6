@@ -65,7 +65,7 @@
         <div class="lab-pair"><button id="lab-pause">暂停数据</button><button id="lab-clear">重置模拟数据</button></div>
         <p id="lab-risk" hidden>将清除本次模拟修改并重新载入。<button id="lab-confirm">确认重置</button></p>
       </section>
-      <section id="lab-optics" hidden>${names.slice(0,13).map(parameter).join('')}</section>
+      <section id="lab-optics" hidden><button id="lab-inspect">在壁纸上拖动试镜</button>${names.slice(0,13).map(parameter).join('')}</section>
       <section id="lab-motion" hidden>${names.slice(13).map(parameter).join('')}</section>
       <section id="lab-perf" hidden>
         <div class="lab-pair" role="group" aria-label="液态玻璃绘制模式">
@@ -215,7 +215,7 @@
     const liquid = motionTheme()==='liquid';
     el('style').value=motionTheme();el('mode').value=S.theme;el('recipe').value=S.lgVariant;
     el('recipe').disabled=!liquid;
-    el('liquid').hidden=liquid;
+    el('liquid').hidden=liquid;el('inspect').disabled=!liquid;
     el('bg').value=html.dataset.probe || (presetIds.has(S.wpId) || S.wpId==='custom' ? S.wpId : 'none');
     html.style.setProperty('--scene-play',HNCMock.paused?'paused':'running');
     el('pause').textContent=HNCMock.paused?'恢复数据':'暂停数据';
@@ -388,6 +388,100 @@
     values=defaults();setLgVariant(window.__HNC_PREVIEW_VARIANT__||'prism');setGlassTint(38);
     paint();sync();status('已恢复光学与动效参数');
   };
+  // Temporarily hide the app, keeping its actual wallpaper, optical program,
+  // resolution, recipe, and parameter values. No extra context or image copy.
+  const stage = document.createElement('section');
+  stage.id='lab-study';stage.hidden=true;
+  stage.setAttribute('role','dialog');
+  stage.setAttribute('aria-modal','true');
+  stage.setAttribute('aria-label','拖动试镜');
+  stage.innerHTML=`
+    <div class="study-head"><button id="study-back">返回调试</button><button id="study-shape">换成长条</button></div>
+    <div id="study-lens" aria-hidden="true"></div>
+    <div class="study-foot"><p id="study-help"></p><div role="group" aria-label="玻璃配方">
+    ${Object.keys(recipes).map(k=>'<button data-recipe="'+k+'">'+recipes[k]+'</button>').join('')}
+    </div></div>`;
+  document.body.appendChild(stage);
+  const specimen=stage.querySelector('#study-lens'), back=stage.querySelector('#study-back');
+  const kind=stage.querySelector('#study-shape'),help=stage.querySelector('#study-help');
+  let focusX,focusY,contactId=null,wide=false,pressure=0,last=0,demand=0,frame=0;
+  function size(){
+    const span=Math.min(innerWidth,innerHeight);
+    const diameter=Math.round(Math.min(238,span*.49));
+    specimen.style.width=(wide?Math.min(410,Math.round(innerWidth*.77)):diameter)+'px';
+    specimen.style.height=(wide?Math.round(diameter*.46):diameter)+'px';
+    focusX=innerWidth*.5;
+    focusY=innerHeight*(innerWidth<innerHeight ? .36 : .44);
+  }
+  function animate(now) {
+    frame=0;
+    const k=1-Math.exp(-Math.max(1,Math.min(48,now-last))*(demand ? .031 : .019));
+    last=now;
+    pressure=motionOn()?pressure+(demand-pressure)*k:0;
+    if (Math.abs(pressure-demand)<.005)pressure=demand;
+    const grow=1+.065*pressure;
+    specimen.style.transform='translate3d('+focusX+'px,'+focusY+'px,0) translate(-50%,-50%) scale('+grow+')';
+    HNCOptics.isolate(specimen,pressure,now);
+    if (motionOn() && Math.abs(pressure-demand)>.005)move();
+  }
+  function move(){if(!frame && !stage.hidden)frame=requestAnimationFrame(animate)}
+  function point(e) {
+    if (e.pointerId!==contactId) return;
+    focusX=Math.min(innerWidth,Math.max(0,e.clientX));
+    focusY=Math.min(innerHeight,Math.max(0,e.clientY));
+    move();
+  }
+  function finish(e){
+    if (e.pointerId!==contactId) return;
+    contactId=null;demand=0;move();
+  }
+  function legends() {
+    for (const btn of stage.querySelectorAll('[data-recipe]'))btn.setAttribute('aria-pressed',String(btn.dataset.recipe===S.lgVariant));
+    kind.textContent=wide?'换成圆形':'换成长条';
+    help.textContent=HNCOptics.info.path==='webgl'?'在壁纸上拖动，观察玻璃边缘':'当前只显示背景柔化';
+  }
+  function fit(){size();move()}
+  function leave(){
+    if(stage.hidden)return;
+    cancelAnimationFrame(frame);
+    frame=last=pressure=demand=0;
+    contactId=null;
+    window.removeEventListener('resize',fit);
+    stage.hidden=true;
+    delete html.dataset.studying;
+    HNCOptics.isolate(null);
+    open();
+  }
+  el('inspect').onclick=()=>{
+    close();
+    html.dataset.studying='';
+    stage.hidden=false;
+    legends();fit();
+    window.addEventListener('resize',fit);
+    back.focus({preventScroll:true});
+  };
+  back.onclick=leave;
+  kind.onclick=()=>{wide=!wide;size();legends();move()};
+  stage.addEventListener('pointerdown',e=>{
+    if(!e.isPrimary || e.target.closest('button'))return;
+    contactId=e.pointerId;
+    stage.setPointerCapture(e.pointerId);
+    demand=1;point(e);
+  });
+  stage.addEventListener('pointermove',point);
+  for(const name of ['pointerup','pointercancel','lostpointercapture'])stage.addEventListener(name,finish);
+  stage.addEventListener('click',e=>{
+    e.stopPropagation();
+    if (e.target.dataset.recipe){setLgVariant(e.target.dataset.recipe);legends();move()}
+  });
+  stage.addEventListener('keydown',e=>{
+    if(e.key==='Escape'){e.preventDefault();leave();return}
+    const offsets={ArrowUp:[0,-1],ArrowDown:[0,1],ArrowLeft:[-1,0],ArrowRight:[1,0]}[e.key];
+    if(!offsets)return;
+    e.preventDefault();
+    focusX=Math.min(innerWidth,Math.max(0,focusX+offsets[0]*16));
+    focusY=Math.min(innerHeight,Math.max(0,focusY+offsets[1]*16));move();
+  });
   updateList();
   window.HNCLab=Object.freeze({open,close,read,snapshot,probe,probeImage});
 })();

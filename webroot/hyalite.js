@@ -9,6 +9,8 @@
  */
 (function (root) {
   'use strict';
+  // A timed-out HTTP request may still finish after its retry succeeded.
+  if (root.Hyalite) return;
 
   // Each instance occupies six vec4s. Expanding the quad by one device pixel
   // leaves room to antialias the analytic distance at fractional positions.

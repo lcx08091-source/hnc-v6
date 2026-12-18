@@ -28,10 +28,10 @@ var HNCOptics = (function () {
   var canvas, renderer, pending, attempts=0, failed=false;
   var surface, surfaceKey='', texture, src='', sourceImage;
   var frame=0, key='', lastTuning='', timer=0, page, visible=[], ro, mo, sceneObserver;
-  var gesture, lastMode, surfaceNodes=[];
+  var gesture, lastMode, surfaceNodes=[], isolated=null, power=0;
   var reduced=typeof matchMedia==='function' ? matchMedia('(prefers-reduced-transparency: reduce)') : null;
   function eligible() {
-    return lgOn && info.mode==='auto' && !(reduced && reduced.matches);
+    return lgOn && S.page!=='json-health' && info.mode==='auto' && !(reduced && reduced.matches);
   }
   function path(value) {
     if (info.path!==value) info.path=value;
@@ -58,20 +58,24 @@ var HNCOptics = (function () {
     clear();
   }
   function engine() {
-    if (renderer) return true;
     if (failed || !window.Hyalite || !Hyalite.supported()) return false;
+    if (renderer) return true;
     canvas=document.createElement('canvas');
     canvas.id='hnc-optics';
     canvas.hidden=true;
     canvas.setAttribute('aria-hidden','true');
     canvas.addEventListener('webglcontextlost',function(e){
-      e.preventDefault();
       if (canvas!==e.target) return;
+      e.preventDefault();
+      // GPU objects from the lost generation cannot be reused or deleted
+      // on a restored context. Only keep the canvas for its restore event.
+      renderer=texture=surface=null;
+      surfaceKey='';
       fallback(); failed=true;
     });
     canvas.addEventListener('webglcontextrestored',function(e){
       if (canvas!==e.target) return;
-      dispose(); failed=false; request();
+      dispose(); failed=false; collect();
     });
     renderer=Hyalite.create(canvas);
     if (!renderer) { failed=true; dispose(); return false; }
@@ -126,7 +130,7 @@ var HNCOptics = (function () {
     frame=0;
     if (timer || !eligible() || document.hidden) return;
     try {
-      if (surfaceNodes.some(function(pair){return !pair[0].isConnected})) collect();
+      if (!isolated && surfaceNodes.some(function(pair){return !pair[0].isConnected})) collect();
       if (!prepare()) return fallback();
       var items=[], nodes=[], signature=[lastTuning,S.wpDim];
       var clip=page && page.getBoundingClientRect();
@@ -138,7 +142,8 @@ var HNCOptics = (function () {
         if (t<1) request();
         else if (gesture.release) gesture=null;
       }
-      surfaceNodes.forEach(function(pair) {
+      var targets=isolated?[[isolated,'panel',true]]:surfaceNodes;
+      targets.forEach(function(pair) {
         var el=pair[0], kind=pair[1], fixed=pair[2];
         if (!el.isConnected || el.hidden) return;
         var rect=el.getBoundingClientRect();
@@ -158,8 +163,8 @@ var HNCOptics = (function () {
         }
         var touched=gesture && el===gesture.el;
         var item=Object.assign(field(kind),{x:rect.x,y:rect.y,w:rect.width,h:rect.height,
-          r:r,clipTop:min,clipBottom:innerHeight,energy:touched?pressure:0,
-          px:touched?gesture.x-rect.x:0,py:touched?gesture.y-rect.y:0});
+          r:r,clipTop:min,clipBottom:innerHeight,energy:isolated?power:touched?pressure:0,
+          px:touched?gesture.x-rect.x:rect.width/2,py:touched?gesture.y-rect.y:rect.height/2});
         signature.push(kind,rect.x,rect.y,rect.width,rect.height,r,min,item.energy,item.px,item.py);
         nodes.push(el);
         items.push(item);
@@ -219,7 +224,7 @@ var HNCOptics = (function () {
     if (e.target===page) settle(105);
   }
   function down(e) {
-    if (!eligible() || timer || !motionOn() || !fxOn('press')) return;
+    if (isolated || !eligible() || timer || !motionOn() || !fxOn('press')) return;
     var el=e.target.closest && e.target.closest('[data-refract]');
     if (!el || el.id==='dev-list' || visible.indexOf(el)<0 || e.target.closest('#spark')) return;
     gesture={el:el,x:e.clientX,y:e.clientY,id:e.pointerId,energy:0,time:performance.now()};
@@ -276,7 +281,7 @@ var HNCOptics = (function () {
           src='';
           wallpaper(selected);
         }
-      } else stop();
+      } else {stop();failed=false}
     }
     if (!lgOn) {path('off');return}
     var signature=[S.lgVariant,S.glassTint,JSON.stringify(params)].join('/');
@@ -307,13 +312,25 @@ var HNCOptics = (function () {
       if (page) mo.observe(page,{childList:true});
       collect();
     } else if (refresh) collect();
-    else if (changed || !renderer) request();
+    else if (changed || !renderer || surfaceNodes.some(function(pair){return !pair[0].isConnected})) request();
   }
   function tune(values) {
     Object.keys(params).forEach(function(k){
       if (values && Number.isFinite(values[k])) params[k]=Math.max(0,Math.min(k==='blur'?32:5,values[k]));
     });
     rebind(true);
+  }
+  // A single surface can be inspected on the unmodified wallpaper. Its
+  // owner supplies a frame timestamp so its transform and light stay in sync.
+  function isolate(el,value,now) {
+    isolated=el;
+    gesture=null;
+    power=Math.min(1,Math.max(0,+value||0));
+    if (!eligible()) return;
+    if (frame) cancelAnimationFrame(frame);
+    clearTimeout(timer);
+    timer=0;
+    paint(now||performance.now());
   }
   function mode(value) {
     if (value==='auto'||value==='lite') {
@@ -325,7 +342,7 @@ var HNCOptics = (function () {
   }
   function lens(energy,center) {if (lastMode && window.HNCDock) HNCDock.update(energy,center)}
   if (reduced && reduced.addEventListener) reduced.addEventListener('change',function(){rebind(true)});
-  return {tune:tune,lens:lens,rebind:rebind,wallpaper:wallpaper,mode:mode,info:info};
+  return {tune:tune,lens:lens,rebind:rebind,wallpaper:wallpaper,mode:mode,info:info,isolate:isolate};
 })();
 function rebindHyaliteTargets(g,forceRefresh,retry) { HNCOptics.rebind(!!forceRefresh,retry); }
 function refreshHyaliteTargets() { HNCOptics.rebind(true); }
