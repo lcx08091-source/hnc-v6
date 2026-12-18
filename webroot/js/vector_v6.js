@@ -185,6 +185,7 @@ function v6Svg(name, cls) {
 var V6 = (typeof window !== 'undefined' && window.HNCVectorV6 && window.HNCVectorV6.V6) || {
   subtab: LS.get('hnc6.v6_subtab', 'escort'), // 'escort' | 'host' | 'privacy' | 'troubleshoot'
   healthOpen: false,
+  dismissedHealth: '',
   advOpen: { exp: false, leash: false, thermo: false, lgCfg: false, lgGuard: false, bbNet: false },
   mutUntil: { lg: 0, express: 0, leash: 0, thermo: 0, hostFw: 0, selfCap: 0 },
   loaded: false,
@@ -2425,11 +2426,14 @@ function v6RenderHeroCardHtml() {
   var hv = v6BulkheadHumanHtml(true);
   var allOk = hv.overall.ok;
   var focus = typeof focusLayout === 'function' && focusLayout();
-  var healthKey = focus && !allOk
-    ? hv.overall.state + '-' + hv.items.map(function (it) { return it.state; }).join('-') : '';
-  // A manually collapsed warning reopens when its set of faults changes.
-  if (focus && V6.dismissedHealth !== healthKey) V6.dismissedHealth = '';
-  var showHealth = V6.healthOpen || !allOk && (!focus || !V6.dismissedHealth);
+  // Remember a manual collapse for this report, across refreshes and layouts.
+  // A new fault (including a core failure while a component is already down)
+  // or recovery invalidates that choice. The status indicator stays visible.
+  var healthKey = allOk ? '' : hv.overall.state +
+    (S.vectorSyncState !== 'unsupported' && S.coreHealthy === false ? '-core-' : '-') +
+    hv.items.map(function (it) { return it.state; }).join('-');
+  if (V6.dismissedHealth !== healthKey) V6.dismissedHealth = '';
+  var showHealth = V6.healthOpen || (!allOk && !V6.dismissedHealth);
   var hsActive = v6IsHotspotActive();
   var onlineCnt = v6OnlineClientCount();
   var hsConns = v6HotspotFlowCount();

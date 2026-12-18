@@ -127,7 +127,21 @@ async function optionalAssets(page, root, call) {
       getComputedStyle(document.querySelector('#tabbar > .tabbar-bg')).backdropFilter.includes('blur') &&
       (Hyalite.supported() ? HNCOptics.info.path === 'webgl' : HNCOptics.info.path === 'native'));
     const health = page.locator('#p-vector [data-v6-act="toggle-health"]');
+    const report = page.locator('#v6-health-drawer');
+    // The fixture hasn't reported health yet, so the first report is
+    // automatically visible. Close it before explicitly opening a report
+    // to test that the user's choice survives the late script.
+    await report.waitFor();
+    assert.equal(await health.getAttribute('aria-expanded'),'true');
+    assert.equal(await page.evaluate(() => window.HNCVectorV6.V6.healthOpen),false);
     await health.tap();
+    await report.waitFor({state:'hidden'});
+    await page.evaluate(() => window.HNCVectorV6.renderVectorPage(false));
+    await health.waitFor();
+    assert.equal(await health.getAttribute('aria-expanded'),'false');
+    assert.equal(await report.isVisible(),false);
+    await health.tap();
+    await report.waitFor();
     await page.waitForFunction(() => window.HNCVectorV6.V6.healthOpen);
     await page.evaluate(() => {
       window.savedVector = window.HNCVectorV6;
@@ -138,8 +152,12 @@ async function optionalAssets(page, root, call) {
     await page.waitForFunction(() => window.lateAssets.length === 2);
     assert(await page.evaluate(() => window.savedVector === window.HNCVectorV6 &&
       window.savedState === window.HNCVectorV6.V6 && window.savedState.healthOpen && window.savedGlass === window.Hyalite));
+    assert.equal(await report.isVisible(),true);
+    assert.equal(await health.getAttribute('aria-expanded'),'true');
     await health.tap();
     await page.waitForFunction(() => !window.HNCVectorV6.V6.healthOpen);
+    await report.waitFor({state:'hidden'});
+    assert.equal(await health.getAttribute('aria-expanded'),'false');
     assert.equal(gets[vector].length,2);
     assert.equal(gets[glass].length,3);
     for (const attempts of Object.values(gets)) {
