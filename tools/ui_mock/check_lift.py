@@ -126,6 +126,31 @@ def monochrome(page, directory):
         page.evaluate('values=>HNCOptics.tune(values)',values)
 
 
+def check_crossing(page):
+    """Cross three centers and double back without recycling the image filter.
+
+    Sample the production paint function at known positions/velocities inside
+    one held touch. Real CDP move events may skip the center entirely.
+    """
+    filtered = page.evaluate("""() => {
+        const {x, v, layout: g} = L;
+        const steps = [[.5,4],[1,5],[1.5,5],[2,5],[2.5,4],[3,3],
+                       [3.3,0],[3,-3],[2.5,-4],[2,-4],[1.5,-3],
+                       [1.095,-.4],[1.03,0],[1.095,0],[1.25,1],[1,0]];
+        try {
+            return steps.map(([position,speed]) => {
+                L.x = g.padL + position * g.w;
+                L.v = speed * g.w;
+                paintLens();
+                return getComputedStyle(lensIn.parentElement).filter.includes('dock-image');
+            });
+        } finally {
+            L.x = x; L.v = v; paintLens();
+        }
+    }""")
+    assert filtered == [True]*12 + [False, False, True, False], filtered
+
+
 def stress(page, cdp):
     """New touches while an earlier release and the search morph are in flight."""
     for route in ('apps','devices','vector','apps','devices','apps','devices'):
@@ -137,6 +162,7 @@ def stress(page, cdp):
     first = start['slots'][0]
     touch(cdp,'Start',first['x'],first['y'])
     wait(page,"L.down && L.contact>.99 && !L.raf")
+    check_crossing(page)
     for zoom in (1,1.25,1.08,1.21,1.12):
         page.evaluate('z=>HNCMotion.set({zoom:z})',zoom)
         frames(page)
@@ -148,6 +174,34 @@ def stress(page, cdp):
     touch(cdp,'Cancel')
     settled(page,'devices')
     assert page.locator('#dock-image').count()==page.locator('#dock-bend').count()==1
+
+
+def check_transparency_change(page, cdp):
+    """Turn on system contrast protection mid-gesture in either palette."""
+    slots = page.evaluate(GEOMETRY)['slots']
+    touch(cdp, 'Start', slots[0]['x'], slots[0]['y'])
+    move(page, cdp, (slots[0]['x'] + slots[1]['x']) / 2, slots[0]['y'])
+    assert page.evaluate(GEOMETRY)['filtered']
+    feature = 'prefers-reduced-transparency'
+    cdp.send('Emulation.setEmulatedMedia', {'features':[{'name':feature,'value':'reduce'}]})
+    try:
+        wait(page, "matchMedia('(prefers-reduced-transparency: reduce)').matches && !document.querySelector('#dock-image')")
+        frames(page)
+        state = page.evaluate(GEOMETRY)
+        assert not any(state[k] for k in ('bend', 'aperture', 'filtered')), state
+        layers = page.evaluate("""() => {
+            const finder = document.querySelector('#device-finder');
+            const rail = bar.querySelector('.tabbar-bg');
+            const styles = [getComputedStyle(rail), getComputedStyle(bar, '::before')];
+            if (finder.offsetWidth) styles.push(getComputedStyle(finder, '::before'));
+            return styles.map(style => style.backdropFilter);
+        }""")
+        assert all(value == 'none' for value in layers), layers
+    finally:
+        touch(cdp, 'Cancel')
+        cdp.send('Emulation.setEmulatedMedia', {'features':[]})
+    settled(page, 'devices')
+    wait(page, "document.querySelector('#dock-image feImage')")
 
 
 def check_finder(page, cdp, directory):
@@ -267,6 +321,7 @@ def run(browser, html, folder, size, mode, no_gl, extra):
     probe = monochrome(page,directory) if extra else None
     move(page,cdp,x+4*step,y)
     terminal = record('last')
+    assert not terminal['filtered'], terminal
     edge = page.locator('#device-finder').bounding_box()['x'] if layout=='focus' else page.viewport_size['width']
     tip = terminal['thumb']
     assert tip['x'] + tip['w']*.5 < edge and abs(tip['x']-x-4*step)<step*.19, terminal
@@ -297,6 +352,7 @@ def run(browser, html, folder, size, mode, no_gl, extra):
     finder = check_finder(page,cdp,directory) if layout=='focus' and extra else None
     if extra:
         stress(page,cdp)
+        check_transparency_change(page,cdp)
         # Lite disables all optical renderers. The moving mask should
         # still expose both filled symbols and the five keyboard targets.
         page.evaluate("HNCOptics.mode('lite')")

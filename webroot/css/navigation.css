@@ -136,8 +136,6 @@
   --nav-density: .61;
   --dock-soft: 8.5px;
   --dock-pad: 13px;
-  --rail-fill: rgb(var(--nav-tone) /
-    calc((var(--nav-density) + .22 * var(--gx-up, 0) - .14 * var(--gx-dn, 0)) * var(--glass-opacity, 1)));
   /* Compress only the rail's backdrop. Lift deep shadows behind dark
      type without blanketing the whole wallpaper or the reading plane. */
   --rail-filter: blur(var(--dock-soft)) saturate(1.32) contrast(.72) brightness(1.18);
@@ -148,7 +146,11 @@
     0 1px 3px rgb(11 18 27 / calc(.06 * var(--shade-factor, 1))),
     0 4px 16px -3px rgb(11 18 27 / calc(.14 * var(--shade-factor, 1)));
 }
-:root[data-theme="dark"][data-glass="liquid"] {
+:root[data-glass=liquid], [data-glass=liquid] #appearance-tint {
+  --rail-fill: rgb(var(--nav-tone) /
+    calc((var(--nav-density) + .22 * var(--gx-up, 0) - .14 * var(--gx-dn, 0)) * var(--glass-opacity, 1)));
+}
+:root:where([data-theme="dark"])[data-glass="liquid"] {
   --nav-ink: #fff;
   --nav-tone: 26 26 29;
   --nav-density: .68;
@@ -184,7 +186,7 @@
 [data-glass="liquid"] .tabbar-bg {
   inset: calc(-1 * var(--dock-pad));
   clip-path: inset(var(--dock-pad) round 99px);
-  background: var(--rail-fill);
+  background: var(--edit-fill, var(--rail-fill));
   -webkit-backdrop-filter: var(--rail-filter);
   backdrop-filter: var(--rail-filter);
 }
@@ -199,7 +201,7 @@
 }
 [data-glass="liquid"] .lens {
   z-index: 1;
-  border-radius: var(--cap, 24px) / 50%;
+  border-radius: var(--dock-cap, 24px) / 50%;
   --load: clamp(0, var(--contact, 0), 1);
   --lift-shadow: calc(var(--load) * var(--shade-factor, 1));
   background: rgb(var(--seat-tone) /
@@ -252,19 +254,31 @@
 }
 [data-glass="liquid"] .tab .dot { background: #ff424e; left: calc(50% + 9px) }
 [data-glass="liquid"] .tab-ic { width: 22px; height: 22px }
+/* Coordinates belong only to the two mask owners. A drag would otherwise
+   invalidate inherited style on the full SVG strips at every frame.
+   Engines without @property use the same mask with normal inheritance. */
+@property --dock-cap { syntax: "*"; inherits: false; initial-value: 24px }
+@property --dock-cap-x { syntax: "*"; inherits: false; initial-value: 0px }
+@property --dock-cap-y { syntax: "*"; inherits: false; initial-value: 0px }
+@property --dock-cap-l { syntax: "*"; inherits: false; initial-value: 0px }
+@property --dock-cap-r { syntax: "*"; inherits: false; initial-value: 0px }
+@property --dock-cap-mid { syntax: "*"; inherits: false; initial-value: 0px }
+@property --dock-cap-size { syntax: "*"; inherits: false; initial-value: ellipse 0px 0px }
+@property --dock-outside { syntax: "*"; inherits: false; initial-value: none }
+
 /* During lift the three intersecting masks remove the precise capsule
    from the normal strip. Unlike clip-path, a mask doesn't remove hit
    regions. Visible ink in the gap comes from the inert strip below. */
 [data-glass="liquid"] .projecting .tabs {
-  --cap-size: ellipse var(--cap-x) var(--cap-y);
+  --dock-cap-size: ellipse var(--dock-cap-x) var(--dock-cap-y);
   --lip: transparent 99%, #000 100%;
-  --outside: radial-gradient(var(--cap-size) at var(--cap-l) var(--cap-mid), var(--lip)),
-             radial-gradient(var(--cap-size) at var(--cap-r) var(--cap-mid), var(--lip)),
-             linear-gradient(90deg, #000 var(--cap-l), transparent var(--cap-l),
-                                    transparent var(--cap-r), #000 var(--cap-r));
-  -webkit-mask-image: var(--outside);
+  --dock-outside: radial-gradient(var(--dock-cap-size) at var(--dock-cap-l) var(--dock-cap-mid), var(--lip)),
+             radial-gradient(var(--dock-cap-size) at var(--dock-cap-r) var(--dock-cap-mid), var(--lip)),
+             linear-gradient(90deg, #000 var(--dock-cap-l), transparent var(--dock-cap-l),
+                                    transparent var(--dock-cap-r), #000 var(--dock-cap-r));
+  -webkit-mask-image: var(--dock-outside);
   -webkit-mask-composite: source-in;
-  mask-image: var(--outside);
+  mask-image: var(--dock-outside);
   mask-composite: intersect;
 }
 [data-glass="liquid"] .projecting .lens-projection {

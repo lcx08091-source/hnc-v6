@@ -18,8 +18,7 @@
   --sub-rgb:23 24 32;--depth:19 22 30;--sheet-on:var(--ink-on-brand);--glass-ink:#141519;
   --input:rgb(var(--sub-rgb)/.066);--stroke:rgb(var(--sub-rgb)/.095);
   --divider:rgb(var(--sub-rgb)/.105);--lg-sub:var(--input);
-  --card-solid:#fbfbfc;--tone-delta:calc(.34 * var(--gx-up,0) - .235 * var(--gx-dn,0));
-  --density:calc((var(--volume) + var(--tone-delta)) * var(--glass-opacity,1));
+  --card-solid:#fbfbfc;
   --card:rgb(var(--glass-rgb)/var(--density));--card-bg:var(--card);
   --card-2:rgb(var(--glass-rgb)/calc(var(--density) + .17));
   --elevation:calc(.145 * var(--shade-factor,1));
@@ -31,7 +30,6 @@
   --scrim:rgb(22 22 26/.22);
   --lg-control-ink:#131418;--lg-thumb:rgb(255 255 255/.84);--lg-thumb-ink:var(--ink-brand);
   --lg-filter-base:.41;--lg-busy-boost:.14;
-  --lg-control:rgb(var(--glass-rgb)/calc((var(--lg-filter-base) + var(--lg-filter-lift,0) + var(--lg-finish,0) + var(--tone-delta)*.72) * var(--glass-opacity,1)));
   --lg-digits:"HNC Readout",var(--font);
   --lg-blend:#9093a0;--lg-quiet:#bfc1cb
 }
@@ -46,7 +44,6 @@
   --text-1:#f7f7f8;--text-2:#dcdddf;--text-3:#bfc0c6;--text-4:#b4b5bf72;
   --plot-opacity:.27;--glass-ink:#fbfbfc;--card-solid:#1d1d20;
   --input:rgb(var(--sub-rgb)/.096);--divider:rgb(var(--sub-rgb)/.13);
-  --tone-delta:calc(-.015 + .35 * var(--gx-up,0) - .215 * var(--gx-dn,0));
   --lg-control-ink:#fafafa;--lg-thumb:rgb(148 194 255/.235);--lg-thumb-ink:#f6faff;
   --lg-filter-base:.48;--lg-busy-boost:.065;
   --lg-blend:#3b3d46;--lg-quiet:#282a32;
@@ -58,7 +55,6 @@
 :root[data-glass=liquid][data-theme=dark] #hnc-wallpaper .wp-scrim {background:rgb(0 0 0 / var(--lg-night-dim,var(--wp-dim,0)))}
 :root[data-glass=liquid][data-has-wp="1"] {
   --adapt:max(var(--lg-scrub,.012),var(--lg-balance,.012));
-  --density:calc((var(--volume) + var(--tone-delta) + var(--adapt,.012)) * var(--glass-opacity,1));
   --lg-filter-lift:calc(.055 + var(--lg-busy-boost)*var(--lg-complexity,.55));
   --lg-scrub:calc(.24 * var(--lg-complexity,.55));
   --lg-blend:var(--lg-sky,#a7acb5);--lg-quiet:var(--lg-ground,#b4b5bd)
@@ -101,42 +97,55 @@
 [data-glass=liquid] .mesh {background:var(--bg)}
 #hnc-optics {position:fixed;inset:0;pointer-events:none;z-index:-1;width:100%;height:100%}
 [data-glass=liquid] .breathe{animation:none}
-[data-glass=liquid] {
-  --transmit:saturate(var(--glass-sat,1.08)) brightness(var(--glass-light,1));
+/* The range control evaluates the same palette as the document. While
+   scrubbing, only the actual visible materials receive these values.
+   Their contents never inherit a changing property on every input. */
+@property --edit-fill {syntax:"*";inherits:false}
+@property --edit-micro {syntax:"*";inherits:false}
+:root[data-glass=liquid], [data-glass=liquid] #appearance-tint {
+  --tone-delta:calc(.34 * var(--gx-up,0) - .235 * var(--gx-dn,0));
+  --density:calc((var(--volume) + var(--tone-delta) + var(--adapt,0)) * var(--glass-opacity,1));
+  --lg-control:rgb(var(--glass-rgb)/calc((var(--lg-filter-base) + var(--lg-filter-lift,0) + var(--lg-finish,0) + var(--tone-delta)*.72) * var(--glass-opacity,1)));
+  --reading:rgb(var(--glass-rgb)/min(.94,calc(var(--density) + .18 * var(--glass-opacity,1))));
   --micro:blur(var(--microblur,1.6px)) var(--transmit);
   --read-blur:blur(var(--listblur,2.46px)) var(--transmit);
-  /* Temper highlights and deep shadows when this browser must sample
-     the backdrop natively. Never apply this on top of a shader window. */
+  /* Unprojected controls and extra columns use the native backdrop.
+     Keep exposure local to that pass, never on a shader window. */
   --native-adjust:calc(var(--gx-dn,0) * var(--glass-opacity,1));
   --native-exposure:contrast(calc(1 - .47 * var(--native-adjust))) brightness(calc(1 + .30 * var(--native-adjust)));
+  --native-control:var(--micro) var(--native-exposure);
+  --native-reading:var(--read-blur) var(--native-exposure);
+}
+:root[data-glass=liquid][data-theme=dark], [data-glass=liquid][data-theme=dark] #appearance-tint {
+  --tone-delta:calc(-.015 + .35 * var(--gx-up,0) - .215 * var(--gx-dn,0));
+  --native-exposure:brightness(calc(1 - .41 * var(--native-adjust)))
+}
+[data-glass=liquid] {
+  --transmit:saturate(var(--glass-sat,1.08)) brightness(var(--glass-light,1));
   --regular:blur(calc(4px + var(--microblur,1.6px))) var(--transmit);
   --lip:inset 0 .65px .45px rgba(255,255,255,.23),inset 0 -.7px .6px rgb(var(--depth)/.11);
   --clear:rgb(var(--glass-rgb)/max(0,calc(var(--density) - .10 * var(--gx-dn,0) * var(--glass-opacity,1))));
-  --reading:rgb(var(--glass-rgb)/min(.94,calc(var(--density) + .18 * var(--glass-opacity,1))));
   --data:rgb(var(--glass-rgb)/min(.96,calc(var(--density) + .285 * var(--glass-opacity,1))))
-}
-[data-theme=dark][data-glass=liquid] {
-  --native-exposure:brightness(calc(1 - .41 * var(--native-adjust)))
 }
 [data-glass=liquid] .glass {border:0;background:var(--lg-paper,var(--data))}
 /* One tint across tools at rest and under pressure. The rail's own glass
    controls foreground contrast, independently of the content behind it. */
 [data-glass=liquid] :is(.sample,.top-tools,.device-actions,.page .search,.device-query .dd-btn,.quick-pills) {
   --subtle:var(--lg-control-ink);--readout:var(--lg-control-ink);
-  color:var(--lg-control-ink);background:var(--lg-control);box-shadow:var(--lip),var(--shadow)
+  color:var(--lg-control-ink);background:var(--edit-fill,var(--lg-control));box-shadow:var(--lip),var(--shadow)
 }
 [data-glass=liquid] .top-tools .hbtn {color:inherit}
 /* Optical state controls sampling only. Keep the same ink and tint with
    WebGL, while scrolling, on a context loss and in lightweight mode. */
 [data-glass=liquid] :where(.ahero,.app-cat-card,#v6-hero-card,.pu,.tool-rack,.scard-stack).glass {
-  background:var(--lg-paper,var(--reading))
+  background:var(--lg-paper,var(--edit-fill,var(--reading)))
 }
 [data-glass=liquid]:where(:not([data-lg-scope=controls],.lowfx,[data-optics-lite])) :where(#dev-list,#dev-side,.app-cat-card,#v6-hero-card,.pu,.tool-rack,.scard-stack):not([data-refract]) {
-  -webkit-backdrop-filter:var(--read-blur) var(--native-exposure);backdrop-filter:var(--read-blur) var(--native-exposure)
+  -webkit-backdrop-filter:var(--edit-micro,var(--native-reading));backdrop-filter:var(--edit-micro,var(--native-reading))
 }
 [data-glass=liquid]:where(:not([data-lg-scope=controls])) :where(.net-overview,.ahero):not([data-refract]),
 [data-glass=liquid] :where(.top-tools,.sample,.search,.device-query .dd-btn,.quick-pills,.device-actions,.seg:not(.small)):not([data-refract]) {
-  -webkit-backdrop-filter:var(--micro) var(--native-exposure);backdrop-filter:var(--micro) var(--native-exposure)
+  -webkit-backdrop-filter:var(--edit-micro,var(--native-control));backdrop-filter:var(--edit-micro,var(--native-control))
 }
 [data-glass=liquid] :is(.sheet,.v6-drawer,.dd-menu,.toast,.undo-pill) {
   -webkit-backdrop-filter:var(--regular);backdrop-filter:var(--regular)
@@ -171,8 +180,22 @@
   --annotation:rgb(var(--glass-rgb)/calc(var(--lg-scrub,0) * var(--glass-opacity,1)));
   background:linear-gradient(var(--annotation),transparent 38%,transparent 57%,var(--annotation)),var(--clear)
 }
-[data-glass=liquid] .net-rates {gap:8px;margin-top:20px;margin-bottom:9px}
-[data-glass=liquid] .net-readout b.num[id] {font:535 clamp(28px,10vw,46px)/1.16 var(--lg-digits);font-variant-numeric:tabular-nums;letter-spacing:-.022em}
+[data-glass=liquid] .net-rates {
+  --rate-size:clamp(28px,10vw,46px);--unit-space:36px;
+  gap:8px;margin-top:20px;margin-bottom:9px
+}
+/* Size against the readout, including in split view. Keep the chart
+   anchored while the figures grow from 99.99 to 100.00 MB/s. */
+[data-glass=liquid] .net-readout {
+  container-type:inline-size;flex:1 1 auto;min-width:0;
+  min-height:calc(var(--rate-size) * 1.16);align-content:center
+}
+[data-glass=liquid] .net-rates>div:first-child .net-readout {padding-inline-end:6px}
+[data-glass=liquid] .net-readout b.num[id] {
+  font:535 var(--rate-size)/1.16 var(--lg-digits);
+  font-size:min(var(--rate-size),calc((100cqi - var(--unit-space)) / var(--rate-em,2.81)));
+  font-variant-numeric:tabular-nums;letter-spacing:-.022em
+}
 [data-glass=liquid] .net-readout small{font-size:12px;margin-left:1px;font-weight:510}
 [data-glass=liquid] .net-label{font-size:13px;gap:4px;font-weight:620}
 [data-glass=liquid] .net-label svg{width:15px;height:15px}
@@ -342,6 +365,11 @@
 [data-glass=liquid] .hbar i {border-radius:9px}
 [data-glass=liquid] .tool-rack button:not([hidden]) {min-height:56px}
 [data-glass=liquid] .scard-stack {border-radius:var(--r-lg);box-shadow:var(--shadow)}
+/* Keep preset swatches legible as the pane behind them changes density.
+   Follow the recipe and global opacity without a second tint animation. */
+[data-glass=liquid][data-lg-scope=full] [data-foldkey=scard-look] {
+  --card-2:rgb(var(--glass-rgb)/calc(.17 + var(--volume) * var(--glass-opacity,1)))
+}
 [data-glass=liquid] .scard-stack>.scard{background:none;box-shadow:none;border-radius:0}
 [data-glass=liquid] .scard-h>.gi {color:var(--ink-brand)}
 [data-glass=liquid] .set-lv-hd {font-size:17px}
@@ -421,7 +449,7 @@
 [data-glass=liquid] :is(.btn.pri,.chip.on) {background:var(--ink-brand);color:var(--sheet-on);border-color:transparent}
 [data-glass=liquid] .btn.sec {background:var(--input);color:var(--ink-brand);border:0}
 [data-glass=liquid] .seg {
-  background:var(--lg-control,var(--reading));border:0;border-radius:35px;
+  background:var(--edit-fill,var(--lg-control,var(--reading)));border:0;border-radius:35px;
   box-shadow:var(--lip),var(--shadow)
 }
 [data-glass=liquid] :is(.glass .seg,.seg.small,.sheet .seg) {
@@ -584,7 +612,7 @@
   background:var(--lg-paper);color:var(--lg-info);padding:12px 16px;border-radius:var(--r-md)
 }
 [data-glass=liquid] .set-top-meta .linkish {
-  background:var(--lg-control);color:var(--lg-control-ink);box-shadow:var(--lip),var(--shadow);border-radius:28px;padding-inline:12px
+  background:var(--edit-fill,var(--lg-control));color:var(--lg-control-ink);box-shadow:var(--lip),var(--shadow);border-radius:28px;padding-inline:12px
 }
 [data-glass=liquid][data-lg-scope=controls] .set-lv-sec {
   gap:0;background:var(--lg-paper);border-radius:var(--panel-radius)
@@ -641,7 +669,9 @@
 [data-glass=liquid][data-lg-head=light] #sig-pill {--rf-good:#005538;--rf-fair:#734000;--rf-poor:#992136}
 
 [data-glass=liquid][data-wp-ready] :is(.wrap,.subview,.set-lv-sec,.cols>div)>:is(div.sec,.set-lv-hd,.set-top-meta,.dsec,.foot) {
-  background:var(--lg-paper,var(--reading));color:var(--text-1);border-radius:var(--r-md);padding:8px 13px;backdrop-filter:var(--lg-surface-filter,var(--micro));-webkit-backdrop-filter:var(--lg-surface-filter,var(--micro))
+  background:var(--lg-paper,var(--edit-fill,var(--reading)));color:var(--text-1);border-radius:var(--r-md);padding:8px 13px;
+  -webkit-backdrop-filter:var(--lg-surface-filter,var(--edit-micro,var(--micro)));
+  backdrop-filter:var(--lg-surface-filter,var(--edit-micro,var(--micro)))
 }
 /* The title belongs to the wallpaper plane, like the device heading.
    Feather only behind the glyphs. Keep each pane's ink during a glide. */
@@ -673,7 +703,7 @@
 @media(max-width:390px) {
  [data-glass=liquid] .header{gap:5px}
  [data-glass=liquid] .net-overview{padding-inline:17px}
- [data-glass=liquid] .net-readout b.num[id]{font-size:clamp(27px,9.7vw,38px)}
+ [data-glass=liquid] .net-rates{--rate-size:clamp(27px,9.7vw,38px)}
  [data-glass=liquid] .dev-h{gap:9px;padding-inline:13px}
  [data-glass=liquid] .dev-h .av{width:39px;height:39px}
  [data-glass=liquid] .quick-pills .qpill{padding-inline:2px;gap:2px}
@@ -692,7 +722,7 @@
  [data-glass=liquid] .brand-title{font-size:18px}
  [data-glass=liquid] .device-heading h2{font-size:17px}
  [data-glass=liquid] .net-overview{padding-inline:14px}
- [data-glass=liquid] .net-rates{margin-top:12px}
+ [data-glass=liquid] .net-rates{margin-top:12px;--unit-space:31px}
  [data-glass=liquid] .net-overview #fresh{font-size:10px}
  [data-glass=liquid] .net-online>span:last-child{font-size:11px}
  [data-glass=liquid] .net-readout small{font-size:10px}
@@ -747,8 +777,7 @@
 }
 @media(max-height:500px) {
  [data-glass=liquid] .header{min-height:46px;padding-block:6px 0}
- [data-glass=liquid] .net-rates{margin:4px 0}
- [data-glass=liquid] .net-readout b.num[id]{font-size:26px}
+ [data-glass=liquid] .net-rates{margin:4px 0;--rate-size:26px}
 }
 @media(max-height:500px) and (min-width:600px) {
  [data-glass=liquid] .net-rates>div{display:flex;align-items:center;gap:10px}

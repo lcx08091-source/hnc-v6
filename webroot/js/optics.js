@@ -4,7 +4,7 @@
 var lgOn = false;
 var HNCOptics = (function () {
   var root = document.documentElement;
-  var info = { path:'off', mode:'auto', draws:0, uploads:0, windows:0, quality:1, gpuStatus:'' };
+  var info = { path:'off', mode:'auto', draws:0, uploads:0, windows:0, quality:1, outputScale:1, gpuStatus:'' };
   var params = { blur:2, thickness:1, refraction:1, dispersion:1, highlight:1,
     fresnel:1, edge:1, saturation:1, brightness:1, curvature:1, opacity:1 };
   // CSS px: bevel, thickness, blur relative to 2px, channel split, light.
@@ -269,14 +269,90 @@ var HNCOptics = (function () {
     info.quality=Math.round(motion.q*100)/100;
     return info.quality;
   }
+  // During a continuous appearance edit, keep full spectral sampling and
+  // only limit the output size of the large wallpaper windows. The slider,
+  // text, the photograph itself and the native dock are compositor layers.
+  var adjustTimer=0, editScale=1, tintInput=null, tintWindows=[];
+  // Keep changing variables off :root during the gesture. Reading the
+  // range's computed palette once per paint lets the same CSS expressions
+  // drive these surfaces and the final document, including custom recipes.
+  function startTint(input) {
+    tintInput=input;
+    function add(selector,token,soft) {
+      document.querySelectorAll(selector).forEach(function(el) {
+        tintWindows.push({el:el,token:token,soft:soft});
+      });
+    }
+    add('.sample,.top-tools,#p-settings .settings-query,#p-settings .settings-anchor .set-top-meta>.seg',
+        '--lg-control','--native-control');
+    add('#p-settings .settings-anchor .set-top-meta>.linkish','--lg-control');
+    add('.tabbar-bg','--rail-fill');
+    add('#p-settings .scard-stack.glass,#p-settings .tool-rack.glass','--reading','--native-reading');
+    add('#p-settings .set-lv-hd,#p-settings .wrap>.foot','--reading','--micro');
+    add('#p-settings .focus-settings.focus-surface','--focus-tint','--read-blur');
+  }
+  function paintTint() {
+    if (!tintInput.isConnected || S.page!=='settings') return endAdjustment();
+    var tint=glassTintVars(S.glassTint);
+    tintInput.style.setProperty('--gx-up',tint.up.toFixed(3));
+    tintInput.style.setProperty('--gx-dn',tint.dn.toFixed(3));
+    tintInput.style.setProperty('--microblur',field('panel').blur.toFixed(2)+'px');
+    tintInput.style.setProperty('--listblur',field('list').blur.toFixed(2)+'px');
+    var style=getComputedStyle(tintInput), fills={};
+    tintWindows.forEach(function(win) {
+      if (!(win.token in fills)) fills[win.token]=style.getPropertyValue(win.token);
+      if (win.soft && !(win.soft in fills)) fills[win.soft]=style.getPropertyValue(win.soft);
+    });
+    tintWindows.forEach(function(win) {
+      win.el.style.setProperty('--edit-fill',fills[win.token]);
+      if (win.soft) win.el.style.setProperty('--edit-micro',fills[win.soft]);
+    });
+  }
+  function endAdjustment() {
+    clearTimeout(adjustTimer);
+    adjustTimer=0;
+    editScale=1;
+    if (!tintInput) return;
+    ['--gx-up','--gx-dn','--microblur','--listblur'].forEach(function(k){tintInput.style.removeProperty(k)});
+    tintWindows.forEach(function(win) {
+      win.el.style.removeProperty('--edit-fill');
+      if (win.soft) win.el.style.removeProperty('--edit-micro');
+    });
+    tintInput=null;
+    tintWindows=[];
+    applyGlassTint(S.glassTint);
+  }
+  function adjust(kind,continuous,input) {
+    if (!eligible() || isolated || document.hidden) return false;
+    var local=continuous && input && input.id==='appearance-tint' &&
+      S.page==='settings' && window.CSS && CSS.registerProperty &&
+      (info.path==='webgl'||info.path==='webgpu');
+    if (tintInput && (!local || input!==tintInput)) endAdjustment();
+    if (local && !tintInput) startTint(input);
+    clearTimeout(adjustTimer);
+    editScale=1;
+    if (continuous && root.dataset.lgScope!=='controls') {
+      // Blur additionally rebuilds the source texture at each radius.
+      editScale=kind==='blur' ? .42 : .65;
+    }
+    if (editScale<1 || local) {
+      adjustTimer=setTimeout(function(){endAdjustment();request()},150);
+    }
+    // Blurs request a paint when the raster changes. A discrete commit
+    // of the same radius cancels the timer but still needs full resolution.
+    if (kind!=='blur' || (!continuous && info.outputScale<1)) request();
+    return !!local;
+  }
   function paint(now) {
     frame=0;
     if (!eligible() || document.hidden) return;
     try {
+      if (tintInput) paintTint();
       if (!isolated && surfaceNodes.some(function(pair){return !pair[0].isConnected})) collect();
       if (!prepare()) return fallback();
       var sliding=!isolated && page && page.hasAttribute('data-glide');
-      var items=[], nodes=[], signature=[lastTuning,info.dim];
+      var limit=isolated || root.dataset.lgScope==='controls' ? 1 : editScale;
+      var items=[], nodes=[], signature=[lastTuning,info.dim,limit,S.glassTint];
       var clip=page && page.getBoundingClientRect();
       if (clip && !isolated) backdropEdge(clip.top);
       var pressure=0;
@@ -331,7 +407,7 @@ var HNCOptics = (function () {
       // Continue following the geometry even at maximum scroll speed.
       var sig=geometry+'@'+Math.max(.10,quality);
       if (sig!==key) {
-        renderer.draw(items,quality);
+        info.outputScale=renderer.draw(items,quality,limit);
         key=sig; info.draws++;
       }
       visible.forEach(function(el){if(nodes.indexOf(el)<0)el.removeAttribute('data-refract')});
@@ -421,6 +497,7 @@ var HNCOptics = (function () {
   }
   function visibility() {
     if (document.hidden) {
+      endAdjustment();
       loseContact();
       if (frame) cancelAnimationFrame(frame);
       frame=0;
@@ -447,6 +524,7 @@ var HNCOptics = (function () {
     document.addEventListener('pointercancel',up,true);
   }
   function stop() {
+    endAdjustment();
     if (frame) cancelAnimationFrame(frame);
     generation++; gpuFailed=gpuPending=false;
     info.gpuStatus='';
@@ -555,7 +633,7 @@ var HNCOptics = (function () {
   }
   function lens(contact,center) {if (lastMode && window.HNCDock) HNCDock.update(contact,center)}
   if (reduced && reduced.addEventListener) reduced.addEventListener('change',function(){rebind(true)});
-  return {tune:tune,lens:lens,rebind:rebind,wallpaper:wallpaper,mode:mode,info:info,isolate:isolate};
+  return {tune:tune,lens:lens,adjust:adjust,rebind:rebind,wallpaper:wallpaper,mode:mode,info:info,isolate:isolate};
 })();
 function rebindHyaliteTargets(g,forceRefresh,retry) { HNCOptics.rebind(!!forceRefresh,retry); }
 function refreshHyaliteTargets() { HNCOptics.rebind(true); }
@@ -590,6 +668,11 @@ var HNCDock = (function () {
   function applyMaps() {
     svg.querySelector('#dock-bend feImage').setAttribute('href', currentMap.backdrop);
     svg.querySelector('#dock-image feImage').setAttribute('href', currentMap.rim);
+    // At low pixel ratios a fixed .26 CSS px can round to no sampling.
+    // Smooth the displaced contour at subpixel scale. The central ray
+    // stays sharp, as do the five original icons and their hit targets.
+    var sigma = Math.min(.61, Math.max(.26, .74 / (window.devicePixelRatio || 1)));
+    svg.querySelector('#dock-image feGaussianBlur').setAttribute('stdDeviation', sigma.toFixed(3));
   }
   function configure() {
     function stage(id, contents) {
@@ -599,7 +682,7 @@ var HNCDock = (function () {
     var separate = Math.min(split * 1.95, amplitude * .22);
     // The unused blue channel of the second field marks high-curvature
     // pixels. Only these need anti-aliasing after the displacement pass.
-    var rimAA = '<feGaussianBlur stdDeviation=".26" result="aa"/>' +
+    var rimAA = '<feGaussianBlur result="aa"/>' +
       '<feColorMatrix in="normals" values="0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0 0" result="edge"/>' +
       '<feComposite in="' + (separate ? 'sharp' : 'ray') + '" in2="edge" operator="out" result="center"/>' +
       '<feComposite in="aa" in2="edge" operator="in"/>' +

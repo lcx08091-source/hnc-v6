@@ -224,7 +224,7 @@ function layoutLens() {
   var g = tabGeom(), before = L.layout;
   L.layout = g;
   lens.style.width = g.w + 'px';
-  lens.style.setProperty('--cap', Math.min(g.w, g.h) * .5 + 'px');
+  lens.style.setProperty('--dock-cap', Math.min(g.w, g.h) * .5 + 'px');
   lensIn.style.width = g.totalW + 'px';
   if (!before || (!L.down && !L.raf)) {
     L.x = L.tx = g.padL + Math.max(0, ORDER.indexOf(S.page)) * g.w;
@@ -251,14 +251,14 @@ function projectTabs(g, rel, y, sx, sy, press) {
   // The rail can narrow while the search button enters. In screen
   // coordinates keep both end caps circular as the waist lengthens.
   var r = Math.min(g.w, g.h * sy / sx) * .5, cx = rel + g.w * .5;
-  lens.style.setProperty('--cap', r.toFixed(2) + 'px');
+  lens.style.setProperty('--dock-cap', r.toFixed(2) + 'px');
   var capX = r * sx, gap = (g.w * .5 - r) * sx;
   var cut = tabsEl.style;
-  cut.setProperty('--cap-x', capX.toFixed(2) + 'px');
-  cut.setProperty('--cap-y', (g.h * .5 * sy).toFixed(2) + 'px');
-  cut.setProperty('--cap-l', (cx - gap).toFixed(2) + 'px');
-  cut.setProperty('--cap-r', (cx + gap).toFixed(2) + 'px');
-  cut.setProperty('--cap-mid', (g.h * .5 + y).toFixed(2) + 'px');
+  cut.setProperty('--dock-cap-x', capX.toFixed(2) + 'px');
+  cut.setProperty('--dock-cap-y', (g.h * .5 * sy).toFixed(2) + 'px');
+  cut.setProperty('--dock-cap-l', (cx - gap).toFixed(2) + 'px');
+  cut.setProperty('--dock-cap-r', (cx + gap).toFixed(2) + 'px');
+  cut.setProperty('--dock-cap-mid', (g.h * .5 + y).toFixed(2) + 'px');
   lensIn.style.transform = 'translate3d(' + (g.w * .5 - cx / sx).toFixed(3) +
     'px,' + (-y / sy).toFixed(3) + 'px,0) scale(' + (1 / sx).toFixed(5) + ',' + (1 / sy).toFixed(5) + ')';
   lensIn.style.setProperty('--zoom', (1 + press * (motionParams.zoom - 1)).toFixed(4));
@@ -293,14 +293,21 @@ function paintLens() {
   // displacement filter. Reduced motion keeps this path during input.
   var projecting = dynamic && canCutLens && (press > .012 || Math.abs(rel - L.index * g.w) > .1);
   bar.classList.toggle('projecting', !!projecting);
-  // A settled long-press has no glyph crossing the lip. Keep those SVGs
-  // vector sharp and avoid a second offscreen surface in that state.
-  var gap = Math.abs(rel / g.w - Math.round(rel / g.w));
-  lens.classList.toggle('crossing', !!projecting && gap > .12);
+  // Hold the refraction surface while passing a slot center, including a
+  // fast reversal. Release only after the lens settles close to a glyph,
+  // so a long press still shows sharp SVGs without an offscreen pass.
+  // At the end stops the glass can shift away from an adjacent search
+  // button. Do not mistake that stationary offset for continued travel.
+  var slot = Math.round(rel / g.w);
+  var gap = Math.abs(rel / g.w - slot);
+  var traveling = gap > .075 && Math.abs(L.x - g.padL - slot * g.w) > g.w * .075;
+  var bend = gap > .12 || (lens.classList.contains('crossing') &&
+    (traveling || Math.abs(L.v) > g.w * 1.25));
+  lens.classList.toggle('crossing', !!projecting && bend);
   if (liquid) {
     lens.style.setProperty('--contact', press.toFixed(3));
     if (projecting) projectTabs(g, rel, y, sx, sy, press);
-    else lens.style.setProperty('--cap', Math.min(g.w, g.h) * .5 + 'px');
+    else lens.style.setProperty('--dock-cap', Math.min(g.w, g.h) * .5 + 'px');
     if (window.HNCOptics) HNCOptics.lens(press, press ? {
       x: x + g.w * .5, y: y, rx: g.w * sx * .495, ry: g.h * sy * .495
     } : null);
@@ -2629,7 +2636,7 @@ function syncAppearanceRange(key, value) {
 }
 document.addEventListener('input', function (event) {
   var input = event.target;
-  if (input.id === 'appearance-tint') setGlassTint(input.value, true);
+  if (input.id === 'appearance-tint') setGlassTint(input.value, true, input);
   if (input.id === 'appearance-blur') setWpBlur(input.value, true);
   if (input.id === 'appearance-dim') setWpDim(input.value, true);
 });
@@ -2696,17 +2703,17 @@ function toggleClearLook() {
   syncLookPicker();
   syncWallState();
 }
-function setGlassTint(rawVal, continuous) {
+function setGlassTint(rawVal, continuous, input) {
   if (+rawVal !== 0) lastClearLook = null;
   var v = clamp(Math.round(num(rawVal, 50)), 0, 100);
   S.glassTint = v;
   if (typeof syncWallState === 'function') syncWallState();
   syncAppearanceRange('tint', v);
   LS.set('hnc6.glass_tint', String(v));
-  applyGlassTint(v);
+  if (typeof HNCOptics === 'undefined' || !HNCOptics.adjust('tint', continuous, input)) applyGlassTint(v);
   var lbl = glassTintLabel(v);
   var lb = $('#glass-tint-v');
-  if (lb) lb.textContent = lbl;
+  if (lb && lb.textContent !== lbl) lb.textContent = lbl;
   $$('#glass-tint [data-gx-tint]').forEach(function (b) {
     var on = glassTintLabel(num(b.getAttribute('data-gx-tint'), 50)) === lbl;
     b.classList.toggle('on', on);
@@ -2744,6 +2751,7 @@ function setWpBlur(rawVal, continuous, fromStyle, silent) {
   if (typeof syncWallState === 'function') syncWallState();
   syncAppearanceRange('blur', v);
   syncWpNumericVars();
+  if (typeof HNCOptics !== 'undefined') HNCOptics.adjust('blur', continuous && !fromStyle);
   if (!fromStyle) {
     S.wpBlurManual = true;
     clearTimeout(S._wpBlurT);
@@ -2771,7 +2779,7 @@ function setWpDim(rawVal, continuous, silent) {
   S.wpDim = v;
   if (v) lastClearLook = null;
   if (typeof syncWallState === 'function') syncWallState();
-  if (typeof window !== 'undefined' && window.HNCOptics) HNCOptics.rebind(true);
+  if (typeof HNCOptics !== 'undefined') HNCOptics.adjust('dim', continuous);
   syncAppearanceRange('dim', v);
   syncWpNumericVars();
   clearTimeout(S._wpDimT);
@@ -2790,6 +2798,7 @@ function setWpDim(rawVal, continuous, silent) {
 }
 // Flush committed gestures before the document can be frozen by the browser.
 document.addEventListener('change', function (e) {
+  if (e.target.id === 'appearance-tint' && window.HNCOptics) HNCOptics.adjust('tint', false);
   if (e.target.id === 'appearance-dim') {
     clearTimeout(S._wpDimT);
     LS.set('hnc6.wp_dim', String(S.wpDim));

@@ -11,6 +11,11 @@
 .settings-anchor { display:contents }
 .focus-settings .set-top-bar {gap:0}
 [data-layout=focus][data-glass=liquid] .focus-settings { overflow:hidden;padding:8px 0 }
+/* The reading surface owns its control fill. Moving the glass slider
+   should not animate the backgrounds of all twenty neighboring presets. */
+[data-layout=focus][data-glass=liquid][data-lg-scope=controls] .focus-settings {
+  --card-2:var(--focus-fill)
+}
 [data-layout=focus][data-glass=liquid] #p-settings .focus-settings :is(.tool-rack,.scard-stack,.set-lv-sec) {
   background:none;
   border-radius:0;

@@ -290,12 +290,16 @@ const cases = {
   // 读取配方基值与亮暗修正系数，验证 0–100 每个档位的实际梯度及覆盖顺序。
   liquid_tint_css() {
     const css = fs.readFileSync(liquidcss, 'utf8').replace(/\/\*[\s\S]*?\*\/|[\s"']/g, '');
-    const rule = suffix => {
-      const selector = ':root[data-glass=liquid]' + suffix;
-      const block = css.split(selector + '{')[1];
-      if (!block) throw Error('缺少规则 ' + selector);
-      return block.split('}')[0];
+    // The slider now evaluates the same palette as :root while scrubbing.
+    // Read all declarations for an exact selector, including grouped rules.
+    const declarations = selector => {
+      const blocks = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)]
+        .filter(([,selectors])=>selectors.split(',').includes(selector));
+      if (!blocks.length) throw Error('缺少规则 ' + selector);
+      return blocks.map(([, ,body])=>body).join(';');
     };
+    const rule = suffix => declarations(':root[data-glass=liquid]' + suffix);
+    const palette = suffix => declarations('[data-glass=liquid]' + suffix + '#appearance-tint');
     const volume = suffix => Number(/--volume:([\d.]+)/.exec(rule(suffix))[1]);
     const volumes = [volume('[data-lg-variant=pure]'), volume(''), volume('[data-lg-variant=dew]')];
     eq(volumes[0] < volumes[1] && volumes[1] < volumes[2], true, '清透、棱镜、凝脂基础浓度依次增加');
@@ -304,6 +308,7 @@ const cases = {
     for (const suffix of ['', '[data-theme=dark]']) {
       const tone = /--tone-delta:calc\((?:(-?[\d.]+)\+)?([\d.]+)\*var\(--gx-up,0\)-([\d.]+)\*var\(--gx-dn,0\)\)/.exec(rule(suffix));
       if (!tone) throw Error('缺少亮暗浓度双向插值 ' + suffix);
+      eq(palette(suffix).includes(tone[0]), true, '拖动和松手使用相同的插值 ' + suffix);
       for (const base of volumes) {
         const standard = base + Number(tone[1] || 0);
         let previous = 0;
@@ -316,8 +321,9 @@ const cases = {
         }
       }
     }
-    eq(rule('').includes('--density:calc((var(--volume)+var(--tone-delta))*var(--glass-opacity,1))'), true, '调试透明度与配方组合');
-    eq(rule('[data-has-wp=1]').includes('--density:calc((var(--volume)+var(--tone-delta)+var(--adapt,'), true, '壁纸自适应保留浓度响应');
+    const density = '--density:calc((var(--volume)+var(--tone-delta)+var(--adapt,0))*var(--glass-opacity,1))';
+    eq(rule('').includes(density) && palette('').includes(density), true, '调试透明度与配方组合，无壁纸时修正为零');
+    eq(rule('[data-has-wp=1]').includes('--adapt:max(var(--lg-scrub,.012),var(--lg-balance,.012))'), true, '壁纸自适应保留浓度响应');
     eq(rule('').includes('--card:rgb(var(--glass-rgb)/var(--density))'), true, '浓度驱动玻璃填充');
     eq(/@media\(prefers-reduced-transparency:reduce\)\{[^}]*background-color:var\(--card-solid\)[^}]*backdrop-filter:none/.test(css), true, '减少透明度时采用实底');
   },

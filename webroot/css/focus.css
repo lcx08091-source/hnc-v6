@@ -79,11 +79,13 @@
 .focus-monitor .net-online #h-dot:not(.off) {background:#4be1ad;box-shadow:0 0 0 4px #20d19920}
 .focus-monitor #fresh {margin:0;color:var(--subtle);font:480 11.5px/1.5 var(--font)}
 .focus-monitor #fresh:is(.err,.stale){color:var(--badge-warn);font-weight:650}
-[data-glass=liquid] .focus-monitor .net-rates {gap:16px;margin:17px 0 7px}
+[data-glass=liquid] .focus-monitor .net-rates {
+  --rate-size:clamp(29px,10.5vw,47px);
+  gap:16px;margin:17px 0 7px
+}
 .focus-monitor .net-label {font-size:14px}
 [data-glass=liquid] .focus-monitor .net-readout b.num[id] {
-  font:545 clamp(29px,10.5vw,47px)/1.16 var(--lg-digits);
-  font-variant-numeric:tabular-nums;letter-spacing:-.035em
+  font-weight:545;letter-spacing:-.035em
 }
 [data-glass=liquid] .focus-monitor .net-chart {
   height:67px;margin:8px 0;filter:drop-shadow(0 1px 1.5px #0c192f66)
@@ -113,8 +115,7 @@
 @media(max-height:500px) {
   [data-layout=focus][data-glass=liquid] .page {padding-top:8px}
   [data-glass=liquid] .focus-monitor {padding-block:6px}
-  [data-glass=liquid] .focus-monitor .net-rates {margin-block:4px}
-  [data-glass=liquid] .focus-monitor .net-readout b.num[id] {font-size:31px}
+  [data-glass=liquid] .focus-monitor .net-rates {--rate-size:31px;margin-block:4px}
   .focus-monitor .net-label {font-size:12px}
   [data-glass=liquid] .focus-monitor .net-chart {height:53px;margin:2px 0}
 }
@@ -127,9 +128,8 @@
   }
   [data-glass=liquid] .focus-monitor :is(.net-head,#hero-spark-hud,.net-feedback) {grid-column:1/-1}
   [data-glass=liquid] .focus-monitor .net-rates {
-    grid-area:2/1;grid-template-columns:1fr;gap:1px;margin-block:3px 0
+    --rate-size:24px;grid-area:2/1;grid-template-columns:1fr;gap:1px;margin-block:3px 0
   }
-  [data-glass=liquid] .focus-monitor .net-readout b.num[id] {font-size:24px}
   [data-glass=liquid] .focus-monitor .net-chart,
   [data-glass=liquid] .focus-monitor #spark:empty + #hero-spark-hud {
     grid-area:2/2;min-width:0;min-height:44px;margin:0
@@ -140,13 +140,17 @@
 
 /* The paper joining title, search, batch controls and rows is a single
    sampling window in full-glass mode. Rows never carry their own filter. */
+[data-layout=focus][data-glass=liquid][data-lg-scope=full],
+[data-layout=focus][data-glass=liquid][data-lg-scope=full] #appearance-tint {
+  --focus-tint:rgb(var(--glass-rgb) / clamp(.60,calc(var(--density) + .31),.96))
+}
 [data-layout=focus][data-glass=liquid][data-lg-scope=full] .focus-surface {
-  background:rgb(var(--glass-rgb) / clamp(.60,calc(var(--density) + .31),.96));
+  background:var(--edit-fill,var(--focus-tint));
   box-shadow:var(--lip),var(--shadow);
 }
 [data-layout=focus][data-glass=liquid][data-lg-scope=full] .focus-surface:not([data-refract]) {
-  -webkit-backdrop-filter:var(--read-blur);
-  backdrop-filter:var(--read-blur);
+  -webkit-backdrop-filter:var(--edit-micro,var(--read-blur));
+  backdrop-filter:var(--edit-micro,var(--read-blur));
 }
 .focus-roster {--gutter:clamp(14px,4.6vw,22px);position:relative;padding-bottom:9px}
 /* Put the search extent in normal flow. This keeps both the field and
@@ -230,16 +234,6 @@
   left: calc((100% - var(--find-width)) * .5);
   width: calc(var(--dock-room) - var(--find-width));
 }
-/* A sliver of a rate between two round controls looks like a third badge.
-   Soften only the exposed seam. Keep the wallpaper, rail and its content
-   in the real compositor instead of masking the whole scrolling page. */
-[data-layout=focus][data-glass=liquid]:not(.lowfx) #tabbar[data-has-search]::before {
-  content:"";position:absolute;z-index:-1;pointer-events:none;
-  width:64px;right:-36px;inset-block:-9px;
-  -webkit-backdrop-filter:blur(4px);backdrop-filter:blur(4px);
-  -webkit-mask-image:radial-gradient(ellipse closest-side,#000 48%,transparent 99%);
-  mask-image:radial-gradient(ellipse closest-side,#000 48%,transparent 99%)
-}
 [data-layout=focus][data-glass=liquid] #device-finder {
   position:fixed;z-index:61;
   bottom:calc(env(safe-area-inset-bottom,0px) + var(--rail-gap));
@@ -275,6 +269,15 @@
 }
 #device-finder[data-pressure=cap]>svg {scale:calc(1 + .12 * var(--load))}
 @media not (prefers-reduced-transparency:reduce) {
+  /* A sliver of a rate between two round controls looks like a third badge.
+     Soften only the exposed seam, preserving the real scrolling backdrop. */
+  [data-layout=focus][data-glass=liquid]:not(.lowfx) #tabbar[data-has-search]::before {
+    content:"";position:absolute;z-index:-1;pointer-events:none;
+    width:64px;right:-36px;inset-block:-9px;
+    -webkit-backdrop-filter:blur(4px);backdrop-filter:blur(4px);
+    -webkit-mask-image:radial-gradient(ellipse closest-side,#000 48%,transparent 99%);
+    mask-image:radial-gradient(ellipse closest-side,#000 48%,transparent 99%)
+  }
   :root:not(.lowfx,[data-optics-lite]) #device-finder[data-pressure=cap]::before {
     --aperture:radial-gradient(circle calc(var(--rail-h) * .49),
       rgb(0 0 0 / calc(1 - .15 * var(--load))) 35%,

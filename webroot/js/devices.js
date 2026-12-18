@@ -1558,16 +1558,27 @@ function paintHero(tw) {
   var isSim = simOn(), heroOff = S.hotspot.active === false && !isSim;
   var devOn = S.devices.filter(function (d) { return d.online; }).length;
   var l = S.live || {}, unknown = !S.connected || S.ratesStale || S.devicesStale || l.devices_available === false;
+  // Keep both columns on the same type scale. Reserve the longer endpoint
+  // while tweening down through a power of ten. No per-frame text metrics.
+  var places = 2;
   var speed = function (sel, value) {
     var el = $(sel);
     if (!el) return;
     if (el._twRaf) { cancelAnimationFrame(el._twRaf); el._twRaf = 0; }
     if (unknown || !Number.isFinite(value) || value < 0) { setReading(el, '—'); return; }
     var rate = liveRateMBs(value);
+    places = Math.max(places, rate.toFixed(2).length - 3, tw && el.textContent ? el.textContent.length - 3 : 0);
     if (tw) tween(el, rate, 2);
     else setReading(el, rate.toFixed(2));
   };
   speed('#h-dn', l.rx_bps); speed('#h-up', l.tx_bps);
+  var pair = $('#p-devices .net-rates');
+  if (pair && pair._places !== places) {
+    pair._places = places;
+    // Inter's tabular figures, two decimals and a decimal point.
+    if (places > 2) pair.style.setProperty('--rate-em', (.64 * (places + 2) + .25).toFixed(2));
+    else pair.style.removeProperty('--rate-em');
+  }
   var pending = unknown || S.rulesStale || !S.devLoaded;
   if ($('#h-on')) {
     setReading($('#h-on'), pending ? '—' : heroOff ? 0 : Math.max(devOn, S.hotspot.active === false ? 0 : num(l.online, 0)));

@@ -338,30 +338,31 @@
     function source(drawable, w, h, dpr = 1, dim = 0) {
       if (done) throw new Error('HNC optics renderer disposed');
       const image = fitSource(drawable,w,h,dpr,maxSize);
-      const {sw,sh,pw,ph,scale} = image;
-      if (canvas.width !== pw) canvas.width = pw;
-      if (canvas.height !== ph) canvas.height = ph;
+      const {sw,sh,scale} = image;
       allocate(sw,sh);
       gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, image.drawable);
       smoothMips(sw,sh);
-      gl.viewport(0,0,pw,ph);
       width = w;
       height = h;
-      resolution=1;
+      // Upload and mip generation change the viewport. Restore it on
+      // draw, once the actual output size is known. In particular a blur
+      // scrub shouldn't resize the screen buffer twice for every texture.
+      resolution=0;
       footprint = image.footprint;
       texels = 1/scale;
       shade(dim);
-      gl.uniform3f(viewport, w,h,footprint);
       gl.uniform4f(cover,texels/sw,texels/sh,.5*(1-w*texels/sw),.5*(1-h*texels/sh));
     }
 
-    function draw(items,quality=1) {
+    function draw(items,quality=1,maxScale=1) {
       if (done || !width) return;
-      const next=opticalScale(quality,resolution);
+      const next=Math.min(maxScale,opticalScale(quality,resolution));
       if (next!==resolution) {
         resolution=next;
-        canvas.width=Math.max(1,Math.round(width*resolution/footprint));
-        canvas.height=Math.max(1,Math.round(height*resolution/footprint));
+        const pw=Math.max(1,Math.round(width*resolution/footprint));
+        const ph=Math.max(1,Math.round(height*resolution/footprint));
+        if (canvas.width!==pw) canvas.width=pw;
+        if (canvas.height!==ph) canvas.height=ph;
         gl.viewport(0,0,canvas.width,canvas.height);
         gl.uniform3f(viewport,width,height,footprint/resolution);
       }
@@ -369,9 +370,10 @@
       gl.clear(gl.COLOR_BUFFER_BIT);
       if (data.length < items.length*stride) data = new Float32Array(items.length*stride);
       const off = packInstances(data,items,width,height,footprint,texels,transmission);
-      if (!off) return;
+      if (!off) return resolution;
       gl.bufferData(gl.ARRAY_BUFFER, data, gl.STREAM_DRAW, 0, off);
       gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, off/stride);
+      return resolution;
     }
 
     function destroy(discardCanvas = false) {
@@ -636,10 +638,10 @@
         bindings = bind(glass,[[0,sampler],[1,texture.createView()],[2,table],[3,{buffer:uniforms}]]);
       }
       let scale = 1;
-      function draw(items,quality=1) {
+      function draw(items,quality=1,maxScale=1) {
         if (stopped || !pixels) return;
         if (failure) throw failure;
-        scale = opticalScale(quality,scale);
+        scale = Math.min(maxScale,opticalScale(quality,scale));
         const pw = Math.max(1,Math.round(pixels.pw*scale));
         const ph = Math.max(1,Math.round(pixels.ph*scale));
         if (canvas.width!==pw) canvas.width=pw;
@@ -667,6 +669,7 @@
         }
         pass.end();
         device.queue.submit([encoder.finish()]);
+        return scale;
       }
       ready=true;
       return {source,shade,draw,destroy};

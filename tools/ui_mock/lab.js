@@ -196,11 +196,12 @@
   function showRenderer() {
     clearTimeout(pathTimer);
     if (panel.hidden || group!=='perf') return;
-    const {mode,path,quality,gpuStatus}=HNCOptics.info;
+    const {mode,path,quality,outputScale,gpuStatus}=HNCOptics.info;
     const liquid=motionTheme()==='liquid';
     // This value weights dispersion and steers a few resolution tiers.
     // It is not the percentage of pixels rendered.
-    const level=optical(path)&&Number.isFinite(quality)?' · 画质系数 '+quality.toFixed(2):'';
+    const scale=Number.isFinite(outputScale)?' · 光学层宽高 '+Math.round(outputScale*100)+'%':'';
+    const level=optical(path)&&Number.isFinite(quality)?' · 画质系数 '+quality.toFixed(2)+scale:'';
     const caption=liquid?scopes[scope()]+' · '+engines[path]+level:'绘制模式只用于液态玻璃。';
     const gpu=liquid&&mode==='gpu'&&gpuStatus||'';
     if (el('path').textContent!==caption) el('path').textContent=caption;
