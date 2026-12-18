@@ -10,9 +10,19 @@ from playwright.sync_api import sync_playwright
 from check_matrix import launch, open_preview
 
 
-def check(browser, file):
+def without_animation_api(page):
+    page.evaluate("""() => {
+      for(const mask of document.querySelectorAll('#scrim,#v6-scalpel-scrim'))
+        Object.defineProperty(mask,'getAnimations',{value:undefined,configurable:true});
+    }""")
+    assert page.evaluate("!document.getElementById('scrim').getAnimations")
+
+
+def check(browser, file, fallback=False):
     page, errors = open_preview(browser, file.read_text(encoding="utf-8"))
     assert page.evaluate("window.__HNC_MOCK_PREVIEW__ === true && motionTheme()==='liquid'")
+    if fallback:
+        without_animation_api(page)
     cdp = page.context.new_cdp_session(page)
 
     def rest():
@@ -159,10 +169,12 @@ def check(browser, file):
     print("PASS 连接抽屉二级弹窗、退场重开及逐层后退，无外部请求", flush=True)
 
 
-def check_theme_exit(browser, file):
+def check_theme_exit(browser, file, fallback=False):
     """A change of theme must not leave a second, invisible exit transition."""
     page, errors = open_preview(browser, file.read_text(encoding="utf-8"))
     assert page.evaluate("window.__HNC_MOCK_PREVIEW__===true")
+    if fallback:
+        without_animation_api(page)
     page.set_default_timeout(12000)
     page.evaluate("setTheme('light')")
     page.wait_for_timeout(730)
@@ -213,11 +225,13 @@ def check_theme_exit(browser, file):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("preview", type=Path)
+    parser.add_argument('--fallback', action='store_true',
+                        help='Mask getAnimations on both scrims to simulate an older host')
     args=parser.parse_args()
     with sync_playwright() as p:
         browser = launch(p)
         try:
-            check(browser, args.preview)
-            check_theme_exit(browser, args.preview)
+            check(browser, args.preview, args.fallback)
+            check_theme_exit(browser, args.preview, args.fallback)
         finally:
             browser.close()

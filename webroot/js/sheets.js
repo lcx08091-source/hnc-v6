@@ -338,7 +338,7 @@ function sheetSettled(v) {
 // 业务与历史栈立即关闭。退场中的第二次按下仍归遮罩，避免点中下面的设备操作。
 // 弹簧与共享元素在结束或中断时清除 .closing，连接抽屉用 hidden 结束。再等 CSS 过渡。
 function shieldPanelExit(panel, sc, drawer) {
-  var observer, fallback;
+  var observer, fadeFrame, deadline;
   if (sc._releaseExit) sc._releaseExit();
   if (!motionOn()) return;
   sc.classList.add('dismissing');
@@ -346,10 +346,19 @@ function shieldPanelExit(panel, sc, drawer) {
     if (sc._releaseExit !== release) return;
     sc._releaseExit = null;
     if (observer) observer.disconnect();
-    if (fallback) clearTimeout(fallback);
+    if (fadeFrame) cancelAnimationFrame(fadeFrame);
     sc.classList.remove('dismissing');
   }
   sc._releaseExit = release;
+  // Older engines lack transition promises. Check the actual remaining
+  // fade after the panel leaves instead of imposing a second full delay.
+  function followFade() {
+    if (sc._releaseExit !== release) return;
+    if (!motionOn() || panel.classList.contains('show') || performance.now() >= deadline) return release();
+    var hidden = panel.hidden || getComputedStyle(panel).visibility === 'hidden';
+    if (hidden && Number(getComputedStyle(sc).opacity) === 0) return release();
+    fadeFrame = requestAnimationFrame(followFade);
+  }
   function waitForFade() {
     if (panel.classList.contains('show') || !motionOn()) return release();
     if (drawer ? !panel.hidden : panel.classList.contains('closing')) {
@@ -360,8 +369,11 @@ function shieldPanelExit(panel, sc, drawer) {
       return;
     }
     if (observer) observer.disconnect();
-    if (!sc.getAnimations || typeof CSSTransition === 'undefined') {
-      fallback = setTimeout(release, drawer ? 220 : 700);
+    if (!sc.getAnimations || !panel.getAnimations || typeof CSSTransition === 'undefined' ||
+        !('finished' in CSSTransition.prototype)) {
+      // Bound polling even if the host never applies the last CSS state.
+      deadline = performance.now() + (drawer ? 350 : 820) / Math.min(1, motionParams.speed);
+      followFade();
       return;
     }
     var effects = sc.getAnimations().concat(panel.getAnimations()).filter(function (a) {
