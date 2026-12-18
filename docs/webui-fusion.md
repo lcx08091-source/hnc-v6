@@ -39,6 +39,8 @@ python tools/ui_mock/check_focus_utility.py dist/HNC-Fusion.html --layout fusion
 python tools/ui_mock/check_lab.py dist/HNC-Fusion.html out/lab
 node tools/ui_mock/check_simulation.js dist/HNC-Fusion.html
 python tools/ui_mock/record.py dist/HNC-Fusion.html out/fusion.mp4 --review --fps 30 --dpr 2
+python tools/ui_mock/replay_motion.py out/fusion-frames out/HNC-Fusion-Motion.html
+python tools/ui_mock/check_motion_replay.py out/HNC-Fusion-Motion.html out/motion
 ```
 
 预览内置模拟数据，网络管控只改变模拟状态。构建禁用真实桥接和外部连接。此次只审查 WebUI，不变更后端、版本号或发布状态。尚需 Android 真机验证文件管理器打开方式、输入法、系统手势、安全区、长时间滑动和 GPU 合成表现。

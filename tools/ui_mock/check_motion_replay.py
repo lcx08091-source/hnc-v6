@@ -16,7 +16,11 @@ def check(browser, file, out):
     page.set_content(file.read_text())
     page.set_default_timeout(8000)
     nav=page.locator('#chapters button')
-    assert nav.count()==8
+    names = nav.all_text_contents()
+    if names and names[0].startswith('C '):
+        assert names == ['C 底栏','C 换页','C 筛选','C 操作','C 详情'], names
+    else:
+        assert nav.count()==8
     frame=page.locator('#frame')
     images=page.evaluate("""async()=>{
       const unique=new Set(data.clips.flatMap(c=>c.frames));
