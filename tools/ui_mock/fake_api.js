@@ -353,13 +353,14 @@
   function hasCleanupEntry(d) {
     return !!(d.down_mbps || d.up_mbps || d.delay_ms || d.jitter_ms || d.loss_pct || d.sqm_enabled || d.whitelist || d.app_qos);
   }
-  function previewRevision() { return ('0'.repeat(64) + devSig()).slice(-64); }
-  function devicesPayload() {
+  function previewRevision(signature) { return ('0'.repeat(64) + (signature || devSig())).slice(-64); }
+  function devicesPayload(signature) {
+    var sig = signature || devSig();
     var simOn = !!(SIM && SIM.enabled);
     var rows = visibleDevs().sort(function (a, b) { return ipNum(a.ip) - ipNum(b.ip); }).map(devRow);
-    return { devices: rows, devices_available: true, rules_available: true, app_controls_available: true, app_controls_sync_pending: false, cleanup_revision: previewRevision(), whitelist_mode: CFG.whitelist_mode, remote_enabled: CFG.remote_enabled, sim: simOn, sim_active: simOn, hotspot_active: MOCK_HS_ACTIVE, hotspot_iface: MOCK_HS_ACTIVE ? IFACE : (simOn ? 'sim' : ''), hotspot_ip: MOCK_HS_ACTIVE ? GW : '', devices_sig: devSig() };
+    return { devices: rows, devices_available: true, rules_available: true, app_controls_available: true, app_controls_sync_pending: false, cleanup_revision: previewRevision(sig), whitelist_mode: CFG.whitelist_mode, remote_enabled: CFG.remote_enabled, sim: simOn, sim_active: simOn, hotspot_active: MOCK_HS_ACTIVE, hotspot_iface: MOCK_HS_ACTIVE ? IFACE : (simOn ? 'sim' : ''), hotspot_ip: MOCK_HS_ACTIVE ? GW : '', devices_sig: sig };
   }
-  function liveSummary() {
+  function liveSummary(connections) {
     var simOn = !!(SIM && SIM.enabled);
     var list = visibleDevs(), on = 0, rx = 0, tx = 0;
     list.forEach(function (d) { if (isDevActive(d)) { on++; rx += d.cur[0]; tx += d.cur[1]; } });
@@ -367,10 +368,8 @@
     AUTORATE.load_down = AUTORATE.actual_down_mbps / AUTORATE.cur_down_mbps;
     AUTORATE.load_up = AUTORATE.actual_up_mbps / AUTORATE.cur_up_mbps;
     AUTORATE.rtt_sample_ok = true; AUTORATE.rtt_sampled_at = now(); AUTORATE.updated_at = now();
-    var hsFlows = typeof v6MockComputeHotspotFlows === 'function' ? v6MockComputeHotspotFlows() : (on > 0 ? 18 : 0);
-    var hostFlows = typeof v6MockComputeHostFlows === 'function' ? v6MockComputeHostFlows() : 25;
     return { hotspot_active: MOCK_HS_ACTIVE, sim: simOn, sim_active: simOn, iface: MOCK_HS_ACTIVE ? IFACE : (simOn ? 'sim' : ''), hotspot_iface: MOCK_HS_ACTIVE ? IFACE : (simOn ? 'sim' : ''), hotspot_ip: MOCK_HS_ACTIVE ? GW : '', iface_method: 'tethering', online: on, total: list.length,
-      rx_bps: rx, tx_bps: tx, hotspot_flows: hsFlows, host_flows: hostFlows, devices_sig: devSig(), backend_version: VER, backend_version_code: VCODE, autorate: AUTORATE };
+      rx_bps: rx, tx_bps: tx, hotspot_flows: connections.hotspot_flows, host_flows: connections.host_flows, devices_sig: devSig(), backend_version: VER, backend_version_code: VCODE, autorate: AUTORATE };
   }
 
   /* ═════════════ 配置 / 告警 / 模板 等全局状态 ═════════════ */
@@ -1311,21 +1310,22 @@
       if ((q && q.mode === 'wifi_sta') || MOCK_SIGNAL.mode === 'wifi_sta') return clone(MOCK_WIFI_MLO_SIGNAL);
       return clone(MOCK_SIGNAL);
     },
-    '/api/live': function (q) {
+    '/api/live': function (q, connections) {
       stepMockSignal(false);
-      var l = liveSummary();
+      connections = connections || v6ScalpelPayload({});
+      var l = liveSummary(connections);
       l.signal = clone(MOCK_SIGNAL);
       if (typeof v6ThermoPayload === 'function') l.thermo = v6ThermoPayload();
       if (typeof v6SelfFirewallSummary === 'function') l.self_firewall = v6SelfFirewallSummary();
-      if (typeof v6HostGuardianSummary === 'function') l.host_guardian = v6HostGuardianSummary();
+      l.host_guardian = v6HostGuardianSummary(connections.flows);
       if (typeof v6ArbiterPayload === 'function') {
-        var arb = v6ArbiterPayload();
+        var arb = v6ArbiterPayload(l.thermo);
         l.arbiter = arb;
         l.active_limiter_source = arb.active_source;
         l.active_limiter_reason = arb.active_limiter_reason;
         l.throttle_sources = arb.sources;
       }
-      if (q.devices) { var p = devicesPayload(); l.devices = p.devices; l.whitelist_mode = p.whitelist_mode; l.remote_enabled = p.remote_enabled; }
+      if (q.devices) { var p = devicesPayload(l.devices_sig); l.devices = p.devices; l.whitelist_mode = p.whitelist_mode; l.remote_enabled = p.remote_enabled; }
       return l;
     },
     '/api/devices': function () { return devicesPayload(); },
@@ -1397,9 +1397,8 @@
     '/api/autorate': function () { AUTORATE.updated_at = now(); return AUTORATE; },
     '/api/iface_info': function () { return { iface: MOCK_HS_ACTIVE ? IFACE : '', ip: MOCK_HS_ACTIVE ? GW : '', gateway: MOCK_HS_ACTIVE ? GW : '', network: '192.168.43.1/24' }; },
     '/api/run_status': function () {
-      var hsF = typeof v6MockComputeHotspotFlows === 'function' ? v6MockComputeHotspotFlows() : (MOCK_HS_ACTIVE ? 18 : 0);
-      var hoF = typeof v6MockComputeHostFlows === 'function' ? v6MockComputeHostFlows() : 25;
-      return { hotspotd: 'up', hotspotd_pid: 4127, hotspotd_rss_kb: 11840, tc_rules: MOCK_HS_ACTIVE ? 46 : 0, ipt_rules: 31, watchdog: 1, watchdog_pid: 4203, watchdog_kind: 'go', watchdog_hb_age: 14, hotspot_flows: hsF, host_flows: hoF, thermo: typeof v6ThermoPayload === 'function' ? v6ThermoPayload() : null };
+      var flows = v6ScalpelPayload({});
+      return { hotspotd: 'up', hotspotd_pid: 4127, hotspotd_rss_kb: 11840, tc_rules: MOCK_HS_ACTIVE ? 46 : 0, ipt_rules: 31, watchdog: 1, watchdog_pid: 4203, watchdog_kind: 'go', watchdog_hb_age: 14, hotspot_flows: flows.hotspot_flows, host_flows: flows.host_flows, thermo: typeof v6ThermoPayload === 'function' ? v6ThermoPayload() : null };
     },
     '/api/sim': function () { return { ok: true, enabled: SIM.enabled, count: SIM.devices.length, seed: 20261008, presets: ['busy', 'home', 'idle'], types: ['tv', 'phone', 'laptop', 'tablet', 'game', 'iot', 'pc'], mac_prefix: '02:5e:00:', max: 32, devices: SIM.devices }; },
     '/api/selfcheck': function () { return selfcheck(); },
@@ -2569,33 +2568,21 @@
     return false;
   }
 
-  function v6MockComputeHotspotFlows() {
-    if (typeof v6BuildScalpelFlows === 'function') return v6BuildScalpelFlows({ scope: 'hotspot' }).length;
-    return MOCK_HS_ACTIVE ? 21 : 0;
-  }
-
-  function v6MockComputeHostFlows() {
-    if (typeof v6BuildScalpelFlows === 'function') return v6BuildScalpelFlows({ scope: 'host' }).length;
-    var total = 0;
-    V6_HOST_APPS_CATALOG.forEach(function (a) {
-      var rule = V6_SELF_FW.uid_rules[String(a.uid)];
-      if (rule && rule.mode === 'block_all') return;
-      total += a.active_conns;
+  function hostRates(snapshot) {
+    var flows = snapshot || v6BuildScalpelFlows({ scope: 'host' });
+    var byUid = Object.create(null);
+    flows.forEach(function (f) {
+      if (f.scope !== 'host') return;
+      var rate = byUid[f.uid] || (byUid[f.uid] = { count: 0, rx: 0, tx: 0 });
+      rate.count++; rate.rx += f.down_bps; rate.tx += f.up_bps;
     });
-    return total;
-  }
-
-  function hostRates() {
-    var flows = v6BuildScalpelFlows({ scope: 'host' });
     return HOST_TRAFFIC.map(function (a) {
       var row = { uid: a.uid, background: a.state !== 'foreground', count: 0, cell: [], wifi: [] };
       var rule = V6_SELF_FW.uid_rules[String(a.uid)];
       var share = rule && rule.mode === 'block_cellular' ? 1 : a.wifi_share;
-      var rx = 0, tx = 0;
-      flows.forEach(function (f) {
-        if (f.uid !== a.uid) return;
-        row.count++; rx += f.down_bps; tx += f.up_bps;
-      });
+      var current = byUid[a.uid];
+      var rx = current ? current.rx : 0, tx = current ? current.tx : 0;
+      row.count = current ? current.count : 0;
       row.wifi = [round(rx*share), round(tx*share)];
       row.cell = [rx-row.wifi[0], tx-row.wifi[1]];
       return row;
@@ -2943,17 +2930,25 @@
     };
   }
 
-  function v6HostGuardianSummary() {
-    var tr = v6LocalAppsTrafficPayload({ period: 'boot', net: 'all', include_system: false });
+  // The live summary needs current rates only. Leave the per-hour ledger
+  // and the full app sort to requests that actually display that history.
+  function v6HostGuardianSummary(flows) {
+    var count = 0, rx = 0, tx = 0;
+    hostRates(flows).forEach(function (r, i) {
+      if (HOST_TRAFFIC[i].is_system) return;
+      count++;
+      rx += r.cell[0] + r.wifi[0];
+      tx += r.cell[1] + r.wifi[1];
+    });
     var pa = v6LocalAppsPrivacyAuditPayload({ include_system: false });
     return {
       lease_active: true,
       rate_warming_up: false,
       self_capture_enabled: !!SELF_ON.toggle,
       self_capture_mode: STUDIO_MODE || 'smart_screen',
-      tracked_apps: tr.apps.length,
-      total_rx_bps: tr.summary.total_rx_bps,
-      total_tx_bps: tr.summary.total_tx_bps,
+      tracked_apps: count,
+      total_rx_bps: rx,
+      total_tx_bps: tx,
       power_cached: true,
       privacy_cached: true,
       risky_apps_count: pa.summary.risky_apps_count
@@ -3617,21 +3612,21 @@
       if (fIp && f.src_ip !== fIp) return;
       if (fUid >= 0 && f.uid !== fUid) return;
       var k4 = pNorm + '|' + f.src_ip + '|' + f.dst_ip + '|' + f.dport;
-      var copy = clone(f);
-      if (station) copy.device_name = station.hostname || station.ip;
+      // Both seed arrays and every flow object are local to this call.
+      if (station) f.device_name = station.hostname || station.ip;
       if (frozenMap[k4]) {
-        copy.frozen_until = frozenMap[k4];
-        copy.down_bps = 0;
-        copy.up_bps = 0;
-        copy.state = 'FROZEN';
+        f.frozen_until = frozenMap[k4];
+        f.down_bps = 0;
+        f.up_bps = 0;
+        f.state = 'FROZEN';
       } else if (station) {
-        (perDevice[f.mac] || (perDevice[f.mac] = [])).push(copy);
+        (perDevice[f.mac] || (perDevice[f.mac] = [])).push(f);
       } else {
         var phase = hashStr(f.flow_key) % 60;
-        copy.down_bps = round(copy.down_bps * (1 + .14 * Math.sin(now() * .38 + phase)));
-        copy.up_bps = round(copy.up_bps * (1 + .14 * Math.cos(now() * .41 + phase)));
+        f.down_bps = round(f.down_bps * (1 + .14 * Math.sin(now() * .38 + phase)));
+        f.up_bps = round(f.up_bps * (1 + .14 * Math.cos(now() * .41 + phase)));
       }
-      out.push(copy);
+      out.push(f);
     });
     // 护航的排障样本包含独立协议与事件详情，流量仍受同一设备策略约束。
     Object.keys(perDevice).forEach(function (mac) {
@@ -3785,8 +3780,8 @@
     };
   }
 
-  function v6ArbiterPayload() {
-    var th = v6ThermoPayload();
+  function v6ArbiterPayload(th) {
+    th = th || v6ThermoPayload();
     var sources = [];
     if (th.enabled && th.stage2_shaper_enabled && th.effective_stage >= 2) {
       sources.push({
@@ -3927,16 +3922,18 @@
   // 每次聚合都现场重新生成。暂停流量时观测内容保持不变，读取序号仍递增。
   var syncSequence = 0;
   GET['/api/vector_sync'] = function () {
-    var lv = GET['/api/live']({});
-    var dv = GET['/api/devices']();
-    var arb = v6ArbiterPayload();
-    var hgSum = v6HostGuardianSummary();
-    var sfSum = v6SelfFirewallSummary();
+    // One synchronous read, one flow snapshot. Never retain it across a
+    // second read or a simulated write. req() clones the full response.
+    var scPay = v6ScalpelPayload({});
+    var lv = GET['/api/live']({}, scPay);
+    var dv = devicesPayload(lv.devices_sig);
+    var arb = lv.arbiter;
+    var hgSum = lv.host_guardian;
+    var sfSum = lv.self_firewall;
     var lgPay = v6LeakGuardPayload({ scope: 'all' });
     var exPay = v6ExpressPayload();
     var ulPay = v6LeashPayload();
-    var thPay = v6ThermoPayload();
-    var scPay = v6ScalpelPayload({});
+    var thPay = lv.thermo;
     var dpTier = v6DataplaneTierStatusPayload();
     var v6Mod = {
       leakguard: lgPay,
