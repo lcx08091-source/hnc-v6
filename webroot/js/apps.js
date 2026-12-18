@@ -270,7 +270,7 @@ function appsHeroHtml() {
       '<div class="press" data-apps-host-jump="live" role="button" tabindex="0" title="点击打开本机守护实时管控" style="cursor:pointer"><div class="l">本机活跃应用</div><div class="v num">' + active + (rows.length > active ? '<small style="font-size:12px;color:var(--text-3)"> / ' + rows.length + '</small>' : '') + '</div></div><div class="hero-div"></div>' +
       '<div><div class="l">待确认新规则</div><div class="v num" style="color:' + (pend ? 'var(--orange)' : 'var(--text-1)') + '">' + pend + '</div></div><div class="hero-div"></div>' +
       '<div class="press" data-apps-host-jump="live" role="button" tabindex="0" title="实时网速 · 后台耗电耗流 · 本机防火墙" style="cursor:pointer"><div class="l">本机归因</div><div class="v" style="color:' + st[1] + '">' + st[0] + '</div></div></div>' +
-      '<div class="foot2"><span class="breathe' + (capNow ? '' : ' off') + '"></span><span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + foot + '</span></div></div>';
+      '<div class="foot2"><span class="breathe' + (capNow ? '' : ' off') + '"></span><span>' + foot + '</span></div></div>';
 }
 
 // 轮询和本地到期只刷新观测数据，避免重新进入规则页、覆盖草稿或触发额外加载。

@@ -22,6 +22,48 @@ def capture(browser, args):
             errors.append((name, problems))
         print(name, problems, flush=True)
 
+    if args.section == "dual":
+        # Capture both material scopes from a single paused session to keep
+        # every rate, timestamp, graph and expansion state comparable.
+        page.evaluate("() => {setStyle('liquid'); setLgVariant('prism'); setGlassTint(38)}")
+
+        def pair(kind, mode):
+            page.evaluate("m=>setTheme(m)", mode)
+            page.wait_for_timeout(700)
+            for scope in ("full", "controls"):
+                page.locator("[data-scope="+scope+"]").evaluate("b=>b.click()")
+                page.wait_for_function("s=>document.documentElement.dataset.lgScope===s", arg=scope)
+                shot(f"dual/{scope}-{mode}-{kind}", 450)
+
+        for route in ROUTES:
+            page.evaluate("s=>go(s)", route)
+            page.locator("#p-" + route + ".on").wait_for()
+            for mode in ("dark", "light"):
+                pair(route,mode)
+        page.evaluate("go('devices')")
+        page.wait_for_timeout(800)
+        for recipe in ("pure", "dew"):
+            page.evaluate("v=>setLgVariant(v)",recipe)
+            for mode in ("dark","light"):
+                pair(recipe,mode)
+        page.evaluate("setLgVariant('prism')")
+        page.locator("#dev-list .dev-h").first.tap()
+        page.locator(".dev.open .dev-body").first.wait_for()
+        page.wait_for_timeout(850)
+        page.evaluate("""()=>{
+          const p=document.querySelector('#p-devices');
+          p.scrollTop+=document.querySelector('#dev-list .dev.open').getBoundingClientRect().top-85;
+        }""")
+        for mode in ("dark","light"):
+            pair("detail",mode)
+        page.locator("#dev-list .dev.open .dev-h").first.evaluate("el=>el.click()")
+        page.wait_for_timeout(810)
+        page.evaluate("document.querySelector('#p-devices').scrollTop=0")
+        for scene in ("forest","clouds","night","bands","grid","none"):
+            wallpaper(page,args.images,scene)
+            for mode in ("dark","light"):
+                pair(scene,mode)
+
     if args.section in ("gallery", "all"):
         for theme in args.themes:
             page.evaluate("s=>{go('devices');setStyle(s)}", theme)
@@ -76,7 +118,7 @@ if __name__ == "__main__":
     for name in ("preview", "images", "output"):
         parser.add_argument(name, type=Path)
     parser.add_argument("--dpr", type=float, default=2)
-    parser.add_argument("--section", choices=["all", "gallery", "glass", "detail"], default="all")
+    parser.add_argument("--section", choices=["all", "gallery", "glass", "detail", "dual"], default="all")
     parser.add_argument("--themes", nargs="+", default=SKINS, choices=SKINS)
     with sync_playwright() as engine:
         browser = launch(engine)

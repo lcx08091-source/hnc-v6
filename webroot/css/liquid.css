@@ -33,12 +33,42 @@
   --tone-delta:calc(-.015 + .35 * var(--gx-up,0) - .215 * var(--gx-dn,0));
   --elevation:calc(.25 * var(--shade-factor,1));--scrim:rgba(6,12,27,.42)
 }
+/* The controls-only layout separates the reading plane from the optical
+   plane. Only the first uses these opaque colours. Changing the amount
+   of tint on a floating control can't bleach a chart or a table. */
+[data-glass=liquid][data-lg-scope=controls] {
+  --lg-paper:#f8faff;--lg-inset:#eaf0fa;--lg-selection:#e5efff;
+  --lg-summary:var(--lg-paper) linear-gradient(155deg,#f8fbff 18%,#e3efff 76%,#e0f4f3);
+  --lg-summary-foot:#f1f6fe;--lg-rule:#cfdbed;--lg-surface-filter:none;
+  --lg-avatar:#dfeeff;--lg-info:#48617f;--lg-secondary:#344f70;
+  --rx:#0060d6;--tx:#017564;--input:#e9eff8;
+  --card-solid:var(--lg-paper);--panel-radius:calc(24px*var(--radius-factor,1));
+  --space:14px
+}
+[data-glass=liquid][data-lg-scope=controls][data-theme=dark] {
+  --lg-paper:#182538;--lg-inset:#243449;--lg-selection:#213953;
+  --lg-summary:var(--lg-paper) linear-gradient(155deg,#223756 12%,#163354 70%,#153e50);
+  --lg-summary-foot:#1b2d45;--lg-rule:#314761;
+  --lg-avatar:#243f5f;--lg-info:#a9bfd8;--lg-secondary:#cbdaed;
+  --rx:#73ceff;--tx:#5ee3bd;--input:#28394f
+}
+
 /* Inverted or highly textured scenes need more transmitted white/black. */
 :root[data-glass=liquid][data-has-wp="1"] {
   --density:calc((var(--volume) + var(--tone-delta) + var(--adapt,.012)) * var(--glass-opacity,1))
 }
 :root[data-glass=liquid][data-wp-tone=dark][data-theme=light]{--adapt:.21}
 :root[data-glass=liquid][data-wp-tone=light][data-theme=dark]{--adapt:.22}
+/* The photograph can be dark while the reading surface stays light.
+   Use the measured band behind each group for the floating controls.
+   Opaque data, the visual lab and controls inside sheets keep their ink. */
+:root[data-glass=liquid][data-theme=light][data-wp-ready][data-wp-top=dark]:not(.lowfx,[data-wp-texture],[data-probe]) :is(.sample,.top-tools),
+:root[data-glass=liquid][data-theme=light][data-wp-ready][data-wp-tone=dark]:not(.lowfx,[data-wp-texture],[data-probe]) :is(.page .search,.quick-pills,.device-query .dd-btn,.device-actions) {
+  --card:rgb(9 20 42/calc((.49 + var(--tone-delta)) * var(--glass-opacity,1)));--card-solid:#15213a;
+  --text-1:#fbfcff;--text-2:#ebf5ff;--text-3:#d4ecff;--subtle:#edf5ff;
+  --readout:var(--text-1);--ink-brand:#9ad6ff;--sub-rgb:218 235 255;--divider:#dfedff38;
+  color:var(--text-1);text-shadow:0 1px 4px #05102c99
+}
 /* Keep the glass near the silhouettes thin. Only data surfaces gain a
    stronger reading layer over high-frequency, alternating light and dark. */
 :root[data-glass=liquid][data-wp-texture] :is(.glass,.search,.quick-pills,.device-query .dd-btn,.device-heading,#dev-list,.sample,.top-tools) {
@@ -55,8 +85,7 @@
 :root[data-glass=liquid][data-wp-texture] .device-heading :is(h2,button){color:var(--text-1);text-shadow:none}
 [data-glass=liquid] .mesh .current {display:block;width:100%;height:100%}
 [data-glass=liquid] .mesh {background:var(--bg)}
-#hnc-list-view,#hnc-optics {position:fixed;inset:0;pointer-events:none;z-index:-1;width:100%;height:100%}
-#hnc-list-view canvas {width:100%;height:100%;display:block}
+#hnc-optics {position:fixed;inset:0;pointer-events:none;z-index:-1;width:100%;height:100%}
 [data-glass=liquid] .breathe{animation:none}
 [data-glass=liquid] {
   --transmit:saturate(var(--glass-sat,1.08)) brightness(var(--glass-light,1));
@@ -68,17 +97,17 @@
   --reading:rgb(var(--glass-rgb)/min(.94,calc(var(--density) + .18 * var(--glass-opacity,1))));
   --data:rgb(var(--glass-rgb)/min(.96,calc(var(--density) + .285 * var(--glass-opacity,1))))
 }
-[data-glass=liquid] .glass {border:0;background:var(--data)}
+[data-glass=liquid] .glass {border:0;background:var(--lg-paper,var(--data))}
 /* Optical state controls sampling only. Keep the same ink and tint with
    WebGL, while scrolling, on a context loss and in lightweight mode. */
 [data-glass=liquid] :where(.ahero,.app-cat-card,#v6-hero-card,.pu,.tool-rack,.scard-stack).glass {
-  background:var(--reading)
+  background:var(--lg-paper,var(--reading))
 }
-[data-glass=liquid]:where(:not(.lowfx,[data-optics-lite])) :where(#dev-list):not([data-refract]):not(:where(#hnc-list-view:not([hidden]) ~ .pages *)),
-[data-glass=liquid] :where(.app-cat-card,#v6-hero-card,.pu,.tool-rack,.scard-stack):not([data-refract]) {
+[data-glass=liquid]:where(:not([data-lg-scope=controls],.lowfx,[data-optics-lite])) :where(#dev-list,.app-cat-card,#v6-hero-card,.pu,.tool-rack,.scard-stack):not([data-refract]) {
   -webkit-backdrop-filter:var(--read-blur);backdrop-filter:var(--read-blur)
 }
-[data-glass=liquid] :where(.net-overview,.ahero,.top-tools,.sample,.search,.device-query .dd-btn,.quick-pills,.device-actions,.seg:not(.small)):not([data-refract]) {
+[data-glass=liquid]:where(:not([data-lg-scope=controls])) :where(.net-overview,.ahero):not([data-refract]),
+[data-glass=liquid] :where(.top-tools,.sample,.search,.device-query .dd-btn,.quick-pills,.device-actions,.seg:not(.small)):not([data-refract]) {
   -webkit-backdrop-filter:var(--micro);backdrop-filter:var(--micro)
 }
 [data-glass=liquid] :is(.sheet,.v6-drawer,.dd-menu,.toast,.undo-pill) {
@@ -138,7 +167,7 @@
 [data-glass=liquid] .search {height:46px;padding:0 16px}
 [data-glass=liquid] .search input {font-size:14px;font-weight:450;min-width:0;color:var(--text-1)}
 [data-glass=liquid] .search input::placeholder {color:var(--text-2)}
-[data-glass=liquid] .device-query .dd-btn {padding:0 15px;height:46px}
+[data-glass=liquid] .device-query .dd-btn {padding:0 15px;height:46px;position:relative;z-index:15}
 [data-glass=liquid] .quick-pills {min-height:40px;gap:0;padding:3px;align-items:stretch;scroll-snap-type:x proximity}
 [data-glass=liquid] .quick-pills .qpill {border-radius:20px;isolation:isolate;justify-content:center;flex:1 0 auto;font-size:12px;min-height:34px;padding-inline:6px;scroll-snap-align:center}
 [data-glass=liquid] .quick-pills .qpill.on {color:var(--text-1);font-weight:660}
@@ -147,11 +176,11 @@
   background:rgb(var(--sub-rgb)/.14);box-shadow:inset 0 .7px 1px rgb(255 255 255/.15),0 2px 4px rgb(var(--depth)/.07)
 }
 [data-glass=liquid] .quick-pills .qpill.on:after{content:none}
-[data-glass=liquid] #dev-list:not(:empty) {gap:0;background:var(--reading);border-radius:var(--r-lg);box-shadow:var(--shadow)}
+[data-glass=liquid] #dev-list:not(:empty) {gap:0;background:var(--lg-paper,var(--reading));border-radius:var(--r-lg);box-shadow:var(--shadow)}
 [data-glass=liquid] #dev-list .dev {background:none;box-shadow:none;border-radius:0;border:0}
 [data-glass=liquid] #dev-list .dev:first-child {border-radius:var(--r-lg) var(--r-lg) 0 0}
 [data-glass=liquid] #dev-list .dev:last-child {border-bottom-left-radius:var(--r-lg);border-bottom-right-radius:var(--r-lg)}
-[data-glass=liquid] #dev-list .dev:is(.open,.sel){background:rgb(var(--glass-rgb)/.31)}
+[data-glass=liquid] #dev-list .dev:is(.open,.sel){background:var(--lg-selection,rgb(var(--glass-rgb)/.31))}
 [data-glass=liquid] #dev-list .dev.sel {box-shadow:inset 3px 0 var(--ink-brand)}
 [data-glass=liquid] #dev-list .dev+.dev>.dev-h::before {content:"";position:absolute;inset:0 18px auto 66px;border-top:1px solid var(--divider)}
 [data-glass=liquid] .dev-h {padding:16px 17px 16px 14px;gap:12px;position:relative}
@@ -168,6 +197,42 @@
 [data-glass=liquid] .dev-body .ctrl {border:0}
 [data-glass=liquid] .bw-box {border-radius:var(--r-md)}
 [data-glass=liquid] .dev-pane .bw-pre-pill {border-radius:16px}
+
+/* A solid summary and a single divided list flank the floating tools.
+   Preserve the control colours over the photograph and mute secondary
+   text only where a reading surface guarantees its contrast. */
+[data-glass=liquid][data-lg-scope=controls] :where(.glass:not(.search,.seg,.device-console),#dev-list,.sheet,.v6-drawer) {
+  --text-2:var(--lg-secondary);--subtle:var(--lg-secondary);--text-3:var(--lg-info);
+  --ui-muted:var(--lg-info);--ui-card:var(--lg-inset);--hairline:var(--lg-rule);
+  --card-2:var(--lg-inset)
+}
+[data-glass=liquid][data-lg-scope=controls] :is(.net-overview,.ahero,.v6-hero) {
+  background:var(--lg-summary);border-radius:calc(var(--panel-radius) + 4px);
+  box-shadow:var(--shadow-2);text-shadow:none
+}
+[data-glass=liquid][data-lg-scope=controls] .net-overview {
+  --gutter:clamp(15px,4.9vw,22px);padding:17px var(--gutter) 0
+}
+@media(min-height:501px) {
+ [data-glass=liquid][data-lg-scope=controls] .net-rates {margin:17px 0 6px}
+}
+[data-glass=liquid][data-lg-scope=controls] .net-readout b.num[id] {font-weight:610}
+[data-glass=liquid][data-lg-scope=controls] .net-chart {filter:none}
+[data-glass=liquid][data-lg-scope=controls] #hero-spark-hud {margin-bottom:12px}
+[data-glass=liquid][data-lg-scope=controls] .net-feedback {
+  margin:0 calc(-1*var(--gutter));padding:1px var(--gutter);background:var(--lg-summary-foot)
+}
+[data-glass=liquid][data-lg-scope=controls] .net-feedback .v6-dev-banner-l>span.txt {word-break:keep-all}
+[data-glass=liquid][data-lg-scope=controls] .dev-h {text-shadow:none;padding-block:14px}
+[data-glass=liquid][data-lg-scope=controls] .dev.open .dev-meta.extra {-webkit-line-clamp:unset}
+[data-glass=liquid][data-lg-scope=controls] .dev-h .av {
+  box-shadow:none;background:var(--lg-avatar);border-radius:32%
+}
+[data-glass=liquid][data-lg-scope=controls] [data-tint=offline] .dev-h .av {color:var(--text-3);background:var(--input)}
+[data-glass=liquid][data-lg-scope=controls] [data-tint=blocked] .dev-h .av {color:var(--badge-red);background:var(--badge-red-bg)}
+[data-glass=liquid][data-lg-scope=controls] .dev-h .av .dot {box-shadow:none}
+[data-glass=liquid][data-lg-scope=controls] .dev-pane .bw-card {background:none;box-shadow:none}
+[data-glass=liquid][data-lg-scope=controls] .dev-h .nm {font-size:15.5px;font-weight:630}
 
 /* Content hierarchy per route. */
 [data-glass=liquid] .ahero {padding:17px 19px}
@@ -186,7 +251,7 @@
 }
 [data-glass=liquid] [data-mkey="app-ifaces"] .chip.on::before{background:var(--green)}
 [data-glass=liquid][data-wp-ready] [data-mkey="app-ifaces"] {
-  background:var(--card-2);border-radius:var(--r-md);padding:7px 13px
+  background:var(--lg-paper,var(--card-2));border-radius:var(--r-md);padding:7px 13px
 }
 [data-glass=liquid] .app-cat-bar {height:12px;gap:3px}
 [data-glass=liquid] .app-cat-leg{font-size:12px}
@@ -197,7 +262,7 @@
 [data-glass=liquid] .v6-dot {box-shadow:none}
 [data-glass=liquid] .cc-tile .cc-orb {border-radius:50%;box-shadow:none}
 [data-glass=liquid] .v6-hero .cc-tile {padding:10px}
-[data-glass=liquid] .counter{padding-block:15px;border-radius:calc(var(--r-lg)*.73);background:var(--reading);backdrop-filter:var(--micro);-webkit-backdrop-filter:var(--micro)}
+[data-glass=liquid] .counter{padding-block:15px;border-radius:calc(var(--r-lg)*.73);background:var(--reading);backdrop-filter:var(--lg-surface-filter,var(--micro));-webkit-backdrop-filter:var(--lg-surface-filter,var(--micro))}
 [data-glass=liquid] .counter .n {font-weight:600;font-size:29px}
 [data-glass=liquid] .counter .l {font-weight:500;color:var(--text-2)}
 [data-glass=liquid] .pu {padding:17px 18px}
@@ -214,7 +279,35 @@
   border:0;box-shadow:var(--shadow-3);border-radius:calc(var(--r-lg) + 5px)
 }
 [data-glass=liquid] .sheet {width:min(520px,calc(100% - 18px));padding:18px 19px}
-[data-glass=liquid] .dd-menu {border-radius:var(--r-md)}
+/* Grow the popover from the actual filter capsule. Keep the type at 1:1
+   and clip it at the moving edge. CSS reverses from the presented size. */
+[data-glass=liquid] .dd-menu {
+  --drop:52px;--shift:0px;--unfold:cubic-bezier(.21,.85,.3,1);--fold:cubic-bezier(.35,.08,.32,1);
+  top:0;right:0;min-width:0;width:100%;max-height:46px;overflow:hidden;
+  contain:layout;visibility:hidden;transform:translateY(0);
+  border-radius:23px;box-shadow:var(--lip),var(--shadow-3);
+  transition:width .2s var(--fold),max-height .19s var(--fold),transform .21s var(--fold),
+    right .21s var(--fold),border-radius .17s,opacity .12s .05s,visibility 0s .21s
+}
+[data-glass=liquid] .dd.open .dd-menu {
+  width:max(180px,100%);max-height:240px;right:var(--shift);transform:translateY(var(--drop));visibility:visible;
+  border-radius:calc(var(--r-md) + 4px);
+  transition:width .29s var(--unfold),max-height .34s cubic-bezier(.29,.44,.26,1),transform .36s cubic-bezier(.19,.88,.26,1.06),
+    right .32s var(--unfold),border-radius .29s,opacity .09s,visibility 0s
+}
+[data-glass=liquid] .dd-menu button {
+  white-space:nowrap;border-radius:calc(var(--r-md) - 2px);opacity:0;translate:0 -6px;
+  transition:opacity .09s,translate .16s
+}
+[data-glass=liquid] .dd.open .dd-menu button {
+  opacity:1;translate:0 0;transition:opacity .14s .025s,translate .25s var(--unfold) .025s
+}
+[data-glass=liquid] .dd-menu button.on {background:rgb(var(--sub-rgb)/.08)}
+/* Short landscape screens have more room beside the trigger than
+   below it, where the dock would cover the last item. */
+@media(min-width:510px) and (max-height:620px) {
+  [data-glass=liquid] .dd-menu {--drop:calc(23px - 50%);--shift:calc(100% + 6px)}
+}
 [data-glass=liquid] :is(.toast,.undo-pill) {background:rgb(var(--glass-rgb)/.82);color:var(--text-1);border:0;box-shadow:var(--shadow-3)}
 [data-glass=liquid] :is(.box,.btn,.selbox,.gx-btn,.chip){border-radius:var(--r-md);box-shadow:none}
 [data-glass=liquid] .box {min-height:44px;border:1px solid transparent}
@@ -223,23 +316,136 @@
 [data-glass=liquid] :is(.btn.pri,.chip.on) {background:var(--ink-brand);color:var(--sheet-on);border-color:transparent}
 [data-glass=liquid] .btn.sec {background:var(--input);color:var(--ink-brand);border:0}
 [data-glass=liquid] .seg {background:var(--reading);border:0;border-radius:35px}
-[data-glass=liquid] .seg .thumb {background:rgb(var(--glass-rgb)/.72);border-radius:inherit;box-shadow:inset 0 .6px .7px rgb(255 255 255/.16),0 2px 9px rgb(var(--depth)/.095)}
-[data-glass=liquid][data-theme=dark] .seg .thumb {background:rgb(191 221 255/.17)}
+/* The native controls keep their hit targets. The lens is a separate layer
+   below segment labels and has a filter only while it's being handled. */
+[data-glass=liquid] .seg .thumb {
+  --lift:0;--cap-tint:rgb(255 255 255 / calc(.72 - .32 * var(--lift)));
+  background:none;box-shadow:none;border-radius:inherit;pointer-events:none
+}
+[data-glass=liquid][data-theme=dark] .seg .thumb {
+  --cap-tint:rgb(191 221 255 / calc(.17 + .06 * var(--lift)))
+}
+[data-glass=liquid] .seg .thumb::after {
+  content:"";position:absolute;inset:0;border-radius:inherit;background:var(--cap-tint);
+  transform:scale(calc(1 + .044 * var(--lift)),calc(1 + .16 * var(--lift)));
+  box-shadow:inset 0 .6px .7px rgb(255 255 255/.16),0 2px 9px rgb(var(--depth)/calc(.11 + .085 * var(--lift)));
+  backdrop-filter:var(--contact-optics,none)
+}
 [data-glass=liquid] .seg button {font-weight:550;min-width:0;padding-inline:4px;transition:color .2s}
 [data-glass=liquid] .seg button.on {color:var(--ink-brand);font-weight:680}
 [data-glass=liquid] .seg.small{background:var(--input)}
 [data-glass=liquid] .seg.small button{height:31px;padding-inline:9px}
-[data-glass=liquid] .toggle {background:rgb(var(--sub-rgb)/.19);width:50px;height:30px;border-radius:20px}
-[data-glass=liquid] .toggle::after {width:28px;height:26px;border-radius:16px;background:#fcfdff;box-shadow:0 2px 5px #10254421;transition:width .24s var(--q-soft),transform .32s var(--q-soft)}
+[data-glass=liquid] :is(.toggle,.appearance-range) {
+  --lift:0;--cap-tint:rgb(251 253 255 / calc(.96 - .69 * var(--lift)));
+  --cap-shadow:0 1px 3px #10254426,0 3px 9px -2px rgb(var(--depth)/calc(.23 + .12 * var(--lift))),
+    inset 0 1px 1.5px rgb(255 255 255 / calc(.18 + .19 * var(--lift))),
+    inset 0 -1px 2px rgb(var(--depth)/.10)
+}
+[data-glass=liquid] .toggle {
+  background:rgb(var(--sub-rgb)/.23);width:50px;height:30px;border-radius:20px;
+  box-shadow:inset 0 1px 2px rgb(var(--depth)/.09)
+}
+[data-glass=liquid] .toggle[aria-checked]::after {
+  width:28px;height:26px;border-radius:16px;background:var(--cap-tint);
+  translate:0;transform:scale(calc(1 + .42 * var(--lift)),calc(1 + .38 * var(--lift)));
+  box-shadow:var(--cap-shadow);backdrop-filter:var(--contact-optics,none);
+  transition:translate .33s cubic-bezier(.2,1.16,.31,1)
+}
 [data-glass=liquid] .toggle[aria-checked=true]{background:var(--green)}
-[data-glass=liquid] .toggle:active::after {width:34px;background:#ffffffe6}
-[data-glass=liquid] input[type=range]{appearance:none;background:none;accent-color:var(--ink-brand);border-radius:18px}
-[data-glass=liquid] input[type=range]::-webkit-slider-runnable-track{height:6px;border-radius:8px;background:var(--input)}
-[data-glass=liquid] input[type=range]::-webkit-slider-thumb{appearance:none;width:28px;height:22px;margin-top:-8px;border-radius:20px;background:var(--card-solid);box-shadow:var(--shadow-2)}
+[data-glass=liquid] .toggle[aria-checked=true]::after {translate:18px}
+[data-glass=liquid] #sheet-body .toggle {--sheet-on:rgb(var(--glass-rgb) / calc(.96 - .65 * var(--lift)))}
+@supports not (translate:18px) {
+  [data-glass=liquid] .toggle[aria-checked=true]::after {transform:translateX(18px)}
+}
+[data-glass=liquid] input.appearance-range {
+  --end:calc(15px + (100% - 30px) * var(--range-fill,.5));
+  position:relative;appearance:none;background:none;accent-color:var(--ink-brand);border-radius:18px
+}
+[data-glass=liquid] input.appearance-range::-webkit-slider-runnable-track {
+  height:6px;border-radius:8px;
+  background:linear-gradient(to right,var(--ink-brand) calc(var(--end) - 2px),rgb(var(--sub-rgb)/.2) calc(var(--end) + 2px))
+}
+[data-glass=liquid] input.appearance-range::-webkit-slider-thumb {
+  appearance:none;width:30px;height:22px;margin-top:-8px;border-radius:20px;
+  transform:scale(calc(1 + .30 * var(--lift)),calc(1 + .38 * var(--lift)));
+  background:var(--cap-tint);box-shadow:var(--cap-shadow)
+}
+/* A #filter reference from Blink's native thumb cannot see document SVGs.
+   Overlay the lens on the host while keeping the original hit area and drag. */
+[data-glass=liquid] input.appearance-range[data-contact=knob]::-webkit-slider-thumb {opacity:0}
+[data-glass=liquid] input.appearance-range[data-contact=knob]::after {
+  content:"";position:absolute;pointer-events:none;top:50%;left:var(--end);
+  width:30px;height:22px;border-radius:20px;
+  transform:translate(-50%,-50%) scale(calc(1 + .30 * var(--lift)),calc(1 + .38 * var(--lift)));
+  background:var(--cap-tint);box-shadow:var(--cap-shadow);backdrop-filter:var(--contact-optics,none)
+}
+[data-glass=liquid] [data-contact=knob] {
+  --contact-optics:blur(.5px) url(#hnc-fluid-knob) saturate(1.22)
+}
+[data-glass=liquid] [data-contact=segment] {
+  --contact-optics:blur(.6px) url(#hnc-fluid-segment) saturate(1.12)
+}
+[data-glass=liquid]:is(.calm,.lowfx,.fx-nopress) .toggle[aria-checked]::after {transition:none}
 [data-glass=liquid] .empty{color:var(--text-2);padding:35px 18px}
 [data-glass=liquid] .empty::before{content:"";display:block;width:31px;height:31px;margin:0 auto 12px;border:2px dashed var(--text-3);border-radius:50%;opacity:.54}
 [data-glass=liquid] .skel{border:0;background:var(--card)}
 [data-glass=liquid] .banner {border:0;border-radius:var(--r-md);box-shadow:var(--shadow)}
+
+/* Section titles and their data form a single surface. The gaps below
+   are the existing grid row gaps, cancelled only for an adjacent pair. */
+[data-glass=liquid][data-lg-scope=controls] .counters {
+  gap:0;padding-block:15px;background:var(--lg-summary);
+  border-radius:var(--panel-radius);box-shadow:var(--shadow)
+}
+[data-glass=liquid][data-lg-scope=controls] .counter {padding-block:0;background:none;box-shadow:none;border-radius:0}
+[data-glass=liquid][data-lg-scope=controls] .counter+.counter {border-inline-start:1px solid var(--lg-rule)}
+[data-glass=liquid][data-lg-scope=controls] .counter .n {font-weight:650;letter-spacing:-.03em}
+[data-glass=liquid][data-lg-scope=controls] #pu-dev-rank .hbar-btn {
+  grid-template-columns:minmax(128px,28%) minmax(0,1fr) auto;border-radius:0;min-height:44px
+}
+[data-glass=liquid][data-lg-scope=controls] :is(#pu-dev-rank .rk-nm,.hbar[data-mkey^="aub:"] .n) {
+  white-space:normal;overflow-wrap:anywhere;text-align:left
+}
+[data-glass=liquid][data-lg-scope=controls] .rk-dot.on {box-shadow:none}
+/* Legacy dividers occupy the even child indices, but are not grid items. */
+[data-glass=liquid][data-lg-scope=controls] .ahero .stats>div:nth-child(4n+3) {
+  padding-left:16px;border-inline-start:1px solid var(--lg-rule)
+}
+[data-glass=liquid][data-lg-scope=controls] .ahero .v {margin-top:4px;font-weight:660}
+[data-glass=liquid][data-lg-scope=controls] .cc-bento-row .cc-txt :is(b,small) {
+  white-space:normal;overflow-wrap:anywhere;line-height:1.45
+}
+[data-glass=liquid][data-lg-scope=controls] :is(.subview>.note,.subview>.empty,#set-empty) {
+  background:var(--lg-paper);color:var(--lg-info);padding:12px 16px;border-radius:var(--r-md)
+}
+[data-glass=liquid][data-lg-scope=controls] .set-top-meta .linkish {
+  background:var(--lg-paper);border-radius:28px;padding-inline:12px
+}
+[data-glass=liquid][data-lg-scope=controls] .set-lv-sec {
+  gap:0;background:var(--lg-paper);border-radius:var(--panel-radius)
+}
+[data-glass=liquid][data-lg-scope=controls] :is(.set-lv-sec,.subview)>div.sec:has(+:is(.glass,.cols)) {
+  background:var(--lg-paper);border-radius:var(--panel-radius) var(--panel-radius) 0 0;
+  font-size:16px;font-weight:660;align-items:center;padding:14px 17px 10px;
+  color:var(--text-1);border-bottom:1px solid var(--lg-rule)
+}
+[data-glass=liquid][data-lg-scope=controls] .subview>div.sec:has(+.glass) {margin-bottom:-12px}
+[data-glass=liquid][data-lg-scope=controls] #p-settings .scard-stack,
+[data-glass=liquid][data-lg-scope=controls] .subview>div.sec+.glass {
+  border-top-left-radius:0;border-top-right-radius:0;box-shadow:none
+}
+[data-glass=liquid][data-lg-scope=controls] .scard-stack .scard-h {padding-block:13px}
+[data-glass=liquid][data-lg-scope=controls] .scard-h small {white-space:normal;overflow-wrap:anywhere}
+[data-glass=liquid][data-lg-scope=controls] .pu-sim-act {
+  color:var(--ink-brand);background:var(--lg-inset);border:0;font-size:12px;min-height:32px;padding:4px 10px
+}
+[data-glass=liquid][data-lg-scope=controls] .pu-sim .h .n svg {color:var(--ink-brand)}
+[data-glass=liquid][data-lg-scope=controls] :is(.sheet,.v6-drawer) {
+  background:var(--lg-paper);-webkit-backdrop-filter:none;backdrop-filter:none
+}
+[data-glass=liquid][data-lg-scope=controls] .sheet :is(.tool-block,.notify-categories,.notify-choice) {
+  background:var(--lg-inset)
+}
 
 /* Preserve text against the scene outside a surface. The wallpaper analyser
    supplies independent bands for the header and unframed section labels. */
@@ -255,13 +461,22 @@
 [data-glass=liquid][data-wp-ready] .brand-title svg{color:currentColor}
 
 [data-glass=liquid][data-wp-ready] :is(.wrap,.subview,.set-lv-sec,.cols>div)>:is(div.sec,.set-lv-hd,.set-top-meta,.dsec,.foot) {
-  background:var(--reading);color:var(--text-1);border-radius:var(--r-md);padding:8px 13px;backdrop-filter:var(--micro);-webkit-backdrop-filter:var(--micro)
+  background:var(--lg-paper,var(--reading));color:var(--text-1);border-radius:var(--r-md);padding:8px 13px;backdrop-filter:var(--lg-surface-filter,var(--micro));-webkit-backdrop-filter:var(--lg-surface-filter,var(--micro))
 }
 [data-glass=liquid][data-wp-ready] .page::before {color:#142039;text-shadow:0 1px 6px #ffffffa6}
 [data-glass=liquid][data-wp-top=dark] .page::before {color:#fff;text-shadow:0 1px 6px #081728ad}
 [data-glass=liquid][data-wp-texture] .page::before {background:var(--data);color:var(--text-1);text-shadow:none;padding:8px 13px;border-radius:var(--r-md)}
 [data-glass=liquid][data-wp-text=capsule] .device-heading {background:var(--card-2);border-radius:var(--r-md);padding-inline:12px;margin-bottom:8px}
 [data-glass=liquid][data-wp-text=capsule] .device-heading :is(h2,button){color:var(--text-1);text-shadow:none}
+@media(max-width:570px) {
+ [data-glass=liquid][data-lg-scope=controls] #pu-dev-rank .hbar-btn {
+   grid-template-columns:minmax(0,1fr) auto;gap:6px 8px;padding:10px 3px;border-top:none
+ }
+ [data-glass=liquid][data-lg-scope=controls] #pu-dev-rank .hbar-btn>span:nth-child(2) {
+   grid-row:2;grid-column:1/-1;background:var(--lg-inset);border-radius:4px
+ }
+ [data-glass=liquid][data-lg-scope=controls] #pu-dev-rank .b {height:6px}
+}
 @media(max-width:390px) {
  [data-glass=liquid] .header{gap:5px}
  [data-glass=liquid] .net-overview{padding-inline:17px}
@@ -270,6 +485,12 @@
  [data-glass=liquid] .dev-h .av{width:39px;height:39px}
  [data-glass=liquid] .quick-pills .qpill{padding-inline:4px}
  [data-glass=liquid] .device-actions button{padding-inline:6px}
+}
+@media(max-width:375px) {
+ [data-glass=liquid][data-lg-scope=controls] .net-feedback .v6-dev-banner-l>span.txt {font-size:11px}
+ [data-glass=liquid][data-lg-scope=controls] .dev:not(.open) .dev-apps {
+   flex-wrap:wrap;gap:2px 4px;white-space:normal;overflow-wrap:anywhere
+ }
 }
 @media(max-width:355px) {
  [data-glass=liquid] .header{gap:3px}
@@ -294,7 +515,18 @@
 @media(min-width:900px) {
  [data-glass=liquid] .dev-split{grid-template-columns:minmax(0,1fr) minmax(380px,44%)}
  [data-glass=liquid] .ahero .stats{grid-template-columns:repeat(4,1fr)}
+ [data-glass=liquid][data-lg-scope=controls] .ahero .stats>div:nth-child(5){padding-left:16px;border-inline-start:1px solid var(--lg-rule)}
  [data-glass=liquid] .dev-split .dev-side{border-radius:var(--r-lg)}
+ [data-glass=liquid][data-lg-scope=controls] #p-settings .tool-rack:not(.searching) {
+   grid-template-columns:repeat(2,minmax(0,1fr))
+ }
+ [data-glass=liquid][data-lg-scope=controls] .set-lv-sec .cols {gap:0;align-items:stretch}
+ [data-glass=liquid][data-lg-scope=controls] #p-settings .cols>.scard-stack {
+   align-content:start;background:none
+ }
+ [data-glass=liquid][data-lg-scope=controls] #p-settings .cols>.scard-stack+.scard-stack {
+   border-left:1px solid var(--lg-rule);border-bottom-left-radius:0
+ }
 }
 @media(max-height:500px) {
  [data-glass=liquid] .header{min-height:46px;padding-block:4px}

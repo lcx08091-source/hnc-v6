@@ -25,6 +25,8 @@
   const themes = {liquid:'液态玻璃',frosted:'经典毛玻璃',default:'极简精密',cyber:'赛博机甲'};
   const recipes = {pure:'纯透无框',prism:'棱镜色散',dew:'凝脂水滴'};
   const modes = {light:'浅色',dark:'深色',auto:'跟随系统'};
+  const scopes = {full:'全域',controls:'分层'};
+  const engines = {webgl:'WebGL 2',webgpu:'WebGPU',native:'原生柔化',off:'光效已关闭'};
   const names = Object.keys(schema);
   const defaults = () => Object.fromEntries(names.map(k => [k, schema[k][4]]));
   const presets = 'hnc.preview.materials.v1';
@@ -53,6 +55,10 @@
           <select aria-label="界面风格" id="lab-style">${options(themes)}</select>
           <select aria-label="明暗" id="lab-mode">${options(modes)}</select>
         </div>
+        <div class="lab-pair lab-choice" id="lab-scope" role="group" aria-label="玻璃范围">
+          <button data-scope="full">全域玻璃<small>内容面板与控件</small></button>
+          <button data-scope="controls">分层玻璃<small>仅导航与控件</small></button>
+        </div>
         <div class="lab-pair">
           <select aria-label="液态配方" id="lab-recipe">${options(recipes)}</select>
           <button id="lab-liquid">切换到液态玻璃</button>
@@ -68,11 +74,14 @@
       <section id="lab-optics" hidden><button id="lab-inspect">在壁纸上拖动试镜</button>${names.slice(0,13).map(parameter).join('')}</section>
       <section id="lab-motion" hidden>${names.slice(13).map(parameter).join('')}</section>
       <section id="lab-perf" hidden>
-        <div class="lab-pair" role="group" aria-label="液态玻璃绘制模式">
-          <button data-render="auto">自动</button><button data-render="lite">轻量</button>
+        <div class="lab-pair lab-choice" role="group" aria-label="液态玻璃绘制模式">
+          <button data-render="auto">自动<small>WebGL 2</small></button>
+          <button data-render="gpu">实验<small>WebGPU</small></button>
+          <button data-render="lite">轻量<small>原生柔化</small></button>
         </div>
-        <p id="lab-path"></p>
-        <p>面板收起后请滚动列表或拖动底栏。结束后点「调试」查看结果，提前打开将取消。可换模式重复对比。</p>
+        <div id="lab-path"></div>
+        <p id="lab-gpu" role="status"></p>
+        <p>计时期间请滚动列表或拖动底栏。结束后点「调试」查看结果，提前打开会取消本次自测。</p>
         <div class="lab-pair">
           <button id="lab-record">开始 8 秒自测</button>
           <button id="lab-report" disabled>导出结果</button>
@@ -142,22 +151,51 @@
   // measures rAF scheduling only. A hidden document invalidates the whole run.
   const reports=[];
   let frameId=null;
-  function showRenderer() {
-    const {mode,path}=HNCOptics.info;
-    const liquid=motionTheme()==='liquid';
-    for (const button of panel.querySelectorAll('[data-render]')) {
-      button.setAttribute('aria-pressed',String(mode===button.dataset.render));
-      button.disabled=!liquid;
+  const scope=()=>html.dataset.lgScope==='controls'?'controls':'full';
+  const optical=path=>path==='webgl'||path==='webgpu';
+  function showScope() {
+    el('scope').hidden=motionTheme()!=='liquid';
+    for (const button of panel.querySelectorAll('[data-scope]')) {
+      button.setAttribute('aria-pressed',String(button.dataset.scope===scope()));
     }
-    el('path').textContent=!liquid?'绘制模式只用于液态玻璃。':
-      path==='webgl'?'当前用 WebGL 计算壁纸折射。轻量模式只保留原生背景柔化。':
-      path==='native'?'当前用浏览器原生背景柔化，已省去壁纸折射。':'当前已关闭液态玻璃光效。';
+  }
+  panel.querySelectorAll('[data-scope]').forEach(button=>{
+    button.onclick=()=>{
+      if(scope()===button.dataset.scope)return;
+      // The file defines its opening scope. Comparing materials here never
+      // changes the other build or a saved HNC-visual/1 preset.
+      html.dataset.lgScope=button.dataset.scope;
+      showScope();
+    };
+  });
+  let pathTimer=0;
+  function showRenderer() {
+    clearTimeout(pathTimer);
+    if (panel.hidden || group!=='perf') return;
+    const {mode,path,quality,gpuStatus}=HNCOptics.info;
+    const liquid=motionTheme()==='liquid';
+    // This value weights dispersion and steers a few resolution tiers.
+    // It is not the percentage of pixels rendered.
+    const level=optical(path)&&Number.isFinite(quality)?' · 画质系数 '+quality.toFixed(2):'';
+    const caption=liquid?scopes[scope()]+' · '+engines[path]+level:'绘制模式只用于液态玻璃。';
+    const gpu=liquid&&mode==='gpu'&&gpuStatus||'';
+    if (el('path').textContent!==caption) el('path').textContent=caption;
+    if (el('gpu').textContent!==gpu) el('gpu').textContent=gpu;
+    // Adapter selection can complete after the preview requested GPU mode.
+    // Keep the displayed path in sync only while its readout is visible.
+    if(liquid && mode!=='lite') pathTimer=setTimeout(showRenderer,250);
+  }
+  function rendererButtons(){
+    for (const button of panel.querySelectorAll('[data-render]')) {
+      button.setAttribute('aria-pressed',String(HNCOptics.info.mode===button.dataset.render));
+      button.disabled=motionTheme()!=='liquid';
+    }
+    showRenderer();
   }
   panel.querySelectorAll('[data-render]').forEach(button=>{
     button.onclick=()=>{
       HNCOptics.mode(button.dataset.render);
-      showRenderer();
-      requestAnimationFrame(showRenderer);
+      rendererButtons();
     };
   });
   function stopRecord(reason) {
@@ -181,7 +219,8 @@
     rows.replaceChildren();
     for(const r of reports) {
       const row=rows.insertRow();
-      const label=r.style==='liquid'?(r.render.mode==='lite'?'轻量':'自动'):themes[r.style];
+      const path=r.render.endPath;
+      const label=r.style==='liquid'?scopes[r.scope]+' · '+(r.render.mode==='lite'?'轻量':engines[path]):themes[r.style];
       const cells=[label,r.medianMs.toFixed(1),r.p95Ms.toFixed(1),r.above33ms+' / '+r.samples];
       cells.forEach(text=>{row.insertCell().textContent=text});
     }
@@ -193,7 +232,7 @@
   el('record').onclick=()=>{
     if(frameId!==null)return;
     const intervals=[];
-    const meta={...snapshot(),render:{mode:HNCOptics.info.mode,path:HNCOptics.info.path},
+    const meta={...snapshot(),scope:scope(),render:{mode:HNCOptics.info.mode,path:HNCOptics.info.path},
       width:innerWidth,height:innerHeight,dpr:devicePixelRatio,paused:HNCMock.paused,
       scene:html.dataset.probe || (S.wpId==='custom'?'custom':'default')};
     close();
@@ -205,7 +244,10 @@
       if(start===undefined) start=now;
       else if(now>last) intervals.push(Math.round((now-last)*100)/100);
       last=now;
-      if(now-start>=8000)finishRecord(meta,intervals,now-start);
+      if(now-start>=8000) {
+        meta.render.endPath=HNCOptics.info.path;
+        finishRecord(meta,intervals,now-start);
+      }
       else frameId=requestAnimationFrame(sample);
     }
     frameId=requestAnimationFrame(sample);
@@ -219,7 +261,9 @@
     el('bg').value=html.dataset.probe || (presetIds.has(S.wpId) || S.wpId==='custom' ? S.wpId : 'none');
     html.style.setProperty('--scene-play',HNCMock.paused?'paused':'running');
     el('pause').textContent=HNCMock.paused?'恢复数据':'暂停数据';
-    if(group==='perf')showRenderer();
+    showScope();
+    if(group==='perf') rendererButtons();
+    else clearTimeout(pathTimer);
     panel.querySelectorAll('[data-adjust]').forEach(input=>{
       const key=input.dataset.adjust;
       input.value=key==='tint'?S.glassTint:values[key];
@@ -230,7 +274,7 @@
     let msg='';
     if(!liquid && (group==='optics'||group==='motion'))msg='折射与透镜参数仅液态玻璃可用';
     else if(group==='optics' && HNCOptics.info.mode==='lite')msg='轻量模式已关闭壁纸折射。可在「性能」中切回自动。';
-    else if(group==='optics' && !Hyalite.supported())msg='当前浏览器仅支持背景柔化';
+    else if(group==='optics' && !optical(HNCOptics.info.path) && !Hyalite.supported())msg='当前浏览器仅支持背景柔化';
     status(msg);
   }
   function tab(next){
@@ -247,6 +291,7 @@
     panel.hidden=false;el('risk').hidden=true;tab(group);el('close').focus({preventScroll:true});
   }
   function close() {
+    clearTimeout(pathTimer);
     panel.hidden=true;trigger.focus({preventScroll:true});trigger.blur();
   }
   trigger.addEventListener('click',open);
@@ -258,7 +303,15 @@
     e.stopPropagation();
     if(e.target.dataset.group) tab(e.target.dataset.group);
   });
-  el('dock').onclick=()=>{ el('dock').textContent=panel.classList.toggle('above')?'移到底部':'移到顶部'; };
+  const landscapeDock=matchMedia('(min-width:600px) and (max-height:540px)');
+  function dockLabel(){
+    const moved=panel.classList.contains('above');
+    el('dock').textContent=landscapeDock.matches?(moved?'移到右侧':'移到左侧'):(moved?'移到底部':'移到顶部');
+  }
+  if (landscapeDock.addEventListener) landscapeDock.addEventListener('change',dockLabel);
+  else landscapeDock.addListener(dockLabel);
+  dockLabel();
+  el('dock').onclick=()=>{ panel.classList.toggle('above');dockLabel(); };
   el('pause').onclick=()=>{ HNCMock.paused?HNCMock.resume():HNCMock.pause();sync(); };
   el('clear').onclick=()=>{ el('risk').hidden=!el('risk').hidden; };
   el('confirm').onclick=()=>HNCMock.reset();
@@ -438,7 +491,7 @@
   function legends() {
     for (const btn of stage.querySelectorAll('[data-recipe]'))btn.setAttribute('aria-pressed',String(btn.dataset.recipe===S.lgVariant));
     kind.textContent=wide?'换成圆形':'换成长条';
-    help.textContent=HNCOptics.info.path==='webgl'?'在壁纸上拖动，观察玻璃边缘':'当前只显示背景柔化';
+    help.textContent=optical(HNCOptics.info.path)?'在壁纸上拖动，观察玻璃边缘':'当前只显示背景柔化';
   }
   function fit(){size();move()}
   function leave(){

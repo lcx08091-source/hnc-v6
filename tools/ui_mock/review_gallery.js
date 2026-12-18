@@ -10,7 +10,7 @@ const {execFileSync} = require('node:child_process');
 const root = process.argv[2], output = process.argv[3];
 if (!root || !output) throw Error('需要截图目录和输出文件');
 const source = Object.create(null);
-for (const group of ['before','pages','recipes','wallpapers','controls','screens']) {
+for (const group of ['before','pages','recipes','wallpapers','controls','screens','dual']) {
   if (!fs.existsSync(path.join(root,group))) continue;
   for (const file of fs.readdirSync(path.join(root,group)).sort()) {
     if (!/^[a-z0-9-]+\.png$/.test(file)) continue;

@@ -146,7 +146,7 @@ async def measure(browser, browser_cdp, html, wallpaper, args):
     if args.no_list_backdrop:
         await page.add_style_tag(content="#dev-list,#dev-list::before,#dev-list::after{backdrop-filter:none!important}")
     if args.no_dock_backdrop:
-        await page.add_style_tag(content=".lens,#lens,.tabbar-bg{backdrop-filter:none!important}")
+        await page.add_style_tag(content=".lens,#lens,.lens::before,.tabbar-bg{backdrop-filter:none!important}")
     if args.no_css_motion:
         await page.add_style_tag(content="*{animation:none!important;transition:none!important}")
     await page.wait_for_timeout(2400)
@@ -224,10 +224,20 @@ async def run(args):
     if args.wallpaper:
         results["wall_sha256"] = hashlib.sha256(args.wallpaper.read_bytes()).hexdigest()
     snapshots = {f: f.read_bytes() for f in args.files}
+    # The ablation changes only the renderer argument in an in-memory copy.
+    # Keep the same touch stream, eligibility, geometry and scheduling code.
+    cases = []
+    for file, data in snapshots.items():
+        cases.append((file, data, False))
+        if args.compare_fixed:
+            line = b"renderer.draw(items,quality)"
+            if data.count(line) != 1:
+                raise ValueError(f"No unique adaptive draw call in {file}")
+            cases.append((file, data.replace(line, b"renderer.draw(items,1)"), True))
     async with async_playwright() as pw:
         for i in range(args.runs):
             # Reverse order on alternating passes. Each file gets a fresh browser.
-            for file in (args.files if not i % 2 else reversed(args.files)):
+            for file, data, fixed in (cases if not i % 2 else reversed(cases)):
                 browser = await pw.chromium.launch(executable_path=args.chromium)
                 try:
                     browser_cdp = await browser.new_browser_cdp_session()
@@ -238,10 +248,11 @@ async def run(args):
                         if args.wall_only and not wp:
                             continue
                         scenario = "photo" if wp else "default"
-                        print("Running", i + 1, file.name, scenario, flush=True)
-                        sample = await measure(browser, browser_cdp, snapshots[file].decode(), wp, args)
+                        print("Running", i + 1, file.name, scenario, "fixed" if fixed else "default", flush=True)
+                        sample = await measure(browser, browser_cdp, data.decode(), wp, args)
                         sample.update({"file": file.name, "sha256": hashlib.sha256(snapshots[file]).hexdigest(),
-                                       "scenario": scenario, "run": i + 1})
+                                       "scenario": scenario, "run": i + 1, "fixed_quality": fixed,
+                                       "sample_sha256": hashlib.sha256(data).hexdigest()})
                         results["trials"].append(sample)
                         args.out.write_text(json.dumps(results, indent=2))
                         print("Idle CPU", sample["idle"]["cpu_pct"], "backdrops", sample["visible_backdrops"],
@@ -261,6 +272,8 @@ if __name__ == "__main__":
     parser.add_argument("--no-list-backdrop", action="store_true", help="Remove the device list backdrop")
     parser.add_argument("--no-dock-backdrop", action="store_true", help="Remove dock and lens backdrops")
     parser.add_argument("--no-css-motion", action="store_true", help="Remove DOM CSS animations and transitions")
+    parser.add_argument("--compare-fixed", action="store_true",
+                        help="Alternate the default renderer with a test-only full quality draw")
     parser.add_argument("--no-hyalite", action="store_true")
     parser.add_argument("--chromium", default=os.getenv("CHROMIUM_PATH") or shutil.which("chromium"))
     parser.add_argument("--out", type=Path, default=Path("perf.json"))

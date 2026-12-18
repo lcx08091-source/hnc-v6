@@ -4,7 +4,7 @@
 var lgOn = false;
 var HNCOptics = (function () {
   var root = document.documentElement;
-  var info = { path:'off', mode:'auto', draws:0, uploads:0, windows:0 };
+  var info = { path:'off', mode:'auto', draws:0, uploads:0, windows:0, quality:1, gpuStatus:'' };
   var params = { blur:2, thickness:1, refraction:1, dispersion:1, highlight:1,
     fresnel:1, edge:1, saturation:1, brightness:1, curvature:1 };
   // CSS px: bevel, thickness, blur relative to 2px, channel split, light.
@@ -27,20 +27,19 @@ var HNCOptics = (function () {
   };
   var canvas, renderer, pending, attempts=0, failed=false;
   var surface, surfaceKey='', texture, src='', sourceImage;
-  var frame=0, key='', lastTuning='', timer=0, page, visible=[], ro, mo, sceneObserver;
+  var frame=0, key='', lastTuning='', page, visible=[], ro, mo, sceneObserver;
   var gesture, lastMode, surfaceNodes=[], isolated=null, power=0;
   var reduced=typeof matchMedia==='function' ? matchMedia('(prefers-reduced-transparency: reduce)') : null;
   function eligible() {
-    return lgOn && S.page!=='json-health' && info.mode==='auto' && !(reduced && reduced.matches);
+    return lgOn && S.page!=='json-health' && info.mode!=='lite' && !(reduced && reduced.matches);
   }
   function path(value) {
     if (info.path!==value) info.path=value;
   }
   function request() {
-    if (!frame && eligible() && !timer && !document.hidden) frame=requestAnimationFrame(paint);
+    if (!frame && eligible() && !document.hidden) frame=requestAnimationFrame(paint);
   }
   function clear() {
-    if (plate) plate.hidden=true;
     if (canvas) canvas.hidden=true;
     visible.forEach(function(el){el.removeAttribute('data-refract')});
     visible=[];
@@ -49,9 +48,9 @@ var HNCOptics = (function () {
   }
   function dispose() {
     clear();
-    releasePlate();
     if (renderer) renderer.destroy(true);
     if (canvas) canvas.remove();
+    gpuActive=false;
     renderer=canvas=texture=surface=null;
     surfaceKey='';
   }
@@ -59,13 +58,55 @@ var HNCOptics = (function () {
     path(lgOn?'native':'off');
     clear();
   }
-  function engine() {
-    if (failed || !window.Hyalite || !Hyalite.supported()) return false;
-    if (renderer) return true;
-    canvas=document.createElement('canvas');
+  // WebGPU is optional. Keep the WebGL scene alive until the replacement
+  // has an adapter, a device and validated pipelines. Never reuse a canvas
+  // with a different context type or install a late result from a prior mode.
+  var generation=0, gpuPending=false, gpuFailed=false, gpuActive=false;
+  function mount(node) {
+    canvas=node;
     canvas.id='hnc-optics';
     canvas.hidden=true;
     canvas.setAttribute('aria-hidden','true');
+    var behind=document.getElementById('hnc-wallpaper') || document.querySelector('.mesh');
+    if (behind) behind.after(canvas); else document.body.prepend(canvas);
+  }
+  function gpuStart() {
+    if (gpuPending || gpuFailed || gpuActive || !window.Hyalite) return;
+    var token=++generation;
+    var next=document.createElement('canvas');
+    gpuPending=true;
+    info.gpuStatus='正在检查 WebGPU 设备';
+    function recover(error) {
+      if (generation!==token) return;
+      generation++;
+      gpuPending=false;
+      gpuFailed=true;
+      info.gpuStatus='WebGPU 不可用，回退到兼容路径 · '+String(error.message || error).slice(0,90);
+      if (gpuActive) {
+        dispose();
+        failed=false;
+      }
+      request();
+    }
+    if (!navigator.gpu || !Hyalite.createGPU) { recover('内核未提供接口'); return; }
+    Hyalite.createGPU(next,recover).then(function(gpu){
+      if (generation!==token || !eligible() || info.mode!=='gpu') { gpu.destroy(true); return; }
+      gpuPending=false;
+      dispose();
+      failed=false;
+      gpuActive=true;
+      mount(next);
+      renderer=gpu;
+      info.gpuStatus='正在使用 WebGPU 多阶段渲染';
+      request();
+    }).catch(recover);
+  }
+  function engine() {
+    if (!window.Hyalite) return false;
+    if (info.mode==='gpu') gpuStart();
+    if (renderer) return true;
+    if (failed || !Hyalite.supported()) return false;
+    mount(document.createElement('canvas'));
     canvas.addEventListener('webglcontextlost',function(e){
       if (canvas!==e.target) return;
       e.preventDefault();
@@ -73,7 +114,7 @@ var HNCOptics = (function () {
       // on a restored context. Only keep the canvas for its restore event.
       renderer=texture=surface=null;
       surfaceKey='';
-      releasePlate(); fallback(); failed=true;
+      fallback(); failed=true;
     });
     canvas.addEventListener('webglcontextrestored',function(e){
       if (canvas!==e.target) return;
@@ -81,14 +122,11 @@ var HNCOptics = (function () {
     });
     renderer=Hyalite.create(canvas);
     if (!renderer) { failed=true; dispose(); return false; }
-    var behind=document.getElementById('hnc-wallpaper') || document.querySelector('.mesh');
-    if (behind) behind.after(canvas); else document.body.prepend(canvas);
     return true;
   }
   function wallpaper(url) {
     if (url===src) return;
     src=url;
-    releasePlate();
     sourceImage=null;
     if (!url) { request(); return; }
     // The CSS wallpaper is already decoded by commitTextureToScreen. Never
@@ -129,69 +167,49 @@ var HNCOptics = (function () {
       refraction:b[5]*params.refraction,curvature:params.curvature,fresnel:params.fresnel,
       saturation:b[6]*params.saturation,brightness:params.brightness};
   }
-  // Long lists can be many screenfuls high. Filtering a backdrop of this
-  // size while moving it also rasterizes unseen rows in some WebViews.
-  // Reuse one softened view of the wallpaper. Only its aperture scrolls.
-  // The text, controls and any transient overlaid sheets are never copied.
-  var plate, mask, raster, aperture, cachedSource, cachedFilter, cachedBounds;
-  function releasePlate() {
-    if (aperture) aperture.forEach(function(a){a.cancel()});
-    if (plate) plate.remove();
-    plate=mask=raster=aperture=cachedSource=cachedFilter=cachedBounds=null;
+  // Quality follows measured scroll speed in CSS px/ms. Long animation
+  // frames increase the reduction on the next moving frame. Stationary
+  // content never starts a quality feedback loop. Pressure uses the same
+  // sampler as a still frame, with a moving contact in the shader.
+  var motion={at:0, y:0, speed:0, lastFrame:0, cost:0, q:1};
+  function resetMotion() {
+    motion.at=motion.lastFrame=motion.speed=motion.cost=0;
+    motion.y=page?page.scrollTop:0;
+    info.quality=motion.q=1;
   }
-  function preparePlate(el,clip,r) {
-    if (!clip || !window.ScrollTimeline || !('filter' in CanvasRenderingContext2D.prototype)) return;
-    var w=innerWidth, h=innerHeight, length=page.scrollHeight-page.clientHeight;
-    if (length<=0) return releasePlate();
-    if (!plate) {
-      plate=document.createElement('div');
-      plate.id='hnc-list-view';
-      plate.hidden=true;
-      plate.setAttribute('aria-hidden','true');
-      raster=document.createElement('canvas');
-      mask=document.createElement('div');
-      mask.appendChild(raster);
-      plate.appendChild(mask);
-      canvas.before(plate);
+  function fidelity(now,sliding) {
+    if (!sliding && !motion.at && motion.q===1) return 1;
+    if (sliding) motion.at=now;
+    var dt=Math.max(1,now-motion.lastFrame);
+    var age=Math.max(0,now-motion.at);
+    var moving=sliding || (motion.at && age<55);
+    if (moving && motion.lastFrame && dt<110) {
+      var overload=Math.min(1,Math.max(0,(dt-19)/16));
+      motion.cost+=(overload-motion.cost)*(overload>motion.cost ? .48 : .09);
     }
-    var style=field('list'), dim=root.hasAttribute('data-wp-ready') && !root.dataset.probe ? Math.min(.75,+S.wpDim/100 || 0) : 0;
-    var filter=[surfaceKey,style.blur,style.saturation,style.brightness,dim].join(':');
-    if (cachedSource!==surface || cachedFilter!==filter) {
-      var scale=Math.min(1.5,devicePixelRatio||1,Math.sqrt(650000/(w*h)),1.9/Math.max(1,style.blur));
-      var sw=surface.naturalWidth||surface.width, sh=surface.naturalHeight||surface.height;
-      var crop=Math.min(sw/w,sh/h);
-      raster.width=Math.max(1,Math.round(w*scale));
-      raster.height=Math.max(1,Math.round(h*scale));
-      var ctx=raster.getContext('2d');
-      ctx.filter='blur('+(style.blur*scale*.86)+'px) saturate('+style.saturation+') brightness('+(style.brightness*(1-dim))+')';
-      ctx.drawImage(surface,(sw-w*crop)/2,(sh-h*crop)/2,w*crop,h*crop,0,0,raster.width,raster.height);
-      cachedSource=surface;
-      cachedFilter=filter;
+    var speed=sliding?1.5:motion.speed;
+    var target=1;
+    if (moving) {
+      target=Math.max(.04, .84-1.07*speed/(.65+speed)-.48*motion.cost);
     }
-    var box=el.getBoundingClientRect();
-    var top=box.top+page.scrollTop;
-    var bounds=[top,box.left,box.width,box.height,r,length,clip.top,w,h].join(':');
-    if (bounds!==cachedBounds) {
-      plate.style.clipPath='inset('+clip.top+'px 0 0)';
-      mask.style.cssText='position:absolute;overflow:hidden;top:'+top+'px;left:'+box.left+'px;width:'+box.width+'px;height:'+box.height+'px;border-radius:'+r+'px';
-      raster.style.cssText='position:absolute;top:'+(-top)+'px;left:'+(-box.left)+'px;width:'+w+'px;height:'+h+'px';
-      if (aperture) aperture.forEach(function(a){a.cancel()});
-      var options={timeline:new ScrollTimeline({source:page,axis:'y'}),duration:'auto',fill:'both'};
-      // Equal and opposite translations keep the wallpaper fixed in the
-      // viewport while the rounded mask travels with the list.
-      function slide(node,distance) {
-        return node.animate([{transform:'translate3d(0,0,0)'},{transform:'translate3d(0,'+distance+'px,0)'}],options);
-      }
-      aperture=[slide(mask,-length),slide(raster,length)];
-      cachedBounds=bounds;
+    var gain=target<motion.q ? .78 : 1-Math.exp(-Math.min(dt,50)/50);
+    motion.q+=(target-motion.q)*gain;
+    if (!moving && (motion.q>.987 || age>360)) resetMotion();
+    else {
+      motion.lastFrame=now;
+      // Revisit for a short, finite recovery after the last event.
+      request();
     }
+    info.quality=Math.round(motion.q*100)/100;
+    return info.quality;
   }
   function paint(now) {
     frame=0;
-    if (timer || !eligible() || document.hidden || (page && page.hasAttribute('data-glide'))) return;
+    if (!eligible() || document.hidden) return;
     try {
       if (!isolated && surfaceNodes.some(function(pair){return !pair[0].isConnected})) collect();
       if (!prepare()) return fallback();
+      var sliding=!isolated && page && page.hasAttribute('data-glide');
       var items=[], nodes=[], signature=[lastTuning,S.wpDim];
       var clip=page && page.getBoundingClientRect();
       var pressure=0;
@@ -203,12 +221,18 @@ var HNCOptics = (function () {
         else if (gesture.release) gesture=null;
       }
       var targets=isolated?[[isolated,'panel',true]]:surfaceNodes;
+      if (sliding) {
+        targets=surfaceNodes.slice();
+        document.querySelectorAll('.page[data-glide]').forEach(function(outgoing){
+          if (outgoing!==page) routeWindows(outgoing,targets);
+        });
+      }
       targets.forEach(function(pair) {
         var el=pair[0], kind=pair[1], fixed=pair[2];
         if (!el.isConnected || el.hidden) return;
         var rect=el.getBoundingClientRect();
         var min=fixed||!clip ? 0 : clip.top;
-        if (rect.width<4 || rect.height<4 || rect.bottom<=min || rect.top>=innerHeight) return;
+        if (rect.width<4 || rect.height<4 || rect.right<=0 || rect.left>=innerWidth || rect.bottom<=min || rect.top>=innerHeight) return;
         var style=getComputedStyle(el);
         if (style.visibility==='hidden') return;
         var radius=style.borderTopLeftRadius;
@@ -229,20 +253,16 @@ var HNCOptics = (function () {
         nodes.push(el);
         items.push(item);
       });
-      if (plate && !plate.hidden) plate.hidden=true;
-      if (!isolated && S.page==='devices') {
-        var list=document.getElementById('dev-list');
-        // A short landscape viewport can start with the list entirely
-        // below the fold. Its first motion still needs the cached scene.
-        if (list && list.offsetHeight) {
-          try { preparePlate(list,clip,parseFloat(getComputedStyle(list).borderTopLeftRadius)||0) }
-          catch (_) { releasePlate() }
-        } else releasePlate();
-      }
       if (!items.length) return fallback();
-      var sig=signature.join(':');
+      // A long list can scroll underneath stationary glass. If all clipped
+      // windows are unchanged we can keep the completed full-resolution
+      // surface instead of downsampling, clearing and redrawing it.
+      var geometry=signature.join(':');
+      var cached=!sliding && geometry+'@1'===key;
+      var quality=isolated || cached ? 1 : fidelity(now,sliding);
+      var sig=geometry+'@'+quality;
       if (sig!==key) {
-        renderer.draw(items);
+        renderer.draw(items,quality);
         key=sig; info.draws++;
       }
       visible.forEach(function(el){if(nodes.indexOf(el)<0)el.removeAttribute('data-refract')});
@@ -252,28 +272,40 @@ var HNCOptics = (function () {
       });
       canvas.hidden=false;
       info.windows=items.length;
-      path('webgl');
+      path(gpuActive?'webgpu':'webgl');
     } catch (error) {
       console.warn('HNC optics',String(error));
+      if (gpuActive) {
+        gpuFailed=true;
+        info.gpuStatus='WebGPU 绘制失败，回退到兼容路径';
+        dispose(); request(); return;
+      }
       failed=true; fallback(); dispose();
     }
   }
 
-  // Observe a bounded number of windows, never every row, counter or glyph.
+  // Sample only outer surfaces. Keep one continuous reading material
+  // for the whole device list. Never turn individual rows into lenses.
+  function routeWindows(host,out) {
+    var map=routes[host.dataset.page || host.id.slice(2)] || {};
+    var controls=root.dataset.lgScope==='controls';
+    Object.keys(map).forEach(function(q){
+      var kind=map[q];
+      if (controls && (kind==='panel'||kind==='readout'||kind==='list')) return;
+      var el=host.querySelector(q);
+      if (el) out.push([el,kind,false]);
+    });
+  }
   function collect() {
     if (!eligible()) return;
     surfaceNodes=[];
     if (ro) ro.disconnect();
-    function take(node,selector,kind,fixed) {
-      var el=node && node.querySelector(selector);
-      if (!el) return;
-      surfaceNodes.push([el,kind,fixed]);
-      if (ro) ro.observe(el);
-    }
-    take(document,'.top-tools','round',true);
-    take(document,'.sample','round',true);
-    var map=routes[S.page] || {};
-    Object.keys(map).forEach(function(q){take(page,q,map[q],false)});
+    ['.top-tools','.sample'].forEach(function(q){
+      var el=document.querySelector(q);
+      if (el) surfaceNodes.push([el,'round',true]);
+    });
+    if (page) routeWindows(page,surfaceNodes);
+    if (ro) surfaceNodes.forEach(function(pair){ro.observe(pair[0])});
     if (ro && page) {
       ro.observe(page);
       var body=page.querySelector('.wrap');
@@ -281,22 +313,20 @@ var HNCOptics = (function () {
     }
     request();
   }
-  function settle(delay) {
-    if (!eligible()) return;
-    if (!timer) {
-      gesture=null;
-      if (canvas && !canvas.hidden) fallback();
-    }
-    clearTimeout(timer);
-    timer=setTimeout(function(){timer=0;collect()},delay);
-  }
   function scroll(e) {
-    if (e.target!==page || !eligible()) return;
-    settle(105);
-    if (plate && plate.hidden && aperture && S.page==='devices' && !isolated) plate.hidden=false;
+    if (e.target!==page || !eligible() || isolated) return;
+    var now=performance.now(), dt=now-motion.at, y=page.scrollTop;
+    var velocity=Math.min(5,Math.abs(y-motion.y)/Math.max(5,dt>90?16:dt));
+    if (velocity>0) {
+      motion.speed=dt>90?velocity:motion.speed*.58+velocity*.42;
+      motion.at=now;
+      motion.y=y;
+      gesture=null;
+      request();
+    }
   }
   function down(e) {
-    if (isolated || !eligible() || timer || !motionOn() || !fxOn('press')) return;
+    if (isolated || !eligible() || !motionOn() || !fxOn('press')) return;
     var el=e.target.closest && e.target.closest('[data-refract]');
     if (!el || el.id==='dev-list' || visible.indexOf(el)<0 || e.target.closest('#spark')) return;
     gesture={el:el,x:e.clientX,y:e.clientY,id:e.pointerId,energy:0,time:performance.now()};
@@ -304,14 +334,17 @@ var HNCOptics = (function () {
   }
   function up(e) {
     if (!gesture || gesture.id!==e.pointerId) return;
-    gesture.release=true; gesture.from=gesture.energy; gesture.time=performance.now();
+    gesture.release=true; gesture.from=Math.max(.20,gesture.energy); gesture.time=performance.now();
     request();
   }
   function watch() {
     if (typeof ResizeObserver!=='undefined') ro=new ResizeObserver(request);
     mo=new MutationObserver(collect);
-    sceneObserver=new MutationObserver(request);
-    sceneObserver.observe(root,{attributes:true,attributeFilter:['data-probe','data-wp-ready','data-theme']});
+    sceneObserver=new MutationObserver(function(changes) {
+      if (changes.some(function(c){return c.attributeName==='data-lg-scope'})) collect();
+      else request();
+    });
+    sceneObserver.observe(root,{attributes:true,attributeFilter:['data-probe','data-wp-ready','data-theme','data-lg-scope']});
     var scene=document.querySelector('.mesh');
     if (scene) sceneObserver.observe(scene,{childList:true});
     window.addEventListener('resize',request);
@@ -323,8 +356,10 @@ var HNCOptics = (function () {
   }
   function stop() {
     if (frame) cancelAnimationFrame(frame);
-    clearTimeout(timer);
-    timer=frame=0;
+    generation++; gpuFailed=gpuPending=false;
+    info.gpuStatus='';
+    resetMotion();
+    frame=0;
     if (mo) mo.disconnect();
     if (ro) ro.disconnect();
     if (sceneObserver) sceneObserver.disconnect();
@@ -381,9 +416,9 @@ var HNCOptics = (function () {
     }
     var active=document.getElementById('p-'+S.page);
     if (active!==page) {
-      releasePlate();
-      if (page) settle(motionOn() && fxOn('page') ? 120 : 0);
+      gesture=null;
       page=active;
+      resetMotion();
       mo.disconnect();
       if (page) mo.observe(page,{childList:true});
       collect();
@@ -404,13 +439,19 @@ var HNCOptics = (function () {
     power=Math.min(1,Math.max(0,+value||0));
     if (!eligible()) return;
     if (frame) cancelAnimationFrame(frame);
-    clearTimeout(timer);
-    timer=0;
+    resetMotion();
     paint(now||performance.now());
   }
   function mode(value) {
-    if (value==='auto'||value==='lite') {
-      if (info.mode!==value) failed=false;
+    if (value==='auto'||value==='lite'||value==='gpu') {
+      if (info.mode!==value || (value==='gpu' && gpuFailed) || (value==='auto' && failed)) {
+        generation++;
+        gpuPending=gpuFailed=failed=false;
+        // A lost WebGL canvas can still be waiting for a restore event.
+        // Retire it before clearing the failure state and mounting a new one.
+        if (gpuActive || (canvas && !renderer)) dispose();
+        info.gpuStatus='';
+      }
       info.mode=value;
       root.toggleAttribute('data-optics-lite',value==='lite');
       rebind(true,true);

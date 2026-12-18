@@ -114,6 +114,8 @@
   overflow-wrap: anywhere;
 }
 .ahero .foot2 > span:last-child {
+  min-width: 0;
+  overflow-wrap: anywhere;
   white-space: normal;
 }
 .pu-tile .v {

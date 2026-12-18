@@ -31,6 +31,97 @@
     });
   }
 
+  // Two cached capsule profiles suffice for all the small controls. The
+  // image is a field of offsets, never a snapshot of the wallpaper or UI.
+  // Chromium resolves SourceGraphic against the moving track underneath.
+  function contactFilter(type) {
+    const id = 'hnc-fluid-' + type;
+    if (document.getElementById(id)) return true;
+    if (!window.CSS || !CSS.supports('backdrop-filter','url(#'+id+')') ||
+        !/Chrom(e|ium)/.test(navigator.userAgent)) return false;
+    const field = document.createElement('canvas');
+    const w = field.width = type === 'segment' ? 192 : 60;
+    const h = field.height = type === 'segment' ? 68 : 48;
+    const ctx = field.getContext('2d');
+    if (!ctx) return false;
+    const map = ctx.createImageData(w,h);
+    const radius = h/4, rim = radius*.43, half = w/4-radius;
+    for (let y=0; y<h; y++) {
+      for (let x=0; x<w; x++) {
+        const u = (x+.5)/2-w/4, v = (y+.5)/2-radius;
+        const nx = u-clamp(u,-half,half), length = Math.hypot(nx,v);
+        const t = clamp((length-radius+rim)/rim,0,1);
+        const incidence = t*t*1.26;
+        const ray = 5*Math.tan(incidence-Math.asin(Math.sin(incidence)/1.46))/(length || 1);
+        const p = 4*(y*w+x);
+        map.data[p] = 127.5-(nx*ray+u*.047)*255/12;
+        map.data[p+1] = 127.5-(v*ray+v*.047)*255/12;
+        map.data[p+3] = 255;
+      }
+    }
+    ctx.putImageData(map,0,0);
+    const filter = document.createElementNS(symbols.namespaceURI,'filter');
+    filter.id = id;
+    filter.setAttribute('x','0'); filter.setAttribute('y','0');
+    filter.setAttribute('width','1'); filter.setAttribute('height','1');
+    filter.setAttribute('color-interpolation-filters','sRGB');
+    filter.innerHTML = '<feImage preserveAspectRatio="none" result="normals"/>' +
+      '<feDisplacementMap in="SourceGraphic" in2="normals" xChannelSelector="R" yChannelSelector="G" scale="12"/>';
+    filter.firstElementChild.setAttribute('href',field.toDataURL());
+    symbols.querySelector('defs').appendChild(filter);
+    return true;
+  }
+
+  // Keep the browser's range drag, keyboard operation and switch semantics.
+  // This visual spring never captures a pointer or writes a control value.
+  let contact = null, pointer = null;
+  const press = { k:1050, c:48 }, release = { k:555, c:32 };
+  const lift = new Spring(press, x => {
+    if (contact) contact.style.setProperty('--lift',clamp(x,-.1,1.16).toFixed(3));
+  }, () => {
+    if (!lift.to) resetContact();
+  });
+  lift.eps = .003;
+  function resetContact() {
+    if (!contact) return;
+    lift.stop();
+    lift.x = lift.v = 0;
+    contact.removeAttribute('data-contact');
+    contact.style.removeProperty('--lift');
+    contact = pointer = null;
+  }
+  function releaseContact(e) {
+    if (pointer !== e.pointerId) return;
+    pointer = null;
+    if (!contact.isConnected || !fxOn('press')) return resetContact();
+    // A quick tap can finish before the first animation frame.
+    const kick = e.type==='pointerup' && lift.x<.1 ? 22 : null;
+    lift.go(0,kick,release);
+  }
+  const passive = {capture:true,passive:true};
+  const reducedTransparency = matchMedia('(prefers-reduced-transparency: reduce)');
+  document.addEventListener('pointerdown', e => {
+    if (root.dataset.glass!=='liquid' || e.isPrimary===false || e.button!==0 ||
+        lowFx() || !fxOn('press') || root.hasAttribute('data-optics-lite') ||
+        reducedTransparency.matches) return;
+    const el = evEl(e);
+    const target = el && el.closest && el.closest('.toggle,.appearance-range,.seg button');
+    if (!target || target.matches(':disabled,[aria-disabled=true],.pending')) return;
+    const segment = target.closest('.seg');
+    const cap = segment ? segment.querySelector('.thumb') : target;
+    if (!cap) return;
+    if (cap !== contact) resetContact();
+    contact = cap;
+    pointer = e.pointerId;
+    const type = segment ? 'segment' : 'knob';
+    if (contactFilter(type)) contact.setAttribute('data-contact',type);
+    lift.go(1,null,press);
+  }, passive);
+  window.addEventListener('pointerup',releaseContact,passive);
+  window.addEventListener('pointercancel',releaseContact,passive);
+  window.addEventListener('blur',resetContact);
+  document.addEventListener('visibilitychange',resetContact);
+
   // Paint the default scene at source resolution. One scene for the
   // viewport, independent of the number, positions or shapes of glass panels.
   function background() {
@@ -87,6 +178,7 @@
   });
   background();
   new MutationObserver(() => {
+    if (root.dataset.glass!=='liquid') resetContact();
     background();
     requestAnimationFrame(() => { if (S.page === 'devices') drawSpark(); });
   }).observe(root,{attributes:true,attributeFilter:['data-theme','data-style','data-glass','data-wp-ready']});

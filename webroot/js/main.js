@@ -2209,11 +2209,14 @@ document.addEventListener('input', function (e) {
 // their original input, validation and explicit confirmation paths.
 function appearanceRange(key, label, value, limit) {
   return '<input type="range" class="appearance-range" id="appearance-' + key +
+    '" style="--range-fill:' + Math.min(1, Math.max(0, value / limit)) +
     '" aria-label="' + label + '" min="0" max="' + limit + '" step="1" value="' + value + '">';
 }
 function syncAppearanceRange(key, value) {
   var range = document.getElementById('appearance-' + key);
-  if (range && +range.value !== value) range.value = value;
+  if (!range) return;
+  if (+range.value !== value) range.value = value;
+  if (range.style && range.max > 0) range.style.setProperty('--range-fill', String(range.value / range.max));
 }
 document.addEventListener('input', function (event) {
   var input = event.target;

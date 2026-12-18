@@ -116,45 +116,32 @@ def check_gestures(page, args):
     released = page.evaluate(info)
     assert released["draws"] > pressed["draws"] and released["uploads"] == before["uploads"], released
 
-    # 在实际滚动事件里读取，避免截图或进程通信较慢时已恢复到静止态。
+    # 在实际滚动和调低渲染分辨率期间，所有可见的窗口都必须继续折射。
     page.evaluate("""() => {
       const p=document.querySelector('#p-devices');
-      p.addEventListener('scroll',()=>{window.testScroll={...HNCOptics.info,
-        hidden:document.querySelector('#hnc-optics').hidden,
-        count:document.querySelectorAll('[data-refract]').length}},{once:true});
       let steps=0;
       function move(){
-        p.scrollTop=32+Math.round(6*Math.sin(++steps*.2));
+        p.scrollTop=32+Math.round(13*Math.sin(++steps*.32));
         if(steps<300)window.testFrame=requestAnimationFrame(move);
       }
       move();
     }""")
-    wait(page, "!!window.testScroll")
-    moving = page.evaluate("testScroll")
-    assert moving["path"] == "native" and moving["hidden"] and not moving["count"], moving
-    # 壁纸被反向位移，列表外框跟随原生滚动。检查位置时先停止移动，
-    # 两帧后取材质和列表的坐标，避免读取到不同合成帧的结果。
+    wait(page, f"HNCOptics.info.quality<.65 && HNCOptics.info.draws>{released['draws']+2}")
+    capture(page, args, "scroll-active")
+    moving = page.evaluate("""() => ({...HNCOptics.info,
+        hidden:document.querySelector('#hnc-optics').hidden,
+        count:document.querySelectorAll('[data-refract]').length,
+        width:document.querySelector('#hnc-optics').width})""")
+    assert moving["path"] == "webgl" and not moving["hidden"] and moving["count"] == moving["windows"] > 0, moving
+    assert moving["uploads"] == before["uploads"] and moving["quality"] < 1, moving
+    assert page.locator(".net-overview[data-refract], #dev-list[data-refract]").count() == 2
     page.evaluate("""() => {
       cancelAnimationFrame(testFrame);
-      const p=document.querySelector('#p-devices');
-      p.scrollTop=32;
-      window.holdMoving=setInterval(()=>p.dispatchEvent(new Event('scroll')),16);
+      document.querySelector('#p-devices').scrollTop=32;
     }""")
-    if page.evaluate("'ScrollTimeline' in window && 'filter' in CanvasRenderingContext2D.prototype"):
-        frames(page)
-        assert page.evaluate("""() => {
-          const plate=document.querySelector('#hnc-list-view canvas');
-          if (!plate || !plate.getBoundingClientRect().width) return false;
-          const fixed=plate.getBoundingClientRect();
-          const mask=plate.parentElement.getBoundingClientRect();
-          const list=document.querySelector('#dev-list').getBoundingClientRect();
-          return Math.abs(fixed.y)<1 && Math.abs(fixed.x)<1 &&
-            Math.abs(list.y-mask.y)<1 && Math.abs(list.x-mask.x)<1 &&
-            getComputedStyle(document.querySelector('#dev-list')).backdropFilter==='none';
-        }""")
-    capture(page, args, "scroll-native")
-    page.evaluate("clearInterval(window.holdMoving)")
-    wait(page, "HNCOptics.info.path==='webgl' && document.querySelector('.net-overview[data-refract]')")
+    frames(page)
+    wait(page, "HNCOptics.info.path==='webgl' && HNCOptics.info.quality===1 && document.querySelector('.net-overview[data-refract]')")
+    assert page.locator('#hnc-optics').evaluate("el=>el.width") > moving["width"]
     capture(page, args, "scrolled")
     rest = page.evaluate(info)
     new_box = page.locator(".net-overview").bounding_box()
@@ -164,7 +151,7 @@ def check_gestures(page, args):
     assert page.evaluate(info) == rest, "静止时仍在重绘"
     page.evaluate("document.querySelector('#p-devices').scrollTop=0")
     frames(page)
-    wait(page, "HNCOptics.info.path==='webgl'")
+    wait(page, "HNCOptics.info.path==='webgl' && HNCOptics.info.quality===1")
     capture(page, args, "restored")
 
     def center(tab):
@@ -193,7 +180,7 @@ def check_gestures(page, args):
     assert page.evaluate("testBend===document.querySelector('#dock-bend feImage')")
     assert drag["width"] > start["width"] and page.evaluate("S.page==='devices'"), drag
     touch(session, "End")
-    wait(page, "S.page==='stats' && !L.raf && !L.down && HNCOptics.info.path==='webgl'")
+    wait(page, "S.page==='stats' && !L.raf && !L.down && !gliding.length && HNCOptics.info.path==='webgl' && HNCOptics.info.quality===1")
     capture(page, args, "lens-snapped")
     end = lens.bounding_box()
     assert abs(end["height"] - start["height"]) < 1

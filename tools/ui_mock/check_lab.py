@@ -66,6 +66,23 @@ def run(browser, html, folder):
     page.locator("#lab-mode").select_option("light")
     assert page.locator("input[data-adjust]").count() == 19
     assert page.locator("input[data-adjust]:disabled").count() == 0
+    # Scope switches must retain the actual graph, wallpaper and preset.
+    initial = page.evaluate("document.documentElement.dataset.lgScope")
+    assert initial in ("full", "controls")
+    page.wait_for_selector(".top-tools[data-refract]")
+    scope_snapshot = preset()
+    page.evaluate("window.initialCanvas=document.querySelector('#hnc-optics')")
+    for kind in ("controls" if initial == "full" else "full", initial):
+        tap(f"[data-scope={kind}]")
+        page.wait_for_function("""scope=> {
+            const full = scope==='full';
+            return document.documentElement.dataset.lgScope===scope &&
+              !!document.querySelector('.net-overview[data-refract]')===full &&
+              !!document.querySelector('#dev-list[data-refract]')===full;
+        }""", arg=kind)
+        assert page.locator(f"[data-scope={kind}]").get_attribute("aria-pressed") == "true"
+        assert page.evaluate("initialCanvas===document.querySelector('#hnc-optics') && HNCMock.paused")
+        assert preset() == scope_snapshot
     # Use the same JSON export path as a person reviewing the design.
     for recipe in ["pure", "dew", "prism"]:
         page.locator("#lab-recipe").select_option(recipe)
@@ -99,7 +116,7 @@ def run(browser, html, folder):
         assert preset()["recipe"] == choice
     assert page.evaluate("HNCOptics.info.uploads") == uploads
     tap("#study-back")
-    page.wait_for_selector(".net-overview[data-refract]")
+    page.wait_for_selector(".top-tools[data-refract]")
     assert page.is_hidden("#lab-study")
     defaults = preset()
     for group, name in [("optics", "blur"), ("motion", "zoom")]:
@@ -144,8 +161,12 @@ def run(browser, html, folder):
     tap("#lab-dock")
     tap("#lab-close")
     assert not page.locator("#visual-lab").is_visible()
+    tap("#mode-pill")
+    tap("[data-group=scene]")
+    tap("[data-scope=controls]" if initial=="full" else "[data-scope=full]")
     page.reload()
     page.wait_for_selector("#dev-list .dev-h")
+    assert page.evaluate("document.documentElement.dataset.lgScope") == initial
     tap("#mode-pill")
     tap("[data-group=files]")
     tap("#lab-read")
@@ -162,7 +183,7 @@ def run(browser, html, folder):
     assert page.locator("#sheet .jh-tests .ok").count() == 4
     assert not errors, errors
     page.close()
-    print("PASS 18 parameters + tint, pause/resume, 3 exported presets, import, validation, "
+    print("PASS both scopes, 18 parameters + tint, pause/resume, 3 exported presets, import, validation, "
           "rAF sampler, render mode, 4 charts, "
           "save/reload, demo reset, no external requests or page errors")
 

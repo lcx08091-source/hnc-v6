@@ -1,4 +1,4 @@
-"""离线 Chromium 回归。固定同一位置，对比液态玻璃滚动与停止后的亮度。
+"""离线 Chromium 回归。在相邻 1 CSS px 范围内，对比液态玻璃滚动与停止后的亮度。
 
 python tools/ui_mock/check_continuity.py preview.html --before old.html --wallpaper forest.jpg
 可选的旧版只记录结果。输出两版的 PNG 截图和 metrics.json。每次切页抽查一帧，
@@ -34,29 +34,28 @@ def compare(moving, settled):
 
 
 def sample(page, folder, name, y):
-    # 先改变 scrollTop 触发原生滚动。收到真实事件后重复派发通知，保证截图时
-    # 仍在滚动状态，不移动文字，也不依赖截图能在短暂的去抖计时器内完成。
+    # 真实改变滚动位置，保留 1 CSS px 的位移容差，避免重复发送合成事件。
     page.evaluate("""y => {
       const p = document.querySelector('.page.on');
-      p.addEventListener('scroll', function begin(e) {
-        if (!e.isTrusted) return;
-        p.removeEventListener('scroll', begin);
-        window.scrollHold = setInterval(() => p.dispatchEvent(new Event('scroll')), 16);
-      });
-      p.scrollTop = y;
+      window.scrollCount=0;
+      function advance() {
+        p.scrollTop = y + (++window.scrollCount % 2);
+        window.scrollHold=requestAnimationFrame(advance);
+      }
+      advance();
     }""", y)
-    wait(page, "!!window.scrollHold", timeout=3)
+    wait(page, "window.scrollCount>4", timeout=3)
     page.wait_for_timeout(150)  # 等待标题和控件完成位移
     state = """() => ({y:document.querySelector('.page.on').scrollTop,
-      renderer:HNCOptics.info.path, windows:HNCOptics.info.windows})"""
+      renderer:HNCOptics.info.path, windows:HNCOptics.info.windows, quality:HNCOptics.info.quality})"""
     moving = page.evaluate(state)
     a = snapshot(page, folder, name + "-scroll")
-    page.evaluate("clearInterval(window.scrollHold);window.scrollHold=null")
+    page.evaluate("y=>{cancelAnimationFrame(window.scrollHold);document.querySelector('.page.on').scrollTop=y}",y)
     page.wait_for_timeout(400)
     wait(page, "HNCOptics.info.path==='webgl'")
     settled = page.evaluate(state)
     b = snapshot(page, folder, name + "-rest")
-    assert moving["y"] == settled["y"] == y, (name, moving, settled)
+    assert abs(moving["y"]-y)<=1 and settled["y"] == y, (name, moving, settled)
     head, dock = page.evaluate("""() => [Math.ceil(document.querySelector('.header').getBoundingClientRect().bottom),
       Math.floor(document.querySelector('#tabbar').getBoundingClientRect().top)]""")
     return {"scroll": moving, "rest": settled,

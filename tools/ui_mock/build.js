@@ -1,15 +1,15 @@
 #!/usr/bin/env node
 /* HNC WebUI 界面预览 · build.js —— 把真实的 webroot 界面 + 假后端(fake_api.js)打成一个自包含的 HTML
  *
- * 用法: node tools/ui_mock/build.js [--variant=pure|prism|dew] [--photo=scene.webp] [out.html]
+ * 用法: node tools/ui_mock/build.js [--scope=full|controls] [--variant=pure|prism|dew] [--photo=scene.webp] [out.html]
  *
  * 按 webroot/index.html 里的顺序内联:
  *   生产样式表按 index.html 声明顺序内联 → 预览调参面板
  *   hyalite.js → js/core.js (移除 Root 与默认传输) → traffic.js + fake_api.js → 其余生产脚本 → lab.js
  * 另外:
- *   - <html> 静态预置 data-style="apple" data-glass="liquid" data-lg-variant="<variant>"
+ *   - <html> 静态预置 data-style="apple" data-glass="liquid" data-lg-variant="<variant>" data-lg-scope="<scope>"
  *   - 首帧主题脚本之前注入兼容 content:// 沙箱 WebView 的无异常预设脚本
- *   - <title> 按版本区分(pure / prism / dew)
+ *   - <title> 按玻璃范围及配方区分
  *   - 内嵌 webroot/changelog.html 副本(设置 -> 更新日志 用), 以及 module.prop 的版本号
  *   - 强制校验 hyalite.js 已内联且包含 Hyalite 引擎
  * 产物不引用任何外部 / 本地文件(没有 src= / href= 指向文件), 双击或在沙箱 WebView 中均可直接打开。
@@ -21,28 +21,30 @@ const path = require('path');
 const ROOT = path.resolve(__dirname, '..', '..');
 const WEB = path.join(ROOT, 'webroot');
 
-const VALID_VARIANTS = { pure: 1, prism: 1, dew: 1 };
-const VARIANT_TITLES = {
-  pure: 'HNC · 交互预览 · 纯透无框 · 演示数据',
-  prism: 'HNC · 交互预览 · 棱镜色散 · 演示数据',
-  dew: 'HNC · 交互预览 · 凝脂水滴 · 演示数据',
-};
+const VARIANTS = { pure: '纯透无框', prism: '棱镜色散', dew: '凝脂水滴' };
+const SCOPES = { full: '全域玻璃', controls: '分层玻璃' };
 
 function normVariant(v) {
   const s = String(v || '').trim().toLowerCase();
-  return Object.prototype.hasOwnProperty.call(VALID_VARIANTS, s) ? s : 'prism';
+  return Object.prototype.hasOwnProperty.call(VARIANTS, s) ? s : 'prism';
 }
 
-let rawVariant = '', photo = '';
+let scope = 'full', rawVariant = '', photo = '';
 let outFile = '';
 const cliArgs = process.argv.slice(2);
 for (let i = 0; i < cliArgs.length; i++) {
   const a = cliArgs[i];
   if (a === '-h' || a === '--help') {
-    console.error('用法: node tools/ui_mock/build.js [--variant=pure|prism|dew] [--photo=scene.webp] [out.html]');
+    console.error('用法: node tools/ui_mock/build.js [--scope=full|controls] [--variant=pure|prism|dew] [--photo=scene.webp] [out.html]');
     process.exit(0);
   }
-  if (a.indexOf('--variant=') === 0) {
+  if (a === '--scope' || a.startsWith('--scope=')) {
+    scope = a === '--scope' ? cliArgs[++i] : a.slice('--scope='.length);
+    if (!Object.prototype.hasOwnProperty.call(SCOPES, scope)) {
+      console.error('--scope 仅支持 full 或 controls');
+      process.exit(2);
+    }
+  } else if (a.indexOf('--variant=') === 0) {
     rawVariant = a.slice('--variant='.length);
   } else if (a === '--variant') {
     if (i + 1 < cliArgs.length && cliArgs[i + 1].indexOf('--') !== 0) {
@@ -75,13 +77,13 @@ const used = [];
 let sawHtml = false;
 html = html.replace(/<html\b([^>]*)>/i, (m, attrs) => {
   sawHtml = true;
-  const cleaned = attrs.replace(/\s+data-(?:style|glass|lg-variant)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '');
-  return '<html' + cleaned + ' data-style="apple" data-glass="liquid" data-lg-variant="' + variant + '">';
+  const cleaned = attrs.replace(/\s+data-(?:style|glass|lg-variant|lg-scope)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '');
+  return '<html' + cleaned + ' data-style="apple" data-glass="liquid" data-lg-variant="' + variant + '" data-lg-scope="' + scope + '">';
 });
 if (!sawHtml) throw new Error('index.html 里没找到 <html> 根节点');
 
 // 1) <title> 按版本附带清晰后缀
-html = html.replace(/<title>[\s\S]*?<\/title>/, '<title>' + VARIANT_TITLES[variant] + '</title>');
+html = html.replace(/<title>[\s\S]*?<\/title>/, `<title>HNC · ${SCOPES[scope]} · ${VARIANTS[variant]} · 演示数据</title>`);
 
 // 2) 样式表 -> <style>
 html = html.replace(/<link\s+rel="stylesheet"\s+href="([^"]+)"\s*\/?>/g, (m, href) => {
@@ -153,7 +155,7 @@ let sawCore = false, sawMain = false;
 const meta = (() => {
   const epoch = process.env.SOURCE_DATE_EPOCH;
   const builtAt = (epoch ? new Date(Number(epoch) * 1000) : new Date()).toISOString();
-  const o = { builtAt, variant };
+  const o = { builtAt, variant, scope };
   try {
     const mp = read(path.join(ROOT, 'module.prop'));
     const v = /^version=(.*)$/m.exec(mp), c = /^versionCode=(.*)$/m.exec(mp);
@@ -217,4 +219,4 @@ if (leftover.length) throw new Error('产物里还有外部引用: ' + leftover.
 
 fs.mkdirSync(path.dirname(path.resolve(out)), { recursive: true });
 fs.writeFileSync(out, html);
-console.log('已生成 ' + path.resolve(out) + ' · variant=' + variant + ' · ' + (Buffer.byteLength(html) / 1024).toFixed(0) + ' KB · 内联 ' + used.length + ' 个文件 + 演示数据与调试面板' + (meta.version ? ' · ' + meta.version : ''));
+console.log('已生成 ' + path.resolve(out) + ' · scope=' + scope + ' · variant=' + variant + ' · ' + (Buffer.byteLength(html) / 1024).toFixed(0) + ' KB · 内联 ' + used.length + ' 个文件 + 演示数据与调试面板' + (meta.version ? ' · ' + meta.version : ''));

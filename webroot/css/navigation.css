@@ -201,7 +201,14 @@
   -webkit-mask: var(--opening) calc(100% + var(--dock-pad) + var(--focus-x)) center / 200% 100% no-repeat;
   mask: var(--opening) calc(100% + var(--dock-pad) + var(--focus-x)) center / 200% 100% no-repeat;
 }
-[data-glass="liquid"] .lens[data-bend] {
+/* Composite the refracted sample with the contact spring. This keeps the
+   last part of lift-off continuous as the expensive filter detaches. */
+[data-glass="liquid"] .lens[data-bend]::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  opacity: var(--load);
   backdrop-filter: blur(calc(var(--microblur, 1.6px) * .76)) url(#dock-bend) saturate(1.24);
 }
 [data-glass="liquid"] .lens::after {

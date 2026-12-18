@@ -88,7 +88,7 @@ with sync_playwright() as playwright:
     page.locator('#wp-file').set_input_files(args.wall)
     ready("document.documentElement.dataset.wpReady === '1'")
     page.evaluate('([t,d])=>{setTheme(d?"dark":"light");setLgVariant("prism");setGlassTint(t);}',[args.tint,args.dark])
-    ready('HNCOptics.info.path==="webgl" && !!document.querySelector(".net-overview[data-refract]")')
+    ready('HNCOptics.info.path==="webgl" && !!document.querySelector(".top-tools[data-refract]")')
     page.wait_for_timeout(450)
     review_time=dt.datetime.fromtimestamp(page.evaluate("Date.now()")/1000,dt.timezone.utc)+dt.timedelta(seconds=4)
     page.clock.pause_at(review_time)
