@@ -72,8 +72,11 @@ def inspect_controls(page, visible_only=False):
       }
       return regions;
     }""", visible_only)
+    # A resize can replace the chart caption spans before the compositor
+    # captures the page. Keep the replacement glyphs out of the background.
     hide = page.add_style_tag(content="""
-      [data-audit-ink],[data-audit-ink] *,[data-audit-ink]::placeholder {
+      [data-audit-ink],[data-audit-ink] *,[data-audit-ink]::placeholder,
+      #hero-spark-hud span,#hero-spark-hud b,#fresh {
         -webkit-text-fill-color:transparent!important;text-shadow:none!important;
       }
       [data-audit-ink] svg, [data-audit-ink] .hbadge {visibility:hidden!important}

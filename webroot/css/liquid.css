@@ -28,7 +28,7 @@
   --page-pad:clamp(12px,3.9vw,22px);--space:15px;--roundness:30px;
   --r-lg:calc(var(--roundness)*var(--radius-factor,1));--r-md:calc(var(--r-lg)*.56);
   --scrim:rgb(22 22 26/.22);
-  --lg-control-ink:#131418;--lg-thumb:rgb(255 255 255/.84);--lg-thumb-ink:var(--ink-brand);
+  --lg-control-ink:#101115;--lg-thumb:rgb(255 255 255/.84);--lg-thumb-ink:var(--ink-brand);
   --lg-filter-base:.41;--lg-busy-boost:.14;
   --lg-digits:"HNC Readout",var(--font);
   --lg-blend:#9093a0;--lg-quiet:#bfc1cb
@@ -202,7 +202,7 @@
 [data-glass=liquid] .net-online {gap:4px}
 [data-glass=liquid] .net-overview #fresh{color:var(--text-2)}
 [data-glass=liquid][data-lg-scope=full] .net-overview {
-  --readout:#10131a;--subtle:#212534;--text-2:var(--subtle);
+  --readout:#0a101a;--subtle:#101521;--text-2:var(--subtle);
   --line-in:#044792;--line-out:#00524d;--ink-brand:#103e80;
   --divider:rgb(30 44 70 / .23)
 }

@@ -71,7 +71,7 @@
   --readout:var(--text-1);--subtle:var(--text-2);--hairline:var(--focus-line);
   --divider:var(--focus-line);--line-in:var(--rx);--line-out:var(--tx);
   --ink-brand:var(--blue);--card-solid:#f8fbff;--monitor-wash:255 255 255;
-  --text-1:#121721;--text-2:#28303d;--rx:#044792;--tx:#00524d;--blue:#103e80;
+  --text-1:#121721;--text-2:#151b27;--rx:#044792;--tx:#00524d;--blue:#103e80;
   --focus-line:rgb(30 44 70 / .23);--plot-opacity:.2;text-shadow:none
 }
 .focus-monitor .net-head {grid-area:1/1;font:500 12px/1.4 var(--font);color:var(--subtle)}
