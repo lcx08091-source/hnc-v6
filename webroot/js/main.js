@@ -1313,7 +1313,9 @@ function updateLiquidEnvironment(grid, dim) {
     _wpAmbient = null;
     if (wallpaper) wallpaper.style.removeProperty('--lg-night-dim');
     var header = document.querySelector('.header'), title = document.querySelector('.device-heading h2');
-    if (header) header.style.removeProperty('--lg-header-veil');
+    if (header) ['--lg-header-veil','--lg-header-x','--lg-header-reach'].forEach(function (prop) {
+      header.style.removeProperty(prop);
+    });
     if (title) title.style.removeProperty('--lg-title-veil');
     ['--lg-sky','--lg-ground','--lg-complexity'].forEach(function (prop) {
       style.removeProperty(prop);
@@ -1401,7 +1403,15 @@ function syncLiquidLabels(page, vw, vh) {
   var bar = document.querySelector('.header');
   var head = bar.getBoundingClientRect();
   var brand = bar.querySelector('.brand');
-  var left = brand ? brand.getBoundingClientRect().left : head.left + 12;
+  var brandBox = brand && brand.getBoundingClientRect();
+  var left = brandBox ? brandBox.left : head.left + 12;
+  var signal = bar.querySelector('.sig-pill');
+  var signalEnd = signal && !signal.hidden ? signal.getBoundingClientRect().right : 0;
+  // The full radio band can be much longer in landscape. Let the
+  // feather and sampling window end at the last actual glyph.
+  var end = Math.max(signalEnd,brandBox ? brandBox.right : left+92);
+  bar.style.setProperty('--lg-header-x', Math.round(left-head.left-81)+'px');
+  bar.style.setProperty('--lg-header-reach', Math.round(end-left+162)+'px');
   function label(key, name, x1, y1, x2, y2) {
     var values = [];
     var width = raw ? 32 : 4, height = raw ? 64 : 8;
@@ -1419,14 +1429,15 @@ function syncLiquidLabels(page, vw, vh) {
       }
     }
     values.sort(function (a,b) { return a-b; });
-    var low = values[Math.floor(values.length*.16)], high = values[Math.floor(values.length*.84)];
+    var header = key === 'head', trim = header ? .10 : .16;
+    var low = values[Math.floor(values.length*trim)], high = values[Math.floor(values.length*(1-trim))];
     var median = values[values.length >> 1], threshold = dark ? .61 : .5;
     var light = median > threshold;
     if (key === 'title' && page.scrollTop > 0 && Math.abs(median-threshold) < .045 && root.dataset.lgTitle) {
       light = root.dataset.lgTitle === 'light';
     }
-    var veil = light ? clamp((.56-low)/Math.max(.01,1-low),0,.33)
-                     : clamp(1-.424/Math.max(.01,high),0,.4);
+    var veil = light ? clamp(((header ? .59 : .56)-low)/Math.max(.01,1-low),0,header ? .42 : .33)
+                     : clamp(1-(header ? .38 : .424)/Math.max(.01,high),0,header ? .53 : .4);
     var attr = 'data-lg-' + key, tone = light ? 'light' : 'dark';
     // A returning and a departing page can be visible at once.
     var owner = key === 'route' ? page : root;
@@ -1434,7 +1445,7 @@ function syncLiquidLabels(page, vw, vh) {
     (key === 'head' ? bar : key === 'route' ? page : title).style.setProperty('--lg-' + name + '-veil', 'rgb(' +
       (light ? '255 255 255' : '7 9 14') + ' / ' + veil.toFixed(3) + ')');
   }
-  label('head', 'header', left,head.top+15,left + Math.min(195,vw*.49),head.bottom-9);
+  label('head', 'header', left,head.top+15,end,head.bottom-9);
   if (page.id !== 'p-devices' && page.dataset.title) {
     // The large route title lives in ::before. Sample its resting line at
     // the left of the layout rail, even if this pane remembers a scroll.

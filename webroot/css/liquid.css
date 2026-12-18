@@ -11,7 +11,7 @@
 :root[data-glass=liquid] {
   --chart-0:#2272df;--chart-1:#149982;--chart-2:#e39438;--chart-3:#845dde;
   --chart-4:#d45176;--chart-5:#398cb5;--chart-6:#626fc8;--chart-7:#719395;
-  --theme-accent:#095fc7;--blue:var(--theme-accent);--rx:#0962cd;--tx:#047668;
+  --theme-accent:#074ba3;--blue:var(--theme-accent);--rx:#0962cd;--tx:#047668;
   --green:#22b477;--orange:#b4550c;--red:#c92c3b;--alert-fill:#cf243e;
   --text-1:#191a1e;--text-2:#414349;--text-3:#56585f;--text-4:#70717c64;
   --bg:#eeeff2;--glass-rgb:255 255 255;--volume:.36;
@@ -39,7 +39,7 @@
 :root[data-glass=liquid][data-lg-variant=dew] {--volume:.465;--roundness:35px;--lg-finish:.095}
 :root[data-glass=liquid][data-theme=dark] {
   --texture-tint:.30;--bg:#101012;--glass-rgb:19 19 22;--sub-rgb:247 247 249;--depth:0 0 0;
-  --theme-accent:#87baff;--rx:#82baff;--tx:#6ad6bc;
+  --theme-accent:#98c4ff;--rx:#82baff;--tx:#6ad6bc;
   --orange:#ffb56c;--red:#ff8282;--green:#31bf79;--badge-red:#ff978d;
   --chart-0:#71a8f6;--chart-1:#58bfa9;--chart-2:#f6ac58;--chart-3:#a194eb;
   --chart-4:#ed7b96;--chart-5:#64b7ca;--chart-6:#8a98e4;--chart-7:#8db1ac;
@@ -198,7 +198,7 @@
 }
 [data-glass=liquid] .search {height:46px;padding:0 16px}
 [data-glass=liquid] .search input {font-size:14px;font-weight:480;min-width:0;color:var(--lg-control-ink)}
-[data-glass=liquid] .page .search input::placeholder {color:var(--lg-control-ink);opacity:.95}
+[data-glass=liquid] .page .search input::placeholder {color:var(--lg-control-ink);opacity:1}
 [data-glass=liquid] .device-query .dd-btn {padding:0 15px;height:46px;position:relative;z-index:15}
 /* Stable centres when the count moves between filters. Wide labels get
    their own column; larger text can still overflow into the native rail. */
@@ -601,9 +601,9 @@
   background:radial-gradient(ellipse closest-side,var(--lg-title-veil,transparent) 53%,transparent)
 }
 [data-glass=liquid][data-wp-ready] .header:before {
-  inset:-10px auto -4px max(-66px,calc((100% - var(--rail))/2 - 66px));
-  width:min(76%,330px);
-  background:radial-gradient(ellipse closest-side,var(--lg-header-veil,transparent) 54%,transparent)
+  inset:-16px auto -14px var(--lg-header-x,-66px);
+  width:var(--lg-header-reach,min(86%,330px));
+  background:radial-gradient(ellipse closest-side,var(--lg-header-veil,transparent) 63%,transparent)
 }
 [data-glass=liquid][data-wp-ready] :is(.brand-title,.sig-pill,.device-heading h2){
   color:var(--caption);text-shadow:0 1px 4px var(--halo),0 0 12px var(--halo)

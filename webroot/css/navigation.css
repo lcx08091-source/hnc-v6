@@ -236,6 +236,11 @@
     color: color-mix(in srgb, var(--ink-brand, var(--blue)) calc(var(--cover, 0) * 100%), var(--nav-ink));
   }
 }
+/* In a split view the dock can straddle a panel and bare wallpaper. */
+@media (max-height:480px), (min-width:900px) {
+  [data-glass="liquid"] .tabbar {--nav-density:.66}
+  [data-glass="liquid"][data-theme="dark"] .tabbar {--nav-density:.69}
+}
 @media (max-width: 350px), (max-height: 480px) {
   [data-glass="liquid"] .tabbar {
     width: calc(100% - 32px);
