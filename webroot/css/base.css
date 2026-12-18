@@ -94,6 +94,7 @@ body{background:transparent}
 .sample{padding:0 8px;font-size:11px;font-weight:650;height:30px;color:var(--ink-brand);background:var(--input);border-radius:12px;white-space:nowrap}
 .hbtn{position:relative;width:40px;height:40px;flex:none}
 .hbtn svg{width:20px;height:20px}
+.top-tools{display:contents}
 #v6-nav-btn{margin-left:auto}
 .hbadge{position:absolute;right:-2px;top:-3px;min-width:17px;height:17px;padding:0 4px;border-radius:12px;color:white;background:var(--red);font:700 10px/17px var(--font);text-align:center}
 .pages{position:relative;flex:1;min-height:0}

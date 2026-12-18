@@ -160,6 +160,54 @@ async function check(browser, html, desktop) {
     if (S.connMac) closeSheet();
     passed.noExtraReads=reads.length===0;
     api.get=original;
+
+    // 和 pollOnce 一样区分连续计数器与策略变化。折叠面板常驻，切回时必须已更新。
+    const observed=full({...base,effective:{reason:'manual'},
+      quota:{state:'warn',action:'throttle',used_today:.8*GB,used_month:GB,daily_gb:1,monthly_gb:4},
+      app_time_limits:[{app_id:'video',name:'视频',minutes:10,used_sec:60,usage_available:true}]})[0];
+    S.connected=true; S.sel=mac; S.open={[mac]:true}; S.devTab={[mac]:'limit'};
+    S.appTime[mac]={at:Date.now(),day:new Date().toDateString(),r:{ok:true,total_active_sec:60}};
+    renderDevices(false);
+    const quota=()=>document.getElementById('quota-progress-'+mac);
+    const quotaBars=()=>$$('.pbar i',quota()).map(el=>el.style.width);
+    const appLimit=()=>$('[data-at] .atr',body());
+    const badges=()=>$$('[data-quota-pct]').map(el=>el.textContent);
+    const changed=shapeOf(), stable=shapeOf(true);
+    observed.quota.used_today=.92*GB; observed.quota.used_month=GB*2;
+    observed.atl[0].used_sec=480; observed.atl[0].used_min=8;
+    observed.rx=2100000;
+    passed.counterOnly=shapeOf()!==changed && shapeOf(true)===stable;
+    patchRates();
+    passed.collapsedProgress=quotaBars().join()==='92%,50%' && appLimit().textContent.includes('8 分')
+      && $('.pbar.warn i',appLimit())?.style.width==='80%';
+    passed.counterBadges=badges().length===(desktop?2:1) && badges().every(t=>t==='配额 92%');
+    passed.rateUnit=$('[data-rx]').parentNode.textContent.includes('2.10 MB/s') && $('.dev').dataset.tint==='active';
+    S.devTab[mac]='quota'; S.open['q-'+mac]=true;
+    renderDevList(false);
+    const draft=$('[data-f="q-daily"]',body());
+    draft.focus(); draft.value='5.25'; draft.dispatchEvent(new Event('input',{bubbles:true}));
+    const savedNode=quota();
+    observed.quota.used_today=.93*GB; observed.rx=987;
+    patchRates();
+    passed.counterDraft=savedNode===quota() && quotaBars()[0]==='93%' && draft.value==='5.25'
+      && document.activeElement===draft && $('[data-rx]').parentNode.textContent.includes('987 B/s')
+      && $('.dev').dataset.tint==='online';
+    const observer=new MutationObserver(()=>{});
+    observer.observe($('#p-devices'),{subtree:true,childList:true,characterData:true,attributes:true});
+    patchRates();
+    passed.noDuplicateWrites=!observer.takeRecords().length;
+    observer.disconnect();
+    observed.atl[0].usage_available=false;
+    passed.unconfirmed=shapeOf(true)!==stable;
+    const beforeQuota=shapeOf(true);
+    Object.assign(observed.quota,{state:'unknown',history_status:'partial',preserved:true});
+    passed.partialChanged=shapeOf(true)!==beforeQuota;
+    renderDevList(false);
+    observed.quota.used_today=.99*GB;
+    patchRates();
+    passed.noFalseProgress=!badges().length && !quotaBars().length && !quota().textContent.includes('%')
+      && quota().textContent.includes(bytes(.99*GB)) && appLimit().textContent.includes('时长待核实')
+      && !$('.pbar',appLimit());
     return passed;
   }, desktop);
   console.log(desktop?'desktop':'mobile',checks,issues);

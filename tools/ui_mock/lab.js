@@ -44,7 +44,8 @@
     <button id="lab-dock">移到顶部</button><button id="lab-close" aria-label="关闭调试">完成</button></header>
     <nav aria-label="调试分组">
       <button data-group="scene">预览</button><button data-group="optics">光学</button>
-      <button data-group="motion">动效</button><button data-group="files">预设</button>
+      <button data-group="motion">动效</button><button data-group="perf">性能</button>
+      <button data-group="files">预设</button>
     </nav>
     <div id="lab-inside">
       <section id="lab-scene">
@@ -66,6 +67,23 @@
       </section>
       <section id="lab-optics" hidden>${names.slice(0,13).map(parameter).join('')}</section>
       <section id="lab-motion" hidden>${names.slice(13).map(parameter).join('')}</section>
+      <section id="lab-perf" hidden>
+        <div class="lab-pair" role="group" aria-label="液态玻璃绘制模式">
+          <button data-render="auto">自动</button><button data-render="lite">轻量</button>
+        </div>
+        <p id="lab-path"></p>
+        <p>面板收起后请滚动列表或拖动底栏。结束后点「调试」查看结果，提前打开将取消。可换模式重复对比。</p>
+        <div class="lab-pair">
+          <button id="lab-record">开始 8 秒自测</button>
+          <button id="lab-report" disabled>导出结果</button>
+        </div>
+        <p id="lab-notice" role="status"></p>
+        <table id="lab-timing" hidden>
+          <thead><tr><th>模式</th><th>中位数</th><th>P95</th><th>超过 33 毫秒</th></tr></thead>
+          <tbody></tbody>
+        </table>
+        <p>只测 rAF 动画回调间隔（毫秒），无法测量实际显示帧率。95% 的间隔不超过 P95。</p>
+      </section>
       <section id="lab-files" hidden>
         <div class="lab-pair"><input aria-label="预设名" id="lab-name" maxlength="36" placeholder="预设名称"><button id="lab-save">保存预设</button></div>
         <div class="lab-pair"><select id="lab-list" aria-label="本地预设"></select><button id="lab-read">载入预设</button></div>
@@ -120,14 +138,88 @@
     }
     output.value=(+input.value).toFixed(key==='tint'?0:key==='blur'?1:2)+output.dataset.unit;
   }
+  // No polling, layout reads or DOM writes during the timed section. The clock
+  // measures rAF scheduling only. A hidden document invalidates the whole run.
+  const reports=[];
+  let frameId=null;
+  function showRenderer() {
+    const {mode,path}=HNCOptics.info;
+    const liquid=motionTheme()==='liquid';
+    for (const button of panel.querySelectorAll('[data-render]')) {
+      button.setAttribute('aria-pressed',String(mode===button.dataset.render));
+      button.disabled=!liquid;
+    }
+    el('path').textContent=!liquid?'绘制模式只用于液态玻璃。':
+      path==='webgl'?'当前用 WebGL 计算壁纸折射。轻量模式只保留原生背景柔化。':
+      path==='native'?'当前用浏览器原生背景柔化，已省去壁纸折射。':'当前已关闭液态玻璃光效。';
+  }
+  panel.querySelectorAll('[data-render]').forEach(button=>{
+    button.onclick=()=>{
+      HNCOptics.mode(button.dataset.render);
+      showRenderer();
+      requestAnimationFrame(showRenderer);
+    };
+  });
+  function stopRecord(reason) {
+    if(frameId===null)return;
+    cancelAnimationFrame(frameId);
+    frameId=null;
+    trigger.removeAttribute('data-measuring');
+    document.removeEventListener('visibilitychange',interrupted);
+    window.removeEventListener('pagehide',interrupted);
+    el('notice').textContent=reason;
+  }
+  function interrupted(){stopRecord('页面已切到后台，本次自测已取消。')}
+  function finishRecord(meta,intervals,elapsed) {
+    stopRecord('');
+    const sorted=intervals.slice().sort((a,b)=>a-b);
+    const pct=p=>sorted[Math.ceil(p*sorted.length)-1];
+    reports.unshift({...meta,durationMs:Math.round(elapsed),samples:sorted.length,
+      medianMs:pct(.5),p95Ms:pct(.95),maxMs:pct(1),above33ms:sorted.filter(v=>v>33).length,intervals});
+    reports.length=Math.min(2,reports.length);
+    const table=el('timing'), rows=table.tBodies[0];
+    rows.replaceChildren();
+    for(const r of reports) {
+      const row=rows.insertRow();
+      const label=r.style==='liquid'?(r.render.mode==='lite'?'轻量':'自动'):themes[r.style];
+      const cells=[label,r.medianMs.toFixed(1),r.p95Ms.toFixed(1),r.above33ms+' / '+r.samples];
+      cells.forEach(text=>{row.insertCell().textContent=text});
+    }
+    table.hidden=false;
+    el('notice').textContent=reports.length===2?'第一行是本次结果，第二行是上次结果。':'本次自测结果';
+    el('report').disabled=false;
+    toast('自测完成');
+  }
+  el('record').onclick=()=>{
+    if(frameId!==null)return;
+    const intervals=[];
+    const meta={...snapshot(),render:{mode:HNCOptics.info.mode,path:HNCOptics.info.path},
+      width:innerWidth,height:innerHeight,dpr:devicePixelRatio,paused:HNCMock.paused,
+      scene:html.dataset.probe || (S.wpId==='custom'?'custom':'default')};
+    close();
+    trigger.setAttribute('data-measuring','');
+    document.addEventListener('visibilitychange',interrupted);
+    window.addEventListener('pagehide',interrupted);
+    let start,last;
+    function sample(now){
+      if(start===undefined) start=now;
+      else if(now>last) intervals.push(Math.round((now-last)*100)/100);
+      last=now;
+      if(now-start>=8000)finishRecord(meta,intervals,now-start);
+      else frameId=requestAnimationFrame(sample);
+    }
+    frameId=requestAnimationFrame(sample);
+  };
+  el('report').onclick=()=>download('HNC-raf',{format:'HNC-raf/1',intervalUnit:'ms',reports});
   function sync() {
     const liquid = motionTheme()==='liquid';
     el('style').value=motionTheme();el('mode').value=S.theme;el('recipe').value=S.lgVariant;
     el('recipe').disabled=!liquid;
     el('liquid').hidden=liquid;
-    el('bg').value=html.dataset.probe || (S.wpId==='custom'?'custom':'none');
+    el('bg').value=html.dataset.probe || (presetIds.has(S.wpId) || S.wpId==='custom' ? S.wpId : 'none');
     html.style.setProperty('--scene-play',HNCMock.paused?'paused':'running');
     el('pause').textContent=HNCMock.paused?'恢复数据':'暂停数据';
+    if(group==='perf')showRenderer();
     panel.querySelectorAll('[data-adjust]').forEach(input=>{
       const key=input.dataset.adjust;
       input.value=key==='tint'?S.glassTint:values[key];
@@ -135,7 +227,11 @@
       input.disabled=key==='tint'?S.style!=='liquid':!liquid && !satin && (names.indexOf(key)<13 || ['stretch','zoom'].includes(key));
       showValue(input);
     });
-    status(!liquid && (group==='optics'||group==='motion')?'折射与透镜参数仅液态玻璃可用':(group==='optics'&&!Hyalite.supported()?'当前浏览器仅支持背景柔化':''));
+    let msg='';
+    if(!liquid && (group==='optics'||group==='motion'))msg='折射与透镜参数仅液态玻璃可用';
+    else if(group==='optics' && HNCOptics.info.mode==='lite')msg='轻量模式已关闭壁纸折射。可在「性能」中切回自动。';
+    else if(group==='optics' && !Hyalite.supported())msg='当前浏览器仅支持背景柔化';
+    status(msg);
   }
   function tab(next){
     group=next;
@@ -147,6 +243,7 @@
     el('inside').scrollTop=0;sync();
   }
   function open() {
+    stopRecord('面板提前打开，本次自测已取消。');
     panel.hidden=false;el('risk').hidden=true;tab(group);el('close').focus({preventScroll:true});
   }
   function close() {
@@ -169,26 +266,95 @@
   el('mode').onchange=e=>{setTheme(e.target.value);sync()};
   el('recipe').onchange=e=>{setLgVariant(e.target.value);sync()};
   el('liquid').onclick=()=>{setStyle('liquid');sync()};
+  // A single chart is displayed behind the page and supplied to the same
+  // renderer as a wallpaper. It contains no precomputed optical effects.
+  const charts=['flat','grid','bands','vivid'];
+  let chart;
+  function probeImage(kind,w,h,dpr=1) {
+    if(!charts.includes(kind) || !(w>0 && h>0 && dpr>0))return null;
+    const width=Math.round(w*dpr), height=Math.round(h*dpr);
+    if(chart && chart.dataset.kind===kind && chart.width===width && chart.height===height)return chart;
+    const image=document.createElement('canvas');
+    image.width=width;image.height=height;image.dataset.kind=kind;
+    const ctx=image.getContext('2d',{alpha:false});
+    ctx.scale(width/w,height/h);
+    function fill(paint) {
+      ctx.fillStyle=paint;ctx.fillRect(0,0,w,h);
+    }
+    if(kind==='flat')fill('#969696');
+    if(kind==='grid') {
+      fill('#191919');
+      ctx.fillStyle='#fff';
+      for(let y=0;y<h;y+=44)for(let x=0;x<w;x+=44) {
+        ctx.fillRect(x+22,y,22,22);
+        ctx.fillRect(x,y+22,22,22);
+      }
+    }
+    if(kind==='bands') {
+      const angle=58*Math.PI/180, dx=Math.sin(angle), dy=Math.cos(angle);
+      const n=Math.ceil((w*dx+h*dy)/82), stops=[[0,'#100d25'],[22,'#e84816'],[45,'#f8eacb'],[68,'#2954f3']];
+      const bands=ctx.createLinearGradient(0,h,82*n*dx,h-82*n*dy);
+      for(let i=0;i<n;i++)stops.forEach(([pos,color],j)=>{
+        bands.addColorStop((82*i+pos)/(82*n),color);
+        bands.addColorStop((82*i+(j<3?stops[j+1][0]:82))/(82*n),color);
+      });
+      fill(bands);
+    }
+    if(kind==='vivid') {
+      const sweep=ctx.createConicGradient?ctx.createConicGradient(.58*Math.PI,w/2,h/2):ctx.createLinearGradient(0,0,w,h);
+      ['#0488ff','#e115f2','#ffca00','#19e4b1','#0488ff'].forEach((v,i)=>sweep.addColorStop(i/4,v));
+      fill(sweep);
+      ctx.scale(w,h);
+      const light=ctx.createRadialGradient(.2,0,.09,.2,0,.89);
+      light.addColorStop(0,'#fa174e');light.addColorStop(1,'#fa174e00');
+      ctx.fillStyle=light;ctx.fillRect(0,0,1,1);
+    }
+    return image;
+  }
+  function drawProbe() {
+    const dpr=Math.min(2,devicePixelRatio||1,Math.sqrt(1800000/(innerWidth*innerHeight)));
+    const next=probeImage(html.dataset.probe,innerWidth,innerHeight,dpr);
+    if(next===chart)return;
+    if(chart)chart.remove();
+    chart=next;
+    if(!chart)return;
+    chart.id='lab-probe';
+    chart.setAttribute('aria-hidden','true');
+    document.body.prepend(chart);
+  }
+  function clearProbe() {
+    delete html.dataset.probe;
+    if(chart)chart.remove();
+    chart=null;
+    window.removeEventListener('resize',drawProbe);
+  }
   const wp=document.getElementById('wp-file');
-  wp.addEventListener('change',()=>{if(wp.files.length){delete html.dataset.probe;el('bg').value='custom'}});
+  const presetIds=new Set();
+  for (const scene of window.__HNC_USER_WALLPAPERS || []) {
+    el('bg').add(new Option(scene.label,scene.id));
+    presetIds.add(scene.id);
+  }
+  wp.addEventListener('change',()=>{if(wp.files.length){clearProbe();el('bg').value='custom'}});
   el('upload').onclick=()=>wp.click();
   function probe(value) {
-    delete html.dataset.probe;
-    if(value==='custom') {
-      if (!S.wpCustom) {wp.click();return}
-      S.wpId='custom';applyWallpaper();
+    if(value==='custom'&&!S.wpCustom){sync();wp.click();return}
+    clearProbe();
+    if(value==='custom' || presetIds.has(value)) {
+      S.wpId=value;LS.set('hnc6.wp_id',value);applyWallpaper();
     } else if(value==='none') {
       S.wpId='none';LS.set('hnc6.wp_id','none');applyWallpaper();
-    } else if(['flat','grid','bands','vivid'].includes(value)) {
+    } else if(charts.includes(value)) {
       // Clear the sampled scene and its luminance bands before a reference chart.
       S.wpId='none';applyWallpaper();html.dataset.probe=value;
       html.toggleAttribute('data-wp-texture',value==='grid'||value==='bands');
+      drawProbe();
+      window.addEventListener('resize',drawProbe);
     }
     sync();
   }
   el('bg').onchange=e=>probe(e.target.value);
   // A production wallpaper choice always takes precedence over test charts.
-  document.addEventListener('click',e=>{if(e.target.closest('[data-wp-pick]'))delete html.dataset.probe},true);
+  document.addEventListener('click',e=>{if(e.target.closest('[data-wp-pick]'))clearProbe()},true);
   panel.addEventListener('input',e=>{
     const input=e.target,key=input.dataset.adjust;
     if(!key)return;
@@ -204,12 +370,13 @@
     catch(_){status('只能在本次打开期间保存，请导出 JSON')}
   };
   el('read').onclick=()=>read(library[+el('list').value]);
-  el('export').onclick=()=>{
-    const blob=new Blob([JSON.stringify(snapshot(),null,2)],{type:'application/json'});
+  function download(name,payload) {
+    const blob=new Blob([JSON.stringify(payload,null,2)],{type:'application/json'});
     const a=document.createElement('a');
-    a.href=URL.createObjectURL(blob);a.download='HNC-'+S.lgVariant+'.json';a.click();
+    a.href=URL.createObjectURL(blob);a.download=name+'.json';a.click();
     setTimeout(()=>URL.revokeObjectURL(a.href),15000);
-  };
+  }
+  el('export').onclick=()=>download('HNC-'+S.lgVariant,snapshot());
   el('import').onclick=()=>el('json').click();
   el('json').onchange=async e=>{
     const file=e.target.files[0];if(!file)return;
@@ -222,5 +389,5 @@
     paint();sync();status('已恢复光学与动效参数');
   };
   updateList();
-  window.HNCLab=Object.freeze({open,close,read,snapshot,probe});
+  window.HNCLab=Object.freeze({open,close,read,snapshot,probe,probeImage});
 })();

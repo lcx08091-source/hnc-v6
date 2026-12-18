@@ -58,8 +58,13 @@ def check(page):
         if (bar.right>innerWidth+1 || bar.left< -1 || bar.bottom>innerHeight+1 || bar.top<0) failures.push('nav');
         if (route.scrollWidth>route.clientWidth+1) failures.push('horizontal: '+(route.scrollWidth-route.clientWidth));
         if (!route.innerText.trim()) failures.push('empty');
-        if (document.documentElement.dataset.glass==='liquid' && Hyalite.supported() &&
-          !getComputedStyle(document.querySelector('.tabbar-bg')).backdropFilter.includes('url')) failures.push('nav optics');
+        if (document.documentElement.dataset.glass==='liquid') {
+          const backdrop=getComputedStyle(document.querySelector('.tabbar-bg')).backdropFilter;
+          if (!backdrop.includes('blur') || backdrop.includes('url(')) failures.push('nav backdrop');
+          if (Hyalite.supported() && (HNCOptics.info.path!=='webgl' ||
+              !route.querySelector('.net-overview[data-refract]') || !document.getElementById('hnc-optics') ||
+              document.getElementById('hnc-optics').hidden)) failures.push('optical surface');
+        }
         return failures;
     }''')
 

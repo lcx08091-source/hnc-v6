@@ -41,9 +41,7 @@ SOFTWARE.
 - 名称: hyalite — real refraction "liquid glass" for the web(v0.5.0)
 - 地址: https://github.com/VII-Cae/hyalite--liquid-glass
 - 作者: VII-Cae (VII)
-- 使用方式: `webroot/hyalite.js` 原样随 WebUI 分发(v5.24 之前引入),液态玻璃风格下给底栏 / 透镜 / 顶栏按钮 /
-  弹层 / 提示挂真折射(SVG 位移贴图 + `backdrop-filter: url()`,只在 Chromium 内核生效,其它退回 CSS 磨砂)。
-  许可全文另见 `webroot/LICENSE-hyalite`;署名在 `webroot/index.html` 头注释与 `webroot/js/main.js`。
+- 历史版本使用 Hyalite 的 SVG 背景滤镜。当前 `webroot/hyalite.js` 为 HNC 独立编写的 WebGL 2 实现，沿用可选加载文件名和全局名称。保留原署名及许可供历史版本追溯。
 - 许可: MIT License,全文如下(原样摘自 `webroot/LICENSE-hyalite`):
 
 ```

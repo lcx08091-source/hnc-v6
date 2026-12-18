@@ -259,8 +259,20 @@ var HNC_TAB_SVGS = {
   stats: '<rect class="nav-bar" x="3" y="10" width="4" height="10" rx="1.8"/><rect class="nav-bar" x="10" y="3.5" width="4" height="16.5" rx="1.8"/><rect class="nav-bar" x="17" y="7" width="4" height="13" rx="1.8"/>',
   gear: '<path class="nav-cog" fill-rule="evenodd" d="M10 2.5h4l.8 2.3 1.9 1.1 2.4-.5 2 3.5-1.6 1.8v2.6l1.6 1.8-2 3.5-2.4-.5-1.9 1.1-.8 2.3h-4l-.8-2.3-1.9-1.1-2.4.5-2-3.5 1.6-1.8v-2.6L2.9 8.9l2-3.5 2.4.5 1.9-1.1ZM15.5 12a3.5 3.5 0 1 0-7 0 3.5 3.5 0 1 0 7 0Z"/>'
 };
+/* The Liquid glyphs use punched openings so a swipe never has to repaint
+   their interiors with an assumed dock colour. The older themes use strokes. */
+var HNC_DOCK_SOLIDS = {
+  dev: '<path d="M1 5.5A2.7 2.7 0 0 1 3.7 2.8h12.8a2.7 2.7 0 0 1 2.7 2.7v.7h-3.3a4.3 4.3 0 0 0-4.3 4.3v6.3H9.8v1.9h1.8v1.8H5.1a.9.9 0 1 1 0-1.8h2.5v-1.9H3.7A2.7 2.7 0 0 1 1 14.1Zm12.2 5a2.7 2.7 0 0 1 2.7-2.7h4.3a2.7 2.7 0 0 1 2.7 2.7v8.6a2.7 2.7 0 0 1-2.7 2.7h-4.3a2.7 2.7 0 0 1-2.7-2.7Zm3.8 8a.8.8 0 0 0 0 1.6h2.1a.8.8 0 1 0 0-1.6Z"/>',
+  apps: '<rect x="2.1" y="2.1" width="8.7" height="8.7" rx="2.65"/><rect x="2.1" y="13.2" width="8.7" height="8.7" rx="2.65"/><rect x="13.2" y="13.2" width="8.7" height="8.7" rx="2.65"/><rect class="nav-tile" x="13.5" y="2.5" width="8" height="8" rx="2.25"/>',
+  vector: '<path d="M10.4 1.9a4.8 4.8 0 0 1 3.2 0l6.1 2.2A2.2 2.2 0 0 1 21 6.2v4.2c0 4.7-3.6 9.3-8.1 11.6a2 2 0 0 1-1.8 0C6.6 19.7 3 15.1 3 10.4V6.2c0-1 .6-1.8 1.3-2.1Zm-4 11H9c.4 0 .8-.2 1-.6l1-2.7 1.8 5.8c.3.9 1.5 1 1.9.2l1.6-3.4h1.3a.95.95 0 1 0 0-1.9h-1.9c-.4 0-.7.2-.9.6l-.9 1.8-1.9-6a.97.97 0 0 0-1.8 0L8.3 11H6.4a.95.95 0 0 0 0 1.9Z"/>',
+  stats: '<rect x="2" y="10.2" width="5.35" height="10.8" rx="2.1"/><rect x="9.3" y="2.2" width="5.4" height="18.8" rx="2.1"/><rect x="16.65" y="6.5" width="5.35" height="14.5" rx="2.1"/>',
+  gear: '<path d="M11 1.4h2a1.2 1.2 0 0 1 1.2 1l.3 1.5 1.6.7 1.3-.9a1.2 1.2 0 0 1 1.5.2l1.2 1.2a1.2 1.2 0 0 1 .2 1.5l-.9 1.3.7 1.6 1.5.3a1.2 1.2 0 0 1 1 1.2v2a1.2 1.2 0 0 1-1 1.2l-1.5.3-.7 1.6.9 1.3a1.2 1.2 0 0 1-.2 1.5l-1.2 1.2a1.2 1.2 0 0 1-1.5.2l-1.3-.9-1.6.7-.3 1.5a1.2 1.2 0 0 1-1.2 1h-2a1.2 1.2 0 0 1-1.2-1l-.3-1.5-1.6-.7-1.3.9a1.2 1.2 0 0 1-1.5-.2l-1.2-1.2a1.2 1.2 0 0 1-.2-1.5l.9-1.3-.7-1.6-1.5-.3a1.2 1.2 0 0 1-1-1.2v-2a1.2 1.2 0 0 1 1-1.2l1.5-.3.7-1.6-.9-1.3a1.2 1.2 0 0 1 .2-1.5l1.2-1.2a1.2 1.2 0 0 1 1.5-.2l1.3.9 1.6-.7.3-1.5a1.2 1.2 0 0 1 1.2-1ZM16.6 12a4.6 4.6 0 1 0-9.2 0 4.6 4.6 0 0 0 9.2 0Z"/>'
+};
 function tabSvg(k, filled) {
-  return '<svg class="tab-ic' + (filled ? ' is-fill' : '') + '" width="23" height="23" viewBox="0 0 24 24" fill="' + (filled ? 'currentColor' : 'none') + '" fill-opacity=".18" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + (HNC_TAB_SVGS[k] || HNC_TAB_SVGS.dev) + '</svg>';
+  return '<svg class="tab-ic' + (filled ? ' is-fill' : '') + '" width="23" height="23" viewBox="0 0 24 24" fill="' + (filled ? 'currentColor' : 'none') + '" fill-opacity=".18" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+    '<g class="nav-outline">' + (HNC_TAB_SVGS[k] || HNC_TAB_SVGS.dev) + '</g>' +
+    '<g class="nav-solid" fill="currentColor" fill-opacity="1" fill-rule="evenodd" stroke="none">' +
+    (HNC_DOCK_SOLIDS[k] || HNC_DOCK_SOLIDS.dev) + '</g></svg>';
 }
 
 /* 实时 0..4 格 5G / Wi-Fi 信号阶梯矢量图标 */

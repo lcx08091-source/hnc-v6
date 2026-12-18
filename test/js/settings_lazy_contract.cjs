@@ -123,7 +123,9 @@ async function optionalAssets(page, root, call) {
     await hero.waitFor();
     await page.waitForFunction(() => window.HNCVectorV6.V6.subtab === 'privacy');
     await page.evaluate(() => window.__hnc6.setLgVariant('prism'));
-    await page.waitForFunction(() => window.Hyalite && document.querySelector('#tabbar > .tabbar-bg').__lgSig);
+    await page.waitForFunction(() => window.Hyalite && window.HNCOptics &&
+      getComputedStyle(document.querySelector('#tabbar > .tabbar-bg')).backdropFilter.includes('blur') &&
+      (Hyalite.supported() ? HNCOptics.info.path === 'webgl' : HNCOptics.info.path === 'native'));
     const health = page.locator('#p-vector [data-v6-act="toggle-health"]');
     await health.tap();
     await page.waitForFunction(() => window.HNCVectorV6.V6.healthOpen);

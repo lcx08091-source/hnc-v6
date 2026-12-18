@@ -1,12 +1,12 @@
-/* Liquid Glass · tint and transmitted light are independent. A surface never
-   copies the wallpaper. Hyalite only modifies the composited backdrop. */
+/* The foreground owns the ink. Small optical windows receive transmitted
+   light from #hnc-optics. Reading surfaces share a quiet, continuous tone. */
 :root[data-glass=liquid] {
   --chart-0:#1270e4;--chart-1:#039b90;--chart-2:#ff9148;--chart-3:#885de7;
   --chart-4:#db5074;--chart-5:#268db4;--chart-6:#626fc8;--chart-7:#719395;
   --theme-accent:#075fcb;--blue:var(--theme-accent);--rx:#065dc9;--tx:#006e69;
   --green:#19b67d;--orange:#b95415;--red:#c32d40;
   --text-1:#10203a;--text-2:#31435f;--text-3:#475875;--text-4:#50607d80;
-  --bg:#d5eaff;--glass-rgb:251 254 255;--volume:.445;
+  --bg:#d5eaff;--glass-rgb:251 254 255;--volume:.395;
   --sub-rgb:12 41 80;--depth:33 52 92;--sheet-on:white;--glass-ink:#0d213f;
   --input:rgb(var(--sub-rgb)/.066);--stroke:rgb(var(--sub-rgb)/.095);
   --divider:rgb(var(--sub-rgb)/.125);--lg-sub:var(--input);
@@ -18,33 +18,36 @@
   --shadow:0 2px 5px -2px rgb(var(--depth)/var(--elevation)),0 8px 26px -9px rgb(var(--depth)/var(--elevation));
   --shadow-2:0 3px 5px -2px rgb(var(--depth)/var(--elevation)),0 14px 38px -10px rgb(var(--depth)/calc(var(--elevation) * 1.36));
   --shadow-3:0 16px 52px -8px rgb(var(--depth)/calc(var(--elevation) * 2.15));
-  --page-pad:clamp(12px,3.6vw,20px);--space:13px;--roundness:28px;
+  --page-pad:clamp(12px,3.9vw,22px);--space:15px;--roundness:30px;
   --r-lg:calc(var(--roundness)*var(--radius-factor,1));--r-md:calc(var(--r-lg)*.56);
   --scrim:rgba(8,17,34,.22)
 }
-:root[data-glass=liquid][data-lg-variant=pure] {--volume:.345;--roundness:24px}
-:root[data-glass=liquid][data-lg-variant=dew] {--volume:.56;--roundness:35px}
+:root[data-glass=liquid][data-lg-variant=pure] {--volume:.285;--roundness:24px}
+:root[data-glass=liquid][data-lg-variant=dew] {--volume:.505;--roundness:35px}
 :root[data-glass=liquid][data-theme=dark] {
-  --texture-tint:.265;--bg:#101b38;--glass-rgb:12 23 44;--sub-rgb:217 235 255;--depth:0 4 17;
-  --theme-accent:#9ad6ff;--rx:#96daff;--tx:#75efd9;--orange:#ffb967;--red:#ff8690;
+  --texture-tint:.34;--bg:#101b38;--glass-rgb:10 19 35;--sub-rgb:217 235 255;--depth:0 4 17;
+  --theme-accent:#9ad6ff;--rx:#83dfff;--tx:#75f4d3;--orange:#ffb967;--red:#ff8690;
   --text-1:#f9fcff;--text-2:#dfedff;--text-3:#c6d6eb;--text-4:#c6d6eb90;
   --sheet-on:#092342;--glass-ink:#f0f7ff;--card-solid:#15213a;
   --input:rgb(var(--sub-rgb)/.11);--divider:rgb(var(--sub-rgb)/.17);
-  --tone-delta:calc(.09 + .31 * var(--gx-up,0) - .215 * var(--gx-dn,0));
+  --tone-delta:calc(-.015 + .35 * var(--gx-up,0) - .215 * var(--gx-dn,0));
   --elevation:calc(.25 * var(--shade-factor,1));--scrim:rgba(6,12,27,.42)
 }
 /* Inverted or highly textured scenes need more transmitted white/black. */
 :root[data-glass=liquid][data-has-wp="1"] {
-  --density:calc((var(--volume) + var(--tone-delta) + var(--adapt,.055)) * var(--glass-opacity,1))
+  --density:calc((var(--volume) + var(--tone-delta) + var(--adapt,.012)) * var(--glass-opacity,1))
 }
-:root[data-glass=liquid][data-wp-tone=dark][data-theme=light]{--adapt:.235}
-:root[data-glass=liquid][data-wp-tone=light][data-theme=dark]{--adapt:.19}
+:root[data-glass=liquid][data-wp-tone=dark][data-theme=light]{--adapt:.205}
+:root[data-glass=liquid][data-wp-tone=light][data-theme=dark]{--adapt:.22}
 /* Keep the glass near the silhouettes thin. Only data surfaces gain a
    stronger reading layer over high-frequency, alternating light and dark. */
-:root[data-glass=liquid][data-wp-texture] :is(.glass,.search,.quick-pills,.device-query .dd-btn,.device-heading) {
+:root[data-glass=liquid][data-wp-texture] :is(.glass,.search,.quick-pills,.device-query .dd-btn,.device-heading,#dev-list,.sample,.top-tools) {
   --density:calc((var(--volume) + var(--tone-delta) + var(--texture-tint,.31)) * var(--glass-opacity,1));
   --card:rgb(var(--glass-rgb)/var(--density));
   --card-bg:var(--card);
+  --clear:var(--card);
+  --data:rgb(var(--glass-rgb)/min(.96,calc(var(--density) + .22 * var(--glass-opacity,1))));
+  --reading:rgb(var(--glass-rgb)/min(.91,calc(var(--density) + .14 * var(--glass-opacity,1))));
 }
 :root[data-glass=liquid][data-wp-texture] .device-heading {
   background:var(--card);border-radius:var(--r-md);padding-inline:12px;margin-bottom:8px
@@ -52,67 +55,85 @@
 :root[data-glass=liquid][data-wp-texture] .device-heading :is(h2,button){color:var(--text-1);text-shadow:none}
 [data-glass=liquid] .mesh .current {display:block;width:100%;height:100%}
 [data-glass=liquid] .mesh {background:var(--bg)}
-[data-glass=liquid] .mesh::after{content:"";position:absolute;inset:0;background:linear-gradient(transparent 31%,rgb(var(--glass-rgb)/.22) 49%,transparent 78%)}
-:root.lowfx[data-glass=liquid] :is(.glass,.hbtn,.seg,.sheet,.search,.dd-menu,.toast,.quick-pills,.tabbar-bg) {
+#hnc-optics {position:fixed;inset:0;pointer-events:none;z-index:-1;width:100%;height:100%}
+[data-glass=liquid] .breathe{animation:none}
+[data-glass=liquid] {
+  --micro:blur(var(--microblur,2px)) saturate(var(--glass-sat,1.08)) brightness(var(--glass-light,1));
+  --regular:blur(calc(5px + var(--microblur,2px))) saturate(var(--glass-sat,1.08)) brightness(var(--glass-light,1));
+  --lip:inset 0 .65px .45px rgba(255,255,255,.23),inset 0 -.7px .6px rgb(var(--depth)/.11);
+  --clear:rgb(var(--glass-rgb)/max(0,calc(var(--density) - .09 * var(--glass-opacity,1))));
+  --reading:rgb(var(--glass-rgb)/min(.94,calc(var(--density) + .18 * var(--glass-opacity,1))));
+  --data:rgb(var(--glass-rgb)/min(.96,calc(var(--density) + .35 * var(--glass-opacity,1))))
+}
+[data-glass=liquid] .glass {border:0;background:var(--data)}
+[data-glass=liquid] :where(.glass)[data-refract] {background:var(--reading)}
+[data-glass=liquid] :where(.net-overview,.ahero,.top-tools,.sample,.search,.device-query .dd-btn,.quick-pills,.device-actions):not([data-refract]) {
+  -webkit-backdrop-filter:var(--micro);backdrop-filter:var(--micro)
+}
+[data-glass=liquid] :is(.sheet,.v6-drawer,.dd-menu,.toast,.undo-pill) {
+  -webkit-backdrop-filter:var(--regular);backdrop-filter:var(--regular)
+}
+[data-glass=liquid] .glass :is(.glass,.seg,.chip) {box-shadow:none}
+:root.lowfx[data-glass=liquid] :is(.glass,.top-tools,.sample,.seg,.sheet,.search,.dd-menu,.toast,.quick-pills,.tabbar-bg) {
   background:var(--card-solid);backdrop-filter:none;-webkit-backdrop-filter:none
 }
-@media(prefers-reduced-motion:no-preference){
-  [data-glass=liquid]:not(.calm):not(.lowfx):not([data-wp-ready]) .mesh .current {
-    animation:tidal 42s ease-in-out infinite alternate;animation-play-state:var(--scene-play,running);transform-origin:60% 54%
-  }
-}
-@keyframes tidal{from{transform:scale(1.04)}to{transform:scale(1.21) translate(-3%,3%)}}
-
-[data-glass=liquid] .glass {border:0}
-[data-glass=liquid] :is(.glass,.hbtn,.seg,.sheet,.search,.dd-menu,.toast,.quick-pills){-webkit-backdrop-filter:blur(2px);backdrop-filter:blur(2px)}
-[data-glass=liquid] .glass :is(.glass,.seg,.chip):not([data-material]){-webkit-backdrop-filter:none;backdrop-filter:none;box-shadow:none}
-:root[data-glass=liquid] [data-material] {
-  -webkit-backdrop-filter:var(--hyalite,blur(2px));
-  backdrop-filter:var(--hyalite,blur(2px))
-}
 [data-glass=liquid] .num {font-family:var(--font);letter-spacing:-.025em;font-variant-numeric:tabular-nums}
-[data-glass=liquid] .header {min-height:66px;padding-block:12px 8px;gap:7px}
-[data-glass=liquid] .hbtn {border-radius:50%;background:var(--card);box-shadow:var(--shadow)}
-[data-glass=liquid] .hbadge{background:#d72c43;color:white;box-shadow:none;font-size:10px}
-[data-glass=liquid] .sample {height:34px;border-radius:22px;background:var(--card);color:var(--text-2)}
-[data-glass=liquid] .brand-title {font-size:23px;letter-spacing:-.055em}
+[data-glass=liquid] .header {min-height:70px;padding-block:15px 9px;gap:5px}
+[data-glass=liquid] .top-tools {display:flex;flex:none;gap:1px;margin-left:auto;border-radius:30px;padding:1px 3px;background:var(--clear);box-shadow:var(--lip),var(--shadow)}
+[data-glass=liquid] .hbtn {border-radius:50%;width:39px;height:40px}
+[data-glass=liquid] .hbtn:active {background:var(--input)}
+[data-glass=liquid] .hbadge{background:#ef374e;color:white;box-shadow:none;font-size:10px;top:-4px;right:-1px}
+[data-glass=liquid] .sample {height:36px;border-radius:24px;background:var(--clear);box-shadow:var(--lip),var(--shadow);color:var(--text-1);font-weight:540}
+[data-glass=liquid] .brand-title {font-size:24px;letter-spacing:-.055em}
 [data-glass=liquid] .page::before {font-size:29px;letter-spacing:-.035em;font-weight:720;padding-left:5px}
-[data-glass=liquid] .net-overview {padding:18px 21px 11px;box-shadow:var(--shadow-2);border-radius:calc(var(--r-lg) + 5px)}
-[data-glass=liquid] .net-rates {gap:12px;margin-top:21px;margin-bottom:9px}
-[data-glass=liquid] .net-readout b.num {font:600 clamp(28px,9.6vw,46px)/1.16 var(--font);font-variant-numeric:tabular-nums;letter-spacing:-.055em}
+[data-glass=liquid] .net-overview {padding:20px 21px 13px;box-shadow:var(--lip),var(--shadow-2);border-radius:calc(var(--r-lg) + 7px);background:var(--clear)}
+[data-glass=liquid] .net-rates {gap:8px;margin-top:20px;margin-bottom:9px}
+[data-glass=liquid] .net-readout b.num[id] {font:510 clamp(28px,10vw,46px)/1.16 var(--font);font-variant-numeric:tabular-nums;letter-spacing:-.055em}
 [data-glass=liquid] .net-readout small{font-size:12px}
-[data-glass=liquid] .net-label{font-size:13px;gap:3px}
-[data-glass=liquid] .net-label svg{background:color-mix(in srgb,currentColor 10%,transparent);border-radius:50%;padding:2px}
+[data-glass=liquid] .net-label{font-size:13px;gap:4px;font-weight:620}
+[data-glass=liquid] .net-label svg{width:15px;height:15px}
 [data-glass=liquid] .net-online {gap:4px}
+[data-glass=liquid][data-theme=dark] :is(.net-overview,.dev-h,.search,.dd-btn,.top-tools,.sample){text-shadow:0 1px 5px #030e2194}
+[data-glass=liquid][data-theme=dark] .net-chart{filter:drop-shadow(0 1px 2px #0516315c)}
 [data-glass=liquid] .net-chart {height:72px;touch-action:pan-y;background:none;cursor:crosshair;overflow:visible}
 [data-glass=liquid] .net-chart * {pointer-events:none}
 [data-glass=liquid] #hero-spark-hud{min-height:18px;font-size:11px;margin-top:3px}
 [data-glass=liquid] .net-feedback {margin:12px 0 -6px}
 [data-glass=liquid] .v6-dev-banner {margin:0}
 [data-glass=liquid] .device-console.glass {padding:0;background:none;box-shadow:none;backdrop-filter:none;-webkit-backdrop-filter:none}
-[data-glass=liquid] .device-heading {padding-inline:5px 6px;gap:3px}
-[data-glass=liquid] .device-heading h2 {font-size:20px;font-weight:700;letter-spacing:-.03em}
-[data-glass=liquid] .device-actions button {color:var(--text-1);font-weight:580}
-[data-glass=liquid]:not([data-wp-ready]) .device-heading {text-shadow:0 0 6px var(--card)}
-[data-glass=liquid] .device-query {margin:3px 0 10px}
+[data-glass=liquid] .device-heading {padding-inline:6px 0;gap:3px}
+[data-glass=liquid] .device-heading h2 {font-size:23px;font-weight:700;letter-spacing:-.03em}
+[data-glass=liquid] .device-actions {background:var(--card);border-radius:26px;padding:0 7px;box-shadow:var(--lip),var(--shadow)}
+[data-glass=liquid] .device-actions button {color:var(--text-1);font-weight:570;padding-inline:10px;min-height:37px}
+[data-glass=liquid] .device-actions button.on{color:var(--ink-brand)}
+[data-glass=liquid] .device-actions .direct-tool{display:none}
+[data-glass=liquid] .device-actions button:last-child{position:relative;padding-inline-end:7px}
+[data-glass=liquid] .device-actions button:last-child::before{content:"";position:absolute;left:0;height:14px;border-left:1px solid var(--divider)}
+[data-glass=liquid] #gops .folded-tool{display:flex}
+[data-glass=liquid]:not([data-wp-ready]) .device-heading {text-shadow:0 1px 5px var(--card-solid)}
+[data-glass=liquid] .device-query {margin:12px 0 9px}
 [data-glass=liquid] :is(.search,.device-query .dd-btn,.quick-pills) {
-  border:none;background:rgb(var(--glass-rgb)/calc(var(--density) + .11));box-shadow:var(--shadow);
+  border:none;background:var(--card);box-shadow:var(--lip),var(--shadow);
   border-radius:40px;min-width:0
 }
-[data-glass=liquid] .search {height:44px;padding:0 15px}
+[data-glass=liquid] .search {height:46px;padding:0 16px}
 [data-glass=liquid] .search input {font-size:14px;font-weight:450;min-width:0;color:var(--text-1)}
 [data-glass=liquid] .search input::placeholder {color:var(--text-2)}
-[data-glass=liquid] .device-query .dd-btn {padding:0 14px;height:44px}
+[data-glass=liquid] .device-query .dd-btn {padding:0 15px;height:46px}
 [data-glass=liquid] .quick-pills {min-height:40px;gap:0;padding:3px;align-items:stretch;scroll-snap-type:x proximity}
 [data-glass=liquid] .quick-pills .qpill {border-radius:20px;justify-content:center;flex:1 0 auto;font-size:12px;min-height:34px;padding-inline:6px;scroll-snap-align:center}
-[data-glass=liquid] .quick-pills .qpill.on {background:var(--input);color:var(--ink-brand)}
+[data-glass=liquid] .quick-pills .qpill.on {background:rgb(var(--sub-rgb)/.13);color:var(--text-1);font-weight:660}
 [data-glass=liquid] .quick-pills .qpill.on:after{content:none}
-[data-glass=liquid] #dev-list {gap:10px}
-[data-glass=liquid] .dev {background:rgb(var(--glass-rgb)/calc(var(--density) + .095));border-radius:calc(.89 * var(--r-lg))}
-[data-glass=liquid] .dev:is(.open,.sel){background:var(--card-2);box-shadow:var(--shadow-2)}
-[data-glass=liquid] .dev.sel {outline:2px solid var(--ink-brand);outline-offset:1px}
-[data-glass=liquid] .dev-h {padding:14px 17px 14px 14px;gap:12px}
-[data-glass=liquid] .dev-h .av{width:46px;height:46px;border-radius:50%;background:rgb(var(--glass-rgb)/.41);color:var(--ink-brand)}
+[data-glass=liquid] #dev-list:not(:empty) {gap:0;background:var(--data);border-radius:var(--r-lg);box-shadow:var(--shadow)}
+[data-glass=liquid] #dev-list[data-refract]:not(:empty) {background:var(--reading)}
+[data-glass=liquid] #dev-list .dev {background:none;box-shadow:none;border-radius:0;border:0}
+[data-glass=liquid] #dev-list .dev:first-child {border-radius:var(--r-lg) var(--r-lg) 0 0}
+[data-glass=liquid] #dev-list .dev:last-child {border-bottom-left-radius:var(--r-lg);border-bottom-right-radius:var(--r-lg)}
+[data-glass=liquid] #dev-list .dev:is(.open,.sel){background:rgb(var(--glass-rgb)/.45)}
+[data-glass=liquid] #dev-list .dev.sel {box-shadow:inset 3px 0 var(--ink-brand)}
+[data-glass=liquid] #dev-list .dev+.dev>.dev-h::before {content:"";position:absolute;inset:0 18px auto 66px;border-top:1px solid var(--divider)}
+[data-glass=liquid] .dev-h {padding:16px 17px 16px 14px;gap:12px;position:relative}
+[data-glass=liquid] .dev-h .av{width:44px;height:44px;border-radius:50%;background:var(--input);color:var(--ink-brand)}
 [data-glass=liquid] .av .dot {right:0;bottom:0;width:12px;height:12px;border:2px solid var(--card-solid)}
 [data-glass=liquid] .dev-name {gap:4px}
 [data-glass=liquid] .dev-h .nm {font-size:15px;white-space:normal;overflow-wrap:anywhere;font-weight:660;letter-spacing:-.018em}
@@ -160,7 +181,7 @@
 [data-glass=liquid] .pu {padding:17px 18px}
 [data-glass=liquid] .hbar i {border-radius:9px}
 [data-glass=liquid] .tool-rack button:not([hidden]) {min-height:56px}
-[data-glass=liquid] .scard-stack {background:var(--card);border-radius:var(--r-lg);box-shadow:var(--shadow)}
+[data-glass=liquid] .scard-stack {border-radius:var(--r-lg);box-shadow:var(--shadow)}
 [data-glass=liquid] .scard-stack>.scard{background:none;box-shadow:none;border-radius:0}
 [data-glass=liquid] .scard-h>.gi {color:var(--ink-brand)}
 [data-glass=liquid] .set-lv-hd {font-size:17px}
@@ -179,7 +200,7 @@
 [data-glass=liquid] .btn {height:auto;min-height:40px;font-size:13px;font-weight:620;padding:9px 14px;white-space:normal;line-height:1.4;text-align:center}
 [data-glass=liquid] :is(.btn.pri,.chip.on) {background:var(--ink-brand);color:var(--sheet-on);border-color:transparent}
 [data-glass=liquid] .btn.sec {background:var(--input);color:var(--ink-brand);border:0}
-[data-glass=liquid] .seg {background:var(--card);border:0;border-radius:35px}
+[data-glass=liquid] .seg {background:var(--reading);border:0;border-radius:35px}
 [data-glass=liquid] .seg .thumb {background:rgb(var(--glass-rgb)/.7);border-radius:inherit;box-shadow:0 2px 9px rgb(var(--depth)/.095)}
 [data-glass=liquid] .seg button {font-weight:550;min-width:0;padding-inline:4px;transition:color .2s}
 [data-glass=liquid] .seg button.on {color:var(--ink-brand);font-weight:680}
@@ -205,22 +226,23 @@
 }
 [data-glass=liquid][data-wp-top=dark] .header,
 [data-glass=liquid][data-wp-tone=dark] .device-heading {--caption:#fff;--halo:rgba(6,13,27,.9)}
-[data-glass=liquid][data-wp-ready] :is(.brand-title,.sig-pill,.device-heading h2,.device-actions button){
+[data-glass=liquid][data-wp-ready] :is(.brand-title,.sig-pill,.device-heading h2){
   color:var(--caption);text-shadow:0 1px 4px var(--halo),0 0 12px var(--halo)
 }
 [data-glass=liquid][data-wp-ready] .brand-title svg{color:currentColor}
-[data-glass=liquid][data-wp-ready] .hbtn,[data-glass=liquid][data-wp-ready] .sample{background:var(--card-2)}
-[data-glass=liquid][data-wp-ready] .page::before,
+
 [data-glass=liquid][data-wp-ready] :is(.wrap,.subview,.set-lv-sec,.cols>div)>:is(div.sec,.set-lv-hd,.set-top-meta,.dsec,.foot) {
   background:rgb(var(--glass-rgb)/.78);color:var(--text-1);border-radius:var(--r-md);padding:8px 13px
 }
-[data-glass=liquid][data-wp-ready] .page::before {width:fit-content;font-size:21px;margin-inline:max(0px,calc((100% - var(--rail)) / 2))}
+[data-glass=liquid][data-wp-ready] .page::before {color:#142039;text-shadow:0 1px 6px #ffffffa6}
+[data-glass=liquid][data-wp-top=dark] .page::before {color:#fff;text-shadow:0 1px 6px #081728ad}
+[data-glass=liquid][data-wp-texture] .page::before {background:var(--data);color:var(--text-1);text-shadow:none;padding:8px 13px;border-radius:var(--r-md)}
 [data-glass=liquid][data-wp-text=capsule] .device-heading {background:var(--card-2);border-radius:var(--r-md);padding-inline:12px;margin-bottom:8px}
 [data-glass=liquid][data-wp-text=capsule] .device-heading :is(h2,button){color:var(--text-1);text-shadow:none}
 @media(max-width:390px) {
  [data-glass=liquid] .header{gap:5px}
  [data-glass=liquid] .net-overview{padding-inline:17px}
- [data-glass=liquid] .net-readout b.num{font-size:clamp(27px,8.9vw,35px)}
+ [data-glass=liquid] .net-readout b.num[id]{font-size:clamp(27px,9.7vw,38px)}
  [data-glass=liquid] .dev-h{gap:9px;padding-inline:13px}
  [data-glass=liquid] .dev-h .av{width:39px;height:39px}
  [data-glass=liquid] .quick-pills .qpill{padding-inline:4px}
@@ -253,8 +275,8 @@
  [data-glass=liquid] .header{min-height:46px;padding-block:4px}
  [data-glass=liquid] .net-rates{margin:4px 0}
  [data-glass=liquid] .net-rates>div{display:flex;align-items:center;gap:10px}
- [data-glass=liquid] .net-readout b.num{font-size:26px}
+ [data-glass=liquid] .net-readout b.num[id]{font-size:26px}
 }
 @media(prefers-reduced-transparency:reduce) {
- [data-glass=liquid] [data-material]{background-color:var(--card-solid);-webkit-backdrop-filter:none!important;backdrop-filter:none!important}
+ [data-glass=liquid] :is(.glass,.sample,.top-tools,.sheet,.tabbar-bg,#dev-list,.search,.device-query .dd-btn,.quick-pills){background-color:var(--card-solid)!important;-webkit-backdrop-filter:none!important;backdrop-filter:none!important}
 }

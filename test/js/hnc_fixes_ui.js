@@ -368,7 +368,7 @@ cases['control-fields'] = function () {
   // 限速输入、设备卡片与首页的实时速率采用同一十进制口径。累计字节和配额维持原有换算。
   const S = { connected: true, hotspot: { active: true }, devices: [], live: { rx_bps: 2000000, tx_bps: 500000 } };
   const els = { '#h-dn': {}, '#h-up': {} }, frames = [];
-  const rates = loadSafe([js('core'), js('devices'), js('fx')], ['num', 'liveRateMBs', 'bps', 'bytes', 'gb', 'paintHero', 'tween'], {
+  const rates = loadSafe([js('core'), js('devices'), js('fx')], ['num', 'liveRateMBs', 'bps', 'bytes', 'gb', 'paintHero', 'tween', 'clamp', 'setReading'], {
     S, $: id => els[id], simOn: () => false, paintLimiterBar: () => {}, _scrollBusyUntil: 0,
     performance: { now: () => 0 }, themePhys: () => ({ mode: 'liquid', numDur: 250 }), motionOn: () => true,
     requestAnimationFrame: fn => frames.push(fn)
@@ -386,6 +386,14 @@ cases['control-fields'] = function () {
     const rate = rates.bps(raw);
     assert(rate.v + ' ' + rate.u === text, raw + ' B/s 应显示 ' + text + '，实际 ' + rate.v + ' ' + rate.u);
   }
+  S.live = {rx_bps:3000000, tx_bps:250000};
+  rates.paintHero(true);
+  assert(frames.length === 2, '可见读数开始动画');
+  S.scrollBusyUntil = 170;
+  frames.splice(0).forEach(fn => fn(16));
+  assert(!frames.length && els['#h-dn'].textContent === '3.00' && els['#h-up'].textContent === '0.25',
+    '手势打断数字动画后应立即显示最终读数，并停止申请动画帧');
+  S.scrollBusyUntil = 0;
   S.live = { rx_bps: 0, tx_bps: null };
   rates.paintHero(false);
   assert(els['#h-dn'].textContent === '0.00' && els['#h-up'].textContent === '—', '零流量与不可用必须区分');
@@ -534,8 +542,9 @@ cases['offline-evidence'] = function () {
     identText: () => '', devIcon: () => '', appQosOf: () => false
   });
   const tag = { textContent: '' };
-  const view = loadSafe(js('devices'), ['offlineDeviceText', 'patchRates'], {
-    ...h, S, cssEscMac: String, document: {querySelector: () => ({})}, $: name => name === '[data-offline-seen]' ? tag : null
+  const card = {getAttribute: key => key === 'data-dev' ? 'a' : '', setAttribute() {}};
+  const view = loadSafe([js('devices'), js('fx')], ['offlineDeviceText', 'patchRates', 'deviceTint', 'setReading'], {
+    ...h, S, $$: () => [card], $: name => name === '[data-offline-seen]' ? tag : null
   });
   const ts = Math.floor(Date.now() / 1000);
   function render(last, source, status) {
@@ -1159,8 +1168,14 @@ cases['app-history-state'] = function () {
   assert(/73秒.*已用完/.test(html())&&shape!==dev.shapeOf(),'证据恢复后应重绘已确认用量');
   limit.enforced=false;
   assert(/已用完.*重新计时.*拦截待核验/.test(html())&&!/时长待核实|未实际拦截/.test(html()),'时长已确认和拦截未核验应分别展示');
-  const okShape=dev.shapeOf(); limit.used_sec++;
+  const okShape=dev.shapeOf(), layout=dev.shapeOf(true); limit.used_sec++;
   assert(dev.shapeOf()!==okShape,'仅秒数变化也应刷新');
+  assert(dev.shapeOf(true)===layout,'仅秒数变化不应重排设备列表');
+  for (const key of ['exhausted','enforced','usage_available']) {
+    limit[key]=!limit[key];
+    assert(dev.shapeOf(true)!==layout,'应用限时状态改变必须刷新策略 '+key);
+    limit[key]=!limit[key];
+  }
   data.app_time_limits[0].usage_available=false;
   assert(/时长待核实/.test(html())&&!known(html()),'详情读取失败不能沿用旧耗尽标记');
   Object.assign(limit,{used_sec:0,exhausted:false});data.app_time_limits=[limit];data.history_status='empty';
@@ -1636,9 +1651,10 @@ cases['quota-history-state'] = function () {
   assert(!/暂保留/.test(badge() + plain(fold()) + plain(h.effLine(d))) && /历史不可用/.test(badge()), '从未接管时不虚构保留规则');
   for (const [key, value] of Object.entries({ used_today: 23, used_month: 42, billing_day: 7, history_status: 'partial',
     history_reason: 'invalid_row', preserved: true, exceeded_period: 'daily', apply_error: '失败' })) {
-    const prev = h.shapeOf();
+    const prev = h.shapeOf(), layout = h.shapeOf(true);
     q[key] = value;
     assert(h.shapeOf() !== prev, '配额信息未进入重绘签名 ' + key);
+    assert((layout === h.shapeOf(true)) === /^used_/.test(key), '只有配额用量允许只刷新进度 ' + key);
   }
   Object.assign(q, { state: 'ok', preserved: false, history_status: 'ok', used_today: GB / 8, used_month: GB / 4 });
   assert(plain(fold()).includes('13%') && !/暂保留|待核实|部分记录|历史不可用/.test(plain(fold()) + badge()), '完整采样恢复后进度和警告同步恢复');

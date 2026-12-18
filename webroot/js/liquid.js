@@ -1,103 +1,56 @@
-/* Liquid presentation. Keep a single landscape behind all surfaces. Custom
+/* Liquid presentation. The viewport has a single wallpaper. Custom
    wallpapers take over via the normal two-layer wallpaper compositor. */
 (function () {
   'use strict';
   const root = document.documentElement;
   const scene = document.querySelector('.mesh');
-  // Paint an original landscape at source resolution. One scene for the
+  // Paint the default scene at source resolution. One scene for the
   // viewport, independent of the number, positions or shapes of glass panels.
   function background() {
     const dark = root.dataset.theme==='dark';
-    if (root.dataset.glass!=='liquid' || root.dataset.wpReady) return;
+    if (!scene || root.dataset.glass!=='liquid' || root.dataset.wpReady) return;
     const w=innerWidth, h=innerHeight;
     const key=[dark,w,h].join('/');
     if (scene.dataset.scene===key) return;
     scene.dataset.scene=key;
     const node=document.createElement('canvas'), ctx=node.getContext('2d');
-    const resolution=Math.min(3,Math.max(1.5,devicePixelRatio),2400/Math.max(w,h));
+    const resolution=Math.min(2,Math.max(1,devicePixelRatio),1900/Math.max(w,h));
     node.className='current';
     node.width=w*resolution;node.height=h*resolution;
     ctx.scale(node.width/w,node.height/h);
-    let seed=283;
-    const random=()=>((seed=Math.imul(seed,1664525)+1013904223>>>0)/4294967296);
-    const water=h*.607, sunX=w*.77, sunY=h*.24;
-    function gradient(start,end,colors) {
-      const fade=ctx.createLinearGradient(0,start,0,end);
-      colors.forEach((c,i)=>fade.addColorStop(i/(colors.length-1),c));
-      return fade;
+    // A handful of clipped, elliptical colour fields. The strongest bends
+    // cross the equipment and search rows instead of sitting behind the type.
+    ctx.scale(w/390,h/844);
+    function paint(s, colors, angle, x,y,rx,ry) {
+      ctx.save();
+      if (s) ctx.clip(new Path2D(s));
+      ctx.translate(x,y);
+      ctx.rotate(angle);
+      ctx.scale(rx,ry);
+      const g=ctx.createRadialGradient(0,0,0,0,0,1);
+      for(const [t,c] of colors)g.addColorStop(t,c);
+      ctx.fillStyle=g;
+      ctx.fillRect(-30,-30,60,60);
+      ctx.restore();
     }
-    ctx.fillStyle=gradient(0,water,dark ?
-      ['#09182e','#0e3462','#245998','#b17e99','#ff986e'] :
-      ['#87b7ee','#b9dafa','#ffdfca','#ffd2b6','#faeefa']);
-    ctx.fillRect(0,0,w,h);
-    const halo=ctx.createRadialGradient(sunX,sunY,0,sunX,sunY,h*.35);
-    halo.addColorStop(0,dark?'#ace2ff91':'#fff6d6');
-    halo.addColorStop(1,'#ffede200');ctx.fillStyle=halo;ctx.fillRect(0,0,w,water);
-    // A warm key light and a clearer reflection in the water below.
-    ctx.fillStyle=dark?'#daeaffad':'#fffee3';
-    ctx.beginPath();ctx.arc(sunX,sunY,Math.min(w,h)*.051,0,2*Math.PI);ctx.fill();
-    if(dark) {
-      for(let i=0;i<240;i++) {
-        ctx.fillStyle='rgba(255,249,220,'+random()*.75+')';
-        const r=random()*1.3;
-        ctx.fillRect(random()*w,random()*h*.29,r,r);
-      }
-    }
-    function ridge(y,amp,slope,top,bottom,roughness) {
-      const ground=y*h;
-      const outline=new Float32Array(Math.ceil(w)+1);
-      for(let i=0;i<=w;i++) outline[i]=ground+h*slope*(i/w-.5);
-      for(let k=0; k<10; k++){
-        const period=w*.76/2**k, height=h*amp*(.56**k);
-        let a=2*random()-1,b=2*random()-1,prev=0;
-        for(let i=0;i<=w;i++) {
-          const m=Math.floor(i/period);
-          if(m!==prev){a=b;b=2*random()-1;prev=m}
-          const t=i/period-m;
-          outline[i]+=height*(a+(b-a)*t);
-        }
-      }
-      ctx.beginPath();ctx.moveTo(-1,h);
-      for(let i=0;i<=w;i++)ctx.lineTo(i,outline[i]-random()*roughness);
-      ctx.lineTo(w+1,h);ctx.closePath();
-      ctx.fillStyle=gradient(ground-(amp+Math.abs(slope)*.5)*h,ground+h*.13,[top,bottom]);
-      ctx.fill();
-    }
-    const layers=dark ? ['#405681','#a68fa2','#263e68','#6b7391','#162e52','#516887','#102445','#203d63','#09172b','#132844'] :
-      ['#a399b1','#ffd7c8','#7a91b7','#e1d8df','#4c729d','#b1d2e7','#31537e','#78a8cf','#223d61','#5888b0'];
-    [[.32,.099,.185],[.39,.076,-.158],[.457,.049,.15],[.525,.054,-.116],[.573,.033,.115]]
-      .forEach(([y,a,s],i)=>ridge(y,a,s,layers[i*2],layers[i*2+1],i*.62));
-    ctx.save();ctx.beginPath();ctx.rect(0,water,w,h-water);ctx.clip();
-    ctx.fillStyle=gradient(water,h,dark?['#627697','#204367','#142941','#0c1a32']:['#ceddef','#87b5d6','#4487b0','#164d73']);
-    ctx.fillRect(0,water,w,h-water);
-    // Reflect the actual ridgeline and break up its reflection in progressively
-    // longer horizontal ripples. The waterline remains continuous.
-    // A separate source avoids a read/write dependency for each scan line.
-    const reflection=document.createElement('canvas');
-    reflection.width=node.width;
-    reflection.height=Math.ceil(water*node.height/h);
-    reflection.getContext('2d').drawImage(node,0,0);
-    for(let j=0;j<h-water;j+=1) {
-      const t=j/(h-water), y=water+j;
-      ctx.globalAlpha=.36*(1-t);
-      const offset=(random()-.5)*w*(.009+t*.26);
-      ctx.drawImage(reflection,0,(water-1-j*.84)*node.height/h,node.width,1,
-        offset,y,w,1.16);
-    }
-    ctx.globalAlpha=1;
-    const sheen=ctx.createLinearGradient(0,0,w,0);
-    sheen.addColorStop(0,'#8997c400');sheen.addColorStop(.61,'#ffcbad00');
-    sheen.addColorStop(.76,dark?'#f2a48b55':'#ffdaad93');sheen.addColorStop(1,'#ffcebd00');
-    ctx.fillStyle=sheen;ctx.fillRect(0,water,w,h-water);
-    for(let i=0;i<w*10;i++){
-      const t=random(),x=random()*w,y=water+t*(h-water);
-      const size=(.8+t*t*8)*(1+random()*3);
-      const light=random();
-      ctx.globalAlpha=.01+random()*.18;
-      ctx.fillStyle=light<.45?'#102341':Math.abs(x-sunX)<w*(.03+random()*.16)?'#fff0c7':'#afdfee';
-      ctx.beginPath();ctx.moveTo(x-size,y);ctx.lineTo(x,y-.45-t*t*2);ctx.lineTo(x+size,y);ctx.lineTo(x,y+.38+t);ctx.fill();
-    }
-    ctx.restore();
+    const mix=(night,day)=>dark?night:day;
+    paint('',[[0,mix('#2a76b5','#6db4fc')],[.58,mix('#0e3c76','#bcdcfa')],[1,mix('#071c45','#e8f6ff')]],-.62,403,310,490,278);
+    paint('',[[0,mix('#4dcdef','#b9fdff')],[.48,mix('#0c85d7','#92ecff')],[.79,mix('#1637a0a0','#72acff8e')],[1,'#1f6bda00']],-1.14,36,308,292,104);
+    const top='M-30 354C10 354 96 290 125 229S162 93 225 36C288 -21 344 -58 440 -45V864H-30Z';
+    paint(top,[[0,mix('#031532','#4583f4')],[.5,mix('#081f55','#699dfe')],[.8,mix('#183a8a','#c5e0ff')],[1,mix('#3f94d6','#edfdff')]],-.73,321,221,339,222);
+    const sweep='M-15 426C72 409 117 340 184 238C218 187 285 101 418 74V864H-15Z';
+    paint(sweep,[[0,mix('#0b1e51','#7a76e5')],[.29,mix('#173590','#9494fa')],[.68,mix('#4098eb','#abcafa')],[.91,mix('#9bd8fb','#fff3db')],[1,mix('#bcdafc','#fff5db')]],-.91,317,310,343,137);
+    paint(sweep,[[0,mix('#ffa486','#ff9387')],[.37,mix('#ff806bbe','#ffb78fce')],[1,'#ff85cc00']],-.72,340,89,227,149);
+    const arc='M-30 477C55 460 123 432 170 365C249 252 261 208 410 158L410 865H-30Z';
+    paint(arc,[[0,mix('#061a51','#5587dc')],[.44,mix('#162a7e','#729ee5')],[.68,mix('#5552ae','#8ba8fc')],[.92,mix('#ee8a84','#ffbb9f')],[1,mix('#ffc59d','#ffeabf')]],-.83,287,448,349,161);
+    const crest='M-25 397C91 365 218 461 317 346C348 310 384 300 414 295V873H-25Z';
+    paint(crest,[[0,mix('#060e32','#2950c8')],[.56,mix('#101959','#467de4')],[.87,mix('#554788','#c2beff')],[1,mix('#e3a1b6','#ffe0e7')]],-.23,180,654,462,265);
+    paint(crest,[[0,mix('#a5edf7','#dfffff')],[.41,mix('#389ae2','#87eafd')],[1,'#7c64ec00']],.36,-31,411,321,142);
+    const sea='M-20 417C120 437 138 548 296 484C341 466 398 406 418 402V869H-20Z';
+    paint(sea,[[0,mix('#060e3a','#639fff')],[.55,mix('#193d87','#afddff')],[.84,mix('#5d91d4','#d1fff9')],[1,mix('#728de7','#fff4fc')]],-.42,240,787,421,259);
+    const base='M-25 495C71 511 167 681 445 519V882H-25Z';
+    paint(base,[[0,mix('#051f50','#657ae6')],[.45,mix('#12377c','#7daafb')],[.74,mix('#1858b8','#99d0ff')],[1,mix('#d094ae','#e4edff')]],.42,160,756,365,221);
+    paint(base,[[0,mix('#ff7c76','#ff9d89')],[.42,mix('#f57ec2a6','#fbcf93c4')],[1,'#9483f500']],-.84,394,539,242,162);
     scene.replaceChildren(node);
   }
   let resizeFrame;
@@ -116,7 +69,7 @@
   function plot(el,hud,rx,tx) {
     const width=Math.max(el.clientWidth,60), height=72, pad=5;
     const length=Math.max(rx.length,tx.length);
-    const step=(width-2*pad)/(length-1);
+    const step=(width-2*pad)/Math.max(1,length-1);
     const peak=Math.max(...rx,...tx,1);
     const idx=position === null ? length-1 : Math.round((length-1)*position);
     const x=i=>+(pad+i*step).toFixed(2);
@@ -125,9 +78,16 @@
       if (!data.length) return '';
       const first=length-data.length;
       let path='M'+x(first)+' '+y(data[0]);
+      // Monotone cubic interpolation. Flat tangents only at real extrema.
+      function tangent(i) {
+        const a=y(data[i])-y(data[Math.max(0,i-1)]);
+        const b=y(data[Math.min(data.length-1,i+1)])-y(data[i]);
+        return a*b<=0?0:2*a*b/(a+b);
+      }
       for(let i=1;i<data.length;i++) {
-        const a=x(first+i-1), b=x(first+i), middle=(a+b)*.5;
-        path+=' C'+middle+' '+y(data[i-1])+' '+middle+' '+y(data[i])+' '+b+' '+y(data[i]);
+        const a=x(first+i-1), b=x(first+i);
+        path+=' C'+(a+step/3).toFixed(2)+' '+(y(data[i-1])+tangent(i-1)/3).toFixed(2)+
+          ' '+(b-step/3).toFixed(2)+' '+(y(data[i])-tangent(i)/3).toFixed(2)+' '+b+' '+y(data[i]);
       }
       const dot = idx < first ? '' : '<circle cx="'+x(idx)+'" cy="'+y(data[idx-first])+'" r="3.5" stroke="var(--card-solid)" stroke-width="1.4" fill="currentColor"/>';
       return '<g class="line-'+channel+'"><linearGradient id="lg-'+channel+'" x1="0" x2="0" y1="0" y2="1"><stop stop-color="currentColor" stop-opacity=".34"/><stop offset="1" stop-color="currentColor" stop-opacity=".015"/></linearGradient>'+

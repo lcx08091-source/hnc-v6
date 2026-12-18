@@ -226,7 +226,7 @@ function paintLens() {
       item.style.setProperty('--cover', cover.toFixed(3));
       item.style.setProperty('--tab-zoom', (1 + cover * press * (motionParams.zoom - 1)).toFixed(4));
     }
-    if (window.HNCOptics) HNCOptics.lens(Math.min(1, energy * .87 + press * .24));
+    if (window.HNCOptics) HNCOptics.lens(Math.min(1, energy * .87 + press * .24), x + g.w * .5);
   } else {
     tabsEl.style.setProperty('--ml', rel.toFixed(2) + 'px');
     tabsEl.style.setProperty('--mr', (rel + g.w).toFixed(2) + 'px');
@@ -2240,6 +2240,7 @@ function setWpBlur(rawVal, continuous) {
 function setWpDim(rawVal, continuous) {
   var v = clamp(Math.round(num(rawVal, 12)), 0, 75);
   S.wpDim = v;
+  if (typeof window !== 'undefined' && window.HNCOptics) HNCOptics.rebind(true);
   syncAppearanceRange('dim', v);
   syncWpNumericVars();
   clearTimeout(S._wpDimT);
@@ -2368,7 +2369,7 @@ function pollOnce() {
   if (!S.booted || !S.connected) { boot(false); return; }
   pollBusy = true; tickN++;
   var pollGen = api.writeGen || 0;
-  var prevSig = S.sig, prevShape = shapeOf(), wasOk = S.connected;
+  var prevSig = S.sig, prevShape = shapeOf(true), wasOk = S.connected;
   var hasAnyOn = num((S.live || {}).online) > 0 || S.devices.some(function (x) { return x.online; });
   // 设备页有在线设备时每轮都要刷新单台速率 → 直接用合并请求; 否则只拿汇总, 签名变了再补拉列表
   var wantDev = !S.devLoaded || (S.page === 'devices' && hasAnyOn && (S.refreshMode === 'realtime' || tickN % 2 === 0));
@@ -2411,8 +2412,8 @@ function pollOnce() {
       if (!wasOk) { S.bootErr = ''; if (S.page === 'devices') renderDevices(false); }
       if (S.page === 'devices') {
         paintHero(false); drawSpark(); paintFresh();
-        if (shapeOf() !== prevShape) renderDevList(false);
-        else if (wantDev || mustFetchFullDevs || fullAttempted) patchRates();
+        if (shapeOf(true) !== prevShape) renderDevList(false);
+        else if (syncedDevs || wantDev || mustFetchFullDevs || fullAttempted) patchRates();
       }
       if (S.page === 'stats' && S.aseg === 'stats') updateStatsCounters();
       if (S.page === 'settings') {
@@ -2745,15 +2746,10 @@ function startPanel() {
 }
 if (typeof navSync === 'function') navSync();
 layoutLens(); syncTab(S.page, true);
-// v6.1.0-rc.10: .tabbar-bg 已解耦底栏 Backdrop-Root，layoutLens 就位后统一由 rebindHyaliteTargets 挂载 #lens 真折射放大与 RGB 色散
+// 底栏采用实时页面背景，壁纸窗口由独立渲染器管理。
 if (typeof rebindHyaliteTargets === 'function') rebindHyaliteTargets(null, false);
 onMQChange(wideMQ, function () { RENDER[S.page](false); scheduleWpSceneSync(); });
 addEventListener('resize', function () { layoutLens(); syncTab(S.page, true); placeSegs(document); drawSpark(); scheduleWpSceneSync(); });
-document.addEventListener('scroll', function (e) {
-  var st = e && e.target;
-  if (st && st.closest && st.closest('#sheet')) return;
-  scheduleWpSceneSync();
-}, { capture: true, passive: true });
 onMQChange(typeof matchMedia === 'function' ? matchMedia('(prefers-color-scheme: dark)') : null, function () {
   if (S.theme === 'auto') {
     applyTheme();
@@ -3677,6 +3673,7 @@ function showRollbackBanner(rb) {
         r.classList.add('has-wallpaper');
         r.setAttribute('data-wp-text', S.wpTextMode === 'capsule' ? 'capsule' : 'adaptive');
         r.setAttribute('data-wp-ready', '1');
+        if (window.HNCOptics && HNCOptics.wallpaper) HNCOptics.wallpaper(_wpTainted ? '' : texRawSrc);
         r.style.removeProperty('--wp-image');
         if (_wpWasActive !== true) {
           _wpWasActive = true;
@@ -3744,6 +3741,7 @@ function showRollbackBanner(rb) {
       r.removeAttribute('data-wp-bot');
       r.style.removeProperty('--wp-image');
       clearWpSceneAll();
+      if (window.HNCOptics && HNCOptics.wallpaper) HNCOptics.wallpaper('');
       var ls0 = ensureWpLayers();
       if (ls0) {
         for (var k = 0; k < ls0.length; k++) {
@@ -4197,19 +4195,6 @@ function showRollbackBanner(rb) {
     }
   });
 
-
-  // 四模式实时速率数字过渡支持(Cyber 阶梯跳变 + 冰蓝闪烁 / Default 180ms 利落跳变 / Frosted & Liquid 柔滑过渡)
-  if (typeof window.rollNum === 'function') {
-    window.rollNum = function(el, str, unit) {
-      if (!el) return;
-      var sameUnit = (el.parentNode && el.parentNode.lastChild && el.parentNode.lastChild.textContent || '').trim() === unit;
-      if (!fxOn('num') || !motionOn() || !sameUnit || !/^\d+(\.\d+)?$/.test(str) || el.textContent === str) {
-        el.textContent = str;
-        return;
-      }
-      tween(el, parseFloat(str), (str.split('.')[1] || '').length);
-    };
-  }
 
   // 初始化壁纸与主题同步，并重新渲染当前页面以立即呈现纯数字带宽面板
   if (typeof applyTheme === 'function') applyTheme();

@@ -193,53 +193,57 @@ function stagger(root, max) {
     if (!child.hidden) enterItem(child, tp.stagger, count++, tp);
   }
 }
+// 保留文本节点，避免读数每一帧都触发容器的 childList 监听器。
+function setReading(el, value) {
+  if (!el) return;
+  var txt = String(value);
+  if (el.textContent === txt) return;
+  var n = el.firstChild;
+  if (n && !n.nextSibling && n.nodeType === 3) n.data = txt;
+  else el.textContent = txt;
+}
 var _scrollBusyUntil = 0;
 function tween(el, to, dec) {
   if (!el) return;
-  var busyUntil = Math.max(_scrollBusyUntil, (typeof S !== 'undefined' && S && S.scrollBusyUntil) || 0);
-  if (typeof performance !== 'undefined' && performance.now() < busyUntil) {
-    if (el._twRaf) { cancelAnimationFrame(el._twRaf); el._twRaf = 0; }
-    el._v = to;
-    var fastTxt = to.toFixed(dec);
-    if (el.textContent !== fastTxt) el.textContent = fastTxt;
-    return;
+  function scrolling(t) {
+    return t < Math.max(_scrollBusyUntil, (typeof S !== 'undefined' && S && S.scrollBusyUntil) || 0);
   }
   if (el._twRaf) { cancelAnimationFrame(el._twRaf); el._twRaf = 0; }
+  var t0 = performance.now();
+  if (scrolling(t0)) { setReading(el, to.toFixed(dec)); return; }
   var numOn = typeof fxOn !== 'function' || fxOn('num');
   var tp = themePhys();
-  var from = parseFloat(el.textContent) || 0, t0 = performance.now();
+  var from = parseFloat(el.textContent) || 0;
   var dur = motionOn() && numOn && !(typeof PERF !== 'undefined' && PERF.low) ? tp.numDur / (typeof motionParams === 'undefined' ? 1 : motionParams.speed) : 0;
   if (!dur || Math.abs(to - from) < Math.pow(10, -dec)) {
-    el.textContent = Number(to).toFixed(dec);
+    setReading(el, to.toFixed(dec));
     return;
   }
   if (tp.numSteps > 0) {
     // Cyber 战术终端阶梯跳变 + 冰蓝微闪指示
     if (el.classList) {
-      el.classList.remove('cy-num-tick');
-      void el.offsetWidth;
       el.classList.add('cy-num-tick');
       clearTimeout(el._cyTickT);
       el._cyTickT = setTimeout(function () { el.classList.remove('cy-num-tick'); }, 160);
     }
     var lastStep = -1;
     (function stepCy(t) {
-      var k = Math.min(1, (t - t0) / dur);
+      var k = scrolling(t) ? 1 : clamp((t - t0) / dur, 0, 1);
       var qk = k >= 1 ? 1 : Math.floor(k * tp.numSteps) / tp.numSteps;
       if (qk !== lastStep) {
         lastStep = qk;
         var e = 1 - Math.pow(1 - qk, 2);
-        el.textContent = (from + (to - from) * e).toFixed(dec);
+        setReading(el, (k === 1 ? to : from + (to - from) * e).toFixed(dec));
       }
       if (k < 1) el._twRaf = requestAnimationFrame(stepCy);
-      else { el._twRaf = 0; el.textContent = Number(to).toFixed(dec); }
+      else el._twRaf = 0;
     })(t0);
     return;
   }
   var pwr = tp.mode === 'liquid' ? 5 : tp.mode === 'frosted' ? 4 : 3;
   (function step(t) {
-    var k = Math.min(1, (t - t0) / dur), e = 1 - Math.pow(1 - k, pwr);
-    el.textContent = (from + (to - from) * e).toFixed(dec);
+    var k = scrolling(t) ? 1 : clamp((t - t0) / dur, 0, 1), e = 1 - Math.pow(1 - k, pwr);
+    setReading(el, (k === 1 ? to : from + (to - from) * e).toFixed(dec));
     if (k < 1) el._twRaf = requestAnimationFrame(step);
     else el._twRaf = 0;
   })(t0);
@@ -496,7 +500,6 @@ function applyMotion() {
   r.classList.toggle('fx-nopage', !fxOn('page'));
   r.classList.toggle('fx-nofold', !motionOn() || lowFx());
   if (!motionOn()) {
-    if (typeof resetScrollVel === 'function') resetScrollVel();
     liveEffects.forEach(function (a) { a.cancel(); });
     if (typeof L !== 'undefined' && L && typeof finishLens === 'function') finishLens();
   }
@@ -649,89 +652,25 @@ function navSync() {
   var travel = clamp(y / 56, 0, 1);
   var smooth = on && (typeof motionOn !== 'function' || motionOn());
   var st = !on ? 0 : smooth ? travel * travel * (3 - 2 * travel) : (y >= 42 ? 1 : 0);
-  var lt = smooth ? clamp((y - 3) / 21, 0, 1) : st, hp = on ? clamp((y - 4) / 26, 0, 1) : 1;
-  var hs = clamp((y - (on ? 56 : 8)) / 20, 0, 1), sp = travel;
-  var ltS = lt.toFixed(3), stS = st.toFixed(3), hpS = hp.toFixed(3), hsS = hs.toFixed(3), spS = sp.toFixed(3);
-  var nk = (S.page || '') + '|' + (on ? 1 : 0) + '|' + ltS + '|' + stS + '|' + hpS + '|' + hsS + '|' + spS;
+  var lt = smooth ? clamp((y - 3) / 21, 0, 1) : st;
+  var hs = clamp((y - (on ? 56 : 8)) / 20, 0, 1);
+  var ltS = lt.toFixed(3), stS = st.toFixed(3), hsS = hs.toFixed(3);
+  var nk = (S.page || '') + '|' + (on ? 1 : 0) + '|' + ltS + '|' + stS + '|' + hsS;
   if (hdr._navKey === nk && (!pg || pg._ltVal === ltS)) return;
   hdr._navKey = nk;
   if (pg && pg._ltVal !== ltS) { pg._ltVal = ltS; pg.style.setProperty('--lt', ltS); }
-  hdr.style.setProperty('--st', stS); hdr.style.setProperty('--hp', hpS);
+  hdr.style.setProperty('--st', stS);
   hdr.style.setProperty('--hs', hsS);
-  hdr.style.setProperty('--scroll-p', spS);
   hdr.classList.toggle('hs-on', hs > 0);
 }
 
-/* ── 连续平滑滚速追踪（单 rAF 衰减，0.02 步长量化写入 --scroll-vy / --scroll-vy-abs，静止自动停表） ── */
-var _svEl = null, _svLastY = 0, _svLastEv = 0, _svVy = 0, _svQuant = 0, _svRaf = 0, _svRafTs = 0;
-
-function writeScrollVelVars(vyVal, absVal) {
-  var r = typeof document !== 'undefined' ? document.documentElement : null;
-  if (!r || !r.style || typeof r.style.setProperty !== 'function') return;
-  r.style.setProperty('--scroll-vy', vyVal === 0 ? '0' : vyVal.toFixed(2));
-  r.style.setProperty('--scroll-vy-abs', absVal === 0 ? '0' : absVal.toFixed(2));
-}
-
-function resetScrollVel() {
-  var hadQuant = _svQuant !== 0;
-  if (_svRaf && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(_svRaf);
-  _svRaf = 0;
-  _svRafTs = 0;
-  _svVy = 0;
-  _svQuant = 0;
-  writeScrollVelVars(0, 0);
-  if (hadQuant && typeof window !== 'undefined' && typeof window.scheduleWpSceneSync === 'function') {
-    window.scheduleWpSceneSync();
-  }
-}
-
-function stepScrollVel(ts) {
-  var now = (typeof performance !== 'undefined' && performance.now) ? performance.now() : ts;
-  var fdt = _svRafTs ? Math.min(0.05, Math.max(0.004, (ts - _svRafTs) / 1000)) : (1 / 60);
-  _svRafTs = ts;
-  var idleMs = now - _svLastEv;
-  var decayRate = idleMs > 20 ? 14 : 3.5;
-  _svVy *= Math.exp(-decayRate * fdt);
-  if (Math.abs(_svVy) < 0.01 && idleMs > 32) {
-    resetScrollVel();
-    return;
-  }
-  var qAbs = Math.min(1, Math.round(Math.abs(_svVy) * 50) / 50);
-  var qVy = qAbs === 0 ? 0 : (_svVy < 0 ? -qAbs : qAbs);
-  if (qVy !== _svQuant) {
-    _svQuant = qVy;
-    writeScrollVelVars(qVy, qAbs);
-  }
-  _svRaf = requestAnimationFrame(stepScrollVel);
-}
-
+// 滚动期间立即显示新读数，标题由实际滚动位置驱动。无需逐帧改写整页的继承属性。
 document.addEventListener('scroll', function (e) {
   var t = e.target;
   if (t && t.classList && t.classList.contains('page') && t.classList.contains('on')) {
     var now = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
     _scrollBusyUntil = now + 170;
     if (typeof S !== 'undefined' && S) S.scrollBusyUntil = _scrollBusyUntil;
-    var curY = t.scrollTop || 0;
-    if (motionOn() && !lowFx() && typeof requestAnimationFrame === 'function') {
-      if (_svEl !== t || now - _svLastEv > 180) {
-        _svEl = t;
-        _svLastY = curY;
-        _svLastEv = now;
-      } else {
-        var dy = curY - _svLastY;
-        var dt = Math.max(4, now - _svLastEv);
-        _svLastY = curY;
-        _svLastEv = now;
-        var instVy = clamp((dy / dt) * (1000 / 1600), -1, 1);
-        _svVy = clamp(_svVy * 0.48 + instVy * 0.52, -1, 1);
-        if (!_svRaf) {
-          _svRafTs = 0;
-          _svRaf = requestAnimationFrame(stepScrollVel);
-        }
-      }
-    } else if (_svQuant !== 0 || _svRaf) {
-      resetScrollVel();
-    }
     if (apple() && !navRaf) navRaf = requestAnimationFrame(function () { navRaf = 0; navSync(); });
   }
 }, { capture: true, passive: true });
@@ -834,7 +773,6 @@ document.addEventListener('scroll', function (e) {
   if (vk && vk.addEventListener) vk.addEventListener('geometrychange', schedule);
 })();
 
-writeScrollVelVars(0, 0);
 if (typeof window !== 'undefined' && window.__HNC_MOCK_META && !S.sel) S.sel = '1e:52:a8:0c:77:3d';
 
 applyTheme();

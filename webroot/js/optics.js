@@ -1,264 +1,413 @@
-/* HNC WebUI · Liquid Glass
- * 元素决定光学表面，配方决定折射截面。背景帧由 Blink 合成器提供，
- * JS 只在几何或光学参数改变时生成法线场，不保存页面或壁纸的像素。
- * CSS 标记 data-optic 可显式指定材质或用 off 排除。data-material 由本模块管理。 */
+/* 光学分层。可控的壁纸在明确的几个窗口里折射。底栏与浮层前方可能有
+ * 真实滚动内容，始终由浏览器合成。前景、文字和图表不进入纹理。 */
 'use strict';
-
 var lgOn = false;
 var HNCOptics = (function () {
-  //                           边宽  厚度  柔化  色散   反射  折射  主光方位
-  // 长度为 CSS px。柔化为相对于标准 2px 的系数，色散为单通道相对绿色的最大偏移。
-  var surfaces = {
-    panel:  [13,  12, 1.00,  .80, .60, .79, -23],
-    device: [10,   9, 1.15,  .60, .40, .70,  29],
-    round:  [10,  10,  .72,  .82, .88, .94, -46],
-    pill:   [ 8,   8,  .81,  .65, .59, .85,  17],
-    tabbar: [13,  14, 1.82,  .88, .80, .88, -30],
-    lens:   [11,  12,  .35,  .70, .83, .94,  49],
-    sheet:  [16,  14, 1.87,  .85, .62, .76,  18],
-    track:  [ 7,   6,  .85,  .45, .48, .69, -31],
-    thumb:  [ 8,   8,  .45,  .55, .89, .92,  32],
-    toggle: [ 6,   6,  .55,  .42, .53, .71, -26],
-    toast:  [10,  10, 1.65,  .69, .61, .84, -14],
-    digit:  [ 8,   9,  .64,  .48, .58, .91,  12]
+  var root = document.documentElement;
+  var info = { path:'off', mode:'auto', draws:0, uploads:0, windows:0 };
+  var params = { blur:2, thickness:1, refraction:1, dispersion:1, highlight:1,
+    fresnel:1, edge:1, saturation:1, brightness:1, curvature:1 };
+  // CSS px: bevel, thickness, blur relative to 2px, channel split, light.
+  var materials = {
+    panel:[18,22,1.02,.94,1.0], search:[12,15,1.22,.86,1],
+    round:[12,14,.78,.87,1], segment:[10,13,1.24,.71,.91],
+    control:[11,14,.92,.8,1], list:[13,14,1.85,.55,.76], readout:[14,16,1.65,.68,.81]
   };
-  var recipes = {
-    pure:  { shape: 'squircle', bevel: .58, thickness: .54, refraction: .46, blur: .69, spread: .09, rim: .43, sat: 1.015 },
-    prism: { shape: 'squircle', bevel: 1, thickness: 1, refraction: 1, blur: 1, spread: 1, rim: .81, sat: 1.065 },
-    dew:   { shape: 'circle', bevel: 1.28, thickness: 1.35, refraction: .90, blur: 1.61, spread: .29, rim: .65, sat: 1.02 }
+  var shape = {
+    pure:  [.54,.54,.63,.10,.49,.81,1.02],
+    prism: [1,1,1,1,1,1,1.09],
+    dew:   [1.35,1.39,1.68,.35,.88,1.05,1.04]
   };
-  var params = { blur: 2, thickness: 1, refraction: 1, dispersion: 1, highlight: 1,
-    fresnel: 1, edge: 1, saturation: 1, brightness: 1, curvature: 1 };
-
-  // 顺序有意义，.glass 是最后一级。底栏本体不可设滤镜，否则会截断子层的背景。
-  var rules = [
-    ['tabbar', '#tabbar > .tabbar-bg'],
-    ['lens', '#lens'],
-    ['sheet', '.sheet,.v6-drawer,.dd-menu'],
-    ['toast', '.toast,.undo-pill'],
-    ['round', '.hbtn'],
-    ['track', '.seg,.page input[type="range"],.sheet input[type="range"],.v6-drawer input[type="range"]'],
-    ['thumb', '.seg .thumb'],
-    ['toggle', '.toggle,.dpv-switch'],
-    ['pill', '.chip,.search,.dd-btn,.sample'],
-    ['device', '.dev'],
-    ['panel', '.glass,.hero,.ahero,.pu,.dpihero']
-  ];
-  var selector = '[data-optic],' + rules.map(function (rule) { return rule[1]; }).join(',');
-  function material(el) {
-    if (el.hasAttribute('data-optic')) {
-      var key = el.getAttribute('data-optic');
-      return Object.prototype.hasOwnProperty.call(surfaces, key) ? key : '';
+  var routes = {
+    devices: {'.net-overview':'panel','.device-query .search':'search','.device-query .dd-btn':'control','.quick-pills':'segment','#dev-list':'list','.device-actions':'control'},
+    apps: {'.ahero':'panel','.seg':'segment','.app-cat-card':'readout','.search':'search'},
+    vector: {'#v6-hero-card':'readout','.seg':'segment'},
+    stats: {'.seg:not(.small)':'segment','.pu':'readout'},
+    settings: {'.search':'search','.tool-rack':'readout','.seg':'segment','.scard-stack':'readout'}
+  };
+  var canvas, renderer, pending, attempts=0, failed=false;
+  var surface, surfaceKey='', texture, src='', sourceImage;
+  var frame=0, key='', lastTuning='', timer=0, page, visible=[], ro, mo, sceneObserver;
+  var gesture, lastMode, surfaceNodes=[];
+  var reduced=typeof matchMedia==='function' ? matchMedia('(prefers-reduced-transparency: reduce)') : null;
+  function eligible() {
+    return lgOn && info.mode==='auto' && !(reduced && reduced.matches);
+  }
+  function path(value) {
+    if (info.path!==value) info.path=value;
+  }
+  function request() {
+    if (!frame && eligible() && !timer && !document.hidden) frame=requestAnimationFrame(paint);
+  }
+  function clear() {
+    if (canvas) canvas.hidden=true;
+    visible.forEach(function(el){el.removeAttribute('data-refract')});
+    visible=[];
+    info.windows=0;
+    key='';
+  }
+  function dispose() {
+    clear();
+    if (renderer) renderer.destroy(true);
+    if (canvas) canvas.remove();
+    renderer=canvas=texture=surface=null;
+    surfaceKey='';
+  }
+  function fallback() {
+    path(lgOn?'native':'off');
+    clear();
+  }
+  function engine() {
+    if (renderer) return true;
+    if (failed || !window.Hyalite || !Hyalite.supported()) return false;
+    canvas=document.createElement('canvas');
+    canvas.id='hnc-optics';
+    canvas.hidden=true;
+    canvas.setAttribute('aria-hidden','true');
+    canvas.addEventListener('webglcontextlost',function(e){
+      e.preventDefault();
+      if (canvas!==e.target) return;
+      fallback(); failed=true;
+    });
+    canvas.addEventListener('webglcontextrestored',function(e){
+      if (canvas!==e.target) return;
+      dispose(); failed=false; request();
+    });
+    renderer=Hyalite.create(canvas);
+    if (!renderer) { failed=true; dispose(); return false; }
+    var behind=document.getElementById('hnc-wallpaper') || document.querySelector('.mesh');
+    if (behind) behind.after(canvas); else document.body.prepend(canvas);
+    return true;
+  }
+  function wallpaper(url) {
+    if (url===src) return;
+    src=url;
+    sourceImage=null;
+    if (!url) { request(); return; }
+    // The CSS wallpaper is already decoded by commitTextureToScreen. Never
+    // fetch an external URL or retain superseded thumbnail rasters.
+    if (!/^(?:data:image\/|blob:)/i.test(url)) { fallback(); return; }
+    if (!eligible()) return;
+    var img=new Image();
+    img.onload=function(){if(eligible() && src===url){sourceImage=img;request()}};
+    img.onerror=function(){if(src===url) fallback()};
+    img.src=url;
+  }
+  function prepare() {
+    var w=innerWidth,h=innerHeight;
+    if (w<1 || h<1) return false;
+    var dpr=Math.min(2,devicePixelRatio||1,Math.sqrt(1800000/(w*h)));
+    var probe=root.dataset.probe;
+    var paper=root.hasAttribute('data-wp-ready');
+    var dim=paper && !probe ? Math.max(0,Math.min(.75,+S.wpDim/100||0)) : 0;
+    var stamp=[w,h,dpr,probe].join('/');
+    if (probe && window.HNCLab && HNCLab.probeImage) {
+      if (!surface || surfaceKey!==stamp) surface=HNCLab.probeImage(probe,w,h,dpr);
+    } else surface=paper ? sourceImage : document.querySelector('.mesh .current');
+    if (!surface || !surface.width || !surface.height || !engine()) return false;
+    if (texture!==surface || surfaceKey!==stamp) {
+      renderer.source(surface,w,h,dpr,dim);
+      texture=surface; surfaceKey=stamp;
+      info.uploads++; key='';
     }
-    for (var i = 0; i < rules.length; i++) if (el.matches(rules[i][1])) return rules[i][0];
-    return '';
+    renderer.shade(dim);
+    return true;
   }
-
-  function options(kind) {
-    var recipe = recipes[normLgVariant(S.lgVariant)] || recipes.pure;
-    var a = surfaces[kind], dark = document.documentElement.getAttribute('data-theme') === 'dark';
-    var tint = glassTintVars(S.glassTint);
-    var blur = params.blur * a[2] * recipe.blur * (1 + tint.up * .46 - tint.dn * .16);
-    // 保留薄边内的纹理，在承载正文的中心区域逐步增加柔化。
-    // 在 1× 屏幕上，Skia 会把小于一个物理像素的核量化为近邻采样。
-    // 稍宽的边缘核抑制锯齿，高分屏保留约 0.8 CSS px 的精细薄边。
-    var edgeFactor = Math.max(.39, .58 / Math.max(1, window.devicePixelRatio || 1));
-    var edgeBlur = Math.min(blur, params.blur * edgeFactor * Math.sqrt(recipe.blur));
-    return {
-      shape: kind === 'lens' || kind === 'round' ? 'circle' : recipe.shape,
-      bevel: a[0] * recipe.bevel * params.edge,
-      thickness: a[1] * recipe.thickness * params.thickness,
-      curvature: params.curvature,
-      refraction: params.refraction * recipe.refraction * a[5],
-      slope: 1.13,
-      blur: +blur.toFixed(2), edgeBlur: +edgeBlur.toFixed(2),
-      dispersion: a[3] * recipe.spread * params.dispersion,
-      light: a[6], edgeW: a[0] * .69,
-      rim: a[4] * recipe.rim * params.highlight * (dark ? .80 : 1),
-      fresnel: params.fresnel, shade: a[4] * .14,
-      saturation: params.saturation * recipe.sat,
-      brightness: params.brightness,
-      live: kind === 'lens',
-      materialize: ((kind === 'sheet' || kind === 'toast') && motionOn() && fxOn('sheet')) ? 208 / motionParams.speed : 0
-    };
+  function field(kind) {
+    var a=materials[kind], b=shape[normLgVariant(S.lgVariant)] || shape.pure;
+    var tint=glassTintVars(S.glassTint);
+    return {bevel:a[0]*b[0]*params.edge,thickness:a[1]*b[1]*params.thickness,
+      blur:params.blur*a[2]*b[2]*(1+tint.up*.55-tint.dn*.13),
+      dispersion:a[3]*b[3]*params.dispersion,highlight:a[4]*b[4]*params.highlight,
+      refraction:b[5]*params.refraction,curvature:params.curvature,fresnel:params.fresnel,
+      saturation:b[6]*params.saturation,brightness:params.brightness};
   }
-
-  var entries = new Map(), mutations, viewport;
-  var frame = 0, requested = false, attempts = 0, force = false, energy = 0;
-  function release(el, state) {
-    if (state.active) {
-      Hyalite.detach(el);
-      state.active = false;
-      el.__lgSig = '';
-    }
-    el.style.removeProperty('--hyalite');
-    el.removeAttribute('data-material');
-  }
-  function show(el, state, refresh) {
-    if (el.getAttribute('data-material') !== state.kind) el.setAttribute('data-material', state.kind);
-    if (!state.active) {
-      if (window.Hyalite && Hyalite.supported()) {
-        try {
-          Hyalite.attach(el, Object.assign({ alreadyShown: state.started }, state.options));
-          state.started = true;
-          state.active = true;
-          el.__lgSig = state.sig;
-          if (state.kind === 'lens' && energy) Hyalite.drive(el, energy);
-        } catch (_) {
-          // Canvas 分配失败等情况下仍可查看与操作界面。
-          Hyalite.detach(el);
+  function paint(now) {
+    frame=0;
+    if (timer || !eligible() || document.hidden) return;
+    try {
+      if (surfaceNodes.some(function(pair){return !pair[0].isConnected})) collect();
+      if (!prepare()) return fallback();
+      var items=[], nodes=[], signature=[lastTuning,S.wpDim];
+      var clip=page && page.getBoundingClientRect();
+      var pressure=0;
+      if (gesture) {
+        var t=Math.min(1,Math.max(0,now-gesture.time)/(gesture.release?230:95));
+        pressure=gesture.release?gesture.from*Math.pow(1-t,3):1-Math.pow(1-t,3);
+        gesture.energy=pressure;
+        if (t<1) request();
+        else if (gesture.release) gesture=null;
+      }
+      surfaceNodes.forEach(function(pair) {
+        var el=pair[0], kind=pair[1], fixed=pair[2];
+        if (!el.isConnected || el.hidden) return;
+        var rect=el.getBoundingClientRect();
+        var min=fixed||!clip ? 0 : clip.top;
+        if (rect.width<4 || rect.height<4 || rect.bottom<=min || rect.top>=innerHeight) return;
+        var style=getComputedStyle(el);
+        if (style.visibility==='hidden') return;
+        var radius=style.borderTopLeftRadius;
+        var half=Math.min(rect.width,rect.height)*.5;
+        var r=Math.min(half,radius.includes('%')?half:parseFloat(radius)||0);
+        if (r<3) return;
+        // An accordion below the fold can change the full list height on
+        // every transition frame. Do not redraw a stationary visible region.
+        if (kind==='list') {
+          var start=Math.max(min-r,rect.y), end=Math.min(innerHeight+r,rect.bottom);
+          rect={x:rect.x,y:start,width:rect.width,height:end-start};
         }
+        var touched=gesture && el===gesture.el;
+        var item=Object.assign(field(kind),{x:rect.x,y:rect.y,w:rect.width,h:rect.height,
+          r:r,clipTop:min,clipBottom:innerHeight,energy:touched?pressure:0,
+          px:touched?gesture.x-rect.x:0,py:touched?gesture.y-rect.y:0});
+        signature.push(kind,rect.x,rect.y,rect.width,rect.height,r,min,item.energy,item.px,item.py);
+        nodes.push(el);
+        items.push(item);
+      });
+      if (!items.length) return fallback();
+      var sig=signature.join(':');
+      if (sig!==key) {
+        renderer.draw(items);
+        key=sig; info.draws++;
       }
-      if (!state.active) {
-        var o = state.options;
-        el.style.setProperty('--hyalite', 'blur(' + o.blur + 'px) saturate(' + o.saturation + ') brightness(' + o.brightness + ')');
-      }
-    } else if (refresh || !el.style.getPropertyValue('--hyalite')) {
-      // morphAttrs 会将行内变量还原到业务模板。用同一份法线场恢复引用。
-      Hyalite.refresh(el);
+      visible.forEach(function(el){if(nodes.indexOf(el)<0)el.removeAttribute('data-refract')});
+      visible=nodes;
+      items.forEach(function(item,i){
+        if (!nodes[i].hasAttribute('data-refract')) nodes[i].setAttribute('data-refract','');
+      });
+      canvas.hidden=false;
+      info.windows=items.length;
+      path('webgl');
+    } catch (error) {
+      console.warn('HNC optics',String(error));
+      failed=true; fallback(); dispose();
     }
-    if (state.active && state.options.materialize) {
-      var closing = el.classList.contains('closing');
-      if (state.closing !== undefined && state.closing !== closing) Hyalite.transition(el, !closing);
-      state.closing = closing;
+  }
+
+  // Observe a bounded number of windows, never every row, counter or glyph.
+  function collect() {
+    if (!eligible()) return;
+    surfaceNodes=[];
+    if (ro) ro.disconnect();
+    function take(node,selector,kind,fixed) {
+      var el=node && node.querySelector(selector);
+      if (!el) return;
+      surfaceNodes.push([el,kind,fixed]);
+      if (ro) ro.observe(el);
     }
+    take(document,'.top-tools','round',true);
+    take(document,'.sample','round',true);
+    var map=routes[S.page] || {};
+    Object.keys(map).forEach(function(q){take(page,q,map[q],false)});
+    if (ro && page) {
+      ro.observe(page);
+      var body=page.querySelector('.wrap');
+      if (body) ro.observe(body);
+    }
+    request();
+  }
+  function settle(delay) {
+    if (!eligible()) return;
+    if (!timer) {
+      gesture=null;
+      if (canvas && !canvas.hidden) fallback();
+    }
+    clearTimeout(timer);
+    timer=setTimeout(function(){timer=0;collect()},delay);
+  }
+  function scroll(e) {
+    if (e.target===page) settle(105);
+  }
+  function down(e) {
+    if (!eligible() || timer || !motionOn() || !fxOn('press')) return;
+    var el=e.target.closest && e.target.closest('[data-refract]');
+    if (!el || el.id==='dev-list' || visible.indexOf(el)<0 || e.target.closest('#spark')) return;
+    gesture={el:el,x:e.clientX,y:e.clientY,id:e.pointerId,energy:0,time:performance.now()};
+    request();
+  }
+  function up(e) {
+    if (!gesture || gesture.id!==e.pointerId) return;
+    gesture.release=true; gesture.from=gesture.energy; gesture.time=performance.now();
+    request();
+  }
+  function watch() {
+    if (typeof ResizeObserver!=='undefined') ro=new ResizeObserver(request);
+    mo=new MutationObserver(collect);
+    sceneObserver=new MutationObserver(request);
+    sceneObserver.observe(root,{attributes:true,attributeFilter:['data-probe','data-wp-ready','data-theme']});
+    var scene=document.querySelector('.mesh');
+    if (scene) sceneObserver.observe(scene,{childList:true});
+    window.addEventListener('resize',request);
+    document.addEventListener('visibilitychange',request);
+    document.addEventListener('scroll',scroll,{capture:true,passive:true});
+    document.addEventListener('pointerdown',down,{capture:true,passive:true});
+    document.addEventListener('pointerup',up,true);
+    document.addEventListener('pointercancel',up,true);
   }
   function stop() {
     if (frame) cancelAnimationFrame(frame);
-    if (mutations) mutations.disconnect();
-    if (viewport) viewport.disconnect();
-    mutations = viewport = null;
-    frame = energy = 0;
-    lgOn = force = false;
-    entries.forEach(function (state, el) { release(el, state); });
-    entries.clear();
+    clearTimeout(timer);
+    timer=frame=0;
+    if (mo) mo.disconnect();
+    if (ro) ro.disconnect();
+    if (sceneObserver) sceneObserver.disconnect();
+    window.removeEventListener('resize',request);
+    document.removeEventListener('visibilitychange',request);
+    document.removeEventListener('scroll',scroll,true);
+    document.removeEventListener('pointerdown',down,true);
+    document.removeEventListener('pointerup',up,true);
+    document.removeEventListener('pointercancel',up,true);
+    mo=ro=sceneObserver=page=gesture=null;
+    surfaceNodes=[];
+    lastTuning='';
+    sourceImage=null;
+    fallback(); dispose();
   }
-  function scan() {
-    frame = 0;
-    if (!lgOn) return;
-    var next = new Set(), cache = {};
-    document.querySelectorAll(selector).forEach(function (el) {
-      if (el.closest('[hidden],.page:not(.on),.sheet:not(.show):not(.closing),.toast:not(.show),.dd:not(.open) .dd-menu')) return;
-      var kind = material(el);
-      if (!kind) return;
-      // Backdrop Root 会截断父层背后的采样。嵌套面板、检索框与标签
-      // 共用外层玻璃，不对同一块背景重复滤色。可动滑块等只读本地轨道。
-      if (!el.hasAttribute('data-optic') && (kind === 'panel' || kind === 'device' || kind === 'pill')) {
-        for (var parent = el.parentElement; parent; parent = parent.parentElement) {
-          if (next.has(parent)) return;
+  function rebind(refresh,retry) {
+    lgOn=S.style==='liquid' && S.glassMode!=='frosted' && !(typeof lowFx==='function' && lowFx());
+    var on=eligible();
+    if (on!==lastMode) {
+      lastMode=on;
+      if (window.HNCDock) HNCDock.enable(on);
+      if (on) {
+        watch();
+        if (src && !sourceImage) {
+          var selected=src;
+          src='';
+          wallpaper(selected);
         }
-      }
-      next.add(el);
-      if (!cache[kind]) {
-        var o = options(kind);
-        cache[kind] = { options: o, sig: kind + ':' + JSON.stringify(o) };
-      }
-      var state = entries.get(el);
-      if (!state) {
-        state = { near: !viewport || kind === 'tabbar' || kind === 'lens' };
-        entries.set(el, state);
-        if (viewport) viewport.observe(el);
-      }
-      if (state.sig !== cache[kind].sig) {
-        if (state.sig) release(el, state);
-        state.sig = cache[kind].sig;
-        state.options = cache[kind].options;
-        state.kind = kind;
-      }
-      if (state.near) show(el, state, force);
-    });
-    entries.forEach(function (state, el) {
-      if (next.has(el)) return;
-      if (viewport) viewport.unobserve(el);
-      release(el, state);
-      entries.delete(el);
-    });
-    force = false;
-  }
-  function request(refresh) {
-    force = force || refresh;
-    if (!frame && lgOn) frame = requestAnimationFrame(scan);
-  }
-  function relevant(node) {
-    if (node.nodeType !== 1 || node.namespaceURI !== 'http://www.w3.org/1999/xhtml') return false;
-    return entries.has(node) || node.matches(selector) || !!node.querySelector(selector);
-  }
-  function observe() {
-    if (window.IntersectionObserver) {
-      viewport = new window.IntersectionObserver(function (changes) {
-        changes.forEach(function (change) {
-          var el = change.target, state = entries.get(el);
-          if (!state) return;
-          state.near = change.isIntersecting || state.kind === 'tabbar' || state.kind === 'lens';
-          if (state.near) show(el, state, false);
-          else release(el, state);
-        });
-      }, { rootMargin: '160px' });
+      } else stop();
     }
-    mutations = new MutationObserver(function (changes) {
-      for (var i = 0; i < changes.length; i++) {
-        var c = changes[i];
-        if (c.type === 'attributes') {
-          if (c.attributeName === 'data-material') {
-            var entry = entries.get(c.target);
-            if (!entry || !entry.near || c.target.getAttribute('data-material') === entry.kind) continue;
-          } else if (!relevant(c.target)) continue;
-        } else if (!Array.prototype.some.call(c.addedNodes, relevant) && !Array.prototype.some.call(c.removedNodes, relevant)) continue;
-        request(false);
-        break;
-      }
-    });
-    mutations.observe(document.body, { childList: true, subtree: true, attributes: true,
-      attributeFilter: ['class', 'hidden', 'data-optic', 'data-material'] });
-    document.body.addEventListener('transitionend', radiusSettled);
-  }
-  function radiusSettled(e) {
-    if (e.propertyName.indexOf('radius') < 0) return;
-    var state = entries.get(e.target);
-    if (state && state.active) Hyalite.refresh(e.target);
-  }
-  function rebind(refresh, retry) {
-    if (S.style !== 'liquid' || S.glassMode === 'frosted' || (typeof lowFx === 'function' && lowFx())) {
-      document.body.removeEventListener('transitionend', radiusSettled);
-      if (lgOn) stop();
-      return;
+    if (!lgOn) {path('off');return}
+    var signature=[S.lgVariant,S.glassTint,JSON.stringify(params)].join('/');
+    var changed=signature!==lastTuning;
+    if (changed) {
+      lastTuning=signature;
+      var v=field('panel');
+      root.style.setProperty('--microblur',v.blur.toFixed(2)+'px');
+      root.style.setProperty('--glass-sat',v.saturation);
+      root.style.setProperty('--glass-light',v.brightness);
     }
-    if (!lgOn) {
-      lgOn = true;
-      observe();
-    }
-    // HTTP 模式下仅在使用液态玻璃时获取可选引擎。离线版在入口已内联。
-    if (!window.Hyalite && !requested && (!attempts || retry)) {
-      var stub = document.querySelector('script[data-hnc-src^="hyalite.js?"]');
+    if (!on) {path('native');return}
+    if (!window.Hyalite && !pending && (!attempts || retry)) {
+      var stub=document.querySelector('script[data-hnc-src^="hyalite.js?"]');
       if (stub) {
-        requested = true;
-        loadOptionalAsset(stub, attempts++, function () { return !!window.Hyalite; }, function (error) {
-          requested = false;
-          if (!error && lgOn) request(true);
+        pending=true;
+        loadOptionalAsset(stub,attempts++,function(){return !!window.Hyalite},function(error){
+          pending=false;
+          if (!error) request();
         });
       }
     }
-    request(refresh);
+    var active=document.getElementById('p-'+S.page);
+    if (active!==page) {
+      if (page) settle(320);
+      page=active;
+      mo.disconnect();
+      if (page) mo.observe(page,{childList:true});
+      collect();
+    } else if (refresh) collect();
+    else if (changed || !renderer) request();
   }
   function tune(values) {
-    Object.keys(params).forEach(function (key) {
-      var v = values && values[key];
-      if (typeof v !== 'number' || !Number.isFinite(v)) return;
-      params[key] = Math.max(0, Math.min(key === 'blur' ? 32 : 5, v));
+    Object.keys(params).forEach(function(k){
+      if (values && Number.isFinite(values[k])) params[k]=Math.max(0,Math.min(k==='blur'?32:5,values[k]));
     });
-    if (lgOn) request(true);
+    rebind(true);
   }
-  function lens(value) {
-    energy = Math.min(1, Math.max(0, +value || 0));
-    if (!lgOn || !window.Hyalite) return;
-    var el = document.getElementById('lens');
-    if (el && entries.has(el)) Hyalite.drive(el, energy);
+  function mode(value) {
+    if (value==='auto'||value==='lite') {
+      if (info.mode!==value) failed=false;
+      info.mode=value;
+      rebind(true,true);
+    }
+    return info.mode;
   }
-  return { tune: tune, lens: lens, rebind: rebind };
+  function lens(energy,center) {if (lastMode && window.HNCDock) HNCDock.update(energy,center)}
+  if (reduced && reduced.addEventListener) reduced.addEventListener('change',function(){rebind(true)});
+  return {tune:tune,lens:lens,rebind:rebind,wallpaper:wallpaper,mode:mode,info:info};
 })();
-
-// 与主控制器、壁纸及历史设置入口保持一致。
-function rebindHyaliteTargets(g, forceRefresh, retry) { HNCOptics.rebind(!!forceRefresh, retry); }
+function rebindHyaliteTargets(g,forceRefresh,retry) { HNCOptics.rebind(!!forceRefresh,retry); }
 function refreshHyaliteTargets() { HNCOptics.rebind(true); }
 function syncHyaliteTint() { HNCOptics.rebind(false); }
-function liquidGlass() { HNCOptics.rebind(false, true); }
+function liquidGlass() { HNCOptics.rebind(false,true); }
+/* The dock sees actual scrolled DOM. Precompute one two-channel displacement
+   field for its thumb. ResizeObserver reports untransformed CSS dimensions,
+   so dragging only relocates and stretches the cached field. */
+var HNCDock = (function () {
+  var thumb, rail, svg, observer, active = false;
+  function build(entries) {
+    if (!thumb || entries[0].target!==thumb) return;
+    var rect = entries[0].contentRect;
+    var w = Math.round(rect.width), h = Math.round(rect.height);
+    if (!w || !h || w > 160 || h > 96) return;
+    rail.style.setProperty('--focus-w', w * .53 + 'px');
+    rail.style.setProperty('--focus-h', h * .54 + 'px');
+    var surface = document.createElement('canvas');
+    surface.width = w; surface.height = h;
+    var ctx = surface.getContext('2d');
+    if (!ctx) return;
+    var image = ctx.createImageData(w, h);
+    var scale = 24, unit = 255 / scale;
+    var radius = Math.min(w, h) / 2, bevel = radius * .43;
+    for (var y = 0; y < h; y++) {
+      for (var x = 0; x < w; x++) {
+        var u = x + .5 - w / 2, v = y + .5 - h / 2;
+        var nx = Math.sign(u) * Math.max(0, Math.abs(u) + radius - w / 2);
+        var ny = Math.sign(v) * Math.max(0, Math.abs(v) + radius - h / 2);
+        var len = Math.sqrt(nx * nx + ny * ny);
+        var t = Math.max(0, Math.min(1, (len - radius + bevel) / bevel));
+        // Rounded section. A ray entering glass from air bends toward the normal.
+        var angle = t * t * 1.34;
+        var bend = 9 * Math.tan(angle - Math.asin(Math.sin(angle) / 1.48)) / (len || 1);
+        var p = 4 * (y * w + x);
+        image.data[p] = 127.5 - unit * (nx * bend + u * .09);
+        image.data[p + 1] = 127.5 - unit * (ny * bend + v * .09);
+        image.data[p + 3] = 255;
+      }
+    }
+    ctx.putImageData(image, 0, 0);
+    var uri = surface.toDataURL();
+    if (!svg) {
+      svg = document.createElementNS('http://www.w3.org/2000/svg','svg');
+      svg.setAttribute('width','0');
+      svg.setAttribute('height','0');
+      svg.setAttribute('aria-hidden','true');
+      svg.style.position = 'absolute';
+      svg.innerHTML = '<defs><filter id="dock-bend" x="0" y="0" width="1" height="1" filterUnits="objectBoundingBox" color-interpolation-filters="sRGB"><feImage preserveAspectRatio="none" result="normals"/><feDisplacementMap in="SourceGraphic" in2="normals" xChannelSelector="R" yChannelSelector="G" scale="' + scale + '"/></filter></defs>';
+      document.body.appendChild(svg);
+    }
+    svg.querySelector('feImage').setAttribute('href',uri);
+  }
+  function update(energy, center) {
+    var bend = !!svg && energy > (active ? .012 : .04) &&
+      (active || thumb.parentNode.classList.contains('pressing'));
+    if (bend && Number.isFinite(center)) {
+      rail.style.setProperty('--focus-x', center.toFixed(1) + 'px');
+      rail.style.setProperty('--transmission', (1 - .77 * Math.min(1, energy * 6)).toFixed(2));
+    }
+    if (bend === active) return;
+    thumb.toggleAttribute('data-bend', bend);
+    rail.toggleAttribute('data-aperture', bend && Number.isFinite(center));
+    active = bend;
+  }
+  function enable(on) {
+    if (!on) {
+      update(0);
+      if (observer) observer.disconnect();
+      if (rail) ['--focus-x','--focus-w','--focus-h','--transmission'].forEach(function (name) {
+        rail.style.removeProperty(name);
+      });
+      if (svg) svg.remove();
+      observer = svg = thumb = rail = null;
+    } else if (!observer && window.ResizeObserver && window.CSS &&
+               CSS.supports('backdrop-filter','url(#dock-bend)') && /Chrom(e|ium)/.test(navigator.userAgent)) {
+      thumb = document.getElementById('lens');
+      rail = document.querySelector('#tabbar > .tabbar-bg');
+      if (!thumb || !rail) return;
+      observer = new ResizeObserver(build);
+      observer.observe(thumb);
+    }
+  }
+  return { enable: enable, update: update };
+})();

@@ -9,6 +9,45 @@ from pathlib import Path
 from check_matrix import launch, open_preview, sync_playwright
 
 
+def check_perf_panel(page):
+    """Exercise the actual timed sampler and its cancellation and export paths."""
+    page.tap("[data-group=perf]")
+    page.tap("[data-render=lite]")
+    assert page.evaluate("HNCOptics.info.mode") == "lite"
+    page.tap("#lab-record")
+    assert page.is_hidden("#visual-lab")
+    assert page.locator("#mode-pill[data-measuring]").count() == 1
+    page.tap("#mode-pill")
+    assert page.locator("#mode-pill[data-measuring]").count() == 0
+    assert page.is_disabled("#lab-report")
+    page.tap("#lab-record")
+    page.wait_for_selector("#mode-pill:not([data-measuring])", timeout=20000)
+    assert page.is_hidden("#visual-lab")
+    page.tap("#mode-pill")
+    assert page.locator("#lab-timing tbody tr").count() == 1
+    with page.expect_download() as download:
+        page.tap("#lab-report")
+    assert download.value.suggested_filename == "HNC-raf.json"
+    data = json.loads(Path(download.value.path()).read_text())
+    assert data["format"] == "HNC-raf/1"
+    run, = data["reports"]
+    assert run["render"]["mode"] == "lite"
+    assert run["durationMs"] >= 8000 and run["samples"] == len(run["intervals"]) > 0
+    assert run["medianMs"] <= run["p95Ms"] <= run["maxMs"] == max(run["intervals"])
+    assert run["above33ms"] == sum(v > 33 for v in run["intervals"])
+    page.tap("[data-render=auto]")
+    assert page.evaluate("HNCOptics.info.mode") == "auto"
+    page.tap("[data-group=scene]")
+    for kind in ("grid", "bands", "vivid", "flat"):
+        page.locator("#lab-bg").select_option(kind)
+        assert page.evaluate("""kind => {
+            const chart = HNCLab.probeImage(kind, innerWidth, innerHeight, 1);
+            return chart === document.querySelector('#lab-probe') && chart.dataset.kind === kind;
+        }""", kind)
+    page.locator("#lab-bg").select_option("none")
+    assert not page.locator("#lab-probe").count()
+
+
 def run(browser, html, folder):
     page, errors = open_preview(browser, html)
     page.on("console", lambda msg: errors.append(msg.text[:200]) if msg.type == "error" else None)
@@ -60,6 +99,8 @@ def run(browser, html, folder):
     page.locator("#lab-json").set_input_files(folder / "HNC-prism.json")
     page.get_by_text("已应用预设", exact=True).wait_for()
     assert preset() == defaults
+    check_perf_panel(page)
+    assert preset() == defaults
     tap("#lab-dock")
     tap("#lab-close")
     assert not page.locator("#visual-lab").is_visible()
@@ -82,6 +123,7 @@ def run(browser, html, folder):
     assert not errors, errors
     page.close()
     print("PASS 18 parameters + tint, pause/resume, 3 exported presets, import, validation, "
+          "rAF sampler, render mode, 4 charts, "
           "save/reload, demo reset, no external requests or page errors")
 
 

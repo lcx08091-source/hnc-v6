@@ -38,7 +38,7 @@
 .device-actions button:last-child {padding-right:0}
 .device-actions button svg {width:14px}
 .device-actions [aria-expanded=true] svg {transform:rotate(180deg)}
-#gops:not(.open) {display:none}
+#gops:not(.open),#gops .folded-tool {display:none}
 .device-query {display:grid;grid-template-columns:minmax(0,1fr) auto;gap:9px;align-items:center;margin:4px 0 2px}
 .device-query :is(.dd-btn,.search) {
   border-radius:12px;border:none;background:var(--field);box-shadow:none;min-height:42px;color:var(--subtle);margin:0;gap:6px;

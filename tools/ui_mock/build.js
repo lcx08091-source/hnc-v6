@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /* HNC WebUI 界面预览 · build.js —— 把真实的 webroot 界面 + 假后端(fake_api.js)打成一个自包含的 HTML
  *
- * 用法: node tools/ui_mock/build.js [--variant=pure|prism|dew] [out.html]
+ * 用法: node tools/ui_mock/build.js [--variant=pure|prism|dew] [--photo=scene.webp] [out.html]
  *
  * 按 webroot/index.html 里的顺序内联:
  *   生产样式表按 index.html 声明顺序内联 → 预览调参面板
@@ -33,13 +33,13 @@ function normVariant(v) {
   return Object.prototype.hasOwnProperty.call(VALID_VARIANTS, s) ? s : 'prism';
 }
 
-let rawVariant = '';
+let rawVariant = '', photo = '';
 let outFile = '';
 const cliArgs = process.argv.slice(2);
 for (let i = 0; i < cliArgs.length; i++) {
   const a = cliArgs[i];
   if (a === '-h' || a === '--help') {
-    console.error('用法: node tools/ui_mock/build.js [--variant=pure|prism|dew] [out.html]');
+    console.error('用法: node tools/ui_mock/build.js [--variant=pure|prism|dew] [--photo=scene.webp] [out.html]');
     process.exit(0);
   }
   if (a.indexOf('--variant=') === 0) {
@@ -50,6 +50,8 @@ for (let i = 0; i < cliArgs.length; i++) {
     } else {
       rawVariant = '';
     }
+  } else if (a.startsWith('--photo=')) {
+    photo = a.slice(8);
   } else if (a.indexOf('--') === 0) {
     // 忽略其它未知 -- 选项
   } else if (!outFile) {
@@ -104,8 +106,14 @@ if (firstInline < 0) {
 }
 if (firstInline < 0) throw new Error('index.html 里没找到首帧主题脚本(<script>(function () { try { var r = document.documentElement ...))');
 const vJson = JSON.stringify(variant);
+// Optional private review wallpaper. Production has no dependency on it.
+const wallpaper = photo ? fs.readFileSync(photo) : null;
+if (wallpaper && (wallpaper.toString('ascii', 0, 4) !== 'RIFF' || wallpaper.toString('ascii', 8, 12) !== 'WEBP')) throw Error('审核背景需要 WebP 图片');
+const review = !wallpaper ? '' :
+  'Object.assign(p,{"hnc6.theme":"dark","hnc6.wp_id":"mountains","hnc6.wp_dim":"4","hnc6.wp_init_v537":"1"});' +
+  'window.__HNC_USER_WALLPAPERS=[{id:"mountains",label:"雪山暮色",tones:{top:"dark",tone:"dark",bot:"dark"},src:"data:image/webp;base64,' + wallpaper.toString('base64') + '"}];';
 const styleDefault = '<!-- 界面预览: 首帧预设液态玻璃与版本(' + variant + '), 兼容 content:// 沙箱 WebView -->\n' +
-  '<script>window.__HNC_MOCK_PREVIEW__=true;(function(){var p={"hnc6.style":"liquid","hnc6.glass_mode":"liquid","hnc6.lg_variant":' + vJson + '};' +
+  '<script>window.__HNC_MOCK_PREVIEW__=true;(function(){var p={"hnc6.style":"liquid","hnc6.glass_mode":"liquid","hnc6.lg_variant":' + vJson + '};' + review +
   'window.__HNC_PREVIEW_VARIANT__=' + vJson + ';window.__HNC_BOOT_PREFS__=p;' +
   'try{if(!localStorage.getItem("hnc6.style"))localStorage.setItem("hnc6.style","liquid");' +
   'if(!localStorage.getItem("hnc6.glass_mode"))localStorage.setItem("hnc6.glass_mode","liquid");' +
