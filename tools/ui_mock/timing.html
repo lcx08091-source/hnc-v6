@@ -1,0 +1,318 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>手势自测回看 · HNC</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --paper:#f6f7f9; --card:white; --ink:#181c24; --muted:#536071; --line:#dadfe6;
+    --blue:#075cbc; --teal:#00766b; --slow:#b64a02; --focus:#4056ed;
+    background:var(--paper); color:var(--ink);
+    font: 100%/1.55 system-ui,-apple-system,sans-serif;
+    font-variant-numeric:tabular-nums;
+  }
+  @media(prefers-color-scheme:dark){
+    :root {
+      --paper:#121315; --card:#1e2024; --ink:#f5f6f8; --muted:#b8c0ce; --line:#3a3e45;
+      --blue:#91c5ff; --teal:#76e3cd; --slow:#ffac6c; --focus:#b1bbff;
+    }
+  }
+  * { box-sizing:border-box }
+  [hidden]{display:none!important}
+  body { margin:0 }
+  main {
+    max-width:760px; margin:auto;
+    padding:max(22px,env(safe-area-inset-top)) max(14px,env(safe-area-inset-right))
+      max(36px,env(safe-area-inset-bottom)) max(14px,env(safe-area-inset-left));
+  }
+  header,.tools,.name,.axis,.row,.key {display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+  header,.name,.axis,.row,.key {justify-content:space-between}
+  header{margin-bottom:20px}
+  strong {display:flex;align-items:center;gap:7px;letter-spacing:-.5px;font-size:20px}
+  h1{font-size:clamp(24px,5vw,32px);line-height:1.25;margin:12px 0}
+  h2{font-size:17px;line-height:1.3;margin:0}
+  p{margin:6px 0}
+  p,li,.axis,.key,.row,dt {color:var(--muted);font-size:14px}
+  button{font:inherit;font-size:14px;font-weight:600;min-height:44px;padding:0 14px;
+    border:0;border-radius:24px;background:var(--blue);color:var(--card);cursor:pointer}
+  button{-webkit-tap-highlight-color:transparent}
+  button:active{opacity:.7}
+  .text{background:none;color:var(--blue);padding:0 5px}
+  :focus-visible{outline:3px solid var(--focus);outline-offset:3px}
+  input[type="range"]{accent-color:var(--blue);width:100%;margin:0;min-height:42px;display:block}
+  #message{color:var(--slow);font-weight:600}
+  #message:empty{display:none}
+  .intro,article{padding:clamp(14px,3vw,22px);margin:18px 0;background:var(--card);border-radius:20px}
+  li{margin:13px 0;padding-left:3px}
+  li::marker{color:var(--blue);font-weight:bold}
+  ol{padding-left:1.25em;margin:14px 0 0}
+  b{color:var(--ink)}
+  #instruction{max-width:38em}
+  article{--series:var(--blue);margin:10px 0;padding-block:12px 15px}
+  article + article{--series:var(--teal)}
+  article h2{color:var(--series)}
+  .meta,.filename{font-size:13px;margin:0}
+  .filename{display:block;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;color:var(--muted)}
+  dl{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin:14px 0 0}
+  dt{font-size:12px}
+  dd{margin:0;font-size:clamp(17px,3.8vw,21px);font-weight:650;letter-spacing:-.35px}
+  .signal{position:relative;height:96px;margin:8px 0 0;touch-action:pan-y;cursor:crosshair}
+  .signal svg{display:block;overflow:visible;width:100%;height:100%;color:var(--series)}
+  .signal i{position:absolute;top:0;bottom:0;border-left:2px solid var(--ink);pointer-events:none}
+  .axis{color:var(--muted);font-size:11px;border-top:1px solid var(--line);padding-top:3px}
+  .row{margin-top:4px;gap:4px}
+  output{font-size:19px;font-weight:650;color:var(--ink)}
+  .gap[data-slow],.slow{color:var(--slow)}
+  .gap{font-size:16px;font-weight:600;color:var(--series)}
+  .key{font-size:12px;gap:4px}
+  .legend{display:flex;gap:.45em;align-items:center}
+  .legend:before{content:"";width:8px;height:8px;background:var(--slow);border-radius:2px}
+  .cursor{padding:10px 1px max(6px,env(safe-area-inset-bottom));
+    background:var(--paper);border-top:1px solid var(--line)}
+  .cursor label{display:flex;align-items:center;justify-content:space-between;font-size:14px}
+  details{margin-top:18px;padding-top:8px;border-top:1px solid var(--line)}
+  summary{font-size:14px;font-weight:600;cursor:pointer;padding:10px 0}
+  @media(max-width:374px){dl{grid-template-columns:repeat(2,1fr)}.signal{height:78px}}
+  @media(max-height:520px){.signal{height:72px}}
+</style>
+<main>
+  <header>
+    <strong>
+      <svg aria-hidden="true" width="25" height="24" viewBox="0 0 25 24">
+        <path d="M2 8v8m7-13v18m7-18v18m7-13v8M9 12h7" stroke="var(--blue)" fill="none" stroke-width="3.4" stroke-linecap="round"/>
+      </svg>HNC
+    </strong>
+    <div class="tools">
+      <button id="reset" class="text" hidden>清空</button>
+      <button id="pick">选择自测文件</button>
+      <input type="file" id="file" multiple accept=".json,application/json" hidden>
+    </div>
+  </header>
+  <h1>手势自测回看</h1>
+  <p id="instruction">看看哪一秒的动画回调间隔最长。文件只在当前页面中分析，关闭后清除。</p>
+  <p id="message" role="alert"></p>
+  <section id="help" class="intro">
+    <h2>用同一段手势比较两次</h2>
+    <ol>
+      <li>在任一 HNC 离线预览里打开 <b>调试 → 性能</b>，点「开始 8 秒自测」。计时期间保持页面在前台。</li>
+      <li>沿底栏来回拖动，等「自测完成」。只改一个选项，例如从「自动」换成「轻量」，再重复同样的动作。</li>
+      <li>点「导出结果」，在这里选择 <b>HNC-raf.json</b>。一个文件包含最近两次自测。也可以同时选两个文件，各看最新一次。</li>
+    </ol>
+  </section>
+  <section id="review" hidden aria-label="自测结果">
+    <div class="key"><span class="legend">橙色段超过 33 ms</span><span id="ceiling"></span></div>
+    <div id="runs"></div>
+    <div class="cursor">
+      <label for="seek">同步查看时间点 <output id="time" for="seek"></output></label>
+      <input id="seek" type="range" min="0" step="1" value="0">
+    </div>
+  </section>
+  <details>
+    <summary>怎样理解这条时间线</summary>
+    <p>横轴是自测开始后的秒数。每一段的高度是前后两次动画回调的间隔，宽度是它占用的时间。两次自测使用相同的坐标。竖线可拖动，也可以用滑杆和方向键移动。</p>
+    <p>点「定位最长」跳到这一段的中间。P95 表示 95% 的回调间隔不超过这个值。橙色沿用 HNC 的 33 毫秒提示线。高刷屏上的轻微波动也可能低于它。</p>
+    <p>这里测量网页回调间隔。它无法反推出屏幕实际刷新率、GPU 占用或具体哪个操作引起了停顿。文件未记录触摸坐标和布局，建议分别测滚动和底栏，每轮只重复一种手势。</p>
+  </details>
+</main>
+<template id="report">
+  <article>
+    <div class="name"><h2></h2><button class="text">定位最长</button></div>
+    <bdi class="filename" hidden></bdi><p class="meta"></p>
+    <dl>
+      <div><dt>中位 ms</dt><dd></dd></div>
+      <div><dt>P95 ms</dt><dd></dd></div>
+      <div><dt>最长 ms</dt><dd></dd></div>
+      <div><dt>超过 33 ms</dt><dd></dd></div>
+    </dl>
+    <div class="signal">
+      <svg aria-hidden="true" viewBox="0 0 1000 100" preserveAspectRatio="none">
+        <path fill="currentColor"></path><path fill="var(--slow)"></path>
+        <path stroke="var(--muted)" stroke-dasharray="5 5" vector-effect="non-scaling-stroke"></path>
+      </svg>
+      <i></i>
+    </div>
+    <div class="axis" aria-hidden="true"></div>
+    <div class="row"><span class="period"></span><span class="gap"></span></div>
+  </article>
+</template>
+<script>
+(() => {
+  'use strict';
+  const id = key => document.getElementById(key);
+  const themes = {liquid:'液态玻璃',frosted:'经典毛玻璃',default:'极简精密',cyber:'赛博机甲',alpha2:'初代玻璃'};
+  const engines = {webgl:'WebGL 2',webgpu:'WebGPU',native:'原生柔化',off:'光效关闭'};
+  const recipes = {prism:'棱镜',pure:'纯透',dew:'凝脂'};
+  const scopes = {full:'全域',controls:'分层'};
+  const label = (map, key) => typeof key === 'string' && Object.prototype.hasOwnProperty.call(map, key) ? map[key] : '';
+  const seconds = ms => (ms / 1000).toFixed(3);
+  const readout = ms => Number(ms.toFixed(1)).toString();
+  let loadId = 0, duration = 0, tracks = [];
+
+  function parseRun(r) {
+    const intervals = r && r.intervals;
+    if (!Array.isArray(intervals) || !intervals.length || r.samples !== intervals.length ||
+        r.samples > 5000 || !Number.isSafeInteger(r.durationMs) || r.durationMs < 8000 ||
+        !intervals.every(v => Number.isFinite(v) && v > 0 && v <= 600000)) {
+      throw Error('自测记录不完整，请重新导出。');
+    }
+    const sum = intervals.reduce((t, x) => t + x, 0);
+    // The exporter rounds each interval to 0.01 ms and the total to 1 ms.
+    if (Math.abs(sum - r.durationMs) > .0051 * r.samples + 1) {
+      throw Error('回调间隔和总时间不一致，请使用未修改的自测文件。');
+    }
+    const sorted = intervals.slice().sort((a,b) => a - b);
+    const percentile = p => sorted[Math.ceil(sorted.length * p) - 1];
+    const peak = Math.max(...intervals);
+    let total = 0;
+    const ends = intervals.map(delta => (total += delta) * r.durationMs / sum);
+    ends[ends.length-1] = r.durationMs;
+    const info = [label(themes, r.style)];
+    if (r.style === 'liquid') {
+      const render = r.render || {};
+      info.push(label(scopes, r.scope), label(recipes, r.recipe),
+        render.mode === 'lite' ? '轻量' : label(engines, render.endPath));
+    }
+    if (typeof r.paused === 'boolean') info.push(r.paused ? '数据暂停' : '实时数据');
+    info.push(r.samples + ' 次间隔');
+    return {
+      meta:info.filter(Boolean).join(' · '), ends, intervals, peak, longest:intervals.indexOf(peak),
+      stats:[readout(percentile(.5)), readout(percentile(.95)), readout(peak),
+        intervals.filter(x => x > 33).length+' 次']
+    };
+  }
+
+  async function readFile(file) {
+    if (file.size > 512 * 1024) throw Error('文件超过 512 KB，请使用导出的 HNC-raf.json。');
+    let data;
+    try { data = JSON.parse(await file.text()); }
+    catch (_) { throw Error('无法读取自测文件，请选择导出的 HNC-raf.json。'); }
+    if (!data || data.format !== 'HNC-raf/1' || data.intervalUnit !== 'ms' ||
+        !Array.isArray(data.reports) || ![1,2].includes(data.reports.length)) {
+      throw Error('请选择「性能 → 导出结果」生成的 HNC-raf.json。视觉预设不含计时记录。');
+    }
+    return data.reports.map(parseRun);
+  }
+
+  function move(ms) {
+    const t = Math.min(duration, Math.max(0, Math.round(ms)));
+    id('seek').value = t;
+    id('seek').setAttribute('aria-valuetext', seconds(t)+' 秒');
+    id('time').textContent = seconds(t)+' 秒';
+    for (const item of tracks) {
+      const {ends, intervals, marker, period, gap} = item;
+      marker.style.left = (100*t/duration)+'%';
+      let lo = 0, hi = ends.length;
+      while (lo < hi) {
+        const m = (lo+hi) >> 1;
+        if (ends[m] < t) lo=m+1; else hi=m;
+      }
+      const done = lo === ends.length;
+      period.textContent = done ? '本次自测已结束' :
+        seconds(ends[lo-1] || 0)+' – '+seconds(ends[lo])+' 秒';
+      gap.textContent = done ? '' : intervals[lo].toFixed(2)+' ms';
+      gap.toggleAttribute('data-slow', !done && intervals[lo] > 33);
+    }
+  }
+
+  function draw(item, title, height) {
+    const article = id('report').content.firstElementChild.cloneNode(true);
+    const get = selector => article.querySelector(selector);
+    get('h2').textContent = title;
+    if (item.filename) {
+      get('.filename').hidden = false;
+      get('.filename').textContent = item.filename;
+    }
+    get('.meta').textContent = item.meta;
+    article.querySelectorAll('dd').forEach((node,i) => node.textContent = item.stats[i]);
+    const signal = get('.signal'), paths = signal.querySelectorAll('path');
+    item.marker = get('i');
+    item.gap = get('.gap');
+    item.period = get('.period');
+    const layers = ['', ''];
+    let x = '0';
+    item.intervals.forEach((v, i) => {
+      const to = (item.ends[i] * 1000 / duration).toFixed(3);
+      const y = (100 - v * 100 / height).toFixed(2);
+      layers[v > 33 ? 1 : 0] += 'M'+x+' 100V'+y+'H'+to+'V100Z';
+      x = to;
+    });
+    layers.forEach((d, i) => paths[i].setAttribute('d', d));
+    paths[2].setAttribute('d', 'M0 '+(100-3300/height)+'H1000');
+    for (let i=0; i<=4; i++) {
+      const tick = document.createElement('span');
+      tick.textContent = Number((i * duration / 4000).toFixed(2)) + (i === 4 ? ' 秒' : '');
+      get('.axis').append(tick);
+    }
+    const locate = e => {
+      const rect = signal.getBoundingClientRect();
+      if (rect.width) move(duration * (e.clientX-rect.left)/rect.width);
+    };
+    signal.onpointerdown = e => {
+      if (!e.isPrimary || e.button !== 0) return;
+      signal.setPointerCapture(e.pointerId);
+      locate(e);
+    };
+    signal.onpointermove = e => {
+      if (signal.hasPointerCapture(e.pointerId)) locate(e);
+    };
+    get('button').setAttribute('aria-label',title+'，定位最长间隔');
+    get('button').onclick = () => {
+      const i = item.longest;
+      move(((item.ends[i-1] || 0) + item.ends[i])/2);
+    };
+    return article;
+  }
+
+  function display(items, pair) {
+    tracks = items;
+    duration = Math.max(...items.map(r => r.ends[r.ends.length-1]));
+    const height = Math.max(50, Math.ceil(Math.max(...items.map(r => r.peak))/10)*10);
+    id('ceiling').textContent = '同一纵轴 0 – '+height+' ms';
+    id('seek').max = duration;
+    id('runs').replaceChildren(...items.map((r,i) =>
+      draw(r, pair ? '文件 '+(i+1)+' · 最近一次' : i ? '上一次' : '最近一次', height)));
+    id('reset').hidden = id('review').hidden = false;
+    id('help').hidden = true;
+    id('instruction').textContent = '拖动时间线，对照同一时刻的回调间隔。';
+    if (items.length === 1) id('instruction').textContent = '拖动时间线，或点「定位最长」查看持续时间。';
+    id('pick').textContent = '重新选择';
+    id('message').textContent = '';
+    move(0);
+  }
+
+  id('seek').oninput = e => move(e.target.valueAsNumber);
+  id('pick').onclick = () => id('file').click();
+  const intro = id('instruction').textContent;
+  id('reset').onclick = () => {
+    loadId++;
+    tracks = [];
+    id('runs').replaceChildren();
+    id('message').textContent = '';
+    id('instruction').textContent = intro;
+    id('help').hidden = false;
+    id('reset').hidden = id('review').hidden = true;
+    id('pick').textContent = '选择自测文件';
+    id('pick').focus();
+  };
+  id('file').onchange = async e => {
+    const files = Array.from(e.target.files);
+    e.target.value = '';
+    if (!files.length) return;
+    const ticket = ++loadId;
+    try {
+      if (files.length > 2) throw Error('每次最多选择两个自测文件。');
+      const groups = await Promise.all(files.map(readFile));
+      if (ticket !== loadId) return;
+      const pair = groups.length === 2;
+      const entries = pair ? groups.map((group,i) => ({...group[0],filename:files[i].name})) : groups[0];
+      display(entries, pair);
+    } catch (err) {
+      if (ticket !== loadId) return;
+      id('message').textContent = err.message + (tracks.length ? ' 仍显示上次导入的结果。' : '');
+    }
+  };
+})();
+</script>
+</html>

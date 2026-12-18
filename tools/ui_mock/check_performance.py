@@ -3,6 +3,9 @@
 python tools/ui_mock/check_performance.py v1.html reference.html v2.html \
   --wallpaper forest.jpg --runs 3 --out results.json
 
+--compare-clear repeats the same photo and touch stream with each recipe
+and the preview's optional lightweight renderer, using the real clear preset.
+
 No screenshots or artificial animation clock during the measurement. The display
 timestamps come from Viz after composition in this headless browser, not rAF,
 physical scan-out or Android hardware. Run on an otherwise idle host. Peaks above
@@ -179,7 +182,7 @@ def slow_tasks(events, result):
         result[name]["slow_tasks"] = sorted(slow, key=lambda task: task["start_ms"])
 
 
-async def measure(browser, browser_cdp, html, wallpaper, args):
+async def measure(browser, browser_cdp, html, wallpaper, args, clear_case=None):
     page = await browser.new_page(viewport=WINDOW, is_mobile=True, has_touch=True,
                                   device_scale_factor=args.dpr, locale="zh-CN", offline=True)
     errors = []
@@ -216,6 +219,12 @@ async def measure(browser, browser_cdp, html, wallpaper, args):
         }''')
         await page.locator("#wp-file").set_input_files(wallpaper)
         await page.wait_for_function("() => S.wpId === 'custom' && document.documentElement.dataset.wpReady === '1'")
+        if clear_case:
+            await page.evaluate('''([recipe,mode])=>{
+                setLgVariant(recipe);
+                chooseGlassTint(0);
+                HNCOptics.mode(mode);
+            }''', clear_case)
     if args.no_backdrop:
         await page.add_style_tag(content="* , *::before, *::after {backdrop-filter:none!important}")
     if args.no_list_backdrop:
@@ -246,8 +255,11 @@ async def measure(browser, browser_cdp, html, wallpaper, args):
               visible_backdrops:filters.length,
               visible_svg_backdrops:filters.filter(n=>getComputedStyle(n).backdropFilter.includes('url(')).length};
     }''')
-    assert result["devices"] > 1 and result["recipe"] == "prism", result
-    if wallpaper:
+    assert result["devices"] > 1 and result["recipe"] == (clear_case[0] if clear_case else "prism"), result
+    if clear_case:
+        assert result["wpBlur"] == result["wpDim"] == result["tint"] == 0, result
+        assert result["optics"]["mode"] == clear_case[1], result
+    elif wallpaper:
         assert result["wpBlur"] == 0 and result["tint"] == 38, result
     events = []
     completed = asyncio.Event()
@@ -321,10 +333,14 @@ async def run(args):
             if data.count(line) != 1:
                 raise ValueError(f"No unique adaptive draw call in {file}")
             cases.append((file, data.replace(line, b"renderer.draw(items,1)"), True))
+    # Each measurement gets an independent browser. Keep the exact shipped
+    # HTML bytes for all four cases instead of baking a variant into the file.
+    profiles = (("prism","auto"),("pure","auto"),("dew","auto"),("prism","lite")) if args.compare_clear else (None,)
+    runs = [(f, data, fixed, profile) for f, data, fixed in cases for profile in profiles]
     async with async_playwright() as pw:
         for i in range(args.runs):
             # Reverse order on alternating passes. Each file gets a fresh browser.
-            for file, data, fixed in (cases if not i % 2 else reversed(cases)):
+            for file, data, fixed, profile in (runs if not i % 2 else reversed(runs)):
                 browser = await pw.chromium.launch(executable_path=args.chromium)
                 try:
                     browser_cdp = await browser.new_browser_cdp_session()
@@ -334,9 +350,9 @@ async def run(args):
                     for wp in ([None, args.wallpaper] if args.wallpaper else [None]):
                         if args.wall_only and not wp:
                             continue
-                        scenario = "photo" if wp else "default"
+                        scenario = "clear-" + "-".join(profile) if profile else ("photo" if wp else "default")
                         print("Running", i + 1, file.name, scenario, "fixed" if fixed else "default", flush=True)
-                        sample = await measure(browser, browser_cdp, data.decode(), wp, args)
+                        sample = await measure(browser, browser_cdp, data.decode(), wp, args, profile)
                         sample.update({"file": file.name, "sha256": hashlib.sha256(snapshots[file]).hexdigest(),
                                        "scenario": scenario, "run": i + 1, "fixed_quality": fixed,
                                        "sample_sha256": hashlib.sha256(data).hexdigest()})
@@ -355,6 +371,8 @@ if __name__ == "__main__":
     parser.add_argument("files", type=Path, nargs="+")
     parser.add_argument("--wallpaper", type=Path)
     parser.add_argument("--wall-only", action="store_true")
+    parser.add_argument("--compare-clear", action="store_true",
+                        help="Use the clear preset to compare pure, prism, dew and light processing")
     parser.add_argument("--no-backdrop", action="store_true", help="Remove all CSS backdrop filters")
     parser.add_argument("--no-list-backdrop", action="store_true", help="Remove the device list backdrop")
     parser.add_argument("--no-dock-backdrop", action="store_true", help="Remove dock and lens backdrops")
@@ -370,6 +388,8 @@ if __name__ == "__main__":
     parser.add_argument("--runs", type=int, default=1)
     parser.add_argument("--dpr", type=float, default=1)
     opts = parser.parse_args()
+    if opts.compare_clear:
+        opts.wall_only = True
     if opts.wall_only and not opts.wallpaper:
-        parser.error("--wall-only requires --wallpaper")
+        parser.error("--wall-only and --compare-clear require --wallpaper")
     asyncio.run(run(opts))
