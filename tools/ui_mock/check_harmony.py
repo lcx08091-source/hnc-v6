@@ -136,9 +136,17 @@ def sample_walls(browser, preview, out, photos):
     assert not errors, errors
     # Personal photos can fall outside this range. Only enforce the two
     # embedded fixtures. Other crops remain useful as a diagnostic.
+    check_embedded_contrast(cases)
+
+
+def check_embedded_contrast(cases):
     for key, sample in cases.items():
-        if key.startswith(('canopy-', 'mountains-')):
-            assert sample['dock'][1] >= 4.5, (key, sample['dock'])
+        if not key.startswith(('canopy-', 'mountains-')):
+            continue
+        # Focus shows the chart caption only while inspecting a sample.
+        for part in ('dock', 'speed', 'state', 'caption'):
+            if part in sample:
+                assert sample[part][1] >= 4.5, (key, part, sample[part])
 
 
 def storage_free(browser, html):
