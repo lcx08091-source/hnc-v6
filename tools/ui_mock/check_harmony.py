@@ -13,7 +13,7 @@ import numpy as np
 from PIL import Image
 from playwright.sync_api import sync_playwright
 
-from check_matrix import launch, open_preview
+from check_matrix import launch, open_preview, wallpaper
 
 
 def luminance(rgb):
@@ -21,10 +21,10 @@ def luminance(rgb):
     return np.where(color <= .04045, color / 12.92, ((color+.055)/1.055)**2.4) @ [.2126,.7152,.0722]
 
 
-def inspect_controls(page):
+def inspect_controls(page, visible_only=False):
     # Measure where the glyphs normally sit, after hiding just the ink. Sample
     # the composited pixels, so wallpaper, projection and masks are included.
-    regions = page.evaluate("""()=>{
+    regions = page.evaluate("""visibleOnly=>{
       const selectors = {
         'search':'#q', 'days':'.device-query .dd-btn span', 'batch':'.device-actions button',
         'online':'.quick-pills .qpill:not(.on)', 'selected':'.quick-pills .qpill.on',
@@ -37,8 +37,18 @@ def inspect_controls(page):
       const sample=document.createElement('canvas').getContext('2d',{willReadFrequently:true});
       for(const [id,query] of Object.entries(selectors)) {
         const el=document.querySelector(query);
-        if(!el || !el.offsetWidth) throw new Error('No '+id);
+        if(!el || !el.offsetWidth) {
+          if(visibleOnly) continue;
+          throw new Error('No '+id);
+        }
         const rect=el.getBoundingClientRect();
+        if (visibleOnly) {
+          const mid = rect.top + rect.height / 2;
+          if (mid < 0 || mid >= innerHeight || rect.right <= 0 || rect.left >= innerWidth) continue;
+          const dock = document.querySelector('#tabs').getBoundingClientRect();
+          if (id !== 'dock' && mid >= dock.top && mid <= dock.bottom &&
+              rect.left < dock.right && rect.right > dock.left) continue;
+        }
         const css=getComputedStyle(el,id==='search'?'::placeholder':null);
         // A color-mix result may be serialized as color(srgb ...) by
         // Chromium. Resolve via the compositor's colour conversion.
@@ -56,7 +66,7 @@ def inspect_controls(page):
         el.setAttribute('data-audit-ink','');
       }
       return regions;
-    }""")
+    }""", visible_only)
     hide = page.add_style_tag(content="""
       [data-audit-ink],[data-audit-ink] *,[data-audit-ink]::placeholder {
         -webkit-text-fill-color:transparent!important;text-shadow:none!important;
@@ -71,7 +81,7 @@ def inspect_controls(page):
     result = {}
     for name, info in regions.items():
         x1, y1, x2, y2 = info['box']
-        region = pixels[y1:y2, x1:x2]
+        region = pixels[max(0,y1):y2, max(0,x1):x2]
         assert region.size, (name, info)
         a = info['opacity']
         ink = np.array(info['color'])*a + region*(1-a)
@@ -79,6 +89,48 @@ def inspect_controls(page):
         ratio = (np.maximum(fg,bg)+.05)/(np.minimum(fg,bg)+.05)
         result[name] = [round(float(v),2) for v in np.percentile(ratio,[10,50])]
     return result
+
+
+def sample_walls(browser, preview, out, photos):
+    """Exercise real crops in portrait and split view. Synthetic edges are diagnostic only."""
+    out.mkdir(exist_ok=True, parents=True)
+    page, errors = open_preview(browser, preview.read_text())
+    cases, weakest = {}, {}
+    probes = ['bands', 'grid', 'vivid']
+    scenes = ['canopy', 'mountains']
+    for photo in ['forest', 'night', 'clouds', 'portrait', 'fern', 'lake']:
+        if (photos / (photo+'.jpg')).is_file():
+            scenes.append(photo)
+    for scene in scenes + probes:
+        wallpaper(page, photos, scene)
+        for width,height in [(390,844),(915,412),(320,720),(1024,768)]:
+            page.set_viewport_size({'width':width,'height':height})
+            page.wait_for_timeout(500)
+            for mode in ('light','dark'):
+                page.evaluate('m=>setTheme(m)',mode)
+                page.wait_for_timeout(520)
+                key = f'{scene}-{mode}-{width}'
+                sample = cases[key] = inspect_controls(page, visible_only=True)
+                assert 'dock' in sample and 'brand' in sample, key
+                if scene in probes:
+                    continue
+                for control, (p10, median) in sample.items():
+                    if control not in weakest or median < weakest[control]['median']:
+                        weakest[control] = dict(case=key, median=median, p10=p10)
+                if any(v[0]<3 for v in sample.values()):
+                    page.screenshot(path=out/(key+'.jpg'), quality=94)
+        print(scene, len(cases), flush=True)
+    page.close()
+    audit = dict(scenes=scenes, diagnostic=probes, percentiles=[10,50], weakest=weakest,
+                 cases=cases, errors=errors)
+    (out/'contrast.json').write_text(json.dumps(audit,indent=2,ensure_ascii=False)+'\n')
+    print('Lowest photo medians', weakest, flush=True)
+    assert not errors, errors
+    # Personal photos can fall outside this range. Only enforce the two
+    # embedded fixtures. Other crops remain useful as a diagnostic.
+    for key, sample in cases.items():
+        if key.startswith(('canopy-', 'mountains-')):
+            assert sample['dock'][1] >= 4.5, (key, sample['dock'])
 
 
 def storage_free(browser, html):
@@ -152,7 +204,7 @@ def run(browser, preview, out):
                 assert state['css']>=state['base']-.003,state
             page.screenshot(path=out/(key+'.png'))
             data['contrast'][key]=inspect_controls(page)
-            for section in ('speed','name','state','online','selected','days','search','batch','menu','carrier','brand','title'):
+            for section in ('speed','name','state','online','selected','days','search','batch','menu','carrier','brand','title','dock'):
                 assert data['contrast'][key][section][1]>=4.5,(key,section,data['contrast'][key])
             print(key,state['css'],data['contrast'][key],flush=True)
     assert data['scene']['canopy-dark']['css']>data['scene']['mountains-dark']['css']+.04
@@ -195,8 +247,14 @@ if __name__ == '__main__':
     cli=argparse.ArgumentParser()
     cli.add_argument('preview',type=Path)
     cli.add_argument('out',type=Path)
+    cli.add_argument('--sample-walls',type=Path,metavar='PHOTO_DIR',
+                     help='Also sample visible controls across phone, tablet and landscape crops')
     args=cli.parse_args()
     with sync_playwright() as engine:
         browser=launch(engine)
-        run(browser,args.preview,args.out)
-        browser.close()
+        try:
+            run(browser,args.preview,args.out)
+            if args.sample_walls:
+                sample_walls(browser,args.preview,args.out/'walls',args.sample_walls)
+        finally:
+            browser.close()
