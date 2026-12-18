@@ -293,7 +293,7 @@ const cases = {
     const k = load(core, ['num', 'clamp']);
     const {glassTintVars} = load(fxjs, ['glassTintVars'], {num:k.num, clamp:k.clamp});
     for (const suffix of ['', '[data-theme=dark]']) {
-      const tone = /--tone-delta:calc\((?:([\d.]+)\+)?([\d.]+)\*var\(--gx-up,0\)-([\d.]+)\*var\(--gx-dn,0\)\)/.exec(rule(suffix));
+      const tone = /--tone-delta:calc\((?:(-?[\d.]+)\+)?([\d.]+)\*var\(--gx-up,0\)-([\d.]+)\*var\(--gx-dn,0\)\)/.exec(rule(suffix));
       if (!tone) throw Error('缺少亮暗浓度双向插值 ' + suffix);
       for (const base of volumes) {
         const standard = base + Number(tone[1] || 0);

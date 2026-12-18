@@ -101,7 +101,7 @@ with sync_playwright() as playwright:
         page.clock.run_for(ms)
         state = page.evaluate(step_css)
         data=cdp.send('Page.captureScreenshot',{'format':'jpeg','quality':97,'fromSurface':True,
-          'clip':{'x':0,'y':0,'width':390,'height':844,'scale':1}})
+          'clip':{'x':0,'y':0,'width':390,'height':844,'scale':args.dpr}})
         (frames / f'{index:04d}.jpg').write_bytes(base64.b64decode(data['data']))
         trace.append(state)
         if index % args.fps==0:

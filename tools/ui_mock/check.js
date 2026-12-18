@@ -224,8 +224,8 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
       await tab('settings');
       await settle(600);
       await scrollShots('settings', 6);
-      if (await page.locator('[data-act="quick-health"]').count()) {
-        await click('[data-act="quick-health"]', 900);
+      if (await page.locator('#p-settings [data-act="quick-health"]').count()) {
+        await click('#p-settings [data-act="quick-health"]', 900);
         await shot('quick-health'); await checkText('quick-health'); await closeSheet();
       }
       await click('.sgrp[data-foldkey="scard-look"] > .sgrp-h', 1000);   // 外观折叠卡

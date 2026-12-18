@@ -161,7 +161,8 @@ async def measure(browser, browser_cdp, html, wallpaper, args):
       });
       return {theme:S.theme, recipe:S.lgVariant, tint:S.glassTint, wallpaper:S.wpId,
               wpDim:S.wpDim, wpBlur:S.wpBlur, devices:document.querySelectorAll('#dev-list .dev-h').length,
-              renderer:document.documentElement.dataset.optPath||'backdrop',
+              renderer:window.HNCOptics?.info?.path || document.documentElement.dataset.optPath || 'unknown',
+              optics:window.HNCOptics?.info ? {...HNCOptics.info} : null,
               infinite_motion:document.getAnimations()
                 .filter(a=>a.playState==='running'&&a.effect?.getTiming().iterations===Infinity)
                 .map(a=>a.animationName||a.effect.target?.id||'WAAPI'),

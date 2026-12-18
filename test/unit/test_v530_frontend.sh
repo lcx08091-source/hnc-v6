@@ -53,7 +53,7 @@ test_start "v5.30 前端: 光学引擎注册 pure / prism / dew，页面三种�
 _lg_miss=""
 for _lg_v in pure prism dew; do
     if ! grep -q "data-lg-variant-pick=\"$_lg_v\"" "$HNC_REPO_ROOT/webroot/index.html" ||
-       ! grep -Eq "^[[:space:]]*$_lg_v:[[:space:]]*\\{" "$HNC_REPO_ROOT/webroot/js/optics.js"; then
+       ! grep -Eq "^[[:space:]]*$_lg_v:[[:space:]]*\[[[:digit:].]+(,[[:digit:].]+){6}\]" "$HNC_REPO_ROOT/webroot/js/optics.js"; then
         _lg_miss="${_lg_miss:+$_lg_miss, }$_lg_v"
     fi
 done
