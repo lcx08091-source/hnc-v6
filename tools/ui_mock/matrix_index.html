@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' file:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'">
+<title>HNC · 多尺寸截图对照</title>
+<style>
+*{box-sizing:border-box}
+body{font:15px/1.5 system-ui,sans-serif;margin:0;background:#f3f5f9;color:#191c25}
+body>main{max-width:1520px;padding:22px clamp(12px,3.5vw,52px) 64px;margin:auto}
+header{display:flex;align-items:center;justify-content:space-between;color:#576176;font-size:13px}
+strong{color:#0058c8;font-size:17px;display:inline-flex;align-items:center;gap:6px;line-height:24px}
+h1{font-size:clamp(24px,3vw,36px);margin:26px 0 4px;letter-spacing:-.03em}
+p{color:#566074;margin:0 0 24px;max-width:48em}
+nav{display:grid;grid-template-columns:repeat(auto-fit,minmax(134px,1fr));gap:12px 16px;padding-block:12px 22px;border-bottom:1px solid #cdd2dd}
+label{font-size:13px;color:#55627b}
+select,button{font:inherit;color:inherit;background:transparent;cursor:pointer;border:0;padding:0}
+:focus-visible{outline:3px solid #3987ef;outline-offset:3px}
+select{font-size:15px;margin-top:5px;color:#172233;background:#fff;padding:6px 8px;height:44px;width:100%;border-radius:10px;border:1px solid #d9dfe7}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(218px,100%),1fr));gap:24px clamp(10px,1.6vw,22px);align-items:start}
+.grid button{text-align:left;border-radius:10px;max-width:460px}
+.grid .wide{grid-column:span 2;max-width:920px}
+.grid img{display:block;width:100%;height:auto;border-radius:8px;box-shadow:0 3px 13px #202a4012}
+.grid button:hover{color:#075bbf}
+.grid span{display:block;font-weight:600;font-size:15px;margin:0 0 10px}
+h2{font-weight:500;font-size:14px;color:#536078;margin:22px 0 12px}
+dialog{width:100%;height:100%;max-width:none;max-height:none;background:#15171c;color:#f7f8fc;border:0;margin:0;padding:8px}
+dialog[open]{display:flex;flex-direction:column;align-items:center}
+dialog form{display:flex;width:min(100%,1100px);align-items:center;gap:6px;padding:0 2px 8px}
+dialog button{min-width:44px;min-height:44px;font-size:20px;line-height:1;border-radius:50%;background:#2c303a}
+dialog img{margin:auto;min-height:0;max-width:100%;object-fit:contain;flex:1}
+output{font-size:13px;margin-right:auto;white-space:pre-line}
+body:has(dialog[open]){overflow:hidden}
+@media(max-width:550px){
+  .grid,nav{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .grid .wide{grid-column:1/-1}
+  nav{gap:10px}
+  p{font-size:14px;margin-bottom:6px}
+  h1{margin-top:16px}
+}
+</style>
+</head>
+<body>
+<main>
+<header>
+  <strong><svg aria-hidden="true" width="26" height="26" viewBox="0 0 26 26"><path d="M3 10v7M10 3v20M16 6v14M23 11v5" fill="none" stroke-linecap="round" stroke-width="4" stroke="currentColor"/></svg>HNC</strong>
+  Chromium · 1,008 张截图
+</header>
+<h1>多尺寸截图对照</h1>
+<p>选择要比较的项目，再固定其他条件。点图放大，用箭头翻看同组截图。这里显示离线预览的静态画面，交互请打开 A 或 B 版 HTML。</p>
+<nav aria-label="对照选项"></nav>
+<h2 aria-live="polite"></h2>
+<section class="grid" aria-label="对照组"></section>
+<noscript>请在解压后打开 themes 和 focus 文件夹查看全部截图。</noscript>
+</main>
+<dialog aria-label="大图">
+  <form method="dialog">
+    <output></output>
+    <button type="button" aria-label="上一张" id="previous">‹</button>
+    <button type="button" aria-label="下一张" id="next">›</button>
+    <button aria-label="关闭" autofocus>×</button>
+  </form>
+  <img alt="">
+</dialog>
+<script>
+'use strict';
+// Copy beside the two check_matrix.py image directories, themes/ (A) and focus/ (B).
+const sets = {
+  group:{theme:'主题和布局',wall:'背景',size:'尺寸',mode:'明暗'},
+  theme:{focus:'B · 聚焦布局',liquid:'A · 标准布局',frosted:'经典毛玻璃',default:'极简精密',cyber:'赛博机甲',alpha2:'初代玻璃'},
+  wall:{canopy:'林间晴空',mountains:'雪山暮色',none:'默认背景',flat:'纯灰',clouds:'蓝天白云',
+    forest:'森林',night:'城市夜景',portrait:'人物',fern:'复杂纹理',grid:'黑白网格',bands:'彩色边缘',vivid:'高饱和度'},
+  size:{320:'320 × 720',360:'360 × 800',390:'390 × 844',412:'412 × 915',430:'430 × 932',915:'915 × 412',1024:'1024 × 768'},
+  mode:{dark:'深色',light:'浅色'}
+};
+const nav = document.querySelector('nav'), grid = document.querySelector('.grid');
+const dialog = document.querySelector('dialog'), enlarged = dialog.querySelector('img');
+const picks = {};
+let slides = [], current = 0;
+for (const [id,entries] of Object.entries(sets)) {
+  const label = document.createElement('label'), select = document.createElement('select');
+  label.textContent = id === 'group' ? '比较项目' : sets.group[id];
+  select.id = id;
+  for (const [key,name] of Object.entries(entries)) select.add(new Option(name,key));
+  select.onchange = render;
+  label.append(select);
+  nav.append(label);
+  picks[id] = select;
+}
+function render() {
+  const group = picks.group.value;
+  const keys = Object.keys(sets.group), fixed = keys.filter(k=>k !== group);
+  for (const k of keys) picks[k].parentElement.hidden = k === group;
+  const heading = fixed.map(k=>sets[k][picks[k].value]).join('  ·  ');
+  document.querySelector('h2').textContent = heading;
+  slides = [];
+  grid.replaceChildren();
+  for (const [key,label] of Object.entries(sets[group])) {
+    const get = k=>group === k ? key : picks[k].value;
+    const prefix = get('theme') === 'focus' ? 'focus/liquid' : 'themes/'+get('theme');
+    const src = [prefix,get('wall'),get('mode'),get('size')].join('-')+'.jpg';
+    const button = document.createElement('button'), title = document.createElement('span'), image = new Image();
+    image.src = src;
+    image.alt = heading;
+    [image.width,image.height] = sets.size[get('size')].split(' × ').map(Number);
+    if (image.width > image.height) button.className='wide';
+    title.textContent = label;
+    button.append(title,image);
+    grid.append(button);
+    const index = slides.push({src,label,heading})-1;
+    button.onclick=()=>{show(index);dialog.showModal()};
+  }
+}
+function show(index) {
+  current = (index+slides.length)%slides.length;
+  const {src,label,heading} = slides[current];
+  enlarged.src = src;
+  enlarged.alt = label+' '+heading;
+  dialog.querySelector('output').textContent = label+'   '+(current+1)+' / '+slides.length+'\n'+heading;
+}
+dialog.querySelector('#previous').onclick=()=>show(current-1);
+dialog.querySelector('#next').onclick=()=>show(current+1);
+dialog.onkeydown=event=>{
+  if (event.key==='ArrowLeft') show(current-1);
+  if (event.key==='ArrowRight') show(current+1);
+};
+dialog.onclose=()=>enlarged.removeAttribute('src');
+picks.size.value='390';
+render();
+</script>
+</body>
+</html>

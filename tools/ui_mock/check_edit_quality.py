@@ -5,6 +5,7 @@ Use --swiftshader only for locally built, trusted previews on a test host.
 """
 import argparse
 import json
+from datetime import datetime, timezone
 from pathlib import Path
 import shutil
 
@@ -108,7 +109,8 @@ def inspect_slider(page, width, height):
 
 
 def test(browser, path, dest, gpu):
-    page, errors = open_preview(browser, path.read_text(), scale=2, width=390, height=844)
+    page, errors = open_preview(browser, path.read_text(), scale=2, width=390, height=844,
+                                controlled_clock=True)
     wait(page, "HNCOptics.info.path==='webgl' && document.documentElement.dataset.wpReady==='1'")
     page.evaluate("setTheme('light'); setGlassTint(38); setWpBlur(0); setWpDim(0)")
     engine = 'webgpu' if gpu else 'webgl'
@@ -152,19 +154,23 @@ def test(browser, path, dest, gpu):
     # At the final value, use the "follow theme" action immediately.
     # If the radius is unchanged, there will be no new wallpaper upload
     # to trigger the last full-resolution paint.
-    report['same_radius']=page.evaluate("""async () => {
-        const paint=()=>new Promise(r=>requestAnimationFrame(r));
-        setWpBlur(6);
-        for(let j=0;j<4;j++) await paint();
-        setWpBlur(0,true);
-        for(let j=0;j<6 && HNCOptics.info.outputScale!==.42;j++) await paint();
+    # The triggering reset has to fit inside a 150 ms interval, even on
+    # a test host that takes longer than that to render a single frame.
+    moment=page.evaluate("Date.now()")/1000+2
+    page.clock.pause_at(datetime.fromtimestamp(moment,timezone.utc))
+    page.evaluate("setWpBlur(6)")
+    page.clock.run_for(80)
+    page.evaluate("setWpBlur(0,true)")
+    page.clock.run_for(64)
+    report['same_radius']=page.evaluate("""() => {
         const scale=HNCOptics.info.outputScale;
         resetWpBlur();
         return {scale,manual:S.wpBlurManual,radius:S.wpBlur};
     }""")
     assert report['same_radius']==dict(scale=.42,manual=False,radius=0), report['same_radius']
-    page.wait_for_timeout(360)
+    page.clock.run_for(360)
     assert page.evaluate(STATE)['outputScale']==1, page.evaluate(STATE)
+    page.clock.resume()
     report['same_radius_restored']=settled()
     # Simulate the visibility listener while a gesture is in flight.
     # Android OS background suspension still needs a real phone.

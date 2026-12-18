@@ -20,7 +20,7 @@ def launch(p):
     return p.chromium.launch(executable_path=shutil.which('chromium'), args=['--disable-dev-shm-usage'])
 
 
-def open_preview(browser, html, scale=1, width=390, height=844, freeze_time=None):
+def open_preview(browser, html, scale=1, width=390, height=844, freeze_time=None, *, controlled_clock=False):
     page = browser.new_page(viewport={'width':width,'height':height},device_scale_factor=scale,
                             is_mobile=True,has_touch=True,locale='zh-CN',offline=True)
     failures = []
@@ -33,9 +33,13 @@ def open_preview(browser, html, scale=1, width=390, height=844, freeze_time=None
             request.abort()
     page.route('**/*',local)
     page.set_default_timeout(40000)
-    # Freeze Date only for matched comparisons. Keep real RAF / animation
-    # timelines and all production timeouts running at the normal speed.
-    if freeze_time is not None:
+    # Only the interrupted-edit regression needs to step individual RAFs.
+    # Matched screenshots freeze Date alone and use real animation timelines.
+    if controlled_clock:
+        if freeze_time is not None:
+            raise ValueError('use either a fixed Date or a controllable clock')
+        page.clock.install()
+    elif freeze_time is not None:
         page.clock.set_fixed_time(datetime.fromtimestamp(freeze_time,timezone.utc))
     page.goto('https://review.invalid/')
     page.wait_for_selector('#dev-list .dev-h')

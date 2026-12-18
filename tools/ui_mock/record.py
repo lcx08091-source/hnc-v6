@@ -2,6 +2,7 @@
 Usage: python record.py /absolute/path/preview.html [/absolute/path/out.mp4] --wall lake.jpg
 Day/night and Alpha 2: python record.py preview.html output.mp4 --harmony --fps 30 --dpr 2
 Clear / Focus: python record.py offline.html clip.mp4 --review
+Paired navigation: python record.py offline.html rail.mp4 --rail-only --fps 60 --dpr 3
 Requires playwright, /usr/bin/chromium and ffmpeg. Playwright's clock advances
 at fixed intervals so CPU load on the render host cannot drop gesture samples.
 This recording shows the UI, not native GPU frame times.
@@ -26,12 +27,16 @@ parser.add_argument("--harmony", action="store_true",
                     help="record the layered walkthrough and Alpha 2 from an offline review with embedded wallpaper")
 parser.add_argument("--review", action="store_true",
                     help="capture the current layout with touch gestures and export the chapter positions")
+parser.add_argument("--rail-only", action="store_true",
+                    help="record just the first review gesture, for compare_motion.py")
 parser.add_argument("--fps", type=int, help="defaults to 30 with --harmony, otherwise 25")
 parser.add_argument("--dpr", type=float, help="defaults to 2 with --harmony, otherwise 1")
 parser.add_argument("--light", action="store_true", help="short trial with an abbreviated walkthrough")
 parser.add_argument("--tint", type=int, default=27)
 parser.add_argument("--dark", action="store_true")
 args = parser.parse_args()
+if args.rail_only:
+    args.review = True
 if args.review:
     args.harmony = True
 if args.fps is None:
@@ -278,6 +283,8 @@ with sync_playwright() as playwright:
             hold(.75)
             expect("S.page==='vector' && !L.down")
             end_chapter()
+            if args.rail_only:
+                return
             hold(.32)
             chapter(tag+' 换页', '拖回「设备」，观察选中位置和搜索入口。' if focus else
                     '拖回「设备」，留意图标随透镜经过依次变成实心。', (0, 622, 390, 844))
