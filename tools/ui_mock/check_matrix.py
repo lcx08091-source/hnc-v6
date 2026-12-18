@@ -16,8 +16,11 @@ PACKAGED = ['canopy','mountains']
 ROUTES = ['devices','apps','vector','stats','settings']
 
 
-def launch(p):
-    return p.chromium.launch(executable_path=shutil.which('chromium'), args=['--disable-dev-shm-usage'])
+def launch(p, *, no_webgl=False):
+    flags=['--disable-dev-shm-usage']
+    if no_webgl:
+        flags.append('--disable-webgl')
+    return p.chromium.launch(executable_path=shutil.which('chromium'), args=flags)
 
 
 def open_preview(browser, html, scale=1, width=390, height=844, freeze_time=None, *, controlled_clock=False):
@@ -107,6 +110,22 @@ def check(page, expected=None):
     }''', expected)
 
 
+def wait_for_device_layout(page):
+    """A resize mounts the desktop inspector, then runs its entrance animation.
+
+    Let the actual transition finish. The network graphs and the scanning status
+    indicators may animate indefinitely, so don't wait for a globally idle page.
+    """
+    page.wait_for_function("""() => {
+        const side = document.querySelector('#dev-side');
+        if (!wide()) return !side;
+        const pane = side?.firstElementChild;
+        return !!pane && Number(getComputedStyle(pane).opacity) === 1 &&
+            !pane.getAnimations().some(a => a.animationName === 'swap' &&
+                (a.pending || a.playState === 'running'));
+    }""")
+
+
 def run(args):
     folder=args.output
     folder.mkdir(exist_ok=True,parents=True)
@@ -124,6 +143,7 @@ def run(args):
                     for w,h in SIZES:
                         page.set_viewport_size({'width':w,'height':h})
                         page.wait_for_timeout(440 if skin=='liquid' else 280)
+                        wait_for_device_layout(page)
                         name=f'{skin}-{scene}-{mode}-{w}'
                         page.screenshot(path=folder/(name+'.jpg'),quality=91)
                         flags=check(page,skin)

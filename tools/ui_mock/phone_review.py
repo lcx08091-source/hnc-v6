@@ -46,6 +46,11 @@ footer{
 .motion img{width:304px;border-radius:7px}
 .motion figcaption,.recipes figcaption{display:block;margin:0;width:116px}
 .motion span,.recipes span{display:block;margin-top:3px}
+.reference{gap:5px}
+.reference img{width:326px}
+.reference figcaption{width:95px}
+.reference figure:nth-child(odd){color:var(--accent)}
+.reference figure:nth-child(2n + 3){margin-top:14px}
 .recipes{gap:18px}
 .recipes img{width:285px;height:148px;object-fit:cover;object-position:50% 14%}
 .recipes figcaption{width:125px;font-size:16px}
@@ -59,7 +64,7 @@ footer{
 .notes b{display:block;color:var(--ink);font-size:15px;margin-bottom:4px}
 """
 
-def build(gallery, lift):
+def build(gallery, lift, reference_bars=None):
     def image(file,alt):
         data=b64encode(file.read_bytes()).decode('ascii')
         return f'<img alt="{escape(alt)}" src="data:image/png;base64,{data}">'
@@ -92,6 +97,17 @@ def build(gallery, lift):
         pair(('before/dark-devices','上版','全域玻璃'),
              ('pages/focus-dark-devices','B　聚焦布局','分层玻璃')),
         'B 默认让列表保持实底，长时间读数字时背景不会干扰行文。喜欢透出照片，可以保留聚焦布局，单独改为全域玻璃。',True)
+
+    if reference_bars:
+        # Use explicitly selected bar crops only. Don't embed a personal video
+        # or capture the contents of other applications in the review.
+        samples=[('lift','按住首项'),('last','移到末项'),('between','停在两项间')]
+        pairs=''.join(figure(key,'参考录屏',name,folder=reference_bars)+
+                      figure(key,'HNC · B',name,folder=lift) for key,name in samples)
+        add('动作参考','从四项到五项',
+            '对照录屏和 B 的三个停点。先看透镜能否抬出底栏，再看末端与搜索钮的间距，最后看镜片两侧的图标。',
+            '<main class="motion reference">'+pairs+'</main>',
+            '两组底栏截图等比缩放，按相近动作配对。HNC 多一项，透镜随每格的宽度调整，搜索钮单独响应点击。')
 
     stops=[('rest','静止','保留当前选中项'),('lift','按下','透镜越过轨道边缘'),
            ('between','停在两项之间','两侧符号同时入镜'),('across','向右滑','图标仍在原位'),
@@ -199,8 +215,10 @@ if __name__=='__main__':
     for field in ('gallery','lift','output'):
         parser.add_argument(field,type=Path)
     parser.add_argument('--proofs',type=Path)
+    parser.add_argument('--reference-bars',type=Path,
+                        help='optional private folder with lift, last, between PNG crops of the reference bar')
     args=parser.parse_args()
-    html=build(args.gallery,args.lift)
+    html=build(args.gallery,args.lift,args.reference_bars)
     with sync_playwright() as pw:
         chromium=launch(pw)
         print_pdf(chromium,html,args.output,args.proofs)

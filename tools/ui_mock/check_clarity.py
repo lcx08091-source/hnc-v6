@@ -9,6 +9,7 @@ import base64
 import json
 from pathlib import Path
 
+from PIL import Image, ImageChops, ImageFilter, ImageStat
 from playwright.sync_api import sync_playwright
 
 from check_matrix import launch, ROUTES
@@ -19,6 +20,33 @@ A = ['standard','full','light','canopy',0,0,0]
 B = ['focus','controls','dark','mountains',38,0,4]
 STATE = """() => [document.documentElement.dataset.layout,
  document.documentElement.dataset.lgScope,S.theme,S.wpId,S.glassTint,S.wpBlur,S.wpDim]"""
+
+
+def measure_wallpaper(folder):
+    """Measure texture in actual captures, away from the text and the glass.
+
+    Both review files open on photos. Sampling the 10 px gutters avoids
+    treating the chart, status bar and nav ink as 'restored' texture.
+    """
+    sides=[(0,72,10,736),(380,72,390,736)]
+    observations={}
+    for name in ('A','B'):
+        samples={}
+        for scene in ('open','muted','restored'):
+            with Image.open(folder/(name+'-'+scene+'.png')) as im:
+                assert im.size==(390,844), im.size
+                values=[]
+                for box in sides:
+                    band=im.crop(box).convert('L')
+                    low=band.filter(ImageFilter.GaussianBlur(2))
+                    values.append(round(ImageStat.Stat(ImageChops.difference(band,low)).mean[0],3))
+            samples[scene]=values
+        for first,muted,restored in zip(*samples.values()):
+            assert first>1 and restored>first*.85 and restored>muted*4, (name,samples)
+        observations[name]=samples
+    (folder/'detail.json').write_text(json.dumps(dict(gutters=sides,
+        metric='mean absolute grayscale detail vs Gaussian blur 2, range 0..255',
+        samples=observations),indent=2))
 
 
 def pair(browser, args, standalone=False, denied=False):
@@ -68,6 +96,8 @@ def pair(browser, args, standalone=False, denied=False):
         name = 'B' if index else 'A'
         first=ready()
         assert first==expected, (mode,name,first)
+        if args.no_webgl:
+            wait(page,"HNCOptics.info.path==='native'")
         shot(name+'-open')
         assert page.locator('#dev-list .dev-h').count()>16
         if standalone:
@@ -149,6 +179,8 @@ def pair(browser, args, standalone=False, denied=False):
             assert page.evaluate('!!S.wpSessionOnly')
     assert not errors,errors
     page.context.close()
+    if not standalone:
+        measure_wallpaper(folder)
     (folder/'report.json').write_text(json.dumps(report,indent=2))
     print('PASS',mode,len(report),'captures',flush=True)
 
@@ -158,9 +190,10 @@ if __name__=='__main__':
     for arg in ('standard','focus','out'):
         parser.add_argument(arg,type=Path)
     parser.add_argument('--file',action='store_true',help='Navigate to file URLs where permitted by browser policy')
+    parser.add_argument('--no-webgl',action='store_true',help='Assert the native backdrop path without a WebGL context')
     args=parser.parse_args()
     with sync_playwright() as p:
-        browser=launch(p)
+        browser=launch(p,no_webgl=args.no_webgl)
         try:
             pair(browser,args,standalone=True)
             pair(browser,args)
