@@ -65,11 +65,15 @@ var LS = {
   del: function (k) { delete _memLS[k]; try { localStorage.removeItem(k); } catch (_) {} }
 };
 // A layout is a view of the Liquid theme, never a different device policy.
-function focusLayout() {
+function liquidLayout() {
   var root = typeof document !== 'undefined' && document.documentElement;
-  return !!(root && root.getAttribute && root.getAttribute('data-layout') === 'focus' &&
-    root.getAttribute('data-glass') === 'liquid');
+  if (!root || !root.getAttribute || root.getAttribute('data-glass') !== 'liquid') return 'standard';
+  var choice = root.getAttribute('data-layout');
+  return choice === 'focus' || choice === 'fusion' ? choice : 'standard';
 }
+// Both compact presentations share navigation, row editors and draft state.
+function focusLayout() { return liquidLayout() !== 'standard'; }
+function fusionLayout() { return liquidLayout() === 'fusion'; }
 function normLgVariant(v) {
   return (v === 'prism' || v === 'dew' || v === 'pure') ? v : 'pure';
 }

@@ -375,19 +375,38 @@ function focusLocalApps(rows, attr) {
       '<input id="app-q" type="search" aria-label="搜索本机应用、包名或 UID" placeholder="应用名称、包名或 UID" value="' + esc(S.appQ || '') + '" autocomplete="off"></label>';
 }
 
-function appsHeroHtml() {
+function appsOverview() {
   var rows = appRows(), active = rows.filter(function (r) { return num(r.a.active_conns) > 0; }).length;
   var au = S.appUsage && S.appUsage[1] && S.appUsage[1].d;
   var hsAppCnt = au && au.ok !== false && (au.history_status ? au.history_status === 'available' : au.readable !== false) && Array.isArray(au.by_app) ? au.by_app.filter(function (a) { return a && typeof a.id === 'string' && a.id && a.id.charAt(0) !== '_'; }).length : '—';
   var pend = rulesPendingCount();
-  var attr = selfAttribution(), capNow = attr.complete;
+  var attr = selfAttribution();
   if (!attr.complete) active = '—';
+  return { active: active, total: rows.length, hsAppCnt: hsAppCnt, pend: pend, attr: attr };
+}
+
+// 融合布局中，概览数值同时是分段控件的标题。刷新只写数值，保留拖动中的透镜。
+function appSwitchValues() {
+  var summary = appsOverview();
+  return { active: summary.hsAppCnt, local: summary.active, rules: summary.pend };
+}
+function appOverviewSwitch(current) {
+  var values = appSwitchValues();
+  var tabs = [['active', '热点今日应用'], ['local', '本机活跃应用'], ['rules', '待确认规则']].map(function (tab) {
+    return [tab[0], '<span class="num">' + values[tab[0]] + '</span><span>' + tab[1] + '</span>'];
+  });
+  return '<div class="fd-hero fd-tabs">' + seg('apps-sub', tabs, current, 'small') + '</div>';
+}
+
+function appsHeroHtml() {
+  var summary = appsOverview(), active = summary.active, hsAppCnt = summary.hsAppCnt, pend = summary.pend;
+  var attr = summary.attr, capNow = attr.complete;
   var st = [attr.label, capNow ? 'var(--badge-ok)' : 'var(--text-3)'];
   var foot = '热点 DPI · ' + dpiObservation().label + ' · 自训工作台位于「分析 → DPI 与自训」';
 
   return '<div class="glass ahero"><div class="stats">' +
       '<div><div class="l">热点今日应用</div><div class="v num">' + hsAppCnt + '</div></div><div class="hero-div"></div>' +
-      '<div class="press" data-apps-host-jump="live" role="button" tabindex="0" title="点击打开本机守护实时管控" style="cursor:pointer"><div class="l">本机活跃应用</div><div class="v num">' + active + (rows.length > active ? '<small style="font-size:12px;color:var(--text-3)"> / ' + rows.length + '</small>' : '') + '</div></div><div class="hero-div"></div>' +
+      '<div class="press" data-apps-host-jump="live" role="button" tabindex="0" title="点击打开本机守护实时管控" style="cursor:pointer"><div class="l">本机活跃应用</div><div class="v num">' + active + (summary.total > active ? '<small style="font-size:12px;color:var(--text-3)"> / ' + summary.total + '</small>' : '') + '</div></div><div class="hero-div"></div>' +
       '<div><div class="l">待确认新规则</div><div class="v num" style="color:' + (pend ? 'var(--orange)' : 'var(--text-1)') + '">' + pend + '</div></div><div class="hero-div"></div>' +
       '<div class="press" data-apps-host-jump="live" role="button" tabindex="0" title="实时网速 · 后台耗电耗流 · 本机防火墙" style="cursor:pointer"><div class="l">本机归因</div><div class="v" style="color:' + st[1] + '">' + st[0] + '</div></div></div>' +
       '<div class="foot2"><span class="breathe' + (capNow ? '' : ' off') + '"></span><span>' + foot + '</span></div></div>';
@@ -399,7 +418,12 @@ function paintAppsObservation() {
   if (!sub) return;
   var top = page.scrollTop;
   if (hero) morphOuter(hero, appsHeroHtml());
-  if (focusLayout()) {
+  if (fusionLayout()) {
+    var values = appSwitchValues();
+    $$('.fd-tabs button[data-v]', page).forEach(function (button) {
+      setReading($('.num', button), String(values[button.dataset.v]));
+    });
+  } else if (focusLayout()) {
     var label = $('#p-apps [data-seg="apps-sub"] [data-v="rules"]');
     var pend = rulesPendingCount();
     if (label) setReading(label, '规则' + (pend ? ' · ' + pend : ''));
@@ -427,7 +451,8 @@ function renderApps(anim1) {
     [['active', '活跃应用'], ['rules', '应用规则中心' + badge]];
   var current = focused && S.appsSub === 'active' && S.appsScope === 'local' ? 'local' : S.appsSub;
   // 用 section 分隔内容与 div[data-seg=apps-sub] 的 morph 键，保住表单草稿及合并状态。
-  var h = '<div class="wrap">' + (focused ? '' : appsHeroHtml()) + seg('apps-sub', tabs, current) +
+  var header = fusionLayout() ? appOverviewSwitch(current) : (focused ? '' : appsHeroHtml()) + seg('apps-sub', tabs, current);
+  var h = '<div class="wrap">' + header +
     '<section class="' + (focused ? 'focus-surface focus-data' : 'subview') + '" id="apps-sub">' + appsSub() + '</section></div>';
 
   var p = $('#p-apps');

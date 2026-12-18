@@ -1,14 +1,23 @@
-/* The primary segmented control belongs to the wallpaper. Beneath it
-   each data view is one reading surface with keyboard-accessible sections. */
-[data-layout=focus][data-glass=liquid] .focus-data {
+/* Shared reading layout. Fusion lifts just the live summary off the
+   reading surface so charts and long lists stay clear over a photo. */
+:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid] .focus-data {
   --fd-gutter: clamp(14px,4.6vw,24px);
   --divider: var(--focus-line);
   --text-3: var(--focus-muted);
   min-width: 0;
-  padding: 14px var(--fd-gutter);
   overflow-wrap: anywhere;
 }
-[data-layout=focus][data-glass=liquid] .focus-data .glass:not(.seg) {
+.focus-data.focus-surface,
+.fd-stack > :is(.fd-hero,.fd-reader) {
+  padding: 14px var(--fd-gutter);
+  min-width: 0;
+}
+.fd-stack {
+  display: grid;
+  grid-template-columns: minmax(0,1fr);
+  gap: var(--space,12px);
+}
+:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid] .focus-data .glass:not(.seg) {
   background: none;
   box-shadow: none;
   border-radius: 0;
@@ -90,6 +99,31 @@
 .focus-data .fd-fold .sni-title { display: none }
 
 /* Hotspot and phone applications */
+[data-glass=liquid] .fd-tabs .seg.small {
+  padding: 5px;
+  border-radius: inherit;
+  background: none;
+}
+[data-glass=liquid] .fd-tabs .seg .thumb {
+  inset-block: 5px;
+  border-radius: calc(var(--focus-radius) - 5px);
+}
+[data-glass=liquid] .fd-tabs .seg button {
+  height: 62px;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  font-size: 12px;
+}
+.fd-tabs button > span { pointer-events: none }
+.fd-tabs .num { font-size: 23px; font-weight: 620; line-height: 1.1 }
+[data-theme=dark][data-glass=liquid] .fd-tabs .seg.small {
+  --lg-thumb: rgb(141 199 255/.31);
+  --lg-thumb-ink: #fff;
+}
 .focus-data .fd-total { margin-block: 10px 18px; align-items: center }
 .focus-data .fd-total > .num:first-child {
   font-size: clamp(32px,9.5vw,42px);
@@ -178,6 +212,10 @@
 .focus-data .sni-row[data-apex] .btn { min-height: 40px }
 
 /* Billing and the scrubber for hourly and daily network usage */
+.fd-stack > .fd-hero { --focus-line: var(--divider) }
+.fd-stack .fd-breakdown:last-child { margin-bottom: 4px }
+.fd-stack > .fd-plan { padding-top: 5px }
+.fd-stack #pu-folds > .fd-fold:first-child { border-top: 0 }
 .focus-data .fd-period { flex-wrap: nowrap; gap: 6px }
 .focus-data .fd-period h2 { flex: none }
 .focus-data .fd-period .seg { flex: 1; min-width: 0; max-width: 264px }
@@ -232,6 +270,8 @@
   :root:not(.calm) .focus-data .fd-col { transition: opacity .1s }
 }
 .focus-data .fd-col i:last-child { border-radius: 3px 3px 0 0 }
+.fd-stack .fd-col:not(.on) { opacity: .88 }
+.fd-stack .fd-col.on { --fd-hotspot: var(--line-in); --fd-cell: var(--line-out) }
 .focus-data .fd-col.on { opacity: 1 }
 .focus-data .fd-col.on::after {
   content: "";
@@ -367,6 +407,9 @@
 .focus-data .fd-count .l { color: var(--focus-muted); font-size: 12px; margin-top: 4px }
 
 /* Recognition and diagnostics */
+.fd-stack .fd-hero .dpihero { --text-3: var(--readout) }
+.fd-stack .fd-reader .fd-studio { border-top: 0 }
+.fd-stack .fd-reader .fd-studio .fd-title { margin-top: 0 }
 .focus-data .dpihero { padding: 0 }
 .focus-data .dpihero .l { font-size: 12px; font-weight: 500 }
 .focus-data .dpihero .top { flex-direction: row-reverse; margin: 10px 0 }

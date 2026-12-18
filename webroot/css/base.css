@@ -886,7 +886,7 @@ button[disabled],.btn[disabled]{opacity:.45;pointer-events:none}
 @media (min-width:900px) {
   /* The keyboard hides the dock. Reserving its space on a short search
      result pushes the sticky detail header above the visible page. */
-  :root[data-layout=focus][data-glass=liquid].ime-open #p-devices {
+  :root:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid].ime-open #p-devices {
     padding-bottom:calc(8px + env(safe-area-inset-bottom,0px));
     scroll-padding-bottom:calc(8px + env(safe-area-inset-bottom,0px))
   }

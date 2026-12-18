@@ -1,18 +1,18 @@
 /* HNC · Liquid / focus */
-[data-layout=focus][data-glass=liquid] {
+:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid] {
   --focus-paper: #fbfcfe;
   --focus-muted: #585f69;
   --focus-line: rgb(32 44 65 / .115);
   --focus-fill: #eef1f5;
   --focus-radius: calc(28px * var(--radius-factor,1));
 }
-[data-layout=focus][data-glass=liquid][data-theme=dark] {
+:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid][data-theme=dark] {
   --focus-paper: #1c1d20;
   --focus-muted: #b7bbc4;
   --focus-line: rgb(220 232 248 / .14);
   --focus-fill: #2a2c31;
 }
-[data-layout=focus][data-glass=liquid] .focus-surface {
+:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid] .focus-surface {
   background: var(--focus-paper);
   color: var(--text-1);
   border-radius: var(--focus-radius);
@@ -20,18 +20,18 @@
 
 /* The graph sits on the scene. Its contrast wash travels with the graph
    and fades into the upper margin, leaving the rest of the photo intact. */
-[data-layout=focus][data-glass=liquid] .page {
+:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid] .page {
   --page-pad: clamp(9px,2.7vw,18px);
   --space: 12px;
   padding-top: 13px;
 }
-[data-layout=focus][data-glass=liquid] .page::before {
+:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid] .page::before {
   font-size: clamp(27px,7.8vw,34px);
   padding-left: 10px;
   margin-bottom: 16px;
 }
-[data-layout=focus][data-glass=liquid] #p-devices {--page-pad:clamp(11px,3.85vw,19px)}
-[data-layout=focus][data-glass=liquid] #lgd-badge {
+:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid] #p-devices {--page-pad:clamp(11px,3.85vw,19px)}
+:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid] #lgd-badge {
   width:8px;height:8px;min-width:0;top:1px;right:3px;padding:0;
   overflow:hidden;color:transparent
 }
@@ -67,7 +67,7 @@
   backdrop-filter:blur(1.1px);
   mask-image:linear-gradient(transparent,black 22%,black 87%,transparent)
 }
-[data-layout=focus][data-glass=liquid]:is([data-wp-ready][data-lg-monitor=light],:not([data-wp-ready])[data-theme=light]) .focus-monitor {
+:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]:is([data-wp-ready][data-lg-monitor=light],:not([data-wp-ready])[data-theme=light]) .focus-monitor {
   --readout:var(--text-1);--subtle:var(--text-2);--hairline:var(--focus-line);
   --divider:var(--focus-line);--line-in:var(--rx);--line-out:var(--tx);
   --ink-brand:var(--blue);--card-solid:#f8fbff;--monitor-wash:255 255 255;
@@ -113,7 +113,7 @@
   .focus-monitor::before {inset:0;border-radius:var(--focus-radius);background:rgb(var(--monitor-wash) / var(--monitor-opacity));mask-image:none}
 }
 @media(max-height:500px) {
-  [data-layout=focus][data-glass=liquid] .page {padding-top:8px}
+  :is([data-layout=focus],[data-layout=fusion])[data-glass=liquid] .page {padding-top:8px}
   [data-glass=liquid] .focus-monitor {padding-block:6px}
   [data-glass=liquid] .focus-monitor .net-rates {--rate-size:31px;margin-block:4px}
   .focus-monitor .net-label {font-size:12px}
@@ -140,15 +140,15 @@
 
 /* The paper joining title, search, batch controls and rows is a single
    sampling window in full-glass mode. Rows never carry their own filter. */
-[data-layout=focus][data-glass=liquid][data-lg-scope=full],
-[data-layout=focus][data-glass=liquid][data-lg-scope=full] #appearance-tint {
+:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid][data-lg-scope=full],
+:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid][data-lg-scope=full] #appearance-tint {
   --focus-tint:rgb(var(--glass-rgb) / clamp(.60,calc(var(--density) + .31),.96))
 }
-[data-layout=focus][data-glass=liquid][data-lg-scope=full] .focus-surface {
+:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid][data-lg-scope=full] .focus-surface {
   background:var(--edit-fill,var(--focus-tint));
   box-shadow:var(--lip),var(--shadow);
 }
-[data-layout=focus][data-glass=liquid][data-lg-scope=full] .focus-surface:not([data-refract]) {
+:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid][data-lg-scope=full] .focus-surface:not([data-refract]) {
   -webkit-backdrop-filter:var(--edit-micro,var(--read-blur));
   backdrop-filter:var(--edit-micro,var(--read-blur));
 }
@@ -186,6 +186,58 @@
   .focus-roster .batchbar .btns .btn {grid-column:span 1}
 }
 .roster-head {padding:13px calc(var(--gutter) - 4px) 4px var(--gutter)}
+/* The shortcut strip belongs to the reading surface. Its thumb uses the
+   same displacement and interrupted sweep as standard quick filters. */
+[data-layout=fusion] .roster-head {padding-top:9px}
+[data-layout=fusion] .roster-title {gap:1px}
+[data-layout=fusion] .roster-title h2 {font-size:20px;gap:6px}
+[data-layout=fusion] #roster-options {font-size:13px;padding-inline:6px;gap:4px}
+[data-layout=fusion] #roster-batch {color:var(--ink-brand);font-size:14px}
+[data-layout=fusion] #roster-batch[aria-pressed=true] {font-weight:700}
+[data-layout=fusion] .focus-roster .fusion-views {
+  --lg-thumb:var(--card-solid);
+  --lg-thumb-ink:var(--ink-brand);
+  display:grid;grid-template-columns:repeat(4,minmax(max-content,1fr));
+  background:var(--focus-fill);box-shadow:none;text-shadow:none;
+  -webkit-backdrop-filter:none;backdrop-filter:none;
+  border-radius:24px;min-height:43px;padding:4px;margin:6px 4px 5px 0
+}
+[data-layout=fusion][data-theme=dark] .fusion-views {--lg-thumb:#444750}
+[data-layout=fusion] .focus-roster .fusion-views .qpill {
+  min-width:0;min-height:35px;font-size:13px;gap:4px;padding:0 3px
+}
+[data-layout=fusion] .focus-roster .fusion-views .qpill:not(.on):not([data-over]) {
+  color:var(--focus-muted)
+}
+[data-layout=fusion] .focus-roster .fusion-views .qpill b {
+  display:block;font-size:12px;font-weight:580;font-variant-numeric:tabular-nums
+}
+[data-layout=fusion] .fusion-views .qpill-fill::before {
+  box-shadow:0 1px 4px rgb(13 29 52 / .11)
+}
+/* A short viewport has room for one toolbar, not two. Keep the search
+   field on its own line and leave the entire filter thumb reachable. */
+@media (min-width:600px) and (max-width:899px) and (max-height:500px) {
+  [data-layout=fusion] .focus-roster .roster-head {
+    display:grid;grid-template-columns:minmax(max-content,1fr) minmax(0,1.15fr);
+    align-items:center;column-gap:12px;padding:5px var(--gutter) 2px
+  }
+  [data-layout=fusion] .roster-search {grid-row:2;grid-column:1/-1}
+  [data-layout=fusion] .focus-roster .fusion-views {margin:0;grid-column:2;grid-row:1}
+  [data-layout=fusion] .roster-title h2 {font-size:18px}
+}
+@media (min-width:900px) and (max-height:500px) {
+  [data-layout=fusion] .focus-roster .roster-head {padding-block:3px 0}
+  [data-layout=fusion] .focus-roster .fusion-views {margin-block:1px 2px;min-height:38px;padding:3px}
+  [data-layout=fusion] .focus-roster .fusion-views .qpill {min-height:32px}
+}
+@media(max-width:360px) {
+  [data-layout=fusion] .roster-title h2 {font-size:18px}
+  [data-layout=fusion] .roster-title h2 .num {font-size:14px}
+  [data-layout=fusion] #roster-options {font-size:12px;padding-inline:2px}
+  [data-layout=fusion] #roster-batch {font-size:13px}
+  [data-layout=fusion] .focus-roster .fusion-views .qpill {font-size:12px;gap:3px;padding-inline:2px}
+}
 .roster-title,.roster-title button,.roster-title h2,.roster-panel-title,.roster-search,.roster-search label {
   display:flex;align-items:center
 }
@@ -218,23 +270,23 @@
 .roster-search>button {min-width:42px;min-height:44px;font:600 14px/1.4 var(--font);color:var(--ink-brand)}
 /* Only routes with a device list reserve a place next to the track. */
 #device-finder {display:none}
-[data-layout=focus][data-glass=liquid] {
+:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid] {
   --find-width:calc(var(--rail-h) + 9px);
   --dock-room:min(440px,calc(100% - 30px));
   --find-ease:320ms cubic-bezier(.22,.85,.2,1)
 }
 @media(max-width:350px) {
-  [data-layout=focus][data-glass=liquid] {--find-width:calc(var(--rail-h) + 7px);--dock-room:calc(100% - 20px)}
+  :is([data-layout=focus],[data-layout=fusion])[data-glass=liquid] {--find-width:calc(var(--rail-h) + 7px);--dock-room:calc(100% - 20px)}
 }
-[data-layout=focus][data-glass=liquid] #tabbar {
+:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid] #tabbar {
   width:var(--dock-room);
   transition:width var(--find-ease),left var(--find-ease)
 }
-[data-layout=focus][data-glass=liquid] #tabbar[data-has-search] {
+:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid] #tabbar[data-has-search] {
   left: calc((100% - var(--find-width)) * .5);
   width: calc(var(--dock-room) - var(--find-width));
 }
-[data-layout=focus][data-glass=liquid] #device-finder {
+:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid] #device-finder {
   position:fixed;z-index:61;
   bottom:calc(env(safe-area-inset-bottom,0px) + var(--rail-gap));
   right:calc((100% - var(--dock-room)) * .5);
@@ -271,7 +323,7 @@
 @media not (prefers-reduced-transparency:reduce) {
   /* A sliver of a rate between two round controls looks like a third badge.
      Soften only the exposed seam, preserving the real scrolling backdrop. */
-  [data-layout=focus][data-glass=liquid]:not(.lowfx) #tabbar[data-has-search]::before {
+  :is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]:not(.lowfx) #tabbar[data-has-search]::before {
     content:"";position:absolute;z-index:-1;pointer-events:none;
     width:64px;right:-36px;inset-block:-9px;
     -webkit-backdrop-filter:blur(4px);backdrop-filter:blur(4px);
@@ -290,7 +342,7 @@
     backdrop-filter:blur(calc(var(--microblur,1.6px) * .76)) var(--contact-lens,saturate(1.24))
   }
 }
-[data-layout=focus][data-glass=liquid] #device-finder:disabled {
+:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid] #device-finder:disabled {
   opacity:1;visibility:hidden;scale:.65;pointer-events:none;
   transition:scale var(--find-ease),visibility .18s
 }
@@ -298,11 +350,11 @@
 :root:is(.ime-open,[data-studying]) #device-finder {
   visibility:hidden;pointer-events:none;transition:none
 }
-[data-layout=focus][data-glass=liquid] #device-finder[aria-expanded=true] {color:var(--ink-brand)}
-:root[data-layout=focus][data-glass=liquid].calm :is(#device-finder,#tabbar){transition:none}
+:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid] #device-finder[aria-expanded=true] {color:var(--ink-brand)}
+:root:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid].calm :is(#device-finder,#tabbar){transition:none}
 :root.calm #device-finder::before,:root.calm #device-finder::after,:root.calm #device-finder>svg {transition:none}
 @media(prefers-reduced-motion:reduce){
-  [data-layout=focus][data-glass=liquid] :is(#device-finder,#tabbar),
+  :is([data-layout=focus],[data-layout=fusion])[data-glass=liquid] :is(#device-finder,#tabbar),
   #device-finder::before,#device-finder::after,#device-finder>svg {transition:none}
 }
 

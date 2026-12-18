@@ -1877,6 +1877,7 @@ function syncLookPicker() {
   $('#sheet .look-scope').hidden = style !== 'liquid';
   var layoutGroup = $('#sheet .look-layout');
   if (layoutGroup) layoutGroup.hidden = style !== 'liquid';
+  setReading($('#sheet [data-lg-scope-pick="controls"] small'), fusionLayout() ? '概览与控件透光' : '仅控件透光');
   $$('#sheet [data-layout-pick]').forEach(function (el) {
     el.setAttribute('aria-pressed', String(el.dataset.layoutPick === document.documentElement.dataset.layout));
   });
@@ -3608,12 +3609,26 @@ function showRollbackBanner(rb) {
 
   /* ── 2. 增强 visibleDevs 与快捷筛选胶囊栏 (.quick-pills) ── */
   function injectQuickPills() {
-    if (focusLayout()) { paintFocusRoster(); return; }
-    var searchEl = $('#p-devices .search');
-    if (!searchEl) return;
+    var fusion = fusionLayout();
+    if (focusLayout()) {
+      paintFocusRoster();
+      if (!fusion) return;
+    }
     var pills = deviceViewCounts(S.filter);
     var bar = $('#qpill-bar');
+    if (fusion) {
+      if (!bar) return;
+      // The last slot also shows a less common view chosen in the sheet.
+      // Keep its button mounted so the selection spring and keyboard focus
+      // survive count updates, searching and changes of time range.
+      var tail = S.qpill === 'sqm' || S.qpill === 'rmac' ? S.qpill : 'blocked';
+      pills = pills.filter(function (p) {
+        return p[0] === 'all' || p[0] === 'online' || p[0] === 'shaped' || p[0] === tail;
+      });
+    }
     if (!bar) {
+      var searchEl = $('#p-devices .search');
+      if (!searchEl) return;
       searchEl.insertAdjacentHTML('afterend','<div class="quick-pills" id="qpill-bar" role="group" aria-label="筛选设备"></div>');
       bar=$('#qpill-bar');
     }
@@ -3624,7 +3639,7 @@ function showRollbackBanner(rb) {
     if (bar.childElementCount!==pills.length) {
       bar.innerHTML=pills.map(function(p) {
         return '<button type="button" class="qpill press" data-qpill="'+p[0]+'">'+
-          '<span class="qpill-fill" aria-hidden="true"></span>'+p[1]+'<b></b></button>';
+          '<span class="qpill-fill" aria-hidden="true"></span>'+(fusion ? '<span class="qpill-label"></span>' : p[1])+'<b></b></button>';
       }).join('');
     }
     var previous=bar.querySelector('.qpill.on');
@@ -3634,6 +3649,10 @@ function showRollbackBanner(rb) {
     pills.forEach(function(p,i){
       var title=(p[0]==='sqm'?'低延迟优先或应用分流':p[1])+' '+p[2]+' 台';
       var btn=bar.children[i], selected=S.qpill===p[0];
+      if (fusion && btn.dataset.fusionView !== p[0]) {
+        btn.dataset.fusionView = btn.dataset.qpill = p[0];
+        setReading(btn.children[1], p[0] === 'sqm' ? '优先/分流' : p[0] === 'rmac' ? '随机 MAC' : p[1]);
+      }
       if (btn.title!==title) {
         btn.setAttribute('aria-label',title);
         btn.title=title;
@@ -3693,7 +3712,7 @@ function showRollbackBanner(rb) {
   function applySetSearch() {
     var q = (S.setQ || '').trim().toLowerCase();
     var rack = $('#p-settings .tool-rack'), empty = $('#set-empty');
-    var terms = {radio:'锁频 锁频段 锁频点 锁小区 锁pci 基站 邻区 频段锁定 小区锁定 信号 5g偏好 时延 4g切换 5g切换',notify:'消息 通知栏 提醒 shell',hotspot:'usb共享 usb自动共享 rps 热点增强 共享',look:'外观主题 自定义 强调色 配色 壁纸 深色 浅色 液态玻璃 分层玻璃 全域玻璃 毛玻璃 极简精密 赛博机甲 初代玻璃 alpha2'};
+    var terms = {radio:'锁频 锁频段 锁频点 锁小区 锁pci 基站 邻区 频段锁定 小区锁定 信号 5g偏好 时延 4g切换 5g切换',notify:'消息 通知栏 提醒 shell',hotspot:'usb共享 usb自动共享 rps 热点增强 共享',look:'外观主题 自定义 强调色 配色 壁纸 深色 浅色 液态玻璃 标准布局 聚焦布局 融合布局 分层玻璃 全域玻璃 毛玻璃 极简精密 赛博机甲 初代玻璃 alpha2'};
     if (rack) {
       rack.classList.toggle('searching', !!q);
       $$('[data-tool]',rack).forEach(function (b) {

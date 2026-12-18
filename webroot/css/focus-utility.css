@@ -1,7 +1,7 @@
 /* Liquid · 聚焦
    The settings search and guard selector are controls on the wallpaper.
    Each reading surface below owns its dividers and expandable rows. */
-[data-layout=focus][data-glass=liquid] :is(.focus-settings,.focus-guard) {
+:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid] :is(.focus-settings,.focus-guard) {
   --inset:clamp(15px,4.65vw,22px);
   --info-size:clamp(12px,3.2vw,13px);
 }
@@ -10,13 +10,13 @@
    regular view lays out the same children inside its existing grid. */
 .settings-anchor { display:contents }
 .focus-settings .set-top-bar {gap:0}
-[data-layout=focus][data-glass=liquid] .focus-settings { overflow:hidden;padding:8px 0 }
+:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid] .focus-settings { overflow:hidden;padding:8px 0 }
 /* The reading surface owns its control fill. Moving the glass slider
    should not animate the backgrounds of all twenty neighboring presets. */
-[data-layout=focus][data-glass=liquid][data-lg-scope=controls] .focus-settings {
+:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid][data-lg-scope=controls] .focus-settings {
   --card-2:var(--focus-fill)
 }
-[data-layout=focus][data-glass=liquid] #p-settings .focus-settings :is(.tool-rack,.scard-stack,.set-lv-sec) {
+:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid] #p-settings .focus-settings :is(.tool-rack,.scard-stack,.set-lv-sec) {
   background:none;
   border-radius:0;
   box-shadow:none;
@@ -24,37 +24,42 @@
   -webkit-backdrop-filter:none;
   backdrop-filter:none
 }
-[data-layout=focus] #p-settings .focus-settings .set-lv-sec { padding-bottom:7px }
-[data-layout=focus] #p-settings:has(.focus-settings .tool-rack.searching) .hnc-build-wm { display:none }
+:is([data-layout=focus],[data-layout=fusion]) #p-settings .focus-settings .set-lv-sec { padding-bottom:7px }
+:is([data-layout=focus],[data-layout=fusion]) #p-settings:has(.tool-rack.searching) .hnc-build-wm { display:none }
+/* The launcher is a sibling of the editor in the hybrid layout. */
+#p-settings .tool-rack.fd-hero {--shortcut-inset:8px;--ui-muted:var(--subtle)}
+#p-settings .tool-rack.fd-hero + .focus-settings .set-top-meta {padding-top:5px}
+.tool-rack.fd-hero.searching + .focus-settings .set-top-meta,
+.tool-rack.fd-hero.searching + .focus-settings:not(:has(.set-lv-sec:not([hidden]),#set-empty:not([hidden]))) {display:none}
 /* Restore full descriptions in results, including matching sublabels. */
-[data-layout=focus][data-glass=liquid] #p-settings .focus-settings .tool-rack:not(.searching) {
-  padding:4px;
+:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid] #p-settings .tool-rack:not(.searching) {
+  padding:var(--shortcut-inset,4px);
   grid-template-columns:repeat(4,minmax(0,1fr))
 }
-.focus-settings .tool-rack:not(.searching) button:not([hidden]) {
+:is(.focus-settings .tool-rack,.tool-rack.fd-hero):not(.searching) button:not([hidden]) {
   grid-template-columns:minmax(0,1fr);
   justify-items:center;
   gap:6px;
   padding:9px 0;
   font:550 13px/1.4 var(--font)
 }
-.focus-settings .tool-rack:not(.searching) button::before,
-.focus-settings .tool-rack:not(.searching) :is(.tool-arrow,small) { display:none }
-.focus-settings .tool-rack:not(.searching) svg:first-child { width:24px;height:24px;grid-row:1 }
-.focus-settings .tool-rack:not(.searching) .tool-name { margin-inline:-12px;text-align:center;text-wrap:balance }
+:is(.focus-settings .tool-rack,.tool-rack.fd-hero):not(.searching) button::before,
+:is(.focus-settings .tool-rack,.tool-rack.fd-hero):not(.searching) :is(.tool-arrow,small) { display:none }
+:is(.focus-settings .tool-rack,.tool-rack.fd-hero):not(.searching) svg:first-child { width:24px;height:24px;grid-row:1 }
+:is(.focus-settings .tool-rack,.tool-rack.fd-hero):not(.searching) .tool-name { margin-inline:-12px;text-align:center;text-wrap:balance }
 @media (max-width:340px) {
-  .focus-settings .tool-rack:not(.searching) .tool-name { font-size:12px }
+  :is(.focus-settings .tool-rack,.tool-rack.fd-hero):not(.searching) .tool-name { font-size:12px }
 }
 .focus-settings :is(.tool-rack.searching,.set-top-meta) { border-bottom:1px solid var(--focus-line) }
 .focus-settings .set-top-meta { padding:0 var(--inset) 10px;gap:12px }
-[data-layout=focus][data-glass=liquid] .focus-settings .set-top-meta .linkish {
+:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid] .focus-settings .set-top-meta .linkish {
   padding:0;
   box-shadow:none;
   border-radius:0;
   background:none;
   color:var(--ink-brand)
 }
-[data-layout=focus][data-glass=liquid] .focus-settings .set-top-meta .seg {
+:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid] .focus-settings .set-top-meta .seg {
   -webkit-backdrop-filter:none;
   backdrop-filter:none;
   background:var(--focus-fill);
@@ -67,7 +72,7 @@
   margin:0;
   padding:17px var(--inset) 4px
 }
-[data-layout=focus][data-glass=liquid] .focus-settings .scard-stack .scard-h {
+:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid] .focus-settings .scard-stack .scard-h {
   min-height:52px;
   padding:10px var(--inset);
   gap:11px
@@ -82,7 +87,7 @@
 .focus-settings .scard-stack>.scard:not([hidden])~.scard::before { left:calc(var(--inset) + 38px) }
 .focus-settings .scard:not(.open) .scard-h small { display:none }
 .focus-settings .scard:has(.scard-h>.badge:is(.b-warn,.b-red)) .scard-h small,
-.focus-settings:has(.tool-rack.searching) .set-lv-sec .scard-h small { display:block }
+#p-settings:has(.tool-rack.searching) .focus-settings .set-lv-sec .scard-h small { display:block }
 .focus-settings .set-lv-sec:not([hidden]) ~ .set-lv-sec { border-top:1px solid var(--focus-line) }
 .focus-settings .scard-stack > .scard.open { background:var(--focus-fill) }
 .focus-settings .scard-stack > .scard.open > .fold { background:var(--focus-paper) }
@@ -94,7 +99,7 @@
   border-radius:var(--focus-radius)
 }
 @media (min-width:760px) {
-  .focus-settings .tool-rack:not(.searching) button:not([hidden]) {
+  :is(.focus-settings .tool-rack,.tool-rack.fd-hero):not(.searching) button:not([hidden]) {
     grid-template-columns:auto auto;
     justify-content:center;
     gap:17px
@@ -266,7 +271,7 @@
 .focus-rules .focus-disclosure+.focus-disclosure { border-top:1px solid var(--focus-line) }
 .focus-rules .v6-scard-body { padding:6px var(--inset) 16px;border:none }
 .focus-rules .focus-disclosure .fold>div>.note { margin:10px var(--inset) }
-[data-layout=focus][data-glass=liquid] .focus-rules>[data-mkey=v6-exp-lat] {
+:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid] .focus-rules>[data-mkey=v6-exp-lat] {
   padding:15px var(--inset) 20px;
   border-radius:0;
   background:none;
@@ -393,7 +398,7 @@
 @media (min-width:640px) {
   .focus-guard .v6-ov-cell + .v6-ov-cell { padding-left:14px;border-left:1px solid var(--focus-line) }
 }
-[data-layout=focus][data-glass=liquid] .focus-guard .scard.glass {
+:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid] .focus-guard .scard.glass {
   background:none;
   border:none;
   border-radius:0;

@@ -87,9 +87,19 @@ function renderStats(anim1) {
   var old = $('#aseg-body');
   var switching = old && old.classList.contains('focus-data') !== focusLayout();
   var draft = switching ? $$('.pu-sim-editor input[data-dirty="1"]', old) : [];
+  // 诊断表单在三种版式中分属不同的父节点，保留手填时间、备注及正在加载的结果。
+  var changingLayout = old && (switching || old.classList.contains('fd-stack') !== fusionLayout());
+  var exportFold = changingLayout && S.aseg === 'dpi' && $('[data-foldkey="dpiexp"]', old);
   if (switching && S.puEditSlot && focusLayout()) S.open['fd-sims'] = true;
-  var h = '<div class="wrap">' + seg('aseg', [['stats', '流量账单'], ['dpi', 'DPI 与自训']], S.aseg) + '<div id="aseg-body" class="' + (focusLayout() ? 'focus-surface focus-data' : 'subview') + '">' + (S.aseg === 'stats' ? statsBody() : dpiBody()) + '</div></div>';
-  var p = $('#p-stats'); if (!anim1 && p.firstElementChild) morph(p, h); else p.innerHTML = h; placeSegs(p);
+  var bodyClass = fusionLayout() ? 'focus-data fd-stack' : focusLayout() ? 'focus-surface focus-data' : 'subview';
+  var h = '<div class="wrap">' + seg('aseg', [['stats', '流量账单'], ['dpi', 'DPI 与自训']], S.aseg) +
+    '<div id="aseg-body" class="' + bodyClass + '">' + (S.aseg === 'stats' ? statsBody() : dpiBody()) + '</div></div>';
+  var p = $('#p-stats'); if (!anim1 && p.firstElementChild) morph(p, h); else p.innerHTML = h;
+  if (exportFold) {
+    var slot = $('[data-foldkey="dpiexp"]', p);
+    if (slot && slot !== exportFold) slot.replaceWith(exportFold);
+  }
+  placeSegs(p);
   draft.forEach(function (input) {
     var next = document.getElementById(input.id);
     if (next && next !== input && next.defaultValue === input.defaultValue) {
@@ -250,7 +260,7 @@ function focusUsageOverview(totals, rows, sims, warn, sections) {
     plan.push(text);
     if (used >= warn || used >= 100) alarms.push(text + (used >= 100 ? ' 已达套餐上限' : ' 接近套餐上限'));
   });
-  return '<div class="fd-total fd-usage-total"><div class="num">' + selected[0] + ' <span>' + selected[1] + '</span></div>' +
+  var summary = '<div class="fd-total fd-usage-total"><div class="num">' + selected[0] + ' <span>' + selected[1] + '</span></div>' +
     '<div class="fd-total-label">蜂窝与 Wi-Fi 合计</div></div>' +
     focusTimeline(rows) +
     '<div class="fd-breakdown">' +
@@ -259,15 +269,16 @@ function focusUsageOverview(totals, rows, sims, warn, sections) {
       '<div><span>热点' + pct(shared) + '</span><b class="num">' + bytes(shared) + '</b></div>' +
     '</div>' +
     (alarms.length ? '<div class="note warn">' + alarms.join('<br>') + '</div>' : '') +
-    sections.warnings +
-    focusDataFold('fd-sims', '套餐用量与校准', plan.join(' · '), sections.billing) +
+    sections.warnings;
+  var folds = focusDataFold('fd-sims', '套餐用量与校准', plan.join(' · '), sections.billing) +
     focusDataFold('fd-sources', '流量来源', '蜂窝 · Wi-Fi · 热点', sections.sources);
+  return { summary: summary, folds: folds };
 }
 
-function puBodyHtml() {
+function puBodyParts() {
   var c = S.pu[S.puPeriod];
-  if (!c) return '<div class="note">加载中…</div>';
-  if (c.err) return '<div class="note ' + (/新版/.test(c.err) ? '' : 'err') + '">' + esc(c.err) + '</div>';
+  if (!c) return { summary: '<div class="note">加载中…</div>' };
+  if (c.err) return { summary: '<div class="note ' + (/新版/.test(c.err) ? '' : 'err') + '">' + esc(c.err) + '</div>' };
   var r = c.r || {}, cfg = r.config || {}, warn = num(cfg.warn_percent, 80), t = r.totals || {}, g = function (k) { return num(t[k] && t[k].total); };
   var cycStart = r.cycle_start_date ? md(r.cycle_start_date) : (r.cycle_start ? md(r.cycle_start) : '');
   var cycEnd = r.cycle_end_inclusive ? md(r.cycle_end_inclusive) : (r.cycle_end_date ? md(r.cycle_end_date, true) : (r.cycle_end ? md(num(r.cycle_end) - 1) : ''));
@@ -368,7 +379,7 @@ function puBodyHtml() {
       billing: cycle + (alert ? '' : calibration) + simCardsHtml
     });
   }
-  return cycle + calibration + simCardsHtml + extra + overview + split + chart + note;
+  return { summary: cycle + calibration + simCardsHtml + extra + overview + split + chart + note };
 }
 function puSetSummary() { var c = S.puCfg; if (!c) return ''; var a = ['每月 ' + num(c.billing_day, 1) + ' 号']; if (num(c.plan_sim1_gb)) a.push('卡1 ' + String(num(c.plan_sim1_gb)) + ' GB'); if (num(c.plan_sim2_gb)) a.push('卡2 ' + String(num(c.plan_sim2_gb)) + ' GB'); if (c.use_netstats === 'prefer') a.push('以系统为准'); else if (c.use_netstats === 'off') a.push('仅 HNC'); return a.join(' · '); }
 function puSetHtml() {
@@ -383,8 +394,17 @@ function puSetHtml() {
 }
 function paintPU() {
   // 切换时段时新数据还没回来 → 保留旧内容(变淡)而不是先换成「加载中…」再撑开, 避免整页上下跳; 回来后就地 morph
-  var b = $('#pu-body');
-  if (b) { var waiting = !S.pu[S.puPeriod] && b.querySelector('.pu-tiles'); b.style.opacity = waiting ? '.55' : ''; if (!waiting) morph(b, puBodyHtml()); }
+  var b = $('#pu-body'), folds = $('#pu-folds');
+  if (b) {
+    var waiting = !S.pu[S.puPeriod] && (folds || b).querySelector('.pu-tiles');
+    b.style.opacity = waiting ? '.55' : '';
+    if (folds) folds.style.opacity = b.style.opacity;
+    if (!waiting) {
+      var parts = puBodyParts();
+      morph(b, parts.summary);
+      if (folds) morph(folds, parts.folds || '');
+    }
+  }
   var ss = $('#pu-set-s'); if (ss) ss.textContent = puSetSummary();
   var st = $('#pu-set'); if (st && !st.contains(document.activeElement) && !st._filled) { morph(st, puSetHtml()); st._filled = true; placeSegs(st); }
 }
@@ -456,10 +476,23 @@ function afterAseg() {
   }
 }
 function statsBody() {
-  var focused = focusLayout();
+  var focused = focusLayout(), fusion = fusionLayout();
   var counters = '<div class="' + (focused ? 'fd-counters' : 'counters') + '">' + counts().map(function (c) { return '<div class="' + (focused ? 'fd-count' : 'glass counter') + '" data-optic="digit"><div class="n num" data-cnt>' + c[0] + '</div><div class="l">' + c[1] + '</div></div>'; }).join('') + '</div>';
   var period = seg('pu-period', [['cycle', '本期'], ['today', '今天'], ['7d', '7天'], ['30d', '30天']], S.puPeriod, 'small');
-  var plan = '<div class="' + (focused ? 'fd-plan' : 'glass pu') + '" data-mkey="phone-plan"><div id="pu-body"' + (focused ? '' : ' style="display:grid;gap:12px"') + '>' + puBodyHtml() + '</div><div class="pu-set dfold' + (S.open.puset ? ' open' : '') + '" data-foldkey="puset"><button class="ctrl-t dfold-h" data-act="fold" data-key="puset"><i style="background:var(--green)"></i><span class="dft">套餐与计费日</span><span class="dfs" id="pu-set-s">' + esc(puSetSummary()) + '</span>' + ico('chev', 'chev') + '</button><div class="fold"><div><div class="fold-in dfold-in" id="pu-set">' + puSetHtml() + '</div></div></div></div></div>';
+  var periodHeader = '<header class="fd-title fd-period"><h2>总用量</h2>' + period + '</header>';
+  // 计费编辑器保留相同的父节点和键，切换布局时只移动概览和图表。
+  var parts = puBodyParts();
+  var overview = '<div id="pu-body"' + (focused ? '' : ' style="display:grid;gap:12px"') + '>' + parts.summary + '</div>';
+  var folds = focused ? '<div id="pu-folds">' + (parts.folds || '') + '</div>' : '';
+  function planHtml(reports) {
+    var cls = fusion ? 'focus-surface fd-reader fd-plan' : focused ? 'fd-plan' : 'glass pu';
+    return '<div class="' + cls + '" data-mkey="phone-plan">' + (fusion ? '' : overview) + folds +
+      '<div class="pu-set dfold' + (S.open.puset ? ' open' : '') + '" data-foldkey="puset">' +
+        '<button class="ctrl-t dfold-h" data-act="fold" data-key="puset"><i style="background:var(--green)"></i>' +
+          '<span class="dft">套餐与计费日</span><span class="dfs" id="pu-set-s">' + esc(puSetSummary()) + '</span>' + ico('chev', 'chev') + '</button>' +
+        '<div class="fold"><div><div class="fold-in dfold-in" id="pu-set">' + puSetHtml() + '</div></div></div>' +
+      '</div>' + (reports || '') + '</div>';
+  }
   var source = '<div class="note" style="margin:2px 4px 10px">热点用量按可见的内核计数增量汇总，包含未识别应用。硬件分流或采样中断时可能漏计。</div>';
   var chart = '<div class="grid2"><div class="glass stat"><div class="l">今日下行</div><div class="v num"><span id="day-rx">—</span><span class="u">GB</span></div><div class="tr" id="day-rx-tr">&nbsp;</div></div>' +
       '<div class="glass stat"><div class="l">今日上行</div><div class="v num"><span id="day-tx">—</span><span class="u">GB</span></div><div class="tr" id="day-tx-tr">&nbsp;</div></div></div>' +
@@ -472,13 +505,15 @@ function statsBody() {
   var rank = '<div class="sec"><span>热点设备本月排行 <small>计费周期口径</small></span><span class="r rk-legend"><i class="rk-dot on"></i>在线 <i class="rk-dot off"></i>离线</span></div>' +
     '<div class="glass" id="pu-dev-rank"' + (focused ? '' : ' style="padding:12px 14px"') + '>' + hsMonthRankHtml() + '</div>';
   if (focused) {
-    return '<header class="fd-title fd-period"><h2>总用量</h2>' + period + '</header>' + plan +
+    var reports =
       '<section class="fd-history"><h2>热点趋势</h2>' + source + chart + detail + '</section>' +
       '<div class="fd-reports"><section class="fd-app-rank">' + breakdown + '</section>' +
       '<section class="fd-device-rank">' + counters + rank + '</section></div>';
+    if (fusion) return '<div class="fd-hero">' + periodHeader + overview + '</div>' + planHtml(reports);
+    return periodHeader + planHtml() + reports;
   }
   return counters + '<div class="sec"><span>本月流量 <small>本机 · 热点</small></span>' + period + '</div>' +
-    plan + source + chart + breakdown + detail + rank;
+    planHtml() + source + chart + breakdown + detail + rank;
 }
 var RANGE_DAYS = { today: 1, week: 7, month: 30 };
 S.appUsage = {};
@@ -782,14 +817,14 @@ function dpiMethodsHtml() {
 }
 
 function dpiBody() {
-  var intro = '<div id="dpi-hero"></div>' +
-    '<div id="dpi-studio-slot" style="margin-top:12px">' + (typeof selfStudioCardHtml === 'function' ? selfStudioCardHtml() : '') + '</div>';
+  var hero = '<div id="dpi-hero"' + (fusionLayout() ? ' class="fd-hero"' : '') + '></div>';
+  var studio = '<div id="dpi-studio-slot"' + (fusionLayout() ? '' : ' style="margin-top:12px"') + '>' + (typeof selfStudioCardHtml === 'function' ? selfStudioCardHtml() : '') + '</div>';
   var evaluation = (typeof evalFold === 'function' ? '<div class="glass rows" style="margin-bottom:12px">' + evalFold() + '</div>' : '');
   var hist = seg('hist', [[1, '今日'], [3, '3 天'], [7, '7 天']], S.dpiDays, 'small');
   var clients = seg('dflt', [['all', '全部'], ['active', '活跃'], ['high', '高置信']], S.dpiFilter, 'small');
   var exports = typeof exportDiagBoxHtml === 'function' ? exportDiagBoxHtml() : '';
   if (focusLayout()) {
-    return intro +
+    var details = studio +
       '<button type="button" class="fd-link press" data-act="go-rules-hub">应用规则中心' + ico('right') + '</button>' +
       '<section class="fd-insights">' +
         focusDataFold('fd-history', '热点应用流量历史', '今天 · 3 天 · 7 天', hist + '<div id="dpi-hist"></div>') +
@@ -801,8 +836,9 @@ function dpiBody() {
           '<div class="rows" id="dpi-status"></div><h3 class="fd-subtitle">五层被动感知 <small>只读</small></h3><div class="rows" id="dpi-probe"></div>' + dpiMethodsHtml()) +
         exports +
       '</section>';
+    return hero + (fusionLayout() ? '<div class="focus-surface fd-reader">' + details + '</div>' : details);
   }
-  return intro +
+  return hero + studio +
     '<button type="button" class="glass rules-hub-callout press" data-act="go-rules-hub">' +
       '<span class="rhc-main">' +
         '<span class="rhc-t">应用规则中心</span>' +

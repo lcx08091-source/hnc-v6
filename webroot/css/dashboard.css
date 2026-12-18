@@ -406,7 +406,7 @@
 .sheet :is(.look-modes,.look-tones) :is([aria-pressed=true],[aria-checked=true]) {
   background:var(--card-solid);box-shadow:0 1px 4px #18294020;color:var(--ink-brand)
 }
-.sheet .look-scope,.sheet .look-layout {--choices:2}
+.sheet .look-scope {--choices:2}
 .wall-state {
   display:flex;gap:8px;align-items:center;justify-content:space-between;
   font:500 12px/1.5 var(--font);color:var(--text-2);min-height:34px

@@ -1,7 +1,9 @@
-"""Offline touch, keyboard, and data-state checks for Focus Apps and Analytics.
+"""Offline touch, keyboard, and data-state checks for Focus and Fusion.
 
     node tools/ui_mock/build.js --sealed --layout=focus focus.html
     python tools/ui_mock/check_focus_data.py focus.html out/focus-data
+    node tools/ui_mock/build.js --sealed --layout=fusion fusion.html
+    python tools/ui_mock/check_focus_data.py fusion.html out/fusion-data
 
 Every size runs the interaction checks. A fresh page at the first size also
 runs the empty, partial, warning, expiry and accessible chart fixtures. The
@@ -11,7 +13,7 @@ import argparse
 import json
 from pathlib import Path
 
-from check_focus import CLOSED, DIALOG, IDLE, READY
+from check_focus import CLOSED, DIALOG, IDLE, READY, drag
 from check_matrix import launch, open_preview, sync_playwright
 
 
@@ -106,9 +108,10 @@ class Review:
     def drafts(self, label, selector, expected):
         # Run the same switch as the appearance panel without moving focus out
         # of the draft. Preview storage is deliberately not carried across runs.
-        for layout in ('standard', 'focus'):
+        layouts = ('standard', 'focus', 'fusion') if self.state['layout'] == 'fusion' else ('standard', 'focus')
+        for layout in layouts:
             self.evaluate('v => setLgLayout(v)', layout)
-            self.wait("v => focusLayout() === (v === 'focus')", arg=layout)
+            self.wait('v => liquidLayout() === v', arg=layout)
             if selector in ('#fw-pkg-apps', '#rules-text'):
                 generation = self.evaluate('api.writeGen')
                 selected = self.loc('[data-seg=apps-sub] button.on').get_attribute('data-v')
@@ -123,10 +126,43 @@ class Review:
                 values.append(self.loc(selector).get_attribute('data-needs-merge'))
             self.verify(label + ' · ' + layout, values == expected, values)
 
+    def fusion_surface(self, name, summary, reader):
+        if self.state['layout'] != 'fusion':
+            return
+        result = self.evaluate("""([summary, reader]) => {
+            const route = $('.page.on'), hero = $('.fd-hero', route), detail = $('.focus-surface', route);
+            return $$('.fd-hero', route).length === 1 && $$('.focus-surface', route).length === 1 &&
+                hero.nextElementSibling === detail && !!$(summary, hero) && !!$(reader, detail) &&
+                !hero.querySelector('[data-refract]');
+        }""", [summary, reader])
+        self.verify('摘要与阅读区分离 · ' + name, result)
+
+    def app_switch(self):
+        # Hit the numbers directly, cancel once, then move through all
+        # destinations. Polling must leave the labels and active tab intact.
+        selector = '.fd-tabs button[data-v="{}"]'
+        for start, end, cancel in [('active', 'local', True), ('active', 'local', False),
+                                   ('local', 'rules', False), ('rules', 'active', False)]:
+            self.center(selector.format(start))
+            drag(self.page, selector.format(start), selector.format(end), cancel=cancel)
+            expected = start if cancel else end
+            self.wait("v => $('.fd-tabs button.on')?.dataset.v === v", arg=expected)
+            self.evaluate('paintAppsObservation()')
+            result = self.evaluate("""() => {
+                const buttons = $$('.fd-tabs button');
+                return [S.appsSub === 'rules' ? 'rules' : S.appsScope || 'active',
+                        buttons.filter(b => b.querySelector('.num')?.textContent &&
+                            b.lastElementChild?.textContent && b.scrollWidth <= b.clientWidth + 1).length];
+            }""")
+            self.verify('应用滑动 · ' + ('取消' if cancel else end), result == [expected, 3], result)
+
     def apps(self):
         self.go('apps')
         self.bounds('热点')
         self.photo('apps-hotspot')
+        self.fusion_surface('应用', '[data-seg=apps-sub]', '.fd-rank')
+        if self.state['layout'] == 'fusion':
+            self.app_switch()
         for key in ('fd-others', 'fd-ifaces'):
             self.expand(key)
             self.bounds(key)
@@ -196,6 +232,7 @@ class Review:
         self.go('stats')
         self.bounds('分析')
         self.photo('analytics')
+        self.fusion_surface('账单', '.fd-scrub', '#pu-folds')
         self.chart()
         for period in ('today', '7d', '30d', 'cycle'):
             self.period(period)
@@ -238,6 +275,15 @@ class Review:
         self.wait("() => $('#dpi-cov-ring')")
         self.bounds('DPI')
         self.photo('dpi')
+        self.fusion_surface('DPI', '#dpihero-card', '#dpi-studio-slot')
+        if self.state['layout'] == 'fusion':
+            self.expand('dpiexp')
+            fields = ['#exp-from', '#exp-to', '#exp-notes']
+            values = ['2026-12-11T11:10', '2026-12-11T11:44', '自定义时段']
+            for selector, value in zip(fields, values):
+                self.loc(selector).fill(value)
+            self.drafts('诊断导出草稿', ','.join(fields), values)
+            self.bounds('诊断导出')
         for key in ('fd-training', 'fd-history', 'fd-clients', 'fd-ident', 'fd-unmatched', 'fd-health'):
             self.expand(key)
             self.bounds(key)
@@ -421,6 +467,7 @@ def check(browser, html, out, size, deep=False):
         try:
             assert view.evaluate("window.__HNC_MOCK_PREVIEW__ === true && !!window.HNCMock && focusLayout()")
             view.wait(READY)
+            state['layout'] = view.evaluate('liquidLayout()')
             if fixtures:
                 # Reconnection would replace the intentionally disconnected
                 # snapshot mid-assertion. Only pause background polling in
@@ -450,7 +497,7 @@ def main():
     args = parser.parse_args()
     html = args.preview.read_text(encoding='utf-8')
     if "connect-src 'none'" not in html or 'window.__HNC_MOCK_PREVIEW__=true' not in html:
-        parser.error('请使用 --sealed --layout=focus 生成的离线预览')
+        parser.error('请使用 --sealed 和 --layout=focus 或 --layout=fusion 生成的离线预览')
     with sync_playwright() as p:
         browser = launch(p)
         try:

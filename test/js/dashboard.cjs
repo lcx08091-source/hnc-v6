@@ -49,10 +49,11 @@ async function inspect(page, file, width) {
   };
   await home();
   // 聚焦预览可用同一套回归。先从实际外观面板切回标准，再检查标准布局特有的筛选栏。
-  if (await page.locator('html').getAttribute('data-layout')==='focus') {
+  const initialLayout = await page.locator('html').getAttribute('data-layout');
+  if (['focus','fusion'].includes(initialLayout)) {
     await settings();
     await tap('#p-settings [data-tool=look]');
-    await checkLayout('focus');
+    await checkLayout(initialLayout);
     await tap('#sheet [data-layout-pick=standard]');
     await checkLayout('standard');
     await close();
@@ -146,11 +147,11 @@ async function inspect(page, file, width) {
       assert.equal(await page.locator('#sheet .look-grid button:visible').count(),5);
       assert.equal(await page.locator('#sheet .look-modes button:not([data-layout-pick]):visible').count(),style==='liquid' ? 8 : 3);
       const layouts = await page.locator('#sheet .look-modes [data-layout-pick]:visible').evaluateAll(els=>els.map(e=>e.dataset.layoutPick));
-      assert.deepEqual(layouts,style==='liquid' ? ['standard','focus'] : []);
+      assert.deepEqual(layouts,style==='liquid' ? ['standard','focus','fusion'] : []);
       await fit('#sheet .look-grid button, #sheet .look-modes button:visible',ctx);
       if (style==='liquid') {
         await checkLayout('standard');
-        for (const value of ['focus','standard']) {
+        for (const value of ['focus','fusion','standard']) {
           await tap('#sheet [data-layout-pick='+value+']');
           await checkLayout(value);
           assert.deepEqual(await rack('settings'),tools);

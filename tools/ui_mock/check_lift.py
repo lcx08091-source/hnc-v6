@@ -322,7 +322,7 @@ def run(browser, html, folder, size, mode, no_gl, extra):
     move(page,cdp,x+4*step,y)
     terminal = record('last')
     assert not terminal['filtered'], terminal
-    edge = page.locator('#device-finder').bounding_box()['x'] if layout=='focus' else page.viewport_size['width']
+    edge = page.locator('#device-finder').bounding_box()['x'] if layout in ('focus','fusion') else page.viewport_size['width']
     tip = terminal['thumb']
     assert tip['x'] + tip['w']*.5 < edge and abs(tip['x']-x-4*step)<step*.19, terminal
     touch(cdp,'Cancel')
@@ -335,7 +335,7 @@ def run(browser, html, folder, size, mode, no_gl, extra):
     touch(cdp,'End')
     selected = settled(page,'settings')
     record('commit')
-    if layout=='focus':
+    if layout in ('focus','fusion'):
         assert selected['rail']['w'] > start['rail']['w'] + 40
         assert page.locator('#device-finder').is_disabled()
     # Catch the rail on its way back. Read the actual button halfway
@@ -349,7 +349,7 @@ def run(browser, html, folder, size, mode, no_gl, extra):
     touch(cdp,'Cancel')
     page.evaluate("HNCMotion.reset()")
     settled(page,'devices')
-    finder = check_finder(page,cdp,directory) if layout=='focus' and extra else None
+    finder = check_finder(page,cdp,directory) if layout in ('focus','fusion') and extra else None
     if extra:
         stress(page,cdp)
         check_transparency_change(page,cdp)

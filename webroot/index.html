@@ -43,7 +43,7 @@
     var scope = window.__HNC_MOCK_PREVIEW__ ? r.getAttribute('data-lg-scope') : read('hnc6.lg_scope');
     r.setAttribute('data-lg-scope', scope === 'full' ? 'full' : 'controls');
     var layout = window.__HNC_MOCK_PREVIEW__ ? r.getAttribute('data-layout') : read('hnc6.lg_layout');
-    r.setAttribute('data-layout', layout === 'focus' ? 'focus' : 'standard');
+    r.setAttribute('data-layout', layout === 'focus' || layout === 'fusion' ? layout : 'standard');
     var wp = read('hnc6.wp_id');
     var dark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
     var manual = theme === 'light' || theme === 'dark';
@@ -170,6 +170,7 @@
   <div class="look-modes look-layout" role="group" aria-label="液态玻璃布局">
     <button type="button" data-layout-pick="standard">标准布局</button>
     <button type="button" data-layout-pick="focus">聚焦布局</button>
+    <button type="button" data-layout-pick="fusion">融合布局</button>
   </div>
   <div class="look-custom">
     <div class="look-modes look-formula" role="radiogroup" aria-label="玻璃配方">

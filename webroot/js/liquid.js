@@ -477,7 +477,7 @@
       hud.innerHTML='<span>最近 '+length+' 次采样</span><span>下行峰值 <b>'+fmt(Math.max(...rx))+'</b></span>';
     } else {
       hud.innerHTML='<span>'+(idx+1)+' / '+length+'</span><b>↓ '+point(rx)+'</b><b>↑ '+point(tx)+'</b>'+
-        (focusLayout()?'<span>峰值 '+fmt(Math.max(...rx))+'</span>':'');
+        (el.closest('.focus-monitor')?'<span>峰值 '+fmt(Math.max(...rx))+'</span>':'');
     }
     return true;
   }

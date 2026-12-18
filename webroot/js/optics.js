@@ -290,6 +290,7 @@ var HNCOptics = (function () {
     add('#p-settings .scard-stack.glass,#p-settings .tool-rack.glass','--reading','--native-reading');
     add('#p-settings .set-lv-hd,#p-settings .wrap>.foot','--reading','--micro');
     add('#p-settings .focus-settings.focus-surface','--focus-tint','--read-blur');
+    add('#p-settings .fd-hero','--clear','--native-control');
   }
   function paintTint() {
     if (!tintInput.isConnected || S.page!=='settings') return endAdjustment();
@@ -434,17 +435,23 @@ var HNCOptics = (function () {
   function routeWindows(host,out) {
     var map=routes[host.dataset.page || host.id.slice(2)] || {};
     var controls=root.dataset.lgScope==='controls';
-    var focus=root.dataset.layout==='focus';
+    var fusion=root.dataset.layout==='fusion';
+    var focus=fusion || root.dataset.layout==='focus';
+    // Fusion keeps one optical summary above the reading plane. Any
+    // segmented controls or buttons inside share that window.
+    var hero=fusion && host.querySelector('.net-overview,.fd-hero');
+    if (hero) out.push([hero,'panel',false]);
     if (focus && !controls) {
       host.querySelectorAll('.focus-surface').forEach(function (el) {
-        if (!el.parentElement.closest('.focus-surface')) out.push([el,'list',false]);
+        if (!(hero && hero.contains(el)) && !el.parentElement.closest('.focus-surface')) out.push([el,'list',false]);
       });
     }
     Object.keys(map).forEach(function(q){
       var kind=map[q];
       if (controls && (kind==='panel'||kind==='readout'||kind==='list')) return;
       var el=host.querySelector(q);
-      if (el && !(focus && el.closest('.focus-surface'))) out.push([el,kind,false]);
+      if (!el || (hero && hero.contains(el)) || (focus && el.closest('.focus-surface'))) return;
+      out.push([el,kind,false]);
     });
   }
   function collect() {

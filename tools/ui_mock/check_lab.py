@@ -163,9 +163,10 @@ def run(browser, html, folder):
         tap(f"[data-scope={kind}]")
         page.wait_for_function("""scope=> {
             const full = scope==='full';
-            if (document.documentElement.dataset.layout==='focus') {
+            const fusion=document.documentElement.dataset.layout==='fusion';
+            if (fusion || document.documentElement.dataset.layout==='focus') {
               return document.documentElement.dataset.lgScope===scope &&
-                document.querySelector('.focus-monitor') &&
+                document.querySelector(fusion ? '.net-overview[data-refract]' : '.focus-monitor') &&
                 !!document.querySelector('.focus-roster[data-refract]')===full &&
                 !document.querySelector('.focus-roster [data-refract]');
             }

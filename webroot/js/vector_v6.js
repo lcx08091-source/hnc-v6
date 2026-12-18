@@ -4832,7 +4832,7 @@ function renderVectorPage(anim1) {
     return input.getAttribute('data-dirty') === '1';
   }) : [];
   var html = '<div class="wrap v6-shell' + (focus ? ' focus-guard' : '') + '">' +
-    '<div id="v6-hero-mount"' + (focus ? ' class="focus-surface"' : '') + '>' + v6RenderHeroCardHtml() + '</div>' +
+    '<div id="v6-hero-mount"' + (focus ? (fusionLayout() ? ' class="fd-hero"' : ' class="focus-surface"') : '') + '>' + v6RenderHeroCardHtml() + '</div>' +
     '<div id="v6-nav-mount">' + v6RenderMainSegHtml() + '</div>' +
     '<div id="v6-subview-mount" class="v6-shell' + (focus ? ' focus-surface' : '') + '">' + v6RenderSubviewHtml() + '</div>' +
   '</div>';

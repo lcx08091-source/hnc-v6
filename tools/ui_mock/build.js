@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /* HNC WebUI 界面预览 · build.js —— 把真实的 webroot 界面 + 假后端(fake_api.js)打成一个自包含的 HTML
  *
- * 用法: node tools/ui_mock/build.js [--sealed] [--layout=standard|focus] [--scope=controls|full] [--variant=pure|prism|dew] [--photo=scene.webp] [--alternate=other.webp] [out.html]
+ * 用法: node tools/ui_mock/build.js [--sealed] [--layout=standard|focus|fusion] [--scope=controls|full] [--variant=pure|prism|dew] [--photo=scene.webp] [--alternate=other.webp] [out.html]
  *
  * 按 webroot/index.html 里的顺序内联:
  *   生产样式表按 index.html 声明顺序内联 → 预览调参面板
@@ -22,6 +22,7 @@ const ROOT = path.resolve(__dirname, '..', '..');
 const WEB = path.join(ROOT, 'webroot');
 
 const VARIANTS = { pure: '纯透无框', prism: '棱镜色散', dew: '凝脂水滴' };
+const LAYOUTS = {standard:'标准',focus:'聚焦',fusion:'融合'};
 const SCOPES = { full: '全域玻璃', controls: '分层玻璃' };
 
 function normVariant(v) {
@@ -35,7 +36,7 @@ const cliArgs = process.argv.slice(2);
 for (let i = 0; i < cliArgs.length; i++) {
   const a = cliArgs[i];
   if (a === '-h' || a === '--help') {
-    console.error('用法: node tools/ui_mock/build.js [--sealed] [--layout=standard|focus] [--scope=controls|full] [--variant=pure|prism|dew] [--photo=scene.webp] [--alternate=other.webp] [out.html]');
+    console.error('用法: node tools/ui_mock/build.js [--sealed] [--layout=standard|focus|fusion] [--scope=controls|full] [--variant=pure|prism|dew] [--photo=scene.webp] [--alternate=other.webp] [out.html]');
     console.error('默认分层玻璃，照片仅内嵌在预览。可用 --photo-name= 和 --alternate-name= 设置壁纸名称。');
     console.error('--clear 以清透预设打开，--review-id=name 隔离不同审核文件的本地偏好。');
     console.error('--theme=light|dark 指定初始明暗模式。--start-alternate 使用第二张内嵌照片作为初始背景。');
@@ -56,7 +57,7 @@ for (let i = 0; i < cliArgs.length; i++) {
     sealed = true;
   } else if (a === '--layout' || a.startsWith('--layout=')) {
     layout = a === '--layout' ? cliArgs[++i] : a.slice('--layout='.length);
-    if (!['standard', 'focus'].includes(layout)) throw Error('--layout 仅支持 standard 或 focus');
+    if (!Object.prototype.hasOwnProperty.call(LAYOUTS, layout)) throw Error('--layout 仅支持 standard、focus 或 fusion');
   } else if (a === '--scope' || a.startsWith('--scope=')) {
     scope = a === '--scope' ? cliArgs[++i] : a.slice('--scope='.length);
     if (!Object.prototype.hasOwnProperty.call(SCOPES, scope)) {
@@ -108,7 +109,7 @@ html = html.replace(/<html\b([^>]*)>/i, (m, attrs) => {
 if (!sawHtml) throw new Error('index.html 里没找到 <html> 根节点');
 
 // 1) <title> 按版本附带清晰后缀
-html = html.replace(/<title>[\s\S]*?<\/title>/, `<title>HNC · ${layout === "focus" ? "聚焦" : "标准"} · ${SCOPES[scope]} · ${VARIANTS[variant]} · 演示数据</title>`);
+html = html.replace(/<title>[\s\S]*?<\/title>/, `<title>HNC · ${LAYOUTS[layout]} · ${SCOPES[scope]} · ${VARIANTS[variant]} · 演示数据</title>`);
 
 // 2) 样式表 -> <style>
 html = html.replace(/<link\s+rel="stylesheet"\s+href="([^"]+)"\s*\/?>/g, (m, href) => {

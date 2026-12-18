@@ -66,6 +66,7 @@
         <div id="lab-layout" class="lab-pair lab-choice" role="group" aria-label="液态玻璃布局">
           <button data-layout-pick="standard">标准布局</button>
           <button data-layout-pick="focus">聚焦布局</button>
+          <button data-layout-pick="fusion">融合布局</button>
         </div>
         <div class="lab-pair lab-choice" id="lab-scope" role="group" aria-label="玻璃范围">
           <button data-scope="controls">分层玻璃<small>仅导航与控件</small></button>
@@ -176,6 +177,7 @@
     const name=style==='liquid'?scopes[scope()]+'玻璃':style==='alpha2'?'初代玻璃':themes[style];
     el('current').textContent=' · '+name;
     el('scope').hidden=el('layout').hidden=style!=='liquid';
+    el('scope').querySelector('[data-scope="controls"] small').textContent=html.dataset.layout==='fusion'?'概览与控件':'仅导航与控件';
     panel.querySelectorAll('[data-layout-pick]').forEach(button=>{
       button.setAttribute('aria-pressed',String(button.dataset.layoutPick===html.dataset.layout));
     });

@@ -88,13 +88,15 @@ def check(page, expected=None):
               Math.abs(chart.viewBox.baseVal.height/chart.clientHeight-1)>.01)) failures.push('distorted spark');
           const backdrop=getComputedStyle(document.querySelector('.tabbar-bg')).backdropFilter;
           if (!backdrop.includes('blur') || backdrop.includes('url(')) failures.push('nav backdrop');
-          const focus=document.documentElement.dataset.layout==='focus';
+          const fusion=document.documentElement.dataset.layout==='fusion';
+          const focus=fusion || document.documentElement.dataset.layout==='focus';
           const full=document.documentElement.dataset.lgScope==='full';
           const home=route.id==='p-devices' && route.scrollTop===0;
           if (focus && home) {
             const search=rect('#device-finder'), roster=rect('.focus-roster');
             if (search.width<44 || search.left<bar.right-1 || search.right>innerWidth+1) failures.push('search');
-            if (!route.querySelector('.focus-monitor') || !route.querySelector('#roster-more')) failures.push('missing tools');
+            if (!route.querySelector(fusion ? '.net-overview' : '.focus-monitor') || !route.querySelector('#roster-more')) failures.push('missing tools');
+            if (fusion && Hyalite.supported() && !route.querySelector('.net-overview[data-refract]')) failures.push('monitor surface');
             const visible=roster.top<innerHeight && roster.bottom>route.getBoundingClientRect().top;
             if (Hyalite.supported() && (!!route.querySelector('.focus-roster[data-refract]')!==(full&&visible) ||
                 route.querySelector('.focus-roster [data-refract]'))) failures.push('roster surface');

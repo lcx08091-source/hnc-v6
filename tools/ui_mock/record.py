@@ -250,7 +250,8 @@ with sync_playwright() as playwright:
         if args.review:
             expect("S.style==='liquid' && S.page==='devices'")
             focus = page.evaluate("focusLayout()")
-            tag = 'B' if focus else 'A'
+            fusion = page.evaluate("typeof fusionLayout==='function' && fusionLayout()")
+            tag = 'C' if fusion else 'B' if focus else 'A'
 
             def chapter(name, caption, box):
                 chapters.append([name, caption, index, None, box, []])
@@ -303,8 +304,20 @@ with sync_playwright() as playwright:
             end_chapter()
             expect("S.page==='devices'")
 
+            if fusion:
+                chapter('C 筛选', '从全部滑到限速，确认设备列表随松手更新，再返回全部。',
+                        (0, 333, 390, 634))
+                mark('滑选')
+                slide('[data-qpill=all]', '[data-qpill=shaped]', .75, 65)
+                mark('松开')
+                hold(.85)
+                expect("S.qpill==='shaped'")
+                press('[data-qpill=all]')
+                hold(.63)
+                expect("S.qpill==='all'")
+                end_chapter()
             if focus:
-                chapter('B 操作', '点设备标题右侧的更多按钮，展开操作面板，轻拉后让它回弹。',
+                chapter(tag+' 操作', '点设备标题右侧的更多按钮，展开操作面板，轻拉后让它回弹。',
                         (0, 255, 390, 708))
                 hold(.20)
                 mark('轻点')

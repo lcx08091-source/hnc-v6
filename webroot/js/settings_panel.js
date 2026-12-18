@@ -425,9 +425,21 @@ function renderSettingsPanel(anim1) {
   };
   var search = '<label class="glass search settings-query">' + ico('search') +
     '<input id="set-q" type="search" aria-label="搜索设置项" placeholder="搜索设置，如通知、频段、限速" value="' + esc(S.setQ || '') + '" autocomplete="off"></label>';
+  // Move only the shortcuts. The settings tree keeps its original key
+  // and parent across appearance changes, including open editors.
+  var fusion = focus && fusionLayout();
+  var rack = $('#tool-rack');
+  var shortcuts = rack.innerHTML;
+  if (fusion) {
+    var launcher = rack.content.firstElementChild.cloneNode(true);
+    launcher.classList.replace('glass', 'fd-hero');
+    launcher.setAttribute('data-mkey', 'shortcuts');
+    shortcuts = launcher.outerHTML;
+  }
   var h = '<div class="wrap">' + (focus ? search : '') +
+    (fusion ? shortcuts : '') +
     '<div data-mkey="settings" class="' + (focus ? 'focus-settings focus-surface' : 'settings-anchor') + '">' +
-    '<div class="set-top-bar">' + (focus ? '' : search) + $('#tool-rack').innerHTML +
+    '<div class="set-top-bar">' + (focus ? '' : search) + (fusion ? '' : shortcuts) +
     '<div id="set-empty" role="status" hidden>没有匹配的设置，试试“通知”或“频段”</div>' +
     '<div class="set-top-meta">' + seg('set-lv', [['all', '全部'], ['basic', '基础'], ['adv', '进阶'], ['diag', '诊断']], S.setLv) +
     '<button class="linkish" data-act="set-fold-toggle">展开基础</button></div></div>' +

@@ -1,5 +1,5 @@
 /* 设备名称、地址和速率共享一条基线。警告独立换行，不挤掉设备身份。 */
-:where([data-layout=focus][data-glass=liquid]) #dev-list {
+:where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) #dev-list {
   --row-edge: var(--gutter,16px);
   --row-avatar: clamp(37px,10.8vw,43px);
   --row-gap: clamp(9px,3vw,14px);
@@ -8,18 +8,18 @@
   --subtle: var(--focus-muted);
   --hairline: var(--focus-line);
 }
-:where([data-layout=focus][data-glass=liquid]) #dev-list .dev-h {
+:where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) #dev-list .dev-h {
   min-height: 71px;
   padding: 13px var(--row-edge);
   gap: 0 var(--row-gap);
   text-shadow: none;
 }
-:where([data-layout=focus][data-glass=liquid]) #dev-list .dev+.dev>.dev-h::before {
+:where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) #dev-list .dev+.dev>.dev-h::before {
   border-top-color: var(--focus-line);
   left: calc(var(--row-edge) + var(--row-avatar) + var(--row-gap));
   right: var(--row-edge);
 }
-:where([data-layout=focus][data-glass=liquid]) #dev-list .dev-h .av {
+:where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) #dev-list .dev-h .av {
   --glyph: var(--rx);
   width: var(--row-avatar);
   height: var(--row-avatar);
@@ -29,30 +29,30 @@
   background: color-mix(in srgb, var(--glyph) 11%, var(--focus-paper));
   box-shadow: none;
 }
-:where([data-layout=focus][data-glass=liquid]) #dev-list .dev-h .av:is([data-device-kind=pc],[data-device-kind=tablet]) {--glyph: var(--tx)}
-:where([data-layout=focus][data-glass=liquid]) #dev-list .dev-h .av[data-device-kind=console] {--glyph: var(--badge-pur)}
-:where([data-layout=focus][data-glass=liquid]) #dev-list .dev-h .av:is([data-device-kind=iot],[data-device-kind=tv]) {--glyph: var(--orange)}
-:where([data-layout=focus][data-glass=liquid]) #dev-list [data-tint=offline] .dev-h .av {--glyph: var(--focus-muted)}
-:where([data-layout=focus][data-glass=liquid]) #dev-list [data-tint=blocked] .dev-h .av {--glyph: var(--red)}
-:where([data-layout=focus][data-glass=liquid]) #dev-list .av .dot {
+:where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) #dev-list .dev-h .av:is([data-device-kind=pc],[data-device-kind=tablet]) {--glyph: var(--tx)}
+:where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) #dev-list .dev-h .av[data-device-kind=console] {--glyph: var(--badge-pur)}
+:where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) #dev-list .dev-h .av:is([data-device-kind=iot],[data-device-kind=tv]) {--glyph: var(--orange)}
+:where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) #dev-list [data-tint=offline] .dev-h .av {--glyph: var(--focus-muted)}
+:where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) #dev-list [data-tint=blocked] .dev-h .av {--glyph: var(--red)}
+:where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) #dev-list .av .dot {
   border-color: var(--focus-paper);
   width: 12px;
   height: 12px;
   box-shadow: none;
 }
-:where([data-layout=focus][data-glass=liquid]) #dev-list .dev-h .nm {
+:where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) #dev-list .dev-h .nm {
   font: 600 clamp(14.5px,4vw,16.5px)/1.4 var(--font);
   color: var(--text-1);
   letter-spacing: -.012em;
 }
-:where([data-layout=focus][data-glass=liquid]) #dev-list .dev:not(.open,.sel) .nm {
+:where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) #dev-list .dev:not(.open,.sel) .nm {
   display: -webkit-box;
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
 }
-:where([data-layout=focus][data-glass=liquid]) .focus-info {display: contents}
-:where([data-layout=focus][data-glass=liquid]) .focus-primary {min-width: 0}
-:where([data-layout=focus][data-glass=liquid]) .focus-caption {
+:where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) .focus-info {display: contents}
+:where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) .focus-primary {min-width: 0}
+:where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) .focus-caption {
   display: flex;
   min-width: 0;
   align-items: baseline;
@@ -60,51 +60,51 @@
   font: 450 12.5px/1.45 var(--lg-digits);
   color: var(--focus-muted);
 }
-:where([data-layout=focus][data-glass=liquid]) .focus-caption > span {
+:where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) .focus-caption > span {
   text-overflow: ellipsis;
   overflow: hidden;
   white-space: nowrap;
 }
-:where([data-layout=focus][data-glass=liquid]) .focus-address { flex: 0 0 auto; max-width: 100% }
-:where([data-layout=focus][data-glass=liquid]) .focus-context::before {
+:where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) .focus-address { flex: 0 0 auto; max-width: 100% }
+:where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) .focus-context::before {
   content: "·";
   padding-inline: .38em;
 }
-:where([data-layout=focus][data-glass=liquid]) .focus-context:empty,
-:where([data-layout=focus][data-glass=liquid]) .open .focus-primary:has(.focus-flags:not(:empty)) .focus-context {display: none}
-:where([data-layout=focus][data-glass=liquid]) .dev:is(.open,.sel) .focus-address {
+:where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) .focus-context:empty,
+:where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) .open .focus-primary:has(.focus-flags:not(:empty)) .focus-context {display: none}
+:where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) .dev:is(.open,.sel) .focus-address {
   flex-shrink: 1;
   white-space: normal;
   overflow-wrap: anywhere;
 }
-:where([data-layout=focus][data-glass=liquid]) #dev-list .dev-h .dev-rate {
+:where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) #dev-list .dev-h .dev-rate {
   font: 500 11.5px/1.25 var(--lg-digits);
   font-variant-numeric: tabular-nums;
   grid-area: 1 / -2;
   gap: 4px;
 }
-:where([data-layout=focus][data-glass=liquid]) #dev-list .dev-rate b {
+:where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) #dev-list .dev-rate b {
   font:630 14px/1 var(--lg-digits);
   font-variant-numeric:tabular-nums
 }
-:where([data-layout=focus][data-glass=liquid]) #dev-list .dev-h .dev-meta.extra {
+:where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) #dev-list .dev-h .dev-meta.extra {
   grid-area: 2 / 1 / 3 / -1;
   text-wrap: pretty;
   color: var(--focus-muted);
   margin-top: 9px;
 }
-:where([data-layout=focus][data-glass=liquid]) #dev-list .dev.sel .dev-meta.extra {display: block}
-:where([data-layout=focus][data-glass=liquid]) #dev-list .dev.sel {
+:where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) #dev-list .dev.sel .dev-meta.extra {display: block}
+:where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) #dev-list .dev.sel {
   --lg-selection: color-mix(in srgb,var(--ink-brand) 12%,transparent);
 }
 
 /* 直接使用现有规则核验和风险标记，避免引入另一份状态判断。 */
-:where([data-layout=focus][data-glass=liquid]) .focus-flags {
+:where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) .focus-flags {
   display: flex;
   flex-wrap: wrap;
   gap: 0 9px;
 }
-:where([data-layout=focus][data-glass=liquid]) .dev-h .focus-flags > span {
+:where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) .dev-h .focus-flags > span {
   margin-top: 4px;
   white-space: normal;
   overflow-wrap: anywhere;
@@ -115,63 +115,63 @@
   padding: 0;
   font: 550 11.5px/1.45 var(--font);
 }
-:where([data-layout=focus][data-glass=liquid]) .dev:not(.open) .focus-flags > :not(.b-warn,.b-bad,.b-red,.b-sim) {display: none}
-:where([data-layout=focus][data-glass=liquid]) .dev .focus-flags > .b-sim {color: var(--badge-warn)}
-:where([data-layout=focus][data-glass=liquid]) #dev-list .dev-body {
+:where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) .dev:not(.open) .focus-flags > :not(.b-warn,.b-bad,.b-red,.b-sim) {display: none}
+:where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) .dev .focus-flags > .b-sim {color: var(--badge-warn)}
+:where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) #dev-list .dev-body {
   padding: 0 var(--row-edge) 14px;
   gap: 9px;
 }
 
 /* 同一个详情编辑器在手机内联、在平板右列。菜单与当前状态同排。 */
-:where([data-layout=focus][data-glass=liquid]) .side-identity {
+:where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) .side-identity {
   display: grid;
   grid-template-columns: minmax(0,1fr) auto;
   flex: 1;
   align-items: center;
 }
-:where([data-layout=focus][data-glass=liquid]) .side-identity .s {grid-column: 1 / -1}
-:where([data-layout=focus][data-glass=liquid]) #outside-filter {
+:where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) .side-identity .s {grid-column: 1 / -1}
+:where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) #outside-filter {
   grid-area: 1 / 2;
   margin-inline-start: 10px;
   white-space: nowrap;
 }
-:where([data-layout=focus][data-glass=liquid]) .dev-body [data-foldkey^="merge-"] {
+:where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) .dev-body [data-foldkey^="merge-"] {
   background: var(--badge-warn-bg);
   border-radius: var(--r-md);
   box-shadow: none;
   padding: 0 12px;
 }
-:where([data-layout=focus][data-glass=liquid]) .dev-body [data-foldkey^="merge-"] .dfold-h {
+:where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) .dev-body [data-foldkey^="merge-"] .dfold-h {
   min-height: 46px;
   color: var(--badge-warn);
 }
-:where([data-layout=focus][data-glass=liquid]) .dev-body [data-foldkey^="merge-"] .dfold-h i {display: none}
-:where([data-layout=focus][data-glass=liquid]) .dev-body .mrg {
+:where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) .dev-body [data-foldkey^="merge-"] .dfold-h i {display: none}
+:where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) .dev-body .mrg {
   padding: 0 0 14px;
   margin: 0;
   background: none;
   box-shadow: none;
   overflow-wrap: anywhere;
 }
-:where([data-layout=focus][data-glass=liquid]) .dev-body .mrg .btn {min-height: 42px}
-:where([data-layout=focus][data-glass=liquid]) #p-devices .dev-pane {
+:where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) .dev-body .mrg .btn {min-height: 42px}
+:where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) #p-devices .dev-pane {
   --field: var(--focus-fill);
   --hairline: var(--focus-line);
   --subtle: var(--focus-muted);
 }
-:where([data-layout=focus][data-glass=liquid]) #p-devices .dev-pane > .ctrl:not(:first-child) {
+:where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) #p-devices .dev-pane > .ctrl:not(:first-child) {
   border-top: 1px solid var(--focus-line);
 }
-:where([data-layout=focus][data-glass=liquid]) #p-devices .dev-pane .dfold-h {min-height: 51px}
-:where([data-layout=focus][data-glass=liquid]) #p-devices .dev-pane .dfold-in .grid2 {gap: 8px}
-:where([data-layout=focus][data-glass=liquid]) #p-devices .dev-pane .cc-bento-row {
+:where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) #p-devices .dev-pane .dfold-h {min-height: 51px}
+:where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) #p-devices .dev-pane .dfold-in .grid2 {gap: 8px}
+:where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) #p-devices .dev-pane .cc-bento-row {
   display: grid;
   grid-template-columns: repeat(3,minmax(0,1fr));
   gap: 0;
   padding-block: 7px;
   align-items: stretch;
 }
-:where([data-layout=focus][data-glass=liquid]) #p-devices .dev-pane .cc-tile {
+:where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) #p-devices .dev-pane .cc-tile {
   display: flex;
   flex-direction: row;
   background: none;
@@ -182,25 +182,25 @@
   gap: 5px;
   padding-inline: 4px;
 }
-:where([data-layout=focus][data-glass=liquid]) #p-devices .cc-tile .cc-txt {
+:where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) #p-devices .cc-tile .cc-txt {
   width: auto;
   gap: 2px;
 }
-:where([data-layout=focus][data-glass=liquid]) #p-devices .cc-tile .cc-txt small {
+:where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) #p-devices .cc-tile .cc-txt small {
   white-space: normal;
   overflow-wrap: anywhere;
 }
-:where([data-layout=focus][data-glass=liquid]) #p-devices .cc-tile .cc-orb {
+:where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) #p-devices .cc-tile .cc-orb {
   flex: 0 0 20px;
   background: none;
   color: var(--focus-muted);
 }
-:where([data-layout=focus][data-glass=liquid]) #p-devices .cc-tile.on .cc-orb {color: var(--ink-brand)}
-:where([data-layout=focus][data-glass=liquid]) #p-devices .focus-evidence {
+:where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) #p-devices .cc-tile.on .cc-orb {color: var(--ink-brand)}
+:where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) #p-devices .focus-evidence {
   gap: 5px 8px;
   margin: 0 0 12px;
 }
-:where([data-layout=focus][data-glass=liquid]) #p-devices .focus-evidence .a {
+:where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) #p-devices .focus-evidence .a {
   font-size: 12px;
   padding: 0;
   background: none;
@@ -209,17 +209,17 @@
 /* 横屏仍用可拖动的三段控制。正常限速把读回值、输入、应用放在同一组网格中。
    遇到授权或规则警告时保留原阅读顺序，不将提交按钮排在提示前面。 */
 @media (min-width:600px) and (max-height:500px) {
-  :where([data-layout=focus][data-glass=liquid]) #p-devices .bw-ctrl:not(:has(.note)) {
+  :where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) #p-devices .bw-ctrl:not(:has(.note)) {
     grid-template-columns:var(--bandwidth-columns);
     grid-template-areas:var(--bandwidth-areas);
     gap:var(--bandwidth-gap);
     align-items:center;
     padding:0 0 12px;
   }
-  :where([data-layout=focus][data-glass=liquid]) #p-devices .bw-ctrl:not(:has(.note)) .eff {grid-area:policy}
-  :where([data-layout=focus][data-glass=liquid]) #p-devices .bw-ctrl:not(:has(.note)) .bw-cards {grid-area:rates;margin:0}
-  :where([data-layout=focus][data-glass=liquid]) #p-devices .bw-ctrl:not(:has(.note)) .bw-presets {grid-area:presets;margin:0}
-  :where([data-layout=focus][data-glass=liquid]) #p-devices .bw-ctrl:not(:has(.note)) > .btns {
+  :where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) #p-devices .bw-ctrl:not(:has(.note)) .eff {grid-area:policy}
+  :where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) #p-devices .bw-ctrl:not(:has(.note)) .bw-cards {grid-area:rates;margin:0}
+  :where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) #p-devices .bw-ctrl:not(:has(.note)) .bw-presets {grid-area:presets;margin:0}
+  :where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) #p-devices .bw-ctrl:not(:has(.note)) > .btns {
     grid-area:actions;
     display:grid;
     grid-template-columns:var(--bandwidth-actions);
@@ -227,20 +227,20 @@
     gap:6px;
     align-self:end;
   }
-  :where([data-layout=focus][data-glass=liquid]) #p-devices .bw-ctrl .btns .btn {
+  :where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) #p-devices .bw-ctrl .btns .btn {
     padding:0 5px;white-space:normal;font-size:14px;line-height:1.2
   }
-  :where([data-layout=focus][data-glass=liquid]) #p-devices .bw-ctrl .bw-card {
+  :where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) #p-devices .bw-ctrl .bw-card {
     gap:var(--editor-gap,3px);line-height:1.2
   }
-  :where([data-layout=focus][data-glass=liquid]) #p-devices .bw-ctrl .bw-box {
+  :where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) #p-devices .bw-ctrl .bw-box {
     height:var(--editor-box,40px);min-height:var(--editor-box,40px);padding-inline:6px;gap:2px
   }
-  :where([data-layout=focus][data-glass=liquid]) #p-devices .bw-pre-pill {height:calc(32px + var(--editor-gap,0px))}
+  :where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) #p-devices .bw-pre-pill {height:calc(32px + var(--editor-gap,0px))}
 }
 @media (min-width:600px) and (max-width:899px) and (max-height:500px) {
-  :where([data-layout=focus][data-glass=liquid]) #p-devices {--rail:860px}
-  :where([data-layout=focus][data-glass=liquid]) #dev-list {
+  :where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) #p-devices {--rail:860px}
+  :where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) #dev-list {
     --row-edge:clamp(13px,2.4vw,21px);
     --row-gap:clamp(8px,1.35vw,12px);
     --row-avatar:clamp(37px,6.4vw,43px);
@@ -251,33 +251,33 @@
     --bandwidth-gap:0 clamp(9px,1.7vw,14px);
     --bandwidth-actions:minmax(0,1fr);
   }
-  :where([data-layout=focus][data-glass=liquid]) #dev-list .dev.open > .dev-h {
+  :where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) #dev-list .dev.open > .dev-h {
     grid-template-columns:auto minmax(0,1fr) minmax(0,1.07fr) auto;
     padding-block:clamp(5px,calc(7vh - 17px),10px);
     min-height:clamp(54px,16.5vh,64px);
   }
-  :where([data-layout=focus][data-glass=liquid]) #dev-list.batch .dev.open > .dev-h {
+  :where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) #dev-list.batch .dev.open > .dev-h {
     grid-template-columns:auto auto minmax(0,1fr) minmax(0,1.07fr) auto;
   }
-  :where([data-layout=focus][data-glass=liquid]) #dev-list .dev-h .dev-meta.extra {
+  :where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) #dev-list .dev-h .dev-meta.extra {
     grid-area:1 / -3;margin:0;line-height:1.37;
     font-size:clamp(11px,1.52vw,12px);text-wrap:balance
   }
-  :where([data-layout=focus][data-glass=liquid]) #dev-list .dev-h .nm {font-size:clamp(15px,2.1vw,16.5px)}
-  :where([data-layout=focus][data-glass=liquid]) #dev-list .dev.open .dev-rate {
+  :where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) #dev-list .dev-h .nm {font-size:clamp(15px,2.1vw,16.5px)}
+  :where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) #dev-list .dev.open .dev-rate {
     grid-template-columns:auto auto;align-items:center;gap:3px 4px
   }
-  :where([data-layout=focus][data-glass=liquid]) #dev-list .dev.open .dev-rate .chev {grid-area:1 / 2 / 3}
-  :where([data-layout=focus][data-glass=liquid]) #dev-list .dev-body {gap:calc(2 * var(--editor-gap))}
-  :where([data-layout=focus][data-glass=liquid]) #dev-list .bw-ctrl:not(:has(.note)) > .ctrl-t {grid-area:title}
-  :where([data-layout=focus][data-glass=liquid]) #dev-list .bw-ctrl .eff {align-self:start}
-  :where([data-layout=focus][data-glass=liquid]) #dev-list .bw-ctrl:not(:has(.note)) .bw-presets {
+  :where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) #dev-list .dev.open .dev-rate .chev {grid-area:1 / 2 / 3}
+  :where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) #dev-list .dev-body {gap:calc(2 * var(--editor-gap))}
+  :where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) #dev-list .bw-ctrl:not(:has(.note)) > .ctrl-t {grid-area:title}
+  :where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) #dev-list .bw-ctrl .eff {align-self:start}
+  :where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) #dev-list .bw-ctrl:not(:has(.note)) .bw-presets {
     padding-top:var(--editor-gap)
   }
 }
 /* 展开时状态标记额外占行，极矮屏把两个操作并排，快捷档位仍可向下滚动。 */
 @media (min-width:600px) and (max-width:899px) and (max-height:367px) {
-  :where([data-layout=focus][data-glass=liquid]) #dev-list .dev:has(.focus-flags:not(:empty)) {
+  :where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) #dev-list .dev:has(.focus-flags:not(:empty)) {
     --bandwidth-columns:minmax(131px,22%) minmax(0,1fr) clamp(129px,23vw,170px);
     --bandwidth-areas:"title rates actions" "policy rates actions" "presets presets presets";
     --bandwidth-actions:minmax(0,.75fr) minmax(0,1.25fr);
@@ -286,57 +286,57 @@
 
 /* 分屏的选中标记留在行内。按压的光照单独由 .dev-h 控制。 */
 @media (min-width:900px) {
-  :where([data-layout=focus][data-glass=liquid]) #dev-list .dev.sel[data-dev] {position:relative;box-shadow:none}
-  :where([data-layout=focus][data-glass=liquid]) #dev-list .dev.sel::before {
+  :where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) #dev-list .dev.sel[data-dev] {position:relative;box-shadow:none}
+  :where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) #dev-list .dev.sel::before {
     content:"";position:absolute;left:5px;top:50%;transform:translateY(-50%);
     height:34px;width:3px;border-radius:2px;background:var(--ink-brand);pointer-events:none
   }
-  :where([data-layout=focus][data-glass=liquid]) #dev-list .dev.sel .dev-meta.extra {text-wrap:balance}
+  :where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) #dev-list .dev.sel .dev-meta.extra {text-wrap:balance}
 }
 @media (min-width:900px) and (max-height:500px) {
-  :where([data-layout=focus][data-glass=liquid]:not(.ime-open)) #p-devices {
+  :where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]:not(.ime-open)) #p-devices {
     padding-bottom:calc(76px + env(safe-area-inset-bottom,0px));
     scroll-padding-bottom:calc(76px + env(safe-area-inset-bottom,0px))
   }
-  :where([data-layout=focus][data-glass=liquid]:not(.ime-open)) #dev-side {
+  :where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]:not(.ime-open)) #dev-side {
     max-height:calc(100dvh - var(--hnc-safe-top) - 132px - env(safe-area-inset-bottom,0px))
   }
-  :where([data-layout=focus][data-glass=liquid]) #dev-side {
+  :where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) #dev-side {
     top:6px;
     --bandwidth-columns:auto minmax(0,1fr) auto;
     --bandwidth-areas:"title policy template" "rates rates rates" "presets presets presets" "actions actions actions";
     --bandwidth-actions:repeat(2,minmax(0,1fr));
     --bandwidth-gap:3px 6px;
   }
-  :where([data-layout=focus][data-glass=liquid]) #dev-side .dev-body {gap:5px}
-  :where([data-layout=focus][data-glass=liquid]) #dev-side [data-dev-pane=quota] .dfold-h {min-height:56px}
-  :where([data-layout=focus][data-glass=liquid]) #dev-side .bw-ctrl:not(:has(.note)) > .ctrl-t {display:contents}
-  :where([data-layout=focus][data-glass=liquid]) #dev-side .bw-ctrl:not(:has(.note)) > .ctrl-t > span {grid-area:title}
-  :where([data-layout=focus][data-glass=liquid]) #dev-side .bw-ctrl:not(:has(.note)) > .ctrl-t > button {grid-area:template;min-height:30px}
-  :where([data-layout=focus][data-glass=liquid]) #dev-side .bw-ctrl:not(:has(.note)) .eff {
+  :where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) #dev-side .dev-body {gap:5px}
+  :where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) #dev-side [data-dev-pane=quota] .dfold-h {min-height:56px}
+  :where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) #dev-side .bw-ctrl:not(:has(.note)) > .ctrl-t {display:contents}
+  :where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) #dev-side .bw-ctrl:not(:has(.note)) > .ctrl-t > span {grid-area:title}
+  :where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) #dev-side .bw-ctrl:not(:has(.note)) > .ctrl-t > button {grid-area:template;min-height:30px}
+  :where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) #dev-side .bw-ctrl:not(:has(.note)) .eff {
     display:block;text-align:center;font-size:11.5px;line-height:1.3
   }
   /* 短状态可随设备名称停靠，长状态和筛选提醒继续独占一行。 */
-  :where([data-layout=focus][data-glass=liquid]) #dev-side [data-side]:has(> .dev-name > .badge.b-ok:only-child):not(:has(#outside-filter)) {
+  :where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) #dev-side [data-side]:has(> .dev-name > .badge.b-ok:only-child):not(:has(#outside-filter)) {
     display:grid;grid-template-columns:minmax(0,1fr)
   }
-  :where([data-layout=focus][data-glass=liquid]) #dev-side [data-side]:has(> .dev-name > .badge.b-ok:only-child):not(:has(#outside-filter)) .side-head {
+  :where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) #dev-side [data-side]:has(> .dev-name > .badge.b-ok:only-child):not(:has(#outside-filter)) .side-head {
     grid-area:1 / 1;padding-inline-end:88px
   }
-  :where([data-layout=focus][data-glass=liquid]) #dev-side [data-side]:not(:has(#outside-filter)) > .dev-name:has(> .badge.b-ok:only-child) {
+  :where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) #dev-side [data-side]:not(:has(#outside-filter)) > .dev-name:has(> .badge.b-ok:only-child) {
     grid-area:1 / 1;justify-self:end;align-self:start;position:sticky;top:3px;z-index:9
   }
 }
 @media (min-width:900px) and (max-height:440px) {
-  :where([data-layout=focus][data-glass=liquid]) #dev-side [data-side] {
+  :where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) #dev-side [data-side] {
     --bandwidth-columns:auto minmax(0,1fr) auto 94px;
     --bandwidth-areas:"title policy template actions" "rates rates rates actions" "presets presets presets presets";
     --bandwidth-actions:1fr;
   }
-  :where([data-layout=focus][data-glass=liquid]) #dev-side .bw-ctrl .btns .btn {font-size:13px}
+  :where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) #dev-side .bw-ctrl .btns .btn {font-size:13px}
 }
 @media (min-width:900px) and (min-height:400px) and (max-height:440px) {
-  :where([data-layout=focus][data-glass=liquid]) #dev-side [data-side]:has(> .dev-name > .badge.b-ok:only-child):not(:has(#outside-filter)) {
+  :where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) #dev-side [data-side]:has(> .dev-name > .badge.b-ok:only-child):not(:has(#outside-filter)) {
     --bandwidth-columns:inherit;
     --bandwidth-areas:inherit;
     --bandwidth-actions:inherit;
@@ -344,22 +344,22 @@
 }
 
 @media (max-width: 399px) {
-  :where([data-layout=focus][data-glass=liquid]) #dev-list.batch .dev-h {
+  :where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) #dev-list.batch .dev-h {
     grid-template-columns: auto minmax(0,1fr) auto;
   }
-  :where([data-layout=focus][data-glass=liquid]) #dev-list.batch :is(.check,.av) {
+  :where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) #dev-list.batch :is(.check,.av) {
     grid-area: 1 / 1;
     place-self: center;
   }
-  :where([data-layout=focus][data-glass=liquid]) #dev-list.batch .check {z-index: 1}
-  :where([data-layout=focus][data-glass=liquid]) #dev-list.batch .av svg {visibility: hidden}
+  :where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) #dev-list.batch .check {z-index: 1}
+  :where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) #dev-list.batch .av svg {visibility: hidden}
 }
 @media (max-width: 360px) {
-  :where([data-layout=focus][data-glass=liquid]) #dev-list {
+  :where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) #dev-list {
     --row-edge: 13px;
     --row-gap: 9px;
   }
-  :where([data-layout=focus][data-glass=liquid]) .focus-caption {font-size: 11.5px}
-  :where([data-layout=focus][data-glass=liquid]) #dev-list .dev-rate b {font-size: 13px}
-  :where([data-layout=focus][data-glass=liquid]) #p-devices .dev-pane .cc-tile {flex-direction: column}
+  :where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) .focus-caption {font-size: 11.5px}
+  :where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) #dev-list .dev-rate b {font-size: 13px}
+  :where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) #p-devices .dev-pane .cc-tile {flex-direction: column}
 }

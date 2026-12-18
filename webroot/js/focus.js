@@ -1,9 +1,9 @@
 /* HNC · Liquid layout. List order, permissions and network actions still
    belong to their original routes. Only the arrangement is a preference. */
 'use strict';
-var lastFocusMode = focusLayout();
+var lastFocusMode = liquidLayout();
 function refreshLiquidLayout() {
-  var next = focusLayout();
+  var next = liquidLayout();
   if (lastFocusMode === next) return;
   lastFocusMode = next;
   syncFocusSearch();
@@ -22,7 +22,7 @@ function refreshLiquidLayout() {
   if (typeof scheduleWpSceneSync === 'function') scheduleWpSceneSync();
 }
 function setLgLayout(value) {
-  var layout = value === 'focus' ? 'focus' : 'standard';
+  var layout = value === 'focus' || value === 'fusion' ? value : 'standard';
   var root = document.documentElement;
   if (root.dataset.layout === layout) return;
   root.dataset.layout = layout;
@@ -46,17 +46,24 @@ function syncFocusSearch() {
 }
 function focusDeviceControls(on) {
   var active = rosterSearching || !!S.q;
+  var fusion = fusionLayout();
+  // Only the frequent filters stay on the surface. All six predicates
+  // remain available in the picker, including their current live counts.
+  var quick = fusion ? '<div class="quick-pills fusion-views" id="qpill-bar" role="group" aria-label="快捷筛选设备"></div>' : '';
+  var batch = fusion ? '<button id="roster-batch" type="button" class="press" data-act="batch" aria-pressed="' +
+    !!S.batch + '" aria-label="' + (S.batch ? '退出批量选择' : '批量选择') + '">' +
+    (S.batch ? '退出' : '批量') + '</button>' : '';
   var search = '<div id="roster-search" class="roster-search"' + (active ? '' : ' hidden') + '>' +
     '<label>' + ico('search') + '<input id="q" type="search" inputmode="search" enterkeyhint="search" aria-label="搜索设备、IP、MAC" placeholder="名称、IP 或 MAC" autocomplete="off" value="' + esc(S.q) + '"></label>' +
     '<button type="button" data-focus-command="cancel-search">取消</button></div>';
   return '<div class="roster-head"><div class="roster-title">' +
-    '<h2>设备<span class="num" id="roster-count"></span></h2>' +
+    '<h2>设备' + (fusion ? '列表' : '') + '<span class="num" id="roster-count"' + (fusion ? ' hidden' : '') + '></span></h2>' +
     '<button type="button" id="roster-options" class="press" data-focus-command="filter" aria-haspopup="dialog" aria-label="筛选设备">' +
        '<span></span><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M3 6.5h18m-15 5.5h12m-9 5.5h6"/></svg>' +
-    '</button>' +
+    '</button>' + batch +
     '<button type="button" class="press" id="roster-more" data-focus-command="tools" aria-haspopup="dialog" aria-label="设备操作">' +
     '<svg width="23" height="23" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5.5" cy="12" r="1.85"/><circle cx="12" cy="12" r="1.85"/><circle cx="18.5" cy="12" r="1.85"/></svg>' +
-    '</button></div>' + search + '<div class="device-tally" aria-live="polite"><span id="list-on">' + on + '</span> 在线 · <span id="list-count">' + devListCount() + '</span></div></div>';
+    '</button></div>' + search + quick + '<div class="device-tally" aria-live="polite"><span id="list-on">' + on + '</span> 在线 · <span id="list-count">' + devListCount() + '</span></div></div>';
 }
 function focusRosterEmpty(message, label, action) {
   return '<div class="empty roster-clear">' + ico('search') + message +
@@ -68,9 +75,10 @@ function paintFocusRoster() {
   var filter = FILTERS.find(function (f) { return f[0] === S.filter; }) || FILTERS[0];
   var view = DEVICE_VIEWS.find(function (f) { return f[0] === S.qpill; }) || DEVICE_VIEWS[0];
   var scope = {recent:'近 7 天',online_only:'在线',offline_rules:'离线规则',all:'全部'}[filter[0]];
-  var text = view[0] === 'all' ? filter[1] : (scope === view[1] ? scope : scope + ' · ' + view[1]);
+  var fusion = fusionLayout();
+  var text = fusion ? scope : view[0] === 'all' ? filter[1] : (scope === view[1] ? scope : scope + ' · ' + view[1]);
   setReading($('span', trigger), text);
-  trigger.classList.toggle('has-filter', filter[0] !== 'recent' || view[0] !== 'all');
+  trigger.classList.toggle('has-filter', filter[0] !== 'recent' || (!fusion && view[0] !== 'all'));
   trigger.setAttribute('aria-label', '筛选设备，' + filter[2] + '，' + view[1]);
   var list = visibleDevs();
   setReading(count, S.devLoaded ? String(list.length) : '—');
@@ -125,7 +133,7 @@ function rosterPanelHead(title, back) {
 }
 function rosterMenu(maintenance, trigger) {
   var tools = deviceToolRows();
-  var batch = '<button type="button" class="row" data-act="batch">' + gi('blue','box') +
+  var batch = fusionLayout() ? '' : '<button type="button" class="row" data-act="batch">' + gi('blue','box') +
     '<span class="tx"><span class="t">' + (S.batch ? '退出批量选择' : '批量选择') + '</span></span>' + ico('right') + '</button>';
   var more = '<button type="button" class="row" data-focus-command="maintenance">' + gi('gray','tool') +
     '<span class="tx"><span class="t">维护与清理</span></span>' + ico('right') + '</button>';

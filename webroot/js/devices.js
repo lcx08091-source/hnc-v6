@@ -1420,7 +1420,7 @@ function renderDevices(anim1) {
   var focus = focusLayout();
   var h = '<div class="wrap' + (wide() ? ' dev-split' : '') + '"><div class="wrap" style="margin:0;max-width:none">' + bridgeBanner() + '<div id="sim-bn" style="display:contents">' + simBannerHtml() + '</div>' +
     '<div class="banner warn" id="offload-banner" hidden><span class="bi"><b>!</b></span><div style="min-width:0"><div class="bt">检测到硬件 offload 正在转发流量</div><div class="bm">系统的 BPF tether offload 可能绕过 tc，导致限速偏松。若限速失灵，可在系统设置里关闭热点硬件加速，或重开一次热点。</div></div><button class="bx" data-act="offload-dismiss" aria-label="忽略">×</button></div>' +
-    '<section class="' + (focus ? 'focus-monitor' : 'net-overview glass') + '" aria-label="热点概览">' +
+    '<section class="' + (liquidLayout() === 'focus' ? 'focus-monitor' : 'net-overview glass') + '" aria-label="热点概览">' +
     '<div class="net-head"><span class="net-online"><i id="h-dot" class="breathe' + (heroOff ? ' off' : '') + '"></i><span id="h-state">' + heroSt + '</span> <b id="h-on">' + heroOn + '</b><span>/ <span id="h-total">' + Math.max(S.devices.length, num(l.total, S.devices.length)) + '</span> 台 · <span id="list-hs-flows">' + hsFlows + '</span> 连接</span></span>' +
     '<span class="fresh" id="fresh"></span></div>' +
     '<div class="net-rates">' + ['dn', 'up'].map(function (key) {
@@ -1435,7 +1435,9 @@ function renderDevices(anim1) {
     // replace the device editors or lose their pending values.
     '<div class="roster-frame"><div id="roster" class="' + (focus ? 'focus-surface focus-roster' : 'standard-roster') + '">' +
     (focus ? focusDeviceControls(on) : standardDeviceControls(on)) +
-    (S.batch ? '<div class="glass batchbar swap"><div class="top"><span>已选 <b class="num" id="picked-n">' + Object.keys(S.picked).length + '</b> 台' + (focus ? '<small id="picked-hidden"></small>' : '') + '</span><button class="hint-a" data-act="b-all">全选</button><button class="hint-a" data-act="b-none">清空</button><button class="hint-a" data-act="batch">退出</button></div>' +
+    (S.batch ? '<div class="glass batchbar swap"><div class="top"><span>已选 <b class="num" id="picked-n">' + Object.keys(S.picked).length + '</b> 台' + (focus ? '<small id="picked-hidden"></small>' : '') + '</span>' +
+      '<button class="hint-a" data-act="b-all">全选</button><button class="hint-a" data-act="b-none">清空</button>' +
+      (fusionLayout() ? '' : '<button class="hint-a" data-act="batch">退出</button>') + '</div>' +
       '<div class="btns"><button class="btn sec press" data-act="b-tpl">应用模板</button><button class="btn sec press" data-act="b-clear">清除限速</button><button class="btn sec press" data-act="b-cdelay">清除延迟</button><button class="btn dan press" data-act="b-block">加黑</button><button class="btn ok press" data-act="b-unblock">解黑</button></div></div>' : '') +
     '<div class="dev-list' + (S.batch ? ' batch' : '') + '" id="dev-list">' + devListHtml() + '</div></div></div></div>' +
     (wide() ? '<div class="dev-side" id="dev-side">' + devSide() + '</div>' : '') + '</div>';

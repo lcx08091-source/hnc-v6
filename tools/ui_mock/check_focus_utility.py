@@ -1,5 +1,5 @@
-"""Exercise the guard and settings pages in the offline Focus layout.
-python tools/ui_mock/check_focus_utility.py preview.html [--shots directory]
+"""Exercise guard and settings in the compact offline layouts.
+python tools/ui_mock/check_focus_utility.py preview.html [--layout fusion] [--shots directory]
 """
 import argparse
 from pathlib import Path
@@ -7,10 +7,11 @@ from playwright.sync_api import expect, sync_playwright
 from check_matrix import check, launch, open_preview
 
 
-def exercise(browser, html, width, height, mode, shots):
+def exercise(browser, html, width, height, mode, shots, preferred='focus'):
     page, errors = open_preview(browser, html, width=width, height=height, freeze_time=1797568337)
     page.set_default_timeout(8000)
-    page.evaluate("m => { setTheme(m); setLgLayout('focus'); go('vector') }", mode)
+    page.evaluate("([m,p]) => { setTheme(m); setLgLayout(p); go('vector') }", [mode,preferred])
+    assert page.get_attribute('html', 'data-layout') == preferred
     get = page.locator
 
     def tap(selector):
@@ -26,7 +27,10 @@ def exercise(browser, html, width, height, mode, shots):
             page.screenshot(path=shots / f'{width}x{height}-{mode}-{stage}.png')
 
     def roundtrip(drafts):
-        for layout in ('standard', 'focus'):
+        layouts = ['standard']
+        if page.locator('#lab-layout [data-layout-pick=fusion]').count():
+            layouts.append('focus' if preferred == 'fusion' else 'fusion')
+        for layout in [*layouts, preferred]:
             page.evaluate('layout => setLgLayout(layout)', layout)
             for selector, value in drafts.items():
                 expect(get(selector)).to_have_value(value)
@@ -142,6 +146,7 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('html', type=Path)
     parser.add_argument('--shots', type=Path)
+    parser.add_argument('--layout', choices=['focus', 'fusion'], default='focus')
     args = parser.parse_args()
     if args.shots:
         args.shots.mkdir(parents=True, exist_ok=True)
@@ -149,5 +154,5 @@ if __name__ == '__main__':
         browser = launch(playwright)
         source = args.html.read_text(encoding='utf-8')
         for view in [(320, 720, 'dark'), (390, 844, 'light'), (915, 412, 'dark')]:
-            exercise(browser, source, *view, args.shots)
+            exercise(browser, source, *view, args.shots, args.layout)
         browser.close()
