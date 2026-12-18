@@ -4,6 +4,33 @@
   'use strict';
   const root = document.documentElement;
   const scene = document.querySelector('.mesh');
+  // Store geometry once. References are local to this document, including
+  // file: previews, and retain the text colour of each control.
+  const symbols = document.createElementNS('http://www.w3.org/2000/svg','svg');
+  symbols.setAttribute('width','0');
+  symbols.setAttribute('height','0');
+  symbols.setAttribute('aria-hidden','true');
+  symbols.style.position='absolute';
+  symbols.innerHTML='<defs>'+Object.entries(HNC_LIQUID_ICONS).map(([key,body]) =>
+    '<g id="hnc-icon-'+key+'" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" fill="none" fill-opacity="1">'+body+'</g>'
+  ).join('')+'</defs>';
+  document.body.appendChild(symbols);
+  // Header and shortcut template are static HTML rather than ico() callers.
+  function addSymbol(svg, key) {
+    if (svg) svg.innerHTML=iconLayers(key,svg.innerHTML);
+  }
+  addSymbol(document.querySelector('#v6-nav-btn svg'),'shield');
+  addSymbol(document.querySelector('#bell svg'),'bell');
+  addSymbol(document.querySelector('#theme-btn svg'),'theme');
+  const rack = document.getElementById('tool-rack');
+  if (rack) {
+    const icons={radio:'radio', notify:'bell', hotspot:'gauge', look:'palette'};
+    rack.content.querySelectorAll('[data-tool]').forEach(el=>{
+      addSymbol(el.querySelector('svg'),icons[el.dataset.tool]);
+      addSymbol(el.querySelector('.tool-arrow'),'right');
+    });
+  }
+
   // Paint the default scene at source resolution. One scene for the
   // viewport, independent of the number, positions or shapes of glass panels.
   function background() {

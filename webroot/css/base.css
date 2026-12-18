@@ -102,8 +102,9 @@ body{background:transparent}
  padding:10px max(var(--page-pad),env(safe-area-inset-right)) calc(106px + env(safe-area-inset-bottom)) max(var(--page-pad),env(safe-area-inset-left));
  scroll-padding-block:16px calc(110px + env(safe-area-inset-bottom))}
 .page::-webkit-scrollbar,.quick-pills::-webkit-scrollbar{display:none}
-.page:not(.on){visibility:hidden;pointer-events:none}
-.page:not(.on) *{visibility:hidden!important}
+.page:not(.on){pointer-events:none}
+.page:not(.on):not([data-glide]){visibility:hidden}
+.page:not(.on):not([data-glide]) *{visibility:hidden!important}
 .page:where(:not(#p-devices))::before{content:attr(data-title);display:block;max-width:var(--rail);margin:0 auto 15px;font:720 26px/1.25 var(--font)}
 .wrap,.cols,.cols>div{display:grid;grid-template-columns:minmax(0,1fr);gap:var(--space);min-width:0}
 .wrap{max-width:var(--rail);margin:auto}

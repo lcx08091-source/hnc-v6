@@ -249,7 +249,68 @@ var I = {
   leash:'<rect x="3" y="6.5" width="7.5" height="11" rx="3.6" fill="currentColor" fill-opacity=".15"/><rect x="13.5" y="6.5" width="7.5" height="11" rx="3.6" fill="currentColor" fill-opacity=".15"/><rect x="3" y="6.5" width="7.5" height="11" rx="3.6"/><rect x="13.5" y="6.5" width="7.5" height="11" rx="3.6"/><path d="M8.2 12h7.6"/>',
   thermo:'<path d="M14 14.76V5.5a2 2 0 1 0-4 0v9.26a4 4 0 1 0 4 0Z" fill="currentColor" fill-opacity=".16"/><path d="M14 14.76V5.5a2 2 0 1 0-4 0v9.26a4 4 0 1 0 4 0Z"/><circle cx="12" cy="17.5" r="1.5" fill="currentColor" stroke="none"/><path d="M16.8 6h2.2M16.8 9.5h1.6"/>'
 };
-function ico(k, cls) { return '<svg class="' + (cls || '') + '" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">' + (I[k] || '') + '</svg>'; }
+/* One local SVG definition per Liquid symbol. Both cached device avatars and
+   already-open sheets follow the root theme without recreating their widgets.
+   The shared 24-unit grid has a 20-unit ink box and optical overshoot for arcs. */
+var HNC_LIQUID_ICONS = {
+  'device-phone': '<rect x="5.6" y="1.9" width="12.8" height="20.2" rx="3.6" fill="currentColor" fill-opacity=".12"/><path d="M10.6 4.9h2.8M10 19.2h4" stroke-width="1.6"/>',
+  'device-tablet': '<rect x="1.8" y="4" width="20.4" height="16" rx="3.3" fill="currentColor" fill-opacity=".12"/><path d="M9.5 17h5" stroke-width="1.6"/>',
+  'device-pc': '<path d="M3.7 16V6.9A2.4 2.4 0 0 1 6.1 4.5h11.8a2.4 2.4 0 0 1 2.4 2.4V16" fill="currentColor" fill-opacity=".12"/><path d="M1.5 16H9l.8.9h4.4l.8-.9h7.5A3.6 3.6 0 0 1 19 19.5H5A3.6 3.6 0 0 1 1.5 16Z"/>',
+  'device-tv': '<rect x="1.7" y="3.7" width="20.6" height="13.5" rx="2.7" fill="currentColor" fill-opacity=".12"/><path d="m7 17.3-2.6 3m12.6-3 2.6 3M5 7h4" />',
+  'device-console': '<path d="M8 5.3h8c3.1 0 4.3 2.6 4.9 5.1l1.3 5.4a2.8 2.8 0 0 1-4.9 2.5l-2.6-3.1H9.3l-2.6 3.1a2.8 2.8 0 0 1-4.9-2.5l1.3-5.4C3.7 7.9 4.9 5.3 8 5.3Z" fill="currentColor" fill-opacity=".12"/><path d="M5.9 10.2h4M7.9 8.2v4"/><path d="M15.1 11.3h.01m2.1-2.2h.01" stroke-width="2.2"/>',
+  'device-iot': '<path d="M2.4 10.5 10 3.8a3 3 0 0 1 4 0l7.6 6.7M4.5 8.8v9.1a3 3 0 0 0 3 3h9a3 3 0 0 0 3-3V8.8"/><path d="M8.4 12.1a5.6 5.6 0 0 1 7.2 0" /><circle cx="12" cy="15.5" r="1.6" stroke="none" fill="currentColor"/>',
+  'device-watch': '<rect x="5.2" y="5.5" width="13" height="13" rx="4.4" fill="currentColor" fill-opacity=".12"/><path d="M7.8 5.5 8.5 2H15l.7 3.5m-7.9 13 .7 3.5H15l.7-3.5M11.8 8.8V12l2 1.5m6.8-3v2"/>',
+  'device-router': '<rect x="2" y="13.5" width="20" height="7" rx="2.7" fill="currentColor" fill-opacity=".12"/><path d="M4.8 13.5 3.5 5M19.2 13.5 20.5 5M7.6 5.2a6.8 6.8 0 0 1 8.8 0m-6.8 3a3.8 3.8 0 0 1 4.8 0M6 17h.1m3.1 0h.1m5.5 0H18"/>',
+  dev: '<rect x="1.9" y="3.7" width="20.2" height="13" rx="2.7" fill="currentColor" fill-opacity=".12"/><path d="M12 17v3.3M8 20.3h8"/>',
+  search: '<circle cx="10.4" cy="10.4" r="7.6"/><path d="m16.1 16.1 5.1 5.1" stroke-width="2.35"/>',
+  chev: '<path d="m5.7 9 6.3 6.4L18.3 9" stroke-width="2.35"/>',
+  right: '<path d="m9 5.7 6.4 6.3L9 18.3" stroke-width="2.35"/>',
+  refresh: '<path d="M20.2 9a8.6 8.6 0 1 0-.3 6.5M20.2 3.7V9h-5.3"/>',
+  copy: '<rect x="8.2" y="8.2" width="13" height="13" rx="3" fill="currentColor" fill-opacity=".12"/><path d="M4.9 15.4A3 3 0 0 1 2.8 12.5V5.8a3 3 0 0 1 3-3h6.7a3 3 0 0 1 2.9 2.1"/>',
+  edit: '<path d="M15.9 4.1a2.9 2.9 0 1 1 4 4L8.3 19.7l-5.2 1.2 1.2-5.2Zm-1.5 1.5 4 4M14 20.5h7"/>',
+  down: '<path d="M12 2.5v12.7M6.8 10l5.2 5.2 5.2-5.2M3 15.4V18a2.8 2.8 0 0 0 2.8 2.8h12.4A2.8 2.8 0 0 0 21 18v-2.6"/>',
+  check: '<path d="m3.9 12.5 5.4 5.4L20.1 6.1" stroke-width="2.35"/>',
+  shield: '<path d="M4 6.8c0-1 .5-1.6 1.4-1.9L11 2.7a3 3 0 0 1 2 0l5.6 2.2c.9.3 1.4.9 1.4 1.9v4c0 4.5-2.9 8.1-7 10.5a2 2 0 0 1-2 0c-4.1-2.4-7-6-7-10.5Z" fill="currentColor" fill-opacity=".1"/><path d="M8.6 11.8 11 14.2l4.5-4.7"/>',
+  bell: '<path d="M5.8 9.1a6.2 6.2 0 0 1 12.4 0c0 2.7.5 4.2 1.8 6.1.7 1.1 0 2.4-1.3 2.4H5.3c-1.3 0-2-1.3-1.3-2.4 1.3-1.9 1.8-3.4 1.8-6.1Z" fill="currentColor" fill-opacity=".1"/><path d="M10 20.5a2.7 2.7 0 0 0 4 0"/>',
+  theme: '<circle cx="12" cy="12" r="9.3"/><path d="M12 2.7a9.3 9.3 0 1 1 0 18.6Z" fill="currentColor" stroke="none"/>',
+  radio: '<path d="M4.8 15.4a10 10 0 0 1 0-12.8M19.2 15.4a10 10 0 0 0 0-12.8M7.6 5.5a5.5 5.5 0 0 0 0 7m8.8-7a5.5 5.5 0 0 1 0 7M8.1 21.4 12 9l3.9 12.4m-6.4-4h5"/><circle cx="12" cy="9" r="2" fill="currentColor" stroke="none"/>',
+  gauge: '<path d="M4.7 19h14.6c1.1 0 2-.6 2.3-1.7a10 10 0 1 0-19.2 0c.3 1.1 1.2 1.7 2.3 1.7Z" fill="currentColor" fill-opacity=".1"/><path d="m12 14 4.5-5M6 13.7h.1M8 9.6h.1M12 8h.1"/><circle cx="12" cy="14" r="1.7" stroke="none" fill="currentColor"/>',
+  wifi: '<path d="M1.7 8.5a15 15 0 0 1 20.6 0M5.1 12a10 10 0 0 1 13.8 0M8.5 15.5a5.2 5.2 0 0 1 7 0" stroke-width="2.15"/><circle cx="12" cy="18.8" r="1.55" stroke="none" fill="currentColor"/>',
+  globe: '<circle cx="12" cy="12" r="9.7" fill="currentColor" fill-opacity=".08"/><ellipse cx="12" cy="12" rx="4.1" ry="9.7"/><path d="M2.5 12h19"/>',
+  palette: '<path d="M12 2.5a9.5 9.5 0 0 0 0 19c1.9 0 2.9-1.4 2-3.1-.9-1.6-.1-2.9 1.4-2.9H17c3.2 0 4.5-2.1 4.5-4.9 0-4.5-4.9-8.1-9.5-8.1Z" fill="currentColor" fill-opacity=".08"/><path d="M6.6 13h.01M8.7 8.5h.01m4.59-1.6h.01m3.79 3.1h.01" stroke-width="2.8"/>',
+  bolt: '<path d="M13.8 2.2 4.9 13.4h6.5L10.2 22l8.9-11.4h-6.5Z" fill="currentColor" fill-opacity=".22"/>',
+  vector: '<path d="M10.6 2.9a3.1 3.1 0 0 1 2.8 0l6.1 3.4a2.7 2.7 0 0 1 1.4 2.4v6.6a2.7 2.7 0 0 1-1.4 2.4l-6.1 3.4a3.1 3.1 0 0 1-2.8 0l-6.1-3.4a2.7 2.7 0 0 1-1.4-2.4V8.7a2.7 2.7 0 0 1 1.4-2.4Z" fill="currentColor" fill-opacity=".1"/><path d="m7 13 2.8-.1L12 8l2.2 6.5 1.1-2.2H17"/>',
+  layers: '<path d="m3 7 9-4.4L21 7l-9 4.4Z" fill="currentColor" fill-opacity=".15"/><path d="m3 12 9 4.4 9-4.4M3 17l9 4.4 9-4.4"/>',
+  rocket: '<path d="M8.1 12.5C10 6.4 15.4 3 21 3c0 5.6-3.4 11-9.5 12.9ZM10.2 8 6 8.6 2.7 12h5.4m3.9 3.9v5.4l3.4-3.3.6-4.2M7 17c-1.7 0-3 1.4-3.4 3.4C5.7 20 7 18.7 7 17Z"/><circle cx="15.7" cy="8.3" r="1.5" fill="currentColor" stroke="none"/>',
+  merge: '<circle cx="5.6" cy="5.9" r="2.9"/><circle cx="5.6" cy="18.1" r="2.9"/><circle cx="18.4" cy="12" r="2.9"/><path d="M8.5 5.9c4.1 0 3 6.1 7 6.1m-7 6.1c4.1 0 3-6.1 7-6.1"/>',
+  heart: '<path d="M2 12h5.1l3-8.7 4.1 17.4 2.7-8.7H22"/>',
+  tool: '<path d="M15.1 6.7 18.8 3a6 6 0 0 0-7.9 7.6l-7.2 7.2a2 2 0 1 0 2.8 2.8l7.2-7.2a6 6 0 0 0 7.6-7.9l-3.7 3.7Z" fill="currentColor" fill-opacity=".12"/>',
+  cpu: '<rect x="5" y="5" width="14" height="14" rx="3.5" fill="currentColor" fill-opacity=".1"/><path d="M9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3"/><rect x="9" y="9" width="6" height="6" rx="1.8"/>',
+  doc: '<path d="M13.5 2.2H7.4a3 3 0 0 0-3 3v13.6a3 3 0 0 0 3 3h9.2a3 3 0 0 0 3-3V8.3Z" fill="currentColor" fill-opacity=".1"/><path d="M13.5 2.2v4.1a2 2 0 0 0 2 2h4.1M8.4 12.8h7.2m-7.2 4h4.5"/>',
+  trash: '<path d="M3 6.1h18M9 6V4.4a2.1 2.1 0 0 1 2.1-2.1h1.8A2.1 2.1 0 0 1 15 4.4V6M5 6l.9 12.6a3 3 0 0 0 3 2.8h6.2a3 3 0 0 0 3-2.8L19 6m-9 4 .3 7m3.7-7-.3 7"/>',
+  box: '<rect x="3" y="3" width="18" height="18" rx="4.8" fill="currentColor" fill-opacity=".1"/><path d="m7.8 12.2 2.9 2.9 5.5-5.7"/>',
+  flask: '<path d="M8 2.5h8M9.6 2.5v5.4l-5.4 10a2.3 2.3 0 0 0 2 3.4h11.6a2.3 2.3 0 0 0 2-3.4l-5.4-10V2.5M7.2 13.1c3.6-2.4 6.2 2.5 10 .4"/>',
+  lock: '<rect x="4.3" y="10.2" width="15.4" height="11.2" rx="3.4" fill="currentColor" fill-opacity=".1"/><path d="M7.4 10V7a4.6 4.6 0 0 1 9.2 0v3M12 14.5V17"/>',
+  tunnel: '<path d="M3.1 20.3v-8.6a8.9 8.9 0 0 1 17.8 0v8.6M8 20v-8a4 4 0 0 1 8 0v8M1.8 20.5h20.4"/>',
+  isolate: '<path d="M12 3v18"/><circle cx="5" cy="12" r="3" fill="currentColor" fill-opacity=".1"/><circle cx="19" cy="12" r="3" fill="currentColor" fill-opacity=".1"/>',
+  sim: '<path d="M13.3 2.3H8a3 3 0 0 0-3 3v13.4a3 3 0 0 0 3 3h8a3 3 0 0 0 3-3V8Z"/><rect x="8.8" y="10.3" width="6.4" height="7.3" rx="2" fill="currentColor" fill-opacity=".18"/>',
+  thermo: '<path d="M14.5 13.7V5a2.8 2.8 0 1 0-5.6 0v8.7a4.5 4.5 0 1 0 5.6 0Z" fill="currentColor" fill-opacity=".12"/><circle cx="11.7" cy="17.1" r="1.6" fill="currentColor" stroke="none"/><path d="M18.4 6h1.7m-1.7 4h1.1"/>',
+  leash: '<rect x="2.4" y="6.2" width="7.8" height="11.6" rx="3.9"/><rect x="13.8" y="6.2" width="7.8" height="11.6" rx="3.9"/><path d="M7.2 12h9.6"/>',
+  conns: '<circle cx="12" cy="12" r="9.6" fill="currentColor" fill-opacity=".1"/><path d="M12 12 18.7 5.3M16.7 12a4.7 4.7 0 1 1-4.7-4.7"/><circle cx="12" cy="12" r="1.5" fill="currentColor" stroke="none"/>',
+  trend: '<path d="m2.2 17.4 6.4-6.7 4.6 4.4 8.2-8.5m-6.5 0h6.5v6.5"/>',
+  warn: '<path d="M9.7 4a2.7 2.7 0 0 1 4.6 0l7.5 13a2.7 2.7 0 0 1-2.3 4H4.5a2.7 2.7 0 0 1-2.3-4Z" fill="currentColor" fill-opacity=".11"/><path d="M12 9v4.3m0 3.5h.01" stroke-width="2.3"/>',
+  ban: '<circle cx="12" cy="12" r="9.6" fill="currentColor" fill-opacity=".08"/><path d="m5.3 5.3 13.4 13.4"/>',
+  checked: '<circle cx="12" cy="12" r="9.6" fill="currentColor" fill-opacity=".12"/><path d="m7.7 12.2 2.8 2.8 5.8-6"/>',
+  cross: '<circle cx="12" cy="12" r="9.6" fill="currentColor" fill-opacity=".12"/><path d="m8.8 8.8 6.4 6.4m0-6.4-6.4 6.4"/>',
+  info: '<circle cx="12" cy="12" r="9.5" fill="currentColor" fill-opacity=".1"/><path d="M10.6 11.5H12V17m-1.7 0h3.4"/><circle cx="12" cy="7.4" r="1.2" fill="currentColor" stroke="none"/>'
+};
+function iconLayers(key, base) {
+  if (!Object.prototype.hasOwnProperty.call(HNC_LIQUID_ICONS, key)) return base;
+  return '<g class="symbol-base">' + base + '</g><use class="symbol-fluid" display="none" href="#hnc-icon-' + key + '"/>';
+}
+function ico(k, cls) {
+  return '<svg class="' + (cls || '') + '" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + iconLayers(k, I[k] || '') + '</svg>';
+}
 
 /* 轮廓层和透镜层共用坐标，拖动时只改变填色。动效作用于图标内部，避开透镜的位移。 */
 var HNC_TAB_SVGS = {
@@ -259,20 +320,20 @@ var HNC_TAB_SVGS = {
   stats: '<rect class="nav-bar" x="3" y="10" width="4" height="10" rx="1.8"/><rect class="nav-bar" x="10" y="3.5" width="4" height="16.5" rx="1.8"/><rect class="nav-bar" x="17" y="7" width="4" height="13" rx="1.8"/>',
   gear: '<path class="nav-cog" fill-rule="evenodd" d="M10 2.5h4l.8 2.3 1.9 1.1 2.4-.5 2 3.5-1.6 1.8v2.6l1.6 1.8-2 3.5-2.4-.5-1.9 1.1-.8 2.3h-4l-.8-2.3-1.9-1.1-2.4.5-2-3.5 1.6-1.8v-2.6L2.9 8.9l2-3.5 2.4.5 1.9-1.1ZM15.5 12a3.5 3.5 0 1 0-7 0 3.5 3.5 0 1 0 7 0Z"/>'
 };
-/* The Liquid glyphs use punched openings so a swipe never has to repaint
-   their interiors with an assumed dock colour. The older themes use strokes. */
-var HNC_DOCK_SOLIDS = {
-  dev: '<path d="M1 5.5A2.7 2.7 0 0 1 3.7 2.8h12.8a2.7 2.7 0 0 1 2.7 2.7v.7h-3.3a4.3 4.3 0 0 0-4.3 4.3v6.3H9.8v1.9h1.8v1.8H5.1a.9.9 0 1 1 0-1.8h2.5v-1.9H3.7A2.7 2.7 0 0 1 1 14.1Zm12.2 5a2.7 2.7 0 0 1 2.7-2.7h4.3a2.7 2.7 0 0 1 2.7 2.7v8.6a2.7 2.7 0 0 1-2.7 2.7h-4.3a2.7 2.7 0 0 1-2.7-2.7Zm3.8 8a.8.8 0 0 0 0 1.6h2.1a.8.8 0 1 0 0-1.6Z"/>',
-  apps: '<rect x="2.1" y="2.1" width="8.7" height="8.7" rx="2.65"/><rect x="2.1" y="13.2" width="8.7" height="8.7" rx="2.65"/><rect x="13.2" y="13.2" width="8.7" height="8.7" rx="2.65"/><rect class="nav-tile" x="13.5" y="2.5" width="8" height="8" rx="2.25"/>',
-  vector: '<path d="M10.4 1.9a4.8 4.8 0 0 1 3.2 0l6.1 2.2A2.2 2.2 0 0 1 21 6.2v4.2c0 4.7-3.6 9.3-8.1 11.6a2 2 0 0 1-1.8 0C6.6 19.7 3 15.1 3 10.4V6.2c0-1 .6-1.8 1.3-2.1Zm-4 11H9c.4 0 .8-.2 1-.6l1-2.7 1.8 5.8c.3.9 1.5 1 1.9.2l1.6-3.4h1.3a.95.95 0 1 0 0-1.9h-1.9c-.4 0-.7.2-.9.6l-.9 1.8-1.9-6a.97.97 0 0 0-1.8 0L8.3 11H6.4a.95.95 0 0 0 0 1.9Z"/>',
-  stats: '<rect x="2" y="10.2" width="5.35" height="10.8" rx="2.1"/><rect x="9.3" y="2.2" width="5.4" height="18.8" rx="2.1"/><rect x="16.65" y="6.5" width="5.35" height="14.5" rx="2.1"/>',
-  gear: '<path d="M11 1.4h2a1.2 1.2 0 0 1 1.2 1l.3 1.5 1.6.7 1.3-.9a1.2 1.2 0 0 1 1.5.2l1.2 1.2a1.2 1.2 0 0 1 .2 1.5l-.9 1.3.7 1.6 1.5.3a1.2 1.2 0 0 1 1 1.2v2a1.2 1.2 0 0 1-1 1.2l-1.5.3-.7 1.6.9 1.3a1.2 1.2 0 0 1-.2 1.5l-1.2 1.2a1.2 1.2 0 0 1-1.5.2l-1.3-.9-1.6.7-.3 1.5a1.2 1.2 0 0 1-1.2 1h-2a1.2 1.2 0 0 1-1.2-1l-.3-1.5-1.6-.7-1.3.9a1.2 1.2 0 0 1-1.5-.2l-1.2-1.2a1.2 1.2 0 0 1-.2-1.5l.9-1.3-.7-1.6-1.5-.3a1.2 1.2 0 0 1-1-1.2v-2a1.2 1.2 0 0 1 1-1.2l1.5-.3.7-1.6-.9-1.3a1.2 1.2 0 0 1 .2-1.5l1.2-1.2a1.2 1.2 0 0 1 1.5-.2l1.3.9 1.6-.7.3-1.5a1.2 1.2 0 0 1 1.2-1ZM16.6 12a4.6 4.6 0 1 0-9.2 0 4.6 4.6 0 0 0 9.2 0Z"/>'
+/* Fluid glyphs keep a single sharp outline. Ink travels with the moving lens
+   using the same continuous coverage as its zoom, even midway between tabs. */
+var HNC_LIQUID_TABS = {
+  dev: '<path d="M10.2 16H4.7A2.7 2.7 0 0 1 2 13.3v-7a2.7 2.7 0 0 1 2.7-2.7h10.6A2.7 2.7 0 0 1 18 6.3V6h-3.2a4.6 4.6 0 0 0-4.6 4.6Z" fill-opacity="calc(.05 + var(--cover, 0)*.52)" stroke="none"/><path d="M10 16H4.7A2.7 2.7 0 0 1 2 13.3v-7a2.7 2.7 0 0 1 2.7-2.7h10.6a2.7 2.7 0 0 1 2.7 2.5M8 16v4m-2.4 0h4.6" fill="none"/><rect x="13" y="8.7" width="9" height="12.6" rx="2.6" fill-opacity="calc(.05 + var(--cover, 0)*.54)"/><path d="M16.7 18.6h1.6" stroke-width="1.5"/>',
+  apps: '<rect x="2.9" y="2.9" width="7.1" height="7.1" rx="2.35"/><rect x="2.9" y="14" width="7.1" height="7.1" rx="2.35"/><rect x="14" y="14" width="7.1" height="7.1" rx="2.35"/><rect class="nav-tile" x="14.1" y="3.1" width="6.8" height="6.8" rx="2.1"/>',
+  vector: '<path d="M4 6.8c0-1 .5-1.6 1.4-1.9L11 2.7a3 3 0 0 1 2 0l5.6 2.2c.9.3 1.4.9 1.4 1.9v4c0 4.5-2.9 8.1-7 10.5a2 2 0 0 1-2 0c-4.1-2.4-7-6-7-10.5Z" fill-opacity="calc(.05 + var(--cover, 0)*.44)"/><path d="m8.6 11.8 2.4 2.4 4.5-4.7" fill="none" stroke-width="2.1"/>',
+  stats: '<rect x="2.9" y="12" width="3.9" height="8.5" rx="1.8"/><rect x="10.05" y="3.5" width="3.9" height="17" rx="1.8"/><rect x="17.2" y="7.7" width="3.9" height="12.8" rx="1.8"/>',
+  gear: '<path d="M10.8 2.3h2.4a1.2 1.2 0 0 1 1.2 1l.3 1.5 1.5.9 1.6-.5a1.3 1.3 0 0 1 1.5.6l1.2 2.1a1.3 1.3 0 0 1-.2 1.6l-1.2 1.2v2.6l1.2 1.2a1.3 1.3 0 0 1 .2 1.6l-1.2 2.1a1.3 1.3 0 0 1-1.5.6l-1.6-.5-1.5.9-.3 1.5a1.2 1.2 0 0 1-1.2 1h-2.4a1.2 1.2 0 0 1-1.2-1l-.3-1.5-1.5-.9-1.6.5a1.3 1.3 0 0 1-1.5-.6l-1.2-2.1a1.3 1.3 0 0 1 .2-1.6l1.2-1.2v-2.6L3.7 9.5a1.3 1.3 0 0 1-.2-1.6l1.2-2.1a1.3 1.3 0 0 1 1.5-.6l1.6.5 1.5-.9.3-1.5a1.2 1.2 0 0 1 1.2-1ZM15.4 12a3.4 3.4 0 1 0-6.8 0 3.4 3.4 0 1 0 6.8 0Z"/>'
 };
 function tabSvg(k, filled) {
   return '<svg class="tab-ic' + (filled ? ' is-fill' : '') + '" width="23" height="23" viewBox="0 0 24 24" fill="' + (filled ? 'currentColor' : 'none') + '" fill-opacity=".18" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
     '<g class="nav-outline">' + (HNC_TAB_SVGS[k] || HNC_TAB_SVGS.dev) + '</g>' +
-    '<g class="nav-solid" fill="currentColor" fill-opacity="1" fill-rule="evenodd" stroke="none">' +
-    (HNC_DOCK_SOLIDS[k] || HNC_DOCK_SOLIDS.dev) + '</g></svg>';
+    '<g class="nav-solid" fill="currentColor" fill-opacity="calc(.05 + var(--cover, 0)*.82)" fill-rule="evenodd" stroke-width="1.85">' +
+    (HNC_LIQUID_TABS[k] || HNC_LIQUID_TABS.dev) + '</g></svg>';
 }
 
 /* 实时 0..4 格 5G / Wi-Fi 信号阶梯矢量图标 */
@@ -1176,7 +1237,7 @@ var HNC_DEV_SVGS = {
   router: '<rect x="2.5" y="13" width="19" height="7" rx="2.2"/><path d="M5.5 13 4 4.5M18.5 13 20 4.5M8.4 7a5.5 5.5 0 0 1 7.2 0m-5.1 2.8a2.2 2.2 0 0 1 3 0M6.2 16.5h.1m2.8 0h.1m5.1 0h3.4"/>'
 };
 function devSvg(k, cls) {
-  var body = HNC_DEV_SVGS[k] || HNC_DEV_SVGS.router;
+  var body = iconLayers('device-' + k, HNC_DEV_SVGS[k] || HNC_DEV_SVGS.router);
   return '<svg class="dev-svg' + (cls ? ' ' + cls : '') + '" width="20" height="20" viewBox="0 0 24 24" fill="currentColor" fill-opacity=".1" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + body + '</svg>';
 }
 
@@ -1189,7 +1250,8 @@ var HNC_BENTO_SVGS = {
   thermo: '<path d="M14 14.76V5.5a2 2 0 1 0-4 0v9.26a4 4 0 1 0 4 0Z" fill="currentColor" fill-opacity=".22"/><path d="M14 14.76V5.5a2 2 0 1 0-4 0v9.26a4 4 0 1 0 4 0Z"/><circle cx="12" cy="17.5" r="1.5" fill="currentColor" stroke="none"/><path d="M16.8 6h2.2M16.8 9.5h1.6"/>'
 };
 function bentoSvg(k) {
-  var body = HNC_BENTO_SVGS[k] || HNC_BENTO_SVGS.conns;
+  var name = { sqm: 'bolt', appqos: 'layers', wl: 'shield' }[k] || k;
+  var body = iconLayers(name, HNC_BENTO_SVGS[k] || HNC_BENTO_SVGS.conns);
   return '<svg class="cc-svg" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + body + '</svg>';
 }
 
@@ -1221,7 +1283,8 @@ var HNC_UI_SVGS = {
   isolate: '<circle cx="7" cy="12" r="2.6" fill="currentColor" fill-opacity=".18"/><circle cx="17" cy="12" r="2.6" fill="currentColor" fill-opacity=".18"/><circle cx="7" cy="12" r="2.6"/><circle cx="17" cy="12" r="2.6"/><path d="M12 4.5v15"/>'
 };
 function uiSvg(name, cls) {
-  var body = HNC_UI_SVGS[name] || HNC_UI_SVGS.sparkles;
+  var symbol = { traffic: 'gauge', check: 'checked' }[name] || name;
+  var body = iconLayers(symbol, HNC_UI_SVGS[name] || HNC_UI_SVGS.sparkles);
   return '<svg class="ui-ic' + (cls ? ' ' + cls : '') + '" data-ic="' + name + '" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + body + '</svg>';
 }
 

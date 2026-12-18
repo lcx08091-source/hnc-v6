@@ -48,6 +48,7 @@
 .device-query input::placeholder {color:var(--subtle);opacity:.86}
 .device-query .dd-menu {z-index:14}
 .quick-pills {margin:0;display:flex;justify-content:space-between;align-items:center;gap:5px;padding:0;mask:none;-webkit-mask:none;scroll-padding:0}
+.qpill-fill {display:none}
 .quick-pills .qpill {
   color:var(--subtle);background:none;display:inline-flex;position:relative;flex:none;align-items:center;
   border:0;box-shadow:none;min-height:43px;gap:4px;font:500 13px/1.4 var(--font);padding:0 2px;border-radius:0

@@ -43,6 +43,8 @@ step_css = """() => {
  const now=performance.now();
  const starts=window.__reviewStarts ||= new WeakMap();
  for (const a of document.getAnimations()) {
+    // Scroll-driven apertures already run on the scroller's own clock.
+    if (a.timeline && a.timeline !== document.timeline) continue;
     if (a.playState === 'idle' || a.playState === 'finished') continue;
     const end=a.effect.getComputedTiming().endTime;
     if (!starts.has(a)) {
@@ -153,7 +155,16 @@ with sync_playwright() as playwright:
         old = page.evaluate("document.querySelector('.page.on').scrollTop")
         ease(duration,lambda f:page.evaluate("y=>document.querySelector('.page.on').scrollTop=y", old+(top-old)*f))
 
-    hold(.65)
+    hold(.55)
+    drag('devices','apps',.42)
+    hold(.48)
+    tap(tab('devices'),.08)
+    hold(.60)
+    tap('[data-qpill=blocked]',.09)
+    hold(.46)
+    tap('[data-qpill=all]',.09)
+    hold(.48)
+    assert page.evaluate("S.qpill==='all' && S.page==='devices'")
     if not args.light:
         # Show how the same material bends the background without any text.
         tap('#mode-pill', .08)

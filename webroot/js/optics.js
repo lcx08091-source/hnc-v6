@@ -9,9 +9,9 @@ var HNCOptics = (function () {
     fresnel:1, edge:1, saturation:1, brightness:1, curvature:1 };
   // CSS px: bevel, thickness, blur relative to 2px, channel split, light.
   var materials = {
-    panel:[18,22,1.02,.94,1.0], search:[12,15,1.22,.86,1],
-    round:[12,14,.78,.87,1], segment:[10,13,1.24,.71,.91],
-    control:[11,14,.92,.8,1], list:[13,14,1.85,.55,.76], readout:[14,16,1.65,.68,.81]
+    panel:[17,21,.79,.94,1.0], search:[12,15,.93,.86,1],
+    round:[12,14,.67,.87,1], segment:[10,13,.88,.71,.91],
+    control:[11,14,.78,.8,1], list:[13,14,1.23,.55,.76], readout:[14,16,1.16,.68,.81]
   };
   var shape = {
     pure:  [.54,.54,.63,.10,.49,.81,1.02],
@@ -40,6 +40,7 @@ var HNCOptics = (function () {
     if (!frame && eligible() && !timer && !document.hidden) frame=requestAnimationFrame(paint);
   }
   function clear() {
+    if (plate) plate.hidden=true;
     if (canvas) canvas.hidden=true;
     visible.forEach(function(el){el.removeAttribute('data-refract')});
     visible=[];
@@ -48,6 +49,7 @@ var HNCOptics = (function () {
   }
   function dispose() {
     clear();
+    releasePlate();
     if (renderer) renderer.destroy(true);
     if (canvas) canvas.remove();
     renderer=canvas=texture=surface=null;
@@ -71,7 +73,7 @@ var HNCOptics = (function () {
       // on a restored context. Only keep the canvas for its restore event.
       renderer=texture=surface=null;
       surfaceKey='';
-      fallback(); failed=true;
+      releasePlate(); fallback(); failed=true;
     });
     canvas.addEventListener('webglcontextrestored',function(e){
       if (canvas!==e.target) return;
@@ -86,6 +88,7 @@ var HNCOptics = (function () {
   function wallpaper(url) {
     if (url===src) return;
     src=url;
+    releasePlate();
     sourceImage=null;
     if (!url) { request(); return; }
     // The CSS wallpaper is already decoded by commitTextureToScreen. Never
@@ -126,9 +129,66 @@ var HNCOptics = (function () {
       refraction:b[5]*params.refraction,curvature:params.curvature,fresnel:params.fresnel,
       saturation:b[6]*params.saturation,brightness:params.brightness};
   }
+  // Long lists can be many screenfuls high. Filtering a backdrop of this
+  // size while moving it also rasterizes unseen rows in some WebViews.
+  // Reuse one softened view of the wallpaper. Only its aperture scrolls.
+  // The text, controls and any transient overlaid sheets are never copied.
+  var plate, mask, raster, aperture, cachedSource, cachedFilter, cachedBounds;
+  function releasePlate() {
+    if (aperture) aperture.forEach(function(a){a.cancel()});
+    if (plate) plate.remove();
+    plate=mask=raster=aperture=cachedSource=cachedFilter=cachedBounds=null;
+  }
+  function preparePlate(el,clip,r) {
+    if (!clip || !window.ScrollTimeline || !('filter' in CanvasRenderingContext2D.prototype)) return;
+    var w=innerWidth, h=innerHeight, length=page.scrollHeight-page.clientHeight;
+    if (length<=0) return releasePlate();
+    if (!plate) {
+      plate=document.createElement('div');
+      plate.id='hnc-list-view';
+      plate.hidden=true;
+      plate.setAttribute('aria-hidden','true');
+      raster=document.createElement('canvas');
+      mask=document.createElement('div');
+      mask.appendChild(raster);
+      plate.appendChild(mask);
+      canvas.before(plate);
+    }
+    var style=field('list'), dim=root.hasAttribute('data-wp-ready') && !root.dataset.probe ? Math.min(.75,+S.wpDim/100 || 0) : 0;
+    var filter=[surfaceKey,style.blur,style.saturation,style.brightness,dim].join(':');
+    if (cachedSource!==surface || cachedFilter!==filter) {
+      var scale=Math.min(1.5,devicePixelRatio||1,Math.sqrt(650000/(w*h)),1.9/Math.max(1,style.blur));
+      var sw=surface.naturalWidth||surface.width, sh=surface.naturalHeight||surface.height;
+      var crop=Math.min(sw/w,sh/h);
+      raster.width=Math.max(1,Math.round(w*scale));
+      raster.height=Math.max(1,Math.round(h*scale));
+      var ctx=raster.getContext('2d');
+      ctx.filter='blur('+(style.blur*scale*.86)+'px) saturate('+style.saturation+') brightness('+(style.brightness*(1-dim))+')';
+      ctx.drawImage(surface,(sw-w*crop)/2,(sh-h*crop)/2,w*crop,h*crop,0,0,raster.width,raster.height);
+      cachedSource=surface;
+      cachedFilter=filter;
+    }
+    var box=el.getBoundingClientRect();
+    var top=box.top+page.scrollTop;
+    var bounds=[top,box.left,box.width,box.height,r,length,clip.top,w,h].join(':');
+    if (bounds!==cachedBounds) {
+      plate.style.clipPath='inset('+clip.top+'px 0 0)';
+      mask.style.cssText='position:absolute;overflow:hidden;top:'+top+'px;left:'+box.left+'px;width:'+box.width+'px;height:'+box.height+'px;border-radius:'+r+'px';
+      raster.style.cssText='position:absolute;top:'+(-top)+'px;left:'+(-box.left)+'px;width:'+w+'px;height:'+h+'px';
+      if (aperture) aperture.forEach(function(a){a.cancel()});
+      var options={timeline:new ScrollTimeline({source:page,axis:'y'}),duration:'auto',fill:'both'};
+      // Equal and opposite translations keep the wallpaper fixed in the
+      // viewport while the rounded mask travels with the list.
+      function slide(node,distance) {
+        return node.animate([{transform:'translate3d(0,0,0)'},{transform:'translate3d(0,'+distance+'px,0)'}],options);
+      }
+      aperture=[slide(mask,-length),slide(raster,length)];
+      cachedBounds=bounds;
+    }
+  }
   function paint(now) {
     frame=0;
-    if (timer || !eligible() || document.hidden) return;
+    if (timer || !eligible() || document.hidden || (page && page.hasAttribute('data-glide'))) return;
     try {
       if (!isolated && surfaceNodes.some(function(pair){return !pair[0].isConnected})) collect();
       if (!prepare()) return fallback();
@@ -169,6 +229,16 @@ var HNCOptics = (function () {
         nodes.push(el);
         items.push(item);
       });
+      if (plate && !plate.hidden) plate.hidden=true;
+      if (!isolated && S.page==='devices') {
+        var list=document.getElementById('dev-list');
+        // A short landscape viewport can start with the list entirely
+        // below the fold. Its first motion still needs the cached scene.
+        if (list && list.offsetHeight) {
+          try { preparePlate(list,clip,parseFloat(getComputedStyle(list).borderTopLeftRadius)||0) }
+          catch (_) { releasePlate() }
+        } else releasePlate();
+      }
       if (!items.length) return fallback();
       var sig=signature.join(':');
       if (sig!==key) {
@@ -221,7 +291,9 @@ var HNCOptics = (function () {
     timer=setTimeout(function(){timer=0;collect()},delay);
   }
   function scroll(e) {
-    if (e.target===page) settle(105);
+    if (e.target!==page || !eligible()) return;
+    settle(105);
+    if (plate && plate.hidden && aperture && S.page==='devices' && !isolated) plate.hidden=false;
   }
   function down(e) {
     if (isolated || !eligible() || timer || !motionOn() || !fxOn('press')) return;
@@ -275,6 +347,7 @@ var HNCOptics = (function () {
       lastMode=on;
       if (window.HNCDock) HNCDock.enable(on);
       if (on) {
+        lastTuning='';
         watch();
         if (src && !sourceImage) {
           var selected=src;
@@ -288,8 +361,10 @@ var HNCOptics = (function () {
     var changed=signature!==lastTuning;
     if (changed) {
       lastTuning=signature;
+      if (on && window.HNCDock) HNCDock.tune(S.lgVariant,params);
       var v=field('panel');
       root.style.setProperty('--microblur',v.blur.toFixed(2)+'px');
+      root.style.setProperty('--listblur',field('list').blur.toFixed(2)+'px');
       root.style.setProperty('--glass-sat',v.saturation);
       root.style.setProperty('--glass-light',v.brightness);
     }
@@ -306,7 +381,8 @@ var HNCOptics = (function () {
     }
     var active=document.getElementById('p-'+S.page);
     if (active!==page) {
-      if (page) settle(320);
+      releasePlate();
+      if (page) settle(motionOn() && fxOn('page') ? 120 : 0);
       page=active;
       mo.disconnect();
       if (page) mo.observe(page,{childList:true});
@@ -336,11 +412,12 @@ var HNCOptics = (function () {
     if (value==='auto'||value==='lite') {
       if (info.mode!==value) failed=false;
       info.mode=value;
+      root.toggleAttribute('data-optics-lite',value==='lite');
       rebind(true,true);
     }
     return info.mode;
   }
-  function lens(energy,center) {if (lastMode && window.HNCDock) HNCDock.update(energy,center)}
+  function lens(contact,center) {if (lastMode && window.HNCDock) HNCDock.update(contact,center)}
   if (reduced && reduced.addEventListener) reduced.addEventListener('change',function(){rebind(true)});
   return {tune:tune,lens:lens,rebind:rebind,wallpaper:wallpaper,mode:mode,info:info,isolate:isolate};
 })();
@@ -353,20 +430,55 @@ function liquidGlass() { HNCOptics.rebind(false,true); }
    so dragging only relocates and stretches the cached field. */
 var HNCDock = (function () {
   var thumb, rail, svg, observer, active = false;
+  var range = 29, amplitude = range, split = 0;
+
+  // Only Prism takes three samples. The same displacement map drives all
+  // three, so uniform regions stay neutral. The tab icons live above this
+  // backdrop and never go through the channel filters.
+  function filterMarkup() {
+    function sample(scale) {
+      return '<feDisplacementMap in="SourceGraphic" in2="normals" xChannelSelector="R" yChannelSelector="G" scale="' + scale.toFixed(3) + '"/>';
+    }
+    if (!split) return sample(amplitude);
+    return [-1, 0, 1].map(function (offset, i) {
+      var channels = Array(20).fill(0);
+      channels[i * 6] = channels[18] = 1;
+      return sample(amplitude + offset * split) +
+        '<feColorMatrix values="' + channels.join(' ') + '" result="c' + i + '"/>';
+    }).join('') +
+      '<feComposite in="c0" in2="c1" operator="arithmetic" k2="1" k3="1" result="rg"/>' +
+      '<feComposite in="rg" in2="c2" operator="arithmetic" k2="1" k3="1"/>';
+  }
+  function configure(uri) {
+    svg.innerHTML = '<defs><filter id="dock-bend" x="0" y="0" width="1" height="1" filterUnits="objectBoundingBox" color-interpolation-filters="sRGB">' +
+      '<feImage preserveAspectRatio="none" result="normals"/>' + filterMarkup() + '</filter></defs>';
+    svg.querySelector('feImage').setAttribute('href',uri);
+  }
+  function tune(variant, params) {
+    var profile = variant === 'pure' ? .53 : variant === 'dew' ? 1.14 : 1;
+    var strength = range * Math.min(1.55, profile * params.thickness * params.refraction);
+    var separation = variant === 'prism' ? strength * .062 * params.dispersion : 0;
+    if (strength === amplitude && separation === split) return;
+    amplitude = strength;
+    split = separation;
+    if (svg) configure(svg.querySelector('feImage').getAttribute('href'));
+  }
   function build(entries) {
     if (!thumb || entries[0].target!==thumb) return;
     var rect = entries[0].contentRect;
     var w = Math.round(rect.width), h = Math.round(rect.height);
     if (!w || !h || w > 160 || h > 96) return;
-    rail.style.setProperty('--focus-w', w * .53 + 'px');
-    rail.style.setProperty('--focus-h', h * .54 + 'px');
+    rail.style.setProperty('--focus-w', w * .68 + 'px');
+    rail.style.setProperty('--focus-h', h * .69 + 'px');
+    var dpr = Math.min(2, Math.max(1, window.devicePixelRatio || 1));
+    w = Math.round(w * dpr); h = Math.round(h * dpr);
     var surface = document.createElement('canvas');
     surface.width = w; surface.height = h;
     var ctx = surface.getContext('2d');
     if (!ctx) return;
     var image = ctx.createImageData(w, h);
-    var scale = 24, unit = 255 / scale;
-    var radius = Math.min(w, h) / 2, bevel = radius * .43;
+    var unit = 255 / (range * dpr);
+    var radius = Math.min(w, h) / 2, bevel = radius * .39;
     for (var y = 0; y < h; y++) {
       for (var x = 0; x < w; x++) {
         var u = x + .5 - w / 2, v = y + .5 - h / 2;
@@ -375,8 +487,8 @@ var HNCDock = (function () {
         var len = Math.sqrt(nx * nx + ny * ny);
         var t = Math.max(0, Math.min(1, (len - radius + bevel) / bevel));
         // Rounded section. A ray entering glass from air bends toward the normal.
-        var angle = t * t * 1.34;
-        var bend = 9 * Math.tan(angle - Math.asin(Math.sin(angle) / 1.48)) / (len || 1);
+        var angle = t * t * 1.4;
+        var bend = 12 * dpr * Math.tan(angle - Math.asin(Math.sin(angle) / 1.48)) / (len || 1);
         var p = 4 * (y * w + x);
         image.data[p] = 127.5 - unit * (nx * bend + u * .09);
         image.data[p + 1] = 127.5 - unit * (ny * bend + v * .09);
@@ -384,24 +496,23 @@ var HNCDock = (function () {
       }
     }
     ctx.putImageData(image, 0, 0);
-    var uri = surface.toDataURL();
     if (!svg) {
       svg = document.createElementNS('http://www.w3.org/2000/svg','svg');
       svg.setAttribute('width','0');
       svg.setAttribute('height','0');
       svg.setAttribute('aria-hidden','true');
       svg.style.position = 'absolute';
-      svg.innerHTML = '<defs><filter id="dock-bend" x="0" y="0" width="1" height="1" filterUnits="objectBoundingBox" color-interpolation-filters="sRGB"><feImage preserveAspectRatio="none" result="normals"/><feDisplacementMap in="SourceGraphic" in2="normals" xChannelSelector="R" yChannelSelector="G" scale="' + scale + '"/></filter></defs>';
       document.body.appendChild(svg);
+      configure(surface.toDataURL());
+    } else {
+      svg.querySelector('feImage').setAttribute('href',surface.toDataURL());
     }
-    svg.querySelector('feImage').setAttribute('href',uri);
   }
-  function update(energy, center) {
-    var bend = !!svg && energy > (active ? .012 : .04) &&
-      (active || thumb.parentNode.classList.contains('pressing'));
+  function update(contact, center) {
+    var bend = !!svg && contact > (active ? .012 : .04);
     if (bend && Number.isFinite(center)) {
       rail.style.setProperty('--focus-x', center.toFixed(1) + 'px');
-      rail.style.setProperty('--transmission', (1 - .77 * Math.min(1, energy * 6)).toFixed(2));
+      rail.style.setProperty('--transmission', (1 - .94 * contact).toFixed(2));
     }
     if (bend === active) return;
     thumb.toggleAttribute('data-bend', bend);
@@ -426,5 +537,5 @@ var HNCDock = (function () {
       observer.observe(thumb);
     }
   }
-  return { enable: enable, update: update };
+  return { enable: enable, update: update, tune: tune };
 })();

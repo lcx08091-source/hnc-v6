@@ -6,7 +6,7 @@
   --theme-accent:#075fcb;--blue:var(--theme-accent);--rx:#065dc9;--tx:#006e69;
   --green:#19b67d;--orange:#b95415;--red:#c32d40;
   --text-1:#10203a;--text-2:#31435f;--text-3:#475875;--text-4:#50607d80;
-  --bg:#d5eaff;--glass-rgb:251 254 255;--volume:.395;
+  --bg:#d5eaff;--glass-rgb:251 254 255;--volume:.36;
   --sub-rgb:12 41 80;--depth:33 52 92;--sheet-on:white;--glass-ink:#0d213f;
   --input:rgb(var(--sub-rgb)/.066);--stroke:rgb(var(--sub-rgb)/.095);
   --divider:rgb(var(--sub-rgb)/.125);--lg-sub:var(--input);
@@ -22,10 +22,10 @@
   --r-lg:calc(var(--roundness)*var(--radius-factor,1));--r-md:calc(var(--r-lg)*.56);
   --scrim:rgba(8,17,34,.22)
 }
-:root[data-glass=liquid][data-lg-variant=pure] {--volume:.285;--roundness:24px}
-:root[data-glass=liquid][data-lg-variant=dew] {--volume:.505;--roundness:35px}
+:root[data-glass=liquid][data-lg-variant=pure] {--volume:.27;--roundness:24px}
+:root[data-glass=liquid][data-lg-variant=dew] {--volume:.465;--roundness:35px}
 :root[data-glass=liquid][data-theme=dark] {
-  --texture-tint:.34;--bg:#101b38;--glass-rgb:10 19 35;--sub-rgb:217 235 255;--depth:0 4 17;
+  --texture-tint:.30;--bg:#101b38;--glass-rgb:10 19 35;--sub-rgb:217 235 255;--depth:0 4 17;
   --theme-accent:#9ad6ff;--rx:#83dfff;--tx:#75f4d3;--orange:#ffb967;--red:#ff8690;
   --text-1:#f9fcff;--text-2:#dfedff;--text-3:#c6d6eb;--text-4:#c6d6eb90;
   --sheet-on:#092342;--glass-ink:#f0f7ff;--card-solid:#15213a;
@@ -37,12 +37,12 @@
 :root[data-glass=liquid][data-has-wp="1"] {
   --density:calc((var(--volume) + var(--tone-delta) + var(--adapt,.012)) * var(--glass-opacity,1))
 }
-:root[data-glass=liquid][data-wp-tone=dark][data-theme=light]{--adapt:.205}
+:root[data-glass=liquid][data-wp-tone=dark][data-theme=light]{--adapt:.21}
 :root[data-glass=liquid][data-wp-tone=light][data-theme=dark]{--adapt:.22}
 /* Keep the glass near the silhouettes thin. Only data surfaces gain a
    stronger reading layer over high-frequency, alternating light and dark. */
 :root[data-glass=liquid][data-wp-texture] :is(.glass,.search,.quick-pills,.device-query .dd-btn,.device-heading,#dev-list,.sample,.top-tools) {
-  --density:calc((var(--volume) + var(--tone-delta) + var(--texture-tint,.31)) * var(--glass-opacity,1));
+  --density:calc((var(--volume) + var(--tone-delta) + var(--texture-tint,.28)) * var(--glass-opacity,1));
   --card:rgb(var(--glass-rgb)/var(--density));
   --card-bg:var(--card);
   --clear:var(--card);
@@ -55,19 +55,30 @@
 :root[data-glass=liquid][data-wp-texture] .device-heading :is(h2,button){color:var(--text-1);text-shadow:none}
 [data-glass=liquid] .mesh .current {display:block;width:100%;height:100%}
 [data-glass=liquid] .mesh {background:var(--bg)}
-#hnc-optics {position:fixed;inset:0;pointer-events:none;z-index:-1;width:100%;height:100%}
+#hnc-list-view,#hnc-optics {position:fixed;inset:0;pointer-events:none;z-index:-1;width:100%;height:100%}
+#hnc-list-view canvas {width:100%;height:100%;display:block}
 [data-glass=liquid] .breathe{animation:none}
 [data-glass=liquid] {
-  --micro:blur(var(--microblur,2px)) saturate(var(--glass-sat,1.08)) brightness(var(--glass-light,1));
-  --regular:blur(calc(5px + var(--microblur,2px))) saturate(var(--glass-sat,1.08)) brightness(var(--glass-light,1));
+  --transmit:saturate(var(--glass-sat,1.08)) brightness(var(--glass-light,1));
+  --micro:blur(var(--microblur,1.6px)) var(--transmit);
+  --read-blur:blur(var(--listblur,2.46px)) var(--transmit);
+  --regular:blur(calc(4px + var(--microblur,1.6px))) var(--transmit);
   --lip:inset 0 .65px .45px rgba(255,255,255,.23),inset 0 -.7px .6px rgb(var(--depth)/.11);
   --clear:rgb(var(--glass-rgb)/max(0,calc(var(--density) - .09 * var(--glass-opacity,1))));
   --reading:rgb(var(--glass-rgb)/min(.94,calc(var(--density) + .18 * var(--glass-opacity,1))));
-  --data:rgb(var(--glass-rgb)/min(.96,calc(var(--density) + .35 * var(--glass-opacity,1))))
+  --data:rgb(var(--glass-rgb)/min(.96,calc(var(--density) + .285 * var(--glass-opacity,1))))
 }
 [data-glass=liquid] .glass {border:0;background:var(--data)}
-[data-glass=liquid] :where(.glass)[data-refract] {background:var(--reading)}
-[data-glass=liquid] :where(.net-overview,.ahero,.top-tools,.sample,.search,.device-query .dd-btn,.quick-pills,.device-actions):not([data-refract]) {
+/* Optical state controls sampling only. Keep the same ink and tint with
+   WebGL, while scrolling, on a context loss and in lightweight mode. */
+[data-glass=liquid] :where(.ahero,.app-cat-card,#v6-hero-card,.pu,.tool-rack,.scard-stack).glass {
+  background:var(--reading)
+}
+[data-glass=liquid]:where(:not(.lowfx,[data-optics-lite])) :where(#dev-list):not([data-refract]):not(:where(#hnc-list-view:not([hidden]) ~ .pages *)),
+[data-glass=liquid] :where(.app-cat-card,#v6-hero-card,.pu,.tool-rack,.scard-stack):not([data-refract]) {
+  -webkit-backdrop-filter:var(--read-blur);backdrop-filter:var(--read-blur)
+}
+[data-glass=liquid] :where(.net-overview,.ahero,.top-tools,.sample,.search,.device-query .dd-btn,.quick-pills,.device-actions,.seg:not(.small)):not([data-refract]) {
   -webkit-backdrop-filter:var(--micro);backdrop-filter:var(--micro)
 }
 [data-glass=liquid] :is(.sheet,.v6-drawer,.dd-menu,.toast,.undo-pill) {
@@ -78,26 +89,34 @@
   background:var(--card-solid);backdrop-filter:none;-webkit-backdrop-filter:none
 }
 [data-glass=liquid] .num {font-family:var(--font);letter-spacing:-.025em;font-variant-numeric:tabular-nums}
+[data-glass=liquid] .pages{overflow:hidden;overflow:clip}
 [data-glass=liquid] .header {min-height:70px;padding-block:15px 9px;gap:5px}
-[data-glass=liquid] .top-tools {display:flex;flex:none;gap:1px;margin-left:auto;border-radius:30px;padding:1px 3px;background:var(--clear);box-shadow:var(--lip),var(--shadow)}
+[data-glass=liquid] .top-tools {display:flex;flex:none;gap:1px;margin-left:auto;border-radius:30px;padding:2px 4px;background:var(--card);box-shadow:var(--lip),var(--shadow)}
 [data-glass=liquid] .hbtn {border-radius:50%;width:39px;height:40px}
+[data-glass=liquid] .symbol-base{display:none}
+[data-glass=liquid] .symbol-fluid{display:inline}
+[data-glass=liquid] .dev-h .av>.dev-svg{width:25px;height:25px;color:inherit}
+[data-glass=liquid] .hbtn svg{width:22px;height:22px}
 [data-glass=liquid] .hbtn:active {background:var(--input)}
-[data-glass=liquid] .hbadge{background:#ef374e;color:white;box-shadow:none;font-size:10px;top:-4px;right:-1px}
-[data-glass=liquid] .sample {height:36px;border-radius:24px;background:var(--clear);box-shadow:var(--lip),var(--shadow);color:var(--text-1);font-weight:540}
+[data-glass=liquid] .hbadge{background:#ef374e;color:white;box-shadow:none;font-size:10px;top:-5px;right:-2px}
+[data-glass=liquid] .sample {height:38px;border-radius:24px;background:var(--card);box-shadow:var(--lip),var(--shadow);color:var(--text-1);font-weight:540}
 [data-glass=liquid] .brand-title {font-size:24px;letter-spacing:-.055em}
 [data-glass=liquid] .page::before {font-size:29px;letter-spacing:-.035em;font-weight:720;padding-left:5px}
 [data-glass=liquid] .net-overview {padding:20px 21px 13px;box-shadow:var(--lip),var(--shadow-2);border-radius:calc(var(--r-lg) + 7px);background:var(--clear)}
 [data-glass=liquid] .net-rates {gap:8px;margin-top:20px;margin-bottom:9px}
 [data-glass=liquid] .net-readout b.num[id] {font:510 clamp(28px,10vw,46px)/1.16 var(--font);font-variant-numeric:tabular-nums;letter-spacing:-.055em}
-[data-glass=liquid] .net-readout small{font-size:12px}
+[data-glass=liquid] .net-readout small{font-size:12px;margin-left:2px;font-weight:520}
 [data-glass=liquid] .net-label{font-size:13px;gap:4px;font-weight:620}
 [data-glass=liquid] .net-label svg{width:15px;height:15px}
 [data-glass=liquid] .net-online {gap:4px}
+[data-glass=liquid] .net-head #fresh{color:var(--text-2)}
+[data-glass=liquid][data-theme=light][data-wp-tone=dark] .net-overview {--clear:var(--card);--text-2:#172a43;--rx:#004ba9;--tx:#005451}
 [data-glass=liquid][data-theme=dark] :is(.net-overview,.dev-h,.search,.dd-btn,.top-tools,.sample){text-shadow:0 1px 5px #030e2194}
 [data-glass=liquid][data-theme=dark] .net-chart{filter:drop-shadow(0 1px 2px #0516315c)}
 [data-glass=liquid] .net-chart {height:72px;touch-action:pan-y;background:none;cursor:crosshair;overflow:visible}
 [data-glass=liquid] .net-chart * {pointer-events:none}
 [data-glass=liquid] #hero-spark-hud{min-height:18px;font-size:11px;margin-top:3px}
+[data-glass=liquid] .net-feedback .v6-dev-banner-l>span.txt{text-wrap:balance}
 [data-glass=liquid] .net-feedback {margin:12px 0 -6px}
 [data-glass=liquid] .v6-dev-banner {margin:0}
 [data-glass=liquid] .device-console.glass {padding:0;background:none;box-shadow:none;backdrop-filter:none;-webkit-backdrop-filter:none}
@@ -121,19 +140,22 @@
 [data-glass=liquid] .search input::placeholder {color:var(--text-2)}
 [data-glass=liquid] .device-query .dd-btn {padding:0 15px;height:46px}
 [data-glass=liquid] .quick-pills {min-height:40px;gap:0;padding:3px;align-items:stretch;scroll-snap-type:x proximity}
-[data-glass=liquid] .quick-pills .qpill {border-radius:20px;justify-content:center;flex:1 0 auto;font-size:12px;min-height:34px;padding-inline:6px;scroll-snap-align:center}
-[data-glass=liquid] .quick-pills .qpill.on {background:rgb(var(--sub-rgb)/.13);color:var(--text-1);font-weight:660}
+[data-glass=liquid] .quick-pills .qpill {border-radius:20px;isolation:isolate;justify-content:center;flex:1 0 auto;font-size:12px;min-height:34px;padding-inline:6px;scroll-snap-align:center}
+[data-glass=liquid] .quick-pills .qpill.on {color:var(--text-1);font-weight:660}
+[data-glass=liquid] .qpill.on .qpill-fill {
+  display:block;position:absolute;inset:0;z-index:-1;border-radius:inherit;
+  background:rgb(var(--sub-rgb)/.14);box-shadow:inset 0 .7px 1px rgb(255 255 255/.15),0 2px 4px rgb(var(--depth)/.07)
+}
 [data-glass=liquid] .quick-pills .qpill.on:after{content:none}
-[data-glass=liquid] #dev-list:not(:empty) {gap:0;background:var(--data);border-radius:var(--r-lg);box-shadow:var(--shadow)}
-[data-glass=liquid] #dev-list[data-refract]:not(:empty) {background:var(--reading)}
+[data-glass=liquid] #dev-list:not(:empty) {gap:0;background:var(--reading);border-radius:var(--r-lg);box-shadow:var(--shadow)}
 [data-glass=liquid] #dev-list .dev {background:none;box-shadow:none;border-radius:0;border:0}
 [data-glass=liquid] #dev-list .dev:first-child {border-radius:var(--r-lg) var(--r-lg) 0 0}
 [data-glass=liquid] #dev-list .dev:last-child {border-bottom-left-radius:var(--r-lg);border-bottom-right-radius:var(--r-lg)}
-[data-glass=liquid] #dev-list .dev:is(.open,.sel){background:rgb(var(--glass-rgb)/.45)}
+[data-glass=liquid] #dev-list .dev:is(.open,.sel){background:rgb(var(--glass-rgb)/.31)}
 [data-glass=liquid] #dev-list .dev.sel {box-shadow:inset 3px 0 var(--ink-brand)}
 [data-glass=liquid] #dev-list .dev+.dev>.dev-h::before {content:"";position:absolute;inset:0 18px auto 66px;border-top:1px solid var(--divider)}
 [data-glass=liquid] .dev-h {padding:16px 17px 16px 14px;gap:12px;position:relative}
-[data-glass=liquid] .dev-h .av{width:44px;height:44px;border-radius:50%;background:var(--input);color:var(--ink-brand)}
+[data-glass=liquid] .dev-h .av{width:44px;height:44px;border-radius:50%;background:var(--input);color:var(--ink-brand);box-shadow:inset 0 .7px .65px rgb(var(--sub-rgb)/.13),inset 0 -.7px 1px rgb(var(--depth)/.15)}
 [data-glass=liquid] .av .dot {right:0;bottom:0;width:12px;height:12px;border:2px solid var(--card-solid)}
 [data-glass=liquid] .dev-name {gap:4px}
 [data-glass=liquid] .dev-h .nm {font-size:15px;white-space:normal;overflow-wrap:anywhere;font-weight:660;letter-spacing:-.018em}
@@ -175,7 +197,7 @@
 [data-glass=liquid] .v6-dot {box-shadow:none}
 [data-glass=liquid] .cc-tile .cc-orb {border-radius:50%;box-shadow:none}
 [data-glass=liquid] .v6-hero .cc-tile {padding:10px}
-[data-glass=liquid] .counter{padding-block:15px;border-radius:calc(var(--r-lg)*.73)}
+[data-glass=liquid] .counter{padding-block:15px;border-radius:calc(var(--r-lg)*.73);background:var(--reading);backdrop-filter:var(--micro);-webkit-backdrop-filter:var(--micro)}
 [data-glass=liquid] .counter .n {font-weight:600;font-size:29px}
 [data-glass=liquid] .counter .l {font-weight:500;color:var(--text-2)}
 [data-glass=liquid] .pu {padding:17px 18px}
@@ -201,7 +223,8 @@
 [data-glass=liquid] :is(.btn.pri,.chip.on) {background:var(--ink-brand);color:var(--sheet-on);border-color:transparent}
 [data-glass=liquid] .btn.sec {background:var(--input);color:var(--ink-brand);border:0}
 [data-glass=liquid] .seg {background:var(--reading);border:0;border-radius:35px}
-[data-glass=liquid] .seg .thumb {background:rgb(var(--glass-rgb)/.7);border-radius:inherit;box-shadow:0 2px 9px rgb(var(--depth)/.095)}
+[data-glass=liquid] .seg .thumb {background:rgb(var(--glass-rgb)/.72);border-radius:inherit;box-shadow:inset 0 .6px .7px rgb(255 255 255/.16),0 2px 9px rgb(var(--depth)/.095)}
+[data-glass=liquid][data-theme=dark] .seg .thumb {background:rgb(191 221 255/.17)}
 [data-glass=liquid] .seg button {font-weight:550;min-width:0;padding-inline:4px;transition:color .2s}
 [data-glass=liquid] .seg button.on {color:var(--ink-brand);font-weight:680}
 [data-glass=liquid] .seg.small{background:var(--input)}
@@ -232,7 +255,7 @@
 [data-glass=liquid][data-wp-ready] .brand-title svg{color:currentColor}
 
 [data-glass=liquid][data-wp-ready] :is(.wrap,.subview,.set-lv-sec,.cols>div)>:is(div.sec,.set-lv-hd,.set-top-meta,.dsec,.foot) {
-  background:rgb(var(--glass-rgb)/.78);color:var(--text-1);border-radius:var(--r-md);padding:8px 13px
+  background:var(--reading);color:var(--text-1);border-radius:var(--r-md);padding:8px 13px;backdrop-filter:var(--micro);-webkit-backdrop-filter:var(--micro)
 }
 [data-glass=liquid][data-wp-ready] .page::before {color:#142039;text-shadow:0 1px 6px #ffffffa6}
 [data-glass=liquid][data-wp-top=dark] .page::before {color:#fff;text-shadow:0 1px 6px #081728ad}
@@ -250,6 +273,8 @@
 }
 @media(max-width:355px) {
  [data-glass=liquid] .header{gap:3px}
+ [data-glass=liquid] .hbtn svg{width:21px;height:21px}
+ [data-glass=liquid] .dev-h .av>.dev-svg{width:23px;height:23px}
  [data-glass=liquid] .brand-title{font-size:18px}
  [data-glass=liquid] .device-heading h2{font-size:17px}
  [data-glass=liquid] .net-overview{padding-inline:14px}

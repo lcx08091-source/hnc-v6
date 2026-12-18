@@ -133,6 +133,36 @@ def check(page, file):
     settled(0)
     print("PASS 编辑时隐藏底栏，退出后恢复")
 
+    # Interrupt the horizontal slide at a known fraction of its duration.
+    # Both scrollers must retain their current positions through reversal.
+    assert page.evaluate("""() => {
+      go('apps');
+      if (gliding.length!==2) return false;
+      const p=document.querySelector('#p-devices'), a=document.querySelector('#p-apps');
+      for (const {effect} of gliding) {effect.pause();effect.currentTime=85}
+      const x=a.getBoundingClientRect().left, old=p.getBoundingClientRect().left;
+      if (x<=0 || old>=0 || Math.abs(x-old-innerWidth)>1 || !p.inert) return false;
+      go('devices');
+      return !p.inert && a.inert && Math.abs(x-a.getBoundingClientRect().left)<1 &&
+        Math.abs(old-p.getBoundingClientRect().left)<1;
+    }""")
+    page.wait_for_function("() => !gliding.length && !document.querySelector('.page[inert],.page[data-glide]')")
+    settled(0)
+    print("PASS 横向切页反向中断时保留两页位置，退出页不接收输入")
+    assert page.evaluate("""() => {
+      const rail=document.querySelector('#qpill-bar');
+      const all=rail.querySelector('[data-qpill=all]');
+      rail.querySelector('[data-qpill=blocked]').click();
+      if (!rail._sweep || S.qpill!=='blocked') return false;
+      rail._sweep.pause(); rail._sweep.currentTime=65;
+      const before=rail.querySelector('.qpill.on .qpill-fill').getBoundingClientRect();
+      all.click();
+      const after=rail.querySelector('.qpill.on .qpill-fill').getBoundingClientRect();
+      return all.isConnected && all.classList.contains('on') && S.qpill==='all' &&
+        Math.abs(before.x-after.x)<1 && Math.abs(before.width-after.width)<1;
+    }""")
+    print("PASS 筛选透镜可在移动中反向，按钮保留原节点")
+
     # Evaluate both sides of the interruption in a single event callback.
     assert page.evaluate("""async () => {
       go('stats');

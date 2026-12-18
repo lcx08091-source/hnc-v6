@@ -64,12 +64,22 @@ const recipes={pure:'纯透无框',prism:'棱镜色散',dew:'凝脂水滴'};
 const walls={none:'默认背景',clouds:'蓝天白云',forest:'森林',night:'夜景',portrait:'人物',fern:'蕨叶',lake:'湖面',flat:'纯灰',grid:'黑白网格',bands:'彩色斜纹',vivid:'高饱和色'};
 const details={expanded:'设备详情',delay:'延迟与丢包',quota:'应用与配额',appearance:'主题外观',lab:'预览设置','lab-optics':'光学调试','json-panel':'配置健康检查'};
 const liquid=!!source['screens/home.png'];
-const comparisons={
+const continuity=!!source['screens/holding-current.png'];
+const comparisons=continuity?{
+  'holding-before':'按住底栏 · 上次审核版',
+  'scrolling-before':'浅色滑动 · 上次审核版',
+  'settled-before':'浅色停稳 · 上次审核版',
+  'mountains-before':'雪山 · 上次审核版',
+  'forest-before':'森林 · 上次审核版',
+  'mountains-reference':'雪山 · 用户参考版',
+  'forest-reference':'森林 · 用户参考版'
+}:{
   'mountains-reference':'雪山 · 用户参考版', 'forest-reference':'森林 · 用户参考版',
   'mountains-before':'雪山 · 上次审核版', 'forest-before':'森林 · 上次审核版'
 };
 const pairs={'pure-prism':'纯透 / 棱镜','prism-dew':'棱镜 / 凝脂','pure-dew':'纯透 / 凝脂'};
 const tabs=liquid?['同图对照','三种配方','五个页面','壁纸','控件']:['三种配方','新旧对照','四套主题','壁纸','控件'];
+if(continuity)tabs.push('主题');
 let tab=0;
 function picture(img,file,title){
   img.alt=title;
@@ -100,12 +110,13 @@ function show(){
   }
   const samples={expanded:'设备控制',delay:'延迟与丢包',quota:'应用与配额',appearance:'主题外观',
     actions:'操作菜单',performance:'性能自测',optics:'光学参数',specimen:'圆形试镜',pill:'长条试镜'};
-  const group=liquid?[null,null,pages,walls,samples][tab]:[null,null,themes,walls,details][tab];
+  const group=liquid?[null,null,pages,walls,samples,themes][tab]:[null,null,themes,walls,details][tab];
   for(const [id,label] of Object.entries(group)){
     const fig=document.createElement('figure'),caption=document.createElement('figcaption');
     const img=new Image();img.loading='lazy';img.width=390;img.style.aspectRatio='390/844';
     caption.textContent=label;
-    if(liquid && tab===2)picture(img,'pages/liquid-'+tone+'-'+id+'.png',label);
+    if(liquid && tab===5)picture(img,'pages/'+id+'-'+tone+'-'+key+'.png',label);
+    else if(liquid && tab===2)picture(img,'pages/liquid-'+tone+'-'+id+'.png',label);
     else if(liquid && tab===4 && source['screens/'+id+'.png'])picture(img,'screens/'+id+'.png',label);
     else picture(img,tab===2?'pages/'+id+'-'+tone+'-'+key+'.png':tab===3?'wallpapers/'+id+'-'+tone+'.png':'controls/'+id+'.png',label);
     fig.append(caption,img);grid.appendChild(fig);
@@ -115,10 +126,10 @@ function select(i){
   tab=i;document.body.classList.toggle('compare',i<2);
   document.querySelectorAll('nav button').forEach((b,j)=>b.setAttribute('aria-pressed',i===j));
   if(liquid){
-    scene.hidden=i>=2;mode.hidden=i===0||i===4;
+    scene.hidden=i>=2&&i!==5;mode.hidden=i===0||i===4;
     const menu=(node,options)=>node.replaceChildren(...Object.entries(options).map(([k,text])=>new Option(text,k)));
-    menu(mode,i===1?{lens:'圆形试镜',material:'面板'}:{dark:'深色',light:'浅色'});
-    menu(scene,i===0?comparisons:i===1?pairs:{});
+    menu(mode,i===1?{material:'面板',lens:'圆形试镜'}:{dark:'深色',light:'浅色'});
+    menu(scene,i===0?comparisons:i===1?pairs:i===5?pages:{});
     show();return;
   }
   scene.hidden=i>2;mode.hidden=i===1||i===4;

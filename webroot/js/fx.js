@@ -86,7 +86,7 @@ function themePhys(mode) {
     liquid: {
       q: bouncy ? 'cubic-bezier(.19,1.12,.36,1)' : 'cubic-bezier(.2,1.04,.33,1)',
       soft: 'cubic-bezier(.2,.83,.27,1)',
-      lens: { k: bouncy ? 500 : 670, c: bouncy ? 34 : 43 },
+      lens: { k: bouncy ? 580 : 760, c: bouncy ? 31 : 38 },
       sheet: { k: bouncy ? 350 : 425, c: bouncy ? 31 : 38 },
       foldMs: 330, page: { dur: 310, step: 17, y: 12 },
       stagger: { max: 9, delay: 21, dur: 340, y: 10 },
@@ -363,9 +363,62 @@ function pageEnterTargets(pg) {
   return out;
 }
 
-function runPageEnterFx(to) {
+/* Keep both scroll positions and the wallpaper alive during a tab change.
+   The visible pages move as one strip. Re-grabbing the rail can reverse
+   the strip or bring in a third page without resetting visible positions. */
+var gliding=[];
+function endGlide() {
+  var group=gliding;
+  gliding=[];
+  group.forEach(function(part){
+    if (part.effect) part.effect.cancel();
+    part.el.removeAttribute('data-glide');
+    if (part.wasInteractive) part.el.removeAttribute('inert');
+  });
+}
+function glidePages(from,to) {
+  var width=to.offsetWidth;
+  if (!from || !width || !to.animate) return false;
+  var dir=ORDER.indexOf(to.dataset.page)>ORDER.indexOf(from.dataset.page)?1:-1;
+  var strip=gliding.map(function(part){
+    return {el:part.el,x:part.el.getBoundingClientRect().left/width};
+  }).filter(function(part){return Math.abs(part.x)<.9999});
+  endGlide();
+  if (!strip.length) strip.push({el:from,x:0});
+  var target=strip.find(function(part){return part.el===to});
+  if (!target) {
+    var edge=strip.reduce(function(a,p){return Math.max(a,dir*p.x)},0);
+    target={el:to,x:dir*(edge+1)};
+    strip.push(target);
+  }
+  if (Math.abs(target.x)<.001) return true;
+  var duration=clamp(318*Math.sqrt(Math.abs(target.x)),135,390);
+  function pos(x) {return {transform:'translate3d('+(100*x)+'%,0,0)'}}
+  var complete=function(){
+    if (gliding!==strip) return;
+    endGlide();
+    if (window.HNCOptics) HNCOptics.rebind(true);
+  };
+  gliding=strip;
+  for (var i=0;i<strip.length;i++) {
+    var part=strip[i];
+    part.el.setAttribute('data-glide','');
+    if (part.el!==to && !part.el.hasAttribute('inert')) {
+      part.wasInteractive=true;
+      part.el.setAttribute('inert','');
+    }
+    part.effect=anim(part.el,[pos(part.x),pos(part.x-target.x)],{
+      duration:duration,fill:'both',easing:'cubic-bezier(.28,.08,.17,1)'
+    });
+    if (!part.effect) {endGlide();return false}
+    if (part===target) part.effect.onfinish=part.effect.oncancel=complete;
+  }
+  return true;
+}
+function runPageEnterFx(to,from) {
   if (!to || !fxOn('page') || lowFx()) return;
   var tp = themePhys();
+  if (tp.mode==='liquid' && glidePages(from,to)) return;
   pageEnterTargets(to).forEach(function (el, i) { enterItem(el, tp.page, i, tp); });
 }
 
@@ -456,7 +509,7 @@ var shSpring = new Spring({ k: 340, c: 32.5 }, function (y) {
    其余效果在总开关关闭或系统要求减少动态效果时一律停用。 */
 var FX_LIST = [
   ['title', '大标题收起', '滚动时将页面标题收进顶栏（液态玻璃 / 毛玻璃）'],
-  ['page', '页面切换', '切换标签时按当前主题动效语言原地浮现'],
+  ['page', '页面切换', '液态玻璃横向滑动，其他主题按各自的动效切换'],
   ['sheet', '弹层跟手物理', '弹层支持跟手下拉阻尼与速度继承丝滑收起'],
   ['morph', '共享元素展开', '弹层从点击位置平滑展开'],
   ['press', '按压回弹', '按主题材质呈现水滴微鼓、阻尼软压或战术锁定'],
@@ -498,6 +551,10 @@ function applyMotion() {
   r.style.setProperty('--fold-lift', tp.mode === 'liquid' ? '-7px' : '-3px');
   r.classList.toggle('fx-nopress', !fxOn('press'));
   r.classList.toggle('fx-nopage', !fxOn('page'));
+  if (gliding.length && (tp.mode!=='liquid' || !fxOn('page') || lowFx())) {
+    endGlide();
+    if (window.HNCOptics) HNCOptics.rebind(true);
+  }
   r.classList.toggle('fx-nofold', !motionOn() || lowFx());
   if (!motionOn()) {
     liveEffects.forEach(function (a) { a.cancel(); });

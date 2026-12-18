@@ -132,8 +132,28 @@ def check_gestures(page, args):
     wait(page, "!!window.testScroll")
     moving = page.evaluate("testScroll")
     assert moving["path"] == "native" and moving["hidden"] and not moving["count"], moving
+    # 壁纸被反向位移，列表外框跟随原生滚动。检查位置时先停止移动，
+    # 两帧后取材质和列表的坐标，避免读取到不同合成帧的结果。
+    page.evaluate("""() => {
+      cancelAnimationFrame(testFrame);
+      const p=document.querySelector('#p-devices');
+      p.scrollTop=32;
+      window.holdMoving=setInterval(()=>p.dispatchEvent(new Event('scroll')),16);
+    }""")
+    if page.evaluate("'ScrollTimeline' in window && 'filter' in CanvasRenderingContext2D.prototype"):
+        frames(page)
+        assert page.evaluate("""() => {
+          const plate=document.querySelector('#hnc-list-view canvas');
+          if (!plate || !plate.getBoundingClientRect().width) return false;
+          const fixed=plate.getBoundingClientRect();
+          const mask=plate.parentElement.getBoundingClientRect();
+          const list=document.querySelector('#dev-list').getBoundingClientRect();
+          return Math.abs(fixed.y)<1 && Math.abs(fixed.x)<1 &&
+            Math.abs(list.y-mask.y)<1 && Math.abs(list.x-mask.x)<1 &&
+            getComputedStyle(document.querySelector('#dev-list')).backdropFilter==='none';
+        }""")
     capture(page, args, "scroll-native")
-    page.evaluate("cancelAnimationFrame(testFrame); document.querySelector('#p-devices').scrollTop=32")
+    page.evaluate("clearInterval(window.holdMoving)")
     wait(page, "HNCOptics.info.path==='webgl' && document.querySelector('.net-overview[data-refract]')")
     capture(page, args, "scrolled")
     rest = page.evaluate(info)
@@ -156,7 +176,13 @@ def check_gestures(page, args):
     lens = page.locator("#lens")
     start = lens.bounding_box()
     touch(session, "Start", x, y)
-    wait(page, "L.down && !L.drag && L.contact>.5")
+    wait(page, "L.down && !L.drag && L.contact>.98 && !L.raf")
+    held = lens.bounding_box()
+    rail = page.locator("#tabbar").bounding_box()
+    assert held["height"] > rail["height"] and held["y"] < rail["y"]
+    assert held["width"] > start["width"] * 1.10
+    assert page.locator("#dock-bend feDisplacementMap").count() == 3
+    page.evaluate("window.testBend=document.querySelector('#dock-bend feImage')")
     capture(page, args, "lens-held")
     assert lens.bounding_box()["width"] > start["width"]
     for i in range(1, 7):
@@ -164,17 +190,20 @@ def check_gestures(page, args):
     wait(page, "L.down && L.drag && L.contact>.8 && Math.abs(L.x-L.tx)<5")
     capture(page, args, "lens-drag")
     drag = lens.bounding_box()
+    assert page.evaluate("testBend===document.querySelector('#dock-bend feImage')")
     assert drag["width"] > start["width"] and page.evaluate("S.page==='devices'"), drag
     touch(session, "End")
     wait(page, "S.page==='stats' && !L.raf && !L.down && HNCOptics.info.path==='webgl'")
     capture(page, args, "lens-snapped")
     end = lens.bounding_box()
+    assert abs(end["height"] - start["height"]) < 1
+    assert not page.locator("#lens[data-bend],[data-aperture]").count()
     assert abs(end["width"] - start["width"]) < 1
     assert abs(end["x"] + end["width"] / 2 - dest) < 1
     assert abs(drag["x"] + drag["width"] / 2 - dest) < 7
     session.detach()
     return {"before": before, "pressed": pressed, "released": released, "scroll": moving,
-            "settled": rest, "panel": box, "lens": [start, drag, end]}
+            "settled": rest, "panel": box, "held": held, "rail": rail, "lens": [start, drag, end]}
 
 
 def check_preview(page, args, preview, errors):
@@ -199,6 +228,7 @@ def check_preview(page, args, preview, errors):
     for variant in RECIPES:
         page.evaluate("v=>setLgVariant(v)", variant)
         capture(page, args, "preview-" + variant)
+        assert page.locator("#dock-bend feDisplacementMap").count() == (3 if variant == "prism" else 1)
     page.evaluate("setLgVariant('prism')")
     for kind in ("flat", "vivid", "bands"):
         uploads = page.evaluate("HNCOptics.info.uploads")

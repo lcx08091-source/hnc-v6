@@ -128,11 +128,14 @@
 [data-glass="liquid"] .tabbar {
   --nav-ink: #161820;
   --nav-tone: 250 252 255;
-  --nav-density: .63;
-  --dock-soft: 11px;
-  --dock-pad: 15px;
-  --contact-density: .65;
-  --contact-light: .3;
+  --nav-density: .59;
+  --dock-soft: 8.5px;
+  --dock-pad: 13px;
+  --seat-tone: 14 44 79;
+  --seat-density: .082;
+  --raised-tone: 255 255 255;
+  --raised-density: .44;
+  --contact-light: .26;
   --nav-inset: 4px;
   width: calc(100% - 48px);
   height: 62px;
@@ -141,13 +144,16 @@
 }
 [data-theme="dark"][data-glass="liquid"] .tabbar {
   --nav-ink: #fff;
-  --nav-tone: 15 18 24;
-  --nav-density: .61;
-  --contact-density: .124;
-  --contact-light: .07;
+  --nav-tone: 11 20 34;
+  --nav-density: .56;
+  --seat-tone: 228 244 255;
+  --seat-density: .139;
+  --raised-tone: 50 81 112;
+  --raised-density: .29;
+  --contact-light: .31;
 }
-[data-glass="liquid"][data-lg-variant="pure"] .tabbar { --dock-soft: 9px }
-[data-glass="liquid"][data-lg-variant="dew"] .tabbar { --dock-soft: 15px }
+[data-glass="liquid"][data-lg-variant="pure"] .tabbar { --dock-soft: 6.75px }
+[data-glass="liquid"][data-lg-variant="dew"] .tabbar { --dock-soft: 11px }
 /* Overscan the backdrop texture before clipping. At the exact capsule
    bounds Blink can leak recognizable text along the last pixels of a blur. */
 [data-glass="liquid"] .tabbar-bg {
@@ -175,32 +181,35 @@
 [data-glass="liquid"] .lens {
   z-index: 1;
   border-radius: inherit;
-  background: rgb(255 255 255 /
-    calc(var(--contact-density) * (1 - .25 * var(--contact, 0)) * var(--glass-opacity, 1)));
+  --load: clamp(0, var(--contact, 0), 1);
+  --lift-shadow: calc(var(--load) * var(--shade-factor, 1));
+  background: rgb(var(--seat-tone) /
+    calc(var(--seat-density) * (1 - .79 * var(--load)) * var(--glass-opacity, 1)));
   box-shadow:
-    inset .4px .8px 1px rgb(255 255 255 / calc(var(--contact-light) + .26 * var(--contact, 0))),
-    inset -.2px -1px 1.2px rgb(255 255 255 / calc(.04 + .18 * var(--contact, 0))),
-    0 calc(1px + 4px * var(--contact, 0)) 11px -2px
-      rgb(11 23 36 / calc((.065 + .15 * var(--contact, 0)) * var(--shade-factor, 1)));
+    inset .4px .8px .8px rgb(255 255 255 / calc(.04 + var(--contact-light) * var(--load))),
+    inset -.25px -.8px 1px rgb(255 255 255 / calc(.16 * var(--load))),
+    inset 0 0 4px rgb(6 17 41 / calc(.19 * var(--load))),
+    0 1px 2px rgb(6 18 43 / calc(.13 * var(--lift-shadow))),
+    0 5px 10px -2px rgb(6 18 43 / calc(.21 * var(--lift-shadow)));
 }
 /* The movable aperture admits details through the regular blur. Refraction
    acts on those pixels behind the pressed thumb. Labels stay above both. */
 [data-glass="liquid"] .tabbar-bg[data-aperture] {
   --opening: radial-gradient(ellipse var(--focus-w) var(--focus-h),
-    rgb(0 0 0 / var(--transmission)) 68%, #000 100%);
+    rgb(0 0 0 / calc(.62 + .38 * var(--transmission))) 35%,
+    rgb(0 0 0 / var(--transmission)) 77%, #000 100%);
   -webkit-mask: var(--opening) calc(100% + var(--dock-pad) + var(--focus-x)) center / 200% 100% no-repeat;
   mask: var(--opening) calc(100% + var(--dock-pad) + var(--focus-x)) center / 200% 100% no-repeat;
 }
 [data-glass="liquid"] .lens[data-bend] {
-  backdrop-filter: blur(2.6px) url(#dock-bend) saturate(1.3);
-  background: rgb(var(--nav-tone) / calc(.56 * var(--glass-opacity, 1)));
+  backdrop-filter: blur(calc(var(--microblur, 1.6px) * .76)) url(#dock-bend) saturate(1.24);
 }
-[data-glass="liquid"] .lens[data-bend]::after {
+[data-glass="liquid"] .lens::after {
   content: "";
   position: absolute;
   inset: 0;
   border-radius: inherit;
-  background: rgb(255 255 255 / calc(.84 * var(--contact-density) * var(--glass-opacity, 1)));
+  background: rgb(var(--raised-tone) / calc(var(--load) * var(--raised-density) * var(--glass-opacity, 1)));
 }
 [data-glass="liquid"] .lens-in, [data-glass="liquid"] .lens-tint { display: none }
 [data-glass="liquid"] .tabs { -webkit-mask: none; mask: none }
@@ -210,7 +219,7 @@
   line-height: 13px;
   font-weight: 560;
   gap: 2px;
-  transform: scale(var(--tab-zoom, 1));
+  transform: var(--tab-transform, none);
 }
 [data-glass="liquid"] .tab.on { color: var(--ink-brand, var(--blue)) }
 [data-glass="liquid"] .tab .dot { background: #ff424e; left: calc(50% + 9px) }

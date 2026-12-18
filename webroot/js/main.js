@@ -137,8 +137,9 @@ function go(name) {
     rebindHyaliteTargets(null, false, true);
   }
   scheduleWpSceneSync();
-  // v5.35 升级: 严禁对 .page 本身施加位移或半透明组隔离(彻底保护子层 .glass backdrop-filter 采样根与零水平漂移)
-  if (typeof runPageEnterFx === 'function') runPageEnterFx(to);
+  // A horizontal push preserves scroll offsets. Never cross-fade the
+  // page group, which would isolate its glass from the wallpaper.
+  if (typeof runPageEnterFx === 'function') runPageEnterFx(to,from);
   clearTimeout(enterT);
   enterT = setTimeout(function () { enterT = 0; if (S.page === name) onEnter(name); }, 90);
 }
@@ -171,6 +172,7 @@ TABS.forEach(function (item) {
 
 var L = {
   x: 0, v: 0, tx: 0, contact: 0, contactV: 0, contactTo: 0,
+  lift: 0, liftV: 0, liftTo: 0, startY: 0,
   down: false, drag: false, pointer: null, index: 0,
   raf: 0, last: 0, layout: null, offset: 0, start: 0, lastX: 0, lastTime: 0, speed: 0
 };
@@ -179,7 +181,7 @@ function tabGeom() {
   var track = tabsEl.getBoundingClientRect(), box = bar.getBoundingClientRect();
   var w = Math.max(1, track.width / TABS.length);
   var left = track.left - box.left - bar.clientLeft;
-  return { w: w, totalW: track.width, padL: left, maxX: left + (TABS.length - 1) * w, screenLeft: track.left };
+  return { w: w, h: track.height, totalW: track.width, padL: left, maxX: left + (TABS.length - 1) * w, screenLeft: track.left };
 }
 
 function layoutLens() {
@@ -202,31 +204,42 @@ function paintLens() {
   var g = L.layout || tabGeom();
   var liquid = motionTheme() === 'liquid';
   var dynamic = liquid && fxOn('press') && !lowFx();
-  var press = dynamic ? clamp(L.contact, 0, 1) : 0;
-  var velocity = dynamic ? Math.tanh(L.v / (g.w * 16)) : 0;
-  var energy = Math.abs(velocity), stretch = motionParams.stretch;
-  var shape = S.lgVariant === 'dew' ? 1.18 : S.lgVariant === 'pure' ? .74 : 1;
-  var strain = energy * stretch * shape;
-  var sx = 1 + press * .052 * stretch + .116 * strain;
-  var sy = 1 + press * .076 * stretch - .055 * strain;
-  var travel = clamp(L.x, g.padL, g.maxX);
-  var rel = travel - g.padL;
-  var center = rel / g.w;
-  var pull = clamp(velocity * .028 * g.w * strain, -.06 * g.w, .06 * g.w);
-  var edge = Math.max(0, g.w * (sx - 1) / 2 - g.padL - 1);
-  var x = clamp(travel + pull, g.padL + edge, g.maxX - edge);
-
-  lens.style.transform = 'translate3d(' + x.toFixed(2) + 'px,0,0) scale(' + sx.toFixed(4) + ',' + sy.toFixed(4) + ')';
+  var x = clamp(L.x, g.padL, g.maxX), y = 0, sx = 1, sy = 1, press = 0;
+  if (dynamic) {
+    // The lifted lens clears both lips of the rail. A travelling lens
+    // lengthens along its velocity; at reversal the cross section rebounds.
+    var contact = clamp(L.contact, -.10, 1.13);
+    var speed = Math.tanh(L.v / (g.w * 11));
+    var profile = S.lgVariant === 'dew' ? 1.15 : S.lgVariant === 'pure' ? .78 : 1;
+    var strain = Math.abs(speed) * profile * motionParams.stretch;
+    var compact = g.h < 52;
+    press = clamp(contact, 0, 1);
+    var swell = clamp(1.1 - .65 * g.w / Math.max(1, g.h), .17, .32);
+    sx += Math.min(.43, swell * contact * motionParams.stretch + .128 * strain);
+    sy += Math.min(compact ? .31 : .40, (compact ? .274 : .328) * contact * motionParams.stretch - .061 * strain);
+    // Rubber-band the two end stops instead of clipping away overshoot.
+    x += 4 * Math.tanh((L.x - x) / 4) + 2.3 * speed * Math.min(1, strain);
+    y = clamp(L.lift, -4, compact ? 1.6 : 3);
+  }
+  lens.style.transform = 'translate3d(' + x.toFixed(2) + 'px,' + y.toFixed(2) + 'px,0) scale(' + sx.toFixed(4) + ',' + sy.toFixed(4) + ')';
+  var rel = x - g.padL;
   if (liquid) {
     lens.style.setProperty('--contact', press.toFixed(3));
+    var center = clamp(rel / g.w, 0, TABS.length - 1);
     for (var i = 0; i < TABS.length; i++) {
-      var t = Math.max(0, 1 - Math.abs(i - center));
+      var delta = i - center, t = Math.max(0, 1 - Math.abs(delta));
       var cover = t * t * (3 - 2 * t);
       var item = tabsEl.children[i];
+      // Magnify and displace the glyph without filtering any of its pixels.
+      // Only tabs crossing the moving boundary need their styles updated.
+      if (!t && item._outsideLens) continue;
+      item._outsideLens = !t;
       item.style.setProperty('--cover', cover.toFixed(3));
-      item.style.setProperty('--tab-zoom', (1 + cover * press * (motionParams.zoom - 1)).toFixed(4));
+      var zoom = press * (motionParams.zoom - 1);
+      var dx = g.w * delta * t * zoom * 1.65, dy = (y * .6 - press * .7) * cover;
+      item.style.setProperty('--tab-transform', 'translate(' + dx.toFixed(2) + 'px,' + dy.toFixed(2) + 'px) scale(' + (1 + cover * zoom).toFixed(4) + ')');
     }
-    if (window.HNCOptics) HNCOptics.lens(Math.min(1, energy * .87 + press * .24), x + g.w * .5);
+    if (window.HNCOptics) HNCOptics.lens(press, x + g.w * .5);
   } else {
     tabsEl.style.setProperty('--ml', rel.toFixed(2) + 'px');
     tabsEl.style.setProperty('--mr', (rel + g.w).toFixed(2) + 'px');
@@ -236,8 +249,9 @@ function paintLens() {
 
 function finishLens() {
   if (L.raf) cancelAnimationFrame(L.raf);
-  L.raf = L.last = L.v = L.contactV = 0;
+  L.raf = L.last = L.v = L.contactV = L.liftV = 0;
   L.x = L.tx;
+  L.lift = L.liftTo;
   L.contact = L.contactTo;
   paintLens();
   var locked = !L.down && motionTheme() === 'cyber' && !lowFx() && fxOn('press');
@@ -259,12 +273,16 @@ function stepLens(time) {
   // carries into the slower, theme-specific detent, including interruptions.
   var p = L.drag ? { k: 8100, c: 174 } : themePhys().lens;
   var slide = advanceSpring(L.x, L.v, L.tx, p.k, p.c, dt);
-  var contact = advanceSpring(L.contact, L.contactV, L.contactTo, L.down ? 1250 : 700, L.down ? 64 : 40, dt);
+  var contact = advanceSpring(L.contact, L.contactV, L.contactTo, L.down ? 980 : 545, L.down ? 46 : 29, dt);
+  var lift = advanceSpring(L.lift, L.liftV, L.liftTo, 1150, 48, dt);
   L.x = slide.x;
   L.v = slide.v;
+  L.lift = lift.x;
+  L.liftV = lift.v;
   L.contact = contact.x;
   L.contactV = contact.v;
   if (Math.abs(L.x - L.tx) < .08 && Math.abs(L.v) < 1.8 &&
+      Math.abs(L.lift - L.liftTo) < .05 && Math.abs(L.liftV) < 1 &&
       Math.abs(L.contact - L.contactTo) < .001 && Math.abs(L.contactV) < .018) {
     finishLens();
     return;
@@ -299,7 +317,7 @@ function syncTab(name, instant) {
   L.index = Math.max(0, ORDER.indexOf(name));
   markTabBtn(name);
   L.tx = g.padL + L.index * g.w;
-  L.contactTo = 0;
+  L.contactTo = L.liftTo = 0;
   if (instant) finishLens();
   else kick();
 }
@@ -315,6 +333,7 @@ bar.addEventListener('pointerdown', function (e) {
   L.down = true;
   L.drag = false;
   L.start = L.lastX = e.clientX;
+  L.startY = e.clientY;
   L.lastTime = performance.now();
   L.speed = 0;
   var anchor = L.x - g.padL - finger;
@@ -323,7 +342,13 @@ bar.addEventListener('pointerdown', function (e) {
   var hit = nearestSlot(finger, g);
   previewTab(hit);
   L.tx = g.padL + hit * g.w;
-  L.contactTo = fxOn('press') && motionTheme() === 'liquid' ? .68 : 0;
+  if (fxOn('press') && !lowFx() && motionTheme() === 'liquid') {
+    L.contactTo = 1;
+    L.liftTo = -1.2;
+    // Even a tap that starts and ends between two animation frames lifts
+    // the lens. Re-grabbing a moving lens keeps its existing momentum.
+    L.contactV += 26 * clamp(1 - L.contact, 0, 1);
+  }
   kick();
 });
 
@@ -338,13 +363,16 @@ function followLens(e) {
   L.lastTime = now;
   if (!L.drag) {
     L.drag = true;
-    L.contactTo = fxOn('press') && motionTheme() === 'liquid' ? 1 : 0;
     bar.classList.add('drag');
   }
   var g = L.layout;
   var retained = L.offset * Math.exp(-Math.abs(dx) / g.w);
   var local = e.clientX - g.screenLeft - g.w / 2 + retained;
   L.tx = clamp(g.padL + local, g.padL, g.maxX);
+  if (L.contactTo) {
+    L.liftTo = -1.2 + 3.6 * Math.tanh((e.clientY - L.startY) / 18);
+    L.tx += 6 * Math.tanh((local + g.padL - L.tx) / 19);
+  }
   previewTab(nearestSlot(local, g));
   kick();
 }
@@ -2867,7 +2895,7 @@ function showRollbackBanner(rb) {
     var p = active;
     active = null;
     var releaseProfile = {
-      liquid: { k: 640, c: FX.spring === 'bouncy' ? 31 : 37 },
+      liquid: { k: 590, c: FX.spring === 'bouncy' ? 24 : 29 },
       frosted: { k: 575, c: 48 },
       cyber: { k: 1780, c: 84 },
       default: { k: 1550, c: 79 }
@@ -3005,16 +3033,54 @@ function showRollbackBanner(rb) {
       ['blocked', '封锁', baseList.filter(function(d){ return d.blocked; }).length],
       ['rmac', '随机 MAC', baseList.filter(function(d){ return d.rmac; }).length]
     ];
-    var html = pills.map(function(p){
-      var title = (p[0] === 'sqm' ? '低延迟优先或应用分流' : p[1]) + ' ' + p[2] + ' 台';
-      return '<button type="button" class="qpill press' + (S.qpill === p[0] ? ' on' : '') + '" data-qpill="' + p[0] +
-        '" aria-pressed="' + (S.qpill === p[0]) + '" aria-label="' + title + '" title="' + title + '">' + p[1] + '<b>' + p[2] + '</b></button>';
-    }).join('');
     var bar = $('#qpill-bar');
     if (!bar) {
-      searchEl.insertAdjacentHTML('afterend', '<div class="quick-pills" id="qpill-bar">' + html + '</div>');
-    } else {
-      bar.innerHTML = html;
+      searchEl.insertAdjacentHTML('afterend','<div class="quick-pills" id="qpill-bar" role="group" aria-label="筛选设备"></div>');
+      bar=$('#qpill-bar');
+    }
+    // Keep the buttons, focus and scroll offset intact across polling ticks.
+    if (bar.childElementCount!==pills.length) {
+      bar.innerHTML=pills.map(function(p) {
+        return '<button type="button" class="qpill press" data-qpill="'+p[0]+'">'+
+          '<span class="qpill-fill" aria-hidden="true"></span>'+p[1]+'<b></b></button>';
+      }).join('');
+    }
+    var previous=bar.querySelector('.qpill.on');
+    var animate=previous && previous.dataset.qpill!==S.qpill &&
+      motionTheme()==='liquid' && motionOn() && !lowFx() && fxOn('press');
+    var start=animate && previous.firstElementChild.getBoundingClientRect();
+    pills.forEach(function(p,i){
+      var title=(p[0]==='sqm'?'低延迟优先或应用分流':p[1])+' '+p[2]+' 台';
+      var btn=bar.children[i], selected=S.qpill===p[0];
+      if (btn.title!==title) {
+        btn.setAttribute('aria-label',title);
+        btn.title=title;
+        setReading(btn.lastElementChild,p[2]);
+      }
+      if (btn.getAttribute('aria-pressed')!==String(selected)) {
+        btn.classList.toggle('on',selected);
+        btn.setAttribute('aria-pressed',String(selected));
+      }
+    });
+    if (animate && start.width) {
+      var selected=bar.querySelector('.qpill.on');
+      if (!selected) return;
+      var el=selected.firstElementChild;
+      if (bar._sweep) bar._sweep.cancel();
+      var box=el.getBoundingClientRect(), dx=start.x-box.x+(start.width-box.width)/2;
+      if (!box.width) return;
+      var travel=Math.min(1,Math.abs(dx)/130);
+      function at(x,sx,sy) {return 'translate3d('+x+'px,0,0) scale('+sx+','+sy+')'}
+      bar._sweep=anim(el,[
+        {transform:at(dx,start.width/box.width,1)},
+        {transform:at(dx*.55,1+travel*.18,.94),offset:.42},
+        {transform:at(-Math.sign(dx)*1.8,.98,1.025),offset:.84},
+        {transform:at(0,1,1)}
+      ],{duration:360,easing:'cubic-bezier(.22,.66,.24,1)'});
+      var rail=bar.getBoundingClientRect();
+      if (box.left<rail.left || box.right>rail.right) {
+        bar.scrollBy({left:box.left<rail.left?box.left-rail.left-4:box.right-rail.right+4,behavior:'smooth'});
+      }
     }
   }
 

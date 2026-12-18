@@ -2087,7 +2087,7 @@ function v6DevicesStripHtml() {
     var limits = [];
     if (arbInfo.down_mbps > 0) limits.push('↓' + arbInfo.down_mbps);
     if (arbInfo.up_mbps > 0) limits.push('↑' + arbInfo.up_mbps);
-    parts.push(arbInfo.sourceLabel + (limits.length ? '  ' + limits.join('  ') + ' Mbps' : ''));
+    parts.push(arbInfo.sourceLabel + (limits.length ? '  ' + limits.join('  ') + '\u00a0Mbps' : ''));
     dotCls = 'warn';
   } else if (escortCnt > 0) {
     var view = v6ExpressReading(V6.express);
