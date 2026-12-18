@@ -159,10 +159,65 @@ def check(browser, file):
     print("PASS 连接抽屉二级弹窗、退场重开及逐层后退，无外部请求", flush=True)
 
 
+def check_theme_exit(browser, file):
+    """A change of theme must not leave a second, invisible exit transition."""
+    page, errors = open_preview(browser, file.read_text(encoding="utf-8"))
+    assert page.evaluate("window.__HNC_MOCK_PREVIEW__===true")
+    page.set_default_timeout(12000)
+    page.evaluate("setTheme('light')")
+    page.wait_for_timeout(730)
+    for style in ['alpha2', 'cyber', 'default', 'frosted', 'liquid']:
+        page.tap('#tab-settings')
+        page.wait_for_selector('#p-settings.on [data-tool=look]')
+        page.wait_for_timeout(610)
+        page.tap('#p-settings [data-tool=look]')
+        page.wait_for_function("() => SM.open && !shSpring.raf && !$('#sheet')._morphAnim")
+        page.tap(f'#sheet [data-style-pick="{style}"]')
+        page.wait_for_function("value => motionTheme()===value", arg=style)
+        page.wait_for_timeout(880)
+        page.evaluate("""() => {
+          const modal=$('#sheet'), scrim=$('#scrim'), tab=$('#tab-devices');
+          const data=window.exitAudit={blocked:0,hidden:null,ready:null};
+          modal.querySelector('.look-title [data-close]').addEventListener('click',()=>{
+            const start=performance.now();
+            function sample(){
+              const time=Math.round(performance.now()-start);
+              const bounds=tab.getBoundingClientRect();
+              const top=document.elementFromPoint(bounds.left+bounds.width/2,bounds.top+bounds.height/2);
+              const gone=(modal.getBoundingClientRect().top>=innerHeight ||
+                getComputedStyle(modal).visibility==='hidden') && +getComputedStyle(scrim).opacity===0;
+              if(gone && data.hidden===null)data.hidden=time;
+              if(tab.contains(top)){
+                data.ready=time;
+                data.clear=gone;
+                return;
+              }
+              if(gone)data.blocked++;
+              if(time<5500)requestAnimationFrame(sample);
+            }
+            requestAnimationFrame(sample);
+          },{once:true});
+        }""")
+        page.tap('#sheet .look-title [data-close]')
+        page.wait_for_function('() => exitAudit.ready!==null')
+        audit=page.evaluate('exitAudit')
+        print('appearance exit', style, audit, flush=True)
+        assert audit['clear'] and audit['blocked']<=2, (style, audit)
+        page.tap('#tab-devices')
+        page.wait_for_selector('#p-devices.on')
+        page.wait_for_timeout(540)
+    assert not errors, errors
+    page.context.close()
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("preview", type=Path)
+    args=parser.parse_args()
     with sync_playwright() as p:
         browser = launch(p)
-        check(browser, parser.parse_args().preview)
-        browser.close()
+        try:
+            check(browser, args.preview)
+            check_theme_exit(browser, args.preview)
+        finally:
+            browser.close()

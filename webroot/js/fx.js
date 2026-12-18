@@ -484,8 +484,10 @@ Spring.prototype.stop = function () {
   if (this.raf) cancelAnimationFrame(this.raf);
   this.raf = this.last = 0;
 };
-Spring.prototype.go = function (to, v, p) {
+Spring.prototype.go = function (to, v, p, offscreenAt) {
   this.to = to;
+  // Retargeting a closing panel must restore its full travel immediately.
+  this.offscreenAt = offscreenAt == null ? Infinity : offscreenAt;
   if (v != null) this.v = v;
   if (p) { this.k = p.k; this.c = p.c; }
   if (!motionOn()) {
@@ -498,7 +500,8 @@ Spring.prototype.step = function (t) {
   this.last = t;
   this.x = next.x;
   this.v = next.v;
-  if (!motionOn() || (Math.abs(this.x - this.to) < this.eps && Math.abs(this.v) < this.eps * 10)) {
+  if (!motionOn() || this.x >= this.offscreenAt ||
+      (Math.abs(this.x - this.to) < this.eps && Math.abs(this.v) < this.eps * 10)) {
     this.set(this.to);
     if (this.onRest) this.onRest();
   } else {
@@ -508,6 +511,10 @@ Spring.prototype.step = function (t) {
 };
 function springP() { return themePhys().sheet; }
 function appleSheet() { return motionOn() && !lowFx(); }
+// One decision for the JS motion and its CSS fallback, including a theme
+// change while the sheet is open. A second transition after the spring
+// settles keeps the transparent scrim in front of the next tap.
+function sheetFxOn() { return appleSheet() && fxOn('sheet'); }
 // Move the shell and reveal its contents at full resolution. Only the last
 // part of the travel narrows the leading edge; keep the resting shadow clear.
 function paintPanelY(el, y, height) {
@@ -618,13 +625,13 @@ function applyMotion() {
     if (window.HNCOptics) HNCOptics.rebind(true);
   }
   r.classList.toggle('fx-nofold', !motionOn() || lowFx());
-  r.classList.toggle('fx-sheet-spring', tp.mode === 'liquid' && !lowFx() && fxOn('sheet'));
+  r.classList.toggle('fx-sheet-spring', sheetFxOn());
   if (!motionOn()) {
     liveEffects.forEach(function (a) { a.cancel(); });
     if (typeof L !== 'undefined' && L && typeof finishLens === 'function') finishLens();
   }
   // 弹层打开或收起途中若关闭动画 / 开启低配简化: 立即清理弹簧与内联属性，交回静态 CSS
-  if ((SM.open || SM.closing) && !appleSheet()) {
+  if ((SM.open || SM.closing) && !sheetFxOn()) {
     SM.open = false; SM.closing = false;
     shSpring.stop();
     clearSheetMotion(document.getElementById('sheet'), document.getElementById('scrim'));

@@ -121,10 +121,6 @@ function syncModalHistory() {
 }
 window.__hncSyncModalHistory = syncModalHistory;
 
-function sheetFxOn() {
-  return appleSheet() && (typeof fxOn !== 'function' || fxOn('sheet'));
-}
-
 function sheetHeight(sh) {
   var height = sh.offsetHeight || 520;
   return motionTheme() === 'liquid' ? height : Math.max(260, height);
@@ -229,7 +225,9 @@ function sheetCloseFx(v) {
   if (motionTheme() === 'liquid') paintSheetY(shSpring.x);
   else if (sc) sc.style.transition = sc.style.opacity = '';
   var outY = Math.max(SM.h, window.innerHeight - sh.offsetTop) + 12;
-  shSpring.go(outY, v || null, springP());
+  // Stop once the leading edge has passed the viewport. The scrim still
+  // owns touches until its own fade ends, including interrupted gestures.
+  shSpring.go(outY, v || null, springP(), outY - 8);
   return true;
 }
 
