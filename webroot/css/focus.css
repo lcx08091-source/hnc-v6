@@ -1,0 +1,373 @@
+/* HNC · Liquid / focus */
+[data-layout=focus][data-glass=liquid] {
+  --focus-paper: #fbfcfe;
+  --focus-muted: #585f69;
+  --focus-line: rgb(32 44 65 / .115);
+  --focus-fill: #eef1f5;
+  --focus-radius: calc(28px * var(--radius-factor,1));
+}
+[data-layout=focus][data-glass=liquid][data-theme=dark] {
+  --focus-paper: #1c1d20;
+  --focus-muted: #b7bbc4;
+  --focus-line: rgb(220 232 248 / .14);
+  --focus-fill: #2a2c31;
+}
+[data-layout=focus][data-glass=liquid] .focus-surface {
+  background: var(--focus-paper);
+  color: var(--text-1);
+  border-radius: var(--focus-radius);
+}
+
+/* The graph sits on the scene. Its contrast wash travels with the graph
+   and fades into the upper margin, leaving the rest of the photo intact. */
+[data-layout=focus][data-glass=liquid] .page {
+  --page-pad: clamp(9px,2.7vw,18px);
+  --space: 12px;
+  padding-top: 13px;
+}
+[data-layout=focus][data-glass=liquid] .page::before {
+  font-size: clamp(27px,7.8vw,34px);
+  padding-left: 10px;
+  margin-bottom: 16px;
+}
+[data-layout=focus][data-glass=liquid] #p-devices {--page-pad:clamp(11px,3.85vw,19px)}
+[data-layout=focus][data-glass=liquid] #lgd-badge {
+  width:8px;height:8px;min-width:0;top:1px;right:3px;padding:0;
+  overflow:hidden;color:transparent
+}
+.focus-monitor {
+  --readout: #fff;
+  --subtle: rgb(255 255 255 / .91);
+  --hairline: rgb(255 255 255 / .18);
+  --divider: rgb(255 255 255 / .2);
+  --line-in: #9ddaff;
+  --line-out: #8ef3d6;
+  --ink-brand: #b7e2ff;
+  --card-solid: #22344b;
+  --plot-opacity: .34;
+  --monitor-wash: 11 21 31;
+  --monitor-opacity: var(--lg-monitor-opacity,.63);
+  position:relative;
+  isolation:isolate;
+  color:var(--readout);
+  text-shadow: 0 1px 4px rgb(1 12 28 / .34);
+  margin:0;
+  display:grid;grid-template-columns:minmax(0,1fr);
+  padding:10px clamp(6px,2.15vw,14px) 1px;
+}
+.focus-monitor::before {
+  content:"";
+  pointer-events:none;
+  position:absolute;
+  z-index:-1;
+  inset:-62px calc(-1 * var(--page-pad)) -28px;
+  background:linear-gradient(transparent, rgb(var(--monitor-wash) / var(--monitor-opacity)) 22%,
+    rgb(var(--monitor-wash) / calc(var(--monitor-opacity) + .065)) 87%,transparent);
+  -webkit-backdrop-filter:blur(1.1px);
+  backdrop-filter:blur(1.1px);
+  mask-image:linear-gradient(transparent,black 22%,black 87%,transparent)
+}
+[data-layout=focus][data-glass=liquid]:is([data-wp-ready][data-lg-monitor=light],:not([data-wp-ready])[data-theme=light]) .focus-monitor {
+  --readout:var(--text-1);--subtle:var(--text-2);--hairline:var(--focus-line);
+  --divider:var(--focus-line);--line-in:var(--rx);--line-out:var(--tx);
+  --ink-brand:var(--blue);--card-solid:#f8fbff;--monitor-wash:255 255 255;
+  --text-1:#121721;--text-2:#28303d;--rx:#044792;--tx:#00524d;--blue:#103e80;
+  --focus-line:rgb(30 44 70 / .23);--plot-opacity:.2;text-shadow:none
+}
+.focus-monitor .net-head {grid-area:1/1;font:500 12px/1.4 var(--font);color:var(--subtle)}
+.focus-monitor .net-online {font-size:13px}
+.focus-monitor .net-online #h-dot:not(.off) {background:#4be1ad;box-shadow:0 0 0 4px #20d19920}
+.focus-monitor #fresh {margin:0;color:var(--subtle);font:480 11.5px/1.5 var(--font)}
+.focus-monitor #fresh:is(.err,.stale){color:var(--badge-warn);font-weight:650}
+[data-glass=liquid] .focus-monitor .net-rates {gap:16px;margin:17px 0 7px}
+.focus-monitor .net-label {font-size:14px}
+[data-glass=liquid] .focus-monitor .net-readout b.num[id] {
+  font:545 clamp(29px,10.5vw,47px)/1.16 var(--lg-digits);
+  font-variant-numeric:tabular-nums;letter-spacing:-.035em
+}
+[data-glass=liquid] .focus-monitor .net-chart {
+  height:67px;margin:8px 0;filter:drop-shadow(0 1px 1.5px #0c192f66)
+}
+/* Scrubbing replaces the healthy status line. It never moves the plot
+   under the finger, and never hides a stale or missing reading. */
+.focus-monitor #spark[data-unavailable] {display:none}
+[data-glass=liquid] .focus-monitor #hero-spark-hud {
+  grid-area:1/1;align-self:center;margin:0;font-size:clamp(10px,3.05vw,12px);
+  gap:3px;white-space:nowrap;
+  visibility:hidden;pointer-events:none
+}
+.focus-monitor .net-chart:focus-visible {outline:1px dashed currentColor;outline-offset:3px;border-radius:8px}
+.focus-monitor:has(#spark[data-scrub]):not(:has(.err,.stale)) .net-head {visibility:hidden}
+[data-glass=liquid] .focus-monitor:not(:has(.err,.stale)) #spark[data-scrub] + #hero-spark-hud {
+  visibility:visible
+}
+[data-glass=liquid] .focus-monitor #spark:empty + #hero-spark-hud {
+  grid-area:auto;visibility:visible;justify-content:center;min-height:63px
+}
+[data-glass=liquid] .focus-monitor .net-feedback {margin:1px 0 -3px;border:0}
+.focus-monitor .net-feedback .v6-dev-banner-r {color:var(--ink-brand)}
+@media(min-width:760px) {
+  .focus-monitor {padding:21px 24px 9px}
+  .focus-monitor::before {inset:0;border-radius:var(--focus-radius);background:rgb(var(--monitor-wash) / var(--monitor-opacity));mask-image:none}
+}
+@media(max-height:500px) {
+  [data-layout=focus][data-glass=liquid] .page {padding-top:8px}
+  [data-glass=liquid] .focus-monitor {padding-block:6px}
+  [data-glass=liquid] .focus-monitor .net-rates {margin-block:4px}
+  [data-glass=liquid] .focus-monitor .net-readout b.num[id] {font-size:31px}
+  .focus-monitor .net-label {font-size:12px}
+  [data-glass=liquid] .focus-monitor .net-chart {height:53px;margin:2px 0}
+}
+/* Short landscape screens have more horizontal room than vertical.
+   Share a row between both readouts and the interactive plot. */
+@media(min-width:600px) and (max-height:500px) {
+  [data-glass=liquid] .focus-monitor {
+    grid-template-columns:minmax(178px,auto) minmax(0,1fr);
+    column-gap:16px;align-items:center;padding-inline:17px
+  }
+  [data-glass=liquid] .focus-monitor :is(.net-head,#hero-spark-hud,.net-feedback) {grid-column:1/-1}
+  [data-glass=liquid] .focus-monitor .net-rates {
+    grid-area:2/1;grid-template-columns:1fr;gap:1px;margin-block:3px 0
+  }
+  [data-glass=liquid] .focus-monitor .net-readout b.num[id] {font-size:24px}
+  [data-glass=liquid] .focus-monitor .net-chart,
+  [data-glass=liquid] .focus-monitor #spark:empty + #hero-spark-hud {
+    grid-area:2/2;min-width:0;min-height:44px;margin:0
+  }
+  [data-glass=liquid] .focus-monitor .net-feedback {margin-top:0}
+  .focus-roster .roster-head {padding-block:6px 0}
+}
+
+/* The paper joining title, search, batch controls and rows is a single
+   sampling window in full-glass mode. Rows never carry their own filter. */
+[data-layout=focus][data-glass=liquid][data-lg-scope=full] .focus-surface {
+  background:rgb(var(--glass-rgb) / clamp(.60,calc(var(--density) + .31),.96));
+  box-shadow:var(--lip),var(--shadow);
+}
+[data-layout=focus][data-glass=liquid][data-lg-scope=full] .focus-surface:not([data-refract]) {
+  -webkit-backdrop-filter:var(--read-blur);
+  backdrop-filter:var(--read-blur);
+}
+.focus-roster {--gutter:clamp(14px,4.6vw,22px);position:relative;padding-bottom:9px}
+/* Put the search extent in normal flow. This keeps both the field and
+   the adjacent sticky identity visible even with zero matches. The
+   transparent frame ends below the roster, without enlarging its paper. */
+.roster-frame:has(> .focus-roster .roster-search:not([hidden])) {
+  display:block;
+  /* Minimum header (46px in landscape) plus the search offset (14px). */
+  min-height:calc(100vh - 60px);min-height:calc(100dvh - 60px - var(--hnc-safe-top,0px))
+}
+[data-glass=liquid] .focus-roster #dev-list:not(:empty) {
+  background:none;box-shadow:none;border-radius:0;
+  -webkit-backdrop-filter:none;backdrop-filter:none
+}
+.focus-roster #dev-list > .empty {background:none;box-shadow:none}
+.focus-roster .roster-clear {
+  display:flex;flex-direction:column;align-items:center;
+  font:530 15px/1.5 var(--font);gap:7px;color:var(--focus-muted)
+}
+.focus-roster .roster-clear::before {display:none}
+.roster-clear svg {width:29px;height:29px;opacity:.64}
+.roster-clear button {font:590 14px/1.5 var(--font);min-height:44px;color:var(--ink-brand)}
+.focus-roster .batchbar {
+  margin: 0 12px 6px;padding:10px;
+  border-radius:17px;background:var(--focus-fill);box-shadow:none
+}
+.focus-roster #picked-hidden:not(:empty) {display:block}
+.focus-roster .batchbar .btns {display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:6px}
+.focus-roster .batchbar .btn {min-height:41px;padding:0 3px;grid-column:span 2}
+.focus-roster .batchbar .btn:nth-last-child(-n+2) {grid-column:span 3}
+@media(min-width:580px) and (max-width:870px),(min-width:1270px) {
+  .focus-roster .batchbar .btns {grid-template-columns:repeat(5,minmax(0,1fr))}
+  .focus-roster .batchbar .btns .btn {grid-column:span 1}
+}
+.roster-head {padding:13px calc(var(--gutter) - 4px) 4px var(--gutter)}
+.roster-title,.roster-title button,.roster-title h2,.roster-panel-title,.roster-search,.roster-search label {
+  display:flex;align-items:center
+}
+.roster-title {gap:4px}
+.roster-title h2 {margin:0 auto 0 0;gap:8px;font:700 22px/1.3 var(--font);letter-spacing:-.02em}
+.roster-title h2 .num {font-size:17px;color:var(--focus-muted);font-weight:520}
+.roster-title button {
+  min-height:43px;min-width:43px;justify-content:center;
+  color:var(--ink-brand);gap:6px;border-radius:24px;font:580 13px/1.35 var(--font)
+}
+#roster-options {padding:0 7px;color:var(--focus-muted);min-width:0}
+#roster-options svg {flex:none}
+#roster-options span {text-wrap:balance}
+@media(max-width:350px) {
+  .roster-title {gap:2px}
+  .roster-title h2 {font-size:20px;gap:5px;flex:none}
+  #roster-options {font-size:12px;gap:4px;padding-inline:4px}
+}
+#roster-options.has-filter {color:var(--ink-brand)}
+#roster-more {
+  position:relative;width:44px;background:radial-gradient(circle closest-side,var(--focus-fill) 79%,transparent 83%)
+}
+.roster-search {gap:10px;padding:10px 0}
+.roster-search[hidden] {display:none}
+.roster-search label {flex:1;gap:8px;background:var(--focus-fill);border-radius:22px;padding:0 14px;color:var(--focus-muted);min-width:0}
+.roster-search label svg {width:18px;height:18px;flex:none}
+.roster-search input {border:0;padding:0;min-height:44px;min-width:0;width:100%;background:none;font-size:16px;color:var(--text-1)}
+.roster-search input::placeholder {opacity:1;color:var(--focus-muted)}
+.roster-search label:focus-within {box-shadow:inset 0 0 0 1.5px var(--ink-brand)}
+.roster-search>button {min-width:42px;min-height:44px;font:600 14px/1.4 var(--font);color:var(--ink-brand)}
+/* Only routes with a device list reserve a place next to the track. */
+#device-finder {display:none}
+[data-layout=focus][data-glass=liquid] {
+  --find-width:calc(var(--rail-h) + 9px);
+  --dock-room:min(440px,calc(100% - 30px));
+  --find-ease:320ms cubic-bezier(.22,.85,.2,1)
+}
+@media(max-width:350px) {
+  [data-layout=focus][data-glass=liquid] {--find-width:calc(var(--rail-h) + 7px);--dock-room:calc(100% - 20px)}
+}
+[data-layout=focus][data-glass=liquid] #tabbar {
+  width:var(--dock-room);
+  transition:width var(--find-ease),left var(--find-ease)
+}
+[data-layout=focus][data-glass=liquid] #tabbar[data-has-search] {
+  left: calc((100% - var(--find-width)) * .5);
+  width: calc(var(--dock-room) - var(--find-width));
+}
+/* A sliver of a rate between two round controls looks like a third badge.
+   Soften only the exposed seam. Keep the wallpaper, rail and its content
+   in the real compositor instead of masking the whole scrolling page. */
+[data-layout=focus][data-glass=liquid]:not(.lowfx) #tabbar[data-has-search]::before {
+  content:"";position:absolute;z-index:-1;pointer-events:none;
+  width:64px;right:-36px;inset-block:-9px;
+  -webkit-backdrop-filter:blur(4px);backdrop-filter:blur(4px);
+  -webkit-mask-image:radial-gradient(ellipse closest-side,#000 48%,transparent 99%);
+  mask-image:radial-gradient(ellipse closest-side,#000 48%,transparent 99%)
+}
+[data-layout=focus][data-glass=liquid] #device-finder {
+  position:fixed;z-index:61;
+  bottom:calc(env(safe-area-inset-bottom,0px) + var(--rail-gap));
+  right:calc((100% - var(--dock-room)) * .5);
+  width:var(--rail-h);height:var(--rail-h);
+  display:grid;place-items:center;
+  color:var(--nav-ink);border-radius:50%;
+  touch-action:manipulation;-webkit-tap-highlight-color:transparent;
+  transition:scale var(--find-ease)
+}
+/* Fade the individual layers so the button never becomes a backdrop root.
+   The sample extends beyond the rim just as it does on the adjacent rail. */
+#device-finder::before {
+  content:"";position:absolute;z-index:-2;pointer-events:none;
+  inset:calc(-1 * var(--dock-pad));
+  clip-path:inset(var(--dock-pad) round 99px);
+  background:var(--rail-fill);
+  -webkit-backdrop-filter:var(--rail-filter);
+  backdrop-filter:var(--rail-filter)
+}
+#device-finder::after {
+  content:"";position:absolute;z-index:-1;pointer-events:none;
+  inset:0;border-radius:inherit;opacity:1;box-shadow:var(--rail-shadow)
+}
+#device-finder>svg {width:23px;height:23px;stroke-width:2.1}
+#device-finder::before,#device-finder::after,#device-finder>svg {transition:opacity .18s}
+#device-finder[data-pressure=cap]::before {
+  transform:translate(var(--follow-x),var(--follow-y)) scale(calc(1 + .065 * var(--load)))
+}
+#device-finder[data-pressure=cap]::after {
+  background:rgb(var(--nav-tone) / calc(.16 * var(--load)));
+  transform:translate(var(--follow-x),var(--follow-y)) scale(calc(1 + .11 * var(--load)))
+}
+#device-finder[data-pressure=cap]>svg {scale:calc(1 + .12 * var(--load))}
+@media not (prefers-reduced-transparency:reduce) {
+  :root:not(.lowfx,[data-optics-lite]) #device-finder[data-pressure=cap]::before {
+    --aperture:radial-gradient(circle calc(var(--rail-h) * .49),
+      rgb(0 0 0 / calc(1 - .15 * var(--load))) 35%,
+      rgb(0 0 0 / calc(1 - .65 * var(--load))) 82%, #000 100%);
+    -webkit-mask:var(--aperture);
+    mask:var(--aperture)
+  }
+  :root:not(.lowfx,[data-optics-lite]) #device-finder[data-pressure=cap]::after {
+    -webkit-backdrop-filter:blur(calc(var(--microblur,1.6px) * .76)) var(--contact-lens,saturate(1.24));
+    backdrop-filter:blur(calc(var(--microblur,1.6px) * .76)) var(--contact-lens,saturate(1.24))
+  }
+}
+[data-layout=focus][data-glass=liquid] #device-finder:disabled {
+  opacity:1;visibility:hidden;scale:.65;pointer-events:none;
+  transition:scale var(--find-ease),visibility .18s
+}
+#device-finder:disabled::before,#device-finder:disabled::after,#device-finder:disabled>svg {opacity:0}
+:root:is(.ime-open,[data-studying]) #device-finder {
+  visibility:hidden;pointer-events:none;transition:none
+}
+[data-layout=focus][data-glass=liquid] #device-finder[aria-expanded=true] {color:var(--ink-brand)}
+:root[data-layout=focus][data-glass=liquid].calm :is(#device-finder,#tabbar){transition:none}
+:root.calm #device-finder::before,:root.calm #device-finder::after,:root.calm #device-finder>svg {transition:none}
+@media(prefers-reduced-motion:reduce){
+  [data-layout=focus][data-glass=liquid] :is(#device-finder,#tabbar),
+  #device-finder::before,#device-finder::after,#device-finder>svg {transition:none}
+}
+
+/* The contextual sheet reuses the real menu rows. Destructive maintenance
+   actions occupy a second level and retain each existing confirmation. */
+[data-glass=liquid] .sheet:is([data-sheet-visual=roster-filter],[data-sheet-visual=roster-actions]) {
+  --menu-fill: rgb(var(--glass-rgb) / .50);
+  --menu-padding: clamp(13px,4.5vw,21px);
+  background:rgb(var(--glass-rgb) / .86);
+  padding:16px var(--menu-padding) 15px;
+  -webkit-backdrop-filter:blur(14px) saturate(1.15);
+  backdrop-filter:blur(14px) saturate(1.15)
+}
+.roster-panel-title {min-height:45px;margin-bottom:10px;gap:8px}
+.roster-panel-title button {
+  display:grid;place-items:center;min-width:44px;min-height:44px;color:var(--text-1);
+  border-radius:50%;background:radial-gradient(circle closest-side,var(--focus-fill) 78%,transparent 83%)
+}
+.roster-panel-title .roster-back svg {transform:rotate(180deg)}
+.roster-panel-title button svg {width:18px;height:18px;stroke-width:2.2}
+.sheet .roster-panel-title h3 {font:680 21px/1.3 var(--font);text-align:left;margin:0 auto 0 5px}
+.focus-action-list .rows,.roster-when {
+  background:var(--menu-fill);border-radius:18px;
+  margin-bottom:10px;box-shadow:0 1px 0 var(--focus-line);overflow:hidden
+}
+.focus-action-list .rows:last-child {margin-bottom:2px}
+.focus-action-list .row {
+  min-height:53px;gap:12px;padding:10px 14px;display:flex;align-items:center;
+  width:100%;text-align:left;position:relative;color:var(--text-1);
+  background:none;box-shadow:none;border:none
+}
+.focus-action-list .row + .row::before {
+  content:"";position:absolute;left:50px;right:0;top:0;height:1px;
+  background:var(--focus-line);transform:scaleY(.7)
+}
+.focus-action-list .row>.gi {flex:none;width:23px;height:23px;border-radius:0;background:none}
+.focus-action-list .row>.gi svg {width:21px;height:21px}
+.focus-action-list .row>.tx {flex:1;min-width:0}
+.focus-action-list .row>.tx .t {font:565 15px/1.4 var(--font);color:var(--text-1)}
+.focus-action-list .row>.tx .s {font:445 12px/1.5 var(--font);color:var(--focus-muted);margin-top:2px}
+.focus-action-list .row>svg {color:var(--text-3);flex:none}
+.focus-action-list .row>.hint-a {display:none}
+.focus-action-list [data-act=release]>.tx .t {color:var(--red)}
+.roster-filter h4 {font:535 13px/1.55 var(--font);color:var(--focus-muted);margin:14px 5px 7px}
+.roster-filter button {min-height:46px;color:var(--text-1);font:560 14px/1.4 var(--font)}
+.roster-when button,.roster-states button {
+  display:flex;align-items:center;justify-content:space-between;padding:6px 15px;width:100%;
+  text-align:left;min-width:0;gap:4px;
+  transition:background-color .18s,color .18s
+}
+.roster-when button+button {border-top:1px solid var(--focus-line)}
+.roster-when button svg {opacity:0}
+.roster-when [aria-pressed=true] {color:var(--ink-brand);font-weight:670}
+.roster-when [aria-pressed=true] svg {opacity:1}
+.roster-states {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px}
+.roster-states button {border-radius:14px;background:var(--menu-fill)}
+.roster-states button b {font-weight:550}
+.roster-states [aria-pressed=true] {
+  color:var(--ink-brand);background:color-mix(in srgb,var(--ink-brand) 14%,var(--focus-paper))
+}
+.roster-filter-buttons {display:grid;grid-template-columns:1fr 2.1fr;gap:9px;margin:19px 0 2px}
+.roster-filter-buttons button {border-radius:26px;min-width:0}
+@media(max-height:520px) {
+  .roster-filter {display:grid;grid-template-columns:1fr 1.15fr;gap:4px 14px}
+  .roster-filter .roster-panel-title,.roster-filter-buttons {grid-column:1/-1;margin-block:0}
+  .roster-filter h4 {display:none}
+  .roster-states {grid-template-columns:1fr 1fr;margin-bottom:10px}
+  .sheet[data-sheet-visual=roster-filter] {max-height:calc(100% - 18px)}
+}
+.roster-search input:focus-visible {outline:none}
+#outside-filter,#picked-hidden {color:var(--orange);font:580 12px/1.5 var(--font)}

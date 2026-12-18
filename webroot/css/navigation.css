@@ -116,53 +116,77 @@
    A global near-zero duration still queues a frame if transition-property
    defaults to "all". Keep the mirrored glyphs in the same frame. */
 .lens, .lens-in { transition-property: none }
+.lens-projection { position: absolute; inset: 0; pointer-events: none }
 .lens-in { position: absolute; top: 0; left: 0 }
 .lens-in .tab { color: var(--blue) }
 .lens-in .tab-ic { fill-opacity: .35 }
 
-/* Liquid · a single regular backdrop below the labels. Only the small
+/* Liquid · one regular backdrop below the targets. Only the moving
    thumb can sample it again, and only while it is being manipulated. */
 .nav-solid { display: none }
 [data-glass="liquid"] .nav-solid { display: inline }
 [data-glass="liquid"] .nav-outline { display: none }
-[data-glass="liquid"] .tabbar {
+/* The optional search target shares the track's sampling radius, color
+   and depth, but stays out of the five-column hit grid. */
+:root[data-glass="liquid"] {
+  --rail-h: 54px;
+  --rail-gap: 13px;
   --nav-ink: #171719;
   --nav-tone: 255 255 255;
-  --nav-density: .59;
+  --nav-density: .61;
   --dock-soft: 8.5px;
   --dock-pad: 13px;
-  --seat-tone: 39 42 49;
-  --seat-density: .082;
-  --raised-tone: 255 255 255;
+  --rail-fill: rgb(var(--nav-tone) /
+    calc((var(--nav-density) + .22 * var(--gx-up, 0) - .14 * var(--gx-dn, 0)) * var(--glass-opacity, 1)));
+  /* Compress only the rail's backdrop. Lift deep shadows behind dark
+     type without blanketing the whole wallpaper or the reading plane. */
+  --rail-filter: blur(var(--dock-soft)) saturate(1.32) contrast(.72) brightness(1.18);
+  --rail-shadow:
+    inset .5px .8px 1px rgb(255 255 255 / .18),
+    inset -.5px -.8px 1px rgb(255 255 255 / .11),
+    inset 0 0 2px rgb(11 18 27 / .1),
+    0 1px 3px rgb(11 18 27 / calc(.06 * var(--shade-factor, 1))),
+    0 4px 16px -3px rgb(11 18 27 / calc(.14 * var(--shade-factor, 1)));
+}
+:root[data-theme="dark"][data-glass="liquid"] {
+  --nav-ink: #fff;
+  --nav-tone: 26 26 29;
+  --nav-density: .68;
+  --rail-filter: blur(var(--dock-soft)) saturate(1.38) brightness(.53);
+}
+:root[data-glass="liquid"][data-lg-variant="pure"] { --dock-soft: 6.75px }
+:root[data-glass="liquid"][data-lg-variant="dew"] { --dock-soft: 11px }
+[data-glass="liquid"] .tabbar {
+  /* A middle-valued pigment converges on a readable label over bright
+     sky and deep shadow. The moving aperture still opens at its rim. */
+  --seat-tone: 192 207 226;
+  --seat-density: .48;
+  --raised-tone: 240 246 255;
   --raised-density: .44;
-  --contact-light: .26;
-  --nav-inset: 4px;
-  width: calc(100% - 48px);
-  height: 62px;
-  bottom: calc(env(safe-area-inset-bottom, 0px) + 13px);
+  --contact-light: .27;
+  --lip-tone: 6 12 35;
+  --nav-inset: 3px;
+  width: calc(100% - 32px);
+  height: var(--rail-h);
+  bottom: calc(env(safe-area-inset-bottom, 0px) + var(--rail-gap));
   border-radius: 99px;
 }
 [data-theme="dark"][data-glass="liquid"] .tabbar {
-  --nav-ink: #fff;
-  --nav-tone: 26 26 29;
-  --nav-density: .64;
-  --seat-tone: 249 249 255;
-  --seat-density: .15;
-  --raised-tone: 81 82 88;
-  --raised-density: .29;
+  --seat-tone: 107 133 160;
+  --seat-density: .34;
+  --raised-tone: 45 54 68;
+  --raised-density: .45;
   --contact-light: .31;
+  --lip-tone: 220 227 255;
 }
-[data-glass="liquid"][data-lg-variant="pure"] .tabbar { --dock-soft: 6.75px }
-[data-glass="liquid"][data-lg-variant="dew"] .tabbar { --dock-soft: 11px }
 /* Overscan the backdrop texture before clipping. At the exact capsule
    bounds Blink can leak recognizable text along the last pixels of a blur. */
 [data-glass="liquid"] .tabbar-bg {
   inset: calc(-1 * var(--dock-pad));
   clip-path: inset(var(--dock-pad) round 99px);
-  background: rgb(var(--nav-tone) /
-    calc((var(--nav-density) + .22 * var(--gx-up, 0) - .14 * var(--gx-dn, 0)) * var(--glass-opacity, 1)));
-  -webkit-backdrop-filter: blur(var(--dock-soft)) saturate(1.24);
-  backdrop-filter: blur(var(--dock-soft)) saturate(1.24);
+  background: var(--rail-fill);
+  -webkit-backdrop-filter: var(--rail-filter);
+  backdrop-filter: var(--rail-filter);
 }
 [data-glass="liquid"] .tabbar::after {
   content: "";
@@ -171,35 +195,28 @@
   z-index: 0;
   border-radius: inherit;
   pointer-events: none;
-  box-shadow:
-    inset .4px .9px 1px rgb(255 255 255 / .22),
-    inset -.5px -1px 1px rgb(255 255 255 / .14),
-    inset 0 0 4px rgb(11 18 27 / .1),
-    0 1px 4px rgb(11 18 27 / calc(.10 * var(--shade-factor, 1))),
-    0 6px 24px -3px rgb(11 18 27 / calc(.23 * var(--shade-factor, 1)));
+  box-shadow: var(--rail-shadow);
 }
 [data-glass="liquid"] .lens {
   z-index: 1;
-  border-radius: inherit;
+  border-radius: var(--cap, 24px) / 50%;
   --load: clamp(0, var(--contact, 0), 1);
   --lift-shadow: calc(var(--load) * var(--shade-factor, 1));
   background: rgb(var(--seat-tone) /
     calc(var(--seat-density) * (1 - .79 * var(--load)) * var(--glass-opacity, 1)));
   box-shadow:
-    inset .4px .8px .8px rgb(255 255 255 / calc(.04 + var(--contact-light) * var(--load))),
-    inset -.25px -.8px 1px rgb(255 255 255 / calc(.16 * var(--load))),
-    inset 0 0 4px rgb(6 17 41 / calc(.19 * var(--load))),
-    0 1px 2px rgb(6 18 43 / calc(.13 * var(--lift-shadow))),
-    0 5px 10px -2px rgb(6 18 43 / calc(.21 * var(--lift-shadow)));
+    0 1px 2px rgb(6 18 43 / calc(.11 * var(--lift-shadow))),
+    0 4px 9px -2px rgb(6 18 43 / calc(.1 * var(--lift-shadow)));
 }
-/* The movable aperture admits details through the regular blur. Refraction
-   acts on those pixels behind the pressed thumb. Labels stay above both. */
+/* The movable aperture admits details through the regular blur. Keep
+   information in the middle quiet and open the curved rim most. */
 [data-glass="liquid"] .tabbar-bg[data-aperture] {
-  --opening: radial-gradient(ellipse var(--focus-w) var(--focus-h),
-    rgb(0 0 0 / calc(.62 + .38 * var(--transmission))) 35%,
-    rgb(0 0 0 / var(--transmission)) 77%, #000 100%);
-  -webkit-mask: var(--opening) calc(100% + var(--dock-pad) + var(--focus-x)) center / 200% 100% no-repeat;
-  mask: var(--opening) calc(100% + var(--dock-pad) + var(--focus-x)) center / 200% 100% no-repeat;
+  --opening: radial-gradient(ellipse var(--focus-size),
+    rgb(0 0 0 / calc(.78 + .22 * var(--transmission))) 35%,
+    rgb(0 0 0 / var(--transmission)) 82%, #000 100%);
+  --moving-window: var(--opening) calc(100% + var(--dock-pad) + var(--focus-x)) var(--focus-y) / 200% 100% no-repeat;
+  -webkit-mask: var(--moving-window);
+  mask: var(--moving-window);
 }
 /* Composite the refracted sample with the contact spring. This keeps the
    last part of lift-off continuous as the expensive filter detaches. */
@@ -217,53 +234,103 @@
   inset: 0;
   border-radius: inherit;
   background: rgb(var(--raised-tone) / calc(var(--load) * var(--raised-density) * var(--glass-opacity, 1)));
+  box-shadow:
+    inset .35px .45px .65px rgb(255 255 255 / calc(.04 + var(--contact-light) * var(--load))),
+    inset .2px .35px .6px rgb(5 18 41 / calc(.17 * var(--load))),
+    inset 0 5px 5px -1px rgb(var(--lip-tone) / calc(.08 * var(--load))),
+    inset 0 -.8px .6px rgb(var(--lip-tone) / calc(.09 * var(--load))),
+    inset -.35px -.65px 1px rgb(255 255 255 / calc(.14 * var(--load)));
 }
 [data-glass="liquid"] .lens-in, [data-glass="liquid"] .lens-tint { display: none }
 [data-glass="liquid"] .tabs { -webkit-mask: none; mask: none }
 [data-glass="liquid"] .tab {
   color: var(--nav-ink);
-  font-size: 11px;
+  font-size: 10.5px;
   line-height: 13px;
-  font-weight: 560;
+  font-weight: 540;
   gap: 2px;
-  transform: var(--tab-transform, none);
 }
-[data-glass="liquid"] .tab.on { color: var(--ink-brand, var(--blue)) }
 [data-glass="liquid"] .tab .dot { background: #ff424e; left: calc(50% + 9px) }
-[data-glass="liquid"] .tab-ic { width: 24px; height: 24px }
-@supports (color: color-mix(in srgb, red 50%, blue)) {
-  [data-glass="liquid"] .tabs .tab {
-    color: color-mix(in srgb, var(--ink-brand, var(--blue)) calc(var(--cover, 0) * 100%), var(--nav-ink));
-  }
+[data-glass="liquid"] .tab-ic { width: 22px; height: 22px }
+/* During lift the three intersecting masks remove the precise capsule
+   from the normal strip. Unlike clip-path, a mask doesn't remove hit
+   regions. Visible ink in the gap comes from the inert strip below. */
+[data-glass="liquid"] .projecting .tabs {
+  --cap-size: ellipse var(--cap-x) var(--cap-y);
+  --lip: transparent 99%, #000 100%;
+  --outside: radial-gradient(var(--cap-size) at var(--cap-l) var(--cap-mid), var(--lip)),
+             radial-gradient(var(--cap-size) at var(--cap-r) var(--cap-mid), var(--lip)),
+             linear-gradient(90deg, #000 var(--cap-l), transparent var(--cap-l),
+                                    transparent var(--cap-r), #000 var(--cap-r));
+  -webkit-mask-image: var(--outside);
+  -webkit-mask-composite: source-in;
+  mask-image: var(--outside);
+  mask-composite: intersect;
+}
+[data-glass="liquid"] .projecting .lens-projection {
+  z-index: 1;
+  overflow: hidden;
+}
+[data-glass="liquid"] .projecting .lens.crossing[data-bend] .lens-projection {
+  filter: url(#dock-image);
+}
+/* A pale rail is subtractive ink on light. Split its complement,
+   then invert it back, so a missing channel doesn't turn black. */
+[data-glass="liquid"][data-lg-variant="prism"][data-theme="light"] .projecting .lens.crossing[data-bend] .lens-projection {
+  filter: invert(1) url(#dock-image) invert(1);
+}
+[data-glass="liquid"] .projecting .lens-in {
+  display: grid;
+  transform-origin: left center;
+}
+[data-glass="liquid"] .projecting .lens-in .tab { transform: scale(var(--zoom, 1)) }
+[data-glass="liquid"] :is(.tabbar:not(.projecting) .tab.on, .lens-in .tab) {
+  --cover: 1;
+  --nav-fill: 1;
+  --nav-etch: rgb(var(--nav-tone));
+  color: var(--nav-selected, var(--ink-brand, var(--blue)));
+}
+@supports (color:color-mix(in srgb, black, white)) {
+  [data-glass="liquid"]:not([data-accent]) .tabbar { --nav-selected:color-mix(in srgb, var(--ink-brand) 71%, #051936) }
+  [data-glass="liquid"][data-theme="dark"]:not([data-accent]) .tabbar { --nav-selected:color-mix(in srgb, var(--ink-brand) 61%, white) }
+}
+/* applyLookAccent already derives a readable ink from a custom swatch.
+   Adjust the seat, so the selected icon keeps the exact chosen hue. */
+[data-glass="liquid"][data-accent="custom"] .tabbar {
+  --seat-tone: 241 246 252;
+  --seat-density: .8;
+}
+[data-glass="liquid"][data-accent="custom"][data-theme="dark"] .tabbar {
+  --seat-tone: 60 68 78;
+  --seat-density: .55;
+}
+[data-glass="liquid"] .tab .nav-solid,
+[data-glass="liquid"] .tab[data-tab="devices"] .nav-solid :is(path:first-child,rect),
+[data-glass="liquid"] .tab[data-tab="vector"] .nav-solid path:first-child {
+  fill-opacity: var(--nav-fill, .02);
+}
+[data-glass="liquid"] .tab:is([data-tab="vector"],[data-tab="devices"]) .nav-solid path:last-child {
+  stroke: var(--nav-etch, currentColor);
 }
 /* In a split view the dock can straddle a panel and bare wallpaper. */
 @media (max-height:480px), (min-width:900px) {
-  [data-glass="liquid"] .tabbar {--nav-density:.66}
-  [data-glass="liquid"][data-theme="dark"] .tabbar {--nav-density:.69}
+  :root[data-glass="liquid"] {--nav-density:.66}
+  :root[data-glass="liquid"][data-theme="dark"] {--nav-density:.69}
 }
 @media (max-width: 350px), (max-height: 480px) {
-  [data-glass="liquid"] .tabbar {
-    width: calc(100% - 32px);
-    height: 56px;
-    bottom: calc(env(safe-area-inset-bottom, 0px) + 8px);
-    --nav-inset: 3px;
-  }
+  :root[data-glass="liquid"] { --rail-h: 52px; --rail-gap: 8px }
+  [data-glass="liquid"] .tabbar { width: calc(100% - 24px) }
   [data-glass="liquid"] .tab-ic { width: 21px; height: 21px }
   [data-glass="liquid"] .tab { gap: 1px }
 }
 @media (min-width: 640px) and (min-height: 540px) {
-  [data-glass="liquid"] .tab {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    gap: 6px;
-    font-size: 13px;
-  }
-  [data-glass="liquid"] .tab-ic { width: 21px; height: 21px }
-  [data-glass="liquid"] .tab .dot { top: calc(50% - 12px); left: calc(50% - 7px) }
+  /* Keep glyph and label on the same axis. In a horizontal pair the
+     moving lens could make one label look like its neighbor's title. */
+  [data-glass="liquid"] .tab {font-size:12px}
 }
+:root.lowfx[data-glass="liquid"] { --rail-fill: var(--card-solid); --rail-filter: none }
 @media (prefers-reduced-transparency: reduce) {
-  [data-glass="liquid"] .tabbar-bg { background: var(--card-solid); -webkit-backdrop-filter: none; backdrop-filter: none }
+  :root[data-glass="liquid"] { --rail-fill: var(--card-solid); --rail-filter: none }
 }
 
 /* Intrinsic height transitions reverse at their live interpolated value,

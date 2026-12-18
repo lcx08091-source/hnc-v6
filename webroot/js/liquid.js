@@ -433,9 +433,9 @@
   }).observe(root,{attributes:true,attributeFilter:['data-theme','data-style','data-glass','data-wp-ready']});
 
   const fmt = value => { const p=bps(value); return p.v+' '+p.u; };
-  let position = null;
+  let position = null, pointerOnPlot = null, hold = 0;
   function plot(el,hud,rx,tx) {
-    const width=Math.max(el.clientWidth,60), height=72, pad=5;
+    const width=Math.max(el.clientWidth,60), height=Math.max(el.clientHeight,32), pad=5;
     const length=Math.max(rx.length,tx.length);
     const step=(width-2*pad)/Math.max(1,length-1);
     const peak=Math.max(...rx,...tx,1);
@@ -459,35 +459,72 @@
       }
       const dot = idx < first ? '' : '<circle cx="'+x(idx)+'" cy="'+y(data[idx-first])+'" r="3.5" stroke="var(--card-solid)" stroke-width="1.4" fill="currentColor"/>';
       return '<g class="line-'+channel+'"><linearGradient id="lg-'+channel+'" x1="0" x2="0" y1="0" y2="1"><stop stop-color="currentColor" stop-opacity="var(--plot-opacity,.25)"/><stop offset="1" stop-color="currentColor" stop-opacity=".015"/></linearGradient>'+
-        '<path d="'+path+'V72H'+x(first)+'Z" fill="url(#lg-'+channel+')"/><path d="'+path+'" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>'+dot+'</g>';
+        '<path d="'+path+'V'+height+'H'+x(first)+'Z" fill="url(#lg-'+channel+')"/><path d="'+path+'" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>'+dot+'</g>';
     }
-    const marker=position === null ? '' : '<path d="M'+x(idx)+' 0V72" stroke="var(--text-2)" stroke-dasharray="2 3"/>';
-    el.setAttribute('viewBox','0 0 '+width+' 72');
-    el.innerHTML='<path d="M5 13H'+(width-pad)+'M5 40H'+(width-pad)+'M5 67H'+(width-pad)+'" stroke="var(--divider)" stroke-dasharray="2 5"/>'+marker+paint(rx,'rx')+paint(tx,'tx');
+    const marker=position === null ? '' : '<path d="M'+x(idx)+' 0V'+height+'" stroke="var(--subtle)" stroke-dasharray="2 3"/>';
+    el.setAttribute('viewBox','0 0 '+width+' '+height);
+    el.setAttribute('preserveAspectRatio','none');
+    el.toggleAttribute('data-scrub',position!==null);
+    el.setAttribute('role','slider');
+    el.setAttribute('aria-valuemin','1');
+    el.setAttribute('aria-valuemax',length);
+    el.setAttribute('aria-valuenow',idx+1);
+    const point=data=>idx<length-data.length?'—':fmt(data[data.length-length+idx]);
+    el.setAttribute('aria-valuetext','第 '+(idx+1)+' 次，共 '+length+' 次，下行 '+point(rx)+'，上行 '+point(tx)+'，下行峰值 '+fmt(Math.max(...rx)));
+    const guides=[.13,.565,1].map(t=>'M5 '+Math.round(pad+(height-2*pad)*t)+'H'+(width-pad)).join('');
+    el.innerHTML='<path d="'+guides+'" stroke="var(--divider)" stroke-dasharray="2 5"/>'+marker+paint(rx,'rx')+paint(tx,'tx');
     if (position===null) {
       hud.innerHTML='<span>最近 '+length+' 次采样</span><span>下行峰值 <b>'+fmt(Math.max(...rx))+'</b></span>';
     } else {
-      const point=data=>idx<length-data.length?'—':fmt(data[data.length-length+idx]);
-      hud.innerHTML='<span>'+(idx+1)+' / '+length+'</span><b>↓ '+point(rx)+'</b><b>↑ '+point(tx)+'</b>';
+      hud.innerHTML='<span>'+(idx+1)+' / '+length+'</span><b>↓ '+point(rx)+'</b><b>↑ '+point(tx)+'</b>'+
+        (focusLayout()?'<span>峰值 '+fmt(Math.max(...rx))+'</span>':'');
     }
     return true;
   }
   // Track a normalized coordinate so polling and rotation keep the same cursor.
   function inspect(e) {
-    if (root.dataset.glass!=='liquid'||e.target.id!=='spark') return;
+    if (root.dataset.glass!=='liquid'||e.target.id!=='spark'||pointerOnPlot!==e.pointerId) return;
     const box=e.target.getBoundingClientRect();
-    position=Math.min(1,Math.max(0,(e.clientX-box.left-5)/Math.max(1,box.width-10)));
+    const next=Math.min(1,Math.max(0,(e.clientX-box.left-5)/Math.max(1,box.width-10)));
+    const n=Math.max(1,Number(e.target.getAttribute('aria-valuemax'))-1);
+    if (position!==null && Math.round(position*n)===Math.round(next*n)) return;
+    position=next;
     drawSpark();
   }
+  function clearPlot() {
+    clearTimeout(hold);
+    pointerOnPlot=null;
+    if (position!==null) {position=null;drawSpark()}
+  }
   document.addEventListener('pointerdown',e=>{
-    if (root.dataset.glass==='liquid'&&e.target.id==='spark') {
+    if (root.dataset.glass==='liquid'&&e.target.id==='spark'&&e.isPrimary&&e.target.firstElementChild) {
+      clearTimeout(hold);
+      pointerOnPlot=e.pointerId;
       e.target.setPointerCapture(e.pointerId);
       inspect(e);
+    } else if (position!==null && e.isPrimary) clearPlot();
+  });
+  document.addEventListener('pointermove',e=>{if (pointerOnPlot!==null) inspect(e)},{passive:true});
+  document.addEventListener('pointercancel',e=>{if(pointerOnPlot===e.pointerId) clearPlot()});
+  document.addEventListener('lostpointercapture',e=>{
+    if (pointerOnPlot!==e.pointerId) return;
+    pointerOnPlot=null;
+    hold=setTimeout(clearPlot,1600);
+  });
+  document.addEventListener('focusout',e=>{if(e.target.id==='spark') clearPlot()});
+  document.addEventListener('keydown',e=>{
+    if (root.dataset.glass!=='liquid'||e.target.id!=='spark'||!e.target.firstElementChild) return;
+    if (e.key==='Escape'&&position!==null) {
+      e.preventDefault();e.stopPropagation();clearPlot();return;
     }
-  });
-  document.addEventListener('pointermove',e=>{if (position!==null) inspect(e)});
-  document.addEventListener('lostpointercapture',()=>{
-    if (position!==null) {position=null;drawSpark()}
-  });
+    const n=Number(e.target.getAttribute('aria-valuemax'))-1;
+    const i=position===null?n:Math.round(n*position);
+    const next={ArrowLeft:i-1,ArrowRight:i+1,Home:0,End:n}[e.key];
+    if (next===undefined||n<1) return;
+    e.preventDefault();e.stopPropagation();
+    clearTimeout(hold);
+    position=Math.max(0,Math.min(1,next/n));
+    drawSpark();
+  },true);
   window.HNCLiquid={spark:plot,contactFilter,tune,sweep,observeFilters,canSlide:s=>views.has(s.dataset.seg)};
 })();

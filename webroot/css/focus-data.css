@@ -1,0 +1,416 @@
+/* The primary segmented control belongs to the wallpaper. Beneath it
+   each data view is one reading surface with keyboard-accessible sections. */
+[data-layout=focus][data-glass=liquid] .focus-data {
+  --fd-gutter: clamp(14px,4.6vw,24px);
+  --divider: var(--focus-line);
+  --text-3: var(--focus-muted);
+  min-width: 0;
+  padding: 14px var(--fd-gutter);
+  overflow-wrap: anywhere;
+}
+[data-layout=focus][data-glass=liquid] .focus-data .glass:not(.seg) {
+  background: none;
+  box-shadow: none;
+  border-radius: 0;
+  border: 0;
+}
+.focus-data .fd-title,
+.focus-data .fd-meta,
+.focus-data .fd-total,
+.focus-data .fd-link {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 12px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.focus-data .fd-title { min-height: 38px }
+.focus-data .fd-title h2,
+.focus-data .fd-subtitle {
+  font-size: 18px;
+  font-weight: 670;
+  letter-spacing: -.025em;
+  line-height: 1.4;
+  margin: 0;
+}
+.focus-data .fd-subtitle { padding: 17px 0 10px; font-size: 16px }
+.focus-data .fd-title em,
+.focus-data .fd-subtitle small,
+.focus-data .fd-meta,
+.focus-data .fd-status,
+.focus-data .fd-summary,
+.focus-data .fd-stat-note {
+  color: var(--focus-muted);
+  font: 500 13px/1.45 var(--font);
+  letter-spacing: 0;
+}
+.focus-data .fd-led {
+  display: inline-block;
+  height: 7px;
+  width: 7px;
+  border-radius: 50%;
+  background: var(--focus-muted);
+  margin-right: 6px;
+  vertical-align: .1em;
+}
+.focus-data .fd-led.ok { background: var(--green) }
+.focus-data :is(.fd-title,.fd-meta) .linkish,
+.focus-data .fd-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  min-height: 42px;
+  color: var(--ink-brand);
+  font-weight: 570;
+}
+.focus-data :is(.fd-title,.fd-meta,.fd-link) svg { width: 14px; height: 14px }
+.focus-data .fd-link {
+  min-height: 52px;
+  width: 100%;
+  font-size: 15px;
+  border-top: 1px solid var(--focus-line);
+}
+.focus-data .fd-fold { border-top: 1px solid var(--focus-line) }
+.focus-data .fd-fold > .row-h { min-height: 52px; font-size: 15px; font-weight: 600 }
+.focus-data :is(.row-h,.card-h) { padding: 12px 0; text-align: left }
+.focus-data :is(.row-h,.card-h) > .chev { width: 16px; height: 16px; color: var(--focus-muted) }
+.focus-data .fd-section { padding: 0 0 10px }
+/* Let inner tables scroll at narrow widths instead of growing a clipped grid. */
+.focus-data .fold > div { min-width: 0 }
+.focus-data .fold-in.set-body { grid-template-columns: minmax(0,1fr); padding-inline: 0 }
+.focus-data .tbl { padding-inline: 0 }
+@supports (transition-behavior: allow-discrete) {
+  :where(:root:not(.calm) .fd-fold:not(.open)) > .fold > div {
+    content-visibility: hidden;
+    transition: visibility 0s var(--fold-ms,240ms),content-visibility 0s var(--fold-ms,240ms) allow-discrete;
+  }
+}
+.focus-data .fd-section :is(.sni-title,.fd-rank) { border: 0 }
+.focus-data .fd-fold .sni-title { display: none }
+
+/* Hotspot and phone applications */
+.focus-data .fd-total { margin-block: 10px 18px; align-items: center }
+.focus-data .fd-total > .num:first-child {
+  font-size: clamp(32px,9.5vw,42px);
+  font-weight: 580;
+  letter-spacing: -.037em;
+  line-height: 1.15;
+}
+.focus-data .fd-total > .num > span { font-size: 16px; font-weight: 540; letter-spacing: -.01em }
+.focus-data .fd-total .fd-flow {
+  display: grid;
+  gap: 4px;
+  color: var(--rx);
+  text-align: end;
+  line-height: 1.15;
+}
+.focus-data .fd-total .fd-flow span { font-size: 14px; font-weight: 600 }
+.focus-data .fd-flow > span + span { color: var(--tx) }
+.focus-data .fd-meter {
+  display: flex;
+  overflow: hidden;
+  border-radius: 9px;
+  height: 9px;
+  gap: 2px;
+}
+.focus-data .fd-meter i:first-child { background: var(--rx) }
+.focus-data .fd-meter i + i { background: var(--tx) }
+.focus-data .fd-stat-note { margin: 11px 0 16px; font-size: 12px }
+.focus-data .fd-rank {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border-top: 1px solid var(--focus-line);
+}
+.focus-data .fd-rank li {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 64px;
+  padding: 9px 0;
+}
+.focus-data .fd-rank li + li { border-top: 1px solid var(--focus-line) }
+.focus-data .fd-name,
+.focus-data .fd-bytes { display: grid; gap: 3px; font-size: 15px; font-weight: 600 }
+.focus-data .fd-name { flex: 1; min-width: 0 }
+.focus-data .fd-bytes { text-align: end; font-size: 14px; white-space: nowrap }
+.focus-data :is(.fd-name,.fd-bytes) small { font-size: 12px; font-weight: 480; color: var(--focus-muted) }
+.focus-data .fd-meta { justify-content: flex-start; gap: 0; margin-top: -6px }
+.focus-data .fd-meta .linkish { margin-left: auto }
+.focus-data .fd-app-mix {
+  display: grid;
+  grid-template-columns: minmax(0,1fr);
+  gap: 10px;
+  margin: 8px 0 18px;
+}
+.focus-data .fd-search {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  margin: 8px 0 6px;
+  min-height: 43px;
+  padding-inline: 13px;
+  border-radius: 14px;
+  background: var(--focus-fill);
+  color: var(--focus-muted);
+}
+.focus-data .fd-search:focus-within { box-shadow: inset 0 0 0 1.5px var(--ink-brand) }
+.focus-data .fd-search svg { width: 17px; height: 17px }
+.focus-data .fd-search input {
+  font: 470 14px/1.35 var(--font);
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: 0;
+  padding-block: 8px;
+  color: var(--text-1);
+  background: none;
+}
+.focus-data .fd-search input::placeholder { color: var(--focus-muted) }
+.focus-data .sni,
+.focus-data [data-act=disc-open],
+.focus-data .rows { padding-inline: 0 }
+.focus-data .sni-title { display: block; color: var(--focus-muted); font-size: 13px; font-weight: 530 }
+.focus-data .sni-row[data-apex] { padding-block: 13px }
+.focus-data .sni-row[data-apex] .dw { gap: 5px }
+.focus-data .sni-row[data-apex] .mono { font-size: 14px }
+.focus-data .sni-row[data-apex] .btn { min-height: 40px }
+
+/* Billing and the scrubber for hourly and daily network usage */
+.focus-data .fd-period { flex-wrap: nowrap; gap: 6px }
+.focus-data .fd-period h2 { flex: none }
+.focus-data .fd-period .seg { flex: 1; min-width: 0; max-width: 264px }
+.focus-data :is(.fd-period,.fd-insights,.fd-studio) .seg button,
+.focus-data .chart-h [data-seg=range] button {
+  height: 37px;
+  min-height: 37px;
+  padding-inline: 2px;
+  font-size: 13px;
+}
+.focus-data .fd-usage-total { margin-block: 18px 12px; align-items: baseline }
+.focus-data .fd-total-label { color: var(--focus-muted); font-size: 12px }
+.focus-data .fd-timeline {
+  --fd-cell: var(--chart-1);
+  --fd-wifi: var(--chart-2);
+  --fd-hotspot: var(--chart-0);
+}
+.focus-data .fd-plot-title,
+.focus-data .fd-key {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--focus-muted);
+}
+.focus-data .fd-picked { font-weight: 620; color: var(--text-1); font-size: 13px }
+.focus-data .fd-plot,
+.focus-data .fd-axis {
+  display: grid;
+  grid-template-columns: repeat(var(--samples),minmax(0,1fr));
+}
+.focus-data .fd-plot {
+  position: relative;
+  margin-top: 12px;
+  height: clamp(104px,28vw,166px);
+  border-bottom: 1px solid var(--focus-line);
+  background-image: linear-gradient(to bottom,var(--focus-line) 1px,transparent 1px);
+  background-size: 100% 33.3333%;
+}
+.focus-data .fd-col {
+  margin-inline: clamp(.8px,.34vw,3px);
+  display: flex;
+  flex-direction: column-reverse;
+  max-width: 45px;
+  width: calc(100% - clamp(1.6px,.68vw,6px));
+  justify-self: center;
+  opacity: .69;
+}
+@media (prefers-reduced-motion:no-preference) {
+  :root:not(.calm) .focus-data .fd-col { transition: opacity .1s }
+}
+.focus-data .fd-col i:last-child { border-radius: 3px 3px 0 0 }
+.focus-data .fd-col.on { opacity: 1 }
+.focus-data .fd-col.on::after {
+  content: "";
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  margin: 0 auto;
+  background: var(--text-1);
+  position: absolute;
+  bottom: -3px;
+  align-self: center;
+}
+.focus-data .fd-scrub {
+  position: absolute;
+  inset: 0;
+  height: 100%;
+  opacity: 0;
+  padding: 0;
+  margin: 0;
+  touch-action: pan-y pinch-zoom;
+  cursor: ew-resize;
+  appearance: none;
+  -webkit-appearance: none;
+}
+.focus-data .fd-scrub::-webkit-slider-thumb {
+  width: calc(100% / var(--samples));
+  height: 100%;
+  -webkit-appearance: none;
+}
+.focus-data .fd-plot:has(.fd-scrub:focus-visible) {
+  outline: 2px solid var(--ink-brand);
+  outline-offset: 5px;
+}
+.focus-data .fd-axis {
+  color: var(--focus-muted);
+  font: 510 11px/1.5 var(--lg-digits);
+  margin-top: 7px;
+}
+.focus-data .fd-axis span { white-space: nowrap; justify-self: center }
+.focus-data .fd-axis span:first-child { justify-self: start }
+.focus-data .fd-axis span:last-child:not(:first-child) { justify-self: end }
+.focus-data .fd-key {
+  display: grid;
+  grid-template-columns: repeat(3,minmax(0,1fr));
+  margin-top: 14px;
+}
+.focus-data .fd-key b {
+  display: block;
+  margin-top: 2px;
+  color: var(--text-1);
+  font-size: 13px;
+  font-weight: 560;
+}
+.focus-data .fd-key span::before {
+  content: "";
+  display: inline-block;
+  margin-right: 5px;
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  background: var(--fd-cell);
+}
+.focus-data .fd-key span:nth-child(2)::before { background: var(--fd-wifi) }
+.focus-data .fd-key span:nth-child(3)::before { background: var(--fd-hotspot) }
+.focus-data .fd-breakdown,
+.focus-data .fd-counters {
+  display: grid;
+  grid-template-columns: repeat(2,minmax(0,1fr));
+  gap: 6px;
+  margin: 18px 0;
+}
+.focus-data .fd-breakdown { padding-top: 16px; border-top: 1px solid var(--focus-line) }
+.focus-data .fd-breakdown > * { display: grid; gap: 4px; text-align: left }
+.focus-data .fd-breakdown > * + *,
+.focus-data .fd-history .stat + .stat { border-left: 1px solid var(--focus-line); padding-left: 16px }
+.focus-data .fd-breakdown span { display: flex; gap: 3px; align-items: center; font-size: 13px; color: var(--focus-muted) }
+.focus-data .fd-breakdown button span { color: var(--ink-brand) }
+.focus-data .fd-breakdown svg { width: 14px; height: 14px }
+.focus-data .fd-breakdown b { font-size: clamp(17px,5vw,21px); font-weight: 590 }
+.focus-data .fd-plan .fd-section { display: grid; gap: 12px }
+.focus-data .pu-sim { padding-block: 10px }
+.focus-data .pu-sim .n { flex-wrap: wrap }
+.focus-data .pu-sim-act { min-height: 40px }
+.focus-data .pu-tiles { gap: 4px }
+.focus-data .pu-tile { padding: 8px 4px; text-align: center }
+.focus-data .pu-tile .l { justify-content: center }
+.focus-data .pu-set {
+  display: grid;
+  padding: 0;
+  border-bottom: 1px solid var(--focus-line);
+}
+.focus-data .pu-set .dfold-h { min-height: 52px; gap: 8px }
+.focus-data .pu-set .dfold-h i { display: none }
+.focus-data .pu-set .dfold-h .dft { font: 600 15px/1.4 var(--font) }
+.focus-data .pu-set .dfs { white-space: normal; font: 500 12px/1.45 var(--font); text-align: end }
+.focus-data .fd-history h2 { margin: 20px 0 8px; font-size: 18px; font-weight: 670 }
+.focus-data .fd-history .stat { padding: 0 }
+.focus-data .fd-history .stat .v { font-size: clamp(21px,6.3vw,28px); font-weight: 590 }
+.focus-data .fd-history .stat .l { font-size: 13px; font-weight: 540 }
+.focus-data .fd-history .stat .tr { font-size: 12px; font-weight: 510 }
+.focus-data .fd-history .grid2 { margin: 16px 0 }
+.focus-data .fd-history .chart { padding: 0 0 16px }
+/* A late range label (or a partial-history warning) must not displace
+   the selected segment after the thumb has started moving. */
+.focus-data .fd-history .chart-h { margin-bottom: 18px; gap: 8px; flex-wrap: nowrap }
+.focus-data .fd-history .chart-h h3 { flex: 1; min-width: 0; text-wrap: balance }
+.focus-data .fd-history .chart-h .seg { flex: 0 1 62%; min-width: 0; max-width: 220px }
+.focus-data .fd-history :is(.bars,.axis) { padding-right: 26px }
+.focus-data .fd-history .gridl { right: 24px }
+.focus-data .fd-history .legend { gap: 6px 10px; flex-wrap: wrap }
+.focus-data .fd-reports div.sec {
+  padding: 16px 0 10px;
+  font-size: 16px;
+  color: var(--text-1);
+}
+.focus-data #st-apps .hbar {
+  grid-template-columns: minmax(0,1fr) minmax(36px,.6fr) auto;
+  gap: 7px;
+  min-height: 45px;
+}
+.focus-data #st-apps .hbar .v { font: 570 12px/1.45 var(--lg-digits); text-align: right }
+.focus-data #st-apps .hbar small { font-size: 11px }
+.focus-data #st-apps .hbar .b { height: 6px }
+.focus-data :is(#detail,.fd-app-rank,.fd-device-rank) { border-top: 1px solid var(--focus-line) }
+.focus-data .fd-counters {
+  grid-template-columns: repeat(4,minmax(0,1fr));
+  gap: 0;
+  text-align: center;
+  margin-bottom: 6px;
+}
+.focus-data .fd-count + .fd-count { border-left: 1px solid var(--focus-line) }
+.focus-data .fd-count .n { font-size: 24px; font-weight: 620 }
+.focus-data .fd-count .l { color: var(--focus-muted); font-size: 12px; margin-top: 4px }
+
+/* Recognition and diagnostics */
+.focus-data .dpihero { padding: 0 }
+.focus-data .dpihero .l { font-size: 12px; font-weight: 500 }
+.focus-data .dpihero .top { flex-direction: row-reverse; margin: 10px 0 }
+.focus-data .dpihero .top:has(.dpi-ring-wrap) .dpihero-mode-wrap { text-align: right }
+.focus-data .dpihero .mode { font-size: 14px; font-weight: 580 }
+.focus-data .dpi-ring-svg { width: clamp(44px,13vw,58px) }
+.focus-data .dpi-ring-txt { text-align: left }
+.focus-data .dpi-ring-pct { font-size: 24px; font-weight: 600; letter-spacing: -.03em }
+.focus-data .dpi-ring-lbl { color: var(--focus-muted); font-size: 12px }
+.focus-data .dpi-algo-bar { display: grid; gap: 9px; margin-block: 12px }
+.focus-data .dpi-algo-pill {
+  font-size: 13px;
+  background: none;
+  border: none;
+  padding: 0;
+  color: var(--focus-muted);
+}
+.focus-data .fd-studio { border-top: 1px solid var(--focus-line) }
+.focus-data .fd-studio .fd-title { margin: 10px 0 }
+.focus-data .fd-studio .fd-meta { margin-top: 5px; font-size: 12px }
+.focus-data .fd-studio .studio-actions { margin: 6px 0 14px }
+.focus-data .fd-studio .studio-m { padding: 10px; background: var(--focus-fill) }
+.focus-data .fd-insights .fd-section > .seg { margin-block: 4px 12px }
+.focus-data .fd-insights .fd-section > .linkish { min-height: 44px }
+.focus-data .fd-insights .row { padding-inline: 0 }
+.focus-data .fd-insights .row .v { white-space: normal; max-width: 52%; text-align: right }
+@media (min-width: 760px) {
+  .focus-data :is(.fd-reports,.fd-rank) {
+    display: grid;
+    grid-template-columns: repeat(2,minmax(0,1fr));
+    column-gap: clamp(24px,4vw,50px);
+  }
+  .focus-data .fd-rank li:nth-child(2) { border: 0 }
+  .focus-data .fd-rank li { min-height: 72px }
+  .focus-data .fd-key { max-width: 520px }
+}
+@media (max-width: 365px) {
+  .focus-data .fd-title h2 { font-size: 16px }
+  .focus-data .fd-period .seg button { font-size: 12px }
+  .focus-data .fd-key { font-size: 11.5px }
+  .focus-data .fd-history :is(td,th) { padding-inline: 2px }
+  .focus-data .pct { min-width: 50px }
+  .focus-data .fd-total-label { font-size: 11px }
+  .focus-data .fd-plan .pu-tile .v { font-size: 12px }
+  .focus-data .fd-rank li { gap: 9px }
+  .focus-data .fd-counters .l { font-size: 11px }
+}

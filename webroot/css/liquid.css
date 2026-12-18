@@ -105,11 +105,18 @@
   --transmit:saturate(var(--glass-sat,1.08)) brightness(var(--glass-light,1));
   --micro:blur(var(--microblur,1.6px)) var(--transmit);
   --read-blur:blur(var(--listblur,2.46px)) var(--transmit);
+  /* Temper highlights and deep shadows when this browser must sample
+     the backdrop natively. Never apply this on top of a shader window. */
+  --native-adjust:calc(var(--gx-dn,0) * var(--glass-opacity,1));
+  --native-exposure:contrast(calc(1 - .47 * var(--native-adjust))) brightness(calc(1 + .30 * var(--native-adjust)));
   --regular:blur(calc(4px + var(--microblur,1.6px))) var(--transmit);
   --lip:inset 0 .65px .45px rgba(255,255,255,.23),inset 0 -.7px .6px rgb(var(--depth)/.11);
-  --clear:rgb(var(--glass-rgb)/max(0,calc(var(--density) - .078 * var(--glass-opacity,1))));
+  --clear:rgb(var(--glass-rgb)/max(0,calc(var(--density) - .10 * var(--gx-dn,0) * var(--glass-opacity,1))));
   --reading:rgb(var(--glass-rgb)/min(.94,calc(var(--density) + .18 * var(--glass-opacity,1))));
   --data:rgb(var(--glass-rgb)/min(.96,calc(var(--density) + .285 * var(--glass-opacity,1))))
+}
+[data-theme=dark][data-glass=liquid] {
+  --native-exposure:brightness(calc(1 - .41 * var(--native-adjust)))
 }
 [data-glass=liquid] .glass {border:0;background:var(--lg-paper,var(--data))}
 /* One tint across tools at rest and under pressure. The rail's own glass
@@ -124,18 +131,18 @@
 [data-glass=liquid] :where(.ahero,.app-cat-card,#v6-hero-card,.pu,.tool-rack,.scard-stack).glass {
   background:var(--lg-paper,var(--reading))
 }
-[data-glass=liquid]:where(:not([data-lg-scope=controls],.lowfx,[data-optics-lite])) :where(#dev-list,.app-cat-card,#v6-hero-card,.pu,.tool-rack,.scard-stack):not([data-refract]) {
-  -webkit-backdrop-filter:var(--read-blur);backdrop-filter:var(--read-blur)
+[data-glass=liquid]:where(:not([data-lg-scope=controls],.lowfx,[data-optics-lite])) :where(#dev-list,#dev-side,.app-cat-card,#v6-hero-card,.pu,.tool-rack,.scard-stack):not([data-refract]) {
+  -webkit-backdrop-filter:var(--read-blur) var(--native-exposure);backdrop-filter:var(--read-blur) var(--native-exposure)
 }
 [data-glass=liquid]:where(:not([data-lg-scope=controls])) :where(.net-overview,.ahero):not([data-refract]),
 [data-glass=liquid] :where(.top-tools,.sample,.search,.device-query .dd-btn,.quick-pills,.device-actions,.seg:not(.small)):not([data-refract]) {
-  -webkit-backdrop-filter:var(--micro);backdrop-filter:var(--micro)
+  -webkit-backdrop-filter:var(--micro) var(--native-exposure);backdrop-filter:var(--micro) var(--native-exposure)
 }
 [data-glass=liquid] :is(.sheet,.v6-drawer,.dd-menu,.toast,.undo-pill) {
   -webkit-backdrop-filter:var(--regular);backdrop-filter:var(--regular)
 }
 [data-glass=liquid] .glass :is(.glass,.seg,.chip) {box-shadow:none}
-:root.lowfx[data-glass=liquid] :is(.glass,.top-tools,.sample,.seg,.sheet,.search,.dd-menu,.toast,.quick-pills,.tabbar-bg) {
+:root.lowfx[data-glass=liquid] :is(.glass,.top-tools,.sample,.seg,.sheet,.search,.dd-menu,.toast,.quick-pills) {
   background:var(--card-solid);backdrop-filter:none;-webkit-backdrop-filter:none
 }
 [data-glass=liquid] .num {font-family:var(--lg-digits);letter-spacing:-.012em;font-variant-numeric:tabular-nums}
@@ -170,8 +177,16 @@
 [data-glass=liquid] .net-label{font-size:13px;gap:4px;font-weight:620}
 [data-glass=liquid] .net-label svg{width:15px;height:15px}
 [data-glass=liquid] .net-online {gap:4px}
-[data-glass=liquid] .net-head #fresh{color:var(--text-2)}
-[data-glass=liquid][data-theme=light][data-wp-tone=dark]:not([data-lg-scope=controls]) .net-overview {--clear:var(--card);--text-2:#232329;--rx:#074d9e;--tx:#005451}
+[data-glass=liquid] .net-overview #fresh{color:var(--text-2)}
+[data-glass=liquid][data-lg-scope=full] .net-overview {
+  --readout:#10131a;--subtle:#212534;--text-2:var(--subtle);
+  --line-in:#044792;--line-out:#00524d;--ink-brand:#103e80;
+  --divider:rgb(30 44 70 / .23)
+}
+[data-glass=liquid][data-lg-scope=full][data-theme=dark] .net-overview {
+  --readout:#fff;--subtle:#f4f6fb;--line-in:#a2d9ff;--line-out:#96f2d9;
+  --ink-brand:#b7dfff;--divider:rgb(237 245 255 / .23)
+}
 [data-glass=liquid][data-theme=dark] :is(.net-overview,.dev-h,.search,.dd-btn,.top-tools,.sample,.device-actions,.quick-pills){text-shadow:0 1px 3px #0005}
 [data-glass=liquid][data-theme=dark] .net-chart{filter:drop-shadow(0 1px 2px #0516315c)}
 [data-glass=liquid] .net-chart {height:72px;touch-action:pan-y;background:none;cursor:crosshair;overflow:visible}
@@ -389,7 +404,19 @@
 [data-glass=liquid] :is(.toast,.undo-pill) {background:rgb(var(--glass-rgb)/.82);color:var(--text-1);border:0;box-shadow:var(--shadow-3)}
 [data-glass=liquid] :is(.box,.btn,.selbox,.gx-btn,.chip){border-radius:var(--r-md);box-shadow:none}
 [data-glass=liquid] .box {min-height:44px;border:1px solid transparent}
-[data-glass=liquid] .box:focus-within {border-color:var(--ink-brand);background:var(--card)}
+/* Give editable values a local writing surface. Keep the surrounding
+   panel transparent and use no additional backdrop passes for fields. */
+[data-glass=liquid][data-lg-scope=full] .page .box {
+  background:rgb(var(--glass-rgb) / .57);
+  border-color:rgb(var(--sub-rgb) / .15)
+}
+[data-glass=liquid][data-lg-scope=full][data-theme=dark] .page .box {
+  background:rgb(44 46 54 / .76)
+}
+[data-glass=liquid] .box:focus-within,
+[data-glass=liquid][data-lg-scope=full][data-theme] .page .box:focus-within {
+  border-color:var(--ink-brand);background:var(--card-solid)
+}
 [data-glass=liquid] .btn {height:auto;min-height:40px;font-size:13px;font-weight:620;padding:9px 14px;white-space:normal;line-height:1.4;text-align:center}
 [data-glass=liquid] :is(.btn.pri,.chip.on) {background:var(--ink-brand);color:var(--sheet-on);border-color:transparent}
 [data-glass=liquid] .btn.sec {background:var(--input);color:var(--ink-brand);border:0}
@@ -684,6 +711,29 @@
  [data-glass=liquid] .ahero .stats{grid-template-columns:repeat(4,1fr)}
  [data-glass=liquid][data-lg-scope=controls] .ahero .stats>div:nth-child(5){padding-left:16px;border-inline-start:1px solid var(--lg-rule)}
  [data-glass=liquid] .dev-split .dev-side{top:16px}
+ /* The window is fixed to the visible editor. Sampling the scrolling
+    body instead would let its bottom lip move underneath the buttons. */
+ [data-glass=liquid][data-lg-scope=full] #dev-side {
+   background:var(--data);box-shadow:var(--shadow)
+ }
+ [data-glass=liquid][data-lg-scope=full] #dev-side>.glass {
+   background:transparent;box-shadow:none
+ }
+ [data-glass=liquid][data-lg-scope=full] #dev-side .side-head {
+   background:rgb(var(--glass-rgb)/.75);
+   -webkit-backdrop-filter:blur(6px);backdrop-filter:blur(6px)
+ }
+ @supports (animation-timeline:scroll()) and (animation-range:0px 16px) {
+   [data-glass=liquid][data-lg-scope=full] #dev-side .side-head {
+     background-color:transparent;-webkit-backdrop-filter:none;backdrop-filter:none;
+     animation:lg-sticky-head linear both;
+     animation-timeline:scroll(nearest block);animation-range:0px 16px
+   }
+   @keyframes lg-sticky-head {
+     from {background-color:transparent;-webkit-backdrop-filter:none;backdrop-filter:none}
+     to {background-color:rgb(var(--glass-rgb)/.80);-webkit-backdrop-filter:blur(6px);backdrop-filter:blur(6px)}
+   }
+ }
  [data-glass=liquid][data-lg-scope=controls] #p-settings .tool-rack:not(.searching) {
    grid-template-columns:repeat(2,minmax(0,1fr))
  }

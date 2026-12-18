@@ -42,7 +42,23 @@ async function inspect(page, file, width) {
     await page.locator('#p-devices.on .net-readout b').first().waitFor();
     assert.equal(await page.locator('#p-devices .tool-rack, #p-devices [data-tool]:visible').count(),0);
   };
+  const checkLayout = async value => {
+    assert.equal(await page.locator('html').getAttribute('data-layout'),value);
+    const pressed = page.locator('#sheet [data-layout-pick][aria-pressed=true]:visible');
+    assert.deepEqual(await pressed.evaluateAll(els=>els.map(e=>e.dataset.layoutPick)),[value]);
+  };
   await home();
+  // 聚焦预览可用同一套回归。先从实际外观面板切回标准，再检查标准布局特有的筛选栏。
+  if (await page.locator('html').getAttribute('data-layout')==='focus') {
+    await settings();
+    await tap('#p-settings [data-tool=look]');
+    await checkLayout('focus');
+    await tap('#sheet [data-layout-pick=standard]');
+    await checkLayout('standard');
+    await close();
+    await tap('#tabs [data-tab=devices]');
+    await home();
+  }
   if (width === 390) {
     // 跨过双栏断点时必须保留增强渲染入口。旧的静态函数引用会清空筛选栏和设置搜索。
     const resize = async w => {
@@ -92,7 +108,7 @@ async function inspect(page, file, width) {
     await page.evaluate(surfaces=>{
       const root=document.documentElement;
       const observer=new MutationObserver(()=>{
-        if (root.dataset.wpReady!=='1') return;
+        if (S.wpId!=='custom' || root.dataset.wpReady!=='1') return;
         observer.disconnect();
         window.firstWallpaperRadii=surfaces.map(selector=>
           getComputedStyle(document.querySelector('#p-settings '+selector)).borderTopLeftRadius);
@@ -100,7 +116,9 @@ async function inspect(page, file, width) {
       observer.observe(root,{attributes:true,attributeFilter:['data-wp-ready']});
     },surfaces);
     await page.locator('#wp-file').setInputFiles({name:'contrast.png',mimeType:'image/png',buffer:Buffer.from(png,'base64')});
-    await page.waitForFunction(()=>S.wpId==='custom' && document.documentElement.dataset.wpReady==='1',null,{timeout:8000});
+    // 有内置壁纸时，解码期间保留旧图和 ready 标志。等到新图写入的那一帧再读取取样值。
+    await page.waitForFunction(()=>S.wpId==='custom' && document.documentElement.dataset.wpReady==='1' &&
+      !!window.firstWallpaperRadii,null,{timeout:8000});
     const first = await page.evaluate(()=>window.firstWallpaperRadii);
     assert.equal(first.length,surfaces.length);
     for (const [i,selector] of surfaces.entries()) {
@@ -126,8 +144,19 @@ async function inspect(page, file, width) {
       },[style,tone],{timeout:4500});
       assert.deepEqual(await page.locator('#sheet [data-style-pick][aria-pressed=true], #sheet [data-theme-pick][aria-pressed=true]').evaluateAll(els => els.map(e=>e.dataset.stylePick||e.dataset.themePick)),[style,tone]);
       assert.equal(await page.locator('#sheet .look-grid button:visible').count(),5);
-      assert.equal(await page.locator('#sheet .look-modes button:visible').count(),style==='liquid' ? 8 : 3);
+      assert.equal(await page.locator('#sheet .look-modes button:not([data-layout-pick]):visible').count(),style==='liquid' ? 8 : 3);
+      const layouts = await page.locator('#sheet .look-modes [data-layout-pick]:visible').evaluateAll(els=>els.map(e=>e.dataset.layoutPick));
+      assert.deepEqual(layouts,style==='liquid' ? ['standard','focus'] : []);
       await fit('#sheet .look-grid button, #sheet .look-modes button:visible',ctx);
+      if (style==='liquid') {
+        await checkLayout('standard');
+        for (const value of ['focus','standard']) {
+          await tap('#sheet [data-layout-pick='+value+']');
+          await checkLayout(value);
+          assert.deepEqual(await rack('settings'),tools);
+          assert.equal(await page.locator('#set-q:visible').count(),1);
+        }
+      }
       await tap('#sheet [data-close]');
       await page.locator('#sheet.show').waitFor({state:'hidden'});
       await fit('#p-settings .tool-rack [data-tool]',ctx);

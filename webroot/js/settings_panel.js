@@ -292,7 +292,7 @@ function renderSettingsPanel(anim1) {
         var isOn = gxLbl === g[1];
         return '<button type="button" class="gx-btn press' + (isOn ? ' on' : '') + '" data-gx-tint="' + g[0] + '" aria-pressed="' + isOn + '">' + g[1] + '</button>';
       }).join('') +
-    '</div></div>' +
+    '</div>' + (liquid && typeof wallStateHtml === 'function' ? wallStateHtml() : '') + '</div>' +
     (typeof wpSettingsHtml === 'function' ? wpSettingsHtml() : '') + '<div class="row" style="padding:4px 0;min-height:0"><span class="tx"><div class="t">界面动画</div><div class="s">弹簧切页、列表浮现、按压回弹</div></span>' + toggle(S.motion, 'data-set="motion" aria-label="界面动画"') + '</div>' + fxSettingsHtml() + '</div>']);
   groups.push(['模拟环境（调试）', simGroupHtml()]);
   var l = S.live || {};
@@ -405,7 +405,12 @@ function renderSettingsPanel(anim1) {
       '<span class="badge b-gray">' + esc(bVer) + '</span>',
       (gMap['模拟环境（调试）'] || '') + (gMap['关于'] || ''))
   ];
-  var stack = function (list) { return '<div class="scard-stack glass">' + list.join('') + '</div>'; };
+  // Preserve the settings tree across layout changes. morph can then
+  // retain the same inputs, including pending edits and their baselines.
+  var focus = typeof focusLayout === 'function' && focusLayout();
+  var stack = function (list) {
+    return '<div class="scard-stack' + (focus ? '' : ' glass') + '">' + list.join('') + '</div>';
+  };
   var cols = function (list) {
     if (!wide()) return stack(list);
     var half = Math.ceil(list.length / 2);
@@ -414,20 +419,43 @@ function renderSettingsPanel(anim1) {
   var lvSec = function (id, title, cards) {
     var hide = S.setLv !== 'all' && S.setLv !== id ? ' hidden' : '';
     return '<div class="set-lv-sec" data-lv-sec="' + id + '"' + hide + '>' +
-      '<div class="sec set-lv-hd"><span>' + title + '</span></div>' +
+      (focus ? '<h2 class="focus-group-name" data-mkey="category">' + title + '</h2>' :
+        '<div class="sec set-lv-hd" data-mkey="category"><span>' + title + '</span></div>') +
       cols(cards) + '</div>';
   };
-  var h = '<div class="wrap">' +
-    '<div class="set-top-bar">' + $('#tool-rack').innerHTML +
+  var search = '<label class="glass search settings-query">' + ico('search') +
+    '<input id="set-q" type="search" aria-label="搜索设置项" placeholder="搜索设置，如通知、频段、限速" value="' + esc(S.setQ || '') + '" autocomplete="off"></label>';
+  var h = '<div class="wrap">' + (focus ? search : '') +
+    '<div data-mkey="settings" class="' + (focus ? 'focus-settings focus-surface' : 'settings-anchor') + '">' +
+    '<div class="set-top-bar">' + (focus ? '' : search) + $('#tool-rack').innerHTML +
     '<div id="set-empty" role="status" hidden>没有匹配的设置，试试“通知”或“频段”</div>' +
     '<div class="set-top-meta">' + seg('set-lv', [['all', '全部'], ['basic', '基础'], ['adv', '进阶'], ['diag', '诊断']], S.setLv) +
     '<button class="linkish" data-act="set-fold-toggle">展开基础</button></div></div>' +
     lvSec('basic', '基础设置', basicCards) +
     lvSec('adv', '网络与设备', advCards) +
-    lvSec('diag', '诊断与维护', diagCards) +
+    lvSec('diag', '诊断与维护', diagCards) + '</div>' +
     '<div class="foot hnc-build-wm" id="hnc-build-wm">' + (/-alpha/i.test(bVer) ? '<span class="wm-chan">[ALPHA]</span>' : /-beta/i.test(bVer) ? '<span class="wm-chan">[BETA]</span>' : /-rc/i.test(bVer) ? '<span class="wm-chan">[RC]</span>' : '') + '<span>HNC · ' + (backend.known ? '' : '页面 ') + esc(bVer) + ' · VC ' + esc(bVc) + (bVer !== HNC_UI_VER ? ' · 页面 ' + esc(HNC_UI_VER) : '') + '</span></div></div>';
   var p = $('#p-settings');
-  if (!anim1 && p.firstElementChild) morph(p, h); else p.innerHTML = h;
+  if (!anim1 && p.firstElementChild) {
+    // A rotation can move a card from the single stack into a column.
+    // Keep the original edited card by key, then reconcile its fields
+    // against the new readback with the same rules as an ordinary refresh.
+    var moved = Object.create(null);
+    if (!!$('.set-lv-sec > .cols', p) !== wide()) {
+      $$('.scard[data-foldkey]', p).forEach(function (card) {
+        if (!card.querySelector('[data-dirty="1"]')) return;
+        moved[card.dataset.foldkey] = card;
+        card.remove();
+      });
+    }
+    morph(p, h);
+    if (Object.keys(moved).length) {
+      $$('.scard[data-foldkey]', p).forEach(function (next) {
+        var card = moved[next.dataset.foldkey];
+        if (card) next.replaceWith(morphNode(card, next));
+      });
+    }
+  } else p.innerHTML = h;
   syncSetFoldLabel();
   placeSegs(p);
   if (S.open.logs) loadLog();

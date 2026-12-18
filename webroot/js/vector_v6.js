@@ -214,6 +214,7 @@ var V6 = (typeof window !== 'undefined' && window.HNCVectorV6 && window.HNCVecto
     undo_count: 0,
     events: [],
     openIds: {},
+    inspectedId: '',
     visibleLimit: 30,
     originFilter: 'ALL', // 'ALL' | 'host' | 'hotspot'
     typeFilter: 'ALL',
@@ -2403,11 +2404,32 @@ function v6RenderArbiterBarHtml() {
   '</div>';
 }
 
+// The disclosure and the adjacent switch are separate controls. Its state
+// survives polling, while each rule still uses its original handlers and fields.
+function v6FocusDisclosure(id, title, status, icon, control, body, tone, reveal) {
+  var key = 'focus-' + id, bodyId = 'v6-info-' + id;
+  var expanded = V6.advOpen[key] == null ? !!reveal : V6.advOpen[key];
+  var flag = tone === 'err' ? ' bad' : tone === 'warn' ? ' warn' : '';
+  return '<section id="v6-card-' + id + '" class="focus-disclosure' + (expanded ? ' open' : '') + '" data-disclosure="' + key + '">' +
+    '<div class="focus-heading">' +
+      '<button type="button" class="focus-opener press" data-v6-act="focus-fold" aria-expanded="' + !!expanded + '" aria-controls="' + bodyId + '">' +
+        icon + '<span><b>' + title + ico('chev', 'chev') + '</b><small class="focus-reading' + flag + '">' + escapeHtml(status) + '</small></span>' +
+      '</button>' + control +
+    '</div>' +
+    '<div class="fold" id="' + bodyId + '"' + (expanded ? '' : ' inert') + '><div>' + body + '</div></div>' +
+  '</section>';
+}
+
 function v6RenderHeroCardHtml() {
   var hl = v6HeroHeadlineInfo();
   var hv = v6BulkheadHumanHtml(true);
   var allOk = hv.overall.ok;
-  var showHealth = V6.healthOpen || !allOk;
+  var focus = typeof focusLayout === 'function' && focusLayout();
+  var healthKey = focus && !allOk
+    ? hv.overall.state + '-' + hv.items.map(function (it) { return it.state; }).join('-') : '';
+  // A manually collapsed warning reopens when its set of faults changes.
+  if (focus && V6.dismissedHealth !== healthKey) V6.dismissedHealth = '';
+  var showHealth = V6.healthOpen || !allOk && (!focus || !V6.dismissedHealth);
   var hsActive = v6IsHotspotActive();
   var onlineCnt = v6OnlineClientCount();
   var hsConns = v6HotspotFlowCount();
@@ -2432,20 +2454,18 @@ function v6RenderHeroCardHtml() {
   var thStateCls = (!sensorUnreadable && V6.thermo.stage >= 2) ? 'th-hot' : ((!sensorUnreadable && V6.thermo.stage === 1) ? 'th-warn' : 'th-ok');
   var bSvg = typeof bentoSvg === 'function' ? bentoSvg : function (k) { return v6Svg(k === 'sqm' ? 'express' : k); };
 
-  return '<div class="glass hero v6-hero" id="v6-hero-card">' +
-    '<div class="v6-hero-top" data-mkey="v6-hero-top">' +
+  var headline = '<div class="v6-hero-top" data-mkey="v6-hero-top">' +
       '<div class="v6-hero-headline">' +
         '<div class="v6-hero-title"><span class="v6-dot ' + hl.dot + '"></span><span>' + escapeHtml(hl.title) + '</span></div>' +
         '<div class="v6-hero-sub">' + escapeHtml(hl.sub) + '</div>' +
       '</div>' +
-      '<button type="button" class="v6-health-pill press" data-v6-act="toggle-health">' +
+      '<button type="button" class="v6-health-pill press" data-v6-act="toggle-health" aria-controls="v6-health-drawer" data-health-state="' + healthKey + '" aria-expanded="' + showHealth + '">' +
         '<span class="v6-dot ' + (allOk ? 'ok' : (hv.overall.state === 'bad' ? 'bad' : 'warn')) + '"></span>' +
         '<span>' + escapeHtml(allOk ? '系统正常' : hv.overall.text) + '</span>' +
       '</button>' +
     '</div>' +
-    '<div class="v6-health-drawer" id="v6-health-drawer"' + (showHealth ? '' : ' hidden') + '>' + v6BulkheadHumanHtml() + '</div>' +
-    v6RenderArbiterBarHtml() +
-    '<div class="v6-conn-pair" data-mkey="v6-conn-pair" role="group" aria-label="正交双域活跃连接概览">' +
+    '<div class="v6-health-drawer" id="v6-health-drawer"' + (showHealth ? '' : ' hidden') + '>' + v6BulkheadHumanHtml() + '</div>';
+  var connections = '<div class="v6-conn-pair" data-mkey="v6-conn-pair" role="group" aria-label="热点与本机连接">' +
       '<button type="button" class="v6-conn-pill press" data-v6-act="open-scalpel" data-scope="hotspot" data-mac="" data-ip="" data-name="">' +
         '<span class="v6-conn-pill-l"><span class="v6-dot ' + (hsActive && onlineCnt > 0 ? 'ok' : 'idle') + '"></span><span>热点连接</span></span>' +
         '<span class="v6-conn-pill-r"><span>' + hsConns + '</span>' + ico('right') + '</span>' +
@@ -2454,8 +2474,8 @@ function v6RenderHeroCardHtml() {
         '<span class="v6-conn-pill-l"><span class="v6-dot acc"></span><span>本机连接</span></span>' +
         '<span class="v6-conn-pill-r"><span>' + hostConns + '</span>' + ico('right') + '</span>' +
       '</button>' +
-    '</div>' +
-    '<div class="cc-bento-row" data-mkey="v6-bento-row" role="group" aria-label="核心护航快捷控制">' +
+    '</div>';
+  var shortcuts = '<div class="cc-bento-row" data-mkey="v6-bento-row" role="group" aria-label="核心护航快捷控制">' +
       '<button type="button" class="cc-tile sqm-tile press' + (V6.express.configKnown && V6.express.enabled ? ' on sqm-on' : '') + '" data-v6-tile="express">' +
         '<span class="cc-orb">' + bSvg('sqm') + '</span>' +
         '<span class="cc-txt"><b>游戏通话优先</b><small>' + escapeHtml(expSub) + '</small></span>' +
@@ -2468,24 +2488,41 @@ function v6RenderHeroCardHtml() {
         '<span class="cc-orb">' + bSvg('thermo') + '</span>' +
         '<span class="cc-txt"><b>机身温控</b><small>' + escapeHtml(thSub) + '</small></span>' +
       '</button>' +
-    '</div>' +
-  '</div>';
+    '</div>';
+  if (focus) {
+    var limiter = hsActive && v6ActiveLimiterInfo();
+    var warn = sensorUnreadable || V6.thermo.stage >= 1 || hl.dot === 'bad' ||
+      V6.leash.dataplane_status === 'failed' || V6.leash.dataplane_status === 'partial';
+    var caption = warn ? '请检查策略状态' : (limiter ? limiter.sourceLabel : thSub);
+    return '<div class="focus-overview">' + headline + connections +
+      v6FocusDisclosure('shortcuts', '护航详情', caption, '', '', v6RenderArbiterBarHtml() + shortcuts, warn ? 'warn' : '', warn) +
+    '</div>';
+  }
+  return '<div class="glass hero v6-hero" id="v6-hero-card">' +
+    headline + v6RenderArbiterBarHtml() + connections + shortcuts + '</div>';
 }
 
 function v6BuildMainSegLabel(tabKey) {
-  if (tabKey === 'escort') return '网速护航';
+  var compact = typeof focusLayout === 'function' && focusLayout();
+  var name = function (text) {
+    if (!compact) return text;
+    var head = text.slice(0, 2), tail = text.slice(2);
+    var hidden = '<span class="focus-label-rest">';
+    return tabKey === 'troubleshoot' ? hidden + head + '</span>' + tail : head + hidden + tail + '</span>';
+  };
+  if (tabKey === 'escort') return name('网速护航');
   if (tabKey === 'host') {
-    if (V6.host.fwErr) return '本机守护';
+    if (V6.host.fwErr) return name('本机守护');
     var fwCnt = Math.max(0, num(V6.host.firewall.uid_rule_count, 0) + num(V6.host.firewall.blocked_domain_count, 0));
-    return '本机守护' + (fwCnt > 0 ? ('<span class="v6-seg-cnt">' + (fwCnt > 99 ? '99+' : fwCnt) + '</span>') : '');
+    return name('本机守护') + (fwCnt > 0 ? ('<span class="v6-seg-cnt">' + (fwCnt > 99 ? '99+' : fwCnt) + '</span>') : '');
   }
   if (tabKey === 'privacy') {
     var lgUnread = v6UnreadLeakHits();
-    if (lgUnread > 0) return '隐私安检<span class="v6-seg-cnt unread">' + (lgUnread > 99 ? '99+' : lgUnread) + '</span>';
-    return '隐私安检';
+    if (lgUnread > 0) return name('隐私安检') + '<span class="v6-seg-cnt unread">' + (lgUnread > 99 ? '99+' : lgUnread) + '</span>';
+    return name('隐私安检');
   }
   var scCnt = Math.max(0, num(V6.scalpel.activeRulesCount, 0));
-  return '连接排障' + (scCnt > 0 ? ('<span class="v6-seg-cnt">' + scCnt + '</span>') : '');
+  return name('连接排障') + (scCnt > 0 ? ('<span class="v6-seg-cnt">' + scCnt + '</span>') : '');
 }
 
 function v6RenderMainSegHtml() {
@@ -2584,14 +2621,10 @@ function v6RenderExpressCardHtml() {
 
   var qdiscHuman = escapeHtml(ex.qdisc || '未上报');
   var tierHuman = v6DataplaneTierZh(ex.tier, ex.tierProbe);
-  return '<div class="sgrp scard glass open" id="v6-card-express">' +
-    '<div class="sgrp-h scard-h scard-head">' +
-      gi('green', 'bolt') +
-      '<span class="tx"><b>游戏与视频优先</b><small>按策略选择优先设备，实际延迟取决于网络和内核支持</small></span>' +
-      (ex.configKnown ? toggle(ex.enabled, 'data-v6-tog="express" aria-label="游戏与视频优先总开关"') :
-        '<button class="v6-mini-btn press" data-v6-tile="express">重新读取</button>') +
-    '</div>' +
-    '<div class="v6-scard-body">' +
+  var focus = typeof focusLayout === 'function' && focusLayout();
+  var button = (ex.configKnown ? toggle(ex.enabled, 'data-v6-tog="express" aria-label="游戏与视频优先总开关"') :
+        '<button class="v6-mini-btn press" data-v6-tile="express">重新读取</button>');
+  var body = '<div class="v6-scard-body">' +
       '<div class="note ' + (view.tone === 'ok' ? '' : view.tone) + '" data-mkey="exp-receipt">' +
         escapeHtml(view.text + (view.detail ? ' · ' + view.detail : '')) + '</div>' +
       '<div class="lgd-sw-row' + (ex.enabled ? '' : ' v6-dimmed') + '">' +
@@ -2602,7 +2635,7 @@ function v6RenderExpressCardHtml() {
         '<div class="note" style="margin:0 0 6px">' + (!rosterKnown ? '设备列表待刷新，暂时无法确认在线状态' : !ex.macsKnown ? '名单未读到，点选设备先刷新配置' : ex.enabled ? '点按设备可固定常驻优先，再次点按解除' : '策略已关闭，新增常驻设备时将重新开启') + '</div>' +
         '<div class="v6-dev-pills">' + devPillsHtml + '</div>' +
       '</div>' +
-      v6RenderLatencyCompareHtml() +
+      (focus ? '' : v6RenderLatencyCompareHtml()) +
       '<details class="v6-adv-fold" data-v6-fold="exp"' + (V6.advOpen.exp ? ' open' : '') + '>' +
         '<summary><span>底层队列与调度详情</span><span class="v6-adv-r"><span>' + escapeHtml(view.text) + (tierHuman ? ' · 探测能力 ' + escapeHtml(tierHuman) : '') + '</span><span class="v6-adv-chev">' + v6Svg('chev') + '</span></span></summary>' +
         '<div class="v6-adv-body">' +
@@ -2614,8 +2647,21 @@ function v6RenderExpressCardHtml() {
           '<div class="note" style="margin:0">' + (tierHuman ? ('探测能力 · ' + escapeHtml(tierHuman) + ' · ') : '') + '队列目标 · ' + qdiscHuman + (ex.cooldown_remaining_sec > 0 ? (' · 对局结束平稳过渡剩余 ' + ex.cooldown_remaining_sec + ' 秒') : '') + '</div>' +
         '</div>' +
       '</details>' +
+    '</div>';
+  if (focus) {
+    var summary = view.verified && view.tone === 'ok' && selectedCount != null
+      ? '已选 ' + selectedCount + ' 台 · ' + (ex.auto_detect ? '自动识别已开' : '自动识别已关') : view.text;
+    return v6FocusDisclosure('express', '游戏与视频优先', summary, gi('green', 'bolt'), button,
+      '<div class="note">策略会调整设备优先级，实际延迟取决于网络和内核支持。</div>' + body,
+      view.tone, view.tone === 'err' || ex.dataplane_status === 'partial');
+  }
+  return '<div class="sgrp scard glass open" id="v6-card-express">' +
+    '<div class="sgrp-h scard-h scard-head">' +
+      gi('green', 'bolt') +
+      '<span class="tx"><b>游戏与视频优先</b><small>按策略选择优先设备，实际延迟取决于网络和内核支持</small></span>' +
+      button +
     '</div>' +
-  '</div>';
+    body + '</div>';
 }
 
 function v6LeashRows(ul, view) {
@@ -2657,14 +2703,17 @@ function v6RenderLeashCardHtml() {
   var ul = V6.leash, view = v6LeashReading(ul);
   var desc = '共享下载上限 ' + trim0((ul.leash_kbps / 1000).toFixed(3)) + ' Mbps · 每组前 ' + ul.grace_mb + ' MiB 免限';
   var retry = '<button type="button" class="v6-mini-btn press" data-v6-tile="leash">重新读取</button>';
+  var focus = typeof focusLayout === 'function' && focusLayout();
+  var button = (view.fresh ? toggle(ul.enabled, 'data-v6-tog="leash" aria-label="后台大下载自动限幅总开关"') : retry);
   var header = '<div class="sgrp scard glass open" id="v6-card-leash">' +
     '<div class="sgrp-h scard-h scard-head">' + gi('blue', 'leash') +
       '<span class="tx"><b>后台大下载自动限幅</b><small style="white-space:normal">' + (ul.configKnown ? desc : escapeHtml(view.text)) + '</small></span>' +
-      (view.fresh ? toggle(ul.enabled, 'data-v6-tog="leash" aria-label="后台大下载自动限幅总开关"') : retry) + '</div>';
+      button + '</div>';
   var message = '<div class="note' + (view.tone === 'ok' ? '' : ' warn') + '">' +
     escapeHtml(view.text + (view.detail ? ' · ' + view.detail : '')) + '</div>';
   if (!ul.configKnown && (!ul.hasConfig || ul.configError)) {
     if (ul.repairSHA && S.connected !== false) message += '<div class="btns"><button class="btn sec press" data-v6-act="leash-repair">重建限幅配置</button></div>';
+    if (focus) return v6FocusDisclosure('leash', '后台大下载自动限幅', view.text, gi('blue', 'leash'), button, message, 'warn', true);
     return header + message + '</div>';
   }
   var sessHtml = message + v6LeashRows(ul, view);
@@ -2675,8 +2724,7 @@ function v6RenderLeashCardHtml() {
     return '<button type="button" class="lgd-tchip' + (on ? ' on' : '') + '" data-v6-act="leash-preset-grace" data-mb="' + mb + '">' + (mb >= 1024 ? '1 GiB' : (mb + ' MiB')) + '</button>';
   }).join('');
 
-  return header +
-    '<div class="v6-scard-body">' +
+  var body = '<div class="v6-scard-body">' +
       sessHtml +
       '<details class="v6-adv-fold" data-mkey="leash-form" data-v6-fold="leash"' + (V6.advOpen.leash ? ' open' : '') + '>' +
         '<summary><span>额度与共享下载上限</span><span class="v6-adv-r"><span>' + ul.grace_mb + ' MiB / ' + ul.leash_kbps + ' kbps</span><span class="v6-adv-chev">' + v6Svg('chev') + '</span></span></summary>' +
@@ -2691,8 +2739,13 @@ function v6RenderLeashCardHtml() {
           '</div>' +
         '</div>' +
       '</details>' +
-    '</div>' +
-  '</div>';
+    '</div>';
+  if (focus) {
+    var summary = ul.enabled && view.tone === 'ok' ? '共享 ' + trim0((ul.leash_kbps / 1000).toFixed(3)) + '\u00a0Mbps · 每组免限 ' + ul.grace_mb + '\u00a0MiB' : view.text;
+    return v6FocusDisclosure('leash', '后台大下载自动限幅', summary, gi('blue', 'leash'), button,
+      body, view.tone, ul.dataplane_status === 'failed' || ul.dataplane_status === 'partial');
+  }
+  return header + body + '</div>';
 }
 
 function v6RenderThermoCardHtml() {
@@ -2736,13 +2789,8 @@ function v6RenderThermoCardHtml() {
   }
 
   var giColor = (!sensorUnreadable && th.stage >= 2) ? 'red' : 'orange';
-  return '<div class="sgrp scard glass open" id="v6-card-thermo">' +
-    '<div class="sgrp-h scard-h scard-head">' +
-      gi(giColor, 'thermo') +
-      '<span class="tx"><b>高温与低电量自动保护</b><small>开热点机身发烫时自动降低后台负载降温，插电或游戏中自动豁免</small></span>' +
-      toggle(th.enabled, 'data-v6-tog="thermo" aria-label="高温与低电量自动保护总开关"') +
-    '</div>' +
-    '<div class="v6-scard-body">' +
+  var button = toggle(th.enabled, 'data-v6-tog="thermo" aria-label="高温与低电量自动保护总开关"');
+  var body = '<div class="v6-scard-body">' +
       '<div class="v6-thermo-flags">' +
         '<span class="v6-mono-badge ' + stBadgeCls + '"><span class="v6-dot ' + stDotCls + '"></span>' + escapeHtml(sensorUnreadable ? '温度传感器不可读（已安全跳过控温）' : v6ThermoStageZh(th.stage)) + '</span>' +
         tempBadges +
@@ -2767,8 +2815,22 @@ function v6RenderThermoCardHtml() {
           '</div>' +
         '</div>' +
       '</details>' +
+    '</div>';
+  if (typeof focusLayout === 'function' && focusLayout()) {
+    var reading = (hasTemp ? effTemp.toFixed(1) + '°C · ' : '') + v6ThermoStageZh(th.stage);
+    var attention = sensorUnreadable || th.enabled && (th.stage >= 1 || th.low_battery_cruise);
+    if (th.enabled && !sensorUnreadable && th.low_battery_cruise) reading += ' · 低电量省电中';
+    return v6FocusDisclosure('thermo', '高温与低电量保护', reading, gi(giColor, 'thermo'), button,
+      '<div class="note">热点发热时降低后台负载，充电或游戏优先时豁免限速。</div>' + body,
+      attention ? 'warn' : '', attention);
+  }
+  return '<div class="sgrp scard glass open" id="v6-card-thermo">' +
+    '<div class="sgrp-h scard-h scard-head">' +
+      gi(giColor, 'thermo') +
+      '<span class="tx"><b>高温与低电量自动保护</b><small>开热点机身发烫时自动降低后台负载降温，插电或游戏中自动豁免</small></span>' +
+      button +
     '</div>' +
-  '</div>';
+    body + '</div>';
 }
 
 /* ═════════════════════ Sub-Tab 2: 本机守护 (Host Guardian 全功能工作台 · 严守零唤醒租约纪律) ═════════════════════ */
@@ -4208,6 +4270,7 @@ function v6LeakStreamHtml() {
   var shown = list.slice(0, capLim);
   var rem = list.length - shown.length;
 
+  var focus = typeof focusLayout === 'function' && focusLayout();
   var cardsHtml = shown.map(function (ev) {
     var isOpen = !!V6.lg.openIds[ev.id];
     var isHostEv = ev.origin === 'host';
@@ -4264,22 +4327,28 @@ function v6LeakStreamHtml() {
     var blkBtnCls = 'lgd-act-btn ' + (blocked ? 'ok' : (blkDimmed ? 'is-dim' : 'warn')) + ' press';
     var blkBtnExtra = blkDimmed ? ' style="opacity:.52" aria-disabled="true" title="系统/代理内网流请用断开或应用防火墙"' : '';
 
-    return '<div class="lgd-item' + (isOpen ? ' is-open' : '') + (blocked ? ' is-blocked' : '') + '" data-mkey="lgd-' + escapeHtml(ev.id) + '" data-lgd-id="' + escapeHtml(ev.id) + '">' +
-      '<div class="lgd-card-body">' +
-        '<div class="lgd-r1">' +
-          '<div class="lgd-r1-l">' +
+    var identity = '<span class="lgd-r1">' +
+          '<span class="lgd-r1-l">' +
             originTag +
             '<span class="lgd-dev" title="' + escapeHtml(devTitle) + '">' + escapeHtml(dispDev) + '</span>' +
             '<span class="v6-mono-badge ' + leakTypeBadgeCls(ev.leak_type) + '">' + escapeHtml(leakTypeZh(ev.leak_type)) + '</span>' +
             v6InfraGuardBadgeHtml(ev.infra_guard) +
             (fwWarning ? '<span class="v6-mono-badge b-warn">' + fwWarning + '</span>' :
               blocked ? '<span class="v6-mono-badge b-ok">' + blkBadgeLabel + '</span>' : '') +
-          '</div>' +
-          '<div class="lgd-r1-r">' +
+          '</span>' +
+          '<span class="lgd-r1-r">' +
             (ev.hit_count > 1 ? '<span class="lgd-cnt">' + ev.hit_count + ' 次</span>' : '') +
             '<span>' + escapeHtml(ev.timeStr) + '</span>' +
-          '</div>' +
-        '</div>' +
+          '</span>' +
+        '</span>';
+    // Show the recipient and any warning first. The raw request, copy
+    // action and control buttons stay in the original event until opened.
+    var attrs = focus ? ' name="lgd-record"' + (V6.lg.inspectedId === String(ev.id) ? ' open' : '') : '';
+    return '<' + (focus ? 'details' : 'div') + ' class="lgd-item' + (isOpen ? ' is-open' : '') + (blocked ? ' is-blocked' : '') + '" data-mkey="lgd-' + escapeHtml(ev.id) + '" data-lgd-id="' + escapeHtml(ev.id) + '"' + attrs + '>' +
+      (focus ? '<summary><span>' + identity + '<span class="lgd-host">' + escapeHtml(ev.dst_host) +
+        '</span></span>' + ico('chev', 'chev') + '</summary>' : '') +
+      '<div class="lgd-card-body">' +
+        (focus ? '' : identity) +
         '<div class="lgd-raw-box" data-v6-act="lgd-copy-raw" data-id="' + escapeHtml(ev.id) + '" title="点击复制完整未打码明文">' +
           '<code class="lgd-raw-val">' + escapeHtml(ev.raw_value || '(空值)') + '</code>' +
           '<span class="lgd-copy-hint">复制</span>' +
@@ -4297,7 +4366,7 @@ function v6LeakStreamHtml() {
         '</div>' +
       '</div>' +
       '<div class="lgd-forensic"' + (isOpen ? '' : ' hidden') + '>' + (isOpen ? v6RenderLeakForensicInnerHtml(ev) : '') + '</div>' +
-    '</div>';
+    (focus ? '</details>' : '</div>');
   }).join('');
 
   if (rem > 0) {
@@ -4384,6 +4453,23 @@ function v6LeakSummaryInnerHtml() {
     (wlCnt > 0 ? (' · 已忽略 <b>' + wlCnt + '</b> 项白名单') : '') + '</span>';
 }
 
+// Keep less-used filter and device choices out of the reading flow.
+// Existing <details> state and scroll handlers are shared with the other panes.
+function v6FocusOptions(key, title, summary, body) {
+  return '<details class="v6-adv-fold focus-options" data-v6-fold="' + key + '"' + (V6.advOpen[key] ? ' open' : '') + '>' +
+    '<summary><span>' + title + '</span><span class="v6-adv-r"><span>' + escapeHtml(summary) +
+      '</span><span class="v6-adv-chev">' + v6Svg('chev') + '</span></span></summary>' +
+    '<div class="v6-adv-body">' + body + '</div>' +
+  '</details>';
+}
+
+function v6FocusFilterLabel() {
+  var filters = document.querySelector('[data-v6-fold="focusFilter"]');
+  if (!filters) return;
+  var names = $$('.lgd-tchip.on', filters).map(function (b) { return b.textContent; });
+  filters.querySelector('.v6-adv-r > span').textContent = names.join(' · ');
+}
+
 function v6RenderPrivacySubviewHtml() {
   var lg = V6.lg;
   var undoCnt = Math.max(0, Math.round(num(lg.undo_count, lg.undo_stack ? lg.undo_stack.length : 0)));
@@ -4402,19 +4488,26 @@ function v6RenderPrivacySubviewHtml() {
     ['TOKEN', '账号/凭据'],
     ['OTHER', '其他明文']
   ];
+  var focus = typeof focusLayout === 'function' && focusLayout();
+  var picked = [];
   var originChipsHtml = originTypes.map(function (ot) {
     var on = (lg.originFilter || 'ALL') === ot[0];
-    return '<button type="button" class="lgd-tchip' + (on ? ' on' : '') + '" data-v6-act="lgd-origin-filter" data-origin="' + ot[0] + '">' + ot[1] + '</button>';
+    if (on) picked.push(ot[1]);
+    return '<button type="button" class="lgd-tchip' + (on ? ' on' : '') + '" data-v6-act="lgd-origin-filter" aria-pressed="' + on + '" data-origin="' + ot[0] + '">' + ot[1] + '</button>';
   }).join('');
   var chipsHtml = filterTypes.map(function (ft) {
     var on = (lg.typeFilter || 'ALL') === ft[0];
-    return '<button type="button" class="lgd-tchip' + (on ? ' on' : '') + '" data-v6-act="lgd-filter" data-type="' + ft[0] + '">' + ft[1] + '</button>';
+    if (on) picked.push(ft[1]);
+    return '<button type="button" class="lgd-tchip' + (on ? ' on' : '') + '" data-v6-act="lgd-filter" aria-pressed="' + on + '" data-type="' + ft[0] + '">' + ft[1] + '</button>';
   }).join('');
 
+  var controls = '<div class="lgd-type-chips">' + originChipsHtml + '</div>' +
+    '<div class="lgd-type-chips">' + chipsHtml + '</div>';
+  var search = '<label class="lgd-search-mini">' + ico('search') + '<input id="lgd-q" type="search" placeholder="搜索应用名、设备名、域名或明文内容" value="' + escapeHtml(lg.q) + '" autocomplete="off"></label>';
   return '<div class="sgrp scard glass open" id="v6-leakguard-card">' +
     '<div class="sgrp-h scard-h scard-head">' +
       gi('red', 'eye') +
-      '<span class="tx"><b>隐私明文安检 <span id="lgd-stream-mode">' + v6StreamModeBadgeHtml() + '</span></b><small>不安装证书、不解密 HTTPS，实时抓出本机与热点裸奔发送敏感信息的明文请求</small></span>' +
+      '<span class="tx"><b>隐私明文安检 <span id="lgd-stream-mode">' + v6StreamModeBadgeHtml() + '</span></b><small>' + (focus ? '检查本机和热点的明文请求，不安装证书或解密 HTTPS' : '不安装证书、不解密 HTTPS，实时抓出本机与热点裸奔发送敏感信息的明文请求') + '</small></span>' +
       '<div id="lgd-head-acts">' +
         (undoCnt > 0 ? '<button type="button" class="v6-mini-btn warn press" data-v6-act="lgd-undo-block">撤销 (' + undoCnt + ')</button>' : '') +
         '<button type="button" class="v6-mini-btn press" data-v6-act="lgd-refresh">刷新</button>' +
@@ -4426,7 +4519,7 @@ function v6RenderPrivacySubviewHtml() {
         v6LeakSummaryInnerHtml() +
       '</div>' +
       '<details class="v6-adv-fold" data-v6-fold="lgCfg"' + (V6.advOpen.lgCfg ? ' open' : '') + '>' +
-        '<summary><span>手机通知提醒与保留条数设置</span><span class="v6-adv-r"><span>' + (lg.notify_enabled ? '通知已开' : '通知已关') + ' · 保留 ' + lg.capacity + ' 条</span><span class="v6-adv-chev">' + v6Svg('chev') + '</span></span></summary>' +
+        '<summary><span>' + (focus ? '通知与保留' : '手机通知提醒与保留条数设置') + '</span><span class="v6-adv-r"><span>' + (lg.notify_enabled ? '通知已开' : '通知已关') + ' · 保留 ' + lg.capacity + ' 条</span><span class="v6-adv-chev">' + v6Svg('chev') + '</span></span></summary>' +
         '<div class="v6-adv-body">' +
           '<div class="lgd-ctrl-bar">' +
             '<div class="lgd-switches">' +
@@ -4443,14 +4536,12 @@ function v6RenderPrivacySubviewHtml() {
         '</div>' +
       '</details>' +
       '<details class="v6-adv-fold" data-v6-fold="lgGuard"' + (V6.advOpen.lgGuard ? ' open' : '') + '>' +
-        '<summary><span>误封恢复与忽略白名单管理</span><span class="v6-adv-r"><span id="lgd-guard-cnt">可撤销 ' + undoCnt + ' 条 · 白名单 ' + wlCnt + ' 项</span><span class="v6-adv-chev">' + v6Svg('chev') + '</span></span></summary>' +
+        '<summary><span>' + (focus ? '恢复与白名单' : '误封恢复与忽略白名单管理') + '</span><span class="v6-adv-r"><span id="lgd-guard-cnt">可撤销 ' + undoCnt + ' 条 · 白名单 ' + wlCnt + ' 项</span><span class="v6-adv-chev">' + v6Svg('chev') + '</span></span></summary>' +
         '<div class="v6-adv-body" id="lgd-guard-body">' + v6RenderLeakGuardManagerBodyHtml() + '</div>' +
       '</details>' +
-      '<div class="lgd-type-chips">' + originChipsHtml + '</div>' +
-      '<div class="lgd-filter-bar">' +
-        '<div class="lgd-type-chips">' + chipsHtml + '</div>' +
-        '<label class="lgd-search-mini">' + ico('search') + '<input id="lgd-q" type="search" placeholder="搜索应用名、设备名、域名或明文内容" value="' + escapeHtml(lg.q) + '" autocomplete="off"></label>' +
-      '</div>' +
+      (focus ? v6FocusOptions('focusFilter', '筛选记录', picked.join(' · '), controls) + search :
+        '<div class="lgd-type-chips">' + originChipsHtml + '</div><div class="lgd-filter-bar">' +
+          '<div class="lgd-type-chips">' + chipsHtml + '</div>' + search + '</div>') +
       '<div class="lgd-stream" id="lgd-stream-list">' + v6LeakStreamHtml() + '</div>' +
     '</div>' +
   '</div>';
@@ -4463,13 +4554,28 @@ function v6RenderScalpelCardHtml() {
   var hsConns = v6HotspotFlowCount();
   var hostConns = v6HostFlowCount();
   var roster = v6DeviceRoster();
-  var onlineDevs = hsActive && roster ? roster.filter(function (d) { return d && d.online; }).slice(0, 10) : [];
+  var focus = typeof focusLayout === 'function' && focusLayout();
+  var onlineDevs = hsActive && roster ? roster.filter(function (d) { return d && d.online; }) : [];
+  if (!focus) onlineDevs = onlineDevs.slice(0, 10);
   var devJumpHtml = onlineDevs.length ? onlineDevs.map(function (d) {
     return '<button type="button" class="v6-dev-pill press" data-mkey="scdev-' + escapeHtml(d.mac) + '" data-v6-act="open-scalpel" data-scope="hotspot" data-mac="' + escapeHtml(d.mac) + '" data-ip="' + escapeHtml(d.ip || '') + '" data-name="' + escapeHtml(d.name) + '">' +
       v6Svg('scalpel') + '<span>' + escapeHtml(d.name) + '</span>' +
     '</button>';
   }).join('') : '<span class="note">' + (!hsActive ? '当前热点未开启（仍可清理本机应用活跃连接）' : roster ? '当前暂无在线热点设备' : '设备列表待刷新') + '</span>';
 
+  var targets = '<div class="v6-dev-pills">' + devJumpHtml + '</div>';
+  if (focus) {
+    var link = function (scope, label, status) {
+      return '<button type="button" class="focus-destination press" data-v6-act="open-scalpel" data-scope="' + scope + '">' +
+        '<b>' + label + '</b><span>' + status + '</span>' + ico('right') + '</button>';
+    };
+    return '<section id="v6-card-scalpel" class="focus-connections">' +
+      '<div class="scard-head">' + gi('blue', 'scalpel') + '<b>连接管理</b></div>' +
+      link('hotspot', '热点设备连接', hsConns + ' 条') + link('host', '本机应用连接', hostConns + ' 条') +
+      link('all', '管理全网连接', '冻结中 ' + num(sc.activeRulesCount) + ' 条') +
+      (onlineDevs.length ? v6FocusOptions('focusDevices', '按设备查看', '在线 ' + onlineDevs.length + ' 台', targets) : targets) +
+      '<div class="note">可单独断开连接或冻结 15 分钟。</div></section>';
+  }
   return '<div class="sgrp scard glass open" id="v6-card-scalpel">' +
     '<div class="sgrp-h scard-h scard-head">' +
       gi('blue', 'scalpel') +
@@ -4481,10 +4587,7 @@ function v6RenderScalpelCardHtml() {
         '<div class="v6-kpi is-acc"><span>本机应用连接</span><b>' + hostConns + '<small>条</small></b></div>' +
         '<div class="v6-kpi ' + (sc.activeRulesCount > 0 ? 'is-warn' : '') + '"><span>15分钟冻结中</span><b>' + num(sc.activeRulesCount) + '<small>条</small></b></div>' +
       '</div>' +
-      '<div>' +
-        '<div class="note" style="margin:0 0 6px">点选在线热点设备单独查看连接：</div>' +
-        '<div class="v6-dev-pills">' + devJumpHtml + '</div>' +
-      '</div>' +
+      '<div><div class="note" style="margin:0 0 6px">点选在线热点设备单独查看连接：</div>' + targets + '</div>' +
       '<div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px">' +
         '<button type="button" class="btn sec press" data-v6-act="open-scalpel" data-scope="host" data-mac="" data-ip="" data-name="">管理本机连接 (' + hostConns + ')</button>' +
         '<button type="button" class="btn pri press" data-v6-act="open-scalpel" data-scope="all" data-mac="" data-ip="" data-name="">管理全网连接</button>' +
@@ -4645,6 +4748,7 @@ function v6RenderBlackboxCardHtml() {
   }).join('') + '</div>') : '<div class="lgd-summary-line"><span style="display:inline-flex;align-items:center;gap:7px"><span class="v6-dot ok"></span><span>当前列表没有卡顿记录，采样不足时也可能为空</span></span></div>';
 
   var interfaces = v6MultiIfaceReading(mi);
+  var focus = typeof focusLayout === 'function' && focusLayout();
   var jitter = v6CurrentJitter(bb);
   var rttKpiHtml = jitter == null
     ? '<div class="v6-kpi"><span>上游抖动</span><b style="font-size:13px;color:var(--text-3);font-weight:650">等待连续样本</b></div>'
@@ -4653,7 +4757,7 @@ function v6RenderBlackboxCardHtml() {
   return '<div class="sgrp scard glass open" id="v6-card-blackbox">' +
     '<div class="sgrp-h scard-h scard-head">' +
       gi('purple', 'heart') +
-      '<span class="tx"><b>卡顿抓拍与多网状态</b><small>根据流量、延迟和温度样本分析可能原因</small></span>' +
+      '<span class="tx"><b>' + (focus ? '卡顿与多网状态' : '卡顿抓拍与多网状态') + '</b><small>根据流量、延迟和温度样本分析可能原因</small></span>' +
       '<div style="display:inline-flex;gap:6px;flex-wrap:wrap">' +
         '<button type="button" class="v6-mini-btn press" data-v6-act="bb-sample">检测</button>' +
         (hasInc ? '<button type="button" class="v6-mini-btn dan press" data-v6-act="bb-clear">清空</button>' : '') +
@@ -4662,7 +4766,7 @@ function v6RenderBlackboxCardHtml() {
     '<div class="v6-scard-body">' +
       '<div class="v6-kpi-row">' +
         rttKpiHtml +
-        '<div class="v6-kpi ' + (hasInc ? 'is-warn' : '') + '"><span>列表内卡顿事件</span><b>' + (bb.incidents || []).length + '<small>次</small></b></div>' +
+        '<div class="v6-kpi ' + (hasInc ? 'is-warn' : '') + '"><span>' + (focus ? '卡顿记录' : '列表内卡顿事件') + '</span><b>' + (bb.incidents || []).length + '<small>次</small></b></div>' +
         '<div class="v6-kpi is-acc"><span>三档网速配比</span><b>' + sb.tier1_pct + '/' + sb.tier2_pct + '/' + sb.tier3_pct + '</b></div>' +
       '</div>' +
       latestVerdictBoxHtml +
@@ -4699,6 +4803,11 @@ function v6RenderSubviewHtml() {
       v6RenderBlackboxCardHtml() +
     '</div>';
   }
+  if (typeof focusLayout === 'function' && focusLayout()) {
+    return '<div class="focus-rules">' +
+      v6RenderExpressCardHtml() + v6RenderLeashCardHtml() + v6RenderThermoCardHtml() +
+      v6RenderLatencyCompareHtml() + '</div>';
+  }
   return '<div class="v6-grid cols-2">' +
     v6RenderExpressCardHtml() +
     v6RenderLeashCardHtml() +
@@ -4711,13 +4820,27 @@ function renderVectorPage(anim1) {
   var p = document.getElementById('p-vector');
   if (!p) return;
   if (V6.subtab === 'privacy') v6MarkLeakGuardSeen();
-  var html = '<div class="wrap v6-shell">' +
-    '<div id="v6-hero-mount">' + v6RenderHeroCardHtml() + '</div>' +
+  var focus = typeof focusLayout === 'function' && focusLayout();
+  // These two forms move between their own surfaces and expandable rows.
+  // Restore only their unsent values and only against an unchanged readback.
+  var reflow = p.firstElementChild && p.firstElementChild.classList.contains('focus-guard') !== focus;
+  var drafts = reflow ? $$('#v6-ul-grace, #v6-ul-kbps, #v6-th-t1, #v6-th-t2', p).filter(function (input) {
+    return input.getAttribute('data-dirty') === '1';
+  }) : [];
+  var html = '<div class="wrap v6-shell' + (focus ? ' focus-guard' : '') + '">' +
+    '<div id="v6-hero-mount"' + (focus ? ' class="focus-surface"' : '') + '>' + v6RenderHeroCardHtml() + '</div>' +
     '<div id="v6-nav-mount">' + v6RenderMainSegHtml() + '</div>' +
-    '<div id="v6-subview-mount" class="v6-shell">' + v6RenderSubviewHtml() + '</div>' +
+    '<div id="v6-subview-mount" class="v6-shell' + (focus ? ' focus-surface' : '') + '">' + v6RenderSubviewHtml() + '</div>' +
   '</div>';
   if (!anim1 && p.firstElementChild) morph(p, html);
   else p.innerHTML = html;
+  drafts.forEach(function (old) {
+    var input = document.getElementById(old.id);
+    if (input && !input.disabled && input.defaultValue === old.getAttribute('data-dirty-base') && input.value !== old.value) {
+      markDirtyInput(input);
+      input.value = old.value;
+    }
+  });
   if (typeof placeSegs === 'function') placeSegs(p);
   v6SyncHostPollTimer();
   if (anim1 && typeof stagger === 'function') stagger($('.v6-shell', p));
@@ -5241,6 +5364,7 @@ function v6ClearLeakGuard(btn) {
       V6.lg.affected_apps = 0;
       V6.lg.affected_devices = 0;
       V6.lg.openIds = {};
+      V6.lg.inspectedId = '';
       v6MarkLeakGuardSeen();
       v6RefreshHeroDom();
       v6RefreshNavBadges();
@@ -6385,6 +6509,19 @@ function v6BindEvents() {
   /* 记录 <details class="v6-adv-fold"> 展开态，保证后台轮询 morph 时不会自动合上用户展开的高级设置，并在用户点击展开时调用 ensureAboveTabbar 防底栏遮挡 */
   document.addEventListener('toggle', function (e) {
     var dt = typeof evEl === 'function' ? evEl(e) : (e && e.target && e.target.nodeType === 3 ? e.target.parentNode : e && e.target);
+    if (dt && dt.matches && dt.matches('details[data-lgd-id]')) {
+      var id = dt.getAttribute('data-lgd-id');
+      if (dt.open && V6.lg.inspectedId !== id) {
+        V6.lg.inspectedId = id;
+        // Older WebViews don't support grouping native details by name.
+        $$('details[data-lgd-id][open]', dt.parentNode).forEach(function (record) {
+          if (record !== dt) record.open = false;
+        });
+        if (typeof ensureAboveTabbar === 'function') ensureAboveTabbar(dt);
+      } else if (!dt.open && V6.lg.inspectedId === id) {
+        V6.lg.inspectedId = '';
+      }
+    }
     if (dt && dt.matches && dt.matches('details[data-v6-fold]')) {
       var fk = dt.getAttribute('data-v6-fold');
       var wasOpen = fk ? !!V6.advOpen[fk] : false;
@@ -6562,10 +6699,26 @@ function v6BindEvents() {
       case 'go-host':
         openV6Subtab('host', { mode: actEl.getAttribute('data-mode') || 'live' });
         break;
+      case 'focus-fold':
+        var section = actEl.closest('[data-disclosure]');
+        var disclosure = section && section.querySelector('.fold');
+        if (!disclosure) return;
+        var expanded = section.classList.toggle('open');
+        V6.advOpen[section.getAttribute('data-disclosure')] = expanded;
+        actEl.setAttribute('aria-expanded', String(expanded));
+        if (expanded) {
+          disclosure.removeAttribute('inert');
+          if (typeof ensureAboveTabbar === 'function') ensureAboveTabbar(section);
+        } else {
+          disclosure.setAttribute('inert', '');
+        }
+        break;
       case 'toggle-health':
-        V6.healthOpen = !V6.healthOpen;
         var hd = document.getElementById('v6-health-drawer');
+        V6.healthOpen = hd ? hd.hidden : !V6.healthOpen;
+        V6.dismissedHealth = V6.healthOpen ? '' : actEl.getAttribute('data-health-state');
         if (hd) hd.hidden = !V6.healthOpen;
+        actEl.setAttribute('aria-expanded', String(V6.healthOpen));
         var hm = document.getElementById('v6-hero-mount');
         if (hm) hm._v6LastHtml = '';
         break;
@@ -6721,14 +6874,22 @@ function v6BindEvents() {
       case 'lgd-origin-filter':
         V6.lg.originFilter = actEl.getAttribute('data-origin') || 'ALL';
         V6.lg.visibleLimit = 30;
-        $$('#v6-leakguard-card [data-v6-act="lgd-origin-filter"]').forEach(function (b) { b.classList.toggle('on', b === actEl); });
+        $$('#v6-leakguard-card [data-v6-act="lgd-origin-filter"]').forEach(function (b) {
+          b.classList.toggle('on', b === actEl);
+          b.setAttribute('aria-pressed', String(b === actEl));
+        });
+        if (typeof focusLayout === 'function' && focusLayout()) v6FocusFilterLabel();
         var stOrig = document.getElementById('lgd-stream-list');
         if (stOrig) morph(stOrig, v6LeakStreamHtml());
         break;
       case 'lgd-filter':
         V6.lg.typeFilter = actEl.getAttribute('data-type') || 'ALL';
         V6.lg.visibleLimit = 30;
-        $$('#v6-leakguard-card [data-v6-act="lgd-filter"]').forEach(function (b) { b.classList.toggle('on', b === actEl); });
+        $$('#v6-leakguard-card [data-v6-act="lgd-filter"]').forEach(function (b) {
+          b.classList.toggle('on', b === actEl);
+          b.setAttribute('aria-pressed', String(b === actEl));
+        });
+        if (typeof focusLayout === 'function' && focusLayout()) v6FocusFilterLabel();
         var stL = document.getElementById('lgd-stream-list');
         if (stL) morph(stL, v6LeakStreamHtml());
         break;

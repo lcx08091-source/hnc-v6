@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /* HNC WebUI 界面预览 · build.js —— 把真实的 webroot 界面 + 假后端(fake_api.js)打成一个自包含的 HTML
  *
- * 用法: node tools/ui_mock/build.js [--sealed] [--scope=controls|full] [--variant=pure|prism|dew] [--photo=scene.webp] [--alternate=other.webp] [out.html]
+ * 用法: node tools/ui_mock/build.js [--sealed] [--layout=standard|focus] [--scope=controls|full] [--variant=pure|prism|dew] [--photo=scene.webp] [--alternate=other.webp] [out.html]
  *
  * 按 webroot/index.html 里的顺序内联:
  *   生产样式表按 index.html 声明顺序内联 → 预览调参面板
@@ -29,19 +29,34 @@ function normVariant(v) {
   return Object.prototype.hasOwnProperty.call(VARIANTS, s) ? s : 'prism';
 }
 
-let scope = 'controls', rawVariant = '', photo = '', alternate = '', photoName = '', alternateName = '';
-let outFile = '', sealed = false;
+let layout = 'standard', scope = 'controls', rawVariant = '', photo = '', alternate = '', photoName = '', alternateName = '';
+let outFile = '', sealed = false, clear = false, reviewId = '', theme = '', photoIndex = 0;
 const cliArgs = process.argv.slice(2);
 for (let i = 0; i < cliArgs.length; i++) {
   const a = cliArgs[i];
   if (a === '-h' || a === '--help') {
-    console.error('用法: node tools/ui_mock/build.js [--sealed] [--scope=controls|full] [--variant=pure|prism|dew] [--photo=scene.webp] [--alternate=other.webp] [out.html]');
+    console.error('用法: node tools/ui_mock/build.js [--sealed] [--layout=standard|focus] [--scope=controls|full] [--variant=pure|prism|dew] [--photo=scene.webp] [--alternate=other.webp] [out.html]');
     console.error('默认分层玻璃，照片仅内嵌在预览。可用 --photo-name= 和 --alternate-name= 设置壁纸名称。');
+    console.error('--clear 以清透预设打开，--review-id=name 隔离不同审核文件的本地偏好。');
+    console.error('--theme=light|dark 指定初始明暗模式。--start-alternate 使用第二张内嵌照片作为初始背景。');
     console.error('--sealed 额外禁止同源网络连接，适合离线交付。省略时保留契约测试的本地回执通道。');
     process.exit(0);
   }
-  if (a === '--sealed') {
+  if (a.startsWith('--theme=')) {
+    theme = a.slice(8);
+    if (!['light','dark'].includes(theme)) throw Error('--theme 仅支持 light 或 dark');
+  } else if (a === '--start-alternate') {
+    photoIndex = 1;
+  } else if (a === '--clear') {
+    clear = true;
+  } else if (a.startsWith('--review-id=')) {
+    reviewId = a.slice('--review-id='.length);
+    if (!/^[A-Za-z0-9_-]{1,45}$/.test(reviewId)) throw Error('--review-id 仅支持 1–45 个英文字符、数字、横线或下划线');
+  } else if (a === '--sealed') {
     sealed = true;
+  } else if (a === '--layout' || a.startsWith('--layout=')) {
+    layout = a === '--layout' ? cliArgs[++i] : a.slice('--layout='.length);
+    if (!['standard', 'focus'].includes(layout)) throw Error('--layout 仅支持 standard 或 focus');
   } else if (a === '--scope' || a.startsWith('--scope=')) {
     scope = a === '--scope' ? cliArgs[++i] : a.slice('--scope='.length);
     if (!Object.prototype.hasOwnProperty.call(SCOPES, scope)) {
@@ -87,13 +102,13 @@ const used = [];
 let sawHtml = false;
 html = html.replace(/<html\b([^>]*)>/i, (m, attrs) => {
   sawHtml = true;
-  const cleaned = attrs.replace(/\s+data-(?:style|glass|lg-variant|lg-scope)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '');
-  return '<html' + cleaned + ' data-style="apple" data-glass="liquid" data-lg-variant="' + variant + '" data-lg-scope="' + scope + '">';
+  const cleaned = attrs.replace(/\s+data-(?:style|glass|lg-variant|lg-scope|layout)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '');
+  return '<html' + cleaned + ' data-style="apple" data-glass="liquid" data-lg-variant="' + variant + '" data-lg-scope="' + scope + '" data-layout="' + layout + '">';
 });
 if (!sawHtml) throw new Error('index.html 里没找到 <html> 根节点');
 
 // 1) <title> 按版本附带清晰后缀
-html = html.replace(/<title>[\s\S]*?<\/title>/, `<title>HNC · ${SCOPES[scope]} · ${VARIANTS[variant]} · 演示数据</title>`);
+html = html.replace(/<title>[\s\S]*?<\/title>/, `<title>HNC · ${layout === "focus" ? "聚焦" : "标准"} · ${SCOPES[scope]} · ${VARIANTS[variant]} · 演示数据</title>`);
 
 // 2) 样式表 -> <style>
 html = html.replace(/<link\s+rel="stylesheet"\s+href="([^"]+)"\s*\/?>/g, (m, href) => {
@@ -135,7 +150,10 @@ const prefs = {
   'hnc6.style':'liquid', 'hnc6.glass_mode':'liquid', 'hnc6.lg_variant':variant,
   'hnc6.glass_tint':'38', 'hnc6.theme':photo ? 'dark' : 'light'
 };
-if (photo) Object.assign(prefs, {'hnc6.wp_id':photos[0].id, 'hnc6.wp_dim':'4', 'hnc6.wp_init_v537':'1'});
+if (photoIndex && !alternate) throw Error('--start-alternate 需要配合 --alternate 使用');
+if (photo) Object.assign(prefs, {'hnc6.wp_id':photos[photoIndex].id, 'hnc6.wp_dim':'4', 'hnc6.wp_init_v537':'1'});
+if (theme) prefs['hnc6.theme'] = theme;
+if (clear) Object.assign(prefs, { 'hnc6.glass_tint':'0', 'hnc6.wp_dim':'0' });
 const styleDefault = '<!-- 界面预览: 首帧预设液态玻璃与版本(' + variant + '), 兼容 content:// 沙箱 WebView -->\n' +
   '<script>window.__HNC_MOCK_PREVIEW__=true;' +
   'window.__HNC_BOOT_PREFS__=' + jsStr(prefs) + ';' +
@@ -175,7 +193,7 @@ let sawCore = false, sawMain = false;
 const meta = (() => {
   const epoch = process.env.SOURCE_DATE_EPOCH;
   const builtAt = (epoch ? new Date(Number(epoch) * 1000) : new Date()).toISOString();
-  const o = { builtAt, variant, scope };
+  const o = { builtAt, variant, scope, layout, clear, reviewId };
   try {
     const mp = read(path.join(ROOT, 'module.prop'));
     const v = /^version=(.*)$/m.exec(mp), c = /^versionCode=(.*)$/m.exec(mp);
@@ -217,6 +235,13 @@ html = html.replace(/<script\s+src="([^"]+)"\s*><\/script>/g, (m, src) => {
   return s;
 });
 if (!sawMain) throw new Error('index.html 缺少 main.js');
+// File managers may assign the same storage origin to all local HTML files.
+// Prefix only the preview's storage accesses, including first paint and the
+// two transactional wallpaper keys. The production preference store is intact.
+if (reviewId) {
+  const prefix = jsStr('hnc-review-' + reviewId + '.');
+  html = html.replace(/\b(?:local|session)Storage\.(getItem|setItem|removeItem)\(/g, match => match + prefix + ' + ');
+}
 if (!sawCore) throw new Error('index.html 里没找到 <script src="js/core.js">, fake_api.js 无处插入');
 
 // 5) 头部加一行说明
@@ -239,4 +264,4 @@ if (leftover.length) throw new Error('产物里还有外部引用: ' + leftover.
 
 fs.mkdirSync(path.dirname(path.resolve(out)), { recursive: true });
 fs.writeFileSync(out, html);
-console.log('已生成 ' + path.resolve(out) + ' · scope=' + scope + ' · variant=' + variant + ' · ' + (Buffer.byteLength(html) / 1024).toFixed(0) + ' KB · 内联 ' + used.length + ' 个文件 + 演示数据与调试面板' + (meta.version ? ' · ' + meta.version : ''));
+console.log('已生成 ' + path.resolve(out) + ' · layout=' + layout + ' · scope=' + scope + ' · variant=' + variant + ' · ' + (Buffer.byteLength(html) / 1024).toFixed(0) + ' KB · 内联 ' + used.length + ' 个文件 + 演示数据与调试面板' + (meta.version ? ' · ' + meta.version : ''));

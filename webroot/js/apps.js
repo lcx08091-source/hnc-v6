@@ -147,6 +147,35 @@ function selfStudioCardHtml() {
     '</div>'
   ) : '';
   var c = S.selfCfg || {};
+  var metrics = (st.counters ? '<div class="studio-metrics">' +
+      '<div class="studio-m"><span class="l">累计真值样本</span><b class="num">' + smp + '</b><small>' + (appCnt ? appCnt + ' 个本机应用' : '按可见 UID 归属') + '</small></div>' +
+      '<div class="studio-m"><span class="l">实验训练原型</span><b class="num">' + protoApps + '</b><small>未用于在线识别 · 可用指纹 ' + fpUse + ' 个</small></div>' +
+      '<div class="studio-m"><span class="l">冷启动与扩展规则</span><b class="num">' + (suCnt + domCnt) + '</b><small>启动 ' + suCnt + ' · 域名 ' + domCnt + '</small></div>' +
+      '<div class="studio-m"><span class="l">自训网卡</span><b class="mono" style="font-size:12.5px">' + esc(ifTxt) + '</b><small>' + esc(ifNote) + '</small></div>' +
+    '</div>' : '<div class="note">自训统计暂不可用</div>') +
+    (distObj && distObj.ts ? '<div class="note" style="margin-top:4px">最近蒸馏：' + esc(ago(distObj.ts)) + ' · 扫描 ' + num(distObj.samples_read) + ' 条样本 · 专属指纹 ' + num(distObj.exclusive_fps) + ' 个 · 实验原型 ' + (Number.isFinite(distObj.prototype_apps) ? distObj.prototype_apps : '—') + ' 个</div>' : '');
+  var actions = '<div class="studio-actions studio-actions-2col">' +
+      '<button type="button" class="btn pri press" data-act="studio-distill">立即蒸馏并同步热点</button>' +
+      '<button type="button" class="btn sec press" data-act="studio-export">导出规则包</button>' +
+    '</div>';
+  var automation = (typeof c.auto_expand_enabled === 'boolean' && typeof c.auto_promote_enabled === 'boolean' ? '<div style="border-top:1px solid var(--divider);margin-top:8px;padding-top:8px;display:grid;gap:6px">' +
+      '<div class="row" style="padding:4px 0;min-height:0"><span class="tx"><div class="t" style="font-size:13px">已知应用新子域自动扩展</div><div class="s">同一应用命中 ≥10 次的新子域自动扩进本机规则</div></span>' + toggle(c.auto_expand_enabled !== false, 'data-selftog="auto_expand/toggle" aria-label="自动扩展规则"') + '</div>' +
+      '<div class="row" style="padding:4px 0;min-height:0"><span class="tx"><div class="t" style="font-size:13px">高置信独占主域名自动晋级</div><div class="s">关闭时仅在「应用 → 应用规则中心」待你一键审核</div></span>' + toggle(c.auto_promote_enabled !== false, 'data-selftog="auto_promote/toggle" aria-label="HIGH 自动晋级"') + '</div>' +
+    '</div>' : '<div class="note">自动扩展与晋级配置待读取</div>');
+  if (focusLayout()) {
+    return '<section id="studio-card" class="fd-studio" data-mkey="studio-card">' +
+      '<header class="fd-title"><h2>本机自训</h2>' + badge + '</header>' +
+      '<div class="studio-mode-bar">' +
+        seg('studio-mode', [['smart_screen', '亮屏常驻'], ['lease_15m', '快训 15 分'], ['off', '关闭']], mode, 'small') +
+      '</div>' +
+      (mode && mode !== 'off' && attr.note ? '<div class="note">' + esc(attr.note) + '</div>' : '') +
+      (ifErr ? '<div class="note warn">' + esc(ifNote) + '</div>' : '') +
+      '<div class="fd-meta">按策略记录样本，蒸馏后尝试同步热点' +
+        '<button type="button" class="linkish press" data-act="studio-recipe">' + (S.studioRecipeOpen ? '收起原理' : '查看原理') + '</button></div>' +
+      recipe + actions +
+      focusDataFold('fd-training', '样本与自动规则', st.counters ? smp + ' 条样本' : '', metrics + automation) +
+    '</section>';
+  }
   return '<div class="glass studio-card' + (capNow ? ' is-recording' : '') + '" id="studio-card" data-mkey="studio-card">' +
     '<div class="studio-head">' +
       '<span class="studio-orb">' + studioSvg('prism') + '</span>' +
@@ -163,22 +192,7 @@ function selfStudioCardHtml() {
       seg('studio-mode', [['smart_screen', '亮屏智能常驻'], ['lease_15m', '15m 集中快训'], ['off', '关闭']], mode, 'small') +
     '</div>' +
     (mode && mode !== 'off' && attr.note ? '<div class="note">' + esc(attr.note) + '</div>' : '') +
-    (st.counters ? '<div class="studio-metrics">' +
-      '<div class="studio-m"><span class="l">累计真值样本</span><b class="num">' + smp + '</b><small>' + (appCnt ? appCnt + ' 个本机应用' : '按可见 UID 归属') + '</small></div>' +
-      '<div class="studio-m"><span class="l">实验训练原型</span><b class="num">' + protoApps + '</b><small>未用于在线识别 · 可用指纹 ' + fpUse + ' 个</small></div>' +
-      '<div class="studio-m"><span class="l">冷启动与扩展规则</span><b class="num">' + (suCnt + domCnt) + '</b><small>启动 ' + suCnt + ' · 域名 ' + domCnt + '</small></div>' +
-      '<div class="studio-m"><span class="l">自训网卡</span><b class="mono" style="font-size:12.5px">' + esc(ifTxt) + '</b><small>' + esc(ifNote) + '</small></div>' +
-    '</div>' : '<div class="note">自训统计暂不可用</div>') +
-    (distObj && distObj.ts ? '<div class="note" style="margin-top:4px">最近蒸馏：' + esc(ago(distObj.ts)) + ' · 扫描 ' + num(distObj.samples_read) + ' 条样本 · 专属指纹 ' + num(distObj.exclusive_fps) + ' 个 · 实验原型 ' + (Number.isFinite(distObj.prototype_apps) ? distObj.prototype_apps : '—') + ' 个</div>' : '') +
-    '<div class="studio-actions studio-actions-2col">' +
-      '<button type="button" class="btn pri press" data-act="studio-distill">立即蒸馏并同步热点</button>' +
-      '<button type="button" class="btn sec press" data-act="studio-export">导出规则包</button>' +
-    '</div>' +
-    recipe +
-    (typeof c.auto_expand_enabled === 'boolean' && typeof c.auto_promote_enabled === 'boolean' ? '<div style="border-top:1px solid var(--divider);margin-top:8px;padding-top:8px;display:grid;gap:6px">' +
-      '<div class="row" style="padding:4px 0;min-height:0"><span class="tx"><div class="t" style="font-size:13px">已知应用新子域自动扩展</div><div class="s">同一应用命中 ≥10 次的新子域自动扩进本机规则</div></span>' + toggle(c.auto_expand_enabled !== false, 'data-selftog="auto_expand/toggle" aria-label="自动扩展规则"') + '</div>' +
-      '<div class="row" style="padding:4px 0;min-height:0"><span class="tx"><div class="t" style="font-size:13px">高置信独占主域名自动晋级</div><div class="s">关闭时仅在「应用 → 应用规则中心」待你一键审核</div></span>' + toggle(c.auto_promote_enabled !== false, 'data-selftog="auto_promote/toggle" aria-label="HIGH 自动晋级"') + '</div>' +
-    '</div>' : '<div class="note">自动扩展与晋级配置待读取</div>') +
+    metrics + actions + recipe + automation +
   '</div>';
 }
 
@@ -255,6 +269,112 @@ function appRows() {
   }).sort(function (x, y) { return (num(y.a.active_conns) - num(x.a.active_conns)) || (y.bytes - x.bytes) || (num(y.a.last_seen) - num(x.a.last_seen)); });
 }
 
+// Keep the two observation feeds under 'active'. Leaving Focus rejoins them
+// without changing the rule view, the phone query or any sampling state.
+function selectAppsView(view) {
+  S.appsSub = view === 'rules' ? 'rules' : 'active';
+  if (focusLayout() && S.appsSub === 'active') S.appsScope = view === 'local' ? 'local' : 'active';
+}
+
+function appTrafficHtml(all) {
+  // The graph ranks a copy. Filtering or sorting the app list cannot
+  // reorder the selected data in place or change any traffic counters.
+  var rows = all.filter(function (r) { return !r.a.is_system && r.bytes > 0; })
+    .sort(function (a, b) { return b.bytes - a.bytes; }).slice(0, 6);
+  var tot = rows.reduce(function(s, r){ return s + r.bytes; }, 0);
+  if (tot > 0) {
+    var palette = ['#1474dc', '#0e9389', '#ed8a38', '#865ad5', '#d95171', '#44647e'];
+    var swatch = function (i) { return 'var(--chart-' + i + ',' + palette[i] + ')'; };
+    var barHtml = '<div class="' + (focusLayout() ? 'fd-app-mix' : 'glass app-cat-card') + '" data-mkey="apps-traffic">' +
+      '<div class="app-cat-head"><span>本机主力应用流量占比</span><span class="num">前 ' + rows.length + ' 款 · ' + bytes(tot) + '</span></div>' +
+      '<div class="app-cat-bar">' + rows.map(function(r, i){
+        return '<i style="width:' + (r.bytes / tot * 100).toFixed(1) + '%;background:' + swatch(i) + '"></i>';
+      }).join('') + '</div>' +
+      '<div class="app-cat-leg">' + rows.map(function(r, i){
+        return '<span><i style="background:' + swatch(i) + '"></i>' + esc(r.name) + ' ' + Math.round(r.bytes / tot * 100) + '%</span>';
+      }).join('') + '</div></div>';
+    return barHtml;
+  }
+  // Keep the same slot across sample expiry to preserve keyboard focus.
+  return '<div data-mkey="apps-traffic" hidden></div>';
+}
+
+// Collapsible reading sections reuse the existing reversible fold motion.
+// All keys and titles are static; summaries can come from a device report.
+function focusDataFold(key, title, summary, body) {
+  var open = !!S.open[key];
+  return '<section class="fd-fold' + (open ? ' open' : '') + '" data-foldkey="' + key + '">' +
+    '<button type="button" class="row-h press" data-act="fold" data-key="' + key + '" aria-expanded="' + open + '">' +
+      '<span class="tx">' + title + '</span>' + (summary ? '<span class="fd-summary">' + esc(summary) + '</span>' : '') + ico('chev', 'chev') +
+    '</button><div class="fold"><div><div class="fold-in fd-section">' + body + '</div></div></div></section>';
+}
+
+// This view shares the history reader with Analytics. The overview and every
+// percentage keep the full connection-table denominator, including unknowns.
+function focusHotspotRank(r, apps, history, total, max) {
+  var count = apps.filter(function (a) { return typeof a.id === 'string' && a.id && a.id.charAt(0) !== '_'; }).length;
+  var top = apps.slice(0, max), more = apps.slice(max);
+  var totalText = bytes(total).split(' ');
+  var n = history.partial ? '已记录流量' : count + ' 款应用 · 连接表可见流量';
+  var note = num(r.inferred_bytes) > 0 ? ' · 含推测 ' + bytes(r.inferred_bytes) : '';
+  function item(a) {
+    var name = a.id === TUNNEL_ID ? 'VPN / 代理隧道' : a.n || '未知应用';
+    var sub = [];
+    if (a.id === TUNNEL_ID) sub.push('隧道内应用不可见');
+    else if (a.gray) {
+      if (a.id === '_unknown') sub.push('未匹配到应用');
+      else if (a.id === '_local') sub.push('局域网内传输');
+      else sub.push('共享服务');
+    } else {
+      if (a.cat && a.cat !== 'unknown') {
+        var label = a.cat === 'system-update' ? '系统更新' : a.cat === 'iot' ? '智能家居' : catLabel(a.cat);
+        if (label !== a.cat || /[一-鿿]/.test(label)) sub.push(esc(label));
+      }
+      if (a.t >= 60) sub.push('使用 ' + fmtDur(a.t));
+    }
+    if (a.inf > 0) sub.push('含推测 ' + bytes(a.inf));
+    var pct = a.v / total * 100;
+    return '<li data-mkey="aub:' + esc(a.id || name) + '">' + appGlyph(name, '') +
+      '<span class="fd-name">' + esc(name) + (sub.length ? '<small>' + sub.join(' · ') + '</small>' : '') + '</span>' +
+      '<span class="fd-bytes num">' + bytes(a.v) +
+        (history.partial ? '' : '<small>' + (pct > 0 && pct < 1 ? '小于 1' : pct.toFixed(0)) + '%</small>') + '</span></li>';
+  }
+  var summary = '<div class="fd-total" data-mkey="aub-sum"><div class="num">' + totalText[0] + ' <span>' + totalText[1] + '</span></div>' +
+    '<div class="fd-flow num"><span>↓ ' + bytes(r.total_down) + '</span><span>↑ ' + bytes(r.total_up) + '</span></div></div>';
+  var meter = history.partial ? '' : '<div class="fd-meter" aria-hidden="true">' +
+    '<i style="flex:' + Math.max(0, num(r.total_down)) + '"></i>' +
+    '<i style="flex:' + Math.max(0, num(r.total_up)) + '"></i></div>';
+  return summary + meter + '<p class="fd-stat-note">' + n + note + '</p>' +
+    '<ol class="fd-rank">' + top.map(item).join('') + '</ol>' +
+    (more.length ? focusDataFold('fd-others', '其余用量', more.length + ' 项 · ' + bytes(sum(more, function (a) { return a.v; })),
+      '<ol class="fd-rank">' + more.map(item).join('') + '</ol>') : '');
+}
+
+function focusHotspotApps(usage) {
+  var entry = S.appUsage && S.appUsage[1];
+  var status = dpiObservation();
+  var head = '<header class="fd-title"><h2>今日热点用量</h2>' +
+    '<span class="fd-status"><span class="fd-led' + (status.usable ? ' ok' : '') + '"></span>DPI ' + esc(status.label) + '</span></header>';
+  var list = usage ? appUsageBars(usage, 6, 'hotspot') : '';
+  if (!list) list = '<div class="empty">' +
+    (!entry ? '读取今日应用用量…' : entry.err ? esc(entry.err) : '今天还没有可见的应用流量') + '</div>';
+  var interfaces = ifaceChips(true);
+  return head + '<div data-mkey="apps-hs-bars">' + list + '</div>' +
+    (interfaces ? focusDataFold('fd-ifaces', '采样接口', '', interfaces) : '') +
+    '<button type="button" class="fd-link press" data-act="go-dpi-studio">识别覆盖率与自训' + ico('right') + '</button>';
+}
+
+function focusLocalApps(rows, attr) {
+  var n = rows.filter(function (r) { return num(r.a.active_conns) > 0; }).length;
+  return '<header class="fd-title"><h2>本机活跃应用 <em class="num">' + (attr.complete ? n + ' / ' + rows.length : '—') + '</em></h2>' +
+      '<button class="linkish press" type="button" data-apps-host-jump="live">本机守护' + ico('right') + '</button></header>' +
+    '<div class="fd-meta"><span class="fd-led' + (attr.complete ? ' ok' : '') + '"></span>' + esc(attr.label) +
+      '<button type="button" class="linkish press" data-act="self-conns">连接明细' + ico('right') + '</button></div>' +
+    appTrafficHtml(rows) +
+    '<label class="fd-search" data-mkey="phone-search">' + ico('search') +
+      '<input id="app-q" type="search" aria-label="搜索本机应用、包名或 UID" placeholder="应用名称、包名或 UID" value="' + esc(S.appQ || '') + '" autocomplete="off"></label>';
+}
+
 function appsHeroHtml() {
   var rows = appRows(), active = rows.filter(function (r) { return num(r.a.active_conns) > 0; }).length;
   var au = S.appUsage && S.appUsage[1] && S.appUsage[1].d;
@@ -276,14 +396,19 @@ function appsHeroHtml() {
 // 轮询和本地到期只刷新观测数据，避免重新进入规则页、覆盖草稿或触发额外加载。
 function paintAppsObservation() {
   var page = $('#p-apps'), hero = $('#p-apps .ahero'), sub = $('#apps-sub');
-  if (!hero || !sub) return;
+  if (!sub) return;
   var top = page.scrollTop;
-  morphOuter(hero, appsHeroHtml());
+  if (hero) morphOuter(hero, appsHeroHtml());
+  if (focusLayout()) {
+    var label = $('#p-apps [data-seg="apps-sub"] [data-v="rules"]');
+    var pend = rulesPendingCount();
+    if (label) setReading(label, '规则' + (pend ? ' · ' + pend : ''));
+  }
   if (S.appsSub === 'active') {
     morph(sub, appsSub());
     placeSegs(sub);
   } else if (S.appsSub === 'rules' && !sub.contains(document.activeElement) &&
-      !sub.querySelector('[data-dirty="1"], .row-wrap.open, #rules.open')) {
+      !sub.querySelector('[data-dirty="1"]:not(#fw-pkg-apps), .row-wrap.open, #rules.open')) {
     morph(sub, appsSub());
     placeSegs(sub);
     paintUnknown();
@@ -295,11 +420,19 @@ function paintAppsObservation() {
 function renderApps(anim1) {
   if (S.appsSub !== 'active' && S.appsSub !== 'rules') S.appsSub = 'active';
   var pend = rulesPendingCount();
-  var h = '<div class="wrap">' + appsHeroHtml() +
-    seg('apps-sub', [['active', '活跃应用'], ['rules', '应用规则中心' + (pend ? ' · ' + pend : '')]], S.appsSub) +
-    '<div class="subview" id="apps-sub">' + appsSub() + '</div></div>';
+  var focused = focusLayout(), badge = pend ? ' · ' + pend : '';
+  var draft = focused && $('#apps-sub.subview [data-foldkey="fwexcl"]:not([hidden]) #fw-pkg-apps');
+  if (draft && (draft.value || S.appQ || document.activeElement === draft)) S.appsScope = 'local';
+  var tabs = focused ? [['active', '热点'], ['local', '本机'], ['rules', '规则' + badge]] :
+    [['active', '活跃应用'], ['rules', '应用规则中心' + badge]];
+  var current = focused && S.appsSub === 'active' && S.appsScope === 'local' ? 'local' : S.appsSub;
+  // 用 section 分隔内容与 div[data-seg=apps-sub] 的 morph 键，保住表单草稿及合并状态。
+  var h = '<div class="wrap">' + (focused ? '' : appsHeroHtml()) + seg('apps-sub', tabs, current) +
+    '<section class="' + (focused ? 'focus-surface focus-data' : 'subview') + '" id="apps-sub">' + appsSub() + '</section></div>';
 
-  var p = $('#p-apps'); if (!anim1 && p.firstElementChild) morph(p, h); else p.innerHTML = h; placeSegs(p);
+  var p = $('#p-apps');
+  if (p.firstElementChild) morph(p, h); else p.innerHTML = h;
+  placeSegs(p);
   if (anim1) stagger($('.wrap', p));
   S.appsPainted = observationKey();
   paintAppsDot();
@@ -310,9 +443,9 @@ function renderApps(anim1) {
   }
 }
 
-function ifaceChips() {
+function ifaceChips(omitEmpty) {
   // 空状态保留位置，避免接口变化时移动有焦点的搜索框。
-  var empty = '<div data-mkey="app-ifaces" hidden></div>';
+  var empty = omitEmpty ? '' : '<div data-mkey="app-ifaces" hidden></div>';
   var d = S.selfIfaces; if (!d || !Array.isArray(d.ifaces)) return empty;
   var verified = studioStatus().cls === 'ok';
   var out = [];
@@ -361,12 +494,40 @@ function appsSearchBarHtml(ph) {
   return '<label class="glass search app-search-bar">' + ico('search') +
     '<input id="app-q" type="search" placeholder="' + esc(ph || '搜索活跃应用名称 · 包名 · UID') + '" value="' + esc(S.appQ || '') + '" autocomplete="off"></label>';
 }
+// Keep each visited editor keyed under #apps-sub. Hidden editors remain
+// connected so an in-flight add, import or reset finishes on the same
+// field. No draft copies are replayed after a successful operation.
 function appsSub() {
+  var focused = focusLayout(), rules = S.appsSub === 'rules';
+  var local = !rules && (!focused || S.appsScope === 'local');
+  return appsContent(focused) + appsProxyEditor(local) + appsRulesEditor(rules);
+}
+
+function appsProxyEditor(shown) {
+  if (!shown && !$('#fw-pkg-apps')) return '';
+  var fx = (S.cfg && S.cfg.flywheel_exclude_user) || [];
+  return '<div class="glass' + (S.open.fwexcl ? ' open' : '') + '" data-foldkey="fwexcl"' + (shown ? '' : ' hidden') + '><button class="card-h" data-act="fold" data-key="fwexcl">' + gi('cyan', 'shield') + '<span class="tx"><div class="t">VPN / 代理导管排除名单</div><div class="s">不参与自动规则与原型学习的包名 · 已自定义 ' + fx.length + ' 个</div></span>' + ico('chev', 'chev') + '</button>' +
+    '<div class="fold"><div><div class="fold-in set-body">' +
+      '<div class="chips" data-mkey="fw-excl-chips">' + (fx.length ? fx.map(function (p) { return '<span class="chip" data-mkey="fwc:' + esc(p) + '">' + esc(p) + '<button type="button" class="linkish danger" data-fw-del="' + esc(p) + '" aria-label="移除">×</button></span>'; }).join('') : '<span class="note">内置已自动排除 Clash / Sing-box / V2Ray / WireGuard 等 30 款常见代理工具</span>') + '</div>' +
+      '<div style="display:flex;gap:8px"><span class="box" style="flex:1"><input id="fw-pkg-apps" data-fw-inp="1" maxlength="128" placeholder="输入代理包名，如 com.github.metacubex.clash.meta" style="font-family:var(--mono)"></span><button type="button" class="btn pri press" data-act="fw-add">添加</button></div>' +
+    '</div></div></div></div>';
+}
+
+function appsRulesEditor(shown) {
+  if (!shown && !$('#rules-text')) return '';
+  return '<div class="glass' + (S.open.rules ? ' open' : '') + '" id="rules" data-foldkey="rules"' + (shown ? '' : ' hidden') + '><button class="card-h" data-act="fold" data-key="rules">' + gi('blue', 'doc') + '<span class="tx"><div class="t">自定义规则 JSON 编辑器</div><div class="s">导出 / 粘贴导入 / 检查在线规则库更新</div></span>' + ico('chev', 'chev') + '</button>' +
+    '<div class="fold"><div><div class="fold-in set-body"><textarea class="textarea" id="rules-text" data-keep spellcheck="false" placeholder="点「导出」读取当前自定义规则 JSON，或由上方「生成规则」自动填入"></textarea>' +
+    '<div class="btns" style="flex-wrap:wrap"><button class="btn sec press" data-act="rules-export">导出当前规则</button><button class="btn pri press" data-act="rules-import">保存并重载</button></div>' +
+    '<div class="btns" style="flex-wrap:wrap"><button class="btn sec press" data-act="rules-update">检查在线更新</button><button class="btn dan press" data-act="rules-reset">恢复内置</button></div><div class="out" id="rules-out" data-keep hidden></div></div></div></div></div>';
+}
+
+function appsContent(focused) {
   var self = dpiObservation().usable ? S.self : null;
   // ── 子页 1: 活跃应用 (热点客户端今日应用排行 + 本机运行应用归因 + 代理排除) ──
   if (S.appsSub !== 'rules') {
     var au = S.appUsage && S.appUsage[1] && S.appUsage[1].d;
-    var hsHtml = (au && typeof appUsageBars === 'function' && (num(au.total_up) + num(au.total_down) > 0 || (au.history_status && au.history_status !== 'available')))
+    if (focused && S.appsScope !== 'local') return focusHotspotApps(au);
+    var hsHtml = (!focused && au && typeof appUsageBars === 'function' && (num(au.total_up) + num(au.total_down) > 0 || (au.history_status && au.history_status !== 'available')))
       ? '<div class="sec" data-mkey="apps-hs-sec"><span>热点客户端活跃应用 <small>今日连接表可见字节</small></span><button class="linkish" data-act="go-dpi-studio">自训与覆盖率 ›</button></div>' +
         '<div class="glass" data-mkey="apps-hs-bars" style="padding:12px 14px">' + appUsageBars(au, 6) + '</div>'
       : '';
@@ -379,9 +540,8 @@ function appsSub() {
     });
     var usr = rows.filter(function (r) { return !r.a.is_system; }), sys = rows.filter(function (r) { return r.a.is_system; });
     var mx = Math.max.apply(null, rows.map(function (r) { return r.bytes; }).concat([1]));
-    var fx = (S.cfg && S.cfg.flywheel_exclude_user) || [];
 
-    var hostGuardEntryHtml = '<button type="button" class="glass row press" data-apps-host-jump="live" data-mkey="apps-host-guard-entry" style="width:100%;text-align:left;padding:10px 14px;display:flex;align-items:center;gap:10px">' +
+    var hostGuardEntryHtml = focused ? '' : '<button type="button" class="glass row press" data-apps-host-jump="live" data-mkey="apps-host-guard-entry" style="width:100%;text-align:left;padding:10px 14px;display:flex;align-items:center;gap:10px">' +
       gi('green', 'screen') +
       '<span class="tx"><div class="t" style="font-size:13.5px;font-weight:650">本机守护中心</div><div class="s">实时网速 · 后台耗电耗流 · 本机防火墙</div></span>' +
       '<span class="hint-a" style="display:inline-flex;align-items:center;gap:2px">前往' + ico('right', 'chev') + '</span></button>';
@@ -395,8 +555,8 @@ function appsSub() {
         : studioCurMode() === 'off'
           ? '本机自训采样已关闭 · 可前往 <button class="linkish" data-act="go-dpi-studio">DPI 与自训</button> 开启'
           : attr.note ? esc(attr.note) : studio.cls === 'ok' ? '当前样本中未观测到可归属连接' : studio.v + ' · ' + studio.s;
-    var hostHtml = '<div class="sec"><span>热点手机本机应用 <small>按可见套接字归属 · 点开可排除代理</small></span><button class="linkish" data-act="self-conns">此刻连接明细</button></div>' +
-      hostGuardEntryHtml +
+    var hostHtml = (focused ? focusLocalApps(allRows, attr) : '<div class="sec"><span>热点手机本机应用 <small>按可见套接字归属 · 点开可排除代理</small></span><button class="linkish" data-act="self-conns">此刻连接明细</button></div>' +
+      hostGuardEntryHtml) +
       (rows.length && attr.note ? '<div class="note">' + esc(attr.note) + '</div>' : '') +
       (!rows.length
         ? '<div class="glass empty">' + emptyMsg + '</div>'
@@ -404,59 +564,77 @@ function appsSub() {
           (sys.length ? '<div class="glass' + (S.open.sysapps ? ' open' : '') + '" data-foldkey="sysapps"><button class="card-h" data-act="fold" data-key="sysapps">' + gi('gray', 'cpu') + '<span class="tx"><div class="t">本机系统与组件应用</div><div class="s">' + sys.length + ' 个 · 默认收起不污染规则库</div></span>' + ico('chev', 'chev') + '</button>' +
             '<div class="fold"><div><div class="fold-in rows" style="border-top:1px solid var(--divider)">' + sys.slice(0, 80).map(function (r) { return appRow(r, mx); }).join('') + '</div></div></div></div>' : ''));
 
-    var exclHtml = '<div class="glass' + (S.open.fwexcl ? ' open' : '') + '" data-foldkey="fwexcl"><button class="card-h" data-act="fold" data-key="fwexcl">' + gi('cyan', 'shield') + '<span class="tx"><div class="t">VPN / 代理导管排除名单</div><div class="s">不参与自动规则与原型学习的包名 · 已自定义 ' + fx.length + ' 个</div></span>' + ico('chev', 'chev') + '</button>' +
-      '<div class="fold"><div><div class="fold-in set-body">' +
-        '<div class="chips" data-mkey="fw-excl-chips">' + (fx.length ? fx.map(function (p) { return '<span class="chip" data-mkey="fwc:' + esc(p) + '">' + esc(p) + '<button type="button" class="linkish danger" data-fw-del="' + esc(p) + '" aria-label="移除">×</button></span>'; }).join('') : '<span class="note">内置已自动排除 Clash / Sing-box / V2Ray / WireGuard 等 30 款常见代理工具</span>') + '</div>' +
-        '<div style="display:flex;gap:8px"><span class="box" style="flex:1"><input id="fw-pkg-apps" data-fw-inp="1" maxlength="128" value="" placeholder="输入代理包名，如 com.github.metacubex.clash.meta" style="font-family:var(--mono)"></span><button type="button" class="btn pri press" data-act="fw-add">添加</button></div>' +
-      '</div></div></div></div>';
-
-    return ifaceChips() + appsSearchBarHtml('搜索活跃应用名称 · 包名 · UID') + hsHtml + hostHtml + exclHtml;
+    if (focused) return hostHtml;
+    return appTrafficHtml(allRows) + ifaceChips() + appsSearchBarHtml('搜索活跃应用名称 · 包名 · UID') + hsHtml + hostHtml;
   }
 
   // ── 子页 2: 应用规则中心 (合并原散落在 3 处的新发现应用 + 本机独占候选 + 未识别域名补库 + 人工纠正 + 规则包/JSON 库) ──
   var cs = (self && self.candidate_samples) || [];
   var unm = (self && self.unmatched_sni_samples) || [];
-  var candGrp = function (title, list, acts) {
+  var candGrp = function (title, list, acts, fold) {
     if (!list.length) return '';
-    return '<div class="glass sni"><h3 class="sni-title">' + esc(title) + ' · ' + list.length + '</h3>' + list.map(function (c) {
+    var body = '<div class="glass sni"><h3 class="sni-title">' + esc(title) + ' · ' + list.length + '</h3>' + list.map(function (c) {
       var inf = typeof classifyInfraHost === 'function' ? classifyInfraHost(c.apex) : null;
       return '<div class="sni-row" data-apex="' + esc(c.apex) + '"><span class="dw"><span class="d" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap"><span class="mono">' + esc(c.apex) + '</span>' + (inf ? infraBadgeHtml(inf) : '') + '</span><span class="c">' + esc(c.app || (c.uid ? 'uid ' + c.uid : '未知应用')) + ' · 命中 ' + num(c.hits) + ' 次 · ' + num(c.windows) + ' 窗口 · 置信' + ({ high: '高', med: '中', low: '低', shared: '共享' }[c.tier] || esc(c.tier)) + '</span></span>' + acts(c) + '</div>';
     }).join('') + '</div>';
+    if (!focused || !fold) return body;
+    return focusDataFold(fold, title, list.length + ' 条', body);
   };
 
-  return '<div class="sec"><span>1. 新发现的应用 <small>共现域名 + 本机 APK + 证书主体自动聚类</small></span><button class="linkish" data-act="disc-scan">扫描安装包</button></div>' +
-    '<div class="glass" id="disc-entry">' + (typeof discEntryHtml === 'function' ? discEntryHtml() : '') + '</div>' +
-
-    '<div class="sec"><span>2. 本机应用转换候选规则 <small>单应用独占主域名飞轮</small></span><span class="r">' + cs.length + '</span></div>' +
-    (cs.length
+  var disc = '<div class="glass" id="disc-entry">' + (typeof discEntryHtml === 'function' ? discEntryHtml() : '') + '</div>';
+  var candidates = cs.length
       ? candGrp('待确认晋级', cs.filter(function (c) { return !c.promoted && c.tier !== 'shared'; }), function () { return '<span style="display:flex;gap:6px"><button class="btn sec press" data-cand="reject">共享豁免</button><button class="btn pri press" data-cand="promote">晋级规则</button></span>'; }) +
-        candGrp('已晋级记录', cs.filter(function (c) { return c.promoted; }), function () { return '<button class="btn sec press" data-cand="reject">撤销</button>'; }) +
-        candGrp('已识别公共基础设施（自动隔离）', cs.filter(function (c) { return !c.promoted && c.tier === 'shared'; }), function () { return '<span class="badge b-gray">不绑单应用</span>'; })
-      : '<div class="glass empty">' + (self ? '暂无待审本机候选域名' : '本机候选域名暂不可用') + '</div>') +
-
-    (unm.length ? '<div class="sec"><span>本机未匹配 SNI 实时观察 <small>自动标注公共 CDN / SDK</small></span><span class="r">' + num(self.unmatched_snis_pending, unm.length) + '</span></div><div class="glass sni">' +
+        candGrp('已晋级记录', cs.filter(function (c) { return c.promoted; }), function () { return '<button class="btn sec press" data-cand="reject">撤销</button>'; }, 'fd-approved') +
+        candGrp('已识别公共基础设施（自动隔离）', cs.filter(function (c) { return !c.promoted && c.tier === 'shared'; }), function () { return '<span class="badge b-gray">不绑单应用</span>'; }, 'fd-shared')
+      : '<div class="glass empty">' + (self ? '暂无待审本机候选域名' : '本机候选域名暂不可用') + '</div>';
+  var unmatched = unm.length ? '<div class="glass sni">' +
       unm.slice(0, 6).map(function (s) {
         var inf = typeof classifyInfraHost === 'function' ? classifyInfraHost(s) : null;
         return '<div class="sni-row' + (inf && inf.shared ? ' is-shared-infra' : '') + '"><span class="dw" style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;width:100%"><span class="d mono">' + esc(s) + '</span>' + (inf ? infraBadgeHtml(inf) : '') + '</span></div>';
-      }).join('') + '</div>' : '') +
-
-    '<div class="sec"><span>3. 热点未识别域名补库 <small id="dpi-unknown-t">自动过滤公共 CDN / SDK · 一键生成规则</small></span></div>' +
-    '<div class="glass sni" id="dpi-unknown"></div>' +
-
-    '<div class="sec"><span>4. 人工纠正、群智规则包与自定义 JSON 库</span></div>' +
-    '<div class="glass rows">' +
+      }).join('') + '</div>' : '';
+  var unknown = '<div class="glass sni" id="dpi-unknown"></div>';
+  var tools = '<div class="glass rows">' +
       (typeof fpFold === 'function' ? fpFold() : '') +
       (typeof rulepackFold === 'function' ? rulepackFold() : '') +
-    '</div>' +
-    '<div class="glass' + (S.open.rules ? ' open' : '') + '" id="rules" data-foldkey="rules"><button class="card-h" data-act="fold" data-key="rules">' + gi('blue', 'doc') + '<span class="tx"><div class="t">自定义规则 JSON 编辑器</div><div class="s">导出 / 粘贴导入 / 检查在线规则库更新</div></span>' + ico('chev', 'chev') + '</button>' +
-      '<div class="fold"><div><div class="fold-in set-body"><textarea class="textarea" id="rules-text" spellcheck="false" placeholder="点「导出」读取当前自定义规则 JSON，或由上方「生成规则」自动填入"></textarea>' +
-      '<div class="btns" style="flex-wrap:wrap"><button class="btn sec press" data-act="rules-export">导出当前规则</button><button class="btn pri press" data-act="rules-import">保存并重载</button></div>' +
-      '<div class="btns" style="flex-wrap:wrap"><button class="btn sec press" data-act="rules-update">检查在线更新</button><button class="btn dan press" data-act="rules-reset">恢复内置</button></div><div class="out" id="rules-out" hidden></div></div></div></div></div>';
+    '</div>';
+
+  if (focused) {
+    return '<header class="fd-title"><h2>规则中心</h2><button type="button" class="linkish press" data-act="disc-scan">扫描安装包</button></header>' +
+      disc + '<h3 class="fd-subtitle">本机候选规则 <small>' + cs.length + '</small></h3>' + candidates +
+      (unmatched ? focusDataFold('fd-sni', '本机未匹配域名', num(self.unmatched_snis_pending, unm.length) + ' 条', unmatched) : '') +
+      focusDataFold('fd-unknown', '热点未识别域名', '生成规则',
+        '<div class="note" id="dpi-unknown-t">自动识别公共 CDN / SDK</div>' + unknown) +
+      '<h3 class="fd-subtitle">管理规则库</h3>' + tools;
+  }
+
+  return (
+    '<div class="sec"><span>1. 新发现的应用 <small>共现域名 + 本机 APK + 证书主体自动聚类</small></span><button class="linkish" data-act="disc-scan">扫描安装包</button></div>' + disc +
+    '<div class="sec"><span>2. 本机应用转换候选规则 <small>单应用独占主域名飞轮</small></span><span class="r">' + cs.length + '</span></div>' + candidates +
+    (unmatched ? '<div class="sec"><span>本机未匹配 SNI 实时观察 <small>自动标注公共 CDN / SDK</small></span><span class="r">' + num(self.unmatched_snis_pending, unm.length) + '</span></div>' + unmatched : '') +
+    '<div class="sec"><span>3. 热点未识别域名补库 <small id="dpi-unknown-t">自动过滤公共 CDN / SDK · 一键生成规则</small></span></div>' + unknown +
+    '<div class="sec"><span>4. 人工纠正、群智规则包与自定义 JSON 库</span></div>' + tools);
 }
 
 
 // Prefer an application-family pictogram over an ambiguous first letter. The
 // label remains the authoritative identity, including unknown/system UIDs.
+var focusAppGlyphs = [
+  [/teams/i, '#5753ac', 'M5 6h8q2 0 2 2v8q0 2-2 2H5q-2 0-2-2V8q0-2 2-2Zm10 4 6-3v10l-6-3'],
+  [/Windows 更新/i, '#226aba', 'M19 11a7 7 0 0 0-12.8-3M5 13a7 7 0 0 0 12.8 3M5 4v5h5m4 6h5v5'],
+  [/iCloud|云盘|云备份/i, '#1884cb', 'M8 18h9a4.8 4.8 0 1 0-.1-9.6A6 6 0 0 0 5.6 10 4.1 4.1 0 0 0 8 18Z'],
+  [/VPN|代理隧道|代理客户端/i, '#555779', 'M4 6l8-3 8 3v5q0 6-8 10-8-4-8-10V6Zm8 5v3m1.5-4a1.5 1.5 0 1 1-3 0 1.5 1.5 0 0 1 3 0Z'],
+  [/局域网/i, '#45617b', 'M9 3h6v5H9zM3 16h6v5H3zm12 0h6v5h-6zM12 8v4m-6 4v-4h12v4'],
+  [/快手|kuaishou|gifmaker/i, '#c15123', 'M4 11h11v9H4zm11 3 5-3v9l-5-3M9 6.5a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0ZM16 6.5a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0Z'],
+  [/天气|weather/i, '#267dae', 'M7 20h10a4 4 0 1 0-.4-8A6 6 0 0 0 5 13a3.6 3.6 0 0 0 2 7ZM17 2v1m4 4h1m-2-3 .7-.7M14 7a3 3 0 0 1 6 1'],
+  [/高德|地图|导航|maps?/i, '#178579', 'M3 11 21 3l-8 18-2-8Z'],
+  [/淘宝|购物|商店|商城|eshop/i, '#bb5b1d', 'M5 8h14l2 13H3Zm4 3V6a3 3 0 1 1 6 0v5'],
+  [/爱奇艺|iqiyi/i, '#14805b', 'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0Zm-11-4 6 4-6 4Z'],
+  [/小红书|redbook/i, '#c13950', 'M12 7Q8 4 3 5v13q5-1 9 2 4-3 9-2V5q-5-1-9 2Zm0 0v13'],
+  [/飞书|feishu/i, '#196db5', 'M3 10 21 4l-6 16-4-6-4 3v-5ZM7 12 21 4l-10 10'],
+  [/米家|smarthome/i, '#177e84', 'M3 11 12 3l9 8m-16-1v10h14V10m-9 5a2 2 0 1 1 4 0 2 2 0 0 1-4 0Z'],
+  [/playstation|nintendo/i, '#355780', 'M5 6h14q3 0 3 3v6q0 3-3 3H5q-3 0-3-3V9q0-3 3-3Zm3 0v12m8-12v12M5 10h.1M19 14h.1'],
+  [/未识别|未知/i, '#69717d', 'M21 12a9 9 0 1 0-18 0 9 9 0 1 0 18 0ZM9 9.5a3 3 0 1 1 4 2.7 1.5 1.5 0 0 0-1 1.6M12 17h.1'],
+];
 var appGlyphs = [
   [/微信|wechat|tencent\.mm/i, '#09845e', 'M16 13a7 7 0 1 0-10 3l-1 3 4-2m12-1a5 5 0 1 0-3 4.6L21 22l-.7-3.5Z M7 9h.1M11.4 9h.1'],
   [/telegram|电报/i, '#0980ae', 'M3 10.5 21 3l-4 18-6-5-3 3v-5Zm5 3.5L17 7l-6 9'],
@@ -469,7 +647,9 @@ var appGlyphs = [
   [/QQ|消息|chat/i, '#177caf', 'M21 11a9 8 0 0 1-10 8l-6 2 .8-4a9 8 0 1 1 15.2-6ZM8 10h8m-8 4h4']
 ];
 function appGlyph(name, pkg) {
-  var hit = appGlyphs.find(function (row) {return row[0].test(name+' '+(pkg||''));});
+  var label = name + ' ' + (pkg || '');
+  var matches = function (row) { return row[0].test(label); };
+  var hit = (focusLayout() && focusAppGlyphs.find(matches)) || appGlyphs.find(matches);
   var color = hit ? hit[1] : appColor(pkg || name);
   var mark = hit ? '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"><path d="' + hit[2] + '"/></svg>' : esc(Array.from(name)[0] || '?');
   return '<span class="appi" aria-hidden="true" style="--app-color:' + color + '">' + mark + '</span>';

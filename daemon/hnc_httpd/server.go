@@ -371,11 +371,12 @@ var webuiAssets = []string{
 	"css/base.css", "css/components.css", "css/diagnostics.css", "css/dashboard.css",
 	"css/navigation.css",
 	"css/liquid.css", "css/frosted.css", "css/precision.css", "css/cyber.css",
-	"css/alpha2.css", "css/contact.css",
+	"css/alpha2.css", "css/focus.css", "css/focus-devices.css",
+	"css/focus-data.css", "css/focus-utility.css", "css/contact.css",
 	"js/core.js", "js/fx.js", "js/optics.js", "js/devices.js",
 	"js/apps.js", "js/stats.js", "js/settings.js", "js/settings_panel.js",
 	"js/sheets.js", "js/vector_v6.js", "js/radio.js", "js/liquid.js",
-	"js/frosted.js", "js/precision.js", "js/cyber.js", "js/main.js",
+	"js/frosted.js", "js/precision.js", "js/cyber.js", "js/focus.js", "js/main.js",
 }
 
 var webuiVersionedAssets = append([]string{"hyalite.js"}, webuiAssets...)

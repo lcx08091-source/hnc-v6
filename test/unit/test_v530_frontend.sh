@@ -44,7 +44,7 @@ _v530_case glass_tint_apply "玻璃浓度写 / 删 <html> 上的变量, 标准�
 _v530_case glass_tint_label "玻璃浓度档位名"
 _v530_case glass_tint_pick "玻璃浓度档位点选: setGlassTint 立即生效、持久化与边界钳制"
 _v530_case wp_blur_dim_step "壁纸景深与遮罩步进: syncWpNumericVars / setWpBlur / setWpDim"
-_v530_case appearance_ranges "仅玻璃浓度和壁纸景深、遮罩可以连续调节，网络规则保留原有输入"
+_v530_case appearance_ranges "外观可连续调节、统计游标只读，网络规则保留原有输入"
 _v530_case liquid_tint_css "液态玻璃三配方、明暗主题和壁纸浓度响应"
 _v530_case nav_solid "液态玻璃顶栏: 内容滚到下面时变统一实底"
 _v530_case lg_variants "液态玻璃三版本辅助函数: normLgVariant / lgVariantLabel 归一化与文案"

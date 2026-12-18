@@ -135,14 +135,17 @@ function go(name) {
   if (last && last.classList.contains('wrap') && 'containIntrinsicBlockSize' in last.style) {
     last.style.containIntrinsicBlockSize = Math.ceil(last.offsetHeight) + 'px';
   }
-  S.page = name; closeDD(); syncTab(name); LS.set('hnc6.page', name); navSync();
+  S.page = name; closeDD();
+  if (typeof syncFocusSearch === 'function') syncFocusSearch();
+  syncTab(name); LS.set('hnc6.page', name); navSync();
   to.classList.add('on'); from.classList.remove('on');
   // The hidden panes keep their scroll position, but their column layout
   // can become stale while another tab is in front during a rotation.
-  var reflow = (name === 'devices' && !!to.querySelector('.dev-split') !== wide()) ||
+  var reflow = to._rebuildLayout || (name === 'devices' && !!to.querySelector('.dev-split') !== wide()) ||
       (name === 'settings' && to.querySelector('.set-lv-sec') && !!to.querySelector('.set-lv-sec > .cols') !== wide());
   if (reflow || !to.firstElementChild || (name === 'settings' && to.querySelector('[data-settings-placeholder]')) ||
       (name === 'vector' && to.querySelector('[data-vector-placeholder]'))) {
+    to._rebuildLayout = false;
     RENDER[name](false);
   } else if (name === 'devices' && to._deviceShape !== shapeOf(true)) {
     // Reconcile by MAC before the page slides in. A second row animation
@@ -163,8 +166,9 @@ function go(name) {
   enterT = setTimeout(function () { enterT = 0; if (S.page === name) onEnter(name); }, 90);
 }
 
-/* Natural width comes from the tab track, independent of viewport or safe
-   area. The mirror is only used by themes that cut labels out of a solid bar. */
+/* One set of live, stationary targets. The second strip is inert ink,
+   seen through the moving thumb only. It shares the notification state
+   of the real tabs and never intercepts a pointer or gets announced. */
 var TABS = [['devices', '设备', 'dev'], ['apps', '应用', 'apps'], ['vector', '护航', 'vector'], ['stats', '分析', 'stats'], ['settings', '设置', 'gear']];
 var bar = $('#tabbar'), lens = $('#lens'), lensIn = $('#lens-in'), tabsEl = $('#tabs');
 
@@ -183,6 +187,14 @@ bar.style.setProperty('--tab-n', String(TABS.length));
 tabsEl.setAttribute('role', 'tablist');
 tabsEl.innerHTML = buildTabItems(false);
 lensIn.innerHTML = buildTabItems(true);
+// A fixed-size filter domain for the *inside* view. Filtering lensIn
+// directly would move the displacement field along with the entire strip.
+var lensProjection = document.createElement('div');
+lensProjection.className = 'lens-projection';
+lens.insertBefore(lensProjection, lensIn);
+lensProjection.appendChild(lensIn);
+var canCutLens = window.CSS && CSS.supports &&
+  (CSS.supports('mask-composite', 'intersect') || CSS.supports('-webkit-mask-composite', 'source-in'));
 TABS.forEach(function (item) {
   var pane = document.getElementById('p-' + item[0]);
   pane.setAttribute('role', 'tabpanel');
@@ -200,13 +212,19 @@ function tabGeom() {
   var track = tabsEl.getBoundingClientRect(), box = bar.getBoundingClientRect();
   var w = Math.max(1, track.width / TABS.length);
   var left = track.left - box.left - bar.clientLeft;
-  return { w: w, h: track.height, totalW: track.width, padL: left, maxX: left + (TABS.length - 1) * w, screenLeft: track.left };
+  // Cache the search boundary at layout time, outside the spring loop.
+  // offsetLeft excludes the entry scale so it stays put during a re-grab.
+  var finder = bar.hasAttribute('data-has-search') && $('#device-finder');
+  var end = finder && finder.offsetWidth ? Math.max(track.right + 2, finder.offsetLeft) : innerWidth;
+  return { w: w, h: track.height, totalW: track.width, padL: left,
+    maxX: left + (TABS.length - 1) * w, screenLeft: track.left, end: end };
 }
 
 function layoutLens() {
   var g = tabGeom(), before = L.layout;
   L.layout = g;
   lens.style.width = g.w + 'px';
+  lens.style.setProperty('--cap', Math.min(g.w, g.h) * .5 + 'px');
   lensIn.style.width = g.totalW + 'px';
   if (!before || (!L.down && !L.raf)) {
     L.x = L.tx = g.padL + Math.max(0, ORDER.indexOf(S.page)) * g.w;
@@ -215,8 +233,35 @@ function layoutLens() {
     L.x = g.padL + (L.x - before.padL) * ratio;
     L.tx = g.padL + (L.tx - before.padL) * ratio;
     L.v *= ratio;
+    // In the search layout the rail changes width after a commit. A
+    // finger can catch it halfway through and hold still as it resizes.
+    if (L.drag) {
+      L.offset *= ratio;
+      seekLens(g);
+      kick();
+    }
   }
   paintLens();
+}
+
+function projectTabs(g, rel, y, sx, sy, press) {
+  // The glass stretches, while the five underlying slot centers stay
+  // fixed. Remove that stretch in the mirror before magnifying each
+  // symbol about its own center. Both neighbors can be visible at once.
+  // The rail can narrow while the search button enters. In screen
+  // coordinates keep both end caps circular as the waist lengthens.
+  var r = Math.min(g.w, g.h * sy / sx) * .5, cx = rel + g.w * .5;
+  lens.style.setProperty('--cap', r.toFixed(2) + 'px');
+  var capX = r * sx, gap = (g.w * .5 - r) * sx;
+  var cut = tabsEl.style;
+  cut.setProperty('--cap-x', capX.toFixed(2) + 'px');
+  cut.setProperty('--cap-y', (g.h * .5 * sy).toFixed(2) + 'px');
+  cut.setProperty('--cap-l', (cx - gap).toFixed(2) + 'px');
+  cut.setProperty('--cap-r', (cx + gap).toFixed(2) + 'px');
+  cut.setProperty('--cap-mid', (g.h * .5 + y).toFixed(2) + 'px');
+  lensIn.style.transform = 'translate3d(' + (g.w * .5 - cx / sx).toFixed(3) +
+    'px,' + (-y / sy).toFixed(3) + 'px,0) scale(' + (1 / sx).toFixed(5) + ',' + (1 / sy).toFixed(5) + ')';
+  lensIn.style.setProperty('--zoom', (1 + press * (motionParams.zoom - 1)).toFixed(4));
 }
 
 function paintLens() {
@@ -231,34 +276,34 @@ function paintLens() {
     var speed = Math.tanh(L.v / (g.w * 11));
     var profile = S.lgVariant === 'dew' ? 1.15 : S.lgVariant === 'pure' ? .78 : 1;
     var strain = Math.abs(speed) * profile * motionParams.stretch;
-    var compact = g.h < 52;
+    var compact = g.h < 48;
     press = clamp(contact, 0, 1);
-    var swell = clamp(1.1 - .65 * g.w / Math.max(1, g.h), .17, .32);
-    sx += Math.min(.43, swell * contact * motionParams.stretch + .128 * strain);
-    sy += Math.min(compact ? .31 : .40, (compact ? .274 : .328) * contact * motionParams.stretch - .061 * strain);
+    var swell = clamp(1.82 * g.h / g.w - 1, .24, .48);
+    sx += Math.min(.55, swell * contact * motionParams.stretch + .11 * strain);
+    sy += Math.min(compact ? .32 : .36, (compact ? .215 : .24) * contact * motionParams.stretch - .045 * strain);
     // Rubber-band the two end stops instead of clipping away overshoot.
     x += 4 * Math.tanh((L.x - x) / 4) + 2.3 * speed * Math.min(1, strain);
+    var over = (sx - 1) * g.w * .5 + 2;
+    x = clamp(x, g.padL - g.screenLeft + over, g.padL - g.screenLeft + g.end - g.w - over);
     y = clamp(L.lift, -4, compact ? 1.6 : 3);
   }
   lens.style.transform = 'translate3d(' + x.toFixed(2) + 'px,' + y.toFixed(2) + 'px,0) scale(' + sx.toFixed(4) + ',' + sy.toFixed(4) + ')';
   var rel = x - g.padL;
+  // At rest draw the original active glyph, with no mask and no
+  // displacement filter. Reduced motion keeps this path during input.
+  var projecting = dynamic && canCutLens && (press > .012 || Math.abs(rel - L.index * g.w) > .1);
+  bar.classList.toggle('projecting', !!projecting);
+  // A settled long-press has no glyph crossing the lip. Keep those SVGs
+  // vector sharp and avoid a second offscreen surface in that state.
+  var gap = Math.abs(rel / g.w - Math.round(rel / g.w));
+  lens.classList.toggle('crossing', !!projecting && gap > .12);
   if (liquid) {
     lens.style.setProperty('--contact', press.toFixed(3));
-    var center = clamp(rel / g.w, 0, TABS.length - 1);
-    for (var i = 0; i < TABS.length; i++) {
-      var delta = i - center, t = Math.max(0, 1 - Math.abs(delta));
-      var cover = t * t * (3 - 2 * t);
-      var item = tabsEl.children[i];
-      // Magnify and displace the glyph without filtering any of its pixels.
-      // Only tabs crossing the moving boundary need their styles updated.
-      if (!t && item._outsideLens) continue;
-      item._outsideLens = !t;
-      item.style.setProperty('--cover', cover.toFixed(3));
-      var zoom = press * (motionParams.zoom - 1);
-      var dx = g.w * delta * t * zoom * 1.65, dy = (y * .6 - press * .7) * cover;
-      item.style.setProperty('--tab-transform', 'translate(' + dx.toFixed(2) + 'px,' + dy.toFixed(2) + 'px) scale(' + (1 + cover * zoom).toFixed(4) + ')');
-    }
-    if (window.HNCOptics) HNCOptics.lens(press, x + g.w * .5);
+    if (projecting) projectTabs(g, rel, y, sx, sy, press);
+    else lens.style.setProperty('--cap', Math.min(g.w, g.h) * .5 + 'px');
+    if (window.HNCOptics) HNCOptics.lens(press, press ? {
+      x: x + g.w * .5, y: y, rx: g.w * sx * .495, ry: g.h * sy * .495
+    } : null);
   } else {
     tabsEl.style.setProperty('--ml', rel.toFixed(2) + 'px');
     tabsEl.style.setProperty('--mr', (rel + g.w).toFixed(2) + 'px');
@@ -291,7 +336,20 @@ function stepLens(time) {
   // While dragging use a quicker tracking spring. On release its velocity
   // carries into the slower, theme-specific detent, including interruptions.
   var p = L.drag ? { k: 8100, c: 174 } : themePhys().lens;
-  var slide = advanceSpring(L.x, L.v, L.tx, p.k, p.c, dt);
+  var target = L.tx;
+  if (L.drag && L.contactTo) {
+    // Compensate part of a frame of tracking lag. Never predict through
+    // a reversal or beyond a stop. L.tx remains the real finger target.
+    p = { k: 12800, c: 212 };
+    var drift = target - L.x;
+    if (L.speed * drift > 0) {
+      var bound = Math.min(.12 * L.layout.w, .38 * Math.abs(drift));
+      var fresh = Math.exp(-Math.max(0, time - L.lastTime) / 20);
+      var lead = clamp(L.speed * .009 * fresh, -bound, bound);
+      target = clamp(target + lead, L.layout.padL - 6, L.layout.maxX + 6);
+    }
+  }
+  var slide = advanceSpring(L.x, L.v, target, p.k, p.c, dt);
   var contact = advanceSpring(L.contact, L.contactV, L.contactTo, L.down ? 980 : 545, L.down ? 46 : 29, dt);
   var lift = advanceSpring(L.lift, L.liftV, L.liftTo, 1150, 48, dt);
   L.x = slide.x;
@@ -328,10 +386,15 @@ function previewTab(index) {
   if (L.drag) haptic(6);
 }
 
-function nearestSlot(local, g) {
-  return clamp(Math.round(local / g.w), 0, TABS.length - 1);
+function nearestSlot(local, g, tracking) {
+  var slot = local / g.w;
+  // A small dead band protects the detent and haptic feedback from
+  // sub-pixel jitter while both symbols are visible at the midpoint.
+  if (tracking && L.contactTo && Math.abs(slot - L.index) < .53) return L.index;
+  return clamp(Math.round(slot), 0, TABS.length - 1);
 }
 function syncTab(name, instant) {
+  if (instant && L.down && name === S.page) return;
   var g = L.layout || tabGeom();
   L.index = Math.max(0, ORDER.indexOf(name));
   markTabBtn(name);
@@ -384,16 +447,17 @@ function followLens(e) {
     L.drag = true;
     bar.classList.add('drag');
   }
-  var g = L.layout;
-  var retained = L.offset * Math.exp(-Math.abs(dx) / g.w);
-  var local = e.clientX - g.screenLeft - g.w / 2 + retained;
-  L.tx = clamp(g.padL + local, g.padL, g.maxX);
-  if (L.contactTo) {
-    L.liftTo = -1.2 + 3.6 * Math.tanh((e.clientY - L.startY) / 18);
-    L.tx += 6 * Math.tanh((local + g.padL - L.tx) / 19);
-  }
-  previewTab(nearestSlot(local, g));
+  if (L.contactTo) L.liftTo = -1.2 + 3.6 * Math.tanh((e.clientY - L.startY) / 18);
+  seekLens(L.layout);
   kick();
+}
+
+function seekLens(g) {
+  var retained = L.offset * Math.exp(-Math.abs(L.lastX - L.start) / g.w);
+  var local = L.lastX - g.screenLeft - g.w / 2 + retained;
+  L.tx = clamp(g.padL + local, g.padL, g.maxX);
+  if (L.contactTo) L.tx += 6 * Math.tanh((local + g.padL - L.tx) / 19);
+  previewTab(nearestSlot(local, g, true));
 }
 
 function releaseLens(e) {
@@ -404,7 +468,7 @@ function releaseLens(e) {
   if (dragged && !cancelled) {
     var speed = L.speed * Math.exp(-(performance.now() - L.lastTime) / 52);
     var lead = clamp(speed * .022, -.22 * g.w, .22 * g.w);
-    index = nearestSlot(L.tx - g.padL + lead, g);
+    index = nearestSlot(L.tx - g.padL + lead, g, true);
     L.v = clamp(L.v * .65 + speed * .35, -1500, 1500);
   }
   L.down = L.drag = false;
@@ -468,6 +532,16 @@ function ensureAboveTabbar(el) {
     var room = hr.top - $('.header').getBoundingClientRect().bottom - 10;
     var show = tabs ? Math.max(102, tabs.getBoundingClientRect().bottom - hr.bottom + 42) : 28;
     var distance = Math.min(188, room, hr.bottom + show - edge);
+    if (focusLayout() && !wide()) {
+      // The whole bandwidth editor is the first action in this layout.
+      // Reveal it in the same scroll as the expansion, without waiting for
+      // the transition to finish and moving a control out from under a tap.
+      var apply = $('[data-act="apply-limit"]', el);
+      if (apply && apply.offsetWidth) {
+        var bottom = apply.getBoundingClientRect().bottom;
+        distance = Math.min(room, Math.max(distance, bottom + 20 - edge));
+      }
+    }
     var pg0 = $('#p-' + S.page);
     if (pg0 && distance > 1) pg0.scrollBy({ top: distance, behavior: motionOn() ? 'smooth' : 'auto' });
     return;
@@ -1317,11 +1391,12 @@ function updateLiquidEnvironment(grid, dim) {
       header.style.removeProperty(prop);
     });
     if (title) title.style.removeProperty('--lg-title-veil');
-    ['--lg-sky','--lg-ground','--lg-complexity'].forEach(function (prop) {
+    ['--lg-sky','--lg-ground','--lg-complexity','--lg-monitor-opacity'].forEach(function (prop) {
       style.removeProperty(prop);
     });
     document.documentElement.removeAttribute('data-lg-head');
     document.documentElement.removeAttribute('data-lg-title');
+    document.documentElement.removeAttribute('data-lg-monitor');
     S.lgNightDim = null;
     return;
   }
@@ -1412,7 +1487,7 @@ function syncLiquidLabels(page, vw, vh) {
   var end = Math.max(signalEnd,brandBox ? brandBox.right : left+92);
   bar.style.setProperty('--lg-header-x', Math.round(left-head.left-81)+'px');
   bar.style.setProperty('--lg-header-reach', Math.round(end-left+162)+'px');
-  function label(key, name, x1, y1, x2, y2) {
+  function sample(x1, y1, x2, y2) {
     var values = [];
     var width = raw ? 32 : 4, height = raw ? 64 : 8;
     var x0 = clamp(Math.floor(x1 * width / vw), 0, width-1);
@@ -1428,7 +1503,10 @@ function syncLiquidLabels(page, vw, vh) {
         } else values.push(_wpSceneGrid[i].lum);
       }
     }
-    values.sort(function (a,b) { return a-b; });
+    return values.sort(function (a,b) { return a-b; });
+  }
+  function label(key, name, x1, y1, x2, y2) {
+    var values = sample(x1, y1, x2, y2);
     var header = key === 'head', trim = header ? .10 : .16;
     var low = values[Math.floor(values.length*trim)], high = values[Math.floor(values.length*(1-trim))];
     var median = values[values.length >> 1], threshold = dark ? .61 : .5;
@@ -1446,6 +1524,22 @@ function syncLiquidLabels(page, vw, vh) {
       (light ? '255 255 255' : '7 9 14') + ' / ' + veil.toFixed(3) + ')');
   }
   label('head', 'header', left,head.top+15,end,head.bottom-9);
+  // The focus layout places its readouts directly on the photo. Pick the
+  // ink and a local wash from that specific strip, once in resting page
+  // coordinates. Scrolling or changing the live rate must not flip the ink.
+  var monitor = page.id === 'p-devices' && page.querySelector('.focus-monitor');
+  if (monitor && !_wpPanTimer) {
+    var box = monitor.getBoundingClientRect(), pane = page.getBoundingClientRect();
+    var startX = box.left - pane.left, startY = box.top + page.scrollTop;
+    var values = sample(startX, startY, startX + box.width, startY + box.height);
+    var low = values[Math.floor(values.length * .07)], high = values[Math.floor(values.length * .93)];
+    var bright = values[values.length >> 1] > (dark ? .71 : .58);
+    var alpha = bright ? (.65 - low) / Math.max(.01, 1 - low)
+                       : (high - .37) / Math.max(.01, high - .08);
+    var veil = clamp(alpha, .20 + .18 * Math.min(1, 2 * (high-low)), .68);
+    root.dataset.lgMonitor = bright ? 'light' : 'dark';
+    root.style.setProperty('--lg-monitor-opacity', veil.toFixed(3));
+  }
   if (page.id !== 'p-devices' && page.dataset.title) {
     // The large route title lives in ::before. Sample its resting line at
     // the left of the layout rail, even if this pane remembers a scroll.
@@ -1756,6 +1850,7 @@ function syncLookCaps() {
   });
 }
 function syncLookPicker() {
+  if (typeof syncWallState === 'function') syncWallState();
   var style = S.style === 'liquid' ? S.glassMode : S.style;
   $$('#sheet [data-style-pick],#sheet [data-theme-pick]').forEach(function (el) {
     el.setAttribute('aria-pressed', String(el.dataset.stylePick === style || el.dataset.themePick === S.theme));
@@ -1773,6 +1868,11 @@ function syncLookPicker() {
   $('#sheet .color-wheel').classList.toggle('picked', custom);
   $('#sheet .look-glass').hidden = S.style !== 'liquid' && S.style !== 'alpha2';
   $('#sheet .look-scope').hidden = style !== 'liquid';
+  var layoutGroup = $('#sheet .look-layout');
+  if (layoutGroup) layoutGroup.hidden = style !== 'liquid';
+  $$('#sheet [data-layout-pick]').forEach(function (el) {
+    el.setAttribute('aria-pressed', String(el.dataset.layoutPick === document.documentElement.dataset.layout));
+  });
   $$('#sheet [data-lg-scope-pick]').forEach(function (el) {
     el.setAttribute('aria-pressed', String(el.dataset.lgScopePick === document.documentElement.dataset.lgScope));
   });
@@ -1803,6 +1903,7 @@ function setStyle(v, x, y) {
   var activeKey = S.style === 'liquid' ? (S.glassMode === 'frosted' ? 'frosted' : 'liquid') : S.style;
   revealApply(function () {
     applyTheme();
+    if (typeof refreshLiquidLayout === 'function') refreshLiquidLayout();
     syncLookPicker();
     syncLookCardSub();
     scheduleWpSceneSync();
@@ -1934,6 +2035,7 @@ document.addEventListener('click', function (e) {
   var t = evEl(e), q;
   if (!t || !t.closest) return;
   if (!t.closest('.dd')) closeDD();
+  if (t.closest('[data-focus-command],.focus-action-list') && handleFocusCommand(t)) return;
   if ((q = t.closest('.seg button'))) {
     var sg = q.parentNode, k = sg.getAttribute('data-seg'), v = q.getAttribute('data-v');
     if (q.classList.contains('on') && k !== 'delay-pre') return;
@@ -1943,7 +2045,7 @@ document.addEventListener('click', function (e) {
     var sgd = ctxDev(q).d; if (sgd && S.busy[sgd.mac] && k !== 'delay-pre' && k !== 'q-act') { toast('这台设备还有操作在进行', 'warn'); return; }
     $$('button', sg).forEach(function (b) { b.classList.toggle('on', b === q); });
     sg.classList.remove('jelly'); placeSegs(sg.parentNode);
-    if (k === 'apps-sub') { S.appsSub = v; if (typeof paintAppsDot === 'function') paintAppsDot(); var bx = $('#apps-sub'); bx.innerHTML = appsSub(); placeSegs(bx); stagger(bx); if (v === 'rules') { if (typeof paintUnknown === 'function') paintUnknown(); if (S.open.fpl) loadFP(); if (S.open.rpack) loadRulepack(); } }
+    if (k === 'apps-sub') { selectAppsView(v); if (typeof paintAppsDot === 'function') paintAppsDot(); var bx = $('#apps-sub'); morph(bx, appsSub()); placeSegs(bx); stagger(bx); if (v === 'rules') { if (typeof paintUnknown === 'function') paintUnknown(); if (S.open.fpl) loadFP(); if (S.open.rpack) loadRulepack(); } }
     else if (k === 'aseg') {
       S.aseg = v; statsRefreshSeq++;
       var ab = $('#aseg-body'); ab.innerHTML = v === 'stats' ? statsBody() : dpiBody(); placeSegs(ab); stagger(ab);
@@ -2091,12 +2193,14 @@ document.addEventListener('click', function (e) {
     return;
   }
   if ((q = t.closest('#sheet [data-accent]'))) { setLookAccent(q.dataset.accent); return; }
-  if ((q = t.closest('#sheet [data-look-tint]'))) { setGlassTint(q.dataset.lookTint); syncLookPicker(); return; }
+  if ((q = t.closest('[data-clear-wall]'))) { toggleClearLook(); return; }
+  if ((q = t.closest('[data-layout-pick]'))) { setLgLayout(q.dataset.layoutPick); return; }
+  if ((q = t.closest('#sheet [data-look-tint]'))) { chooseGlassTint(q.dataset.lookTint); syncLookPicker(); return; }
   if ((q = t.closest('[data-style-pick]'))) { var rs = q.getBoundingClientRect(); setStyle(q.getAttribute('data-style-pick'), rs.left + rs.width / 2, rs.top + rs.height / 2); return; }
   if ((q = t.closest('[data-theme-pick]'))) { var r = q.getBoundingClientRect(); setTheme(q.getAttribute('data-theme-pick'), r.left + r.width / 2, r.top + r.height / 2); return; }
   if ((q = t.closest('[data-lg-scope-pick]'))) { setLgScope(q.dataset.lgScopePick); return; }
   if ((q = t.closest('[data-lg-variant-pick]'))) { setLgVariant(q.dataset ? q.dataset.lgVariantPick : q.getAttribute('data-lg-variant-pick')); return; }
-  if ((q = t.closest('[data-gx-tint]'))) { setGlassTint(q.getAttribute('data-gx-tint')); return; }
+  if ((q = t.closest('[data-gx-tint]'))) { chooseGlassTint(q.getAttribute('data-gx-tint')); return; }
   if ((q = t.closest('[data-wp-blur-follow]'))) {
     if (S.wpBlurManual) { resetWpBlur(); haptic(6); }
     else setWpBlur(S.wpBlur);
@@ -2176,7 +2280,7 @@ document.addEventListener('click', function (e) {
       syncSetFoldLabel();
       break;
     case 'fold': var key = a.getAttribute('data-key'), selKey = (window.CSS && CSS.escape) ? CSS.escape(key) : String(key || '').replace(/["\\]/g, '\\$&'), fw = a.closest('[data-foldkey="' + selKey + '"]') || document.getElementById(key); var opened = foldToggle(fw, key);
-      if (key === 'gops') a.setAttribute('aria-expanded', String(opened));
+      if (key === 'gops' || a.hasAttribute('aria-expanded')) a.setAttribute('aria-expanded', String(opened));
       if (opened && key === 'scard-v6' && !vectorReady && !vectorError) ensureVectorScript();
       if (opened && key === 'scard-dpv' && typeof dpvLoadSilent === 'function' && (!DPV_STATE.lastData || !DPV_STATE.lastData.sampled_ok)) dpvLoadSilent();
       if (opened && (key === 'logs' || key === 'scard-diag') && S.open.logs) loadLog();
@@ -2190,21 +2294,46 @@ document.addEventListener('click', function (e) {
       break;
     case 'toggle-dev':
       if (!d) break;
-      if (S.batch) { if (S.picked[d.mac]) delete S.picked[d.mac]; else S.picked[d.mac] = 1; box.classList.toggle('picked', !!S.picked[d.mac]); var pn = $('#picked-n'); if (pn) pn.textContent = Object.keys(S.picked).length; anim(box, [{ transform: 'scale(.97)' }, { transform: 'none' }], { duration: 260, easing: 'ease-out' }); break; }
+      if (S.batch) {
+        if (S.picked[d.mac]) delete S.picked[d.mac];
+        else S.picked[d.mac] = 1;
+        box.classList.toggle('picked', !!S.picked[d.mac]);
+        a.setAttribute('aria-pressed', String(!!S.picked[d.mac]));
+        var pn = $('#picked-n');
+        if (pn) pn.textContent = Object.keys(S.picked).length;
+        anim(box, [{ transform: 'scale(.97)' }, { transform: 'none' }], { duration: 260, easing: 'ease-out' });
+        break;
+      }
       if (wide()) {
-        var same = S.sel === d.mac; S.sel = d.mac; $$('.dev.sel').forEach(function (x) { x.classList.remove('sel'); }); box.classList.add('sel');
+        var same = S.sel === d.mac; S.sel = d.mac;
+        $$('.dev.sel').forEach(function (x) {
+          x.classList.remove('sel');
+          var previous = $('[data-act=toggle-dev]', x);
+          if (previous) previous.setAttribute('aria-current', 'false');
+        });
+        box.classList.add('sel');
+        a.setAttribute('aria-current', 'true');
         var sd = $('#dev-side');
         if (same) morph(sd, devSide());
         else {
           // 换设备先显示它的名称和地址。不能把上一台的操作区留在指尖下方。
+          retainDeviceDrafts(sd);
           sd.innerHTML = devSide();
+          restoreDeviceDrafts(sd);
+          syncDirtyBwControls(sd);
           sd.scrollTop = 0;
         }
         placeSegs(sd); if (d.online && S.devTab[d.mac] === 'conn') refreshConnMini(d.mac);
       }
       else {
         var fi = $('.fold-in', box); if (!S.open[d.mac]) { fi.innerHTML = devBody(d); }
-        foldToggle(box, d.mac); a.setAttribute('aria-expanded', String(!!S.open[d.mac])); placeSegs(box);
+        foldToggle(box, d.mac);
+        a.setAttribute('aria-expanded', String(!!S.open[d.mac]));
+        // A child section may stay expanded while its enclosing device is
+        // folded. Hide that whole subtree from keyboard navigation as well.
+        var detail = $(':scope > .fold', box);
+        if (detail) detail.toggleAttribute('inert', !S.open[d.mac]);
+        placeSegs(box);
         if (S.open[d.mac] && d.online && S.devTab[d.mac] === 'conn') refreshConnMini(d.mac);
         if (!S.open[d.mac]) {
           // 调试时慢放也必须在收拢完成后才能替换内容、恢复排序。
@@ -2504,9 +2633,74 @@ document.addEventListener('input', function (event) {
   if (input.id === 'appearance-blur') setWpBlur(input.value, true);
   if (input.id === 'appearance-dim') setWpDim(input.value, true);
 });
+// A named preset can coordinate the two layers. Dragging a single parameter,
+// importing a recipe and changing theme must never clear unrelated preferences.
+var lastClearLook = null;
+function wallState() {
+  var liquid = S.style === 'liquid' && S.glassMode !== 'frosted';
+  var photo = !!S.wpId && S.wpId !== 'none';
+  var blur = Math.round(num(S.wpBlur)), dim = Math.round(num(S.wpDim));
+  var undo = !!(lastClearLook && lastClearLook.id === S.wpId && !blur && !dim && !S.glassTint);
+  var message = blur || dim
+    ? '壁纸模糊 ' + blur + ' px · 遮罩 ' + dim + '%'
+    : '壁纸保持原图清晰度';
+  if (!blur && !dim && document.documentElement.dataset.lgScope === 'controls') {
+    message = focusLayout() ? '壁纸清晰 · 列表保留底色' : '壁纸清晰 · 仅控件透光';
+  }
+  return { hidden:!liquid || !photo, message:message, undo:undo,
+    action:undo ? '撤销清透' : blur || dim || S.glassTint ? '一键清透' : '' };
+}
+function wallStateHtml() {
+  var state = wallState();
+  return '<div class="wall-state" data-wall-state' + (state.hidden ? ' hidden' : '') + '>' +
+    '<span aria-live="polite">' + esc(state.message) + '</span>' +
+    '<button type="button" data-clear-wall' + (!state.action ? ' hidden' : '') + '>' +
+    state.action + '</button></div>';
+}
+function syncWallState() {
+  var rows = $$('[data-wall-state]');
+  if (!rows.length) return;
+  var state = wallState();
+  rows.forEach(function (row) {
+    row.hidden = state.hidden;
+    var label = row.querySelector('span'), action = row.querySelector('button');
+    if (label.textContent !== state.message) label.textContent = state.message;
+    if (action.textContent !== state.action) action.textContent = state.action;
+    action.hidden = !state.action;
+  });
+}
+function chooseGlassTint(value) {
+  if (+value !== 0 || S.style !== 'liquid' || S.glassMode === 'frosted' || !S.wpId || S.wpId === 'none') {
+    setGlassTint(value);
+    return;
+  }
+  // Never replace a pending device undo with a cosmetic one. The old value
+  // lives beside the control, including whether blur followed the theme.
+  if (S.glassTint || S.wpBlur || S.wpDim) {
+    lastClearLook = { id:S.wpId, tint:S.glassTint, blur:S.wpBlur, manual:S.wpBlurManual, dim:S.wpDim };
+    if (S.wpBlur || S.wpBlurManual) resetWpBlur();
+    if (S.wpDim) setWpDim(0, false, true);
+  }
+  setGlassTint(0);
+  syncWallState();
+}
+function toggleClearLook() {
+  if (wallState().undo) {
+    var prev = lastClearLook;
+    lastClearLook = null;
+    if (prev.manual) setWpBlur(prev.blur, false, false, true);
+    else resetWpBlur();
+    setWpDim(prev.dim, false, true);
+    setGlassTint(prev.tint);
+  } else chooseGlassTint(0);
+  syncLookPicker();
+  syncWallState();
+}
 function setGlassTint(rawVal, continuous) {
+  if (+rawVal !== 0) lastClearLook = null;
   var v = clamp(Math.round(num(rawVal, 50)), 0, 100);
   S.glassTint = v;
+  if (typeof syncWallState === 'function') syncWallState();
   syncAppearanceRange('tint', v);
   LS.set('hnc6.glass_tint', String(v));
   applyGlassTint(v);
@@ -2543,9 +2737,11 @@ function resetWpBlur() {
   S.wpBlurManual = false;
   setWpBlur(defaultWpBlur(), true, true);
 }
-function setWpBlur(rawVal, continuous, fromStyle) {
+function setWpBlur(rawVal, continuous, fromStyle, silent) {
   var v = clamp(Math.round(num(rawVal, 0)), 0, 24);
   S.wpBlur = v;
+  if (v) lastClearLook = null;
+  if (typeof syncWallState === 'function') syncWallState();
   syncAppearanceRange('blur', v);
   syncWpNumericVars();
   if (!fromStyle) {
@@ -2568,16 +2764,19 @@ function setWpBlur(rawVal, continuous, fromStyle) {
     b.classList.toggle('on', on);
     b.setAttribute('aria-pressed', String(on));
   });
-  if (!continuous && typeof haptic === 'function') haptic(6);
+  if (!continuous && !silent && typeof haptic === 'function') haptic(6);
 }
-function setWpDim(rawVal, continuous) {
+function setWpDim(rawVal, continuous, silent) {
   var v = clamp(Math.round(num(rawVal, 12)), 0, 75);
   S.wpDim = v;
+  if (v) lastClearLook = null;
+  if (typeof syncWallState === 'function') syncWallState();
   if (typeof window !== 'undefined' && window.HNCOptics) HNCOptics.rebind(true);
   syncAppearanceRange('dim', v);
   syncWpNumericVars();
   clearTimeout(S._wpDimT);
-  S._wpDimT = setTimeout(function () { LS.set('hnc6.wp_dim', String(v)); }, 180);
+  if (continuous) S._wpDimT = setTimeout(function () { LS.set('hnc6.wp_dim', String(v)); }, 180);
+  else LS.set('hnc6.wp_dim', String(v));
   var dv = $('#wp-dim-v');
   if (dv) dv.textContent = v + '%';
   $$('#wp-dim [data-wp-dim]').forEach(function (b) {
@@ -2587,8 +2786,19 @@ function setWpDim(rawVal, continuous) {
   });
   if (typeof rebuildEffectiveWpScene === 'function') rebuildEffectiveWpScene();
   if (typeof scheduleWpSceneSync === 'function') scheduleWpSceneSync();
-  if (!continuous && typeof haptic === 'function') haptic(6);
+  if (!continuous && !silent && typeof haptic === 'function') haptic(6);
 }
+// Flush committed gestures before the document can be frozen by the browser.
+document.addEventListener('change', function (e) {
+  if (e.target.id === 'appearance-dim') {
+    clearTimeout(S._wpDimT);
+    LS.set('hnc6.wp_dim', String(S.wpDim));
+  }
+  if ((e.target.id === 'appearance-blur' || e.target.id === 'lab-wall-blur') && S.wpBlurManual) {
+    clearTimeout(S._wpBlurT);
+    LS.set('hnc6.wp_blur', String(S.wpBlur));
+  }
+});
 document.addEventListener('keydown', function (e) {
   var el = e.target; if (e.key !== 'Enter' || !el.closest) return;
   var box = el.closest('[data-dev],[data-side]'); if (!box || el.tagName !== 'INPUT') return;
@@ -3083,6 +3293,7 @@ function onMQChange(mq, fn) {
 
 var saved = LS.get('hnc6.page', 'devices');
 if (ORDER.indexOf(saved) >= 0) S.page = saved;
+if (typeof syncFocusSearch === 'function') syncFocusSearch();
 $$('.page').forEach(function (p) { p.classList.toggle('on', p.getAttribute('data-page') === S.page); });
 function startPanel() {
   controlBusy = false;
@@ -3191,7 +3402,7 @@ function showRollbackBanner(rb) {
     });
   }
   function kind(el) {
-    if (el.matches('.hbtn,.device-actions button,.dd-btn,.sig-pill,.sample')) return 'cap';
+    if (el.matches('.hbtn,.device-actions button,.dd-btn,.sig-pill,.sample,#device-finder')) return 'cap';
     if (el.matches('.dev-h,.row-h,.card-h,.dfold-h,.scard-h,.row,[data-tool],.v6-app-row,.hbar,.dd-menu button,.disc-entry,.dg,.v6-dev-banner-l,.v6-dev-banner-r,.cn,[data-apps-host-jump]')) return 'row';
     if (el.matches('.search,.box')) return 'field';
     if (el.matches('.bcol')) return 'bar';
@@ -3205,7 +3416,7 @@ function showRollbackBanner(rb) {
     // No screenshot, live-list filter or additional WebGL context is needed.
     if (p.kind === 'cap' && !root.hasAttribute('data-optics-lite') &&
         !reduceGlass.matches && window.HNCLiquid && HNCLiquid.contactFilter) {
-      var shape = el.matches('.hbtn,.sample') ? 'knob' : 'segment';
+      var shape = el.matches('.hbtn,.sample,#device-finder') ? 'knob' : 'segment';
       if (HNCLiquid.contactFilter(shape)) p.lens = 'url(#hnc-fluid-' + shape + ')';
     }
     p.sync = function () {
@@ -3387,29 +3598,11 @@ function showRollbackBanner(rb) {
   }
 
   /* ── 2. 增强 visibleDevs 与快捷筛选胶囊栏 (.quick-pills) ── */
-  var _origVisibleDevs = window.visibleDevs;
-  window.visibleDevs = function() {
-    var list = _origVisibleDevs ? _origVisibleDevs() : S.devices;
-    if (S.qpill === 'online') return list.filter(function(d){ return d.online; });
-    if (S.qpill === 'shaped') return list.filter(function(d){ return d.limitOn || d.down > 0 || d.up > 0; });
-    if (S.qpill === 'sqm')    return list.filter(function(d){ return d.sqm || d.appQos; });
-    if (S.qpill === 'blocked')return list.filter(function(d){ return d.blocked; });
-    if (S.qpill === 'rmac')   return list.filter(function(d){ return d.rmac; });
-    return list;
-  };
-
   function injectQuickPills() {
+    if (focusLayout()) { paintFocusRoster(); return; }
     var searchEl = $('#p-devices .search');
     if (!searchEl) return;
-    var baseList = _origVisibleDevs ? _origVisibleDevs() : S.devices;
-    var pills = [
-      ['all', '全部', baseList.length],
-      ['online', '在线', baseList.filter(function(d){ return d.online; }).length],
-      ['shaped', '限速', baseList.filter(function(d){ return d.limitOn || d.down > 0 || d.up > 0; }).length],
-      ['sqm', '优先/分流', baseList.filter(function(d){ return d.sqm || d.appQos; }).length],
-      ['blocked', '封锁', baseList.filter(function(d){ return d.blocked; }).length],
-      ['rmac', '随机 MAC', baseList.filter(function(d){ return d.rmac; }).length]
-    ];
+    var pills = deviceViewCounts(S.filter);
     var bar = $('#qpill-bar');
     if (!bar) {
       searchEl.insertAdjacentHTML('afterend','<div class="quick-pills" id="qpill-bar" role="group" aria-label="筛选设备"></div>');
@@ -3475,38 +3668,6 @@ function showRollbackBanner(rb) {
       _origRefreshCard(mac);
       injectQuickPills();
       if (typeof scheduleWpSceneSync === 'function') scheduleWpSceneSync();
-    };
-  }
-
-  /* ── 4. 增强应用页：顶部注入本机应用流量构成彩条 (.app-cat-card) ── */
-  var _origAppsSub = window.appsSub;
-  if (typeof _origAppsSub === 'function') {
-    window.appsSub = function() {
-      var html = _origAppsSub();
-      if (S.appsSub === 'active') {
-        // The graph ranks a copy. Filtering or sorting the app list cannot
-        // reorder the selected data in place or change any traffic counters.
-        var rows = appRows().filter(function (r) { return !r.a.is_system && r.bytes > 0; })
-          .sort(function (a, b) { return b.bytes - a.bytes; }).slice(0, 6);
-        var tot = rows.reduce(function(s, r){ return s + r.bytes; }, 0);
-        if (tot > 0) {
-          var palette = ['#1474dc', '#0e9389', '#ed8a38', '#865ad5', '#d95171', '#44647e'];
-          var swatch = function (i) { return 'var(--chart-' + i + ',' + palette[i] + ')'; };
-          var barHtml = '<div class="glass app-cat-card" data-mkey="apps-traffic">' +
-            '<div class="app-cat-head"><span>本机主力应用流量占比</span><span class="num">前 ' + rows.length + ' 款 · ' + bytes(tot) + '</span></div>' +
-            '<div class="app-cat-bar">' + rows.map(function(r, i){
-              return '<i style="width:' + (r.bytes / tot * 100).toFixed(1) + '%;background:' + swatch(i) + '"></i>';
-            }).join('') + '</div>' +
-            '<div class="app-cat-leg">' + rows.map(function(r, i){
-              return '<span><i style="background:' + swatch(i) + '"></i>' + esc(r.name) + ' ' + Math.round(r.bytes / tot * 100) + '%</span>';
-            }).join('') + '</div></div>';
-          html = barHtml + html;
-        } else {
-          // 归属过期时保留同一槽位，移动有焦点的搜索框会中断 WebView 输入法。
-          html = '<div data-mkey="apps-traffic" hidden></div>' + html;
-        }
-      }
-      return html;
     };
   }
 
@@ -3583,14 +3744,6 @@ function showRollbackBanner(rb) {
       var selStart = wasFocused ? document.activeElement.selectionStart : null;
       var selEnd = wasFocused ? document.activeElement.selectionEnd : null;
       _origRenderSettings(anim1);
-      var bar = $('#p-settings .set-top-bar');
-      if (bar && !$('#set-q')) {
-        bar.insertAdjacentHTML('afterbegin',
-          '<label class="glass search">' + ico('search') +
-            '<input id="set-q" type="search" aria-label="搜索设置项" placeholder="搜索设置，如通知、频段、限速" value="' + esc(S.setQ) + '" autocomplete="off">' +
-          '</label>'
-        );
-      }
       var look = $('#p-settings [data-foldkey="scard-look"] .scard-rows');
       if (look && !$('#top-inset')) {
         look.insertAdjacentHTML('beforeend',
@@ -4167,19 +4320,25 @@ function showRollbackBanner(rb) {
     });
   }
 
-  // Re-crop after rotation or a resized WebView, not on every resize frame.
-  var _wpCropTimer;
+  // On an orientation change post the new crop before the first full
+  // frame. Keep coalescing size changes during a keyboard or inset slide.
+  var _wpCropTimer, _wpWideCrop = innerWidth > innerHeight;
+  function recropWallpaper() {
+    if (!_wpSourceReady || _wpTainted || !_wpThumbCv) return;
+    if (S.wpBlur && _wpVisibleRadius !== blurRadius(S.wpBlur)) {
+      window.__hncUpdateWpBlurTex(S.wpBlur);
+    } else if (sampleVisibleWallpaper(false)) {
+      scheduleWpSceneSync();
+      if (window.HNCOptics) HNCOptics.tune({});
+    }
+  }
   window.addEventListener('resize', function () {
     clearTimeout(_wpCropTimer);
-    _wpCropTimer = setTimeout(function () {
-      if (!_wpSourceReady || _wpTainted || !_wpThumbCv) return;
-      if (S.wpBlur && _wpVisibleRadius !== blurRadius(S.wpBlur)) {
-        window.__hncUpdateWpBlurTex(S.wpBlur);
-      } else if (sampleVisibleWallpaper(false)) {
-        scheduleWpSceneSync();
-        if (window.HNCOptics) HNCOptics.tune({});
-      }
-    }, 120);
+    var wide = innerWidth > innerHeight;
+    if (wide !== _wpWideCrop) {
+      _wpWideCrop = wide;
+      recropWallpaper();
+    } else _wpCropTimer = setTimeout(recropWallpaper,120);
   });
 
   window.__hncUpdateWpBlurTex = scheduleWallpaperCommit;
@@ -4448,6 +4607,7 @@ function showRollbackBanner(rb) {
         var res = persistCustomWpWithQuotaRetry(img);
         _wpSourceReady = false;
         cancelAnimationFrame(_wpSwapFrame);
+        lastClearLook = null;
         S.wpCustom = res.dataUrl;
         S.wpSessionOnly = res.tier < 0;
         S.wpId = 'custom';
@@ -4561,6 +4721,7 @@ function showRollbackBanner(rb) {
       if (!wid || !WP_PRESETS[wid]) return;
       _wpSourceReady = false;
       cancelAnimationFrame(_wpSwapFrame);
+      if (S.wpId !== wid) lastClearLook = null;
       S.wpId = wid;
       LS.set('hnc6.wp_id', wid);
       applyWallpaper();

@@ -1,3 +1,7 @@
+/* Keep vertical page gestures available on native sliders, including
+   dynamically mounted panels and the offline appearance controls. */
+:where(input[type=range]) {touch-action:pan-y pinch-zoom}
+
 /* Short-lived contact feedback. The spring moves the foreground of
    fixed optical windows and keeps the real controls under the finger. */
 [data-pressure=key] {

@@ -6,7 +6,7 @@ var HNCOptics = (function () {
   var root = document.documentElement;
   var info = { path:'off', mode:'auto', draws:0, uploads:0, windows:0, quality:1, gpuStatus:'' };
   var params = { blur:2, thickness:1, refraction:1, dispersion:1, highlight:1,
-    fresnel:1, edge:1, saturation:1, brightness:1, curvature:1 };
+    fresnel:1, edge:1, saturation:1, brightness:1, curvature:1, opacity:1 };
   // CSS px: bevel, thickness, blur relative to 2px, channel split, light.
   var materials = {
     panel:[17,21,.79,.94,1.0], search:[12,15,.93,.86,1],
@@ -19,7 +19,7 @@ var HNCOptics = (function () {
     dew:   [1.35,1.39,1.68,.35,.88,1.05,1.04]
   };
   var routes = {
-    devices: {'.net-overview':'panel','.device-query .search':'search','.device-query .dd-btn':'control','.quick-pills':'segment','#dev-list':'list','.device-actions':'control','#gops':'menu'},
+    devices: {'.net-overview':'panel','.device-query .search':'search','.device-query .dd-btn':'control','.quick-pills':'segment','#dev-list':'list','#dev-side':'readout','.device-actions':'control','#gops':'menu'},
     apps: {'.ahero':'panel','.seg':'segment','.app-cat-card':'readout','.search':'search'},
     vector: {'#v6-hero-card':'readout','.seg':'segment'},
     stats: {'.seg:not(.small)':'segment','.pu':'readout'},
@@ -209,10 +209,27 @@ var HNCOptics = (function () {
     var a=materials[kind], b=shape[normLgVariant(S.lgVariant)] || shape.pure;
     var tint=glassTintVars(S.glassTint);
     return {bevel:a[0]*b[0]*params.edge,thickness:a[1]*b[1]*params.thickness,
-      blur:params.blur*a[2]*b[2]*(1+tint.up*.55-tint.dn*.13),
+      blur:params.blur*a[2]*b[2]*(1+tint.up*.55-tint.dn*.22),
       dispersion:a[3]*b[3]*params.dispersion,highlight:a[4]*b[4]*params.highlight,
       refraction:b[5]*params.refraction,curvature:params.curvature,fresnel:params.fresnel,
       saturation:b[6]*params.saturation,brightness:params.brightness};
+  }
+  // Solve only for the missing part of the local contrast. The existing
+  // CSS pigment remains on top of the texture, including pressed states.
+  // A clear window (zero CSS pigment) only bends the light behind it.
+  // Don't add an exposure veil to unpainted surfaces.
+  function exposure(kind,style) {
+    if (isolated || !params.opacity || kind==='menu') return 0;
+    var color=style.backgroundColor;
+    var alpha=color.startsWith('rgba(') ? parseFloat(color.slice(color.lastIndexOf(',')+1)) : 1;
+    if (alpha<=0 || alpha>=.73 || !Number.isFinite(alpha)) return 0;
+    var dark=root.dataset.theme==='dark';
+    var read=kind==='list'||kind==='readout';
+    var need=read ? .535 : .49;
+    if (root.hasAttribute('data-wp-texture')) need+=.039;
+    if (dark) need+=.083;
+    var gap=need*Math.min(1,params.opacity)-alpha*(dark ? .925 : 1);
+    return (dark?-1:1)*Math.min(.61,Math.max(0,gap/(1-alpha)));
   }
   // Quality follows measured scroll speed in CSS px/ms. Long animation
   // frames increase the reduction on the next moving frame. Stationary
@@ -241,7 +258,9 @@ var HNCOptics = (function () {
     }
     var gain=target<motion.q ? .78 : 1-Math.exp(-Math.min(dt,50)/50);
     motion.q+=(target-motion.q)*gain;
-    if (!moving && (motion.q>.987 || age>360)) resetMotion();
+    // Both renderers have all their spectral taps from .76 and restore
+    // native resolution at .94. The remaining recovery frames are identical.
+    if (!moving && (motion.q>=.94 || age>360)) resetMotion();
     else {
       motion.lastFrame=now;
       // Revisit for a short, finite recovery after the last event.
@@ -295,9 +314,9 @@ var HNCOptics = (function () {
         }
         var touched=gesture && el===gesture.el;
         var item=Object.assign(field(kind),{x:rect.x,y:rect.y,w:rect.width,h:rect.height,
-          r:r,clipTop:min,clipBottom:innerHeight,energy:isolated?power:touched?pressure:0,
+          r:r,exposure:exposure(kind,style),clipTop:min,clipBottom:innerHeight,energy:isolated?power:touched?pressure:0,
           px:touched?gesture.x-rect.x:rect.width/2,py:touched?gesture.y-rect.y:rect.height/2});
-        signature.push(kind,rect.x,rect.y,rect.width,rect.height,r,min,item.energy,item.px,item.py);
+        signature.push(kind,rect.x,rect.y,rect.width,rect.height,r,min,item.exposure,item.energy,item.px,item.py);
         nodes.push(el);
         items.push(item);
       });
@@ -308,7 +327,9 @@ var HNCOptics = (function () {
       var geometry=signature.join(':');
       var cached=!sliding && geometry+'@1'===key;
       var quality=isolated || cached ? 1 : fidelity(now,sliding);
-      var sig=geometry+'@'+quality;
+      // The lowest resolution tier uses a single ray throughout [0,.10].
+      // Continue following the geometry even at maximum scroll speed.
+      var sig=geometry+'@'+Math.max(.10,quality);
       if (sig!==key) {
         renderer.draw(items,quality);
         key=sig; info.draws++;
@@ -337,11 +358,17 @@ var HNCOptics = (function () {
   function routeWindows(host,out) {
     var map=routes[host.dataset.page || host.id.slice(2)] || {};
     var controls=root.dataset.lgScope==='controls';
+    var focus=root.dataset.layout==='focus';
+    if (focus && !controls) {
+      host.querySelectorAll('.focus-surface').forEach(function (el) {
+        if (!el.parentElement.closest('.focus-surface')) out.push([el,'list',false]);
+      });
+    }
     Object.keys(map).forEach(function(q){
       var kind=map[q];
       if (controls && (kind==='panel'||kind==='readout'||kind==='list')) return;
       var el=host.querySelector(q);
-      if (el) out.push([el,kind,false]);
+      if (el && !(focus && el.closest('.focus-surface'))) out.push([el,kind,false]);
     });
   }
   function collect() {
@@ -374,9 +401,9 @@ var HNCOptics = (function () {
     }
   }
   function down(e) {
-    if (isolated || !eligible() || !motionOn() || !fxOn('press')) return;
+    if (e.isPrimary===false || e.button>0 || isolated || !eligible() || !motionOn() || !fxOn('press')) return;
     var el=e.target.closest && e.target.closest('[data-refract]');
-    if (!el || el.id==='dev-list' || visible.indexOf(el)<0 || e.target.closest('#spark')) return;
+    if (!el || el.id==='dev-list' || el.id==='dev-side' || visible.indexOf(el)<0 || e.target.closest('#spark')) return;
     gesture={el:el,x:e.clientX,y:e.clientY,id:e.pointerId,energy:0,time:performance.now()};
     request();
   }
@@ -385,18 +412,35 @@ var HNCOptics = (function () {
     gesture.release=true; gesture.from=Math.max(.20,gesture.energy); gesture.time=performance.now();
     request();
   }
+  // Some Android hosts suspend the surface without dispatching pointercancel.
+  // Clear optical pressure on loss of focus even if the app stays visible.
+  function loseContact() {
+    if (!gesture) return;
+    gesture=null;
+    request();
+  }
+  function visibility() {
+    if (document.hidden) {
+      loseContact();
+      if (frame) cancelAnimationFrame(frame);
+      frame=0;
+      resetMotion();
+    } else request();
+  }
   function watch() {
     if (typeof ResizeObserver!=='undefined') ro=new ResizeObserver(request);
     mo=new MutationObserver(collect);
     sceneObserver=new MutationObserver(function(changes) {
-      if (changes.some(function(c){return c.attributeName==='data-lg-scope'})) collect();
+      if (changes.some(function(c){return c.attributeName==='data-lg-scope'||c.attributeName==='data-layout'})) collect();
       else request();
     });
-    sceneObserver.observe(root,{attributes:true,attributeFilter:['data-probe','data-wp-ready','data-theme','data-lg-scope']});
+    sceneObserver.observe(root,{attributes:true,attributeFilter:['data-probe','data-wp-ready','data-theme','data-lg-scope','data-layout']});
     var scene=document.querySelector('.mesh');
     if (scene) sceneObserver.observe(scene,{childList:true});
     window.addEventListener('resize',request);
-    document.addEventListener('visibilitychange',request);
+    window.addEventListener('blur',loseContact);
+    window.addEventListener('pagehide',loseContact);
+    document.addEventListener('visibilitychange',visibility);
     document.addEventListener('scroll',scroll,{capture:true,passive:true});
     document.addEventListener('pointerdown',down,{capture:true,passive:true});
     document.addEventListener('pointerup',up,true);
@@ -412,7 +456,9 @@ var HNCOptics = (function () {
     if (ro) ro.disconnect();
     if (sceneObserver) sceneObserver.disconnect();
     window.removeEventListener('resize',request);
-    document.removeEventListener('visibilitychange',request);
+    window.removeEventListener('blur',loseContact);
+    window.removeEventListener('pagehide',loseContact);
+    document.removeEventListener('visibilitychange',visibility);
     document.removeEventListener('scroll',scroll,true);
     document.removeEventListener('pointerdown',down,true);
     document.removeEventListener('pointerup',up,true);
@@ -515,34 +561,52 @@ function rebindHyaliteTargets(g,forceRefresh,retry) { HNCOptics.rebind(!!forceRe
 function refreshHyaliteTargets() { HNCOptics.rebind(true); }
 function syncHyaliteTint() { HNCOptics.rebind(false); }
 function liquidGlass() { HNCOptics.rebind(false,true); }
-/* The dock sees actual scrolled DOM. Precompute one two-channel displacement
-   field for its thumb. ResizeObserver reports untransformed CSS dimensions,
-   so dragging only relocates and stretches the cached field. */
+/* The moving thumb samples the actual scrolled DOM and a separate inert
+   mirror of the tab strip. Both use the same curved section. The latter
+   only bends at the two ends, leaving the center of a label sharp. */
 var HNCDock = (function () {
   var thumb, rail, svg, observer, active = false;
   var range = 29, amplitude = range, split = 0;
+  var currentMap, spareMap, nextSize, mapTimer = 0;
 
-  // Only Prism takes three samples. The same displacement map drives all
-  // three, so uniform regions stay neutral. The tab icons live above this
-  // backdrop and never go through the channel filters.
-  function filterMarkup() {
-    function sample(scale) {
-      return '<feDisplacementMap in="SourceGraphic" in2="normals" xChannelSelector="R" yChannelSelector="G" scale="' + scale.toFixed(3) + '"/>';
+  function filterMarkup(amount, separation, mirror) {
+    function sample(scale, middle) {
+      return '<feDisplacementMap in="SourceGraphic" in2="normals" xChannelSelector="R" yChannelSelector="G" scale="' +
+        scale.toFixed(3) + '"' + (middle ? ' result="ray"' : '') + '/>';
     }
-    if (!split) return sample(amplitude);
+    if (!separation) return sample(amount, true);
     return [-1, 0, 1].map(function (offset, i) {
       var channels = Array(20).fill(0);
       channels[i * 6] = channels[18] = 1;
-      return sample(amplitude + offset * split) +
+      return sample(amount + offset * separation, !offset) +
         '<feColorMatrix values="' + channels.join(' ') + '" result="c' + i + '"/>';
     }).join('') +
-      '<feComposite in="c0" in2="c1" operator="arithmetic" k2="1" k3="1" result="rg"/>' +
-      '<feComposite in="rg" in2="c2" operator="arithmetic" k2="1" k3="1"/>';
+      // Disjoint channels add in screen mode without summing the alpha
+      // of antialiased strokes. Keep the center ray in the projection.
+      '<feBlend in="c0" in2="c1" mode="screen" result="rg"/>' +
+      '<feBlend in="rg" in2="c2" mode="screen"/>' +
+      (mirror ? '<feComposite in2="ray" operator="arithmetic" k2=".69" k3=".31" result="sharp"/>' : '');
   }
-  function configure(uri) {
-    svg.innerHTML = '<defs><filter id="dock-bend" x="0" y="0" width="1" height="1" filterUnits="objectBoundingBox" color-interpolation-filters="sRGB">' +
-      '<feImage preserveAspectRatio="none" result="normals"/>' + filterMarkup() + '</filter></defs>';
-    svg.querySelector('feImage').setAttribute('href',uri);
+  function applyMaps() {
+    svg.querySelector('#dock-bend feImage').setAttribute('href', currentMap.backdrop);
+    svg.querySelector('#dock-image feImage').setAttribute('href', currentMap.rim);
+  }
+  function configure() {
+    function stage(id, contents) {
+      return '<filter id="' + id + '" x="0" y="0" width="1" height="1" filterUnits="objectBoundingBox" color-interpolation-filters="sRGB">' +
+        '<feImage preserveAspectRatio="none" result="normals"/>' + contents + '</filter>';
+    }
+    var separate = Math.min(split * 1.95, amplitude * .22);
+    // The unused blue channel of the second field marks high-curvature
+    // pixels. Only these need anti-aliasing after the displacement pass.
+    var rimAA = '<feGaussianBlur stdDeviation=".26" result="aa"/>' +
+      '<feColorMatrix in="normals" values="0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0 0" result="edge"/>' +
+      '<feComposite in="' + (separate ? 'sharp' : 'ray') + '" in2="edge" operator="out" result="center"/>' +
+      '<feComposite in="aa" in2="edge" operator="in"/>' +
+      '<feComposite in2="center" operator="arithmetic" k2="1" k3="1"/>';
+    svg.innerHTML = '<defs>' + stage('dock-bend', filterMarkup(amplitude, split)) +
+      stage('dock-image', filterMarkup(amplitude, separate, true) + rimAA) + '</defs>';
+    applyMaps();
   }
   function tune(variant, params) {
     var profile = variant === 'pure' ? .53 : variant === 'dew' ? 1.14 : 1;
@@ -551,22 +615,16 @@ var HNCDock = (function () {
     if (strength === amplitude && separation === split) return;
     amplitude = strength;
     split = separation;
-    if (svg) configure(svg.querySelector('feImage').getAttribute('href'));
+    if (svg) configure();
   }
-  function build(entries) {
-    if (!thumb || entries[0].target!==thumb) return;
-    var rect = entries[0].contentRect;
-    var w = Math.round(rect.width), h = Math.round(rect.height);
-    if (!w || !h || w > 160 || h > 96) return;
-    rail.style.setProperty('--focus-w', w * .68 + 'px');
-    rail.style.setProperty('--focus-h', h * .69 + 'px');
-    var dpr = Math.min(2, Math.max(1, window.devicePixelRatio || 1));
-    w = Math.round(w * dpr); h = Math.round(h * dpr);
+  function renderMaps(size) {
+    var dpr = size.dpr, w = Math.round(size.w * dpr), h = Math.round(size.h * dpr);
     var surface = document.createElement('canvas');
     surface.width = w; surface.height = h;
     var ctx = surface.getContext('2d');
     if (!ctx) return;
     var image = ctx.createImageData(w, h);
+    var rim = ctx.createImageData(w, h);
     var unit = 255 / (range * dpr);
     var radius = Math.min(w, h) / 2, bevel = radius * .39;
     for (var y = 0; y < h; y++) {
@@ -583,39 +641,81 @@ var HNCDock = (function () {
         image.data[p] = 127.5 - unit * (nx * bend + u * .09);
         image.data[p + 1] = 127.5 - unit * (ny * bend + v * .09);
         image.data[p + 3] = 255;
+        // The regular zoom is handled by the DOM. Add curvature only
+        // where the point is in the shoulder of a rounded end cap.
+        var edge = .47 * bevel * t * t * Math.min(1, Math.abs(nx) * 2 / radius) / (len || 1);
+        rim.data[p] = 127.5 - unit * nx * edge;
+        rim.data[p + 1] = 127.5 - unit * ny * edge;
+        rim.data[p + 2] = Math.min(220, t * 310);
+        rim.data[p + 3] = 255;
       }
     }
     ctx.putImageData(image, 0, 0);
-    if (!svg) {
-      svg = document.createElementNS('http://www.w3.org/2000/svg','svg');
-      svg.setAttribute('width','0');
-      svg.setAttribute('height','0');
-      svg.setAttribute('aria-hidden','true');
-      svg.style.position = 'absolute';
-      document.body.appendChild(svg);
-      configure(surface.toDataURL());
-    } else {
-      svg.querySelector('feImage').setAttribute('href',surface.toDataURL());
-    }
+    var backdrop = surface.toDataURL();
+    ctx.putImageData(rim, 0, 0);
+    return {key: size.key, backdrop: backdrop, rim: surface.toDataURL()};
+  }
+  // Keep exactly two resting geometries, with and without search. An
+  // interrupted resize continues stretching the previous normalized map.
+  // No canvas allocation or filter replacement while dragging.
+  function installMap() {
+    mapTimer = 0;
+    if (!thumb || !nextSize || active) return;
+    var pair = spareMap && spareMap.key === nextSize.key ? spareMap : renderMaps(nextSize);
+    nextSize = null;
+    if (!pair) return;
+    spareMap = currentMap;
+    currentMap = pair;
+    if (svg) return applyMaps();
+    svg = document.createElementNS('http://www.w3.org/2000/svg','svg');
+    svg.setAttribute('width','0');
+    svg.setAttribute('height','0');
+    svg.setAttribute('aria-hidden','true');
+    svg.style.position = 'absolute';
+    document.body.appendChild(svg);
+    configure();
+  }
+  function build(entries) {
+    if (!thumb || entries[0].target !== thumb) return;
+    clearTimeout(mapTimer);
+    mapTimer = 0;
+    nextSize = null;
+    var rect = entries[0].contentRect;
+    var w = Math.round(rect.width), h = Math.round(rect.height);
+    if (!w || !h || w > 160 || h > 96) return;
+    var dpr = Math.min(2, Math.max(1, window.devicePixelRatio || 1));
+    var key = w + '/' + h + '/' + dpr;
+    if (currentMap && currentMap.key === key) return;
+    nextSize = {key: key, w: w, h: h, dpr: dpr};
+    if (!svg) installMap();
+    else if (!active) mapTimer = setTimeout(installMap, 100);
   }
   function update(contact, center) {
-    var bend = !!svg && contact > (active ? .012 : .04);
-    if (bend && Number.isFinite(center)) {
-      rail.style.setProperty('--focus-x', center.toFixed(1) + 'px');
+    var bend = !!svg && !!center && contact > (active ? .012 : .04);
+    if (bend) {
+      rail.style.setProperty('--focus-x', center.x.toFixed(2) + 'px');
+      rail.style.setProperty('--focus-y', center.y.toFixed(2) + 'px');
+      rail.style.setProperty('--focus-size', center.rx.toFixed(2) + 'px ' + center.ry.toFixed(2) + 'px');
       rail.style.setProperty('--transmission', (1 - .94 * contact).toFixed(2));
     }
     if (bend === active) return;
     thumb.toggleAttribute('data-bend', bend);
-    rail.toggleAttribute('data-aperture', bend && Number.isFinite(center));
+    rail.toggleAttribute('data-aperture', bend);
     active = bend;
+    if (!active) {
+      ['--focus-x','--focus-y','--focus-size','--transmission'].forEach(function (name) {
+        rail.style.removeProperty(name);
+      });
+      if (nextSize && !mapTimer) mapTimer = setTimeout(installMap, 100);
+    }
   }
   function enable(on) {
     if (!on) {
       update(0);
       if (observer) observer.disconnect();
-      if (rail) ['--focus-x','--focus-w','--focus-h','--transmission'].forEach(function (name) {
-        rail.style.removeProperty(name);
-      });
+      clearTimeout(mapTimer);
+      mapTimer = 0;
+      currentMap = spareMap = nextSize = null;
       if (svg) svg.remove();
       observer = svg = thumb = rail = null;
     } else if (!observer && window.ResizeObserver && window.CSS &&

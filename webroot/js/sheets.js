@@ -282,6 +282,41 @@ function morphSheet(sh, from) {
   return a;
 }
 
+// The sheet already owns modal history. Keep keyboard navigation inside that
+// same surface, including transitions from a menu to a confirmation. Focusing
+// the dialog itself avoids opening the IME or preselecting a destructive row.
+var sheetOpener = null;
+function focusSheet(sh, firstOpen, trigger) {
+  if (firstOpen) {
+    var source = trigger || document.activeElement;
+    sheetOpener = source && source !== document.body && !sh.contains(source) ? source : null;
+  }
+  var heading = $('h3, h2, [role=heading]', sh);
+  sh.setAttribute('aria-label', heading && heading.textContent.trim() || '操作面板');
+  if (!sh.contains(document.activeElement)) sh.focus({preventScroll:true});
+}
+function releaseSheetFocus(sh) {
+  var source = sheetOpener;
+  sheetOpener = null;
+  if (!source || !source.isConnected || source.disabled || !sh.contains(document.activeElement)) return;
+  if (source.closest('.page:not(.on)') || source.closest('[hidden]')) return;
+  // A dismissed keyboard is intentional. Do not reopen it on a text field.
+  if (!source.matches('input,textarea,[contenteditable]')) source.focus({preventScroll:true});
+}
+document.addEventListener('keydown', function (event) {
+  if (event.key !== 'Tab' || event.defaultPrevented) return;
+  var sh = $('#sheet.show');
+  if (!sh || (event.target.closest && event.target.closest('#visual-lab'))) return;
+  var controls = $$('button,input,select,textarea,a[href],[tabindex]',sh).filter(function (node) {
+    return node.tabIndex >= 0 && !node.disabled && !node.closest('[hidden],[inert]') &&
+      node.getClientRects().length && getComputedStyle(node).visibility === 'visible';
+  });
+  var selected = controls.indexOf(document.activeElement);
+  if (selected >= 0 && (event.shiftKey ? selected > 0 : selected < controls.length - 1)) return;
+  event.preventDefault();
+  (controls[event.shiftKey ? controls.length - 1 : 0] || sh).focus();
+});
+
 function sheet(html, opt) {
   opt = opt || {};
   var sh = $('#sheet'), sb = sheetBodyEl(), sc = $('#scrim');
@@ -300,6 +335,7 @@ function sheet(html, opt) {
   SM.closing = false;
   sc.classList.add('show'); sh.classList.add('show');
   sb.scrollTop = 0;
+  focusSheet(sh, !already, opt.trigger);
   syncModalHistory();
   placeSegs(sh);
   var usedSpring = sheetOpenFx(already);
@@ -386,7 +422,7 @@ function shieldPanelExit(panel, sc, drawer) {
 }
 function closeSheet(v, fromPop) {
   var sh = $('#sheet'), sc = $('#scrim'), wasOpen = sh.classList.contains('show');
-  if (wasOpen) sheetCloseAt = performance.now();
+  if (wasOpen) { sheetCloseAt = performance.now(); releaseSheetFocus(sh); }
   sc.classList.remove('show');
   sh.classList.remove('show'); sh.dataset.kind = '';
   if (sh._resizeAnim) {

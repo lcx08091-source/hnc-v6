@@ -163,11 +163,14 @@ grep -q "__HNC_HTTP__%{http_code}" "$SRC" && ok "bridge curl reads HTTP status" 
 grep -q "return blockDevice(d)" "$SRC" && ok "alert block goes through gateway guard" || bad "alert block bypasses gateway guard"
 grep -q "paintOnlineHours()" "$SRC" && ok "online hours painted after render" || bad "online hours never painted"
 
-# 外观可以连续预览。管控参数仍须通过原数值字段及明确提交。
-if grep -iE '<input[^>]*type=["'"'"']?range' "$SRC" | grep -qv 'class="appearance-range" id="appearance-'; then
-  bad "Unexpected slider outside appearance settings"
+# 管控参数仍须独立提交。外观和统计图的只读时间游标可滑动。
+chart='<input class="fd-scrub" type="range" min="0"'
+if grep -iE '<input[^>]*type=["'"'"']?range' "$SRC" | grep -vF 'class="appearance-range" id="appearance-' | grep -qvF "$chart" ||
+   [ "$(grep -cF "$chart" "$SRC")" != 1 ] ||
+   [ "$(grep -cF "$chart" "$ROOT/webroot/js/stats.js")" != 1 ]; then
+  bad "Unexpected range outside appearance settings and the read-only chart"
 else
-  ok "Sliders limited to presentation controls"
+  ok "Only appearance controls and one read-only traffic date cursor use ranges"
 fi
 if grep -qF 'gx-range' "$SRC"; then
   bad "WebUI still contains forbidden .gx-range slider class/selector"

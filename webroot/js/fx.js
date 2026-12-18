@@ -1,7 +1,7 @@
 /* Motion preferences, route transitions, shared spring dynamics and appearance. */
 'use strict';
 
-var motionParams = { speed: 1, stiffness: 1, damping: 1, stretch: 1, zoom: 1.08 };
+var motionParams = { speed: 1, stiffness: 1, damping: 1, stretch: 1, zoom: 1.12 };
 var liveEffects = new Set();
 var cssPlayback = typeof document.getAnimations === 'function' &&
   typeof CSSAnimation !== 'undefined' && typeof CSSTransition !== 'undefined';
@@ -767,6 +767,58 @@ function loadOptionalAsset(stub, attempt, ready, done) {
   document.head.appendChild(el);
 }
 
+/* Chromium sends a range input at touchstart, before it knows whether
+   the page will scroll. Defer that proposal upstream of form tracking
+   and storage. Leave drag geometry, rounding and change to the browser. */
+(function guardRangeTouch() {
+  var held = new Map(), capture = { capture: true, passive: true };
+  function clear() { held.clear(); }
+  window.addEventListener('touchstart', function (e) {
+    var el = e.target;
+    if (!held.size && el.type !== 'range') return;
+    var finger = e.changedTouches && e.changedTouches[0];
+    if (!finger || !e.touches) return;
+    var multiple = e.touches.length > 1;
+    if (multiple) held.forEach(function (p) { p.canceled = true; });
+    else clear();
+    if (el.type !== 'range' || el.disabled) return;
+    held.set(el, { x: finger.clientX, y: finger.clientY, before: el.value, canceled: multiple });
+  }, capture);
+  window.addEventListener('input', function (e) {
+    var p = held.get(e.target);
+    if (!p || !e.isTrusted) return;
+    p.tap = e.target.value;
+    e.target.value = p.before;
+    e.stopImmediatePropagation();
+  }, capture);
+  function track(e) {
+    var el = e.target, p = held.get(el);
+    if (!p) return;
+    var finger = e.changedTouches && e.changedTouches[0];
+    if (!finger || e.type === 'touchcancel') { held.delete(el); return; }
+    var dx = Math.abs(finger.clientX - p.x), dy = Math.abs(finger.clientY - p.y);
+    if (dy >= 6 && dy * 1.25 >= dx) p.canceled = true;
+    if (e.type === 'touchmove') {
+      // Hand off before the first native drag update. If the finger lands
+      // on the original stop, the browser correctly emits no event.
+      if (!p.canceled && dx >= 7 && dx > dy * 1.25) held.delete(el);
+      return;
+    }
+    held.delete(el);
+    // A tap has no second input. Replay it once, before the native change.
+    if (p.canceled || p.tap == null || p.tap === p.before ||
+        !el.isConnected || el.disabled || el.value !== p.before) return;
+    el.value = p.tap;
+    el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+  }
+  ['touchmove', 'touchend', 'touchcancel'].forEach(function (type) {
+    window.addEventListener(type, track, capture);
+  });
+  window.addEventListener('keydown', clear, capture);
+  window.addEventListener('blur', clear);
+  window.addEventListener('pagehide', clear);
+})();
+
 /* 标题直接跟随页面滚动位置。--lt 控制页面大标题，--st 控制顶栏小标题。
    关闭动态效果时只切换两个端点。关掉标题收起时，顶栏保留品牌。 */
 var NAV_T = { devices: '设备', apps: '应用', vector: '智能护航', stats: '分析', settings: '设置' }, navRaf = 0;
@@ -968,7 +1020,5 @@ document.addEventListener('scroll', function (e) {
   if (vv && vv.addEventListener) vv.addEventListener('resize', schedule);
   if (vk && vk.addEventListener) vk.addEventListener('geometrychange', schedule);
 })();
-
-if (typeof window !== 'undefined' && window.__HNC_MOCK_META && !S.sel) S.sel = '1e:52:a8:0c:77:3d';
 
 applyTheme();

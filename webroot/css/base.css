@@ -460,6 +460,7 @@ td.lb{font-family:var(--mono);font-weight:700;color:var(--text-1)}
 .sheet{position:fixed;z-index:83;left:50%;bottom:calc(env(safe-area-inset-bottom,0px) + 12px);width:min(460px,calc(100% - 20px));max-height:84vh;overflow:hidden;display:flex;flex-direction:column;
   padding:18px;border-radius:28px;background:var(--card-solid);border:1px solid var(--stroke);box-shadow:var(--shadow-3);
   transform:translate(-50%,calc(100% + 60px));visibility:hidden;transition:transform .7s var(--q), visibility 0s .7s}
+.sheet:focus {outline:none}
 .sheet.show{transform:translate(-50%,0);visibility:visible;transition:transform .7s var(--q), visibility 0s}
 #sheet-body{flex:1;min-height:0;overflow-y:auto;overflow-x:hidden;-webkit-overflow-scrolling:touch;overscroll-behavior:contain}
 .sheet h3{margin:0 0 4px;font-size:18px;font-weight:800;text-align:center}
@@ -883,6 +884,12 @@ button[disabled],.btn[disabled]{opacity:.45;pointer-events:none}
 }
 :root.ime-open body::after {display:none!important}
 @media (min-width:900px) {
+  /* The keyboard hides the dock. Reserving its space on a short search
+     result pushes the sticky detail header above the visible page. */
+  :root[data-layout=focus][data-glass=liquid].ime-open #p-devices {
+    padding-bottom:calc(8px + env(safe-area-inset-bottom,0px));
+    scroll-padding-bottom:calc(8px + env(safe-area-inset-bottom,0px))
+  }
   :root.ime-open #dev-side {
     max-height:calc(100vh - var(--hnc-safe-top) - 80px);
     max-height:calc(100dvh - var(--hnc-safe-top) - 80px - env(safe-area-inset-bottom,0px))

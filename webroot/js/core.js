@@ -64,6 +64,12 @@ var LS = {
   set: function (k, v) { _memLS[k] = String(v); try { localStorage.setItem(k, v); } catch (_) {} },
   del: function (k) { delete _memLS[k]; try { localStorage.removeItem(k); } catch (_) {} }
 };
+// A layout is a view of the Liquid theme, never a different device policy.
+function focusLayout() {
+  var root = typeof document !== 'undefined' && document.documentElement;
+  return !!(root && root.getAttribute && root.getAttribute('data-layout') === 'focus' &&
+    root.getAttribute('data-glass') === 'liquid');
+}
 function normLgVariant(v) {
   return (v === 'prism' || v === 'dew' || v === 'pure') ? v : 'pure';
 }

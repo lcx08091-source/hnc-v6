@@ -3,15 +3,36 @@
 
 /* ═════════════════════ 设备页 ═════════════════════ */
 var FILTERS = [['recent', '近 7 天活跃', '在线或 7 天内出现过'], ['online_only', '只看在线', '只显示当前连着热点的设备'], ['all', '显示全部', '包括很久没出现的历史设备'], ['offline_rules', '只看离线规则', '已离线但还留着限速/延迟/封锁规则的设备']];
-function visibleDevs() {
+function deviceScopeList(filter) {
   var q = S.q.trim().toLowerCase(), wk = Date.now() / 1000 - 7 * 86400;
   return S.devices.filter(function (d) {
     if (S.hiddenOffline && S.hiddenOffline[d.mac]) return false;
-    if (S.filter === 'online_only' && !d.online) return false;
-    if (S.filter === 'recent' && !d.online && !(d.lastSeen > wk) && !d.hasRule) return false;
-    if (S.filter === 'offline_rules' && !(!d.online && d.hasRule)) return false;
+    if (filter === 'online_only' && !d.online) return false;
+    if (filter === 'recent' && !d.online && !(d.lastSeen > wk) && !d.hasRule) return false;
+    if (filter === 'offline_rules' && !(!d.online && d.hasRule)) return false;
     return !q || (d.name + ' ' + d.ip + ' ' + d.mac + ' ' + d.vendor + ' ' + d.idText).toLowerCase().indexOf(q) >= 0;
   });
+}
+// One predicate for each quick filter. Counts, queued batch operations and
+// the two roster presenters must agree, even when a search is also active.
+var DEVICE_VIEWS = [
+  ['all', '全部', null],
+  ['online', '在线', function (d) { return d.online; }],
+  ['shaped', '限速', function (d) { return d.limitOn || d.down > 0 || d.up > 0; }],
+  ['sqm', '优先/分流', function (d) { return d.sqm || d.appQos; }],
+  ['blocked', '封锁', function (d) { return d.blocked; }],
+  ['rmac', '随机 MAC', function (d) { return d.rmac; }]
+];
+function deviceViewCounts(filter) {
+  var list = deviceScopeList(filter);
+  return DEVICE_VIEWS.map(function (choice) {
+    return [choice[0], choice[1], choice[2] ? list.filter(choice[2]).length : list.length];
+  });
+}
+function visibleDevs() {
+  var list = deviceScopeList(S.filter);
+  var view = DEVICE_VIEWS.find(function (v) { return v[0] === S.qpill; });
+  return view && view[2] ? list.filter(view[2]) : list;
 }
 function modeSuffix(kind, d) {
   var limit = kind === 'limit', m = limit ? d.limitMode : d.delayMode;
@@ -127,9 +148,14 @@ function policyBadges(d) {
   return b;
 }
 /* 设备卡内的折叠小节(复用全局 fold 机制: data-foldkey + data-act="fold") */
-function dFold(key, color, title, summary, body) {
-  return '<div class="ctrl dfold' + (S.open[key] ? ' open' : '') + '" data-foldkey="' + esc(key) + '"><button class="ctrl-t dfold-h" data-act="fold" data-key="' + esc(key) + '"><i style="background:' + color + '"></i><span class="dft">' + title + '</span><span class="dfs">' + summary + '</span>' + ico('chev', 'chev') + '</button>' +
-    '<div class="fold"><div><div class="fold-in dfold-in">' + body + '</div></div></div></div>';
+function dFold(key, color, title, summary, body, fixed) {
+  var open = fixed || !!S.open[key], marker = '<i style="background:' + color + '"></i>';
+  var heading = fixed ? '<div class="ctrl-t">' + marker + title + '</div>' :
+    '<button class="ctrl-t dfold-h" data-act="fold" data-key="' + esc(key) + '" aria-expanded="' + open + '">' + marker +
+    '<span class="dft">' + title + '</span><span class="dfs">' + summary + '</span>' + ico('chev', 'chev') + '</button>';
+  // 切换布局只替换标题。独立的内容键避免 morph 把固定标题的 div 与编辑区互换，丢失草稿。
+  return '<div class="ctrl' + (fixed ? '' : ' dfold') + (open ? ' open' : '') + '" data-foldkey="' + esc(key) + '">' + heading +
+    '<div class="fold" data-mkey="body"><div><div class="fold-in' + (fixed ? '' : ' dfold-in') + '">' + body + '</div></div></div></div>';
 }
 function qBar(label, used, limGB, incomplete) {
   if (incomplete) {
@@ -168,7 +194,8 @@ function quotaFold(d, progressOnly) {
   var id = 'quota-progress-' + d.mac, saved = q ? act : 'unset', selected = act;
   // 仅刷新用量时保留这个设备的超额动作草稿。已保存的动作改变或配额被删除时按读回值重置。
   var previous = typeof document !== 'undefined' && document.getElementById(id);
-  if (previous && previous.getAttribute('data-q-saved') === saved) {
+  var editor = previous && previous.closest('.dev-body');
+  if (editor && editor.getAttribute('data-mkey') === deviceEditorKey(d) && previous.getAttribute('data-q-saved') === saved) {
     var choice = previous.parentElement.querySelector('[data-seg="q-act"] button.on');
     if (choice) selected = choice.getAttribute('data-v') === 'block' ? 'block' : 'throttle';
   }
@@ -503,12 +530,13 @@ function toggleQueue(d, button, kind, enable, undo) {
 }
 function devBody(d) {
   var busy = S.busy[d.mac] ? ' disabled' : '';
+  var focus = focusLayout();
   var canHtb = d.sim || htbOk(), canUp = d.sim || upOk(), canNetem = d.sim || netemOk();
   var dis = canHtb ? '' : ' disabled', upDis = canUp ? '' : ' disabled', dlDis = canNetem ? '' : ' disabled';
   var noSqm = !d.sqm && queueConflict(d, 'sqm'), noAppQos = !d.appQos && queueConflict(d, 'appqos');
   var curTab = (S.devTab && S.devTab[d.mac]) || 'limit';
   if (curTab === 'quota') atNeed(d);
-  var h = '<div class="dev-body"><div style="display:contents">';
+  var h = '<div class="dev-body" data-mkey="' + esc(deviceEditorKey(d)) + '" data-editor-address="' + esc(d.ip || '') + '"><div style="display:contents">';
   if (S.devicesStale || S.rulesStale) h += '<div class="note warn">当前为上次读取的设备和规则，状态可能已变化，请刷新后核对。</div>';
   if (d.sim) h += '<div class="note warn" style="padding:0 2px">这是模拟设备，操作只改变模拟状态。</div>';
   h += vpnNote(d);
@@ -517,6 +545,9 @@ function devBody(d) {
   else if (d.mergedFrom) { h += '<div class="note" style="padding:0 2px">已合并旧地址「' + esc(d.mergedFromName || d.mergedFrom) + '」，请核对迁移的规则</div>'; }
   if (d.mergedFrom || d.mergedInto) {
     h += '<button type="button" class="btn pri wide press" data-act="device-unmerge"' + busy + '>' + ico('isolate') + '<span>拆分恢复独立设备</span></button>';
+  }
+  if (focus && d.merge) {
+    h += dFold('merge-' + d.mac, 'var(--orange)', '核对设备合并建议', esc(mergeScoreTxt(d.merge)), mergeRowHtml(d));
   }
 
   h += '</div>' + seg('dev-tab', [['limit', '网络控制'], ['quota', '应用与配额'], ['conn', '连接详情']], curTab, 'small');
@@ -604,8 +635,7 @@ function devBody(d) {
   h += '</div></div>';
 
   // ── Pane 2: 应用与配额 (按应用限速 + 流量配额 + 分时段 + 应用时长/类别封锁) ──
-  h += '<div class="dev-pane" data-dev-pane="quota"' + (curTab === 'quota' ? '' : ' hidden') + '>' +
-    '<div class="ctrl"><div class="ctrl-t"><i style="background:var(--green)"></i>按应用限速</div><div data-applim>' + appLimitRows(d) + '</div></div>' +
+  h += '<div class="dev-pane" data-dev-pane="quota"' + (curTab === 'quota' ? '' : ' hidden') + '>' + appLimitSection(d) +
     ((S.polSupport || d.eff) ? quotaFold(d) + schedFold(d) : '') +
     appTimeFold(d) + catBlockFold(d) +
   '</div>';
@@ -623,6 +653,10 @@ function devBody(d) {
       '<button type="button" class="linkish" data-act="conns">封锁记录</button></div>';
   }
 
+  if (focus) {
+    var activity = appsLine(d);
+    h += '<div class="dev-apps focus-evidence" data-device-evidence' + (activity ? '' : ' hidden') + '>' + activity + '</div>';
+  }
   h += identBlock(d) +
     encdnsDevBlock(d) +
     '<div class="ctrl"><div class="ctrl-t" style="justify-content:space-between"><span style="display:flex;gap:6px;align-items:center"><i style="background:var(--cyan)"></i>近 7 天每小时流量</span><button class="linkish" data-act="trend">加载</button></div><div data-trend class="note"></div></div>' +
@@ -656,6 +690,11 @@ function identBlock(d) {
   var ev = id && Array.isArray(id.evidence) ? id.evidence : [];
   var body = rows ? '<dl class="idg">' + rows + '</dl>' : '<div class="note">' + (isRandomMac(d.mac) ? '这台设备用的是随机 MAC，厂商查不到。' : '') + '还没收集到识别信号 —— 设备重新连接热点（DHCP）或产生网络请求后会自动识别' + (S.dpi && S.dpi.available === false ? '（需要 DPI 在运行）' : '') + '</div>';
   if (ev.length) body += '<div class="evi">' + ev.slice(0, 6).map(function (e) { return '<span><em>' + esc(EV_SRC[e.src] || e.src || '?') + '</em><span style="min-width:0;overflow-wrap:anywhere">' + esc(e.detail || '') + '</span></span>'; }).join('') + '</div>';
+  if (focusLayout()) {
+    var summary = id && id.manual ? '已手动纠正' : d.idShort || (d.vendor ? 'OUI ' + d.vendor : '待识别');
+    return dFold('identity-' + d.mac, 'var(--indigo)', '设备识别', esc(summary),
+      body + '<button type="button" class="linkish" data-act="ident-edit">纠正识别结果</button>');
+  }
   return '<div class="ctrl"><div class="ctrl-t" style="justify-content:space-between"><span style="display:flex;gap:6px;align-items:center"><i style="background:var(--indigo,#5856D6)"></i>设备识别' + (id && id.manual ? '<span class="note" style="font-weight:500;letter-spacing:0">· 已手动纠正</span>' : d.vendor ? '<span class="note" style="font-weight:500;letter-spacing:0">· OUI ' + esc(d.vendor) + '</span>' : '') + '</span><button class="linkish" data-act="ident-edit">纠正</button></div>' + body + '</div>';
 }
 /* 识别纠正 —— 自动识别错了可以手动改类型/系统/品牌型号 */
@@ -948,8 +987,14 @@ function paintConnSheet() {
   if (S.connView === 'active') list = list.filter(function (x) { return num(x.down_bps) + num(x.up_bps) > 0; });
   morph(el, head + (list.length ? list.map(function (item) { return connRow(item, r.acct); }).join('') : '<div class="note">' + (S.connView === 'active' ? '这 2 秒内没有收发数据的连接' : '当前没有连接') + '</div>'));
 }
-function appLimitRows(d) {
+function appLimitSection(d) {
   var items = S.appLimits.filter(function (x) { return String(x.mac || '').toLowerCase() === d.mac; });
+  var editor = '<div data-applim>' + appLimitRows(d, items) + '</div>';
+  var count = items.filter(function (item) { return num(item.down_mbps) > 0; }).length;
+  return dFold('app-limits-' + d.mac, 'var(--green)', '按应用限速',
+    S.appLimitsStale ? '读取失败' : count ? count + ' 条配置' : '未设置', editor, !focusLayout());
+}
+function appLimitRows(d, items) {
   var map = {}, rows = [];
   items.forEach(function (x) { map[x.app_id] = x; rows.push({ id: x.app_id, name: x.app_id, lim: num(x.down_mbps), it: x }); });
   d.live.concat(d.apps).slice(0, 8).forEach(function (a) {
@@ -960,7 +1005,7 @@ function appLimitRows(d) {
   var warning = S.appLimitsStale ? '<div class="note warn">应用限速读取失败，已有记录可能过期，请刷新核对。</div>' : '';
   if (!rows.length) return warning || '<div class="note">尚未识别到这台设备在用的应用，请检查 DPI 采集状态。</div>';
   return warning + rows.map(function (r) {
-    return '<div class="appq" data-app="' + esc(r.id) + '"><span class="n">' + esc(r.name) + '</span><span class="box"><input type="number" min="0" step="0.000125" placeholder="不限" value="' + mbpsToMBs(r.lim) + '"><span class="u">MB/s</span></span>' +
+    return '<div class="appq" data-app="' + esc(r.id) + '"><span class="n">' + esc(r.name) + '</span><span class="box"><input type="number" min="0" step="0.000125" aria-label="' + esc(r.name) + ' 下行上限，MB/s" placeholder="不限" value="' + mbpsToMBs(r.lim) + '"><span class="u">MB/s</span></span>' +
       '<span style="display:flex;gap:10px"><button class="linkish" data-act="applim-save">保存</button>' + (r.lim ? '<button class="linkish danger" data-act="applim-clear">清除</button>' : '') + '</span>' + appLimNote(r.it) + '</div>';
   }).join('');
 }
@@ -981,23 +1026,62 @@ function offlineDeviceText(d) {
 function deviceTint(d) {
   return d.blocked ? 'blocked' : d.online ? ((d.limitOn || d.hasDelay) ? 'shaped' : (num(d.rx) + num(d.tx) > 524288 ? 'active' : 'online')) : 'offline';
 }
+/* 聚焦列表只给第二行一个上下文。控制状态用「配置」，不把保存的目标当成规则已核验。
+   警告、模拟和封锁在本行常驻。展开设备可读完整状态，连接详情保留完整应用证据。 */
+function focusDeviceCaption(d) {
+  if (S.devicesStale || S.rulesStale) return '';
+  if (d.merge) return '待核对设备';
+  if (d.blocked) return '';
+  if (!d.online) return d.lastSeen && d.lastSeen <= Date.now() / 1000 && d.lastSeenSource !== 'rule' ? ago(d.lastSeen) : '';
+  if (d.vpn) return d.vpn.level === 'certain' ? 'VPN/代理' : '';
+  if (d.hasDelay) return '弱网配置';
+  if (d.limitOn) return '限速配置';
+  if (d.appQos) return '应用分流';
+  if (d.sqm) return '低延迟配置';
+  if (d.wl) return '白名单';
+  if (d.call && d.call.label) return d.call.label;
+  var active = fgActive(d);
+  if (active) return active.name;
+  return d.live.length ? d.live[0].name || '' : '';
+}
+function deviceRowInfo(d, macId, macEsc, meta, focus) {
+  var name = '<span class="nm">' + esc(d.name) + '</span>';
+  var counts = meta + '<span id="ct-' + macId + '">' + connCountText(d) + '</span><span id="oh-' + macId + '"></span><span id="mu-' + macId + '"></span>';
+  var ip = esc(d.ip || '—');
+  if (focus) {
+    var caption = focusDeviceCaption(d);
+    return '<span class="dev-info focus-info"><span class="focus-primary">' +
+      '<span class="dev-name">' + name + '</span>' +
+      '<span class="focus-caption"><span class="focus-address">' + ip + '</span>' +
+        '<span class="focus-context" data-apps="compact">' + esc(caption) + '</span></span>' +
+      '<span class="focus-flags">' + badges(d) + '</span></span>' +
+      '<span class="dev-meta extra">' + counts + '</span></span>';
+  }
+  var apps = appsLine(d);
+  return '<span class="dev-info"><span class="dev-name">' + name + badges(d) + '</span>' +
+    '<span class="dev-meta mono">' + ip + '<span class="dev-address"> · ' + macEsc + '</span></span>' +
+    '<span class="dev-meta' + (d.online ? ' extra' : '') + '">' + counts + '</span>' +
+    '<span class="dev-apps" data-apps' + (apps ? '' : ' hidden') + '>' + apps + '</span>' +
+    '</span>';
+}
 function devCard(d) {
   var r = bps(d.rx), t = bps(d.tx), open = !wide() && S.open[d.mac], closing = !open && !wide() && S.closingUntil && S.closingUntil[d.mac] > Date.now();
   var meta = d.online ? esc(d.idShort || d.vendor || '在线') :
     (d.idShort ? esc(d.idShort) + ' · ' : '') + '<span data-offline-seen>' + esc(offlineDeviceText(d)) + '</span>';
-  var tintState = deviceTint(d), apps = appsLine(d);
+  var tintState = deviceTint(d), focus = focusLayout();
   var macEsc = esc(d.mac), macId = esc(String(d.mac || '').replace(/:/g, ''));
+  var type = focus && d.ident && num(d.ident.confidence) >= 40 ? ' data-device-kind="' + esc(d.ident.type) + '"' : '';
+  var state = S.batch ? ' aria-pressed="' + !!S.picked[d.mac] + '"' :
+    wide() ? ' aria-current="' + (S.sel === d.mac) + '"' : ' aria-expanded="' + !!open + '"';
   return '<article class="glass dev' + (open ? ' open' : '') + (wide() && S.sel === d.mac ? ' sel' : '') + (S.picked[d.mac] ? ' picked' : '') + '" data-dev="' + macEsc + '" data-tint="' + tintState + '">' +
-    '<button class="dev-h" data-act="toggle-dev" aria-expanded="' + !!open + '"><span class="check">' + ico('check') + '</span>' +
-      '<span class="av">' + d.icon + '<span class="dot ' + (d.blocked ? 'blocked' : d.online ? 'online' : 'offline') + '"></span></span>' +
-      '<span class="dev-info"><span class="dev-name"><span class="nm">' + esc(d.name) + '</span>' + badges(d) + '</span>' +
-        '<span class="dev-meta mono">' + esc(d.ip || '—') + '<span class="dev-address"> · ' + macEsc + '</span></span>' +
-        '<span class="dev-meta' + (d.online ? ' extra' : '') + '">' + meta + '<span id="ct-' + macId + '">' + connCountText(d) + '</span><span id="oh-' + macId + '"></span><span id="mu-' + macId + '"></span></span>' +
-        '<span class="dev-apps" data-apps' + (apps ? '' : ' hidden') + '>' + apps + '</span>' +
-      '</span>' +
+    '<button class="dev-h" data-act="toggle-dev"' + state + '><span class="check">' + ico('check') + '</span>' +
+      '<span class="av"' + type + '>' + d.icon + '<span class="dot ' + (d.blocked ? 'blocked' : d.online ? 'online' : 'offline') + '"></span></span>' +
+      deviceRowInfo(d, macId, macEsc, meta, focus) +
       (S.devicesStale || S.rulesStale ? '<span class="dev-rate"><span class="off">待刷新</span></span>' : d.online ? '<span class="dev-rate num"><span class="d">↓ <b data-rx>' + r.v + '</b> ' + r.u + '</span><span class="u">↑ <b data-tx>' + t.v + '</b> ' + t.u + '</span>' + ico(wide() ? 'right' : 'chev', 'chev') + '</span>'
         : '<span class="dev-rate"><span class="off">' + (d.blocked ? '已阻止' : '离线') + '</span>' + ico(wide() ? 'right' : 'chev', 'chev') + '</span>') +
-    '</button>' + (mergeRowHtml(d) || '<div hidden></div>') + (wide() ? '' : '<div class="fold"><div><div class="fold-in">' + (open || closing ? devBody(d) : '') + '</div></div></div>') +
+    '</button>' + ((!focus && mergeRowHtml(d)) || '<div hidden></div>') +
+    (wide() ? '' : '<div class="fold"' + (open ? '' : ' inert') + '><div><div class="fold-in">' +
+      (open || closing ? devBody(d) : '') + '</div></div></div>') +
   '</article>';
 }
 /* 「在用」= 此刻按实时速率排出来的应用(后端 conntrack 平滑); 没有实时数据时退回 DPI 的"最近识别" */
@@ -1041,8 +1125,12 @@ function devSide() {
   var d = devBy(S.sel);
   if (!d) return '<div class="glass empty">点左侧的设备查看和调整规则</div>';
   var macEsc = esc(d.mac);
-  return '<div class="glass swap" data-side="' + macEsc + '"><div class="side-head"><span class="av">' + d.icon + '<span class="dot ' + (d.blocked ? 'blocked' : d.online ? 'online' : 'offline') + '"></span></span><div style="min-width:0"><div class="t">' + esc(d.name) + '</div><div class="s mono">' + esc(d.ip || '—') + ' · ' + macEsc + '</div></div></div>' +
-    '<div style="padding:10px 14px 12px" class="dev-name">' + (badges(d) || '<span class="badge b-ok">无规则</span>') + '</div>' + (mergeRowHtml(d) || '<div hidden></div>') + devBody(d) + '</div>';
+  var outside = focusLayout() && !visibleDevs().some(function (row) { return row.mac === d.mac; });
+  return '<div class="glass swap" data-side="' + macEsc + '"><div class="side-head"><span class="av">' + d.icon + '<span class="dot ' + (d.blocked ? 'blocked' : d.online ? 'online' : 'offline') + '"></span></span>' +
+    '<div class="side-identity" style="min-width:0"><div class="t">' + esc(d.name) + '</div>' +
+    '<div class="s mono">' + esc(d.ip || '—') + ' · ' + macEsc + '</div>' +
+    (outside ? '<div id="outside-filter" role="status">当前设备不在筛选结果中</div>' : '') + '</div></div>' +
+    '<div style="padding:10px 14px 12px" class="dev-name">' + (badges(d) || '<span class="badge b-ok">无规则</span>') + '</div>' + ((!focusLayout() && mergeRowHtml(d)) || '<div hidden></div>') + devBody(d) + '</div>';
 }
 /* 列表顺序冻结: 有卡片展开着 / 刚在列表里点过 / 刚做完操作的几秒内, 已在屏幕上的卡片保持原来的先后,
  * 新出现的排到后面。此前封锁一台设备、改个名字, 下一次轮询它就按「在线 / 封锁 / 名字」重排跳到别处,
@@ -1102,9 +1190,17 @@ function devListHtml() {
   }
   if (!S.devLoaded) return '<div class="skel"></div><div class="skel"></div><div class="skel"></div>';
   var all = displayOrder(visibleDevs());
+  // Only seed a split preview once it has a real, visible first row.
+  if (window.__HNC_MOCK_PREVIEW__ && wide() && all.length && !S.sel) S.sel = all[0].mac;
   var onCnt = S.devices.filter(function (d) { return d.online; }).length;
   var noOnline = (S.hotspot.active === false && !simOn()) || onCnt === 0;
   if (all.length) return (noOnline && !S.q ? devStandbyHostBtnHtml(true) : '') + all.map(devCard).join('');
+  if (focusLayout()) {
+    if (S.q.trim()) return focusRosterEmpty('没有匹配的设备', '清除搜索', 'cancel-search');
+    if (S.devices.length && (S.filter !== 'all' || (S.qpill && S.qpill !== 'all'))) {
+      return focusRosterEmpty('没有符合筛选条件的设备', '显示全部设备', 'show-all');
+    }
+  }
   var msg = S.hotspot.active === false && !simOn() ? '热点未开启 · 在线设备会显示在这里' : S.q ? '没有匹配的设备，换个关键词试试' : S.filter === 'offline_rules' ? '没有留着规则的离线设备' : '暂无设备 · 连接热点后会出现在这里';
   return '<div class="glass empty">' + msg + (noOnline && !S.q ? devStandbyHostBtnHtml(false) : '') + '</div>';
 }
@@ -1190,28 +1286,22 @@ function renderOffloadBanner() {
     $('.bm', el).textContent = status.hint || '请核对实际限速状态';
   }
 }
-function renderDevices(anim1) {
-  var isSim = simOn();
-  var l = S.live || {}, on = (S.hotspot.active === false && !isSim) ? 0 : S.devices.filter(function (d) { return d.online; }).length;
-  var heroOff = S.hotspot.active === false && !isSim;
-  var heroSt = S.hotspot.active === false ? (isSim ? '模拟在线' : '热点关') : '在线';
-  var heroOn = heroOff ? 0 : Math.max(on, S.hotspot.active === false ? 0 : num(l.online, on));
-  var hsFlows = devHotspotFlows();
+function deviceToolRows() {
+  return {
+    tpl: '<button type="button" class="row folded-tool" data-act="tpl">' + gi('blue', 'copy') + '<span class="tx"><span class="t">规则模板</span></span>' + ico('right') + '</button>',
+    health: '<button type="button" class="row folded-tool" data-act="quick-health">' + gi('green', 'check') + '<span class="tx"><span class="t">省电体检</span></span>' + ico('right') + '</button>',
+    whitelist: '<div class="row">' + gi('green', 'home') + '<span class="tx"><div class="t">白名单模式</div><div class="s">仅允许白名单内的设备联网（在设备卡里把设备加入白名单）</div></span>' + (S.cfgError || typeof S.cfg.whitelist_mode !== 'boolean' ? '<button class="linkish" data-act="cfg-retry">状态未确认 · 重读</button>' : toggle(S.cfg.whitelist_mode === true, 'data-act="wl-mode" aria-label="白名单模式"')) + '</div>',
+    hotspot: '<button type="button" class="row" data-tool="hotspot">' + gi('blue', 'wifi') + '<span class="tx"><span class="t">USB 共享与热点性能</span></span>' + ico('right') + '</button>',
+    refresh: '<button class="row" data-act="refresh">' + gi('blue', 'refresh') + '<span class="tx"><div class="t">刷新设备列表</div><div class="s">重新扫描热点连接设备</div></span><span class="hint-a">刷新</span></button>',
+    rules: '<button class="row" data-act="clear-all">' + gi('orange', 'trash') + '<span class="tx"><div class="t">暂时撤销运行中的规则</div><div class="s">保留配置，10 分钟后可自动恢复</div></span><span class="hint-a warn">撤销</span></button>',
+    offline: '<button class="row" data-act="clean-offline">' + gi('orange', 'trash') + '<span class="tx"><div class="t">清理离线设备</div><div class="s">只处理当前筛选的非模拟离线设备，默认仅本页隐藏</div></span><span class="hint-a warn">清理</span></button>',
+    release: '<button class="row" data-act="release">' + gi('red', 'power') + '<span class="tx"><div class="t">释放并重启资源</div><div class="s">危险操作：清 tc / iptables 后自动拉起后端</div></span><span class="hint-a danger">重启</span></button>'
+  };
+}
+function standardDeviceControls(on) {
   var fl = FILTERS.filter(function (f) { return f[0] === S.filter; })[0] || FILTERS[0];
-  var h = '<div class="wrap' + (wide() ? ' dev-split' : '') + '"><div class="wrap" style="margin:0;max-width:none">' + bridgeBanner() + '<div id="sim-bn" style="display:contents">' + simBannerHtml() + '</div>' +
-    '<div class="banner warn" id="offload-banner" hidden><span class="bi"><b>!</b></span><div style="min-width:0"><div class="bt">检测到硬件 offload 正在转发流量</div><div class="bm">系统的 BPF tether offload 可能绕过 tc，导致限速偏松。若限速失灵，可在系统设置里关闭热点硬件加速，或重开一次热点。</div></div><button class="bx" data-act="offload-dismiss" aria-label="忽略">×</button></div>' +
-    '<section class="net-overview glass" aria-label="热点概览">' +
-    '<div class="net-head"><span class="net-online"><i id="h-dot" class="breathe' + (heroOff ? ' off' : '') + '"></i><span id="h-state">' + heroSt + '</span> <b id="h-on">' + heroOn + '</b><span>/ <span id="h-total">' + Math.max(S.devices.length, num(l.total, S.devices.length)) + '</span> 台 · <span id="list-hs-flows">' + hsFlows + '</span> 连接</span></span>' +
-    '<span class="fresh" id="fresh"></span></div>' +
-    '<div class="net-rates">' + ['dn', 'up'].map(function (key) {
-      return '<div><span class="net-label"><svg width="17" height="17" viewBox="0 0 20 20" aria-hidden="true"><path d="M10 3v14M4 11l6 6 6-6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>' + (key === 'dn' ? '下行' : '上行') + '</span>' +
-        '<div class="net-readout"><b class="num" id="h-' + key + '">—</b> <small>MB/s</small></div></div>';
-    }).join('') + '</div>' +
-    '<svg class="net-chart" id="spark" role="img" aria-label="近期上下行速率曲线"></svg>' +
-    '<div id="hero-spark-hud"></div>' +
-    '<div class="net-feedback"><div id="hero-limiter-slot">' + activeLimiterBarHtml() + '</div>' +
-    '<div id="v6-dev-strip-mount">' + (typeof v6DevicesStripHtml === 'function' ? v6DevicesStripHtml() : '') + '</div></div></section>' +
-    '<section class="device-console glass" data-optic="off" aria-label="设备列表与筛选"><div class="device-heading"><h2>设备列表</h2>' +
+  var tools = deviceToolRows();
+  return '<section class="device-console glass" data-optic="off" aria-label="设备列表与筛选"><div class="device-heading"><h2>设备列表</h2>' +
       '<div class="device-actions"><button type="button" class="press' + (S.batch ? ' on' : '') + '" data-act="batch">' + (S.batch ? '退出' : '批量') + '</button>' +
       '<button type="button" class="press direct-tool" data-act="tpl">模板</button>' +
       '<button type="button" class="press direct-tool" data-act="quick-health" aria-label="省电体检">体检</button>' +
@@ -1223,23 +1313,141 @@ function renderDevices(anim1) {
     '<div class="device-tally" aria-live="polite"><span id="list-on">' + on + '</span> 在线 · <span id="list-count">' + devListCount() + '</span></div></section>' +
     '<div class="glass gops' + (S.open.gops ? ' open' : '') + '" id="gops">' +
       '<div class="fold"><div><div class="fold-in rows">' +
-        '<button type="button" class="row folded-tool" data-act="tpl">' + gi('blue', 'copy') + '<span class="tx"><span class="t">规则模板</span></span>' + ico('right') + '</button>' +
-        '<button type="button" class="row folded-tool" data-act="quick-health">' + gi('green', 'check') + '<span class="tx"><span class="t">省电体检</span></span>' + ico('right') + '</button>' +
-        '<div class="row">' + gi('green', 'home') + '<span class="tx"><div class="t">白名单模式</div><div class="s">仅允许白名单内的设备联网（在设备卡里把设备加入白名单）</div></span>' + (S.cfgError || typeof S.cfg.whitelist_mode !== 'boolean' ? '<button class="linkish" data-act="cfg-retry">状态未确认 · 重读</button>' : toggle(S.cfg.whitelist_mode === true, 'data-act="wl-mode" aria-label="白名单模式"')) + '</div>' +
-        '<button type="button" class="row" data-tool="hotspot">' + gi('blue', 'wifi') + '<span class="tx"><span class="t">USB 共享与热点性能</span></span>' + ico('right') + '</button>' +
-        '<button class="row" data-act="refresh">' + gi('blue', 'refresh') + '<span class="tx"><div class="t">刷新设备列表</div><div class="s">重新扫描热点连接设备</div></span><span class="hint-a">刷新</span></button>' +
-        '<button class="row" data-act="clear-all">' + gi('orange', 'trash') + '<span class="tx"><div class="t">暂时撤销运行中的规则</div><div class="s">保留配置，10 分钟后可自动恢复</div></span><span class="hint-a warn">撤销</span></button>' +
-        '<button class="row" data-act="clean-offline">' + gi('orange', 'trash') + '<span class="tx"><div class="t">清理离线设备</div><div class="s">只处理当前筛选的非模拟离线设备，默认仅本页隐藏</div></span><span class="hint-a warn">清理</span></button>' +
-        '<button class="row" data-act="release">' + gi('red', 'power') + '<span class="tx"><div class="t">释放并重启资源</div><div class="s">危险操作：清 tc / iptables 后自动拉起后端</div></span><span class="hint-a danger">重启</span></button>' +
-      '</div></div></div></div>' +
-    (S.batch ? '<div class="glass batchbar swap"><div class="top"><span>已选 <b class="num" id="picked-n">' + Object.keys(S.picked).length + '</b> 台</span><button class="hint-a" data-act="b-all">全选</button><button class="hint-a" data-act="b-none">清空</button><button class="hint-a" data-act="batch">退出</button></div>' +
+      tools.tpl + tools.health + tools.whitelist + tools.hotspot + tools.refresh + tools.rules + tools.offline + tools.release +
+      '</div></div></div></div>';
+}
+// 跨分屏、切换右栏、暂时被搜索隐藏时，原来的控件会离开 DOM。
+// 仅暂存已编辑的数字框和手选的配额动作。权限、按钮、提示和未编辑值始终用新表单。
+var parkedDeviceEdits = new Map();
+function deviceEditorKey(d) {
+  // The live editor belongs to this MAC. A busy response can refresh
+  // devices without an IP and must preserve the unsent fields for retry.
+  // A parked editor additionally needs an exact address match on return.
+  return JSON.stringify(['editor', d.mac, !!d.sim, !!S.cfg.sim_enabled, d.mergedInto || '', d.mergedFrom || '']);
+}
+function deviceDraftValid(d, edit) {
+  return d && edit.origin === deviceEditorKey(d) && edit.address === (d.ip || '') && edit.gen === api.writeGen &&
+    !api.writeInFlight && !S.busy[d.mac] && S.connected !== false && !S.logoutNotice &&
+    !S.devicesStale && !S.rulesStale;
+}
+function deviceDraftGroups(body, readEdits) {
+  var groups = new Map();
+  $$('.bw-ctrl, [data-foldkey^="dly-"], [data-foldkey^="q-"], [data-applim] .appq', body).forEach(function (section) {
+    var app = section.getAttribute('data-app');
+    if (app && S.appLimitsStale) return;
+    var key = app ? 'app:' + app : section.getAttribute('data-foldkey') || 'bandwidth';
+    var inputs = $$('input[type=number]', section);
+    var quota = $('[data-q-saved]', section), saved = quota && quota.getAttribute('data-q-saved');
+    var action = quota && $('[data-seg="q-act"] button.on', section);
+    var choice = action && action.getAttribute('data-v');
+    if (choice === (saved === 'block' ? 'block' : 'throttle')) choice = null;
+    var fields = inputs.filter(function (input) {
+      return !input.disabled && (!readEdits || (input.getAttribute('data-dirty') === '1' &&
+        input.getAttribute('data-dirty-base') === input.defaultValue && input.value !== input.defaultValue));
+    });
+    if (readEdits && !fields.length && !choice) return;
+    // 下行和上行会一起提交。即便只编辑了下行，若上行的规则已更新也不能沿用旧草稿。
+    var baseline = JSON.stringify([saved, inputs.map(function (input) {
+      return [input.getAttribute('data-f'), input.defaultValue, input.disabled];
+    })]);
+    groups.set(key, { baseline: baseline, fields: fields, choice: choice });
+  });
+  return groups;
+}
+function retainDeviceDrafts(root) {
+  var changing = root.id === 'p-devices' && root.firstElementChild && !!$('#dev-side', root) !== wide();
+  var preferred = '';
+  $$('.dev-body', root).forEach(function (body) {
+    var owner = body.closest('[data-dev], [data-side]');
+    if (!owner) return;
+    var mac = owner.getAttribute('data-side') || owner.getAttribute('data-dev');
+    if (!owner.hasAttribute('data-side') && !S.open[mac]) return;
+    var edit = { origin: body.getAttribute('data-mkey'), address: body.getAttribute('data-editor-address'),
+      gen: api.writeGen, source: body };
+    if (!deviceDraftValid(devBy(mac), edit)) return;
+    edit.groups = deviceDraftGroups(body, true);
+    if (!edit.groups.size) return;
+    parkedDeviceEdits.set(mac, edit);
+    if (!preferred || body.contains(document.activeElement)) preferred = mac;
+  });
+  if (changing && preferred && wide()) S.sel = preferred;
+  parkedDeviceEdits.forEach(function (edit, mac) {
+    if (!deviceDraftValid(devBy(mac), edit)) parkedDeviceEdits.delete(mac);
+    else if (changing && !wide()) S.open[mac] = true;
+  });
+}
+function restoreDeviceDrafts(root) {
+  parkedDeviceEdits.forEach(function (edit, mac) {
+    if (!deviceDraftValid(devBy(mac), edit)) { parkedDeviceEdits.delete(mac); return; }
+    var selector = wide() ? '[data-side="' : '[data-dev="';
+    var body = $(selector + cssEscMac(mac) + '"] .dev-body', root);
+    if (body) parkedDeviceEdits.delete(mac);
+    if (body === edit.source) return;
+    if (!body) {
+      // 不保留已移除的整张卡片（以及其中的其他设备信息）。
+      edit.source = null;
+      edit.groups.forEach(function (group) {
+        group.fields.forEach(function (input) { if (!input.isConnected) input.remove(); });
+      });
+      return;
+    }
+    if (body.getAttribute('data-mkey') !== edit.origin) return;
+    var current = deviceDraftGroups(body, false);
+    edit.groups.forEach(function (old, key) {
+      var fresh = current.get(key);
+      if (!fresh || fresh.baseline !== old.baseline) return;
+      old.fields.forEach(function (input) {
+        if (input.isConnected || input.getAttribute('data-dirty') !== '1') return;
+        var target = fresh.fields.find(function (item) { return item.getAttribute('data-f') === input.getAttribute('data-f'); });
+        if (!target || target.hasAttribute('data-dirty')) return;
+        morphAttrs(input, target);
+        target.replaceWith(input);
+      });
+      if (old.choice) $$('[data-seg="q-act"] button', body).forEach(function (button) {
+        button.classList.toggle('on', button.getAttribute('data-v') === old.choice);
+      });
+    });
+  });
+}
+function renderDevices(anim1) {
+  retainDeviceDrafts($('#p-devices'));
+  var isSim = simOn();
+  var l = S.live || {}, on = (S.hotspot.active === false && !isSim) ? 0 : S.devices.filter(function (d) { return d.online; }).length;
+  var heroOff = S.hotspot.active === false && !isSim;
+  var heroSt = S.hotspot.active === false ? (isSim ? '模拟在线' : '热点关') : '在线';
+  var heroOn = heroOff ? 0 : Math.max(on, S.hotspot.active === false ? 0 : num(l.online, on));
+  var hsFlows = devHotspotFlows();
+  var focus = focusLayout();
+  var h = '<div class="wrap' + (wide() ? ' dev-split' : '') + '"><div class="wrap" style="margin:0;max-width:none">' + bridgeBanner() + '<div id="sim-bn" style="display:contents">' + simBannerHtml() + '</div>' +
+    '<div class="banner warn" id="offload-banner" hidden><span class="bi"><b>!</b></span><div style="min-width:0"><div class="bt">检测到硬件 offload 正在转发流量</div><div class="bm">系统的 BPF tether offload 可能绕过 tc，导致限速偏松。若限速失灵，可在系统设置里关闭热点硬件加速，或重开一次热点。</div></div><button class="bx" data-act="offload-dismiss" aria-label="忽略">×</button></div>' +
+    '<section class="' + (focus ? 'focus-monitor' : 'net-overview glass') + '" aria-label="热点概览">' +
+    '<div class="net-head"><span class="net-online"><i id="h-dot" class="breathe' + (heroOff ? ' off' : '') + '"></i><span id="h-state">' + heroSt + '</span> <b id="h-on">' + heroOn + '</b><span>/ <span id="h-total">' + Math.max(S.devices.length, num(l.total, S.devices.length)) + '</span> 台 · <span id="list-hs-flows">' + hsFlows + '</span> 连接</span></span>' +
+    '<span class="fresh" id="fresh"></span></div>' +
+    '<div class="net-rates">' + ['dn', 'up'].map(function (key) {
+      return '<div><span class="net-label"><svg width="17" height="17" viewBox="0 0 20 20" aria-hidden="true"><path d="M10 3v14M4 11l6 6 6-6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>' + (key === 'dn' ? '下行' : '上行') + '</span>' +
+        '<div class="net-readout"><b class="num" id="h-' + key + '">—</b> <small>MB/s</small></div></div>';
+    }).join('') + '</div>' +
+    '<svg class="net-chart" id="spark" role="img" aria-label="近期上下行速率曲线"' + (motionTheme() === 'liquid' ? ' tabindex="0" aria-describedby="hero-spark-hud" aria-keyshortcuts="ArrowLeft ArrowRight Home End"' : '') + '></svg>' +
+    '<div id="hero-spark-hud"></div>' +
+    '<div class="net-feedback"><div id="hero-limiter-slot">' + activeLimiterBarHtml() + '</div>' +
+    '<div id="v6-dev-strip-mount">' + (typeof v6DevicesStripHtml === 'function' ? v6DevicesStripHtml() : '') + '</div></div></section>' +
+    // Keep #dev-list in a stable keyed parent. A layout change must not
+    // replace the device editors or lose their pending values.
+    '<div class="roster-frame"><div id="roster" class="' + (focus ? 'focus-surface focus-roster' : 'standard-roster') + '">' +
+    (focus ? focusDeviceControls(on) : standardDeviceControls(on)) +
+    (S.batch ? '<div class="glass batchbar swap"><div class="top"><span>已选 <b class="num" id="picked-n">' + Object.keys(S.picked).length + '</b> 台' + (focus ? '<small id="picked-hidden"></small>' : '') + '</span><button class="hint-a" data-act="b-all">全选</button><button class="hint-a" data-act="b-none">清空</button><button class="hint-a" data-act="batch">退出</button></div>' +
       '<div class="btns"><button class="btn sec press" data-act="b-tpl">应用模板</button><button class="btn sec press" data-act="b-clear">清除限速</button><button class="btn sec press" data-act="b-cdelay">清除延迟</button><button class="btn dan press" data-act="b-block">加黑</button><button class="btn ok press" data-act="b-unblock">解黑</button></div></div>' : '') +
-    '<div class="dev-list' + (S.batch ? ' batch' : '') + '" id="dev-list">' + devListHtml() + '</div></div>' +
+    '<div class="dev-list' + (S.batch ? ' batch' : '') + '" id="dev-list">' + devListHtml() + '</div></div></div></div>' +
     (wide() ? '<div class="dev-side" id="dev-side">' + devSide() + '</div>' : '') + '</div>';
   var p = $('#p-devices');
   // 已有内容时就地更新(批量模式切换 / 过滤 / 重连): 不丢滚动位置和展开状态, 不重放入场动画
   if (!anim1 && p.firstElementChild) morph(p, h); else p.innerHTML = h;
+  restoreDeviceDrafts(p);
   watchDeviceRows(); syncDirtyBwControls(p);
+  if (plotSizeObserver) {
+    plotSizeObserver.disconnect();
+    if (motionTheme() === 'liquid') plotSizeObserver.observe($('#spark',p));
+  }
   placeSegs(p); paintHero(false); drawSpark(); paintFresh(); renderOffloadBanner(); paintOnlineHours();
   if (anim1) stagger($('.wrap .wrap', p));
 }
@@ -1271,6 +1479,7 @@ function syncDirtyBwControls(root) {
   });
 }
 function clearDevDirty(mac, subset) {
+  if (mac) parkedDeviceEdits.delete(mac); else parkedDeviceEdits.clear();
   var sel = mac ? cssEscMac(mac) : '';
   var els = sel ? $$('.dev[data-dev="' + sel + '"], [data-side="' + sel + '"]') : [];
   if (els.length) {
@@ -1314,10 +1523,15 @@ function renderDevList(animate, options) {
     previous.forEach(function (c) { if (c._moveRow) { c._moveRow.cancel(); c._moveRow = null; } });
   }
   // 卡片元素复用 → 正在输入的框、焦点、光标位置天然保留(此前整表 innerHTML 要先快照再还原)
-  morph(list, devListHtml()); watchDeviceRows(); syncDirtyBwControls(list); placeSegs(list); paintOnlineHours(); paintSimBanner();
+  var sd = wide() && $('#dev-side');
+  retainDeviceDrafts(sd || list);
+  morph(list, devListHtml());
+  if (sd) morph(sd, devSide());
+  restoreDeviceDrafts(sd || list);
+  watchDeviceRows(); syncDirtyBwControls(list); placeSegs(list); paintOnlineHours(); paintSimBanner();
   var lo = $('#list-on'); if (lo) lo.textContent = S.devicesStale || S.rulesStale || !S.devLoaded ? '—' : (S.hotspot.active === false && !simOn()) ? 0 : S.devices.filter(function (d) { return d.online; }).length;
   var lf = $('#list-hs-flows'); if (lf) lf.textContent = devHotspotFlows();
-  if (wide()) { var sd = $('#dev-side'); if (sd) { morph(sd, devSide()); syncDirtyBwControls(sd); placeSegs(sd); } }
+  if (sd) { syncDirtyBwControls(sd); placeSegs(sd); }
   if (animate) { stagger(list); return; }
   if (flip) {
     var rows = $$('#dev-list > .dev'), changed = rows.length !== previous.length ||
@@ -1367,6 +1581,15 @@ function paintHero(tw) {
   }
   paintLimiterBar();
 }
+// The wide detail column and the chart can settle at different times.
+// Respond to the actual drawing area, including a previously hidden pane,
+// without waiting for a network sample or redrawing on every scroll.
+var plotSizeObserver = typeof ResizeObserver === 'function' && new ResizeObserver(function (entries) {
+  var el = entries[0] && entries[0].target;
+  if (!el || !el.isConnected || !el.firstElementChild || motionTheme() !== 'liquid') return;
+  var box = el.viewBox.baseVal, w = el.clientWidth, h = el.clientHeight;
+  if (w >= 60 && h >= 32 && (box.width !== w || box.height !== h)) drawSpark();
+});
 // 上行缺样时只画仍连续的部分，空窗不可当作零速率。不同刷新间隔下只标样本数。
 function drawSpark() {
   var el = $('#spark'), hud = $('#hero-spark-hud');
@@ -1374,9 +1597,15 @@ function drawSpark() {
   var rx = S.spark, tx = S.sparkTx || [];
   if (!S.connected || S.ratesStale || S.devicesStale || (S.live && S.live.devices_available === false) || rx.length < 2) {
     el.textContent = '';
+    el.setAttribute('data-unavailable','');
+    el.removeAttribute('data-scrub');
+    el.setAttribute('role','img');
+    ['aria-valuenow','aria-valuemin','aria-valuemax','aria-valuetext'].forEach(function (key) { el.removeAttribute(key); });
     hud.textContent = rx.length < 2 && S.connected && !S.ratesStale && !S.devicesStale && S.live && S.live.devices_available !== false ? '等待连续采样' : '速率曲线暂不可用';
     return;
   }
+  // An empty SVG must be measurable before the first path is inserted.
+  el.removeAttribute('data-unavailable');
   // Themes receive the same ordered samples. Missing readings stay unavailable.
   var view = { default: window.HNCPrecision, cyber: window.HNCCyber,
     frosted: window.HNCFrosted, liquid: window.HNCLiquid }[motionTheme()];
@@ -1446,7 +1675,18 @@ function patchRates() {
       setReading($('[data-quota-pct]', box), '配额 ' + Math.round(quotaPct(d.quota)) + '%');
     }
   }
+  function patchActivity(line, d) {
+    if (!line) return;
+    if (line.getAttribute('data-apps') === 'compact') {
+      setReading(line, focusDeviceCaption(d));
+      return;
+    }
+    var html = appsLine(d);
+    patchMarkup(line, html);
+    if (line.hidden !== !html) line.hidden = !html;
+  }
   function patchDetail(box, d) {
+    patchActivity($('[data-device-evidence]', box), d);
     var el = $('[data-fg-now]', box);
     if (el) patchMarkup(el, fgNowHtml(d));
     var q = d.quota && document.getElementById('quota-progress-' + d.mac);
@@ -1472,12 +1712,7 @@ function patchRates() {
       rollNum($('[data-rx]', c), bps(d.rx), c._rateVisible);
       rollNum($('[data-tx]', c), bps(d.tx), c._rateVisible);
     }
-    var al = $('[data-apps]', c);
-    if (al) {
-      var h = appsLine(d);
-      patchMarkup(al, h);
-      if (al.hidden !== !h) al.hidden = !h;
-    }
+    patchActivity($('[data-apps]', c), d);
     patchBadge(c, d);
     if (S.open && S.open[d.mac]) patchDetail(c, d);
   });

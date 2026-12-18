@@ -20,7 +20,7 @@
     stiffness:   ['弹簧刚度',.3,2,.05,1],
     damping:     ['阻尼系数',.3,2,.05,1],
     stretch:     ['透镜形变',0,2,.05,1],
-    zoom:        ['透镜放大',1,1.25,.01,1.08]
+    zoom:        ['透镜放大',1,1.25,.01,HNCMotion.get().zoom]
   };
   const themes = {liquid:'液态玻璃',frosted:'经典毛玻璃',default:'极简精密',cyber:'赛博机甲',alpha2:'初代玻璃 · Alpha 2'};
   const recipes = {pure:'纯透无框',prism:'棱镜色散',dew:'凝脂水滴'};
@@ -63,9 +63,16 @@
           <button id="lab-alpha2">切到初代玻璃</button>
           <button id="lab-liquid">切回液态玻璃</button>
         </div>
+        <div id="lab-layout" class="lab-pair lab-choice" role="group" aria-label="液态玻璃布局">
+          <button data-layout-pick="standard">标准布局</button>
+          <button data-layout-pick="focus">聚焦布局</button>
+        </div>
         <div class="lab-pair lab-choice" id="lab-scope" role="group" aria-label="玻璃范围">
           <button data-scope="controls">分层玻璃<small>仅导航与控件</small></button>
           <button data-scope="full">全域玻璃<small>内容面板与控件</small></button>
+        </div>
+        <div class="wall-state" id="lab-wall-state" data-wall-state hidden>
+          <span aria-live="polite"></span><button data-clear-wall></button>
         </div>
         <div id="lab-soften" hidden>
           <label for="lab-wall-blur">壁纸模糊 <output id="lab-wall-px" for="lab-wall-blur"></output><small>手动值各主题共用</small></label>
@@ -80,6 +87,7 @@
         </div>
         <div class="lab-pair"><button id="lab-pause">暂停数据</button><button id="lab-clear">重置模拟数据</button></div>
         <p id="lab-risk" hidden>将清除本次模拟修改并重新载入。<button id="lab-confirm">确认重置</button></p>
+        <button id="lab-fold">截图时收起调试按钮<small>回到页首，点 HNC 恢复</small></button>
       </section>
       <section id="lab-optics" hidden><button id="lab-inspect">在壁纸上拖动试镜</button>${names.slice(0,13).map(parameter).join('')}</section>
       <section id="lab-motion" hidden>${names.slice(13).map(parameter).join('')}</section>
@@ -167,7 +175,11 @@
     const style=motionTheme();
     const name=style==='liquid'?scopes[scope()]+'玻璃':style==='alpha2'?'初代玻璃':themes[style];
     el('current').textContent=' · '+name;
-    el('scope').hidden=style!=='liquid';
+    el('scope').hidden=el('layout').hidden=style!=='liquid';
+    panel.querySelectorAll('[data-layout-pick]').forEach(button=>{
+      button.setAttribute('aria-pressed',String(button.dataset.layoutPick===html.dataset.layout));
+    });
+    syncWallState();
     for (const button of panel.querySelectorAll('[data-scope]')) {
       button.setAttribute('aria-pressed',String(button.dataset.scope===scope()));
     }
@@ -297,7 +309,7 @@
     const active=motionTheme(), liquid=active==='liquid';
     el('style').value=active;syncMode();el('recipe').value=S.lgVariant;
     el('recipe').hidden=el('recipe').disabled=!liquid;
-    el('soften').hidden=liquid;
+    el('soften').hidden=false;
     el('alpha2').hidden=active==='alpha2';
     el('liquid').hidden=liquid;el('inspect').disabled=!liquid;
     syncWallpaper();
@@ -333,7 +345,7 @@
     stopRecord('面板提前打开，本次自测已取消。');
     panel.hidden=false;el('risk').hidden=true;tab(group);el('close').focus({preventScroll:true});
     appearanceObserver.observe(html,{attributes:true,attributeFilter:[
-      'data-theme','data-theme-mode','data-lg-scope','data-style','data-glass','data-wp-ready'
+      'data-theme','data-theme-mode','data-lg-scope','data-layout','data-style','data-glass','data-wp-ready'
     ]});
   }
   const appearanceObserver=new MutationObserver(()=>{
@@ -346,6 +358,28 @@
     panel.hidden=true;trigger.focus({preventScroll:true});trigger.blur();
   }
   trigger.addEventListener('click',open);
+  // A temporary review aid. Keep the preview marker on the brand and
+  // always start with an explicit Debug button on the next load.
+  const logo = document.querySelector('.header .brand');
+  el('fold').onclick = () => {
+    close();
+    trigger.dataset.folded = '1';
+    logo.setAttribute('aria-label','HNC · 演示数据 · 恢复视觉调试');
+    logo.setAttribute('title',trigger.title);
+    logo.setAttribute('role','button');
+    logo.tabIndex = 0;
+    if (window.HNCOptics) HNCOptics.rebind(true);
+  };
+  function restoreDebug(e) {
+    if (!trigger.dataset.folded || e.type==='keydown' && ![' ','Enter'].includes(e.key)) return;
+    e.preventDefault();
+    delete trigger.dataset.folded;
+    for (const key of ['title','aria-label','role','tabindex']) logo.removeAttribute(key);
+    if (window.HNCOptics) HNCOptics.rebind(true);
+    open();
+  }
+  logo.addEventListener('click',restoreDebug);
+  logo.addEventListener('keydown',restoreDebug);
   el('close').onclick=close;
   document.addEventListener('keydown',e=>{
     if(e.key==='Escape'&&!panel.hidden){ e.preventDefault();e.stopImmediatePropagation();close(); }
@@ -353,6 +387,8 @@
   panel.addEventListener('click',e=>{
     e.stopPropagation();
     if(e.target.dataset.group) tab(e.target.dataset.group);
+    if(e.target.dataset.layoutPick){setLgLayout(e.target.dataset.layoutPick);sync()}
+    if(e.target.hasAttribute('data-clear-wall')){toggleClearLook();sync()}
   });
   const landscapeDock=matchMedia('(min-width:600px) and (max-height:540px)');
   function dockLabel(){
@@ -452,6 +488,7 @@
   el('upload').onclick=()=>wp.click();
   function probe(value) {
     if(value==='custom'&&!S.wpCustom){sync();wp.click();return}
+    if(value!==S.wpId)lastClearLook=null;
     clearProbe();
     if(value==='custom' || presetIds.has(value)) {
       S.wpId=value;
@@ -504,7 +541,8 @@
     try{read(JSON.parse(await file.text()))}catch(_){status('无法读取，请选取导出的 JSON')}
   };
   el('default').onclick=()=>{
-    values=defaults();setLgVariant(window.__HNC_PREVIEW_VARIANT__||'prism');setGlassTint(38);
+    values=defaults();setLgVariant(window.__HNC_PREVIEW_VARIANT__||'prism');
+    setGlassTint(Number((window.__HNC_BOOT_PREFS__||{})['hnc6.glass_tint'] || '38'));
     paint();sync();status('已恢复光学与动效参数');
   };
   // Temporarily hide the app, keeping its actual wallpaper, optical program,

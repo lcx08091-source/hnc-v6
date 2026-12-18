@@ -1501,7 +1501,7 @@
 /* 分组设置与外观选择器 */
 .set-top-bar{display:grid;grid-template-columns:minmax(0,1fr);gap:8px;margin-bottom:4px}
 .set-top-bar>*{min-width:0;max-width:100%}
-.set-top-bar .search input{width:0;text-overflow:ellipsis}
+.settings-query input{width:0;text-overflow:ellipsis}
 .set-top-bar .seg button{min-width:0;white-space:normal;word-break:keep-all;height:auto;min-height:36px;line-height:1.22;padding:2px 4px}
 .set-top-meta{display:flex;align-items:center;justify-content:space-between;padding:0 6px;gap:8px}
 .set-top-meta .linkish{flex:none}

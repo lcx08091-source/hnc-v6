@@ -245,7 +245,16 @@ const cases = {
     for (const fp of walk(webDir)) {
       const rel = path.relative(root, fp);
       const src = fs.readFileSync(fp, 'utf8');
-      const txt = fp === mainjs ? src.replace(factory, '') : src;
+      let txt = fp === mainjs ? src.replace(factory, '') : src;
+      if (path.basename(fp) === 'stats.js') {
+        const marker = '<input class="fd-scrub" type="range" min="0"';
+        const plot = extract(src, 'focusTimeline');
+        eq(plot.split(marker).length, 2, '统计时间游标必须归属流量图');
+        const binding = extract(src.replace('(function bindUsageTimeline', 'function bindUsageTimeline'), 'bindUsageTimeline');
+        eq(binding.includes("classList.contains('fd-scrub')"), true, '只处理统计游标');
+        eq(/\b(?:api|fetch|req|saveConfig|busyWhile|localStorage|LS)\b/.test(binding), false, '选择采样点不执行管控或持久化');
+        txt = txt.replace(plot, plot.replace(marker, ''));
+      }
       if (/<input[^>]*\btype\s*=\s*["']?range\b|\.type\s*=\s*["']range["']|\.setAttribute\(\s*['"]type['"]\s*,\s*['"]range['"]/i.test(txt)) hits.push(rel + ':range');
       for (const match of txt.matchAll(/\bappearanceRange\s*\(([^)]*)\)/g)) {
         const [key, , , limit] = match[1].split(',').map(s => s.trim());
@@ -254,7 +263,7 @@ const cases = {
       if (txt.indexOf(legacyRangeCls) >= 0) hits.push(rel + ':' + legacyRangeCls);
       if (/\bfunction\s+glassTintInput\b/.test(txt)) hits.push(rel + ':glassTintInput');
     }
-    eq(hits, [], '外观工厂之外不得引入滑杆或旧事件');
+    eq(hits, [], '外观工厂与统计时间游标之外不得引入滑杆或旧事件');
     eq(calls.sort(), [['main.js','blur',24], ['main.js','dim',75], ['settings_panel.js','tint',100]], '外观滑杆来源、类型和上限');
     const {appearanceRange} = load(mainjs, ['appearanceRange']);
     for (const [,key,max] of calls) {

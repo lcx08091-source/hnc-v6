@@ -131,6 +131,19 @@
         }
       }
       vec3 rgb = mix(vec3(dot(c.rgb,luma)), c.rgb, lighting.x)*lighting.y;
+      // Tone-map only the background. Preserve midtone texture in the
+      // opening, and let the curved outer lip pick up the room as-is.
+      if (lighting.w != 0.) {
+        float white = step(0.,lighting.w);
+        float lum = clamp(dot(rgb,luma),0.,1.);
+        float risk = mix(lum,1.-lum,white);
+        float mask = smoothstep(.45,4.5,depth);
+        // A bright sky already backs dark ink well, and vice versa for
+        // night. Preserve those rays instead of tinting the whole sheet.
+        float bias = abs(lighting.w)*mask*(.12+.88*smoothstep(.18,.90,risk));
+        rgb = mix(rgb,vec3(white*c.a),bias);
+        rgb += (rgb-vec3(dot(rgb,luma)))*(.58*bias);
+      }
       color = vec4(clamp(rgb,vec3(0),vec3(c.a)),c.a)*coverage;
     }`;
 
@@ -192,7 +205,7 @@
     let off = 0;
     for (const item of items) {
       const { x,y,w,h,r=0,bevel=12,thickness=14,blur=2,refraction=1,curvature=1,
-        dispersion=.7,highlight=1,fresnel=1,saturation=1,brightness=1,
+        dispersion=.7,highlight=1,fresnel=1,saturation=1,brightness=1,exposure=0,
         energy=0,px=w/2,py=h/2,clipTop=0,clipBottom=height } = item;
       if (!(w>0 && h>0 && clipBottom>clipTop && x<width && x+w>0 && y<clipBottom && y+h>clipTop)) continue;
       const span = Math.min(w,h);
@@ -212,7 +225,7 @@
       data[off++] = saturation;
       data[off++] = brightness*transmission;
       data[off++] = Math.min(.077,.88*thickness*refraction/Math.max(w,h));
-      off++;
+      data[off++] = exposure;
       data[off++] = x+px;
       data[off++] = y+py;
       data[off++] = energy;
@@ -508,7 +521,16 @@
           c = vec4f(rgb+(light*weight*1.09+focus*lum)*energy*c.a,c.a);
         }
       }
-      let rgb = mix(vec3f(dot(c.rgb,luma)),c.rgb,v.light.x)*v.light.y;
+      var rgb = mix(vec3f(dot(c.rgb,luma)),c.rgb,v.light.x)*v.light.y;
+      if (v.light.w != 0.) {
+        let white = step(0.,v.light.w);
+        let lum = clamp(dot(rgb,luma),0.,1.);
+        let risk = mix(lum,1.-lum,white);
+        let mask = smoothstep(.45,4.5,depth);
+        let bias = abs(v.light.w)*mask*(.12+.88*smoothstep(.18,.90,risk));
+        rgb = mix(rgb,vec3f(white*c.a),bias);
+        rgb += (rgb-vec3f(dot(rgb,luma)))*(.58*bias);
+      }
       return vec4f(clamp(rgb,vec3f(0),vec3f(c.a)),c.a)*coverage;
     }`;
 

@@ -29,6 +29,7 @@
 .net-feedback .v6-dev-banner-r {font:550 12px/1.4 var(--font);color:var(--ink-brand);flex:none}
 .net-feedback .v6-dev-banner svg {width:13px;flex:none;color:var(--subtle)}
 .net-feedback .v6-dot {flex:none;box-shadow:none}
+.roster-frame,.standard-roster {display:contents}
 .device-console {position:relative;min-width:0;padding:6px 14px 2px;overflow:visible}
 .device-console.glass {overflow:visible}
 .device-console:has(.dd.open){z-index:8}
@@ -224,6 +225,9 @@
   gap:10px;align-items:center;min-height:52px;padding:10px 16px;text-align:left;
   color:var(--text-1);font:600 15px/1.4 var(--font)
 }
+/* Search changes the contents from icon to row. Keep the same button
+   as the touch target when its subtitle appears under the finger. */
+.tool-rack button > * {pointer-events:none}
 :root:not([data-accent]) #p-settings [data-tool=notify] > svg:first-child {color:var(--rf-fair)}
 :root:not([data-accent]) #p-settings [data-tool=hotspot] > svg:first-child {color:var(--rf-mint)}
 :root:not([data-accent]) #p-settings [data-tool=look] > svg:first-child {color:var(--rf-violet)}
@@ -402,7 +406,13 @@
 .sheet :is(.look-modes,.look-tones) :is([aria-pressed=true],[aria-checked=true]) {
   background:var(--card-solid);box-shadow:0 1px 4px #18294020;color:var(--ink-brand)
 }
-.sheet .look-scope {--choices:2}
+.sheet .look-scope,.sheet .look-layout {--choices:2}
+.wall-state {
+  display:flex;gap:8px;align-items:center;justify-content:space-between;
+  font:500 12px/1.5 var(--font);color:var(--text-2);min-height:34px
+}
+.wall-state button {font:600 13px/1.4 var(--font);color:var(--ink-brand);flex:none;min-height:42px}
+.wall-state[hidden],.wall-state button[hidden],.sheet .look-modes[hidden] {display:none}
 .sheet .look-scope small {display:block;font-size:12px;font-weight:400;margin-top:2px}
 .sheet .look-cap {display:none}
 [data-glass=liquid] .sheet .look-cap {
@@ -445,7 +455,7 @@
   }
   #sheet.is-appearance #sheet-body {grid-template-columns:repeat(2,minmax(0,1fr));gap:6px 18px;align-items:start}
   .sheet .look-title {grid-column:1/-1}
-  .sheet .look-custom {grid-column:2;grid-row:2/span 3}
+  .sheet .look-custom {grid-column:2;grid-row:2/span 4}
 }
 @media(prefers-reduced-motion:no-preference) {
   @keyframes lookTrace {from {stroke-dashoffset:120} to {stroke-dashoffset:0}}

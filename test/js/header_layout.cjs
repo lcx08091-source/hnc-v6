@@ -95,7 +95,9 @@ async function check(page,html) {
           const needed=sample.getBoundingClientRect().width;
           const padding=css.boxSizing==='border-box'?parseFloat(css.paddingLeft)+parseFloat(css.paddingRight):0;
           if (section.dataset.title!==label || !css.content.includes(label) || css.display==='none' ||
-              css.visibility!=='visible' || parseFloat(css.width)-padding<needed ||
+              // CSSOM rounds a serialized width (e.g. 79.328125 to
+              // 79.3281). Stay below one Chromium layout unit (1/64 px).
+              css.visibility!=='visible' || parseFloat(css.width)-padding+.001<needed ||
               section.getBoundingClientRect().top<header.getBoundingClientRect().bottom)
             failures.push([label,'分区标题被截断或遮挡',css.content,css.width,needed,css.display,css.visibility,
               section.getBoundingClientRect().top,header.getBoundingClientRect().bottom]);

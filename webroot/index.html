@@ -17,6 +17,10 @@
 <link rel="stylesheet" href="css/precision.css">
 <link rel="stylesheet" href="css/cyber.css">
 <link rel="stylesheet" href="css/alpha2.css">
+<link rel="stylesheet" href="css/focus.css">
+<link rel="stylesheet" href="css/focus-devices.css">
+<link rel="stylesheet" href="css/focus-data.css">
+<link rel="stylesheet" href="css/focus-utility.css">
 <link rel="stylesheet" href="css/contact.css">
 
 <!-- 首帧先读取本地偏好，外链脚本加载后由 applyTheme 接管。 -->
@@ -38,6 +42,8 @@
     // A review file carries its own initial scope. Production remembers the choice on this device.
     var scope = window.__HNC_MOCK_PREVIEW__ ? r.getAttribute('data-lg-scope') : read('hnc6.lg_scope');
     r.setAttribute('data-lg-scope', scope === 'full' ? 'full' : 'controls');
+    var layout = window.__HNC_MOCK_PREVIEW__ ? r.getAttribute('data-layout') : read('hnc6.lg_layout');
+    r.setAttribute('data-layout', layout === 'focus' ? 'focus' : 'standard');
     var wp = read('hnc6.wp_id');
     var dark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
     var manual = theme === 'light' || theme === 'dark';
@@ -158,8 +164,12 @@
     <button type="button" data-theme-pick="dark">深色</button>
   </div>
   <div class="look-modes look-scope" role="group" aria-label="液态玻璃范围">
-    <button type="button" data-lg-scope-pick="controls">分层玻璃<small>导航与控件</small></button>
-    <button type="button" data-lg-scope-pick="full">全域玻璃<small>内容面板与控件</small></button>
+    <button type="button" data-lg-scope-pick="controls">分层玻璃<small>仅控件透光</small></button>
+    <button type="button" data-lg-scope-pick="full">全域玻璃<small>面板也透光</small></button>
+  </div>
+  <div class="look-modes look-layout" role="group" aria-label="液态玻璃布局">
+    <button type="button" data-layout-pick="standard">标准布局</button>
+    <button type="button" data-layout-pick="focus">聚焦布局</button>
   </div>
   <div class="look-custom">
     <div class="look-modes look-formula" role="radiogroup" aria-label="玻璃配方">
@@ -176,6 +186,10 @@
         <button type="button" data-look-tint="75">偏浓</button>
         <button type="button" data-look-tint="100">浓郁</button>
       </div>
+    </div>
+    <div class="wall-state" data-wall-state hidden>
+      <span aria-live="polite"></span>
+      <button type="button" data-clear-wall></button>
     </div>
     <div class="look-row">
       <label for="look-hex">自定义强调色</label>
@@ -226,9 +240,12 @@
   <div class="tabs" id="tabs"></div>
   <div class="lens" id="lens" aria-hidden="true"><div class="lens-tint"></div><div class="lens-in" id="lens-in"></div></div>
 </nav>
+<button type="button" class="press" id="device-finder" data-focus-command="search" disabled aria-label="搜索设备" aria-expanded="false" aria-hidden="true">
+  <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.15" stroke-linecap="round" aria-hidden="true"><circle cx="10" cy="10" r="6.75"/><path d="m15.2 15.2 5.55 5.55"/></svg>
+</button>
 
 <div class="scrim" id="scrim"></div>
-<div class="sheet" id="sheet" role="dialog" aria-modal="true"><div class="grab"></div><div id="sheet-body"></div></div>
+<div class="sheet" id="sheet" tabindex="-1" role="dialog" aria-modal="true"><div class="grab"></div><div id="sheet-body"></div></div>
 <div class="v6-drawer-scrim" id="v6-scalpel-scrim"></div>
 <aside class="v6-drawer glass" id="v6-scalpel-drawer" role="dialog" aria-modal="true" aria-label="活跃连接管理与异常断流" hidden><div class="grab"></div><div id="v6-scalpel-body"></div></aside>
 <div class="input-feedback">
@@ -252,6 +269,7 @@
 <script src="js/frosted.js"></script>
 <script src="js/precision.js"></script>
 <script src="js/cyber.js"></script>
+<script src="js/focus.js"></script>
 <script src="js/main.js"></script>
 </body>
 </html>

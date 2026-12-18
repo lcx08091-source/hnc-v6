@@ -1,0 +1,411 @@
+/* Liquid · 聚焦
+   The settings search and guard selector are controls on the wallpaper.
+   Each reading surface below owns its dividers and expandable rows. */
+[data-layout=focus][data-glass=liquid] :is(.focus-settings,.focus-guard) {
+  --inset:clamp(15px,4.65vw,22px);
+  --info-size:clamp(12px,3.2vw,13px);
+}
+
+/* A layout switch must never remount a draft or pending control. The
+   regular view lays out the same children inside its existing grid. */
+.settings-anchor { display:contents }
+.focus-settings .set-top-bar {gap:0}
+[data-layout=focus][data-glass=liquid] .focus-settings { overflow:hidden;padding:8px 0 }
+[data-layout=focus][data-glass=liquid] #p-settings .focus-settings :is(.tool-rack,.scard-stack,.set-lv-sec) {
+  background:none;
+  border-radius:0;
+  box-shadow:none;
+  gap:0;
+  -webkit-backdrop-filter:none;
+  backdrop-filter:none
+}
+[data-layout=focus] #p-settings .focus-settings .set-lv-sec { padding-bottom:7px }
+[data-layout=focus] #p-settings:has(.focus-settings .tool-rack.searching) .hnc-build-wm { display:none }
+/* Restore full descriptions in results, including matching sublabels. */
+[data-layout=focus][data-glass=liquid] #p-settings .focus-settings .tool-rack:not(.searching) {
+  padding:4px;
+  grid-template-columns:repeat(4,minmax(0,1fr))
+}
+.focus-settings .tool-rack:not(.searching) button:not([hidden]) {
+  grid-template-columns:minmax(0,1fr);
+  justify-items:center;
+  gap:6px;
+  padding:9px 0;
+  font:550 13px/1.4 var(--font)
+}
+.focus-settings .tool-rack:not(.searching) button::before,
+.focus-settings .tool-rack:not(.searching) :is(.tool-arrow,small) { display:none }
+.focus-settings .tool-rack:not(.searching) svg:first-child { width:24px;height:24px;grid-row:1 }
+.focus-settings .tool-rack:not(.searching) .tool-name { margin-inline:-12px;text-align:center;text-wrap:balance }
+@media (max-width:340px) {
+  .focus-settings .tool-rack:not(.searching) .tool-name { font-size:12px }
+}
+.focus-settings :is(.tool-rack.searching,.set-top-meta) { border-bottom:1px solid var(--focus-line) }
+.focus-settings .set-top-meta { padding:0 var(--inset) 10px;gap:12px }
+[data-layout=focus][data-glass=liquid] .focus-settings .set-top-meta .linkish {
+  padding:0;
+  box-shadow:none;
+  border-radius:0;
+  background:none;
+  color:var(--ink-brand)
+}
+[data-layout=focus][data-glass=liquid] .focus-settings .set-top-meta .seg {
+  -webkit-backdrop-filter:none;
+  backdrop-filter:none;
+  background:var(--focus-fill);
+  color:var(--text-1);
+  box-shadow:none
+}
+.focus-settings .focus-group-name {
+  font:650 14px/1.4 var(--font);
+  color:var(--focus-muted);
+  margin:0;
+  padding:17px var(--inset) 4px
+}
+[data-layout=focus][data-glass=liquid] .focus-settings .scard-stack .scard-h {
+  min-height:52px;
+  padding:10px var(--inset);
+  gap:11px
+}
+.focus-settings .scard-h b { font-size:15px;font-weight:550 }
+.focus-settings .scard-stack .scard-h>.gi {
+  color:var(--mark);
+  width:27px;
+  height:27px;
+  border-radius:8px
+}
+.focus-settings .scard-stack>.scard:not([hidden])~.scard::before { left:calc(var(--inset) + 38px) }
+.focus-settings .scard:not(.open) .scard-h small { display:none }
+.focus-settings .scard:has(.scard-h>.badge:is(.b-warn,.b-red)) .scard-h small,
+.focus-settings:has(.tool-rack.searching) .set-lv-sec .scard-h small { display:block }
+.focus-settings .set-lv-sec:not([hidden]) ~ .set-lv-sec { border-top:1px solid var(--focus-line) }
+.focus-settings .scard-stack > .scard.open { background:var(--focus-fill) }
+.focus-settings .scard-stack > .scard.open > .fold { background:var(--focus-paper) }
+.focus-settings #set-empty {
+  padding:18px var(--inset);
+  text-align:center;
+  font-size:14px;
+  background:var(--focus-paper);
+  border-radius:var(--focus-radius)
+}
+@media (min-width:760px) {
+  .focus-settings .tool-rack:not(.searching) button:not([hidden]) {
+    grid-template-columns:auto auto;
+    justify-content:center;
+    gap:17px
+  }
+  .focus-settings .set-top-meta .seg { max-width:none }
+  .focus-settings .cols > .scard-stack + .scard-stack { border-left:1px solid var(--focus-line) }
+}
+
+/* Guard status and the two connection endpoints share a single reading plane. */
+.focus-guard .focus-overview { padding:var(--inset) var(--inset) 0 }
+.focus-guard .v6-hero-headline { flex:1 1 148px }
+.focus-guard .v6-hero-title { font-size:16px;font-weight:650;line-height:1.42;text-wrap:balance }
+.focus-guard .v6-hero-title .v6-dot.ok,
+.focus-guard .v6-conn-pill-l .v6-dot { display:none }
+.focus-guard .v6-hero-sub { font-size:var(--info-size);color:var(--focus-muted);margin-top:5px }
+.focus-guard .v6-health-pill {
+  background:none;
+  border:none;
+  border-radius:0;
+  padding:0;
+  min-height:44px;
+  margin-block:-10px;
+  font-size:var(--info-size);
+  color:var(--focus-muted)
+}
+.focus-guard .v6-health-pill::after {
+  content:"";
+  width:6px;
+  height:6px;
+  margin:0 2px 3px;
+  border-right:1.5px solid;
+  border-bottom:1.5px solid;
+  transform:rotate(45deg);
+  transition:transform .22s ease
+}
+.focus-guard .v6-health-pill[aria-expanded=true]::after { transform:translateY(2px) rotate(225deg) }
+.focus-guard .v6-health-drawer { margin-top:10px }
+@media (max-width:372px), (min-width:840px) and (max-width:1040px) {
+  .focus-guard .v6-hero-top {
+    display:grid;
+    grid-template-columns:minmax(0,1fr) auto;
+    align-items:center;
+    gap:3px 10px
+  }
+  .focus-guard .v6-hero-headline { display:contents }
+  .focus-guard .v6-hero-title { grid-column:1/-1 }
+  .focus-guard .v6-hero-sub { text-wrap:balance }
+}
+.focus-guard .v6-conn-pair {
+  grid-template-columns:repeat(2,minmax(0,1fr));
+  margin-block:16px 14px;
+  gap:0
+}
+.focus-guard .v6-conn-pill {
+  flex-direction:column;
+  align-items:flex-start;
+  justify-content:flex-start;
+  border:none;
+  background:none;
+  border-radius:0;
+  padding:0;
+  gap:4px
+}
+.focus-guard .v6-conn-pill + .v6-conn-pill { padding-left:var(--inset);border-left:1px solid var(--focus-line) }
+.focus-guard .v6-conn-pill-l { color:var(--focus-muted);font-size:13px;font-weight:550 }
+.focus-guard .v6-conn-pill-r { font:570 30px/1.08 var(--lg-digits);letter-spacing:-.024em;gap:8px }
+.focus-guard .v6-conn-pill-r svg { color:var(--focus-muted);width:15px;height:15px }
+#p-vector .focus-guard [data-seg=v6-tab] button {
+  min-height:42px;
+  display:flex;
+  flex-direction:row;
+  align-items:center;
+  justify-content:center;
+  padding:0 2px;
+  font-size:14px;
+  gap:0
+}
+#p-vector .focus-guard .v6-seg-cnt {
+  min-width:16px;
+  padding:2px 4px;
+  margin-left:4px;
+  text-align:center
+}
+@media (max-width:464px), (min-width:840px) and (max-width:893px) {
+  .focus-guard .focus-label-rest {
+    position:absolute;
+    width:1px;
+    height:1px;
+    overflow:hidden;
+    clip-path:inset(50%)
+  }
+}
+.focus-guard .focus-heading {
+  display:flex;
+  align-items:center;
+  gap:10px;
+  justify-content:space-between;
+  padding-inline:var(--inset)
+}
+.focus-guard .focus-opener {
+  flex:1;
+  min-width:0;
+  text-align:left;
+  display:flex;
+  align-items:center;
+  gap:11px;
+  padding:16px 0;
+  min-height:46px;
+  font-size:15px;
+  color:var(--text-1)
+}
+.focus-guard .focus-opener > span:last-child { min-width:0;overflow-wrap:anywhere }
+.focus-guard .focus-opener b { display:flex;align-items:center;font-weight:600;line-height:1.42 }
+.focus-guard .focus-opener b svg { flex:none }
+@media (max-width:340px) {
+  .focus-guard .focus-heading, .focus-guard .focus-opener { gap:8px }
+  .focus-guard .focus-opener { padding-block:13px }
+}
+.focus-guard .focus-opener .chev {
+  width:14px;
+  height:14px;
+  margin-left:6px;
+  display:inline-block;
+  vertical-align:middle;
+  color:var(--focus-muted);
+  transition:transform .25s var(--q)
+}
+.focus-guard .focus-opener[aria-expanded=true] .chev {transform:rotate(180deg)}
+.focus-guard .focus-reading {
+  display:block;
+  text-wrap:balance;
+  word-break:keep-all;
+  font-size:var(--info-size);
+  font-weight:450;
+  color:var(--focus-muted);
+  line-height:1.5;
+  margin-top:3px
+}
+.focus-guard .focus-reading.warn { color:var(--badge-warn) }
+.focus-guard .focus-reading.bad { color:var(--badge-red) }
+.focus-guard .focus-disclosure>.fold {
+  transition:grid-template-rows .31s cubic-bezier(.22,1,.36,1),visibility .31s
+}
+.focus-guard .focus-disclosure:not(.open)>.fold { visibility:hidden }
+.focus-guard .focus-overview .focus-heading { padding:0;border-top:1px solid var(--focus-line) }
+.focus-guard .focus-overview .focus-opener { padding:8px 0;font-size:14px }
+.focus-guard .focus-overview .focus-opener > span {
+  width:100%;
+  display:flex;
+  justify-content:space-between;
+  align-items:center;
+  flex-wrap:wrap;
+  gap:4px 10px
+}
+.focus-guard .focus-overview .focus-reading { margin:0 }
+.focus-guard .focus-overview .cc-bento-row { padding:10px 0 15px }
+.focus-guard .focus-overview .cc-tile {
+  align-items:center;
+  text-align:center;
+  background:none;
+  box-shadow:none;
+  border-radius:14px;
+  padding:6px 2px;
+  gap:6px
+}
+.focus-guard .focus-overview .cc-tile .cc-txt :is(b,small) { font-size:12px;white-space:normal;line-height:1.4 }
+.focus-guard .focus-overview .cc-tile .cc-txt small { color:var(--focus-muted) }
+.focus-guard .focus-surface .v6-lat-cmp { background:var(--focus-fill);border:none }
+.focus-rules .focus-disclosure+.focus-disclosure { border-top:1px solid var(--focus-line) }
+.focus-rules .v6-scard-body { padding:6px var(--inset) 16px;border:none }
+.focus-rules .focus-disclosure .fold>div>.note { margin:10px var(--inset) }
+[data-layout=focus][data-glass=liquid] .focus-rules>[data-mkey=v6-exp-lat] {
+  padding:15px var(--inset) 20px;
+  border-radius:0;
+  background:none;
+  border-top:1px solid var(--focus-line)
+}
+.focus-rules .v6-lat-top { flex-wrap:wrap;align-items:center }
+.focus-rules .v6-lat-top small { color:var(--focus-muted);font-size:var(--info-size);line-height:1.5;margin-top:4px }
+.focus-rules .v6-lat-top b { font-size:14px;font-weight:600 }
+.focus-rules .v6-lat-top .badge { padding:0;background:none;font-size:12px }
+.focus-guard #v6-subview-mount { gap:0;overflow:hidden }
+.focus-guard :is(.v6-grid,.v6-shell>.v6-shell) { gap:0 }
+/* Advanced panes keep their original rule controls. Readouts and results
+   share the outer section's surface instead of each introducing a card. */
+.focus-guard :is(.v6-ov-cell,.v6-kpi) {
+  background:none;
+  border:0;
+  border-radius:0;
+  padding:3px 0
+}
+.focus-guard :is(.v6-ov-cell,.v6-kpi) :is(b,span,small) { white-space:normal;overflow-wrap:anywhere }
+.focus-guard :is(.v6-ov-cell,.v6-kpi) b { font:600 18px/1.4 var(--lg-digits) }
+.focus-guard :is(.v6-ov-cell,.v6-kpi)>span { color:var(--focus-muted);font-size:12px;font-weight:500 }
+.focus-guard .v6-ov-cell:nth-child(even) { padding-left:14px;border-left:1px solid var(--focus-line) }
+.focus-guard .v6-kpi-row { grid-template-columns:repeat(3,minmax(0,1fr));gap:8px }
+.focus-guard .v6-kpi:not(:first-child) { padding-left:8px;border-left:1px solid var(--focus-line) }
+.focus-guard .v6-adv-fold { padding-top:0 }
+.focus-guard .v6-adv-fold > summary { min-height:44px;line-height:1.4;gap:4px 8px }
+.focus-guard .v6-adv-fold > summary > span { text-wrap:balance }
+.focus-guard .lgd-search-mini { width:100%;max-width:none;min-height:40px }
+.focus-guard .lgd-summary-line { padding:0;background:none;border:none }
+.focus-guard details.lgd-item {
+  background:none;
+  border:0;
+  border-top:1px solid var(--focus-line);
+  border-radius:0
+}
+.focus-guard .lgd-item>summary {
+  display:grid;
+  grid-template-columns:minmax(0,1fr) 16px;
+  gap:10px;
+  align-items:center;
+  padding:13px 0;
+  cursor:pointer;
+  list-style:none
+}
+.focus-guard .lgd-item>summary::-webkit-details-marker { display:none }
+.focus-guard .lgd-item>summary .lgd-r1-l>.v6-mono-badge:first-child,
+.focus-guard .lgd-cnt { background:none;padding:0;border:0;color:var(--focus-muted) }
+.focus-guard .lgd-item>summary .lgd-dev { font-weight:600;font-size:14px }
+.focus-guard .lgd-item>summary .lgd-host { display:block;color:var(--focus-muted);margin-top:5px;font-weight:450 }
+.focus-guard .lgd-item>summary .chev { width:16px;height:16px;color:var(--focus-muted);transition:transform .25s var(--q) }
+.focus-guard .lgd-item[open]>summary .chev { transform:rotate(180deg) }
+.focus-guard .lgd-card-body { padding:0 0 14px }
+.focus-guard .lgd-raw-box { min-height:44px }
+.focus-guard .lgd-acts { display:grid;grid-template-columns:repeat(auto-fit,minmax(125px,1fr));border:0 }
+.focus-guard .lgd-act-btn { min-height:42px;padding:6px;white-space:normal }
+.focus-connections { padding:var(--inset);border-bottom:1px solid var(--focus-line) }
+.focus-connections .scard-head { display:flex;gap:10px;align-items:center;padding:0 0 6px }
+.focus-connections .scard-head b { font-weight:600;font-size:15px }
+.focus-connections .note { margin:4px 0 0;color:var(--focus-muted) }
+.focus-connections .focus-destination {
+  display:flex;
+  min-height:46px;
+  gap:10px;
+  width:100%;
+  padding:5px 0;
+  color:var(--text-1);
+  align-items:center;
+  text-align:left
+}
+.focus-connections .focus-destination+.focus-destination { border-top:1px solid var(--focus-line) }
+.focus-connections .focus-destination b,
+.focus-connections .focus-options>summary>span:first-child { font-size:14px;color:var(--text-1);font-weight:550 }
+.focus-connections .focus-destination span,
+.focus-connections .focus-options .v6-adv-r { font-size:13px;font-weight:450;color:var(--focus-muted);margin-left:auto }
+.focus-connections .focus-destination svg { width:15px;height:15px;color:var(--focus-muted) }
+@media (max-width:360px) {
+  .focus-guard #v6-card-blackbox .scard-head { flex-wrap:wrap;gap:10px }
+  .focus-guard #v6-card-blackbox .scard-head .tx { flex-basis:calc(100% - 50px) }
+  .focus-guard #v6-card-blackbox .scard-head .tx + div { margin-left:auto }
+  .focus-guard .v6-kpi b { font-size:16px }
+}
+.focus-guard .v6-dev-pills { display:grid;grid-template-columns:repeat(auto-fit,minmax(212px,1fr));gap:0 }
+.focus-guard .v6-dev-pill {
+  min-height:44px;
+  height:auto;
+  background:none;
+  border:0;
+  border-radius:0;
+  border-top:1px solid var(--focus-line);
+  font-weight:500;
+  font-size:13px;
+  text-align:left;
+  justify-content:flex-start;
+  padding:7px 0
+}
+.focus-guard .v6-dev-pill>span { white-space:normal;overflow-wrap:anywhere }
+.focus-guard [data-v6-fold=focusDevices] .v6-dev-pill::after {
+  margin-left:auto;
+  margin-right:4px;
+  content:"";
+  border-top:1.5px solid;
+  border-right:1.5px solid;
+  width:7px;
+  height:7px;
+  transform:rotate(45deg);
+  color:var(--focus-muted)
+}
+.focus-guard .focus-options .lgd-type-chips {
+  display:grid;
+  grid-template-columns:repeat(3,minmax(0,1fr));
+  gap:4px
+}
+.focus-guard .focus-options .lgd-tchip {
+  height:auto;
+  min-height:40px;
+  padding-inline:3px;
+  border:none;
+  border-radius:10px
+}
+.focus-guard .focus-options .lgd-tchip:not(.on) { background:var(--focus-fill) }
+.focus-guard .scard-head>.gi { color:var(--mark) }
+.focus-guard .v6-mini-btn { min-height:42px }
+@media (min-width:640px) {
+  .focus-guard .v6-ov-cell + .v6-ov-cell { padding-left:14px;border-left:1px solid var(--focus-line) }
+}
+[data-layout=focus][data-glass=liquid] .focus-guard .scard.glass {
+  background:none;
+  border:none;
+  border-radius:0;
+  box-shadow:none
+}
+.focus-guard .v6-grid > .scard+.scard,
+.focus-guard #v6-subview-mount > .scard+.scard { border-top:1px solid var(--focus-line) }
+@media (min-width:840px) {
+  .focus-guard {
+    grid-template-columns:minmax(304px,.74fr) minmax(0,1.26fr);
+    grid-template-rows:auto 1fr;
+    align-items:start;
+    gap:14px 16px
+  }
+  .focus-guard #v6-hero-mount { grid-row:1/3 }
+  .focus-guard #v6-nav-mount,.focus-guard #v6-subview-mount {grid-column:2}
+  .focus-guard .v6-grid.cols-2 { grid-template-columns:minmax(0,1fr) }
+  .focus-guard .v6-ov-grid { grid-template-columns:repeat(2,minmax(0,1fr)) }
+  .focus-guard .v6-ov-cell:nth-child(odd) { padding-left:0;border:none }
+}

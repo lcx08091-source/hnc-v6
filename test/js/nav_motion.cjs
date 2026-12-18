@@ -97,6 +97,9 @@ async function changeMotionWhileIdle(page) {
   const start=await sample();
   await page.emulateMedia({reducedMotion:'no-preference'});
   await page.waitForFunction(()=>motionOn());
+  // 保持触点，避免测试执行时间跨过 155 ms 自动归位的阈值。松开后另验归位。
+  const input = await page.context().newCDPSession(page);
+  await input.send('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[{x:156,y:410,id:1}]});
   await scroll(42);
   const mid=await sample();
   assert.ok(Math.abs(mid.x-start.x)<1 && mid.y===42 && mid.title>.1 && mid.title<.9,
@@ -117,8 +120,13 @@ async function changeMotionWhileIdle(page) {
     await toggle(false);
     const restored=await sample();
     assert.ok(restored.y===mid.y && Math.abs(restored.x-mid.x)<1 && Math.abs(restored.title-mid.title)<.01,
-      setting+' 未恢复当前滚动位置对应的进度');
+      setting+' 未恢复当前滚动位置对应的进度 '+JSON.stringify({mid,restored}));
   }
+  await input.send('Input.dispatchTouchEvent',{type:'touchCancel',touchPoints:[]});
+  await input.detach();
+  await page.waitForFunction(()=>Number(getComputedStyle(document.getElementById('htitle')).opacity)===1);
+  const settled=await sample();
+  assert.equal(settled.y,mid.y,'松手后标题归位不应改变页面位置');
   console.log('PASS 静止时切换系统减少动态效果与低配模式，标题进度立即同步，信号原位保留');
 }
 
