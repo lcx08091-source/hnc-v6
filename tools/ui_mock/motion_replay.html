@@ -1,0 +1,174 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'none'">
+<meta name="theme-color" content="#131518">
+<title>HNC · 动效回看</title>
+<style>
+:root{color-scheme:dark;background:#131518;color:#f3f5f8;font:15px/1.45 system-ui,sans-serif;--muted:#b4b9c1;--mark:#9bcbff;--key:#2a2d32}
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;min-height:100svh;display:grid;align-content:center}
+main{width:min(100%,560px);margin:auto;padding:max(18px,env(safe-area-inset-top)) max(14px,env(safe-area-inset-right)) max(16px,env(safe-area-inset-bottom)) max(14px,env(safe-area-inset-left))}
+header,.transport,.time,.brand{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.brand{color:var(--mark);font-size:18px;letter-spacing:-.6px;font-weight:700}
+h1{font-size:19px;font-weight:630;letter-spacing:.03em;margin:0}
+header{margin:0 1px 16px}
+header small,footer{color:#999fa9;font-size:12px}
+button,select{border:0;color:inherit;cursor:pointer;font:inherit;background:var(--key);border-radius:11px;min-height:42px;touch-action:manipulation;line-height:1.1}
+button{padding:6px;display:flex;justify-content:center;align-items:center;gap:6px}
+button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid var(--mark);outline-offset:2px}
+button:active{filter:brightness(1.25)}
+button:disabled{opacity:.45}
+nav{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px}
+nav [aria-pressed="true"]{background:var(--mark);color:#0f2335;font-weight:650}
+#stage{margin:14px 0 0;height:clamp(158px,34vh,344px);height:clamp(158px,34svh,344px);display:flex;align-items:center;justify-content:center;overflow:hidden;background:#090a0d;border-radius:15px;touch-action:pan-y pinch-zoom;user-select:none}
+#stage img{width:100%;height:100%;object-fit:contain;pointer-events:none}
+#hint{font-size:14px;min-height:2.9em;line-height:1.45;margin:12px 2px 5px;text-wrap:pretty}
+.time{font:13px/1.6 ui-monospace,monospace;color:var(--muted);font-variant-numeric:tabular-nums}
+.time output{color:var(--mark)}
+#progress{width:100%;accent-color:var(--mark);margin:0;height:36px;display:block;cursor:ew-resize;touch-action:none}
+#stops{display:flex;gap:6px;margin-bottom:13px}
+#stops button{flex:1;min-height:37px;color:var(--muted);font-size:14px;background:#202328}
+#stops [aria-current="step"]{color:var(--mark);background:#223447}
+.transport{gap:7px}
+.transport button{flex:1;font-size:14px;white-space:nowrap}
+#play{flex:1.2;background:#eeeef0;color:#131518;font-weight:650}
+select{padding:0 5px;font-variant-numeric:tabular-nums}
+footer{text-align:center;margin-top:17px;line-height:1.6}
+@media(max-width:360px),(max-height:690px){main{padding:12px max(10px,env(safe-area-inset-left)) 12px}header{margin-bottom:10px}#hint{font-size:13px}#stage{margin-top:10px}button,select{min-height:38px;font-size:14px}footer{font-size:11px;margin-top:12px}}
+@media(min-width:840px),(min-width:630px) and (max-height:520px){
+ main{width:min(1180px,100%);display:grid;grid-template-columns:minmax(0,1.8fr) minmax(280px,1fr);gap:0 24px;padding:20px}
+ header{grid-column:1/-1}
+ #stage{grid-column:1;grid-row:2/5;margin:0;height:clamp(330px,58vh,620px)}
+ nav,#hint,.player{grid-column:2}
+ footer{grid-column:1/-1}
+ #hint{margin-top:14px;color:#d8dce2}
+ .player{align-self:end}
+}
+@media(min-width:630px) and (max-height:520px){main{padding:10px 14px;column-gap:14px}header{margin-bottom:6px}#stage{height:max(256px,calc(100svh - 92px));margin:0}#hint{margin:8px 2px}#stops{margin-bottom:7px}#stops button{min-height:33px}footer{margin-top:7px}#progress{height:32px}}
+</style>
+</head>
+<body>
+<main>
+ <header>
+  <div class="brand"><svg width="21" height="22" viewBox="0 0 21 22" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round"><path d="M3 8v6M8 3v16M13 6v10M18 9v4"/></svg>HNC</div>
+  <h1>动效回看</h1><small>30 帧 / 秒</small>
+ </header>
+ <nav id="chapters" aria-label="选择动作"></nav>
+ <div id="stage" aria-label="左右拖动逐帧查看"><img alt="" id="frame" draggable="false"></div>
+ <p id="hint"></p>
+ <section class="player" aria-label="播放控制">
+   <div class="time"><output id="elapsed"></output><span id="index"></span></div>
+   <input id="progress" type="range" min="0" max="1" value="0" aria-label="片段位置">
+   <div id="stops" role="group" aria-label="跳到动作起点"></div>
+   <div class="transport">
+    <button id="prev">上帧</button>
+    <button id="play">播放</button>
+    <button id="next">下帧</button>
+    <select id="rate" aria-label="播放速度"><option value="0.25">0.25×</option><option value="0.5" selected>0.5×</option><option value="1">1×</option></select>
+   </div>
+ </section>
+ <footer>左右拖动画面可逐帧查看，点动作名可跳转。<br>截自 Chromium 定时录制，手机实际帧率以本机为准。</footer>
+</main>
+<script>
+'use strict';
+const data={"clips":[],"frames":[]};
+const $ = id=>document.getElementById(id);
+const play=$('play'), slider=$('progress'), stage=$('stage'), frame=$('frame'), rate=$('rate');
+const reduce=matchMedia('(prefers-reduced-motion: reduce)');
+let clip=null, index=0, sequence=[], raf=0, epoch=0, drag=null;
+function button(text, fn){
+  const b=document.createElement('button');
+  b.textContent=text;
+  b.addEventListener('click',fn);
+  return b;
+}
+function show(i){
+  index=Math.max(0,Math.min(i,clip.frames.length-1));
+  const url=sequence[index].src;
+  if(frame.getAttribute('src')!==url)frame.setAttribute('src',url);
+  slider.value=index;
+  const n=clip.first+index;
+  $('index').textContent=(index+1)+' / '+clip.frames.length+' 帧';
+  $('elapsed').textContent='原片 '+(n/30).toFixed(2)+' 秒';
+  slider.setAttribute('aria-valuetext',$('index').textContent);
+  $('prev').disabled=index===0;
+  $('next').disabled=index===clip.frames.length-1;
+  const marks=$('stops').children;
+  clip.phases.forEach((phase,j)=>{
+    const active=n>=phase[1] && (!clip.phases[j+1]||n<clip.phases[j+1][1]);
+    if(active)marks[j].setAttribute('aria-current','step');
+    else marks[j].removeAttribute('aria-current');
+  });
+  play.textContent=raf?'暂停':$('next').disabled?'重播':'播放';
+}
+function stop(){
+  cancelAnimationFrame(raf);
+  raf=0;
+}
+function seek(i){ stop();show(i); }
+function run(){
+  stop();
+  if(index===clip.frames.length-1)index=0;
+  const ms=1000/(30*Number(rate.value));
+  epoch=performance.now()-index*ms;
+  function tick(t){
+    const current=Math.max(0,Math.floor((t-epoch)/ms));
+    if(current>=clip.frames.length-1){seek(clip.frames.length-1);return}
+    if(current!==index)show(current);
+    raf=requestAnimationFrame(tick);
+  }
+  raf=requestAnimationFrame(tick);
+  show(index);
+}
+function select(i,autoplay){
+  stop();
+  clip=data.clips[i];
+  $('hint').textContent=clip.caption;
+  frame.alt=clip.name+'的浏览器录制画面';
+  slider.max=clip.frames.length-1;
+  // Retain decoded frames for one chapter only.
+  const unique=new Map();
+  sequence=clip.frames.map(id=>{
+    if(!unique.has(id)){
+      const img=new Image();
+      img.src=data.frames[id];
+      unique.set(id,img);
+    }
+    return unique.get(id);
+  });
+  [...$('chapters').children].forEach((el,j)=>el.setAttribute('aria-pressed',i===j));
+  $('stops').replaceChildren(...clip.phases.map(([name,n])=>button(name,()=>seek(n-clip.first))));
+  show(0);
+  if(autoplay && !reduce.matches)run();
+}
+$('chapters').replaceChildren(...data.clips.map((c,i)=>button(c.name,()=>select(i,true))));
+play.onclick=()=>raf?seek(index):run();
+rate.onchange=()=>{if(raf)run()};
+$('prev').onclick=()=>seek(index-1);
+$('next').onclick=()=>seek(index+1);
+slider.onpointerdown=()=>seek(index);
+slider.oninput=()=>seek(Number(slider.value));
+stage.onpointerdown=e=>{
+  if(!e.isPrimary||e.button!==0)return;
+  seek(index);
+  drag={id:e.pointerId,start:e.clientX,from:index};
+  stage.setPointerCapture(e.pointerId);
+};
+stage.onpointermove=e=>{
+  if(!drag||e.pointerId!==drag.id)return;
+  seek(drag.from+Math.round((e.clientX-drag.start)/stage.clientWidth*(clip.frames.length-1)));
+};
+stage.onlostpointercapture=()=>{drag=null};
+document.addEventListener('visibilitychange',()=>{if(document.hidden)seek(index)});
+document.addEventListener('keydown',e=>{
+  if(e.target.matches('button,select,input')||e.altKey||e.metaKey||e.ctrlKey)return;
+  if(e.key==='ArrowLeft'||e.key==='ArrowRight'){seek(index+(e.key==='ArrowLeft'?-1:1));e.preventDefault()}
+  if(e.key===' '){play.click();e.preventDefault()}
+});
+select(0,false);
+</script>
+</body>
+</html>
