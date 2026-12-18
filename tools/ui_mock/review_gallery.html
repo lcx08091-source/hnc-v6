@@ -28,6 +28,14 @@ img{display:block;width:100%;user-select:none;-webkit-user-drag:none}
 #bar:after{content:'‹  ›';white-space:pre;position:absolute;top:42%;left:1px;transform:translate(-50%,-50%);display:grid;place-content:center;background:#fff;color:#142436;box-shadow:0 1px 6px #051a3545;border-radius:40px;font:bold 19px/1 system-ui;width:34px;height:34px}
 #split{appearance:none;opacity:0;position:absolute;inset:0;width:100%;height:100%;margin:0;cursor:ew-resize;touch-action:pan-y pinch-zoom}
 #stage:focus-within{outline:2px solid var(--accent)}
+#stage[data-single] #bar{visibility:hidden}
+#views{display:flex;gap:3px;padding:3px;margin-top:9px;border-radius:11px;background:color-mix(in srgb,var(--ink) 6%,transparent)}
+#views button{flex:1 1 0;border:0;border-radius:9px;font-size:13px;line-height:1.25;min-height:35px}
+#views button[aria-pressed=true]{background:var(--paper);box-shadow:0 1px 4px #18273914}
+.paired #tip:empty{display:none}
+.paired nav button{white-space:nowrap}
+.paired #grid img{height:auto}
+@media (max-width:350px){#views button{font-size:12px}.paired header small{font-size:10px}}
 aside{margin:9px auto;text-align:center}
 #grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;justify-content:center}
 #grid img{box-shadow:0 3px 18px #14243614}
@@ -56,6 +64,9 @@ body:not(.compare) main{max-width:1160px}
 <select id="mode" aria-label="外观"><option value="light">浅色</option><option value="dark">深色</option></select>
 </div>
 <div id="compare">
+<div id="views" role="group" aria-label="选择对照方式" hidden>
+<button data-split="100"></button><button data-split="50">拖动对照</button><button data-split="0"></button>
+</div>
 <aside id="tip"></aside>
 <div id="stage"><img id="right" alt=""><img id="left" alt=""><div id="bar"></div>
 <input type="range" aria-label="左右拖动比较截图" id="split" min="0" max="100" value="50" step="0.25"></div>
@@ -174,7 +185,31 @@ function compareThemes(){
   document.body.classList.add('harmony');
   const sheet=(id,tone,key)=>'pages/'+id+'-'+tone+'-'+key+'.png';
   const records=(group,file)=>Object.entries(group).map(([id,title])=>[title,file(id)]);
-  const groups=[
+  const paired=!!source['pages/focus-dark-devices.png'];
+  const layouts=(a,b)=>[['A · 原布局',a],['B · 新布局',b]];
+  const actions={actions:'设备操作',filters:'筛选与范围',expanded:'设备展开',delay:'延迟与丢包',quota:'流量配额',appearance:'主题外观'};
+  const shared=[
+    {title:'五套主题',options:pages,
+      shots:(key,t)=>records(themes,id=>sheet(id,t,key))},
+    {title:'全域配方',options:pairs,pair:true,
+      shots:(key,t)=>key.split('-').map(id=>[recipes[id],'recipes/'+t+'-'+id+'.png'])}
+  ];
+  const groups=paired?[
+    {title:'布局对照',options:pages,pair:true,
+      shots:(key,t)=>layouts(sheet('liquid',t,key),sheet('focus',t,key))},
+    {title:'设备操作',options:actions,pair:true,
+      shots:(key,t)=>layouts(...['a','b'].map(id=>'controls/'+id+'-'+t+'-'+key+'.png'))},
+    {title:'清透修复',pair:true,
+      note:'左图用上版模拟壁纸模糊 24 px、压暗 65%。右图点清透后，两项都为 0。左图参数仅用于复现。',
+      shots:(_,t)=>[['复现遮挡','controls/blur-'+t+'.png'],['一键清透',sheet('liquid',t,'devices')]]},
+    {title:'上版对照',options:pages,pair:true,
+      shots:(key,t)=>[['上版全域','before/'+t+'-'+key+'.png'],['A · 本次',sheet('liquid',t,key)]]},
+    ...shared,
+    {title:'壁纸',options:{canopy:walls.canopy,mountains:walls.mountains,...walls},pair:true,
+      shots:(id,t)=>layouts('wallpapers/'+id+'-'+t+'.png','focus/'+id+'-'+t+'.png')},
+    {title:'昼夜对照',options:pages,pair:true,fixed:true,
+      shots:key=>[['B · 浅色',sheet('focus','light',key)],['B · 深色',sheet('focus','dark',key)]]}
+  ]:[
     {title:'分层与初代',options:pages,pair:true,
       shots:(key,t)=>[['分层玻璃',sheet('liquid',t,key)],['初代玻璃',sheet('alpha2',t,key)]]},
     {title:'昼夜对照',options:pages,pair:true,fixed:true,
@@ -183,10 +218,7 @@ function compareThemes(){
       shots:(key,t)=>[['分层玻璃',sheet('liquid',t,key)],['全域玻璃',sheet('full',t,key)]]},
     {title:'新旧对照',options:pages,pair:true,
       shots:(key,t)=>[['上次审核版','before/'+t+'-'+key+'.png'],['新版分层',sheet('liquid',t,key)]]},
-    {title:'五套主题',options:pages,
-      shots:(key,t)=>records(themes,id=>sheet(id,t,key))},
-    {title:'全域配方',options:pairs,pair:true,
-      shots:(key,t)=>key.split('-').map(id=>[recipes[id],'recipes/'+t+'-'+id+'.png'])},
+    ...shared,
     {title:'壁纸',shots:(_,t)=>records(walls,id=>'wallpapers/'+id+'-'+t+'.png')},
     {title:'控件',fixed:true,shots:()=>records(details,id=>'controls/'+id+'.png')}
   ];
@@ -204,7 +236,12 @@ function compareThemes(){
     grid.replaceChildren();
     if(view.pair){
       const [a,b]=shots;
-      byId('tip').textContent='左侧 '+a[0]+'　·　拖动分界线　·　右侧 '+b[0];
+      if(paired){
+        byId('views').firstElementChild.textContent=a[0];
+        byId('views').lastElementChild.textContent=b[0];
+        byId('tip').textContent=view.note||'';
+        split.setAttribute('aria-label','左右拖动比较'+a[0]+'与'+b[0]);
+      }else byId('tip').textContent='左侧 '+a[0]+'　·　拖动分界线　·　右侧 '+b[0];
       picture(byId('left'),a[1],a[0]);
       picture(byId('right'),b[1],b[0]);
       return;
@@ -235,9 +272,18 @@ function compareThemes(){
     if(mode.selectedOptions[0].disabled)mode.value=Array.from(mode.options).find(option=>!option.disabled).value;
     mode.hidden=!!view.fixed;menu();
   }
-  mode.value='dark';
-  document.querySelector('h1').textContent='HNC　玻璃对照';
-  document.title='HNC · 分层玻璃与初代玻璃对照';
+  mode.value=paired?'light':'dark';
+  document.querySelector('h1').textContent=paired?'HNC　界面对照':'HNC　玻璃对照';
+  document.title=paired?'HNC · 两版界面对照':'HNC · 分层玻璃与初代玻璃对照';
+  if(paired){
+    document.body.classList.add('paired');
+    byId('views').hidden=false;
+    for(const button of byId('views').children)button.onclick=()=>{
+      split.value=button.dataset.split;
+      split.oninput();
+    };
+    split.oninput();
+  }
   for(const view of groups){
     if(!available(view,'light').length&&!available(view,'dark').length)continue;
     const b=document.createElement('button');b.textContent=view.title;b.onclick=()=>choose(view);
@@ -248,7 +294,15 @@ function compareThemes(){
   scene.onchange=()=>{if(current.options===pages)route=scene.value;present(current)};
   choose(current);
 }
-split.oninput=()=>byId('stage').style.setProperty('--x',split.value+'%');
+split.oninput=()=>{
+  const pos=Number(split.value);
+  byId('stage').style.setProperty('--x',pos+'%');
+  if(byId('views').hidden)return;
+  const single=pos===100||pos===0;
+  byId('stage').toggleAttribute('data-single',single);
+  for(const button of byId('views').children)
+    button.setAttribute('aria-pressed',String(Number(button.dataset.split)===(single?pos:50)));
+};
 if(fifth)compareThemes();
 else{
   for(const [i,name] of tabs.entries()){

@@ -111,8 +111,19 @@ def test(browser, args):
     mae = float(np.abs(reference-rendered).mean())
     assert mae < 4 and out["webgpu"]["windows"] == out["webgl"]["windows"], (mae, out)
     out["mean_abs_channel_difference"] = round(mae, 4)
+    if page.evaluate("document.documentElement.dataset.layout==='focus' && document.documentElement.dataset.lgScope==='controls'"):
+        # Only fixed header controls use the GPU in this layout. Scrolling
+        # beneath them must hit the cache. Then move the real roster window.
+        page.evaluate("document.querySelector('.page.on').scrollTop=130")
+        frames(page)
+        assert page.evaluate("$('#p-devices').scrollTop===130")
+        assert page.evaluate(info+'.draws') == out["webgpu"]["draws"]
+        page.evaluate("()=>{$('#p-devices').scrollTop=0; setLgScope('full')}")
+        wait(page, "!!document.querySelector('.focus-roster[data-refract]')",20)
+        snap("full")
+    baseline = out.get("full",out["webgpu"])
     page.evaluate("document.querySelector('.page.on').scrollTop=130")
-    wait(page, f"({gpu}) && {info}.draws>{out['webgpu']['draws']} && {info}.quality===1", 20)
+    wait(page, f"({gpu}) && {info}.draws>{baseline['draws']} && {info}.quality===1", 20)
     snap("moved")
     assert out["moved"]["uploads"] == out["webgpu"]["uploads"]
     page.evaluate("window.testDevice.destroy()")

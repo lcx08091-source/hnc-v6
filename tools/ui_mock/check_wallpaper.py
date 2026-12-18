@@ -57,7 +57,9 @@ STORAGE = """async mode => {
   const upload = """ + IMPORT + """;
   HNCLab.probe('none');
   const store = window.localStorage, descriptor = Object.getOwnPropertyDescriptor(window,'localStorage');
-  const id = 'hnc6.wp_id', custom = 'hnc6.wp_custom';
+  const review = window.__HNC_MOCK_META?.reviewId;
+  const prefix = review ? 'hnc-review-' + review + '.' : '';
+  const id = prefix + 'hnc6.wp_id', custom = prefix + 'hnc6.wp_custom';
   const oldId = store.getItem(id), oldImage = store.getItem(custom);
   if (oldId !== 'none' || !oldImage) throw Error('Missing saved wallpaper for rollback check');
   const save = Storage.prototype.setItem, encode = HTMLCanvasElement.prototype.toDataURL;

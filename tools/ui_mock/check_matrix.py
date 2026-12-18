@@ -75,12 +75,27 @@ def check(page, expected=None):
         if (route.scrollWidth>route.clientWidth+1) failures.push('horizontal: '+(route.scrollWidth-route.clientWidth));
         if (!route.innerText.trim()) failures.push('empty');
         if (document.documentElement.dataset.glass==='liquid') {
+          const chart=route.querySelector('#spark');
+          if (chart && chart.firstElementChild && chart.clientWidth>=60 &&
+              (chart.viewBox.baseVal.width!==chart.clientWidth ||
+              Math.abs(chart.viewBox.baseVal.height/chart.clientHeight-1)>.01)) failures.push('distorted spark');
           const backdrop=getComputedStyle(document.querySelector('.tabbar-bg')).backdropFilter;
           if (!backdrop.includes('blur') || backdrop.includes('url(')) failures.push('nav backdrop');
+          const focus=document.documentElement.dataset.layout==='focus';
+          const full=document.documentElement.dataset.lgScope==='full';
+          const home=route.id==='p-devices' && route.scrollTop===0;
+          if (focus && home) {
+            const search=rect('#device-finder'), roster=rect('.focus-roster');
+            if (search.width<44 || search.left<bar.right-1 || search.right>innerWidth+1) failures.push('search');
+            if (!route.querySelector('.focus-monitor') || !route.querySelector('#roster-more')) failures.push('missing tools');
+            const visible=roster.top<innerHeight && roster.bottom>route.getBoundingClientRect().top;
+            if (Hyalite.supported() && (!!route.querySelector('.focus-roster[data-refract]')!==(full&&visible) ||
+                route.querySelector('.focus-roster [data-refract]'))) failures.push('roster surface');
+          }
           if (Hyalite.supported() && (HNCOptics.info.path!=='webgl' ||
-              (route.id==='p-devices' && route.scrollTop===0 && (
+              (home && !focus && (
                 !route.querySelector('.search[data-refract]') ||
-                !!route.querySelector('.net-overview[data-refract]')===(document.documentElement.dataset.lgScope==='controls'))) ||
+                !!route.querySelector('.net-overview[data-refract]')!==full)) ||
               !document.querySelector('[data-refract]') || !document.getElementById('hnc-optics') ||
               document.getElementById('hnc-optics').hidden)) failures.push('optical surface');
         }
@@ -95,7 +110,7 @@ def run(args):
     with sync_playwright() as p:
         browser=launch(p)
         for skin in args.skins:
-            page,errors=open_preview(browser,html)
+            page,errors=open_preview(browser,html,freeze_time=args.freeze_time)
             page.evaluate("s=>{setStyle(s);}",skin)
             page.wait_for_timeout(500)
             for scene in args.scenes:
@@ -123,5 +138,6 @@ if __name__=='__main__':
     for field in ['preview','images','output']:
         parser.add_argument(field,type=Path)
     parser.add_argument('--skins',nargs='+',default=SKINS,choices=SKINS)
+    parser.add_argument('--freeze-time',type=int,help='Set the same Unix time for comparisons. Animation clocks remain live.')
     parser.add_argument('--scenes',nargs='+',default=SCENES,choices=SCENES+['grid']+PACKAGED)
     run(parser.parse_args())

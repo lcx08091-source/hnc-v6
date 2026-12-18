@@ -116,6 +116,19 @@ def check_gestures(page, args):
     released = page.evaluate(info)
     assert released["draws"] > pressed["draws"] and released["uploads"] == before["uploads"], released
 
+    # A native dialog can take focus while the finger is still down. Inspect
+    # the actual optical pixels *before* the host sends an eventual cancel.
+    touch(session, "Start", box["x"] + 14, box["y"] + 48)
+    wait(page, f"HNCOptics.info.draws>{released['draws']}")
+    page.wait_for_timeout(150)
+    capture(page, args, "press-before-blur")
+    held = page.evaluate(info)
+    page.evaluate("window.dispatchEvent(new Event('blur'))")
+    wait(page, f"HNCOptics.info.draws>{held['draws']}")
+    capture(page, args, "after-blur")
+    touch(session, "Cancel")
+    assert page.evaluate(info)['uploads']==before['uploads']
+
     # 在实际滚动和调低渲染分辨率期间，所有可见的窗口都必须继续折射。
     page.evaluate("""() => {
       const p=document.querySelector('#p-devices');
@@ -336,6 +349,8 @@ def measure(args, motion):
     panel_edge = (panel["x"], panel["y"] + 24, 12, 64)
     log["press"] = diff("press", "release", panel_edge)
     log["restored"] = diff("release", "restored", panel_edge)
+    log["press-before-blur"] = diff("press-before-blur", "after-blur", panel_edge)
+    log["released-on-blur"] = diff("after-blur", "release", panel_edge)
     start = motion["lens"][0]
     lens = (start["x"], start["y"], start["width"], start["height"])
     log["lens-motion"] = diff("restored", "lens-drag", lens)
@@ -359,7 +374,8 @@ def verify(log):
     assert 0 < contrast[0] < contrast[1] < contrast[2]
     assert 0 < log["diag"]["center-std"] < log["reference"]["center-std"]
     assert log["restored"]["mean"] < 1
-    for test in ["scroll", "lens-motion", "lens-energy", "press"]:
+    assert log["released-on-blur"]["mean"] < 1
+    for test in ["scroll", "lens-motion", "lens-energy", "press", "press-before-blur"]:
         assert log[test]["mean"] > 0.25, test
 
 

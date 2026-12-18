@@ -1,6 +1,7 @@
 """Build a portable motion loupe from record.py --harmony --fps 30 --dpr 2.
 
 python replay_motion.py HNC-WebUI-Review-frames HNC-Motion.html
+python replay_motion.py B-frames HNC-Motion.html --pair A-frames
 The frame offsets are specific to the 30 Hz walkthrough. No tweening, touch
 overlay or animations are added to the browser captures. Boxes use CSS pixels.
 """
@@ -34,14 +35,32 @@ CHAPTERS = [
 ]
 
 
-def build(folder, destination):
+def read_chapters(folder):
     trace=json.loads((folder/'trace.json').read_text())
-    if len(trace)!=1014 or any(abs(s[0]-trace[0][0]-i*1000/30)>1 for i,s in enumerate(trace)):
-        raise ValueError('Expected the 1014-frame 30 Hz harmony capture')
-    if trace[605][1]!='stats' or trace[800][1]!='settings':
+    if not trace or any(abs(s[0]-trace[0][0]-i*1000/30)>1 for i,s in enumerate(trace)):
+        raise ValueError('Capture must use --fps 30')
+    if (folder/'review.json').exists():
+        meta = json.loads((folder/'review.json').read_text())
+        if meta['fps'] != 30 or meta['dpr'] != 2:
+            raise ValueError('Expected --review --fps 30 --dpr 2')
+        for name, _, first, last, box, phases in meta['chapters']:
+            if not 0<=first<last<len(trace) or not all(first<=t<=last for label,t in phases):
+                raise ValueError('Invalid chapter '+name)
+        return meta['chapters']
+    if len(trace)!=1014 or trace[605][1]!='stats' or trace[800][1]!='settings':
         raise ValueError('Capture does not match the expected route sequence')
+    return CHAPTERS
+
+
+def build(folder, destination, pair=None):
     frames, seen, clips = [], {}, []
-    for name, caption, first, last, box, phases in CHAPTERS:
+    sources = [folder, pair] if pair else [folder]
+    # Keep complementary actions adjacent for easy A/B comparisons.
+    chapters = [read_chapters(src) for src in sources]
+    if pair and (len(chapters[0]) != len(chapters[1]) or chapters[0][0][0]==chapters[1][0][0]):
+        raise ValueError('Expected matching A and B --review captures')
+    sequence = [(src, action) for pair_actions in zip(*chapters) for src,action in zip(sources, pair_actions)]
+    for folder, (name, caption, first, last, box, phases) in sequence:
         indices = []
         for fid in range(first,last+1):
             with Image.open(folder/f'{fid:04d}.jpg') as original:
@@ -69,5 +88,6 @@ if __name__=='__main__':
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('frames',type=Path)
     parser.add_argument('output',type=Path)
+    parser.add_argument('--pair', type=Path, help='second --review capture for paired playback')
     args=parser.parse_args()
-    build(args.frames,args.output)
+    build(args.frames,args.output,args.pair)

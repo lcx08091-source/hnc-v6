@@ -68,6 +68,7 @@ def check(browser, preview, out):
     wait(page,"S.wpId==='custom' && document.documentElement.hasAttribute('data-wp-ready')")
     page.wait_for_timeout(900)
     page.evaluate("document.getElementById('toast').classList.remove('show')")
+    focus = page.evaluate("typeof focusLayout==='function' && focusLayout()")
     session = page.context.new_cdp_session(page)
     frames = []
     scene = 'initial'
@@ -88,18 +89,33 @@ def check(browser, preview, out):
 
     try:
         page.wait_for_timeout(100)
-        for selector in ['#bell','#v6-nav-btn','#sig-pill','.dd-btn','[data-key=gops]']:
+        controls = ['#roster-options','#roster-more','#device-finder'] if focus else ['.dd-btn','[data-key=gops]']
+        for selector in ['#bell','#v6-nav-btn','#sig-pill',*controls]:
             scene='press-'+selector
             hold(selector)
         scene='menu'
-        page.tap('.dd-btn')
-        page.wait_for_timeout(400)
-        page.tap('[data-filter=online_only]')
+        page.tap(controls[0])
+        if focus:
+            wait(page,"SM.open && !shSpring.raf")
+            page.tap('#sheet [data-choice=online_only]')
+            page.tap('#sheet [data-focus-command=apply]')
+            wait(page,"!SM.open && !SM.closing && !shSpring.raf")
+        else:
+            page.wait_for_timeout(400)
+            page.tap('[data-filter=online_only]')
+        wait(page,"S.filter==='online_only'")
         page.wait_for_timeout(460)
         scene='actions'
-        page.tap('[data-key=gops]')
-        page.wait_for_timeout(175)
-        page.tap('[data-key=gops]')
+        page.tap(controls[1])
+        if focus:
+            wait(page,"SM.open && !shSpring.raf")
+            page.tap('#sheet [data-focus-command=maintenance]')
+            page.wait_for_timeout(350)
+            page.tap('#sheet [data-close]')
+            wait(page,"!SM.open && !SM.closing && !shSpring.raf")
+        else:
+            page.wait_for_timeout(175)
+            page.tap('[data-key=gops]')
         page.wait_for_timeout(670)
         scene='scroll'
         touch(session,'Start',318,656)

@@ -26,18 +26,23 @@ def inspect_controls(page, visible_only=False):
     # the composited pixels, so wallpaper, projection and masks are included.
     regions = page.evaluate("""visibleOnly=>{
       const selectors = {
-        'search':'#q', 'days':'.device-query .dd-btn span', 'batch':'.device-actions button',
+        'search':'#q', 'days':'.device-query .dd-btn span,#roster-options span', 'batch':'.device-actions button',
         'online':'.quick-pills .qpill:not(.on)', 'selected':'.quick-pills .qpill.on',
         'brand':'.brand-title', 'carrier':'#sig-pill .sig-pill-txt',
-        'menu':'#bell', 'title':'.device-heading h2', 'name':'#dev-list .dev-h .nm',
+        'menu':'#bell', 'title':'.device-heading h2,.roster-title h2', 'name':'#dev-list .dev-h .nm',
         'speed':'.net-readout b', 'caption':'#hero-spark-hud span',
         'state':'.net-head #fresh', 'dock':'#tabs .tab.on'
       };
+      if (visibleOnly) selectors.inactive='.tabs .tab:not(.on)';
+      if (visibleOnly && document.querySelector('.focus-roster')) {
+        selectors.actions='#roster-more';
+        selectors.finder='#device-finder';
+      }
       const scale=devicePixelRatio, regions={};
       const sample=document.createElement('canvas').getContext('2d',{willReadFrequently:true});
       for(const [id,query] of Object.entries(selectors)) {
         const el=document.querySelector(query);
-        if(!el || !el.offsetWidth) {
+        if(!el || !el.offsetWidth || getComputedStyle(el).visibility==='hidden') {
           if(visibleOnly) continue;
           throw new Error('No '+id);
         }
@@ -46,7 +51,7 @@ def inspect_controls(page, visible_only=False):
           const mid = rect.top + rect.height / 2;
           if (mid < 0 || mid >= innerHeight || rect.right <= 0 || rect.left >= innerWidth) continue;
           const dock = document.querySelector('#tabs').getBoundingClientRect();
-          if (id !== 'dock' && mid >= dock.top && mid <= dock.bottom &&
+          if (id !== 'dock' && id !== 'inactive' && mid >= dock.top && mid <= dock.bottom &&
               rect.left < dock.right && rect.right > dock.left) continue;
         }
         const css=getComputedStyle(el,id==='search'?'::placeholder':null);
@@ -249,11 +254,16 @@ if __name__ == '__main__':
     cli.add_argument('out',type=Path)
     cli.add_argument('--sample-walls',type=Path,metavar='PHOTO_DIR',
                      help='Also sample visible controls across phone, tablet and landscape crops')
+    cli.add_argument('--walls-only',action='store_true',
+                     help='Sample either shipped layout without the standard navigation assertions')
     args=cli.parse_args()
+    if args.walls_only and not args.sample_walls:
+        cli.error('--walls-only requires --sample-walls')
     with sync_playwright() as engine:
         browser=launch(engine)
         try:
-            run(browser,args.preview,args.out)
+            if not args.walls_only:
+                run(browser,args.preview,args.out)
             if args.sample_walls:
                 sample_walls(browser,args.preview,args.out/'walls',args.sample_walls)
         finally:

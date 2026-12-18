@@ -8,7 +8,7 @@ import json
 from pathlib import Path
 from statistics import median
 
-from check_matrix import launch, open_preview, sync_playwright
+from check_matrix import PACKAGED, launch, open_preview, sync_playwright, wallpaper
 from check_optics import wait
 
 DRIVE = """async task=>{
@@ -60,14 +60,19 @@ DRIVE = """async task=>{
 }"""
 
 
-def measure(browser, preview, task, scale):
+def measure(browser, preview, task, scale, photo=None):
     page, errors = open_preview(browser, preview.read_text(), scale=scale)
     try:
         wait(page, "document.documentElement.hasAttribute('data-wp-ready')")
+        if photo:
+            wallpaper(page, Path('.'), photo)
+            page.evaluate("setGlassTint(38); setWpDim(12); setLgVariant('prism')")
+            assert page.evaluate("key => S.wpId===key && +S.glassTint===38 && +S.wpDim===12", photo)
         page.evaluate("setStyle('liquid');setTheme('dark');setWpBlur(0,true);go('settings')")
-        page.wait_for_selector('#p-settings.on .scard-h')
+        trigger = page.locator('#p-settings.on [data-key=scard-look]:visible').first
+        trigger.wait_for()
         page.wait_for_timeout(720)
-        page.locator('[data-foldkey=scard-look] .scard-h').first.tap()
+        trigger.tap()
         field = page.locator('#appearance-'+task)
         field.wait_for(state='attached')
         page.wait_for_timeout(740)
@@ -90,7 +95,7 @@ def run(pw, args):
             order = args.preview if run_index % 2 == 0 else args.preview[::-1]
             for task in args.inputs:
                 for html in order:
-                    result = measure(browser, html, task, args.dpr)
+                    result = measure(browser, html, task, args.dpr, args.match_photo)
                     samples.append(dict(file=html.name, run=run_index+1, **result))
                     print(html.name, task, result['sequence_ms'], 'ms', result['long_tasks'], 'long tasks', flush=True)
         metrics = ['sequence_ms','event_p50_ms','event_p95_ms','long_tasks','raf_max_ms','uploads']
@@ -101,7 +106,7 @@ def run(pw, args):
                 rows = [s for s in samples if s['input'] == task and s['file'] == preview.name]
                 summary[preview.name][task] = {k: median(r[k] for r in rows) for k in metrics}
         args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(json.dumps(dict(browser=browser.version, dpr=args.dpr,
+        args.out.write_text(json.dumps(dict(browser=browser.version, dpr=args.dpr, photo=args.match_photo,
                                              samples=samples, medians=summary), indent=2))
     finally:
         browser.close()
@@ -113,6 +118,7 @@ if __name__ == '__main__':
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--inputs', nargs='+', choices=['blur', 'dim', 'tint'], default=['blur', 'dim', 'tint'])
     parser.add_argument('--runs', type=int, default=1)
+    parser.add_argument('--match-photo', choices=PACKAGED, help='Use the same built-in photo and tint in both layouts')
     parser.add_argument('--dpr', type=float, default=2)
     with sync_playwright() as pw:
         run(pw, parser.parse_args())

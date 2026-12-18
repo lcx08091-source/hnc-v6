@@ -11,6 +11,11 @@ GROUPS = [
     ('新旧对照', 5, 2, 2), ('五套主题', 5, 2, 5), ('全域配方', 3, 2, 2),
     ('壁纸', 1, 2, 13), ('控件', 1, 1, 11)
 ]
+PAIR_GROUPS = [
+    ('布局对照', 5, 2, 2), ('设备操作', 6, 2, 2), ('清透修复', 1, 2, 2),
+    ('上版对照', 5, 2, 2), ('五套主题', 5, 2, 5), ('全域配方', 3, 2, 2),
+    ('壁纸', 13, 2, 2), ('昼夜对照', 5, 1, 2)
+]
 
 
 def run(browser, preview, out):
@@ -23,9 +28,11 @@ def run(browser, preview, out):
     page.set_content(preview.read_text())
     page.wait_for_selector('#stage img')
     labels = page.locator('nav button').all_text_contents()
-    assert labels == [g[0] for g in GROUPS], labels
+    paired = page.locator('body.paired').count()
+    groups = PAIR_GROUPS if paired else GROUPS
+    assert labels == [g[0] for g in groups], labels
     total = 0
-    for i, (label, scenarios, tones, images) in enumerate(GROUPS):
+    for i, (label, scenarios, tones, images) in enumerate(groups):
         page.locator('nav button').nth(i).tap()
         mode, scene = page.locator('#mode'), page.locator('#scene')
         options = mode.locator('option:enabled').evaluate_all('opts=>opts.map(o=>o.value)')
@@ -54,6 +61,13 @@ def run(browser, preview, out):
         print('PASS', label, scenarios * tones)
     page.locator('nav button').first.tap()
     stage = page.locator('#stage')
+    if paired:
+        for value in (0,100,50):
+            button = page.locator(f'#views [data-split="{value}"]')
+            button.tap()
+            assert button.get_attribute('aria-pressed')=='true'
+            assert page.locator('#bar').is_visible() == (value==50)
+            assert stage.evaluate("n=>getComputedStyle(n).getPropertyValue('--x')") == str(value)+'%'
     bounds = stage.bounding_box()
     touch = page.context.new_cdp_session(page)
     y = min(490, bounds['y']+bounds['height']*.4)

@@ -1,6 +1,7 @@
 """Capture real, deterministic Chromium frames of the single-file HNC preview.
 Usage: python record.py /absolute/path/preview.html [/absolute/path/out.mp4] --wall lake.jpg
 Day/night and Alpha 2: python record.py preview.html output.mp4 --harmony --fps 30 --dpr 2
+Clear / Focus: python record.py offline.html clip.mp4 --review
 Requires playwright, /usr/bin/chromium and ffmpeg. Playwright's clock advances
 at fixed intervals so CPU load on the render host cannot drop gesture samples.
 This recording shows the UI, not native GPU frame times.
@@ -23,12 +24,16 @@ parser.add_argument("out", nargs='?', type=Path, default=here / "HNC-Interaction
 parser.add_argument("--wall", type=Path)
 parser.add_argument("--harmony", action="store_true",
                     help="record the layered walkthrough and Alpha 2 from an offline review with embedded wallpaper")
+parser.add_argument("--review", action="store_true",
+                    help="capture the current layout with touch gestures and export the chapter positions")
 parser.add_argument("--fps", type=int, help="defaults to 30 with --harmony, otherwise 25")
 parser.add_argument("--dpr", type=float, help="defaults to 2 with --harmony, otherwise 1")
 parser.add_argument("--light", action="store_true", help="short trial with an abbreviated walkthrough")
 parser.add_argument("--tint", type=int, default=27)
 parser.add_argument("--dark", action="store_true")
 args = parser.parse_args()
+if args.review:
+    args.harmony = True
 if args.fps is None:
     args.fps = 30 if args.harmony else 25
 if args.dpr is None:
@@ -46,6 +51,7 @@ frames = args.out.parent / (args.out.stem + '-frames')
 frames.mkdir(exist_ok=True)
 index = 0
 trace = []
+chapters = []
 start = time.monotonic()
 
 # Keep any native CSS/WAAPI transitions on the same review clock as
@@ -236,6 +242,134 @@ with sync_playwright() as playwright:
             y = page.locator(selector).first.bounding_box()['y']
             scrollTo(page.evaluate("document.querySelector('.page.on').scrollTop") + y-target, duration)
 
+        if args.review:
+            expect("S.style==='liquid' && S.page==='devices'")
+            focus = page.evaluate("focusLayout()")
+            tag = 'B' if focus else 'A'
+
+            def chapter(name, caption, box):
+                chapters.append([name, caption, index, None, box, []])
+
+            def mark(text):
+                chapters[-1][-1].append([text, index])
+
+            def end_chapter():
+                chapters[-1][3] = index-1
+
+            hold(.65)
+            chapter(tag+' 底栏', '按住「设备」缓缓滑过「应用」，再折回「护航」。松手前，前景页面保持不动。',
+                    (0, 664, 390, 844))
+            x, y = center(tab('devices'))
+            dx = center(tab('apps'))[0] - x
+            hold(.2)
+            mark('按住')
+            finger('Start', x, y)
+            hold(.32)
+            ease(.43, lambda t: finger('Move', x+dx*.5*t, y-4*t))
+            mark('两项之间')
+            hold(.29)
+            expect("L.down && L.drag && S.page==='devices' && lens.classList.contains('crossing')")
+            ease(.98, lambda t: finger('Move', x+dx*(.5+2.84*t), y-4+9*math.sin(math.pi*t)))
+            mark('折返')
+            ease(.57, lambda t: finger('Move', x+dx*(3.34-1.28*t), y-4+5*t))
+            hold(.12)
+            mark('松开')
+            finger('End')
+            hold(.75)
+            expect("S.page==='vector' && !L.down")
+            end_chapter()
+            hold(.32)
+            chapter(tag+' 换页', '拖回「设备」，观察选中位置和搜索入口。' if focus else
+                    '拖回「设备」，留意图标随透镜经过依次变成实心。', (0, 622, 390, 844))
+            hold(.15)
+            mark('按住')
+            x,y = center(tab('vector'))
+            end,_ = center(tab('devices'))
+            finger('Start',x,y)
+            hold(.23)
+            mark('横拖')
+            ease(.95, lambda t: finger('Move', x+(end-x)*t, y-5*math.sin(math.pi*t)))
+            hold(.15)
+            mark('松开')
+            finger('End')
+            hold(.8)
+            end_chapter()
+            expect("S.page==='devices'")
+
+            if focus:
+                chapter('B 操作', '点设备标题右侧的更多按钮，展开操作面板，轻拉后让它回弹。',
+                        (0, 255, 390, 708))
+                hold(.20)
+                mark('轻点')
+                press('#roster-more', .19)
+                hold(.68)
+                expect("SM.open && !!document.querySelector('.focus-action-list')")
+                x,y = center('#sheet .grab')
+                mark('下拉')
+                finger('Start', x, y)
+                hold(.1)
+                ease(.4, lambda t: finger('Move', x, y+65*t))
+                mark('松开')
+                finger('End')
+                hold(.56)
+                expect("SM.open && !SM.closing")
+                end_chapter()
+                press('#sheet [data-close]')
+                hold(.61)
+                expect("!SM.open")
+                press('#roster-options')
+                hold(.75)
+                press('#sheet [data-choice=shaped]')
+                hold(.62)
+                press('#sheet [data-close]')
+                hold(.7)
+                expect("!SM.open && S.qpill==='all'")
+            else:
+                chapter('A 筛选', '从全部滑过限速，再回到限速一项松手。', (0, 355, 390, 634))
+                hold(.14)
+                mark('按住')
+                slide('[data-qpill=all]', '[data-qpill=shaped]', .79, 113)
+                mark('松开')
+                hold(.77)
+                expect("S.qpill==='shaped'")
+                mark('复位')
+                press('[data-qpill=all]')
+                hold(.58)
+                end_chapter()
+                expect("S.qpill==='all'")
+                align('[data-key=gops]', 89, .8)
+                press('[data-key=gops]', .22)
+                hold(.95)
+                expect("S.open.gops")
+                press('[data-key=gops]')
+                hold(.55)
+                expect("!S.open.gops")
+
+            # A scripted page scroll moves rows beneath the fixed glass.
+            # Align before expansion so Chromium doesn't start a second,
+            # wall-clock smooth scroll during a deterministic capture.
+            align('#dev-list .dev-h', 147 if focus else 120, .93)
+            hold(.28)
+            chapter(tag+' 详情', '展开第一台设备，查看网络控制。没有提交限速操作。',
+                    (0, 69, 390, 498))
+            hold(.16)
+            mark('按住')
+            press('#dev-list .dev-h', .23)
+            mark('展开')
+            hold(1.12)
+            expect("!!document.querySelector('.dev.open')")
+            mark('收起')
+            press('.dev.open .dev-h', .18)
+            hold(.61)
+            end_chapter()
+            expect("!document.querySelector('.dev.open')")
+            scrollTo(0, .79)
+            hold(.45)
+            press('#theme-btn', .21)
+            hold(1.25)
+            expect("S.page==='devices'")
+            return
+
         # The wallpaper and traffic sample stay the same across both themes.
         expect("S.style==='liquid' && S.page==='devices' && isDark()")
         hold(1.12)
@@ -391,6 +525,12 @@ with sync_playwright() as playwright:
                 raise AssertionError(('review clock drift', i, elapsed_ms))
     b.close()
     (frames/'trace.json').write_text(json.dumps(trace))
+    if args.review:
+        (frames/'review.json').write_text(json.dumps(dict(
+            fps=args.fps, dpr=args.dpr, chapters=chapters
+        ), ensure_ascii=False, indent=2))
+    else:
+        (frames/'review.json').unlink(missing_ok=True)
     print('frames',index,'elapsed',time.monotonic()-start)
 
 subprocess.run(['ffmpeg','-hide_banner','-loglevel','error','-y','-framerate',str(args.fps),

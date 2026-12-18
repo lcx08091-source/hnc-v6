@@ -26,7 +26,7 @@ def check_appearance(page, folder):
         })
         page.wait_for_function("""() => S.wpId==='custom' && document.querySelector('#lab-bg').value==='custom' &&
           !document.querySelector('#lab-scenes button[aria-pressed=true]')""")
-        for key in reversed(ids):
+        for key in [k for k in ids if k != wp] + [wp]:
             btn = page.locator(f"#lab-scenes button[data-scene={key}]")
             btn.tap()
             page.wait_for_function("id=>S.wpId===id && document.documentElement.dataset.wpReady==='1'", arg=key)
@@ -144,6 +144,12 @@ def run(browser, html, folder):
     assert not page.evaluate("HNCMock.paused")
     tap("#lab-pause")
     assert page.evaluate("HNCMock.paused")
+    before_fold = preset()
+    tap("#lab-fold")
+    assert page.is_hidden("#visual-lab") and page.is_hidden("#mode-pill")
+    tap(".header .brand[role=button]")
+    assert page.is_visible("#visual-lab") and page.is_visible("#mode-pill")
+    assert preset() == before_fold and page.evaluate("HNCMock.paused")
     page.locator("#lab-mode").select_option("light")
     assert page.locator("input[data-adjust]").count() == 19
     assert page.locator("input[data-adjust]:disabled").count() == 0
@@ -157,6 +163,12 @@ def run(browser, html, folder):
         tap(f"[data-scope={kind}]")
         page.wait_for_function("""scope=> {
             const full = scope==='full';
+            if (document.documentElement.dataset.layout==='focus') {
+              return document.documentElement.dataset.lgScope===scope &&
+                document.querySelector('.focus-monitor') &&
+                !!document.querySelector('.focus-roster[data-refract]')===full &&
+                !document.querySelector('.focus-roster [data-refract]');
+            }
             return document.documentElement.dataset.lgScope===scope &&
               !!document.querySelector('.net-overview[data-refract]')===full &&
               !!document.querySelector('#dev-list[data-refract]')===full;
@@ -205,7 +217,8 @@ def run(browser, html, folder):
         tap("[data-group=" + group + "]")
         page.locator("input[data-adjust=" + name + "]").press("ArrowRight")
     modified = preset()
-    assert modified["values"]["zoom"] == page.evaluate("HNCMotion.get().zoom") == 1.09
+    expected_zoom = round(defaults["values"]["zoom"] + .01, 2)
+    assert modified["values"]["zoom"] == page.evaluate("HNCMotion.get().zoom") == expected_zoom
     assert modified["values"]["blur"] == 2.1
     tap("[data-group=files]")
     page.locator("#lab-name").fill("实验 01")
@@ -213,6 +226,10 @@ def run(browser, html, folder):
     assert page.locator("#lab-list option").first.inner_text() == "实验 01"
     tap("#lab-default")
     assert preset()["values"] == defaults["values"]
+    assert preset()["tint"] == defaults["tint"]
+    # Existing files retain their own zoom after a change of default.
+    assert page.evaluate("() => {const p=HNCLab.snapshot();p.values.zoom=1.08;return HNCLab.read(p)}")
+    assert preset()["values"]["zoom"] == page.evaluate("HNCMotion.get().zoom") == 1.08
     tap("#lab-read")
     assert preset() == modified
     # Both partial and out-of-range data must be rejected atomically.
