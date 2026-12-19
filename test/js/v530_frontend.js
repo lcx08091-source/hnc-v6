@@ -250,7 +250,8 @@ const cases = {
         const marker = '<input class="fd-scrub" type="range" min="0"';
         const plot = extract(src, 'focusTimeline');
         eq(plot.split(marker).length, 2, '统计时间游标必须归属流量图');
-        const binding = extract(src.replace('(function bindUsageTimeline', 'function bindUsageTimeline'), 'bindUsageTimeline');
+        const shared = fs.readFileSync(path.join(webDir, 'js/observations.js'), 'utf8');
+        const binding = extract(shared.replace('(function bindUsageTimeline', 'function bindUsageTimeline'), 'bindUsageTimeline');
         eq(binding.includes("classList.contains('fd-scrub')"), true, '只处理统计游标');
         eq(/\b(?:api|fetch|req|saveConfig|busyWhile|localStorage|LS)\b/.test(binding), false, '选择采样点不执行管控或持久化');
         txt = txt.replace(plot, plot.replace(marker, ''));

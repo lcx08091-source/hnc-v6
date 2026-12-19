@@ -1152,7 +1152,7 @@ cases['app-history-state'] = function () {
   const env={S,num:x=>Number(x)||0,esc:String,fmtDur:n=>n+'秒',bytes:n=>n+'B',clamp:(v,l,h)=>Math.min(h,Math.max(l,v)),
     dFold:(_k,_v,_t,label,body)=>label+' '+body,fgNowHtml:()=>'',atNeed:()=>{},sum:(arr,get)=>arr.reduce((s,x)=>s+get(x),0),
     $:s=>s,morph:(key,html)=>{els[key]=plain(html);},activeHistColors:()=>Array(8).fill('blue'),appNmH:(_id,n)=>n,TUNNEL_ID:'tunnel'};
-  const stats=loadSafe(js('stats'),['appHistoryReading','appUsageBars','dpiHistoryReading','paintDpiHist','paintUnkTraffic'],env);
+  const stats=loadSafe([js('observations'),js('stats')],['appHistoryReading','appUsageBars','dpiHistoryReading','paintDpiHist','paintUnkTraffic'],env);
   env.appHistoryReading=stats.appHistoryReading;
   const dev=loadSafe(js('devices'),['appUsageKnown','appTimeInner','appTimeFold','policyBadges','appControlsMissing','appControlsWaiting','shapeOf'],env);
   const html=()=>dev.appTimeFold(d)+dev.policyBadges(d);
@@ -1259,7 +1259,7 @@ cases['dpi-sample-health'] = function () {
   assert(S.dpiSpark.packets.length === 1, '同接口重绑计数器回退时重置趋势');
 
   const data={history_status:'available',sample_count:1,total_rx:0,total_tx:0,by_hour:[],by_app:[]};
-  const b=loadSafe(js('stats'),['dpiHistoryReading','dpiRebindFeedback'],{errText:e=>e.message});
+  const b=loadSafe([js('observations'),js('stats')],['dpiHistoryReading','dpiRebindFeedback'],{errText:e=>e.message});
   const history=(code,extra)=>b.dpiHistoryReading({...data,history_status:code,...extra});
   assert(/合计 0 B/.test(history('available').note),'有效零字节样本要如实显示');
   assert(/暂无可用/.test(history('empty').note),'无样本');
@@ -1383,7 +1383,7 @@ cases['dpi-read-coalescing'] = async function () {
   assert(h.dpiObservation().status === 'idle' && !S.dpiErr, '失败后可重新采集');
 
   S.dpiHist={}; S.appUsage={}; S.dpiUnk={};
-  const bHist=loadSafe(js('stats'),['loadUsageWindow','loadDpiHist','loadAppUsage','loadDpiUnk'],{S,api,usageWindowReads:{},errText:e=>e.message});
+  const bHist=loadSafe([js('observations'),js('stats')],['loadUsageWindow','loadDpiHist','loadAppUsage','loadDpiUnk'],{S,api,usageWindowReads:{},errText:e=>e.message});
   for (const [method,layer] of [['loadDpiHist','dpiHist'],['loadAppUsage','appUsage'],['loadDpiUnk','dpiUnk']]) {
     reqs.length=0;
     const old=bHist[method](1,true), joined=bHist[method](1), next=bHist[method](1,true);
@@ -1414,7 +1414,7 @@ cases['dpi-read-coalescing'] = async function () {
 cases['studio-sampler-status'] = function () {
   const S = { studio: null, self: null };
   let usable = false;
-  const h = loadSafe([js('core'),js('apps')], ['dpiClockAnchor', 'dpiServerNow', 'studioExpired', 'studioCurMode', 'studioStatus', 'selfAttribution', 'appRows'], { S, appName: a => a.pkg || 'uid', num: x => Number(x) || 0, dpiObservation: () => ({ usable }) });
+  const h = loadSafe([js('core'),js('observations'),js('apps')], ['dpiClockAnchor', 'dpiServerNow', 'studioExpired', 'studioCurMode', 'studioStatus', 'selfAttribution', 'appRows'], { S, appName: a => a.pkg || 'uid', num: x => Number(x) || 0, dpiObservation: () => ({ usable }) });
   assert(h.studioStatus().cls === 'warn' && h.studioCurMode() === '', '尚未读取配置不可展示为开启或已关闭');
   S.studio = { capture: { mode: 'smart_screen', enabled: true, capturing_now: true } };
   assert(h.studioStatus().cls !== 'ok', '允许采集不代表实际正在采集');
@@ -2103,7 +2103,7 @@ cases['logout-revocation-feedback'] = async function () {
 
 cases['studio-write-and-privacy-sync'] = async function () {
   const { detailJSON } = load(js('core'), ['detailJSON']);
-  const { studioWriteFeedback: feedback, studioDistillFeedback: distill } = loadSafe(js('apps'), ['studioWriteFeedback', 'studioDistillFeedback'], { detailJSON });
+  const { studioWriteFeedback: feedback, studioDistillFeedback: distill } = loadSafe(js('observations'), ['studioWriteFeedback', 'studioDistillFeedback'], { detailJSON });
   const valid = { ok: true, status: 'ok', enabled: true, mode: 'smart_screen', dpid_synced: true, self_capture_enabled: false };
   const wait = Object.assign({}, valid, { dpid_synced: false, status: 'pending_sync' });
   for (const r of [null, {}, { ok: false }, { ok: true, enabled: false }, { ...valid, mode: 'off' }, { ...valid, status: 'partial' }]) {

@@ -1,114 +1,11 @@
 /* HNC WebUI · apps.js —— v5.38.0 应用区重构: 「活跃应用」(热点+本机) + 「应用规则中心」(五合一规则收口)
  * 注: selfStudioCardHtml 保留在此文件供「分析 → DPI 与自训」直接调用(经典全局脚本同作用域)。 */
+// 此视图与分析页一起加载，常驻状态和共享读数见 observations.js。
 'use strict';
 
 var APP_COLORS = ['#007AFF', '#FF2D55', '#34C759', '#FF9500', '#AF52DE', '#5856D6', '#00C7BE', '#FF3B30', '#32ADE6', '#A2845E'];
 function appColor(s) { var h = 0; s = String(s || ''); for (var i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) | 0; return APP_COLORS[Math.abs(h) % APP_COLORS.length]; }
 function appName(a, uid) { return (a.display_name && a.display_name.trim()) || (a.pkg ? a.pkg.split('.').slice(-1)[0] : 'uid ' + uid); }
-S.studio = null; S.studioRecipeOpen = false;
-if (S.appsSub !== 'active' && S.appsSub !== 'rules') S.appsSub = 'active';
-
-function studioCurMode() {
-  var st = S.studio || {}, cap = st.capture || {}, self = S.self || {};
-  if (cap.mode === 'smart_screen' || cap.mode === 'lease_15m' || cap.mode === 'off') return cap.mode;
-  if (num(cap.lease_rem_sec) > 0) return 'lease_15m';
-  if (cap.enabled === true || self.enabled === true) return 'smart_screen';
-  return cap.enabled === false ? 'off' : '';
-}
-
-// 工作台有独立的状态读取。复读同一份报告不能延长接口状态的有效期。
-function studioExpired() {
-  var st = S.studio;
-  if (!st) return false;
-  var elapsed = S.studioReadAt ? (Date.now() - S.studioReadAt) / 1000 : 0;
-  var checked = dpiServerNow(), stamp = st.generated_at, cap = st.capture || {};
-  if (elapsed < -5 || elapsed > 90) return true;
-  if (stamp != null && (!Number.isSafeInteger(stamp) || stamp <= 0 || checked - stamp > 90)) return true;
-  var now = Math.max(checked, (stamp || 0) + Math.max(0, Math.floor(elapsed)));
-  if (cap.mode === 'lease_15m' && cap.lease_rem_sec > 0 && (stamp ? now - stamp : elapsed) >= cap.lease_rem_sec) return true;
-  var seen = S.self && S.self.observed_at;
-  return !!(cap.capturing_now && seen && now && (now - seen > 90 || seen > now + 5));
-}
-// 自训的亮屏策略只表示允许采集，需等采集端也报告开启才能显示运行状态。
-function studioStatus() {
-  var cap = S.studio && S.studio.capture || {}, mode = studioCurMode();
-  if (cap.sync_error) return { v: '同步异常', cls: 'warn', s: '采集策略和运行标记未同步' };
-  if (studioExpired()) return { v: '接口状态已过期', cls: 'warn', s: '等待本机采集接口重新确认' };
-  if (mode === 'off' && cap.capturing_now) return { v: '等待停止', cls: 'warn', s: '已选择关闭，采集端尚未停止' };
-  if (mode === 'off' && cap.capture_state_known === false) return { v: '已设为关闭', cls: '', s: '尚未收到采集端确认' };
-  if (mode === 'off') return { v: '已关闭', cls: '', s: '可在上方自训工作台开启本机采样' };
-  if (cap.capture_requested === false && cap.capturing_now) {
-    return { v: '等待暂停', cls: 'warn', s: '采集端与当前策略不一致' };
-  }
-  if (cap.capture_state_known === false && cap.capture_requested !== false) {
-    return { v: '待确认', cls: 'warn', s: '等待本机采集接口回报' };
-  }
-  if (cap.capturing_now === true && cap.capture_state_known === true && mode) {
-    return { v: '接口已打开', cls: 'ok', s: '样本量以实际可解析事件为准' };
-  }
-  if (cap.capturing_now === false) {
-    if (cap.capture_requested === true) return { v: '暂未采集', cls: 'warn', s: '策略已允许，未发现已打开的采集接口' };
-    if (cap.screen_known === false) return { v: '暂停采集', cls: '', s: '未能确认亮屏，已暂停自动采样' };
-    if (cap.screen_on === false) return { v: '熄屏暂停', cls: '', s: '确认亮屏后自动恢复' };
-    return { v: '暂停采集', cls: '', s: '当前采集策略已暂停' };
-  }
-  if (mode && cap.capturing_now === true && dpiObservation().usable && S.self && S.self.enabled === true) {
-    return { v: mode === 'lease_15m' ? '集中快训中' : '采集中', cls: 'ok', s: '按可见套接字与 UID 归属记录本机应用' };
-  }
-  return { v: '待确认', cls: 'warn', s: mode ? '等待本机采样状态回报' : '未读取到本机自训配置' };
-}
-
-var studioRead;
-function loadSelfStudio() {
-  if (S.connected === false || S.logoutNotice) return Promise.resolve();
-  var gen = api.writeGen;
-  if (studioRead && studioRead.gen === gen) return studioRead.promise;
-  var slot = studioRead = { gen: gen, startedAt: Date.now() };
-  var finish = function () { if (slot === studioRead) studioRead = null; };
-  slot.promise = api.getSafe('/api/self/studio', null, null).then(function (r) {
-    if (studioRead !== slot || S.connected === false || S.logoutNotice || gen !== api.writeGen || api.writeInFlight) return;
-    if (!r || !r.generated_at || !S.studio || S.studio.generated_at !== r.generated_at) S.studioReadAt = slot.startedAt;
-    S.studio = r && r.capture && r.ok !== false ? r : null;
-    S.selfIfaces = null;
-    if (!S.studio) { S.selfCfg = null; return; }
-    var cap = r.capture;
-    S.selfCfg = {
-      enabled: cap.enabled === true,
-      auto_expand_enabled: cap.auto_expand_enabled === true,
-      auto_promote_enabled: cap.auto_promote_enabled === true
-    };
-    if (Array.isArray(cap.active_ifaces) && cap.active_ifaces.length) {
-      var hsAct = S.hotspot && S.hotspot.active === true && S.hotspot.iface && !/^(vgate|veth|tun|ppp|dummy|lo)/i.test(S.hotspot.iface);
-      S.selfIfaces = {
-        enabled: cap.enabled === true,
-        ap_iface: hsAct ? S.hotspot.iface : '',
-        ifaces: cap.active_ifaces.map(function (x) { return { name: x.name, rx_bytes: num(x.rx_bytes), eligible: true, capture_open: x.capture_open === true }; })
-      };
-    }
-  }).then(finish, function (e) { finish(); throw e; });
-  return slot.promise;
-}
-
-function loadApps() {
-  var session = S.dpiSession, gen = api.writeGen;
-  function valid() {
-    return session === S.dpiSession && S.connected !== false && !S.logoutNotice && gen === api.writeGen && !api.writeInFlight;
-  }
-  if (!valid()) return Promise.resolve();
-  return Promise.all([
-    loadDpiState(),
-    loadSelfStudio(),
-    typeof loadAppUsage === 'function' ? loadAppUsage(1) : Promise.resolve(),
-    typeof loadDisc === 'function' ? loadDisc() : Promise.resolve()
-  ]).then(function () {
-    if (valid() && !S.studio) {
-      return Promise.all([
-        api.getSafe('/api/self', null, {}).then(function (r) { if (valid() && !S.studio) S.selfCfg = r || {}; }),
-        api.getSafe('/api/self/ifaces', null, null).then(function (r) { if (valid() && !S.studio) S.selfIfaces = r; })
-      ]);
-    }
-  }).then(paintAppsDot);
-}
 
 /* 本机真值常驻自训工作台 —— 已迁入「分析 → DPI 与自训」统一承载 */
 function selfStudioCardHtml() {
@@ -194,70 +91,6 @@ function selfStudioCardHtml() {
     (mode && mode !== 'off' && attr.note ? '<div class="note">' + esc(attr.note) + '</div>' : '') +
     metrics + actions + recipe + automation +
   '</div>';
-}
-
-function rulesPendingCount() {
-  var discN = S.disc && Array.isArray(S.disc.groups) ? S.disc.groups.length : 0;
-  var candN = 0;
-  if (S.self) {
-    if (Array.isArray(S.self.candidate_samples) && S.self.candidate_samples.length > 0) {
-      var unprom = S.self.candidate_samples.filter(function (c) { return c && !c.promoted && c.tier !== 'shared'; }).length;
-      candN = unprom > 0 ? Math.max(unprom, num(S.self.candidate_high)) : 0;
-    } else {
-      candN = num(S.self.candidate_high);
-    }
-  }
-  return discN + candN;
-}
-
-function appsPendingSig() {
-  var cnt = rulesPendingCount();
-  if (cnt <= 0) return '';
-  var g = S.disc && Array.isArray(S.disc.groups) ? S.disc.groups[0] : null;
-  var g0 = g ? ((g.id || g.key || '') + '|' + (Array.isArray(g.suffixes) ? g.suffixes.join(',') : (g.suffix || ''))) : '';
-  var c0 = '';
-  if (S.self && Array.isArray(S.self.candidate_samples)) {
-    var firstUnp = S.self.candidate_samples.filter(function (c) { return c && !c.promoted && c.tier !== 'shared'; })[0];
-    if (firstUnp) c0 = firstUnp.apex || '';
-  }
-  return cnt + ':' + g0 + ':' + c0;
-}
-function paintAppsDot() {
-  var sig = appsPendingSig();
-  if (S.page === 'apps' && sig) LS.set('hnc6.apps_seen_sig', sig);
-  var seen = LS.get('hnc6.apps_seen_sig', '');
-  var on = !!sig && sig !== seen;
-  $$('.tab[data-tab="apps"] .dot').forEach(function (d) { d.hidden = !on; });
-}
-
-// 接口已打开不等于可识别应用。UID 表的失效窗口与采集端两个 5 秒周期一致。
-function selfAttribution() {
-  var self = S.self || {}, status = self.attribution_status || '', legacy = !status;
-  var usable = dpiObservation().usable && self.enabled === true;
-  var now = dpiServerNow(), observed = self.observed_at, tick = self.last_attrib_tick;
-  if (!usable) status = self.enabled === false ? 'disabled' : 'unknown';
-  else if (!now || (observed != null && (!Number.isSafeInteger(observed) || observed <= 0 || now - observed > 90 || observed > now + 5))) status = 'stale';
-  else if (legacy) status = self.apps_by_uid ? 'legacy' : 'waiting';
-  else if (status === 'active' || status === 'partial') {
-    if (self.attribution_sources === 0) status = 'unavailable';
-    else if (!Number.isSafeInteger(tick) || tick <= 0 || tick > now + 1 || now - tick > 10) status = 'stale';
-    else if (self.package_map_available === false || self.attribution_sources < self.attribution_expected) status = 'partial';
-  }
-  var labels = { disabled: '已暂停', waiting: '待采样', unavailable: '不可用', partial: '部分可见', active: '归属可用', stale: '已过期', legacy: '旧版快照' };
-  var text = {
-    unavailable: '无法读取本机套接字表，暂不能按 UID 统计',
-    partial: '仅能读取部分应用归属', waiting: '等待本机应用归属采样',
-    stale: '本机应用归属样本已过期，等待刷新', disabled: '本机应用归属已暂停',
-    legacy: '旧版采集端未报告应用归属的可见范围'
-  };
-  var note = Object.prototype.hasOwnProperty.call(text, status) ? text[status] : status === 'active' ? '' : '应用归属状态待确认';
-  if (status === 'partial' && self.attribution_expected > 0) note += ' · 连接表 ' + num(self.attribution_sources) + '/' + num(self.attribution_expected);
-  if (status === 'partial' && self.package_map_available === false) note += ' · 无包名映射，仅按 UID 显示';
-  return {
-    status: status, label: Object.prototype.hasOwnProperty.call(labels, status) ? labels[status] : '待确认',
-    note: note, visible: usable && (status === 'active' || status === 'partial' || status === 'legacy'),
-    complete: usable && status === 'active'
-  };
 }
 
 function appRows() {
@@ -486,7 +319,6 @@ function ifaceChips(omitEmpty) {
   return out.length ? '<div class="chips" data-mkey="app-ifaces">' + out.join('') + '</div>' : empty;
 }
 
-var selfConnSeq = 0;
 function selfConnSheet() {
   var seq = ++selfConnSeq;
   sheet('<h3>本机连接明细</h3><div class="sub">最近一次保存的本机连接样本 · 按应用或 UID 分组</div><div id="sc-body"><div class="note">加载中…</div></div><button class="btn sec wide press" data-close style="margin-top:12px">关闭</button>', { tall: true });
@@ -640,7 +472,6 @@ function appsContent(focused) {
     '<div class="sec"><span>4. 人工纠正、群智规则包与自定义 JSON 库</span></div>' + tools);
 }
 
-
 // Prefer an application-family pictogram over an ambiguous first letter. The
 // label remains the authoritative identity, including unknown/system UIDs.
 var focusAppGlyphs = [
@@ -710,7 +541,6 @@ function exportDiagBoxHtml() {
       '<div class="sec" style="margin-top:6px"><span>最近的导出</span><button class="linkish" data-act="export-list">刷新</button></div><div class="rows" id="exp-list" data-keep><div class="note">点「刷新」加载列表</div></div>' +
     '</div></div></div></div>';
 }
-var exportListSeq = 0;
 function loadExports() {
   var seq = ++exportListSeq, el = $('#exp-list');
   return api.get('/api/exports').then(function (r) {
@@ -738,46 +568,6 @@ function buildExport(btn) {
     var current = $('[data-act="export-build"]');
     if (current) { current.disabled = false; current.lastChild.textContent = '打包导出样本'; }
   });
-}
-function downloadExport(name, url) {
-  if (!/^[A-Za-z0-9._-]+$/.test(name)) { toast('文件名不合法', 'err'); return; }
-  if (!KSU) {
-    var href = url || '/api/exports/' + encodeURIComponent(name);
-    var a = document.createElement('a'); a.href = href; a.download = name; document.body.appendChild(a); a.click(); a.remove();
-    if (/^blob:/i.test(href) && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
-      setTimeout(function () { try { URL.revokeObjectURL(href); } catch (_) {} }, 3000);
-    }
-    return;
-  }
-  shell('mkdir -p /sdcard/Download && cp ' + sq(HNC_DIR + '/exports/' + name) + ' /sdcard/Download/ && echo ok').then(function () { toast('已存到 /sdcard/Download/' + name); }, function (e) { toast(errText(e), 'err'); });
-}
-// 已保存的策略、通知确认和接口是否已打开是三个独立状态。
-function studioWriteFeedback(r, target, label) {
-  var toggle = typeof target === 'boolean';
-  var d = toggle ? r : r && detailJSON(r);
-  var status = d && d.status || r && r.status;
-  var valid = r && !r.error && (r.ok === true || (toggle && r.ok == null && status === 'ok'));
-  var normalize = function (v) { return v === 'stop' ? 'off' : v === 'full' || v === 'observe' ? 'lease_15m' : v; };
-  var mode = d && normalize(d.mode);
-  if (!valid || !d || (toggle ? d.enabled !== target : mode !== normalize(target)) ||
-      (toggle && !label && mode && (mode !== 'off') !== target) ||
-      (status && status !== 'ok' && status !== 'pending_sync' && status !== 'applied')) {
-    throw new Error(r && r.error || '采集策略写入未确认，请刷新后核对');
-  }
-  var name = label ? label + (target ? '开启' : '关闭') :
-    ({ smart_screen: '亮屏采集', lease_15m: '集中快训', off: '关闭采集' }[mode] || (target ? '启用采集' : '关闭采集'));
-  var synced = status !== 'pending_sync' && r.status !== 'pending_sync' && d.dpid_synced === true;
-  return { ok: synced, tone: synced ? 'ok' : 'warn', mode: mode,
-    text: name + '已保存 · ' + (synced ? '已通知采集端' : '等待采集端同步') };
-}
-function studioDistillFeedback(r) {
-  var raw = r && detailJSON(r), d = raw && (raw.distill || raw);
-  if (!r || r.ok !== true || !d || !Number.isFinite(d.exclusive_fps) || !Number.isFinite(d.startup_usable)) {
-    return { text: '蒸馏结果未确认', tone: 'warn' };
-  }
-  var synced = d.dpi_synced === true && r.status !== 'partial' && r.status !== 'pending_sync';
-  return { text: '蒸馏完成 · 专属特征 ' + d.exclusive_fps + ' 个 · 启动特征 ' + d.startup_usable + ' 个' +
-    (synced ? ' · 已同步' : ' · 等待同步'), tone: synced ? 'ok' : 'warn' };
 }
 function selfToggle(el, path) {
   var on = el.getAttribute('aria-checked') === 'true';
@@ -825,23 +615,3 @@ function excludeApp(pkg, name) {
     }).then(function () { if (S.page === 'apps') renderApps(false); if (S.page === 'settings') renderSettings(false); }).catch(function (e) { toast(errText(e), 'err'); });
   });
 }
-
-(function bindAppsHostEntryDelegate() {
-  if (typeof document === 'undefined' || document.__appsHostEntryBound) return;
-  document.__appsHostEntryBound = true;
-  document.addEventListener('click', function (ev) {
-    var t = typeof evEl === 'function' ? evEl(ev) : (ev && ev.target);
-    if (!t || typeof t.closest !== 'function') return;
-    var btn = t.closest('[data-apps-host-jump]');
-    if (!btn) return;
-    ev.preventDefault();
-    var md = btn.getAttribute('data-apps-host-jump') || 'live';
-    if (typeof haptic === 'function') haptic(8);
-    if (typeof window.openV6Subtab === 'function') {
-      window.openV6Subtab('host', { mode: md });
-    } else if (typeof go === 'function') {
-      go('vector');
-    }
-  });
-})();
-

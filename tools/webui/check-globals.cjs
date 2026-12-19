@@ -3,8 +3,10 @@ const { minify_sync } = require('terser');
 
 // 页面由经典脚本组成。跨文件引用只能读到顶层名字或显式导出，
 // 设置面板等闭包内部的局部变量在未压缩版本中也不可见。
-const platform = new Set(`Array Boolean Date Error Float64Array Int32Array JSON Map Math NaN Number Object
-  Promise Set String Uint8Array Uint8ClampedArray encodeURIComponent globalThis isFinite isNaN
+const platform = new Set(`Array Boolean Date Error RangeError Float32Array Float64Array Int32Array JSON Map Math Infinity NaN Number Object
+  Promise Set String Uint8Array Uint8ClampedArray WeakMap encodeURIComponent globalThis isFinite isNaN
+  CSSAnimation CSSTransition GPUBufferUsage GPUTextureUsage HTMLCanvasElement IntersectionObserver
+  Path2D console devicePixelRatio requestIdleCallback
   parseFloat parseInt undefined AbortController Blob CSS DOMMatrix DOMMatrixReadOnly DOMParser Element
   Event EventSource FileReader Image MutationObserver ResizeObserver URL WebKitCSSMatrix XMLHttpRequest
   addEventListener cancelAnimationFrame clearInterval clearTimeout document fetch getComputedStyle

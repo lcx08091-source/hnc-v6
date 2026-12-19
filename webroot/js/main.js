@@ -50,18 +50,75 @@ function ensureVectorScript() {
   return vectorLoad;
 }
 
+// HTTP postpones the two interdependent views. Local WebView and offline
+// builds still execute all scripts in index order before entering main.js.
+var reportAssets = ['apps','stats'].map(function (name) {
+  return { stub: document.querySelector('script[data-hnc-src^="js/' + name + '.js?"]'),
+    name: name, attempts: 0, task: null };
+}).filter(function (asset) { return asset.stub; });
+var reportsReady = !reportAssets.length, reportsLoading = false, reportsError = '';
+function reportRoute(name) {
+  return name === 'apps' || name === 'stats';
+}
+function loadReportAsset(asset) {
+  if (asset.task) return asset.task;
+  asset.task = new Promise(function (resolve, reject) {
+    loadOptionalAsset(asset.stub, asset.attempts++, function () {
+      return asset.name === 'apps' ? typeof renderApps === 'function' : typeof renderStats === 'function';
+    }, function (reason) {
+      if (reason) {
+        asset.task = null;
+        reject(new Error((asset.name === 'apps' ? '应用' : '分析') + '页面' + reason + '，请检查连接后重试。'));
+      } else resolve();
+    });
+  });
+  return asset.task;
+}
+function requestReports() {
+  if (reportsReady || reportsLoading || !reportRoute(S.page) || hncControlBlocked()) return;
+  reportsLoading = true;
+  Promise.all(reportAssets.map(loadReportAsset)).then(function () {
+    reportsReady = true;
+    reportsLoading = false;
+    // A late response may fill the cache, but only the current route may
+    // render or start a data read. Respect the normal entry timer.
+    if (!reportRoute(S.page) || hncControlBlocked()) return;
+    RENDER[S.page](false);
+    if (S.booted && !enterT) onEnter(S.page);
+  }, function (error) {
+    reportsLoading = false;
+    reportsError = errText(error);
+    if (reportRoute(S.page) && !hncControlBlocked()) renderReportRoute(S.page);
+  });
+}
+function renderReportRoute(name, anim1) {
+  if (reportsReady) return name === 'stats' ? renderStats(anim1) : renderApps(anim1);
+  var page = $('#p-' + name);
+  var title = name === 'stats' ? '分析' : '应用';
+  page.innerHTML = '<div class="wrap" data-reports-placeholder><div class="glass note" role="status">' +
+    (reportsError ? esc(reportsError) : '正在加载' + title + '…') + '</div>' +
+    (reportsError ? '<button type="button" class="btn wide" data-reports-retry>重新加载</button>' : '') + '</div>';
+  var retry = $('[data-reports-retry]', page);
+  if (retry) retry.onclick = function () { reportsError = ''; renderReportRoute(name); };
+  // Hidden tabs can reserve a placeholder without fetching either file.
+  if (S.page === name && !reportsError) requestReports();
+}
 var RENDER = {
   // 筛选栏和设置搜索在脚本末尾装配。启动、跨页和断点重绘都要调用装配后的入口。
   devices: function (anim1) { renderDevices(anim1); },
-  apps: renderApps,
+  apps: function (anim1) { renderReportRoute('apps', anim1); },
   vector: function (anim1) {
     if (!vectorReady) renderVectorPending();
     else if (typeof renderVectorPage === 'function') renderVectorPage(anim1);
   },
-  stats: renderStats,
+  stats: function (anim1) { renderReportRoute('stats', anim1); },
   settings: function (anim1) { renderSettings(anim1); }
 };
 function onEnter(name) {
+  if (reportRoute(name) && !reportsReady) {
+    if (!reportsError) requestReports();
+    return;
+  }
   if (name === 'stats') {
     if (S.page !== name || !S.booted) return;
     clearTimeout(enterT); enterT = 0;
@@ -95,7 +152,7 @@ function goDpiStudio() {
   var here = S.page === 'stats';
   S.aseg = 'dpi';
   go('stats');
-  if (!$('#dpi-hero')) renderStats(false);
+  if (!$('#dpi-hero')) RENDER.stats(false);
   if (here && !enterT) onEnter('stats');
 }
 function markTabBtn(name) {
@@ -143,7 +200,8 @@ function go(name) {
   // can become stale while another tab is in front during a rotation.
   var reflow = to._rebuildLayout || (name === 'devices' && !!to.querySelector('.dev-split') !== wide()) ||
       (name === 'settings' && to.querySelector('.set-lv-sec') && !!to.querySelector('.set-lv-sec > .cols') !== wide());
-  if (reflow || !to.firstElementChild || (name === 'settings' && to.querySelector('[data-settings-placeholder]')) ||
+  if (reflow || !to.firstElementChild || (reportRoute(name) && to.querySelector('[data-reports-placeholder]')) ||
+      (name === 'settings' && to.querySelector('[data-settings-placeholder]')) ||
       (name === 'vector' && to.querySelector('[data-vector-placeholder]'))) {
     to._rebuildLayout = false;
     RENDER[name](false);
@@ -2096,15 +2154,15 @@ document.addEventListener('click', function (e) {
               toast('已撤销 · ' + undo.text, undo.tone);
               return loadApps();
             }).then(function () {
-              if (S.page === 'apps') renderApps(false);
-              if (S.page === 'stats' && S.aseg === 'dpi') paintDpi();
+              if (reportsReady && S.page === 'apps') renderApps(false);
+              if (reportsReady && S.page === 'stats' && S.aseg === 'dpi') paintDpi();
             });
           }, { kind: feedback.tone });
         } else {
           toast(feedback.text, feedback.tone);
         }
         return loadApps();
-      }).then(function () { if (S.page === 'apps') renderApps(false); if (S.page === 'stats' && S.aseg === 'dpi') paintDpi(); }).catch(function (e2) { toast(errText(e2), 'err'); if (S.page === 'apps') renderApps(false); if (S.page === 'stats' && S.aseg === 'dpi') paintDpi(); });
+      }).then(function () { if (reportsReady && S.page === 'apps') renderApps(false); if (reportsReady && S.page === 'stats' && S.aseg === 'dpi') paintDpi(); }).catch(function (e2) { toast(errText(e2), 'err'); if (reportsReady && S.page === 'apps') renderApps(false); if (reportsReady && S.page === 'stats' && S.aseg === 'dpi') paintDpi(); });
     }
     else if (k === 'fgdays') { var fgd = devBy(S.fgMac); if (fgd) loadFgTl(fgd, +v); }
     else if (k === 'dns-bm') { saveDNS(sg, { block_mode: v }, 'DNS 拦截方式'); }
@@ -2263,11 +2321,11 @@ document.addEventListener('click', function (e) {
           return loadConfig();
         }).then(function () {
           if (S.page === 'settings') renderSettings(false);
-          if (S.page === 'apps') renderApps(false);
+          if (reportsReady && S.page === 'apps') renderApps(false);
         });
       });
       return loadConfig();
-    }).then(function () { if (S.page === 'settings') renderSettings(false); if (S.page === 'apps') renderApps(false); }).catch(function (e2) { toast(errText(e2), 'err'); });
+    }).then(function () { if (S.page === 'settings') renderSettings(false); if (reportsReady && S.page === 'apps') renderApps(false); }).catch(function (e2) { toast(errText(e2), 'err'); });
     return;
   }
   if ((q = t.closest('[data-fpdel]'))) { var fid = q.getAttribute('data-fpdel'), fall = fid === '__all'; confirmSheet(fall ? '撤销全部识别纠正？' : '撤销这条识别纠正？', '之后这类连接重新按规则库和自动学习来识别。', '撤销').then(function (ok) { if (ok) busyWhile(q, api.action('dpi_correct_del', fall ? { all: 'true' } : { id: fid })).then(function () { toast('已撤销'); return loadFP(); }).catch(function (e2) { toast(errText(e2), 'err'); }); }); return; }
@@ -2515,7 +2573,7 @@ document.addEventListener('click', function (e) {
       paintPU(); break;
     case 'pu-inline-save': puSave(a, Number(a.getAttribute('data-slot'))); break;
     case 'go-rules-hub':
-      S.appsSub = 'rules'; closeSheet(); go('apps'); renderApps(false); break;
+      S.appsSub = 'rules'; closeSheet(); go('apps'); RENDER.apps(false); break;
     case 'go-dpi-studio':
       closeSheet(); goDpiStudio(); break;
     case 'rmac-save': saveRMACChange(a); break;
@@ -2532,11 +2590,11 @@ document.addEventListener('click', function (e) {
             return loadConfig();
           }).then(function () {
             if (S.page === 'settings') renderSettings(false);
-            if (S.page === 'apps') renderApps(false);
+            if (reportsReady && S.page === 'apps') renderApps(false);
           });
         });
         return loadConfig();
-      }).then(function () { if (S.page === 'settings') renderSettings(false); if (S.page === 'apps') renderApps(false); }).catch(function (e2) { toast(errText(e2), 'err'); }); break;
+      }).then(function () { if (S.page === 'settings') renderSettings(false); if (reportsReady && S.page === 'apps') renderApps(false); }).catch(function (e2) { toast(errText(e2), 'err'); }); break;
     case 'mm-retry': busyWhile(a, loadMacMerge()).then(function () { if (S.page === 'settings') renderSettings(false); }); break;
     case 'encdns-retry': busyWhile(a, loadEncdns()).then(function () { if (S.page === 'settings') renderSettings(false); }); break;
     case 'webacc-save': saveWebUIAccess(a); break;
@@ -2553,13 +2611,13 @@ document.addEventListener('click', function (e) {
       }).catch(function (e2) { toast(errText(e2), 'err'); }); break;
     case 'eval-refresh': busyWhile(a, loadEval(S.evalDays, true)); break;
     case 'go-self-studio': goDpiStudio(); break;
-    case 'studio-recipe': S.studioRecipeOpen = !S.studioRecipeOpen; if (S.page === 'stats' && S.aseg === 'dpi') paintDpi(); else if (S.page === 'apps') renderApps(false); break;
+    case 'studio-recipe': S.studioRecipeOpen = !S.studioRecipeOpen; if (reportsReady && S.page === 'stats' && S.aseg === 'dpi') paintDpi(); else if (reportsReady && S.page === 'apps') renderApps(false); break;
     case 'studio-start':
       busyWhile(a, api.action('self_studio_start', { mode: 'full', auto_stop_min: '15' }, { timeout: 20000, maxTime: 18 })).then(function (r) {
         var feedback = studioWriteFeedback(r, 'full');
         toast(feedback.text, feedback.tone);
         return loadApps();
-      }).then(function () { if (S.page === 'apps') renderApps(false); }).catch(function (e2) { toast(errText(e2), 'err'); }); break;
+      }).then(function () { if (reportsReady && S.page === 'apps') renderApps(false); }).catch(function (e2) { toast(errText(e2), 'err'); }); break;
     case 'studio-stop':
       busyWhile(a, api.action('self_studio_start', { mode: 'stop' }, { timeout: 25000, maxTime: 22 }).then(function (r) {
         var feedback = studioWriteFeedback(r, 'stop');
@@ -2567,7 +2625,7 @@ document.addEventListener('click', function (e) {
           var distill = studioDistillFeedback(r2);
           toast(feedback.text + ' · ' + distill.text, feedback.ok ? distill.tone : 'warn');
         }, function (e) { toast(feedback.text + ' · 蒸馏失败 · ' + errText(e), 'warn'); });
-      })).then(loadApps).then(function () { if (S.page === 'apps') renderApps(false); }).catch(function (e2) { toast(errText(e2), 'err'); }); break;
+      })).then(loadApps).then(function () { if (reportsReady && S.page === 'apps') renderApps(false); }).catch(function (e2) { toast(errText(e2), 'err'); }); break;
     case 'studio-distill':
     case 'dpi-distill-now':
       busyWhile(a, api.action('self_studio_distill', {}, { timeout: 25000, maxTime: 22 })).then(function (r3) {
@@ -2575,8 +2633,8 @@ document.addEventListener('click', function (e) {
         toast(distill.text, distill.tone);
         return Promise.all([loadApps(), S.page === 'settings' ? Promise.all([loadFP(), loadEval(S.evalDays, true), loadRulepack()]) : null]);
       }).then(function () {
-        if (S.page === 'apps') renderApps(false);
-        if (S.page === 'stats' && S.aseg === 'dpi') paintDpi();
+        if (reportsReady && S.page === 'apps') renderApps(false);
+        if (reportsReady && S.page === 'stats' && S.aseg === 'dpi') paintDpi();
       }).catch(function (e2) { toast(errText(e2), 'err'); }); break;
     case 'studio-export': busyWhile(a, api.action('self_studio_export', { note: '本机真值自训练规则包' }, { timeout: 25000, maxTime: 22 })).then(function (r3) { var dj = detailJSON(r3), nm = String(dj.name || ''); if (nm && /^[A-Za-z0-9._-]+$/.test(nm)) { if (KSU) return shell('mkdir -p /sdcard/Download && cp ' + sq(HNC_DIR + '/exports/' + nm) + ' /sdcard/Download/ && echo ok').then(function () { toast('已蒸馏并存到 /sdcard/Download/' + nm); }); downloadExport(nm, '/api/exports/' + encodeURIComponent(nm)); toast('已蒸馏并导出 ' + nm); } else toast('规则包已生成'); }).catch(function (e2) { toast(errText(e2), 'err'); }); break;
     case 'startup-list': busyWhile(a, toggleStartupList()); break;
@@ -3004,7 +3062,7 @@ function pollOnce() {
     if (stopped()) return;
     if (!S.connected || pollGen !== api.writeGen || api.writeInFlight > 0) { schedulePoll(); return; }
     if (!api.writeInFlight && typeof v6OnPollTick === 'function') v6OnPollTick(tickN);
-    if (S.page === 'stats' && S.aseg === 'dpi' && tickN % 3 === 0 && !enterT && !statsEntryPending) {
+    if (reportsReady && S.page === 'stats' && S.aseg === 'dpi' && tickN % 3 === 0 && !enterT && !statsEntryPending) {
       // 刚进入时已全量加载。避免同一轮或紧接着的聚合轮询重复发起，后续周期照常刷新。
       var justEntered = S.dpiEntryAt != null && tickN <= S.dpiEntryTick + 1 && performance.now() - S.dpiEntryAt < 1000;
       if (!justEntered) loadDpi(tickN % 12 === 0);
@@ -3014,7 +3072,7 @@ function pollOnce() {
       if (tickN % 5 === 1) loadConnCounts();
       if (tickN % 3 === 0 && !S.connMac) S.devices.forEach(function (x) { if (x.online && S.devTab[x.mac] === 'conn' && (wide() ? S.sel === x.mac : S.open[x.mac])) refreshConnMini(x.mac); });
     }
-    if (S.page === 'apps' && tickN % 5 === 0) loadApps().then(function () {
+    if (reportsReady && S.page === 'apps' && tickN % 5 === 0) loadApps().then(function () {
       if (S.page === 'apps' && !stopped() && S.connected) paintAppsObservation();
     });
     schedulePoll();
@@ -3042,7 +3100,7 @@ function observationKey() {
   return [obs.status, obs.hasStats, obs.reason, attr.status, report.v, report.cls].join('|');
 }
 function refreshObservationAge() {
-  if (document.hidden) return;
+  if (!reportsReady || document.hidden) return;
   if (S.page === 'stats' && S.aseg === 'dpi') {
     if (S.dpiPainted !== observationKey()) paintDpi(true);
     else if (S.dpiClientExpiry && dpiServerNow() >= S.dpiClientExpiry) paintClients();
@@ -3072,7 +3130,7 @@ function startSlowPolls() {
     setInterval(function () { if (!document.hidden) loadOffload(); }, 60000),
     setInterval(function () { if (!document.hidden && S.page !== 'apps' && S.page !== 'stats') loadDpiState().then(paintAppsDot); }, 25000),
     setInterval(function () { if (!document.hidden && S.page === 'devices') { loadOnlineHours(); loadUsage(); } }, 600000),
-    setInterval(function () { if (!document.hidden && S.page === 'stats' && S.aseg === 'stats') { refreshStats(); refreshPU(true); } }, 300000)];
+    setInterval(function () { if (reportsReady && !document.hidden && S.page === 'stats' && S.aseg === 'stats') { refreshStats(); refreshPU(true); } }, 300000)];
 }
 document.addEventListener('visibilitychange', function () {
   if (hncControlBlocked()) return;
@@ -3820,8 +3878,7 @@ function showRollbackBanner(rb) {
 
   // 初次挂载立即刷新当前视图
   if (S.page === 'devices') renderDevices(false);
-  else if (S.page === 'apps') renderApps(false);
-  else if (S.page === 'stats') renderStats(false);
+  else if (reportRoute(S.page)) RENDER[S.page](false);
   else if (S.page === 'vector' && typeof renderVectorPage === 'function') renderVectorPage(false);
   else if (S.page === 'settings') renderSettings(false);
 })();
@@ -4673,58 +4730,6 @@ function showRollbackBanner(rb) {
     t.value = '';
   });
 
-  /* ── 3. 设备画像。DPI 客户端卡片和筛选由 stats.js 统一绘制。 ── */
-  window.paintIdent = function() {
-    var el = $('#dpi-ident');
-    if (!el) return;
-    var ds = S.devices.filter(function(d){ return d.ident; })
-      .sort(function(a, b){ return (b.online - a.online) || num(b.ident.confidence) - num(a.ident.confidence); });
-    if (!ds.length) {
-      el.innerHTML = '<div class="empty">还没有识别结果 · 设备重新连接热点后会通过 DHCP / mDNS 自动识别</div>';
-      return;
-    }
-    var tot = S.devices.filter(function(d){ return d.online; }).length;
-    var got = ds.filter(function(d){ return d.online; }).length;
-    el.innerHTML = '<div class="note" style="padding:11px 15px 4px">在线 ' + tot + ' 台，已识别 ' + got + ' 台</div>' +
-      ds.slice(0, 30).map(function(d) {
-        var conf = clamp(num(d.ident.confidence), 0, 100);
-        return '<div class="dpi-client-card">' +
-          '<span class="dpi-dev-av">' + d.icon + '</span>' +
-          '<div class="dpi-dev-main">' +
-            '<div class="dpi-dev-head">' +
-              '<span class="dpi-dev-nm">' + esc(d.name) + (d.sim ? ' <span class="badge b-sim">模拟</span>' : '') + '</span>' +
-              '<span class="dpi-conf-wrap"><span class="dpi-conf-track"><i style="width:' + conf + '%"></i></span><span class="pill-count">' + conf + '%</span></span>' +
-            '</div>' +
-            '<div class="dpi-dev-id">' + esc(d.idText || '—') + (d.online ? '' : ' · 离线') + '</div>' +
-            (d.ident.evidence && d.ident.evidence.length ? '<div class="dpi-meta-pills">' +
-              d.ident.evidence.slice(0, 3).map(function(ev) {
-                return '<span class="dpi-mpill">' + esc((EV_SRC[ev.src] || ev.src) + ': ' + ev.detail) + '</span>';
-              }).join('') + '</div>' : '') +
-          '</div></div>';
-      }).join('');
-  };
-
-  /* ── 4. 升级 DPI 环形覆盖率仪表盘生长动画 ── */
-  var _v8PaintDpi = window.paintDpi;
-  if (typeof _v8PaintDpi === 'function') {
-    window.paintDpi = function(observationOnly) {
-      _v8PaintDpi(observationOnly);
-      var ringProg = $('#dpi-cov-ring circle:nth-child(2)');
-      if (ringProg && !ringProg.dataset.animated && typeof motionOn === 'function' && motionOn()) {
-        ringProg.dataset.animated = '1';
-        var targetOff = ringProg.getAttribute('stroke-dashoffset');
-        var dash = ringProg.getAttribute('stroke-dasharray');
-        ringProg.style.strokeDashoffset = dash;
-        ringProg.classList.add('dpi-ring-anim');
-        requestAnimationFrame(function() {
-          requestAnimationFrame(function() {
-            ringProg.style.strokeDashoffset = targetOff;
-          });
-        });
-      }
-    };
-  }
-
   /* ── 5. 快捷胶囊、分段切换、带宽清空与壁纸交互委托 ── */
   document.addEventListener('click', function(e) {
     var t3 = evEl(e);
@@ -4862,7 +4867,7 @@ function showRollbackBanner(rb) {
   applyWallpaper();
   if (S.page === 'devices') renderDevices(false);
   else if (S.page === 'settings') renderSettings(false);
-  else if (S.page === 'stats' && S.aseg === 'dpi') {
+  else if (reportsReady && S.page === 'stats' && S.aseg === 'dpi') {
     paintClients();
     paintIdent();
   }

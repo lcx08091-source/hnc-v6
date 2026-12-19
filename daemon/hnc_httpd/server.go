@@ -324,7 +324,7 @@ func (s *server) serveIndex(w http.ResponseWriter, r *http.Request) {
 	}
 	index, err := s.readWebAsset("index.html")
 	if err == nil {
-		index = s.staticAssets.Index(index, webuiVersionedAssets, []string{"hyalite.js", "js/vector_v6.js", "js/settings_panel.js", "js/radio.js"}, s.readWebAsset)
+		index = s.staticAssets.Index(index, webuiVersionedAssets, []string{"hyalite.js", "js/vector_v6.js", "js/settings_panel.js", "js/radio.js", "js/apps.js", "js/stats.js"}, s.readWebAsset)
 		index.Serve(w, r, "index.html", "text/html; charset=utf-8", "private, no-cache")
 		return
 	}
@@ -374,7 +374,7 @@ var webuiAssets = []string{
 	"css/alpha2.css", "css/focus.css", "css/focus-devices.css",
 	"css/focus-data.css", "css/focus-utility.css", "css/contact.css",
 	"js/core.js", "js/fx.js", "js/optics.js", "js/devices.js",
-	"js/apps.js", "js/stats.js", "js/settings.js", "js/settings_panel.js",
+	"js/observations.js", "js/apps.js", "js/stats.js", "js/settings.js", "js/settings_panel.js",
 	"js/sheets.js", "js/vector_v6.js", "js/radio.js", "js/liquid.js",
 	"js/frosted.js", "js/precision.js", "js/cyber.js", "js/focus.js", "js/main.js",
 }

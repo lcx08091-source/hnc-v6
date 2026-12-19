@@ -469,6 +469,11 @@ const verify = async (page, _html, call, newMobilePage, finishGo) => {
     initial = false;
     assert.match(index, /data-hnc-src="js\/settings_panel\.js\?v=[0-9a-f]{64}"/);
     assert.doesNotMatch(index, /<script src="js\/settings_panel/);
+    assert.match(index, /<script src="js\/observations\.js\?v=[0-9a-f]{64}"/);
+    for (const name of ['apps', 'stats']) {
+      assert(index.includes('data-hnc-src="js/' + name + '.js?v='));
+      assert(!registered.includes('/js/' + name + '.js'), '设备页预渲染不应请求 ' + name);
+    }
     assert.equal(count,0);
     assert.equal(await page.evaluate(() => !!window.HNCSettingsPanel), false);
     assert.equal(calls.includes('/api/selfcheck'), false);

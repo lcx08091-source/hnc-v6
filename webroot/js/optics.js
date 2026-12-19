@@ -161,8 +161,8 @@ var HNCOptics = (function () {
     var dim=paper && !probe ? Math.max(0,Math.min(.75,shade||0)) : 0;
     info.dim=dim;
     var stamp=[w,h,dpr,probe].join('/');
-    if (probe && window.HNCLab && HNCLab.probeImage) {
-      if (!surface || surfaceKey!==stamp) surface=HNCLab.probeImage(probe,w,h,dpr);
+    if (probe && window.HNCLab && window.HNCLab.probeImage) {
+      if (!surface || surfaceKey!==stamp) surface=window.HNCLab.probeImage(probe,w,h,dpr);
     } else surface=paper ? sourceImage : document.querySelector('.mesh .current');
     if (!surface || !surface.width || !surface.height || !engine()) return false;
     if (texture!==surface || surfaceKey!==stamp) {
