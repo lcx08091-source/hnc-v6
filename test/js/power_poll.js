@@ -13,6 +13,7 @@ async function pollTest() {
   let complete, reject, blocked = false;
   const calls = [];
   const ctx = load(file('main'), ['pollDelay', 'pollOnce'], {
+    reportsReady: false,
     S, document, burstUntil: Date.now() + 10000, num: Number, api: { writeGen: 0, writeInFlight: 0 },
     tickN: 0, pollBusy: false, hncControlBlocked: () => blocked, shapeOf: () => '',
     loadVectorSync: () => new Promise((res, rej) => { calls.push('sync'); complete = res; reject = rej; }),
@@ -56,6 +57,7 @@ async function recoveryTest() {
   const document = { hidden: false };
   let response, legacy = 0, full = 0, timer = 0, reboot = 0, stops = 0, invalidations = 0;
   const ctx = load(file('main'), ['pollOnce'], {
+    reportsReady: true,
     S, document, burstUntil: 0, num: Number, api: { writeGen: 0, writeInFlight: 0 },
     tickN: 0, pollBusy: false, hncControlBlocked: () => false, shapeOf: () => '',
     loadVectorSync: async () => { if (response instanceof Error) throw response; return response; },
