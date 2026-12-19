@@ -1,7 +1,7 @@
 id=hotspot_net_ctl
 name=Hotspot Network Control (HNC)
-version=v6.3.0-alpha.3
-versionCode=6029103
+version=v6.3.0-alpha.4
+versionCode=6029104
 author=HNC Team
-description=HNC v6.3.0-alpha.3 · Dev 预发布。按需查看双卡 4G / 5G 偏好，可跳转系统设置。当前仅支持读取，应用内切换、主动扫网和锁定未开放。
+description=HNC v6.3.0-alpha.4 · Dev 预发布。五套主题，液态玻璃新增融合布局，支持拖动底栏切页。蜂窝网络偏好仍为只读。
 updateJson=https://raw.githubusercontent.com/lcx08091-source/hnc-v6/main/update.json
