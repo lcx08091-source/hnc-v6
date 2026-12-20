@@ -1174,6 +1174,7 @@ ensure_device_class() {
 # 仅限设备类，低优先级默认类、根和应用子类使用各自的参数。
 tc_write_device_class() {
     local op=$1 dev=$2 idx=$3 cid=$4 rate=$5 burst=$6 quantum=$7 err rc=0 line dump
+    tc_ifindex "$dev" "$idx" && tc_lock_verify || return 1
     set -- class "$op" dev "$dev" parent 1:1 classid "1:$cid" htb rate "$rate" ceil "$rate" burst "$burst" cburst "$burst"
     if [ -n "$quantum" ]; then
         err=$(tc "$@" quantum "$quantum" prio 3 2>&1) || rc=$?
@@ -1199,7 +1200,7 @@ tc_write_device_class() {
     else
         tc_device_class_owned "$dev" "$cid" || return 1
     fi
-    [ "$idx" = "$(tc_ifindex "$dev")" ] && tc "$@" 2>/dev/null
+    tc_ifindex "$dev" "$idx" && tc_lock_verify && tc "$@" 2>/dev/null
 }
 
 set_rate_only() {
@@ -1208,7 +1209,7 @@ set_rate_only() {
     else idx=$(tc_ifindex "$dev") || return 1; fi
     tc_write_device_class change "$dev" "$idx" "$class_id" "$rate" "$burst" "$quantum" || return 1
     line=$(tc_class_line "$dev" "$class_id") || return 1
-    [ "$idx" = "$(tc_ifindex "$dev")" ] && tc_rate_matches "$line" "$rate"
+    tc_ifindex "$dev" "$idx" && tc_lock_verify && tc_rate_matches "$line" "$rate"
 }
 
 tc_rate_matches() {
@@ -1232,12 +1233,15 @@ tc_rate_matches() {
 }
 
 tc_reset_rate() {
-    local dev=$1 cid=$2 line
+    local dev=$1 cid=$2 idx=$3 line
+    tc_queue_port_current "$dev" "$idx" || return 1
+    [ "$idx" != - ] || return 0
     line=$(tc_class_line "$dev" "$cid") || return 1
+    tc_ifindex "$dev" "$idx" || return 1
     [ -n "$line" ] || return 0
     tc_device_class_owned "$dev" "$cid" || return 1
     tc_rate_matches "$line" "$DEFAULT_RATE" && return 0
-    set_rate_only "$dev" "$cid" "$DEFAULT_RATE" 200k 60000
+    set_rate_only "$dev" "$cid" "$DEFAULT_RATE" 200k 60000 "$idx"
 }
 
 # v5.20: 限速参数计算(纯函数, 无 tc 调用), 供 set_limit 与 calc_class_args 自检共用。
@@ -1582,7 +1586,7 @@ tune_leaf_netem_limit() {
     leaf_has_active_netem "$dev" "$class_id" "$line" && return 0
     bps=$(awk -v m="${mbps:-0}" 'BEGIN{v=(m+0)*1000000; if(v<0)v=0; printf "%.0f\n", (v - (v % 1))}')
     lim=$(netem_limit_pkts "$bps" 0 0)
-    tc_ifindex "$dev" "$idx" || return 1
+    tc_ifindex "$dev" "$idx" && tc_lock_verify || return 1
     # 限速由 HTB 提供。旧内核不支持更改占位队列长度时保留原队列。
     tc qdisc change dev "$dev" parent "1:$class_id" handle "${leaf_handle}:" netem delay 0ms limit "$lim" 2>/dev/null ||
         log "netem queue tuning unavailable: $dev 1:$class_id"
@@ -1704,6 +1708,7 @@ set_uplink_police() {
     case "${rate%kbit}" in ''|*[!0-9]*|0*) return 1 ;; esac
     [ "${rate%kbit}" -le 10485760 ] 2>/dev/null || return 1
     idx=$(tc_ifindex "$iface") || return 14
+    [ -z "${6:-}" ] || [ "$idx" = "$6" ] || return 14
     marker="$HNC_DIR/run/tc_police_$iface.$idx.$class_id"
     local _mid; _mid=$(_mark_for_class_id "$class_id")
     local _dmark; _dmark=$(hnc_dev_mark_hex "$_mid") || return 1
@@ -1809,6 +1814,8 @@ set_uplink_police() {
         [ "$_rc" != 14 ] || failed=1
     fi
     if [ "$failed" = 0 ] && tc_police_verify "$iface" "$idx" "$class_id" "$marker" "$expected" "$rate"; then
+        # 返回本次已核实的来源键，下行和多口修复结束后按同一集合再次读回。
+        TC_POLICE_VERIFIED_KEYS=$expected
         return 0
     fi
     tc_lock_verify && clear_uplink_police "$iface" "$class_id" "" "$idx" || return 14
@@ -2370,18 +2377,19 @@ tc_refresh_remaining_v6() {
 # 清限速时弱网和 SQM 仍使用原设备类。只刷新已有类，不为缺失的
 # 方向建树，不改变叶子。下行允许继续靠 fw，IFB 上行必须核实源地址。
 tc_refresh_shared_addresses() {
-    local iface=$1 mid=$2 cid=$3 ip=$4 down=$5 up idx mode=queue
+    local iface=$1 mid=$2 cid=$3 ip=$4 down=$5 up idx=$7 mode=queue
     [ -n "$ip" ] && [ -n "${HNC_CLIENT_MAC:-}" ] || return 0
     tc_queue_address_needed "$ip" || return 1
     if [ -n "$down" ]; then
-        idx=$(tc_ifindex "$iface") &&
-            tc_queue_address_sync "$iface" "$mid" "$cid" "$ip" "$down" "$idx" || return 1
+        tc_queue_address_sync "$iface" "$mid" "$cid" "$ip" "$down" "$6" || return 1
     else
         mode=""
     fi
+    tc_queue_current "$iface" "$6" "$idx" || return 1
+    [ "$idx" != - ] || return 0
     up=$(tc_class_line "$IFB_IFACE" "$cid") || return 1
     [ -n "$up" ] || return 0
-    idx=$(tc_ifindex "$IFB_IFACE") && tc_device_class_owned "$IFB_IFACE" "$cid" || return 1
+    tc_ifindex "$IFB_IFACE" "$idx" && tc_device_class_owned "$IFB_IFACE" "$cid" || return 1
     if ! uplink_supported_runtime || ! tc_ifb_path_ready "$iface"; then
         tc_queue_address_sync "$IFB_IFACE" "$mid" "$cid" "$ip" "$up" "$idx"
         return $?
@@ -2396,12 +2404,12 @@ tc_refresh_shared_addresses() {
 }
 
 tc_apply_device_rate() {
-    local dev=$1 cid=$2 mbps=$3 ip=$4 direction=down args eff rate burst quantum scale fb
+    local dev=$1 cid=$2 mbps=$3 ip=$4 idx=$6 direction=down args eff rate burst quantum scale fb
     [ "$dev" != "$IFB_IFACE" ] || direction=up
-    if ! gt0 "$mbps"; then tc_reset_rate "$dev" "$cid"; return $?; fi
+    if ! gt0 "$mbps"; then tc_reset_rate "$dev" "$cid" "$idx"; return $?; fi
+    tc_ifindex "$dev" "$idx" && tc_lock_verify || return 14
     if [ "$direction" = down ]; then ensure_egress_htb_ready "$dev" set_limit || return 1; fi
-    local idx
-    idx=$(tc_ifindex "$dev") || return 1
+    tc_ifindex "$dev" "$idx" && tc_lock_verify || return 14
     ensure_device_class "$dev" "$cid" "$ip" rate "${5:-}" "$idx" || return $?
     args=$(class_args_for "$mbps" "$direction" "$dev") || return 1
     read -r eff rate burst quantum scale fb <<EOF
@@ -2420,7 +2428,7 @@ EOF
 
 set_limit() {
     local iface=$1 mark_id=$2 down=${3:-0} up=${4:-0} ip=${5:-}
-    local cid mode=full rc=0 line police_rc=1
+    local cid mode=full rc=0 line police_rc=1 ap_idx up_idx up_rc=1 TC_POLICE_VERIFIED_KEYS="" police_keys=""
     _validate_mark_id "$mark_id" && tc_valid_iface "$iface" && [ "$iface" != "$IFB_IFACE" ] || return 1
     case "$down$up" in *[!0-9.]*) return 1 ;; esac
     awk -v d="$down" -v u="$up" 'function valid(v){return v~/^[0-9]+([.][0-9]+)?$/ && v<=10485.76 && (v==0||v>=0.001)}
@@ -2435,52 +2443,88 @@ set_limit() {
     fi
 
     # 上下行会共用 mark。先确认下行类可写，不能修改完 IFB 才发现同槽外部叶子。
-    if gt0 "$down" || gt0 "$up"; then tc_ifindex "$iface" >/dev/null || return 14; fi
+    ap_idx=$(tc_queue_port "$iface" "${HNC_QUEUE_IFINDEX:-}") &&
+        up_idx=$(tc_queue_port "$IFB_IFACE" "${HNC_QUEUE_IFB_INDEX:-}") || return 14
+    if gt0 "$down" || gt0 "$up"; then [ "$ap_idx" != - ] || return 14; fi
     line=$(tc_class_line "$iface" "$cid") || return 14
     [ -z "$line" ] || tc_device_class_owned "$iface" "$cid" || return 14
+    tc_queue_current "$iface" "$ap_idx" "$up_idx" || return 14
     if [ "${6:-}" = 1 ] && ! gt0 "$down" && ! gt0 "$up"; then
-        tc_refresh_shared_addresses "$iface" "$mark_id" "$cid" "$ip" "$line" || return 14
+        tc_refresh_shared_addresses "$iface" "$mark_id" "$cid" "$ip" "$line" "$ap_idx" "$up_idx" || return 14
+        tc_queue_current "$iface" "$ap_idx" "$up_idx" || return 14
     fi
 
     # 上传先行。仅限上传的请求若动态探测失败，不得先把原下行复位。
     # 下发/移除时均需检查另一条链路，避免旧 IFB 与 police 双重限速。
     if gt0 "$up"; then
-        if uplink_supported_runtime && { tc_ifb_path_ready "$iface" || ensure_ingress_mirred_v1 "$iface"; } &&
-            tc_apply_device_rate "$IFB_IFACE" "$cid" "$up" "$ip" "$iface"; then
-            clear_uplink_police "$iface" "$cid" || return 14
+        if uplink_supported_runtime; then
+            up_rc=0
+            if ! tc_ifb_path_ready "$iface"; then
+                tc_queue_current "$iface" "$ap_idx" "$up_idx" || return 14
+                ensure_ingress_mirred_v1 "$iface" || up_rc=$?
+                # 初始化可首次带起 IFB。只有此前没有端口且这个类仍空闲时才接纳。
+                if [ "$up_idx" = - ] && tc_ifindex "$IFB_IFACE" >/dev/null; then
+                    up_idx=$(tc_queue_ifb_index "$cid" -) || return 14
+                fi
+            fi
+            tc_queue_current "$iface" "$ap_idx" "$up_idx" || return 14
+            if [ "$up_rc" = 0 ]; then
+                tc_apply_device_rate "$IFB_IFACE" "$cid" "$up" "$ip" "$iface" "$up_idx" || up_rc=$?
+            fi
+        fi
+        tc_queue_current "$iface" "$ap_idx" "$up_idx" || return 14
+        if [ "$up_rc" = 0 ]; then
+            clear_uplink_police "$iface" "$cid" "" "$ap_idx" || return 14
             if [ "$ip" = - ] && [ "${restore_v6_up:-}" = 0 ]; then restore_v6_up=1; fi
-        elif [ "$?" = 14 ]; then
+        elif [ "$up_rc" = 14 ]; then
             # 旧地址撤销、换址或写后核验失败，均须交给事务恢复。
             return 14
         else
             if [ "$(cap_uplink_mode_value)" = police ]; then
                 police_rc=0
-                set_uplink_police "$iface" "$cid" "$ip" "$(mbps_to_rate "$up")" "${HNC_CLIENT_MAC:-}" || police_rc=$?
+                set_uplink_police "$iface" "$cid" "$ip" "$(mbps_to_rate "$up")" "${HNC_CLIENT_MAC:-}" "$ap_idx" || police_rc=$?
+                tc_queue_current "$iface" "$ap_idx" "$up_idx" || return 14
             fi
             # 只有明确不支持或已补偿的安装失败才能降级。证据读取失败、
             # 接口换代或撤销未确认时，不得清掉原上行并回执下行成功。
             case "$police_rc" in
                 0)
-                    tc_reset_rate "$IFB_IFACE" "$cid" || return 14
+                    police_keys=$TC_POLICE_VERIFIED_KEYS
+                    tc_reset_rate "$IFB_IFACE" "$cid" "$up_idx" || return 14
                     mode=full_police ;;
                 1)
                     if ! gt0 "$down"; then echo "LIMIT_APPLY_MODE=unsupported"; return 8; fi
-                    clear_uplink_police "$iface" "$cid" && tc_reset_rate "$IFB_IFACE" "$cid" || return 14
+                    clear_uplink_police "$iface" "$cid" "" "$ap_idx" && tc_reset_rate "$IFB_IFACE" "$cid" "$up_idx" || return 14
                     mode=down_only
                     rc=8 ;;
                 *) return 14 ;;
             esac
         fi
     else
-        clear_uplink_police "$iface" "$cid" && tc_reset_rate "$IFB_IFACE" "$cid" || return 14
+        if [ "$ap_idx" != - ]; then clear_uplink_police "$iface" "$cid" "" "$ap_idx" || return 14; fi
+        tc_reset_rate "$IFB_IFACE" "$cid" "$up_idx" || return 14
     fi
-    tc_apply_device_rate "$iface" "$cid" "$down" "$ip" || return 14
+    tc_queue_current "$iface" "$ap_idx" "$up_idx" || return 14
+    tc_apply_device_rate "$iface" "$cid" "$down" "$ip" "" "$ap_idx" || return 14
+    if [ "$up_idx" = - ] && tc_ifindex "$IFB_IFACE" >/dev/null; then
+        up_idx=$(tc_queue_ifb_index "$cid" -) || return 14
+    fi
+    tc_queue_current "$iface" "$ap_idx" "$up_idx" || return 14
     if gt0 "$down" || gt0 "$up"; then _maybe_sync_target_v6 "$iface" "$mark_id" || return 14; fi
     if [ "${6:-}" = 1 ]; then
         [ "$rc" = 0 ] || up=0
         tc_repair_extra "$iface" "$cid" "$down" "$up" 1 || return 14
         if [ "$TC_EXTRA_APPS" = 1 ] || subclasses_own_class "$iface" "$cid"; then echo LIMIT_PARENT=shared; fi
     fi
+    # 下行建根、地址同步或多口修复结束后，上行仍须经过最初核实的路径。
+    if [ "$mode" = full ] && gt0 "$up"; then
+        tc_ifb_path_ready "$iface" && line=$(tc_class_line "$IFB_IFACE" "$cid") &&
+            tc_rate_matches "$line" "$(mbps_to_rate "$up")" || return 14
+    elif [ "$mode" = full_police ]; then
+        tc_police_verify "$iface" "$ap_idx" "$cid" "$HNC_DIR/run/tc_police_$iface.$ap_idx.$cid" \
+            "$police_keys" "$(mbps_to_rate "$up")" || return 14
+    fi
+    tc_queue_current "$iface" "$ap_idx" "$up_idx" || return 14
     echo "LIMIT_APPLY_MODE=$mode"
     echo "LIMIT_VERIFY=verified"
     return "$rc"
@@ -2681,8 +2725,8 @@ tc_repair_guard() {
     done
 }
 
-# 撤销时允许端口从一开始就不存在。预检后新出现的同名设备不在本次授权内。
-tc_remove_port() {
+# 限速与撤销允许端口从一开始就不存在。预检后新出现的同名设备不在本次授权内。
+tc_queue_port() {
     local idx
     if idx=$(tc_ifindex "$1"); then
         [ -z "${2:-}" ] || [ "$idx" = "$2" ] || return 1
@@ -2693,13 +2737,16 @@ tc_remove_port() {
     printf '%s\n' "$idx"
 }
 
-tc_remove_port_current() {
-    if [ "$2" = - ]; then ! tc_ifindex "$1" >/dev/null && tc_missing_dev "$1"
-    else tc_ifindex "$1" "$2"; fi
+tc_queue_port_current() {
+    if [ "$2" = - ]; then
+        [ ! -e "${HNC_SYS_NET:-/sys/class/net}/$1" ] || { ! tc_ifindex "$1" >/dev/null && tc_missing_dev "$1"; }
+    else
+        tc_ifindex "$1" "$2"
+    fi
 }
 
-tc_remove_current() {
-    tc_lock_verify && tc_remove_port_current "$1" "$2" && tc_remove_port_current "$IFB_IFACE" "$3"
+tc_queue_current() {
+    tc_lock_verify && tc_queue_port_current "$1" "$2" && tc_queue_port_current "$IFB_IFACE" "$3"
 }
 
 remove_device() {
@@ -2707,8 +2754,8 @@ remove_device() {
     _validate_mark_id "$mark_id" && tc_valid_iface "$iface" && [ "$iface" != "$IFB_IFACE" ] || return 1
     cid=$(_class_id_for_mark "$mark_id")
     # 先核对两侧，任一侧归属不明时保留另一侧。
-    ap_idx=$(tc_remove_port "$iface" "${HNC_QUEUE_IFINDEX:-}") &&
-        up_idx=$(tc_remove_port "$IFB_IFACE" "${HNC_QUEUE_IFB_INDEX:-}") || return 14
+    ap_idx=$(tc_queue_port "$iface" "${HNC_QUEUE_IFINDEX:-}") &&
+        up_idx=$(tc_queue_port "$IFB_IFACE" "${HNC_QUEUE_IFB_INDEX:-}") || return 14
     for dev in "$iface" "$IFB_IFACE"; do
         if [ "$dev" = "$iface" ]; then idx=$ap_idx; else idx=$up_idx; fi
         [ "$idx" != - ] || continue
@@ -2723,20 +2770,20 @@ remove_device() {
     if [ "$repair" = repair ]; then
         tc_repair_extra "$iface" "$cid" 0 0 0 check && tc_repair_guard || return 14
     fi
-    tc_remove_current "$iface" "$ap_idx" "$up_idx" || return 14
+    tc_queue_current "$iface" "$ap_idx" "$up_idx" || return 14
     if [ "$ap_idx" != - ]; then clear_uplink_police "$iface" "$cid" "$repair" "$ap_idx" || return 14; fi
     for dev in "$iface" "$IFB_IFACE"; do
         if [ "$dev" = "$iface" ]; then idx=$ap_idx; else idx=$up_idx; fi
         [ "$idx" != - ] || continue
-        tc_remove_current "$iface" "$ap_idx" "$up_idx" || return 14
+        tc_queue_current "$iface" "$ap_idx" "$up_idx" || return 14
         tc_cleanup_htb "$dev" "$idx" "$cid" "$repair" || return 14
         line=$(tc_class_line "$dev" "$cid") || return 14
-        [ -z "$line" ] && tc_remove_current "$iface" "$ap_idx" "$up_idx" || return 14
+        [ -z "$line" ] && tc_queue_current "$iface" "$ap_idx" "$up_idx" || return 14
         [ "$repair" != repair ] || tc_repair_guard || return 14
         tc_class_owner "$dev" "$cid" del "$idx" && netem_remember "$dev" "$cid" 0 0 0 "$idx" || return 14
     done
     # 修复票无权改写应用管理器发布的记录；弱网回执也须等到最终核验再释放。
-    tc_remove_current "$iface" "$ap_idx" "$up_idx" || return 14
+    tc_queue_current "$iface" "$ap_idx" "$up_idx" || return 14
     if [ "$repair" != repair ]; then
         tc_forget_device_state "$iface" "$cid" || return 14
         rm -f "$HNC_DIR/run/tc_delay_$mark_id" || return 14
@@ -2780,7 +2827,7 @@ tc_repair_extra() {
                     set -- $row
                     [ "$2" = "${HNC_CLIENT_MAC:-}" ] && [ "$4" != - ] &&
                         [ "$idx" = "$(tc_ifindex "$dev")" ] &&
-                        set_uplink_police "$dev" "$cid" "$4" "$(mbps_to_rate "$up")" "$2" || return 1
+                        set_uplink_police "$dev" "$cid" "$4" "$(mbps_to_rate "$up")" "$2" "$idx" || return 1
                 else
                     clear_uplink_police "$dev" "$cid" "$repair" "$idx" || return 1
                 fi ;;
@@ -2805,7 +2852,7 @@ EOF
                     [ "$idx" = "$(tc_ifindex "$dev")" ] || return 1
                     tc_rate_matches "$line" "$rate" || set_rate_only "$dev" "$cid" "$rate" "$burst" "$quantum" || return 1
                 elif [ "$shared" = 1 ] || gt0 "$up" || [ "$TC_EXTRA_APPS" = 1 ]; then
-                    tc_reset_rate "$dev" "$cid" || return 1
+                    tc_reset_rate "$dev" "$cid" "$idx" || return 1
                 else
                     tc_cleanup_htb "$dev" "$idx" "$cid" "$repair" || return 1
                     line=$(tc_class_line "$dev" "$cid") || return 1
