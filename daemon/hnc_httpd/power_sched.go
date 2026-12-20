@@ -277,32 +277,52 @@ func powerCurrent(name string) time.Duration {
 	return d.Base
 }
 
+func powerStopping(stop <-chan struct{}) bool {
+	select {
+	case <-stop:
+		return true
+	default:
+		return false
+	}
+}
+
 // powerWait 阻塞到 last + interval(当前活动状态); 状态变化时重算(新间隔已到期 → 立即返回)。
 // stop 关闭返回 false。flags 可为 nil。
 func powerWait(stop <-chan struct{}, name string, last time.Time, flags func() loopFlags) bool {
+	return powerWaitObserved(stop, name, last, flags, nil)
+}
+
+// Observe the exact state and period used for each wait, including periods
+// shortened by a later activity notification.
+func powerWaitObserved(stop <-chan struct{}, name string, last time.Time, flags func() loopFlags, observe func(Activity, time.Duration)) bool {
 	for {
 		// 过期任务可以立即补做，但不能在已收到停机信号时再排一轮。
-		select {
-		case <-stop:
+		if powerStopping(stop) {
 			return false
-		default:
 		}
 		ch := activityChanged() // 先取通道再算间隔, 防止中间发生的变化被漏掉
 		var f loopFlags
 		if flags != nil {
 			f = flags()
+			if powerStopping(stop) {
+				return false
+			}
 		}
 		if isGlobalLiveThermoStage1Relaxed() {
 			f.ThermoStage1 = true
 		}
-		d, reason := powerInterval(name, activityNow(), f)
+		a := activityNow()
+		d, reason := powerInterval(name, a, f)
 		if d <= 0 {
 			d = time.Second
+		}
+		if observe != nil {
+			observe(a, d)
 		}
 		powerRecord(name, d, reason, last)
 		wait := time.Until(last.Add(d))
 		if wait <= 0 {
-			return true
+			return !powerStopping(stop)
 		}
 		t := time.NewTimer(wait)
 		select {
@@ -310,7 +330,7 @@ func powerWait(stop <-chan struct{}, name string, last time.Time, flags func() l
 			t.Stop()
 			return false
 		case <-t.C:
-			return true
+			return !powerStopping(stop)
 		case <-ch:
 			t.Stop()
 		}

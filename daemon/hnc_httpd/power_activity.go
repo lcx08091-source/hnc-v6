@@ -31,6 +31,7 @@ import (
 	"time"
 
 	"hnc.io/dpid/activity"
+	"hnc.io/dpid/shm"
 )
 
 const (
@@ -106,10 +107,11 @@ func (a Activity) sig() string {
 // ─── 包级快照 + 变化广播 ───────────────────────────────────────────
 
 var actState struct {
-	cur  atomic.Pointer[Activity]
-	mu   sync.Mutex
-	ch   chan struct{}
-	poke chan struct{}
+	cur       atomic.Pointer[Activity]
+	idleEpoch atomic.Uint64 // 多次状态广播合并时仍可判断等待中是否进入过空闲
+	mu        sync.Mutex
+	ch        chan struct{}
+	poke      chan struct{}
 }
 
 func init() {
@@ -136,6 +138,9 @@ func activityChanged() <-chan struct{} {
 func activityPublish(a Activity) bool {
 	a.Level = a.computeLevel()
 	old := actState.cur.Swap(&a)
+	if a.Level != lvlActive && a.Level != lvlBackground {
+		actState.idleEpoch.Add(1)
+	}
 	if old != nil && old.sig() == a.sig() {
 		return false
 	}
@@ -164,24 +169,15 @@ func activityPoke() {
 
 // ─── WebUI 活跃度 ─────────────────────────────────────────────────
 
-var (
-	powerMonoEpoch = time.Now()
-	webuiLastHit   atomic.Int64 // time.Since(powerMonoEpoch).Nanoseconds() + 1; 0 = 从未
-)
-
-func powerMonoHitTick() int64 {
-	ns := time.Since(powerMonoEpoch).Nanoseconds() + 1
-	if ns <= 0 {
-		return 1
-	}
-	return ns
-}
+// Android 的 CLOCK_MONOTONIC 不计深睡。界面和屏幕缓存都按包含休眠
+// 的开机时长过期，不能让上次亮屏的请求在唤醒后继续维持高频轮询。
+var webuiLastHit atomic.Int64 // CLOCK_BOOTTIME 纳秒，0 = 从未
 
 // powerNoteAPIHit 记一次鉴权通过的请求; 从「不活跃」变「活跃」时立即重探, 让 UI 相关循环马上提速。
 func powerNoteAPIHit(_ time.Time) {
-	cur := powerMonoHitTick()
+	cur := shm.MonotonicNs()
 	prev := webuiLastHit.Swap(cur)
-	if prev <= 0 || cur-prev > int64(webuiActiveWindow) {
+	if prev <= 0 || cur < prev || cur-prev >= int64(webuiActiveWindow) {
 		if a := activityNow(); !a.WebUIActive {
 			activityPoke()
 		}
@@ -215,7 +211,7 @@ func webuiState(_ time.Time) (active bool, agoS int64, sse int) {
 	sse = int(sseConns.Load())
 	agoS = -1
 	if last := webuiLastHit.Load(); last > 0 {
-		cur := powerMonoHitTick()
+		cur := shm.MonotonicNs()
 		if cur >= last {
 			agoS = (cur - last) / int64(time.Second)
 		} else {
@@ -325,7 +321,7 @@ func newScreenProber() *screenProber {
 		readFile: os.ReadFile,
 		glob:     filepath.Glob,
 		dumpsys:  dumpsysScan,
-		now:      time.Now,
+		now:      func() time.Time { return time.Unix(0, shm.MonotonicNs()) },
 	}
 }
 
@@ -387,7 +383,8 @@ func (p *screenProber) probe() (bool, bool, string) {
 		// 高刻度面板进入 AOD 后仍可能超过 64，兼看相对降幅。WebUI 提前探测时，
 		// 记住这次变化，到下一个允许的时间再复核，避免错过已稳定的新亮度。
 		low := bl && level <= screenAODSuspectMax
-		if !usable || (bl && level <= prev/2) || (low && prev > screenAODSuspectMax) {
+		// 熄屏后先黑一帧再进入 AOD 时，亮度会从零上升，不能仅看降幅。
+		if !usable || (bl && (prev == 0 || level <= prev/2)) || (low && prev > screenAODSuspectMax) {
 			p.recheckPending = true
 		}
 		if !usable && age < activityProbeEvery {
@@ -458,7 +455,9 @@ func dumpsysScanArgs(args []string, keys []string, timeout time.Duration) (strin
 		}
 		path = p
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	parent, done := httpCommands.acquire()
+	defer done()
+	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 	cmd := hardenCmd(exec.CommandContext(ctx, path, args...))
 	cmd.Env = hubAppendAndroidEnv("PATH=/system/bin:/system/xbin:/vendor/bin")
@@ -602,21 +601,32 @@ func writeActivity(hncDir string, a Activity) error {
 	return writeFileAtomic(activityPath(hncDir), append(b, '\n'))
 }
 
+// 消费方按墙钟 ts 判断过期。深睡跨过刷新期限或校时回拨后，
+// 即便活动内容没有变化，也要在恢复探测的第一轮重新发布。
+func activityWriteDue(prev, cur Activity) bool {
+	elapsed := cur.Ts - prev.Ts
+	cur.Ts, cur.LastAPIAgoS = prev.Ts, prev.LastAPIAgoS
+	return cur != prev || elapsed < 0 || elapsed >= int64(activityWriteRefresh/time.Second)
+}
+
 // ActivityLoop 每 15 秒探一次; 被 poke(WebUI 刚来请求)时立即探。
 func (s *server) ActivityLoop(stop <-chan struct{}) {
 	sp := newScreenProber()
 	var lastWritten Activity
-	var lastWriteAt time.Time
 	tick := func() {
+		if powerStopping(stop) || s.draining.Load() {
+			return
+		}
 		now := time.Now()
 		s.checkStudioLeaseDeadline(now)
 		a := s.probeActivity(sp, now)
+		if powerStopping(stop) || s.draining.Load() {
+			return
+		}
 		activityPublish(a)
-		cmp := a
-		cmp.Ts, cmp.LastAPIAgoS = lastWritten.Ts, lastWritten.LastAPIAgoS
-		if cmp != lastWritten || now.Sub(lastWriteAt) >= activityWriteRefresh {
+		if activityWriteDue(lastWritten, a) {
 			if err := writeActivity(s.hncDir, a); err == nil {
-				lastWritten, lastWriteAt = a, now
+				lastWritten = a
 			}
 		}
 	}

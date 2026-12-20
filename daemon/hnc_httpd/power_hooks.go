@@ -27,13 +27,48 @@ func appTimeTickCap() int {
 	return appTimeMaxTickSec
 }
 
-// appTimeSetCapFor 按 app_usage 当前间隔设置上限(只放宽到 ≤40s 的档; 更慢的档没有客户端, 回来时重置)
+// 只传入连续在线时实际等待过的档位，无法核实时传 0。
 func appTimeSetCapFor(d time.Duration) {
 	c := int64(0)
-	if sec := int64(d / time.Second); sec > 10 && sec <= 2*appTimeMaxTickSec {
+	if sec := int64(d / time.Second); sec > 10 && sec <= 60 {
 		c = sec + 10
 	}
 	appTimeCapSec.Store(c)
+}
+
+// 低电/温控后台与无客户端都可能等 60 秒。仅按最终档位处理会把
+// 前者当成空闲，或在刚亮屏时丢掉已经等过的后台时间。
+type appUsageWindow struct {
+	idleEpoch uint64
+	idle      bool
+	longest   time.Duration
+}
+
+func newAppUsageWindow() appUsageWindow {
+	w := appUsageWindow{idleEpoch: actState.idleEpoch.Load()}
+	w.observe(activityNow(), 0)
+	return w
+}
+
+func (w *appUsageWindow) observe(a Activity, d time.Duration) {
+	if !a.Known || !a.HotspotActive || a.ClientsOnline <= 0 {
+		w.idle = true
+	} else {
+		w.longest = max(w.longest, d)
+	}
+}
+
+func (w appUsageWindow) prepare(elapsed time.Duration) {
+	w.observe(activityNow(), 0)
+	if w.idle || w.idleEpoch != actState.idleEpoch.Load() {
+		w.longest = 0
+	}
+	appTimeSetCapFor(w.longest)
+	// 保留旧的 40 秒异常停顿判定。只有确认全程在线的温控后台
+	// 放宽至 60 + 10 秒，不能将更长的卡顿整段计入使用时长。
+	if elapsed > time.Duration(max(2*appTimeMaxTickSec, appTimeTickCap()))*time.Second {
+		appTimeResetLast()
+	}
 }
 
 // appTimeResetLast 下一轮按基准间隔记时长(从慢档回来时调用)

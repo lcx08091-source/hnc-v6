@@ -839,17 +839,15 @@ func (s *server) AppUsageLoop(stop <-chan struct{}) {
 	}
 	fgSt.load(s.hncDir, last)  // DPI v2: 载入今天已有的前台时间线
 	setStartupHMMDir(s.hncDir) // v5.27 T4: 前台 HMM 读本目录的启动事件(startup_fp.go)
+	window := newAppUsageWindow()
 	for {
-		if !powerWait(stop, "app_usage", last, s.appUsageFlags) {
+		if !powerWaitObserved(stop, "app_usage", last, s.appUsageFlags, window.observe) {
 			s.appUsageFlush(time.Now())
 			return
 		}
 		now := time.Now()
-		appTimeSetCapFor(powerCurrent("app_usage"))
-		// 从慢档(>40s)回来的第一轮: 时长按基准 10s 记, 不把整段空闲算成「在用」
-		if now.Sub(last) > 2*appTimeMaxTickSec*time.Second {
-			appTimeResetLast()
-		}
+		window.prepare(now.Sub(last))
+		window = newAppUsageWindow()
 		last = now
 		s.appUsageTick(now)
 		s.appTimeEnforce(now) // v6.x: 应用时长上限 → 告警(封锁由下一行的派生封锁项落地)
