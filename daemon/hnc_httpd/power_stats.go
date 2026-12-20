@@ -606,24 +606,43 @@ func (s *server) writePowerStats(now time.Time) {
 	_ = writeFileAtomic(p, b)
 }
 
+// 所有等待都锚定在最近一次实际采样。广播也可能只是屏幕、仿真或
+// 界面状态变化，不能凭此重复扫描 /proc 或把既有的五分钟截止点往后推。
+func powerSampleWait() (wait, gap time.Duration) {
+	powerSt.mu.Lock()
+	defer powerSt.mu.Unlock()
+	n := len(powerSt.ring)
+	if n == 0 {
+		return 0, 0
+	}
+	last := powerSt.ring[n-1]
+	gap = powerSampleEvery
+	if last.Level != activityNow().computeLevel() {
+		gap = powerMinOnChange
+	}
+	return time.Until(last.At.Add(gap)), gap
+}
+
 // PowerSamplerLoop 每 5 分钟采样; 活动档位变化时(间隔 ≥60s)也采, 让 by_level 分得清。
 func (s *server) PowerSamplerLoop(stop <-chan struct{}) {
-	now := time.Now()
-	s.powerSampleNow(now, 0)
-	s.writePowerStats(now)
-	powerRecord("power_sampler", powerSampleEvery, "固定", now)
-	for {
+	for !powerStopping(stop) && !s.draining.Load() {
 		ch := activityChanged()
-		t := time.NewTimer(powerSampleEvery)
-		minGap := time.Duration(0)
-		select {
-		case <-stop:
-			t.Stop()
+		wait, minGap := powerSampleWait()
+		if wait > 0 {
+			t := time.NewTimer(wait)
+			select {
+			case <-stop:
+				t.Stop()
+				return
+			case <-t.C:
+			case <-ch:
+				t.Stop()
+			}
+			// 手动采样或短暂变档后又返回原档都可能改变下一轮期限。
+			continue
+		}
+		if powerStopping(stop) || s.draining.Load() {
 			return
-		case <-t.C:
-		case <-ch:
-			t.Stop()
-			minGap = powerMinOnChange
 		}
 		now := time.Now()
 		if s.powerSampleNow(now, minGap) {
