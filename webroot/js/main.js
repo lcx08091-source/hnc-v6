@@ -3117,6 +3117,9 @@ function pollOnce() {
 function invalidateDpiSession(reason) {
   S.dpiSession = (S.dpiSession || 0) + 1;
   if (typeof syncFeaturePanel === 'function') syncFeaturePanel(false);
+  // 测量和二次确认只属于当前连接。复用退出时的清空、取消与迟到回执处理。
+  var modal = $('#sheet');
+  if (modal && (modal.dataset.kind === 'radio' || modal.dataset.kind === 'radio-loading')) closeSheet(0);
   stopSignalSheetPoll();
   S.signal = null;
   clearSignalClientHistory();

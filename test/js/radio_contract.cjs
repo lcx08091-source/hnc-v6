@@ -619,7 +619,7 @@ async function verify(page, html, call) {
   assert.match(await status.textContent(),/不完整/);
   assert.doesNotMatch(await observation.textContent(),/PCI/);
   mode='';
-  for (const scenario of ['stop','hide','close']) {
+  for (const scenario of ['stop','hide','close','disconnect']) {
     await call('restart');
     n=events.length;
     hold={op:'run',until:new Promise(r=>{release=r;})};
@@ -632,6 +632,11 @@ async function verify(page, html, call) {
       const [stop]=await Promise.all([
         page.waitForRequest(r=>r.url()===base+prefix+'survey' && r.postDataJSON().op==='cancel'),
         scenario==='stop' ? button('stop').tap() : page.evaluate(kind=>{
+          if (kind==='disconnect') {
+            invalidateDpiSession('连接已中断');
+            if (document.querySelector('#sheet').dataset.kind==='radio') throw Error('断线后蜂窝面板仍在使用旧会话');
+            return;
+          }
           if (kind==='close') { closeSheet(0); return; }
           Object.defineProperty(document,'hidden',{configurable:true,value:true});
           document.dispatchEvent(new Event('visibilitychange'));
@@ -644,7 +649,7 @@ async function verify(page, html, call) {
     }
     await page.waitForFunction(()=>!api.writeInFlight);
     assert.deepEqual(ops(n),['prepare','run','cancel']);
-    if (scenario==='close') await open(true);
+    if (scenario==='close' || scenario==='disconnect') await open(true);
     else await idle();
     assert.doesNotMatch(await observation.textContent(),/PCI/);
   }
