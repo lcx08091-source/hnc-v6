@@ -287,16 +287,6 @@ func (c *hotspotPerfController) queueMasks(ap perfAP) map[string]string {
 	return masks
 }
 
-func (c *hotspotPerfController) queuesMatch(ap perfAP, mask string) bool {
-	queues := c.queueMasks(ap)
-	for _, value := range queues {
-		if mask != "" && mask != value {
-			return false
-		}
-	}
-	return len(queues) > 0
-}
-
 // Compare the underlying values across thermal pauses and other temporary
 // restores. TC may validly add/remove its own zero-mask layer in between.
 func (c *hotspotPerfController) originalQueues(ap perfAP, applied string) map[string]string {
@@ -343,21 +333,76 @@ func (c *hotspotPerfController) set(state, detail string) {
 	c.status = featureStatus{Enabled: c.status.Enabled, Available: c.available && state != "unsupported", Active: state == "active", State: state, Detail: detail}
 }
 
+func (c *hotspotPerfController) activeConfirmed() bool {
+	return c.mask != "" && c.active == c.baselineAP && len(c.baseline) > 0 &&
+		maps.Equal(c.baseline, c.originalQueues(c.active, c.mask))
+}
+
+// The helper only sees records that still exist. If a record disappeared,
+// its zero exit code cannot prove that a previously changed live queue was
+// restored. Never use the in-memory comparison baseline as a write source.
+func (c *hotspotPerfController) unverifiedRestore() bool {
+	if c.mask == "" || c.active != c.baselineAP || len(c.baseline) == 0 {
+		return false // no prior application known to this process
+	}
+	net := filepath.Join(c.root, "sys/class/net", c.active.name)
+	if _, err := os.Lstat(net); os.IsNotExist(err) {
+		return false
+	}
+	idx, _ := readSmallSysfsFile(filepath.Join(net, "ifindex"))
+	if n, err := strconv.ParseUint(idx, 10, 31); err != nil || n == 0 {
+		return true
+	}
+	if idx != c.active.index {
+		return false // a new interface with the same name owns its own queues
+	}
+	queues := c.queueMasks(c.active)
+	if len(queues) == 0 {
+		return true
+	}
+	for name, before := range c.baseline {
+		if queues[name] != c.mask {
+			continue
+		}
+		if before != c.mask {
+			return true
+		}
+		// A target equal to the original mask was a no-op unless TC
+		// now owns the queue, in which case its zero layer is expected.
+		dir := c.bootDir()
+		if dir == "" {
+			return true
+		}
+		if _, err := os.Lstat(filepath.Join(dir, "if."+c.active.name+"."+idx, name)); !os.IsNotExist(err) {
+			return true
+		}
+	}
+	return false
+}
+
 // A partial multi-queue write may own records even if it timed out. The
 // helper records before writing and never undoes an external modification.
 func (c *hotspotPerfController) restore() bool {
 	if !c.owned {
 		return true
 	}
-	if !c.toolsReady() {
-		c.set("restore_pending", perfNoRestoreTools)
-		c.status.Available = false
-		return false
+	rc := 0
+	if c.mask == "" || c.hasRecords() {
+		if !c.toolsReady() {
+			c.set("restore_pending", perfNoRestoreTools)
+			c.status.Available = false
+			return false
+		}
+		rc = c.run("perf-restore")
+		if rc != 0 && rc != 12 || c.hasRecords() {
+			c.restoreFailures++
+			c.set("restore_pending", "暂未确认接收队列恢复，保留记录并重试")
+			return false
+		}
 	}
-	rc := c.run("perf-restore")
-	if rc != 0 && rc != 12 || c.hasRecords() {
-		c.restoreFailures++
-		c.set("restore_pending", "暂未确认接收队列恢复，保留记录并重试")
+	if c.unverifiedRestore() {
+		c.set("restore_pending", "接收队列恢复待核实，当前无可用记录，已暂停写入")
+		c.status.Available = false
 		return false
 	}
 	c.restoreFailures = 0
@@ -414,8 +459,10 @@ func (c *hotspotPerfController) permitted(s *server) bool {
 	}
 	if !enabled || c.stopped || s.draining.Load() {
 		c.suspend("off", "性能模式未运行")
-		c.blocked = perfAP{}
-		c.baselineAP, c.baseline = perfAP{}, nil
+		if !c.owned {
+			c.blocked = perfAP{}
+			c.baselineAP, c.baseline = perfAP{}, nil
+		}
 		return false
 	}
 	return true
@@ -444,11 +491,11 @@ func (c *hotspotPerfController) reconcile(s *server) {
 		return
 	}
 	monitoring := c.active == ap && c.mask != ""
-	if monitoring && !c.queuesMatch(ap, c.mask) {
+	if monitoring && c.blocked != ap && !c.activeConfirmed() {
 		c.blocked = ap
 	}
 	if c.blocked == ap {
-		c.suspend("changed", "接收队列已被其他组件修改，关闭后重新开启可重试")
+		c.suspend("changed", "接收队列或恢复记录已变化，关闭后重新开启可重试")
 		return
 	}
 	if !c.cool(s) {
@@ -489,14 +536,13 @@ func (c *hotspotPerfController) reconcile(s *server) {
 	c.active = ap
 	rc := c.run("perf-apply", ap.name, ap.index, mask)
 	if rc == 0 {
-		c.baselineAP, c.baseline = ap, original
+		c.mask, c.baselineAP, c.baseline = mask, ap, original
 		if !c.permitted(s) || !c.cool(s) {
 			return
 		}
 	}
 	switch {
-	case rc == 0 && c.hotspot() == ap && maps.Equal(original, c.originalQueues(ap, mask)):
-		c.mask = mask
+	case rc == 0 && c.hotspot() == ap && c.activeConfirmed():
 		c.set("active", fmt.Sprintf("%s 接收队列已回读确认，RPS 掩码 0x%s", ap.name, mask))
 	case rc == 11:
 		c.owned = false // lock busy, the helper made no writes
@@ -553,7 +599,7 @@ func (s *server) hotspotPerfStatus() featureStatus {
 	// make the switch available again without restarting the service.
 	if c.available && !c.stopped && !c.status.Enabled && (c.status.State == "off" || c.status.State == "unsupported") {
 		ap := c.hotspot()
-		if perfCluster(c.root) == "" || ap.name != "" && !c.queuesMatch(ap, "") {
+		if perfCluster(c.root) == "" || ap.name != "" && c.queueMasks(ap) == nil {
 			c.set("unsupported", "未找到可用的性能核组或热点 RPS 队列")
 		} else {
 			c.set("off", "性能模式已关闭")
@@ -561,8 +607,8 @@ func (s *server) hotspotPerfStatus() featureStatus {
 	}
 	// Never tune on a GET, or present a previous interface or mask as active.
 	st := c.savedStatusLocked()
-	if st.Active && (c.hotspot() != c.active || !c.queuesMatch(c.active, c.mask)) {
-		st.Active, st.State, st.Detail = false, "waiting", "热点接口或接收队列已变化，等待重新核对"
+	if st.Active && (c.hotspot() != c.active || !c.activeConfirmed()) {
+		st.Active, st.State, st.Detail = false, "waiting", "热点接口、接收队列或恢复记录已变化，等待重新核对"
 	}
 	return st
 }
