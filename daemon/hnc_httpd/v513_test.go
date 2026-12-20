@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -40,8 +41,16 @@ func TestAPIConnections(t *testing.T) {
 	}
 	w("data/devices.json", `{"AA:BB:CC:00:00:01":{"ip":"192.168.43.12","last_seen":1}}`)
 	w("run/dpi_state.json", `{"clients":{"k":{"client_mac":"aa:bb:cc:00:00:01","client_ip":"192.168.43.12","client_ips":["2409:8a00::5"]}}}`)
-	w("run/dpi_ipname.json", `{"schema":1,"entries":{"1.2.3.4":{"name":"v.douyin.com","src":"sni","ts":1}}}`)
-	w("run/ip_app_map.json", `{"entries":[{"ip":"1.2.3.4","app_id":"douyin","name":"抖音","last_seen":1}]}`)
+	// 同一份刚写入的旧格式快照里，只有近期观测可以补全连接信息。
+	now := time.Now().Unix()
+	w("run/dpi_ipname.json", fmt.Sprintf(`{"schema":1,"entries":{
+		"1.2.3.4":{"name":"v.douyin.com","src":"sni","ts":%d},
+		"192.168.43.1":{"name":"expired.example","src":"dns","ts":1}
+	}}`, now))
+	w("run/ip_app_map.json", fmt.Sprintf(`{"entries":[
+		{"ip":"1.2.3.4","app_id":"douyin","name":"抖音","last_seen":%d},
+		{"ip":"192.168.43.1","app_id":"stale","name":"过期应用","last_seen":1}
+	]}`, now))
 	w("run/dpi_devid.json", `{"schema":1,"devices":{"aa:bb:cc:00:00:01":{"hostname":"Redmi-K70","hostname_src":"dhcp","os":"Android","os_ver":"14","brand":"小米","type":"phone","confidence":85,"evidence":[{"src":"dhcp","detail":"opt60=android-dhcp-14","ts":1}]}}}`)
 	ct := filepath.Join(dir, "nf_conntrack")
 	acct := filepath.Join(dir, "acct")
@@ -97,6 +106,9 @@ func TestAPIConnections(t *testing.T) {
 	dns := conns[1].(map[string]interface{})
 	if dns["local"] != true || dns["svc"] != "DNS" {
 		t.Fatalf("dns row wrong: %v", dns)
+	}
+	if dns["name"] != nil || dns["app"] != nil || dns["app_id"] != nil {
+		t.Fatalf("过期域名或应用污染了 DNS 连接: %v", dns)
 	}
 	sum := get("")
 	counts := sum["counts"].(map[string]interface{})

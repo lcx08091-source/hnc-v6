@@ -51,11 +51,12 @@ func TestLiveAppsAndDNSCorrelation(t *testing.T) {
 		}
 	}
 	// 此用例验证当前设备的实时速率；过期租约的拒绝见 TestDPIOwnersAreExclusiveAndFresh。
-	w("data/devices.json", `{"aa:bb:cc:00:00:01":{"ip":"192.168.43.12","last_seen":`+itoa(int(time.Now().Unix()))+`}}`)
+	now := itoa(int(time.Now().Unix()))
+	w("data/devices.json", `{"aa:bb:cc:00:00:01":{"ip":"192.168.43.12","last_seen":`+now+`}}`)
 	// 9.9.9.9: 只有 DNS 反查 → 靠 DNS 关联归到哔哩哔哩(典型: QUIC 看不到 SNI)
 	// 1.1.1.1: 规则直接命中的 SDK(友盟) → 不算应用
 	// 2.2.2.2: 系统服务 → 有真应用时不显示
-	w("run/dpi_ipname.json", `{"schema":1,"entries":{"9.9.9.9":{"name":"upos.bilivideo.com","src":"dns","ts":1,"app":"bilibili","app_name":"哔哩哔哩","category":"video"}}}`)
+	w("run/dpi_ipname.json", `{"schema":1,"entries":{"9.9.9.9":{"name":"upos.bilivideo.com","src":"dns","ts":`+now+`,"app":"bilibili","app_name":"哔哩哔哩","category":"video"}}}`)
 	w("run/ip_app_map.json", `{"entries":[{"ip":"1.1.1.1","app_id":"umeng","name":"友盟","category":"third_party_telemetry"},{"ip":"2.2.2.2","app_id":"oppo","name":"OPPO 系统","category":"system"}]}`)
 	w("run/dpi_state.json", `{"clients":{"k":{"client_mac":"aa:bb:cc:00:00:01","top_apps":[
 		{"id":"umeng","name":"友盟","category":"third_party_telemetry","count":900,"last_seen":1},

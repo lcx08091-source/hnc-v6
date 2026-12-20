@@ -698,14 +698,14 @@ func TestLocalAppsPrivacyAuditL1ZeroCaptureRules(t *testing.T) {
 		]
 	}`), 0o644)
 
-	_ = os.WriteFile(filepath.Join(dir, "run", "dpi_ipname.json"), []byte(`{
+	writeFile(t, filepath.Join(dir, "run", "dpi_ipname.json"), fmt.Sprintf(`{
 		"entries": {
-			"203.0.113.10": {"name": "api.plain-ad.example.com", "src": "dns", "ts": 1763913600},
-			"198.51.100.20": {"name": "connectivitycheck.gstatic.com", "src": "dns", "ts": 1763913600},
-			"198.51.100.30": {"name": "t.appsflyer.com", "src": "sni", "ts": 1763913600, "category": "ads", "app_name": "AppsFlyer 统计"},
-			"203.0.113.88": {"name": "upload.cloud-sync.example.net", "src": "sni", "ts": 1763913600}
+			"203.0.113.10": {"name": "api.plain-ad.example.com", "src": "dns", "ts": %[1]d},
+			"198.51.100.20": {"name": "connectivitycheck.gstatic.com", "src": "dns", "ts": %[1]d},
+			"198.51.100.30": {"name": "t.appsflyer.com", "src": "sni", "ts": %[1]d, "category": "ads", "app_name": "AppsFlyer 统计"},
+			"203.0.113.88": {"name": "upload.cloud-sync.example.net", "src": "sni", "ts": %[1]d}
 		}
-	}`), 0o644)
+	}`, time.Now().Unix()))
 
 	// 构造真实小端 /proc/net/{tcp,tcp6,udp,udp6}
 	procDir := filepath.Join(dir, "proc_net")

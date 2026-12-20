@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/http/httptest"
 	"os"
@@ -156,15 +157,15 @@ func TestWave4RC6SharedInfraMultiTenantAndAlipayGuard(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "etc", "dpi_rules.d", "10-test.json"), []byte(rulesBody), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	ipNameBody := `{"entries":{
-		"203.0.113.10":{"name":"item.solo-shop.example.org","src":"sni","ts":10,"app":"taobao","category":"shopping"},
-		"203.0.113.20":{"name":"cashier.alipay.com","src":"sni","ts":10,"app":"taobao","category":"shopping"},
-		"203.0.113.21":{"name":"img.alipayobjects.com","src":"dns","ts":10,"app":"taobao","category":"shopping"},
-		"203.0.113.30":{"name":"gw.alicdn.com","src":"dns","ts":10,"app":"taobao","category":"shopping"},
-		"203.0.113.31":{"name":"pay.wechatpay.cn","src":"sni","ts":10,"app":"taobao","category":"shopping"},
-		"203.0.113.40":{"name":"docs.github.io","src":"sni","ts":10,"app":"taobao","category":"shopping"},
-		"203.0.113.41":{"name":"edge.custom-cdn.example.net","src":"dns","ts":10,"app":"taobao","category":"shopping"}
-	}}`
+	ipNameBody := fmt.Sprintf(`{"entries":{
+		"203.0.113.10":{"name":"item.solo-shop.example.org","src":"sni","ts":%[1]d,"app":"taobao","category":"shopping"},
+		"203.0.113.20":{"name":"cashier.alipay.com","src":"sni","ts":%[1]d,"app":"taobao","category":"shopping"},
+		"203.0.113.21":{"name":"img.alipayobjects.com","src":"dns","ts":%[1]d,"app":"taobao","category":"shopping"},
+		"203.0.113.30":{"name":"gw.alicdn.com","src":"dns","ts":%[1]d,"app":"taobao","category":"shopping"},
+		"203.0.113.31":{"name":"pay.wechatpay.cn","src":"sni","ts":%[1]d,"app":"taobao","category":"shopping"},
+		"203.0.113.40":{"name":"docs.github.io","src":"sni","ts":%[1]d,"app":"taobao","category":"shopping"},
+		"203.0.113.41":{"name":"edge.custom-cdn.example.net","src":"dns","ts":%[1]d,"app":"taobao","category":"shopping"}
+	}}`, time.Now().Unix())
 	if err := os.WriteFile(filepath.Join(dir, "run", "dpi_ipname.json"), []byte(ipNameBody), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -559,10 +560,8 @@ func TestRC7DualSimBillingDayMigrationDNSKeepaliveAndUserAppRules(t *testing.T) 
 	if err := os.WriteFile(filepath.Join(dir, "data", "dpi_user_rules.json"), []byte(userRulesJSON), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "run", "dpi_ipname.json"), []byte(
-		`{"entries":{"198.51.100.78":{"name":"sso.erp.corp-rc7.example","src":"dns","ts":10,"client":"aa:bb:cc:11:22:33"}}}`), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	writeFile(t, filepath.Join(dir, "run", "dpi_ipname.json"), fmt.Sprintf(
+		`{"entries":{"198.51.100.78":{"name":"sso.erp.corp-rc7.example","src":"dns","ts":%d,"client":"aa:bb:cc:11:22:33"}}}`, time.Now().Unix()))
 	if err := os.WriteFile(filepath.Join(dir, "data", "rules.json"), []byte(`{"devices":{}}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
