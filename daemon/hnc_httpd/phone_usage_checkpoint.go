@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"time"
@@ -13,18 +14,37 @@ import (
 // 重启时只有未完成的 .pending 需要重放，正式状态中的快照一律不重放。
 func puReadState(hncDir string) (*puState, error) {
 	path := puStatePath(hncDir)
-	b, err := os.ReadFile(path + ".pending")
-	pending := !os.IsNotExist(err)
-	if !pending {
-		b, err = os.ReadFile(path)
-		if os.IsNotExist(err) {
-			// 正常冷启动时 tmpfs 已清空。此文件只在确有未落盘日账时携带快照。
-			b, err = os.ReadFile(puBootPath(hncDir))
-			if os.IsNotExist(err) {
-				return nil, nil // 首次安装
-			}
-			pending = true
+	run, err := puReadCheckpoint(path+".pending", true)
+	if run == nil && err == nil {
+		run, err = puReadCheckpoint(path, false)
+	}
+	if err != nil {
+		return nil, err
+	}
+	boot, err := puReadCheckpoint(puBootPath(hncDir), true)
+	if run == nil {
+		return boot, err // 新装或手机重启后 run 已清空
+	}
+	if err != nil {
+		// 冷启动副本不可用，但本机运行状态完整，下一次提交重新建立副本。
+		log.Printf("phone_usage: cold-start marker unavailable: %v", err)
+		return run, nil
+	}
+	if boot != nil && boot.Checkpoint > run.Checkpoint {
+		// run 可能是空间已满的 tmpfs。仅 data 保存成功时，同一进程重启
+		// 也必须恢复较新的一整笔日账与基线。单独写入的告警没有计数器。
+		if len(boot.Days) > 0 {
+			return boot, nil
 		}
+		run.Fired, run.Checkpoint = boot.Fired, boot.Checkpoint
+	}
+	return run, nil
+}
+
+func puReadCheckpoint(path string, pending bool) (*puState, error) {
+	b, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return nil, nil
 	}
 	if err != nil {
 		return nil, err
@@ -32,6 +52,12 @@ func puReadState(hncDir string) (*puState, error) {
 	var st puState
 	if err := json.Unmarshal(b, &st); err != nil {
 		return nil, err
+	}
+	if st.At <= 0 {
+		return nil, fmt.Errorf("流量采样状态缺少时间")
+	}
+	if st.Checkpoint == 0 {
+		st.Checkpoint = time.Unix(st.At, 0).UnixNano() // 兼容旧版秒级时间
 	}
 	if !pending {
 		st.Days = nil
@@ -57,7 +83,7 @@ func (e *puEngine) recordBootLocked(now time.Time) error {
 		return nil
 	}
 	e.bootRecorded = false
-	marker := puState{BootID: e.bootID, Fired: e.fired, At: now.Unix()}
+	marker := puState{Checkpoint: e.checkpoint, BootID: e.bootID, Fired: e.fired, At: now.Unix()}
 	if uncommitted {
 		marker.Days = e.unsavedDaysLocked()
 		marker.Counters = e.prev
@@ -91,7 +117,9 @@ func (e *puEngine) saveStateLocked(now time.Time) ([]*puDay, error) {
 		}
 	}
 	snaps := e.unsavedDaysLocked()
-	st := puState{BootID: e.bootID, At: now.Unix(), Counters: e.prev, Fired: e.fired, Days: snaps}
+	// 同一秒的日账保存与告警保存也要有明确次序。仅在既有写入中带上序号。
+	e.checkpoint = max(e.checkpoint+1, now.UnixNano())
+	st := puState{Checkpoint: e.checkpoint, BootID: e.bootID, At: now.Unix(), Counters: e.prev, Fired: e.fired, Days: snaps}
 	b, err := json.Marshal(st)
 	if err != nil {
 		return nil, err

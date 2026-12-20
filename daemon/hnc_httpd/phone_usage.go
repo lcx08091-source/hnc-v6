@@ -1001,11 +1001,12 @@ type puEnv struct {
 }
 
 type puState struct {
-	Days     []*puDay         `json:"pending_days,omitempty"`
-	BootID   string           `json:"boot_id"`
-	At       int64            `json:"at"`
-	Counters map[string]puCtr `json:"counters"`
-	Fired    map[string]int64 `json:"fired"` // "<slot>|<cycle YYYYMMDD>|warn|over" -> ts
+	Checkpoint int64            `json:"checkpoint,omitempty"`
+	Days       []*puDay         `json:"pending_days,omitempty"`
+	BootID     string           `json:"boot_id"`
+	At         int64            `json:"at"`
+	Counters   map[string]puCtr `json:"counters"`
+	Fired      map[string]int64 `json:"fired"` // "<slot>|<cycle YYYYMMDD>|warn|over" -> ts
 }
 
 type puIfaceInfo struct {
@@ -1030,6 +1031,7 @@ type puEngine struct {
 	prev         map[string]puCtr
 	baseline     bool
 	loaded       bool
+	checkpoint   int64
 	bootRecorded bool // 冷启动标记与本轮告警均已持久化
 	bootID       string
 	fired        map[string]int64
@@ -1084,6 +1086,7 @@ func (e *puEngine) applyLoadedStateLocked(boot string, st *puState, readErr erro
 	if st == nil {
 		return
 	}
+	e.checkpoint = st.Checkpoint
 	for _, d := range st.Days {
 		e.pendingDays[d.Date] = d
 	}

@@ -42,6 +42,9 @@ func TestPuCheckpointFailure630(t *testing.T) {
 		{"ok-midnight", "", true, false},
 		{"day-midnight", "day", true, false},
 		{"state-midnight", "state", true, false},
+		{"stage-midnight", "stage", true, false},
+		{"stage-alert", "stage", false, true},
+		{"stage-only-alert", "alert", false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -76,34 +79,56 @@ func TestPuCheckpointFailure630(t *testing.T) {
 			sample(0, 0)
 			sample(1, 20)
 			restore := func() {}
+			// 模拟 run 无法替换临时状态，而 data 仍可写。告警可能与最近的采样同秒。
+			blockStage := func() {
+				t.Helper()
+				path := puStatePath(dir) + ".pending"
+				if err := os.Mkdir(path, 0700); err != nil {
+					t.Fatal(err)
+				}
+				restore = func() {
+					if err := os.Remove(path); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
 			switch tc.target {
+			case "stage":
+				blockStage()
 			case "day":
 				restore = puBlockWrite630(t, puDayPath(dir, "20260930"))
 			case "state":
 				restore = puBlockWrite630(t, puStatePath(dir))
 			}
 			sample(2, 80)
-			if tc.alert {
-				eng.checkAlerts(now)
+			if tc.target == "alert" {
+				blockStage()
+			}
+			if tc.alert && eng.checkAlerts(now) != 1 {
+				t.Fatal("missing first quota alert")
 			}
 			if tc.midnight {
 				sample(3, 82)
 			}
 			restore()
-			// A different process begins on the same kernel boot. There was no
-			// additional traffic between the last observation and restart.
+			sameDay := uint64(80)
+			if tc.target == "stage" || tc.target == "alert" {
+				sameDay += 3 // 新增的 3 MiB 也必须正常结算
+			}
+			// A different process begins on the same kernel boot. Keep the original
+			// no-traffic control and exercise new bytes after staging failed.
 			eng = newPuEngine(dir, f.env())
 			if tc.midnight {
 				sample(4, 85)
 			} else {
-				sample(2, 80)
+				sample(2, sameDay)
 			}
 			// Confirm recovery also survives the next successful flush and restart.
 			eng = newPuEngine(dir, f.env())
 			if tc.midnight {
 				sample(5, 85)
 			} else {
-				sample(2, 80)
+				sample(2, sameDay)
 			}
 			totals := func(date string) uint64 {
 				day, _ := puLoadDay(dir, date)
@@ -111,17 +136,17 @@ func TestPuCheckpointFailure630(t *testing.T) {
 				return v[0] + v[1]
 			}
 			sep, oct := totals("20260930"), totals("20261001")
-			wantOct, wantCycle := uint64(0), uint64(80*MiB)
+			wantSep, wantOct, wantCycle := sameDay*MiB, uint64(0), sameDay*MiB
 			if tc.midnight {
-				wantOct, wantCycle = 5*MiB, 5*MiB
+				wantSep, wantOct, wantCycle = 80*MiB, 5*MiB, 5*MiB
 			}
 			used := eng.report("cycle", now)["by_sim"].([]map[string]any)[0]["cycle_used"]
 			fired := eng.checkAlerts(now)
 			t.Logf("September=%d October=%d cycle=%v new alerts=%d", sep, oct, used, fired)
-			if sep != 80*MiB || oct != wantOct || used != wantCycle {
-				t.Errorf("want September=%d October=%d cycle=%d", 80*MiB, wantOct, wantCycle)
+			if sep != wantSep || oct != wantOct || used != wantCycle {
+				t.Errorf("want September=%d October=%d cycle=%d", wantSep, wantOct, wantCycle)
 			}
-			if !tc.alert && fired != 0 {
+			if fired != 0 || tc.alert && len(f.alrts) != 1 {
 				t.Errorf("false quota alert: %+v", f.alrts)
 			}
 		})
