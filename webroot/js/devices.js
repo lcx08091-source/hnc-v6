@@ -2316,10 +2316,15 @@ function doCleanOffline() {
 function doRelease() {
   confirmSheet('释放并重启资源', '会清掉 tc / iptables 规则，随后自动拉起后端；期间热点可能短暂断流，约 10 秒。', '释放并重启').then(function (ok) {
     if (!ok) return;
+    var session = S.dpiSession;
     api.action('cleanup_all', {}, { timeout: 30000, maxTime: 28 }).then(function () {
+      if (session !== S.dpiSession) return;
       toast('已释放，10 秒后检查后端…');
-      setTimeout(function () { api.get('/api/health').then(function () { toast('后端已恢复'); boot(true); }, function (e) { S.connected = false; S.bootErr = errText(e); renderDevices(false); }); }, 10000);
-    }).catch(function (e) { toast(errText(e), 'err'); });
+      // 完整重连负责清理旧状态并核对结果。已重连、后台或正在写入时交给正常轮询。
+      setTimeout(function () {
+        if (session === S.dpiSession && backgroundReadsAllowed() && !api.writeInFlight) boot(true);
+      }, 10000);
+    }).catch(function (e) { if (session === S.dpiSession) toast(errText(e), 'err'); });
   });
 }
 // 安全设置分开核对配置文件和防火墙。旧版可能仅返回脚本末行，不能据此推断实际转发效果。

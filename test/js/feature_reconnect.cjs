@@ -20,6 +20,27 @@ function hotspot(changed = false) {
 }
 
 const error = status => ({status,json:{ok:false,error:'PRIVATE_DETAIL'}});
+
+// 隔离确认、写操作和计时器。只取出延时检查，绝不提交资源释放请求。
+async function mockRelease(page) {
+  const calls = await page.evaluate(async () => {
+    const original = {confirmSheet, setTimeout, toast}, action = api.action, calls = [];
+    try {
+      window.confirmSheet = async () => true;
+      api.action = async name => { calls.push(name); return {ok:true}; };
+      window.toast = () => {};
+      window.setTimeout = (fn,delay) => { calls.push(delay); window.releaseCheck = fn; };
+      doRelease();
+      await Promise.resolve(); await Promise.resolve();
+      return calls;
+    } finally {
+      api.action = action;
+      Object.assign(window,original);
+    }
+  });
+  assert.deepEqual(calls,['cleanup_all',10000]);
+}
+
 async function exercise(browser, key) {
   const notify = key === 'notify', path = notify ? '/api/notifications' : '/api/hotspot_features';
   const snapshot = notify ? notifications : hotspot;
@@ -42,6 +63,7 @@ async function exercise(browser, key) {
   const {page,origin,errors} = await panel(browser,'devices',async (url,req) => {
     const p = url.pathname, method = req.method();
     if (p === '/api/vector_sync') return disconnected ? error(403) : {json:{live:{hotspot_active:false,rx_bps:0,tx_bps:0}}};
+    if (p === '/api/health' && disconnected) return error(503);
     if (p !== path && p !== path+'/test') return;
     // 暂扣在途回执，确保它携带的是断线前或进入后台前的快照。
     const body = method === 'POST' ? req.postDataJSON() : null;
@@ -126,6 +148,30 @@ async function exercise(browser, key) {
     if (notify) {
       assert.equal(await el('#notify-mode').inputValue(),'root');
       assert.equal(await el(enabled).getAttribute('aria-checked'),'false');
+
+      await mockRelease(page);
+      disconnected = true;
+      await page.evaluate(() => { clearTimeout(pollT); releaseCheck(); });
+      await page.waitForFunction(() => !S.connected && !booting);
+      assert.equal(await el(action).count(),0,'延时检查失败后应撤下旧操作');
+      state = notifications();
+      await bootAs(false); await idle();
+      assert.equal(await el('#notify-mode').inputValue(),'shell');
+      expectCalls('GET200');
+
+      await mockRelease(page);
+      await bootAs(true); await bootAs(false); await idle();
+      expectCalls('GET200');
+      const stale = await page.evaluate(() => {
+        const session = S.dpiSession, get = api.get, reads = [];
+        api.get = async path => { reads.push(path); return {}; };
+        try {
+          releaseCheck();
+          return {reads,current:S.dpiSession === session && S.connected && S.booted};
+        } finally { api.get = get; }
+      });
+      assert.deepEqual(stale,{reads:[],current:true});
+      console.log('资源释放替身 · 当前检查失败撤下旧状态，过期检查不读取或中断新连接');
     } else {
       assert.match(await text('#hf-usb-state'),/操作失败.*系统拒绝 USB 共享/);
       assert.match(await text('#hf-perf-state'),/等待恢复/);
