@@ -1,5 +1,7 @@
 # HNC hnc_httpd HTTP API 参考
 
+> v6.3.0-rc.1 的本机蜂窝、通知、USB 与热点性能接口见[本机功能](#本机功能-v630-rc1)。本机账单存储、校准和套餐的更新见第 18.2 节。
+>
 > v6.2.0 候选版已重新核对远程 Cookie 鉴权、第 2.1 节、手动清理与 DPI 重新绑定、第 4 节、第 5.1 至 5.3 节、第 10.6 节和文末模块更新通道。完整工程证据见 [验收记录](WORK-v6.2.0.md)。
 > 其他章节保留 `695a027`、v5.x 和 v6.1.1 的历史记录。旧页面源码、动作总数和示例响应可能已变动，请结合 `daemon/hnc_httpd/server.go`、`action.go` 及当前测试核对。
 >
@@ -1784,10 +1786,12 @@ GET `/api/sim`(仅 GET,其他方法 405):
 
 ### 18.2 本机 / 热点月流量:GET `/api/phone_usage` + `phone_usage_set`
 
-- 数据源:`/proc/net/dev` 每 60 秒差分(整机网卡计数,最接近运营商计费口径)。接口分类:`cell`(`rmnet_data*`/`rmnetN`/`ccmni*`/`seth_lte*`/`wwan*`;
+- 整机网卡计数来自 `/proc/net/dev`，通常每 60 秒采样，熄屏、无面板且未开热点时可放慢至 300 秒。接口分类:`cell`(`rmnet_data*`/`rmnetN`/`ccmni*`/`seth_lte*`/`wwan*`;
   不计 `v4-rmnet*`、`r_rmnet*`、`rmnet_ipa*` 等防重复)、`wifi`(`wlan0` 且不是热点口)、`hotspot`(当前热点口,取不到按 `ap*`/`softap*`/`swlan*`)。
 - 本机 ≈ 上游 − 热点(逐方向截 0);上游 = `ip route get 1.1.1.1` 出口,再用增量交叉校验。蜂窝增量记给当前默认数据卡(5 分钟刷新一次;识别不到记 slot 0「蜂窝(未知卡)」)。
-- 存储:`run/phone_usage.YYYYMMDD.json`(保留 400 天)、`run/phone_usage_state.json`、配置 `data/phone_usage_config.json`。
+- 日账存储在 `data/phone_usage.YYYYMMDD.json`，保留 400 天，兼容旧版 `run/` 日账。配置文件为 `data/phone_usage_config.json`。
+- `run/phone_usage_state.json` 存接口计数和告警去重信息。提交时先把当次计数与有变化的日账写到同目录的 `.pending` 临时状态，再逐日替换，最后改名。进程重启优先恢复未完成的提交。
+- 当 `run/` 由内存盘提供，重启手机会清空它。另在 `data/phone_usage_boot.json` 保存启动标识与套餐提醒去重记录。若日账更新失败且仍可写入该文件，会暂存未提交的日账，成功重试后移除暂存内容。两次启动标识都可读且不同时，计入开机到首轮采样间的用量。首次安装只建立基线。存储全盘不可写或突然断电时，无法保证找回未落盘数据。
 - Query:`period=cycle|month|today|7d|30d`(默认 `cycle` = 当前计费周期;其它值 → 400 `{"error":"period must be cycle|month|today|7d|30d"}`)。
 
 ```json
@@ -1829,8 +1833,12 @@ GET `/api/sim`(仅 GET,其他方法 405):
 | `billing_day` | 1–28(计费日;设备配额的月周期也用它) |
 | `plan_sim1_gb` / `plan_sim2_gb` | 0–100000(GiB,0 = 无套餐) |
 | `warn_percent` | 1–100(默认 80) |
+| `anchor_sim1_gb` / `anchor_sim2_gb` | 掌厅当前已用量，单位 GiB。范围 0–100000。传 `-1`、`clear` 或空字符串清除该卡校准，省略则保留 |
+| `use_netstats` | `auto`、`prefer` 或 `off`。系统来源不可用时使用本机计数 |
 
-成功 detail:`"billing_day=1 sim1=30GB sim2=0GB warn=80%"`。
+录入校准时，如采样器已启动，两卡共用一次接口读取。后台采样繁忙时可返回 `usage_busy`，计数读取或保存失败时可返回 `usage_unavailable`。这两种情况都不会更新套餐配置。保存后重新读取 `config` 和 `by_sim`。以 `cycle_used` 和 `plan_bytes` 的字节数判定预警或超额，`used_pct` 仅供显示。
+
+录入后只累加分界之后的流量。若系统统计桶横跨校准时刻，按重叠时长估算该桶的占比。换卡或退订后无法唯一归属的用量保留为 `unattributed_cycle_bytes`。旧校准缺少录入日分界数据时继续使用原有基准。
 
 ### 18.3 设备流量配额 / 分时段限速:`quota_set` `quota_clear` `schedule_set` `schedule_clear` + `/api/devices` 字段
 
@@ -2317,3 +2325,26 @@ RC3 的手动护航要求当前有明确设备归属，过期或冲突的旧地�
 1. 发布提交中让 `update-dev.json` 对应 `module.prop` 的版本、版本号和 ARM64 资产名。预发布沿用现有 `-alpha.N`、`-beta.N`、`-rc.N` 标签，保持稳定版 `update.json` 不变。正式版同时更新两份清单。
 2. 先推送 `release/<完整版本标签>` 触发构建。确认 GitHub Release 对应正确提交、两个 ABI 安装包与校验文件齐全后，再将 `dev` 快进到已发布提交。不要向订阅分支提前发布未构建的下载地址。
 3. 正式版同时更新 `main`。若 Dev 有更新的预发布版，保留更高的版本号。切换通道不会自动降级已安装的模块。
+
+## 本机功能 v6.3.0-rc.1
+
+下表中的 POST 仅限已通过鉴权的本机回环请求。使用 JSON，沿用面板的写请求保护。出现 `409` 时先核对操作状态或重新读取版本。遇到 `429` 请等待冷却，断线后不要自动重放测量、试发或配置写入。
+
+| 路径 | 方法及请求体 | 行为 |
+|---|---|---|
+| `/api/radio/assess` | POST `{}` | 读取可见缓存，区分服务记录、邻区和时效 |
+| `/api/radio/survey` | POST，分步确认见下文 | 单次刷新或搜索，支持取消 |
+| `/api/radio/capabilities` | POST `{}` | 按需读取当前订阅可见的 Android 制式能力和策略。高通的基带频段结果单独显示，不归给某张卡 |
+| `/api/radio/quality` | POST `{}` | 发起一次时延检测，须用户主动操作，最小间隔 15 秒 |
+| `/api/radio/preference` | POST，`op` 为 `state`、`check` 或 `settings` | 读取现状、核对条件或打开系统设置。RC 的两张固件验证表均为空，未开放直接改制式或锁频 |
+| `/api/hotspot_features` | GET，或 POST `feature`、布尔值 `enabled`、`revision` | 读取状态或保存 `usb`、`perf` 的意愿。以回读的运行状态核实是否生效 |
+| `/api/notifications` | GET，或 POST `config` 和 `revision` | 读取或保存系统通知配置。使用刚读取的版本，配置冲突时重新核对 |
+| `/api/notifications/test` | POST `revision`，兼容旧版 `{}` | 仅试发固定内容。核对 `result` 和手机通知栏，接口请求完成不能证明横幅可见 |
+
+### 单次小区查询
+
+1. 发送 `{"op":"prepare","kind":"refresh"}`，搜索周围网络改用 `scan`。核对动作、当前使用条件和用户确认后再继续。
+2. 30 秒内使用返回的令牌发送 `{"op":"run","token":"…"}`。两次采样至少间隔 15 秒，两次搜索至少间隔 2 分钟。成功时读取 `survey`，不要据此推断全部基站或最高网速。
+3. 离开或用户取消时发送 `{"op":"cancel","token":"…"}`。`cancel_requested` 只表示已请求中止。丢弃过期回调，不复用旧令牌或把取消显示为测量成功。
+
+真机条件、证据与恢复步骤见[手机验收指南](ANDROID-v6.3.0.md)。
