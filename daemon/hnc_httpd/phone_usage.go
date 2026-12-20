@@ -122,27 +122,39 @@ func puClassifyIface(name, hotspotIface string) string {
 
 // puParseNetDev 解析 /proc/net/dev → iface → [rx_bytes, tx_bytes]
 func puParseNetDev(b []byte) map[string][2]uint64 {
+	out, _ := puNetDevSnapshot(b)
+	return out
+}
+
+// 诊断只取可读的接口。计费必须同时核对整帧，残行或空表不能当成接口消失。
+func puNetDevSnapshot(b []byte) (map[string][2]uint64, bool) {
+	complete := true
 	out := map[string][2]uint64{}
 	sc := bufio.NewScanner(bytes.NewReader(b))
 	for sc.Scan() {
 		line := sc.Text()
 		i := strings.IndexByte(line, ':')
 		if i < 0 {
+			if strings.TrimSpace(line) != "" && !strings.Contains(line, "|") {
+				complete = false
+			}
 			continue
 		}
 		name := strings.TrimSpace(line[:i])
 		f := strings.Fields(line[i+1:])
 		if name == "" || len(f) < 9 {
-			continue // 表头两行没有 ':' 或字段不足
+			complete = false
+			continue
 		}
 		rx, e1 := strconv.ParseUint(f[0], 10, 64)
 		tx, e2 := strconv.ParseUint(f[8], 10, 64)
 		if e1 != nil || e2 != nil {
+			complete = false
 			continue
 		}
 		out[name] = [2]uint64{rx, tx}
 	}
-	return out
+	return out, complete && sc.Err() == nil && len(out) > 0
 }
 
 // puCtr 一个接口上次看到的计数器
@@ -1262,10 +1274,7 @@ func (e *puEngine) tick(now time.Time) map[string][2]uint64 {
 // 手动校准只补读接口计数，沿用本采样窗口的上游和卡槽。不得在配置请求内调用 ip/dumpsys。
 func (e *puEngine) tickSample(now time.Time, manual bool) map[string][2]uint64 {
 	raw, err := e.env.readNetDev()
-	parsed := puParseNetDev(raw)
-	if err == nil && manual && len(parsed) == 0 {
-		err = fmt.Errorf("无法读取网络接口计数")
-	}
+	parsed, complete := puNetDevSnapshot(raw)
 	if err != nil {
 		e.mu.Lock()
 		e.lastTick = now
@@ -1349,6 +1358,12 @@ func (e *puEngine) tickSample(now time.Time, manual bool) map[string][2]uint64 {
 	}
 	if didProbeSim {
 		e.applySIMProbeLocked(simProbeRes, now)
+	}
+	// SIM 拓扑独立于流量计数，仍然用于展示和对账已保存的用量。
+	if !complete {
+		e.lastErr = "网络接口计数不完整，已保留上次采样基线"
+		e.mu.Unlock()
+		return nil
 	}
 
 	// v5.20: 时钟不可信 -> 不消费计数器(恢复后差分记到正确的天); 跳变或长时间
