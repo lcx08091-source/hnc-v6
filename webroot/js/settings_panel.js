@@ -3,7 +3,7 @@
 'use strict';
 if (window.HNCSettingsPanel || (document.currentScript && document.currentScript.hasAttribute('data-hnc-cancelled'))) return;
 
-/* 只在打开、手动刷新或提交后读状态。开关表示已保存的偏好，实际效果另看设备回读。 */
+/* 在打开、恢复、手动刷新或提交后读状态。开关表示已保存的偏好，实际效果另看设备回读。 */
 var openHotspotPanel = (function () {
   var path = '/api/hotspot_features', pending = null;
   var names = { usb: 'USB 自动共享', perf: '热点性能模式' };
@@ -52,9 +52,9 @@ var openHotspotPanel = (function () {
       '<div id="hf-status" class="note" role="status" style="margin:4px 0 12px"></div>' +
       '<div class="btns"><button class="btn sec press" data-close>关闭</button>' +
       '<button class="btn sec press" id="hf-read">' + ico('refresh') + '刷新状态</button></div></div>',
-      { kind: 'hotspot-features', tall: true });
+      { kind: 'hotspot-features', tall: true, onClose: function () { life.close(); } });
     var panel = $('#hf-panel'), fields = $('#hf-fields', panel), refresh = $('#hf-read', panel), state = null;
-    function active() { return $('#hf-panel') === panel && $('#sheet').dataset.kind === 'hotspot-features'; }
+    var life = bindFeaturePanel(panel, pause, resume), verification;
     function status(text, warn) {
       var el = $('#hf-status', panel);
       el.className = warn ? 'note warn' : 'note';
@@ -67,14 +67,30 @@ var openHotspotPanel = (function () {
         button.disabled = val || !state || blocked(state, button.getAttribute('data-hotspot-feature'));
       });
     }
-    function read(write, ack, warning) {
-      if (!active()) return;
+    function pause() {
+      // 连接和插线状态可能已变化，先撤下旧的生效标记和 USB 开启确认。
+      state = null; fields.innerHTML = '';
+      busy(false); refresh.disabled = true;
+      status('等待恢复连接后重新读取共享与性能状态。', true);
+    }
+    function resume() {
+      if (!pending) return read();
+      var current = life.current();
+      busy(true);
+      status('等待上次保存完成…');
+      pending.then(function () { if (current()) read(); });
+    }
+    function read() {
+      if (!life.active()) return;
+      var current = life.current(), write = verification && verification.write;
+      var ack = verification && verification.ack, warning = verification && verification.warning;
+      if (verification && verification.session !== S.dpiSession) { ack = null; warning = '上次保存结果待确认'; }
       busy(true);
       status(write ? '正在核对设置…' : '正在读取状态…');
       return api.get(path, null, opts).then(function (d) {
-        if (!active()) return;
+        if (!current()) return;
         if (!valid(d)) throw Error('invalid hotspot features');
-        state = d;
+        state = d; verification = null;
         fields.innerHTML = (d.local ? '' : '<div class="note warn">远程只读，请在热点手机上修改。</div>') + item(d, 'usb') + item(d, 'perf');
         busy(false);
         if (!write) return status('');
@@ -84,8 +100,8 @@ var openHotspotPanel = (function () {
         }
         status((warning || '保存结果与预期不符') + '，已重新读取当前设置。', true);
       }).catch(function (e) {
-        if (!active()) return;
-        state = null;
+        if (!current()) return;
+        state = null; verification = null;
         fields.innerHTML = '';
         busy(false);
         var reason = e.status === 401 || e.status === 403 ? '授权失效，请重新登录。' :
@@ -94,15 +110,20 @@ var openHotspotPanel = (function () {
       });
     }
     function save(k) {
-      if (!active() || !state || blocked(state, k) || refresh.disabled || pending) return;
+      if (!life.active() || !state || blocked(state, k) || refresh.disabled || pending) return;
       var write = { revision: state.revision, feature: k, enabled: !state[k].enabled };
+      var current = life.current(), session = S.dpiSession;
       busy(true);
       status(k === 'usb' && write.enabled ? '正在检查 USB 共享支持…' : '正在保存…');
-      pending = api.post(path, write, opts).then(function (ack) { return read(write, ack); }, function (err) {
+      pending = api.post(path, write, opts).then(function (ack) { return { ack: ack }; }, function (err) {
         var msg = err.status === 409 ? '设置已变化或正在操作' :
           err.status === 403 || err.status === 401 ? '无权修改' : '保存结果待确认';
-        return read(write, null, msg);
-      }).then(function () { pending = null; });
+        return { warning: msg };
+      }).then(function (result) {
+        pending = null;
+        verification = { write: write, ack: result.ack, warning: result.warning, session: session };
+        if (current()) read();
+      });
     }
     function confirmUSB(button) {
       var section = button.closest('section');
@@ -120,7 +141,7 @@ var openHotspotPanel = (function () {
       if (!button) return;
       // 禁止全局 .toggle 处理器先行翻转开关，写入和读回都成功后才更新。
       e.stopPropagation();
-      if (button.disabled || !state || !active() || pending) return;
+      if (button.disabled || !state || !life.active() || pending) return;
       if (button.id === 'hf-cancel' || button.id === 'hf-enable') {
         $('#hf-confirm', fields).remove();
         busy(false);
@@ -132,11 +153,7 @@ var openHotspotPanel = (function () {
       else if (key === 'usb' || key === 'perf') save(key);
     };
     refresh.onclick = function () { if (!refresh.disabled && !pending) read(); };
-    if (pending) {
-      busy(true);
-      status('等待上次保存完成…');
-      pending.then(function () { read(); });
-    } else read();
+    syncFeaturePanel(true);
   }
   return open;
 })();

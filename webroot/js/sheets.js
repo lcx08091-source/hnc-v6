@@ -655,7 +655,36 @@ function toggleDD(button) {
   dd.classList.add('open');
 }
 
-/* 只在打开或核对时读取。切换弹层后，旧请求不得重绘新面板或重发通知。 */
+// 系统通知、共享与性能的弹层可跨越后台和重连。只保留一个当前面板，
+// 暂停时废弃在途读取，恢复只做一次 GET，绝不重放保存或试发。
+var activeFeaturePanel = null;
+function syncFeaturePanel(online) {
+  if (activeFeaturePanel) activeFeaturePanel(online && backgroundReadsAllowed());
+}
+document.addEventListener('visibilitychange', function () { syncFeaturePanel(!document.hidden); });
+function bindFeaturePanel(panel, pause, resume) {
+  var ready, session, generation = 0;
+  function update(on) {
+    if (ready === on && session === S.dpiSession) return;
+    generation++; session = S.dpiSession; ready = on;
+    if (ready) resume(); else pause();
+  }
+  function active() {
+    return ready && activeFeaturePanel === update && panel.isConnected &&
+      session === S.dpiSession && backgroundReadsAllowed();
+  }
+  activeFeaturePanel = update;
+  return {
+    active: active,
+    current: function () {
+      var id = generation;
+      return function () { return id === generation && active(); };
+    },
+    close: function () { if (activeFeaturePanel === update) activeFeaturePanel = null; }
+  };
+}
+
+/* 切换弹层后，旧请求不得重绘新面板或重发通知。 */
 (function () {
   var path = '/api/notifications', writing = null;
   var categories = {
@@ -679,10 +708,13 @@ function toggleDD(button) {
     // 不展示任意命令输出、告警正文或原始接口错误。
     var source = r.via === 'shell' ? 'Shell' : r.via === 'root' ? 'Root' : '';
     var label = r.category === 'test' ? '测试通知' : Object.keys(categories).indexOf(r.category) >= 0 ? categories[r.category] : '系统通知';
-    var number = r.category === 'test' && /^HNC 通知测试 · ([0-9]{4}) · /.exec(r.detail);
+    var number = r.category === 'test' && typeof r.detail === 'string' && /^HNC 通知测试 · ([0-9]{4}) · /.exec(r.detail);
     if (number) label += ' ' + number[1];
     var status = r.status === 'posted' && source ? '查到系统记录，请下拉查看' :
       r.status === 'unavailable' ? '发送方式不可用' : r.status === 'failed' ? '发送失败' : '系统未确认投递，请下拉查看';
+    if (r.status === 'failed' && r.detail === (number ? number[0] : '') + '系统拒绝通知请求。') {
+      status = '发送失败，系统拒绝通知请求，请检查发送方式和通知权限';
+    }
     return [label, source, new Date(r.ts * 1000).toLocaleString(), status].filter(Boolean).join(' · ');
   }
   function hourSelect(id, title, hour) {
@@ -716,9 +748,9 @@ function toggleDD(button) {
       '<div class="note" role="status" id="notify-status" style="margin:10px 0"></div>' +
       '<div class="btns"><button class="btn sec press" data-close>关闭</button>' +
       '<button class="btn sec press" id="notify-read" hidden>重新读取</button></div></div>',
-      { kind: 'notifications', tall: true });
+      { kind: 'notifications', tall: true, onClose: function () { life.close(); } });
     var panel = $('#notify-panel'), fields = $('#notify-fields'), retry = $('#notify-read'), state = null;
-    function active() { return $('#sheet').dataset.kind === 'notifications' && $('#notify-panel') === panel; }
+    var life = bindFeaturePanel(panel, pause, resume), draft, verification, stateSession;
     function status(text, warn) {
       var hint = $('#notify-status', panel);
       hint.className = warn ? 'note warn' : 'note';
@@ -729,25 +761,56 @@ function toggleDD(button) {
       $$('select,button', fields).forEach(function (el) { el.disabled = busy || !state || !state.local; });
       retry.disabled = busy;
     }
-    function read(attempt) {
-      if (!active()) return;
+    function selection() {
+      var c = { mode: $('#notify-mode', fields).value, quiet_start: Number($('#notify-start', fields).value), quiet_end: Number($('#notify-end', fields).value) };
+      switches.forEach(function (k) { c[k] = $('[data-local="notify-' + k + '"]', fields).getAttribute('aria-checked') === 'true'; });
+      return c;
+    }
+    function pause() {
+      if (state && state.local && !writing && !verification) {
+        var c = selection();
+        if (!same(c, state.config)) draft = { session: stateSession, revision: state.revision, base: state.config, config: c };
+      }
+      state = null; fields.innerHTML = ''; retry.hidden = true;
+      lock(false);
+      status('等待恢复连接后重新读取通知设置。', true);
+    }
+    function resume() {
+      if (!writing) return read();
+      var current = life.current();
+      lock(true);
+      status('等待上次操作完成…');
+      writing.then(function () { if (current()) read(); });
+    }
+    function read() {
+      if (!life.active()) return;
+      var current = life.current(), attempt = verification;
+      if (attempt && attempt.session !== S.dpiSession) attempt = { warning: '上次操作结果待确认' };
       lock(true);
       status(attempt ? '正在核对结果…' : '正在读取通知设置…');
       return api.get(path).then(function (data) {
-        if (!active()) return;
+        if (!current()) return;
         if (!valid(data)) throw Error('invalid notification response');
-        state = data;
-        fields.innerHTML = form(state);
+        state = data; stateSession = S.dpiSession; verification = null;
+        // 只在同一会话、相同的本机配置上恢复草稿。比较和试发仍以真实读回值为准。
+        var keep = draft && draft.session === stateSession && state.local &&
+          draft.revision === state.revision && same(draft.base, state.config);
+        fields.innerHTML = form(keep ? Object.assign({}, state, { config: draft.config }) : state);
         retry.hidden = state.local;
         lock(false);
+        if (draft) {
+          draft = null;
+          return status(keep ? '已保留尚未保存的更改。' : '会话、设置或权限已变化，未套用旧草稿。', true);
+        }
         if (!attempt) return status('');
-        if (attempt.ack && state.revision === attempt.ack && same(attempt.config, state.config)) {
+        if (attempt.ack && state.local && state.revision === attempt.ack && same(attempt.config, state.config)) {
           return status('已保存并核对通知设置');
         }
-        status((attempt.warning || '保存结果与预期不符') + '，现已显示后端设置。', true);
+        status((attempt.warning || (state.local ? '保存结果与预期不符' : '保存结果待确认')) + '，现已显示后端设置。', true);
       }).catch(function (e) {
-        if (!active()) return;
-        state = null;
+        if (!current()) return;
+        state = null; verification = null;
+        if (e.status === 401 || e.status === 403) draft = null;
         fields.innerHTML = '';
         retry.hidden = false;
         lock(false);
@@ -757,31 +820,35 @@ function toggleDD(button) {
       });
     }
     function submit(test) {
-      if (!active() || !state || !state.local || writing || panel.getAttribute('aria-busy') === 'true') return;
-      var c = { mode: $('#notify-mode', fields).value, quiet_start: Number($('#notify-start', fields).value), quiet_end: Number($('#notify-end', fields).value) };
-      switches.forEach(function (k) { c[k] = $('[data-local="notify-' + k + '"]', fields).getAttribute('aria-checked') === 'true'; });
+      if (!life.active() || !state || !state.local || writing || panel.getAttribute('aria-busy') === 'true') return;
+      var c = selection(), current = life.current(), session = S.dpiSession;
       if (test && !same(c, state.config)) return status('请先保存更改，再试发通知。', true);
       lock(true);
       status(test ? '正在试发…' : '正在保存…');
       writing = api.post(test ? path + '/test' : path, test ? { revision: state.revision } : { revision: state.revision, config: c }, { maxTime: 12, timeout: 15000 })
         .then(function (data) {
-          if (!active()) return;
           if (test) {
-            if (!data || data.ok !== true || !data.result || data.result.category !== 'test') return read({ warning: '试发结果待确认' });
-            $('#notify-last', fields).textContent = resultText(data.result);
-            status('');
-            lock(false);
-            return;
+            if (!data || data.ok !== true || !data.result || data.result.category !== 'test') return { warning: '试发结果待确认' };
+            return { receipt: data.result };
           }
-          return read({ config: c, ack: valid(data) && data.local && same(c, data.config) && data.revision });
+          return { config: c, ack: valid(data) && data.local && same(c, data.config) && data.revision };
         }, function (e) {
           var warning = test ? '试发结果待确认，请检查通知栏' : '保存结果待确认';
           if (e.status === 409) warning = '设置已变更或有操作正在进行，请核对后再操作';
           if (e.status === 429) warning = test ? '试发过于频繁，请稍后再试' : '操作频繁，请稍后再试';
           if (e.status === 401 || e.status === 403) warning = '无权操作，请检查本机授权';
-          return read({ warning: warning });
+          return { warning: warning };
+        }).then(function (result) {
+          writing = null;
+          if (result.receipt && current()) {
+            $('#notify-last', fields).textContent = resultText(result.receipt);
+            status(''); lock(false);
+            return;
+          }
+          verification = result.receipt ? { warning: '请核对最近一条试发记录' } : result;
+          verification.session = session;
+          if (current()) read();
         });
-      writing = writing.catch(function () { return read({ warning: '操作结果待确认' }); }).then(function () { writing = null; });
     }
     retry.onclick = function () { if (!retry.disabled) read(); };
     fields.onclick = function (e) {
@@ -790,11 +857,7 @@ function toggleDD(button) {
       else if (t.hasAttribute('data-local') && !t.disabled) status('');
     };
     fields.onchange = function () { status(''); };
-    if (writing) {
-      lock(true);
-      status('等待上次操作完成…');
-      writing.then(function () { read(); });
-    } else read();
+    syncFeaturePanel(true);
   }
   document.addEventListener('click', function (e) {
     var target = evEl(e);
