@@ -84,7 +84,7 @@ func (h *HistorySampler) Tick(now time.Time) {
 	}
 	if len(h.pending) > 0 {
 		if err := h.append(h.pending, h.pendingAt); err != nil {
-			h.warn(now, err)
+			h.warn(h.pendingAt, err)
 			return
 		}
 		h.pending = nil

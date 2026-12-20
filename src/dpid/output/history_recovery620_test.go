@@ -71,6 +71,11 @@ func TestHistoryRetryPreservesOriginalDay620(t *testing.T) {
 	if _, err := os.Stat(marker); err != nil {
 		t.Fatal("缺少写入故障提示", err)
 	}
+	// 次日再次写入失败时，API 仍须把缺口归属到上一日的原始采样时刻。
+	h.Tick(after.Add(-time.Minute))
+	if b, err := os.ReadFile(marker); err != nil || !bytes.HasPrefix(b, []byte(before.Format(time.RFC3339)+": ")) {
+		t.Fatalf("跨日重试改变了历史缺口的归属 %q %v", b, err)
+	}
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
