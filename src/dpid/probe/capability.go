@@ -5,6 +5,7 @@ import (
 
 	"bufio"
 	"encoding/json"
+	"io"
 	"net"
 	"os"
 	"strings"
@@ -88,14 +89,8 @@ func Run(opt Options) Result {
 		r.IPv6Capture = detectIPv6OnIface(r.APIface)
 	}
 
-	for _, p := range output.ConntrackPaths {
-		if f, err := os.Open(p); err == nil {
-			_ = f.Close()
-			r.ConntrackReadable = true
-			r.ConntrackPath = p
-			break
-		}
-	}
+	r.ConntrackPath = readableConntrackPath(output.ConntrackPaths)
+	r.ConntrackReadable = r.ConntrackPath != ""
 	if !r.ConntrackReadable && usesDefaultProcConntrackPaths(output.ConntrackPaths) {
 		if output.ProbeConntrackNetlink() {
 			r.ConntrackReadable = true
@@ -304,6 +299,23 @@ func itoaInt(v int) string {
 		buf[i] = '-'
 	}
 	return string(buf[i:])
+}
+
+func readableConntrackPath(paths []string) string {
+	for _, p := range paths {
+		f, err := os.Open(p)
+		if err != nil {
+			continue
+		}
+		// 只核验一次读取。空表正常返回 EOF，打开成功后读取失败仍须尝试下一来源。
+		var sample [1]byte
+		n, err := f.Read(sample[:])
+		_ = f.Close()
+		if err == io.EOF || err == nil && n > 0 {
+			return p
+		}
+	}
+	return ""
 }
 
 func usesDefaultProcConntrackPaths(paths []string) bool {
