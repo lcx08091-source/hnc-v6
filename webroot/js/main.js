@@ -4,8 +4,15 @@
 /* ═════════════════════ 页面切换(方向感知 + 弹簧) ═════════════════════ */
 var ORDER = ['devices', 'apps', 'vector', 'stats', 'settings'];
 var vectorPlaceholder = document.querySelector('script[data-hnc-src^="js/vector_v6.js?"]');
-var vectorLoad = null, vectorAttempts = 0, vectorError = '', vectorReady = !vectorPlaceholder;
+var vectorLoad = null, vectorAttempts = 0, vectorError = '', vectorReady = !vectorPlaceholder, vectorWarmT = 0;
 var refreshVectorSettings;
+function warmVector() {
+  if (!vectorPlaceholder || vectorReady || vectorLoad || vectorWarmT || vectorError || S.page === 'vector') return;
+  vectorWarmT = setTimeout(function () {
+    vectorWarmT = 0;
+    if (backgroundReadsAllowed() && !vectorError) ensureVectorScript();
+  }, 1200);
+}
 function renderVectorPending() {
   if (refreshVectorSettings) refreshVectorSettings();
   if (S.page !== 'vector' || hncControlBlocked()) return;
@@ -33,12 +40,11 @@ function ensureVectorScript() {
       delete S.pendingVectorSync;
       v6IngestVectorSync(snapshot);
     }
-    if (S.booted) v6BootInit();
+    if (backgroundReadsAllowed()) v6BootInit();
     if (S.page === 'devices') v6RefreshDevicesBannerDom();
     if (refreshVectorSettings) refreshVectorSettings();
     // 预热可能在切页后、延迟的 onEnter 之前完成。只从加载任务本身挂载一次。
     if (S.page === 'vector' && !hncControlBlocked()) {
-      clearTimeout(enterT);
       RENDER.vector(false);
       onEnter('vector');
     }
@@ -75,7 +81,7 @@ function loadReportAsset(asset) {
   return asset.task;
 }
 function requestReports() {
-  if (reportsReady || reportsLoading || !reportRoute(S.page) || hncControlBlocked()) return;
+  if (reportsReady || reportsLoading || !reportRoute(S.page) || document.hidden || hncControlBlocked()) return;
   reportsLoading = true;
   Promise.all(reportAssets.map(loadReportAsset)).then(function () {
     reportsReady = true;
@@ -115,24 +121,33 @@ var RENDER = {
   settings: function (anim1) { renderSettings(anim1); }
 };
 function onEnter(name) {
+  if (S.page !== name || hncControlBlocked()) return;
+  // 延迟切页、脚本到达和启动完成可能重合。只让当前页消费一次进入回调。
+  clearTimeout(enterT); enterT = 0;
+  if (document.hidden) { S.pendingEntry = name; return; }
+  S.pendingEntry = '';
+  // 主轮询负责断线恢复，不能依赖当前页的可选脚本下载成功。
+  if (backgroundReadsAllowed()) schedulePoll(50);
   if (reportRoute(name) && !reportsReady) {
     if (!reportsError) requestReports();
     return;
   }
-  if (name === 'stats') {
-    if (S.page !== name || !S.booted) return;
-    clearTimeout(enterT); enterT = 0;
-    statsEntryPending = document.hidden;
-    if (statsEntryPending) return;
+  if (name === 'vector' && !vectorReady) { ensureVectorScript(); return; }
+  if (!backgroundReadsAllowed()) return;
+  if (name === 'stats') statsEntryPending = false;
+  var session = S.dpiSession;
+  function active() {
+    if (session !== S.dpiSession || S.page !== name) return false;
+    if (document.hidden) S.pendingEntry = name;
+    return backgroundReadsAllowed();
   }
   var syncOpticsPage = function () {
     if (S.style === 'liquid' && S.glassMode !== 'frosted' && typeof rebindHyaliteTargets === 'function') rebindHyaliteTargets();
     scheduleWpSceneSync();
   };
   if (name === 'devices') { paintHero(true); loadOnlineHours(); loadUsage(); if (typeof v6RefreshSummarySilent === 'function') v6RefreshSummarySilent(); syncOpticsPage(); }
-  if (name === 'apps') loadApps().then(function () { if (S.page === 'apps') { renderApps(false); syncOpticsPage(); } });
+  if (name === 'apps') loadApps().then(function () { if (active()) { renderApps(false); syncOpticsPage(); } });
   if (name === 'vector') {
-    if (!vectorReady) { ensureVectorScript(); return; }
     if (typeof onEnterVectorPage === 'function') onEnterVectorPage();
     syncOpticsPage();
   }
@@ -140,11 +155,13 @@ function onEnter(name) {
   if (name === 'settings' && !window.HNCSettingsPanel) {
     if (!settingsPanelError) requestSettingsPanel();
     else renderSettings(false);
-    schedulePoll(50);
     return;
   }
-  if (name === 'settings') loadSettingsData().then(function () { if (S.page === 'settings') { renderSettings(false); syncOpticsPage(); } if (S.cfg.clsact_bpf_mode === 'on' && !S.clsact) clsactCheck(true); });
-  schedulePoll(50);
+  if (name === 'settings') loadSettingsData().then(function () {
+    if (!active()) return;
+    renderSettings(false); syncOpticsPage();
+    if (S.cfg.clsact_bpf_mode === 'on' && !S.clsact) clsactCheck(true);
+  });
 }
 var enterT = 0, statsEntryPending = false;
 // 跨页由 go 在过渡后按最终子页读取。同页跳转不会再触发 go 的进入回调。
@@ -192,6 +209,7 @@ function go(name) {
   if (last && last.classList.contains('wrap') && 'containIntrinsicBlockSize' in last.style) {
     last.style.containIntrinsicBlockSize = Math.ceil(last.offsetHeight) + 'px';
   }
+  S.pendingEntry = '';
   S.page = name; closeDD();
   if (typeof syncFocusSearch === 'function') syncFocusSearch();
   syncTab(name); LS.set('hnc6.page', name); navSync();
@@ -3003,7 +3021,7 @@ function pollOnce() {
   var legacyLive = function () {
     if (!wantDev && !needsRefresh) return loadLive(pollGen);
     fullAttempted = true;
-    return loadLiveAndDevices(pollGen).then(function (l0) { syncedDevs = true; return l0; });
+    return loadLiveAndDevices(pollGen, stopped).then(function (l0) { syncedDevs = true; return l0; });
   };
   var useVector = S.vectorSyncState === 'supported' && typeof loadVectorSync === 'function' && !(S.vectorRetryAt > Date.now());
   var syncOrLive = useVector
@@ -3119,12 +3137,14 @@ function startFreshTick() {
   }, 1000);
 }
 function stopSlowPolls() {
+  clearTimeout(vectorWarmT); vectorWarmT = 0;
   clearInterval(freshT); freshT = 0;
   slowT.forEach(clearInterval); slowT = [];
 }
 function startSlowPolls() {
   stopSlowPolls();
-  if (!S.booted || document.hidden) return;
+  if (!backgroundReadsAllowed()) return;
+  warmVector();
   startFreshTick();
   slowT = [setInterval(function () { if (!document.hidden) loadAlerts(); }, 60000),
     setInterval(function () { if (!document.hidden) loadOffload(); }, 60000),
@@ -3140,8 +3160,8 @@ document.addEventListener('visibilitychange', function () {
     clearTimeout(pollT); stopSSE(); stopSlowPolls();
   } else {
     if (isSignalSheetOpen()) { startSignalSheetPoll(); tickSignalSheetPoll(); }
-    if (S.booted) {
-      if (S.page === 'stats' && statsEntryPending) onEnter('stats');
+    if (S.booted && S.connected) {
+      if (S.pendingEntry === S.page || (S.page === 'stats' && statsEntryPending)) onEnter(S.page);
       else refreshObservationAge();
       startSlowPolls(); burstUntil = Date.now() + 2000; schedulePoll(0); loadAlerts(); startSSE();
     }
@@ -3262,7 +3282,8 @@ function runLocalControl(action) {
   });
 }
 function boot(retry) {
-  if (hncControlBlocked()) return Promise.resolve();
+  function stopped() { return document.hidden || hncControlBlocked(); }
+  if (stopped()) return Promise.resolve();
   if (booting) return booting;
   S.cleanupView = (S.cleanupView || 0) + 1;
   S.booted = false;
@@ -3275,13 +3296,16 @@ function boot(retry) {
     if (KSU) { secret = ''; secretAt = 0; }
   }
   var bootDevices = function () {
+    if (stopped()) return;
     return loadDevices().catch(function (e) {
       if (e && (e.status === 401 || e.status === 403)) throw e;
       return S.devices;
     });
   };
   var legacyBootChain = function () {
+    if (stopped()) return Promise.resolve();
     return api.get('/api/health', null, { timeout: 6000 }).then(function (h) {
+      if (stopped()) return;
       if (h && typeof h === 'object') S.lastHealth = h;
       // v5.29 T3: 升级回滚横幅(数据来自 /api/health 的 rollback 段)
       try { showRollbackBanner(h && h.rollback); } catch (e) {}
@@ -3293,6 +3317,7 @@ function boot(retry) {
   var fastBootChain = function () {
     if (S.vectorSyncState === 'unsupported' || typeof loadVectorSync !== 'function') return legacyBootChain();
     return loadVectorSync({ boot: 1, devices: 1 }).then(function (sr) {
+      if (stopped()) return;
       var g = sr.got || {};
       try { if (S.lastHealth && S.lastHealth.rollback) showRollbackBanner(S.lastHealth.rollback); } catch (_) {}
       var rest = [];
@@ -3311,7 +3336,8 @@ function boot(retry) {
     });
   };
   booting = fastBootChain().then(function () {
-    if (hncControlBlocked()) return;
+    if (stopped()) return;
+    if (!S.connected) throw new Error('未能确认当前连接状态');
     S.booted = true; S.bootErr = '';
     $('#mode-pill').hidden = false; $('#mode-pill').textContent = IS_LOCAL ? '本机' : '远程';
     if (typeof rebindHyaliteTargets === 'function' && !window.Hyalite) rebindHyaliteTargets(null, false, true);
@@ -3321,7 +3347,7 @@ function boot(retry) {
         if (pName !== S.page) {
           setTimeout(function () {
             var pg = $('#p-' + pName);
-            if (pg && !pg.firstElementChild) RENDER[pName](false);
+            if (backgroundReadsAllowed() && pg && !pg.firstElementChild) RENDER[pName](false);
           }, (idx + 1) * 90);
         }
       });
@@ -3330,11 +3356,6 @@ function boot(retry) {
     // 设备和分析页已由 onEnter 加载本页所需的数据。
     startSlowPolls(); startSSE();
     if (typeof v6BootInit === 'function') v6BootInit();
-    else if (vectorPlaceholder && S.page !== 'vector') {
-      setTimeout(function () {
-        if (!vectorError) ensureVectorScript();
-      }, 1200);
-    }
     loadEncdns().then(function (e) { if (e) S.devices.forEach(function (x) { if (S.open[x.mac] || S.sel === x.mac) refreshCard(x.mac); }); });   // 设备卡的按设备加密 DNS
     loadAlertConfig().then(paintUsage, paintUsage);
     if (retry) toast('已连接 HNC 后端');
@@ -3365,6 +3386,7 @@ if (typeof syncFocusSearch === 'function') syncFocusSearch();
 $$('.page').forEach(function (p) { p.classList.toggle('on', p.getAttribute('data-page') === S.page); });
 function startPanel() {
   controlBusy = false;
+  if (document.hidden) return;
   RENDER[S.page](true);
   if (S.page === 'vector' && vectorPlaceholder) onEnter('vector');
   if (S.page === 'settings' && !window.HNCSettingsPanel) requestSettingsPanel();

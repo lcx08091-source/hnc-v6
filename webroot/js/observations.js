@@ -207,25 +207,38 @@ function loadSelfStudio() {
   return slot.promise;
 }
 
+var appsRead;
 function loadApps() {
-  var session = S.dpiSession, gen = api.writeGen;
+  var session = S.dpiSession, gen = api.writeGen, page = S.page;
   function valid() {
     return session === S.dpiSession && S.connected !== false && !S.logoutNotice && gen === api.writeGen && !api.writeInFlight;
   }
-  if (!valid()) return Promise.resolve();
-  return Promise.all([
+  if (!valid() || document.hidden) return Promise.resolve();
+  // 首次进入和周期刷新共享整次读取，避免慢响应引出多组兼容查询。
+  if (appsRead && appsRead.session === session && appsRead.gen === gen && appsRead.page === page) return appsRead.promise;
+  var slot = appsRead = { session: session, gen: gen, page: page };
+  function finish() { if (slot === appsRead) appsRead = null; }
+  slot.promise = Promise.all([
     loadDpiState(),
     loadSelfStudio(),
     typeof loadAppUsage === 'function' ? loadAppUsage(1) : Promise.resolve(),
     typeof loadDisc === 'function' ? loadDisc() : Promise.resolve()
   ]).then(function () {
-    if (valid() && !S.studio) {
+    if (slot !== appsRead || !valid() || page !== S.page) return;
+    if (document.hidden) {
+      if (page === 'apps') S.pendingEntry = page;
+      return;
+    }
+    if (!S.studio) {
       return Promise.all([
-        api.getSafe('/api/self', null, {}).then(function (r) { if (valid() && !S.studio) S.selfCfg = r || {}; }),
-        api.getSafe('/api/self/ifaces', null, null).then(function (r) { if (valid() && !S.studio) S.selfIfaces = r; })
+        api.getSafe('/api/self', null, {}).then(function (r) { if (slot === appsRead && valid() && !S.studio) S.selfCfg = r || {}; }),
+        api.getSafe('/api/self/ifaces', null, null).then(function (r) { if (slot === appsRead && valid() && !S.studio) S.selfIfaces = r; })
       ]);
     }
-  }).then(paintAppsDot);
+  }).then(function () {
+    if (slot === appsRead && valid() && !document.hidden) paintAppsDot();
+  }).then(finish, function (e) { finish(); throw e; });
+  return slot.promise;
 }
 
 function rulesPendingCount() {
@@ -256,7 +269,7 @@ function appsPendingSig() {
 }
 function paintAppsDot() {
   var sig = appsPendingSig();
-  if (S.page === 'apps' && sig) LS.set('hnc6.apps_seen_sig', sig);
+  if (S.page === 'apps' && !document.hidden && sig) LS.set('hnc6.apps_seen_sig', sig);
   var seen = LS.get('hnc6.apps_seen_sig', '');
   var on = !!sig && sig !== seen;
   $$('.tab[data-tab="apps"] .dot').forEach(function (d) { d.hidden = !on; });

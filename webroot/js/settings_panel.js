@@ -470,6 +470,7 @@ function renderSettingsPanel(anim1) {
   } else p.innerHTML = h;
   syncSetFoldLabel();
   placeSegs(p);
+  if (S.page !== 'settings' || !backgroundReadsAllowed()) return;
   if (S.open.logs) loadLog();
   if (S.open.tokens) loadTokens();
   if (S.open.dnst) { if (S.dns) paintDNS(); else loadDNS(); }

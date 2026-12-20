@@ -1630,7 +1630,7 @@ function applyDevices(r) {
   return S.devices;
 }
 /* 一次请求同时拿汇总和设备列表(本机桥接每个请求都要拉起一个 curl 进程) */
-function loadLiveAndDevices(guardGen) {
+function loadLiveAndDevices(guardGen, stopped) {
   var gen = guardGen == null ? api.writeGen : guardGen, accept = statusReader(gen);
   return api.get('/api/live', { devices: 1 }, { timeout: 8000 }).then(function (l) {
     if (!accept('liveReadSeq')) return S.live || l;
@@ -1640,7 +1640,7 @@ function loadLiveAndDevices(guardGen) {
     var hasSnapshot = Array.isArray(l.devices) || l.devices_available === false || l.rules_available === false;
     if (!accept('devicesReadSeq', !hasSnapshot)) return l;
     if (hasSnapshot) applyDevices(l);
-    else return loadDevices(gen).then(function () { return l; });
+    else if (!stopped || !stopped()) return loadDevices(gen).then(function () { return l; });
     return l;
   });
 }

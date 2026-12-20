@@ -294,7 +294,7 @@ function renderApps(anim1) {
   if (anim1) stagger($('.wrap', p));
   S.appsPainted = observationKey();
   paintAppsDot();
-  if (S.appsSub === 'rules') {
+  if (S.appsSub === 'rules' && S.page === 'apps' && backgroundReadsAllowed()) {
     if (typeof paintUnknown === 'function') paintUnknown();
     if (S.open.fpl && typeof loadFP === 'function') loadFP();
     if (S.open.rpack && typeof loadRulepack === 'function') loadRulepack();
