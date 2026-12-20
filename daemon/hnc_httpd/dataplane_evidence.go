@@ -76,7 +76,7 @@ func dpCheckNetem(line string, delay int, target delayTarget) string {
 		return "netem_missing"
 	}
 	var ms, jitter, loss float64
-	seenDelay := false
+	seenDelay, seenLoss := false, false
 	for i := 2; i < len(cols); i++ {
 		switch cols[i] {
 		case "delay":
@@ -95,6 +95,10 @@ func dpCheckNetem(line string, delay int, target delayTarget) string {
 				}
 			}
 		case "loss":
+			if seenLoss {
+				return "netem_unconfirmed"
+			}
+			seenLoss = true
 			if i+1 < len(cols) && cols[i+1] == "random" {
 				i++
 			}
@@ -116,7 +120,7 @@ func dpCheckNetem(line string, delay int, target delayTarget) string {
 		}
 		return near(v, float64(want), e)
 	}
-	if !durationOK(ms, delay) || !near(loss, target.loss, .001) {
+	if !durationOK(ms, delay) || !netemLossMatches(loss, target.loss) {
 		return "netem_mismatch"
 	}
 	if !seenDelay && target.jitter > 0 {

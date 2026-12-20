@@ -1282,16 +1282,19 @@ tc_netem_values() {
             delay=0; jitter="-"; loss=0
             for(i=4;i<=NF;i++){
                 if($i=="delay"){
+                    if(seen_delay++)exit 2
                     delay=ms($(i+1))
                     jitter=($(i+2) ~ /^[0-9]+([.][0-9]+)?(ns|us|ms|s)$/ ? ms($(i+2)) : 0)
                 } else if($i=="loss"){
+                    if(seen_loss++)exit 2
                     v=($(i+1)=="random" ? $(i+2) : $(i+1))
-                    if(v !~ /^[0-9]+([.][0-9]+)?%$/) exit 2
+                    # iproute2 以六位有效数字显示百分比，极小值使用科学计数法。
+                    if(v !~ /^[0-9]+([.][0-9]+)?([eE][-+]?[0-9][0-9]?)?%$/) exit 2
                     loss=v+0
                 }
             }
-            if(delay>10000 || jitter+0>5000 || loss>100) exit 2
-            printf "%.6f %s %.8f\n",delay,(jitter=="-" ? "-" : sprintf("%.6f",jitter)),loss
+            if(delay>10000 || jitter+0>5000 || loss>100 || (loss>0 && loss<1e-12)) exit 2
+            printf "%.6f %s %.12f\n",delay,(jitter=="-" ? "-" : sprintf("%.6f",jitter)),loss
             exit 0
         }
         {exit 2}'
@@ -1328,7 +1331,11 @@ EOF
                 fi
             fi
             [ "$jitter" != - ] || jitter=0
-            awk -v d="$delay" -v j="$jitter" -v l="$loss" 'BEGIN{printf "netem %.10g %.10g %.10g\n",d,j,l}'
+            # 补偿时使用普通小数，避免旧版 tc 或保护记录拒绝指数形式。
+            awk -v d="$delay" -v j="$jitter" -v l="$loss" 'BEGIN{
+                sub(/0+$/,"",l);sub(/[.]$/,"",l)
+                printf "netem %.10g %.10g %s\n",d,j,l
+            }'
             ;;
         *)
             kind=$(printf '%s\n' "$leaf" | awk '$1=="qdisc"{print $2;exit}')
@@ -1361,7 +1368,14 @@ netem_verify() {
     printf '%s\n' "$values" | awk -v d="$d" -v j="$j" -v l="$l" '
         function close_to(a,b,e){return ((a+0>0)==(b+0>0) && a-b<=e && b-a<=e)}
         function time_ok(a,b){return close_to(a,b,b>=1000 ? 5 : 0.05)}
-        {exit !(time_ok($1,d) && ($2=="-" || time_ok($2,j)) && close_to($3,l,0.001))}' || return 1
+        # 一个 32 位概率步长，加上 tc 六位有效数字的末位舍入。
+        # 与后端 netemLossMatches 一致，仅证明队列配置在输出精度内相符。
+        function loss_ok(a,b,  rounding,n){
+            rounding=0.00005
+            for(n=b+0;n>0 && n<10;n*=10)rounding/=10
+            return close_to(a,b,100/4294967295+rounding)
+        }
+        {exit !(time_ok($1,d) && ($2=="-" || time_ok($2,j)) && loss_ok($3,l))}' || return 1
     case "$values" in *' - '*) if gt0 "$j"; then DELAY_VERIFY=applied; fi ;; esac
     return 0
 }

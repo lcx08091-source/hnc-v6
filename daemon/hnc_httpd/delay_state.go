@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -30,6 +31,21 @@ func parseDelayTarget(delay, jitter, loss string) (delayTarget, error) {
 
 func (t delayTarget) active() bool       { return t != (delayTarget{}) }
 func (t delayTarget) lossString() string { return strconv.FormatFloat(t.loss, 'f', -1, 64) }
+
+// netem 以 32 位概率记录丢包；tc 以六位有效数字输出百分比。
+// 容许一个概率步长和文本末位的半个单位。这里只比较队列配置，
+// 不能由此推断实测丢包率。与 tc_manager.sh 的 loss_ok 保持一致。
+func netemLossMatches(got, want float64) bool {
+	if got == 0 || want == 0 {
+		return got == want
+	}
+	const quantum = 100.0 / (1<<32 - 1)
+	rounding := 0.00005
+	for n := want; n > 0 && n < 10; n *= 10 {
+		rounding /= 10
+	}
+	return math.Abs(got-want) <= quantum+rounding
+}
 
 func savedDelayTarget(dm map[string]interface{}) (delayTarget, error) {
 	if enabled, present := dm["delay_enabled"]; present && !anyToRuleBool(enabled) {
@@ -128,6 +144,23 @@ func queueIfaceIndex(iface string) int {
 	return n
 }
 
+// 保护记录只能排除冲突，不能单独证明队列已经生效。旧版和 1ms RTT 的
+// 零半程可能没有记录。跨口沿用回执时必须另有当前主口的同代记录。
+func delayMarkerMatches(dir, root, iface, classID string, want delayTarget, required bool) bool {
+	path := filepath.Join(dir, "run", "tc_netem_"+iface+"."+classID)
+	record, _, err := readBackupRegular(path, 160)
+	if err != nil {
+		return !required && os.IsNotExist(err)
+	}
+	fields := strings.Fields(string(record))
+	current, ok := readSmallSysfsFile(filepath.Join(root, iface, "ifindex"))
+	if _, valid := atoiClamp(current, 1, 2147483647); !ok || !valid || len(fields) != 4 || fields[0] != current {
+		return false
+	}
+	got, err := parseDelayTarget(fields[1], fields[2], fields[3])
+	return err == nil && got.delay == want.delay && got.jitter == want.jitter && netemLossMatches(got.loss, want.loss)
+}
+
 // 设备列表仅做有界文件读取。脚本持有 tc_action.lock 时原子写入收据。
 // 代次或目标不符时保留用户意图，禁止用上次热点会话证明本次已生效。
 func delayDeviceStatus(hncDir, mac string, dm map[string]interface{}) (mode string, pending bool) {
@@ -151,6 +184,12 @@ func delayDeviceStatus(hncDir, mac string, dm map[string]interface{}) (mode stri
 	if !t.active() {
 		return "none", fields[5] != "none"
 	}
+	// 接口可以在热点关闭后继续存在。明确停用或状态文件无法核实
+	// 时不能沿用上次会话的收据。冷启动尚未生成状态文件时兼容旧版。
+	state := readLiveHotspotState(hncDir)
+	if state.invalid || state.off != "" {
+		return "none", true
+	}
 	applied, err := parseDelayTarget(fields[2], fields[3], fields[4])
 	if err != nil || applied != t || (fields[5] != "full" && fields[5] != "egress_only") {
 		return "none", true
@@ -161,6 +200,22 @@ func delayDeviceStatus(hncDir, mac string, dm map[string]interface{}) (mode stri
 	}
 	idx, ok := readSmallSysfsFile(filepath.Join(root, fields[0], "ifindex"))
 	if _, valid := atoiClamp(idx, 1, 2147483647); !ok || !valid || idx != fields[1] {
+		return "none", true
+	}
+	classID := classIDStringForMid(mid)
+	down := t
+	if fields[5] == "full" {
+		up := t
+		up.delay = t.delay / 2
+		down.delay -= up.delay
+		if !delayMarkerMatches(hncDir, root, "ifb0", classID, up, false) {
+			return "none", true
+		}
+	}
+	// 多口重放最后写入的下游可能不是主口。仅凭旧接口仍存在，无法
+	// 区分同一轮多口重放与主口已被替换但尚未恢复的旧会话。
+	if !delayMarkerMatches(hncDir, root, fields[0], classID, down, false) ||
+		state.iface != "" && state.iface != fields[0] && !delayMarkerMatches(hncDir, root, state.iface, classID, down, true) {
 		return "none", true
 	}
 	return fields[5], false
