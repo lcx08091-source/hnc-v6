@@ -167,7 +167,9 @@ html = html.slice(0, firstInline) + styleDefault + html.slice(firstInline);
 // HTTP 回执测试会在 Playwright 隔离上下文里替换 fetch，复用 fetchReq 的响应解析逻辑。
 // 正常预览的 req、fetch、XHR 和 SSE 均只在内存里处理。模拟层加载失败时也不回退到网络。
 function previewCore(source) {
-  const a = source.indexOf('var API_BASE = ');
+  // Terser 移除等号两侧的空格。源码和成品都只允许一个传输层起点。
+  const starts = [...source.matchAll(/\bvar API_BASE\s*=\s*/g)];
+  const a = starts.length === 1 ? starts[0].index : -1;
   const b = source.indexOf('function HttpError(');
   const c = source.indexOf('function splitShellBody(');
   const d = source.indexOf('function fetchReq(');
