@@ -2,7 +2,7 @@
 """从仓库根运行 python3 -Bu ./test/fixtures/upgrade620.py /绝对路径/hnc_httpd。
 
 可在 hnc_httpd 后追加 Linux BusyBox 可执行文件路径，以其 timeout 复测。
-默认从 v6.1.1 升级。加 --from-rc1 至 --from-rc5 中的一个改用对应的构建提交。
+默认从 v6.1.1 升级。可加 --from-stable620、--from-alpha4 或 --from-rc1 至 --from-rc5 选择起点。
 可组合 --via-rc1 至 --via-rc5，各自跟对应 Linux 助手路径，
 按版本顺序验证 v6.1.1 经指定候选到当前版本的连续升级与回退。
 宿主 Linux 和 Python 3.12，需可读的原版提交和当前源码构建的 Linux hnc_httpd。
@@ -37,6 +37,7 @@ RC4 = ("7c704a7d7fc4f39124396db951ca5be822986e0b", "6019304", "v6.2.0-rc.4")
 # RC5 仅作过手动构建，按最后的双架构审查包固定源码。
 RC5 = ("993a6aeb045cd1da916e338212d4c2e148bee802", "6019305", "v6.2.0-rc.5")
 STABLE620 = ("48e59e381abac5f8234538349f3f20a93a3b2ced", "6020000", "v6.2.0")
+ALPHA4 = ("d14bc02dc00d233c377016915ca67bb694526df1", "6029104", "v6.3.0-alpha.4")
 HTTPD = Path("daemon/hnc_httpd/hnc_httpd")
 DEV = "https://raw.githubusercontent.com/lcx08091-source/hnc-v6/dev/update-dev.json"
 MAC = "02:00:00:00:00:11"
@@ -213,6 +214,10 @@ exec "$HNC_HELPER_TIMEOUT" "$@"
         assert read(etc / "dpi_rules.d/99-user-custom.json") == custom, "DPI 自定义条目变了"
         assert read(etc / "dpi_rules.d/_auto_expanded.json") == learned, "本机学习条目变了"
         assert read(data / "remote_tokens.json") == tokens, "本机令牌变了"
+        if notifications is not None:
+            assert read(data / "notifications.json") == notifications, "通知与免打扰配置丢失"
+            assert (data / "usb_enabled").read_text().strip() == "1"
+            assert (data / "perf_enabled").read_text().strip() == "0"
         assert (data / "rules.json").stat().st_mode & 0o777 == 0o600
         assert f"updateJson={DEV}\n" in (live / "module.prop").read_text(), "管理器订阅地址变了"
 
@@ -240,6 +245,13 @@ exec "$HNC_HELPER_TIMEOUT" "$@"
     custom = {"rules": [{"id": "custom", "category": "social", "suffixes": ["my.example"]}]}
     learned = {"rules": [{"id": "learned", "category": "video", "suffixes": ["learned.example"]}]}
     tokens = {"token": "fixture-only"}
+    notifications = None
+    if OLD_TAG == ALPHA4[2]:
+        notifications = dict(enabled=True, mode="shell", unknown=True, anomaly=False, quota=True,
+                             online=False, offline=True, network=False, security=True, quiet_start=21, quiet_end=8)
+        put(data / "notifications.json", notifications)
+        write(data / "usb_enabled", "1\n")
+        write(data / "perf_enabled", "0\n")
     put(data / "rules.json", rules)
     put(data / "app_limits.json", apps)
     write(data / "app_limits.flat", app_flat)
@@ -386,6 +398,10 @@ exec /bin/mv "$@"
     assert (prev / "data_cfg/manifest.sha256").is_file()
     assert not (prev / "data_cfg/remote_tokens.json").exists()
     assert "private-test-only" not in (prev / "data_cfg/rules.json").read_text()
+    if notifications is not None:
+        assert read(prev / "data_cfg/notifications.json") == notifications
+        for key in ("usb_enabled", "perf_enabled"):
+            assert not (prev / "data_cfg" / key).exists(), "本机硬件授权不得进入配置备份"
     assert_user()
     assert (data / "rollback.observing").exists()
     print("PASS 重试升级，原生配置助手制作脱敏快照，实际目录和版本一致")
@@ -412,6 +428,8 @@ exec /bin/mv "$@"
     put(data / "rules.json", dict(rules, devices={}, hotspot_pass="changed-test-only"))
     put(data / "app_limits.json", {"version": 1, "items": []})
     write(data / "app_limits.flat", "")
+    if notifications is not None:
+        put(data / "notifications.json", dict(notifications, mode="auto", quiet_start=18))
     tokens = {"token": "updated-fixture-only"}
     put(data / "remote_tokens.json", tokens)
 
@@ -549,7 +567,7 @@ if __name__ == "__main__":
     parser.add_argument("httpd", type=Path)
     parser.add_argument("busybox", type=Path, nargs="?")
     history = parser.add_mutually_exclusive_group()
-    candidates = {"rc1": RC1, "rc2": RC2, "rc3": RC3, "rc4": RC4, "rc5": RC5, "stable620": STABLE620}
+    candidates = {"rc1": RC1, "rc2": RC2, "rc3": RC3, "rc4": RC4, "rc5": RC5, "stable620": STABLE620, "alpha4": ALPHA4}
     for name, rev in candidates.items():
         history.add_argument(f"--from-{name}", dest="source", action="store_const", const=rev,
                              help=f"从 {rev[2]} 的发布提交升级")
