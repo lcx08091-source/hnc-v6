@@ -41,9 +41,7 @@ const CookieName = "hnc_token"
 
 // securityHeaders 为所有 HTTP 响应添加安全头部 (回移自 5.9.91 分叉)。
 // 作为最外层中间件, 无论 auth 成功/失败/重定向都携带。
-// CSP 取自分叉发布二进制中恢复的完整版 (比其源码快照多 img-src/connect-src/
-// object-src/base-uri/frame-ancestors 四项); unsafe-inline 是存量内联脚本的
-// 妥协, WebUI 全面外联 JS 前去不掉。
+// 静态页面在压缩前计算完整策略。动态页面在首次写入时处理内联脚本。
 func securityHeaders(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// v5.22: 静态安全头 + 按正文定稿的 CSP(HTML 内联脚本走 sha256 白名单,

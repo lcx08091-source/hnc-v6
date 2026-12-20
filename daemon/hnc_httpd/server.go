@@ -327,7 +327,7 @@ func (s *server) serveIndex(w http.ResponseWriter, r *http.Request) {
 	index, err := s.readWebAsset("index.html")
 	if err == nil {
 		index = s.staticAssets.Index(index, webuiVersionedAssets, []string{"hyalite.js", "js/vector_v6.js", "js/settings_panel.js", "js/radio.js", "js/apps.js", "js/stats.js"}, s.readWebAsset)
-		index.Serve(w, r, "index.html", "text/html; charset=utf-8", "private, no-cache")
+		index.ServeHTML(w, r, "index.html", "private, no-cache", htmlCSP)
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -342,7 +342,7 @@ func (s *server) readWebAsset(name string) (*webasset.Asset, error) {
 }
 
 func (s *server) serveWebrootPage(name string) http.HandlerFunc {
-	contentType := "text/html; charset=utf-8"
+	var contentType string
 	switch {
 	case strings.HasSuffix(name, ".js"):
 		contentType = "application/javascript; charset=utf-8"
@@ -355,8 +355,12 @@ func (s *server) serveWebrootPage(name string) http.HandlerFunc {
 			http.NotFound(w, r)
 			return
 		}
+		if contentType == "" {
+			asset.ServeHTML(w, r, name, "no-cache", htmlCSP)
+			return
+		}
 		cacheControl := "no-cache"
-		if contentType != "text/html; charset=utf-8" && r.URL.Query().Get("v") == asset.Revision() {
+		if r.URL.Query().Get("v") == asset.Revision() {
 			cacheControl = "public, max-age=31536000, immutable"
 		}
 		asset.Serve(w, r, name, contentType, cacheControl)

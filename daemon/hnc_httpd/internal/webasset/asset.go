@@ -117,6 +117,13 @@ func (c *Cache) Index(index *Asset, names []string, deferredScripts []string, lo
 	return c.index
 }
 
+// ServeHTML derives the script policy from the complete, uncompressed page.
+// ServeContent sends headers before the body and drops Content-Type on a 304.
+func (a *Asset) ServeHTML(w http.ResponseWriter, r *http.Request, name, cacheControl string, policy func([]byte) string) {
+	w.Header().Set("Content-Security-Policy", policy(a.body))
+	a.Serve(w, r, name, "text/html; charset=utf-8", cacheControl)
+}
+
 func (a *Asset) Serve(w http.ResponseWriter, r *http.Request, name, contentType, cacheControl string) {
 	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("X-Content-Type-Options", "nosniff")

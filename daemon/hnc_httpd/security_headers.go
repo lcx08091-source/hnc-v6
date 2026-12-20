@@ -21,7 +21,8 @@
 //   需要 'unsafe-hashes' 且逐个列出), CSS 注入的危害远小于脚本注入。
 //   兜底: 若 HTML 不是一次写完(首块里没有 </html>)或在 body 之前就 WriteHeader
 //   (重定向除外), 无法得到完整内联脚本集, 回退到旧 CSP('unsafe-inline'), 保证
-//   页面不白屏。处理器自己设的 CSP(如 serveIndex 里的旧串)对 HTML 一律被覆盖。
+//   页面不白屏。静态 HTML 由 ServeHTML 在压缩前按整页计算 CSP，200 和 304
+//   携带同一策略，避免浏览器用 API 的策略覆盖缓存页面。
 //   KSU 管理器自身(mui.kernelsu.org 的 WebView 直接读 webroot)不经过 httpd,
 //   不受本 CSP 影响; 经 httpd 的 127.0.0.1:8444 KSU 页面同样走 hash。
 
@@ -141,20 +142,22 @@ func (w *secHeaderWriter) finalize(body []byte, viaWrite bool, code int) {
 	}
 	w.done = true
 	h := w.Header()
-	if isHTMLContentType(h.Get("Content-Type")) {
-		if viaWrite && bytes.Contains(bytes.ToLower(body), []byte("</html>")) {
-			h.Set("Content-Security-Policy", htmlCSP(body))
-		} else if !viaWrite && code >= 300 && code < 400 {
-			// 重定向: 正文只是 net/http 生成的一个链接, 不需要任何脚本
-			h.Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; "+cspCommonTail)
-		} else {
-			h.Set("Content-Security-Policy", cspLegacy)
-		}
-	} else if h.Get("Content-Security-Policy") == "" {
-		h.Set("Content-Security-Policy", cspAPI)
-	}
 	if w.api && h.Get("Cache-Control") == "" {
 		h.Set("Cache-Control", "no-store")
+	}
+	if h.Get("Content-Security-Policy") != "" {
+		return // ServeHTML 在压缩和条件请求处理之前已设置完整策略。
+	}
+	switch {
+	case !isHTMLContentType(h.Get("Content-Type")):
+		h.Set("Content-Security-Policy", cspAPI)
+	case viaWrite && bytes.Contains(bytes.ToLower(body), []byte("</html>")):
+		h.Set("Content-Security-Policy", htmlCSP(body))
+	case !viaWrite && code >= 300 && code < 400:
+		// 重定向: 正文只是 net/http 生成的一个链接, 不需要任何脚本
+		h.Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; "+cspCommonTail)
+	default:
+		h.Set("Content-Security-Policy", cspLegacy)
 	}
 }
 
