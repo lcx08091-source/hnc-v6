@@ -502,6 +502,7 @@ func statsHealth(hncDir string, env shEnv, st *shState, now time.Time) map[strin
 		"netstats_available":        netstatsAvail,
 		"netstats_mode":             mode,
 		"calibration_status":        calStatus,
+		"calibration_low_volume":    netstatsAvail && cal.LowVolume,
 		"calibration_checked_at":    checkedAt,
 		"hnc_vs_netstats_pct":       in.DriftPct,
 		"issues":                    shIssues(in),

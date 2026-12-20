@@ -113,7 +113,8 @@ func TestStatsHealthGather(t *testing.T) {
 	h := statsHealth(dir, env, st, now)
 	if h["precise_mode"] != true || h["ct_poll_fallback"] != false || h["ct_destroy_events_per_min"] != nil ||
 		h["iptables_stats_ok"] != true || h["offload_guard_active"] != true || h["clock_sane"] != true ||
-		h["last_stats_sample_age"] != nil || h["netstats_available"] != false {
+		h["last_stats_sample_age"] != nil || h["netstats_available"] != false ||
+		h["calibration_status"] != "unavailable" || h["calibration_low_volume"] != false {
 		t.Fatalf("first: %v", h)
 	}
 	if len(h["issues"].([]shIssue)) != 0 {
@@ -156,11 +157,17 @@ func TestStatsHealthGather(t *testing.T) {
 		fmt.Sprintf(`{"ts":%d,"mac":"aa:00:00:00:00:01","rx":1,"tx":0}`, now.Unix()))
 	h = statsHealth(dir, env, st, now.Add(4*time.Minute))
 	if h["ct_poll_fallback"] != true || h["iptables_stats_ok"] != false || h["offload_gap_pct"] != 45.0 ||
-		h["netstats_available"] != true || h["last_stats_sample_age"] == nil {
+		h["netstats_available"] != true || h["last_stats_sample_age"] == nil ||
+		h["calibration_status"] != "ok" || h["calibration_low_volume"] != false {
 		t.Errorf("third %v", h)
 	}
 	if got := shIDs(h["issues"].([]shIssue)); got != "error:iptables_chain_missing,warn:offload_undercount,info:ct_events_lost" {
 		t.Errorf("issues %s", got)
+	}
+	c.last.LowVolume = true
+	h = statsHealth(dir, env, st, checkTime)
+	if h["netstats_available"] != true || h["calibration_status"] != "ok" || h["calibration_low_volume"] != true {
+		t.Errorf("low volume changed calibration status or was hidden: %v", h)
 	}
 	for _, previous := range []calResult{
 		{CycleStart: c.last.CycleStart - 86400, CheckedAt: c.last.CheckedAt},
@@ -168,10 +175,12 @@ func TestStatsHealthGather(t *testing.T) {
 		{CycleStart: c.last.CycleStart, CheckedAt: c.last.CheckedAt + 3600},
 	} {
 		previous.Status, previous.NetstatsOK, previous.OffloadGapPct, previous.OffloadKind = "ok", true, &gap, "hw"
+		previous.LowVolume = true
 		c.last = &previous
 		h = statsHealth(dir, env, st, checkTime)
-		if ids := shIDs(h["issues"].([]shIssue)); h["netstats_available"] != false || h["offload_gap_pct"] != nil || strings.Contains(ids, "offload_undercount") {
-			t.Errorf("expired calibration reused: %s gap=%v", ids, h["offload_gap_pct"])
+		if ids := shIDs(h["issues"].([]shIssue)); h["netstats_available"] != false || h["offload_gap_pct"] != nil ||
+			strings.Contains(ids, "offload_undercount") || h["calibration_status"] != "unavailable" || h["calibration_low_volume"] != false {
+			t.Errorf("expired calibration reused: %v", h)
 		}
 	}
 }
