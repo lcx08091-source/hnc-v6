@@ -107,8 +107,8 @@ func (a Activity) sig() string {
 // ─── 包级快照 + 变化广播 ───────────────────────────────────────────
 
 var actState struct {
-	cur       atomic.Pointer[Activity]
 	idleEpoch atomic.Uint64 // 多次状态广播合并时仍可判断等待中是否进入过空闲
+	cur       atomic.Pointer[Activity]
 	mu        sync.Mutex
 	ch        chan struct{}
 	poke      chan struct{}

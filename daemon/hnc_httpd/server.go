@@ -45,6 +45,7 @@ type server struct {
 	blackboxLastActiveMs     atomic.Int64
 	blackboxShortCircuits    atomic.Int64
 	blackboxRecordedTicks    atomic.Int64
+	shutdownWG               sync.WaitGroup // 内含 64 位原子计数，和上面的字段一起放在 32 位字段之前
 	blackboxLoopMode         atomic.Int32
 	draining                 atomic.Bool
 	manualRepair             atomic.Bool
@@ -86,7 +87,6 @@ type server struct {
 	actionMu        sync.Mutex
 	hubInit         sync.Mutex
 	finalHub        atomic.Pointer[CoreHub]
-	shutdownWG      sync.WaitGroup
 	rmacAsync       rmacAsyncRunner
 	rmacGC          rmacCleanupState // 只在 rmacReconcileMu 内使用
 	backgroundLoops loops.Supervisor

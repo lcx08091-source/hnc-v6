@@ -38,6 +38,8 @@ func TestAtomic64StructHeadAlignmentGuard(t *testing.T) {
 		{"server.blackboxLastActiveMs", unsafe.Offsetof(zSrv.blackboxLastActiveMs)},
 		{"server.blackboxShortCircuits", unsafe.Offsetof(zSrv.blackboxShortCircuits)},
 		{"server.blackboxRecordedTicks", unsafe.Offsetof(zSrv.blackboxRecordedTicks)},
+		{"server.shutdownWG", unsafe.Offsetof(zSrv.shutdownWG)},
+		{"actState.idleEpoch", unsafe.Offsetof(actState.idleEpoch)},
 		{"CoreHub.shmSeqlockHits", unsafe.Offsetof(zCH.shmSeqlockHits)},
 		{"CoreHub.shmFallbackCount", unsafe.Offsetof(zCH.shmFallbackCount)},
 		{"DataplaneActor.reconcileInvalidations", unsafe.Offsetof(zDP.reconcileInvalidations)},
