@@ -121,7 +121,7 @@ var verifiedRadioFirmware = map[radioFirmware]radioPolicyCheck{}
 var validationRadioFirmware = map[radioFirmware]radioPolicyCheck{}
 
 func (c *radioTrialController) firmware(ctx context.Context) (radioFirmware, radioPolicyCheck, bool) {
-	if len(c.profiles) == 0 && len(c.validation) == 0 {
+	if c.trial == nil && len(c.profiles) == 0 && len(c.validation) == 0 {
 		return radioFirmware{}, nil, false
 	}
 	var fw radioFirmware
@@ -196,7 +196,7 @@ func radioRawUser(line string, slot int) int {
 
 // 只使用当前逻辑槽位映射。拒绝缓存中的旧卡、默认语音卡、同槽多个
 // 订阅及历史日志。Android 上 mDefaultSubId 可能是另一张语音卡。
-func radioSubscription(raw string, active int, calls [2]bool) (slot, mask int, peer radioPeer) {
+func radioSubscription(raw string, active int, calls [2]bool, registry [2]int) (slot, mask int, peer radioPeer) {
 	slots := map[int]int{}
 	masks := map[int]string{}
 	records, loaded, checked, expected := false, false, false, false
@@ -250,7 +250,8 @@ func radioSubscription(raw string, active int, calls [2]bool) (slot, mask int, p
 		if m := trialDirectSlot.FindStringSubmatch(line); m != nil {
 			idx, err := strconv.Atoi(m[1])
 			id := puParseSubID(m[2])
-			if err != nil || idx < 0 || idx > 1 || !sigValidSubID(id) || slots[idx] != 0 {
+			if err != nil || idx < 0 || idx > 1 || !sigValidSubID(id) || slots[idx] != 0 ||
+				registry[idx] != 0 && registry[idx] != id {
 				return 0, 0, radioPeer{}
 			}
 			slots[idx] = id
@@ -275,7 +276,7 @@ func radioSubscription(raw string, active int, calls [2]bool) (slot, mask int, p
 	return slot, radioRawUser(masks[active], slot), peer
 }
 
-func radioRegistry(raw string) (active int, idle bool, calls, data [2]bool) {
+func radioRegistry(raw string) (active int, idle bool, calls, data [2]bool, subs [2]int) {
 	var seen, states [2]bool
 	idx, indent := -1, 0
 	idle = true
@@ -288,19 +289,19 @@ func radioRegistry(raw string) (active int, idle bool, calls, data [2]bool) {
 		if m := radioPhoneStart.FindStringSubmatch(line); m != nil {
 			n := radioNumber(m[1])
 			if n < 0 || n >= len(seen) || seen[n] {
-				return 0, false, calls, data
+				return 0, false, calls, data, subs
 			}
 			idx, indent = n, sigLineIndent(row)
 			seen[n] = true
 			continue
 		}
 		if strings.HasPrefix(line, "Phone Id") || strings.HasPrefix(line, "PhoneId=") {
-			return 0, false, calls, data
+			return 0, false, calls, data, subs
 		}
 		if m := radioActiveSub.FindStringSubmatch(line); m != nil {
 			id := puParseSubID(m[1])
 			if !sigValidSubID(id) || active != 0 {
-				return 0, false, calls, data
+				return 0, false, calls, data, subs
 			}
 			active = id
 		}
@@ -313,6 +314,14 @@ func radioRegistry(raw string) (active int, idle bool, calls, data [2]bool) {
 		}
 		key, value, _ := strings.Cut(line, "=")
 		switch strings.TrimSpace(key) {
+		case "mSubId":
+			if subs[idx] != 0 {
+				return 0, false, calls, data, subs
+			}
+			subs[idx] = radioNumber(strings.TrimSpace(value))
+			if !sigValidSubID(subs[idx]) {
+				subs[idx] = -1
+			}
 		case "mCallState":
 			idle = idle && !calls[idx] && strings.TrimSpace(value) == "0"
 			calls[idx] = true
@@ -321,7 +330,7 @@ func radioRegistry(raw string) (active int, idle bool, calls, data [2]bool) {
 			states[idx] = true
 		}
 	}
-	return active, idle && calls == seen && seen[0], calls, data
+	return active, idle && calls == seen && seen[0], calls, data, subs
 }
 
 func (c *radioTrialController) userSnapshot(ctx context.Context) (radioReading, string, error) {
@@ -330,7 +339,7 @@ func (c *radioTrialController) userSnapshot(ctx context.Context) (radioReading, 
 	if err != nil || radioDumpFailure.MatchString(raw) {
 		return r, "", errRadioRead
 	}
-	active, idle, calls, data := radioRegistry(raw)
+	active, idle, calls, data, registry := radioRegistry(raw)
 	if !sigValidSubID(active) {
 		return r, "", errRadioRead
 	}
@@ -338,8 +347,8 @@ func (c *radioTrialController) userSnapshot(ctx context.Context) (radioReading, 
 	if err != nil || radioDumpFailure.MatchString(subs) {
 		return r, "", errRadioRead
 	}
-	slot, original, peer := radioSubscription(subs, active, calls)
-	if slot == 0 {
+	slot, original, peer := radioSubscription(subs, active, calls, registry)
+	if slot == 0 || registry[2-slot] == active {
 		return r, "", errRadioRead
 	}
 	r.slot, r.peer = slot, peer
@@ -356,10 +365,18 @@ func (c *radioTrialController) userSnapshot(ctx context.Context) (radioReading, 
 
 // 在恢复记录落盘、固件探测等可能慢的操作后，紧邻写入再次核对卡和
 // 用户设置。Android 按槽命令没有原子条件写入，故仍须按固件做热插拔验收。
-func (c *radioTrialController) sameUser(ctx context.Context, before radioReading) bool {
-	r, _, err := c.userSnapshot(ctx)
+func (c *radioTrialController) sameUser(ctx context.Context, before radioReading, requireLink bool) bool {
+	// 落盘期间固件策略、外部锁或命令能力可能变化。先重验授权，
+	// 再核对实时卡槽与偏好，恢复时允许失去蜂窝数据链路。
+	permission := radioReading{slot: before.slot, sub: before.sub, mask: before.mask}
+	c.qualify(ctx, &permission)
+	if !permission.reversible || permission.id != before.id || permission.validationOnly != before.validationOnly {
+		return false
+	}
+	r, raw, err := c.userSnapshot(ctx)
 	return err == nil && r.exact && r.sub == before.sub && r.slot == before.slot &&
-		r.mask == before.mask && r.peer == before.peer && r.idle && r.connected == before.connected && ctx.Err() == nil
+		r.mask == before.mask && r.peer == before.peer && r.idle &&
+		(!requireLink || c.liveLink(ctx, r, raw)) && ctx.Err() == nil
 }
 
 func (c *radioTrialController) read(ctx context.Context) (radioReading, error) {
@@ -367,20 +384,30 @@ func (c *radioTrialController) read(ctx context.Context) (radioReading, error) {
 	if err != nil || !r.exact {
 		return r, err
 	}
+	c.qualify(ctx, &r)
+	r.active = r.reversible && c.liveLink(ctx, r, raw)
+	return r, nil
+}
+
+func (c *radioTrialController) qualify(ctx context.Context, r *radioReading) {
 	fw, check, validation := c.firmware(ctx)
-	r.validationOnly = validation
-	if check == nil {
-		return r, nil
+	if fw == (radioFirmware{}) || check == nil && c.trial == nil {
+		return
 	}
+	// 旧版验收表移除后仍可只读核对原卡是否已人工恢复，不能据此写入。
 	r.id = fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%s\x00%d/%d", fw.Model, fw.Build, fw.Baseband, r.slot, r.sub))))
-	if r.mask&radioLTE == 0 {
-		return r, nil
+	r.validationOnly = validation
+	if check == nil || r.mask&radioLTE == 0 {
+		return
 	}
 	help, err := c.run(ctx, "cmd", "phone", "help")
 	if _, ok := radioHelpCapabilities(help); err != nil || !ok || !check(ctx, c.run, r.slot) {
-		return r, nil
+		return
 	}
-	r.reversible = true
+	r.reversible = ctx.Err() == nil
+}
+
+func (c *radioTrialController) liveLink(ctx context.Context, r radioReading, raw string) bool {
 	// 评估、时延测量和控制要求相同的数据卡、连接状态、蜂窝承载及上游证据。
 	// 恢复原值时允许已经断网。
 	det := readIfaceDetect(c.dir)
@@ -389,10 +416,10 @@ func (c *radioTrialController) read(ctx context.Context) (radioReading, error) {
 		if matched && slot == r.slot && sub == r.sub {
 			card := qualityCard{physical: up, tethered: det.UpstreamSource == "tethering"}
 			tether, err := c.run(ctx, "dumpsys", "tethering")
-			r.active = err == nil && qualityTetherMatch(tether, card)
+			return err == nil && qualityTetherMatch(tether, card)
 		}
 	}
-	return r, nil
+	return false
 }
 
 func (c *radioTrialController) set(ctx context.Context, slot, mask int) bool {

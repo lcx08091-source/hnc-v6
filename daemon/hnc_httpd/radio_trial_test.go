@@ -288,12 +288,18 @@ func TestRadioTrialRejectPartialWrite(t *testing.T) {
 			if err == nil || v.CanKeep {
 				t.Fatalf("false success %+v", v)
 			}
+			if mode == "no-change" {
+				if v.State != "recovering" || s.radioTrial.trial == nil || len(d.writes) != 1 {
+					t.Fatal("cleared record before the pending setter could take effect")
+				}
+				return
+			}
 			if mode == "restore-timeout" {
-				if v.State != "recovering" || s.radioTrial.trial == nil || v.Token == "" {
+				if v.State != "recovering" || s.radioTrial.trial == nil || v.Token != "" || v.CanRestore {
 					t.Fatalf("lost recovery %+v", v)
 				}
-				d.denyRestore = false
-				v = trialOp(t, s, "restore", v.Token, "restored")
+				d.mask = 528385 // 原恢复命令迟到
+				v = trialOp(t, s, "state", "", "restored")
 			}
 			if d.mask != 528385 || s.radioTrial.trial != nil || v.State != "restored" {
 				t.Fatalf("rollback %+v", v)

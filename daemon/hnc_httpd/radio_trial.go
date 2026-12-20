@@ -40,12 +40,20 @@ type radioPreferenceStatus struct {
 // 持久化到 data，独立于短期 run 目录。重启后即恢复，不延续旧挑战或计时。
 // 不保存基站信息、手机号码、SIM 标识和原始 dumpsys 文本。
 type radioPending struct {
-	WatchUntil int64  `json:"watch_until,omitempty"` // 进程重启时仍需留意未回执的迟到写入
-	ID         string `json:"id"`
-	Slot       int    `json:"slot"`
-	Before     int    `json:"before"`
-	Target     int    `json:"target"`
-	Peer       string `json:"peer,omitempty"` // 仅 30 秒验证保存副卡映射与原偏好的摘要
+	RestoreAttempted bool   `json:"restore_attempted,omitempty"` // 发命令前落盘，重启也不重复写入
+	WatchUntil       int64  `json:"watch_until,omitempty"`       // 进程重启时仍需留意未回执的迟到写入
+	ID               string `json:"id"`
+	Slot             int    `json:"slot"`
+	Before           int    `json:"before"`
+	Target           int    `json:"target"`
+	Peer             string `json:"peer,omitempty"` // 仅 30 秒验证保存副卡映射与原偏好的摘要
+}
+
+func (p radioPending) duration() time.Duration {
+	if p.Peer != "" {
+		return radioVerifyDuration
+	}
+	return radioTrialDuration
 }
 
 type radioTrialController struct {
@@ -114,30 +122,31 @@ func (c *radioTrialController) load() error {
 		}
 	}
 	c.trial, c.written = &p, st
-	if p.WatchUntil > 0 {
+	if !p.RestoreAttempted && p.WatchUntil > 0 {
 		// 仅当重启后的第一次回读仍为旧值时保留观察窗口，不续期或重放操作。
 		now := time.Now()
-		c.uncertainUntil = now.Add(min(time.UnixMilli(p.WatchUntil).Sub(now), radioTrialDuration))
+		c.uncertainUntil = now.Add(min(time.UnixMilli(p.WatchUntil).Sub(now), p.duration()))
 	}
 	return nil
 }
 
 func (c *radioTrialController) save(p radioPending) error {
-	if checkConfigWriteTarget(c.dir) != nil || backupDirCheck(filepath.Dir(c.path()), false) != nil {
+	if checkConfigWriteTarget(c.dir) != nil || backupDirCheck(filepath.Dir(c.path()), false) != nil ||
+		(c.trial != nil && !c.ownsRecord()) {
 		return errRadioJournal
 	}
 	b, err := json.Marshal(p)
 	if err != nil {
 		return errRadioJournal
 	}
-	st, err := runfs.PublishSnapshot(c.path(), b, 0600, nil)
+	st, err := runfs.PublishSnapshot(c.path(), b, 0600, c.written)
 	if err != nil {
 		return errRadioJournal
 	}
 	c.trial, c.written = &p, st
 	// 发布后读回，写入失败时绝不进入基带控制路径。
 	verification := radioTrialController{dir: c.dir}
-	if verification.load() != nil || verification.trial == nil || *verification.trial != p || !os.SameFile(st, verification.written) {
+	if !c.syncJournalDir() || verification.load() != nil || verification.trial == nil || *verification.trial != p || !os.SameFile(st, verification.written) {
 		c.loadFailed = true
 		return errRadioJournal
 	}
@@ -145,7 +154,11 @@ func (c *radioTrialController) save(p radioPending) error {
 }
 
 func (c *radioTrialController) ownsRecord() bool {
-	return c.written != nil && backupDirCheck(filepath.Dir(c.path()), false) == nil && runfs.StillSource(c.path(), c.written)
+	if c.written == nil || backupDirCheck(filepath.Dir(c.path()), false) != nil {
+		return false
+	}
+	st, err := os.Lstat(c.path())
+	return err == nil && st.Mode().Perm() == 0600 && runfs.StillSource(c.path(), c.written)
 }
 
 // 返回成功后才允许 UI 展示“保留”。若停机时删除未同步，将无法区分
@@ -156,6 +169,10 @@ func (c *radioTrialController) clear() bool {
 	}
 	c.trial, c.written, c.token, c.deadline = nil, nil, "", time.Time{}
 	c.uncertainUntil = time.Time{}
+	return c.syncJournalDir()
+}
+
+func (c *radioTrialController) syncJournalDir() bool {
 	dir, err := os.Open(filepath.Dir(c.path()))
 	if err != nil {
 		return false
@@ -196,12 +213,27 @@ func (c *radioTrialController) pendingStatus(r radioReading) radioPreferenceStat
 		r = radioReading{}
 	}
 	c.current = r
-	if c.token == "" {
-		c.token = radioChallenge()
-	}
 	v := c.status("recovering", "偏好恢复尚未核实，请保持原数据卡并在系统设置中核对。", r)
 	v.Slot = p.Slot
 	v.Verifying = p.Peer != ""
+	if p.RestoreAttempted {
+		c.token = ""
+		original := "不允许 5G"
+		if p.Before&radioNR != 0 {
+			original = "允许 5G"
+		}
+		v.Detail = "恢复结果尚未核实，不会重复写入。请在系统设置中核对原上网卡，恢复为“" + original + "”后刷新。"
+		return v
+	}
+	if len(c.validation) == 0 && p.Peer != "" || len(c.profiles) == 0 && p.Peer == "" ||
+		r.id != "" && (!r.reversible || r.validationOnly != (p.Peer != "")) {
+		c.token = ""
+		v.Detail = "当前条件不允许写入。请在系统设置中核对并恢复原上网卡偏好，再刷新。"
+		return v
+	}
+	if c.token == "" {
+		c.token = radioChallenge()
+	}
 	v.Token = c.token
 	v.CanRestore = true
 	left := radioRemaining(c.deadline)
@@ -218,7 +250,8 @@ func (c *radioTrialController) pendingStatus(r radioReading) radioPreferenceStat
 }
 
 func (p *radioPending) healthy(r radioReading) bool {
-	return r.reversible && r.id == p.ID && r.slot == p.Slot && r.mask == p.Target && r.idle && r.active && r.connected
+	return !p.RestoreAttempted && r.validationOnly == (p.Peer != "") &&
+		r.reversible && r.id == p.ID && r.slot == p.Slot && r.mask == p.Target && r.idle && r.active && r.connected
 }
 
 func (c *radioTrialController) offerStatus(ctx context.Context) radioPreferenceStatus {
@@ -252,7 +285,7 @@ func (c *radioTrialController) offerStatus(ctx context.Context) radioPreferenceS
 
 func (c *radioTrialController) start(ctx context.Context, enable, verify bool) (radioPreferenceStatus, error) {
 	before := c.offer
-	validMode := c.verifyOffer == verify && (verify && !enable || !verify && !before.validationOnly)
+	validMode := c.verifyOffer == verify && before.validationOnly == verify && (!verify || !enable)
 	c.token, c.verifyOffer = "", false
 	if !validMode || !before.reversible || radioRemaining(c.offeredAt.Add(radioTrialDuration)) <= 0 || (before.mask&radioNR != 0) == enable {
 		return c.status("conflict", errRadioStale.Error(), radioReading{}), errRadioStale
@@ -262,19 +295,19 @@ func (c *radioTrialController) start(ctx context.Context, enable, verify bool) (
 		return c.status("conflict", errRadioStale.Error(), r), errRadioStale
 	}
 	p := radioPending{ID: r.id, Slot: r.slot, Before: r.mask, Target: r.mask ^ radioNR}
-	duration := radioTrialDuration
 	if verify {
 		p.Peer = r.peerKey()
 		if p.Peer == "" {
 			return c.status("conflict", errRadioStale.Error(), r), errRadioStale
 		}
-		duration = radioVerifyDuration
 	}
-	p.WatchUntil = time.Now().Add(duration).UnixMilli()
+	deadline := time.Now().Add(p.duration())
+	p.WatchUntil = deadline.UnixMilli()
 	if err = c.save(p); err != nil {
 		return c.status("conflict", err.Error(), r), err
 	}
-	if (verify && !c.peerMatches(ctx, r, p.Peer)) || !c.sameUser(ctx, r) || radioRemaining(c.offeredAt.Add(radioTrialDuration)) <= 0 {
+	if (verify && !c.peerMatches(ctx, r, p.Peer)) || !c.sameUser(ctx, r, true) ||
+		!c.ownsRecord() || ctx.Err() != nil || radioRemaining(c.offeredAt.Add(radioTrialDuration)) <= 0 || radioRemaining(deadline) <= 0 {
 		return c.finish("conflict", errRadioStale.Error(), radioReading{}), errRadioStale
 	}
 	c.token = radioChallenge()
@@ -282,18 +315,17 @@ func (c *radioTrialController) start(ctx context.Context, enable, verify bool) (
 	case c.wake <- struct{}{}:
 	default:
 	}
-	c.deadline = time.Now().Add(duration)
-	if !c.ownsRecord() || ctx.Err() != nil {
-		return c.recover(), errRadioStale
-	}
+	// completed 也可能只表示请求已受理。尚未核实目标值前，不能把
+	// 两处缓存中的原值当成已经恢复。观察窗口与落盘的期限保持一致。
+	c.deadline, c.uncertainUntil = deadline, deadline
 	if !c.set(ctx, r.slot, p.Target) {
-		c.uncertainUntil = c.deadline
 		return c.recover(), errors.New("未确认偏好写入")
 	}
 	got, err := c.read(ctx)
 	if err != nil || !p.healthy(got) || verify && !c.peerMatches(ctx, got, p.Peer) || ctx.Err() != nil || radioRemaining(c.deadline) <= 0 {
 		return c.recover(), errors.New("无法核对试用状态")
 	}
+	c.uncertainUntil = time.Time{}
 	return c.pendingStatus(got), nil
 }
 
@@ -311,35 +343,53 @@ func (c *radioTrialController) recover() radioPreferenceStatus {
 	c.deadline = time.Time{}
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
+	return c.reconcile(ctx, true)
+}
+
+// 人工恢复后可通过刷新核销原卡记录。只读刷新和重启后的重查都不能
+// 重发已尝试的恢复命令，即使首个回执丢失或回读暂时还是试用值。
+func (c *radioTrialController) reconcile(ctx context.Context, allowRestore bool) radioPreferenceStatus {
 	p := c.trial
 	if p == nil || c.loadFailed || !c.ownsRecord() {
 		c.loadFailed = true
 		return c.status("conflict", errRadioJournal.Error(), radioReading{})
 	}
 	r, err := c.read(ctx)
-	if err != nil || r.id != p.ID || r.slot != p.Slot || (r.validationOnly && p.Peer == "") {
+	if err != nil || ctx.Err() != nil || r.id != p.ID || r.slot != p.Slot {
 		return c.pendingStatus(radioReading{})
+	}
+	if r.mask == p.Target && !r.idle {
+		return c.pendingStatus(radioReading{})
+	}
+	if r.mask == p.Target && allowRestore && !p.RestoreAttempted && r.reversible && r.validationOnly == (p.Peer != "") {
+		// 先原子标记再发命令。若进程在两者之间退出，重启后只能人工核对。
+		marked := *p
+		marked.RestoreAttempted = true
+		if c.save(marked) != nil {
+			return c.pendingStatus(radioReading{})
+		}
+		if !c.sameUser(ctx, r, false) || !c.ownsRecord() || ctx.Err() != nil {
+			// 明确没有下发命令，才允许撤销本次标记，留待原卡重新匹配。
+			if c.save(*p) != nil {
+				c.loadFailed = true
+			}
+			return c.pendingStatus(radioReading{})
+		}
+		c.uncertainUntil = time.Time{}
+		c.set(ctx, p.Slot, p.Before)
+		r, err = c.read(ctx)
+		if err != nil || ctx.Err() != nil || r.id != p.ID || r.slot != p.Slot {
+			return c.pendingStatus(radioReading{})
+		}
 	}
 	switch r.mask {
 	case p.Target:
-		if !r.reversible || !r.idle || !c.sameUser(ctx, r) {
-			return c.pendingStatus(radioReading{})
-		}
-		// 即使命令未确认也重新读回。只有用户偏好还等于本次写入值时才能恢复。
-		if !c.ownsRecord() {
-			c.loadFailed = true
-			return c.status("conflict", errRadioJournal.Error(), r)
-		}
-		c.set(ctx, p.Slot, p.Before)
-		r, err = c.read(ctx)
-		if err != nil || !r.reversible || r.id != p.ID || r.mask != p.Before {
-			return c.pendingStatus(radioReading{})
-		}
+		return c.pendingStatus(r)
 	case p.Before:
 		// 电话服务异步提交，超时后立刻读到原值不能证明设置请求已被撤销。
 		if radioRemaining(c.uncertainUntil) > 0 {
 			v := c.pendingStatus(r)
-			v.Detail = "写入回执未知，暂时读到原值，仍在核对迟到的系统变更。"
+			v.Detail = "暂时读到原值，仍在核对迟到的系统变更。"
 			return v
 		}
 	default:
@@ -347,7 +397,12 @@ func (c *radioTrialController) recover() radioPreferenceStatus {
 	}
 	if p.Peer != "" {
 		// 只还原原上网卡。即使副卡已变化，也绝不向副卡发出补偿写入。
-		if !c.peerMatches(ctx, r, p.Peer) {
+		key := r.peerKey()
+		other := c.slotMask(ctx, 3-r.slot)
+		if key == "" || other == 0 || ctx.Err() != nil {
+			return c.pendingStatus(r)
+		}
+		if key != p.Peer || other != r.peer.mask {
 			return c.finish("conflict", "原上网卡偏好已恢复，副卡与原值未核对一致，请到系统设置检查。", r)
 		}
 		return c.finish("restored", "上网卡原偏好已恢复，副卡与验证前一致。实际驻留请重新评估。", r)
@@ -361,7 +416,8 @@ func (c *radioTrialController) inspect(ctx context.Context, keep bool) radioPref
 	}
 	r, err := c.read(ctx)
 	p := c.trial
-	if err != nil || !p.healthy(r) || (p.Peer != "" && !c.peerMatches(ctx, r, p.Peer)) || !c.ownsRecord() || ctx.Err() != nil || radioRemaining(c.deadline) <= 0 {
+	if err != nil || !p.healthy(r) || (p.Peer != "" && !c.peerMatches(ctx, r, p.Peer)) ||
+		keep && !c.sameUser(ctx, r, true) || !c.ownsRecord() || ctx.Err() != nil || radioRemaining(c.deadline) <= 0 {
 		return c.recover()
 	}
 	v := c.pendingStatus(r)
@@ -409,11 +465,17 @@ func (s *server) radioPreference(ctx context.Context, op, token string) (radioPr
 		switch op {
 		case "state":
 			// 恢复由独立后台任务处理。查询不额外触发系统写入。
+			if c.deadline.IsZero() {
+				return c.reconcile(ctx, false), nil
+			}
 			return c.pendingStatus(c.current), nil
 		case "restore":
+			if c.trial.RestoreAttempted {
+				return radioPreferenceStatus{}, errRadioStale
+			}
 			return c.recover(), nil
 		case "keep":
-			if c.trial.Peer != "" {
+			if c.trial.Peer != "" || c.deadline.IsZero() {
 				return radioPreferenceStatus{}, errRadioStale
 			}
 			return c.inspect(ctx, true), nil

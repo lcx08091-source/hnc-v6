@@ -214,7 +214,7 @@ func TestRadioVerifyConsent(t *testing.T) {
 }
 
 func TestRadioVerifyRestore(t *testing.T) {
-	for _, mode := range []string{"expiry", "restart", "offline", "edit", "peer-change", "call", "manual", "retry"} {
+	for _, mode := range []string{"expiry", "restart", "offline", "edit", "peer-change", "call", "manual", "late-restore"} {
 		t.Run(mode, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				d := newTrialDevice(t)
@@ -275,13 +275,18 @@ func TestRadioVerifyRestore(t *testing.T) {
 					})
 					wait(6 * time.Second)
 					state = "conflict"
-				case "call", "retry":
-					change(func() { d.busy = mode == "call"; d.denyRestore = mode == "retry"; d.disconnected = true })
+				case "call", "late-restore":
+					change(func() { d.busy = mode == "call"; d.denyRestore = mode == "late-restore"; d.disconnected = true })
 					wait(6 * time.Second)
-					if v := trialOp(t, s, "state", "", "recovering"); !v.CanRestore || v.CanKeep || !v.Verifying {
+					if v := trialOp(t, s, "state", "", "recovering"); v.CanRestore != (mode == "call") || v.CanKeep || !v.Verifying {
 						t.Fatal(v)
 					}
-					change(func() { d.busy = false; d.denyRestore = false })
+					change(func() {
+						d.busy = false
+						if mode == "late-restore" {
+							d.mask = 528385
+						}
+					})
 					wait(5 * time.Second)
 				}
 				if mode != "manual" {
@@ -290,7 +295,7 @@ func TestRadioVerifyRestore(t *testing.T) {
 				if d.mask != 528385 || s.radioTrial.trial != nil {
 					t.Fatal("not restored", d.mask, d.writes)
 				}
-				if mode != "retry" && !slices.Equal(d.writes, []string{"1000000000001", "10000001000000000001"}) {
+				if !slices.Equal(d.writes, []string{"1000000000001", "10000001000000000001"}) {
 					t.Fatal("wrote unrelated mode", d.writes)
 				}
 				if _, err := os.Stat(path); !os.IsNotExist(err) {

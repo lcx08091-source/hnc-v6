@@ -106,7 +106,7 @@ func (c *radioTrialController) checkPreference(ctx context.Context) radioPrefere
 	r, err := c.read(ctx)
 	help, helpErr := c.run(ctx, "cmd", "phone", "help")
 	readable, syntax := radioHelpCapabilities(help)
-	info := &radioPreferenceCheck{Syntax: helpErr == nil && syntax, Qualified: r.reversible, Idle: r.idle}
+	info := &radioPreferenceCheck{Syntax: helpErr == nil && syntax, Qualified: r.reversible && r.validationOnly, Idle: r.idle}
 	var masks [2]int
 	for i := range info.Slots {
 		var m int
