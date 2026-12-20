@@ -572,11 +572,40 @@ func (w *Writer) UpdateStats(s Stats) {
 	w.ObserveCaptureStats(epoch, s, true, time.Now())
 }
 
-// UpdateConntrack sets the conntrack telemetry block. Called from main.go
-// on a slow ticker (every 15s) by reading /proc/net/nf_conntrack.
+// ObserveConntrack 在同一锁内提交本次扫描的可读性、热点连接和加密 DNS。
+// 每次扫描独占分类器，未完成的扫描不能发布回调中看到的部分结果。
+func (w *Writer) ObserveConntrack(r ConntrackReport, c *ConntrackClassifier) ConntrackFlowSplit {
+	var split ConntrackFlowSplit
+	if r.Readable && c != nil {
+		split = c.Result()
+	} else {
+		r.Readable = false
+	}
+	if w != nil {
+		w.mu.Lock()
+		w.updateConntrackLocked(r.Available, r.Readable, r.Path, int(split.HotspotFlows))
+		if r.Readable {
+			w.encdns.observeDoT(c.dotKeys)
+			c.dotKeys = nil
+		}
+		w.mu.Unlock()
+	}
+	return split
+}
+
+// UpdateConntrack sets the conntrack telemetry block.
 func (w *Writer) UpdateConntrack(available, readable bool, path string, flows int) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	w.updateConntrackLocked(available, readable, path, flows)
+}
+
+func (w *Writer) updateConntrackLocked(available, readable bool, path string, flows int) {
+	if !readable {
+		flows = 0
+		// 暂时读不到不等于所有连接都断开。保留上次键集，恢复时不重复计数。
+		w.encdns.dotFlows = 0
+	}
 	w.state.ConntrackAvailable = available
 	w.state.ConntrackReadable = readable
 	w.state.ConntrackPath = path

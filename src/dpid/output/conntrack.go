@@ -150,7 +150,7 @@ func readProcConntrackFamilies(paths []string, wantV4, wantV6 bool, maxLines int
 		n, scanErr := parseProcConntrack(f, wantV4, wantV6, maxLines, onLine)
 		_ = f.Close()
 		if scanErr == nil || n > 0 {
-			return n, true
+			return n, scanErr == nil
 		}
 	}
 	return 0, false
@@ -158,7 +158,9 @@ func readProcConntrackFamilies(paths []string, wantV4, wantV6 bool, maxLines int
 
 // ReadConntrackLines scans the first available conntrack export and returns
 // the entry count (capped at maxConntrackLines); when onLine != nil, invokes
-// it on each non-empty non-comment conntrack line.
+// it on each non-empty non-comment conntrack line. Callbacks are provisional:
+// discard the batch when Readable is false. Never replay an interrupted batch
+// into the same consumer, or buffer the entire kernel table in memory.
 //
 // When default /proc/net/*_conntrack paths are missing or fail on open/read,
 // automatically falls back to pure-Go AF_NETLINK (NETLINK_NETFILTER,
@@ -169,7 +171,6 @@ func ReadConntrackLines(onLine func(line string)) ConntrackReport {
 
 	allowNetlink := usesDefaultProcPaths(ConntrackPaths)
 	var r ConntrackReport
-	var partialCount int
 
 	for _, p := range ConntrackPaths {
 		if _, err := os.Stat(p); err != nil {
@@ -193,21 +194,11 @@ func ReadConntrackLines(onLine func(line string)) ConntrackReport {
 		_ = f.Close()
 
 		if scanErr != nil {
-			if count > partialCount {
-				partialCount = count
-			}
-			if !allowNetlink {
-				r.Readable = count > 0
-				r.Flows = count
+			if count > 0 {
+				// 回调已经看到了部分数据。丢弃整批，下一轮重试。
 				return r
 			}
-			// 读取中途或首口即遇 SELinux/权限报错(如 open 成功但 read EACCES): 继续尝试兜底。
-			if count == 0 {
-				continue
-			}
-			r.Readable = true
-			r.Flows = count
-			return r
+			continue
 		}
 		r.Readable = true
 		r.Flows = count
@@ -223,10 +214,6 @@ func ReadConntrackLines(onLine func(line string)) ConntrackReport {
 				Flows:     count,
 			}
 		}
-	}
-	if partialCount > 0 {
-		r.Readable = true
-		r.Flows = partialCount
 	}
 	return r
 }
@@ -309,18 +296,18 @@ type ctCounters struct {
 }
 
 type ctEntryData struct {
-	family    uint8
-	orig      ctTuple
-	reply     ctTuple
-	hasReply  bool
-	origCnt   ctCounters
-	replyCnt  ctCounters
-	status    uint32
-	timeout   uint32
-	mark      uint32
-	use       uint32
-	tcpState  uint8
-	hasTCPSt  bool
+	family   uint8
+	orig     ctTuple
+	reply    ctTuple
+	hasReply bool
+	origCnt  ctCounters
+	replyCnt ctCounters
+	status   uint32
+	timeout  uint32
+	mark     uint32
+	use      uint32
+	tcpState uint8
+	hasTCPSt bool
 }
 
 func readConntrackNetlink(maxLines int, onLine func(string)) (int, error) {
@@ -331,25 +318,28 @@ func readConntrackNetlink(maxLines int, onLine func(string)) (int, error) {
 	if err == nil {
 		return count, nil
 	}
+	if count > 0 {
+		return 0, err
+	}
 
 	// AF_UNSPEC 失败(如旧内核不支持 AF_UNSPEC 或部分协议族模块/SELinux 受限)时,
 	// 分别独立尝试 AF_INET 与 AF_INET6; 若任一协议族失败(即使另一族成功但仅返回 0 条),
 	// 必须回退读取 procfs 解析补齐缺失的协议族, 严禁静默丢弃全部 IPv4 或 IPv6 连接。
 	c4, err4 := dumpCTNetlinkFamilyFn(syscall.AF_INET, 2, maxLines, onLine)
 	v4OK := err4 == nil
-	if !v4OK {
-		c4 = 0
+	if !v4OK && c4 > 0 {
+		return 0, err4
 	}
 
 	var c6 int
+	var err6 error
 	v6OK := false
 	rem := maxLines - c4
 	if rem > 0 {
-		var err6 error
 		c6, err6 = dumpCTNetlinkFamilyFn(syscall.AF_INET6, 3, rem, onLine)
 		v6OK = err6 == nil
-		if !v6OK {
-			c6 = 0
+		if !v6OK && c6 > 0 {
+			return 0, err6
 		}
 	} else {
 		v6OK = true
@@ -369,13 +359,11 @@ func readConntrackNetlink(maxLines int, onLine func(string)) (int, error) {
 		}
 	}
 
-	if v4OK || v6OK {
-		return total, nil
+	if !v4OK || !v6OK {
+		// 不能把一族读不到、另一族为空解释为双栈均无连接。
+		return 0, errors.Join(err4, err6)
 	}
-	if err4 != nil {
-		return 0, err4
-	}
-	return 0, err
+	return total, nil
 }
 
 func dumpCTNetlinkFamily(family uint8, seq uint32, maxLines int, onLine func(string)) (int, error) {
@@ -414,9 +402,6 @@ func dumpCTNetlinkFamily(family uint8, seq uint32, maxLines int, onLine func(str
 			continue
 		}
 		if err != nil {
-			if errors.Is(err, syscall.ENOBUFS) && count > 0 {
-				return count, nil
-			}
 			return count, err
 		}
 		if n <= 0 {
@@ -477,8 +462,19 @@ func parseCTNetlinkMsgs(b []byte, emit func(line string) bool) (done bool, err e
 			off += step
 		}
 
+		// NLM_F_DUMP_INTR 可出现在任意分片上，NLMSG_DONE 也可携带错误。
+		if native.Uint16(msg[6:8])&0x10 != 0 {
+			return false, syscall.EINTR
+		}
 		switch msgType {
+		case syscall.NLMSG_OVERRUN:
+			return false, syscall.ENOBUFS
 		case syscall.NLMSG_DONE:
+			if len(msg) > ctNlHdrLen {
+				if len(msg) < ctNlHdrLen+4 || native.Uint32(msg[ctNlHdrLen:]) != 0 {
+					return false, errors.New("ctnetlink: incomplete dump")
+				}
+			}
 			return true, nil
 		case syscall.NLMSG_ERROR:
 			if len(msg) < ctNlHdrLen+4 {
@@ -898,6 +894,7 @@ type ConntrackClassifier struct {
 	gatewayIPs     map[string]struct{}
 	hotspotNets    []*net.IPNet
 	perClient      map[string]uint32
+	dotKeys        map[string]struct{}
 	hotspotFlows   uint32
 	hostFlows      uint32
 	mgmtExcluded   uint32
@@ -1000,6 +997,14 @@ func (c *ConntrackClassifier) ObserveLine(line string) {
 				return
 			}
 			c.hotspotFlows++
+			// 本机私人 DNS 及入站连接不属于热点设备发起的 853 访问。
+			if p.origDPort == 853 && c.onlineByIP[oSrcKey] != "" {
+				if c.dotKeys == nil {
+					c.dotKeys = make(map[string]struct{})
+				}
+				key := p.proto + "|" + oSrcKey + "|" + portStr(p.origSPort) + "|" + oDstKey
+				c.dotKeys[key] = struct{}{}
+			}
 			if macTag != "" && macTag != anonClientMarker {
 				c.perClient[macTag]++
 			}

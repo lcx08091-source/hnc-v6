@@ -216,8 +216,8 @@ func (t *shmRuntimeTracker) notifyPoke() {
 }
 
 func (t *shmRuntimeTracker) resetIdle(clearDevs bool) {
-	t.conntrackHotspotFlows.Store(0)
 	t.mu.Lock()
+	t.conntrackHotspotFlows.Store(0)
 	clear(t.ctClientFlows)
 	if clearDevs {
 		clear(t.devs)
@@ -455,11 +455,10 @@ func (t *shmRuntimeTracker) updateConntrackSplit(split output.ConntrackFlowSplit
 	if t == nil {
 		return
 	}
+	t.mu.Lock()
 	t.conntrackHotspotFlows.Store(uint64(split.HotspotFlows))
 	t.conntrackHostFlows.Store(uint64(split.HostFlows))
 	t.conntrackUpdatedUnix.Store(nowUnix)
-
-	t.mu.Lock()
 	clear(t.ctClientFlows)
 	for macStr, cnt := range split.PerClientFlows {
 		if mb, ok := shm.ParseMAC(macStr); ok && cnt > 0 {
@@ -520,6 +519,8 @@ func (t *shmRuntimeTracker) snapshot(nowUnix int64, act activity.Snapshot) (slot
 			Flags:       flags,
 		})
 	}
+	hostFlows = uint32(t.conntrackHostFlows.Load())
+	ctHotspot := uint32(t.conntrackHotspotFlows.Load())
 	t.mu.Unlock()
 
 	sort.Slice(slots, func(i, j int) bool {
@@ -530,9 +531,6 @@ func (t *shmRuntimeTracker) snapshot(nowUnix int64, act activity.Snapshot) (slot
 		}
 		return string(slots[i].MAC[:]) < string(slots[j].MAC[:])
 	})
-
-	hostFlows = uint32(t.conntrackHostFlows.Load())
-	ctHotspot := uint32(t.conntrackHotspotFlows.Load())
 
 	if hotspotZero {
 		return slots, 0, hostFlows
@@ -1300,28 +1298,18 @@ func scanConntrackOrthogonal(
 	})
 
 	active := make(map[string]struct{}, 256)
-	dot := make(map[string]struct{})
 	r := output.ReadConntrackLines(func(line string) {
 		clf.ObserveLine(line)
 		if d := output.ConntrackOrigDst(line); d != "" {
 			active[d] = struct{}{}
 		}
-		if k := output.ConntrackDoTKey(line); k != "" {
-			dot[k] = struct{}{}
-		}
 	})
 
-	split := clf.Result()
-	if sw != nil {
-		sw.UpdateConntrack(r.Available, r.Readable, r.Path, int(split.HotspotFlows))
-		if r.Readable {
-			sw.ObserveDoTFlows(dot)
-		}
-	}
-	if r.Readable && shmTracker != nil {
-		shmTracker.updateConntrackSplit(split, nowUnix)
-	}
-	if ipNames != nil {
+	split := sw.ObserveConntrack(r, clf)
+	// 即使读取失败也记录本轮结束时间并撤销过期连接数。SHM 的秒级刷新
+	// 不能绕开连接表扫描的间隔，独立抓包的流量和连接证据仍然保留。
+	shmTracker.updateConntrackSplit(split, time.Now().Unix())
+	if r.Readable && ipNames != nil {
 		ipNames.KeepAlive(active, now)
 	}
 }

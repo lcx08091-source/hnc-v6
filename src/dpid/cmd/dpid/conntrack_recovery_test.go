@@ -1,0 +1,89 @@
+package main
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"hnc.io/dpid/activity"
+	"hnc.io/dpid/capture"
+	"hnc.io/dpid/output"
+)
+
+// 所有接口及数据源仅来自测试替身。空接口也不能触发系统连接表或 ARP 读取。
+func TestConntrackOutageAndRecovery(t *testing.T) {
+	cfg := fakeLiveAP(t)
+	cfg.Iface = ""
+	oldDiscovery, oldPaths := discoverAPFn, output.ConntrackPaths
+	t.Cleanup(func() { discoverAPFn, output.ConntrackPaths = oldDiscovery, oldPaths })
+	discoverAPFn = func() ([]capture.IfaceCandidate, error) { return nil, nil }
+	path := filepath.Join(cfg.RunDir, "ct")
+	output.ConntrackPaths = []string{path}
+	statePath := filepath.Join(cfg.RunDir, "dpi_state.json")
+	sw := output.NewWriter(statePath, "test")
+	tracker := newSHMRuntimeTracker()
+	names := output.NewIPNameTable()
+	now := time.Now()
+	const mac = "aa:bb:cc:dd:ee:01"
+	tracker.observePacket(mac, "192.168.43.10", "192.0.2.8", false, 443, 512, true, now.Unix())
+	tracker.updateConntrackSplit(output.ConntrackFlowSplit{
+		HotspotFlows: 9, HostFlows: 4, PerClientFlows: map[string]uint32{mac: 9},
+	}, now.Unix()-30)
+	sw.UpdateConntrack(true, true, path, 9)
+	sw.ObserveDoTFlows(map[string]struct{}{"tcp|192.168.43.10|43000|192.0.2.99": {}})
+	scan := func() output.State {
+		t.Helper()
+		scanConntrackOrthogonal(cfg, sw, names, tracker)
+		if err := sw.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		var s output.State
+		b, err := os.ReadFile(statePath)
+		if err != nil || json.Unmarshal(b, &s) != nil || s.EncDNS == nil {
+			t.Fatalf("读取 DPI 状态失败 %v %s", err, b)
+		}
+		return s
+	}
+	got := scan()
+	if got.ConntrackReadable || got.ConntrackFlows != 0 || got.EncDNS.DoTFlows != 0 || got.EncDNS.DoTAttempts != 1 {
+		t.Errorf("失效期间应只保留累计值，连接数 %d，可读 %v，加密 DNS %+v", got.ConntrackFlows, got.ConntrackReadable, got.EncDNS)
+	}
+	slots, hotspot, host := tracker.snapshot(now.Unix(), activity.Snapshot{})
+	if len(slots) != 1 || slots[0].ActiveFlows != 1 || slots[0].TxBytes != 512 || hotspot != 1 || host != 0 {
+		t.Errorf("失效期间应只保留独立采包证据，热点 %d，本机 %d，设备 %+v", hotspot, host, slots)
+	}
+	if tracker.conntrackUpdatedUnix.Load() < now.Unix() {
+		t.Error("失败未记录尝试时间，活跃时每一帧都会重试")
+	}
+	const local = "ipv4 2 tcp 6 120 ESTABLISHED src=192.0.2.40 dst=192.0.2.53 sport=40000 dport=853\n"
+	names.RecordDNS("local.example", []string{"192.0.2.53"}, 600, now.Add(-9*time.Minute))
+	if err := os.WriteFile(path, []byte(local+strings.Repeat("x", 1<<20)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	got = scan()
+	if got.ConntrackReadable || got.EncDNS.DoTAttempts != 1 {
+		t.Errorf("中断的读取被当成有效样本，可读 %v，加密 DNS %+v", got.ConntrackReadable, got.EncDNS)
+	}
+	if _, ok := names.Lookup("192.0.2.53", now.Add(2*time.Minute)); ok {
+		t.Error("中断的读取给过期名称续期")
+	}
+	if err := os.WriteFile(path, []byte(local), 0600); err != nil {
+		t.Fatal(err)
+	}
+	got = scan()
+	_, _, host = tracker.snapshot(now.Unix(), activity.Snapshot{})
+	if !got.ConntrackReadable || got.ConntrackFlows != 0 || got.EncDNS.DoTAttempts != 1 || got.EncDNS.DoTFlows != 0 || host != 1 {
+		t.Errorf("恢复后的本机连接不应计入热点，本机 %d，热点 %d，可读 %v，加密 DNS %+v", host, got.ConntrackFlows, got.ConntrackReadable, got.EncDNS)
+	}
+	if err := os.WriteFile(path, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	got = scan()
+	_, _, host = tracker.snapshot(now.Unix(), activity.Snapshot{})
+	if !got.ConntrackReadable || host != 0 {
+		t.Fatalf("健康空表应可读且本机连接归零，可读 %v，本机 %d", got.ConntrackReadable, host)
+	}
+}
