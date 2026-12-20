@@ -207,17 +207,6 @@ func calMapSlot(id nsIdent, subs []calSub) (int, string, string) {
 			active = append(active, s)
 		}
 	}
-	if id.SubID > 0 {
-		for _, s := range subs {
-			if s.SubID == id.SubID && s.SlotIndex >= 0 {
-				return s.SlotIndex + 1, "sub_id", s.label()
-			}
-		}
-	}
-	p := id.Subscriber
-	if p == "" {
-		return 0, "none", ""
-	}
 	uniq := func(match func(calSub) bool) (calSub, bool) {
 		var hit calSub
 		n := 0
@@ -228,6 +217,18 @@ func calMapSlot(id nsIdent, subs []calSub) (int, string, string) {
 			}
 		}
 		return hit, n == 1
+	}
+	// 有明确的订阅号时，同运营商、甚至相同的脱敏前缀都不能证明
+	// 已拔出的历史卡属于新卡。旧格式没有订阅号才退回原来的匹配顺序。
+	if id.SubID > 0 {
+		if s, ok := uniq(func(s calSub) bool { return s.SubID == id.SubID }); ok {
+			return s.SlotIndex + 1, "sub_id", s.label()
+		}
+		return 0, "none", ""
+	}
+	p := id.Subscriber
+	if p == "" {
+		return 0, "none", ""
 	}
 	if s, ok := uniq(func(s calSub) bool { return len(s.IMSI) >= len(p) && strings.HasPrefix(s.IMSI, p) }); ok {
 		return s.SlotIndex + 1, "imsi", s.label()
@@ -464,6 +465,18 @@ func calCompute(in calInput) calResult {
 	parser["lines"] = in.Xt.Lines
 	mobile := in.Xt.nsSelect(sec, nsUIDAll, "MOBILE")
 	wifi := in.Xt.nsSelect(sec, nsUIDAll, "WIFI")
+	// 有些系统忽略 --full，只返回开机以来的历史。先核实它是否覆盖账期。
+	// 如果开机时间不可读，账期开始前已有蜂窝桶也是覆盖依据。
+	if !in.Xt.FullSec[sec] {
+		since := in.BootTime
+		if since <= 0 {
+			since = nsEarliest(mobile)
+		}
+		if since <= 0 || since > in.CycleStart.Unix() {
+			res.Reason = "netstats_incomplete_cycle"
+			return res
+		}
+	}
 	parser["mobile_keys"] = len(mobile)
 	parser["wifi_keys"] = len(wifi)
 	if e := nsEarliest(append(append([]*nsKey{}, mobile...), wifi...)); e > 0 {
@@ -648,21 +661,38 @@ type calSnap struct {
 	FwdV6OK   bool
 }
 
-// calLiveWindow 取 12 小时内最老(且 ≥ 1 小时前)的快照作起点, 与当前比较
+// calLiveWindow 在 12 小时范围内取至少 1 小时的连续热点窗口。
+// pushSnap 按时间保留样本。从最近一拍往回查，不能跳过中间的换口、
+// 重建或计数器复位。同一代不足 1 小时时仍可独立对照转发计数。
 func calLiveWindow(snaps []calSnap, cur calSnap, uid *nsDump) *calOffloadWin {
 	if uid == nil || !uid.Sections["uid"] {
 		return nil
 	}
-	var base *calSnap
-	for i := range snaps {
+	var base, hs *calSnap
+	continuous, index, bytes := cur.HsOK, cur.HsIfindex, cur.HsBytes
+	for i := len(snaps) - 1; i >= 0; i-- {
 		s := &snaps[i]
 		age := cur.T - s.T
-		if age < int64(calLiveMin/time.Second) || age > int64(calSnapKeep/time.Second) {
+		if age <= 0 || age > int64(calSnapKeep/time.Second) {
 			continue
 		}
-		if base == nil || s.T < base.T {
-			base = s
+		if continuous && s.HsOK {
+			continuous = s.HsIface == cur.HsIface && s.HsBytes <= bytes &&
+				(index == 0 || s.HsIfindex == 0 || s.HsIfindex == index)
+			if index == 0 {
+				index = s.HsIfindex
+			}
+			bytes = s.HsBytes
 		}
+		if age >= int64(calLiveMin/time.Second) {
+			base = s
+			if continuous && s.HsOK {
+				hs = s
+			}
+		}
+	}
+	if hs != nil {
+		base = hs
 	}
 	if base == nil {
 		return nil
@@ -674,8 +704,7 @@ func calLiveWindow(snaps []calSnap, cur calSnap, uid *nsDump) *calOffloadWin {
 	}
 	w := &calOffloadWin{From: base.T, To: cur.T, NetstatsTether: uint64(nt)}
 	enough := nt >= calMinLiveTether
-	if base.HsOK && cur.HsOK && base.HsIface == cur.HsIface && cur.HsBytes >= base.HsBytes &&
-		(base.HsIfindex == 0 || cur.HsIfindex == 0 || base.HsIfindex == cur.HsIfindex) {
+	if hs != nil {
 		d := cur.HsBytes - base.HsBytes
 		w.HotspotIface = cur.HsIface
 		w.HotspotBytes = u64p(d)
@@ -965,6 +994,24 @@ func (c *calibrator) pushSnap(s calSnap) {
 	c.snaps = append(keep, s)
 }
 
+// 先输出 Dev 再输出 Xt 的系统被截断时，前缀本身仍能解析。
+// 只有命令和解析均成功才能使用。个别系统在 0 退出时也会打印超时。
+func (c *calibrator) readNetstats(flag string, keep func(string, int) bool) *nsDump {
+	out, err := c.env.run(calCmdTimeout, "dumpsys", "netstats", flag)
+	if err != nil || out == "" {
+		return nil
+	}
+	if strings.Contains(out, "DUMP ") && radioDumpFailure.MatchString(out) ||
+		strings.Contains(out, "Exception") && radioDumpException.MatchString(out) {
+		return nil
+	}
+	dump, err := parseNetstatsDump(strings.NewReader(out), keep)
+	if err != nil {
+		return nil
+	}
+	return dump
+}
+
 // check 一轮对账(后台每 15 分钟)
 func (c *calibrator) check(now time.Time, pu *puEngine) {
 	if !clockSane(c.hncDir, now) {
@@ -1006,17 +1053,15 @@ func (c *calibrator) check(now time.Time, pu *puEngine) {
 		}
 	}
 	_, _ = c.env.run(calCmdTimeout, "dumpsys", "netstats", "--poll")
-	if out, err := c.env.run(calCmdTimeout, "dumpsys", "netstats", "--full"); err == nil || out != "" {
-		in.Xt, _ = parseNetstatsDump(strings.NewReader(out), func(sec string, uid int) bool {
-			return (sec == "xt" || sec == "dev") && uid == nsUIDAll
-		})
-	}
-	if out, err := c.env.run(calCmdTimeout, "dumpsys", "netstats", "--uid"); err == nil || out != "" {
-		in.Uid, _ = parseNetstatsDump(strings.NewReader(out), func(sec string, uid int) bool {
+	in.Xt = c.readNetstats("--full", func(sec string, uid int) bool {
+		return (sec == "xt" || sec == "dev") && uid == nsUIDAll
+	})
+	if in.Xt != nil {
+		in.Uid = c.readNetstats("--uid", func(sec string, uid int) bool {
 			return sec == "uid" && uid == nsUIDTethering
 		})
+		in.Subs = calQuerySubs(c.env.run)
 	}
-	in.Subs = calQuerySubs(c.env.run)
 	if c.env.bootTime != nil {
 		in.BootTime = c.env.bootTime()
 	}
@@ -1090,7 +1135,7 @@ func (c puConfig) netstatsMode() string {
 // calUsable 结果是否可用: 系统统计解析成功、未过期、周期一致
 func calUsable(r *calResult, cycleStart time.Time, now time.Time) bool {
 	return r != nil && r.NetstatsOK && r.CycleStart == cycleStart.Unix() &&
-		now.Unix()-r.CheckedAt <= int64(calStaleAfter/time.Second)
+		r.CheckedAt <= now.Unix() && now.Unix()-r.CheckedAt <= int64(calStaleAfter/time.Second)
 }
 
 // calShouldAutoPromote 统一判定 auto 模式下是否自动采信系统 NetworkStats 作为该卡周期主数值:
@@ -1159,7 +1204,7 @@ func puCalAttach(hncDir string, cfg puConfig, cycleStart, now time.Time, resp ma
 	case r.CycleStart != cycleStart.Unix():
 		r.Stale = true
 		r.Reason = "cycle_changed"
-	case now.Unix()-r.CheckedAt > int64(calStaleAfter/time.Second):
+	case r.CheckedAt > now.Unix() || now.Unix()-r.CheckedAt > int64(calStaleAfter/time.Second):
 		r.Stale = true
 	}
 	r.UseNetstats = mode
