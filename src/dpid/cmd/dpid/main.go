@@ -468,6 +468,19 @@ func (t *shmRuntimeTracker) updateConntrackSplit(split output.ConntrackFlowSplit
 	t.mu.Unlock()
 }
 
+// SHM 用写入时刻核验代次。组帧到写入之间不能换代，否则上一代的地址
+// 会带上新时间。只覆盖有上限的设备快照和写入，慢速连接表扫描留在锁外。
+func (g *hotspotLease) publishFrame(t *shmRuntimeTracker, act activity.Snapshot, write func([]shm.DeviceSlot, uint32, uint32) error) error {
+	if g != nil {
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		if g.stopped {
+			return nil
+		}
+	}
+	return write(t.snapshot(time.Now().Unix(), act))
+}
+
 func (t *shmRuntimeTracker) snapshot(nowUnix int64, act activity.Snapshot) (slots []shm.DeviceSlot, hotspotFlows uint32, hostFlows uint32) {
 	hotspotZero := act.OK && (!act.Hotspot || act.Clients <= 0)
 
@@ -839,8 +852,9 @@ func main() {
 				if ctx.Err() == nil && !act.ShmShouldSleep() && nowUnix-shmTracker.conntrackUpdatedUnix.Load() >= 10 {
 					scanConntrackOrthogonal(cfg, sw, ipNames, shmTracker)
 				}
-				slots, hotspotFlows, hostFlows := shmTracker.snapshot(nowUnix, act)
-				return w.WriteWithHostFlows(shm.MonotonicNs(), hotspotFlows, hostFlows, leakEngine.TotalLeaks(), 0, slots)
+				return cfg.lease.publishFrame(shmTracker, act, func(slots []shm.DeviceSlot, hotspotFlows, hostFlows uint32) error {
+					return w.WriteWithHostFlows(shm.MonotonicNs(), hotspotFlows, hostFlows, leakEngine.TotalLeaks(), 0, slots)
+				})
 			})
 			if err != nil {
 				log.Printf("WARN: shm publication deferred for %s: %v", publisher.cooldown, err)
