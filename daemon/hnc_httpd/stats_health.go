@@ -108,10 +108,12 @@ func shIssues(in shInput) []shIssue {
 		switch in.OffloadKind {
 		case "bpf":
 			add("warn", "offload_undercount", "软件分流(BPF)绕过 iptables, 设备流量统计漏计 ≈ "+shFmt(*in.OffloadGap)+"%")
-		default:
+		case "hw":
 			add("warn", "offload_undercount", "硬件分流导致漏计 ≈ "+shFmt(*in.OffloadGap)+"%")
+		default:
+			add("info", "offload_undercount", "转发计数与系统热点流量相差约 "+shFmt(*in.OffloadGap)+"%，原因未确认")
 		}
-		if in.GuardKnown && !in.GuardActive && in.GuardMode != "off" {
+		if (in.OffloadKind == "hw" || in.OffloadKind == "bpf") && in.GuardKnown && !in.GuardActive && in.GuardMode != "off" {
 			add("info", "offload_guard_inactive", "分流兜底未生效: 可在设置里把「分流兜底」设为开启, 让热点流量走慢路径以便统计与限速")
 		}
 	}
@@ -462,7 +464,8 @@ func statsHealth(hncDir string, env shEnv, st *shState, now time.Time) map[strin
 	var checkedAt interface{}
 	if mode == "off" {
 		in.CalReason = "disabled"
-	} else if cal == nil {
+	} else if cal == nil || cal.NetstatsOK && !calUsable(cal, puCycleStart(now, cfg.BillingDay), now) {
+		// 账期或时钟已变化，等待新的校准，不沿用旧窗口的分流结论。
 		in.CalReason = "pending"
 	} else {
 		netstatsAvail = cal.NetstatsOK

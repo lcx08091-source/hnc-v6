@@ -66,6 +66,10 @@ func TestShIssues(t *testing.T) {
 	if txt := shIssues(in)[0].TextCN; !strings.Contains(txt, "BPF") {
 		t.Errorf("text %q", txt)
 	}
+	in.OffloadKind, in.GuardActive = "unknown", false
+	if issues := shIssues(in); len(issues) != 1 || strings.Contains(issues[0].TextCN, "硬件分流") || !strings.Contains(issues[0].TextCN, "未确认") {
+		t.Errorf("isolated forwarding difference was treated as hardware offload: %+v", issues)
+	}
 }
 
 func TestStatsHealthGather(t *testing.T) {
@@ -145,7 +149,9 @@ func TestStatsHealthGather(t *testing.T) {
 	gap := 45.0
 	c := calInstall(dir, calEnv{})
 	defer func() { calReg.mu.Lock(); delete(calReg.m, dir); calReg.mu.Unlock() }()
-	c.last = &calResult{Status: "ok", NetstatsOK: true, OffloadGapPct: &gap, OffloadKind: "hw"}
+	checkTime := now.Add(4 * time.Minute)
+	c.last = &calResult{Status: "ok", NetstatsOK: true, OffloadGapPct: &gap, OffloadKind: "hw",
+		CycleStart: puCycleStart(checkTime, puLoadConfig(dir).BillingDay).Unix(), CheckedAt: checkTime.Unix()}
 	writeFileT(t, filepath.Join(dir, "data", "stats_raw.jsonl"),
 		fmt.Sprintf(`{"ts":%d,"mac":"aa:00:00:00:00:01","rx":1,"tx":0}`, now.Unix()))
 	h = statsHealth(dir, env, st, now.Add(4*time.Minute))
@@ -155,5 +161,17 @@ func TestStatsHealthGather(t *testing.T) {
 	}
 	if got := shIDs(h["issues"].([]shIssue)); got != "error:iptables_chain_missing,warn:offload_undercount,info:ct_events_lost" {
 		t.Errorf("issues %s", got)
+	}
+	for _, previous := range []calResult{
+		{CycleStart: c.last.CycleStart - 86400, CheckedAt: c.last.CheckedAt},
+		{CycleStart: c.last.CycleStart, CheckedAt: c.last.CheckedAt - 3*3600},
+		{CycleStart: c.last.CycleStart, CheckedAt: c.last.CheckedAt + 3600},
+	} {
+		previous.Status, previous.NetstatsOK, previous.OffloadGapPct, previous.OffloadKind = "ok", true, &gap, "hw"
+		c.last = &previous
+		h = statsHealth(dir, env, st, checkTime)
+		if ids := shIDs(h["issues"].([]shIssue)); h["netstats_available"] != false || h["offload_gap_pct"] != nil || strings.Contains(ids, "offload_undercount") {
+			t.Errorf("expired calibration reused: %s gap=%v", ids, h["offload_gap_pct"])
+		}
 	}
 }

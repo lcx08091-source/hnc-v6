@@ -760,8 +760,8 @@ func calMergeOffload(res *calResult, live *calOffloadWin) {
 			strconv.FormatFloat(*fwdGap, 'f', 0, 64)+"%(热点口计数正常)")
 	case big(fwdGap):
 		res.OffloadKind = "unknown"
-		res.TextCN = append(res.TextCN, "分流绕过 iptables, 设备流量统计漏计 ≈ "+
-			strconv.FormatFloat(*fwdGap, 'f', 0, 64)+"%")
+		res.TextCN = append(res.TextCN, "转发计数与系统热点流量相差约 "+
+			strconv.FormatFloat(*fwdGap, 'f', 0, 64)+"%，原因未确认")
 	case res.OffloadGapPct != nil:
 		res.OffloadKind = "none"
 	}
