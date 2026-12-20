@@ -1906,11 +1906,14 @@ func (e *puEngine) checkAlerts(now time.Time) int {
 		if carrier == "" {
 			carrier = "SIM" + strconv.Itoa(o.Slot)
 		}
-		var detail string
-		if o.Level == "over" {
-			detail = fmt.Sprintf("卡%d(%s)本计费周期已用 %s, 超出套餐 %s", o.Slot, carrier, puFmtBytes(o.Used), puFmtBytes(o.Plan))
-		} else {
-			detail = fmt.Sprintf("卡%d(%s)本计费周期已用 %s, 达到套餐 %s 的 %d%%", o.Slot, carrier, puFmtBytes(o.Used), puFmtBytes(o.Plan), cfg.WarnPercent)
+		detail := fmt.Sprintf("卡%d（%s）本计费周期已用 %s，", o.Slot, carrier, puFmtBytes(o.Used))
+		switch {
+		case o.Used == o.Plan:
+			detail += "已达套餐上限"
+		case o.Used > o.Plan:
+			detail += "已超出套餐上限（" + puFmtBytes(o.Plan) + "）"
+		default:
+			detail += fmt.Sprintf("达到套餐 %s 的 %d%%", puFmtBytes(o.Plan), cfg.WarnPercent)
 		}
 		a := alert.Alert{
 			ID:     fmt.Sprintf("%s_%s_sim%d_%s", puAlertKind, o.Level, o.Slot, start.Format("20060102")),

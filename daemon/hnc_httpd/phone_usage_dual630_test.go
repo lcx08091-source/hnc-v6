@@ -4,6 +4,7 @@ import (
 	"hnc.io/dpid/alert"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -215,5 +216,34 @@ func TestUsage630BusySampler(t *testing.T) {
 	}
 	if _, err := os.Stat(puConfigPath(dir)); !os.IsNotExist(err) {
 		t.Fatalf("config changed: %v", err)
+	}
+}
+
+func TestUsage630QuotaReachedAlert(t *testing.T) {
+	for _, tc := range []struct {
+		used uint64
+		text string
+	}{
+		{5 * puGiB, "已达套餐上限"},
+		{5*puGiB + 1, "已超出套餐上限"},
+	} {
+		t.Run(tc.text, func(t *testing.T) {
+			dir, e, _, events := usageDual630(t)
+			if r := actionPhoneUsageSetAt(dir, map[string]string{"plan_sim2_gb": "5", "use_netstats": "off"}, calNow.Add(-time.Minute)); !r.OK {
+				t.Fatal(r)
+			}
+			e.env.readNetDev = func() ([]byte, error) { return fakeNetDev(map[string][2]uint64{"rmnet_data0": {tc.used + 1, 0}}), nil }
+			e.tick(calNow)
+			if e.checkAlerts(calNow) != 1 || len(*events) != 1 {
+				t.Fatalf("alerts %+v", *events)
+			}
+			a := (*events)[0]
+			if a.Extra["level"] != "over" || a.Extra["used_bytes"] != tc.used || !strings.Contains(a.Detail, tc.text) {
+				t.Errorf("expected %s for %d bytes, got %+v", tc.text, tc.used, a)
+			}
+			if e.checkAlerts(calNow.Add(time.Minute)) != 0 || len(*events) != 1 {
+				t.Fatal("duplicate limit alert")
+			}
+		})
 	}
 }
