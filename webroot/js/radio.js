@@ -86,6 +86,56 @@
       s.stale_count + ' 条 · 其他未采用 ' + s.ignored_count + ' 条');
     return html + cells('服务与载波', s.serving) + cells('邻区', s.neighbors) + cells('搜索到的信号', s.networks);
   }
+  function capabilities(result) {
+    var a = result && result.access, bands = result && result.bands;
+    function incomplete() { throw Error('核对结果不完整，请稍后重试。'); }
+    if (!a || typeof a.state !== 'string' || ['qualcomm', 'mediatek', 'unknown'].indexOf(result.platform) < 0) incomplete();
+    if (a.state !== 'sampled') {
+      if (bands || a.slot != null) incomplete();
+      return note(({ denied: '系统未授权读取制式信息。', unsupported: '需 Android 13 或更高版本和可用的电话服务。',
+        changed: '上网卡未确认或已变化。', locked: '请在机主账户解锁后重试。', call: '请在通话结束后重试。',
+        timeout: '系统未及时响应。', unconfirmed: '未取得可核验的制式信息。' })[a.state] || '本次核对未完成。');
+    }
+    if (!validSlot(a.slot) || (result.platform === 'qualcomm') !== !!bands) incomplete();
+    function types(value) {
+      if (typeof value !== 'string' || !/^(LTE_NR|LTE|NR|OTHER|UNKNOWN|DENIED|UNSUPPORTED)$/.test(value)) incomplete();
+      return { LTE_NR: '4G、5G', LTE: '4G', NR: '5G', OTHER: '未包含 4G 或 5G', UNKNOWN: '未确认',
+        DENIED: '系统拒绝读取', UNSUPPORTED: '接口不可用' }[value];
+    }
+    var html = '<div class="radio-cells"><strong>' + card(a.slot) + ' · 制式快照</strong>' +
+      note('设备能力　' + types(a.radio)) + note('用户偏好　' + types(a.user)) +
+      note('运营商策略　' + types(a.carrier)) + '</div>' + note('只列出核对时的 4G 和 5G 信息，实际驻留以服务小区为准。');
+    if (!bands) return html + note(result.platform === 'mediatek' ? '联发科设备可通过小区测量查看当前频段。' : '未确认芯片平台，可查看当前小区频段。');
+    var reasons = { denied: '系统拒绝读取', missing: '未提供', busy: '服务忙', timeout: '响应超时',
+      ambiguous: '无法确认唯一来源', invalid: '回执不完整', unavailable: '未取得读数' };
+    function reason(state) {
+      if (!Object.prototype.hasOwnProperty.call(reasons, state)) incomplete();
+      return reasons[state];
+    }
+    function list(values, prefix, max) {
+      if (!Array.isArray(values)) incomplete();
+      return values.map(function (v, i) {
+        if (!Number.isInteger(v) || v < 1 || v > max || (i && v <= values[i - 1])) incomplete();
+        return prefix + v;
+      }).join('、');
+    }
+    var lte = list(bands.lte, 'B', 256), nr = list(bands.nr, 'n', 512);
+    if (!!(lte || nr) !== (bands.hardware === 'observed')) incomplete();
+    var roles = [];
+    ['lte_policy', 'sa_policy', 'nsa_policy'].forEach(function (key, i) {
+      if (typeof bands[key] !== 'boolean') incomplete();
+      if (bands[key]) roles.push(['LTE', 'NR SA', 'NR NSA'][i]);
+    });
+    if (!!roles.length !== (bands.policy === 'observed')) incomplete();
+    if (!lte && !nr) {
+      if (bands.policy !== 'unavailable') incomplete();
+      return html + note('高通基带频段 · ' + reason(bands.hardware));
+    }
+    return html + '<div class="radio-cells"><strong>高通基带上报的频段号</strong>' +
+      note(lte && '4G　' + lte) + note(nr && '5G　' + nr) +
+      note('读到的非空策略字段　' + (roles.length ? roles.join('、') : reason(bands.policy))) + '</div>' +
+      note('基带查询未绑定卡槽，无法据此判断某张卡当前允许的频段或锁定能力。');
+  }
   function quality(q) {
     if (!q || typeof q.available !== 'boolean' || typeof q.detail !== 'string') throw Error('缺少测量结果');
     var html = note(q.detail);
@@ -109,7 +159,8 @@
       '<div id="radio-panel">' +
       '<section class="tool-block"><h4>小区与信号</h4>' +
       '<details class="radio-lock"><summary>频段 · 频点 · PCI <span class="badge b-gray">锁定未开放</span></summary>' +
-      note('仅可查看系统记录。锁频段、锁频点和锁 PCI 需逐机验证写入、驻留与解锁。') + '</details>' +
+      note('只读取一次。锁频段、锁频点和锁 PCI 需逐机验证写入、驻留与解锁。') +
+      group(button('capabilities', '核对制式与频段')) + '<div id="radio-caps"></div></details>' +
       '<div id="radio-observation">' + observationHint + '</div>' +
       group(button('assess', '评估当前网络', true) + button('refresh', '刷新邻区')) +
       group(button('scan', '搜索周围网络')) + '<div id="radio-scan-prompt"></div></section>' +
@@ -130,9 +181,11 @@
     } });
     var root = $('#radio-panel'), status = $('#radio-status'), pref = $('#radio-pref'), prompt = $('#radio-prompt');
     var observed = $('#radio-observation'), measured = $('#radio-latency'), check = $('#radio-check'), sampleSlot;
-    var scanPrompt = $('#radio-scan-prompt');
+    var scanPrompt = $('#radio-scan-prompt'), caps = $('#radio-caps'), readEpoch = 0;
     function visibility() {
       if (document.hidden) {
+        readEpoch++;
+        caps.textContent = '';
         cancelSurvey();
         scanPrompt.textContent = '';
         pending = ''; prompt.textContent = '';
@@ -143,6 +196,7 @@
     function clearSamples() {
       observed.innerHTML = observationHint;
       measured.textContent = '';
+      caps.textContent = '';
       sampleSlot = null;
     }
     function showSample(target, sample, html) {
@@ -240,7 +294,7 @@
       }
     }
     function send(op) {
-      var read = op === 'assess' || op === 'quality', body = read ? {} : { op: op };
+      var epoch = readEpoch, read = op === 'assess' || op === 'quality' || op === 'capabilities', body = read ? {} : { op: op };
       var kind = read ? op : 'preference';
       if (!read && op !== 'state' && op !== 'settings' && op !== 'check') {
         if (!preference || !preference.token || pending !== op) return;
@@ -254,20 +308,25 @@
         clear();
       }
       // 就地显示进度和失败原因，避免窄屏需要滚到页面底部才能看见。
-      var anchor = read ? (op === 'assess' ? observed : measured) : pref;
+      var anchor = op === 'capabilities' ? caps : read ? (op === 'assess' ? observed : measured) : pref;
       anchor.textContent = '';
       anchor.parentNode.insertBefore(status, anchor);
       status.textContent = read ? '正在采样，请稍候…' : op === 'state' ? '正在读取偏好…' :
         op === 'check' ? '正在核对双卡偏好…' : '等待系统确认…';
       busy(true);
-      var seconds = op === 'assess' ? 12 : op === 'quality' ? 23 : 21;
+      var seconds = op === 'assess' ? 12 : op === 'quality' ? 23 : op === 'capabilities' ? 16 : 21;
       api.post('/api/radio/' + kind, body, { maxTime: seconds, timeout: (seconds + 3) * 1000 }).then(function (r) {
         if (closed) return;
         // 测量过程中试用到期，迟到的回执不能覆盖恢复提示。
+        if (read && (epoch !== readEpoch || document.hidden)) { status.textContent = '页面已离开，请重新核对。'; return; }
         if (read && preference !== previous) throw Error('网络偏好已变化，请重新采样。');
         if (!r || r.ok !== true) throw Error((r && r.detail) || '结果未确认');
         if (op === 'assess') showSample(anchor, r.assessment, observation(r.assessment));
         else if (op === 'quality') showSample(anchor, r.quality, quality(r.quality));
+        else if (op === 'capabilities') {
+          var html = capabilities(r.capabilities);
+          showSample(anchor, r.capabilities.access, html);
+        }
         else {
           showPreference(r.preference, op);
           if (!preference.known || sampleSlot !== preference.slot ||
@@ -295,7 +354,7 @@
       if (op === 'refresh') startSurvey(op);
       else if (op === 'scan') {
         pending = 'scan';
-        scanPrompt.innerHTML = note('在当前上网卡搜索 4G 和 5G，可能短暂影响联网。约 15 秒后请求停止。需要开启系统定位，结果仅供本机查看，不会切换网络。') +
+        scanPrompt.innerHTML = note('按请求时的上网卡发起 4G 和 5G 搜索，可能短暂影响联网。约 15 秒后请求停止。需要开启系统定位，结果仅供本机查看，不会切换网络。') +
           group(button('cancel', '取消') + button('start-scan', '确认搜索', true));
         $('#radio-start-scan').scrollIntoView({ block: 'nearest' });
       } else if (actions[op] && preference) {
@@ -305,7 +364,7 @@
             op === 'keep' ? '后不再自动恢复。' : op === 'restore' ? '可能短暂断网。' : '可能使热点短暂断网，60 秒内未保留将尝试恢复。')) +
           group(button('cancel', '取消') + button('confirm', '确认' + actions[op], true));
         $('#radio-confirm').scrollIntoView({ block: 'nearest' });
-      } else if (['assess', 'quality', 'state', 'settings', 'check'].indexOf(op) >= 0) send(op);
+      } else if (['assess', 'quality', 'state', 'settings', 'check', 'capabilities'].indexOf(op) >= 0) send(op);
     };
     send('state');
   };

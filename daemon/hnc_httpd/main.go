@@ -158,6 +158,9 @@ func (s *server) watchdogVersion() string {
 }
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == bandWorkerArg {
+		os.Exit(radioBandWorker())
+	}
 	flag.Parse()
 	// 所有离线维护入口互斥，参数错误不得绕过实例锁进入其他动作。
 	maintenanceCount := 0

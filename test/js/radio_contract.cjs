@@ -38,6 +38,22 @@ func TestWebUIRadioContract(t *testing.T) {
 	dual, verifying := false, false
 	start := func() *http.ServeMux {
 		s := newServer(dir)
+		s.radioAPI.capabilitiesHook = func(_ context.Context) radioCapabilities {
+			r := radioCapabilities{
+				Platform: "qualcomm",
+				Access: decodeRadioAccess("HNC-POLICY-1 1 LTE_NR LTE DENIED", true),
+				Bands: &radioBandReport{Hardware:"observed", LTE:[]int{1,3,66}, NR:[]int{41,78}, Policy:"observed", LTEPolicy:true, SAPolicy:true},
+			}
+			switch in.Mode {
+			case "mtk":
+				r.Platform, r.Bands = "mediatek",nil
+			case "qmiBusy":
+				r.Bands = &radioBandReport{Hardware:"ambiguous", Policy:"unavailable"}
+			case "locked":
+				r.Access, r.Platform, r.Bands = radioAccess{State:"locked"}, "unknown", nil
+			}
+			return r
+		}
 		s.radioAPI.survey.runHook = func(_ context.Context, kind string) (radioSurveyResult, string) {
 			if in.Mode == "surveyDenied" {
 				return radioSurveyResult{}, "LOCATION_OFF"
@@ -137,6 +153,7 @@ func TestWebUIRadioContract(t *testing.T) {
 		mux := http.NewServeMux()
 		mux.HandleFunc("/api/radio/preference", s.apiRadioPreference)
 		mux.HandleFunc("/api/radio/assess", s.apiRadioAssess)
+		mux.HandleFunc("/api/radio/capabilities", s.apiRadioCapabilities)
 		mux.HandleFunc("/api/radio/survey", s.apiRadioSurvey)
 		mux.HandleFunc("/api/radio/quality", s.apiRadioQuality)
 		return mux
@@ -209,6 +226,7 @@ async function verify(page, html, call) {
       const response=JSON.parse(data.body);
       if (response.assessment) delete response.assessment.serving[0].pci;
       if (response.quality) delete response.quality.p90_ms;
+      if (response.capabilities) response.capabilities.bands.nr=[78,78];
       if (response.survey) delete response.survey.networks;
       data.body=JSON.stringify(response);
     }
@@ -453,6 +471,37 @@ async function verify(page, html, call) {
   assert.match(await panel.innerText(),/锁频段、锁频点和锁 PCI/);
   assert.deepEqual(ops(n),['state']);
   console.log('PASS 无信号入口、远程拒绝、旧评估回执隔离、窄屏');
+
+  const caps = panel.locator('#radio-caps');
+  const mutations = latest().changes;
+  n=events.length;
+  await tap('capabilities');
+  assert.deepEqual(ops(n),['capabilities']);
+  assert.deepEqual(latest().input,{});
+  assert.match(await caps.innerText(), /卡 1[\s\S]*设备能力.*4G、5G[\s\S]*用户偏好.*4G[\s\S]*运营商策略.*拒绝读取/);
+  assert.match(await caps.innerText(), /B1、B3、B66[\s\S]*n41、n78[\s\S]*LTE、NR SA[\s\S]*未绑定卡槽/);
+  assert.doesNotMatch(await caps.innerText(), /NR NSA|已锁定|可锁定/);
+  assert(await panel.evaluate(e=>e.scrollWidth<=e.clientWidth+1));
+  await tap('capabilities');
+  assert.equal(latest().status,429);
+  assert.match(await status.textContent(), /30 秒/);
+  assert.equal(await caps.textContent(),'');
+  for (const [variant,pattern] of [['mtk',/联发科/],['qmiBusy',/无法确认唯一来源/],['locked',/解锁/]]) {
+    await call('restart');
+    mode=variant;
+    await tap('capabilities');
+    assert.match(await caps.innerText(),pattern);
+    assert.doesNotMatch(await caps.innerText(),/B66|n78|已锁定/);
+  }
+  mode='partial';
+  await call('restart');
+  await tap('capabilities');
+  assert.match(await status.textContent(), /核对结果不完整/);
+  assert.equal(await caps.textContent(),'');
+  assert.equal(latest().changes,mutations);
+  await lock.tap();
+  mode='';
+  console.log('PASS 只读能力、无卡绑定的频段、平台降级、拒绝读取、冷却、残缺数据与窄屏');
 
   // 双卡状态不会在开面板时自动采集。单槽缺读仍可查看另一槽，不将未知当成关闭。
   const baseline=latest().changes;

@@ -13,8 +13,8 @@ import (
 const radioVerifyDuration = 30 * time.Second
 
 // safeexec.Capture 可以用 errors.Join 同时报告进程状态和管道错误。
-// 即使其中有 255，多个错误也不能当作完整的帮助结果。
-func onlyRadioHelpExit(err error) bool {
+// 只有单个预期的进程退出才有完整结果，管道故障不能被退出码掩盖。
+func onlyRadioExit(err error, code int) bool {
 	if joined, ok := err.(interface{ Unwrap() []error }); ok {
 		parts := joined.Unwrap()
 		if len(parts) != 1 {
@@ -23,8 +23,10 @@ func onlyRadioHelpExit(err error) bool {
 		err = parts[0]
 	}
 	e, ok := err.(*exec.ExitError)
-	return ok && e != nil && e.ProcessState != nil && e.ExitCode() == 255
+	return ok && e != nil && e.ProcessState != nil && e.ExitCode() == code
 }
+
+func onlyRadioHelpExit(err error) bool { return onlyRadioExit(err, 255) }
 
 func radioHelpCapabilities(text string) (bool, bool) {
 	if len(text) > 128<<10 || strings.ContainsRune(text, 0) || radioDumpFailure.MatchString(text) {
