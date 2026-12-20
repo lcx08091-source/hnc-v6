@@ -46,7 +46,7 @@ PROP
         { printf '\177ELF\002\001\001'; dd if=/dev/zero bs=1 count=11 2>/dev/null; printf '\267\000'; printf '\n%s\n%s\n' "hnc_dpid" "$(sed -n 's/^version=//p' "$root/module.prop")"; } > "$root/$elf"
         chmod 755 "$root/$elf"
     done
-    printf 'dex\n035\0Lio/hnc/applabel/AppLabel;\0Lio/hnc/applabel/UsbTether;\0Lio/hnc/applabel/RadioSurvey;\0' > "$root/bin/hnc_applabel.dex"
+    printf 'dex\n035\0Lio/hnc/applabel/AppLabel;\0Lio/hnc/applabel/UsbTether;\0Lio/hnc/applabel/RadioSurvey;\0Lio/hnc/applabel/RadioPolicy;\0' > "$root/bin/hnc_applabel.dex"
     chmod 644 "$root/bin/hnc_applabel.dex"
     # rc30.12.34 (TASK-B2): 补 sanity 必需文件. 来自 baseline 仓库 cp, 缺则占位.
     for relpath in $_REQ_FILES; do
@@ -132,6 +132,17 @@ _run_cpag_tests() {
     rc_dex=$?
     assert_ne "0" "$rc_dex" "sanity gate must reject missing radio survey helper" \
         && assert_contains "$out_dex" "missing radio survey helper in DEX" \
+        && test_pass
+
+    test_start "artifact_sanity_check rejects a DEX with survey but no policy helper"
+    repo="$HNC_TEST_DIR/repo_prepolicy"
+    make_repo_fixture "$repo"
+    printf 'dex\n035\0Lio/hnc/applabel/AppLabel;\0Lio/hnc/applabel/UsbTether;\0Lio/hnc/applabel/RadioSurvey;\0' > "$repo/bin/hnc_applabel.dex"
+    _zip_ok_artifact "$repo" "$HNC_TEST_DIR/no_policy.zip"
+    out_dex="$(sh "$HNC_REPO_ROOT/bin/artifact_sanity_check.sh" "$HNC_TEST_DIR/no_policy.zip" 2>&1)"
+    rc_dex=$?
+    assert_ne "0" "$rc_dex" "sanity gate must reject missing radio policy helper" \
+        && assert_contains "$out_dex" "missing radio policy helper in DEX" \
         && test_pass
 
     test_start "artifact_sanity_check rejects leaked fake_api.js or tools/ and missing compiled binary"

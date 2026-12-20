@@ -75,7 +75,7 @@ make_minimal_module_zip_rc5() {
                     chmod 755 "$dst"
                     ;;
                 bin/hnc_applabel.dex)
-                    printf 'dex\n035\0Lio/hnc/applabel/AppLabel;\0Lio/hnc/applabel/UsbTether;\0Lio/hnc/applabel/RadioSurvey;\0' > "$dst"
+                    printf 'dex\n035\0Lio/hnc/applabel/AppLabel;\0Lio/hnc/applabel/UsbTether;\0Lio/hnc/applabel/RadioSurvey;\0Lio/hnc/applabel/RadioPolicy;\0' > "$dst"
                     chmod 644 "$dst"
                     ;;
                 *)
