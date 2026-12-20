@@ -262,7 +262,7 @@ func evalLANSelfConsistency(hncDir string, now time.Time) *dpiLANSelfConsistency
 	}
 	n := now.Unix()
 	_, stamped := apps["generated_ts"]
-	gen, _ := toInt64(apps["generated_ts"])
+	gen, _ := evidenceInteger(apps["generated_ts"])
 	freshApps := freshDPIFile(appPath, n)
 	freshNames := freshDPIFile(namePath, n)
 	entries, _ := apps["entries"].([]interface{})
@@ -285,7 +285,8 @@ func evalLANSelfConsistency(hncDir string, now time.Time) *dpiLANSelfConsistency
 	checked := 0
 	conflicts := 0
 	var topC []dpiLANConflictItem
-	byHost := map[string]struct {
+	type clientHost struct{ client, host string }
+	byHost := map[clientHost]struct {
 		v4App, v6App string
 		conflict     bool
 	}{}
@@ -303,6 +304,11 @@ func evalLANSelfConsistency(hncDir string, now time.Time) *dpiLANSelfConsistency
 		if !currentDPIName(nm, n, freshNames) {
 			continue
 		}
+		// 两份证据必须属于同一热点客户端。旧版两份都无归属时仍按旧口径比对。
+		client := strings.ToLower(strings.TrimSpace(asString(e["client"])))
+		if client == selfDPIClient || isSimMAC(client) || !strings.EqualFold(client, strings.TrimSpace(asString(nm["client"]))) {
+			continue
+		}
 		host := strings.ToLower(strings.TrimSpace(asString(nm["name"])))
 		if isSharedHost(host) {
 			continue
@@ -317,7 +323,8 @@ func evalLANSelfConsistency(hncDir string, now time.Time) *dpiLANSelfConsistency
 				}
 			}
 		}
-		rec := byHost[host]
+		key := clientHost{client, host}
+		rec := byHost[key]
 		addrFamily := &rec.v4App
 		if nip.To4() == nil {
 			addrFamily = &rec.v6App
@@ -326,7 +333,7 @@ func evalLANSelfConsistency(hncDir string, now time.Time) *dpiLANSelfConsistency
 			rec.conflict = true
 		}
 		*addrFamily = appID
-		byHost[host] = rec
+		byHost[key] = rec
 	}
 
 	pairedDS, sameDS := 0, 0

@@ -921,10 +921,13 @@ func evalCompute(hncDir string, days int, now time.Time) dpiEvalResult {
 		return r
 	}
 	r.source = tag
-	dpiEvalCache.Store(r)
+	// 本机历史可以复用十分钟。热点自检受瞬时会话、地址和名称过期时间约束。
+	history := r
+	history.LANSelfConsistency = nil
+	dpiEvalCache.Store(history)
 	path := dpiEvalPath(hncDir)
 	if _, err := output.HistoryFileInfo(path); err == nil || os.IsNotExist(err) {
-		if raw, err := json.Marshal(evalDiskCache{r, tag}); err == nil {
+		if raw, err := json.Marshal(evalDiskCache{history, tag}); err == nil {
 			_ = writeFileAtomicWithPerm(path, raw, 0600)
 		}
 	}
@@ -941,6 +944,7 @@ func evalGet(hncDir string, days int, refresh bool, now time.Time) dpiEvalResult
 			cached, _ := dpiEvalCache.Load().(dpiEvalResult)
 			if cached.source == tag {
 				if cached.ready(days, now) {
+					cached.LANSelfConsistency = evalLANSelfConsistency(hncDir, now)
 					return cached
 				}
 				return evalCompute(hncDir, days, now)
@@ -953,7 +957,9 @@ func evalGet(hncDir string, days int, refresh bool, now time.Time) dpiEvalResult
 				var c evalDiskCache
 				if err == nil && json.Unmarshal(raw, &c) == nil && c.Tag == tag && c.ready(days, now) {
 					c.source = tag
+					c.LANSelfConsistency = nil
 					dpiEvalCache.Store(c.dpiEvalResult)
+					c.LANSelfConsistency = evalLANSelfConsistency(hncDir, now)
 					return c.dpiEvalResult
 				}
 				break

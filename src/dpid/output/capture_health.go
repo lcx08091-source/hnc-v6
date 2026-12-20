@@ -6,7 +6,8 @@ const (
 	// 活跃时每 5 秒、空闲时每 30 秒写入。首次绑定、未收到有效包和进程退出
 	// 都不能因为文件可读或累计计数非零就被解释为当前仍能观测流量。
 	captureFreshSeconds = 45
-	captureStaleSeconds = 90
+	// CaptureStaleSeconds 也供 HTTP 读取端判断独立于抓包样本的连接表快照。
+	CaptureStaleSeconds = 90
 	captureStallSeconds = 180
 )
 
@@ -17,7 +18,7 @@ func (s State) CaptureObservation(now time.Time) (status, reason string) {
 	switch {
 	case s.GeneratedAt <= 0 || s.Mode == "":
 		return "unknown", "没有可用的 DPI 状态快照"
-	case s.GeneratedAt < t-captureStaleSeconds || s.GeneratedAt > t+5:
+	case s.GeneratedAt < t-CaptureStaleSeconds || s.GeneratedAt > t+5:
 		return "stale", "DPI 状态已过期或设备时间已变化"
 	case s.Mode == "disabled":
 		return "disabled", "热点 DPI 采集已关闭"

@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"time"
 
+	"hnc.io/dpid/output"
 	"hnc.io/dpid/runfs"
 )
 
@@ -31,14 +32,41 @@ func (s *server) observeDPI(raw any, now time.Time) map[string]any {
 	return out
 }
 
+// 热点已切换而采集器尚未完成重绑时，旧快照即使仍在时效窗口内也不能当成当前接口。
+// 兼容没有接口名的旧状态，只有运行态明确关闭、无效或接口冲突时才排除。
+func dpiInterfaceMatches(state liveHotspotState, snapshot map[string]any) bool {
+	iface := asString(snapshot["interface"])
+	return !state.invalid && state.off == "" && (state.iface == "" || iface == "" || state.iface == iface)
+}
+
 // 实时接口与自检均须核验锁。只修改归一化后的响应副本，保留独立的本机快照。
 func checkDPISession(root string, out map[string]any) {
-	ready := sessionMatches(dpiSession(root), out["hotspot_session_ns"])
+	state := readLiveHotspotState(root)
+	ready := sessionMatches(dpiSession(root), out["hotspot_session_ns"]) && dpiInterfaceMatches(state, out)
 	out["hotspot_evidence_ready"] = ready
+	// 抓包样本和连接表独立更新。按整份状态的生成时间判断连接表，
+	// 不能用抓包样本的 45 秒时限否定同一快照里仍有效的空表。
+	if raw, present := out["conntrack_readable"]; present {
+		checked, _ := evidenceInteger(out["capture_checked_at"])
+		ts, _ := evidenceInteger(out["generated_at"])
+		flows, valid := evidenceInteger(out["conntrack_flows"])
+		available, reported := out["conntrack_available"]
+		if !ready || raw != true || reported && available != true || !valid || flows < 0 ||
+			ts <= 0 || ts < checked-output.CaptureStaleSeconds || ts > checked+5 {
+			out["conntrack_readable"] = false
+			if _, exists := out["conntrack_flows"]; exists {
+				out["conntrack_flows"] = 0
+			}
+		}
+	}
 	if !ready && out["mode"] == "ok" && (out["capture_status"] == "active" || out["capture_status"] == "waiting") {
 		out["capture_available"] = false
 		out["capture_status"] = "blind"
 		out["capture_reason"] = "热点采集会话尚未核实，等待恢复"
+		if state.off != "" {
+			out["capture_status"] = "idle"
+			out["capture_reason"] = "热点已关闭，等待重新采集"
+		}
 	}
 }
 
