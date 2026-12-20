@@ -176,6 +176,8 @@ exec "$HOME/real" "$@"
 
 
 if __name__ == "__main__":
+    if not __debug__:
+        raise SystemExit("Cannot verify rollback with Python assertions disabled")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("current", type=Path)
     parser.add_argument("stable", type=Path)
