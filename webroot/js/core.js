@@ -475,9 +475,9 @@ function markDirtyInput(el) {
   }
 }
 // 保存过程中又编辑了数值时，只推进服务器基准。下一次提交仍需比较新草稿与最新读回。
-function syncNumberDraft(el, submitted, observed, accepted) {
+function syncNumberDraft(el, submitted, observed, accepted, blank) {
   if (!el || !el.isConnected || !Number.isFinite(observed)) return;
-  var value = String(observed), current = el.value;
+  var value = observed === blank ? '' : String(observed), current = el.value;
   var keep = current !== value && (current !== submitted || !accepted && el.getAttribute('data-dirty') === '1');
   el.defaultValue = value;
   if (keep) {

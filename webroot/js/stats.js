@@ -354,7 +354,7 @@ function paintPU() {
   // 切换时段时新数据还没回来 → 保留旧内容(变淡)而不是先换成「加载中…」再撑开, 避免整页上下跳; 回来后就地 morph
   var b = $('#pu-body'), folds = $('#pu-folds');
   if (b) {
-    var waiting = !S.pu[S.puPeriod] && (folds || b).querySelector('.pu-tiles');
+    var waiting = !S.pu[S.puPeriod] && (folds || b).querySelector('.pu-tiles, .pu-sim-editor');
     b.style.opacity = waiting ? '.55' : '';
     if (folds) folds.style.opacity = b.style.opacity;
     if (!waiting) {
@@ -364,11 +364,14 @@ function paintPU() {
     }
   }
   var ss = $('#pu-set-s'); if (ss) ss.textContent = puSetSummary();
-  var st = $('#pu-set'); if (st && !st.contains(document.activeElement) && !st._filled) { morph(st, puSetHtml()); st._filled = true; placeSegs(st); }
+  var st = $('#pu-set');
+  if (st && !st._filled && (S.puCfg || !st.querySelector('input:focus'))) {
+    morph(st, puSetHtml()); st._filled = true; placeSegs(st);
+  }
 }
 function refreshPU(force) { var seq = ++puRefreshSeq; paintPU(); return loadPhoneUsage(S.puPeriod, force).then(function () { if (seq === puRefreshSeq && S.page === 'stats' && S.aseg === 'stats') paintPU(); }); }
 // 后端只修改请求中包含的字段。尤其不能在仅改套餐时重置运营商校准基点。
-function puFormParams(slot) {
+function puFormParams(slot, fields) {
   if (!S.puCfg) throw new Error('请先重新读取套餐配置');
   if (slot != null && slot !== 1 && slot !== 2) throw new Error('SIM 卡槽无效');
   var p = {};
@@ -384,6 +387,7 @@ function puFormParams(slot) {
       throw new Error(label + '请输入 0 到 ' + max + ' GB');
     }
     var prev = S.puCfg[key];
+    if (fields) fields.push({ key: key, el: el, draft: raw, blank: blank });
     if ((prev == null ? blank : Number(prev)) !== val) p[key] = String(val);
   };
   if (slot == null) {
@@ -399,21 +403,64 @@ function puFormParams(slot) {
   return p;
 }
 
-function puSave(btn, slot) {
-  var p;
-  try { p = puFormParams(slot); } catch (e) { toast(errText(e), 'err'); return; }
-  if (!Object.keys(p).length) { toast('套餐设置没有变化'); return; }
-  return busyWhile(btn, api.action('phone_usage_set', p)).then(function () {
-    toast(slot ? '已保存卡' + slot + ' 设置' : '已保存套餐设置');
-    if (slot) S.puEditSlot = 0;
-    S.pu = {};
-    var st = $('#pu-set');
-    if (st) st._filled = false;
-    return Promise.all([refreshPU(true), typeof loadUsage === 'function' ? loadUsage() : Promise.resolve()]);
+// 数据来源、套餐和单卡编辑共享同一份配置。回读之前不改变选项或关闭编辑器。
+var puSaving = false;
+function puSave(btn, slot, source) {
+  var p, fields = [], session = S.dpiSession, failure;
+  function active() {
+    return session === S.dpiSession && S.page === 'stats' && S.aseg === 'stats' && backgroundReadsAllowed();
+  }
+  if (puSaving || puRead) { toast('正在核对套餐配置，请稍候', 'warn'); return; }
+  if (!active() || !S.puCfg || !S.pu[S.puPeriod] || !S.pu[S.puPeriod].r) {
+    toast('请先重新读取套餐配置', 'err'); return;
+  }
+  try { p = source ? { use_netstats: source } : puFormParams(slot, fields); }
+  catch (e) { toast(errText(e), 'err'); return; }
+  var keys = Object.keys(p);
+  if (!keys.length) { toast('套餐设置没有变化'); return; }
+  puSaving = true;
+  var task = api.action('phone_usage_set', p).catch(function (e) {
+    failure = e;
   }).then(function () {
-    var rk = $('#pu-dev-rank');
-    if (rk && S.page === 'stats' && S.aseg === 'stats') morph(rk, hsMonthRankHtml());
-  }).catch(function (e) { toast(errText(e), 'err'); });
+    if (session !== S.dpiSession) return;
+    // 丢弃写入前各周期的快照和在途读取。离开账单后由下次进入负责重读。
+    S.pu = {}; puRead = null; puRefreshSeq++;
+    if (active()) return loadPhoneUsage(S.puPeriod, true);
+  });
+  return busyWhile(btn, task).then(function (data) {
+    puSaving = false;
+    if (session !== S.dpiSession) return;
+    var cfg = data && data.r && data.r.config;
+    var accepted = !failure && cfg && keys.every(function (k) {
+      if (k === 'use_netstats') return cfg[k] === p[k];
+      if (k.indexOf('anchor_') === 0 && p[k] === '-1') return cfg[k] === null;
+      return cfg[k] === Number(p[k]);
+    });
+    // 用户可能已继续输入，甚至切到另一张卡。只推进原表单中已提交字段的基准。
+    var editing = fields.some(function (f) { return !f.el.isConnected || f.el.value !== f.draft; });
+    if (cfg) fields.forEach(function (f) {
+      if (!(f.key in p)) return;
+      var n = cfg[f.key];
+      syncNumberDraft(f.el, f.draft, n === null ? f.blank : n, accepted, f.blank);
+    });
+    if (accepted && slot && S.puEditSlot === slot && !editing) S.puEditSlot = 0;
+    if (document.hidden && S.page === 'stats') S.pendingEntry = 'stats';
+    if (active()) {
+      var st = $('#pu-set');
+      if (st) st._filled = false;
+      paintPU();
+      if (!source && cfg) loadUsage().then(function () {
+        var rk = $('#pu-dev-rank');
+        if (rk && active()) morph(rk, hsMonthRankHtml());
+      });
+    }
+    if (failure) toast(errText(failure), 'err');
+    else if (!cfg) toast('已提交，未能核对最新套餐配置，请重新读取', 'warn');
+    else if (!accepted) toast('读回的套餐设置与提交值不一致，请核对', 'warn');
+    else if (source) toast('流量数据来源：' + btn.textContent);
+    else toast((slot ? '已保存卡' + slot + ' 设置' : '已保存套餐设置') +
+      (editing && btn.isConnected ? '，后续修改待保存' : ''));
+  }).catch(function (e) { puSaving = false; toast(errText(e), 'err'); });
 }
 function afterAseg() {
   if (S.aseg === 'stats') {
