@@ -1691,8 +1691,10 @@ function loadOffload() {
   });
 }
 function loadAlerts() {
+  var accept = statusReader();
   return api.getSafe('/api/alerts', null, null).then(function (a) {
-    if (!a) return; S.alerts = { unread: num(a.unread), list: a.alerts || [] };
+    if (!accept('alertsReadSeq') || !a) return;
+    S.alerts = { unread: num(a.unread), list: a.alerts || [] };
     var b = $('#bell-n'); b.hidden = !S.alerts.unread; b.textContent = S.alerts.unread > 99 ? '99+' : S.alerts.unread;
     if ($('#sheet').dataset.kind === 'alerts') renderAlertsSheet(true);
   });
@@ -2135,7 +2137,7 @@ function applyVectorSyncPayload(r, accept) {
     else if (r.qdisc_caps && typeof r.qdisc_caps === 'object') S.qcaps = r.qdisc_caps;
     got.caps = true;
   }
-  if (r.alerts && typeof r.alerts === 'object') {
+  if (r.alerts && typeof r.alerts === 'object' && (!accept || accept('alertsReadSeq'))) {
     S.alerts = { unread: num(r.alerts.unread), list: Array.isArray(r.alerts.alerts) ? r.alerts.alerts : (Array.isArray(r.alerts.list) ? r.alerts.list : []) };
     var bEl = $('#bell-n');
     if (bEl) { bEl.hidden = !S.alerts.unread; bEl.textContent = S.alerts.unread > 99 ? '99+' : S.alerts.unread; }

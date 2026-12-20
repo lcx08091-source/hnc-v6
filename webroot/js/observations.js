@@ -22,6 +22,17 @@ var statsRefreshSeq = 0, puRefreshSeq = 0;
 var dpiProbeRead = null;
 S.dpiUnk = {};
 
+// 重连不会改变写入代次或日期。释放旧请求槽，避免新连接复用旧响应或短时缓存。
+// 套餐编辑框的基准保留至新配置读回，避免重连中途抹掉正在编辑的值。
+function invalidateReportReads() {
+  appsRead = puRead = null;
+  statsRefreshSeq++; puRefreshSeq++;
+  statsReads = {}; statsErrors = {}; usageWindowReads = {};
+  S.stats = { today: null, week: null, month: null };
+  S.statsStatus = null;
+  S.pu = {}; S.appUsage = {}; S.dpiHist = {}; S.dpiUnk = {};
+}
+
 // 设备详情与分析页共用的历史数据展示规则。
 var HIST_COLORS = ['#007AFF', '#AF52DE', '#34C759', '#FF9500', '#FF2D55', '#32ADE6', '#5856D6', '#8E8E93'];
 function fmtN(n) { n = num(n); return n >= 1e6 ? (n / 1e6).toFixed(2) + 'M' : n >= 1e4 ? (n / 1e3).toFixed(1) + 'K' : String(Math.round(n)); }
@@ -118,8 +129,9 @@ function dpiHistoryReading(r) {
 }
 
 function loadDisc() {
+  var accept = statusReader();
   return api.getSafe('/api/discover', null, null).then(function (r) {
-    if (!r || !r.ok) return;
+    if (!accept('discReadSeq') || !r || !r.ok) return;
     S.disc = r;
     // 数据可能先于分析视图返回，初次渲染会直接读取 S.disc。
     if (typeof paintDiscEntry === 'function') paintDiscEntry();
