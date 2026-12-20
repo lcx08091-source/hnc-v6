@@ -78,6 +78,11 @@ func TestHTTPTCPeer(t *testing.T) {
 		if _, e = io.ReadFull(c, h[:]); e != nil {
 			t.Fatal(e)
 		}
+		if (h[0] == 'd' || h[0] == 'u') && os.Getenv("HNC_EXPRESS_LAB") == "sustained" {
+			labStream(t, c, h[0], true)
+			c.Close()
+			continue
+		}
 		count := int(binary.BigEndian.Uint32(h[1:]))
 		if count < 1 || count > 4<<20 {
 			t.Fatal("peer: unexpected transfer size", count)
@@ -98,6 +103,47 @@ func TestHTTPTCPeer(t *testing.T) {
 			t.Fatal(e)
 		}
 	}
+}
+
+// 单条持续满载的 TCP 流。以接收端读完首段为计时起点，排除握手、
+// 令牌桶初始突发及慢启动。发送端以接收端返回的时长结算，不计本地缓存。
+func labStream(t *testing.T, c net.Conn, direction byte, peer bool) float64 {
+	t.Helper()
+	_ = c.SetDeadline(time.Now().Add(75 * time.Second))
+	warm, payload := 1_000_000, 10_000_000 // 2 Mbit/s 时预热约 4 s，再测约 40 s。
+	if direction == 'u' {
+		warm, payload = warm/2, payload/2
+	}
+	var elapsed int64
+	if peer == (direction == 'd') {
+		if _, err := io.CopyN(io.Discard, c, int64(warm)); err != nil {
+			t.Fatal(err)
+		}
+		start := time.Now()
+		if _, err := io.CopyN(io.Discard, c, int64(payload)); err != nil {
+			t.Fatal(err)
+		}
+		elapsed = time.Since(start).Nanoseconds()
+		if err := binary.Write(c, binary.BigEndian, elapsed); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		if _, err := c.Write(make([]byte, warm+payload)); err != nil {
+			t.Fatal(err)
+		}
+		if err := binary.Read(c, binary.BigEndian, &elapsed); err != nil {
+			t.Fatal(err)
+		}
+	}
+	span := time.Duration(elapsed)
+	if span < 30*time.Second || span > 60*time.Second {
+		t.Fatalf("steady %c receiver duration outside 30–60 s: %s", direction, span)
+	}
+	rate := float64(payload*8) / span.Seconds() / 1e6
+	if !peer {
+		t.Logf("steady %c warmup=%d measured=%d elapsed=%s delivered=%.3f Mbps", direction, warm, payload, span, rate)
+	}
+	return rate
 }
 
 func labTransfer(t *testing.T, direction byte, size int) float64 {
@@ -198,6 +244,16 @@ func TestHTTPTCUpstream(t *testing.T) {
 	switch mode {
 	case "rtt", "loss":
 		value = float64(labMedianRTT(t, mode == "loss"))
+	case "down-steady", "up-steady":
+		c, err := net.DialTimeout("tcp4", labAddr, 3*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		if _, err := c.Write([]byte{mode[0], 0, 0, 0, 0}); err != nil {
+			t.Fatal(err)
+		}
+		value = labStream(t, c, mode[0], false)
 	case "down":
 		value = labTransfer(t, 'D', 768<<10)
 	case "up":
@@ -210,7 +266,11 @@ func TestHTTPTCUpstream(t *testing.T) {
 
 func labWAN(t *testing.T, ctx context.Context, kind string) float64 {
 	t.Helper()
-	cmd := exec.CommandContext(ctx, "ip", "netns", "exec", "upstream", "/lab.test", "-test.v", "-test.run", "^TestHTTPTCUpstream$", "-test.timeout", "38s")
+	timeout := "38s"
+	if strings.HasSuffix(kind, "-steady") {
+		timeout = "85s"
+	}
+	cmd := exec.CommandContext(ctx, "ip", "netns", "exec", "upstream", "/lab.test", "-test.v", "-test.run", "^TestHTTPTCUpstream$", "-test.timeout", timeout)
 	cmd.Env = append(os.Environ(), "HNC_LAB_TEST="+kind)
 	raw, err := cmd.CombinedOutput()
 	t.Logf("WAN %s: %s", kind, raw)
@@ -536,6 +596,28 @@ func TestHTTPTCKernel(t *testing.T) {
 		forward(false)
 	}
 	forward(false)
+	if os.Getenv("HNC_EXPRESS_LAB") == "sustained" {
+		unlimited := func() {
+			t.Helper()
+			down, up := labWAN(t, ctx, "down"), labWAN(t, ctx, "up")
+			if down < 4 || up < 4 {
+				t.Fatalf("insufficient uncontrolled bandwidth down=%.3f up=%.3f", down, up)
+			}
+		}
+		unlimited()
+		refreshDevices(live)
+		act("rule_set", "rate_down", "2mbit", "rate_up", "1mbit")
+		down, up := labWAN(t, ctx, "down-steady"), labWAN(t, ctx, "up-steady")
+		refreshDevices(live)
+		act("rule_clear")
+		unlimited()
+		finishCleanup()
+		if down < 1.8 || down > 2.2 || up < 0.9 || up > 1.1 {
+			t.Fatalf("analyze sustained rates down=%.3f up=%.3f Mbps", down, up)
+		}
+		t.Logf("SUSTAINED_OK down=%.3f/2 up=%.3f/1 Mbps", down, up)
+		return
+	}
 	// 超时恢复使用独立来宾，留足两次真实硬中断和重放的时间。
 	if os.Getenv("HNC_OFFLINE_LAB") == "1" {
 		refreshDevices(live)
