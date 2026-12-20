@@ -18,11 +18,18 @@ import (
 // bypassing the software stack, or the radio, CPU governors or TCP tunables.
 type perfAP struct{ name, index string }
 
+const (
+	perfNoTools        = "需要 Android Root、调优脚本、flock 和系统文件命令"
+	perfNoRestoreTools = "调优脚本或系统命令不可用，接收队列恢复待核实，已暂停写入"
+)
+
 type hotspotPerfController struct {
 	mu                  sync.Mutex
 	dir, root           string
 	wake                chan struct{}
-	available           bool
+	available           bool // Android root capability; tools can disappear independently
+	toolsReady          func() bool
+	restoreFailures     int
 	run                 func(...string) int
 	temperature         func(*server) (float64, bool)
 	status              featureStatus
@@ -34,8 +41,33 @@ type hotspotPerfController struct {
 	baseline            map[string]string // underlying RPS values before this opt-in took effect
 }
 
+// No command probes. The script is read by sh, and the individual tools
+// must be executable on the helper's own PATH. Both writes and recovery
+// require flock even on systems where legacy TC can operate without it.
+func perfToolsReady(dir string, paths []string) bool {
+	st, err := os.Lstat(filepath.Join(dir, "bin", "hnc_tc_tuning.sh"))
+	if err != nil || !st.Mode().IsRegular() || st.Size() == 0 || st.Mode().Perm()&0444 == 0 {
+		return false
+	}
+	for _, name := range []string{"sh", "flock", "cat", "mkdir", "mv", "rm"} {
+		found := false
+		for _, path := range paths {
+			if st, err := os.Stat(filepath.Join(path, name)); err == nil && st.Mode().IsRegular() && st.Mode().Perm()&0111 != 0 {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
+}
+
 func newHotspotPerfController(dir string) *hotspotPerfController {
 	c := &hotspotPerfController{dir: dir, root: "/", wake: make(chan struct{}, 1), temperature: perfTemperature}
+	paths := filepath.SplitList(hncExecPATH)
+	c.toolsReady = func() bool { return perfToolsReady(dir, paths) }
 	c.run = func(args ...string) int {
 		// Stop an in-flight application on shutdown. Restoration needs
 		// its own bounded context, even after ordinary commands are canceled.
@@ -49,25 +81,20 @@ func newHotspotPerfController(dir string) *hotspotPerfController {
 		return code
 	}
 	if runtime.GOOS == "android" && os.Geteuid() == 0 {
+		c.available = true
 		c.owned = c.hasRecords()
-		for _, p := range filepath.SplitList(hncExecPATH) {
-			if st, err := os.Stat(filepath.Join(p, "flock")); err == nil && st.Mode().IsRegular() && st.Mode()&0111 != 0 {
-				c.available = true
-				break
-			}
-		}
 	}
 	enabled, err := loadFeatureFlag(dir, "perf")
 	c.status.Enabled = enabled
 	if err != nil {
 		c.set("error", "无法确认性能模式设置，请重新保存")
-	} else if c.available {
+	} else if c.available && c.toolsReady() {
 		c.set("waiting", "等待核对热点及处理器状态")
 		if !c.status.Enabled && !c.owned {
 			c.set("off", "性能模式已关闭")
 		}
 	} else {
-		c.set("unsupported", "需要 Android Root 和可用的 flock")
+		c.set("unsupported", perfNoTools)
 	}
 	return c
 }
@@ -322,11 +349,18 @@ func (c *hotspotPerfController) restore() bool {
 	if !c.owned {
 		return true
 	}
+	if !c.toolsReady() {
+		c.set("restore_pending", perfNoRestoreTools)
+		c.status.Available = false
+		return false
+	}
 	rc := c.run("perf-restore")
 	if rc != 0 && rc != 12 || c.hasRecords() {
+		c.restoreFailures++
 		c.set("restore_pending", "暂未确认接收队列恢复，保留记录并重试")
 		return false
 	}
+	c.restoreFailures = 0
 	if rc == 12 {
 		c.blocked = c.active
 		if c.blocked.name == "" {
@@ -374,8 +408,8 @@ func (c *hotspotPerfController) permitted(s *server) bool {
 		c.suspend("error", "无法确认性能模式设置，已暂停")
 		return false
 	}
-	if !c.available {
-		c.suspend("unsupported", "需要 Android Root 和可用的 flock")
+	if !c.available || !c.toolsReady() {
+		c.suspend("unsupported", perfNoTools)
 		return false
 	}
 	if !enabled || c.stopped || s.draining.Load() {
@@ -447,6 +481,10 @@ func (c *hotspotPerfController) reconcile(s *server) {
 		c.set("waiting", "等待核对热点接口与服务状态")
 		return
 	}
+	if !c.toolsReady() {
+		c.set("unsupported", perfNoTools)
+		return
+	}
 	c.owned = true
 	c.active = ap
 	rc := c.run("perf-apply", ap.name, ap.index, mask)
@@ -501,6 +539,16 @@ func (s *server) hotspotPerfStatus() featureStatus {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.available && !c.stopped && !c.toolsReady() {
+		st := c.savedStatusLocked()
+		st.Active, st.Available = false, false
+		if c.owned {
+			st.State, st.Detail = "restore_pending", perfNoRestoreTools
+		} else if st.State != "error" {
+			st.State, st.Detail = "unsupported", perfNoTools
+		}
+		return st
+	}
 	// While disabled there is no timer. A new AP or freshly online CPUs can
 	// make the switch available again without restarting the service.
 	if c.available && !c.stopped && !c.status.Enabled && (c.status.State == "off" || c.status.State == "unsupported") {
@@ -542,7 +590,11 @@ func (s *server) setHotspotPerfContext(request context.Context, enabled bool) er
 		default:
 		}
 	}()
-	if enabled && (!c.available || perfCluster(c.root) == "") {
+	if enabled && (!c.available || !c.toolsReady()) {
+		c.suspend("unsupported", perfNoTools)
+		return errors.New(c.status.Detail)
+	}
+	if enabled && perfCluster(c.root) == "" {
 		c.suspend("unsupported", "当前系统无法确认性能核组或调优能力")
 		return errors.New(c.status.Detail)
 	}
@@ -584,7 +636,10 @@ func (s *server) hotspotPerfLoop(stop <-chan struct{}) {
 		var tick <-chan time.Time
 		if c.status.Enabled && c.available && !c.suspended || c.owned {
 			delay := 15 * time.Second
-			if c.status.State == "error" || c.status.State == "unsupported" || c.status.State == "restore_pending" && !c.available {
+			// Give transient lock contention two prompt retries. A broken
+			// helper must not be relaunched every 15 seconds indefinitely.
+			if c.status.State == "error" || c.status.State == "unsupported" ||
+				c.status.State == "restore_pending" && (!c.status.Available || c.restoreFailures >= 3) {
 				delay = time.Minute
 			}
 			tick = time.After(delay)

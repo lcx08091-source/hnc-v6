@@ -81,6 +81,7 @@ func (r *perfRig) restart() {
 	c := newHotspotPerfController(r.dir)
 	c.root = filepath.Join(r.dir, "kernel")
 	c.available = true
+	c.toolsReady = func() bool { return true } // r.run uses the repository helper and a private PATH
 	c.temperature = func(*server) (float64, bool) { return r.temp, r.valid }
 	c.run = r.run
 	c.owned = c.hasRecords()
