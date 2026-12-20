@@ -118,3 +118,45 @@ func TestPuBootMarker630(t *testing.T) {
 		t.Fatalf("ledger: %v", d.Cell)
 	}
 }
+
+// 恢复上次失败的日账后，清理启动副本时如果出错，手机紧接着重启，
+// 较早的恢复副本不得回滚已保存的日账。
+func TestPuRebootDuringRepair630(t *testing.T) {
+	dir, e, _, _ := usageDual630(t)
+	rx := uint64(1)
+	e.env.readNetDev = func() ([]byte, error) { return fakeNetDev(map[string][2]uint64{"rmnet_data0": {rx, 0}}), nil }
+	date := calNow.Format("20060102")
+	sample := func(minutes int, count uint64) {
+		t.Helper()
+		at := calNow.Add(time.Duration(minutes) * time.Minute)
+		rx = count
+		if e.tick(at) == nil {
+			t.Fatal(e.lastErr)
+		}
+		e.flush(at)
+	}
+	sample(-2, 1+80*mib)
+	restoreDay := puBlockWrite630(t, puDayPath(dir, date))
+	sample(-1, 1+100*mib)
+	restoreDay()
+	restoreMarker := puBlockWrite630(t, puBootPath(dir))
+	sample(0, 1+128*mib)
+	restoreMarker()
+	if d, ok := puLoadDay(dir, date); !ok || d.Cell["2|B"][0] != 128*mib {
+		t.Fatal("retry didn't commit newer daily file")
+	}
+	if err := os.Rename(filepath.Join(dir, "run"), filepath.Join(dir, "old")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, "run"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	e.env.bootID = func() string { return "new-phone-boot" }
+	e = newPuEngine(dir, e.env)
+	sample(1, 8*mib)
+	if d, ok := puLoadDay(dir, date); !ok {
+		t.Fatal("missing daily ledger after reboot")
+	} else if d.Cell["2|B"][0] != 136*mib {
+		t.Fatalf("daily ledger after cold restart: %d, want 136 MiB", d.Cell["2|B"][0])
+	}
+}

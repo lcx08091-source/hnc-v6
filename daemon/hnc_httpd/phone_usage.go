@@ -265,6 +265,7 @@ type puHour struct {
 
 // puDay 一天的累计。所有 [2]uint64 都是 [rx, tx](hotspot 是客户端视角 [下载, 上传])。
 type puDay struct {
+	Checkpoint int64 `json:"checkpoint,omitempty"` // 与当次已提交计数一致，防止重放更旧的恢复副本
 	// 当日把未知桶整体转入一张卡时，记录去向与累计转入量。
 	// 归属条件保证只可能转给同一张卡，不能把已经校准过的字节当作新增。
 	MergedSlot  int                  `json:"merged_slot,omitempty"`

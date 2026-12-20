@@ -203,7 +203,7 @@ func TestPuCheckpointInvalid630(t *testing.T) {
 	dir, e, _, _ := usageDual630(t)
 	e.flush(calNow)
 	path := puStatePath(dir) + ".pending"
-	for _, bad := range []string{"{", `{"pending_days":[{"date":"../other"}]}`} {
+	for _, bad := range []string{"{", "null", `{"pending_days":[{"date":"../other"}]}`, `{"at":1790783940,"pending_days":[{"date":"../other"}]}`} {
 		if err := os.WriteFile(path, []byte(bad), 0600); err != nil {
 			t.Fatal(err)
 		}
