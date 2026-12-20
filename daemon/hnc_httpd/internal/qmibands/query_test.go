@@ -3,11 +3,13 @@ package qmibands
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"slices"
 	"syscall"
 	"testing"
+	"testing/cryptotest"
 	"testing/synctest"
 	"time"
 )
@@ -45,11 +47,33 @@ type datagram struct {
 	data string
 }
 
+// Both the scripted and guest servers check every request byte against the
+// fixed wire fixture except the nonzero ID, which must be echoed verbatim.
+func matchGET(request []byte, fixture string) (uint16, bool) {
+	want := wire(fixture)
+	if len(request) != 7 || len(want) != 7 {
+		return 0, false
+	}
+	copy(want[1:3], request[1:3])
+	id := binary.LittleEndian.Uint16(request[1:3])
+	return id, id != 0 && bytes.Equal(request, want)
+}
+
+func replyWithID(fixture string, id uint16) []byte {
+	reply := wire(fixture)
+	if len(reply) >= 3 {
+		binary.LittleEndian.PutUint16(reply[1:3], id)
+	}
+	return reply
+}
+
 type scriptedSocket struct {
 	t            *testing.T
 	sendQ, recvQ []datagram
 	closed       bool
 	cancel       context.CancelFunc
+	transaction  uint16
+	wrongID      bool
 }
 
 func (s *scriptedSocket) localNode() uint32 { return 1 }
@@ -62,8 +86,19 @@ func (s *scriptedSocket) close() {
 }
 
 func (s *scriptedSocket) send(addr endpoint, b []byte) error {
-	if s.closed || len(s.sendQ) == 0 || addr != s.sendQ[0].addr || !bytes.Equal(b, wire(s.sendQ[0].data)) {
+	if s.closed || len(s.sendQ) == 0 || addr != s.sendQ[0].addr {
 		s.t.Fatalf("unplanned send to %v: %x", addr, b)
+	}
+	want := s.sendQ[0].data
+	if addr == nsAddr {
+		if !bytes.Equal(b, wire(want)) {
+			s.t.Fatalf("unexpected lookup: %x", b)
+		}
+	} else {
+		var ok bool
+		if s.transaction, ok = matchGET(b, want); !ok {
+			s.t.Fatalf("unexpected GET: %x", b)
+		}
 	}
 	s.sendQ = s.sendQ[1:]
 	return nil
@@ -81,6 +116,13 @@ func (s *scriptedSocket) receive(ctx context.Context) (endpoint, []byte, error) 
 	s.recvQ = s.recvQ[1:]
 	if len(s.recvQ) == 0 && s.cancel != nil {
 		s.cancel()
+	}
+	if next.addr != nsAddr && s.transaction != 0 {
+		id := s.transaction
+		if s.wrongID {
+			id = id%65535 + 1
+		}
+		return next.addr, replyWithID(next.data, id), nil
 	}
 	return next.addr, wire(next.data), nil
 }
@@ -158,8 +200,125 @@ func TestRejectUnknownDestinations(t *testing.T) {
 			}
 		})
 	}
-	if _, _, err := readService(t.Context(), nil, 9, 0, false); !errors.Is(err, errMalformed) {
-		t.Fatal("unplanned service permitted")
+	for _, id := range []uint32{9, nas} {
+		if _, _, err := readService(t.Context(), nil, id, endpoint{}); !errors.Is(err, errMalformed) {
+			t.Fatal("unplanned service or NAS without a prior DMS permitted")
+		}
+	}
+}
+
+func TestRejectControlAliasesAndReusedPort(t *testing.T) {
+	for _, tc := range []struct {
+		name, dmsNotice, nasNotice string
+		want                       State
+	}{
+		{"DMS v2 control", "04000000020000000100000007000000feff0000", "", Invalid},
+		{"DMS legacy control", "04000000020000000100000007000000ffff0000", "", Invalid},
+		{"NAS v2 control", "", "04000000030000000100000007000000feff0000", Invalid},
+		{"NAS legacy control", "", "04000000030000000100000007000000ffff0000", Invalid},
+		{"NAS on previous DMS port", "", "0400000003000000010000000700000019000000", Ambiguous},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, notice := dmsOnly(t), tc.dmsNotice
+			var scripts []*scriptedSocket
+			if tc.nasNotice != "" {
+				scripts = append(scripts, s)
+				s, notice = nasOnly(t), tc.nasNotice
+			}
+			s.sendQ = s.sendQ[:1] // Only the name lookup is allowed.
+			s.recvQ = []datagram{{nsAddr, notice}}
+			got := runScript(t, t.Context(), append(scripts, s)...)
+			if tc.dmsNotice != "" {
+				if got.Hardware != tc.want || got.Policy != Unavailable {
+					t.Fatal(got)
+				}
+			} else if got.Hardware != Observed || got.Policy != tc.want || got.LTEPolicy || got.SAPolicy || got.NSAPolicy {
+				t.Fatal(got)
+			}
+		})
+	}
+}
+
+type lateListing struct{ *scriptedSocket }
+
+func (s lateListing) receive(ctx context.Context) (endpoint, []byte, error) {
+	// The final 80 ms socket receive can return after the context expired.
+	time.Sleep(3010 * time.Millisecond)
+	return s.scriptedSocket.receive(ctx)
+}
+
+func TestLateLookup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := dmsOnly(t)
+		s.sendQ = s.sendQ[:1]
+		s.recvQ = []datagram{{nsAddr, endList}}
+		got := inspect(t.Context(), func() (transport, error) { return lateListing{s}, nil })
+		if !s.closed || got.Hardware != Timeout || got.Policy != Unavailable {
+			t.Errorf("expired listing reported as a service result: %+v", got)
+		}
+	})
+}
+
+func TestCancelledOpen(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	s := &scriptedSocket{t: t}
+	got := inspect(ctx, func() (transport, error) {
+		cancel()
+		return s, nil
+	})
+	if !s.closed || got.Hardware != Unavailable || got.Policy != Unavailable {
+		t.Fatal(got)
+	}
+}
+
+func TestFreshTransactionPerRequest(t *testing.T) {
+	// Reproducible entropy for the scripted peers only. A single pair of
+	// random 16-bit transactions can collide, so do not require uniqueness.
+	cryptotest.SetGlobalRandom(t, 630)
+	dmsIDs, nasIDs := map[uint16]bool{}, map[uint16]bool{}
+	for range 5 {
+		d, n := dmsOnly(t), nasOnly(t)
+		if r := runScript(t, t.Context(), d, n); r.Hardware != Observed || r.Policy != Observed {
+			t.Fatal(r)
+		}
+		dmsIDs[d.transaction], nasIDs[n.transaction] = true, true
+	}
+	if dmsIDs[0] || nasIDs[0] || len(dmsIDs) < 2 || len(nasIDs) < 2 {
+		t.Fatal("zero or fixed transaction ID")
+	}
+}
+
+func TestTransactionCorrelation(t *testing.T) {
+	// Fixed success and mismatch cases do not use the simulated echo path.
+	for _, c := range []struct {
+		packet string
+		msg    uint16
+	}{
+		{dmsOK, getBands}, {nasOK, getPolicy},
+	} {
+		if _, err := response(wire(c.packet), c.msg, 1); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := response(wire(c.packet), c.msg, 2); !errors.Is(err, errMalformed) {
+			t.Fatal("stale transaction accepted")
+		}
+		if _, err := response(wire("020000"+c.packet[6:]), c.msg, 0); !errors.Is(err, errMalformed) {
+			t.Fatal("zero transaction accepted")
+		}
+		if _, err := response(wire("023412"+c.packet[6:]), c.msg, 0x1234); err != nil {
+			t.Fatalf("16-bit little-endian ID: %v", err)
+		}
+	}
+	d := dmsOnly(t)
+	d.wrongID = true
+	if got := runScript(t, t.Context(), d); got.Hardware != Invalid || got.Policy != Unavailable || len(got.LTE)+len(got.NR) != 0 {
+		t.Fatal("wrong DMS transaction accepted", got)
+	}
+	n := nasOnly(t)
+	n.wrongID = true
+	if got := runScript(t, t.Context(), dmsOnly(t), n); got.Hardware != Observed || got.Policy != Invalid || got.LTEPolicy {
+		t.Fatal("wrong NAS transaction accepted", got)
 	}
 }
 
@@ -170,7 +329,6 @@ func TestReplyChecks(t *testing.T) {
 		want  State
 	}{
 		{"source", datagram{nasAddr, dmsOK}, Invalid},
-		{"transaction", datagram{dmsAddr, "020200" + dmsOK[6:]}, Invalid},
 		{"indication", datagram{dmsAddr, "04" + dmsOK[2:]}, Invalid},
 		{"wrong id", datagram{dmsAddr, nasOK}, Invalid},
 		{"overlong", datagram{dmsAddr, dmsOK + "00"}, Invalid},
@@ -257,7 +415,7 @@ func FuzzBandReplies(f *testing.F) {
 	}
 	f.Fuzz(func(t *testing.T, data []byte) {
 		for _, msg := range []uint16{getBands, getPolicy} {
-			v, err := response(data, msg)
+			v, err := response(data, msg, 1)
 			if err != nil {
 				continue
 			}

@@ -7,6 +7,7 @@ package qmibands
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/binary"
 	"errors"
 	"slices"
@@ -95,7 +96,7 @@ func inspect(ctx context.Context, open func() (transport, error)) Report {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	r := Report{Hardware: Unavailable, Policy: Unavailable}
-	dmsTLVs, node, err := readService(ctx, open, dms, 0, false)
+	dmsTLVs, dmsPeer, err := readService(ctx, open, dms, endpoint{})
 	if err == nil {
 		r.LTE, r.NR, err = readHardware(dmsTLVs)
 	}
@@ -103,7 +104,7 @@ func inspect(ctx context.Context, open func() (transport, error)) Report {
 	if err != nil {
 		return r
 	}
-	nasTLVs, _, err := readService(ctx, open, nas, node, true)
+	nasTLVs, _, err := readService(ctx, open, nas, dmsPeer)
 	if err == nil {
 		r.LTEPolicy, r.SAPolicy, r.NSAPolicy, err = readPolicy(nasTLVs)
 	}
@@ -112,47 +113,78 @@ func inspect(ctx context.Context, open func() (transport, error)) Report {
 }
 
 const (
-	controlPort uint32 = 0xfffffffe
-	newServer   uint32 = 4
-	newLookup   uint32 = 10
+	controlPort       uint32 = 0xfffffffe
+	controlPortV2     uint32 = 0xfffe
+	controlPortLegacy uint32 = 0xffff
+	newServer         uint32 = 4
+	newLookup         uint32 = 10
 )
 
+// A local QRTR address can be reused after a timed-out helper exits. A
+// fresh nonzero transaction ID reduces the chance of accepting a late reply
+// to the same GET from the same service on a subsequent request.
+func newTransaction() uint16 {
+	var b [2]byte
+	for {
+		rand.Read(b[:])
+		if id := binary.LittleEndian.Uint16(b[:]); id != 0 {
+			return id
+		}
+	}
+}
+
+// The kernel receive timeout can extend beyond the request deadline. Check
+// again before interpreting even an empty lookup or a service removal.
+func receive(ctx context.Context, conn transport) (endpoint, []byte, error) {
+	addr, b, err := conn.receive(ctx)
+	if stopped := ctx.Err(); stopped != nil {
+		return endpoint{}, nil, stopped
+	}
+	return addr, b, err
+}
+
 // One socket per service, closed before the next lookup. The service must
-// be unique, remote, and (for NAS) on the same modem node as DMS. Never pick
-// an arbitrary instance as the default data subscription.
-func readService(ctx context.Context, open func() (transport, error), service, node uint32, sameNode bool) (map[byte][]byte, uint32, error) {
+// be unique, remote, and (for NAS) on the same node but a distinct port.
+// Linux QRTR replaces a service registered at an occupied node and port.
+func readService(ctx context.Context, open func() (transport, error), service uint32, dmsPeer endpoint) (map[byte][]byte, endpoint, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, 0, err
+		return nil, endpoint{}, err
 	}
 	var msg uint16
 	switch service {
 	case dms:
 		msg = getBands
 	case nas:
+		if dmsPeer.port == 0 {
+			return nil, endpoint{}, errMalformed
+		}
 		msg = getPolicy
 	default:
-		return nil, 0, errMalformed
+		return nil, endpoint{}, errMalformed
 	}
 	conn, err := open()
 	if err != nil {
-		return nil, 0, err
+		return nil, endpoint{}, err
 	}
 	defer conn.close()
 	ns := endpoint{conn.localNode(), controlPort}
 	var lookup [20]byte
 	binary.LittleEndian.PutUint32(lookup[:], newLookup)
 	binary.LittleEndian.PutUint32(lookup[4:], service)
+	if err := ctx.Err(); err != nil {
+		return nil, endpoint{}, err
+	}
 	if err = conn.send(ns, lookup[:]); err != nil {
-		return nil, 0, err
+		return nil, endpoint{}, err
 	}
 	var target endpoint
 	for {
-		addr, b, err := conn.receive(ctx)
+		addr, b, err := receive(ctx, conn)
 		if err != nil {
-			return nil, 0, err
+			return nil, endpoint{}, err
 		}
 		if addr != ns || len(b) != 20 || binary.LittleEndian.Uint32(b) != newServer {
-			return nil, 0, errMalformed
+			return nil, endpoint{}, errMalformed
 		}
 		id := binary.LittleEndian.Uint32(b[4:])
 		instance := binary.LittleEndian.Uint32(b[8:])
@@ -160,42 +192,43 @@ func readService(ctx context.Context, open func() (transport, error), service, n
 		if id == 0 && instance == 0 && srv == (endpoint{}) {
 			break
 		}
-		if id != service || srv.node == ^uint32(0) || srv.port == 0 || srv.port >= controlPort {
-			return nil, 0, errMalformed
+		if id != service || srv.node == ^uint32(0) || srv.port == 0 || srv.port >= controlPort ||
+			srv.port == controlPortV2 || srv.port == controlPortLegacy {
+			return nil, endpoint{}, errMalformed
 		}
-		if srv.node == ns.node || target.port != 0 || sameNode && srv.node != node {
-			return nil, 0, errAmbiguous
+		if srv.node == ns.node || target.port != 0 || service == nas && (srv.node != dmsPeer.node || srv == dmsPeer) {
+			return nil, endpoint{}, errAmbiguous
 		}
 		target = srv
 	}
 	if target.port == 0 {
-		return nil, 0, errMissing
+		return nil, endpoint{}, errMissing
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, 0, err
-	}
-	// A private fresh socket needs one transaction (ID 1), no input TLVs.
-	req := [7]byte{0, 1, 0}
+	// One GET with no input TLVs. Never retry a failed or late transaction.
+	var req [7]byte
+	transaction := newTransaction()
+	binary.LittleEndian.PutUint16(req[1:], transaction)
 	binary.LittleEndian.PutUint16(req[3:], msg)
-	if err := conn.send(target, req[:]); err != nil {
-		return nil, 0, err
-	}
-	addr, data, err := conn.receive(ctx)
-	if err != nil {
-		return nil, 0, err
-	}
 	if err := ctx.Err(); err != nil {
-		return nil, 0, err
+		return nil, endpoint{}, err
+	}
+	if err := conn.send(target, req[:]); err != nil {
+		return nil, endpoint{}, err
+	}
+	addr, data, err := receive(ctx, conn)
+	if err != nil {
+		return nil, endpoint{}, err
 	}
 	if addr != target {
-		return nil, 0, errMalformed
+		return nil, endpoint{}, errMalformed
 	}
-	values, err := response(data, msg)
-	return values, target.node, err
+	values, err := response(data, msg, transaction)
+	return values, target, err
 }
 
-func response(b []byte, msg uint16) (map[byte][]byte, error) {
-	if len(b) < 7 || len(b) > maxDatagram || b[0] != 2 || binary.LittleEndian.Uint16(b[1:]) != 1 ||
+func response(b []byte, msg, transaction uint16) (map[byte][]byte, error) {
+	if len(b) < 7 || len(b) > maxDatagram || b[0] != 2 ||
+		transaction == 0 || binary.LittleEndian.Uint16(b[1:]) != transaction ||
 		binary.LittleEndian.Uint16(b[3:]) != msg || int(binary.LittleEndian.Uint16(b[5:])) != len(b)-7 {
 		return nil, errMalformed
 	}

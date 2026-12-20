@@ -3,7 +3,6 @@
 package qmibands
 
 import (
-	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -76,11 +75,12 @@ func guestServe(ctx context.Context, s transport, request, response string, coun
 		if src.port == controlPort && len(b) == 20 && binary.LittleEndian.Uint32(b) == 6 {
 			continue // local kernel DEL_CLIENT notifications
 		}
-		if src.node != s.localNode() || src.port >= controlPort || !bytes.Equal(b, wire(request)) {
+		id, ok := matchGET(b, request)
+		if src.node != s.localNode() || src.port >= controlPort || !ok {
 			done <- fmt.Errorf("unexpected request %x from %v for %s", b, src, request)
 			return
 		}
-		if err = s.send(src, wire(response)); err != nil {
+		if err = s.send(src, replyWithID(response, id)); err != nil {
 			done <- fmt.Errorf("server %s: %w", request, err)
 			return
 		}
