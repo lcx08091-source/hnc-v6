@@ -305,18 +305,28 @@ func puLegacyDayPath(hncDir, date string) string {
 	return filepath.Join(hncDir, "run", "phone_usage."+date+".json")
 }
 
+func puDecodeDay(b []byte, date string) *puDay {
+	var d *puDay
+	if json.Unmarshal(b, &d) != nil || d == nil || (d.Date != "" && d.Date != date) || (d.Date == "" && d.Cell == nil) {
+		return nil
+	}
+	d.normalize(date)
+	return d
+}
+
+// 返回日账与是否已存在。缺文件才建立空日账。不可读、损坏或串日时
+// 返回 nil，禁止覆盖原文件或回退到可能更旧的 run 副本。
 func puLoadDay(hncDir, date string) (*puDay, bool) {
 	for _, p := range []string{puDayPath(hncDir, date), puLegacyDayPath(hncDir, date)} {
 		b, err := os.ReadFile(p)
+		if os.IsNotExist(err) {
+			continue
+		}
 		if err != nil {
-			continue
+			return nil, false
 		}
-		var d puDay
-		if json.Unmarshal(b, &d) != nil {
-			continue
-		}
-		d.normalize(date)
-		return &d, true
+		d := puDecodeDay(b, date)
+		return d, d != nil
 	}
 	return newPuDay(date), false
 }
@@ -368,16 +378,6 @@ func puSaveDay(hncDir string, d *puDay) error {
 	return puWriteAtomic(puDayPath(hncDir, d.Date), b)
 }
 
-func puReadDaysFromDisk(hncDir string, from, to time.Time) []*puDay {
-	var out []*puDay
-	for t := puMidnight(from); !t.After(to); t = tzlocal.DayStart(t, 1) {
-		if d, ok := puLoadDay(hncDir, t.Format("20060102")); ok {
-			out = append(out, d)
-		}
-	}
-	return out
-}
-
 func puIsAllDigits8(s string) bool {
 	if len(s) != 8 {
 		return false
@@ -420,19 +420,14 @@ func puMigrateLegacyRunDays(hncDir, cutDate string) {
 			continue
 		}
 		dst := filepath.Join(dataDir, n)
-		if dstBytes, err := os.ReadFile(dst); err == nil {
-			var existing puDay
-			if json.Unmarshal(dstBytes, &existing) == nil {
+		if dstBytes, err := os.ReadFile(dst); !os.IsNotExist(err) {
+			if err == nil && puDecodeDay(dstBytes, date) != nil {
 				_ = os.Remove(src)
-				continue
 			}
-		}
-		srcBytes, err := os.ReadFile(src)
-		if err != nil {
 			continue
 		}
-		var parsed puDay
-		if json.Unmarshal(srcBytes, &parsed) != nil {
+		srcBytes, err := os.ReadFile(src)
+		if err != nil || puDecodeDay(srcBytes, date) == nil {
 			continue
 		}
 		if puWriteAtomic(dst, srcBytes) == nil {
@@ -681,18 +676,16 @@ func puSlotBytesForDays(hncDir string, days []*puDay, cycStart, now time.Time, s
 }
 
 // puSlotBytesBetweenDays 计算左闭右开整日窗口 [dStart, dEndExcl) 内某物理卡槽的 HNC 累计蜂窝字节数。
-func puSlotBytesBetweenDays(hncDir string, slotNum int, dStart, dEndExcl, cycStart, now time.Time) uint64 {
+func puSlotBytesBetweenDays(hncDir string, slotNum int, dStart, dEndExcl, cycStart, now time.Time) (uint64, error) {
 	if !dStart.Before(dEndExcl) || slotNum <= 0 {
-		return 0
+		return 0, nil
 	}
 	startStr := dStart.Format("20060102")
 	endStr := dEndExcl.Format("20060102")
 	inclusiveEnd := dEndExcl.Add(-time.Second)
-	var rawDays []*puDay
-	if eng := activePhoneUsage(hncDir); eng != nil {
-		rawDays = eng.days(dStart, inclusiveEnd)
-	} else {
-		rawDays = puReadDaysFromDisk(hncDir, dStart, inclusiveEnd)
+	rawDays, err := puReadDays(hncDir, activePhoneUsage(hncDir), dStart, inclusiveEnd)
+	if err != nil {
+		return 0, err
 	}
 	filtered := make([]*puDay, 0, len(rawDays))
 	for _, d := range rawDays {
@@ -700,15 +693,15 @@ func puSlotBytesBetweenDays(hncDir string, slotNum int, dStart, dEndExcl, cycSta
 			filtered = append(filtered, d)
 		}
 	}
-	return puSlotBytesForDays(hncDir, filtered, cycStart, now, slotNum)
+	return puSlotBytesForDays(hncDir, filtered, cycStart, now, slotNum), nil
 }
 
 // puMigrateCycleAnchors 在计费日变更或账期推进时逐卡审视现有手动校准锚点:
 // 仅淘汰 AnchorAt < newCycStart 的过期锚点; 当前新账期内仍然有效的锚点保留 AnchorGB, 重算 AnchorBase 并同步更新 AnchorCycle。
-func puMigrateCycleAnchors(hncDir string, c *puConfig, prevCycleStr string, newCycStart, now time.Time) {
+func puMigrateCycleAnchors(hncDir string, c *puConfig, prevCycleStr string, newCycStart, now time.Time) error {
 	newCycStr := newCycStart.Format("20060102")
 	if prevCycleStr == newCycStr {
-		return
+		return nil
 	}
 	newStartUnix := newCycStart.Unix()
 	oldCycStart, hasOldStart := calDayTime(prevCycleStr, now.Location())
@@ -744,19 +737,23 @@ func puMigrateCycleAnchors(hncDir string, c *puConfig, prevCycleStr string, newC
 		oldBase := c.AnchorBase[slot]
 		if hasOldStart {
 			if newCycStart.After(oldCycStart) {
-				diff := puSlotBytesBetweenDays(hncDir, slotNum, oldCycStart, newCycStart, newCycStart, now)
+				diff, err := puSlotBytesBetweenDays(hncDir, slotNum, oldCycStart, newCycStart, newCycStart, now)
+				if err != nil {
+					return err
+				}
 				c.AnchorBase[slot] = puSub(oldBase, diff)
 			} else if newCycStart.Before(oldCycStart) {
-				diff := puSlotBytesBetweenDays(hncDir, slotNum, newCycStart, oldCycStart, newCycStart, now)
+				diff, err := puSlotBytesBetweenDays(hncDir, slotNum, newCycStart, oldCycStart, newCycStart, now)
+				if err != nil {
+					return err
+				}
 				c.AnchorBase[slot] = oldBase + diff
 			}
 		} else {
 			anchorTime := time.Unix(anchorAt, 0).In(now.Location())
-			var days []*puDay
-			if eng := activePhoneUsage(hncDir); eng != nil {
-				days = eng.days(newCycStart, anchorTime)
-			} else {
-				days = puReadDaysFromDisk(hncDir, newCycStart, anchorTime)
+			days, err := puReadDays(hncDir, activePhoneUsage(hncDir), newCycStart, anchorTime)
+			if err != nil {
+				return err
 			}
 			c.AnchorBase[slot] = puSlotBytesForDays(hncDir, days, newCycStart, now, slotNum)
 		}
@@ -767,6 +764,7 @@ func puMigrateCycleAnchors(hncDir string, c *puConfig, prevCycleStr string, newC
 	if len(c.AnchorGB) > 0 || prevCycleStr != "" {
 		c.AnchorCycle = newCycStr
 	}
+	return nil
 }
 
 func actionPhoneUsageSetAt(hncDir string, p map[string]string, now time.Time) actionResp {
@@ -859,12 +857,15 @@ func actionPhoneUsageSetAt(hncDir string, p map[string]string, now time.Time) ac
 			if err := eng.persist(now); err != nil {
 				return actionResp{Error: "usage_unavailable", Detail: "流量账单保存失败，未更改配置，请检查存储后重试"}
 			}
-			cycDays = eng.days(cycStart, now)
-		} else {
-			cycDays = puReadDaysFromDisk(hncDir, cycStart, now)
+		}
+		cycDays, err = puReadDays(hncDir, activePhoneUsage(hncDir), cycStart, now)
+		if err != nil {
+			return actionResp{Error: "usage_unavailable", Detail: err.Error()}
 		}
 	}
-	puMigrateCycleAnchors(hncDir, &c, prevCycleStr, cycStart, now)
+	if err := puMigrateCycleAnchors(hncDir, &c, prevCycleStr, cycStart, now); err != nil {
+		return actionResp{Error: "usage_unavailable", Detail: err.Error()}
+	}
 
 	for slot, key := range map[string]string{"1": "anchor_sim1_gb", "2": "anchor_sim2_gb"} {
 		if v, ok := p[key]; ok {
@@ -1364,7 +1365,6 @@ func (e *puEngine) tickSample(now time.Time, manual bool) map[string][2]uint64 {
 		return nil
 	}
 	deltas, next := puStepCounters(e.prev, cur, e.baseline)
-	e.prev, e.baseline = next, true
 
 	e.lastHS = hs
 	var ifs []puIfaceInfo
@@ -1404,6 +1404,7 @@ func (e *puEngine) tickSample(now time.Time, manual bool) map[string][2]uint64 {
 	maxSlots := e.effMaxSlotsLocked()
 	date := now.Format("20060102")
 	if cell == ([2]uint64{}) && wifi == ([2]uint64{}) && hsClient == ([2]uint64{}) {
+		e.prev, e.baseline = next, true
 		if e.day != nil && e.day.Date == date && e.sim.Slot >= 1 {
 			if puReconcileDayUnknownSIMWithCal(e.day, e.sim, maxSlots, calRes) {
 				e.dirty = true
@@ -1414,6 +1415,18 @@ func (e *puEngine) tickSample(now time.Time, manual bool) map[string][2]uint64 {
 	}
 
 	if e.day == nil || e.day.Date != date {
+		pd := e.pendingDays[date]
+		var day *puDay
+		if pd != nil {
+			day = pd.clone()
+		} else {
+			day, _ = puLoadDay(e.hncDir, date)
+			if day == nil {
+				e.lastErr = date + " 流量账单不可读，已保留原文件和采样基线"
+				e.mu.Unlock()
+				return nil
+			}
+		}
 		if e.day != nil && e.dirty {
 			if e.pendingDays == nil {
 				e.pendingDays = map[string]*puDay{}
@@ -1432,14 +1445,9 @@ func (e *puEngine) tickSample(now time.Time, manual bool) map[string][2]uint64 {
 				}
 			}
 		}
-		if pd, ok := e.pendingDays[date]; ok && pd != nil {
-			e.day = pd.clone()
-			e.dirty = true
-		} else {
-			e.day, _ = puLoadDay(e.hncDir, date)
-			e.dirty = false
-		}
+		e.day, e.dirty = day, pd != nil
 	}
+	e.prev, e.baseline = next, true
 	d := e.day
 	if cell != ([2]uint64{}) {
 		curSIM := e.sim
@@ -1532,41 +1540,54 @@ func reflectDayEqual(a, b *puDay) bool {
 }
 
 // days 读 [from, to] 每天(含), 今天及尚未成功落盘的跨零点脏天优先取内存里的最新值。缺失的天跳过。
-func (e *puEngine) days(from, to time.Time) []*puDay {
+func (e *puEngine) days(from, to time.Time) ([]*puDay, error) {
+	return puReadDays(e.hncDir, e, from, to)
+}
+
+func puReadDays(hncDir string, e *puEngine, from, to time.Time) ([]*puDay, error) {
 	var out []*puDay
 	for t := puMidnight(from); !t.After(to); t = tzlocal.DayStart(t, 1) {
 		date := t.Format("20060102")
-		e.mu.Lock()
 		var d *puDay
-		if e.day != nil && e.day.Date == date {
-			d = e.day.clone()
-		} else if pd := e.pendingDays[date]; pd != nil {
-			d = pd.clone()
+		if e != nil {
+			e.mu.Lock()
+			if e.day != nil && e.day.Date == date {
+				d = e.day.clone()
+			} else if pd := e.pendingDays[date]; pd != nil {
+				d = pd.clone()
+			}
+			e.mu.Unlock()
 		}
-		e.mu.Unlock()
 		if d == nil {
 			var ok bool
-			if d, ok = puLoadDay(e.hncDir, date); !ok {
+			d, ok = puLoadDay(hncDir, date)
+			if d == nil {
+				return nil, fmt.Errorf("%s 流量账单不可读，请保留原文件并检查存储", date)
+			}
+			if !ok {
 				continue
 			}
 		}
 		out = append(out, d)
 	}
-	return out
+	return out, nil
 }
 
 // daysWithSim = days, 再把模拟热点流量叠加到今天那天(副本)上: 热点 += 模拟字节,
 // 上游按蜂窝算(蜂窝 += 同样字节, 记给当前默认数据卡, hotspot_via.cell += ), 本机不变。
 // 返回叠加的合计(客户端视角)与是否叠加过。
-func (e *puEngine) daysWithSim(from, to, now time.Time) ([]*puDay, [2]uint64, bool) {
-	days := e.days(from, to)
+func (e *puEngine) daysWithSim(from, to, now time.Time) ([]*puDay, [2]uint64, bool, error) {
+	days, err := e.days(from, to)
 	var tot [2]uint64
+	if err != nil {
+		return nil, tot, false, err
+	}
 	if e.env.simHotspot == nil || now.Before(puMidnight(from)) || now.After(to) {
-		return days, tot, false
+		return days, tot, false, nil
 	}
 	hours, ok := e.env.simHotspot(now)
 	if !ok {
-		return days, tot, false
+		return days, tot, false, nil
 	}
 	date := now.Format("20060102")
 	var today *puDay
@@ -1602,7 +1623,7 @@ func (e *puEngine) daysWithSim(from, to, now time.Time) ([]*puDay, [2]uint64, bo
 		puAdd2(&x.Cell, v)
 	}
 	if tot == ([2]uint64{}) {
-		return days, tot, true
+		return days, tot, true, nil
 	}
 	puAdd2(&today.Hotspot, tot)
 	c := today.Cell[key]
@@ -1611,7 +1632,7 @@ func (e *puEngine) daysWithSim(from, to, now time.Time) ([]*puDay, [2]uint64, bo
 	via := today.HsVia[puClassCell]
 	puAdd2(&via, tot)
 	today.HsVia[puClassCell] = via
-	return days, tot, true
+	return days, tot, true, nil
 }
 
 // ─── 聚合与未知卡确定性归并 ────────────────────────────────────────
@@ -1843,7 +1864,10 @@ func (e *puEngine) checkAlerts(now time.Time) int {
 		return 0
 	}
 	start := puCycleStart(now, cfg.BillingDay)
-	cycleDays := e.days(start, now)
+	cycleDays, err := e.days(start, now)
+	if err != nil {
+		return 0
+	}
 	used := puAggSIM(cycleDays)
 
 	maxSlots, presentSlots, slotsKnown := e.simTopologySnapshot()
@@ -1949,7 +1973,10 @@ func (e *puEngine) report(period string, now time.Time) map[string]interface{} {
 		return map[string]any{"ok": false, "error": "config_unavailable", "detail": "本机流量配置损坏或不可读，请修复后重试"}
 	}
 	period, since := puPeriodStart(period, now, cfg.BillingDay)
-	days, simTot, simIncluded := e.daysWithSim(since, now, now)
+	days, simTot, simIncluded, err := e.daysWithSim(since, now, now)
+	if err != nil {
+		return map[string]any{"ok": false, "error": "usage_unavailable", "detail": err.Error()}
+	}
 
 	var cell, wifi, hs, local [2]uint64
 	type dayRow struct {
@@ -1993,7 +2020,10 @@ func (e *puEngine) report(period string, now time.Time) map[string]interface{} {
 	agg := puAggSIM(days)
 	cycAgg, cycDays := agg, days
 	if period != "cycle" {
-		cycDays, _, _ = e.daysWithSim(cycleStart, now, now)
+		cycDays, _, _, err = e.daysWithSim(cycleStart, now, now)
+		if err != nil {
+			return map[string]any{"ok": false, "error": "usage_unavailable", "detail": err.Error()}
+		}
 		cycAgg = puAggSIM(cycDays)
 	}
 

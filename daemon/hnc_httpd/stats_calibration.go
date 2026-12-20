@@ -1033,11 +1033,22 @@ func (c *calibrator) check(now time.Time, pu *puEngine) {
 	cfg := puLoadConfig(c.hncDir)
 	mode := cfg.netstatsMode()
 	cycleStart := puCycleStart(now, cfg.BillingDay)
+	var days []*puDay
+	reason := ""
 	if mode == "off" {
+		reason = "disabled"
+	} else if pu != nil {
+		var err error
+		days, err = pu.days(cycleStart, now)
+		if err != nil {
+			reason = "local_ledger_unavailable"
+		}
+	}
+	if reason != "" {
 		res := calResult{
 			Source:            "netstats",
 			Status:            "unavailable",
-			Reason:            "disabled",
+			Reason:            reason,
 			CheckedAt:         now.Unix(),
 			CycleStart:        cycleStart.Unix(),
 			NetstatsCellBySim: []calCellSim{},
@@ -1078,9 +1089,7 @@ func (c *calibrator) check(now time.Time, pu *puEngine) {
 	if c.env.bootTime != nil {
 		in.BootTime = c.env.bootTime()
 	}
-	if pu != nil {
-		in.Days = pu.days(cycleStart, now)
-	}
+	in.Days = days
 	in.Earliest = calEarliestDay(c.hncDir)
 	res := calCompute(in)
 	if res.NetstatsOK {

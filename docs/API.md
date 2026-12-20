@@ -1792,6 +1792,7 @@ GET `/api/sim`(仅 GET,其他方法 405):
 - 日账存储在 `data/phone_usage.YYYYMMDD.json`，保留 400 天，兼容旧版 `run/` 日账。配置文件为 `data/phone_usage_config.json`。
 - `run/phone_usage_state.json` 存接口计数和告警去重信息。提交时先把当次计数与有变化的日账写到同目录的 `.pending` 临时状态，再逐日替换，最后改名。进程重启优先恢复未完成的提交。
 - 当 `run/` 由内存盘提供，重启手机会清空它。另在 `data/phone_usage_boot.json` 保存启动标识与套餐提醒去重记录。若日账更新失败且仍可写入该文件，会暂存未提交的日账，成功重试后移除暂存内容。两次启动标识都可读且不同时，计入开机到首轮采样间的用量。首次安装只建立基线。存储全盘不可写或突然断电时，无法保证找回未落盘数据。
+- 读取所选时段或当前账期时，遇到无法读取、内容损坏或日期不符的日账，接口返回 HTTP 503 和 `usage_unavailable`。对账暂停，原因标为 `local_ledger_unavailable`。账期不完整时不会据此触发套餐告警或写入校准。请先保留原件，检查存储并从同一天的可信备份恢复。若接口计数仍连续，当天后续采样可补回期间增量。
 - Query:`period=cycle|month|today|7d|30d`(默认 `cycle` = 当前计费周期;其它值 → 400 `{"error":"period must be cycle|month|today|7d|30d"}`)。
 
 ```json

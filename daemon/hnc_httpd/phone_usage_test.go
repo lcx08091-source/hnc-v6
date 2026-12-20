@@ -845,7 +845,10 @@ func TestPhoneUsageLockFreeSubprocessAndPendingDaysRetry(t *testing.T) {
 		}
 	}
 	// 即使未落盘, 内存查询 days 仍能完整读出昨日 20260930 的 4096+2048 字节
-	gotDays := eng.days(tDay1, tDay2)
+	gotDays, readErr := eng.days(tDay1, tDay2)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
 	if len(gotDays) != 2 || gotDays[0].Date != "20260930" || gotDays[0].Cell["1|中国联通"] != ([2]uint64{4096, 2048}) {
 		t.Fatalf("pendingDays lost across midnight write failure: %+v", gotDays)
 	}

@@ -279,7 +279,11 @@ func TestCalendar620SkippedDay(t *testing.T) {
 		}
 	}
 	e := &puEngine{hncDir: dir}
-	for _, days := range [][]*puDay{puReadDaysFromDisk(dir, from, to), e.days(from, to)} {
+	for _, reader := range []*puEngine{nil, e} {
+		days, err := puReadDays(dir, reader, from, to)
+		if err != nil {
+			t.Fatal(err)
+		}
 		if len(days) != 2 || days[0].Date != "20111229" || days[1].Date != "20111231" {
 			t.Errorf("跨跳日读取本地账单 %v", days)
 		}
@@ -322,7 +326,9 @@ func TestCalendar620Anchor(t *testing.T) {
 			}
 		}
 		c := puConfig{AnchorGB: map[string]float64{"1": 1}, AnchorBase: map[string]uint64{"1": 1000}, AnchorAt: map[string]int64{"1": end.Add(10 * time.Minute).Unix()}}
-		puMigrateCycleAnchors(dir, &c, first.Format("20060102"), end, end.Add(time.Hour))
+		if err := puMigrateCycleAnchors(dir, &c, first.Format("20060102"), end, end.Add(time.Hour)); err != nil {
+			t.Fatal(err)
+		}
 		if got := c.AnchorBase["1"]; got != 997 {
 			t.Errorf("计费日后移一天，手动校准锚点基准 %d，预期仅扣除 3 B 后为 997 B", got)
 		}

@@ -5,6 +5,7 @@
 /* ═══ 本月流量 —— 与系统 NetworkStats 对账 ═══ */
 var CAL_R = {
   disabled: '未对账（仅 HNC）', pending: '对账中', cycle_changed: '计费周期刚切换',
+  local_ledger_unavailable: '本机账单不可读，已暂停对账',
   netstats_incomplete_cycle: '系统统计未覆盖本账期', netstats_parse_failed: '系统统计读取不完整'
 };
 function calHtml(r) {
