@@ -38,7 +38,7 @@ function ensureVectorScript() {
     if (S.pendingVectorSync) {
       var snapshot = S.pendingVectorSync;
       delete S.pendingVectorSync;
-      v6IngestVectorSync(snapshot);
+      v6IngestVectorSync(snapshot, S.pendingVectorHotspotRev);
     }
     if (backgroundReadsAllowed()) v6BootInit();
     if (S.page === 'devices') v6RefreshDevicesBannerDom();
@@ -3125,7 +3125,7 @@ function invalidateDpiSession(reason) {
   delete S.pendingVectorSync;
   invalidateReportReads();
   (S.devices || []).forEach(clearDeviceActivity);
-  resetConnectionReads();
+  resetConnectionReads(null, true);
   S.devRefreshPending = (S.devRefreshPending || 0) + 1;
   var timeline = $('#fgtl-body');
   if (timeline) { timeline.style.opacity = ''; timeline.textContent = reason || '等待重新连接'; }

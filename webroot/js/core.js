@@ -1352,11 +1352,19 @@ function clearDeviceActivity(d) {
   d.call = d.fg = d.ttype = d.vpn = null;
 }
 // 同一个地址在重新接入后仍可复用。撤掉请求槽，避免旧响应写回新网络。
-function resetConnectionReads(mac) {
+function resetConnectionReads(mac, switched) {
+  // 名册或单机变化只影响连接读取。热点切换还须隔离旧接口上的在途响应。
+  if (switched) {
+    S.hotspotRev = (S.hotspotRev || 0) + 1;
+    if (typeof closeScalpelDrawer === 'function' && V6.scalpel.open && V6.scalpel.scopeDomain !== 'host') closeScalpelDrawer();
+  }
   // 详情页清理按钮绑定打开时的地址。换网或设备失联时连同轮询一起收回。
   if (S.connMac && (!mac || S.connMac === mac)) closeSheet();
   S.connRev = (S.connRev || 0) + 1;
   S.connCountsUnavailable = true;
+  if (S.connCountsSampleAt) S.connCountsDirty = true;
+  if (!mac) S.connCountsSampleAt = 0;
+  S.connCountsTotal = null;
   if (mac) {
     if (S.conn) delete S.conn[mac];
     if (S.connCounts) delete S.connCounts[mac];
@@ -1439,6 +1447,14 @@ function freshNetworkSample(sampledAt) {
   var age = Math.floor(Date.now() / 1000) - sampledAt;
   return Number.isFinite(sampledAt) && sampledAt > 0 && age >= 0 && age <= 15;
 }
+// 旧版 live 和 CoreHub 摘要可能只看见一侧。未声明可读时，仅非零值有观测依据。
+function liveFlowCount(domain) {
+  var live = S.live || {}, value = live[domain + '_flows'], readable = live[domain + '_readable'];
+  var at = live.sampled_at == null ? Math.floor(S.lastOk / 1000) : live.sampled_at;
+  if (S.ratesStale || live.count_partial || readable === false || !freshNetworkSample(at)) return '—';
+  if (typeof value === 'string' && /^\d+$/.test(value)) value = Number(value);
+  return Number.isSafeInteger(value) && (value > 0 || (value === 0 && readable === true)) ? value : '—';
+}
 function autorateRttReading(ar) {
   ar = ar || {};
   var raw = Number.isFinite(ar.rtt_ms) && ar.rtt_ms > 0 ? ar.rtt_ms : 0;
@@ -1498,7 +1514,7 @@ function applyLive(l) {
     S.spark.length = S.sparkTx.length = 0;
     deviceRead = null;
     S.devicesStale = true;
-    resetConnectionReads();
+    resetConnectionReads(null, true);
     (S.devices || []).forEach(function (d) { if (!d.sim) clearDeviceActivity(d); });
     S.devRefreshPending = (S.devRefreshPending || 0) + 1;
   }
@@ -1596,7 +1612,7 @@ function applyDevices(r) {
     S.liveReadSeq = Math.max(S.liveReadSeq || 0, S.devicesReadSeq || 0);
     S.ratesStale = true;
     S.spark.length = S.sparkTx.length = 0;
-    resetConnectionReads();
+    resetConnectionReads(null, true);
   }
   S.devices = r.devices.map(mapDevice).sort(function (a, b) {
     // 稳定排序: 在线在前、封锁在后、再按名字 —— 不按实时速率, 否则每次轮询卡片都会跳来跳去
@@ -1750,7 +1766,19 @@ function dpiObservation() {
       (!Number.isSafeInteger(eventAt) || eventAt <= 0 || now - eventAt > 45 || eventAt > stamp + 5)) {
     state = 'waiting'; reason = '近期没有可解析的热点事件';
   }
-  var hasStats = available && timed && (state === 'active' || state === 'waiting') &&
+  // 不让旧热点的可用状态覆盖切网结果。本机快照有独立的时钟，不随热点清空。
+  var hs = S.hotspot || {}, live = S.live || {};
+  var off = hs.active === false && !live.sim_active && !live.sim;
+  var different = hs.iface && st.interface && hs.iface !== st.interface &&
+    (live.hotspot_state_available === true || st.hotspot_evidence_ready === true);
+  // 正在打开或重绑接口时，后端的等待原因仍然有效，此时没有可展示的样本。
+  var binding = state === 'waiting' && st.mode === 'blind';
+  if ((state === 'active' || state === 'waiting') &&
+      (off || S.dpiHotspotRev !== S.hotspotRev || (!binding && (different || st.hotspot_evidence_ready === false)))) {
+    state = off && live.hotspot_state_available !== false ? 'idle' : 'blind';
+    reason = state === 'idle' ? '热点已关闭，等待重新采集' : '热点采集会话尚未核实，等待恢复';
+  }
+  var hasStats = available && timed && !binding && (state === 'active' || state === 'waiting') &&
     Number.isFinite(stats.packets) && stats.packets >= 0;
   var usable = available && !snapshotStale && now > 0 && Number.isFinite(generated) && generated > 0 && st.alive !== false && r.alive !== false;
   var label = !S.dpi && !S.dpiErr ? '加载中' : labels[state];
@@ -1763,6 +1791,9 @@ function dpiObservation() {
 function ingestDpiState(r, error, startedAt) {
   if (r && r.dpi_state && !r.state) r = { available: true, state: r.dpi_state };
   var old = S.dpi && S.dpi.state, st = r && r.state || {};
+  // 会话标识为纳秒字符串，同一接口重连也要从新样本开始。
+  var rebound = S.dpiHotspotRev !== S.hotspotRev || (old && old.hotspot_session_ns !== st.hotspot_session_ns);
+  S.dpiHotspotRev = S.hotspotRev;
   var sameClock = old && dpiClockAnchor(old) && dpiClockAnchor(old) === dpiClockAnchor(st);
   // 考虑传输等待，重复的原响应不能使过期样本重新变成可用。
   if (!sameClock || !S.dpiReadAt) S.dpiReadAt = startedAt || Date.now();
@@ -1771,7 +1802,7 @@ function ingestDpiState(r, error, startedAt) {
   var obs = dpiObservation();
   S.self = obs.usable ? st.self || null : null;
   // 重绑、休眠或计数器归零时开始新的趋势，重复读取同一快照不能制造零流量段。
-  var reset = !obs.hasStats || S.dpiIface !== st.interface || obs.stamp < S.dpiSampleAt || obs.stats.packets < S.dpiPackets;
+  var reset = rebound || !obs.hasStats || S.dpiIface !== st.interface || obs.stamp < S.dpiSampleAt || obs.stats.packets < S.dpiPackets;
   if (reset || S.dpiSampleAt !== obs.stamp) {
     Object.keys(S.dpiSpark).forEach(function (key) {
       var arr = S.dpiSpark[key], value = obs.stats[key];
@@ -1789,10 +1820,10 @@ function ingestDpiState(r, error, startedAt) {
 }
 function loadDpiState() {
   if (S.connected === false || S.logoutNotice) return Promise.resolve(false);
-  var gen = api.writeGen;
-  if (dpiRead && dpiRead.gen === gen) return dpiRead.promise;
-  var current = dpiRead = { gen: gen, startedAt: Date.now() };
-  var valid = function () { return current === dpiRead && S.connected !== false && !S.logoutNotice && gen === api.writeGen && !api.writeInFlight; };
+  var gen = api.writeGen, rev = S.hotspotRev;
+  if (dpiRead && dpiRead.gen === gen && dpiRead.rev === rev) return dpiRead.promise;
+  var current = dpiRead = { gen: gen, rev: rev, startedAt: Date.now() };
+  var valid = function () { return current === dpiRead && rev === S.hotspotRev && S.connected !== false && !S.logoutNotice && gen === api.writeGen && !api.writeInFlight; };
   var finish = function () { if (current === dpiRead) dpiRead = null; };
   current.promise = api.get('/api/dpi_state', null, { timeout: 9000 }).then(function (r) {
     if (!valid()) return false;
@@ -2182,6 +2213,7 @@ function applyVectorSyncPayload(r, accept) {
     try { v6IngestVectorSync(r); } catch (_) {}
   } else {
     S.pendingVectorSync = r;
+    S.pendingVectorHotspotRev = S.hotspotRev || 0;
   }
   return got;
 }

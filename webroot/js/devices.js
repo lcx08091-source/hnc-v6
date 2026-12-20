@@ -715,10 +715,11 @@ function identSheet(d) {
 S.conn = {}; S.connCounts = {};
 var connReads = Object.create(null);
 function connCountText(d) {
-  var c = !S.devicesStale && !S.rulesStale && d.online && S.connCounts[d.mac];
+  var c = !S.devicesStale && !S.rulesStale && d.online && freshNetworkSample(S.connCountsSampleAt) && S.connCounts[d.mac];
   return c && num(c.n) ? ' · ' + num(c.n) + ' 条连接' : '';
 }
 function paintConnCounts() {
+  S.connCountsDirty = false;
   S.devices.forEach(function (d) { var el = document.getElementById('ct-' + d.mac.replace(/:/g, '')); if (el) el.textContent = connCountText(d); });
   var lf = document.getElementById('list-hs-flows'); if (lf) lf.textContent = devHotspotFlows();
 }
@@ -726,9 +727,14 @@ function loadConnCounts() {
   var accept = statusReader(), rev = S.connRev || 0;
   return api.getSafe('/api/connections', null, null).then(function (r) {
     if (rev !== (S.connRev || 0) || S.devicesStale || S.rulesStale || !accept('countsReadSeq')) return;
+    // 旧版只有 ts 或 counts，缺采样时刻时最多保留一个本地读取窗口。
+    var at = r && (r.sampled_at == null ? r.ts : r.sampled_at);
+    if (at == null) at = Math.floor(Date.now() / 1000);
     S.connCountsUnavailable = !r || r.ok === false || r.readable === false || r.hotspot_readable === false || r.count_partial ||
-      (r.sampled_at != null && !freshNetworkSample(r.sampled_at)) || !r.counts;
+      !freshNetworkSample(at) || !r.counts || typeof r.counts !== 'object' || Array.isArray(r.counts);
     S.connCounts = S.connCountsUnavailable ? {} : r.counts;
+    S.connCountsSampleAt = S.connCountsUnavailable ? 0 : at;
+    S.connCountsTotal = S.connCountsUnavailable ? null : r.hotspot_flows;
     paintConnCounts();
   });
 }
@@ -1158,10 +1164,14 @@ function resortIfNeeded() {
 function devHotspotFlows() {
   if (S.devicesStale || S.rulesStale || !S.devLoaded) return '—';
   var onCnt = S.devices.filter(function (d) { return d.online; }).length;
-  if ((S.hotspot.active === false && !simOn()) || onCnt <= 0) return 0;
+  if (S.hotspot.active === false && !simOn()) return S.live && S.live.hotspot_state_available === false ? '—' : 0;
+  if (onCnt <= 0) return 0;
   if (S.connCountsUnavailable) return '—';
-  var l = S.live || {};
-  if (l.hotspot_flows != null && (S.hotspot.active !== false || num(l.hotspot_flows, 0) > 0)) return Math.max(0, Math.round(num(l.hotspot_flows, 0)));
+  if (!S.connCountsSampleAt) return liveFlowCount('hotspot');
+  if (!freshNetworkSample(S.connCountsSampleAt)) return '—';
+  // 与卡片使用同一响应。总数可能包含尚未归属到设备的连接，仅在旧版缺总数时按设备合计。
+  var total = S.connCountsTotal;
+  if (total != null) return Number.isSafeInteger(total) && total >= 0 ? total : '—';
   var sumN = 0;
   Object.keys(S.connCounts || {}).forEach(function (m) {
     var d = devBy(m);
@@ -1216,6 +1226,14 @@ function freshText() {
   return { t: (age <= 1 ? '刚刚' : age + ' 秒前') + '更新 · ' + mode, c: '' };
 }
 function paintFresh() {
+  if (S.connCountsSampleAt && !freshNetworkSample(S.connCountsSampleAt)) {
+    S.connCountsUnavailable = true;
+    S.connCountsSampleAt = 0;
+    S.connCountsTotal = null;
+    S.connCounts = {};
+    S.connCountsDirty = true;
+  }
+  if (S.connCountsDirty) paintConnCounts();
   var el = $('#fresh'); if (!el) return;
   var f = freshText(), cls = 'fresh ' + f.c;
   setReading(el, f.t);

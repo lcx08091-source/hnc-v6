@@ -1407,20 +1407,23 @@ function v6OnlineClientCount() {
 }
 
 function v6HotspotFlowCount() {
-  if (!v6IsHotspotActive()) return 0;
+  if (!v6IsHotspotActive()) return S.live && S.live.hotspot_state_available === false ? '—' : 0;
   var sc = V6.scalpel;
   if (sc.readable === false || sc.hotspotReadable === false || sc.countPartial ||
       (sc.sampledAt != null && !freshNetworkSample(sc.sampledAt))) return '—';
-  var value = sc.hasSplitCounts ? sc.hotspotFlows : S.live && S.live.hotspot_flows;
-  return v6FlowNumber(value, Number.MAX_SAFE_INTEGER, '—');
+  if (!sc.hasSplitCounts) return liveFlowCount('hotspot');
+  if (sc.hotspotRev !== S.hotspotRev) return '—';
+  var value = v6FlowNumber(sc.hotspotFlows, Number.MAX_SAFE_INTEGER, '—');
+  return value === 0 && sc.hotspotReadable !== true ? '—' : value;
 }
 
 function v6HostFlowCount() {
   var sc = V6.scalpel;
   if (sc.readable === false || sc.hostReadable === false || sc.countPartial ||
       (sc.sampledAt != null && !freshNetworkSample(sc.sampledAt))) return '—';
-  var value = sc.hasSplitCounts ? sc.hostFlows : S.live && S.live.host_flows;
-  return v6FlowNumber(value, Number.MAX_SAFE_INTEGER, '—');
+  if (!sc.hasSplitCounts) return liveFlowCount('host');
+  var value = v6FlowNumber(sc.hostFlows, Number.MAX_SAFE_INTEGER, '—');
+  return value === 0 && sc.hostReadable !== true ? '—' : value;
 }
 
 function v6TotalFlowCount(hotspot, host) {
@@ -1524,7 +1527,8 @@ function v6ApplyScalpelData(r, isDrawerScoped, fromDrawerFetch) {
   }
   if ((!isDrawerScoped || r.count_source) && (r.hotspot_flows != null || r.host_flows != null)) {
     V6.scalpel.hasSplitCounts = true;
-    V6.scalpel.sampledAt = r.sampled_at;
+    V6.scalpel.hotspotRev = S.hotspotRev;
+    V6.scalpel.sampledAt = r.sampled_at == null ? Math.floor(Date.now() / 1000) : r.sampled_at;
     V6.scalpel.countPartial = r.count_partial === true;
     V6.scalpel.hotspotReadable = r.hotspot_readable;
     V6.scalpel.hostReadable = r.host_readable;
@@ -1801,7 +1805,7 @@ function v6ApplyHostFirewallSummary(r) {
   } else if (!refresh && !recovered) host.fwRequestedSummary = '';
 }
 
-function v6IngestVectorSync(r) {
+function v6IngestVectorSync(r, hotspotRev) {
   if (!r || typeof r !== 'object') return;
   var ext = (r.extensions && typeof r.extensions === 'object') ? r.extensions : ((r.modules && typeof r.modules === 'object') ? r.modules : {});
   var v = (ext.v6 && typeof ext.v6 === 'object') ? ext.v6 : ((r.v6 && typeof r.v6 === 'object') ? r.v6 : ext);
@@ -1820,7 +1824,7 @@ function v6IngestVectorSync(r) {
   if (exSrc) v6ApplyExpressData(exSrc, false, true);
   if (ulSrc) v6ApplyLeashData(ulSrc, false, true);
   if (thSrc) v6ApplyThermoData(thSrc, false);
-  if (scSrc) v6ApplyScalpelData(scSrc, false);
+  if (scSrc && (hotspotRev == null || hotspotRev === (S.hotspotRev || 0))) v6ApplyScalpelData(scSrc, false);
   if (bbSrc) v6ApplyBlackboxData(bbSrc);
   if (hgSrc) v6ApplyHostSyncSummary(hgSrc);
   v6ApplyHostFirewallSummary(sfSrc);
@@ -1882,7 +1886,7 @@ function v6LoadLeakGuard(forceAccept) {
 function v6LoadCockpitAll() {
   var guardGen = (typeof api === 'object' && api) ? (api.writeGen || 0) : 0;
   if (v6CockpitRead && v6CockpitRead.gen === guardGen) return v6CockpitRead.promise;
-  var slot = v6CockpitRead = { gen: guardGen };
+  var slot = v6CockpitRead = { gen: guardGen, hotspotRev: S.hotspotRev };
   var finish = function () { if (slot === v6CockpitRead) v6CockpitRead = null; };
   var isStale = function () {
     if (slot !== v6CockpitRead || !backgroundReadsAllowed()) return true;
@@ -1898,7 +1902,9 @@ function v6LoadCockpitAll() {
         if (!isStale()) { V6.apiSupported.v6 = true; v6ApplyLeashData(r, false); }
       }, function () { if (!isStale()) v6ApplyLeashData(null, false); }),
     api.get(V6_API.thermo, null, { timeout: 7000 }).then(function (r) { if (isStale()) return; V6.apiSupported.v6 = true; v6ApplyThermoData(r, false); }).catch(function () {}),
-    api.get(V6_API.scalpelFlows, { scope: 'all', limit: 120 }, { timeout: 7000 }).then(function (r) { if (isStale()) return; v6ApplyScalpelData(r, false); }).catch(function () { if (!isStale() && V6.scalpel) V6.scalpel.readable = false; }),
+    api.get(V6_API.scalpelFlows, { scope: 'all', limit: 120 }, { timeout: 7000 }).then(function (r) {
+      if (!isStale() && slot.hotspotRev === S.hotspotRev) v6ApplyScalpelData(r, false);
+    }).catch(function () { if (!isStale() && slot.hotspotRev === S.hotspotRev && V6.scalpel) V6.scalpel.readable = false; }),
     api.get(V6_API.blackbox, { limit: 12, incidents_only: '1' }, { timeout: 7000 }).then(function (r) { if (isStale()) return; v6ApplyBlackboxData(r); }).catch(function () {}),
     api.get(V6_API.multiIface, null, { timeout: 7000 }).then(function (r) { if (isStale()) return; v6ApplyMultiIfaceData(r); }, function () { if (!isStale()) v6ApplyMultiIfaceData(null); })
   ]).then(function () {
@@ -4565,7 +4571,9 @@ function v6RenderScalpelCardHtml() {
     return '<button type="button" class="v6-dev-pill press" data-mkey="scdev-' + escapeHtml(d.mac) + '" data-v6-act="open-scalpel" data-scope="hotspot" data-mac="' + escapeHtml(d.mac) + '" data-ip="' + escapeHtml(d.ip || '') + '" data-name="' + escapeHtml(d.name) + '">' +
       v6Svg('scalpel') + '<span>' + escapeHtml(d.name) + '</span>' +
     '</button>';
-  }).join('') : '<span class="note">' + (!hsActive ? '当前热点未开启（仍可清理本机应用活跃连接）' : roster ? '当前暂无在线热点设备' : '设备列表待刷新') + '</span>';
+  }).join('') : '<span class="note">' + (!hsActive
+    ? (hsConns === '—' ? '热点状态待确认' : '当前热点未开启（仍可清理本机应用活跃连接）')
+    : roster ? '当前暂无在线热点设备' : '设备列表待刷新') + '</span>';
 
   var targets = '<div class="v6-dev-pills">' + devJumpHtml + '</div>';
   if (focus) {
@@ -5159,6 +5167,7 @@ function v6FetchScalpelFlows() {
   var isDevScoped = !!(v6ValidMac(V6.scalpel.scopeMac) || v6ValidIp(V6.scalpel.scopeIp));
   var domScope = isDevScoped ? 'hotspot' : (V6.scalpel.scopeDomain || 'all');
   var isScopedReq = isDevScoped || domScope !== 'all';
+  var hotspotRev = S.hotspotRev;
   var reqMac = V6.scalpel.scopeMac;
   var reqIp = V6.scalpel.scopeIp;
   var reqSeq = (V6.scalpel.reqSeq || 0) + 1;
@@ -5171,6 +5180,7 @@ function v6FetchScalpelFlows() {
   return api.get(V6_API.scalpelFlows, params, { timeout: 7000 }).then(function (r) {
     if (!V6.scalpel.open || reqSeq !== V6.scalpel.reqSeq) return;
     V6.scalpel.loading = false;
+    if (hotspotRev !== S.hotspotRev) return;
     if (V6.scalpel.paused && Array.isArray(V6.scalpel.drawerFlows)) return;
     if (r && r.readable === false) V6.scalpel.readable = false;
     v6ValidateFlowReply(r, domScope);
@@ -5189,6 +5199,7 @@ function v6FetchScalpelFlows() {
   }).catch(function (e) {
     if (!V6.scalpel.open || reqSeq !== V6.scalpel.reqSeq) return;
     V6.scalpel.loading = false;
+    if (hotspotRev !== S.hotspotRev) return;
     if (V6.scalpel.paused && Array.isArray(V6.scalpel.drawerFlows)) return;
     V6.scalpel.drawerFlows = [];
     V6.scalpel.drawerTotal = 0;
