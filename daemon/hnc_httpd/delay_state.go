@@ -110,6 +110,24 @@ func delayRateCleared(out string, reset bool) bool {
 	return verified && (!reset || mode)
 }
 
+// 交互式命令和多口重放必须与状态读取使用同一网络目录。
+// 指定目录时，缺失的测试接口不能回退成宿主机的同名接口。
+func queueIfaceIndex(iface string) int {
+	if !isValidHotspotIfaceName(iface) {
+		return 0
+	}
+	if root := os.Getenv("HNC_SYS_NET"); root != "" {
+		value, ok := readSmallSysfsFile(filepath.Join(root, iface, "ifindex"))
+		n, valid := atoiClamp(value, 1, 2147483647)
+		if ok && valid && strconv.Itoa(n) == value {
+			return n
+		}
+		return 0
+	}
+	n, _ := nlIfaceIndexByName(iface)
+	return n
+}
+
 // 设备列表仅做有界文件读取。脚本持有 tc_action.lock 时原子写入收据。
 // 代次或目标不符时保留用户意图，禁止用上次热点会话证明本次已生效。
 func delayDeviceStatus(hncDir, mac string, dm map[string]interface{}) (mode string, pending bool) {

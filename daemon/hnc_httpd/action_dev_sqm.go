@@ -146,7 +146,7 @@ func (d *delayChange) applySQMWithin(enabled bool, budget int) actionResp {
 }
 
 func (d *delayChange) compensateSQM(r actionResp) actionResp {
-	if d.releaseUncertain {
+	if d.releaseUncertain || d.queueUncertain {
 		return d.pending(r)
 	}
 	if d.newMID {

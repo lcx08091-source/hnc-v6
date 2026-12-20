@@ -967,10 +967,18 @@ tc_ingress_rules() {
     tc_ingress_dump "$dev"
 }
 
+# 恢复或交互任务一旦持锁，撤销步骤和兼容语法重试都要沿用该持锁者和端口。
+tc_delete_current() {
+    [ -z "${_HNC_TC_OWNER:-}" ] || tc_lock_verify || return 1
+    [ "${3:-}" != repair ] || tc_repair_guard || return 1
+    tc_ifindex "$1" "$2"
+}
+
 clear_uplink_police() {
     local iface=$1 cid=$2 idx dump marker plan pref proto kind extra seen=""
     case "$cid" in [2-9]|[1-9][0-9]|100) ;; *) return 1 ;; esac
     idx=$(tc_ifindex "$iface") || idx=""
+    [ -z "${4:-}" ] || [ "$idx" = "$4" ] || return 1
     dump=$(tc_ingress_rules "$iface") || return 1
     # 仅读取不到 ifindex 不能证明接口消失。确认消失时保留旧代凭据，不认领新代。
     if [ -z "$idx" ] || ! tc_ifindex "$iface" "$idx"; then
@@ -988,11 +996,9 @@ clear_uplink_police() {
         [ -n "$kind" ] || continue
         case "$seen" in *" $pref "*) continue ;; esac
         seen="$seen $pref "
-        [ "${3:-}" != repair ] || tc_repair_guard || return 1
-        tc_ifindex "$iface" "$idx" || return 1
+        tc_delete_current "$iface" "$idx" "${3:-}" || return 1
         if ! tc filter del dev "$iface" ingress protocol "$proto" prio "$pref" "$kind" 2>/dev/null; then
-            [ "${3:-}" != repair ] || tc_repair_guard || return 1
-            tc_ifindex "$iface" "$idx" || return 1
+            tc_delete_current "$iface" "$idx" "${3:-}" || return 1
             tc filter del dev "$iface" parent ffff: protocol "$proto" prio "$pref" "$kind" 2>/dev/null || return 1
         fi
     done <<EOF
@@ -1003,8 +1009,7 @@ EOF
         plan=$(tc_police_rows "$cid" "$marker" "$dump") || return 1
         [ -z "$plan" ] || return 1
     fi
-    [ "${3:-}" != repair ] || tc_repair_guard || return 1
-    tc_ifindex "$iface" "$idx" && [ ! -L "$HNC_DIR/run" ] && tc_regular_or_missing "$marker" || return 1
+    tc_delete_current "$iface" "$idx" "${3:-}" && [ ! -L "$HNC_DIR/run" ] && tc_regular_or_missing "$marker" || return 1
     rm -f "$marker"
 }
 
@@ -1031,7 +1036,7 @@ tc_cleanup_ingress() {
     done
     for cid in $(printf '%s\n' "$cids" | tr ' ' '\n' | sort -u); do
         case "$cid" in [2-9]|[1-9][0-9]|100) ;; *) return 1 ;; esac
-        clear_uplink_police "$dev" "$cid" || return 1
+        clear_uplink_police "$dev" "$cid" "" "$idx" || return 1
     done
 
     file="$run/tc_mirred_$dev.$idx"
@@ -1258,16 +1263,18 @@ tc_cleanup_htb() {
     tc_htb_header "$dump" "$scope" || return 1
     plan=$(tc_htb_cleanup_plan "$dev" "$idx" "$scope" "$want") || return 1
     tc_validate_cleanup_plan "$dev" "$plan" "$dump" "$scope" "$want" || return 1
-    [ "$idx" = "$(tc_ifindex "$dev")" ] || return 1
+    tc_delete_current "$dev" "$idx" "${4:-}" || return 1
     if [ "$want" = all ] && [ "$scope" != shared ]; then
         if [ "$scope" = root ]; then
             tc qdisc del dev "$dev" root 2>/dev/null || return 1
         else
-            tc qdisc del dev "$dev" parent :1 2>/dev/null || tc qdisc del dev "$dev" parent 0:1 2>/dev/null || return 1
+            tc qdisc del dev "$dev" parent :1 2>/dev/null ||
+                { tc_delete_current "$dev" "$idx" && tc qdisc del dev "$dev" parent 0:1 2>/dev/null; } || return 1
         fi
         dump=$(tc_dump_dev qdisc "$dev") || return 1
         if printf '%s\n' "$dump" | grep -Eq '^qdisc htb 1: (root|parent 0?:1)( |$)'; then return 1; fi
-        return 0
+        tc_delete_current "$dev" "$idx"
+        return $?
     fi
     if [ "$want" != all ] && ! printf '%s\n' "$plan" | grep -Fxq "class 1:$want"; then
         if class_exists "$dev" "$want"; then return 1; else [ "$?" = 1 ] || return 1; fi
@@ -1297,8 +1304,7 @@ EOF
 $plan
 EOF
     while read -r op a b c d; do
-        [ "${4:-}" != repair ] || tc_repair_guard || return 1
-        tc_ifindex "$dev" "$idx" || return 1
+        tc_delete_current "$dev" "$idx" "${4:-}" || return 1
         case "$op" in
             filter)
                 tc filter del dev "$dev" parent 1: protocol "$b" pref "$a" handle "$c" "$d" 2>/dev/null || return 1 ;;
@@ -1316,7 +1322,7 @@ EOF
     dump=$(tc_dump_dev class "$dev") || return 1
     printf '%s\n' "$dump" | awk -v ids="$pending" '$1=="class" && index(ids," " $3 " "){exit 1}' || return 1
     plan=$(tc_htb_cleanup_plan "$dev" "$idx" "$scope" "$want" "$dump") || return 1
-    [ -z "$plan" ] && tc_ifindex "$dev" "$idx"
+    [ -z "$plan" ] && tc_delete_current "$dev" "$idx" "${4:-}"
 }
 
 tc_missing_dev() {

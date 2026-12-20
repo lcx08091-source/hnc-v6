@@ -22,14 +22,14 @@ type delayChange struct {
 	mid                                 int
 	newMID, repairedMID, unmarked       bool
 	releaseByReadback, releaseUncertain bool
-	releaseStarted                      bool
+	releaseStarted, queueUncertain      bool
 	before                              map[string]interface{}
 	owners                              appOwners
 	old                                 delayTarget
 	oldMode                             string
 	stateFile                           os.FileInfo
 	stateIface, plannedIP               string
-	ifindex                             int
+	ifindex, ifbIndex                   int
 	commandDeadline                     time.Time
 	restoreIPv6                         *nativeIPv6Leaf
 }
@@ -173,9 +173,10 @@ func (d *delayChange) pinState(primary string) actionResp {
 
 func (d *delayChange) bindPort(iface string) {
 	d.iface = iface
-	d.ifindex = 0
-	if n, err := nlIfaceIndexByName(d.iface); err == nil && n > 0 {
-		d.ifindex = n
+	d.ifindex = queueIfaceIndex(iface)
+	// 多口重放共用同一 IFB，不能在切换下游时重新绑定已换代的上行。
+	if d.ifbIndex == 0 {
+		d.ifbIndex = queueIfaceIndex("ifb0")
 	}
 	d.refreshIP()
 }
@@ -430,11 +431,8 @@ func (d *delayChange) sameGeneration() bool {
 			return false
 		}
 	}
-	if d.ifindex > 0 {
-		idx, err := nlIfaceIndexByName(d.iface)
-		return err == nil && idx == d.ifindex
-	}
-	return true
+	return (d.ifindex == 0 || queueIfaceIndex(d.iface) == d.ifindex) &&
+		(d.ifbIndex == 0 || queueIfaceIndex("ifb0") == d.ifbIndex)
 }
 
 func (d *delayChange) stillOwns(dm map[string]interface{}) bool {
@@ -777,7 +775,7 @@ func (d *delayChange) restoreBudget(needSQM bool) int {
 // 旧目标仍归本 MAC 时才回放。部分恢复和收据丢失保留待同步标志，
 // 无法证明写入前状态已复原时不向客户端宣称回滚成功。
 func (d *delayChange) compensate(r actionResp) actionResp {
-	if d.releaseUncertain {
+	if d.releaseUncertain || d.queueUncertain {
 		return d.pending(r)
 	}
 	r.Status = actionStatusFailed

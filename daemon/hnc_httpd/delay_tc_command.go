@@ -53,7 +53,14 @@ func (d *delayChange) runTC(action string, values ...string) (int, string) {
 	return d.runTCWithin(delayCommandSeconds, action, values...)
 }
 
-func (d *delayChange) runTCWithin(budget int, action string, values ...string) (int, string) {
+func (d *delayChange) runTCWithin(budget int, action string, values ...string) (rc int, out string) {
+	// rc=14 用于端口、锁和队列归属不再可信的情形。后续补偿不能按
+	// 同名接口清理新主人的队列，保留槽位交给恢复流程重新核实。
+	defer func() {
+		if rc == 14 {
+			d.queueUncertain = true
+		}
+	}()
 	dir := d.dir
 	if !macRE.MatchString(d.mac) || d.mid < 1 || d.mid > 99 || !isValidHotspotIfaceName(d.iface) {
 		return 14, "设备标记或接口无效"
@@ -82,10 +89,7 @@ func (d *delayChange) runTCWithin(budget int, action string, values ...string) (
 	// 只允许原生恢复借用本轮已经核验的地址子集。脚本还会独立检查
 	// 持锁者、同代快照、实时地址归属和两侧的实际过滤器。
 	current := func() bool {
-		if leaf == nil {
-			return true
-		}
-		return limitRootLive(dir, d.iface, leaf.ap) && limitRootLive(dir, "ifb0", leaf.ifb) && lease.current()
+		return (leaf == nil || limitRootLive(dir, d.iface, leaf.ap) && limitRootLive(dir, "ifb0", leaf.ifb)) && lease.current()
 	}
 	if !d.ownerCurrent() {
 		return 14, "设备编号、队列策略或接口已变化"
@@ -141,19 +145,28 @@ func (d *delayChange) runTCWithin(budget int, action string, values ...string) (
 	defer cancel()
 	cmd := hardenCmd(exec.CommandContext(ctx, "sh", append([]string{filepath.Join(dir, "bin", "tc_manager.sh")}, args...)...))
 	cmd.Env = hubAppendAndroidEnv("HNC_DIR="+dir, "HNC="+dir, "PATH="+hncExecPATH, "HNC_TC_LOCK_HELD="+strconv.Itoa(os.Getpid()))
+	if d.ifindex > 0 {
+		cmd.Env = append(cmd.Env, "HNC_QUEUE_IFINDEX="+strconv.Itoa(d.ifindex))
+	}
+	if d.ifbIndex > 0 {
+		cmd.Env = append(cmd.Env, "HNC_QUEUE_IFB_INDEX="+strconv.Itoa(d.ifbIndex))
+	}
 	if action == "set_delay" || action == "set_sqm" {
 		cmd.Env = append(cmd.Env, "HNC_CLIENT_MAC="+mac)
 	}
+	if !current() {
+		return 14, "队列操作前接口或锁已改变"
+	}
 	if leaf != nil {
-		if !current() {
-			return 14, "IPv6 恢复期间接口或锁已改变"
-		}
 		cmd.Env = append(cmd.Env, "HNC_V6_MAX_ADDRS="+strconv.Itoa(leaf.limit))
 	}
 	finish := laneShellExec.begin()
-	rc, out := captureHelper(ctx, cmd, budget, 4096)
+	rc, out = captureHelper(ctx, cmd, budget, 4096)
 	if !current() || !d.ownerCurrent() {
-		rc, out = 14, "操作期间设备编号、队列策略或接口已变化"
+		rc, out = 14, "操作期间设备编号、队列策略、接口或锁已变化"
+	} else if rc == 0 && d.ifbIndex == 0 {
+		// 建根可能带起新的 IFB。从本次成功下发到后续写回或撤销保持同代。
+		d.ifbIndex = queueIfaceIndex("ifb0")
 	}
 	if rc != 0 {
 		finish(fmt.Errorf("tc_manager.sh %s rc=%d", args[0], rc))

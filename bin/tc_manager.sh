@@ -278,8 +278,9 @@ tc_leaf_handle() {
 }
 
 tc_leaf_matches() {
-    local line
-    line=$(tc_leaf "$1" "$2") || return 1
+    local dump line
+    dump=$(tc_dump_dev qdisc "$1") && tc_htb_header "$dump" || return 1
+    line=$(tc_leaf_from_dump "$dump" "$2" strict) || return 1
     tc_leaf_line_matches "$line" "$3" "$4"
 }
 
@@ -299,36 +300,43 @@ tc_leaf_classes() {
 }
 
 tc_fresh_leaf_handle() {
-    local dev=$1 cid=$2 primary=$3 kind=$4 idx=$5 classes
+    local dev=$1 cid=$2 primary=$3 kind=$4 idx=$5 classes leaves line
     if [ "$cid" = 9999 ]; then
         tc_leaf_handle "$dev" "$cid" "$primary" "$kind"
         return $?
     fi
     classes=$(tc_leaf_classes "$dev" "$cid" "$idx") || return 1
+    # SQM 和占位队列不得抢占同步地址或重试期间刚接管的弱网。
+    # 只有显式清除弱网时可以替换活动 netem。
+    if [ "${6:-}" = idle ]; then
+        leaves=$(tc_dump_dev qdisc "$dev") || return 1
+        line=$(tc_leaf_from_dump "$leaves" "$cid" strict) || return 1
+        leaf_has_active_netem "$dev" "$cid" "$line" && return 1
+        tc_leaf_handle "$dev" "$cid" "$primary" "$kind" "" "$idx" "$classes" "$leaves"
+        return $?
+    fi
     tc_leaf_handle "$dev" "$cid" "$primary" "$kind" "${6:-}" "$idx" "$classes"
 }
 
 sqm_leaf_replace() {
     local dev=$1 class_id=$2 leaf_handle=$3 kind=${4:-}
     [ -n "$kind" ] || kind=$(sqm_preferred_leaf)
-    lowlat_leaf_set "$dev" "1:$class_id" "$leaf_handle" "$kind" replace "$5"
+    lowlat_leaf_set "$dev" "1:$class_id" "$leaf_handle" "$kind" replace "$5" "${6:-}"
 }
 
 netem_leaf_replace_zero() {
     local dev=$1 class_id=$2 primary=$3 idx=$4 leaf_handle lim current
-    leaf_handle=$(tc_fresh_leaf_handle "$dev" "$class_id" "$primary" netem "$idx") || return 1
-    lim=$(netem_limit_pkts 0 0 0)
-    tc_ifindex "$dev" "$idx" || return 1
+    leaf_handle=$(tc_fresh_leaf_handle "$dev" "$class_id" "$primary" netem "$idx" idle) || return 1
+    lim=$(netem_limit_pkts "${5:-0}" 0 0)
+    tc_ifindex "$dev" "$idx" && tc_lock_verify || return 1
     if tc qdisc replace dev "$dev" parent "1:$class_id" handle "${leaf_handle}:" netem delay 0ms limit "$lim" 2>/dev/null ||
-        { netem_retry_allowed "$dev" "$class_id" "$idx" "$primary" "" "$leaf_handle" || return 1
+        { netem_retry_allowed "$dev" "$class_id" "$idx" "$primary" idle "$leaf_handle" || return 1
           tc qdisc add dev "$dev" parent "1:$class_id" handle "${leaf_handle}:" netem delay 0ms limit "$lim" 2>/dev/null; }; then
-        current=$(tc_leaf "$dev" "$class_id") && tc_ifindex "$dev" "$idx" || return 1
-        case "$current" in
-            "qdisc netem $leaf_handle: "*) netem_verify "$dev" "$class_id" 0 0 0; return $? ;;
-        esac
+        netem_verify "$dev" "$class_id" 0 0 0 "$leaf_handle" && tc_ifindex "$dev" "$idx" && tc_lock_verify
+        return $?
     else
-        netem_retry_allowed "$dev" "$class_id" "$idx" "$primary" "" "$leaf_handle" || return 1
-        current=$(tc_leaf "$dev" "$class_id") && tc_ifindex "$dev" "$idx" || return 1
+        netem_retry_allowed "$dev" "$class_id" "$idx" "$primary" idle "$leaf_handle" || return 1
+        current=$(tc_leaf "$dev" "$class_id" strict) && tc_ifindex "$dev" "$idx" || return 1
     fi
     # HTB-only 内核可保留内建 FIFO，不把仍在的 AQM 当成已关闭。
     case "$current" in ''|'qdisc pfifo '*|'qdisc pfifo_fast '*|'qdisc bfifo '*) return 0 ;; esac
@@ -376,10 +384,10 @@ lowlat_chain_default() {
     echo "fq_codel${out}"
 }
 
-# lowlat_leaf_set <dev> <parent 1:N> <handle 不带冒号> [chain] [add|replace] [设备 ifindex]
+# lowlat_leaf_set <dev> <parent 1:N> <handle 不带冒号> [chain] [add|replace] [设备 ifindex] [idle]
 # 成功: LOWLAT_APPLIED=<kind>, return 0。链上全失败 return 1(不碰 pfifo)。
 lowlat_leaf_set() {
-    local dev=$1 parent=$2 primary=$3 chain=${4:-} op=${5:-replace} idx=${6:-} k handle retry cid=${2#1:}
+    local dev=$1 parent=$2 primary=$3 chain=${4:-} op=${5:-replace} idx=${6:-} guard=${7:-} k handle retry cid=${2#1:}
     LOWLAT_APPLIED=""
     if [ "$cid" = 9999 ]; then
         subclasses_own_class "$dev" "$cid" && return 1
@@ -388,7 +396,7 @@ lowlat_leaf_set() {
     fi
     [ -n "$chain" ] || chain=$(lowlat_chain)
     for k in $chain; do
-        handle=$(tc_fresh_leaf_handle "$dev" "$cid" "$primary" "$k" "$idx") || return 1
+        handle=$(tc_fresh_leaf_handle "$dev" "$cid" "$primary" "$k" "$idx" "$guard") || return 1
         case "$k" in
             cake) set -- besteffort ;;
             fq_codel) set -- target 5ms interval 100ms quantum 1514 limit 1024 ;;
@@ -396,16 +404,17 @@ lowlat_leaf_set() {
             sfq) set -- perturb 10 ;;
             *) continue ;;
         esac
-        netem_same_port "$dev" "$idx" || return 1
+        netem_same_port "$dev" "$idx" && tc_lock_verify || return 1
         if ! tc qdisc "$op" dev "$dev" parent "$parent" handle "${handle}:" "$k" "$@" 2>/dev/null; then
             case "$k" in cake|fq_codel) ;; *) continue ;; esac
             if [ "$cid" != 9999 ]; then
-                retry=$(tc_fresh_leaf_handle "$dev" "$cid" "$primary" "$k" "$idx") || return 1
+                retry=$(tc_fresh_leaf_handle "$dev" "$cid" "$primary" "$k" "$idx" "$guard") || return 1
                 [ "$retry" = "$handle" ] && tc_ifindex "$dev" "$idx" || return 1
             fi
+            tc_lock_verify || return 1
             tc qdisc "$op" dev "$dev" parent "$parent" handle "${handle}:" "$k" 2>/dev/null || continue
         fi
-        tc_leaf_matches "$dev" "$cid" "$handle" "$k" && netem_same_port "$dev" "$idx" || return 1
+        tc_leaf_matches "$dev" "$cid" "$handle" "$k" && netem_same_port "$dev" "$idx" && tc_lock_verify || return 1
         LOWLAT_APPLIED=$k
         return 0
     done
@@ -758,6 +767,7 @@ tc_class_owner() {
     local dev=$1 cid=${2#1:} idx marker
     case "$cid" in ''|*[!0-9]*) return 1 ;; esac
     idx=$(tc_ifindex "$dev") || return 1
+    [ -z "${4:-}" ] || [ "$idx" = "$4" ] || return 1
     marker="$HNC_DIR/run/tc_class_owned_$dev.$idx.$cid"
     if [ "$3" = add ]; then
         tc_save_marker "$marker" "$cid"
@@ -1074,7 +1084,7 @@ ensure_device_class() {
     elif leaf_has_active_netem "$dev" "$class_id"; then
         : # keep real netem as-is; set_netem_only owns delay parameters.
     elif leaf_kind=$(sqm_preferred_leaf) && [ "$leaf_kind" != "off" ]; then
-        if sqm_leaf_replace "$dev" "$class_id" "$leaf_handle" "$leaf_kind" "$idx"; then
+        if sqm_leaf_replace "$dev" "$class_id" "$leaf_handle" "$leaf_kind" "$idx" idle; then
             log "  Set leaf ${leaf_handle}: $leaf_kind for SQM mode=$(sqm_mode)"
         else
             log_error "ensure_device_class: SQM leaf $leaf_kind failed dev=$dev class=1:$class_id; fallback netem-0ms"
@@ -1084,7 +1094,7 @@ ensure_device_class() {
             fi
         fi
     elif default_leaf_aqm_enabled "$dev" && ! leaf_is_lowlat "$dev" "$class_id" && \
-        lowlat_leaf_set "$dev" "1:$class_id" "$leaf_handle" "$(lowlat_chain_default)" replace "$idx"; then
+        lowlat_leaf_set "$dev" "1:$class_id" "$leaf_handle" "$(lowlat_chain_default)" replace "$idx" idle; then
         # v5.20 tc_leaf_aqm: 无真实延迟时, 默认叶子用 AQM 替代 netem-0ms 占位(抗 bufferbloat)。
         # 已是 AQM 叶子则不重复 replace(避免清空队列); 链全失败落到下面的 netem 占位。
         log "  Set default leaf ${leaf_handle}: $LOWLAT_APPLIED (tc_leaf_aqm=$(leaf_aqm_mode))"
@@ -1362,6 +1372,18 @@ netem_same_port() {
     esac
 }
 
+# 建立下行根可能首次启用 IFB。仅可接纳本代受管根下仍未使用的槽位。
+# 入口处已经存在的 IFB 即使没有该类，也不允许中途换成同名的新端口。
+tc_queue_ifb_index() {
+    local cid=$1 idx=$2
+    if ! netem_same_port "$IFB_IFACE" "$idx"; then
+        [ "$idx" = - ] && idx=$(tc_ifindex "$IFB_IFACE") && tc_htb_owned "$IFB_IFACE" &&
+            [ "$(netem_snapshot "$IFB_IFACE" "$cid")" = absent ] &&
+            tc_ifindex "$IFB_IFACE" "$idx" || return 1
+    fi
+    printf '%s\n' "$idx"
+}
+
 set_netem_only() {
     local prev force="" idx NETEM_WRITTEN_HANDLE="" NETEM_PREVIOUS_LEAF="" current d j l
     tc_lock_verify || return 14
@@ -1401,26 +1423,40 @@ EOF
 }
 
 netem_restore_leaf() {
-    local dev=$1 cid=$2 snapshot=$3 idx=${4:-} current kind d j l handle DELAY_VERIFY=verified
+    local dev=$1 cid=$2 snapshot=$3 idx=${4:-} guard=${5:-} current kind d j l handle rate DELAY_VERIFY=verified
     netem_same_port "$dev" "$idx" || return 1
     tc_lock_verify || return 14
     [ "$snapshot" != uncertain ] || return 1
     current=$(netem_snapshot "$dev" "$cid") && netem_same_port "$dev" "$idx" || return 1
     [ "$snapshot" != "$current" ] || return 0
+    # SQM 不会设置延迟、丢包或抖动。若发现新弱网，补偿同样不可覆盖。
+    if [ "$guard" = idle ] && netem_active "$current"; then return 1; fi
+    handle=$((cid+1000))
+    [ "$dev" != "$IFB_IFACE" ] || handle=$((cid+2000))
     case "$snapshot" in
         'netem '*)
+            # 恢复 SQM 之前的占位队列，不能让当前默认 AQM 策略再次接管，
+            # 同时按原设备速率定队长，保留写前的弱网占用检查。
+            if [ "$guard" = idle ]; then
+                ! netem_active "$snapshot" && rate=$(tc_class_line "$dev" "$cid") &&
+                    rate=$(tc_rate_from_class_line "$rate") && [ -n "$rate" ] &&
+                    netem_leaf_replace_zero "$dev" "$cid" "$handle" "$idx" "$(rate_to_bps "$rate")"
+                return $?
+            fi
             read -r kind d j l <<EOF
 $snapshot
 EOF
             set_netem_only "$dev" "$cid" "$d" "$j" "$l" "$idx" && [ "$DELAY_VERIFY" = verified ]
             ;;
         cake|fq_codel|fq|sfq)
-            handle=$((cid+1000))
-            [ "$dev" != "$IFB_IFACE" ] || handle=$((cid+2000))
-            lowlat_leaf_set "$dev" "1:$cid" "$handle" "$snapshot" replace "$idx" &&
+            lowlat_leaf_set "$dev" "1:$cid" "$handle" "$snapshot" replace "$idx" "$guard" &&
                 [ "$(leaf_qdisc_kind_exact "$dev" "$cid")" = "$snapshot" ] &&
                 netem_remember "$dev" "$cid" 0 0 0 "$idx" ;;
         absent|default)
+            case "$guard:$current" in
+                idle:cake|idle:fq_codel|idle:fq|idle:sfq)
+                    netem_leaf_replace_zero "$dev" "$cid" "$handle" "$idx"; return $? ;;
+            esac
             if netem_active "$current"; then set_netem_only "$dev" "$cid" 0 0 0 "$idx" || return 1; fi
             netem_verify "$dev" "$cid" 0 0 0 ;;
         *) return 1 ;;
@@ -1773,7 +1809,7 @@ device_sqm_leaf() {
         # v5.20: 按 run/qdisc_caps.json 的 chosen 起走兜底链 cake → fq_codel → fq → sfq
         # (rc24 起 sfq 兜底;v5.20 在 fq_codel 与 sfq 之间加 fq, 并由 qdisc_caps.sh 先
         # 尝试加载 sch_cake/sch_fq_codel/sch_fq 模块)。连 sfq 都装不上才算真没 AQM。
-        lowlat_leaf_set "$dev" "1:$class_id" "$leaf_handle" "$(lowlat_chain)" replace "$idx" && [ -n "$LOWLAT_APPLIED" ] && return 0
+        lowlat_leaf_set "$dev" "1:$class_id" "$leaf_handle" "$(lowlat_chain)" replace "$idx" idle && [ -n "$LOWLAT_APPLIED" ] && return 0
         return 1
     fi
     # off：地址同步之后，不能把不可读或已换主的同名叶子当成默认 AQM。
@@ -1793,7 +1829,7 @@ device_sqm_leaf() {
         case "$line" in
             "qdisc $first "*) LOWLAT_APPLIED=$first; return 0 ;;
         esac
-        lowlat_leaf_set "$dev" "1:$class_id" "$leaf_handle" "$chain" replace "$idx" && return 0
+        lowlat_leaf_set "$dev" "1:$class_id" "$leaf_handle" "$chain" replace "$idx" idle && return 0
     fi
     netem_leaf_replace_zero "$dev" "$class_id" "$leaf_handle" "$idx" || return 1
     local _mbps; _mbps=$(rate_to_mbps_num "$(tc_class_rate "$dev" "$class_id")")
@@ -1830,32 +1866,45 @@ set_sqm() {
             echo "SQM_APPLY_MODE=conflict"
             return 13
         fi
-        ensure_egress_htb_ready "$iface" set_sqm || return 1
-        netem_same_port "$iface" "$down_idx" || return 14
+        tc_lock_verify || return 14
+        ensure_egress_htb_ready "$iface" set_sqm "$down_classes" || return 1
+        if ! candidate=$(tc_queue_ifb_index "$class_id" "$up_idx"); then
+            tc_lock_verify && tc_save_marker "$HNC_DIR/run/tc_restore_pending" ""
+            return 14
+        fi
+        up_idx=$candidate
+        netem_same_port "$iface" "$down_idx" && tc_lock_verify || return 14
         ensure_device_class "$iface" "$class_id" "$ip" keep_rate "" "$down_idx" || return $?
         # 新建设备类时没有原叶子可供还原。先核实双向分类器，再打开任一
         # AQM，避免上行地址同步失败后仍留下活动的下行队列。
-        if uplink_supported_runtime && tc_ifb_path_ready "$iface" &&
-            { [ "$up" = absent ] || netem_same_port "$IFB_IFACE" "$up_idx"; } &&
-            candidate=$(tc_ifindex "$IFB_IFACE") &&
-            ensure_device_class "$IFB_IFACE" "$class_id" "$ip" keep_rate "$iface" "$candidate"; then
-            up_idx=$candidate
+        if [ "$up_idx" != - ] && uplink_supported_runtime && tc_ifb_path_ready "$iface" &&
+            netem_same_port "$IFB_IFACE" "$up_idx" && tc_lock_verify &&
+            ensure_device_class "$IFB_IFACE" "$class_id" "$ip" keep_rate "$iface" "$up_idx"; then
             up_ready=1
-        elif [ "$?" = 14 ]; then
-            tc_save_marker "$HNC_DIR/run/tc_restore_pending" ""
+        elif [ "$?" = 14 ] || ! netem_same_port "$IFB_IFACE" "$up_idx"; then
+            tc_lock_verify && tc_save_marker "$HNC_DIR/run/tc_restore_pending" ""
             return 14
         fi
-        netem_same_port "$iface" "$down_idx" || return 14
+        netem_same_port "$iface" "$down_idx" && tc_lock_verify || return 14
         if device_sqm_leaf "$iface" "$class_id" on "$down_idx"; then
             kind=$LOWLAT_APPLIED
-            if [ "$up_ready" = 1 ] && netem_same_port "$IFB_IFACE" "$up_idx" &&
+            if [ "$up_ready" = 1 ] && tc_lock_verify && netem_same_port "$IFB_IFACE" "$up_idx" &&
                 device_sqm_leaf "$IFB_IFACE" "$class_id" on "$up_idx"; then
                 up_kind=$LOWLAT_APPLIED
-            elif [ "$?" = 14 ] || ! tc_queue_address_sync "$IFB_IFACE" "$mark_id" "$class_id" "$ip" "$up" "$up_idx"; then
-                rc=14
+                # 写后叶子及 HTB 已核实，仍需确认热点的流量仍经本 IFB。
+                tc_ifb_up && tc_has_ifb_redirect "$iface" || rc=14
+            else
+                tc_lock_verify || return 14
+                # 内核拒绝所有 AQM 时允许仅下行生效。读回矛盾、换主或
+                # 写后现场不明时不能以降级掩盖上行已变更的事实。
+                if [ "$up_ready" = 1 ]; then
+                    candidate=$(netem_snapshot "$IFB_IFACE" "$class_id") || rc=14
+                    [ "$candidate" = "$up" ] || [ "$up:$candidate" = absent:default ] || rc=14
+                fi
+                [ "$rc" = 0 ] && tc_queue_address_sync "$IFB_IFACE" "$mark_id" "$class_id" "$ip" "$up" "$up_idx" || rc=14
             fi
             if [ "$rc" = 0 ] && netem_same_port "$iface" "$down_idx" &&
-                { [ "$up_ready:$up" = 0:absent ] || netem_same_port "$IFB_IFACE" "$up_idx"; }; then
+                netem_same_port "$IFB_IFACE" "$up_idx" && tc_lock_verify; then
                 if [ -n "$up_kind" ]; then
                     echo "SQM_APPLY_MODE=on"
                     echo "SQM_QDISC_UP=$up_kind"
@@ -1867,8 +1916,8 @@ set_sqm() {
             fi
             rc=14
         else
+            tc_lock_verify || return 14
             rc=67
-            echo "SQM_APPLY_MODE=no_aqm"
         fi
     elif tc_queue_address_sync "$iface" "$mark_id" "$class_id" "$ip" "$down" "$down_idx" &&
         tc_queue_address_sync "$IFB_IFACE" "$mark_id" "$class_id" "$ip" "$up" "$up_idx" &&
@@ -1886,6 +1935,7 @@ set_sqm() {
             else rc=14; fi
         fi
         netem_same_port "$iface" "$down_idx" && netem_same_port "$IFB_IFACE" "$up_idx" || rc=14
+        tc_lock_verify || return 14
         if [ "$rc" = 0 ]; then echo "SQM_APPLY_MODE=off"; return 0; fi
     else
         rc=14
@@ -1894,12 +1944,14 @@ set_sqm() {
     # DHCP 旧地址已不再属于本设备，补偿只还原队列，不得重挂旧地址。
     local failed=0
     [ "$rc" != 14 ] || failed=1
-    netem_restore_leaf "$iface" "$class_id" "$down" "$down_idx" || failed=1
-    netem_restore_leaf "$IFB_IFACE" "$class_id" "$up" "$up_idx" || failed=1
+    netem_restore_leaf "$iface" "$class_id" "$down" "$down_idx" idle || failed=1
+    netem_restore_leaf "$IFB_IFACE" "$class_id" "$up" "$up_idx" idle || failed=1
+    tc_lock_verify || return 14
     if [ "$failed" != 0 ]; then
         tc_save_marker "$HNC_DIR/run/tc_restore_pending" ""
         return 14
     fi
+    if [ "$rc" = 67 ]; then echo "SQM_APPLY_MODE=no_aqm"; fi
     return "$rc"
 }
 
@@ -2222,7 +2274,10 @@ ensure_egress_htb_ready() {
     fi
     # 上方已直接读取此接口，期间只核对能力；重建后必须重新查接口和树。
     tc_valid_iface "$iface" || return 1
-    if egress_htb_shape_ready "$iface"; then
+    # SQM 入口已经在同锁、同代且无中间写入的窗口内读取了下行类表。
+    if [ "$#" = 3 ]; then
+        egress_htb_shape_ready "$iface" "$3" && return 0
+    elif egress_htb_shape_ready "$iface"; then
         return 0
     fi
 
@@ -2473,12 +2528,8 @@ delay_apply_leaves() {
     ensure_egress_htb_ready "$iface" set_delay && netem_same_port "$iface" "$down_idx" || return 1
     # 建根可能首次带起 IFB。仅接受本代 HNC 根且目标槽仍为空的情形，
     # 并将新代次留给同一轮的写后核实和补偿。持续无 IFB 时仍可单向生效。
-    if [ "$DELAY_UP_IDX" = - ] && ! netem_same_port "$IFB_IFACE" -; then
-        fresh=$(tc_ifindex "$IFB_IFACE") && tc_htb_owned "$IFB_IFACE" &&
-            [ "$(netem_snapshot "$IFB_IFACE" "$cid")" = absent ] &&
-            tc_ifindex "$IFB_IFACE" "$fresh" || return 1
-        DELAY_UP_IDX=$fresh
-    fi
+    fresh=$(tc_queue_ifb_index "$cid" "$DELAY_UP_IDX") || return 1
+    DELAY_UP_IDX=$fresh
     tc_lock_verify || return 14
     ensure_device_class "$iface" "$cid" "$ip" keep_rate "" "$down_idx" || return $?
     # 升级到双向前需确认 IFB 已 UP、HTB 及来自当前 AP 的重定向都齐备。
@@ -2616,13 +2667,37 @@ tc_repair_guard() {
     done
 }
 
+# 撤销时允许端口从一开始就不存在。预检后新出现的同名设备不在本次授权内。
+tc_remove_port() {
+    local idx
+    if idx=$(tc_ifindex "$1"); then
+        [ -z "${2:-}" ] || [ "$idx" = "$2" ] || return 1
+    else
+        [ -z "${2:-}" ] && tc_missing_dev "$1" || return 1
+        idx=-
+    fi
+    printf '%s\n' "$idx"
+}
+
+tc_remove_port_current() {
+    if [ "$2" = - ]; then ! tc_ifindex "$1" >/dev/null && tc_missing_dev "$1"
+    else tc_ifindex "$1" "$2"; fi
+}
+
+tc_remove_current() {
+    tc_lock_verify && tc_remove_port_current "$1" "$2" && tc_remove_port_current "$IFB_IFACE" "$3"
+}
+
 remove_device() {
-    local iface=$1 mark_id=$2 cid dev idx line classes leaves repair=${3:-}
+    local iface=$1 mark_id=$2 cid dev idx line classes leaves repair=${3:-} ap_idx up_idx
     _validate_mark_id "$mark_id" && tc_valid_iface "$iface" && [ "$iface" != "$IFB_IFACE" ] || return 1
     cid=$(_class_id_for_mark "$mark_id")
     # 先核对两侧，任一侧归属不明时保留另一侧。
+    ap_idx=$(tc_remove_port "$iface" "${HNC_QUEUE_IFINDEX:-}") &&
+        up_idx=$(tc_remove_port "$IFB_IFACE" "${HNC_QUEUE_IFB_INDEX:-}") || return 14
     for dev in "$iface" "$IFB_IFACE"; do
-        if ! idx=$(tc_ifindex "$dev"); then tc_missing_dev "$dev" && continue; return 14; fi
+        if [ "$dev" = "$iface" ]; then idx=$ap_idx; else idx=$up_idx; fi
+        [ "$idx" != - ] || continue
         classes=$(tc_dump_dev class "$dev") || return 14
         line=$(tc_class_line_from_dump "$classes" "$cid") || return 14
         tc_ifindex "$dev" "$idx" || return 14
@@ -2634,16 +2709,20 @@ remove_device() {
     if [ "$repair" = repair ]; then
         tc_repair_extra "$iface" "$cid" 0 0 0 check && tc_repair_guard || return 14
     fi
-    clear_uplink_police "$iface" "$cid" "$repair" || return 14
+    tc_remove_current "$iface" "$ap_idx" "$up_idx" || return 14
+    if [ "$ap_idx" != - ]; then clear_uplink_police "$iface" "$cid" "$repair" "$ap_idx" || return 14; fi
     for dev in "$iface" "$IFB_IFACE"; do
-        if ! idx=$(tc_ifindex "$dev"); then tc_missing_dev "$dev" && continue; return 14; fi
+        if [ "$dev" = "$iface" ]; then idx=$ap_idx; else idx=$up_idx; fi
+        [ "$idx" != - ] || continue
+        tc_remove_current "$iface" "$ap_idx" "$up_idx" || return 14
         tc_cleanup_htb "$dev" "$idx" "$cid" "$repair" || return 14
         line=$(tc_class_line "$dev" "$cid") || return 14
-        [ -z "$line" ] && [ "$idx" = "$(tc_ifindex "$dev")" ] || return 14
+        [ -z "$line" ] && tc_remove_current "$iface" "$ap_idx" "$up_idx" || return 14
         [ "$repair" != repair ] || tc_repair_guard || return 14
-        tc_class_owner "$dev" "$cid" del && netem_remember "$dev" "$cid" 0 0 0 || return 14
+        tc_class_owner "$dev" "$cid" del "$idx" && netem_remember "$dev" "$cid" 0 0 0 "$idx" || return 14
     done
     # 修复票无权改写应用管理器发布的记录；弱网回执也须等到最终核验再释放。
+    tc_remove_current "$iface" "$ap_idx" "$up_idx" || return 14
     if [ "$repair" != repair ]; then
         tc_forget_device_state "$iface" "$cid" || return 14
         rm -f "$HNC_DIR/run/tc_delay_$mark_id" || return 14
@@ -2689,7 +2768,7 @@ tc_repair_extra() {
                         [ "$idx" = "$(tc_ifindex "$dev")" ] &&
                         set_uplink_police "$dev" "$cid" "$4" "$(mbps_to_rate "$up")" "$2" || return 1
                 else
-                    clear_uplink_police "$dev" "$cid" "$repair" || return 1
+                    clear_uplink_police "$dev" "$cid" "$repair" "$idx" || return 1
                 fi ;;
             *)
                 [ "$(tc_marker_value "$path")" = "$cid" ] || return 1
@@ -2717,8 +2796,8 @@ EOF
                     tc_cleanup_htb "$dev" "$idx" "$cid" "$repair" || return 1
                     line=$(tc_class_line "$dev" "$cid") || return 1
                     [ "$repair" != repair ] || tc_repair_guard || return 1
-                    [ -z "$line" ] && [ "$idx" = "$(tc_ifindex "$dev")" ] &&
-                        tc_class_owner "$dev" "$cid" del && netem_remember "$dev" "$cid" 0 0 0 || return 1
+                    [ -z "$line" ] && tc_delete_current "$dev" "$idx" "$repair" &&
+                        tc_class_owner "$dev" "$cid" del "$idx" && netem_remember "$dev" "$cid" 0 0 0 "$idx" || return 1
                 fi ;;
         esac
         [ "$idx" = "$(tc_ifindex "$dev")" ] || return 1
@@ -3135,6 +3214,17 @@ tc_interactive_lock() {
     return 1
 }
 
+# 弱网、SQM 和它们的撤销步骤可能在排队前就已经固定端口。
+# 取锁后复核，避免同名接口已换代时第一条命令就写到新队列。
+tc_queue_lock() {
+    tc_interactive_lock "$1" || exit 12
+    if { [ -n "${HNC_QUEUE_IFINDEX:-}" ] && ! tc_ifindex "$2" "$HNC_QUEUE_IFINDEX"; } ||
+        { [ -n "${HNC_QUEUE_IFB_INDEX:-}" ] && ! tc_ifindex "$IFB_IFACE" "$HNC_QUEUE_IFB_INDEX"; }; then
+        tc_action_unlock
+        exit 14
+    fi
+}
+
 tc_snapshot_async() {
     local iface="$1"
     [ "${HNC_SKIP_TC_SNAPSHOT:-0}" = "1" ] && return 0
@@ -3257,33 +3347,24 @@ case "$1" in
         exit $rc ;;
 
     set_limit)
-        tc_interactive_lock set_limit || exit 12
+        tc_queue_lock set_limit "$2"
         set_limit "$2" "$3" "$4" "$5" "$6" "${HNC_LIMIT_TXN:-}"
         rc=$?
         tc_snapshot_async "$2"
         tc_action_unlock
         exit $rc ;;
     set_delay)
-        tc_interactive_lock set_delay || exit 12
+        tc_queue_lock set_delay "$2"
         set_delay "$2" "$3" "$4" "$5" "$6" "$7" "${8:-}"
         rc=$?
         if tc_lock_verify; then tc_snapshot_async "$2"; else rc=14; fi
         tc_action_unlock
         exit $rc ;;
     set_sqm)
-        # rc22: retry lock briefly — the per-device 低延迟 toggle kept failing with
-        # TC_ACTION_BUSY when a watchdog restore/health tc action held the lock at
-        # tap time. Ride out short contention (~3s); tc_action_lock also reclaims a
-        # stale (>25s) lock on its own.
-        _sqm_try=0
-        until tc_action_lock set_sqm; do
-            _sqm_try=$((_sqm_try + 1))
-            [ "$_sqm_try" -ge 12 ] && exit 12
-            sleep 0.25 2>/dev/null || sleep 1
-        done
+        tc_queue_lock set_sqm "$2"
         set_sqm "$2" "$3" "$4" "$5"
         rc=$?
-        tc_snapshot_async "$2"
+        if tc_lock_verify; then tc_snapshot_async "$2"; else rc=14; fi
         tc_action_unlock
         exit $rc ;;
     global_shaper_tune)
@@ -3345,7 +3426,7 @@ case "$1" in
         tc_action_unlock
         exit $rc ;;
     remove)
-        tc_interactive_lock remove || exit 12
+        tc_queue_lock remove "$2"
         # 配置或状态文件缺失时，内核中仍可能有其它管理器持有的应用子类。
         # 仅撤设备限速与完整拆除设备分开处理，不能凭空状态摘掉真实的子树。
         if [ "${HNC_LIMIT_TXN:-}" = 1 ] && [ -n "${HNC_LIMIT_CLEAR_GENERATION:-}" ]; then
