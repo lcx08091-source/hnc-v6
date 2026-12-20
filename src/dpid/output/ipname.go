@@ -13,7 +13,7 @@
 //     不入表 —— 它不是真实目的站点, DNS 查到的名字更准确。
 //
 // 时效: DNS 条目保留 max(TTL, 10 分钟), 上限 24 小时; 连接名条目 30 分钟。
-// KeepAlive(由 main.go 按 conntrack 活跃远端 IP 调用)给仍有活跃连接的条目
+// 按连接表中的原始目的地址及当前设备归属，给仍有活跃连接的条目
 // 顺延 10 分钟, 但距最后一次 DNS/SNI 证据超过 24 小时的不再顺延 —— 长连接
 // (推送 / 视频 / 游戏)不会因 DNS TTL 到期丢名字, 过期映射也不会永久保留。
 //
@@ -410,6 +410,62 @@ func (t *IPNameTable) extendLocked(it *ipNameItem, expire int64) {
 	}
 }
 
+// 每轮只复制临近到期的名称归属，不保存连接明细。上限取自名称表本身，
+// 读取连接表时不持锁。并发新增或换主的条目不能从上一批样本获得续期。
+type nameRenewal struct {
+	owner  string
+	seen   int64
+	active bool
+}
+type nameRenewals map[string]nameRenewal
+
+func (it *ipNameItem) canRenew(now int64) bool {
+	return it.expire > now && it.expire < now+ipNameKeepAliveSec && !it.e.Ambiguous &&
+		it.seen <= now+5 && now-it.seen <= ipNameMaxIdleSec
+}
+
+func (t *IPNameTable) pendingRenewals(now int64) nameRenewals {
+	if t == nil {
+		return nil
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	var pending nameRenewals
+	for ip, el := range t.m {
+		it := el.Value.(*ipNameItem)
+		if it.canRenew(now) {
+			if pending == nil {
+				pending = make(nameRenewals)
+			}
+			pending[ip] = nameRenewal{owner: it.e.Client, seen: it.seen}
+		}
+	}
+	return pending
+}
+
+func (p nameRenewals) record(ip, client string) {
+	if r, ok := p[ip]; ok && !r.active && (r.owner == "" || r.owner == client) {
+		r.active = true
+		p[ip] = r
+	}
+}
+
+func (t *IPNameTable) applyRenewals(p nameRenewals, now int64) {
+	if len(p) == 0 {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for ip, r := range p {
+		if el := t.m[ip]; r.active && el != nil {
+			it := el.Value.(*ipNameItem)
+			if it.e.Client == r.owner && it.seen == r.seen && it.canRenew(now) {
+				t.extendLocked(it, now+ipNameKeepAliveSec)
+			}
+		}
+	}
+}
+
 // KeepAlive 给仍有活跃连接的远端 IP 顺延映射(见文件头)。ips 的键须是
 // net.IP.String() 规范形式。返回被顺延的条目数。
 func (t *IPNameTable) KeepAlive(ips map[string]struct{}, ts time.Time) int {
@@ -422,11 +478,8 @@ func (t *IPNameTable) KeepAlive(ips map[string]struct{}, ts time.Time) int {
 	defer t.mu.Unlock()
 	// 以小集合为外层循环。
 	visit := func(it *ipNameItem) {
-		if it.expire <= now || it.e.Ambiguous || now-it.seen > ipNameMaxIdleSec {
-			return
-		}
-		if exp := now + ipNameKeepAliveSec; exp > it.expire {
-			t.extendLocked(it, exp)
+		if it.canRenew(now) {
+			t.extendLocked(it, now+ipNameKeepAliveSec)
 			n++
 		}
 	}

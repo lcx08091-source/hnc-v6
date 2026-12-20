@@ -78,6 +78,15 @@ func TestConntrackOutageAndRecovery(t *testing.T) {
 	if !got.ConntrackReadable || got.ConntrackFlows != 0 || got.EncDNS.DoTAttempts != 1 || got.EncDNS.DoTFlows != 0 || host != 1 {
 		t.Errorf("恢复后的本机连接不应计入热点，本机 %d，热点 %d，可读 %v，加密 DNS %+v", host, got.ConntrackFlows, got.ConntrackReadable, got.EncDNS)
 	}
+	// 同一个远端同时服务手机和热点。手机的连接只应续期自己的查名证据。
+	for _, owner := range []string{mac, output.SelfCaptureScope} {
+		names = output.NewIPNameTable()
+		names.RecordDNS("local.example", []string{"192.0.2.53"}, 600, now.Add(-9*time.Minute), owner)
+		scan()
+		if _, ok := names.LookupForClient("192.0.2.53", owner, now.Add(2*time.Minute)); ok != (owner == output.SelfCaptureScope) {
+			t.Errorf("本机连接错误续期归属 %q，仍有效 %v", owner, ok)
+		}
+	}
 	if err := os.WriteFile(path, nil, 0600); err != nil {
 		t.Fatal(err)
 	}

@@ -110,15 +110,23 @@ func TestConntrackNetlinkMissingFamilyIsNotZero(t *testing.T) {
 func TestConntrackDoTHotspotOnly(t *testing.T) {
 	w := NewWriter(filepath.Join(t.TempDir(), "dpi_state.json"), "test")
 	const mac = "aa:bb:cc:dd:ee:01"
+	path := filepath.Join(t.TempDir(), "nf_conntrack")
+	oldPaths := ConntrackPaths
+	t.Cleanup(func() { ConntrackPaths = oldPaths })
+	ConntrackPaths = []string{path}
 	scan := func(ok bool, lines ...string) ConntrackFlowSplit {
-		c := NewConntrackClassifier(ConntrackFlowOptions{
+		t.Helper()
+		text := strings.Join(lines, "\n")
+		if !ok {
+			text += "\n" + strings.Repeat("x", 1<<20)
+		}
+		if err := os.WriteFile(path, []byte(text), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return w.ObserveConntrack(ConntrackFlowOptions{
 			HotspotActive: true,
 			Clients:       []ConntrackClient{{MAC: mac, IPs: []string{"192.168.43.10", "2001:db8::10"}}},
-		})
-		for _, line := range lines {
-			c.ObserveLine(line)
-		}
-		return w.ObserveConntrack(ConntrackReport{Available: true, Readable: ok, Path: "ct"}, c)
+		}, nil, time.Now())
 	}
 	rows := []string{
 		"tcp 6 90 ESTABLISHED src=192.168.43.10 dst=192.0.2.53 sport=41000 dport=853",
@@ -175,4 +183,73 @@ func TestConntrackReadBudget630(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(false)
+}
+
+func TestConntrackRenewalScope630(t *testing.T) {
+	now := time.Now()
+	const first, second = "aa:bb:cc:dd:ee:01", "aa:bb:cc:dd:ee:02"
+	opts := ConntrackFlowOptions{HotspotActive: true, Clients: []ConntrackClient{
+		{MAC: first, IPs: []string{"192.0.2.1", "2001:db8::1", "192.0.2.3"}},
+		{MAC: second, IPs: []string{"192.0.2.2", "192.0.2.3"}},
+	}}
+	const rows = "tcp 6 60 ESTABLISHED src=192.0.2.2 dst=198.51.100.1 sport=50001 dport=443\n" +
+		"tcp 6 60 ESTABLISHED src=192.0.2.2 dst=198.51.100.2 sport=50002 dport=443\n" +
+		"tcp 6 60 ESTABLISHED src=192.0.2.1 dst=198.51.100.2 sport=50003 dport=443\n" +
+		"tcp 6 60 ESTABLISHED src=192.0.2.3 dst=198.51.100.3 sport=50004 dport=443\n" +
+		"tcp 6 60 ESTABLISHED src=192.0.2.1 dst=198.51.100.4 sport=50005 dport=443\n" +
+		"ipv6 10 udp 17 20 src=2001:db8::1 dst=2001:db8::8 sport=50006 dport=443\n"
+	path := filepath.Join(t.TempDir(), "nf_conntrack")
+	oldPaths := ConntrackPaths
+	t.Cleanup(func() { ConntrackPaths = oldPaths })
+	ConntrackPaths = []string{path}
+	if err := os.WriteFile(path, []byte(rows), 0600); err != nil {
+		t.Fatal(err)
+	}
+	w := NewWriter(filepath.Join(t.TempDir(), "dpi_state.json"), "test")
+	for _, tc := range []struct {
+		ip, owner string
+		keep      bool
+	}{
+		{"198.51.100.1", first, false}, {"198.51.100.1", second, true},
+		{"198.51.100.2", first, true}, {"198.51.100.2", second, true},
+		{"198.51.100.3", first, false}, {"198.51.100.4", SelfCaptureScope, false},
+		{"2001:db8::8", first, true}, {"2001:db8::8", second, false},
+	} {
+		names := NewIPNameTable()
+		names.RecordDNS("example.test", []string{tc.ip}, 600, now.Add(-9*time.Minute), tc.owner)
+		w.ObserveConntrack(opts, names, now)
+		if _, ok := names.LookupForClient(tc.ip, tc.owner, now.Add(2*time.Minute)); ok != tc.keep {
+			t.Errorf("地址 %s 归属 %s 续期 %v，应为 %v", tc.ip, tc.owner, ok, tc.keep)
+		}
+	}
+}
+
+func TestConntrackRenewalRechecksOwner630(t *testing.T) {
+	const ip, first, second = "198.51.100.8", "aa:bb:cc:dd:ee:01", "aa:bb:cc:dd:ee:02"
+	now := time.Now()
+	for range 16 {
+		names := NewIPNameTable()
+		names.RecordDNS("same.example", []string{ip}, 600, now.Add(-9*time.Minute), first)
+		pending := names.pendingRenewals(now.Unix())
+		pending.record(ip, first)
+		for range 1024 {
+			pending.record("192.0.2.1", second)
+		}
+		if len(pending) != 1 || !pending[ip].active {
+			t.Fatal("本轮临时集合只能包含表内需续期的名称")
+		}
+		// 同名异主的观测可能在扫描期间到达。无论谁先拿到表锁，
+		// 新主的过期时间都应只来自自己的观测。
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			names.RecordDNS("same.example", []string{ip}, 600, now.Add(-8*time.Minute), second)
+		}()
+		names.applyRenewals(pending, now.Unix())
+		<-done
+		e, ok := names.LookupForClient(ip, second, now)
+		if !ok || e.Exp != now.Add(2*time.Minute).Unix() {
+			t.Fatalf("跨设备借用了旧连接的过期时间 %+v", e)
+		}
+	}
 }

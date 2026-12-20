@@ -1303,29 +1303,16 @@ func scanConntrackOrthogonal(
 	}
 
 	hotspotActive := apIface != "" && (!act.OK || (act.Hotspot && act.Clients > 0))
-	clf := output.NewConntrackClassifier(output.ConntrackFlowOptions{
+	split := sw.ObserveConntrack(output.ConntrackFlowOptions{
 		HotspotActive:     hotspotActive,
 		Clients:           onlineClients,
 		InactiveClientIPs: inactiveIPs,
 		GatewayIPs:        gatewayIPs,
 		HotspotNets:       hotspotNets,
-	})
-
-	active := make(map[string]struct{}, 256)
-	r := output.ReadConntrackLines(func(line string) {
-		clf.ObserveLine(line)
-		if d := output.ConntrackOrigDst(line); d != "" {
-			active[d] = struct{}{}
-		}
-	})
-
-	split := sw.ObserveConntrack(r, clf)
+	}, ipNames, now)
 	// 即使读取失败也记录本轮结束时间并撤销过期连接数。SHM 的秒级刷新
 	// 不能绕开连接表扫描的间隔，独立抓包的流量和连接证据仍然保留。
 	shmTracker.updateConntrackSplit(split, time.Now().Unix())
-	if r.Readable && ipNames != nil {
-		ipNames.KeepAlive(active, now)
-	}
 }
 
 // flushEvery 以固定周期调用 flush(v5.13: dpi_devid / dpi_ipname 共用)。

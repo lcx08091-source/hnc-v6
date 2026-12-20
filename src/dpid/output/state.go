@@ -572,21 +572,22 @@ func (w *Writer) UpdateStats(s Stats) {
 	w.ObserveCaptureStats(epoch, s, true, time.Now())
 }
 
-// ObserveConntrack 在同一锁内提交本次扫描的可读性、热点连接和加密 DNS。
-// 每次扫描独占分类器，未完成的扫描不能发布回调中看到的部分结果。
-func (w *Writer) ObserveConntrack(r ConntrackReport, c *ConntrackClassifier) ConntrackFlowSplit {
+// ObserveConntrack 单次读取并分类。只对完整样本续期名称，随后一次提交
+// 可读性、热点连接与加密 DNS。名称表的锁与 Writer.mu 不嵌套。
+func (w *Writer) ObserveConntrack(opts ConntrackFlowOptions, names *IPNameTable, now time.Time) ConntrackFlowSplit {
+	c := NewConntrackClassifier(opts)
+	c.renewals = names.pendingRenewals(now.Unix())
+	r := ReadConntrackLines(c.ObserveLine)
 	var split ConntrackFlowSplit
-	if r.Readable && c != nil {
+	if r.Readable {
 		split = c.Result()
-	} else {
-		r.Readable = false
+		names.applyRenewals(c.renewals, now.Unix())
 	}
 	if w != nil {
 		w.mu.Lock()
 		w.updateConntrackLocked(r.Available, r.Readable, r.Path, int(split.HotspotFlows))
 		if r.Readable {
 			w.encdns.observeDoT(c.dotKeys)
-			c.dotKeys = nil
 		}
 		w.mu.Unlock()
 	}

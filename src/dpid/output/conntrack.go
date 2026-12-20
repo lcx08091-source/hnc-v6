@@ -911,6 +911,7 @@ type ConntrackClassifier struct {
 	hotspotNets    []*net.IPNet
 	perClient      map[string]uint32
 	dotKeys        map[string]struct{}
+	renewals       nameRenewals
 	hotspotFlows   uint32
 	hostFlows      uint32
 	mgmtExcluded   uint32
@@ -1023,6 +1024,9 @@ func (c *ConntrackClassifier) ObserveLine(line string) {
 			}
 			if macTag != "" && macTag != anonClientMarker {
 				c.perClient[macTag]++
+				if c.onlineByIP[oSrcKey] == macTag {
+					c.renewals.record(oDstKey, macTag)
+				}
 			}
 			return
 		}
@@ -1049,6 +1053,7 @@ func (c *ConntrackClassifier) ObserveLine(line string) {
 
 	// 4. Orthogonal phone-local active TCP/UDP flow.
 	c.hostFlows++
+	c.renewals.record(oDstKey, SelfCaptureScope)
 }
 
 // Result returns the accumulated orthogonal flow counts.
