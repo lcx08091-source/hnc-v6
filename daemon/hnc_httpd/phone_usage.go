@@ -252,15 +252,19 @@ type puHour struct {
 
 // puDay 一天的累计。所有 [2]uint64 都是 [rx, tx](hotspot 是客户端视角 [下载, 上传])。
 type puDay struct {
-	Date      string               `json:"date"`                  // YYYYMMDD 本地
-	Cell      map[string][2]uint64 `json:"cell"`                  // "<slot>|<carrier>" → 蜂窝总量(含热点)
-	Wifi      [2]uint64            `json:"wifi"`                  // Wi-Fi 客户端总量(含热点)
-	Hotspot   [2]uint64            `json:"hotspot"`               // 热点客户端合计
-	LocalCell [2]uint64            `json:"local_cell"`            // 本机蜂窝(近似)
-	LocalWifi [2]uint64            `json:"local_wifi"`            // 本机 Wi-Fi(近似)
-	LocalSIM  map[string][2]uint64 `json:"local_cell_by_sim"`     // 本机蜂窝按卡
-	HsVia     map[string][2]uint64 `json:"hotspot_via,omitempty"` // 热点走的上游 cell/wifi/unknown
-	Hours     map[string]*puHour   `json:"hours,omitempty"`       // "0".."23"
+	// 当日把未知桶整体转入一张卡时，记录去向与累计转入量。
+	// 归属条件保证只可能转给同一张卡，不能把已经校准过的字节当作新增。
+	MergedSlot  int                  `json:"merged_slot,omitempty"`
+	MergedBytes uint64               `json:"merged_bytes,omitempty"`
+	Date        string               `json:"date"`                  // YYYYMMDD 本地
+	Cell        map[string][2]uint64 `json:"cell"`                  // "<slot>|<carrier>" → 蜂窝总量(含热点)
+	Wifi        [2]uint64            `json:"wifi"`                  // Wi-Fi 客户端总量(含热点)
+	Hotspot     [2]uint64            `json:"hotspot"`               // 热点客户端合计
+	LocalCell   [2]uint64            `json:"local_cell"`            // 本机蜂窝(近似)
+	LocalWifi   [2]uint64            `json:"local_wifi"`            // 本机 Wi-Fi(近似)
+	LocalSIM    map[string][2]uint64 `json:"local_cell_by_sim"`     // 本机蜂窝按卡
+	HsVia       map[string][2]uint64 `json:"hotspot_via,omitempty"` // 热点走的上游 cell/wifi/unknown
+	Hours       map[string]*puHour   `json:"hours,omitempty"`       // "0".."23"
 }
 
 func newPuDay(date string) *puDay {
@@ -438,16 +442,27 @@ func puMigrateLegacyRunDays(hncDir, cutDate string) {
 
 // ─── 配置 ─────────────────────────────────────────────────────────
 
+// puAnchorCut 只记录录入当日的原始分界。早于该日的完整账单在计算
+// 增量时一并扣除，即使之后才查到卡槽，也不会追收录入前的流量。
+type puAnchorCut struct {
+	At       int64  `json:"at"`
+	Date     string `json:"date"`
+	Assigned uint64 `json:"assigned"`
+	Unknown  uint64 `json:"unknown,omitempty"`
+	Merged   uint64 `json:"merged,omitempty"`
+}
+
 type puConfig struct {
-	BillingDay   int                `json:"billing_day"`              // 1-28
-	PlanGB       map[string]float64 `json:"plan_gb"`                  // "1"/"2" -> GB(0 = 无套餐)
-	AnchorGB     map[string]float64 `json:"anchor_gb,omitempty"`      // v5.38.0: 运营商掌厅手动校准锚点 GB
-	AnchorBase   map[string]uint64  `json:"anchor_base,omitempty"`    // v5.38.0: 设置校准锚点时的 HNC 周期累计基准字节
-	AnchorNsBase map[string]uint64  `json:"anchor_ns_base,omitempty"` // 兼容旧配置保存的系统周期基准。重新录入只使用 AnchorAt 后的窗口。
-	AnchorAt     map[string]int64   `json:"anchor_at,omitempty"`      // v6.1.0: 设置校准锚点时的 Unix 秒时间戳
-	AnchorCycle  string             `json:"anchor_cycle,omitempty"`   // YYYYMMDD
-	WarnPercent  int                `json:"warn_percent"`             // 1-100
-	UseNetstats  string             `json:"use_netstats,omitempty"`   // v5.21: auto|prefer|off(stats_calibration.go)
+	AnchorCut    map[string]puAnchorCut `json:"anchor_cut,omitempty"`
+	BillingDay   int                    `json:"billing_day"`              // 1-28
+	PlanGB       map[string]float64     `json:"plan_gb"`                  // "1"/"2" -> GB(0 = 无套餐)
+	AnchorGB     map[string]float64     `json:"anchor_gb,omitempty"`      // v5.38.0: 运营商掌厅手动校准锚点 GB
+	AnchorBase   map[string]uint64      `json:"anchor_base,omitempty"`    // v5.38.0: 设置校准锚点时的 HNC 周期累计基准字节
+	AnchorNsBase map[string]uint64      `json:"anchor_ns_base,omitempty"` // 兼容旧配置保存的系统周期基准。重新录入只使用 AnchorAt 后的窗口。
+	AnchorAt     map[string]int64       `json:"anchor_at,omitempty"`      // v6.1.0: 设置校准锚点时的 Unix 秒时间戳
+	AnchorCycle  string                 `json:"anchor_cycle,omitempty"`   // YYYYMMDD
+	WarnPercent  int                    `json:"warn_percent"`             // 1-100
+	UseNetstats  string                 `json:"use_netstats,omitempty"`   // v5.21: auto|prefer|off(stats_calibration.go)
 }
 
 func puConfigPath(hncDir string) string {
@@ -551,7 +566,7 @@ func encodePhoneConfig(c puConfig, old map[string]json.RawMessage, explicitDay b
 	}
 	for k, v := range old {
 		switch k {
-		case "billing_day", "plan_gb", "anchor_gb", "anchor_base", "anchor_ns_base", "anchor_at", "anchor_cycle", "warn_percent", "use_netstats":
+		case "billing_day", "plan_gb", "anchor_gb", "anchor_base", "anchor_ns_base", "anchor_at", "anchor_cut", "anchor_cycle", "warn_percent", "use_netstats":
 		default:
 			fields[k] = v
 		}
@@ -578,6 +593,65 @@ func (c puConfig) planBytes(slot int) uint64 {
 // actionPhoneUsageSet 部分更新配置: 只改传了的字段, 非法值整体拒绝(不写半截)。
 func actionPhoneUsageSet(hncDir string, p map[string]string) actionResp {
 	return actionPhoneUsageSetAt(hncDir, p, time.Now())
+}
+
+func puCutForDay(d *puDay, slot int) (assigned, unknown uint64) {
+	for key, v := range d.Cell {
+		s, _ := puSplitKey(key)
+		switch s {
+		case slot:
+			assigned += v[0] + v[1]
+		case 0:
+			unknown += v[0] + v[1]
+		}
+	}
+	return
+}
+
+func puNewAnchorCut(days []*puDay, slot int, now time.Time) puAnchorCut {
+	cut := puAnchorCut{At: now.Unix(), Date: now.Format("20060102")}
+	for _, d := range days {
+		if d.Date == cut.Date {
+			cut.Assigned, cut.Unknown = puCutForDay(d, slot)
+			cut.Merged = d.MergedBytes
+			break
+		}
+	}
+	return cut
+}
+
+// 按本轮与面板、告警相同的归并口径计算录入前用量。只改调用者刚读取的
+// 配置副本。旧版没有日期分界，继续用原 AnchorBase，不能猜测录入时的用量。
+func (c puConfig) alignAnchorBases(days []*puDay, target int) {
+	for key, cut := range c.AnchorCut {
+		slot, err := strconv.Atoi(key)
+		if err != nil || slot < 1 || slot > 2 || !puIsAllDigits8(cut.Date) ||
+			cut.At <= 0 || cut.At != c.AnchorAt[key] || c.AnchorBase == nil {
+			continue
+		}
+		var base uint64
+		for _, d := range days {
+			if d.Date > cut.Date {
+				continue
+			}
+			to := target
+			var assigned, unknown uint64
+			if d.Date == cut.Date {
+				assigned, unknown = cut.Assigned, cut.Unknown
+				if d.MergedBytes > cut.Merged {
+					// 录入时的未知桶已经整桶落到确定卡槽，之后切卡也不再跟随推断。
+					to = d.MergedSlot
+				}
+			} else {
+				assigned, unknown = puCutForDay(d, slot)
+			}
+			base += assigned
+			if to == slot {
+				base += unknown
+			}
+		}
+		c.AnchorBase[key] = base
+	}
 }
 
 // puSlotBytesForDays 计算给定日切片中某物理卡槽的 HNC 累计蜂窝流量(含单卡确定性归并)。
@@ -647,6 +721,7 @@ func puMigrateCycleAnchors(hncDir string, c *puConfig, prevCycleStr string, newC
 			anchorAt = c.AnchorAt[slot]
 		}
 		if !hasGB || anchorAt < newStartUnix {
+			delete(c.AnchorCut, slot)
 			if c.AnchorGB != nil {
 				delete(c.AnchorGB, slot)
 			}
@@ -750,6 +825,7 @@ func actionPhoneUsageSetAt(hncDir string, p map[string]string, now time.Time) ac
 			return actionResp{OK: false, Error: "bad params", Detail: "use_netstats must be auto|prefer|off"}
 		}
 	}
+	needAnchor := false
 	// 先校验锚点参数合法性, 确保非法输入整体拒绝、不发生半截迁移
 	for _, key := range []string{"anchor_sim1_gb", "anchor_sim2_gb"} {
 		if v, ok := p[key]; ok {
@@ -761,17 +837,37 @@ func actionPhoneUsageSetAt(hncDir string, p map[string]string, now time.Time) ac
 			if err != nil || math.IsNaN(f) || f < 0 || f > puMaxPlanGB {
 				return actionResp{OK: false, Error: "bad params", Detail: key + " must be 0-100000 or -1 to clear"}
 			}
+			needAnchor = true
 		}
 	}
 
 	cycStart := puCycleStart(now, c.BillingDay)
 	cycStr := cycStart.Format("20060102")
+	var cycDays []*puDay
+	if needAnchor {
+		if eng := activePhoneUsage(hncDir); eng != nil {
+			// 本次掌厅读数已包含上轮采样之后的用量。只补采一次，
+			// 两卡共用一个时点。后台正在取样时不在配置锁内等待外部命令。
+			if !eng.sampleMu.TryLock() {
+				return actionResp{Error: "usage_busy", Detail: "正在采样流量，请稍后重试，未更改配置"}
+			}
+			defer eng.sampleMu.Unlock()
+			if eng.tickSample(now, true) == nil {
+				return actionResp{Error: "usage_unavailable", Detail: "未能读取最新流量，请稍后重试，未更改配置"}
+			}
+			eng.flush(now)
+			cycDays = eng.days(cycStart, now)
+		} else {
+			cycDays = puReadDaysFromDisk(hncDir, cycStart, now)
+		}
+	}
 	puMigrateCycleAnchors(hncDir, &c, prevCycleStr, cycStart, now)
 
 	for slot, key := range map[string]string{"1": "anchor_sim1_gb", "2": "anchor_sim2_gb"} {
 		if v, ok := p[key]; ok {
 			sv := strings.TrimSpace(v)
 			if sv == "" || sv == "-1" || strings.EqualFold(sv, "clear") {
+				delete(c.AnchorCut, slot)
 				if c.AnchorGB != nil {
 					delete(c.AnchorGB, slot)
 				}
@@ -799,16 +895,14 @@ func actionPhoneUsageSetAt(hncDir string, p map[string]string, now time.Time) ac
 				c.AnchorAt = map[string]int64{}
 			}
 			slotNum, _ := strconv.Atoi(slot)
-			var cycDays []*puDay
-			if eng := activePhoneUsage(hncDir); eng != nil {
-				cycDays = eng.days(cycStart, now)
-			} else {
-				cycDays = puReadDaysFromDisk(hncDir, cycStart, now)
-			}
 			baseBytes := puSlotBytesForDays(hncDir, cycDays, cycStart, now, slotNum)
 			c.AnchorGB[slot] = f
 			c.AnchorBase[slot] = baseBytes
 			c.AnchorAt[slot] = now.Unix()
+			if c.AnchorCut == nil {
+				c.AnchorCut = map[string]puAnchorCut{}
+			}
+			c.AnchorCut[slot] = puNewAnchorCut(cycDays, slotNum, now)
 			// 系统总量是后台上次对账的缓存。CheckedAt 仅标记任务开始，
 			// 即便同秒也不是录入时的基准。沿用 AnchorAt 后的系统窗口；
 			// 该窗口就绪前使用上面刚记录的 HNC 同源差分。
@@ -909,6 +1003,7 @@ type puEngine struct {
 	simCachedSlot atomic.Int32
 	loadedFlag    atomic.Bool
 
+	sampleMu    sync.Mutex // 后台采样与手动校准共用，查询不持此锁。
 	mu          sync.Mutex
 	hncDir      string
 	env         puEnv
@@ -1080,7 +1175,7 @@ func puNetstatsOtherSlotActiveToday(cal *calResult, date string, curSlot, maxSlo
 		return false
 	}
 	for _, c := range cal.NetstatsCellBySim {
-		if c.Slot >= 1 && c.Slot <= maxSlots && c.Slot != curSlot && c.TodayTotal > 0 {
+		if c.Slot != curSlot && c.TodayTotal > 0 {
 			return true
 		}
 	}
@@ -1099,7 +1194,7 @@ func puReconcileDayUnknownSIMWithCal(d *puDay, curSIM puSIM, maxSlots int, cal *
 		return false
 	}
 	if puNetstatsOtherSlotActiveToday(cal, d.Date, curSIM.Slot, maxSlots) {
-		// Netstats 明确显示另一物理卡槽当日产生了蜂窝流量, 拒并未知桶防双卡切卡串账
+		// 当日还有其他订阅流量，包括无法映射到在位卡的旧订阅，保留未知桶。
 		return false
 	}
 	var unkKeys []string
@@ -1131,6 +1226,10 @@ func puReconcileDayUnknownSIMWithCal(d *puDay, curSIM puSIM, maxSlots int, cal *
 			curV := d.Cell[dstKey]
 			puAdd2(&curV, cv)
 			d.Cell[dstKey] = curV
+			if cv != ([2]uint64{}) {
+				d.MergedSlot = curSIM.Slot
+				d.MergedBytes += cv[0] + cv[1]
+			}
 			delete(d.Cell, uk)
 		}
 		if lv, ok := d.LocalSIM[uk]; ok {
@@ -1179,7 +1278,16 @@ func (e *puEngine) retrySavePendingDays(snaps []*puDay) {
 // tick 采一次样并记账。返回本轮各类增量(测试用)。
 // 死定律四: 所有可能阻塞的外部命令(upstreamInfo / upstream / sim / simProbe)严格在 e.mu.Lock() 之前完成!
 func (e *puEngine) tick(now time.Time) map[string][2]uint64 {
+	return e.tickSample(now, false)
+}
+
+// 手动校准只补读接口计数，沿用本采样窗口的上游和卡槽。不得在配置请求内调用 ip/dumpsys。
+func (e *puEngine) tickSample(now time.Time, manual bool) map[string][2]uint64 {
 	raw, err := e.env.readNetDev()
+	parsed := puParseNetDev(raw)
+	if err == nil && manual && len(parsed) == 0 {
+		err = fmt.Errorf("无法读取网络接口计数")
+	}
 	if err != nil {
 		e.mu.Lock()
 		e.lastTick = now
@@ -1188,9 +1296,13 @@ func (e *puEngine) tick(now time.Time) map[string][2]uint64 {
 		return nil
 	}
 
-	parsed := puParseNetDev(raw)
+	var ui puUpInfo
 	hs := ""
-	if e.env.hotspotIface != nil {
+	if manual {
+		e.mu.Lock()
+		hs, ui = e.lastHS, e.lastUpIf
+		e.mu.Unlock()
+	} else if e.env.hotspotIface != nil {
 		hs = e.env.hotspotIface()
 	}
 	cur := make(map[string]puCtr, len(parsed))
@@ -1207,10 +1319,9 @@ func (e *puEngine) tick(now time.Time) map[string][2]uint64 {
 	}
 
 	// 锁外采集上游路由出口(可能调用 `ip route get 1.1.1.1` 子进程)
-	var ui puUpInfo
-	if e.env.upstreamInfo != nil {
+	if !manual && e.env.upstreamInfo != nil {
 		ui = e.env.upstreamInfo()
-	} else if e.env.upstream != nil {
+	} else if !manual && e.env.upstream != nil {
 		ui.Local = e.env.upstream()
 	}
 	ui = ui.normalized()
@@ -1224,7 +1335,7 @@ func (e *puEngine) tick(now time.Time) map[string][2]uint64 {
 		(e.simCachedSlot.Load() <= 0 && hasCellIface)
 	var simProbeRes puSIMProbe
 	var didProbeSim bool
-	if needSim {
+	if needSim && !manual {
 		simProbeRes, didProbeSim = e.probeSIMOutsideLock()
 	}
 
@@ -1604,6 +1715,17 @@ func puPickUniqueCellSlot(cal *calResult, maxSlots int, present map[int]puSIM, s
 	if maxSlots <= 0 {
 		maxSlots = 2
 	}
+	// 单卡在位不能证明整月只用过这张卡。已退订或不在位的卡有记录时，
+	// 不能把同一周期的未归属流量分给剩下的卡。
+	if cal != nil && cal.NetstatsOK && !cal.Stale {
+		for _, c := range cal.NetstatsCellBySim {
+			_, here := present[c.Slot]
+			if (c.Slot < 1 || c.Slot > maxSlots || (slotsKnown && !here)) &&
+				(c.Total != 0 || c.WindowTotal != 0 || c.TodayTotal != 0) {
+				return 0, ""
+			}
+		}
+	}
 	if maxSlots == 1 {
 		return 1, present[1].Carrier
 	}
@@ -1758,7 +1880,8 @@ func (e *puEngine) checkAlerts(now time.Time) int {
 		return 0
 	}
 	start := puCycleStart(now, cfg.BillingDay)
-	used := puAggSIM(e.days(start, now))
+	cycleDays := e.days(start, now)
+	used := puAggSIM(cycleDays)
 
 	maxSlots, presentSlots, slotsKnown := e.simTopologySnapshot()
 	var calRes *calResult
@@ -1772,6 +1895,7 @@ func (e *puEngine) checkAlerts(now time.Time) int {
 	targetSlot, carrierHint := puPickUniqueCellSlot(calRes, maxSlots, presentSlots, slotsKnown)
 	_ = puReconcileAndStripInvalidSlots(used, maxSlots, targetSlot, carrierHint)
 
+	cfg.alignAnchorBases(cycleDays, targetSlot)
 	used = puCalPreferUsed(e.hncDir, cfg, start, now, used) // prefer / autoPromote / 手动校准锚点同源对齐
 	e.mu.Lock()
 	if !e.loaded {
@@ -1899,9 +2023,9 @@ func (e *puEngine) report(period string, now time.Time) map[string]interface{} {
 	// 按卡: 本 period 的量 + 本计费周期的量(套餐百分比永远按计费周期算)
 	cycleStart := puCycleStart(now, cfg.BillingDay)
 	agg := puAggSIM(days)
-	cycAgg := agg
+	cycAgg, cycDays := agg, days
 	if period != "cycle" {
-		cycDays, _, _ := e.daysWithSim(cycleStart, now, now)
+		cycDays, _, _ = e.daysWithSim(cycleStart, now, now)
 		cycAgg = puAggSIM(cycDays)
 	}
 
@@ -2114,6 +2238,7 @@ func (e *puEngine) report(period string, now time.Time) map[string]interface{} {
 		resp["sim_included"] = true
 		resp["sim_hotspot"] = mkRxTx(simTot)
 	}
+	cfg.alignAnchorBases(cycDays, cycTargetSlot)
 	puCalAttach(e.hncDir, cfg, cycleStart, now, resp, bySim) // v5.21: 系统 NetworkStats 对账(stats_calibration.go)
 	if period == "today" {
 		hours := make([]map[string]interface{}, 0, 24)
@@ -2192,27 +2317,30 @@ func (s *server) phoneUsage() *puEngine {
 
 // 原套餐告警追加副本 v5.26 T7 删除: 统一走 alert.Append(带 flock)。
 
+func (e *puEngine) sampleAndFlush() time.Time {
+	e.sampleMu.Lock()
+	defer e.sampleMu.Unlock()
+	now := time.Now()
+	e.tick(now)
+	e.flush(now)
+	return now
+}
+
 // PhoneUsageLoop 每 60 秒采样+落盘, 每 5 分钟检查一次套餐告警; 停机时补采一次并落盘。
 func (s *server) PhoneUsageLoop(stop <-chan struct{}) {
 	e := s.phoneUsage()
-	now0 := time.Now()
-	e.tick(now0)
-	e.flush(now0)
+	e.sampleAndFlush()
 	lastAlert := time.Time{}
 	// v5.22: 基准 puEvery(60s); 热点未开且熄屏无界面 300s(power_sched.go phone_usage)。
 	// 计数器差分, 放慢不丢字节(只是小时桶归属更粗)。
 	last := time.Now()
 	for {
 		if !powerWait(stop, "phone_usage", last, nil) {
-			now := time.Now()
-			e.tick(now)
-			e.flush(now)
+			e.sampleAndFlush()
 			return
 		}
-		now := time.Now()
+		now := e.sampleAndFlush()
 		last = now
-		e.tick(now)
-		e.flush(now)
 		if now.Sub(lastAlert) >= puSimRefresh {
 			e.checkAlerts(now)
 			lastAlert = now
