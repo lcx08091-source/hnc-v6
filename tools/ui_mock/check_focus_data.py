@@ -428,8 +428,8 @@ class Review:
         self.go('stats')
         self.accessible_chart()
         sample = {'date': '2026-12-02', 'cell': 0, 'wifi': 0, 'hotspot': 0}
-        alert = {'by_sim': [{'slot': 1, 'plan_bytes': 1_200_000_000, 'used_pct': 97},
-                            {'slot': 2, 'plan_bytes': 400_000_000, 'used_pct': 120}],
+        alert = {'by_sim': [{'slot': 1, 'plan_bytes': 1_200_000_000, 'cycle_used': 1_164_000_000, 'used_pct': 97},
+                            {'slot': 2, 'plan_bytes': 400_000_000, 'cycle_used': 480_000_000, 'used_pct': 120}],
                  'sources': {'error': '验证源失败'}}
         for key, fixture, expected in [
             ('error', {'err': '读取失败'}, ['读取失败']),
