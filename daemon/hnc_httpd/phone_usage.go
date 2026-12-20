@@ -20,6 +20,7 @@
 // 进程重启: 上次计数器连同 boot_id 存在 run/phone_usage_state.json; 同一次开机
 // 续上差分, 换了 boot_id(手机重启)则把开机以来的计数全算作增量(开机→httpd 起来
 // 之间的流量不丢); 从未有过状态文件(首次安装)只建基线, 不把历史计数算进今天。
+// run/ 常为 tmpfs。data/phone_usage_boot.json 仅在启动、告警或写入失败恢复时更新。
 //
 // 本机 vs 热点(近似, 见 puSplitLocal):
 //   热点字节 = 热点口字节, 存为"客户端视角": hotspot[0]=客户端下载(=热点口 tx),
@@ -1006,19 +1007,20 @@ type puEngine struct {
 	simCachedSlot atomic.Int32
 	loadedFlag    atomic.Bool
 
-	sampleMu    sync.Mutex // 后台采样与手动校准共用，查询不持此锁。
-	mu          sync.Mutex
-	hncDir      string
-	env         puEnv
-	day         *puDay
-	dirty       bool
-	pendingDays map[string]*puDay // 跨零点尚未成功落盘的历史脏日快照(写失败保留重试)
-	prev        map[string]puCtr
-	baseline    bool
-	loaded      bool
-	bootID      string
-	fired       map[string]int64
-	alerting    bool // 仅内存中的本轮写入占位，不能被并发 flush 持久化为已发。
+	sampleMu     sync.Mutex // 后台采样与手动校准共用，查询不持此锁。
+	mu           sync.Mutex
+	hncDir       string
+	env          puEnv
+	day          *puDay
+	dirty        bool
+	pendingDays  map[string]*puDay // 跨零点尚未成功落盘的历史脏日快照(写失败保留重试)
+	prev         map[string]puCtr
+	baseline     bool
+	loaded       bool
+	bootRecorded bool // 冷启动标记与本轮告警均已持久化
+	bootID       string
+	fired        map[string]int64
+	alerting     bool // 仅内存中的本轮写入占位，不能被并发 flush 持久化为已发。
 
 	sim           puSIM
 	simSlots      map[int]puSIM
@@ -1075,13 +1077,12 @@ func (e *puEngine) applyLoadedStateLocked(boot string, st *puState, readErr erro
 	if st.Fired != nil {
 		e.fired = st.Fired
 	}
-	if st.BootID != "" && e.bootID != "" && st.BootID == e.bootID {
-		e.prev = st.Counters // 同一次开机: 续上差分
+	if st.BootID != "" && e.bootID != "" && st.BootID != e.bootID {
+		e.prev = map[string]puCtr{} // 确认手机重启，计入开机到首次采样之间的流量
+	} else if st.Counters != nil {
+		e.prev = st.Counters // 同次开机或 boot_id 暂不可读，按接口复位规则续算
 	} else {
-		e.prev = map[string]puCtr{} // 手机重启过: 开机以来的计数全部算增量
-	}
-	if e.prev == nil {
-		e.prev = map[string]puCtr{}
+		return // 只有冷启动标记且不能证明换了 boot，不重复收取整机累计
 	}
 	e.baseline = true
 }
@@ -1916,9 +1917,12 @@ func (e *puEngine) checkAlerts(now time.Time) int {
 		}
 	}
 	if len(written) > 0 {
-		if _, err := e.saveStateLocked(now); err != nil {
+		e.bootRecorded = false
+		_, stateErr := e.saveStateLocked(now)
+		bootErr := e.recordBootLocked(now)
+		if stateErr != nil || bootErr != nil {
 			e.lastErr = "流量告警状态待重试，请检查存储"
-			log.Printf("phone_usage: save alert state: %v", err)
+			log.Printf("phone_usage: save alert state: runtime=%v boot=%v", stateErr, bootErr)
 		}
 	}
 	e.mu.Unlock()
