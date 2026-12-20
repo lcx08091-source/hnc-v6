@@ -101,10 +101,14 @@ public final class RadioPolicy {
         // Android 14 assigns consecutive RAT bits from GPRS through NR,
         // including legacy iDEN and the old separate LTE_CA bit.
         final long known = (TelephonyManager.NETWORK_TYPE_BITMASK_NR << 1) - 1;
-        if (mask <= 0 || (mask & ~known) != 0) return "UNKNOWN";
+        if (mask <= 0) return "UNKNOWN";
         boolean lte = (mask & (TelephonyManager.NETWORK_TYPE_BITMASK_LTE
                 | TelephonyManager.NETWORK_TYPE_BITMASK_LTE_CA)) != 0;
         boolean nr = (mask & TelephonyManager.NETWORK_TYPE_BITMASK_NR) != 0;
+        // Some satellite-capable frameworks append NB_IOT_NTN (type 21).
+        // It must neither hide known LTE/NR bits nor establish either RAT.
+        final long extra = mask & ~known;
+        if (extra != 0 && (extra != (1L << 20) || !(lte || nr))) return "UNKNOWN";
         if (lte) return nr ? "LTE_NR" : "LTE";
         return nr ? "NR" : "OTHER";
     }

@@ -180,6 +180,12 @@ def main():
                "C=-9223372036854775808")
         report("UNKNOWN UNKNOWN UNKNOWN", "R=1048576", f"U={(1 << 44) | 4096}",
                f"C={(1 << 36) | 524288}")
+        # Some frameworks append NB_IOT_NTN to the USER/CARRIER mask.
+        # It alone must not establish support or obscure an unknown bit.
+        ntn, lte, nr = 1 << 20, 1 << 12, 1 << 19
+        report("LTE_NR LTE NR", f"R={ntn | lte | nr}", f"U={ntn | lte}", f"C={ntn | nr}")
+        report("LTE LTE_NR LTE_NR", "R=4096", f"U={ntn | lte | nr}", f"C={ntn | nr | (1 << 18)}")
+        report("UNKNOWN UNKNOWN UNKNOWN", f"R={ntn | nr | (1 << 21)}", f"U={ntn}", f"C={lte | (1 << 21)}")
         report("LTE LTE_NR LTE", "R=262144", "U=786432", "C=266240")
         report("NR OTHER OTHER", "R=524289", "U=5", "C=65536")
         report("OTHER OTHER OTHER", "R=1", "U=1024", "C=32768")
