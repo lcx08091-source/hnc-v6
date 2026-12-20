@@ -4,7 +4,9 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"hash/maphash"
 	"net/netip"
 	"os"
 	"runtime"
@@ -29,6 +31,7 @@ type radioQualityResult struct {
 	P50MS      float64 `json:"p50_ms,omitzero"`
 	P90MS      float64 `json:"p90_ms,omitzero"`
 	Comparison string  `json:"comparison"`
+	path       uint64
 }
 
 // 进程内只留一轮汇总。订阅序号仅用于区分换卡，不返回、不落盘。
@@ -42,13 +45,35 @@ type qualityBaseline struct {
 	at                time.Time
 	slot, sub, failed int
 	p50, p90          float64
+	path              uint64
+}
+
+// 只在本进程内比较路径。保留带随机种子的摘要，基线不留源地址和接口名。
+var qualityPathSeed = maphash.MakeSeed()
+
+func (prev *qualityBaseline) matches(r radioQualityResult, sub int) bool {
+	return prev != nil && prev.slot == r.Slot && prev.sub == sub && prev.path == r.path
+}
+
+// 切卡、出口变化或中途无法复核时，恢复原链路也要重新建立基线。
+// 只有同卡同链路下单纯的成功次数不足才可保留上次结果。
+func (h *radioQualityHistory) discardChanged(r radioQualityResult, sub int) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.last == nil || h.last.matches(r, sub) {
+		return
+	}
+	if h.expiry != nil {
+		h.expiry.Stop()
+	}
+	h.last, h.expiry = nil, nil
 }
 
 func (h *radioQualityHistory) compare(r radioQualityResult, sub int, now time.Time) string {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	prev := h.last
-	curr := &qualityBaseline{now, r.Slot, sub, r.Failed, r.P50MS, r.P90MS}
+	curr := &qualityBaseline{now, r.Slot, sub, r.Failed, r.P50MS, r.P90MS, r.path}
 	h.last = curr
 	if h.expiry != nil {
 		h.expiry.Stop()
@@ -61,10 +86,13 @@ func (h *radioQualityHistory) compare(r radioQualityResult, sub int, now time.Ti
 		}
 	})
 	// Android 在休眠期间可能暂停单调时钟。墙钟回拨或超龄也不可比较。
-	if prev == nil || prev.slot != curr.slot || prev.sub != sub ||
+	if prev == nil ||
 		now.Before(prev.at) || now.Sub(prev.at) >= qualityTTL ||
 		now.UnixMilli() < prev.at.UnixMilli() || now.UnixMilli()-prev.at.UnixMilli() >= qualityTTL.Milliseconds() {
-		return "已记录本轮。5 分钟内可用同一张卡再测一次。"
+		return "已记录本轮。请保持上网卡、出口、位置和负载一致，在 5 分钟内再测一次。"
+	}
+	if !prev.matches(r, sub) {
+		return "上网卡或蜂窝出口已变化，本轮单独记录。请在 5 分钟内保持条件一致再测。"
 	}
 	return fmt.Sprintf("同卡同目标上次 P50 %.1f ms，P90 %.1f ms，连接失败 %d/%d。仅作观察，未控制后台负载。", prev.p50, prev.p90, prev.failed, qualitySamples)
 }
@@ -103,11 +131,12 @@ func (s *server) radioQuality(ctx context.Context) (radioQualityResult, error) {
 
 func (p qualityProbe) sample(ctx context.Context, h *radioQualityHistory) (radioQualityResult, error) {
 	var r radioQualityResult
+	card, ok := p.card(ctx)
 	unconfirmed := func(detail string) (radioQualityResult, error) {
+		h.discardChanged(r, card.sub)
 		r.Detail, r.TS = detail, time.Now().Unix()
 		return r, ctx.Err()
 	}
-	card, ok := p.card(ctx)
 	if !ok || ctx.Err() != nil {
 		return unconfirmed("未确认当前蜂窝上游和上网卡，未发起连接。")
 	}
@@ -132,7 +161,7 @@ func (p qualityProbe) sample(ctx context.Context, h *radioQualityHistory) (radio
 		if ctx.Err() != nil {
 			return r, ctx.Err()
 		}
-		if err == errQualityBinding {
+		if errors.Is(err, errQualityBinding) {
 			return unconfirmed("无法确认绑定蜂窝接口，未改用其他网络。")
 		}
 		r.Attempts++
@@ -149,6 +178,10 @@ func (p qualityProbe) sample(ctx context.Context, h *radioQualityHistory) (radio
 		return unconfirmed("数据连接已变化或无法复核，本次不作比较。")
 	}
 	r.Slot = card.slot
+	r.path = maphash.Comparable(qualityPathSeed, struct {
+		qualityLink
+		tethered bool
+	}{link, card.tethered})
 	if len(values) < 5 {
 		return unconfirmed("成功连接不足 5 次，无法可靠估计延迟。连接失败不代表丢包。")
 	}
@@ -162,7 +195,11 @@ func (p qualityProbe) sample(ctx context.Context, h *radioQualityHistory) (radio
 	r.P50MS, r.P90MS = ms(median), ms(values[(9*n-1)/10])
 	now := time.Now()
 	r.TS, r.Available = now.Unix(), true
-	r.Detail = "仅统计成功的 TCP 建连时间。连接失败不代表丢包，结果受目标和后台负载影响。"
+	r.Detail = "本机使用蜂窝出口。"
+	if card.tethered {
+		r.Detail = "本机与热点使用同一蜂窝出口。"
+	}
+	r.Detail += "仅统计本机成功的 TCP 建连时间。连接失败不代表丢包，结果受目标和后台负载影响。"
 	r.Comparison = h.compare(r, card.sub, now)
 	return r, nil
 }

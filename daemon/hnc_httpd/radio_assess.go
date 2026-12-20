@@ -114,6 +114,23 @@ func (s *server) radioDump(ctx context.Context) (string, error) {
 	}
 }
 
+func radioAssessmentUpstream(det ifaceDetect, now int64) (string, string) {
+	if up, ok := qualityUpstream(det, now); ok {
+		return "cellular", up
+	}
+	// 只有共享服务明确报告 Wi-Fi 上游才称为中继。缓存过期、VPN 下
+	// 推测的物理出口及其他不确定情况仍可看按卡缓存，但不比较链路。
+	up := strings.TrimPrefix(det.Upstream, "v4-")
+	if radioUpstreamFresh(det, now) && up != "" && isWifiSTAUpstream(det, up) {
+		tether := det.UpstreamSource == "tethering" && strings.TrimPrefix(det.TetherUpstream, "v4-") == up
+		local := det.UpstreamSource == "route" && det.TetherUpstream == "" && strings.TrimPrefix(det.LocalUpstream, "v4-") == up
+		if tether || local {
+			return "wifi", ""
+		}
+	}
+	return "unknown", ""
+}
+
 func (s *server) assessRadio(ctx context.Context) (radioAssessment, error) {
 	if ctx.Err() != nil {
 		return radioAssessment{}, ctx.Err()
@@ -131,20 +148,13 @@ func (s *server) assessRadio(ctx context.Context) (radioAssessment, error) {
 	defer cancel()
 	return assessRadioSamples(ctx, func(ctx context.Context) radioAssessment {
 		det := readIfaceDetect(s.hncDir)
-		if !det.fresh() {
-			det = ifaceDetect{}
-		}
-		up := det.TetherUpstream
-		if up == "" {
-			up = det.Upstream
-		}
-		up = strings.TrimPrefix(up, "v4-")
-		if isWifiSTAUpstream(det, up) {
-			return radioEmpty("wifi", "wifi")
-		}
-		mode := "unknown"
-		if up != "" && (det.UpstreamClass == "cell" || strings.HasPrefix(up, "rmnet") || strings.HasPrefix(up, "ccmni")) {
-			mode = "cellular"
+		mode, up := radioAssessmentUpstream(det, time.Now().Unix())
+		if mode == "wifi" {
+			a := radioEmpty("wifi", "wifi")
+			if det.UpstreamSource == "route" {
+				a.Detail = "本机当前通过 Wi-Fi 上网。"
+			}
+			return a
 		}
 		raw, err := s.radioDump(ctx)
 		if err != nil {
@@ -170,7 +180,7 @@ func parseRadioSample(raw, mode, up string, cached map[int]int, uptime time.Dura
 	if len(a.Levels)+len(a.Serving)+len(a.Carriers)+len(a.Neighbors) > 0 {
 		a.Available = true
 		a.State = "ok"
-		a.Detail = "仅显示当前数据卡的缓存。邻区限最近 15 秒，未标时间的服务与载波记录时效未知。"
+		a.Detail = "仅显示当前数据卡的缓存。邻区限最近 15 秒，未标时间的电平、服务与载波记录时效未知。"
 	}
 	return a
 }
@@ -209,7 +219,7 @@ func assessRadioSamples(ctx context.Context, sample func(context.Context) radioA
 }
 
 func (a *radioAssessment) history(st hostSignalStatus) {
-	if a.Upstream != "cellular" || st.Mode != "cellular" || !st.Available || a.sub <= 0 || st.SubID != a.sub || st.Slot != a.Slot || st.UpdatedAt > a.TS || a.TS-st.UpdatedAt > 60 {
+	if a.Upstream != "cellular" || a.link == "" || st.Mode != "cellular" || !st.Available || a.sub <= 0 || st.SubID != a.sub || st.Slot != a.Slot || st.UpdatedAt > a.TS || a.TS-st.UpdatedAt > 60 {
 		return
 	}
 	if st.UpstreamIface != "" && a.link != strings.TrimPrefix(st.UpstreamIface, "v4-") {
@@ -256,19 +266,28 @@ func (a *radioAssessment) history(st hostSignalStatus) {
 	}
 }
 
+// 频点和 PCI 都可复用。主辅载波和频段也必须一致才能比较两次邻区读数。
+func sameRadioCells(current, earlier []radioCell) bool {
+	if len(current) != len(earlier) {
+		return false
+	}
+	for _, c := range current {
+		old := findRadioCell(earlier, c.key())
+		if old == nil || old.Role != c.Role || c.Band == "" || old.Band != c.Band {
+			return false
+		}
+	}
+	return true
+}
+
 // 强度、质量和波动均需两次独立记录。对两次中较弱的 RSRP 排序，同分不区分优劣。
 // 不比较两种制式的绝对优劣，不倒推出基站负载或实际吞吐量。
 func (a *radioAssessment) compare(first radioAssessment) {
 	if a.Slot != first.Slot || a.sub <= 0 || a.sub != first.sub || a.link == "" || a.link != first.link {
 		return
 	}
-	if len(a.Serving) == 0 || len(a.Serving) != len(first.Serving) {
+	if len(a.Serving) == 0 || !sameRadioCells(a.Serving, first.Serving) || !sameRadioCells(a.Carriers, first.Carriers) {
 		return
-	}
-	for _, c := range a.Serving {
-		if !hasRadioCell(first.Serving, c.key()) {
-			return
-		}
 	}
 	good := func(c radioCell) bool {
 		return c.RSRP != nil && *c.RSRP >= -105 && c.RSRQ != nil && *c.RSRQ >= -14 && (c.SINR == nil || *c.SINR >= 0)
@@ -278,7 +297,7 @@ func (a *radioAssessment) compare(first radioAssessment) {
 	for i := range a.Neighbors {
 		c := &a.Neighbors[i]
 		for _, old := range first.Neighbors {
-			if old.key() != c.key() || c.stamp <= old.stamp || c.stamp-old.stamp > 15*time.Second || c.Band != old.Band {
+			if old.key() != c.key() || c.stamp <= old.stamp || c.stamp-old.stamp > 15*time.Second || c.Band == "" || c.Band != old.Band {
 				continue
 			}
 			c.Samples = 2
@@ -317,6 +336,8 @@ func (a *radioAssessment) advise() {
 	switch {
 	case a.Upstream != "cellular":
 		a.Advice = "尚未确认热点使用蜂窝上游。请先核实上游，再考虑切网。"
+	case a.link == "":
+		a.Advice = "未能核实这张卡与蜂窝出口的对应关系，暂不对比。"
 	case a.HistorySamples >= 3 && (a.SwingDB >= 12 || a.Changes >= 3):
 		a.Advice = "近期电平或小区参数变化较多。保持位置不变，对比两种制式的延迟与丢包后再决定。"
 	case len(a.Candidates) > 0:

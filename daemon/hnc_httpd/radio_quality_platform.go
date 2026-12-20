@@ -15,9 +15,13 @@ import (
 var qualityTarget = netip.MustParseAddrPort(defaultAutorateReflectors[0])
 var errQualityBinding = errors.New("蜂窝接口无法绑定")
 
+func radioUpstreamFresh(d ifaceDetect, now int64) bool {
+	return d.Ts > 0 && d.Ts <= now && now-d.Ts <= 120
+}
+
 func qualityUpstream(d ifaceDetect, now int64) (string, bool) {
 	up := strings.TrimPrefix(d.Upstream, "v4-")
-	if d.Ts <= 0 || d.Ts > now || now-d.Ts > 120 || d.UpstreamClass != "cell" || !isCellIface(up) || d.VPNActive {
+	if !radioUpstreamFresh(d, now) || d.UpstreamClass != "cell" || !isCellIface(up) || d.VPNActive {
 		return "", false
 	}
 	if d.LocalUpstream != "" && strings.TrimPrefix(d.LocalUpstream, "v4-") != up || d.LocalUpstreamClass != "" && d.LocalUpstreamClass != "cell" {
@@ -35,7 +39,7 @@ func qualityUpstream(d ifaceDetect, now int64) (string, bool) {
 // 只接受当前共享段的一条上游记录。仅有路由出口时，还需确定系统没有
 // 另一条共享上游。物理口和同名 464XLAT 虚拟口属于同一条链路。
 func qualityTetherMatch(raw string, card qualityCard) bool {
-	if radioDumpFailure.MatchString(raw) {
+	if radioSnapshotFailed(raw) {
 		return false
 	}
 	inState, wanted, found := false, false, false
@@ -78,12 +82,15 @@ func qualityTetherMatch(raw string, card qualityCard) bool {
 		if !strings.HasPrefix(value, "[") || !strings.HasSuffix(value, "]") {
 			return false
 		}
-		physical := false
+		physical, clat := false, false
 		for part := range strings.SplitSeq(value[1:len(value)-1], ",") {
 			name := strings.TrimSpace(part)
-			if name == card.physical {
+			switch {
+			case name == card.physical && !physical:
 				physical = true
-			} else if name != "v4-"+card.physical {
+			case name == "v4-"+card.physical && !clat:
+				clat = true
+			default:
 				return false
 			}
 		}
@@ -96,20 +103,11 @@ func qualityTetherMatch(raw string, card qualityCard) bool {
 
 func qualityPhone(raw, up string, cached map[int]int) (int, int, bool) {
 	p, _ := selectRadioPhone(raw, up, cached)
-	if p == nil || !p.connected || !p.matched || !sigValidSubID(p.sub) {
+	// 同一次解析须同时核实活跃订阅、已连接槽位和当前数据口。
+	if p == nil || !p.connected || !p.matched || !p.activeSub || !isCellIface(up) {
 		return 0, 0, false
 	}
-	// 不能只用默认语音卡或单一已连接槽位推断实际数据订阅。
-	for line := range strings.SplitSeq(raw, "\n") {
-		line = strings.TrimSpace(line)
-		if puIsLocalLogsHeader(line) || strings.HasPrefix(line, "registrations:") || strings.HasPrefix(line, "mRecords:") {
-			break
-		}
-		if m := radioActiveSub.FindStringSubmatch(line); m != nil && radioNumber(m[1]) == p.sub {
-			return p.slot, p.sub, true
-		}
-	}
-	return 0, 0, false
+	return p.slot, p.sub, true
 }
 
 func (s *server) qualityCard(ctx context.Context) (qualityCard, bool) {
@@ -136,7 +134,13 @@ func (s *server) qualityCard(ctx context.Context) (qualityCard, bool) {
 
 func qualityRoute(raw, up string) (qualityLink, bool) {
 	var l qualityLink
-	line, _, _ := strings.Cut(strings.TrimSpace(raw), "\n")
+	line, tail, _ := strings.Cut(strings.TrimSpace(raw), "\n")
+	// ip route get 的第二行可以是 cache 及其属性，不能忽略另一条路由或错误。
+	tail = strings.TrimSpace(tail)
+	if strings.ContainsRune(raw, 0) || strings.Contains(tail, "\n") ||
+		tail != "" && tail != "cache" && !strings.HasPrefix(tail, "cache ") {
+		return l, false
+	}
 	fields := strings.Fields(line)
 	if !isCellIface(up) || len(fields) < 5 || fields[0] != qualityTarget.Addr().String() {
 		return l, false
