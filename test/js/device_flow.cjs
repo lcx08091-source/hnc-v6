@@ -166,6 +166,11 @@ async function check(page, preview) {
     assert.deepEqual(posts, [{ action: 'rule_set', params: { mac: devs[0].mac, rate_down: expected, rate_up: '3600kbit' } }]);
   }
   console.log('PASS 修改上行保留下行千比特精度');
+  await setup(); await open(); await open(1);
+  await field('down').fill('1'); await field('up').fill('1.5');
+  await action('apply-limit'); await finish();
+  assert.deepEqual(posts, [{ action: 'rule_set', params: { mac: devs[0].mac, rate_down: '8mbit', rate_up: '12mbit' } }]);
+  console.log('PASS 两张设备卡同时展开，1 和 1.5 MB/s 分别提交给选中设备的下行和上行');
   const night = { limitOn: true, down: 2, up: 1, eff: { reason: 'schedule', down_mbps: 2, up_mbps: 1,
     manual_limit: { down_mbps: 10, up_mbps: 5 }, applied: true, observation_available: true } };
   await setup({ dev: night }); await open();

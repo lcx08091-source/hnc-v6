@@ -604,12 +604,52 @@ func TestHTTPTCKernel(t *testing.T) {
 				t.Fatalf("insufficient uncontrolled bandwidth down=%.3f up=%.3f", down, up)
 			}
 		}
+		// 只在这个隔离拓扑验证 1:5，分别按热点出口和 IFB 的字节速率读回。
+		counters := func(dev string, want uint64) uint64 {
+			t.Helper()
+			idx, err := nlIfaceIndexByName(dev)
+			if err != nil {
+				t.Fatal(err)
+			}
+			classes, err := nlDumpHTBClassStats(idx)
+			if _, root := classes["1:1"]; err != nil || !root {
+				t.Fatalf("missing %s class dump: %v", dev, err)
+			}
+			st, ok := classes["1:5"]
+			if want == 0 && !ok {
+				return 0
+			}
+			if !ok || want == 0 || st.Parent != "1:1" || !st.ByteStatsPresent ||
+				st.RateBps != want || st.CeilBps != want {
+				t.Fatalf("%s expected %d B/s, got %+v", dev, want, st)
+			}
+			t.Logf("HTB %s 1:5 B/s=%d bytes=%d packets=%d", dev, want, st.SentBytes, st.SentPkts64)
+			return st.SentBytes
+		}
 		unlimited()
 		refreshDevices(live)
+		act("rule_set", "rate_down", "8mbit", "rate_up", "12mbit")
+		counters("wlan2", 1_000_000)
+		counters("ifb0", 1_500_000)
+		refreshDevices(live)
 		act("rule_set", "rate_down", "2mbit", "rate_up", "1mbit")
-		down, up := labWAN(t, ctx, "down-steady"), labWAN(t, ctx, "up-steady")
+		measure := func(side, dev string, rate, payload uint64) float64 {
+			t.Helper()
+			before := counters(dev, rate)
+			delivered := labWAN(t, ctx, side+"-steady")
+			after := counters(dev, rate)
+			if after < before+payload {
+				t.Fatalf("%s missing bytes, before=%d after=%d payload=%d", side, before, after, payload)
+			}
+			t.Logf("COUNT %s payload_with_warmup=%d htb=%d", side, payload, after-before)
+			return delivered
+		}
+		down := measure("down", "wlan2", 250000, 11_000_000)
+		up := measure("up", "ifb0", 125000, 5_500_000)
 		refreshDevices(live)
 		act("rule_clear")
+		counters("wlan2", 0)
+		counters("ifb0", 0)
 		unlimited()
 		finishCleanup()
 		if down < 1.8 || down > 2.2 || up < 0.9 || up > 1.1 {
