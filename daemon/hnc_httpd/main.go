@@ -162,6 +162,18 @@ func main() {
 		os.Exit(radioBandWorker())
 	}
 	flag.Parse()
+	// 降级准备只接受本机控制器这一种调用。包括重复参数在内，
+	// 不能让后出现的模式覆盖 prepare-620 再走另一条维护路径。
+	prepare620 := *flagRollbackConfig == "prepare-620"
+	for i, arg := range os.Args[1:] {
+		if strings.TrimLeft(arg, "-") == "rollback-config=prepare-620" ||
+			arg == "prepare-620" && strings.TrimLeft(os.Args[i], "-") == "rollback-config" {
+			if !prepare620 || len(os.Args) != 4 || os.Args[1] != "-hnc-dir" || os.Args[3] != "-rollback-config=prepare-620" {
+				log.Print("invalid downgrade preparation arguments")
+				os.Exit(65)
+			}
+		}
+	}
 	// 所有离线维护入口互斥，参数错误不得绕过实例锁进入其他动作。
 	maintenanceCount := 0
 	for _, enabled := range []bool{*flagRescueRun, *flagCleanupTun0, *flagRecoverBackup, *flagRollbackConfig != ""} {
@@ -216,7 +228,7 @@ func main() {
 	}
 
 	if maintenance {
-		if *flagRollbackConfig != "" && *flagRollbackConfig != "snapshot" && *flagRollbackConfig != "restore" {
+		if *flagRollbackConfig != "" && *flagRollbackConfig != "snapshot" && *flagRollbackConfig != "restore" && !prepare620 {
 			log.Print("invalid rollback mode")
 			os.Exit(65)
 		}
@@ -276,6 +288,20 @@ func main() {
 		log.Fatalf("take httpd instance lock %s: %v", lockFile, err)
 	}
 	defer syscall.Close(lockFd)
+	if prepare620 {
+		// 不能在核实前走常规启动恢复或迁移，尤其不能自动补写缺失规则。
+		if err := prepareDowngrade620(*flagHNCDir); err != nil {
+			if errors.Is(err, errStage620) {
+				os.Exit(10)
+			}
+			log.Printf("降级准备未完成，请保留现场: %v", err)
+			if errors.Is(err, errRulesLockTimeout) {
+				os.Exit(75)
+			}
+			os.Exit(74)
+		}
+		return
+	}
 	if *flagRescueRun {
 		if err := rescueOnce(*flagHNCDir); err != nil {
 			log.Fatalf("runtime rescue incomplete: %v", err)

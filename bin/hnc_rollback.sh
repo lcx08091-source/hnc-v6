@@ -1151,6 +1151,10 @@ rb_observe_cleanup() {
           "$_d/rollback.lastpid_httpd" "$_d/rollback.lastpid_watchdog" 2>/dev/null
 }
 
+# 本机控制器仅借用同一把运行锁和快照检查，不能经此脚本
+# 的命令行进入降级准备。普通引导和观察不会整理或替换兼容副本。
+if [ "${_hnc_import_guard:-}" = 1 ] && [ "${0##*/}" = hnc_control.sh ]; then return 0; fi
+
 case "${1:-}" in
     recover-pending) [ "$#" -eq 3 ] || exit 4; rb_recover_pending "$2" "$3"; exit $? ;;
     snapshot) [ "$#" -eq 3 ] && [ -n "$2" ] && [ -n "$3" ] || exit 4; rb_snapshot "$2" "$3"; exit $? ;;

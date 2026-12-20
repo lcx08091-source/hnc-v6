@@ -78,8 +78,28 @@ case "${1:-}" in
         fi
         running && reply running
         reply stopped ;;
+    prepare-620)
+        [ "$#" = 1 ] || reply error '降级准备不接受其他参数'
+        if [ "${HNC_TEST_MODE:-}" = 1 ]; then
+            [ "$HNC_PROC_ROOT" = "$HNC_DIR/proc" ] && [ "$HNC_DIR" != /data/local/hnc ] ||
+                reply error '测试目录不完整'
+        else
+            [ "$HNC_PROC_ROOT" = /proc ] || reply error '进程目录异常'
+        fi
+        [ -f "$BIN_DIR/hnc_rollback.sh" ] && [ ! -L "$BIN_DIR/hnc_rollback.sh" ] ||
+            reply error '缺少回退工具'
+        _hnc_import_guard=1
+        . "$BIN_DIR/hnc_rollback.sh" || reply error '加载回退工具失败'
+        unset _hnc_import_guard
+        rb_safe_home "$HNC_DIR" && rb_regular_or_absent "$LOCK.action" &&
+            { [ ! -e "$LOCK.action" ] || [ "$(stat -c %h "$LOCK.action")" = 1 ]; } &&
+            [ ! -L "$LOCK" ] && [ ! -L "$RUN/lock" ] && [ ! -L "$RUN/lock/mac" ] &&
+            [ -f "$PAUSE_FILE" ] && [ ! -L "$PAUSE_FILE" ] &&
+            [ "$(cat "$PAUSE_FILE")" = paused ] && fully_stopped ||
+            reply error '请先在本机暂停并确认已完全停服'
+        ;;
     pause|resume) ;;
-    *) reply error '用法：hnc_control.sh pause|resume|status' ;;
+    *) reply error '用法：hnc_control.sh pause|resume|status|prepare-620' ;;
 esac
 
 [ -d "$DATA_DIR" ] || reply error '未找到 HNC 数据目录'
@@ -91,7 +111,55 @@ if ! mkdir "$LOCK" 2>/dev/null; then
 fi
 trap 'rm -f "$LOCK/pid" "$LOCK.action" "$PAUSE_FILE.tmp.$$"; rmdir "$LOCK" 2>/dev/null' EXIT
 trap 'exit 1' HUP INT TERM
+if [ "$1" = prepare-620 ]; then
+    trap 'if [ ! -L "$LOCK" ] && [ ! -L "$LOCK/pid" ] && [ "$(cat "$LOCK/pid" 2>/dev/null)" = "$$" ]; then
+        rm -f "$LOCK/pid" "$LOCK.action"; rmdir "$LOCK" 2>/dev/null
+    fi' EXIT
+fi
 echo "$$" > "$LOCK/pid" && echo "$1" > "$LOCK.action" || reply error '无法记录启停操作'
+
+if [ "$1" = prepare-620 ]; then
+    # 锁次序为本机启停、运行树、httpd 单实例、配置。只把 8 借给单次
+    # 离线助手；没有 flock 的机型不尝试跨版本切换。
+    command -v flock >/dev/null 2>&1 && rb_take_runtime_lock "$HNC_DIR" ||
+        reply error '无法独占运行目录，请确认系统支持 flock 且没有其他升级操作'
+    rb_safe_home "$HNC_DIR" && rb_runtime_ok "$HNC_DIR" && fully_stopped ||
+        reply error '运行目录或进程状态已变化'
+    if [ -e "$HNC_DIR/.prev" ]; then
+        rb_known_snapshot "$HNC_DIR/.prev" || reply error '历史快照不完整，请保留现场'
+    fi
+    stage="$HNC_DIR/.hnc-preserved-620.$$"
+    [ ! -e "$stage" ] && [ ! -L "$stage" ] || reply error '保留槽已存在，请重试'
+    helper="$HNC_DIR/daemon/hnc_httpd/hnc_httpd"
+    "$helper" -hnc-dir "$HNC_DIR" -rollback-config=prepare-620 8>&8
+    rc=$?
+    staged_id=
+    if [ "$rc" = 10 ]; then
+        # 只在不同版本快照确有冲突时复制一次。
+        rb_stage_runtime "$HNC_DIR" "$stage" snapshot &&
+            staged_id=$(stat -c "%d:%i" "$stage") && [ -n "$staged_id" ] &&
+            rb_safe_home "$HNC_DIR" && fully_stopped ||
+            reply error '暂存未完成，请检查存储和服务状态'
+        "$helper" -hnc-dir "$HNC_DIR" -rollback-config=prepare-620 8>&8
+        rc=$?
+        # 原子交换失败时仅回收本次创建且仍能核实的完整副本。
+        # 交换后的归档已是另一 inode，绝不能按暂存目录清理。
+        if [ "$rc" != 0 ] && [ "$staged_id" = "$(stat -c '%d:%i' "$stage" 2>/dev/null)" ]; then
+            rb_clear_snapshot "$stage" || reply error '暂存未完成，已保留现场，请勿刷入旧版'
+        fi
+    fi
+    case "$rc" in
+        0)
+            if [ -e "$HNC_DIR/.prev" ] || [ -e "$DATA_DIR/notifications.json" ] || [ -n "$staged_id" ]; then
+                rb_known_snapshot "$HNC_DIR/.prev" && [ ! -e "$HNC_DIR/.prev/data_cfg/notifications.json" ] &&
+                    { [ -z "$staged_id" ] || [ "$staged_id" = "$(stat -c '%d:%i' "$HNC_DIR/.prev")" ]; } ||
+                    reply error '兼容快照回读不符，请勿刷入旧版'
+            fi
+            reply prepared_620 ;;
+        75) reply error '服务或配置锁忙，请保持暂停后重试' ;;
+        *) reply error '未确认降级准备完成。请勿刷入旧版或删除快照，核对终端提示后重试' ;;
+    esac
+fi
 
 perform_pause() {
     [ -r "$BIN_DIR/cleanup.sh" ] || reply error '缺少暂停清理工具'
