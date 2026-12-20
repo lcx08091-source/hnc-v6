@@ -3120,6 +3120,7 @@ function invalidateDpiSession(reason) {
   S.signal = null;
   clearSignalClientHistory();
   _renderSignalSheetInPlace(null, true);
+  if (window.HNCSettingsPanel) window.HNCSettingsPanel.resetSelfcheck();
   deviceRead = S.onlineRead = null;
   delete S.pendingVectorSync;
   invalidateReportReads();

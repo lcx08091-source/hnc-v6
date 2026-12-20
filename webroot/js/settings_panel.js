@@ -483,12 +483,40 @@ function renderSettingsPanel(anim1) {
 var SC_ST = { ok: [uiSvg('check'), '正常'], warn: [uiSvg('warn'), '警告'], fail: [uiSvg('cross'), '失败'], info: [uiSvg('info'), '信息'] };
 var SC_RANK = { fail: 3, warn: 2, ok: 1, info: 0 };
 var SC_IC = { system: 'cpu', shaping: 'gauge', firewall: 'shield', offload: 'rocket', network: 'wifi', ipv6: 'layers', time: 'refresh', process: 'heart', ident: 'search' };
-var SC = { running: false, t0: 0, timer: 0, waitT: 0, seenAt: 0, redact: LS.get('hnc6.sc-redact', '1') !== '0' };
+var SC = { running: false, runId: 0, t0: 0, timer: 0, waitT: 0, seenAt: 0, redact: LS.get('hnc6.sc-redact', '1') !== '0' };
+// 自检返回整份报告，按后端的四类状态复核摘要，不能把缺项当作零项失败。
+function scComplete(r) {
+  if (!r || !r.summary || !Array.isArray(r.sections)) return false;
+  var count = { ok: 0, warn: 0, fail: 0, info: 0 }, total = 0;
+  var valid = r.sections.every(function (sec) {
+    if (!sec || typeof sec.id !== 'string') return false;
+    if (sec.items == null) return true;
+    return Array.isArray(sec.items) && sec.items.every(function (it) {
+      if (!it || typeof it.status !== 'string' || !Object.prototype.hasOwnProperty.call(count, it.status)) return false;
+      count[it.status]++; total++; return true;
+    });
+  });
+  return valid && total > 0 && Object.keys(count).every(function (k) { return count[k] === r.summary[k]; });
+}
+function scCache(r) {
+  S.sc = r.available && !scComplete(r) ? { invalid: true } : r;
+}
+function resetSelfcheck() {
+  SC.runId++;
+  clearInterval(SC.timer); clearInterval(SC.waitT);
+  SC.timer = SC.waitT = SC.seenAt = 0;
+  SC.running = false; S.sc = null;
+  paintSc();
+}
 function loadSelfcheck() {
-  var accept = statusReader(null, { duringWrite: true });
+  if (SC.running) return Promise.resolve(S.sc);
+  var run = SC.runId, accept = statusReader(null, { duringWrite: true });
   return api.getSafe('/api/selfcheck', null, null).then(function (r) {
-    if (!accept('selfcheckReadSeq')) return null;
-    if (r && typeof r === 'object') { S.sc = r; if (r.running && !SC.running) scWaitIdle(); }
+    if (run !== SC.runId || !accept('selfcheckReadSeq')) return null;
+    if (r && typeof r === 'object') {
+      scCache(r);
+      if (r.running) scWaitIdle(); else paintSc();
+    }
     return r;
   });
 }
@@ -515,6 +543,7 @@ function scBody() {
     '<div class="btns" style="margin-top:6px"><button class="btn sec press" data-act="rec-start" style="flex:2.2">' + ico('flask') + '录制握手流量 10 分钟</button><button class="btn sec press" data-act="rec-stop" style="flex:1">停止</button></div>' +
     '<div id="rec-hint" style="margin-top:4px;font-size:12px;opacity:.7">录制内容包含连接设备访问的域名,只存本机、请勿随意分享。录完自动出现在「导出」列表。</div>';
   if (!r) {
+    if (!SC.running && S.sc && S.sc.invalid) return h + '<div class="note err">自检报告不完整，请重新自检</div>' + extraTools;
     return h + '<div class="note" style="text-align:center;margin:14px 0 10px">' + (SC.running ? '' : '还没有自检记录。自检会检查机型与系统、限速能力、防火墙、硬件加速、热点、IPv6、时间、进程和识别引擎，只读不改任何设置。') + '</div>' + extraTools;
   }
   var s = r.summary || {}, scVer = cleanVer(r.version, '');
@@ -543,7 +572,7 @@ function paintSc() {
 }
 function scSheet() {
   sheet('<h3>自检报告</h3><div class="sub">检查这台手机能不能完整支持 HNC 的各项功能</div><div id="sc-body">' + scBody() + '</div>', { tall: true, kind: 'selfcheck', onClose: function () { stopRecPolling(); if (S.page === 'settings') renderSettings(false); } });
-  if (!SC.running) loadSelfcheck().then(paintSc);
+  if (!SC.running) loadSelfcheck();
 }
 function scTick() {
   clearInterval(SC.timer);
@@ -559,6 +588,7 @@ function scBusy(e) { return !!e && (e.body ? e.body.error === 'busy' : /\bbusy\b
 /* 别处(另一个窗口 / 导出时顺带)正在跑: 每 2 秒看一次, 跑完就刷新 */
 function scWaitIdle() {
   if (SC.running) return;
+  SC.runId++;
   SC.running = true; SC.t0 = Date.now(); paintSc(); scTick();
   var pending = false; clearInterval(SC.waitT);
   var timer = SC.waitT = setInterval(function () {
@@ -570,20 +600,25 @@ function scWaitIdle() {
     api.getSafe('/api/selfcheck', null, null).then(function (r) {
       if (SC.waitT !== timer) return;
       pending = false;
-      if (r && !r.running) { clearInterval(timer); SC.waitT = 0; S.sc = r; scDone(); }
+      if (r && !r.running) { clearInterval(timer); SC.waitT = 0; scCache(r); scDone(); }
     });
   }, 2000);
 }
 function scRun() {
   if (SC.running) return;
+  if (!backgroundReadsAllowed()) { toast('请在服务重新连接后自检', 'warn'); return; }
+  var run = ++SC.runId;
   SC.running = true; SC.t0 = Date.now(); paintSc(); scTick();
   api.action('selfcheck_run', {}, { timeout: 45000, maxTime: 43 }).then(function (r) {
+    if (run !== SC.runId) return;
     var rep = detailJSON(r);
-    if (rep && Array.isArray(rep.sections)) { rep.available = true; rep.running = false; S.sc = rep; }
-    var s = (rep && rep.summary) || {};
+    if (!scComplete(rep) || rep.available === false || rep.running) throw new Error('自检报告不完整，请重新自检');
+    rep.available = true; rep.running = false; S.sc = rep;
+    var s = rep.summary;
     toast('自检完成 · ' + scSumTxt(s), num(s.fail) ? 'err' : num(s.warn) ? 'warn' : 'ok');
     scDone();
   }).catch(function (e) {
+    if (run !== SC.runId) return;
     SC.running = false; clearInterval(SC.timer);
     if (scBusy(e)) { toast('自检正在进行，请稍候', 'warn'); scWaitIdle(); return; }
     toast('自检失败：' + errText(e), 'err'); paintSc();
@@ -2647,7 +2682,7 @@ window.DPV_STATE = DPV_STATE;
 window.dpvLoadSilent = dpvLoadSilent;
 window.HNCSettingsPanel = {
   vectorRows: vectorSettingsRows, openHotspot: openHotspotPanel, render: renderSettingsPanel, loadSelfcheck: loadSelfcheck,
-  scSheet: scSheet, scRun: scRun, scExport: scExport, compatExport: compatExport,
+  scSheet: scSheet, scRun: scRun, resetSelfcheck: resetSelfcheck, scExport: scExport, compatExport: compatExport,
   recStart: recStart, recStop: recStop, showModuleUpdate: showModuleUpdate, showChangelog: showChangelog
 };
 })();
