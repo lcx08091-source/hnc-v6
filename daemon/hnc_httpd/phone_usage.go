@@ -443,7 +443,7 @@ type puConfig struct {
 	PlanGB       map[string]float64 `json:"plan_gb"`                  // "1"/"2" -> GB(0 = 无套餐)
 	AnchorGB     map[string]float64 `json:"anchor_gb,omitempty"`      // v5.38.0: 运营商掌厅手动校准锚点 GB
 	AnchorBase   map[string]uint64  `json:"anchor_base,omitempty"`    // v5.38.0: 设置校准锚点时的 HNC 周期累计基准字节
-	AnchorNsBase map[string]uint64  `json:"anchor_ns_base,omitempty"` // v6.1.0: 设置校准锚点时的系统 netstats 周期累计基准字节
+	AnchorNsBase map[string]uint64  `json:"anchor_ns_base,omitempty"` // 兼容旧配置保存的系统周期基准。重新录入只使用 AnchorAt 后的窗口。
 	AnchorAt     map[string]int64   `json:"anchor_at,omitempty"`      // v6.1.0: 设置校准锚点时的 Unix 秒时间戳
 	AnchorCycle  string             `json:"anchor_cycle,omitempty"`   // YYYYMMDD
 	WarnPercent  int                `json:"warn_percent"`             // 1-100
@@ -795,9 +795,6 @@ func actionPhoneUsageSetAt(hncDir string, p map[string]string, now time.Time) ac
 			if c.AnchorBase == nil {
 				c.AnchorBase = map[string]uint64{}
 			}
-			if c.AnchorNsBase == nil {
-				c.AnchorNsBase = map[string]uint64{}
-			}
 			if c.AnchorAt == nil {
 				c.AnchorAt = map[string]int64{}
 			}
@@ -809,24 +806,13 @@ func actionPhoneUsageSetAt(hncDir string, p map[string]string, now time.Time) ac
 				cycDays = puReadDaysFromDisk(hncDir, cycStart, now)
 			}
 			baseBytes := puSlotBytesForDays(hncDir, cycDays, cycStart, now, slotNum)
-			var calRes *calResult
-			if cal := calGet(hncDir); cal != nil {
-				if r := cal.result(); calUsable(r, cycStart, now) {
-					calRes = r
-				}
-			}
 			c.AnchorGB[slot] = f
 			c.AnchorBase[slot] = baseBytes
 			c.AnchorAt[slot] = now.Unix()
+			// 系统总量是后台上次对账的缓存。CheckedAt 仅标记任务开始，
+			// 即便同秒也不是录入时的基准。沿用 AnchorAt 后的系统窗口；
+			// 该窗口就绪前使用上面刚记录的 HNC 同源差分。
 			delete(c.AnchorNsBase, slot)
-			if calRes != nil {
-				for _, ns := range calRes.NetstatsCellBySim {
-					if ns.Slot == slotNum {
-						c.AnchorNsBase[slot] = ns.Total
-						break
-					}
-				}
-			}
 			changed++
 		}
 	}

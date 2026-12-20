@@ -852,7 +852,7 @@ func TestCalibrationCarrierAnchorNoDoubleCountAndAutoPromoteAlert(t *testing.T) 
 		},
 	}
 
-	// 1. 用户在 anchorTime 对照运营商掌厅设置手动校准锚点 3.5 GB(记录 HNC AnchorBase=200MB 与系统 AnchorNsBase=3000MB)
+	// 1. 用户在 anchorTime 对照运营商掌厅设置手动校准锚点 3.5 GB(记录 HNC AnchorBase=200MB 与 AnchorAt，系统旧缓存为 3000MB)
 	if ar := actionPhoneUsageSetAt(dir, map[string]string{
 		"plan_sim1_gb":   "4.0",
 		"warn_percent":   "80",
@@ -928,5 +928,3 @@ func TestCalibrationCarrierAnchorNoDoubleCountAndAutoPromoteAlert(t *testing.T) 
 		t.Fatalf("autoPromote alert gap not fixed: got n=%d alerts=%+v", n, firedAlerts)
 	}
 }
-
-
