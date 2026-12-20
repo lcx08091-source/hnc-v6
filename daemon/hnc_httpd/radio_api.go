@@ -13,6 +13,7 @@ import (
 // No location-bearing responses on the tethered LAN. The authenticated local
 // user explicitly starts every assessment. Closing the request cancels sampling.
 type radioAPIState struct {
+	survey         radioSurvey
 	quality        radioQualityHistory
 	nextQuality    time.Time
 	qualityHook    func(context.Context) (radioQualityResult, error)

@@ -66,6 +66,26 @@
       note('较早记录 ' + (Number.isInteger(a.stale_count) ? a.stale_count : '—') + ' 条 · 未能判定 ' + (Number.isInteger(a.unknown_count) ? a.unknown_count : '—') + ' 条') +
       note('记录可能重叠。电平快照不能直接归到某个 PCI。') + '</details>';
   }
+  // Network searches can include other operators. Never display them as
+  // serving cells, neighbors, or a list of uniquely identified base stations.
+  function surveySample(s, kind) {
+    var scanning = kind === 'scan';
+    if (!s || !validSlot(s.slot) || s.kind !== kind || typeof s.detail !== 'string' ||
+        (s.state !== 'complete' && !(scanning && s.state === 'partial')) ||
+        !Array.isArray(s.serving) || !Array.isArray(s.neighbors) || !Array.isArray(s.networks) ||
+        !Number.isInteger(s.stale_count) || s.stale_count < 0 || !Number.isInteger(s.ignored_count) || s.ignored_count < 0 ||
+        (scanning ? s.serving.length + s.neighbors.length : s.networks.length)) {
+      throw Error('本次测量不完整，请稍后再试。');
+    }
+    var n = s.serving.length + s.neighbors.length + s.networks.length;
+    if (s.available !== (n > 0) || n > 64) throw Error('本次测量不完整，请稍后再试。');
+    var html = note(stamp(s)) + '<strong>' + esc(s.state === 'partial' ? '部分搜索结果' :
+      scanning ? '周围网络' : '邻区刷新') + '</strong>' + note(s.detail);
+    if (n === 0) html += note('没有新的有效记录，不能据此判断附近有无基站。');
+    if (s.stale_count || s.ignored_count) html += note('已排除旧读数或时间异常 ' +
+      s.stale_count + ' 条 · 其他未采用 ' + s.ignored_count + ' 条');
+    return html + cells('服务与载波', s.serving) + cells('邻区', s.neighbors) + cells('搜索到的信号', s.networks);
+  }
   function quality(q) {
     if (!q || typeof q.available !== 'boolean' || typeof q.detail !== 'string') throw Error('缺少测量结果');
     var html = note(q.detail);
@@ -82,7 +102,8 @@
   }
   window.HNCRadio = function () {
     var closed = false, pending = '', preference = null, timer, deadline;
-    var observationHint = note('按需读取上网卡缓存，不主动扫网或切网。');
+    var survey = null;
+    var observationHint = note('评估只读缓存。刷新邻区会向系统请求一次新测量。');
     function clear() { clearInterval(timer); pending = ''; preference = null; if (check) check.hidden = true; }
     sheet('<h3>蜂窝网络</h3><div class="sub">仅限本机 · 小区参数可能透露位置，请勿公开截图。</div>' +
       '<div id="radio-panel">' +
@@ -90,7 +111,8 @@
       '<details class="radio-lock"><summary>频段 · 频点 · PCI <span class="badge b-gray">锁定未开放</span></summary>' +
       note('仅可查看系统记录。锁频段、锁频点和锁 PCI 需逐机验证写入、驻留与解锁。') + '</details>' +
       '<div id="radio-observation">' + observationHint + '</div>' +
-      group(button('assess', '评估当前网络', true)) + '</section>' +
+      group(button('assess', '评估当前网络', true) + button('refresh', '刷新邻区')) +
+      group(button('scan', '搜索周围网络')) + '<div id="radio-scan-prompt"></div></section>' +
       '<section class="tool-block"><h4>网络偏好</h4><div id="radio-pref"></div>' +
       group(button('state', '刷新偏好') + button('check', '核对双卡偏好')) +
       '<div id="radio-prompt"></div></section>' +
@@ -99,9 +121,25 @@
       '<div id="radio-latency"></div>' + group(button('quality', '测一次时延')) + '</section>' +
       '<div class="note" id="radio-status" role="status"></div></div>' +
       group(button('back', '信号详情') + '<button class="btn pri press" data-close>完成</button>'),
-    { kind: 'radio', tall: true, onClose: function () { closed = true; clear(); if (root) root.textContent = ''; } });
+    { kind: 'radio', tall: true, onClose: function () {
+      closed = true;
+      document.removeEventListener('visibilitychange', visibility);
+      window.removeEventListener('pagehide', cancelSurvey);
+      cancelSurvey(); clear();
+      if (root) root.textContent = '';
+    } });
     var root = $('#radio-panel'), status = $('#radio-status'), pref = $('#radio-pref'), prompt = $('#radio-prompt');
     var observed = $('#radio-observation'), measured = $('#radio-latency'), check = $('#radio-check'), sampleSlot;
+    var scanPrompt = $('#radio-scan-prompt');
+    function visibility() {
+      if (document.hidden) {
+        cancelSurvey();
+        scanPrompt.textContent = '';
+        pending = ''; prompt.textContent = '';
+      }
+    }
+    document.addEventListener('visibilitychange', visibility);
+    window.addEventListener('pagehide', cancelSurvey);
     function clearSamples() {
       observed.innerHTML = observationHint;
       measured.textContent = '';
@@ -122,6 +160,51 @@
     function busy(on) {
       root.setAttribute('aria-busy', String(on));
       Array.prototype.forEach.call(root.querySelectorAll('button'), function (b) { b.disabled = on; });
+    }
+    function cancelSurvey() {
+      var job = survey;
+      if (!job || job.cancelled) return;
+      job.cancelled = true;
+      if (!closed) {
+        scanPrompt.textContent = '';
+        status.textContent = '正在取消，已停止接收结果…';
+      }
+      if (job.token) api.post('/api/radio/survey', { op: 'cancel', token: job.token })
+        .catch(function () {
+          if (!closed && survey === job) status.textContent = '尚未确认停止，已忽略本次结果。';
+        });
+    }
+    function startSurvey(kind) {
+      if (document.hidden || survey) return;
+      var job = survey = { cancelled: false, token: '' };
+      var current = preference;
+      pending = ''; prompt.textContent = ''; scanPrompt.textContent = '';
+      clearSamples(); observed.textContent = '';
+      observed.parentNode.insertBefore(status, observed);
+      status.textContent = kind === 'scan' ? '正在搜索周围网络…' : '正在请求新的小区测量…';
+      busy(true);
+      scanPrompt.innerHTML = group(button('stop', '取消本次请求'));
+      api.post('/api/radio/survey', { op: 'prepare', kind: kind }).then(function (r) {
+        if (closed || job.cancelled || document.hidden) return;
+        if (!r || r.ok !== true || r.kind !== kind || typeof r.token !== 'string' || !/^[a-f0-9]{32}$/.test(r.token)) {
+          throw Error((r && r.detail) || '未取得本次测量许可。');
+        }
+        job.token = r.token;
+        return api.post('/api/radio/survey', { op: 'run', token: job.token }, { maxTime: 26, timeout: 29000 });
+      }).then(function (r) {
+        if (closed || job.cancelled || document.hidden) return;
+        if (!r || r.ok !== true || preference !== current) throw Error((r && r.detail) || '本次测量未确认。');
+        showSample(observed, r.survey, surveySample(r.survey, kind));
+        status.textContent = '';
+      }).catch(function (e) {
+        if (closed || job.cancelled) return;
+        status.textContent = e.status === 403 ? '仅限热点手机本机。' : errText(e);
+      }).then(function () {
+        survey = null;
+        if (closed) return;
+        if (job.cancelled) status.textContent = '已取消接收。系统停止搜索可能需要一些时间。';
+        scanPrompt.textContent = ''; busy(false);
+      });
     }
     function showPreference(p, op) {
       if (!p || typeof p.state !== 'string' || typeof p.detail !== 'string' || typeof p.known !== 'boolean' ||
@@ -201,12 +284,21 @@
     var actions = { disable_nr: '关闭 5G', allow_nr: '允许 5G', verify_nr: '验证关闭 5G', restore: '恢复原设置', keep: '保留偏好' };
     root.onclick = function (event) {
       var b = event.target.closest('button');
+      if (!closed && b && b.id === 'radio-stop') { cancelSurvey(); return; }
       if (!b || closed || hncControlBlocked() || root.getAttribute('aria-busy') === 'true') return;
       var op = b.id.slice(6);
+      if (op === 'start-scan' && pending === 'scan') { startSurvey('scan'); return; }
+      scanPrompt.textContent = '';
       if (op === 'confirm') { if (pending) send(pending); return; }
       pending = ''; prompt.textContent = '';
       if (op === 'cancel') return;
-      if (actions[op] && preference) {
+      if (op === 'refresh') startSurvey(op);
+      else if (op === 'scan') {
+        pending = 'scan';
+        scanPrompt.innerHTML = note('在当前上网卡搜索 4G 和 5G，可能短暂影响联网。约 15 秒后请求停止。需要开启系统定位，结果仅供本机查看，不会切换网络。') +
+          group(button('cancel', '取消') + button('start-scan', '确认搜索', true));
+        $('#radio-start-scan').scrollIntoView({ block: 'nearest' });
+      } else if (actions[op] && preference) {
         pending = op;
         prompt.innerHTML = note(card(preference.slot) + ' · ' + actions[op] +
           (op === 'verify_nr' ? '可能短暂断网。30 秒后尝试恢复原偏好，无法保留。' :

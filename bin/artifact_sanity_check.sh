@@ -74,6 +74,7 @@ for req in LICENSE webroot/index.html webroot/hyalite.js webroot/LICENSE-hyalite
 done
 
 if unzip -p "$ZIP" bin/hnc_applabel.dex 2>/dev/null | LC_ALL=C grep -a -qF "io/hnc/applabel/UsbTether;"; then ok "USB helper in DEX"; else fail "missing USB helper in DEX"; fi
+if unzip -p "$ZIP" bin/hnc_applabel.dex 2>/dev/null | LC_ALL=C grep -a -qF "io/hnc/applabel/RadioSurvey;"; then ok "radio survey helper in DEX"; else fail "missing radio survey helper in DEX"; fi
 VER=""; VC=""
 if [ -n "$ROOT_MODULE" ]; then
   unzip -p "$ZIP" module.prop > "$TMP.module.prop" 2>/dev/null

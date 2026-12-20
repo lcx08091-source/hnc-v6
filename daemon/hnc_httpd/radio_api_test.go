@@ -17,6 +17,7 @@ func TestFeatureLocalOnly630(t *testing.T) {
 	}{
 		{"/api/hotspot_features", `{"feature":"perf","enabled":true,"revision":"test"}`, s.apiHotspotFeatures},
 		{"/api/radio/assess", "{}", s.apiRadioAssess},
+		{"/api/radio/survey", "{\"op\":\"prepare\",\"kind\":\"scan\"}", s.apiRadioSurvey},
 		{"/api/radio/preference", `{"op":"state"}`, s.apiRadioPreference},
 		{"/api/radio/quality", "{}", s.apiRadioQuality},
 	} {

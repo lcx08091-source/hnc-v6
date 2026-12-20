@@ -465,6 +465,7 @@ func (srv *server) beginShutdown() {
 	srv.rmacAsync.mu.Lock()
 	srv.draining.Store(true)
 	srv.rmacAsync.mu.Unlock()
+	srv.radioAPI.survey.stop("")
 }
 
 // 共用通知停机时创建的截止时间，不为各组任务重置超时。

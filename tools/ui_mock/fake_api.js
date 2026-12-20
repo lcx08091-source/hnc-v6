@@ -2118,6 +2118,9 @@
     '/api/radio/assess': function () {
       return {ok:true, assessment:{available:false, state:'unavailable', detail:'演示环境不读取电话服务。', advice:'请在热点手机本机评估。'}};
     },
+    '/api/radio/survey': function () {
+      return {ok:false, detail:'演示环境不刷新邻区或搜索网络。'};
+    },
     '/api/radio/quality': function () {
       return {ok:true, quality:{available:false, detail:'演示环境不会发起网络测量。'}};
     },

@@ -187,6 +187,7 @@ func (s *server) handler() http.Handler {
 	mux.HandleFunc("/api/alert_config", s.apiAlertConfig)
 	mux.HandleFunc("/api/hotspot_features", s.apiHotspotFeatures)
 	mux.HandleFunc("/api/radio/assess", s.apiRadioAssess)
+	mux.HandleFunc("/api/radio/survey", s.apiRadioSurvey)
 	mux.HandleFunc("/api/radio/quality", s.apiRadioQuality)
 	mux.HandleFunc("/api/radio/preference", s.apiRadioPreference)
 	mux.HandleFunc("/api/notifications", s.apiNotifications)

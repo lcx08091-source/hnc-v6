@@ -38,6 +38,18 @@ func TestWebUIRadioContract(t *testing.T) {
 	dual, verifying := false, false
 	start := func() *http.ServeMux {
 		s := newServer(dir)
+		s.radioAPI.survey.runHook = func(_ context.Context, kind string) (radioSurveyResult, string) {
+			if in.Mode == "surveyDenied" {
+				return radioSurveyResult{}, "LOCATION_OFF"
+			}
+			header := "HNC-CELL-1 refresh COMPLETE 2 "
+			if kind == "scan" {
+				header = "HNC-CELL-1 scan PARTIAL 2 "
+			}
+			r, valid := decodeRadioSurvey(header+"10000 10200 3 0\nLTE 3 1750 0 1 1 -85 -11 10100\nNR 78 625000 990 0 0 -98 -10 10100\nNR 78 625000 983 0 0 -76 -9 9000", kind, 10200*time.Millisecond)
+			if !valid { t.Fatal("invalid synthetic frame") }
+			return r, ""
+		}
 		s.radioAPI.assessHook = func(context.Context) (radioAssessment, error) {
 			if in.Mode == "empty" {
 				return radioEmpty("ambiguous", "cellular"), nil
@@ -125,6 +137,7 @@ func TestWebUIRadioContract(t *testing.T) {
 		mux := http.NewServeMux()
 		mux.HandleFunc("/api/radio/preference", s.apiRadioPreference)
 		mux.HandleFunc("/api/radio/assess", s.apiRadioAssess)
+		mux.HandleFunc("/api/radio/survey", s.apiRadioSurvey)
 		mux.HandleFunc("/api/radio/quality", s.apiRadioQuality)
 		return mux
 	}
@@ -196,6 +209,7 @@ async function verify(page, html, call) {
       const response=JSON.parse(data.body);
       if (response.assessment) delete response.assessment.serving[0].pci;
       if (response.quality) delete response.quality.p90_ms;
+      if (response.survey) delete response.survey.networks;
       data.body=JSON.stringify(response);
     }
     if (mode==='trialEnd' && event.op==='state') {
@@ -517,6 +531,75 @@ async function verify(page, html, call) {
   assert.equal(latest().op,'state');
   assert(await unavailable('verify_nr'));
   assert.doesNotMatch(await pref.textContent(),/可进行临时验证/);
+  // Opening the panel and cancelling a scan prompt must not query the modem.
+  mode='';
+  n=events.length;
+  await button('scan').tap();
+  await button('start-scan').waitFor();
+  assert.match(await panel.innerText(),/可能短暂影响联网/);
+  await button('cancel').tap();
+  assert.equal(events.length,n);
+  await tap('refresh');
+  assert.deepEqual(ops(n),['prepare','run']);
+  assert.deepEqual(events[n].input,{op:'prepare',kind:'refresh'});
+  assert.deepEqual(latest().input,{op:'run',token:JSON.parse(events[n].body).token});
+  assert.match(await observation.textContent(),/卡 2.*邻区刷新.*旧读数或时间异常 1 条.*PCI 0.*邻区.*PCI 990/);
+  assert.doesNotMatch(await observation.textContent(),/983|搜索到的信号/);
+  await tap('refresh');
+  assert.equal(latest().status,429);
+  assert.match(await status.textContent(),/15 秒/);
+  assert.doesNotMatch(await observation.textContent(),/PCI/);
+  await call('restart');
+  n=events.length;
+  await button('scan').tap();
+  assert.equal(events.length,n);
+  await tap('start-scan');
+  assert.deepEqual(ops(n),['prepare','run']);
+  assert.deepEqual(events[n].input,{op:'prepare',kind:'scan'});
+  assert.match(await observation.textContent(),/部分搜索结果.*搜索到的信号.*PCI 0.*PCI 990/);
+  assert.doesNotMatch(await observation.textContent(),/服务与载波|983|邻区/);
+  assert(await panel.evaluate(el=>el.scrollWidth<=el.clientWidth));
+  await call('restart');
+  mode='surveyDenied';
+  await tap('refresh');
+  assert.match(await status.textContent(),/系统定位已关闭/);
+  assert.doesNotMatch(await observation.textContent(),/PCI/);
+  await call('restart');
+  mode='partial';
+  await tap('refresh');
+  assert.match(await status.textContent(),/不完整/);
+  assert.doesNotMatch(await observation.textContent(),/PCI/);
+  mode='';
+  for (const scenario of ['stop','hide','close']) {
+    await call('restart');
+    n=events.length;
+    hold={op:'run',until:new Promise(r=>{release=r;})};
+    try {
+      const [running]=await Promise.all([
+        page.waitForRequest(r=>r.url()===base+prefix+'survey' && r.postDataJSON().op==='run'),
+        button('refresh').tap()
+      ]);
+      assert(await button('assess').isDisabled());
+      const [stop]=await Promise.all([
+        page.waitForRequest(r=>r.url()===base+prefix+'survey' && r.postDataJSON().op==='cancel'),
+        scenario==='stop' ? button('stop').tap() : page.evaluate(kind=>{
+          if (kind==='close') { closeSheet(0); return; }
+          Object.defineProperty(document,'hidden',{configurable:true,value:true});
+          document.dispatchEvent(new Event('visibilitychange'));
+          delete document.hidden;
+        },scenario)
+      ]);
+      assert.deepEqual(stop.postDataJSON(),{op:'cancel',token:running.postDataJSON().token});
+    } finally {
+      release(); hold=null;
+    }
+    await page.waitForFunction(()=>!api.writeInFlight);
+    assert.deepEqual(ops(n),['prepare','run','cancel']);
+    if (scenario==='close') await open(true);
+    else await idle();
+    assert.doesNotMatch(await observation.textContent(),/PCI/);
+  }
+  console.log('PASS 仅手动刷新、搜索确认与部分结果、冷却、定位关闭、取消与迟到回执隔离');
   assert(events.every(e=>e.method==='POST'));
   assert.deepEqual(errors,[]);
   console.log('PASS 30 秒验证二次确认、取消、冲突、仅恢复、迟到回执隔离，电话服务为替身');
