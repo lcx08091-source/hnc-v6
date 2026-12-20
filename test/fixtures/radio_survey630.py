@@ -1,7 +1,7 @@
 """One-shot survey helper under JVM framework doubles. No Android, modem or network.
 
 Run with python3 -B test/fixtures/radio_survey630.py and an installed JDK.
-The simulated clock advances on dispatch only for the timeout cases.
+The simulated clock can advance during dispatch, delivery or completion.
 """
 from pathlib import Path
 import selectors
@@ -34,8 +34,30 @@ STUBS.update({
     }""",
     "os.SystemClock": """public class SystemClock {
         public static long elapsedRealtime() {
-            return android.telephony.TelephonyManager.sent
-                ? (Boolean.getBoolean("expired") ? 26100 : 10200) : 10000;
+            if (!android.telephony.TelephonyManager.sent) return 10000;
+            if (android.telephony.TelephonyManager.expired) return 26100;
+            return Long.getLong("callbackMS", 10200L);
+        }
+    }""",
+    "system.ErrnoException": """public final class ErrnoException extends Exception {}""",
+    "system.StructPollfd": """public final class StructPollfd {
+        public java.io.FileDescriptor fd;
+        public short events, revents;
+    }""",
+    "system.OsConstants": """public final class OsConstants {
+        public static final int POLLIN=1, POLLHUP=16;
+    }""",
+    "system.Os": """public final class Os {
+        private static int polls;
+        public static int poll(StructPollfd[] fds, int timeout) throws ErrnoException {
+            if (timeout != 0 || fds.length != 1 || fds[0].fd != java.io.FileDescriptor.in
+                || fds[0].events != OsConstants.POLLIN) throw new AssertionError();
+            if (Boolean.getBoolean("pollFailure")) throw new ErrnoException();
+            if (++polls >= Integer.getInteger("closedAt", Integer.MAX_VALUE)) {
+                fds[0].revents = OsConstants.POLLHUP;
+                return 1;
+            }
+            return 0;
         }
     }""",
     "location.LocationManager": """public class LocationManager {
@@ -49,6 +71,7 @@ STUBS.update({
     }""",
     "telephony.SubscriptionManager": """public class SubscriptionManager {
         public static int getActiveDataSubscriptionId() {
+            if (TelephonyManager.sent && Boolean.getBoolean("slowGuard")) TelephonyManager.expired = true;
             return TelephonyManager.sent && Boolean.getBoolean("changed")
                 ? 19427 : Integer.getInteger("sub", 18362);
         }
@@ -57,7 +80,7 @@ STUBS.update({
     "telephony.CellInfo": """public class CellInfo {
         public boolean isRegistered() { return this instanceof CellInfoLte; }
         public int getCellConnectionStatus() { return isRegistered() ? 1 : 0; }
-        public long getTimestampMillis() { return 10100; }
+        public long getTimestampMillis() { return Long.getLong("stampMS", 10100L); }
         public Object getCellIdentity() { return null; }
         public Object getCellSignalStrength() { return null; }
         public String toString() { return "Private-nonmeasurement-field"; }
@@ -123,6 +146,20 @@ STUBS.update({
         public void stopScan() {
             System.err.println("stop");
             if (Boolean.getBoolean("stopFailure")) throw new RuntimeException("private");
+            if (Boolean.getBoolean("afterStop")) {
+                cb.onResults(java.util.Arrays.asList(new CellInfoNr(),
+                    new CellInfoNr() {
+                        @Override public long getTimestampMillis() { return 25300; }
+                    }));
+            }
+            if (Boolean.getBoolean("delayedStop")) {
+                new Thread(() -> {
+                    try { Thread.sleep(50); } catch (InterruptedException e) { return; }
+                    System.err.println("ack");
+                    cb.onComplete();
+                }).start();
+                return;
+            }
             if (!Boolean.getBoolean("lostStop")) cb.onComplete();
         }
     }""",
@@ -130,7 +167,7 @@ STUBS.update({
         import java.util.*;
         import java.util.concurrent.Executor;
         public class TelephonyManager {
-            public static volatile boolean sent;
+            public static volatile boolean sent, expired;
             int id;
             public TelephonyManager createForSubscriptionId(int s) {
                 id = s;
@@ -153,7 +190,7 @@ STUBS.update({
             }
             public void requestCellInfoUpdate(Executor e, CellInfoCallback cb) {
                 List<CellInfo> cells = dispatch("refresh");
-                if (Boolean.getBoolean("expired")) return;
+                if (Boolean.getBoolean("expired")) { expired = true; return; }
                 e.execute(() -> {
                     if (Boolean.getBoolean("error")) cb.onError(2, new Error("private"));
                     cb.onCellInfo(cells);
@@ -166,6 +203,7 @@ STUBS.update({
                 if (Boolean.getBoolean("noHandle")) return null;
                 e.execute(() -> {
                     cb.onResults(cells);
+                    expired = Boolean.getBoolean("expired") || Boolean.getBoolean("lateComplete");
                     if (Boolean.getBoolean("error")) cb.onError(2);
                     if (!Boolean.getBoolean("expired") && !Boolean.getBoolean("wait")) {
                         cb.onComplete();
@@ -239,12 +277,36 @@ def main():
                 check(expected, key + "=true", op=op, dispatch=op + "\n")
             header = f"HNC-CELL-1 {op} COMPLETE 2 10000 10200 "
             check(header + "2 0" + LTE + NR, op=op, dispatch=op + "\n")
+            check(header + "2 0" + LTE + NR, "slowGuard=true", op=op, dispatch=op + "\n")
+            deadline = 16000 if op == "refresh" else 25000
+            check(f"HNC-CELL-1 {op} COMPLETE 2 10000 {deadline} 2 0" + LTE + NR,
+                  f"callbackMS={deadline}", op=op, dispatch=op + "\n")
             check(header + "0 0", "empty=true", op=op, dispatch=op + "\n")
             check(header + "64 9" + LTE * 64, "many=true", op=op, dispatch=op + "\n")
+            # EOF may arrive before the new input-monitor thread ever runs.
+            for at in (1, 2):
+                check("CANCELLED", "closedAt=" + str(at), op=op)
+            check("CANCELLED", "closedAt=3", op=op, dispatch=op + "\n")
+            check("UNCONFIRMED", "pollFailure=true", op=op)
 
         check("TIMEOUT", "expired=true", dispatch="refresh\n")
+        check("TIMEOUT", "callbackMS=16600", "stampMS=16400", dispatch="refresh\n")
+        check("HNC-CELL-1 scan PARTIAL 2 10000 25800 0 0", "callbackMS=25800",
+              "stampMS=25400", op="scan", dispatch="scan\n")
+        check("HNC-CELL-1 scan PARTIAL 2 10000 26100 2 0" + LTE + NR,
+              "lateComplete=true", op="scan", dispatch="scan\n")
+        # A future timestamp in an early batch must not become valid merely
+        # because the final callback arrived later. 0 counts as stale in Go.
+        check("HNC-CELL-1 scan PARTIAL 2 10000 26100 2 0" + (LTE + NR).replace("10100", "0"),
+              "lateComplete=true", "stampMS=19000", op="scan", dispatch="scan\n")
+        check("HNC-CELL-1 scan PARTIAL 2 10000 26100 0 0", "expired=true",
+              "empty=true", "afterStop=true", op="scan", dispatch="scan\nstop\n")
+        check("HNC-CELL-1 scan PARTIAL 2 10000 25000 0 0", "callbackMS=25000",
+              "wait=true", "empty=true", "afterStop=true", op="scan", dispatch="scan\nstop\n")
         check("UNCONFIRMED", "noHandle=true", op="scan", dispatch="scan\n")
         check("CANCELLED", "wait=true", op="scan", dispatch="scan\nstop\n", cancel=True)
+        check("CANCELLED", "wait=true", "delayedStop=true", op="scan",
+              dispatch="scan\nstop\nack\n", cancel=True)
         check("CHANGED", "wait=true", "changed=true", op="scan", dispatch="scan\nstop\n")
         check("CALL", "wait=true", "newCall=true", op="scan", dispatch="scan\nstop\n")
         check("HNC-CELL-1 scan PARTIAL 2 10000 26100 2 0" + LTE + NR,

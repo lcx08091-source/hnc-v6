@@ -57,8 +57,15 @@ func decodeRadioSurvey(raw, kind string, uptime time.Duration) (radioSurveyResul
 	}
 	slot, start, end, count, overflow := h[0], h[1], h[2], h[3], h[4]
 	nowMS := uptime.Milliseconds()
+	windowMS := int64(6000)
+	if kind == "scan" {
+		windowMS = 15000
+	}
+	// A partial scan may finish later while Android acknowledges the stop.
+	// That extra time never extends the measurement window.
 	// /proc/uptime is normally quantized to 10 ms.
 	if slot < 1 || slot > 2 || start <= 0 || end < start || end-start > 24000 ||
+		header[2] == "COMPLETE" && end-start > windowMS ||
 		end > nowMS+50 || end < nowMS-3000 || count > 64 || count != int64(len(lines)-1) ||
 		overflow > 65535 || overflow > 0 && count != 64 {
 		return none, false
@@ -72,8 +79,12 @@ func decodeRadioSurvey(raw, kind string, uptime time.Duration) (radioSurveyResul
 	}
 	// Use only fields present in this one callback stream. Matching radio
 	// parameters may be reused by different sites, so do not combine fields.
-	seen := make(map[radioKey]radioCell)
-	conflict := make(map[radioKey]bool)
+	type observation struct {
+		latest   radioCell
+		band     string // Conflict detection only, never fill a missing field.
+		conflict bool
+	}
+	seen := make(map[radioKey]*observation)
 	for _, line := range lines[1:] {
 		f := strings.Split(line, " ")
 		if len(f) != 9 || (f[0] != "LTE" && f[0] != "NR") || (f[4] != "0" && f[4] != "1") {
@@ -88,7 +99,7 @@ func decodeRadioSurvey(raw, kind string, uptime time.Duration) (radioSurveyResul
 		if !ok {
 			return none, false
 		}
-		if ms < start || ms > end {
+		if ms < start || ms > end || ms-start > windowMS {
 			r.Stale++
 			continue
 		}
@@ -113,19 +124,25 @@ func decodeRadioSurvey(raw, kind string, uptime time.Duration) (radioSurveyResul
 		age := int((end - ms) / 1000)
 		c.Age, c.stamp = &age, time.Duration(ms)*time.Millisecond
 		key := c.key()
-		if old, exists := seen[key]; exists {
-			if old.Role != c.Role || (old.Band != "" && c.Band != "" && old.Band != c.Band) {
-				conflict[key] = true
-			}
-			if old.stamp >= c.stamp {
-				continue
-			}
+		old := seen[key]
+		if old == nil {
+			seen[key] = &observation{latest: c, band: c.Band}
+			continue
 		}
-		seen[key] = c
+		if old.latest.Role != c.Role || old.band != "" && c.Band != "" && old.band != c.Band {
+			old.conflict = true
+		}
+		if old.band == "" {
+			old.band = c.Band
+		}
+		if old.latest.stamp < c.stamp {
+			old.latest = c
+		}
 	}
-	for key, c := range seen {
+	for _, sample := range seen {
+		c := sample.latest
 		switch {
-		case conflict[key]:
+		case sample.conflict:
 			r.Ignored++
 		case kind == "scan":
 			r.Networks = append(r.Networks, c)
@@ -144,7 +161,7 @@ func decodeRadioSurvey(raw, kind string, uptime time.Duration) (radioSurveyResul
 	r.Available = len(r.Serving)+len(r.Neighbors)+len(r.Networks) > 0
 	switch {
 	case r.State == "partial":
-		r.Detail = "搜索达到时间上限，仅列出停止前收到的记录。"
+		r.Detail = "搜索达到时间上限，仅列出截止前收到的记录。"
 	case kind == "scan":
 		r.Detail = "系统已结束本次搜索。结果可能含其他网络，无法据此确定可接入的小区。"
 	case len(r.Neighbors) == 0:

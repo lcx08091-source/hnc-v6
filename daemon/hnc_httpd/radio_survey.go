@@ -34,10 +34,9 @@ func (a *radioSurvey) stop(ticket string) bool {
 	if ticket != "" && ticket != a.ticket {
 		return false
 	}
+	a.ticket = ""
 	if a.cancel != nil {
 		a.cancel()
-	} else {
-		a.ticket = ""
 	}
 	return true
 }
@@ -137,13 +136,17 @@ func (s *server) handleRadioSurvey(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), budget)
 	a.cancel = cancel
 	a.mu.Unlock()
-	defer func() {
-		cancel()
-		a.mu.Lock()
-		a.ticket, a.kind, a.cancel = "", "", nil
-		a.mu.Unlock()
+	defer cancel()
+	result, problem := func() (radioSurveyResult, string) {
+		// Retire the ticket before checking the outcome. A concurrent stop
+		// either cancels this context under the same lock or gets a 409.
+		defer func() {
+			a.mu.Lock()
+			a.ticket, a.kind, a.cancel = "", "", nil
+			a.mu.Unlock()
+		}()
+		return run(ctx, kind)
 	}()
-	result, problem := run(ctx, kind)
 	if ctx.Err() != nil || s.draining.Load() || s.simActive() {
 		fail(503, "操作已中止，未采用采样结果")
 		return

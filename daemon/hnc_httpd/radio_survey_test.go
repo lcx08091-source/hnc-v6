@@ -325,3 +325,98 @@ func TestRadioSurveyProcess630(t *testing.T) {
 		t.Fatal("no cancellation EOF")
 	}
 }
+
+func TestRadioSurveyDeadline630(t *testing.T) {
+	for _, tc := range []struct {
+		kind, state string
+		end, limit  int
+		accepted    bool
+	}{
+		{"refresh", "COMPLETE", 16000, 16000, true},
+		{"refresh", "COMPLETE", 16600, 16000, false},
+		{"scan", "COMPLETE", 25000, 25000, true},
+		{"scan", "COMPLETE", 25800, 25000, false},
+		{"scan", "PARTIAL", 25800, 25000, true},
+	} {
+		raw := fmt.Sprintf("HNC-CELL-1 %s %s 2 10000 %d 2 0\nLTE 3 1750 0 1 1 -85 -11 %d\nNR 78 625000 990 0 0 -98 -10 %d", tc.kind, tc.state, tc.end, tc.limit, tc.limit+1)
+		r, ok := decodeRadioSurvey(raw, tc.kind, time.Duration(tc.end)*time.Millisecond)
+		if ok != tc.accepted || ok && (!r.Available || r.Stale != 1 || len(r.Networks)+len(r.Serving)+len(r.Neighbors) != 1) {
+			t.Errorf("%s %s end %d: late callback or measurement accepted", tc.kind, tc.state, tc.end)
+		}
+	}
+	// The WebUI contract intentionally uses a short simulated partial response.
+	const frame = "HNC-CELL-1 scan PARTIAL 2 10000 10200 3 0\nLTE 3 1750 0 1 1 -85 -11 10100\nNR 78 625000 990 0 0 -98 -10 10100\nNR 78 625000 983 0 0 -76 -9 9000"
+	if r, ok := decodeRadioSurvey(frame, "scan", 10200*time.Millisecond); !ok || r.State != "partial" || len(r.Networks) != 2 || r.Stale != 1 {
+		t.Fatal("short partial results lost")
+	}
+}
+
+func TestRadioSurveyBandConflictOrder630(t *testing.T) {
+	// n77 and n78 overlap. A newer sample reporting no single band must not
+	// erase the fact that two other records disagree on the band.
+	rows := []string{
+		"\nNR 77 625000 990 0 0 -98 -10 10100",
+		"\nNR 0 625000 990 0 0 -99 -11 10200",
+		"\nNR 78 625000 990 0 0 -96 -10 10300",
+	}
+	for _, kind := range []string{"scan", "refresh"} {
+		header := "HNC-CELL-1 " + kind + " COMPLETE 1 10000 10400 "
+		for _, order := range [][3]int{{0, 1, 2}, {0, 2, 1}, {1, 0, 2}, {1, 2, 0}, {2, 0, 1}, {2, 1, 0}} {
+			frame := header + "3 0" + rows[order[0]] + rows[order[1]] + rows[order[2]]
+			if r, ok := decodeRadioSurvey(frame, kind, 10400*time.Millisecond); !ok || r.Available || r.Ignored != 1 {
+				t.Errorf("%s: conflict was lost in order %v", kind, order)
+			}
+		}
+	}
+	frame := "HNC-CELL-1 scan COMPLETE 1 10000 10400 2 0" + rows[0] + rows[1]
+	if r, ok := decodeRadioSurvey(frame, "scan", 10400*time.Millisecond); !ok || len(r.Networks) != 1 || r.Networks[0].Band != "" {
+		t.Fatal("filled a missing band from an older sample")
+	}
+}
+
+type surveyReplyWriter struct {
+	*httptest.ResponseRecorder
+	onReply func()
+}
+
+func (w surveyReplyWriter) WriteHeader(code int) {
+	w.onReply()
+	w.ResponseRecorder.WriteHeader(code)
+}
+
+func TestRadioSurveyCancelDuringReply630(t *testing.T) {
+	s := notifServer621(t)
+	h := s.handler()
+	s.radioAPI.survey.runHook = func(context.Context, string) (radioSurveyResult, string) {
+		r, _ := decodeRadioSurvey(surveySuccess, "refresh", 10200*time.Millisecond)
+		return r, ""
+	}
+	ticket := prepareSurvey(t, h, "refresh")
+	cancelStatus := 0
+	w := surveyReplyWriter{httptest.NewRecorder(), func() {
+		cancelStatus = surveyCall(h, ticketBody("cancel", ticket)).Code
+	}}
+	s.handleRadioSurvey(w, notifReq621("POST", surveyURL, ticketBody("run", ticket)))
+	if w.Code != 200 || cancelStatus != 409 {
+		t.Fatalf("a cancellation was accepted after committing the result: reply=%d cancel=%d", w.Code, cancelStatus)
+	}
+}
+
+func TestRadioSurveyCancelOnce630(t *testing.T) {
+	s := notifServer621(t)
+	h := s.handler()
+	var ticket string
+	s.radioAPI.survey.runHook = func(ctx context.Context, kind string) (radioSurveyResult, string) {
+		for _, want := range []int{200, 409} {
+			if got := surveyCall(h, ticketBody("cancel", ticket)); got.Code != want || ctx.Err() == nil {
+				t.Fatalf("cancel got %d, want %d with context stopped", got.Code, want)
+			}
+		}
+		r, _ := decodeRadioSurvey(surveySuccess, kind, 10200*time.Millisecond)
+		return r, ""
+	}
+	ticket = prepareSurvey(t, h, "refresh")
+	if got := surveyCall(h, ticketBody("run", ticket)); got.Code != 503 || strings.Contains(got.Body.String(), "pci") {
+		t.Fatal("published a cancelled survey")
+	}
+}
