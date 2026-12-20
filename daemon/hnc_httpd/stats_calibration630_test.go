@@ -14,7 +14,7 @@ import (
 // The Android 14 fixture deliberately has twice as many bytes in Dev as Xt.
 // A cut between the two sections would otherwise create a false 5 GiB alert.
 func TestCalibrationIncompleteRead630(t *testing.T) {
-	for _, fault := range []string{"full-exit", "full-marker", "full-parser", "uid-exit"} {
+	for _, fault := range []string{"full-exit", "full-marker", "mixed-case", "java-error", "unable", "full-parser", "uid-exit"} {
 		t.Run(fault, func(t *testing.T) {
 			dir := t.TempDir()
 			defer clockForget(dir)
@@ -50,6 +50,12 @@ func TestCalibrationIncompleteRead630(t *testing.T) {
 						return prefix, errors.New("output truncated")
 					case "full-marker":
 						return prefix + "\n*** SERVICE 'netstats' DUMP TIMEOUT ***\n", nil
+					case "mixed-case":
+						return prefix + "\n *** service 'netstats' dump timeout ***\n", nil
+					case "java-error":
+						return prefix + "\nError dumping service netstats\n\tat test.fake\n", nil
+					case "unable":
+						return prefix + "\nUnable to dump netstats\n", nil
 					case "full-parser":
 						return prefix + strings.Repeat("a", (4<<20)+1), nil
 					}
@@ -127,7 +133,14 @@ func TestCalibrationChangedHotspot630(t *testing.T) {
 	now := calNow.Unix()
 	base := calSnap{T: now - 4*3600, HsIface: "wlan2", HsIfindex: 3, HsOK: true, HsBytes: 20 * mib}
 	cur := calSnap{T: now, HsIface: "wlan2", HsIfindex: 3, HsOK: true, HsBytes: 64 * mib}
+	// Real runtime state decoder, no access to a host interface.
+	dir := t.TempDir()
+	writeFileT(t, filepath.Join(dir, "run", "hnc_state"), "INACTIVE\n")
+	panel := &server{hncDir: dir}
+	c := calibrator{env: calEnv{hotspotIface: panel.currentHotspotIface,
+		readNetDev: func() ([]byte, error) { return nil, nil }}}
 	for _, mid := range []calSnap{
+		c.takeSnap(calNow.Add(-30 * time.Minute)),
 		{T: now - 1800, HsIface: "wlan1", HsIfindex: 9, HsOK: true},
 		{T: now - 1800, HsIface: "wlan2", HsIfindex: 3, HsOK: true, HsBytes: 2 * mib},
 	} {
@@ -136,6 +149,12 @@ func TestCalibrationChangedHotspot630(t *testing.T) {
 		if calShouldAutoPromote("auto", &r, calCellSim{}, 0) {
 			t.Errorf("cross-interface/reset gap promoted system counters as hardware bypass: %+v", mid)
 		}
+	}
+	c.env.hotspotIface = func() string { return "wlan2" }
+	c.env.readNetDev = func() ([]byte, error) { return nil, errors.New("counter unavailable") }
+	transient := c.takeSnap(calNow.Add(-30 * time.Minute))
+	if w := calLiveWindow([]calSnap{base, transient}, cur, uid); w == nil || w.HotspotGapPct == nil || *w.HotspotGapPct != 50 {
+		t.Errorf("transient same-interface read discarded usable deltas: %+v", w)
 	}
 	// A later contiguous interval is usable without waiting for old snapshots to age out.
 	switchOver := calSnap{T: now - 3*3600, HsIface: "wlan1", HsOK: true}

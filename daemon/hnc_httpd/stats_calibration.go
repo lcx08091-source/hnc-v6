@@ -655,6 +655,7 @@ type calSnap struct {
 	HsIfindex int
 	HsBytes   uint64
 	HsOK      bool
+	HsMissing bool // 已探测到无可信接口，区别于单次读取计数器失败。
 	FwdV4     uint64
 	FwdV4OK   bool
 	FwdV6     uint64
@@ -676,9 +677,11 @@ func calLiveWindow(snaps []calSnap, cur calSnap, uid *nsDump) *calOffloadWin {
 		if age <= 0 || age > int64(calSnapKeep/time.Second) {
 			continue
 		}
+		if s.HsMissing || s.HsIface != "" && s.HsIface != cur.HsIface {
+			continuous = false
+		}
 		if continuous && s.HsOK {
-			continuous = s.HsIface == cur.HsIface && s.HsBytes <= bytes &&
-				(index == 0 || s.HsIfindex == 0 || s.HsIfindex == index)
+			continuous = s.HsBytes <= bytes && (index == 0 || s.HsIfindex == 0 || s.HsIfindex == index)
 			if index == 0 {
 				index = s.HsIfindex
 			}
@@ -955,14 +958,17 @@ func calRunIptWithFallback(run func(time.Duration, string, ...string) (string, e
 func (c *calibrator) takeSnap(now time.Time) calSnap {
 	s := calSnap{T: now.Unix()}
 	if c.env.hotspotIface != nil && c.env.readNetDev != nil {
-		if hs := c.env.hotspotIface(); hs != "" {
-			if raw, err := c.env.readNetDev(); err == nil {
-				if v, ok := puParseNetDev(raw)[hs]; ok {
-					s.HsIface, s.HsBytes, s.HsOK = hs, v[0]+v[1], true
-					if c.env.ifindex != nil {
-						s.HsIfindex = c.env.ifindex(hs)
-					}
+		s.HsIface = c.env.hotspotIface()
+		if s.HsIface == "" {
+			s.HsMissing = true
+		} else if raw, err := c.env.readNetDev(); err == nil {
+			if v, ok := puParseNetDev(raw)[s.HsIface]; ok {
+				s.HsBytes, s.HsOK = v[0]+v[1], true
+				if c.env.ifindex != nil {
+					s.HsIfindex = c.env.ifindex(s.HsIface)
 				}
+			} else {
+				s.HsMissing = true
 			}
 		}
 	}
@@ -1001,13 +1007,20 @@ func (c *calibrator) readNetstats(flag string, keep func(string, int) bool) *nsD
 	if err != nil || out == "" {
 		return nil
 	}
-	if strings.Contains(out, "DUMP ") && radioDumpFailure.MatchString(out) ||
-		strings.Contains(out, "Exception") && radioDumpException.MatchString(out) {
-		return nil
-	}
 	dump, err := parseNetstatsDump(strings.NewReader(out), keep)
 	if err != nil {
 		return nil
+	}
+	// 服务可能在有效数据之后才返回错误，甚至继续输出堆栈。
+	// 直接跳过占绝大多数的计数桶和身份行，不给整份大文件套正则。
+	for raw := range strings.Lines(out) {
+		line := strings.TrimSpace(raw)
+		if line == "" || strings.HasPrefix(line, "st=") || strings.HasPrefix(line, "ident=") || strings.HasPrefix(line, "NetworkStatsHistory:") {
+			continue
+		}
+		if radioDumpFailure.MatchString(line) || radioDumpException.MatchString(line) {
+			return nil
+		}
 	}
 	return dump
 }
