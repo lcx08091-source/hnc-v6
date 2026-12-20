@@ -125,6 +125,12 @@ func htmlCSP(doc []byte) string {
 	return v
 }
 
+// 液态玻璃和赛博主题的数字字体随 CSS 内嵌。只在静态 WebUI 页面
+// 允许字体使用 data:，不改脚本、连接、配对页或 API 的策略。
+func webrootCSP(doc []byte) string {
+	return htmlCSP(doc) + "; font-src 'self' data:"
+}
+
 func isHTMLContentType(ct string) bool {
 	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(ct)), "text/html")
 }

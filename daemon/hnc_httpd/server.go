@@ -327,7 +327,7 @@ func (s *server) serveIndex(w http.ResponseWriter, r *http.Request) {
 	index, err := s.readWebAsset("index.html")
 	if err == nil {
 		index = s.staticAssets.Index(index, webuiVersionedAssets, []string{"hyalite.js", "js/vector_v6.js", "js/settings_panel.js", "js/radio.js", "js/apps.js", "js/stats.js"}, s.readWebAsset)
-		index.ServeHTML(w, r, "index.html", "private, no-cache", htmlCSP)
+		index.ServeHTML(w, r, "index.html", "private, no-cache", webrootCSP)
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -356,7 +356,7 @@ func (s *server) serveWebrootPage(name string) http.HandlerFunc {
 			return
 		}
 		if contentType == "" {
-			asset.ServeHTML(w, r, name, "no-cache", htmlCSP)
+			asset.ServeHTML(w, r, name, "no-cache", webrootCSP)
 			return
 		}
 		cacheControl := "no-cache"

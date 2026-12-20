@@ -136,6 +136,9 @@ func TestWebUIHTMLRevalidationKeepsScriptPolicy(t *testing.T) {
 				if !strings.Contains(policy, want) {
 					t.Errorf("missing page script policy on 200: %s", policy)
 				}
+				if !strings.Contains(policy, "font-src 'self' data:") {
+					t.Errorf("embedded WebUI fonts blocked: %s", policy)
+				}
 				for _, h := range []http.Handler{first, restarted} {
 					cached := get(h, path, encoding, tag)
 					if cached.Code != 304 || cached.Body.Len() != 0 || cached.Header().Get("ETag") != tag {
