@@ -90,6 +90,15 @@ async function slowStudio(browser,hide) {
     await delayedScript(browser,'apps','stats','/api/self/studio');
     await delayedScript(browser,'settings','settings_panel','/api/metrics');
     await delayedScript(browser,'vector','vector_v6','/api/v6/thermo');
+    await scenario(browser,'预热中的护航入口可以打开，返回设备页后换成实际状态','devices','/js/vector_v6.js',async (page,release) => {
+      await page.locator('#v6-dev-strip-mount [data-act="open-vector"]').tap();
+      await page.locator('#p-vector.on [data-vector-placeholder]').waitFor();
+      release();
+      await page.waitForFunction(() => vectorReady && !document.querySelector('[data-vector-placeholder]'));
+      await page.locator('#tabs [data-tab="devices"]').tap();
+      await page.locator('#p-devices.on #v6-dev-strip-mount .v6-dev-banner-l[data-v6-act]').waitFor();
+      assert.equal(await page.locator('#v6-dev-strip-mount [data-act="open-vector"]').count(),0);
+    });
     await slowStudio(browser,true);
     await slowStudio(browser,false);
   } finally { await browser.close(); }

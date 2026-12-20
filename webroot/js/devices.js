@@ -1430,7 +1430,10 @@ function renderDevices(anim1) {
     '<svg class="net-chart" id="spark" role="img" aria-label="近期上下行速率曲线"' + (motionTheme() === 'liquid' ? ' tabindex="0" aria-describedby="hero-spark-hud" aria-keyshortcuts="ArrowLeft ArrowRight Home End"' : '') + '></svg>' +
     '<div id="hero-spark-hud"></div>' +
     '<div class="net-feedback"><div id="hero-limiter-slot">' + activeLimiterBarHtml() + '</div>' +
-    '<div id="v6-dev-strip-mount">' + (typeof v6DevicesStripHtml === 'function' ? v6DevicesStripHtml() : '') + '</div></div></section>' +
+    // HTTP 预热期间沿用护航条的实际高度，避免脚本到达时把下方的触控目标推走。
+    '<div id="v6-dev-strip-mount">' + (typeof v6DevicesStripHtml === 'function' ? v6DevicesStripHtml() :
+      '<div class="v6-dev-banner" data-mkey="v6-dev-banner"><button type="button" class="v6-dev-banner-l press" data-act="open-vector">' +
+      '<span class="txt">查看智能护航状态</span>' + ico('right') + '</button></div>') + '</div></div></section>' +
     // Keep #dev-list in a stable keyed parent. A layout change must not
     // replace the device editors or lose their pending values.
     '<div class="roster-frame"><div id="roster" class="' + (focus ? 'focus-surface focus-roster' : 'standard-roster') + '">' +

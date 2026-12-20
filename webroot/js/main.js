@@ -230,6 +230,7 @@ function go(name) {
   } else {
     placeSegs(to);
   }
+  if (name === 'devices' && typeof v6RefreshDevicesBannerDom === 'function') v6RefreshDevicesBannerDom();
   if (name === 'apps' && typeof paintAppsDot === 'function') paintAppsDot();
   if (S.style === 'liquid' && S.glassMode !== 'frosted' && typeof rebindHyaliteTargets === 'function') {
     rebindHyaliteTargets(null, false, true);
@@ -2511,6 +2512,7 @@ document.addEventListener('click', function (e) {
       break;
     case 'clean-offline': doCleanOffline(); break;
     case 'release': doRelease(); break;
+    case 'open-vector': go('vector'); break;
     case 'batch': S.batch = !S.batch; S.picked = {}; renderDevices(false); break;
     case 'b-all': visibleDevs().forEach(function (x) { S.picked[x.mac] = 1; }); renderDevices(false); break;
     case 'b-none': S.picked = {}; renderDevices(false); break;

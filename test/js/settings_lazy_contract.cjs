@@ -197,8 +197,9 @@ async function optionalAssets(page, root, call) {
 // 从设备页触发设置代码下载。脚本来自真实 Go 静态路由，业务只返回两项已有的不同状态。
 async function hotspotShortcut(page, root, call) {
   const origin = 'http://shortcut.invalid', scripts = [], reads = [], issues = [];
-  let release;
+  let release, releaseVector, delayVector = false;
   const delayed = new Promise(resolve => { release = resolve; });
+  const vectorGate = new Promise(resolve => { releaseVector = resolve; });
   page.setDefaultTimeout(8000);
   page.on('pageerror', e => issues.push(e.message));
   await page.route('**/*', async route => {
@@ -216,6 +217,7 @@ async function hotspotShortcut(page, root, call) {
       return route.fulfill({json:apiFixture(f)});
     }
     if (f !== '/' && !/^\/(css\/|js\/|hyalite\.js)/.test(f)) return route.abort();
+    if (delayVector && f === '/js/vector_v6.js') await vectorGate;
     const asset = await call(f + url.search, {root});
     if (f === '/js/settings_panel.js') {
       const attempt = scripts.push(url.search);
@@ -252,6 +254,7 @@ async function hotspotShortcut(page, root, call) {
     assert.deepEqual(reads,['GET']);
     assert.equal(scripts.length,1);
     await close();
+    delayVector = true;
     await page.reload();
     // 全局操作的展开状态会保留，重新打开页面不应自动下载设置或读取开关。
     await entry.waitFor();
@@ -272,13 +275,21 @@ async function hotspotShortcut(page, root, call) {
     assert.equal(await page.locator('#sheet.show').count(),0);
     assert.equal(await page.locator('#q').inputValue(),'保留搜索');
     assert.deepEqual(reads,['GET']);
+    // 触屏选定落点后护航脚本才到达，原位置必须仍然指向热点入口。
+    await page.waitForFunction(() => !!document.querySelector('script[src*="vector_v6.js?"]'));
+    const before = await entry.boundingBox();
+    releaseVector();
+    await page.waitForFunction(() => !!window.HNCVectorV6 && !!document.querySelector('#v6-dev-strip-mount [data-v6-act]'));
+    const after = await entry.boundingBox();
+    assert(Math.abs(before.y - after.y) < 1, '预热导致热点入口移动 ' + (after.y - before.y) + ' px');
+    assert(await entry.evaluate((el,box) => el.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2)), before));
     await entry.tap();
     await checkPanel();
     assert.deepEqual(reads,['GET','GET']);
     assert.deepEqual(scripts,[scripts[0], scripts[0], scripts[0] + '&retry=1']);
     assert.deepEqual(issues,[]);
     console.log('通过 · 设备页展开全局操作、热点性能冷启动、刷新保留展开、503 后重试、关闭后迟到不重开、保留搜索与已保存开关');
-  } finally { release(); }
+  } finally { release(); releaseVector(); }
 }
 
 // 护航与设置可按任意顺序到达。挂起真实脚本，再注入一次 503。
