@@ -116,6 +116,11 @@ func (s *server) testNotifications(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer s.notificationTestMu.Unlock()
+	// Cancellation after the middleware check must not charge the
+	// cooldown or replace the last receipt with a non-attempt.
+	if s.rejectExpiredAction(w, r) {
+		return
+	}
 	if time.Since(s.notificationTestAt) < 5*time.Second {
 		writeActionResp(w, 429, actionResp{Error: "rate limited", Detail: "请间隔 5 秒再试"})
 		return

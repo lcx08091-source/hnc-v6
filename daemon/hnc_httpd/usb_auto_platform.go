@@ -213,6 +213,7 @@ func usbTetherState(dump string) (string, bool) {
 	found := false
 	depth := -1
 	iface := ""
+	seen := make(map[string]bool)
 	for _, raw := range strings.Split(dump, "\n") {
 		line := strings.TrimSpace(raw)
 		if line == "" {
@@ -242,11 +243,17 @@ func usbTetherState(dump string) (string, bool) {
 		if !hncUSBTetherRE.MatchString(m[1]) {
 			continue
 		}
-		if m[3] != "0" || iface != "" {
+		// Some devices expose both NCM and RNDIS. Inactive interfaces
+		// may occur in either order. Repeated or conflicting rows are unsafe.
+		if m[3] != "0" || seen[m[1]] {
 			return "", false
 		}
+		seen[m[1]] = true
 		switch m[2] {
 		case "TetheredState":
+			if iface != "" {
+				return "", false
+			}
 			iface = m[1]
 		case "AvailableState", "UnavailableState":
 		default:

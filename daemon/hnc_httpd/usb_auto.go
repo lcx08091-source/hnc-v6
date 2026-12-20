@@ -12,7 +12,10 @@ import (
 // A session starts unarmed, even after a service restart. Only two consecutive
 // unplugged samples can arm the next attempt. Reconfiguring the gadget can reset
 // the USB controller briefly and must never look like a second insertion.
-const usbSampleInterval = 3 * time.Second
+const (
+	usbSampleInterval = 3 * time.Second
+	usbFlagInterval   = 30 * time.Second
+)
 
 type usbCable uint8
 
@@ -70,19 +73,29 @@ func (u *usbAutoController) disabled() featureStatus {
 	return featureStatus{Available: true, State: "disabled", Detail: "开启时会检查系统接口。只在下次解锁状态下插线时尝试一次。"}
 }
 
-// Under mu. Never arm a session on the strength of a file appearing; only
-// invalidate a previous opt-in. There is no recurring disk poll while idle.
+// Under mu. Retire the listener as soon as any reader observes a revocation.
+// A previously armed session cannot regain consent from a file reappearing.
 func (u *usbAutoController) savedStatusLocked() featureStatus {
 	if u.status.Enabled && !u.suspended {
 		enabled, err := loadFeatureFlag(u.dir, "usb")
-		if err != nil {
-			return featureStatus{State: "failed", Available: u.hw.supported(), Detail: "无法核实 USB 开关。请检查配置并重新保存。"}
-		}
 		if !enabled {
-			return u.disabled()
+			u.cancel()
+			u.ctx, u.cancel = context.WithCancel(context.Background())
+			u.ready = false
+			if err != nil {
+				u.status = featureStatus{State: "failed", Available: u.hw.supported(), Detail: "无法核实 USB 开关。请检查配置并重新保存。"}
+			} else {
+				u.status = u.disabled()
+			}
 		}
 	}
 	return u.status
+}
+
+func (u *usbAutoController) sessionEnabled(ctx context.Context) bool {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return ctx.Err() == nil && !u.stopped && !u.suspended && u.savedStatusLocked().Enabled
 }
 
 func (s *server) usbAutoStatus() featureStatus {
@@ -220,13 +233,19 @@ func (s *server) usbAutoLoop(stop <-chan struct{}) {
 	for {
 		u.mu.Lock()
 		select {
+		case <-stop:
+			u.mu.Unlock()
+			return
+		default:
+		}
+		select {
 		case <-u.wake:
 		default:
 		}
 		ctx, enabled, ready := u.ctx, u.status.Enabled && !u.suspended, u.ready
 		u.mu.Unlock()
 		if enabled {
-			u.watch(ctx, ready)
+			s.watchUSB(ctx, ready)
 		}
 		select {
 		case <-stop:
@@ -265,11 +284,15 @@ func waitUSB(ctx context.Context, delay time.Duration) bool {
 	}
 }
 
-func (u *usbAutoController) watch(ctx context.Context, ready bool) {
+func (s *server) watchUSB(ctx context.Context, ready bool) {
+	u := s.usbAuto
+	if s.draining.Load() || !u.sessionEnabled(ctx) {
+		return
+	}
 	if !ready && !u.probe(ctx) {
 		// The framework sometimes becomes ready after the daemon on cold boot.
 		u.report(ctx, "checking", "系统 USB 接口尚未就绪，稍后再检查一次。")
-		if !waitUSB(ctx, 30*time.Second) {
+		if !waitUSB(ctx, 30*time.Second) || s.draining.Load() || !u.sessionEnabled(ctx) {
 			return
 		}
 		if !u.probe(ctx) {
@@ -281,7 +304,16 @@ func (u *usbAutoController) watch(ctx context.Context, ready bool) {
 	var armed, consumed bool
 	var link string
 	var index int
-	for ctx.Err() == nil {
+	// Piggyback on enabled cable sampling. No wakeups, commands or file
+	// checks are scheduled for a disabled or retired listener.
+	nextCheck := time.Now().Add(usbFlagInterval)
+	for ctx.Err() == nil && !s.draining.Load() {
+		if now := time.Now(); !now.Before(nextCheck) {
+			if !u.sessionEnabled(ctx) {
+				return
+			}
+			nextCheck = now.Add(usbFlagInterval)
+		}
 		cable := u.hw.cable()
 		switch cable {
 		case usbDetached:
@@ -304,7 +336,7 @@ func (u *usbAutoController) watch(ctx context.Context, ready bool) {
 			case armed && cable == usbConnected:
 				// Consume before any external call, including failed and timed-out attempts.
 				armed, consumed = false, true
-				link, index = u.attempt(ctx)
+				link, index = s.attemptUSB(ctx)
 				u.mu.Lock()
 				available := u.status.Available
 				u.mu.Unlock()
@@ -341,17 +373,15 @@ func (u *usbAutoController) allowed(ctx context.Context) bool {
 	}
 	// Check both sides of the slow Android capability reads. A missing,
 	// damaged or revoked flag retires this session until an explicit save.
-	if st := u.savedStatusLocked(); !st.Enabled {
-		u.status, u.ready = st, false
-		u.cancel()
-		u.ctx, u.cancel = context.WithCancel(context.Background())
+	if !u.savedStatusLocked().Enabled {
 		return false
 	}
 	_, err := os.Lstat(filepath.Join(u.dir, "data", "hnc.paused"))
 	return os.IsNotExist(err) && u.hw.cable() == usbConnected
 }
 
-func (u *usbAutoController) attempt(ctx context.Context) (string, int) {
+func (s *server) attemptUSB(ctx context.Context) (string, int) {
+	u := s.usbAuto
 	u.report(ctx, "checking", "正在核对 USB 功能和已有共享。")
 	if !u.allowed(ctx) || !u.hw.idle(ctx) {
 		u.report(ctx, "skipped", "USB 已在使用或当前功能不明确，已保留原模式。")
@@ -361,7 +391,13 @@ func (u *usbAutoController) attempt(ctx context.Context) (string, int) {
 		u.report(ctx, "skipped", "已有共享或系统状态不明确，未重复请求。")
 		return "", 0
 	}
-	if !u.allowed(ctx) {
+	// The framework query can take seconds. A user may already have asked
+	// for MTP while the live function mask still reports idle.
+	if s.draining.Load() || ctx.Err() != nil || !u.hw.idle(ctx) {
+		u.report(ctx, "skipped", "无法再次确认 USB 空闲，已保留原模式。")
+		return "", 0
+	}
+	if !u.allowed(ctx) || s.draining.Load() {
 		u.report(ctx, "skipped", "插线状态已变化或模块已暂停，未请求共享。")
 		return "", 0
 	}
