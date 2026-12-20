@@ -209,18 +209,38 @@ function focusTimeline(rows) {
       '<span>热点 <b class="num">' + bytes(x.hh) + '</b></span></div></section>';
 }
 
-function focusUsageOverview(totals, rows, sims, warn, sections) {
+function puByteCount(n) { return Number.isSafeInteger(n) && n >= 0 ? n : null; }
+function puCardBytes(n) { return puByteCount(n) == null ? '—' : bytes(n); }
+
+// 与 puAlertDecision 对齐。used_pct 已舍入到一位小数，不能据此判定提醒或超额。
+function puPlanProgress(sm, warn) {
+  var plan = sm.plan_bytes, used = sm.cycle_used;
+  var p = { slot: num(sm.slot), plan: puByteCount(plan), used: puByteCount(used) };
+  if (!p.plan || p.used == null) return p;
+  // 先拆商和余数，避免大套餐直接乘提醒比例时超出安全整数范围。
+  var threshold = Math.floor(plan / 100) * warn + Math.ceil((plan % 100) * warn / 100);
+  p.full = used >= plan;
+  p.near = !p.full && used >= threshold;
+  p.width = Math.min(100, used / plan * 100);
+  var pct = Math.round(used * 1000 / plan) / 10;
+  p.label = trim0(pct.toFixed(1)) + '%';
+  if (pct === 0 && used > 0) p.label = '<0.1%';
+  else if (!p.full && (pct === 100 || (!p.near && pct === warn))) p.label = '<' + p.label;
+  else if (pct === 100 && used > plan) p.label = '>100%';
+  return p;
+}
+
+function focusUsageOverview(totals, rows, plans, sections) {
   var up = totals('cellular') + totals('wifi');
   var selected = bytes(up).split(' '), phone = totals('local'), shared = totals('hotspot');
   var t = phone + shared;
   function pct(v) { return t > 0 ? ' · ' + Math.round(100 * v / t) + '%' : ''; }
   var plan = [], alarms = [];
-  sims.forEach(function (s) {
-    if (!(num(s.plan_bytes) > 0) || s.used_pct == null) return;
-    var used = num(s.used_pct);
-    var text = '卡' + num(s.slot) + ' ' + trim0(used.toFixed(1)) + '%';
+  plans.forEach(function (p) {
+    if (!p.label) return;
+    var text = '卡' + p.slot + ' ' + p.label;
     plan.push(text);
-    if (used >= warn || used >= 100) alarms.push(text + (used >= 100 ? ' 已达套餐上限' : ' 接近套餐上限'));
+    if (p.near || p.full) alarms.push(esc(text) + (p.full ? ' 已达套餐上限' : ' 接近套餐上限'));
   });
   var summary = '<div class="fd-total fd-usage-total"><div class="num">' + selected[0] + ' <span>' + selected[1] + '</span></div>' +
     '<div class="fd-total-label">蜂窝与 Wi-Fi 合计</div></div>' +
@@ -255,14 +275,16 @@ function puBodyParts() {
     return slotN >= 1 && slotN <= (maxSlots || 2);
   });
   var unattrBytes = num(r.unattributed_cycle_bytes) || num(r.unattributed_cell_bytes);
-  var simCardsHtml = sims.length ? '<div>' + sims.map(function (sm) {
+  var plans = sims.map(function (sm) { return puPlanProgress(sm, warn); });
+  var simCardsHtml = sims.length ? '<div>' + sims.map(function (sm, i) {
     var slotN = num(sm.slot);
     var carrierStr = String(sm.carrier || '').trim();
     var customStr = String(sm.custom_name || '').trim();
     var lab = '卡' + slotN;
     if (carrierStr && customStr && customStr !== carrierStr) lab += ' · ' + carrierStr + '（' + customStr + '）';
     else if (carrierStr || customStr) lab += ' · ' + (carrierStr || customStr);
-    var plan = num(sm.plan_bytes), planGB = num(slotN === 1 ? cfg.plan_sim1_gb : cfg.plan_sim2_gb, plan ? gb(plan) : 0), used = num(sm.cycle_used), pct = sm.used_pct == null ? null : num(sm.used_pct);
+    var p = plans[i], plan = p.plan, used = p.used;
+    var planGB = num(slotN === 1 ? cfg.plan_sim1_gb : cfg.plan_sim2_gb, plan ? gb(plan) : 0);
     var canEdit = slotN === 1 || slotN === 2;
     var editing = canEdit && S.puEditSlot === slotN;
     var ancVal = slotN === 1 ? cfg.anchor_sim1_gb : cfg.anchor_sim2_gb;
@@ -281,10 +303,20 @@ function puBodyParts() {
         '<div class="btns"><button type="button" class="btn sec press" data-act="pu-sim-edit" data-slot="0">取消</button><button type="button" class="btn pri press" data-act="pu-inline-save" data-slot="' + slotN + '">保存卡' + slotN + ' 设置</button></div>' +
       '</div>'
     ) : '';
-    return '<div class="pu-sim"><div class="h"><span class="n">' + ico('sim') + ' ' + esc(lab) + (sm.is_default_data ? '<span class="badge b-acc">上网卡</span>' : '') + editBtn + '</span><span class="v num">' + bytes(used) + (plan ? '<span style="color:var(--text-3);font-weight:500"> / ' + trim0(gb(plan).toFixed(1)) + ' GB</span>' : '<span style="color:var(--text-3);font-size:12px;font-weight:500"> · 未设套餐</span>') + '</span></div>' +
-      (plan && pct != null ? '<div class="pbar' + (pct >= 100 ? ' over' : pct >= warn ? ' warn' : '') + '"><i style="width:' + clamp(pct, 0, 100).toFixed(1) + '%"></i></div><div class="note' + (pct >= 100 ? ' err' : pct >= warn ? ' warn' : '') + '">本期已用 ' + trim0(pct.toFixed(1)) + '%' + (pct >= 100 ? ' · 已超出套餐 ' + bytes(used - plan) : ' · 剩余 ' + bytes(plan - used)) + '</div>'
-        : '<div class="note">本期已用 ' + bytes(used) + ' · 点上方「+ 设套餐」一键配置套餐容量与免流校准</div>') + calSimLine(r, sm) +
-      '<div class="note">' + (S.puPeriod === 'cycle' ? '' : '所选时段 ' + bytes(sm.total) + ' · ') + '其中热点分摊 ' + bytes(sm.hotspot_total) + '</div>' + editorHtml + '</div>';
+    var usage;
+    if (used == null || plan == null) {
+      usage = '<div class="note">' + (used == null ? '本期用量' : '套餐上限') + '暂不可用，请重新读取</div>';
+    } else if (plan === 0) {
+      usage = '<div class="note">本期已用 ' + bytes(used) + ' · 点上方「+ 设套餐」一键配置套餐容量与免流校准</div>';
+    } else {
+      var detail = used === plan ? '已达套餐上限' : p.full ? '已超出套餐 ' + bytes(used - plan) : '剩余 ' + bytes(plan - used);
+      usage = '<div class="pbar' + (p.full ? ' over' : p.near ? ' warn' : '') + '"><i style="width:' + p.width + '%"></i></div>' +
+        '<div class="note' + (p.full ? ' err' : p.near ? ' warn' : '') + '">本期已用 ' + esc(p.label) + ' · ' + detail + '</div>';
+    }
+    return '<div class="pu-sim"><div class="h"><span class="n">' + ico('sim') + ' ' + esc(lab) + (sm.is_default_data ? '<span class="badge b-acc">上网卡</span>' : '') + editBtn + '</span><span class="v num">' + puCardBytes(used) +
+      (plan ? '<span style="color:var(--text-3);font-weight:500"> / ' + trim0(gb(plan).toFixed(1)) + ' GB</span>' : plan === 0 ? '<span style="color:var(--text-3);font-size:12px;font-weight:500"> · 未设套餐</span>' : '') + '</span></div>' +
+      usage + calSimLine(r, sm) +
+      '<div class="note">' + (S.puPeriod === 'cycle' ? '' : '所选时段 ' + puCardBytes(sm.total) + ' · ') + '其中热点分摊 ' + puCardBytes(sm.hotspot_total) + '</div>' + editorHtml + '</div>';
   }).join('') + '</div>' : '<div class="note">这段时间还没有蜂窝流量记录</div>';
   var extra = '';
   if (unattrBytes > 0) {
@@ -335,7 +367,7 @@ function puBodyParts() {
   if (focused) {
     var warnings = (src.sim_detect && src.sim_detect !== 'ok') || src.error;
     var alert = r.calibration && (r.calibration.status !== 'ok' || r.calibration.stale || r.calibration.low_volume || (r.calibration.text_cn || []).length);
-    return focusUsageOverview(g, rows, sims, warn, {
+    return focusUsageOverview(g, rows, plans, {
       warnings: (warnings ? note : '') + (alert ? calibration : '') + extra,
       sources: overview + route + (warnings ? '' : note),
       billing: cycle + (alert ? '' : calibration) + simCardsHtml

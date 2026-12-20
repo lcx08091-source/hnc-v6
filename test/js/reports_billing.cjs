@@ -5,6 +5,70 @@ const assert = require('node:assert/strict');
 const {chromium} = require('playwright');
 const panel = require('./reports_http.cjs');
 
+// 使用后端返回的一位小数百分比和整数计费字节，核对同一回执在卡片、折叠摘要与提醒区的显示。
+async function thresholds(browser) {
+  const plan = 30 * 2**30, limit = 24 * 2**30, gap = 8 * 2**20;
+  const sim = (cycle_used,used_pct,plan_bytes=plan) => ({cycle_used,used_pct,plan_bytes});
+  let cards = [sim(plan-gap,100),sim(limit-gap,80)], warn = 80;
+  const {page,origin,errors} = await panel(browser,'stats',async url => {
+    if (url.pathname === '/api/phone_usage') return {json:{
+      period:url.searchParams.get('period'), config:{billing_day:1,warn_percent:warn},
+      by_sim:cards.map((v,i)=>({...v,slot:i+1})),
+      totals:Object.fromEntries(['cellular','wifi','hotspot','local'].map(k=>[k,{total:0}]))
+    }};
+  });
+  const read = () => page.evaluate(()=>({
+    details:[...document.querySelectorAll('.pu-sim')].map(el=>el.textContent),
+    bars:[...document.querySelectorAll('.pu-sim .pbar')].map(el=>el.className),
+    summary:document.querySelector('[data-key="fd-sims"]').textContent,
+    alarms:[...document.querySelectorAll('#pu-body .note.warn')].map(el=>el.textContent).join('')
+  }));
+  const refresh = async (a,b,percent=80) => {
+    cards = [a,b]; warn = percent;
+    await page.evaluate(()=>refreshPU(true));
+    return read();
+  };
+  try {
+    await page.goto(origin+'/');
+    await page.locator('#pu-bd').waitFor({state:'attached'});
+    let r = await read();
+    console.log('套餐临界值',r);
+    assert.match(r.details[0],/<100% · 剩余 8\.0 MB/);
+    assert.match(r.details[1],/<80% · 剩余/);
+    assert.match(r.summary,/卡1 <100% · 卡2 <80%/);
+    assert.match(r.alarms,/卡1 <100% 接近套餐上限/);
+    assert.doesNotMatch(r.alarms,/已达套餐上限|卡2/);
+    assert.deepEqual(r.bars,['pbar warn','pbar']);
+
+    r = await refresh(sim(plan,100),sim(limit,80));
+    assert.match(r.details[0],/100% · 已达套餐上限/);
+    assert.doesNotMatch(r.details[0],/已超出|剩余/);
+    assert.match(r.alarms,/卡1 100% 已达套餐上限.*卡2 80% 接近套餐上限/);
+    assert.deepEqual(r.bars,['pbar over','pbar warn']);
+
+    r = await refresh(sim(plan+1,100),sim(plan-1,100),100);
+    assert.match(r.details[0],/>100% · 已超出套餐 1 B/);
+    assert.match(r.details[1],/<100% · 剩余 1 B/);
+    assert.doesNotMatch(r.alarms,/接近套餐上限|卡2/);
+    assert.deepEqual(r.bars,['pbar over','pbar']);
+
+    r = await refresh(sim(limit,80,plan+1),sim(limit+1,80,plan+1));
+    assert.doesNotMatch(r.alarms,/卡1/);
+    assert.match(r.alarms,/卡2 80% 接近套餐上限/);
+    assert.deepEqual(r.bars,['pbar','pbar warn']);
+
+    r = await refresh(sim(undefined,120),sim(0,null,0));
+    assert.match(r.details[0],/本期用量暂不可用/);
+    assert.doesNotMatch(r.details[0],/已用|0 B|剩余|已超出/);
+    assert.match(r.details[1],/未设套餐.*本期已用 0 B/);
+    assert.doesNotMatch(r.summary+r.alarms,/120%|套餐上限/);
+    assert.deepEqual(r.bars,[]);
+    assert.deepEqual(errors,[]);
+  } finally {
+    await page.context().close();
+  }
+}
+
 async function billing(browser) {
   const config = {billing_day:5,warn_percent:80,plan_sim1_gb:10,plan_sim2_gb:20,
     anchor_sim1_gb:0.125,anchor_sim2_gb:null,use_netstats:'auto'};
@@ -169,5 +233,5 @@ async function billing(browser) {
 
 (async () => {
   const browser = await chromium.launch({executablePath:process.env.CHROMIUM_PATH});
-  try { await billing(browser); } finally { await browser.close(); }
+  try { await thresholds(browser); await billing(browser); } finally { await browser.close(); }
 })().catch(e => {console.error(e);process.exitCode=1;});
