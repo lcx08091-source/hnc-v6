@@ -143,3 +143,36 @@ func TestConntrackDoTHotspotOnly(t *testing.T) {
 		t.Errorf("空表未清空实时数或丢失累计值 %+v", w.encdns)
 	}
 }
+
+func TestConntrackReadBudget630(t *testing.T) {
+	const limit = 1 << 16
+	path := filepath.Join(t.TempDir(), "nf_conntrack")
+	oldPaths := ConntrackPaths
+	t.Cleanup(func() { ConntrackPaths = oldPaths })
+	ConntrackPaths = []string{path, path}
+	const row = "ipv4 2 tcp 6 120 ESTABLISHED src=192.0.2.1 dst=192.0.2.7 sport=41000 dport=443\n"
+	if err := os.WriteFile(path, []byte(strings.Repeat(row, limit)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	check := func(want bool) {
+		t.Helper()
+		seen := 0
+		got := ReadConntrackLines(func(string) { seen++ })
+		if !got.Available || got.Readable != want || want && got.Flows != limit || !want && got.Flows != 0 || seen != limit {
+			t.Errorf("表的有效性应为 %v，读取结果 %+v，回调 %d 次", want, got, seen)
+		}
+	}
+	check(true)
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = f.WriteString(row + row); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	if err = f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	check(false)
+}

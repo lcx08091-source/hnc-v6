@@ -156,9 +156,9 @@ func readProcConntrackFamilies(paths []string, wantV4, wantV6 bool, maxLines int
 	return 0, false
 }
 
-// ReadConntrackLines scans the first available conntrack export and returns
-// the entry count (capped at maxConntrackLines); when onLine != nil, invokes
-// it on each non-empty non-comment conntrack line. Callbacks are provisional:
+// ReadConntrackLines scans the first available conntrack export. It invokes
+// onLine, when non-nil, on at most 65536 non-empty non-comment entries. An
+// interrupted or larger table is not a valid count. Callbacks are provisional:
 // discard the batch when Readable is false. Never replay an interrupted batch
 // into the same consumer, or buffer the entire kernel table in memory.
 //
@@ -167,7 +167,17 @@ func readProcConntrackFamilies(paths []string, wantV4, wantV6 bool, maxLines int
 // IPCTNL_MSG_CT_GET | NLM_F_DUMP). Custom non-/proc paths passed by tests
 // never touch the host kernel.
 func ReadConntrackLines(onLine func(line string)) ConntrackReport {
-	const maxConntrackLines = 1 << 16 // 65536 flows ought to be enough
+	const maxConntrackLines = 1 << 16
+	// 仅多读一条区分刚好满额和表被截断。不给分类器额外条目，也不换来源重复扫描。
+	if onLine != nil {
+		visit, remaining := onLine, maxConntrackLines
+		onLine = func(line string) {
+			if remaining > 0 {
+				remaining--
+				visit(line)
+			}
+		}
+	}
 
 	allowNetlink := usesDefaultProcPaths(ConntrackPaths)
 	var r ConntrackReport
@@ -190,9 +200,12 @@ func ReadConntrackLines(onLine func(line string)) ConntrackReport {
 			continue
 		}
 
-		count, scanErr := parseProcConntrack(f, true, true, maxConntrackLines, onLine)
+		count, scanErr := parseProcConntrack(f, true, true, maxConntrackLines+1, onLine)
 		_ = f.Close()
 
+		if count > maxConntrackLines {
+			return r
+		}
 		if scanErr != nil {
 			if count > 0 {
 				// 回调已经看到了部分数据。丢弃整批，下一轮重试。
@@ -206,7 +219,10 @@ func ReadConntrackLines(onLine func(line string)) ConntrackReport {
 	}
 
 	if allowNetlink && ctnetlinkDumpFn != nil {
-		if count, err := ctnetlinkDumpFn(maxConntrackLines, onLine); err == nil {
+		if count, err := ctnetlinkDumpFn(maxConntrackLines+1, onLine); err == nil {
+			if count > maxConntrackLines {
+				return ConntrackReport{Available: true, Path: ConntrackNetlinkPath}
+			}
 			return ConntrackReport{
 				Available: true,
 				Readable:  true,
