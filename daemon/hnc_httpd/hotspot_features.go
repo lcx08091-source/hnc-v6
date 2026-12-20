@@ -152,13 +152,17 @@ func (s *server) changeFeature(w http.ResponseWriter, r *http.Request) {
 		writeActionResp(w, 409, actionResp{Error: "conflict", Detail: "热点功能已变更，请重新读取"})
 		return
 	}
+	// A status read can wait for an ongoing queue operation.
+	if s.rejectExpiredAction(w, r) {
+		return
+	}
 	switch {
 	case s.featureSetHook != nil:
 		err = s.featureSetHook(p.Feature, *p.Enabled)
 	case p.Feature == "usb":
 		err = s.setUSBAutoContext(r.Context(), *p.Enabled)
 	default:
-		err = s.setHotspotPerf(*p.Enabled)
+		err = s.setHotspotPerfContext(r.Context(), *p.Enabled)
 	}
 	view := s.featureView(r)
 	if err != nil || (p.Feature == "usb" && view.USB.Enabled != *p.Enabled) || (p.Feature == "perf" && view.Perf.Enabled != *p.Enabled) {

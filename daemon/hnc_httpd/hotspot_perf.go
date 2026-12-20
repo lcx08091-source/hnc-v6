@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -29,12 +30,22 @@ type hotspotPerfController struct {
 	suspended           bool // persistence failed; retry only restoration until an explicit save
 	active, blocked     perfAP
 	mask                string
+	baselineAP          perfAP
+	baseline            map[string]string // underlying RPS values before this opt-in took effect
 }
 
 func newHotspotPerfController(dir string) *hotspotPerfController {
 	c := &hotspotPerfController{dir: dir, root: "/", wake: make(chan struct{}, 1), temperature: perfTemperature}
 	c.run = func(args ...string) int {
-		code, _ := execHelper(context.Background(), dir, "hnc_tc_tuning.sh", args, true, 3, 4096)
+		// Stop an in-flight application on shutdown. Restoration needs
+		// its own bounded context, even after ordinary commands are canceled.
+		ctx := context.Background()
+		if args[0] == "perf-apply" {
+			parent, done := httpCommands.acquire()
+			defer done()
+			ctx = parent
+		}
+		code, _ := execHelper(ctx, dir, "hnc_tc_tuning.sh", args, true, 3, 4096)
 		return code
 	}
 	if runtime.GOOS == "android" && os.Geteuid() == 0 {
@@ -61,17 +72,46 @@ func newHotspotPerfController(dir string) *hotspotPerfController {
 	return c
 }
 
-func (c *hotspotPerfController) hasRecords() bool {
-	dir := filepath.Join(c.dir, "run", "tc_tuning")
-	if _, err := os.Lstat(dir); os.IsNotExist(err) {
-		return false
-	}
+func (c *hotspotPerfController) bootDir() string {
 	boot, ok := readSmallSysfsFile(filepath.Join(c.root, "proc/sys/kernel/random/boot_id"))
 	if !ok || boot == "" || strings.Trim(boot, "0123456789abcdefABCDEF-") != "" {
+		return ""
+	}
+	return filepath.Join(c.dir, "run", "tc_tuning", boot)
+}
+
+func (c *hotspotPerfController) hasRecords() bool {
+	if err := backupDirCheck(filepath.Join(c.dir, "run", "tc_tuning"), false); err != nil {
+		return !os.IsNotExist(err)
+	}
+	dir := c.bootDir()
+	if dir == "" {
 		return true // unreadable means the last write cannot be ruled out
 	}
-	files, err := filepath.Glob(filepath.Join(dir, boot, "if.*", "perf.rx-*"))
-	return err != nil || len(files) > 0
+	// Glob silently discards directory I/O errors. An inaccessible snapshot
+	// cannot count as evidence that cleanup succeeded.
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return !os.IsNotExist(err)
+	}
+	for _, entry := range entries {
+		if !strings.HasPrefix(entry.Name(), "if.") {
+			continue
+		}
+		if !entry.IsDir() {
+			return true
+		}
+		files, err := os.ReadDir(filepath.Join(dir, entry.Name()))
+		if err != nil {
+			return true
+		}
+		for _, file := range files {
+			if strings.HasPrefix(file.Name(), "perf.rx-") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // Android exposes cpulists such as 0-3,5,7. Fail closed outside the single
@@ -154,7 +194,7 @@ func perfTemperature(s *server) (float64, bool) {
 }
 
 func (c *hotspotPerfController) hotspot() perfAP {
-	if _, err := os.Stat(filepath.Join(c.dir, "data", "hnc.paused")); !os.IsNotExist(err) || cleanupRulesSuppressed(c.dir) {
+	if _, err := os.Lstat(filepath.Join(c.dir, "data", "hnc.paused")); !os.IsNotExist(err) || cleanupRulesSuppressed(c.dir) {
 		return perfAP{}
 	}
 	name := readLiveHotspotState(c.dir).iface
@@ -186,19 +226,90 @@ func (c *hotspotPerfController) hotspot() perfAP {
 	return perfAP{name, idx}
 }
 
-func (c *hotspotPerfController) queuesMatch(ap perfAP, mask string) bool {
+// Match the helper's 32-bit cpumask boundary. Commas separate groups,
+// so "7,0" must never be read as a low-word mask of 0x70.
+func perfQueueMask(raw string) (string, bool) {
+	for {
+		hi, rest, more := strings.Cut(raw, ",")
+		if !more {
+			break
+		}
+		if hi == "" || strings.Trim(hi, "0") != "" {
+			return "", false
+		}
+		raw = rest
+	}
+	value, err := strconv.ParseUint(raw, 16, 32)
+	return strconv.FormatUint(value, 16), err == nil && len(raw) <= 8
+}
+
+func (c *hotspotPerfController) queueMasks(ap perfAP) map[string]string {
 	queues, err := filepath.Glob(filepath.Join(c.root, "sys/class/net", ap.name, "queues", "rx-*"))
 	if err != nil || len(queues) == 0 || len(queues) > 64 {
-		return false
+		return nil
 	}
+	masks := make(map[string]string, len(queues))
 	for _, q := range queues {
-		raw, ok := readSmallSysfsFile(filepath.Join(q, "rps_cpus"))
-		value, err := strconv.ParseUint(strings.ReplaceAll(raw, ",", ""), 16, 32)
-		if !ok || err != nil || mask != "" && strconv.FormatUint(value, 16) != mask {
+		raw, _ := readSmallSysfsFile(filepath.Join(q, "rps_cpus"))
+		value, ok := perfQueueMask(raw)
+		if !ok {
+			return nil
+		}
+		masks[filepath.Base(q)] = value
+	}
+	return masks
+}
+
+func (c *hotspotPerfController) queuesMatch(ap perfAP, mask string) bool {
+	queues := c.queueMasks(ap)
+	for _, value := range queues {
+		if mask != "" && mask != value {
 			return false
 		}
 	}
-	return true
+	return len(queues) > 0
+}
+
+// Compare the underlying values across thermal pauses and other temporary
+// restores. TC may validly add/remove its own zero-mask layer in between.
+func (c *hotspotPerfController) originalQueues(ap perfAP, applied string) map[string]string {
+	dir := c.bootDir()
+	if dir == "" {
+		return nil
+	}
+	dir = filepath.Join(dir, "if."+ap.name+"."+ap.index)
+	queues := c.queueMasks(ap)
+	for name, value := range queues {
+		if applied != "" {
+			// A successful write needs a usable rollback record for every
+			// live queue of this exact interface, not merely any old record.
+			b, _, err := readBackupRegular(filepath.Join(dir, "perf."+name), 128)
+			line, complete := strings.CutSuffix(string(b), "\n")
+			before, target, pair := strings.Cut(line, " ")
+			if err != nil || value != applied || !complete || !pair || target != applied {
+				return nil
+			}
+			var ok bool
+			value, ok = perfQueueMask(before)
+			if !ok {
+				return nil
+			}
+			queues[name] = value
+		}
+		if value != "0" {
+			continue
+		}
+		b, _, err := readBackupRegular(filepath.Join(dir, name), 128)
+		if os.IsNotExist(err) {
+			continue
+		}
+		mask, ok := perfQueueMask(strings.TrimSpace(string(b)))
+		if err != nil || !ok {
+			return nil
+		}
+		queues[name] = mask
+	}
+	return queues
 }
 
 func (c *hotspotPerfController) set(state, detail string) {
@@ -250,26 +361,47 @@ func (c *hotspotPerfController) save(enabled bool) error {
 	return nil
 }
 
-// Called under mu. Steady state only reads sysfs; no recurring shell or
-// network commands. A manual queue change wins until toggled or AP replaced.
-func (c *hotspotPerfController) reconcile(s *server) {
+// Recheck on both sides of potentially slow helper commands. Shutdown and
+// consent changes still permit recovery of a partially written queue set.
+func (c *hotspotPerfController) permitted(s *server) bool {
 	if c.suspended {
 		c.suspend("error", perfSaveFailure)
-		return
+		return false
 	}
 	enabled, err := loadFeatureFlag(c.dir, "perf")
 	c.status.Enabled = enabled
 	if err != nil {
 		c.suspend("error", "无法确认性能模式设置，已暂停")
-		return
+		return false
 	}
 	if !c.available {
 		c.suspend("unsupported", "需要 Android Root 和可用的 flock")
-		return
+		return false
 	}
-	if !enabled || c.stopped {
+	if !enabled || c.stopped || s.draining.Load() {
 		c.suspend("off", "性能模式未运行")
 		c.blocked = perfAP{}
+		c.baselineAP, c.baseline = perfAP{}, nil
+		return false
+	}
+	return true
+}
+
+func (c *hotspotPerfController) cool(s *server) bool {
+	temp, valid := c.temperature(s)
+	if !valid || temp >= thermoDefaultStage1TempC || c.hot && temp > thermoDefaultStage1TempC-thermoHysteresisC {
+		c.hot = true
+		c.suspend("thermal", "温度较高或温控数据不可用，已暂停性能模式")
+		return false
+	}
+	c.hot = false
+	return true
+}
+
+// Called under mu. Steady state only reads local files; no recurring shell or
+// network commands. A manual queue change wins until toggled or AP replaced.
+func (c *hotspotPerfController) reconcile(s *server) {
+	if !c.permitted(s) {
 		return
 	}
 	ap := c.hotspot()
@@ -285,33 +417,47 @@ func (c *hotspotPerfController) reconcile(s *server) {
 		c.suspend("changed", "接收队列已被其他组件修改，关闭后重新开启可重试")
 		return
 	}
-	temp, valid := c.temperature(s)
-	if !valid || temp >= thermoDefaultStage1TempC || c.hot && temp > thermoDefaultStage1TempC-thermoHysteresisC {
-		c.hot = true
-		c.suspend("thermal", "温度较高或温控数据不可用，已暂停性能模式")
+	if !c.cool(s) {
 		return
 	}
-	c.hot = false
 	mask := perfCluster(c.root)
-	if mask == "" || !monitoring && !c.queuesMatch(ap, "") {
+	if mask == "" {
 		c.suspend("unsupported", "未找到可用的性能核组或热点 RPS 队列")
 		return
 	}
 	if c.active == ap && c.mask == mask && c.status.Active {
 		return
 	}
-	if !c.restore() {
+	if c.owned && (!c.restore() || !c.permitted(s) || !c.cool(s)) {
 		return
+	}
+	original := c.originalQueues(ap, "")
+	if original == nil {
+		c.set("unsupported", "无法核对热点接收队列或恢复记录")
+		return
+	}
+	if c.baselineAP == ap && !maps.Equal(c.baseline, original) {
+		c.blocked = ap
 	}
 	if c.blocked == ap {
 		c.set("changed", "已保留外部调整，请关闭后重新开启")
 		return
 	}
+	if s.draining.Load() || c.hotspot() != ap {
+		c.set("waiting", "等待核对热点接口与服务状态")
+		return
+	}
 	c.owned = true
 	c.active = ap
 	rc := c.run("perf-apply", ap.name, ap.index, mask)
+	if rc == 0 {
+		c.baselineAP, c.baseline = ap, original
+		if !c.permitted(s) || !c.cool(s) {
+			return
+		}
+	}
 	switch {
-	case rc == 0 && c.hotspot() == ap && c.queuesMatch(ap, mask) && c.hasRecords():
+	case rc == 0 && c.hotspot() == ap && maps.Equal(original, c.originalQueues(ap, mask)):
 		c.mask = mask
 		c.set("active", fmt.Sprintf("%s 接收队列已回读确认，RPS 掩码 0x%s", ap.name, mask))
 	case rc == 11:
@@ -374,12 +520,19 @@ func (s *server) hotspotPerfStatus() featureStatus {
 }
 
 func (s *server) setHotspotPerf(enabled bool) error {
+	return s.setHotspotPerfContext(context.Background(), enabled)
+}
+
+func (s *server) setHotspotPerfContext(request context.Context, enabled bool) error {
 	c := s.hotspotPerf
 	if c == nil {
 		return errors.New("性能模式不可用")
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if request.Err() != nil {
+		return request.Err()
+	}
 	if c.stopped || s.draining.Load() {
 		return errors.New("服务正在停止")
 	}
@@ -431,7 +584,7 @@ func (s *server) hotspotPerfLoop(stop <-chan struct{}) {
 		var tick <-chan time.Time
 		if c.status.Enabled && c.available && !c.suspended || c.owned {
 			delay := 15 * time.Second
-			if c.status.State == "error" || c.status.State == "unsupported" {
+			if c.status.State == "error" || c.status.State == "unsupported" || c.status.State == "restore_pending" && !c.available {
 				delay = time.Minute
 			}
 			tick = time.After(delay)
