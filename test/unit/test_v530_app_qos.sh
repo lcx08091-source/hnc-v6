@@ -7,6 +7,8 @@
 #     test/golden/tc_manager_cmds*.txt 比对。保留显式 off 的 netem 路径，
 #     并核对 auto 从同代受管默认类确认 fq_codel 后的切换与恢复。
 #     清空单向弱网时额外核实 IFB 叶子。仍逐行比对所有命令，并要求每步成功。
+#     v6.3 核对上下行接口代次与 ingress 去向，合并同一处重复的叶子读取。
+#     两种模式的写命令、参数和顺序均保留，新增的接口回读也必须逐条匹配。
 #     golden 只在 UPDATE_TESTDATA=1 时从工作树重新生成, 平时只读;
 #     并有底线断言(必须含建 class / netem / filter 等关键命令), 防止把空输出锁进去。
 #  2. apply_app_qos.sh: 关闭时零命令; 开启时 3 个子 class(rate 50/35/15、ceil =

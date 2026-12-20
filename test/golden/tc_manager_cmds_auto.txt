@@ -92,6 +92,11 @@ tc|class change dev wlan2 parent 1:1 classid 1:5 htb rate 10000kbit ceil 10000kb
 tc|class show dev wlan2
 tc|class show dev wlan2
 tc|qdisc show dev wlan2
+ip|link show dev ifb0
+tc|qdisc show dev ifb0
+tc|class show dev ifb0
+tc|filter show dev wlan2 ingress
+tc|class show dev ifb0
 tc|class show dev wlan2
 tc|class show dev ifb0
 tc|class show dev wlan2
@@ -150,7 +155,6 @@ tc|qdisc show dev ifb0
 ip|link show wlan2
 tc|qdisc show dev wlan2
 tc|class show dev wlan2
-tc|class show dev wlan2
 tc|qdisc show dev wlan2
 tc|filter show dev wlan2 parent 1:
 tc|filter show dev wlan2 parent 1:
@@ -170,6 +174,8 @@ tc|class show dev ifb0
 tc|qdisc show dev ifb0
 tc|qdisc replace dev ifb0 parent 1:5 handle 4005: cake besteffort
 tc|qdisc show dev ifb0
+ip|link show dev ifb0
+tc|filter show dev wlan2 ingress
 tc|class show dev wlan2
 tc|qdisc show dev wlan2
 tc|filter show dev wlan2 ingress
