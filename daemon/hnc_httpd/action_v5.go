@@ -267,7 +267,9 @@ func (window queueWindow) clearDelay(hncDir string, p map[string]string) actionR
 			}
 		}
 		if anyToRuleBool(d.before["sqm_enabled"]) && delayLeafConflict(hncDir, d.iface, d.mac, d.mid).Error == "" {
-			sqm = d.applySQM(true)
+			// 重挂需再次核验两侧的低延迟队列。只在本轮剩余窗口内扩展，
+			// 保留取锁、回收和失败后恢复旧 netem 的时间。
+			sqm = d.applySQMWithin(true, d.queueActionBudget(delayCommandSeconds, delaySetSeconds, false))
 			if !sqm.OK {
 				return d.compensate(sqm)
 			}

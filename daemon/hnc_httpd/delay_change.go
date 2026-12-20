@@ -31,6 +31,7 @@ type delayChange struct {
 	stateIface, plannedIP               string
 	ifindex, ifbIndex                   int
 	commandDeadline                     time.Time
+	waitedSync                          bool
 	restoreIPv6                         *nativeIPv6Leaf
 }
 
@@ -142,6 +143,11 @@ func (d *delayChange) preflightQueue(seconds int) actionResp {
 		if _, err := os.Lstat(filepath.Join(run, "lock", "gate")); os.IsNotExist(err) {
 			return actionResp{}
 		}
+	}
+	parent, done := httpCommands.acquire()
+	defer done()
+	if d.awaitQueueSync(parent, seconds) != nil || !d.canStartCommand(seconds) {
+		return exhausted
 	}
 	release, err := acquireNativeDataplaneLock(d.dir, "queue_probe")
 	if err != nil {

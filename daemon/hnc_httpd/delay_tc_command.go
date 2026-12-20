@@ -81,6 +81,12 @@ func (d *delayChange) runTCWithin(budget int, action string, values ...string) (
 		}
 		op = "restore_v6_leaf"
 	}
+	if err := d.awaitQueueSync(parent, budget); err != nil {
+		return 125, "command canceled"
+	}
+	if !d.canStartCommand(budget) {
+		return 12, delayBudgetExhausted
+	}
 	lease, err := acquireNativeDataplaneLease(dir, op)
 	if err != nil {
 		return 12, "TC_ACTION_BUSY=1"
