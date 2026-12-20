@@ -11,6 +11,7 @@ import (
 // 两次读数相同可能只是 ROM 忽略了 -s。无独立映射时保留命令观察值
 // 并提示未核对。若有明确相反证据，不可把另一槽偏好显示成当前槽的结果。
 func TestRadioDualSlotContradictions(t *testing.T) {
+	exit255 := exec.Command("sh", "-c", "exit 255").Run()
 	for _, tt := range []struct {
 		name   string
 		known  [2]bool
@@ -28,6 +29,19 @@ func TestRadioDualSlotContradictions(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			d := newTrialDevice(t)
 			s := validationServer(d)
+			if tt.name == "unbound-same" {
+				// Android 可在输出有效帮助后返回 255。两槽都上报 4G/5G，
+				// 缺少映射时仍须展示两个观察值且只读。
+				s.radioTrial.validation = nil
+				cmd := s.radioTrial.run
+				s.radioTrial.run = func(ctx context.Context, name string, args ...string) (string, error) {
+					out, err := cmd(ctx, name, args...)
+					if name == "cmd" && len(args) == 2 && args[1] == "help" {
+						return radioCommandResult(ctx, name, args, []byte(out), false, exit255)
+					}
+					return out, err
+				}
+			}
 			activeReads := 0
 			d.mutate = func(k, out string) string {
 				if k == "dumpsys isub" {
@@ -68,6 +82,9 @@ func TestRadioDualSlotContradictions(t *testing.T) {
 			}
 			for i, want := range tt.known {
 				slot := v.Check.Slots[i]
+				if tt.name == "unbound-same" && (!slot.LTE || !slot.NR || v.Check.Qualified) {
+					t.Fatal("lost read-only 4G/5G observations on 255 help")
+				}
 				if slot.Known != want || !want && (slot.LTE || slot.NR) {
 					t.Fatalf("slot %d certainty mismatch", i+1)
 				}
@@ -125,6 +142,7 @@ func TestRadioHelpExitBoundaries(t *testing.T) {
 		{"valid", valid, true, true},
 		{"multi-line", get + "\n" + set + "\n  Sets allowed network types.\n  " + binary + " Reference the NetworkTypeBitMask", true, true},
 		{"detached", get + "\n" + set + "\nset-other-value [-s SLOT_ID]\n  " + binary, true, false},
+		{"indented-other", get + "\n" + set + "\n  set-other-value [-s SLOT_ID]\n    " + binary, true, false},
 		{"separate", get + "\n" + set + "\n\n  " + binary, true, false},
 		{"wrong-get", valid + "\n" + radioGetUser + " [-s SUB_ID]", false, false},
 		{"wrong-set", valid + "\n" + radioSetUser + " [DECIMAL]", true, false},
@@ -161,5 +179,50 @@ func TestRadioRegularProfileDoesNotVerify(t *testing.T) {
 	regular := trialOp(t, s, "state", "", "ready")
 	if !regular.CanTrial || regular.CanVerify || regular.Token == "" {
 		t.Fatal("regular offer unavailable")
+	}
+}
+
+func TestRadioTrialPeerSlotIgnored(t *testing.T) {
+	for _, phase := range []string{"offer", "start", "keep"} {
+		t.Run(phase, func(t *testing.T) {
+			d := newTrialDevice(t)
+			s := d.server()
+			var v radioPreferenceStatus
+			if phase == "start" {
+				v = trialOp(t, s, "state", "", "ready")
+			}
+			if phase == "keep" {
+				v = startTrial(t, s)
+			}
+			d.mutate = func(k, out string) string {
+				if k == "cmd phone "+radioGetUser+" -s 0" {
+					if phase == "keep" {
+						return "GPRS|LTE"
+					}
+					return "GPRS|LTE|NR"
+				}
+				return out
+			}
+			switch phase {
+			case "offer":
+				v = trialOp(t, s, "state", "", "readonly")
+				if v.CanTrial || v.Token != "" {
+					t.Fatal("offered trial using ignored slot option")
+				}
+			case "start":
+				if _, err := s.radioPreference(t.Context(), "disable_nr", v.Token); err == nil || s.radioTrial.trial != nil {
+					t.Fatal("accepted trial after losing per-slot reads")
+				}
+			case "keep":
+				v = trialOp(t, s, "keep", v.Token, "recovering")
+				if v.CanKeep || len(d.writes) != 1 {
+					t.Fatal("committed a trial without peer confirmation")
+				}
+				return
+			}
+			if len(d.writes) != 0 {
+				t.Fatal("wrote without peer confirmation")
+			}
+		})
 	}
 }

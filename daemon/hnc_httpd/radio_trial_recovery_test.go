@@ -86,7 +86,7 @@ func TestRadioTrialDelayedCompletion(t *testing.T) {
 }
 
 func TestRadioTrialRecheckBeforeWrite(t *testing.T) {
-	for _, mode := range []string{"locked", "firmware", "tether", "help", "user"} {
+	for _, mode := range []string{"locked", "firmware", "tether", "help", "user", "late-user"} {
 		t.Run(mode, func(t *testing.T) {
 			d := newTrialDevice(t)
 			s := d.server()
@@ -110,6 +110,10 @@ func TestRadioTrialRecheckBeforeWrite(t *testing.T) {
 					}
 				case "user":
 					d.mask = 4096
+				case "late-user":
+					if key == "dumpsys tethering" {
+						d.mask = 4096
+					}
 				}
 				return out
 			}
@@ -182,6 +186,16 @@ func TestRadioTrialRestoreAtMostOnce(t *testing.T) {
 				}
 				old := v.Token
 				d.denyRestore = true
+				cmd := s.radioTrial.run
+				s.radioTrial.run = func(ctx context.Context, name string, args ...string) (string, error) {
+					if name == "cmd" && len(args) > 1 && args[1] == radioSetUser {
+						onDisk := restart().radioTrial.trial
+						if onDisk == nil || !onDisk.RestoreAttempted {
+							t.Fatal("restoration dispatched without a durable marker")
+						}
+					}
+					return cmd(ctx, name, args...)
+				}
 				v = trialOp(t, s, "restore", old, "recovering")
 				if v.CanRestore || v.CanKeep || !v.CanSettings || v.Token != "" || len(d.writes) != 2 {
 					t.Fatal("unconfirmed restore offered another write")
@@ -190,12 +204,22 @@ func TestRadioTrialRestoreAtMostOnce(t *testing.T) {
 				if s.radioTrial.trial == nil || !s.radioTrial.trial.RestoreAttempted {
 					t.Fatal("lost durable restore marker")
 				}
+				checks := 0
+				d.mutate = func(k, out string) string {
+					if k == "dumpsys isub" {
+						checks++
+					}
+					return out
+				}
 				stop := make(chan struct{})
 				defer close(stop)
 				go s.radioTrialLoop(stop)
 				synctest.Wait()
 				time.Sleep(time.Hour)
 				synctest.Wait()
+				if checks < 2 || checks > 5 {
+					t.Fatal("unbounded or missing read-only confirmation")
+				}
 				v = trialOp(t, s, "state", "", "recovering")
 				if v.CanRestore || v.Token != "" || len(d.writes) != 2 {
 					t.Fatal("replayed a restore after restart")
@@ -283,11 +307,123 @@ func TestRadioTrialRestorePreflight(t *testing.T) {
 				}
 				return
 			}
-			// 未发过恢复命令，即使超过计时窗口，重启后仍要核对并尝试一次。
+			// 未发过恢复命令，重启后仍要核对并尝试一次。
 			s = d.server()
 			if v := s.radioTrial.recover(); v.State != "restored" || len(d.writes) != 2 {
 				t.Fatal("did not recover after the original preconditions returned")
 			}
 		})
 	}
+}
+
+// 一次确认试用值不能排除随后的缓存回闪，人工提前恢复也不能
+// 在原观察窗口内仅凭一次旧值就撤销记录。
+func TestRadioTrialOldValueAfterConfirmation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		d := newTrialDevice(t)
+		s := d.server()
+		before := d.mask
+		v := startTrial(t, s)
+		target := d.mask
+		d.mask = before
+		v = trialOp(t, s, "restore", v.Token, "recovering")
+		if len(d.writes) != 1 || s.radioTrial.trial == nil {
+			t.Fatal("cleared the recovery record on an early cached value")
+		}
+		d.mask = target
+		trialOp(t, s, "restore", v.Token, "restored")
+		if d.mask != before || len(d.writes) != 2 || s.radioTrial.trial != nil {
+			t.Fatal("failed to restore the confirmed trial after a stale read")
+		}
+	})
+}
+
+func TestRadioTrialRecoveryContentChanged(t *testing.T) {
+	d := newTrialDevice(t)
+	s := d.server()
+	v := startTrial(t, s)
+	path := s.radioTrial.path()
+	st, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changed := strings.Replace(string(b), `"slot":2`, `"slot":1`, 1)
+	if changed == string(b) || len(changed) != len(b) {
+		t.Fatal("invalid test fixture")
+	}
+	if err := os.WriteFile(path, []byte(changed), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(path, st.ModTime(), st.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	trialOp(t, s, "restore", v.Token, "conflict")
+	if len(d.writes) != 1 {
+		t.Fatal("restored from a rewritten journal")
+	}
+}
+
+func TestRadioVerifyPeerReadInterrupted(t *testing.T) {
+	for _, mode := range []string{"before-restore", "after-restore"} {
+		t.Run(mode, func(t *testing.T) {
+			d := newTrialDevice(t)
+			s := validationServer(d)
+			v := trialOp(t, s, "verify_nr", verifyOffer(t, s), "trial")
+			st := s.radioTrial.written
+			marked := false
+			d.mutate = func(k, out string) string {
+				marked = marked || s.radioTrial.trial.RestoreAttempted
+				if k == "cmd phone "+radioGetUser+" -s 0" {
+					if mode == "before-restore" {
+						return "GPRS|LTE" // -s 被忽略，返回数据卡偏好
+					}
+					if len(d.writes) == 2 {
+						return "unavailable"
+					}
+				}
+				return out
+			}
+			v = trialOp(t, s, "restore", v.Token, "recovering")
+			p := s.radioTrial.trial
+			if p == nil || v.CanKeep {
+				t.Fatal("lost peer verification record")
+			}
+			d.mutate = nil
+			if mode == "before-restore" {
+				if len(d.writes) != 1 || marked || p.RestoreAttempted || !os.SameFile(st, s.radioTrial.written) {
+					t.Fatal("unverified peer caused an unnecessary journal replacement or write")
+				}
+				trialOp(t, s, "restore", v.Token, "restored")
+			} else {
+				if len(d.writes) != 2 || !p.RestoreAttempted || v.CanRestore {
+					t.Fatal("offered repeated restoration")
+				}
+				trialOp(t, s, "state", "", "restored")
+			}
+			if len(d.writes) != 2 || s.radioTrial.trial != nil {
+				t.Fatal("failed peer reconciliation")
+			}
+		})
+	}
+}
+
+func TestRadioTrialUnattemptedRestoreSurvivesLongRestart(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		d := newTrialDevice(t)
+		s := d.server()
+		startTrial(t, s)
+		time.Sleep(time.Hour)
+		s = d.server()
+		trialOp(t, s, "state", "", "recovering")
+		if len(d.writes) != 1 {
+			t.Fatal("query wrote the preference")
+		}
+		if v := s.radioTrial.recover(); v.State != "restored" || len(d.writes) != 2 || s.radioTrial.trial != nil {
+			t.Fatal("unattempted restoration lost after a long restart")
+		}
+	})
 }

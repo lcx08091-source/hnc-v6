@@ -41,7 +41,7 @@ type radioPreferenceStatus struct {
 // 不保存基站信息、手机号码、SIM 标识和原始 dumpsys 文本。
 type radioPending struct {
 	RestoreAttempted bool   `json:"restore_attempted,omitempty"` // 发命令前落盘，重启也不重复写入
-	WatchUntil       int64  `json:"watch_until,omitempty"`       // 进程重启时仍需留意未回执的迟到写入
+	WatchUntil       int64  `json:"watch_until,omitempty"`       // 重启仍按准备写入时的期限核对迟到的变更
 	ID               string `json:"id"`
 	Slot             int    `json:"slot"`
 	Before           int    `json:"before"`
@@ -112,7 +112,8 @@ func (c *radioTrialController) load() error {
 		return errRadioJournal
 	}
 	id, err := hex.DecodeString(p.ID)
-	if err != nil || len(id) != 32 || p.Slot < 1 || p.Slot > 2 || p.Before&radioLTE == 0 || p.Before&^radioKnownMask != 0 || p.Before&(1<<18) != 0 || p.Before^p.Target != radioNR {
+	if err != nil || len(id) != 32 || p.Slot < 1 || p.Slot > 2 || p.WatchUntil < 0 ||
+		p.Before&radioLTE == 0 || p.Before&^radioKnownMask != 0 || p.Before&(1<<18) != 0 || p.Before^p.Target != radioNR {
 		return errRadioJournal
 	}
 	if p.Peer != "" {
@@ -145,8 +146,7 @@ func (c *radioTrialController) save(p radioPending) error {
 	}
 	c.trial, c.written = &p, st
 	// 发布后读回，写入失败时绝不进入基带控制路径。
-	verification := radioTrialController{dir: c.dir}
-	if !c.syncJournalDir() || verification.load() != nil || verification.trial == nil || *verification.trial != p || !os.SameFile(st, verification.written) {
+	if !c.syncJournalDir() || !c.ownsRecord() {
 		c.loadFailed = true
 		return errRadioJournal
 	}
@@ -154,11 +154,15 @@ func (c *radioTrialController) save(p radioPending) error {
 }
 
 func (c *radioTrialController) ownsRecord() bool {
-	if c.written == nil || backupDirCheck(filepath.Dir(c.path()), false) != nil {
+	if c.trial == nil || c.written == nil {
 		return false
 	}
-	st, err := os.Lstat(c.path())
-	return err == nil && st.Mode().Perm() == 0600 && runfs.StillSource(c.path(), c.written)
+	// 同一 inode 上等长改写可以保留修改时间。替换、删除或发命令前
+	// 重新核对权限、文件身份和完整内容，不能只比较元数据。
+	verification := radioTrialController{dir: c.dir}
+	return verification.load() == nil && verification.trial != nil &&
+		*verification.trial == *c.trial && os.SameFile(c.written, verification.written) &&
+		runfs.StillSource(c.path(), c.written)
 }
 
 // 返回成功后才允许 UI 展示“保留”。若停机时删除未同步，将无法区分
@@ -204,6 +208,13 @@ func radioRemaining(deadline time.Time) time.Duration {
 	return min(deadline.Sub(now), deadline.Round(0).Sub(now.Round(0)))
 }
 
+func (c *radioTrialController) recoveryTableAvailable() bool {
+	if c.trial.Peer != "" {
+		return len(c.validation) != 0
+	}
+	return len(c.profiles) != 0
+}
+
 func (c *radioTrialController) pendingStatus(r radioReading) radioPreferenceStatus {
 	p := c.trial
 	if p == nil || c.loadFailed {
@@ -218,6 +229,10 @@ func (c *radioTrialController) pendingStatus(r radioReading) radioPreferenceStat
 	v.Verifying = p.Peer != ""
 	if p.RestoreAttempted {
 		c.token = ""
+		if r.mask == p.Before && p.Peer != "" {
+			v.Detail = "上网卡已读到原偏好，副卡尚未核实。请保留原卡并刷新核对。"
+			return v
+		}
 		original := "不允许 5G"
 		if p.Before&radioNR != 0 {
 			original = "允许 5G"
@@ -225,8 +240,7 @@ func (c *radioTrialController) pendingStatus(r radioReading) radioPreferenceStat
 		v.Detail = "恢复结果尚未核实，不会重复写入。请在系统设置中核对原上网卡，恢复为“" + original + "”后刷新。"
 		return v
 	}
-	if len(c.validation) == 0 && p.Peer != "" || len(c.profiles) == 0 && p.Peer == "" ||
-		r.id != "" && (!r.reversible || r.validationOnly != (p.Peer != "")) {
+	if !c.recoveryTableAvailable() || r.id != "" && (!r.reversible || r.validationOnly != (p.Peer != "")) {
 		c.token = ""
 		v.Detail = "当前条件不允许写入。请在系统设置中核对并恢复原上网卡偏好，再刷新。"
 		return v
@@ -334,7 +348,6 @@ func (c *radioTrialController) start(ctx context.Context, enable, verify bool) (
 	if err != nil || !c.healthyTrial(ctx, got) || ctx.Err() != nil || radioRemaining(c.deadline) <= 0 {
 		return c.recover(), errors.New("无法核对试用状态")
 	}
-	c.uncertainUntil = time.Time{}
 	return c.pendingStatus(got), nil
 }
 
@@ -371,6 +384,9 @@ func (c *radioTrialController) reconcile(ctx context.Context, allowRestore bool)
 		return c.pendingStatus(radioReading{})
 	}
 	if r.mask == p.Target && allowRestore && !p.RestoreAttempted && r.reversible && r.validationOnly == (p.Peer != "") {
+		if !c.peerConfirmed(ctx, r) {
+			return c.pendingStatus(radioReading{})
+		}
 		// 先原子标记再发命令。若进程在两者之间退出，重启后只能人工核对。
 		marked := *p
 		marked.RestoreAttempted = true
@@ -514,6 +530,7 @@ func (s *server) radioPreference(ctx context.Context, op, token string) (radioPr
 func (s *server) radioTrialLoop(stop <-chan struct{}) {
 	c := s.radioTrial
 	delay := 5 * time.Second
+	rechecks := 0
 	for {
 		c.mu.Lock()
 		var next <-chan time.Time
@@ -530,6 +547,13 @@ func (s *server) radioTrialLoop(stop <-chan struct{}) {
 					next = time.After(min(left, delay))
 				} else if left := radioRemaining(c.uncertainUntil); left > 0 {
 					next = time.After(min(left, 5*time.Second))
+				} else if c.trial.RestoreAttempted || !c.recoveryTableAvailable() {
+					// 已发过恢复命令或没有授权表，只短时复查迟到的回读。
+					// 之后保持记录，等本机用户在系统设置确认后主动刷新。
+					if rechecks < 4 {
+						next = time.After(5 * time.Second << rechecks)
+						rechecks++
+					}
 				} else {
 					next = time.After(delay)
 					delay = min(delay*2, 5*time.Minute)
@@ -548,6 +572,7 @@ func (s *server) radioTrialLoop(stop <-chan struct{}) {
 			return
 		case <-c.wake:
 			delay = 5 * time.Second
+			rechecks = 0
 		case <-next:
 		}
 	}

@@ -63,7 +63,8 @@ func radioHelpCapabilities(text string) (bool, bool) {
 			if setIndent >= 0 && strings.HasPrefix(line, "is bitmask in binary format.") {
 				ambiguous = ambiguous || binary
 				binary = true
-			} else if line == "" || sigLineIndent(row) <= setIndent {
+			} else if line == "" || sigLineIndent(row) <= setIndent ||
+				strings.HasPrefix(lower, "set-") || strings.HasPrefix(lower, "get-") {
 				setIndent = -1
 			}
 		}

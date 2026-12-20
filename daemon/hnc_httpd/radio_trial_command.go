@@ -358,7 +358,7 @@ func (c *radioTrialController) userSnapshot(ctx context.Context) (radioReading, 
 		return r, "", errRadioRead
 	}
 	slot, original, peer := radioSubscription(subs, active, calls, registry)
-	if slot == 0 || registry[2-slot] == active {
+	if slot == 0 || sigValidSubID(registry[2-slot]) && registry[2-slot] != peer.sub {
 		return r, "", errRadioRead
 	}
 	r.slot, r.peer = slot, peer
@@ -405,7 +405,9 @@ func (c *radioTrialController) read(ctx context.Context) (radioReading, error) {
 		return r, err
 	}
 	c.qualify(ctx, &r)
-	r.active = r.reversible && r.connected && r.matchesLink(raw, c.liveUpstream(ctx))
+	if c.trial == nil || !c.deadline.IsZero() {
+		r.active = r.reversible && r.connected && r.matchesLink(raw, c.liveUpstream(ctx))
+	}
 	return r, nil
 }
 
