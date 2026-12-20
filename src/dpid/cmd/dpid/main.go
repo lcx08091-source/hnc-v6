@@ -485,6 +485,12 @@ func (t *shmRuntimeTracker) snapshot(nowUnix int64, act activity.Snapshot) (slot
 	hotspotZero := act.OK && (!act.Hotspot || act.Clients <= 0)
 
 	t.mu.Lock()
+	// 写入时重查连接表年龄。独立包计数仍按自己的窗口保留。
+	if at := t.conntrackUpdatedUnix.Load(); at <= 0 || at < nowUnix-output.CaptureStaleSeconds || at > nowUnix+5 {
+		t.conntrackHotspotFlows.Store(0)
+		t.conntrackHostFlows.Store(0)
+		clear(t.ctClientFlows)
+	}
 	slots = make([]shm.DeviceSlot, 0, len(t.devs))
 	var sumFlows uint32
 	onlineCount := 0
@@ -849,7 +855,8 @@ func main() {
 			_, err := publisher.flush(now, func(w *shm.Writer) error {
 				nowUnix := now.Unix()
 				act := actReader.Get()
-				if ctx.Err() == nil && !act.ShmShouldSleep() && nowUnix-shmTracker.conntrackUpdatedUnix.Load() >= 10 {
+				last := shmTracker.conntrackUpdatedUnix.Load()
+				if ctx.Err() == nil && !act.ShmShouldSleep() && (nowUnix-last >= 10 || last > nowUnix+5) {
 					scanConntrackOrthogonal(cfg, sw, ipNames, shmTracker)
 				}
 				return cfg.lease.publishFrame(shmTracker, act, func(slots []shm.DeviceSlot, hotspotFlows, hostFlows uint32) error {

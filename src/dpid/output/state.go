@@ -502,6 +502,9 @@ type Writer struct {
 	// enforceGlobalFlowLimit 每包 O(客户端×流) 遍历的热路径回归。
 	totalActiveFlows int
 
+	// 即使继续落盘也不能给停滞的连接表采样续期。
+	conntrackSampledAt int64
+
 	// v5.21: 加密 DNS 观测计数(encdns.go, 仅 w.mu 内读写)。
 	encdns encdnsStats
 }
@@ -578,14 +581,19 @@ func (w *Writer) ObserveConntrack(opts ConntrackFlowOptions, names *IPNameTable,
 	c := NewConntrackClassifier(opts)
 	c.renewals = names.pendingRenewals(now.Unix())
 	r := ReadConntrackLines(c.ObserveLine)
+	// 读取跨过过期窗口或校时回退时弃用整批。以读取结束时间复核名称并计龄。
+	sampledAt := time.Now().Unix()
+	if !freshConntrackSample(now.Unix(), sampledAt) {
+		r.Readable = false
+	}
 	var split ConntrackFlowSplit
 	if r.Readable {
 		split = c.Result()
-		names.applyRenewals(c.renewals, now.Unix())
+		names.applyRenewals(c.renewals, sampledAt)
 	}
 	if w != nil {
 		w.mu.Lock()
-		w.updateConntrackLocked(r.Available, r.Readable, r.Path, int(split.HotspotFlows))
+		w.updateConntrackLocked(r.Available, r.Readable, r.Path, int(split.HotspotFlows), sampledAt)
 		if r.Readable {
 			w.encdns.observeDoT(c.dotKeys)
 		}
@@ -598,10 +606,15 @@ func (w *Writer) ObserveConntrack(opts ConntrackFlowOptions, names *IPNameTable,
 func (w *Writer) UpdateConntrack(available, readable bool, path string, flows int) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	w.updateConntrackLocked(available, readable, path, flows)
+	w.updateConntrackLocked(available, readable, path, flows, time.Now().Unix())
 }
 
-func (w *Writer) updateConntrackLocked(available, readable bool, path string, flows int) {
+func freshConntrackSample(at, now int64) bool {
+	return at > 0 && at >= now-CaptureStaleSeconds && at <= now+5
+}
+
+func (w *Writer) updateConntrackLocked(available, readable bool, path string, flows int, at int64) {
+	w.conntrackSampledAt = at
 	if !readable {
 		flows = 0
 		// 暂时读不到不等于所有连接都断开。保留上次键集，恢复时不重复计数。
@@ -1622,9 +1635,12 @@ func (w *Writer) Flush() error {
 	dfpVer := currentDFPRuleVersion()
 
 	w.mu.Lock()
+	now := time.Now()
+	if w.state.ConntrackReadable && !freshConntrackSample(w.conntrackSampledAt, now.Unix()) {
+		w.updateConntrackLocked(w.state.ConntrackAvailable, false, w.state.ConntrackPath, 0, 0)
+	}
 	snap := w.state
 	snap.SchemaVersion = SchemaVersion
-	now := time.Now()
 	snap.GeneratedAt = now.Unix()
 	snap.CaptureStatus, snap.CaptureReason = snap.CaptureObservation(now)
 	snap.CaptureAvailable = snap.CaptureStatus == "active"

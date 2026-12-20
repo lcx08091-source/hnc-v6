@@ -32,7 +32,7 @@ func (w *Writer) ResetHotspotEvidence(now time.Time) error {
 	}
 	clear(w.ipIndex)
 	w.totalActiveFlows = 0
-	w.updateConntrackLocked(false, false, "", 0)
+	w.updateConntrackLocked(false, false, "", 0, 0)
 	w.encdns.dotKeys = nil
 	w.dnsRing = PendingDNSRing{}
 	w.causal = NewCausalBurstEngine()

@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"hnc.io/dpid/activity"
@@ -95,4 +96,90 @@ func TestConntrackOutageAndRecovery(t *testing.T) {
 	if !got.ConntrackReadable || host != 0 {
 		t.Fatalf("健康空表应可读且本机连接归零，可读 %v，本机 %d", got.ConntrackReadable, host)
 	}
+}
+
+func TestConntrackSampleClock630(t *testing.T) {
+	// 单独驱动写入时钟，不等待真实采集或系统时钟变化。
+	dir := t.TempDir()
+	path := filepath.Join(dir, "ct")
+	oldPaths := output.ConntrackPaths
+	t.Cleanup(func() { output.ConntrackPaths = oldPaths })
+	output.ConntrackPaths = []string{path}
+	const mac, ip = "aa:bb:cc:dd:ee:01", "192.0.2.1"
+	const rows = "tcp 6 60 ESTABLISHED src=192.0.2.1 dst=198.51.100.1 sport=40001 dport=853\n" +
+		"tcp 6 60 ESTABLISHED src=192.0.2.1 dst=198.51.100.2 sport=40002 dport=443\n" +
+		"tcp 6 60 ESTABLISHED src=192.0.2.9 dst=198.51.100.3 sport=40003 dport=443\n"
+	if err := os.WriteFile(path, []byte(rows), 0600); err != nil {
+		t.Fatal(err)
+	}
+	opts := output.ConntrackFlowOptions{HotspotActive: true, Clients: []output.ConntrackClient{{MAC: mac, IPs: []string{ip}}}}
+	statePath := filepath.Join(dir, "dpi_state.json")
+	w := output.NewWriter(statePath, "test")
+	tracker := newSHMRuntimeTracker()
+	now := time.Now()
+	tracker.observePacket(mac, ip, "198.51.100.1", false, 853, 512, true, now.Unix())
+	var previous output.ConntrackFlowSplit
+	for _, tc := range []struct {
+		age   time.Duration
+		valid bool
+	}{
+		{60 * time.Second, true}, {2 * time.Minute, false}, {-time.Minute, false}, {0, true},
+	} {
+		at := now.Add(-tc.age)
+		split := w.ObserveConntrack(opts, nil, at)
+		if tc.valid {
+			previous = split
+		}
+		tracker.updateConntrackSplit(previous, at.Unix())
+		if err := w.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		var s output.State
+		b, err := os.ReadFile(statePath)
+		if err != nil || json.Unmarshal(b, &s) != nil || s.EncDNS == nil {
+			t.Fatal("无状态", err)
+		}
+		slots, hotspot, host := tracker.snapshot(now.Unix(), activity.Snapshot{})
+		wantCT, wantDoT, wantTotal, wantLocal := 0, 0, uint32(1), uint32(0)
+		if tc.valid {
+			wantCT, wantDoT, wantTotal, wantLocal = 2, 1, 2, 1
+		}
+		if s.ConntrackReadable != tc.valid || s.ConntrackFlows != wantCT || s.EncDNS.DoTFlows != wantDoT || s.EncDNS.DoTAttempts != 1 {
+			t.Errorf("采集距今 %v 的新状态不可信，连接表 %v，热点 %d，加密 DNS %+v", tc.age, s.ConntrackReadable, s.ConntrackFlows, s.EncDNS)
+		}
+		if len(slots) != 1 || slots[0].ActiveFlows != wantTotal || slots[0].TxBytes != 512 || hotspot != wantTotal || host != wantLocal {
+			t.Errorf("采集距今 %v 的共享帧混入失效计数，热点 %d，本机 %d，设备 %+v", tc.age, hotspot, host, slots)
+		}
+	}
+}
+
+func TestConntrackFlushWithoutRescan630(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// 虚拟时钟只推进状态落盘，不再触发连接表采样。
+		path := filepath.Join(t.TempDir(), "dpi_state.json")
+		w := output.NewWriter(path, "test")
+		w.UpdateConntrack(true, true, "ct", 3)
+		w.ObserveDoTFlows(map[string]struct{}{"tcp|192.0.2.1|43000|198.51.100.1": {}})
+		for _, tc := range []struct {
+			advance time.Duration
+			valid   bool
+		}{{90 * time.Second, true}, {time.Second, false}} {
+			time.Sleep(tc.advance)
+			if err := w.Flush(); err != nil {
+				t.Fatal(err)
+			}
+			var s output.State
+			b, err := os.ReadFile(path)
+			if err != nil || json.Unmarshal(b, &s) != nil || s.EncDNS == nil {
+				t.Fatal("无状态", err)
+			}
+			want, live := 0, 0
+			if tc.valid {
+				want, live = 3, 1
+			}
+			if s.ConntrackReadable != tc.valid || s.ConntrackFlows != want || s.EncDNS.DoTFlows != live || s.EncDNS.DoTAttempts != 1 {
+				t.Errorf("重新落盘仍在给旧连接表续期，时刻 %v，热点 %d，可读 %v，加密 DNS %+v", time.Now(), s.ConntrackFlows, s.ConntrackReadable, s.EncDNS)
+			}
+		}
+	})
 }
