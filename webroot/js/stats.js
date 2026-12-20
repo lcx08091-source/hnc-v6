@@ -3,23 +3,27 @@
 'use strict';
 
 /* ═══ 本月流量 —— 与系统 NetworkStats 对账 ═══ */
-var CAL_R = { disabled: '未对账（仅 HNC）', pending: '对账中', cycle_changed: '计费周期刚切换' };
+var CAL_R = {
+  disabled: '未对账（仅 HNC）', pending: '对账中', cycle_changed: '计费周期刚切换',
+  netstats_incomplete_cycle: '系统统计未覆盖本账期', netstats_parse_failed: '系统统计读取不完整'
+};
 function calHtml(r) {
   var c = r.calibration; if (!c || typeof c !== 'object') return '';
   var chip;
-  if (c.status === 'ok') chip = '<span class="badge b-ok">与系统统计一致' + (c.hnc_vs_netstats_pct != null && !c.low_volume ? ' · ' + calFmtPct(c.hnc_vs_netstats_pct) : '') + '</span>';
-  else if (c.status === 'drift') chip = '<span class="badge b-warn">与系统偏差 ' + calFmtPct(c.hnc_vs_netstats_pct) + '</span>';
+  if (c.stale) chip = '<span class="badge b-gray">' + (c.reason === 'cycle_changed' ? CAL_R.cycle_changed : '对账结果已过期') + '</span>';
+  else if (c.low_volume) chip = '<span class="badge b-gray">对账样本不足</span>';
+  else if (c.status === 'ok') chip = '<span class="badge b-ok">与系统统计一致' + (c.hnc_vs_netstats_pct != null ? ' · ' + calFmtPct(c.hnc_vs_netstats_pct) : '') + '</span>';
+  else if (c.status === 'drift' && c.hnc_vs_netstats_pct != null) chip = '<span class="badge b-warn">与系统偏差 ' + calFmtPct(c.hnc_vs_netstats_pct) + '</span>';
   else chip = '<span class="badge b-gray"' + (c.reason ? ' title="' + esc(c.reason) + '"' : '') + '>' + (CAL_R[c.reason] || '系统统计不可用') + '</span>';
-  if (c.stale && c.status !== 'unavailable') chip += '<span class="badge b-gray">结果已过期</span>';
-  var lines = Array.isArray(c.text_cn) ? c.text_cn : [], off = c.offload_gap_pct != null && num(c.offload_gap_pct) >= 10;
-  return '<div class="pu-cal">' + chip + '<span class="pu-ns">数据来源：' + (r.primary_source === 'netstats' ? '系统统计（与系统设置一致）' : 'HNC 自采') + (num(c.checked_at) ? ' · ' + ago(c.checked_at) + '对账' : '') + '</span></div>' +
-    (lines.length ? '<div class="note warn">' + lines.map(esc).join('<br>') + (off ? '<br>系统统计包含被硬件转发的热点流量，HNC 看不到这部分，热点和设备流量会偏小；可在 设置 → 硬件加速兜底 里让流量走常规路径' : '') + '</div>' : '') +
-    (c.low_volume ? '<div class="note">本期蜂窝流量还太少，偏差仅供参考</div>' : '');
+  var lines = !c.stale && Array.isArray(c.text_cn) ? c.text_cn : [];
+  var hw = c.offload_kind === 'hw' && num(c.offload_gap_pct) >= 10;
+  return '<div class="pu-cal">' + chip + '<span class="pu-ns">数据来源：' + (r.primary_source === 'netstats' ? '系统统计（按卡核对）' : 'HNC 自采') + (!c.stale && num(c.checked_at) ? ' · ' + ago(c.checked_at) + '对账' : '') + '</span></div>' +
+    (lines.length ? '<div class="note warn">' + lines.map(esc).join('<br>') + (hw ? '<br>可在「设置 → 硬件加速兜底」核对转发状态。' : '') + '</div>' : '');
 }
 function calSimLine(r, sm) {
   var parts = [];
   if (sm.cycle_used_source === 'carrier_anchor') parts.push('已按掌厅账单校准');
-  else if (sm.cycle_used_source === 'netstats_auto') parts.push('智能检测到硬件分流/半途装机 · 已自动切换系统统计');
+  else if (sm.cycle_used_source === 'netstats_auto') parts.push('此卡已自动采用系统统计');
   if (sm.netstats_cycle_used != null) {
     var c = r.calibration || {}, ns = (c.netstats_cell_by_sim || []).filter(function (x) { return num(x.slot) === num(sm.slot); })[0];
     if (r.primary_source === 'netstats' && sm.hnc_cycle_used != null) parts.push('系统 NetworkStats ' + bytes(sm.netstats_cycle_used) + ' · HNC 网卡差分 ' + bytes(sm.hnc_cycle_used));
@@ -348,7 +352,7 @@ function puSetHtml() {
     '<div class="grid2"><label class="field">卡1 套餐' + inp('pu-p1', num(c.plan_sim1_gb) ? String(num(c.plan_sim1_gb)) : '', 'GB', 'type="number" min="0" max="100000" step="any" inputmode="decimal" placeholder="没有填 0"') + '</label><label class="field">卡2 套餐' + inp('pu-p2', num(c.plan_sim2_gb) ? String(num(c.plan_sim2_gb)) : '', 'GB', 'type="number" min="0" max="100000" step="any" inputmode="decimal" placeholder="没有填 0"') + '</label></div>' +
     '<div class="note">计费日填运营商每月重置流量的那天（1~28）。套餐填 0 = 不设，超过提醒比例会在告警里通知。</div><button class="btn pri press" data-act="pu-save">保存</button>' +
     (c.use_netstats != null ? '<div class="note" style="margin:6px 0 -2px;font-weight:600;color:var(--text-2)">数据来源</div>' + seg('pu-ns', [['auto', '自动'], ['prefer', '以系统为准'], ['off', '仅 HNC']], ['auto', 'prefer', 'off'].indexOf(c.use_netstats) >= 0 ? c.use_netstats : 'auto', 'small') +
-      '<div class="note">自动：显示 HNC 自采的数值，同时与系统「流量使用」对账；以系统为准：卡的本期用量、套餐百分比和提醒改用系统统计（和系统设置里一致）；仅 HNC：不读系统统计。</div>' : '');
+      '<div class="note">自动模式优先用 HNC，必要时按卡切换到系统统计。选择「以系统为准」后，本期用量和提醒优先用系统统计，缺少有效数据时用 HNC。「仅 HNC」关闭系统对账。</div>' : '');
 }
 function paintPU() {
   // 切换时段时新数据还没回来 → 保留旧内容(变淡)而不是先换成「加载中…」再撑开, 避免整页上下跳; 回来后就地 morph

@@ -48,6 +48,39 @@ async function billing(browser) {
   try {
     await page.goto(origin+'/');
     await locate('#pu-bd').waitFor({state:'attached'});
+    // 对账结果的时效、样本量和转发差额互相独立。复用页面实际的渲染函数。
+    const labels = await page.evaluate(() => {
+      const read = html => {
+        const el = document.createElement('div');
+        el.innerHTML = html;
+        return el.textContent;
+      };
+      const result = extra => read(calHtml({calibration:{
+        status:'ok',offload_gap_pct:25,offload_kind:'unknown',text_cn:['转发计数差额'],...extra
+      }}));
+      const prev = S.sh;
+      S.sh = {issues:[],stats_sample_status:'ok',last_stats_sample_age:2,clock_sane:true,
+        calibration_status:'ok',calibration_low_volume:true,hnc_vs_netstats_pct:-85,offload_kind:'unknown',offload_gap_pct:25};
+      const health = read(statsHealthHtml());
+      S.sh = prev;
+      return {health, unknown:result({}), bpf:result({offload_kind:'bpf'}), hw:result({offload_kind:'hw'}),
+        expired:result({stale:true,offload_kind:'hw'}), cycle:result({stale:true,reason:'cycle_changed'}),
+        low:result({low_volume:true}), partial:result({status:'unavailable',reason:'netstats_incomplete_cycle'}),
+        auto:read(calSimLine({}, {cycle_used_source:'netstats_auto'}))};
+    });
+    assert.match(labels.unknown,/转发计数差额/);
+    assert.match(labels.unknown,/与系统统计一致/);
+    assert.doesNotMatch(labels.unknown + labels.bpf + labels.auto,/硬件|半途装机/);
+    assert.match(labels.auto,/自动.*系统统计/);
+    assert.match(labels.hw,/硬件加速兜底/);
+    assert.match(labels.expired,/已过期/);
+    assert.match(labels.cycle,/计费周期刚切换/);
+    assert.doesNotMatch(labels.expired + labels.cycle,/转发计数差额|硬件|与系统统计一致/);
+    assert.match(labels.low,/样本不足/);
+    assert.match(labels.partial,/未覆盖本账期/);
+    assert.match(labels.health,/原因未确认/);
+    assert.match(labels.health,/样本不足/);
+    assert.doesNotMatch(labels.health + labels.low,/与系统统计一致|系统统计对账一致|分流漏计|85\.0%/);
     await locate('[data-key="puset"]').tap();
     await send('rejected',off);
     await feedback(/写入失败/);
