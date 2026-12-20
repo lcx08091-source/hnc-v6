@@ -447,7 +447,7 @@ type clientAgg struct {
 	V6TxBytes      uint64
 	V6RxBytes      uint64
 	LastPushWakeAt int64
-	FlowDSCP       map[string]uint8
+	FlowDSCP       map[string]flowDSCPSample
 	MicroBursts    map[string]*MicroBurstTracker
 }
 
@@ -1644,6 +1644,7 @@ func (w *Writer) Flush() error {
 		}
 		bgPct := 0.0
 		if c.Flows != nil {
+			w.totalActiveFlows -= c.Flows.expireIdle(snap.GeneratedAt)
 			bgPct = c.Flows.backgroundShare(snap.GeneratedAt)
 		}
 		cp := ClientProfile{
@@ -1670,7 +1671,7 @@ func (w *Writer) Flush() error {
 			V6TxBytes:          c.V6TxBytes,
 			V6RxBytes:          c.V6RxBytes,
 			LastPushWakeAt:     c.LastPushWakeAt,
-			FlowDSCPClass:      cloneFlowDSCP(c.FlowDSCP),
+			FlowDSCPClass:      snapshotFlowDSCP(c.FlowDSCP, snap.GeneratedAt),
 			AppMicroBursts:     snapshotMicroBursts(c.MicroBursts, snap.GeneratedAt*1000),
 		}
 		snap.Clients[key] = cp
@@ -1769,13 +1770,43 @@ func (c *clientAgg) getOrCreateBurst(appID string) *MicroBurstTracker {
 	return mb
 }
 
-func cloneFlowDSCP(m map[string]uint8) map[string]uint8 {
+// 分类只在这条连接的有效窗口内使用。握手事件可能没有对应的 EventFlow，
+// 过期时间仅在内存中使用，状态文件仍只导出原有的分类。
+type flowDSCPSample struct {
+	seen  int64
+	class uint8
+}
+
+func (c *clientAgg) observeFlowDSCP(remoteIP string, port uint16, udp bool, dscp uint8, now int64) {
+	cls := ClassifyUplinkDSCP(dscp)
+	if cls == DSCPNone || remoteIP == "" {
+		return
+	}
+	proto := "T"
+	if udp {
+		proto = "U"
+	}
+	key := proto + "|" + remoteIP + ":" + portStr(port)
+	if c.FlowDSCP == nil {
+		c.FlowDSCP = make(map[string]flowDSCPSample, 16)
+	}
+	prev, exists := c.FlowDSCP[key]
+	if prev.seen <= now && (exists || len(c.FlowDSCP) < maxFlowsPerClient) {
+		c.FlowDSCP[key] = flowDSCPSample{seen: now, class: cls}
+	}
+}
+
+func snapshotFlowDSCP(m map[string]flowDSCPSample, now int64) map[string]uint8 {
 	if len(m) == 0 {
 		return nil
 	}
 	out := make(map[string]uint8, len(m))
 	for k, v := range m {
-		out[k] = v
+		if expiredFlowObservation(v.seen, now) {
+			delete(m, k)
+			continue
+		}
+		out[k] = v.class
 	}
 	return out
 }
@@ -1838,18 +1869,7 @@ func (w *Writer) ObserveHandshakeSideChannel(clientMAC, clientIP, remoteIP, sni 
 	if !ok {
 		return recovered
 	}
-	if cls := ClassifyUplinkDSCP(dscp); cls != DSCPNone && remoteIP != "" {
-		if c.FlowDSCP == nil {
-			c.FlowDSCP = make(map[string]uint8, 16)
-		}
-		if len(c.FlowDSCP) < 64 {
-			protoCh := "T"
-			if isQUIC {
-				protoCh = "U"
-			}
-			c.FlowDSCP[protoCh+"|"+remoteIP+":"+portStr(port)] = cls
-		}
-	}
+	c.observeFlowDSCP(remoteIP, port, isQUIC, dscp, ts.Unix())
 	if effHost != "" {
 		if r, hit := classifyHost(effHost); hit && r.appSignal() {
 			if mb := c.getOrCreateBurst(r.ID); mb != nil {
@@ -1890,20 +1910,8 @@ func (w *Writer) ObserveFlowSideChannel(clientMAC, clientIP, remoteIP string, is
 	if !txFromClient && !isUDP && IsPushChannelPort(port) && bytes > 120 {
 		c.LastPushWakeAt = now
 	}
-	protoCh := "T"
-	if isUDP {
-		protoCh = "U"
-	}
-	fkey := protoCh + "|" + remoteIP + ":" + portStr(port)
 	if txFromClient {
-		if cls := ClassifyUplinkDSCP(dscp); cls != DSCPNone {
-			if c.FlowDSCP == nil {
-				c.FlowDSCP = make(map[string]uint8, 16)
-			}
-			if _, exists := c.FlowDSCP[fkey]; exists || len(c.FlowDSCP) < 64 {
-				c.FlowDSCP[fkey] = cls
-			}
-		}
+		c.observeFlowDSCP(remoteIP, port, isUDP, dscp, now)
 	}
 
 	// RFC 9443 pure-UDP real-time VoIP / KCP game / WireGuard attribution into IPAppMap

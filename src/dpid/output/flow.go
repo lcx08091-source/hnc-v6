@@ -72,9 +72,15 @@ func (ft *flowTracker) observe(key string, nowUnix int64, bytes uint64) (float64
 	f := ft.flows[key]
 	created := false
 	evicted := 0
+	if f != nil && nowUnix-f.lastSeen > flowMaxIdleSeconds {
+		// 后台刷新前就复用了同一远端，不能沿用上一段连接的包速和序列。
+		delete(ft.flows, key)
+		f = nil
+		evicted++
+	}
 	if f == nil {
 		if len(ft.flows) >= maxFlowsPerClient {
-			evicted = ft.evictOldest(nowUnix)
+			evicted += ft.globalEvict(nowUnix, maxFlowsPerClient-1)
 		}
 		f = &flowEntry{
 			key:             key,
@@ -85,33 +91,35 @@ func (ft *flowTracker) observe(key string, nowUnix int64, bytes uint64) (float64
 		ft.flows[key] = f
 		created = true
 	}
-	f.lastSeen = nowUnix
+	f.lastSeen = max(f.lastSeen, nowUnix)
 	f.packets++
 	f.bytes += bytes
 
 	// Roll bucket if we've passed bucketSeconds.
 	bs := bucketStart(nowUnix)
-	if bs != f.buckets[f.head].startUnix {
-		// Close out previous bucket and compute pps for it.
-		prevPkts := f.buckets[f.head].packets
-		if bs > f.buckets[f.head].startUnix {
-			// Linear EMA: new = 0.6 * sample + 0.4 * old.
-			sample := float64(prevPkts) / float64(bucketSeconds)
-			if f.emaPPS == 0 {
-				f.emaPPS = sample
-			} else {
-				f.emaPPS = sample*0.6 + f.emaPPS*0.4
+	current := f.buckets[f.head].startUnix
+	if bs < current {
+		// 迟到包只能补入原来的时间格，不能倒退窗口或复制同一个时间格。
+		if offset := (current - bs) / bucketSeconds; offset < bucketCount {
+			b := &f.buckets[(f.head-int(offset)+bucketCount)%bucketCount]
+			if b.startUnix == bs {
+				b.packets++
+				b.bytes += bytes
 			}
+		}
+		return f.emaPPS, created, evicted
+	}
+	if bs > current {
+		// Linear EMA: new = 0.6 * sample + 0.4 * old.
+		sample := float64(f.buckets[f.head].packets) / float64(bucketSeconds)
+		if f.emaPPS == 0 {
+			f.emaPPS = sample
+		} else {
+			f.emaPPS = sample*0.6 + f.emaPPS*0.4
 		}
 		// Advance head, possibly skipping multiple empty buckets if there
 		// was a gap > bucketSeconds.
-		stepsBack := int((bs - f.buckets[f.head].startUnix) / bucketSeconds)
-		if stepsBack < 1 {
-			stepsBack = 1
-		}
-		if stepsBack > bucketCount {
-			stepsBack = bucketCount
-		}
+		stepsBack := int(min((bs-current)/bucketSeconds, bucketCount))
 		for i := 0; i < stepsBack; i++ {
 			f.head = (f.head + 1) % bucketCount
 			f.buckets[f.head] = flowBucket{startUnix: bs - int64((stepsBack-1-i)*bucketSeconds)}
@@ -128,47 +136,25 @@ func bucketStart(t int64) int64 {
 	return t - (t % bucketSeconds)
 }
 
-// evictOldest 返回删除的流条数(v5.9.7: Writer 用它维护全局计数)。
-func (ft *flowTracker) evictOldest(nowUnix int64) int {
-	// v5.9.6 (回移自 5.9.91 分叉): 第一遍清掉全部 idle 流 (主判据) —— 旧实现
-	// 只删一个就返回, cap 压力大时一次只腾一个坑; 清完仍满员再按活跃度
-	// (bytes+packets 最低) 删最不活跃的 (次判据, 取代旧的"最旧")。
-	removed := 0
+func expiredFlowObservation(last, now int64) bool {
+	return now-last > flowMaxIdleSeconds || last > now+5
+}
+
+// expireIdle 在已有的状态刷新周期和容量驱逐时使用，不增加每包遍历。
+func (ft *flowTracker) expireIdle(nowUnix int64) int {
+	before := len(ft.flows)
 	for k, f := range ft.flows {
-		if nowUnix-f.lastSeen > flowMaxIdleSeconds {
+		if expiredFlowObservation(f.lastSeen, nowUnix) {
 			delete(ft.flows, k)
-			removed++
 		}
 	}
-	if len(ft.flows) >= maxFlowsPerClient {
-		var worstKey string
-		var worstScore uint64
-		first := true
-		for k, f := range ft.flows {
-			score := f.bytes + f.packets // activity score
-			if first || score < worstScore {
-				worstKey, worstScore, first = k, score, false
-			}
-		}
-		if worstKey != "" {
-			delete(ft.flows, worstKey)
-			removed++
-		}
-	}
-	return removed
+	return before - len(ft.flows)
 }
 
 // globalEvict 全局超限时的驱逐(回移自 5.9.91 分叉): 先清 idle, 再按活跃度
 // 从低到高删到全局预算以内。返回删除条数。
 func (ft *flowTracker) globalEvict(nowUnix int64, budget int) int {
-	removed := 0
-	// 先清 idle
-	for k, f := range ft.flows {
-		if nowUnix-f.lastSeen > flowMaxIdleSeconds {
-			delete(ft.flows, k)
-			removed++
-		}
-	}
+	removed := ft.expireIdle(nowUnix)
 	for len(ft.flows) > budget {
 		var worstKey string
 		var worstScore uint64
@@ -196,17 +182,14 @@ func (f *flowEntry) persistencePct(nowUnix int64) float64 {
 	if age < bucketSeconds*3 {
 		return 0
 	}
-	totalWindow := bucketCount
-	if int(age/bucketSeconds) < totalWindow {
-		totalWindow = int(age/bucketSeconds) + 1
-	}
-	if totalWindow <= 0 {
-		return 0
-	}
+	// 没有新包时环形缓冲的 head 不动，但窗口仍须按快照时刻前移。
+	end := bucketStart(nowUnix)
+	start := max(bucketStart(f.firstSeen), end-(bucketCount-1)*bucketSeconds)
+	totalWindow := (end-start)/bucketSeconds + 1
 	active := 0
-	for i := 0; i < totalWindow; i++ {
-		idx := (f.head - i + bucketCount) % bucketCount
-		if f.buckets[idx].packets > 0 {
+	for i := range f.buckets {
+		b := &f.buckets[i]
+		if b.packets > 0 && b.startUnix >= start && b.startUnix <= end {
 			active++
 		}
 	}
