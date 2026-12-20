@@ -14,27 +14,9 @@ import (
 	"time"
 )
 
-// The second simulated phone has a separate subscription and a distinct mask.
-// Fail the test immediately if the controller tries to write the peer.
-func pairServer(d *trialDevice) *server {
-	s := d.server()
-	s.radioTrial.run = func(ctx context.Context, name string, args ...string) (string, error) {
-		k := name + " " + strings.Join(args, " ")
-		if k == "cmd phone "+radioGetUser+" -s 0" {
-			v := "LTE|LTE_CA"
-			if d.mutate != nil {
-				v = d.mutate(k, v)
-			}
-			return v, ctx.Err()
-		}
-		return d.command(ctx, name, args...)
-	}
-	return s
-}
-
 func TestRadioDualProbeNoQualification(t *testing.T) {
 	d := newTrialDevice(t)
-	s := pairServer(d)
+	s := d.server()
 	s.radioTrial.profiles = nil
 	v := trialOp(t, s, "check", "", "readonly")
 	if !v.Known || !v.NRAllowed || v.Token != "" || v.CanTrial || len(d.writes) > 0 {
@@ -82,7 +64,7 @@ func TestRadioHelpExit255(t *testing.T) {
 func TestRadioDualCheckHTTP(t *testing.T) {
 	d := newTrialDevice(t)
 	s := notifServer621(t)
-	s.radioTrial = pairServer(d).radioTrial
+	s.radioTrial = d.server().radioTrial
 	s.radioTrial.profiles = nil
 	h := s.handler()
 	const path = "/api/radio/preference"
@@ -128,7 +110,7 @@ func TestRadioDualCheckDegrade(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			d := newTrialDevice(t)
-			s := pairServer(d)
+			s := validationServer(d)
 			d.mutate = func(key, v string) string {
 				if tt.name == "peer-missing" && !strings.HasSuffix(key, "-s 0") {
 					return v
@@ -139,7 +121,7 @@ func TestRadioDualCheckDegrade(t *testing.T) {
 			if v.Check == nil || !v.CanCheck || v.CanVerify || v.Token != "" || len(d.writes) != 0 {
 				t.Fatal(v)
 			}
-			if !v.Check.Slots[1].Known || !v.Check.Slots[1].NR || v.Check.Slots[0].Known == (tt.name == "peer-missing") {
+			if !v.Check.Slots[1].Known || !v.Check.Slots[1].NR || v.Check.Slots[0].Known == (tt.name == "peer-missing" || tt.name == "peer-mismatch") {
 				t.Fatal(v.Check)
 			}
 			if tt.name == "partial-registry" && v.Known {
@@ -150,7 +132,7 @@ func TestRadioDualCheckDegrade(t *testing.T) {
 }
 
 func validationServer(d *trialDevice) *server {
-	s := pairServer(d)
+	s := d.server()
 	s.radioTrial.validation, s.radioTrial.profiles = s.radioTrial.profiles, nil
 	return s
 }
@@ -206,7 +188,7 @@ func TestRadioVerifyConsent(t *testing.T) {
 		})
 	}
 	d := newTrialDevice(t)
-	s := pairServer(d)
+	s := d.server()
 	regular := trialOp(t, s, "state", "", "ready")
 	if _, err := s.radioPreference(t.Context(), "verify_nr", regular.Token); err == nil || len(d.writes) > 0 {
 		t.Fatal("verification reused generic consent")
@@ -269,6 +251,9 @@ func TestRadioVerifyRestore(t *testing.T) {
 						d.mutate = func(k, v string) string {
 							if strings.HasSuffix(k, "-s 0") {
 								return "LTE|NR"
+							}
+							if k == "dumpsys isub" {
+								return strings.Replace(v, "user=4096", "user=528384", 1)
 							}
 							return v
 						}
@@ -345,7 +330,7 @@ func TestRadioVerifyDelayedSetter(t *testing.T) {
 
 func TestRadioDualCheckUnknownSlotSyntax(t *testing.T) {
 	d := newTrialDevice(t)
-	s := pairServer(d)
+	s := d.server()
 	d.mutate = func(k, v string) string {
 		switch k {
 		case "cmd phone help":
@@ -395,7 +380,7 @@ func TestRadioVerifyUnknownOutcomeExpires(t *testing.T) {
 
 func TestRadioDualProfileCollision(t *testing.T) {
 	d := newTrialDevice(t)
-	s := pairServer(d)
+	s := d.server()
 	s.radioTrial.validation = s.radioTrial.profiles
 	for _, op := range []string{"state", "check"} {
 		if v := trialOp(t, s, op, "", "readonly"); v.CanVerify || v.CanTrial || v.Token != "" {

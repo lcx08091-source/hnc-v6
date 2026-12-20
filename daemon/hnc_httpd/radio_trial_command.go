@@ -186,7 +186,7 @@ func radioRawUser(line string, slot int) int {
 		}
 		n, err := strconv.Atoi(v)
 		// LTE_CA 的旧独立位在新版 Android 可能被重写。无法逐位还原就只读。
-		if err != nil || result != 0 || n <= 0 || n&^radioKnownMask != 0 || n&(1<<18) != 0 {
+		if err != nil || strconv.Itoa(n) != v || result != 0 || n <= 0 || n&^radioKnownMask != 0 || n&(1<<18) != 0 {
 			return 0
 		}
 		result = n
@@ -208,21 +208,29 @@ func radioSubscription(raw string, active int, calls [2]bool, registry [2]int) (
 			break
 		}
 		if line == "Active subscriptions:" {
+			if records {
+				return 0, 0, radioPeer{}
+			}
 			records = true
 			continue
 		}
 		if records {
 			if m := trialSubEntry.FindStringSubmatch(line); m != nil {
 				id := puParseSubID(m[1])
-				if masks[id] != "" {
+				indices := trialSubSlot.FindAllStringSubmatch(line, 2)
+				if !sigValidSubID(id) || masks[id] != "" || !strings.HasSuffix(line, "]") ||
+					len(indices) != 1 || slots[radioNumber(indices[0][1])] != id {
 					return 0, 0, radioPeer{}
 				}
 				masks[id] = line
+			} else if strings.HasPrefix(line, "[SubscriptionInfoInternal:") {
+				return 0, 0, radioPeer{}
 			}
 			continue
 		}
 		key, value, _ := strings.Cut(line, "=")
-		switch key {
+		value = strings.TrimSpace(value)
+		switch strings.TrimSpace(key) {
 		case "Active modem count":
 			if seenModems {
 				return 0, 0, radioPeer{}
@@ -261,13 +269,15 @@ func radioSubscription(raw string, active int, calls [2]bool, registry [2]int) (
 				}
 				slot = idx + 1
 			}
+		} else if strings.HasPrefix(line, "Logical SIM slot ") {
+			return 0, 0, radioPeer{}
 		}
 	}
 	// 临时切卡、通话信息缺失、订阅加载中时，仍可查看偏好但不能生成写入快照。
 	if !checked || !expected || !loaded || modems < slot || modems < 1 || modems > 2 || len(slots) > modems || !calls[0] || (modems == 2) != calls[1] {
 		return slot, 0, radioPeer{}
 	}
-	if modems == 2 && slot != 0 && len(slots) == 2 && len(masks) == 2 {
+	if modems == 2 && slot != 0 && len(slots) == 2 {
 		other := slots[2-slot]
 		if other != active && sigValidSubID(other) {
 			peer = radioPeer{other, radioRawUser(masks[other], 3-slot)}
@@ -353,7 +363,7 @@ func (c *radioTrialController) userSnapshot(ctx context.Context) (radioReading, 
 	}
 	r.slot, r.peer = slot, peer
 	parsed := c.slotMask(ctx, slot)
-	if parsed == 0 {
+	if parsed == 0 || original != 0 && original != parsed {
 		return r, "", errRadioRead
 	}
 	r.mask = parsed
@@ -373,10 +383,20 @@ func (c *radioTrialController) sameUser(ctx context.Context, before radioReading
 	if !permission.reversible || permission.id != before.id || permission.validationOnly != before.validationOnly {
 		return false
 	}
+	var up string
+	if requireLink {
+		up = c.liveUpstream(ctx)
+		if up == "" {
+			return false
+		}
+	}
+	if !c.peerConfirmed(ctx, before) {
+		return false
+	}
 	r, raw, err := c.userSnapshot(ctx)
 	return err == nil && r.exact && r.sub == before.sub && r.slot == before.slot &&
 		r.mask == before.mask && r.peer == before.peer && r.idle &&
-		(!requireLink || c.liveLink(ctx, r, raw)) && ctx.Err() == nil
+		(!requireLink || r.matchesLink(raw, up)) && ctx.Err() == nil
 }
 
 func (c *radioTrialController) read(ctx context.Context) (radioReading, error) {
@@ -385,7 +405,7 @@ func (c *radioTrialController) read(ctx context.Context) (radioReading, error) {
 		return r, err
 	}
 	c.qualify(ctx, &r)
-	r.active = r.reversible && c.liveLink(ctx, r, raw)
+	r.active = r.reversible && r.connected && r.matchesLink(raw, c.liveUpstream(ctx))
 	return r, nil
 }
 
@@ -407,19 +427,25 @@ func (c *radioTrialController) qualify(ctx context.Context, r *radioReading) {
 	r.reversible = ctx.Err() == nil
 }
 
-func (c *radioTrialController) liveLink(ctx context.Context, r radioReading, raw string) bool {
-	// 评估、时延测量和控制要求相同的数据卡、连接状态、蜂窝承载及上游证据。
-	// 恢复原值时允许已经断网。
+func (c *radioTrialController) liveUpstream(ctx context.Context) string {
 	det := readIfaceDetect(c.dir)
-	if up, ok := qualityUpstream(det, time.Now().Unix()); ok && r.connected {
-		slot, sub, matched := qualityPhone(raw, up, nil)
-		if matched && slot == r.slot && sub == r.sub {
-			card := qualityCard{physical: up, tethered: det.UpstreamSource == "tethering"}
-			tether, err := c.run(ctx, "dumpsys", "tethering")
-			return err == nil && qualityTetherMatch(tether, card)
+	if up, ok := qualityUpstream(det, time.Now().Unix()); ok {
+		card := qualityCard{physical: up, tethered: det.UpstreamSource == "tethering"}
+		tether, err := c.run(ctx, "dumpsys", "tethering")
+		if err == nil && qualityTetherMatch(tether, card) {
+			return up
 		}
 	}
-	return false
+	return ""
+}
+
+// 评估、时延测量和控制要求相同的数据卡、连接状态、蜂窝承载及上游证据。
+func (r radioReading) matchesLink(raw, up string) bool {
+	if !r.connected || up == "" {
+		return false
+	}
+	slot, sub, matched := qualityPhone(raw, up, nil)
+	return matched && slot == r.slot && sub == r.sub
 }
 
 func (c *radioTrialController) set(ctx context.Context, slot, mask int) bool {

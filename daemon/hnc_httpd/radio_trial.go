@@ -254,6 +254,11 @@ func (p *radioPending) healthy(r radioReading) bool {
 		r.reversible && r.id == p.ID && r.slot == p.Slot && r.mask == p.Target && r.idle && r.active && r.connected
 }
 
+func (c *radioTrialController) healthyTrial(ctx context.Context, r radioReading) bool {
+	p := c.trial
+	return p.healthy(r) && r.peer == c.offer.peer && (p.Peer == "" || p.Peer == r.peerKey()) && c.peerConfirmed(ctx, r)
+}
+
 func (c *radioTrialController) offerStatus(ctx context.Context) radioPreferenceStatus {
 	if c.verifyOffer {
 		c.token = ""
@@ -263,8 +268,8 @@ func (c *radioTrialController) offerStatus(ctx context.Context) radioPreferenceS
 	if err != nil || !r.reversible || r.validationOnly || !r.idle || !r.active || !r.connected {
 		c.token = ""
 	}
-	if err != nil {
-		return c.status("unavailable", errRadioRead.Error()+"，可在系统设置中查看。", r)
+	if err != nil || !r.exact {
+		return c.status("unavailable", errRadioRead.Error()+"，可在系统设置中查看。", radioReading{})
 	}
 	if r.reversible && r.validationOnly {
 		return c.status("readonly", "该固件仅允许核对双卡后验证临时关闭与恢复。", r)
@@ -274,6 +279,10 @@ func (c *radioTrialController) offerStatus(ctx context.Context) radioPreferenceS
 	}
 	if !r.idle || !r.active || !r.connected {
 		return c.status("readonly", "需确认所有卡空闲且蜂窝数据已连接。", r)
+	}
+	if r.mask == r.peer.mask || !c.peerConfirmed(ctx, r) {
+		c.token = ""
+		return c.status("readonly", "无法核对两槽的独立偏好，请到系统设置检查。", r)
 	}
 	if r != c.offer || c.token == "" || radioRemaining(c.offeredAt.Add(radioTrialDuration)) <= 0 {
 		c.offer, c.token, c.offeredAt = r, radioChallenge(), time.Now()
@@ -291,7 +300,7 @@ func (c *radioTrialController) start(ctx context.Context, enable, verify bool) (
 		return c.status("conflict", errRadioStale.Error(), radioReading{}), errRadioStale
 	}
 	r, err := c.read(ctx)
-	if err != nil || r != before || !r.active || !r.idle || !r.connected || ctx.Err() != nil {
+	if err != nil || r != before || !r.active || !r.idle || !r.connected || r.mask == r.peer.mask || ctx.Err() != nil {
 		return c.status("conflict", errRadioStale.Error(), r), errRadioStale
 	}
 	p := radioPending{ID: r.id, Slot: r.slot, Before: r.mask, Target: r.mask ^ radioNR}
@@ -306,7 +315,7 @@ func (c *radioTrialController) start(ctx context.Context, enable, verify bool) (
 	if err = c.save(p); err != nil {
 		return c.status("conflict", err.Error(), r), err
 	}
-	if (verify && !c.peerMatches(ctx, r, p.Peer)) || !c.sameUser(ctx, r, true) ||
+	if !c.sameUser(ctx, r, true) ||
 		!c.ownsRecord() || ctx.Err() != nil || radioRemaining(c.offeredAt.Add(radioTrialDuration)) <= 0 || radioRemaining(deadline) <= 0 {
 		return c.finish("conflict", errRadioStale.Error(), radioReading{}), errRadioStale
 	}
@@ -322,7 +331,7 @@ func (c *radioTrialController) start(ctx context.Context, enable, verify bool) (
 		return c.recover(), errors.New("未确认偏好写入")
 	}
 	got, err := c.read(ctx)
-	if err != nil || !p.healthy(got) || verify && !c.peerMatches(ctx, got, p.Peer) || ctx.Err() != nil || radioRemaining(c.deadline) <= 0 {
+	if err != nil || !c.healthyTrial(ctx, got) || ctx.Err() != nil || radioRemaining(c.deadline) <= 0 {
 		return c.recover(), errors.New("无法核对试用状态")
 	}
 	c.uncertainUntil = time.Time{}
@@ -415,8 +424,7 @@ func (c *radioTrialController) inspect(ctx context.Context, keep bool) radioPref
 		return c.recover()
 	}
 	r, err := c.read(ctx)
-	p := c.trial
-	if err != nil || !p.healthy(r) || (p.Peer != "" && !c.peerMatches(ctx, r, p.Peer)) ||
+	if err != nil || !c.healthyTrial(ctx, r) ||
 		keep && !c.sameUser(ctx, r, true) || !c.ownsRecord() || ctx.Err() != nil || radioRemaining(c.deadline) <= 0 {
 		return c.recover()
 	}

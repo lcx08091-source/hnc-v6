@@ -95,6 +95,8 @@ Logical SIM slot 0: subId=%[1]d`, d.sub, d.mask)
 		out = `  get-allowed-network-types-for-users [-s SLOT_ID]
   set-allowed-network-types-for-users [-s SLOT_ID] [NETWORK_TYPES_BITMASK]
   is bitmask in binary format.`
+	case "cmd phone get-allowed-network-types-for-users -s 0":
+		out = "LTE|LTE_CA"
 	case "cmd phone get-allowed-network-types-for-users -s 1":
 		out = "LTE|LTE_CA"
 		if d.mask&1 != 0 {
