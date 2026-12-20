@@ -24,8 +24,14 @@ import (
 
 // 只测试完全隔离的 QEMU 来宾。TC、veth、IFB、防火墙、HTTP 和数据传输均走实际路径。
 // 设备发现使用固定配置，不能代表 Android 热点、无线固件或硬件卸载。
-const labAddr = "192.168.43.5:19091"
 const labMAC = "02:5a:00:00:00:05"
+
+func labAddr() string {
+	if os.Getenv("HNC_EXPRESS_LAB") == "clients" && os.Getenv("HNC_LAB_CLIENT") == "peer2" {
+		return "192.168.43.6:19091"
+	}
+	return "192.168.43.5:19091"
+}
 
 func requireHTTPLab(t *testing.T) {
 	t.Helper()
@@ -43,12 +49,12 @@ func TestHTTPTCPeer(t *testing.T) {
 	if os.Getenv("HNC_LAB_PEER") != "1" {
 		t.Skip("helper")
 	}
-	tcp, err := net.Listen("tcp4", labAddr)
+	tcp, err := net.Listen("tcp4", labAddr())
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer tcp.Close()
-	udp, err := net.ListenPacket("udp4", labAddr)
+	udp, err := net.ListenPacket("udp4", labAddr())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -78,7 +84,8 @@ func TestHTTPTCPeer(t *testing.T) {
 		if _, e = io.ReadFull(c, h[:]); e != nil {
 			t.Fatal(e)
 		}
-		if (h[0] == 'd' || h[0] == 'u') && os.Getenv("HNC_EXPRESS_LAB") == "sustained" {
+		mode := os.Getenv("HNC_EXPRESS_LAB")
+		if (h[0] == 'd' || h[0] == 'u') && (mode == "sustained" || mode == "clients") {
 			labStream(t, c, h[0], true)
 			c.Close()
 			continue
@@ -107,13 +114,19 @@ func TestHTTPTCPeer(t *testing.T) {
 
 // 单条持续满载的 TCP 流。以接收端读完首段为计时起点，排除握手、
 // 令牌桶初始突发及慢启动。发送端以接收端返回的时长结算，不计本地缓存。
-func labStream(t *testing.T, c net.Conn, direction byte, peer bool) float64 {
+func labStream(t *testing.T, c net.Conn, direction byte, peer bool) (float64, time.Duration) {
 	t.Helper()
 	_ = c.SetDeadline(time.Now().Add(75 * time.Second))
-	warm, payload := 1_000_000, 10_000_000 // 2 Mbit/s 时预热约 4 s，再测约 40 s。
-	if direction == 'u' {
-		warm, payload = warm/2, payload/2
+	// 各自按目标速率预热约 4 s，再测约 40 s。
+	down, up := 250_000, 125_000
+	if os.Getenv("HNC_EXPRESS_LAB") == "clients" && os.Getenv("HNC_LAB_CLIENT") == "peer" {
+		down, up = 1_000_000, 1_500_000
 	}
+	bps := down
+	if direction == 'u' {
+		bps = up
+	}
+	warm, payload := bps*4, bps*40
 	var elapsed int64
 	if peer == (direction == 'd') {
 		if _, err := io.CopyN(io.Discard, c, int64(warm)); err != nil {
@@ -143,12 +156,12 @@ func labStream(t *testing.T, c net.Conn, direction byte, peer bool) float64 {
 	if !peer {
 		t.Logf("steady %c warmup=%d measured=%d elapsed=%s delivered=%.3f Mbps", direction, warm, payload, span, rate)
 	}
-	return rate
+	return rate, span
 }
 
 func labTransfer(t *testing.T, direction byte, size int) float64 {
 	t.Helper()
-	conn, e := net.DialTimeout("tcp4", labAddr, 3*time.Second)
+	conn, e := net.DialTimeout("tcp4", labAddr(), 3*time.Second)
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -179,7 +192,7 @@ func labTransfer(t *testing.T, direction byte, size int) float64 {
 }
 func labMedianRTT(t *testing.T, loss bool) time.Duration {
 	t.Helper()
-	c, err := net.DialTimeout("udp4", labAddr, time.Second)
+	c, err := net.DialTimeout("udp4", labAddr(), time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -241,11 +254,12 @@ func TestHTTPTCUpstream(t *testing.T) {
 		t.Fatal("not in isolated upstream namespace")
 	}
 	var value float64
+	var elapsed time.Duration
 	switch mode {
 	case "rtt", "loss":
 		value = float64(labMedianRTT(t, mode == "loss"))
 	case "down-steady", "up-steady":
-		c, err := net.DialTimeout("tcp4", labAddr, 3*time.Second)
+		c, err := net.DialTimeout("tcp4", labAddr(), 3*time.Second)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -253,7 +267,7 @@ func TestHTTPTCUpstream(t *testing.T) {
 		if _, err := c.Write([]byte{mode[0], 0, 0, 0, 0}); err != nil {
 			t.Fatal(err)
 		}
-		value = labStream(t, c, mode[0], false)
+		value, elapsed = labStream(t, c, mode[0], false)
 	case "down":
 		value = labTransfer(t, 'D', 768<<10)
 	case "up":
@@ -261,29 +275,82 @@ func TestHTTPTCUpstream(t *testing.T) {
 	default:
 		t.Fatal("unrecognized lab mode")
 	}
-	fmt.Printf("UPSTREAM_RESULT %.9f\n", value)
+	fmt.Printf("UPSTREAM_RESULT %.9f %d\n", value, elapsed)
 }
 
 func labWAN(t *testing.T, ctx context.Context, kind string) float64 {
+	t.Helper()
+	value, _ := labWANFor(t, ctx, "peer", kind)
+	return value
+}
+
+func labWANFor(t *testing.T, ctx context.Context, client, kind string) (float64, time.Duration) {
 	t.Helper()
 	timeout := "38s"
 	if strings.HasSuffix(kind, "-steady") {
 		timeout = "85s"
 	}
 	cmd := exec.CommandContext(ctx, "ip", "netns", "exec", "upstream", "/lab.test", "-test.v", "-test.run", "^TestHTTPTCUpstream$", "-test.timeout", timeout)
-	cmd.Env = append(os.Environ(), "HNC_LAB_TEST="+kind)
+	cmd.Env = append(os.Environ(), "HNC_LAB_TEST="+kind, "HNC_LAB_CLIENT="+client)
 	raw, err := cmd.CombinedOutput()
-	t.Logf("WAN %s: %s", kind, raw)
+	t.Logf("WAN %s %s: %s", kind, client, raw)
 	if err != nil {
 		t.Fatalf("WAN %s failed: %v", kind, err)
 	}
 	for _, line := range strings.Split(string(raw), "\n") {
 		var value float64
-		if n, e := fmt.Sscanf(line, "UPSTREAM_RESULT %f", &value); n == 1 && e == nil {
-			return value
+		var elapsed time.Duration
+		if n, e := fmt.Sscanf(line, "UPSTREAM_RESULT %f %d", &value, &elapsed); n == 2 && e == nil {
+			return value, elapsed
 		}
 	}
 	t.Fatal("missing WAN result")
+	return 0, 0
+}
+
+func labHTBBytes(t *testing.T, dev, class string, want uint64) uint64 {
+	t.Helper()
+	idx, err := nlIfaceIndexByName(dev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	classes, err := nlDumpHTBClassStats(idx)
+	if _, root := classes["1:1"]; err != nil || !root {
+		t.Fatalf("missing %s class dump: %v", dev, err)
+	}
+	st, ok := classes[class]
+	if want == 0 && !ok {
+		t.Logf("HTB %s %s absent", dev, class)
+		return 0
+	}
+	if !ok || want == 0 || st.Parent != "1:1" || !st.ByteStatsPresent ||
+		st.RateBps != want || st.CeilBps != want {
+		t.Fatalf("%s %s expected %d B/s, got %+v", dev, class, want, st)
+	}
+	t.Logf("HTB %s %s B/s=%d bytes=%d packets=%d ceil_B/s=%d", dev, class, st.RateBps, st.SentBytes, st.SentPkts64, st.CeilBps)
+	return st.SentBytes
+}
+
+func labLossDrops(t *testing.T, ctx context.Context, class string) uint64 {
+	t.Helper()
+	raw, err := exec.CommandContext(ctx, "tc", "-s", "qdisc", "show", "dev", "wlan2").CombinedOutput()
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, line := range strings.Split(string(raw), "\n") {
+		if strings.HasPrefix(line, "qdisc ") {
+			found = strings.HasPrefix(line, "qdisc netem ") && strings.Contains(line, "parent "+class+" ") && strings.Contains(line, "loss 100%")
+		} else if found {
+			if _, counters, ok := strings.Cut(line, "(dropped "); ok {
+				var n uint64
+				if _, err := fmt.Sscanf(counters, "%d", &n); err == nil {
+					return n
+				}
+			}
+		}
+	}
+	t.Fatalf("无可核验的下行丢弃计数 %s", raw)
 	return 0
 }
 
@@ -421,20 +488,26 @@ func TestHTTPTCKernel(t *testing.T) {
 	defer func() { close(stop); <-done }()
 	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
 	defer cancel()
-	peer := exec.CommandContext(ctx, "ip", "netns", "exec", "peer", "/lab.test", "-test.run", "^TestHTTPTCPeer$", "-test.timeout", "6m")
-	peer.Env = append(os.Environ(), "HNC_LAB_PEER=1")
-	peer.Stderr = os.Stderr
-	out, err := peer.StdoutPipe()
-	if err != nil {
-		t.Fatal(err)
+	clients := []string{"peer"}
+	if os.Getenv("HNC_EXPRESS_LAB") == "clients" {
+		clients = append(clients, "peer2")
 	}
-	if e := peer.Start(); e != nil {
-		t.Fatal(e)
-	}
-	defer func() { _ = peer.Process.Kill(); _ = peer.Wait() }()
-	ready, e := bufio.NewReader(out).ReadString('\n')
-	if e != nil || strings.TrimSpace(ready) != "PEER_READY" {
-		t.Fatal("cannot start peer", ready, e)
+	for _, name := range clients {
+		peer := exec.CommandContext(ctx, "ip", "netns", "exec", name, "/lab.test", "-test.run", "^TestHTTPTCPeer$", "-test.timeout", "6m")
+		peer.Env = append(os.Environ(), "HNC_LAB_PEER=1", "HNC_LAB_CLIENT="+name)
+		peer.Stderr = os.Stderr
+		out, err := peer.StdoutPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if e := peer.Start(); e != nil {
+			t.Fatal(e)
+		}
+		defer func() { _ = peer.Process.Kill(); _ = peer.Wait() }()
+		ready, e := bufio.NewReader(out).ReadString('\n')
+		if e != nil || strings.TrimSpace(ready) != "PEER_READY" {
+			t.Fatal("cannot start peer", name, ready, e)
+		}
 	}
 	s := newServer(dir)
 	s.signalCtl = nil
@@ -596,6 +669,19 @@ func TestHTTPTCKernel(t *testing.T) {
 		forward(false)
 	}
 	forward(false)
+	if os.Getenv("HNC_EXPRESS_LAB") == "clients" {
+		devices, err := os.ReadFile(filepath.Join(dir, "data", "devices.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		labTwoClients(t, ctx, func(action string, pairs ...string) actionResp {
+			refreshDevices(string(devices))
+			return act(action, pairs...)
+		})
+		finishCleanup()
+		t.Log("CLIENTS_OK")
+		return
+	}
 	if os.Getenv("HNC_EXPRESS_LAB") == "sustained" {
 		unlimited := func() {
 			t.Helper()
@@ -604,27 +690,9 @@ func TestHTTPTCKernel(t *testing.T) {
 				t.Fatalf("insufficient uncontrolled bandwidth down=%.3f up=%.3f", down, up)
 			}
 		}
-		// 只在这个隔离拓扑验证 1:5，分别按热点出口和 IFB 的字节速率读回。
 		counters := func(dev string, want uint64) uint64 {
 			t.Helper()
-			idx, err := nlIfaceIndexByName(dev)
-			if err != nil {
-				t.Fatal(err)
-			}
-			classes, err := nlDumpHTBClassStats(idx)
-			if _, root := classes["1:1"]; err != nil || !root {
-				t.Fatalf("missing %s class dump: %v", dev, err)
-			}
-			st, ok := classes["1:5"]
-			if want == 0 && !ok {
-				return 0
-			}
-			if !ok || want == 0 || st.Parent != "1:1" || !st.ByteStatsPresent ||
-				st.RateBps != want || st.CeilBps != want {
-				t.Fatalf("%s expected %d B/s, got %+v", dev, want, st)
-			}
-			t.Logf("HTB %s 1:5 B/s=%d bytes=%d packets=%d", dev, want, st.SentBytes, st.SentPkts64)
-			return st.SentBytes
+			return labHTBBytes(t, dev, "1:5", want)
 		}
 		unlimited()
 		refreshDevices(live)
@@ -868,31 +936,9 @@ func TestHTTPTCKernel(t *testing.T) {
 	act("delay_set", "delay_ms", "0", "jitter_ms", "0", "loss_pct", "100")
 	inspect("idle")
 	// 回显超时本身不能证明是目标队列丢弃。必须同时核对实际 netem 计数之差。
-	lossDrops := func() uint64 {
-		t.Helper()
-		raw, err := exec.CommandContext(ctx, "tc", "-s", "qdisc", "show", "dev", "wlan2").CombinedOutput()
-		if err != nil {
-			t.Fatal(err)
-		}
-		found := false
-		for _, line := range strings.Split(string(raw), "\n") {
-			if strings.HasPrefix(line, "qdisc ") {
-				found = strings.HasPrefix(line, "qdisc netem ") && strings.Contains(line, "parent 1:5 ") && strings.Contains(line, "loss 100%")
-			} else if found {
-				if _, counters, ok := strings.Cut(line, "(dropped "); ok {
-					var n uint64
-					if _, err := fmt.Sscanf(counters, "%d", &n); err == nil {
-						return n
-					}
-				}
-			}
-		}
-		t.Fatalf("无可核验的下行丢弃计数 %s", raw)
-		return 0
-	}
-	dropsBefore := lossDrops()
+	dropsBefore := labLossDrops(t, ctx, "1:5")
 	labWAN(t, ctx, "loss")
-	dropsAfter := lossDrops()
+	dropsAfter := labLossDrops(t, ctx, "1:5")
 	t.Logf("NETEM 100%% loss drops=%d -> %d", dropsBefore, dropsAfter)
 	if dropsAfter < dropsBefore+9 {
 		t.Fatal("目标队列未证实九次丢弃")

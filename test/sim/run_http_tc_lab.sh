@@ -37,6 +37,20 @@ ip link set wlan2 up
 printf '{"schema":2,"probe_complete":true,"qdisc_probe":"complete","generated_at":%s,"probe_iface":"wlan2","probe_ifindex":%s,"ifb_supported":true,"tc_htb":true,"tc_netem":true,"uplink_supported":true,"uplink_mode":"ifb_htb","tc_fq_codel_supported":true,"tc_cake_supported":true}\n' \
     "$(date +%s)" "$(cat /sys/class/net/wlan2/ifindex)" > "$HNC_DIR/run/capabilities.json"
 ping -q -c 1 192.168.43.5
+if [[ ${HNC_EXPRESS_LAB:-} == clients ]]; then
+    # 第二个 MAC 通过同一对 veth 抵达 wlan2，地址和 TCP 协议栈各自独立。
+    modprobe macvlan
+    ip netns add peer2
+    ip -n peer link add link eth0 name eth1 address 02:5a:00:00:00:06 type macvlan mode bridge
+    ip -n peer link set eth1 netns peer2
+    ip -n peer2 link set lo up
+    ip -n peer2 addr add 192.168.43.6/24 dev eth1
+    ip -n peer2 link set eth1 up
+    ip -n peer2 route add 198.51.100.0/24 via 192.168.43.1
+    ping -q -c 1 192.168.43.6
+    echo '{"auth_required":true,"remote_enabled":false,"devices":{"02:5a:00:00:00:05":{"mark_id":5,"ip":"192.168.43.5"},"02:5a:00:00:00:06":{"mark_id":6,"ip":"192.168.43.6"}},"blacklist":[]}' > "$HNC_DIR/data/rules.json"
+    echo '{"02:5a:00:00:00:05":{"mac":"02:5a:00:00:00:05","ip":"192.168.43.5","iface":"wlan2","online":true},"02:5a:00:00:00:06":{"mac":"02:5a:00:00:00:06","ip":"192.168.43.6","iface":"wlan2","online":true}}' > "$HNC_DIR/data/devices.json"
+fi
 # 第二个网络空间代替上游。由测试拓扑开启路由，允许检查 init/cleanup 不越权改全局开关。
 ip netns add upstream
 ip link add cell0 type veth peer name remote0 netns upstream
@@ -71,6 +85,7 @@ dump_on_exit() {
         cat "$HNC_DIR/data/rules.json"
         for log in "$HNC_DIR"/logs/*.log; do echo "$log"; tail -18 "$log"; done
     fi
+    if [[ ${HNC_EXPRESS_LAB:-} == clients ]]; then ip netns del peer2; fi
     ip netns del peer
     ip netns del upstream
     exit "$rc"
@@ -90,6 +105,11 @@ done
 export HNC_HTTP_LAB=1
 case "${HNC_EXPRESS_LAB:-}" in
     '') /lab.test -test.v -test.run '^TestHTTPTCKernel$' -test.timeout 7m ;;
+    clients)
+        /lab.test -test.v -test.run '^TestHTTPTCKernel$' -test.parallel=2 -test.timeout 7m | tee /tmp/clients.log
+        grep -q '^--- PASS: TestHTTPTCKernel (' /tmp/clients.log
+        grep -q 'CLIENTS_OK' /tmp/clients.log
+        ;;
     sustained)
         /lab.test -test.v -test.run '^TestHTTPTCKernel$' -test.timeout 7m | tee /tmp/sustained.log
         grep -q '^--- PASS: TestHTTPTCKernel (' /tmp/sustained.log
