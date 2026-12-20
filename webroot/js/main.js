@@ -674,7 +674,7 @@ function ensureAboveTabbar(el) {
 var _sigClientHist = [];
 var _sigHistKey = '';
 var _sigPollT = 0;
-var _sigPollBusy = false;
+var _sigPollBusy = null;
 var _sigTechFoldOpen = false;
 var _sigPressing = false;
 var _sigPressStartAt = 0;
@@ -1325,7 +1325,8 @@ function stopSignalSheetPoll() {
   if (_sigPollT) { clearInterval(_sigPollT); _sigPollT = 0; }
   if (_sigDeferT) { clearTimeout(_sigDeferT); _sigDeferT = 0; }
   _resetSigPressing(false);
-  _sigPollBusy = false;
+  if (_sigPollBusy && _sigPollBusy.button) pend(_sigPollBusy.button, false);
+  _sigPollBusy = null;
 }
 
 function _renderSignalSheetInPlace(sig, forceImmediate) {
@@ -1365,21 +1366,44 @@ function _renderSignalSheetInPlace(sig, forceImmediate) {
   sb.scrollTop = prevSbTop;
 }
 var renderSignalSheet = _renderSignalSheetInPlace;
-function tickSignalSheetPoll() {
+function tickSignalSheetPoll(button) {
   if (!isSignalSheetOpen()) { stopSignalSheetPoll(); return; }
-  if (document.hidden || _sigPollBusy) return;
-  _sigPollBusy = true;
-  api.get('/api/signal', { refresh: 1 }, { timeout: 4500 }).then(function (r) {
-    _sigPollBusy = false;
-    if (r && typeof r === 'object') _renderSignalSheetInPlace(r, false);
-  }).catch(function () {
-    _sigPollBusy = false;
+  if (!backgroundReadsAllowed()) {
+    if (button) toast('等待服务重新连接后采样', 'warn');
+    return;
+  }
+  // 手动刷新可取代在途的自动采样。旧请求即使最后才返回，也不能解锁新一轮读取。
+  if (_sigPollBusy && (!button || _sigPollBusy.button)) return;
+  var read = _sigPollBusy = { button: button };
+  if (button) pend(button, true);
+  function current() {
+    return _sigPollBusy === read && isSignalSheetOpen() && backgroundReadsAllowed() && (!button || button.isConnected);
+  }
+  return api.get('/api/signal', { refresh: 1 }, { timeout: button ? 5000 : 4500 }).then(function (r) {
+    if (!current()) return;
+    if (!r || typeof r.available !== 'boolean') {
+      if (button) toast('未收到有效的信号回执', 'warn');
+      return;
+    }
+    var latest = num(S.signal && S.signal.updated_at), time = num(r.updated_at);
+    _renderSignalSheetInPlace(time >= latest ? r : null, !!button);
+    if (button) {
+      if (time >= latest && !r.available) toast('暂未读取到有效信号', 'warn');
+      else toast(time > latest ? '已收到新信号采样' : '已请求刷新，等待新采样');
+    }
+  }).catch(function (e) {
+    if (button && current()) toast(errText(e), 'err');
+  }).then(function () {
+    if (_sigPollBusy !== read) return;
+    if (button) pend(button, false);
+    _sigPollBusy = null;
   });
 }
 function startSignalSheetPoll() {
   stopSignalSheetPoll();
-  if (document.hidden || !isSignalSheetOpen()) return;
+  if (!backgroundReadsAllowed() || !isSignalSheetOpen()) return;
   _sigPollT = setInterval(tickSignalSheetPoll, 2500);
+  tickSignalSheetPoll();
 }
 // HTTP 延迟加载，管理器直接使用本地脚本。离开加载页后不能弹回旧面板。
 function openRadioPanel() {
@@ -1419,15 +1443,7 @@ function bindSignalSheetBtn() {
     });
   }
   var rb = $('#sig-refresh-btn');
-  if (rb) rb.onclick = function () {
-    var previous = num(S.signal && S.signal.updated_at);
-    busyWhile(rb, api.get('/api/signal', { refresh: 1 }, { timeout: 5000 }).then(function (r) {
-      if (!isSignalSheetOpen() || !rb.isConnected) return;
-      if (r && num(r.updated_at) >= num(S.signal && S.signal.updated_at)) _renderSignalSheetInPlace(r, true);
-      toast(!r || !r.available ? '暂未读取到有效信号' :
-        num(r.updated_at) > previous ? '已收到新信号采样' : '已请求刷新，等待新采样');
-    }).catch(function (e) { toast(errText(e), 'err'); }));
-  };
+  if (rb) rb.onclick = function () { tickSignalSheetPoll(rb); };
 }
 function signalSheet() {
   if (S.signal && S.signal.available) ingestSignalSample(S.signal);
@@ -1435,7 +1451,6 @@ function signalSheet() {
   _ensureSigSheetPressGuards();
   bindSignalSheetBtn();
   startSignalSheetPoll();
-  tickSignalSheetPoll();
 }
 
 /* ═════════════════════ 8×4 视口壁纸实景采样矩阵 & 三版本液态玻璃瞬切引擎 ═════════════════════ */
@@ -3101,6 +3116,10 @@ function pollOnce() {
 // 断连时废弃全部实时读取。已经发出的旧请求即使在重连之后返回，也不再持有当前读取槽。
 function invalidateDpiSession(reason) {
   S.dpiSession = (S.dpiSession || 0) + 1;
+  stopSignalSheetPoll();
+  S.signal = null;
+  clearSignalClientHistory();
+  _renderSignalSheetInPlace(null, true);
   deviceRead = S.onlineRead = null;
   delete S.pendingVectorSync;
   invalidateReportReads();
@@ -3163,8 +3182,8 @@ document.addEventListener('visibilitychange', function () {
     stopSignalSheetPoll();
     clearTimeout(pollT); stopSSE(); stopSlowPolls();
   } else {
-    if (isSignalSheetOpen()) { startSignalSheetPoll(); tickSignalSheetPoll(); }
     if (S.booted && S.connected) {
+      if (isSignalSheetOpen()) startSignalSheetPoll();
       if (S.pendingEntry === S.page || (S.page === 'stats' && statsEntryPending)) onEnter(S.page);
       else refreshObservationAge();
       startSlowPolls(); burstUntil = Date.now() + 2000; schedulePoll(0); loadAlerts(); startSSE();
@@ -3346,6 +3365,7 @@ function boot(retry) {
     $('#mode-pill').hidden = false; $('#mode-pill').textContent = IS_LOCAL ? '本机' : '远程';
     if (typeof rebindHyaliteTargets === 'function' && !window.Hyalite) rebindHyaliteTargets(null, false, true);
     RENDER[S.page](!retry); onEnter(S.page);
+    if (isSignalSheetOpen()) startSignalSheetPoll();
     setTimeout(function () {
       ORDER.forEach(function (pName, idx) {
         if (pName !== S.page) {

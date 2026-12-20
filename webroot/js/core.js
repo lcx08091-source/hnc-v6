@@ -1516,7 +1516,9 @@ function applyLive(l) {
   }
   if (typeof paintAutorateObservation === 'function') paintAutorateObservation();
   if (S.shaper && typeof paintShaperObservation === 'function') paintShaperObservation();
-  if (l && l.signal && typeof l.signal === 'object') {
+  // 汇总是缓存快照，可能早于信号面板的独立采样。
+  if (l && l.signal && typeof l.signal.available === 'boolean' &&
+      num(l.signal.updated_at) >= num(S.signal && S.signal.updated_at)) {
     S.signal = l.signal;
     if (typeof ingestSignalSample === 'function') { try { ingestSignalSample(l.signal); } catch (_) {} }
     if (typeof paintSignalPill === 'function') paintSignalPill();
