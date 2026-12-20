@@ -116,8 +116,8 @@ func decodeRadioSurvey(raw, kind string, uptime time.Duration) (radioSurveyResul
 				continue
 			}
 		}
-		c, valid := rf.cell(f[0], role, "", false)
-		if !valid || (c.PCI == 0 && c.ARFCN == 0 && c.Band == "" && c.RSRP == nil) {
+		c, valid := rf.cell(rf.level(f[0]), role, "", false)
+		if !valid {
 			r.Ignored++
 			continue
 		}

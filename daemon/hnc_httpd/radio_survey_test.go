@@ -420,3 +420,21 @@ func TestRadioSurveyCancelOnce630(t *testing.T) {
 		t.Fatal("published a cancelled survey")
 	}
 }
+
+// The passive parser and the Android callback now share the same identity
+// checks. Do not turn a missing NR channel into a second service or hide a
+// genuine LTE channel zero. Each measurement stays with its own callback.
+func TestRadioSurveyIdentity630(t *testing.T) {
+	r, ok := decodeRadioSurvey("HNC-CELL-1 refresh COMPLETE 1 10000 10200 3 0"+
+		"\nNR 78 0 0 0 0 -55 -9 10100"+
+		"\nLTE 1 0 0 1 1 -87 -13 10120"+
+		"\nNR 78 631120 0 0 0 -90 -19 10140", "refresh", 10200*time.Millisecond)
+	if !ok || !r.Available || len(r.Serving) != 1 || len(r.Neighbors) != 1 || r.Ignored != 1 {
+		t.Fatalf("identity counts %+v", r)
+	}
+	a, b := r.Serving[0], r.Neighbors[0]
+	if a.Band != "B1" || a.PCI != 0 || a.ARFCN != 0 || a.RSRP == nil || *a.RSRP != -87 || a.RSRQ == nil || *a.RSRQ != -13 ||
+		b.Band != "n78" || b.PCI != 0 || b.ARFCN != 631120 || b.RSRP == nil || *b.RSRP != -90 || b.RSRQ == nil || *b.RSRQ != -19 {
+		t.Fatalf("values mixed %v %v", a, b)
+	}
+}
