@@ -45,7 +45,6 @@ command -v hnc_dev_mark_hex >/dev/null 2>&1 || {
 }
 RULES_FILE=$HNC_DIR/data/rules.json
 # IP 只从已校验的在线表读取，规则文件中的历史 IP 不能证明当前归属。
-DEVICES_FILE=$HNC_DIR/data/devices.json
 LOG=$HNC_DIR/logs/tc.log
 
 log() {
@@ -1628,15 +1627,19 @@ _resolve_mac_by_mid() {
 # 按地址匹配可独立生效；反过来仅有 fw 不足以确认热点入口已经打标。
 tc_police_verify() {
     local iface=$1 idx=$2 cid=$3 marker=$4 expected=$5 rate=$6 dump rows
-    [ "$idx" = "$(tc_ifindex "$iface")" ] || return 1
+    tc_ifindex "$iface" "$idx" && tc_lock_verify || return 1
     dump=$(tc_ingress_rules "$iface") || return 1
+    if printf '%s\n' "$dump" | grep -Eiq 'mirred.*redirect'; then return 1; fi
     rows=$(tc_police_rows "$cid" "$marker" "$dump") || return 1
     printf '%s\n' "$rows" | awk -v need="$expected" -v kbit="${rate%kbit}" '
         BEGIN{n=split(need,a," "); for(i=1;i<=n;i++)want[a[i]]=1}
         NF{
-            unit=tolower($5);sub(/^[0-9.]+/,"",unit)
-            scale=(unit=="bit"?0.001:unit=="kbit"?1:unit=="mbit"?1000:unit=="gbit"?1000000:0)
-            if(!scale||int($5*scale+0.5)!=kbit)bad=1
+            unit=tolower($5)
+            if(unit!~/^[0-9]+([.][0-9]+)?[kmg]?bit$/)bad=1
+            sub(/^[0-9.]+/,"",unit)
+            scale=(unit=="bit"?1:unit=="kbit"?1000:unit=="mbit"?1000000:1000000000)
+            diff=$5*scale-kbit*1000
+            if(diff<=-0.5 || diff>=0.5)bad=1
             if($3=="u32"){
                 k=$2 "/" $4
                 if(!(k in want) || seen[k]++)bad=1
@@ -1645,16 +1648,52 @@ tc_police_verify() {
         END{
             for(k in want)if(!seen[k])bad=1
             exit !n||bad
-        }'
+        }' && tc_ifindex "$iface" "$idx" && tc_lock_verify
 }
 
 tc_add_police() {
-    local iface=$1 parent=$2 pref=$3 proto=$4 marker=$5 kind=$6 rate=$7 burst=$8
-    shift 8
+    local iface=$1 parent=$2 pref=$3 proto=$4 marker=$5 kind=$6 rate=$7 burst=$8 idx=$9
+    shift 9
+    tc_ifindex "$iface" "$idx" && tc_lock_verify || return 14
     # parent 仅来自 _ingress_filter_parent 的固定枚举。
     tc filter add dev "$iface" $parent protocol "$proto" prio "$pref" "$@" \
         police rate "$rate" burst "$burst" mtu 65535 drop 2>/dev/null || return 1
-    tc_own_filter "$marker" "$pref $proto $kind" || return 14
+    tc_ifindex "$iface" "$idx" && tc_lock_verify && tc_own_filter "$marker" "$pref $proto $kind" || return 14
+}
+
+# 入口 u32 比防火墙打标早，只能采用当前接口的实时唯一地址。
+# 用规范化的 128 位键判断换主，保留首条地址的文本给旧版 tc。
+tc_police_sources6() {
+    local dev=$1 mac=$2 direct=$3 neighbours
+    neighbours=$(tc_read_neighbours6 "$dev") || return 1
+    printf '%s\n' "$neighbours" | awk -v dev="$dev" -v mac="$mac" -v direct="$direct" "$TC_IPV6_AWK"'
+        $1 ~ /:/ {
+            owner="";skip=0
+            for(i=2;i<=NF;i++){
+                if($i=="dev" && $(i+1)!=dev)skip=1
+                if($i=="lladdr")owner=tolower($(i+1))
+                if($i=="FAILED" || $i=="INCOMPLETE")skip=1
+            }
+            if(skip || split(owner,octet,":")!=6)next
+            for(i=1;i<=6;i++)if(octet[i]!~/^[0-9a-f][0-9a-f]$/)skip=1
+            if(skip)next
+            k=v6key($1)
+            if(k==""){
+                if(owner==mac && tolower($1)!~/^(fe[89ab][0-9a-f]:|ff[0-9a-f][0-9a-f]:|::1?$|::ffff:|0:0:0:0:0:0:0:[01]$)/)bad=1
+                next
+            }
+            k="/" k
+            if(k in seen){
+                if(seen[k]!=owner)seen[k]=""
+            }else{
+                key[++n]=k; seen[k]=owner; ip[k]=$1
+            }
+        }
+        END{
+            if(bad)exit 1
+            if(mac=="" || (direct!="" && seen["/" v6key(direct)]!=mac))exit 0
+            for(i=1;i<=n;i++)if(seen[key[i]]==mac)print ip[key[i]]
+        }'
 }
 
 set_uplink_police() {
@@ -1675,7 +1714,7 @@ set_uplink_police() {
     local prio_fw4=$((INGRESS_POLICE_PRIO_BASE + 6000 + class_id))
     local prio_fw6=$((INGRESS_POLICE_PRIO_BASE + 7000 + class_id))
 
-    local _ip4="" _mac="" _direct_v6="" _v6 _n4_out _n6_out _v6_list="" _seen_v6=" "
+    local _ip4="" _mac="" _direct_v6="" _v6 _n4_out _clients _v6_list=""
     case "$ip" in
         ""|"-") ;;
         [0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F])
@@ -1704,25 +1743,22 @@ set_uplink_police() {
         expected="ip/$key"
     fi
     if [ -n "$_direct_v6" ]; then tc_ipv6_key "$_direct_v6" >/dev/null || return 1; fi
-    if [ -z "$_mac" ] && [ -n "$_ip4" ] && [ -f "$DEVICES_FILE" ]; then
-        _mac=$(tr -d '\r\n' < "$DEVICES_FILE" 2>/dev/null | awk -v t="$_ip4" '
-            {
-                s = $0
-                while (match(s, /"[0-9a-fA-F:]{17}"[[:space:]]*:[[:space:]]*\{[^{}]*\}/)) {
-                    blk = substr(s, RSTART, RLENGTH)
-                    if (index(blk, "\"" t "\"") > 0) {
-                        m = substr(blk, 2, 17)
-                        print tolower(m); exit
-                    }
-                    s = substr(s, RSTART + RLENGTH)
-                }
-            }')
+    if [ -z "$_mac" ] && [ -n "$_ip4" ]; then
+        # 按在线记录的 ip 字段匹配，不能用设备名或旧配置倒推 MAC。
+        if _clients=$(sh "$HNC_DIR/bin/tc_restore_plan.sh" "$iface" --clients); then
+            _mac=$(printf '%s\n' "$_clients" | awk -v t="$_ip4" '
+                $1=="client" && $3==t && $4==1 {if(m && m!=$2)exit 1; m=$2}
+                END{if(m)print m}') || return 14
+        elif [ "$?" != 3 ]; then
+            return 14
+        fi
     fi
     if [ -z "$_mac" ] && [ -n "$_ip4" ] && command -v ip >/dev/null 2>&1; then
         _n4_out=$(ip -4 neigh show dev "$iface" to "$_ip4" 2>/dev/null) ||
             _n4_out=$(ip neigh show dev "$iface" 2>/dev/null) || return 14
-        _mac=$(printf '%s\n' "$_n4_out" | awk -v want="$_ip4" '
+        _mac=$(printf '%s\n' "$_n4_out" | awk -v want="$_ip4" -v dev="$iface" '
             $1==want && $NF!="FAILED" && $NF!="INCOMPLETE" {
+                for(i=1;i<NF;i++)if($i=="dev" && $(i+1)!=dev)next
                 for(i=1;i<NF;i++) if($i=="lladdr") {
                     m=tolower($(i+1)); if(owner && owner!=m) exit 1
                     owner=m
@@ -1734,38 +1770,16 @@ set_uplink_police() {
         _mac=$(_resolve_mac_by_mid "$_mid")
     fi
 
-    if { [ -n "$_mac" ] || [ -n "$_direct_v6" ]; } && command -v ip >/dev/null 2>&1; then
-        _n6_out=$(tc_read_neighbours6 "$iface") || return 14
-        if [ -z "$_mac" ] && [ -n "$_direct_v6" ] && [ -n "$_n6_out" ]; then
-            _mac=$(printf '%s\n' "$_n6_out" | awk -v t="$_direct_v6" 'tolower($1) == tolower(t) {for(i=2;i<NF;i++) if($i=="lladdr"){print tolower($(i+1)); exit}}')
-        fi
-        if [ -n "$_mac" ] && [ -n "$_n6_out" ]; then
-            _v6_list=$(printf '%s\n' "$_n6_out" | awk -v m="$_mac" 'tolower($0) ~ ("lladdr " m) && $1 ~ /:/ && tolower($1) !~ /^(fe80:|ff)/ && $1 != "::1" && $1 != "::" && $NF != "FAILED" && $NF != "INCOMPLETE" {print $1}')
-        fi
+    if [ -n "$_mac" ]; then
+        _v6_list=$(tc_police_sources6 "$iface" "$_mac" "$_direct_v6") || return 14
     fi
-    if [ -z "$_v6_list" ] && [ -n "$_mac" ] && [ -f "$DEVICES_FILE" ]; then
-        _v6_list=$(tr -d '\r\n' < "$DEVICES_FILE" 2>/dev/null | awk -v m="$_mac" '
-            {
-                s = tolower($0)
-                if (match(s, "\"" tolower(m) "\"[[:space:]]*:[[:space:]]*\\{[^{}]*\\}")) {
-                    blk = substr(s, RSTART, RLENGTH)
-                    while (match(blk, /"[0-9a-f:]{3,39}"/)) {
-                        cand = substr(blk, RSTART + 1, RLENGTH - 2)
-                        if (cand ~ /:/ && cand != tolower(m) && cand !~ /^(fe80:|ff)/ && cand != "::1" && cand != "::") print cand
-                        blk = substr(blk, RSTART + RLENGTH)
-                    }
-                }
-            }')
-    fi
-    for _v6 in $_direct_v6 $_v6_list; do
+    for _v6 in $_v6_list; do
         key=$(tc_ipv6_key "$_v6") || return 14
-        case "$_seen_v6" in *" $key "*) continue ;; esac
-        _seen_v6="${_seen_v6}$key "
         sources="$sources $_v6"
         expected="${expected}${expected:+ }ipv6/$key"
     done
     [ -n "$expected" ] || return 1
-    [ "$idx" = "$(tc_ifindex "$iface")" ] || return 14
+    tc_ifindex "$iface" "$idx" && tc_lock_verify || return 14
     if ! ensure_ingress_qdisc "$iface"; then
         # 有旧归属时，第一次读失败后再清理可能恰好成功，造成旧规则丢失。
         [ ! -e "$marker" ] && [ ! -L "$marker" ] || return 14
@@ -1775,29 +1789,29 @@ set_uplink_police() {
     # 先到的 redirect 会截走数据包，不得宣称后续 police 生效，也不在此
     # 撤掉同口其他设备依赖的导流。
     if printf '%s\n' "$dump" | grep -Eiq 'mirred.*redirect'; then return 1; fi
-    clear_uplink_police "$iface" "$class_id" || return 14
+    tc_lock_verify && clear_uplink_police "$iface" "$class_id" "" "$idx" || return 14
     _ing_parent=$(_ingress_filter_parent "$iface")
     if [ -n "$_ip4" ]; then
-        tc_add_police "$iface" "$_ing_parent" "$prio" ip "$marker" u32 "$rate" "$pburst" \
+        tc_add_police "$iface" "$_ing_parent" "$prio" ip "$marker" u32 "$rate" "$pburst" "$idx" \
             u32 match ip src "$_ip4/32" || failed=1
     fi
     for _v6 in $sources; do
-        tc_add_police "$iface" "$_ing_parent" "$prio6" ipv6 "$marker" u32 "$rate" "$pburst" \
+        tc_add_police "$iface" "$_ing_parent" "$prio6" ipv6 "$marker" u32 "$rate" "$pburst" "$idx" \
             u32 match ip6 src "$_v6/128" || failed=1
     done
     if [ "$failed" = 0 ]; then
         _rc=0
-        tc_add_police "$iface" "$_ing_parent" "$prio_fw4" ip "$marker" fw "$rate" "$pburst" \
+        tc_add_police "$iface" "$_ing_parent" "$prio_fw4" ip "$marker" fw "$rate" "$pburst" "$idx" \
             handle "$_dmark/$DEV_MARK_MASK" fw || _rc=$?
         [ "$_rc" != 14 ] || failed=1
-        tc_add_police "$iface" "$_ing_parent" "$prio_fw6" ipv6 "$marker" fw "$rate" "$pburst" \
+        tc_add_police "$iface" "$_ing_parent" "$prio_fw6" ipv6 "$marker" fw "$rate" "$pburst" "$idx" \
             handle "$_dmark/$DEV_MARK_MASK" fw || _rc=$?
         [ "$_rc" != 14 ] || failed=1
     fi
     if [ "$failed" = 0 ] && tc_police_verify "$iface" "$idx" "$class_id" "$marker" "$expected" "$rate"; then
         return 0
     fi
-    clear_uplink_police "$iface" "$class_id" || return 14
+    tc_lock_verify && clear_uplink_police "$iface" "$class_id" "" "$idx" || return 14
     return 1
 }
 

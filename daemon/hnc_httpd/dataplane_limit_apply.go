@@ -442,6 +442,7 @@ func tryNativeLimit(dir, mac, down, up string, write limitWrite) (res limitNativ
 	if prev.UpMode == limitUpModePolice {
 		res.UpTouched, res.PoliceTouched = true, true
 		if plan != nil {
+			plan.guard = guard
 			err = plan.apply(upBps)
 		} else {
 			err = applyNativeIngressPoliceFn(dir, iface, mid, mac, ip, upBps, mark, mask)
