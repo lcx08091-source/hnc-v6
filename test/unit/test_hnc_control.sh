@@ -167,6 +167,7 @@ tuning_env() {
 ap="$HNC_TUNING_ROOT/sys/class/net/$2"
 case "$1" in
     -k)
+        if [ -f "$HNC_DIR/swap_in_ethtool" ]; then echo 8 > "$ap/ifindex"; fi
         echo "generic-receive-offload: $(cat "$ap/gro")"
         echo "generic-segmentation-offload: off"
         echo "large-receive-offload: on [fixed]" ;;
@@ -206,14 +207,59 @@ mock_teardown
 test_start "TC 调优：同名接口重建或内核重启时禁止恢复旧值"
 tuning_env
 tuning apply wlan2
+records="$HNC_DIR/run/tc_tuning/abcd/if.wlan2.7"
 echo 8 > "$AP/ifindex"
 echo dcba > "$BOOT/boot_id"
 if tuning restore && [ "$(cat "$CT/nf_fastroute")" = 0 ] &&
-    echo abcd > "$BOOT/boot_id" && tuning restore && [ "$(cat "$CT/nf_fastroute")" = 1 ] &&
-    [ "$(cat "$AP/gro")" = off ] && [ "$(cat "$AP/mtu")" = 1500 ]; then
+    [ -f "$records/mtu" ] && echo abcd > "$BOOT/boot_id" && tuning restore && [ "$(cat "$CT/nf_fastroute")" = 1 ] &&
+    [ "$(cat "$AP/gro")" = off ] && [ "$(cat "$AP/mtu")" = 1500 ] &&
+    [ ! -e "$records/mtu" ] && [ ! -e "$records/feature.gro" ] && [ ! -e "$records/rx-0" ]; then
     test_pass
 else
-    test_fail "旧快照跨网卡或跨重启写入"
+    test_fail "旧快照未按网卡和启动实例隔离或回收"
+fi
+mock_teardown
+
+test_start "TC 调优：读取网卡能力时发生同名重建，不能写入新接口"
+tuning_env
+touch "$HNC_DIR/swap_in_ethtool"
+if ! tuning apply wlan2 && [ "$(cat "$AP/ifindex")" = 8 ] && [ "$(cat "$AP/gro")" = on ] &&
+    [ "$(cat "$AP/mtu")" = 9000 ] && [ "$(cat "$AP/queues/rx-0/rps_cpus")" = 000000ff ] &&
+    tuning restore && [ ! -e "$HNC_DIR/run/tc_tuning/abcd/if.wlan2.7/feature.gro" ]; then
+    test_pass
+else
+    test_fail "调优操作跨越了接口实例"
+fi
+mock_teardown
+
+test_start "TC 调优：接口暂时不可读或改名时保留，确认消失后只清理自身记录"
+tuning_env
+records="$HNC_DIR/run/tc_tuning/abcd/if.wlan2.7"
+if tuning apply wlan2 && echo unknown > "$AP/ifindex" &&
+    ! tuning restore && [ -f "$records/mtu" ] && [ -f "$records/rx-0" ] &&
+    echo 7 > "$AP/ifindex" && mv "$AP" "$AP.renamed" &&
+    ! tuning restore && [ -f "$records/feature.gro" ] &&
+    mv "$AP.renamed" "$HNC_DIR/gone" &&
+    echo other > "$records/rx-user" && echo other > "$records/feature.misc" &&
+    tuning restore && [ ! -e "$records/mtu" ] && [ ! -e "$records/rx-0" ] &&
+    [ ! -e "$records/feature.gro" ] &&
+    [ "$(cat "$records/rx-user")" = other ] && [ "$(cat "$records/feature.misc")" = other ]; then
+    test_pass
+else
+    test_fail "误删了仍需恢复或不属于 HNC 的记录，或已失效的记录残留"
+fi
+mock_teardown
+
+test_start "TC 调优：单个队列消失时清理旧记录，保留正常队列的原值"
+tuning_env
+mkdir -p "$AP/queues/rx-1"
+echo 00000003 > "$AP/queues/rx-1/rps_cpus"
+if tuning apply wlan2 && mv "$AP/queues/rx-0" "$HNC_DIR/gone" &&
+    tuning restore && [ "$(cat "$AP/queues/rx-1/rps_cpus")" = 00000003 ] &&
+    [ ! -e "$HNC_DIR/run/tc_tuning/abcd/if.wlan2.7/rx-0" ]; then
+    test_pass
+else
+    test_fail "队列消失后的恢复结果不准确"
 fi
 mock_teardown
 unset HNC_TUNING_ROOT

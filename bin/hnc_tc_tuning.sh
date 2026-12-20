@@ -57,12 +57,12 @@ rps_mask() {
     printf '%x' "$((0x$value))"
 }
 
-perf_instance() {
+same_instance() {
     [ -n "$idx" ] && [ "$(cat "$net/$iface/ifindex" 2>/dev/null)" = "$idx" ]
 }
 
 perf_allowed() {
-    perf_instance && [ ! -f "$HNC_DIR/data/hnc.paused" ] &&
+    same_instance && [ ! -f "$HNC_DIR/data/hnc.paused" ] &&
         [ ! -L "$HNC_DIR/data/perf_enabled" ] &&
         [ "$(cat "$HNC_DIR/data/perf_enabled" 2>/dev/null)" = 1 ] &&
         [ "$(cat "$net/$iface/operstate" 2>/dev/null)" = up ] &&
@@ -81,7 +81,7 @@ perf_write() {
     perf_allowed || return 1
     [ "$(cat "$node" 2>/dev/null)" = "$now" ] || return 12
     printf '%s\n' "$mask" 2>/dev/null > "$node" &&
-        [ "$(rps_mask "$(cat "$node" 2>/dev/null)")" = "$mask" ] && perf_instance
+        [ "$(rps_mask "$(cat "$node" 2>/dev/null)")" = "$mask" ] && same_instance
 }
 
 perf_undo() {
@@ -94,13 +94,13 @@ perf_undo() {
     before=$(rps_mask "$original") && [ "$(rps_mask "$target")" = "$target" ] || return 1
     # TC 可能在性能模式生效之后才接管，此时先退到 TC 的目标。
     if [ -f "$dir/$queue" ]; then before=0; original=0; fi
-    [ -f "$node" ] && [ ! -L "$node" ] && [ ! -L "${node%/*}" ] && perf_instance || return 1
+    [ -f "$node" ] && [ ! -L "$node" ] && [ ! -L "${node%/*}" ] && same_instance || return 1
     now=$(cat "$node" 2>/dev/null) && seen=$(rps_mask "$now") || return 1
     if [ "$seen" = "$target" ]; then
         if [ "$before" != "$target" ]; then
-            perf_instance && [ "$(cat "$node" 2>/dev/null)" = "$now" ] &&
+            same_instance && [ "$(cat "$node" 2>/dev/null)" = "$now" ] &&
                 printf '%s\n' "$original" 2>/dev/null > "$node" &&
-                [ "$(rps_mask "$(cat "$node" 2>/dev/null)")" = "$before" ] && perf_instance || return 1
+                [ "$(rps_mask "$(cat "$node" 2>/dev/null)")" = "$before" ] && same_instance || return 1
         fi
     elif [ "$seen" != "$before" ]; then
         perf_changed=1
@@ -108,8 +108,23 @@ perf_undo() {
     rm -f "$record"
 }
 
-perf_undo_all() {
-    local rec current
+# 同名重建、接口删除和改名的处理不同。只有旧 ifindex 确认已经消失
+# 才能丢弃快照。只在有待恢复记录且原接口不匹配时枚举，正常路径不扫网卡。
+old_instance_gone() {
+    local dev other
+    [ -r "$net" ] && [ -x "$net" ] || return 1
+    for dev in "$net"/*; do
+        [ "$dev" != "$net/*" ] || break
+        read -r other 2>/dev/null < "$dev/ifindex" || return 1
+        case "$other" in ''|0|*[!0-9]*|"$idx") return 1 ;; esac
+    done
+    return 0
+}
+
+# 先退性能模式再退 TC。只处理当前模式拥有的、名称明确的普通文件。
+# 不可读的接口或队列保留到下次恢复，其他模块的记录不参与清理。
+undo_queue_records() {
+    local rec current key queue gone
     for dir in "$state"/if.*; do
         [ -d "$dir" ] && [ ! -L "$dir" ] || continue
         iface=${dir##*/if.}
@@ -117,21 +132,49 @@ perf_undo_all() {
         idx=${dir##*.}
         case "$iface" in ''|.|..|*[!a-zA-Z0-9_.-]*) failed=1; continue ;; esac
         case "$idx" in ''|0|*[!0-9]*) failed=1; continue ;; esac
-        for rec in "$dir"/perf.rx-*; do
+        if [ "$mode" = perf-restore ]; then
+            set -- "$dir"/perf.rx-*
+        else
+            set -- "$dir"/perf.rx-* "$dir"/rx-* "$dir"/mtu "$dir"/feature.*
+        fi
+        gone=
+        for rec in "$@"; do
             [ -e "$rec" ] || continue
-            if [ -x "$net" ] && [ ! -e "$net/$iface" ] && [ ! -L "$net/$iface" ]; then
-                rm -f "$rec" || failed=1
-                continue
+            key=${rec##*/}
+            queue=
+            case "$key" in
+                mtu|feature.sg|feature.gso|feature.tso|feature.gro|feature.lro|feature.rxvlan|feature.txvlan) ;;
+                rx-*|perf.rx-*)
+                    queue=${key#perf.}
+                    case "${queue#rx-}" in ''|*[!0-9]*) continue ;; esac ;;
+                *) continue ;;
+            esac
+            [ -f "$rec" ] && [ ! -L "$rec" ] || { failed=1; continue; }
+            if [ -z "$gone" ]; then
+                gone=0
+                if [ ! -e "$net/$iface" ] && [ ! -L "$net/$iface" ]; then
+                    gone=1
+                else
+                    read -r current 2>/dev/null < "$net/$iface/ifindex" || { failed=1; break; }
+                    case "$current" in ''|0|*[!0-9]*) failed=1; break ;; esac
+                    [ "$current" = "$idx" ] || gone=1
+                fi
+                [ "$gone" = 0 ] || old_instance_gone || { failed=1; break; }
             fi
-            current=$(cat "$net/$iface/ifindex" 2>/dev/null) || { failed=1; continue; }
-            case "$current" in ''|0|*[!0-9]*) failed=1; continue ;; esac
-            if [ "$idx" != "$current" ] ||
-                { [ -x "$net/$iface/queues" ] && [ ! -e "$net/$iface/queues/${rec##*/perf.}" ]; }; then
+            if [ "$gone" = 1 ]; then
                 rm -f "$rec" || failed=1
-                continue
+            elif [ -n "$queue" ]; then
+                if [ -x "$net/$iface/queues" ] && [ ! -e "$net/$iface/queues/$queue" ] &&
+                   [ ! -L "$net/$iface/queues/$queue" ] && same_instance; then
+                    rm -f "$rec" || failed=1
+                elif [ "$key" != "$queue" ]; then
+                    perf_undo "$rec" || failed=1
+                elif [ ! -d "$net/$iface/queues/$queue" ]; then
+                    failed=1
+                fi
             fi
-            perf_undo "$rec" || failed=1
         done
+        if [ "$gone" = 1 ]; then rmdir "$dir" 2>/dev/null || :; fi
     done
 }
 
@@ -153,7 +196,7 @@ case "$mode" in
         done
         exit 0 ;;
     perf-restore|restore)
-        perf_undo_all
+        undo_queue_records
         if [ "$mode" = perf-restore ]; then
             [ "$failed" = 0 ] || exit 1
             [ "$perf_changed" = 0 ] || exit 12
@@ -194,6 +237,7 @@ tune_node() {
         wanted=$(cat "$record" 2>/dev/null)
         case "$wanted" in ''|*[!0-9a-fA-F,]*) failed=1; return ;; esac
     fi
+    case "$kind" in mtu|rps) same_instance || { failed=1; return; } ;; esac
     if [ "$kind" = mtu ]; then
         "${IP_BIN:-ip}" link set dev "$iface" mtu "$wanted" 2>/dev/null
     else
@@ -246,6 +290,7 @@ tune_features() {
         keys="$keys $key"
     done
     [ "$#" -gt 0 ] || return 0
+    same_instance || { failed=1; return; }
     ethtool -K "$iface" "$@" >/dev/null 2>&1
     flags=" $(features)"
     for key in $keys; do
@@ -260,6 +305,7 @@ tune_features() {
 tune_iface() {
     local q rec original target more
     tune_features
+    same_instance || { failed=1; return; }
     for q in "$net/$iface"/queues/rx-*; do
         [ -d "$q" ] || continue
         # 性能模式正常接管时不可重置，未恢复的失败记录也要保留。
@@ -284,15 +330,17 @@ if [ "$mode" = apply ]; then
     idx=$(cat "$net/$iface/ifindex" 2>/dev/null)
     case "$idx" in ''|0|*[!0-9]*) exit 1 ;; esac
     dir="$state/if.$iface.$idx"
-    mkdir -p "$dir" || exit 1
+    [ ! -L "$dir" ] && mkdir -p "$dir" || exit 1
     tune_iface
 else
     for dir in "$state"/if.*; do
-        [ -d "$dir" ] || continue
+        [ -d "$dir" ] && [ ! -L "$dir" ] || continue
         iface=${dir##*/if.}
         iface=${iface%.*}
         idx=${dir##*.}
-        # 同名重建后不再拥有原网卡，内核已自动回收旧接口状态。
+        case "$iface" in ''|.|..|*[!a-zA-Z0-9_.-]*) continue ;; esac
+        case "$idx" in ''|0|*[!0-9]*) continue ;; esac
+        # 不对同名重建的接口应用旧调优。
         [ -d "$net/$iface" ] || continue
         current=$(cat "$net/$iface/ifindex" 2>/dev/null) || { failed=1; continue; }
         [ "$idx" = "$current" ] && tune_iface

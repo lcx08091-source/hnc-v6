@@ -81,6 +81,18 @@ def scenario(tmp, current, stable, shell):
         write(home / path, "1\n")
         prepare(expect=1)
         (home / path).unlink()
+    # 真实脚本在私有 sysfs 上回收消失实例。验证控制器不放过还活着的记录。
+    env["HNC_TUNING_ROOT"] = str(home)
+    iface = home / "sys/class/net/wlan1"
+    write(proc / "sys/kernel/random/boot_id", "abc-123\n")
+    write(iface / "ifindex", "10\n")
+    write(iface / "queues/rx-0/rps_cpus", "03\n")
+    retired = run / "tc_tuning/abc-123/if.wlan1.8/rx-0"
+    write(retired, "000000ff\n")
+    prepare(expect=1)
+    call(*shell, new / "bin/hnc_tc_tuning.sh", "restore")
+    assert not retired.exists() and (iface / "queues/rx-0/rps_cpus").read_text() == "03\n"
+    print("旧队列快照阻止提前降级，恢复后旧记录消失，重建接口未改动")
     for name in ("httpd.lock", ".rollback-guard.fd", ".json_fd"):
         with (run / name).open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
@@ -167,8 +179,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("current", type=Path)
     parser.add_argument("stable", type=Path)
-    parser.add_argument("--busybox", type=Path, help="使用 Linux BusyBox ash 调用本机控制器")
+    shells = parser.add_mutually_exclusive_group()
+    shells.add_argument("--shell", type=Path, help="本机控制器使用的 Shell 路径，默认 /bin/sh")
+    shells.add_argument("--busybox", type=Path, help="使用 Linux BusyBox ash 调用本机控制器")
     args = parser.parse_args()
     with TemporaryDirectory() as temp:
-        shell = [args.busybox.resolve(strict=True), "ash"] if args.busybox else ["/bin/sh"]
+        shell = [args.busybox.resolve(strict=True), "ash"] if args.busybox else [args.shell or "/bin/sh"]
         scenario(Path(temp), args.current.resolve(strict=True), args.stable.resolve(strict=True), shell)
