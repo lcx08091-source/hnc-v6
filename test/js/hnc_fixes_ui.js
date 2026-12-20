@@ -1459,7 +1459,7 @@ cases['app-limits-snapshot'] = async function () {
   const S = { appLimits: [{ mac: 'a' }] };
   let reply = null;
   const api = { writeGen: 0, getSafe: () => Promise.resolve(reply) };
-  const h = load(js('core'), ['loadAppLimits'], { S, api });
+  const h = load(js('core'), ['statusReader', 'loadAppLimits'], { S, api, statusReadSeq: 0 });
   await h.loadAppLimits();
   assert(S.appLimitsStale && S.appLimits.length === 1, '读取失败不可抹掉原有限速');
   reply = { items: [] };

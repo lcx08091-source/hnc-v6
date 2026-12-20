@@ -1456,11 +1456,13 @@ function backgroundReadsAllowed() {
 }
 // 同一写入代次内，手动刷新和轮询也会交错。分开记录汇总与设备的接收次序。
 var statusReadSeq = 0, deviceRead;
-function statusReader(guardGen) {
+function statusReader(guardGen, options) {
   var id = ++statusReadSeq, gen = guardGen == null ? api.writeGen : guardGen, session = S.dpiSession || 0;
   return function (area, checkOnly) {
     if (session !== (S.dpiSession || 0)) return false;
-    if (gen !== api.writeGen || api.writeInFlight > 0 || (typeof hncControlBlocked === 'function' && hncControlBlocked())) return false;
+    if (typeof hncControlBlocked === 'function' && hncControlBlocked()) return false;
+    // 身份、能力等独立信息可在操作期间到达，仍必须属于当前连接和最新一轮读取。
+    if (!(options && options.duringWrite) && (gen !== api.writeGen || api.writeInFlight > 0)) return false;
     if (id < (S[area] || 0)) return false;
     if (!checkOnly) S[area] = id;
     return true;
@@ -1680,14 +1682,21 @@ function readSettingsSnapshot(alerts, guardGen) {
 function loadConfig(guardGen) { return readSettingsSnapshot(false, guardGen); }
 function loadAlertConfig(guardGen) { return readSettingsSnapshot(true, guardGen); }
 function loadCaps() {
+  var accept = statusReader(null, { duringWrite: true });
   return api.get('/api/capabilities').then(function (r) {
+    if (!accept('capsReadSeq')) return S.caps;
     S.caps = r.capabilities || (r.available === false ? {} : r) || {}; S.capsLoaded = true;
     S.qcaps = r.qdisc_caps && typeof r.qdisc_caps === 'object' ? r.qdisc_caps : null;   // 低延迟 qdisc 兜底链实测结果
     return S.caps;
-  }).catch(function () { S.caps = {}; S.qcaps = null; S.capsLoaded = true; return {}; });
+  }).catch(function () {
+    if (accept('capsReadSeq')) { S.caps = {}; S.qcaps = null; S.capsLoaded = true; }
+    return S.caps;
+  });
 }
-function loadOffload() {
+function loadOffload(options) {
+  var accept = statusReader(null, options);
   return api.getSafe('/api/offload_status', null, null).then(function (o) {
+    if (!accept('offloadReadSeq')) return;
     applyOffloadStatus(o);
     renderOffloadBanner();
   });
@@ -1799,9 +1808,9 @@ function loadDpiState() {
   return current.promise;
 }
 function loadAppLimits(guardGen) {
-  var reqGen = typeof guardGen === 'number' ? guardGen : api.writeGen;
+  var accept = statusReader(typeof guardGen === 'number' ? guardGen : undefined);
   return api.getSafe('/api/app_limits', null, null).then(function (r) {
-    if (reqGen != null && (reqGen !== api.writeGen || api.writeInFlight > 0)) return S.appLimits;
+    if (!accept('limitsReadSeq')) return S.appLimits;
     S.appLimitsStale = !r || !Array.isArray(r.items) || r.ok === false;
     if (S.appLimitsStale) return S.appLimits;
     S.appLimits = r.items;
@@ -1879,7 +1888,10 @@ function applyTemplates(remote) {
   S.templates = parseTemplates(remote, local);
 }
 function loadTemplates() {
-  return api.getSafe('/api/templates', null, {}).then(applyTemplates);
+  var accept = statusReader(null, { duringWrite: true });
+  return api.getSafe('/api/templates', null, {}).then(function (r) {
+    if (accept('templatesReadSeq')) applyTemplates(r);
+  });
 }
 /* 本计费周期流量与月度配额告警同源，读取失败不可沿用上个周期的数值。 */
 S.usage = null;
@@ -2132,7 +2144,7 @@ function applyVectorSyncPayload(r, accept) {
     got.cfg = true;
   }
   var capObj = r.capabilities || r.caps;
-  if (capObj && typeof capObj === 'object') {
+  if (capObj && typeof capObj === 'object' && (!accept || accept('capsReadSeq'))) {
     S.caps = capObj.capabilities || (capObj.available === false ? {} : capObj) || {};
     S.capsLoaded = true;
     if (capObj.qdisc_caps && typeof capObj.qdisc_caps === 'object') S.qcaps = capObj.qdisc_caps;
@@ -2146,12 +2158,13 @@ function applyVectorSyncPayload(r, accept) {
     got.alerts = true;
   }
   var offObj = r.offload_status || r.offload;
-  if (offObj && typeof offObj === 'object') {
+  if (offObj && typeof offObj === 'object' && (!accept || accept('offloadReadSeq'))) {
     applyOffloadStatus(offObj);
     if (typeof renderOffloadBanner === 'function') renderOffloadBanner();
     got.offload = true;
   }
-  if (r.app_limits && r.app_limits.ok !== false && (Array.isArray(r.app_limits.items) || Array.isArray(r.app_limits))) {
+  if (r.app_limits && r.app_limits.ok !== false && (Array.isArray(r.app_limits.items) || Array.isArray(r.app_limits)) &&
+      (!accept || accept('limitsReadSeq'))) {
     S.appLimitsStale = false;
     S.appLimits = Array.isArray(r.app_limits.items) ? r.app_limits.items : r.app_limits;
     if (S.hiddenOffline) S.hiddenOffline = activeOfflineMarks(S.hiddenOffline);
@@ -2161,7 +2174,7 @@ function applyVectorSyncPayload(r, accept) {
     }
     got.appLimits = true;
   }
-  if (r.templates && typeof r.templates === 'object') {
+  if (r.templates && typeof r.templates === 'object' && (!accept || accept('templatesReadSeq'))) {
     applyTemplates(r.templates);
     got.templates = true;
   }

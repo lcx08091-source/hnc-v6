@@ -479,13 +479,17 @@ var LOG_FILES = ['combined', 'service', 'watchdog', 'hotspot', 'hotspotd', 'dpid
 function setHasActiveControlPolicy(cfg) { return hasActiveControlPolicy(cfg); }
 S.alertCfg = null; S.sla = null; S.metrics = null; S.tokens = null; S.runStatus = null; S.clsact = null; S.ifaceInfo = null; S.logText = '';
 function loadSettingsData() {
+  var accept = statusReader(null, { duringWrite: true });
+  function read(path, key) {
+    return api.getSafe(path, null, null).then(function (r) {
+      if (accept(key + 'ReadSeq')) S[key] = r;
+    });
+  }
   return Promise.all([
     loadConfig().catch(function () {}),
     loadAlertConfig().catch(function () {}),
-    api.getSafe('/api/sla', null, null).then(function (r) { S.sla = r; }),
-    api.getSafe('/api/metrics', null, null).then(function (r) { S.metrics = r; }),
-    api.getSafe('/api/iface_info', null, null).then(function (r) { S.ifaceInfo = r; }),
-    api.getSafe('/api/run_status', null, null).then(function (r) { S.runStatus = r; }),
+    read('/api/sla', 'sla'), read('/api/metrics', 'metrics'),
+    read('/api/iface_info', 'ifaceInfo'), read('/api/run_status', 'runStatus'),
     loadSim(),
     loadCaps(),
     window.HNCSettingsPanel.loadSelfcheck(),
@@ -498,7 +502,14 @@ function loadSettingsData() {
 S.sim = null;
 var SIM_T = { tv: ['电视', devSvg('tv', 'mini')], phone: ['手机', devSvg('phone', 'mini')], laptop: ['笔记本', devSvg('pc', 'mini')], tablet: ['平板', devSvg('tablet', 'mini')], game: ['游戏机', devSvg('console', 'mini')], iot: ['智能设备', devSvg('iot', 'mini')], pc: ['电脑', devSvg('pc', 'mini')] };
 var SIM_P = { home: ['家庭', '晚上一家人：电视追剧 + 几台手机'], busy: ['繁忙', '下载 / 4K / 直播 / 会议，含限速和拉黑'], idle: ['空闲', '只有心跳流量，一台离线'] };
-function loadSim() { return api.getSafe('/api/sim', null, null).then(function (r) { S.sim = r && (r.ok !== false) && Array.isArray(r.devices) ? r : null; if (S.sim) S.cfg.sim_enabled = S.sim.enabled === true; }); }
+function loadSim() {
+  var accept = statusReader();
+  return api.getSafe('/api/sim', null, null).then(function (r) {
+    if (!accept('simReadSeq')) return;
+    S.sim = r && r.ok !== false && Array.isArray(r.devices) ? r : null;
+    if (S.sim) S.cfg.sim_enabled = S.sim.enabled === true;
+  });
+}
 function simGroupHtml() {
   var sm = S.sim;
   if (!sm) return sItem(['gray', 'flask'], '模拟环境', '当前后端不支持（需要新版 hnc_httpd）', val('—'));
@@ -973,7 +984,13 @@ function requestSettingsPanel() {
 
 /* ── DPI v2: DNS 接管(可选, 默认关) ── */
 S.dns = null; S.fpl = null; S.power = null; S.whoami = null;
-function loadWhoami() { return KSU ? Promise.resolve() : api.getSafe('/api/whoami', null, null).then(function (r) { S.whoami = r; }); }
+function loadWhoami() {
+  if (KSU) return Promise.resolve();
+  var accept = statusReader(null, { duringWrite: true });
+  return api.getSafe('/api/whoami', null, null).then(function (r) {
+    if (accept('whoamiReadSeq')) S.whoami = r;
+  });
+}
 function loadPower(ref) { return api.getSafe('/api/power', ref ? { refresh: '1' } : null, null).then(function (r) { S.power = r; paintPower(); }); }
 function powerSchedule(x) {
   if (x.schedule_available !== true || !Number.isFinite(x.wakeups_per_min)) return '调度数据不可用';
@@ -1348,7 +1365,14 @@ function fgEngineFold() {
   return sFold('fgeng', ['purple', 'gauge'], '前台应用判断模式', '<span id="fgeng-sum">' + esc(fgEngineSumTxt()) + '</span>', '<div id="fgeng-body"><div class="note">展开后加载</div></div>');
 }
 function loadFgEngine() {
-  return api.get('/api/fg_compare', { days: 1 }, { timeout: 8000 }).then(function (r) { S.fgcmp = r; }).catch(function (e) { S.fgcmp = { err: errText(e) }; }).then(paintFgEngine);
+  var accept = statusReader();
+  return api.get('/api/fg_compare', { days: 1 }, { timeout: 8000 }).catch(function (e) {
+    return { err: errText(e) };
+  }).then(function (r) {
+    if (!accept('fgCompareReadSeq')) return;
+    S.fgcmp = r;
+    paintFgEngine();
+  });
 }
 function paintFgEngine() {
   var el = $('#fgeng-body'), r = S.fgcmp; if (!el || !r) return;

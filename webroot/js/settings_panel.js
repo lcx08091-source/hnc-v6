@@ -485,7 +485,9 @@ var SC_RANK = { fail: 3, warn: 2, ok: 1, info: 0 };
 var SC_IC = { system: 'cpu', shaping: 'gauge', firewall: 'shield', offload: 'rocket', network: 'wifi', ipv6: 'layers', time: 'refresh', process: 'heart', ident: 'search' };
 var SC = { running: false, t0: 0, timer: 0, waitT: 0, seenAt: 0, redact: LS.get('hnc6.sc-redact', '1') !== '0' };
 function loadSelfcheck() {
+  var accept = statusReader(null, { duringWrite: true });
   return api.getSafe('/api/selfcheck', null, null).then(function (r) {
+    if (!accept('selfcheckReadSeq')) return null;
     if (r && typeof r === 'object') { S.sc = r; if (r.running && !SC.running) scWaitIdle(); }
     return r;
   });
@@ -2253,7 +2255,8 @@ function dpvSetOffloadGuardAlways() {
     notice = result;
     return Promise.all([
       typeof loadConfig === 'function' ? loadConfig().catch(function () {}) : Promise.resolve(),
-      typeof loadOffload === 'function' ? loadOffload().catch(function () {}) : Promise.resolve(),
+      // 下面的只读核验同样经过操作队列，不应丢掉本次运行状态。
+      typeof loadOffload === 'function' ? loadOffload({ duringWrite: true }).catch(function () {}) : Promise.resolve(),
       // 无论写入是否成功，都允许继续读取目前的有效状态。
       (result.saved ? dpvRunVerifyAction(DPV_STATE.leakEnabled, false) : dpvFetchVerifyStrict(DPV_STATE.leakEnabled)).catch(dpvReadFailure)
     ]);
