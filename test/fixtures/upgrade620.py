@@ -3,8 +3,8 @@
 
 可在 hnc_httpd 后追加 Linux BusyBox 可执行文件路径，以其 timeout 复测。
 默认从 v6.1.1 升级。可加 --from-stable620、--from-alpha4 或 --from-rc1 至 --from-rc5 选择起点。
-可组合 --via-rc1 至 --via-rc5，各自跟对应 Linux 助手路径，
-按版本顺序验证 v6.1.1 经指定候选到当前版本的连续升级与回退。
+可组合 --via-rc1 至 --via-rc5、--via-stable620 和 --via-alpha4，各自跟对应 Linux 助手路径，
+按版本顺序验证 v6.1.1 经指定版本连续升级，失败后退回最近已结束观察的正式版本。
 宿主 Linux 和 Python 3.12，需可读的原版提交和当前源码构建的 Linux hnc_httpd。
 在临时目录重放两版打包的相关文件、安装与引导脚本。老版及其他原生
 组件是不可工作的占位文件。只运行指定的 Linux httpd 离线命令。服务脚本只取
@@ -266,17 +266,17 @@ exec "$HNC_HELPER_TIMEOUT" "$@"
     baseline = snapshot(home)
     print(f"PASS {OLD_TAG} 老安装树 {len(baseline)} 项，官方 Dev、自定义设备、应用和 DPI 配置")
 
-    def observe_failure():
+    def observe_failure(fallback=OLD):
         for attempt in range(1, 7):
             assert not list(run.glob("*.pid"))
             shell(live / "bin/hnc_rollback.sh", "observe", home, expect=9 if attempt == 6 else 0)
             if attempt < 6:
                 version(new)
                 assert (data / "rollback.failstreak").read_text().strip() == str(attempt)
-        version(OLD)
+        version(fallback)
         verify_tree(home, baseline)
         result = read(data / "rollback.json")
-        assert result["from"] == new and result["to"] == OLD and result["action"] == "rolled_back", result
+        assert result["from"] == new and result["to"] == fallback and result["action"] == "rolled_back", result
         assert (data / "rollback.pinned").read_text().strip() == new
 
     if via:
@@ -310,39 +310,50 @@ exec "$HNC_HELPER_TIMEOUT" "$@"
         put(data / "app_limits.json", apps)
         write(data / "app_limits.flat", app_flat)
         put(data / "remote_tokens.json", tokens)
-        for helper, source in via[1:]:
+        fallback = OLD
+        device_rate, app_rate = 11.25, 1.75
+        for helper, source in [*via[1:], (binary, None)]:
+            # 只经过候选版时保留 6.1.1 全套程序与配置。若中途 6.2.0 正式版
+            # 已通过观察，则下次升级应保存这份运行树和当时用户的限速。
+            leave_stable = path[-1] == STABLE620[1]
+            if leave_stable:
+                fallback = STABLE620[1]
+                baseline = snapshot(home)
+                device_rate, app_rate = 4.75, 0.75
             target = advance(helper, source, "save-" + path[-1])
-            assert target == source[1] and int(target) > int(path[-1])
+            assert int(target) > int(path[-1]) > int(OLD)
+            if source:
+                assert target == source[1]
             verify_tree(prev, baseline)
-            assert (prev / "version").read_text().strip() == OLD
-            assert manifest.read_bytes() == saved_manifest
-            (data / "rollback.observing").unlink()
+            assert (prev / "version").read_text().strip() == fallback
+            if leave_stable:
+                assert manifest.read_bytes() != saved_manifest
+                saved_manifest = manifest.read_bytes()
+            else:
+                assert manifest.read_bytes() == saved_manifest
+            assert read(prev / "data_cfg/rules.json")["devices"][MAC]["down_mbps"] == device_rate
+            assert read(prev / "data_cfg/app_limits.json")["items"][0]["down_mbps"] == app_rate
+            assert not (prev / "data_cfg/remote_tokens.json").exists()
+            if source:
+                (data / "rollback.observing").unlink()
             path.append(target)
-        new = advance(binary, None, "save-" + path[-1])
-        assert int(new) > int(path[-1]) > int(OLD)
-        path.append(new)
-        verify_tree(prev, baseline)
-        assert (prev / "version").read_text().strip() == OLD
-        assert manifest.read_bytes() == saved_manifest
-        assert read(prev / "data_cfg/rules.json")["devices"][MAC]["down_mbps"] == 11.25
-        assert read(prev / "data_cfg/app_limits.json")["items"][0]["down_mbps"] == 1.75
-        assert not (prev / "data_cfg/remote_tokens.json").exists()
-        print(f"PASS {' → '.join(path)} 运行树保留 4.75/0.75，正式版底包及 11.25/1.75 未覆盖")
+        new = path[-1]
+        print(f"PASS {' → '.join(path)} 运行树保留 4.75/0.75，回退快照为 {fallback} 及 {device_rate}/{app_rate}")
         put(data / "rules.json", dict(rules, devices={}, hotspot_pass="changed-test-only"))
         tokens = {"token": "current-fixture-only"}
         put(data / "remote_tokens.json", tokens)
-        observe_failure()
+        observe_failure(fallback)
         rules["hotspot_pass"] = "changed-test-only"
-        rules["devices"][MAC]["down_mbps"] = 11.25
-        apps["items"][0]["down_mbps"] = 1.75
-        app_flat = f"{APP_MAC} video 1.75\n"
+        rules["devices"][MAC]["down_mbps"] = device_rate
+        apps["items"][0]["down_mbps"] = app_rate
+        app_flat = f"{APP_MAC} video {app_rate}\n"
         assert_user()
         boot()
         service()
-        version(OLD)
+        version(fallback)
         verify_tree(home, baseline)
         assert_user()
-        print("PASS 连续升级失败退回原正式版程序与配置，保留最新配对、密码和 Dev 选择")
+        print("PASS 连续升级失败退回最近已通过观察的正式版程序与配置，保留最新配对、密码和 Dev 选择")
         return
 
     new = package(stage, binary)
