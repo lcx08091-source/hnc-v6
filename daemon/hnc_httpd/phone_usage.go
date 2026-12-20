@@ -855,7 +855,9 @@ func actionPhoneUsageSetAt(hncDir string, p map[string]string, now time.Time) ac
 			if eng.tickSample(now, true) == nil {
 				return actionResp{Error: "usage_unavailable", Detail: "未能读取最新流量，请稍后重试，未更改配置"}
 			}
-			eng.flush(now)
+			if err := eng.persist(now); err != nil {
+				return actionResp{Error: "usage_unavailable", Detail: "流量账单保存失败，未更改配置，请检查存储后重试"}
+			}
 			cycDays = eng.days(cycStart, now)
 		} else {
 			cycDays = puReadDaysFromDisk(hncDir, cycStart, now)
@@ -985,6 +987,7 @@ type puEnv struct {
 }
 
 type puState struct {
+	Days     []*puDay         `json:"pending_days,omitempty"`
 	BootID   string           `json:"boot_id"`
 	At       int64            `json:"at"`
 	Counters map[string]puCtr `json:"counters"`
@@ -1051,20 +1054,23 @@ func (e *puEngine) loadState() {
 	if e.env.bootID != nil {
 		boot = e.env.bootID()
 	}
-	b, err := os.ReadFile(puStatePath(e.hncDir))
-	e.applyLoadedStateLocked(boot, b, err)
+	st, err := puReadState(e.hncDir)
+	e.applyLoadedStateLocked(boot, st, err)
 }
 
-func (e *puEngine) applyLoadedStateLocked(boot string, b []byte, readErr error) {
+func (e *puEngine) applyLoadedStateLocked(boot string, st *puState, readErr error) {
+	if readErr != nil {
+		e.lastErr = "无法读取流量采样状态，已保留原文件"
+		return
+	}
 	e.loaded = true
 	e.loadedFlag.Store(true)
 	e.bootID = boot
-	if readErr != nil {
-		return // 首次安装: 只建基线
-	}
-	var st puState
-	if json.Unmarshal(b, &st) != nil {
+	if st == nil {
 		return
+	}
+	for _, d := range st.Days {
+		e.pendingDays[d.Date] = d
 	}
 	if st.Fired != nil {
 		e.fired = st.Fired
@@ -1078,21 +1084,6 @@ func (e *puEngine) applyLoadedStateLocked(boot string, b []byte, readErr error) 
 		e.prev = map[string]puCtr{}
 	}
 	e.baseline = true
-}
-
-func (e *puEngine) saveStateLocked(now time.Time) {
-	// 只保留最近 3 个周期的告警去重记录
-	cut := now.AddDate(0, -3, 0).Unix()
-	for k, ts := range e.fired {
-		if ts < cut {
-			delete(e.fired, k)
-		}
-	}
-	st := puState{BootID: e.bootID, At: now.Unix(), Counters: e.prev, Fired: e.fired}
-	b, err := json.Marshal(st)
-	if err == nil {
-		_ = puWriteAtomic(puStatePath(e.hncDir), b)
-	}
 }
 
 // probeSIMOutsideLock 在互斥锁外执行 SIM 探测(死定律四: 严禁持锁执行阻塞子进程)。
@@ -1253,26 +1244,11 @@ func (e *puEngine) snapshotPendingDaysLocked() []*puDay {
 	sort.Strings(dates)
 	snaps := make([]*puDay, 0, len(dates))
 	for _, dt := range dates {
-		if d := e.pendingDays[dt]; d != nil {
+		if d := e.pendingDays[dt]; d != nil && !(e.day != nil && e.dirty && e.day.Date == dt) {
 			snaps = append(snaps, d.clone())
 		}
 	}
 	return snaps
-}
-
-// retrySavePendingDays 在锁外尝试落盘历史跨零点未写成功的脏日数据;
-// 若 puSaveDay 返回错误, 严禁清空 pendingDays 中的对应条目, 留待下一轮重试直至成功。
-func (e *puEngine) retrySavePendingDays(snaps []*puDay) {
-	for _, snap := range snaps {
-		if snap == nil {
-			continue
-		}
-		if err := puSaveDay(e.hncDir, snap); err == nil {
-			e.mu.Lock()
-			delete(e.pendingDays, snap.Date)
-			e.mu.Unlock()
-		}
-	}
 }
 
 // tick 采一次样并记账。返回本轮各类增量(测试用)。
@@ -1340,14 +1316,14 @@ func (e *puEngine) tickSample(now time.Time, manual bool) map[string][2]uint64 {
 	}
 
 	var bootStr string
-	var stateBytes []byte
+	var saved *puState
 	var stateErr error
 	needInitLoad := !e.loadedFlag.Load()
 	if needInitLoad {
 		if e.env.bootID != nil {
 			bootStr = e.env.bootID()
 		}
-		stateBytes, stateErr = os.ReadFile(puStatePath(e.hncDir))
+		saved, stateErr = puReadState(e.hncDir)
 	}
 
 	var calRes *calResult
@@ -1360,9 +1336,13 @@ func (e *puEngine) tickSample(now time.Time, manual bool) map[string][2]uint64 {
 	e.lastErr = ""
 	if !e.loaded {
 		if needInitLoad {
-			e.applyLoadedStateLocked(bootStr, stateBytes, stateErr)
+			e.applyLoadedStateLocked(bootStr, saved, stateErr)
 		} else {
 			e.loadState()
+		}
+		if !e.loaded {
+			e.mu.Unlock()
+			return nil
 		}
 	}
 	if didProbeSim {
@@ -1428,9 +1408,7 @@ func (e *puEngine) tickSample(now time.Time, manual bool) map[string][2]uint64 {
 				e.dirty = true
 			}
 		}
-		pendSnaps := e.snapshotPendingDaysLocked()
 		e.mu.Unlock()
-		e.retrySavePendingDays(pendSnaps)
 		return out
 	}
 
@@ -1504,48 +1482,23 @@ func (e *puEngine) tickSample(now time.Time, manual bool) map[string][2]uint64 {
 	puAdd2(&h.Local, localWifi)
 	e.dirty = true
 
-	pendSnaps := e.snapshotPendingDaysLocked()
 	e.mu.Unlock()
-	e.retrySavePendingDays(pendSnaps)
 	return out
 }
 
 // flush 落盘待重试跨日账单 + 当天 + 状态, 平滑迁移旧 run/ 账单并清理 400 天前的文件
 func (e *puEngine) flush(now time.Time) {
-	e.mu.Lock()
-	pendSnaps := e.snapshotPendingDaysLocked()
-	var curSnap *puDay
-	if e.day != nil && e.dirty {
-		curSnap = e.day.clone()
-	}
-	e.mu.Unlock()
-
-	e.retrySavePendingDays(pendSnaps)
-	if curSnap != nil {
-		if err := puSaveDay(e.hncDir, curSnap); err == nil {
-			e.mu.Lock()
-			if e.day != nil && e.day.Date == curSnap.Date {
-				// 仅当落盘期间没有产生更新的字节时清除 dirty; 若期间有新采样则下一轮继续写
-				if reflectDayEqual(e.day, curSnap) {
-					e.dirty = false
-				}
-			}
-			delete(e.pendingDays, curSnap.Date)
-			e.mu.Unlock()
-		}
-	}
-
-	// v5.20: 时钟不可信时不写状态(At 会是错的时间)、不做保留期清理
-	sane := clockSane(e.hncDir, now)
-	if sane {
-		e.mu.Lock()
-		if e.loaded {
-			e.saveStateLocked(now)
-		}
-		e.mu.Unlock()
-	}
-	if !sane {
+	if !clockSane(e.hncDir, now) {
 		return
+	}
+	if e.loadedFlag.Load() {
+		if err := e.persist(now); err != nil {
+			e.mu.Lock()
+			e.lastErr = "流量账单待重试，请检查存储"
+			e.mu.Unlock()
+			log.Printf("phone_usage: persist: %v", err)
+			return
+		}
 	}
 	cut := tzlocal.CivilDate(now, -puKeepDays).Format("20060102")
 	puMigrateLegacyRunDays(e.hncDir, cut)
@@ -1565,7 +1518,7 @@ func reflectDayEqual(a, b *puDay) bool {
 	if a == nil || b == nil {
 		return a == b
 	}
-	if a.Date != b.Date || a.Wifi != b.Wifi || a.Hotspot != b.Hotspot ||
+	if a.Date != b.Date || a.MergedSlot != b.MergedSlot || a.MergedBytes != b.MergedBytes || a.Wifi != b.Wifi || a.Hotspot != b.Hotspot ||
 		a.LocalCell != b.LocalCell || a.LocalWifi != b.LocalWifi || len(a.Cell) != len(b.Cell) {
 		return false
 	}
@@ -1879,6 +1832,15 @@ func (e *puEngine) checkAlerts(now time.Time) int {
 	if cfg.planBytes(1) == 0 && cfg.planBytes(2) == 0 {
 		return 0
 	}
+	e.mu.Lock()
+	if !e.loaded {
+		e.loadState()
+	}
+	loaded := e.loaded
+	e.mu.Unlock()
+	if !loaded {
+		return 0
+	}
 	start := puCycleStart(now, cfg.BillingDay)
 	cycleDays := e.days(start, now)
 	used := puAggSIM(cycleDays)
@@ -1898,9 +1860,6 @@ func (e *puEngine) checkAlerts(now time.Time) int {
 	cfg.alignAnchorBases(cycleDays, targetSlot)
 	used = puCalPreferUsed(e.hncDir, cfg, start, now, used) // prefer / autoPromote / 手动校准锚点同源对齐
 	e.mu.Lock()
-	if !e.loaded {
-		e.loadState()
-	}
 	if e.alerting || e.env.emitAlert == nil {
 		e.mu.Unlock()
 		return 0
@@ -1946,6 +1905,7 @@ func (e *puEngine) checkAlerts(now time.Time) int {
 		written = append(written, o)
 	}
 
+	e.sampleMu.Lock()
 	e.mu.Lock()
 	e.alerting = false
 	for _, o := range written {
@@ -1956,9 +1916,13 @@ func (e *puEngine) checkAlerts(now time.Time) int {
 		}
 	}
 	if len(written) > 0 {
-		e.saveStateLocked(now)
+		if _, err := e.saveStateLocked(now); err != nil {
+			e.lastErr = "流量告警状态待重试，请检查存储"
+			log.Printf("phone_usage: save alert state: %v", err)
+		}
 	}
 	e.mu.Unlock()
+	e.sampleMu.Unlock()
 	if len(written) > 0 && e.env.emitNotify != nil {
 		e.env.emitNotify(e.hncDir, "quota")
 	}
