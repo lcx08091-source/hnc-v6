@@ -1,0 +1,312 @@
+// Package qmibands reads modem band information on explicit local request.
+//
+// The wire layout follows Linux include/linux/soc/qcom/qmi.h and the public
+// libqmi DMS Get Band Capabilities and NAS Get System Selection Preference
+// message definitions. There is no generic command or setting interface.
+package qmibands
+
+import (
+	"context"
+	"encoding/binary"
+	"errors"
+	"slices"
+	"syscall"
+	"time"
+)
+
+type State string
+
+const (
+	Observed    State = "observed"
+	Missing     State = "missing"
+	Denied      State = "denied"
+	Busy        State = "busy"
+	Timeout     State = "timeout"
+	Ambiguous   State = "ambiguous"
+	Invalid     State = "invalid"
+	Unavailable State = "unavailable"
+)
+
+// Report does not contain network identifiers, modem addresses, or the raw
+// selection policy. NAS replies refer to an unbound client, not a SIM slot.
+// Presence only means that a recognized, nonempty bitmap was returned.
+type Report struct {
+	Hardware                       State
+	LTE, NR                        []int
+	Policy                         State
+	LTEPolicy, SAPolicy, NSAPolicy bool
+}
+
+const (
+	dms         uint32 = 2
+	nas         uint32 = 3
+	getBands    uint16 = 0x45
+	getPolicy   uint16 = 0x34
+	maxDatagram        = 8192
+)
+
+var (
+	errMissing   = errors.New("service not advertised")
+	errAmbiguous = errors.New("no unique modem service")
+	errMalformed = errors.New("incomplete modem response")
+	errRejected  = errors.New("request not accepted")
+	errBusy      = errors.New("modem client unavailable")
+)
+
+func state(err error) State {
+	switch {
+	case err == nil:
+		return Observed
+	case errors.Is(err, context.DeadlineExceeded):
+		return Timeout
+	case errors.Is(err, syscall.EACCES), errors.Is(err, syscall.EPERM):
+		return Denied
+	case errors.Is(err, syscall.EAFNOSUPPORT), errors.Is(err, syscall.EPROTONOSUPPORT),
+		errors.Is(err, errMissing):
+		return Missing
+	case errors.Is(err, errAmbiguous):
+		return Ambiguous
+	case errors.Is(err, errMalformed):
+		return Invalid
+	case errors.Is(err, errBusy):
+		return Busy
+	default:
+		return Unavailable
+	}
+}
+
+type endpoint struct{ node, port uint32 }
+
+type transport interface {
+	localNode() uint32
+	send(endpoint, []byte) error
+	receive(context.Context) (endpoint, []byte, error)
+	close()
+}
+
+// Inspect is intended for a short-lived helper. Some QRTR drivers wait on
+// shared transmit flow control even for MSG_DONTWAIT. The caller must impose
+// an independent process deadline and reap the helper on cancellation.
+func Inspect(ctx context.Context) Report {
+	return inspect(ctx, openTransport)
+}
+
+func inspect(ctx context.Context, open func() (transport, error)) Report {
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	r := Report{Hardware: Unavailable, Policy: Unavailable}
+	dmsTLVs, node, err := readService(ctx, open, dms, 0, false)
+	if err == nil {
+		r.LTE, r.NR, err = readHardware(dmsTLVs)
+	}
+	r.Hardware = state(err)
+	if err != nil {
+		return r
+	}
+	nasTLVs, _, err := readService(ctx, open, nas, node, true)
+	if err == nil {
+		r.LTEPolicy, r.SAPolicy, r.NSAPolicy, err = readPolicy(nasTLVs)
+	}
+	r.Policy = state(err)
+	return r
+}
+
+const (
+	controlPort uint32 = 0xfffffffe
+	newServer   uint32 = 4
+	newLookup   uint32 = 10
+)
+
+// One socket per service, closed before the next lookup. The service must
+// be unique, remote, and (for NAS) on the same modem node as DMS. Never pick
+// an arbitrary instance as the default data subscription.
+func readService(ctx context.Context, open func() (transport, error), service, node uint32, sameNode bool) (map[byte][]byte, uint32, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, 0, err
+	}
+	var msg uint16
+	switch service {
+	case dms:
+		msg = getBands
+	case nas:
+		msg = getPolicy
+	default:
+		return nil, 0, errMalformed
+	}
+	conn, err := open()
+	if err != nil {
+		return nil, 0, err
+	}
+	defer conn.close()
+	ns := endpoint{conn.localNode(), controlPort}
+	var lookup [20]byte
+	binary.LittleEndian.PutUint32(lookup[:], newLookup)
+	binary.LittleEndian.PutUint32(lookup[4:], service)
+	if err = conn.send(ns, lookup[:]); err != nil {
+		return nil, 0, err
+	}
+	var target endpoint
+	for {
+		addr, b, err := conn.receive(ctx)
+		if err != nil {
+			return nil, 0, err
+		}
+		if addr != ns || len(b) != 20 || binary.LittleEndian.Uint32(b) != newServer {
+			return nil, 0, errMalformed
+		}
+		id := binary.LittleEndian.Uint32(b[4:])
+		instance := binary.LittleEndian.Uint32(b[8:])
+		srv := endpoint{binary.LittleEndian.Uint32(b[12:]), binary.LittleEndian.Uint32(b[16:])}
+		if id == 0 && instance == 0 && srv == (endpoint{}) {
+			break
+		}
+		if id != service || srv.node == ^uint32(0) || srv.port == 0 || srv.port >= controlPort {
+			return nil, 0, errMalformed
+		}
+		if srv.node == ns.node || target.port != 0 || sameNode && srv.node != node {
+			return nil, 0, errAmbiguous
+		}
+		target = srv
+	}
+	if target.port == 0 {
+		return nil, 0, errMissing
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, 0, err
+	}
+	// A private fresh socket needs one transaction (ID 1), no input TLVs.
+	req := [7]byte{0, 1, 0}
+	binary.LittleEndian.PutUint16(req[3:], msg)
+	if err := conn.send(target, req[:]); err != nil {
+		return nil, 0, err
+	}
+	addr, data, err := conn.receive(ctx)
+	if err != nil {
+		return nil, 0, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, 0, err
+	}
+	if addr != target {
+		return nil, 0, errMalformed
+	}
+	values, err := response(data, msg)
+	return values, target.node, err
+}
+
+func response(b []byte, msg uint16) (map[byte][]byte, error) {
+	if len(b) < 7 || len(b) > maxDatagram || b[0] != 2 || binary.LittleEndian.Uint16(b[1:]) != 1 ||
+		binary.LittleEndian.Uint16(b[3:]) != msg || int(binary.LittleEndian.Uint16(b[5:])) != len(b)-7 {
+		return nil, errMalformed
+	}
+	tlvs := make(map[byte][]byte)
+	for b = b[7:]; len(b) > 0; {
+		if len(b) < 3 {
+			return nil, errMalformed
+		}
+		id, n := b[0], int(binary.LittleEndian.Uint16(b[1:]))
+		if _, seen := tlvs[id]; seen || n > len(b)-3 {
+			return nil, errMalformed
+		}
+		tlvs[id] = b[3 : 3+n]
+		b = b[3+n:]
+	}
+	result := tlvs[2]
+	if len(result) != 4 {
+		return nil, errMalformed
+	}
+	status, code := binary.LittleEndian.Uint16(result), binary.LittleEndian.Uint16(result[2:])
+	if status != 0 || code != 0 {
+		if status == 1 && code == 5 {
+			return nil, errBusy
+		}
+		return nil, errRejected
+	}
+	return tlvs, nil
+}
+
+// A DMS array is a count followed by uint16 band numbers. Unlike NAS
+// preferences these values are not a bitmap. Keep overlapping bands distinct.
+func bandList(b []byte, limit int) ([]int, bool) {
+	if b == nil {
+		return nil, true
+	}
+	if len(b) < 2 {
+		return nil, false
+	}
+	n := int(binary.LittleEndian.Uint16(b))
+	if n > limit || len(b) != 2+n*2 {
+		return nil, false
+	}
+	result := make([]int, n)
+	for i := range n {
+		band := int(binary.LittleEndian.Uint16(b[2+i*2:]))
+		if band < 1 || band > limit {
+			return nil, false
+		}
+		result[i] = band
+	}
+	slices.Sort(result)
+	if len(slices.Compact(result)) != len(result) {
+		return nil, false
+	}
+	return result, true
+}
+
+func readHardware(tlvs map[byte][]byte) ([]int, []int, error) {
+	lte, okLTE := bandList(tlvs[0x12], 256)
+	nr, okNR := bandList(tlvs[0x13], 512)
+	if !okLTE || !okNR {
+		return nil, nil, errMalformed
+	}
+	// A legacy 64-bit field cannot describe B66 or above. Prefer an
+	// explicit extended list when present, never union incompatible sources.
+	if legacy, ok := tlvs[0x10]; ok {
+		if len(legacy) != 8 {
+			return nil, nil, errMalformed
+		}
+		if _, extended := tlvs[0x12]; !extended {
+			// DMS legacy mask, per QmiDmsLteBandCapability (libqmi).
+			// Undocumented bits are not evidence of a usable band.
+			for i := range 43 {
+				band := i + 1
+				switch band {
+				case 15, 16, 22, 23:
+					continue
+				}
+				if legacy[i/8]&(1<<(i%8)) != 0 {
+					lte = append(lte, band)
+				}
+			}
+		}
+	}
+	if len(lte)+len(nr) == 0 {
+		return nil, nil, errMissing
+	}
+	return lte, nr, nil
+}
+
+func readPolicy(tlvs map[byte][]byte) (bool, bool, bool, error) {
+	var have [4]bool
+	for i, entry := range []struct {
+		tag  byte
+		size int
+	}{{0x15, 8}, {0x23, 32}, {0x2c, 64}, {0x2d, 64}} {
+		if mask, exists := tlvs[entry.tag]; exists {
+			if len(mask) != entry.size {
+				return false, false, false, errMalformed
+			}
+			for _, b := range mask {
+				have[i] = have[i] || b != 0
+			}
+		}
+	}
+	lte := have[0]
+	if _, ext := tlvs[0x23]; ext {
+		lte = have[1]
+	}
+	if !lte && !have[2] && !have[3] {
+		return false, false, false, errMissing
+	}
+	return lte, have[2], have[3], nil
+}
