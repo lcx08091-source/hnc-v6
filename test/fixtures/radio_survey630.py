@@ -22,6 +22,8 @@ STUBS.update({
         public static int PERMISSION_GRANTED = 0;
     }""",
     "content.Context": """public class Context {
+        public String getOpPackageName() { return Boolean.getBoolean("noAttribution") ? null : "same"; }
+        public Context getApplicationContext() { return this; }
         public <T> T getSystemService(Class<T> c) {
             if (c.getSimpleName().equals(System.getProperty("missing"))) return null;
             try { return c.getConstructor().newInstance(); }
@@ -29,7 +31,8 @@ STUBS.update({
         }
         public int checkSelfPermission(String p) {
             if (!"fine".equals(p)) throw new AssertionError();
-            return Boolean.getBoolean("denied") ? -1 : 0;
+            return Boolean.getBoolean("denied") || (android.telephony.TelephonyManager.sent &&
+                Boolean.getBoolean("revoke")) ? -1 : 0;
         }
     }""",
     "os.SystemClock": """public class SystemClock {
@@ -61,8 +64,43 @@ STUBS.update({
         }
     }""",
     "location.LocationManager": """public class LocationManager {
-        public boolean isLocationEnabled() { return !Boolean.getBoolean("off"); }
+        public boolean isLocationEnabled() { return !Boolean.getBoolean("off") &&
+            !(android.telephony.TelephonyManager.sent && Boolean.getBoolean("offAfter")); }
     }""",
+    "os.UserManager": """public class UserManager {
+        public boolean isSystemUser() { return true; }
+        public boolean isUserForeground() { return true; }
+        public boolean isUserUnlocked() { return !Boolean.getBoolean("booting"); }
+    }""",
+    "os.IBinder": """public interface IBinder {}""",
+    "os.ServiceManager": """public class ServiceManager {
+        public static IBinder getService(String name) {
+            if (Integer.getInteger("sub",18362)==0 && !Boolean.getBoolean("isub")) return null;
+            if (!"isub".equals(name) || !Boolean.getBoolean("isub")) throw new AssertionError();
+            return new IBinder() {};
+        }
+    }""",
+    "com.android.internal.telephony.ISub": """
+        import android.telephony.TelephonyManager;
+        public final class ISub {
+            public static final class Stub {
+                public static ISub asInterface(android.os.IBinder binder) { return new ISub(); }
+            }
+            public int getSubId(int slot) {
+                if (Boolean.getBoolean("isubDenied")) throw new SecurityException("private-service");
+                if (slot == 0 && TelephonyManager.sent && Boolean.getBoolean("swapPeer")) return 19428;
+                return slot == 1 ? Integer.getInteger("idB",18362) : 19427;
+            }
+            public int getSlotIndex(int s) { return s == Integer.getInteger("idB",18362) ? 1 : 0; }
+            public int getPhoneId(int s) { return Boolean.getBoolean("reverse") ? 0 : getSlotIndex(s); }
+            public int getActiveDataSubscriptionId() {
+                return TelephonyManager.sent && Boolean.getBoolean("swapActive")
+                        ? 19427 : Integer.getInteger("idB",18362);
+            }
+            public int getDefaultDataSubId() {
+                return Boolean.getBoolean("conflict") ? 19427 : getActiveDataSubscriptionId();
+            }
+        }""",
     "telecom.TelecomManager": """public class TelecomManager {
         public boolean isInCall() {
             return Boolean.getBoolean("call") ||
@@ -71,11 +109,20 @@ STUBS.update({
     }""",
     "telephony.SubscriptionManager": """public class SubscriptionManager {
         public static int getActiveDataSubscriptionId() {
+            if (Boolean.getBoolean("noService")) throw new SecurityException("private");
             if (TelephonyManager.sent && Boolean.getBoolean("slowGuard")) TelephonyManager.expired = true;
             return TelephonyManager.sent && Boolean.getBoolean("changed")
                 ? 19427 : Integer.getInteger("sub", 18362);
         }
-        public static int getSlotIndex(int sub) { return Integer.getInteger("slot",1); }
+        public static int getSlotIndex(int sub) {
+            return Boolean.getBoolean("isub") ? -1 : Integer.getInteger("slot",1);
+        }
+        public static int getDefaultDataSubscriptionId() { return -1; }
+        public static int getSubscriptionId(int slot) { return -1; }
+        public int[] getSubscriptionIds(int slot) { throw new AssertionError(); }
+    }""",
+    "telephony.TelephonyCallback": """public class TelephonyCallback {
+        public interface CellInfoListener { void onCellInfoChanged(java.util.List<CellInfo> list); }
     }""",
     "telephony.CellInfo": """public class CellInfo {
         public boolean isRegistered() { return this instanceof CellInfoLte; }
@@ -167,6 +214,18 @@ STUBS.update({
         import java.util.*;
         import java.util.concurrent.Executor;
         public class TelephonyManager {
+            public static final int SIM_STATE_ABSENT = 1;
+            public int getSimState(int slot) {
+                return slot == 1 && Boolean.getBoolean("single") ? SIM_STATE_ABSENT : 5;
+            }
+            public static final int ALLOWED_NETWORK_TYPES_REASON_USER=0, ALLOWED_NETWORK_TYPES_REASON_CARRIER=2;
+            public static final long NETWORK_TYPE_BITMASK_LTE=4096L, NETWORK_TYPE_BITMASK_LTE_CA=262144L,
+                NETWORK_TYPE_BITMASK_NR=524288L;
+            public long getAllowedNetworkTypesForReason(int reason) { throw new AssertionError(); }
+            public long getSupportedRadioAccessFamily() { throw new AssertionError(); }
+            public static final int INCLUDE_LOCATION_DATA_FINE=2;
+            private TelephonyCallback listener;
+            private CellInfoCallback late;
             public static volatile boolean sent, expired;
             int id;
             public TelephonyManager createForSubscriptionId(int s) {
@@ -179,7 +238,8 @@ STUBS.update({
                 public abstract void onError(int code, Throwable detail);
             }
             private List<CellInfo> dispatch(String op) {
-                if (id != 18362 || sent) throw new AssertionError("wrong subscription/retry");
+                if (id != Integer.getInteger("idB",18362) || sent)
+                    throw new AssertionError("wrong subscription/retry");
                 System.err.println(op);
                 sent = true;
                 if (Boolean.getBoolean("reject")) throw new SecurityException("private");
@@ -190,12 +250,40 @@ STUBS.update({
             }
             public void requestCellInfoUpdate(Executor e, CellInfoCallback cb) {
                 List<CellInfo> cells = dispatch("refresh");
+                if (Boolean.getBoolean("npe")) {
+                    late = cb;
+                    NullPointerException failure = new NullPointerException("private");
+                    if (Boolean.getBoolean("cause")) failure.initCause(new SecurityException("private"));
+                    throw failure;
+                }
                 if (Boolean.getBoolean("expired")) { expired = true; return; }
                 e.execute(() -> {
                     if (Boolean.getBoolean("error")) cb.onError(2, new Error("private"));
                     cb.onCellInfo(cells);
                     cb.onError(2, new Error("late error"));
                 });
+            }
+            public void registerTelephonyCallback(int loc, Executor e, TelephonyCallback cb) {
+                if (loc != 2 || late == null || id != 18362 || listener != null) throw new AssertionError();
+                listener = cb;
+                System.err.println("listen");
+                if (Boolean.getBoolean("listenerDenied")) throw new SecurityException("private");
+                e.execute(() -> {
+                    late.onError(2, new Error("private"));
+                    late.onCellInfo(Arrays.asList(new CellInfoLte()));
+                    TelephonyCallback.CellInfoListener h = (TelephonyCallback.CellInfoListener) cb;
+                    h.onCellInfoChanged(Arrays.asList(new CellInfoLte(){
+                        @Override public long getTimestampMillis() { return 9000; }
+                    }));
+                    if (Boolean.getBoolean("noFresh")) { expired = true; return; }
+                    h.onCellInfoChanged(Arrays.asList(new CellInfoNr()));
+                    h.onCellInfoChanged(Arrays.asList(new CellInfoLte()));
+                });
+            }
+            public void unregisterTelephonyCallback(TelephonyCallback cb) {
+                if (cb != listener) throw new AssertionError();
+                System.err.println("unlisten");
+                listener = null;
             }
             public NetworkScan requestNetworkScan(NetworkScanRequest req, Executor e,
                     TelephonyScanManager.NetworkScanCallback cb) {
@@ -222,12 +310,12 @@ NR = "\nNR 0 625000 990 0 0 -98 -10 10100"
 def main():
     with tempfile.TemporaryDirectory(prefix="hnc-radio-jvm-") as out:
         root = Path(out)
-        sources = [HELPER]
+        sources = [HELPER, HELPER.with_name("RadioPolicy.java")]
         for name, body in STUBS.items():
             package, _, cls = name.rpartition(".")
             path = root / (cls + ".java")
-            path.write_text("package android" + ("." + package if package else "") +
-                            ";\n" + body + "\n", encoding="utf-8")
+            namespace = package if package.startswith("com.") else "android" + ("." + package if package else "")
+            path.write_text("package " + namespace + ";\n" + body + "\n", encoding="utf-8")
             sources.append(path)
         subprocess.run(["javac", "-encoding", "UTF-8", "-d", root, *sources], check=True)
 
@@ -313,6 +401,38 @@ def main():
               "expired=true", op="scan", dispatch="scan\nstop\n")
         for failure in ("stopFailure", "lostStop"):
             check("UNCONFIRMED", "expired=true", failure + "=true", op="scan", dispatch="scan\nstop\n")
+        fallback = ("sub=-1", "isub=true")
+        for op in ("refresh", "scan"):
+            header = f"HNC-CELL-1 {op} COMPLETE 2 10000 10200 "
+            check(header + "2 0" + LTE + NR, *fallback, op=op, dispatch=op + "\n")
+            zero = ("sub=0", "isub=true", "idB=0")
+            check(header + "2 0" + LTE + NR, *zero, op=op, dispatch=op + "\n")
+            check(header + "2 0" + LTE + NR, *fallback, "idB=0", op=op, dispatch=op + "\n")
+            check("CHANGED", *zero, "sdk=35", op=op)
+            check("CHANGED", "sub=0", "isub=true", op=op)
+            check("CHANGED", *zero, "reverse=true", op=op)
+            check("CHANGED", *zero, "swapPeer=true", op=op, dispatch=op + "\n")
+            check("DENIED", *zero, "isubDenied=true", op=op)
+            check(header + "2 0" + LTE + NR, "sub=2147483647", "isub=true", op=op, dispatch=op + "\n")
+            check("CHANGED", "slot=-1", op=op)
+            check("CHANGED", "sub=-1", "sdk=35", op=op)
+            check("DENIED", "noService=true", op=op)
+            check("DENIED", *fallback, "isubDenied=true", op=op)
+            for flag in ("conflict", "reverse"):
+                check("CHANGED", *fallback, flag + "=true", op=op)
+            for flag in ("swapActive", "swapPeer"):
+                check("CHANGED", *fallback, flag + "=true", op=op, dispatch=op + "\n")
+        passive = "refresh\nlisten\nunlisten\n"
+        check("HNC-CELL-1 refresh COMPLETE 2 10000 10200 1 0" + NR,
+              *fallback, "npe=true", dispatch=passive)
+        check("DENIED", "npe=true", "listenerDenied=true", dispatch=passive)
+        check("TIMEOUT", "npe=true", "noFresh=true", dispatch=passive)
+        check("CANCELLED", "npe=true", "closedAt=4", dispatch=passive)
+        for status, flag in (("CHANGED", "changed=true"), ("DENIED", "revoke=true"),
+                             ("CALL", "newCall=true"), ("LOCATION_OFF", "offAfter=true"),
+                             ("CANCELLED", "closedAt=3"), ("UNCONFIRMED", "sdk=35"),
+                             ("UNCONFIRMED", "noAttribution=true"), ("UNCONFIRMED", "cause=true")):
+            check(status, "npe=true", flag, dispatch="refresh\n")
         print(f"JVM doubles, {checks} cases, {len(failures)} failures")
         for failure in failures:
             print(*failure)

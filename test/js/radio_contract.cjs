@@ -20,6 +20,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"hnc_httpd/internal/qmibands"
 )
 
 func TestWebUIRadioContract(t *testing.T) {
@@ -38,6 +40,41 @@ func TestWebUIRadioContract(t *testing.T) {
 	dual, verifying := false, false
 	start := func() *http.ServeMux {
 		s := newServer(dir)
+		dualBands := func(radio bool) radioCapabilities {
+			all := &qmibands.BandSelection{Missing: []int{}}
+			primary := qmibands.DualClient{Binding:"observed",Mode:"lte_nr", LTE:all, SA:all, NSA:all, LTELock:"empty",NRLock:"unknown",Cells:"unavailable"}
+			secondary := primary
+			secondary.SA = &qmibands.BandSelection{Missing: []int{20,38,40,66}}
+			secondary.NSA = &qmibands.BandSelection{Missing: []int{1,8,28,77}}
+			if radio {
+				count := 0
+				primary.Cells, primary.LTEServing, primary.Neighbors = "observed", true, &count
+				secondary.Cells, secondary.NRServing = "observed", true
+			}
+			if in.Mode == "noBind" {
+				secondary = qmibands.DualClient{Binding:"denied", Mode:"unknown", LTELock:"unknown", NRLock:"unknown",Cells:"unavailable"}
+			}
+			return radioCapabilities{
+				Platform:"qualcomm", Access:decodeRadioAccess("HNC-POLICY-1 1 LTE_NR LTE UNKNOWN",true),
+				Bands:&radioBandReport{Hardware:"observed", LTE:[]int{1,3,66}, NR:[]int{1,3,5,8,20,28,38,40,41,66,77,78}, Policy:"observed", LTEPolicy:true, SAPolicy:true, NSAPolicy:true,
+					Radio:radio, Clients:[]qmibands.DualClient{primary,secondary}},
+			}
+		}
+		s.radioAPI.cellCapabilitiesHook = func(_ context.Context) radioCapabilities {
+			if in.Mode == "locationOff" {
+				return radioCapabilities{Platform:"unknown", Access:radioAccess{State:"location_off"}}
+			}
+			r := dualBands(true)
+			switch in.Mode {
+			case "workerTimeout","workerLeak":
+				r.Bands = &radioBandReport{Hardware:"timeout", Policy:"unavailable"}
+			case "workerUnavailable":
+				r.Bands = &radioBandReport{Hardware:"unavailable", Policy:"unavailable"}
+			case "workerNoClients":
+				r.Bands.Radio, r.Bands.Clients = false,nil
+			}
+			return r
+		}
 		s.radioAPI.capabilitiesHook = func(_ context.Context) radioCapabilities {
 			r := radioCapabilities{
 				Platform: "qualcomm",
@@ -45,6 +82,8 @@ func TestWebUIRadioContract(t *testing.T) {
 				Bands: &radioBandReport{Hardware:"observed", LTE:[]int{1,3,66}, NR:[]int{41,78}, Policy:"observed", LTEPolicy:true, SAPolicy:true},
 			}
 			switch in.Mode {
+			case "dualBands","noBind","badMode","badSubset","badLock","unsolicited","absentMode":
+				return dualBands(false)
 			case "mtk":
 				r.Platform, r.Bands = "mediatek",nil
 			case "qmiBusy":
@@ -96,6 +135,13 @@ func TestWebUIRadioContract(t *testing.T) {
 			}
 			p.CanCheck = dual && !trial
 			if op == "check" && p.CanCheck && token == "" {
+				if strings.HasPrefix(in.Mode,"refused") {
+					controller := radioTrialController{settings:true}
+					v, _ := controller.typedCheck("DENIED",false)
+					if in.Mode=="refusedToken" { v.Token = "TEST_VERIFY" }
+					if in.Mode=="refusedState" { v.State = "readonly" }
+					return v,nil
+				}
 				p.Check = &radioPreferenceCheck{
 					Slots: [2]radioSlotPreference{
 						{Slot: 1, Known: true, LTE: true},
@@ -103,7 +149,16 @@ func TestWebUIRadioContract(t *testing.T) {
 					},
 					Syntax: true, Idle: true, Paired: true, Exact: true,
 				}
-				if in.Mode == "singleRead" {
+				if strings.HasPrefix(in.Mode,"manual") {
+					p.Check.Typed, p.Check.Exact, p.Check.Paired = true,false,false
+					p.Detail = "当前仅允许手动调整。"
+					switch in.Mode {
+					case "manualAfter":
+						p.NRAllowed, p.Check.Slots[1].NR = false,false
+					case "manualOther":
+						p.Slot, p.NRAllowed = 1,false
+					}
+				} else if in.Mode == "singleRead" {
 					p.Known, p.NRAllowed, p.Slot = false, false, 0
 					p.Check.Slots[1] = radioSlotPreference{Slot: 2}
 					p.Check.Exact, p.Check.Paired = false, false
@@ -228,6 +283,18 @@ async function verify(page, html, call) {
       if (response.quality) delete response.quality.p90_ms;
       if (response.capabilities) response.capabilities.bands.nr=[78,78];
       if (response.survey) delete response.survey.networks;
+      data.body=JSON.stringify(response);
+    }
+    if (event.op==='capabilities' && data.status===200 &&
+        ['badMode','badSubset','badLock','unsolicited','absentMode','radioMismatch','workerLeak'].includes(mode)) {
+      const response=JSON.parse(data.body), bands=response.capabilities.bands;
+      if (mode==='badMode') bands.clients[0].mode='<img>';
+      if (mode==='badSubset') bands.clients[1].sa.missing=[2];
+      if (mode==='badLock') bands.clients[0].nr_lock='empty';
+      if (mode==='unsolicited') Object.assign(bands.clients[0],{cells:'observed',neighbors:3});
+      if (mode==='absentMode') delete bands.clients[1].mode;
+      if (mode==='radioMismatch') bands.radio=false;
+      if (mode==='workerLeak') bands.neighbors=1;
       data.body=JSON.stringify(response);
     }
     if (mode==='trialEnd' && event.op==='state') {
@@ -478,6 +545,7 @@ async function verify(page, html, call) {
   await tap('capabilities');
   assert.deepEqual(ops(n),['capabilities']);
   assert.deepEqual(latest().input,{});
+  assert(await unavailable('modem'));
   assert.match(await caps.innerText(), /卡 1[\s\S]*设备能力.*4G、5G[\s\S]*用户偏好.*4G[\s\S]*运营商策略.*拒绝读取/);
   assert.match(await caps.innerText(), /B1、B3、B66[\s\S]*n41、n78[\s\S]*LTE、NR SA[\s\S]*未绑定卡槽/);
   assert.doesNotMatch(await caps.innerText(), /NR NSA|已锁定|可锁定/);
@@ -491,6 +559,7 @@ async function verify(page, html, call) {
     mode=variant;
     await tap('capabilities');
     assert.match(await caps.innerText(),pattern);
+    assert(await unavailable('modem'));
     assert.doesNotMatch(await caps.innerText(),/B66|n78|已锁定/);
   }
   mode='partial';
@@ -499,6 +568,79 @@ async function verify(page, html, call) {
   assert.match(await status.textContent(), /核对结果不完整/);
   assert.equal(await caps.textContent(),'');
   assert.equal(latest().changes,mutations);
+  const readDual=async variant=>{
+    await call('restart');
+    mode=variant;
+    const k=events.length;
+    await tap('capabilities');
+    assert.deepEqual(ops(k),['capabilities']);
+    assert.deepEqual(latest().input,{});
+  };
+  await readDual('dualBands');
+  assert(await button('modem').isVisible());
+  assert.match(await panel.innerText(),/读取邻区需要定位权限/);
+  const summary=await caps.textContent();
+  assert.match(summary,/主订阅.*NR SA.*12\/12.*NR NSA.*12\/12.*LTE 返回空列表.*NR 未确认/);
+  assert.match(summary,/副订阅.*NR SA.*8\/12.*未选 n20、n38、n40、n66.*NR NSA.*8\/12.*未选 n1、n8、n28、n77/);
+  assert.doesNotMatch(summary,/主订阅.*卡 [12]|已解锁|已锁定|服务制式|LTE 邻区/);
+  assert(await panel.evaluate(e=>e.scrollWidth<=e.clientWidth+1));
+  n=events.length;
+  await tap('modem');
+  assert.deepEqual(ops(n),['capabilities']);
+  assert.deepEqual(latest().input,{radio:true});
+  assert.match(await caps.textContent(),/主订阅.*服务制式.*LTE.*LTE 邻区.*0 条候选.*副订阅.*服务制式.*NR.*LTE 邻区.*未返回列表/);
+  assert.doesNotMatch(await caps.textContent(),/PCI|ARFCN|dBm|625000/);
+  await tap('modem');
+  assert.equal(latest().status,429);
+  assert.equal(await caps.textContent(),'');
+  await readDual('noBind');
+  assert.match(await caps.textContent(),/副订阅.*未确认绑定.*系统拒绝读取/);
+  assert.doesNotMatch(await caps.textContent(),/副订阅.*未选/);
+  mode='locationOff';
+  await tap('modem');
+  assert.match(await caps.textContent(),/开启系统定位/);
+  assert.doesNotMatch(await caps.textContent(),/主订阅|卡 [12]/);
+  assert(await unavailable('modem'));
+  for (const variant of ['badMode','badSubset','badLock','unsolicited','absentMode']) {
+    await readDual(variant);
+    assert.match(await status.textContent(),/核对结果不完整/);
+    assert.equal(await caps.textContent(),'');
+    assert(await unavailable('modem'));
+  }
+  for (const [variant,pattern] of [['workerTimeout',/响应超时/],['workerUnavailable',/未取得读数/]]) {
+    await readDual('dualBands');
+    mode=variant;
+    await tap('modem');
+    assert.equal(await status.textContent(),'');
+    assert.match(await caps.textContent(),pattern);
+    assert.doesNotMatch(await caps.textContent(),/主订阅|副订阅|LTE 邻区|服务制式/);
+    assert(await unavailable('modem'));
+  }
+  for (const variant of ['radioMismatch','workerNoClients','workerLeak']) {
+    await readDual('dualBands');
+    mode=variant;
+    await tap('modem');
+    assert.match(await status.textContent(),/核对结果不完整/);
+    assert.equal(await caps.textContent(),'');
+  }
+  console.log('PASS 高通邻区子进程超时与不可用保留原因，拒绝无订阅的成功回执和夹带小区数据的失败回执');
+  await readDual('dualBands');
+  hold={op:'capabilities',until:new Promise(r=>{release=r;})};
+  try {
+    await Promise.all([page.waitForRequest(base+prefix+'capabilities'),button('modem').tap()]);
+    await page.evaluate(()=>{
+      Object.defineProperty(document,'hidden',{configurable:true,value:true});
+      document.dispatchEvent(new Event('visibilitychange'));
+      delete document.hidden;
+    });
+  } finally {
+    release(); hold=null;
+  }
+  await idle();
+  assert.equal(await caps.textContent(),'');
+  assert(await unavailable('modem'));
+  assert.equal(latest().changes,mutations);
+  console.log('PASS 高通主副订阅、频段差异、锁状态、主动读取定位门、缺失与零邻区区分、回执隔离');
   await lock.tap();
   mode='';
   console.log('PASS 只读能力、无卡绑定的频段、平台降级、拒绝读取、冷却、残缺数据与窄屏');
@@ -531,6 +673,68 @@ async function verify(page, html, call) {
   assert.equal(latest().changes,baseline);
   assert(await panel.evaluate(el=>el.scrollWidth<=el.clientWidth));
   console.log('PASS 双卡手动核对、缺读、未验收、映射不一致和重复槽位均不开启验证');
+
+  // Explicit read → Android settings → explicit read. The first snapshot
+  // never turns into a write credential and only survives in this sheet.
+  const manual=async final=>{
+    mode='manualBefore';
+    const offset=events.length;
+    await tap('check');
+    assert.match(await pref.textContent(),/上网卡槽 2.*按卡槽对比/);
+    assert(await unavailable('verify_nr'));
+    await tap('settings');
+    assert.match(await button('check').innerText(),/核对前后变化/);
+    await page.evaluate(()=>{
+      Object.defineProperty(document,'hidden',{configurable:true,value:true});
+      document.dispatchEvent(new Event('visibilitychange'));
+      delete document.hidden;
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    assert.deepEqual(ops(offset),['check','settings']);
+    mode=final;
+    await tap('check');
+    assert.deepEqual(events.slice(offset).map(e=>e.input),[{op:'check'},{op:'settings'},{op:'check'}]);
+    assert(await unavailable('verify_nr'));
+    assert.equal(latest().changes,baseline);
+    assert.match(await button('check').innerText(),/核对双卡偏好/);
+    return pref.textContent();
+  };
+  const changed=await manual('manualAfter');
+  assert.match(changed,/若中途换卡请忽略结果.*卡槽 1 · 读数未变.*卡槽 2 · 读数已变.*之前.*允许 5G.*现在.*未允许 5G/);
+  assert(await panel.evaluate(e=>e.scrollWidth<=e.clientWidth+1));
+  await tap('check');
+  assert.doesNotMatch(await pref.textContent(),/读数已变|之前　/);
+  assert.match(await manual('manualOther'),/上网卡槽已变化.*变化未确认/);
+  assert.match(await manual('singleRead'),/上网卡未核实.*卡槽 2 · 变化未确认.*现在　偏好未知/);
+  const refusal=await manual('refused');
+  assert.equal(await status.textContent(),'');
+  assert.match(refusal,/系统拒绝读取双卡偏好/);
+  assert.doesNotMatch(refusal,/之前|卡槽 [12]|允许 5G/);
+  assert(!await unavailable('settings'));
+  assert(!await unavailable('check'));
+  for (const op of ['disable_nr','allow_nr','keep','restore','verify_nr']) assert(await unavailable(op));
+  mode='manualAfter';
+  await tap('check');
+  assert.doesNotMatch(await pref.textContent(),/读数已变|之前　/);
+  for (const variant of ['refusedToken','refusedState']) {
+    mode=variant;
+    await tap('check');
+    assert.match(await status.textContent(),/双卡读数不完整/);
+    assert.equal(await pref.textContent(),'');
+    await tap('state');
+  }
+  assert.equal(latest().changes,baseline);
+  console.log('PASS 双卡核对被拒保留原因、重试和设置，清掉旧对比，拒绝无读数却状态矛盾的回执');
+  mode='manualBefore';
+  await tap('check');
+  await tap('settings');
+  await page.evaluate(()=>closeSheet(0));
+  await open(true);
+  mode='manualAfter';
+  await tap('check');
+  assert.doesNotMatch(await pref.textContent(),/读数已变|之前　/);
+  assert.equal(latest().changes,baseline);
+  console.log('PASS 系统设置往返只手动按槽对比，缺读或换槽不判定，面板关闭后无旧结果');
 
   mode='qualified';
   await tap('check');

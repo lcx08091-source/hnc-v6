@@ -42,6 +42,9 @@ var (
 	nasAddr = endpoint{7, 26}
 )
 
+const primaryRequest = "0001004500040001010000"
+const secondaryRequest = "0001004500040001010001"
+
 type datagram struct {
 	addr endpoint
 	data string
@@ -51,7 +54,11 @@ type datagram struct {
 // fixed wire fixture except the nonzero ID, which must be echoed verbatim.
 func matchGET(request []byte, fixture string) (uint16, bool) {
 	want := wire(fixture)
-	if len(request) != 7 || len(want) != 7 {
+	size := 7
+	if fixture == primaryRequest || fixture == secondaryRequest {
+		size = 11
+	}
+	if len(request) != size || len(want) != size {
 		return 0, false
 	}
 	copy(want[1:3], request[1:3])

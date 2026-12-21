@@ -158,8 +158,8 @@ func (s *server) watchdogVersion() string {
 }
 
 func main() {
-	if len(os.Args) == 2 && os.Args[1] == bandWorkerArg {
-		os.Exit(radioBandWorker())
+	if len(os.Args) == 2 && (os.Args[1] == bandWorkerArg || os.Args[1] == radioCellWorkerArg) {
+		os.Exit(radioBandWorker(os.Args[1] == radioCellWorkerArg))
 	}
 	flag.Parse()
 	// 降级准备只接受本机控制器这一种调用。包括重复参数在内，

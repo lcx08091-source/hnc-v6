@@ -82,6 +82,7 @@ type radioSlotPreference struct {
 	NR    bool `json:"nr"`
 }
 type radioPreferenceCheck struct {
+	Typed     bool                   `json:"typed,omitempty"`
 	Slots     [2]radioSlotPreference `json:"slots"`
 	Syntax    bool                   `json:"syntax"`
 	Exact     bool                   `json:"exact"`
@@ -179,4 +180,50 @@ func (c *radioTrialController) checkPreference(ctx context.Context) radioPrefere
 		v.CanVerify, v.Token = true, c.token
 	}
 	return v
+}
+
+// A slots reply is a coarse observation. It must never become a writable
+// radioReading, a validation challenge or a recovery snapshot.
+func (c *radioTrialController) typedCheck(raw string, success bool) (radioPreferenceStatus, bool) {
+	c.token, c.verifyOffer = "", false
+	refused := func(detail string) (radioPreferenceStatus, bool) {
+		return c.status("unavailable", detail, radioReading{}), true
+	}
+	if !success {
+		switch decodeRadioAccess(raw, false).State {
+		case "unsupported":
+			return radioPreferenceStatus{}, false
+		case "call":
+			return refused("通话中，请结束后再核对。")
+		case "locked":
+			return refused("请回到机主用户并解锁后核对。")
+		case "changed":
+			return refused("未能稳定核对两张卡和默认上网卡，请在系统设置查看。")
+		case "denied":
+			return refused("系统拒绝读取双卡偏好，请在系统设置查看。")
+		default:
+			return refused("电话服务未返回有效的双卡偏好，请稍后重试。")
+		}
+	}
+	const bad = "双卡偏好结果不完整，请重新核对。"
+	if len(raw) > 128 {
+		return refused(bad)
+	}
+	f := strings.Split(strings.TrimSuffix(raw, "\n"), " ")
+	if len(f) != 4 || f[0] != "HNC-SLOTS-1" || f[1] != "1" && f[1] != "2" {
+		return refused(bad)
+	}
+	check := &radioPreferenceCheck{Typed: true, Idle: true}
+	for i, m := range f[2:] {
+		switch m {
+		case "LTE_NR", "LTE", "NR", "OTHER":
+			check.Slots[i] = radioSlotPreference{Slot: i + 1, Known: true, LTE: m == "LTE" || m == "LTE_NR", NR: m == "NR" || m == "LTE_NR"}
+		default:
+			return refused(bad)
+		}
+	}
+	v := c.status("readonly", "已通过电话服务核对两张卡。可到系统设置调整 5G，返回后再次核对。", radioReading{})
+	v.Slot, _ = strconv.Atoi(f[1])
+	v.Known, v.NRAllowed, v.Check = true, check.Slots[v.Slot-1].NR, check
+	return v, true
 }

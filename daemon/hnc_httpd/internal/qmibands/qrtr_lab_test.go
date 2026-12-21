@@ -132,6 +132,33 @@ func TestQRTRKernelGuest(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// Replay the exact expected datagrams. No Cell Location request is
+	// permitted in the default path, and each bound client gets a fresh socket.
+	for _, radio := range []bool{false, true} {
+		sockets := dualScripts(t, radio)
+		go guestServe(ctx, dmsSrv, "00010045000000", dmsOK, 1, done)
+		go func() {
+			ack := make(chan error, 1)
+			for _, q := range sockets[1:] {
+				for i, d := range q.sendQ[1:] {
+					guestServe(ctx, nasSrv, d.data, q.recvQ[i+2].data, 1, ack)
+					if err := <-ack; err != nil {
+						done <- err
+						return
+					}
+				}
+			}
+			done <- nil
+		}()
+		dual := inspectDual(ctx, guestOpen, radio)
+		for range 2 {
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+		}
+		checkDual(t, dual, radio)
+		t.Logf("dual binding, band differences, lock states and redaction verified; radio=%v", radio)
+	}
 	t0 := time.Now()
 	if r := inspect(ctx, guestOpen); r.Hardware != Timeout || time.Since(t0) > 4*time.Second {
 		t.Fatalf("no deadline with silent peer: %+v after %v", r, time.Since(t0))

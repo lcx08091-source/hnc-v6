@@ -517,6 +517,13 @@ func (s *server) radioPreference(ctx context.Context, op, token string) (radioPr
 			return c.offerStatus(ctx), nil
 		case "check":
 			c.last = nil
+			// Keep the exact-mask command and recovery path for qualified firmware.
+			if c.settings && len(c.profiles) == 0 && len(c.validation) == 0 && runtime.GOOS == "android" {
+				raw, ok := s.androidPolicyFrame(ctx, "slots")
+				if v, handled := c.typedCheck(raw, ok); handled {
+					return v, nil
+				}
+			}
 			return c.checkPreference(ctx), nil
 		case "allow_nr", "disable_nr", "verify_nr":
 			return c.start(ctx, op == "allow_nr", op == "verify_nr")

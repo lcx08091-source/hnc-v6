@@ -1,8 +1,12 @@
 package io.hnc.applabel;
 
+import android.Manifest;
 import android.app.KeyguardManager;
 import android.content.Context;
+import android.content.pm.PackageManager;
+import android.location.LocationManager;
 import android.os.Build;
+import android.os.IBinder;
 import android.os.Looper;
 import android.os.UserManager;
 import android.telecom.TelecomManager;
@@ -10,7 +14,9 @@ import android.telephony.SubscriptionManager;
 import android.telephony.TelephonyManager;
 
 import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 
 /**
  * Reads the active data subscription's modem capabilities and two independent
@@ -46,24 +52,34 @@ public final class RadioPolicy {
         byte[] line = (result + "\n").getBytes(StandardCharsets.UTF_8);
         System.out.write(line, 0, line.length);
         System.out.flush();
-        System.exit(result.startsWith("HNC-POLICY-1 ") ? 0 : 1);
+        System.exit(result.startsWith("HNC-POLICY-1 ") || result.startsWith("HNC-SLOTS-1 ") ? 0 : 1);
     }
 
     @SuppressWarnings("deprecation")
     private static String run(String[] args) throws Exception {
-        if (Build.VERSION.SDK_INT < 33 || args.length != 0) return "UNSUPPORTED";
+        boolean cells = args.length == 1 && "cells".equals(args[0]);
+        boolean slots = args.length == 1 && "slots".equals(args[0]) && Build.VERSION.SDK_INT == 36;
+        if (Build.VERSION.SDK_INT < 33 || (args.length != 0 && !cells && !slots)) return "UNSUPPORTED";
         if (Looper.getMainLooper() == null) Looper.prepareMainLooper();
         Class<?> at = Class.forName("android.app.ActivityThread");
         Object thread = at.getMethod("systemMain").invoke(null);
         Context context = (Context) at.getMethod("getSystemContext").invoke(thread);
         if (context == null) return "UNSUPPORTED";
 
-        Guard guard = new Guard(context);
+        Guard guard = new Guard(context, cells);
         String problem = guard.access();
         if (problem != null) return problem;
+        if (slots) return slotPreferences(guard, context);
         int sub = SubscriptionManager.getActiveDataSubscriptionId();
-        if (sub <= 0 || sub == Integer.MAX_VALUE) return "CHANGED";
-        int slot = SubscriptionManager.getSlotIndex(sub);
+        int[] fallback = activeServiceIds(sub);
+        int slot;
+        if (fallback != null) {
+            slot = fallback[2];
+            sub = fallback[slot];
+        } else {
+            if (sub <= 0 || sub == Integer.MAX_VALUE) return "CHANGED";
+            slot = SubscriptionManager.getSlotIndex(sub);
+        }
         if (slot < 0 || slot > 1) return "CHANGED";
         TelephonyManager service = context.getSystemService(TelephonyManager.class);
         if (service == null) return "UNSUPPORTED";
@@ -71,15 +87,132 @@ public final class RadioPolicy {
         if (phone == null) return "CHANGED";
 
         StringBuilder line = new StringBuilder("HNC-POLICY-1 ").append(slot + 1);
-        problem = guard.check(phone, sub, slot);
+        problem = guard.check(phone, sub, slot, fallback);
         if (problem != null) return problem;
+        TypedPolicy policy = fallback == null ? null : new TypedPolicy();
         for (int column : COLUMNS) {
-            line.append(' ').append(read(phone, column));
+            line.append(' ').append(policy != null && column != MODEM
+                    ? policy.read(sub, column) : read(phone, column));
             // A card switch, new call or lock invalidates the entire sample.
-            problem = guard.check(phone, sub, slot);
+            problem = guard.check(phone, sub, slot, fallback);
             if (problem != null) return problem;
         }
         return line.toString();
+    }
+
+    // Check both original masks twice. Equal LTE/NR labels can conceal
+    // concurrent edits to other bits. No handle or raw mask leaves the helper.
+    private static String slotPreferences(Guard guard, Context context) throws Exception {
+        int[] pair = serviceIds();
+        if (pair == null) {
+            // On a single-SIM phone the existing per-slot reader is still useful.
+            // Never treat a contradictory pair or a mid-check swap as single-SIM.
+            TelephonyManager tm = context.getSystemService(TelephonyManager.class);
+            if (tm != null && (tm.getSimState(0) == TelephonyManager.SIM_STATE_ABSENT
+                    || tm.getSimState(1) == TelephonyManager.SIM_STATE_ABSENT)) {
+                String problem = guard.access();
+                return problem != null ? problem : "UNSUPPORTED";
+            }
+            return "CHANGED";
+        }
+        TypedPolicy policy = new TypedPolicy();
+        long[] masks = new long[2];
+        for (int pass = 0; pass < 2; pass++) {
+            for (int slot = 0; slot < 2; slot++) {
+                String problem = guard.access();
+                if (problem != null) return problem;
+                long value = policy.mask(pair[slot], TelephonyManager.ALLOWED_NETWORK_TYPES_REASON_USER);
+                if ("UNKNOWN".equals(classify(value))) return "UNCONFIRMED";
+                if (pass != 0 && masks[slot] != value) return "CHANGED";
+                masks[slot] = value;
+                problem = guard.access();
+                if (problem != null) return problem;
+                if (!Arrays.equals(pair, serviceIds())) return "CHANGED";
+            }
+        }
+        String problem = guard.access();
+        if (problem != null) return problem;
+        return "HNC-SLOTS-1 " + (pair[2] + 1) + " " + classify(masks[0]) + " " + classify(masks[1]);
+    }
+
+    // Android 16 app_process can lack a populated public subscription cache.
+    // Use the ROM's own typed interfaces under the same identity. A denied
+    // public call or conflicting positive result never enables a second path.
+    private static Object service(String name, Class<?> type) throws Exception {
+        IBinder binder = (IBinder) Class.forName("android.os.ServiceManager")
+                .getMethod("getService", String.class).invoke(null, name);
+        if (binder == null) return null;
+        return Class.forName(type.getName() + "$Stub").getMethod("asInterface", IBinder.class)
+                .invoke(null, binder);
+    }
+
+    private static boolean missing(int id) {
+        return id == -1 || id == Integer.MAX_VALUE;
+    }
+
+    // API 36 permits subscription 0. Accept it only after the full dual-slot
+    // service check, and never let a subsequent active-SIM change replace it.
+    static int[] activeServiceIds(int active) throws Exception {
+        if (Build.VERSION.SDK_INT != 36 || (active != 0 && !missing(active))) return null;
+        int[] pair = serviceIds();
+        return pair != null && active == 0 && pair[pair[2]] != 0 ? null : pair;
+    }
+
+    // In-process only. Both callers recheck after the operation and discard
+    // readings on a change, including a replacement of the non-data SIM.
+    static int[] serviceIds() throws Exception {
+        if (Build.VERSION.SDK_INT != 36) return null;
+        Class<?> type = Class.forName("com.android.internal.telephony.ISub");
+        Object cards = service("isub", type);
+        if (cards == null) return null;
+        int[] pair = new int[3];
+        for (int slot = 0; slot < 2; slot++) {
+            int id = (Integer) type.getMethod("getSubId", int.class).invoke(cards, slot);
+            if (id < 0 || id == Integer.MAX_VALUE ||
+                    (Integer) type.getMethod("getSlotIndex", int.class).invoke(cards, id) != slot ||
+                    (Integer) type.getMethod("getPhoneId", int.class).invoke(cards, id) != slot)
+                return null;
+            int forward = SubscriptionManager.getSubscriptionId(slot);
+            int reverse = SubscriptionManager.getSlotIndex(id);
+            if ((!missing(forward) && forward != id) || (reverse != -1 && reverse != slot))
+                return null;
+            pair[slot] = id;
+        }
+        int active = (Integer) type.getMethod("getActiveDataSubscriptionId").invoke(cards);
+        int preferred = (Integer) type.getMethod("getDefaultDataSubId").invoke(cards);
+        if (pair[0] == pair[1] || (active != pair[0] && active != pair[1]) || preferred != active)
+            return null;
+        int current = SubscriptionManager.getActiveDataSubscriptionId();
+        int def = SubscriptionManager.getDefaultDataSubscriptionId();
+        if ((!missing(current) && current != active) || (!missing(def) && def != active))
+            return null;
+        pair[2] = active == pair[0] ? 0 : 1;
+        return pair;
+    }
+
+    private static final class TypedPolicy {
+        final Object phone;
+        final Method getAllowed;
+
+        TypedPolicy() throws Exception {
+            Class<?> type = Class.forName("com.android.internal.telephony.ITelephony");
+            phone = service("phone", type);
+            if (phone == null) throw new UnsupportedOperationException();
+            getAllowed = type.getMethod("getAllowedNetworkTypesForReason", int.class, int.class);
+        }
+
+        long mask(int sub, int reason) throws Exception {
+            return (Long) getAllowed.invoke(phone, sub, reason);
+        }
+
+        String read(int sub, int reason) throws Exception {
+            try {
+                return classify(mask(sub, reason));
+            } catch (InvocationTargetException failure) {
+                if (failure.getCause() instanceof UnsupportedOperationException) return "UNSUPPORTED";
+                throw failure;
+            }
+        }
     }
 
     private static String read(TelephonyManager phone, int column) {
@@ -119,7 +252,10 @@ public final class RadioPolicy {
         final TelecomManager calls;
         final SubscriptionManager subscriptions;
 
-        Guard(Context context) {
+        final Context cellContext;
+
+        Guard(Context context, boolean cells) {
+            cellContext = cells ? context : null;
             users = context.getSystemService(UserManager.class);
             keyguard = context.getSystemService(KeyguardManager.class);
             calls = context.getSystemService(TelecomManager.class);
@@ -132,17 +268,27 @@ public final class RadioPolicy {
             if (!users.isSystemUser() || !users.isUserForeground() || !users.isUserUnlocked()
                     || keyguard.isDeviceLocked() || keyguard.isKeyguardLocked()) return "LOCKED";
             if (calls.isInCall()) return "CALL";
+            if (cellContext != null) {
+                LocationManager location = cellContext.getSystemService(LocationManager.class);
+                if (location == null || !location.isLocationEnabled()) return "LOCATION_OFF";
+                if (cellContext.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION)
+                        != PackageManager.PERMISSION_GRANTED) return "DENIED";
+            }
             return null;
         }
 
         @SuppressWarnings("deprecation")
-        String check(TelephonyManager phone, int sub, int slot) {
+        String check(TelephonyManager phone, int sub, int slot, int[] fallback) throws Exception {
             String problem = access();
             if (problem != null) return problem;
+            if (phone.getSubscriptionId() != sub) return "CHANGED";
+            if (fallback != null) {
+                if (!Arrays.equals(fallback, serviceIds())) return "CHANGED";
+                return access();
+            }
             // Check both directions. A default-slot fallback during SIM change
             // must not attribute a different subscription's result to this slot.
-            if (phone.getSubscriptionId() != sub || SubscriptionManager.getSlotIndex(sub) != slot)
-                return "CHANGED";
+            if (SubscriptionManager.getSlotIndex(sub) != slot) return "CHANGED";
             if (Build.VERSION.SDK_INT >= 34) {
                 if (SubscriptionManager.getSubscriptionId(slot) != sub) return "CHANGED";
             } else {

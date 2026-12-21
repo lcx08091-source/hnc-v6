@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
 	"net/http"
@@ -19,7 +20,8 @@ import (
 
 // This is an explicit snapshot. The two sources have different scopes:
 // Android reports RAT masks for a subscription, QRTR reports hardware band
-// numbers and the presence of preference fields for an unbound modem client.
+// numbers, unbound policy support and two independently bound NAS clients.
+// The subscription order cannot be used to infer an Android slot.
 // Neither enables one of the write paths or changes their allowlists.
 type radioAccess struct {
 	State   string `json:"state"`
@@ -30,13 +32,15 @@ type radioAccess struct {
 }
 
 type radioBandReport struct {
-	Hardware  qmibands.State `json:"hardware"`
-	LTE       []int          `json:"lte"`
-	NR        []int          `json:"nr"`
-	Policy    qmibands.State `json:"policy"`
-	LTEPolicy bool           `json:"lte_policy"`
-	SAPolicy  bool           `json:"sa_policy"`
-	NSAPolicy bool           `json:"nsa_policy"`
+	Radio     bool                  `json:"radio"`
+	Clients   []qmibands.DualClient `json:"clients,omitempty"`
+	Hardware  qmibands.State        `json:"hardware"`
+	LTE       []int                 `json:"lte"`
+	NR        []int                 `json:"nr"`
+	Policy    qmibands.State        `json:"policy"`
+	LTEPolicy bool                  `json:"lte_policy"`
+	SAPolicy  bool                  `json:"sa_policy"`
+	NSAPolicy bool                  `json:"nsa_policy"`
 }
 
 type radioCapabilities struct {
@@ -46,6 +50,8 @@ type radioCapabilities struct {
 }
 
 const bandWorkerArg = "-internal-radio-bands"
+const radioCellWorkerArg = "-internal-radio-cells"
+const maxDualBytes = 24576
 
 func radioPlatform(ctx context.Context, read radioTrialCommand) string {
 	// Do not infer a platform from model numbers or the brand. On incomplete
@@ -60,7 +66,7 @@ func radioPlatform(ctx context.Context, read radioTrialCommand) string {
 	}
 	hardware = strings.ToLower(hardware)
 	switch strings.ToLower(manufacturer) {
-	case "qti", "qualcomm", "qualcomm technologies, inc":
+	case "qti", "qualcomm", "qualcomm technologies, inc", "qualcomm technologies, inc.":
 		if hardware == "qcom" {
 			return "qualcomm"
 		}
@@ -75,7 +81,7 @@ func radioPlatform(ctx context.Context, read radioTrialCommand) string {
 // Run only as a separate process. Linux QRTR can wait for transmit credits
 // inside the driver despite MSG_DONTWAIT. The parent owns the outer deadline,
 // process group and output pipe. There are no user-supplied parameters.
-func radioBandWorker() int {
+func radioBandWorker(radio bool) int {
 	if runtime.GOOS != "android" || os.Geteuid() != 0 {
 		return 1
 	}
@@ -84,11 +90,11 @@ func radioBandWorker() int {
 	if radioPlatform(ctx, androidRadioCmd) != "qualcomm" {
 		return 1
 	}
-	r := qmibands.Inspect(ctx)
-	raw, err := json.Marshal(radioBandReport{
-		Hardware: r.Hardware, LTE: r.LTE, NR: r.NR, Policy: r.Policy,
-		LTEPolicy: r.LTEPolicy, SAPolicy: r.SAPolicy, NSAPolicy: r.NSAPolicy,
-	})
+	r := qmibands.InspectDual(ctx, radio)
+	if !r.Valid() {
+		return 1
+	}
+	raw, err := json.Marshal(r)
 	if err != nil {
 		return 1
 	}
@@ -98,45 +104,38 @@ func radioBandWorker() int {
 	return 0
 }
 
-func validBandState(s qmibands.State) bool {
-	switch s {
-	case qmibands.Observed, qmibands.Timeout, qmibands.Missing, qmibands.Denied,
-		qmibands.Busy, qmibands.Ambiguous, qmibands.Invalid, qmibands.Unavailable:
-		return true
-	}
-	return false
-}
-
-func validBandNumbers(bands []int, maxBand int) bool {
-	last := 0
-	for _, band := range bands {
-		if band <= last || band > maxBand {
-			return false
-		}
-		last = band
-	}
-	return true
-}
-
 func decodeRadioBands(raw []byte) radioBandReport {
 	var b radioBandReport
-	if len(raw) > 4096 || json.Unmarshal(raw, &b, json.RejectUnknownMembers(true)) != nil ||
-		!validBandState(b.Hardware) || !validBandState(b.Policy) ||
-		!validBandNumbers(b.LTE, 256) || !validBandNumbers(b.NR, 512) ||
-		(b.Hardware == qmibands.Observed) != (len(b.NR)+len(b.LTE) > 0) ||
-		(b.Policy == qmibands.Observed) != (b.LTEPolicy || b.SAPolicy || b.NSAPolicy) ||
-		b.Hardware != qmibands.Observed && b.Policy != qmibands.Unavailable {
+	if len(raw) > maxDualBytes || json.Unmarshal(raw, &b, json.RejectUnknownMembers(true)) != nil {
 		return radioBandReport{Hardware: qmibands.Invalid, Policy: qmibands.Unavailable}
+	}
+	base := qmibands.Report{Hardware: b.Hardware, LTE: b.LTE, NR: b.NR, Policy: b.Policy, LTEPolicy: b.LTEPolicy, SAPolicy: b.SAPolicy, NSAPolicy: b.NSAPolicy}
+	if b.Clients == nil {
+		if len(raw) > 4096 || b.Radio || !base.Valid() {
+			return invalidBands()
+		}
+		return b
+	}
+	if len(b.Clients) != 2 {
+		return invalidBands()
+	}
+	d := qmibands.DualReport{Report: base, Radio: b.Radio, Clients: [2]qmibands.DualClient(b.Clients)}
+	if !d.Valid() {
+		return invalidBands()
 	}
 	return b
 }
 
+func invalidBands() radioBandReport {
+	return radioBandReport{Hardware: qmibands.Invalid, Policy: qmibands.Unavailable}
+}
+
 func collectRadioBands(ctx context.Context, makeCmd func(context.Context) *exec.Cmd) radioBandReport {
-	hard, cancel := context.WithTimeout(ctx, 5500*time.Millisecond)
+	hard, cancel := context.WithTimeout(ctx, 6500*time.Millisecond)
 	defer cancel()
 	cmd := hardenCmd(makeCmd(hard))
 	cmd.WaitDelay = 250 * time.Millisecond
-	out, over, err := safeexec.Capture(hard, cmd, 4096, false)
+	out, over, err := safeexec.Capture(hard, cmd, maxDualBytes, false)
 	if err != nil || over || hard.Err() != nil {
 		b := radioBandReport{Hardware: qmibands.Unavailable, Policy: qmibands.Unavailable}
 		if errors.Is(hard.Err(), context.DeadlineExceeded) {
@@ -144,7 +143,12 @@ func collectRadioBands(ctx context.Context, makeCmd func(context.Context) *exec.
 		}
 		return b
 	}
-	return decodeRadioBands(out)
+	b := decodeRadioBands(out)
+	// The original single report remains bounded even on the shared pipe.
+	if len(out) > 4096 && len(b.Clients) != 2 {
+		return radioBandReport{Hardware: qmibands.Unavailable, Policy: qmibands.Unavailable}
+	}
+	return b
 }
 
 func decodeRadioAccess(raw string, success bool) radioAccess {
@@ -155,7 +159,7 @@ func decodeRadioAccess(raw string, success bool) radioAccess {
 	raw = strings.TrimSuffix(raw, "\n")
 	if !success {
 		switch raw {
-		case "DENIED", "UNSUPPORTED", "LOCKED", "CALL", "CHANGED", "UNCONFIRMED":
+		case "DENIED", "UNSUPPORTED", "LOCKED", "CALL", "CHANGED", "UNCONFIRMED", "LOCATION_OFF", "TIMEOUT":
 			return radioAccess{State: strings.ToLower(raw)}
 		}
 		return unknown
@@ -173,36 +177,77 @@ func decodeRadioAccess(raw string, success bool) radioAccess {
 	return radioAccess{State: "sampled", Slot: slot, RAF: f[2], User: f[3], Carrier: f[4]}
 }
 
-func (s *server) androidAccess(parent context.Context) radioAccess {
+func (s *server) androidAccess(parent context.Context, radio bool) radioAccess {
+	mode := ""
+	if radio {
+		mode = "cells"
+	}
+	return decodeRadioAccess(s.androidPolicyFrame(parent, mode))
+}
+
+func (s *server) androidPolicyFrame(parent context.Context, mode string) (string, bool) {
+	if mode != "" && mode != "slots" && mode != "cells" {
+		return "UNSUPPORTED", false
+	}
 	if runtime.GOOS != "android" || os.Geteuid() != 0 || !usbDexOK(s.surveyDex()) {
-		return radioAccess{State: "unsupported"}
+		return "UNSUPPORTED", false
 	}
 	ctx, done := context.WithTimeout(parent, 4500*time.Millisecond)
 	defer done()
-	cmd := hardenCmd(exec.CommandContext(ctx, "/system/bin/app_process", "/", "io.hnc.applabel.RadioPolicy"))
+	args := []string{"/", "io.hnc.applabel.RadioPolicy"}
+	if mode != "" {
+		args = append(args, mode)
+	}
+	cmd := hardenCmd(exec.CommandContext(ctx, "/system/bin/app_process", args...))
 	cmd.Env = append(hubSanitizedAndroidEnv(), "CLASSPATH="+s.surveyDex())
 	cmd.WaitDelay = 250 * time.Millisecond
 	b, over, err := safeexec.Capture(ctx, cmd, 128, false)
 	if ctx.Err() != nil {
-		return radioAccess{State: "timeout"}
+		return "TIMEOUT", false
 	}
 	if over {
-		return radioAccess{State: "unconfirmed"}
+		return "UNCONFIRMED", false
 	}
 	if err != nil && !onlyRadioExit(err, 1) {
-		return radioAccess{State: "unconfirmed"}
+		return "UNCONFIRMED", false
 	}
-	return decodeRadioAccess(string(b), err == nil)
+	return string(b), err == nil
 }
 
-func (s *server) readRadioCapabilities(ctx context.Context) radioCapabilities {
-	return observeRadioCapabilities(ctx, s.androidAccess, androidRadioCmd, func(ctx context.Context) radioBandReport {
+func (s *server) readRadioCapabilities(ctx context.Context, radio bool) radioCapabilities {
+	access := func(ctx context.Context) radioAccess { return s.androidAccess(ctx, radio) }
+	return gatedRadioSnapshot(ctx, radio, access, androidRadioCmd, func(ctx context.Context) radioBandReport {
+		arg := bandWorkerArg
+		if radio {
+			arg = radioCellWorkerArg
+		}
 		return collectRadioBands(ctx, func(hard context.Context) *exec.Cmd {
-			child := exec.CommandContext(hard, "/proc/self/exe", bandWorkerArg)
+			child := exec.CommandContext(hard, "/proc/self/exe", arg)
 			child.Env = hubSanitizedAndroidEnv()
 			return child
 		})
 	})
+}
+
+// Require the local user to still be idle and unlocked at the end of the
+// modem read. The explicit cells path also rechecks location authorization.
+func gatedRadioSnapshot(ctx context.Context, radio bool, access func(context.Context) radioAccess, read radioTrialCommand, bands func(context.Context) radioBandReport) radioCapabilities {
+	r := observeRadioCapabilities(ctx, access, read, bands)
+	if r.Bands == nil {
+		return r
+	}
+	after := access(ctx)
+	if after != r.Access || ctx.Err() != nil {
+		if after.State == "sampled" {
+			after = radioAccess{State: "changed"}
+		}
+		return radioCapabilities{Access: after, Platform: "unknown"}
+	}
+	if r.Bands.Radio != radio && (len(r.Bands.Clients) != 0 || r.Bands.Hardware == qmibands.Observed) {
+		b := invalidBands()
+		r.Bands = &b
+	}
+	return r
 }
 
 func observeRadioCapabilities(ctx context.Context, access func(context.Context) radioAccess, read radioTrialCommand, bands func(context.Context) radioBandReport) radioCapabilities {
@@ -226,7 +271,15 @@ func (s *server) apiRadioCapabilities(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *server) handleRadioCapabilities(w http.ResponseWriter, r *http.Request) {
-	if !radioRequest(w, r, &struct{}{}) || s.rejectExpiredAction(w, r) {
+	var p struct {
+		Radio jsontext.Value `json:"radio"`
+	}
+	if !radioRequest(w, r, &p) || s.rejectExpiredAction(w, r) {
+		return
+	}
+	cells := string(p.Radio) == "true"
+	if p.Radio != nil && !cells {
+		writeActionResp(w, 400, actionResp{Error: "bad params", Detail: "请明确选择测量范围"})
 		return
 	}
 	fail := func(code int, detail string) {
@@ -247,17 +300,20 @@ func (s *server) handleRadioCapabilities(w http.ResponseWriter, r *http.Request)
 		fail(409, "请先退出模拟模式或确认网络偏好已恢复")
 		return
 	}
-	if time.Now().Before(a.nextCapabilities) {
+	next, read := &a.nextCapabilities, a.capabilitiesHook
+	if cells {
+		next, read = &a.nextCellCapabilities, a.cellCapabilitiesHook
+	}
+	if time.Now().Before(*next) {
 		fail(429, "两次能力核对至少间隔 30 秒")
 		return
 	}
-	read := a.capabilitiesHook
 	if read == nil {
-		read = s.readRadioCapabilities
+		read = func(ctx context.Context) radioCapabilities { return s.readRadioCapabilities(ctx, cells) }
 	}
 	parent, release := httpCommands.acquire()
 	defer release()
-	ctx, done := context.WithTimeout(r.Context(), 14*time.Second)
+	ctx, done := context.WithTimeout(r.Context(), 18*time.Second)
 	defer done()
 	stop := context.AfterFunc(parent, done)
 	defer stop()
@@ -265,7 +321,7 @@ func (s *server) handleRadioCapabilities(w http.ResponseWriter, r *http.Request)
 		fail(409, "服务即将停止")
 		return
 	}
-	a.nextCapabilities = time.Now().Add(30 * time.Second)
+	*next = time.Now().Add(30 * time.Second)
 	result := read(ctx)
 	if ctx.Err() != nil || parent.Err() != nil || s.draining.Load() {
 		fail(503, "本次核对已中断，未采用结果")

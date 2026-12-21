@@ -27,12 +27,14 @@ import android.telephony.NetworkScan;
 import android.telephony.NetworkScanRequest;
 import android.telephony.RadioAccessSpecifier;
 import android.telephony.SubscriptionManager;
+import android.telephony.TelephonyCallback;
 import android.telephony.TelephonyManager;
 import android.telephony.TelephonyScanManager;
 
 import java.io.FileDescriptor;
 import java.lang.reflect.InvocationTargetException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
@@ -85,13 +87,16 @@ public final class RadioSurvey {
         Class<?> at = Class.forName("android.app.ActivityThread");
         Object thread = at.getMethod("systemMain").invoke(null);
         Context context = (Context) at.getMethod("getSystemContext").invoke(thread);
+        String problem = access(context);
+        if (problem != null) return problem;
         Guard guard = new Guard(context);
-        String problem = guard.check();
+        problem = guard.check();
         if (problem != null) return problem;
         TelephonyManager tm = context.getSystemService(TelephonyManager.class);
         if (tm == null) return "UNSUPPORTED";
         tm = tm.createForSubscriptionId(guard.sub);
         if (tm == null || tm.getSubscriptionId() != guard.sub) return "CHANGED";
+        guard.bound = tm;
         final boolean scan = "scan".equals(args[0]);
         final Results results = new Results();
         // The parent holds a private pipe open. EOF means cancel, including
@@ -119,6 +124,7 @@ public final class RadioSurvey {
                     specs, 5, 60, true, 2, new ArrayList<String>());
         }
         NetworkScan handle = null;
+        Passive passive = null;
         try {
             problem = guard.check();
             if (problem != null) return problem;
@@ -134,15 +140,28 @@ public final class RadioSurvey {
                 });
                 if (handle == null) return "UNCONFIRMED";
             } else {
-                tm.requestCellInfoUpdate(direct, new TelephonyManager.CellInfoCallback() {
-                    @Override public void onCellInfo(List<CellInfo> list) {
-                        results.add(list);
-                        results.finish(null);
+                try {
+                    tm.requestCellInfoUpdate(direct, new TelephonyManager.CellInfoCallback() {
+                        @Override public void onCellInfo(List<CellInfo> list) {
+                            results.refresh(list, false);
+                        }
+                        @Override public void onError(int error, Throwable detail) {
+                            results.refreshError();
+                        }
+                    });
+                } catch (NullPointerException failure) {
+                    // An Android 16 app_process wrapper may have no application
+                    // context. Do not retry the request or change its attribution.
+                    if (Build.VERSION.SDK_INT != 36 || failure.getCause() != null
+                            || !sameCaller(context)) throw failure;
+                    problem = guard.check();
+                    if (problem != null) return problem;
+                    if (results.cancelled || parentGone()) return "CANCELLED";
+                    if (results.switchToListener()) {
+                        passive = new Passive(results);
+                        passive.listen(tm, direct);
                     }
-                    @Override public void onError(int error, Throwable detail) {
-                        results.finish("FAILED");
-                    }
-                });
+                }
             }
             while (!results.terminal && !results.cancelled) {
                 long left = results.until - SystemClock.elapsedRealtime();
@@ -163,7 +182,48 @@ public final class RadioSurvey {
             return results.report(args[0], guard.slot);
         } finally {
             if (handle != null) results.stop(handle);
+            if (passive != null) passive.close(tm);
         }
+    }
+
+    private static boolean sameCaller(Context context) {
+        String pkg = context.getOpPackageName();
+        Context app = context.getApplicationContext();
+        return pkg != null && !pkg.isEmpty() && (app == null || pkg.equals(app.getOpPackageName()));
+    }
+
+    // Refer to the API 31+ listener and API 33+ registration overload only
+    // inside this Android 16 fallback, so the normal Android 11 path still loads.
+    private static final class Passive {
+        private static final class Listener extends TelephonyCallback implements TelephonyCallback.CellInfoListener {
+            final Results results;
+            Listener(Results r) { results = r; }
+            @Override public void onCellInfoChanged(List<CellInfo> list) {
+                results.refresh(list, true);
+            }
+        }
+        private final Listener listener;
+        Passive(Results results) { listener = new Listener(results); }
+        void listen(TelephonyManager phone, Executor executor) {
+            phone.registerTelephonyCallback(TelephonyManager.INCLUDE_LOCATION_DATA_FINE, executor, listener);
+        }
+        void close(TelephonyManager phone) { phone.unregisterTelephonyCallback(listener); }
+    }
+
+    private static String access(Context context) throws Exception {
+        UserManager users = context.getSystemService(UserManager.class);
+        KeyguardManager keyguard = context.getSystemService(KeyguardManager.class);
+        LocationManager location = context.getSystemService(LocationManager.class);
+        TelecomManager calls = context.getSystemService(TelecomManager.class);
+        if (users == null || keyguard == null || location == null || calls == null) return "UNSUPPORTED";
+        if (!Integer.valueOf(0).equals(ActivityManager.class.getMethod("getCurrentUser").invoke(null))
+                || !users.isUserUnlocked() || keyguard.isDeviceLocked()
+                || keyguard.isKeyguardLocked()) return "LOCKED";
+        if (!location.isLocationEnabled()) return "LOCATION_OFF";
+        if (context.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION)
+                != PackageManager.PERMISSION_GRANTED) return "DENIED";
+        if (calls.isInCall()) return "CALL";
+        return null;
     }
 
     // Only the device owner on an unlocked phone. Recheck the active
@@ -171,28 +231,35 @@ public final class RadioSurvey {
     private static final class Guard {
         final Context context;
         final int sub, slot;
+        final int[] service;
+        TelephonyManager bound;
 
-        Guard(Context c) {
+        Guard(Context c) throws Exception {
             context = c;
-            sub = SubscriptionManager.getActiveDataSubscriptionId();
-            slot = SubscriptionManager.getSlotIndex(sub);
+            int active = SubscriptionManager.getActiveDataSubscriptionId();
+            // A missing public subscription cache may have a service answer.
+            // Never switch sources mid-measurement or on a permission error.
+            service = RadioPolicy.activeServiceIds(active);
+            if (service != null) {
+                slot = service[2];
+                sub = service[slot];
+            } else {
+                sub = active;
+                slot = sub > 0 && sub < Integer.MAX_VALUE ? SubscriptionManager.getSlotIndex(sub) : -1;
+            }
         }
 
         String check() throws Exception {
-            UserManager users = context.getSystemService(UserManager.class);
-            KeyguardManager keyguard = context.getSystemService(KeyguardManager.class);
-            LocationManager location = context.getSystemService(LocationManager.class);
-            TelecomManager calls = context.getSystemService(TelecomManager.class);
-            if (users == null || keyguard == null || location == null || calls == null) return "UNSUPPORTED";
-            if (!Integer.valueOf(0).equals(ActivityManager.class.getMethod("getCurrentUser").invoke(null))
-                    || !users.isUserUnlocked() || keyguard.isDeviceLocked()
-                    || keyguard.isKeyguardLocked()) return "LOCKED";
-            if (!location.isLocationEnabled()) return "LOCATION_OFF";
-            if (context.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION)
-                    != PackageManager.PERMISSION_GRANTED) return "DENIED";
-            if (calls.isInCall()) return "CALL";
-            if (sub <= 0 || sub == Integer.MAX_VALUE || slot < 0 || slot > 1
-                    || SubscriptionManager.getActiveDataSubscriptionId() != sub
+            String problem = access(context);
+            if (problem != null) return problem;
+            if (sub < 0 || (sub == 0 && service == null) || sub == Integer.MAX_VALUE ||
+                    slot < 0 || slot > 1 ||
+                    (bound != null && bound.getSubscriptionId() != sub)) return "CHANGED";
+            if (service != null) {
+                if (!Arrays.equals(service, RadioPolicy.serviceIds())) return "CHANGED";
+                return access(context);
+            }
+            if (SubscriptionManager.getActiveDataSubscriptionId() != sub
                     || SubscriptionManager.getSlotIndex(sub) != slot) return "CHANGED";
             return null;
         }
@@ -203,7 +270,7 @@ public final class RadioSurvey {
         final CountDownLatch done = new CountDownLatch(1);
         final StringBuilder rows = new StringBuilder();
         volatile boolean terminal, cancelled;
-        boolean stopping;
+        boolean stopping, listening;
         long start, until, finishedAt;
         String error;
         int count, ignored;
@@ -211,6 +278,40 @@ public final class RadioSurvey {
         synchronized void begin(boolean scan) {
             start = SystemClock.elapsedRealtime();
             until = start + (scan ? 15000 : 6000);
+        }
+
+        synchronized boolean switchToListener() {
+            if (terminal || cancelled || SystemClock.elapsedRealtime() >= until) return false;
+            listening = true;
+            return true;
+        }
+
+        synchronized void refreshError() {
+            if (!listening) finish("FAILED");
+        }
+
+        synchronized void refresh(List<CellInfo> list, boolean passive) {
+            if (terminal || cancelled || passive != listening) return;
+            if (passive && list != null) {
+                // Registration may immediately replay stale cache. Keep the
+                // original deadline and await an in-window LTE/NR observation.
+                boolean fresh = false;
+                long now = SystemClock.elapsedRealtime();
+                try {
+                    for (int i = 0; i < Math.min(64, list.size()); i++) {
+                        CellInfo info = list.get(i);
+                        if (!(info instanceof CellInfoNr || info instanceof CellInfoLte)) continue;
+                        long stamp = info.getTimestampMillis();
+                        if (stamp >= start && stamp <= now) { fresh = true; break; }
+                    }
+                } catch (RuntimeException | LinkageError malformed) {
+                    finish("FAILED");
+                    return;
+                }
+                if (!fresh) return;
+            }
+            add(list);
+            finish(null);
         }
 
         void cancel() {

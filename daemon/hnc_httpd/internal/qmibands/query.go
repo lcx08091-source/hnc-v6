@@ -32,10 +32,13 @@ const (
 // selection policy. NAS replies refer to an unbound client, not a SIM slot.
 // Presence only means that a recognized, nonempty bitmap was returned.
 type Report struct {
-	Hardware                       State
-	LTE, NR                        []int
-	Policy                         State
-	LTEPolicy, SAPolicy, NSAPolicy bool
+	Hardware  State `json:"hardware"`
+	LTE       []int `json:"lte"`
+	NR        []int `json:"nr"`
+	Policy    State `json:"policy"`
+	LTEPolicy bool  `json:"lte_policy"`
+	SAPolicy  bool  `json:"sa_policy"`
+	NSAPolicy bool  `json:"nsa_policy"`
 }
 
 const (
@@ -43,6 +46,11 @@ const (
 	nas         uint32 = 3
 	getBands    uint16 = 0x45
 	getPolicy   uint16 = 0x34
+	getMessages uint16 = 0x1e
+	bindNAS     uint16 = 0x45
+	getCells    uint16 = 0x43
+	getLTELock  uint16 = 0xd7
+	getNRLock   uint16 = 0x10f
 	maxDatagram        = 8192
 )
 
@@ -147,19 +155,25 @@ func receive(ctx context.Context, conn transport) (endpoint, []byte, error) {
 // be unique, remote, and (for NAS) on the same node but a distinct port.
 // Linux QRTR replaces a service registered at an occupied node and port.
 func readService(ctx context.Context, open func() (transport, error), service uint32, dmsPeer endpoint) (map[byte][]byte, endpoint, error) {
+	if service == dms {
+		return readGET(ctx, open, dms, getBands, endpoint{}, endpoint{})
+	}
+	return readGET(ctx, open, service, getPolicy, dmsPeer, endpoint{})
+}
+
+// This path only accepts empty GETs. In particular,
+// neither a supported-message bit nor any user input becomes a command.
+func readGET(ctx context.Context, open func() (transport, error), service uint32, msg uint16, dmsPeer, nasPeer endpoint) (map[byte][]byte, endpoint, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, endpoint{}, err
 	}
-	var msg uint16
-	switch service {
-	case dms:
-		msg = getBands
-	case nas:
-		if dmsPeer.port == 0 {
+	if service == nas && dmsPeer.port != 0 {
+		switch msg {
+		case getPolicy, getMessages:
+		default:
 			return nil, endpoint{}, errMalformed
 		}
-		msg = getPolicy
-	default:
+	} else if service != dms || msg != getBands {
 		return nil, endpoint{}, errMalformed
 	}
 	conn, err := open()
@@ -167,24 +181,32 @@ func readService(ctx context.Context, open func() (transport, error), service ui
 		return nil, endpoint{}, err
 	}
 	defer conn.close()
+	peer, err := discover(ctx, conn, service, dmsPeer, nasPeer)
+	if err != nil {
+		return nil, endpoint{}, err
+	}
+	values, err := exchange(ctx, conn, peer, service, msg, -1)
+	return values, peer, err
+}
+func discover(ctx context.Context, conn transport, service uint32, dmsPeer, nasPeer endpoint) (endpoint, error) {
 	ns := endpoint{conn.localNode(), controlPort}
 	var lookup [20]byte
 	binary.LittleEndian.PutUint32(lookup[:], newLookup)
 	binary.LittleEndian.PutUint32(lookup[4:], service)
 	if err := ctx.Err(); err != nil {
-		return nil, endpoint{}, err
+		return endpoint{}, err
 	}
-	if err = conn.send(ns, lookup[:]); err != nil {
-		return nil, endpoint{}, err
+	if err := conn.send(ns, lookup[:]); err != nil {
+		return endpoint{}, err
 	}
 	var target endpoint
 	for {
 		addr, b, err := receive(ctx, conn)
 		if err != nil {
-			return nil, endpoint{}, err
+			return endpoint{}, err
 		}
 		if addr != ns || len(b) != 20 || binary.LittleEndian.Uint32(b) != newServer {
-			return nil, endpoint{}, errMalformed
+			return endpoint{}, errMalformed
 		}
 		id := binary.LittleEndian.Uint32(b[4:])
 		instance := binary.LittleEndian.Uint32(b[8:])
@@ -194,36 +216,51 @@ func readService(ctx context.Context, open func() (transport, error), service ui
 		}
 		if id != service || srv.node == ^uint32(0) || srv.port == 0 || srv.port >= controlPort ||
 			srv.port == controlPortV2 || srv.port == controlPortLegacy {
-			return nil, endpoint{}, errMalformed
+			return endpoint{}, errMalformed
 		}
 		if srv.node == ns.node || target.port != 0 || service == nas && (srv.node != dmsPeer.node || srv == dmsPeer) {
-			return nil, endpoint{}, errAmbiguous
+			return endpoint{}, errAmbiguous
 		}
 		target = srv
 	}
 	if target.port == 0 {
-		return nil, endpoint{}, errMissing
+		return endpoint{}, errMissing
 	}
-	// One GET with no input TLVs. Never retry a failed or late transaction.
-	var req [7]byte
+	if service == nas && nasPeer.port != 0 && nasPeer != target {
+		return endpoint{}, errAmbiguous
+	}
+	return target, nil
+}
+
+// Fixed GETs and a client-local subscription association only. No NAS SET.
+func exchange(ctx context.Context, conn transport, target endpoint, service uint32, msg uint16, sub int) (map[byte][]byte, error) {
+	var req []byte
+	switch {
+	case service == nas && msg == bindNAS && (sub == 0 || sub == 1):
+		req = []byte{0, 0, 0, 0, 0, 4, 0, 1, 1, 0, byte(sub)}
+	case service == nas && sub == -1 && (msg == getPolicy || msg == getMessages || msg == getCells || msg == getLTELock || msg == getNRLock),
+		service == dms && sub == -1 && msg == getBands:
+		req = make([]byte, 7)
+	default:
+		return nil, errMalformed
+	}
 	transaction := newTransaction()
 	binary.LittleEndian.PutUint16(req[1:], transaction)
 	binary.LittleEndian.PutUint16(req[3:], msg)
 	if err := ctx.Err(); err != nil {
-		return nil, endpoint{}, err
+		return nil, err
 	}
-	if err := conn.send(target, req[:]); err != nil {
-		return nil, endpoint{}, err
+	if err := conn.send(target, req); err != nil {
+		return nil, err
 	}
 	addr, data, err := receive(ctx, conn)
 	if err != nil {
-		return nil, endpoint{}, err
+		return nil, err
 	}
 	if addr != target {
-		return nil, endpoint{}, errMalformed
+		return nil, errMalformed
 	}
-	values, err := response(data, msg, transaction)
-	return values, target, err
+	return response(data, msg, transaction)
 }
 
 func response(b []byte, msg, transaction uint16) (map[byte][]byte, error) {
@@ -252,6 +289,9 @@ func response(b []byte, msg, transaction uint16) (map[byte][]byte, error) {
 	if status != 0 || code != 0 {
 		if status == 1 && code == 5 {
 			return nil, errBusy
+		}
+		if status == 1 && code == 82 {
+			return nil, syscall.EACCES
 		}
 		return nil, errRejected
 	}

@@ -13,17 +13,19 @@ import (
 // No location-bearing responses on the tethered LAN. The authenticated local
 // user explicitly starts every assessment. Closing the request cancels sampling.
 type radioAPIState struct {
-	survey           radioSurvey
-	nextCapabilities time.Time
-	capabilitiesHook func(context.Context) radioCapabilities
-	quality          radioQualityHistory
-	nextQuality      time.Time
-	qualityHook      func(context.Context) (radioQualityResult, error)
-	assessmentMu     sync.Mutex
-	nextAssessment   time.Time
-	preferenceMu     sync.Mutex
-	assessHook       func(context.Context) (radioAssessment, error)
-	preferenceHook   func(context.Context, string, string) (radioPreferenceStatus, error)
+	survey               radioSurvey
+	nextCapabilities     time.Time
+	nextCellCapabilities time.Time
+	cellCapabilitiesHook func(context.Context) radioCapabilities
+	capabilitiesHook     func(context.Context) radioCapabilities
+	quality              radioQualityHistory
+	nextQuality          time.Time
+	qualityHook          func(context.Context) (radioQualityResult, error)
+	assessmentMu         sync.Mutex
+	nextAssessment       time.Time
+	preferenceMu         sync.Mutex
+	assessHook           func(context.Context) (radioAssessment, error)
+	preferenceHook       func(context.Context, string, string) (radioPreferenceStatus, error)
 }
 
 func radioRequest(w http.ResponseWriter, r *http.Request, p any) bool {
