@@ -1,7 +1,10 @@
 // Host-side build fixture, never included in the HNC helper or Android module.
 package io.hnc.avd;
 
+import android.app.KeyguardManager;
 import android.content.Context;
+import android.os.Looper;
+import android.os.UserManager;
 import android.os.Build;
 import android.os.IBinder;
 import android.telephony.SubscriptionManager;
@@ -64,6 +67,36 @@ public final class PolicyProbe {
         inspectSubscription(false);
     }
 
+    // AVD startup only. wm dismiss-keyguard can return before SystemUI
+    // finishes starting. Never treat a missing service as proof of unlock.
+    @SuppressWarnings("deprecation")
+    private static String ownerState() throws Exception {
+        if (Looper.getMainLooper() == null) Looper.prepareMainLooper();
+        Class<?> at = Class.forName("android.app.ActivityThread");
+        Object thread = at.getMethod("systemMain").invoke(null);
+        Context context = (Context)at.getMethod("getSystemContext").invoke(thread);
+        UserManager users = context.getSystemService(UserManager.class);
+        if (users == null || !users.isSystemUser() || !users.isUserUnlocked()) return "user_wait";
+        boolean owner = Build.VERSION.SDK_INT >= 31 ? users.isUserForeground()
+                : Integer.valueOf(0).equals(Class.forName("android.app.ActivityManager")
+                        .getMethod("getCurrentUser").invoke(null));
+        if (!owner) return "user_wait";
+        KeyguardManager guard;
+        try {
+            guard = context.getSystemService(KeyguardManager.class);
+        } catch (IllegalStateException ex) {
+            // Android 17 app_process may initialize the window service before
+            // an unavailable animation scale throws. Still require both checks.
+            if (Build.VERSION.SDK_INT != 37 ||
+                    !"ApplicationSharedMemory not initialized".equals(ex.getMessage())) throw ex;
+            guard = context.getSystemService(KeyguardManager.class);
+        }
+        if (guard == null) return "user_wait";
+        if (guard.isDeviceLocked()) return "device_locked";
+        if (guard.isKeyguardLocked()) return "keyguard_locked";
+        return "selected";
+    }
+
     // The virtual SIM can be LOADED before Android selects a data subscription.
     // Wait on the OS only, without running HNC or changing the default SIM.
     private static void inspectSubscription(boolean readiness) throws Exception {
@@ -78,7 +111,7 @@ public final class PolicyProbe {
         int id = slotId(type, cards, 0);
         if (readiness) {
             System.out.println(id >= 0 && id != Integer.MAX_VALUE && active == id && preferred == id
-                    ? "selected" : "waiting");
+                    ? ownerState() : "waiting");
             return;
         }
         System.out.println("service active=" + kind(active) + " preferred=" + kind(preferred)

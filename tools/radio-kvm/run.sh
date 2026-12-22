@@ -113,19 +113,24 @@ device shell "chmod 400 $p/bin/hnc_applabel.dex $p/probe.dex && chmod 700 $p/hnc
 deadline=$((SECONDS+60))
 stable=0
 until (( stable == 2 )); do
-  if [[ $(device shell "HNC_KVM=test CLASSPATH=$p/probe.dex app_process / io.hnc.avd.PolicyProbe ready") == selected ]]; then
-    stable=$((stable+1))
-  else
-    stable=0
-  fi
+  state=$(device shell "HNC_KVM=test CLASSPATH=$p/probe.dex app_process / io.hnc.avd.PolicyProbe ready")
+  case "$state" in
+    selected) stable=$((stable+1)) ;;
+    device_locked|keyguard_locked)
+      echo "Guest startup: $state"
+      stable=0
+      our_avd
+      device shell input keyevent KEYCODE_WAKEUP
+      device shell wm dismiss-keyguard ;;
+    waiting|user_wait) stable=0; echo "Guest startup: $state" ;;
+    *) echo 'Cannot check guest readiness' >&2; exit 5 ;;
+  esac
   if (( SECONDS >= deadline )); then break; fi
   if (( stable < 2 )); then sleep 2; fi
 done
-echo "Virtual data SIM consecutive selections: $stable"
+echo "Virtual data SIM and unlocked owner consecutive checks: $stable"
 our_avd
 ready
-device shell wm dismiss-keyguard
-sleep 2
 rc=0
 timeout 120 adb -s emulator-5578 shell \
   "cd $p && HNC_TEST_API=$api TMPDIR=$p ./hnc.test -test.v -test.run '^TestRadioAVDReadOnly$' -test.timeout=90s" \
@@ -136,6 +141,7 @@ for mode in slots default; do
   device shell "cd $p && HNC_KVM=test CLASSPATH=$p/probe.dex:$p/bin/hnc_applabel.dex app_process / io.hnc.avd.PolicyProbe $mode"
 done
 if (( rc )); then exit "$rc"; fi
+(( stable == 2 )) || { echo "Guest never confirmed two unlocked snapshots" >&2; exit 5; }
 grep -q '^--- PASS: TestRadioAVDReadOnly ' "$lab/result.txt"
 
 # The AOSP guest has no root manager. Redirect only the scratch directory

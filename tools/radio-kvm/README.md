@@ -26,3 +26,6 @@ bash tools/radio-kvm/run.sh 37.2 "$PWD/out/kvm"
 运行器使用空闲端口 5071、5578、5579 及全新临时 AVD。模拟器启动使用 -accel on，禁用快照。只在确认模拟器名称、平台和虚拟硬件后启动调试 Root。按版本调用电话服务与 Java 助手，并通过 httptest 调用实际偏好处理器。该项不检查浏览器、网络鉴权、第二张实体 SIM 或厂商基带。应用的命令、助手与请求超时不变。
 
 [GitHub 官方运行器说明](https://docs.github.com/en/actions/reference/runners/github-hosted-runners#supported-runners-and-hardware-resources) · [Android 加速检查](https://developer.android.com/studio/run/emulator-acceleration)
+
+
+模拟器首次启动可能先报告 SIM 就绪，随后才显示锁屏。在独立的诊断进程内，连续两次确认活动卡、默认卡及前台机主已解锁，才算完成准备。只对当前新建的 AVD 唤醒和请求关闭无密码锁屏。60 秒内准备未完成则保留失败结果。HNC 本身的读取只测一次，不重试、不改变超时或解锁条件。
