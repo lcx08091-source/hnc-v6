@@ -25,8 +25,10 @@ func TestRadioAVDReadOnly(t *testing.T) {
 	}
 	api := prop("ro.build.version.sdk")
 	level, parseErr := strconv.Atoi(api)
+	boot := prop("ro.boot.qemu")
+	qemu := boot == "1" || (level <= 30 && boot == "" && prop("ro.kernel.qemu") == "1")
 	if os.Geteuid() != 0 || os.Getenv("HNC_TEST_API") != api || parseErr != nil || level < 29 || level > 37 ||
-		prop("ro.hardware") != "ranchu" || prop("ro.boot.qemu") != "1" || prop("ro.product.cpu.abi") != "x86_64" {
+		prop("ro.hardware") != "ranchu" || !qemu || prop("ro.product.cpu.abi") != "x86_64" {
 		t.Fatal("requires a dedicated API 29–37 AOSP emulator")
 	}
 	const dir = "/data/local/tmp/hnc-kvm"

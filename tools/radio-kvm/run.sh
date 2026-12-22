@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Disposable Linux CI only. No physical target selection, no software fallback.
-set -euo pipefail
+set -Eeuo pipefail
+trap 'echo "KVM stage failed at line $LINENO" >&2' ERR
 sdk="${ANDROID_HOME:?Android SDK required}"
 unset ANDROID_I_WANT_MY_TCG
 emulator="$sdk/emulator/emulator"
@@ -53,10 +54,20 @@ pid=$!
 timeout 180 adb -s emulator-5578 wait-for-device
 our_avd
 guest_ok() {
-  [[ $(device shell getprop ro.build.version.sdk) == "$api" ]] &&
-  [[ $(device shell getprop ro.boot.qemu) == 1 ]] &&
-  [[ $(device shell getprop ro.hardware) == ranchu ]] &&
-  [[ $(device shell getprop ro.product.cpu.abi) == x86_64 ]]
+  local boot kernel
+  boot=$(device shell getprop ro.boot.qemu)
+  kernel=$(device shell getprop ro.kernel.qemu)
+  [[ $(device shell getprop ro.build.version.sdk) == "$api" ]] || { echo "unexpected guest API"; return 1; }
+  [[ $(device shell getprop ro.hardware) == ranchu ]] || { echo "unexpected guest hardware"; return 1; }
+  [[ $(device shell getprop ro.product.cpu.abi) == x86_64 ]] || { echo "unexpected guest ABI"; return 1; }
+  if [[ $boot == 1 ]]; then
+    echo "guest check: boot QEMU flag"
+  elif [[ $api -le 30 && -z $boot && $kernel == 1 ]]; then
+    echo "guest check: legacy kernel QEMU flag"
+  else
+    echo "QEMU proof missing"
+    return 1
+  fi
 }
 guest_ok
 device root
