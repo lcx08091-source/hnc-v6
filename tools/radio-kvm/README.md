@@ -1,10 +1,10 @@
 # HNC Android 加速只读复核
 
-这个手动工作流用来复核两个问题。原有时限下，HNC 能否读到虚拟 SIM 的用户偏好，前端所用的处理器能否返回与系统按槽命令一致的结果。
+这个独立工作流用来复核两个问题。原有时限下，HNC 能否读到虚拟 SIM 的用户偏好，前端所用的处理器能否返回与系统按槽命令一致的结果。
 
 ## 在 GitHub 上运行
 
-GitHub 托管的 Linux 标准运行器支持 Android 硬件加速，实际以任务内的 KVM 检查为准。工作流名为 HNC Android KVM read-only，仅接受 workflow_dispatch。GitHub 要求工作流文件已在默认分支上，待测分支也要包含相应脚本和测试。默认分支合入需要单独评审。仓库原有的 build.yml 还会响应 main 推送，可能触发构建和发布。本工作流只有 contents 读取权限，没有发布步骤。实际运行可能计入 Actions 用量。
+GitHub 托管的 Linux 标准运行器支持 Android 硬件加速，实际以任务内的 KVM 检查为准。工作流名为 HNC Android KVM read-only，在专用分支 `codex/kvm-readonly` 推送且提交说明包含 `[kvm-check]` 时运行。手动入口 workflow_dispatch 另需默认分支上已有工作流。仓库原有的 build.yml 还会响应 main 推送，可能触发构建和发布。本工作流只有 contents 读取权限，没有发布步骤。实际运行可能计入 Actions 用量。
 
 作业在两台临时 Ubuntu 24.04 运行器上分别测试 API 36 和 API 37。缺少 KVM、模拟器未启用加速、电话服务未就绪、助手未确认、首槽数据冲突或未真正执行测试都会报错。使用 AOSP 默认镜像，只读检查用户偏好。不会发送切换、锁频、解锁或扫描命令。测试不会授予任何机型写入权限。
 

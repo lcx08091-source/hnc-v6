@@ -72,11 +72,13 @@ ready() {
 deadline=$((SECONDS+300))
 until ready; do
   if ! kill -0 "$pid" || (( SECONDS >= deadline )); then
+    device shell 'getprop sys.boot_completed; service check phone; service check isub' || true
     echo "Android $api did not register both phone and isub" >&2
     exit 4
   fi
   sleep 4
 done
+echo "API $api boot complete, phone and isub available"
 device shell input keyevent KEYCODE_WAKEUP
 device shell wm dismiss-keyguard
 p=/data/local/tmp/hnc-kvm
@@ -86,6 +88,7 @@ device push "$out/hnc.test" "$p/hnc.test"
 device shell "chmod 400 $p/bin/hnc_applabel.dex && chmod 700 $p/hnc.test"
 our_avd
 ready
+device shell wm dismiss-keyguard
 timeout 120 adb -s emulator-5578 shell \
   "cd $p && HNC_TEST_API=$api TMPDIR=$p ./hnc.test -test.v -test.run '^TestRadioAVDReadOnly$' -test.timeout=90s" \
   | tee "$lab/result.txt"

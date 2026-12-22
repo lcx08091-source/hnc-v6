@@ -1,11 +1,15 @@
 name: HNC Android KVM read-only
-on: workflow_dispatch
+on:
+  push:
+    branches: [codex/kvm-readonly]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
   radio:
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[kvm-check]')
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     strategy:
@@ -19,6 +23,7 @@ jobs:
     steps:
       - name: Check runner hardware and grant only this job user access
         run: |
+          echo "$ANDROID_HOME/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
           test -c /dev/kvm || { echo "No KVM on this runner"; exit 3; }
           if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
             if ! command -v setfacl >/dev/null; then sudo apt-get install -y acl; fi
