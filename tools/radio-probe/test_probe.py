@@ -38,10 +38,10 @@ case "${0##*/}" in
   shift
   case "$1" in
     getprop|app_process) exec "$@" ;;
-    "$BOX"/private/hnc-radio-v63.????????/labreader)
+    "$BOX"/private/hnc-radio-v64.????????/labreader)
      [ -x "$1" ] && [ "$#" = 1 ] || exit 4
      touch "$BOX/ran"
-     echo "${SUMMARY:-Q63 EE? BE?}"
+     echo "${SUMMARY:-Q64 EE? 0 0 BE? 15 0}"
      exit "${FAIL_READER:-0}" ;;
     *) exit 5 ;;
   esac ;;
@@ -88,8 +88,15 @@ def verify(shell, source):
         check('制式回执异常', 2, reader=False, FRAME='HNC-POLICY-1 1 PRIVATE LTE_NR LTE')
         check('本轮结果已丢弃', 2, REMAP='1')
         check('失败或超时', 2, FAIL_READER='124', SUMMARY='PRIVATE')
-        check('高通回执未确认', 2, SUMMARY='Q63 EE? BE?\nPRIVATE')
-        check('两次不同', SUMMARY='Q63 D?? ???')
+        check('高通回执未确认', 2, SUMMARY='Q64 EE? 0 0 BE? 15 0\nPRIVATE')
+        check('两次不同', SUMMARY='Q64 D?? 0 0 ??? 0 0')
+        assert '15 个可比频段全部一致' in output
+        result = check('共核对 15 个频段，1 个不同', SUMMARY='Q64 BEA 15 1 BE? 0 0')
+        assert '两次仅有成功回执，锁状态未知' in result and '无法比较' in result
+        for malformed in ('Q63 EE? BE?', 'Q64 BEA 15 0 B?? 15 16', 'Q64 EE? 2 0 D?? 0 0',
+                          'Q64 B?? 40 1 D?? 0 0', 'Q64 B?? 01 1 BEA 15 0',
+                          'Q64 B?? 15 1 BEA 15 PRIVATE', 'Q64 B?? 15 1 BEA 15 -1'):
+            check('高通回执未确认', 2, SUMMARY=malformed)
         for tag in ('L', 'R'):
             prefix, payload = body.split('#@' + tag + ' ', 1)
             script.write_text(prefix + '#@' + tag + ' ' + ('A' if payload[0] != 'A' else 'B') + payload[1:])

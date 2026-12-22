@@ -177,6 +177,8 @@
           ['unknown', 'locked', 'empty'].indexOf(v.lte_lock) < 0 ||
           ['unknown', 'locked', 'unlocked'].indexOf(v.nr_lock) < 0 ||
           ['lte_nr', 'lte', 'nr', 'other', 'unknown'].indexOf(v.mode) < 0) incomplete();
+      if (v.lte_conflict !== undefined && typeof v.lte_conflict !== 'boolean') incomplete();
+      if (v.lte_conflict && (v.binding !== 'observed' || v.lte !== undefined || !bands.lte.length)) incomplete();
       var count = v.neighbors, hasCount = count !== undefined;
       if (hasCount && (!Number.isInteger(count) || count < 0 || count > 819)) incomplete();
       if (!radio && v.cells !== 'unavailable') incomplete();
@@ -199,7 +201,8 @@
             note('LTE 邻区　' + (hasCount ? count + ' 条候选' : '未返回列表'));
         } else body += note('小区摘要 · ' + reason(v.cells));
       }
-      return '<div class="radio-cells">' + body + selection('LTE', v.lte, bands.lte, false) +
+      return '<div class="radio-cells">' + body +
+        (v.lte_conflict ? note('LTE 新旧字段不一致，已暂停该项预览') : selection('LTE', v.lte, bands.lte, false)) +
         selection('NR SA', v.sa, bands.nr, true) + selection('NR NSA', v.nsa, bands.nr, true) +
         note('锁状态　LTE ' + locks[v.lte_lock] + ' · NR ' + locks[v.nr_lock]) + '</div>';
     }

@@ -142,8 +142,8 @@ grep -q '^--- PASS: TestRadioAVDReadOnly ' "$lab/result.txt"
 # into this job's private area. Never create /data/adb or touch an install.
 our_avd
 guest_ok
-probe="$out/hnc_radio_v63.sh"
-(cd "$out" && sha256sum -c hnc_radio_v63.sh.sha256)
+probe="$out/hnc_radio_v64.sh"
+(cd "$out" && sha256sum -c hnc_radio_v64.sh.sha256)
 [[ $(grep -cx 'PRIVATE_HOME=/data/adb' "$probe") == 1 ]]
 sed "s|^PRIVATE_HOME=/data/adb$|PRIVATE_HOME=$p/private|" "$probe" >"$lab/probe.sh"
 device shell "umask 077 && mkdir $p/private && chmod 700 $p/private"

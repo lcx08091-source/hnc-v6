@@ -1,6 +1,6 @@
 #!/system/bin/sh
 # SPDX-License-Identifier: GPL-3.0-only
-# HNC Radio 6.3 standalone diagnostic. Use the generated file, not this template.
+# HNC Radio 6.4 standalone diagnostic. Use the generated file, not this template.
 set +x
 set +v
 set +e
@@ -19,7 +19,7 @@ case "$#:$1" in
   1:--help) say '直接运行一次即可。建议机主解锁、无通话、不换卡。无需安装模块或开启定位。';exit 0 ;;
   *) stop '参数无效。旧版试切请用原版脚本恢复。' ;;
 esac
-say '== HNC 蜂窝核对 V6.3 · 只读 =='
+say '== HNC 蜂窝核对 V6.4 · 只读 =='
 say '不查询手机号、IMEI、IMSI，不请求小区、定位或扫网。不切网、不锁频、不上传。'
 [ "$(id -u)" = 0 ] || stop '请在本机用 Root 终端运行。'
 command -v timeout >/dev/null 2>&1 || stop '缺少 timeout，停止。'
@@ -67,8 +67,8 @@ extract() {
   if [ ! -f "$0" ] || [ ! -r "$0" ]; then say '请下载完整脚本后用 sh 加文件路径运行，不能粘贴运行。';return 1; fi
   if [ -z "$tempdir" ]; then
     checked_dir "$PRIVATE_HOME" || { say 'Root 私有目录不可用或权限不符，停止载入。';return 1; }
-    scratch=$(mktemp -d "$PRIVATE_HOME/hnc-radio-v63.XXXXXXXX") || { say '无法创建本次临时目录。';return 1; }
-    case "$scratch" in "$PRIVATE_HOME"/hnc-radio-v63.????????) ;; *) return 1 ;; esac
+    scratch=$(mktemp -d "$PRIVATE_HOME/hnc-radio-v64.XXXXXXXX") || { say '无法创建本次临时目录。';return 1; }
+    case "$scratch" in "$PRIVATE_HOME"/hnc-radio-v64.????????) ;; *) return 1 ;; esac
     tempdir=$scratch
     if [ -L "$tempdir" ] || [ "$(stat -c '%u:%a' "$tempdir")" != 0:700 ]; then
       say '临时目录权限检查失败，停止载入。'; return 1
@@ -120,6 +120,13 @@ policy() {
   fi
   case "$mask" in LTE_NR) types='LTE 和 NR' ;; LTE|NR) types=$mask ;; OTHER) types=未含LTE或NR ;; *) stop '未取得可靠制式读数。' ;; esac
 }
+valid_client() {
+  case "$1" in [EBD?][EL?][LUA?]) ;; *) return 1 ;; esac
+  for count in "$2" "$3"; do
+    case "$count" in [0-9]|[1-3][0-9]) ;; *) return 1 ;; esac
+  done
+  case "$1" in B??) [ "$3" -le "$2" ] ;; *) [ "$2 $3" = '0 0' ] ;; esac
+}
 client() {
   case "$2" in
     E??) m='两次一致 · 仅见扩展 LTE 字段' ;;
@@ -128,8 +135,18 @@ client() {
     *) m='缺读或无法比较' ;;
   esac
   case "$2" in ?E?) l=空列表 ;; ?L?) l=报告已锁 ;; *) l=未知 ;; esac
-  case "$2" in ??U) n=报告已解锁 ;; ??L) n=报告已锁 ;; *) n=未知 ;; esac
+  case "$2" in ??A) n=两次仅有成功回执，锁状态未知 ;; ??U) n=报告已解锁 ;; ??L) n=报告已锁 ;; *) n=未知 ;; esac
   say "$1 · 制式和频段配置 $m"
+  case "$2" in
+    B??)
+      if [ "$3" -eq 0 ]; then
+        say '  新旧 LTE 字段 · 缺少有效的共同频段，无法比较'
+      elif [ "$4" -ne 0 ]; then
+        say "  新旧 LTE 字段 · 共核对 $3 个频段，$4 个不同"
+      else
+        say "  新旧 LTE 字段 · $3 个可比频段全部一致"
+      fi ;;
+  esac
   say "  LTE 锁 $l · NR 锁 $n"
 }
 extract policy || stop '无法加载内置助手。'
@@ -148,11 +165,16 @@ case "$hw:$maker:$arch" in
     summary=$(timeout -k 1 12 "$tempdir/labreader") || stop '高通读取失败或超时。'
     policy
     [ "$before" = "$frame" ] || stop '前后读数变化，本轮结果已丢弃。'
-    case "$summary" in 'Q63 '[EBD?][EL?][LU?]' '[EBD?][EL?][LU?]) ;; *) stop '高通回执未确认。' ;; esac
+    # Split only on spaces, with pathname expansion disabled. Reject
+    # unknown, contradictory or surplus fields before printing either row.
     # shellcheck disable=SC2086
     set -- $summary
-    client 主订阅 "$2"
-    client 副订阅 "$3"
+    [ "$#" = 7 ] || stop '高通回执未确认。'
+    [ "$summary" = "Q64 $2 $3 $4 $5 $6 $7" ] || stop '高通回执未确认。'
+    valid_client "$2" "$3" "$4" || stop '高通回执未确认。'
+    valid_client "$5" "$6" "$7" || stop '高通回执未确认。'
+    client 主订阅 "$2" "$3" "$4"
+    client 副订阅 "$5" "$6" "$7"
     say '主副订阅不等于卡号。空列表与未知不能证明已解锁。配置一致不能证明可写或可恢复。'
     ;;
   *) say '本机未确认高通 ARM64 读取条件，仅核对 Android 偏好。' ;;

@@ -37,7 +37,15 @@ func summary(c qmibands.ClientCheck) string {
 	case "locked":
 		nr = "L"
 	}
-	return masks + lte + nr
+	if c.NR == "unknown" && c.NRReceiptOnly {
+		nr = "A"
+	}
+	// Bound the only variable output to the documented NAS band count.
+	n, d := c.ComparedLTE, c.DifferentLTE
+	if masks != "B" || n < 0 || n > 39 || d < 0 || d > n {
+		n, d = 0, 0
+	}
+	return fmt.Sprintf("%s%s%s %d %d", masks, lte, nr, n, d)
 }
 
 func main() {
@@ -50,5 +58,5 @@ func main() {
 	if ctx.Err() != nil {
 		os.Exit(3)
 	}
-	fmt.Printf("Q63 %s %s\n", summary(s[0]), summary(s[1]))
+	fmt.Printf("Q64 %s %s\n", summary(s[0]), summary(s[1]))
 }

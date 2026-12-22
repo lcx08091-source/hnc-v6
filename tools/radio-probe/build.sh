@@ -14,5 +14,5 @@ javac -source 8 -target 8 -encoding UTF-8 -bootclasspath "$jar" -d "$temp/classe
   cd daemon/hnc_httpd
   CGO_ENABLED=0 GOOS=android GOARCH=arm64 GOARM64=v8.0 go build -mod=readonly -buildvcs=false -trimpath -ldflags="-s -w -buildid=" -o "$temp/reader" ./cmd/radiocheck
 )
-python3 tools/radio-probe/pack.py "$temp" "$dest/hnc_radio_v63.sh"
-(cd "$dest" && sha256sum hnc_radio_v63.sh | tee hnc_radio_v63.sh.sha256)
+python3 tools/radio-probe/pack.py "$temp" "$dest/hnc_radio_v64.sh"
+(cd "$dest" && sha256sum hnc_radio_v64.sh | tee hnc_radio_v64.sh.sha256)

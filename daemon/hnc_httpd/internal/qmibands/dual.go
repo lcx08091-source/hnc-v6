@@ -18,17 +18,18 @@ type DualReport struct {
 }
 
 type DualClient struct {
-	Binding    State          `json:"binding"`
-	Mode       string         `json:"mode"`
-	LTE        *BandSelection `json:"lte,omitempty"`
-	SA         *BandSelection `json:"sa,omitempty"`
-	NSA        *BandSelection `json:"nsa,omitempty"`
-	LTELock    string         `json:"lte_lock"`
-	NRLock     string         `json:"nr_lock"`
-	Cells      State          `json:"cells"`
-	Neighbors  *int           `json:"neighbors,omitempty"`
-	LTEServing bool           `json:"lte_serving"`
-	NRServing  bool           `json:"nr_serving"`
+	Binding     State          `json:"binding"`
+	Mode        string         `json:"mode"`
+	LTEConflict bool           `json:"lte_conflict,omitempty"`
+	LTE         *BandSelection `json:"lte,omitempty"`
+	SA          *BandSelection `json:"sa,omitempty"`
+	NSA         *BandSelection `json:"nsa,omitempty"`
+	LTELock     string         `json:"lte_lock"`
+	NRLock      string         `json:"nr_lock"`
+	Cells       State          `json:"cells"`
+	Neighbors   *int           `json:"neighbors,omitempty"`
+	LTEServing  bool           `json:"lte_serving"`
+	NRServing   bool           `json:"nr_serving"`
 }
 
 // BandSelection is absent if the modem did not return a comparable mask.
@@ -59,12 +60,48 @@ func selection(hw []int, mask []byte, size int) *BandSelection {
 	return s
 }
 
+// NAS GET 0x0034, not the DMS capability mask. libqmi 1cad4859,
+// qmi-flags64-nas.h (QmiNasLteBandPreference). B15/16, B22/23 and
+// bits after B43 are reserved, even on hardware with newer bands.
+func legacyLTEBand(b int) bool {
+	return b >= 1 && b <= 14 || b >= 17 && b <= 21 || b >= 24 && b <= 43
+}
+
+// Compare only bands defined in both encodings AND present on this modem.
+// An empty intersection or two unselected projections prove no agreement.
+func compareLTE(hw []int, legacy, extended []byte) (compared, different int) {
+	if len(legacy) != 8 || len(extended) != 32 {
+		return 0, 0
+	}
+	active := false
+	for _, b := range hw {
+		if !legacyLTEBand(b) {
+			continue
+		}
+		i, bit := (b-1)/8, byte(1<<uint((b-1)%8))
+		compared++
+		if (legacy[i]^extended[i])&bit != 0 {
+			different++
+		}
+		active = active || (legacy[i]|extended[i])&bit != 0
+	}
+	if !active {
+		return 0, 0
+	}
+	return compared, different
+}
+
 func (c *DualClient) readPreferences(f map[byte][]byte, hw Report) {
-	mask, extended := f[0x23]
-	if extended {
-		c.LTE = selection(hw.LTE, mask, 32)
-	} else {
-		c.LTE = selection(hw.LTE, f[0x15], 8)
+	c.LTE, c.LTEConflict = nil, false
+	legacy, old := f[0x15]
+	if mask, extended := f[0x23]; extended {
+		_, different := compareLTE(hw.LTE, legacy, mask)
+		c.LTEConflict = different > 0
+		if !c.LTEConflict && (!old || len(legacy) == 8) {
+			c.LTE = selection(hw.LTE, mask, 32)
+		}
+	} else if old && !slices.ContainsFunc(hw.LTE, func(b int) bool { return !legacyLTEBand(b) }) {
+		c.LTE = selection(hw.LTE, legacy, 8)
 	}
 	c.SA = selection(hw.NR, f[0x2c], 64)
 	c.NSA = selection(hw.NR, f[0x2d], 64)
@@ -145,8 +182,11 @@ func inspectDual(parent context.Context, open func() (transport, error), radio b
 	return inspectClients(parent, open, radio, nil)
 }
 
-// The optional observer is in-process only. It never sees cell measurements.
-func inspectClients(parent context.Context, open func() (transport, error), radio bool, observe func(int, map[byte][]byte)) DualReport {
+// Only the policy and NR lock acknowledgments needed by the local probe.
+// Do not pass cell measurements to this in-process observer.
+type clientObserver func(index int, id uint16, fields map[byte][]byte)
+
+func inspectClients(parent context.Context, open func() (transport, error), radio bool, observe clientObserver) DualReport {
 	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 	defer cancel()
 	r := DualReport{Radio: radio}
@@ -202,7 +242,7 @@ func inspectClients(parent context.Context, open func() (transport, error), radi
 	return r
 }
 
-func readClient(parent context.Context, open func() (transport, error), d, n endpoint, sub int, hw Report, listed func(uint16) bool, radio bool, observe func(int, map[byte][]byte)) DualClient {
+func readClient(parent context.Context, open func() (transport, error), d, n endpoint, sub int, hw Report, listed func(uint16) bool, radio bool, observe clientObserver) DualClient {
 	ctx, done := context.WithTimeout(parent, 1500*time.Millisecond)
 	defer done()
 	if ctx.Err() != nil {
@@ -246,7 +286,7 @@ func readClient(parent context.Context, open func() (transport, error), d, n end
 		case getPolicy:
 			c.readPreferences(f, hw)
 			if observe != nil {
-				observe(sub, f)
+				observe(sub, id, f)
 			}
 		case getCells:
 			c.readCells(f)
@@ -254,6 +294,9 @@ func readClient(parent context.Context, open func() (transport, error), d, n end
 			c.LTELock = readLock(id, f)
 		case getNRLock:
 			c.NRLock = readLock(id, f)
+			if observe != nil {
+				observe(sub, id, f)
+			}
 		}
 	}
 	return c
@@ -331,6 +374,9 @@ func (r DualReport) Valid() bool {
 		switch c.NRLock {
 		case "unknown", "unlocked", "locked":
 		default:
+			return false
+		}
+		if c.LTEConflict && (c.LTE != nil || !slices.ContainsFunc(r.LTE, legacyLTEBand)) {
 			return false
 		}
 		if !c.LTE.valid(r.LTE) || !c.SA.valid(r.NR) || !c.NSA.valid(r.NR) {

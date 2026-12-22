@@ -9,9 +9,11 @@ import (
 // ClientCheck is intentionally lossy. Matching policy bytes cannot prove
 // identity, persistence, write access, a clear external lock, or restoration.
 type ClientCheck struct {
-	Masks     State
-	LegacyLTE bool
-	LTE, NR   string
+	Masks                     State
+	LegacyLTE                 bool
+	ComparedLTE, DifferentLTE int
+	NRReceiptOnly             bool
+	LTE, NR                   string
 }
 
 // CheckConsistency is only used by the explicit, one-shot local probe.
@@ -27,9 +29,14 @@ func checkConsistency(ctx context.Context, open func() (transport, error)) [2]Cl
 	}
 	var masks [2][2]trialPolicy
 	var complete [2][2]bool
+	var receipts [2][2]bool
 	var frames [2]DualReport
 	for pass := range frames {
-		frames[pass] = inspectClients(ctx, open, false, func(index int, f map[byte][]byte) {
+		frames[pass] = inspectClients(ctx, open, false, func(index int, id uint16, f map[byte][]byte) {
+			if id == getNRLock {
+				receipts[pass][index] = len(f) == 1 && successfulGET(f)
+				return
+			}
 			v, err := capturePolicy(f)
 			masks[pass][index] = v
 			complete[pass][index] = err == nil
@@ -53,16 +60,22 @@ func checkConsistency(ctx context.Context, open func() (transport, error)) [2]Cl
 		}
 		if x.NRLock == y.NRLock {
 			out[i].NR = x.NRLock
+			out[i].NRReceiptOnly = receipts[0][i] && receipts[1][i]
 		}
 		if !complete[0][i] || !complete[1][i] || x.Mode == "unknown" || y.Mode == "unknown" ||
-			x.LTE == nil || x.SA == nil || x.NSA == nil || y.LTE == nil || y.SA == nil || y.NSA == nil {
+			(x.LTE == nil && !x.LTEConflict) || (y.LTE == nil && !y.LTEConflict) ||
+			x.SA == nil || x.NSA == nil || y.SA == nil || y.NSA == nil {
 			continue
 		}
 		if masks[0][i] != masks[1][i] {
 			out[i].Masks = Ambiguous
 			continue
 		}
-		out[i].LegacyLTE = masks[0][i].HasLegacy
+		p := masks[0][i]
+		out[i].LegacyLTE = p.HasLegacy
+		if p.HasLegacy {
+			out[i].ComparedLTE, out[i].DifferentLTE = compareLTE(a.LTE, p.Legacy[:], p.LTE[:])
+		}
 		out[i].Masks = Observed
 	}
 	return out

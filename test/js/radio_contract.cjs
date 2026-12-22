@@ -51,10 +51,13 @@ func TestWebUIRadioContract(t *testing.T) {
 				primary.Cells, primary.LTEServing, primary.Neighbors = "observed", true, &count
 				secondary.Cells, secondary.NRServing = "observed", true
 			}
-			if in.Mode == "noBind" {
+			if in.Mode == "noBind" || in.Mode == "unboundConflict" {
 				secondary = qmibands.DualClient{Binding:"denied", Mode:"unknown", LTELock:"unknown", NRLock:"unknown",Cells:"unavailable"}
 			}
 			if in.Mode == "reportedLock" { secondary.NRLock = "locked" }
+			if in.Mode == "lteConflict" || in.Mode == "staleLTEPreview" {
+				primary.LTE, primary.LTEConflict = nil, true
+			}
 			return radioCapabilities{
 				Platform:"qualcomm", Access:decodeRadioAccess("HNC-POLICY-1 1 LTE_NR LTE UNKNOWN",true),
 				Bands:&radioBandReport{Hardware:"observed", LTE:[]int{1,3,66}, NR:[]int{1,3,5,8,20,28,38,40,41,66,77,78}, Policy:"observed", LTEPolicy:true, SAPolicy:true, NSAPolicy:true,
@@ -83,7 +86,8 @@ func TestWebUIRadioContract(t *testing.T) {
 				Bands: &radioBandReport{Hardware:"observed", LTE:[]int{1,3,66}, NR:[]int{41,78}, Policy:"observed", LTEPolicy:true, SAPolicy:true},
 			}
 			switch in.Mode {
-			case "dualBands","noBind","badMode","badSubset","badLock","unsolicited","absentMode","badPreview","badScope","oldPreview","reportedLock":
+			case "dualBands","noBind","badMode","badSubset","badLock","unsolicited","absentMode","badPreview","badScope","oldPreview","reportedLock",
+				"lteConflict","staleLTEPreview","mixedConflict","unboundConflict","badConflictType","noHardwareConflict":
 				return dualBands(false)
 			case "unsupported":
 				return radioCapabilities{Platform:"unknown",Access:radioAccess{State:"unsupported"}}
@@ -308,16 +312,28 @@ async function verify(page, html, call) {
       data.body=JSON.stringify(response);
     }
     if (event.op==='capabilities' && data.status===200 &&
-        ['badPreview','badScope','oldPreview'].includes(mode)) {
+        ['badPreview','badScope','oldPreview','staleLTEPreview'].includes(mode)) {
       const response=JSON.parse(data.body), c=response.capabilities;
       if (mode==='oldPreview') delete c.lock_preview;
       if (mode==='badPreview') c.lock_preview.groups[4].bands.push(20);
       if (mode==='badScope') c.lock_preview.mode='write';
+      if (mode==='staleLTEPreview') c.lock_preview.groups.unshift({client:0,family:'lte',bands:[1,3,66]});
       data.body=JSON.stringify(response);
     }
     if (event.op==='capabilities' && data.status===200 &&
-        ['badMode','badSubset','badLock','unsolicited','absentMode','radioMismatch','workerLeak'].includes(mode)) {
+        ['badMode','badSubset','badLock','unsolicited','absentMode','radioMismatch','workerLeak',
+          'mixedConflict','unboundConflict','badConflictType','noHardwareConflict'].includes(mode)) {
       const response=JSON.parse(data.body), bands=response.capabilities.bands;
+      if (mode==='mixedConflict') bands.clients[0].lte_conflict=true;
+      if (mode==='unboundConflict') bands.clients[1].lte_conflict=true;
+      if (mode==='badConflictType') bands.clients[1].lte_conflict='false';
+      if (mode==='noHardwareConflict') {
+        bands.lte=[];
+        bands.lte_policy=false;
+        for (const client of bands.clients) delete client.lte;
+        bands.clients[1].lte_conflict=true;
+        delete response.capabilities.lock_preview;
+      }
       if (mode==='badMode') bands.clients[0].mode='<img>';
       if (mode==='badSubset') bands.clients[1].sa.missing=[2];
       if (mode==='badLock') bands.clients[0].nr_lock='empty';
@@ -648,10 +664,19 @@ async function verify(page, html, call) {
   assert.equal(events.length,n);
   assert.equal(latest().changes,mutations);
   assert(await panel.evaluate(e=>e.scrollWidth<=e.clientWidth+1));
+  await readDual('lteConflict');
+  assert.match(await caps.textContent(),/主订阅 · 制式偏好.*LTE 新旧字段不一致，已暂停该项预览.*NR SA.*12\/12.*副订阅 · 制式偏好.*LTE　3\/3/);
+  assert.deepEqual(await families.locator('option').allTextContents(),
+    ['主订阅 · NR SA','主订阅 · NR NSA','副订阅 · LTE','副订阅 · NR SA','副订阅 · NR NSA']);
+  assert.equal(await chips.count(),12);
+  await families.selectOption('2');
+  assert.deepEqual(await chips.allTextContents(),['B1','B3','B66']);
+  assert.equal(latest().changes,mutations);
   await readDual('oldPreview');
+  assert.doesNotMatch(await caps.textContent(),/LTE 新旧字段不一致/);
   assert.equal(await preview.count(),0);
   assert.match(await caps.textContent(),/主订阅.*NR SA.*12\/12/);
-  for (const variant of ['badPreview','badScope']) {
+  for (const variant of ['badPreview','badScope','staleLTEPreview']) {
     await readDual(variant);
     assert.match(await status.textContent(),/预览与核对结果不一致/);
     assert.equal(await caps.textContent(),'');
@@ -679,7 +704,8 @@ async function verify(page, html, call) {
   assert.match(await caps.textContent(),/开启系统定位/);
   assert.doesNotMatch(await caps.textContent(),/主订阅|卡 [12]/);
   assert(await unavailable('modem'));
-  for (const variant of ['badMode','badSubset','badLock','unsolicited','absentMode']) {
+  for (const variant of ['badMode','badSubset','badLock','unsolicited','absentMode',
+    'mixedConflict','unboundConflict','badConflictType','noHardwareConflict']) {
     await readDual(variant);
     assert.match(await status.textContent(),/核对结果不完整/);
     assert.equal(await caps.textContent(),'');
