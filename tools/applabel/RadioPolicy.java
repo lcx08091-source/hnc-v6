@@ -52,14 +52,18 @@ public final class RadioPolicy {
         byte[] line = (result + "\n").getBytes(StandardCharsets.UTF_8);
         System.out.write(line, 0, line.length);
         System.out.flush();
-        System.exit(result.startsWith("HNC-POLICY-1 ") || result.startsWith("HNC-SLOTS-1 ") ? 0 : 1);
+        System.exit(result.startsWith("HNC-POLICY-1 ") || result.startsWith("HNC-SLOTS-1 ")
+                || result.startsWith("HNC-PREFERRED-1 ") ? 0 : 1);
     }
 
     @SuppressWarnings("deprecation")
     private static String run(String[] args) throws Exception {
         boolean cells = args.length == 1 && "cells".equals(args[0]);
-        boolean slots = args.length == 1 && "slots".equals(args[0]) && Build.VERSION.SDK_INT == 36;
-        if (Build.VERSION.SDK_INT < 33 || (args.length != 0 && !cells && !slots)) return "UNSUPPORTED";
+        int api = Build.VERSION.SDK_INT;
+        boolean legacy = api == 29 || api == 30;
+        boolean slots = args.length == 1 && "slots".equals(args[0]) && (legacy || api == 36);
+        if (api < 29 || (legacy && !slots) || (args.length != 0 && !cells && !slots))
+            return "UNSUPPORTED";
         if (Looper.getMainLooper() == null) Looper.prepareMainLooper();
         Class<?> at = Class.forName("android.app.ActivityThread");
         Object thread = at.getMethod("systemMain").invoke(null);
@@ -70,6 +74,7 @@ public final class RadioPolicy {
         Guard guard = new Guard(context, cells);
         String problem = guard.access();
         if (problem != null) return problem;
+        if (legacy) return legacyPreference(guard, context);
         if (slots) return slotPreferences(guard, context);
         int sub = SubscriptionManager.getActiveDataSubscriptionId();
         TelephonyManager service = context.getSystemService(TelephonyManager.class);
@@ -114,7 +119,7 @@ public final class RadioPolicy {
     // not perform the ordinary ActivityThread.main telephony bootstrap.
     // Only fill this process's missing service lookup, never replace a ROM's.
     private static boolean initializeTelephony() throws ReflectiveOperationException {
-        if (Build.VERSION.SDK_INT != 36 && Build.VERSION.SDK_INT != 37) return false;
+        if (Build.VERSION.SDK_INT < 30 || Build.VERSION.SDK_INT > 37) return false;
         try {
             Class<?> init = Class.forName("android.telephony.TelephonyFrameworkInitializer");
             if (init.getMethod("getTelephonyServiceManager").invoke(null) != null) return false;
@@ -126,6 +131,40 @@ public final class RadioPolicy {
             // Non-AOSP implementation. Preserve the existing checked read path.
             return false;
         }
+    }
+
+    // Q/R expose a preferred mode, not the per-reason USER mask introduced
+    // on S. Keep the two wire formats separate. Never use this as a write
+    // snapshot or substitute the default subscription for the active one.
+    @SuppressWarnings("deprecation")
+    private static String legacyPreference(Guard guard, Context context) throws Exception {
+        int sub = SubscriptionManager.getDefaultDataSubscriptionId();
+        if (sub <= 0 || missing(sub)) return "CHANGED";
+        int slot = SubscriptionManager.getSlotIndex(sub);
+        if (slot < 0 || slot > 1) return "CHANGED";
+        TelephonyManager service = context.getSystemService(TelephonyManager.class);
+        if (service == null || guard.subscriptions == null) return "UNSUPPORTED";
+        TelephonyManager phone = service.createForSubscriptionId(sub);
+        if (phone == null) return "CHANGED";
+        Method getter = TelephonyManager.class.getMethod("getPreferredNetworkTypeBitmask");
+        long value = 0;
+        for (int pass = 0; pass <= 2; pass++) {
+            String problem = guard.access();
+            if (problem != null) return problem;
+            int[] ids = guard.subscriptions.getSubscriptionIds(slot);
+            if (ids == null || ids.length != 1 || ids[0] != sub ||
+                    SubscriptionManager.getSlotIndex(sub) != slot ||
+                    SubscriptionManager.getDefaultDataSubscriptionId() != sub) return "CHANGED";
+            if (Build.VERSION.SDK_INT == 30 && (phone.getSubscriptionId() != sub ||
+                    SubscriptionManager.getActiveDataSubscriptionId() != sub)) return "CHANGED";
+            if (pass == 2) break;
+            long mask = (Long)getter.invoke(phone);
+            if (mask <= 0 || (mask >>> 20) != 0) return "UNCONFIRMED";
+            if (pass == 1 && value != mask) return "CHANGED";
+            value = mask;
+        }
+        String problem = guard.access();
+        return problem == null ? "HNC-PREFERRED-1 " + (slot + 1) + " " + classify(value) : problem;
     }
 
     private static boolean singleModem(TelephonyManager tm) {
@@ -334,9 +373,16 @@ public final class RadioPolicy {
             }
         }
 
-        String access() {
+        private boolean foregroundOwner() throws ReflectiveOperationException {
+            if (Build.VERSION.SDK_INT >= 31) return users.isUserForeground();
+            Object current = Class.forName("android.app.ActivityManager")
+                    .getMethod("getCurrentUser").invoke(null);
+            return Integer.valueOf(0).equals(current);
+        }
+
+        String access() throws ReflectiveOperationException {
             if (users == null || keyguard == null || calls == null) return "UNSUPPORTED";
-            if (!users.isSystemUser() || !users.isUserForeground() || !users.isUserUnlocked()
+            if (!users.isSystemUser() || !foregroundOwner() || !users.isUserUnlocked()
                     || keyguard.isDeviceLocked() || keyguard.isKeyguardLocked()) return "LOCKED";
             if (calls.isInCall()) return "CALL";
             if (cellContext != null) {

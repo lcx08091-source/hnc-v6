@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -23,9 +24,10 @@ func TestRadioAVDReadOnly(t *testing.T) {
 		return strings.TrimSpace(string(b))
 	}
 	api := prop("ro.build.version.sdk")
-	if os.Geteuid() != 0 || os.Getenv("HNC_TEST_API") != api || (api != "36" && api != "37") ||
+	level, parseErr := strconv.Atoi(api)
+	if os.Geteuid() != 0 || os.Getenv("HNC_TEST_API") != api || parseErr != nil || level < 29 || level > 37 ||
 		prop("ro.hardware") != "ranchu" || prop("ro.boot.qemu") != "1" || prop("ro.product.cpu.abi") != "x86_64" {
-		t.Fatal("requires a dedicated API 36/37 AOSP emulator")
+		t.Fatal("requires a dedicated API 29–37 AOSP emulator")
 	}
 	const dir = "/data/local/tmp/hnc-kvm"
 	c := newRadioTrialController(dir)
@@ -34,19 +36,29 @@ func TestRadioAVDReadOnly(t *testing.T) {
 		t.Fatal("unsafe device qualification, stale state or invalid helper")
 	}
 	ctx := t.Context()
+	var initial int
 	start := time.Now()
-	help, err := c.run(ctx, "cmd", "phone", "help")
-	helpTime := time.Since(start)
-	get, set := radioHelpCapabilities(help)
-	start = time.Now()
-	initial := c.slotMask(ctx, 1)
-	t.Logf("command times: help=%v first_slot=%v", helpTime, time.Since(start))
-	t.Logf("API %s help=%t get=%t set_syntax=%t slot1_known=%t", api, err == nil, get, set, initial != 0)
-	if err != nil || !get || initial == 0 {
-		t.Error("phone command read failed under production limits")
-	}
-	if !set {
-		t.Error("expected AOSP setter syntax missing from help")
+	if level >= 31 {
+
+		help, err := c.run(ctx, "cmd", "phone", "help")
+		helpTime := time.Since(start)
+		get, set := radioHelpCapabilities(help)
+		start = time.Now()
+		initial = c.slotMask(ctx, 1)
+		t.Logf("command times: help=%v first_slot=%v", helpTime, time.Since(start))
+		t.Logf("API %s help=%t get=%t set_syntax=%t slot1_known=%t", api, err == nil, get, set, initial != 0)
+		if err != nil || !get || initial == 0 {
+			t.Error("phone command read failed under production limits")
+		}
+		if !set {
+			t.Error("expected AOSP setter syntax missing from help")
+		}
+
+	} else {
+		// Q/R lack both AOSP shell commands and USER/CARRIER separation.
+		// Require two stable preferred-mode reads, not a generic success.
+		initial = avdPreferredMask(t, s)
+		t.Logf("API %s default preferred mode confirmed, elapsed=%v", api, time.Since(start))
 	}
 	// Call the handler directly so it owns the normal 18s deadline.
 	req := httptest.NewRequest("POST", "/api/radio/preference", strings.NewReader(`{"op":"check"}`))
@@ -71,19 +83,51 @@ func TestRadioAVDReadOnly(t *testing.T) {
 	} else if first := v.Check.Slots[0]; first.Slot != 1 || first.LTE != (initial&radioLTE != 0) || first.NR != (initial&radioNR != 0) {
 		t.Error("slot 1 does not match the command read")
 	}
-	start = time.Now()
-	a := s.androidAccess(ctx, false)
-	t.Logf("helper state=%s user_policy=%s elapsed=%v", a.State, a.User, time.Since(start))
-	if a.State != "sampled" || (a.User != "LTE" && a.User != "LTE_NR" && a.User != "NR" && a.User != "OTHER") {
-		t.Error("helper did not confirm user preference")
-	}
-	if a.State == "sampled" && (a.Slot != 1 || (a.User == "LTE" || a.User == "LTE_NR") != (initial&radioLTE != 0) || (a.User == "NR" || a.User == "LTE_NR") != (initial&radioNR != 0)) {
-		t.Error("helper contradicts single-SIM slot or command policy")
-	}
-	if c.slotMask(ctx, 1) != initial {
-		t.Error("preference changed or second read failed")
+	if level < 31 {
+		if v.Check == nil || !v.Check.Legacy || v.Check.Typed || v.Check.Exact || v.Check.Slots[1].Known || v.Known {
+			t.Error("legacy mode attributed to a second card or presented as USER policy")
+		}
+		if avdPreferredMask(t, s) != initial {
+			t.Error("legacy preferred mode changed")
+		}
+		if a := s.androidAccess(ctx, false); a.State != "unsupported" {
+			t.Error("legacy API must not claim per-reason support")
+		}
+	} else {
+		start = time.Now()
+		a := s.androidAccess(ctx, false)
+		t.Logf("helper state=%s user_policy=%s elapsed=%v", a.State, a.User, time.Since(start))
+		if a.State != "sampled" || (a.User != "LTE" && a.User != "LTE_NR" && a.User != "NR" && a.User != "OTHER") {
+			t.Error("helper did not confirm user preference")
+		}
+		if a.State == "sampled" && (a.Slot != 1 || (a.User == "LTE" || a.User == "LTE_NR") != (initial&radioLTE != 0) || (a.User == "NR" || a.User == "LTE_NR") != (initial&radioNR != 0)) {
+			t.Error("helper contradicts single-SIM slot or command policy")
+		}
+		if c.slotMask(ctx, 1) != initial {
+			t.Error("preference changed or second read failed")
+		}
 	}
 	if _, e := os.Stat(c.path()); !os.IsNotExist(e) {
 		t.Error("recovery state present or unreadable")
 	}
+}
+
+func avdPreferredMask(t *testing.T, s *server) int {
+	t.Helper()
+	raw, ok := s.androidPolicyFrame(t.Context(), "slots")
+	if !ok {
+		t.Fatalf("legacy helper state=%s", decodeRadioAccess(raw, false).State)
+	}
+	switch strings.TrimSuffix(raw, "\n") {
+	case "HNC-PREFERRED-1 1 LTE_NR":
+		return radioLTE | radioNR
+	case "HNC-PREFERRED-1 1 LTE":
+		return radioLTE
+	case "HNC-PREFERRED-1 1 NR":
+		return radioNR
+	case "HNC-PREFERRED-1 1 OTHER":
+		return 1
+	}
+	t.Fatal("missing or invalid preferred mode on virtual SIM")
+	return 0
 }

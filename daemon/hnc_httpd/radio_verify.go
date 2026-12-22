@@ -108,6 +108,7 @@ type radioSlotPreference struct {
 	NR    bool `json:"nr"`
 }
 type radioPreferenceCheck struct {
+	Legacy    bool                   `json:"legacy,omitempty"`
 	Typed     bool                   `json:"typed,omitempty"`
 	Slots     [2]radioSlotPreference `json:"slots"`
 	Syntax    bool                   `json:"syntax"`
@@ -236,6 +237,21 @@ func (c *radioTrialController) typedCheck(raw string, success bool) (radioPrefer
 		return refused(bad)
 	}
 	f := strings.Split(strings.TrimSuffix(raw, "\n"), " ")
+	// Android 10/11 expose the preferred mode of the default data SIM.
+	// It is neither the active slot nor an exact per-reason USER mask.
+	if len(f) == 3 && f[0] == "HNC-PREFERRED-1" && (f[1] == "1" || f[1] == "2") {
+		switch f[2] {
+		case "LTE_NR", "LTE", "NR", "OTHER":
+			slot, _ := strconv.Atoi(f[1])
+			check := &radioPreferenceCheck{Legacy: true}
+			check.Slots[0].Slot, check.Slots[1].Slot = 1, 2
+			check.Slots[slot-1] = radioSlotPreference{Slot: slot, Known: true,
+				LTE: f[2] == "LTE" || f[2] == "LTE_NR", NR: f[2] == "NR" || f[2] == "LTE_NR"}
+			v := c.status("readonly", "仅核对默认数据卡的系统首选制式。无法确认当前驻留或单独的 5G 许可。", radioReading{})
+			v.Check = check
+			return v, true
+		}
+	}
 	if len(f) != 4 || f[0] != "HNC-SLOTS-1" || f[1] != "1" && f[1] != "2" {
 		return refused(bad)
 	}

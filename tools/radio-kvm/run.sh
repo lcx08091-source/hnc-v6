@@ -11,11 +11,11 @@ if [[ $(uname -sm) != 'Linux x86_64' || ! -c /dev/kvm || ! -r /dev/kvm || ! -w /
 fi
 case "${1:-}" in
   --check) exit 0 ;;
-  36) platform=36 ;;
+  29|30|31|32|33|34|35|36|37.0|37.2) platform=$1 ;;
   37) platform=37.0 ;;
-  *) echo "Expected 36 or 37" >&2; exit 2 ;;
+  *) echo "Expected an AOSP platform from 29 to 37.2" >&2; exit 2 ;;
 esac
-api=$1
+api=${platform%%.*}
 out=$(realpath "${2:?build directory required}")
 test -s "$out/hnc.test" && test -s "$out/hnc_applabel.dex" || exit 2
 export PATH="$sdk/platform-tools:$sdk/cmdline-tools/latest/bin:$PATH"
@@ -120,6 +120,7 @@ timeout 120 adb -s emulator-5578 shell \
   | tee "$lab/result.txt" || rc=$?
 # Observe the same unmodified helper in a separate process. Preserve the result above.
 for mode in slots default; do
+  if [[ $mode == default && $api -lt 31 ]]; then continue; fi
   device shell "cd $p && HNC_KVM=test CLASSPATH=$p/probe.dex:$p/bin/hnc_applabel.dex app_process / io.hnc.avd.PolicyProbe $mode"
 done
 if (( rc )); then exit "$rc"; fi

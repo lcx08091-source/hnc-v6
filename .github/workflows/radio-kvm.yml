@@ -15,11 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - api: '36'
-            platform: '36'
-          - api: '37'
-            platform: '37.0'
+        platform: ['29', '30', '31', '32', '33', '34', '35', '36', '37.0', '37.2']
     steps:
       - name: Check runner hardware and grant only this job user access
         run: |
@@ -49,4 +45,4 @@ jobs:
           export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/30.0.16248370"
           bash tools/radio-kvm/build.sh "$RUNNER_TEMP/hnc-test"
       - name: Check telephone commands and the production preference handler
-        run: bash tools/radio-kvm/run.sh "${{ matrix.api }}" "$RUNNER_TEMP/hnc-test"
+        run: bash tools/radio-kvm/run.sh "${{ matrix.platform }}" "$RUNNER_TEMP/hnc-test"

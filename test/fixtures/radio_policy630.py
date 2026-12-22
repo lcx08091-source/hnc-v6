@@ -1,4 +1,4 @@
-"""Offline JVM contract for the API 33+ RadioPolicy helper.
+"""Offline JVM contract for the API 29+ RadioPolicy helper.
 
 Run with python3 -B test/fixtures/radio_policy630.py and a JDK. The doubles
 expose a location permission gate but no coordinates, cellular identity, scan,
@@ -11,7 +11,7 @@ import tempfile
 from usb_helper630 import STUBS as BASE
 
 HELPER = Path(__file__).resolve().parents[2] / "tools/applabel/RadioPolicy.java"
-STUBS = {name: BASE[name] for name in ("os.Build", "os.Looper", "app.ActivityThread")}
+STUBS = {name: BASE[name] for name in ("os.Build", "os.Looper", "app.ActivityThread", "app.ActivityManager")}
 STUBS.update({
     "Manifest": """public class Manifest {
         public static class permission { public static final String ACCESS_FINE_LOCATION = "fine"; }
@@ -105,7 +105,8 @@ STUBS.update({
             return fault("switch") ? 17392 : SUB;
         }
         public static int getDefaultDataSubscriptionId() {
-            return fault("publicDefault") ? 17392 : -1;
+            if (fault("publicDefault")) return 17392;
+            return android.os.Build.VERSION.SDK_INT <= 30 ? SUB : -1;
         }
         public static int getSlotIndex(int sub) {
             if (Boolean.getBoolean("publicPair")) return sub == Integer.getInteger("idA",14921) ? 0 : 1;
@@ -120,7 +121,7 @@ STUBS.update({
             return fault("reverse") ? 17392 : SUB;
         }
         public int[] getSubscriptionIds(int slot) {
-            if (android.os.Build.VERSION.SDK_INT != 33 || slot != SLOT) throw new AssertionError();
+            if (android.os.Build.VERSION.SDK_INT > 33 || slot != SLOT) throw new AssertionError();
             if (fault("none")) return null;
             if (fault("empty")) return new int[0];
             if (fault("multiple")) return new int[] { SUB, 17392 };
@@ -158,6 +159,10 @@ STUBS.update({
             return phone;
         }
         public int getSubscriptionId() { return fault("wrong") ? 17392 : bound; }
+        public long getPreferredNetworkTypeBitmask() {
+            if (android.os.Build.VERSION.SDK_INT > 30) throw new AssertionError();
+            return read('P', fault("preferredEdit") ? "4097" : "4096");
+        }
         public long getSupportedRadioAccessFamily() { return read('R', "528384"); }
         public long getAllowedNetworkTypesForReason(int reason) {
             if (SubscriptionManager.SUB <= 0) throw new AssertionError("unexpected public read");
@@ -268,7 +273,7 @@ def main():
                        "io.hnc.applabel.RadioPolicy", *args]
             result = subprocess.run(command, capture_output=True, timeout=10)
             actual = result.returncode, result.stdout, result.stderr
-            expected = (0 if output.startswith(("HNC-POLICY-1 ", "HNC-SLOTS-1 ")) else 1,
+            expected = (0 if output.startswith(("HNC-POLICY-1 ", "HNC-SLOTS-1 ", "HNC-PREFERRED-1 ")) else 1,
                         (output + "\n").encode("utf-8"), reads.encode("ascii"))
             if actual != expected:
                 failures.append((properties, args, expected, actual))
@@ -276,7 +281,7 @@ def main():
         def report(values, *properties, slot=1):
             check(f"HNC-POLICY-1 {slot + 1} {values}", f"slot={slot}", *properties, reads="RUC")
 
-        for sdk in (33, 34, 36):
+        for sdk in range(31, 38):
             for slot in (0, 1):
                 report("LTE_NR LTE NR", f"sdk={sdk}", slot=slot)
         # Standalone app_process skips the regular ActivityThread.main bootstrap.
@@ -300,13 +305,32 @@ def main():
         check("UNCONFIRMED", *wm, "unrelated=true")
         check("UNCONFIRMED", *wm, "wmClosed=true")
         check("UNCONFIRMED", "sdk=36", "wmMissing=true")
-        for sdk in (29, 30, 32):
+        for sdk in (28, 29, 30):
             check("UNSUPPORTED", f"sdk={sdk}")
+            check("UNSUPPORTED", f"sdk={sdk}", args=("cells",))
+        check("UNSUPPORTED", "sdk=28", args=("slots",))
+        for sdk in (29, 30):
+            def legacy(expected, *flags, trace=""):
+                check(expected, f"sdk={sdk}", *flags, args=("slots",), reads=trace)
+            legacy("HNC-PREFERRED-1 1 LTE_NR", "slot=0", "P=528384", trace="PP")
+            legacy("HNC-PREFERRED-1 2 LTE", trace="PP")
+            legacy("HNC-PREFERRED-1 2 OTHER", "P=1", trace="PP")
+            legacy("UNCONFIRMED", "P=0", trace="P")
+            legacy("UNCONFIRMED", "P=1052672", trace="P")
+            legacy("DENIED", "P=denied", trace="P")
+            legacy("CHANGED", "fault=preferredEdit", "after=1", trace="PP")
+            legacy("LOCKED", "user=10")
+            for fault, status in (("locked", "LOCKED"), ("call", "CALL"), ("security", "DENIED"),
+                                  ("multiple", "CHANGED"), ("publicDefault", "CHANGED"),
+                                  ("reverse", "CHANGED"), ("remap", "CHANGED")):
+                legacy(status, "fault="+fault, "after=1", trace="P")
+            if sdk == 30:
+                legacy("CHANGED", "fault=bindingSwitch")
         check("UNSUPPORTED", args=("1",))
         check("UNSUPPORTED", args=("scan", "2"))
         for service in ("UserManager", "KeyguardManager", "TelecomManager", "TelephonyManager"):
             check("UNSUPPORTED", "missing=" + service)
-        # Slot -> sub is static from API 34. Only the API 33 path needs a manager.
+        # Slot -> sub is static from API 34. Older versions use a manager.
         check("UNSUPPORTED", "sdk=33", "missing=SubscriptionManager")
         report("LTE_NR LTE NR", "sdk=34", "missing=SubscriptionManager")
         check("CHANGED", "fault=bindingSwitch")

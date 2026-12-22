@@ -72,9 +72,10 @@ public final class PolicyProbe {
                 .getMethod("getService", String.class).invoke(null, "isub");
         Object cards = Class.forName(type.getName() + "$Stub")
                 .getMethod("asInterface", IBinder.class).invoke(null, binder);
-        int active = (Integer)type.getMethod("getActiveDataSubscriptionId").invoke(cards);
         int preferred = (Integer)type.getMethod("getDefaultDataSubId").invoke(cards);
-        int id = (Integer)type.getMethod("getSubId", int.class).invoke(cards, 0);
+        int active = Build.VERSION.SDK_INT == 29 ? preferred :
+                (Integer)type.getMethod("getActiveDataSubscriptionId").invoke(cards);
+        int id = slotId(type, cards, 0);
         if (readiness) {
             System.out.println(id >= 0 && id != Integer.MAX_VALUE && active == id && preferred == id
                     ? "selected" : "waiting");
@@ -86,19 +87,26 @@ public final class PolicyProbe {
         System.out.println("service reverse=" + ((Integer)type.getMethod("getSlotIndex", int.class).invoke(cards, id) == 0)
                 + " phone=" + ((Integer)type.getMethod("getPhoneId", int.class).invoke(cards, id) == 0));
         try {
-            System.out.println("service second=" + kind((Integer)type.getMethod("getSubId", int.class).invoke(cards, 1)));
+            System.out.println("service second=" + kind(slotId(type, cards, 1)));
         } catch (Throwable t) { failed("second", t); }
         try {
             System.out.println("public active=" + kind(SubscriptionManager.getActiveDataSubscriptionId())
                     + " preferred=" + kind(SubscriptionManager.getDefaultDataSubscriptionId()));
         } catch (Throwable t) { failed("publicActive", t); }
         try {
-            System.out.println("public first=" + kind(SubscriptionManager.getSubscriptionId(0))
+            if (Build.VERSION.SDK_INT >= 34) System.out.println("public first=" + kind(SubscriptionManager.getSubscriptionId(0))
                     + " reverse=" + (SubscriptionManager.getSlotIndex(id) == 0));
         } catch (Throwable t) { failed("publicSlot", t); }
         Class<?> tel = Class.forName("com.android.internal.telephony.ITelephony");
         System.out.println("typed user read method=" + (tel.getMethod("getAllowedNetworkTypesForReason",
                 int.class, int.class).getReturnType() == long.class));
+    }
+
+    private static int slotId(Class<?> type, Object cards, int slot) throws Exception {
+        Object value = type.getMethod("getSubId", int.class).invoke(cards, slot);
+        if (value instanceof Integer) return (Integer)value;
+        if (value instanceof int[] && ((int[])value).length == 1) return ((int[])value)[0];
+        return -1;
     }
 
     public static void main(String[] args) {
