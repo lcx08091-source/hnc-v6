@@ -22,6 +22,28 @@ STUBS.update({
     "location.LocationManager": """public class LocationManager {
         public boolean isLocationEnabled() { return !android.content.Context.fault("locationOff"); }
     }""",
+    "os.TelephonyServiceManager": """public class TelephonyServiceManager {}""",
+    "telephony.TelephonyFrameworkInitializer": """import android.os.TelephonyServiceManager;
+    public class TelephonyFrameworkInitializer {
+        static TelephonyServiceManager current =
+            Boolean.getBoolean("cold") ? null : new TelephonyServiceManager();
+        public static TelephonyServiceManager getTelephonyServiceManager() { return current; }
+        public static void setTelephonyServiceManager(TelephonyServiceManager service) {
+            if (current != null) throw new IllegalStateException("duplicate initialization");
+            if (Boolean.getBoolean("initDenied")) throw new SecurityException("private");
+            current = service;
+        }
+    }""",
+    "view.WindowManagerGlobal": """public class WindowManagerGlobal {
+        static boolean cached;
+        public static void getWindowManagerService() {
+            if (Boolean.getBoolean("wmClosed")) throw new IllegalStateException("Instance is closed");
+            if (Boolean.getBoolean("wmMissing") && (!cached || Boolean.getBoolean("wmRepeated"))) {
+                cached = true;
+                throw new IllegalStateException("ApplicationSharedMemory not initialized");
+            }
+        }
+    }""",
     "os.IBinder": """public interface IBinder {}""",
     "os.ServiceManager": """public class ServiceManager {
         public static IBinder getService(String name) {
@@ -40,6 +62,11 @@ STUBS.update({
         }
         public <T> T getSystemService(Class<T> c) {
             if (c.getSimpleName().equals(System.getProperty("missing"))) return null;
+            if (c == android.app.KeyguardManager.class) {
+                if (Boolean.getBoolean("unrelated"))
+                    throw new IllegalStateException("ApplicationSharedMemory not initialized");
+                android.view.WindowManagerGlobal.getWindowManagerService();
+            }
             try { return c.getConstructor().newInstance(); }
             catch (Exception e) { throw new AssertionError(e); }
         }
@@ -72,6 +99,7 @@ STUBS.update({
         static final int SUB = Integer.getInteger("sub", 14921);
         static final int SLOT = Integer.getInteger("slot", 1);
         public static int getActiveDataSubscriptionId() {
+            if (TelephonyFrameworkInitializer.getTelephonyServiceManager() == null) return -1;
             if (fault("publicDenied")) throw new SecurityException("private-active");
             if (TelephonyManager.boundOnce && fault("bindingSwitch")) return 17392;
             return fault("switch") ? 17392 : SUB;
@@ -101,8 +129,12 @@ STUBS.update({
     }""",
     "telephony.TelephonyManager": """import static android.content.Context.fault;
     public class TelephonyManager {
-            public static final int SIM_STATE_ABSENT = 1;
+            public static final int SIM_STATE_ABSENT = 1, SIM_STATE_READY = 5;
+            public int getActiveModemCount() { return Integer.getInteger("modems", 2); }
+            public int getSupportedModemCount() { return Integer.getInteger("supported", 2); }
             public int getSimState(int slot) {
+                if (slot == 0 && Boolean.getBoolean("simBooting")) return 0;
+                if (slot == 1 && getActiveModemCount() == 1) return 0;
                 return slot == 1 && Boolean.getBoolean("single") ? SIM_STATE_ABSENT : 5;
             }
         public static final int ALLOWED_NETWORK_TYPES_REASON_USER = 0;
@@ -166,7 +198,7 @@ TYPED = {
             if (slot == 0) return Integer.getInteger("idA", 14921);
             if (slot != 1) throw new AssertionError();
             if (fault("duplicate")) return Integer.getInteger("idA", 14921);
-            if (fault("noPeer")) return -1;
+            if (fault("noPeer") || Boolean.getBoolean("missingPeer")) return -1;
             return fault("peerChanged") ? 62721 : 53428;
         }
         public int getSlotIndex(int id) {
@@ -247,6 +279,27 @@ def main():
         for sdk in (33, 34, 36):
             for slot in (0, 1):
                 report("LTE_NR LTE NR", f"sdk={sdk}", slot=slot)
+        # Standalone app_process skips the regular ActivityThread.main bootstrap.
+        for sdk in (36, 37):
+            report("LTE_NR LTE NR", f"sdk={sdk}", "cold=true", "modems=1", "supported=1", slot=0)
+            check("DENIED", f"sdk={sdk}", "cold=true", "initDenied=true")
+        # Recovering the public handle on a dual-modem device must not
+        # silently skip the original API 36 cross-checks.
+        cold_pair = ("sdk=36", "cold=true", "typed=true", "publicPair=true", "slot=0")
+        for args in ((), ("cells",)):
+            check("HNC-POLICY-1 1 LTE_NR LTE_NR LTE", *cold_pair, args=args, reads="Ruc")
+            check("CHANGED", *cold_pair, "fault=disagree", args=args)
+            check("CHANGED", *cold_pair, "fault=wrongPhone", args=args)
+            check("CHANGED", *cold_pair, "fault=peerChanged", "after=1", args=args, reads="R")
+        wm = ("sdk=37", "wmMissing=true", "cold=true")
+        report("LTE_NR LTE NR", *wm, slot=0)
+        for fault, status in (("locked", "LOCKED"), ("keyguard", "LOCKED"), ("call", "CALL"),
+                              ("publicDenied", "DENIED"), ("bindingSwitch", "CHANGED")):
+            check(status, *wm, "fault=" + fault)
+        check("UNCONFIRMED", *wm, "wmRepeated=true")
+        check("UNCONFIRMED", *wm, "unrelated=true")
+        check("UNCONFIRMED", *wm, "wmClosed=true")
+        check("UNCONFIRMED", "sdk=36", "wmMissing=true")
         for sdk in (29, 30, 32):
             check("UNSUPPORTED", f"sdk={sdk}")
         check("UNSUPPORTED", args=("1",))
@@ -356,6 +409,19 @@ def main():
                 slots("UNCONFIRMED", f"{field}={value}", trace=trace)
         slots("CHANGED", "fault=firstEdit", "after=3", trace="aba")
         slots("CHANGED", "fault=peerEdit", "after=4", trace="abab")
+        # A non-existent modem can report UNKNOWN. A missing SIM alone is
+        # insufficient to treat a dual-modem device as a one-modem device.
+        one = ("modems=1", "supported=1", "missingPeer=true")
+        slots("UNSUPPORTED", *one)
+        slots("CHANGED", "modems=1", "missingPeer=true")
+        slots("CHANGED", "modems=1", "supported=1")
+        slots("CHANGED", *one, "simBooting=true")
+        slots("CHANGED", *one, "publicPair=true")
+        for fault, expected in (("publicDefault", "CHANGED"), ("wrongPhone", "CHANGED"),
+                                ("wrongSlot", "CHANGED"), ("disagree", "CHANGED"),
+                                ("newActive", "CHANGED"), ("subDenied", "DENIED"),
+                                ("locked", "LOCKED"), ("call", "CALL")):
+            slots(expected, *one, "fault=" + fault)
         slots("CHANGED", "fault=noPeer")
         slots("UNSUPPORTED", "fault=noPeer", "single=true")
         slots("CHANGED", "fault=peerChanged", "after=1", "single=true", trace="a")

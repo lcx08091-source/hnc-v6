@@ -214,7 +214,9 @@ STUBS.update({
         import java.util.*;
         import java.util.concurrent.Executor;
         public class TelephonyManager {
-            public static final int SIM_STATE_ABSENT = 1;
+            public static final int SIM_STATE_ABSENT = 1, SIM_STATE_READY = 5;
+            public int getActiveModemCount() { return Integer.getInteger("modems", 2); }
+            public int getSupportedModemCount() { return Integer.getInteger("supported", 2); }
             public int getSimState(int slot) {
                 return slot == 1 && Boolean.getBoolean("single") ? SIM_STATE_ABSENT : 5;
             }

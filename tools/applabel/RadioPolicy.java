@@ -66,12 +66,24 @@ public final class RadioPolicy {
         Context context = (Context) at.getMethod("getSystemContext").invoke(thread);
         if (context == null) return "UNSUPPORTED";
 
+        boolean initialized = initializeTelephony();
         Guard guard = new Guard(context, cells);
         String problem = guard.access();
         if (problem != null) return problem;
         if (slots) return slotPreferences(guard, context);
         int sub = SubscriptionManager.getActiveDataSubscriptionId();
-        int[] fallback = activeServiceIds(sub);
+        TelephonyManager service = context.getSystemService(TelephonyManager.class);
+        if (service == null) return "UNSUPPORTED";
+        int[] fallback;
+        if (initialized && Build.VERSION.SDK_INT == 36 && sub > 0
+                && !missing(sub) && !singleModem(service)) {
+            // Restoring the public API must not drop the original dual-SIM
+            // checks on app_process builds with a previously empty cache.
+            fallback = serviceIds();
+            if (fallback == null || fallback[fallback[2]] != sub) return "CHANGED";
+        } else {
+            fallback = activeServiceIds(sub);
+        }
         int slot;
         if (fallback != null) {
             slot = fallback[2];
@@ -81,8 +93,6 @@ public final class RadioPolicy {
             slot = SubscriptionManager.getSlotIndex(sub);
         }
         if (slot < 0 || slot > 1) return "CHANGED";
-        TelephonyManager service = context.getSystemService(TelephonyManager.class);
-        if (service == null) return "UNSUPPORTED";
         TelephonyManager phone = service.createForSubscriptionId(sub);
         if (phone == null) return "CHANGED";
 
@@ -100,14 +110,45 @@ public final class RadioPolicy {
         return line.toString();
     }
 
+    // app_process calls our main directly. ActivityThread.systemMain does
+    // not perform the ordinary ActivityThread.main telephony bootstrap.
+    // Only fill this process's missing service lookup, never replace a ROM's.
+    private static boolean initializeTelephony() throws ReflectiveOperationException {
+        if (Build.VERSION.SDK_INT != 36 && Build.VERSION.SDK_INT != 37) return false;
+        try {
+            Class<?> init = Class.forName("android.telephony.TelephonyFrameworkInitializer");
+            if (init.getMethod("getTelephonyServiceManager").invoke(null) != null) return false;
+            Class<?> manager = Class.forName("android.os.TelephonyServiceManager");
+            init.getMethod("setTelephonyServiceManager", manager)
+                    .invoke(null, manager.getConstructor().newInstance());
+            return true;
+        } catch (ClassNotFoundException | NoSuchMethodException absent) {
+            // Non-AOSP implementation. Preserve the existing checked read path.
+            return false;
+        }
+    }
+
+    private static boolean singleModem(TelephonyManager tm) {
+        return tm != null && tm.getActiveModemCount() == 1 && tm.getSupportedModemCount() == 1;
+    }
+
     // Check both original masks twice. Equal LTE/NR labels can conceal
     // concurrent edits to other bits. No handle or raw mask leaves the helper.
     private static String slotPreferences(Guard guard, Context context) throws Exception {
-        int[] pair = serviceIds();
+        TelephonyManager tm = context.getSystemService(TelephonyManager.class);
+        // AOSP reports UNKNOWN for a nonexistent phone. Only use the
+        // read-only command fallback after confirming an actual single modem,
+        // a stable first slot and no conflicting second subscription.
+        boolean single = singleModem(tm);
+        int[] pair = serviceIds(single);
+        if (single) {
+            if (pair == null || tm.getSimState(0) != TelephonyManager.SIM_STATE_READY) return "CHANGED";
+            String problem = guard.access();
+            return problem != null ? problem : "UNSUPPORTED";
+        }
         if (pair == null) {
             // On a single-SIM phone the existing per-slot reader is still useful.
             // Never treat a contradictory pair or a mid-check swap as single-SIM.
-            TelephonyManager tm = context.getSystemService(TelephonyManager.class);
             if (tm != null && (tm.getSimState(0) == TelephonyManager.SIM_STATE_ABSENT
                     || tm.getSimState(1) == TelephonyManager.SIM_STATE_ABSENT)) {
                 String problem = guard.access();
@@ -161,6 +202,11 @@ public final class RadioPolicy {
     // In-process only. Both callers recheck after the operation and discard
     // readings on a change, including a replacement of the non-data SIM.
     static int[] serviceIds() throws Exception {
+        return serviceIds(false);
+    }
+
+    // The one-modem variant is only used to select the read-only slots path.
+    private static int[] serviceIds(boolean single) throws Exception {
         if (Build.VERSION.SDK_INT != 36) return null;
         Class<?> type = Class.forName("com.android.internal.telephony.ISub");
         Object cards = service("isub", type);
@@ -168,6 +214,11 @@ public final class RadioPolicy {
         int[] pair = new int[3];
         for (int slot = 0; slot < 2; slot++) {
             int id = (Integer) type.getMethod("getSubId", int.class).invoke(cards, slot);
+            if (single && slot == 1) {
+                if (!missing(id) || !missing(SubscriptionManager.getSubscriptionId(slot))) return null;
+                pair[slot] = -1;
+                break;
+            }
             if (id < 0 || id == Integer.MAX_VALUE ||
                     (Integer) type.getMethod("getSlotIndex", int.class).invoke(cards, id) != slot ||
                     (Integer) type.getMethod("getPhoneId", int.class).invoke(cards, id) != slot)
@@ -180,7 +231,7 @@ public final class RadioPolicy {
         }
         int active = (Integer) type.getMethod("getActiveDataSubscriptionId").invoke(cards);
         int preferred = (Integer) type.getMethod("getDefaultDataSubId").invoke(cards);
-        if (pair[0] == pair[1] || (active != pair[0] && active != pair[1]) || preferred != active)
+        if (active < 0 || pair[0] == pair[1] || (active != pair[0] && active != pair[1]) || preferred != active)
             return null;
         int current = SubscriptionManager.getActiveDataSubscriptionId();
         int def = SubscriptionManager.getDefaultDataSubscriptionId();
@@ -257,10 +308,30 @@ public final class RadioPolicy {
         Guard(Context context, boolean cells) {
             cellContext = cells ? context : null;
             users = context.getSystemService(UserManager.class);
-            keyguard = context.getSystemService(KeyguardManager.class);
+            keyguard = keyguardService(context);
             calls = context.getSystemService(TelecomManager.class);
             subscriptions = Build.VERSION.SDK_INT >= 34 ? null
                     : context.getSystemService(SubscriptionManager.class);
+        }
+
+        private static KeyguardManager keyguardService(Context context) {
+            try {
+                return context.getSystemService(KeyguardManager.class);
+            } catch (IllegalStateException failure) {
+                // Android 17 may cache the window binder, then fail reading the
+                // animator scale because app_process has no app shared memory.
+                // Retry only that lookup once. Never infer that a device is unlocked.
+                if (Build.VERSION.SDK_INT == 37 &&
+                        "ApplicationSharedMemory not initialized".equals(failure.getMessage())) {
+                    for (StackTraceElement frame : failure.getStackTrace()) {
+                        if ("android.view.WindowManagerGlobal".equals(frame.getClassName())
+                                && "getWindowManagerService".equals(frame.getMethodName())) {
+                            return context.getSystemService(KeyguardManager.class);
+                        }
+                    }
+                }
+                throw failure;
+            }
         }
 
         String access() {
