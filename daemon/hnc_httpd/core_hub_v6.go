@@ -209,7 +209,9 @@ func hubAppendAndroidEnv(base ...string) []string {
 		if !ok || v == "" || strings.IndexByte(v, 0) >= 0 {
 			continue
 		}
-		if !hubAllowedAndroidEnvKeys[k] {
+		// Android 10 app_process can exit 0 without running Java when
+		// this variable is missing. Keep only the system APEX path.
+		if !hubAllowedAndroidEnvKeys[k] && !(k == "ANDROID_RUNTIME_ROOT" && v == "/apex/com.android.runtime") {
 			continue
 		}
 		entry := k + "=" + v
