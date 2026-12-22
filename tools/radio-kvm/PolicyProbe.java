@@ -33,6 +33,10 @@ public final class PolicyProbe {
     }
 
     private static void inspect(String mode) throws Exception {
+        if ("ready".equals(mode)) {
+            inspectSubscription(true);
+            return;
+        }
         Class<?> policy = Class.forName("io.hnc.applabel.RadioPolicy");
         Method run = policy.getDeclaredMethod("run", String[].class);
         run.setAccessible(true);
@@ -57,6 +61,12 @@ public final class PolicyProbe {
                         + " absent1=" + (tm.getSimState(1) == TelephonyManager.SIM_STATE_ABSENT));
             } catch (Throwable t) { failed("modemCount", t); }
         }
+        inspectSubscription(false);
+    }
+
+    // The virtual SIM can be LOADED before Android selects a data subscription.
+    // Wait on the OS only, without running HNC or changing the default SIM.
+    private static void inspectSubscription(boolean readiness) throws Exception {
         Class<?> type = Class.forName("com.android.internal.telephony.ISub");
         IBinder binder = (IBinder)Class.forName("android.os.ServiceManager")
                 .getMethod("getService", String.class).invoke(null, "isub");
@@ -65,6 +75,11 @@ public final class PolicyProbe {
         int active = (Integer)type.getMethod("getActiveDataSubscriptionId").invoke(cards);
         int preferred = (Integer)type.getMethod("getDefaultDataSubId").invoke(cards);
         int id = (Integer)type.getMethod("getSubId", int.class).invoke(cards, 0);
+        if (readiness) {
+            System.out.println(id >= 0 && id != Integer.MAX_VALUE && active == id && preferred == id
+                    ? "selected" : "waiting");
+            return;
+        }
         System.out.println("service active=" + kind(active) + " preferred=" + kind(preferred)
                 + " first=" + kind(id) + " selected=" + (active == id && preferred == id));
         if (id < 0 || id == Integer.MAX_VALUE) return;

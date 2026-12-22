@@ -94,17 +94,31 @@ p=/data/local/tmp/hnc-kvm
 device shell "umask 077 && mkdir $p && mkdir $p/bin $p/run $p/data"
 device push "$out/hnc_applabel.dex" "$p/bin/hnc_applabel.dex"
 device push "$out/hnc.test" "$p/hnc.test"
-device shell "chmod 400 $p/bin/hnc_applabel.dex && chmod 700 $p/hnc.test"
+device push "$out/probe.dex" "$p/probe.dex"
+device shell "chmod 400 $p/bin/hnc_applabel.dex $p/probe.dex && chmod 700 $p/hnc.test"
+# Require two consecutive OS snapshots. Keep the normal HNC deadlines and
+# run the assertions even if the emulator never selects a data subscription.
+deadline=$((SECONDS+60))
+stable=0
+until (( stable == 2 )); do
+  if [[ $(device shell "HNC_KVM=test CLASSPATH=$p/probe.dex app_process / io.hnc.avd.PolicyProbe ready") == selected ]]; then
+    stable=$((stable+1))
+  else
+    stable=0
+  fi
+  if (( SECONDS >= deadline )); then break; fi
+  if (( stable < 2 )); then sleep 2; fi
+done
+echo "Virtual data SIM consecutive selections: $stable"
 our_avd
 ready
 device shell wm dismiss-keyguard
+sleep 2
 rc=0
 timeout 120 adb -s emulator-5578 shell \
   "cd $p && HNC_TEST_API=$api TMPDIR=$p ./hnc.test -test.v -test.run '^TestRadioAVDReadOnly$' -test.timeout=90s" \
   | tee "$lab/result.txt" || rc=$?
 # Observe the same unmodified helper in a separate process. Preserve the result above.
-device push "$out/probe.dex" "$p/probe.dex"
-device shell "chmod 400 $p/probe.dex"
 for mode in slots default; do
   device shell "cd $p && HNC_KVM=test CLASSPATH=$p/probe.dex:$p/bin/hnc_applabel.dex app_process / io.hnc.avd.PolicyProbe $mode"
 done
