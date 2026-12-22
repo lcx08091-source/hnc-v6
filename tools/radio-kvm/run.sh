@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+# Disposable Linux CI only. No physical target selection, no software fallback.
+set -euo pipefail
+sdk="${ANDROID_HOME:?Android SDK required}"
+unset ANDROID_I_WANT_MY_TCG
+emulator="$sdk/emulator/emulator"
+"$emulator" -accel-check
+if [[ $(uname -sm) != 'Linux x86_64' || ! -c /dev/kvm || ! -r /dev/kvm || ! -w /dev/kvm ]]; then
+  echo "This test requires usable Linux KVM" >&2
+  exit 3
+fi
+case "${1:-}" in
+  --check) exit 0 ;;
+  36) platform=36 ;;
+  37) platform=37.0 ;;
+  *) echo "Expected 36 or 37" >&2; exit 2 ;;
+esac
+api=$1
+out=$(realpath "${2:?build directory required}")
+test -s "$out/hnc.test" && test -s "$out/hnc_applabel.dex" || exit 2
+export PATH="$sdk/platform-tools:$sdk/cmdline-tools/latest/bin:$PATH"
+lab=$(mktemp -d)
+name="HNC${api}_${lab##*.}"
+export ANDROID_AVD_HOME="$lab/avd" ANDROID_ADB_SERVER_PORT=5071 ADB_MDNS_AUTO_CONNECT=0
+unset ANDROID_SERIAL ADB_SERVER_SOCKET
+mkdir -p "$ANDROID_AVD_HOME"
+# Do not share an existing ADB server or emulator.
+python3 - <<'PY' || { rmdir "$lab/avd" "$lab"; exit 3; }
+import socket
+for port in [5071,5578,5579]:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1",port))
+PY
+device() { timeout 45 adb -s emulator-5578 "$@"; }
+our_avd() { [[ $(device emu avd name | tr -d '\r' | head -1) == "$name" ]]; }
+cleanup() {
+  set +e
+  if [[ -n ${pid:-} ]] && kill -0 "$pid" 2>/dev/null; then
+    if our_avd; then device emu kill >/dev/null; fi
+    for _ in {1..15}; do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
+    kill "$pid" 2>/dev/null
+    wait "$pid"
+  fi
+  timeout 10 adb kill-server >/dev/null
+  rm -rf -- "$lab"
+}
+trap cleanup EXIT
+adb start-server
+avdmanager create avd --name "$name" --package "system-images;android-$platform;default;x86_64" <<<no
+"$emulator" -avd "$name" -port 5578 -accel on -no-snapshot -no-window -no-audio \
+  -no-boot-anim -no-metrics -gpu swiftshader -cores 2 -memory 3072 >"$lab/boot.log" 2>&1 &
+pid=$!
+timeout 180 adb -s emulator-5578 wait-for-device
+our_avd
+guest_ok() {
+  [[ $(device shell getprop ro.build.version.sdk) == "$api" ]] &&
+  [[ $(device shell getprop ro.boot.qemu) == 1 ]] &&
+  [[ $(device shell getprop ro.hardware) == ranchu ]] &&
+  [[ $(device shell getprop ro.product.cpu.abi) == x86_64 ]]
+}
+guest_ok
+device root
+timeout 90 adb -s emulator-5578 wait-for-device
+our_avd
+guest_ok
+[[ $(device shell id -u) == 0 ]]
+ready() {
+  [[ $(device shell getprop sys.boot_completed) == 1 ]] &&
+  [[ $(device shell service check phone) == 'Service phone: found' ]] &&
+  [[ $(device shell service check isub) == 'Service isub: found' ]]
+}
+deadline=$((SECONDS+300))
+until ready; do
+  if ! kill -0 "$pid" || (( SECONDS >= deadline )); then
+    echo "Android $api did not register both phone and isub" >&2
+    exit 4
+  fi
+  sleep 4
+done
+device shell input keyevent KEYCODE_WAKEUP
+device shell wm dismiss-keyguard
+p=/data/local/tmp/hnc-kvm
+device shell "umask 077 && mkdir $p && mkdir $p/bin $p/run $p/data"
+device push "$out/hnc_applabel.dex" "$p/bin/hnc_applabel.dex"
+device push "$out/hnc.test" "$p/hnc.test"
+device shell "chmod 400 $p/bin/hnc_applabel.dex && chmod 700 $p/hnc.test"
+our_avd
+ready
+timeout 120 adb -s emulator-5578 shell \
+  "cd $p && HNC_TEST_API=$api TMPDIR=$p ./hnc.test -test.v -test.run '^TestRadioAVDReadOnly$' -test.timeout=90s" \
+  | tee "$lab/result.txt"
+grep -q '^--- PASS: TestRadioAVDReadOnly ' "$lab/result.txt"

@@ -1,0 +1,47 @@
+name: HNC Android KVM read-only
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  radio:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - api: '36'
+            platform: '36'
+          - api: '37'
+            platform: '37.0'
+    steps:
+      - name: Check runner hardware and grant only this job user access
+        run: |
+          test -c /dev/kvm || { echo "No KVM on this runner"; exit 3; }
+          if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
+            if ! command -v setfacl >/dev/null; then sudo apt-get install -y acl; fi
+            sudo setfacl -m "u:$(id -un):rw" /dev/kvm
+          fi
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.x'
+          cache: false
+      - name: Install emulator and require acceleration before downloading the image
+        run: |
+          sdkmanager "platform-tools" "emulator"
+          bash tools/radio-kvm/run.sh --check
+      - name: Install stock AOSP and build tools
+        run: |
+          sdkmanager "system-images;android-${{ matrix.platform }};default;x86_64" \
+            "ndk;30.0.16248370" "build-tools;34.0.0" "platforms;android-34"
+      - name: Build the HNC helper and Android x86_64 tests
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/30.0.16248370"
+          bash tools/radio-kvm/build.sh "$RUNNER_TEMP/hnc-test"
+      - name: Check telephone commands and the production preference handler
+        run: bash tools/radio-kvm/run.sh "${{ matrix.api }}" "$RUNNER_TEMP/hnc-test"
