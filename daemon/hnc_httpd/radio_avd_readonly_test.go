@@ -80,13 +80,20 @@ func TestRadioAVDReadOnly(t *testing.T) {
 	if v.CanTrial || v.CanVerify || v.CanKeep || v.CanRestore || v.Token != "" || c.trial != nil {
 		t.Fatal("unexpected write capability")
 	}
-	if w.Code != 200 || !reply.OK || v.State != "readonly" || v.Check == nil || !v.Check.Slots[0].Known {
-		t.Error("production handler did not confirm the first slot")
-	} else if first := v.Check.Slots[0]; first.Slot != 1 || first.LTE != (initial&radioLTE != 0) || first.NR != (initial&radioNR != 0) {
+	if w.Code != 200 || !reply.OK || v.State != "readonly" || v.Check == nil {
+		t.Fatal("production handler did not return a read-only check")
+	}
+	first := &v.Check.Slots[0]
+	if level < 31 {
+		first = v.Check.Preferred
+	} else if v.Check.Preferred != nil {
+		t.Error("preferred mode mixed into USER results")
+	}
+	if first == nil || !first.Known || first.Slot != 1 || first.LTE != (initial&radioLTE != 0) || first.NR != (initial&radioNR != 0) {
 		t.Error("slot 1 does not match the command read")
 	}
 	if level < 31 {
-		if v.Check == nil || !v.Check.Legacy || v.Check.Typed || v.Check.Exact || v.Check.Slots[1].Known || v.Known {
+		if v.Check.Typed || v.Check.Exact || v.Check.Slots[0].Known || v.Check.Slots[1].Known || v.Known {
 			t.Error("legacy mode attributed to a second card or presented as USER policy")
 		}
 		if avdPreferredMask(t, s) != initial {

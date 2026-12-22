@@ -107,8 +107,19 @@ STUBS.update({
                 (android.telephony.TelephonyManager.sent && Boolean.getBoolean("newCall"));
         }
     }""",
+    "os.TelephonyServiceManager": """public class TelephonyServiceManager {}""",
+    "telephony.TelephonyFrameworkInitializer": """import android.os.TelephonyServiceManager;
+    public class TelephonyFrameworkInitializer {
+        static TelephonyServiceManager service = Boolean.getBoolean("cold") ? null : new TelephonyServiceManager();
+        public static TelephonyServiceManager getTelephonyServiceManager() { return service; }
+        public static void setTelephonyServiceManager(TelephonyServiceManager manager) {
+            if (service != null) throw new IllegalStateException();
+            service = manager;
+        }
+    }""",
     "telephony.SubscriptionManager": """public class SubscriptionManager {
         public static int getActiveDataSubscriptionId() {
+            if (TelephonyFrameworkInitializer.getTelephonyServiceManager() == null) return -1;
             if (Boolean.getBoolean("noService")) throw new SecurityException("private");
             if (TelephonyManager.sent && Boolean.getBoolean("slowGuard")) TelephonyManager.expired = true;
             return TelephonyManager.sent && Boolean.getBoolean("changed")
@@ -118,8 +129,24 @@ STUBS.update({
             return Boolean.getBoolean("isub") ? -1 : Integer.getInteger("slot",1);
         }
         public static int getDefaultDataSubscriptionId() { return -1; }
-        public static int getSubscriptionId(int slot) { return -1; }
-        public int[] getSubscriptionIds(int slot) { throw new AssertionError(); }
+        private static int forward(int slot) {
+            if (Boolean.getBoolean("isub")) return -1;
+            if (Boolean.getBoolean("forwardDenied")) throw new SecurityException("private-sub");
+            if (slot != Integer.getInteger("slot", 1)) throw new AssertionError("incorrect slot");
+            if (Boolean.getBoolean("staleSlot") ||
+                    (TelephonyManager.sent && Boolean.getBoolean("replaceSlot"))) return 19428;
+            return Integer.getInteger("sub", 18362);
+        }
+        public static int getSubscriptionId(int slot) {
+            if (android.os.Build.VERSION.SDK_INT < 34) throw new AssertionError();
+            return forward(slot);
+        }
+        public int[] getSubscriptionIds(int slot) {
+            if (android.os.Build.VERSION.SDK_INT >= 34) throw new AssertionError();
+            if (Boolean.getBoolean("missingSlot")) return null;
+            if (Boolean.getBoolean("ambiguousSlot")) return new int[] {forward(slot), 19428};
+            return new int[] {forward(slot)};
+        }
     }""",
     "telephony.TelephonyCallback": """public class TelephonyCallback {
         public interface CellInfoListener { void onCellInfoChanged(java.util.List<CellInfo> list); }
@@ -407,6 +434,29 @@ def main():
         for op in ("refresh", "scan"):
             header = f"HNC-CELL-1 {op} COMPLETE 2 10000 10200 "
             check(header + "2 0" + LTE + NR, *fallback, op=op, dispatch=op + "\n")
+            cold=("cold=true","isub=true")
+            check(header + "2 0" + LTE + NR, *cold, op=op, dispatch=op+"\n")
+            check("CHANGED", *cold, "conflict=true", op=op)
+            check("CHANGED", *cold, "swapPeer=true", op=op, dispatch=op+"\n")
+            check("DENIED", *cold, "isubDenied=true", op=op)
+            for api in (30,31,32,33,34,35,37):
+                check(header + "2 0" + LTE + NR, "cold=true", f"sdk={api}", op=op, dispatch=op+"\n")
+            # Simulate a stale active handle and sub-to-slot cache. Only
+            # the slot-to-sub lookup can observe the replacement.
+            for api in (30, 33, 34, 37):
+                sdk = f"sdk={api}"
+                check(header.replace("COMPLETE 2", "COMPLETE 1") + "2 0" + LTE + NR,
+                      sdk, "slot=0", op=op, dispatch=op + "\n")
+                check("CHANGED", sdk, "staleSlot=true", op=op)
+                check("CHANGED", sdk, "replaceSlot=true", op=op, dispatch=op + "\n")
+                check("DENIED", sdk, "forwardDenied=true", op=op)
+                if api < 34:
+                    check("UNSUPPORTED", sdk, "missing=SubscriptionManager", op=op)
+                    check("CHANGED", sdk, "missingSlot=true", op=op)
+                    check("CHANGED", sdk, "ambiguousSlot=true", op=op)
+                if op == "scan":
+                    check("CHANGED", sdk, "wait=true", "replaceSlot=true",
+                          op=op, dispatch="scan\nstop\n")
             zero = ("sub=0", "isub=true", "idB=0")
             check(header + "2 0" + LTE + NR, *zero, op=op, dispatch=op + "\n")
             check(header + "2 0" + LTE + NR, *fallback, "idB=0", op=op, dispatch=op + "\n")

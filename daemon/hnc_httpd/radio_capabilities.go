@@ -44,9 +44,10 @@ type radioBandReport struct {
 }
 
 type radioCapabilities struct {
-	Access   radioAccess      `json:"access"`
-	Platform string           `json:"platform"`
-	Bands    *radioBandReport `json:"bands,omitempty"`
+	Access      radioAccess       `json:"access"`
+	Platform    string            `json:"platform"`
+	Bands       *radioBandReport  `json:"bands,omitempty"`
+	LockPreview *radioLockPreview `json:"lock_preview,omitempty"`
 }
 
 const bandWorkerArg = "-internal-radio-bands"
@@ -104,12 +105,17 @@ func radioBandWorker(radio bool) int {
 	return 0
 }
 
+func (b radioBandReport) report() qmibands.Report {
+	return qmibands.Report{Hardware: b.Hardware, LTE: b.LTE, NR: b.NR, Policy: b.Policy,
+		LTEPolicy: b.LTEPolicy, SAPolicy: b.SAPolicy, NSAPolicy: b.NSAPolicy}
+}
+
 func decodeRadioBands(raw []byte) radioBandReport {
 	var b radioBandReport
 	if len(raw) > maxDualBytes || json.Unmarshal(raw, &b, json.RejectUnknownMembers(true)) != nil {
 		return radioBandReport{Hardware: qmibands.Invalid, Policy: qmibands.Unavailable}
 	}
-	base := qmibands.Report{Hardware: b.Hardware, LTE: b.LTE, NR: b.NR, Policy: b.Policy, LTEPolicy: b.LTEPolicy, SAPolicy: b.SAPolicy, NSAPolicy: b.NSAPolicy}
+	base := b.report()
 	if b.Clients == nil {
 		if len(raw) > 4096 || b.Radio || !base.Valid() {
 			return invalidBands()
@@ -338,6 +344,10 @@ func (s *server) handleRadioCapabilities(w http.ResponseWriter, r *http.Request)
 			b.NR = []int{}
 		}
 		result.Bands = &b
+	}
+	result.LockPreview = nil
+	if !cells {
+		result.LockPreview = result.previewBands()
 	}
 	writeJSON(w, 200, map[string]any{"ok": true, "capabilities": result})
 }

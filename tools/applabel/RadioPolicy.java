@@ -80,8 +80,7 @@ public final class RadioPolicy {
         TelephonyManager service = context.getSystemService(TelephonyManager.class);
         if (service == null) return "UNSUPPORTED";
         int[] fallback;
-        if (initialized && Build.VERSION.SDK_INT == 36 && sub > 0
-                && !missing(sub) && !singleModem(service)) {
+        if (requiresPair(initialized, sub, service)) {
             // Restoring the public API must not drop the original dual-SIM
             // checks on app_process builds with a previously empty cache.
             fallback = serviceIds();
@@ -118,7 +117,7 @@ public final class RadioPolicy {
     // app_process calls our main directly. ActivityThread.systemMain does
     // not perform the ordinary ActivityThread.main telephony bootstrap.
     // Only fill this process's missing service lookup, never replace a ROM's.
-    private static boolean initializeTelephony() throws ReflectiveOperationException {
+    static boolean initializeTelephony() throws ReflectiveOperationException {
         if (Build.VERSION.SDK_INT < 30 || Build.VERSION.SDK_INT > 37) return false;
         try {
             Class<?> init = Class.forName("android.telephony.TelephonyFrameworkInitializer");
@@ -165,6 +164,11 @@ public final class RadioPolicy {
         }
         String problem = guard.access();
         return problem == null ? "HNC-PREFERRED-1 " + (slot + 1) + " " + classify(value) : problem;
+    }
+
+    static boolean requiresPair(boolean initialized, int sub, TelephonyManager service) {
+        return initialized && Build.VERSION.SDK_INT == 36 && sub > 0
+                && !missing(sub) && !singleModem(service);
     }
 
     private static boolean singleModem(TelephonyManager tm) {
@@ -336,6 +340,26 @@ public final class RadioPolicy {
         return nr ? "NR" : "OTHER";
     }
 
+    static KeyguardManager keyguardService(Context context) {
+        try {
+            return context.getSystemService(KeyguardManager.class);
+        } catch (IllegalStateException failure) {
+            // Android 17 may cache the window binder, then fail reading the
+            // animator scale because app_process has no app shared memory.
+            // Retry only that lookup once. Never infer that a device is unlocked.
+            if (Build.VERSION.SDK_INT == 37 &&
+                    "ApplicationSharedMemory not initialized".equals(failure.getMessage())) {
+                for (StackTraceElement frame : failure.getStackTrace()) {
+                    if ("android.view.WindowManagerGlobal".equals(frame.getClassName())
+                            && "getWindowManagerService".equals(frame.getMethodName())) {
+                        return context.getSystemService(KeyguardManager.class);
+                    }
+                }
+            }
+            throw failure;
+        }
+    }
+
     private static final class Guard {
         final UserManager users;
         final KeyguardManager keyguard;
@@ -351,26 +375,6 @@ public final class RadioPolicy {
             calls = context.getSystemService(TelecomManager.class);
             subscriptions = Build.VERSION.SDK_INT >= 34 ? null
                     : context.getSystemService(SubscriptionManager.class);
-        }
-
-        private static KeyguardManager keyguardService(Context context) {
-            try {
-                return context.getSystemService(KeyguardManager.class);
-            } catch (IllegalStateException failure) {
-                // Android 17 may cache the window binder, then fail reading the
-                // animator scale because app_process has no app shared memory.
-                // Retry only that lookup once. Never infer that a device is unlocked.
-                if (Build.VERSION.SDK_INT == 37 &&
-                        "ApplicationSharedMemory not initialized".equals(failure.getMessage())) {
-                    for (StackTraceElement frame : failure.getStackTrace()) {
-                        if ("android.view.WindowManagerGlobal".equals(frame.getClassName())
-                                && "getWindowManagerService".equals(frame.getMethodName())) {
-                            return context.getSystemService(KeyguardManager.class);
-                        }
-                    }
-                }
-                throw failure;
-            }
         }
 
         private boolean foregroundOwner() throws ReflectiveOperationException {

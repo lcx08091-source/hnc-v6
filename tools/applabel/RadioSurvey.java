@@ -87,9 +87,10 @@ public final class RadioSurvey {
         Class<?> at = Class.forName("android.app.ActivityThread");
         Object thread = at.getMethod("systemMain").invoke(null);
         Context context = (Context) at.getMethod("getSystemContext").invoke(thread);
+        boolean initialized = RadioPolicy.initializeTelephony();
         String problem = access(context);
         if (problem != null) return problem;
-        Guard guard = new Guard(context);
+        Guard guard = new Guard(context, initialized);
         problem = guard.check();
         if (problem != null) return problem;
         TelephonyManager tm = context.getSystemService(TelephonyManager.class);
@@ -212,7 +213,7 @@ public final class RadioSurvey {
 
     private static String access(Context context) throws Exception {
         UserManager users = context.getSystemService(UserManager.class);
-        KeyguardManager keyguard = context.getSystemService(KeyguardManager.class);
+        KeyguardManager keyguard = RadioPolicy.keyguardService(context);
         LocationManager location = context.getSystemService(LocationManager.class);
         TelecomManager calls = context.getSystemService(TelecomManager.class);
         if (users == null || keyguard == null || location == null || calls == null) return "UNSUPPORTED";
@@ -232,15 +233,22 @@ public final class RadioSurvey {
         final Context context;
         final int sub, slot;
         final int[] service;
+        final SubscriptionManager subscriptions;
         TelephonyManager bound;
 
-        Guard(Context c) throws Exception {
+        Guard(Context c, boolean initialized) throws Exception {
             context = c;
             int active = SubscriptionManager.getActiveDataSubscriptionId();
             // A missing public subscription cache may have a service answer.
             // Never switch sources mid-measurement or on a permission error.
-            service = RadioPolicy.activeServiceIds(active);
-            if (service != null) {
+            boolean pair = RadioPolicy.requiresPair(initialized, active,
+                    context.getSystemService(TelephonyManager.class));
+            service = pair ? RadioPolicy.serviceIds() : RadioPolicy.activeServiceIds(active);
+            subscriptions = service != null || Build.VERSION.SDK_INT >= 34 ? null
+                    : context.getSystemService(SubscriptionManager.class);
+            if (pair && (service == null || service[service[2]] != active)) {
+                sub = slot = -1;
+            } else if (service != null) {
                 slot = service[2];
                 sub = service[slot];
             } else {
@@ -249,6 +257,7 @@ public final class RadioSurvey {
             }
         }
 
+        @SuppressWarnings("deprecation")
         String check() throws Exception {
             String problem = access(context);
             if (problem != null) return problem;
@@ -258,6 +267,16 @@ public final class RadioSurvey {
             if (service != null) {
                 if (!Arrays.equals(service, RadioPolicy.serviceIds())) return "CHANGED";
                 return access(context);
+            }
+            // A same-slot replacement can leave both active-subscription
+            // and reverse-lookup caches unchanged. Check the forward mapping
+            // before dispatch and discard an in-flight result on conflict.
+            if (Build.VERSION.SDK_INT >= 34) {
+                if (SubscriptionManager.getSubscriptionId(slot) != sub) return "CHANGED";
+            } else {
+                if (subscriptions == null) return "UNSUPPORTED";
+                int[] ids = subscriptions.getSubscriptionIds(slot);
+                if (ids == null || ids.length != 1 || ids[0] != sub) return "CHANGED";
             }
             if (SubscriptionManager.getActiveDataSubscriptionId() != sub
                     || SubscriptionManager.getSlotIndex(sub) != slot) return "CHANGED";

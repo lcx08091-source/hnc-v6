@@ -54,6 +54,7 @@ func TestWebUIRadioContract(t *testing.T) {
 			if in.Mode == "noBind" {
 				secondary = qmibands.DualClient{Binding:"denied", Mode:"unknown", LTELock:"unknown", NRLock:"unknown",Cells:"unavailable"}
 			}
+			if in.Mode == "reportedLock" { secondary.NRLock = "locked" }
 			return radioCapabilities{
 				Platform:"qualcomm", Access:decodeRadioAccess("HNC-POLICY-1 1 LTE_NR LTE UNKNOWN",true),
 				Bands:&radioBandReport{Hardware:"observed", LTE:[]int{1,3,66}, NR:[]int{1,3,5,8,20,28,38,40,41,66,77,78}, Policy:"observed", LTEPolicy:true, SAPolicy:true, NSAPolicy:true,
@@ -82,8 +83,10 @@ func TestWebUIRadioContract(t *testing.T) {
 				Bands: &radioBandReport{Hardware:"observed", LTE:[]int{1,3,66}, NR:[]int{41,78}, Policy:"observed", LTEPolicy:true, SAPolicy:true},
 			}
 			switch in.Mode {
-			case "dualBands","noBind","badMode","badSubset","badLock","unsolicited","absentMode":
+			case "dualBands","noBind","badMode","badSubset","badLock","unsolicited","absentMode","badPreview","badScope","oldPreview","reportedLock":
 				return dualBands(false)
+			case "unsupported":
+				return radioCapabilities{Platform:"unknown",Access:radioAccess{State:"unsupported"}}
 			case "mtk":
 				r.Platform, r.Bands = "mediatek",nil
 			case "qmiBusy":
@@ -135,6 +138,15 @@ func TestWebUIRadioContract(t *testing.T) {
 			}
 			p.CanCheck = dual && !trial
 			if op == "check" && p.CanCheck && token == "" {
+				if strings.HasPrefix(in.Mode,"legacy") {
+					controller := radioTrialController{settings:true}
+					frame := "HNC-PREFERRED-1 2 LTE_NR"
+					if in.Mode == "legacyLTE" { frame = "HNC-PREFERRED-1 1 LTE" }
+					v, _ := controller.typedCheck(frame,true)
+					if in.Mode == "legacyToken" { v.Token = "TEST_OFFER" }
+					if in.Mode == "legacyConflict" { v.Check.Slots[0].Known = true }
+					return v,nil
+				}
 				if strings.HasPrefix(in.Mode,"refused") {
 					controller := radioTrialController{settings:true}
 					v, _ := controller.typedCheck("DENIED",false)
@@ -276,6 +288,16 @@ async function verify(page, html, call) {
       drop=false;
       return route.abort();
     }
+    // Only a primary physical carrier can carry the downlink relation.
+    // Exercise the WebUI with a deliberately conflicting service/peer record.
+    if (event.op==='assess' && data.status===200 && mode==='carrierCheck') {
+      const response=JSON.parse(data.body), a=response.assessment;
+      const test={...a.serving[0],role:'primary',downlink_check:'compatible'};
+      a.serving=[test];
+      a.carriers=[test, {...test,band:'n41',downlink_check:'conflict'}, {...test,downlink_check:'unverified'},
+        {...test,role:'secondary'}, {...test,band:''}, {...test,arfcn:-1}, {...test,downlink_check:'unexpected'}];
+      data.body=JSON.stringify(response);
+    }
     // 模拟中间层返回残缺字段，不能从本次无效结果推断正常状态。
     if (mode==='partial' && data.status===200) {
       const response=JSON.parse(data.body);
@@ -283,6 +305,14 @@ async function verify(page, html, call) {
       if (response.quality) delete response.quality.p90_ms;
       if (response.capabilities) response.capabilities.bands.nr=[78,78];
       if (response.survey) delete response.survey.networks;
+      data.body=JSON.stringify(response);
+    }
+    if (event.op==='capabilities' && data.status===200 &&
+        ['badPreview','badScope','oldPreview'].includes(mode)) {
+      const response=JSON.parse(data.body), c=response.capabilities;
+      if (mode==='oldPreview') delete c.lock_preview;
+      if (mode==='badPreview') c.lock_preview.groups[4].bands.push(20);
+      if (mode==='badScope') c.lock_preview.mode='write';
       data.body=JSON.stringify(response);
     }
     if (event.op==='capabilities' && data.status===200 &&
@@ -386,6 +416,14 @@ async function verify(page, html, call) {
   assert.equal(latest().status,429);
   assert.doesNotMatch(await latency.textContent(),/32\.5|88\.5/);
   assert.match(await status.textContent(),/15 秒/);
+  mode='carrierCheck';
+  await call('restart');
+  await tap('assess');
+  const carrierText=await observation.textContent();
+  assert.match(carrierText,/主 · 下行频点与频段相符.*主 · 下行频点与频段不符.*主 · 下行频点待核/);
+  assert.equal(carrierText.match(/下行频点/g).length,3);
+  assert.doesNotMatch(carrierText,/已锁定|可锁定|已驻留|unexpected/);
+  mode='';
   // 刷新偏好确认换卡时，旧卡的服务小区及测量结果必须同时清空。
   await call('restart');
   await tap('quality');
@@ -554,12 +592,13 @@ async function verify(page, html, call) {
   assert.equal(latest().status,429);
   assert.match(await status.textContent(), /30 秒/);
   assert.equal(await caps.textContent(),'');
-  for (const [variant,pattern] of [['mtk',/联发科/],['qmiBusy',/无法确认唯一来源/],['locked',/解锁/]]) {
+  for (const [variant,pattern] of [['mtk',/联发科/],['qmiBusy',/无法确认唯一来源/],['locked',/解锁/],['unsupported',/系统移动网络设置/]]) {
     await call('restart');
     mode=variant;
     await tap('capabilities');
     assert.match(await caps.innerText(),pattern);
     assert(await unavailable('modem'));
+    assert.equal(await caps.locator('.radio-preview').count(),0);
     assert.doesNotMatch(await caps.innerText(),/B66|n78|已锁定/);
   }
   mode='partial';
@@ -584,8 +623,46 @@ async function verify(page, html, call) {
   assert.match(summary,/副订阅.*NR SA.*8\/12.*未选 n20、n38、n40、n66.*NR NSA.*8\/12.*未选 n1、n8、n28、n77/);
   assert.doesNotMatch(summary,/主订阅.*卡 [12]|已解锁|已锁定|服务制式|LTE 邻区/);
   assert(await panel.evaluate(e=>e.scrollWidth<=e.clientWidth+1));
+  const preview=caps.locator('.radio-preview'), families=preview.locator('select');
+  const chips=preview.locator('.radio-bands button'), markers=preview.locator('[role="status"]');
+  n=events.length;
+  assert.match(await preview.innerText(),/状态未确认[\s\S]*不更改网络/);
+  assert.deepEqual(await families.locator('option').allTextContents(),
+    ['主订阅 · LTE','主订阅 · NR SA','主订阅 · NR NSA','副订阅 · LTE','副订阅 · NR SA','副订阅 · NR NSA']);
+  assert.deepEqual(await chips.allTextContents(),['B1','B3','B66']);
+  await chips.nth(2).tap();
+  assert.match(await markers.textContent(),/保留 2\/3.*排除 B66/);
+  await chips.nth(1).tap();
+  await chips.nth(0).tap();
+  assert.equal(await preview.locator('[aria-pressed=true]').count(),1);
+  assert.match(await markers.textContent(),/至少保留/);
+  await preview.getByRole('button',{name:'重置预览'}).tap();
+  assert.match(await markers.textContent(),/保留 3\/3/);
+  await families.selectOption('4');
+  assert.deepEqual(await chips.allTextContents(),['n1','n3','n5','n8','n28','n41','n77','n78']);
+  await chips.last().tap();
+  assert.match(await markers.textContent(),/保留 7\/8.*排除 n78/);
+  await families.selectOption('5');
+  assert.deepEqual(await chips.allTextContents(),['n3','n5','n20','n38','n40','n41','n66','n78']);
+  assert.match(await markers.textContent(),/保留 8\/8/);
+  assert.equal(events.length,n);
+  assert.equal(latest().changes,mutations);
+  assert(await panel.evaluate(e=>e.scrollWidth<=e.clientWidth+1));
+  await readDual('oldPreview');
+  assert.equal(await preview.count(),0);
+  assert.match(await caps.textContent(),/主订阅.*NR SA.*12\/12/);
+  for (const variant of ['badPreview','badScope']) {
+    await readDual(variant);
+    assert.match(await status.textContent(),/预览与核对结果不一致/);
+    assert.equal(await caps.textContent(),'');
+    assert(await unavailable('modem'));
+  }
+  await readDual('reportedLock');
+  assert.match(await preview.innerText(),/基带报告已有锁定/);
+  console.log('PASS 主副订阅支持的频段预览、至少保留一个、缺读降级、只读回执校验与无额外请求');
   n=events.length;
   await tap('modem');
+  assert.equal(await preview.count(),0);
   assert.deepEqual(ops(n),['capabilities']);
   assert.deepEqual(latest().input,{radio:true});
   assert.match(await caps.textContent(),/主订阅.*服务制式.*LTE.*LTE 邻区.*0 条候选.*副订阅.*服务制式.*NR.*LTE 邻区.*未返回列表/);
@@ -594,6 +671,7 @@ async function verify(page, html, call) {
   assert.equal(latest().status,429);
   assert.equal(await caps.textContent(),'');
   await readDual('noBind');
+  assert.equal(await families.locator('option').count(),3);
   assert.match(await caps.textContent(),/副订阅.*未确认绑定.*系统拒绝读取/);
   assert.doesNotMatch(await caps.textContent(),/副订阅.*未选/);
   mode='locationOff';
@@ -652,6 +730,27 @@ async function verify(page, html, call) {
   await tap('state');
   assert.deepEqual(ops(n),['state']);
   assert(await button('check').isVisible());
+  for (const [variant,pattern] of [['legacyLTE',/默认数据卡 1.*LTE\) 包含.*NR\) 未包含/],
+      ['legacyNR',/默认数据卡 2.*LTE\) 包含.*NR\) 包含/]]) {
+    mode=variant;
+    await tap('check');
+    assert.match(await pref.textContent(),pattern);
+    assert.match(await pref.textContent(),/系统首选制式.*Android 10 \/ 11/);
+    assert.doesNotMatch(await pref.textContent(),/允许 [45]G|上网卡槽|卡槽 [12]|之前　/);
+    for (const op of ['disable_nr','allow_nr','verify_nr','restore','keep']) assert(await unavailable(op));
+    await tap('settings');
+    assert.doesNotMatch(await pref.textContent(),/核对前后变化/);
+    assert.equal(await button('check').innerText(),'核对首选制式');
+  }
+  for (const variant of ['legacyToken','legacyConflict']) {
+    mode=variant;
+    await tap('check');
+    assert.match(await status.textContent(),/系统首选制式读数不完整/);
+    assert.equal(await pref.textContent(),'');
+    await tap('state');
+  }
+  assert.equal(latest().changes,baseline);
+  console.log('PASS Android 10/11 默认数据卡首选制式独立显示、无写入与双卡对比、拒绝冲突回执');
   mode='singleRead';
   await tap('check');
   assert.deepEqual(latest().input,{op:'check'});

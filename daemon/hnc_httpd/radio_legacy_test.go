@@ -15,12 +15,14 @@ func TestRadioLegacyPreference(t *testing.T) {
 	} {
 		c := radioTrialController{settings: true, token: "old", verifyOffer: true}
 		v, ok := c.typedCheck(tc.reply, true)
-		if !ok || v.State != "readonly" || v.Known || v.Check == nil || !v.Check.Legacy || v.Check.Typed || v.Check.Exact || v.Check.Qualified || v.CanTrial || v.CanVerify || v.Token != "" || c.token != "" || c.verifyOffer {
+		if !ok || v.State != "readonly" || v.Known || v.Check == nil || v.Check.Preferred == nil || v.Check.Typed || v.Check.Exact || v.Check.Qualified || v.CanTrial || v.CanVerify || v.Token != "" || c.token != "" || c.verifyOffer {
 			t.Fatalf("invalid legacy capability: %+v", v)
 		}
+		if *v.Check.Preferred != (radioSlotPreference{Slot: tc.slot, Known: true, LTE: tc.lte, NR: tc.nr}) {
+			t.Fatalf("wrong default preference: %+v", v.Check.Preferred)
+		}
 		for i, s := range v.Check.Slots {
-			known := i+1 == tc.slot
-			if s.Slot != i+1 || s.Known != known || s.LTE != (known && tc.lte) || s.NR != (known && tc.nr) {
+			if s != (radioSlotPreference{Slot: i + 1}) {
 				t.Fatalf("invalid slot %d: %+v", i, s)
 			}
 		}

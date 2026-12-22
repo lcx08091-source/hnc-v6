@@ -108,7 +108,9 @@ type radioSlotPreference struct {
 	NR    bool `json:"nr"`
 }
 type radioPreferenceCheck struct {
-	Legacy    bool                   `json:"legacy,omitempty"`
+	// Keep the preferred mode out of Slots. Cached clients interpret a
+	// known slot as a user permission, even when no such API exists.
+	Preferred *radioSlotPreference   `json:"preferred,omitempty"`
 	Typed     bool                   `json:"typed,omitempty"`
 	Slots     [2]radioSlotPreference `json:"slots"`
 	Syntax    bool                   `json:"syntax"`
@@ -243,9 +245,9 @@ func (c *radioTrialController) typedCheck(raw string, success bool) (radioPrefer
 		switch f[2] {
 		case "LTE_NR", "LTE", "NR", "OTHER":
 			slot, _ := strconv.Atoi(f[1])
-			check := &radioPreferenceCheck{Legacy: true}
+			check := &radioPreferenceCheck{}
 			check.Slots[0].Slot, check.Slots[1].Slot = 1, 2
-			check.Slots[slot-1] = radioSlotPreference{Slot: slot, Known: true,
+			check.Preferred = &radioSlotPreference{Slot: slot, Known: true,
 				LTE: f[2] == "LTE" || f[2] == "LTE_NR", NR: f[2] == "NR" || f[2] == "LTE_NR"}
 			v := c.status("readonly", "仅核对默认数据卡的系统首选制式。无法确认当前驻留或单独的 5G 许可。", radioReading{})
 			v.Check = check

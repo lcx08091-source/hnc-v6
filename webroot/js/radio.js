@@ -22,6 +22,20 @@
       return note(card(v.slot) + ' · ' + slotValue(v));
     }).join('') + '</div>';
   }
+  // Android 10/11 supplies the preferred network type for the default
+  // data SIM only. It is not an allowed-network-types USER mask.
+  function legacyPreference(p) {
+    var c = p.check, v = c.preferred;
+    if (p.state !== 'readonly' || p.known || p.slot !== 0 || p.nr_allowed ||
+        !v || !validSlot(v.slot) || v.known !== true || typeof v.lte !== 'boolean' || typeof v.nr !== 'boolean' ||
+        c.slots.some(function (slot) { return slot.known || slot.lte || slot.nr; }) ||
+        c.typed || c.paired || c.exact || c.qualified || p.token || p.can_trial || p.can_verify || p.can_keep || p.can_restore) {
+      throw Error('系统首选制式读数不完整');
+    }
+    return '<div class="radio-cells"><strong>系统首选制式 · 默认数据卡 ' + v.slot + '</strong>' +
+      note('4G (LTE) ' + (v.lte ? '包含' : '未包含') + ' · 5G (NR) ' + (v.nr ? '包含' : '未包含')) +
+      note('Android 10 / 11 暂不提供双卡对比。') + '</div>';
+  }
   function preferenceSnapshot(p) {
     var c = p.check;
     var verified = p.known && (c.typed === true || (c.exact === true && c.paired === true)) &&
@@ -60,7 +74,7 @@
     if (Number.isFinite(v.sinr_db)) fields.push('SINR ' + v.sinr_db + ' dB');
     return fields.join(' · ');
   }
-  function cells(title, list) {
+  function cells(title, list, carriers) {
     if (!list || !list.length) return '';
     return '<div class="radio-cells"><strong>' + esc(title) + '</strong>' + list.map(function (v) {
       if (!v || (v.rat !== 'NR' && v.rat !== 'LTE')) return note('小区记录不完整');
@@ -70,6 +84,11 @@
       var name = [v.rat, v.band || '频段未知', '频点 ' + (channel ? v.arfcn : '—'), 'PCI ' + (pci ? v.pci : '—')];
       if (v.role === 'primary') name.push('主');
       if (v.role === 'secondary') name.push('辅');
+      if (carriers && v.role === 'primary' && channel && v.band) {
+        if (v.downlink_check === 'compatible') name.push('下行频点与频段相符');
+        if (v.downlink_check === 'conflict') name.push('下行频点与频段不符');
+        if (v.downlink_check === 'unverified') name.push('下行频点待核');
+      }
       var freshness = Number.isInteger(v.age_sec) && v.age_sec >= 0 ? '采样时已缓存 ' + v.age_sec + ' 秒' : '时效未知';
       return note(name.join(' · ')) + note([level(v), freshness, v.samples > 1 ? v.samples + ' 次读数' : ''].filter(Boolean).join(' · '));
     }).join('') + '</div>';
@@ -87,7 +106,7 @@
     html += cells('值得复测的邻区', a.candidates) +
       note(a.neighbors.length ? '信号质量不能反映基站拥塞。' : '系统没有提供可用的邻区记录。');
     return html + '<details><summary>载波与邻区详情</summary>' +
-      cells('载波', a.carriers) + cells('邻区', a.neighbors) +
+      cells('载波', a.carriers, true) + cells('邻区', a.neighbors) +
       note('较早记录 ' + (Number.isInteger(a.stale_count) ? a.stale_count : '—') + ' 条 · 未能判定 ' + (Number.isInteger(a.unknown_count) ? a.unknown_count : '—') + ' 条') +
       note('记录可能重叠。电平快照不能直接归到某个 PCI。') + '</details>';
   }
@@ -117,7 +136,7 @@
     if (!a || typeof a.state !== 'string' || ['qualcomm', 'mediatek', 'unknown'].indexOf(result.platform) < 0) incomplete();
     if (a.state !== 'sampled') {
       if (bands || a.slot != null) incomplete();
-      return note(({ location_off: '请开启系统定位，再读取高通邻区摘要。', denied: '系统未授权读取制式信息。', unsupported: '需 Android 13 或更高版本和可用的电话服务。',
+      return note(({ location_off: '请开启系统定位，再读取高通邻区摘要。', denied: '系统未授权读取制式信息。', unsupported: '系统未提供可核验的制式策略，可在系统移动网络设置中查看。',
         changed: '上网卡未确认或已变化。', locked: '请在机主账户解锁后重试。', call: '请在通话结束后重试。',
         timeout: '系统未及时响应。', unconfirmed: '未取得可核验的制式信息。' })[a.state] || '本次核对未完成。');
     }
@@ -221,6 +240,71 @@
       note('读到的非空策略字段　' + (roles.length ? roles.join('、') : reason(bands.policy))) + '</div>' +
       note('基带查询未绑定卡槽，无法据此判断某张卡当前允许的频段或锁定能力。');
   }
+  // One transient projection from the same response. No polling, storage,
+  // assignment to Android slots, or requests with selected bands.
+  function bandPreview(result, radio) {
+    var p = result.lock_preview, b = result.bands;
+    if (p === undefined) return null; // older server or no bound report
+    function invalid() { throw Error('频段预览与核对结果不一致，请重新核对。'); }
+    if (radio || !b || !b.clients || !p || p.mode !== 'read_only' || b.hardware !== 'observed') invalid();
+    var locked = b.clients.some(function (c) { return c.lte_lock === 'locked' || c.nr_lock === 'locked'; });
+    if (p.reason !== (locked ? 'reported_lock' : 'state_unknown')) invalid();
+    var groups = p.groups === undefined ? [] : p.groups;
+    if (!Array.isArray(groups) || groups.length > 6) invalid();
+    var last = -1, labels = ['LTE', 'NR SA', 'NR NSA'];
+    var options = groups.map(function (g, i) {
+      if (!g || (g.client !== 0 && g.client !== 1) || !Array.isArray(g.bands)) invalid();
+      var index = ['lte', 'sa', 'nsa'].indexOf(g.family), order = g.client * 3 + index;
+      var v = b.clients[g.client];
+      if (index < 0 || order <= last || v.binding !== 'observed' || !v[g.family] ||
+          !(v.mode === 'lte_nr' || (index === 0 && v.mode === 'lte') || (index === 1 && v.mode === 'nr'))) invalid();
+      last = order;
+      var allowed = (index === 0 ? b.lte : b.nr).filter(function (n) {
+        return v[g.family].missing.indexOf(n) < 0;
+      });
+      if (allowed.length !== g.bands.length || allowed.some(function (n, k) { return n !== g.bands[k]; })) invalid();
+      return '<option value="' + i + '">' + (g.client ? '副订阅' : '主订阅') + ' · ' + labels[index] + '</option>';
+    }).join('');
+    var box = document.createElement('div');
+    box.className = 'radio-cells radio-preview';
+    box.innerHTML = '<strong>频段预览</strong>' + note(locked ? '基带报告已有锁定，本页不会更改或解除。' : '现有锁定状态未确认。');
+    if (!options) {
+      box.innerHTML += note('本次未获得与制式匹配的频段偏好。');
+      return box;
+    }
+    box.innerHTML += note('点选要保留的频段，仅在本页比较，不更改网络。') +
+      '<select class="selbox" aria-label="预览订阅和制式">' + options + '</select><div class="radio-bands"></div>' +
+      '<div class="note" role="status"></div><button type="button" class="linkish">重置预览</button>';
+    var select = box.querySelector('select'), grid = box.querySelector('.radio-bands'), info = box.querySelector('[role="status"]');
+    function describe() {
+      var list = Array.prototype.map.call(grid.querySelectorAll('[aria-pressed="false"]'), function (el) { return el.textContent; });
+      var total = grid.childElementCount;
+      info.textContent = '保留 ' + (total - list.length) + '/' + total + (list.length ? ' · 排除 ' + list.join('、') : ' · 与原偏好一致');
+    }
+    function reset() {
+      var g = groups[select.selectedIndex], prefix = g.family === 'lte' ? 'B' : 'n';
+      grid.innerHTML = g.bands.map(function (n) {
+        return '<button type="button" aria-pressed="true">' + prefix + n + '</button>';
+      }).join('');
+      describe();
+    }
+    select.onchange = reset;
+    box.onclick = function (event) {
+      var btn = event.target.closest('button');
+      if (!btn) return;
+      event.stopPropagation();
+      if (btn.parentNode !== grid) { reset(); return; }
+      var selected = btn.getAttribute('aria-pressed') === 'true';
+      if (selected && grid.querySelectorAll('[aria-pressed="true"]').length === 1) {
+        info.textContent = '请至少保留一个频段。';
+        return;
+      }
+      btn.setAttribute('aria-pressed', String(!selected));
+      describe();
+    };
+    reset();
+    return box;
+  }
   function quality(q) {
     if (!q || typeof q.available !== 'boolean' || typeof q.detail !== 'string') throw Error('缺少测量结果');
     var html = note(q.detail);
@@ -239,16 +323,16 @@
     var closed = false, pending = '', preference = null, timer, deadline;
     var survey = null;
     // One panel, one manual round trip. No storage, polling or write token.
-    var checkedAt = 0, comparison = null, expiry, compareWindow = 5 * 60 * 1000;
+    var checkedAt = 0, comparison = null, expiry, compareWindow = 5 * 60 * 1000, legacyOnly = false;
     function forgetComparison() {
       clearTimeout(expiry);
       comparison = null;
-      if (check) check.textContent = '核对双卡偏好';
+      if (check) check.textContent = legacyOnly ? '核对首选制式' : '核对双卡偏好';
     }
     function rememberSlots(p) {
       forgetComparison();
       var elapsed = Date.now() - checkedAt;
-      if (!p || !p.check || !checkedAt || elapsed < 0 || elapsed >= compareWindow) return;
+      if (!p || !p.check || p.check.preferred || !checkedAt || elapsed < 0 || elapsed >= compareWindow) return;
       comparison = preferenceSnapshot(p);
       expiry = setTimeout(function () {
         forgetComparison();
@@ -261,8 +345,8 @@
     sheet('<h3>蜂窝网络</h3><div class="sub">仅限本机 · 小区参数可能透露位置，请勿公开截图。</div>' +
       '<div id="radio-panel">' +
       '<section class="tool-block"><h4>小区与信号</h4>' +
-      '<details class="radio-lock"><summary>频段 · 频点 · PCI <span class="badge b-gray">锁定未开放</span></summary>' +
-      note('只读取一次。锁频段、锁频点和锁 PCI 需逐机验证写入、驻留与解锁。') +
+      '<details class="radio-lock"><summary>频段 · 频点 · PCI · 小区 <span class="badge b-gray">锁定未开放</span></summary>' +
+      note('锁频段、锁频点和锁 PCI 仍需验证写入、驻留与恢复。不同小区可能使用相同 PCI。') +
       group(button('capabilities', '核对制式与频段')) +
       '<div id="radio-cells-action" hidden>' + note('读取邻区需要定位权限。仅在本机显示摘要，不展示频点或 PCI。') +
       group(button('modem', '高通邻区摘要')) + '</div><div id="radio-caps"></div></details>' +
@@ -382,7 +466,14 @@
       }
       var html = checked ? slotPreferences(p.check) :
         '<strong>' + card(p.slot) + ' · ' + (p.known ? (p.nr_allowed ? '允许 5G' : '未允许 5G') : '偏好未知') + '</strong>';
-      if (checked) {
+      var legacy = checked && p.check.preferred !== undefined;
+      if (legacy) {
+        html = legacyPreference(p);
+        legacyOnly = true;
+        forgetComparison();
+        checkedAt = 0;
+      } else if (checked) {
+        legacyOnly = false;
         var age = Date.now() - checkedAt;
         var current = preferenceSnapshot(p);
         if (comparison && age >= 0 && age < compareWindow) html = compareSlots(comparison, current);
@@ -398,7 +489,7 @@
           check.textContent = '核对前后变化';
         } else forgetComparison();
       }
-      html += note(p.detail) + (checked || p.known ? note('实际连接制式由系统和运营商决定。') : '');
+      html += note(p.detail) + (!legacy && (checked || p.known) ? note('实际连接制式由系统和运营商决定。') : '');
       if (p.can_settings === true && !(op === 'settings' && comparison)) html += group(button('settings', '打开系统移动网络设置'));
       if (checked && p.check.typed !== true && token && canVerify(p)) html += group(button('verify_nr', '验证关闭 5G · 30 秒'));
       if (!checked && token && p.state === 'ready' && p.can_trial === true && p.known) html += group(p.nr_allowed ?
@@ -465,7 +556,9 @@
         else if (op === 'quality') showSample(anchor, r.quality, quality(r.quality));
         else if (capability) {
           var html = capabilities(r.capabilities, radio);
+          var preview = bandPreview(r.capabilities, radio);
           showSample(anchor, r.capabilities.access, html);
+          if (preview) anchor.insertBefore(preview, anchor.firstElementChild.nextSibling);
           var bands = r.capabilities.bands;
           cellsAction.hidden = !(bands && bands.clients && bands.clients.some(function (v) { return v.binding === 'observed'; }));
         }
