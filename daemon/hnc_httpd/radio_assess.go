@@ -28,6 +28,9 @@ type radioCell struct {
 	Age     *int   `json:"age_sec,omitempty"`
 	Samples int    `json:"samples"`
 	stamp   time.Duration
+
+	// 仅说明明确物理下行载波与标注频段的栅格关系，不证明时效、驻留或锁定。
+	DownlinkCheck string `json:"downlink_check,omitempty"`
 }
 
 type radioKey struct {

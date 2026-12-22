@@ -142,6 +142,11 @@ func InspectDual(ctx context.Context, radio bool) DualReport {
 }
 
 func inspectDual(parent context.Context, open func() (transport, error), radio bool) DualReport {
+	return inspectClients(parent, open, radio, nil)
+}
+
+// The optional observer is in-process only. It never sees cell measurements.
+func inspectClients(parent context.Context, open func() (transport, error), radio bool, observe func(int, map[byte][]byte)) DualReport {
 	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 	defer cancel()
 	r := DualReport{Radio: radio}
@@ -192,12 +197,12 @@ func inspectDual(parent context.Context, open func() (transport, error), radio b
 		return stop(Missing)
 	}
 	for i := range r.Clients {
-		r.Clients[i] = readClient(ctx, open, d, n, i, r.Report, listed, radio)
+		r.Clients[i] = readClient(ctx, open, d, n, i, r.Report, listed, radio, observe)
 	}
 	return r
 }
 
-func readClient(parent context.Context, open func() (transport, error), d, n endpoint, sub int, hw Report, listed func(uint16) bool, radio bool) DualClient {
+func readClient(parent context.Context, open func() (transport, error), d, n endpoint, sub int, hw Report, listed func(uint16) bool, radio bool, observe func(int, map[byte][]byte)) DualClient {
 	ctx, done := context.WithTimeout(parent, 1500*time.Millisecond)
 	defer done()
 	if ctx.Err() != nil {
@@ -240,6 +245,9 @@ func readClient(parent context.Context, open func() (transport, error), d, n end
 		switch id {
 		case getPolicy:
 			c.readPreferences(f, hw)
+			if observe != nil {
+				observe(sub, f)
+			}
 		case getCells:
 			c.readCells(f)
 		case getLTELock:

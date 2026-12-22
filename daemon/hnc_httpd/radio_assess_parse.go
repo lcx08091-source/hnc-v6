@@ -6,6 +6,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"hnc_httpd/internal/qmibands"
 )
 
 // 仅解释当前的 Phone Id 段。不把运营商、全局小区标识、位置或原始 dump 发给 API。
@@ -358,6 +360,18 @@ func (f radioFields) cell(level radioLevel, role, block string, physical bool) (
 		return radioCell{}, false
 	}
 	c.Band = f.band(block, prefix)
+	// CellIdentity 里的 NR 频点可能描述同步信号。只核对明确标为下行的
+	// 主物理载波，不用频点反推频段，也不因查表失败而改变原始观测。
+	if physical && role == "primary" && channel == "mDownlinkChannelNumber" && c.Band != "" {
+		switch qmibands.CheckDownlink(rat, radioNumber(c.Band[1:]), c.ARFCN) {
+		case qmibands.Observed:
+			c.DownlinkCheck = "compatible"
+		case qmibands.Invalid:
+			c.DownlinkCheck = "conflict"
+		default:
+			c.DownlinkCheck = "unverified"
+		}
+	}
 	// LTE B1 的 EARFCN 和 PCI 均可为 0。没有频段和电平时不能辨别全零占位。
 	if c.Band == "" && c.ARFCN == 0 && c.PCI == 0 && c.RSRP == nil {
 		return radioCell{}, false
