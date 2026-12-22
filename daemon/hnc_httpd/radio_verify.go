@@ -34,21 +34,42 @@ func radioHelpCapabilities(text string) (bool, bool) {
 	}
 	get, set, binary := false, false, false
 	setIndent, ambiguous := -1, false
+	// AOSP 先在总目录中列出不带参数的命令名，后面才是按槽语法。
+	// 仅跳过首个目录中各一次的精确裸名，目录本身不能证明任何能力。
+	first, _, _ := strings.Cut(text, "\n")
+	inIndex := strings.TrimSuffix(first, "\r") == "Telephony Commands:"
+	indexGet, indexSet, inDetails := false, false, false
 	for row := range strings.SplitSeq(text, "\n") {
 		line := strings.TrimSpace(row)
+		indent := sigLineIndent(row)
+		if line != "" && indent == 0 {
+			inIndex = inIndex && line == "Telephony Commands:"
+			inDetails = line == "Allowed Network Types Commands:"
+		}
+		if inIndex && !get && !set && indent == 2 {
+			if line == radioGetUser && !indexGet {
+				indexGet = true
+				continue
+			}
+			if line == radioSetUser && !indexSet {
+				indexSet = true
+				continue
+			}
+		}
+		outsideDetails := (indexGet || indexSet) && !inDetails
 		switch line {
 		case radioGetUser + " [-s SLOT_ID]":
-			if get {
+			if get || outsideDetails {
 				return false, false
 			}
 			get = true
 			setIndent = -1
 		case radioSetUser + " [-s SLOT_ID] [NETWORK_TYPES_BITMASK]":
-			if set {
+			if set || outsideDetails {
 				return false, false
 			}
 			set = true
-			setIndent = sigLineIndent(row)
+			setIndent = indent
 		default:
 			lower := strings.ToLower(line)
 			if strings.HasPrefix(lower, "error:") || strings.HasPrefix(lower, "unknown command") ||
@@ -65,7 +86,7 @@ func radioHelpCapabilities(text string) (bool, bool) {
 			if setIndent >= 0 && strings.HasPrefix(line, "is bitmask in binary format.") {
 				ambiguous = ambiguous || binary
 				binary = true
-			} else if line == "" || sigLineIndent(row) <= setIndent ||
+			} else if line == "" || indent <= setIndent ||
 				strings.HasPrefix(lower, "set-") || strings.HasPrefix(lower, "get-") {
 				setIndent = -1
 			}

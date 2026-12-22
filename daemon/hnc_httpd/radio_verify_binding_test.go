@@ -133,6 +133,12 @@ func TestRadioHelpExitBoundaries(t *testing.T) {
 	const set = radioSetUser + " [-s SLOT_ID] [NETWORK_TYPES_BITMASK]"
 	const binary = "is bitmask in binary format."
 	const valid = get + "\n" + set + "\n  " + binary
+	// Android 16 AOSP 的完整帮助在参数说明之前另有无参数的命令目录。
+	const index = "Telephony Commands:\n  " + radioGetUser + "\n    Get the Allowed Network Types.\n  " +
+		radioSetUser + "\n    Set the Allowed Network Types.\n"
+	const section = "Allowed Network Types Commands:\n"
+	const details = "  " + get + "\n  " + set + "\n    NETWORK_TYPES_BITMASK specifies the new value\n      " + binary
+	const full = index + "IMS Commands:\n  ims help\n" + section + details + "\nRadio Commands:\n"
 	exit := exec.Command("sh", "-c", "exit 255").Run()
 	for _, tt := range []struct {
 		name, text  string
@@ -140,6 +146,20 @@ func TestRadioHelpExitBoundaries(t *testing.T) {
 	}{
 		{"read-only", get, true, false},
 		{"valid", valid, true, true},
+		{"aosp-index", full, true, true},
+		{"aosp-index-crlf", strings.ReplaceAll(full, "\n", "\r\n"), true, true},
+		{"index-only", index, false, false},
+		{"bare-get-without-index", "  " + radioGetUser + "\n" + section + details, false, false},
+		{"index-wrong-indent", "Telephony Commands:\n    " + radioGetUser + "\n" + section + details, false, false},
+		{"index-wrong-section", index + "Radio Commands:\n" + details, false, false},
+		{"index-read-only", index + section + "  " + get, true, false},
+		{"duplicate-index-get", index + "  " + radioGetUser + "\n" + section + details, false, false},
+		{"duplicate-index-set", index + "  " + radioSetUser + "\n" + section + details, true, false},
+		{"late-bare-get", full + "  " + radioGetUser, false, false},
+		{"index-ambiguous-set", full + "  " + radioSetUser + " [DECIMAL]", true, false},
+		{"duplicate-detailed-get", full + section + details, false, false},
+		{"index-with-error", full + "Permission Denied", false, false},
+		{"index-unrelated-binary", index + section + "  " + get + "\n  " + set + "\nOther Commands:\n    " + binary, true, false},
 		{"multi-line", get + "\n" + set + "\n  Sets allowed network types.\n  " + binary + " Reference the NetworkTypeBitMask", true, true},
 		{"detached", get + "\n" + set + "\nset-other-value [-s SLOT_ID]\n  " + binary, true, false},
 		{"indented-other", get + "\n" + set + "\n  set-other-value [-s SLOT_ID]\n    " + binary, true, false},
