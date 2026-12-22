@@ -22,3 +22,6 @@ cp "$work/diagnostics/classes.dex" "$out/probe.dex"
 cd daemon/hnc_httpd
 GOOS=android GOARCH=amd64 CGO_ENABLED=1 CC="$cc" go test -tags hnc_avd -c -trimpath -ldflags='-s -w' -o "$out/hnc.test" .
 sha256sum "$out/hnc.test" "$out/hnc_applabel.dex"
+# Build the same standalone file used on physical devices. The AVD will
+# exercise the Android path only, including unpacking and byte validation.
+bash ../../tools/radio-probe/build.sh "$out"

@@ -137,3 +137,29 @@ for mode in slots default; do
 done
 if (( rc )); then exit "$rc"; fi
 grep -q '^--- PASS: TestRadioAVDReadOnly ' "$lab/result.txt"
+
+# The AOSP guest has no root manager. Redirect only the scratch directory
+# into this job's private area. Never create /data/adb or touch an install.
+our_avd
+guest_ok
+probe="$out/hnc_radio_v63.sh"
+(cd "$out" && sha256sum -c hnc_radio_v63.sh.sha256)
+[[ $(grep -cx 'PRIVATE_HOME=/data/adb' "$probe") == 1 ]]
+sed "s|^PRIVATE_HOME=/data/adb$|PRIVATE_HOME=$p/private|" "$probe" >"$lab/probe.sh"
+device shell "umask 077 && mkdir $p/private && chmod 700 $p/private"
+device push "$lab/probe.sh" "$p/probe.sh"
+# Keep unexpected guest output out of Actions logs.
+if ! device shell "sh $p/probe.sh" >"$lab/summary"; then
+  echo 'Standalone Android read failed' >&2
+  exit 6
+fi
+grep -Fxq "Android API $api" "$lab/summary"
+if (( api < 31 )); then
+  grep -q '^默认数据卡首选制式 · 卡 1 · ' "$lab/summary"
+else
+  grep -q '^活动数据卡用户许可 · 卡 1 · ' "$lab/summary"
+fi
+grep -Fxq '本机未确认高通 ARM64 读取条件，仅核对 Android 偏好。' "$lab/summary"
+grep -Fxq '结束 · 未修改网络，无需回切。' "$lab/summary"
+device shell "rmdir $p/private"
+echo "Standalone Android read and cleanup passed (API $api)"

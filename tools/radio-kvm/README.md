@@ -6,7 +6,11 @@
 
 GitHub 托管的 Linux 标准运行器支持 Android 硬件加速，实际以任务内的 KVM 检查为准。工作流名为 HNC Android KVM read-only，在专用分支 `codex/kvm-readonly` 推送且提交说明包含 `[kvm-check]` 时运行。手动入口 workflow_dispatch 另需默认分支上已有工作流。仓库原有的 build.yml 还会响应 main 推送，可能触发构建和发布。本工作流只有 contents 读取权限，没有发布步骤。实际运行可能计入 Actions 用量。
 
-作业在两台临时 Ubuntu 24.04 运行器上分别测试 API 36 和 API 37。缺少 KVM、模拟器未启用加速、电话服务未就绪、助手未确认、首槽数据冲突或未真正执行测试都会报错。使用 AOSP 默认镜像，只读检查用户偏好。不会发送切换、锁频、解锁或扫描命令。测试不会授予任何机型写入权限。
+完整矩阵在临时 Ubuntu 24.04 运行器分别测试 Android 10 至 17，镜像为 API 29、30、31、32（12L）、33、34、35、36、37.0 和 37.2。可在 [kvm-check] 后加 [legacy-only] 单测 29、30，或加 [android-10] 单测 29。
+
+Android 10 和 11 交叉核对两次默认数据卡首选制式与 HTTP 回执，要求两槽 USER 许可均未知。Android 12 起核对按槽命令、Java 助手与 HTTP 回执。每个镜像还会用系统 sh 实际运行独立只读脚本。AOSP 没有 Root 管理器，测试副本仅将私有目录换到该作业临时目录，结束后必须能移除空目录。
+
+缺少 KVM、模拟器未启用加速、电话服务未就绪、助手未确认、首槽数据冲突或未真正执行测试都会报错。使用 AOSP 默认镜像，只读检查用户偏好。不会发送切换、锁频、解锁或扫描命令。测试不会授予任何机型写入权限。
 
 ## 在专用 Linux 测试机运行
 
@@ -16,9 +20,9 @@ GitHub 托管的 Linux 标准运行器支持 Android 硬件加速，实际以任
 bash tools/radio-kvm/run.sh --check
 bash tools/radio-kvm/build.sh "$PWD/out/kvm"
 bash tools/radio-kvm/run.sh 36 "$PWD/out/kvm"
-bash tools/radio-kvm/run.sh 37 "$PWD/out/kvm"
+bash tools/radio-kvm/run.sh 37.2 "$PWD/out/kvm"
 ```
 
-运行器使用空闲端口 5071、5578、5579 及全新临时 AVD。模拟器启动使用 -accel on，禁用快照。只在确认模拟器名称、平台和虚拟硬件后启动调试 Root。独立调用 cmd phone 与 Java 助手，并通过 httptest 调用实际偏好处理器。该项不检查浏览器、网络鉴权、第二张实体 SIM 或厂商基带。应用的命令、助手与请求超时不变。
+运行器使用空闲端口 5071、5578、5579 及全新临时 AVD。模拟器启动使用 -accel on，禁用快照。只在确认模拟器名称、平台和虚拟硬件后启动调试 Root。按版本调用电话服务与 Java 助手，并通过 httptest 调用实际偏好处理器。该项不检查浏览器、网络鉴权、第二张实体 SIM 或厂商基带。应用的命令、助手与请求超时不变。
 
 [GitHub 官方运行器说明](https://docs.github.com/en/actions/reference/runners/github-hosted-runners#supported-runners-and-hardware-resources) · [Android 加速检查](https://developer.android.com/studio/run/emulator-acceleration)
