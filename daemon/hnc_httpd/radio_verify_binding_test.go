@@ -159,6 +159,8 @@ func TestRadioHelpExitBoundaries(t *testing.T) {
 		{"index-ambiguous-set", full + "  " + radioSetUser + " [DECIMAL]", true, false},
 		{"duplicate-detailed-get", full + section + details, false, false},
 		{"index-with-error", full + "Permission Denied", false, false},
+		{"index-split-details", index + section + "  " + get + "\n" + section + "  " + set + "\n    " + binary, false, false},
+		{"index-unindented-binary", index + section + "  " + get + "\n  " + set + "\n" + binary, true, false},
 		{"index-unrelated-binary", index + section + "  " + get + "\n  " + set + "\nOther Commands:\n    " + binary, true, false},
 		{"multi-line", get + "\n" + set + "\n  Sets allowed network types.\n  " + binary + " Reference the NetworkTypeBitMask", true, true},
 		{"detached", get + "\n" + set + "\nset-other-value [-s SLOT_ID]\n  " + binary, true, false},

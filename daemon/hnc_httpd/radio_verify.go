@@ -42,9 +42,14 @@ func radioHelpCapabilities(text string) (bool, bool) {
 	for row := range strings.SplitSeq(text, "\n") {
 		line := strings.TrimSpace(row)
 		indent := sigLineIndent(row)
+		indexed := indexGet || indexSet
 		if line != "" && indent == 0 {
 			inIndex = inIndex && line == "Telephony Commands:"
 			inDetails = line == "Allowed Network Types Commands:"
+			if indexed && inDetails && (get || set) {
+				// 不跨两个同名章节拼接读写语法。
+				return false, false
+			}
 		}
 		if inIndex && !get && !set && indent == 2 {
 			if line == radioGetUser && !indexGet {
@@ -56,7 +61,7 @@ func radioHelpCapabilities(text string) (bool, bool) {
 				continue
 			}
 		}
-		outsideDetails := (indexGet || indexSet) && !inDetails
+		outsideDetails := indexed && !inDetails
 		switch line {
 		case radioGetUser + " [-s SLOT_ID]":
 			if get || outsideDetails {
@@ -84,7 +89,7 @@ func radioHelpCapabilities(text string) (bool, bool) {
 			}
 			// 二进制参数说明必须属于本命令，不能借用后续子命令的帮助。
 			if setIndent >= 0 && strings.HasPrefix(line, "is bitmask in binary format.") {
-				ambiguous = ambiguous || binary
+				ambiguous = ambiguous || binary || (indexed && indent <= setIndent)
 				binary = true
 			} else if line == "" || indent <= setIndent ||
 				strings.HasPrefix(lower, "set-") || strings.HasPrefix(lower, "get-") {
