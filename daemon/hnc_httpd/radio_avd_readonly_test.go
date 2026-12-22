@@ -60,7 +60,7 @@ func TestRadioAVDReadOnly(t *testing.T) {
 		// Q/R lack both AOSP shell commands and USER/CARRIER separation.
 		// Require two stable preferred-mode reads, not a generic success.
 		initial = avdPreferredMask(t, s)
-		t.Logf("API %s default preferred mode confirmed, elapsed=%v", api, time.Since(start))
+		t.Logf("API %s default preferred mode confirmed=%t, elapsed=%v", api, initial != 0, time.Since(start))
 	}
 	// Call the handler directly so it owns the normal 18s deadline.
 	req := httptest.NewRequest("POST", "/api/radio/preference", strings.NewReader(`{"op":"check"}`))
@@ -130,6 +130,11 @@ func avdPreferredMask(t *testing.T, s *server) int {
 	case "HNC-PREFERRED-1 1 OTHER":
 		return 1
 	}
-	t.Fatal("missing or invalid preferred mode on virtual SIM")
+	// Only structural categories may leave the emulator. Run the HTTP
+	// assertion even if the direct frame is malformed.
+	t.Errorf("invalid preferred frame: bytes=%d newlines=%d prefix=%t contains=%t other_slot=%t cr=%t warning=%t",
+		len(raw), strings.Count(raw, "\n"), strings.HasPrefix(raw, "HNC-PREFERRED-1 "),
+		strings.Contains(raw, "HNC-PREFERRED-1 "), strings.Contains(raw, "HNC-PREFERRED-1 2 "),
+		strings.Contains(raw, "\r"), strings.Contains(strings.ToLower(raw), "warning"))
 	return 0
 }

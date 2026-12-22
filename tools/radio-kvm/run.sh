@@ -35,6 +35,7 @@ PY
 device() { timeout 45 adb -s emulator-5578 "$@"; }
 our_avd() { [[ $(device emu avd name | tr -d '\r' | head -1) == "$name" ]]; }
 cleanup() {
+  trap - ERR
   set +e
   if [[ -n ${pid:-} ]] && kill -0 "$pid" 2>/dev/null; then
     if our_avd; then device emu kill >/dev/null; fi
