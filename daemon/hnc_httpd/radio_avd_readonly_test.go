@@ -42,8 +42,11 @@ func TestRadioAVDReadOnly(t *testing.T) {
 	initial := c.slotMask(ctx, 1)
 	t.Logf("command times: help=%v first_slot=%v", helpTime, time.Since(start))
 	t.Logf("API %s help=%t get=%t set_syntax=%t slot1_known=%t", api, err == nil, get, set, initial != 0)
-	if err != nil || !get || !set || initial == 0 {
+	if err != nil || !get || initial == 0 {
 		t.Error("phone command read failed under production limits")
+	}
+	if !set {
+		t.Error("expected AOSP setter syntax missing from help")
 	}
 	// Call the handler directly so it owns the normal 18s deadline.
 	req := httptest.NewRequest("POST", "/api/radio/preference", strings.NewReader(`{"op":"check"}`))
@@ -73,6 +76,9 @@ func TestRadioAVDReadOnly(t *testing.T) {
 	t.Logf("helper state=%s user_policy=%s elapsed=%v", a.State, a.User, time.Since(start))
 	if a.State != "sampled" || (a.User != "LTE" && a.User != "LTE_NR" && a.User != "NR" && a.User != "OTHER") {
 		t.Error("helper did not confirm user preference")
+	}
+	if a.State == "sampled" && (a.Slot != 1 || (a.User == "LTE" || a.User == "LTE_NR") != (initial&radioLTE != 0) || (a.User == "NR" || a.User == "LTE_NR") != (initial&radioNR != 0)) {
+		t.Error("helper contradicts single-SIM slot or command policy")
 	}
 	if c.slotMask(ctx, 1) != initial {
 		t.Error("preference changed or second read failed")

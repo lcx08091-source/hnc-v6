@@ -14,6 +14,11 @@ javac -source 8 -target 8 -encoding UTF-8 -bootclasspath "$jar" -d "$work/classe
 mapfile -t classes < <(find "$work/classes" -name '*.class' | sort)
 "$sdk/build-tools/34.0.0/d8" --release --min-api 21 --lib "$jar" --output "$work/dex" "${classes[@]}"
 cp "$work/dex/classes.dex" "$out/hnc_applabel.dex"
+# Keep the diagnostic DEX separate from the production helper.
+mkdir -p "$work/probe" "$work/diagnostics"
+javac -source 8 -target 8 -bootclasspath "$jar" -d "$work/probe" tools/radio-kvm/PolicyProbe.java
+"$sdk/build-tools/34.0.0/d8" --release --min-api 21 --lib "$jar" --output "$work/diagnostics" "$work/probe/io/hnc/avd/PolicyProbe.class"
+cp "$work/diagnostics/classes.dex" "$out/probe.dex"
 cd daemon/hnc_httpd
 GOOS=android GOARCH=amd64 CGO_ENABLED=1 CC="$cc" go test -tags hnc_avd -c -trimpath -ldflags='-s -w' -o "$out/hnc.test" .
 sha256sum "$out/hnc.test" "$out/hnc_applabel.dex"

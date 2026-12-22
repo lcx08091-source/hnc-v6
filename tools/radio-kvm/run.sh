@@ -79,6 +79,15 @@ until ready; do
   sleep 4
 done
 echo "API $api boot complete, phone and isub available"
+# Wait for the first virtual SIM to finish loading. Do not extend HNC timeouts.
+deadline=$((SECONDS+90))
+until device shell getprop gsm.sim.state | grep -qE '^(LOADED|READY)(,|$)'; do
+  if (( SECONDS >= deadline )); then
+    echo "Virtual SIM readiness unconfirmed"
+    break
+  fi
+  sleep 2
+done
 device shell input keyevent KEYCODE_WAKEUP
 device shell wm dismiss-keyguard
 p=/data/local/tmp/hnc-kvm
@@ -89,7 +98,15 @@ device shell "chmod 400 $p/bin/hnc_applabel.dex && chmod 700 $p/hnc.test"
 our_avd
 ready
 device shell wm dismiss-keyguard
+rc=0
 timeout 120 adb -s emulator-5578 shell \
   "cd $p && HNC_TEST_API=$api TMPDIR=$p ./hnc.test -test.v -test.run '^TestRadioAVDReadOnly$' -test.timeout=90s" \
-  | tee "$lab/result.txt"
+  | tee "$lab/result.txt" || rc=$?
+# Observe the same unmodified helper in a separate process. Preserve the result above.
+device push "$out/probe.dex" "$p/probe.dex"
+device shell "chmod 400 $p/probe.dex"
+for mode in slots default; do
+  device shell "cd $p && HNC_KVM=test CLASSPATH=$p/probe.dex:$p/bin/hnc_applabel.dex app_process / io.hnc.avd.PolicyProbe $mode"
+done
+if (( rc )); then exit "$rc"; fi
 grep -q '^--- PASS: TestRadioAVDReadOnly ' "$lab/result.txt"
