@@ -420,6 +420,7 @@ func (c *radioTrialController) reconcile(ctx context.Context, allowRestore bool)
 	default:
 		return c.finish("conflict", "偏好已由系统或其他工具改动，未覆盖当前值。", r)
 	}
+	peerConflict := false
 	if p.Peer != "" {
 		// 只还原原上网卡。即使副卡已变化，也绝不向副卡发出补偿写入。
 		key := r.peerKey()
@@ -427,7 +428,17 @@ func (c *radioTrialController) reconcile(ctx context.Context, allowRestore bool)
 		if key == "" || other == 0 || ctx.Err() != nil {
 			return c.pendingStatus(r)
 		}
-		if key != p.Peer || other != r.peer.mask {
+		peerConflict = key != p.Peer || other != r.peer.mask
+	}
+	// 固件与副卡核对期间，旧缓存可能回闪，原槽也可能换卡。核销前
+	// 再读一次映射和偏好，不要求蜂窝已联网，不再次下发恢复命令。
+	again, _, err := c.userSnapshot(ctx)
+	if err != nil || ctx.Err() != nil || !again.exact || again.sub != r.sub ||
+		again.slot != p.Slot || again.mask != p.Before || p.Peer != "" && again.peer != r.peer {
+		return c.pendingStatus(radioReading{})
+	}
+	if p.Peer != "" {
+		if peerConflict {
 			return c.finish("conflict", "原上网卡偏好已恢复，副卡与原值未核对一致，请到系统设置检查。", r)
 		}
 		return c.finish("restored", "上网卡原偏好已恢复，副卡与验证前一致。实际驻留请重新评估。", r)

@@ -427,3 +427,75 @@ func TestRadioTrialUnattemptedRestoreSurvivesLongRestart(t *testing.T) {
 		}
 	})
 }
+
+// A read from isub and cmd can agree and still be stale by the time the
+// firmware and peer checks finish. Reconcile only the original active card.
+// No delayed second restore is permitted, even across a process restart.
+func TestRadioTrialFinalRecoveryRead(t *testing.T) {
+	for _, verify := range []bool{false, true} {
+		changes := []string{"active-card", "mask-flash", "missing-snapshot"}
+		if verify {
+			changes = append(changes, "peer-remapped")
+		}
+		for _, change := range changes {
+			name := "regular/"
+			if verify {
+				name = "verify/"
+			}
+			t.Run(name+change, func(t *testing.T) {
+				d := newTrialDevice(t)
+				restart := d.server
+				if verify {
+					restart = func() *server { return validationServer(d) }
+				}
+				s := restart()
+				slotID, original := d.sub, d.mask
+				var v radioPreferenceStatus
+				if verify {
+					v = trialOp(t, s, "verify_nr", verifyOffer(t, s), "trial")
+				} else {
+					v = startTrial(t, s)
+				}
+				trial := d.mask
+				disrupted := false
+				d.disconnected = true
+				d.mutate = func(k, out string) string {
+					// The first post-write active mask was already read. Simulate
+					// a delayed SIM update, a cache flash or loss of the service.
+					if len(d.writes) == 2 && k == "getprop ro.product.model" && !disrupted {
+						disrupted = true
+						switch change {
+						case "active-card":
+							d.sub = 99
+						case "mask-flash":
+							d.mask = trial
+						}
+					}
+					if disrupted && k == "dumpsys isub" {
+						switch change {
+						case "missing-snapshot":
+							return "DUMP TIMEOUT"
+						case "peer-remapped":
+							return strings.NewReplacer("subId=8", "subId=9", "id=8 ", "id=9 ").Replace(out)
+						}
+					}
+					return out
+				}
+				v = trialOp(t, s, "restore", v.Token, "recovering")
+				if !disrupted || v.CanRestore || v.CanKeep || v.Known || v.Token != "" || len(d.writes) != 2 {
+					t.Fatal("final read lost or repeated recovery", v, len(d.writes))
+				}
+				s = restart()
+				if s.radioTrial.trial == nil || !s.radioTrial.trial.RestoreAttempted {
+					t.Fatal("unconfirmed restoration missing after restart")
+				}
+				d.mutate = nil
+				d.sub, d.mask = slotID, original
+				trialOp(t, s, "state", "", "restored")
+				if s.radioTrial.trial != nil || len(d.writes) != 2 {
+					t.Fatal("replayed a write while reconciling")
+				}
+			})
+		}
+	}
+}
