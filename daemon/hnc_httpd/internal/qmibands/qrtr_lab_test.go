@@ -134,8 +134,23 @@ func TestQRTRKernelGuest(t *testing.T) {
 	}
 	// Replay the exact expected datagrams. No Cell Location request is
 	// permitted in the default path, and each bound client gets a fresh socket.
-	for _, radio := range []bool{false, true} {
+	var frames [3]MappingFrame
+	var original MappingSample
+	for _, stage := range []string{"policy", "radio", "initial", "temporary", "restored"} {
+		radio := stage != "policy"
 		sockets := dualScripts(t, radio)
+		paired := stage != "policy" && stage != "radio"
+		if paired {
+			// In the synthetic trial the primary NAS client follows Android slot
+			// two. Its LTE-only reply omits disabled NR masks. Never send a setter.
+			sockets[4].recvQ[6].data = reply(t, "d700", "10010000").recvQ[2].data
+			if stage == "temporary" {
+				lte := make([]byte, 32)
+				lte[0], lte[8] = 1, 2
+				sockets[3].recvQ[3].data = reply(t, "3400", "1102001000"+tlv(0x23, lte)).recvQ[2].data
+				sockets[3].recvQ[4].data = sockets[4].recvQ[4].data
+			}
+		}
 		go guestServe(ctx, dmsSrv, "00010045000000", dmsOK, 1, done)
 		go func() {
 			ack := make(chan error, 1)
@@ -150,15 +165,45 @@ func TestQRTRKernelGuest(t *testing.T) {
 			}
 			done <- nil
 		}()
-		dual := inspectDual(ctx, guestOpen, radio)
+		if paired {
+			at := time.Now()
+			sample, ok := sampleMapping(ctx, guestOpen)
+			if !ok {
+				t.Fatalf("%s sample missing", stage)
+			}
+			active := MappingRAT{"lte_nr", "nr"}
+			index := 0
+			switch stage {
+			case "initial":
+				original = sample
+			case "temporary":
+				active = MappingRAT{"lte", "lte"}
+				index = 1
+				if sample.Complete() {
+					t.Fatal("incomplete NR evidence")
+				}
+			case "restored":
+				index = 2
+				if !original.SamePolicy(sample) {
+					t.Fatal("restored metadata mismatch")
+				}
+			}
+			frames[index] = MappingFrame{At: at, ActiveSlot: 2, Binding: "fixture", Slots: [2]MappingRAT{{"lte_nr", "lte"}, active}, Clients: sample.Clients}
+		} else {
+			dual := inspectDual(ctx, guestOpen, radio)
+			checkDual(t, dual, radio)
+		}
 		for range 2 {
 			if err := <-done; err != nil {
 				t.Fatal(err)
 			}
 		}
-		checkDual(t, dual, radio)
-		t.Logf("dual binding, band differences, lock states and redaction verified; radio=%v", radio)
+		t.Logf("read-only bound client replay verified stage=%s", stage)
 	}
+	if InferPrimarySlot(frames, true, time.Now()) != 2 {
+		t.Fatal("wrong paired slot")
+	}
+	t.Log("verified reversed mapping and complete original policy after LTE-only transition")
 	t0 := time.Now()
 	if r := inspect(ctx, guestOpen); r.Hardware != Timeout || time.Since(t0) > 4*time.Second {
 		t.Fatalf("no deadline with silent peer: %+v after %v", r, time.Since(t0))
