@@ -110,6 +110,12 @@ type bandIntent struct {
 }
 
 func (b bandIntent) target() (trialSnapshot, error) {
+	return b.simulatedTarget(false)
+}
+
+// Mirroring is an explicit simulator contract, never inferred from stable or
+// equal GETs. Recompute it at recovery using the current simulator's contract.
+func (b bandIntent) simulatedTarget(mirrorsLegacy bool) (trialSnapshot, error) {
 	s := b.Original
 	r, err := s.report()
 	if err != nil {
@@ -126,10 +132,18 @@ func (b bandIntent) target() (trialSnapshot, error) {
 	var mask []byte
 	switch b.Family {
 	case "lte":
-		// A simultaneous legacy representation needs independent validation
-		// of its precedence and mapping before LTE can be safely changed.
 		if profile.HasLegacy {
-			return trialSnapshot{}, errTrialUnsafe
+			if !mirrorsLegacy {
+				return trialSnapshot{}, errTrialUnsafe
+			}
+			for _, q := range s.Profiles {
+				if q.HasLegacy {
+					n, different := compareLTE(s.LTE, q.Legacy[:], q.LTE[:])
+					if n == 0 || different != 0 {
+						return trialSnapshot{}, errTrialUnsafe
+					}
+				}
+			}
 		}
 		mask = profile.LTE[:]
 	case "sa":
@@ -142,7 +156,12 @@ func (b bandIntent) target() (trialSnapshot, error) {
 	// Clear only known hardware bands. Preserve reserved bits even within
 	// a modified byte, all other technology masks and the other subscription.
 	for _, band := range p.Removed {
-		mask[(band-1)/8] &^= 1 << uint((band-1)%8)
+		i, bit := (band-1)/8, byte(1<<uint((band-1)%8))
+		mask[i] &^= bit
+		if b.Family == "lte" && profile.HasLegacy && legacyLTEBand(band) {
+			// Expected readback only. No legacy SET is sent.
+			profile.Legacy[i] &^= bit
+		}
 	}
 	return s, nil
 }

@@ -69,6 +69,13 @@ func decodeTrialPacket(b []byte) (byte, []byte, error) {
 	return field, out, nil
 }
 
+// The unmodified wire lab provides a working data path and volatile writes
+// only. The mirror and dropout fixtures model different modem behavior.
+func (*trialWireLab) mirrorsLegacyLTE() bool { return false }
+func (*trialWireLab) check(ctx context.Context, _ trialSnapshot) (trialHealth, error) {
+	return trialHealth{online: true, persistedOriginal: true}, ctx.Err()
+}
+
 func (w *trialWireLab) observe(ctx context.Context) (trialReading, error) {
 	if err := ctx.Err(); err != nil {
 		return trialReading{}, err
