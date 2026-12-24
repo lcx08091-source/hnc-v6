@@ -471,3 +471,38 @@ else test_fail "无换行活 owner 被误清标记或基线"; fi
 kill "$restart_owner" 2>/dev/null || true
 wait "$restart_owner" 2>/dev/null || true
 mock_teardown
+
+test_start "活 owner 的无换行截断 birth 不得被误认成 PID 复用"
+restart_fixture
+sleep 30 &
+restart_owner=$!
+restart_birth=$(awk '{print $22}' "/proc/$restart_owner/stat")
+printf '%s %s' "$restart_owner" "${restart_birth%?}" > "$HNC_DIR/run/rollback.restart"
+if sh "$HNC_DIR/bin/hnc_rollback.sh" observe "$HNC_DIR" &&
+    [ -s "$HNC_DIR/run/rollback.restart" ] &&
+    [ "$(cat "$HNC_DIR/data/rollback.lastpid_httpd")" = 9000001 ] &&
+    [ "$(cat "$HNC_DIR/data/rollback.restarts")" = 3 ]; then test_pass
+else test_fail "仍在清理的 owner 被误认成已死或复用"; fi
+kill "$restart_owner" 2>/dev/null || true
+wait "$restart_owner" 2>/dev/null || true
+mock_teardown
+
+test_start "观察窗到期也不越过活 owner，退出后才结束观察"
+restart_fixture
+sleep 30 &
+restart_owner=$!
+restart_birth=$(awk '{print $22}' "/proc/$restart_owner/stat")
+printf '%s %s\n' "$restart_owner" "$restart_birth" > "$HNC_DIR/run/rollback.restart"
+if HNC_RB_NOW_OVERRIDE=701 sh "$HNC_DIR/bin/hnc_rollback.sh" observe "$HNC_DIR" &&
+    [ -s "$HNC_DIR/run/rollback.restart" ] &&
+    [ -f "$HNC_DIR/data/rollback.observing" ] &&
+    [ "$(cat "$HNC_DIR/data/rollback.lastpid_httpd")" = 9000001 ]; then active_safe=1
+else active_safe=0; fi
+kill "$restart_owner" 2>/dev/null || true
+wait "$restart_owner" 2>/dev/null || true
+if [ "$active_safe" = 1 ] && HNC_RB_NOW_OVERRIDE=701 \
+    sh "$HNC_DIR/bin/hnc_rollback.sh" observe "$HNC_DIR" &&
+    [ ! -s "$HNC_DIR/run/rollback.restart" ] &&
+    [ ! -e "$HNC_DIR/data/rollback.observing" ]; then test_pass
+else test_fail "观察窗越过活 owner，或 owner 死亡后不结束观察"; fi
+mock_teardown

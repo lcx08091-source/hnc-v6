@@ -207,18 +207,18 @@ rb_proc_start() {
 rb_restart_pending() {
     _rp_marker="$1/run/rollback.restart"
     [ -s "$_rp_marker" ] || return 1
-    _rp_pid=""; _rp_birth=""; _rp_extra=""
-    # 文件写入在换行前被中断时，read 仍会赋值但返回非零。
-    read -r _rp_pid _rp_birth _rp_extra < "$_rp_marker" || :
+    _rp_pid=""; _rp_birth=""; _rp_extra=""; _rp_complete=0; _rp_reused=0
+    # read 在无换行时会赋值但返回非零；截断 birth 不足以证明 PID 已复用。
+    if read -r _rp_pid _rp_birth _rp_extra < "$_rp_marker"; then _rp_complete=1; fi
     case "$_rp_pid" in ''|0*|*[!0-9]*) return 0 ;; esac
     case "$_rp_birth" in ''|*[!0-9]*) _rp_birth="" ;; esac
     [ -z "$_rp_extra" ] || _rp_birth=""
-    if [ -n "$_rp_birth" ] && rb_proc_start "$_rp_pid"; then
+    if [ "$_rp_complete" = 1 ] && [ -n "$_rp_birth" ] && rb_proc_start "$_rp_pid"; then
         [ "$_rp_birth" = "$_rb_proc_start" ] && return 0
-    elif [ -d "/proc/$_rp_pid" ]; then
-        # /proc 暂时不可读时不把活进程当成死进程。
-        return 0
+        _rp_reused=1
     fi
+    # 仅完整记录的启动时刻不匹配能证明复用；否则活 PID 一律视为正在清理。
+    [ "$_rp_reused" = 1 ] || [ ! -d "/proc/$_rp_pid" ] || return 0
     : > "$1/data/rollback.lastpid_httpd" &&
         : > "$1/data/rollback.lastpid_watchdog" &&
         : > "$_rp_marker" || return 0
