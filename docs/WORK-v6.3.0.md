@@ -11,7 +11,7 @@
 | 高通与系统选网 | `93e05c6f`、`fe06dd71`、`07a064d6`、`95c9c62e`、`7f30b839`、`ed4ae63a`。核对 UIM、可用的 DDS、原始掩码或系统原表。旧 DSD 缺少切换类型时不强推默认卡。高通仅请求临时频段变更，明确恢复仍然必要 | 隔离 Linux 6.12.117 来宾的真实 QRTR 与模拟服务端验证消息、GET/SET 不对称、丢回执与恢复。无物理射频，未实测联发科专用接口 |
 | UI 和 API | `0945b059`、`a167f890`、`fcca31d8`。修复空频段组、试用中刷新、仅允许 NR 的卡和多卡同时显示两个确认。请求通过标准 API，KSU 参数通过管道传递 | Chromium 触控、真实 Go 处理器与替身电话服务。需验证管理器自带 WebView |
 
-[Android 10 至 17 的只读任务](https://github.com/lcx08091-source/hnc-v6/actions/runs/51573365569)十个作业完成。此前 [51571048747](https://github.com/lcx08091-source/hnc-v6/actions/runs/51571048747) 与 [51572380200](https://github.com/lcx08091-source/hnc-v6/actions/runs/51572380200) 各有五个选网查询失败。独立读取复现系统异常后，只在已识别的镜像和对应异常下记录原生正向子项跳过，并验证 HTTP 不可申请写入。API 31–32 为框架异常，33–35 为服务拒绝取表，36、37.0、37.2 返回空表，29–30 仅核对旧首选模式。未取得非空硬件原表。[更新助手后的矩阵](https://github.com/lcx08091-source/hnc-v6/actions/runs/51575594012)单列。版本门槛、消息声明与模拟器任务均不能证明锁频成功。
+[Android 10 至 17 的只读任务](https://github.com/lcx08091-source/hnc-v6/actions/runs/51573365569)十个作业完成。此前 [51571048747](https://github.com/lcx08091-source/hnc-v6/actions/runs/51571048747) 与 [51572380200](https://github.com/lcx08091-source/hnc-v6/actions/runs/51572380200) 各有五个选网查询失败。独立读取复现系统异常后，只在已识别的镜像和对应异常下记录原生正向子项跳过，并验证 HTTP 不可申请写入。API 31–32 为框架异常，33–35 为服务拒绝取表，36、37.0、37.2 返回空表，29–30 仅核对旧首选模式。未取得非空硬件原表。[更新助手后的矩阵](https://github.com/lcx08091-source/hnc-v6/actions/runs/51575594012)在 `ed4ae63a` 上同样完成十个作业，保留相同五项原生查询跳过。版本门槛、消息声明与模拟器任务均不能证明锁频成功。
 
 ### 对应入口
 

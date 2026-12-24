@@ -574,6 +574,7 @@ jobs:
           npm ci --prefix tools/webui --ignore-scripts --no-audit --no-fund
           node tools/webui/minify.cjs webroot
           node test/js/ksu_bridge.js webroot/js/core.js
+          node test/js/ksu_radio.cjs webroot/js/core.js
           for script in webroot/hyalite.js webroot/js/*.js; do node --check "$script"; done
           # 压缩后的脚本也必须能提取离线预览，且不能把 Root 桥接带入预览页。
           node tools/ui_mock/build.js --sealed "$RUNNER_TEMP/hnc-ui-preview.html"
