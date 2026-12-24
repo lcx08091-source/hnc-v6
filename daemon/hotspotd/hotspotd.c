@@ -128,7 +128,9 @@ static void nl_process(int fd) {
     /* 单轮最多处理 64 包, 防止链路事件风暴饿死 IPC / SIGTERM;
      * 剩余事件留待下一轮 poll 唤醒继续抽干。 */
     for (int pkt = 0; pkt < NL_BATCH_PKT_CAP && g_running; pkt++) {
-        ssize_t n = recv(fd, buf, sizeof(buf), MSG_DONTWAIT);
+        struct iovec iov = { .iov_base = buf, .iov_len = sizeof(buf) };
+        struct msghdr msg = { .msg_iov = &iov, .msg_iovlen = 1 };
+        ssize_t n = recvmsg(fd, &msg, MSG_DONTWAIT);
         if (n < 0) {
             if (errno == EINTR) continue;
             if (errno == EAGAIN || errno == EWOULDBLOCK) return;
@@ -142,6 +144,11 @@ static void nl_process(int fd) {
             return;
         }
         if (n == 0) return;
+        if (msg.msg_flags & MSG_TRUNC) {
+            hlog("WARN: netlink datagram truncated, requesting offload refresh");
+            hnc_scheduler_request_refresh();
+            continue;
+        }
 
         size_t rem = (size_t)n;
         for (size_t off = 0; rem >= sizeof(struct nlmsghdr); ) {
