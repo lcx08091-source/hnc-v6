@@ -443,3 +443,23 @@ func TestLongevityBackupRC2_TokensTmpCleanupCorruptDebounceAndRollback(t *testin
 		t.Fatalf("subsequent SyncIfChanged on unchanged corrupt file should be debounced by recorded mtime/size, got %v", err)
 	}
 }
+
+func TestExportRejectsOverflowedTimeRange(t *testing.T) {
+	dir := t.TempDir()
+	srv := newServer(dir)
+	for _, body := range []string{
+		`{"from":-9223372036854775808,"to":9223372036854775807}`,
+		`{"from":-9223372036854775807,"to":9223372036854775807}`,
+		`{"from":1,"to":86402}`,
+		`{"to":-9223372036854775808}`,
+	} {
+		rec := httptest.NewRecorder()
+		srv.apiExport(rec, httptest.NewRequest(http.MethodPost, "/api/export", strings.NewReader(body)))
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("body=%s: status=%d, want 400", body, rec.Code)
+		}
+	}
+	if _, err := os.Stat(srv.exportsDir()); !os.IsNotExist(err) {
+		t.Errorf("invalid time ranges created export directory: %v", err)
+	}
+}

@@ -27,6 +27,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	osExec "os/exec"
@@ -278,17 +279,22 @@ func (s *server) apiExport(w http.ResponseWriter, r *http.Request) {
 		req.To = now.Unix()
 	}
 	if req.From == 0 {
+		if req.To < math.MinInt64+3600 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "time range too large"})
+			return
+		}
 		req.From = req.To - 3600 // default last 1h
 	}
 	if req.From > req.To {
 		req.From, req.To = req.To, req.From
 	}
 	const maxRange = int64(24 * 3600)
-	if req.To-req.From > maxRange {
+	rangeSeconds := req.To - req.From
+	if rangeSeconds < 0 || rangeSeconds > maxRange {
 		writeJSON(w, http.StatusBadRequest, map[string]interface{}{
 			"error":          "time range too large",
 			"max_range_secs": maxRange,
-			"requested_secs": req.To - req.From,
+			"requested_secs": rangeSeconds,
 		})
 		return
 	}
