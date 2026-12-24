@@ -158,6 +158,24 @@ int main(void) {
     nl_feed(RTM_DELNEIGH);
     check("邻居事件不管", g_refresh_calls, 2);
 
+    /* 链路事件在接收缓冲区之外时，截断必须触发全量重探。 */
+    {
+        int sv[2];
+        unsigned char packet[8192 + NLMSG_HDRLEN] = {0};
+        struct nlmsghdr first = { .nlmsg_len = 8192, .nlmsg_type = RTM_NEWNEIGH };
+        struct nlmsghdr last = { .nlmsg_len = NLMSG_HDRLEN, .nlmsg_type = RTM_NEWLINK };
+        if (socketpair(AF_UNIX, SOCK_DGRAM, 0, sv) != 0) { perror("socketpair"); exit(2); }
+        memcpy(packet, &first, sizeof(first));
+        memcpy(packet + 8192, &last, sizeof(last));
+        if (send(sv[1], packet, sizeof(packet), 0) != (ssize_t)sizeof(packet)) {
+            perror("send truncated netlink"); exit(2);
+        }
+        nl_process(sv[0]);
+        check("截断 datagram 中丢失的链路事件触发重探", g_refresh_calls, 3);
+        close(sv[0]);
+        close(sv[1]);
+    }
+
     g_devices_path = NULL;
     g_refresh_path = NULL;
     printf(g_fail ? "FAIL: %d\n" : "OK test_hotspotd_ipc\n", g_fail);

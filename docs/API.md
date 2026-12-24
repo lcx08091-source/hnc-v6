@@ -745,12 +745,12 @@ CLI 撤销队列未能确认时，其他远程会话也可能暂收 503。不会
 | action | 执行 | 返回 |
 |---|---|---|
 | `cleanup_rules` | `sh bin/cleanup.sh rules`(同步,60s 超时) | `{"ok":true}` |
-| `cleanup_all` | **异步** `setsid sh bin/cleanup.sh safe_release`(清 tc/iptables、停子进程后自动 fork service.sh 重启后端;**httpd 自己也会被重启**) | `"safe release scheduled · service will be restarted automatically"` |
-| `restart_service` | **异步** `setsid sh bin/cleanup.sh restart` | `"restart scheduled · 30s 内 watchdog 重启所有服务"` |
+| `cleanup_all` | **异步** `bin/cleanup.sh safe_release` | `"已提交释放请求，清理失败时不会自动重启"` |
+| `restart_service` | **异步** `bin/cleanup.sh restart` | `"已提交重启请求，清理失败时不会自动重启"` |
 | `refresh` | `device_detect.sh scan` | 脚本 stdout |
 | `self_attrib_purge` | 见 §5.4 | |
 
-`cleanup_all` / `restart_service` 之后前端应预期 8444/8443 短暂不可用(curl exit 7 / fetch 失败),轮询 `/api/health` 直到恢复。
+`cleanup_all` 与 `restart_service` 的 `ok=true` 只确认已提交请求。两者都先停止 HTTPD 和看门狗，清理通过核验且未暂停时才重新启动服务。期间 8444/8443 可能不可用，可用 `/api/health` 检查连接。若服务持续不可用，请在本机查看 `$HNC/logs/service.log`，排除错误后重试清理。
 
 ### 11.5 POST `/api/export` — 打包诊断数据
 

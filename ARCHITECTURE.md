@@ -100,6 +100,7 @@ HNC 使用 Go 1.27 实现控制与分析，C 和 eBPF 负责部分内核交互�
    - 现有基准环境观察到 Go 的进程创建调用可能返回 `EPERM`。`./service.sh` 用 `hnc_launcher` 守护 `hnc_dpid`。C 启动器在 `run/dpid_guard.pid` 持有单实例锁，并登记 `run/dpid.child.pid`。只有取得 `run/dpid.lock` 的 dpid 实例发布 `run/dpid.pid`。停止时核验进程身份，等待子进程退出并回收。单独看到 PID 文件不足以证明服务存活。
 5. **`hotspotd` + `hnc_ipc` + `mdns_resolve`（硬件卸载控制与辅助解析）**：
    - 监听热点链路状态变化，维护 `0600` 权限的 `run/hotspotd.sock` 本地控制套接字（供 `./bin/device_detect.sh` 或 `hnc_ipc` 查询状态、触发刷新与卸载切换），并在受控设备生效瞬间协同压制高通 BPF `tether_limit_map` 与 `tether_downstream4/6_map` 硬件快路径。
+   - 上游探测最后才使用 `/proc/net/route`。与其他探测路径一样，先排除已知下游、VPN 和隧道接口（含 `ppp*`）。只在目的地与掩码均为零、处于 UP 状态的默认路由中选择最低 metric 对应的上游。多个候选接口并列最低时返回不确定。
    - `mdns_resolve` 提供轻量级局域网多播主机名辅助解析。
 6. **`hnc_clsact_ctl` + `hnc_tc_ingress` + `hnc_clsact.bpf.c`（内核 eBPF 与入站控制）**：
    - `hnc_clsact.bpf.c` 针对 Linux 5.10 ~ 6.6 Verifier 及 32 位 ARMv7 `NET_IP_ALIGN=2` 严格对齐硬化：支持双层 VLAN（802.1Q/QinQ）剥离、4 层有界 IPv6 扩展头遍历并豁免 ICMPv6 NDP/RA/MLDv2 报文、按 `mac_mark_map` / `ip_mark_map` 执行双栈双向着色、写入 `PERCPU` `dev_stats_map` 槽位字节计数、在进入 `ifb0` 前为实时游戏/语音小包预提权，并统一返回 `TC_ACT_UNSPEC (-1)` 使后续 `prio 2` 过滤器继续串联执行。
@@ -210,7 +211,7 @@ HNC 使用 Go 1.27 实现控制与分析，C 和 eBPF 负责部分内核交互�
 | `HNC_SELF_DNS` | `filter / OUTPUT` | 本机直连明文 DNS 封堵链：拦截受控本机应用绕过系统加密 DNS 直连外网 `:53` 端口的 UDP/TCP 明文解析请求并执行 `DROP` |
 | `HNC_SCALPEL_HOST` | `filter / OUTPUT` | 本机连接手术刀专用链：配合内核 `SOCK_DESTROY` 即刻销毁本机目标 Socket，并对目标五元组下发精确秒断或带 TTL 的临时冻结规则 |
 
-清理或关闭热点时，`./bin/cleanup.sh` 及其辅助脚本校验父链、匹配条件、接口代次、`run/tc_root_owned_*` 等证据。遇到无法证明归属的资源停止对应操作并保留恢复信息。复核需覆盖其他模块的规则和已更换设备的同名接口。
+清理或关闭热点时，`./bin/cleanup.sh` 及其辅助脚本校验父链、匹配条件、接口代次、`run/tc_root_owned_*` 等证据。遇到无法证明归属的资源停止对应操作并保留恢复信息。复核需覆盖其他模块的规则和已更换设备的同名接口。`restart` 仅在完整清理和双栈规则读回都成功后启动服务；失败返回非零，保留恢复信息供再次清理，不能让启动与未完成清理并行；卸载归还失败且持有 IPC 凭据时保留热点服务端，供再次清理。
 
 看门狗先核验根队列和防火墙，再通过 Netlink 检查在线设备的下行 HTB 类。单个设备类丢失时，与 WebUI 的手动修复共用 `tc_manager.sh restore <iface>`，保留根队列。根队列或防火墙丢失仍走完整恢复。数据面诊断区分用户设置、内核 HTB 上限与实际采样速率，读取失败时报告不可用。HTTP 服务的 `internal/tcstats` 负责解析 Shell 回退的统计输出。
 

@@ -1313,7 +1313,7 @@ function deviceToolRows() {
     refresh: '<button class="row" data-act="refresh">' + gi('blue', 'refresh') + '<span class="tx"><div class="t">刷新设备列表</div><div class="s">重新扫描热点连接设备</div></span><span class="hint-a">刷新</span></button>',
     rules: '<button class="row" data-act="clear-all">' + gi('orange', 'trash') + '<span class="tx"><div class="t">暂时撤销运行中的规则</div><div class="s">保留配置，10 分钟后可自动恢复</div></span><span class="hint-a warn">撤销</span></button>',
     offline: '<button class="row" data-act="clean-offline">' + gi('orange', 'trash') + '<span class="tx"><div class="t">清理离线设备</div><div class="s">只处理当前筛选的非模拟离线设备，默认仅本页隐藏</div></span><span class="hint-a warn">清理</span></button>',
-    release: '<button class="row" data-act="release">' + gi('red', 'power') + '<span class="tx"><div class="t">释放并重启资源</div><div class="s">危险操作：清 tc / iptables 后自动拉起后端</div></span><span class="hint-a danger">重启</span></button>'
+    release: '<button class="row" data-act="release">' + gi('red', 'power') + '<span class="tx"><div class="t">释放并重启资源</div><div class="s">停止服务，清理规则成功后才重启</div></span><span class="hint-a danger">重启</span></button>'
   };
 }
 function standardDeviceControls(on) {
@@ -2314,15 +2314,27 @@ function doCleanOffline() {
   }).then(finish, finish);
 }
 function doRelease() {
-  confirmSheet('释放并重启资源', '会清掉 tc / iptables 规则，随后自动拉起后端；期间热点可能短暂断流，约 10 秒。', '释放并重启').then(function (ok) {
+  confirmSheet('释放并重启资源', '将停止服务并清理限速和防火墙规则，热点可能断流。清理失败时不会自动重启，请在本机查看服务日志。', '释放并重启').then(function (ok) {
     if (!ok) return;
     var session = S.dpiSession;
     api.action('cleanup_all', {}, { timeout: 30000, maxTime: 28 }).then(function () {
       if (session !== S.dpiSession) return;
-      toast('已释放，10 秒后检查后端…');
-      // 完整重连负责清理旧状态并核对结果。已重连、后台或正在写入时交给正常轮询。
+      toast('已提交释放请求，10 秒后检查后端…');
+      // 避免上次连接的延时检查覆盖新一轮重连或写操作。
+      function current() { return session === S.dpiSession && backgroundReadsAllowed() && !api.writeInFlight; }
       setTimeout(function () {
-        if (session === S.dpiSession && backgroundReadsAllowed() && !api.writeInFlight) boot(true);
+        if (!current()) return;
+        api.get('/api/health').then(function (health) {
+          if (!current()) return;
+          if (!health || health.status !== 'ok') throw new Error('未能确认后端状态');
+          toast('后端可连接');
+          boot(true);
+        }).catch(function (e) {
+          if (!current()) return;
+          S.connected = false; S.bootErr = errText(e); stopSSE(); stopSlowPolls();
+          invalidateDpiSession('已断开连接，等待重新读取');
+          if (S.page === 'devices') renderDevices(false);
+        });
       }, 10000);
     }).catch(function (e) { if (session === S.dpiSession) toast(errText(e), 'err'); });
   });
