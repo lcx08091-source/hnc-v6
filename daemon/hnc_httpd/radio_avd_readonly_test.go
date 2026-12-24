@@ -129,7 +129,7 @@ func TestRadioAVDReadOnly(t *testing.T) {
 		if t.Failed() {
 			t.Error("range checks blocked by previous virtual SIM verification failure")
 		} else {
-			avdRanges(t, dir, level, bridge, cards)
+			avdRanges(t, dir, level, prop("ro.system.build.version.incremental"), bridge, cards)
 		}
 		start = time.Now()
 		a := s.androidAccess(ctx, false)
@@ -155,7 +155,7 @@ func TestRadioAVDReadOnly(t *testing.T) {
 // Only a disposable guest that passed both normal and recovery card reads
 // reaches this path. Compare the real packaged helper against a separate
 // read of the AOSP service. Neither policy text nor digests go into CI logs.
-func avdRanges(t *testing.T, dir string, level int, bridge cardBridge, cards cardFrame) {
+func avdRanges(t *testing.T, dir string, level int, image string, bridge cardBridge, cards cardFrame) {
 	t.Helper()
 	id := cards.slots[0].binding
 	if level < 31 || level > 37 || !cards.ready() || !validCardBinding(id) ||
@@ -164,7 +164,22 @@ func avdRanges(t *testing.T, dir string, level int, bridge cardBridge, cards car
 	}
 	ref, digest := avdRangeReference(t, dir)
 	t.Logf("selection GET reference=%s", ref)
-	match := ref == "EMPTY" || ref == "TABLE"
+	// Only these stock emulator builds reproduced these exact service
+	// errors. No exceptions for generic errors, new images or timeouts.
+	// The positive table check remains unchanged when a table is present.
+	want := ref
+	switch level {
+	case 31, 32:
+		if ref == "FRAMEWORK_NULL" && (level == 31 && image == "10064458" || level == 32 && image == "11418786") {
+			want = "RANGE_FRAMEWORK"
+		}
+	case 33, 34, 35:
+		if ref == "GET_FAILED" && (level == 33 && image == "10940250" || level == 34 && image == "11228894" || level == 35 && image == "12368160") {
+			want = "RANGE_STATE"
+		}
+	}
+	degraded := ref != want
+	match := ref == "EMPTY" || ref == "TABLE" || degraded
 	for i, op := range []string{"RANGES", "CHECK_RANGES"} {
 		expected := op + " 1 " + id
 		var raw string
@@ -183,7 +198,7 @@ func avdRanges(t *testing.T, dir string, level int, bridge cardBridge, cards car
 		policy, detail := reader.getRanges(t.Context(), 1, id, i == 1)
 		status := avdRangeStatus(raw, policy, detail)
 		t.Logf("%s result=%s elapsed=%v", op, status, time.Since(start))
-		if !called || status != ref || (status == "TABLE" && rangeHash(policy) != digest) {
+		if !called || status != want || (status == "TABLE" && rangeHash(policy) != digest) {
 			match = false
 		}
 	}
@@ -191,7 +206,52 @@ func avdRanges(t *testing.T, dir string, level int, bridge cardBridge, cards car
 		t.Error("selection GET unavailable, rejected, or inconsistent across independent reads")
 		return
 	}
+	if degraded || ref == "EMPTY" {
+		avdRejectChannelOffer(t, dir, bridge, id, want)
+		t.Logf("RadioRanges negative check: API %d service=%s bridge=%s, no write offer", level, ref, want)
+	}
+	if degraded {
+		t.Run("NativeSelectionGET", func(t *testing.T) {
+			t.Skipf("stock API %d virtual modem has no usable channel GET (%s)", level, ref)
+		})
+		return
+	}
 	t.Logf("RadioRanges GET signature matched, RANGES and CHECK_RANGES agree (API %d, %s)", level, ref)
+}
+
+// Go through the same handler as the WebUI, including a fresh card
+// binding, while allowing only one READ and one GET at the DEX boundary.
+func avdRejectChannelOffer(t *testing.T, dir string, bridge cardBridge, id, reason string) {
+	t.Helper()
+	c := newRadioTrialController(dir)
+	s := &server{hncDir: dir, radioTrial: c}
+	calls := 0
+	c.bridge = func(ctx context.Context, line string) string {
+		if calls == 0 && line == "READ" || calls == 1 && line == "RANGES 1 "+id {
+			calls++
+			raw := bridge(ctx, line)
+			if calls == 2 && raw != reason {
+				t.Fatal("channel availability changed during verification")
+			}
+			return raw
+		}
+		t.Fatal("unexpected phone operation")
+		return "INVALID"
+	}
+	req := httptest.NewRequest("POST", "/api/radio/lock", strings.NewReader(`{"op":"probe","slot":1,"backend":"android"}`))
+	req.RemoteAddr = "127.0.0.1:54321"
+	w := httptest.NewRecorder()
+	s.changeRadioLock(w, req)
+	var reply struct {
+		OK   bool
+		Lock radioLockStatus
+	}
+	if w.Code != 200 || calls != 2 || strings.Contains(w.Body.String(), id) || json.Unmarshal(w.Body.Bytes(), &reply) != nil ||
+		!reply.OK || reply.Lock.State != "unavailable" || reply.Lock.Slot != 1 || reply.Lock.Backend != "android" ||
+		reply.Lock.Detail == "" || reply.Lock.Token != "" || reply.Lock.Ranges != nil || reply.Lock.Options != nil ||
+		reply.Lock.CanExtend || c.modem.offer.token != "" || c.trial != nil {
+		t.Fatalf("selection fallback incomplete or offered an unsafe control (HTTP %d, reads %d)", w.Code, calls)
+	}
 }
 
 func avdRangeStatus(raw, policy, detail string) string {

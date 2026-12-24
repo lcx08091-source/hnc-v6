@@ -172,7 +172,20 @@ if (( rc )); then exit "$rc"; fi
 grep -q '^--- PASS: TestRadioAVDReadOnly ' "$lab/result.txt"
 grep -Fq "Packaged RadioCards read-only check passed (API $api)" "$lab/result.txt"
 if (( api >= 31 )); then
-  grep -Eq "RadioRanges GET signature matched, RANGES and CHECK_RANGES agree \(API $api, (EMPTY|TABLE)\)" "$lab/result.txt"
+  if grep -Fq -- '--- SKIP: TestRadioAVDReadOnly/NativeSelectionGET' "$lab/result.txt"; then
+    case "$api" in
+      31|32) expected="service=FRAMEWORK_NULL bridge=RANGE_FRAMEWORK" ;;
+      33|34|35) expected="service=GET_FAILED bridge=RANGE_STATE" ;;
+      *) echo 'Unexpected missing GET support' >&2; exit 6 ;;
+    esac
+    grep -Fq "RadioRanges negative check: API $api $expected, no write offer" "$lab/result.txt"
+    echo "::notice::API $api native selection GET skipped after independent rejection and verified read-only fallback"
+  else
+    grep -Eq "RadioRanges GET signature matched, RANGES and CHECK_RANGES agree \(API $api, (EMPTY|TABLE)\)" "$lab/result.txt"
+    if grep -q 'selection GET reference=EMPTY' "$lab/result.txt"; then
+      grep -Fq "RadioRanges negative check: API $api service=EMPTY bridge=EMPTY, no write offer" "$lab/result.txt"
+    fi
+  fi
 fi
 
 # The AOSP guest has no root manager. Redirect only the scratch directory
