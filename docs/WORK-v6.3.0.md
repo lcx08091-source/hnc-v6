@@ -1,4 +1,31 @@
-# HNC v6.3.0-rc.1 开发与验收记录
+# HNC v6.3.0 开发与验收记录
+
+## RC2 · 按卡试用与恢复
+
+当前候选为 `v6.3.0-rc.2`（`6029302`）。起点为 RC1 `545a5344` 之后的蜂窝分支 `56f7f933`。`d29e9a97` 引入主线已有的重启、告警、设备和路由修复。所有候选变更面向 Dev。正式 OTA 仍使用 `main/update.json`，下载包可用后再更新 Dev 清单。
+
+| 需求 | 实现、缺陷与回归证据 | 验收边界 |
+|---|---|---|
+| 按卡选择 | `6b854b10`、`824a1ca3` 的 RadioCards 和 Go 桥将角色显示与选卡分开。GT7 Pro 旧脚本的 `DIFFER` 只说明活动、默认不一致。实际定向依据为槽位和订阅双向核对，接受 LTE_CA 的等价表示 | JVM 替身、Go 竞态和 KVM 只读。用户旧脚本的成功切换只代表旧脚本在该次环境中的表现 |
+| 恢复 | `e7a30352`、`e60580e4`、`02f05262` 将回读与维护退出衔接。修复配置导入中断后无法独立恢复及子进程晚于所有者退出的问题。`cc88afd9` 修复写前 GET 失败可能误撤销相同外部设置 | Linux 杀进程、真实恢复文件与替身测试。通话、重启、失联、掉电持久性待手机确认 |
+| 高通与系统选网 | `93e05c6f`、`fe06dd71`、`07a064d6`、`95c9c62e`、`7f30b839`、`ed4ae63a`。核对 UIM、可用的 DDS、原始掩码或系统原表。旧 DSD 缺少切换类型时不强推默认卡。高通仅请求临时频段变更，明确恢复仍然必要 | 隔离 Linux 6.12.117 来宾的真实 QRTR 与模拟服务端验证消息、GET/SET 不对称、丢回执与恢复。无物理射频，未实测联发科专用接口 |
+| UI 和 API | `0945b059`、`a167f890`、`fcca31d8`。修复空频段组、试用中刷新、仅允许 NR 的卡和多卡同时显示两个确认。请求通过标准 API，KSU 参数通过管道传递 | Chromium 触控、真实 Go 处理器与替身电话服务。需验证管理器自带 WebView |
+
+[Android 10 至 17 的只读任务](https://github.com/lcx08091-source/hnc-v6/actions/runs/51573365569)十个作业完成。此前 [51571048747](https://github.com/lcx08091-source/hnc-v6/actions/runs/51571048747) 与 [51572380200](https://github.com/lcx08091-source/hnc-v6/actions/runs/51572380200) 各有五个选网查询失败。独立读取复现系统异常后，只在已识别的镜像和对应异常下记录原生正向子项跳过，并验证 HTTP 不可申请写入。API 31–32 为框架异常，33–35 为服务拒绝取表，36、37.0、37.2 返回空表，29–30 仅核对旧首选模式。未取得非空硬件原表。[更新助手后的矩阵](https://github.com/lcx08091-source/hnc-v6/actions/runs/51575594012)单列。版本门槛、消息声明与模拟器任务均不能证明锁频成功。
+
+### 对应入口
+
+```sh
+python3 -B test/fixtures/radio_cards630.py
+node test/js/radio_contract.cjs
+node test/js/ksu_radio.cjs
+(cd daemon/hnc_httpd && go test -race -count=1 -run 'Test(Radio|Control|DDS)' ./internal/qmibands .)
+(cd daemon/hnc_httpd && go test -race -tags hnc_trial_lab -count=1 -shuffle=1362037 ./internal/qmibands ./cmd/radiotrial ./cmd/radiocheck)
+```
+
+参见[本机验收与恢复](ANDROID-v6.3.0.md)、[API 契约](API.md#按卡试用与恢复)及[只读镜像测试](../tools/radio-kvm/README.md)。以下 RC1 历史结果沿用原统计周期，不作为本次实测。
+
+## RC1 · v6.3.0-rc.1
 
 本轮从 Dev `v6.3.0-alpha.4`（`d14bc02d`）继续。候选版本号 `6029301`，稳定通道保留 v6.2.0。以下记录开发阶段已执行的验证及其边界。安装包和 GitHub Actions 以同一候选标签为准。真机验证与退回稳定版请先看[手机测试和恢复](ANDROID-v6.3.0.md)。
 

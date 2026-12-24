@@ -4,6 +4,8 @@
 
 在已 Root 的 Android 手机上查看热点设备、统计流量，按设备或应用限速。还可设置访问规则、模拟延迟和丢包，或管理本机应用联网。
 
+**Dev 体验**　在手机本机的「设置 → 蜂窝网络」查看两张卡的 5G 许可。RC2 按设备能力开放限时试用。操作可能断网，先看[真机验收及恢复](docs/ANDROID-v6.3.0.md)和[兼容性](COMPATIBILITY.md)。稳定通道不变。
+
 ## 安装
 
 1. 从 [Releases](https://github.com/lcx08091-source/hnc-v6/releases) 下载模块 ZIP。多数设备选 `arm64`，32 位 ARM 系统选 `armv7`（仅 Magisk）。

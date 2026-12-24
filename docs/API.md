@@ -1,6 +1,6 @@
 # HNC hnc_httpd HTTP API 参考
 
-> v6.3.0-rc.1 的本机蜂窝、通知、USB 与热点性能接口见[本机功能](#本机功能-v630-rc1)。本机账单存储、校准和套餐的更新见第 18.2 节。
+> v6.3.0-rc.2 的本机蜂窝、通知、USB 与热点性能接口见[本机功能](#本机功能-v630-rc2)。本机账单存储、校准和套餐的更新见第 18.2 节。
 >
 > v6.2.0 候选版已重新核对远程 Cookie 鉴权、第 2.1 节、手动清理与 DPI 重新绑定、第 4 节、第 5.1 至 5.3 节、第 10.6 节和文末模块更新通道。完整工程证据见 [验收记录](WORK-v6.2.0.md)。
 > 其他章节保留 `695a027`、v5.x 和 v6.1.1 的历史记录。旧页面源码、动作总数和示例响应可能已变动，请结合 `daemon/hnc_httpd/server.go`、`action.go` 及当前测试核对。
@@ -2328,7 +2328,7 @@ RC3 的手动护航要求当前有明确设备归属，过期或冲突的旧地�
 2. 先推送 `release/<完整版本标签>` 触发构建。确认 GitHub Release 对应正确提交、两个 ABI 安装包与校验文件齐全后，再将 `dev` 快进到已发布提交。不要向订阅分支提前发布未构建的下载地址。
 3. 正式版同时更新 `main`。若 Dev 有更新的预发布版，保留更高的版本号。切换通道不会自动降级已安装的模块。
 
-## 本机功能 v6.3.0-rc.1
+## 本机功能 v6.3.0-rc.2
 
 下表中的 POST 仅限已通过鉴权的本机回环请求。使用 JSON，沿用面板的写请求保护。出现 `409` 时先核对操作状态或重新读取版本。遇到 `429` 请等待冷却，断线后不要自动重放测量、试发或配置写入。
 
@@ -2338,10 +2338,33 @@ RC3 的手动护航要求当前有明确设备归属，过期或冲突的旧地�
 | `/api/radio/survey` | POST，分步确认见下文 | 单次刷新或搜索，支持取消 |
 | `/api/radio/capabilities` | POST `{}` | 按需读取当前订阅可见的 Android 制式能力和策略。高通的基带频段结果单独显示，不归给某张卡 |
 | `/api/radio/quality` | POST `{}` | 发起一次时延检测，须用户主动操作，最小间隔 15 秒 |
-| `/api/radio/preference` | POST，`op` 为 `state`、`check` 或 `settings` | 读取现状、核对条件或打开系统设置。RC 的两张固件验证表均为空，未开放直接改制式或锁频 |
+| `/api/radio/preference` | POST，按卡流程见下文 | 核对用户许可、系统设置、试用或恢复。只接受 `op` 和必要的 `token` |
+| `/api/radio/lock` | POST，按卡流程见下文 | 按设备能力核对并试用一项频段、频点或小区策略，或核对并恢复本模块的待处理试用 |
 | `/api/hotspot_features` | GET，或 POST `feature`、布尔值 `enabled`、`revision` | 读取状态或保存 `usb`、`perf` 的意愿。以回读的运行状态核实是否生效 |
 | `/api/notifications` | GET，或 POST `config` 和 `revision` | 读取或保存系统通知配置。使用刚读取的版本，配置冲突时重新核对 |
 | `/api/notifications/test` | POST `revision`，兼容旧版 `{}` | 仅试发固定内容。核对 `result` 和手机通知栏，接口请求完成不能证明横幅可见 |
+
+### 按卡试用与恢复
+
+仅手机本机经授权的 WebUI 使用。POST JSON，不缓存，禁用自动重放。票据只在当前交互内使用，不在 URL、日志或浏览器持久存储中传递。一次只允许一项试用。HTTP 200 仍需核对返回对象内的状态。`conflict`、`recovering`、`unavailable` 均不能当作写入成功。
+
+**用户制式**　`/api/radio/preference` 请求体最多 1024 字节。
+
+1. `{"op":"state"}` 读取 `preference`。读取 `cards.active`、`cards.default` 和 `cards.slots`。角色值 0 表示未知，槽位为 1 或 2。按 `known`、`lte`、`nr`、`state` 显示。`can_probe` 仅允许核对选网能力。`check` 做只读核对，`settings` 只请求打开系统设置。Android 10、11 使用旧的首选模式读数，不授予按卡写入。
+2. 仅在选中卡存在独立 `token` 时二次确认，在 60 秒内向同一路径发送 `{"op":"disable_nr","token":"…"}` 或 `allow_nr`。不用槽位参数替代令牌。仅修改 USER 的 NR 位，保留其他许可。`trial` 表示读回目标偏好，不能据此断言实际驻留。
+3. 读取新返回的试用令牌。按 `can_restore` 和 `can_keep` 提交 `restore` 或 `keep`。使用 `state` 复核 `restored`、`kept` 或仍在恢复。响应中的 `preference.lock` 代表另一路试用，恢复须使用下面的接口。
+
+**选网试用**　`/api/radio/lock` 请求体最多 4096 字节。响应为 `ok`、`detail`、`lock`。不接受任意命令、原始掩码、订阅号或外部规则清除请求。
+
+| 动作 | 请求及校验 |
+|---|---|
+| `state` | 无其他参数。查询仍在运行的试用或最近结果，`idle` 仅表示当前无待恢复试用 |
+| `probe` | `slot` 为 1 或 2，可显式指定 `backend` 为 `qmi` 或 `android`。每条路径冷却 3 秒。仅当 `state=ready` 时使用 `options` 或 `ranges`，读取所选卡的 2 分钟票据。不要自动切换后端重试写入 |
+| `apply` | 传 `slot`、`token`、一个 `family` 和对应参数。频段用 `lte`、`sa`、`nsa` 或系统选网的 `nr`，传 `bands` 非空子集。单频点用 `lte_channel` 或 `nr_channel`，传 `band`、`channel`。高通 `lte_pci` 和 `nr_pci` 另传 `pci`。高通 NR 还需 `scs`，单位 kHz，频点按 SSB 核对。允许的组合以本次核对为准 |
+| `extend` | 仅传当前试用 `token`。`can_extend` 为真时可延长一次，重新回读并更换令牌，不重复下发策略 |
+| `restore` | 仅传当前试用 `token`。只撤销仍可归属当前记录的修改。以 `restored` 判断设置已回读 |
+
+`trial` 的 `seconds` 为剩余秒数。用户偏好与选网试用默认约 60 秒。守护任务在原目标数据卡持续报告断开时提前尝试恢复，无法核对时提示在本机重查。确认未派发时不回写，发出后丢回执时先读回。`409` 后检查状态，`429` 等冷却，权限错误先重新核对本机授权。不要把选网回读成功当作小区锁定、解锁或移动数据已经恢复的证明。
 
 ### 单次小区查询
 
