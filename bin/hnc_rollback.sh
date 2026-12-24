@@ -203,6 +203,13 @@ rb_proc_start() {
     _rb_proc_start=$1
 }
 
+# 已不存在的基线保持不存在，避免卷无空闲 inode 时在停机后创建新文件。
+rb_clear_restart_baselines() {
+    for _rcb_file in "$1/data/rollback.lastpid_httpd" "$1/data/rollback.lastpid_watchdog"; do
+        [ ! -e "$_rcb_file" ] || : > "$_rcb_file" || return 1
+    done
+}
+
 # 返回 0 表示重启仍在进行或标记损坏(安全跳过)，1 表示没有进行中的重启。
 rb_restart_pending() {
     _rp_marker="$1/run/rollback.restart"
@@ -219,9 +226,7 @@ rb_restart_pending() {
     fi
     # 仅完整记录的启动时刻不匹配能证明复用；否则活 PID 一律视为正在清理。
     [ "$_rp_reused" = 1 ] || [ ! -d "/proc/$_rp_pid" ] || return 0
-    : > "$1/data/rollback.lastpid_httpd" &&
-        : > "$1/data/rollback.lastpid_watchdog" &&
-        : > "$_rp_marker" || return 0
+    rb_clear_restart_baselines "$1" && : > "$_rp_marker" || return 0
     return 1
 }
 
@@ -243,9 +248,7 @@ rb_restart_finish() {
     read -r _rf_pid _rf_birth _rf_extra < "$_rf_marker" || return 74
     [ "$_rf_pid" = "$2" ] && [ -z "$_rf_extra" ] &&
         rb_proc_start "$2" && [ "$_rf_birth" = "$_rb_proc_start" ] || return 74
-    : > "$1/data/rollback.lastpid_httpd" &&
-        : > "$1/data/rollback.lastpid_watchdog" &&
-        : > "$_rf_marker" || return 74
+    rb_clear_restart_baselines "$1" && : > "$_rf_marker" || return 74
 }
 
 # 同包的同步脚本只加载上述锁及路径检查函数，独立调用仍走末尾的子命令分发。

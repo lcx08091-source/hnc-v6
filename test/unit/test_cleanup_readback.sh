@@ -535,3 +535,14 @@ EOF2
     else test_fail "短暂锁竞争导致重启交接失败"; fi
 fi
 mock_teardown
+
+test_start "PID 基线本来不存在时交接不得新建文件"
+restart_fixture
+rm -f "$HNC_DIR/data/rollback.lastpid_httpd" "$HNC_DIR/data/rollback.lastpid_watchdog"
+touch "$HNC_DIR/deny"
+if ! sh "$HNC_DIR/bin/cleanup.sh" restart > "$HNC_DIR/answer" 2>&1 &&
+    [ ! -e "$HNC_DIR/data/rollback.lastpid_httpd" ] &&
+    [ ! -e "$HNC_DIR/data/rollback.lastpid_watchdog" ] &&
+    [ ! -s "$HNC_DIR/run/rollback.restart" ]; then test_pass
+else test_fail "无旧 PID 基线却新建了空文件"; fi
+mock_teardown
