@@ -152,6 +152,14 @@ func controlRequest(ctx context.Context, open func() (transport, error), j Contr
 		return errAmbiguous
 	}
 
+	// Current DDS is an independent cross-check where provided. It never
+	// chooses the target or replaces UIM. DSD queries have no subscriber ID.
+	dds, kind, err := readDDS(ctx, open, d, n)
+	if err != nil {
+		return err
+	}
+	s.DDS, s.Temporary = dds, kind == "temporary"
+
 	// Read the peer first, close it, then keep the selected socket bound
 	// through the comparison and a single SET. Never bind a global client.
 	order := [2]int{0, 1}

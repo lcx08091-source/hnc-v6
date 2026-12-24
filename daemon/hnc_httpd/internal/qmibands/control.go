@@ -14,6 +14,8 @@ import (
 type ControlSnapshot struct {
 	LTE, NR                                []int
 	UIM                                    [2]int
+	DDS                                    int
+	Temporary                              bool
 	Profiles                               [2]trialPolicy
 	LTEKeys, NRKeys                        [2]string
 	LTEFull, BandsWrite, LTEWrite, NRWrite bool
@@ -71,7 +73,7 @@ func lockSummary(k string) string {
 
 func (s ControlSnapshot) report() (DualReport, bool) {
 	r := DualReport{Report: Report{Hardware: Observed, Policy: Unavailable, LTE: s.LTE, NR: s.NR}}
-	if s.UIM[0] == s.UIM[1] || len(s.LTE) == 0 || len(s.NR) == 0 || !r.Report.Valid() {
+	if s.DDS < 0 || s.DDS > 2 || s.DDS > 0 && s.UIM[s.DDS-1] == 0 || s.DDS == 0 && s.Temporary || s.UIM[0] == s.UIM[1] || len(s.LTE) == 0 || len(s.NR) == 0 || !r.Report.Valid() {
 		return DualReport{}, false
 	}
 	for i, slot := range s.UIM {
@@ -107,7 +109,7 @@ func (s ControlSnapshot) sameDevice(b ControlSnapshot) bool {
 	return s.UIM == b.UIM && slices.Equal(s.LTE, b.LTE) && slices.Equal(s.NR, b.NR)
 }
 func (s ControlSnapshot) Same(b ControlSnapshot) bool {
-	return s.sameDevice(b) && s.LTEFull == b.LTEFull && s.BandsWrite == b.BandsWrite && s.LTEWrite == b.LTEWrite && s.NRWrite == b.NRWrite &&
+	return s.sameDevice(b) && s.DDS == b.DDS && s.Temporary == b.Temporary && s.LTEFull == b.LTEFull && s.BandsWrite == b.BandsWrite && s.LTEWrite == b.LTEWrite && s.NRWrite == b.NRWrite &&
 		s.Profiles == b.Profiles && s.LTEKeys == b.LTEKeys && s.NRKeys == b.NRKeys
 }
 
