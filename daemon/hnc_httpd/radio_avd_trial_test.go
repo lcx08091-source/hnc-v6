@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http/httptest"
@@ -38,8 +39,39 @@ func TestRadioAVDVirtualTrial(t *testing.T) {
 	}
 	original := avdCards(t, c, level, c.slotMask(t.Context(), 1))
 	before := original.slots[0]
-	if t.Failed() || before.binding == "" || radioComparable(before.mask)&radioLTE == 0 || original.slots[1].issue != "ABSENT" {
+	if t.Failed() || before.binding == "" || original.slots[1].issue != "ABSENT" {
 		t.Fatal("unexpected virtual SIM configuration")
+	}
+	// Stock S through V virtual SIMs ship without LTE allowed. First require
+	// the unmodified production handler to withhold all tickets, then prepare
+	// a separate LTE-capable fixture with the AOSP shell, not HNC.
+	if radioComparable(before.mask)&radioLTE == 0 {
+		v := avdPreference(t, s, "state", original)
+		avdCompareCards(t, v, original, true)
+		if t.Failed() || level > 35 || v.State != "readonly" || v.Cards.Slots[0].Token != "" {
+			t.Fatal("unexpected stock virtual SIM restriction")
+		}
+		saved := before
+		fixture := func(mask int) cardFrame {
+			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+			defer cancel()
+			if got, err := c.run(ctx, "cmd", "phone", radioSetUser, "-s", "0", strconv.FormatInt(int64(mask), 2)); err != nil || got != radioSetUser+" completed" {
+				t.Fatal("AOSP fixture command rejected")
+			}
+			f, ok := parseCardFrame(c.bridge(ctx, "READ"))
+			if !ok || f.guard != "OK" || f.slots[0].binding != saved.binding || f.slots[1].issue != "ABSENT" ||
+				radioComparable(f.slots[0].mask) != radioComparable(mask) || c.slotMask(ctx, 1)&(radioNR|radioLTE) != radioComparable(mask)&(radioNR|radioLTE) {
+				t.Fatal("independent AOSP fixture readback failed")
+			}
+			return f
+		}
+		defer func() {
+			fixture(saved.mask)
+			t.Log("Post-test AOSP fixture returned to stock non-LTE USER mask")
+		}()
+		original = fixture(saved.mask | radioLTE)
+		before = original.slots[0]
+		t.Log("Stock non-LTE virtual SIM withheld, separate LTE fixture prepared and read back")
 	}
 	state := avdPreference(t, s, "state", original)
 	avdCompareCards(t, state, original, true)
