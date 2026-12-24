@@ -180,3 +180,30 @@ func TestCommandTextBound620(t *testing.T) {
 		t.Fatalf("silently truncated export rc=%d len=%d", rc, len(out))
 	}
 }
+
+func TestRestartCleanupDoesNotSkipHTTPDAsParent(t *testing.T) {
+	dir := controlScript620(t, `if [ "$PPID" = "$HNC_TEST_HTTPD_PID" ]; then
+  echo parent_skipped > "$HNC_DIR/run/cleanup_parent"
+ else
+  echo eligible > "$HNC_DIR/run/cleanup_parent"
+ fi`)
+	if err := os.Rename(filepath.Join(dir, "bin", "probe.sh"), filepath.Join(dir, "bin", "cleanup.sh")); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HNC_TEST_HTTPD_PID", strconv.Itoa(os.Getpid()))
+	if result := actionRestartService(dir); !result.OK {
+		t.Fatalf("restart not scheduled: %+v", result)
+	}
+	marker := filepath.Join(dir, "run", "cleanup_parent")
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if b, err := os.ReadFile(marker); err == nil {
+			if strings.TrimSpace(string(b)) != "eligible" {
+				t.Fatalf("cleanup would skip the HTTPD parent: %q", b)
+			}
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("cleanup script did not start")
+}
