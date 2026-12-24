@@ -273,3 +273,165 @@ EOF
     fi
     mock_teardown
 done
+
+test_start "升级观察先取锁时，主动重启必须在停止进程前拒绝"
+restart_fixture
+cat > "$MOCK_BIN_DIR/cat" <<EOF2
+#!$HNC_TEST_SH
+case "\$1" in
+    "\$HNC_DIR/data/rollback.lastpid_watchdog")
+        /usr/bin/cat "\$@"
+        : > "\$HNC_DIR/observer-ready"
+        while [ ! -e "\$HNC_DIR/release-observer" ]; do sleep 0.05; done
+        exit 0 ;;
+esac
+exec /usr/bin/cat "\$@"
+EOF2
+chmod +x "$MOCK_BIN_DIR/cat"
+cat > "$HNC_DIR/healthy.sh" <<'EOF2'
+pidfile_pid_matches() { [ -s "$1" ]; }
+rb_port_listening() { return 0; }
+EOF2
+echo 9000001 > "$HNC_DIR/run/httpd.pid"
+echo 9000002 > "$HNC_DIR/run/watchdog.pid"
+HNC_RB_NOW_OVERRIDE=101 HNC_RB_STUB="$HNC_DIR/healthy.sh" sh "$HNC_DIR/bin/hnc_rollback.sh" observe "$HNC_DIR" > "$HNC_DIR/observe.out" 2>&1 &
+observer_pid=$!
+n=0
+while [ ! -e "$HNC_DIR/observer-ready" ] && [ "$n" -lt 100 ]; do sleep 0.05; n=$((n+1)); done
+if [ -e "$HNC_DIR/observer-ready" ]; then
+    sh "$HNC_DIR/bin/cleanup.sh" restart > "$HNC_DIR/answer" 2>&1
+    cleanup_status=$?
+else cleanup_status=0; fi
+: > "$HNC_DIR/release-observer"
+wait "$observer_pid"
+if [ "$cleanup_status" -ne 0 ] && [ -f "$HNC_DIR/run/httpd.pid" ] &&
+    [ "$(cat "$HNC_DIR/data/rollback.lastpid_httpd" 2>/dev/null)" = 9000001 ] &&
+    [ ! -e "$HNC_DIR/data/rollback.json" ]; then test_pass
+else test_fail "观察者持锁时主动重启仍停机或清掉基线"; fi
+mock_teardown
+
+test_start "主动重启先开始时，升级观察跳过停机窗口"
+restart_fixture
+cat > "$MOCK_BIN_DIR/head" <<EOF2
+#!$HNC_TEST_SH
+: > "\$HNC_DIR/cleanup-stopped"
+while [ ! -e "\$HNC_DIR/release-cleanup" ]; do sleep 0.05; done
+exec /usr/bin/head "\$@"
+EOF2
+chmod +x "$MOCK_BIN_DIR/head"
+cat > "$HNC_DIR/healthy.sh" <<'EOF2'
+pidfile_pid_matches() { [ -s "$1" ]; }
+rb_port_listening() { return 0; }
+EOF2
+echo 4 > "$HNC_DIR/data/rollback.restarts"
+echo 9000011 > "$HNC_DIR/run/httpd.pid"
+echo 9000012 > "$HNC_DIR/run/watchdog.pid"
+echo 9000005 > "$HNC_DIR/run/sentinel.pid"
+touch "$HNC_DIR/deny"
+sh "$HNC_DIR/bin/cleanup.sh" restart > "$HNC_DIR/answer" 2>&1 &
+cleanup_pid=$!
+n=0
+while [ ! -e "$HNC_DIR/cleanup-stopped" ] && [ "$n" -lt 100 ]; do sleep 0.05; n=$((n+1)); done
+if [ -e "$HNC_DIR/cleanup-stopped" ]; then
+    HNC_RB_NOW_OVERRIDE=101 HNC_RB_STUB="$HNC_DIR/healthy.sh" sh "$HNC_DIR/bin/hnc_rollback.sh" observe "$HNC_DIR" > "$HNC_DIR/observe.out" 2>&1
+    observe_status=$?
+else observe_status=1; fi
+: > "$HNC_DIR/release-cleanup"
+wait "$cleanup_pid"
+if [ "$observe_status" -eq 0 ] && [ ! -e "$HNC_DIR/data/rollback.json" ] &&
+    [ "$(cat "$HNC_DIR/data/rollback.restarts")" = 4 ] &&
+    [ ! -e "$HNC_DIR/data/rollback.lastpid_httpd" -o ! -s "$HNC_DIR/data/rollback.lastpid_httpd" ]; then test_pass
+else test_fail "观察者在主动停机窗口计崩溃或触发回滚"; fi
+mock_teardown
+
+test_start "清理进程异常退出后，观察者回收标记并清空旧基线"
+restart_fixture
+cat > "$HNC_DIR/healthy.sh" <<'EOF2'
+pidfile_pid_matches() { [ -s "$1" ]; }
+rb_port_listening() { return 0; }
+EOF2
+sleep 30 &
+restart_owner=$!
+if sh "$HNC_DIR/bin/hnc_rollback.sh" restart-mark "$HNC_DIR" "$restart_owner"; then marked=1; else marked=0; fi
+kill "$restart_owner" 2>/dev/null || true
+wait "$restart_owner" 2>/dev/null || true
+echo 9000011 > "$HNC_DIR/run/httpd.pid"
+echo 9000012 > "$HNC_DIR/run/watchdog.pid"
+if [ "$marked" = 1 ] && HNC_RB_NOW_OVERRIDE=101 HNC_RB_STUB="$HNC_DIR/healthy.sh" \
+    sh "$HNC_DIR/bin/hnc_rollback.sh" observe "$HNC_DIR" &&
+    [ "$(cat "$HNC_DIR/data/rollback.restarts")" = 3 ] &&
+    [ "$(cat "$HNC_DIR/data/rollback.lastpid_httpd")" = 9000011 ] &&
+    [ ! -s "$HNC_DIR/run/rollback.restart" ] &&
+    [ ! -e "$HNC_DIR/data/rollback.json" ]; then test_pass
+else test_fail "异常退出后残留标记或误计新 PID"; fi
+mock_teardown
+
+test_start "无 flock 降级锁中，活跃观察者阻止主动重启停机"
+restart_fixture
+sed 's/if command -v flock >\/dev\/null 2>\&1; then/if false; then/' \
+    "$HNC_DIR/bin/hnc_rollback.sh" > "$HNC_DIR/bin/hnc_rollback.test.sh"
+mv "$HNC_DIR/bin/hnc_rollback.test.sh" "$HNC_DIR/bin/hnc_rollback.sh"
+mkdir "$HNC_DIR/run/.rollback-guard"
+echo "1" > "$HNC_DIR/run/.rollback-guard/pid.1"
+if ! sh "$HNC_DIR/bin/cleanup.sh" restart > "$HNC_DIR/answer" 2>&1 &&
+    [ ! -e "$HNC_DIR/restarts" ] && [ ! -e "$HNC_DIR/run/rollback.restart" ] &&
+    [ "$(cat "$HNC_DIR/data/rollback.lastpid_httpd")" = 9000001 ]; then test_pass
+else test_fail "无 flock 的锁忙分支仍继续清理或改写基线"; fi
+mock_teardown
+
+test_start "无 flock 降级锁完成重启交接，观察者不误计主动重启"
+restart_fixture
+sed 's/if command -v flock >\/dev\/null 2>\&1; then/if false; then/' \
+    "$HNC_DIR/bin/hnc_rollback.sh" > "$HNC_DIR/bin/hnc_rollback.test.sh"
+mv "$HNC_DIR/bin/hnc_rollback.test.sh" "$HNC_DIR/bin/hnc_rollback.sh"
+cat > "$HNC_DIR/healthy.sh" <<'EOF2'
+pidfile_pid_matches() { [ -s "$1" ]; }
+rb_port_listening() { return 0; }
+EOF2
+touch "$HNC_DIR/deny"
+if ! sh "$HNC_DIR/bin/cleanup.sh" restart > "$HNC_DIR/answer" 2>&1 &&
+    [ ! -e "$HNC_DIR/run/.rollback-guard" ] && [ ! -s "$HNC_DIR/run/rollback.restart" ] &&
+    echo 9000011 > "$HNC_DIR/run/httpd.pid" &&
+    echo 9000012 > "$HNC_DIR/run/watchdog.pid" &&
+    HNC_RB_NOW_OVERRIDE=101 HNC_RB_STUB="$HNC_DIR/healthy.sh" \
+        sh "$HNC_DIR/bin/hnc_rollback.sh" observe "$HNC_DIR" &&
+    [ "$(cat "$HNC_DIR/data/rollback.restarts")" = 3 ] &&
+    [ ! -e "$HNC_DIR/data/rollback.json" ]; then test_pass
+else test_fail "降级锁留下目录或把主动恢复计为崩溃"; fi
+mock_teardown
+
+test_start "写入中断留下不完整标记时，进程退出后观察者恢复基线"
+restart_fixture
+cat > "$HNC_DIR/healthy.sh" <<'EOF2'
+pidfile_pid_matches() { [ -s "$1" ]; }
+rb_port_listening() { return 0; }
+EOF2
+sleep 30 &
+restart_owner=$!
+printf '%s\n' "$restart_owner" > "$HNC_DIR/run/rollback.restart"
+kill "$restart_owner" 2>/dev/null || true
+wait "$restart_owner" 2>/dev/null || true
+echo 9000011 > "$HNC_DIR/run/httpd.pid"
+echo 9000012 > "$HNC_DIR/run/watchdog.pid"
+if HNC_RB_NOW_OVERRIDE=101 HNC_RB_STUB="$HNC_DIR/healthy.sh" \
+    sh "$HNC_DIR/bin/hnc_rollback.sh" observe "$HNC_DIR" &&
+    [ "$(cat "$HNC_DIR/data/rollback.restarts")" = 3 ] &&
+    [ ! -s "$HNC_DIR/run/rollback.restart" ]; then test_pass
+else test_fail "不完整标记阻断恢复或误计主动重启"; fi
+mock_teardown
+
+test_start "旧标记 PID 被其他进程复用时按启动时刻恢复"
+restart_fixture
+cat > "$HNC_DIR/healthy.sh" <<'EOF2'
+pidfile_pid_matches() { [ -s "$1" ]; }
+rb_port_listening() { return 0; }
+EOF2
+printf '%s 1\n' "$$" > "$HNC_DIR/run/rollback.restart"
+echo 9000011 > "$HNC_DIR/run/httpd.pid"
+echo 9000012 > "$HNC_DIR/run/watchdog.pid"
+if HNC_RB_NOW_OVERRIDE=101 HNC_RB_STUB="$HNC_DIR/healthy.sh" \
+    sh "$HNC_DIR/bin/hnc_rollback.sh" observe "$HNC_DIR" &&
+    [ ! -s "$HNC_DIR/run/rollback.restart" ] &&
+    [ "$(cat "$HNC_DIR/data/rollback.restarts")" = 3 ]; then test_pass
+else test_fail "复用 PID 阻断异常恢复或误计新进程"; fi
+mock_teardown

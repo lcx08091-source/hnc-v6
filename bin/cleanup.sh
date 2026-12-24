@@ -61,6 +61,14 @@ cleanup_error() {
 }
 
 if [ "$MODE" = "all" ] || [ "$MODE" = "restart" ]; then
+if [ "$MODE" = restart ]; then
+    _rb_script="${0%/*}/hnc_rollback.sh"
+    [ -f "$_rb_script" ] || _rb_script="$HNC_DIR/bin/hnc_rollback.sh"
+    if [ ! -f "$_rb_script" ] || ! sh "$_rb_script" restart-mark "$HNC_DIR" "$$"; then
+        cleanup_error "cannot mark rollback restart before stopping processes"
+        exit 1
+    fi
+fi
 # ── 1. 停止所有 HNC 进程 (rules 模式跳过) ────────────────────
 # rc3.1.33 修 #20: watchdog 提到首位.
 # 之前顺序 `hotspotd watchdog detect ...` 错: 先杀 hotspotd, 但 watchdog 还活,
@@ -140,8 +148,8 @@ _cleanup_stop_group service sentinel watchdog dpid_guard launcher dpid dpid.chil
 # 两个进程均为主动停机。即使后续清理失败，手动恢复时的新 PID 也不能
 # 计入升级观察期的崩溃次数。只重置 PID 基线，保留此前累计的次数。
 if [ "$MODE" = restart ]; then
-    rm -f "$HNC_DIR/data/rollback.lastpid_httpd" "$HNC_DIR/data/rollback.lastpid_watchdog" ||
-        cleanup_error "cannot reset rollback PID baseline"
+    sh "$_rb_script" restart-finish "$HNC_DIR" "$$" ||
+        cleanup_error "cannot finish rollback restart handoff"
 fi
 _guard="${0%/*}/hnc_offload_guard.sh"
 [ -f "$_guard" ] || _guard="$HNC_DIR/bin/hnc_offload_guard.sh"
