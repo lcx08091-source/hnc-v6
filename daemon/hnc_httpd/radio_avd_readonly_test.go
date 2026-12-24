@@ -12,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"hnc.io/dpid/safeexec"
 )
 
 // Only enabled in a new disposable x86_64 AOSP emulator. No simulation hooks,
@@ -124,6 +126,11 @@ func TestRadioAVDReadOnly(t *testing.T) {
 				t.Error("card binding or USER preference changed across reads")
 			}
 		}
+		if t.Failed() {
+			t.Error("range checks blocked by previous virtual SIM verification failure")
+		} else {
+			avdRanges(t, dir, level, bridge, cards)
+		}
 		start = time.Now()
 		a := s.androidAccess(ctx, false)
 		t.Logf("helper state=%s user_policy=%s elapsed=%v", a.State, a.User, time.Since(start))
@@ -143,6 +150,96 @@ func TestRadioAVDReadOnly(t *testing.T) {
 	if !t.Failed() {
 		t.Logf("Packaged RadioCards read-only check passed (API %d)", level)
 	}
+}
+
+// Only a disposable guest that passed both normal and recovery card reads
+// reaches this path. Compare the real packaged helper against a separate
+// read of the AOSP service. Neither policy text nor digests go into CI logs.
+func avdRanges(t *testing.T, dir string, level int, bridge cardBridge, cards cardFrame) {
+	t.Helper()
+	id := cards.slots[0].binding
+	if level < 31 || level > 37 || !cards.ready() || !validCardBinding(id) ||
+		cards.active != 1 || cards.preferred != 1 || cards.slots[1].issue != "ABSENT" {
+		t.Fatal("unverified virtual subscription for range check")
+	}
+	ref, digest := avdRangeReference(t, dir)
+	t.Logf("selection GET reference=%s", ref)
+	match := ref == "EMPTY" || ref == "TABLE"
+	for i, op := range []string{"RANGES", "CHECK_RANGES"} {
+		expected := op + " 1 " + id
+		var raw string
+		called := false
+		// Restrict this call to exactly one read on the previously verified
+		// card. Use the shipping controller's getRanges and its parser.
+		reader := radioTrialController{bridge: func(ctx context.Context, line string) string {
+			if called || line != expected {
+				t.Fatal("unexpected selection-range request")
+			}
+			called = true
+			raw = bridge(ctx, line)
+			return raw
+		}}
+		start := time.Now()
+		policy, detail := reader.getRanges(t.Context(), 1, id, i == 1)
+		status := avdRangeStatus(raw, policy, detail)
+		t.Logf("%s result=%s elapsed=%v", op, status, time.Since(start))
+		if !called || status != ref || (status == "TABLE" && rangeHash(policy) != digest) {
+			match = false
+		}
+	}
+	if !match {
+		t.Error("selection GET unavailable, rejected, or inconsistent across independent reads")
+		return
+	}
+	t.Logf("RadioRanges GET signature matched, RANGES and CHECK_RANGES agree (API %d, %s)", level, ref)
+}
+
+func avdRangeStatus(raw, policy, detail string) string {
+	if policy != "" && detail == "" && raw == "RANGES "+policy {
+		return "TABLE"
+	}
+	if policy != "" || detail == "" {
+		return "INVALID_RESULT"
+	}
+	switch raw {
+	case "EMPTY", "UNAVAILABLE", "UNSUPPORTED", "DENIED", "TIMEOUT", "LOCKED",
+		"AMBIGUOUS", "CHANGED", "VOLATILE", "INVALID", "UNCONFIRMED", "CALL":
+		return raw
+	}
+	if strings.HasPrefix(raw, "RANGES ") {
+		return "UNPARSED"
+	}
+	return "BAD_FRAME"
+}
+
+func avdRangeReference(t *testing.T, dir string) (string, string) {
+	t.Helper()
+	dex := dir + "/bin/probe.dex"
+	if !usbDexOK(dex) {
+		t.Fatal("invalid AVD diagnostic helper")
+	}
+	ctx, done := context.WithTimeout(t.Context(), 4200*time.Millisecond)
+	defer done()
+	cmd := hardenCmd(exec.CommandContext(ctx, "/system/bin/app_process", "/", "io.hnc.avd.PolicyProbe", "ranges"))
+	cmd.Env = append(hubSanitizedAndroidEnv(), "CLASSPATH="+dex, "HNC_KVM=test")
+	cmd.WaitDelay = 250 * time.Millisecond
+	data, over, err := safeexec.Capture(ctx, cmd, 96, false)
+	if ctx.Err() != nil {
+		return "TIMEOUT", ""
+	}
+	line, ok := strings.CutSuffix(string(data), "\n")
+	if err != nil || over || !ok {
+		return "PROBE_ERROR", ""
+	}
+	switch line {
+	case "EMPTY", "UNSUPPORTED", "SERVICE_ERROR", "NO_RESULT", "BAD_SIGNATURE", "BAD_API",
+		"BAD_SLOT", "BAD_ROWS", "LOCKED", "PROBE_ERROR", "DENIED":
+		return line, ""
+	}
+	if digest, ok := strings.CutPrefix(line, "TABLE "); ok && validCardBinding(digest) {
+		return "TABLE", digest
+	}
+	return "BAD_FRAME", ""
 }
 
 // This fixture has one virtual SIM. Assertions about active and default are

@@ -7,11 +7,19 @@ import android.os.Looper;
 import android.os.UserManager;
 import android.os.Build;
 import android.os.IBinder;
+import android.telephony.RadioAccessSpecifier;
 import android.telephony.SubscriptionManager;
 import android.telephony.TelephonyManager;
 
 import java.lang.reflect.Method;
 import java.lang.reflect.InvocationTargetException;
+import java.math.BigInteger;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Locale;
+import java.util.TreeMap;
 
 /** AVD-only triage. Print categories, never exception text, identifiers or raw masks. */
 public final class PolicyProbe {
@@ -142,9 +150,84 @@ public final class PolicyProbe {
         return -1;
     }
 
+    // Independent AOSP reference, loaded without the production DEX. Only
+    // the private test process sees the policy fingerprint. Never print it
+    // from run.sh, even on a test failure.
+    private static Object service(Class<?> type, String name) throws Exception {
+        Object binder = Class.forName("android.os.ServiceManager")
+                .getMethod("getService", String.class).invoke(null, name);
+        return Class.forName(type.getName() + "$Stub")
+                .getMethod("asInterface", IBinder.class).invoke(null, binder);
+    }
+
+    private static int verifiedSlot(Class<?> type, Object cards) throws Exception {
+        int id = slotId(type, cards, 0);
+        if (id < 0 || id == Integer.MAX_VALUE
+                || (Integer)type.getMethod("getSlotIndex", int.class).invoke(cards, id) != 0
+                || (Integer)type.getMethod("getPhoneId", int.class).invoke(cards, id) != 0
+                || (Integer)type.getMethod("getActiveDataSubscriptionId").invoke(cards) != id
+                || (Integer)type.getMethod("getDefaultDataSubId").invoke(cards) != id) return -1;
+        return id;
+    }
+
+    private static String field(int[] values) {
+        if (values == null || values.length == 0) return "-";
+        Arrays.sort(values);
+        String text = Arrays.toString(values);
+        return text.substring(1, text.length() - 1).replace(" ", "");
+    }
+
+    private static String rangeReference() {
+        if (Build.VERSION.SDK_INT < 31 || Build.VERSION.SDK_INT > 37) return "BAD_API";
+        try {
+            if (!"selected".equals(ownerState())) return "LOCKED";
+            Class<?> type = Class.forName("com.android.internal.telephony.ISub");
+            Object cards = service(type, "isub");
+            int id = verifiedSlot(type, cards);
+            if (id < 0) return "BAD_SLOT";
+            Class<?> tel = Class.forName("com.android.internal.telephony.ITelephony");
+            Method get = tel.getMethod("getSystemSelectionChannels", int.class);
+            if (get.getReturnType() != List.class ||
+                    TelephonyManager.class.getMethod("getSystemSelectionChannels").getReturnType()
+                            != List.class) return "BAD_SIGNATURE";
+
+            // Avoid the framework wrapper: it may turn RemoteException into
+            // an empty list. No calls to any setter or scanning API.
+            Object result = get.invoke(service(tel, "phone"), id);
+            if (id != verifiedSlot(type, cards)) return "BAD_SLOT";
+            if (result == null) return "NO_RESULT";
+            List<?> rows = (List<?>)result;
+            if (rows.isEmpty()) return "EMPTY";
+            TreeMap<Integer, String> ordered = new TreeMap<>();
+            for (Object item : rows) {
+                if (!(item instanceof RadioAccessSpecifier)) return "BAD_ROWS";
+                RadioAccessSpecifier row = (RadioAccessSpecifier)item;
+                int ran = row.getRadioAccessNetwork();
+                String fields = ran + ":" + field(row.getBands()) + ":" + field(row.getChannels());
+                if (ordered.put(ran, fields) != null) return "BAD_ROWS";
+            }
+            byte[] bytes = String.join(";", ordered.values()).getBytes(StandardCharsets.US_ASCII);
+            byte[] hash = MessageDigest.getInstance("SHA-256").digest(bytes);
+            return "TABLE " + String.format(Locale.ROOT, "%064x", new BigInteger(1, hash));
+        } catch (NoSuchMethodException e) {
+            return "BAD_SIGNATURE";
+        } catch (InvocationTargetException e) {
+            Throwable cause = e.getCause();
+            if (cause instanceof UnsupportedOperationException) return "UNSUPPORTED";
+            if (cause instanceof SecurityException) return "DENIED";
+            return "SERVICE_ERROR";
+        } catch (Throwable t) {
+            return "PROBE_ERROR";
+        }
+    }
+
     public static void main(String[] args) {
         if (!"ranchu".equals(Build.HARDWARE) || android.os.Process.myUid() != 0
                 || args.length != 1 || !"test".equals(System.getenv("HNC_KVM"))) System.exit(2);
+        if ("ranges".equals(args[0])) {
+            System.out.println(rangeReference());
+            System.exit(0);
+        }
         try { inspect(args[0]); } catch (Throwable t) { failed("inspection", t); }
         System.exit(0);
     }

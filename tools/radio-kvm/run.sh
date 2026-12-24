@@ -121,14 +121,14 @@ p=/data/local/tmp/hnc-kvm
 device shell "umask 077 && mkdir $p && mkdir $p/bin $p/run $p/data"
 device push "$out/hnc_applabel.dex" "$p/bin/hnc_applabel.dex"
 device push "$out/hnc.test" "$p/hnc.test"
-device push "$out/probe.dex" "$p/probe.dex"
-device shell "chmod 400 $p/bin/hnc_applabel.dex $p/probe.dex && chmod 700 $p/hnc.test"
+device push "$out/probe.dex" "$p/bin/probe.dex"
+device shell "chmod 400 $p/bin/hnc_applabel.dex $p/bin/probe.dex && chmod 700 $p/hnc.test"
 # Require two consecutive OS snapshots. Keep the normal HNC deadlines and
 # run the assertions even if the emulator never selects a data subscription.
 deadline=$((SECONDS+60))
 stable=0
 until (( stable == 2 )); do
-  state=$(device shell "HNC_KVM=test CLASSPATH=$p/probe.dex app_process / io.hnc.avd.PolicyProbe ready")
+  state=$(device shell "HNC_KVM=test CLASSPATH=$p/bin/probe.dex app_process / io.hnc.avd.PolicyProbe ready")
   case "$state" in
     selected) stable=$((stable+1)) ;;
     device_locked|keyguard_locked)
@@ -153,12 +153,15 @@ timeout 120 adb -s emulator-5578 shell \
 # Observe the same unmodified helper in a separate process. Preserve the result above.
 for mode in slots default; do
   if [[ $mode == default && $api -lt 31 ]]; then continue; fi
-  device shell "cd $p && HNC_KVM=test CLASSPATH=$p/probe.dex:$p/bin/hnc_applabel.dex app_process / io.hnc.avd.PolicyProbe $mode"
+  device shell "cd $p && HNC_KVM=test CLASSPATH=$p/bin/probe.dex:$p/bin/hnc_applabel.dex app_process / io.hnc.avd.PolicyProbe $mode"
 done
 if (( rc )); then exit "$rc"; fi
 (( stable == 2 )) || { echo "Guest never confirmed two unlocked snapshots" >&2; exit 5; }
 grep -q '^--- PASS: TestRadioAVDReadOnly ' "$lab/result.txt"
 grep -Fq "Packaged RadioCards read-only check passed (API $api)" "$lab/result.txt"
+if (( api >= 31 )); then
+  grep -Eq "RadioRanges GET signature matched, RANGES and CHECK_RANGES agree \(API $api, (EMPTY|TABLE)\)" "$lab/result.txt"
+fi
 
 # The AOSP guest has no root manager. Redirect only the scratch directory
 # into this job's private area. Never create /data/adb or touch an install.
