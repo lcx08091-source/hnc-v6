@@ -1498,9 +1498,8 @@ func redactSensitive(p map[string]string) map[string]string {
 // detachedMaxLifetime runBinDetached 后台子进程最大存活寿命兜底, 防止卡死脚本产生永久泄漏的回收协程与孤儿进程组。
 var detachedMaxLifetime = 5 * time.Minute
 
-// runBinDetached · rc3 N-15: fork shell 脚本到后台, Go 立即返回.
-// 用于会 kill httpd 自己的场景 (cleanup all/restart). nohup + setsid 让子进程
-// 脱离父进程 session, httpd 被 kill 时子进程还活着继续跑完.
+// runBinDetached 在后台运行脚本，立即返回。清理脚本需要停止 HTTPD，
+// 因此另起一层 shell：清理脚本的父进程不能是持有实例锁的 HTTPD。
 func runBinDetached(hncDir, script string, args ...string) error {
 	if script == "" || script == "." || script == ".." || filepath.Base(script) != script {
 		return fmt.Errorf("invalid helper name")
@@ -1513,6 +1512,12 @@ func runBinDetached(hncDir, script string, args ...string) error {
 	}
 	ctx, cancel := context.WithTimeout(parent, detachedMaxLifetime)
 	cmd := exec.CommandContext(ctx, "sh", cmdArgs...)
+	if script == "cleanup.sh" {
+		// cleanup.sh 会跳过 $PPID 以避免误杀自身的调用者。直接作为 HTTPD 子进程
+		// 启动时会跳过 HTTPD，导致 VPN 离线维护进程拿不到 HTTPD 实例锁。
+		// 中间 shell 等待清理完成，保留退出码及现有超时/日志处理。
+		cmd = exec.CommandContext(ctx, "sh", append([]string{"-c", `sh "$@" </dev/null & wait $!`, "hnc-cleanup-handoff"}, cmdArgs...)...)
+	}
 	cmd.Env = hubAppendAndroidEnv(
 		"HNC_DIR="+hncDir,
 		"HNC="+hncDir, // rc3: json_set.sh 等脚本读 $HNC
