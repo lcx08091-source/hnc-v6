@@ -22,6 +22,48 @@
       return note(card(v.slot) + ' · ' + slotValue(v));
     }).join('') + '</div>';
   }
+  // Each ticket identifies a single selected slot and preference. Do not
+  // derive the target from an active data label, or put a ticket into HTML.
+  function cardRows(p) {
+    var c = p.cards, ready = p.state === 'ready';
+    var reasons = { absent: '未启用或无卡', ambiguous: '槽位归属不明确', unavailable: '暂时无法读取',
+      mask_invalid: '制式偏好无法核对', unsupported: '不支持读取' };
+    var invalid = Error('卡槽读数不完整，请刷新核对。');
+    if (!c || (!ready && p.state !== 'readonly') || !Array.isArray(c.slots) || c.slots.length !== 2 ||
+        !(c.active === 0 || validSlot(c.active)) || !(c.default === 0 || validSlot(c.default)) ||
+        p.slot !== c.active || p.token || p.can_trial || p.can_keep || p.can_restore || p.can_verify || p.verifying) throw invalid;
+    var buttons = 0;
+    var html = c.slots.map(function (v, i) {
+      if (!v || v.slot !== i + 1 || typeof v.known !== 'boolean' || typeof v.nr !== 'boolean' || typeof v.lte !== 'boolean' ||
+          (v.known ? v.state !== 'known' : !Object.prototype.hasOwnProperty.call(reasons, v.state) || v.lte || v.nr) ||
+          (!v.known && (v.state === 'absent' || v.state === 'ambiguous') && (c.active === v.slot || c.default === v.slot))) throw invalid;
+      if (p.check) {
+        var q = p.check.slots[i];
+        if (!q || q.slot !== v.slot || q.known !== v.known || q.nr !== v.nr || q.lte !== v.lte || p.check.typed !== true) throw invalid;
+      }
+      var tags = [];
+      if (v.slot === c.active) tags.push('活动数据');
+      if (v.slot === c.default) tags.push('默认数据');
+      var action = '';
+      if (v.token !== undefined) {
+        if (!ready || !v.known || !v.lte || typeof v.token !== 'string' || !/^[0-9a-f]{32}$/.test(v.token) ||
+            (i && v.token === c.slots[0].token)) throw invalid;
+        buttons++;
+        var label = v.nr ? '试用 4G' : '允许 5G';
+        action = '<button type="button" id="radio-try-' + v.slot + '" class="radio-try press" aria-label="' +
+          card(v.slot) + ' · ' + label + '">' + label + '</button>';
+      }
+      return '<div class="radio-sim"><div><strong>' + card(v.slot) + '</strong>' +
+        (tags.length ? '<span class="radio-roles">' + tags.join(' · ') + '</span>' : '') +
+        note(v.known ? slotValue(v) : reasons[v.state]) + '</div>' + action + '</div>';
+    }).join('');
+    var active = c.slots[c.active - 1];
+    if (ready !== (buttons > 0) || p.known !== !!(active && active.known) || p.nr_allowed !== !!(active && active.nr) ||
+        (buttons && c.slots.some(function (v) { return !v.known && v.state !== 'absent'; }))) throw invalid;
+    return '<div class="radio-sims">' + html + '</div>' +
+      (c.active && c.default && c.active !== c.default ? note('活动卡与默认卡不同。操作只针对所选卡，不会切换上网卡。') :
+        !c.active || !c.default ? note('未标出的数据卡角色尚未确认。请按系统卡槽选择。') : '');
+  }
   // Android 10/11 supplies the preferred network type for the default
   // data SIM only. It is not an allowed-network-types USER mask.
   function legacyPreference(p) {
@@ -323,7 +365,7 @@
     return html + note('中位数 ' + q.p50_ms + ' ms · P90 ' + q.p90_ms + ' ms') + note(q.comparison);
   }
   window.HNCRadio = function () {
-    var closed = false, pending = '', preference = null, timer, deadline;
+    var closed = false, pending = '', preference = null, choice = null, timer, deadline;
     var survey = null;
     // One panel, one manual round trip. No storage, polling or write token.
     var checkedAt = 0, comparison = null, expiry, compareWindow = 5 * 60 * 1000, legacyOnly = false;
@@ -344,9 +386,12 @@
       }, compareWindow - elapsed);
     }
     var observationHint = note('评估只读缓存。刷新邻区会向系统请求一次新测量。');
-    function clear() { clearInterval(timer); pending = ''; preference = null; if (check) check.hidden = true; }
+    function clear() { clearInterval(timer); pending = ''; choice = preference = null; if (check) check.hidden = true; }
     sheet('<h3>蜂窝网络</h3><div class="sub">仅限本机 · 小区参数可能透露位置，请勿公开截图。</div>' +
       '<div id="radio-panel">' +
+      '<section class="tool-block"><h4>4G / 5G 偏好</h4><div id="radio-pref"></div>' +
+      group(button('state', '刷新偏好') + button('check', '核对双卡偏好')) +
+      '<div id="radio-prompt"></div></section>' +
       '<section class="tool-block"><h4>小区与信号</h4>' +
       '<details class="radio-lock"><summary>频段 · 频点 · PCI · 小区 <span class="badge b-gray">锁定未开放</span></summary>' +
       note('锁频段、锁频点和锁 PCI 仍需验证写入、驻留与恢复。不同小区可能使用相同 PCI。') +
@@ -356,9 +401,6 @@
       '<div id="radio-observation">' + observationHint + '</div>' +
       group(button('assess', '评估当前网络', true) + button('refresh', '刷新邻区')) +
       group(button('scan', '搜索周围网络')) + '<div id="radio-scan-prompt"></div></section>' +
-      '<section class="tool-block"><h4>网络偏好</h4><div id="radio-pref"></div>' +
-      group(button('state', '刷新偏好') + button('check', '核对双卡偏好')) +
-      '<div id="radio-prompt"></div></section>' +
       '<section class="tool-block"><h4>对比连接时延</h4>' +
       note('同卡、同位置和相近负载下，调整前后 5 分钟内各测一次。每次通过蜂窝网络向 223.5.5.5:443 发起 10 次 TCP 短连接，可能消耗流量。连接失败率不等于丢包率。') +
       '<div id="radio-latency"></div>' + group(button('quality', '测一次时延')) + '</section>' +
@@ -381,7 +423,10 @@
         caps.textContent = ''; cellsAction.hidden = true;
         cancelSurvey();
         scanPrompt.textContent = '';
-        pending = ''; prompt.textContent = '';
+        pending = ''; choice = null; prompt.textContent = '';
+        if (preference && preference.cards) {
+          clear(); pref.textContent = '返回后请刷新偏好，再选择卡槽。';
+        }
       }
     }
     document.addEventListener('visibilitychange', visibility);
@@ -396,7 +441,7 @@
       if (!validSlot(sample.slot) || sampleSlot !== sample.slot) clearSamples();
       if (validSlot(sample.slot)) {
         sampleSlot = sample.slot;
-        if (preference && validSlot(preference.slot) && preference.slot !== sample.slot) {
+        if (preference && !preference.per_card && validSlot(preference.slot) && preference.slot !== sample.slot) {
           clear(); forgetComparison();
           pref.textContent = '上网卡已变化，请刷新偏好。';
         }
@@ -469,6 +514,10 @@
       }
       var html = checked ? slotPreferences(p.check) :
         '<strong>' + card(p.slot) + ' · ' + (p.known ? (p.nr_allowed ? '允许 5G' : '未允许 5G') : '偏好未知') + '</strong>';
+      if (p.cards !== undefined) {
+        html = cardRows(p);
+        if (!checked) checkedAt = Date.now();
+      }
       var legacy = checked && p.check.preferred !== undefined;
       if (legacy) {
         html = legacyPreference(p);
@@ -479,10 +528,10 @@
         legacyOnly = false;
         var age = Date.now() - checkedAt;
         var current = preferenceSnapshot(p);
-        if (comparison && age >= 0 && age < compareWindow) html = compareSlots(comparison, current);
+        if (comparison && age >= 0 && age < compareWindow) html = (p.cards ? html : '') + compareSlots(comparison, current);
         else if (comparison) html += note('之前的读数已过期，无法确认变化。');
         else if (p.can_settings === true) html += note('在系统设置中调整 5G，返回后可按卡槽对比。');
-        if (current.dataSlot) html = '<strong>上网卡槽 ' + current.dataSlot + '</strong>' + html;
+        if (current.dataSlot && !p.cards) html = '<strong>上网卡槽 ' + current.dataSlot + '</strong>' + html;
         forgetComparison();
         checkedAt = Date.now();
       } else if (op === 'settings') {
@@ -502,7 +551,7 @@
           (p.state === 'trial' && !p.verifying && op !== 'verify_nr' && p.can_keep === true ? button('keep', '保留偏好') : ''));
       }
       preference = p;
-      check.hidden = p.can_check !== true || p.state === 'trial' || p.state === 'recovering';
+      check.hidden = !!p.cards || p.can_check !== true || p.state === 'trial' || p.state === 'recovering';
       pref.innerHTML = html;
       if (p.state === 'trial' && p.seconds > 0) {
         var counter = document.createElement('div');
@@ -514,6 +563,7 @@
           clear(); clearSamples();
           prompt.textContent = '';
           pref.textContent = '试用时间已到，请刷新确认恢复结果。';
+          if (p.per_card && !closed && !document.hidden && !hncControlBlocked() && root.getAttribute('aria-busy') !== 'true') send('state');
         }
         timer = setInterval(tick, 1000);
         tick();
@@ -526,8 +576,15 @@
       var body = radio ? { radio: true } : read ? {} : { op: op };
       var kind = capability ? 'capabilities' : read ? op : 'preference';
       if (!read && op !== 'state' && op !== 'settings' && op !== 'check') {
-        if (!preference || !preference.token || pending !== op) return;
-        body.token = preference.token;
+        if (!preference || pending !== op || document.hidden) return;
+        if (choice) {
+          if (!preference.cards || preference.cards.slots[choice.slot - 1] !== choice ||
+              op !== (choice.nr ? 'disable_nr' : 'allow_nr')) return;
+          body.token = choice.token;
+        } else {
+          if (!preference.token) return;
+          body.token = preference.token;
+        }
       }
       pending = ''; prompt.textContent = '';
       var previous = preference;
@@ -566,6 +623,9 @@
           cellsAction.hidden = !(bands && bands.clients && bands.clients.some(function (v) { return v.binding === 'observed'; }));
         }
         else {
+          if (r.preference && r.preference.cards && (document.hidden || epoch !== readEpoch)) {
+            status.textContent = '已离开页面，请刷新核对卡槽。'; return;
+          }
           showPreference(r.preference, op);
           if (!preference.known || sampleSlot !== preference.slot ||
               (previous && previous.nr_allowed !== preference.nr_allowed)) clearSamples();
@@ -587,8 +647,20 @@
       if (op === 'start-scan' && pending === 'scan') { startSurvey('scan'); return; }
       scanPrompt.textContent = '';
       if (op === 'confirm') { if (pending) send(pending); return; }
-      pending = ''; prompt.textContent = '';
+      pending = ''; choice = null; prompt.textContent = '';
       if (op === 'cancel') return;
+      if ((op === 'try-1' || op === 'try-2') && preference && preference.cards) {
+        var v = preference.cards.slots[op === 'try-1' ? 0 : 1];
+        if (!v.token || document.hidden) return;
+        choice = v;
+        pending = v.nr ? 'disable_nr' : 'allow_nr';
+        prompt.innerHTML = '<strong>' + card(v.slot) + ' · ' + (v.nr ? '试用 4G' : '允许 5G') + '</strong>' +
+          note((v.nr ? '仅暂停 5G，保留 4G 和其他制式。' : '仅允许 5G，不能保证接入 5G。') +
+            '可能短暂断网。60 秒内未保留将自动尝试恢复，请勿换卡或同时修改设置。') +
+          group(button('cancel', '取消') + button('confirm', '确认试用', true));
+        $('#radio-confirm').scrollIntoView({ block: 'nearest' });
+        return;
+      }
       if (op === 'refresh') startSurvey(op);
       else if (op === 'scan') {
         pending = 'scan';

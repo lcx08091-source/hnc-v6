@@ -507,6 +507,16 @@
 .sheet #sheet-body .tool-block .btns {margin-top:9px}
 .sheet #sheet-body .tool-block .btns .btn:only-child {font-size:14px}
 .sheet #sheet-body .radio-cells {background:var(--field)}
+.sheet .radio-sims {margin:10px 0;overflow:hidden;background:var(--field);border-radius:var(--r-sm,14px)}
+.sheet .radio-sim {display:flex;align-items:center;gap:9px;padding:12px;flex-wrap:wrap}
+.sheet .radio-sim + .radio-sim {border-top:1px solid var(--hairline)}
+.sheet .radio-sim>div {flex:1 1 135px;min-width:0}
+.sheet .radio-sim strong {color:var(--text-1);font-size:15px}
+.sheet .radio-roles {display:inline-block;font:500 12px/1.45 var(--font);margin-inline-start:7px;color:var(--ink-brand)}
+.sheet #sheet-body .radio-sim .note {margin:4px 0 0}
+.sheet .radio-try {flex:0 0 auto;min-height:44px;min-width:84px;border:1px solid var(--ui-edge);border-radius:var(--r-sm,12px);
+  background:var(--ui-card);color:var(--ink-brand);font:560 14px/1.4 var(--font);padding:6px 10px}
+.sheet .radio-try:disabled {opacity:.55}
 .sheet .radio-preview select {
   min-width:0;width:100%;min-height:44px;padding:6px 10px;margin:5px 0 9px;
   background:var(--ui-card);color:var(--text-1);border:1px solid var(--ui-edge);

@@ -38,6 +38,7 @@ func TestWebUIRadioContract(t *testing.T) {
 	var in request
 	nr, trial, before, changes := true, false, false, 0
 	dual, verifying := false, false
+	var phone *cardPhone
 	start := func() *http.ServeMux {
 		s := newServer(dir)
 		dualBands := func(radio bool) radioCapabilities {
@@ -221,6 +222,11 @@ func TestWebUIRadioContract(t *testing.T) {
 			}
 			return p, nil
 		}
+		if phone!=nil {
+			s.radioAPI.preferenceHook=nil
+			s.radioTrial.settings=true
+			s.radioTrial.bridge=phone.run
+		}
 		mux := http.NewServeMux()
 		mux.HandleFunc("/api/radio/preference", s.apiRadioPreference)
 		mux.HandleFunc("/api/radio/assess", s.apiRadioAssess)
@@ -238,6 +244,10 @@ func TestWebUIRadioContract(t *testing.T) {
 		}
 		out := map[string]any{"contract": true}
 		switch in.Op {
+		case "cards":
+			phone=testPhone(t)
+			phone.masks[1]=266247
+			mux=start()
 		case "restart":
 			mux = start()
 		case "dual":
@@ -258,6 +268,10 @@ func TestWebUIRadioContract(t *testing.T) {
 			t.Fatal("unexpected operation")
 		}
 		out["changes"], out["nr"], out["trial"] = changes, nr, trial
+		if phone!=nil {
+			out["writes"]=len(phone.writes)
+			out["allowed"]=[]bool{phone.masks[0]&radioNR!=0,phone.masks[1]&radioNR!=0}
+		}
 		if err := output.Encode(out); err != nil {
 			t.Fatal(err)
 		}
@@ -291,6 +305,11 @@ async function verify(page, html, call) {
     if (drop && event.op==='disable_nr') {
       drop=false;
       return route.abort();
+    }
+    if (mode==='badCards' && data.status===200 && event.op==='state') {
+      const response=JSON.parse(data.body);
+      response.preference.cards.slots[1].token=response.preference.cards.slots[0].token;
+      data.body=JSON.stringify(response);
     }
     // Only a primary physical carrier can carry the downlink relation.
     // Exercise the WebUI with a deliberately conflicting service/peer record.
@@ -983,6 +1002,49 @@ async function verify(page, html, call) {
     assert.doesNotMatch(await observation.textContent(),/PCI/);
   }
   console.log('PASS 仅手动刷新、搜索确认与部分结果、冷却、定位关闭、取消与迟到回执隔离');
+  // Real per-card state machine and journal. Only the Binder pipe is stubbed.
+  await call('cards');
+  await page.setViewportSize({width:320,height:710});
+  mode='';
+  await tap('state');
+  assert.match(await pref.textContent(),/卡 1默认数据.*试用 4G.*卡 2活动数据.*允许 5G/);
+  assert.match(await pref.textContent(),/活动卡与默认卡不同/);
+  const tickets=JSON.parse(latest().body).preference.cards.slots.map(v=>v.token);
+  assert(tickets.every(t=>t.length===32));
+  assert(!tickets.some(t=>latest().input.token===t));
+  const markup=await pref.innerHTML();
+  assert(!tickets.some(t=>markup.includes(t)));
+  assert(await pref.evaluate(el=>el.scrollWidth<=el.clientWidth+1));
+  if(process.env.HNC_RADIO_SCREEN) await page.screenshot({path:process.env.HNC_RADIO_SCREEN});
+  const beforeChoose=events.length;
+  await button('try-1').tap();
+  assert.match(await page.locator('#radio-prompt').textContent(),/卡 1.*暂停 5G/);
+  await button('cancel').tap();
+  assert.equal(events.length,beforeChoose);
+  await button('try-2').tap();
+  assert.match(await page.locator('#radio-prompt').textContent(),/卡 2.*允许 5G/);
+  await tap('confirm');
+  assert.deepEqual(latest().input,{op:'allow_nr',token:tickets[1]});
+  assert.deepEqual(latest().allowed,[true,true]);
+  assert.match(await pref.textContent(),/卡 2.*已读回试用偏好/);
+  await confirm('restore');
+  assert.deepEqual(latest().allowed,[true,false]);
+  assert.match(await pref.textContent(),/原始用户偏好/);
+  await tap('state');
+  await button('try-1').tap();
+  await tap('confirm');
+  assert.deepEqual(latest().allowed,[false,false]);
+  assert.equal(latest().writes,3);
+  await confirm('keep');
+  await tap('state');
+  assert.equal(latest().writes,3);
+  assert.match(await button('try-1').innerText(),/允许 5G/);
+  mode='badCards';
+  await tap('state');
+  assert(await unavailable('try-1') && await unavailable('try-2'));
+  assert.match(await status.textContent(),/卡槽读数不完整/);
+  assert.equal(latest().writes,3);
+  console.log('PASS 双卡角色分离、按卡允许与暂停 5G、取消、恢复、保留、拒绝复用票据，真实 Go 恢复记录，替身电话服务');
   assert(events.every(e=>e.method==='POST'));
   assert.deepEqual(errors,[]);
   console.log('PASS 30 秒验证二次确认、取消、冲突、仅恢复、迟到回执隔离，电话服务为替身');

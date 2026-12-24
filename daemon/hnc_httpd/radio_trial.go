@@ -20,6 +20,8 @@ const radioTrialDuration = time.Minute
 // Token 只用于绑定同一时刻的数据卡及用户偏好，不能替代本机身份鉴权。
 // 接口只展示用户偏好。驻留和速率必须通过另外的实时评估观察。
 type radioPreferenceStatus struct {
+	PerCard     bool                  `json:"per_card,omitempty"`
+	Cards       *radioCards           `json:"cards,omitempty"`
 	State       string                `json:"state"`
 	Detail      string                `json:"detail"`
 	Slot        int                   `json:"slot"`
@@ -40,6 +42,10 @@ type radioPreferenceStatus struct {
 // 持久化到 data，独立于短期 run 目录。重启后即恢复，不延续旧挑战或计时。
 // 不保存基站信息、手机号码、SIM 标识和原始 dumpsys 文本。
 type radioPending struct {
+	Bridge           bool   `json:"bridge,omitempty"`
+	PeerBefore       int    `json:"peer_before,omitempty"`
+	HadData          bool   `json:"had_data,omitempty"`
+	Attempts         int    `json:"attempts,omitempty"`
 	RestoreAttempted bool   `json:"restore_attempted,omitempty"` // 发命令前落盘，重启也不重复写入
 	WatchUntil       int64  `json:"watch_until,omitempty"`       // 重启仍按准备写入时的期限核对迟到的变更
 	ID               string `json:"id"`
@@ -50,13 +56,15 @@ type radioPending struct {
 }
 
 func (p radioPending) duration() time.Duration {
-	if p.Peer != "" {
+	if !p.Bridge && p.Peer != "" {
 		return radioVerifyDuration
 	}
 	return radioTrialDuration
 }
 
 type radioTrialController struct {
+	bridge         cardBridge
+	cards          cardSession
 	dir            string
 	run            radioTrialCommand
 	profiles       map[radioFirmware]radioPolicyCheck
@@ -81,6 +89,9 @@ type radioTrialController struct {
 
 func newRadioTrialController(dir string) *radioTrialController {
 	c := &radioTrialController{dir: dir, run: androidRadioCmd, profiles: verifiedRadioFirmware, validation: validationRadioFirmware, settings: runtime.GOOS == "android" && os.Geteuid() == 0, wake: make(chan struct{}, 1)}
+	if c.settings {
+		c.bridge = c.androidCards
+	}
 	c.loadFailed = c.load() != nil
 	return c
 }
@@ -111,16 +122,20 @@ func (c *radioTrialController) load() error {
 	if err != nil || !runfs.StillSource(c.path(), st) || json.Unmarshal(b, &p, json.RejectUnknownMembers(true)) != nil {
 		return errRadioJournal
 	}
-	id, err := hex.DecodeString(p.ID)
-	if err != nil || len(id) != 32 || p.Slot < 1 || p.Slot > 2 || p.WatchUntil < 0 ||
-		p.Before&radioLTE == 0 || p.Before&^radioKnownMask != 0 || p.Before&(1<<18) != 0 || p.Before^p.Target != radioNR {
+	if !validCardBinding(p.ID) || p.Slot < 1 || p.Slot > 2 || p.WatchUntil < 0 ||
+		!validCardMask(p.Before) || !validCardMask(p.Target) || p.Before^p.Target != radioNR ||
+		(p.Peer != "" && !validCardBinding(p.Peer)) {
 		return errRadioJournal
 	}
-	if p.Peer != "" {
-		peer, err := hex.DecodeString(p.Peer)
-		if err != nil || len(peer) != 32 || p.Before&radioNR == 0 {
+	if p.Bridge {
+		if p.RestoreAttempted || radioComparable(p.Before)&radioLTE == 0 ||
+			p.Attempts < 0 || p.Attempts > cardAutoRestores || (p.Attempts == 0) != (p.WatchUntil > 0) ||
+			p.Peer == p.ID || (p.Peer == "" && p.PeerBefore != 0) || (p.Peer != "" && !validCardMask(p.PeerBefore)) {
 			return errRadioJournal
 		}
+	} else if p.PeerBefore != 0 || p.Attempts != 0 || p.HadData ||
+		p.Before&radioLTE == 0 || p.Before&radioLTECA != 0 || p.Peer != "" && p.Before&radioNR == 0 {
+		return errRadioJournal
 	}
 	c.trial, c.written = &p, st
 	if !p.RestoreAttempted && p.WatchUntil > 0 {
@@ -209,6 +224,9 @@ func radioRemaining(deadline time.Time) time.Duration {
 }
 
 func (c *radioTrialController) recoveryTableAvailable() bool {
+	if c.trial.Bridge {
+		return c.bridge != nil && c.trial.Attempts < cardAutoRestores
+	}
 	if c.trial.Peer != "" {
 		return len(c.validation) != 0
 	}
@@ -362,6 +380,9 @@ func (c *radioTrialController) finish(state, detail string, r radioReading) radi
 // 即使发起请求的浏览器已经断开，也要独立尝试恢复。无服务时可恢复，
 // 卡槽、订阅、通话或固件无法核实时保留恢复记录，不向另一张卡写入。
 func (c *radioTrialController) recover() radioPreferenceStatus {
+	if c.trial != nil && c.trial.Bridge {
+		return c.restoreCard(false)
+	}
 	c.deadline = time.Time{}
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
@@ -447,6 +468,9 @@ func (c *radioTrialController) reconcile(ctx context.Context, allowRestore bool)
 }
 
 func (c *radioTrialController) inspect(ctx context.Context, keep bool) radioPreferenceStatus {
+	if c.trial != nil && c.trial.Bridge {
+		return c.inspectCards(ctx, keep)
+	}
 	if radioRemaining(c.deadline) <= 0 {
 		return c.recover()
 	}
@@ -481,7 +505,7 @@ func (s *server) radioPreference(ctx context.Context, op, token string) (radioPr
 		return c.status("unavailable", "系统服务暂时不可用，请稍后重试。", radioReading{}), nil
 	}
 	if op == "settings" && c.canOpenSettings() {
-		c.token, c.last = "", nil
+		c.token, c.last, c.cards = "", nil, cardSession{}
 		if c.openSettings(ctx) {
 			return c.status("settings", "已请求打开系统网络设置，返回后请重新评估。", radioReading{}), nil
 		}
@@ -493,7 +517,38 @@ func (s *server) radioPreference(ctx context.Context, op, token string) (radioPr
 		}
 		return c.status("conflict", errRadioJournal.Error(), radioReading{}), errRadioJournal
 	}
+	if c.trial == nil && c.bridge != nil {
+		switch op {
+		case "state", "check":
+			if op == "check" || c.last == nil || radioRemaining(c.lastUntil) <= 0 {
+				c.last = nil
+				if v, handled := c.readCards(ctx, op == "check"); handled {
+					return v, nil
+				}
+			}
+		case "disable_nr", "allow_nr":
+			if token != "" && (token == c.cards.tickets[0] || token == c.cards.tickets[1]) {
+				return c.startCard(ctx, token, op == "allow_nr")
+			}
+		}
+	}
 	if op != "state" && op != "check" && (token == "" || token != c.token) {
+		return radioPreferenceStatus{}, errRadioStale
+	}
+	if c.trial != nil && c.trial.Bridge {
+		switch op {
+		case "state":
+			if c.deadline.IsZero() {
+				return c.reconcileCards(ctx, false, false), nil
+			}
+			return c.cardTrialStatus(c.cards.frame), nil
+		case "restore":
+			return c.restoreCard(true), nil
+		case "keep":
+			if !c.deadline.IsZero() {
+				return c.inspectCards(ctx, true), nil
+			}
+		}
 		return radioPreferenceStatus{}, errRadioStale
 	}
 	if c.trial != nil {
@@ -558,7 +613,7 @@ func (s *server) radioTrialLoop(stop <-chan struct{}) {
 			cancel()
 			if c.trial == nil {
 				// 下次查询可区分自动恢复和用户在系统设置内另行修改。
-				c.last, c.lastUntil = &v, time.Now().Add(5*time.Second)
+				c.last, c.lastUntil = &v, time.Now().Add(30*time.Second)
 			} else if !c.loadFailed {
 				if left := radioRemaining(c.deadline); left > 0 {
 					delay = 5 * time.Second
