@@ -230,3 +230,20 @@ else
     test_fail "清理失败时错误重启服务或重试未成功"
 fi
 mock_teardown
+
+# 离线重启的 IPC 归还失败必须保留热点服务，供用户排障后重试。
+test_start "重启归还卸载失败时保留 IPC 服务端"
+clean_fixture
+cat > "$HNC_DIR/bin/hnc_offload_guard.sh" <<'EOF'
+#!/system/bin/sh
+[ ! -f "$HNC_DIR/deny" ]
+EOF
+touch "$HNC_DIR/deny" "$HNC_DIR/run/offload_guard.ipc" "$HNC_DIR/run/hotspotd.sock"
+if ! sh "$HNC_DIR/bin/cleanup.sh" restart > "$HNC_DIR/answer" 2>&1 &&
+    [ -e "$HNC_DIR/run/hotspotd.sock" ] &&
+    grep -q 'keep hotspotd for IPC retry' "$HNC_DIR/logs/service.log"; then
+    test_pass
+else
+    test_fail "归还失败后 IPC 重试入口丢失"
+fi
+mock_teardown

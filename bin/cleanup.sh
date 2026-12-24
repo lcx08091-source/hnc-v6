@@ -147,10 +147,11 @@ if [ -f "$_guard" ]; then
 else
     cleanup_error "missing offload guard"
 fi
-# 控制暂停时 IPC 恢复失败，必须保留当前 socket 和进程以便重试。
-# 禁自启标记保持 pausing，并向管理器明确报告尚未完成。
-if [ "$cleanup_rc" != 0 ] && [ -f "$RUN/offload_guard.ipc" ] && [ -f "$HNC_DIR/data/hnc.paused" ] && [ "${HNC_UNINSTALL:-}" != 1 ]; then
-    log "pause incomplete: keep hotspotd for IPC retry"
+# 暂停或热重启时 IPC 归还失败，保留热点进程与 socket 供再次清理。
+# 禁自启标记保持原状，并向调用方报告尚未完成。
+if [ "$cleanup_rc" != 0 ] && [ -f "$RUN/offload_guard.ipc" ] &&
+   { [ "$MODE" = restart ] || [ -f "$HNC_DIR/data/hnc.paused" ]; } && [ "${HNC_UNINSTALL:-}" != 1 ]; then
+    log "cleanup incomplete: keep hotspotd for IPC retry"
     exit 1
 fi
 _cleanup_stop_group hotspotd
