@@ -92,7 +92,7 @@ func (c *radioTrialController) workerOwns(ctx context.Context, j qmibands.Contro
 	m, msg := c.modemCard(ctx, p, j.Op == "restore")
 	if j.Op == "restore" {
 		now := j.Plan.Base
-		now.DDS, now.Temporary = j.RestoreDDS, j.RestoreTemporary
+		now.DataRoute = j.RestoreRoute
 		if routedClient(m, &now, p.Slot) != j.Plan.Client {
 			return false
 		}

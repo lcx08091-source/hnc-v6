@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"time"
+
+	"hnc_httpd/internal/qmibands"
 )
 
 const modemRecoveryBudget = 26 * time.Second
@@ -22,8 +24,7 @@ func waitLockReadback(ctx context.Context) bool {
 }
 
 type lockObservation struct {
-	dds                             int
-	temporary                       bool
+	route                           qmibands.DataRoute
 	original, applied, owned, other bool
 	raw                             string // transient, for expected-state comparison inside the HAL helper
 	why                             string
@@ -41,11 +42,11 @@ func (c *radioTrialController) observeLock(ctx context.Context, p *radioPending,
 			v.why = "当前订阅与原卡映射不一致，请检查卡槽和上网卡。"
 			return v
 		}
-		v.dds, v.temporary = s.DDS, s.Temporary
+		v.route = s.DataRoute
 		v.original, v.applied, v.owned = q.Original(*s), q.Applied(*s), q.CanRestore(*s)
 		// A legitimate data handover is not a change of radio policy.
 		base := q.Base
-		base.DDS, base.Temporary = s.DDS, s.Temporary
+		base.DataRoute = s.DataRoute
 		v.other = v.original && !base.Same(*s)
 	} else {
 		v.raw, v.why = c.getRanges(ctx, p.Slot, p.ID, true)

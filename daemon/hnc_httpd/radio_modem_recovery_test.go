@@ -224,7 +224,7 @@ func TestRadioModemOwnershipAndLateEffects(t *testing.T) {
 	}
 }
 func TestRadioModemRouting(t *testing.T) {
-	for _, kind := range []string{"dds", "temporary", "extra", "physical", "diff", "empty", "unknown", "dsda", "external", "nested"} {
+	for _, kind := range []string{"dds", "temporary", "untyped-active", "untyped-default", "untyped-conflict", "extra", "physical", "diff", "empty", "unknown", "dsda", "external", "nested"} {
 		t.Run(kind, func(t *testing.T) {
 			r := testModem(t)
 			s := r.server()
@@ -236,6 +236,14 @@ func TestRadioModemRouting(t *testing.T) {
 			case "temporary":
 				r.now.DDS = 1
 				r.now.Temporary = true
+			case "untyped-active", "untyped-default", "untyped-conflict":
+				r.now.Untyped = true
+				if kind != "untyped-default" {
+					r.now.DDS = 1
+				}
+				if kind == "untyped-conflict" {
+					r.phone.role = "1 1"
+				}
 			case "extra":
 				r.physical = "2 1"
 			case "physical":
@@ -270,7 +278,7 @@ func TestRadioModemRouting(t *testing.T) {
 				return
 			}
 			v := lockPost(t, h, body, 200)
-			if good := kind == "temporary" || kind == "diff"; (v.State == "ready") != good || (v.Token != "") != good || len(r.writes) != 0 {
+			if good := kind == "temporary" || kind == "diff" || kind == "untyped-active" || kind == "untyped-default"; (v.State == "ready") != good || (v.Token != "") != good || len(r.writes) != 0 {
 				t.Fatal(v)
 			}
 		})

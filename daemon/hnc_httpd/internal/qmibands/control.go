@@ -8,14 +8,28 @@ import (
 	"strings"
 )
 
+// DataRoute is corroboration, never authority for addressing a NAS client.
+// Older DSD services return a DDS without saying which Android role it serves.
+type DataRoute struct {
+	DDS       int
+	Temporary bool
+	Untyped   bool `json:",omitzero"`
+}
+
+func (d DataRoute) valid(uim [2]int) bool {
+	if d.DDS == 0 {
+		return !d.Temporary && !d.Untyped
+	}
+	return d.DDS >= 1 && d.DDS <= 2 && uim[d.DDS-1] != 0 && !(d.Temporary && d.Untyped)
+}
+
 // ControlSnapshot is private to the worker, recovery journal and controller.
 // It contains a full, restorable preference mask. Only Options may be served
 // to WebUI. UIM indexes indicate a candidate route, never a write grant.
 type ControlSnapshot struct {
-	LTE, NR                                []int
-	UIM                                    [2]int
-	DDS                                    int
-	Temporary                              bool
+	LTE, NR []int
+	UIM     [2]int
+	DataRoute
 	Profiles                               [2]trialPolicy
 	LTEKeys, NRKeys                        [2]string
 	LTEFull, BandsWrite, LTEWrite, NRWrite bool
@@ -73,7 +87,7 @@ func lockSummary(k string) string {
 
 func (s ControlSnapshot) report() (DualReport, bool) {
 	r := DualReport{Report: Report{Hardware: Observed, Policy: Unavailable, LTE: s.LTE, NR: s.NR}}
-	if s.DDS < 0 || s.DDS > 2 || s.DDS > 0 && s.UIM[s.DDS-1] == 0 || s.DDS == 0 && s.Temporary || s.UIM[0] == s.UIM[1] || len(s.LTE) == 0 || len(s.NR) == 0 || !r.Report.Valid() {
+	if !s.DataRoute.valid(s.UIM) || s.UIM[0] == s.UIM[1] || len(s.LTE) == 0 || len(s.NR) == 0 || !r.Report.Valid() {
 		return DualReport{}, false
 	}
 	for i, slot := range s.UIM {
@@ -109,7 +123,7 @@ func (s ControlSnapshot) sameDevice(b ControlSnapshot) bool {
 	return s.UIM == b.UIM && slices.Equal(s.LTE, b.LTE) && slices.Equal(s.NR, b.NR)
 }
 func (s ControlSnapshot) Same(b ControlSnapshot) bool {
-	return s.sameDevice(b) && s.DDS == b.DDS && s.Temporary == b.Temporary && s.LTEFull == b.LTEFull && s.BandsWrite == b.BandsWrite && s.LTEWrite == b.LTEWrite && s.NRWrite == b.NRWrite &&
+	return s.sameDevice(b) && s.DataRoute == b.DataRoute && s.LTEFull == b.LTEFull && s.BandsWrite == b.BandsWrite && s.LTEWrite == b.LTEWrite && s.NRWrite == b.NRWrite &&
 		s.Profiles == b.Profiles && s.LTEKeys == b.LTEKeys && s.NRKeys == b.NRKeys
 }
 

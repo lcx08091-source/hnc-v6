@@ -32,7 +32,7 @@ const stockRanges = "1:1,2:-;3:1,3,41:-;6:41,78:-"
 
 func testModem(t *testing.T) *lockRig {
 	p := testPhone(t)
-	s := qmibands.ControlSnapshot{UIM: [2]int{2, 1}, DDS: 2, LTE: []int{1, 3, 41, 66}, NR: []int{20, 41, 78}, LTEKeys: [2]string{"empty", "empty"}, NRKeys: [2]string{"empty", "unknown"}, LTEFull: true, BandsWrite: true, NRWrite: true, LTEWrite: true}
+	s := qmibands.ControlSnapshot{UIM: [2]int{2, 1}, DataRoute: qmibands.DataRoute{DDS: 2}, LTE: []int{1, 3, 41, 66}, NR: []int{20, 41, 78}, LTEKeys: [2]string{"empty", "empty"}, NRKeys: [2]string{"empty", "unknown"}, LTEFull: true, BandsWrite: true, NRWrite: true, LTEWrite: true}
 	for i := range s.Profiles {
 		b := &s.Profiles[i]
 		b.Mode[0] = 0x50

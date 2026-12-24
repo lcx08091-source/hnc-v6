@@ -126,11 +126,14 @@ func routedClient(m cardMap, s *qmibands.ControlSnapshot, slot int) int {
 		}
 	}
 	if s.DDS > 0 {
+		actual := s.UIM[s.DDS-1]
 		expected := m.frame.preferred
 		if s.Temporary || expected == 0 {
 			expected = m.frame.active
 		}
-		if expected != 0 && s.UIM[s.DDS-1] != expected {
+		// Missing switch type cannot prove a permanent DDS. Check it
+		// against either known role, never relax a typed disagreement.
+		if expected != 0 && actual != expected && !(s.Untyped && actual == m.frame.active) {
 			return 0
 		}
 	}
@@ -384,7 +387,7 @@ func (c *radioTrialController) sendLock(ctx context.Context, p *radioPending, re
 		job := qmibands.ControlJob{Op: "apply", Plan: q, Target: t}
 		if restore != nil {
 			job.Op = "restore"
-			job.RestoreDDS, job.RestoreTemporary = restore.dds, restore.temporary
+			job.RestoreRoute = restore.route
 		}
 		v := c.modem.run(ctx, job)
 		if v.Valid() && v.State == qmibands.Observed && v.Sent && v.Ack {

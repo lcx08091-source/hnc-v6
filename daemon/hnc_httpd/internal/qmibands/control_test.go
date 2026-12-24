@@ -97,6 +97,38 @@ func TestControlBandNarrowingAndRecovery(t *testing.T) {
 	}
 }
 
+func TestControlRoutePreservesMissingSwitchType(t *testing.T) {
+	s := controlFixture(t)
+	for _, bad := range []DataRoute{{Untyped: true}, {Temporary: true}, {DDS: 1, Temporary: true, Untyped: true}, {DDS: 3}, {DDS: -1}} {
+		s.DataRoute = bad
+		if s.Valid() {
+			t.Fatal("accepted impossible DDS", bad)
+		}
+	}
+	s.DataRoute = DataRoute{DDS: 2, Untyped: true}
+	p, err := s.Plan(1, "sa", []int{78}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	selected, ok := p.desired()
+	if !ok {
+		t.Fatal("missing selected snapshot")
+	}
+	j := ControlJob{Op: "restore", Plan: &p, RestoreRoute: s.DataRoute}
+	wire, err := json.Marshal(j)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded ControlJob
+	if err = json.Unmarshal(wire, &decoded, json.RejectUnknownMembers(true)); err != nil || !decoded.Restorable(selected) || !decoded.Plan.Base.Same(s) {
+		t.Fatal("route did not survive worker pipe", err)
+	}
+	selected.Untyped = false
+	if decoded.Restorable(selected) || decoded.Plan.Applied(selected) {
+		t.Fatal("changed route evidence was ignored")
+	}
+}
+
 func TestControlUnsupportedNeverSends(t *testing.T) {
 	s := controlFixture(t)
 	for _, tc := range []struct {

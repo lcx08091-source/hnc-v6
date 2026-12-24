@@ -13,11 +13,10 @@ import (
 type ControlJob struct {
 	// A restore is authorized against the most recent independent GET,
 	// not the possibly obsolete data subscription from the start of the trial.
-	RestoreDDS       int  `json:",omitempty"`
-	RestoreTemporary bool `json:",omitempty"`
-	Op               string
-	Plan             *ControlPlan `json:",omitempty"`
-	Target           *CellInput   `json:",omitempty"`
+	RestoreRoute DataRoute `json:",omitzero"`
+	Op           string
+	Plan         *ControlPlan `json:",omitempty"`
+	Target       *CellInput   `json:",omitempty"`
 }
 
 type ControlResult struct {
@@ -41,7 +40,7 @@ func (r ControlResult) Valid() bool {
 const setPolicy uint16 = 0x0033
 
 func (j ControlJob) Restorable(s ControlSnapshot) bool {
-	return j.Op == "restore" && j.Plan != nil && j.RestoreDDS == s.DDS && j.RestoreTemporary == s.Temporary && j.Plan.CanRestore(s)
+	return j.Op == "restore" && j.Plan != nil && j.RestoreRoute == s.DataRoute && j.Plan.CanRestore(s)
 }
 
 func (j ControlJob) write() (uint16, []byte, error) {
@@ -107,7 +106,7 @@ func control(parent context.Context, open func() (transport, error), j ControlJo
 }
 
 func controlRequest(ctx context.Context, open func() (transport, error), j ControlJob, out *ControlResult) error {
-	if j.Op != "restore" && (j.RestoreDDS != 0 || j.RestoreTemporary) {
+	if j.Op != "restore" && j.RestoreRoute != (DataRoute{}) {
 		return errMalformed
 	}
 	client := -1
@@ -170,7 +169,7 @@ func controlRequest(ctx context.Context, open func() (transport, error), j Contr
 	if err != nil {
 		return err
 	}
-	s.DDS, s.Temporary = dds, kind == "temporary"
+	s.DataRoute = DataRoute{DDS: dds, Temporary: kind == "temporary", Untyped: dds != 0 && kind == "unknown"}
 
 	// Read the peer first, close it, then keep the selected socket bound
 	// through the comparison and a single SET. Never bind a global client.
