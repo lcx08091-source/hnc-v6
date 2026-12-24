@@ -5,6 +5,8 @@ import (
 	"time"
 )
 
+const modemRecoveryBudget = 26 * time.Second
+
 // Every SET is followed by a new client/GET. ACKs can arrive before a
 // modem or HAL has published its new state. A missing callback is not a
 // reason to send the SET again.
@@ -200,7 +202,7 @@ func (c *radioTrialController) restoreLock(manual bool) radioLockStatus {
 		c.modem.detail = msg + " 已保留恢复记录。"
 		return c.lockStatus()
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 26*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), modemRecoveryBudget)
 	defer cancel()
 	m, msg := c.modemCard(ctx, p, true)
 	if msg != "" {

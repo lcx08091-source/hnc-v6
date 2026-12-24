@@ -12,7 +12,6 @@ import (
 	"strings"
 	"time"
 
-	"hnc.io/dpid/safeexec"
 	"hnc_httpd/internal/qmibands"
 )
 
@@ -117,7 +116,7 @@ func androidModem(ctx context.Context, job qmibands.ControlJob) qmibands.Control
 	cmd.WaitDelay = 250 * time.Millisecond
 	cmd.Env = hubSanitizedAndroidEnv()
 	cmd.Stdin = bytes.NewReader(raw)
-	out, over, err := safeexec.Capture(hard, cmd, modemPipeLimit, false)
+	out, over, err := captureRadioChild(hard, cmd, modemPipeLimit)
 	defer clear(out)
 	var v qmibands.ControlResult
 	if hard.Err() != nil {

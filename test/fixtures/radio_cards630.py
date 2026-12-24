@@ -219,6 +219,7 @@ def compile_bridge(root, arrays=False, readonly=False, setter_shape="legacy"):
             if (n > 1) code = System.getProperty("again", code);
             switch (code) {
                 case "throw": throw new IllegalStateException("private-get");
+                case "noPackage": throw new NullPointerException("private-name");
                 case "denied": throw new SecurityException("private-sub");
                 case "unsupported": throw new UnsupportedOperationException("private-modem");
                 case "null": return null;
@@ -366,7 +367,10 @@ def run(tmp):
     check(read_ranges, "RANGES 3:1:0", "table=only")
     check(read_ranges, "EMPTY", "table=empty")
     check(read_ranges, "UNAVAILABLE", "table=null")
-    check(read_ranges, "UNAVAILABLE", "table=throw")
+    check(read_ranges, "RANGE_STATE", "table=throw")
+    check(read_ranges, "RANGE_FRAMEWORK", "table=noPackage")
+    check("CHECK_" + read_ranges, "RANGE_STATE", "table=throw")
+    check(narrow, "RANGE_STATE", "table=throw")
     check(read_ranges, "DENIED", "table=denied")
     for table in ("bad", "unsupported", "nullitem", "negative", "zero", "nullbands",
                   "emptybands", "hidl", "many", "manyChannels", "dup", "dupband", "dupchannel"):

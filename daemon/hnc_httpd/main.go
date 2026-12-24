@@ -473,7 +473,8 @@ func main() {
 	// 让整个进程退出, 本机 8444 也跟着没了), 这里只等信号。
 	sig := <-sigCh
 	log.Printf("received signal %v, shutting down", sig)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	shutdownAt := time.Now()
+	ctx, cancel := context.WithDeadline(context.Background(), shutdownAt.Add(5*time.Second))
 	defer cancel()
 	srv.beginShutdown()
 	httpCommands.stop()
@@ -494,7 +495,15 @@ func main() {
 		log.Printf("signal monitor shutdown: %v", err)
 	}
 	srv.closeCoreHub(hub)
-	if !srv.waitShutdownWorkers(ctx) {
+	// HTTP draining always has its normal deadline. Only an outstanding
+	// recovery journal can justify waiting for a slower modem on graceful TERM.
+	workers := ctx
+	if extra := srv.radioTrial.recoveryGrace(); extra > 0 {
+		var done context.CancelFunc
+		workers, done = context.WithDeadline(context.Background(), shutdownAt.Add(5*time.Second+extra))
+		defer done()
+	}
+	if !srv.waitShutdownWorkers(workers) {
 		log.Printf("WARN: timed out waiting for helpers, persistence or feature loops on shutdown")
 	}
 	srv.flushCriticalStateOnShutdown(time.Now())

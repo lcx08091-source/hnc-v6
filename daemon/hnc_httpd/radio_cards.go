@@ -10,8 +10,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-
-	"hnc.io/dpid/safeexec"
 )
 
 // Unlike the older cmd phone/dumpsys combination, the typed bridge addresses
@@ -153,7 +151,7 @@ func (c *radioTrialController) androidCards(parent context.Context, line string)
 	if rangeRead {
 		limit = 2056
 	}
-	b, over, err := safeexec.Capture(ctx, cmd, limit, false)
+	b, over, err := captureRadioChild(ctx, cmd, limit)
 	if ctx.Err() != nil {
 		return "TIMEOUT"
 	}
@@ -166,7 +164,7 @@ func (c *radioTrialController) androidCards(parent context.Context, line string)
 	}
 	if onlyRadioExit(err, 1) {
 		switch out {
-		case "DENIED", "CALL", "LOCKED", "LEGACY", "UNAVAILABLE", "AMBIGUOUS", "CHANGED", "MASK_INVALID", "UNSUPPORTED", "VOLATILE", "INVALID", "REJECTED", "TOPOLOGY", "TIMEOUT", "EMPTY":
+		case "DENIED", "CALL", "LOCKED", "LEGACY", "UNAVAILABLE", "AMBIGUOUS", "CHANGED", "MASK_INVALID", "UNSUPPORTED", "VOLATILE", "INVALID", "REJECTED", "TOPOLOGY", "TIMEOUT", "EMPTY", "RANGE_STATE", "RANGE_FRAMEWORK":
 			return out
 		}
 	}
@@ -191,6 +189,10 @@ func cardReason(code string) string {
 		return "卡槽与订阅未能双向核对，请检查 SIM 状态。"
 	case "VOLATILE", "CHANGED":
 		return "卡槽或偏好已变化，请刷新后重新选择。"
+	case "RANGE_STATE":
+		return "电话服务未能从基带取得选网范围，未确认原设置。"
+	case "RANGE_FRAMEWORK":
+		return "系统选网接口内部异常，未确认原设置。"
 	case "TIMEOUT":
 		return "电话服务超时，请稍后重试。"
 	case "REJECTED":

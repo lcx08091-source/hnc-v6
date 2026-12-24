@@ -139,3 +139,73 @@ func TestRadioMaintenanceEntry(t *testing.T) {
 		t.Fatal("removed a foreign path")
 	}
 }
+
+func TestRadioMaintenanceGraceOnlyWhilePending(t *testing.T) {
+	p := testPhone(t)
+	s := p.server()
+	c := s.radioTrial
+	if c.recoveryGrace() != 0 {
+		t.Fatal("unrelated shutdown delayed")
+	}
+	v := trialOp(t, s, "disable_nr", selectedTicket(t, s, 2), "trial")
+	c.mu.Lock()
+	grace := c.recoveryGrace()
+	c.mu.Unlock()
+	if grace < modemRecoveryBudget {
+		t.Fatal("grace shorter than restore timeout")
+	}
+	trialOp(t, s, "restore", v.Token, "restored")
+	if c.recoveryGrace() != 0 {
+		t.Fatal("stale extension")
+	}
+}
+
+func TestRadioMaintenanceDuringPendingConfigImport(t *testing.T) {
+	if allowedRestoreTarget("radio_trial.pending") {
+		t.Fatal("private journal included in configuration import")
+	}
+	for _, backend := range []string{"user", "qmi", "android"} {
+		t.Run(backend, func(t *testing.T) {
+			var s *server
+			var install func(*server)
+			var writes func() int
+			if backend == "user" {
+				p := testPhone(t)
+				s = p.server()
+				trialOp(t, s, "disable_nr", selectedTicket(t, s, 2), "trial")
+				install = func(s *server) { s.radioTrial.bridge = p.run }
+				writes = func() int { return len(p.writes) }
+			} else {
+				r, tmp, _ := trialLockRig(t, backend)
+				s = tmp
+				install = r.install
+				writes = func() int { return len(r.writes) }
+			}
+			data := filepath.Join(s.hncDir, "data")
+			if _, err := stageBackupTransaction(data, map[string][]byte{"rules.json": []byte("{}")}); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(data, backupTxnDir, backupTxnMarker)
+			before, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c := newRadioTrialController(s.hncDir)
+			s.radioTrial = c
+			install(s)
+			if err := recoverCardOffline(c); err != nil || c.trial != nil || writes() != 2 {
+				t.Fatal("import blocked emergency restore", err, writes())
+			}
+			after, err := os.ReadFile(path)
+			if err != nil || string(before) != string(after) || checkConfigWriteTarget(s.hncDir) == nil {
+				t.Fatal("interfered with configuration transaction")
+			}
+			if backend == "user" {
+				ticket := selectedTicket(t, s, 2)
+				if _, err := s.radioPreference(t.Context(), "disable_nr", ticket); err == nil || writes() != 2 || c.trial != nil {
+					t.Fatal("permitted new trial during import")
+				}
+			}
+		})
+	}
+}

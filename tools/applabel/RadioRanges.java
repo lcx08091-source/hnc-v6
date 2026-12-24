@@ -6,6 +6,7 @@ import android.telephony.RadioAccessSpecifier;
 import android.telephony.TelephonyManager;
 
 import java.lang.reflect.Method;
+import java.lang.reflect.InvocationTargetException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -137,7 +138,17 @@ final class RadioRanges {
     static RadioRanges read(Class<?> phoneType, Object phone, int sub) throws Exception {
         Method get = phoneType.getMethod("getSystemSelectionChannels", int.class);
         if (get.getReturnType() != List.class) throw new Stop("UNSUPPORTED");
-        List<?> source = (List<?>)get.invoke(phone, sub);
+        List<?> source;
+        try {
+            source = (List<?>)get.invoke(phone, sub);
+        } catch (InvocationTargetException e) {
+            // A failed modem GET is not the empty policy. Never offer a
+            // setter or infer the prior state from framework fallback data.
+            Throwable cause = e.getCause();
+            if (cause instanceof IllegalStateException) throw new Stop("RANGE_STATE");
+            if (cause instanceof NullPointerException) throw new Stop("RANGE_FRAMEWORK");
+            throw e;
+        }
         if (source == null) throw new Stop("UNAVAILABLE");
         return new RadioRanges(source, "UNSUPPORTED");
     }

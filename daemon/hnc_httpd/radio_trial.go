@@ -140,7 +140,10 @@ func (c *radioTrialController) load() error {
 }
 
 func (c *radioTrialController) save(p radioPending) error {
-	if checkConfigWriteTarget(c.dir) != nil || backupDirCheck(filepath.Dir(c.path()), false) != nil ||
+	// An unfinished JSON import blocks new trials. It cannot own this
+	// separate, non-exportable file or prevent restoration of a change
+	// we already journalled. Revalidate the directory and existing inode.
+	if (c.trial == nil && checkConfigWriteTarget(c.dir) != nil) || backupDirCheck(filepath.Dir(c.path()), false) != nil ||
 		(c.trial != nil && !c.ownsRecord()) {
 		return errRadioJournal
 	}

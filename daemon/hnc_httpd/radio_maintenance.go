@@ -3,7 +3,19 @@ package main
 import (
 	"errors"
 	"os"
+	"time"
 )
+
+// Check the same durable marker as the stop and rollback scripts. Never
+// wait for the trial mutex here, it may be held by a slow phone service.
+func (c *radioTrialController) recoveryGrace() time.Duration {
+	if c != nil {
+		if st, err := os.Lstat(c.path()); err == nil && st.Mode().IsRegular() && st.Mode().Perm() == 0600 {
+			return modemRecoveryBudget
+		}
+	}
+	return 0
+}
 
 // The caller owns httpd.lock. Never create a trial, offer a keep action or
 // reset the persisted attempt count while stopping or uninstalling HNC.
