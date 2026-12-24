@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -73,6 +74,10 @@ func TestRadioAVDVirtualTrial(t *testing.T) {
 		before = original.slots[0]
 		t.Log("Stock non-LTE virtual SIM withheld, separate LTE fixture prepared and read back")
 	}
+	if os.Getenv("HNC_AVD_FAULT") == "test-owner-loss" && os.Getenv("HNC_AVD_CRASH_HELPER") == "" {
+		avdOwnerLoss(t, dir, c, before, api)
+		return
+	}
 	state := avdPreference(t, s, "state", original)
 	avdCompareCards(t, state, original, true)
 	if t.Failed() {
@@ -123,6 +128,11 @@ func TestRadioAVDVirtualTrial(t *testing.T) {
 	}
 	verify(before.mask ^ radioNR)
 	t.Log("virtual SIM changed: independent command and complete USER mask agree; recovery file owned")
+	if os.Getenv("HNC_AVD_FAULT") == "test-owner-loss" && os.Getenv("HNC_AVD_CRASH_HELPER") == "child" {
+		// Terminate only this integration test process. Do not run defers.
+		_ = syscall.Kill(os.Getpid(), syscall.SIGKILL)
+		t.Fatal("failed to simulate owner death")
+	}
 	// Do not use the HTTP handler, manual restore or any other mechanism to
 	// force reconciliation. Only observe expiry and the controller's receipt.
 	timer := time.NewTicker(time.Second)
@@ -151,4 +161,44 @@ func TestRadioAVDVirtualTrial(t *testing.T) {
 		t.Fatalf("unexpected recovery latency: %v", elapsed)
 	}
 	t.Logf("Virtual SIM automatic recovery passed (API %s) elapsed=%v, original USER mask and independent command verified", api, elapsed)
+}
+
+// A separate process deliberately exits after confirmed dispatch. Neither
+// this parent nor the offline CLI has a copy of the worker's in-memory state.
+func avdOwnerLoss(t *testing.T, dir string, c *radioTrialController, before cardSlot, api string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 70*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, dir+"/hnc.test", "-test.run=^TestRadioAVDVirtualTrial$", "-test.timeout=38s")
+	cmd.Env = append(os.Environ(), "HNC_AVD_CRASH_HELPER=child")
+	err := cmd.Run()
+	var exit *exec.ExitError
+	if ctx.Err() != nil || !errors.As(err, &exit) || exit.ProcessState.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
+		t.Fatal("could not reproduce isolated virtual SIM writer exit")
+	}
+	n := newRadioTrialController(dir)
+	p := n.trial
+	if n.loadFailed || p == nil || !p.Bridge || p.Slot != 1 || p.ID != before.binding || p.Before != before.mask || p.Target != before.mask^radioNR || p.Attempts != 0 || !n.ownsRecord() {
+		t.Fatal("fresh controller could not independently acquire original journal")
+	}
+	verify := func(expected int) {
+		f, ok := parseCardFrame(c.bridge(ctx, "READ"))
+		if !ok || f.slots[0].binding != before.binding || f.slots[1].issue != "ABSENT" || radioComparable(f.slots[0].mask) != radioComparable(expected) ||
+			c.slotMask(ctx, 1)&(radioNR|radioLTE) != radioComparable(expected)&(radioNR|radioLTE) {
+			t.Fatal("independent virtual SIM readback mismatch")
+		}
+	}
+	verify(before.mask ^ radioNR)
+	t.Log("Writer lost after confirmed virtual SIM change. Independent controller loaded journal.")
+	for i := 0; i < 2; i++ {
+		got, err := exec.CommandContext(ctx, dir+"/hnc_httpd", "-hnc-dir", dir, "-recover-radio").Output()
+		if err != nil || strings.TrimSpace(string(got)) != "HNC_RADIO=verified" {
+			t.Fatal("production offline restore not confirmed")
+		}
+		if _, err := os.Lstat(c.path()); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("unexpected recovery file after offline restore")
+		}
+		verify(before.mask)
+	}
+	t.Logf("Virtual SIM owner loss and offline recovery passed (API %s), original USER mask verified and second invocation idempotent", api)
 }

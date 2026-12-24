@@ -218,10 +218,12 @@ echo "Standalone Android read and cleanup passed (API $api)"
 our_avd
 guest_ok
 ready
+device push "$out/hnc_httpd" "$p/hnc_httpd"
+device shell "chmod 700 $p/hnc_httpd"
 (( api >= 31 && api <= 37 ))
 [[ ${GITHUB_REF:-} == refs/heads/codex/kvm-virtual-sim ]]
 timeout 180 adb -s emulator-5578 shell \
-  "cd $p && HNC_TEST_API=$api HNC_AVD_TRIAL=fresh-guest-only TMPDIR=$p ./hnc.test -test.v -test.run '^TestRadioAVDVirtualTrial$' -test.timeout=150s" \
+  "cd $p && HNC_TEST_API=$api HNC_AVD_TRIAL=fresh-guest-only HNC_AVD_FAULT=test-owner-loss TMPDIR=$p ./hnc.test -test.v -test.run '^TestRadioAVDVirtualTrial$' -test.timeout=150s" \
   | tee "$lab/virtual.txt"
-grep -Fq "Virtual SIM automatic recovery passed (API $api)" "$lab/virtual.txt"
+grep -Fq "Virtual SIM owner loss and offline recovery passed (API $api)" "$lab/virtual.txt"
 grep -q '^--- PASS: TestRadioAVDVirtualTrial ' "$lab/virtual.txt"

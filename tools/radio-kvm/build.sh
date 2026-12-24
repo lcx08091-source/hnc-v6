@@ -22,6 +22,7 @@ javac -source 8 -target 8 -bootclasspath "$jar" -d "$work/probe" tools/radio-kvm
 "$sdk/build-tools/34.0.0/d8" --release --min-api 21 --lib "$jar" --output "$work/diagnostics" "$work/probe/io/hnc/avd/PolicyProbe.class"
 cp "$work/diagnostics/classes.dex" "$out/probe.dex"
 cd daemon/hnc_httpd
+GOOS=android GOARCH=amd64 CGO_ENABLED=1 CC="$cc" go build -trimpath -ldflags="-s -w" -o "$out/hnc_httpd" .
 GOOS=android GOARCH=amd64 CGO_ENABLED=1 CC="$cc" go test -tags hnc_avd -c -trimpath -ldflags='-s -w' -o "$out/hnc.test" .
 sha256sum "$out/hnc.test" "$out/hnc_applabel.dex"
 # Build the same standalone file used on physical devices. The AVD will
