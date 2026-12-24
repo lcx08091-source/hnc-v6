@@ -1,25 +1,20 @@
-name: HNC Android KVM read-only
+name: HNC KVM disposable virtual SIM trial
 on:
   push:
-    branches: [codex/kvm-readonly]
-  workflow_dispatch:
+    branches: [codex/kvm-virtual-sim]
 
 permissions:
   contents: read
 
 jobs:
   radio:
-    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[kvm-check]')
+    if: contains(github.event.head_commit.message, '[avd-trial]')
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        platform: >-
-          ${{ fromJSON(contains(github.event.head_commit.message, '[android-10]')
-            && '["29"]' || contains(github.event.head_commit.message, '[legacy-only]')
-            && '["29","30"]'
-            || '["29","30","31","32","33","34","35","36","37.0","37.2"]') }}
+        platform: ["31","32","33","34","35","36","37.0","37.2"]
     steps:
       - name: Check runner hardware and grant only this job user access
         run: |

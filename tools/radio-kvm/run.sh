@@ -213,3 +213,15 @@ grep -Fxq '本机未确认高通 ARM64 读取条件，仅核对 Android 偏好�
 grep -Fxq '结束 · 未修改网络，无需回切。' "$lab/summary"
 device shell "rmdir $p/private"
 echo "Standalone Android read and cleanup passed (API $api)"
+# One-off integration test on the disposable virtual SIM only. Never select a
+# hardware target or bypass any of the production guards.
+our_avd
+guest_ok
+ready
+(( api >= 31 && api <= 37 ))
+[[ ${GITHUB_REF:-} == refs/heads/codex/kvm-virtual-sim ]]
+timeout 180 adb -s emulator-5578 shell \
+  "cd $p && HNC_TEST_API=$api HNC_AVD_TRIAL=fresh-guest-only TMPDIR=$p ./hnc.test -test.v -test.run '^TestRadioAVDVirtualTrial$' -test.timeout=150s" \
+  | tee "$lab/virtual.txt"
+grep -Fq "Virtual SIM automatic recovery passed (API $api)" "$lab/virtual.txt"
+grep -q '^--- PASS: TestRadioAVDVirtualTrial ' "$lab/virtual.txt"
