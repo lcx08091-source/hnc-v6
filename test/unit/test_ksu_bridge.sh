@@ -23,3 +23,12 @@ elif _poll_log=$("$_ksu_node" "$HNC_REPO_ROOT/test/js/power_poll.js" 2>&1); then
 else
     test_fail "$_poll_log"
 fi
+
+test_start "WebUI 告警回读与并发写入"
+if [ -z "$_ksu_node" ]; then
+    test_skip "node not found"
+elif _alert_log=$("$_ksu_node" "$HNC_REPO_ROOT/test/js/alerts_state.cjs" 2>&1); then
+    test_pass
+else
+    test_fail "$_alert_log"
+fi
