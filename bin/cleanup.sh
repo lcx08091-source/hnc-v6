@@ -60,6 +60,21 @@ cleanup_error() {
     printf '%s\n' "$1" >&2
 }
 
+# 进程清理可能在 HTTPD 完成电话服务回读前将其强停。只在停机时接手，
+# 恢复记录由原生控制器在实例锁下核销，shell 不读取内容也不删除。
+_radio_pending=0
+_radio_evidence() {
+    [ -e "$HNC_DIR/data/radio_trial.pending" ] || [ -L "$HNC_DIR/data/radio_trial.pending" ]
+}
+_recover_radio() {
+    local helper="$HNC_DIR/daemon/hnc_httpd/hnc_httpd" receipt
+    _radio_evidence || return 0
+    [ ! -L "$HNC_DIR" ] && [ ! -L "$HNC_DIR/data" ] && [ ! -L "$HNC_DIR/daemon" ] &&
+        [ ! -L "$HNC_DIR/daemon/hnc_httpd" ] && [ ! -L "$helper" ] && [ -f "$helper" ] && [ -x "$helper" ] &&
+        receipt=$("$helper" -hnc-dir "$HNC_DIR" -recover-radio 2>>"$LOG") &&
+        [ "$receipt" = HNC_RADIO=verified ] && ! _radio_evidence
+}
+
 if [ "$MODE" = "all" ] || [ "$MODE" = "restart" ]; then
 # ── 1. 停止所有 HNC 进程 (rules 模式跳过) ────────────────────
 # rc3.1.33 修 #20: watchdog 提到首位.
@@ -158,6 +173,7 @@ fi
 if [ "$cleanup_rc" != 0 ] && [ -f "$RUN/offload_guard.ipc" ] &&
    { [ "$MODE" = restart ] || [ -f "$HNC_DIR/data/hnc.paused" ]; } && [ "${HNC_UNINSTALL:-}" != 1 ]; then
     log "cleanup incomplete: keep hotspotd for IPC retry"
+    _recover_radio || log "radio trial recovery unconfirmed"
     exit 1
 fi
 _cleanup_stop_group hotspotd
@@ -203,6 +219,8 @@ if [ "$_proot" != "/proc" ] || { [ "${HNC_DIR:-/data/local/hnc}" = "/data/local/
         done
     fi
 fi
+# 在 TC 锁外执行，避免等待电话服务时占用网络控制锁。
+_recover_radio || _radio_pending=1
 # 只撤销本模块给本地热点加的规则。规则模式保留热点共享及其凭据。
 if [ -e "$RUN/hotspot_nat.owner" ] || [ -L "$RUN/hotspot_nat.owner" ]; then
     HNC_DIR="$HNC_DIR" sh "$HNC_DIR/bin/hnc_hotspot_nat.sh" cleanup >> "$LOG" 2>&1 ||
@@ -477,6 +495,9 @@ fi
 tc_lock_release || cleanup_error "cannot release cleanup lock"
 trap - EXIT INT TERM HUP
 
+# 全停后没有后台恢复任务。热重启仍允许重启后的服务接手，未核验时不报告清理成功。
+if [ "$MODE" != rules ] && _radio_evidence; then _radio_pending=1; fi
+
 # rc3.1 修 N-15R: 原 rc3 留 service.wanted marker 依赖 watchdog poll,
 # 但 watchdog 在上面 kill 循环里已经死了, 没人读 marker.
 # 改为直接 fork service.sh · nohup + & 脱离 cleanup.sh 生命周期
@@ -499,11 +520,19 @@ if [ "$MODE" = "restart" ] && [ "$cleanup_rc" = 0 ] && [ ! -f "$HNC_DIR/data/hnc
         log "restart: respawning $SERVICE_SH"
         nohup sh "$SERVICE_SH" </dev/null >> "$LOG" 2>&1 &
         log "service.sh forked, new pid=$!"
+        if [ "$_radio_pending" = 1 ]; then
+            log "radio trial recovery unconfirmed, service restart scheduled"
+            echo "HNC_RADIO=daemon_pending"
+            exit 0
+        fi
     else
         cleanup_error "cannot locate active service.sh for restart"
     fi
 fi
 
+if [ "$_radio_pending" = 1 ]; then
+    cleanup_error "radio trial recovery unconfirmed, check mobile network settings"
+fi
 if [ "$cleanup_rc" != 0 ]; then
     log "=== Cleanup incomplete ==="
     exit 1

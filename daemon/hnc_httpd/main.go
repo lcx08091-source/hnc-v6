@@ -53,6 +53,7 @@ var (
 // 升级快照和开机早恢复前使用同一套单实例锁与事务恢复逻辑，不启动服务。
 var flagRescueRun = flag.Bool("rescue-run", false, "verify and migrate legacy runtime snapshots, then exit")
 var flagCleanupTun0 = flag.Bool("cleanup-tun0", false, "release verified VPN coexistence rules and exit")
+var flagRecoverRadio = flag.Bool("recover-radio", false, "reconcile a pending local radio trial and exit")
 var flagRecoverBackup = flag.Bool("recover-backup", false, "recover interrupted backup and exit")
 var flagRollbackConfig = flag.String("rollback-config", "", "snapshot or restore upgrade configuration and exit")
 
@@ -176,7 +177,7 @@ func main() {
 	}
 	// 所有离线维护入口互斥，参数错误不得绕过实例锁进入其他动作。
 	maintenanceCount := 0
-	for _, enabled := range []bool{*flagRescueRun, *flagCleanupTun0, *flagRecoverBackup, *flagRollbackConfig != ""} {
+	for _, enabled := range []bool{*flagRescueRun, *flagCleanupTun0, *flagRecoverRadio, *flagRecoverBackup, *flagRollbackConfig != ""} {
 		if enabled {
 			maintenanceCount++
 		}
@@ -288,6 +289,15 @@ func main() {
 		log.Fatalf("take httpd instance lock %s: %v", lockFile, err)
 	}
 	defer syscall.Close(lockFd)
+	// 停机已终止 HTTPD 时仍可接手未完成的试用。不开监听，不依赖规则文件可读。
+	if *flagRecoverRadio {
+		if err := recoverRadioOffline(*flagHNCDir); err != nil {
+			log.Print("蜂窝试用未确认恢复，请保留记录并核对手机设置")
+			os.Exit(74)
+		}
+		fmt.Println("HNC_RADIO=verified")
+		return
+	}
 	if prepare620 {
 		// 不能在核实前走常规启动恢复或迁移，尤其不能自动补写缺失规则。
 		if err := prepareDowngrade620(*flagHNCDir); err != nil {

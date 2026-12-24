@@ -177,6 +177,9 @@ fi
 [ "$_clean_rc" = 0 ] || stop "$_clean_rc" "cleanup incomplete, preserving runtime and data"
 safe_dir "$RUN" && safe_dir "$DATA" || stop 74 "runtime path changed during cleanup"
 _current=$(mount_kind) && [ "$_current" = "$mounted" ] || stop 74 "runtime mount changed during cleanup"
+# 旧运行目录的清理脚本可能不识别蜂窝试用记录，不能只依赖退出码。
+[ ! -e "$DATA/radio_trial.pending" ] && [ ! -L "$DATA/radio_trial.pending" ] ||
+    stop 1 "radio trial recovery pending, check mobile network settings"
 for _marker in tun0_owned.json tun0_cleanup.pending tc_cleanup_pending offload_guard.ipc offload_quota.state \
                offload_guard.clsact mtk_hwnat.state clsact.state; do
     [ ! -e "$RUN/$_marker" ] && [ ! -L "$RUN/$_marker" ] || stop 1 "cleanup pending: $_marker"
