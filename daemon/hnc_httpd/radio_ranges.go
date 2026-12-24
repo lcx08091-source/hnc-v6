@@ -91,7 +91,7 @@ func rangeHash(raw string) string {
 	return hex.EncodeToString(h[:])
 }
 func (r rangeRows) options(mask int) rangeOptions {
-	var o rangeOptions
+	o := rangeOptions{LTE: []int{}, NR: []int{}}
 	for _, v := range r {
 		if v.ran == 3 && radioComparable(mask)&radioLTE != 0 {
 			o.LTE = v.bands

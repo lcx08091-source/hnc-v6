@@ -311,3 +311,28 @@ func TestRadioModemLocalOnly(t *testing.T) {
 		t.Fatal("wrong secondary baseline", v)
 	}
 }
+
+func TestRadioModemRangesSingleFamily(t *testing.T) {
+	for _, tc := range []struct {
+		name, raw string
+		mask      int
+	}{
+		{"LTE-only", "3:1,3,41:-", 790535},
+		{"NR-disabled", stockRanges, 790535 &^ radioNR},
+		{"NR-only", "6:41,78:-", 790535},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := testModem(t)
+			r.phone.masks[0] = tc.mask
+			r.ranges[0] = tc.raw
+			s := r.server()
+			v := probeRig(t, http.HandlerFunc(s.apiRadioLock), 1, "android")
+			if v.Ranges == nil || v.Ranges.LTE == nil || v.Ranges.NR == nil {
+				t.Fatal("non-array received by WebUI", v.Ranges)
+			}
+			if (len(v.Ranges.LTE) == 0) != (tc.name == "NR-only") || (len(v.Ranges.NR) > 0) != (tc.name == "NR-only") {
+				t.Fatal("offered disallowed bands", v.Ranges)
+			}
+		})
+	}
+}
