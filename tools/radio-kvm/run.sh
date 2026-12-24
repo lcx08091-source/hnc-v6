@@ -222,8 +222,6 @@ device push "$out/hnc_httpd" "$p/hnc_httpd"
 device shell "chmod 700 $p/hnc_httpd"
 (( api >= 31 && api <= 37 ))
 [[ ${GITHUB_REF:-} == refs/heads/codex/kvm-virtual-sim ]]
-timeout 180 adb -s emulator-5578 shell \
-  "cd $p && HNC_TEST_API=$api HNC_AVD_TRIAL=fresh-guest-only HNC_AVD_FAULT=test-owner-loss TMPDIR=$p ./hnc.test -test.v -test.run '^TestRadioAVDVirtualTrial$' -test.timeout=150s" \
-  | tee "$lab/virtual.txt"
-grep -Fq "Virtual SIM owner loss and offline recovery passed (API $api)" "$lab/virtual.txt"
-grep -q '^--- PASS: TestRadioAVDVirtualTrial ' "$lab/virtual.txt"
+[[ $platform == 36 || $platform == 37.2 ]]
+node tools/ui_mock/build.js "$lab/ui.html"
+timeout 195 node tools/radio-kvm/browser.cjs "$api" "$lab"

@@ -74,6 +74,10 @@ func TestRadioAVDVirtualTrial(t *testing.T) {
 		before = original.slots[0]
 		t.Log("Stock non-LTE virtual SIM withheld, separate LTE fixture prepared and read back")
 	}
+	if os.Getenv("HNC_AVD_FAULT") == "test-browser" {
+		avdBrowser(t, dir, c, before, api)
+		return
+	}
 	if os.Getenv("HNC_AVD_FAULT") == "test-owner-loss" && os.Getenv("HNC_AVD_CRASH_HELPER") == "" {
 		avdOwnerLoss(t, dir, c, before, api)
 		return

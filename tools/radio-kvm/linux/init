@@ -1,0 +1,29 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+export PATH=/bin:/system/bin HOME=/root TERM=dumb TZ=UTC LANG=C
+finish() {
+  local rc=$?
+  trap - EXIT
+  set +e
+  echo "HNC_VM_EXIT mode=$mode rc=$rc"
+  sync
+  /bin/busybox poweroff -f
+  sleep 3
+  /bin/busybox reboot -f
+}
+mode=boot
+trap finish EXIT
+mount -t devtmpfs devtmpfs /dev
+exec </dev/console >/dev/console 2>&1
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t tmpfs -o mode=0755 tmpfs /run
+mount -t tmpfs -o size=192m,mode=1777 tmpfs /tmp
+mode=$(cat /mode)
+echo "HNC_VM_START mode=$mode ref=$(cat /rev) kernel=$(uname -r) utc=$(date -u +%FT%TZ)"
+[[ $(uname -r) == 6.12.117+deb13-amd64 && $(ls /sys/class/net) == lo ]]
+if ls /sys/block | grep -Eq '^(sd|hd|vd|nvme|xvd|dm-|md|sr)'; then exit 81; fi
+echo HNC_VM_ISOLATED=1
+ip -V
+/bin/bash /network.sh "$mode"

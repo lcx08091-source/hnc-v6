@@ -1,0 +1,121 @@
+{
+  "busybox-static": {
+    "group": "guest",
+    "path": "pool/main/b/busybox/busybox-static_1.37.0-6+b9_amd64.deb",
+    "sha256": "598a3fd92bdafc34cd81196b2952ad36e910e47a4ecf162f8ce5e8e262598e53",
+    "size": 955316,
+    "version": "1:1.37.0-6+b9"
+  },
+  "conntrack": {
+    "group": "guest",
+    "path": "pool/main/c/conntrack-tools/conntrack_1.4.8-2_amd64.deb",
+    "sha256": "bfbb6d02ba2ba162da1a9caa0f0c280034b8f189799542bd39ca5b1bcaf768e0",
+    "size": 35636,
+    "version": "1:1.4.8-2"
+  },
+  "iproute2": {
+    "group": "guest",
+    "path": "pool/main/i/iproute2/iproute2_6.15.0-1_amd64.deb",
+    "sha256": "7b2dcade4a83ded723fcab21c5a53c47f29352c9c5e1661a089a1e481b3fb48a",
+    "size": 1089184,
+    "version": "6.15.0-1"
+  },
+  "iptables": {
+    "group": "guest",
+    "path": "pool/main/i/iptables/iptables_1.8.11-2_amd64.deb",
+    "sha256": "95ba166bb68a76ca1513196dd59d91e3c33b2096884c6de80406f302b18a030e",
+    "size": 360924,
+    "version": "1.8.11-2"
+  },
+  "iputils-arping": {
+    "group": "guest",
+    "path": "pool/main/i/iputils/iputils-arping_20240905-3_amd64.deb",
+    "sha256": "62b43662c665da578200684e518086808828de9ca7373c856698f07091c787b5",
+    "size": 22352,
+    "version": "3:20240905-3"
+  },
+  "iputils-ping": {
+    "group": "guest",
+    "path": "pool/main/i/iputils/iputils-ping_20240905-3_amd64.deb",
+    "sha256": "a78f6118527796bde8c34d410dda1e5457f4e4e2de080a0b852cd59d7058ef6f",
+    "size": 51248,
+    "version": "3:20240905-3"
+  },
+  "kmod": {
+    "group": "guest",
+    "path": "pool/main/k/kmod/kmod_34.2-2_amd64.deb",
+    "sha256": "d56f9311beb17cd15447d11d91fd4de94d23a47d4619e8806b1b807b40c72e53",
+    "size": 95704,
+    "version": "34.2-2"
+  },
+  "libbpf1": {
+    "group": "guest",
+    "path": "pool/main/libb/libbpf/libbpf1_1.5.0-3_amd64.deb",
+    "sha256": "04c96ead3024888d80d08c8d08cc8cf4589f4614627acc69519f87ffb5adc1c2",
+    "size": 168832,
+    "version": "1:1.5.0-3"
+  },
+  "libip4tc2": {
+    "group": "guest",
+    "path": "pool/main/i/iptables/libip4tc2_1.8.11-2_amd64.deb",
+    "sha256": "762e4d9c7f86b3fdaefee2baf61ce40073d46d7602651433f2cb7a5eabfb47b4",
+    "size": 19964,
+    "version": "1.8.11-2"
+  },
+  "libip6tc2": {
+    "group": "guest",
+    "path": "pool/main/i/iptables/libip6tc2_1.8.11-2_amd64.deb",
+    "sha256": "d5ecaad5595dc88d08f317997beb53a4906c45ea79ee14ec89103f72573e3f99",
+    "size": 20260,
+    "version": "1.8.11-2"
+  },
+  "libkmod2": {
+    "group": "guest",
+    "path": "pool/main/k/kmod/libkmod2_34.2-2_amd64.deb",
+    "sha256": "ee6c50ebac79aa9795e8bf9aa01d94c99984d09d22598c66be0f8ba917b62179",
+    "size": 63196,
+    "version": "34.2-2"
+  },
+  "libmnl0": {
+    "group": "guest",
+    "path": "pool/main/libm/libmnl/libmnl0_1.0.5-3_amd64.deb",
+    "sha256": "4ec9c1096e0b954e3bdb03a62314ee7f49999045d3d55be3e4ded520ffc9baf5",
+    "size": 11928,
+    "version": "1.0.5-3"
+  },
+  "libnetfilter-conntrack3": {
+    "group": "guest",
+    "path": "pool/main/libn/libnetfilter-conntrack/libnetfilter-conntrack3_1.1.0-1_amd64.deb",
+    "sha256": "ffbac5d06fbe432d5171f2eb5b2504968377f27be133f72c81e71250a9957506",
+    "size": 42064,
+    "version": "1.1.0-1"
+  },
+  "libnfnetlink0": {
+    "group": "guest",
+    "path": "pool/main/libn/libnfnetlink/libnfnetlink0_1.0.2-3_amd64.deb",
+    "sha256": "5e4c3c40a04ffdb4139e4bef1136585e151a8eb8c71efa6c7250b636b3c0d1b1",
+    "size": 14416,
+    "version": "1.0.2-3"
+  },
+  "libnftnl11": {
+    "group": "guest",
+    "path": "pool/main/libn/libnftnl/libnftnl11_1.2.9-1_amd64.deb",
+    "sha256": "1b3eae46bfb9c6ab44e404797fb45278045f926d73974a84097ad47a3e27d983",
+    "size": 65012,
+    "version": "1.2.9-1"
+  },
+  "libxtables12": {
+    "group": "guest",
+    "path": "pool/main/i/iptables/libxtables12_1.8.11-2_amd64.deb",
+    "sha256": "4de5aa59faef5e98d6ba9f5f521a915be5641f224f597862f8d29e8319e8db16",
+    "size": 31896,
+    "version": "1.8.11-2"
+  },
+  "linux-image-6.12.117+deb13-amd64": {
+    "group": "kernel",
+    "path": "pool/main/l/linux-signed-amd64/linux-image-6.12.117+deb13-amd64_6.12.117-1_amd64.deb",
+    "sha256": "ca712d36790184f6ac125ce2b20ea4e2202ae6bb7817b7de268f1f0115ccda73",
+    "size": 108488460,
+    "version": "6.12.117-1"
+  }
+}
