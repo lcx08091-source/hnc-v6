@@ -427,3 +427,48 @@ html:not([data-style="cyber"]):not([data-has-wp="1"]):not([data-glass="liquid"][
 :root:not([data-style="cyber"]):not([data-has-wp="1"]):not([data-glass="liquid"][data-lg-variant="prism"]):not([data-glass="liquid"][data-lg-variant="dew"]) #p-devices::before {
   display:none;
 }
+
+:root:is([data-has-wp="1"],.has-wallpaper):not([data-style="cyber"]) .overview-head {
+  display:flex;
+  align-items:end;
+  justify-content:space-between;
+  gap:16px;
+  padding:3px 2px 1px;
+  color:#f8fafc;
+  text-shadow:0 1px 3px rgba(4,10,24,.5),0 4px 16px rgba(4,10,24,.26);
+}
+:root:is([data-has-wp="1"],.has-wallpaper):not([data-style="cyber"]) .overview-head h1 {
+  margin:5px 0 3px;
+  color:inherit;
+  font-size:clamp(24px,4vw,30px);
+  line-height:1.2;
+}
+:root:is([data-has-wp="1"],.has-wallpaper):not([data-style="cyber"]) .overview-head p {
+  margin:0;
+  color:inherit;
+  font-size:12px;
+}
+:root:is([data-has-wp="1"],.has-wallpaper):not([data-style="cyber"]) .overview-head .kicker {
+  color:inherit;
+  font-size:10px;
+  font-weight:800;
+  letter-spacing:.16em;
+}
+:root:is([data-has-wp="1"],.has-wallpaper):not([data-style="cyber"]) .overview-head button {
+  flex:none;
+  display:inline-flex;
+  align-items:center;
+  gap:5px;
+  padding:9px 13px;
+  border:1px solid #dfe9e7;
+  border-radius:10px;
+  background:#fff;
+  color:#087e78;
+  font-size:12px;
+  font-weight:700;
+  text-shadow:none;
+}
+:root:is([data-has-wp="1"],.has-wallpaper)[data-wp-top="light"]:not([data-theme="dark"]):not([data-style="cyber"]) .overview-head {
+  color:#09111f;
+  text-shadow:0 1px 8px rgba(255,255,255,.45);
+}
