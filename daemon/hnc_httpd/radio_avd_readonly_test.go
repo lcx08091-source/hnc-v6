@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"net/http/httptest"
 	"os"
@@ -62,25 +63,22 @@ func TestRadioAVDReadOnly(t *testing.T) {
 		initial = avdPreferredMask(t, s)
 		t.Logf("API %s default preferred mode confirmed=%t, elapsed=%v", api, initial != 0, time.Since(start))
 	}
-	// Call the handler directly so it owns the normal 18s deadline.
-	req := httptest.NewRequest("POST", "/api/radio/preference", strings.NewReader(`{"op":"check"}`))
-	req.RemoteAddr = "127.0.0.1:54321"
-	w := httptest.NewRecorder()
-	start = time.Now()
-	s.changeRadioPreference(w, req)
-	var reply struct {
-		OK         bool                  `json:"ok"`
-		Preference radioPreferenceStatus `json:"preference"`
+	// Refuse anything but read operations at the test boundary. All reads
+	// still use the packaged DEX, production command and normal deadlines.
+	bridge := c.bridge
+	if bridge == nil {
+		t.Fatal("missing Android radio bridge")
 	}
-	if json.Unmarshal(w.Body.Bytes(), &reply) != nil {
-		t.Fatal("invalid preference response")
+	c.bridge = func(ctx context.Context, line string) string {
+		if line != "READ" && line != "CHECK" {
+			t.Error("attempted a non-read bridge invocation")
+			return "INVALID"
+		}
+		return bridge(ctx, line)
 	}
-	v := reply.Preference
-	t.Logf("HTTP %d preference=%s elapsed=%v", w.Code, v.State, time.Since(start))
-	if v.CanTrial || v.CanVerify || v.CanKeep || v.CanRestore || v.Token != "" || c.trial != nil {
-		t.Fatal("unexpected write capability")
-	}
-	if w.Code != 200 || !reply.OK || v.State != "readonly" || v.Check == nil {
+	cards := avdCards(t, c, level, initial)
+	v := avdPreference(t, s, "check", cards)
+	if v.State != "readonly" || v.Check == nil {
 		t.Fatal("production handler did not return a read-only check")
 	}
 	first := &v.Check.Slots[0]
@@ -93,7 +91,7 @@ func TestRadioAVDReadOnly(t *testing.T) {
 		t.Error("slot 1 does not match the command read")
 	}
 	if level < 31 {
-		if v.Check.Typed || v.Check.Exact || v.Check.Slots[0].Known || v.Check.Slots[1].Known || v.Known {
+		if v.Cards != nil || v.Check.Typed || v.Check.Exact || v.Check.Slots[0].Known || v.Check.Slots[1].Known || v.Known {
 			t.Error("legacy mode attributed to a second card or presented as USER policy")
 		}
 		if avdPreferredMask(t, s) != initial {
@@ -103,6 +101,18 @@ func TestRadioAVDReadOnly(t *testing.T) {
 			t.Error("legacy API must not claim per-reason support")
 		}
 	} else {
+		avdCompareCards(t, v, cards, false)
+		state := avdPreference(t, s, "state", cards)
+		avdCompareCards(t, state, cards, true)
+		recovery, ok := parseCardFrame(c.bridge(ctx, "CHECK"))
+		if !ok || recovery.guard != "OK" || recovery.slots[1].issue != "ABSENT" {
+			t.Error("recovery read missing, guarded, or unexpectedly sees a peer")
+		}
+		for _, f := range []cardFrame{c.cards.frame, recovery} {
+			if f.slots[0].binding != cards.slots[0].binding || f.slots[0].mask != cards.slots[0].mask {
+				t.Error("card binding or USER preference changed across reads")
+			}
+		}
 		start = time.Now()
 		a := s.androidAccess(ctx, false)
 		t.Logf("helper state=%s user_policy=%s elapsed=%v", a.State, a.User, time.Since(start))
@@ -118,6 +128,119 @@ func TestRadioAVDReadOnly(t *testing.T) {
 	}
 	if _, e := os.Stat(c.path()); !os.IsNotExist(e) {
 		t.Error("recovery state present or unreadable")
+	}
+	if !t.Failed() {
+		t.Logf("Packaged RadioCards read-only check passed (API %d)", level)
+	}
+}
+
+// This fixture has one virtual SIM. Assertions about active and default are
+// independent, and apply to this guest only. Devices can legitimately differ.
+func avdCards(t *testing.T, c *radioTrialController, level, initial int) cardFrame {
+	t.Helper()
+	start := time.Now()
+	raw := c.bridge(t.Context(), "READ")
+	if level < 31 {
+		if raw != "LEGACY" {
+			t.Fatal("legacy API unexpectedly exposed USER policy or failed to load RadioCards")
+		}
+		return cardFrame{}
+	}
+	frame, ok := parseCardFrame(raw)
+	if !ok {
+		// Never log the raw frame or an unrecognized return value.
+		switch raw {
+		case "DENIED", "CALL", "LOCKED", "LEGACY", "UNAVAILABLE", "AMBIGUOUS", "CHANGED",
+			"MASK_INVALID", "UNSUPPORTED", "VOLATILE", "INVALID", "TIMEOUT", "UNCONFIRMED":
+			t.Fatalf("RadioCards READ failed with %s", raw)
+		default:
+			t.Fatal("RadioCards READ returned an invalid frame")
+		}
+	}
+	first, other := frame.slots[0], frame.slots[1]
+	t.Logf("RadioCards active1=%t default1=%t guard=%s first_known=%t second_absent=%t elapsed=%v",
+		frame.active == 1, frame.preferred == 1, frame.guard, first.binding != "", other.issue == "ABSENT", time.Since(start))
+	if frame.active != 1 {
+		t.Error("active data slot differs from the guest readiness check")
+	}
+	if frame.preferred != 1 {
+		t.Error("default data slot differs from the guest readiness check")
+	}
+	if frame.guard != "OK" {
+		t.Error("expected idle unlocked owner and typed interface on AOSP")
+	}
+	if first.binding == "" || radioComparable(first.mask)&(radioLTE|radioNR) != initial&(radioLTE|radioNR) {
+		t.Errorf("first slot does not match command preference, issue=%s", first.issue)
+	}
+	if other.issue != "ABSENT" {
+		t.Errorf("unexpected second subscription in single-SIM guest, issue=%s", other.issue)
+	}
+	return frame
+}
+
+func avdPreference(t *testing.T, s *server, op string, cards cardFrame) radioPreferenceStatus {
+	t.Helper()
+	// Call the handler directly so it owns the normal 18s deadline.
+	body := `{"op":"check"}`
+	if op == "state" {
+		body = `{"op":"state"}`
+	} else if op != "check" {
+		t.Fatal("invalid AVD operation")
+	}
+	req := httptest.NewRequest("POST", "/api/radio/preference", strings.NewReader(body))
+	req.RemoteAddr = "127.0.0.1:54321"
+	w := httptest.NewRecorder()
+	start := time.Now()
+	s.changeRadioPreference(w, req)
+	for _, slot := range cards.slots {
+		if slot.binding != "" && strings.Contains(w.Body.String(), slot.binding) {
+			t.Fatal("private binding escaped in the preference response")
+		}
+	}
+	var reply struct {
+		OK         bool                  `json:"ok"`
+		Preference radioPreferenceStatus `json:"preference"`
+	}
+	if json.Unmarshal(w.Body.Bytes(), &reply) != nil {
+		t.Fatal("invalid preference response")
+	}
+	v := reply.Preference
+	t.Logf("%s HTTP %d preference=%s elapsed=%v", op, w.Code, v.State, time.Since(start))
+	if v.CanTrial || v.CanVerify || v.CanKeep || v.CanRestore || v.Token != "" || s.radioTrial.trial != nil {
+		t.Fatal("unexpected global write capability or pending trial")
+	}
+	if w.Code != 200 || !reply.OK {
+		t.Fatal("production preference read failed")
+	}
+	return v
+}
+
+func avdCompareCards(t *testing.T, v radioPreferenceStatus, expected cardFrame, state bool) {
+	t.Helper()
+	if v.Cards == nil || v.Cards.Active != expected.active || v.Cards.Default != expected.preferred {
+		t.Fatal("missing or inconsistent data card roles in HTTP response")
+	}
+	a, b := v.Cards.Slots[0], v.Cards.Slots[1]
+	mask := radioComparable(expected.slots[0].mask)
+	if a.State != "known" || !a.Known || a.Slot != 1 || a.LTE != (mask&radioLTE != 0) || a.NR != (mask&radioNR != 0) ||
+		!v.Known || v.Slot != 1 || v.NRAllowed != a.NR {
+		t.Error("first card HTTP state disagrees with the typed bridge")
+	}
+	if b.State != "absent" || b.Known || b.Slot != 2 || b.LTE || b.NR || b.Token != "" {
+		t.Error("unexpected second card data or ticket")
+	}
+	if !state && (!v.Check.Typed || !v.Check.Idle || v.Check.Slots[0] != a.radioSlotPreference ||
+		v.Check.Slots[1] != b.radioSlotPreference) {
+		t.Error("diagnostic card rows differ from the checked slots")
+	}
+	// A state read may offer a slot ticket only when the original USER
+	// mask permits LTE. Never redeem a ticket, including on API 36/37.
+	if state && mask&radioLTE != 0 {
+		if v.State != "ready" || len(a.Token) != 32 {
+			t.Error("missing slot-specific offer for the LTE-capable guest")
+		}
+	} else if v.State != "readonly" || a.Token != "" {
+		t.Error("unexpected ticket on diagnostic or non-LTE data")
 	}
 }
 

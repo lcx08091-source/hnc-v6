@@ -143,6 +143,7 @@ done
 if (( rc )); then exit "$rc"; fi
 (( stable == 2 )) || { echo "Guest never confirmed two unlocked snapshots" >&2; exit 5; }
 grep -q '^--- PASS: TestRadioAVDReadOnly ' "$lab/result.txt"
+grep -Fq "Packaged RadioCards read-only check passed (API $api)" "$lab/result.txt"
 
 # The AOSP guest has no root manager. Redirect only the scratch directory
 # into this job's private area. Never create /data/adb or touch an install.

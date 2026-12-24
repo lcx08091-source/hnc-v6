@@ -13,6 +13,7 @@ mkdir -p "$work/classes" "$work/dex"
 javac -source 8 -target 8 -encoding UTF-8 -bootclasspath "$jar" -d "$work/classes" tools/applabel/*.java
 mapfile -t classes < <(find "$work/classes" -name '*.class' | sort)
 "$sdk/build-tools/34.0.0/d8" --release --min-api 21 --lib "$jar" --output "$work/dex" "${classes[@]}"
+grep -aFq 'Lio/hnc/applabel/RadioCards;' "$work/dex/classes.dex"
 cp "$work/dex/classes.dex" "$out/hnc_applabel.dex"
 # Keep the diagnostic DEX separate from the production helper.
 mkdir -p "$work/probe" "$work/diagnostics"

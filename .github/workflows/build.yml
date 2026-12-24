@@ -197,19 +197,25 @@ jobs:
 
       - name: Shell syntax check
         run: |
-          echo "Checking all shell scripts with sh -n..."
+          echo "Checking Android sh and host Bash scripts..."
           fail=0
-          for f in $(find . -name "*.sh" -not -path './.github/*' -not -path './third_party*'); do
-            if ! sh -n "$f" 2>&1; then
-              echo "FAIL: $f"
+          while IFS= read -r -d '' f; do
+            shell=sh
+            # These host helpers use Bash arrays and process substitution.
+            # Android scripts (including the phone-side probes) still use sh.
+            if [[ "$f" == ./tools/* && "$(head -n 1 "$f")" == '#!/usr/bin/env bash' ]]; then
+              shell=bash
+            fi
+            if ! "$shell" -n "$f" 2>&1; then
+              echo "FAIL ($shell): $f"
               fail=$((fail + 1))
             fi
-          done
+          done < <(find . -name "*.sh" -not -path './.github/*' -not -path './third_party*' -print0)
           if [ $fail -gt 0 ]; then
             echo "$fail shell scripts failed syntax check"
             exit 1
           fi
-          echo "All shell scripts passed sh -n"
+          echo "All shell scripts passed syntax checks"
 
       - name: Frontend JS & HTML inline script syntax check (node --check)
         run: |
