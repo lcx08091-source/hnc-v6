@@ -190,3 +190,43 @@ if ! stop_run && [ -d "$HNC_DIR/run/app_limits.targets" ] &&
     [ -f "$HNC_DIR/run/app_limit.dirty" ] && [ -f "$HNC_DIR/run/app_limits.tree" ]; then test_pass
 else test_fail "清理异常未保留重试标志 $(cat "$HNC_DIR/stop-answer" 2>/dev/null)"; fi
 mock_teardown
+
+# 自动重启只在全部网络规则读回核验通过后执行。替身仅记录调用，不启动真服务。
+test_start "清理失败不重启服务，规则读回成功后仅重启一次"
+clean_fixture
+# 测试副本只把允许的安装路径指向临时目录，不改生产搜索路径。
+sed "s|/data/adb/modules/hotspot_net_ctl/service.sh|$HNC_DIR/service.sh|g" \
+    "$HNC_DIR/bin/cleanup.sh" > "$HNC_DIR/bin/cleanup.test.sh"
+mv "$HNC_DIR/bin/cleanup.test.sh" "$HNC_DIR/bin/cleanup.sh"
+for tool in iptables ip6tables; do
+    cat > "$MOCK_BIN_DIR/$tool" <<EOF
+#!$HNC_TEST_SH
+[ ! -f "\$HNC_DIR/deny" ] || exit 4
+printf '%s\n' '-P FORWARD ACCEPT'
+EOF
+    chmod +x "$MOCK_BIN_DIR/$tool"
+done
+printf '%s\n' 'echo started >> "$HNC_DIR/restarts"' > "$HNC_DIR/service.sh"
+cat > "$MOCK_BIN_DIR/nohup" <<EOF
+#!$HNC_TEST_SH
+"\$@"
+EOF
+chmod +x "$MOCK_BIN_DIR/nohup"
+touch "$HNC_DIR/deny"
+if ! sh "$HNC_DIR/bin/cleanup.sh" restart > "$HNC_DIR/answer" 2>&1 &&
+    [ ! -e "$HNC_DIR/restarts" ] &&
+    ! grep -q "restart: respawning" "$HNC_DIR/logs/service.log" &&
+    rm -f "$HNC_DIR/deny" &&
+    sh "$HNC_DIR/bin/cleanup.sh" restart > "$HNC_DIR/answer" 2>&1; then
+    # 后台替身写盘需等待，不触碰网络状态。
+    n=0
+    while [ ! -f "$HNC_DIR/restarts" ] && [ "$n" -lt 20 ]; do
+        sleep 0.1
+        n=$((n+1))
+    done
+    if [ "$(cat "$HNC_DIR/restarts" 2>/dev/null)" = started ]; then test_pass
+    else test_fail "核验成功后服务没有重启一次"; fi
+else
+    test_fail "清理失败时错误重启服务或重试未成功"
+fi
+mock_teardown

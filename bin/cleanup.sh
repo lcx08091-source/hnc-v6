@@ -474,7 +474,7 @@ trap - EXIT INT TERM HUP
 # 但 watchdog 在上面 kill 循环里已经死了, 没人读 marker.
 # 改为直接 fork service.sh · nohup + & 脱离 cleanup.sh 生命周期
 # (cleanup.sh exit 后 service.sh 仍活 + setsid 保留 session 独立).
-if [ "$MODE" = "restart" ] && [ ! -f "$HNC_DIR/data/hnc.paused" ]; then
+if [ "$MODE" = "restart" ] && [ "$cleanup_rc" = 0 ] && [ ! -f "$HNC_DIR/data/hnc.paused" ]; then
     rm -f "$HNC_DIR/data/rollback.lastpid_httpd" "$HNC_DIR/data/rollback.lastpid_watchdog" 2>/dev/null || true
     SERVICE_SH=""
     # 只接受实际安装位置，运行时缓存不能引入新的 root 执行路径。
