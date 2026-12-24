@@ -348,7 +348,7 @@ var webrootDiskDir = "/data/adb/modules/hotspot_network_control/webroot/"
 // 与 index.html 的 <link>/<script src> 保持一致(test/unit/test_webui_v6.sh 校验);
 // isPublicPath 按 /css/、/js/ 前缀放行 —— 纯静态代码, 不含任何数据。
 var webuiAssets = []string{
-	"css/base.css", "css/apple.css", "css/liquid.css",
+	"css/base.css", "css/apple.css", "css/liquid.css", "css/refresh.css",
 	"js/core.js", "js/fx.js", "js/devices.js", "js/apps.js",
 	"js/stats.js", "js/settings.js", "js/settings_panel.js", "js/sheets.js", "js/vector_v6.js", "js/main.js",
 }

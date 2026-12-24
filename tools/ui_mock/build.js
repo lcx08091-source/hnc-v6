@@ -4,7 +4,7 @@
  * 用法: node tools/ui_mock/build.js [--variant=pure|prism|dew] [out.html]
  *
  * 按 webroot/index.html 里的顺序内联:
- *   css/base.css -> css/apple.css -> css/liquid.css(<style>)
+ *   css/base.css -> css/apple.css -> css/liquid.css -> css/refresh.css(<style>)
  *   hyalite.js -> js/core.js -> [fake_api.js] -> js/fx.js -> ... -> js/main.js(内联 <script>)
  * 另外:
  *   - <html> 静态预置 data-style="apple" data-glass="liquid" data-lg-variant="<variant>"
