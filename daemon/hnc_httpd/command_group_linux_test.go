@@ -182,28 +182,45 @@ func TestCommandTextBound620(t *testing.T) {
 }
 
 func TestRestartCleanupDoesNotSkipHTTPDAsParent(t *testing.T) {
-	dir := controlScript620(t, `if [ "$PPID" = "$HNC_TEST_HTTPD_PID" ]; then
-  echo parent_skipped > "$HNC_DIR/run/cleanup_parent"
- else
-  echo eligible > "$HNC_DIR/run/cleanup_parent"
- fi`)
-	if err := os.Rename(filepath.Join(dir, "bin", "probe.sh"), filepath.Join(dir, "bin", "cleanup.sh")); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("HNC_TEST_HTTPD_PID", strconv.Itoa(os.Getpid()))
-	if result := actionRestartService(dir); !result.OK {
-		t.Fatalf("restart not scheduled: %+v", result)
-	}
-	marker := filepath.Join(dir, "run", "cleanup_parent")
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if b, err := os.ReadFile(marker); err == nil {
-			if strings.TrimSpace(string(b)) != "eligible" {
-				t.Fatalf("cleanup would skip the HTTPD parent: %q", b)
+	for _, tc := range []struct {
+		mode string
+		run  func(string) actionResp
+	}{
+		{"restart", actionRestartService},
+		{"safe_release", actionCleanupAll},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			// 子进程环境按白名单过滤。让脚本写出实际 PPID，在 Go 侧与持锁进程比较。
+			dir := controlScript620(t, `cd "$HNC_DIR/run" || exit 1
+printf '%s %s %s\n' "$PPID" "$#" "$1" > parent.tmp && mv parent.tmp cleanup_parent`)
+			if err := os.Rename(filepath.Join(dir, "bin", "probe.sh"), filepath.Join(dir, "bin", "cleanup.sh")); err != nil {
+				t.Fatal(err)
 			}
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
+			if result := tc.run(dir); !result.OK {
+				t.Fatalf("cleanup not scheduled: %+v", result)
+			}
+			marker := filepath.Join(dir, "run", "cleanup_parent")
+			deadline := time.Now().Add(5 * time.Second)
+			for time.Now().Before(deadline) {
+				b, err := os.ReadFile(marker)
+				if os.IsNotExist(err) {
+					time.Sleep(10 * time.Millisecond)
+					continue
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				fields := strings.Fields(string(b))
+				if len(fields) != 3 || fields[1] != "1" || fields[2] != tc.mode {
+					t.Fatalf("invalid cleanup invocation: %q", b)
+				}
+				ppid, err := strconv.Atoi(fields[0])
+				if err != nil || ppid <= 1 || ppid == os.Getpid() {
+					t.Fatalf("expected a separate cleanup parent, got PPID=%q HTTPD=%d", fields[0], os.Getpid())
+				}
+				return
+			}
+			t.Fatal("cleanup script did not report its parent")
+		})
 	}
-	t.Fatal("cleanup script did not start")
 }
