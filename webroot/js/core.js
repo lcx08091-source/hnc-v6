@@ -875,6 +875,18 @@ var api = {
   writeGen: 0,
   writeInFlight: 0,
   bumpWriteGen: function () { api.writeGen = (api.writeGen || 0) + 1; return api.writeGen; },
+  // 告警每分钟才轮询一次。只有告警操作和可能清理告警的 LeakGuard 写入才使其回读失效。
+  alertWrites: { writeGen: 0, writeInFlight: 0 },
+  beginWrite: function (skipFence, key) {
+    if (skipFence) return function () {};
+    var alerts = /^(alert_|\/api\/leakguard\/)/.test(key);
+    api.bumpWriteGen(); api.writeInFlight++;
+    if (alerts) { api.alertWrites.writeGen++; api.alertWrites.writeInFlight++; }
+    return function () {
+      api.writeInFlight = Math.max(0, api.writeInFlight - 1); api.bumpWriteGen();
+      if (alerts) { api.alertWrites.writeInFlight--; api.alertWrites.writeGen++; }
+    };
+  },
   get: function (path, params, opt) {
     return req('GET', path + qs(params), null, opt).then(function (o) {
       if (o && o.ok === false) { var e = HttpError(o.error || '接口返回失败', 200, o); e.detail = o.detail; throw e; }
@@ -887,10 +899,7 @@ var api = {
     if (!skipFence && (api.repairBusy || api.syncBusy)) return Promise.reject(repairConflict());
     var sync = syncWriteBudget(path, body);
     var run = function () {
-      if (!skipFence) { api.bumpWriteGen(); api.writeInFlight++; }
-      var done = function () {
-        if (!skipFence) { api.writeInFlight = Math.max(0, api.writeInFlight - 1); api.bumpWriteGen(); }
-      };
+      var done = api.beginWrite(skipFence, path === '/api/action' ? body && body.action : path);
       return Promise.resolve().then(function () { return req('POST', path, body, sync || opt); })
         .then(function (r) { done(); return r; }, function (e) { done(); throw e; });
     };
@@ -914,15 +923,15 @@ var api = {
     var options = repair ? { timeout: 180000, maxTime: 175 } :
       name === 'debug_bundle' ? { timeout: 110000, maxTime: 105 } : sync || Object.assign({}, defOpt, opt);
     var run = function () {
-      if (!skipFence) { api.bumpWriteGen(); api.writeInFlight++; }
+      var done = api.beginWrite(skipFence, name);
       return Promise.resolve().then(function () {
         return req('POST', '/api/action', { action: name, params: p }, options);
       }).then(function (o) {
-        if (!skipFence) { api.writeInFlight = Math.max(0, api.writeInFlight - 1); api.bumpWriteGen(); }
+        done();
         if (!o || o.ok !== true) { var e = HttpError((o && o.error) || '操作失败或回包无效', 200, o); e.detail = o && o.detail; throw e; }
         return o;
       }, function (e) {
-        if (!skipFence) { api.writeInFlight = Math.max(0, api.writeInFlight - 1); api.bumpWriteGen(); }
+        done();
         throw e;
       });
     };
@@ -1384,11 +1393,12 @@ function backgroundReadsAllowed() {
 }
 // 同一写入代次内，手动刷新和轮询也会交错。分开记录汇总与设备的接收次序。
 var statusReadSeq = 0, deviceRead;
-function statusReader(guardGen) {
-  var id = ++statusReadSeq, gen = guardGen == null ? api.writeGen : guardGen, session = S.dpiSession || 0;
+function statusReader(guardGen, writes) {
+  writes = writes || api;
+  var id = ++statusReadSeq, gen = guardGen == null ? writes.writeGen : guardGen, session = S.dpiSession || 0;
   return function (area, checkOnly) {
     if (session !== (S.dpiSession || 0)) return false;
-    if (gen !== api.writeGen || api.writeInFlight > 0 || (typeof hncControlBlocked === 'function' && hncControlBlocked())) return false;
+    if (gen !== writes.writeGen || writes.writeInFlight > 0 || (typeof hncControlBlocked === 'function' && hncControlBlocked())) return false;
     if (id < (S[area] || 0)) return false;
     if (!checkOnly) S[area] = id;
     return true;
@@ -1609,8 +1619,12 @@ function loadOffload() {
   });
 }
 function loadAlerts() {
+  var accept = statusReader(null, api.alertWrites);
   return api.getSafe('/api/alerts', null, null).then(function (a) {
-    if (!a) return; S.alerts = { unread: num(a.unread), list: a.alerts || [] };
+    // 后端读取告警日志失败时仍返回 ok 和空数组，并用 error_hint 说明原因。
+    if (!a || a.error_hint || !Array.isArray(a.alerts) || !Number.isSafeInteger(a.unread) || a.unread < 0) return;
+    if (!accept('alertsReadSeq')) return;
+    S.alerts = { unread: a.unread, list: a.alerts };
     var b = $('#bell-n'); b.hidden = !S.alerts.unread; b.textContent = S.alerts.unread > 99 ? '99+' : S.alerts.unread;
     if ($('#sheet').dataset.kind === 'alerts') renderAlertsSheet(true);
   });
