@@ -282,6 +282,11 @@ html:not([data-style="cyber"]):not([data-has-wp="1"]):not([data-glass="liquid"][
   box-shadow:none;
   font-weight:700;
 }
+html:not([data-style="cyber"]):not([data-has-wp="1"]):not([data-glass="liquid"][data-lg-variant="prism"]):not([data-glass="liquid"][data-lg-variant="dew"]) .toolbar .chip.on {
+  background:#087e78;
+  border-color:#087e78;
+  color:#fff;
+}
 html:not([data-style="cyber"]):not([data-has-wp="1"]):not([data-glass="liquid"][data-lg-variant="prism"]):not([data-glass="liquid"][data-lg-variant="dew"]) .sec {
   padding:9px 2px 0;
   color:var(--text-1);
