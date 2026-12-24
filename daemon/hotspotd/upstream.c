@@ -407,7 +407,7 @@ int upstream_detect_via_ip_route(int *ifindex_out,
 }
 
 /* ══════════════════════════════════════════════════════════
- * Tier 2: /proc/net/route 扫描 (放宽条件)
+ * Tier 2: /proc/net/route 唯一最低 metric 默认路由兜底
  * ══════════════════════════════════════════════════════════ */
 
 static int looks_like_uplink_iface(const char *name)
