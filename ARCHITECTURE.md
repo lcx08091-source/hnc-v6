@@ -94,7 +94,7 @@ HNC 使用 Go 1.27 实现控制与分析，C 和 eBPF 负责部分内核交互�
    - 现有基准环境观察到 Go 的进程创建调用可能返回 `EPERM`。`./service.sh` 用 `hnc_launcher` 守护 `hnc_dpid`。C 启动器在 `run/dpid_guard.pid` 持有单实例锁，并登记 `run/dpid.child.pid`。只有取得 `run/dpid.lock` 的 dpid 实例发布 `run/dpid.pid`。停止时核验进程身份，等待子进程退出并回收。单独看到 PID 文件不足以证明服务存活。
 5. **`hotspotd` + `hnc_ipc` + `mdns_resolve`（硬件卸载控制与辅助解析）**：
    - 监听热点链路状态变化，维护 `0600` 权限的 `run/hotspotd.sock` 本地控制套接字（供 `./bin/device_detect.sh` 或 `hnc_ipc` 查询状态、触发刷新与卸载切换），并在受控设备生效瞬间协同压制高通 BPF `tether_limit_map` 与 `tether_downstream4/6_map` 硬件快路径。
-   - 上游探测最后才使用 `/proc/net/route`：只接受目的地与掩码均为零、处于 UP 状态的默认路由；按最低 metric 选择，最低 metric 有不同接口并列时返回不确定，不以文件顺序猜测上游。
+   - 上游探测最后才使用 `/proc/net/route`。与其他探测路径一样，先排除已知下游、VPN 和隧道接口（含 `ppp*`）。只在目的地与掩码均为零、处于 UP 状态的默认路由中选择最低 metric 对应的上游。多个候选接口并列最低时返回不确定。
    - `mdns_resolve` 提供轻量级局域网多播主机名辅助解析。
 6. **`hnc_clsact_ctl` + `hnc_tc_ingress` + `hnc_clsact.bpf.c`（内核 eBPF 与入站控制）**：
    - `hnc_clsact.bpf.c` 针对 Linux 5.10 ~ 6.6 Verifier 及 32 位 ARMv7 `NET_IP_ALIGN=2` 严格对齐硬化：支持双层 VLAN（802.1Q/QinQ）剥离、4 层有界 IPv6 扩展头遍历并豁免 ICMPv6 NDP/RA/MLDv2 报文、按 `mac_mark_map` / `ip_mark_map` 执行双栈双向着色、写入 `PERCPU` `dev_stats_map` 槽位字节计数、在进入 `ifb0` 前为实时游戏/语音小包预提权，并统一返回 `TC_ACT_UNSPEC (-1)` 使后续 `prio 2` 过滤器继续串联执行。

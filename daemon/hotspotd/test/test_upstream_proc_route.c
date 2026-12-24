@@ -9,6 +9,7 @@ unsigned int test_if_nametoindex(const char *name)
     if (strcmp(name, "rmnet_data0") == 0) return 11;
     if (strcmp(name, "rmnet_data3") == 0) return 30;
     if (strcmp(name, "wlan0") == 0) return 40;
+    if (strcmp(name, "ppp0") == 0) return 50;
     return 0;
 }
 
@@ -32,6 +33,7 @@ static int check_route(const char *fixture, int want_rc, int want_idx)
 #define LOCAL "rmnet_data0 0000000A 00000000 0001 0 0 0 00FFFFFF 0 0 0\n"
 #define PRIMARY "rmnet_data3 00000000 00000000 0001 0 0 10 00000000 0 0 0\n"
 #define SECONDARY "wlan0 00000000 00000000 0001 0 0 50 00000000 0 0 0\n"
+#define PPP_ROUTE "ppp0 00000000 00000000 0001 0 0 1 00000000 0 0 0\n"
 
 int main(void)
 {
@@ -40,6 +42,9 @@ int main(void)
     errors += check_route(HEADER LOCAL, -1, 0);
     errors += check_route(HEADER SECONDARY PRIMARY, 0, 30);
     errors += check_route(HEADER PRIMARY "wlan0 00000000 00000000 0001 0 0 10 00000000 0 0 0\n", -1, 0);
+    /* 隧道的 metric 更低时仍须选择物理上游，只有隧道时应返回不确定。 */
+    errors += check_route(HEADER PRIMARY PPP_ROUTE, 0, 30);
+    errors += check_route(HEADER PPP_ROUTE, -1, 0);
     if (errors) fprintf(stderr, "upstream proc route errors=%d\n", errors);
     return errors ? 1 : 0;
 }

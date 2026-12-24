@@ -412,7 +412,7 @@ int upstream_detect_via_ip_route(int *ifindex_out,
 
 static int looks_like_uplink_iface(const char *name)
 {
-    if (!name) return 0;
+    if (!name || is_vpn_or_tunnel_iface(name)) return 0;
     char hs_iface[IFNAMSIZ];
     get_known_hs_iface(hs_iface);
     if (is_excluded_downstream_iface(name, hs_iface))
@@ -425,7 +425,6 @@ static int looks_like_uplink_iface(const char *name)
     if (strncmp(name, "gti",      3) == 0) return 1;
     if (strncmp(name, "wwan",     4) == 0) return 1;
     if (strncmp(name, "eth",      3) == 0) return 1;
-    if (strncmp(name, "ppp",      3) == 0) return 1;
     if (strcmp(name,  "wlan0")       == 0) return 1;
     return 0;
 }
