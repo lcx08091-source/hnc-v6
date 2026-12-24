@@ -1026,6 +1026,22 @@ rb_unwind_runtime() {
     return 0
 }
 
+# 停机时 HTTPD 可能尚未完成蜂窝恢复。换入 .prev 后旧版不一定识别
+# 当前记录和 DEX，只允许现有助手在实例锁下核销。无记录时兼容旧底包。
+rb_recover_radio() (
+    _radio="$1/data/radio_trial.pending"
+    rb_readable_dir "$1/data" && rb_regular_or_absent "$_radio" || return 1
+    [ -e "$_radio" ] || return 0
+    _helper="$1/daemon/hnc_httpd/hnc_httpd"
+    rb_readable_dir "$1/daemon" && rb_readable_dir "$1/daemon/hnc_httpd" &&
+        rb_regular_or_absent "$_helper" && [ -x "$_helper" ] &&
+        rb_regular_or_absent "$1/bin/hnc_applabel.dex" || return 1
+    set -- "$_helper" -hnc-dir "$1" -recover-radio
+    if command -v timeout >/dev/null 2>&1; then set -- timeout 30 "$@"; fi
+    _receipt=$("$@" 8>&- 2>>"$HNC_RB_LOG") &&
+        [ "$_receipt" = HNC_RADIO=verified ] && [ ! -L "$_radio" ] && [ ! -e "$_radio" ]
+)
+
 rb_install_runtime() {
     _rb_parts="bin daemon webroot"
     if [ -f "$_rb_stage/new/module.prop" ]; then
@@ -1036,6 +1052,10 @@ rb_install_runtime() {
         [ ! -L "$_hnc/$_ri_sub" ] && { [ ! -e "$_hnc/$_ri_sub" ] || [ -d "$_hnc/$_ri_sub" ]; } || return 1
     done
     rb_stop_core
+    rb_recover_radio "$_hnc" || {
+        rb_log "rollback: radio trial recovery pending, keeping current runtime"
+        return 1
+    }
     for _ri_sub in $_rb_parts; do
         if [ -e "$_hnc/$_ri_sub" ]; then
             rb_move "$_hnc/$_ri_sub" "$_rb_stage/old/$_ri_sub" || return 1
