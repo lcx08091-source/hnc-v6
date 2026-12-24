@@ -39,6 +39,7 @@ func TestWebUIRadioContract(t *testing.T) {
 	nr, trial, before, changes := true, false, false, 0
 	dual, verifying := false, false
 	var phone *cardPhone
+	var rig *lockRig
 	start := func() *http.ServeMux {
 		s := newServer(dir)
 		dualBands := func(radio bool) radioCapabilities {
@@ -227,7 +228,9 @@ func TestWebUIRadioContract(t *testing.T) {
 			s.radioTrial.settings=true
 			s.radioTrial.bridge=phone.run
 		}
+		if rig!=nil {rig.install(s)}
 		mux := http.NewServeMux()
+		mux.HandleFunc("/api/radio/lock", s.apiRadioLock)
 		mux.HandleFunc("/api/radio/preference", s.apiRadioPreference)
 		mux.HandleFunc("/api/radio/assess", s.apiRadioAssess)
 		mux.HandleFunc("/api/radio/capabilities", s.apiRadioCapabilities)
@@ -244,6 +247,15 @@ func TestWebUIRadioContract(t *testing.T) {
 		}
 		out := map[string]any{"contract": true}
 		switch in.Op {
+		case "lteOnly":
+			rig=testModem(t)
+			phone=rig.phone
+			phone.masks[0] &^= radioNR
+			mux=start()
+		case "modemRig":
+			rig=testModem(t)
+			phone=rig.phone
+			mux=start()
 		case "cards":
 			phone=testPhone(t)
 			phone.masks[1]=266247
@@ -267,6 +279,7 @@ func TestWebUIRadioContract(t *testing.T) {
 		default:
 			t.Fatal("unexpected operation")
 		}
+		if rig!=nil {out["lockWrites"]=len(rig.writes)}
 		out["changes"], out["nr"], out["trial"] = changes, nr, trial
 		if phone!=nil {
 			out["writes"]=len(phone.writes)
@@ -302,7 +315,7 @@ async function verify(page, html, call) {
     event.op=event.input.op || path.slice(prefix.length);
     events.push(event);
     if (hold && event.op===hold.op) await hold.until;
-    if (drop && event.op==='disable_nr') {
+    if (drop && (event.op==='disable_nr' || event.op==='apply')) {
       drop=false;
       return route.abort();
     }
@@ -602,11 +615,12 @@ async function verify(page, html, call) {
   assert(await button('assess').isVisible());
   const lock=panel.locator('.radio-lock summary');
   await lock.locator('.badge').waitFor({state:'visible',timeout:1200});
-  assert.match(await lock.innerText(),/频段.*频点.*PCI[\s\S]*锁定未开放/);
+  assert.match(await lock.innerText(),/频段.*频点.*PCI 诊断[\s\S]*只读/);
   assert(await lock.evaluate(el=>{
     const box=el.getBoundingClientRect(), view=el.closest('#sheet-body').getBoundingClientRect();
     return box.top>=view.top && box.bottom<=view.bottom;
   }));
+  assert.equal(await panel.locator('#radio-limits:visible').count(),0, 'legacy preference cannot grant lock control');
   await lock.tap();
   assert.match(await panel.innerText(),/锁频段、锁频点和锁 PCI/);
   assert.deepEqual(ops(n),['state']);
@@ -1045,6 +1059,139 @@ async function verify(page, html, call) {
   assert.match(await status.textContent(),/卡槽读数不完整/);
   assert.equal(latest().writes,3);
   console.log('PASS 双卡角色分离、按卡允许与暂停 5G、取消、恢复、保留、拒绝复用票据，真实 Go 恢复记录，替身电话服务');
+  mode='';
+  await call('modemRig');
+  const limits=page.locator('#radio-limits'), family=button('lock-family');
+  const fits=async()=>assert(await limits.evaluate(el=>el.scrollWidth<=el.clientWidth+1 && el.clientWidth>0), 'lock editor overflow');
+  await tap('state');
+  assert(await limits.isVisible(),await pref.textContent());
+  const startProbe=events.length;
+  await tap('lock-probe-1');
+  assert.deepEqual(latest().input,{op:'probe',slot:1});
+  assert.equal(latest().lockWrites,0);
+  assert.match(await limits.innerText(),/卡 1.*高通/);
+  assert.equal(await family.locator('option[value=nr_pci]').count(),0);
+  assert.match(await limits.innerText(),/5G 锁状态未知/);
+  await family.selectOption('sa');
+  const bands=limits.locator('.radio-bands button');
+  assert.deepEqual(await bands.allTextContents(),['n41','n78']);
+  await fits();
+  await bands.first().tap();
+  await bands.last().tap();
+  assert.match(await limits.innerText(),/至少保留/);
+  await tap('lock-review');
+  assert.match(await limits.innerText(),/仅保留 n78/);
+  await tap('lock-edit');
+  await tap('lock-review');
+  assert.equal(events.length,startProbe+1);
+  await tap('lock-apply');
+  assert.deepEqual(latest().input,{op:'apply',slot:1,family:'sa',bands:[78],token:JSON.parse(events[startProbe].body).lock.token});
+  assert.equal(latest().lockWrites,1);
+  assert(await button('lock-restore').isVisible(),await limits.innerText());
+  assert(await unavailable('try-2'));
+  await tap('state');
+  assert(await button('lock-restore').isVisible(),await panel.innerText());
+  assert.equal(latest().lockWrites,1);
+  await tap('lock-restore');
+  assert.equal(latest().lockWrites,2);
+  assert.match(await limits.innerText(),/已读回所选卡原始策略/);
+  await tap('lock-cancel');
+  await tap('lock-probe-2');
+  await family.selectOption('nr_pci');
+  await button('lock-band').selectOption('78');
+  await button('lock-channel').fill('630048');
+  await button('lock-scs').selectOption('30');
+  await tap('lock-review');
+  assert.match(await limits.innerText(),/完整的整数/);
+  assert.equal(latest().lockWrites,2);
+  await button('lock-pci').fill('0');
+  assert.doesNotMatch(await limits.innerText(),/完整的整数/);
+  await fits();
+  await limits.evaluate(el=>el.scrollIntoView({block:'center'}));
+  if (process.env.HNC_LOCK_SCREEN) await page.screenshot({path:process.env.HNC_LOCK_SCREEN});
+  await tap('lock-review');
+  assert.match(await limits.innerText(),/SSB 630048 · 30 kHz · PCI 0/);
+  await tap('lock-apply');
+  assert.equal(latest().lockWrites,3);
+  assert.equal(latest().input.pci,0);
+  assert.equal(latest().input.slot,2);
+  assert.doesNotMatch(latest().body,/630048|[a-f0-9]{64}/);
+  assert.doesNotMatch(await limits.textContent(),/630048/);
+  await tap('lock-extend');
+  assert.match(await limits.innerText(),/30 分钟/);
+  assert.equal(latest().lockWrites,3);
+  assert(await unavailable('lock-extend'));
+  await tap('lock-restore');
+  assert.equal(latest().lockWrites,4);
+  await tap('lock-cancel');
+  await tap('lock-probe-1');
+  await tap('lock-android');
+  assert.equal(latest().input.backend,'android');
+  assert.equal(latest().lockWrites,4);
+  assert.equal(await family.locator('option[value$=_pci]').count(),0);
+  await family.selectOption('lte_channel');
+  await button('lock-band').selectOption('1');
+  await button('lock-channel').fill('0');
+  await tap('lock-review');
+  assert.match(await limits.innerText(),/EARFCN 0/);
+  await tap('lock-apply');
+  assert.equal(latest().lockWrites,5);
+  assert.equal(latest().input.channel,0);
+  assert.match(await limits.innerText(),/系统选网/);
+  await tap('lock-restore');
+  assert.equal(latest().lockWrites,6);
+  await tap('lock-cancel');
+  remote=true;
+  await tap('lock-probe-2');
+  assert.equal(latest().status,403);
+  assert.equal(latest().lockWrites,6);
+  assert.match(await limits.innerText(),/仅限热点手机/);
+  remote=false;
+  await call('lteOnly');
+  await tap('state');
+  await tap('lock-probe-1');
+  assert.equal(await family.locator('option[value=sa]').count(),0);
+  await tap('lock-android');
+  assert.deepEqual(await family.locator('option').allTextContents(),['4G 频段','4G 频点']);
+  await family.selectOption('lte_channel');
+  await button('lock-channel').fill('10');
+  await tap('lock-review');
+  drop=true;
+  const lostReply=events.length;
+  await tap('lock-apply');
+  assert.deepEqual(ops(lostReply),['apply']);
+  assert.equal(latest().lockWrites,1);
+  assert.match(await limits.innerText(),/勿重复写入/);
+  assert(await unavailable('lock-apply'));
+  await tap('lock-state');
+  assert(await button('lock-restore').isVisible());
+  assert.equal(latest().lockWrites,1);
+  await page.evaluate(()=>{
+    Object.defineProperty(document,'hidden',{configurable:true,value:true});
+    document.dispatchEvent(new Event('visibilitychange'));
+    delete document.hidden;
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  assert.equal(await limits.textContent(),'');
+  assert.match(await pref.innerText(),/刷新偏好/);
+  await tap('state');
+  await tap('lock-restore');
+  assert.deepEqual(ops(lostReply),['apply','state','state','restore']);
+  assert.equal(latest().lockWrites,2);
+  await tap('lock-cancel');
+  hold={op:'probe',until:new Promise(r=>{release=r;})};
+  try {
+    await Promise.all([page.waitForRequest(base+prefix+'lock'),button('lock-probe-2').tap()]);
+    await page.evaluate(()=>{
+      Object.defineProperty(document,'hidden',{configurable:true,value:true});
+      document.dispatchEvent(new Event('visibilitychange'));
+      delete document.hidden;
+    });
+  } finally { release(); hold=null; }
+  await idle();
+  assert.equal(await limits.textContent(),'');
+  assert.equal(latest().lockWrites,2);
+  console.log('PASS 限时试用与恢复，角色交叉、频段子集、NR SSB+PCI 0、未知锁拒绝、系统选网 EARFCN 0、远程拒绝，替身基带');
   assert(events.every(e=>e.method==='POST'));
   assert.deepEqual(errors,[]);
   console.log('PASS 30 秒验证二次确认、取消、冲突、仅恢复、迟到回执隔离，电话服务为替身');

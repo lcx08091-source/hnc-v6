@@ -167,7 +167,8 @@ async function inspect(page, file, width) {
           await page.locator('#sheet.show '+selector).waitFor({timeout:5000});
           if (tool==='radio') {
             await page.locator(selector+' .badge').waitFor({state:'visible',timeout:3000});
-            assert.match(await page.locator(selector).innerText(),/锁定未开放/);
+            assert.match(await page.locator(selector).innerText(),/频段.*频点.*PCI 诊断[\s\S]*只读/);
+            assert.equal(await page.locator('#radio-limits:visible').count(),0,'demo must not offer live lock controls');
           }
           await fit('#sheet, #sheet-body',ctx+' '+tool);
           await close();

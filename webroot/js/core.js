@@ -762,14 +762,22 @@ function splitShellBody(str) {
   return chunks;
 }
 function curlCmd(method, path, bodyStr, sec, maxTime, bodyFile) {
-  var c = 'curl -g -sS --connect-timeout 1 --max-time ' + (maxTime || 6) + " -w '\\n__HNC_HTTP__%{http_code}'";
+  var runner = 'curl', cfg = '';
+  var c = ' -g -sS --connect-timeout 1 --max-time ' + (maxTime || 6) + " -w '\\n__HNC_HTTP__%{http_code}'";
+  // Keep the HNC ticket, channel and PCI out of curl's argv. The local
+  // manager is still trusted to handle the command. No temporary file.
+  if (method === 'POST' && (path === '/api/radio/lock' || path === '/api/radio/preference') && !bodyFile) {
+    cfg = 'data-raw = ' + JSON.stringify(bodyStr || '{}') + '\n';
+    if (sec) cfg += 'header = ' + JSON.stringify('X-HNC-Local-Admin: ' + sec) + '\n';
+    runner = "printf '%s' " + sq(cfg) + " | curl -q --noproxy '*' --config -";
+  }
   if (method === 'POST') {
     c += ' -X POST -H ' + sq('Content-Type: application/json') + ' -H ' + sq('X-HNC-CSRF: 1');
     if (bodyFile) c += ' --data-binary @' + sq(bodyFile);
-    else c += ' --data-raw ' + sq(bodyStr || '{}');
+    else if (!cfg) c += ' --data-raw ' + sq(bodyStr || '{}');
   }
-  if (sec) c += ' -H ' + sq('X-HNC-Local-Admin: ' + sec);
-  return c + ' -H ' + sq('Cache-Control: no-cache') + ' ' + sq(API_BASE + path);
+  if (sec && !cfg) c += ' -H ' + sq('X-HNC-Local-Admin: ' + sec);
+  return runner + c + ' -H ' + sq('Cache-Control: no-cache') + ' ' + sq(API_BASE + path);
 }
 function ksuBridge(method, path, body, sec, opt) {
   var bodyStr = method === 'POST' ? JSON.stringify(body || {}) : '';
@@ -823,6 +831,7 @@ function bridgeReq(method, path, body, opt, retried) {
       var raw = r.err || '';
       if (r.code === 7 || /failed to connect|connection refused|port \d+ after/i.test(raw)) throw HttpError('后端未就绪 · hnc_httpd 没有在运行', 0);
       if (r.code === 28 || /timed out|timeout/i.test(raw)) throw HttpError('后端无响应 · 超时', 0);
+      if (path.indexOf('/api/radio/') === 0) throw HttpError('蜂窝服务桥接未完成，请核对本机状态', 0);
       throw HttpError('桥接失败 exit=' + r.code + (raw ? ' ' + raw.slice(0, 80) : ''), 0);
     }
     var marker = /\r?\n__HNC_HTTP__(\d{3})\s*$/.exec(r.out);

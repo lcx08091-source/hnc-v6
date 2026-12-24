@@ -364,6 +364,253 @@
     }
     return html + note('中位数 ' + q.p50_ms + ' ms · P90 ' + q.p90_ms + ' ms') + note(q.comparison);
   }
+  // Offered capabilities belong to one logical slot and one backend. Keep
+  // targets and tickets only in this sheet. There is never a second write
+  // on a timeout or a silent fallback from the modem to system selection.
+  function lockPanel(box, env) {
+    var epoch = 0, offer, timer, active, intent, subscriber, available = [];
+    var labels = { lte: '4G 频段', nr: '5G 频段', sa: '5G SA 频段', nsa: '5G NSA 频段',
+      lte_channel: '4G 频点', nr_channel: '5G 频点', lte_pci: '4G 频点 + PCI', nr_pci: '5G 频点 + PCI' };
+    function reset() {
+      epoch++; clearInterval(timer); active = offer = intent = null; available = [];
+      box.textContent = ''; box.hidden = true;
+    }
+    function title(right) {
+      return '<h4>频段、频点与 PCI' + (right ? '<span>' + esc(right) + '</span>' : '') + '</h4>';
+    }
+    function controls(p) {
+      reset();
+      if (p.lock) {
+        if (p.state !== 'readonly' || p.can_trial || p.can_keep || p.can_restore || p.cards) throw Error('试用状态冲突');
+        result(p.lock); return;
+      }
+      if (!p.cards || p.state !== 'ready') return;
+      available = p.cards.slots.filter(function (s) { return s.known && s.token; }).map(function (s) { return s.slot; });
+      if (!available.length) return;
+      chooseCard();
+    }
+    function chooseCard() {
+      box.hidden = false;
+      box.innerHTML = title('限时试用') + note('先核对可用能力。不会切网，无需定位。') +
+        group(available.map(function (n) { return button('lock-probe-' + n, '核对卡 ' + n); }).join(''));
+    }
+    function action(name, text, main) { return button('lock-' + name, text, main); }
+    function heading(v) { return card(v.slot) + ' · ' + (v.backend === 'qmi' ? '高通' : '系统选网'); }
+    function known(v) { return validSlot(v.slot) && (v.backend === 'qmi' || v.backend === 'android'); }
+    function validToken(v) { return typeof v.token === 'string' && /^[a-f0-9]{32}$/.test(v.token); }
+    function checkBands(arr, max) {
+      if (!Array.isArray(arr) || arr.some(function (b, i) {
+        return !Number.isInteger(b) || b < 1 || b > max || (i && b <= arr[i - 1]);
+      })) throw Error('频段列表不完整');
+      return arr;
+    }
+    function invalid() { throw Error('试用状态无法核对，请刷新。'); }
+    function choices(v) {
+      var o = v.options, a = v.ranges, f = {}, reason = '';
+      if (!validToken(v) || !known(v) || (!!o === !!a)) invalid();
+      if (v.backend === 'qmi') {
+        if (!o || ['lte_state','nr_state'].some(function (k) { return ['empty','unknown'].indexOf(o[k]) < 0; }) ||
+            ['band_lte','band_sa','band_nsa','lte_cell','nr_cell','lte_full'].some(function (k) { return typeof o[k] !== 'boolean'; })) invalid();
+        checkBands(o.lte, 256); checkBands(o.sa, 512); checkBands(o.nsa, 512);
+        if (o.band_lte && o.lte.length > 1) f.lte = o.lte;
+        if (o.band_sa && o.sa.length > 1) f.sa = o.sa;
+        if (o.band_nsa && o.nsa.length > 1) f.nsa = o.nsa;
+        if (o.lte_cell && o.lte_state === 'empty' && o.lte.length) f.lte_pci = o.lte;
+        if (o.nr_cell && o.nr_state === 'empty' && o.sa.length) f.nr_channel = f.nr_pci = o.sa;
+        if (o.lte_state === 'unknown') reason += '4G 小区限制状态未知。';
+        if (o.nr_state === 'unknown') reason += '5G 锁状态未知，暂不能试用 5G 频点或 PCI。';
+      } else {
+        if (!a) invalid();
+        checkBands(a.lte, 256); checkBands(a.nr, 512);
+        if (a.lte.length > 1) f.lte = a.lte;
+        if (a.nr.length > 1) f.nr = a.nr;
+        if (a.lte.length) f.lte_channel = a.lte;
+        if (a.nr.length) f.nr_channel = a.nr;
+      }
+      if (!Object.keys(f).length) invalid();
+      subscriber = v.slot;
+      offer = { value: v, families: f };
+      box.innerHTML = title(heading(v)) + note(v.detail) +
+        '<div class="radio-preview radio-editor">' +
+        '<select class="selbox" id="radio-lock-family" aria-label="试用内容">' + Object.keys(f).map(function (k) {
+          return '<option value="' + k + '">' + labels[k] + '</option>';
+        }).join('') + '</select><div id="radio-lock-params"></div><div id="radio-lock-info" role="status" class="note"></div>' +
+        group(action('cancel', '返回') + action('review', '核对选择', true)) + '</div>' +
+        '<div id="radio-lock-confirmation"></div>' + note(reason) +
+        (o ? '<button id="radio-lock-android" type="button" class="linkish">核对系统选网范围</button>' : '');
+      $('#radio-lock-family').onchange = editor;
+      editor();
+    }
+    function param(name, label, size) {
+      return '<label>' + label + '<input id="radio-lock-' + name + '" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="' +
+        size + '" autocorrect="off" spellcheck="false" autocomplete="off"></label>';
+    }
+    function editor() {
+      var family = $('#radio-lock-family').value, bands = offer.families[family], html;
+      var lte = family.indexOf('lte') === 0, prefix = lte ? 'B' : 'n';
+      var nrCell = !lte && offer.value.backend === 'qmi';
+      if (family.indexOf('_') < 0) {
+        html = '<div class="radio-bands">' + bands.map(function (b) {
+          return '<button type="button" aria-pressed="true">' + prefix + b + '</button>';
+        }).join('') + '</div>';
+      } else {
+        html = '<div class="radio-inputs"><label>频段<select id="radio-lock-band">' + bands.map(function (b) {
+          return '<option value="' + b + '">' + prefix + b + '</option>';
+        }).join('') + '</select></label>' + param('channel', lte ? '下行 EARFCN' : nrCell ? 'SSB NR-ARFCN' : '下行 NR-ARFCN', 7) +
+          (nrCell ? '<label>子载波间隔<select id="radio-lock-scs"><option value="">请选择</option>' +
+            [15,30,120,240].map(function (n) { return '<option value="' + n + '">' + n + ' kHz</option>'; }).join('') + '</select></label>' : '') +
+          (family.indexOf('_pci') >= 0 ? param('pci', 'PCI · 0–' + (lte ? '503' : '1007'), 4) : '') + '</div>' +
+          (nrCell ? note('请填写同步信号块的频点，不能用载波中心频点代替。') : '') +
+          (lte && offer.value.options && !offer.value.options.lte_full ? note('仅支持能用 16 位唯一核对的下行频点。') : '');
+      }
+      var params = $('#radio-lock-params');
+      params.innerHTML = html;
+      params.oninput = params.onchange = describe;
+      describe();
+    }
+    function kept() {
+      return Array.prototype.map.call(box.querySelectorAll('.radio-bands [aria-pressed="true"]'), function (b) {
+        return Number(b.textContent.slice(1));
+      });
+    }
+    function describe() {
+      var grid = box.querySelector('.radio-bands');
+      $('#radio-lock-info').textContent = grid ? '保留 ' + kept().length + ' / ' + grid.childElementCount + ' 个频段 · 点选排除' :
+        '只在本机输入。频点与 PCI 可能透露位置。';
+    }
+    function numeric(field, max) {
+      var v = $('#radio-lock-' + field).value;
+      if (!/^(0|[1-9]\d*)$/.test(v) || Number(v) > max) throw Error('请填写完整的整数参数并检查范围。');
+      return Number(v);
+    }
+    function review() {
+      var family = $('#radio-lock-family').value, bands = offer.families[family], qmi = offer.value.backend === 'qmi';
+      if (!bands) return;
+      var b = { op: 'apply', token: offer.value.token, slot: subscriber, family: family };
+      var lte = family.indexOf('lte') === 0, text, prefix = lte ? 'B' : 'n';
+      try {
+        if (family.indexOf('_') < 0) {
+          b.bands = kept();
+          if (!b.bands.length || b.bands.length >= bands.length) throw Error('请至少保留一个频段，并排除一个频段。');
+          text = '仅保留 ' + b.bands.map(function (n) { return prefix + n; }).join('、');
+        } else {
+          b.band = numeric('band', lte ? 256 : 512);
+          b.channel = numeric('channel', lte ? 262143 : 3279165);
+          if (bands.indexOf(b.band) < 0 || !lte && !b.channel) throw Error('请检查频段与频点。');
+          text = prefix + b.band + ' · ' + (lte ? 'EARFCN ' : qmi ? 'SSB ' : 'NR-ARFCN ') + b.channel;
+          if (qmi && !lte) {
+            b.scs = numeric('scs', 240);
+            if ([15,30,120,240].indexOf(b.scs) < 0) throw Error('请选择子载波间隔。');
+            text += ' · ' + b.scs + ' kHz';
+          }
+          if (family.indexOf('_pci') >= 0) {
+            b.pci = numeric('pci', lte ? 503 : 1007);
+            text += ' · PCI ' + b.pci;
+          }
+        }
+      } catch (e) { $('#radio-lock-info').textContent = e.message; return; }
+      intent = b;
+      box.querySelector('.radio-editor').hidden = true;
+      var switcher = $('#radio-lock-android');
+      if (switcher) switcher.hidden = true;
+      $('#radio-lock-confirmation').innerHTML = '<strong>' + card(subscriber) + ' · ' + labels[family] + '</strong>' +
+        note(text) + note('可能断网。请保持原卡，不要通话、重启或同时调网。约 60 秒后自动尝试恢复，失败时请回到这里核对。') +
+        (b.pci !== undefined ? note('同一频点的 PCI 可能重复，不能唯一识别基站。') : '') +
+        group(action('edit', '修改') + action('apply', '确认试用', true));
+      $('#radio-lock-apply').scrollIntoView({block:'nearest'});
+    }
+    function result(v) {
+      clearInterval(timer); active = offer = intent = null;
+      if (!v || typeof v.detail !== 'string') invalid();
+      box.hidden = false;
+      if (v.state === 'ready') { choices(v); return; }
+      if (v.state === 'trial' || v.state === 'recovering') {
+        if (!known(v) || !validToken(v) || !Object.prototype.hasOwnProperty.call(labels,v.family) ||
+            (v.state === 'trial' && (!Number.isInteger(v.seconds) || v.seconds < 1 || v.seconds > 1800))) invalid();
+        active = v;
+        env.invalidate(true);
+        box.innerHTML = title(heading(v)) + '<strong>' + labels[v.family] + '</strong>' + note(v.detail) +
+          '<div class="note" id="radio-lock-left" role="status"></div>' +
+          group((v.state === 'trial' && v.can_extend === true ? action('extend','延至 30 分钟') : action('state','重新核对')) +
+            action('restore','立即恢复',true));
+        if (v.state === 'trial') {
+          var end = Date.now() + v.seconds * 1000;
+          function tick() {
+            if (active !== v || document.hidden) return;
+            var n = Math.ceil((end - Date.now()) / 1000);
+            $('#radio-lock-left').textContent = n > 0 ? '约 ' + (n > 90 ? Math.ceil(n / 60) + ' 分钟' : n + ' 秒') + '后尝试恢复' : '正在核对恢复结果…';
+            if (n <= 0 && !env.busy()) { clearInterval(timer); request({op:'state'}); }
+          }
+          timer = setInterval(tick, 1000); tick();
+        }
+        return;
+      }
+      if (['idle','unavailable','conflict','restored'].indexOf(v.state)<0 || v.token) invalid();
+      var canSwitch = v.state === 'unavailable' && v.backend === 'qmi' && validSlot(v.slot);
+      if (canSwitch) subscriber = v.slot;
+      box.innerHTML = title(known(v) ? heading(v) : '') + note(v.detail || '当前没有待恢复的试用。') +
+        group((canSwitch ? action('android','系统选网') : '') + action('cancel','返回选卡'));
+    }
+    function request(body) {
+      if (env.busy() || document.hidden || hncControlBlocked()) return;
+      var seq = ++epoch, op = body.op;
+      var write = op === 'apply' || op === 'extend' || op === 'restore';
+      active = offer = intent = null;
+      clearInterval(timer);
+      env.begin(write);
+      if (write) { available = []; env.invalidate(false); }
+      box.hidden = false;
+      box.innerHTML = title('') + '<div class="note" role="status">' +
+        (op === 'probe' ? '正在核对卡槽和可用范围…' : op === 'restore' ? '正在核对原卡和原策略…' : '正在核对网络设置…') + '</div>';
+      function live() { return seq === epoch && !document.hidden && !env.closed(); }
+      function failure(e) {
+        if (!live()) return;
+        if (e && e.status === 409 && e.body && e.body.lock && ['recovering','conflict','restored','trial'].indexOf(e.body.lock.state) >= 0) {
+          try { result(e.body.lock); return; } catch (_) {}
+        }
+        var msg = write ? '未能核对操作结果。请核对本机试用状态，勿重复写入。' : '未能读取当前状态，请稍后再试。';
+        if (e && e.status === 403) msg = '仅限热点手机本机。';
+        else if (e && e.status === 429) msg = '刚刚核对过此通道，请稍后再试。';
+        else if (e && e.status === 409) msg = '状态已变化或有其他任务进行中，请重新核对。';
+        box.innerHTML = title('') + note(msg) +
+          group((op === 'probe' ? '' : action('state','核对试用')) + action('cancel','返回选卡'));
+      }
+      api.post('/api/radio/lock', body, {maxTime:36,timeout:39000}).then(function (r) {
+        if (!live()) return;
+        if (!r || r.ok !== true || !r.lock ||
+            op === 'probe' && r.lock.state === 'ready' && (r.lock.slot !== body.slot || body.backend && body.backend !== r.lock.backend) ||
+            op === 'apply' && (r.lock.slot !== body.slot || r.lock.family !== body.family || r.lock.state !== 'trial') ||
+            op === 'restore' && r.lock.state !== 'restored') invalid();
+        result(r.lock);
+      }).catch(failure).then(function () { if (!env.closed()) env.end(); });
+    }
+    function click(b) {
+      var op = b.id.slice('radio-lock-'.length);
+      if (b.parentNode.classList.contains('radio-bands')) {
+        var selected = b.getAttribute('aria-pressed') === 'true';
+        if (selected && kept().length <= 1) { $('#radio-lock-info').textContent = '请至少保留一个频段。'; return; }
+        b.setAttribute('aria-pressed', String(!selected)); describe();
+      } else if (op === 'probe-1' || op === 'probe-2') {
+        var n = op === 'probe-1' ? 1 : 2;
+        if (available.indexOf(n) >= 0) request({op:'probe',slot:n});
+      } else if (op === 'cancel') {
+        active = offer = intent = null;
+        if (available.length) chooseCard(); else env.refresh();
+      } else if (op === 'android') {
+        if (validSlot(subscriber)) request({op:'probe',backend:'android',slot:subscriber});
+      } else if (op === 'review' && offer) review();
+      else if (op === 'edit' && intent) {
+        intent = null; $('#radio-lock-confirmation').textContent = '';
+        box.querySelector('.radio-editor').hidden = false;
+        if ($('#radio-lock-android')) $('#radio-lock-android').hidden = false;
+      } else if (op === 'apply' && intent) request(intent);
+      else if (op === 'state') request({op:'state'});
+      else if ((op === 'restore' || op === 'extend') && active) request({op:op,token:active.token});
+    }
+    return { reset:reset, fromPreference:controls, click: click };
+  }
+
+
   window.HNCRadio = function () {
     var closed = false, pending = '', preference = null, choice = null, timer, deadline;
     var survey = null;
@@ -392,9 +639,10 @@
       '<section class="tool-block"><h4>4G / 5G 偏好</h4><div id="radio-pref"></div>' +
       group(button('state', '刷新偏好') + button('check', '核对双卡偏好')) +
       '<div id="radio-prompt"></div></section>' +
+      '<section class="tool-block" id="radio-limits" hidden></section>' +
       '<section class="tool-block"><h4>小区与信号</h4>' +
-      '<details class="radio-lock"><summary>频段 · 频点 · PCI · 小区 <span class="badge b-gray">锁定未开放</span></summary>' +
-      note('锁频段、锁频点和锁 PCI 仍需验证写入、驻留与恢复。不同小区可能使用相同 PCI。') +
+      '<details class="radio-lock"><summary>频段 · 频点 · PCI 诊断 <span class="badge b-gray">只读</span></summary>' +
+      note('此处仅作诊断。锁频段、锁频点和锁 PCI 的试用选项取决于本机核对结果。') +
       group(button('capabilities', '核对制式与频段')) +
       '<div id="radio-cells-action" hidden>' + note('读取邻区需要定位权限。仅在本机显示摘要，不展示频点或 PCI。') +
       group(button('modem', '高通邻区摘要')) + '</div><div id="radio-caps"></div></details>' +
@@ -409,7 +657,8 @@
     { kind: 'radio', tall: true, onClose: function () {
       closed = true;
       document.removeEventListener('visibilitychange', visibility);
-      window.removeEventListener('pagehide', cancelSurvey);
+      window.removeEventListener('pagehide', hidePage);
+      if (limits) limits.reset();
       cancelSurvey(); clear(); forgetComparison();
       if (root) root.textContent = '';
     } });
@@ -417,9 +666,26 @@
     var observed = $('#radio-observation'), measured = $('#radio-latency'), check = $('#radio-check'), sampleSlot;
     var scanPrompt = $('#radio-scan-prompt'), caps = $('#radio-caps'), readEpoch = 0;
     var cellsAction = $('#radio-cells-action');
+    var limitBox = $('#radio-limits');
+    var limits = lockPanel(limitBox, {
+      busy: function () { return root.getAttribute('aria-busy') === 'true'; },
+      closed: function () { return closed; },
+      begin: function () {
+        status.textContent = ''; prompt.textContent = ''; scanPrompt.textContent = '';
+        pending = ''; choice = null; busy(true);
+      },
+      invalidate: function (trial) {
+        clear(); clearSamples(); forgetComparison();
+        pref.textContent = trial ? '下方试用结束后可调整 5G。点「刷新偏好」核对试用状态。' : '请刷新偏好后再调整 5G。';
+      },
+      end: function () { busy(false); },
+      refresh: function () { send('state'); }
+    });
+    function hidePage() { limits.reset(); cancelSurvey(); }
     function visibility() {
       if (document.hidden) {
-        readEpoch++;
+        if (!limitBox.hidden && !preference) pref.textContent = '请点「刷新偏好」查看试用和恢复状态。';
+        readEpoch++; limits.reset();
         caps.textContent = ''; cellsAction.hidden = true;
         cancelSurvey();
         scanPrompt.textContent = '';
@@ -430,7 +696,7 @@
       }
     }
     document.addEventListener('visibilitychange', visibility);
-    window.addEventListener('pagehide', cancelSurvey);
+    window.addEventListener('pagehide', hidePage);
     function clearSamples() {
       observed.innerHTML = observationHint;
       measured.textContent = '';
@@ -451,7 +717,7 @@
     $('#radio-back').onclick = signalSheet;
     function busy(on) {
       root.setAttribute('aria-busy', String(on));
-      Array.prototype.forEach.call(root.querySelectorAll('button'), function (b) { b.disabled = on; });
+      Array.prototype.forEach.call(root.querySelectorAll('button,select,input'), function (b) { b.disabled = on; });
     }
     function cancelSurvey() {
       var job = survey;
@@ -501,6 +767,10 @@
     function showPreference(p, op) {
       if (!p || typeof p.state !== 'string' || typeof p.detail !== 'string' || typeof p.known !== 'boolean' ||
           (p.known && (!validSlot(p.slot) || typeof p.nr_allowed !== 'boolean'))) throw Error('偏好读数不完整');
+      if (p.lock) {
+        if (p.slot !== p.lock.slot) throw Error('恢复卡槽未确认');
+        limits.fromPreference(p); return;
+      }
       var checked = op === 'check', token = typeof p.token === 'string' && p.token.length > 0 && p.token.length <= 256;
       // A denied typed check carries a reason and retry actions, no slot
       // snapshot or write permission. Keep malformed success replies fatal.
@@ -553,6 +823,7 @@
       preference = p;
       check.hidden = !!p.cards || p.can_check !== true || p.state === 'trial' || p.state === 'recovering';
       pref.innerHTML = html;
+      limits.fromPreference(p);
       if (p.state === 'trial' && p.seconds > 0) {
         var counter = document.createElement('div');
         counter.className = 'note'; pref.appendChild(counter);
@@ -590,6 +861,7 @@
       var previous = preference;
       // 跳系统设置或写偏好后，即使回执丢失也不能沿用操作前的测量结果。
       if (!read) {
+        limits.reset();
         if (op === 'settings') {
           rememberSlots(previous);
           previous = null;
@@ -623,7 +895,7 @@
           cellsAction.hidden = !(bands && bands.clients && bands.clients.some(function (v) { return v.binding === 'observed'; }));
         }
         else {
-          if (r.preference && r.preference.cards && (document.hidden || epoch !== readEpoch)) {
+          if (r.preference && (r.preference.cards || r.preference.lock) && (document.hidden || epoch !== readEpoch)) {
             status.textContent = '已离开页面，请刷新核对卡槽。'; return;
           }
           showPreference(r.preference, op);
@@ -643,6 +915,7 @@
       var b = event.target.closest('button');
       if (!closed && b && b.id === 'radio-stop') { cancelSurvey(); return; }
       if (!b || closed || hncControlBlocked() || root.getAttribute('aria-busy') === 'true') return;
+      if (limitBox.contains(b)) { if (!document.hidden) limits.click(b); return; }
       var op = b.id.slice(6);
       if (op === 'start-scan' && pending === 'scan') { startSurvey('scan'); return; }
       scanPrompt.textContent = '';
