@@ -71,11 +71,6 @@ guest_ok() {
   fi
 }
 guest_ok
-device root
-timeout 90 adb -s emulator-5578 wait-for-device
-our_avd
-guest_ok
-[[ $(device shell id -u) == 0 ]]
 ready() {
   [[ $(device shell getprop sys.boot_completed) == 1 ]] &&
   [[ $(device shell service check phone) == 'Service phone: found' ]] &&
@@ -91,6 +86,26 @@ until ready; do
   sleep 4
 done
 echo "API $api boot complete, phone and isub available"
+# Early boot switches adbd transports. Only request root on the same fully
+# booted AVD. An adbd restart can close the socket before returning a status.
+# Never repeat the root request or run HNC unless the UID is actually zero.
+our_avd
+guest_ok
+if ! device root; then
+  echo "adb root disconnected; checking the restarted daemon's identity" >&2
+fi
+timeout 90 adb -s emulator-5578 wait-for-device
+deadline=$((SECONDS+30))
+until [[ $(device shell id -u) == 0 ]]; do
+  if ! kill -0 "$pid" || (( SECONDS >= deadline )); then
+    echo "Guest adbd did not become root" >&2
+    exit 4
+  fi
+  sleep 1
+done
+our_avd
+guest_ok
+ready
 # Wait for the first virtual SIM to finish loading. Do not extend HNC timeouts.
 deadline=$((SECONDS+90))
 until device shell getprop gsm.sim.state | grep -qE '^(LOADED|READY)(,|$)'; do
