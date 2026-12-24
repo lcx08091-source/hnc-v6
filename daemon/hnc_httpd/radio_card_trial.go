@@ -62,11 +62,10 @@ func (c *radioTrialController) startCard(ctx context.Context, token string, enab
 		other = "-"
 	}
 	result := c.bridge(ctx, fmt.Sprintf("SET %d %s %d %d %s %d", p.Slot, p.ID, p.Before, p.Target, other, p.PeerBefore))
-	switch result {
-	case "CALL", "LOCKED", "AMBIGUOUS", "MASK_INVALID", "CHANGED", "VOLATILE", "INVALID":
-		// These fixed replies are produced only before calling the setter.
+	if cardNotSent(result) {
 		return c.finish("conflict", cardReason(result)+" 未发起写入。", radioReading{}), nil
-	case "ACK":
+	}
+	if result == "ACK" {
 		// A successful Binder call does not guarantee that USER has changed.
 		if ctx.Err() == nil {
 			return c.inspectCards(ctx, false), nil

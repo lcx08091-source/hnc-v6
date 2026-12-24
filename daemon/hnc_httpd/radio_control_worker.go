@@ -37,13 +37,13 @@ func radioControlWorker() int {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if radioPlatform(ctx, androidRadioCmd) != "qualcomm" {
-		return 1
+		return emitControlResult(qmibands.ControlResult{State: qmibands.Missing, NotSent: true})
 	}
 	// The verified GW→logical routing applies to a single modem DSDS or
 	// single-SIM installation, never to two active modems or a third stack.
 	mode, err := androidRadioCmd(ctx, "getprop", "persist.radio.multisim.config")
 	if err != nil || !knownModemMode(mode) {
-		return 1
+		return emitControlResult(qmibands.ControlResult{State: qmibands.Ambiguous, NotSent: true})
 	}
 	if job.Op != "probe" {
 		c := newRadioTrialController("/data/local/hnc")
@@ -101,7 +101,7 @@ func (c *radioTrialController) workerOwns(ctx context.Context, j qmibands.Contro
 }
 
 func androidModem(ctx context.Context, job qmibands.ControlJob) qmibands.ControlResult {
-	fail := qmibands.ControlResult{State: qmibands.Unavailable}
+	fail := qmibands.ControlResult{State: qmibands.Unavailable, NotSent: true}
 	if runtime.GOOS != "android" || os.Geteuid() != 0 {
 		return fail
 	}
@@ -118,9 +118,13 @@ func androidModem(ctx context.Context, job qmibands.ControlJob) qmibands.Control
 	cmd.Stdin = bytes.NewReader(raw)
 	out, over, err := captureRadioChild(hard, cmd, modemPipeLimit)
 	defer clear(out)
+	// A canceled Start is conclusive. Once the child exists, only a
+	// validated response can distinguish early refusal from a lost SET.
+	fail.NotSent = cmd.Process == nil
 	var v qmibands.ControlResult
 	if hard.Err() != nil {
-		return qmibands.ControlResult{State: qmibands.Timeout}
+		fail.State = qmibands.Timeout
+		return fail
 	}
 	if err != nil || over || json.Unmarshal(out, &v, json.RejectUnknownMembers(true)) != nil || !v.Valid() ||
 		job.Op == "probe" && v.Sent || v.State == qmibands.Observed && (job.Op != "probe") != v.Ack {

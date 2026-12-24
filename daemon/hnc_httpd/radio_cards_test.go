@@ -356,6 +356,44 @@ func TestRadioCardsRejectStale(t *testing.T) {
 	}
 }
 
+func TestRadioCardsFailedPreflightAndLostReply(t *testing.T) {
+	for _, result := range []string{"NOT_SENT DENIED", "NOT_SENT UNAVAILABLE", "UNAVAILABLE", "TIMEOUT"} {
+		t.Run(result, func(t *testing.T) {
+			p := testPhone(t)
+			s := p.server()
+			ticket := selectedTicket(t, s, 1)
+			before := p.masks
+			dispatched := !strings.HasPrefix(result, "NOT_SENT ")
+			seen := false
+			p.intercept = func(line string) string {
+				if !strings.HasPrefix(line, "SET ") {
+					return ""
+				}
+				seen = true
+				// The same readback can be a foreign change before dispatch
+				// or a committed SET whose reply did not arrive.
+				p.masks[0] ^= radioNR
+				return result
+			}
+			want := "conflict"
+			if dispatched {
+				want = "restored"
+			}
+			trialOp(t, s, "disable_nr", ticket, want)
+			if !seen || s.radioTrial.trial != nil || p.masks[1] != before[1] {
+				t.Fatal("unexpected trial state")
+			}
+			if dispatched {
+				if p.masks != before || len(p.writes) != 1 || !strings.HasPrefix(p.writes[0], "RESTORE 1 ") {
+					t.Fatal("missing compensation")
+				}
+			} else if len(p.writes) != 0 || p.masks[0] != before[0]^radioNR {
+				t.Fatal("overwrote an external change")
+			}
+		})
+	}
+}
+
 func TestRadioCardsFrames(t *testing.T) {
 	p := testPhone(t)
 	valid := p.run(t.Context(), "READ")

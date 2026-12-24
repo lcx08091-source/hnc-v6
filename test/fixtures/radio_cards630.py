@@ -311,7 +311,7 @@ def run(tmp):
     back = f"RESTORE 1 {first} 4103 528391"
     w1, w2 = "W1/0/4103", "W2/0/528391"
     count = 0
-    def check(request, expected, *options, write="", raw=False, argv=()):
+    def check(request, expected, *options, write="", raw=False, argv=(), malformed=False):
         nonlocal count
         count += 1
         row = request if raw else request + "\n"
@@ -319,6 +319,12 @@ def run(tmp):
                "io.hnc.applabel.RadioCards", *argv]
         result = subprocess.run(cmd, input=row, encoding="utf-8", capture_output=True, timeout=6)
         got = result.returncode, result.stdout, result.stderr
+        # A parsed write which never reached the fake setter must say so.
+        # In particular identical permission/transport errors before and
+        # after the setter carry different evidence about ownership.
+        if (request.startswith(("SET ", "RESTORE ", "RANGE_SET ", "RANGE_RESTORE "))
+                and not write and "uid=2000" not in options and expected != "INVALID" and not malformed):
+            expected = "NOT_SENT " + expected
         want = (0 if expected.startswith(("CARDS ", "MAP ", "RANGES ")) or expected == "ACK" else 1,
                 expected + "\n", write)
         if got != want:
@@ -371,6 +377,9 @@ def run(tmp):
     check(read_ranges, "RANGE_FRAMEWORK", "table=noPackage")
     check("CHECK_" + read_ranges, "RANGE_STATE", "table=throw")
     check(narrow, "RANGE_STATE", "table=throw")
+    check(narrow, "RANGE_FRAMEWORK", "table=noPackage")
+    check(narrow, "UNAVAILABLE", "table=null")
+    check(narrow, "DENIED", "table=denied")
     check(read_ranges, "DENIED", "table=denied")
     for table in ("bad", "unsupported", "nullitem", "negative", "zero", "nullbands",
                   "emptybands", "hidl", "many", "manyChannels", "dup", "dupband", "dupchannel"):
@@ -509,6 +518,7 @@ def run(tmp):
         check("READ", slots.replace(a, "MASK_INVALID"), f"first={value}")
     for cause in ("binderDenied", "subDenied", "getDenied"):
         check("READ", "DENIED", f"fault={cause}")
+        check(drop, "DENIED", f"fault={cause}")
     for service in ("isub", "phone"):
         check("READ", "UNAVAILABLE", "fault=missing-" + service)
     for sdk in (29, 30):
@@ -582,9 +592,9 @@ def run(tmp):
                   drop.replace("528391", "0528391"), drop.replace(other, first), back + " - 0",
                   "READ ", "SET", "CHECK 1", drop.replace("4103", "-1")):
         check(frame, "INVALID")
-    check(drop.replace("528391", "2097152"), "MASK_INVALID")
-    check(drop.replace("528391", "528390"), "MASK_INVALID")
-    check(f"SET 1 {first} 524295 7 - 0", "MASK_INVALID")
+    check(drop.replace("528391", "2097152"), "MASK_INVALID", malformed=True)
+    check(drop.replace("528391", "528390"), "MASK_INVALID", malformed=True)
+    check(f"SET 1 {first} 524295 7 - 0", "MASK_INVALID", malformed=True)
     check("READ", "INVALID", argv=("READ",))
 
     root = tmp / "arrays"

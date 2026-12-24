@@ -397,12 +397,8 @@ func (c *radioTrialController) sendLock(ctx context.Context, p *radioPending, re
 		op, before, after = "RANGE_RESTORE", restore.raw, before
 	}
 	answer := c.bridge(ctx, fmt.Sprintf("%s %d %s %s %s", op, p.Slot, p.ID, before, after))
-	switch answer {
-	case "ACK":
+	if answer == "ACK" {
 		return true, false, ""
-	case "CALL", "LOCKED", "AMBIGUOUS", "CHANGED", "MASK_INVALID", "VOLATILE", "EMPTY", "INVALID":
-		return false, true, cardReason(answer)
-	default:
-		return false, false, cardReason(answer)
 	}
+	return false, cardNotSent(answer), cardReason(answer)
 }

@@ -286,8 +286,13 @@ func TestRadioModemNoPlatformCommandOnHost(t *testing.T) {
 }
 
 func TestRadioModemRefusalDoesNotOwnEqualExternalTarget(t *testing.T) {
-	for _, backend := range []string{"qmi", "android"} {
-		t.Run(backend, func(t *testing.T) {
+	for _, tc := range []struct{ backend, refusal string }{
+		{"qmi", ""}, {"qmi", "no-start"}, {"android", ""},
+		{"android", "RANGE_STATE"}, {"android", "RANGE_FRAMEWORK"},
+		{"android", "NOT_SENT UNAVAILABLE"}, {"android", "NOT_SENT DENIED"},
+	} {
+		backend := tc.backend
+		t.Run(strings.TrimSpace(backend+" "+tc.refusal), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				r := testModem(t)
 				s := r.server()
@@ -304,8 +309,29 @@ func TestRadioModemRefusalDoesNotOwnEqualExternalTarget(t *testing.T) {
 					r.ranges[1] = "1:1,2:-;3:1:-;6:41,78:-"
 				}
 				expected, hal := r.now, r.ranges
+				called := tc.refusal == ""
+				if tc.refusal == "no-start" {
+					s.radioTrial.modem.run = func(ctx context.Context, j qmibands.ControlJob) qmibands.ControlResult {
+						if j.Op != "apply" {
+							return r.run(ctx, j)
+						}
+						called = true
+						// A canceled context cannot start a worker, even on Android.
+						canceled, cancel := context.WithCancel(ctx)
+						cancel()
+						return androidModem(canceled, j)
+					}
+				} else if tc.refusal != "" {
+					s.radioTrial.bridge = func(ctx context.Context, line string) string {
+						if strings.HasPrefix(line, "RANGE_SET ") {
+							called = true
+							return tc.refusal
+						}
+						return r.bridge(ctx, line)
+					}
+				}
 				result := lockPost(t, h, body, 409)
-				if result.State != "conflict" || s.radioTrial.trial != nil || len(r.writes) != 0 || !r.now.Same(expected) || r.ranges != hal {
+				if !called || result.State != "conflict" || s.radioTrial.trial != nil || len(r.writes) != 0 || !r.now.Same(expected) || r.ranges != hal {
 					t.Fatal("adopted a foreign change", result, r.writes)
 				}
 			})

@@ -137,8 +137,13 @@ func parseCardMap(line string) (cardMap, bool) {
 }
 
 func (c *radioTrialController) androidCards(parent context.Context, line string) string {
+	writing := strings.HasPrefix(line, "SET ") || strings.HasPrefix(line, "RESTORE ") ||
+		strings.HasPrefix(line, "RANGE_SET ") || strings.HasPrefix(line, "RANGE_RESTORE ")
 	dex := filepath.Join(c.dir, "bin", "hnc_applabel.dex")
 	if runtime.GOOS != "android" || os.Geteuid() != 0 || !usbDexOK(dex) {
+		if writing {
+			return "NOT_SENT UNSUPPORTED"
+		}
 		return "UNSUPPORTED"
 	}
 	ctx, done := context.WithTimeout(parent, 4200*time.Millisecond)
@@ -153,6 +158,9 @@ func (c *radioTrialController) androidCards(parent context.Context, line string)
 		limit = 2056
 	}
 	b, over, err := captureRadioChild(ctx, cmd, limit)
+	if writing && cmd.Process == nil {
+		return "NOT_SENT UNAVAILABLE"
+	}
 	if ctx.Err() != nil {
 		return "TIMEOUT"
 	}
@@ -164,7 +172,11 @@ func (c *radioTrialController) androidCards(parent context.Context, line string)
 		return out
 	}
 	if onlyRadioExit(err, 1) {
-		switch out {
+		reason, refused := strings.CutPrefix(out, "NOT_SENT ")
+		if refused && !writing {
+			return "UNCONFIRMED"
+		}
+		switch reason {
 		case "DENIED", "CALL", "LOCKED", "LEGACY", "UNAVAILABLE", "AMBIGUOUS", "CHANGED", "MASK_INVALID", "UNSUPPORTED", "VOLATILE", "INVALID", "REJECTED", "TOPOLOGY", "TIMEOUT", "EMPTY", "RANGE_STATE", "RANGE_FRAMEWORK":
 			return out
 		}
@@ -172,8 +184,19 @@ func (c *radioTrialController) androidCards(parent context.Context, line string)
 	return "UNCONFIRMED"
 }
 
-func cardReason(code string) string {
+// Only the bridge can distinguish a failed GET from a failed SET if
+// both throw the same exception. Plain transport errors remain uncertain.
+// The unprefixed cases are fixed validation replies from older helpers.
+func cardNotSent(code string) bool {
 	switch code {
+	case "CALL", "LOCKED", "AMBIGUOUS", "CHANGED", "MASK_INVALID", "VOLATILE", "EMPTY", "INVALID", "RANGE_STATE", "RANGE_FRAMEWORK":
+		return true
+	}
+	return strings.HasPrefix(code, "NOT_SENT ")
+}
+
+func cardReason(code string) string {
+	switch strings.TrimPrefix(code, "NOT_SENT ") {
 	case "CALL":
 		return "正在通话，通话结束后再操作。"
 	case "LOCKED":

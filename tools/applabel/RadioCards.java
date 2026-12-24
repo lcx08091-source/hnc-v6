@@ -60,7 +60,8 @@ public final class RadioCards {
         return mask;
     }
 
-    private static final class Request {
+    static final class Request {
+        boolean dispatched;
         final boolean recovery, withMap, ranges;
         RadioRanges expectedRange, targetRange;
         int changedRan;
@@ -421,7 +422,7 @@ public final class RadioCards {
         if (current.wire.isEmpty()) throw new Stop("EMPTY");
         if (writer == null) return "RANGES " + current.wire;
         if (!current.wire.equals(request.expectedRange.wire)) throw new Stop("CHANGED");
-        return writer.send(selected.id, current, request.changedRan, request.targetRange);
+        return writer.send(selected.id, current, request);
     }
 
     private String execute(Request request) throws Exception {
@@ -473,6 +474,7 @@ public final class RadioCards {
         if (peer) second[1 - target].check(request.peer, request.peerMask);
         guard(request);
         long mask = request.recovery ? request.target : selected.mask ^ NR;
+        request.dispatched = true;
         boolean accepted = (Boolean)(setterPackage == null
                 ? setter.invoke(phone, selected.id, USER, mask)
                 : setter.invoke(phone, selected.id, USER, mask, setterPackage));
@@ -481,10 +483,11 @@ public final class RadioCards {
 
     public static void main(String[] args) {
         String result;
+        Request request = null;
         try {
             if (args.length != 0) throw new Stop("INVALID");
             if (android.os.Process.myUid() != 0) throw new Stop("DENIED");
-            Request request = new Request();
+            request = new Request();
             int api = Build.VERSION.SDK_INT;
             if (api == 29 || api == 30) throw new Stop("LEGACY");
             if (api < 31 || api > 37) throw new Stop("UNSUPPORTED");
@@ -499,6 +502,11 @@ public final class RadioCards {
                     || cause instanceof ClassNotFoundException) result = "UNSUPPORTED";
             else result = "UNAVAILABLE";
         }
+        // Distinguish an exception during the last GET from the exact same
+        // exception thrown after dispatch. Never infer ownership from a
+        // coincidental match when no setter was called.
+        if (request != null && request.index >= 0 && (!request.ranges || request.targetRange != null)
+                && !request.dispatched) result = "NOT_SENT " + result;
         byte[] line = (result + "\n").getBytes(StandardCharsets.US_ASCII);
         System.out.write(line, 0, line.length);
         System.out.flush();

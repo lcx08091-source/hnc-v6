@@ -187,10 +187,11 @@ final class RadioRanges {
             if (set.getReturnType() != void.class) throw new Stop("UNSUPPORTED");
         }
 
-        String send(int sub, RadioRanges current, int changed, RadioRanges target) throws Exception {
+        String send(int sub, RadioRanges current, RadioCards.Request request) throws Exception {
             // HAL replaces the entire table. Retain the order and original
             // objects of all other rows, even if canonicalization sorted them.
-            Row row = target.rows.get(changed);
+            int changed = request.changedRan;
+            Row row = request.targetRange.rows.get(changed);
             List<RadioAccessSpecifier> specs = new ArrayList<>();
             for (RadioAccessSpecifier spec : current.original) {
                 specs.add(spec.getRadioAccessNetwork() == changed
@@ -198,6 +199,7 @@ final class RadioRanges {
             }
             Reply reply = new Reply();
             if (bound.getSubscriptionId() != sub) throw new Stop("CHANGED");
+            request.dispatched = true;
             set.invoke(bound, specs, reply, reply);
             // CTS uses a 2 second callback budget. Lost callbacks are
             // inconclusive: never dispatch a second SET here.
