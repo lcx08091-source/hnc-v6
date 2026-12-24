@@ -129,7 +129,6 @@ func (b bandIntent) simulatedTarget(mirrorsLegacy bool) (trialSnapshot, error) {
 		return trialSnapshot{}, ErrBandSelection
 	}
 	profile := &s.Profiles[b.Client]
-	var mask []byte
 	switch b.Family {
 	case "lte":
 		if profile.HasLegacy {
@@ -145,23 +144,34 @@ func (b bandIntent) simulatedTarget(mirrorsLegacy bool) (trialSnapshot, error) {
 				}
 			}
 		}
+	case "sa", "nsa":
+	default:
+		return trialSnapshot{}, ErrBandSelection
+	}
+	narrowProfile(profile, b.Family, p.Removed)
+	return s, nil
+}
+
+func narrowProfile(profile *trialPolicy, family string, removed []int) {
+	var mask []byte
+	switch family {
+	case "lte":
 		mask = profile.LTE[:]
 	case "sa":
 		mask = profile.SA[:]
 	case "nsa":
 		mask = profile.NSA[:]
 	default:
-		return trialSnapshot{}, ErrBandSelection
+		return
 	}
 	// Clear only known hardware bands. Preserve reserved bits even within
 	// a modified byte, all other technology masks and the other subscription.
-	for _, band := range p.Removed {
+	for _, band := range removed {
 		i, bit := (band-1)/8, byte(1<<uint((band-1)%8))
 		mask[i] &^= bit
-		if b.Family == "lte" && profile.HasLegacy && legacyLTEBand(band) {
+		if family == "lte" && profile.HasLegacy && legacyLTEBand(band) {
 			// Expected readback only. No legacy SET is sent.
 			profile.Legacy[i] &^= bit
 		}
 	}
-	return s, nil
 }

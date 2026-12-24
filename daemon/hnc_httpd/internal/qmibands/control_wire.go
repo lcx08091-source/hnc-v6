@@ -1,0 +1,289 @@
+// SPDX-License-Identifier: GPL-3.0-only
+package qmibands
+
+import (
+	"context"
+	"encoding/binary"
+	"errors"
+	"time"
+)
+
+// A private pipe protocol, not the WebUI protocol. No op accepts message
+// numbers, TLV tags, device paths, shell text or arbitrary byte strings.
+type ControlJob struct {
+	Op     string
+	Plan   *ControlPlan `json:",omitempty"`
+	Target *CellInput   `json:",omitempty"`
+}
+
+type ControlResult struct {
+	State    State
+	Snapshot *ControlSnapshot `json:",omitempty"` // taken BEFORE any SET
+	Sent     bool
+	Ack      bool
+}
+
+func (r ControlResult) Valid() bool {
+	if !r.State.valid() || r.Ack && (!r.Sent || r.State != Observed) || r.Sent && !r.Ack && r.State == Observed {
+		return false
+	}
+	if r.Snapshot == nil {
+		return !r.Sent && r.State != Observed
+	}
+	return r.Snapshot.Valid()
+}
+
+const setPolicy uint16 = 0x0033
+
+func (j ControlJob) write() (uint16, []byte, error) {
+	p := j.Plan
+	if p == nil || !p.Valid() || j.Op != "apply" && j.Op != "restore" {
+		return 0, nil, errMalformed
+	}
+	if get := p.cellGET(); get != 0 {
+		if j.Op == "restore" {
+			if j.Target != nil {
+				return 0, nil, errMalformed
+			}
+			return cellClear(get)
+		}
+		g, err := p.goal(j.Target)
+		if err != nil {
+			return 0, nil, err
+		}
+		k, err := g.expectedKey(get, p.Base.LTE)
+		if err != nil || k != p.Key {
+			return 0, nil, errMalformed
+		}
+		return g.encode(false)
+	}
+	if j.Target != nil {
+		return 0, nil, errMalformed
+	}
+	snapshot := p.Base
+	if j.Op == "apply" {
+		snapshot, _ = p.desired()
+	}
+	b := snapshot.Profiles[p.Client-1]
+	// libqmi NAS 0x33: change duration POWER_CYCLE, followed by exactly
+	// one mask. No legacy LTE, mode, registration, PLMN or permanent SET.
+	var tag byte
+	var mask []byte
+	switch p.Family {
+	case "lte":
+		tag, mask = 0x24, b.LTE[:]
+	case "sa":
+		tag, mask = 0x2f, b.SA[:]
+	case "nsa":
+		tag, mask = 0x30, b.NSA[:]
+	default:
+		return 0, nil, errMalformed
+	}
+	return setPolicy, append([]byte{0x17, 1, 0, 0, tag, byte(len(mask)), 0}, mask...), nil
+}
+
+// Control must run in a short-lived process with a parent-enforced deadline.
+// A response with Ack is not verification; the controller obtains an
+// independent, freshly bound probe to determine the resulting policy.
+func Control(ctx context.Context, job ControlJob) ControlResult {
+	return control(ctx, openTransport, job)
+}
+
+func control(parent context.Context, open func() (transport, error), j ControlJob) ControlResult {
+	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
+	defer cancel()
+	var result ControlResult
+	result.State = state(controlRequest(ctx, open, j, &result))
+	return result
+}
+
+func controlRequest(ctx context.Context, open func() (transport, error), j ControlJob, out *ControlResult) error {
+	client := -1
+	var msg uint16
+	var body []byte
+	if j.Op == "probe" {
+		if j.Plan != nil || j.Target != nil {
+			return errMalformed
+		}
+	} else {
+		var err error
+		msg, body, err = j.write()
+		if err != nil {
+			return errMalformed
+		}
+		defer clear(body)
+		client = j.Plan.Client - 1
+	}
+	hw, d, err := readService(ctx, open, dms, endpoint{})
+	if err != nil {
+		return err
+	}
+	var s ControlSnapshot
+	if s.LTE, s.NR, err = readHardware(hw); err != nil {
+		return err
+	}
+	if len(hw[0x12]) == 0 || len(s.LTE) == 0 || len(s.NR) == 0 {
+		return errMissing
+	}
+	f, n, err := readGET(ctx, open, nas, getMessages, d, endpoint{})
+	if err != nil {
+		return err
+	}
+	flags := f[0x10]
+	if len(flags) < 3 || len(flags) != u16(flags)+2 {
+		return errMalformed
+	}
+	has := func(id uint16) bool {
+		b := 2 + int(id/8)
+		return b < len(flags) && flags[b]&(1<<(id%8)) != 0
+	}
+	if !has(bindNAS) || !has(getPolicy) {
+		return errMissing
+	}
+	s.LTEFull = has(getLTEFullLock)
+	s.LTEWrite = has(setLTELock) && has(s.lteGET())
+	s.NRWrite = has(setNRLock) && has(getNRLock)
+	s.BandsWrite = has(setPolicy)
+	s.UIM, err = readUIMSlots(ctx, open, d, n)
+	if err != nil {
+		return err
+	}
+	if s.UIM == [2]int{} || client >= 0 && s.UIM != j.Plan.Base.UIM {
+		return errAmbiguous
+	}
+
+	// Read the peer first, close it, then keep the selected socket bound
+	// through the comparison and a single SET. Never bind a global client.
+	order := [2]int{0, 1}
+	if client == 0 {
+		order = [2]int{1, 0}
+	}
+	var selected transport
+	for _, i := range order {
+		if s.UIM[i] == 0 {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		conn, err := open()
+		if err != nil {
+			return err
+		}
+		err = s.boundPolicy(ctx, conn, d, n, i, has)
+		if err != nil || i != client {
+			conn.close()
+		} else {
+			selected = conn
+			defer conn.close()
+		}
+		if err != nil {
+			return err
+		}
+	}
+	again, err := readUIMSlots(ctx, open, d, n)
+	if err != nil {
+		return err
+	}
+	if s.UIM != again {
+		return errAmbiguous
+	}
+	if !s.Valid() {
+		return errMalformed
+	}
+	out.Snapshot = &s
+	if client < 0 {
+		return nil
+	}
+	if selected == nil || j.Op == "apply" && !j.Plan.Base.Same(s) || j.Op == "restore" && !j.Plan.CanRestore(s) {
+		return errAmbiguous
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	tx := newTransaction()
+	frame := append([]byte{0, byte(tx), byte(tx >> 8), byte(msg), byte(msg >> 8), byte(len(body)), byte(len(body) >> 8)}, body...)
+	defer clear(frame)
+	if err := selected.send(n, frame); err != nil {
+		return err
+	}
+	out.Sent = true
+	src, raw, err := receive(ctx, selected)
+	if err != nil {
+		return err
+	}
+	defer clear(raw)
+	if src != n {
+		return errMalformed
+	}
+	if _, err = response(raw, msg, tx); err != nil {
+		return err
+	}
+	out.Ack = true
+	return nil
+}
+
+func (s *ControlSnapshot) boundPolicy(ctx context.Context, conn transport, d, n endpoint, i int, has func(uint16) bool) error {
+	if _, err := discover(ctx, conn, nas, d, n); err != nil {
+		return err
+	}
+	if _, err := exchange(ctx, conn, n, nas, bindNAS, i); err != nil {
+		return err
+	}
+	f, err := exchange(ctx, conn, n, nas, getPolicy, -1)
+	if err != nil {
+		return err
+	}
+	p, err := capturePolicy(f)
+	if err != nil {
+		return errMissing
+	}
+	s.Profiles[i] = p
+	for _, id := range []uint16{s.lteGET(), getNRLock} {
+		key := "unknown"
+		if has(id) {
+			values, err := readControlLock(ctx, conn, n, id)
+			if err == nil {
+				key = cellPolicyKey(id, values)
+			} else if !errors.Is(err, errRejected) {
+				return err
+			}
+		}
+		if id == getNRLock {
+			s.NRKeys[i] = key
+		} else {
+			s.LTEKeys[i] = key
+		}
+	}
+	return nil
+}
+
+// Only the full-width LTE GET is additional to the existing read-only
+// worker. Do not fall back to a truncating GET after a full-width failure.
+func readControlLock(ctx context.Context, conn transport, n endpoint, id uint16) (map[byte][]byte, error) {
+	switch id {
+	case getLTELock, getNRLock:
+		return exchange(ctx, conn, n, nas, id, -1)
+	case getLTEFullLock:
+	default:
+		return nil, errMalformed
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	tx := newTransaction()
+	var b [7]byte
+	binary.LittleEndian.PutUint16(b[1:], tx)
+	binary.LittleEndian.PutUint16(b[3:], getLTEFullLock)
+	if err := conn.send(n, b[:]); err != nil {
+		return nil, err
+	}
+	src, raw, err := receive(ctx, conn)
+	if err != nil {
+		return nil, err
+	}
+	if src != n {
+		return nil, errMalformed
+	}
+	return response(raw, getLTEFullLock, tx)
+}
