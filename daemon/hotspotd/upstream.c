@@ -407,12 +407,12 @@ int upstream_detect_via_ip_route(int *ifindex_out,
 }
 
 /* ══════════════════════════════════════════════════════════
- * Tier 2: /proc/net/route 扫描 (放宽条件)
+ * Tier 2: /proc/net/route 唯一最低 metric 默认路由兜底
  * ══════════════════════════════════════════════════════════ */
 
 static int looks_like_uplink_iface(const char *name)
 {
-    if (!name) return 0;
+    if (!name || is_vpn_or_tunnel_iface(name)) return 0;
     char hs_iface[IFNAMSIZ];
     get_known_hs_iface(hs_iface);
     if (is_excluded_downstream_iface(name, hs_iface))
@@ -425,8 +425,46 @@ static int looks_like_uplink_iface(const char *name)
     if (strncmp(name, "gti",      3) == 0) return 1;
     if (strncmp(name, "wwan",     4) == 0) return 1;
     if (strncmp(name, "eth",      3) == 0) return 1;
-    if (strncmp(name, "ppp",      3) == 0) return 1;
     if (strcmp(name,  "wlan0")       == 0) return 1;
+    return 0;
+}
+
+static int upstream_detect_via_proc_route_file(FILE *f, int *ifindex_out,
+                                                char *ifname_out, size_t ifname_size)
+{
+    if (!f || !ifindex_out || !ifname_out || ifname_size < 2) return -1;
+
+    char line[512];
+    if (fgets(line, sizeof(line), f) == NULL) return -1;
+
+    unsigned int best_metric = 0;
+    unsigned int best_idx = 0;
+    char best_iface[IFNAMSIZ] = {0};
+    int ambiguous = 0;
+    while (fgets(line, sizeof(line), f)) {
+        char iface[IFNAMSIZ];
+        unsigned int dest, mask, flags, metric;
+        if (sscanf(line, "%15s %8x %*s %x %*u %*u %u %8x",
+                   iface, &dest, &flags, &metric, &mask) != 5)
+            continue;
+        if (dest != 0U || mask != 0U || !(flags & 0x1U) ||
+            !looks_like_uplink_iface(iface))
+            continue;
+
+        unsigned int idx = if_nametoindex(iface);
+        if (idx == 0) continue;
+        if (best_idx == 0 || metric < best_metric) {
+            best_idx = idx;
+            best_metric = metric;
+            snprintf(best_iface, sizeof(best_iface), "%s", iface);
+            ambiguous = 0;
+        } else if (metric == best_metric && idx != best_idx) {
+            ambiguous = 1;
+        }
+    }
+    if (best_idx == 0 || ambiguous) return -1;
+    *ifindex_out = (int)best_idx;
+    snprintf(ifname_out, ifname_size, "%s", best_iface);
     return 0;
 }
 
@@ -438,34 +476,9 @@ int upstream_detect_via_proc_route(int *ifindex_out,
 
     FILE *f = fopen("/proc/net/route", "re");
     if (!f) return -1;
-
-    char line[512];
-    /* skip header */
-    if (fgets(line, sizeof(line), f) == NULL) {
-        fclose(f);
-        return -1;
-    }
-
-    int found = 0;
-    while (fgets(line, sizeof(line), f)) {
-        char iface[IFNAMSIZ];
-        char dest[16];
-        unsigned int flags;
-        if (sscanf(line, "%15s %15s %*s %x", iface, dest, &flags) != 3)
-            continue;
-        if (!(flags & 0x1)) continue;   /* RTF_UP */
-        if (!looks_like_uplink_iface(iface)) continue;
-
-        unsigned int idx = if_nametoindex(iface);
-        if (idx == 0) continue;
-
-        *ifindex_out = (int)idx;
-        snprintf(ifname_out, ifname_size, "%s", iface);
-        found = 1;
-        break;
-    }
+    int rc = upstream_detect_via_proc_route_file(f, ifindex_out, ifname_out, ifname_size);
     fclose(f);
-    return found ? 0 : -1;
+    return rc;
 }
 
 /* ══════════════════════════════════════════════════════════

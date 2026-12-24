@@ -593,13 +593,7 @@ static int load_policy(struct policy *out)
 }
 
 /* ══════════════════════════════════════════════════════════
- * 上游探测 (alpha.2: 改用 upstream.c 三层 fallback)
- *
- * alpha.1 用 /proc/net/route main table default route, 在 ColorOS 策略路由下
- * 失败 (default 在 per-iface table). alpha.2 改走 upstream_detect_primary:
- *   Tier 1: ip route get 8.8.8.8 (策略路由感知, 最可靠)
- *   Tier 2: /proc/net/route 启发式扫描 (rmnet/wwan/eth 前缀)
- *   Tier 3: (留 alpha.3) BPF upstream4_map 反查
+ * 上游探测。探测优先级与兜底条件见 upstream.h。
  * ══════════════════════════════════════════════════════════ */
 
 /* v5.9.0: 原 refresh_primary_upstream_locked 拆为 probe(锁外) + apply(锁内)。
