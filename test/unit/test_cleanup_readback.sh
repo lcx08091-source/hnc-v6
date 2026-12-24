@@ -506,3 +506,32 @@ if [ "$active_safe" = 1 ] && HNC_RB_NOW_OVERRIDE=701 \
     [ ! -e "$HNC_DIR/data/rollback.observing" ]; then test_pass
 else test_fail "观察窗越过活 owner，或 owner 死亡后不结束观察"; fi
 mock_teardown
+
+test_start "停机后短暂观察锁竞争应等待交接完成再恢复服务"
+restart_fixture
+real_flock=$(command -v flock 2>/dev/null)
+if [ -z "$real_flock" ]; then
+    test_skip "系统无 flock；目录锁已单独覆盖"
+else
+    cat > "$MOCK_BIN_DIR/flock" <<EOF2
+#!$HNC_TEST_SH
+if [ -s "\$HNC_DIR/run/rollback.restart" ] && [ ! -e "\$HNC_DIR/release-finish" ]; then
+    : > "\$HNC_DIR/finish-busy"
+    exit 1
+fi
+exec "$real_flock" "\$@"
+EOF2
+    chmod +x "$MOCK_BIN_DIR/flock"
+    touch "$HNC_DIR/deny"
+    sh "$HNC_DIR/bin/cleanup.sh" restart > "$HNC_DIR/answer" 2>&1 &
+    cleanup_pid=$!
+    n=0
+    while [ ! -e "$HNC_DIR/finish-busy" ] && [ "$n" -lt 100 ]; do sleep 0.05; n=$((n+1)); done
+    : > "$HNC_DIR/release-finish"
+    wait "$cleanup_pid"
+    if [ -e "$HNC_DIR/finish-busy" ] &&
+        ! grep -q 'cannot finish rollback restart handoff' "$HNC_DIR/answer" &&
+        [ ! -s "$HNC_DIR/run/rollback.restart" ]; then test_pass
+    else test_fail "短暂锁竞争导致重启交接失败"; fi
+fi
+mock_teardown

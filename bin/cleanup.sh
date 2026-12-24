@@ -148,8 +148,18 @@ _cleanup_stop_group service sentinel watchdog dpid_guard launcher dpid dpid.chil
 # 两个进程均为主动停机。即使后续清理失败，手动恢复时的新 PID 也不能
 # 计入升级观察期的崩溃次数。只重置 PID 基线，保留此前累计的次数。
 if [ "$MODE" = restart ]; then
-    sh "$_rb_script" restart-finish "$HNC_DIR" "$$" ||
-        cleanup_error "cannot finish rollback restart handoff"
+    _rb_finish_tries=0
+    while :; do
+        sh "$_rb_script" restart-finish "$HNC_DIR" "$$"
+        _rb_finish_rc=$?
+        [ "$_rb_finish_rc" = 0 ] && break
+        if [ "$_rb_finish_rc" != 75 ] || [ "$_rb_finish_tries" -ge 24 ]; then
+            cleanup_error "cannot finish rollback restart handoff"
+            break
+        fi
+        _rb_finish_tries=$((_rb_finish_tries + 1))
+        sleep 0.25 2>/dev/null || sleep 1
+    done
 fi
 _guard="${0%/*}/hnc_offload_guard.sh"
 [ -f "$_guard" ] || _guard="$HNC_DIR/bin/hnc_offload_guard.sh"
