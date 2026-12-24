@@ -435,3 +435,39 @@ if HNC_RB_NOW_OVERRIDE=101 HNC_RB_STUB="$HNC_DIR/healthy.sh" \
     [ "$(cat "$HNC_DIR/data/rollback.restarts")" = 3 ]; then test_pass
 else test_fail "复用 PID 阻断异常恢复或误计新进程"; fi
 mock_teardown
+
+test_start "无换行残留的旧 owner 退出后恢复观察，不永久锁住重启"
+restart_fixture
+cat > "$HNC_DIR/healthy.sh" <<'EOF2'
+pidfile_pid_matches() { [ -s "$1" ]; }
+rb_port_listening() { return 0; }
+EOF2
+sleep 30 &
+restart_owner=$!
+printf '%s' "$restart_owner" > "$HNC_DIR/run/rollback.restart"
+kill "$restart_owner" 2>/dev/null || true
+wait "$restart_owner" 2>/dev/null || true
+echo 9000011 > "$HNC_DIR/run/httpd.pid"
+echo 9000012 > "$HNC_DIR/run/watchdog.pid"
+if HNC_RB_NOW_OVERRIDE=101 HNC_RB_STUB="$HNC_DIR/healthy.sh" \
+    sh "$HNC_DIR/bin/hnc_rollback.sh" observe "$HNC_DIR" &&
+    [ ! -s "$HNC_DIR/run/rollback.restart" ] &&
+    [ "$(cat "$HNC_DIR/data/rollback.restarts")" = 3 ] &&
+    sh "$HNC_DIR/bin/hnc_rollback.sh" restart-mark "$HNC_DIR" "$$" &&
+    sh "$HNC_DIR/bin/hnc_rollback.sh" restart-finish "$HNC_DIR" "$$"; then test_pass
+else test_fail "无换行死 owner 阻断观察和后续重启"; fi
+mock_teardown
+
+test_start "无换行残留的 owner 存活时不得清空 PID 基线"
+restart_fixture
+sleep 30 &
+restart_owner=$!
+printf '%s' "$restart_owner" > "$HNC_DIR/run/rollback.restart"
+if sh "$HNC_DIR/bin/hnc_rollback.sh" observe "$HNC_DIR" &&
+    [ "$(cat "$HNC_DIR/data/rollback.lastpid_httpd")" = 9000001 ] &&
+    [ -s "$HNC_DIR/run/rollback.restart" ] &&
+    ! sh "$HNC_DIR/bin/hnc_rollback.sh" restart-mark "$HNC_DIR" "$$"; then test_pass
+else test_fail "无换行活 owner 被误清标记或基线"; fi
+kill "$restart_owner" 2>/dev/null || true
+wait "$restart_owner" 2>/dev/null || true
+mock_teardown

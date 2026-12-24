@@ -207,7 +207,9 @@ rb_proc_start() {
 rb_restart_pending() {
     _rp_marker="$1/run/rollback.restart"
     [ -s "$_rp_marker" ] || return 1
-    read -r _rp_pid _rp_birth _rp_extra < "$_rp_marker" || return 0
+    _rp_pid=""; _rp_birth=""; _rp_extra=""
+    # 文件写入在换行前被中断时，read 仍会赋值但返回非零。
+    read -r _rp_pid _rp_birth _rp_extra < "$_rp_marker" || :
     case "$_rp_pid" in ''|0*|*[!0-9]*) return 0 ;; esac
     case "$_rp_birth" in ''|*[!0-9]*) _rp_birth="" ;; esac
     [ -z "$_rp_extra" ] || _rp_birth=""
