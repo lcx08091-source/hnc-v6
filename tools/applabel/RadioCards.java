@@ -13,6 +13,8 @@ import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.util.Arrays;
+import java.util.Collection;
 import java.util.Objects;
 import java.util.concurrent.Callable;
 import java.util.concurrent.FutureTask;
@@ -34,6 +36,7 @@ public final class RadioCards {
     private final Class<?> subType, phoneType;
     private final Object subs, phone;
     private final Method forward, reverse, phoneId, getter, setter;
+    private final String setterPackage;
 
     private static final class Stop extends Exception {
         final String code;
@@ -58,7 +61,7 @@ public final class RadioCards {
     }
 
     private static final class Request {
-        final boolean recovery;
+        final boolean recovery, withMap;
         final int index;
         String binding, peer;
         long expected, target, peerMask;
@@ -74,8 +77,9 @@ public final class RadioCards {
             if (System.in.read() != -1) throw new Stop("INVALID");
             String[] f = line.toString().split(" ", -1);
             String op = f[0];
-            recovery = "CHECK".equals(op) || "RESTORE".equals(op);
-            if (f.length == 1 && ("READ".equals(op) || "CHECK".equals(op))) {
+            withMap = "MAP".equals(op) || "RECOVER_MAP".equals(op);
+            recovery = "CHECK".equals(op) || "RESTORE".equals(op) || "RECOVER_MAP".equals(op);
+            if (f.length == 1 && (withMap || "READ".equals(op) || "CHECK".equals(op))) {
                 index = -1;
                 return;
             }
@@ -123,15 +127,32 @@ public final class RadioCards {
         if ((forward.getReturnType() != int.class && forward.getReturnType() != int[].class)
                 || reverse.getReturnType() != int.class || phoneId.getReturnType() != int.class
                 || getter.getReturnType() != long.class) throw new Stop("UNSUPPORTED");
-        Method set = null;
-        try {
-            Method method = phoneType.getMethod("setAllowedNetworkTypesForReason",
-                    int.class, int.class, long.class);
-            if (method.getReturnType() == boolean.class) set = method;
-        } catch (NoSuchMethodException absent) {
-            // Reading the user's preference remains useful on a read-only build.
-        }
+        Method set = findSetter();
+        setterPackage = set != null && set.getParameterTypes().length == 4
+                ? context.getOpPackageName() : null;
+        if (set != null && (set.getReturnType() != boolean.class
+                || (set.getParameterTypes().length == 4 && (setterPackage == null || setterPackage.isEmpty()))))
+            set = null;
         setter = set;
+    }
+
+    // Android 17 ITelephony.aidl adds callingPackage to this setter only.
+    // Resolve the signature before dispatch. Never retry a failed write
+    // through another overload, even if the service exposes both.
+    private Method findSetter() {
+        String name = "setAllowedNetworkTypesForReason";
+        if (Build.VERSION.SDK_INT >= 37) {
+            try {
+                return phoneType.getMethod(name, int.class, int.class, long.class, String.class);
+            } catch (NoSuchMethodException olderInterface) {
+                // An older vendor interface may still use the three arguments.
+            }
+        }
+        try {
+            return phoneType.getMethod(name, int.class, int.class, long.class);
+        } catch (NoSuchMethodException absent) {
+            return null;
+        }
     }
 
     private String guard(Request request) throws Stop {
@@ -233,6 +254,60 @@ public final class RadioCards {
         return new Slot[] {a, b};
     }
 
+    // The optional mapping is isolated from the USER preference path. Use
+    // only ITelephony's slot/port indices. A port other than zero or two
+    // logical slots sharing a physical slot would require MEP-aware routing.
+    private int[] topology() throws Stop {
+        int[] physical = new int[2]; // 1-based per logical slot, zero if unmapped
+        try {
+            if (Build.VERSION.SDK_INT < 33) {
+                Method get = phoneType.getMethod("getSlotsMapping");
+                if (get.getReturnType() != int[].class) throw new Stop("TOPOLOGY");
+                int[] map = (int[])get.invoke(phone);
+                if (map == null || map.length == 0 || map.length > 2) throw new Stop("TOPOLOGY");
+                for (int i = 0; i < map.length; i++) {
+                    if (map[i] < -1 || map[i] > 1) throw new Stop("TOPOLOGY");
+                    physical[i] = map[i] + 1;
+                }
+            } else {
+                Method get = phoneType.getMethod("getSlotsMapping", String.class);
+                String pkg = context.getOpPackageName();
+                if (pkg == null || pkg.isEmpty() || !Collection.class.isAssignableFrom(get.getReturnType()))
+                    throw new Stop("TOPOLOGY");
+                Collection<?> entries = (Collection<?>)get.invoke(phone, pkg);
+                if (entries == null || entries.isEmpty() || entries.size() > 2)
+                    throw new Stop("TOPOLOGY");
+                Class<?> entry = Class.forName("android.telephony.UiccSlotMapping");
+                Method logical = entry.getMethod("getLogicalSlotIndex");
+                Method socket = entry.getMethod("getPhysicalSlotIndex");
+                Method port = entry.getMethod("getPortIndex");
+                for (Object row : entries) {
+                    if (!entry.isInstance(row) || (Integer)port.invoke(row) != 0)
+                        throw new Stop("TOPOLOGY");
+                    int i = (Integer)logical.invoke(row), p = (Integer)socket.invoke(row);
+                    if (i < 0 || i > 1 || p < 0 || p > 1 || physical[i] != 0)
+                        throw new Stop("TOPOLOGY");
+                    physical[i] = p + 1;
+                }
+            }
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError unavailable) {
+            throw new Stop("TOPOLOGY");
+        }
+        if (physical[0] == physical[1]) throw new Stop("TOPOLOGY");
+        return physical;
+    }
+
+    private String mapPrefix(int[] before, Slot[] slots) throws Stop {
+        if (!Arrays.equals(before, topology())) throw new Stop("TOPOLOGY");
+        for (int i = 0; i < 2; i++) {
+            // A logical modem can be assigned to an empty physical socket.
+            if ("ABSENT".equals(slots[i].issue)) before[i] = 0;
+            else if (slots[i].issue != null || before[i] == 0) throw new Stop("TOPOLOGY");
+        }
+        if (before[0] == 0 && before[1] == 0) throw new Stop("TOPOLOGY");
+        return "MAP " + before[0] + " " + before[1] + " ";
+    }
+
     private int role(String method, Slot[] slots) {
         try {
             int id = (Integer)subType.getMethod(method).invoke(subs);
@@ -302,6 +377,7 @@ public final class RadioCards {
     private String execute(Request request) throws Exception {
         guard(request);
         boolean read = request.index < 0;
+        int[] physical = request.withMap ? topology() : null;
         Slot[] first = mapping(request.recovery);
         int active = read ? role("getActiveDataSubscriptionId", first) : 0;
         int preferred = read ? role("getDefaultDataSubId", first) : 0;
@@ -330,7 +406,8 @@ public final class RadioCards {
         if (read) {
             if (active != role("getActiveDataSubscriptionId", last)) active = 0;
             if (preferred != role("getDefaultDataSubId", last)) preferred = 0;
-            StringBuilder row = new StringBuilder("CARDS ").append(active).append(' ')
+            String prefix = request.withMap ? mapPrefix(physical, second) : "";
+            StringBuilder row = new StringBuilder(prefix).append("CARDS ").append(active).append(' ')
                     .append(preferred).append(' ').append(guard(request));
             for (int i = 0; i < 2; i++) {
                 Slot s = second[i];
@@ -345,7 +422,10 @@ public final class RadioCards {
         if (peer) second[1 - target].check(request.peer, request.peerMask);
         guard(request);
         long mask = request.recovery ? request.target : selected.mask ^ NR;
-        return (Boolean)setter.invoke(phone, selected.id, USER, mask) ? "ACK" : "REJECTED";
+        boolean accepted = (Boolean)(setterPackage == null
+                ? setter.invoke(phone, selected.id, USER, mask)
+                : setter.invoke(phone, selected.id, USER, mask, setterPackage));
+        return accepted ? "ACK" : "REJECTED";
     }
 
     public static void main(String[] args) {
@@ -370,6 +450,6 @@ public final class RadioCards {
         byte[] line = (result + "\n").getBytes(StandardCharsets.US_ASCII);
         System.out.write(line, 0, line.length);
         System.out.flush();
-        System.exit(result.startsWith("CARDS ") || result.equals("ACK") ? 0 : 1);
+        System.exit(result.startsWith("CARDS ") || result.startsWith("MAP ") || result.equals("ACK") ? 0 : 1);
     }
 }

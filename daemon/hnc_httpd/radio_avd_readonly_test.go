@@ -70,7 +70,7 @@ func TestRadioAVDReadOnly(t *testing.T) {
 		t.Fatal("missing Android radio bridge")
 	}
 	c.bridge = func(ctx context.Context, line string) string {
-		if line != "READ" && line != "CHECK" {
+		if line != "READ" && line != "CHECK" && line != "MAP" && line != "RECOVER_MAP" {
 			t.Error("attempted a non-read bridge invocation")
 			return "INVALID"
 		}
@@ -102,6 +102,17 @@ func TestRadioAVDReadOnly(t *testing.T) {
 		}
 	} else {
 		avdCompareCards(t, v, cards, false)
+		for _, op := range []string{"MAP", "RECOVER_MAP"} {
+			out := c.bridge(ctx, op)
+			m, ok := parseCardMap(out)
+			if out == "TOPOLOGY" {
+				t.Logf("%s: no physical topology; modem controls unavailable", op)
+			} else if !ok || m.physical != [2]int{1, 0} || m.frame.slots[0].binding != cards.slots[0].binding || m.frame.slots[0].mask != cards.slots[0].mask || m.frame.guard != "OK" {
+				t.Error("invalid physical map or policy mismatch for stock AVD")
+			} else {
+				t.Logf("%s: stock single-SIM topology matched", op)
+			}
+		}
 		state := avdPreference(t, s, "state", cards)
 		avdCompareCards(t, state, cards, true)
 		recovery, ok := parseCardFrame(c.bridge(ctx, "CHECK"))

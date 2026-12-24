@@ -11,7 +11,7 @@ import tempfile
 from radio_policy630 import STUBS, HELPER
 
 
-def compile_bridge(root, arrays=False, readonly=False):
+def compile_bridge(root, arrays=False, readonly=False, setter_shape="legacy"):
     classes = {"android." + key: body for key, body in STUBS.items()}
     classes["android.os.Process"] = """public class Process {
         public static int myUid() { return Integer.getInteger("uid", 0); }
@@ -22,11 +22,24 @@ def compile_bridge(root, arrays=False, readonly=False):
     classes[context] = classes[context].replace(
         "public class Context {", """public class Context {
         public static final String TELECOM_SERVICE = "telecom";
-        public String getOpPackageName() { return "owner"; }
+        public String getOpPackageName() { return System.getProperty("pkg", "owner"); }
         public String getAttributionTag() { return null; }""")
     tm = "android.telephony.TelephonyManager"
     classes[tm] = classes[tm].replace("public class TelephonyManager {", """public class TelephonyManager {
         public static final int DATA_CONNECTED = 2, DATA_DISCONNECTED = 0;""")
+    classes["android.telephony.UiccSlotMapping"] = """
+    public final class UiccSlotMapping {
+        private final int port, physical, logical;
+        public UiccSlotMapping(int port, int physical, int logical) {
+            this.port = port;
+            this.physical = physical;
+            this.logical = logical;
+        }
+        public int getPortIndex() { return port; }
+        public int getLogicalSlotIndex() { return logical; }
+        public int getPhysicalSlotIndex() { return physical; }
+        @Override public String toString() { throw new AssertionError(); }
+    }"""
     classes["com.android.internal.telecom.ITelecomService"] = """
     public class ITelecomService {
         public static class Stub {
@@ -35,7 +48,8 @@ def compile_bridge(root, arrays=False, readonly=False):
             }
         }
         public boolean isInCall(String pkg, String tag) {
-            if (!"owner".equals(pkg) || tag != null) throw new AssertionError();
+            if (!System.getProperty("pkg", "owner").equals(pkg) || tag != null)
+                throw new AssertionError();
             return new android.telecom.TelecomManager().isInCall();
         }
     }"""
@@ -89,8 +103,73 @@ def compile_bridge(root, arrays=False, readonly=False):
             if (fault("lostAck")) throw new IllegalStateException("private-set");
             return !fault("refuse");
         }"""
+    if setter_shape in ("android17", "both", "badreturn"):
+        # Android 17 adds callingPackage. Trace the selected signature and
+        # ensure a failed dispatch cannot be retried through another overload.
+        modern = setter.replace("long value) {", """long value, String pkg) {
+            if (!"owner".equals(pkg)) throw new AssertionError();
+            System.err.print("P");""")
+        if setter_shape == "badreturn":
+            modern = modern.replace("public boolean setAllowed", "public Boolean setAllowed")
+        setter = modern + (setter if setter_shape == "both" else "")
+    topology = "" if readonly else """
+        int mappings;
+        String mode() {
+            String name = System.getProperty("map", "normal");
+            if ("denied".equals(name)) throw new SecurityException("private-topology");
+            if ("around".equals(name)) {
+                int reads = android.telephony.TelephonyManager.reads;
+                if (mappings == 0 ? reads != 0 : reads != 4) throw new AssertionError();
+            }
+            if ("change".equals(name) && mappings != 0) name = "swap";
+            mappings++;
+            return name;
+        }
+        public int[] getSlotsMapping() {
+            if (android.os.Build.VERSION.SDK_INT >= 33) throw new AssertionError();
+            switch (mode()) {
+                case "null": return null;
+                case "empty": return new int[]{};
+                case "many": return new int[]{0, 1, 2};
+                case "invalid": return new int[]{1, 2};
+                case "negative": return new int[]{-2, 1};
+                case "duplicate": return new int[]{0, 0};
+                case "partial": return new int[]{1};
+                case "only2": return new int[]{-1, 0};
+                case "swap": return new int[]{1, 0};
+                default: return new int[]{0, 1};
+            }
+        }
+        public java.util.List<?> getSlotsMapping(String pkg) {
+            if (android.os.Build.VERSION.SDK_INT < 33 || !"owner".equals(pkg))
+                throw new AssertionError();
+            UiccSlotMapping a = new UiccSlotMapping(0, 0, 0);
+            UiccSlotMapping b = new UiccSlotMapping(0, 1, 1);
+            switch (mode()) {
+                case "null": return null;
+                case "empty": return java.util.Collections.emptyList();
+                case "many": return java.util.Arrays.asList(a, b, new UiccSlotMapping(0, 2, 2));
+                case "invalid": return java.util.Arrays.asList(a, new UiccSlotMapping(0, 2, 1));
+                case "negative": return java.util.Arrays.asList(new UiccSlotMapping(0, -1, 0), b);
+                case "duplicate": return java.util.Arrays.asList(a, new UiccSlotMapping(0, 0, 1));
+                case "logicdup": return java.util.Arrays.asList(a, new UiccSlotMapping(0, 1, 0));
+                case "multisim": return java.util.Arrays.asList(a, new UiccSlotMapping(1, 1, 1));
+                case "mep": return java.util.Arrays.asList(a, new UiccSlotMapping(1, 0, 1));
+                case "badport": return java.util.Arrays.asList(new UiccSlotMapping(-1, 0, 0), b);
+                case "badlogic": return java.util.Arrays.asList(new UiccSlotMapping(0, 0, -1), b);
+                case "wrongtype": return java.util.Arrays.asList(a, "private-topology");
+                case "nullitem": return java.util.Arrays.asList(a, null);
+                case "partial": return java.util.Arrays.asList(new UiccSlotMapping(0, 1, 0));
+                case "only2": return java.util.Arrays.asList(new UiccSlotMapping(0, 0, 1));
+                case "swap": return java.util.Arrays.asList(new UiccSlotMapping(0, 1, 0),
+                                                             new UiccSlotMapping(0, 0, 1));
+                case "reorder": if (mappings > 1) return java.util.Arrays.asList(a, b);
+            }
+            return java.util.Arrays.asList(b, a); // List order need not be logical slot order.
+        }"""
     classes["com.android.internal.telephony.ITelephony"] = """
     import static android.content.Context.fault;
+    import android.telephony.UiccSlotMapping;
     public class ITelephony {
         public static class Stub {
             public static ITelephony asInterface(android.os.IBinder b) { return new ITelephony(); }
@@ -120,7 +199,7 @@ def compile_bridge(root, arrays=False, readonly=False):
             if (fault("linkSlow")) Thread.sleep(20000);
             return slot(id) == 1 ? Integer.getInteger("data", 2) : 0;
         }
-    """ + setter + "}"
+    """ + setter + topology + "}"
     sources = [HELPER, HELPER.with_name("RadioCards.java")]
     root.mkdir()
     for name, body in classes.items():
@@ -144,9 +223,6 @@ def run(tmp):
     back = f"RESTORE 1 {first} 4103 528391"
     w1, w2 = "W1/0/4103", "W2/0/528391"
     count = 0
-    root = tmp / "modern"
-    compile_bridge(root)
-
     def check(request, expected, *options, write="", raw=False, argv=()):
         nonlocal count
         count += 1
@@ -155,10 +231,64 @@ def run(tmp):
                "io.hnc.applabel.RadioCards", *argv]
         result = subprocess.run(cmd, input=row, encoding="utf-8", capture_output=True, timeout=6)
         got = result.returncode, result.stdout, result.stderr
-        want = (0 if expected.startswith("CARDS ") or expected == "ACK" else 1,
+        want = (0 if expected.startswith(("CARDS ", "MAP ")) or expected == "ACK" else 1,
                 expected + "\n", write)
         if got != want:
             raise AssertionError((request, options, got, want))
+
+    for shape in ("android17", "both"):
+        root = tmp / shape
+        compile_bridge(root, setter_shape=shape)
+        check("READ", slots, "sdk=37")
+        check("READ", slots.replace("OK", "READONLY"), "sdk=37", "pkg=")
+        check(drop, "UNAVAILABLE", "sdk=37", "pkg=")
+        check(drop, "ACK", "sdk=37", write="P" + w1)
+        check(enable, "ACK", "sdk=37", write="P" + w2)
+        check(back, "ACK", "sdk=37", "first=4103", write="PW1/0/528391")
+        check(back, "CALL", "sdk=37", "first=4103", "fault=call")
+        for problem, result in (("refuse", "REJECTED"), ("lostAck", "UNAVAILABLE"),
+                                ("setDenied", "DENIED")):
+            check(drop, result, "sdk=37", "fault=" + problem, write="P" + w1)
+        if shape == "both":
+            check(drop, "ACK", "sdk=36", write=w1)
+    root = tmp / "badreturn"
+    compile_bridge(root, setter_shape="badreturn")
+    check("READ", slots.replace("OK", "READONLY"), "sdk=37")
+    check(drop, "UNAVAILABLE", "sdk=37")
+    root = tmp / "modern"
+    compile_bridge(root)
+
+    def check_topology(sdk):
+        api = f"sdk={sdk}"
+        check("MAP", "MAP 1 2 " + slots, api, "map=around")
+        check("MAP", "MAP 2 1 " + slots, api, "map=swap")
+        check("RECOVER_MAP", "MAP 2 1 " + slots, api, "map=swap", "fault=locked")
+        check("MAP", "LOCKED", api, "fault=keyguard")
+        check("MAP", "MAP 1 2 " + slots.replace("OK", "CALL"), api, "fault=call")
+        check("MAP", "MAP 1 0 " + slots.replace("1 2", "1 0").replace(b, "ABSENT"),
+              api, "otherId=-1")
+        check("MAP", "MAP 2 0 " + slots.replace("1 2", "1 0").replace(b, "ABSENT"),
+              api, "map=partial", "otherId=-1")
+        check("MAP", "MAP 0 1 " + slots.replace("1 2", "0 2").replace(a, "ABSENT"),
+              api, "map=only2", "firstId=-1")
+        check("MAP", "TOPOLOGY", api, "firstId=-1", "otherId=-1")
+        check("MAP", "TOPOLOGY", api, "fault=missingMask")
+        check("READ", slots, api, "map=denied")
+        check(drop, "ACK", api, "map=denied", write=w1)
+        check("RECOVER_MAP", "TOPOLOGY", api, "map=change")
+        for mode in ("null", "empty", "many", "duplicate", "invalid", "negative", "change",
+                     "partial", "only2", "denied"):
+            check("MAP", "TOPOLOGY", api, "map=" + mode)
+
+    check_topology(36)
+    check("MAP", "MAP 1 2 " + slots, "sdk=37", "map=reorder")
+    for mode in ("badlogic", "logicdup", "multisim", "mep", "badport", "wrongtype", "nullitem"):
+        check("MAP", "TOPOLOGY", "map=" + mode)
+    check("MAP", "DENIED", "uid=2000")
+    check("RECOVER_MAP", "LOCKED", "fault=profile")
+    check("MAP 1", "INVALID")
+    check("RECOVER_MAP 1", "INVALID")
+    check("MAP", "LEGACY", "sdk=30")
 
     # A disappearing or unavailable peer must not strand the original target.
     for cause in ("peerDenied", "peerChanged", "peerUnavailable"):
@@ -283,8 +413,10 @@ def run(tmp):
 
     root = tmp / "arrays"
     compile_bridge(root, arrays=True)
+    check_topology(31)
     for sdk in (31, 32, 33):
         check("READ", slots, f"sdk={sdk}")
+        check("MAP", "MAP 1 2 " + slots, f"sdk={sdk}")
         check(drop, "ACK", f"sdk={sdk}", write=w1)
         check(enable, "ACK", f"sdk={sdk}", write=w2)
     check("READ", slots.replace("1 2", "0 2").replace(a, "ABSENT"), "sdk=33", "fault=empty")
@@ -296,6 +428,7 @@ def run(tmp):
     root = tmp / "readonly"
     compile_bridge(root, readonly=True)
     check("READ", slots.replace("OK", "READONLY"))
+    check("MAP", "TOPOLOGY")
     check(drop, "UNAVAILABLE")
     print(f"RadioCards JVM mock passed {count} cases")
 

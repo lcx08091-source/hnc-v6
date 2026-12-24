@@ -110,6 +110,33 @@ func parseCardFrame(line string) (cardFrame, bool) {
 	return v, true
 }
 
+// Physical indices are only used to match a verified modem session. A
+// missing or shared physical port must not inhibit the USER-only bridge.
+type cardMap struct {
+	frame    cardFrame
+	physical [2]int
+}
+
+func parseCardMap(line string) (cardMap, bool) {
+	f := strings.SplitN(line, " ", 4)
+	if len(f) != 4 || f[0] != "MAP" || f[1] == f[2] {
+		return cardMap{}, false
+	}
+	frame, ok := parseCardFrame(f[3])
+	if !ok {
+		return cardMap{}, false
+	}
+	v := cardMap{frame: frame}
+	for i, s := range frame.slots {
+		p := f[1+i]
+		if len(p) != 1 || p < "0" || p > "2" || (p == "0" && s.issue != "ABSENT") || (p != "0" && s.binding == "") {
+			return cardMap{}, false
+		}
+		v.physical[i] = int(p[0] - '0')
+	}
+	return v, true
+}
+
 func (c *radioTrialController) androidCards(parent context.Context, line string) string {
 	dex := filepath.Join(c.dir, "bin", "hnc_applabel.dex")
 	if runtime.GOOS != "android" || os.Geteuid() != 0 || !usbDexOK(dex) {
@@ -129,12 +156,12 @@ func (c *radioTrialController) androidCards(parent context.Context, line string)
 		return "UNCONFIRMED"
 	}
 	out := string(b[:len(b)-1])
-	if err == nil && (out == "ACK" || strings.HasPrefix(out, "CARDS ")) {
+	if err == nil && (out == "ACK" || strings.HasPrefix(out, "CARDS ") || strings.HasPrefix(out, "MAP ")) {
 		return out
 	}
 	if onlyRadioExit(err, 1) {
 		switch out {
-		case "DENIED", "CALL", "LOCKED", "LEGACY", "UNAVAILABLE", "AMBIGUOUS", "CHANGED", "MASK_INVALID", "UNSUPPORTED", "VOLATILE", "INVALID", "REJECTED":
+		case "DENIED", "CALL", "LOCKED", "LEGACY", "UNAVAILABLE", "AMBIGUOUS", "CHANGED", "MASK_INVALID", "UNSUPPORTED", "VOLATILE", "INVALID", "REJECTED", "TOPOLOGY":
 			return out
 		}
 	}
@@ -151,6 +178,8 @@ func cardReason(code string) string {
 		return "未确认写入接口或通话状态，仅可读取。"
 	case "DENIED":
 		return "系统拒绝访问电话服务，请在系统设置中核对。"
+	case "TOPOLOGY":
+		return "系统未能核对卡槽和端口。仍可使用按卡制式设置。"
 	case "MASK_INVALID":
 		return "系统返回了无法完整还原的制式偏好。"
 	case "AMBIGUOUS":
