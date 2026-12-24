@@ -27,6 +27,49 @@ def compile_bridge(root, arrays=False, readonly=False, setter_shape="legacy"):
     tm = "android.telephony.TelephonyManager"
     classes[tm] = classes[tm].replace("public class TelephonyManager {", """public class TelephonyManager {
         public static final int DATA_CONNECTED = 2, DATA_DISCONNECTED = 0;""")
+    # The typed framework wrapper binds an explicit subscription. No
+    # implicit/default manager or no-callback overload is permitted.
+    range_setter = """
+        public void setSystemSelectionChannels(java.util.List<RadioAccessSpecifier> rows) {
+            System.err.print("unexpected fire-and-forget");
+            throw new AssertionError();
+        }
+        public void setSystemSelectionChannels(java.util.List<RadioAccessSpecifier> rows,
+                java.util.concurrent.Executor executor, java.util.function.Consumer<Boolean> result) {
+            if (reads != 2 || bound != Integer.getInteger("sub", 14921))
+                throw new AssertionError();
+            System.err.print("S" + (bound == 14921 ? "1" : "2"));
+            for (RadioAccessSpecifier row : rows) {
+                System.err.print("/" + row.getRadioAccessNetwork()
+                    + java.util.Arrays.toString(row.getBands())
+                    + java.util.Arrays.toString(row.getChannels()));
+            }
+            if (fault("rangeDenied")) throw new SecurityException("private-set");
+            if (fault("rangeLost")) throw new IllegalStateException("private-set");
+            if (fault("rangeSilent")) return;
+            if (fault("rangeNull")) { result.accept(null); return; }
+            if (fault("rangeRace")) { result.accept(false); result.accept(true); return; }
+            new Thread(() -> executor.execute(() -> result.accept(!fault("refuse")))).start();
+        }"""
+    if setter_shape == "badreturn":
+        range_setter = """
+        public int setSystemSelectionChannels(java.util.List<RadioAccessSpecifier> rows,
+                java.util.concurrent.Executor executor, java.util.function.Consumer<Boolean> result) {
+            throw new AssertionError();
+        }"""
+    classes[tm] = classes[tm].rstrip()[:-1] + range_setter + "}"
+    classes["android.telephony.RadioAccessSpecifier"] = """
+    public final class RadioAccessSpecifier {
+        private final int ran;
+        private final int[] bands, channels;
+        public RadioAccessSpecifier(int ran, int[] bands, int[] channels) {
+            this.ran = ran; this.bands = bands; this.channels = channels;
+        }
+        public int getRadioAccessNetwork() { return ran; }
+        public int[] getBands() { return bands == null ? null : bands.clone(); }
+        public int[] getChannels() { return channels == null ? null : channels.clone(); }
+        @Override public String toString() { throw new AssertionError(); }
+    }"""
     classes["android.telephony.UiccSlotMapping"] = """
     public final class UiccSlotMapping {
         private final int port, physical, logical;
@@ -167,9 +210,53 @@ def compile_bridge(root, arrays=False, readonly=False, setter_shape="legacy"):
             }
             return java.util.Arrays.asList(b, a); // List order need not be logical slot order.
         }"""
+    range_getter = """
+        public java.util.List<?> getSystemSelectionChannels(int id) {
+            if (id != Integer.getInteger("sub", 14921)) throw new AssertionError();
+            slot(id);
+            int n = ++android.telephony.TelephonyManager.reads;
+            String code = System.getProperty("table", "normal");
+            if (n > 1) code = System.getProperty("again", code);
+            switch (code) {
+                case "throw": throw new IllegalStateException("private-get");
+                case "denied": throw new SecurityException("private-sub");
+                case "unsupported": throw new UnsupportedOperationException("private-modem");
+                case "null": return null;
+                case "empty": return java.util.Collections.emptyList();
+                case "bad": return java.util.Arrays.asList("private-row");
+                case "nullitem": return java.util.Collections.singletonList(null);
+                case "negative": return one(3, new int[]{1}, new int[]{-1});
+                case "nullbands": return one(6, null, new int[]{});
+                case "emptybands": return one(6, new int[]{}, null);
+                case "zero": return one(1, new int[]{0}, null);
+                case "hidl": return one(4, new int[]{78}, null);
+                case "many": return one(6, new int[]{1,2,3,4,5,6,7,8,9}, null);
+                case "manyChannels": return one(6, new int[]{1}, new int[33]);
+                case "dupband": return one(6, new int[]{1,2,1}, null);
+                case "dupchannel": return one(3, new int[]{1}, new int[]{0,1,0});
+                case "dup": return java.util.Arrays.asList(row(6, 78), row(6, 41));
+                case "only": return one(3, new int[]{1}, new int[]{0});
+                case "lte": return java.util.Arrays.asList(
+                    row(6,78,41), new RadioAccessSpecifier(3, new int[]{1}, new int[]{0}), row(1,2,1));
+                case "nr": return java.util.Arrays.asList(row(6,78), row(3,41,3,1), row(1,2,1));
+                case "sorted": return java.util.Arrays.asList(row(1,1,2), row(3,1,3,41), row(6,41,78));
+                case "all": return java.util.Arrays.asList(row(2,1), row(1,2,1),
+                    new RadioAccessSpecifier(3, new int[]{1}, new int[]{2,0,1}), row(6,78,41));
+                default: return java.util.Arrays.asList(row(6,78,41), row(3,41,3,1), row(1,2,1));
+            }
+        }
+        java.util.List<?> one(int rat, int[] bands, int[] channels) {
+            return java.util.Arrays.asList(new RadioAccessSpecifier(rat, bands, channels));
+        }
+        RadioAccessSpecifier row(int rat, int... bands) {
+            return new RadioAccessSpecifier(rat, bands, null);
+        }"""
+    if setter_shape == "both":
+        range_getter = ""  # No typed GET on this double.
     classes["com.android.internal.telephony.ITelephony"] = """
     import static android.content.Context.fault;
     import android.telephony.UiccSlotMapping;
+    import android.telephony.RadioAccessSpecifier;
     public class ITelephony {
         public static class Stub {
             public static ITelephony asInterface(android.os.IBinder b) { return new ITelephony(); }
@@ -199,8 +286,8 @@ def compile_bridge(root, arrays=False, readonly=False, setter_shape="legacy"):
             if (fault("linkSlow")) Thread.sleep(20000);
             return slot(id) == 1 ? Integer.getInteger("data", 2) : 0;
         }
-    """ + setter + topology + "}"
-    sources = [HELPER, HELPER.with_name("RadioCards.java")]
+    """ + setter + topology + range_getter + "}"
+    sources = [HELPER, HELPER.with_name("RadioCards.java"), HELPER.with_name("RadioRanges.java")]
     root.mkdir()
     for name, body in classes.items():
         package, _, cls = name.rpartition(".")
@@ -231,10 +318,19 @@ def run(tmp):
                "io.hnc.applabel.RadioCards", *argv]
         result = subprocess.run(cmd, input=row, encoding="utf-8", capture_output=True, timeout=6)
         got = result.returncode, result.stdout, result.stderr
-        want = (0 if expected.startswith(("CARDS ", "MAP ")) or expected == "ACK" else 1,
+        want = (0 if expected.startswith(("CARDS ", "MAP ", "RANGES ")) or expected == "ACK" else 1,
                 expected + "\n", write)
         if got != want:
             raise AssertionError((request, options, got, want))
+
+    base = "1:1,2:-;3:1,3,41:-;6:41,78:-"
+    nr = base.replace("6:41,78", "6:78")
+    lte = base.replace("3:1,3,41:-", "3:1:0")
+    read_ranges = f"RANGES 1 {first}"
+    narrow = f"RANGE_SET 1 {first} {base} {nr}"
+    undo = f"RANGE_RESTORE 1 {first} {nr} {base}"
+    nr_trace = "S1/6[78][]/3[41, 3, 1]null/1[2, 1]null"
+    restore_trace = "S1/6[41, 78][]/3[41, 3, 1]null/1[2, 1]null"
 
     for shape in ("android17", "both"):
         root = tmp / shape
@@ -249,14 +345,90 @@ def run(tmp):
         for problem, result in (("refuse", "REJECTED"), ("lostAck", "UNAVAILABLE"),
                                 ("setDenied", "DENIED")):
             check(drop, result, "sdk=37", "fault=" + problem, write="P" + w1)
+        if shape == "android17":
+            check(narrow, "ACK", "sdk=37", write=nr_trace)
         if shape == "both":
+            check(read_ranges, "UNSUPPORTED", "sdk=37")
+            check(narrow, "UNSUPPORTED", "sdk=37")
             check(drop, "ACK", "sdk=36", write=w1)
     root = tmp / "badreturn"
     compile_bridge(root, setter_shape="badreturn")
     check("READ", slots.replace("OK", "READONLY"), "sdk=37")
     check(drop, "UNAVAILABLE", "sdk=37")
+    check(narrow, "UNSUPPORTED")
     root = tmp / "modern"
     compile_bridge(root)
+
+    # Range frames stay on one explicit subscription, including on DSDS
+    # where active and default differ. Only canonical rows cross the pipe.
+    check(read_ranges, "RANGES " + base, "again=sorted", "fault=locationOff")
+    check(read_ranges, "RANGES 1:1,2:-;2:1:-;3:1:0,1,2;6:41,78:-", "table=all")
+    check(read_ranges, "RANGES 3:1:0", "table=only")
+    check(read_ranges, "EMPTY", "table=empty")
+    check(read_ranges, "UNAVAILABLE", "table=null")
+    check(read_ranges, "UNAVAILABLE", "table=throw")
+    check(read_ranges, "DENIED", "table=denied")
+    for table in ("bad", "unsupported", "nullitem", "negative", "zero", "nullbands",
+                  "emptybands", "hidl", "many", "manyChannels", "dup", "dupband", "dupchannel"):
+        check(read_ranges, "UNSUPPORTED", "table=" + table)
+    for request in (read_ranges, narrow):
+        check(request, "VOLATILE", "again=nr")
+        check(request, "VOLATILE", "table=empty", "again=normal")
+        check(request, "VOLATILE", "again=empty")
+        check(request, "VOLATILE", "after=2", "fault=swap")
+        check(request, "CHANGED", "firstId=29147")
+        check(request, "AMBIGUOUS", "fault=sharedModem")
+        check(request, "DENIED", "uid=2000")
+        check(request, "CALL", "fault=call")
+        check(request, "LOCKED", "fault=keyguard")
+        check(request, "LOCKED", "after=2", "fault=locked")
+        check(request, "LEGACY", "sdk=30")
+        check(request, "UNSUPPORTED", "sdk=38")
+    check("CHECK_" + read_ranges, "RANGES " + base, "fault=keyguard")
+    check("CHECK_" + read_ranges, "LOCKED", "fault=booting")
+    check(narrow, "ACK", "active=53428", "preferred=14921", write=nr_trace)
+    check(narrow, "ACK", "otherId=-1", write=nr_trace)
+    check(narrow, "CHANGED", "table=nr")
+    check(narrow, "CHANGED", "fault=wrong")
+    check(narrow, "CHANGED", "fault=wrong", "after=2")
+    check(narrow, "UNAVAILABLE", "fault=nophone")
+    check(narrow, "CALL", "fault=call", "after=2")
+    check(narrow, "EMPTY", "table=empty")
+    check(narrow, "ACK", "fault=permission", write=nr_trace)
+    check(narrow, "ACK", "fault=locationOff", write=nr_trace)
+    for mode, result in (("rangeSilent", "TIMEOUT"), ("rangeNull", "UNAVAILABLE"),
+                         ("rangeRace", "REJECTED"), ("refuse", "REJECTED"),
+                         ("rangeDenied", "DENIED"), ("rangeLost", "UNAVAILABLE")):
+        check(narrow, result, "fault=" + mode, write=nr_trace)
+    check(undo, "ACK", "table=nr", "fault=locked", write=restore_trace)
+    check(undo, "ACK", "table=nr", "fault=peerUnavailable", write=restore_trace)
+    check(undo, "CHANGED", "table=nr", "firstId=8130")
+    check(undo, "CHANGED", "table=normal")
+    check(undo, "CALL", "table=nr", "fault=call")
+    check(undo, "LOCKED", "table=nr", "fault=profile")
+    for which, binding in ((1, first), (2, other)):
+        target = "sub=" + ("14921" if which == 1 else "53428")
+        check(f"RANGES {which} {binding}", "RANGES " + base, target)
+        check(f"RANGE_SET {which} {binding} {base} {lte}", "ACK", target,
+              write=f"S{which}/6[78, 41]null/3[1][0]/1[2, 1]null")
+        check(f"RANGE_RESTORE {which} {binding} {lte} {base}", "ACK", "table=lte", target,
+              write=f"S{which}/6[78, 41]null/3[1, 3, 41][]/1[2, 1]null")
+    for invalid in (narrow + " ", read_ranges + " extra", "RANGES", "CHECK_RANGES",
+                    narrow.replace(first, "ABC"), narrow.replace("SET 1", "SET 3"),
+                    narrow.replace("SET", "RESTORE"), undo.replace("RESTORE", "SET"),
+                    f"RANGE_SET 1 {first} {lte} 1:1,2:-;3:1:1;6:41,78:-",
+                    f"RANGE_SET 1 {first} {base} " + "7" * 2049, narrow + "\nRANGES"):
+        check(invalid, "INVALID")
+    for bad in ("", base, base + ";", base + ";6:78:-", base + ";2:1:-",
+                nr.replace("1:1,2", "1:1"), nr.replace("1:1,2", "1:1,1"),
+                nr.replace("1:1,2", "1:2,1"), base.replace("1:1,2", "1:1"),
+                base.replace("3:1,3,41", "3:1,41,3"), nr.replace("6:78", "6:0"),
+                nr.replace("6:78", "6:79"), nr.replace("6:78", "6:078"),
+                nr.replace("6:78", "6:78,"), nr.replace("6:78:-", "6:78:-1"),
+                nr.replace("6:78:-", "6:78:0,1"), nr.replace("6:78:-", "6:78:2147483648"),
+                base.replace("6:41,78:-", "6:41,78:1"), nr.replace("6:78", "6:"),
+                nr.replace("3:1,3,41", "3:3,41"), "3:1,3,41:-;6:78:-", "6:78:-;3:1,3,41:-;1:1,2:-"):
+        check(f"RANGE_SET 1 {first} {base} {bad}", "INVALID")
 
     def check_topology(sdk):
         api = f"sdk={sdk}"
@@ -414,6 +586,12 @@ def run(tmp):
     root = tmp / "arrays"
     compile_bridge(root, arrays=True)
     check_topology(31)
+    check(read_ranges, "RANGES " + base, "sdk=31")
+    check(narrow, "ACK", "sdk=32", write=nr_trace)
+    check(narrow, "AMBIGUOUS", "sdk=33", "fault=multiple")
+    check(f"RANGE_SET 2 {other} {base} {nr}", "AMBIGUOUS", "sdk=33", "fault=multiple", "sub=53428")
+    check(f"RANGE_SET 2 {other} {base} {nr}", "ACK", "sdk=33", "firstId=-1", "sub=53428",
+          write=nr_trace.replace("S1", "S2"))
     for sdk in (31, 32, 33):
         check("READ", slots, f"sdk={sdk}")
         check("MAP", "MAP 1 2 " + slots, f"sdk={sdk}")
@@ -430,6 +608,8 @@ def run(tmp):
     check("READ", slots.replace("OK", "READONLY"))
     check("MAP", "TOPOLOGY")
     check(drop, "UNAVAILABLE")
+    check(read_ranges, "RANGES " + base)
+    check(narrow, "ACK", write=nr_trace)
     print(f"RadioCards JVM mock passed {count} cases")
 
 

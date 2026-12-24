@@ -77,6 +77,7 @@ if unzip -p "$ZIP" bin/hnc_applabel.dex 2>/dev/null | LC_ALL=C grep -a -qF "io/h
 if unzip -p "$ZIP" bin/hnc_applabel.dex 2>/dev/null | LC_ALL=C grep -a -qF "io/hnc/applabel/RadioSurvey;"; then ok "radio survey helper in DEX"; else fail "missing radio survey helper in DEX"; fi
 if unzip -p "$ZIP" bin/hnc_applabel.dex 2>/dev/null | LC_ALL=C grep -a -qF "io/hnc/applabel/RadioPolicy;"; then ok "radio policy helper in DEX"; else fail "missing radio policy helper in DEX"; fi
 if unzip -p "$ZIP" bin/hnc_applabel.dex 2>/dev/null | LC_ALL=C grep -a -qF "io/hnc/applabel/RadioCards;"; then ok "per-SIM radio helper in DEX"; else fail "missing per-SIM radio helper in DEX"; fi
+if unzip -p "$ZIP" bin/hnc_applabel.dex 2>/dev/null | LC_ALL=C grep -a -qF "io/hnc/applabel/RadioRanges;"; then ok "selection range helper in DEX"; else fail "missing selection range helper in DEX"; fi
 VER=""; VC=""
 if [ -n "$ROOT_MODULE" ]; then
   unzip -p "$ZIP" module.prop > "$TMP.module.prop" 2>/dev/null

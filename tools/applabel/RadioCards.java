@@ -38,7 +38,7 @@ public final class RadioCards {
     private final Method forward, reverse, phoneId, getter, setter;
     private final String setterPackage;
 
-    private static final class Stop extends Exception {
+    static final class Stop extends Exception {
         final String code;
         Stop(String code) { this.code = code; }
     }
@@ -61,7 +61,9 @@ public final class RadioCards {
     }
 
     private static final class Request {
-        final boolean recovery, withMap;
+        final boolean recovery, withMap, ranges;
+        RadioRanges expectedRange, targetRange;
+        int changedRan;
         final int index;
         String binding, peer;
         long expected, target, peerMask;
@@ -71,14 +73,32 @@ public final class RadioCards {
             for (;;) {
                 int c = System.in.read();
                 if (c == '\n') break;
-                if (c < 32 || c > 126 || line.length() >= 511) throw new Stop("INVALID");
+                if (c < 32 || c > 126 || line.length() >= 2 * RadioRanges.LIMIT + 96)
+                    throw new Stop("INVALID");
                 line.append((char)c);
             }
             if (System.in.read() != -1) throw new Stop("INVALID");
             String[] f = line.toString().split(" ", -1);
             String op = f[0];
             withMap = "MAP".equals(op) || "RECOVER_MAP".equals(op);
-            recovery = "CHECK".equals(op) || "RESTORE".equals(op) || "RECOVER_MAP".equals(op);
+            boolean rangeRead = "RANGES".equals(op) || "CHECK_RANGES".equals(op);
+            ranges = rangeRead || "RANGE_SET".equals(op) || "RANGE_RESTORE".equals(op);
+            recovery = "CHECK".equals(op) || "RESTORE".equals(op) || "RECOVER_MAP".equals(op)
+                    || "CHECK_RANGES".equals(op) || "RANGE_RESTORE".equals(op);
+            if (ranges) {
+                if (f.length != (rangeRead ? 3 : 5) || !f[1].matches("[12]") || !f[2].matches(DIGEST))
+                    throw new Stop("INVALID");
+                index = Integer.parseInt(f[1]) - 1;
+                binding = f[2];
+                if (!rangeRead) {
+                    expectedRange = RadioRanges.parse(f[3]);
+                    targetRange = RadioRanges.parse(f[4]);
+                    changedRan = recovery ? targetRange.narrowedBy(expectedRange)
+                            : expectedRange.narrowedBy(targetRange);
+                }
+                return;
+            }
+            if (line.length() > 511) throw new Stop("INVALID");
             if (f.length == 1 && (withMap || "READ".equals(op) || "CHECK".equals(op))) {
                 index = -1;
                 return;
@@ -166,7 +186,7 @@ public final class RadioCards {
         }
         // TelecomManager.isInCall() returns false on binder failure. Call
         // the same typed method directly to distinguish failure from idle.
-        String state = setter == null ? "READONLY" : "OK";
+        String state = !request.ranges && setter == null ? "READONLY" : "OK";
         try {
             Class<?> telecom = Class.forName("com.android.internal.telecom.ITelecomService");
             Method inCall = telecom.getMethod("isInCall", String.class, String.class);
@@ -374,8 +394,39 @@ public final class RadioCards {
         }
     }
 
+    private String ranges(Request request) throws Exception {
+        int target = request.index;
+        Slot[] first = mapping(request.recovery);
+        Slot selected = first[target];
+        if (selected.issue != null && !"ABSENT".equals(selected.issue)) throw new Stop(selected.issue);
+        if (!request.binding.equals(selected.binding)) throw new Stop("CHANGED");
+        // A multi-ID peer (older ISub) might also contain the target. A
+        // missing peer is valid and must not prevent recovery.
+        String peer = first[1 - target].issue;
+        if (!request.recovery && request.targetRange != null && peer != null && !"ABSENT".equals(peer))
+            throw new Stop(peer);
+        RadioRanges.Writer writer = request.targetRange == null ? null
+                : new RadioRanges.Writer(context, selected.id);
+        RadioRanges current = null;
+        for (int i = 0; i < 2; i++) {
+            RadioRanges observed = RadioRanges.read(phoneType, phone, selected.id);
+            Slot[] after = mapping(request.recovery);
+            if (!selected.sameMapping(after[target])
+                    || (!request.recovery && !first[1 - target].sameMapping(after[1 - target]))
+                    || (current != null && !current.wire.equals(observed.wire)))
+                throw new Stop("VOLATILE");
+            current = observed;
+        }
+        guard(request);
+        if (current.wire.isEmpty()) throw new Stop("EMPTY");
+        if (writer == null) return "RANGES " + current.wire;
+        if (!current.wire.equals(request.expectedRange.wire)) throw new Stop("CHANGED");
+        return writer.send(selected.id, current, request.changedRan, request.targetRange);
+    }
+
     private String execute(Request request) throws Exception {
         guard(request);
+        if (request.ranges) return ranges(request);
         boolean read = request.index < 0;
         int[] physical = request.withMap ? topology() : null;
         Slot[] first = mapping(request.recovery);
@@ -443,13 +494,15 @@ public final class RadioCards {
         } catch (Throwable failure) {
             Throwable cause = failure instanceof InvocationTargetException ? failure.getCause() : failure;
             if (cause instanceof SecurityException) result = "DENIED";
-            else if (cause instanceof NoSuchMethodException || cause instanceof LinkageError
+            else if (cause instanceof UnsupportedOperationException
+                    || cause instanceof NoSuchMethodException || cause instanceof LinkageError
                     || cause instanceof ClassNotFoundException) result = "UNSUPPORTED";
             else result = "UNAVAILABLE";
         }
         byte[] line = (result + "\n").getBytes(StandardCharsets.US_ASCII);
         System.out.write(line, 0, line.length);
         System.out.flush();
-        System.exit(result.startsWith("CARDS ") || result.startsWith("MAP ") || result.equals("ACK") ? 0 : 1);
+        System.exit(result.startsWith("CARDS ") || result.startsWith("MAP ")
+                || result.startsWith("RANGES ") || result.equals("ACK") ? 0 : 1);
     }
 }
