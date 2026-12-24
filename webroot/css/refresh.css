@@ -424,3 +424,6 @@ html:not([data-style="cyber"]):not([data-has-wp="1"]):not([data-glass="liquid"][
   color:#fff !important;
 }
 :root:not([data-style="cyber"]):not([data-has-wp="1"]):not([data-glass="liquid"][data-lg-variant="prism"]):not([data-glass="liquid"][data-lg-variant="dew"]) .qpill.on b {color:#fff !important}
+:root:not([data-style="cyber"]):not([data-has-wp="1"]):not([data-glass="liquid"][data-lg-variant="prism"]):not([data-glass="liquid"][data-lg-variant="dew"]) #p-devices::before {
+  display:none;
+}
