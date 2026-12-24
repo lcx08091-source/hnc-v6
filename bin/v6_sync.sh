@@ -93,6 +93,7 @@ v6_ip6t_mangle_ok() {
 # "已读回的句柄或目标地址 规范键"。重复项按句柄单独移除。
 v6_diff() {
     local rows=$1 targets=$2
+    [ -n "$rows" ] || [ -n "$targets" ] || return 0
     printf '%s\n' "$rows" | awk -v targets="$targets" '
         BEGIN{
             lines=split(targets,a,"\n")
@@ -279,7 +280,7 @@ _parse_hnc_mark_raw() {
             if (($i == "set" || $i == "xset") && $(i-1) == "MARK") mark=$(i+1)
         }
         if (mac != "" && mark != "") print mac, mark
-    }' | sort -u)
+    }') || return 1
     if [ -z "$_out" ]; then
         _out=$(printf '%s\n' "$_in" | awk '
         /--mac-source/ && /--set-(x)?mark/ {
@@ -289,9 +290,12 @@ _parse_hnc_mark_raw() {
                 if ($i == "--set-xmark" || $i == "--set-mark") mark=$(i+1)
             }
             if (mac != "" && mark != "") print mac, mark
-        }' | sort -u)
+        }') || return 1
     fi
-    [ -n "$_out" ] && printf '%s\n' "$_out"
+    # 安卓 sh 不保证支持 pipefail。解析器失败时不能把 sort 的空输出
+    # 当成成功读取到空表，否则 sync_macs 会误清仍在用的设备。
+    [ -n "$_out" ] || return 0
+    printf '%s\n' "$_out" | sort -u
 }
 
 list_marked_devices() {
@@ -317,10 +321,10 @@ list_marked_devices() {
             fi
         fi
     fi
-    parsed=$(_parse_hnc_mark_raw "$raw")
+    parsed=$(_parse_hnc_mark_raw "$raw") || return 1
     if [ -z "$parsed" ] && v6_ip6t_mangle_ok; then
         raw6=$($IP6T -t mangle -L HNC_MARK -n 2>/dev/null) || return 1
-        parsed6=$(_parse_hnc_mark_raw "$raw6")
+        parsed6=$(_parse_hnc_mark_raw "$raw6") || return 1
         [ -n "$parsed6" ] && parsed="$parsed6"
     fi
     [ "$_V6_IP6T_ERROR" = 0 ] || return 1
@@ -355,11 +359,23 @@ EOF
 }
 
 v6_current_mid() {
-    printf '%s\n' "$V6_DEVICES" | awk -v m="$1" '$1==m{print $2;exit}'
+    local owner id
+    while read -r owner id; do
+        if [ "$owner" = "$1" ]; then printf '%s\n' "$id"; return $?; fi
+    done <<EOF
+$V6_DEVICES
+EOF
+    return 0
 }
 
 v6_reassigned() {
-    printf '%s\n' "$V6_DEVICES" | awk -v m="$1" -v id="$2" '$1!=m && $2==id{found=1} END{exit !found}'
+    local owner id
+    while read -r owner id; do
+        if [ "$owner" != "$1" ] && [ "$id" = "$2" ]; then return 0; fi
+    done <<EOF
+$V6_DEVICES
+EOF
+    return 1
 }
 
 v6_read_neighbors() {
@@ -429,7 +445,9 @@ v6_merge() {
         }
         END{
             for(k in seen)if(!other[k])printf "%d %d %s %s\n",tier[k],seen[k],addr[k],substr(k,2)
-        }' | sort -k1,1nr -k2,2nr -k3,3) || return 1
+        }') || return 1
+    [ -n "$ranked" ] || return 0
+    ranked=$(printf '%s\n' "$ranked" | sort -k1,1nr -k2,2nr -k3,3) || return 1
     if [ "${4:-}" = all_live ]; then printf '%s\n' "$ranked"; return 0; fi
     count=$(printf '%s\n' "$ranked" | awk 'NF{n++} END{print n+0}') || return 1
     if [ "$count" -gt "$V6_MAX_ADDRS" ]; then
@@ -442,7 +460,11 @@ v6_merge() {
 }
 
 get_v6_addrs() {
-    v6_read_neighbors "$2" && v6_merge "$1" "" "$(v6_now)" | awk 'NF==4{print $3}'
+    local now merged rc=0
+    v6_read_neighbors "$2" && now=$(v6_now) || return 1
+    merged=$(v6_merge "$1" "" "$now") || rc=$?
+    case "$rc" in 0|8) ;; *) return 1 ;; esac
+    printf '%s\n' "$merged" | awk 'NF==4{print $3}'
 }
 
 _v6_valid_mac() {
@@ -518,7 +540,7 @@ clear_one() {
     case "$mac" in *[A-F]*) mac=$(printf '%s' "$mac" | tr 'A-F' 'a-f') || return 1 ;; esac
     snap="$SNAP_DIR/$mac"
     v6_read_snapshot "$snap" || return 1
-    mid=$(v6_current_mid "$mac")
+    mid=$(v6_current_mid "$mac") || return 1
     if [ -n "$prev_mark" ]; then
         v6_retire "$mac" "${prev_iface:-$iface}" "$prev_mark" "$prev_idx" "$prev_ifb" || return 1
     fi
@@ -559,7 +581,7 @@ sync_one() {
     _v6_valid_mac "$mac" && tc_valid_iface "$iface" || return 1
     case "$mac" in *[A-F]*) mac=$(printf '%s' "$mac" | tr 'A-F' 'a-f') || return 1 ;; esac
     snap="$SNAP_DIR/$mac"
-    mid=$(v6_current_mid "$mac")
+    mid=$(v6_current_mid "$mac") || return 1
     [ -z "$expect" ] || [ "$expect" = "$mid" ] || return 1
     if [ -z "$mid" ]; then
         [ -f "$snap" ] || return 0
@@ -671,7 +693,8 @@ EOF
         [ -f "$f" ] || continue
         mac=${f##*/}
         _v6_valid_mac "$mac" || continue
-        [ -z "$(v6_current_mid "$mac")" ] || continue
+        mid=$(v6_current_mid "$mac") || return 1
+        [ -z "$mid" ] || continue
         clear_one "$mac" "$iface" || { log_error "failed to clear $mac on $iface"; rc=1; }
     done
     return "$rc"
