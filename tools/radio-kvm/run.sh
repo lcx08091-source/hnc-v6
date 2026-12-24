@@ -150,6 +150,18 @@ rc=0
 timeout 120 adb -s emulator-5578 shell \
   "cd $p && HNC_TEST_API=$api TMPDIR=$p ./hnc.test -test.v -test.run '^TestRadioAVDReadOnly$' -test.timeout=90s" \
   | tee "$lab/result.txt" || rc=$?
+# In this disposable, verified emulator only, classify a failure reported
+# by the AOSP phone service. No radio log line leaves the guest.
+if grep -q 'selection GET reference=GET_FAILED' "$lab/result.txt"; then
+  guest_ok
+  if device shell 'logcat -b radio -d -s RILJ RILC | grep -iE "GET_SYSTEM_SELECTION_CHANNELS|getSystemSelectionChannels" | grep -qiE "REQUEST_NOT_SUPPORTED|not supported|not implemented"'; then
+    echo "AVD system selection GET: RIL reports unsupported"
+  elif device shell 'logcat -b radio -d -s RILJ RILC | grep -iE "GET_SYSTEM_SELECTION_CHANNELS|getSystemSelectionChannels" | grep -qi "RADIO_NOT_AVAILABLE"'; then
+    echo "AVD system selection GET: radio unavailable"
+  else
+    echo "AVD system selection GET: no matching RIL failure category"
+  fi
+fi
 # Observe the same unmodified helper in a separate process. Preserve the result above.
 for mode in slots default; do
   if [[ $mode == default && $api -lt 31 ]]; then continue; fi

@@ -215,6 +215,18 @@ public final class PolicyProbe {
             Throwable cause = e.getCause();
             if (cause instanceof UnsupportedOperationException) return "UNSUPPORTED";
             if (cause instanceof SecurityException) return "DENIED";
+            if (cause instanceof NullPointerException) return "FRAMEWORK_NULL";
+            if (cause instanceof IllegalStateException) {
+                String why = cause.getMessage();
+                // AOSP PhoneInterfaceManager EVENT_GET_SYSTEM_SELECTION_CHANNELS_DONE
+                // has a historical misspelling. Never log the exception message.
+                if ("Failed to retrieve system selecton channels".equals(why)
+                        || "Failed to retrieve system selection channels".equals(why))
+                    return "GET_FAILED";
+                return "SERVICE_STATE";
+            }
+            if (cause instanceof IllegalArgumentException) return "BAD_ARGUMENT";
+            if (cause instanceof android.os.RemoteException) return "BINDER_FAILED";
             return "SERVICE_ERROR";
         } catch (Throwable t) {
             return "PROBE_ERROR";

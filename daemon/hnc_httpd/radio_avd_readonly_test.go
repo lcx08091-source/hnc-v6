@@ -203,7 +203,7 @@ func avdRangeStatus(raw, policy, detail string) string {
 	}
 	switch raw {
 	case "EMPTY", "UNAVAILABLE", "UNSUPPORTED", "DENIED", "TIMEOUT", "LOCKED",
-		"AMBIGUOUS", "CHANGED", "VOLATILE", "INVALID", "UNCONFIRMED", "CALL":
+		"AMBIGUOUS", "CHANGED", "VOLATILE", "INVALID", "UNCONFIRMED", "CALL", "RANGE_STATE", "RANGE_FRAMEWORK":
 		return raw
 	}
 	if strings.HasPrefix(raw, "RANGES ") {
@@ -233,7 +233,8 @@ func avdRangeReference(t *testing.T, dir string) (string, string) {
 	}
 	switch line {
 	case "EMPTY", "UNSUPPORTED", "SERVICE_ERROR", "NO_RESULT", "BAD_SIGNATURE", "BAD_API",
-		"BAD_SLOT", "BAD_ROWS", "LOCKED", "PROBE_ERROR", "DENIED":
+		"BAD_SLOT", "BAD_ROWS", "LOCKED", "PROBE_ERROR", "DENIED", "FRAMEWORK_NULL",
+		"GET_FAILED", "SERVICE_STATE", "BAD_ARGUMENT", "BINDER_FAILED":
 		return line, ""
 	}
 	if digest, ok := strings.CutPrefix(line, "TABLE "); ok && validCardBinding(digest) {
