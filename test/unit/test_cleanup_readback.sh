@@ -191,59 +191,85 @@ if ! stop_run && [ -d "$HNC_DIR/run/app_limits.targets" ] &&
 else test_fail "清理异常未保留重试标志 $(cat "$HNC_DIR/stop-answer" 2>/dev/null)"; fi
 mock_teardown
 
-# 自动重启只在全部网络规则读回核验通过后执行。替身仅记录调用，不启动真服务。
-test_start "清理失败不重启服务，规则读回成功后仅重启一次"
-clean_fixture
-# 测试副本只把允许的安装路径指向临时目录，不改生产搜索路径。
-sed "s|/data/adb/modules/hotspot_net_ctl/service.sh|$HNC_DIR/service.sh|g" \
-    "$HNC_DIR/bin/cleanup.sh" > "$HNC_DIR/bin/cleanup.test.sh"
-mv "$HNC_DIR/bin/cleanup.test.sh" "$HNC_DIR/bin/cleanup.sh"
-for tool in iptables ip6tables; do
-    cat > "$MOCK_BIN_DIR/$tool" <<EOF
+# 模拟升级观察期已有三次进程重启。主动停机后即使清理失败，手动恢复时
+# HTTPD 和 watchdog 的新 PID 也不能给崩溃计数各加一次而触发回滚。
+restart_fixture() {
+    clean_fixture
+    echo 100 > "$HNC_DIR/data/rollback.observing"
+    echo 3 > "$HNC_DIR/data/rollback.restarts"
+    echo 9000001 > "$HNC_DIR/data/rollback.lastpid_httpd"
+    echo 9000002 > "$HNC_DIR/data/rollback.lastpid_watchdog"
+    for f in hnc_offload_guard hotspot_autostart; do
+        echo "exit 0" > "$HNC_DIR/bin/$f.sh"
+    done
+    # 只在测试副本中将所有安装位置指向临时目录。
+    sed 's|/data/adb/|$HNC_DIR/install/|g' "$HNC_DIR/bin/cleanup.sh" > "$HNC_DIR/bin/cleanup.test.sh"
+    mv "$HNC_DIR/bin/cleanup.test.sh" "$HNC_DIR/bin/cleanup.sh"
+    mkdir -p "$HNC_DIR/install/modules/hotspot_net_ctl"
+    echo 'echo started >> "$HNC_DIR/restarts"' > "$HNC_DIR/install/modules/hotspot_net_ctl/service.sh"
+    printf '#!%s\n"$@"\n' "$HNC_TEST_SH" > "$MOCK_BIN_DIR/nohup"
+    chmod +x "$MOCK_BIN_DIR/nohup"
+}
+
+observe_manual_recovery() {
+    # 只替换进程和端口探测，计数与回滚判断走真实 observe。
+    cat > "$HNC_DIR/healthy.sh" <<'EOF'
+pidfile_pid_matches() { [ -s "$1" ]; }
+rb_port_listening() { return 0; }
+EOF
+    echo 9000011 > "$HNC_DIR/run/httpd.pid"
+    echo 9000012 > "$HNC_DIR/run/watchdog.pid"
+    HNC_RB_NOW_OVERRIDE=101 HNC_RB_STUB="$HNC_DIR/healthy.sh" \
+        sh "$HNC_DIR/bin/hnc_rollback.sh" observe "$HNC_DIR" &&
+        [ "$(cat "$HNC_DIR/data/rollback.restarts")" = 3 ] &&
+        [ "$(cat "$HNC_DIR/data/rollback.lastpid_httpd")" = 9000011 ] &&
+        [ "$(cat "$HNC_DIR/data/rollback.lastpid_watchdog")" = 9000012 ] &&
+        [ ! -e "$HNC_DIR/data/rollback.json" ]
+}
+
+for mode in restart safe_release; do
+    test_start "$mode：防火墙读回失败不重启，手动恢复不计崩溃，重试成功仅启动一次"
+    restart_fixture
+    for tool in iptables ip6tables; do
+        cat > "$MOCK_BIN_DIR/$tool" <<EOF
 #!$HNC_TEST_SH
 [ ! -f "\$HNC_DIR/deny" ] || exit 4
 printf '%s\n' '-P FORWARD ACCEPT'
 EOF
-    chmod +x "$MOCK_BIN_DIR/$tool"
-done
-printf '%s\n' 'echo started >> "$HNC_DIR/restarts"' > "$HNC_DIR/service.sh"
-cat > "$MOCK_BIN_DIR/nohup" <<EOF
-#!$HNC_TEST_SH
-"\$@"
-EOF
-chmod +x "$MOCK_BIN_DIR/nohup"
-touch "$HNC_DIR/deny"
-if ! sh "$HNC_DIR/bin/cleanup.sh" restart > "$HNC_DIR/answer" 2>&1 &&
-    [ ! -e "$HNC_DIR/restarts" ] &&
-    ! grep -q "restart: respawning" "$HNC_DIR/logs/service.log" &&
-    rm -f "$HNC_DIR/deny" &&
-    sh "$HNC_DIR/bin/cleanup.sh" restart > "$HNC_DIR/answer" 2>&1; then
-    # 后台替身写盘需等待，不触碰网络状态。
-    n=0
-    while [ ! -f "$HNC_DIR/restarts" ] && [ "$n" -lt 20 ]; do
-        sleep 0.1
-        n=$((n+1))
+        chmod +x "$MOCK_BIN_DIR/$tool"
     done
-    if [ "$(cat "$HNC_DIR/restarts" 2>/dev/null)" = started ]; then test_pass
-    else test_fail "核验成功后服务没有重启一次"; fi
-else
-    test_fail "清理失败时错误重启服务或重试未成功"
-fi
-mock_teardown
+    touch "$HNC_DIR/deny"
+    if ! sh "$HNC_DIR/bin/cleanup.sh" "$mode" > "$HNC_DIR/answer" 2>&1 &&
+        grep -q 'cannot inspect iptables filter' "$HNC_DIR/answer" &&
+        [ ! -e "$HNC_DIR/restarts" ] &&
+        ! grep -q "restart: respawning" "$HNC_DIR/logs/service.log" &&
+        observe_manual_recovery &&
+        rm -f "$HNC_DIR/deny" &&
+        sh "$HNC_DIR/bin/cleanup.sh" "$mode" > "$HNC_DIR/answer" 2>&1; then
+        n=0
+        while [ ! -s "$HNC_DIR/restarts" ] && [ "$n" -lt 20 ]; do
+            sleep 0.1
+            n=$((n+1))
+        done
+        if [ "$(cat "$HNC_DIR/restarts" 2>/dev/null)" = started ]; then test_pass
+        else test_fail "核验成功后服务没有重启一次"; fi
+    else
+        test_fail "清理失败时错误重启、恢复误计崩溃或重试未成功"
+    fi
+    mock_teardown
 
-# 离线重启的 IPC 归还失败必须保留热点服务，供用户排障后重试。
-test_start "重启归还卸载失败时保留 IPC 服务端"
-clean_fixture
-cat > "$HNC_DIR/bin/hnc_offload_guard.sh" <<'EOF'
-#!/system/bin/sh
-[ ! -f "$HNC_DIR/deny" ]
-EOF
-touch "$HNC_DIR/deny" "$HNC_DIR/run/offload_guard.ipc" "$HNC_DIR/run/hotspotd.sock"
-if ! sh "$HNC_DIR/bin/cleanup.sh" restart > "$HNC_DIR/answer" 2>&1 &&
-    [ -e "$HNC_DIR/run/hotspotd.sock" ] &&
-    grep -q 'keep hotspotd for IPC retry' "$HNC_DIR/logs/service.log"; then
-    test_pass
-else
-    test_fail "归还失败后 IPC 重试入口丢失"
-fi
-mock_teardown
+    test_start "$mode：IPC 归还失败提前退出时保留热点服务，手动恢复不计崩溃"
+    restart_fixture
+    echo 'exit 1' > "$HNC_DIR/bin/hnc_offload_guard.sh"
+    touch "$HNC_DIR/run/offload_guard.ipc" "$HNC_DIR/run/hotspotd.sock"
+    if ! sh "$HNC_DIR/bin/cleanup.sh" "$mode" > "$HNC_DIR/answer" 2>&1 &&
+        [ -e "$HNC_DIR/run/hotspotd.sock" ] && [ -e "$HNC_DIR/run/offload_guard.ipc" ] &&
+        grep -q 'keep hotspotd for IPC retry' "$HNC_DIR/logs/service.log" &&
+        ! grep -q 'restart: respawning' "$HNC_DIR/logs/service.log" &&
+        observe_manual_recovery; then
+        test_pass
+    else
+        test_fail "IPC 重试入口丢失、错误重启或恢复误计崩溃"
+    fi
+    mock_teardown
+done

@@ -26,7 +26,7 @@ log() { echo "[$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null)] [CLEANUP] $1" >> "$LOG"
 # rc3 修 N-15: mode dispatch
 # rules   - 只清 tc/iptables 规则, 保留进程 + JSON 数据 (WebUI "清空限速规则")
 # all     - 全清 + 杀所有进程 (默认, 模块卸载用)
-# restart - 同 all + 留 service.wanted marker 让 service.sh 重启
+# restart - 停机并清理，核验通过且未暂停时才重新启动服务
 # 旧行为等价于 MODE=all, 向后兼容: 无参 = all
 MODE="${1:-all}"
 case "$MODE" in
@@ -49,7 +49,7 @@ fi
 
 if [ "$MODE" = "safe_release" ]; then
     MODE=restart
-    log "safe_release alias: cleanup resources then respawn service.sh"
+    log "safe_release alias: restart only after verified cleanup"
 fi
 
 # 完整停机与热重启都要先冻结写者，再通过仍存活的 hotspotd 撤销加速兜底。
@@ -137,6 +137,12 @@ if [ -f "$HNC_DIR/bin/hotspot_autostart.sh" ]; then
         cleanup_error "cannot cancel queued hotspot worker"
 fi
 _cleanup_stop_group service sentinel watchdog dpid_guard launcher dpid dpid.child hotspot httpd
+# 两个进程均为主动停机。即使后续清理失败，手动恢复时的新 PID 也不能
+# 计入升级观察期的崩溃次数。只重置 PID 基线，保留此前累计的次数。
+if [ "$MODE" = restart ]; then
+    rm -f "$HNC_DIR/data/rollback.lastpid_httpd" "$HNC_DIR/data/rollback.lastpid_watchdog" ||
+        cleanup_error "cannot reset rollback PID baseline"
+fi
 _guard="${0%/*}/hnc_offload_guard.sh"
 [ -f "$_guard" ] || _guard="$HNC_DIR/bin/hnc_offload_guard.sh"
 if [ -f "$_guard" ]; then
@@ -476,7 +482,6 @@ trap - EXIT INT TERM HUP
 # 改为直接 fork service.sh · nohup + & 脱离 cleanup.sh 生命周期
 # (cleanup.sh exit 后 service.sh 仍活 + setsid 保留 session 独立).
 if [ "$MODE" = "restart" ] && [ "$cleanup_rc" = 0 ] && [ ! -f "$HNC_DIR/data/hnc.paused" ]; then
-    rm -f "$HNC_DIR/data/rollback.lastpid_httpd" "$HNC_DIR/data/rollback.lastpid_watchdog" 2>/dev/null || true
     SERVICE_SH=""
     # 只接受实际安装位置，运行时缓存不能引入新的 root 执行路径。
     MODDIR_READ=$(cat "$RUN/service.path" 2>/dev/null)

@@ -86,7 +86,7 @@ function renderSettingsPanel(anim1) {
     sItem(['gray', 'tool'], 'tc 修复失败 / 上行失败', '自修复熔断 · 上行 IFB/police 失败', val(nz(sla.tc_repair_fail_count) + ' / ' + nz(sla.uplink_fail_count), sla.tc_repair_fail_count == null && sla.uplink_fail_count == null ? '' : num(sla.tc_repair_fail_count) + num(sla.uplink_fail_count) ? 'warn' : 'ok')))]);
   groups.push(['维护', setVaultRowsHtml() +
     (localControlAvailable() ? sBtn(['orange', 'bolt'], '暂停 HNC', '保留配置并停止网络管控，可从本机模块管理器恢复', 'svc-pause', '暂停', 'warn') : '') +
-    sBtn(['blue', 'refresh'], '重启 HNC 服务', '重新启动所有后台管控与识别服务（已设好的规则不会丢失，耗时约几秒）', 'svc-restart', '重启', 'danger') +
+    sBtn(['blue', 'refresh'], '重启 HNC 服务', '保留已保存的配置，清理成功后才重启', 'svc-restart', '重启', 'danger') +
     (retryConfig || sFold('ttl', ['orange', 'refresh'], '离线规则自动清理', num(c.stale_rule_ttl_days, 30) ? '每日检查已确认离线超过 ' + num(c.stale_rule_ttl_days, 30) + ' 天的设备' : '已关闭 · 不自动清理离线记录',
       '<div style="display:flex;gap:8px"><span class="box" style="flex:1"><input id="ttl-days" type="number" min="0" max="3650" step="1" inputmode="numeric" value="' + num(c.stale_rule_ttl_days, 30) + '"><span class="u">天</span></span><button class="btn pri press" data-act="ttl-save">保存</button></div><div class="note">填 0 关闭自动清理。保存期限不会立即清理。仅回收核实超期的离线限速记录和闲置设备编号。保留弱网（延迟、抖动、丢包）、SQM、独立应用策略、黑白名单及待补挂的记录。时间、在线状态或归属不明时跳过。</div>',
       val(num(c.stale_rule_ttl_days, 30) ? num(c.stale_rule_ttl_days, 30) + ' 天' : '关闭'))) +

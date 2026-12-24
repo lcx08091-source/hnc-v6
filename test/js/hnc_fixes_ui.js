@@ -1903,6 +1903,27 @@ cases['guard-mode-readback'] = async function () {
   assert(reports === 4, '所有结果均执行一次独立诊断');
 };
 
+cases['release-feedback'] = async function () {
+  for (const health of [{}, { status: 'ok' }]) {
+    const S = { connected: true }, messages = [];
+    let check, booted = false;
+    const page = loadSafe(js('devices'), ['doRelease'], {
+      S, confirmSheet: async () => true, toast: text => messages.push(text),
+      api: { action: async () => ({ ok: true }), get: async () => health },
+      setTimeout: fn => { check = fn; }, boot: () => { booted = true; },
+      errText: e => e.message, renderDevices: () => {}
+    });
+    page.doRelease();
+    await new Promise(resolve => setImmediate(resolve));
+    assert(messages.length === 1 && /已提交/.test(messages[0]) && !/已释放/.test(messages[0]),
+      '异步调度成功不能确认资源已释放');
+    check();
+    await new Promise(resolve => setImmediate(resolve));
+    assert(health.status === 'ok' ? booted && messages.length === 2 :
+      !booted && !S.connected && S.bootErr && messages.length === 1, '健康检查回包有效后才能提示后端可连接');
+  }
+};
+
 cases['quick-health-feedback'] = async function () {
   const S = {}, calls = [], messages = [];
   let response = { ok: true }, health = { cards: [{ id: 'system' }], subline: '状态明细' }, shown;

@@ -2268,7 +2268,7 @@ document.addEventListener('click', function (e) {
     case 'url-copy': copyText(remoteUrl()).then(function (ok) { toast(ok ? '已复制访问地址' : '复制失败', ok ? 'ok' : 'err'); }); break;
     case 'url-share': if (navigator.share) navigator.share({ title: 'HNC', url: remoteUrl() }).catch(function () {}); else copyText(remoteUrl()).then(function () { toast('已复制访问地址'); }); break;
     case 'pair-new': busyWhile(a, pairNew()); break;
-    case 'svc-restart': confirmSheet('重启 HNC 服务？', '重新启动所有后台管控与识别服务，已设好的规则不会丢失，期间网络管控会短暂重载约几秒。', '重启').then(function (ok) { if (ok) api.action('restart_service', {}, { timeout: 20000, maxTime: 18 }).then(function () { toast('正在重启…'); setTimeout(function () { location.reload(); }, 2500); }).catch(function (e2) { toast(errText(e2), 'err'); }); }); break;
+    case 'svc-restart': confirmSheet('重启 HNC 服务？', '将停止后台服务并清理运行中的规则，保留已保存的配置。清理失败时不会自动重启，请在本机查看服务日志。', '重启').then(function (ok) { if (ok) api.action('restart_service', {}, { timeout: 20000, maxTime: 18 }).then(function () { toast('已提交重启请求…'); setTimeout(function () { location.reload(); }, 2500); }).catch(function (e2) { toast(errText(e2), 'err'); }); }); break;
     case 'cache-clear': busyWhile(a, api.action('cache_clear')).then(function (r3) { toast('缓存已清理' + (r3.detail ? ' · ' + r3.detail : '')); }).catch(function (e2) { toast(errText(e2), 'err'); }); break;
     case 'eval-enable':
       busyWhile(a, api.post('/api/self/toggle', { enabled: true })).then(function (r) {
