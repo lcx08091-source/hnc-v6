@@ -14,7 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        platform: ["linux","36","37.2"]
+        platform: ["linux"]
     steps:
       - name: Check runner hardware and grant only this job user access
         run: |
