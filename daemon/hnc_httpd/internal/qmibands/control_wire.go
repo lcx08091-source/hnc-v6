@@ -11,20 +11,25 @@ import (
 // A private pipe protocol, not the WebUI protocol. No op accepts message
 // numbers, TLV tags, device paths, shell text or arbitrary byte strings.
 type ControlJob struct {
-	Op     string
-	Plan   *ControlPlan `json:",omitempty"`
-	Target *CellInput   `json:",omitempty"`
+	// A restore is authorized against the most recent independent GET,
+	// not the possibly obsolete data subscription from the start of the trial.
+	RestoreDDS       int  `json:",omitempty"`
+	RestoreTemporary bool `json:",omitempty"`
+	Op               string
+	Plan             *ControlPlan `json:",omitempty"`
+	Target           *CellInput   `json:",omitempty"`
 }
 
 type ControlResult struct {
 	State    State
 	Snapshot *ControlSnapshot `json:",omitempty"` // taken BEFORE any SET
+	NotSent  bool             // definitive pre-dispatch refusal; false on an interrupted worker
 	Sent     bool
 	Ack      bool
 }
 
 func (r ControlResult) Valid() bool {
-	if !r.State.valid() || r.Ack && (!r.Sent || r.State != Observed) || r.Sent && !r.Ack && r.State == Observed {
+	if !r.State.valid() || r.NotSent && (r.Sent || r.State == Observed) || r.Ack && (!r.Sent || r.State != Observed) || r.Sent && !r.Ack && r.State == Observed {
 		return false
 	}
 	if r.Snapshot == nil {
@@ -34,6 +39,10 @@ func (r ControlResult) Valid() bool {
 }
 
 const setPolicy uint16 = 0x0033
+
+func (j ControlJob) Restorable(s ControlSnapshot) bool {
+	return j.Op == "restore" && j.Plan != nil && j.RestoreDDS == s.DDS && j.RestoreTemporary == s.Temporary && j.Plan.CanRestore(s)
+}
 
 func (j ControlJob) write() (uint16, []byte, error) {
 	p := j.Plan
@@ -92,12 +101,15 @@ func Control(ctx context.Context, job ControlJob) ControlResult {
 func control(parent context.Context, open func() (transport, error), j ControlJob) ControlResult {
 	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 	defer cancel()
-	var result ControlResult
+	result := ControlResult{NotSent: j.Op != "probe"}
 	result.State = state(controlRequest(ctx, open, j, &result))
 	return result
 }
 
 func controlRequest(ctx context.Context, open func() (transport, error), j ControlJob, out *ControlResult) error {
+	if j.Op != "restore" && (j.RestoreDDS != 0 || j.RestoreTemporary) {
+		return errMalformed
+	}
 	client := -1
 	var msg uint16
 	var body []byte
@@ -203,7 +215,7 @@ func controlRequest(ctx context.Context, open func() (transport, error), j Contr
 	if client < 0 {
 		return nil
 	}
-	if selected == nil || j.Op == "apply" && !j.Plan.Base.Same(s) || j.Op == "restore" && !j.Plan.CanRestore(s) {
+	if selected == nil || j.Op == "apply" && !j.Plan.Base.Same(s) || j.Op == "restore" && !j.Restorable(s) {
 		return errAmbiguous
 	}
 	if err := ctx.Err(); err != nil {
@@ -212,6 +224,7 @@ func controlRequest(ctx context.Context, open func() (transport, error), j Contr
 	tx := newTransaction()
 	frame := append([]byte{0, byte(tx), byte(tx >> 8), byte(msg), byte(msg >> 8), byte(len(body)), byte(len(body) >> 8)}, body...)
 	defer clear(frame)
+	out.NotSent = false
 	if err := selected.send(n, frame); err != nil {
 		return err
 	}

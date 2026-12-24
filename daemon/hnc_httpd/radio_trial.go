@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"sync"
 	"time"
@@ -20,6 +21,7 @@ const radioTrialDuration = time.Minute
 // Token 只用于绑定同一时刻的数据卡及用户偏好，不能替代本机身份鉴权。
 // 接口只展示用户偏好。驻留和速率必须通过另外的实时评估观察。
 type radioPreferenceStatus struct {
+	Lock        *radioLockStatus      `json:"lock,omitempty"`
 	PerCard     bool                  `json:"per_card,omitempty"`
 	Cards       *radioCards           `json:"cards,omitempty"`
 	State       string                `json:"state"`
@@ -42,27 +44,29 @@ type radioPreferenceStatus struct {
 // 持久化到 data，独立于短期 run 目录。重启后即恢复，不延续旧挑战或计时。
 // 不保存基站信息、手机号码、SIM 标识和原始 dumpsys 文本。
 type radioPending struct {
-	Bridge           bool   `json:"bridge,omitempty"`
-	PeerBefore       int    `json:"peer_before,omitempty"`
-	HadData          bool   `json:"had_data,omitempty"`
-	Attempts         int    `json:"attempts,omitempty"`
-	RestoreAttempted bool   `json:"restore_attempted,omitempty"` // 发命令前落盘，重启也不重复写入
-	WatchUntil       int64  `json:"watch_until,omitempty"`       // 重启仍按准备写入时的期限核对迟到的变更
-	ID               string `json:"id"`
-	Slot             int    `json:"slot"`
-	Before           int    `json:"before"`
-	Target           int    `json:"target"`
-	Peer             string `json:"peer,omitempty"` // 仅 30 秒验证保存副卡映射与原偏好的摘要
+	Modem            *modemRecord `json:"modem,omitempty"`
+	Bridge           bool         `json:"bridge,omitempty"`
+	PeerBefore       int          `json:"peer_before,omitempty"`
+	HadData          bool         `json:"had_data,omitempty"`
+	Attempts         int          `json:"attempts,omitempty"`
+	RestoreAttempted bool         `json:"restore_attempted,omitempty"` // 发命令前落盘，重启也不重复写入
+	WatchUntil       int64        `json:"watch_until,omitempty"`       // 重启仍按准备写入时的期限核对迟到的变更
+	ID               string       `json:"id"`
+	Slot             int          `json:"slot"`
+	Before           int          `json:"before"`
+	Target           int          `json:"target"`
+	Peer             string       `json:"peer,omitempty"` // 仅 30 秒验证保存副卡映射与原偏好的摘要
 }
 
 func (p radioPending) duration() time.Duration {
-	if !p.Bridge && p.Peer != "" {
+	if p.Modem == nil && !p.Bridge && p.Peer != "" {
 		return radioVerifyDuration
 	}
 	return radioTrialDuration
 }
 
 type radioTrialController struct {
+	modem          modemSession
 	bridge         cardBridge
 	cards          cardSession
 	dir            string
@@ -91,6 +95,7 @@ func newRadioTrialController(dir string) *radioTrialController {
 	c := &radioTrialController{dir: dir, run: androidRadioCmd, profiles: verifiedRadioFirmware, validation: validationRadioFirmware, settings: runtime.GOOS == "android" && os.Geteuid() == 0, wake: make(chan struct{}, 1)}
 	if c.settings {
 		c.bridge = c.androidCards
+		c.modem.run = androidModem
 	}
 	c.loadFailed = c.load() != nil
 	return c
@@ -117,24 +122,12 @@ func (c *radioTrialController) load() error {
 	if err != nil || !runfs.ValidRegular(st) || st.Mode().Perm() != 0600 {
 		return errRadioJournal
 	}
-	b, err := runfs.ReadRegular(c.path(), 1024)
+	b, err := runfs.ReadRegular(c.path(), modemPipeLimit)
 	var p radioPending
 	if err != nil || !runfs.StillSource(c.path(), st) || json.Unmarshal(b, &p, json.RejectUnknownMembers(true)) != nil {
 		return errRadioJournal
 	}
-	if !validCardBinding(p.ID) || p.Slot < 1 || p.Slot > 2 || p.WatchUntil < 0 ||
-		!validCardMask(p.Before) || !validCardMask(p.Target) || p.Before^p.Target != radioNR ||
-		(p.Peer != "" && !validCardBinding(p.Peer)) {
-		return errRadioJournal
-	}
-	if p.Bridge {
-		if p.RestoreAttempted || radioComparable(p.Before)&radioLTE == 0 ||
-			p.Attempts < 0 || p.Attempts > cardAutoRestores || (p.Attempts == 0) != (p.WatchUntil > 0) ||
-			p.Peer == p.ID || (p.Peer == "" && p.PeerBefore != 0) || (p.Peer != "" && !validCardMask(p.PeerBefore)) {
-			return errRadioJournal
-		}
-	} else if p.PeerBefore != 0 || p.Attempts != 0 || p.HadData ||
-		p.Before&radioLTE == 0 || p.Before&radioLTECA != 0 || p.Peer != "" && p.Before&radioNR == 0 {
+	if !p.valid() {
 		return errRadioJournal
 	}
 	c.trial, c.written = &p, st
@@ -176,7 +169,7 @@ func (c *radioTrialController) ownsRecord() bool {
 	// 重新核对权限、文件身份和完整内容，不能只比较元数据。
 	verification := radioTrialController{dir: c.dir}
 	return verification.load() == nil && verification.trial != nil &&
-		*verification.trial == *c.trial && os.SameFile(c.written, verification.written) &&
+		reflect.DeepEqual(verification.trial, c.trial) && os.SameFile(c.written, verification.written) &&
 		runfs.StillSource(c.path(), c.written)
 }
 
@@ -380,6 +373,10 @@ func (c *radioTrialController) finish(state, detail string, r radioReading) radi
 // 即使发起请求的浏览器已经断开，也要独立尝试恢复。无服务时可恢复，
 // 卡槽、订阅、通话或固件无法核实时保留恢复记录，不向另一张卡写入。
 func (c *radioTrialController) recover() radioPreferenceStatus {
+	if c.trial != nil && c.trial.Modem != nil {
+		v := c.restoreLock(false)
+		return radioPreferenceStatus{State: v.State, Detail: v.Detail}
+	}
 	if c.trial != nil && c.trial.Bridge {
 		return c.restoreCard(false)
 	}
@@ -517,6 +514,16 @@ func (s *server) radioPreference(ctx context.Context, op, token string) (radioPr
 		}
 		return c.status("conflict", errRadioJournal.Error(), radioReading{}), errRadioJournal
 	}
+	if c.trial != nil && c.trial.Modem != nil {
+		if op != "state" && op != "check" {
+			return radioPreferenceStatus{}, errRadioStale
+		}
+		lock := c.lockStatus()
+		return radioPreferenceStatus{State: "readonly", Slot: c.trial.Slot, Detail: "频段或小区试用未结束，请先恢复原设置。", Lock: &lock}, nil
+	}
+	if op != "state" && op != "check" && op != "restore" {
+		c.modem.offer = modemOffer{}
+	}
 	if c.trial == nil && c.bridge != nil {
 		switch op {
 		case "state", "check":
@@ -607,7 +614,11 @@ func (s *server) radioTrialLoop(stop <-chan struct{}) {
 	for {
 		c.mu.Lock()
 		var next <-chan time.Time
-		if c.trial != nil && !c.loadFailed {
+		if c.trial != nil && !c.loadFailed && c.trial.Modem != nil {
+			if delay := c.monitorLock(); delay > 0 {
+				next = time.After(delay)
+			}
+		} else if c.trial != nil && !c.loadFailed {
 			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 			v := c.inspect(ctx, false)
 			cancel()
@@ -649,4 +660,26 @@ func (s *server) radioTrialLoop(stop <-chan struct{}) {
 		case <-next:
 		}
 	}
+}
+
+// These records share a lock and a path, never their command formats.
+func (p radioPending) valid() bool {
+	if p.Modem != nil {
+		return p.validModem()
+	} else if !validCardBinding(p.ID) || p.Slot < 1 || p.Slot > 2 || p.WatchUntil < 0 ||
+		!validCardMask(p.Before) || !validCardMask(p.Target) || p.Before^p.Target != radioNR ||
+		(p.Peer != "" && !validCardBinding(p.Peer)) {
+		return false
+	}
+	if p.Bridge {
+		if p.RestoreAttempted || radioComparable(p.Before)&radioLTE == 0 ||
+			p.Attempts < 0 || p.Attempts > cardAutoRestores || (p.Attempts == 0) != (p.WatchUntil > 0) ||
+			p.Peer == p.ID || (p.Peer == "" && p.PeerBefore != 0) || (p.Peer != "" && !validCardMask(p.PeerBefore)) {
+			return false
+		}
+	} else if p.PeerBefore != 0 || p.Attempts != 0 || p.HadData ||
+		p.Before&radioLTE == 0 || p.Before&radioLTECA != 0 || p.Peer != "" && p.Before&radioNR == 0 {
+		return false
+	}
+	return true
 }

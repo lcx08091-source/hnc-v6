@@ -148,7 +148,12 @@ func (c *radioTrialController) androidCards(parent context.Context, line string)
 	cmd.Env = append(hubSanitizedAndroidEnv(), "CLASSPATH="+dex)
 	cmd.WaitDelay = 250 * time.Millisecond
 	cmd.Stdin = strings.NewReader(line + "\n")
-	b, over, err := safeexec.Capture(ctx, cmd, 384, false)
+	limit := 384
+	rangeRead := strings.HasPrefix(line, "RANGES ") || strings.HasPrefix(line, "CHECK_RANGES ")
+	if rangeRead {
+		limit = 2056
+	}
+	b, over, err := safeexec.Capture(ctx, cmd, limit, false)
 	if ctx.Err() != nil {
 		return "TIMEOUT"
 	}
@@ -156,12 +161,12 @@ func (c *radioTrialController) androidCards(parent context.Context, line string)
 		return "UNCONFIRMED"
 	}
 	out := string(b[:len(b)-1])
-	if err == nil && (out == "ACK" || strings.HasPrefix(out, "CARDS ") || strings.HasPrefix(out, "MAP ")) {
+	if err == nil && (out == "ACK" || strings.HasPrefix(out, "CARDS ") || strings.HasPrefix(out, "MAP ") || rangeRead && strings.HasPrefix(out, "RANGES ")) {
 		return out
 	}
 	if onlyRadioExit(err, 1) {
 		switch out {
-		case "DENIED", "CALL", "LOCKED", "LEGACY", "UNAVAILABLE", "AMBIGUOUS", "CHANGED", "MASK_INVALID", "UNSUPPORTED", "VOLATILE", "INVALID", "REJECTED", "TOPOLOGY":
+		case "DENIED", "CALL", "LOCKED", "LEGACY", "UNAVAILABLE", "AMBIGUOUS", "CHANGED", "MASK_INVALID", "UNSUPPORTED", "VOLATILE", "INVALID", "REJECTED", "TOPOLOGY", "TIMEOUT", "EMPTY":
 			return out
 		}
 	}

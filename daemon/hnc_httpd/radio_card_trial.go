@@ -24,6 +24,18 @@ func (c *radioTrialController) startCard(ctx context.Context, token string, enab
 	if i < 0 || !cards.frame.ready() || radioRemaining(c.offeredAt.Add(radioTrialDuration)) <= 0 {
 		return stale()
 	}
+	// The original ticket can be nearly a minute old. Observe which
+	// connection is actually at risk now, without targeting by data role.
+	fresh, ok := parseCardFrame(c.bridge(ctx, "READ"))
+	if !ok || ctx.Err() != nil {
+		return stale()
+	}
+	if !sameCards(cardMap{frame: cards.frame}, cardMap{frame: fresh}) {
+		// The ticket was valid, but this is now a different subscription
+		// or preference. Report the pre-dispatch conflict just like SET.
+		return c.status("conflict", cardReason("CHANGED")+" 未发起写入。", radioReading{}), nil
+	}
+	cards.frame = fresh
 	selected, peer := cards.frame.slots[i], cards.frame.slots[1-i]
 	if selected.binding == "" || radioComparable(selected.mask)&radioLTE == 0 || (selected.mask&radioNR != 0) == enable {
 		return stale()
@@ -123,7 +135,9 @@ func (c *radioTrialController) inspectCards(ctx context.Context, keep bool) radi
 	}
 	// A trial starting with no data connection is valid. Only treat a
 	// sustained, positively observed loss of the original data link as loss.
-	if p.HadData && f.active == p.Slot && s.link == "DOWN" {
+	// During failover Android can temporarily withdraw the active role or
+	// move it to the peer. Keep watching the originally connected card.
+	if p.HadData && s.link == "DOWN" {
 		if c.cards.downSince.IsZero() {
 			c.cards.downSince = time.Now()
 		}

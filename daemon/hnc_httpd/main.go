@@ -159,6 +159,9 @@ func (s *server) watchdogVersion() string {
 }
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == modemWorkerArg {
+		os.Exit(radioControlWorker())
+	}
 	if len(os.Args) == 2 && (os.Args[1] == bandWorkerArg || os.Args[1] == radioCellWorkerArg) {
 		os.Exit(radioBandWorker(os.Args[1] == radioCellWorkerArg))
 	}

@@ -191,6 +191,7 @@ func (s *server) handler() http.Handler {
 	mux.HandleFunc("/api/radio/capabilities", s.apiRadioCapabilities)
 	mux.HandleFunc("/api/radio/quality", s.apiRadioQuality)
 	mux.HandleFunc("/api/radio/preference", s.apiRadioPreference)
+	mux.HandleFunc("/api/radio/lock", s.apiRadioLock)
 	mux.HandleFunc("/api/notifications", s.apiNotifications)
 	mux.HandleFunc("/api/notifications/test", s.apiNotificationTest)
 	mux.HandleFunc("/api/online_hours", s.apiOnlineHours)
