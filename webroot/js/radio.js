@@ -384,8 +384,11 @@
         if (p.state !== 'readonly' || p.can_trial || p.can_keep || p.can_restore || p.cards) throw Error('试用状态冲突');
         result(p.lock); return;
       }
-      if (!p.cards || p.state !== 'ready') return;
-      available = p.cards.slots.filter(function (s) { return s.known && s.token; }).map(function (s) { return s.slot; });
+      if (!p.cards || !p.check || p.check.typed !== true || p.check.idle !== true ||
+          (p.state !== 'ready' && p.state !== 'readonly')) return;
+      available = p.cards.slots.filter(function (s) {
+        return s.known && (s.nr || s.lte) && s.can_probe === true;
+      }).map(function (s) { return s.slot; });
       if (!available.length) return;
       chooseCard();
     }
@@ -569,7 +572,8 @@
           try { result(e.body.lock); return; } catch (_) {}
         }
         var msg = write ? '未能核对操作结果。请核对本机试用状态，勿重复写入。' : '未能读取当前状态，请稍后再试。';
-        if (e && e.status === 403) msg = '仅限热点手机本机。';
+        if (e && e.status === 401) msg = '本机授权已失效。请重新打开管理页，核对试用状态。';
+        else if (e && e.status === 403) msg = '仅限热点手机本机。';
         else if (e && e.status === 429) msg = '刚刚核对过此通道，请稍后再试。';
         else if (e && e.status === 409) msg = '状态已变化或有其他任务进行中，请重新核对。';
         box.innerHTML = title('') + note(msg) +
@@ -708,7 +712,7 @@
       if (validSlot(sample.slot)) {
         sampleSlot = sample.slot;
         if (preference && !preference.per_card && validSlot(preference.slot) && preference.slot !== sample.slot) {
-          clear(); forgetComparison();
+          clear(); limits.reset(); forgetComparison();
           pref.textContent = '上网卡已变化，请刷新偏好。';
         }
       }
@@ -899,7 +903,7 @@
             status.textContent = '已离开页面，请刷新核对卡槽。'; return;
           }
           showPreference(r.preference, op);
-          if (!preference.known || sampleSlot !== preference.slot ||
+          if (!preference || !preference.known || sampleSlot !== preference.slot ||
               (previous && previous.nr_allowed !== preference.nr_allowed)) clearSamples();
         }
         status.textContent = '';
@@ -925,6 +929,8 @@
       if ((op === 'try-1' || op === 'try-2') && preference && preference.cards) {
         var v = preference.cards.slots[op === 'try-1' ? 0 : 1];
         if (!v.token || document.hidden) return;
+        // Switching to USER consent discards the draft for the previous card.
+        limits.fromPreference(preference);
         choice = v;
         pending = v.nr ? 'disable_nr' : 'allow_nr';
         prompt.innerHTML = '<strong>' + card(v.slot) + ' · ' + (v.nr ? '试用 4G' : '允许 5G') + '</strong>' +
@@ -936,6 +942,7 @@
       }
       if (op === 'refresh') startSurvey(op);
       else if (op === 'scan') {
+        if (preference && preference.cards) limits.fromPreference(preference);
         pending = 'scan';
         scanPrompt.innerHTML = note('按请求时的上网卡发起 4G 和 5G 搜索，可能短暂影响联网。约 15 秒后请求停止。需要开启系统定位，结果仅供本机查看，不会切换网络。') +
           group(button('cancel', '取消') + button('start-scan', '确认搜索', true));

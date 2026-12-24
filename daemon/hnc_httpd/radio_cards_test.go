@@ -143,6 +143,22 @@ func TestRadioCardsLocalAPI(t *testing.T) {
 	}
 }
 
+func TestRadioCardsNROnlyMayProbeButNotDisable(t *testing.T) {
+	p := testPhone(t)
+	p.masks = [2]int{radioNR, radioNR}
+	s := p.server()
+	v := trialOp(t, s, "state", "", "readonly")
+	for _, row := range v.Cards.Slots {
+		if !row.CanProbe || row.Token != "" {
+			t.Fatal("probe and switching were coupled")
+		}
+	}
+	v = trialOp(t, s, "check", "", "readonly")
+	if v.Cards.Slots[0].CanProbe {
+		t.Fatal("read-only comparison exposed selection")
+	}
+}
+
 func TestRadioCardsSingleAndDirection(t *testing.T) {
 	for _, slot := range []int{1, 2} {
 		p := testPhone(t)
@@ -353,7 +369,7 @@ func TestRadioCardsFrames(t *testing.T) {
 	for _, state := range []string{"LOCKED", "CALL", "READONLY"} {
 		p.guard = state
 		v := trialOp(t, p.server(), "state", "", "readonly")
-		if slices.ContainsFunc(v.Cards.Slots[:], func(r radioCardRow) bool { return r.Token != "" }) {
+		if slices.ContainsFunc(v.Cards.Slots[:], func(r radioCardRow) bool { return r.Token != "" || r.CanProbe }) {
 			t.Fatal("unsafe token")
 		}
 	}

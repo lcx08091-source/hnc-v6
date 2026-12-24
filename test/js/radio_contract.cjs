@@ -247,6 +247,11 @@ func TestWebUIRadioContract(t *testing.T) {
 		}
 		out := map[string]any{"contract": true}
 		switch in.Op {
+		case "nrOnly":
+			rig=testModem(t)
+			phone=rig.phone
+			phone.masks=[2]int{radioNR,radioNR}
+			mux=start()
 		case "lteOnly":
 			rig=testModem(t)
 			phone=rig.phone
@@ -1091,6 +1096,7 @@ async function verify(page, html, call) {
   assert(await unavailable('try-2'));
   await tap('state');
   assert(await button('lock-restore').isVisible(),await panel.innerText());
+  assert.equal(await status.textContent(),'');
   assert.equal(latest().lockWrites,1);
   await tap('lock-restore');
   assert.equal(latest().lockWrites,2);
@@ -1191,6 +1197,50 @@ async function verify(page, html, call) {
   await idle();
   assert.equal(await limits.textContent(),'');
   assert.equal(latest().lockWrites,2);
+  await call('nrOnly');
+  await tap('state');
+  assert(await unavailable('try-1') && await unavailable('try-2'));
+  assert.match(await pref.innerText(),/未允许 4G/);
+  await tap('lock-probe-1');
+  assert.deepEqual(await family.locator('option').allTextContents(),['5G SA 频段']);
+  assert.equal(latest().lockWrites,0);
+  await call('modemRig');
+  await tap('state');
+  await tap('lock-probe-1');
+  await family.selectOption('sa');
+  await bands.first().tap();
+  await tap('lock-review');
+  assert(await button('lock-apply').isVisible());
+  const beforeSwitch=events.length;
+  await tap('try-2');
+  assert(await unavailable('lock-apply'));
+  assert.match(await page.locator('#radio-prompt').innerText(),/卡 2/);
+  assert.deepEqual(ops(beforeSwitch),[]);
+  await tap('cancel');
+  await call('modemRig');
+  await tap('state');
+  await tap('lock-probe-1');
+  await family.selectOption('sa');
+  await bands.first().tap();
+  await tap('lock-review');
+  await tap('assess'); // fake phone active=2, observation now attached to 1
+  assert.match(await pref.innerText(),/上网卡已变化/);
+  assert(await unavailable('lock-apply') && await unavailable('try-2'));
+  assert.equal(latest().lockWrites,0);
+  await tap('state');
+  await page.evaluate(()=>{
+    const orig=window.req;
+    window.req=function(method,path) {
+      if (path==='/api/radio/lock') {
+        window.req=orig;
+        return Promise.reject(HttpError('401',401));
+      }
+      return orig(...arguments);
+    };
+  });
+  await tap('lock-probe-1');
+  assert.match(await limits.innerText(),/本机授权/);
+  assert(await unavailable('lock-apply'));
   console.log('PASS 限时试用与恢复，角色交叉、频段子集、NR SSB+PCI 0、未知锁拒绝、系统选网 EARFCN 0、远程拒绝，替身基带');
   assert(events.every(e=>e.method==='POST'));
   assert.deepEqual(errors,[]);

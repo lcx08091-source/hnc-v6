@@ -42,8 +42,9 @@ type radioCards struct {
 
 type radioCardRow struct {
 	radioSlotPreference
-	State string `json:"state"`
-	Token string `json:"token,omitempty"`
+	State    string `json:"state"`
+	CanProbe bool   `json:"can_probe,omitempty"`
+	Token    string `json:"token,omitempty"`
 }
 
 const radioLTECA = 1 << 18
@@ -261,11 +262,16 @@ func (c *radioTrialController) readCards(ctx context.Context, check bool) (radio
 			row.State = "known"
 		}
 		v.Check.Slots[i] = row.radioSlotPreference
-		if !check && f.ready() && row.Known && row.LTE {
+		// An NR-only subscription must never lose its only permitted RAT,
+		// but can still be inspected for NR selection support.
+		row.CanProbe = !check && f.ready() && row.Known && (row.LTE || row.NR)
+		if row.CanProbe && row.LTE {
 			c.cards.tickets[i] = radioChallenge()
 			row.Token = c.cards.tickets[i]
 			v.State = "ready"
 			v.Detail = "仅改变所选卡的 5G 许可，保留 4G 和其他原有制式。"
+		} else if row.CanProbe && v.State == "readonly" {
+			v.Detail = "未允许 4G，不能在这里关闭 5G。仍可核对选网范围。"
 		}
 	}
 	return v, true
