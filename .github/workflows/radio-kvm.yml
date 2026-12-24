@@ -1,4 +1,4 @@
-name: HNC KVM disposable virtual SIM trial
+name: HNC RC2 packaged DEX and mobile integration on KVM
 on:
   push:
     branches: [codex/kvm-virtual-sim]
@@ -14,7 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        platform: ["linux"]
+        platform: ["29","30","31","32","33","34","35","36","37.0","37.2"]
     steps:
       - name: Check runner hardware and grant only this job user access
         run: |
@@ -34,15 +34,13 @@ jobs:
       - name: Verify isolated Debian TC and QRTR on KVM
         if: matrix.platform == 'linux'
         run: bash tools/radio-kvm/linux/kvm.sh
-      - name: Prepare compressed WebUI and Chromium
-        if: matrix.platform != 'linux'
+      - name: Prepare Chromium for the two mobile integration jobs
+        if: matrix.platform == '36' || matrix.platform == '37.2'
         run: |
           echo "CHROMIUM_PATH=$(command -v google-chrome)" >> "$GITHUB_ENV"
           google-chrome --version
-          npm ci --prefix tools/webui --ignore-scripts --no-audit --no-fund
           npm install --prefix "$RUNNER_TEMP/pw" --ignore-scripts --no-audit --no-fund --save-exact playwright-core@1.58.2
           echo "NODE_PATH=$RUNNER_TEMP/pw/node_modules" >> "$GITHUB_ENV"
-          node tools/webui/minify.cjs webroot
       - name: Install emulator and require acceleration before downloading the image
         if: matrix.platform != 'linux'
         run: |
@@ -58,6 +56,14 @@ jobs:
         run: |
           export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/30.0.16248370"
           bash tools/radio-kvm/build.sh "$RUNNER_TEMP/hnc-test"
-      - name: Check telephone commands and the production preference handler
+      - name: Verify the pinned RC2 package and stage only the DEX and WebUI
+        if: matrix.platform != 'linux'
+        run: |
+          test "$GITHUB_REF" = refs/heads/codex/kvm-virtual-sim
+          test "$GITHUB_REPOSITORY" = lcx08091-source/hnc-v6
+          curl -fsSL --proto '=https' --proto-redir '=https' --max-time 100 --retry 1 \
+            'https://github.com/lcx08091-source/hnc-v6/releases/download/v6.3.0-rc.2/HNC-v6_3_0-rc_2-arm64.zip' -o "$RUNNER_TEMP/rc2.zip"
+          python3 -B tools/radio-kvm/rc_verify.py "$RUNNER_TEMP/rc2.zip" "$RUNNER_TEMP/hnc-test"
+      - name: Test RC2 package in disposable Android, stock telephony and release helper
         if: matrix.platform != 'linux'
         run: bash tools/radio-kvm/run.sh "${{ matrix.platform }}" "$RUNNER_TEMP/hnc-test"

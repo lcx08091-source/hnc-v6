@@ -120,6 +120,9 @@ device shell wm dismiss-keyguard
 p=/data/local/tmp/hnc-kvm
 device shell "umask 077 && mkdir $p && mkdir $p/bin $p/run $p/data"
 device push "$out/hnc_applabel.dex" "$p/bin/hnc_applabel.dex"
+device pull "$p/bin/hnc_applabel.dex" "$lab/staged.dex"
+cmp "$out/hnc_applabel.dex" "$lab/staged.dex"
+echo "RC2 DEX roundtrip matched API $api"
 device push "$out/hnc.test" "$p/hnc.test"
 device push "$out/probe.dex" "$p/bin/probe.dex"
 device shell "chmod 400 $p/bin/hnc_applabel.dex $p/bin/probe.dex && chmod 700 $p/hnc.test"
@@ -218,10 +221,19 @@ echo "Standalone Android read and cleanup passed (API $api)"
 our_avd
 guest_ok
 ready
+if (( api < 31 )); then echo "RC2 legacy read only API $api"; exit 0; fi
 device push "$out/hnc_httpd" "$p/hnc_httpd"
 device shell "chmod 700 $p/hnc_httpd"
 (( api >= 31 && api <= 37 ))
 [[ ${GITHUB_REF:-} == refs/heads/codex/kvm-virtual-sim ]]
-[[ $platform == 36 || $platform == 37.2 ]]
+timeout 180 adb -s emulator-5578 shell \
+  "cd $p && HNC_TEST_API=$api HNC_AVD_TRIAL=fresh-guest-only TMPDIR=$p ./hnc.test -test.v -test.run '^TestRadioAVDVirtualTrial$' -test.timeout=150s" \
+  | tee "$lab/virtual.txt"
+grep -Fq "Virtual SIM automatic recovery passed (API $api)" "$lab/virtual.txt"
+grep -q '^--- PASS: TestRadioAVDVirtualTrial ' "$lab/virtual.txt"
+if [[ $platform != 36 && $platform != 37.2 ]]; then exit 0; fi
+our_avd
+guest_ok
+ready
 node tools/ui_mock/build.js "$lab/ui.html"
 timeout 195 node tools/radio-kvm/browser.cjs "$api" "$lab"
