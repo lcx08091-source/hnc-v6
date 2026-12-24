@@ -1187,7 +1187,7 @@ function renderDevices(anim1) {
         '<button class="row" data-act="refresh">' + gi('blue', 'refresh') + '<span class="tx"><div class="t">刷新设备列表</div><div class="s">重新扫描热点连接设备</div></span><span class="hint-a">刷新</span></button>' +
         '<button class="row" data-act="clear-all">' + gi('orange', 'trash') + '<span class="tx"><div class="t">暂时撤销运行中的规则</div><div class="s">保留配置，10 分钟后可自动恢复</div></span><span class="hint-a warn">撤销</span></button>' +
         '<button class="row" data-act="clean-offline">' + gi('orange', 'trash') + '<span class="tx"><div class="t">清理离线设备</div><div class="s">只处理当前筛选的非模拟离线设备，默认仅本页隐藏</div></span><span class="hint-a warn">清理</span></button>' +
-        '<button class="row" data-act="release">' + gi('red', 'power') + '<span class="tx"><div class="t">释放并重启资源</div><div class="s">危险操作：清 tc / iptables 后自动拉起后端</div></span><span class="hint-a danger">重启</span></button>' +
+        '<button class="row" data-act="release">' + gi('red', 'power') + '<span class="tx"><div class="t">释放并重启资源</div><div class="s">停止服务，清理规则成功后才重启</div></span><span class="hint-a danger">重启</span></button>' +
       '</div></div></div></div>' +
     '<div class="toolbar"><button class="chip press' + (S.batch ? ' on' : '') + '" data-act="batch">' + ico('box') + '批量</button><button class="chip press" data-act="tpl">' + ico('star') + '模板</button><button class="chip press" data-act="quick-health">' + ico('shield') + '省电体检</button></div>' +
     (S.batch ? '<div class="glass batchbar swap"><div class="top"><span>已选 <b class="num" id="picked-n">' + Object.keys(S.picked).length + '</b> 台</span><button class="hint-a" data-act="b-all">全选</button><button class="hint-a" data-act="b-none">清空</button><button class="hint-a" data-act="batch">退出</button></div>' +
@@ -1916,11 +1916,17 @@ function doCleanOffline() {
   }).then(finish, finish);
 }
 function doRelease() {
-  confirmSheet('释放并重启资源', '会清掉 tc / iptables 规则，随后自动拉起后端；期间热点可能短暂断流，约 10 秒。', '释放并重启').then(function (ok) {
+  confirmSheet('释放并重启资源', '将停止服务并清理限速和防火墙规则，热点可能断流。清理失败时不会自动重启，请在本机查看服务日志。', '释放并重启').then(function (ok) {
     if (!ok) return;
     api.action('cleanup_all', {}, { timeout: 30000, maxTime: 28 }).then(function () {
-      toast('已释放，10 秒后检查后端…');
-      setTimeout(function () { api.get('/api/health').then(function () { toast('后端已恢复'); boot(true); }, function (e) { S.connected = false; S.bootErr = errText(e); renderDevices(false); }); }, 10000);
+      toast('已提交释放请求，10 秒后检查后端…');
+      setTimeout(function () {
+        api.get('/api/health').then(function (health) {
+          if (!health || health.status !== 'ok') throw new Error('未能确认后端状态');
+          toast('后端可连接');
+          boot(true);
+        }).catch(function (e) { S.connected = false; S.bootErr = errText(e); renderDevices(false); });
+      }, 10000);
     }).catch(function (e) { toast(errText(e), 'err'); });
   });
 }

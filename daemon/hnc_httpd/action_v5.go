@@ -652,13 +652,13 @@ func actionCleanupRules(hncDir string) actionResp {
 func actionCleanupAll(hncDir string) actionResp {
 	// v5.3.0-rc13: WebUI 的“释放所有资源”不能再执行纯 all。
 	// 纯 all 会杀掉 hnc_httpd/watchdog/hotspotd，退出重进后前端仍在但后端死亡。
-	// 对用户入口改成 safe_release/restart：先清 tc/iptables + 停子进程，再由
-	// cleanup.sh 直接 fork service.sh 拉起后端。卸载/禁用模块仍可手动调用 cleanup.sh all。
+	// safe_release 与 restart 都先停机，清理核验成功且未暂停时才重启。
+	// 异步响应只确认脚本已启动。
 	if err := runBinDetached(hncDir, "cleanup.sh", "safe_release"); err != nil {
 		return actionResp{OK: false, Error: "spawn failed", Detail: err.Error()}
 	}
 	InvalidateDataplaneReconcileNative(hncDir, "")
-	return actionResp{OK: true, Detail: "safe release scheduled · service will be restarted automatically"}
+	return actionResp{OK: true, Detail: "已提交释放请求，清理失败时不会自动重启"}
 }
 
 func actionRestartService(hncDir string) actionResp {
@@ -666,5 +666,5 @@ func actionRestartService(hncDir string) actionResp {
 	if err := runBinDetached(hncDir, "cleanup.sh", "restart"); err != nil {
 		return actionResp{OK: false, Error: "spawn failed", Detail: err.Error()}
 	}
-	return actionResp{OK: true, Detail: "restart scheduled · 30s 内 watchdog 重启所有服务"}
+	return actionResp{OK: true, Detail: "已提交重启请求，清理失败时不会自动重启"}
 }
