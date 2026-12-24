@@ -1609,8 +1609,11 @@ function loadOffload() {
   });
 }
 function loadAlerts() {
+  var accept = statusReader();
   return api.getSafe('/api/alerts', null, null).then(function (a) {
-    if (!a) return; S.alerts = { unread: num(a.unread), list: a.alerts || [] };
+    if (!accept('alertsReadSeq')) return;
+    if (!a || !Array.isArray(a.alerts) || !Number.isSafeInteger(a.unread) || a.unread < 0) return;
+    S.alerts = { unread: a.unread, list: a.alerts };
     var b = $('#bell-n'); b.hidden = !S.alerts.unread; b.textContent = S.alerts.unread > 99 ? '99+' : S.alerts.unread;
     if ($('#sheet').dataset.kind === 'alerts') renderAlertsSheet(true);
   });
