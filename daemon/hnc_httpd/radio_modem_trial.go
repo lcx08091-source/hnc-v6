@@ -87,7 +87,7 @@ func (c *radioTrialController) lockStatus() radioLockStatus {
 			v.Detail = "开始试用时已读回系统选网范围，当前驻留未核实。"
 		}
 		if !c.modem.downSince.IsZero() {
-			v.Detail = "原上网卡数据已断开，持续约 15 秒将提前恢复。"
+			v.Detail = "已检测到原上网卡断开。持续约 15 秒会提前尝试恢复，可点「刷新记录」核对。"
 		}
 	} else if v.Detail == "" {
 		v.Detail = "有待恢复的试用，正在核对原卡。"
@@ -150,9 +150,14 @@ func (c *radioTrialController) startLock(ctx context.Context, req radioLockReque
 	if ack && waitLockReadback(ctx) {
 		after, detail := c.modemCard(ctx, &p, true)
 		if detail == "" && sameCards(m, after) {
+			checkedAt := time.Now()
 			v := c.observeLock(ctx, &p, after)
 			if v.applied && ctx.Err() == nil && radioRemaining(deadline) > 0 && c.ownsRecord() {
 				c.uncertainUntil = time.Time{}
+				c.nextInspect = checkedAt.Add(5 * time.Second)
+				if p.HadData && after.frame.slots[p.Slot-1].link == "DOWN" {
+					c.modem.downSince = checkedAt
+				}
 				return c.lockStatus()
 			}
 			detail = v.why
