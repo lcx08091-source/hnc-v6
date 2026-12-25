@@ -40,8 +40,10 @@ func TestWebUIRadioContract(t *testing.T) {
 	dual, verifying := false, false
 	var phone *cardPhone
 	var rig *lockRig
+	var owner *server
 	start := func() *http.ServeMux {
 		s := newServer(dir)
+		owner = s
 		dualBands := func(radio bool) radioCapabilities {
 			all := &qmibands.BandSelection{Missing: []int{}}
 			primary := qmibands.DualClient{Binding:"observed",Mode:"lte_nr", LTE:all, SA:all, NSA:all, LTELock:"empty",NRLock:"unknown",Cells:"unavailable"}
@@ -257,8 +259,16 @@ func TestWebUIRadioContract(t *testing.T) {
 			phone=rig.phone
 			phone.masks[0] &^= radioNR
 			mux=start()
-		case "modemRig":
+		case "expireLock":
+			c:=owner.radioTrial
+			if c.trial==nil||c.trial.Modem==nil {t.Fatal("no modem trial")}
+			c.deadline=time.Time{}
+			c.monitorLock()
+		case "modemRig","nasLTE","nasNR","nasD7":
 			rig=testModem(t)
+			if in.Op=="nasLTE" {rig.now.Profiles[1].Mode[0]=0x10}
+			if in.Op=="nasNR" {rig.now.Profiles[1].Mode[0]=0x40}
+			if in.Op=="nasD7" {rig.now.LTEFull=false}
 			phone=rig.phone
 			mux=start()
 		case "cards":
@@ -279,7 +289,9 @@ func TestWebUIRadioContract(t *testing.T) {
 			r.Header.Set("X-HNC-CSRF", in.CSRF)
 			r.Header.Set("Content-Type", in.ContentType)
 			w := httptest.NewRecorder()
+			if in.Mode=="controllerBusy" {owner.radioTrial.mu.Lock()}
 			mux.ServeHTTP(w, r)
+			if in.Mode=="controllerBusy" {owner.radioTrial.mu.Unlock()}
 			out["status"], out["body"] = w.Code, w.Body.String()
 		default:
 			t.Fatal("unexpected operation")
@@ -316,6 +328,7 @@ async function verify(page, html, call) {
     const body=req.postData()||'';
     const data=await call('request',{method,path,body,remote,mode,
       csrf:headers['x-hnc-csrf'],contentType:headers['content-type']});
+    if (mode==='controllerBusy') mode='';
     const event={...data,method,path,input:JSON.parse(body)};
     event.op=event.input.op || path.slice(prefix.length);
     events.push(event);
@@ -378,6 +391,11 @@ async function verify(page, html, call) {
       if (mode==='absentMode') delete bands.clients[1].mode;
       if (mode==='radioMismatch') bands.radio=false;
       if (mode==='workerLeak') bands.neighbors=1;
+      data.body=JSON.stringify(response);
+    }
+    if (mode==='lockEnd' && event.op==='apply') {
+      const response=JSON.parse(data.body);
+      response.lock.seconds=2; // UI clock only, expireLock drives the real controller separately.
       data.body=JSON.stringify(response);
     }
     if (mode==='trialEnd' && event.op==='state') {
@@ -1070,6 +1088,8 @@ async function verify(page, html, call) {
   const fits=async()=>assert(await limits.evaluate(el=>el.scrollWidth<=el.clientWidth+1 && el.clientWidth>0), 'lock editor overflow');
   await tap('state');
   assert(await limits.isVisible(),await pref.textContent());
+  assert.match(await button('lock-probe-1').innerText(),/默认数据卡/);
+  assert.match(await button('lock-probe-2').innerText(),/当前数据卡/);
   const startProbe=events.length;
   await tap('lock-probe-1');
   assert.deepEqual(latest().input,{op:'probe',slot:1});
@@ -1080,6 +1100,18 @@ async function verify(page, html, call) {
   await family.selectOption('sa');
   const bands=limits.locator('.radio-bands button');
   assert.deepEqual(await bands.allTextContents(),['n41','n78']);
+  assert.equal(await limits.locator('.radio-bands [aria-pressed=true]').count(),0);
+  await tap('lock-review');
+  assert(await unavailable('lock-apply'));
+  await bands.last().tap();
+  await tap('lock-review');
+  assert.match(await limits.innerText(),/仅保留 n78/);
+  await tap('lock-edit');
+  await tap('lock-clear');
+  await tap('lock-all');
+  assert.equal(await limits.locator('.radio-bands [aria-pressed=true]').count(),2);
+  await tap('lock-review');
+  assert(await unavailable('lock-apply'));
   await fits();
   await bands.first().tap();
   await bands.last().tap();
@@ -1103,8 +1135,19 @@ async function verify(page, html, call) {
   assert.match(await limits.innerText(),/已读回所选卡原始策略/);
   await tap('lock-cancel');
   await tap('lock-probe-2');
+  assert.match(await limits.innerText(),/5G SA|仅调整 4G/);
+  assert.equal(await family.locator('option[value=nr_pci]').count(),0);
+  await tap('lock-expert');
   await family.selectOption('nr_pci');
+  await button('lock-band').selectOption('41');
+  assert.deepEqual(await button('lock-scs').locator('option').allTextContents(),['请选择','15 kHz','30 kHz']);
+  await button('lock-channel').fill('510030');
+  await button('lock-scs').selectOption('15');
+  await button('lock-pci').fill('11');
   await button('lock-band').selectOption('78');
+  assert.equal(await button('lock-channel').inputValue(),'');
+  assert.equal(await button('lock-pci').inputValue(),'');
+  assert.deepEqual(await button('lock-scs').locator('option').allTextContents(),['30 kHz']);
   await button('lock-channel').fill('630048');
   await button('lock-scs').selectOption('30');
   await tap('lock-review');
@@ -1115,7 +1158,21 @@ async function verify(page, html, call) {
   await fits();
   await limits.evaluate(el=>el.scrollIntoView({block:'center'}));
   if (process.env.HNC_LOCK_SCREEN) await page.screenshot({path:process.env.HNC_LOCK_SCREEN});
+  await button('lock-channel').fill('630049');
   await tap('lock-review');
+  assert.equal(latest().input.op,'review');
+  assert.equal(latest().status,409);
+  assert.equal(latest().lockWrites,2);
+  assert.doesNotMatch(latest().body,/630049/);
+  assert.match(await button('lock-info').textContent(),/SSB/);
+  assert.equal(await button('lock-channel').inputValue(),'630049');
+  assert.equal(await button('lock-pci').inputValue(),'0');
+  assert(await unavailable('lock-apply'));
+  await button('lock-channel').fill('630048');
+  await tap('lock-review');
+  assert.equal(latest().status,200);
+  assert.equal(latest().lockWrites,2);
+  assert.doesNotMatch(latest().body,/630048/);
   assert.match(await limits.innerText(),/SSB 630048 · 30 kHz · PCI 0/);
   await tap('lock-apply');
   assert.equal(latest().lockWrites,3);
@@ -1134,6 +1191,8 @@ async function verify(page, html, call) {
   await tap('lock-android');
   assert.equal(latest().input.backend,'android');
   assert.equal(latest().lockWrites,4);
+  assert.equal(await family.locator('option[value$=_pci]').count(),0);
+  await tap('lock-expert');
   assert.equal(await family.locator('option[value$=_pci]').count(),0);
   await family.selectOption('lte_channel');
   await button('lock-band').selectOption('1');
@@ -1158,7 +1217,9 @@ async function verify(page, html, call) {
   await tap('lock-probe-1');
   assert.equal(await family.locator('option[value=sa]').count(),0);
   await tap('lock-android');
-  assert.deepEqual(await family.locator('option').allTextContents(),['4G 频段','4G 频点']);
+  assert.deepEqual(await family.locator('option').allTextContents(),['4G 频段']);
+  await tap('lock-expert');
+  assert.deepEqual(await family.locator('option').allTextContents(),['4G 频点']);
   await family.selectOption('lte_channel');
   await button('lock-channel').fill('10');
   await tap('lock-review');
@@ -1241,6 +1302,54 @@ async function verify(page, html, call) {
   await tap('lock-probe-1');
   assert.match(await limits.innerText(),/本机授权/);
   assert(await unavailable('lock-apply'));
+  await call('nasNR');
+  const readOffset=events.length;
+  mode='controllerBusy';
+  await tap('state');
+  assert.deepEqual(ops(readOffset),['state','state']);
+  assert.equal(events[readOffset].status,409);
+  assert.equal(JSON.parse(events[readOffset].body).error,'busy');
+  await tap('lock-probe-1');
+  assert.deepEqual(await family.locator('option').allTextContents(),['5G SA 频段']);
+  assert(await unavailable('lock-expert'));
+  await call('nasD7');
+  await tap('state');
+  await tap('lock-probe-1');
+  assert.deepEqual(await bands.allTextContents(),['B1','B3','B41','B66']);
+  await tap('lock-expert');
+  assert.deepEqual(await family.locator('option').allTextContents(),['4G 频点 + PCI']);
+  assert.deepEqual(await button('lock-band').locator('option').allTextContents(),['B1','B3','B41']);
+  await button('lock-band').selectOption('3');
+  await button('lock-channel').fill('1220');
+  await button('lock-pci').fill('0');
+  await tap('lock-review');
+  assert.match(await button('lock-info').textContent(),/16 位/);
+  assert(await unavailable('lock-apply'));
+  await tap('lock-simple');
+  assert.equal(await button('lock-channel').count(),0);
+  await call('nasLTE');
+  await tap('state');
+  await tap('lock-probe-1');
+  assert.deepEqual(await family.locator('option').allTextContents(),['4G 频段']);
+  await bands.last().tap();
+  await tap('lock-review');
+  const applyOffset=events.length;
+  mode='lockEnd';
+  await tap('lock-apply');
+  assert.equal(latest().lockWrites,1);
+  assert.deepEqual(latest().input.bands,[66]);
+  await call('expireLock');
+  mode='controllerBusy';
+  await limits.getByText(/已读回所选卡原始策略/).waitFor();
+  await idle();
+  assert.deepEqual(ops(applyOffset),['apply','state','state']);
+  assert.equal(latest().lockWrites,2);
+  assert.equal(events[applyOffset+1].status,409);
+  await tap('state');
+  assert.match(await limits.innerText(),/上次试用.*卡 1.*4G 频段.*已读回所选卡原始策略/);
+  assert(await button('lock-probe-2').isVisible());
+  assert.equal(latest().lockWrites,2);
+  console.log('PASS 单制式、D7 重叠、拒绝保留草稿、更换频段清空参数、忙时仅读回、返回后保留结果');
   console.log('PASS 限时试用与恢复，角色交叉、频段子集、NR SSB+PCI 0、未知锁拒绝、系统选网 EARFCN 0、远程拒绝，替身基带');
   assert(events.every(e=>e.method==='POST'));
   assert.deepEqual(errors,[]);
