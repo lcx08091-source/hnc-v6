@@ -38,6 +38,7 @@ func TestRadioAVDVirtualTrial(t *testing.T) {
 	if c.loadFailed || c.trial != nil || c.bridge == nil || !usbDexOK(s.surveyDex()) {
 		t.Fatal("unexpected initial guest state")
 	}
+	avdRFPermission(t, c)
 	original := avdCards(t, c, level, c.slotMask(t.Context(), 1))
 	before := original.slots[0]
 	if t.Failed() || before.binding == "" || original.slots[1].issue != "ABSENT" {

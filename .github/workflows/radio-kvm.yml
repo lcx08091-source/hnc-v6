@@ -1,4 +1,4 @@
-name: HNC RC2 packaged DEX and mobile integration on KVM
+name: HNC RC3 packaged DEX and mobile integration on KVM
 on:
   push:
     branches: [codex/kvm-virtual-sim]
@@ -56,14 +56,14 @@ jobs:
         run: |
           export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/30.0.16248370"
           bash tools/radio-kvm/build.sh "$RUNNER_TEMP/hnc-test"
-      - name: Verify the pinned RC2 package and stage only the DEX and WebUI
+      - name: Verify the pinned RC3 package and stage only the DEX and WebUI
         if: matrix.platform != 'linux'
         run: |
           test "$GITHUB_REF" = refs/heads/codex/kvm-virtual-sim
           test "$GITHUB_REPOSITORY" = lcx08091-source/hnc-v6
           curl -fsSL --proto '=https' --proto-redir '=https' --max-time 100 --retry 1 \
-            'https://github.com/lcx08091-source/hnc-v6/releases/download/v6.3.0-rc.2/HNC-v6_3_0-rc_2-arm64.zip' -o "$RUNNER_TEMP/rc2.zip"
-          python3 -B tools/radio-kvm/rc_verify.py "$RUNNER_TEMP/rc2.zip" "$RUNNER_TEMP/hnc-test"
-      - name: Test RC2 package in disposable Android, stock telephony and release helper
+            'https://github.com/lcx08091-source/hnc-v6/releases/download/v6.3.0-rc.3/HNC-v6_3_0-rc_3-arm64.zip' -o "$RUNNER_TEMP/rc3.zip"
+          python3 -B tools/radio-kvm/rc_verify.py "$RUNNER_TEMP/rc3.zip" "$RUNNER_TEMP/hnc-test"
+      - name: Test RC3 package in disposable Android, stock telephony and release helper
         if: matrix.platform != 'linux'
         run: bash tools/radio-kvm/run.sh "${{ matrix.platform }}" "$RUNNER_TEMP/hnc-test"

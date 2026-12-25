@@ -122,7 +122,7 @@ device shell "umask 077 && mkdir $p && mkdir $p/bin $p/run $p/data"
 device push "$out/hnc_applabel.dex" "$p/bin/hnc_applabel.dex"
 device pull "$p/bin/hnc_applabel.dex" "$lab/staged.dex"
 cmp "$out/hnc_applabel.dex" "$lab/staged.dex"
-echo "RC2 DEX roundtrip matched API $api"
+echo "RC3 DEX roundtrip matched API $api"
 device push "$out/hnc.test" "$p/hnc.test"
 device push "$out/probe.dex" "$p/bin/probe.dex"
 device shell "chmod 400 $p/bin/hnc_applabel.dex $p/bin/probe.dex && chmod 700 $p/hnc.test"
@@ -221,7 +221,7 @@ echo "Standalone Android read and cleanup passed (API $api)"
 our_avd
 guest_ok
 ready
-if (( api < 31 )); then echo "RC2 legacy read only API $api"; exit 0; fi
+if (( api < 31 )); then echo "RC3 legacy read only API $api"; exit 0; fi
 device push "$out/hnc_httpd" "$p/hnc_httpd"
 device shell "chmod 700 $p/hnc_httpd"
 (( api >= 31 && api <= 37 ))
