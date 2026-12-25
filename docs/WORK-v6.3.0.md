@@ -14,6 +14,22 @@
 
 本版未改变限速、弱网、统计口径和 DPI 识别内容。数据文件仅同步候选版本标识。真机按[手机指南](ANDROID-v6.3.0.md)分开记录读回、驻留、还原及另一卡结果。
 
+### RC3 交付复核
+
+- 程序提交 `33495b03975385d5f3e6b78b9295c136d7140d34`。[GitHub 构建](https://github.com/lcx08091-source/hnc-v6/actions/runs/51760858701) · [Dev 预发布](https://github.com/lcx08091-source/hnc-v6/releases/tag/v6.3.0-rc.3) · [手机图解](RADIO-v6.3.0-rc3.md)。升级清单 `dev/update-dev.json` 指向 `6029303`。在写入本记录时，正式版与正式清单均为 v6.2.0。后续文档提交不改变包内程序。
+- [AOSP KVM 验证](https://github.com/lcx08091-source/hnc-v6/actions/runs/51765536140) 使用下载的 ARM64 ZIP 中的 DEX 和 38 个 WebUI 文件，Go 以同一产品源码编译为模拟器架构。API 29、30 只验证读取与拒绝写入。API 31–37.2 的 8 组镜像做了虚拟卡试切与自动恢复，并复原定位开关。API 36、37.2 另测浏览器操作。API 31–35 模拟器原生选网成功路径跳过，仍核对未开放写入。
+- Linux 宿主 `go vet` 和 `go test -mod=readonly -race -timeout 35m -count=1 -shuffle=6300120 -v ./...`。主程序最终 1,997 项通过。dpid 838 项通过，另有设备发现 1 项跳过。Shell 2,441 项通过，同一依赖的场景跳过。在隔离 Linux 6.12.117 来宾单独运行设备发现通过。另在真实 QRTR 与协议替身中验证订阅变化、拒写、写后读回和还原。
+- 实时 `30m0.577449555s` 的模拟基带试用只下发了试用和还原两次设置。中途未靠 WebUI 轮询，禁止二次延长及重放。Chromium 与 Go 的 17 组契约全部通过。另用预发布 ZIP 重验蜂窝契约、5 种界面样式的深浅色、横屏和本机命令桥。
+- 两个 ABI 的发布包都核对了 SHA-256、文件清单、版本、DEX、WebUI、ELF、DPI 和安装脚本。临时安装目录验证拒绝错误架构与保留通道。迁移覆盖旧版逐级升级、退回 6.2.0、重复回退和卸载。未刷入用户手机。
+- 初次并发测试中，旧候选 `d7fbd8ec` 的 5 个限速脚本用例超出 6 秒。隔离原测试 58/58，最终整包的 5 个原用例逐一通过。最终提交首次后端竞态套件有一项 DNS 计时失败，32 次均值 1.996224 ms。保留原上限 500 µs，错开编译后同种子完整执行为 405.036 µs，断网及恢复断言通过。普通编译 19.752 µs。竞态插桩下另测仍有慢样本，未认定单一原因。未调整测试门槛。
+- **真机待验项目**包括 GT7 Pro 等机型的频段、频点与 PCI 锁定，失联后的配置和实际驻留，另一张卡的状态，以及厂商 WebView 和模块管理器兼容性。步骤见[真机指南](ANDROID-v6.3.0.md)。高通不给明确原锁状态时不试写该类小区锁。没有给天玑增加未经设备核实的 AT 写入。
+
+| GitHub 产物 | 字节 | SHA-256 |
+|---|---:|---|
+| [HNC-v6_3_0-rc_3-arm64.zip](https://github.com/lcx08091-source/hnc-v6/releases/download/v6.3.0-rc.3/HNC-v6_3_0-rc_3-arm64.zip) | 14769051 | `d92b1ed7036b773f44a4dd1c3720afaa65f9ff043f65ff55cbc1425d28783d3a` |
+| [HNC-v6_3_0-rc_3-armv7.zip](https://github.com/lcx08091-source/hnc-v6/releases/download/v6.3.0-rc.3/HNC-v6_3_0-rc_3-armv7.zip) | 15567308 | `419a6cf00c70527947a1ec3b2c3d9bb6d9470aad9b893de8ee6c8113828d1160` |
+| [dpi-rules.zip](https://github.com/lcx08091-source/hnc-v6/releases/download/v6.3.0-rc.3/dpi-rules.zip) | 46986 | `19fd798daaee6d181c00d396db02e62b10dd36c92ca23f892ceac99c05339ba0` |
+
 ## RC2 · 按卡试用与恢复
 
 上一候选为 `v6.3.0-rc.2`（`6029302`）。起点为 RC1 `545a5344` 之后的蜂窝分支 `56f7f933`。`d29e9a97` 引入主线已有的重启、告警、设备和路由修复。所有候选变更面向 Dev。正式 OTA 仍使用 `main/update.json`，下载包可用后再更新 Dev 清单。
