@@ -1079,6 +1079,17 @@ async function verify(page, html, call) {
   assert.deepEqual(latest().input,{op:'allow_nr',token:tickets[1]});
   assert.deepEqual(latest().allowed,[true,true]);
   assert.match(await pref.textContent(),/卡 2.*已读回试用偏好/);
+  for (const op of ['keep','restore']) {
+    const start=events.length;
+    mode='controllerBusy';
+    await confirm(op);
+    assert.deepEqual(ops(start),[op,'state']);
+    assert.equal(events[start].status,409);
+    assert.equal(JSON.parse(events[start].body).error,'busy');
+    assert.equal(latest().writes,1);
+    assert.match(await status.textContent(),op==='keep'?/保留未执行/:/手动恢复未执行/);
+    assert.match(await pref.textContent(),/卡 2.*秒后尝试恢复/);
+  }
   await confirm('restore');
   assert.deepEqual(latest().allowed,[true,false]);
   assert.match(await pref.textContent(),/原始用户偏好/);
@@ -1195,6 +1206,21 @@ async function verify(page, html, call) {
   assert.equal(latest().input.slot,2);
   assert.doesNotMatch(latest().body,/630048|[a-f0-9]{64}/);
   assert.doesNotMatch(await limits.textContent(),/630048/);
+  // A real 409 busy means the operation did not run. Recover the
+  // current countdown read-only and leave any retry to the user.
+  for (const op of ['extend','restore']) {
+    const start=events.length;
+    mode='controllerBusy';
+    await tap('lock-'+op);
+    assert.deepEqual(ops(start),[op,'state']);
+    assert.equal(events[start].status,409);
+    assert.equal(JSON.parse(events[start].body).error,'busy');
+    assert.equal(latest().lockWrites,3);
+    assert.match(await limits.innerText(),op==='extend'?/延长未执行/:/手动恢复未执行/);
+    assert.match(await button('lock-left').innerText(),/后尝试恢复/);
+    assert(await button('lock-restore').isVisible());
+    assert(await button('lock-extend').isVisible());
+  }
   await tap('lock-extend');
   assert.match(await limits.innerText(),/30 分钟/);
   assert.equal(latest().lockWrites,3);

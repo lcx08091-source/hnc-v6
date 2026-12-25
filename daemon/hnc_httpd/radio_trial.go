@@ -88,6 +88,7 @@ type radioTrialController struct {
 	trial          *radioPending
 	written        os.FileInfo
 	deadline       time.Time
+	nextInspect    time.Time
 	uncertainUntil time.Time
 	loadFailed     bool
 }
@@ -185,7 +186,7 @@ func (c *radioTrialController) clear() bool {
 		return false
 	}
 	c.trial, c.written, c.token, c.deadline = nil, nil, "", time.Time{}
-	c.uncertainUntil = time.Time{}
+	c.nextInspect, c.uncertainUntil = time.Time{}, time.Time{}
 	return c.syncJournalDir()
 }
 
@@ -625,7 +626,13 @@ func (s *server) radioTrialLoop(stop <-chan struct{}) {
 	for {
 		c.mu.Lock()
 		var next <-chan time.Time
-		if c.trial != nil && !c.loadFailed && c.trial.Modem != nil {
+		// A verified, live trial already sampled the slot in its readback.
+		// A queued wake must not immediately re-launch the phone helper and
+		// block a first keep, restore or extension. A recovery or restart
+		// has no live deadline and is never delayed by this check.
+		if wait := min(radioRemaining(c.nextInspect), radioRemaining(c.deadline)); c.trial != nil && !c.loadFailed && wait > 0 {
+			next = time.After(wait)
+		} else if c.trial != nil && !c.loadFailed && c.trial.Modem != nil {
 			if delay := c.monitorLock(); delay > 0 {
 				next = time.After(delay)
 			}

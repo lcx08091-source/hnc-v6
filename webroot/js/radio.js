@@ -364,6 +364,10 @@
     }
     return html + note('中位数 ' + q.p50_ms + ' ms · P90 ' + q.p90_ms + ' ms') + note(q.comparison);
   }
+  function isRadioBusy(e) {
+    return !!e && e.status === 409 && !!e.body && e.body.error === 'busy';
+  }
+
   // Offered capabilities belong to one logical slot and one backend. Keep
   // targets and tickets only in this sheet. There is never a second write
   // on a timeout or a silent fallback from the modem to system selection.
@@ -684,7 +688,7 @@
           function tick() {
             if (active !== v || document.hidden) return;
             var n = Math.ceil((end - Date.now()) / 1000);
-            $('#radio-lock-left').textContent = n > 0 ? '约 ' + (n > 90 ? Math.ceil(n / 60) + ' 分钟' : n + ' 秒') + '后尝试恢复' : '正在核对恢复结果…';
+            $('#radio-lock-left').textContent = n > 0 ? '原定约 ' + (n > 90 ? Math.ceil(n / 60) + ' 分钟' : n + ' 秒') + '后尝试恢复' : '正在核对恢复结果…';
             if (n <= 0 && !env.busy()) { clearInterval(timer); request({op:'state'}); }
           }
           timer = setInterval(tick, 1000); tick();
@@ -719,16 +723,26 @@
         else if (e && e.status === 403) msg = '仅限热点手机本机。';
         else if (e && e.status === 429) msg = '刚刚核对过此通道，请稍后再试。';
         else if (e && e.status === 409) msg = '状态已变化或有其他任务进行中，请重新核对。';
-        box.innerHTML = title('') + note(msg) +
+        box.innerHTML = title('') + note((refused ? refused + '。' : '') + msg) +
           group((op === 'probe' ? '' : action('state','核对试用')) + action('cancel','返回选卡'));
       }
-      env.post('lock', body, {maxTime:36,timeout:39000}).then(function (r) {
+      // If the monitor owns the controller, recover the current countdown.
+      // Never replay a restore or extension, even after a definite refusal.
+      var refused = '';
+      env.post('lock', body, {maxTime:36,timeout:39000}).catch(function (e) {
+        if (!live() || (op !== 'restore' && op !== 'extend') || !isRadioBusy(e)) throw e;
+        refused = op === 'restore' ? '手动恢复未执行' : '延长未执行';
+        return env.post('lock', {op:'state'}, {maxTime:8,timeout:11000});
+      }).then(function (r) {
         if (!live()) return;
         if (!r || r.ok !== true || !r.lock ||
             op === 'probe' && r.lock.state === 'ready' && (r.lock.slot !== body.slot || body.backend && body.backend !== r.lock.backend) ||
             op === 'apply' && (r.lock.slot !== body.slot || r.lock.family !== body.family || r.lock.state !== 'trial') ||
-            op === 'restore' && r.lock.state !== 'restored') invalid();
-        result(r.lock);
+            op === 'restore' && !refused && r.lock.state !== 'restored') invalid();
+        if (refused) {
+          if (typeof r.lock.detail !== 'string' || r.lock.state === 'ready') invalid();
+          result(Object.assign({}, r.lock, {detail:'刚才正在核对，' + refused + '。' + r.lock.detail}));
+        } else result(r.lock);
       }).catch(failure).then(function () { if (!env.closed()) env.end(); });
     }
     function click(b) {
@@ -778,7 +792,7 @@
       function live() { return !closed && seq === readEpoch && !document.hidden && !hncControlBlocked(); }
       function once() {
         return api.post('/api/radio/' + kind, body, options).catch(function (e) {
-          if (body.op !== 'state' || !live() || !pauses.length || !e || e.status !== 409 || !e.body || e.body.error !== 'busy') throw e;
+          if (body.op !== 'state' || !live() || !pauses.length || !isRadioBusy(e)) throw e;
           return new Promise(function (resolve, reject) {
             var handle = setTimeout(function () {
               cancelRead = null;
@@ -1012,7 +1026,7 @@
         deadline = Date.now() + p.seconds * 1000;
         function tick() {
           var n = Math.ceil((deadline - Date.now()) / 1000);
-          if (n > 0) { counter.textContent = '约 ' + n + ' 秒后尝试恢复'; return; }
+          if (n > 0) { counter.textContent = '原定约 ' + n + ' 秒后尝试恢复'; return; }
           clear(); clearSamples();
           prompt.textContent = '';
           pref.textContent = '试用时间已到，请刷新确认恢复结果。';
@@ -1060,10 +1074,16 @@
         op === 'check' ? '正在核对双卡偏好…' : '等待系统确认…';
       busy(true);
       var seconds = op === 'assess' ? 12 : op === 'quality' ? 23 : capability ? 20 : 21;
-      post(kind, body, { maxTime: seconds, timeout: (seconds + 3) * 1000 }).then(function (r) {
+      var options = { maxTime: seconds, timeout: (seconds + 3) * 1000 }, refused = '';
+      post(kind, body, options).catch(function (e) {
+        if (closed || epoch !== readEpoch || document.hidden || hncControlBlocked() ||
+            (op !== 'keep' && op !== 'restore') || !isRadioBusy(e)) throw e;
+        refused = op === 'restore' ? '刚才正在核对，手动恢复未执行。' : '刚才正在核对，保留未执行。';
+        return post('preference', {op:'state'}, options);
+      }).then(function (r) {
         if (closed) return;
         // 测量过程中试用到期，迟到的回执不能覆盖恢复提示。
-        if ((read || op === 'state') && (epoch !== readEpoch || document.hidden)) { status.textContent = '页面已离开，请重新核对。'; return; }
+        if ((read || op === 'state' || refused) && (epoch !== readEpoch || document.hidden)) { status.textContent = '页面已离开，请重新核对。'; return; }
         if (read && preference !== previous) throw Error('网络偏好已变化，请重新采样。');
         if (!r || r.ok !== true) throw Error((r && r.detail) || '结果未确认');
         if (op === 'assess') showSample(anchor, r.assessment, observation(r.assessment));
@@ -1080,15 +1100,15 @@
           if (r.preference && (r.preference.cards || r.preference.lock) && (document.hidden || epoch !== readEpoch)) {
             status.textContent = '已离开页面，请刷新核对卡槽。'; return;
           }
-          showPreference(r.preference, op);
+          showPreference(r.preference, refused ? 'state' : op);
           if (!preference || !preference.known || sampleSlot !== preference.slot ||
               (previous && previous.nr_allowed !== preference.nr_allowed)) clearSamples();
         }
-        status.textContent = '';
+        status.textContent = refused;
       }).catch(function (e) {
         if (closed) return;
         if (!read || e.status === 403) { clearSamples(); forgetComparison(); }
-        status.textContent = (e.status === 403 ? '仅限热点手机本机。' : errText(e)) +
+        status.textContent = refused + (e.status === 403 ? '仅限热点手机本机。' : errText(e)) +
           (!read ? ' 请刷新偏好核对当前状态。' : '');
       }).then(function () { if (!closed) busy(false); });
     }

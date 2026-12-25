@@ -68,7 +68,11 @@ func (c *radioTrialController) startCard(ctx context.Context, token string, enab
 	if result == "ACK" {
 		// A successful Binder call does not guarantee that USER has changed.
 		if ctx.Err() == nil {
-			return c.inspectCards(ctx, false), nil
+			v := c.inspectCards(ctx, false)
+			if v.State == "trial" {
+				c.nextInspect = time.Now().Add(5 * time.Second)
+			}
+			return v, nil
 		}
 	}
 	// The setter may have acted even after an exception or browser timeout.
@@ -108,7 +112,7 @@ func (c *radioTrialController) cardTrialStatus(f cardFrame) radioPreferenceStatu
 	v.Seconds = int((left + time.Second - 1) / time.Second)
 	v.CanKeep = f.guard == "OK" && c.cards.downSince.IsZero()
 	if !c.cards.downSince.IsZero() {
-		v.Detail = "原上网卡数据已断开，持续约 15 秒将提前恢复。"
+		v.Detail = "已检测到原上网卡断网。持续约 15 秒会提前尝试恢复，可点「刷新偏好」核对。"
 	}
 	return v
 }

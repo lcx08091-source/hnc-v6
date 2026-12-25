@@ -192,6 +192,122 @@ func TestRadioModemExpiryReceipt(t *testing.T) {
 	}
 }
 
+// A fresh readback has just checked the selected slot. Do not occupy
+// the controller with a second app_process before the first user action.
+func TestRadioModemFirstAction(t *testing.T) {
+	for _, backend := range []string{"qmi", "android"} {
+		for _, op := range []string{"restore", "extend"} {
+			t.Run(backend+"_"+op, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					r, s, trial := trialLockRig(t, backend)
+					c := s.radioTrial
+					bridge := c.bridge
+					c.bridge = func(ctx context.Context, line string) string {
+						time.Sleep(350 * time.Millisecond)
+						return bridge(ctx, line)
+					}
+					stop, done := make(chan struct{}), make(chan struct{})
+					go func() { defer close(done); s.radioTrialLoop(stop) }()
+					defer func() { close(stop); <-done }()
+					synctest.Wait()
+					time.Sleep(150 * time.Millisecond)
+					v := lockPost(t, http.HandlerFunc(s.apiRadioLock), lockAction(trial, op), 200)
+					if op == "restore" {
+						if v.State != "restored" || !r.stock.Same(r.now) || r.ranges[1] != stockRanges || len(r.writes) != 2 {
+							t.Fatal("first restore was not verified")
+						}
+						return
+					}
+					if v.State != "trial" || v.CanExtend || v.Token == trial.Token || len(r.writes) != 1 {
+						t.Fatal("first extension was not verified")
+					}
+					// Loss on the first periodic check must still trigger early recovery.
+					c.mu.Lock()
+					r.phone.links[1] = "DOWN"
+					c.mu.Unlock()
+					time.Sleep(25 * time.Second)
+					synctest.Wait()
+					c.mu.Lock()
+					defer c.mu.Unlock()
+					if c.trial != nil || len(r.writes) != 2 || r.ranges[1] != stockRanges || !r.stock.Same(r.now) {
+						t.Fatal("data-loss recovery missed after immediate extension")
+					}
+				})
+			})
+		}
+	}
+}
+
+func TestRadioModemLossDuringReadback(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := testModem(t)
+		s := r.server()
+		h := http.HandlerFunc(s.apiRadioLock)
+		probe := probeRig(t, h, 2, "qmi")
+		r.phone.intercept = func(line string) string {
+			if line == "READ" && len(r.writes) == 1 {
+				r.phone.links[1] = "DOWN"
+			}
+			return ""
+		}
+		v := lockPost(t, h, lockBody(probe, `"family":"sa","bands":[78]`), 200)
+		if v.State != "trial" || v.CanExtend || !strings.Contains(v.Detail, "断开") {
+			t.Fatal("known loss not reflected in first response")
+		}
+		stop, done := make(chan struct{}), make(chan struct{})
+		go func() { defer close(done); s.radioTrialLoop(stop) }()
+		defer func() { close(stop); <-done }()
+		time.Sleep(14 * time.Second)
+		synctest.Wait()
+		c := s.radioTrial
+		c.mu.Lock()
+		if len(r.writes) != 1 {
+			c.mu.Unlock()
+			t.Fatal("did not allow a transient disconnect")
+		}
+		c.mu.Unlock()
+		time.Sleep(3 * time.Second)
+		synctest.Wait()
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if c.trial != nil || len(r.writes) != 2 || !r.stock.Same(r.now) {
+			t.Fatal("loss recovery did not start with verified readback")
+		}
+	})
+}
+
+func TestRadioCardsFirstAction(t *testing.T) {
+	for _, op := range []string{"keep", "restore"} {
+		t.Run(op, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				p := testPhone(t)
+				s := p.server()
+				v := trialOp(t, s, "disable_nr", selectedTicket(t, s, 2), "trial")
+				p.intercept = func(string) string {
+					time.Sleep(350 * time.Millisecond)
+					return ""
+				}
+				done, stop := make(chan struct{}), make(chan struct{})
+				go func() { defer close(done); s.radioTrialLoop(stop) }()
+				defer func() { close(stop); <-done }()
+				synctest.Wait()
+				time.Sleep(150 * time.Millisecond)
+				if op == "keep" {
+					trialOp(t, s, op, v.Token, "kept")
+					if len(p.writes) != 1 || p.masks != [2]int{790535, 266247} {
+						t.Fatal("failed to retain the selected card")
+					}
+				} else {
+					trialOp(t, s, op, v.Token, "restored")
+					if len(p.writes) != 2 || p.masks != [2]int{790535, 790535} {
+						t.Fatal("failed to restore the selected card")
+					}
+				}
+			})
+		})
+	}
+}
+
 func TestRadioModemJournalLost(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		r, s, v := trialLockRig(t, "qmi")
