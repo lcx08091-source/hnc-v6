@@ -45,7 +45,14 @@ func radioControlWorker() int {
 	if err != nil || !knownModemMode(mode) {
 		return emitControlResult(qmibands.ControlResult{State: qmibands.Ambiguous, NotSent: true})
 	}
-	if job.Op != "probe" {
+	if job.Op == "rf" {
+		// Do not let direct invocation of the private helper bypass
+		// location access or read from an unconfirmed SIM route.
+		c := newRadioTrialController("/data/local/hnc")
+		if !job.RF.Valid() || c.loadFailed || c.trial != nil || !c.rfAllowed(ctx, job.RF) {
+			return emitControlResult(qmibands.ControlResult{State: qmibands.Denied})
+		}
+	} else if job.Op != "probe" {
 		c := newRadioTrialController("/data/local/hnc")
 		if !c.workerOwns(ctx, job) {
 			return emitControlResult(qmibands.ControlResult{State: qmibands.Ambiguous, NotSent: true})
@@ -126,8 +133,9 @@ func androidModem(ctx context.Context, job qmibands.ControlJob) qmibands.Control
 		fail.State = qmibands.Timeout
 		return fail
 	}
+	read := job.Op == "probe" || job.Op == "rf"
 	if err != nil || over || json.Unmarshal(out, &v, json.RejectUnknownMembers(true)) != nil || !v.Valid() ||
-		job.Op == "probe" && v.Sent || v.State == qmibands.Observed && (job.Op != "probe") != v.Ack {
+		read && v.Sent || v.State == qmibands.Observed && (!read != v.Ack || (job.Op == "rf") != (v.RF != nil)) {
 		return fail
 	}
 	return v

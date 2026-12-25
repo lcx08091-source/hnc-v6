@@ -531,12 +531,53 @@
   color:var(--ui-muted);background:transparent;border:1px solid var(--ui-edge);border-radius:var(--r-sm,10px)
 }
 .sheet .radio-bands button[aria-pressed=true] {color:var(--ink-brand);background:var(--ui-card);border-color:currentColor}
-.sheet .radio-bands button[aria-pressed=false] {text-decoration:line-through}
+.sheet .radio-cells .radio-bands button[aria-pressed=false] {text-decoration:line-through}
 .sheet .radio-preview .linkish,.sheet #radio-lock-android {min-height:44px;font-size:14px}
 .sheet #radio-limits h4 {display:flex;flex-wrap:wrap;gap:4px 10px;align-items:baseline;justify-content:space-between}
 .sheet #radio-limits h4 span {font-size:13px;font-weight:500;color:var(--ui-muted)}
 .sheet #radio-limits [hidden],.sheet #radio-limits[hidden] {display:none}
+.sheet #radio-panel .btn {min-height:44px}
+.sheet #radio-panel .btn[hidden] {display:none}
 .sheet .radio-editor {min-width:0;margin-top:8px}
+.sheet #radio-limits .radio-probe {display:flex;flex-direction:column;gap:2px;align-items:center;justify-content:center;
+  padding-block:9px;line-height:1.35;min-height:54px}
+.sheet .radio-probe small {font:450 12px/1.45 var(--font);color:var(--ui-muted)}
+.sheet .radio-modes {display:flex;padding:3px;margin:8px 0 5px;gap:3px;background:var(--field);border-radius:var(--r-sm,14px)}
+.sheet .radio-modes button,.sheet .radio-band-head button {
+  padding:4px;min-height:44px;min-width:44px;font:550 14px/1.35 var(--font);color:var(--ink-brand);
+  border:0;background:transparent;border-radius:calc(var(--r-sm,14px) - 2px)
+}
+.sheet .radio-modes button {flex:1;text-align:center;color:var(--ui-muted)}
+.sheet .radio-modes button[aria-pressed=true] {
+  color:var(--ink-brand);background:var(--ui-card);box-shadow:0 0 0 1px var(--ui-edge)
+}
+.sheet #radio-lock-observe {
+  display:flex;align-items:center;min-height:44px;gap:7px;width:100%;padding:4px 1px;
+  color:var(--ink-brand);font:550 14px/1.4 var(--font);background:transparent;border:0
+}
+.sheet #radio-lock-observe small {font:450 12px/1.4 var(--font);margin-inline-start:auto;color:var(--ui-muted)}
+.sheet #radio-lock-sample:not(:empty) {
+  margin:1px 0 6px;background:var(--field);border-radius:var(--r-sm,12px);
+  color:var(--text-1);font:450 13px/1.5 var(--font);padding:9px 12px
+}
+.sheet #radio-lock-sample strong {font-size:15px;font-variant-numeric:tabular-nums}
+.sheet #sheet-body #radio-lock-sample .note {margin:3px 0 0}
+.sheet .radio-band-head {margin:-7px 0 2px;display:flex;align-items:center;gap:4px;font:500 13px/1.4 var(--font);color:var(--ui-muted)}
+.sheet .radio-band-head span {flex:1}
+.sheet .radio-editor .radio-bands button {position:relative;text-align:center;color:var(--text-1);font-variant-numeric:tabular-nums}
+.sheet .radio-editor .radio-bands button[aria-pressed=true] {
+  color:var(--ink-brand);box-shadow:inset 0 0 0 1px currentColor
+}
+.sheet .radio-editor .radio-bands button[aria-pressed=true]::after {
+  content:'';position:absolute;top:4px;right:5px;width:5px;height:3px;border:solid currentColor;border-width:0 0 1.5px 1.5px;transform:rotate(-45deg)
+}
+.sheet .radio-intent {display:grid;gap:6px;padding:12px 14px;margin-bottom:10px;border-radius:var(--r-sm,14px);background:var(--field)}
+.sheet .radio-intent span {font:500 13px/1.45 var(--font);color:var(--ui-muted)}
+.sheet .radio-intent strong {font:600 16px/1.5 var(--font);color:var(--text-1)}
+.sheet #sheet-body #radio-lock-info.radio-attention {color:var(--text-1);padding:8px 10px;border-inline-start:3px solid var(--ink-brand);background:var(--field)}
+@media(prefers-reduced-motion:no-preference) {
+  .sheet .radio-editor button {transition:background-color .16s,color .16s,border-color .16s,box-shadow .16s}
+}
 .sheet .radio-inputs {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));column-gap:10px}
 .sheet .radio-inputs label {font-size:13px;line-height:1.5;color:var(--ui-muted);min-width:0;overflow-wrap:anywhere}
 .sheet .radio-inputs input,.sheet .radio-inputs select {

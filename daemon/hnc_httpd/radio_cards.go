@@ -177,6 +177,10 @@ func (c *radioTrialController) androidCards(parent context.Context, line string)
 			return "UNCONFIRMED"
 		}
 		switch reason {
+		case "LOCATION_OFF":
+			if line == "RF_MAP" {
+				return reason
+			}
 		case "DENIED", "CALL", "LOCKED", "LEGACY", "UNAVAILABLE", "AMBIGUOUS", "CHANGED", "MASK_INVALID", "UNSUPPORTED", "VOLATILE", "INVALID", "REJECTED", "TOPOLOGY", "TIMEOUT", "EMPTY", "RANGE_STATE", "RANGE_FRAMEWORK":
 			return out
 		}
@@ -292,7 +296,7 @@ func (c *radioTrialController) readCards(ctx context.Context, check bool) (radio
 			c.cards.tickets[i] = radioChallenge()
 			row.Token = c.cards.tickets[i]
 			v.State = "ready"
-			v.Detail = "仅改变所选卡的 5G 许可，保留 4G 和其他原有制式。"
+			v.Detail = "只改所选卡的 5G 许可，保留 4G。"
 		} else if row.CanProbe && v.State == "readonly" {
 			v.Detail = "未允许 4G，不能在这里关闭 5G。仍可核对选网范围。"
 		}

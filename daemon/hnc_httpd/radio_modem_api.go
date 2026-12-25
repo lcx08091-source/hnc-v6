@@ -34,7 +34,9 @@ func (r radioLockRequest) valid() bool {
 		return plain && r.Token == "" && r.Slot == 0 && r.Backend == ""
 	case "probe":
 		return plain && r.Token == "" && (r.Slot == 1 || r.Slot == 2) && (r.Backend == "" || r.Backend == "qmi" || r.Backend == "android")
-	case "apply":
+	case "observe":
+		return plain && r.Backend == "" && (r.Slot == 1 || r.Slot == 2) && len(r.Token) == 32
+	case "apply", "review":
 		if r.Slot < 1 || r.Slot > 2 || len(r.Token) != 32 || r.Backend != "" {
 			return false
 		}
@@ -63,6 +65,9 @@ type radioLockStatus struct {
 	CanExtend bool                     `json:"can_extend,omitempty"`
 	Options   *qmibands.ControlOptions `json:"options,omitempty"`
 	Ranges    *rangeOptions            `json:"ranges,omitempty"`
+	Targets   *qmibands.TargetOptions  `json:"targets,omitempty"`
+	CanReadRF bool                     `json:"can_read_rf,omitempty"`
+	RF        *qmibands.RFBands        `json:"rf,omitempty"`
 }
 
 func (s *server) apiRadioLock(w http.ResponseWriter, r *http.Request) {
@@ -87,18 +92,21 @@ func (s *server) changeRadioLock(w http.ResponseWriter, r *http.Request) {
 		reject(503, "本机蜂窝服务不可用。")
 		return
 	}
+	busy := func(msg string) {
+		writeActionResp(w, 409, actionResp{Error: "busy", Detail: msg})
+	}
 	if !a.preferenceMu.TryLock() {
-		reject(409, "另一项蜂窝操作未完成，请稍后核对。")
+		busy("另一项蜂窝操作未完成，请稍后核对。")
 		return
 	}
 	defer a.preferenceMu.Unlock()
 	if !a.assessmentMu.TryLock() {
-		reject(409, "正在测量，请稍后核对。")
+		busy("正在测量，请稍后核对。")
 		return
 	}
 	defer a.assessmentMu.Unlock()
 	if !c.mu.TryLock() {
-		reject(409, "正在核对试用记录，请稍后刷新。")
+		busy("正在核对试用记录，请稍后刷新。")
 		return
 	}
 	defer c.mu.Unlock()
@@ -141,19 +149,38 @@ func (s *server) changeRadioLock(w http.ResponseWriter, r *http.Request) {
 		}
 		*next = time.Now().Add(3 * time.Second)
 		v = c.probeLock(ctx, req)
-	case "apply":
+	case "observe":
+		if c.trial != nil {
+			reject(409, "请先恢复当前试用。")
+			return
+		}
+		if radioRemaining(c.modem.nextRF) > 0 {
+			reject(429, "请稍后再查看。")
+			return
+		}
+		v = c.observeRF(ctx, req)
+	case "apply", "review":
 		if c.trial != nil {
 			reject(409, "已有试用，请先恢复原设置。")
 			return
+		}
+		if req.Op == "review" {
+			// Validate the existing in-memory offer only. No new token,
+			// journal, phone reads, writes or extension of its lifetime.
+			o := c.modem.offer
+			if !o.matches(req) {
+				v = radioLockStatus{State: "expired", Detail: "选择已过期，请重新核对目标卡。"}
+			} else if _, _, _, why := o.proposal(req); why != "" {
+				v = radioLockStatus{State: "invalid", Detail: why}
+			} else {
+				v = radioLockStatus{State: "reviewed", Detail: "已核对输入，尚未试用。", Slot: req.Slot, Family: req.Family}
+			}
+			break
 		}
 		v = c.startLock(ctx, req)
 	case "extend", "restore":
 		if c.trial == nil || c.token == "" || c.token != req.Token {
 			reject(409, "试用状态已变化，请刷新。")
-			return
-		}
-		if req.Op == "extend" && !c.lockStatus().CanExtend {
-			reject(409, "试用已延长或暂不可延长。")
 			return
 		}
 		if req.Op == "restore" {
@@ -166,10 +193,14 @@ func (s *server) changeRadioLock(w http.ResponseWriter, r *http.Request) {
 	// an unverified write, including a lost reply followed by rollback.
 	ok := true
 	switch req.Op {
+	case "observe":
+		ok = v.State == "observed"
+	case "review":
+		ok = v.State == "reviewed"
 	case "apply":
 		ok = v.State == "trial"
 	case "extend":
-		ok = v.State == "trial" && c.modem.extended
+		ok = v.State == "trial" && c.modem.extended && v.Token != req.Token
 	case "restore":
 		ok = v.State == "restored"
 	}

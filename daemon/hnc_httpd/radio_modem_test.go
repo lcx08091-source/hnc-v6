@@ -26,6 +26,8 @@ type lockRig struct {
 	writes                []string
 	dropAck, ignore, deny bool
 	probes                int
+	rfReads, rfClient     int
+	rfGuard               string
 }
 
 const stockRanges = "1:1,2:-;3:1,3,41:-;6:41,78:-"
@@ -53,6 +55,11 @@ func testModem(t *testing.T) *lockRig {
 func (r *lockRig) bridge(ctx context.Context, line string) string {
 	f := strings.Split(line, " ")
 	switch f[0] {
+	case "RF_MAP":
+		if r.rfGuard != "" {
+			return r.rfGuard
+		}
+		fallthrough
 	case "MAP", "RECOVER_MAP":
 		return "MAP " + r.physical + " " + r.phone.run(ctx, "READ")
 	case "RANGES", "CHECK_RANGES", "RANGE_SET", "RANGE_RESTORE":
@@ -89,6 +96,18 @@ func (r *lockRig) run(ctx context.Context, j qmibands.ControlJob) qmibands.Contr
 	out := qmibands.ControlResult{State: qmibands.Observed, Snapshot: &before}
 	if j.Op == "probe" {
 		r.probes++
+		return out
+	}
+	if j.Op == "rf" {
+		if !j.RF.Valid() || j.Target != nil || j.Plan != nil {
+			r.phone.t.Fatal("malformed RF query")
+		}
+		r.rfReads++
+		r.rfClient = j.RF.Client
+		out.RF = &qmibands.RFBands{LTE: []int{3}, NR: []int{78}}
+		if r.rfClient == 1 {
+			out.RF = &qmibands.RFBands{LTE: []int{}, NR: []int{41}}
+		}
 		return out
 	}
 	p := j.Plan
@@ -223,6 +242,30 @@ func lockBody(v radioLockStatus, params string) string {
 func lockAction(v radioLockStatus, op string) string {
 	return fmt.Sprintf(`{"op":%q,"token":%q}`, op, v.Token)
 }
+
+// A disabled RAT must not invalidate the other RAT's editor on the wire.
+func TestRadioModemModeOptions(t *testing.T) {
+	for _, tc := range []struct {
+		mode         byte
+		lte, sa, nsa bool
+	}{
+		{0x10, true, false, false},
+		{0x40, false, true, false},
+		{0x50, true, true, true},
+	} {
+		r := testModem(t)
+		r.now.Profiles[1].Mode[0] = tc.mode
+		h := http.HandlerFunc(r.server().apiRadioLock)
+		v := probeRig(t, h, 1, "qmi")
+		o := v.Options
+		if o == nil || o.LTE == nil || o.SA == nil || o.NSA == nil ||
+			(len(o.LTE) > 0) != tc.lte || (len(o.SA) > 0) != tc.sa || (len(o.NSA) > 0) != tc.nsa ||
+			o.BandLTE != tc.lte || o.LTECell != tc.lte || o.BandSA != tc.sa || o.BandNSA != tc.nsa || o.NRCell {
+			t.Errorf("mode %x returned missing or inconsistent band options: %+v", tc.mode, o)
+		}
+	}
+}
+
 func TestRadioModemAllFamilies(t *testing.T) {
 	for _, tc := range []struct {
 		backend, family, params, write string

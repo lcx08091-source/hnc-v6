@@ -26,16 +26,16 @@ type modemOffer struct {
 	ranges  string
 }
 type modemSession struct {
-	run                   modemWorker
-	extended              bool
-	blocked               bool
-	rechecks              int
-	offer                 modemOffer
-	nextProbe, nextRanges time.Time
-	last                  radioLockStatus
-	lastUntil             time.Time
-	downSince             time.Time
-	detail                string
+	run                           modemWorker
+	extended                      bool
+	blocked                       bool
+	rechecks                      int
+	offer                         modemOffer
+	nextProbe, nextRanges, nextRF time.Time
+	last                          radioLockStatus
+	lastUntil                     time.Time
+	downSince                     time.Time
+	detail                        string
 }
 
 func (p *radioPending) validModem() bool {
@@ -232,7 +232,7 @@ func (c *radioTrialController) getControl(ctx context.Context) (*qmibands.Contro
 		return nil, "当前设备没有可用的基带助手。"
 	}
 	v := c.modem.run(ctx, qmibands.ControlJob{Op: "probe"})
-	if !v.Valid() || v.Sent || ctx.Err() != nil || v.State != qmibands.Observed {
+	if !v.Valid() || v.Sent || v.RF != nil || ctx.Err() != nil || v.State != qmibands.Observed {
 		return nil, modemProblem(v.State)
 	}
 	return v.Snapshot, ""
@@ -283,7 +283,11 @@ func (c *radioTrialController) probeLock(ctx context.Context, req radioLockReque
 		if !permitsFamily(selected.mask, "sa") {
 			o.BandSA, o.BandNSA, o.NRCell = false, false, false
 		}
+		targets := snapshot.CellOptions(o)
+		o.LTECell = len(targets.LTE) != 0
+		o.NRCell = len(targets.NR) != 0
 		ret.Options = &o
+		ret.Targets = &targets
 		if !o.BandLTE && !o.BandSA && !o.BandNSA && !o.LTECell && !o.NRCell {
 			if o.LTEState == "occupied" || o.NRState == "occupied" {
 				return fail("检测到已有小区限制，HNC 不会覆盖或清除。")
@@ -304,8 +308,13 @@ func (c *radioTrialController) probeLock(ctx context.Context, req radioLockReque
 		if len(o.LTE)+len(o.NR) == 0 {
 			return fail("系统未报告可用的 LTE 或 NR 选网范围。")
 		}
+		targets := qmibands.DownlinkOptions(o.LTE, o.NR)
+		if len(o.LTE) < 2 && len(o.NR) < 2 && len(targets.LTE)+len(targets.NR) == 0 {
+			return fail("当前系统选网范围没有可缩小的频段或可核对的主载波频点。")
+		}
 		offer.ranges = raw
 		ret.Ranges = &o
+		ret.Targets = &targets
 		ret.Detail = "系统选网范围用于后台搜索，无法锁定 PCI 或保证实际驻留。"
 	}
 	if ctx.Err() != nil {
@@ -314,7 +323,7 @@ func (c *radioTrialController) probeLock(ctx context.Context, req radioLockReque
 	offer.expires = time.Now().Add(2 * time.Minute)
 	offer.token = radioChallenge()
 	c.modem.offer = offer
-	ret.State, ret.Token = "ready", offer.token
+	ret.State, ret.Token, ret.CanReadRF = "ready", offer.token, qmi
 	return ret
 }
 
@@ -339,7 +348,7 @@ func (r radioLockRequest) cellTarget() (*qmibands.CellInput, bool) {
 		if r.SCS == nil || (r.Family == "nr_pci") != (r.PCI != nil) {
 			return nil, false
 		}
-		n, ok := map[int]int{15: 0, 30: 1, 120: 3, 240: 4}[*r.SCS]
+		n, ok := qmibands.SSBCode(*r.SCS)
 		t.SCS = n
 		return t, ok
 	default:
@@ -347,9 +356,13 @@ func (r radioLockRequest) cellTarget() (*qmibands.CellInput, bool) {
 	}
 }
 
+func (o modemOffer) matches(req radioLockRequest) bool {
+	return o.token != "" && req.Token == o.token && radioRemaining(o.expires) > 0 && req.Slot == o.slot
+}
+
 func (o modemOffer) proposal(req radioLockRequest) (radioPending, *qmibands.CellInput, string, string) {
 	var p radioPending
-	if o.token == "" || req.Token != o.token || radioRemaining(o.expires) <= 0 || req.Slot != o.slot {
+	if !o.matches(req) {
 		return p, nil, "", "选择已过期，请重新核对目标卡。"
 	}
 	f := o.cards.frame
@@ -371,10 +384,13 @@ func (o modemOffer) proposal(req radioLockRequest) (radioPending, *qmibands.Cell
 	if e != nil {
 		detail := "请选择原有频段的非空子集，至少去掉一个频段。"
 		if strings.HasPrefix(req.Family, "nr_") {
-			detail = "请核对启用的 NR 频段、同步栅格上的 SSB 频点、子载波间隔和 PCI。"
+			detail = "请检查 5G 频段、SSB 频点和子载波间隔是否匹配。载波中心频点不能替代 SSB 频点。"
 		}
 		if req.Family == "lte_pci" {
-			detail = "请核对 LTE 频段、下行频点与 PCI。仅有 16 位读回时无法验证高频点及其重叠值。"
+			detail = "请检查 4G 频段与下行 EARFCN 是否匹配，PCI 应为 0–503。"
+			if e == qmibands.ErrLTEReadback {
+				detail = "本机只能读回 16 位频点，无法区分这个值和其他高频点。请更换频点或只选频段。"
+			}
 		}
 		return p, nil, "", detail
 	}

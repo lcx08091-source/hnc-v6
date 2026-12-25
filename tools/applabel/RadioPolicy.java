@@ -360,6 +360,14 @@ public final class RadioPolicy {
         }
     }
 
+    static String locationAccess(Context context) {
+        LocationManager location = context.getSystemService(LocationManager.class);
+        if (location == null || !location.isLocationEnabled()) return "LOCATION_OFF";
+        if (context.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION)
+                != PackageManager.PERMISSION_GRANTED) return "DENIED";
+        return null;
+    }
+
     private static final class Guard {
         final UserManager users;
         final KeyguardManager keyguard;
@@ -389,13 +397,7 @@ public final class RadioPolicy {
             if (!users.isSystemUser() || !foregroundOwner() || !users.isUserUnlocked()
                     || keyguard.isDeviceLocked() || keyguard.isKeyguardLocked()) return "LOCKED";
             if (calls.isInCall()) return "CALL";
-            if (cellContext != null) {
-                LocationManager location = cellContext.getSystemService(LocationManager.class);
-                if (location == null || !location.isLocationEnabled()) return "LOCATION_OFF";
-                if (cellContext.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION)
-                        != PackageManager.PERMISSION_GRANTED) return "DENIED";
-            }
-            return null;
+            return cellContext == null ? null : locationAccess(cellContext);
         }
 
         @SuppressWarnings("deprecation")

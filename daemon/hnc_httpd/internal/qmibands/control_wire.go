@@ -8,6 +8,17 @@ import (
 	"time"
 )
 
+// RFQuery is an explicit, read-only observation on a previously checked
+// route. It can never carry a cell target or a write plan.
+type RFQuery struct {
+	Base   ControlSnapshot
+	Client int
+}
+
+func (q *RFQuery) Valid() bool {
+	return q != nil && q.Client >= 1 && q.Client <= 2 && q.Base.Valid() && q.Base.UIM[q.Client-1] != 0
+}
+
 // A private pipe protocol, not the WebUI protocol. No op accepts message
 // numbers, TLV tags, device paths, shell text or arbitrary byte strings.
 type ControlJob struct {
@@ -17,11 +28,13 @@ type ControlJob struct {
 	Op           string
 	Plan         *ControlPlan `json:",omitempty"`
 	Target       *CellInput   `json:",omitempty"`
+	RF           *RFQuery     `json:",omitempty"`
 }
 
 type ControlResult struct {
 	State    State
 	Snapshot *ControlSnapshot `json:",omitempty"` // taken BEFORE any SET
+	RF       *RFBands         `json:",omitempty"`
 	NotSent  bool             // definitive pre-dispatch refusal; false on an interrupted worker
 	Sent     bool
 	Ack      bool
@@ -31,6 +44,9 @@ func (r ControlResult) Valid() bool {
 	if !r.State.valid() || r.NotSent && (r.Sent || r.State == Observed) || r.Ack && (!r.Sent || r.State != Observed) || r.Sent && !r.Ack && r.State == Observed {
 		return false
 	}
+	if r.RF != nil && (r.State != Observed || r.Sent || r.Snapshot == nil || !r.RF.Valid(r.Snapshot.LTE, r.Snapshot.NR)) {
+		return false
+	}
 	if r.Snapshot == nil {
 		return !r.Sent && r.State != Observed
 	}
@@ -38,6 +54,7 @@ func (r ControlResult) Valid() bool {
 }
 
 const setPolicy uint16 = 0x0033
+const getRF uint16 = 0x0031
 
 func (j ControlJob) Restorable(s ControlSnapshot) bool {
 	return j.Op == "restore" && j.Plan != nil && j.RestoreRoute == s.DataRoute && j.Plan.CanRestore(s)
@@ -45,7 +62,7 @@ func (j ControlJob) Restorable(s ControlSnapshot) bool {
 
 func (j ControlJob) write() (uint16, []byte, error) {
 	p := j.Plan
-	if p == nil || !p.Valid() || j.Op != "apply" && j.Op != "restore" {
+	if j.RF != nil || p == nil || !p.Valid() || j.Op != "apply" && j.Op != "restore" {
 		return 0, nil, errMalformed
 	}
 	if get := p.cellGET(); get != 0 {
@@ -100,21 +117,24 @@ func Control(ctx context.Context, job ControlJob) ControlResult {
 func control(parent context.Context, open func() (transport, error), j ControlJob) ControlResult {
 	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 	defer cancel()
-	result := ControlResult{NotSent: j.Op != "probe"}
+	result := ControlResult{NotSent: j.Op != "probe" && j.Op != "rf"}
 	result.State = state(controlRequest(ctx, open, j, &result))
 	return result
 }
 
 func controlRequest(ctx context.Context, open func() (transport, error), j ControlJob, out *ControlResult) error {
-	if j.Op != "restore" && j.RestoreRoute != (DataRoute{}) {
+	if j.Op != "restore" && j.RestoreRoute != (DataRoute{}) || j.Op != "rf" && j.RF != nil {
 		return errMalformed
 	}
 	client := -1
 	var msg uint16
 	var body []byte
-	if j.Op == "probe" {
-		if j.Plan != nil || j.Target != nil {
+	if j.Op == "probe" || j.Op == "rf" {
+		if j.Plan != nil || j.Target != nil || j.Op == "rf" && !j.RF.Valid() {
 			return errMalformed
+		}
+		if j.Op == "rf" {
+			client = j.RF.Client - 1
 		}
 	} else {
 		var err error
@@ -159,7 +179,7 @@ func controlRequest(ctx context.Context, open func() (transport, error), j Contr
 	if err != nil {
 		return err
 	}
-	if s.UIM == [2]int{} || client >= 0 && s.UIM != j.Plan.Base.UIM {
+	if s.UIM == [2]int{} || j.Plan != nil && s.UIM != j.Plan.Base.UIM || j.RF != nil && s.UIM != j.RF.Base.UIM {
 		return errAmbiguous
 	}
 
@@ -200,6 +220,25 @@ func controlRequest(ctx context.Context, open func() (transport, error), j Contr
 			return err
 		}
 	}
+	// Read only on the selected, already bound socket. Never publish a
+	// sample if the second UIM check fails, even after a successful GET.
+	var observed RFBands
+	if j.Op == "rf" {
+		if selected == nil || !s.Same(j.RF.Base) {
+			return errAmbiguous
+		}
+		fields, err := readBoundGET(ctx, selected, n, getRF)
+		if err != nil {
+			return err
+		}
+		observed, err = decodeRFBands(fields, s.LTE, s.NR)
+		for _, b := range fields {
+			clear(b)
+		}
+		if err != nil {
+			return err
+		}
+	}
 	again, err := readUIMSlots(ctx, open, d, n)
 	if err != nil {
 		return err
@@ -211,6 +250,10 @@ func controlRequest(ctx context.Context, open func() (transport, error), j Contr
 		return errMalformed
 	}
 	out.Snapshot = &s
+	if j.Op == "rf" {
+		out.RF = &observed
+		return nil
+	}
 	if client < 0 {
 		return nil
 	}
@@ -262,7 +305,7 @@ func (s *ControlSnapshot) boundPolicy(ctx context.Context, conn transport, d, n 
 	for _, id := range []uint16{s.lteGET(), getNRLock} {
 		key := "unknown"
 		if has(id) {
-			values, err := readControlLock(ctx, conn, n, id)
+			values, err := readBoundGET(ctx, conn, n, id)
 			if err == nil {
 				key = cellPolicyKey(id, values)
 			} else if !errors.Is(err, errRejected) {
@@ -278,13 +321,13 @@ func (s *ControlSnapshot) boundPolicy(ctx context.Context, conn transport, d, n 
 	return nil
 }
 
-// Only the full-width LTE GET is additional to the existing read-only
-// worker. Do not fall back to a truncating GET after a full-width failure.
-func readControlLock(ctx context.Context, conn transport, n endpoint, id uint16) (map[byte][]byte, error) {
+// The full-width LTE GET and optional RF GET are restricted to the
+// bound control worker. Never fall back to a truncating lock reader.
+func readBoundGET(ctx context.Context, conn transport, n endpoint, id uint16) (map[byte][]byte, error) {
 	switch id {
 	case getLTELock, getNRLock:
 		return exchange(ctx, conn, n, nas, id, -1)
-	case getLTEFullLock:
+	case getLTEFullLock, getRF:
 	default:
 		return nil, errMalformed
 	}
@@ -294,7 +337,7 @@ func readControlLock(ctx context.Context, conn transport, n endpoint, id uint16)
 	tx := newTransaction()
 	var b [7]byte
 	binary.LittleEndian.PutUint16(b[1:], tx)
-	binary.LittleEndian.PutUint16(b[3:], getLTEFullLock)
+	binary.LittleEndian.PutUint16(b[3:], id)
 	if err := conn.send(n, b[:]); err != nil {
 		return nil, err
 	}
@@ -305,5 +348,5 @@ func readControlLock(ctx context.Context, conn transport, n endpoint, id uint16)
 	if src != n {
 		return nil, errMalformed
 	}
-	return response(raw, getLTEFullLock, tx)
+	return response(raw, id, tx)
 }
