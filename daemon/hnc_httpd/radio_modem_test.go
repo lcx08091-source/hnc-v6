@@ -223,6 +223,30 @@ func lockBody(v radioLockStatus, params string) string {
 func lockAction(v radioLockStatus, op string) string {
 	return fmt.Sprintf(`{"op":%q,"token":%q}`, op, v.Token)
 }
+
+// A disabled RAT must not invalidate the other RAT's editor on the wire.
+func TestRadioModemModeOptions(t *testing.T) {
+	for _, tc := range []struct {
+		mode         byte
+		lte, sa, nsa bool
+	}{
+		{0x10, true, false, false},
+		{0x40, false, true, false},
+		{0x50, true, true, true},
+	} {
+		r := testModem(t)
+		r.now.Profiles[1].Mode[0] = tc.mode
+		h := http.HandlerFunc(r.server().apiRadioLock)
+		v := probeRig(t, h, 1, "qmi")
+		o := v.Options
+		if o == nil || o.LTE == nil || o.SA == nil || o.NSA == nil ||
+			(len(o.LTE) > 0) != tc.lte || (len(o.SA) > 0) != tc.sa || (len(o.NSA) > 0) != tc.nsa ||
+			o.BandLTE != tc.lte || o.LTECell != tc.lte || o.BandSA != tc.sa || o.BandNSA != tc.nsa || o.NRCell {
+			t.Errorf("mode %x returned missing or inconsistent band options: %+v", tc.mode, o)
+		}
+	}
+}
+
 func TestRadioModemAllFamilies(t *testing.T) {
 	for _, tc := range []struct {
 		backend, family, params, write string

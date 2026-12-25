@@ -62,7 +62,7 @@ func (c *radioTrialController) observeLock(ctx context.Context, p *radioPending,
 }
 
 func (c *radioTrialController) lockStatus() radioLockStatus {
-	if c.loadFailed {
+	if c.loadFailed || c.trial != nil && c.trial.Modem != nil && !c.ownsRecord() {
 		return radioLockStatus{State: "conflict", Detail: errRadioJournal.Error()}
 	}
 	p := c.trial
@@ -82,9 +82,9 @@ func (c *radioTrialController) lockStatus() radioLockStatus {
 		v.Seconds = int((left + time.Second - 1) / time.Second)
 		v.CanExtend = !c.modem.extended && c.modem.downSince.IsZero()
 		if backend == "qmi" {
-			v.Detail = "已读回试用策略，未核实实际驻留。"
+			v.Detail = "开始试用时已读回策略，当前驻留未核实。"
 		} else {
-			v.Detail = "已读回系统选网范围，未核实实际驻留。"
+			v.Detail = "开始试用时已读回系统选网范围，当前驻留未核实。"
 		}
 		if !c.modem.downSince.IsZero() {
 			v.Detail = "原上网卡数据已断开，持续约 15 秒将提前恢复。"
@@ -107,7 +107,10 @@ func (c *radioTrialController) finishLock(state, detail string) radioLockStatus 
 
 func (c *radioTrialController) startLock(ctx context.Context, req radioLockRequest) radioLockStatus {
 	o := c.modem.offer
-	c.modem.offer = modemOffer{}
+	// A delayed request from an older sheet must not consume a fresh offer.
+	if o.matches(req) {
+		c.modem.offer = modemOffer{}
+	}
 	p, t, raw, why := o.proposal(req)
 	refused := func(msg string) radioLockStatus {
 		return radioLockStatus{State: "conflict", Detail: msg, Slot: req.Slot}
@@ -168,12 +171,12 @@ func (c *radioTrialController) startLock(ctx context.Context, req radioLockReque
 
 func (c *radioTrialController) extendLock(ctx context.Context) radioLockStatus {
 	p := c.trial
-	if !c.lockStatus().CanExtend || !c.ownsRecord() {
-		return c.lockStatus()
+	if v := c.lockStatus(); !v.CanExtend {
+		return v
 	}
 	m, why := c.modemCard(ctx, p, false)
 	if why != "" || (p.HadData && m.frame.slots[p.Slot-1].link != "UP") ||
-		!c.observeLock(ctx, p, m).applied || radioRemaining(c.deadline) <= 0 || ctx.Err() != nil {
+		!c.observeLock(ctx, p, m).applied || radioRemaining(c.deadline) <= 0 || ctx.Err() != nil || !c.ownsRecord() {
 		return c.restoreLock(false)
 	}
 	// Extend the in-memory deadline once. Never issue another SET or retain

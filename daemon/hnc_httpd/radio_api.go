@@ -110,6 +110,10 @@ func (s *server) changeRadioPreference(w http.ResponseWriter, r *http.Request) {
 		act = s.radioPreference
 	}
 	result, err := act(ctx, p.Op, p.Token)
+	if err == errRadioBusy {
+		writeActionResp(w, 409, actionResp{Error: "busy", Detail: err.Error()})
+		return
+	}
 	if err != nil || ctx.Err() != nil {
 		writeJSON(w, 409, map[string]any{"ok": false, "error": "operation unconfirmed", "detail": "网络操作未确认，请重新检查当前设置", "preference": result})
 		return

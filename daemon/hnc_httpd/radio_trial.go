@@ -22,6 +22,7 @@ const radioTrialDuration = time.Minute
 // 接口只展示用户偏好。驻留和速率必须通过另外的实时评估观察。
 type radioPreferenceStatus struct {
 	Lock        *radioLockStatus      `json:"lock,omitempty"`
+	RecentLock  *radioLockStatus      `json:"recent_lock,omitempty"`
 	PerCard     bool                  `json:"per_card,omitempty"`
 	Cards       *radioCards           `json:"cards,omitempty"`
 	State       string                `json:"state"`
@@ -106,6 +107,7 @@ func (c *radioTrialController) path() string {
 }
 
 var errRadioJournal = errors.New("蜂窝恢复记录异常，请在系统设置核对")
+var errRadioBusy = errors.New("正在核对蜂窝状态，请稍后重试")
 var errRadioStale = errors.New("偏好或试用已变化，请重新读取")
 
 func (c *radioTrialController) load() error {
@@ -495,7 +497,7 @@ func (s *server) radioPreference(ctx context.Context, op, token string) (radioPr
 		return radioPreferenceStatus{}, errRadioRead
 	}
 	if !c.mu.TryLock() {
-		return radioPreferenceStatus{}, errors.New("正在核对蜂窝状态，请稍后重试")
+		return radioPreferenceStatus{}, errRadioBusy
 	}
 	defer c.mu.Unlock()
 	if c.stopping || ctx.Err() != nil || op != "restore" && (s.simActive() || s.draining.Load()) {
@@ -506,6 +508,7 @@ func (s *server) radioPreference(ctx context.Context, op, token string) (radioPr
 	}
 	if op == "settings" && c.canOpenSettings() {
 		c.token, c.last, c.cards = "", nil, cardSession{}
+		c.modem.offer = modemOffer{}
 		if c.openSettings(ctx) {
 			return c.status("settings", "已请求打开系统网络设置，返回后请重新评估。", radioReading{}), nil
 		}
@@ -533,6 +536,11 @@ func (s *server) radioPreference(ctx context.Context, op, token string) (radioPr
 			if op == "check" || c.last == nil || radioRemaining(c.lastUntil) <= 0 {
 				c.last = nil
 				if v, handled := c.readCards(ctx, op == "check"); handled {
+					// Keep the last completed result visible across app switches
+					// without treating it as a pending trial or blocking new offers.
+					if recent := c.lockStatus(); recent.State == "restored" || recent.State == "conflict" {
+						v.RecentLock = &recent
+					}
 					return v, nil
 				}
 			}

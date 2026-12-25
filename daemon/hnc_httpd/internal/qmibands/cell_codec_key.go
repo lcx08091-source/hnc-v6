@@ -5,8 +5,13 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"slices"
 )
+
+// ErrLTEReadback indicates that a 16-bit lock reader cannot uniquely
+// verify the requested EARFCN on this hardware.
+var ErrLTEReadback = errors.New("cannot verify LTE EARFCN using 16-bit readback")
 
 // cellPolicyKey is a private equality check for recovery, never a credential
 // or a UI value. The journal need not contain a PCI or a channel number.
@@ -47,7 +52,7 @@ func (g cellGoal) expectedKey(get uint16, hwLTE []int) (string, error) {
 		le.PutUint32(v[3:], uint32(g.Channel))
 		if get == getLTELock {
 			if !g.d7Unambiguous(hwLTE) {
-				return "", errAmbiguous
+				return "", ErrLTEReadback
 			}
 			v = v[:5]
 		}

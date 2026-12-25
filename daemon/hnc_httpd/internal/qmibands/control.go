@@ -133,10 +133,16 @@ func (s ControlSnapshot) Options(client int) (ControlOptions, bool) {
 		return ControlOptions{}, false
 	}
 	i := client - 1
-	l, _ := PreviewBands(r, i, "lte", nil)
-	sa, _ := PreviewBands(r, i, "sa", nil)
-	nsa, _ := PreviewBands(r, i, "nsa", nil)
-	o := ControlOptions{LTE: l.Kept, SA: sa.Kept, NSA: nsa.Kept, LTEFull: s.LTEFull,
+	// A single-RAT policy has no list for the other RAT. Keep that
+	// distinct from a missing/malformed list on the WebUI wire.
+	selected := func(family string) []int {
+		p, err := PreviewBands(r, i, family, nil)
+		if err != nil {
+			return []int{}
+		}
+		return p.Kept
+	}
+	o := ControlOptions{LTE: selected("lte"), SA: selected("sa"), NSA: selected("nsa"), LTEFull: s.LTEFull,
 		LTEState: lockSummary(s.LTEKeys[i]), NRState: lockSummary(s.NRKeys[i])}
 	if o.LTEState == "occupied" || o.NRState == "occupied" || r.Clients[i].LTEConflict {
 		return o, true
