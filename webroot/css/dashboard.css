@@ -546,7 +546,7 @@
   padding:4px;min-height:44px;min-width:44px;font:550 14px/1.35 var(--font);color:var(--ink-brand);
   border:0;background:transparent;border-radius:calc(var(--r-sm,14px) - 2px)
 }
-.sheet .radio-modes button {flex:1;color:var(--ui-muted)}
+.sheet .radio-modes button {flex:1;text-align:center;color:var(--ui-muted)}
 .sheet .radio-modes button[aria-pressed=true] {
   color:var(--ink-brand);background:var(--ui-card);box-shadow:0 0 0 1px var(--ui-edge)
 }
@@ -563,7 +563,7 @@
 .sheet #sheet-body #radio-lock-sample .note {margin:3px 0 0}
 .sheet .radio-band-head {margin:-7px 0 2px;display:flex;align-items:center;gap:4px;font:500 13px/1.4 var(--font);color:var(--ui-muted)}
 .sheet .radio-band-head span {flex:1}
-.sheet .radio-editor .radio-bands button {position:relative;color:var(--text-1);font-variant-numeric:tabular-nums}
+.sheet .radio-editor .radio-bands button {position:relative;text-align:center;color:var(--text-1);font-variant-numeric:tabular-nums}
 .sheet .radio-editor .radio-bands button[aria-pressed=true] {
   color:var(--ink-brand);box-shadow:inset 0 0 0 1px currentColor
 }

@@ -1381,6 +1381,8 @@ async function verify(page, html, call) {
   await tap('lock-probe-1');
   await family.selectOption('sa');
   assert.equal(await bands.count(),12);
+  assert.match(await limits.innerText(),/5G 频段可选。5G 锁状态未知/);
+  assert.equal(await bands.last().evaluate(el=>getComputedStyle(el).textAlign),'center');
   assert.equal(latest().rfReads,0);
   const snapshot=async path=>{
     await fits();

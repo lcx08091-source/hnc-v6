@@ -61,7 +61,7 @@
     if (ready !== (buttons > 0) || p.known !== !!(active && active.known) || p.nr_allowed !== !!(active && active.nr) ||
         (buttons && c.slots.some(function (v) { return !v.known && v.state !== 'absent'; }))) throw invalid;
     return '<div class="radio-sims">' + html + '</div>' +
-      (c.active && c.default && c.active !== c.default ? note('活动卡与默认卡不同。操作只针对所选卡，不会切换上网卡。') :
+      (c.active && c.default && c.active !== c.default ? note('活动卡与默认卡不同，不切换上网卡。') :
         !c.active || !c.default ? note('未标出的数据卡角色尚未确认。请按系统卡槽选择。') : '');
   }
   // Android 10/11 supplies the preferred network type for the default
@@ -401,7 +401,7 @@
     function chooseCard() {
       box.hidden = false;
       box.innerHTML = title('试用 60 秒') + note(recent) +
-        (available.length ? note('选卡查看可用频段、频点和 PCI。只读取，无需定位。') +
+        (available.length ? note('选卡查看频段、频点和 PCI，无需定位。') +
         group(available.map(function (n) {
           var role = n === roles.active ? '当前数据卡' : n === roles.default ? '默认数据卡' : '其他卡';
           return '<button type="button" class="btn sec press radio-probe" id="radio-lock-probe-' + n + '">' +
@@ -433,7 +433,8 @@
         if (o.band_sa && o.sa.length > 1) simple.sa = o.sa;
         if (o.band_nsa && o.nsa.length > 1) simple.nsa = o.nsa;
         if (o.lte_state === 'unknown') reason += '4G 小区状态未知，暂不能试用 4G 频点和 PCI。';
-        if (o.nr_state === 'unknown') reason += '5G 锁状态未知，暂不能试用 5G 频点和 PCI。';
+        if (o.nr_state === 'unknown') reason += (simple.sa || simple.nsa ? '5G 频段可选。' : '') +
+          '5G 锁状态未知，暂不能试用 5G 频点和 PCI。';
       } else {
         if (!a) invalid();
         checkBands(a.lte, 256); checkBands(a.nr, 512);
@@ -646,7 +647,7 @@
         var v = e && e.status === 409 && e.body && e.body.lock;
         if (v && v.state === 'invalid' && typeof v.detail === 'string' && v.detail) feedback(v.detail);
         else if (v && v.state === 'expired') result({state:'conflict',detail:'选择已过期，请重新核对目标卡。'});
-        else if (e.status === 401 || e.status === 403) result({state:'conflict',detail:'请从已授权的本机管理页重新核对。'});
+        else if (e && (e.status === 401 || e.status === 403)) result({state:'conflict',detail:'请从已授权的本机管理页重新核对。'});
         else feedback('参数未能核对，尚未试用。请稍后重试。');
       }).then(function () { if (!env.closed()) env.end(); });
     }
