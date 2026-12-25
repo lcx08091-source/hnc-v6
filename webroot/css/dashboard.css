@@ -536,6 +536,7 @@
 .sheet #radio-limits h4 {display:flex;flex-wrap:wrap;gap:4px 10px;align-items:baseline;justify-content:space-between}
 .sheet #radio-limits h4 span {font-size:13px;font-weight:500;color:var(--ui-muted)}
 .sheet #radio-limits [hidden],.sheet #radio-limits[hidden] {display:none}
+.sheet #radio-panel .btn {min-height:44px}
 .sheet #radio-panel .btn[hidden] {display:none}
 .sheet .radio-editor {min-width:0;margin-top:8px}
 .sheet #radio-limits .radio-probe {display:flex;flex-direction:column;gap:2px;align-items:center;justify-content:center;

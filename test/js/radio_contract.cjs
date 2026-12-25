@@ -1392,6 +1392,22 @@ async function verify(page, html, call) {
     }
   };
   await snapshot(process.env.HNC_BANDS_SCREEN);
+  // The cyber theme has a compact global button rule. It must not
+  // reduce the tap targets on the trial sheet, even at 320px.
+  assert.deepEqual(await limits.evaluate(el=>{
+    const root=document.documentElement, saved=[root.getAttribute('data-style'),root.getAttribute('data-glass')];
+    try {
+      root.removeAttribute('data-glass');
+      root.setAttribute('data-style','cyber');
+      const actions=['radio-lock-review','radio-lock-cancel'].map(id=>el.querySelector('#'+id));
+      return actions.map(node=>node.offsetHeight>=44 && node.offsetWidth>=44);
+    } finally {
+      ['data-style','data-glass'].forEach((k,i)=>{
+        if(saved[i]===null) root.removeAttribute(k);
+        else root.setAttribute(k,saved[i]);
+      });
+    }
+  }),[true,true]);
   const rfStart=events.length;
   await tap('lock-observe');
   assert.deepEqual(ops(rfStart),['observe']);
