@@ -24,6 +24,28 @@ def compile_bridge(root, arrays=False, readonly=False, setter_shape="legacy"):
         public static final String TELECOM_SERVICE = "telecom";
         public String getOpPackageName() { return System.getProperty("pkg", "owner"); }
         public String getAttributionTag() { return null; }""")
+    # A permission check on any other path (especially recovery) is a
+    # regression even if the bridge catches its exception and succeeds.
+    classes[context] = classes[context].replace(
+        "public int checkSelfPermission(String name) {", """
+        private static void checkRF() {
+            if (!Boolean.getBoolean("rfRequest")) {
+                System.err.print("unexpected location lookup");
+                throw new AssertionError();
+            }
+        }
+        public int checkSelfPermission(String name) {
+            checkRF();
+            if (fault("permissionDenied")) throw new SecurityException("private-permission");
+        """).replace(
+        "public <T> T getSystemService(Class<T> c) {", """
+        public <T> T getSystemService(Class<T> c) {
+            if (c == android.location.LocationManager.class) {
+                checkRF();
+                if (fault("locationFailure")) throw new IllegalStateException("private-service");
+                if (fault("locationABI")) throw new NoSuchMethodError("private-api");
+            }
+        """)
     tm = "android.telephony.TelephonyManager"
     classes[tm] = classes[tm].replace("public class TelephonyManager {", """public class TelephonyManager {
         public static final int DATA_CONNECTED = 2, DATA_DISCONNECTED = 0;""")
@@ -315,7 +337,9 @@ def run(tmp):
         nonlocal count
         count += 1
         row = request if raw else request + "\n"
-        cmd = ["java", "-cp", root, "-Dtyped=true", "-Dsdk=36", *("-D" + p for p in options),
+        rf = row == "RF_MAP\n" and not argv
+        cmd = ["java", "-cp", root, "-Dtyped=true", "-Dsdk=36", f"-DrfRequest={str(rf).lower()}",
+               *("-D" + p for p in options),
                "io.hnc.applabel.RadioCards", *argv]
         result = subprocess.run(cmd, input=row, encoding="utf-8", capture_output=True, timeout=6)
         got = result.returncode, result.stdout, result.stderr
@@ -344,6 +368,7 @@ def run(tmp):
         compile_bridge(root, setter_shape=shape)
         check("READ", slots, "sdk=37")
         check("READ", slots.replace("OK", "READONLY"), "sdk=37", "pkg=")
+        check("RF_MAP", "DENIED", "sdk=37", "pkg=")
         check(drop, "UNAVAILABLE", "sdk=37", "pkg=")
         check(drop, "ACK", "sdk=37", write="P" + w1)
         check(enable, "ACK", "sdk=37", write="P" + w2)
@@ -447,6 +472,13 @@ def run(tmp):
         api = f"sdk={sdk}"
         check("MAP", "MAP 1 2 " + slots, api, "map=around")
         check("MAP", "MAP 2 1 " + slots, api, "map=swap")
+        # Active and preferred are deliberately different. RF_MAP uses
+        # the exact same mapping frame without any RF identifiers.
+        check("RF_MAP", "MAP 2 1 " + slots, api, "map=swap")
+        check("RF_MAP", "MAP 1 0 " + slots.replace("1 2", "1 0").replace(b, "ABSENT"),
+              api, "otherId=-1")
+        check("RF_MAP", "TOPOLOGY", api, "fault=missingMask")
+        check("RF_MAP", "TOPOLOGY", api, "map=change")
         check("RECOVER_MAP", "MAP 2 1 " + slots, api, "map=swap", "fault=locked")
         check("MAP", "LOCKED", api, "fault=keyguard")
         check("MAP", "MAP 1 2 " + slots.replace("OK", "CALL"), api, "fault=call")
@@ -475,6 +507,27 @@ def run(tmp):
     check("RECOVER_MAP 1", "INVALID")
     check("MAP", "LEGACY", "sdk=30")
 
+    # Location is required only for the explicit, argument-free RF query.
+    # Fail before touching topology, then recheck after both preference reads.
+    for fault, expected in (
+            ("profile", "LOCKED"), ("background", "LOCKED"), ("booting", "LOCKED"),
+            ("locked", "LOCKED"), ("keyguard", "LOCKED"), ("call", "CALL"),
+            ("security", "DENIED"), ("unavailable", "DENIED"),
+            ("permission", "DENIED"), ("permissionDenied", "DENIED"),
+            ("locationOff", "LOCATION_OFF"), ("locationFailure", "DENIED"),
+            ("locationABI", "DENIED")):
+        check("RF_MAP", expected, f"fault={fault}", "map=denied")
+        check("RF_MAP", expected, f"fault={fault}", "after=4")
+    check("RF_MAP", "LOCATION_OFF", "missing=LocationManager")
+    check("RF_MAP", "DENIED", "fault=missing-telecom")
+    check("RF_MAP", "DENIED", "uid=2000")
+    check("RF_MAP", "MAP 1 2 " + slots, "sdk=37", "map=reorder")
+    for sdk in (29, 30):
+        check("RF_MAP", "LEGACY", f"sdk={sdk}")
+    for request in ("RF_MAP 1", "RF_MAP ", "RF_MAP\nMAP", "RECOVER_RF_MAP"):
+        check(request, "INVALID")
+    check("RF_MAP", "INVALID", argv=("MAP",))
+
     # A disappearing or unavailable peer must not strand the original target.
     for cause in ("peerDenied", "peerChanged", "peerUnavailable"):
         frame = slots.replace(b, "UNAVAILABLE")
@@ -492,6 +545,7 @@ def run(tmp):
     # Default data and currently active data intentionally point to different cards.
     for sdk in range(34, 38):
         check("READ", slots, f"sdk={sdk}", "cold=true")
+        check("RF_MAP", "MAP 1 2 " + slots, f"sdk={sdk}", "cold=true")
         check(drop, "ACK", f"sdk={sdk}", write=w1)
         check(enable, "ACK", f"sdk={sdk}", write=w2)
     check("READ", slots, "sdk=37", "wmMissing=true")
@@ -609,6 +663,7 @@ def run(tmp):
     for sdk in (31, 32, 33):
         check("READ", slots, f"sdk={sdk}")
         check("MAP", "MAP 1 2 " + slots, f"sdk={sdk}")
+        check("RF_MAP", "MAP 1 2 " + slots, f"sdk={sdk}")
         check(drop, "ACK", f"sdk={sdk}", write=w1)
         check(enable, "ACK", f"sdk={sdk}", write=w2)
     check("READ", slots.replace("1 2", "0 2").replace(a, "ABSENT"), "sdk=33", "fault=empty")
@@ -621,6 +676,7 @@ def run(tmp):
     compile_bridge(root, readonly=True)
     check("READ", slots.replace("OK", "READONLY"))
     check("MAP", "TOPOLOGY")
+    check("RF_MAP", "DENIED")
     check(drop, "UNAVAILABLE")
     check(read_ranges, "RANGES " + base)
     check(narrow, "ACK", write=nr_trace)

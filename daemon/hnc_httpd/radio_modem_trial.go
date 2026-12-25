@@ -166,6 +166,11 @@ func (c *radioTrialController) startLock(ctx context.Context, req radioLockReque
 	// verify. Restore outside the request's cancellation scope.
 	v := c.restoreLock(false)
 	v.Detail = reason + " " + v.Detail
+	if c.trial == nil && !c.loadFailed {
+		// A backgrounded WebView may miss the original refusal. Keep
+		// both the reason and the independent restoration result.
+		c.modem.last = v
+	}
 	return v
 }
 

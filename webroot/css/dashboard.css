@@ -550,6 +550,17 @@
 .sheet .radio-modes button[aria-pressed=true] {
   color:var(--ink-brand);background:var(--ui-card);box-shadow:0 0 0 1px var(--ui-edge)
 }
+.sheet #radio-lock-observe {
+  display:flex;align-items:center;min-height:44px;gap:7px;width:100%;padding:4px 1px;
+  color:var(--ink-brand);font:550 14px/1.4 var(--font);background:transparent;border:0
+}
+.sheet #radio-lock-observe small {font:450 12px/1.4 var(--font);margin-inline-start:auto;color:var(--ui-muted)}
+.sheet #radio-lock-sample:not(:empty) {
+  margin:1px 0 6px;background:var(--field);border-radius:var(--r-sm,12px);
+  color:var(--text-1);font:450 13px/1.5 var(--font);padding:9px 12px
+}
+.sheet #radio-lock-sample strong {font-size:15px;font-variant-numeric:tabular-nums}
+.sheet #sheet-body #radio-lock-sample .note {margin:3px 0 0}
 .sheet .radio-band-head {margin:-7px 0 2px;display:flex;align-items:center;gap:4px;font:500 13px/1.4 var(--font);color:var(--ui-muted)}
 .sheet .radio-band-head span {flex:1}
 .sheet .radio-editor .radio-bands button {position:relative;color:var(--text-1);font-variant-numeric:tabular-nums}

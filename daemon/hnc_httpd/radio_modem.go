@@ -26,16 +26,16 @@ type modemOffer struct {
 	ranges  string
 }
 type modemSession struct {
-	run                   modemWorker
-	extended              bool
-	blocked               bool
-	rechecks              int
-	offer                 modemOffer
-	nextProbe, nextRanges time.Time
-	last                  radioLockStatus
-	lastUntil             time.Time
-	downSince             time.Time
-	detail                string
+	run                           modemWorker
+	extended                      bool
+	blocked                       bool
+	rechecks                      int
+	offer                         modemOffer
+	nextProbe, nextRanges, nextRF time.Time
+	last                          radioLockStatus
+	lastUntil                     time.Time
+	downSince                     time.Time
+	detail                        string
 }
 
 func (p *radioPending) validModem() bool {
@@ -232,7 +232,7 @@ func (c *radioTrialController) getControl(ctx context.Context) (*qmibands.Contro
 		return nil, "当前设备没有可用的基带助手。"
 	}
 	v := c.modem.run(ctx, qmibands.ControlJob{Op: "probe"})
-	if !v.Valid() || v.Sent || ctx.Err() != nil || v.State != qmibands.Observed {
+	if !v.Valid() || v.Sent || v.RF != nil || ctx.Err() != nil || v.State != qmibands.Observed {
 		return nil, modemProblem(v.State)
 	}
 	return v.Snapshot, ""
@@ -323,7 +323,7 @@ func (c *radioTrialController) probeLock(ctx context.Context, req radioLockReque
 	offer.expires = time.Now().Add(2 * time.Minute)
 	offer.token = radioChallenge()
 	c.modem.offer = offer
-	ret.State, ret.Token = "ready", offer.token
+	ret.State, ret.Token, ret.CanReadRF = "ready", offer.token, qmi
 	return ret
 }
 

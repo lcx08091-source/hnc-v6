@@ -368,11 +368,11 @@
   // targets and tickets only in this sheet. There is never a second write
   // on a timeout or a silent fallback from the modem to system selection.
   function lockPanel(box, env) {
-    var epoch = 0, offer, timer, active, intent, subscriber, recent, roles, available = [];
+    var epoch = 0, offer, timer, sampleExpiry, active, intent, subscriber, recent, roles, available = [];
     var labels = { lte: '4G 频段', nr: '5G 频段', sa: '5G SA 频段', nsa: '5G NSA 频段',
       lte_channel: '4G 频点', nr_channel: '5G 频点', lte_pci: '4G 频点 + PCI', nr_pci: '5G 频点 + PCI' };
     function reset() {
-      epoch++; clearInterval(timer); active = offer = intent = recent = roles = null; available = [];
+      epoch++; clearTimeout(sampleExpiry); clearInterval(timer); active = offer = intent = recent = roles = null; available = [];
       box.textContent = ''; box.hidden = true;
     }
     function title(right) {
@@ -471,6 +471,10 @@
           '<button type="button" id="radio-lock-simple">选频段</button>' +
           '<button type="button" id="radio-lock-expert">' + (qmi ? '频点与 PCI' : '选频点') + '</button></div>' : '') +
         (!qmi ? note(v.detail) : !bands ? note('没有可进一步缩小的频段组合。') : '') +
+        (qmi && bands && v.can_read_rf === true ?
+          '<div class="radio-rf" id="radio-lock-rf"><button type="button" id="radio-lock-observe">' +
+          ico('radio') + '查看本次频段<small>只读 · 需定位</small></button>' +
+          '<div role="status" id="radio-lock-sample"></div></div>' : '') +
         '<select class="selbox" id="radio-lock-family" aria-label="试用内容"></select>' +
         '<div id="radio-lock-params"></div><div id="radio-lock-info" role="status" class="note"></div>' +
         group(action('cancel', '返回选卡') + action('review', '核对选择', true)) +
@@ -483,6 +487,11 @@
       var f = offer[name];
       if (offer.families === f || !Object.keys(f).length) return;
       offer.families = f;
+      var rf = $('#radio-lock-rf');
+      if (rf) {
+        rf.hidden = name !== 'simple';
+        if (rf.hidden) clearSample();
+      }
       ['simple','expert'].forEach(function (k) {
         var el = $('#radio-lock-' + k);
         if (el) el.setAttribute('aria-pressed', String(k === name));
@@ -491,6 +500,39 @@
         return '<option value="' + k + '">' + labels[k] + '</option>';
       }).join('');
       editor();
+    }
+    function clearSample() {
+      clearTimeout(sampleExpiry);
+      var target = box.querySelector('#radio-lock-sample');
+      if (target) target.textContent = '';
+    }
+    function observe() {
+      var ref = offer, target = $('#radio-lock-sample');
+      if (!ref || ref.value.can_read_rf !== true || ref.families !== ref.simple || !target) return;
+      var seq = ++epoch;
+      clearSample();
+      env.begin(false);
+      target.textContent = '正在核对权限和所选卡…';
+      function current() { return seq === epoch && ref === offer && !document.hidden && !env.closed(); }
+      env.post('lock', {op:'observe',slot:ref.value.slot,token:ref.value.token}, {maxTime:25,timeout:28000}).then(function (r) {
+        if (!current()) return;
+        var v = r && r.lock, sample = v && v.rf, lines = [];
+        if (!r || r.ok !== true || !v || v.state !== 'observed' || v.backend !== 'qmi' ||
+            v.slot !== ref.value.slot || v.token || !sample || typeof v.detail !== 'string') invalid();
+        var lte = checkBands(sample.lte, 256), nr = checkBands(sample.nr, 512);
+        if (lte.length) lines.push('4G ' + lte.map(function (b) { return 'B' + b; }).join('、'));
+        if (nr.length) lines.push('5G ' + nr.map(function (b) { return 'n' + b; }).join('、'));
+        if (!lines.length) invalid();
+        target.innerHTML = '<strong>' + lines.join(' · ') + '</strong>' + note(v.detail);
+        sampleExpiry = setTimeout(clearSample, 30000);
+      }).catch(function (e) {
+        if (!current()) return;
+        var v = e && e.status === 409 && e.body && e.body.lock;
+        if (v && v.state === 'expired') result({state:'conflict',detail:'卡槽、策略或可用时间已变化，请重新选卡。'});
+        else if (v && v.state === 'unavailable' && typeof v.detail === 'string') target.textContent = v.detail;
+        else if (e && (e.status === 401 || e.status === 403)) result({state:'conflict',detail:'请从已授权的本机管理页重新核对。'});
+        else target.textContent = e && e.status === 429 ? '请稍后再查看。' : '本次读数未能核对。';
+      }).then(function () { if (!env.closed()) env.end(); });
     }
     function param(name, label, size) {
       return '<label>' + label + '<input id="radio-lock-' + name + '" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="' +
@@ -609,6 +651,7 @@
       }).then(function () { if (!env.closed()) env.end(); });
     }
     function confirmation(b, text) {
+      clearSample();
       intent = b;
       box.querySelector('.radio-editor').hidden = true;
       $('#radio-lock-confirmation').innerHTML = '<div class="radio-intent"><span>' + card(subscriber) + ' · ' + labels[b.family] +
@@ -622,7 +665,7 @@
       $('#radio-lock-apply').scrollIntoView({block:'nearest'});
     }
     function result(v) {
-      clearInterval(timer); active = offer = intent = null;
+      clearTimeout(sampleExpiry); clearInterval(timer); active = offer = intent = null;
       if (!v || typeof v.detail !== 'string') invalid();
       box.hidden = false;
       if (v.state === 'ready') { choices(v); box.scrollIntoView({block:'nearest'}); return; }
@@ -658,7 +701,7 @@
       var seq = ++epoch, op = body.op;
       var write = op === 'apply' || op === 'extend' || op === 'restore';
       active = offer = intent = null;
-      clearInterval(timer);
+      clearTimeout(sampleExpiry); clearInterval(timer);
       env.begin(write);
       if (write) { available = []; env.invalidate(false); }
       box.hidden = false;
@@ -693,6 +736,8 @@
         var selected = b.getAttribute('aria-pressed') === 'true';
         if (selected && kept().length <= 1) { feedback('请至少保留一个频段。也可点「重选」。'); return; }
         b.setAttribute('aria-pressed', String(!selected)); describe();
+      } else if (op === 'observe') {
+        observe();
       } else if (offer && (op === 'simple' || op === 'expert')) {
         category(op);
       } else if (offer && (op === 'all' || op === 'clear')) {
@@ -704,6 +749,7 @@
         var n = op === 'probe-1' ? 1 : 2;
         if (available.indexOf(n) >= 0) request({op:'probe',slot:n});
       } else if (op === 'cancel') {
+        clearTimeout(sampleExpiry);
         active = offer = intent = null;
         if (available.length) chooseCard(); else env.refresh();
       } else if (op === 'android') {

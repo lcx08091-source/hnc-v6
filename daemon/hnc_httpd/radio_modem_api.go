@@ -34,6 +34,8 @@ func (r radioLockRequest) valid() bool {
 		return plain && r.Token == "" && r.Slot == 0 && r.Backend == ""
 	case "probe":
 		return plain && r.Token == "" && (r.Slot == 1 || r.Slot == 2) && (r.Backend == "" || r.Backend == "qmi" || r.Backend == "android")
+	case "observe":
+		return plain && r.Backend == "" && (r.Slot == 1 || r.Slot == 2) && len(r.Token) == 32
 	case "apply", "review":
 		if r.Slot < 1 || r.Slot > 2 || len(r.Token) != 32 || r.Backend != "" {
 			return false
@@ -64,6 +66,8 @@ type radioLockStatus struct {
 	Options   *qmibands.ControlOptions `json:"options,omitempty"`
 	Ranges    *rangeOptions            `json:"ranges,omitempty"`
 	Targets   *qmibands.TargetOptions  `json:"targets,omitempty"`
+	CanReadRF bool                     `json:"can_read_rf,omitempty"`
+	RF        *qmibands.RFBands        `json:"rf,omitempty"`
 }
 
 func (s *server) apiRadioLock(w http.ResponseWriter, r *http.Request) {
@@ -145,6 +149,16 @@ func (s *server) changeRadioLock(w http.ResponseWriter, r *http.Request) {
 		}
 		*next = time.Now().Add(3 * time.Second)
 		v = c.probeLock(ctx, req)
+	case "observe":
+		if c.trial != nil {
+			reject(409, "请先恢复当前试用。")
+			return
+		}
+		if radioRemaining(c.modem.nextRF) > 0 {
+			reject(429, "请稍后再查看。")
+			return
+		}
+		v = c.observeRF(ctx, req)
 	case "apply", "review":
 		if c.trial != nil {
 			reject(409, "已有试用，请先恢复原设置。")
@@ -179,6 +193,8 @@ func (s *server) changeRadioLock(w http.ResponseWriter, r *http.Request) {
 	// an unverified write, including a lost reply followed by rollback.
 	ok := true
 	switch req.Op {
+	case "observe":
+		ok = v.State == "observed"
 	case "review":
 		ok = v.State == "reviewed"
 	case "apply":

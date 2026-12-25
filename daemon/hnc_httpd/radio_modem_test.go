@@ -26,6 +26,8 @@ type lockRig struct {
 	writes                []string
 	dropAck, ignore, deny bool
 	probes                int
+	rfReads, rfClient     int
+	rfGuard               string
 }
 
 const stockRanges = "1:1,2:-;3:1,3,41:-;6:41,78:-"
@@ -53,6 +55,11 @@ func testModem(t *testing.T) *lockRig {
 func (r *lockRig) bridge(ctx context.Context, line string) string {
 	f := strings.Split(line, " ")
 	switch f[0] {
+	case "RF_MAP":
+		if r.rfGuard != "" {
+			return r.rfGuard
+		}
+		fallthrough
 	case "MAP", "RECOVER_MAP":
 		return "MAP " + r.physical + " " + r.phone.run(ctx, "READ")
 	case "RANGES", "CHECK_RANGES", "RANGE_SET", "RANGE_RESTORE":
@@ -89,6 +96,18 @@ func (r *lockRig) run(ctx context.Context, j qmibands.ControlJob) qmibands.Contr
 	out := qmibands.ControlResult{State: qmibands.Observed, Snapshot: &before}
 	if j.Op == "probe" {
 		r.probes++
+		return out
+	}
+	if j.Op == "rf" {
+		if !j.RF.Valid() || j.Target != nil || j.Plan != nil {
+			r.phone.t.Fatal("malformed RF query")
+		}
+		r.rfReads++
+		r.rfClient = j.RF.Client
+		out.RF = &qmibands.RFBands{LTE: []int{3}, NR: []int{78}}
+		if r.rfClient == 1 {
+			out.RF = &qmibands.RFBands{LTE: []int{}, NR: []int{41}}
+		}
 		return out
 	}
 	p := j.Plan

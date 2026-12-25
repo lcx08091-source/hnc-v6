@@ -177,6 +177,10 @@ func (c *radioTrialController) androidCards(parent context.Context, line string)
 			return "UNCONFIRMED"
 		}
 		switch reason {
+		case "LOCATION_OFF":
+			if line == "RF_MAP" {
+				return reason
+			}
 		case "DENIED", "CALL", "LOCKED", "LEGACY", "UNAVAILABLE", "AMBIGUOUS", "CHANGED", "MASK_INVALID", "UNSUPPORTED", "VOLATILE", "INVALID", "REJECTED", "TOPOLOGY", "TIMEOUT", "EMPTY", "RANGE_STATE", "RANGE_FRAMEWORK":
 			return out
 		}

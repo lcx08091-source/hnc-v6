@@ -62,7 +62,7 @@ public final class RadioCards {
 
     static final class Request {
         boolean dispatched;
-        final boolean recovery, withMap, ranges;
+        final boolean recovery, withMap, rfMap, ranges;
         RadioRanges expectedRange, targetRange;
         int changedRan;
         final int index;
@@ -81,7 +81,8 @@ public final class RadioCards {
             if (System.in.read() != -1) throw new Stop("INVALID");
             String[] f = line.toString().split(" ", -1);
             String op = f[0];
-            withMap = "MAP".equals(op) || "RECOVER_MAP".equals(op);
+            rfMap = "RF_MAP".equals(op);
+            withMap = rfMap || "MAP".equals(op) || "RECOVER_MAP".equals(op);
             boolean rangeRead = "RANGES".equals(op) || "CHECK_RANGES".equals(op);
             ranges = rangeRead || "RANGE_SET".equals(op) || "RANGE_RESTORE".equals(op);
             recovery = "CHECK".equals(op) || "RESTORE".equals(op) || "RECOVER_MAP".equals(op)
@@ -197,8 +198,20 @@ public final class RadioCards {
         } catch (Exception | LinkageError failure) {
             state = "READONLY";
         }
-        if (request.index >= 0 && !"OK".equals(state))
+        // Only the optional RF read uses location access. Its map must
+        // pass the strict guard both before sampling and before returning.
+        // Never release a CALL/READONLY map to the RF worker.
+        if (request.rfMap) {
+            if (!"OK".equals(state)) throw new Stop("CALL".equals(state) ? "CALL" : "DENIED");
+            try {
+                String problem = RadioPolicy.locationAccess(context);
+                if (problem != null) throw new Stop(problem);
+            } catch (RuntimeException | LinkageError denied) {
+                throw new Stop("DENIED");
+            }
+        } else if (request.index >= 0 && !"OK".equals(state)) {
             throw new Stop("CALL".equals(state) ? "CALL" : "UNAVAILABLE");
+        }
         return state;
     }
 

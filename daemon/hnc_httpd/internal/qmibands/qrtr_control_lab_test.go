@@ -52,6 +52,7 @@ type controlModem struct {
 	reads           [2]int
 	want            *guestChange
 	writes          int
+	wantRF          int
 }
 
 func (m *controlModem) observed() bool {
@@ -83,9 +84,9 @@ func (m *controlModem) request(service int, src endpoint, q []byte) ([]byte, err
 		return nil, errors.New("unexpected DMS or UIM command")
 	case msg == 0x1e && len(data) == 0:
 		m.listed = true
-		// 0x1e, 0x33/34, 0x45, 0xd7/d8, 0x10e/f and 0x15a.
+		// 0x1e, 0x31/33/34, 0x45, 0xd7/d8, 0x10e/f and 0x15a.
 		mask := make([]byte, 46)
-		mask[0], mask[5], mask[8], mask[10] = 44, 0x40, 0x18, 0x20
+		mask[0], mask[5], mask[8], mask[10] = 44, 0x40, 0x1a, 0x20
 		mask[28], mask[29], mask[35], mask[45] = 0x80, 1, 0xc0, 4
 		fields = tlv(0x10, mask)
 	case msg == 0x45:
@@ -103,6 +104,16 @@ func (m *controlModem) request(service int, src endpoint, q []byte) ([]byte, err
 		}
 		i := client - 1
 		switch {
+		case msg == 0x31 && len(data) == 0:
+			if m.wantRF != client || m.want != nil || m.uimRead != 1 || m.reads != [2]int{7, 7} {
+				return nil, errors.New("unexpected, unverified or cross-client RF GET")
+			}
+			m.wantRF = 0
+			// Distinct class numbers; the channel bytes must not be exposed.
+			fields = "110800010c0d01aabbccdd"
+			if client == 2 {
+				fields = "01060001087a00aabb"
+			}
 		case msg == 0x34 && len(data) == 0:
 			m.reads[i] |= 1
 			fields = m.subs[i].policy()
@@ -211,13 +222,16 @@ func TestQRTRKernelControlGuest(t *testing.T) {
 		t.Helper()
 		m.mu.Lock()
 		m.bound, m.want = [2]endpoint{}, want
+		if job.Op == "rf" {
+			m.wantRF = job.RF.Client
+		}
 		m.dmsRead, m.uimRead, m.listed = false, 0, false
 		m.reads = [2]int{}
 		m.mu.Unlock()
 		got := control(ctx, guestOpen, job)
 		m.mu.Lock()
 		defer m.mu.Unlock()
-		if !got.Valid() || m.want != nil || got.Sent != (want != nil) || got.Ack != (want != nil && want.fault != "wrong transaction") {
+		if !got.Valid() || m.want != nil || m.wantRF != 0 || got.Sent != (want != nil) || got.Ack != (want != nil && want.fault != "wrong transaction") {
 			t.Fatalf("%s dispatch mismatch state=%s sent=%t ack=%t", job.Op, got.State, got.Sent, got.Ack)
 		}
 		if job.Op == "probe" && (got.State != Observed || got.Snapshot == nil || !got.Snapshot.Valid() || !m.observed()) {
@@ -250,6 +264,22 @@ func TestQRTRKernelControlGuest(t *testing.T) {
 	if baseline.UIM != [2]int{2, 1} || !baseline.LTEFull {
 		t.Fatal("wrong subscription candidates or truncated LTE GET")
 	}
+	for i, want := range []RFBands{{LTE: []int{}, NR: []int{78}}, {LTE: []int{3}, NR: []int{}}} {
+		got := run(ControlJob{Op: "rf", RF: &RFQuery{Base: baseline, Client: i + 1}}, nil)
+		if got.State != Observed || got.RF == nil || !slices.Equal(got.RF.LTE, want.LTE) || !slices.Equal(got.RF.NR, want.NR) || !got.Snapshot.Same(baseline) {
+			t.Fatal("wrong RF client or mixed bands")
+		}
+	}
+	m.mu.Lock()
+	m.remap = "010000000001ffff02" + uimA + uimB
+	m.mu.Unlock()
+	if got := run(ControlJob{Op: "rf", RF: &RFQuery{Base: baseline, Client: 2}}, nil); got.State != Ambiguous || got.RF != nil || got.Snapshot != nil {
+		t.Fatal("returned sample despite UIM change")
+	}
+	m.mu.Lock()
+	m.uim = uimPair
+	m.mu.Unlock()
+	t.Log("Both bound RF readers isolated; rejected mid-read remap, no SET")
 	for _, tc := range []struct {
 		client                int
 		family                string

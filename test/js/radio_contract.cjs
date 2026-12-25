@@ -264,8 +264,23 @@ func TestWebUIRadioContract(t *testing.T) {
 			if c.trial==nil||c.trial.Modem==nil {t.Fatal("no modem trial")}
 			c.deadline=time.Time{}
 			c.monitorLock()
-		case "modemRig","nasLTE","nasNR","nasD7":
+		case "modemRig","nasLTE","nasNR","nasD7","rfOff","rfMany":
 			rig=testModem(t)
+			if in.Op=="rfOff" {rig.rfGuard="LOCATION_OFF"}
+			if in.Op=="rfMany" {
+				// Synthetic dual-SIM profiles, deliberately different by slot.
+				rig.now.NR=[]int{1,3,5,8,20,28,38,40,41,66,77,78}
+				for i:=range rig.now.Profiles {
+					p:=&rig.now.Profiles[i]
+					for _,b:=range rig.now.NR {
+						if i==0 && (b==20||b==38||b==40||b==66){continue}
+						p.SA[(b-1)/8]|=1<<((b-1)%8)
+					}
+					if i==0 {p.SA[2]&^=8}
+					p.NSA=p.SA
+				}
+				rig.stock=rig.now
+			}
 			if in.Op=="nasLTE" {rig.now.Profiles[1].Mode[0]=0x10}
 			if in.Op=="nasNR" {rig.now.Profiles[1].Mode[0]=0x40}
 			if in.Op=="nasD7" {rig.now.LTEFull=false}
@@ -296,7 +311,7 @@ func TestWebUIRadioContract(t *testing.T) {
 		default:
 			t.Fatal("unexpected operation")
 		}
-		if rig!=nil {out["lockWrites"]=len(rig.writes)}
+		if rig!=nil {out["lockWrites"]=len(rig.writes);out["rfReads"]=rig.rfReads}
 		out["changes"], out["nr"], out["trial"] = changes, nr, trial
 		if phone!=nil {
 			out["writes"]=len(phone.writes)
@@ -1349,6 +1364,56 @@ async function verify(page, html, call) {
   assert.match(await limits.innerText(),/上次试用.*卡 1.*4G 频段.*已读回所选卡原始策略/);
   assert(await button('lock-probe-2').isVisible());
   assert.equal(latest().lockWrites,2);
+  await call('rfOff');
+  await tap('state');
+  await tap('lock-probe-1');
+  assert.equal(latest().rfReads,0);
+  await tap('lock-observe');
+  assert.equal(latest().status,409);
+  assert.match(await button('lock-sample').textContent(),/定位/);
+  assert.equal(latest().rfReads,0);
+  assert.equal(latest().lockWrites,0);
+  await bands.first().tap();
+  await tap('lock-review');
+  assert(await button('lock-apply').isVisible());
+  await call('rfMany');
+  await tap('state');
+  await tap('lock-probe-1');
+  await family.selectOption('sa');
+  assert.equal(await bands.count(),12);
+  assert.equal(latest().rfReads,0);
+  const snapshot=async path=>{
+    await fits();
+    if (path) {
+      await limits.evaluate(el=>el.scrollIntoView({block:'start'}));
+      await page.screenshot({path});
+    }
+  };
+  await snapshot(process.env.HNC_BANDS_SCREEN);
+  const rfStart=events.length;
+  await tap('lock-observe');
+  assert.deepEqual(ops(rfStart),['observe']);
+  assert.equal(latest().rfReads,1);
+  assert.equal(latest().lockWrites,0);
+  assert.doesNotMatch(latest().body,/channel|token|slot_index|[a-f0-9]{64}/i);
+  assert.match(await button('lock-sample').textContent(),/4G B3.*5G n78.*辅助载波/);
+  assert.equal(await limits.locator('.radio-bands [aria-pressed=true]').count(),0);
+  await snapshot(process.env.HNC_RF_SCREEN);
+  await bands.last().tap();
+  await tap('lock-review');
+  assert.match(await limits.innerText(),/仅保留 n78/);
+  assert.doesNotMatch(await limits.textContent(),/4G B3/);
+  assert.equal(latest().lockWrites,0);
+  await snapshot(process.env.HNC_REVIEW_SCREEN);
+  await tap('lock-edit');
+  await tap('lock-expert');
+  assert(await unavailable('lock-observe'));
+  assert.equal(await family.locator('option[value=nr_pci]').count(),0);
+  await tap('lock-android');
+  assert(await unavailable('lock-observe'));
+  assert.equal(latest().rfReads,1);
+  assert.equal(latest().lockWrites,0);
+  console.log('PASS 手动查看频段、拒绝时仍可编辑、按卡范围、结果不预选不保留、不自动切换通道');
   console.log('PASS 单制式、D7 重叠、拒绝保留草稿、更换频段清空参数、忙时仅读回、返回后保留结果');
   console.log('PASS 限时试用与恢复，角色交叉、频段子集、NR SSB+PCI 0、未知锁拒绝、系统选网 EARFCN 0、远程拒绝，替身基带');
   assert(events.every(e=>e.method==='POST'));
