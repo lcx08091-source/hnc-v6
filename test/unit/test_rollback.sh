@@ -76,6 +76,22 @@ rbrun observe "$HNC"; r6=$?
   && grep -q '"from":"5290001","to":"5280001"' "$HNC/data/rollback.json" \
   && test_pass || test_fail "r6=$r6 bin=$(cat "$HNC/bin/hnc_watchdog" 2>/dev/null) pin=$(cat "$HNC/data/rollback.pinned" 2>/dev/null) json=$(cat "$HNC/data/rollback.json" 2>/dev/null)"
 
+test_start "rollback: 热回退保留在用上行限速凭据并提示重启核对"
+rbseed 6029304 6029303
+: > "$HNC_TEST_DIR/rb.log"
+rbrun snapshot "$MOD" "$HNC" >/dev/null 2>&1
+_rb_proof="$HNC/run/tc_police_wlan2.7.5"
+printf '305 ip u32\nindex 10\n' > "$_rb_proof"
+cp "$_rb_proof" "$HNC_TEST_DIR/expected_police"
+for _i in 1 2 3 4 5 6; do
+    rbrun observe "$HNC" >/dev/null 2>&1
+    _rc=$?
+done
+[ "$_rc" = 9 ] && [ "$(cat "$HNC/data/runtime_version")" = 6029303 ] &&
+  cmp -s "$_rb_proof" "$HNC_TEST_DIR/expected_police" &&
+  grep -q 'police.*reboot' "$HNC_TEST_DIR/rb.log" && test_pass ||
+  test_fail "rollback: police ownership or reboot guidance missing rc=$_rc"
+
 test_start "rollback: 前几轮失败但第 5 轮进程起来了 → 不回滚(streak 清零)"
 rbseed 5290001 5280001
 rbrun snapshot "$MOD" "$HNC" >/dev/null 2>&1
