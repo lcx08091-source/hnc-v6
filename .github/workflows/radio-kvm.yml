@@ -1,4 +1,4 @@
-name: HNC RC4 isolated Linux network checks on KVM
+name: HNC RC4 packaged DEX and mobile integration on KVM
 on:
   push:
     branches: [codex/kvm-virtual-sim]
@@ -12,8 +12,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 42
     strategy:
+      fail-fast: false
       matrix:
-        platform: ["linux"]
+        platform: ["29","30","31","32","33","34","35","36","37.0","37.2"]
     steps:
       - name: Check runner hardware and grant only this job user access
         run: |
@@ -30,6 +31,39 @@ jobs:
         with:
           go-version: '1.27.x'
           cache: false
-      - name: Verify isolated Debian TC and recovery on KVM
+      - name: Verify isolated Debian TC and QRTR on KVM
         if: matrix.platform == 'linux'
         run: bash tools/radio-kvm/linux/kvm.sh
+      - name: Prepare Chromium for the two mobile integration jobs
+        if: matrix.platform == '36' || matrix.platform == '37.2'
+        run: |
+          echo "CHROMIUM_PATH=$(command -v google-chrome)" >> "$GITHUB_ENV"
+          google-chrome --version
+          npm install --prefix "$RUNNER_TEMP/pw" --ignore-scripts --no-audit --no-fund --save-exact playwright-core@1.58.2
+          echo "NODE_PATH=$RUNNER_TEMP/pw/node_modules" >> "$GITHUB_ENV"
+      - name: Install emulator and require acceleration before downloading the image
+        if: matrix.platform != 'linux'
+        run: |
+          sdkmanager "platform-tools" "emulator"
+          bash tools/radio-kvm/run.sh --check
+      - name: Install stock AOSP and build tools
+        if: matrix.platform != 'linux'
+        run: |
+          sdkmanager "system-images;android-${{ matrix.platform }};default;x86_64" \
+            "ndk;30.0.16248370" "build-tools;34.0.0" "platforms;android-34"
+      - name: Build the HNC helper and Android x86_64 tests
+        if: matrix.platform != 'linux'
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/30.0.16248370"
+          bash tools/radio-kvm/build.sh "$RUNNER_TEMP/hnc-test"
+      - name: Verify the pinned RC4 package and stage only the DEX and WebUI
+        if: matrix.platform != 'linux'
+        run: |
+          test "$GITHUB_REF" = refs/heads/codex/kvm-virtual-sim
+          test "$GITHUB_REPOSITORY" = lcx08091-source/hnc-v6
+          curl -fsSL --proto '=https' --proto-redir '=https' --max-time 100 --retry 1 \
+            'https://github.com/lcx08091-source/hnc-v6/releases/download/v6.3.0-rc.4/HNC-v6_3_0-rc_4-arm64.zip' -o "$RUNNER_TEMP/rc4.zip"
+          python3 -B tools/radio-kvm/rc_verify.py "$RUNNER_TEMP/rc4.zip" "$RUNNER_TEMP/hnc-test"
+      - name: Test RC4 package in disposable Android, stock telephony and release helper
+        if: matrix.platform != 'linux'
+        run: bash tools/radio-kvm/run.sh "${{ matrix.platform }}" "$RUNNER_TEMP/hnc-test"
