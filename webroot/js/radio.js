@@ -983,7 +983,8 @@
             op === 'recheck_external' && (!canFinishExternal(r.lock) || r.lock.token !== body.token) ||
             op === 'restore' && !refused && r.lock.state !== 'restored') invalid();
         if (refused) {
-          if (typeof r.lock.detail !== 'string' || r.lock.state === 'ready') invalid();
+          if (typeof r.lock.detail !== 'string' || r.lock.state === 'ready' ||
+              (r.lock.state === 'ended_external' && !validExternalEnd(r.lock))) invalid();
           result(Object.assign({}, r.lock, {detail:'刚才正在核对，' + refused + '。' + r.lock.detail}), true);
         } else result(r.lock, op === 'state');
       }).catch(failure).then(function () { if (!env.closed()) env.end(); });

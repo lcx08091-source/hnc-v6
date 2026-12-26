@@ -1896,10 +1896,11 @@ async function verify(page, html, call, guided) {
     assert.notEqual(exhausted.token,exhausted.external_review);
     assert(await summary.isVisible());
     assert(!await stop.isVisible());
-    for (externalFields of [{external_review:undefined},{external_review:'invalid'},{external_review:exhausted.token},
+    for (externalFields of [{external_review:undefined},{external_review:'invalid'},{external_review:exhausted.token},{can_recheck_external:true},
       {token:undefined},{receipt_only:false},{backend:'android'},{family:'lte_pci'},{state:'trial',seconds:60}]) {
       await tap('state');
       assert.equal(await section.count(),0);
+      assert(await unavailable('lock-recheck-external'));
     }
     const reveal=async fields=>{
       externalFields=fields;
@@ -1930,7 +1931,7 @@ async function verify(page, html, call, guided) {
     assert.equal(wrongEnd.family,'nr_pci');
     for (externalFailure of [undefined,exhausted,{state:'ended_external',token:exhausted.token,detail:'无效结果'},
       {state:'ended_external'}, {...wrongEnd,slot:3-exhausted.slot}, {...wrongEnd,family:'nr_channel'},
-      {...wrongEnd,external_review:expired}]) {
+      {...wrongEnd,external_review:expired}, {...wrongEnd,unrecognized:true}]) {
       await reveal({external_review:expired});
       await agreed.check();
       const start=events.length;
