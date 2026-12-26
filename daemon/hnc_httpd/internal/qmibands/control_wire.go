@@ -286,6 +286,18 @@ func controlRequest(ctx context.Context, open func() (transport, error), j Contr
 			}
 		}
 	}
+	// A competing writer may have installed a lock while we collected
+	// the serving sample. Refresh the selected profile and both locks on
+	// this very binding before the final UIM check. Manual and restore
+	// jobs already read them immediately above without any extra GETs.
+	if j.Source74 != nil {
+		if err := s.refreshBoundPolicy(ctx, selected, n, client, has); err != nil {
+			return err
+		}
+		if !s.Same(j.Plan.Base) {
+			return errAmbiguous
+		}
+	}
 	again, err := readUIMSlots(ctx, open, d, n)
 	if err != nil {
 		return err
@@ -344,6 +356,10 @@ func (s *ControlSnapshot) boundPolicy(ctx context.Context, conn transport, d, n 
 	if _, err := exchange(ctx, conn, n, nas, bindNAS, i); err != nil {
 		return err
 	}
+	return s.refreshBoundPolicy(ctx, conn, n, i, has)
+}
+
+func (s *ControlSnapshot) refreshBoundPolicy(ctx context.Context, conn transport, n endpoint, i int, has func(uint16) bool) error {
 	f, err := exchange(ctx, conn, n, nas, getPolicy, -1)
 	if err != nil {
 		return err

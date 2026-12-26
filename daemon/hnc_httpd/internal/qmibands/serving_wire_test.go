@@ -205,6 +205,7 @@ func TestServingBoundDispatch(t *testing.T) {
 		j := nrChannelJob(t, q)
 		m := nrSample(269, 630048, 989, 1)
 		s := servingScripts(t, 2, &m)
+		repeatServingPolicy(s[5])
 		set := &servingSET{frame: frame, reply: "0201000e010700020400" + tc.code}
 		got := runServingScript(t, j, s, set)
 		if got.State != tc.state || got.Rejected != tc.rejected || got.Ack != (tc.state == Observed) || !got.Snapshot.Same(q.Base) {
@@ -225,6 +226,7 @@ func TestServingBoundDispatch(t *testing.T) {
 		}
 		s := servingScripts(t, 1, &m)
 		if fault == "map" {
+			repeatServingPolicy(s[5])
 			s[6] = uimScript(t, tlv(0x10, wire("010000000001ffff02"+uimA+uimB)))
 		} else {
 			s = s[:6]
@@ -246,6 +248,9 @@ func TestServingBoundDispatch(t *testing.T) {
 			s = servingScripts(t, 1, nil)
 		}
 		s[5].recvQ[5] = reply(t, "0f01", "10040002000000").recvQ[2]
+		if live {
+			repeatServingPolicy(s[5])
+		}
 		got := runServingScript(t, j, s, &servingSET{frame: frame, reply: "0201000e01070002040000000000"})
 		if !got.Ack || j.Plan.AckTrial71 {
 			t.Fatal("explicit empty baseline changed")
@@ -300,7 +305,9 @@ func TestServingBoundLTE(t *testing.T) {
 	}
 	m.cells = intra70(101, 5)
 	set := &servingSET{frame: "000100d8000e000107000105006500000010010001", reply: "020100d800070002040000000000"}
-	if got := runServingScript(t, j, servingScripts(t, 1, &m), set); !got.Ack {
+	s := servingScripts(t, 1, &m)
+	repeatServingPolicy(s[5])
+	if got := runServingScript(t, j, s, set); !got.Ack {
 		t.Fatal("bound LTE write failed")
 	}
 }
@@ -321,5 +328,49 @@ func TestReceiptRestoreWithoutService(t *testing.T) {
 	set := &servingSET{frame: "0001000e01070001040002000000", reply: "0201000e01070002040000000000"}
 	if r := runServingScript(t, j, s, set); !r.Ack || !p.Applied(*r.Snapshot) {
 		t.Fatal("verified target could not be cleared without serving-cell access")
+	}
+}
+
+// Replay only the policy, LTE lock and NR lock GETs on the same selected
+// binding. No second discovery, NAS_BIND or serving-cell read is permitted.
+func repeatServingPolicy(s *scriptedSocket) {
+	s.sendQ = append(s.sendQ, s.sendQ[2:5]...)
+	s.recvQ = append(s.recvQ, s.recvQ[3:6]...)
+}
+
+func TestServingConcurrentPolicy(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		fromEnd     int
+		msg, fields string
+	}{
+		{"foreign NR target", 1, "0f01", "1004000100000012090001809d090001000000"},
+		{"requested NR target already set", 1, "0f01", "1004000100000012090001209d090001000000"},
+		{"receipt now unknown", 1, "0f01", "ff0000"},
+		{"receipt now empty", 1, "0f01", "10040002000000"},
+		{"new LTE target", 2, "d700", "1005000105006500"},
+		{"selected policy changed", 3, "3400", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q := servingQuery(t, 2)
+			j := nrChannelJob(t, q)
+			m := nrSample(269, 630048, 989, 1)
+			s := servingScripts(t, 2, &m)[:6]
+			selected := s[5]
+			repeatServingPolicy(selected)
+			// The first check, RF, cell, system info and registration all
+			// match. Only the post-measurement policy has changed.
+			fields := tc.fields
+			if tc.msg == "3400" {
+				b := q.Base.Profiles[q.Client-1]
+				b.Mode[0] = 0x40
+				fields = tlv(0x11, b.Mode[:]) + tlv(0x15, b.Legacy[:]) + tlv(0x23, b.LTE[:]) + tlv(0x2c, b.SA[:]) + tlv(0x2d, b.NSA[:])
+			}
+			selected.recvQ[len(selected.recvQ)-tc.fromEnd] = reply(t, tc.msg, fields).recvQ[2]
+			r := runServingScript(t, j, s, nil)
+			if r.State != Ambiguous || !r.NotSent || r.Sent || r.Rejected || r.Snapshot != nil {
+				t.Fatal("concurrent change authorized a live SET")
+			}
+		})
 	}
 }

@@ -67,6 +67,7 @@ type controlModem struct {
 	wantRF          int
 	serving         int
 	phase           int
+	refreshed       int
 	rfSocket        endpoint
 }
 
@@ -129,6 +130,16 @@ func (m *controlModem) request(service int, src endpoint, q []byte) ([]byte, err
 			return nil, errors.New("unbound NAS transaction")
 		}
 		i := client - 1
+		if m.serving != 0 && m.phase == guestServingDone && len(data) == 0 {
+			// After a matching live observation, recheck the selected profile
+			// and both lock tables on this socket before the last UIM read.
+			want := [...]uint16{0x34, 0x15a, 0x10f}
+			if m.serving != client || m.rfSocket != src || m.uimRead != 1 ||
+				m.refreshed >= len(want) || msg != want[m.refreshed] {
+				return nil, errors.New("incorrect bound policy refresh")
+			}
+			m.refreshed++
+		}
 		switch {
 		case msg == 0x31 && len(data) == 0:
 			if m.wantRF != client || m.serving == 0 && m.want != nil || m.uimRead != 1 || m.reads != [2]int{7, 7} {
@@ -200,6 +211,11 @@ func (m *controlModem) request(service int, src endpoint, q []byte) ([]byte, err
 				return nil, errors.New("stale, unbound or cross-client registration query")
 			}
 			m.phase = guestServingDone
+			if m.liveFault == "competing lock" {
+				// Another writer installed a different policy just before
+				// the last serving-system response.
+				m.subs[i].nrLock = "1004000100000012090001809d090001000000"
+			}
 			// Registered, CS unknown, PS attached, 3GPP, one RAT (NR).
 			fields = "01060001000102010c"
 			if m.unknownFamily {
@@ -220,8 +236,8 @@ func (m *controlModem) request(service int, src endpoint, q []byte) ([]byte, err
 			fields = m.subs[i].nrLock
 		default:
 			w := m.want
-			if m.serving != 0 && (m.serving != client || m.phase != guestServingDone || m.rfSocket != src) {
-				return nil, errors.New("SET without complete measurements on this binding")
+			if m.serving != 0 && (m.serving != client || m.phase != guestServingDone || m.rfSocket != src || m.refreshed != 3) {
+				return nil, errors.New("SET without measurements and policy refresh on this binding")
 			}
 			if w == nil || !m.observed() || w.client != client || w.msg != msg || !bytes.Equal(data, wire(w.payload)) {
 				return nil, fmt.Errorf("unauthorized, duplicate or mismatched NAS request msg=%04x", msg)
@@ -324,6 +340,7 @@ func TestQRTRKernelControlGuest(t *testing.T) {
 		t.Helper()
 		m.mu.Lock()
 		before := m.writes
+		m.refreshed = 0
 		m.bound, m.want = [2]endpoint{}, want
 		if job.Op == "rf" {
 			m.wantRF = job.RF.Client
@@ -348,6 +365,9 @@ func TestQRTRKernelControlGuest(t *testing.T) {
 			t.Fatal("unexpected SET count")
 		}
 		if job.Source74 != nil {
+			if m.liveFault == "competing lock" && m.refreshed != 3 {
+				t.Fatal("concurrent lock was not rechecked")
+			}
 			if m.phase != guestServingDone || got.RF != nil || got.Serving != nil {
 				t.Fatal("incomplete or exposed live recheck")
 			}
@@ -622,13 +642,22 @@ func TestQRTRKernelControlGuest(t *testing.T) {
 		// Change only the bound pre-SET responses. A handover moves both
 		// PCI fields together and keeps the same channel; this must also
 		// cancel a channel-only SET, whose wire payload contains no PCI.
-		for _, fault := range []string{"conflict", "handover", "changed basis", "detached", "forbidden"} {
+		for _, fault := range []string{"conflict", "handover", "changed basis", "detached", "forbidden", "competing lock"} {
 			m.mu.Lock()
 			m.liveFault = fault
 			m.mu.Unlock()
 			r := run(job, nil)
 			if !r.NotSent || r.State != Ambiguous || r.Snapshot != nil {
 				t.Fatalf("%s accepted stale live evidence (%s)", trial.family, fault)
+			}
+			if fault == "competing lock" {
+				foreign := probe()
+				if !isKey(foreign.NRKeys[0]) || p.CanRestore(foreign) {
+					t.Fatal("competing target lost or claimed by this trial")
+				}
+				m.mu.Lock()
+				m.subs[0].nrLock = "" // reset the synthetic external actor
+				m.mu.Unlock()
 			}
 		}
 		m.mu.Lock()
@@ -644,7 +673,7 @@ func TestQRTRKernelControlGuest(t *testing.T) {
 		if !probe().Same(ackOnly) {
 			t.Fatal("blocked trial changed a policy")
 		}
-		t.Log("QRTR_LIVE74_BLOCK_OK", trial.family, "PCI mismatch, handover, basis, PS detach, forbidden, UIM remap")
+		t.Log("QRTR_LIVE74_BLOCK_OK", trial.family, "PCI mismatch, handover, basis, PS detach, forbidden, competing lock, UIM remap")
 
 		old := orig[0]
 		old.nrLock = ""

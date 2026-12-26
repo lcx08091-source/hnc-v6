@@ -304,6 +304,31 @@ func (p ControlPlan) Original(current ControlSnapshot) bool {
 	return p.Valid() && p.matchesField(current, p.Base, false)
 }
 
+// Replaced reports a definite third value of the field HNC changed.
+// Missing capabilities, incomplete GETs, legacy mirror drift, another
+// subscription and a new DDS do not establish another writer.
+func (p ControlPlan) Replaced(s ControlSnapshot) bool {
+	target, ok := p.desired()
+	if !ok || !s.Valid() || !s.sameDevice(p.Base) {
+		return false
+	}
+	i := p.Client - 1
+	orig, want, seen := p.Base.Profiles[i], target.Profiles[i], s.Profiles[i]
+	switch p.Family {
+	case "lte":
+		return seen.LTE != orig.LTE && seen.LTE != want.LTE
+	case "sa":
+		return seen.SA != orig.SA && seen.SA != want.SA
+	case "nsa":
+		return seen.NSA != orig.NSA && seen.NSA != want.NSA
+	case "lte_pci":
+		return s.LTEFull == p.Base.LTEFull && lockSummary(s.LTEKeys[i]) == "occupied" && s.LTEKeys[i] != p.Key
+	case "nr_pci", "nr_channel":
+		return lockSummary(s.NRKeys[i]) == "occupied" && s.NRKeys[i] != p.Key
+	}
+	return false
+}
+
 func (p ControlPlan) CanRestore(current ControlSnapshot) bool {
 	expected, ok := p.desired()
 	if !ok || !p.matchesField(current, expected, true) {
