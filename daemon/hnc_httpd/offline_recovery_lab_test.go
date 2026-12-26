@@ -20,11 +20,36 @@ import (
 	"hnc.io/dpid/dataplan"
 )
 
+// The dedicated guest submits one native rule_set before disconnecting.
+// Its HTTP receipt covers the limit, but v6_sync can still take tc_action.lock.
+// Join the dispatched child instead of observing an instant with no lock.
+// No command is cancelled and no stale lock is removed by this test.
+func labOfflineWaitInitial(t *testing.T, ctx context.Context) {
+	t.Helper()
+	if lane := laneSideEffects.health(); lane.Completed != 1 || lane.Failed != 0 || lane.InFlight != 0 {
+		t.Fatalf("initial rule side effects not dispatched: %+v", lane)
+	}
+	done := make(chan struct{})
+	go func() {
+		httpCommands.wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		t.Log("OFFLINE_INITIAL_COMMANDS_DRAINED")
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	case <-time.After(10 * time.Second):
+		t.Fatal("initial rule helpers did not exit")
+	}
+}
+
 // 只供 ./test/sim/run_http_tc_lab.sh 中 HNC_OFFLINE_LAB=1 的独立来宾调用。
 // 两次都让 HTTP 辅助进程达到自身时限，测试不替它删锁、不模拟超时回执。
 func labOfflineRecovery(t *testing.T, ctx context.Context, dir string, call func(string, []byte, any, int), disconnect, reconnect func()) {
 	t.Helper()
 	run := filepath.Join(dir, "run")
+	labOfflineWaitInitial(t, ctx)
 	page := func(revision string, online, entry bool) {
 		t.Helper()
 		var p struct {
