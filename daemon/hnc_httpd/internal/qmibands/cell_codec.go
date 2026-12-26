@@ -43,8 +43,8 @@ func (g cellGoal) valid() bool {
 }
 
 // encode returns a fixed NAS message ID and just its TLVs. A clear applies
-// to the whole RAT on that client. The caller must have observed an empty
-// baseline and verified ownership of the exact target before clearing it.
+// to the whole RAT on that client. Verify ownership of the exact target
+// before clearing it, including for an opted-in receipt-only trial.
 func (g cellGoal) encode(clear bool) (uint16, []byte, error) {
 	if !g.valid() {
 		return 0, nil, errMalformed
