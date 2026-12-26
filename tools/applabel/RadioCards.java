@@ -501,10 +501,12 @@ public final class RadioCards {
         if (peer) sample(second[1 - target], request.recovery);
         sample(second[target], request.recovery);
         int typeAfter = 0;
+        // A changed data subscription takes precedence even when the
+        // optional network-type read was unavailable or timed out.
+        if (request.servingMap && active != 0 && !first[active - 1].sameMapping(second[active - 1]))
+            throw new Stop("CHANGED");
         if (typeBefore != 0) {
-            if (!first[active - 1].sameMapping(second[active - 1])
-                    || role("getActiveDataSubscriptionId", second) != active)
-                throw new Stop("CHANGED");
+            if (role("getActiveDataSubscriptionId", second) != active) throw new Stop("CHANGED");
             guard(request);
             typeAfter = dataType(second[active - 1]);
         }
