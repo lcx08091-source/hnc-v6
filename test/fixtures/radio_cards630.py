@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """JVM doubles for RadioCards. Run python3 -B test/fixtures/radio_cards630.py.
-No real phone, commands or network. Only the fake service writes a test trace.
+No real phone, commands or network. Only the fake service emits a test trace.
 """
 
 import hashlib
@@ -11,7 +11,7 @@ import tempfile
 from radio_policy630 import STUBS, HELPER
 
 
-def compile_bridge(root, arrays=False, readonly=False, setter_shape="legacy"):
+def compile_bridge(root, arrays=False, readonly=False, setter_shape="legacy", data_shape="typed"):
     classes = {"android." + key: body for key, body in STUBS.items()}
     classes["android.os.Process"] = """public class Process {
         public static int myUid() { return Integer.getInteger("uid", 0); }
@@ -48,6 +48,7 @@ def compile_bridge(root, arrays=False, readonly=False, setter_shape="legacy"):
         """)
     tm = "android.telephony.TelephonyManager"
     classes[tm] = classes[tm].replace("public class TelephonyManager {", """public class TelephonyManager {
+        public static final int NETWORK_TYPE_LTE = 13, NETWORK_TYPE_NR = 20;
         public static final int DATA_CONNECTED = 2, DATA_DISCONNECTED = 0;""")
     # The typed framework wrapper binds an explicit subscription. No
     # implicit/default manager or no-callback overload is permitted.
@@ -253,12 +254,18 @@ def compile_bridge(root, arrays=False, readonly=False, setter_shape="legacy"):
                 case "emptybands": return one(6, new int[]{}, null);
                 case "zero": return one(1, new int[]{0}, null);
                 case "hidl": return one(4, new int[]{78}, null);
+                case "max": return one(3, new int[]{1,2,3,4,5,6,7,8}, null);
                 case "many": return one(6, new int[]{1,2,3,4,5,6,7,8,9}, null);
+                case "manyLTE": return java.util.Arrays.asList(row(6,78),
+                        row(3,1,2,3,4,5,6,7,8,9));
                 case "manyChannels": return one(6, new int[]{1}, new int[33]);
                 case "dupband": return one(6, new int[]{1,2,1}, null);
                 case "dupchannel": return one(3, new int[]{1}, new int[]{0,1,0});
                 case "dup": return java.util.Arrays.asList(row(6, 78), row(6, 41));
                 case "only": return one(3, new int[]{1}, new int[]{0});
+                case "band3": return java.util.Arrays.asList(row(6,78), row(3,3));
+                case "earfcn": return java.util.Arrays.asList(row(6,78),
+                    new RadioAccessSpecifier(3, new int[]{3}, new int[]{1212}));
                 case "lte": return java.util.Arrays.asList(
                     row(6,78,41), new RadioAccessSpecifier(3, new int[]{1}, new int[]{0}), row(1,2,1));
                 case "nr": return java.util.Arrays.asList(row(6,78), row(3,41,3,1), row(1,2,1));
@@ -276,6 +283,30 @@ def compile_bridge(root, arrays=False, readonly=False, setter_shape="legacy"):
         }"""
     if setter_shape == "both":
         range_getter = ""  # No typed GET on this double.
+    # Trace only the queried logical slot, including on optional failures.
+    # A missing method must not trigger an implicit/default phone read.
+    data_getter = """
+        int typeReads;
+        public int getDataNetworkTypeForSubscriber(int id, String pkg, String tag) throws Exception {
+            System.err.print(id == ISub.a ? "a" : id == ISub.b ? "b" : "?");
+            if (!"owner".equals(pkg) || tag != null) throw new AssertionError();
+            String type = System.getProperty("rat", "20");
+            if (++typeReads == 2) {
+                type = System.getProperty("againRat", type);
+                String late = System.getProperty("lateFault");
+                if (late != null) System.setProperty("fault", late);
+            }
+            switch (type) {
+                case "denied": throw new SecurityException("private-type");
+                case "abi": throw new NoSuchMethodError("private-api");
+                case "stall": Thread.sleep(20000); return 13;
+                default: return Integer.parseInt(type);
+            }
+        }"""
+    if data_shape == "missing":
+        data_getter = ""
+    if data_shape == "boxed":
+        data_getter = data_getter.replace("public int getData", "public Integer getData")
     classes["com.android.internal.telephony.ITelephony"] = """
     import static android.content.Context.fault;
     import android.telephony.UiccSlotMapping;
@@ -309,7 +340,11 @@ def compile_bridge(root, arrays=False, readonly=False, setter_shape="legacy"):
             if (fault("linkSlow")) Thread.sleep(20000);
             return slot(id) == 1 ? Integer.getInteger("data", 2) : 0;
         }
-    """ + setter + topology + range_getter + "}"
+        public int getDataNetworkType(String pkg, String tag) {
+            System.err.print("unexpected implicit query");
+            throw new AssertionError();
+        }
+    """ + setter + topology + range_getter + data_getter + "}"
     sources = [HELPER, HELPER.with_name("RadioCards.java"), HELPER.with_name("RadioRanges.java")]
     root.mkdir()
     for name, body in classes.items():
@@ -333,11 +368,11 @@ def run(tmp):
     back = f"RESTORE 1 {first} 4103 528391"
     w1, w2 = "W1/0/4103", "W2/0/528391"
     count = 0
-    def check(request, expected, *options, write="", raw=False, argv=(), malformed=False):
+    def check(request, expected, *options, write="", reads="", raw=False, argv=(), malformed=False):
         nonlocal count
         count += 1
         row = request if raw else request + "\n"
-        rf = row == "RF_MAP\n" and not argv
+        rf = row in ("RF_MAP\n", "SERVING_MAP\n") and not argv
         cmd = ["java", "-cp", root, "-Dtyped=true", "-Dsdk=36", f"-DrfRequest={str(rf).lower()}",
                *("-D" + p for p in options),
                "io.hnc.applabel.RadioCards", *argv]
@@ -350,7 +385,7 @@ def run(tmp):
                 and not write and "uid=2000" not in options and expected != "INVALID" and not malformed):
             expected = "NOT_SENT " + expected
         want = (0 if expected.startswith(("CARDS ", "MAP ", "RANGES ")) or expected == "ACK" else 1,
-                expected + "\n", write)
+                expected + "\n", reads + write)
         if got != want:
             raise AssertionError((request, options, got, want))
 
@@ -363,9 +398,11 @@ def run(tmp):
     nr_trace = "S1/6[78][]/3[41, 3, 1]null/1[2, 1]null"
     restore_trace = "S1/6[41, 78][]/3[41, 3, 1]null/1[2, 1]null"
 
+    serving = "SERVING_MAP"
+    mapped = "MAP 1 2 " + slots
     for shape in ("android17", "both"):
         root = tmp / shape
-        compile_bridge(root, setter_shape=shape)
+        compile_bridge(root, setter_shape=shape, data_shape="typed" if shape == "android17" else "missing")
         check("READ", slots, "sdk=37")
         check("READ", slots.replace("OK", "READONLY"), "sdk=37", "pkg=")
         check("RF_MAP", "DENIED", "sdk=37", "pkg=")
@@ -378,8 +415,10 @@ def run(tmp):
                                 ("setDenied", "DENIED")):
             check(drop, result, "sdk=37", "fault=" + problem, write="P" + w1)
         if shape == "android17":
+            check(serving, mapped + " NR", "sdk=37", reads="aa")
             check(narrow, "ACK", "sdk=37", write=nr_trace)
         if shape == "both":
+            check(serving, mapped + " NA", "sdk=37")
             check(read_ranges, "UNSUPPORTED", "sdk=37")
             check(narrow, "UNSUPPORTED", "sdk=37")
             check(drop, "ACK", "sdk=36", write=w1)
@@ -388,6 +427,9 @@ def run(tmp):
     check("READ", slots.replace("OK", "READONLY"), "sdk=37")
     check(drop, "UNAVAILABLE", "sdk=37")
     check(narrow, "UNSUPPORTED")
+    root = tmp / "boxed"
+    compile_bridge(root, data_shape="boxed")
+    check(serving, mapped + " NA")
     root = tmp / "modern"
     compile_bridge(root)
 
@@ -406,8 +448,17 @@ def run(tmp):
     check(narrow, "UNAVAILABLE", "table=null")
     check(narrow, "DENIED", "table=denied")
     check(read_ranges, "DENIED", "table=denied")
+    check(read_ranges, "RANGES 3:1,2,3,4,5,6,7,8:-", "table=max")
+    for request in (read_ranges, "CHECK_" + read_ranges, narrow, undo):
+        for table in ("many", "manyLTE"):
+            check(request, "RANGE_WIDE", "table=" + table)
+            check(request, "RANGE_WIDE", "again=" + table)
+    # The diagnostic is for service responses. Caller input stays INVALID.
+    for request in (narrow, undo):
+        check(request.replace("3:1,3,41:-", "3:1,2,3,4,5,6,7,8,9:-", 1), "INVALID")
+        check(request.replace("6:78:-", "6:1,2,3,4,5,6,7,8,9:-"), "INVALID")
     for table in ("bad", "unsupported", "nullitem", "negative", "zero", "nullbands",
-                  "emptybands", "hidl", "many", "manyChannels", "dup", "dupband", "dupchannel"):
+                  "emptybands", "hidl", "manyChannels", "dup", "dupband", "dupchannel"):
         check(read_ranges, "UNSUPPORTED", "table=" + table)
     for request in (read_ranges, narrow):
         check(request, "VOLATILE", "again=nr")
@@ -442,8 +493,19 @@ def run(tmp):
     check(undo, "ACK", "table=nr", "fault=peerUnavailable", write=restore_trace)
     check(undo, "CHANGED", "table=nr", "firstId=8130")
     check(undo, "CHANGED", "table=normal")
+    check(undo, "RANGE_REPLACED", "table=lte")
+    check(undo, "VOLATILE", "table=nr", "again=lte")
     check(undo, "CALL", "table=nr", "fault=call")
     check(undo, "LOCKED", "table=nr", "fault=profile")
+    # A single LTE band can still be narrowed by adding one channel.
+    # Preserve the untouched NR row, including order and null channels.
+    band, channel = "3:3:-;6:78:-", "3:3:1212;6:78:-"
+    apply_channel = f"RANGE_SET 1 {first} {band} {channel}"
+    check(apply_channel, "ACK", "table=band3", write="S1/6[78]null/3[3][1212]")
+    check(apply_channel, "REJECTED", "table=band3", "fault=refuse",
+          write="S1/6[78]null/3[3][1212]")
+    check(f"RANGE_RESTORE 1 {first} {channel} {band}", "ACK", "table=earfcn",
+          write="S1/6[78]null/3[3][]")
     for which, binding in ((1, first), (2, other)):
         target = "sub=" + ("14921" if which == 1 else "53428")
         check(f"RANGES {which} {binding}", "RANGES " + base, target)
@@ -507,7 +569,7 @@ def run(tmp):
     check("RECOVER_MAP 1", "INVALID")
     check("MAP", "LEGACY", "sdk=30")
 
-    # Location is required only for the explicit, argument-free RF query.
+    # Location is required only for explicit, argument-free RF queries.
     # Fail before touching topology, then recheck after both preference reads.
     for fault, expected in (
             ("profile", "LOCKED"), ("background", "LOCKED"), ("booting", "LOCKED"),
@@ -518,6 +580,9 @@ def run(tmp):
             ("locationABI", "DENIED")):
         check("RF_MAP", expected, f"fault={fault}", "map=denied")
         check("RF_MAP", expected, f"fault={fault}", "after=4")
+        check(serving, expected, f"fault={fault}", "map=denied")
+        check(serving, expected, f"fault={fault}", "after=4", reads="a")
+        check(serving, expected, f"lateFault={fault}", reads="aa")
     check("RF_MAP", "LOCATION_OFF", "missing=LocationManager")
     check("RF_MAP", "DENIED", "fault=missing-telecom")
     check("RF_MAP", "DENIED", "uid=2000")
@@ -527,6 +592,39 @@ def run(tmp):
     for request in ("RF_MAP 1", "RF_MAP ", "RF_MAP\nMAP", "RECOVER_RF_MAP"):
         check(request, "INVALID")
     check("RF_MAP", "INVALID", argv=("MAP",))
+    for frame in (serving + " 1", serving + " ", serving + "\nMAP", "RECOVER_SERVING_MAP"):
+        check(frame, "INVALID")
+    check(serving, "INVALID", argv=("MAP",))
+    check(serving, "DENIED", "uid=2000")
+    check(serving, "DENIED", "fault=missing-telecom")
+    for sdk in (29, 30):
+        check(serving, "LEGACY", f"sdk={sdk}")
+    check(serving, "UNSUPPORTED", "sdk=38")
+
+    # Never infer a RAT from preferences, the default data card, or a
+    # different logical slot. Distinguish a type change from a role change.
+    for start, end, label in ((20, 20, "NR"), (13, 13, "LTE"), (19, 13, "LTE"),
+                              (18, 18, "OTHER"), (1, 1, "OTHER"), (20, 13, "CHANGED"),
+                              (2, 3, "CHANGED"), (13, 0, "NA"), (20, "denied", "NA"),
+                              (13, "stall", "NA")):
+        check(serving, mapped + " " + label, f"rat={start}", f"againRat={end}", reads="aa")
+    for missing in ("denied", "abi", "stall", "0", "-1", "21", "71355"):
+        check(serving, mapped + " NA", "rat=" + missing, reads="a")
+    check(serving, mapped.replace("CARDS 1 2", "CARDS 0 2") + " NA", "fault=noActive")
+    check(serving, mapped.replace("CARDS 1 2", "CARDS 0 2") + " NA", "active=-1")
+    check(serving, f"MAP 2 1 CARDS 2 1 OK {a} {b} LTE",
+          "active=53428", "preferred=14921", "map=swap", "rat=13", reads="bb")
+    check(serving, f"MAP 0 1 CARDS 2 2 OK ABSENT {b} NR",
+          "firstId=-1", "map=only2", "active=53428", reads="bb")
+    check(serving, "CHANGED", "fault=changeActive", "after=2", reads="a")
+    check(serving, "CHANGED", "fault=changeActive", "after=2", "rat=0", reads="a")
+    check(serving, "CHANGED", "fault=swap", "after=2", reads="a")
+    for fault in ("changeActive", "changeDefault"):
+        check(serving, "CHANGED", "lateFault=" + fault, reads="aa")
+    check(serving, "TOPOLOGY", "map=change", reads="aa")
+    check(serving, "VOLATILE", "fault=changed", "after=3", reads="aa")
+    check("RF_MAP", mapped.replace("CARDS 1 2", "CARDS 0 2"), "fault=changeActive", "after=2")
+    check("RF_MAP", mapped.replace("CARDS 1 2", "CARDS 1 0"), "fault=changeDefault", "after=2")
 
     # A disappearing or unavailable peer must not strand the original target.
     for cause in ("peerDenied", "peerChanged", "peerUnavailable"):
@@ -546,6 +644,7 @@ def run(tmp):
     for sdk in range(34, 38):
         check("READ", slots, f"sdk={sdk}", "cold=true")
         check("RF_MAP", "MAP 1 2 " + slots, f"sdk={sdk}", "cold=true")
+        check(serving, mapped + " NR", f"sdk={sdk}", "cold=true", reads="aa")
         check(drop, "ACK", f"sdk={sdk}", write=w1)
         check(enable, "ACK", f"sdk={sdk}", write=w2)
     check("READ", slots, "sdk=37", "wmMissing=true")
@@ -664,6 +763,7 @@ def run(tmp):
         check("READ", slots, f"sdk={sdk}")
         check("MAP", "MAP 1 2 " + slots, f"sdk={sdk}")
         check("RF_MAP", "MAP 1 2 " + slots, f"sdk={sdk}")
+        check(serving, mapped + " LTE", f"sdk={sdk}", "rat=13", reads="aa")
         check(drop, "ACK", f"sdk={sdk}", write=w1)
         check(enable, "ACK", f"sdk={sdk}", write=w2)
     check("READ", slots.replace("1 2", "0 2").replace(a, "ABSENT"), "sdk=33", "fault=empty")
@@ -677,6 +777,7 @@ def run(tmp):
     check("READ", slots.replace("OK", "READONLY"))
     check("MAP", "TOPOLOGY")
     check("RF_MAP", "DENIED")
+    check(serving, "DENIED")
     check(drop, "UNAVAILABLE")
     check(read_ranges, "RANGES " + base)
     check(narrow, "ACK", write=nr_trace)

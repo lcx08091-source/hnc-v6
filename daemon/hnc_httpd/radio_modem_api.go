@@ -12,32 +12,49 @@ import (
 // A token always chooses the subscription and backend. The slot echoed
 // by the UI is a consistency check, not authority to route a command.
 type radioLockRequest struct {
-	Op      string `json:"op"`
-	Backend string `json:"backend,omitempty"`
-	Token   string `json:"token,omitempty"`
-	Slot    int    `json:"slot,omitempty"`
-	Family  string `json:"family,omitempty"`
-	Bands   []int  `json:"bands,omitempty"`
-	Band    *int   `json:"band,omitempty"`
-	Channel *int   `json:"channel,omitempty"`
-	PCI     *int   `json:"pci,omitempty"`
-	SCS     *int   `json:"scs,omitempty"`
+	Notice        string `json:"notice,omitempty"`
+	Sample        string `json:"sample,omitempty"`
+	AcceptUnknown *bool  `json:"accept_unknown,omitempty"`
+	Op            string `json:"op"`
+	Backend       string `json:"backend,omitempty"`
+	Token         string `json:"token,omitempty"`
+	Slot          int    `json:"slot,omitempty"`
+	Family        string `json:"family,omitempty"`
+	Bands         []int  `json:"bands,omitempty"`
+	Band          *int   `json:"band,omitempty"`
+	Channel       *int   `json:"channel,omitempty"`
+	PCI           *int   `json:"pci,omitempty"`
+	SCS           *int   `json:"scs,omitempty"`
 }
 
 func (r radioLockRequest) hasCell() bool {
 	return r.Band != nil || r.Channel != nil || r.PCI != nil || r.SCS != nil
 }
 func (r radioLockRequest) valid() bool {
-	plain := r.Family == "" && r.Bands == nil && !r.hasCell()
+	plain := r.Family == "" && r.Bands == nil && !r.hasCell() && r.Sample == "" && r.AcceptUnknown == nil
+	if r.Op == "acknowledge" {
+		return plain && len(r.Notice) == 32 && r.Token == "" && r.Slot == 0 && r.Backend == ""
+	}
+	if r.Notice != "" {
+		return false
+	}
 	switch r.Op {
 	case "state":
 		return plain && r.Token == "" && r.Slot == 0 && r.Backend == ""
 	case "probe":
 		return plain && r.Token == "" && (r.Slot == 1 || r.Slot == 2) && (r.Backend == "" || r.Backend == "qmi" || r.Backend == "android")
-	case "observe":
+	case "observe", "serving":
 		return plain && r.Backend == "" && (r.Slot == 1 || r.Slot == 2) && len(r.Token) == 32
 	case "apply", "review":
 		if r.Slot < 1 || r.Slot > 2 || len(r.Token) != 32 || r.Backend != "" {
+			return false
+		}
+		if r.Sample != "" {
+			nr := r.Family == "nr_channel" || r.Family == "nr_pci"
+			return len(r.Sample) == 32 && r.Bands == nil && !r.hasCell() && (nr || r.Family == "lte_pci") &&
+				(r.AcceptUnknown == nil || nr && r.Op == "apply" && *r.AcceptUnknown)
+		}
+		if r.AcceptUnknown != nil {
 			return false
 		}
 		switch r.Family {
@@ -48,26 +65,33 @@ func (r radioLockRequest) valid() bool {
 		case "lte_pci", "nr_pci":
 			return r.Bands == nil && r.Band != nil && r.Channel != nil && r.PCI != nil
 		}
-	case "restore", "extend":
+	case "restore", "extend", "finish_external":
 		return plain && r.Slot == 0 && len(r.Token) == 32 && r.Backend == ""
 	}
 	return false
 }
 
 type radioLockStatus struct {
-	State     string                   `json:"state"`
-	Detail    string                   `json:"detail"`
-	Backend   string                   `json:"backend,omitempty"`
-	Slot      int                      `json:"slot,omitempty"`
-	Family    string                   `json:"family,omitempty"`
-	Token     string                   `json:"token,omitempty"`
-	Seconds   int                      `json:"seconds,omitempty"`
-	CanExtend bool                     `json:"can_extend,omitempty"`
-	Options   *qmibands.ControlOptions `json:"options,omitempty"`
-	Ranges    *rangeOptions            `json:"ranges,omitempty"`
-	Targets   *qmibands.TargetOptions  `json:"targets,omitempty"`
-	CanReadRF bool                     `json:"can_read_rf,omitempty"`
-	RF        *qmibands.RFBands        `json:"rf,omitempty"`
+	Notice         string                   `json:"notice,omitempty"`
+	ExternalReview string                   `json:"external_review,omitempty"`
+	State          string                   `json:"state"`
+	Detail         string                   `json:"detail"`
+	Backend        string                   `json:"backend,omitempty"`
+	Slot           int                      `json:"slot,omitempty"`
+	Family         string                   `json:"family,omitempty"`
+	Token          string                   `json:"token,omitempty"`
+	Seconds        int                      `json:"seconds,omitempty"`
+	CanExtend      bool                     `json:"can_extend,omitempty"`
+	Options        *qmibands.ControlOptions `json:"options,omitempty"`
+	Ranges         *rangeOptions            `json:"ranges,omitempty"`
+	Targets        *qmibands.TargetOptions  `json:"targets,omitempty"`
+	CanMeasure     bool                     `json:"can_measure,omitempty"`
+	ReceiptOnly    bool                     `json:"receipt_only,omitempty"`
+	Sample         string                   `json:"sample,omitempty"`
+	RAT            string                   `json:"rat,omitempty"`
+	ServiceMatch   bool                     `json:"service_match,omitempty"`
+	CanReadRF      bool                     `json:"can_read_rf,omitempty"`
+	RF             *qmibands.RFBands        `json:"rf,omitempty"`
 }
 
 func (s *server) apiRadioLock(w http.ResponseWriter, r *http.Request) {
@@ -118,6 +142,10 @@ func (s *server) changeRadioLock(w http.ResponseWriter, r *http.Request) {
 		reject(409, errRadioJournal.Error())
 		return
 	}
+	if c.notice != nil && req.Op != "state" && req.Op != "acknowledge" {
+		reject(409, "请先在本机核对上次 5G 撤销结果。")
+		return
+	}
 	if c.trial != nil && c.trial.Modem == nil {
 		reject(409, "请先结束 4G / 5G 偏好试用。")
 		return
@@ -126,6 +154,24 @@ func (s *server) changeRadioLock(w http.ResponseWriter, r *http.Request) {
 	defer done()
 	var v radioLockStatus
 	switch req.Op {
+	case "finish_external":
+		if req.Token != c.modem.externalReview || !c.canFinishExternal() {
+			reject(409, "核对条件已变化，请重新查看恢复记录。")
+			return
+		}
+		v = c.finishExternal(ctx)
+	case "acknowledge":
+		if c.notice == nil || c.trial != nil || req.Notice != c.noticeID {
+			reject(409, "提醒已变化，请重新查看。")
+			return
+		}
+		if !c.clear() {
+			c.loadFailed = true
+			reject(409, errRadioJournal.Error())
+			return
+		}
+		c.modem.last = radioLockStatus{}
+		v = radioLockStatus{State: "idle", Detail: "已关闭本机提醒。未下发命令，关闭提醒无法证明已解锁。"}
 	case "state":
 		v = c.lockStatus()
 	case "probe":
@@ -149,7 +195,7 @@ func (s *server) changeRadioLock(w http.ResponseWriter, r *http.Request) {
 		}
 		*next = time.Now().Add(3 * time.Second)
 		v = c.probeLock(ctx, req)
-	case "observe":
+	case "observe", "serving":
 		if c.trial != nil {
 			reject(409, "请先恢复当前试用。")
 			return
@@ -158,7 +204,11 @@ func (s *server) changeRadioLock(w http.ResponseWriter, r *http.Request) {
 			reject(429, "请稍后再查看。")
 			return
 		}
-		v = c.observeRF(ctx, req)
+		if req.Op == "serving" {
+			v = c.measureLock(ctx, req)
+		} else {
+			v = c.observeRF(ctx, req)
+		}
 	case "apply", "review":
 		if c.trial != nil {
 			reject(409, "已有试用，请先恢复原设置。")
@@ -170,6 +220,8 @@ func (s *server) changeRadioLock(w http.ResponseWriter, r *http.Request) {
 			o := c.modem.offer
 			if !o.matches(req) {
 				v = radioLockStatus{State: "expired", Detail: "选择已过期，请重新核对目标卡。"}
+			} else if req.Sample != "" && !o.sampleMatches(req) {
+				v = radioLockStatus{State: "expired", Detail: "小区样本已过期，请重新读取。"}
 			} else if _, _, _, why := o.proposal(req); why != "" {
 				v = radioLockStatus{State: "invalid", Detail: why}
 			} else {
@@ -193,6 +245,10 @@ func (s *server) changeRadioLock(w http.ResponseWriter, r *http.Request) {
 	// an unverified write, including a lost reply followed by rollback.
 	ok := true
 	switch req.Op {
+	case "finish_external":
+		ok = v.State == "ended_external"
+	case "serving":
+		ok = v.State == "measured"
 	case "observe":
 		ok = v.State == "observed"
 	case "review":

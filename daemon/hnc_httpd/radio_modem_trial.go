@@ -24,6 +24,8 @@ func waitLockReadback(ctx context.Context) bool {
 }
 
 type lockObservation struct {
+	snapshot                        *qmibands.ControlSnapshot
+	emptyNR, replaced               bool
 	route                           qmibands.DataRoute
 	original, applied, owned, other bool
 	raw                             string // transient, for expected-state comparison inside the HAL helper
@@ -32,6 +34,7 @@ type lockObservation struct {
 
 func (c *radioTrialController) observeLock(ctx context.Context, p *radioPending, m cardMap) lockObservation {
 	var v lockObservation
+	replaced := false
 	if q := p.Modem.QMI; q != nil {
 		s, why := c.getControl(ctx)
 		if why != "" {
@@ -42,11 +45,19 @@ func (c *radioTrialController) observeLock(ctx context.Context, p *radioPending,
 			v.why = "当前订阅与原卡映射不一致，请检查卡槽和上网卡。"
 			return v
 		}
+		v.snapshot = s
 		v.route = s.DataRoute
+		replaced = q.Replaced(*s)
 		v.original, v.applied, v.owned = q.Original(*s), q.Applied(*s), q.CanRestore(*s)
 		// A legitimate data handover is not a change of radio policy.
 		base := q.Base
 		base.DataRoute = s.DataRoute
+		if q.ExplicitNREmpty(*s) {
+			// A typed empty lock is stronger evidence than a receipt.
+			base.NRAckOnly[q.Client-1] = false
+			base.NRKeys[q.Client-1] = "empty"
+			v.original, v.emptyNR = true, true
+		}
 		v.other = v.original && !base.Same(*s)
 	} else {
 		v.raw, v.why = c.getRanges(ctx, p.Slot, p.ID, true)
@@ -57,13 +68,42 @@ func (c *radioTrialController) observeLock(ctx context.Context, p *radioPending,
 		v.original = v.raw == r.Before
 		v.applied = rangeHash(v.raw) == r.Digest
 		v.owned = v.applied
+		replaced = !v.original && !v.applied
+	}
+	if replaced && c.trial != nil {
+		v.why = c.relinquishLock()
 	}
 	return v
 }
 
+// Persist a definite third value before another GET can see the old target
+// again. The daemon and the worker can each be the last observer.
+func (c *radioTrialController) relinquishLock() string {
+	pending := *c.trial
+	record := *pending.Modem
+	record.Displaced = true
+	pending.Modem = &record
+	c.deadline = time.Time{}
+	if c.save(pending) != nil {
+		c.loadFailed = true
+		return errRadioJournal.Error()
+	}
+	return "检测到其他设置已替换本次目标，已停止写入。"
+}
+
 func (c *radioTrialController) lockStatus() radioLockStatus {
-	if c.loadFailed || c.trial != nil && c.trial.Modem != nil && !c.ownsRecord() {
+	if c.loadFailed || (c.notice != nil || c.trial != nil && c.trial.Modem != nil) && !c.ownsRecord() {
 		return radioLockStatus{State: "conflict", Detail: errRadioJournal.Error()}
+	}
+	if n := c.notice; n != nil {
+		if c.noticeID == "" {
+			c.noticeID = radioChallenge()
+		}
+		detail := "已匹配本次目标并收到撤销回执。连续两次查询仅有回执，无法确认已解锁。请核对网络，未确认前请勿继续试用。"
+		if n.Other {
+			detail += " 其他设置也有变化。"
+		}
+		return radioLockStatus{State: "unconfirmed", Slot: n.Slot, Backend: "qmi", Family: n.Family, Notice: c.noticeID, Detail: detail}
 	}
 	p := c.trial
 	if p == nil || p.Modem == nil {
@@ -77,11 +117,21 @@ func (c *radioTrialController) lockStatus() radioLockStatus {
 	}
 	backend, family := p.Modem.kind()
 	v := radioLockStatus{State: "recovering", Slot: p.Slot, Token: c.token, Backend: backend, Family: family, Detail: c.modem.detail}
+	v.ReceiptOnly = p.Modem.QMI != nil && p.Modem.QMI.AckTrial71
+	if c.canFinishExternal() {
+		v.ExternalReview = c.modem.externalReview
+	}
 	if left := radioRemaining(c.deadline); left > 0 {
 		v.State = "trial"
 		v.Seconds = int((left + time.Second - 1) / time.Second)
-		v.CanExtend = !c.modem.extended && c.modem.downSince.IsZero()
-		if backend == "qmi" {
+		v.CanExtend = !v.ReceiptOnly && !c.modem.extended && c.modem.downSince.IsZero()
+		v.ServiceMatch = c.modem.serviceMatch
+		if v.ServiceMatch {
+			v.Detail = "已读回目标，试用开始时服务小区参数相符。"
+			if v.ReceiptOnly {
+				v.Detail += " 撤销后可能只有回执，无法确认解锁。"
+			}
+		} else if backend == "qmi" {
 			v.Detail = "开始试用时已读回策略，当前驻留未核实。"
 		} else {
 			v.Detail = "开始试用时已读回系统选网范围，当前驻留未核实。"
@@ -125,6 +175,16 @@ func (c *radioTrialController) startLock(ctx context.Context, req radioLockReque
 	if !sameCards(m, o.cards) || ctx.Err() != nil || radioRemaining(o.expires) <= 0 {
 		return refused("卡槽或偏好已变化，请重新核对。")
 	}
+	var source *qmibands.ServingCell
+	if p.Modem.Current {
+		if m.frame.active != p.Slot || m.frame.slots[p.Slot-1].link != "UP" {
+			return refused(servingChanged)
+		}
+		source, t, why = c.confirmServing(ctx, o, req)
+		if why != "" {
+			return refused(why)
+		}
+	}
 	deadline := time.Now().Add(radioTrialDuration)
 	p.HadData = m.frame.active == p.Slot && m.frame.slots[p.Slot-1].link == "UP"
 	p.WatchUntil = deadline.UnixMilli()
@@ -134,35 +194,57 @@ func (c *radioTrialController) startLock(ctx context.Context, req radioLockReque
 	c.cards, c.last = cardSession{}, nil
 	c.modem = modemSession{run: c.modem.run}
 	c.deadline, c.uncertainUntil, c.token = deadline, deadline, radioChallenge()
-	if ctx.Err() != nil || !c.ownsRecord() || radioRemaining(o.expires) <= 0 {
+	if ctx.Err() != nil || !c.ownsRecord() || radioRemaining(o.expires) <= 0 || p.Modem.Current && !o.sampleMatches(req) {
 		return c.finishLock("conflict", "试用授权已失效，未发起写入。")
 	}
 	select {
 	case c.wake <- struct{}{}:
 	default:
 	}
-	ack, notSent, reason := c.sendLock(ctx, &p, nil, t, raw)
+	ack, notSent, rejected, reason := c.sendLock(ctx, &p, nil, t, raw, source)
+	if rejected {
+		return c.refusedLock(ctx, &p, reason)
+	}
 	if notSent {
 		// The current value may now be identical to the requested value,
 		// but it belongs to another writer. No recovery write is allowed.
 		return c.finishLock("conflict", reason+" 未发起写入。")
 	}
-	if ack && waitLockReadback(ctx) {
+	// Some devices publish policy a little after the SET reply.
+	// Retry only an unchanged baseline GET, never a SET or a mismatch.
+	for i := 0; ack && i < 2 && waitLockReadback(ctx); i++ {
 		after, detail := c.modemCard(ctx, &p, true)
-		if detail == "" && sameCards(m, after) {
-			checkedAt := time.Now()
-			v := c.observeLock(ctx, &p, after)
-			if v.applied && ctx.Err() == nil && radioRemaining(deadline) > 0 && c.ownsRecord() {
-				c.uncertainUntil = time.Time{}
-				c.nextInspect = checkedAt.Add(5 * time.Second)
-				if p.HadData && after.frame.slots[p.Slot-1].link == "DOWN" {
-					c.modem.downSince = checkedAt
-				}
-				return c.lockStatus()
-			}
-			detail = v.why
+		if detail != "" || !sameCards(m, after) {
+			reason = detail
+			break
 		}
-		reason = detail
+		checkedAt := time.Now()
+		v := c.observeLock(ctx, &p, after)
+		if !v.applied {
+			reason = v.why
+			if v.original && !v.other && !v.emptyNR {
+				continue
+			}
+			break
+		}
+		if source != nil {
+			o.profile = v.snapshot
+			live, why := c.readServing(ctx, o)
+			if why != "" || live.Basis != source.Basis || *live.Target != *source.Target {
+				reason = "已读回目标，但服务小区复核未通过。"
+				break
+			}
+			c.modem.serviceMatch = true
+		}
+		if ctx.Err() != nil || radioRemaining(deadline) <= 0 || !c.ownsRecord() {
+			break
+		}
+		c.uncertainUntil = time.Time{}
+		c.nextInspect = checkedAt.Add(5 * time.Second)
+		if p.HadData && after.frame.slots[p.Slot-1].link == "DOWN" {
+			c.modem.downSince = checkedAt
+		}
+		return c.lockStatus()
 	}
 	if reason == "" {
 		reason = "未完整读回试用策略。"
@@ -177,6 +259,43 @@ func (c *radioTrialController) startLock(ctx context.Context, req radioLockReque
 		c.modem.last = v
 	}
 	return v
+}
+
+// A negative NAS reply or a false HAL callback never confers ownership.
+// Retire first so a restart during the read-only check cannot authorize
+// a CLEAR against another tool's identical change.
+func (c *radioTrialController) refusedLock(ctx context.Context, p *radioPending, reason string) radioLockStatus {
+	msg := "系统或基带拒绝试用。"
+	if p.Modem.QMI != nil {
+		msg += reason
+	}
+	result := c.finishLock("conflict", msg+"未执行撤销。")
+	if c.loadFailed {
+		return result
+	}
+	verification := " 原设置未能完整核实，请检查网络。"
+	for i := 0; i < 2 && waitLockReadback(ctx); i++ {
+		m, why := c.modemCard(ctx, p, true)
+		if why != "" || !m.frame.peerOK(p) || radioComparable(m.frame.slots[p.Slot-1].mask) != radioComparable(p.Before) {
+			break
+		}
+		v := c.observeLock(ctx, p, m)
+		if !v.original || v.other || v.emptyNR {
+			if v.why == "" {
+				verification = " 当前配置有变化，未覆盖其他设置。"
+			}
+			break
+		}
+		if i == 1 {
+			verification = " 两次读回与试用前一致。"
+			if p.Modem.QMI != nil && p.Modem.QMI.AckTrial71 {
+				verification = " 仍仅收到回执，无法确认锁状态。"
+			}
+		}
+	}
+	result.Detail += verification
+	c.modem.last = result
+	return result
 }
 
 func (c *radioTrialController) extendLock(ctx context.Context) radioLockStatus {
@@ -197,12 +316,56 @@ func (c *radioTrialController) extendLock(ctx context.Context) radioLockStatus {
 	return c.lockStatus()
 }
 
+// Recovery can run out of verifiable actions if a SET or CLEAR reply
+// was lost and this modem returns bare receipts indefinitely. Only an
+// independent local confirmation may retire this record. This operation
+// cannot send, authorize or report an unlock.
+const modemRecheckLimit = 6
+
+func (c *radioTrialController) canFinishExternal() bool {
+	p := c.trial
+	return p != nil && p.Modem != nil && p.Modem.QMI != nil && p.Modem.QMI.AckTrial71 &&
+		!p.Modem.ClearAck && !p.Modem.Displaced && c.deadline.IsZero() &&
+		radioRemaining(c.uncertainUntil) <= 0 && (c.modem.rechecks >= modemRecheckLimit || p.Attempts >= cardAutoRestores)
+}
+
+func (c *radioTrialController) finishExternal(ctx context.Context) radioLockStatus {
+	c.modem.externalReview = ""
+	p := c.trial
+	interrupted := func() radioLockStatus {
+		c.modem.detail = "未能再次核实原卡与策略，保留恢复记录。请在本机核对后再试。"
+		return c.lockStatus()
+	}
+	if !c.canFinishExternal() || !c.ownsRecord() {
+		return interrupted()
+	}
+	for i := 0; i < 2; i++ {
+		if i > 0 && !waitLockReadback(ctx) {
+			return interrupted()
+		}
+		m, why := c.modemCard(ctx, p, false)
+		if why != "" {
+			return interrupted()
+		}
+		v := c.observeLock(ctx, p, m)
+		if v.why != "" || v.snapshot == nil || !p.Modem.QMI.Base.Same(*v.snapshot) ||
+			!v.original || v.emptyNR || ctx.Err() != nil {
+			return interrupted()
+		}
+	}
+	return c.finishLock("ended_external", "已按你的核对结果停止本次恢复。未下发指令，HNC 无法确认已解锁。")
+}
+
 func (c *radioTrialController) restoreLock(manual bool) radioLockStatus {
+	c.modem.externalReview = ""
 	c.deadline = time.Time{}
 	p := c.trial
 	if p == nil || p.Modem == nil || c.loadFailed || !c.ownsRecord() {
 		c.loadFailed = true
 		return radioLockStatus{State: "conflict", Detail: errRadioJournal.Error()}
+	}
+	if p.Modem.Displaced {
+		return c.finishLock("conflict", "本次目标曾被其他设置替换。已停止试用，未再改动网络，请核对当前策略。")
 	}
 	defer func() {
 		if manual && c.trial != nil && !c.loadFailed {
@@ -231,6 +394,9 @@ func (c *radioTrialController) restoreLock(manual bool) radioLockStatus {
 			return pause("恢复尚未核实，请在本机检查卡槽后手动重试。")
 		}
 		q := *p
+		saved := *p.Modem
+		saved.ClearAck = false
+		q.Modem = &saved
 		q.WatchUntil = 0
 		q.Attempts = min(cardAutoRestores, p.Attempts+1)
 		if err := c.save(q); err != nil {
@@ -238,7 +404,20 @@ func (c *radioTrialController) restoreLock(manual bool) radioLockStatus {
 		}
 		c.uncertainUntil = time.Time{}
 		// Even an ACK timeout may mean that the write took effect.
-		_, _, why := c.sendLock(ctx, &q, &v, nil, "")
+		ack, _, _, why := c.sendLock(ctx, &q, &v, nil, "", nil)
+		if v.replaced {
+			return pause(c.relinquishLock())
+		}
+		if ack && q.Modem.QMI != nil && q.Modem.QMI.AckTrial71 {
+			// Do not mutate the already published record through a pointer.
+			proof := *q.Modem
+			proof.ClearAck = true
+			q.Modem = &proof
+			if c.save(q) != nil {
+				return pause(errRadioJournal.Error())
+			}
+		}
+		p = c.trial
 		if !waitLockReadback(ctx) {
 			return pause("还原请求超时。")
 		}
@@ -265,10 +444,44 @@ func (c *radioTrialController) restoreLock(manual bool) radioLockStatus {
 	} else {
 		return pause("当前策略和试用目标不符，未覆盖其他设置。")
 	}
-	if v.other || !m.frame.peerOK(p) || radioComparable(m.frame.slots[p.Slot-1].mask) != radioComparable(p.Before) {
+	// Finish only after a second independent read on the original
+	// route. A stale first GET must not retire a pending recovery.
+	if !waitLockReadback(ctx) {
+		return pause("等待第二次读回超时。")
+	}
+	again, msg := c.modemCard(ctx, p, true)
+	if msg != "" {
+		return pause(msg)
+	}
+	w := c.observeLock(ctx, p, again)
+	if w.why != "" {
+		return pause(w.why)
+	}
+	if !w.original || v.emptyNR != w.emptyNR {
+		return pause("两次读回不一致，请稍后核对。")
+	}
+	if q := p.Modem.QMI; q != nil && q.AckTrial71 && !v.emptyNR {
+		if !p.Modem.ClearAck {
+			if c.canFinishExternal() && sameCards(m, again) && again.frame.peerOK(p) &&
+				radioComparable(again.frame.slots[p.Slot-1].mask) == radioComparable(p.Before) &&
+				q.Base.Same(*v.snapshot) && q.Base.Same(*w.snapshot) {
+				c.modem.externalReview = radioChallenge()
+				return pause("自动核对已结束。基带仍仅有回执，未能证实解除。请先通过独立的厂商工具核对。")
+			}
+			return pause("5G 查询仅有回执，未核实本次目标和撤销回执。不会盲目解锁，请核对网络及原有设置。")
+		}
+		return c.retainWithdrawal(v.other || w.other || !sameCards(m, again) || !again.frame.peerOK(p) ||
+			radioComparable(again.frame.slots[p.Slot-1].mask) != radioComparable(p.Before))
+	}
+	if v.other || w.other || !m.frame.peerOK(p) || !again.frame.peerOK(p) ||
+		radioComparable(m.frame.slots[p.Slot-1].mask) != radioComparable(p.Before) ||
+		radioComparable(again.frame.slots[p.Slot-1].mask) != radioComparable(p.Before) {
 		return c.finishLock("conflict", "试用字段已恢复，其他设置与试用前不同，未向另一张卡写入。")
 	}
-	return c.finishLock("restored", "已读回所选卡原始策略。")
+	if v.emptyNR {
+		return c.finishLock("restored", "两次读回明确空锁状态。")
+	}
+	return c.finishLock("restored", "两次读回所选卡原始策略。")
 }
 
 // Reuse the USER trial loop. No polling or extra process when idle. Avoid
@@ -305,15 +518,18 @@ func (c *radioTrialController) monitorLock() time.Duration {
 	if c.trial == nil || c.loadFailed {
 		return 0
 	}
+	if c.trial.Modem.Displaced {
+		return 5 * time.Second
+	}
 	if left := radioRemaining(c.uncertainUntil); left > 0 {
 		return min(left, 5*time.Second)
 	}
-	if c.modem.blocked && c.modem.rechecks >= 6 && c.trial.Attempts < cardAutoRestores {
+	if c.modem.blocked && c.modem.rechecks >= modemRecheckLimit && c.trial.Attempts < cardAutoRestores {
 		// A long call or first unlock can legitimately outlast the quick
 		// recovery window. Check the Android guard only, no modem polling.
 		return 5 * time.Minute
 	}
-	if c.trial.Attempts >= cardAutoRestores || c.modem.rechecks >= 6 {
+	if c.trial.Attempts >= cardAutoRestores || c.modem.rechecks >= modemRecheckLimit {
 		return 0
 	}
 	c.modem.rechecks++

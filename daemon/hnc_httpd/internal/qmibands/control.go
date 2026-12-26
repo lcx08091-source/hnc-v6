@@ -31,6 +31,7 @@ type ControlSnapshot struct {
 	UIM     [2]int
 	DataRoute
 	Profiles                               [2]trialPolicy
+	NRAckOnly                              [2]bool `json:",omitzero"` // receipt-only is a subset of unknown, never empty
 	LTEKeys, NRKeys                        [2]string
 	LTEFull, BandsWrite, LTEWrite, NRWrite bool
 }
@@ -61,11 +62,12 @@ func (CellInput) Format(s fmt.State, verb rune) { fmt.Fprint(s, "[radio input]")
 // ControlPlan stores only the original profiles, the band subset or the
 // comparison digest of a cell policy, never the channel or PCI itself.
 type ControlPlan struct {
-	Base   ControlSnapshot
-	Client int // NAS primary (1) or secondary (2), not Android slot
-	Family string
-	Keep   []int  `json:",omitempty"`
-	Key    string `json:",omitempty"`
+	Base       ControlSnapshot
+	Client     int // NAS primary (1) or secondary (2), not Android slot
+	Family     string
+	AckTrial71 bool   `json:",omitempty,omitzero"`
+	Keep       []int  `json:",omitempty"`
+	Key        string `json:",omitempty"`
 }
 
 func isKey(k string) bool {
@@ -92,6 +94,9 @@ func (s ControlSnapshot) report() (DualReport, bool) {
 	}
 	for i, slot := range s.UIM {
 		p := s.Profiles[i]
+		if s.NRAckOnly[i] && (slot == 0 || s.NRKeys[i] != "unknown") {
+			return DualReport{}, false
+		}
 		if slot == 0 {
 			if p != (trialPolicy{}) || s.LTEKeys[i] != "" || s.NRKeys[i] != "" {
 				return DualReport{}, false
@@ -124,7 +129,7 @@ func (s ControlSnapshot) sameDevice(b ControlSnapshot) bool {
 }
 func (s ControlSnapshot) Same(b ControlSnapshot) bool {
 	return s.sameDevice(b) && s.DataRoute == b.DataRoute && s.LTEFull == b.LTEFull && s.BandsWrite == b.BandsWrite && s.LTEWrite == b.LTEWrite && s.NRWrite == b.NRWrite &&
-		s.Profiles == b.Profiles && s.LTEKeys == b.LTEKeys && s.NRKeys == b.NRKeys
+		s.Profiles == b.Profiles && s.NRAckOnly == b.NRAckOnly && s.LTEKeys == b.LTEKeys && s.NRKeys == b.NRKeys
 }
 
 func (s ControlSnapshot) Options(client int) (ControlOptions, bool) {
@@ -172,7 +177,11 @@ func (p ControlPlan) cellGET() uint16 {
 }
 
 func (s ControlSnapshot) Plan(client int, family string, keep []int, target *CellInput) (ControlPlan, error) {
-	p := ControlPlan{Base: s, Client: client, Family: family, Keep: slices.Clone(keep)}
+	return s.plan(client, family, keep, target, false)
+}
+
+func (s ControlSnapshot) plan(client int, family string, keep []int, target *CellInput, ackTrial bool) (ControlPlan, error) {
+	p := ControlPlan{Base: s, Client: client, Family: family, Keep: slices.Clone(keep), AckTrial71: ackTrial}
 	p.Base.LTE = slices.Clone(s.LTE)
 	p.Base.NR = slices.Clone(s.NR)
 	if p.cellGET() != 0 {
@@ -211,7 +220,7 @@ func (p ControlPlan) goal(input *CellInput) (cellGoal, error) {
 		}
 		g.RAT = "lte"
 	case "nr_pci", "nr_channel":
-		if !o.NRCell || !slices.Contains(o.SA, g.Band) || (p.Family == "nr_channel") != (g.PCI == -1) {
+		if !p.eligibleNR71(o) || !slices.Contains(o.SA, g.Band) || (p.Family == "nr_channel") != (g.PCI == -1) {
 			return cellGoal{}, ErrBandUnavailable
 		}
 		g.RAT = "nr"
@@ -229,7 +238,7 @@ func (p ControlPlan) goal(input *CellInput) (cellGoal, error) {
 func (p ControlPlan) desired() (ControlSnapshot, bool) {
 	s := p.Base
 	o, ok := s.Options(p.Client)
-	if !ok {
+	if !ok || p.AckTrial71 && p.cellGET() != getNRLock {
 		return ControlSnapshot{}, false
 	}
 	i := p.Client - 1
@@ -239,7 +248,8 @@ func (p ControlPlan) desired() (ControlSnapshot, bool) {
 		}
 		if id == getNRLock {
 			s.NRKeys[i] = p.Key
-			return s, o.NRCell
+			s.NRAckOnly[i] = false
+			return s, p.eligibleNR71(o)
 		}
 		s.LTEKeys[i] = p.Key
 		return s, o.LTECell
@@ -283,13 +293,47 @@ func (p ControlPlan) matchesField(current, expected ControlSnapshot, restoring b
 	case "lte_pci":
 		return current.LTEFull == expected.LTEFull && current.LTEKeys[i] == expected.LTEKeys[i]
 	case "nr_channel", "nr_pci":
-		return current.NRKeys[i] == expected.NRKeys[i]
+		return current.NRKeys[i] == expected.NRKeys[i] && current.NRAckOnly[i] == expected.NRAckOnly[i]
 	}
 	return false
 }
 
+// Original matches the observed baseline only. For AckTrial71 this may
+// mean two identical unknown statuses; no inference of unlock is possible.
 func (p ControlPlan) Original(current ControlSnapshot) bool {
 	return p.Valid() && p.matchesField(current, p.Base, false)
+}
+
+// ExplicitNREmpty accepts a typed unlocked report in place of a bare
+// receipt only on the same modem and subscription map as the baseline.
+func (p ControlPlan) ExplicitNREmpty(s ControlSnapshot) bool {
+	return p.AckTrial71 && p.Valid() && s.Valid() && s.sameDevice(p.Base) &&
+		s.NRKeys[p.Client-1] == "empty" && !s.NRAckOnly[p.Client-1]
+}
+
+// Replaced reports a definite third value of the field HNC changed.
+// Missing capabilities, incomplete GETs, legacy mirror drift, another
+// subscription and a new DDS do not establish another writer.
+func (p ControlPlan) Replaced(s ControlSnapshot) bool {
+	target, ok := p.desired()
+	if !ok || !s.Valid() || !s.sameDevice(p.Base) {
+		return false
+	}
+	i := p.Client - 1
+	orig, want, seen := p.Base.Profiles[i], target.Profiles[i], s.Profiles[i]
+	switch p.Family {
+	case "lte":
+		return seen.LTE != orig.LTE && seen.LTE != want.LTE
+	case "sa":
+		return seen.SA != orig.SA && seen.SA != want.SA
+	case "nsa":
+		return seen.NSA != orig.NSA && seen.NSA != want.NSA
+	case "lte_pci":
+		return s.LTEFull == p.Base.LTEFull && lockSummary(s.LTEKeys[i]) == "occupied" && s.LTEKeys[i] != p.Key
+	case "nr_pci", "nr_channel":
+		return lockSummary(s.NRKeys[i]) == "occupied" && s.NRKeys[i] != p.Key
+	}
+	return false
 }
 
 func (p ControlPlan) CanRestore(current ControlSnapshot) bool {

@@ -7,7 +7,7 @@ import (
 	"hnc_httpd/internal/qmibands"
 )
 
-// RF_MAP is the only card-map command that requires location. Never
+// RF_MAP and SERVING_MAP require location access. Never
 // substitute MAP (or a cached verdict) after a denial or an old helper.
 func (c *radioTrialController) rfMap(ctx context.Context) (cardMap, string) {
 	if c.bridge == nil || ctx.Err() != nil {
@@ -69,7 +69,7 @@ func (c *radioTrialController) observeRF(ctx context.Context, req radioLockReque
 		c.modem.offer = modemOffer{}
 		return stale()
 	}
-	if !v.Valid() || v.RF == nil || v.State != qmibands.Observed || ctx.Err() != nil {
+	if !v.Valid() || v.Serving != nil || v.RF == nil || v.State != qmibands.Observed || ctx.Err() != nil {
 		if v.State == qmibands.Missing {
 			return fail("本次未读到 4G 或 5G 射频频段。")
 		}

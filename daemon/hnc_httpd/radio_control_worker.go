@@ -45,7 +45,12 @@ func radioControlWorker() int {
 	if err != nil || !knownModemMode(mode) {
 		return emitControlResult(qmibands.ControlResult{State: qmibands.Ambiguous, NotSent: true})
 	}
-	if job.Op == "rf" {
+	if job.Op == "serving" {
+		c := newRadioTrialController("/data/local/hnc")
+		if !c.canReadServing(ctx, job.RF) {
+			return emitControlResult(qmibands.ControlResult{State: qmibands.Denied})
+		}
+	} else if job.Op == "rf" {
 		// Do not let direct invocation of the private helper bypass
 		// location access or read from an unconfirmed SIM route.
 		c := newRadioTrialController("/data/local/hnc")
@@ -83,20 +88,46 @@ func knownModemMode(mode string) bool {
 	return false
 }
 
+// An in-flight measurement is allowed only on the same journal and
+// exact applied snapshot. Recovery itself never requires location.
+func (c *radioTrialController) canReadServing(ctx context.Context, q *qmibands.RFQuery) bool {
+	if !q.Valid() || c.loadFailed {
+		return false
+	}
+	m, _, why := c.servingMap(ctx)
+	slot := q.Base.UIM[q.Client-1]
+	if why != "" || m.frame.active != slot || routedClient(m, &q.Base, slot) != q.Client {
+		return false
+	}
+	if p := c.trial; p != nil {
+		return p.Modem != nil && !p.Modem.Displaced && p.Modem.Current && p.Modem.QMI != nil && p.Modem.QMI.Client == q.Client &&
+			p.Slot == slot && p.ID == m.frame.slots[slot-1].binding && p.Attempts == 0 &&
+			p.Modem.QMI.Applied(q.Base) && c.ownsRecord()
+	}
+	return true
+}
+
 func (c *radioTrialController) workerOwns(ctx context.Context, j qmibands.ControlJob) bool {
 	p := c.trial
-	if c.loadFailed || c.bridge == nil || p == nil || p.Modem == nil || p.Modem.QMI == nil || j.Plan == nil ||
+	if c.loadFailed || c.bridge == nil || p == nil || p.Modem == nil || p.Modem.Displaced || p.Modem.QMI == nil || j.Plan == nil ||
 		!reflect.DeepEqual(p.Modem.QMI, j.Plan) {
 		return false
 	}
 	if j.Op == "apply" {
-		if p.Attempts != 0 || radioRemaining(c.uncertainUntil) <= 0 {
+		if p.Attempts != 0 || radioRemaining(c.uncertainUntil) <= 0 || p.Modem.Current != (j.Source74 != nil) {
 			return false
 		}
 	} else if j.Op != "restore" || p.Attempts == 0 {
 		return false
 	}
 	m, msg := c.modemCard(ctx, p, j.Op == "restore")
+	if j.Op == "apply" && p.Modem.Current {
+		live, rat, why := c.servingMap(ctx)
+		if why != "" || rat != servingRAT(j.Basis74) || live.frame.active != p.Slot ||
+			!sameCards(m, live) || routedClient(live, &j.Plan.Base, p.Slot) != j.Plan.Client {
+			return false
+		}
+	}
 	if j.Op == "restore" {
 		now := j.Plan.Base
 		now.DataRoute = j.RestoreRoute
@@ -133,9 +164,9 @@ func androidModem(ctx context.Context, job qmibands.ControlJob) qmibands.Control
 		fail.State = qmibands.Timeout
 		return fail
 	}
-	read := job.Op == "probe" || job.Op == "rf"
+	read := job.Op == "probe" || job.Op == "rf" || job.Op == "serving"
 	if err != nil || over || json.Unmarshal(out, &v, json.RejectUnknownMembers(true)) != nil || !v.Valid() ||
-		read && v.Sent || v.State == qmibands.Observed && (!read != v.Ack || (job.Op == "rf") != (v.RF != nil)) {
+		read && v.Sent || v.State == qmibands.Observed && (!read != v.Ack || (job.Op == "rf") != (v.RF != nil) || (job.Op == "serving") != (v.Serving != nil)) {
 		return fail
 	}
 	return v

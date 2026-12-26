@@ -3115,6 +3115,7 @@ function pollOnce() {
 }
 // 断连时废弃全部实时读取。已经发出的旧请求即使在重连之后返回，也不再持有当前读取槽。
 function invalidateDpiSession(reason) {
+  if (typeof paintUpdateNotice === 'function') paintUpdateNotice();
   S.dpiSession = (S.dpiSession || 0) + 1;
   if (typeof syncFeaturePanel === 'function') syncFeaturePanel(false);
   // 测量和二次确认只属于当前连接。复用退出时的清空、取消与迟到回执处理。
@@ -3367,6 +3368,7 @@ function boot(retry) {
     if (stopped()) return;
     if (!S.connected) throw new Error('未能确认当前连接状态');
     S.booted = true; S.bootErr = '';
+    if (typeof paintUpdateNotice === 'function') paintUpdateNotice();
     if (typeof syncFeaturePanel === 'function') syncFeaturePanel(true);
     $('#mode-pill').hidden = false; $('#mode-pill').textContent = IS_LOCAL ? '本机' : '远程';
     if (typeof rebindHyaliteTargets === 'function' && !window.Hyalite) rebindHyaliteTargets(null, false, true);

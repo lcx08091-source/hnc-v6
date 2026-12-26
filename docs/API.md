@@ -1,6 +1,6 @@
 # HNC hnc_httpd HTTP API 参考
 
-> v6.3.0-rc.3 的本机蜂窝、通知、USB 与热点性能接口见[本机功能](#本机功能-v630-rc3)。本机账单存储、校准和套餐的更新见第 18.2 节。
+> v6.3.0-rc.4 的本机蜂窝、通知、USB 与热点性能接口见[本机功能](#本机功能-v630-rc4)。本机账单存储、校准和套餐的更新见第 18.2 节。
 >
 > v6.2.0 候选版已重新核对远程 Cookie 鉴权、第 2.1 节、手动清理与 DPI 重新绑定、第 4 节、第 5.1 至 5.3 节、第 10.6 节和文末模块更新通道。完整工程证据见 [验收记录](WORK-v6.2.0.md)。
 > 其他章节保留 `695a027`、v5.x 和 v6.1.1 的历史记录。旧页面源码、动作总数和示例响应可能已变动，请结合 `daemon/hnc_httpd/server.go`、`action.go` 及当前测试核对。
@@ -2328,7 +2328,7 @@ RC3 的手动护航要求当前有明确设备归属，过期或冲突的旧地�
 2. 先推送 `release/<完整版本标签>` 触发构建。确认 GitHub Release 对应正确提交、两个 ABI 安装包与校验文件齐全后，再将 `dev` 快进到已发布提交。不要向订阅分支提前发布未构建的下载地址。
 3. 正式版同时更新 `main`。若 Dev 有更新的预发布版，保留更高的版本号。切换通道不会自动降级已安装的模块。
 
-## 本机功能 v6.3.0-rc.3
+## 本机功能 v6.3.0-rc.4
 
 下表中的 POST 仅限已通过鉴权的本机回环请求。使用 JSON，沿用面板的写请求保护。出现 `409` 时先核对操作状态或重新读取版本。遇到 `429` 请等待冷却，断线后不要自动重放测量、试发或配置写入。
 
@@ -2361,12 +2361,21 @@ RC3 的手动护航要求当前有明确设备归属，过期或冲突的旧地�
 | `state` | 无其他参数。查询仍在运行的试用或最近结果，`idle` 仅表示当前无待恢复试用 |
 | `probe` | `slot` 为 1 或 2，可显式指定 `backend` 为 `qmi` 或 `android`。每条路径冷却 3 秒。仅当 `state=ready` 时使用 `options` 或 `ranges`，读取所选卡的 2 分钟票据。不要自动切换后端重试写入 |
 | `observe` | 仅在高通 `can_read_rf=true` 时手动传 `slot` 和 `token`。间隔至少 3 秒。需机主解锁、无通话、系统定位和权限。`observed` 返回 `rf.lte` 和 `rf.nr` 两个已去重的频段号数组，最多一个可为空。无频点、PCI 或订阅标识。不选频、不续票、不主动搜网 |
+| `serving` | 仅在 `can_measure=true` 时传 `slot` 和 `token`。与 `observe` 共享 3 秒间隔。需定位和权限、上网卡处于数据连接状态。`measured` 返回 `rat`、`sample`、`seconds`、可选 `receipt_only`。最长 30 秒，受选卡票据剩余时间限制。无小区原值，重测使旧结果失效 |
 | `review` | 与 `apply` 参数相同，复用相同的目标校验。`reviewed` 只表示草稿符合这次核对的范围。`409` 且 `lock.state=invalid` 时可在原票据有效期内修改参数重试。不占用写入、不刷新基线、不续票 |
 | `apply` | 传 `slot`、`token`、一个 `family` 和对应参数。频段用 `lte`、`sa`、`nsa` 或系统选网的 `nr`，传 `bands` 非空子集。单频点用 `lte_channel` 或 `nr_channel`，传 `band`、`channel`。高通 `lte_pci` 和 `nr_pci` 另传 `pci`。高通 NR 还需 `scs`，单位 kHz，频点按 SSB 核对。允许的组合以本次核对为准 |
 | `extend` | 仅传当前试用 `token`。`can_extend` 为真时可延长一次，重新回读并更换令牌，不重复下发策略 |
 | `restore` | 仅传当前试用 `token`。只撤销仍可归属当前记录的修改。以 `restored` 判断设置已回读 |
+| `finish_external` | 仅在 `recovering` 携带 `external_review` 时可见。用户通过厂商工具独立确认恢复后，传 `token`，值取自本次 `external_review`。常规试用令牌无效。重新核对两轮后可返回 `ended_external`，只表示停止 HNC 恢复，不能作为已解锁证据 |
+| `acknowledge` | 仅传 `notice`。用于本机用户已独立核对网络后关闭 `unconfirmed` 提醒。服务重启后要重新读取。关闭提醒不向基带发送指令，也不证明已解锁 |
 
-频段列表与频点范围分开判定。`options.lte/sa/nsa` 或 `ranges.lte/nr` 为当前可比较的列表，不可按硬件全集补齐。频点与 PCI 使用 `targets.lte`、`targets.nr` 及高通的 `targets.scs`，后者按频段号返回 kHz 列表。读取精度不足或锁状态未知时相应候选可为空。旧后端缺少 `targets` 时请更新后端，不根据频段号猜测频点。`probe`、`observe`、`review` 均不下发选网设置。
+**从当前小区选择**　`review` 和 `apply` 使用 `slot`、`token`、`sample` 及 `family`，不附带手填参数。`rat=lte` 只允许 `lte_pci`，`rat=nr` 允许 `nr_channel` 或 `nr_pci`。原锁查询只有回执时，在独立风险确认后仅 `apply` 追加 `accept_unknown:true`，不可延长。进入试用前后重查服务参数，`service_match` 仅指试用开始时参数相符。采样失效、切卡、同频换 PCI 都要重新核对。`receipt_only` 不表示空锁。
+
+**撤销回执**　精确目标已核实、撤销获确认、随后两次查询仍只有回执时返回 `unconfirmed`。手动恢复可能返回 HTTP 409，请用 `state` 或 `preference.lock` 查看提醒。它在本机保留至主动关闭，只有 `notice` 凭据，不再携带可恢复的目标。没有核实过目标或缺少撤销回执时可能仍为 `recovering`，不得把它当成可关闭的提醒。
+
+**丢失回执**　对 5G 旧锁仅有回执的当前小区试用，若自动核对已结束且两轮仍与原始仅回执状态一致，`external_review` 允许机主确认已独立恢复。该凭据只在内存中有效，新的恢复操作或重启使其失效。提交后再用原卡读取两次，原订阅、原策略、上网卡核对或返回类型不符时保留记录。这条路径不会下发选网命令，禁止自动调用。
+
+频段列表与频点范围分开判定。`options.lte/sa/nsa` 或 `ranges.lte/nr` 为当前可比较的列表，不可按硬件全集补齐。频点与 PCI 使用 `targets.lte`、`targets.nr` 及高通的 `targets.scs`，后者按频段号返回 kHz 列表。读取精度不足或锁状态未知时相应候选可为空。旧后端缺少 `targets` 时请更新后端，不根据频段号猜测频点。`probe`、`observe`、`serving`、`review` 均不下发选网设置。
 
 `preference.recent_lock` 最多保留约一分钟的最近结果，新的频段核对或服务重启可清除它。它不带写入票据。忙时 `409` 且 `error=busy` 可稍后重读状态。WebUI 仅对状态读取做有限重试，网络超时不重放写入。
 

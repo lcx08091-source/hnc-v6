@@ -1,7 +1,7 @@
 id=hotspot_net_ctl
 name=Hotspot Network Control (HNC)
-version=v6.3.0-rc.3
-versionCode=6029303
+version=v6.3.0-rc.4
+versionCode=6029304
 author=HNC Team
-description=HNC v6.3.0-rc.3 · Dev 候选版。按卡试用 4G / 5G。点选保留的频段，频点与 PCI 单独核对。约 60 秒后尝试恢复，真机效果待验收。
+description=HNC v6.3.0-rc.4 · Dev 候选版。按卡选频段，可从当前小区试用频点与 PCI。约 60 秒后尝试恢复。仅有回执时无法确认解锁。真机待验收。
 updateJson=https://raw.githubusercontent.com/lcx08091-source/hnc-v6/main/update.json

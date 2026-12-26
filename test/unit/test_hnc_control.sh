@@ -57,6 +57,65 @@ EOF
 }
 control() { sh "$HNC_DIR/bin/hnc_control.sh" "$@"; }
 
+test_start "免重启控制：蜂窝记录未处理时显式暂停保留本机入口，核销后允许暂停"
+control_env
+mkdir -p "$HNC_PROC_ROOT/9000001"
+printf 'hnc_httpd\000' > "$HNC_PROC_ROOT/9000001/cmdline"
+echo 9000001 > "$HNC_DIR/run/httpd.pid"
+echo private-fixture > "$HNC_DIR/data/radio_trial.pending"
+echo 9000001 > "$HNC_DIR/data/rollback.lastpid_httpd"
+cat > "$HNC_DIR/bin/cleanup.sh" <<'EOF'
+echo called >> "$HNC_DIR/cleanup"
+rm -f "$HNC_PROC_ROOT/9000001/cmdline" "$HNC_DIR/run/httpd.pid"
+EOF
+if ! control pause > "$HNC_DIR/result" && grep -q '"paused":false' "$HNC_DIR/result" &&
+    grep -q '蜂窝网络' "$HNC_DIR/result" && ! grep -q private-fixture "$HNC_DIR/result" &&
+    [ ! -e "$HNC_DIR/cleanup" ] && [ ! -e "$HNC_DIR/data/hnc.paused" ] &&
+    [ -f "$HNC_DIR/data/rollback.lastpid_httpd" ] &&
+    [ "$(cat "$HNC_DIR/data/radio_trial.pending")" = private-fixture ] &&
+    rm "$HNC_DIR/data/radio_trial.pending" && control pause | grep -q '"state":"paused"' &&
+    [ "$(cat "$HNC_DIR/cleanup")" = called ]; then
+    test_pass
+else
+    test_fail "蜂窝核对入口被停用或核销后仍无法暂停"
+fi
+mock_teardown
+
+test_start "免重启控制：有进程但本机接口不可用时仍进入离线清理"
+control_env
+mkdir -p "$HNC_PROC_ROOT/9000001"
+printf 'hnc_httpd\000' > "$HNC_PROC_ROOT/9000001/cmdline"
+echo 9000001 > "$HNC_DIR/run/httpd.pid"
+echo private-fixture > "$HNC_DIR/data/radio_trial.pending"
+{ echo "#!$HNC_TEST_SH"; echo 'exit 1'; } > "$MOCK_BIN_DIR/curl"
+echo 'touch "$HNC_DIR/cleanup"; exit 1' > "$HNC_DIR/bin/cleanup.sh"
+if ! control pause > "$HNC_DIR/result" && [ -f "$HNC_DIR/cleanup" ] &&
+    [ "$(cat "$HNC_DIR/data/hnc.paused")" = pausing ] &&
+    [ "$(cat "$HNC_DIR/data/radio_trial.pending")" = private-fixture ]; then
+    test_pass
+else
+    test_fail "误将无响应进程视为可用的本机核对入口"
+fi
+mock_teardown
+
+test_start "免重启控制：无本机服务时仍执行清理，恢复失败仍回到暂停流程"
+control_env
+echo private-fixture > "$HNC_DIR/data/radio_trial.pending"
+echo 'exit 1' >> "$HNC_DIR/service.sh"
+cat > "$HNC_DIR/bin/cleanup.sh" <<'EOF'
+echo called >> "$HNC_DIR/cleanup"
+exit 1
+EOF
+if ! control pause > "$HNC_DIR/result" && [ "$(cat "$HNC_DIR/data/hnc.paused")" = pausing ] &&
+    ! control resume > "$HNC_DIR/result" && [ "$(cat "$HNC_DIR/data/hnc.paused")" = pausing ] &&
+    [ "$(cat "$HNC_DIR/starts")" = start ] && [ "$(wc -l < "$HNC_DIR/cleanup")" -eq 2 ] &&
+    [ "$(cat "$HNC_DIR/data/radio_trial.pending")" = private-fixture ]; then
+    test_pass
+else
+    test_fail "显式暂停保护误拦截离线清理或恢复失败后的停服"
+fi
+mock_teardown
+
 test_start "免重启控制：暂停幂等，不重启或重放限速，配置、共享 IFB、同名重建接口保留"
 control_env
 echo 41 > "$HNC_DIR/run/tc_ifb_owned_ifb0"

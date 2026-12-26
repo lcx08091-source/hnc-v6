@@ -62,7 +62,7 @@ public final class RadioCards {
 
     static final class Request {
         boolean dispatched;
-        final boolean recovery, withMap, rfMap, ranges;
+        final boolean recovery, withMap, rfMap, servingMap, ranges;
         RadioRanges expectedRange, targetRange;
         int changedRan;
         final int index;
@@ -81,7 +81,8 @@ public final class RadioCards {
             if (System.in.read() != -1) throw new Stop("INVALID");
             String[] f = line.toString().split(" ", -1);
             String op = f[0];
-            rfMap = "RF_MAP".equals(op);
+            servingMap = "SERVING_MAP".equals(op);
+            rfMap = servingMap || "RF_MAP".equals(op);
             withMap = rfMap || "MAP".equals(op) || "RECOVER_MAP".equals(op);
             boolean rangeRead = "RANGES".equals(op) || "CHECK_RANGES".equals(op);
             ranges = rangeRead || "RANGE_SET".equals(op) || "RANGE_RESTORE".equals(op);
@@ -198,8 +199,8 @@ public final class RadioCards {
         } catch (Exception | LinkageError failure) {
             state = "READONLY";
         }
-        // Only the optional RF read uses location access. Its map must
-        // pass the strict guard both before sampling and before returning.
+        // Only RF_MAP and SERVING_MAP use location access. Both must
+        // pass the strict guard before sampling and before returning.
         // Never release a CALL/READONLY map to the RF worker.
         if (request.rfMap) {
             if (!"OK".equals(state)) throw new Stop("CALL".equals(state) ? "CALL" : "DENIED");
@@ -395,17 +396,53 @@ public final class RadioCards {
         }
     }
 
-    private String[] links(Slot[] slots) {
-        FutureTask<String[]> query = new FutureTask<>(new Links(this, slots));
-        Thread worker = new Thread(query, "hnc-links");
+    private static <T> T optional(Callable<T> call, int millis, T fallback) {
+        FutureTask<T> query = new FutureTask<>(call);
+        Thread worker = new Thread(query, "hnc-phone-read");
         worker.setDaemon(true);
         worker.start();
         try {
-            return query.get(600, TimeUnit.MILLISECONDS);
+            return query.get(millis, TimeUnit.MILLISECONDS);
         } catch (Exception unknown) {
             query.cancel(true);
-            return new String[] {"NA", "NA"};
+            return fallback;
         }
+    }
+
+    // AOSP 12–17 exposes the ServiceState data network type for one
+    // explicit subscription. It cannot establish SA/NSA or a serving cell.
+    // Never fall back to a different subscription or the default phone.
+    private static final class DataType implements Callable<Integer> {
+        final RadioCards reader;
+        final int id;
+
+        DataType(RadioCards reader, int id) {
+            this.reader = reader;
+            this.id = id;
+        }
+
+        @Override public Integer call() throws Exception {
+            Method read = reader.phoneType.getMethod("getDataNetworkTypeForSubscriber",
+                    int.class, String.class, String.class);
+            String pkg = reader.context.getOpPackageName();
+            if (read.getReturnType() != int.class || pkg == null || pkg.isEmpty()) return 0;
+            int type = (Integer)read.invoke(reader.phone, id, pkg, reader.context.getAttributionTag());
+            if (type == 19) return TelephonyManager.NETWORK_TYPE_LTE; // hidden LTE_CA
+            return type > 0 && type <= TelephonyManager.NETWORK_TYPE_NR ? type : 0;
+        }
+    }
+
+    private int dataType(Slot slot) {
+        if (slot.issue != null || slot.binding == null) return 0;
+        return optional(new DataType(this, slot.id), 300, 0);
+    }
+
+    private static String dataLabel(int a, int b) {
+        if (a == 0 || b == 0) return "NA";
+        if (a != b) return "CHANGED";
+        if (a == TelephonyManager.NETWORK_TYPE_NR) return "NR";
+        if (a == TelephonyManager.NETWORK_TYPE_LTE) return "LTE";
+        return "OTHER";
     }
 
     private String ranges(Request request) throws Exception {
@@ -434,7 +471,13 @@ public final class RadioCards {
         guard(request);
         if (current.wire.isEmpty()) throw new Stop("EMPTY");
         if (writer == null) return "RANGES " + current.wire;
-        if (!current.wire.equals(request.expectedRange.wire)) throw new Stop("CHANGED");
+        if (!current.wire.equals(request.expectedRange.wire)) {
+            // A third stable table, independently read on the bound
+            // subscription, means a later writer now owns selection.
+            if (request.recovery && !current.wire.equals(request.targetRange.wire))
+                throw new Stop("RANGE_REPLACED");
+            throw new Stop("CHANGED");
+        }
         return writer.send(selected.id, current, request);
     }
 
@@ -452,10 +495,19 @@ public final class RadioCards {
         boolean peer = read || !request.recovery;
         if (peer) sample(first[1 - target], request.recovery);
         sample(first[target], request.recovery);
-        String[] links = read ? links(first) : null;
+        int typeBefore = request.servingMap && active != 0 ? dataType(first[active - 1]) : 0;
+        String[] links = read ? optional(new Links(this, first), 600, new String[] {"NA", "NA"}) : null;
         Slot[] second = mapping(request.recovery);
         if (peer) sample(second[1 - target], request.recovery);
         sample(second[target], request.recovery);
+        int typeAfter = 0;
+        if (typeBefore != 0) {
+            if (!first[active - 1].sameMapping(second[active - 1])
+                    || role("getActiveDataSubscriptionId", second) != active)
+                throw new Stop("CHANGED");
+            guard(request);
+            typeAfter = dataType(second[active - 1]);
+        }
         Slot[] last = mapping(request.recovery);
         for (int i = 0; i < 2; i++) {
             if (i != target && !peer) continue;
@@ -469,8 +521,14 @@ public final class RadioCards {
             }
         }
         if (read) {
-            if (active != role("getActiveDataSubscriptionId", last)) active = 0;
-            if (preferred != role("getDefaultDataSubId", last)) preferred = 0;
+            if (active != role("getActiveDataSubscriptionId", last)) {
+                if (request.servingMap) throw new Stop("CHANGED");
+                active = 0;
+            }
+            if (preferred != role("getDefaultDataSubId", last)) {
+                if (request.servingMap) throw new Stop("CHANGED");
+                preferred = 0;
+            }
             String prefix = request.withMap ? mapPrefix(physical, second) : "";
             StringBuilder row = new StringBuilder(prefix).append("CARDS ").append(active).append(' ')
                     .append(preferred).append(' ').append(guard(request));
@@ -480,6 +538,7 @@ public final class RadioCards {
                 if (s.issue != null) row.append(s.issue);
                 else row.append(s.binding).append(',').append(s.mask).append(',').append(links[i]);
             }
+            if (request.servingMap) row.append(' ').append(dataLabel(typeBefore, typeAfter));
             return row.toString();
         }
         Slot selected = second[target];

@@ -102,6 +102,29 @@ func (r rangeRows) options(mask int) rangeOptions {
 	}
 	return o
 }
+
+// Android sends the whole table, even for a single EARFCN. Some
+// Qualcomm RILs drop an omitted RAT or GERAN DCS1800 on replay.
+// This applies only to NEW HAL offers. Never strand an RC3 journal
+// or reuse these constraints for a NAS write or a different chipset.
+func (r rangeRows) qualcommReplayRisk(mask int) string {
+	var seen [7]bool
+	for _, row := range r {
+		if row.ran == 1 && slices.Contains(row.bands, 12) {
+			return "部分高通机型整表写回时可能丢失现有 2G 频段，已跳过系统选网试用。"
+		}
+		seen[row.ran] = true
+	}
+	const geran = 1<<0 | 1<<1 | 1<<15
+	const utran = 1<<2 | 1<<7 | 1<<8 | 1<<9 | 1<<14 | 1<<16
+	mask = radioComparable(mask)
+	if mask&geran != 0 && !seen[1] || mask&utran != 0 && !seen[2] ||
+		mask&radioLTE != 0 && !seen[3] || mask&radioNR != 0 && !seen[6] {
+		return "原表缺少其他已允许的制式，整表写入可能影响其他网络。可另查高通频段与小区。"
+	}
+	return ""
+}
+
 func (p rangePlan) valid(mask int) bool {
 	r, ok := parseRanges(p.Before, true)
 	if !ok || !validCardBinding(p.Digest) || p.Digest == rangeHash(p.Before) {

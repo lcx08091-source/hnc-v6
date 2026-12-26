@@ -66,7 +66,22 @@ func (p radioPending) duration() time.Duration {
 	return radioTrialDuration
 }
 
+// A receipt-only withdrawal is not a retryable operation. This replaces
+// the journal atomically and retains no original policy or target. The
+// existing maintenance guard sees the marker until the local user reviews it.
+type withdrawalNotice struct {
+	Family string `json:"withdrawn"`
+	Slot   int    `json:"slot"`
+	Other  bool   `json:"other,omitempty"`
+}
+
+func (n withdrawalNotice) valid() bool {
+	return (n.Slot == 1 || n.Slot == 2) && (n.Family == "nr_channel" || n.Family == "nr_pci")
+}
+
 type radioTrialController struct {
+	notice         *withdrawalNotice
+	noticeID       string
 	modem          modemSession
 	bridge         cardBridge
 	cards          cardSession
@@ -127,8 +142,16 @@ func (c *radioTrialController) load() error {
 	}
 	b, err := runfs.ReadRegular(c.path(), modemPipeLimit)
 	var p radioPending
-	if err != nil || !runfs.StillSource(c.path(), st) || json.Unmarshal(b, &p, json.RejectUnknownMembers(true)) != nil {
+	if err != nil || !runfs.StillSource(c.path(), st) {
 		return errRadioJournal
+	}
+	if json.Unmarshal(b, &p, json.RejectUnknownMembers(true)) != nil {
+		var n withdrawalNotice
+		if json.Unmarshal(b, &n, json.RejectUnknownMembers(true)) != nil || !n.valid() {
+			return errRadioJournal
+		}
+		c.notice, c.written = &n, st
+		return nil
 	}
 	if !p.valid() {
 		return errRadioJournal
@@ -146,7 +169,7 @@ func (c *radioTrialController) save(p radioPending) error {
 	// An unfinished JSON import blocks new trials. It cannot own this
 	// separate, non-exportable file or prevent restoration of a change
 	// we already journalled. Revalidate the directory and existing inode.
-	if (c.trial == nil && checkConfigWriteTarget(c.dir) != nil) || backupDirCheck(filepath.Dir(c.path()), false) != nil ||
+	if c.notice != nil || (c.trial == nil && checkConfigWriteTarget(c.dir) != nil) || backupDirCheck(filepath.Dir(c.path()), false) != nil ||
 		(c.trial != nil && !c.ownsRecord()) {
 		return errRadioJournal
 	}
@@ -167,14 +190,42 @@ func (c *radioTrialController) save(p radioPending) error {
 	return nil
 }
 
+func (c *radioTrialController) retainWithdrawal(other bool) radioLockStatus {
+	p := c.trial
+	failure := func() radioLockStatus {
+		c.loadFailed = true
+		return radioLockStatus{State: "conflict", Detail: errRadioJournal.Error()}
+	}
+	if p == nil || p.Modem == nil || p.Modem.QMI == nil || !p.Modem.QMI.AckTrial71 ||
+		!p.Modem.ClearAck || p.Modem.Displaced || !c.ownsRecord() {
+		return failure()
+	}
+	n := withdrawalNotice{Family: p.Modem.QMI.Family, Slot: p.Slot, Other: other}
+	b, err := json.Marshal(n)
+	if err != nil || !n.valid() {
+		return failure()
+	}
+	st, err := runfs.PublishSnapshot(c.path(), b, 0600, c.written)
+	if err != nil {
+		return failure()
+	}
+	c.notice, c.written, c.trial, c.token = &n, st, nil, ""
+	c.nextInspect, c.uncertainUntil, c.deadline = time.Time{}, time.Time{}, time.Time{}
+	c.modem = modemSession{run: c.modem.run}
+	if !c.syncJournalDir() || !c.ownsRecord() {
+		return failure()
+	}
+	return c.lockStatus()
+}
+
 func (c *radioTrialController) ownsRecord() bool {
-	if c.trial == nil || c.written == nil {
+	if (c.trial == nil) == (c.notice == nil) || c.written == nil {
 		return false
 	}
 	// 同一 inode 上等长改写可以保留修改时间。替换、删除或发命令前
 	// 重新核对权限、文件身份和完整内容，不能只比较元数据。
 	verification := radioTrialController{dir: c.dir}
-	return verification.load() == nil && verification.trial != nil &&
+	return verification.load() == nil && verification.written != nil && reflect.DeepEqual(verification.notice, c.notice) &&
 		reflect.DeepEqual(verification.trial, c.trial) && os.SameFile(c.written, verification.written) &&
 		runfs.StillSource(c.path(), c.written)
 }
@@ -186,6 +237,7 @@ func (c *radioTrialController) clear() bool {
 		return false
 	}
 	c.trial, c.written, c.token, c.deadline = nil, nil, "", time.Time{}
+	c.notice, c.noticeID = nil, ""
 	c.nextInspect, c.uncertainUntil = time.Time{}, time.Time{}
 	return c.syncJournalDir()
 }
@@ -504,6 +556,13 @@ func (s *server) radioPreference(ctx context.Context, op, token string) (radioPr
 	if c.stopping || ctx.Err() != nil || op != "restore" && (s.simActive() || s.draining.Load()) {
 		return radioPreferenceStatus{}, errRadioStale
 	}
+	if c.notice != nil && !c.loadFailed {
+		if op != "state" && op != "check" {
+			return radioPreferenceStatus{}, errRadioStale
+		}
+		lock := c.lockStatus()
+		return radioPreferenceStatus{State: "readonly", Slot: c.notice.Slot, Detail: "请先核对上次 5G 试用后的网络。", Lock: &lock}, nil
+	}
 	if runtime.GOOS == "android" && op != "restore" && c.trial == nil && s.CoreHub().AndroidBridgeBulkhead.CircuitState() == "open" {
 		return c.status("unavailable", "系统服务暂时不可用，请稍后重试。", radioReading{}), nil
 	}
@@ -539,7 +598,7 @@ func (s *server) radioPreference(ctx context.Context, op, token string) (radioPr
 				if v, handled := c.readCards(ctx, op == "check"); handled {
 					// Keep the last completed result visible across app switches
 					// without treating it as a pending trial or blocking new offers.
-					if recent := c.lockStatus(); recent.State == "restored" || recent.State == "conflict" {
+					if recent := c.lockStatus(); recent.State == "restored" || recent.State == "conflict" || recent.State == "unconfirmed" {
 						v.RecentLock = &recent
 					}
 					return v, nil
