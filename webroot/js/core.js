@@ -1509,6 +1509,7 @@ function deviceSnapshotError(r, brief) {
   S.rulesStale = !r || r.rules_available === false;
   if (!S.devicesStale && !S.rulesStale) S.devicesStale = true;
   (S.devices || []).forEach(clearDeviceActivity);
+  if (typeof paintUpdateNotice === 'function') paintUpdateNotice();
   resetConnectionReads();
   if (!brief || !S.devRetryAt) S.devRetryAt = Date.now() + 4000;
   if (typeof paintFresh === 'function') paintFresh();
@@ -1533,6 +1534,7 @@ function applyLive(l) {
     S.spark.length = S.sparkTx.length = 0;
     deviceRead = null;
     S.devicesStale = true;
+    if (typeof paintUpdateNotice === 'function') paintUpdateNotice();
     resetConnectionReads(null, true);
     (S.devices || []).forEach(function (d) { if (!d.sim) clearDeviceActivity(d); });
     S.devRefreshPending = (S.devRefreshPending || 0) + 1;
@@ -1661,6 +1663,7 @@ function applyDevices(r) {
     });
   }
   S.fullDevicesAt = Date.now();
+  if (typeof paintUpdateNotice === 'function') paintUpdateNotice();
   S.devRetryAt = 0;
   // 后端有没有限速策略引擎(配额 / 分时段) —— 旧后端的设备行里没有 effective 字段, 此时不显示这两块
   S.polSupport = r.devices.some(function (x) { return x && typeof x.effective === 'object' && x.effective; });

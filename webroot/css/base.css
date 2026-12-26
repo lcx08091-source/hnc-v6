@@ -99,6 +99,8 @@ body{background:transparent}
 .hbtn svg{width:20px;height:20px}
 .top-tools{display:contents}
 #v6-nav-btn{margin-left:auto}
+#bell-update{position:absolute;right:3px;top:3px;width:9px;height:9px;border-radius:50%;background:var(--orange);box-shadow:0 0 0 1px var(--card);pointer-events:none}
+#bell-n:not([hidden])+#bell-update{display:none}
 .hbadge{position:absolute;right:-2px;top:-3px;min-width:17px;height:17px;padding:0 4px;border-radius:12px;color:white;background:var(--red);font:700 10px/17px var(--font);text-align:center}
 .pages{position:relative;flex:1;min-height:0}
 .page{position:absolute;inset:0;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;scrollbar-width:none;
@@ -521,6 +523,11 @@ button[disabled],.btn[disabled]{opacity:.45;pointer-events:none}
 .alrow{display:grid;grid-template-columns:auto 1fr;gap:10px;padding:10px 2px}
 .alrow+.alrow{border-top:1px solid var(--divider)}
 .alrow i{width:9px;height:9px;border-radius:50%;margin-top:6px}
+.alrow.update-note{padding:14px 2px;border-bottom:1px solid var(--divider);overflow-wrap:anywhere}
+.update-note strong{font-weight:650;font-size:15px}
+.update-note .s{line-height:1.55;margin-top:5px}
+.alrow.update-note .acts{align-items:center;gap:0 18px}
+#sheet #al-update .linkish{min-height:44px}
 .alrow.seen{opacity:.6}
 .alrow .acts{display:flex;gap:12px;margin-top:6px;flex-wrap:wrap}
 .cl-body{font-size:13px;line-height:1.6}

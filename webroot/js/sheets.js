@@ -907,14 +907,49 @@ function groupAlertsForSheet(list) {
   });
   return groups;
 }
+// A built-in patch bulletin, independent of the server alert log. Use
+// only an aggregate of existing OS labels. Never request device data,
+// compare versions, single out a client or forward a local reminder.
+var updateNoticeKey = 'hnc.notice.CVE-2026-114015';
+function showUpdateNotice() {
+  if (!IS_LOCAL || window.__HNC_MOCK_PREVIEW__ || !S.connected || S.logoutNotice ||
+      !S.devLoaded || S.devicesStale || S.hotspot.active !== true ||
+      LS.get(updateNoticeKey, '') === 'seen') return false;
+  return S.devices.some(function (d) {
+    var id = d && d.ident;
+    return !!(id && d.online === true && !d.sim && (id.manual === true ||
+      (Number.isFinite(id.confidence) && id.confidence >= 70)) && typeof id.os === 'string' &&
+      /^(?:iOS|iPadOS|macOS|watchOS|tvOS|visionOS|HomePod OS|HomeView OS)$/i.test(id.os.trim()));
+  });
+}
+function paintUpdateNotice() {
+  var dot = $('#bell-update'), bell = $('#bell');
+  if (!dot || !bell) return;
+  var show = showUpdateNotice();
+  if (dot.hidden === show) {
+    dot.hidden = !show;
+    bell.setAttribute('aria-label', show ? '告警，有系统更新提醒' : '告警');
+    if ($('#sheet').dataset.kind === 'alerts') renderAlertsSheet(true);
+  }
+}
+function updateNoticeHtml() {
+  return '<div class="alrow update-note" id="al-update"><i style="background:var(--orange)"></i><div>' +
+    '<strong>请提醒 Apple 设备用户检查更新</strong>' +
+    '<div class="s">在线设备中有 Apple 系统标签。Apple 已修复证书验证问题，请在设备上检查软件更新，安装适用的最新补丁。</div>' +
+    '<div class="s">CVE-2026-114015 · 仅本机提示。系统标签可能有误，HNC 未核实补丁状态。</div>' +
+    '<div class="acts"><button type="button" class="linkish" id="al-copy-update">复制公告链接</button>' +
+    '<button type="button" class="linkish" id="al-hide-update">不再提醒此条</button></div></div></div>';
+}
 function renderAlertsSheet(keep) {
+  var showUpdate = showUpdateNotice();
   var list = (S.alerts.list || []).slice().sort(function (a, b) { return num(b.ts) - num(a.ts); });
   var groups = groupAlertsForSheet(list);
   var subTxt = list.length
     ? '未读 ' + S.alerts.unread + ' · 共 ' + list.length + ' 条' + (groups.length < list.length ? ' · 已折叠为 ' + groups.length + ' 项' : '')
-    : '暂时没有告警';
+    : showUpdate ? '1 条系统更新提醒' : '暂时没有告警';
   var html = '<h3>告警</h3><div class="sub">' + subTxt +
     '</div><button type="button" class="btn sec wide press notify-entry" data-act="notifications-open">系统通知' + ico('right') + '</button>' +
+    (showUpdate ? updateNoticeHtml() : '') +
     (groups.length ? '<div>' + groups.slice(0, 60).map(function (g) {
       var a = g.head, ex = a && a.extra && typeof a.extra === 'object' ? a.extra : null;
       var k = ALERT_KIND[a.kind] || ['告警', 'var(--blue)'], d = a.mac ? devBy(a.mac) : null, nm = d ? d.name : (a.mac || '');
@@ -931,13 +966,26 @@ function renderAlertsSheet(keep) {
       return '<div class="alrow' + (!isUnread && !g.hasFresh ? ' seen' : '') + '" data-alid="' + esc(actIds) + '" data-almac="' + esc(a.mac || '') + '"><i style="background:' + k[1] + '"></i><div style="min-width:0">' +
         '<div style="font-weight:700;font-size:14px">' + (k[2] ? '<span class="al-ic" style="color:' + k[1] + '">' + k[2] + '</span> ' : '') + esc(alertTitle(a)) + (nm ? ' · ' + esc(nm) : '') + cntBadge + '</div>' +
         '<div class="s">' + esc(a.detail || '') + (showIp ? ' · ' + esc(showIp) : '') + ' · ' + ago(a.ts) + '</div>' + (acts ? '<div class="acts">' + acts + '</div>' : '') + '</div></div>';
-    }).join('') + '</div>' : '<div class="empty">' + uiSvg('check') + ' 一切正常</div>') +
+    }).join('') + '</div>' : showUpdate ? '' : '<div class="empty">' + uiSvg('check') + ' 一切正常</div>') +
     '<div class="btns al-foot-btns"><button type="button" class="btn sec press" data-close>关闭</button>' +
     (list.length ? '<button type="button" class="btn dan press" id="al-clear">清空告警</button>' : '') +
     (S.alerts.unread ? '<button type="button" class="btn pri press" id="al-all">全部已读</button>' : '') + '</div>';
   var sbAl = sheetBodyEl();
   if (keep && $('#sheet').dataset.kind === 'alerts') { var y = sbAl.scrollTop; sbAl.innerHTML = html; sbAl.scrollTop = y; }
   else sheet(html, { kind: 'alerts', tall: true });
+  if (showUpdate) {
+    $('#al-copy-update').onclick = function () {
+      copyText('https://www.cve.org/CVERecord?id=CVE-2026-114015').then(function (ok) {
+        toast(ok ? '已复制公告链接' : '请搜索 CVE-2026-114015', ok ? 'ok' : 'err');
+      });
+    };
+    $('#al-hide-update').onclick = function () {
+      LS.set(updateNoticeKey, 'seen');
+      paintUpdateNotice();
+      if ($('#al-update')) renderAlertsSheet(true);
+      toast('本机不再提醒此条公告');
+    };
+  }
   var all = $('#al-all'); if (all) all.onclick = function () { api.action('alert_dismiss_all', {}).then(function () { toast('已全部标为已读'); return loadAlerts(); }).catch(function (e) { toast(errText(e), 'err'); }); };
   var clr = $('#al-clear'); if (clr) clr.onclick = function () {
     var p = api.action('alert_clear', {}).then(function () {
