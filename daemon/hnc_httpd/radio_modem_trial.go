@@ -118,6 +118,9 @@ func (c *radioTrialController) lockStatus() radioLockStatus {
 	backend, family := p.Modem.kind()
 	v := radioLockStatus{State: "recovering", Slot: p.Slot, Token: c.token, Backend: backend, Family: family, Detail: c.modem.detail}
 	v.ReceiptOnly = p.Modem.QMI != nil && p.Modem.QMI.AckTrial71
+	if c.canFinishExternal() {
+		v.ExternalReview = c.modem.externalReview
+	}
 	if left := radioRemaining(c.deadline); left > 0 {
 		v.State = "trial"
 		v.Seconds = int((left + time.Second - 1) / time.Second)
@@ -313,7 +316,48 @@ func (c *radioTrialController) extendLock(ctx context.Context) radioLockStatus {
 	return c.lockStatus()
 }
 
+// Recovery can run out of verifiable actions if a SET or CLEAR reply
+// was lost and this modem returns bare receipts indefinitely. Only an
+// independent local confirmation may retire this record. This operation
+// cannot send, authorize or report an unlock.
+const modemRecheckLimit = 6
+
+func (c *radioTrialController) canFinishExternal() bool {
+	p := c.trial
+	return p != nil && p.Modem != nil && p.Modem.QMI != nil && p.Modem.QMI.AckTrial71 &&
+		!p.Modem.ClearAck && !p.Modem.Displaced && c.deadline.IsZero() &&
+		radioRemaining(c.uncertainUntil) <= 0 && (c.modem.rechecks >= modemRecheckLimit || p.Attempts >= cardAutoRestores)
+}
+
+func (c *radioTrialController) finishExternal(ctx context.Context) radioLockStatus {
+	c.modem.externalReview = ""
+	p := c.trial
+	interrupted := func() radioLockStatus {
+		c.modem.detail = "未能再次核实原卡与策略，保留恢复记录。请在本机核对后再试。"
+		return c.lockStatus()
+	}
+	if !c.canFinishExternal() || !c.ownsRecord() {
+		return interrupted()
+	}
+	for i := 0; i < 2; i++ {
+		if i > 0 && !waitLockReadback(ctx) {
+			return interrupted()
+		}
+		m, why := c.modemCard(ctx, p, false)
+		if why != "" {
+			return interrupted()
+		}
+		v := c.observeLock(ctx, p, m)
+		if v.why != "" || v.snapshot == nil || !p.Modem.QMI.Base.Same(*v.snapshot) ||
+			!v.original || v.emptyNR || ctx.Err() != nil {
+			return interrupted()
+		}
+	}
+	return c.finishLock("ended_external", "已按你的核对结果停止本次恢复。未下发指令，HNC 无法确认已解锁。")
+}
+
 func (c *radioTrialController) restoreLock(manual bool) radioLockStatus {
+	c.modem.externalReview = ""
 	c.deadline = time.Time{}
 	p := c.trial
 	if p == nil || p.Modem == nil || c.loadFailed || !c.ownsRecord() {
@@ -418,6 +462,12 @@ func (c *radioTrialController) restoreLock(manual bool) radioLockStatus {
 	}
 	if q := p.Modem.QMI; q != nil && q.AckTrial71 && !v.emptyNR {
 		if !p.Modem.ClearAck {
+			if c.canFinishExternal() && sameCards(m, again) && again.frame.peerOK(p) &&
+				radioComparable(again.frame.slots[p.Slot-1].mask) == radioComparable(p.Before) &&
+				q.Base.Same(*v.snapshot) && q.Base.Same(*w.snapshot) {
+				c.modem.externalReview = radioChallenge()
+				return pause("自动核对已结束。基带仍仅有回执，未能证实解除。请先通过独立的厂商工具核对。")
+			}
 			return pause("5G 查询仅有回执，未核实本次目标和撤销回执。不会盲目解锁，请核对网络及原有设置。")
 		}
 		return c.retainWithdrawal(v.other || w.other || !sameCards(m, again) || !again.frame.peerOK(p) ||
@@ -474,12 +524,12 @@ func (c *radioTrialController) monitorLock() time.Duration {
 	if left := radioRemaining(c.uncertainUntil); left > 0 {
 		return min(left, 5*time.Second)
 	}
-	if c.modem.blocked && c.modem.rechecks >= 6 && c.trial.Attempts < cardAutoRestores {
+	if c.modem.blocked && c.modem.rechecks >= modemRecheckLimit && c.trial.Attempts < cardAutoRestores {
 		// A long call or first unlock can legitimately outlast the quick
 		// recovery window. Check the Android guard only, no modem polling.
 		return 5 * time.Minute
 	}
-	if c.trial.Attempts >= cardAutoRestores || c.modem.rechecks >= 6 {
+	if c.trial.Attempts >= cardAutoRestores || c.modem.rechecks >= modemRecheckLimit {
 		return 0
 	}
 	c.modem.rechecks++

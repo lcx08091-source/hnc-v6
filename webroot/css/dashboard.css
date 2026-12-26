@@ -576,7 +576,8 @@
 .sheet .radio-guide small,.sheet #radio-lock-android small {
   display:block;margin-top:2px;font:450 12px/1.45 var(--font);color:var(--subtle)
 }
-.sheet .radio-guide:disabled,.sheet #radio-lock-apply[aria-disabled=true] {opacity:.55}
+.sheet .radio-guide:disabled,.sheet #radio-lock-apply[aria-disabled=true],
+.sheet #radio-lock-finish-external[aria-disabled=true] {opacity:.55}
 .sheet .radio-current-head {
   display:flex;align-items:baseline;justify-content:space-between;flex-wrap:wrap;gap:4px 8px;margin-top:12px;
   color:var(--text-1);font:500 15px/1.45 var(--font)
@@ -593,7 +594,8 @@
   display:flex;align-items:center;gap:9px;min-height:44px;margin-top:8px;padding-top:8px;
   border-top:1px solid var(--hairline);cursor:pointer
 }
-.sheet #radio-lock-accept {flex:none;margin:0;width:20px;height:20px;accent-color:var(--ink-brand)}
+.sheet #radio-lock-accept,.sheet #radio-lock-external-check {flex:none;margin:0;width:20px;height:20px;accent-color:var(--ink-brand)}
+.sheet #radio-lock-external {margin-top:8px}
 .sheet .radio-band-head {margin:-7px 0 2px;display:flex;align-items:center;gap:4px;font:500 13px/1.4 var(--font);color:var(--ui-muted)}
 .sheet .radio-band-head span {flex:1}
 .sheet .radio-editor .radio-bands button {position:relative;text-align:center;color:var(--text-1);font-variant-numeric:tabular-nums}

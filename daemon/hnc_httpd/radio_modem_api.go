@@ -65,32 +65,33 @@ func (r radioLockRequest) valid() bool {
 		case "lte_pci", "nr_pci":
 			return r.Bands == nil && r.Band != nil && r.Channel != nil && r.PCI != nil
 		}
-	case "restore", "extend":
+	case "restore", "extend", "finish_external":
 		return plain && r.Slot == 0 && len(r.Token) == 32 && r.Backend == ""
 	}
 	return false
 }
 
 type radioLockStatus struct {
-	Notice       string                   `json:"notice,omitempty"`
-	State        string                   `json:"state"`
-	Detail       string                   `json:"detail"`
-	Backend      string                   `json:"backend,omitempty"`
-	Slot         int                      `json:"slot,omitempty"`
-	Family       string                   `json:"family,omitempty"`
-	Token        string                   `json:"token,omitempty"`
-	Seconds      int                      `json:"seconds,omitempty"`
-	CanExtend    bool                     `json:"can_extend,omitempty"`
-	Options      *qmibands.ControlOptions `json:"options,omitempty"`
-	Ranges       *rangeOptions            `json:"ranges,omitempty"`
-	Targets      *qmibands.TargetOptions  `json:"targets,omitempty"`
-	CanMeasure   bool                     `json:"can_measure,omitempty"`
-	ReceiptOnly  bool                     `json:"receipt_only,omitempty"`
-	Sample       string                   `json:"sample,omitempty"`
-	RAT          string                   `json:"rat,omitempty"`
-	ServiceMatch bool                     `json:"service_match,omitempty"`
-	CanReadRF    bool                     `json:"can_read_rf,omitempty"`
-	RF           *qmibands.RFBands        `json:"rf,omitempty"`
+	Notice         string                   `json:"notice,omitempty"`
+	ExternalReview string                   `json:"external_review,omitempty"`
+	State          string                   `json:"state"`
+	Detail         string                   `json:"detail"`
+	Backend        string                   `json:"backend,omitempty"`
+	Slot           int                      `json:"slot,omitempty"`
+	Family         string                   `json:"family,omitempty"`
+	Token          string                   `json:"token,omitempty"`
+	Seconds        int                      `json:"seconds,omitempty"`
+	CanExtend      bool                     `json:"can_extend,omitempty"`
+	Options        *qmibands.ControlOptions `json:"options,omitempty"`
+	Ranges         *rangeOptions            `json:"ranges,omitempty"`
+	Targets        *qmibands.TargetOptions  `json:"targets,omitempty"`
+	CanMeasure     bool                     `json:"can_measure,omitempty"`
+	ReceiptOnly    bool                     `json:"receipt_only,omitempty"`
+	Sample         string                   `json:"sample,omitempty"`
+	RAT            string                   `json:"rat,omitempty"`
+	ServiceMatch   bool                     `json:"service_match,omitempty"`
+	CanReadRF      bool                     `json:"can_read_rf,omitempty"`
+	RF             *qmibands.RFBands        `json:"rf,omitempty"`
 }
 
 func (s *server) apiRadioLock(w http.ResponseWriter, r *http.Request) {
@@ -153,6 +154,12 @@ func (s *server) changeRadioLock(w http.ResponseWriter, r *http.Request) {
 	defer done()
 	var v radioLockStatus
 	switch req.Op {
+	case "finish_external":
+		if req.Token != c.modem.externalReview || !c.canFinishExternal() {
+			reject(409, "核对条件已变化，请重新查看恢复记录。")
+			return
+		}
+		v = c.finishExternal(ctx)
 	case "acknowledge":
 		if c.notice == nil || c.trial != nil || req.Notice != c.noticeID {
 			reject(409, "提醒已变化，请重新查看。")
@@ -238,6 +245,8 @@ func (s *server) changeRadioLock(w http.ResponseWriter, r *http.Request) {
 	// an unverified write, including a lost reply followed by rollback.
 	ok := true
 	switch req.Op {
+	case "finish_external":
+		ok = v.State == "ended_external"
 	case "serving":
 		ok = v.State == "measured"
 	case "observe":

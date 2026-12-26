@@ -831,6 +831,66 @@
         if (live()) status.textContent = '无法确认提醒是否已关闭，请刷新偏好。';
       }).then(function () { if (!env.closed()) env.end(); });
     }
+    // Only the controller can determine whether its recovery attempts
+    // are exhausted. A normal restore ticket never authorizes this exit.
+    function canFinishExternal(v) {
+      return v && v.state === 'recovering' && v.backend === 'qmi' && validSlot(v.slot) &&
+        v.receipt_only === true && (v.family === 'nr_pci' || v.family === 'nr_channel') &&
+        validToken(v) && validKey(v.external_review) && v.external_review !== v.token &&
+        !v.can_extend && !v.notice && !v.sample;
+    }
+    function externalControls() {
+      box.insertAdjacentHTML('beforeend', '<details class="radio-lock" id="radio-lock-external">' +
+        '<summary>我已通过其他方式恢复</summary>' +
+        '<div class="radio-caution"><strong>' + ico('warn') + '仅停止本机恢复</strong>' +
+        note('未确认时请保留记录，停止后不再重试。') +
+        '<label><input id="radio-lock-external-check" type="checkbox" autocomplete="off">' +
+        '<span>我已用厂商工具独立确认此卡已恢复，理解停止恢复不能解锁。</span></label></div>' +
+        group(action('finish-external','停止本机恢复')) + '</details>');
+      var section = $('#radio-lock-external'), check = $('#radio-lock-external-check');
+      var finish = $('#radio-lock-finish-external');
+      function sync() {
+        if (!section.open) check.checked = false;
+        finish.disabled = !check.checked || env.busy();
+        finish.setAttribute('aria-disabled', String(!check.checked));
+      }
+      check.checked = false;
+      check.onchange = section.ontoggle = sync;
+      sync();
+    }
+    function finishExternal() {
+      var prior = active, section = $('#radio-lock-external'), check = $('#radio-lock-external-check');
+      if (!canFinishExternal(prior) || !section || !section.open || !check || !check.checked ||
+          env.busy() || env.closed() || document.hidden || hncControlBlocked()) return;
+      reset();
+      var seq = epoch;
+      env.begin(false);
+      env.invalidate(false, '请刷新偏好核对本机恢复状态。');
+      box.hidden = false;
+      box.innerHTML = title('') + '<div class="note" role="status">正在核对本机恢复记录…</div>';
+      $('#radio-pref').parentNode.scrollIntoView({block:'nearest'});
+      function live() { return seq === epoch && !document.hidden && !env.closed(); }
+      env.post('lock', {op:'finish_external',token:prior.external_review}, {maxTime:36,timeout:39000}).then(function (r) {
+        if (!live()) return;
+        var v = r && r.lock;
+        if (!v || r.ok !== true || v.state !== 'ended_external' || v.token || v.external_review || v.notice ||
+            typeof v.detail !== 'string' || !v.detail.trim()) invalid();
+        reset();
+        env.invalidate(false, v.detail);
+      }).catch(function (e) {
+        if (!live()) return;
+        var v = e && e.status === 409 && e.body && e.body.lock;
+        // A refusal can refresh the ordinary restore ticket. Never reuse
+        // the extra challenge or offer it again without an explicit read.
+        if (v && v.state === 'recovering' && v.slot === prior.slot && v.family === prior.family &&
+            v.backend === 'qmi' && validToken(v) && typeof v.detail === 'string') {
+          result(Object.assign({}, v, {external_review:null, detail:'本机恢复尚未停止。' + v.detail}));
+        } else {
+          reset();
+          env.invalidate(false, '无法确认本机恢复是否已停止，请刷新偏好核对。');
+        }
+      }).then(function () { if (!env.closed()) env.end(); });
+    }
     function result(v) {
       clearTimeout(sampleExpiry); clearInterval(timer); measured = active = offer = intent = null;
       if (v && v.state === 'unconfirmed') { showNotice(v, true); return; }
@@ -847,6 +907,7 @@
           '<div class="note" id="radio-lock-left" role="status"></div>' +
           group((v.state === 'trial' && v.can_extend === true && !v.receipt_only ? action('extend','延至 30 分钟') : action('state','刷新记录')) +
             action('restore','立即恢复',true));
+        if (canFinishExternal(v)) externalControls();
         if (v.state === 'trial') {
           var end = Date.now() + v.seconds * 1000;
           function tick() {
@@ -921,6 +982,8 @@
         b.setAttribute('aria-pressed', String(!selected)); describe();
       } else if (op === 'acknowledge' && trusted) {
         acknowledge();
+      } else if (op === 'finish-external' && trusted && b.getAttribute('aria-disabled') === 'false') {
+        finishExternal();
       } else if (op === 'observe' || op === 'serving') {
         readLock(op);
       } else if (op === 'current-channel' || op === 'current-pci') {

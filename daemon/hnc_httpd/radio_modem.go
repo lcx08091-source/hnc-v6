@@ -39,6 +39,7 @@ type modemSession struct {
 	serviceMatch                  bool
 	blocked                       bool
 	rechecks                      int
+	externalReview                string // transient, only after exhausted and inconclusive recovery
 	offer                         modemOffer
 	nextProbe, nextRanges, nextRF time.Time
 	last                          radioLockStatus

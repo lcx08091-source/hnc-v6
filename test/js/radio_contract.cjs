@@ -264,6 +264,14 @@ func TestWebUIRadioContract(t *testing.T) {
 			if c.trial==nil||c.trial.Modem==nil {t.Fatal("no modem trial")}
 			c.deadline=time.Time{}
 			c.monitorLock()
+		case "dropClearReply":
+			rig.dropAck=true
+		case "checkClear":
+			rig.dropAck=false
+			c:=owner.radioTrial
+			for i:=0; i<=modemRecheckLimit; i++ {
+				if c.monitorLock()==0 {break}
+			}
 		case "modemRig","nasLTE","nasNR","nasD7","rfOff","rfMany","servingAck","servingLTE","servingDown","servingOnly","rangeRisk":
 			rig=testModem(t)
 			if in.Op=="servingAck" || in.Op=="servingLTE" || in.Op=="servingOnly" {
@@ -343,7 +351,7 @@ func TestWebUIRadioContract(t *testing.T) {
 
 async function verify(page, html, call, guided) {
   const base='http://localhost', prefix='/api/radio/', errors=[], events=[];
-  let mode='', remote=false, hold, release, drop=false;
+  let mode='', remote=false, hold, release, drop=false, externalFields, externalFailure;
   page.setDefaultTimeout(8000);
   page.on('pageerror',e=>errors.push(String(e)));
   await page.route('**/*',async route=>{
@@ -362,6 +370,17 @@ async function verify(page, html, call, guided) {
     event.op=event.input.op || path.slice(prefix.length);
     events.push(event);
     if (hold && event.op===hold.op) await hold.until;
+    if (externalFields && event.op==='state' && data.status===200) {
+      const response=JSON.parse(data.body);
+      Object.assign(response.preference.lock,externalFields);
+      data.body=JSON.stringify(response);
+    }
+    // Only corrupt a refused, stale challenge. The success path below
+    // uses the real controller with the original challenge.
+    if (externalFailure && event.op==='finish_external' && data.status===409) {
+      data.status=externalFailure.state==='recovering'?409:200;
+      data.body=JSON.stringify({ok:data.status===200,lock:externalFailure});
+    }
     if (drop && (event.op==='disable_nr' || event.op==='apply')) {
       drop=false;
       return route.abort();
@@ -1577,7 +1596,7 @@ async function verify(page, html, call, guided) {
         for (const theme of ['light','dark']) {
           for (const [style,glass] of [['apple','liquid'],['apple','frosted'],['alpha2'],['cyber'],[null]]) {
             set([style,glass,theme]);
-            for (const node of [el,...el.querySelectorAll('button,select,.radio-caution label')]) {
+            for (const node of [el,...el.querySelectorAll('button,select,summary,.radio-caution label')]) {
               if (!node.getClientRects().length) continue;
               const r=node.getBoundingClientRect();
               if (node.scrollWidth>node.clientWidth+1 || r.left<0 || r.right>innerWidth || r.width<44 || r.height<44)
@@ -1845,6 +1864,106 @@ async function verify(page, html, call, guided) {
       assert.equal(JSON.parse(latest().body).lock.state,'restored');
     }
     console.log('PASS 当前 5G 单频点与 4G 频点 + PCI，核对和试用均只传凭据，丢失回执不重发');
+
+    // Lose only the simulated modem's CLEAR reply. A recovering token
+    // alone cannot offer manual closure while rechecks are outstanding.
+    const lost=await probeData('servingAck');
+    await guidedReview(await guidedRead(lost,'nr',true),'nr_pci',true);
+    await button('lock-accept').check();
+    await tap('lock-apply');
+    await call('dropClearReply');
+    await tap('lock-restore');
+    assert.equal(latest().status,409);
+    assert.equal(JSON.parse(latest().body).lock.state,'recovering');
+    const section=button('lock-external'), summary=section.locator('summary');
+    const agreed=button('lock-external-check'), stop=button('lock-finish-external');
+    assert.equal(await section.count(),0);
+    assert.equal(latest().lockWrites,2);
+    const afterClear=events.length;
+    await call('checkClear');
+    await tap('lock-state');
+    const exhausted=JSON.parse(latest().body).lock;
+    assert.equal(exhausted.state,'recovering');
+    assert.equal(exhausted.receipt_only,true);
+    assert.match(exhausted.external_review,/^[a-f0-9]{32}$/);
+    assert.notEqual(exhausted.token,exhausted.external_review);
+    assert(await summary.isVisible());
+    assert(!await stop.isVisible());
+    for (externalFields of [{external_review:undefined},{external_review:'invalid'},{external_review:exhausted.token},
+      {token:undefined},{receipt_only:false},{backend:'android'},{family:'lte_pci'},{state:'trial',seconds:60}]) {
+      await tap('state');
+      assert.equal(await section.count(),0);
+    }
+    const reveal=async fields=>{
+      externalFields=fields;
+      await tap('state');
+      externalFields=undefined;
+      assert(await summary.isVisible());
+      assert(!await stop.isVisible());
+      assert(await button('lock-restore').isVisible());
+      assert.doesNotMatch(await panel.innerHTML(),/[a-f0-9]{32}/);
+      await summary.tap();
+      assert.match(await limits.innerText(),/厂商工具.*不能解锁/);
+      assert(!await agreed.isChecked());
+      assert(await stop.isDisabled());
+    };
+    await reveal({family:'nr_channel'});
+    await agreed.check();
+    assert(await stop.isEnabled());
+    await summary.tap();
+    await summary.tap();
+    assert(!await agreed.isChecked());
+    await page.evaluate(()=>window.dispatchEvent(new Event('pagehide')));
+    assert(await limits.isHidden());
+    assert(ops(afterClear).every(op=>op==='state'));
+    const expired=(exhausted.external_review[0]==='0'?'1':'0')+exhausted.external_review.slice(1);
+    for (externalFailure of [undefined,exhausted,{state:'ended_external',token:exhausted.token,detail:'无效结果'},
+      {state:'ended_external'}]) {
+      await reveal({external_review:expired});
+      await agreed.check();
+      const start=events.length;
+      await tap('lock-finish-external');
+      assert.deepEqual(ops(start),['finish_external']);
+      assert.equal(latest().status,409);
+      assert.deepEqual(latest().input,{op:'finish_external',token:expired});
+      assert.equal(await section.count(),0);
+      assert.doesNotMatch(await panel.innerText(),/无效结果/);
+      if (externalFailure===exhausted) assert(await button('lock-restore').isVisible());
+      else assert.match(await pref.innerText(),/请刷新偏好/);
+    }
+    externalFailure=undefined;
+    for (const background of [true,false]) {
+      await reveal(background?{external_review:expired}:undefined);
+      await fitsThemes();
+      if (!background) await snapshot(process.env.HNC_EXTERNAL_SCREEN);
+      const start=events.length;
+      await agreed.check();
+      await stop.evaluate(el=>el.click());
+      assert.deepEqual(ops(start),[]); // Require a trusted button tap too.
+      hold={op:'finish_external',until:new Promise(r=>{release=r;})};
+      try {
+        await Promise.all([page.waitForRequest(base+prefix+'lock'),stop.tap()]);
+        assert.equal(await section.count(),0);
+        assert(await button('state').isDisabled());
+        if (background) await page.evaluate(()=>window.dispatchEvent(new Event('pagehide')));
+      } finally { release(); hold=null; }
+      await idle();
+      assert.deepEqual(ops(start),['finish_external']);
+      assert.deepEqual(latest().input,{op:'finish_external',token:background?expired:exhausted.external_review});
+      if (background) {
+        assert(await limits.isHidden());
+        assert.doesNotMatch(await pref.innerText(),/无法确认本机恢复是否已停止/);
+      }
+    }
+    assert.equal(latest().status,200);
+    const ended=JSON.parse(latest().body).lock;
+    assert.equal(ended.state,'ended_external');
+    assert(!ended.token && !ended.external_review);
+    assert((await pref.innerText()).includes(ended.detail));
+    assert.match(await pref.innerText(),/无法确认已解锁/);
+    assert.equal(await panel.getByRole('button',{name:'刷新偏好',exact:true}).count(),1);
+    assert(events.slice(afterClear).every(e=>['state','finish_external'].includes(e.op) && e.lockWrites===2 && e.writes===0));
+    console.log('PASS 撤销回执丢失且自动核对结束后，独立确认、专用凭据、失败重读、迟到回执隔离，结束本机恢复不写基带');
   }
 }
 
