@@ -889,6 +889,14 @@ EOF
     echo "$_streak" > "$_d/rollback.failstreak" 2>/dev/null || true
 
     if [ "$_streak" -ge 6 ] || [ "$_rst" -ge 5 ]; then
+        # 仅有撤销回执时，必须由本机用户核对并关闭提醒。不要每轮都
+        # 停掉仍在监听的管理入口。继续观察；真正停机后仍独立核对记录。
+        if [ "$_httpd_ok" = 1 ] && [ "$_port_ok" = 1 ] &&
+            [ ! -f "$_d/rollback.disabled" ] && [ -d "$_hnc/.prev" ] &&
+            { [ -e "$_d/radio_trial.pending" ] || [ -L "$_d/radio_trial.pending" ]; }; then
+            rb_log "observe: radio review pending, keeping local HTTPD available"
+            return 0
+        fi
         _reason="failstreak=$_streak restarts=$_rst"
         rb_do_rollback "$_hnc" "$_reason" || return 1
         return 9

@@ -41,8 +41,7 @@ fully_stopped() {
     done
     return 0
 }
-ready() {
-    running || return 1
+httpd_healthy() {
     local response
     if command -v curl >/dev/null 2>&1; then
         response=$(curl -q -fsS --noproxy '*' --max-time 2 http://127.0.0.1:8444/api/health 2>/dev/null) || return 1
@@ -53,6 +52,9 @@ ready() {
         case "$response" in 'HTTP/1.'?' 200 '*) ;; *) return 1 ;; esac
     fi
     printf '%s\n' "$response" | grep -q '"status"[[:space:]]*:[[:space:]]*"ok"'
+}
+ready() {
+    running && httpd_healthy
 }
 write_pause() {
     printf '%s\n' "$1" > "$PAUSE_FILE.tmp.$$" && mv -f "$PAUSE_FILE.tmp.$$" "$PAUSE_FILE" ||
@@ -174,6 +176,12 @@ perform_pause() {
 
 if [ "$1" = pause ]; then
     if [ "$(cat "$PAUSE_FILE" 2>/dev/null)" = paused ] && fully_stopped; then reply paused; fi
+    # 保留可用的本机核对入口。看门狗故障时 HTTPD 仍可能正常。
+    # 仅拦截用户主动暂停，不影响恢复失败后的内部清理或离线接手。
+    if { [ -e "$DATA_DIR/radio_trial.pending" ] || [ -L "$DATA_DIR/radio_trial.pending" ]; } &&
+        pidfile_pid_matches "$RUN/httpd.pid" hnc_httpd && httpd_healthy; then
+        reply error '请点「重新检查」返回本机「蜂窝网络」，先核对试用或撤销提醒，再暂停 HNC'
+    fi
     perform_pause
     reply paused
 fi

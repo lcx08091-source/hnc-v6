@@ -22,9 +22,17 @@ _radio_rollback_case() (
     date +%s > "$root/data/rollback.observing"
     echo current > "$root/bin/hnc_applabel.dex"
     echo "$1" > "$root/mode"
+    case "$1" in
+        live)
+            touch "$root/hnc_httpd.up" "$root/hnc_watchdog.up" "$root/port.up"
+            echo 5 > "$root/data/rollback.restarts" ;;
+        no-watchdog) touch "$root/hnc_httpd.up" "$root/port.up" ;;
+        no-port) touch "$root/hnc_httpd.up" ;;
+        no-httpd) touch "$root/port.up" ;;
+    esac
     cat > "$root/stub" <<'STUB'
-pidfile_pid_matches() { return 1; }
-rb_port_listening() { return 1; }
+pidfile_pid_matches() { [ -f "$_hnc/$2.up" ]; }
+rb_port_listening() { [ -f "$_hnc/port.up" ]; }
 rb_stop_core() {
     : > "$_hnc/stopped"
     # 停机过程中才落盘。只在停机前检查会漏掉这条记录。
@@ -54,17 +62,31 @@ STUB
         legacy|missing) rm "$helper" || exit 1 ;;
         linked) mv "$helper" "$root/untrusted" && ln -s "$root/untrusted" "$helper" || exit 1 ;;
     esac
+    observe_radio_fixture() {
+        HNC_RB_STUB="$root/stub" HNC_RB_LOG="$root/log" HNC_TEST_MODE=1 \
+            sh "$HNC_REPO_ROOT/bin/hnc_rollback.sh" observe "$root" >> "$root/output" 2>&1
+    }
+    case "$1" in
+        live|no-watchdog)
+            # 连续两轮达到阈值时，本机仍须能打开提醒。核销后照常回滚。
+            observe_radio_fixture && observe_radio_fixture &&
+                [ ! -e "$root/stopped" ] && [ ! -e "$root/calls" ] &&
+                [ ! -e "$root/.rollback-runtime" ] && [ ! -e "$root/data/rollback.pinned" ] &&
+                [ ! -e "$root/data/rollback.json" ] && [ -f "$root/data/rollback.observing" ] &&
+                [ "$(cat "$marker")" = private-fixture ] && [ "$(cat "$root/data/runtime_version")" = 6029302 ] ||
+                exit 1
+            rm "$marker" || exit 1 ;;
+    esac
     rc=0
-    HNC_RB_STUB="$root/stub" HNC_RB_LOG="$root/log" HNC_TEST_MODE=1 \
-        sh "$HNC_REPO_ROOT/bin/hnc_rollback.sh" observe "$root" > "$root/output" 2>&1 || rc=$?
+    observe_radio_fixture || rc=$?
     [ ! -e "$root/.rollback-runtime" ] && [ -e "$root/stopped" ] || exit 1
     ! grep -q private-fixture "$root/log" "$root/output" || exit 1
     case "$1" in
-        legacy|missing|linked|dangling) [ ! -e "$root/calls" ] || exit 1 ;;
+        legacy|missing|linked|dangling|live|no-watchdog) [ ! -e "$root/calls" ] || exit 1 ;;
         *) [ "$(cat "$root/calls")" = called ] || exit 1 ;;
     esac
     case "$1" in
-        legacy|late)
+        legacy|late|live|no-watchdog)
             [ "$rc" = 9 ] && [ ! -e "$marker" ] && [ "$(cat "$helper")" = legacy ] &&
                 [ "$(cat "$root/data/runtime_version")" = 6020000 ] &&
                 [ "$(cat "$root/data/rollback.pinned")" = 6029302 ] ;;
@@ -77,7 +99,7 @@ STUB
     esac
 )
 
-for _rr_mode in legacy late busy silent false-receipt missing linked dangling; do
+for _rr_mode in legacy late busy silent false-receipt missing linked dangling live no-watchdog no-port no-httpd; do
     test_start "自动回滚保护蜂窝恢复记录 ($_rr_mode)"
     if _radio_rollback_case "$_rr_mode"; then test_pass; else test_fail "未经核对切换运行目录或未保留原记录"; fi
 done
