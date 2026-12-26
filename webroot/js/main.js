@@ -2151,6 +2151,7 @@ document.addEventListener('click', function (e) {
     if (sg.classList.contains('pending')) return;   // 上一次切换还在提交
     // 设备下行校准按提交后的配置回读选中，失败时不能先点亮新值。
     if (k === 'qos-mode' || k === 'qos-scale') { setQos(k === 'qos-mode' ? 'mode' : 'scale', v, q); return; }
+    if (k === 'aqm-mode') { setLeafAqm(v, q); return; }
     if (k === 'pu-ns') { puSave(q, null, v); return; }
     var sgd = ctxDev(q).d; if (sgd && S.busy[sgd.mac] && k !== 'delay-pre' && k !== 'q-act') { toast('这台设备还有操作在进行', 'warn'); return; }
     $$('button', sg).forEach(function (b) { b.classList.toggle('on', b === q); });
@@ -2172,7 +2173,6 @@ document.addEventListener('click', function (e) {
         if (S.page === 'settings') renderSettings(false);
       }).catch(function (e) { toast(errText(e), 'err'); if (S.page === 'settings') renderSettings(false); });
     }
-    else if (k === 'aqm-mode') { busyWhile(q, api.action('tc_leaf_aqm_set', { mode: v })).then(function () { S.aqmMode = v; LS.set('hnc6.aqm', v); toast('默认队列 AQM：' + q.textContent + ' · 之后新设 / 重设的限速生效'); if (S.page === 'settings') renderSettings(false); }).catch(function (e) { toast(errText(e), 'err'); if (S.page === 'settings') renderSettings(false); }); }
     else if (k === 'glass-mode') { if (typeof setGlassMode === 'function') setGlassMode(v); toast(v === 'frosted' ? '已切换：经典毛玻璃（均匀高斯柔雾）' : '已切换：iOS 27 液态玻璃（真光学边缘折射）'); }
     else if (k === 'fxspring') { FX.spring = v; saveFx(); fxRefresh(); }
     else if (k === 'connv') { S.connView = v; paintConnSheet(); }
@@ -3121,9 +3121,10 @@ function invalidateDpiSession(reason) {
   if (typeof paintUpdateNotice === 'function') paintUpdateNotice();
   S.dpiSession = (S.dpiSession || 0) + 1;
   if (typeof syncFeaturePanel === 'function') syncFeaturePanel(false);
+  if (typeof v6InvalidateReads === 'function') v6InvalidateReads();
   // 测量和二次确认只属于当前连接。复用退出时的清空、取消与迟到回执处理。
   var modal = $('#sheet');
-  if (modal && (modal.dataset.kind === 'radio' || modal.dataset.kind === 'radio-loading')) closeSheet(0);
+  if (modal && (modal.dataset.kind === 'radio' || modal.dataset.kind === 'radio-loading' || modal.dataset.kind === 'v6-host-app')) closeSheet(0);
   stopSignalSheetPoll();
   S.signal = null;
   clearSignalClientHistory();

@@ -973,20 +973,38 @@ func (t *Table) RenderJSON(stats map[string][2]int64, blacklist map[string]bool)
 
 // RenderBoundJSON 仅在归属未变时回放缓存。同步调用者传 nil 时直接使用给定统计。
 func (t *Table) RenderBoundJSON(stats map[string][2]int64, blacklist map[string]bool, owners StatsOwners) []byte {
+	return t.renderJSON(stats, blacklist, owners, false)
+}
+
+// RenderObservedJSON 供看门狗写盘。首次采样失败或设备换址后无法复用旧样本时，
+// 仍发布设备信息，但省略未知计数，避免下游将其当成真实的零点。
+func (t *Table) RenderObservedJSON(stats map[string][2]int64, blacklist map[string]bool, owners StatsOwners) []byte {
+	return t.renderJSON(stats, blacklist, owners, true)
+}
+
+func (t *Table) renderJSON(stats map[string][2]int64, blacklist map[string]bool, owners StatsOwners, observed bool) []byte {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	out := make(map[string]Device, len(t.devs))
+	type unmeasured struct {
+		Device
+		RX *int64 `json:"rx_bytes,omitempty"`
+		TX *int64 `json:"tx_bytes,omitempty"`
+	}
+	out := make(map[string]any, len(t.devs))
 	for mac, d := range t.devs {
 		c := d.Device
 		_, present := t.cands[mac][c.IP]
 		sameOwner := present && owners[c.IP] == (statsOwner{entry: d, epoch: d.bindingEpoch})
-		if s, ok := stats[c.IP]; ok && c.IP != "" && (owners == nil || sameOwner) {
-			c.RXBytes, c.TXBytes = s[0], s[1]
-		}
 		if blacklist[mac] {
 			c.Status = "blocked"
 		} else {
 			c.Status = "allowed"
+		}
+		if s, ok := stats[c.IP]; ok && c.IP != "" && (sameOwner || !observed && owners == nil) {
+			c.RXBytes, c.TXBytes = s[0], s[1]
+		} else if observed {
+			out[mac] = unmeasured{Device: c}
+			continue
 		}
 		out[mac] = c
 	}

@@ -1008,19 +1008,8 @@ func qdiscProbeSupportsFQ(b []byte) bool {
 var errGlobalShaperNeedIFBInit = errors.New("TuneGlobalShaperNative: ifb0 not initialized while uplink shaping requested")
 
 func systemSupportsIFB(hncDir string) bool {
-	b, err := readRuntimeCapabilities(hncDir)
-	if err != nil {
-		return true
-	}
-	var caps struct {
-		IFB    *bool  `json:"ifb_supported"`
-		Uplink *bool  `json:"uplink_supported"`
-		Mode   string `json:"uplink_mode"`
-	}
-	if json.Unmarshal(b, &caps) != nil {
-		return true
-	}
-	return (caps.IFB == nil || *caps.IFB) && (caps.Uplink == nil || *caps.Uplink) && caps.Mode != "police"
+	caps, _ := readRuntimeCapabilities(hncDir)
+	return caps["ifb_supported"] != false && caps["uplink_supported"] != false && caps["uplink_mode"] != "police"
 }
 
 // TuneGlobalShaperNative 通过长连接 AF_NETLINK RTM_NEWTCLASS 原地更新下行热点口与 ifb0 的根类 1:1 带宽 (< 0.2ms, 0 子进程)。
@@ -1730,6 +1719,35 @@ func resolveDataplaneSystemBin(name string) string {
 	return ""
 }
 
+func normalizeTCLeafAQM(raw string) string {
+	v := strings.ToLower(strings.TrimSpace(raw))
+	if idx := strings.IndexAny(v, "\r\n"); idx >= 0 {
+		v = strings.TrimSpace(v[:idx])
+	}
+	switch v {
+	case "on", "true", "1", "yes":
+		return "on"
+	case "off", "false", "0", "no", "netem":
+		return "off"
+	case "auto":
+		return "auto"
+	default:
+		return ""
+	}
+}
+
+func tcLeafAQMOverride(hncDir string) string {
+	b, _ := readOffloadSnapshot(filepath.Join(hncDir, "run", "tc_leaf_aqm"), 1024)
+	return normalizeTCLeafAQM(string(b))
+}
+
+func configuredTCLeafAQM(root map[string]any) string {
+	if mode := normalizeTCLeafAQM(fmt.Sprint(root["tc_leaf_aqm"])); mode != "" {
+		return mode
+	}
+	return "auto"
+}
+
 // readTCLeafAQMMode 与 bin/tc_manager.sh 的 leaf_aqm_mode 严格同源:
 // 优先读取 <hncDir>/run/tc_leaf_aqm 首行, 其次回退 rules.json 顶层 tc_leaf_aqm (auto|on|off)。
 func readTCLeafAQMMode(hncDir string) string {
@@ -1740,36 +1758,12 @@ func readTCLeafAQMMode(hncDir string) string {
 	if hncDir == "" {
 		return "auto"
 	}
-	normalize := func(raw string) (string, bool) {
-		v := strings.ToLower(strings.TrimSpace(raw))
-		if idx := strings.IndexAny(v, "\r\n"); idx >= 0 {
-			v = strings.TrimSpace(v[:idx])
-		}
-		switch v {
-		case "on", "true", "1", "yes":
-			return "on", true
-		case "off", "false", "0", "no", "netem":
-			return "off", true
-		case "auto":
-			return "auto", true
-		default:
-			return "", false
-		}
-	}
-	if b, _ := readOffloadSnapshot(filepath.Join(hncDir, "run", "tc_leaf_aqm"), 1024); len(b) > 0 {
-		if m, ok := normalize(string(b)); ok {
-			return m
-		}
+	if mode := tcLeafAQMOverride(hncDir); mode != "" {
+		return mode
 	}
 	// TC 锁内仅读取当前规则快照。禁止在此触发配置自动恢复或再次跟随原路径。
-	if root, err := readControlRules(hncDir, nil); err == nil {
-		if val, ok := root["tc_leaf_aqm"]; ok && val != nil {
-			if mode, valid := normalize(fmt.Sprint(val)); valid {
-				return mode
-			}
-		}
-	}
-	return "auto"
+	root, _ := readControlRules(hncDir, nil)
+	return configuredTCLeafAQM(root)
 }
 
 func swapBatchLeafToScaledPfifoIfOff(msgs [][]byte, ifindex int, parent, leafHandle uint32, rateBps uint64, aqmMode string) [][]byte {

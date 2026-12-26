@@ -221,6 +221,7 @@ V6_MAX_ADDRS=${HNC_V6_MAX_ADDRS:-16}
 V6_LOCK="$HNC_DIR/run/v6_sync.lock"
 V6_NEIGH_IFACE=""
 V6_PARTIAL=0
+unset V6_POLICE_DUMP V6_POLICE_ELIGIBLE
 
 # 单调秒: /proc/uptime(CLOCK_BOOTTIME, 不受墙钟跳变影响)。run/v6 开机即清
 # (post-fs-data.sh), 快照里的时间戳不需要跨重启可比。测试可用 HNC_V6_NOW 注入。
@@ -575,6 +576,50 @@ v6_native_leaf() {
     tc_ifindex "$iface" "$idx" && tc_ifindex "$IFB_IFACE" "$ifb" && tc_lock_verify
 }
 
+# 只有上行明确降级到 police、且首个实时 IPv6 地址出现，才需要
+# 补装没有旧凭据的限速。一个同步批次只读一次能力和候选表。
+v6_police_candidates() {
+    local iface=$1 idx=$2 caps rows
+    [ -r "$HNC_DIR/bin/hnc_capability_read.sh" ] || return 0
+    . "$HNC_DIR/bin/hnc_capability_read.sh" || return 1
+    caps=$(hnc_cap_read "$iface" "$idx" 0 tc) || return 0
+    set -- $caps
+    [ "$1" = true ] && [ "$4" = police ] || return 0
+    rows=$(sh "$HNC_DIR/bin/tc_restore_plan.sh" "$iface" --repairs-app) || return 1
+    printf '%s\n' "$rows" | awk '$1=="repair" && $6+0>0 && $8==1 && $9==0 {printf " %s/%s ",$2,$3}'
+}
+
+# 入口不能沿用转给另一设备或仅在宽限期的源地址。对比时用所有实时
+# 地址，不受下行选择器容量或另一台设备溢出的影响。
+v6_sync_police() {
+    local iface=$1 idx=$2 cid=$3 mid=$4 mac=$5 live=$6 rows marker dump
+    marker="$HNC_DIR/run/tc_police_$iface.$idx.$cid"
+    if [ ! -f "$marker" ]; then
+        [ "$8" = 0 ] && [ -s "$HNC_DIR/run/capabilities.json" ] || return 0
+        case "$live" in "1 "*|"2 "*) ;; *) return 0 ;; esac
+        if [ -z "${V6_POLICE_ELIGIBLE+x}" ]; then
+            rows=$(v6_police_candidates "$iface" "$idx") || return 1
+            V6_POLICE_ELIGIBLE=$rows
+        fi
+        case "$V6_POLICE_ELIGIBLE" in *" $mac/$mid "*) ;; *) return 0 ;; esac
+    else
+        if [ -z "${V6_POLICE_DUMP+x}" ]; then
+            dump=$(tc_ingress_rules "$iface") || return 1
+            V6_POLICE_DUMP=$dump
+        fi
+        rows=$(tc_police_rows "$cid" "$marker" "$V6_POLICE_DUMP") || return 1
+        if [ "$7" = 8 ]; then live=$(v6_merge "$mac" "" 0 all_live) || return 1; fi
+        if printf '%s\n' "$rows" | awk -v live="$live" '
+            BEGIN{n=split(live,v,"\n"); for(i=1;i<=n;i++)if(split(v[i],a," ")==4 && a[1]>0)want["/" a[4]]=1}
+            $2=="ipv6" && $3=="u32"{k="/" $4; if(!(k in want))bad=1;delete want[k]}
+            END{for(k in want)bad=1;exit bad+0}'; then
+            return 0
+        fi
+    fi
+    tc_lock_verify && tc_ifindex "$iface" "$idx" &&
+        sh "$HNC_DIR/bin/tc_manager.sh" set_uplink_police "$iface" "$mid" --refresh "$idx" "$mac" >> "$LOG" 2>&1
+}
+
 sync_one() {
     local mac=$1 iface=$2 expect=${3:-} require=${4:-} snap mid cid idx ifb ing=0
     local prev_mark prev_idx prev_ifb prev_ap prev_iface prev_list now merged targets header apidx ifb_now merge_rc=0
@@ -652,6 +697,9 @@ sync_one() {
         v6_retire "$mac" "${prev_iface:-$iface}" "$prev_mark" "$prev_idx" "$prev_ifb" || return 1
     elif [ -n "$prev_iface" ] && [ "$prev_iface" != "$iface" ]; then
         v6_clear_direction "$prev_iface" "$prev_idx" "$cid" || return 1
+    fi
+    if [ "${_HNC_TC_PARENT:-}" = 0 ] && [ "$_cmd" != sync_target ]; then
+        v6_sync_police "$iface" "$apidx" "$cid" "$mid" "$mac" "$merged" "$merge_rc" "$ifb" || return 1
     fi
     v6_commit_filters "$iface" "$idx" "$cid" "$targets" &&
         v6_commit_filters "$IFB_IFACE" "$ifb" "$cid" "$targets" &&

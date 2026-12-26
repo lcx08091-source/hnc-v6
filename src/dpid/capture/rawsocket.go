@@ -532,6 +532,10 @@ func (h *Handle) dispatchCapturedPacket(pktLen int, linkType int, onEvent func(E
 	}
 	switch res {
 	case ParseOK:
+		// cBPF 已在截取前验证 IP 长度。仅校正样本计数，解析与录制仍以实收字节为界。
+		if h.openedNative && ev.capTrunc {
+			ev.Bytes = int(ev.declaredBytes)
+		}
 		switch ev.Kind {
 		case EventDNS:
 			h.stats.dns.Add(1)

@@ -69,7 +69,7 @@ fi
 [ ! -f "$base.$1-ignore" ] || exit 0
 if [ "$1" = filter ]; then
     args=$*
-    proto="" pref="" fh="" flow="" address="" action="" rate="" kind="" direction=""
+    proto="" pref="" fh="" flow="" address="" action="" rate="" police_idx="" kind="" direction=""
     last=""
     for v in "$@"; do
         case "$last" in
@@ -79,6 +79,7 @@ if [ "$1" = filter ]; then
             flowid|classid) flow=$v ;;
             src|dst) address=${v%/*}; direction=$last ;;
             rate) rate=$v ;;
+            index) police_idx=$v ;;
         esac
         case "$v" in u32|fw|matchall) kind=$v ;; police) action=police ;; esac
         last=$v
@@ -138,8 +139,28 @@ if [ "$1" = filter ]; then
                 fi
             fi
             if [ "$action" = police ]; then
+                # tc 未指定动作编号时创建独立令牌桶。引用已有编号时使用原速率。
+                if [ -n "$police_idx" ]; then
+                    id=$(printf "0x%x" "$police_idx")
+                    rate=$(awk -v id="$id" '$1=="police" && $2==id{print $4;exit}' "$path")
+                    [ -n "$rate" ] || exit 2
+                fi
+                if [ -z "$police_idx" ] || [ -f "$base.split-actions" ]; then
+                    police_idx=10
+                    if [ -f "$base.police-seq" ]; then police_idx=$(cat "$base.police-seq"); fi
+                    echo $((police_idx+1)) > "$base.police-seq"
+                fi
                 [ ! -f "$base.wrong-rate" ] || rate=1000Kbit
-                echo " police 0x1 rate $rate burst 64Kb mtu 64Kb action drop overhead 0b" >> "$path"
+                echo " police $(printf "0x%x" "$police_idx") rate $rate burst 64Kb mtu 64Kb action drop overhead 0b" >> "$path"
+                if [ "$proto $kind" = "ip u32" ] && [ -f "$base.cut-first" ]; then
+                    owner="$HNC_DIR/run/tc_police_$dev.$(cat "$HNC_SYS_NET/$dev/ifindex").$cid"
+                    if [ -e "$owner" ]; then cp "$owner" "$base.cut-first.marker" || exit 2; fi
+                    cp "$path" "$base.cut-first.ingress" || exit 2
+                fi
+                if [ "$proto $kind" = "ipv6 u32" ] && [ -f "$base.cut" ]; then
+                    cp "$HNC_DIR/run/tc_police_$dev.$(cat "$HNC_SYS_NET/$dev/ifindex").$cid" "$base.cut.marker" || exit 2
+                    cp "$path" "$base.cut.ingress" || exit 2
+                fi
             fi
             exit 0 ;;
         esac

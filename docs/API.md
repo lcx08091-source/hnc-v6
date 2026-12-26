@@ -246,9 +246,9 @@ RC3 对没有逐行 `last_seen` 的旧设备表使用 90 秒在线窗口。文�
 | `bl_add` | `mac` | 小写 MAC + 受保护 MAC 检查 | `apply_device_rule.sh bl_add <mac>` | `"blacklisted"` |
 | `bl_del` | `mac` | 小写 MAC | `apply_device_rule.sh bl_del <mac>` | `"removed from blacklist"` |
 | `delay_set` | `mac`、`delay_ms`、`jitter_ms`、`loss_pct` | 真实设备的延迟为 0–10000 整数毫秒，抖动为 0–5000 整数毫秒，丢包为 0–100 的十进制百分比。三个数值全为零时按清除处理 | 检查父类占用、HTB 和 netem 能力，锁内核对当前设备与接口，按方向设置并读回，再保存目标 | 延迟为往返增量，双向平分，奇数多出的 1 ms 给下行。抖动、丢包率按方向设置。核对 `steps.down` 和 `steps.up`。仅下行时承担全部延迟，返回 `partial`，上行显示 `unsupported` |
-| `delay_clear` | `mac` | 无标记时仍清零已保存的弱网参数 | 有限速、SQM 或应用子队列时保留父类，核验弱网解除并按需重挂 SQM。没有其他使用者时再核对移除及解除打标 | 完成为 `applied`。弱网解除但 SQM 仅恢复下行时，整体为 `partial`，`steps.delay=verified`、`steps.sqm=partial`、`steps.up=unsupported` |
+| `delay_clear` | `mac` | 无标记时仍清零已保存的弱网参数 | 有限速、SQM 或应用子队列时保留父类，核验弱网解除并按需重挂 SQM。没有其他使用者时再核对移除及解除打标 | 完成为 `applied`。弱网解除但 SQM 仅恢复下行时，整体为 `partial`，`steps.delay=verified`、`steps.sqm=partial`、`steps.up=unsupported`。若 SQM 全部不受支持，返回 `partial`、`steps.delay=verified`、`steps.sqm=unsupported`，保留 SQM 设置，不重新施加弱网 |
 | `rule_sqm` | `mac`、`enabled` | 开启接受 `true/1/on/yes`，关闭接受 `false/0/off/no` 或空值 | 检查应用队列冲突。弱网占用时只保存 SQM 偏好，清除弱网后再启用 | 等待返回 `pending_sync`。实际队列按方向核验，双向确认为 `verified`，仅下行为 `partial` |
-| `device_rename` | `mac`,`name`(可空) | `mac` 接受 `aa:bb…` 或 `aa-bb-…`,大小写均可(保存为小写冒号);`name` trim 后 ≤32 **字节**、无控制字符;空串 = 删除手动名 | 进程内互斥 + 读改写 `$HNC/data/device_names.json`(紧凑 JSON,tmp+rename)。文件损坏 → `read failed` 且**不覆盖** | `"set aa:… -> \"名字\""` / `"cleared name for …"` / `"no manual name set; nothing to clear"` |
+| `device_rename` | `mac`,`name`(可空) | `mac` 接受 `aa:bb…` 或 `aa-bb-…`,大小写均可(保存为小写冒号);`name` trim 后 ≤32 **字节**、无控制字符;空串 = 删除手动名 | 进程内互斥 + 读改写 `$HNC/data/device_names.json`(紧凑 JSON,tmp+rename)。读取时先统一旧备注的 MAC 键。文件损坏或归一后有重复键时保留原文件并返回读取失败 | `"set aa:… -> \"名字\""` / `"cleared name for …"` / `"no manual name set; nothing to clear"` |
 | `whitelist_set` | `enabled` | 仅 `"true"`/`"false"` | `json_set.sh top whitelist_mode <v>`(只写 JSON,生效依赖 watchdog/iptables 同步) | 无 detail |
 | `refresh` | — | — | `device_detect.sh scan` | 脚本 stdout |
 | `cleanup_rules` | — | — | `cleanup.sh rules`(60s 超时) | 无 detail |
@@ -530,6 +530,8 @@ Query:
 
 ### 8.1 GET `/api/config`
 
+`tc_leaf_aqm` 返回持久设置（`auto`、`on`、`off`）。若存在有效的 `run/tc_leaf_aqm` 临时覆盖，另返回优先生效的 `tc_leaf_aqm_override`。通过 `/api/action` 的 `tc_leaf_aqm_set` 提交 `mode` 只更新默认设置。下次创建或重设限速、恢复策略时再选叶子队列。
+
 读 `$HNC/data/rules.json`(每次读盘,不缓存)+ `run/offload_guard.json` + `run/connblock_caps.json` + `etc/flywheel_exclude.json`:
 
 ```json
@@ -808,7 +810,7 @@ CLI 撤销队列未能确认时，其他远程会话也可能暂收 503。不会
 
 ### 12.2 GET `/api/capabilities` — 内核/tc 能力探测结果
 
-- 读 `$HNC/run/capabilities.json`(`bin/capability_probe.sh` 生成,经缓存)。
+- 读取 `bin/capability_probe.sh` 生成的 `$HNC/run/capabilities.json`。版本化结果须为 schema 2，探测已完成，热点接口与 ifindex 匹配，生成时间在本次启动内且不足 6 小时。失效时返回 `available=false`，按未知能力处理。兼容旧版无 schema 的布尔表。
 - 成功:`{"available":true,"capabilities":{…}}`;失败(200):`{"available":false,"error":"<Go 错误串>"}`。
 - 常用字段(均为 bool,除注明外):`tc_htb`、`tc_netem`、`tc_fq_codel`、`tc_cake`、`sqm_supported`、`sqm_recommended_mode`(string)、`tc_ingress_supported`、`tc_clsact_supported`、
   `tc_u32_supported`、`tc_flower_supported`、`tc_matchall`、`tc_police_supported`、`tc_mirred`、`ifb_supported`、`uplink_supported`、`uplink_police_supported`、
@@ -1860,7 +1862,7 @@ GET `/api/sim`(仅 GET,其他方法 405):
 |---|---|---|
 | `quota_set` | `mac`;`daily_gb`(0–1e6)、`monthly_gb`(0–1e7)至少一个 >0(GiB = 1073741824 字节);`action`=`throttle`(默认)\|`block`;`throttle_mbps`、`throttle_up_mbps`(0 或 0.064–10000) | throttle 缺省 1 / 0.5 Mbps;只给下行时上行 = 下行/2。detail `"quota saved"` |
 | `quota_clear` | `mac` | detail `"cleared"` / `"nothing to clear"` |
-| `schedule_set` | `mac`;`windows` = JSON 数组字符串,1–16 项,每项 `{"days":[0-6…](空=每天, 0=周日),"start":"HH:MM","end":"HH:MM","down_mbps":0,"up_mbps":0,"block":false}` | 未知字段拒绝。`start==end` = 全天;`start>end` = 跨零点(属于开始那天);多窗口取第一个命中的。detail `"schedule saved"` |
+| `schedule_set` | `mac`;`windows` = JSON 数组字符串,1–16 项,每项 `{"days":[0-6…](空=每天, 0=周日),"start":"HH:MM","end":"HH:MM","down_mbps":0,"up_mbps":0,"block":false}` | 未知字段拒绝。`start==end` = 全天;`start>end` = 跨零点(属于开始那天);多窗口取第一个命中的。省略 `days` 或传空数组表示每天。未封锁且上下行均为零表示不限速。天数、方向速率和封锁字段不接受显式 `null` 或重复字段。detail `"schedule saved"` |
 | `schedule_clear` | `mac` | 同 `quota_clear` |
 
 `/api/devices` 每行都新增(`limitCtl.annotateDevices`):
@@ -2367,18 +2369,18 @@ RC3 的手动护航要求当前有明确设备归属，过期或冲突的旧地�
 | `state` | 无其他参数。查询仍在运行的试用或最近结果，`idle` 仅表示当前无待恢复试用 |
 | `probe` | `slot` 为 1 或 2，可显式指定 `backend` 为 `qmi` 或 `android`。每条路径冷却 3 秒。仅当 `state=ready` 时使用 `options` 或 `ranges`，读取所选卡的 2 分钟票据。不要自动切换后端重试写入 |
 | `observe` | 仅在高通 `can_read_rf=true` 时手动传 `slot` 和 `token`。间隔至少 3 秒。需机主解锁、无通话、系统定位和权限。`observed` 返回 `rf.lte` 和 `rf.nr` 两个已去重的频段号数组，最多一个可为空。无频点、PCI 或订阅标识。不选频、不续票、不主动搜网 |
-| `serving` | 仅在 `can_measure=true` 时传 `slot` 和 `token`。与 `observe` 共享 3 秒间隔。需定位和权限、上网卡处于数据连接状态。`measured` 返回 `rat`、`sample`、`seconds`、可选 `receipt_only`。最长 30 秒，受选卡票据剩余时间限制。无小区原值，重测使旧结果失效 |
+| `serving` | 仅在高通 `can_measure=true` 时手动传 `slot` 和 `token`。与 `observe` 共享 3 秒间隔。需定位和权限，核实当前上网卡、数据连接与制式。`measured` 返回 `rat`、`sample`、`seconds`、可选 `receipt_only`。最长 30 秒，受选卡票据剩余时间限制。无小区原值，重测使旧结果失效 |
 | `review` | 与 `apply` 参数相同，复用相同的目标校验。`reviewed` 只表示草稿符合这次核对的范围。`409` 且 `lock.state=invalid` 时可在原票据有效期内修改参数重试。不占用写入、不刷新基线、不续票 |
 | `apply` | 传 `slot`、`token`、一个 `family` 和对应参数。频段用 `lte`、`sa`、`nsa` 或系统选网的 `nr`，传 `bands` 非空子集。单频点用 `lte_channel` 或 `nr_channel`，传 `band`、`channel`。高通 `lte_pci` 和 `nr_pci` 另传 `pci`。高通 NR 还需 `scs`，单位 kHz，频点按 SSB 核对。允许的组合以本次核对为准 |
 | `extend` | 仅传当前试用 `token`。`can_extend` 为真时可延长一次，重新回读并更换令牌，不重复下发策略 |
 | `restore` | 仅传当前试用 `token`。只撤销仍可归属当前记录的修改。以 `restored` 判断设置已回读 |
 | `recheck_external` | 仅在 `recovering` 带有 `can_recheck_external=true` 时由机主点「只读复核」。传当前恢复 `token`。不发送设置、撤销或解锁指令。连续两次核对原卡与原策略后可签发新的 `external_review`，仍需机主单独确认 |
 | `finish_external` | 仅在 `recovering` 携带 `external_review` 时可见。用户通过厂商工具独立确认恢复后，传 `token`，值取自本次 `external_review`。常规试用令牌无效。重新核对两轮后可返回 `ended_external`，只表示停止 HNC 恢复，不能作为已解锁证据 |
-| `acknowledge` | 仅传 `notice`。用于本机用户已独立核对网络后关闭 `unconfirmed` 提醒。服务重启后要重新读取。关闭提醒不向基带发送指令，也不证明已解锁 |
+| `acknowledge` | 仅传 `notice`。用于本机用户已独立核对网络后关闭 `unconfirmed` 提醒。试用令牌和服务重启前的编号无效。关闭提醒不向基带发送指令，也不证明已解锁 |
 
 **从当前小区选择**　`review` 和 `apply` 使用 `slot`、`token`、`sample` 及 `family`，不附带手填参数。`rat=lte` 只允许 `lte_pci`，`rat=nr` 允许 `nr_channel` 或 `nr_pci`。原锁查询只有回执时，在独立风险确认后仅 `apply` 追加 `accept_unknown:true`，不可延长。进入试用前后重查服务参数，`service_match` 仅指试用开始时参数相符。采样失效、切卡、同频换 PCI 都要重新核对。`receipt_only` 不表示空锁。
 
-**撤销回执**　精确目标已核实、撤销获确认、随后两次查询仍只有回执时返回 `unconfirmed`。手动恢复可能返回 HTTP 409，请用 `state` 或 `preference.lock` 查看提醒。它在本机保留至主动关闭，只有 `notice` 凭据，不再携带可恢复的目标。没有核实过目标或缺少撤销回执时可能仍为 `recovering`，不得把它当成可关闭的提醒。
+**撤销回执**　精确目标已核实、撤销获确认、随后两次查询仍只有回执时返回 `unconfirmed`。手动恢复可返回 HTTP 409，随后读取 `state` 时同一提醒可返回 HTTP 200，也可查看 `preference.lock`。它在本机保留至主动关闭，只有 `notice` 凭据，不再携带可恢复的目标。没有核实过目标或缺少撤销回执时可能仍为 `recovering`，不得把它当成可关闭的提醒。
 
 **丢失回执**　对 5G 旧锁仅有回执的当前小区试用，若自动核对已结束且两轮仍与原始仅回执状态一致，`external_review` 允许机主确认已独立恢复。该凭据只在内存中有效，新的恢复操作或重启使其失效。提交后再用原卡读取两次，原订阅、原策略、上网卡核对或返回类型不符时保留记录。这条路径不会下发选网命令，禁止自动调用。通话或读取中断时凭据作废，可手动只读复核。普通 `state` 不会启动基带重查。`ended_external` 会作为近期结果短暂保留，不能据此判断已解锁。
 

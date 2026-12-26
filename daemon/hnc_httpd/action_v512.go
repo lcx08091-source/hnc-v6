@@ -164,7 +164,7 @@ func (s *server) usageMonthSnapshot(ctx context.Context, now, start time.Time, b
 		invalidateJSONCaches(puConfigPath(s.hncDir))
 		c.Poke()
 	}
-	monKey := start.Format("2006-01-02")
+	monKey := usageMonthKey{start.Format(time.DateOnly), start.Unix()}
 	aliases, present, err := cachedMACAliases(s.hncDir)
 	aliasFailed := err != nil
 	var devices map[string]rxTxPair
@@ -175,7 +175,7 @@ func (s *server) usageMonthSnapshot(ctx context.Context, now, start time.Time, b
 	if c != nil {
 		c.mu.Lock()
 		aliasFailed = aliasFailed || !present && c.needsAliasTableLocked()
-		if !aliasFailed && c.historyMonthCurrent(monKey, start) && c.histIssue != "aliases_unavailable" && maps.Equal(aliases, c.histAliases) {
+		if !aliasFailed && c.historyMonthCurrent(monKey.label, start) && c.histIssue != "aliases_unavailable" && maps.Equal(aliases, c.histAliases) {
 			revision = c.histRevision
 			age := now.Sub(usageCache.at)
 			if usageCache.out != nil && revision == usageCache.revision && age >= 0 && age < time.Minute {
@@ -203,10 +203,13 @@ func (s *server) usageMonthSnapshot(ctx context.Context, now, start time.Time, b
 			c.mu.Lock()
 			for mac, st := range c.st.Devices {
 				u := st.Usage
-				if u.MonthKey != monKey || !aliasFailed && (u.HistSources != tags[mac] || resolveMACAlias(aliases, mac) != mac) {
+				if u.MonthKey != monKey.label || !aliasFailed && (u.HistSources != tags[mac] || resolveMACAlias(aliases, mac) != mac) {
 					continue
 				}
 				p, seen := devices[mac]
+				if u.monthCounterOutside(monKey.start) && !seen && issue == "" {
+					issue = unverifiedPeriod
+				}
 				if u.monthFloorOutside(start.Unix()) {
 					if !seen && issue == "" {
 						issue = unverifiedPeriod

@@ -42,7 +42,8 @@ async function check(page,html) {
       if(scenario==='disk')return {ok:false,status:'failed',error:'write failed',steps:{config:'failed'}};
       if(scenario==='mismatch')return {ok:true};
       const p=body.params;
-      if(p.mode){
+      if(body.action==='tc_leaf_aqm_set')cfg.tc_leaf_aqm=p.mode;
+      else if(p.mode){
         cfg.tc_qos_mode=p.mode;
         if(!cfg.tc_qos_scale_explicit)cfg.tc_qos_scale=p.mode==='precise'?85:100;
       }else{ cfg.tc_qos_scale=+p.scale;cfg.tc_qos_scale_explicit=true; }
@@ -126,6 +127,36 @@ async function check(page,html) {
   await button('mode','precise').tap();await page.waitForFunction(()=>notes.length && !qosSaving);
   assert.deepEqual(await page.evaluate(()=>events),['read']);assert.equal(await row.count(),0);
   assert.match(await page.evaluate(()=>notes.at(-1)[0]),/未提交/);
+  const aqm=page.locator('[data-seg="aqm-mode"]');
+  for(const [which,expect,tip] of [['wait','on',/已保存/],['failed','off',/未确认/],
+      ['mismatch','off',/不一致/],['drop','on',/未确认/],['unreadable',null,/回读失败/]]){
+    await reset({tc_leaf_aqm:'off'});
+    await page.evaluate(w=>{scenario=w;window.release=null;},which);
+    await aqm.locator('[data-v="on"]').tap();
+    if(which==='wait'){
+      await page.waitForFunction(()=>!!window.release);
+      assert.equal(await aqm.locator('.on').getAttribute('data-v'),'off');
+      await aqm.locator('[data-v="auto"]').evaluate(b=>b.click());
+      await page.evaluate(()=>window.release());
+    }
+    await page.waitForFunction(()=>notes.length && !aqmSaving);
+    const [ops,last,msg,tone]=await page.evaluate(()=>[events,writes.at(-1),...notes.at(-1)]);
+    assert.deepEqual(ops,['write','read']);assert.deepEqual(last,{action:'tc_leaf_aqm_set',params:{mode:'on'}});
+    assert.match(msg,tip);assert.equal(tone,which==='wait'?'ok':'warn');
+    if(expect)assert.equal(await aqm.locator('.on').getAttribute('data-v'),expect);
+    else assert.equal(await aqm.count(),0);
+  }
+  await reset({tc_leaf_aqm:'on'});
+  for(const caps of [null,{available:['pfifo'],chosen:'pfifo'}]){
+    await page.evaluate(q=>{S.qcaps=q;renderSettings(false);},caps);
+    assert.doesNotMatch(await page.locator('#aqm-row').innerText(),/开 ·|sfq/);
+  }
+  assert.deepEqual(await page.evaluate(()=>{
+    S.caps={schema:2,probe_iface:'ap0',tc_htb:false};
+    const same=htbOk();S.hotspot.iface='ap1';
+    return [same,htbOk()];
+  }),[false,true]);
+  console.log('PASS 默认叶子队列只按回读高亮，断链与冲突不重发，不用旧接口的探测结果阻断新请求');
   assert.deepEqual(errors,[]);
   console.log('PASS 保存失败、读回不符、断线、接口变化、配置不可读均无误报或重放，提交前外部变更受保护');
 }

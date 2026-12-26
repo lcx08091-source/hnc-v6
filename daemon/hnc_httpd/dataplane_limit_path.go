@@ -77,7 +77,8 @@ func checkDevicePolice(dir, iface, mac, ip string, mid int, rate uint64) error {
 		if err != nil {
 			return err
 		}
-		return s.verify(filters, src, rate)
+		_, err = s.verify(filters, src, rate)
+		return err
 	}
 	for _, f := range filters {
 		if !f.police {

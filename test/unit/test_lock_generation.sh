@@ -63,3 +63,45 @@ for mode in missing dead young live; do
         esac
     ) && test_pass || test_fail "回收互斥状态不正确"
 done
+
+# 在独立目录内执行真实守卫的锁函数。用命令函数固定先后次序，不靠进程间延时碰运气。
+for mode in replaced delayed legacy; do
+    test_start "加速守卫回收旧锁时保留新持有者，兼容旧时间戳 ($mode)"
+    (
+        HNC_DIR="$HNC_TEST_DIR"
+        RUN="$HNC_DIR/run"
+        HNC_TEST_MODE=1
+        HNC_GUARD_LOCK_TICKS=1
+        unset HNC_OFFLOAD_GUARD_LOCK_HELD
+        now_s() { date +%s; }
+        sed -n '/^OG_LOCK=/,/^case /{ /^case /!p; }' "$HNC_DIR/bin/hnc_offload_guard.sh" > "$HNC_DIR/lock-test.sh"
+        . "$HNC_DIR/lock-test.sh" || exit 1
+        if [ "$mode" != delayed ]; then
+            mkdir "$OG_LOCK" && echo 99999999 > "$OG_LOCK/pid" && echo 1 > "$OG_LOCK/ts" || exit 1
+        fi
+        replace_owner() {
+            command mv "$OG_LOCK" "$OG_LOCK.old" && command mkdir "$OG_LOCK" &&
+                echo "$$" > "$OG_LOCK/pid" && echo keep > "$OG_LOCK/owned"
+        }
+        mkdir() {
+            command mkdir "$@" || return 1
+            if [ "$mode" = replaced ] && [ "$1" = "$OG_LOCK.reclaim" ]; then
+                replace_owner
+            elif [ "$mode" = delayed ] && [ "$1" = "$OG_LOCK" ]; then
+                echo 99999998 > "$OG_LOCK/pid"
+            fi
+        }
+        mv() {
+            if [ "$mode" = replaced ] && [ "$1" = "$OG_LOCK" ]; then replace_owner || return 1; fi
+            command mv "$@"
+        }
+        rc=0
+        og_lock || rc=$?
+        [ ! -e "$OG_LOCK.reclaim" ] || exit 1
+        case "$mode" in
+            replaced) [ "$rc" != 0 ] && grep -qx "$$" "$OG_LOCK/pid" && grep -qx keep "$OG_LOCK/owned" ;;
+            delayed) [ "$rc" != 0 ] && grep -qx 99999998 "$OG_LOCK/pid" ;;
+            legacy) [ "$rc" = 0 ] && grep -qx "$$" "$OG_LOCK/pid" && og_unlock && [ ! -e "$OG_LOCK" ] ;;
+        esac
+    ) && test_pass || test_fail "加速守卫锁发生错误接管、登记覆盖或旧锁未恢复"
+done

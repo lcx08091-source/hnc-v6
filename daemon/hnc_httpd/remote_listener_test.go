@@ -82,8 +82,15 @@ func TestRemoteListenerFollowsRemoteEnabled(t *testing.T) {
 	}
 
 	rlRules(t, dir, `{"remote_enabled":false,"auth_required":true}`)
+	// stop 会先撤下地址，再关闭监听并排空请求。沿用原等待期限，
+	// 必须等到这一代的关闭已完成再验证实际端口。
+	stopped := func(a string) bool {
+		rl.mu.Lock()
+		defer rl.mu.Unlock()
+		return a == "" && rl.stopDone == nil
+	}
 	rl.Kick()
-	rlWait(t, rl, func(a string) bool { return a == "" }, "remote_enabled=false 后关端口")
+	rlWait(t, rl, stopped, "remote_enabled=false 后关端口")
 	if c, err := net.DialTimeout("tcp", addr, 300*time.Millisecond); err == nil {
 		c.Close()
 		t.Fatalf("关掉后 %s 仍可连", addr)
@@ -94,7 +101,7 @@ func TestRemoteListenerFollowsRemoteEnabled(t *testing.T) {
 	rl.Kick()
 	rlWait(t, rl, func(a string) bool { return a != "" }, "再次开端口")
 	close(stop)
-	rlWait(t, rl, func(a string) bool { return a == "" }, "httpd 退出时关端口")
+	rlWait(t, rl, stopped, "httpd 退出时关端口")
 }
 
 // rules.json 写到一半 / 读坏 → 沿用上一次结论, 不把远程端口关了又开。

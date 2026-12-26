@@ -119,7 +119,8 @@ type Event struct {
 	// v5.29: 本包是握手的前段, 已挂进重组表等后续段(TCP ClientHello 首段 /
 	// QUIC Initial 未凑齐)。只给流量录制用(recorder.go): 这类包本身不产出
 	// 事件, 不录的话回放拼不出分段的 ClientHello。
-	asmPending bool
+	asmPending    bool
+	declaredBytes uint32 // 仅实时采集经过 cBPF 原始帧长核对后方可用于计数。
 }
 
 const (
@@ -198,7 +199,8 @@ func parseIPv4(ip []byte, dstMAC, srcMAC net.HardwareAddr, ts time.Time) (Event,
 	if ipHL < 20 || len(ip) < ipHL {
 		return Event{}, ParseMalformed
 	}
-	totalLen := int(binary.BigEndian.Uint16(ip[2:4]))
+	declared := int(binary.BigEndian.Uint16(ip[2:4]))
+	totalLen := declared
 	if totalLen == 0 || totalLen > len(ip) {
 		totalLen = len(ip)
 	}
@@ -213,7 +215,7 @@ func parseIPv4(ip []byte, dstMAC, srcMAC net.HardwareAddr, ts time.Time) (Event,
 	ev := Event{
 		Time: ts, SrcMAC: srcMAC, DstMAC: dstMAC,
 		SrcIP: srcIP, DstIP: dstIP, DSCP: ip[1] >> 2, Bytes: totalLen,
-		capTrunc: int(binary.BigEndian.Uint16(ip[2:4])) > len(ip),
+		capTrunc: declared > len(ip), declaredBytes: uint32(declared),
 	}
 	return parseL4(ev, proto, payload)
 }
@@ -282,7 +284,7 @@ done:
 	ev := Event{
 		Time: ts, SrcMAC: srcMAC, DstMAC: dstMAC,
 		SrcIP: srcIP, DstIP: dstIP, IsIPv6: true, DSCP: v6tc >> 2, Bytes: totalLen,
-		capTrunc: capTrunc,
+		capTrunc: capTrunc, declaredBytes: uint32(40 + payloadLen),
 	}
 	return parseL4(ev, nextHdr, payload)
 }

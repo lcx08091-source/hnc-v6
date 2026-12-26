@@ -157,6 +157,10 @@ func (d *delayChange) runTCWithin(budget int, action string, values ...string) (
 	if d.ifbIndex > 0 {
 		cmd.Env = append(cmd.Env, "HNC_QUEUE_IFB_INDEX="+strconv.Itoa(d.ifbIndex))
 	}
+	// 全量恢复逐口重放。交互操作只入队一次，同时处理已核实同属该设备的其它下行叶子。
+	if !d.commandDeadline.IsZero() && !d.newMID {
+		cmd.Env = append(cmd.Env, "HNC_QUEUE_ALL=1")
+	}
 	if action == "set_delay" || action == "set_sqm" {
 		cmd.Env = append(cmd.Env, "HNC_CLIENT_MAC="+mac)
 	}
@@ -165,6 +169,16 @@ func (d *delayChange) runTCWithin(budget int, action string, values ...string) (
 	}
 	if leaf != nil {
 		cmd.Env = append(cmd.Env, "HNC_V6_MAX_ADDRS="+strconv.Itoa(leaf.limit))
+	}
+	// 首次安装前在本轮 TC 租约内记录裸编号。进程即使在脚本写入后、
+	// 配置提交前被杀，恢复端也能区分无策略的遗留队列和已提交的策略。
+	if !d.commandDeadline.IsZero() && d.queueTicket == nil && (d.newMID || d.repairedMID) &&
+		!d.old.active() && bareQueueFields(d.before) &&
+		(action == "set_delay" && (values[0] != "0" || values[1] != "0" || values[2] != "0") ||
+			action == "set_sqm" && values[0] == "on") {
+		if d.recordQueueRepair(lease) != actionStepPending || !current() {
+			return 14, "未能确认设备队列恢复记录，未执行队列命令"
+		}
 	}
 	finish := laneShellExec.begin()
 	rc, out = captureHelper(ctx, cmd, budget, 4096)

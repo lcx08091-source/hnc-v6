@@ -1311,6 +1311,7 @@ func mergeCtlUsageWithTransfer(dst, src *ctlDevState) macUsageTransfer {
 		}
 		if u.DayKey == o.DayKey && o.DayBytes > 0 {
 			tr.DayBytes = add(&u.DayBytes, o.DayBytes)
+			u.DayWindow = u.DayWindow.merged(o.DayWindow, rxTxPair{RX: u.DayBytes - tr.DayBytes}, rxTxPair{RX: tr.DayBytes})
 			tr.DayKey = o.DayKey
 		}
 	}
@@ -1322,6 +1323,7 @@ func mergeCtlUsageWithTransfer(dst, src *ctlDevState) macUsageTransfer {
 			tr.MonthBytes = add(&u.MonthBytes, o.MonthBytes)
 			tr.MonthRx = add(&u.MonthRx, o.MonthRx)
 			tr.MonthTx = add(&u.MonthTx, o.MonthTx)
+			u.MonthWindow = u.MonthWindow.merged(o.MonthWindow, rxTxPair{u.MonthRx - tr.MonthRx, u.MonthTx - tr.MonthTx}, rxTxPair{tr.MonthRx, tr.MonthTx})
 			tr.MonthKey = o.MonthKey
 		}
 	}
@@ -1338,9 +1340,21 @@ func mergeCtlUsageWithTransfer(dst, src *ctlDevState) macUsageTransfer {
 	return tr
 }
 
-func revertCtlUsageTransfer(dst *ctlDevState, tr macUsageTransfer) {
+func revertCtlUsageTransfer(dst *ctlDevState, tr macUsageTransfer, archive ...*macMergeArchive) {
 	if dst == nil {
 		return
+	}
+	var before usageAcc
+	var base int64
+	if len(archive) != 0 && archive[0] != nil {
+		a := archive[0]
+		base = a.MergedAt
+		if old := a.ToBefore.CtlState; old != nil {
+			before = old.Usage
+			if before.HavePrev {
+				base = before.PrevSampleNS / int64(time.Second)
+			}
+		}
 	}
 	subU64 := func(cur, delta uint64) uint64 {
 		if cur >= delta {
@@ -1350,11 +1364,13 @@ func revertCtlUsageTransfer(dst *ctlDevState, tr macUsageTransfer) {
 	}
 	if tr.DayKey != "" && dst.Usage.DayKey == tr.DayKey {
 		dst.Usage.DayBytes = subU64(dst.Usage.DayBytes, tr.DayBytes)
+		dst.Usage.DayWindow = before.DayWindow.restored(base, rxTxPair{RX: before.DayBytes}, rxTxPair{RX: dst.Usage.DayBytes})
 	}
 	if tr.MonthKey != "" && dst.Usage.MonthKey == tr.MonthKey {
 		dst.Usage.MonthBytes = subU64(dst.Usage.MonthBytes, tr.MonthBytes)
 		dst.Usage.MonthRx = subU64(dst.Usage.MonthRx, tr.MonthRx)
 		dst.Usage.MonthTx = subU64(dst.Usage.MonthTx, tr.MonthTx)
+		dst.Usage.MonthWindow = before.MonthWindow.restored(base, rxTxPair{before.MonthRx, before.MonthTx}, rxTxPair{dst.Usage.MonthRx, dst.Usage.MonthTx})
 	}
 	if tr.InheritedDay && dst.AlertedDay == firstNonEmptyStr(tr.AlertedDay, tr.DayKey) {
 		dst.AlertedDay = ""

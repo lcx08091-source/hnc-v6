@@ -395,23 +395,9 @@ func daemonPidAlive(pid int, expectedNames ...string) bool {
 	pidStr := strconv.Itoa(pid)
 	if raw, err := os.ReadFile(filepath.Join(wdProcRoot, pidStr, "cmdline")); err == nil {
 		if len(bytes.TrimRight(raw, "\x00 \t\r\n")) > 0 {
-			parts := bytes.Split(raw, []byte{0})
-			arg0 := strings.TrimSpace(string(parts[0]))
-			base0 := filepath.Base(arg0)
 			for _, exp := range expectedNames {
-				if exp != "" && (arg0 == exp || base0 == exp) {
+				if cmdlineHas(raw, exp) {
 					return true
-				}
-			}
-			if isShellInterpreterBase(base0) && len(parts) > 1 {
-				arg1 := strings.TrimSpace(string(parts[1]))
-				if arg1 != "" && arg1 != "-c" {
-					base1 := filepath.Base(arg1)
-					for _, exp := range expectedNames {
-						if exp != "" && (arg1 == exp || base1 == exp) {
-							return true
-						}
-					}
 				}
 			}
 			return false
@@ -905,11 +891,13 @@ func ensureDaemonRunning(d daemonSpec) {
 	if alivePid <= 0 {
 		if live := findLiveByName(expectedName); live > 0 {
 			alivePid = live
-			if err := publishWDNumber(watchPidFile, int64(live)); err != nil {
-				logf("%s: cannot repair pidfile: %v", d.name, err)
-				return
+			if !workerOwnsPID(launcher, watchPidFile) {
+				if err := publishWDNumber(watchPidFile, int64(live)); err != nil {
+					logf("%s: cannot repair pidfile: %v", d.name, err)
+					return
+				}
+				logf("%s: live without pidfile, repaired (pid=%d)", d.name, live)
 			}
-			logf("%s: live without pidfile, repaired (pid=%d)", d.name, live)
 		}
 	}
 
@@ -1095,6 +1083,7 @@ func isDoze() bool {
 // ─── restore window throttle ────────────────────────────────────────────
 
 type restoreThrottle struct {
+	limits          limitLeases
 	windowStart     time.Time
 	windowCount     int
 	consecutive     int
@@ -1112,6 +1101,7 @@ type restoreThrottle struct {
 }
 
 func (r *restoreThrottle) resetActiveIface() {
+	r.limits = nil
 	r.refreshDelay = 0
 	r.refreshAt = time.Time{}
 	r.activeIface = ""
@@ -1120,6 +1110,9 @@ func (r *restoreThrottle) resetActiveIface() {
 }
 
 func (r *restoreThrottle) recordHealthyIface(iface string, ifindex int) {
+	if r.activeIface != iface || r.activeIfIndex != ifindex {
+		r.limits = nil
+	}
 	if r.activeIface != "" && r.activeIface != iface {
 		r.activeIfIndex = 0
 		r.exemptedIfIndex = 0
@@ -1420,7 +1413,11 @@ func handleActive(activeIface string, throttle *restoreThrottle, aux *activeAux)
 		}
 	}
 
-	healthRC := checkHealthFn(newIface)
+	var scan limitScan
+	if throttle != nil && throttle.activeIface == newIface && throttle.activeIfIndex == idx {
+		scan.previous = throttle.limits
+	}
+	healthRC := checkHealthFn(newIface, &scan)
 	touchMainLoopStep()
 	if readPositiveIfIndex(newIface) != idx {
 		return intervalRecovery
@@ -1430,12 +1427,15 @@ func handleActive(activeIface string, throttle *restoreThrottle, aux *activeAux)
 		healthRC = natHealthLost
 	}
 	switch healthRC {
+	case natHealthBusy, natHealthUnknown:
+		return intervalNormal
 	case natHealthOK:
 		aux.pending.resume(job)
 		if job.stage != "" && readPositiveIfIndex(newIface) != idx {
 			return intervalRecovery
 		}
-		if throttle.refreshDue(newIface, idx, nowFn()) {
+		refreshed := throttle.refreshDue(newIface, idx, nowFn())
+		if refreshed {
 			res := runActionFn("restore_rules", newIface, strconv.Itoa(idx))
 			touchMainLoopStep()
 			if readPositiveIfIndex(newIface) != idx {
@@ -1455,20 +1455,10 @@ func handleActive(activeIface string, throttle *restoreThrottle, aux *activeAux)
 			aux.recoveryRounds--
 		}
 		now := nowFn()
-		if now.Sub(aux.lastV6Sync) >= 60*time.Second {
-			runV6SyncFn()
-			touchMainLoopStep()
-			aux.lastV6Sync = now
-		}
-		if statsSampleDue(aux.lastStatsSample, now) {
-			runStatsSampleFn()
-			touchMainLoopStep()
-			aux.lastStatsSample = now
-		}
 		if recovering || now.Sub(aux.lastUplink) >= tcUplinkEvery {
 			// 已知不支持 IFB 时只保留能力重探测，不每三分钟空跑 shell。
 			if (!valid || proof.uplink) && !uplinkCooling(newIface, now) {
-				if ok, unknown := nativeUplinkOK(newIface); !ok || unknown {
+				if ok, unknown := scan.nativeUplinkOK(newIface); !ok || unknown {
 					touchMainLoopStep()
 					_ = runActionFn("tc_uplink_healthy", newIface, strconv.Itoa(idx))
 				}
@@ -1476,14 +1466,35 @@ func handleActive(activeIface string, throttle *restoreThrottle, aux *activeAux)
 			touchMainLoopStep()
 			aux.lastUplink = now
 		}
-		if throttle != nil && now.Before(throttle.refreshAt) {
-			return throttle.refreshAt.Sub(now)
+		if refreshed || !scan.changed || throttle != nil && now.Before(throttle.refreshAt) {
+			if now.Sub(aux.lastV6Sync) >= 60*time.Second {
+				runV6SyncFn()
+				touchMainLoopStep()
+				aux.lastV6Sync = now
+			}
+			if statsSampleDue(aux.lastStatsSample, now) {
+				runStatsSampleFn()
+				touchMainLoopStep()
+				aux.lastStatsSample = now
+			}
+
+			if throttle != nil {
+				if now.Before(throttle.refreshAt) {
+					return throttle.refreshAt.Sub(now)
+				}
+				if scan.track {
+					throttle.limits = scan.current
+				}
+			}
+			return intervalNormal
 		}
-		return intervalNormal
-
-	case natHealthBusy, natHealthUnknown:
-		return intervalNormal
-
+		// 地址或上行类的变化与缺少下行类共用恢复预算。初始化已有的
+		// 一次性租约刷新优先，不能因同批设备上线再重放一次。
+		if !scan.fresh() {
+			return intervalNormal
+		}
+		healthRC = natHealthDeviceClassLost
+		fallthrough
 	default:
 		if cleanupRulesMarkerActive(natRunDir, nowFn()) {
 			return intervalNormal
@@ -1524,6 +1535,10 @@ func handleActive(activeIface string, throttle *restoreThrottle, aux *activeAux)
 		touchMainLoopStep()
 		if res.exitCode != 0 {
 			logf("%s rc=%d", action, res.exitCode)
+		}
+		if scan.track && res.err == nil && (res.exitCode == 0 || res.exitCode == 8) && readPositiveIfIndex(newIface) == idx {
+			throttle.recordHealthyIface(newIface, idx)
+			throttle.limits = scan.current
 		}
 		throttle.onRestoreDone()
 		aux.recoveryRounds = 3

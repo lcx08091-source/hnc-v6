@@ -222,17 +222,22 @@ function schedFold(d) {
   var sc = d.sched, ws = sc ? sc.windows : [], ai = sc ? num(sc.active_window_index, -1) : -1, key = 's-' + d.mac;
   if (sc && sc.active_window_index == null) ai = -1;
   var body = ws.length ? '<div class="wlist">' + ws.map(function (w, i) {
-    return '<div class="wline"><span class="w"><b>' + esc(daysText(w.days)) + ' ' + esc(w.start) + '–' + esc(w.end) + '</b> <span>' + esc(winDesc(w)) + '</span></span>' + (i === ai ? '<span class="badge b-acc">时段内</span>' : '') + '</div>';
+    return '<div class="wline"><span class="w"><b>' + esc(daysText(w.days)) + ' ' + (w.start === w.end ? '全天' : esc(w.start) + '–' + esc(w.end)) + '</b> <span>' + esc(winDesc(w)) + '</span></span>' + (i === ai ? '<span class="badge b-acc">时段内</span>' : '') + '</div>';
   }).join('') + '</div>' : '<div class="note">按星期和时间段自动限速或断网，比如「工作日 22:00–07:00 断网」。时段内临时覆盖手动限速，结束后自动恢复。</div>';
   body += '<div class="btns">' + (ws.length ? '<button class="btn sec press" data-act="sched-clear">清除时段</button>' : '') + '<button class="btn pri press" data-act="sched-edit">' + (ws.length ? '编辑时段' : '添加时段') + '</button></div>';
   return dFold(key, 'var(--blue)', '分时段限速', ws.length ? ws.length + ' 个时段' + (ai >= 0 ? ' · 时段内' : '') : '未设置', body);
 }
 function schedSheet(d) {
-  var ws = (d.sched && d.sched.windows || []).map(function (w) { return { days: (w.days || []).slice(), start: w.start, end: w.end, down: mbpsToMBs(w.down_mbps), up: mbpsToMBs(w.up_mbps), block: !!w.block }; });
+  // 已存的全天和不限速窗口都是有效策略。新建窗口仍防止误将空输入保存为解除限速。
+  var ws = (d.sched && d.sched.windows || []).map(function (w) {
+    return { days: (w.days || []).slice(), start: w.start, end: w.end, block: !!w.block,
+      down: mbpsToMBs(w.down_mbps), up: mbpsToMBs(w.up_mbps),
+      wasAllDay: w.start === w.end, wasFree: !w.block && w.down_mbps === 0 && w.up_mbps === 0 };
+  });
   if (!ws.length) ws.push({ days: [1, 2, 3, 4, 5], start: '22:00', end: '07:00', down: '', up: '', block: true });
   sheet('<h3>分时段限速</h3><div class="sub">' + esc(d.name) + ' · 最多 16 个时段</div><div id="sw-list" style="display:grid;gap:10px"></div>' +
     '<button class="btn sec wide press" id="sw-add" style="margin-top:10px">＋ 添加时段</button>' +
-    '<div class="note" style="margin-top:8px">不选星期 = 每天。跨午夜的时段（如 22:00–07:00）按开始那天算。限速单位 MB/s，留空 = 该方向不限。</div>' +
+    '<div class="note" style="margin-top:8px">不选星期表示每天。已有的全天时段起止时间相同。跨午夜的时段（如 22:00–07:00）按开始那天算。限速单位 MB/s，留空 = 该方向不限。</div>' +
     '<div class="btns" style="margin-top:12px"><button class="btn sec press" data-close>取消</button><button class="btn pri press" id="sw-save">保存</button></div>', { tall: true });
   function read() {
     $$('#sw-list .win').forEach(function (el, i) {
@@ -264,11 +269,11 @@ function schedSheet(d) {
     ws.forEach(function (w, i) {
       if (bad) return;
       if (!/^\d\d:\d\d$/.test(w.start) || !/^\d\d:\d\d$/.test(w.end)) { bad = '时段 ' + (i + 1) + '：请填好开始和结束时间'; return; }
-      if (w.start === w.end) { bad = '时段 ' + (i + 1) + '：开始和结束不能相同'; return; }
+      if (w.start === w.end && !w.wasAllDay) { bad = '时段 ' + (i + 1) + ' · 开始和结束不能相同'; return; }
       var dn = mbsToMbps(w.down), up = mbsToMbps(w.up);
       var issue = !w.block && rateIssue(dn, up, 'policy');
       if (issue) { bad = '时段 ' + (i + 1) + ' · ' + issue; return; }
-      if (!w.block && !(dn > 0) && !(up > 0)) { bad = '时段 ' + (i + 1) + '：填一个限速，或勾选断网'; return; }
+      if (!w.block && !w.wasFree && !(dn > 0) && !(up > 0)) { bad = '时段 ' + (i + 1) + '：填一个限速，或勾选断网'; return; }
       out.push({ days: w.days, start: w.start, end: w.end, down_mbps: w.block ? 0 : +trim0(dn.toFixed(3)), up_mbps: w.block ? 0 : +trim0(up.toFixed(3)), block: w.block });
     });
     if (bad) { toast(bad, 'err'); return; }

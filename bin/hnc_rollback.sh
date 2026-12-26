@@ -960,7 +960,15 @@ rb_stop_core() {
                 rb_log "rollback: skip reused pid=$_pid in $_pf (expected $_kw)"
             fi
         fi
-        rm -f "$_r/$_pf" 2>/dev/null || true
+        case "$_pf" in
+            dpid_guard.pid|hotspotd.pid)
+                # PID 文件本身是 C 端单实例锁。仅清理已释放的旧文件。
+                if [ -f "$_r/$_pf" ] && [ ! -L "$_r/$_pf" ] && command -v flock >/dev/null 2>&1; then
+                    (flock -n -x 6 6>&6 && [ /proc/self/fd/6 -ef "$_r/$_pf" ] &&
+                        rm -f "$_r/$_pf") 6<"$_r/$_pf" 2>/dev/null || true
+                fi ;;
+            *) rm -f "$_r/$_pf" 2>/dev/null || true ;;
+        esac
     done
     _rb_still_alive=0
     for _item in $_rb_stop_list; do

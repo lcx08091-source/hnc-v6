@@ -77,7 +77,7 @@ func readPolicyHistory(ctx context.Context, dir string, from, day, to time.Time,
 			if ctx.Err() != nil {
 				return false
 			}
-			if row.Ts <= 0 {
+			if row.Ts <= 0 || row.missingCounters {
 				h.note("invalid_row", today[dk])
 				return true
 			}

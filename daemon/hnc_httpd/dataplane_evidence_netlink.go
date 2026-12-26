@@ -58,7 +58,8 @@ func dpNativeFilters(dir, iface string, h *dpReadHealth) (string, bool) {
 		if e != nil || len(sources) == 0 {
 			return false
 		}
-		return scope.verify(ingress, sources, uint64(sp.upMbps*125000+0.5)) == nil
+		_, e = scope.verify(ingress, sources, uint64(sp.upMbps*125000+0.5))
+		return e == nil
 	}
 	var lines []string
 	summarizeIngressFilters(ingress, &lines)

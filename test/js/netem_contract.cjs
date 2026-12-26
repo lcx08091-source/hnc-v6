@@ -44,6 +44,8 @@ func TestWebUINetemContract(t *testing.T) {
 			if err := os.Remove(fail); err != nil {
 				t.Fatal(err)
 			}
+		case "noaqm":
+			disableDelayAQM630(t, dir)
 		case "queues":
 			for _, dev := range []string{"wlan2", "ifb0"} {
 				res[dev] = delayRead(t, dir, "tc-"+dev+".leaf")
@@ -168,6 +170,16 @@ async function verify(page, _preview, call) {
   assert.equal(clear.write.result.steps.sqm,'partial');
   assert.match(clear.queues.wlan2,/^cake/);
   assert.doesNotMatch(clear.queues.ifb0,/9ms|loss/);
+  await call('restore');
+  if (!await card.locator(apply).isVisible()) await tap('[data-key^="dly-"]');
+  await card.locator('[data-f="loss"]').fill('100');
+  await submit(apply,'delay_set','verified',/弱网已核验/);
+  await call('noaqm');
+  const unavailable=await submit('[data-act="clear-delay"]','delay_clear','partial',/弱网已清除，当前内核不支持低延迟队列，已保留设置/);
+  assert.equal(unavailable.row.delay_enabled,false);
+  assert.equal(unavailable.row.sqm_enabled,true);
+  assert.deepEqual(unavailable.write.result.steps,{delay:'verified',sqm:'unsupported'});
+  for (const dev of ['wlan2','ifb0']) assert.doesNotMatch(unavailable.queues[dev],/loss/);
   assert.deepEqual(errors,[]);
   console.log('PASS 触控弱网降级、恢复、保留双向限速、清除及低延迟单向恢复');
 }

@@ -318,7 +318,17 @@ func TestNativeRC2NoIFBFullRestoreAndColorOSIngressBypass(t *testing.T) {
 	if rErr != nil {
 		t.Fatalf("NativeFullRestoreV6 without ifb0 failed: %v", rErr)
 	}
-	if repRestore.DevicesRestored != 1 || !strings.Contains(strings.Join(tcExecuted, "\n"), "src 192.168.43.21/32 police rate 8000kbit") {
+	// 核对主地址实际绑定的动作和速率，不能只看到辅助 fw 规则就判定恢复成功。
+	filters, readErr := nlReadIngressFiltersFn(99)
+	var restored bool
+	for _, f := range filters {
+		if f.priority == 302 && f.kind == "u32" && f.protocol == rtnlEthPIP && f.source == "192.168.43.21" &&
+			f.police && f.drop && f.policeIndex != 0 && f.rate == 1_000_000 {
+			restored = true
+		}
+	}
+	if readErr != nil || !restored || repRestore.DevicesRestored != 1 ||
+		!strings.Contains(strings.Join(tcExecuted, "\n"), "filter add dev ap0 parent ffff:fff2 protocol ip prio 302 u32 match ip src 192.168.43.21/32 police ") {
 		t.Fatalf("expected NativeFullRestoreV6 without ifb0 to install 8000kbit ingress police on ap0, rep=%+v cmds=%v", repRestore, tcExecuted)
 	}
 

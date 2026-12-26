@@ -205,8 +205,12 @@ func (window queueWindow) setDelay(hncDir string, p map[string]string) actionRes
 	if mode != "full" && mode != "egress_only" {
 		return d.compensate(actionResp{Error: "netem apply failed", Detail: "弱网脚本未返回有效的下发方向。"})
 	}
-	if err := d.save(t, mode); err != nil {
+	fields := d.delayFields(t, mode)
+	if err := d.writeFields(fields); err != nil {
 		return d.compensate(actionResp{Error: "json write failed", Detail: err.Error()})
+	}
+	if !d.completeQueueRepair(fields) {
+		return d.savedQueuePending()
 	}
 	notifyOffloadLimit(hncDir, d.mac, true)
 	if mode == "egress_only" {
@@ -233,7 +237,7 @@ func (window queueWindow) clearDelay(hncDir string, p map[string]string) actionR
 	}
 	if d.mid == 0 {
 		if d.old.active() || anyToRuleBool(d.before["delay_enabled"]) || anyToRuleBool(d.before["delay_pending_sync"]) {
-			if err := d.save(delayTarget{}, "none"); err != nil {
+			if err := d.writeFields(d.delayFields(delayTarget{}, "none")); err != nil {
 				return actionResp{Error: "json write failed", Detail: err.Error()}
 			}
 		}
@@ -270,7 +274,7 @@ func (window queueWindow) clearDelay(hncDir string, p map[string]string) actionR
 			// 重挂需再次核验两侧的低延迟队列。只在本轮剩余窗口内扩展，
 			// 保留取锁、回收和失败后恢复旧 netem 的时间。
 			sqm = d.applySQMWithin(true, d.queueActionBudget(delayCommandSeconds, delaySetSeconds, false))
-			if !sqm.OK {
+			if !sqm.OK && sqm.stepState("sqm") != actionStepUnsupported {
 				return d.compensate(sqm)
 			}
 		}
@@ -292,7 +296,7 @@ func (window queueWindow) clearDelay(hncDir string, p map[string]string) actionR
 			}
 		}
 	}
-	if err := d.save(delayTarget{}, "none"); err != nil {
+	if err := d.writeFields(d.delayFields(delayTarget{}, "none")); err != nil {
 		return d.compensate(actionResp{Error: "json write failed", Detail: err.Error()})
 	}
 	if d.unmarked {
@@ -306,6 +310,12 @@ func (window queueWindow) clearDelay(hncDir string, p map[string]string) actionR
 			}
 			return r.withStep("repair", actionStepPending)
 		}
+	}
+	if sqm.stepState("sqm") == actionStepUnsupported {
+		// 已核实撤销 netem，不能因 SQM 不可用而重新施加丢包或延迟。
+		return actionResp{OK: true, Status: actionStatusPartial,
+			Detail: "弱网模拟已清除。当前内核不支持低延迟队列，已保留低延迟设置。",
+			Steps:  map[string]string{"delay": actionStepVerified, "sqm": actionStepUnsupported}}
 	}
 	if sqm.Status == actionStatusPartial {
 		sqm.Detail = "弱网模拟已清除。" + sqm.Detail

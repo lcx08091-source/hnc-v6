@@ -98,6 +98,21 @@ async function check(page, html, readOnlyStorage = false) {
   assert(!await patch.count());
   await page.evaluate(() => {syntheticList(); paintFresh();});
   await patch.waitFor({state:'visible'});
+  // 规则缺失时仍缓存上次整表。简版快照确认下线后，已打开的弹窗也要与铃铛一起更新。
+  const changes=await page.evaluate(()=>{
+    const states=[], save=()=>states.push([!!$('#al-update'),!$('#bell-update').hidden]);
+    deviceSnapshotError({devices_available:true,rules_available:false},true); save();
+    syntheticList(); save();
+    const device=S.devices[0], row={mac:device.mac,ip:device.ip,online:true};
+    const other={mac:'02:00:00:00:00:02',ip:'192.0.2.5',online:true};
+    applyDevices({devices:[{...row,ident:device.ident},other]});
+    for (const rows of [[{...row,online:false},other],[row,other],[other],[row,other]]) {
+      if (!patchVectorDevicesInPlace(rows)) throw Error('简版设备列表未生效');
+      save();
+    }
+    return states;
+  });
+  assert.deepEqual(changes,[[false,false],[true,true],[false,false],[true,true],[false,false],[true,true]]);
   await page.addStyleTag({content: '#sheet,#sheet *{animation:none!important;transition:none!important}'});
   await page.evaluate(()=>new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(()=>done()))));
   if (process.env.HNC_NOTICE_SCREEN) await page.screenshot({path:process.env.HNC_NOTICE_SCREEN});

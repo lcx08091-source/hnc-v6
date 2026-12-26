@@ -152,6 +152,13 @@ func puNetDevSnapshot(b []byte) (map[string][2]uint64, bool) {
 			complete = false
 			continue
 		}
+		// 只读诊断可以显示已读到的两个字段。计费还须确认 tx 后有包数列，
+		// 避免把截在 tx 数字中间的前缀误判为计数器复位。重名接口也不能覆盖基线。
+		if _, duplicate := out[name]; duplicate || len(f) < 10 {
+			complete = false
+		} else if _, err := strconv.ParseUint(f[9], 10, 64); err != nil {
+			complete = false
+		}
 		out[name] = [2]uint64{rx, tx}
 	}
 	return out, complete && sc.Err() == nil && len(out) > 0
