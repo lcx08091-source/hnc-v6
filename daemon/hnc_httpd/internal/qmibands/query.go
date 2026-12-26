@@ -264,6 +264,15 @@ func exchange(ctx context.Context, conn transport, target endpoint, service uint
 }
 
 func response(b []byte, msg, transaction uint16) (map[byte][]byte, error) {
+	return decodeReply71(b, msg, transaction, nil)
+}
+
+// Only a validated negative response to this transaction can prove
+// refusal. A transport error, or contradictory fields, cannot.
+func decodeReply71(b []byte, msg, transaction uint16, rejected *bool) (map[byte][]byte, error) {
+	if rejected != nil {
+		*rejected = false
+	}
 	if len(b) < 7 || len(b) > maxDatagram || b[0] != 2 ||
 		transaction == 0 || binary.LittleEndian.Uint16(b[1:]) != transaction ||
 		binary.LittleEndian.Uint16(b[3:]) != msg || int(binary.LittleEndian.Uint16(b[5:])) != len(b)-7 {
@@ -287,6 +296,12 @@ func response(b []byte, msg, transaction uint16) (map[byte][]byte, error) {
 	}
 	status, code := binary.LittleEndian.Uint16(result), binary.LittleEndian.Uint16(result[2:])
 	if status != 0 || code != 0 {
+		if rejected != nil {
+			if status != 1 || code == 0 || len(tlvs) != 1 {
+				return nil, errMalformed
+			}
+			*rejected = true
+		}
 		if status == 1 && code == 5 {
 			return nil, errBusy
 		}
