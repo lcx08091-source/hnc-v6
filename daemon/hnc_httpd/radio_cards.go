@@ -222,7 +222,7 @@ func cardReason(code string) string {
 	case "VOLATILE", "CHANGED":
 		return "卡槽或偏好已变化，请刷新后重新选择。"
 	case "RANGE_WIDE":
-		return "系统选网表单行超过 8 个频段，无法保证完整还原。已停用系统单频点试用，可另查高通频点与 PCI 组合。"
+		return "系统选网表单行超过 8 个频段，无法保证完整还原。已停用系统选网试用。支持高通接口时，可另查频点与 PCI 组合。"
 	case "RANGE_STATE":
 		return "电话服务未能从基带取得选网范围，未确认原设置。"
 	case "RANGE_FRAMEWORK":
