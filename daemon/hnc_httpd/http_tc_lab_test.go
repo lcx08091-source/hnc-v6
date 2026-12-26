@@ -43,6 +43,14 @@ func requireHTTPLab(t *testing.T) {
 	}
 }
 
+func labRequireEOF(t *testing.T, c net.Conn) {
+	t.Helper()
+	var extra [1]byte
+	if n, err := c.Read(extra[:]); n != 0 || err != io.EOF {
+		t.Fatalf("LAN close: expected EOF, got n=%d err=%v", n, err)
+	}
+}
+
 // 传输结束后由接收端确认，测速区间包括接收时间，排除 TCP 本地缓冲的假吞吐。
 func TestHTTPTCPeer(t *testing.T) {
 	requireHTTPLab(t)
@@ -95,10 +103,18 @@ func TestHTTPTCPeer(t *testing.T) {
 			t.Fatal("peer: unexpected transfer size", count)
 		}
 		switch h[0] {
-		case 'D':
+		case 'D', 'L':
 			_, e = io.CopyN(io.Discard, c, int64(count))
 			if e == nil {
 				_, e = c.Write([]byte{'K'})
+			}
+			if e == nil && h[0] == 'L' {
+				// 对端先发 FIN。网关回 FIN 已穿过 wlan2 后，才通过独立管道通知主测试。
+				if err := c.(*net.TCPConn).CloseWrite(); err != nil {
+					t.Fatal(err)
+				}
+				labRequireEOF(t, c)
+				fmt.Println("LAN_CLOSED")
 			}
 		case 'U':
 			_, e = c.Write(make([]byte, count))
@@ -174,7 +190,7 @@ func labTransfer(t *testing.T, direction byte, size int) float64 {
 	if _, e = conn.Write(h[:]); e != nil {
 		t.Fatal(e)
 	}
-	if direction == 'D' {
+	if direction == 'D' || direction == 'L' {
 		if _, e = conn.Write(make([]byte, size)); e != nil {
 			t.Fatal(e)
 		}
@@ -186,6 +202,10 @@ func labTransfer(t *testing.T, direction byte, size int) float64 {
 		t.Fatal(e)
 	}
 	span := time.Since(start)
+	if direction == 'L' {
+		// 先收对端 FIN 再关闭本端，避免最后一个 LAN ACK 落入后续 WAN 计量区间。
+		labRequireEOF(t, conn)
+	}
 	rate := float64(size*8) / span.Seconds() / 1e6
 	t.Logf("TCP %c bytes=%d elapsed=%s delivered=%.3f Mbps", direction, size, span, rate)
 	return rate
@@ -492,6 +512,7 @@ func TestHTTPTCKernel(t *testing.T) {
 	if os.Getenv("HNC_EXPRESS_LAB") == "clients" {
 		clients = append(clients, "peer2")
 	}
+	var lanPeer *bufio.Reader
 	for _, name := range clients {
 		peer := exec.CommandContext(ctx, "ip", "netns", "exec", name, "/lab.test", "-test.run", "^TestHTTPTCPeer$", "-test.timeout", "6m")
 		peer.Env = append(os.Environ(), "HNC_LAB_PEER=1", "HNC_LAB_CLIENT="+name)
@@ -504,7 +525,11 @@ func TestHTTPTCKernel(t *testing.T) {
 			t.Fatal(e)
 		}
 		defer func() { _ = peer.Process.Kill(); _ = peer.Wait() }()
-		ready, e := bufio.NewReader(out).ReadString('\n')
+		status := bufio.NewReader(out)
+		if name == "peer" {
+			lanPeer = status
+		}
+		ready, e := status.ReadString('\n')
 		if e != nil || strings.TrimSpace(ready) != "PEER_READY" {
 			t.Fatal("cannot start peer", name, ready, e)
 		}
@@ -848,8 +873,11 @@ func TestHTTPTCKernel(t *testing.T) {
 		t.Fatalf("wrong rate or baseline %+v", d)
 	}
 	beforeLAN := labLANClass(t, ctx)
-	if rate := labTransfer(t, 'D', 768<<10); rate < 4 {
+	if rate := labTransfer(t, 'L', 768<<10); rate < 4 {
 		t.Fatalf("LAN pass-through throttled %.3f", rate)
+	}
+	if line, err := lanPeer.ReadString('\n'); err != nil || strings.TrimSpace(line) != "LAN_CLOSED" {
+		t.Fatalf("LAN peer did not confirm TCP close: %q err=%v", line, err)
 	}
 	afterLAN := labLANClass(t, ctx)
 	if afterLAN < beforeLAN+768<<10 {
