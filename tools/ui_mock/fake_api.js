@@ -2084,7 +2084,17 @@
     if (/^(rule_set|rule_clear|template_apply|delay_set|delay_clear|rule_sqm)$/.test(name)) {
       return { ok: true, status: 'verified', detail: det, steps: { config: 'verified', down: 'verified', up: 'verified', readback: 'verified' } };
     }
-    if (/^(cleanup_rules|bl_add|bl_del|app_qos_set|app_limit_set|app_limit_clear|quota_set|quota_clear|schedule_set|schedule_clear)$/.test(name)) {
+    if (name === 'bl_add' || name === 'bl_del') {
+      var target = needDev(p.mac);
+      if (target.sim) {
+        // 模拟设备只更新内存名单。与 simDeviceAction 一样，不返回防火墙核验步骤。
+        SIM.devices.forEach(function (sd) { if (sd.mac === target.mac) sd.blocked = target.status === 'blocked'; });
+        return { ok: true, detail: det + ' (sim)' };
+      }
+      return { ok: true, status: 'verified', detail: '离线模拟 · ' + det,
+        steps: { script: 'verified', rules: 'verified', v4_block: 'verified', v6_block: 'verified' } };
+    }
+    if (/^(cleanup_rules|app_qos_set|app_limit_set|app_limit_clear|quota_set|quota_clear|schedule_set|schedule_clear)$/.test(name)) {
       return { ok: true, status: 'verified', detail: det, steps: { config: 'verified', readback: 'verified' } };
     }
     if (name === 'cleanup_offline_confirmed') return { ok: true, status: 'verified', steps: { cleanup: 'verified' }, detail: det };

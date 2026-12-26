@@ -218,7 +218,7 @@ async function test() {
   {
     const tests = [
       ...['webui_access_set','whitelist_set','device_whitelist_set','dpi_rebind','hotspot_stop'].map(s=>[s,50,52000]),
-      ...['encdns_set','conn_block_add','conn_block_del','app_time_limit_set','app_time_limit_del','category_block_set',
+      ...['bl_add','bl_del','encdns_set','conn_block_add','conn_block_del','app_time_limit_set','app_time_limit_del','category_block_set',
         'cleanup_rules','/api/leakguard/block-domain',
         '/api/v6/update_leash'].map(s=>[s,95,98000]),
       ['/api/leakguard/block-domain',185,190000,{target_scope:'both'}],
@@ -237,16 +237,23 @@ async function test() {
     const browser=bridge('browser').ctx, timers=[], bridgeTimers=[];
     ctx.setTimeout=(fn,ms)=>{bridgeTimers.push(ms);return setTimeout(fn,ms);};
     browser.setTimeout=(fn,ms)=>{if (ms>=6000) timers.push(ms); return setTimeout(fn,ms);};
-    browser.fetch=async()=>({ok:true,status:200,text:async()=>'{"ok":true}'});
+    let redirect;
+    browser.fetch=async(_,init)=>{redirect=init.redirect;return {ok:true,status:200,text:async()=>'{"ok":true}'};};
     for (const [name,sec,ms,body] of tests) {
       await submit(ctx,name,body);
       assert.equal(Number(calls.requests.at(-1).match(/--max-time (\d+)/)[1]),sec,'管理器预算 '+name);
       if (name==='rule_set'||name==='rule_clear') assert.equal(bridgeTimers.at(-1),42000,'管理器回调另留两秒 '+name);
       if (name==='qos_set') assert.equal(bridgeTimers.at(-1),25000,'校准回调另留两秒');
+      if (name==='bl_add'||name==='bl_del') assert.equal(bridgeTimers.at(-1),100000,'设备名单回调另留两秒');
       await submit(browser,name,body);
+      assert.equal(redirect,name==='bl_add'||name==='bl_del'?'error':undefined,'封锁和解封只接受直接回执');
       assert.equal(timers.at(-1),ms,'浏览器预算 '+name);
     }
     assert.equal(calls.requests.length,tests.length);
+    const moved=bridge('next0',[good.replace(/200\s*$/,'307'),good.replace(/200\s*$/,'308')]);
+    for (const name of ['bl_add','bl_del']) await assert.rejects(submit(moved.ctx,name),/HTTP 30[78]/);
+    assert.equal(moved.calls.requests.length,2);
+    assert(!moved.ctx.api.syncBusy && !moved.ctx.api.writeInFlight);
     const messages=[];
     let end, callsN=0;
     browser.fetch=async()=>{
@@ -255,7 +262,7 @@ async function test() {
     };
     const error=p=>p.then(()=>{throw Error('不应排队后执行');},e=>e);
     for (const [key,match] of [['whitelist_set',/白名单/],['webui_access_set',/WebUI/],['encdns_set',/加密 DNS/],['dpi_rebind',/DPI 接口重绑/],
-      ['rmac_policy_set',/随机 MAC/],['client_isolation_set',/客户端隔离/],
+      ['bl_add',/设备封锁/],['bl_del',/解除设备封锁/],['rmac_policy_set',/随机 MAC/],['client_isolation_set',/客户端隔离/],
       ['delay_set',/弱网设置/],['delay_clear',/清除弱网/],['rule_sqm',/低延迟模式/],['device_merge',/设备合并/],['device_unmerge',/设备拆分/],['hotspot_stop',/关闭热点/],['/api/backup',/配置恢复/]]) {
       const prior=callsN;
       const write=submit(browser,key);
@@ -273,7 +280,7 @@ async function test() {
       assert.equal(browser.api.writeInFlight,0);assert(!browser.api.syncBusy);
     }
     browser.fetch=async()=>{throw Error('断开');};
-    for (const name of ['/api/backup','encdns_set','delay_set','delay_clear','rule_sqm','rmac_policy_set','client_isolation_set']) {
+    for (const name of ['/api/backup','bl_add','bl_del','encdns_set','delay_set','delay_clear','rule_sqm','rmac_policy_set','client_isolation_set']) {
       await assert.rejects(submit(browser,name),/断开/);
       assert(!browser.api.syncBusy);
       assert.equal(browser.api.writeInFlight,0);

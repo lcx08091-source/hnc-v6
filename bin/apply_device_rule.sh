@@ -10,6 +10,7 @@
 #   apply_device_rule.sh alloc_mid <mac> [--new-only]
 #   apply_device_rule.sh bl_add <mac>
 #   apply_device_rule.sh bl_del <mac>
+#   apply_device_rule.sh bl_reconcile <mac>  # 仅供后端在执行中断后按现存名单校正
 #
 # 黑名单整体验证后才回 BLOCKLIST=applied action=bl_add|bl_del v6=0|1，
 # 争用 11、失败或无法核验 14。限速与分配使用各自的回执。
@@ -525,7 +526,11 @@ bl_error() {
 bl_read_intent() {
     local raw rc=0 json="$HNC_DIR/bin/hnc_json"
     raw=$(sh "$json" get-top "$RULES" blacklist 2>> "$LOG") || rc=$?
-    case "$rc" in 0) ;; 3) raw='[]' ;; *) return 1 ;; esac
+    case "$rc" in
+        0) ;;
+        3) [ "$CMD" != bl_reconcile ] || return 1; raw='[]' ;;
+        *) return 1 ;;
+    esac
     BL_ENTRY=$(printf '%s\n' "$raw" | awk -v mac="$MAC" '
         {s=s $0}
         END {
@@ -548,7 +553,10 @@ bl_read_intent() {
 bl_store() {
     local action=$1 ip=$2 entry=$3
     bl_read_intent || return 1
-    if [ "$action" = bl_add ] && [ -z "$BL_ENTRY" ]; then
+    if [ "$CMD" = bl_reconcile ]; then
+        # 校正只可更新本设备的地址记录。名单或地址已被他人改写时停止。
+        _gate_held_by_caller && [ "$BL_ENTRY" = "$old_entry" ] && [ "$BL_IP" = "$old_ip" ] || return 1
+    elif [ "$action" = bl_add ] && [ -z "$BL_ENTRY" ]; then
         HNC="$HNC_DIR" sh "$JSON_SET" bl_add "$entry" >> "$LOG" 2>&1 || return 1
     elif [ "$action" = bl_del ] && [ -n "$BL_ENTRY" ]; then
         HNC="$HNC_DIR" sh "$JSON_SET" bl_del "$BL_ENTRY" >> "$LOG" 2>&1 || return 1
@@ -566,6 +574,22 @@ bl_filter() {
     BL_REPLY=$(sh "$IPT" "$command" "${IP:--}" "$MAC" 2>> "$LOG") || return 1
     case "$BL_REPLY" in "BLOCKLIST=applied action=$1 v6="[01]) return 0 ;; esac
     return 1
+}
+
+bl_finish() {
+    if [ "$CMD" = bl_add ]; then
+        notify_offload "$MAC" 1
+    elif [ "$PREV_LIMIT" = false ] && ! has_other_tc_policy; then
+        notify_offload "$MAC" 0
+    fi
+    gate_unlock
+    trap - EXIT
+    if [ -f "$HNC_DIR/bin/hnc_clsact_sync.sh" ]; then
+        sh "$HNC_DIR/bin/hnc_clsact_sync.sh" >> "$LOG" 2>&1 || bl_error "filter and config saved, clsact sync failed"
+    elif [ -e "$HNC_DIR/run/offload_guard.clsact" ]; then
+        bl_error "filter and config saved, clsact sync unavailable"
+    fi
+    printf '%s\n' "$BL_REPLY"
 }
 
 # 只补偿本设备，不回写整份旧 rules.json。旧地址已经换主时仅按当前证据补挂。
@@ -786,7 +810,8 @@ case "$CMD" in
         echo "$RESULT"
         ;;
 
-    bl_add|bl_del)
+    bl_add|bl_del|bl_reconcile)
+        [ "$CMD" != bl_reconcile ] || [ "$#" = 0 ] || emit_err "unexpected reconciliation arguments"
         MAC=$(printf '%s' "$MAC" | tr 'A-F' 'a-f')
         gate_lock || { echo "error: blocklist gate busy"; exit 11; }
         trap 'gate_unlock' EXIT
@@ -797,11 +822,22 @@ case "$CMD" in
         old_action=bl_del; [ -z "$old_entry" ] || old_action=bl_add
         target_ip=$IP; generation=$BL_GENERATION
         desired_ip=""
-        if [ "$CMD" = bl_add ]; then
+        if [ "$CMD" = bl_add ] || { [ "$CMD" = bl_reconcile ] && [ "$old_action" = bl_add ]; }; then
             bl_protected_target && bl_error "protected or unverified target"
             desired_ip=$IP
         fi
         log "$CMD mac=$MAC ip=${IP:-(mac-only)}"
+        if [ "$CMD" = bl_reconcile ]; then
+            # 只跟随持锁后确认的最新名单。失败时不能再用中断前的意图回滚。
+            _gate_held_by_caller && bl_filter "$old_action" || bl_error "filter not verified"
+            bl_target && [ "$BL_GENERATION" = "$generation" ] && [ "$IP" = "$target_ip" ] ||
+                bl_error "client binding changed"
+            bl_store "$old_action" "$desired_ip" "$MAC" && _gate_held_by_caller ||
+                bl_error "persisted state not verified"
+            CMD=$old_action
+            bl_finish
+            exit $?
+        fi
         BL_MUTATION=0
         if ! bl_filter "$CMD"; then
             case "$BL_REPLY" in
@@ -815,19 +851,7 @@ case "$CMD" in
             bl_compensate "client binding changed"
         fi
         bl_store "$CMD" "$desired_ip" "$MAC" || bl_compensate "persisted state not verified"
-        if [ "$CMD" = bl_add ]; then
-            notify_offload "$MAC" 1
-        elif [ "$PREV_LIMIT" = false ] && ! has_other_tc_policy; then
-            notify_offload "$MAC" 0
-        fi
-        gate_unlock
-        trap - EXIT
-        if [ -f "$HNC_DIR/bin/hnc_clsact_sync.sh" ]; then
-            sh "$HNC_DIR/bin/hnc_clsact_sync.sh" >> "$LOG" 2>&1 || bl_error "filter and config saved, clsact sync failed"
-        elif [ -e "$HNC_DIR/run/offload_guard.clsact" ]; then
-            bl_error "filter and config saved, clsact sync unavailable"
-        fi
-        printf '%s\n' "$BL_REPLY"
+        bl_finish
         ;;
 
     *)

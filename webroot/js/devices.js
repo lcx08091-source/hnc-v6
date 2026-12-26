@@ -1958,14 +1958,77 @@ function confirmBlock(d) {
   if (!looksLikeGateway(d)) return Promise.resolve(true);
   return confirmSheet('确认封锁 ' + d.name + '？', '这台设备的 IP（' + esc(d.ip || '—') + '）看起来像网关或上游路由器。封锁它可能让整个热点断网。', '仍然封锁');
 }
-function blockDevice(d) {
-  var mac = d.mac, nm = d.name;
-  return confirmBlock(d).then(function (ok) {
-    if (!ok) return false;
-    return devAct(mac, function () { return api.action('bl_add', { mac: mac }); }, nm + ' 已封锁', null, {
-      undo: function () { return devAct(mac, function () { return api.action('bl_del', { mac: mac }); }, nm + ' 已撤销封锁'); }
+// 封锁脚本可能在保存配置后丢失回执。只提交一次，保留结果，单卡和批量都在读回名单后判断。
+function submitDeviceBlock(d, block) {
+  var item = { mac: d.mac.toLowerCase(), sim: !!d.sim, block: block };
+  return api.action(block ? 'bl_add' : 'bl_del', { mac: d.mac }).then(function (r) {
+    item.result = r; return item;
+  }, function (e) { item.error = e; return item; });
+}
+function readDeviceBlocks() {
+  var gen = api.writeGen;
+  return loadDevices(gen, true).then(function (raw) {
+    if (!raw || raw.devices_available !== true || raw.rules_available !== true || !Array.isArray(raw.devices)) return null;
+    var rows = Object.create(null);
+    raw.devices.forEach(function (row) {
+      var mac = String(row.mac).toLowerCase();
+      rows[mac] = rows[mac] === undefined ? row : null;
+    });
+    return { gen: gen, seq: S.devicesReadSeq, rows: rows };
+  });
+}
+function deviceBlockFeedback(item, snapshot) {
+  var e = item.error, r = item.result || e && e.body || {}, steps = r.steps || {};
+  var row = snapshot && snapshot.gen === api.writeGen && snapshot.seq === S.devicesReadSeq &&
+    !api.writeInFlight && !S.devicesStale && !S.rulesStale && snapshot.rows[item.mac];
+  var known = row && !!row.sim === item.sim && (row.status === 'blocked' || row.status === 'allowed');
+  var matches = known && (row.status === 'blocked') === item.block;
+  function answer(mode, text) {
+    return { mode: mode, text: text, tone: mode === 'complete' ? 'ok' : mode === 'failed' ? 'err' : 'warn', saved: mode === 'complete' };
+  }
+  if (e && /^(sync_busy|repair_busy|action busy)$/.test(r.error)) return answer('skipped', errText(e));
+  // 中断后的复核只说明复核时的状态，不等于用户发起的操作成功。
+  var detail = typeof r.detail === 'string' ? r.detail.slice(0, 100) : '';
+  if (r.status === 'partial') return answer('partial', '操作未完整执行 · ' + (detail || '请核对设备规则'));
+  if (e && (steps.reconciliation === 'verified' || (e.status >= 400 && e.status < 500))) {
+    return answer('failed', '操作失败 · ' + (detail || errText(e)));
+  }
+  if (!known) return answer('unknown', '当前名单未确认，请刷新设备状态');
+  if (e || r.ok !== true || r.error || steps.reconciliation) {
+    return answer('unknown', '操作结果未确认，请核对设备规则' + (detail ? ' · ' + detail : ''));
+  }
+  if (!matches) return answer('unknown', '名单回读与请求不一致，请核对设备状态');
+  if (item.sim && (!r.status || r.status === 'verified')) return answer('complete', '已更新模拟设备');
+  if (r.status !== 'verified' || steps.rules !== 'verified' || steps.v4_block !== 'verified' ||
+      (steps.v6_block !== 'verified' && steps.v6_block !== 'not_applicable') ||
+      (steps.script !== undefined && steps.script !== 'verified')) {
+    return answer('unknown', '已读回名单，封锁规则未核验');
+  }
+  return answer('complete', item.block ? '已封锁' : '已解除封锁');
+}
+function changeDeviceBlock(d, block, el, reverting) {
+  var mac = d.mac, current = devBy(mac);
+  if (S.busy[mac] || S.devicesStale || S.rulesStale || (current && !!current.sim !== !!d.sim) ||
+      (reverting && (!current || current.blocked === block))) {
+    toast('请先核对设备状态', 'warn'); return Promise.resolve(false);
+  }
+  setBusy(mac, true); freezeList(5600);
+  var task = submitDeviceBlock(d, block).then(function (item) {
+    return readDeviceBlocks().catch(function () { return null; }).then(sheetSettled).then(function (snapshot) {
+      return deviceBlockFeedback(item, snapshot);
     });
   });
+  function release() {
+    setBusy(mac, false); refreshCard(mac); updateStatsCounters(); freezeList(5600);
+  }
+  return busyWhile(el, task).then(function (f) {
+    release();
+    f.text = d.name + ' · ' + f.text;
+    return presentFilterChange(f, reverting ? null : function () { return changeDeviceBlock(d, !block, null, true); });
+  }, function (e) { release(); toast(errText(e), 'err'); return false; });
+}
+function blockDevice(d) {
+  return confirmBlock(d).then(function (ok) { return ok ? changeDeviceBlock(d, true) : false; });
 }
 function renameSheet(mac, name, after) {
   sheet('<h3>重命名设备</h3><div class="sub mono">' + esc(mac) + '</div>' +
@@ -2179,13 +2242,17 @@ function deleteTemplate(name) {
 }
 
 /* ═════════════════════ 全局操作 ═════════════════════ */
-function globalRefresh(msg, tone) {
+function globalRefresh(msg, tone, blockSummary) {
   var stale = false;
   var fail = function () { stale = true; };
-  return Promise.all([loadLive().catch(fail), loadDevices().catch(fail)]).then(function () {
+  return Promise.all([loadLive().catch(fail), (blockSummary ? readDeviceBlocks() : loadDevices()).catch(fail)]).then(function (values) {
+    if (blockSummary) {
+      var report = blockSummary(values[1]);
+      msg = report.text; tone = report.tone;
+    }
     stale = stale || !!(S.devicesStale || S.rulesStale);
     if (S.page === 'devices') { renderDevList(false); if (!stale) resetCleanDevInputs(); paintHero(true); paintFresh(); }
-    if (stale) toast((typeof msg === 'string' ? msg + ' · ' : '') + '状态刷新失败，请重试', tone === 'err' ? 'err' : 'warn');
+    if (stale) toast((typeof msg === 'string' ? msg + ' · ' : '') + (blockSummary ? '状态读取失败，请刷新设备列表' : '状态刷新失败，请重试'), tone === 'err' ? 'err' : 'warn');
     else if (msg) toast(typeof msg === 'function' ? msg() : msg, tone);
     return !stale;
   });

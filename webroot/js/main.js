@@ -2096,7 +2096,7 @@ function runBatch(act) {
   confirmSheet('批量' + label, '将对 ' + sel.length + ' 台设备执行「' + label + '」' + (gw.length ? '<br><b style="color:var(--red)">其中 ' + gw.map(function (d) { return esc(d.name); }).join('、') + ' 看起来像网关，封锁可能让热点断网</b>' : ''), label, { safe: act === 'b-unblock' }).then(function (ok) {
     if (!ok) return;
     var counts = { complete: 0, pending: 0, partial: 0, unknown: 0, skipped: 0, failed: 0 };
-    var notes = [];
+    var notes = [], blocks = [];
     var remember = function (note) { if (note && notes.indexOf(note) < 0) notes.push(note); };
     var chain = Promise.resolve();
     sel.forEach(function (target) {
@@ -2109,10 +2109,9 @@ function runBatch(act) {
         return Promise.resolve().then(function () {
           if (act === 'b-clear') return doLimit(d, 0, 0);
           if (act === 'b-cdelay') return doDelay(d, 0, 0, 0);
-          return api.action(act === 'b-block' ? 'bl_add' : 'bl_del', { mac: d.mac }).then(function (r) {
-            return controlOutcome(r, false, false, true, d.sim);
-          });
+          return submitDeviceBlock(d, act === 'b-block');
         }).then(function (res) {
+          if (act === 'b-block' || act === 'b-unblock') { blocks.push(res); return; }
           remember(res.appNote);
           remember(res.sqmNote);
           counts[res.complete ? 'complete' : res.mode]++;
@@ -2122,12 +2121,22 @@ function runBatch(act) {
         }).then(function () { setBusy(d.mac, false); });
       });
     });
-    return chain.then(function () {
+    function summary(snapshot) {
+      blocks.forEach(function (item) {
+        var f = deviceBlockFeedback(item, snapshot);
+        counts[f.mode]++;
+        if (!f.saved) remember(f.text);
+      });
       var msg = label + ' ' + counts.complete + '/' + sel.length + ' 台完成';
       var text = { pending: '待同步', partial: '部分完成', unknown: '未核验', skipped: '未改动', failed: '失败' };
       Object.keys(text).forEach(function (k) { if (counts[k]) msg += ' · ' + counts[k] + ' 台' + text[k]; });
       if (notes.length) msg += ' · ' + notes.join(' · ');
-      return globalRefresh(msg, counts.complete === sel.length ? 'ok' : 'warn');
+      return { text: msg, tone: counts.complete === sel.length ? 'ok' : 'warn' };
+    }
+    return chain.then(function () {
+      if (blocks.length) return globalRefresh(null, null, summary);
+      var result = summary();
+      return globalRefresh(result.text, result.tone);
     });
   }).catch(function (e) { toast(errText(e), 'err'); });
 }
@@ -2466,13 +2475,7 @@ document.addEventListener('click', function (e) {
       if (d && box) deviceControl(d, box, a, act.indexOf('delay') >= 0, act.indexOf('clear-') === 0);
       break;
     case 'unblock':
-      if (!d || !box) break;
-      (function () {
-        var uMac = d.mac, uName = d.name;
-        devAct(uMac, function () { return api.action('bl_del', { mac: uMac }); }, uName + ' 已解除封锁', a, {
-          undo: function () { return devAct(uMac, function () { return api.action('bl_add', { mac: uMac }); }, uName + ' 已恢复封锁'); }
-        });
-      })();
+      if (d && box) changeDeviceBlock(d, false, a);
       break;
     case 'rename': if (!d || !box) break; renameSheet(d.mac, d.manual || d.name !== d.mac ? d.name : ''); break;
     case 'copy-mac': if (!d || !box) break; copyText(d.mac).then(function (ok) { toast(ok ? '已复制 ' + d.mac : '复制失败', ok ? 'ok' : 'err'); }); break;

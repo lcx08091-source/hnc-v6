@@ -846,7 +846,9 @@ function bridgeReq(method, path, body, opt, retried) {
     if (status < 400 && !out.trim()) throw HttpError('管理器桥接未返回响应正文，请用本机浏览器打开面板', status);
     var obj = parseJSON(out, status);
     if (status === 401 && typeof invalidateDpiSession === 'function') invalidateDpiSession('本地密钥校验失败');
-    if (status >= 400) throw HttpError(status === 401 ? '本地密钥校验失败 (401) · 可在设置里重启服务' : (obj.error || ('HTTP ' + status)) + (obj.detail ? ' · ' + obj.detail : ''), status, obj);
+    if (status >= 400 || (opt.noRedirect && (status < 200 || status >= 300))) {
+      throw HttpError(status === 401 ? '本地密钥校验失败 (401) · 可在设置里重启服务' : (obj.error || ('HTTP ' + status)) + (obj.detail ? ' · ' + obj.detail : ''), status, obj);
+    }
     return obj;
   });
 }
@@ -862,6 +864,7 @@ function fetchReq(method, path, body, opt) {
     }, opt.timeout || 9000);
   });
   var init = { method: method, credentials: 'same-origin', cache: 'no-store', headers: { 'Cache-Control': 'no-cache' }, signal: ctrl ? ctrl.signal : undefined };
+  if (opt.noRedirect) init.redirect = 'error';
   // 超时覆盖响应正文; Promise.race 也让没有 AbortController 的旧 WebView 能释放请求队列。
   var response = Promise.resolve().then(function () {
     if (method === 'POST') { init.headers['Content-Type'] = 'application/json'; init.headers['X-HNC-CSRF'] = '1'; init.body = JSON.stringify(body || {}); }
@@ -906,6 +909,7 @@ function isDataplaneRepair(name, params) {
 // 只有这些写入会等待跨进程恢复或较长的规则同步。秒数给 curl，外层控制器多预留 2~5 秒。
 var syncWriteLabels = {
   webui_access_set: 'WebUI 访问设置', whitelist_set: '全局白名单', device_whitelist_set: '设备白名单',
+  bl_add: '设备封锁', bl_del: '解除设备封锁',
   client_isolation_set: '客户端隔离', rmac_policy_set: '随机 MAC 策略',
   delay_set: '弱网设置', delay_clear: '清除弱网', rule_sqm: '低延迟模式',
   encdns_set: '加密 DNS', conn_block_add: '连接封锁', conn_block_del: '解除连接封锁',
@@ -1001,6 +1005,8 @@ var api = {
     var sync = syncWriteBudget(name, p);
     var options = repair ? { timeout: 180000, maxTime: 175 } :
       name === 'debug_bundle' ? { timeout: 110000, maxTime: 105 } : sync || Object.assign({}, defOpt, opt);
+    // 307/308 会重发 POST。设备名单写入只接受本次请求的直接回执。
+    if (name === 'bl_add' || name === 'bl_del') options.noRedirect = true;
     var run = function () {
       var done = api.beginWrite(skipFence, name);
       return Promise.resolve().then(function () {

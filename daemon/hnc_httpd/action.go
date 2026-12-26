@@ -1024,11 +1024,15 @@ func actionBLDel(hncDir string, p map[string]string) actionResp {
 	return applyBlacklistAction(hncDir, mac, false)
 }
 
-func applyBlacklistAction(dir, mac string, blocked bool) actionResp {
-	op, detail := "bl_del", "removed from blacklist"
+func blocklistCommand(blocked bool) (string, string) {
 	if blocked {
-		op, detail = "bl_add", "blacklisted"
+		return "bl_add", "blacklisted"
 	}
+	return "bl_del", "removed from blacklist"
+}
+
+func applyBlacklistAction(dir, mac string, blocked bool) actionResp {
+	op, detail := blocklistCommand(blocked)
 	var res blNativeResult
 	if useNativeDataplane(dir) {
 		res = tryNativeBlacklistSetEx(dir, mac, blocked)
@@ -1044,13 +1048,59 @@ func applyBlacklistAction(dir, mac string, blocked bool) actionResp {
 	cancelFirewallCompensation(dir, mac)
 	rc, out := runBin(dir, "apply_device_rule.sh", op, mac)
 	rulesStore.Invalidate(dir)
-	if rc != 0 {
-		r := actionResp{OK: false, Error: "apply failed", Detail: strings.TrimSpace(out), Status: actionStatusFailed}
-		if res.RolledBack {
-			r.Steps = res.Commit.steps()
+	var r actionResp
+	switch rc {
+	case 0:
+		r = confirmBlocklistScript(dir, mac, blocked, out)
+	case 124, 125, 130, 143, -1:
+		// The helper can be killed between a firewall change and the
+		// rules.json commit, or after both. Do not replay the request.
+		r = reconcileInterruptedBlocklist(dir, mac)
+	default:
+		r = actionResp{OK: false, Error: "apply failed", Detail: strings.TrimSpace(out), Status: actionStatusFailed}
+		if strings.Contains(out, "filter and config saved,") || strings.Contains(out, "rollback_verified=0") {
+			r.Status, r.Error, r.Detail = actionStatusPartial, "partial", "设备过滤未全部确认，请刷新设备并核对封锁状态"
 		}
+	}
+	if res.RolledBack && !r.OK {
+		for k, v := range res.Commit.steps() {
+			r = r.withStep("native_"+k, v)
+		}
+	}
+	return r
+}
+
+// Only the script can read the latest intent and synchronize this device
+// under the same rule lock. No retry of the original addition or removal.
+// A verified result describes the current state, not success of the click.
+func reconcileInterruptedBlocklist(dir, mac string) actionResp {
+	rc, out := runBin(dir, "apply_device_rule.sh", "bl_reconcile", mac)
+	rulesStore.Invalidate(dir)
+	r := actionResp{Status: actionStatusPartial, Error: "partial", Detail: "操作中断，封锁状态未确认。请刷新设备并核对规则"}
+	r = r.withStep("reconciliation", actionStepUnknown)
+	if rc != 0 {
 		return r
 	}
+	blocked, err := storedBlacklistIntent(dir, mac)
+	if err != nil {
+		return r.withStep("rules", actionStepUnknown)
+	}
+	check := confirmBlocklistScript(dir, mac, blocked, out)
+	for k, v := range check.Steps {
+		r = r.withStep(k, v)
+	}
+	if check.OK && check.Status == actionStatusVerified {
+		r.Detail = "操作中断，重新核对后设备未封锁"
+		if blocked {
+			r.Detail = "操作中断，重新核对后设备已封锁"
+		}
+		r = r.withStep("reconciliation", actionStepVerified)
+	}
+	return r
+}
+
+func confirmBlocklistScript(dir, mac string, blocked bool, out string) actionResp {
+	op, detail := blocklistCommand(blocked)
 	r := blacklistResp(dir, mac, blocked, detail, fwCommitResult{}, false)
 	need6, _ := fwV6Needed(dir)
 	want := "BLOCKLIST=applied action=" + op + " v6="
@@ -1066,11 +1116,6 @@ func applyBlacklistAction(dir, mac string, blocked bool) actionResp {
 	if r.Status == actionStatusApplied {
 		r.OK = false
 		r.Status, r.Error, r.Detail = actionStatusPartial, "partial", "设备过滤脚本已返回，内核读回未确认"
-	}
-	if res.RolledBack && !r.OK {
-		for k, v := range res.Commit.steps() {
-			r = r.withStep("native_"+k, v)
-		}
 	}
 	return confirmBlacklistAction(dir, mac, blocked, r)
 }
@@ -1287,9 +1332,15 @@ func scriptExecutionLimits(script string, args ...string) (int, int) {
 	limit := commandTextLimit
 	switch script {
 	case "apply_device_rule.sh":
-		if len(args) > 0 && (args[0] == "limit" || args[0] == "clear") {
-			// 此流程还要在同一把锁下核验两端及保存结果，失败时有一次补偿。
-			timeoutSec = 15
+		if len(args) > 0 {
+			switch args[0] {
+			case "limit", "clear":
+				// 此流程还要在同一把锁下核验两端及保存结果，失败时有一次补偿。
+				timeoutSec = 15
+			case "bl_add", "bl_del", "bl_reconcile":
+				// Includes rule-lock contention, dual-stack checks and persistent state.
+				timeoutSec = 20
+			}
 		}
 	case "tc_manager.sh":
 		if len(args) > 0 && args[0] == "restore" {

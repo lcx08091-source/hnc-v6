@@ -217,3 +217,85 @@ for mock_ip in '3: wlan2 inet 192.0.2.5/24 scope global' 'default via 192.0.2.5 
 done
 assert_eq 0 "$bad" && ! bl_saved && ! bl_has "$bl4" "$blmac" && test_pass
 bl_done
+
+bl_seed "中断校正：封禁只写入双栈时按空名单移除目标规则，重复核验不再写"
+cp "$blrules" "$blrules.before"
+bl_call bl_add
+bad=0
+[ "$blrc" = 0 ] && bl_has "$bl4" "$blmac" && bl_has "$bl6" "$blmac" || bad=1
+cp "$blrules.before" "$blrules"
+bl_call bl_reconcile AA:BB:CC:DD:EE:05
+[ "$blrc" = 0 ] && [ "$blout" = 'BLOCKLIST=applied action=bl_del v6=1' ] &&
+    ! bl_has "$bl4" "$blmac" && ! bl_has "$bl6" "$blmac" && ! bl_has "$bl4" '192.0.2.5' || bad=1
+: > "$MOCK_LOG"
+bl_call bl_reconcile
+assert_eq 0 "$bad" && assert_eq 0 "$blrc" && assert_eq 'BLOCKLIST=applied action=bl_del v6=1' "$blout" &&
+assert_eq 0 "$(grep -Ec ' -[NIFADX] ' "$MOCK_LOG")" && bl_has "$MOCK_LOG" 'filter -S' &&
+cmp -s "$blrules.before" "$blrules" && bl_has "$bl4" "$blother" && bl_has "$bl6" "$blother" && test_pass
+bl_done
+
+bl_seed "中断校正：以已经落盘的名单补回双栈及地址，保留其他设备，重复校正幂等"
+printf '{"devices":{"%s":{"name":"keep"}},"blacklist":["%s","%s"]}\n' "$blother" "$blmac" "$blother" > "$blrules"
+bl_call bl_reconcile
+bad=0
+[ "$blrc" = 0 ] && [ "$blout" = 'BLOCKLIST=applied action=bl_add v6=1' ] &&
+    bl_has "$bl4" "$blmac" && bl_has "$bl6" "$blmac" && bl_has "$bl4" '-d 192.0.2.5 -j DROP' &&
+    [ "$(sh "$HNC_DIR/bin/hnc_json" get-device "$blrules" "$blmac" blocked_ip)" = '"192.0.2.5"' ] || bad=1
+: > "$MOCK_LOG"
+bl_call bl_reconcile
+assert_eq 0 "$bad" && assert_eq 0 "$blrc" && assert_eq 'BLOCKLIST=applied action=bl_add v6=1' "$blout" &&
+assert_eq 0 "$(grep -Ec ' -[NIFADX] ' "$MOCK_LOG")" && bl_has "$MOCK_LOG" 'filter -S' &&
+bl_has "$blrules" '"keep"' && bl_has "$blrules" "\"$blmac\",\"$blother\"" &&
+bl_has "$bl4" "$blother" && bl_has "$bl6" "$blother" && test_pass
+bl_done
+
+bl_seed "中断校正：解封后清理旧 blocked_ip，保留换主后仍被封禁的地址"
+bl_call bl_add
+first=$blrc
+printf '{"devices":{"%s":{"blocked_ip":"192.0.2.5"}},"blacklist":["%s"]}\n' "$blmac" "$blother" > "$blrules"
+printf '{"%s":{"iface":"wlan2","ip":"192.0.2.5","online":true}}\n' "$blother" > "$bldevs"
+bl_call bl_reconcile
+assert_eq 0 "$first" && assert_eq 0 "$blrc" && assert_eq 'BLOCKLIST=applied action=bl_del v6=1' "$blout" &&
+! bl_has "$blrules" '192.0.2.5' && bl_has "$blrules" "$blother" &&
+! bl_has "$bl4" "$blmac" && ! bl_has "$bl6" "$blmac" &&
+bl_has "$bl4" '-d 192.0.2.5 -j DROP' && bl_has "$bl4" "$blother" && bl_has "$bl6" "$blother" && test_pass
+bl_done
+
+for fault in missing invalid duplicate protected denied; do
+    bl_seed "中断校正：$fault 无可信名单、目标或双栈读数时拒绝写入"
+    printf '{"devices":{},"blacklist":["%s"]}\n' "$blmac" > "$blrules"
+    case "$fault" in
+        missing) echo '{"devices":{}}' > "$blrules" ;;
+        invalid) echo '{"devices":{},"blacklist":["aa"]}' > "$blrules" ;;
+        duplicate) printf '{"devices":{},"blacklist":["%s","%s"]}\n' "$blmac" "$blmac" > "$blrules" ;;
+        protected) export MOCK_STDOUT_ip='default via 192.0.2.5 dev wlan2' ;;
+        denied) echo "deny ip6tables filter -S" > "$blfault" ;;
+    esac
+    cp "$blrules" "$blrules.before"; cp "$bl4" "$bl4.prev"; cp "$bl6" "$bl6.prev"
+    bl_call bl_reconcile
+    assert_ne 0 "$blrc" && assert_not_contains "$blout" "BLOCKLIST=applied" &&
+    cmp -s "$blrules.before" "$blrules" && cmp -s "$bl4.prev" "$bl4" && cmp -s "$bl6.prev" "$bl6" && test_pass
+    bl_done
+done
+
+for fault in reassigned newer_intent lost_write; do
+    bl_seed "中断校正：$fault 写后核验失败不得覆盖新设置或返回成功"
+    printf '{"devices":{},"blacklist":["%s"]}\n' "$blmac" > "$blrules"
+    cp "$blrules" "$blrules.expected"
+    case "$fault" in
+        lost_write) echo 'exit 0' > "$HNC_DIR/bin/json_set.sh" ;;
+        reassigned|newer_intent)
+            mv "$HNC_DIR/bin/iptables_manager.sh" "$HNC_DIR/bin/iptables_manager.real"
+            echo 'sh "$HNC_DIR/bin/iptables_manager.real" "$@" || exit $?' > "$HNC_DIR/bin/iptables_manager.sh"
+            if [ "$fault" = reassigned ]; then
+                echo 'echo 28 > "$HNC_DIR/net/wlan2/ifindex"' >> "$HNC_DIR/bin/iptables_manager.sh"
+            else
+                printf '{"devices":{},"blacklist":["%s"]}\n' "$blother" > "$blrules.expected"
+                echo 'cp "$HNC_DIR/data/rules.json.expected" "$HNC_DIR/data/rules.json"' >> "$HNC_DIR/bin/iptables_manager.sh"
+            fi ;;
+    esac
+    bl_call bl_reconcile
+    assert_ne 0 "$blrc" && assert_not_contains "$blout" "BLOCKLIST=applied" &&
+    cmp -s "$blrules.expected" "$blrules" && bl_has "$bl4" "$blother" && bl_has "$bl6" "$blother" && test_pass
+    bl_done
+done
