@@ -19,18 +19,22 @@ import (
 // Wire bytes and binding to the same NAS client are covered independently
 // in qmibands including the optional offline kernel guest.
 type lockRig struct {
-	phone                 *cardPhone
-	stock, now            qmibands.ControlSnapshot
-	ranges                [2]string
-	mode, physical        string
-	writes                []string
-	dropAck, ignore, deny bool
-	probes                int
-	rfReads, rfClient     int
-	rfGuard               string
+	phone                  *cardPhone
+	stock, now             qmibands.ControlSnapshot
+	ranges                 [2]string
+	mode, physical         string
+	writes                 []string
+	dropAck, ignore, deny  bool
+	probes                 int
+	rfReads, rfClient      int
+	rfGuard                string
+	servingRAT, servingWhy string
+	servingReads           int
+	reject                 bool
+	onServing              func(int, *qmibands.ServingCell)
 }
 
-const stockRanges = "1:1,2:-;3:1,3,41:-;6:41,78:-"
+const stockRanges = "1:1,2:-;2:1,8:-;3:1,3,41:-;6:41,78:-"
 
 func testModem(t *testing.T) *lockRig {
 	p := testPhone(t)
@@ -55,6 +59,15 @@ func testModem(t *testing.T) *lockRig {
 func (r *lockRig) bridge(ctx context.Context, line string) string {
 	f := strings.Split(line, " ")
 	switch f[0] {
+	case "SERVING_MAP":
+		if r.rfGuard != "" {
+			return r.rfGuard
+		}
+		rat := r.servingRAT
+		if rat == "" {
+			rat = "NR"
+		}
+		return r.bridge(ctx, "RF_MAP") + " " + rat
 	case "RF_MAP":
 		if r.rfGuard != "" {
 			return r.rfGuard
@@ -98,6 +111,25 @@ func (r *lockRig) run(ctx context.Context, j qmibands.ControlJob) qmibands.Contr
 		r.probes++
 		return out
 	}
+	if j.Op == "serving" {
+		if !j.RF.Valid() || j.Target != nil || j.Plan != nil || !j.RF.Base.Same(before) {
+			out.State = qmibands.Ambiguous
+			return out
+		}
+		r.servingReads++
+		v := &qmibands.ServingCell{Basis: "split", Target: &qmibands.CellInput{Band: 78, Channel: 630048, PCI: 989, SCS: 1}}
+		if r.servingRAT == "LTE" {
+			v = &qmibands.ServingCell{Basis: "lte", Target: &qmibands.CellInput{Band: 3, Channel: 1789, PCI: 246, SCS: -1}}
+		}
+		if r.servingWhy != "" {
+			v = &qmibands.ServingCell{Why: r.servingWhy}
+		}
+		if r.onServing != nil {
+			r.onServing(r.servingReads, v)
+		}
+		out.Serving = v
+		return out
+	}
 	if j.Op == "rf" {
 		if !j.RF.Valid() || j.Target != nil || j.Plan != nil {
 			r.phone.t.Fatal("malformed RF query")
@@ -122,7 +154,8 @@ func (r *lockRig) run(ctx context.Context, j qmibands.ControlJob) qmibands.Contr
 	i := p.Client - 1
 	r.writes = append(r.writes, fmt.Sprintf("%s:%s:%d", j.Op, p.Family, p.Client))
 	out.Sent = true
-	if r.deny {
+	if r.deny || r.reject {
+		out.Rejected = r.reject
 		out.State = qmibands.Busy
 		return out
 	}
@@ -172,6 +205,11 @@ func (r *lockRig) run(ctx context.Context, j qmibands.ControlJob) qmibands.Contr
 		if p.Family == "lte_pci" {
 			r.now.LTEKeys[i] = k
 		} else {
+			r.now.NRAckOnly[i] = false
+			if j.Op == "restore" {
+				k = p.Base.NRKeys[i]
+				r.now.NRAckOnly[i] = p.Base.NRAckOnly[i]
+			}
 			r.now.NRKeys[i] = k
 		}
 	default:
@@ -360,9 +398,9 @@ func TestRadioModemRangesSingleFamily(t *testing.T) {
 		name, raw string
 		mask      int
 	}{
-		{"LTE-only", "3:1,3,41:-", 790535},
+		{"LTE-only", "3:1,3,41:-", radioLTE},
 		{"NR-disabled", stockRanges, 790535 &^ radioNR},
-		{"NR-only", "6:41,78:-", 790535},
+		{"NR-only", "6:41,78:-", radioNR},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := testModem(t)

@@ -314,7 +314,7 @@ func TestRadioModemRefusalDoesNotOwnEqualExternalTarget(t *testing.T) {
 					before.Legacy = [8]byte{0: 1}
 					r.now.Profiles[0] = before
 				} else {
-					r.ranges[1] = "1:1,2:-;3:1:-;6:41,78:-"
+					r.ranges[1] = "1:1,2:-;2:1,8:-;3:1:-;6:41,78:-"
 				}
 				expected, hal := r.now, r.ranges
 				called := tc.refusal == ""

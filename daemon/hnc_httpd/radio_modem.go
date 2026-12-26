@@ -13,21 +13,28 @@ import (
 // timer, maintenance handoff and busy gate. Never mix the two backends in
 // one operation or follow a failed write with a write through a second path.
 type modemRecord struct {
-	QMI    *qmibands.ControlPlan `json:"qmi,omitempty"`
-	Ranges *rangePlan            `json:"ranges,omitempty"`
+	Current bool `json:"current,omitzero"`
+	// Only populated after the worker matched the target again and
+	// acknowledged the withdrawal. A new GET is still mandatory.
+	ClearAck bool                  `json:"clear_ack,omitzero"`
+	QMI      *qmibands.ControlPlan `json:"qmi,omitempty"`
+	Ranges   *rangePlan            `json:"ranges,omitempty"`
 }
 type modemOffer struct {
-	token   string
-	expires time.Time
-	slot    int
-	cards   cardMap
-	client  int
-	profile *qmibands.ControlSnapshot
-	ranges  string
+	token       string
+	expires     time.Time
+	slot        int
+	cards       cardMap
+	client      int
+	profile     *qmibands.ControlSnapshot
+	measurement *servingGrant
+	canMeasure  bool
+	ranges      string
 }
 type modemSession struct {
 	run                           modemWorker
 	extended                      bool
+	serviceMatch                  bool
 	blocked                       bool
 	rechecks                      int
 	offer                         modemOffer
@@ -50,13 +57,17 @@ func (p *radioPending) validModem() bool {
 		if !q.Valid() || !permitsFamily(p.Before, q.Family) || q.Base.UIM[q.Client-1] != p.Slot {
 			return false
 		}
+		if m.Current && (!p.HadData || q.Family != "lte_pci" && q.Family != "nr_pci" && q.Family != "nr_channel") ||
+			q.AckTrial71 && !m.Current || m.ClearAck && (!q.AckTrial71 || p.Attempts == 0) {
+			return false
+		}
 		expectedPeer := 0
 		if p.Peer != "" {
 			expectedPeer = 3 - p.Slot
 		}
 		return q.Base.UIM[2-q.Client] == expectedPeer
 	}
-	return m.Ranges.valid(p.Before)
+	return !m.Current && !m.ClearAck && m.Ranges.valid(p.Before)
 }
 
 func (m *modemRecord) kind() (string, string) {
@@ -232,7 +243,7 @@ func (c *radioTrialController) getControl(ctx context.Context) (*qmibands.Contro
 		return nil, "当前设备没有可用的基带助手。"
 	}
 	v := c.modem.run(ctx, qmibands.ControlJob{Op: "probe"})
-	if !v.Valid() || v.Sent || v.RF != nil || ctx.Err() != nil || v.State != qmibands.Observed {
+	if !v.Valid() || v.Sent || v.RF != nil || v.Serving != nil || ctx.Err() != nil || v.State != qmibands.Observed {
 		return nil, modemProblem(v.State)
 	}
 	return v.Snapshot, ""
@@ -288,7 +299,12 @@ func (c *radioTrialController) probeLock(ctx context.Context, req radioLockReque
 		o.NRCell = len(targets.NR) != 0
 		ret.Options = &o
 		ret.Targets = &targets
-		if !o.BandLTE && !o.BandSA && !o.BandNSA && !o.LTECell && !o.NRCell {
+		if m.frame.active == req.Slot && selected.link == "UP" {
+			ret.ReceiptOnly = permitsFamily(selected.mask, "nr_pci") && snapshot.CanTryReceiptNR(offer.client)
+			ret.CanMeasure = o.LTECell || o.NRCell || ret.ReceiptOnly
+			offer.canMeasure = ret.CanMeasure
+		}
+		if !ret.CanMeasure && !o.BandLTE && !o.BandSA && !o.BandNSA && !o.LTECell && !o.NRCell {
 			if o.LTEState == "occupied" || o.NRState == "occupied" {
 				return fail("检测到已有小区限制，HNC 不会覆盖或清除。")
 			}
@@ -303,6 +319,11 @@ func (c *radioTrialController) probeLock(ctx context.Context, req radioLockReque
 		rows, ok := parseRanges(raw, true)
 		if !ok {
 			return fail("已有信道限制或选网列表不完整，未覆盖。")
+		}
+		if c.run != nil && radioPlatform(ctx, c.run) == "qualcomm" {
+			if risk := rows.qualcommReplayRisk(selected.mask); risk != "" {
+				return fail(risk)
+			}
 		}
 		o := rows.options(selected.mask)
 		if len(o.LTE)+len(o.NR) == 0 {
@@ -368,6 +389,20 @@ func (o modemOffer) proposal(req radioLockRequest) (radioPending, *qmibands.Cell
 	f := o.cards.frame
 	sel, peer := f.slots[o.slot-1], f.slots[2-o.slot]
 	p = radioPending{Slot: o.slot, ID: sel.binding, Peer: peer.binding, Before: sel.mask, PeerBefore: peer.mask, Modem: &modemRecord{}}
+	if req.Sample != "" {
+		if !o.sampleMatches(req) {
+			return p, nil, "", "小区样本已过期，请重新读取。"
+		}
+		plan := o.measurement.plan(req.Family)
+		if plan == nil || !permitsFamily(sel.mask, req.Family) {
+			return p, nil, "", "当前小区与所选试用方式不匹配。"
+		}
+		if req.Op == "apply" && (req.AcceptUnknown != nil && *req.AcceptUnknown) != plan.AckTrial71 {
+			return p, nil, "", "请核对原锁状态，确认风险后再试用。"
+		}
+		p.Modem.QMI, p.Modem.Current = plan, true
+		return p, nil, "", ""
+	}
 	if o.profile == nil {
 		plan, target, ok := rangeTarget(o.ranges, sel.mask, req)
 		if !ok {
@@ -398,18 +433,21 @@ func (o modemOffer) proposal(req radioLockRequest) (radioPending, *qmibands.Cell
 	return p, t, "", ""
 }
 
-func (c *radioTrialController) sendLock(ctx context.Context, p *radioPending, restore *lockObservation, t *qmibands.CellInput, raw string) (ack, notSent bool, detail string) {
+func (c *radioTrialController) sendLock(ctx context.Context, p *radioPending, restore *lockObservation, t *qmibands.CellInput, raw string, source *qmibands.ServingCell) (ack, notSent, rejected bool, detail string) {
 	if q := p.Modem.QMI; q != nil {
 		job := qmibands.ControlJob{Op: "apply", Plan: q, Target: t}
+		if source != nil {
+			job.Source74, job.Basis74 = source.Target, source.Basis
+		}
 		if restore != nil {
 			job.Op = "restore"
 			job.RestoreRoute = restore.route
 		}
 		v := c.modem.run(ctx, job)
 		if v.Valid() && v.State == qmibands.Observed && v.Sent && v.Ack {
-			return true, false, ""
+			return true, false, false, ""
 		}
-		return false, v.Valid() && v.NotSent, modemProblem(v.State)
+		return false, v.Valid() && v.NotSent, v.Valid() && v.Rejected, modemProblem(v.State)
 	}
 	op, before, after := "RANGE_SET", p.Modem.Ranges.Before, raw
 	if restore != nil {
@@ -417,7 +455,7 @@ func (c *radioTrialController) sendLock(ctx context.Context, p *radioPending, re
 	}
 	answer := c.bridge(ctx, fmt.Sprintf("%s %d %s %s %s", op, p.Slot, p.ID, before, after))
 	if answer == "ACK" {
-		return true, false, ""
+		return true, false, false, ""
 	}
-	return false, cardNotSent(answer), cardReason(answer)
+	return false, cardNotSent(answer), answer == "REJECTED", cardReason(answer)
 }
