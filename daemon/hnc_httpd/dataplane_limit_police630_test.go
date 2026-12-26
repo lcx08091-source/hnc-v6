@@ -117,7 +117,7 @@ func TestLimitPoliceRenew630(t *testing.T) {
 			case "source":
 				nativeCollectDevIPv6Fn = func(string, string, string) []string { return []string{"2408:8000::1"} }
 			case "selector":
-				k.filters[0].source = "192.168.43.88"
+				k.filterAt(t, 302).source = "192.168.43.88"
 			case "guard":
 				p.guard = func() error {
 					if len(k.calls) > 0 {
@@ -128,7 +128,7 @@ func TestLimitPoliceRenew630(t *testing.T) {
 			case "retry":
 				k.result = func(cmd string) (bool, error) {
 					if strings.Contains(cmd, "ingress") {
-						k.filters[0].kind = "flower"
+						k.filterAt(t, 302).kind = "flower"
 						return true, errors.New("busy")
 					}
 					return false, nil
@@ -145,7 +145,7 @@ func TestLimitPoliceRenew630(t *testing.T) {
 					t.Fatalf("兼容重试或后续命令越权 %v %v", err, k.calls)
 				}
 			case "same":
-				if err != nil || len(k.filters) != 3 || k.filters[0].rate != 62_750 || !strings.Contains(strings.Join(k.calls, "\n"), "rate 502kbit burst 65536b") {
+				if err != nil || len(k.filters) != 3 || k.filterAt(t, 302).rate != 62_750 || !strings.Contains(strings.Join(k.calls, "\n"), "rate 502kbit burst 65536b") {
 					t.Fatalf("0.5015 Mbps 应与脚本一致舍入至 502 kbit/s %v %+v %v", err, k.filters, k.calls)
 				}
 			}

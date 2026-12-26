@@ -987,28 +987,20 @@ og_lock() {
         return 0
     fi
     mkdir -p "$RUN" 2>/dev/null
-    local _n=0 _max_ticks="${1:-150}" _lp _now _mtime _grave
+    local _n=0 _max_ticks="${1:-150}" _lib _hnc_reclaim_only=1
     if [ "${HNC_TEST_MODE:-0}" = 1 ] && [ -n "$HNC_GUARD_LOCK_TICKS" ]; then _max_ticks=$HNC_GUARD_LOCK_TICKS; fi
     while ! mkdir "$OG_LOCK" 2>/dev/null; do
-        _lp=$(cat "$OG_LOCK/pid" 2>/dev/null)
-        case "$_lp" in ''|0*|*[!0-9]*|??????????*) _lp="" ;; esac
-        _now=$(now_s)
-        if [ -n "$_lp" ] && [ ! -d "/proc/$_lp" ] && ! kill -0 "$_lp" 2>/dev/null &&
-           [ "$(cat "$OG_LOCK/pid" 2>/dev/null)" = "$_lp" ]; then
-            _grave="${OG_LOCK}.stale.$$.$_now"
-            if mv "$OG_LOCK" "$_grave" 2>/dev/null; then
-                rm -rf "$_grave" 2>/dev/null
-                continue
-            fi
-        elif [ -z "$_lp" ]; then
-            _mtime=$(stat -c %Y "$OG_LOCK" 2>/dev/null) || _mtime=0
-            if [ "$_mtime" -gt 0 ] && [ $((_now - _mtime)) -ge 5 ]; then
-                _grave="${OG_LOCK}.stale.$$.$_now"
-                if mv "$OG_LOCK" "$_grave" 2>/dev/null; then
-                    rm -rf "$_grave" 2>/dev/null
-                    continue
-                fi
-            fi
+        # 仅在发生冲突时加载。回收者必须固定最初看到的目录，避免删除同名的新锁。
+        # 裁剪环境缺少锁库时仍可等原持有者释放，但不能强行拆锁。
+        if [ "$_n" = 0 ] && ! command -v _try_reclaim_stale >/dev/null 2>&1; then
+            for _lib in "${0%/*}/hnc_lock.sh" "$HNC_DIR/bin/hnc_lock.sh"; do
+                [ -f "$_lib" ] && [ -r "$_lib" ] && [ ! -L "$_lib" ] || continue
+                . "$_lib"
+                break
+            done
+        fi
+        if command -v _try_reclaim_stale >/dev/null 2>&1 && _try_reclaim_stale "$OG_LOCK"; then
+            continue
         fi
         # 活进程可能正在等待 ipc 或内核，不因锁年龄到期抢锁。
         if usleep 100000 2>/dev/null || sleep 0.1 2>/dev/null; then
@@ -1019,8 +1011,7 @@ og_lock() {
         fi
         [ "$_n" -ge "$_max_ticks" ] && return 1
     done
-    echo "$$" > "$OG_LOCK/pid" 2>/dev/null || { rmdir "$OG_LOCK" 2>/dev/null; return 1; }
-    now_s > "$OG_LOCK/ts" 2>/dev/null
+    (set -C; echo "$$" > "$OG_LOCK/pid") 2>/dev/null || { rmdir "$OG_LOCK" 2>/dev/null; return 1; }
     export HNC_OFFLOAD_GUARD_LOCK_HELD="$$"
     return 0
 }
@@ -1030,8 +1021,9 @@ og_unlock() {
         _OG_LOCK_REENTRANT=0
         return 0
     fi
-    if [ "$(cat "$OG_LOCK/pid" 2>/dev/null)" = "$$" ]; then
-        rm -rf "$OG_LOCK" 2>/dev/null
+    if [ ! -L "$OG_LOCK" ] && [ ! -L "$OG_LOCK/pid" ] && [ -f "$OG_LOCK/pid" ] &&
+        [ "$(cat "$OG_LOCK/pid" 2>/dev/null)" = "$$" ]; then
+        rm -f "$OG_LOCK/pid" && rmdir "$OG_LOCK" 2>/dev/null
         unset HNC_OFFLOAD_GUARD_LOCK_HELD
     fi
 }

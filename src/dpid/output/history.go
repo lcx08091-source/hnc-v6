@@ -7,6 +7,7 @@ package output
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"log"
 	"os"
 	"path/filepath"
@@ -52,8 +53,12 @@ type historySample struct {
 }
 
 // 计数对象的生存期就是一次归属。设备淘汰后即使 MAC 和应用 ID 相同，
-// 新对象仍从零累计。只保留上次采样的对象及至多一批待补写的增量。
+// 新对象仍从零累计。
 type historyCounters struct{ tx, rx uint64 }
+
+// 每个样本约 88 字节（64 位），追加重试缓存不随故障时长无限增长。
+// 单个失败批次即使超过上限也整体保留，避免部分提交。
+const historyRetryRows = 8192
 
 type HistorySampler struct {
 	w         *Writer
@@ -62,6 +67,7 @@ type HistorySampler struct {
 	last      map[*labelStat]historyCounters
 	pending   []historySample
 	pendingAt time.Time
+	gapAt     time.Time
 }
 
 func NewHistorySampler(w *Writer) *HistorySampler {
@@ -75,7 +81,7 @@ func (h *HistorySampler) SetEnabled(v bool) {
 }
 
 // Tick 在当前周期只持有采样锁，文件操作不占用采集写锁。
-// 补写成功前不再推进游标，保留失败批次原来的时间和 UTC 日期。
+// 重试期间继续按真实采样时刻记录增量，避免跨日恢复后全部落到新一天。
 func (h *HistorySampler) Tick(now time.Time) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -83,15 +89,32 @@ func (h *HistorySampler) Tick(now time.Time) {
 		return
 	}
 	if len(h.pending) > 0 {
-		if err := h.append(h.pending, h.pendingAt); err != nil {
+		if err := h.retry(); err != nil {
+			old := h.last
+			more := h.collect(now)
+			if len(more) > 0 {
+				if h.gapAt.IsZero() && len(h.pending)+len(more) <= historyRetryRows {
+					h.pending = append(h.pending, more...)
+				} else {
+					// 超限后保留累计游标，恢复时仍能补回存活对象的总量。
+					h.last = old
+					if h.gapAt.IsZero() {
+						h.gapAt = now
+					}
+				}
+			}
 			h.warn(h.pendingAt, err)
 			return
 		}
-		h.pending = nil
-		marker := filepath.Join(HistoryDir, "stats.write_err")
-		if _, err := HistoryFileInfo(marker); err == nil {
-			if err := os.Remove(marker); err != nil && !os.IsNotExist(err) {
-				log.Printf("DPI 历史恢复后移除提示失败：%v", err)
+		if !h.gapAt.IsZero() {
+			h.warn(h.gapAt, errors.New("重试缓存已满，后续增量无法精确分时"))
+			h.gapAt = time.Time{}
+		} else {
+			marker := filepath.Join(HistoryDir, "stats.write_err")
+			if _, err := HistoryFileInfo(marker); err == nil {
+				if err := os.Remove(marker); err != nil && !os.IsNotExist(err) {
+					log.Printf("DPI 历史恢复后移除提示失败：%v", err)
+				}
 			}
 		}
 	}
@@ -108,6 +131,29 @@ func (h *HistorySampler) Tick(now time.Time) {
 		}
 	}
 	h.trimOldFiles(now)
+}
+
+// 同一 UTC 日的连续样本合并写一次，行内保留原时间。每次成功后
+// 立即移出已提交的部分，避免后一个文件写失败导致前一天重复记账。
+func (h *HistorySampler) retry() error {
+	for len(h.pending) > 0 {
+		day := h.pendingAt.UTC().Truncate(24 * time.Hour)
+		end := day.Add(24 * time.Hour).Unix()
+		n := 1
+		for n < len(h.pending) && h.pending[n].Ts >= day.Unix() && h.pending[n].Ts < end {
+			n++
+		}
+		if err := h.append(h.pending[:n], h.pendingAt); err != nil {
+			return err
+		}
+		clear(h.pending[:n])
+		h.pending = h.pending[n:]
+		if len(h.pending) > 0 {
+			h.pendingAt = time.Unix(h.pending[0].Ts, 0).In(h.pendingAt.Location())
+		}
+	}
+	h.pending = nil
+	return nil
 }
 
 func (h *HistorySampler) warn(now time.Time, err error) {

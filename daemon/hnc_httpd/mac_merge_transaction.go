@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"path/filepath"
-	"strings"
 )
 
 // 配置可能在网络脚本执行期间被外部管理器更新。保存前和回退前
@@ -56,20 +55,11 @@ func writeMergeConfig(dir, path string, previous *[]byte, value any) (mergeWrite
 	case connBlocksPath(dir):
 		_, err = decodeConnBlocks(b)
 	case filepath.Join(dir, deviceNamesRelPath):
-		// C 侧热点守护进程也读取设备名称，沿用紧凑无空格的历史格式。
 		names, ok := value.(map[string]string)
 		if !ok {
 			return marker, errors.New("设备名称格式错误")
 		}
-		normalized := make(map[string]string, len(names))
-		for k, v := range names {
-			key := strings.ToLower(strings.TrimSpace(k))
-			if _, dup := normalized[key]; dup {
-				return marker, errors.New("设备名称重复")
-			}
-			normalized[key] = v
-		}
-		b, err = json.Marshal(normalized)
+		b, err = encodeDeviceNames(names)
 	case identOverridePath(dir):
 		if _, ok := value.(map[string]map[string]any); !ok {
 			return marker, errors.New("设备识别纠正格式错误")

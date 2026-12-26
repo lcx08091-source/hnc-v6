@@ -71,7 +71,7 @@ func (s *server) commitMergeLedger(a *macMergeArchive, now time.Time, reverse bo
 	if reverse {
 		old = cloneCtlDevState(a.FromSnap.CtlState)
 		if next != nil {
-			revertCtlUsageTransfer(next, a.UsageTransferred)
+			revertCtlUsageTransfer(next, a.UsageTransferred, a)
 			if prior := a.ToBefore.CtlState; prior != nil {
 				next.Adopted, next.Base = prior.Adopted, prior.Base
 			} else {

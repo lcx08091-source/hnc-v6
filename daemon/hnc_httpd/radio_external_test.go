@@ -94,6 +94,17 @@ func TestRadioExternalRecoveryReview(t *testing.T) {
 						t.Fatal("closure misreported, unverified or missing")
 					}
 					lockPost(t, h, finish, 409)
+					got, err := s.radioPreference(t.Context(), "state", "")
+					recent := got.RecentLock
+					if err != nil || got.Lock != nil || got.Cards == nil || recent == nil || recent.State != result.State ||
+						recent.Detail != result.Detail || recent.Slot != result.Slot || recent.Family != result.Family ||
+						recent.Token != "" || recent.ExternalReview != "" || recent.Notice != "" {
+						t.Fatal("lost or actionable external review result after returning to the page")
+					}
+					time.Sleep(61 * time.Second)
+					if later, _ := s.radioPreference(t.Context(), "state", ""); later.RecentLock != nil {
+						t.Fatal("expired external review result")
+					}
 				} else {
 					lockPost(t, h, finish, 409)
 					if !c.ownsRecord() {
@@ -106,4 +117,31 @@ func TestRadioExternalRecoveryReview(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestRadioExternalReviewSurvivesWake(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := receiptRig(t)
+		s, trial := guidedTrial(t, r, "nr_channel")
+		h := http.HandlerFunc(s.apiRadioLock)
+		r.dropAck = true
+		recovering := lockPost(t, h, lockAction(trial, "restore"), 409)
+		r.dropAck = false
+		stop, done := make(chan struct{}), make(chan struct{})
+		go func() { defer close(done); s.radioTrialLoop(stop) }()
+		defer func() { close(stop); <-done }()
+		time.Sleep(6 * time.Minute)
+		synctest.Wait()
+		// 主动重读后的后台唤醒不得使刚发给本机页面的核对结果失效。
+		v := lockPost(t, h, lockAction(recovering, "restore"), 409)
+		if v.State != "recovering" || len(v.ExternalReview) != 32 {
+			t.Fatal("no manual review after exhausted automatic recovery")
+		}
+		time.Sleep(3 * time.Second)
+		synctest.Wait()
+		end := lockPost(t, h, lockAction(radioLockStatus{Token: v.ExternalReview}, "finish_external"), 200)
+		if end.State != "ended_external" || len(r.writes) != 2 || s.radioTrial.trial != nil {
+			t.Fatal("unexpected command or unfinished external review")
+		}
+	})
 }

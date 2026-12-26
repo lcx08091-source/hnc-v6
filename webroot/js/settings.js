@@ -644,15 +644,35 @@ function setQos(kind, v, el) {
     toast(submitted ? '下行校准回读失败，请重新读取' : '配置读取失败，本次未提交', 'warn');
   }).then(function () { pending(false); if (S.page === 'settings') renderSettings(false); });
 }
-/* 设备限速叶子默认用 AQM(cake / fq_codel)还是 FIFO 占位; 后端不回显当前档位 → 记本地最后一次设置 */
+/* 默认队列是下次设限的偏好。探测结果不代表当前设备已挂载的叶子。 */
+var aqmSaving = false;
+function aqmModeText(mode) { return mode === 'on' ? '开' : mode === 'off' ? '关' : mode === 'auto' ? '自动' : '未确认'; }
+function setLeafAqm(v, el) {
+  if (aqmSaving) return;
+  aqmSaving = true;
+  pend(el, true);
+  var failed;
+  return api.action('tc_leaf_aqm_set', { mode: v }).catch(function (e) { failed = e; })
+    .then(function () { return readAfterSettingChange(loadConfig); })
+    .then(function (c) {
+      if (!c) { toast('默认队列配置未确认，请重新读取', 'warn'); return; }
+      if (failed) { toast('默认队列提交未确认，已重新读取配置 · ' + errText(failed), 'warn'); return; }
+      if (c.tc_leaf_aqm !== v) { toast('默认队列回读与请求不一致，请核对设置', 'warn'); return; }
+      if (c.tc_leaf_aqm_override && c.tc_leaf_aqm_override !== v) {
+        toast('默认队列已保存，运行时覆盖仍为' + aqmModeText(c.tc_leaf_aqm_override), 'warn'); return;
+      }
+      toast('默认队列已保存为' + aqmModeText(v) + ' · 下次应用设备限速时生效', 'ok');
+    }).catch(function () { toast('默认队列回读失败，请重新读取', 'warn'); })
+    .then(function () { aqmSaving = false; pend(el, false); if (S.page === 'settings') renderSettings(false); });
+}
 function aqmRowHtml(c) {
-  var q = S.qcaps, ch = qdChosen(), mode = c.tc_leaf_aqm || S.aqmMode || LS.get('hnc6.aqm', 'auto');
-  if (['auto', 'on', 'off'].indexOf(mode) < 0) mode = 'auto';
-  var elig = q ? q.default_leaf_aqm_eligible === true || ch === 'cake' || ch === 'fq_codel' : false;
-  var eff = mode === 'on' || (mode === 'auto' && elig), av = q && Array.isArray(q.available) ? q.available : [];
-  var desc = q ? (av.length ? '内核可用：' + av.map(function (x) { return QD_T[x] || x; }).join(' / ') : '内核没有测到可用的队列') + (ch ? ' · 选定 ' + (QD_T[ch] || ch) : '') + (mode === 'auto' && !elig ? ' · 自动模式只在有 cake / fq_codel 时开启' : '') : '尚未探测（重启 HNC 服务后生成）';
+  var q = S.qcaps, mode = c.tc_leaf_aqm, av = q && Array.isArray(q.available) ? q.available : [];
+  var desc = !q ? '尚未探测内核队列' : !av.length ? '未探测到可用队列' :
+    '探测到 ' + av.map(function (x) { return QD_T[x] || x; }).join(' / ');
+  if (c.tc_leaf_aqm_override) desc += ' · 运行时覆盖为' + aqmModeText(c.tc_leaf_aqm_override);
+  if (mode === 'auto') desc += ' · 自动模式优先使用 CAKE 或 fq_codel';
   return '<div class="row" style="align-items:flex-start" id="aqm-row">' + gi('cyan', 'layers') + '<span class="tx"><div class="t">默认队列 AQM</div><div class="s">限速设备的默认队列用 AQM 减少排队延迟 · 只影响之后新设 / 重设的限速</div>' +
-    '<div style="margin-top:8px">' + seg('aqm-mode', [['auto', '自动'], ['on', '开'], ['off', '关']], mode, 'small') + '</div><div class="note" style="margin-top:6px">' + esc(desc) + '</div></span>' + val(eff ? '开 · ' + esc(ch ? QD_T[ch] || ch : sqmLabel()) : '关', eff ? 'ok' : '') + '</div>';
+    '<div style="margin-top:8px">' + seg('aqm-mode', [['auto', '自动'], ['on', '开'], ['off', '关']], mode, 'small') + '</div><div class="note" style="margin-top:6px">' + esc(desc) + '</div></span>' + val(aqmModeText(mode)) + '</div>';
 }
 /* v5.38.0: 上游 5G 信号波动自适应总带宽 (CAKE/HTB Autorate) + 随机 MAC 全栈护栏 */
 function shaperObservationText(obs) {

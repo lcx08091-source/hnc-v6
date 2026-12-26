@@ -52,7 +52,8 @@ LOCK_ROOT="$HNC_DIR/run/lock"
 MAC_LOCK_DIR="$LOCK_ROOT/mac"
 GATE_LOCK="$LOCK_ROOT/gate"
 
-mkdir -p "$MAC_LOCK_DIR" 2>/dev/null
+# 加速守卫只借用旧锁回收逻辑，卸载后重试无需创建其他锁目录。
+[ "${_hnc_reclaim_only:-}" = 1 ] || mkdir -p "$MAC_LOCK_DIR" 2>/dev/null
 
 # ═══ 内部工具 ═══════════════════════════════════════════════════
 
@@ -185,14 +186,17 @@ _try_reclaim_stale() (
         [ ! -L "$guard" ] && [ ! -e "$guard/pid" ] && [ ! -L "$guard/pid" ] &&
             (set -C; echo "$$" > "$guard/pid") 2>/dev/null || return 1
     fi
+    # 旧版加速锁只额外写 ts。其他类型仍只清理原有的 depth，未知内容一律保留。
+    local extra=./depth
+    [ "$lockdir" = "$HNC_DIR/run/offload_guard.lock" ] && extra=./ts
     # mkdir 后中断的锁需要与迟到的 set -C 登记竞争。仅当初次确实缺少 pid
     # 时占位，已有持有者、代次变化或未读到原值都必须让步。
     if [ . -ef "$lockdir" ] && [ ! -L "$lockdir" ] && [ ! -L ./pid ] &&
         { [ "$missing" = 0 ] || (set -C; : > ./pid) 2>/dev/null; } &&
         [ -f ./pid ] && holder2=$(cat ./pid 2>/dev/null) && [ "$holder2" = "$holder" ] &&
         { [ "$broken" = 1 ] || { ! kill -0 "$holder" 2>/dev/null && [ ! -d "/proc/$holder" ]; }; } &&
-        [ ! -L ./depth ] && { [ ! -e ./depth ] || [ -f ./depth ]; } &&
-        rm -f ./depth ./pid 2>/dev/null && [ . -ef "$lockdir" ] && rmdir "$lockdir" 2>/dev/null; then
+        [ ! -L "$extra" ] && { [ ! -e "$extra" ] || [ -f "$extra" ]; } &&
+        rm -f "$extra" ./pid 2>/dev/null && [ . -ef "$lockdir" ] && rmdir "$lockdir" 2>/dev/null; then
         rc=0
     fi
     if [ "${2:-}" != guard ]; then

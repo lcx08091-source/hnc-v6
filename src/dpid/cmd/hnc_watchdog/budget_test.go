@@ -116,7 +116,7 @@ func (r *actionRec) probe() actionResult {
 }
 
 // health 规则健康的世界状态桩(不起 sh, 不计数)。
-func (r *actionRec) health(string) int { return r.rc["check_health"] }
+func (r *actionRec) health(string, *limitScan) int { return r.rc["check_health"] }
 
 func (r *actionRec) total() int {
 	n := 0

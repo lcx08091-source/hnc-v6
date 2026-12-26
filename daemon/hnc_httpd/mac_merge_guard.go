@@ -189,8 +189,14 @@ func (s *server) mergeConfigSnapshot() (mergeConfigInputs, error) {
 	x.names = map[string]string{}
 	x.idents = map[string]map[string]any{}
 	x.nameData, err = filterConfigBytes(dir, filepath.Join(dir, deviceNamesRelPath), false)
-	if err != nil || x.nameData != nil && (json.Unmarshal(x.nameData, &x.names) != nil || x.names == nil) {
+	if err != nil {
 		return x, errors.New("设备名称配置读取失败")
+	}
+	if x.nameData != nil {
+		x.names, err = decodeDeviceNames(x.nameData)
+		if err != nil {
+			return x, err
+		}
 	}
 	x.identData, err = filterConfigBytes(dir, identOverridePath(dir), false)
 	if err != nil || x.identData != nil && (json.Unmarshal(x.identData, &x.idents) != nil || x.idents == nil) {

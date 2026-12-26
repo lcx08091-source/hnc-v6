@@ -898,6 +898,14 @@ tc_police_rows() {
             slot[base+cid]="ip u32"; slot[base+5000+cid]="ipv6 u32"
             slot[base+6000+cid]="ip fw"; slot[base+7000+cid]="ipv6 fw"
         }
+        # tc 输出十六进制动作编号，旧 awk 不一定支持 strtonum。
+        function police_id(v,  i,n){
+            v=tolower(v)
+            if(v~/^[1-9][0-9]*$/ && v+0<=4294967295)return v
+            if(v!~/^0x[0-9a-f]+$/ || length(v)>10)return 0
+            for(i=3;i<=length(v);i++)n=n*16+index("0123456789abcdef",substr(v,i,1))-1
+            return sprintf("%.0f",n)
+        }
         function finish(  key,row){
             if(!selected || !entry)return
             if(!rate || !drop || unexpected){bad=1;return}
@@ -910,7 +918,10 @@ tc_police_rows() {
                 key=addr[8] addr[12] addr[16] addr[20]
             else {bad=1;return}
             row=p " " proto " " kind
-            rows[++count]=row " " key " " rate
+            # 旧版没有 index 记录。新版整组删除前必须核对本次绑定的动作，
+            # 否则会误删同一 pref 下后来加入的外部 police。
+            if((bound && bound!=id) || (proto=="ip" && kind=="u32" && ipv4[p]++))bad=1
+            rows[++count]=row " " key " " rate " " id
             if(kind=="u32" && !(row in known))require[group[p]]=1
         }
         BEGIN {
@@ -919,13 +930,14 @@ tc_police_rows() {
             sig=sprintf("0x%x0000/0xff0000",128+(cid==100 ? 1 : cid))
         }
         FILENAME!="-"{
-            if(!($0 in allowed))bad=1
+            if($0~/^index [1-9][0-9]*$/ && $2+0<=4294967295 && !bound)bound=$2
+            else if(!($0 in allowed))bad=1
             else known[$0]=1
             next
         }
         $1=="filter" {
             finish()
-            p="";proto="";kind="";handle="";rate="";entry=0;unexpected=0;drop=0;n=0
+            p="";proto="";kind="";handle="";rate="";id=0;entry=0;unexpected=0;drop=0;n=0
             addr[8]=addr[12]=addr[16]=addr[20]=""
             for(i=2;i<=NF;i++){
                 if($i=="pref"||$i=="prio")p=$(i+1)
@@ -947,6 +959,7 @@ tc_police_rows() {
         selected && /police/ {
             entry=1
             for(i=1;i<NF;i++){
+                if($i=="police")id=police_id($(i+1))
                 if($i=="rate")rate=$(i+1)
                 if($i=="action" && ($(i+1)=="drop"||$(i+1)=="shot"))drop=1
             }
@@ -958,6 +971,26 @@ tc_police_rows() {
             if(bad)exit 2
             for(i=1;i<=count;i++)print rows[i]
         }' "$source" -
+}
+
+# Android 16 系统 tc 不接受 qdisc show ... parent，部分 ROM 也不接受
+# class show ... classid。完整读取后按字段精确匹配，避免把 1:50 认成 1:5。
+# 读取失败必须和「命令成功但设备没有该队列」分开。
+tc_ingress_dump() {
+    local dev=$1 dump ok=0
+    tc_valid_iface "$dev" || return 2
+    if dump=$(tc filter show dev "$dev" ingress 2>&1); then
+        [ -z "$dump" ] || { printf '%s\n' "$dump"; return 0; }
+        ok=1
+    else
+        case "$dump" in *'Permission denied'*|*'Operation not permitted'*) return 2 ;; esac
+    fi
+    if dump=$(tc filter show dev "$dev" parent ffff: 2>&1); then
+        printf '%s\n' "$dump"
+    else
+        case "$dump" in *'Permission denied'*|*'Operation not permitted'*) return 2 ;; esac
+        [ "$ok" = 1 ] || return 2
+    fi
 }
 
 tc_ingress_rules() {

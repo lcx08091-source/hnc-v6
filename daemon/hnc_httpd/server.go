@@ -28,9 +28,10 @@ import (
 // rateSample — RateLoop 私有的"上一帧"快照: 字节计数器变化时才前移, ts 记录
 // 上次有变化的时刻 (不是上次采样时刻). 用来跨过 hotspotd 5s 刷新间隔而不掉零.
 type rateSample struct {
-	rxBytes int64
-	txBytes int64
-	ts      time.Time // 单调时钟, 上次字节有变化的时刻(防 NTP 回拨冻速率)
+	rxBytes   int64
+	txBytes   int64
+	ts        time.Time // 单调时钟, 上次字节有变化的时刻(防 NTP 回拨冻速率)
+	iface, ip string    // 由看门狗当轮发布的热点接口和主 IPv4 地址
 }
 
 // rateOut — RateLoop 发布给读端的当前速率 (bytes/sec).
@@ -928,10 +929,8 @@ func (s *server) buildDevicesPayload() (int, map[string]interface{}) {
 	}
 }
 
-// 速率采样周期. hotspotd 最快 ~5s 才刷一次 devices.json 的 rx_bytes (hotspotd.c
-// g_last_stats_update<5 return), 所以这里 2s 跑一轮但只在字节真变了才前移基线、重算速率;
-// rateIdleZeroSec 内字节没动则沿用上次速率 (跨过 5s 刷新间隔不掉零), 超过则衰减到 0.
-const rateIdleZeroSec = 10 // 字节连续 10s 没增长 = 真空闲 → 速率归零
+// 看门狗五秒内可复用上次计数。跨过一个刷新间隔不掉零，连续十秒无增长归零。
+const rateIdleZeroSec = 10
 
 // RateLoop — 单一后台速率采样器. 每 2s 读 devices.json, 算每台 rx_bps/tx_bps 发布到
 // s.rates. /api/devices 与 /api/live 都只读 s.rates → hero 与卡片永远同源一致, 速率准.
@@ -947,75 +946,69 @@ func (s *server) RateLoop(stop <-chan struct{}) {
 	}
 }
 
-// sampleRatesOnce — 读一次 devices.json, 对每台用"上次字节有变化的帧"做差分.
-// 基线 (lastSamples[mac]) 只在字节变化时前移, ts 记录上次变化时刻 → dt 反映真实
-// 流量间隔而非采样间隔, 既不被 hotspotd 5s 刷新拖成 0, 又能在真空闲时衰减归零.
+// 速率来自本轮有效的设备计数。文件或单个计数暂时不可读时保留差分基线，
+// 不得将缺失的方向当作零，旧速率仍须按空闲阈值到期。
 func (s *server) sampleRatesOnce() {
-	raw, err := s.jsonCache.read(filepath.Join(s.hncDir, "data", "devices.json"))
-	if err != nil {
-		return // devices.json 暂缺/半写: 跳过这轮, 保留上次 rates
-	}
-	devicesMap, _ := raw.(map[string]interface{})
-	if devicesMap == nil {
-		return
-	}
+	raw, _, err := s.jsonCache.readSnapshot(filepath.Join(s.hncDir, "data", "devices.json"), true)
+	devices, _ := raw.(map[string]any)
 	now := time.Now()
-
 	s.rateMu.Lock()
 	defer s.rateMu.Unlock()
-	newPrev := make(map[string]rateSample, len(devicesMap))
-	newRates := make(map[string]rateOut, len(devicesMap))
-	for mac, devRaw := range devicesMap {
-		dev, _ := devRaw.(map[string]interface{})
-		if dev == nil {
-			continue
+	previousRate := func(mac string, prev rateSample) rateOut {
+		if age := now.Sub(prev.ts); age >= 0 && age < rateIdleZeroSec*time.Second {
+			return s.rates[mac]
 		}
-		macKey := strings.ToLower(mac)
-		rxB, _ := toInt64(dev["rx_bytes"])
-		txB, _ := toInt64(dev["tx_bytes"])
-
-		prev, hadPrev := s.lastSamples[macKey]
-		if !hadPrev {
-			// 首见此 MAC: 记基线, 速率 0 (要下一帧字节变化才有速率)
-			newPrev[macKey] = rateSample{rxBytes: rxB, txBytes: txB, ts: now}
-			newRates[macKey] = rateOut{}
-			continue
-		}
-		if rxB == prev.rxBytes && txB == prev.txBytes {
-			// 字节没动 (常遇到 hotspotd 还没刷): 基线不前移; 速率沿用上次, 超空闲阈值才归零
-			keep := s.rates[macKey]
-			if now.Sub(prev.ts) >= rateIdleZeroSec*time.Second {
-				keep = rateOut{}
-			}
-			newPrev[macKey] = prev
-			newRates[macKey] = keep
-			continue
-		}
-		// 字节变了: 用单调时钟距"上次变化时刻"的 dt 算速率(防 NTP 回拨冻速率)
-		elapsed := now.Sub(prev.ts)
-		var rxBps, txBps int64
-		if elapsed >= 0 && elapsed <= 120*time.Second {
-			dtSec := elapsed.Seconds()
-			if dtSec < 1 {
-				dtSec = 1
-			}
-			drx := rxB - prev.rxBytes
-			dtx := txB - prev.txBytes
-			if drx < 0 { // 计数器复位 (full_restore -F HNC_STATS)
-				drx = 0
-			}
-			if dtx < 0 {
-				dtx = 0
-			}
-			rxBps = int64(float64(drx) / dtSec)
-			txBps = int64(float64(dtx) / dtSec)
-		}
-		// elapsed>120s 或异常负间隔: 当基线重置, 这轮速率 0
-		newPrev[macKey] = rateSample{rxBytes: rxB, txBytes: txB, ts: now}
-		newRates[macKey] = rateOut{rxBps: rxBps, txBps: txBps}
+		return rateOut{}
 	}
-	s.lastSamples = newPrev
-	s.rates = newRates
+	if err != nil || devices == nil {
+		for mac := range s.rates {
+			s.rates[mac] = previousRate(mac, s.lastSamples[mac])
+		}
+		return
+	}
+	next := make(map[string]rateSample, len(devices))
+	rates := make(map[string]rateOut, len(devices))
+	for mac, row := range devices {
+		key := strings.ToLower(mac)
+		dev, _ := row.(map[string]any)
+		rx, rxOK := toInt64(dev["rx_bytes"])
+		tx, txOK := toInt64(dev["tx_bytes"])
+		prev, seen := s.lastSamples[key]
+		if !rxOK || !txOK || rx < 0 || tx < 0 {
+			if seen {
+				next[key], rates[key] = prev, previousRate(key, prev)
+			}
+			continue
+		}
+		sample := rateSample{rxBytes: rx, txBytes: tx, ts: now, iface: asString(dev["iface"]), ip: asString(dev["ip"])}
+		next[key], rates[key] = sample, rateOut{}
+		// HNC_STATS 的 IPv4 计数按地址累计，IPv6 再按 MAC 归到该地址。
+		// 已确认换口或换地址时，两份混合累计不再可比，只重建实时速率基线。
+		if !seen || prev.iface != "" && sample.iface != "" && prev.iface != sample.iface ||
+			prev.ip != "" && sample.ip != "" && prev.ip != sample.ip {
+			continue
+		}
+		if rx == prev.rxBytes && tx == prev.txBytes {
+			next[key], rates[key] = prev, previousRate(key, prev)
+			continue
+		}
+		// 用单调时钟按实际刷新间隔换算字节/秒。单向计数器复位不抹去另一方向。
+		elapsed := now.Sub(prev.ts)
+		if elapsed < 0 || elapsed > 120*time.Second {
+			continue
+		}
+		rate := func(delta int64) int64 {
+			if delta <= 0 {
+				return 0
+			}
+			if elapsed <= time.Second {
+				return delta
+			}
+			return int64(float64(delta) / elapsed.Seconds())
+		}
+		rates[key] = rateOut{rxBps: rate(rx - prev.rxBytes), txBps: rate(tx - prev.txBytes)}
+	}
+	s.lastSamples, s.rates = next, rates
 }
 
 // dpiAppsByMAC reads dpi_state.json and returns, per lowercased client MAC, a

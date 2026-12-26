@@ -230,6 +230,13 @@ rb_publish_runtime() {
         rb_move "$_rp_stage/version" "$1/data/runtime_version" || return 1
     rb_write_record "$1/data" "$2" "$3" "$4" "$(date +%s)" rolled_back || return 1
     rb_observe_cleanup "$1/data" || return 1
+    # 热回退不会重置内核。旧版本无法识别带动作编号的凭据，不能删行
+    # 伪造旧格式，也不能在这里越过 tc 锁清理尚在使用的上行过滤。
+    for _rp_proof in "$1/run"/tc_police_*; do
+        [ -f "$_rp_proof" ] && [ ! -L "$_rp_proof" ] || continue
+        rb_log "rollback: uplink police state retained. If the old build cannot verify it, reboot before editing limits."
+        break
+    done
     # 保留完整恢复记录，直到钉住、版本、记录及观察窗均处理完。换名后清理被
     # 中断时最多留下本轮私有目录，不会让下次启动误判为未提交的运行树。
     _rp_done="$1/.rollback-complete-$$"
@@ -960,7 +967,15 @@ rb_stop_core() {
                 rb_log "rollback: skip reused pid=$_pid in $_pf (expected $_kw)"
             fi
         fi
-        rm -f "$_r/$_pf" 2>/dev/null || true
+        case "$_pf" in
+            dpid_guard.pid|hotspotd.pid)
+                # PID 文件本身是 C 端单实例锁。仅清理已释放的旧文件。
+                if [ -f "$_r/$_pf" ] && [ ! -L "$_r/$_pf" ] && command -v flock >/dev/null 2>&1; then
+                    (flock -n -x 6 6>&6 && [ /proc/self/fd/6 -ef "$_r/$_pf" ] &&
+                        rm -f "$_r/$_pf") 6<"$_r/$_pf" 2>/dev/null || true
+                fi ;;
+            *) rm -f "$_r/$_pf" 2>/dev/null || true ;;
+        esac
     done
     _rb_still_alive=0
     for _item in $_rb_stop_list; do

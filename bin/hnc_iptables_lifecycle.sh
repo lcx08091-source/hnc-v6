@@ -702,7 +702,7 @@ _hncip_block_chain() {
 
 # gate 序列化跨 MAC 的归属变更，避免快照到删除之间被另一个 HNC 设备操作抢先复用。
 _hncip_device_plan() {
-    local table=$1 mac=$2 slot=$3 retain=$4 stack cmd file rc v6=0
+    local table=$1 mac=$2 slot=$3 retain=$4 stack cmd file rc v6=0 policies=/dev/null
     : > "$_HC_TMP/items" || return 1
     for stack in v4 v6; do
         cmd=$IPT; [ "$stack" = v4 ] || cmd=$IP6T
@@ -729,7 +729,22 @@ _hncip_device_plan() {
             _hncip_neighbors6 "$_HC_IFACE" || return 1
         fi
     fi
+    # 看门狗可直接重放 TC，未必先执行防火墙 init。仅发现本机旧配对时核对换主。
+    # 先读取整份黑名单，不能因新持有者的 MAC 规则还没重放就撤掉它的下行封禁。
+    if [ "$_HC_BLOCK_REPLAY" = 1 ] && grep -q "^v4 drop_pair $mac " "$_HC_TMP/items"; then
+        if [ ! -f "$_HC_TMP/policies" ]; then
+            _hncip_clients || return 1
+            if [ -n "$_HC_IFACE" ] && [ -s "$_HC_TMP/live" ]; then
+                sh "$HNC_DIR/bin/tc_restore_plan.sh" "$_HC_IFACE" --firewall "$_HC_TMP" > "$_HC_TMP/policies" || return 1
+            fi
+        fi
+        if [ -f "$_HC_TMP/policies" ]; then
+            _hncip_same_clients && cmp -s "$_HC_TMP/rules.json" "$HNC_DIR/data/rules.json" || return 1
+            policies="$_HC_TMP/policies"
+        fi
+    fi
     awk -v table="$table" -v mac="$mac" -v slot="$slot" -v retain="$retain" -v replay="$_HC_BLOCK_REPLAY" -v root="$_HC_TMP" "$_IPT_IP6_CANON_AWK"'
+        FILENAME==root"/policies" {if ($1=="blacklist") denied[$2]=1; next}
         FILENAME==root"/live" || FILENAME==root"/live6" {
             key=canon_ip6($2)
             if ((key in live) && live[key]!=$1) conflict[key]=1
@@ -747,18 +762,26 @@ _hncip_device_plan() {
             key=canon_ip6($4)
             if ($3==mac) {
                 if ($2=="drop_mac") own[$1]=1
-                if (retain!="" && (replay || $2!="drop_pair" || $4==retain || (retain=="-" && live[key]==mac))) next
+                if (replay && ($1!="v4" || !(mac in denied) || live[key]=="" || conflict[key])) next
+                if (retain!="" && ($2!="drop_pair" || $4==retain || (retain=="-" && live[key]==mac))) next
+                if (replay) { stale[++n]=$0; old[n]=key; next }
                 print
                 if ($2=="drop_pair") remove[key]=1
             } else if ($3!="-") {
                 if ($2=="drop_mac") blocked[$3]=1
-                if ($2=="drop_pair") other[key]=1
+                if ($2=="drop_pair") {other[key]=1; if ($3==live[key]) paired[key]=1}
             } else if ($2=="drop_src" || $2=="drop_dst") {
                 dst[++count]=$0; addr[count]=key; stack[count]=$1
             }
         }
         END {
             if (table=="mangle" && (reused || newer)) print "retain" > (root"/reused")
+            # 接手者仍被封禁且没有自己的配对时保留旧证据，避免再次换主后只剩孤立的目的地址。
+            for (i=1;i<=n;i++) {
+                key=old[i]
+                if (!paired[key] && (blocked[live[key]] || (live[key] in denied))) continue
+                print stale[i]; remove[key]=1
+            }
             for (i=1;i<=count;i++) {
                 if (table=="mangle") { if (!reused) print dst[i]; continue }
                 key=addr[i]
@@ -767,7 +790,7 @@ _hncip_device_plan() {
                 if (other[key] || blocked[live[key]] || conflict[key]) continue
                 if (remove[key] || (retain=="" && own[stack[i]] && live[key]==mac)) print dst[i]
             }
-        }' "$_HC_TMP/live" "$_HC_TMP/live6" "$_HC_TMP/items"
+        }' "$policies" "$_HC_TMP/live" "$_HC_TMP/live6" "$_HC_TMP/items"
 }
 
 # 仅识别完整设备位掩码的目的地址/源 MAC 配对。使用当前归属核实换绑，拒绝按 mark 前缀猜测。
@@ -879,7 +902,7 @@ hnc_ipt_device_update() {
     trap 'exit 130' INT
     umask 077
     _HC_TMP=$(mktemp -d "$HNC_DIR/run/.iptables.XXXXXX") || return 1
-    # 恢复计划用空参数，仅重放 MAC，不再次解析全部客户端或擦掉已通过 init 的配对。
+    # 空参数重放 MAC，只有已证实换主的旧 IPv4 配对才参与回收。
     # 交互式 MAC-only 更新用显式 "-"，会按当期客户端表清过期配对。
     _HC_BLOCK_REPLAY=0
     : > "$_HC_TMP/live6" || return 1

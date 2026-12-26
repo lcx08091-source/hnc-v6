@@ -99,8 +99,8 @@ for pidfile in "$@"; do
     [ -f "$RUN/$pidfile.pid" ] && [ ! -L "$RUN/$pidfile.pid" ] || continue
     PID=$(head -c 32 < "$RUN/$pidfile.pid" 2>/dev/null) || continue
     PID=${PID%"${_HNC_PROC_CR:-}"}
-    # dpid_guard.pid 是 C 启动器持有的单实例锁，不能早于该进程退出而删除。
-    [ "$pidfile" = dpid_guard ] || rm -f "$RUN/$pidfile.pid"
+    # 两个 C 进程在 PID 文件本身持有单实例锁，不能提前删除。
+    case "$pidfile" in dpid_guard|hotspotd) ;; *) rm -f "$RUN/$pidfile.pid" ;; esac
     case "$PID" in ''|*[!0-9]*|0*|1) continue ;; esac
     [ "${#PID}" -le 10 ] || continue
     [ "$PID" = "$$" ] && continue

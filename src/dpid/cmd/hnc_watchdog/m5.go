@@ -24,7 +24,7 @@
 //   - 若为本看门狗拉起的子进程(*os.Process), 优先通过 Go 1.26+ WithHandle(pidfd)
 //     精确校验同一内核进程实例存活, 彻底免疫极端场景下的数字 PID 回绕复用;
 //   - 若内核不支持 pidfd 或进程由外部拉起, 回退 pidfile + /proc/<pid>/cmdline
-//     (argv 某段等于名字或以 "/名字" 结尾, 与 bin/hnc_proc.sh pid_matches 同口径),
+//     (原生程序只认 argv[0]，与 ./bin/hnc_proc.sh 的 pid_matches 一致),
 //     pidfile 失效才扫 /proc, 从不调 ps;
 //   - 任何「发现没活 → 拉起」都过 spawnGate: 基础冷却 m5SpawnBase, 拉起后
 //     m5QuickDeath 内又死 = 一次失败, 冷却按 2^失败次数 翻倍, 封顶 m5SpawnMax;
@@ -129,18 +129,28 @@ func rescueLineMatches(line string) bool {
 
 // ── 判活: pidfd 优先, 回退 pidfile + /proc/<pid>/cmdline ────────────────
 
-// cmdlineHas argv(NUL 分隔)里某段恰为 name 或以 "/name" 结尾。
+// 原生程序只认执行文件名。脚本还可由明确的 Shell 解释，不能把
+// 校验、复制文件等普通命令的路径参数误认成已经运行的守护进程。
 func cmdlineHas(raw []byte, name string) bool {
-	if name == "" {
+	if name == "" || len(raw) == 0 {
 		return false
 	}
-	for _, a := range bytes.Split(raw, []byte{0}) {
-		s := string(a)
-		if s == name || strings.HasSuffix(s, "/"+name) {
-			return true
-		}
+	arg0, args, _ := bytes.Cut(raw, []byte{0})
+	base := filepath.Base(string(arg0))
+	if base == name {
+		return true
 	}
-	return false
+	if !strings.HasSuffix(name, ".sh") || !isShellInterpreterBase(base) {
+		return false
+	}
+	script, rest, _ := bytes.Cut(args, []byte{0})
+	if base == "busybox" || base == "toybox" {
+		if string(script) != "sh" && string(script) != "ash" {
+			return false
+		}
+		script, _, _ = bytes.Cut(rest, []byte{0})
+	}
+	return filepath.Base(string(script)) == name
 }
 
 func procCmdline(pid int) []byte {
@@ -208,10 +218,14 @@ func procScan(name string) int {
 	return 0
 }
 
-// 只有 dpid.lock 的持有者可以管理 dpid.pid。启动器直接在
-// dpid_guard.pid 上加 flock 锁，看门狗不能把它当作状态文件改写。
+// dpid.pid 由 dpid.lock 的持有者发布。另两个 C 进程在 PID 文件本身
+// 加 flock，看门狗代写或代删会让下一实例锁住不同的 inode。
 func workerOwnsPID(bin, path string) bool {
-	return filepath.Base(bin) == m5NameDpid || filepath.Base(path) == "dpid.pid" || filepath.Base(path) == "dpid_guard.pid"
+	switch filepath.Base(path) {
+	case "dpid.pid", "dpid_guard.pid", "hotspotd.pid":
+		return true
+	}
+	return filepath.Base(bin) == m5NameDpid
 }
 
 // m5Alive 只允许修复看门狗自有的 launcher.pid 展示缓存。
@@ -259,6 +273,9 @@ func m5LeaseFree(path string) bool {
 }
 
 func m5LaunchAllowed(name, run string) bool {
+	if name == "hotspotd" {
+		return m5LeaseFree(filepath.Join(run, "hotspotd.pid"))
+	}
 	if name != m5NameLauncher && name != m5NameDpid {
 		return true
 	}

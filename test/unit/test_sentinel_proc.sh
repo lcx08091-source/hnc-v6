@@ -14,31 +14,15 @@
 HNC_REPO_ROOT="${HNC_REPO_ROOT:-$(cd "$(dirname "$0")/../.." && pwd)}"
 
 # 注意: test_start 会 rm -rf $HNC_TEST_DIR(lib.sh 的 setup_test_env), 所以假
-# /proc、pidfile、mock bin 都放在旁边的目录, 跨 test_start 存活。
+# /proc、pidfile、替身都放在旁边的目录, 跨 test_start 存活。
 SENT_TD="${HNC_TEST_DIR}-sent"
 SENT_PROC="$SENT_TD/proc"
 SENT_RUN="$SENT_TD/run"
-SENT_MOCK="$SENT_TD/mockbin"
-mkdir -p "$SENT_PROC" "$SENT_RUN" "$SENT_MOCK"
+mkdir -p "$SENT_PROC" "$SENT_RUN"
 
-# ── mock ps / pidof: ps 只给短名字(内容可配), pidof 一律找不到 ──
-{
-    printf '#!%s\n' "${HNC_TEST_SH:-/system/bin/sh}"
-    cat <<'EOF'
-[ -n "$SENT_PS_OUT" ] && printf '%s\n' "$SENT_PS_OUT"
-exit 0
-EOF
-} > "$SENT_MOCK/ps"
-{
-    printf '#!%s\n' "${HNC_TEST_SH:-/system/bin/sh}"
-    cat <<'EOF'
-# 模拟 toybox pidof 认不出 Go 二进制的场景
-exit 1
-EOF
-} > "$SENT_MOCK/pidof"
-chmod +x "$SENT_MOCK/ps" "$SENT_MOCK/pidof"
-SENT_OLD_PATH="$PATH"
-export PATH="$SENT_MOCK:$PATH"
+# BusyBox ash 可优先执行内置小程序，用函数隔离 ps 与 pidof，避免读取真实进程表。
+ps() { [ -z "$SENT_PS_OUT" ] || printf '%s\n' "$SENT_PS_OUT"; }
+pidof() { return 1; }
 
 # ── 引入被测代码 ──
 # 1) bin/hnc_proc.sh(HNC_PROC_ROOT 指到假 /proc)
@@ -48,7 +32,7 @@ HNC_PROC_ROOT="$SENT_PROC" . "$HNC_REPO_ROOT/bin/hnc_proc.sh"
 SENT_FNS="$SENT_TD/sent_fns.sh"
 : > "$SENT_FNS"
 for fn in is_pid_alive process_by_name_alive list_watchdog_pids \
-          find_live_watchdog_pid; do
+          find_live_watchdog_pid _is_exact_service_sh_pid; do
     awk -v fn="$fn" '
         index($0, fn "() {") == 1 { infn = 1 }
         infn { print }
@@ -73,7 +57,6 @@ mk_cmd() { # $1=fake-pid $2..=argv(NUL 分隔写进假 /proc/<pid>/cmdline)
 rm_proc() { rm -rf "$SENT_PROC/$1"; }
 
 cleanup_sent() {
-    [ -n "$SENT_OLD_PATH" ] && export PATH="$SENT_OLD_PATH"
     for _p in $SENT_REAL_PIDS; do kill "$_p" 2>/dev/null; done
     rm -rf "$SENT_TD"
 }
@@ -111,6 +94,7 @@ got=$(find_live_watchdog_pid)
 assert_eq "101" "$got" "哨兵不应重复拉起(返回 pidfile 的 pid)" && test_pass
 
 test_start "pidfile 指向的 pid 被复用成别的进程 → 判死(会触发重拉)"
+rm_proc 101
 export SENT_PS_OUT=""
 echo 106 > "$RUN/watchdog.pid"
 mk_cmd 106 "/system/bin/toolbox" "sh" "/system/bin/something_else"
@@ -130,8 +114,61 @@ got=$(find_live_watchdog_pid)
 assert_eq "$REALPID" "$got" "兜底逻辑应找到 ps 里的短名字进程" && test_pass
 
 test_start "hnc_proc.sh 独立可用: 不依赖 service.sh 的变量"
+mk_cmd 101 "/data/local/hnc/bin/hnc_watchdog"
 if (HNC_PROC_ROOT="$SENT_PROC" . "$HNC_REPO_ROOT/bin/hnc_proc.sh" && pid_matches 101 hnc_watchdog); then
     test_pass
 else
     test_fail "hnc_proc.sh 应可独立引入"
 fi
+
+# 多调用程序将解释器放在 argv[1]，脚本位于 argv[2]。清理、暂停和哨兵
+# 对同一入口必须达成一致，不能把参数中提到脚本的普通命令当成目标。
+sent_script_pid=910001
+sent_service=/data/adb/modules/hotspot_net_ctl/service.sh
+sent_guard=/data/local/hnc/bin/hnc_offload_guard.sh
+sent_script() {
+    local comm="$1"
+    shift
+    mk_cmd "$sent_script_pid" "$@"
+    printf '%s\n' "$comm" > "$SENT_PROC/$sent_script_pid/comm"
+}
+sent_service_found() {
+    hnc_identify_service "$sent_script_pid" && [ "$HNC_SERVICE_NAME" = service.sh ] &&
+        hnc_pid_for_role "$sent_script_pid" sentinel &&
+        _is_exact_service_sh_pid "$sent_script_pid" "$SENT_PROC"
+}
+sent_script_rejected() {
+    ! hnc_identify_service "$sent_script_pid" &&
+        ! _is_exact_service_sh_pid "$sent_script_pid" "$SENT_PROC"
+}
+
+test_start "哨兵、暂停与停机均识别 BusyBox sh/ash 和 Toybox sh 启动的服务脚本"
+if ( HNC_PROC_ROOT="$SENT_PROC"
+    sent_script busybox /data/adb/ksu/bin/busybox sh "$sent_service" && sent_service_found &&
+    sent_script busybox /data/adb/ap/bin/busybox ash "$sent_service" && sent_service_found &&
+    sent_script toybox /system/bin/toybox sh "$sent_service" && sent_service_found &&
+    sent_script sh /system/bin/sh "$sent_service" && sent_service_found &&
+    sent_script service.sh "$sent_service" && sent_service_found
+); then test_pass; else test_fail "服务脚本的解释器或直接入口漏识别"; fi
+
+test_start "BusyBox 显式运行的 offload 脚本由停机扫描发现，不能算成哨兵"
+if ( HNC_PROC_ROOT="$SENT_PROC"
+    for applet in sh ash; do
+        sent_script busybox /data/adb/magisk/busybox "$applet" "$sent_guard" plan &&
+            hnc_identify_service "$sent_script_pid" &&
+            [ "$HNC_SERVICE_NAME" = bin/hnc_offload_guard.sh ] &&
+            ! _is_exact_service_sh_pid "$sent_script_pid" "$SENT_PROC" || exit 1
+    done
+); then test_pass; else test_fail "未能区分加速脚本和服务入口"; fi
+
+test_start "脚本名作为命令文本、其他子命令或参数时拒绝发信号"
+if ( HNC_PROC_ROOT="$SENT_PROC"
+    sent_script busybox busybox sh -c "$sent_service" && sent_script_rejected &&
+    sent_script busybox busybox cat "$sent_service" && sent_script_rejected &&
+    sent_script busybox busybox grep "$sent_guard" && sent_script_rejected &&
+    sent_script sh sh -c "$sent_guard" && sent_script_rejected &&
+    sent_script sh sh "$sent_service.bak" "$sent_service" && sent_script_rejected &&
+    sent_script busybox busybox sh /other/service.sh "$sent_service" && sent_script_rejected &&
+    sent_script unrelated busybox sh "$sent_service" && sent_script_rejected &&
+    sent_script unrelated sh "$sent_service" && sent_script_rejected
+); then test_pass; else test_fail "误识别脚本参数、非预期路径或其他进程"; fi

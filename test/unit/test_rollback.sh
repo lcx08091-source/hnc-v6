@@ -76,6 +76,22 @@ rbrun observe "$HNC"; r6=$?
   && grep -q '"from":"5290001","to":"5280001"' "$HNC/data/rollback.json" \
   && test_pass || test_fail "r6=$r6 bin=$(cat "$HNC/bin/hnc_watchdog" 2>/dev/null) pin=$(cat "$HNC/data/rollback.pinned" 2>/dev/null) json=$(cat "$HNC/data/rollback.json" 2>/dev/null)"
 
+test_start "rollback: 热回退保留在用上行限速凭据并提示重启核对"
+rbseed 6029304 6029303
+: > "$HNC_TEST_DIR/rb.log"
+rbrun snapshot "$MOD" "$HNC" >/dev/null 2>&1
+_rb_proof="$HNC/run/tc_police_wlan2.7.5"
+printf '305 ip u32\nindex 10\n' > "$_rb_proof"
+cp "$_rb_proof" "$HNC_TEST_DIR/expected_police"
+for _i in 1 2 3 4 5 6; do
+    rbrun observe "$HNC" >/dev/null 2>&1
+    _rc=$?
+done
+[ "$_rc" = 9 ] && [ "$(cat "$HNC/data/runtime_version")" = 6029303 ] &&
+  cmp -s "$_rb_proof" "$HNC_TEST_DIR/expected_police" &&
+  grep -q 'police.*reboot' "$HNC_TEST_DIR/rb.log" && test_pass ||
+  test_fail "rollback: police ownership or reboot guidance missing rc=$_rc"
+
 test_start "rollback: 前几轮失败但第 5 轮进程起来了 → 不回滚(streak 清零)"
 rbseed 5290001 5280001
 rbrun snapshot "$MOD" "$HNC" >/dev/null 2>&1
@@ -492,6 +508,29 @@ wait "$_reused_sys" 2>/dev/null || true
 [ "$_dpid_dead" -eq 1 ] && [ "$_sys_alive" -eq 1 ] \
   && [ ! -f "$HNC/run/dpid.pid" ] && [ ! -f "$HNC/run/hotspotd.pid" ] \
   && test_pass || test_fail "dpid_dead=$_dpid_dead sys_alive=$_sys_alive"
+
+# 上一个用例仍覆盖无锁陈旧记录的退役。
+test_start "rollback: 回滚不得删除 hotspotd 和 launcher 持有的单实例锁"
+if ! command -v flock >/dev/null 2>&1; then
+    test_skip "需要 flock"
+else
+    rbseed 5290001 5280001
+    rbrun snapshot "$MOD" "$HNC" >/dev/null 2>&1
+    echo 90003001 > "$HNC/run/hotspotd.pid"
+    echo 90003002 > "$HNC/run/dpid_guard.pid"
+    (
+        flock -n -x 7 7>&7 && flock -n -x 8 8>&8 || exit 1
+        for i in 1 2 3 4 5 6; do
+            rbrun observe "$HNC" >/dev/null 2>&1
+            rc=$?
+        done
+        [ "$rc" = 9 ] && [ "$HNC/run/hotspotd.pid" -ef /proc/self/fd/7 ] &&
+            [ "$HNC/run/dpid_guard.pid" -ef /proc/self/fd/8 ] &&
+            [ "$(cat "$HNC/run/hotspotd.pid")" = 90003001 ] &&
+            [ "$(cat "$HNC/run/dpid_guard.pid")" = 90003002 ]
+    ) 7<"$HNC/run/hotspotd.pid" 8<"$HNC/run/dpid_guard.pid" &&
+        test_pass || test_fail "回滚时替换了仍持锁的 PID 文件"
+fi
 
 test_start "rollback: C008 升级新包 v6.1.0-rc.10 (6009310) 解钉时自动清理陈旧 rollback.json 与 rollback.ack"
 rbseed 6009310 6000001

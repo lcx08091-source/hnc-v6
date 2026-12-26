@@ -523,7 +523,7 @@ func TestCheckHealthUnknownSkipsRound(t *testing.T) {
 	nlQdiscListFn = func(int) ([]nlroute.Qdisc, error) { return nil, os.ErrPermission }
 	t.Cleanup(func() { nlQdiscListFn = old })
 	for i := 1; i <= 2; i++ {
-		if rc := checkHealth("wlan2"); rc != natHealthBusy {
+		if rc := checkHealth("wlan2", new(limitScan)); rc != natHealthBusy {
 			t.Fatalf("rc=%d want busy(2)", rc)
 		}
 		if nativeUnknownTotal != i {
@@ -537,12 +537,12 @@ func TestCheckHealthPassThrough(t *testing.T) {
 	e := newNatTestEnv(t)
 	e.inject(t, "wlan2", []nlroute.Qdisc{{Kind: "fq_codel", Parent: nlroute.TC_H_ROOT}}, nil)
 	noShellAction(t)
-	if rc := checkHealth("wlan2"); rc != natHealthLost || nativeUnknownTotal != 0 {
+	if rc := checkHealth("wlan2", new(limitScan)); rc != natHealthLost || nativeUnknownTotal != 0 {
 		t.Fatalf("rc=%d unknown=%d, want 1 / 0", rc, nativeUnknownTotal)
 	}
 	e.inject(t, "wlan2", htbRoot(), nil)
 	e.write(t, "tc_ifindex_wlan2", "5")
-	if rc := checkHealth("wlan2"); rc != natHealthOK {
+	if rc := checkHealth("wlan2", new(limitScan)); rc != natHealthOK {
 		t.Fatalf("rc=%d want 0", rc)
 	}
 }
@@ -1099,3 +1099,10 @@ func TestHealthNativeRestoreInterrupted620(t *testing.T) {
 		t.Fatalf("恢复进程中断后没有识别已领取请求: %d", rc)
 	}
 }
+
+// 单项检查不依赖上一轮的限速地址。
+func nativeCheckHealth(iface string) int { return new(limitScan).nativeCheckHealth(iface) }
+func checkOnlineDownlinkClasses(iface string) int {
+	return new(limitScan).checkOnlineDownlinkClasses(iface)
+}
+func nativeUplinkOK(iface string) (bool, bool) { return new(limitScan).nativeUplinkOK(iface) }

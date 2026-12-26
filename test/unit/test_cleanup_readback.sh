@@ -165,11 +165,12 @@ clean_stop_fixture() {
     done
     echo 93842 > "$HNC_DIR/run/dpid_guard.pid"
     echo 93843 > "$HNC_DIR/run/unmanaged.pid"
+    echo 90003844 > "$HNC_DIR/run/hotspotd.pid"
 }
 stop_run() {
     HNC_ALLOW_FULL_STOP=1 sh "$HNC_DIR/bin/cleanup.sh" all >"$HNC_DIR/stop-answer" 2>&1
 }
-test_start "全停保留启动器锁和非托管 PID，只有全部核验成功才清多口元数据"
+test_start "全停保留两个 C 进程的单实例锁和非托管 PID，只有全部核验成功才清多口元数据"
 clean_stop_fixture
 if run_cleanup && [ -f "$HNC_DIR/run/app_limits.targets" ] &&
    echo 41 > "$HNC_DIR/run/tc_ifindex_wlan2" && ! stop_run &&
@@ -179,6 +180,7 @@ if run_cleanup && [ -f "$HNC_DIR/run/app_limits.targets" ] &&
    [ ! -e "$HNC_DIR/run/app_limits.devs" ] && [ ! -e "$HNC_DIR/run/app_limit.dirty" ] &&
    [ ! -e "$HNC_DIR/run/app_limit.dirty.processing" ] &&
    [ "$(cat "$HNC_DIR/run/dpid_guard.pid")" = 93842 ] &&
+   [ "$(cat "$HNC_DIR/run/hotspotd.pid")" = 90003844 ] &&
    [ "$(cat "$HNC_DIR/run/unmanaged.pid")" = 93843 ]; then test_pass
 else test_fail "归属核验和回收不完整 $(cat "$HNC_DIR/stop-answer" 2>/dev/null)"; fi
 mock_teardown

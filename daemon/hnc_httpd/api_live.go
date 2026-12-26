@@ -24,8 +24,7 @@ import (
 // 没有可报告的 cache/fallback 计数), 不再伪造恒为 0 的计数让前端误当真实指标.
 
 func (s *server) apiCapabilities(w http.ResponseWriter, r *http.Request) {
-	path := filepath.Join(s.hncDir, "run", "capabilities.json")
-	capRaw, err := s.jsonCache.read(path)
+	capRaw, err := readRuntimeCapabilities(s.hncDir)
 	// v5.20: 低延迟 qdisc 兜底链(bin/qdisc_caps.sh → run/qdisc_caps.json), 缺失时为 null
 	qdiscCaps := s.readQdiscCaps()
 	if err != nil {

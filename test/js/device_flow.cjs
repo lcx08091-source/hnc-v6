@@ -190,6 +190,31 @@ async function check(page, preview) {
   await action('clear-limit'); await finish();
   assert.equal(await page.evaluate(() => window.testUndo), null, '缺少手动目标时不可用临时值撤销');
   console.log('PASS 时段限速下只改一个方向及清除撤销不会带入临时目标');
+  const windows = [
+    { days: [1], start: '00:00', end: '00:00', down_mbps: 2, up_mbps: 1, block: false },
+    { days: [], start: '23:00', end: '06:00', down_mbps: 0, up_mbps: 0, block: false }
+  ];
+  await setup({ dev: { ...night, sched: { windows } } }); await open();
+  await tap(card(0).locator('[data-seg="dev-tab"] [data-v="quota"]'));
+  await tap(card(0).locator('[data-key^="s-"]'));
+  await action('sched-edit');
+  await tap(page.locator('#sw-save'));
+  const saved = await finish();
+  assert.equal(posts.length, 1, '合法的全天与不限速窗口应能原值保存 ' + saved[0]);
+  assert.equal(posts[0].action, 'schedule_set');
+  assert.deepEqual(JSON.parse(posts[0].params.windows), windows);
+  console.log('PASS 全天限速与跨夜不限速规则可以原样保存');
+  await setup({ dev: { ...night, sched: null } }); await open();
+  await tap(card(0).locator('[data-seg="dev-tab"] [data-v="quota"]'));
+  await tap(card(0).locator('[data-key^="s-"]'));
+  await action('sched-edit');
+  await page.locator('#sw-list [data-k="end"]').fill('22:00');
+  await tap(page.locator('#sw-save'));
+  const sameTime = await finish();
+  assert.deepEqual(posts, [], '新建时段不能因起止时间相同而意外设置全天断网');
+  assert.match(sameTime[0], /不能相同/);
+  await tap(page.locator('#sheet [data-close]').first());
+  console.log('PASS 新建时段防止相同起止时间误设全天断网');
   await setup({ caps: noUp, dev: { limitOn: true, up: 8 } }); await open();
   assert.equal(await field('up').inputValue(), '1');
   assert.equal(await card(0).locator('[data-lcc-preset="0"].on').count(), 0);

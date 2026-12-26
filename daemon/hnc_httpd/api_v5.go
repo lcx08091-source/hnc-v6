@@ -48,7 +48,8 @@ type configResp struct {
 	// v5.33: 删只读兼容字段 clsact_bpf_enabled(旧键开机迁移后删除)。
 	ClsactBpfMode string `json:"clsact_bpf_mode"`
 	// v5.20: 设备默认叶子队列 auto(默认)| on | off, 见 action_qdisc.go / tc_manager.sh
-	TcLeafAqm string `json:"tc_leaf_aqm"`
+	TcLeafAqm         string `json:"tc_leaf_aqm"`
+	TcLeafAqmOverride string `json:"tc_leaf_aqm_override,omitempty"`
 	// v5.18: run/offload_guard.json 原样透出(守护进程每 60s 写一次); 没有则 null。
 	OffloadGuard map[string]interface{} `json:"offload_guard"`
 	// v5.18: 按设备域名封锁的 DNS 层(xt_string)能力: "available" | "unavailable" | "unknown"
@@ -90,7 +91,7 @@ func (s *server) apiConfig(w http.ResponseWriter, r *http.Request) {
 		configReadUnavailable(w, "设备控制配置")
 		return
 	}
-	resp := configResp{ClsactBpfMode: "auto", TcLeafAqm: "auto"}
+	resp := configResp{ClsactBpfMode: "auto"}
 	resp.OffloadGuard = readOffloadGuard(s.hncDir)
 	if resp.OffloadGuard != nil {
 		iface, down := offloadBinding(s.hncDir)
@@ -106,9 +107,8 @@ func (s *server) apiConfig(w http.ResponseWriter, r *http.Request) {
 	resp.WhitelistMode = boolField(m, "whitelist_mode")
 	resp.RemoteEnabled = boolField(m, "remote_enabled")
 	resp.ClsactBpfMode = clsactModeFromRules(m)
-	if v, ok := m["tc_leaf_aqm"].(string); ok && (v == "on" || v == "off" || v == "auto") {
-		resp.TcLeafAqm = v
-	}
+	resp.TcLeafAqm = configuredTCLeafAQM(m)
+	resp.TcLeafAqmOverride = tcLeafAQMOverride(s.hncDir)
 	auto, delay, valid := hotspotStartupOptions(m)
 	if !valid {
 		configReadUnavailable(w, "热点启动配置")

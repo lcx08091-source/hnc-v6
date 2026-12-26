@@ -156,9 +156,11 @@ function controlOutcome(r, wantDown, wantUp, canUp, simulated) {
   if (appNote && (mode === 'verified' || mode === 'applied')) mode = steps.app_limits === 'pending' ? 'pending' : 'partial';
   var complete = mode === 'verified' || mode === 'applied';
   // 清除弱网时的方向降级可能来自后续 SQM 恢复。老接口缺少步骤时仍仅提示部分完成。
-  var sqmNote = !wantDown && !wantUp && st === 'partial' && !failed && !pending && !unknown &&
-    steps.delay === 'verified' && steps.sqm === 'partial' && accepted(down) && up === 'unsupported'
-    ? '弱网已清除，低延迟仅恢复下行' : '';
+  var sqmNote = '';
+  if (!wantDown && !wantUp && st === 'partial' && !failed && !pending && !unknown && steps.delay === 'verified') {
+    if (steps.sqm === 'partial' && accepted(down) && up === 'unsupported') sqmNote = '弱网已清除，低延迟仅恢复下行';
+    if (steps.sqm === 'unsupported' && !down && !up) sqmNote = '弱网已清除，当前内核不支持低延迟队列，已保留设置';
+  }
   return {
     mode: mode, primaryMode: primaryMode, appNote: appNote, sqmNote: sqmNote, complete: complete, tone: complete ? '' : 'warn', resp: r, simulated: !!simulated,
     clearing: !wantDown && !wantUp, upDropped: up === 'unsupported',
@@ -1183,7 +1185,11 @@ function saveFolds(k) {
 if (['realtime', 'balanced', 'powersave'].indexOf(S.refreshMode) < 0) S.refreshMode = 'balanced';
 
 /* ═════════════════════ 能力 ═════════════════════ */
-function cap(k) { return S.caps ? S.caps[k] : undefined; }
+function cap(k) {
+  var c = S.caps, iface = S.hotspot && S.hotspot.iface;
+  if (!c || (c.schema === 2 && iface && c.probe_iface !== iface)) return undefined;
+  return c[k];
+}
 function htbOk() { return cap('tc_htb') !== false; }
 function netemOk() { return htbOk() && cap('tc_netem') !== false; }
 function upOk() { return htbOk() && (cap('uplink_supported') !== false || cap('uplink_police_supported') === true); }
@@ -2051,13 +2057,14 @@ function patchVectorDevicesInPlace(arr) {
     var vd = arr[i] || {}, mk = String(vd.mac || '').toLowerCase();
     if (!mk || !byMac[mk] || typeof vd.online !== 'boolean' || !!vd.sim !== !!byMac[mk].sim) return false; // 发现新接入 MAC，需拉一次完整 /api/devices
   }
-  var seen = {}, active = S.hotspot.active !== false;
+  var seen = {}, active = S.hotspot.active !== false, onlineChanged = false;
   arr.forEach(function (vd) {
     var mk = String(vd.mac || '').toLowerCase(), d = byMac[mk];
     if (!d) return;
     seen[mk] = 1;
     var online = (active || d.sim === true || vd.sim === true) && vd.online === true;
     if (d.ip !== (vd.ip || '') || d.online !== online) {
+      if (d.online !== online) onlineChanged = true;
       clearDeviceActivity(d);
       resetConnectionReads(mk);
     }
@@ -2070,11 +2077,12 @@ function patchVectorDevicesInPlace(arr) {
   });
   S.devices.forEach(function (d) {
     if (!seen[d.mac] && !d.sim) {
-      if (d.online) resetConnectionReads(d.mac);
+      if (d.online) { onlineChanged = true; resetConnectionReads(d.mac); }
       d.online = false; d.rx = 0; d.tx = 0;
       clearDeviceActivity(d);
     }
   });
+  if (onlineChanged && typeof paintUpdateNotice === 'function') paintUpdateNotice();
   return true;
 }
 // HNC-05: 记录健康快照的观测元数据(序号 / 后端生成时间 / 后端启动信息 / 本地接收时间)。

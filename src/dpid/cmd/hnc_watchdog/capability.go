@@ -1,13 +1,11 @@
 package main
 
 import (
-	"bytes"
-	"encoding/json"
-	"io"
 	"path/filepath"
-	"strconv"
 	"syscall"
 	"time"
+
+	"hnc.io/dpid/dataplan"
 )
 
 // 成功结果的 6 小时有效期从探测该代接口时算起，
@@ -37,52 +35,14 @@ func activeCapabilities(run, iface string, idx int, now time.Time) (capSnapshot,
 	if err != nil {
 		return empty, false
 	}
-	d := json.NewDecoder(bytes.NewReader(b))
-	d.UseNumber()
-	if tok, err := d.Token(); err != nil || tok != json.Delim('{') {
-		return empty, false
-	}
-	fields := make(map[string]any)
-	for d.More() {
-		key, err := d.Token()
-		name, ok := key.(string)
-		if err != nil || !ok || name == "" {
-			return empty, false
-		}
-		if _, dup := fields[name]; dup {
-			return empty, false
-		}
-		value, err := d.Token()
-		if _, nested := value.(json.Delim); err != nil || nested {
-			return empty, false
-		}
-		fields[name] = value
-	}
-	if tok, err := d.Token(); err != nil || tok != json.Delim('}') {
-		return empty, false
-	}
-	if _, err := d.Token(); err != io.EOF {
-		return empty, false
-	}
-	if fields["qdisc_probe"] == "pending" || fields["qdisc_probe"] == "failed" ||
-		fields["schema"] != json.Number("2") || fields["probe_complete"] != true ||
-		fields["probe_iface"] != iface || fields["probe_ifindex"] != json.Number(strconv.Itoa(idx)) {
-		return empty, false
-	}
-	ts, _ := fields["generated_at"].(json.Number)
-	generated, err := ts.Int64()
-	htb, hOK := fields["tc_htb"].(bool)
-	uplink, uOK := fields["uplink_supported"].(bool)
-	if err != nil || generated <= 0 || generated > now.Unix() || !hOK || !uOK {
-		return empty, false
-	}
-	age := now.Unix() - generated
-	if age >= int64(capProbeEvery/time.Second) || age > capUptime() {
+	fields := dataplan.ParseCapabilities(b)
+	generated := dataplan.CapabilityTime(fields, iface, idx, now, capUptime())
+	if generated == 0 {
 		return empty, false
 	}
 	return capSnapshot{
 		when: time.Unix(generated, 0),
-		htb:  htb, uplink: uplink,
+		htb:  fields["tc_htb"] == true, uplink: fields["uplink_supported"] == true,
 		noConnmark: fields["ipt_connmark"] == false || fields["xt_connmark"] == false,
 	}, true
 }

@@ -372,7 +372,7 @@ function renderSettingsPanel(anim1) {
       '',
       gMap['应用识别'] || ''),
     scard('scard-qos', ['cyan', 'layers'], '带宽与队列',
-      ((c.autorate && c.autorate.enabled) ? (gsOn ? '自适应与静态上限均已配置' : '已配置自适应控制') : gsOn ? '静态下行目标 ' + (rateToMbps(c.global_shaper_down) || '∞') + ' Mbps' : '未启用全局限速') + ' · 默认队列 AQM（' + sqmLabel() + '）',
+      ((c.autorate && c.autorate.enabled) ? (gsOn ? '自适应与静态上限均已配置' : '已配置自适应控制') : gsOn ? '静态下行目标 ' + (rateToMbps(c.global_shaper_down) || '∞') + ' Mbps' : '未启用全局限速') + ' · 默认队列 AQM（' + aqmModeText(c.tc_leaf_aqm) + '）',
       '<span class="badge ' + ((gsOn || (c.autorate && c.autorate.enabled)) ? 'b-acc' : 'b-gray') + '">' + ((c.autorate && c.autorate.enabled) ? '5G 自适应' : gsOn ? '静态整形' : '按设备') + '</span>',
       gMap['全局带宽整形'] || ''),
     scard('scard-guard', ['orange', 'rocket'], '硬件加速兜底',

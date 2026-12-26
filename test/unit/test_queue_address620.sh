@@ -384,7 +384,7 @@ filter protocol ip pref 6305 fw chain 0 handle 0x850000/0xff0000
     ) || rc=$?
     case "$mode" in
         multi|edge|all8|eof|fw_none|fw_empty)
-            if [ "$rc" = 0 ] && printf '%s\n' "$rows" | grep -qx '305 ip u32 64400200 2000kbit'; then test_pass
+            if [ "$rc" = 0 ] && printf '%s\n' "$rows" | grep -qx '305 ip u32 64400200 2000kbit 1'; then test_pass
             else test_fail "有效的完整凭据或 fw 兼容路径被拒，rc=$rc"; fi ;;
         *)
             if [ "$rc" != 0 ] && [ -z "$rows" ]; then test_pass

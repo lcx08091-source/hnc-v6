@@ -99,7 +99,7 @@ func TestM4Stats620NoStaleDiskFallback(t *testing.T) {
 		if strings.HasSuffix(bin, "ip6tables") {
 			return "3 15 RETURN all -- * * ::/0 ::/0 MAC " + a + "\n4 17 RETURN all -- * * ::/0 ::/0 MAC " + b + "\n", "", 0, nil
 		}
-		return "", "", 0, nil
+		return "Chain HNC_STATS (1 references)\n pkts bytes target prot opt in out source destination\n", "", 0, nil
 	}
 	got, err := r.collectStats()
 	if err != nil {
