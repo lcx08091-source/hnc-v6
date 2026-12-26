@@ -23,6 +23,7 @@ type delayChange struct {
 	newMID, repairedMID, unmarked       bool
 	releaseByReadback, releaseUncertain bool
 	releaseStarted, queueUncertain      bool
+	queueTicket                         *limitRepairTicket
 	before                              map[string]interface{}
 	owners                              appOwners
 	old                                 delayTarget
@@ -639,7 +640,7 @@ func (d *delayChange) writeFields(fields map[string]interface{}) error {
 		if err != nil {
 			return err
 		}
-		if !d.stillOwns(dm) {
+		if !d.stillOwns(dm) || d.queueRepairOpen() {
 			return errors.New("设备配置已变化")
 		}
 		return rulesStore.setDeviceBatch(d.dir, d.mac, fields, d.runBatch)
@@ -667,7 +668,7 @@ func (d *delayChange) writeFields(fields map[string]interface{}) error {
 	})
 }
 
-func (d *delayChange) save(t delayTarget, mode string) error {
+func (d *delayChange) delayFields(t delayTarget, mode string) map[string]any {
 	fields := map[string]interface{}{
 		"delay_enabled": t.active(), "delay_ms": t.delay, "jitter_ms": t.jitter,
 		"loss_pct": json.Number(t.lossString()), "delay_apply_mode": mode, "delay_pending_sync": false,
@@ -675,7 +676,7 @@ func (d *delayChange) save(t delayTarget, mode string) error {
 	if d.unmarked {
 		fields["mark_id"] = 0
 	}
-	return d.writeFields(fields)
+	return fields
 }
 
 // 编号可能已经换主。只通知全局恢复，不能覆盖接管者的 tc_delay_<mid>。
@@ -749,6 +750,11 @@ func (d *delayChange) releaseNew(r actionResp, removeClass bool) actionResp {
 	if err := d.iptables("unmark"); err != nil {
 		return incomplete("unmark", "撤销设备标记", d.unmarked)
 	}
+	// 只有本次创建、已完成队列补偿并撤标的槽位可以清票。清号一旦提交，
+	// 此编号可能立即被其他 MAC 复用，不能再让旧票指向它。
+	if !d.completeQueueRepair(nil) {
+		return d.queueRepairResult(r.withStep("release", actionStepSkipped), true)
+	}
 	if err := d.writeFields(map[string]interface{}{"mark_id": 0}); err != nil {
 		return incomplete("release", "写回设备编号", d.releaseStarted)
 	}
@@ -812,7 +818,7 @@ func (d *delayChange) compensate(r actionResp) actionResp {
 			return d.pending(r)
 		}
 	}
-	return r.withStep("rollback", actionStepCompensated)
+	return d.failedQueueResult(r.withStep("rollback", actionStepCompensated), true)
 }
 
 func (d *delayChange) failTC(kind string, rc int, out string) actionResp {
@@ -831,5 +837,5 @@ func (d *delayChange) failTC(kind string, rc int, out string) actionResp {
 	if d.newMID && rc != 13 {
 		return d.releaseNew(r, rc != 11 && rc != 12 && rc != 66)
 	}
-	return r
+	return d.failedQueueResult(r, rc == 11 || rc == 12 || rc == 66 || r.stepState("rollback") == actionStepCompensated)
 }

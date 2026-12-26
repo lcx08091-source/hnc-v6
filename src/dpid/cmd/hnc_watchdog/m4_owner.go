@@ -8,8 +8,8 @@
 //
 // 写节奏沿用 hotspotd rc30.9 的 sub-second de-bounce: 距上次写 ≥500ms 的首个事件
 // 立即写; 否则等合并窗口(200ms 无新事件)或 30s 兜底; 距上次写 <200ms 硬限速不写。
-// 内容没变不写(省电)。rx/tx 在写前经 `sh bin/iptables_manager.sh stats_all` 刷新
-// (参数分开传, 3s 超时, 5s TTL), TTL 内沿用上一次的数字。
+// 内容没变不写。rx/tx 在写前读取两族计数，必要时调用 ./bin/iptables_manager.sh stats_all。
+// 五秒缓存期内或证据不完整时，只为归属未变的设备沿用上次可信读数。
 //
 // v6.0 RC2 加固:
 //   - 纯 Go 2s 进程组超时流式解析 iptables/ip6tables -nvxL HNC_STATS(兼容 legacy 9 列与
@@ -24,12 +24,12 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -209,6 +209,7 @@ type m4GoRunner struct {
 	hadClients             bool         // 上一次成功落盘的在线状态，由 m4WriteMu 保护
 	jsonSource, flatSource os.FileInfo  // 两表均已提交的代次，由 m4WriteMu 保护
 	alertSyncIndex         atomic.Int32 // 最近完整同步的 ifindex，失败则暂停设备通知
+	statsV6Paired          atomic.Bool  // 本轮热点是否已读到成对发布的 IPv6 结转文件
 }
 
 // 写盘和刷新回执分别退避，设备表成功时不重复采集来弥补回执故障。
@@ -983,7 +984,7 @@ func (r *m4GoRunner) writeOutErr(lastWritten []byte, lastStatsAt *time.Time, las
 			}
 		}
 	}
-	b := r.table.RenderBoundJSON(*lastStatsMap, r.blacklistFn(), r.statsOwners)
+	b := r.table.RenderObservedJSON(*lastStatsMap, r.blacklistFn(), r.statsOwners)
 	if err := r.publishDevices(b, !force && bytes.Equal(b, lastWritten)); err != nil {
 		// 失败有可能发生在权威表提交后。不能用新旧任一份缓存跳过下一次恢复。
 		return nil, err
@@ -1431,74 +1432,114 @@ func isIptablesUnsupportedWaitOpt(rc int, stderr string) bool {
 		strings.Contains(s, "usage:")
 }
 
-// runIptablesChainStats 带 2s 进程组硬超时读取 iptables/ip6tables -t mangle -L HNC_STATS -nvx,
-// 自动按 `-w 2` → `-w` → 无 `-w` 回退; 链或表尚未创建时返回空字符串与 nil 错误。
+// 只有明确不支持 IPv6 才能按纯 IPv4 采样。链不存在还可能是正在重建，
+// 交给 ./bin/iptables_manager.sh 的整表核验，不能直接按零字节处理。
+var errM4NoIPv6 = errors.New("ip6tables 不可用")
+var errM4NoChain = errors.New("HNC_STATS 尚未创建")
+
 func runIptablesChainStats(ctx context.Context, name string) (string, error) {
-	variants := [][]string{
-		{"-w", "2"},
-		{"-w"},
-		{},
-	}
-	var lastErr error
-	for idx, wArgs := range variants {
-		args := make([]string, 0, len(wArgs)+5)
-		args = append(args, wArgs...)
-		args = append(args, "-t", "mangle", "-L", "HNC_STATS", "-nvx")
-		stdout, stderr, rc, err := m4IptablesExecFn(ctx, name, args...)
+	for _, wait := range [][]string{{"-w", "2"}, {"-w"}, nil} {
+		args := append(wait, "-t", "mangle", "-L", "HNC_STATS", "-nvx")
+		out, stderr, rc, err := m4IptablesExecFn(ctx, name, args...)
 		if err == nil && rc == 0 {
-			return stdout, nil
+			return out, nil
 		}
-		if ctx != nil && ctx.Err() != nil {
+		if ctx.Err() != nil {
 			return "", ctx.Err()
 		}
-		if rc < 0 {
-			return "", err
+		msg := strings.ToLower(stderr)
+		if name == "ip6tables" && out == "" && (rc < 0 && (errors.Is(err, os.ErrNotExist) || errors.Is(err, exec.ErrNotFound)) ||
+			(rc == 1 || rc == 3) && (strings.Contains(msg, "table does not exist") || strings.Contains(msg, "address family not supported"))) {
+			return "", errM4NoIPv6
 		}
-		errLC := strings.ToLower(stderr)
-		if strings.Contains(errLC, "no chain/target/match") || strings.Contains(errLC, "does not exist") {
-			return "", nil
+		if out == "" && rc == 1 && (strings.Contains(msg, "no chain/target/match") || strings.Contains(msg, "chain 'hnc_stats' does not exist")) {
+			return "", errM4NoChain
 		}
-		if idx+1 < len(variants) && isIptablesUnsupportedWaitOpt(rc, stderr) {
-			lastErr = err
-			continue
+		if out != "" || len(wait) == 0 || !isIptablesUnsupportedWaitOpt(rc, stderr) {
+			if rc < 0 && err != nil {
+				return "", err
+			}
+			return "", fmt.Errorf("%s rc=%d: %s", name, rc, strings.TrimSpace(stderr))
 		}
-		return "", fmt.Errorf("%s rc=%d: %s", name, rc, strings.TrimSpace(stderr))
 	}
-	return "", lastErr
+	return "", os.ErrInvalid
 }
 
 func (r *m4GoRunner) collectStats() (map[string][2]int64, error) {
-	ctx := r.stopCtx
+	return collectStatsWithTable(r.stopCtx, r.table, &r.statsV6Paired)
+}
+
+// runStatsAll 保留旧调用方和离线测试入口。
+func runStatsAll() (map[string][2]int64, error) {
+	return collectStatsWithTable(context.Background(), nil, nil)
+}
+
+// ./bin/iptables_manager.sh 在 stats_v6.lock 内原子替换两份结转表。
+// 原生读端不在持锁时运行外部命令，前后复核锁和两份文件，丢弃跨代读数。
+func m4StatsSources() ([2]os.FileInfo, error) {
+	var files [2]os.FileInfo
+	lock := filepath.Join(filepath.Dir(m4StatsV6Map), "stats_v6.lock")
+	if _, err := os.Lstat(lock); !os.IsNotExist(err) {
+		return files, errors.New("统计结转中或无法核实统计锁")
+	}
+	for i, p := range []string{m4StatsV6Map, m4StatsV6Retired} {
+		st, err := os.Lstat(p)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return files, err
+		}
+		if !runfs.ValidRegular(st) || st.Size() > wdDumpLimit {
+			return files, os.ErrInvalid
+		}
+		files[i] = st
+	}
+	return files, nil
+}
+
+func collectStatsWithTable(ctx context.Context, table *devscan.Table, paired *atomic.Bool) (map[string][2]int64, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	return collectStatsWithTable(ctx, r.table)
-}
-
-// runStatsAll 兼容入口: STATS_ALL_CMD 非空时保持测试命令钩子; 否则走纯 Go 双栈采样, 失败平滑回退脚本。
-func runStatsAll() (map[string][2]int64, error) {
-	return collectStatsWithTable(context.Background(), nil)
-}
-
-func collectStatsWithTable(parentCtx context.Context, table *devscan.Table) (map[string][2]int64, error) {
-	if parentCtx == nil {
-		parentCtx = context.Background()
-	}
 	if cmdStr := strings.TrimSpace(os.Getenv("STATS_ALL_CMD")); cmdStr != "" {
-		return runStatsAllOverrideCmd(parentCtx, cmdStr)
+		return runStatsAllOverrideCmd(ctx, cmdStr)
 	}
-
-	v4Out, v4Err := runIptablesChainStats(parentCtx, "iptables")
-	if v4Err != nil {
-		if parentCtx.Err() == nil && iptablesMgrPath != "" {
-			if fi, err := os.Stat(iptablesMgrPath); err == nil && !fi.IsDir() {
-				return runStatsAllScript(parentCtx)
+	before, err := m4StatsSources()
+	if err != nil {
+		return nil, err
+	}
+	// 正常清场与重建会同时删除两份文件。曾经成对发布后只缺一份，
+	// 不能把它视为归零。旧版首次采样允许只有一份文件。
+	if paired != nil && paired.Load() && (before[0] == nil) != (before[1] == nil) {
+		return nil, errors.New("IPv6 结转表不完整")
+	}
+	fallback := func(cause error) (map[string][2]int64, error) {
+		if ctx.Err() == nil && iptablesMgrPath != "" {
+			if fi, err := os.Stat(iptablesMgrPath); err == nil && fi.Mode().IsRegular() {
+				return runStatsAllScript(ctx)
 			}
 		}
-		return nil, v4Err
+		return nil, cause
 	}
-
-	v6Out, _ := runIptablesChainStats(parentCtx, "ip6tables")
+	v4Out, err := runIptablesChainStats(ctx, "iptables")
+	if err != nil {
+		return fallback(err)
+	}
+	v6Out, err := runIptablesChainStats(ctx, "ip6tables")
+	if err != nil {
+		if before[0] != nil || before[1] != nil {
+			return nil, err
+		}
+		if errors.Is(err, errM4NoChain) {
+			return fallback(err)
+		}
+		if !errors.Is(err, errM4NoIPv6) {
+			return nil, err
+		}
+	} else if strings.TrimSpace(v6Out) == "" {
+		return nil, os.ErrInvalid
+	}
 
 	macIP := map[string]string{}
 	if table != nil {
@@ -1522,15 +1563,32 @@ func collectStatsWithTable(parentCtx context.Context, table *devscan.Table) (map
 		}
 	}
 
-	var v6MapBytes, v6RetBytes []byte
-	if m4StatsV6Map != "" {
-		v6MapBytes, _ = runfs.ReadRegular(m4StatsV6Map, m4DevicesLimit)
+	var side [2][]byte
+	for i, p := range []string{m4StatsV6Map, m4StatsV6Retired} {
+		if before[i] == nil {
+			continue
+		}
+		b, err := runfs.ReadRegularTail(p, before[i], wdDumpLimit)
+		if err != nil {
+			return nil, err
+		}
+		side[i] = b
 	}
-	if m4StatsV6Retired != "" {
-		v6RetBytes, _ = runfs.ReadRegular(m4StatsV6Retired, m4DevicesLimit)
+	after, err := m4StatsSources()
+	if err != nil {
+		return nil, err
 	}
-
-	return aggregateDualStackStats(v4Out, v6Out, macIP, string(v6MapBytes), string(v6RetBytes)), nil
+	for i, old := range before {
+		cur := after[i]
+		if (old == nil) != (cur == nil) || old != nil && (!os.SameFile(old, cur) || old.Size() != cur.Size() || !old.ModTime().Equal(cur.ModTime())) {
+			return nil, errors.New("IPv6 结转表已更换，稍后重采")
+		}
+	}
+	stats, err := aggregateDualStackStats(v4Out, v6Out, macIP, side[0], side[1])
+	if err == nil && paired != nil {
+		paired.Store(before[0] != nil && before[1] != nil)
+	}
+	return stats, err
 }
 
 func addSatInt64(a, b int64) int64 {
@@ -1543,164 +1601,189 @@ func addSatInt64(a, b int64) int64 {
 	return a + b
 }
 
+// 与统计脚本一致，只接收至多 20 位无符号十进制整数，再按 int64 饱和。
 func parseStatsCountInt64(s string) (int64, bool) {
-	if v, err := strconv.ParseInt(s, 10, 64); err == nil {
-		if v < 0 {
+	if len(s) == 0 || len(s) > 20 {
+		return 0, false
+	}
+	var n int64
+	for i := 0; i < len(s); i++ {
+		d := s[i] - '0'
+		if d > 9 {
 			return 0, false
 		}
-		return v, true
+		if n > (math.MaxInt64-int64(d))/10 {
+			n = math.MaxInt64
+		} else {
+			n = n*10 + int64(d)
+		}
 	}
-	if fv, err := strconv.ParseFloat(s, 64); err == nil && fv >= 0 && fv <= float64(math.MaxInt64) {
-		return int64(fv), true
-	}
-	return 0, false
+	return n, true
 }
 
-// canonIP6 规范化 IPv6 字符串为 8 段小写无前导零形式, 与 bin/iptables_manager.sh canon_ip6 完全一致。
-func canonIP6(raw string) string {
-	s := strings.ToLower(strings.TrimSpace(raw))
-	if idx := strings.IndexByte(s, '/'); idx >= 0 {
-		s = s[:idx]
+func walkM4Stats(raw string, visit func([]string) bool) error {
+	sc := bufio.NewScanner(strings.NewReader(raw))
+	for sc.Scan() {
+		f := strings.Fields(sc.Text())
+		if len(f) != 0 && !visit(f) {
+			return errors.New("统计记录残缺或格式无效")
+		}
 	}
-	if idx := strings.IndexByte(s, '%'); idx >= 0 {
-		s = s[:idx]
-	}
-	if !strings.Contains(s, ":") {
-		return s
-	}
-	ip := net.ParseIP(s)
-	if ip == nil || ip.To4() != nil || len(ip) != net.IPv6len {
-		return s
-	}
-	var parts [8]string
-	for i := 0; i < 8; i++ {
-		w := binary.BigEndian.Uint16(ip[i*2 : i*2+2])
-		parts[i] = strconv.FormatUint(uint64(w), 16)
-	}
-	return strings.Join(parts[:], ":")
+	return sc.Err()
 }
 
-// aggregateDualStackStats 流式解析 IPv4/IPv6 HNC_STATS 输出(兼容 legacy 9 列与 iptables-nft 8 列无 opt 列),
-// 结合当前设备表 MAC→IPv4、stats_v6_map 与 stats_v6_retired 精确汇总每台设备的上下行字节。
-func aggregateDualStackStats(v4Out, v6Out string, macIP map[string]string, v6MapRaw, v6RetRaw string) map[string][2]int64 {
-	rx := map[string]int64{}
-	tx := map[string]int64{}
-	seen := map[string]bool{}
+func m4StatsIPv6(s string) (netip.Addr, bool) {
+	ip, err := netip.ParseAddr(strings.TrimSuffix(s, "/128"))
+	return ip, err == nil && ip.Is6() && !ip.Is4In6() && ip.Zone() == "" && !ip.IsUnspecified()
+}
 
-	if v4Out != "" {
-		sc := bufio.NewScanner(strings.NewReader(v4Out))
-		for sc.Scan() {
-			f := strings.Fields(sc.Text())
-			if len(f) < 8 || f[2] != "RETURN" {
-				continue
+// 同时兼容带 -- 列的 legacy 和省略该列的 nft 输出。空链须有表头，
+// 其余非空行都要符合统计规则，避免把截断的最后一条误作计数器复位。
+func walkM4Chain(raw string, v6 bool, add func(string, int, int64)) error {
+	var chain, columns, rows bool
+	err := walkM4Stats(raw, func(f []string) bool {
+		if len(f) >= 2 && f[0] == "Chain" && f[1] == "HNC_STATS" && !chain && !rows {
+			chain = true
+			return true
+		}
+		if len(f) >= 4 && f[0] == "pkts" && f[1] == "bytes" && f[2] == "target" && f[len(f)-1] == "destination" && chain && !columns && !rows {
+			columns = true
+			return true
+		}
+		if len(f) < 8 || f[2] != "RETURN" {
+			return false
+		}
+		_, pkts := parseStatsCountInt64(f[0])
+		b, valid := parseStatsCountInt64(f[1])
+		if !pkts || !valid {
+			return false
+		}
+		rows = true
+		offset := 6
+		if f[4] == "--" {
+			offset++
+		}
+		fields := f[offset:]
+		if v6 {
+			if len(fields) == 4 && fields[0] == "::/0" && fields[1] == "::/0" && fields[2] == "MAC" {
+				mac := strings.ToLower(fields[3])
+				if !isValidClientMAC(mac) {
+					return false
+				}
+				add(mac, 1, b)
+				return true
 			}
-			if _, err := strconv.ParseUint(f[0], 10, 64); err != nil {
-				continue
+			if len(fields) != 2 || fields[0] != "::/0" {
+				return false
 			}
-			b, ok := parseStatsCountInt64(f[1])
+			ip, ok := m4StatsIPv6(fields[1])
+			if ok {
+				add(ip.String(), 0, b)
+			}
+			return ok
+		}
+		if len(fields) != 2 {
+			return false
+		}
+		var ip string
+		var direction int
+		switch {
+		case fields[0] == "0.0.0.0/0":
+			ip = fields[1]
+		case fields[1] == "0.0.0.0/0":
+			ip, direction = fields[0], 1
+		default:
+			return false
+		}
+		addr, err := netip.ParseAddr(strings.TrimSuffix(ip, "/32"))
+		if err != nil || !addr.Is4() {
+			return false
+		}
+		add(addr.String(), direction, b)
+		return true
+	})
+	if err != nil {
+		return err
+	}
+	if !rows && !(chain && columns) {
+		return errors.New("缺少统计链读回")
+	}
+	return nil
+}
+
+func aggregateDualStackStats(v4Out, v6Out string, macIP map[string]string, v6MapRaw, v6RetRaw []byte) (map[string][2]int64, error) {
+	stats := map[string][2]int64{}
+	add := func(ip string, direction int, b int64) {
+		if ip == "" {
+			return
+		}
+		current := stats[ip]
+		current[direction] = addSatInt64(current[direction], b)
+		stats[ip] = current
+	}
+	if err := walkM4Chain(v4Out, false, add); err != nil {
+		return nil, err
+	}
+	owners := map[string]string{}
+	if err := walkM4Stats(string(v6MapRaw), func(f []string) bool {
+		if len(f) != 2 {
+			return false
+		}
+		addr, ok := m4StatsIPv6(f[0])
+		mac := strings.ToLower(f[1])
+		if !ok || !isValidClientMAC(mac) {
+			return false
+		}
+		key := addr.String()
+		if old := owners[key]; old != "" && old != mac {
+			return false
+		}
+		owners[key] = mac
+		return true
+	}); err != nil {
+		return nil, err
+	}
+	if v6Out != "" {
+		missingMap := false
+		err := walkM4Chain(v6Out, true, func(owner string, dir int, b int64) {
+			if dir == 0 {
+				// 有实际下行字节时，缺表与已发布的空表含义不同。
+				if b > 0 && v6MapRaw == nil {
+					missingMap = true
+				}
+				owner = owners[owner]
+			}
+			add(macIP[owner], dir, b)
+		})
+		if err != nil {
+			return nil, err
+		}
+		if missingMap {
+			return nil, errors.New("IPv6 下行缺少地址归属表")
+		}
+	}
+	retired := map[string]bool{}
+	if err := walkM4Stats(string(v6RetRaw), func(f []string) bool {
+		if len(f) != 2 && len(f) != 3 {
+			return false
+		}
+		mac := strings.ToLower(f[0])
+		if !isValidClientMAC(mac) || retired[mac] {
+			return false
+		}
+		retired[mac] = true
+		for dir, s := range f[1:] {
+			n, ok := parseStatsCountInt64(s)
 			if !ok {
-				continue
+				return false
 			}
-			var src, dst string
-			if len(f) >= 9 && strings.HasPrefix(f[4], "-") {
-				src, dst = f[7], f[8]
-			} else {
-				src, dst = f[6], f[7]
-			}
-			src = strings.TrimSuffix(src, "/32")
-			dst = strings.TrimSuffix(dst, "/32")
-			if src != "0.0.0.0/0" && dst == "0.0.0.0/0" {
-				tx[src] = addSatInt64(tx[src], b)
-				seen[src] = true
-			} else if src == "0.0.0.0/0" && dst != "0.0.0.0/0" {
-				rx[dst] = addSatInt64(rx[dst], b)
-				seen[dst] = true
-			}
+			add(macIP[mac], dir, n)
 		}
+		return true
+	}); err != nil {
+		return nil, err
 	}
-
-	ip6Owner := map[string]string{}
-	if v6MapRaw != "" {
-		sc := bufio.NewScanner(strings.NewReader(v6MapRaw))
-		for sc.Scan() {
-			f := strings.Fields(sc.Text())
-			if len(f) >= 2 && f[0] != "" && f[1] != "" {
-				ip6Owner[canonIP6(f[0])] = strings.ToLower(f[1])
-			}
-		}
-	}
-
-	if v6Out != "" && len(macIP) > 0 {
-		sc := bufio.NewScanner(strings.NewReader(v6Out))
-		for sc.Scan() {
-			f := strings.Fields(sc.Text())
-			if len(f) < 8 || f[2] != "RETURN" {
-				continue
-			}
-			if _, err := strconv.ParseUint(f[0], 10, 64); err != nil {
-				continue
-			}
-			b, ok := parseStatsCountInt64(f[1])
-			if !ok {
-				continue
-			}
-			mac := ""
-			for i := 3; i+1 < len(f); i++ {
-				if f[i] == "MAC" {
-					mac = strings.ToLower(f[i+1])
-					break
-				}
-			}
-			if mac != "" {
-				if ip4 := macIP[mac]; ip4 != "" {
-					tx[ip4] = addSatInt64(tx[ip4], b)
-					seen[ip4] = true
-				}
-				continue
-			}
-			for i := 3; i+1 < len(f); i++ {
-				if f[i] == "::/0" && f[i+1] != "::/0" && strings.Contains(f[i+1], ":") {
-					dst6 := canonIP6(f[i+1])
-					if own := ip6Owner[dst6]; own != "" {
-						if ip4 := macIP[own]; ip4 != "" {
-							rx[ip4] = addSatInt64(rx[ip4], b)
-							seen[ip4] = true
-						}
-					}
-					break
-				}
-			}
-		}
-	}
-
-	if v6RetRaw != "" && len(macIP) > 0 {
-		sc := bufio.NewScanner(strings.NewReader(v6RetRaw))
-		for sc.Scan() {
-			f := strings.Fields(sc.Text())
-			if len(f) < 2 {
-				continue
-			}
-			m := strings.ToLower(f[0])
-			ip4 := macIP[m]
-			if ip4 == "" {
-				continue
-			}
-			rRx, _ := parseStatsCountInt64(f[1])
-			var rTx int64
-			if len(f) >= 3 {
-				rTx, _ = parseStatsCountInt64(f[2])
-			}
-			rx[ip4] = addSatInt64(rx[ip4], rRx)
-			tx[ip4] = addSatInt64(tx[ip4], rTx)
-			seen[ip4] = true
-		}
-	}
-
-	stats := make(map[string][2]int64, len(seen))
-	for ip := range seen {
-		stats[ip] = [2]int64{rx[ip], tx[ip]}
-	}
-	return stats
+	return stats, nil
 }
 
 // 兼容测试只接受形如 "cat /absolute/file" 的普通文件快照，并限制读取大小。
@@ -1717,7 +1800,7 @@ func runStatsAllOverrideCmd(parentCtx context.Context, cmdStr string) (map[strin
 	if err != nil {
 		return nil, err
 	}
-	return parseStatsAllLines(string(b)), nil
+	return parseStatsAllLines(string(b))
 }
 
 func runStatsAllScript(parentCtx context.Context) (map[string][2]int64, error) {
@@ -1730,25 +1813,34 @@ func runStatsAllScript(parentCtx context.Context) (map[string][2]int64, error) {
 	if err != nil {
 		return nil, err
 	}
-	return parseStatsAllLines(string(out)), nil
+	return parseStatsAllLines(string(out))
 }
 
-func parseStatsAllLines(raw string) map[string][2]int64 {
+func parseStatsAllLines(raw string) (map[string][2]int64, error) {
 	stats := map[string][2]int64{}
-	sc := bufio.NewScanner(strings.NewReader(raw))
-	for sc.Scan() {
-		f := strings.Fields(sc.Text())
+	err := walkM4Stats(raw, func(f []string) bool {
 		if len(f) != 3 {
-			continue
+			return false
+		}
+		addr, err := netip.ParseAddr(f[0])
+		if err != nil || !addr.Is4() {
+			return false
+		}
+		if _, ok := stats[f[0]]; ok {
+			return false
 		}
 		rx, ok1 := parseStatsCountInt64(f[1])
 		tx, ok2 := parseStatsCountInt64(f[2])
 		if !ok1 || !ok2 {
-			continue
+			return false
 		}
 		stats[f[0]] = [2]int64{rx, tx}
+		return true
+	})
+	if err != nil {
+		return nil, err
 	}
-	return stats
+	return stats, nil
 }
 
 // readBlacklist 读 rules.json 的 blacklist(JSON 解析, 失败 = 空)。

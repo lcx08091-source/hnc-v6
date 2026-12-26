@@ -7,6 +7,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"io"
@@ -65,6 +66,25 @@ type histRow struct {
 	Cat   string `json:"cat,omitempty"`
 	TX    uint64 `json:"tx,omitempty"`
 	RX    uint64 `json:"rx,omitempty"`
+	// 旧行可按 JSON 语法读取，但没有计数证据时不能参与展示或结算。
+	missingCounters bool
+}
+
+// 写者省略单向的零值。至少要有一个明确的非负整数，不能把
+// 两个计数都缺失或任一显式 null 当作可用于解除配额的实测零。
+type historyCounter struct {
+	value   uint64
+	present bool
+}
+
+func (c *historyCounter) UnmarshalJSONFrom(d *jsontext.Decoder) error {
+	v, err := d.ReadValue()
+	if err != nil || v.Kind() != '0' {
+		return errors.New("历史计数必须是非负整数")
+	}
+	c.value, err = strconv.ParseUint(string(v), 10, 64)
+	c.present = err == nil
+	return err
 }
 
 type appBucket struct {
@@ -163,7 +183,7 @@ func (s *server) apiDPIHistoryAt(w http.ResponseWriter, r *http.Request, now tim
 		if r.Context().Err() != nil {
 			return false
 		}
-		if row.Ts <= 0 {
+		if row.Ts <= 0 || row.missingCounters {
 			note("invalid_row")
 			return true
 		}
@@ -418,17 +438,26 @@ func walkHistoryBudget(path string, budget *int64, lineLimit int, visit func(his
 			return bufio.ScanLines(b, atEOF)
 		})
 	}
+	type historyInput struct {
+		histRow
+		RX historyCounter `json:"rx"`
+		TX historyCounter `json:"tx"`
+	}
+	var input historyInput
 	for sc.Scan() {
 		if len(sc.Bytes()) == 0 {
 			continue
 		}
-		var row histRow
-		if err := jsonv2.Unmarshal(sc.Bytes(), &row); err != nil {
+		input = historyInput{}
+		if err := jsonv2.Unmarshal(sc.Bytes(), &input); err != nil {
 			if reason == "" {
 				reason = "invalid_row"
 			}
 			continue
 		}
+		row := input.histRow
+		row.missingCounters = !input.RX.present && !input.TX.present
+		row.RX, row.TX = input.RX.value, input.TX.value
 		if !visit(row) {
 			return "cancelled"
 		}

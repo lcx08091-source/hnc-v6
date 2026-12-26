@@ -1780,6 +1780,8 @@ function v6ApplyHostFirewallSummary(r) {
     if (host.appSheet.open) v6PaintHostAppSheetFwButtons();
     return;
   }
+  // 汇总可能在切后台后到达。保留核对机会，回前台的同一摘要仍须能触发读取。
+  if (typeof document !== 'undefined' && document.hidden) return;
   var count = function (n) { return Array.isArray(n) ? n.length : n == null ? null : Math.max(0, Math.round(num(n, 0))); };
   var apps = count(r.uid_rule_count != null ? r.uid_rule_count : r.enabled_apps);
   var domains = count(r.blocked_domain_count != null ? r.blocked_domain_count : r.blocked_domains);
@@ -1851,6 +1853,21 @@ function v6IngestVectorSync(r, hotspotRev) {
 
 /* ── 独立 REST 拉取与 SSE 实时通道管理 ── */
 var v6LeakRead, v6CockpitRead;
+// 写入代次可能跨连接保持不变。撤回旧读取槽，迟到的成功或失败都不能接管新会话。
+function v6InvalidateReads() {
+  v6LeakRead = v6CockpitRead = null;
+  var host = V6.host;
+  ['traffic', 'power', 'privacy', 'fw'].forEach(function (kind) {
+    host[kind + 'Read'] = null;
+    host[kind + 'Loading'] = false;
+    host[kind + 'LoadedAt'] = 0;
+  });
+  host.fwRequestedSummary = '';
+  V6.express.directAt = V6.express.readAt = V6.leash.directAt = V6.leash.readAt = 0;
+  V6.leash.repairSHA = '';
+  if (S.page === 'vector') v6RefreshActiveSubviewDom();
+}
+
 function v6LoadLeakGuard(forceAccept) {
   var guardGen = (typeof api === 'object' && api) ? (api.writeGen || 0) : 0;
   if (v6LeakRead && v6LeakRead.gen === guardGen && (!forceAccept || v6LeakRead.force)) return v6LeakRead.promise;
@@ -6702,6 +6719,7 @@ function v6BindEvents() {
     var actEl = t.closest('[data-v6-act]');
     if (!actEl) return;
     var act = actEl.getAttribute('data-v6-act');
+    var readSession = S.dpiSession;
     e.stopPropagation();
 
     switch (act) {
@@ -6787,6 +6805,7 @@ function v6BindEvents() {
         break;
       case 'host-fw-refresh':
         busyWhile(actEl, v6LoadHostFirewall(true)).then(function (r) {
+          if (readSession !== S.dpiSession) return;
           var feedback = v6HostRefreshFeedback([r], ['防火墙']);
           toast(feedback.text, feedback.tone);
         });
@@ -6798,12 +6817,14 @@ function v6BindEvents() {
           v6LoadHostPower(true),
           v6LoadHostPrivacy(true)
         ])).then(function (results) {
+          if (readSession !== S.dpiSession) return;
           var feedback = v6HostRefreshFeedback(results, ['流量', '防火墙', '耗电', '风险巡检']);
           toast(feedback.text, feedback.tone);
         });
         break;
       case 'host-power-refresh':
         busyWhile(actEl, v6LoadHostPower(true)).then(function (r) {
+          if (readSession !== S.dpiSession) return;
           var feedback = v6HostRefreshFeedback([r], ['耗电统计']);
           toast(feedback.text, feedback.tone);
         });
@@ -6816,6 +6837,7 @@ function v6BindEvents() {
         break;
       case 'host-privacy-refresh':
         busyWhile(actEl, v6LoadHostPrivacy(true)).then(function (r) {
+          if (readSession !== S.dpiSession) return;
           var feedback = v6HostRefreshFeedback([r], ['风险巡检']);
           toast(feedback.text, feedback.tone);
         });
@@ -6876,6 +6898,7 @@ function v6BindEvents() {
         break;
       case 'lgd-refresh':
         busyWhile(actEl, v6LoadLeakGuard(true)).then(function (r) {
+          if (readSession !== S.dpiSession) return;
           if (r) toast('隐私安检列表已刷新');
           else toast(V6.lg.readErr || '安检列表尚未刷新，请稍后重试', 'warn');
         });

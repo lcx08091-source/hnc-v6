@@ -3,6 +3,9 @@
 package main
 
 import (
+	"encoding/json"
+	"fmt"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -122,6 +125,39 @@ func TestCapabilityInputs620(t *testing.T) {
 					}
 				}
 				t.Fatal("能力检查阻塞")
+			}
+		})
+	}
+}
+
+// WebUI 和写入口必须同时忽略失效能力，不能让前端在提交前就禁用按钮。
+func TestRuntimeTCGeneration(t *testing.T) {
+	d := delayHTTPEnv(t)
+	s := newServer(d)
+	writeFileT(t, filepath.Join(d, "run", "hnc_state"), "ACTIVE:wlan2\n")
+	now := time.Now().Unix()
+	current := fmt.Sprintf(`{"schema":2,"probe_complete":true,"probe_iface":"wlan2","probe_ifindex":5,"generated_at":%d,"tc_htb":true,"tc_netem":false,"uplink_supported":false,"ifb_supported":false}`, now)
+	for name, raw := range map[string]string{
+		"current":   current,
+		"iface":     strings.Replace(current, "wlan2", "wlan3", 1),
+		"index":     strings.Replace(current, `"probe_ifindex":5`, `"probe_ifindex":7`, 1),
+		"old":       strings.Replace(current, fmt.Sprint(now), fmt.Sprint(now-21600), 1),
+		"future":    strings.Replace(current, fmt.Sprint(now), fmt.Sprint(now+600), 1),
+		"partial":   strings.Replace(current, `"probe_complete":true`, `"probe_complete":false`, 1),
+		"duplicate": strings.Replace(current, `"schema":2`, `"schema":2,"tc_netem":true`, 1),
+	} {
+		t.Run(name, func(t *testing.T) {
+			writeFileT(t, filepath.Join(d, "run", "capabilities.json"), raw)
+			want := name == "current"
+			v, known := tcNetemSupported(d)
+			if known != want || v == want || systemSupportsIFB(d) == want {
+				t.Fatalf("netem=%v known=%v IFB=%v", v, known, systemSupportsIFB(d))
+			}
+			w := httptest.NewRecorder()
+			s.apiCapabilities(w, httptest.NewRequest("GET", "/api/capabilities", nil))
+			var resp map[string]any
+			if json.Unmarshal(w.Body.Bytes(), &resp) != nil || resp["available"] != want || (resp["capabilities"] != nil) != want {
+				t.Errorf("UI: %s", w.Body)
 			}
 		})
 	}

@@ -493,6 +493,29 @@ wait "$_reused_sys" 2>/dev/null || true
   && [ ! -f "$HNC/run/dpid.pid" ] && [ ! -f "$HNC/run/hotspotd.pid" ] \
   && test_pass || test_fail "dpid_dead=$_dpid_dead sys_alive=$_sys_alive"
 
+# 上一个用例仍覆盖无锁陈旧记录的退役。
+test_start "rollback: 回滚不得删除 hotspotd 和 launcher 持有的单实例锁"
+if ! command -v flock >/dev/null 2>&1; then
+    test_skip "需要 flock"
+else
+    rbseed 5290001 5280001
+    rbrun snapshot "$MOD" "$HNC" >/dev/null 2>&1
+    echo 90003001 > "$HNC/run/hotspotd.pid"
+    echo 90003002 > "$HNC/run/dpid_guard.pid"
+    (
+        flock -n -x 7 7>&7 && flock -n -x 8 8>&8 || exit 1
+        for i in 1 2 3 4 5 6; do
+            rbrun observe "$HNC" >/dev/null 2>&1
+            rc=$?
+        done
+        [ "$rc" = 9 ] && [ "$HNC/run/hotspotd.pid" -ef /proc/self/fd/7 ] &&
+            [ "$HNC/run/dpid_guard.pid" -ef /proc/self/fd/8 ] &&
+            [ "$(cat "$HNC/run/hotspotd.pid")" = 90003001 ] &&
+            [ "$(cat "$HNC/run/dpid_guard.pid")" = 90003002 ]
+    ) 7<"$HNC/run/hotspotd.pid" 8<"$HNC/run/dpid_guard.pid" &&
+        test_pass || test_fail "回滚时替换了仍持锁的 PID 文件"
+fi
+
 test_start "rollback: C008 升级新包 v6.1.0-rc.10 (6009310) 解钉时自动清理陈旧 rollback.json 与 rollback.ack"
 rbseed 6009310 6000001
 printf 'id=hotspot_net_ctl\nversion=v6.1.0-rc.10\nversionCode=6009310\n' > "$MOD/module.prop"

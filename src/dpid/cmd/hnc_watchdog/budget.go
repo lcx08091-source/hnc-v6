@@ -26,6 +26,7 @@ package main
 import (
 	"time"
 
+	"hnc.io/dpid/dataplan"
 	"hnc.io/dpid/runfs"
 )
 
@@ -58,7 +59,7 @@ var (
 // ── capability_probe 节流 ────────────────────────────────────────────────
 
 // capProbeEvery 与 bin/capability_probe.sh 的 6 小时窗口同口径。
-const capProbeEvery = 6 * time.Hour
+const capProbeEvery = dataplan.CapabilityLifetime
 
 // capProbeGate capability_probe 的放行闸门: 本进程启动后还没探测过、
 // 热点网卡变了、或距上次探测 ≥ capProbeEvery。非并发安全 —— 只在主循环

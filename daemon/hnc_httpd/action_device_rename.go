@@ -2,6 +2,8 @@ package main
 
 import (
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -10,28 +12,12 @@ import (
 	"unicode/utf8"
 )
 
-// device_names.json file lives under <HNC_DIR>/data/, format is a flat
-// JSON map { "aa:bb:cc:dd:ee:ff": "Mi-10", ... } that hotspotd reads via
-// hnc_lookup_manual_name() at every device-discovery cycle. The C reader
-// already exists since v3.5.0; this action exposes a writer to the WebUI.
-
+// 看门狗按 MAC 读取本机备注。清除自定义名称后，设备恢复自动识别。
 const deviceNamesRelPath = "data/device_names.json"
 
-// Serialize writes to avoid lost updates when two browser tabs rename
-// different devices simultaneously. The file is tiny (< 4KB typical) so
-// load-modify-store is fine.
+// 串行执行读改写，避免两个页面同时为不同设备改名时丢掉另一项。
 var deviceNamesWriteMu sync.Mutex
 
-// actionDeviceRename: rename one device. p["mac"] required, p["name"] optional.
-// Empty name removes the manual override (so device falls back to DHCP / OUI).
-//
-// Validation:
-//   - mac must be canonical aa:bb:cc:dd:ee:ff (lowercased on save)
-//   - name must be 1-32 chars, printable, no newlines
-//
-// Concurrency:
-//   - mu-protected load-modify-store
-//   - atomic write via tmp + rename
 func actionDeviceRename(hncDir string, p map[string]string) actionResp {
 	mac := normalizeMAC(p["mac"])
 	if mac == "" {
@@ -72,44 +58,54 @@ func actionDeviceRename(hncDir string, p map[string]string) actionResp {
 	return actionResp{OK: true, Detail: fmt.Sprintf("set %s -> %q", mac, name)}
 }
 
-// loadDeviceNames reads the existing JSON map. Returns an empty map when
-// the file is missing (first-ever rename).
+// 首次使用及旧版留下的零字节文件都允许新增备注。
 func loadDeviceNames(path string) (map[string]string, error) {
 	data, err := os.ReadFile(path)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return map[string]string{}, nil
-		}
-		return nil, err
-	}
-	if len(data) == 0 {
+	if os.IsNotExist(err) || (err == nil && len(data) == 0) {
 		return map[string]string{}, nil
 	}
-	m := map[string]string{}
-	if err := json.Unmarshal(data, &m); err != nil {
-		// File exists but is malformed. Don't silently overwrite — surface error.
-		return nil, fmt.Errorf("device_names.json malformed: %v", err)
+	if err != nil {
+		return nil, err
 	}
-	return m, nil
+	return decodeDeviceNames(data)
 }
 
-// saveDeviceNames writes atomically: tmp file + rename. Lower-cases keys
-// so reader's case-insensitive lookup stays predictable.
+// 旧备份中的 MAC 可能是大写。必须在查询、改名或合并前统一键名，
+// 否则保存时才转为小写会让旧值和新值按随机遍历顺序互相覆盖。
+func decodeDeviceNames(data []byte) (map[string]string, error) {
+	var entries map[string]*string
+	if err := jsonv2.Unmarshal(data, &entries); err != nil || entries == nil {
+		return nil, errors.New("device_names.json 格式错误，已保留原文件")
+	}
+	names := make(map[string]string, len(entries))
+	for key, value := range entries {
+		mac := normalizeMAC(key)
+		if mac == "" || value == nil {
+			return nil, errors.New("设备备注中的 MAC 或名称无效，已保留原文件")
+		}
+		if _, exists := names[mac]; exists {
+			return nil, errors.New("同一 MAC 有多条设备备注，请先核对原文件")
+		}
+		names[mac] = *value
+	}
+	return names, nil
+}
+
+// 直接写入已规范化的键，保留旧版读取器需要的紧凑格式。
+func encodeDeviceNames(names map[string]string) ([]byte, error) {
+	for mac := range names {
+		if mac == "" || mac != normalizeMAC(mac) {
+			return nil, errors.New("设备备注的 MAC 格式不一致")
+		}
+	}
+	return json.Marshal(names)
+}
+
 func saveDeviceNames(path string, m map[string]string) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
-	// Normalize keys to lower case.
-	normalized := make(map[string]string, len(m))
-	for k, v := range m {
-		normalized[strings.ToLower(strings.TrimSpace(k))] = v
-	}
-	// v5.9.1: 必须是紧凑格式。MarshalIndent 产出 `"mac": "name"`(冒号后有
-	// 空格),而 hotspotd 的 hnc_lookup_manual_name 用零空白容忍的子串匹配
-	// (pattern = "\"<mac>\":\"")→ 恒失配 → 手动名对 C 侧从来没生效过,
-	// devices.json 的 hostname_src 永远回落 mac/oui/cache。C 侧的容忍度也
-	// 一并放宽了(见 hnc_helpers.c),这里保持紧凑是双保险 + 省 8KB 读缓冲。
-	data, err := json.Marshal(normalized)
+	data, err := encodeDeviceNames(m)
 	if err != nil {
 		return err
 	}

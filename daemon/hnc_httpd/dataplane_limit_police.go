@@ -90,51 +90,60 @@ func policeRedirected(filters []tcIngressFilter) bool {
 
 // 标记决定可删除哪些入口过滤器。文件缺失可以走旧版 fw 配套核验，
 // 非普通文件、换代或混入其他设备记录必须中止，不能按缺失处理。
-func (s policeScope) markerRows() (map[policeSlot]bool, error) {
+func (s policeScope) markerRows() (map[policeSlot]bool, uint32, error) {
 	parent := filepath.Dir(s.marker)
 	dir, err := os.Lstat(parent)
 	if err != nil || !dir.IsDir() {
-		return nil, errors.New("invalid police state directory")
+		return nil, 0, errors.New("invalid police state directory")
 	}
 	st, err := os.Lstat(s.marker)
 	if os.IsNotExist(err) {
-		return nil, nil
+		return nil, 0, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	b, _, err := readRegularSnapshot(s.marker, st, 4096)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	current, e := os.Lstat(s.marker)
 	after, dirErr := os.Lstat(parent)
 	if e != nil || dirErr != nil || !os.SameFile(dir, after) || !sameStatusFile(st, current) {
-		return nil, errors.New("police marker changed")
+		return nil, 0, errors.New("police marker changed")
 	}
 	if len(b) == 0 {
-		return nil, nil
+		return nil, 0, nil
 	}
 	allowed := make(map[string]policeSlot, len(s.slots))
 	for _, slot := range s.slots {
 		allowed[slot.line()] = slot
 	}
 	recorded := make(map[policeSlot]bool)
+	var index uint32
 	for row := range strings.SplitSeq(strings.TrimSuffix(string(b), "\n"), "\n") {
+		if value, ok := strings.CutPrefix(row, "index "); ok && index == 0 {
+			n, e := strconv.ParseUint(value, 10, 32)
+			if e != nil || n == 0 || strconv.FormatUint(n, 10) != value {
+				return nil, 0, errors.New("invalid police action index")
+			}
+			index = uint32(n)
+			continue
+		}
 		slot, ok := allowed[row]
 		if !ok {
-			return nil, errors.New("invalid police marker entry")
+			return nil, 0, errors.New("invalid police marker entry")
 		}
 		recorded[slot] = true
 	}
-	return recorded, nil
+	return recorded, index, nil
 }
 
 // 与 tc_manager.sh 共用标记。只认当前网卡代次与设备的精确三元组。
 // 旧版无标记时，仅匹配相同优先级基数下经 HNC 高位掩码确认的 fw 及配套 u32。
 // 按优先级删除会一并删除其中的其它规则，发现冲突就停止。
 func (s policeScope) owned(filters []tcIngressFilter) (map[policeSlot]bool, error) {
-	lines, err := s.markerRows()
+	lines, index, err := s.markerRows()
 	if err != nil {
 		return nil, err
 	}
@@ -161,6 +170,11 @@ func (s policeScope) owned(filters []tcIngressFilter) (map[policeSlot]bool, erro
 				if f.hash {
 					continue
 				}
+				// 同一设备可以有多个 IPv6 来源，但它们必须共用本次动作。
+				// 旧凭据没有动作编号，IPv4 也只会创建一个选择器。
+				if (index != 0 && f.policeIndex != index) || (owned[slot] && slot.protocol == rtnlEthPIP && slot.kind == "u32") {
+					return nil, fmt.Errorf("police priority %d: owner conflict", slot.priority)
+				}
 				recorded := lines[slot]
 				if validFW(f) || (f.kind == "u32" && devicePoliceAction(f) && f.source != "" && (recorded || companion[i/4])) {
 					owned[slot] = true
@@ -173,8 +187,8 @@ func (s policeScope) owned(filters []tcIngressFilter) (map[policeSlot]bool, erro
 	return owned, nil
 }
 
-func (s policeScope) save(owned map[policeSlot]bool) error {
-	if _, err := s.markerRows(); err != nil {
+func (s policeScope) save(owned map[policeSlot]bool, index uint32) error {
+	if _, _, err := s.markerRows(); err != nil {
 		return err
 	}
 	if !s.sameLink() {
@@ -192,6 +206,7 @@ func (s policeScope) save(owned map[policeSlot]bool) error {
 		}
 		return nil
 	}
+	fmt.Fprintf(&text, "index %d\n", index)
 	return writeFileAtomicWithPerm(s.marker, []byte(text.String()), 0600)
 }
 
@@ -302,7 +317,7 @@ func (p *policeWriter) clear(owned map[policeSlot]bool) error {
 	if err := p.current(); err != nil {
 		return err
 	}
-	return p.save(nil)
+	return p.save(nil, 0)
 }
 
 func clearNativeIngressPolice(dir, iface string, mid int) error {
@@ -320,7 +335,7 @@ func clearNativeIngressPolice(dir, iface string, mid int) error {
 		return err
 	}
 	if len(owned) == 0 {
-		return scope.save(nil)
+		return scope.save(nil, 0)
 	}
 	tc := nativeResolveSystemBinFn("tc")
 	if tc == "" {
@@ -448,11 +463,12 @@ func policeRateBytes(rate uint64) uint64 {
 
 // 逐地址验证。fw 的存在并不能证明该客户端在进入过滤器前已被正确打标。
 // 仅另一协议成功、空读回、错误速率和非 drop 动作都不能算生效。
-func (s policeScope) verify(filters []tcIngressFilter, sources []string, rate uint64) error {
+func (s policeScope) verify(filters []tcIngressFilter, sources []string, rate uint64) (uint32, error) {
 	if policeRedirected(filters) {
-		return errors.New("police readback: ingress redirected")
+		return 0, errors.New("police readback: ingress redirected")
 	}
 	rate = policeRateBytes(rate)
+	var index uint32
 	want := make(map[string]bool)
 	for _, ip := range sources {
 		want[ip] = true
@@ -466,24 +482,28 @@ func (s policeScope) verify(filters []tcIngressFilter, sources []string, rate ui
 				continue
 			}
 			if i >= 4 || f.protocol != slot.protocol || f.kind != slot.kind || !devicePoliceAction(f) || f.rate != rate {
-				return fmt.Errorf("police readback: unexpected priority %d, rate %d", f.priority, f.rate)
+				return 0, fmt.Errorf("police readback: unexpected priority %d, rate %d", f.priority, f.rate)
 			}
+			if f.policeIndex == 0 || (index != 0 && index != f.policeIndex) {
+				return 0, errors.New("police readback: missing or separate device budgets")
+			}
+			index = f.policeIndex
 			if f.kind == "fw" {
 				if f.handle != s.mark || f.markMask != s.mask {
-					return fmt.Errorf("police readback: unexpected fw mark at %d", f.priority)
+					return 0, fmt.Errorf("police readback: unexpected fw mark at %d", f.priority)
 				}
 				continue
 			}
 			if !want[f.source] || (strings.Contains(f.source, ":") != (f.protocol == rtnlEthPIPv6)) {
-				return fmt.Errorf("police readback: unexpected device selector at %d", f.priority)
+				return 0, fmt.Errorf("police readback: unexpected device selector at %d", f.priority)
 			}
 			delete(want, f.source)
 		}
 	}
 	if len(want) != 0 {
-		return fmt.Errorf("police readback: %d device addresses uncovered", len(want))
+		return 0, fmt.Errorf("police readback: %d device addresses uncovered", len(want))
 	}
-	return nil
+	return index, nil
 }
 
 func (p *policePlan) apply(upBps uint64) error {
@@ -499,9 +519,16 @@ func (p *policePlan) apply(upBps uint64) error {
 	upBps = policeRateBytes(upBps)
 	rate := strconv.FormatUint(upBps/125, 10) + "kbit"
 	burst := strconv.FormatUint(max(upBps/8, 65536), 10) + "b"
+	var index uint32
 	added := make(map[policeSlot]bool)
 	add := func(slot policeSlot, selector ...string) error {
-		args := append(selector, "police", "rate", rate, "burst", burst, "mtu", "65535", "drop")
+		// 由内核分配首个动作，其他地址和 fw 只绑定这个令牌桶。
+		args := append(selector, "police")
+		if index == 0 {
+			args = append(args, "rate", rate, "burst", burst, "mtu", "65535", "drop")
+		} else {
+			args = append(args, "index", strconv.FormatUint(uint64(index), 10))
+		}
 		if err := p.change("add", slot, args...); err != nil {
 			return err
 		}
@@ -514,9 +541,14 @@ func (p *policePlan) apply(upBps uint64) error {
 		if err != nil {
 			return err
 		}
-		if err := p.verify(filters, sources, upBps); err != nil {
+		id, err := p.verify(filters, sources, upBps)
+		if err != nil {
 			return err
 		}
+		if index != 0 && index != id {
+			return errors.New("police action changed during install")
+		}
+		index = id
 		recorded := make(map[policeSlot]bool)
 		for _, f := range filters {
 			slot := policeSlot{f.priority, f.protocol, f.kind}
@@ -524,10 +556,27 @@ func (p *policePlan) apply(upBps uint64) error {
 				recorded[slot] = true
 			}
 		}
+		// 无 fw 时，双栈计划先装唯一的 IPv4，再用同一已核实的动作绑定 IPv6。
+		// 提前保存这对优先级，第二族写入后即使进程中断也能按动作安全回收。
+		if recorded[p.slots[0]] && len(p.sources) > 1 {
+			recorded[p.slots[1]] = true
+		}
 		if err := p.current(); err != nil {
 			return err
 		}
-		return p.save(recorded)
+		return p.save(recorded, index)
+	}
+	// 先用能按设备高位标记核实归属的 fw 建桶，首个 u32 落地后即使
+	// 调用方中断也能按动作编号回收。不支持 fw 时仍用源地址建桶。
+	var auxiliary error
+	for _, slot := range p.slots[2:4] {
+		if err := add(slot, "handle", fmt.Sprintf("0x%x/0x%x", p.mark, p.mask), "fw"); err != nil {
+			auxiliary = errors.Join(auxiliary, err)
+		} else if index == 0 {
+			if err := finish(nil); err != nil {
+				return err
+			}
+		}
 	}
 	for i, ip := range p.sources {
 		v, proto, suffix := 0, "ip", "/32"
@@ -537,12 +586,10 @@ func (p *policePlan) apply(upBps uint64) error {
 		if err := add(p.slots[v], "u32", "match", proto, "src", ip+suffix); err != nil {
 			return errors.Join(err, finish(p.sources[:i]))
 		}
-	}
-	// 辅助 fw 规则用于地址轮换。旧内核可能不支持 fw，仍必须核实每个地址均有主规则。
-	var auxiliary error
-	for _, slot := range p.slots[2:4] {
-		if err := add(slot, "handle", fmt.Sprintf("0x%x/0x%x", p.mark, p.mask), "fw"); err != nil {
-			auxiliary = errors.Join(auxiliary, err)
+		if i == 0 && index == 0 {
+			if err := finish(p.sources[:1]); err != nil {
+				return err
+			}
 		}
 	}
 	if err := finish(p.sources); err != nil {

@@ -19,11 +19,12 @@ type mockPoliceKernel struct {
 	calls   []string
 	result  func(string) (bool, error)
 	dumpErr error
+	nextID  uint32
 }
 
 func newMockPoliceKernel(t *testing.T) *mockPoliceKernel {
 	t.Helper()
-	k := new(mockPoliceKernel)
+	k := &mockPoliceKernel{nextID: 17}
 	res, read := nlResolveIfaceIndexFn, nlReadIngressFiltersFn
 	lookup, show, collect, exec := nativeResolveSystemBinFn, nativeTCQdiscShowFn, nativeCollectDevIPv6Fn, nativeTCExecFn
 	t.Cleanup(func() {
@@ -80,6 +81,24 @@ func (k *mockPoliceKernel) run(_ string, args ...string) error {
 	f.source, _, _ = strings.Cut(get("src"), "/")
 	rate, _ := strconv.ParseUint(strings.TrimSuffix(get("rate"), "kbit"), 10, 64)
 	f.rate = rate * 125
+	if ref := get("index"); ref != "" {
+		id, err := strconv.ParseUint(ref, 10, 32)
+		if err != nil {
+			return err
+		}
+		for _, existing := range k.filters {
+			if existing.police && existing.policeIndex == uint32(id) {
+				f.policeIndex, f.rate = existing.policeIndex, existing.rate
+				break
+			}
+		}
+		if f.policeIndex == 0 {
+			return errors.New("unknown police action")
+		}
+	} else {
+		f.policeIndex = k.nextID
+		k.nextID++
+	}
 	if s := get("handle"); s != "" {
 		v, m, _ := strings.Cut(s, "/")
 		val, _ := strconv.ParseUint(v, 0, 32)
@@ -87,6 +106,18 @@ func (k *mockPoliceKernel) run(_ string, args ...string) error {
 		f.kind, f.handle, f.markMask = "fw", uint32(val), uint32(mask)
 	}
 	k.filters = append(k.filters, f)
+	return nil
+}
+
+// 按真实优先级选取故障注入目标，不依赖 tc 命令的先后顺序。
+func (k *mockPoliceKernel) filterAt(t *testing.T, priority uint16) *tcIngressFilter {
+	t.Helper()
+	for i := range k.filters {
+		if k.filters[i].priority == priority {
+			return &k.filters[i]
+		}
+	}
+	t.Fatalf("missing filter %d: %+v", priority, k.filters)
 	return nil
 }
 
@@ -176,7 +207,7 @@ func TestLimitPoliceOwnsOnlyRecordedFilters(t *testing.T) {
 		t.Fatal(err)
 	}
 	marker := filepath.Join(dir, "run", "tc_police_wlan2.99.2")
-	if data, err := os.ReadFile(marker); err != nil || string(data) != "302 ip u32\n" {
+	if data, err := os.ReadFile(marker); err != nil || string(data) != "302 ip u32\nindex 17\n" {
 		t.Fatalf("marker=%q err=%v", data, err)
 	}
 	if err := k.apply(dir); err != nil {
@@ -240,7 +271,7 @@ func TestLimitPoliceDualStackInterrupted(t *testing.T) {
 		t.Fatalf("partial IPv6 not recognized: %v", err)
 	}
 	marker := filepath.Join(dir, "run", "tc_police_wlan2.99.2")
-	if b, err := os.ReadFile(marker); err != nil || string(b) != "302 ip u32\n5302 ipv6 u32\n" {
+	if b, err := os.ReadFile(marker); err != nil || string(b) != "302 ip u32\n5302 ipv6 u32\n6302 ip fw\n7302 ipv6 fw\nindex 17\n" {
 		t.Fatalf("partial evidence: %q %v", b, err)
 	}
 	k.result = nil
@@ -271,16 +302,16 @@ func TestLimitPoliceRefusesUnverifiedDelete(t *testing.T) {
 			case "same-pref-non-police":
 				k.filters = append(k.filters, tcIngressFilter{priority: 302, kind: "u32", protocol: rtnlEthPIP})
 			case "stale-ifindex":
-				k.filters = k.filters[:1]
+				k.filters = []tcIngressFilter{*k.filterAt(t, 302)}
 				nlResolveIfaceIndexFn = func(string) (int, error) { return 100, nil }
 			case "wrong-mark":
-				k.filters[1].handle = 0x830000
+				k.filterAt(t, 6302).handle = 0x830000
 			case "wrong-mask":
-				k.filters[1].markMask = 0xffffffff
+				k.filterAt(t, 6302).markMask = 0xffffffff
 			case "false-enoent":
 				k.result = func(string) (bool, error) { return true, errors.New("RTNETLINK answers: No such file or directory") }
 			case "prior-client":
-				k.filters = k.filters[:1]
+				k.filters = []tcIngressFilter{*k.filterAt(t, 302)}
 				if err := os.Remove(filepath.Join(dir, "run", "tc_police_wlan2.99.2")); err != nil {
 					t.Fatal(err)
 				}
@@ -352,9 +383,160 @@ func TestLimitPolice620Marker(t *testing.T) {
 			if e != nil {
 				t.Fatal(e)
 			}
-			if scope.save(nil) == nil {
+			if scope.save(nil, 0) == nil {
 				t.Error("清除标记前未复核路径和内容")
 			}
 		})
+	}
+}
+
+func TestLimitPolicePerDeviceBudget(t *testing.T) {
+	for _, scenario := range []string{"dual", "ipv6", "split", "foreign"} {
+		t.Run(scenario, func(t *testing.T) {
+			dir := setupNativeTierTestEnv(t, "wlan2")
+			k := newMockPoliceKernel(t)
+			nativeTCQdiscShowFn = func(string, string) string { return "qdisc clsact ffff: parent ffff:fff1" }
+			nativeCollectDevIPv6Fn = func(string, string, string) []string { return []string{"2001:db8::1", "2001:db8::2"} }
+			writeFileT(t, filepath.Join(dir, "run", "clsact.state"), "active\n")
+			k.filters = []tcIngressFilter{{priority: 1, protocol: rtnlEthPAll, kind: "bpf", hncBPF: true}}
+			writeProbeController(t, dir, "wlan2", 99)
+			ip := "192.168.43.20"
+			want := 5
+			if scenario == "ipv6" {
+				ip = ""
+				want = 4
+			}
+			if scenario == "split" {
+				read := nlReadIngressFiltersFn
+				nlReadIngressFiltersFn = func(idx int) ([]tcIngressFilter, error) {
+					fs, err := read(idx)
+					if len(fs) > 2 {
+						fs[2].policeIndex++
+					}
+					return fs, err
+				}
+			}
+			err := applyNativeIngressPolice(dir, "wlan2", 2, "aa:bb:cc:dd:ee:02", ip, 187500, 0x820000, 0xff0000)
+			if scenario == "split" {
+				if err == nil {
+					t.Fatal("accepted two independent police actions")
+				}
+				return
+			}
+			if err != nil || len(k.filters) != want+1 {
+				t.Fatalf("install %v: %+v", err, k.filters)
+			}
+			if scenario == "foreign" {
+				outsider := *k.filterAt(t, 5302)
+				if outsider.kind != "u32" || outsider.protocol != rtnlEthPIPv6 {
+					t.Fatal("missing IPv6 selector for conflict test")
+				}
+				outsider.source = "2001:db8::99"
+				outsider.policeIndex = 50
+				k.filters = append(k.filters, outsider)
+				k.calls = nil
+				if err := clearNativeIngressPolice(dir, "wlan2", 2); err == nil || len(k.calls) != 0 {
+					t.Fatalf("deleted shared priority: %v %v", err, k.calls)
+				}
+				return
+			}
+			for _, f := range k.filters[1:] {
+				if f.policeIndex != 17 || f.rate != 187500 {
+					t.Fatalf("separate budget: %+v", k.filters)
+				}
+			}
+			nativeCollectDevIPv6Fn = func(string, string, string) []string { return nil }
+			if err := applyNativeIngressPolice(dir, "wlan2", 3, "aa:bb:cc:dd:ee:03", "192.168.43.21", 125000, 0x830000, 0xff0000); err != nil {
+				t.Fatal(err)
+			}
+			if err := clearNativeIngressPolice(dir, "wlan2", 2); err != nil || len(k.filters) != 4 {
+				t.Fatalf("cleanup %v %+v", err, k.filters)
+			}
+			for _, f := range k.filters[1:] {
+				if f.policeIndex != 18 || f.rate != 125000 {
+					t.Fatalf("different clients share a budget: %+v", k.filters)
+				}
+			}
+		})
+	}
+}
+
+// 第二族已进入内核，但进程在记录下一次回执前消失。恢复只能清理同一动作。
+func TestLimitPoliceInterruptedFamily630(t *testing.T) {
+	dir := setupNativeTierTestEnv(t, "wlan2")
+	k := newMockPoliceKernel(t)
+	nativeTCQdiscShowFn = func(string, string) string { return "qdisc clsact ffff: parent ffff:fff1" }
+	nativeCollectDevIPv6Fn = func(string, string, string) []string { return []string{"2001:db8::1"} }
+	writeFileT(t, filepath.Join(dir, "run", "clsact.state"), "active\n")
+	k.filters = []tcIngressFilter{{priority: 1, protocol: rtnlEthPAll, kind: "bpf", hncBPF: true}}
+	writeProbeController(t, dir, "wlan2", 99)
+	marker := filepath.Join(dir, "run", "tc_police_wlan2.99.2")
+	var saved []byte
+	k.result = func(cmd string) (bool, error) {
+		if strings.Contains(cmd, " fw police") {
+			return true, errors.New("fw unsupported")
+		}
+		if strings.Contains(cmd, "2001:db8::1/128") {
+			var err error
+			saved, err = os.ReadFile(marker)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		return false, nil
+	}
+	if err := k.apply(dir); err != nil || len(saved) == 0 || len(k.filters) != 3 {
+		t.Fatalf("安装或捕获凭据失败 %v %+v", err, k.filters)
+	}
+	k.result = nil
+	k.filters = k.filters[:3]
+	writeFileT(t, marker, string(saved))
+	k.filters[2].policeIndex++
+	k.calls = nil
+	if clearNativeIngressPolice(dir, "wlan2", 2) == nil || len(k.calls) != 0 {
+		t.Fatal("误认另一动作")
+	}
+	k.filters[2].policeIndex--
+	if err := clearNativeIngressPolice(dir, "wlan2", 2); err != nil || len(k.filters) != 1 || !k.filters[0].hncBPF {
+		t.Fatalf("无法清理已中断的双栈操作 %v，凭据 %q", err, saved)
+	}
+}
+
+// 第一个地址已经写入内核，tc 未能向调用方返回。恢复不借用其他动作。
+func TestLimitPoliceInterruptedFirstSource630(t *testing.T) {
+	dir := setupNativeTierTestEnv(t, "wlan2")
+	k := newMockPoliceKernel(t)
+	marker := filepath.Join(dir, "run", "tc_police_wlan2.99.2")
+	k.filters = []tcIngressFilter{{priority: 303, protocol: rtnlEthPIP, kind: "flower"}}
+	var before []byte
+	var cut int
+	k.result = func(cmd string) (bool, error) {
+		if strings.Contains(cmd, "match ip src") {
+			cut = len(k.filters) + 1
+			data, err := os.ReadFile(marker)
+			if err != nil && !os.IsNotExist(err) {
+				t.Fatal(err)
+			}
+			before = data
+		}
+		return false, nil
+	}
+	if err := k.apply(dir); err != nil || cut < 2 || cut > len(k.filters) || k.filters[cut-1].kind != "u32" {
+		t.Fatalf("no primary source %v %+v", err, k.filters)
+	}
+	k.filters = k.filters[:cut]
+	k.result, k.calls = nil, nil
+	if len(before) > 0 {
+		writeFileT(t, marker, string(before))
+	} else if err := os.Remove(marker); err != nil {
+		t.Fatal(err)
+	}
+	k.filters[cut-1].policeIndex++
+	if clearNativeIngressPolice(dir, "wlan2", 2) == nil || len(k.calls) > 0 {
+		t.Fatal("changed action removed")
+	}
+	k.filters[cut-1].policeIndex--
+	if err := clearNativeIngressPolice(dir, "wlan2", 2); err != nil || len(k.filters) != 1 || k.filters[0].priority != 303 {
+		t.Fatalf("interrupted first address %v %+v", err, k.filters)
 	}
 }

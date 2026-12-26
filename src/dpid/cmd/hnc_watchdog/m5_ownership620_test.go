@@ -219,3 +219,56 @@ func TestM5DpidLaunchAndReapOwnership620(t *testing.T) {
 		t.Errorf("reaper removed dpid-owned PID: %q", b)
 	}
 }
+
+// hotspotd.pid 本身就是 C 端的 flock 文件。即使 PID 内容还没写完，
+// 扫描到存活进程也不能原子替换它，否则另一实例能锁住新的 inode。
+func TestHotspotdPIDOwnership(t *testing.T) {
+	root := isolatedWatchdogRuntime(t)
+	d := hotspotdDaemon()
+	d.pidFile = filepath.Join(root, "run", "hotspotd.pid")
+	f, err := os.Create(d.pidFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Fatal(err)
+	}
+	oldRoot, oldProtect := wdProcRoot, protectDaemonProcessFn
+	wdProcRoot = filepath.Join(root, "proc")
+	protectDaemonProcessFn = func(int) {}
+	t.Cleanup(func() { wdProcRoot, protectDaemonProcessFn = oldRoot, oldProtect })
+	dir := filepath.Join(wdProcRoot, "47629")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "comm"), []byte("hotspotd\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ensureDaemonRunning(d)
+	other, err := os.Open(d.pidFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	if err := syscall.Flock(int(other.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != syscall.EWOULDBLOCK {
+		t.Errorf("扫描后丢失单实例锁，第二次 flock 返回 %v", err)
+	}
+	if m5LaunchAllowed(d.name, filepath.Dir(d.pidFile)) {
+		t.Error("不可因进程表暂时不可见而重复拉起持锁的 hotspotd")
+	}
+	if !workerOwnsPID(d.binPath, d.pidFile) {
+		t.Error("启动和回收时不得代写或删除 C 端的 PID 锁")
+	}
+}
+
+func TestM5DaemonPathAsArgument(t *testing.T) {
+	w := withM5World(t)
+	for _, name := range []string{m5NameLauncher, m5NameDpid} {
+		w.proc1(4444, "/system/bin/toybox", "sha256sum", filepath.Join(w.bin, name))
+		w.write("launcher.pid", "4444")
+		if pid := m5Alive(name, m5Pid("launcher.pid")); pid != 0 {
+			t.Errorf("将校验 %s 文件的进程认作了守护进程 %d", name, pid)
+		}
+	}
+}

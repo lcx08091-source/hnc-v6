@@ -12,6 +12,36 @@ police_env630() {
     marker="$HNC_DIR/run/tc_police_wlan2.5.5"
 }
 
+for fault in dual v6 split conflict; do
+    test_start "无 IFB 上传：每个设备的所有来源及辅助 fw 共用一个令牌桶（$fault）"
+    police_env630
+    echo "2408:8000::55 dev wlan2 lladdr $mac REACHABLE
+2408:8000::56 dev wlan2 lladdr $mac STALE" > "$live"
+    src=192.168.43.5; count=5
+    if [ "$fault" = v6 ]; then src=-; count=4; fi
+    if [ "$fault" = split ]; then : > "$HNC_DIR/tc-wlan2.split-actions"; fi
+    rc=0
+    tc_state_run set_uplink_police wlan2 5 "$src" 1500kbit "$mac" || rc=$?
+    if (case "$fault" in
+        split) [ "$rc" != 0 ] ;;
+        conflict)
+            [ "$rc" = 0 ] || exit 1
+            echo "filter protocol ipv6 pref 5305 u32 chain 0 fh 800::899 order 2048
+  match 24088000/ffffffff at 8
+  match 00000000/ffffffff at 12
+  match 00000000/ffffffff at 16
+  match 00000077/ffffffff at 20
+ police 0x2c rate 1500kbit burst 64Kb mtu 64Kb action drop overhead 0b" >> "$ingress"
+            cp "$ingress" "$ingress.saved" &&
+                ! tc_state_run remove wlan2 5 > "$HNC_DIR/out" && cmp -s "$ingress" "$ingress.saved" ;;
+        *) [ "$rc" = 0 ] && [ "$(grep -c 'police 0xa rate 1500kbit ' "$ingress")" = "$count" ] &&
+              [ "$(grep -c 'police ' "$ingress")" = "$count" ] &&
+              tc_state_run remove wlan2 5 > "$HNC_DIR/out" && ! grep -q 'police ' "$ingress" ;;
+    esac); then test_pass
+    else test_fail "同设备存在多个额度、错误确认或误删外部规则 rc=$rc"; fi
+    mock_teardown
+done
+
 # 历史地址、其它设备和其它热点流量都不能成为本设备的上行选择器。
 for fault in stale missing collision prefix other_port fake_name fresh; do
     test_start "无 IFB 上传：只使用本接口当前唯一归属的源地址（$fault）"
@@ -127,3 +157,39 @@ INJECT
     else test_fail "未核对接口、命中路径或单位，rc=$rc"; fi
     mock_teardown
 done
+
+# 不支持 fw 的内核，两族已写入共享动作，第二个 tc 调用尚未返回。
+test_start "无 IFB 上传：第二族落内核后中断，能按动作回收，不能误认其他动作"
+police_env630
+echo "2408:8000::55 dev wlan2 lladdr $mac REACHABLE" > "$live"
+: > "$HNC_DIR/tc-wlan2.no-add-fw"
+cutbase="$HNC_DIR/tc-wlan2.cut"
+: > "$cutbase"
+if tc_state_run set_uplink_police wlan2 5 192.168.43.5 1500kbit "$mac" &&
+   [ "$(grep -c 'police 0xa ' "$cutbase.ingress")" = 2 ] &&
+   cp "$cutbase.marker" "$marker" &&
+   awk '/police 0xa / && ++n==2 {sub("police 0xa ", "police 0xb ")} {print}' "$cutbase.ingress" > "$ingress" &&
+   grep -q 'police 0xb ' "$ingress" &&
+   cp "$ingress" "$ingress.saved" &&
+   ! tc_state_run remove wlan2 5 > "$HNC_DIR/out" && cmp -s "$ingress" "$ingress.saved" &&
+   cp "$cutbase.ingress" "$ingress" &&
+   tc_state_run remove wlan2 5 > "$HNC_DIR/out" && ! grep -q 'police ' "$ingress"; then test_pass
+else test_fail "双栈写入中断后无法按本次令牌桶安全回收"; fi
+mock_teardown
+
+test_start "无 IFB 上传：首条源地址进内核即中止，仍按同一动作安全恢复"
+police_env630
+: > "$live"
+cutbase="$HNC_DIR/tc-wlan2.cut-first"
+: > "$cutbase"
+if tc_state_run set_uplink_police wlan2 5 192.168.43.5 1500kbit "$mac" &&
+   grep -q 'pref 305 u32' "$cutbase.ingress" &&
+   { if [ -f "$cutbase.marker" ]; then cp "$cutbase.marker" "$marker"; else rm "$marker"; fi; } &&
+   awk '/^filter / {primary=($0 ~ /pref 305 u32/)} primary && /police 0xa / {sub("police 0xa ", "police 0xb ")} {print}' "$cutbase.ingress" > "$ingress" &&
+   grep -q 'police 0xb ' "$ingress" &&
+   cp "$ingress" "$ingress.saved" &&
+   ! tc_state_run remove wlan2 5 > "$HNC_DIR/out" && cmp -s "$ingress" "$ingress.saved" &&
+   cp "$cutbase.ingress" "$ingress" &&
+   tc_state_run remove wlan2 5 > "$HNC_DIR/out" && ! grep -q 'police ' "$ingress"; then test_pass
+else test_fail "首条源地址中断时无法按本次动作回收"; fi
+mock_teardown

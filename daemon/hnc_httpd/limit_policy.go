@@ -31,6 +31,7 @@ package main
 
 import (
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"fmt"
 	"log"
 	"math"
@@ -331,10 +332,11 @@ type usageAcc struct {
 	HistMonthRx uint64 `json:"hist_month_rx,omitempty"`
 	HistMonthTx uint64 `json:"hist_month_tx,omitempty"`
 	HistSources string `json:"hist_sources,omitempty"`
-	// 日期标签相同也可能来自不同的时区。仅为 DPI 下限记录实际起点，
-	// 不改写已有防火墙累计、旧账方向或上一次计数器基线。
-	HistDayStart   int64 `json:"hist_day_start,omitempty"`
-	HistMonthStart int64 `json:"hist_month_start,omitempty"`
+	// 防火墙累计与 DPI 历史的实际时间范围分别核对。
+	DayWindow      counterWindow `json:"day_window,omitzero"`
+	MonthWindow    counterWindow `json:"month_window,omitzero"`
+	HistDayStart   int64         `json:"hist_day_start,omitempty"`
+	HistMonthStart int64         `json:"hist_month_start,omitempty"`
 }
 
 func (u usageAcc) hasBytes() bool {
@@ -342,36 +344,63 @@ func (u usageAcc) hasBytes() bool {
 }
 
 // rollover 进入新周期时清零对应累加。
-func (u *usageAcc) rollover(dayKey, monthKey string) {
+func (u *usageAcc) rollover(dayKey, monthKey string, day, month int64) {
+	// 只有跨期遗留的基线需要预先绑定新起点。初次建账而尚无增量时
+	// 不写窗口凭据，否则旧版只有月总量的记录可能被误判为窗外。
+	initial := func(start int64) counterWindow {
+		if u.HavePrev && u.PrevSampleNS > 0 && u.PrevSampleNS/int64(time.Second) < start {
+			return counterWindow{First: start}
+		}
+		return counterWindow{}
+	}
 	if u.DayKey != dayKey {
 		u.DayKey, u.DayBytes, u.HistDay, u.HistDayStart = dayKey, 0, 0, 0
+		u.DayWindow = initial(day)
 	}
 	if u.MonthKey != monthKey {
 		u.MonthKey, u.MonthBytes, u.MonthRx, u.MonthTx = monthKey, 0, 0, 0
 		u.HistMonthRx, u.HistMonthTx, u.HistMonthStart = 0, 0, 0
 		u.MonthMeasured = false
+		u.MonthWindow = initial(month)
 	}
 }
 
 // add 喂入一次累计计数器读数。首次只建基线; 计数器回退视为复位, 复位后
 // 新增 = 当前值。
 func (u *usageAcc) add(rx, tx int64, dayKey, monthKey string) {
-	u.addObserved(rx, tx, dayKey, monthKey, true, true, 0)
+	u.addObserved(devObs{rx: rx, tx: tx}, dayKey, monthKey, 0, 0, 0)
 }
 
 // 应用发生在零点前、读取发生在零点后时，旧快照只更新基线。
 // 正常跨日的首次新样本仍按原口径结算；跨日但未跨月时不丢本月增量。
-func (u *usageAcc) addObserved(rx, tx int64, dayKey, monthKey string, dayValid, monthValid bool, stamp int64) {
-	u.rollover(dayKey, monthKey)
-	if rx < 0 || tx < 0 {
+func (u *usageAcc) addObserved(o devObs, dayKey, monthKey string, day, month, now int64) {
+	u.rollover(dayKey, monthKey, day, month)
+	rx, tx, stamp := o.rx, o.tx, o.fileStamp
+	if rx < 0 || tx < 0 || o.observed < 0 {
 		return
 	}
 	if u.HavePrev && stamp != 0 && stamp == u.PrevSampleNS && rx == u.PrevRx && tx == u.PrevTx {
 		return
 	}
+	// 同一时钟范围内，已过账之前的整份旧快照不能当成计数器复位。
+	// 没有逐行时间的旧版表仍保留历史差分语义。
+	prev := u.PrevSampleNS / int64(time.Second)
+	if prev > now+5 {
+		prev = 0
+	}
+	if u.HavePrev && o.observed > 0 && o.observed < prev && stamp < u.PrevSampleNS {
+		return
+	}
 	u.PrevSampleNS = stamp
 	if !u.HavePrev {
 		u.HavePrev, u.PrevRx, u.PrevTx = true, rx, tx
+		// 重启后第一份可信读数也可能来自前一周期。
+		if o.observed > 0 && o.observed < day && u.DayBytes == 0 {
+			u.DayWindow.First = day
+		}
+		if o.observed > 0 && o.observed < month && u.MonthBytes == 0 {
+			u.MonthWindow.First = month
+		}
 		return
 	}
 	d := func(cur, prev int64) uint64 {
@@ -383,10 +412,16 @@ func (u *usageAcc) addObserved(rx, tx int64, dayKey, monthKey string, dayValid, 
 	drx, dtx := d(rx, u.PrevRx), d(tx, u.PrevTx)
 	u.PrevRx, u.PrevTx = rx, tx
 	delta := drx + dtx
-	if dayValid && delta <= math.MaxUint64-u.DayBytes {
+	if (o.observed == 0 || o.observed >= day) && delta <= math.MaxUint64-u.DayBytes {
+		if delta != 0 {
+			u.DayWindow.record(day, prev, u.DayBytes == 0, u.DayBytes, 0)
+		}
 		u.DayBytes += delta
 	}
-	if monthValid && delta <= math.MaxUint64-u.MonthBytes && drx <= math.MaxUint64-u.MonthRx && dtx <= math.MaxUint64-u.MonthTx {
+	if (o.observed == 0 || o.observed >= month) && delta <= math.MaxUint64-u.MonthBytes && drx <= math.MaxUint64-u.MonthRx && dtx <= math.MaxUint64-u.MonthTx {
+		if delta != 0 {
+			u.MonthWindow.record(month, prev, u.MonthBytes == 0, u.MonthRx, u.MonthTx)
+		}
 		u.MonthMeasured = true
 		u.MonthBytes += delta
 		u.MonthRx += drx
@@ -441,7 +476,7 @@ type limitView struct {
 
 type devObs struct {
 	fileStamp int64
-	observed  int64
+	observed  int64 // 秒。0 为旧表无时间，负值为时间损坏，计数可读但不能入账。
 	online    bool
 	rx, tx    int64
 	hasCnt    bool
@@ -778,6 +813,15 @@ func (c *limitCtl) readDevices(useCache bool, now time.Time) (map[string]devObs,
 	legacyFresh := freshDeviceListing(st, time.Now().Unix())
 	out := make(map[string]devObs, len(root))
 	for mac, raw := range root {
+		mac = strings.ToLower(mac)
+		if !validMAC(mac) {
+			continue
+		}
+		if _, duplicate := out[mac]; duplicate {
+			// 大小写不同的同一地址存在多组计数，不能按 map 遍历顺序决定配额。
+			out[mac] = devObs{}
+			continue
+		}
 		d, _ := raw.(map[string]interface{})
 		if d == nil || simulatedListingRow(mac, d) {
 			continue
@@ -793,11 +837,13 @@ func (c *limitCtl) readDevices(useCache bool, now time.Time) (map[string]devObs,
 			o.fileStamp = stamp.UnixNano()
 			// 旧版没有 last_seen 时沿用原口径。只有两个证据均早于周期
 			// 才判为旧记录，不能单凭设备曾经离线就忽略实际新增计数。
-			if seen, ok := toInt64(d["last_seen"]); ok && seen > 0 && stamp.Unix() > 0 {
+			if seen, ok := toInt64(d["last_seen"]); stamped && (!ok || seen < 0 || seen > now.Unix()+5) {
+				o.observed = -1
+			} else if seen > 0 && stamp.Unix() > 0 {
 				o.observed = max(seen, stamp.Unix())
 			}
 		}
-		out[strings.ToLower(mac)] = o
+		out[mac] = o
 	}
 	return out, true
 }
@@ -842,7 +888,8 @@ func checkedBillingDay(v any, max int) int {
 // 设置为 1 日仍然有效。规则中的旧版结算日支持 29 至 31 日按月末截断。
 func readBillingSnapshot(hncDir string, cache *jsonFileCache, previous string) billingSnapshot {
 	readObject := func(path string) (map[string]any, bool) {
-		raw, err := cache.read(path)
+		// 本机套餐文件也要拒绝重名字段，避免冲突的结算日切换账期。
+		raw, _, err := cache.readSnapshot(path, filepath.Base(path) == billingPhone)
 		if os.IsNotExist(err) {
 			return nil, true
 		}
@@ -855,18 +902,21 @@ func readBillingSnapshot(hncDir string, cache *jsonFileCache, previous string) b
 	}
 	b := billingSnapshot{rules: rules}
 	phone, ok := readObject(puConfigPath(hncDir))
-	if !ok || phone == nil && previous == billingPhone {
+	if !ok {
 		return b
 	}
 	if value, has := phone["billing_day"]; has {
 		b.day, b.source = checkedBillingDay(value, 28), billingPhone
 		return b
 	}
-	if rules == nil && previous == billingRules {
+	if previous == billingPhone {
 		return b
 	}
 	if value, has := rules["billing_day"]; has {
 		b.day, b.source = checkedBillingDay(value, 31), billingRules
+		return b
+	}
+	if previous == billingRules {
 		return b
 	}
 	b.day = 1
@@ -1025,7 +1075,14 @@ func (c *limitCtl) tick(now time.Time) {
 
 	ds := dayStart(now)
 	dayKey := ds.Format("2006-01-02")
+	// 允许小幅回拨不代表可以把已结算的新日重新切回昨日。只在实际
+	// 跨过日界时核对高水位，按当前时区比较，正常换区和重复午夜不受影响。
 	sameDay := c.lastRollDay != "" && c.lastRollDay == dayKey
+	if !sameDay {
+		if high := clockHighWater(c.hncDir); high > now.Unix() && time.Unix(high, 0).In(now.Location()).Format(time.DateOnly) != dayKey {
+			return
+		}
+	}
 	hasPol := c.hasActivePolicyOrOverrideLocked()
 	globalOn := c.globalQuotaOnCached(sameDay && !hasPol)
 	useIdleCache := sameDay && !hasPol && !globalOn
@@ -1088,8 +1145,14 @@ func (c *limitCtl) tick(now time.Time) {
 				dsRec.LastSeen = now.Unix()
 			}
 			before := dsRec.Usage
-			dsRec.Usage.addObserved(o.rx, o.tx, dayKey, monKey, o.observed == 0 || o.observed >= ds.Unix(), o.observed == 0 || o.observed >= ms.Unix(), o.fileStamp)
+			dsRec.Usage.addObserved(o, dayKey, monKey, ds.Unix(), ms.Unix(), now.Unix())
 			if dsRec.Usage != before {
+				// 换区时设备表可能暂缺，旧区间的首笔增量晚于历史刷新。
+				if c.histIssue == "" && c.historyMonthCurrent(monKey, ms) && dsRec.Usage.monthCounterOutside(ms.Unix()) {
+					if _, seen := c.histMonSplit[mac]; !seen {
+						c.histIssue = unverifiedPeriod
+					}
+				}
 				c.histRevision++
 				c.usageDirty = true
 			}
@@ -1097,7 +1160,7 @@ func (c *limitCtl) tick(now time.Time) {
 	}
 	for _, s := range c.st.Devices {
 		before := s.Usage
-		s.Usage.rollover(dayKey, monKey)
+		s.Usage.rollover(dayKey, monKey, ds.Unix(), ms.Unix())
 		s.Usage.bindHistoryStarts(ds.Unix(), ms.Unix())
 		if s.Usage != before {
 			c.usageDirty = true
@@ -1167,8 +1230,9 @@ func (c *limitCtl) tick(now time.Time) {
 		if c.historyMonthCurrent(monKey, ms) {
 			histMonBytes = c.histMon[mac]
 		}
-		usedDay := max(s.Usage.DayBytes, histDayBytes)
-		usedMon := max(s.Usage.MonthBytes, histMonBytes)
+		ownMonth, _, _ := s.Usage.monthAt(ms.Unix())
+		usedDay := max(s.Usage.dayAt(ds.Unix()), histDayBytes)
+		usedMon := max(ownMonth, histMonBytes)
 		if s.Usage.DayKey != dayKey {
 			usedDay = histDayBytes
 		}
@@ -1178,10 +1242,12 @@ func (c *limitCtl) tick(now time.Time) {
 		qState, exceeded, period := evalQuota(q, usedDay, usedMon)
 		historyStatus, historyReason := "ok", ""
 		preserved := false
-		dayShift := s.Usage.dayFloorOutside(ds.Unix())
-		monthShift := s.Usage.monthFloorOutside(ms.Unix())
+		_, knownDay := c.histDay[mac]
+		_, knownMonth := c.histMonSplit[mac]
+		dayShift := s.Usage.dayFloorOutside(ds.Unix()) || s.Usage.dayCounterOutside(ds.Unix()) && (!knownDay || c.histDayIssue)
+		monthShift := s.Usage.monthFloorOutside(ms.Unix()) || s.Usage.monthCounterOutside(ms.Unix()) && (!knownMonth || c.histIssue != "" && c.histIssue != unverifiedPeriod)
 		dayIssue := c.histDayIssue || dayShift
-		monthIssue := c.histIssue != "" && (c.histIssue != unverifiedPeriod || monthShift)
+		monthIssue := monthShift || c.histIssue != "" && c.histIssue != unverifiedPeriod
 		if q != nil && !sim && (q.DailyGB > 0 && dayIssue || q.MonthlyGB > 0 && monthIssue) {
 			historyStatus, historyReason = "unavailable", c.histIssue
 			if historyReason == "" {
@@ -1840,13 +1906,9 @@ func (c *limitCtl) clearPolicy(p map[string]string, f func(*devicePolicy)) actio
 
 // parseWindows 校验 schedule_set 的 windows JSON。
 func parseWindows(raw string) ([]schedWindow, error) {
-	if !json.Valid([]byte(raw)) {
-		return nil, fmt.Errorf("windows must be one JSON array")
-	}
 	var ws []schedWindow
-	dec := json.NewDecoder(strings.NewReader(raw))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&ws); err != nil {
+	// 旧持久文件可能保存了 nil 的星期列表。新请求须省略 days 或使用数组。
+	if err := jsonv2.Unmarshal([]byte(raw), &ws, scheduleJSON); err != nil {
 		return nil, fmt.Errorf("windows must be a JSON array: %v", err)
 	}
 	for i, w := range ws {

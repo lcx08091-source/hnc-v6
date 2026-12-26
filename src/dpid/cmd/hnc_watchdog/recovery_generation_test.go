@@ -111,7 +111,7 @@ func TestColdHealthResultCannotRestoreAnotherGeneration(t *testing.T) {
 		t.Run(strconv.Itoa(next), func(t *testing.T) {
 			_, rec, idx := recoveryFixture(t)
 			stateFixture(t, "ACTIVE:wlan0")
-			checkHealthFn = func(string) int { *idx = next; return natHealthLost }
+			checkHealthFn = func(string, *limitScan) int { *idx = next; return natHealthLost }
 			r := &restoreThrottle{}
 			handleActive("wlan0", r, &activeAux{})
 			if rec.counts["full_restore"] != 0 || r.totalRestores != 0 {

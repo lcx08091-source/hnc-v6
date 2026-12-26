@@ -24,6 +24,9 @@ func runCBPF(t *testing.T, prog []syscall.SockFilter, pkt []byte) uint32 {
 				off = int(ins.K)
 			case 0x40: // ind
 				off = int(x) + int(ins.K)
+			case 0x80: // len
+				a = uint32(len(pkt))
+				continue
 			case 0xa0: // msh (ldx only)
 				off = int(ins.K)
 			default:
@@ -79,6 +82,8 @@ func runCBPF(t *testing.T, prog []syscall.SockFilter, pkt []byte) uint32 {
 			switch ins.Code & 0xf0 {
 			case 0x10:
 				cond = a == ins.K
+			case 0x30: // jge x
+				cond = a >= x
 			case 0x40:
 				cond = a&ins.K != 0
 			default:
@@ -358,5 +363,54 @@ func TestBPFWildPortHTTPAndParserMetadata(t *testing.T) {
 	}
 	if string(ev.HTTP.RawPayload) != string(postReq) {
 		t.Fatalf("HTTPInfo RawPayload mismatch: got %d bytes", len(ev.HTTP.RawPayload))
+	}
+}
+
+// 过滤器知道截取前的帧长。回放只有文件里的字节，不能采信更大的 IP 长度。
+func TestBPFCapturedIPBytes(t *testing.T) {
+	const snap = 1024
+	reply := make([]byte, 1400)
+	reply[0] = 0x16
+	request := append([]byte("GET / HTTP/1.1\r\nHost: test.example\r\n\r\n"), make([]byte, 5000)...)
+	for _, tc := range []struct {
+		name  string
+		ip    []byte
+		limit int
+	}{
+		{"v4", tcp4Payload(443, 51000, reply), snap},
+		{"v6", tcp6Payload(443, 51000, reply), snap},
+		{"v4-big", tcp4Payload(51000, 80, request), tlsSnaplen},
+		{"v6-big", tcp6Payload(51000, 80, request), tlsSnaplen},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, ethernet := range []bool{false, true} {
+				packet, link := tc.ip, arphrdRawIP
+				filter, err := BuildFilterRawIP(snap)
+				if ethernet {
+					packet, link = v518Ether(tc.ip), 1
+					filter, err = BuildFilter(snap)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				if limit := runCBPF(t, filter, packet); int(limit) != tc.limit {
+					t.Fatalf("ethernet=%t 过滤器截取长度为 %d，期望 %d", ethernet, limit, tc.limit)
+				}
+				captured := packet[:tc.limit]
+				if runCBPF(t, filter, captured) != 0 {
+					t.Errorf("ethernet=%t 原始帧缺少字节却通过长度核对", ethernet)
+				}
+				h := Handle{buf: captured, snap: snap, openedNative: true}
+				var got Event
+				h.dispatchCapturedPacket(len(captured), link, func(e Event) { got = e })
+				if got.Bytes != len(tc.ip) || !got.capTrunc {
+					t.Errorf("ethernet=%t 截取后的采样字节 %d，期望 %d，截断标志 %t", ethernet, got.Bytes, len(tc.ip), got.capTrunc)
+				}
+				ev, res := ParseForReplay(captured, v518TS, ethernet)
+				if res != ParseOK || ev.Bytes != len(captured)-(len(packet)-len(tc.ip)) {
+					t.Errorf("ethernet=%t 回放统计超出实际截取的 IP 字节 %d", ethernet, ev.Bytes)
+				}
+			}
+		})
 	}
 }

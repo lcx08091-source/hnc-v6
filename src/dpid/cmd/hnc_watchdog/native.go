@@ -164,8 +164,8 @@ var nativeUnknownTotal int
 
 // checkHealth 规则健康(v5.33 起唯一一份; 原 shell check_health): 0 健康 /
 // 1 规则丢失 → full_restore / 2 临时故障(锁忙等)→ 跳过本轮。判不了按 2 处理并计数。
-func checkHealth(iface string) int {
-	rc := nativeCheckHealth(iface)
+func checkHealth(iface string, scan *limitScan) int {
+	rc := scan.nativeCheckHealth(iface)
 	if rc == natHealthUnknown {
 		nativeUnknownTotal++
 		if nativeUnknownTotal == 1 || nativeUnknownTotal%60 == 0 {
@@ -320,7 +320,7 @@ func connmarkUnsupported(probe capSnapshot) bool {
 //  2. /sys/class/net/<口>/ifindex 与 run/tc_ifindex_<口> 不一致 → 1;
 //  3. iptables mangle HNC_MARK: 链丢失(rc=1/2, 非锁忙)→ 1; 锁忙(rc=4)→ 2;
 //  4. iptables mangle HNC_RESTORE: 链丢失 → 1; 锁忙 → 2; 未豁免 xt_connmark 时输出无 CONNMARK → 1。
-func nativeCheckHealth(iface string) int {
+func (scan *limitScan) nativeCheckHealth(iface string) int {
 	if iface == "" {
 		return natHealthLost
 	}
@@ -367,14 +367,16 @@ func nativeCheckHealth(iface string) int {
 		return natHealthDeviceClassLost
 	}
 	if checkClasses {
-		return checkOnlineDownlinkClasses(iface)
+		// 旧的下行缺类检测依旧可用。只有确属当前接口代次时，才按租约变化重放。
+		scan.track = gerr == nil && got == want
+		return scan.checkOnlineDownlinkClasses(iface)
 	}
 	return natHealthOK
 }
 
-// 只对当前接口仍在线、且启用了下行限速的设备检查类。其他接口
-// 或已经离线的设备无需触发恢复。
-func checkOnlineDownlinkClasses(iface string) int {
+// 同一份设备快照用来检查在线下行类和限速地址的归属变化。
+func (scan *limitScan) checkOnlineDownlinkClasses(iface string) int {
+	scan.current = make(limitLeases)
 	rulePath := filepath.Join(natDataDir, "rules.json")
 	data, rulesInfo, err := readWDTable(rulePath)
 	if rulesInfo == nil && os.IsNotExist(err) {
@@ -387,6 +389,8 @@ func checkOnlineDownlinkClasses(iface string) int {
 		Devices map[string]struct {
 			MarkID   json.Number     `json:"mark_id"`
 			DownMbps json.Number     `json:"down_mbps"`
+			UpMbps   json.Number     `json:"up_mbps"`
+			Pending  json.RawMessage `json:"limit_pending_sync"`
 			Enabled  json.RawMessage `json:"limit_enabled"`
 		} `json:"devices"`
 	}
@@ -410,14 +414,13 @@ func checkOnlineDownlinkClasses(iface string) int {
 		return natHealthUnknown
 	}
 	now := nowFn().Unix()
-	var wanted []uint32
-	for mac, rule := range rules.Devices {
-		device, ok := devices[strings.ToLower(mac)]
-		if !ok || !wdRealClient(mac) || device.Iface != iface || device.MAC != "" && !strings.EqualFold(device.MAC, mac) {
+	// 显式离线、模拟、过期或来源冲突的记录都不能触发地址恢复。
+	online := make(map[string]string)
+	owners := make(map[string]string)
+	for mac, device := range devices {
+		if !wdRealClient(mac) || device.Iface != iface || device.MAC != "" && !strings.EqualFold(device.MAC, mac) {
 			continue
 		}
-		// 队列缺失会触发整表重放。保留原始类型检查和逐条时间要求，
-		// 同时尊重旧版明确的离线标志，包括字符串和显式 null。
 		row := map[string]any{"last_seen": device.LastSeen, "status": device.Status, "sim": device.Sim}
 		if device.Online != nil {
 			var flag any
@@ -429,17 +432,50 @@ func checkOnlineDownlinkClasses(iface string) int {
 		if on, _ := wdClientPresence(row, now, false); !on {
 			continue
 		}
-		enabled := string(rule.Enabled)
-		if enabled == "false" || enabled == `"false"` {
-			continue
+		mac = strings.ToLower(mac)
+		if _, exists := online[mac]; exists {
+			// 同一 MAC 用不同大小写出现时，不能随机选择地址。
+			return natHealthUnknown
 		}
+		online[mac] = device.IP
+		if ip := device.IP; clientIPv4(ip) {
+			if _, exists := owners[ip]; exists {
+				owners[ip] = ""
+			} else {
+				owners[ip] = mac
+			}
+		}
+	}
+	var slots [100]int
+	for _, rule := range rules.Devices {
+		if mid, _ := rule.MarkID.Int64(); mid >= 1 && mid <= 99 {
+			slots[mid]++
+		}
+	}
+	scan.rules, scan.devices = rulesInfo, devInfo
+	var wanted []uint32
+	for mac, rule := range rules.Devices {
+		mac = strings.ToLower(mac)
 		mid, _ := rule.MarkID.Int64()
-		kbps, _ := rule.DownMbps.Float64()
-		if mid < 1 || mid > 99 {
+		if !wdRealClient(mac) || mid < 1 || mid > 99 || slots[mid] != 1 {
 			continue
 		}
-		if minor := dataplan.DeviceClassMinor(int(mid)); minor != 0 && kbps > 0 {
-			wanted = append(wanted, nlroute.TC_HMaj(1)|uint32(minor))
+		if !leaseFlag(rule.Enabled, true) || !leaseFlag(rule.Pending, false) {
+			continue
+		}
+		down, _ := rule.DownMbps.Float64()
+		up, _ := rule.UpMbps.Float64()
+		minor := dataplan.DeviceClassMinor(int(mid))
+		if minor == 0 || down <= 0 && up <= 0 {
+			continue
+		}
+		id := nlroute.TC_HMaj(1) | uint32(minor)
+		ip, ok := online[mac]
+		if scan.track {
+			scan.observe(id, mac, ip, owners, up > 0)
+		}
+		if owner, hasIPv4 := owners[ip]; ok && down > 0 && (!hasIPv4 || owner == mac) {
+			wanted = append(wanted, id)
 		}
 	}
 	if len(wanted) == 0 {
@@ -450,7 +486,7 @@ func checkOnlineDownlinkClasses(iface string) int {
 		return natHealthUnknown
 	}
 	if dataplan.MissingClass(wanted, observed) {
-		if !wdTableCurrent(rulePath, rulesInfo) || !wdTableCurrent(devPath, devInfo) {
+		if !scan.fresh() {
 			return natHealthUnknown
 		}
 		return natHealthDeviceClassLost
@@ -498,8 +534,9 @@ func readFileTrim(p string) (string, error) {
 //   - ifb0 不存在或根 qdisc 不是 htb → false;
 //   - 热点口 ingress/clsact 是否存在指向 ifb0 的 mirred 动作: 优先走纯 Go nlIngressMirredFn
 //     (RTM_GETTFILTER, 0 fork); 若 netlink 查询不可用则回退 tc filter show。
-func nativeUplinkOK(iface string) (ok, unknown bool) {
-	if cap, known := currentCapabilities(iface); known && !cap.uplink {
+func (scan *limitScan) nativeUplinkOK(iface string) (ok, unknown bool) {
+	cap, known := currentCapabilities(iface)
+	if known && !cap.uplink {
 		return false, false
 	}
 	ifb, err := netInterfaceByNameFn("ifb0")
@@ -527,6 +564,11 @@ func nativeUplinkOK(iface string) (ok, unknown bool) {
 	if !classes[nlroute.TC_HMaj(1)|1] {
 		return false, false
 	}
+	defer func() {
+		if ok && known && cap.uplink && cap.htb {
+			scan.checkIFB(ifb.Index, classes)
+		}
+	}()
 	if devIdx := ifIndex(iface); devIdx > 0 && nlIngressMirredFn != nil {
 		if hasMirred, nlErr := nlIngressMirredFn(devIdx, ifb.Index); nlErr == nil {
 			return hasMirred, false

@@ -488,6 +488,11 @@ func (c *radioTrialController) restoreLock(manual bool) radioLockStatus {
 // opening a QRTR client on each tick. A confirmed link loss, stale route or
 // the deadline triggers a bounded read/compare/restore on the original card.
 func (c *radioTrialController) monitorLock() time.Duration {
+	// 自动恢复已结束。排队的唤醒或计时器不能轮换刚交给页面的核对凭据。
+	// 机主提交时仍由 finishExternal 重新核对原卡及策略。
+	if c.modem.externalReview != "" && c.canFinishExternal() {
+		return 0
+	}
 	p := c.trial
 	if left := radioRemaining(c.deadline); left > 0 {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

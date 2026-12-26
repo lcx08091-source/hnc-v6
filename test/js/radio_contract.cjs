@@ -352,6 +352,7 @@ func TestWebUIRadioContract(t *testing.T) {
 async function verify(page, html, call, guided) {
   const base='http://localhost', prefix='/api/radio/', errors=[], events=[];
   let mode='', remote=false, hold, release, drop=false, externalFields, externalFailure;
+  let delayedPreference;
   page.setDefaultTimeout(8000);
   page.on('pageerror',e=>errors.push(String(e)));
   await page.route('**/*',async route=>{
@@ -391,6 +392,7 @@ async function verify(page, html, call, guided) {
       data.body=JSON.stringify(response);
     }
     if (event.op==='state' && path===prefix+'preference' && data.status===200) {
+      if (delayedPreference) { data.body=delayedPreference; delayedPreference=null; }
       if (mode==='noticeReadLost') return route.abort();
       if (['legacyNotice','noNotice','badNotice','noticeMismatch'].includes(mode)) {
         const response=JSON.parse(data.body), p=response.preference;
@@ -1451,8 +1453,9 @@ async function verify(page, html, call, guided) {
   await tap('lock-apply');
   assert.equal(latest().lockWrites,1);
   assert.deepEqual(latest().input.bands,[66]);
-  await call('expireLock');
+  // 页面倒计时独立运行，到期查询可能早于 expireLock 的回执。
   mode='controllerBusy';
+  await call('expireLock');
   await limits.getByText(/两次读回所选卡原始策略/).waitFor();
   await idle();
   assert.deepEqual(ops(applyOffset),['apply','state','state']);
@@ -1932,8 +1935,10 @@ async function verify(page, html, call, guided) {
       else assert.match(await pref.innerText(),/请刷新偏好/);
     }
     externalFailure=undefined;
+    let recoveringView;
     for (const background of [true,false]) {
       await reveal(background?{external_review:expired}:undefined);
+      if (!background) recoveringView=latest().body;
       await fitsThemes();
       if (!background) await snapshot(process.env.HNC_EXTERNAL_SCREEN);
       const start=events.length;
@@ -1962,6 +1967,20 @@ async function verify(page, html, call, guided) {
     assert((await pref.innerText()).includes(ended.detail));
     assert.match(await pref.innerText(),/无法确认已解锁/);
     assert.equal(await panel.getByRole('button',{name:'刷新偏好',exact:true}).count(),1);
+    // 模拟另一个页面还停留在恢复中。只重放它先前的画面，刷新记录和偏好均读取真实控制器。
+    delayedPreference=recoveringView;
+    await tap('state');
+    const reads=events.length;
+    await tap('lock-state');
+    assert.deepEqual(JSON.parse(latest().body).lock,ended);
+    assert((await limits.innerText()).includes(ended.detail),await limits.innerText());
+    assert(await unavailable('lock-restore') && await unavailable('lock-finish-external'));
+    await tap('state');
+    assert.deepEqual(JSON.parse(latest().body).preference.recent_lock,ended);
+    assert((await limits.innerText()).includes(ended.detail),await limits.innerText());
+    assert.match(await limits.innerText(),/上次试用.*卡 2.*5G 频点/);
+    assert.deepEqual(ops(reads),['state','state']);
+    assert.doesNotMatch(await panel.innerHTML(),/[a-f0-9]{32}/);
     assert(events.slice(afterClear).every(e=>['state','finish_external'].includes(e.op) && e.lockWrites===2 && e.writes===0));
     console.log('PASS 撤销回执丢失且自动核对结束后，独立确认、专用凭据、失败重读、迟到回执隔离，结束本机恢复不写基带');
   }

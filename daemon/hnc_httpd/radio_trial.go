@@ -598,7 +598,7 @@ func (s *server) radioPreference(ctx context.Context, op, token string) (radioPr
 				if v, handled := c.readCards(ctx, op == "check"); handled {
 					// Keep the last completed result visible across app switches
 					// without treating it as a pending trial or blocking new offers.
-					if recent := c.lockStatus(); recent.State == "restored" || recent.State == "conflict" || recent.State == "unconfirmed" {
+					if recent := c.lockStatus(); recent.State == "restored" || recent.State == "conflict" || recent.State == "unconfirmed" || recent.State == "ended_external" {
 						v.RecentLock = &recent
 					}
 					return v, nil

@@ -73,7 +73,7 @@ func (window queueWindow) setSQM(hncDir string, p map[string]string) actionResp 
 		if d.newMID && r.Error != "conflict" {
 			return d.releaseNew(r, r.Error != "tc_busy")
 		}
-		return r
+		return d.failedQueueResult(r, r.Error == "tc_busy" || r.stepState("sqm") == actionStepUnsupported)
 	}
 
 	// 最后一个设备策略撤销时同时撤销 HTB 和 MARK。已设限速或黑名单时必须保留。
@@ -90,6 +90,9 @@ func (window queueWindow) setSQM(hncDir string, p map[string]string) actionResp 
 	}
 	if err := d.writeFields(fields); err != nil {
 		return d.compensateSQM(actionResp{Error: "rules.json write failed", Detail: err.Error()})
+	}
+	if !d.completeQueueRepair(fields) {
+		return d.savedQueuePending()
 	}
 	if enabled || d.unmarked {
 		notifyOffloadLimit(hncDir, d.mac, enabled)
@@ -117,7 +120,15 @@ func (d *delayChange) applySQMWithin(enabled bool, budget int) actionResp {
 	case 13:
 		return actionResp{Error: "conflict", Status: actionStatusFailed, Detail: "弱网或应用策略正在占用设备队列。"}
 	case 66, 67:
-		return actionResp{Error: "unsupported", Status: actionStatusUnsupported, Detail: "当前内核缺少 HTB 或可用的低延迟队列。"}
+		r := actionResp{Error: "unsupported", Status: actionStatusUnsupported, Detail: "当前内核缺少 HTB 或可用的低延迟队列。"}
+		// 仅接受与退出码一致的明确回执。67 在脚本核实叶子已恢复后才返回。
+		// 缺失、重复或与方向回执冲突时，解除弱网仍须按失败补偿。
+		mode, ok := singleQueueValue(out, "SQM_APPLY_MODE=")
+		if enabled && ok && (rc == 66 && mode == "unsupported" || rc == 67 && mode == "no_aqm") &&
+			!strings.Contains(out, "SQM_QDISC=") && !strings.Contains(out, "SQM_QDISC_UP=") {
+			r = r.withStep("sqm", actionStepUnsupported)
+		}
+		return r
 	default:
 		status := actionStatusFailed
 		if rc == 14 || rc == 124 || rc == 125 || rc == 75 || rc < 0 {
@@ -164,7 +175,7 @@ func (d *delayChange) compensateSQM(r actionResp) actionResp {
 	if !old.OK || old.Status != actionStatusVerified || !d.ownerCurrent() {
 		return d.pending(r)
 	}
-	return r.withStatus(actionStatusFailed).withStep("rollback", actionStepCompensated)
+	return d.failedQueueResult(r.withStatus(actionStatusFailed).withStep("rollback", actionStepCompensated), true)
 }
 
 func singleQueueValue(out, key string) (string, bool) {

@@ -206,6 +206,7 @@ func TestIngressValidatesRateAndAddress(t *testing.T) {
 	}
 	for _, legacy := range []bool{true, false} {
 		tbf := make([]byte, 56)
+		binary.LittleEndian.PutUint32(tbf, 0x17)
 		binary.LittleEndian.PutUint32(tbf[4:], 2)
 		binary.LittleEndian.PutUint32(tbf[28:], 250000)
 		parms := rtnlPutAttr(nil, 1, tbf)
@@ -220,7 +221,7 @@ func TestIngressValidatesRateAndAddress(t *testing.T) {
 			opts = rtnlPutAttr(opts, 7, rtnlPutAttr(nil, 1, act))
 		}
 		f := tcIngressFilter{kind: "u32", protocol: rtnlEthPIP}
-		if !f.parseOptions(opts) || f.source != "192.168.43.8" || !f.police || !f.drop || f.rate != want {
+		if !f.parseOptions(opts) || f.source != "192.168.43.8" || !f.police || f.policeIndex != 0x17 || !f.drop || f.rate != want {
 			t.Errorf("legacy=%t %+v", legacy, f)
 		}
 	}

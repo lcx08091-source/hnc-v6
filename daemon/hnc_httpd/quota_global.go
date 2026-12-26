@@ -73,7 +73,7 @@ func (c *limitCtl) monthUsageLocked(ms time.Time) map[string]uint64 {
 	for mac, s := range c.st.Devices {
 		var own uint64
 		if s.Usage.MonthKey == monKey {
-			own = s.Usage.MonthBytes
+			own, _, _ = s.Usage.monthAt(ms.Unix())
 			if !s.Usage.monthFloorOutside(ms.Unix()) {
 				own = max(own, s.Usage.HistMonthRx+s.Usage.HistMonthTx)
 			}
@@ -127,34 +127,38 @@ func (c *limitCtl) MonthUsageSplit() (devices map[string]rxTxPair, periodStart t
 	ms := billingPeriodStart(now, billingDay)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	monKey := ms.Format("2006-01-02")
-	if !c.historyMonthCurrent(monKey, ms) {
+	monKey := usageMonthKey{ms.Format(time.DateOnly), ms.Unix()}
+	if !c.historyMonthCurrent(monKey.label, ms) {
 		return nil, ms, 0, false
 	}
 	devices, _ = c.monthUsageSplitLocked(monKey, c.histMonSplit)
 	return devices, ms, c.histOldest, true
 }
 
+// 日期标签在换区前后可能相同，计费月还需要实际起点。
+type usageMonthKey struct {
+	label string
+	start int64
+}
+
 // 调用方持有 c.mu。冷启动和定时刷新采用相同的整份来源比较。
-func (c *limitCtl) monthUsageSplitLocked(monKey string, history map[string]rxTxPair) (map[string]rxTxPair, []string) {
+func (c *limitCtl) monthUsageSplitLocked(monKey usageMonthKey, history map[string]rxTxPair) (map[string]rxTxPair, []string) {
 	out := map[string]rxTxPair{}
 	var unknown []string
 	for mac, s := range c.st.Devices {
 		var own rxTxPair
 		var ownSum uint64
-		complete := true
-		if s.Usage.MonthKey == monKey {
-			ownSum = s.Usage.MonthBytes
-			if s.Usage.MonthRx <= ownSum && ownSum-s.Usage.MonthRx == s.Usage.MonthTx {
-				own = rxTxPair{s.Usage.MonthRx, s.Usage.MonthTx}
-			} else {
+		complete, measured := true, false
+		if s.Usage.MonthKey == monKey.label {
+			ownSum, own, measured = s.Usage.monthAt(monKey.start)
+			if own.RX > ownSum || ownSum-own.RX != own.TX {
 				// 升级过渡只兼容旧客户端按两字段相加的读法，必须另报方向缺失。
 				complete = false
 				own = rxTxPair{ownSum, 0}
 			}
 		}
 		hs, hasHistory := history[mac]
-		if !hasHistory && ownSum == 0 && (s.Usage.MonthKey != monKey || !s.Usage.MonthMeasured) {
+		if !hasHistory && ownSum == 0 && !measured {
 			continue
 		}
 		if total := hs.RX + hs.TX; ownSum > total || ownSum == total && complete {

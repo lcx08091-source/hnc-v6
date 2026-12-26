@@ -103,14 +103,16 @@ func buildFilter(l2 uint32, snaplen uint32) ([]syscall.SockFilter, error) {
 		ret  = 0x06
 		misc = 0x07
 
-		w   = 0x00
-		h   = 0x08
-		b   = 0x10
-		abs = 0x20
-		ind = 0x40
-		msh = 0xa0
+		w    = 0x00
+		h    = 0x08
+		b    = 0x10
+		abs  = 0x20
+		ind  = 0x40
+		plen = 0x80
+		msh  = 0xa0
 
 		jeq  = 0x10
+		jge  = 0x30
 		jset = 0x40
 
 		add = 0x00
@@ -302,9 +304,27 @@ func buildFilter(l2 uint32, snaplen uint32) ([]syscall.SockFilter, error) {
 	}
 
 	// ── Returns ────────────────────────────────────────────────────────
-	addInsn(LBL_ACCEPT, ret|k, "", "", snaplen)
-	addInsn(LBL_ACCEPT_QUIC, ret|k, "", "", max(snaplen, quicSnaplen)) // quicSnaplen=4096 (GRO/PQ Initial)
-	addInsn(LBL_ACCEPT_BIG, ret|k, "", "", max(snaplen, tlsSnaplen))
+	// 仅对将要放行的包核对原始帧长。截取后 recvfrom 只返回实际复制的
+	// 字节数，用户态依靠这次核对区分 snaplen 截断与原本就不完整的包。
+	accept := func(label string, limit uint32) {
+		addInsn(label, ld|b|abs, "", "", l2)
+		addInsn("", alu|and|k, "", "", 0xf0)
+		addInsn("", jmp|jeq|k, label+"_V6", "", 0x60)
+		addInsn("", ld|h|abs, "", "", l2+2) // IPv4 总长度
+		gotoL(label + "_CHECK")
+		addInsn(label+"_V6", ld|h|abs, "", "", l2+4)
+		addInsn("", alu|add|k, "", "", 40) // IPv6 载荷长度不含基本头
+		addInsn(label+"_CHECK", misc|tax, "", "", 0)
+		addInsn("", ld|w|plen, "", "", 0)
+		if l2 != 0 {
+			addInsn("", alu|sub|k, "", "", l2)
+		}
+		addInsn("", jmp|jge|x, "", LBL_DROP, 0)
+		addInsn("", ret|k, "", "", limit)
+	}
+	accept(LBL_ACCEPT, snaplen)
+	accept(LBL_ACCEPT_QUIC, max(snaplen, quicSnaplen))
+	accept(LBL_ACCEPT_BIG, max(snaplen, tlsSnaplen))
 	addInsn(LBL_DROP, ret|k, "", "", 0)
 
 	// Pass 2: resolve labels to JT/JF byte offsets.

@@ -11,66 +11,26 @@
 <link rel="stylesheet" href="css/frosted.css">
 <link rel="stylesheet" href="css/precision.css">
 <link rel="stylesheet" href="css/cyber.css">
+<!-- 共用管理器桥接、HTTP 超时与玻璃动效，独立页不加载主控制器或轮询任务。 -->
+<script src="js/core.js"></script>
+<script src="js/fx.js"></script>
 <script>
-/* 只读外观适配。独立页不加载主控制器、传输层或轮询任务。
-   liquid.js 与 optics.js 共享下列状态，诊断请求在页尾单独处理。 */
-var S = { page: 'json-health' };
-function normLgVariant(v) { return v === 'prism' || v === 'dew' ? v : 'pure'; }
-function glassTintVars(v) { return { up: Math.max(0, v - 50) / 50, dn: Math.max(0, 50 - v) / 50 }; }
-function lowFx() { return document.documentElement.classList.contains('lowfx'); }
 (function () {
   var root = document.documentElement;
   var sys = matchMedia('(prefers-color-scheme: dark)');
-  function pref(k) {
-    try { return localStorage.getItem('hnc6.' + k); }
-    catch (_) { return ({ style: 'liquid', theme: 'light', glass_tint: '38' })[k]; }
-  }
+  S.page = 'json-health';
+  if (S.style === 'alpha2') S.style = 'default'; // 独立页沿用基础样式。
+  function pref(k) { return LS.get('hnc6.' + k, null); }
   function bounded(k, max, fallback) {
     var n = parseFloat(pref(k));
     return isFinite(n) ? Math.min(max, Math.max(0, n)) : fallback;
   }
-  // 与 fx.js 的 applyLookAccent 采用相同的亮度阈值，保留状态语义色。
-  function accent(dark) {
-    var hex = pref('accent');
-    if (!/^#[0-9a-f]{6}$/i.test(hex)) return;
-    var rgb = hex.slice(1).match(/../g).map(function (s) { return parseInt(s, 16); });
-    function linear(n) {
-      var v = n / 255;
-      return v <= .04045 ? v / 12.92 : Math.pow((v + .055) / 1.055, 2.4);
-    }
-    for (var i = 0; i < 24; i++) {
-      var lum = .2126 * linear(rgb[0]) + .7152 * linear(rgb[1]) + .0722 * linear(rgb[2]);
-      if (dark ? lum >= .49 : lum <= .124) break;
-      rgb = rgb.map(function (v) { return Math.round(v * .92 + (dark ? 20.4 : 0)); });
-    }
-    root.style.setProperty('--ink-brand', 'rgb(' + rgb.join(',') + ')');
-    root.dataset.accent = 'custom';
-  }
   function theme() {
-    var dark = S.theme === 'dark' || (S.theme === 'auto' && sys.matches);
-    root.dataset.theme = dark ? 'dark' : 'light';
-    root.dataset.themeMode = S.theme;
-    accent(dark);
+    applyTheme();
     document.querySelector('meta[name="theme-color"]').content = getComputedStyle(root).getPropertyValue('--bg').trim();
     if (window.HNCOptics) window.HNCOptics.rebind(true);
   }
-  var style = pref('style'), mode = pref('theme');
-  S.theme = mode === 'light' || mode === 'dark' ? mode : 'auto';
-  S.style = style === 'liquid' ? 'liquid' : style === 'cyber' || style === 'apple' ? 'cyber' : 'default';
-  S.glassMode = pref('glass_mode') === 'frosted' ? 'frosted' : 'liquid';
-  S.lgVariant = normLgVariant(pref('lg_variant'));
-  S.glassTint = bounded('glass_tint', 100, 50);
-  var tint = glassTintVars(S.glassTint);
-  root.style.setProperty('--gx-up', tint.up);
-  root.style.setProperty('--gx-dn', tint.dn);
   root.style.setProperty('--hnc-top-min', bounded('top_inset', 96, 0) + 'px');
-  root.dataset.lgVariant = S.lgVariant;
-  if (S.style === 'liquid') {
-    root.dataset.style = 'apple';
-    root.dataset.glass = S.glassMode;
-  } else if (S.style === 'cyber') root.dataset.style = 'cyber';
-  root.classList.toggle('calm', pref('motion') === '0');
-  root.classList.toggle('lowfx', pref('lowfx') === '1' && pref('lowfx_manual') === '1');
   theme();
   if (S.theme === 'auto') {
     if (sys.addEventListener) sys.addEventListener('change', theme);
@@ -206,35 +166,15 @@ var HNCJsonReport = (function () {
 </script>
 <script>
 (function(){
-  var HNC = '/data/local/hnc';
-  var hasKSU = !!(window.ksu && typeof window.ksu.exec === 'function');
-  var cbSeq = 0;
-
   function log(msg) {
     var el = document.getElementById('log');
     el.textContent = '[' + new Date().toLocaleTimeString() + '] ' + msg + (el.textContent ? '\n' + el.textContent : '');
   }
-  function ksuExec(cmd, timeoutMs) {
-    return new Promise(function(resolve, reject) {
-      if (!hasKSU) { reject(new Error('当前非本机 Root WebView 环境')); return; }
-      if (window.ksu.exec.length <= 1) {
-        Promise.resolve(window.ksu.exec(cmd)).then(function(r) {
-          if (typeof r === 'string') resolve(r);
-          else if (r && typeof r.stdout === 'string') resolve(r.stdout + (r.stderr ? '\n' + r.stderr : ''));
-          else resolve(JSON.stringify(r || ''));
-        }, reject);
-        return;
-      }
-      var name = '__hnc_jh_cb_' + (++cbSeq) + '_' + Date.now();
-      var timer = setTimeout(function() { delete window[name]; reject(new Error('命令执行超时')); }, timeoutMs || 15000);
-      window[name] = function(code, stdout, stderr) {
-        clearTimeout(timer);
-        delete window[name];
-        if (code !== 0 && !stdout) reject(new Error(stderr || ('exit ' + code)));
-        else resolve(String(stdout || stderr || ''));
-      };
-      try { window.ksu.exec(cmd, name); } catch (e) { clearTimeout(timer); delete window[name]; reject(e); }
-    });
+  async function ksuExec(script, timeoutMs) {
+    var r = await execRaw('sh ' + HNC_DIR + '/bin/' + script, timeoutMs);
+    // 导出失败也会携带结构化结果，保留脚本返回的错误详情。
+    if (r.code !== 0 && !r.out) throw new Error(r.err === 'timeout' ? '命令执行超时' : (r.err || 'exit ' + r.code));
+    return extractJSON(r.out);
   }
   function extractJSON(out) {
     var trimmed = String(out || '').trim();
@@ -243,8 +183,10 @@ var HNCJsonReport = (function () {
     return JSON.parse(trimmed);
   }
 
+  // 导出完成会主动刷新，之前的慢响应不得覆盖新归档或提前解锁按钮。
+  var healthRead = 0;
   async function refreshHealth() {
-    var btn = document.getElementById('refreshBtn');
+    var id = ++healthRead, btn = document.getElementById('refreshBtn');
     btn.disabled = true;
     try {
       if (window.__HNC_MOCK_JSON_HEALTH__) {
@@ -252,22 +194,17 @@ var HNCJsonReport = (function () {
         log('已加载演示健康诊断摘要');
         return;
       }
-      if (hasKSU) {
-        var out = await ksuExec('sh ' + HNC + '/bin/json_health_panel.sh status');
-        render(extractJSON(out));
-        log('已通过本机 WebView 桥刷新 JSON 健康状态');
-        return;
-      }
-      var r = await fetch('/api/json_health', { credentials: 'same-origin', cache: 'no-store' });
-      if (r.status === 401) { location.href = '/pair'; return; }
-      if (!r.ok) throw new Error('HTTP ' + r.status);
-      render(await r.json());
-      log('已通过 HTTP /api/json_health 刷新健康状态');
+      var data = KSU ? await ksuExec('json_health_panel.sh status', 30000) :
+        await api.get('/api/json_health', null, { timeout: 30000 });
+      if (id !== healthRead) return;
+      render(data);
+      log(KSU ? '已通过本机 WebView 桥刷新 JSON 健康状态' : '已通过 HTTP /api/json_health 刷新健康状态');
     } catch (e) {
+      if (id !== healthRead) return;
       document.getElementById('summaryCard').innerHTML = '<div class="pill bad">读取失败</div><p class="hint">' + HNCJsonReport.escape(e.message || e) + '</p>';
       log('刷新失败: ' + (e.message || e));
     } finally {
-      btn.disabled = false;
+      if (id === healthRead) btn.disabled = false;
     }
   }
 
@@ -287,13 +224,8 @@ var HNCJsonReport = (function () {
     btn.disabled = true;
     try {
       log('开始导出 JSON 诊断包…');
-      if (hasKSU) {
-        var out = await ksuExec('sh ' + HNC + '/bin/json_health_panel.sh export', 30000);
-        var data = extractJSON(out);
-        if (data && data.overall && !data.path && !data.bundle && data.rc === undefined) {
-          out = await ksuExec('sh ' + HNC + '/bin/json_export_for_web.sh', 30000);
-          data = extractJSON(out);
-        }
+      if (KSU) {
+        var data = await ksuExec('json_export_for_web.sh', 30000);
         var expPath = (data && (data.path || data.bundle || data.last_bundle)) || '';
         if (data && data.ok) log('导出完成' + (expPath ? ': ' + expPath : ''));
         else log('导出失败 rc=' + (data && data.rc != null ? data.rc : '?') + ' ' + ((data && (data.output || data.error)) || ''));
@@ -301,18 +233,10 @@ var HNCJsonReport = (function () {
         return;
       }
       var nowSec = Math.floor(Date.now() / 1000);
-      var r = await fetch('/api/export', {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: { 'Content-Type': 'application/json', 'X-HNC-CSRF': '1' },
-        body: JSON.stringify({ from: nowSec - 86400, to: nowSec, notes: ['json-health-panel'] })
-      });
-      if (r.status === 401) { location.href = '/pair'; return; }
-      var res = {};
-      try { res = await r.json(); } catch (_) {}
-      if (!r.ok || !res || !res.name) {
-        throw new Error((res && res.error) ? res.error : ('HTTP ' + r.status));
-      }
+      var res = await api.post('/api/export', {
+        from: nowSec - 86400, to: nowSec, notes: ['json-health-panel']
+      }, { timeout: 90000 });
+      if (!res || !res.name) throw new Error((res && res.error) || '缺少诊断归档名称');
       var dlUrl = res.download_url || ('/api/exports/' + encodeURIComponent(res.name));
       var a = document.createElement('a');
       a.href = dlUrl;
@@ -338,9 +262,8 @@ var HNCJsonReport = (function () {
         if (info && info.version) { setVerLabel(info.version); return; }
       }
     } catch (_) {}
-    if (!hasKSU && /^https?:$/i.test(location.protocol)) {
-      fetch('/api/live', { credentials: 'same-origin', cache: 'no-store' })
-        .then(function(r){ return r.ok ? r.json() : null; })
+    if (!KSU && /^https?:$/i.test(location.protocol)) {
+      api.get('/api/live')
         .then(function(d){ if (d && d.backend_version) setVerLabel(d.backend_version); })
         .catch(function(){});
     }

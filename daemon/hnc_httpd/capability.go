@@ -1,33 +1,36 @@
 package main
 
 import (
-	"encoding/json"
+	"errors"
 	"path/filepath"
+	"time"
+
+	"hnc.io/dpid/dataplan"
 )
 
-// rc30.12.30 (P2.11): merged from hotfix16_9_capability_gate.go.
-// 内核能力检测结果读取层. 跟 middleware.go 的 loopback secret 检查思路类似,
-// 都是从 run/ 下读权威信号. 独立成 capability.go 而非塞进 middleware.go,
-// 因为这跟鉴权无关, 是 tc/iptables 能力门控.
-//
-// readCapabilityBool: 通用 capability reader.
-//   - Unknown (文件缺/解析失败/字段缺) 保留 legacy 行为 (返回 true 默认放行)
-//   - 显式 false 是权威信号, 让写 actions 快速失败而不是卡在 shell/tc 路径
-
-// 与内核分级和入口降级共用同一大小限制。能力文件缺失时仍按未知处理，
-// 实际写入与成功判定由后续探测和回读负责。
-func readRuntimeCapabilities(hncDir string) ([]byte, error) {
+// 只有同代、未过期的明确否定才能拦截请求。能力未知仍交给实际命令和
+// 内核读回处理。保留老版本没有 schema 的平面布尔表。
+func readRuntimeCapabilities(hncDir string) (map[string]any, error) {
 	b, _, err := readBackupRegular(filepath.Join(hncDir, "run", "capabilities.json"), 1<<20)
-	return b, err
+	if err != nil {
+		return nil, err
+	}
+	fields := dataplan.ParseCapabilities(b)
+	if fields == nil {
+		return nil, errors.New("invalid capability snapshot")
+	}
+	if _, versioned := fields["schema"]; versioned {
+		iface, active := readActiveHotspotIfaceFromState(hncDir)
+		if !active || dataplan.CapabilityTime(fields, iface, queueIfaceIndex(iface), time.Now(), int64(bootUptime()/time.Second)) == 0 {
+			return nil, errors.New("能力探测未完成、已过期或热点接口已变化")
+		}
+	}
+	return fields, nil
 }
 
 func readCapabilityBool(hncDir, key string) (bool, bool) {
-	b, err := readRuntimeCapabilities(hncDir)
+	m, err := readRuntimeCapabilities(hncDir)
 	if err != nil {
-		return true, false
-	}
-	var m map[string]interface{}
-	if err := json.Unmarshal(b, &m); err != nil {
 		return true, false
 	}
 	if v, ok := m[key].(bool); ok {

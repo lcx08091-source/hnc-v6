@@ -276,17 +276,24 @@ v540_seed_al
 echo "2408:8000::55 dev wlan2 lladdr aa:bb:cc:dd:ee:05 REACHABLE" > "$HNC_DIR/tc-neigh6"
 touch "$HNC_DIR/tc-wlan2.no-redirect"
 # 低速率 2000kbit (250000 B/s / 8 = 31250 < 65536 -> 必须提升至 65536b!)
+# 速率、突发量和 MTU 属于动作，后三个选择器必须引用同一动作。
+# 替身按 10、11 分配动作，读回按 tc 格式显示为 0xa、0xb。
 HNC_DIR="$HNC_TEST_DIR" sh "$HNC_REPO_ROOT/bin/tc_manager.sh" set_uplink_police wlan2 5 192.168.43.55 2000kbit >/dev/null 2>&1
-assert_exit_zero "$?" && assert_mock_called "protocol ip prio 305 u32 match ip src 192.168.43.55/32 police rate 2000kbit burst 65536b mtu 65535 drop" && \
-assert_mock_called "protocol ipv6 prio 5305 u32 match ip6 src 2408:8000::55/128 police rate 2000kbit burst 65536b mtu 65535 drop" && \
+assert_exit_zero "$?" && assert_mock_called "protocol ip prio 305 u32 match ip src 192.168.43.55/32 police index 10" && \
+assert_mock_called "protocol ipv6 prio 5305 u32 match ip6 src 2408:8000::55/128 police index 10" && \
 assert_mock_called "protocol ip prio 6305 handle 0x00850000/0x00ff0000 fw police rate 2000kbit burst 65536b mtu 65535 drop" && \
-assert_mock_called "protocol ipv6 prio 7305 handle 0x00850000/0x00ff0000 fw police rate 2000kbit burst 65536b mtu 65535 drop" || { mock_teardown; true; }
+assert_mock_called "protocol ipv6 prio 7305 handle 0x00850000/0x00ff0000 fw police index 10" && \
+assert_eq 1 "$(grep -c ' police rate ' "$MOCK_LOG")" "禁止四条规则独立分配带宽" && \
+assert_eq 4 "$(grep -c ' police 0xa rate 2000kbit ' "$HNC_DIR/tc-wlan2.ingress")" "四个匹配均绑定本次低速动作" || { mock_teardown; true; }
 
 if [ -n "$MOCK_BIN_DIR" ]; then
     : > "$MOCK_LOG"
     # 高速率 80000kbit (10,000,000 B/s / 8 = 1250000b > 65536b)
     HNC_DIR="$HNC_TEST_DIR" sh "$HNC_REPO_ROOT/bin/tc_manager.sh" set_uplink_police wlan2 5 192.168.43.55 80000kbit >/dev/null 2>&1
-    assert_exit_zero "$?" && assert_mock_called "police rate 80000kbit burst 1250000b mtu 65535 drop" && test_pass
+    assert_exit_zero "$?" && assert_mock_called "police rate 80000kbit burst 1250000b mtu 65535 drop" && \
+    assert_eq 1 "$(grep -c ' police rate ' "$MOCK_LOG")" "升速只创建一个新动作" && \
+    assert_eq 4 "$(grep -c ' police 0xb rate 80000kbit ' "$HNC_DIR/tc-wlan2.ingress")" "升速后四项均切换动作" && \
+    assert_eq 4 "$(grep -c ' police ' "$HNC_DIR/tc-wlan2.ingress")" "不遗留旧限额" && test_pass
     mock_teardown
 fi
 

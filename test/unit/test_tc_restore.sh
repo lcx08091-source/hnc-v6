@@ -266,3 +266,24 @@ if ! sh "$HNC_DIR/bin/tc_restore_plan.sh" wlan2 --firewall > "$HNC_DIR/result" &
     [ ! -s "$HNC_DIR/result" ] && restore_no_writes; then test_pass
 else test_fail "复用 MARK 冲突未阻断"; fi
 mock_teardown
+
+test_start "恢复：仅上行 police 不能继续限制接手同一 IPv4 的另一设备"
+restore_env
+tc_state_caps false police
+: > "$HNC_DIR/tc-wlan2.no-redirect"
+: > "$HNC_DIR/tc-neigh6"
+echo "{\"devices\":{\"$mac\":{\"mark_id\":5,\"limit_enabled\":true,\"up_mbps\":2}}}" > "$rules"
+cp "$rules" "$rules.saved"
+restore_call
+if [ "$rc" = 0 ] && grep -q 'match c0a82b05/ffffffff at 12' "$HNC_DIR/tc-wlan2.ingress"; then
+    echo '{"aa:bb:cc:dd:ee:06":{"ip":"192.168.43.5","iface":"wlan2","online":true}}' > "$clients"
+    restore_call
+    if [ "$rc" = 8 ] && ! grep -q 'police ' "$HNC_DIR/tc-wlan2.ingress" && cmp -s "$rules" "$rules.saved"; then
+        echo "{\"$mac\":{\"ip\":\"192.168.43.9\",\"iface\":\"wlan2\",\"online\":true}}" > "$clients"
+        restore_call
+        if [ "$rc" = 0 ] && grep -q 'match c0a82b09/ffffffff at 12' "$HNC_DIR/tc-wlan2.ingress" &&
+            ! grep -q 'match c0a82b05' "$HNC_DIR/tc-wlan2.ingress"; then test_pass
+        else test_fail "重连后未指向新地址，rc=$rc"; fi
+    else test_fail "换主后仍有限速或丢失用户配置，rc=$rc"; fi
+else test_fail "预置仅上行 police 失败，rc=$rc"; fi
+mock_teardown

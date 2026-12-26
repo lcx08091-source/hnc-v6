@@ -312,8 +312,7 @@ list_watchdog_pids() {
 
 find_live_watchdog_pid() {
     local p _wp
-    if pidfile_pid_matches "$RUN/watchdog.pid" hnc_watchdog; then
-        _wp="$(cat "$RUN/watchdog.pid" 2>/dev/null | tr -d ' \r\n')"
+    if _wp=$(pidfile_live_pid "$RUN/watchdog.pid" hnc_watchdog); then
         echo "$_wp"
         return 0
     fi
@@ -353,7 +352,8 @@ prune_duplicate_watchdogs() {
         [ "$p" = "$$" ] && continue
         [ -n "${PPID:-}" ] && [ "$p" = "$PPID" ] && continue
         [ "$p" = "$keep" ] && continue
-        kill "$p" 2>/dev/null || true
+        # ps 兜底仅用于判活。不能读取进程身份时不发信号，等待后也要重新检查。
+        pid_matches "$p" hnc_watchdog && kill "$p" 2>/dev/null || true
     done
     sleep 0.3 2>/dev/null || sleep 1
     for p in $pids; do
@@ -361,7 +361,7 @@ prune_duplicate_watchdogs() {
         [ "$p" = "$$" ] && continue
         [ -n "${PPID:-}" ] && [ "$p" = "$PPID" ] && continue
         [ "$p" = "$keep" ] && continue
-        if is_pid_alive "$p"; then
+        if is_pid_alive "$p" && pid_matches "$p" hnc_watchdog; then
             kill -9 "$p" 2>/dev/null || true
             log "KILL duplicate hnc_watchdog pid=$p keep=$keep"
         fi
@@ -369,29 +369,9 @@ prune_duplicate_watchdogs() {
 }
 
 _is_exact_service_sh_pid() {
-    local _sp="$1" _proot="${2:-/proc}" _a0="" _a1=""
-    case "$_sp" in ''|*[!0-9]*) return 1 ;; esac
-    [ "$_sp" = "$$" ] && return 1
-    [ -n "${PPID:-}" ] && [ "$_sp" = "$PPID" ] && return 1
-    [ -r "$_proot/$_sp/cmdline" ] || return 1
-    _a0=$(tr '\000' '\n' < "$_proot/$_sp/cmdline" 2>/dev/null | sed -n '1p')
-    _a1=$(tr '\000' '\n' < "$_proot/$_sp/cmdline" 2>/dev/null | sed -n '2p')
-    case "$_a0" in
-        */hotspot_net_ctl/service.sh|*/hotspot_network_control/service.sh|/data/adb/hnc/service.sh|"$MODDIR/service.sh")
-            return 0
-            ;;
-    esac
-    case "${_a0##*/}" in
-        sh|mksh|ash|dash|busybox)
-            [ "$_a1" = "-c" ] && return 1
-            case "$_a1" in
-                */hotspot_net_ctl/service.sh|*/hotspot_network_control/service.sh|/data/adb/hnc/service.sh|"$MODDIR/service.sh")
-                    return 0
-                    ;;
-            esac
-            ;;
-    esac
-    return 1
+    # 与暂停、清理使用同一套解释器和脚本路径校验。模块副本也可从自定义目录启动。
+    command -v hnc_is_service_sh_pid >/dev/null 2>&1 &&
+        hnc_is_service_sh_pid "$1" "${2:-/proc}" "$MODDIR"
 }
 
 prune_stale_service_sentinels() {
@@ -428,14 +408,14 @@ prune_stale_service_sentinels() {
     if [ -n "$pids" ]; then
         log "stopping stale service/sentinel pids: $pids"
         for p in $pids; do
-            [ -n "$p" ] && [ "$p" != "$$" ] && [ "$p" != "${PPID:-}" ] && kill "$p" 2>/dev/null || true
+            _is_exact_service_sh_pid "$p" "$proot" && kill "$p" 2>/dev/null || true
         done
         sleep 0.3 2>/dev/null || sleep 1
         for p in $pids; do
             [ -z "$p" ] && continue
             [ "$p" = "$$" ] && continue
             [ -n "${PPID:-}" ] && [ "$p" = "$PPID" ] && continue
-            if is_pid_alive "$p"; then
+            if is_pid_alive "$p" && _is_exact_service_sh_pid "$p" "$proot"; then
                 kill -9 "$p" 2>/dev/null || true
                 log "KILL stale service/sentinel pid=$p"
             fi
@@ -724,9 +704,10 @@ prune_duplicate_httpds() {
         cmd=$(tr '\000' ' ' < "$d/cmdline" 2>/dev/null)
         case "$cmd" in
             *" -port "*|*" -loopback-port "*|*hotspot_network_control*)
+                pid_matches "$p" hnc_httpd || continue
                 kill "$p" 2>/dev/null || true
                 usleep 100000 2>/dev/null || sleep 1
-                kill -9 "$p" 2>/dev/null || true
+                pid_matches "$p" hnc_httpd && kill -9 "$p" 2>/dev/null || true
                 log "terminated legacy hnc_httpd instance pid=$p"
                 continue
                 ;;
@@ -744,9 +725,10 @@ prune_duplicate_httpds() {
             [ "$p" = "$keep" ] && continue
             [ "$p" = "$$" ] && continue
             [ -n "${PPID:-}" ] && [ "$p" = "$PPID" ] && continue
+            pid_matches "$p" hnc_httpd || continue
             kill "$p" 2>/dev/null || true
             usleep 100000 2>/dev/null || sleep 1
-            kill -9 "$p" 2>/dev/null || true
+            pid_matches "$p" hnc_httpd && kill -9 "$p" 2>/dev/null || true
             log "terminated duplicate hnc_httpd pid=$p (kept=$keep)"
         done
     fi

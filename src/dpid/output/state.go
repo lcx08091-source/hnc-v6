@@ -75,8 +75,7 @@ type LabelCount struct {
 	Count    uint64 `json:"count"`
 	LastSeen int64  `json:"last_seen"`
 	Evidence string `json:"evidence,omitempty"`
-	// Confidence is "high" / "medium" / "low" derived from whether the rule
-	// is ground-truth verified and how many distinct evidence items hit it.
+	// 置信度分 high / medium / low。仅已验证规则的命中可累积至 high。
 	Confidence string `json:"confidence,omitempty"`
 	// SubCategory is set when a parent rule's behavioural detector fired
 	// (e.g. wechat -> "voice_call").
@@ -385,15 +384,15 @@ type nameStat struct {
 }
 
 type labelStat struct {
-	ID          string
-	Name        string
-	Category    string
-	Count       uint64
-	LastSeen    int64
-	Evidence    string
-	Verified    bool   // from rule.GroundTruth.Verified
-	SubCategory string // set when behavioural detector fired
-	Bytes       uint64 // total bytes attributed to this label
+	ID           string
+	Name         string
+	Category     string
+	Count        uint64
+	LastSeen     int64
+	Evidence     string
+	verifiedHits uint64 // 推断命中计入 Count 与字节，不计入高置信度门槛。
+	SubCategory  string // set when behavioural detector fired
+	Bytes        uint64 // total bytes attributed to this label
 	// rc30.4: split byte counters per direction so the history sampler can
 	// emit tx/rx deltas per (client, app). Bytes == TxBytes + RxBytes is an
 	// invariant maintained by bumpLabelWithBytes.
@@ -1398,7 +1397,7 @@ func bumpLabelWithBytes(m map[string]*labelStat, id, name, category, evidence st
 	}
 	st := m[id]
 	if st == nil {
-		st = &labelStat{ID: id, Name: name, Category: category, Verified: verified}
+		st = &labelStat{ID: id, Name: name, Category: category}
 		m[id] = st
 	}
 	st.Count++
@@ -1407,7 +1406,7 @@ func bumpLabelWithBytes(m map[string]*labelStat, id, name, category, evidence st
 		st.Evidence = evidence
 	}
 	if verified {
-		st.Verified = true
+		st.verifiedHits++
 	}
 	if subKey != "" {
 		st.SubCategory = subKey
@@ -1510,10 +1509,10 @@ func topFingerprints(m map[string]*fpStat, n int) []FingerprintCount {
 // confidenceFor returns "high"/"medium"/"low" per label, based on ground-truth
 // + observed evidence count. This is read by WebUI for badge rendering.
 func confidenceFor(st *labelStat) string {
-	if st.Verified && st.Count >= 5 {
+	if st.verifiedHits >= 5 {
 		return "high"
 	}
-	if st.Verified || st.Count >= 20 {
+	if st.verifiedHits > 0 || st.Count >= 20 {
 		return "medium"
 	}
 	return "low"

@@ -47,6 +47,7 @@ type tcIngressFilter struct {
 	redirect                  int
 	hncBPF                    bool
 	police, drop              bool
+	policeIndex               uint32
 	rate                      uint64 // 字节/秒
 	source, destination       string
 	selector                  string // u32 固定偏移键，含掩码、值和偏移，用于批次归属与回读。
@@ -65,6 +66,7 @@ func (f *tcIngressFilter) parsePolice(data []byte) bool {
 		return false
 	}
 	f.police = true
+	f.policeIndex = binary.LittleEndian.Uint32(tbf)
 	f.drop = binary.LittleEndian.Uint32(tbf[4:]) == 2 // TC_ACT_SHOT
 	f.rate = uint64(binary.LittleEndian.Uint32(tbf[28:]))
 	if rate64 := attrs[8]; len(rate64) == 8 {

@@ -68,6 +68,8 @@ func TestWebUIBandwidthContract(t *testing.T) {
 			write("run/tc_qos_fallback", "root_htb ap0 11\n")
 		case "qos":
 			write("run/tc_qos_fallback", "root_htb ap0 22\n")
+		case "aqm-override":
+			write("run/tc_leaf_aqm", "off\n")
 		case "qos-cache-fail":
 			path := filepath.Join(dir, "run", "tc_qos_scale")
 			if err := os.Remove(path); err != nil {
@@ -83,7 +85,7 @@ func TestWebUIBandwidthContract(t *testing.T) {
 				if json.Unmarshal([]byte(in.Body), &a) != nil {
 					t.Fatal("invalid action")
 				}
-				if a.Action == "qos_set" {
+				if a.Action == "qos_set" || a.Action == "tc_leaf_aqm_set" {
 					if readHotspotIfaceName(dir) != "ap0" {
 						t.Fatal("unexpected qos_set")
 					}
@@ -154,7 +156,7 @@ async function verify(page,html,call) {
     window.fetch=window.testFetch; window.notices=[];
     window.toast=function(text,tone){ notices.push([text,tone]);return show(...arguments); };
     window.req=function(method,url,body,opt){
-      if(url==='/api/config'||(url==='/api/action' && ['autorate_set','global_shaper_set','qos_set'].includes(body.action)))return fetchReq(method,url,body,opt);
+      if(url==='/api/config'||(url==='/api/action' && ['autorate_set','global_shaper_set','qos_set','tc_leaf_aqm_set'].includes(body.action)))return fetchReq(method,url,body,opt);
       return local(...arguments);
     };
     S.hotspot.active=false; S.hotspot.iface=''; S.caps={tc_htb:true,uplink_supported:true}; S.page='settings'; S.setLv='all';
@@ -249,6 +251,20 @@ async function verify(page,html,call) {
   await choose('scale',75);await choose('mode','precise');await refresh();await current('precise',75,true);
   await choose('scale',100);await refresh();await current('precise',100,true);
   await call('qos-cache-fail');await choose('scale',85,true);await refresh();await current('precise',85,true);
+  const aqm=page.locator('[data-seg="aqm-mode"]');
+  for(const mode of ['off','on']){
+    if(mode==='on')await call('aqm-override');
+    const n=writes.length,completed=page.waitForResponse(r=>r.url()===base+'/api/action');
+    await aqm.locator('[data-v="'+mode+'"]').tap();
+    await completed;await page.waitForFunction(()=>!aqmSaving);
+    assert.equal(writes.length,n+1);assert.equal(writes.at(-1).action,'tc_leaf_aqm_set');
+    assert.equal(JSON.parse((await call('read')).rules).tc_leaf_aqm,mode);
+    assert.equal(await aqm.locator('.on').getAttribute('data-v'),mode);
+    assert.match(await page.evaluate(()=>notices.at(-1)[0]),mode==='on'?/运行时覆盖仍为关/:/下次应用设备限速/);
+    await refresh();assert.equal(await aqm.locator('.on').getAttribute('data-v'),mode);
+    if(mode==='on')assert.match(await page.locator('#aqm-row').innerText(),/运行时覆盖为关/);
+  }
+  console.log('PASS 默认队列配置、重启后读回及运行时覆盖提示');
   assert.deepEqual(errors,[]);
   console.log('PASS HTB 标记代次、模式默认、手动比例保持、恢复 100%、缓存失败与重启回读，页面 GET',reads,'POST',writes.length);
 }

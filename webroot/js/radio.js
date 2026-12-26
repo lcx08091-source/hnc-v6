@@ -408,8 +408,8 @@
       available = p.cards.slots.filter(function (s) {
         return s.known && (s.nr || s.lte) && s.can_probe === true;
       }).map(function (s) { return s.slot; });
-      if (last && known(last) && !last.token && ['restored','conflict'].indexOf(last.state) >= 0 &&
-          Object.prototype.hasOwnProperty.call(labels, last.family) && typeof last.detail === 'string') {
+      if (validExternalEnd(last) || (last && known(last) && !last.token && ['restored','conflict'].indexOf(last.state) >= 0 &&
+          Object.prototype.hasOwnProperty.call(labels, last.family) && typeof last.detail === 'string')) {
         recent = '上次试用 · ' + card(last.slot) + ' · ' + labels[last.family] + '。' + last.detail;
       }
       if (!available.length && !recent) return;
@@ -858,6 +858,14 @@
       check.onchange = section.ontoggle = sync;
       sync();
     }
+    // 停止本机恢复只记录结果，不代表已解锁。结束回执和后续读回均不应携带操作凭据。
+    function validExternalEnd(v) {
+      return v && v.state === 'ended_external' && v.backend === 'qmi' && validSlot(v.slot) &&
+        (v.family === 'nr_channel' || v.family === 'nr_pci') && typeof v.detail === 'string' && v.detail.trim() &&
+        Object.keys(v).every(function (key) {
+          return ['state','backend','slot','family','detail'].indexOf(key) >= 0;
+        });
+    }
     function finishExternal() {
       var prior = active, section = $('#radio-lock-external'), check = $('#radio-lock-external-check');
       if (!canFinishExternal(prior) || !section || !section.open || !check || !check.checked ||
@@ -873,8 +881,7 @@
       env.post('lock', {op:'finish_external',token:prior.external_review}, {maxTime:36,timeout:39000}).then(function (r) {
         if (!live()) return;
         var v = r && r.lock;
-        if (!v || r.ok !== true || v.state !== 'ended_external' || v.token || v.external_review || v.notice ||
-            typeof v.detail !== 'string' || !v.detail.trim()) invalid();
+        if (!validExternalEnd(v) || r.ok !== true || v.slot !== prior.slot || v.family !== prior.family) invalid();
         reset();
         env.invalidate(false, v.detail);
       }).catch(function (e) {
@@ -891,7 +898,7 @@
         }
       }).then(function () { if (!env.closed()) env.end(); });
     }
-    function result(v) {
+    function result(v, stateRead) {
       clearTimeout(sampleExpiry); clearInterval(timer); measured = active = offer = intent = null;
       if (v && v.state === 'unconfirmed') { showNotice(v, true); return; }
       if (!v || typeof v.detail !== 'string') invalid();
@@ -920,7 +927,8 @@
         }
         return;
       }
-      if (['idle','unavailable','conflict','restored'].indexOf(v.state)<0 || v.token) invalid();
+      if (v.token || (['idle','unavailable','conflict','restored'].indexOf(v.state)<0 &&
+          !(stateRead && validExternalEnd(v)))) invalid();
       var canSwitch = v.state === 'unavailable' && v.backend === 'qmi' && validSlot(v.slot);
       if (canSwitch) subscriber = v.slot;
       box.innerHTML = title(known(v) ? heading(v) : '') + note(v.detail || '当前没有待恢复的试用。') +
@@ -969,8 +977,8 @@
             op === 'restore' && !refused && r.lock.state !== 'restored') invalid();
         if (refused) {
           if (typeof r.lock.detail !== 'string' || r.lock.state === 'ready') invalid();
-          result(Object.assign({}, r.lock, {detail:'刚才正在核对，' + refused + '。' + r.lock.detail}));
-        } else result(r.lock);
+          result(Object.assign({}, r.lock, {detail:'刚才正在核对，' + refused + '。' + r.lock.detail}), true);
+        } else result(r.lock, op === 'state');
       }).catch(failure).then(function () { if (!env.closed()) env.end(); });
     }
     function click(b, trusted) {

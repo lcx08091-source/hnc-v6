@@ -2,6 +2,8 @@ package main
 
 import (
 	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"log"
@@ -18,9 +20,35 @@ func validQuotaSize(day, month float64) bool {
 	return valid(day, 1e6) && valid(month, 1e7) && (day > 0 || month > 0)
 }
 
+// 旧版允许省略字段，但已写入的计数、限速或开关不能以 null 代替。
+// 保持旧的大小写兼容，同时拒绝映射到同一字段的重复值。
+func requirePolicyValue[T any](d *jsontext.Decoder, _ *T) error {
+	if d.PeekKind() == 'n' {
+		return errors.New("策略数值或开关缺失")
+	}
+	return errors.ErrUnsupported
+}
+
+var policyValues = jsonv2.JoinUnmarshalers(
+	jsonv2.UnmarshalFromFunc(requirePolicyValue[float64]),
+	jsonv2.UnmarshalFromFunc(requirePolicyValue[int]),
+	jsonv2.UnmarshalFromFunc(requirePolicyValue[int64]),
+	jsonv2.UnmarshalFromFunc(requirePolicyValue[uint64]),
+	jsonv2.UnmarshalFromFunc(requirePolicyValue[bool]),
+)
+
+var policyJSON = jsonv2.JoinOptions(
+	jsonv2.MatchCaseInsensitiveNames(true), json.MatchCaseSensitiveDelimiter(true),
+	jsonv2.WithUnmarshalers(policyValues),
+)
+
+var scheduleJSON = jsonv2.JoinOptions(policyJSON, jsonv2.RejectUnknownMembers(true),
+	jsonv2.WithUnmarshalers(jsonv2.JoinUnmarshalers(policyValues, jsonv2.UnmarshalFromFunc(requirePolicyValue[[]int]))),
+)
+
 func decodePolicyFile(raw []byte) (map[string]*devicePolicy, error) {
 	var pf policyFile
-	if err := json.Unmarshal(raw, &pf); err != nil {
+	if err := jsonv2.Unmarshal(raw, &pf, policyJSON); err != nil {
 		return nil, err
 	}
 	if pf.Version < 0 || pf.Version > 1 || pf.Devices == nil {
@@ -52,7 +80,7 @@ func decodePolicyFile(raw []byte) (map[string]*devicePolicy, error) {
 
 func decodePolicyState(raw []byte) (ctlStateFile, error) {
 	var sf ctlStateFile
-	if err := json.Unmarshal(raw, &sf); err != nil {
+	if err := jsonv2.Unmarshal(raw, &sf, policyJSON); err != nil {
 		return sf, err
 	}
 	if sf.Version < 0 || sf.Version > 1 || sf.Devices == nil {
@@ -64,6 +92,9 @@ func decodePolicyState(raw []byte) (ctlStateFile, error) {
 	for mac, s := range sf.Devices {
 		if s == nil || !macRE.MatchString(mac) {
 			return sf, fmt.Errorf("invalid device state %q", mac)
+		}
+		if s.Usage.PrevRx < 0 || s.Usage.PrevTx < 0 || s.Usage.HistMonthTx > ^uint64(0)-s.Usage.HistMonthRx {
+			return sf, fmt.Errorf("invalid counter state for %s", mac)
 		}
 		valid := func(k int) bool { return k == 0 || k >= minRateKbit && k <= maxRateKbit }
 		if !valid(s.Base.DownKbit) || !valid(s.Base.UpKbit) || !valid(s.LastTargetUpKbit) {

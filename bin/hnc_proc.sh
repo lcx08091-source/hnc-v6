@@ -112,7 +112,7 @@ hnc_protect_daemon() {
 }
 
 # prune_duplicate_hotspotd: hotspotd 只留一个(rc17: 手动重启服务 / 看门狗竞态会留下两个)。
-# 留 pidfile 指的那个(活着且确是 hotspotd), 否则留第一个并修 pidfile;
+# 留 pidfile 指的那个(活着且确是 hotspotd), 否则留第一个，PID 锁只由 C 端写入;
 # 其余 kill -9。调用方提供 $RUN 与 log()。
 prune_duplicate_hotspotd() {
     local keep p seen _d _all="" _proot="${HNC_PROC_ROOT:-/proc}"
@@ -135,7 +135,6 @@ prune_duplicate_hotspotd() {
         for p in $_all; do
             [ -n "$p" ] && { keep="$p"; break; }
         done
-        [ -n "$keep" ] && echo "$keep" > "$RUN/hotspotd.pid" 2>/dev/null || true
     fi
     seen=0
     for p in $_all; do
@@ -146,6 +145,7 @@ prune_duplicate_hotspotd() {
             seen=1
             continue
         fi
+        pid_matches "$p" hotspotd || continue
         command -v log >/dev/null 2>&1 && log "killing duplicate hotspotd pid=$p keep=$keep"
         kill -9 "$p" 2>/dev/null || true
     done
@@ -153,68 +153,44 @@ prune_duplicate_hotspotd() {
 
 # 暂停清理与控制器共用同一套进程身份校验，防止只停掉一个就误报全停。
 hnc_is_service_sh_pid() {
-    local _sp="$1" _proot="${HNC_PROC_ROOT:-/proc}" _comm="" _a0="" _a1=""
-    case "$_sp" in ''|*[!0-9]*|0|1) return 1 ;; esac
-    [ "$_sp" = "$$" ] && return 1
-    [ -n "${PPID:-}" ] && [ "$_sp" = "$PPID" ] && return 1
-    [ -r "$_proot/$_sp/cmdline" ] || return 1
-    if [ -r "$_proot/$_sp/comm" ]; then
-        _comm=$(tr -d '\r\n' < "$_proot/$_sp/comm" 2>/dev/null)
-        case "$_comm" in
-            ""|sh|mksh|ash|dash|busybox|toybox|service.sh) ;;
-            *) return 1 ;;
-        esac
-    fi
-    _a0=$(tr '\000' '\n' < "$_proot/$_sp/cmdline" 2>/dev/null | sed -n '1p')
-    _a1=$(tr '\000' '\n' < "$_proot/$_sp/cmdline" 2>/dev/null | sed -n '2p')
-    case "$_a0" in
-        */hotspot_net_ctl/service.sh|*/hotspot_network_control/service.sh|/data/adb/hnc/service.sh|"$HNC_DIR/service.sh")
-            return 0
-            ;;
-    esac
-    case "${_a0##*/}" in
-        sh|mksh|ash|dash|busybox|toybox)
-            [ "$_a1" = "-c" ] && return 1
-            case "$_a1" in
-                */hotspot_net_ctl/service.sh|*/hotspot_network_control/service.sh|/data/adb/hnc/service.sh|"$HNC_DIR/service.sh")
-                    return 0
-                    ;;
-            esac
-            ;;
-    esac
-    return 1
+    hnc_is_script_pid "$1" service.sh "${2:-${HNC_PROC_ROOT:-/proc}}" "${3:-${HNC_DIR:-/data/local/hnc}}"
 }
 
 hnc_is_script_pid() {
-    local _sp="$1" _rel="$2" _proot="${HNC_PROC_ROOT:-/proc}" _bn _comm="" _a0="" _a1=""
-    case "$_sp" in ''|*[!0-9]*|0|1) return 1 ;; esac
+    local _sp="$1" _rel="$2" _proot="${3:-${HNC_PROC_ROOT:-/proc}}" _root="${4:-${HNC_DIR:-/data/local/hnc}}"
+    local _bn _comm="" _a0="" _a1="" _a2="" _script
+    case "$_sp" in ''|*[!0-9]*|0*|1) return 1 ;; esac
     [ "$_sp" = "$$" ] && return 1
     [ -n "${PPID:-}" ] && [ "$_sp" = "$PPID" ] && return 1
     [ -n "$_rel" ] && [ -r "$_proot/$_sp/cmdline" ] || return 1
     _bn="${_rel##*/}"
     if [ -r "$_proot/$_sp/comm" ]; then
-        _comm=$(tr -d '\r\n' < "$_proot/$_sp/comm" 2>/dev/null)
+        IFS= read -r _comm < "$_proot/$_sp/comm" 2>/dev/null || true
+        _comm="${_comm%"${_HNC_PROC_CR:-}"}"
         case "$_comm" in
             ""|sh|mksh|ash|dash|busybox|toybox|"$_bn") ;;
             *) return 1 ;;
         esac
     fi
-    _a0=$(tr '\000' '\n' < "$_proot/$_sp/cmdline" 2>/dev/null | sed -n '1p')
-    _a1=$(tr '\000' '\n' < "$_proot/$_sp/cmdline" 2>/dev/null | sed -n '2p')
-    case "$_a0" in
-        "$HNC_DIR/$_rel"|"/data/local/hnc/$_rel"|*/hotspot_net_ctl/"$_rel"|*/hotspot_network_control/"$_rel"|/data/adb/hnc/"$_rel")
-            return 0
-            ;;
-    esac
+    # 仅读取一次 cmdline。把参数内部的换行转成非分隔符，以免把同一参数拆成两项。
+    {
+        IFS= read -r _a0
+        IFS= read -r _a1 || true
+        IFS= read -r _a2 || true
+    } <<EOF
+$(tr '\000\n' '\n\001' < "$_proot/$_sp/cmdline" 2>/dev/null | head -n 3)
+EOF
+    # 仅显式的多调用程序解释器可取第三项。sh -c、cat 和其他命令的参数不算脚本。
     case "${_a0##*/}" in
-        sh|mksh|ash|dash|busybox|toybox)
-            [ "$_a1" = "-c" ] && return 1
-            case "$_a1" in
-                "$HNC_DIR/$_rel"|"/data/local/hnc/$_rel"|*/hotspot_net_ctl/"$_rel"|*/hotspot_network_control/"$_rel"|/data/adb/hnc/"$_rel")
-                    return 0
-                    ;;
-            esac
-            ;;
+        busybox|toybox)
+            case "$_a1" in sh|ash) _script=$_a2 ;; *) return 1 ;; esac ;;
+        sh|mksh|ash|dash) _script=$_a1 ;;
+        *) _script=$_a0 ;;
+    esac
+    case "$_script" in
+        "$_root/$_rel"|*/hotspot_net_ctl/"$_rel"|*/hotspot_network_control/"$_rel"|/data/adb/hnc/"$_rel")
+            return 0 ;;
+        "/data/local/hnc/$_rel") [ "$_rel" != service.sh ] && return 0 ;;
     esac
     return 1
 }
