@@ -254,6 +254,12 @@ RC3 对没有逐行 `last_seen` 的旧设备表使用 90 秒在线窗口。文�
 | `cleanup_rules` | — | — | `cleanup.sh rules`(60s 超时) | 无 detail |
 | `cleanup_offline_confirmed` | 必传 `targets`、`revision`，可选 `include_rules` | 见下文 | 仅勾选撤销时逐台调用 `./bin/cleanup_offline_devices.sh` | 检查 `ok`、`status`、`steps.cleanup` 和 `detail` |
 
+**封锁与解封中断**
+
+RC4 为 `bl_add` 和 `bl_del` 设置 90 秒 HTTP 响应时限。脚本回退每次最多执行 20 秒。若脚本超时、被取消或意外终止，后端最多发起一次本机 `bl_reconcile`，重新取得规则锁，以当时的持久名单为准核对这台设备。这个内部子命令不对 HTTP 开放。中断处理不会重新提交用户的封锁或解封请求。
+
+中断响应为 HTTP 500、`ok=false`、`status=partial`。仅当校正脚本有匹配回执且存储和所需协议栈均核实后，`steps.reconciliation=verified`。此时 `rules`、`v4_block`、`v6_block` 与说明描述复查结果。原操作可能停在保存前，也可能已经保存，不得将复查结果解释为原操作成功。其余情况 `steps.reconciliation=unknown`，请核对实际状态，勿盲目重复提交。未能启动校正或进程整体停止时，也不能承诺已恢复。
+
 **弱网和低延迟的超时与恢复**
 
 RC3 对上述三个操作保留 120 秒 HTTP 写入时限。取得操作锁后，命令阶段共用 96 秒。弱网首次下发单步至多 45 秒。新分配设备标记、需要预留 SQM 恢复或只清除弱网参数时，单步至多 35 秒。补偿前扣除 SQM 等后续步骤需要的时间，按剩余时间为恢复预留 20–40 秒。普通单步和后台逐口重放的单次队列命令仍为 20 秒。若剩余时间不够完整执行并回收下一条命令，就停止派发。收到 `tc_busy` 或请求超时时应先读回设备、规则和状态，不自动重复发送。
