@@ -1,5 +1,23 @@
 # HNC v6.3.0 开发与验收记录
 
+## RC4 · 当前小区与撤销结果
+
+以 `dev@760237bd` 为基线。工作分支 `codex/radio-rc4`，目标 `v6.3.0-rc.4`（`6029304`）。稳定通道不变。参见[真机流程和恢复](ANDROID-v6.3.0.md)、[系统能力](../COMPATIBILITY.md)和[接口](API.md#本机功能-v630-rc4)。
+
+| 情况 | 本轮处理 | 验证边界 |
+|---|---|---|
+| GT7 Pro 的 5G 注册与服务标志冲突 | 在数据连接、注册、分组数据域、服务频点、PCI、间隔及频段独立符合时接受已复现的标志组合。换卡或同频换 PCI 也要重新测量 | 用户 V7.3.1 与 V7.4 回执。候选包需真机复测 |
+| 5G 原锁只有回执 | 仅允许本机当前小区短试，要求单独确认。试用写入前后复核，撤销前必须再匹配目标。两次只回执时保留提醒 | 独立脚本 V7.4 确认两类目标。不能确认解锁或持续驻留 |
+| 撤销后服务重启丢失警示 | 原恢复文件原子替换为无目标的本机提醒，本机独立核对后才可关闭 | Go 故障注入与浏览器联调，包含旧凭据、迟到回执和重复点击 |
+| 撤销回执丢失后恢复记录长期滞留 | 自动复核用尽且仅回执原状态两读一致时，可在独立核对解除后本机结束。关停前复读，不发命令。正常试用和已知残留不能使用此入口 | 模拟失去回执后跨服务重启复现，另测旧凭据、通话、换卡、第二次 GET 改变及远程拒绝 |
+| 回滚反复停掉本机核对界面 | 未处理记录存在时，保留正常监听的原版 HTTP 服务。显式暂停先检查本机健康，真正停机后仍需恢复核验 | 旧实现中守护程序可用与缺失两种自动回滚、手动暂停均复现。修复后用 Dash 和 BusyBox ash 隔离通过 |
+| 试用期间外部工具接管 | 发送前在同一客户端再查策略。见到其他目标后不因原数值再次出现而恢复写权限 | 隔离内核中模拟基带及 Go 时序测试，不代表真实调制解调器 |
+| 4G 单频点 | 按系统选网表判断可恢复性。对超宽表、部分高通缺少其他已允许制式与 DCS1800 回写风险给出原因 | [Android 接口](https://android.googlesource.com/platform/hardware/interfaces/+/refs/tags/android-16.0.0_r1/radio/aidl/android/hardware/radio/network/IRadioNetwork.aidl)和[社区兼容记录](https://github.com/btsearch/bunnylock/blob/016d3404dd97572c0d77e31bc719347025da9390/modem/src/main/java/dev/ririxi/bunnylock/backend/HalLocks.kt)。GT7 Pro 原表超宽，未试写 |
+| Apple 更新公告 | 仅本机面板依据已有系统标签合并提示，不发起探测、不读取系统版本、不向设备推送 | [Apple 公告](https://support.apple.com/en-us/150283)与 [CVE 记录](https://www.cve.org/CVERecord?id=CVE-2026-114015)。实际安装状态由设备所有者确认 |
+
+
+**单独 4G 频点的边界**　查阅了 Android [11 HIDL](https://android.googlesource.com/platform/hardware/interfaces/+/refs/tags/android-11.0.0_r1/radio/1.1/types.hal)、[13](https://android.googlesource.com/platform/hardware/interfaces/+/refs/tags/android-13.0.0_r1/radio/aidl/android/hardware/radio/network/RadioAccessSpecifier.aidl)、[16](https://android.googlesource.com/platform/hardware/interfaces/+/refs/tags/android-16.0.0_r1/radio/aidl/android/hardware/radio/network/RadioAccessSpecifier.aidl)、[17 AIDL](https://android.googlesource.com/platform/hardware/interfaces/+/refs/tags/android-17.0.0_r1/radio/aidl/android/hardware/radio/network/RadioAccessSpecifier.aidl) 的规范。单个指定项最多 8 个频段，信道数另计。设置范围会影响基带后台搜索。可完整还原的表才提供单 EARFCN，其他制式随原表保留。GT7 Pro 两行超限，未找到可证明无损的拆行、合并或清空替代办法。当前[高通 LTE 组合接口](https://github.com/btsearch/bunnylock/blob/016d3404dd97572c0d77e31bc719347025da9390/modem/src/main/java/dev/ririxi/bunnylock/backend/qualcomm/Qualcomm.kt)以频点和 PCI 为一组。不能假定 0 或特殊数值是通配符。
+
 ## RC3 · 选频段和本次读数
 
 基线 `dev@7b9d20b0`，工作分支 `codex/radio-rc3`。Dev 目标 `v6.3.0-rc.3`（`6029303`）。用户报告 GT7 Pro 已成功切换 4G / 5G，未提供频段试用与还原回执。当前环境没有这台手机。保留 RC2 的选网通道和单一恢复记录，不凭硬件清单或成功回执授予小区解锁能力。
