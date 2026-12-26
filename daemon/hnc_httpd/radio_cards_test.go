@@ -103,7 +103,7 @@ func TestRadioCardsLocalAPI(t *testing.T) {
 		t.Helper()
 		w := featureResponse630(h, notifReq621("POST", path, body))
 		raw := w.Body.String()
-		if w.Code != code || strings.Contains(raw, p.ids[0]) || strings.Contains(raw, p.ids[1]) || strings.Contains(raw, "790535") {
+		if w.Code != code || strings.Contains(raw, p.ids[0]) || strings.Contains(raw, p.ids[1]) || strings.Contains(radioChallengeField.ReplaceAllString(raw, ""), "790535") {
 			t.Fatalf("HTTP %d, private frame in result or unexpected status: %s", w.Code, raw)
 		}
 		var v struct {

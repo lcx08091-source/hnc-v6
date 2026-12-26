@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -245,6 +246,40 @@ func (r *lockRig) server() *server {
 
 const lockPath = "/api/radio/lock"
 
+// The wire format uses independent 128-bit challenges. Their hexadecimal
+// text can contain a fixture's decimal channel by coincidence. Exclude only
+// well-formed challenges in the four fields that actually carry them.
+var radioChallengeField = regexp.MustCompile(`"(?:token|sample|notice|external_review)":"[0-9a-f]{32}"`)
+
+func radioPrivateResponse(raw string) bool {
+	visible := radioChallengeField.ReplaceAllString(raw, "")
+	for _, v := range []string{"630048", "66536", "790535", strings.Repeat("a", 64), strings.Repeat("1", 64), "Legacy", "UIM", "Profiles", "NRKeys", "RANGES "} {
+		if strings.Contains(visible, v) {
+			return true
+		}
+	}
+	lower := strings.ToLower(raw)
+	return strings.Contains(lower, `"pci"`) || strings.Contains(lower, `"channel"`)
+}
+
+func TestRadioResponsePrivacy(t *testing.T) {
+	collision := "a66536b630048c790535" + strings.Repeat("e", 12)
+	for _, name := range []string{"token", "notice", "sample", "external_review"} {
+		base := fmt.Sprintf(`"%s":%q`, name, collision)
+		if radioPrivateResponse("{" + base + "}") {
+			t.Fatal("random challenge mistaken for radio data", name)
+		}
+		for _, leak := range []string{`"detail":"band 66536"`, `"other":630048`, `"PCI":0`, `"Channel":1`, `"mask":"790535"`, `"detail":"` + collision + `"`} {
+			if !radioPrivateResponse("{" + base + "," + leak + "}") {
+				t.Fatal("missed exposed field", name, leak)
+			}
+		}
+	}
+	if !radioPrivateResponse(`{"token":"66536"}`) {
+		t.Fatal("short numeric field mistaken for an opaque challenge")
+	}
+}
+
 func lockPost(t *testing.T, h http.Handler, body string, code int) radioLockStatus {
 	t.Helper()
 	w := featureResponse630(h, notifReq621("POST", lockPath, body))
@@ -252,10 +287,8 @@ func lockPost(t *testing.T, h http.Handler, body string, code int) radioLockStat
 	if code != w.Code {
 		t.Fatalf("unexpected HTTP %d wanted %d: %s", w.Code, code, raw)
 	}
-	for _, v := range []string{"630048", "66536", "\"pci\"", "\"channel\"", "790535", strings.Repeat("a", 64), strings.Repeat("1", 64), "Legacy", "UIM", "Profiles", "NRKeys", "RANGES "} {
-		if strings.Contains(raw, v) {
-			t.Fatal("private pipe data in WebUI response")
-		}
+	if radioPrivateResponse(raw) {
+		t.Fatal("private pipe data in WebUI response")
 	}
 	var v struct {
 		Lock radioLockStatus `json:"lock"`
