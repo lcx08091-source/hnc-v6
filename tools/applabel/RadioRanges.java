@@ -35,7 +35,12 @@ final class RadioRanges {
         final int[] bands, channels;
 
         Row(RadioAccessSpecifier spec, String error) throws Stop {
-            bands = normalized(spec.getBands(), MAX_BANDS, 1, error);
+            int[] reported = spec.getBands();
+            // A wide service result cannot be replayed within HAL limits.
+            // Keep caller-supplied oversize rows INVALID and never truncate.
+            if ("UNSUPPORTED".equals(error) && reported != null && reported.length > MAX_BANDS)
+                throw new Stop("RANGE_WIDE");
+            bands = normalized(reported, MAX_BANDS, 1, error);
             int[] ch = spec.getChannels();
             channels = ch == null ? new int[0] : normalized(ch, MAX_CHANNELS, 0, error);
         }

@@ -178,10 +178,10 @@ func (c *radioTrialController) androidCards(parent context.Context, line string)
 		}
 		switch reason {
 		case "LOCATION_OFF":
-			if line == "RF_MAP" {
+			if line == "RF_MAP" || line == "SERVING_MAP" {
 				return reason
 			}
-		case "DENIED", "CALL", "LOCKED", "LEGACY", "UNAVAILABLE", "AMBIGUOUS", "CHANGED", "MASK_INVALID", "UNSUPPORTED", "VOLATILE", "INVALID", "REJECTED", "TOPOLOGY", "TIMEOUT", "EMPTY", "RANGE_STATE", "RANGE_FRAMEWORK":
+		case "DENIED", "CALL", "LOCKED", "LEGACY", "UNAVAILABLE", "AMBIGUOUS", "CHANGED", "MASK_INVALID", "UNSUPPORTED", "VOLATILE", "INVALID", "REJECTED", "TOPOLOGY", "TIMEOUT", "EMPTY", "RANGE_WIDE", "RANGE_STATE", "RANGE_FRAMEWORK":
 			return out
 		}
 	}
@@ -193,7 +193,7 @@ func (c *radioTrialController) androidCards(parent context.Context, line string)
 // The unprefixed cases are fixed validation replies from older helpers.
 func cardNotSent(code string) bool {
 	switch code {
-	case "CALL", "LOCKED", "AMBIGUOUS", "CHANGED", "MASK_INVALID", "VOLATILE", "EMPTY", "INVALID", "RANGE_STATE", "RANGE_FRAMEWORK":
+	case "CALL", "LOCKED", "AMBIGUOUS", "CHANGED", "MASK_INVALID", "VOLATILE", "EMPTY", "INVALID", "RANGE_WIDE", "RANGE_STATE", "RANGE_FRAMEWORK":
 		return true
 	}
 	return strings.HasPrefix(code, "NOT_SENT ")
@@ -217,6 +217,8 @@ func cardReason(code string) string {
 		return "卡槽与订阅未能双向核对，请检查 SIM 状态。"
 	case "VOLATILE", "CHANGED":
 		return "卡槽或偏好已变化，请刷新后重新选择。"
+	case "RANGE_WIDE":
+		return "系统选网表单行超过 8 个频段，无法保证完整还原。已停用系统单频点试用，可另查高通频点与 PCI 组合。"
 	case "RANGE_STATE":
 		return "电话服务未能从基带取得选网范围，未确认原设置。"
 	case "RANGE_FRAMEWORK":
