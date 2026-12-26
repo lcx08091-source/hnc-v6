@@ -910,9 +910,9 @@ function groupAlertsForSheet(list) {
 // A built-in patch bulletin, independent of the server alert log. Use
 // only an aggregate of existing OS labels. Never request device data,
 // compare versions, single out a client or forward a local reminder.
-var updateNoticeKey = 'hnc.notice.CVE-2026-114015';
+var updateNoticeKey = 'hnc.notice.CVE-2026-114015', updateNoticeClosed = false;
 function showUpdateNotice() {
-  if (!IS_LOCAL || window.__HNC_MOCK_PREVIEW__ || !S.connected || S.logoutNotice ||
+  if (updateNoticeClosed || !IS_LOCAL || window.__HNC_MOCK_PREVIEW__ || !S.connected || S.logoutNotice ||
       !S.devLoaded || S.devicesStale || S.hotspot.active !== true ||
       LS.get(updateNoticeKey, '') === 'seen') return false;
   return S.devices.some(function (d) {
@@ -980,10 +980,15 @@ function renderAlertsSheet(keep) {
       });
     };
     $('#al-hide-update').onclick = function () {
+      // LS can fall back to memory in private WebViews. Acknowledge
+      // persistent dismissal only when storage can return the marker.
+      updateNoticeClosed = true;
       LS.set(updateNoticeKey, 'seen');
+      var saved = false;
+      try { saved = localStorage.getItem(updateNoticeKey) === 'seen'; } catch (_) { /* session only */ }
       paintUpdateNotice();
       if ($('#al-update')) renderAlertsSheet(true);
-      toast('本机不再提醒此条公告');
+      toast(saved ? '本机不再提醒此条公告' : '仅本次关闭，存储不可用');
     };
   }
   var all = $('#al-all'); if (all) all.onclick = function () { api.action('alert_dismiss_all', {}).then(function () { toast('已全部标为已读'); return loadAlerts(); }).catch(function (e) { toast(errText(e), 'err'); }); };

@@ -7,7 +7,7 @@ const { chromium } = require('playwright');
 const fs = require('node:fs'), os = require('node:os'), path = require('node:path');
 const pausePreview = require('./preview_idle.cjs');
 
-async function check(page, html) {
+async function check(page, html, readOnlyStorage = false) {
   const errors = [], origin = 'http://localhost/';
   page.setDefaultTimeout(5000);
   page.on('pageerror', e => errors.push(e.message));
@@ -61,6 +61,23 @@ async function check(page, html) {
   });
   assert.deepEqual(checks,[false,false,false,false,false,false,false,false,true,false,false,false,true,false,true]);
   const patch = page.locator('#al-update'), dot = page.locator('#bell-update');
+  if (readOnlyStorage) {
+    await page.evaluate(() => {
+      Storage.prototype.setItem = () => {throw new DOMException('Quota','QuotaExceededError');};
+      window.copyToast = [];
+      toast = msg => copyToast.push(msg);
+    });
+    await page.locator('#bell').tap();
+    await page.locator('#al-hide-update').tap();
+    const result = await page.evaluate(() => {
+      syntheticList();
+      return [showUpdateNotice(),localStorage.getItem(updateNoticeKey),copyToast.at(-1)];
+    });
+    assert.deepEqual(result,[false,null,'仅本次关闭，存储不可用']);
+    assert(!await patch.count() && !await dot.isVisible());
+    assert.deepEqual(errors,[]);
+    return;
+  }
   await dot.waitFor({state:'visible'});
   await page.locator('#bell').tap();
   await patch.waitFor({state:'visible'});
@@ -118,6 +135,7 @@ async function check(page, html) {
     browser=await chromium.launch({executablePath:process.env.CHROMIUM_PATH,headless:true,args:['--no-sandbox']});
     const page=await browser.newPage({viewport:{width:320,height:680},isMobile:true,hasTouch:true});
     await check(page,html);
+    await check(await browser.newPage({viewport:{width:320,height:680},isMobile:true,hasTouch:true}),html,true);
     console.log('PASS 本机补丁提醒，远程、过期、模拟与品牌猜测不触发，未读数独立，复制和关闭没有请求，五种外观双色');
   } finally {
     if(browser) await browser.close();
