@@ -25,7 +25,7 @@ func waitLockReadback(ctx context.Context) bool {
 
 type lockObservation struct {
 	snapshot                        *qmibands.ControlSnapshot
-	emptyNR                         bool
+	emptyNR, replaced               bool
 	route                           qmibands.DataRoute
 	original, applied, owned, other bool
 	raw                             string // transient, for expected-state comparison inside the HAL helper
@@ -52,7 +52,7 @@ func (c *radioTrialController) observeLock(ctx context.Context, p *radioPending,
 		// A legitimate data handover is not a change of radio policy.
 		base := q.Base
 		base.DataRoute = s.DataRoute
-		if q.AckTrial71 && s.NRKeys[q.Client-1] == "empty" {
+		if q.ExplicitNREmpty(*s) {
 			// A typed empty lock is stronger evidence than a receipt.
 			base.NRAckOnly[q.Client-1] = false
 			base.NRKeys[q.Client-1] = "empty"
@@ -71,21 +71,24 @@ func (c *radioTrialController) observeLock(ctx context.Context, p *radioPending,
 		replaced = !v.original && !v.applied
 	}
 	if replaced && c.trial != nil {
-		// Persist before returning to a caller that may immediately probe
-		// again. A different writer can later choose our exact old target.
-		pending := *c.trial
-		record := *pending.Modem
-		record.Displaced = true
-		pending.Modem = &record
-		c.deadline = time.Time{}
-		if c.save(pending) != nil {
-			c.loadFailed = true
-			v.why = errRadioJournal.Error()
-		} else {
-			v.why = "检测到其他设置已替换本次目标，已停止写入。"
-		}
+		v.why = c.relinquishLock()
 	}
 	return v
+}
+
+// Persist a definite third value before another GET can see the old target
+// again. The daemon and the worker can each be the last observer.
+func (c *radioTrialController) relinquishLock() string {
+	pending := *c.trial
+	record := *pending.Modem
+	record.Displaced = true
+	pending.Modem = &record
+	c.deadline = time.Time{}
+	if c.save(pending) != nil {
+		c.loadFailed = true
+		return errRadioJournal.Error()
+	}
+	return "检测到其他设置已替换本次目标，已停止写入。"
 }
 
 func (c *radioTrialController) lockStatus() radioLockStatus {
@@ -358,6 +361,9 @@ func (c *radioTrialController) restoreLock(manual bool) radioLockStatus {
 		c.uncertainUntil = time.Time{}
 		// Even an ACK timeout may mean that the write took effect.
 		ack, _, _, why := c.sendLock(ctx, &q, &v, nil, "", nil)
+		if v.replaced {
+			return pause(c.relinquishLock())
+		}
 		if ack && q.Modem.QMI != nil && q.Modem.QMI.AckTrial71 {
 			// Do not mutate the already published record through a pointer.
 			proof := *q.Modem

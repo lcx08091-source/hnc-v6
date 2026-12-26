@@ -374,3 +374,40 @@ func TestServingConcurrentPolicy(t *testing.T) {
 		})
 	}
 }
+
+func TestServingReboundDisplacement(t *testing.T) {
+	q := servingQuery(t, 1)
+	p := nrChannelJob(t, q).Plan
+	applied, ok := p.desired()
+	if !ok {
+		t.Fatal("bad plan")
+	}
+	q.Base = applied
+	replacement := func() []*scriptedSocket {
+		s := servingScripts(t, 0, nil)
+		s[4].recvQ[5] = reply(t, "0f01", "1004000100000012090001809d090001000000").recvQ[2]
+		return s
+	}
+	independent := runServingScript(t, ControlJob{Op: "probe"}, replacement(), nil)
+	if !independent.Valid() || independent.Snapshot == nil || !p.Replaced(*independent.Snapshot) {
+		t.Fatal("fixture is not a valid replacement")
+	}
+	m := nrSample(269, 630048, 989, 1)
+	s := servingScripts(t, 1, &m)
+	s[5].recvQ[5] = reply(t, "0f01", "1004000100000012090001209d090001000000").recvQ[2]
+	out := runServingScript(t, ControlJob{Op: "serving", RF: &q}, append(s, replacement()...), nil)
+	if out.State != Ambiguous || out.Serving != nil || out.RF != nil {
+		t.Fatal("worker published a stale reading")
+	}
+	if !out.Valid() || out.Snapshot == nil || !p.Replaced(*out.Snapshot) {
+		t.Fatal("replacement evidence lost after measurement")
+	}
+	// A changed policy on the first pass needs no serving GETs but
+	// must still be checked against the second UIM reading.
+	first := replacement()
+	first[4], first[5] = first[5], first[4]
+	out = runServingScript(t, ControlJob{Op: "serving", RF: &q}, first, nil)
+	if !out.Valid() || out.State != Ambiguous || out.Serving != nil || out.Snapshot == nil || !p.Replaced(*out.Snapshot) {
+		t.Fatal("replacement evidence lost before measurement")
+	}
+}

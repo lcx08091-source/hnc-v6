@@ -471,7 +471,13 @@ public final class RadioCards {
         guard(request);
         if (current.wire.isEmpty()) throw new Stop("EMPTY");
         if (writer == null) return "RANGES " + current.wire;
-        if (!current.wire.equals(request.expectedRange.wire)) throw new Stop("CHANGED");
+        if (!current.wire.equals(request.expectedRange.wire)) {
+            // A third stable table, independently read on the bound
+            // subscription, means a later writer now owns selection.
+            if (request.recovery && !current.wire.equals(request.targetRange.wire))
+                throw new Stop("RANGE_REPLACED");
+            throw new Stop("CHANGED");
+        }
         return writer.send(selected.id, current, request);
     }
 

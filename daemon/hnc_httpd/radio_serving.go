@@ -111,7 +111,13 @@ func (c *radioTrialController) readServing(ctx context.Context, o modemOffer) (*
 	}
 	q := &qmibands.RFQuery{Base: *o.profile, Client: o.client}
 	v := c.modem.run(ctx, qmibands.ControlJob{Op: "serving", RF: q})
-	if !v.Valid() || v.State != qmibands.Observed || v.Serving == nil || ctx.Err() != nil {
+	valid := v.Valid()
+	if p := c.trial; valid && v.Snapshot != nil && p != nil && p.Modem != nil && p.Modem.Current &&
+		p.Modem.QMI != nil && p.Modem.QMI.Client == o.client && p.Modem.QMI.Applied(*o.profile) &&
+		p.Modem.QMI.Replaced(*v.Snapshot) {
+		return nil, c.relinquishLock()
+	}
+	if !valid || v.State != qmibands.Observed || v.Serving == nil || ctx.Err() != nil {
 		return nil, modemProblem(v.State)
 	}
 	if !o.profile.Same(*v.Snapshot) {

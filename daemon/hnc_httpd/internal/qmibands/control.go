@@ -304,6 +304,13 @@ func (p ControlPlan) Original(current ControlSnapshot) bool {
 	return p.Valid() && p.matchesField(current, p.Base, false)
 }
 
+// ExplicitNREmpty accepts a typed unlocked report in place of a bare
+// receipt only on the same modem and subscription map as the baseline.
+func (p ControlPlan) ExplicitNREmpty(s ControlSnapshot) bool {
+	return p.AckTrial71 && p.Valid() && s.Valid() && s.sameDevice(p.Base) &&
+		s.NRKeys[p.Client-1] == "empty" && !s.NRAckOnly[p.Client-1]
+}
+
 // Replaced reports a definite third value of the field HNC changed.
 // Missing capabilities, incomplete GETs, legacy mirror drift, another
 // subscription and a new DDS do not establish another writer.

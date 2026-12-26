@@ -177,6 +177,10 @@ func (c *radioTrialController) androidCards(parent context.Context, line string)
 			return "UNCONFIRMED"
 		}
 		switch reason {
+		case "RANGE_REPLACED":
+			if refused && strings.HasPrefix(line, "RANGE_RESTORE ") {
+				return out
+			}
 		case "LOCATION_OFF":
 			if line == "RF_MAP" || line == "SERVING_MAP" {
 				return reason

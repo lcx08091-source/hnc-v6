@@ -19,6 +19,25 @@ func (q *RFQuery) Valid() bool {
 	return q != nil && q.Client >= 1 && q.Client <= 2 && q.Base.Valid() && q.Base.UIM[q.Client-1] != 0
 }
 
+// A failed serving check must never return a measurement. Preserve a
+// freshly validated policy privately only when a different occupied lock
+// has replaced the one being verified on the same subscription. The
+// controller must still match its exact journal field before retiring it.
+func (q *RFQuery) replacement(s *ControlSnapshot) *ControlSnapshot {
+	if s == nil || !s.sameDevice(q.Base) {
+		return nil
+	}
+	i := q.Client - 1
+	changed := func(a, b string) bool {
+		return a != b && lockSummary(a) == "occupied" && lockSummary(b) == "occupied"
+	}
+	if changed(s.NRKeys[i], q.Base.NRKeys[i]) ||
+		s.LTEFull == q.Base.LTEFull && changed(s.LTEKeys[i], q.Base.LTEKeys[i]) {
+		return s
+	}
+	return nil
+}
+
 // A private pipe protocol, not the WebUI protocol. No op accepts message
 // numbers, TLV tags, device paths, shell text or arbitrary byte strings.
 type ControlJob struct {
@@ -144,7 +163,7 @@ func control(parent context.Context, open func() (transport, error), j ControlJo
 			return ControlResult{State: state(err)}
 		}
 		if after.Snapshot == nil || !after.Snapshot.Same(j.RF.Base) {
-			return ControlResult{State: Ambiguous}
+			return ControlResult{State: Ambiguous, Snapshot: j.RF.replacement(after.Snapshot)}
 		}
 	}
 	return result
@@ -259,7 +278,10 @@ func controlRequest(ctx context.Context, open func() (transport, error), j Contr
 	// sample if the second UIM check fails, even after a successful GET.
 	var observed RFBands
 	var serving ServingCell
-	if j.RF != nil || j.Source74 != nil {
+	// Never measure under an unexpected policy. A replacement still
+	// needs the ordinary second UIM check before it is actionable.
+	changed := j.Op == "serving" && j.RF.replacement(&s) != nil
+	if !changed && (j.RF != nil || j.Source74 != nil) {
 		q := j.RF
 		if j.Source74 != nil {
 			q = &RFQuery{Base: j.Plan.Base, Client: j.Plan.Client}
@@ -309,6 +331,9 @@ func controlRequest(ctx context.Context, open func() (transport, error), j Contr
 		return errMalformed
 	}
 	out.Snapshot = &s
+	if changed {
+		return errAmbiguous
+	}
 	if j.Op == "rf" {
 		out.RF = &observed
 		return nil

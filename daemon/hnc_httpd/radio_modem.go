@@ -446,10 +446,14 @@ func (c *radioTrialController) sendLock(ctx context.Context, p *radioPending, re
 			job.RestoreRoute = restore.route
 		}
 		v := c.modem.run(ctx, job)
-		if v.Valid() && v.State == qmibands.Observed && v.Sent && v.Ack {
+		valid := v.Valid()
+		if valid && v.State == qmibands.Observed && v.Sent && v.Ack {
 			return true, false, false, ""
 		}
-		return false, v.Valid() && v.NotSent, v.Valid() && v.Rejected, modemProblem(v.State)
+		if restore != nil && valid && v.NotSent && v.Snapshot != nil {
+			restore.replaced = q.Replaced(*v.Snapshot)
+		}
+		return false, valid && v.NotSent, valid && v.Rejected, modemProblem(v.State)
 	}
 	op, before, after := "RANGE_SET", p.Modem.Ranges.Before, raw
 	if restore != nil {
@@ -458,6 +462,9 @@ func (c *radioTrialController) sendLock(ctx context.Context, p *radioPending, re
 	answer := c.bridge(ctx, fmt.Sprintf("%s %d %s %s %s", op, p.Slot, p.ID, before, after))
 	if answer == "ACK" {
 		return true, false, false, ""
+	}
+	if restore != nil {
+		restore.replaced = answer == "NOT_SENT RANGE_REPLACED"
 	}
 	return false, cardNotSent(answer), answer == "REJECTED", cardReason(answer)
 }

@@ -493,6 +493,8 @@ def run(tmp):
     check(undo, "ACK", "table=nr", "fault=peerUnavailable", write=restore_trace)
     check(undo, "CHANGED", "table=nr", "firstId=8130")
     check(undo, "CHANGED", "table=normal")
+    check(undo, "RANGE_REPLACED", "table=lte")
+    check(undo, "VOLATILE", "table=nr", "again=lte")
     check(undo, "CALL", "table=nr", "fault=call")
     check(undo, "LOCKED", "table=nr", "fault=profile")
     # A single LTE band can still be narrowed by adding one channel.
