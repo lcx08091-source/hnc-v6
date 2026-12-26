@@ -913,7 +913,7 @@ function groupAlertsForSheet(list) {
 var updateNoticeKey = 'hnc.notice.CVE-2026-114015', updateNoticeClosed = false;
 function showUpdateNotice() {
   if (updateNoticeClosed || !IS_LOCAL || window.__HNC_MOCK_PREVIEW__ || !S.connected || S.logoutNotice ||
-      !S.devLoaded || S.devicesStale || S.hotspot.active !== true ||
+      !S.devLoaded || S.devicesStale || S.rulesStale || S.hotspot.active !== true ||
       LS.get(updateNoticeKey, '') === 'seen') return false;
   return S.devices.some(function (d) {
     var id = d && d.ident;
