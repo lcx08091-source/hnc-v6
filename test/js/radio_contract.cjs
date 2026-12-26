@@ -264,8 +264,22 @@ func TestWebUIRadioContract(t *testing.T) {
 			if c.trial==nil||c.trial.Modem==nil {t.Fatal("no modem trial")}
 			c.deadline=time.Time{}
 			c.monitorLock()
-		case "modemRig","nasLTE","nasNR","nasD7","rfOff","rfMany":
+		case "modemRig","nasLTE","nasNR","nasD7","rfOff","rfMany","servingAck","servingLTE","servingDown","servingOnly","rangeRisk":
 			rig=testModem(t)
+			if in.Op=="servingAck" || in.Op=="servingLTE" || in.Op=="servingOnly" {
+				// Slot 2 uses NAS client 1. Its NR readback is receipt-only.
+				rig.now.NRKeys[0], rig.now.NRAckOnly[0] = "unknown", true
+				if in.Op!="servingLTE" {
+					// No manual expert targets. The band picker must still offer a guided read.
+					rig.now.Profiles[0].Mode[0]=0x40
+					if in.Op=="servingOnly" {rig.now.BandsWrite=false}
+				} else {
+					rig.servingRAT="LTE"
+				}
+				rig.stock=rig.now
+			}
+			if in.Op=="servingDown" {rig.phone.links[1]="DOWN"}
+			if in.Op=="rangeRisk" {rig.ranges[1]="1:1,12:-;2:1,8:-;3:1,3,41:-;6:41,78:-"}
 			if in.Op=="rfOff" {rig.rfGuard="LOCATION_OFF"}
 			if in.Op=="rfMany" {
 				// Synthetic dual-SIM profiles, deliberately different by slot.
@@ -311,7 +325,7 @@ func TestWebUIRadioContract(t *testing.T) {
 		default:
 			t.Fatal("unexpected operation")
 		}
-		if rig!=nil {out["lockWrites"]=len(rig.writes);out["rfReads"]=rig.rfReads}
+		if rig!=nil {out["lockWrites"]=len(rig.writes);out["rfReads"]=rig.rfReads;out["servingReads"]=rig.servingReads}
 		out["changes"], out["nr"], out["trial"] = changes, nr, trial
 		if phone!=nil {
 			out["writes"]=len(phone.writes)
@@ -327,9 +341,9 @@ func TestWebUIRadioContract(t *testing.T) {
 }
 `;
 
-async function verify(page, html, call) {
+async function verify(page, html, call, guided) {
   const base='http://localhost', prefix='/api/radio/', errors=[], events=[];
-  let mode='', remote=false, hold, drop=false;
+  let mode='', remote=false, hold, release, drop=false;
   page.setDefaultTimeout(8000);
   page.on('pageerror',e=>errors.push(String(e)));
   await page.route('**/*',async route=>{
@@ -356,6 +370,17 @@ async function verify(page, html, call) {
       const response=JSON.parse(data.body);
       response.preference.cards.slots[1].token=response.preference.cards.slots[0].token;
       data.body=JSON.stringify(response);
+    }
+    if (event.op==='state' && path===prefix+'preference' && data.status===200) {
+      if (mode==='noticeReadLost') return route.abort();
+      if (['legacyNotice','noNotice','badNotice','noticeMismatch'].includes(mode)) {
+        const response=JSON.parse(data.body), p=response.preference;
+        if (mode==='noticeMismatch') p.slot=1;
+        else if (mode==='badNotice') p.lock.notice='invalid';
+        else delete p.lock.notice;
+        if (mode==='legacyNotice') { p.recent_lock=p.lock; delete p.lock; }
+        data.body=JSON.stringify(response);
+      }
     }
     // Only a primary physical carrier can carry the downlink relation.
     // Exercise the WebUI with a deliberately conflicting service/peer record.
@@ -413,6 +438,14 @@ async function verify(page, html, call) {
       response.lock.seconds=2; // UI clock only, expireLock drives the real controller separately.
       data.body=JSON.stringify(response);
     }
+    if (mode && event.op==='serving' && data.status===200) {
+      const response=JSON.parse(data.body), lock=response.lock;
+      if (mode==='shortSample') lock.seconds=1;
+      if (mode==='wrongSampleSlot') lock.slot=1;
+      if (mode==='missingReceipt') delete lock.receipt_only;
+      if (mode==='leakedSample') lock.channel=630048;
+      data.body=JSON.stringify(response);
+    }
     if (mode==='trialEnd' && event.op==='state') {
       const response=JSON.parse(data.body);
       response.preference.seconds=2;
@@ -453,7 +486,12 @@ async function verify(page, html, call) {
   const latency=page.locator('#radio-latency'), observation=page.locator('#radio-observation');
   const status=page.locator('#radio-status'), entry=page.locator('#sig-radio');
   const button=op=>page.locator('#radio-'+op);
-  const idle=()=>page.locator('#radio-panel[aria-busy="false"]').waitFor();
+  // A real trial performs several timed readbacks. Check the visible
+  // panel on the next frame instead of backing off between locator polls.
+  const idle=()=>page.waitForFunction(()=>{
+    const el=document.querySelector('#radio-panel[aria-busy="false"]');
+    return !!el && el.getClientRects().length>0;
+  });
   const tap=async op=>{await button(op).tap();await idle();};
   const open=async noSignal=>{
     await page.evaluate(empty=>{
@@ -478,6 +516,24 @@ async function verify(page, html, call) {
     assert.doesNotMatch(await panel.textContent(),/TEST_OFFER|TEST_TRIAL|TEST_VERIFY/);
     return events[n];
   };
+  const limits=page.locator('#radio-limits'), family=button('lock-family');
+  const fits=async()=>assert(await limits.evaluate(el=>el.scrollWidth<=el.clientWidth+1 && el.clientWidth>0), 'lock editor overflow');
+  const bands=limits.locator('.radio-bands button');
+  const snapshot=async path=>{
+    await fits();
+    if (path) {
+      await limits.evaluate(el=>el.scrollIntoView({block:'start'}));
+      await page.screenshot({path});
+    }
+  };
+  if (guided) {
+    await page.setViewportSize({width:320,height:710});
+    await open(true);
+    await verifyCurrent();
+    assert(events.every(e=>e.method==='POST'));
+    assert.deepEqual(errors,[]);
+    return;
+  }
   await page.evaluate(async()=>{S.signal=await api.get('/api/signal');});
   assert(await page.evaluate(()=>S.signal.available));
   await open(false);
@@ -616,7 +672,6 @@ async function verify(page, html, call) {
 
   // 旧会话的敏感回执不得污染下一张面板。重新打开时模拟远程请求。
   await call('restart');
-  let release;
   hold={op:'assess',until:new Promise(r=>{release=r;})};
   n=events.length;
   const waiting=page.waitForRequest(base+prefix+'assess');
@@ -1110,8 +1165,6 @@ async function verify(page, html, call) {
   console.log('PASS 双卡角色分离、按卡允许与暂停 5G、取消、恢复、保留、拒绝复用票据，真实 Go 恢复记录，替身电话服务');
   mode='';
   await call('modemRig');
-  const limits=page.locator('#radio-limits'), family=button('lock-family');
-  const fits=async()=>assert(await limits.evaluate(el=>el.scrollWidth<=el.clientWidth+1 && el.clientWidth>0), 'lock editor overflow');
   await tap('state');
   assert(await limits.isVisible(),await pref.textContent());
   assert.match(await button('lock-probe-1').innerText(),/默认数据卡/);
@@ -1119,12 +1172,12 @@ async function verify(page, html, call) {
   const startProbe=events.length;
   await tap('lock-probe-1');
   assert.deepEqual(latest().input,{op:'probe',slot:1});
+  assert(await unavailable('lock-serving'));
   assert.equal(latest().lockWrites,0);
   assert.match(await limits.innerText(),/卡 1.*高通/);
   assert.equal(await family.locator('option[value=nr_pci]').count(),0);
   assert.match(await limits.innerText(),/5G 锁状态未知/);
   await family.selectOption('sa');
-  const bands=limits.locator('.radio-bands button');
   assert.deepEqual(await bands.allTextContents(),['n41','n78']);
   assert.equal(await limits.locator('.radio-bands [aria-pressed=true]').count(),0);
   await tap('lock-review');
@@ -1158,7 +1211,7 @@ async function verify(page, html, call) {
   assert.equal(latest().lockWrites,1);
   await tap('lock-restore');
   assert.equal(latest().lockWrites,2);
-  assert.match(await limits.innerText(),/已读回所选卡原始策略/);
+  assert.match(await limits.innerText(),/两次读回所选卡原始策略/);
   await tap('lock-cancel');
   await tap('lock-probe-2');
   assert.match(await limits.innerText(),/5G SA|仅调整 4G/);
@@ -1381,13 +1434,13 @@ async function verify(page, html, call) {
   assert.deepEqual(latest().input.bands,[66]);
   await call('expireLock');
   mode='controllerBusy';
-  await limits.getByText(/已读回所选卡原始策略/).waitFor();
+  await limits.getByText(/两次读回所选卡原始策略/).waitFor();
   await idle();
   assert.deepEqual(ops(applyOffset),['apply','state','state']);
   assert.equal(latest().lockWrites,2);
   assert.equal(events[applyOffset+1].status,409);
   await tap('state');
-  assert.match(await limits.innerText(),/上次试用.*卡 1.*4G 频段.*已读回所选卡原始策略/);
+  assert.match(await limits.innerText(),/上次试用.*卡 1.*4G 频段.*两次读回所选卡原始策略/);
   assert(await button('lock-probe-2').isVisible());
   assert.equal(latest().lockWrites,2);
   await call('rfOff');
@@ -1410,13 +1463,6 @@ async function verify(page, html, call) {
   assert.match(await limits.innerText(),/5G 频段可选。5G 锁状态未知/);
   assert.equal(await bands.last().evaluate(el=>getComputedStyle(el).textAlign),'center');
   assert.equal(latest().rfReads,0);
-  const snapshot=async path=>{
-    await fits();
-    if (path) {
-      await limits.evaluate(el=>el.scrollIntoView({block:'start'}));
-      await page.screenshot({path});
-    }
-  };
   await snapshot(process.env.HNC_BANDS_SCREEN);
   // The cyber theme has a compact global button rule. It must not
   // reduce the tap targets on the trial sheet, even at 320px.
@@ -1458,11 +1504,355 @@ async function verify(page, html, call) {
   assert.equal(latest().rfReads,1);
   assert.equal(latest().lockWrites,0);
   console.log('PASS 手动查看频段、拒绝时仍可编辑、按卡范围、结果不预选不保留、不自动切换通道');
+
   console.log('PASS 单制式、D7 重叠、拒绝保留草稿、更换频段清空参数、忙时仅读回、返回后保留结果');
   console.log('PASS 限时试用与恢复，角色交叉、频段子集、NR SSB+PCI 0、未知锁拒绝、系统选网 EARFCN 0、远程拒绝，替身基带');
   assert(events.every(e=>e.method==='POST'));
   assert.deepEqual(errors,[]);
   console.log('PASS 30 秒验证二次确认、取消、冲突、仅恢复、迟到回执隔离，电话服务为替身');
+
+  async function verifyCurrent() {
+    // Run against the real controller. Only its Binder and NAS pipes use fixtures.
+    const probeData=async rig=>{
+      mode='';
+      await call(rig);
+      const start=events.length;
+      await tap('state');
+      await tap('lock-probe-2');
+      assert.deepEqual(ops(start),['state','probe']);
+      assert.equal(latest().servingReads,0);
+      assert.equal(latest().rfReads,0);
+      assert.equal(latest().lockWrites,0);
+      const offer=JSON.parse(latest().body).lock;
+      assert.equal(offer.state,'ready',await limits.innerText());
+      assert.equal(await button('lock-serving').isVisible(),offer.can_measure===true);
+      return offer;
+    };
+    const guidedRead=async (offer,rat,receipt=false)=>{
+      const start=events.length;
+      await tap('lock-serving');
+      assert.deepEqual(ops(start),['serving']);
+      assert.deepEqual(latest().input,{op:'serving',slot:2,token:offer.token});
+      const v=JSON.parse(latest().body).lock;
+      assert.equal(v.state,'measured',await limits.innerText());
+      assert.equal(v.rat,rat);
+      assert.equal(!!v.receipt_only,receipt);
+      assert.match(v.sample,/^[a-f0-9]{32}$/);
+      assert(v.seconds>0 && v.seconds<=30);
+      assert(!['channel','band','scs','pci','bands','token','targets','rf'].some(k=>k in v));
+      assert.equal(latest().lockWrites,0);
+      assert(latest().servingReads>0);
+      assert.equal(latest().rfReads,0);
+      const markup=await limits.innerHTML();
+      assert(!markup.includes(v.sample) && !markup.includes(offer.token));
+      assert.doesNotMatch(await limits.innerText(),/630048|1789|989|246/);
+      assert.equal(await button('lock-current-channel').isVisible(),rat==='nr');
+      assert(await button('lock-current-pci').isVisible(),await limits.innerText());
+      assert(await unavailable('lock-apply'));
+      return {slot:2,token:offer.token,sample:v.sample};
+    };
+    const guidedReview=async (keys,family,receipt=false)=>{
+      const start=events.length, reads=latest().servingReads;
+      await tap(family==='nr_channel'?'lock-current-channel':'lock-current-pci');
+      assert.deepEqual(ops(start),['review']);
+      assert.deepEqual(latest().input,{op:'review',...keys,family});
+      assert.equal(latest().status,200,await limits.innerText());
+      assert.equal(latest().lockWrites,0);
+      assert.equal(latest().servingReads,reads);
+      const markup=await limits.innerHTML();
+      assert(!markup.includes(keys.sample) && !markup.includes(keys.token));
+      assert.equal(await button('lock-accept').isVisible(),receipt);
+      assert.equal(await button('lock-apply').isDisabled(),receipt);
+      if (receipt) assert(!await button('lock-accept').isChecked());
+    };
+    // Toggle the same five CSS themes on the live 320px sheet. Include
+    // the full checkbox label in the target size check.
+    const fitsThemes=async()=>assert.deepEqual(await limits.evaluate(el=>{
+      const root=document.documentElement, keys=['data-style','data-glass','data-theme'];
+      const saved=keys.map(k=>root.getAttribute(k)), failures=[];
+      const set=values=>keys.forEach((k,i)=>{
+        if (values[i]) root.setAttribute(k,values[i]); else root.removeAttribute(k);
+      });
+      try {
+        for (const theme of ['light','dark']) {
+          for (const [style,glass] of [['apple','liquid'],['apple','frosted'],['alpha2'],['cyber'],[null]]) {
+            set([style,glass,theme]);
+            for (const node of [el,...el.querySelectorAll('button,select,.radio-caution label')]) {
+              if (!node.getClientRects().length) continue;
+              const r=node.getBoundingClientRect();
+              if (node.scrollWidth>node.clientWidth+1 || r.left<0 || r.right>innerWidth || r.width<44 || r.height<44)
+                failures.push([theme,style,glass,node.id||node.tagName,r.width,r.height]);
+            }
+          }
+        }
+      } finally { set(saved); }
+      return failures;
+    }),[]);
+    await probeData('rangeRisk');
+    assert.match(await button('lock-android').innerText(),/4G 单频点.*仅限搜索范围/);
+    await tap('lock-android');
+    assert.equal(JSON.parse(latest().body).lock.state,'unavailable');
+    assert.match(await limits.innerText(),/2G 频段/);
+    assert(await unavailable('lock-apply') && await unavailable('lock-serving'));
+    assert.equal(latest().lockWrites,0);
+    const only=await probeData('servingOnly');
+    assert(await unavailable('lock-family') && await unavailable('lock-review'));
+    await guidedReview(await guidedRead(only,'nr',true),'nr_pci',true);
+    await button('lock-accept').check();
+    const newProbe=events.length;
+    await tap('state');
+    assert.deepEqual(ops(newProbe),['state']);
+    assert(await unavailable('lock-apply') && await unavailable('lock-accept'));
+    assert.equal(latest().lockWrites,0);
+    const disconnected=await probeData('servingDown');
+    assert(!disconnected.can_measure && await unavailable('lock-serving'));
+    await probeData('rfOff');
+    await tap('lock-expert');
+    await family.selectOption('nr_pci');
+    await button('lock-channel').fill('510030');
+    await button('lock-pci').fill('0');
+    await tap('lock-serving');
+    assert.equal(latest().status,409);
+    assert.match(await button('lock-serving-info').innerText(),/定位/);
+    assert.equal(latest().servingReads,0);
+    assert.equal(latest().lockWrites,0);
+    assert.equal(await button('lock-channel').inputValue(),'510030');
+    assert.equal(await button('lock-pci').inputValue(),'0');
+    for (const bad of ['wrongSampleSlot','missingReceipt','leakedSample','shortSample']) {
+      await probeData('servingAck');
+      mode=bad;
+      await tap('lock-serving');
+      assert.equal(latest().status,200);
+      if (bad==='shortSample') {
+        await button('lock-serving-info').filter({hasText:/已过期/}).waitFor();
+      } else assert.match(await button('lock-serving-info').innerText(),/未能核对/);
+      assert(await unavailable('lock-apply') && await unavailable('lock-current-channel'));
+      assert.equal(latest().lockWrites,0);
+      assert.doesNotMatch(await limits.innerText(),/630048/);
+    }
+    const draft=await probeData('modemRig');
+    await family.selectOption('sa');
+    await bands.last().tap();
+    await family.selectOption('lte');
+    assert.equal(await limits.locator('.radio-bands [aria-pressed=true]').count(),0);
+    await family.selectOption('sa');
+    await tap('lock-expert');
+    await tap('lock-simple');
+    assert.equal(await family.inputValue(),'sa');
+    assert.equal(await bands.last().getAttribute('aria-pressed'),'true');
+    await guidedRead(draft,'nr');
+    await tap('lock-manual');
+    assert.equal(await family.inputValue(),'sa');
+    assert.equal(await bands.last().getAttribute('aria-pressed'),'true');
+    assert(await unavailable('lock-current-pci'));
+    await tap('lock-review');
+    assert.match(await limits.innerText(),/仅保留 n78/);
+    assert.equal(latest().op,'serving');
+    assert.equal(latest().lockWrites,0);
+    const stale=await probeData('servingAck');
+    const staleKeys=await guidedRead(stale,'nr',true);
+    await guidedReview(staleKeys,'nr_channel',true);
+    await button('lock-accept').check();
+    const staleStart=events.length;
+    await page.evaluate(()=>{
+      const now=Date.now;
+      try {
+        Date.now=()=>now()+31000;
+        document.getElementById('radio-lock-apply').click(); // a timer tick has not run yet
+      } finally { Date.now=now; }
+    });
+    assert.deepEqual(ops(staleStart),[]);
+    assert(await unavailable('lock-apply') && await unavailable('lock-accept'));
+    assert.match(await limits.innerText(),/已过期/);
+    const delayed=await probeData('modemRig');
+    await guidedRead(delayed,'nr');
+    hold={op:'review',until:new Promise(r=>{release=r;})};
+    try {
+      await Promise.all([page.waitForRequest(base+prefix+'lock'),button('lock-current-channel').tap()]);
+      await page.evaluate(()=>window.dispatchEvent(new Event('pagehide')));
+    } finally { release(); hold=null; }
+    await idle();
+    assert.equal(await limits.textContent(),'');
+    assert.equal(latest().lockWrites,0);
+    const reopening=await probeData('servingAck');
+    await guidedRead(reopening,'nr',true);
+    const beforeClose=events.length;
+    await page.evaluate(()=>closeSheet(0));
+    await page.locator('#sheet.show').waitFor({state:'hidden'});
+    await open(true);
+    assert.deepEqual(ops(beforeClose),['state']);
+    assert(await unavailable('lock-current-pci') && await unavailable('lock-apply'));
+    console.log('PASS 当前小区按需读取，离线、定位关闭、异常回执、倒计时、后台迟到核对均不授权，保留手动草稿');
+
+    const ack=await probeData('servingAck');
+    assert(ack.can_measure && ack.receipt_only);
+    assert.equal(ack.options.nr_cell,false);
+    assert.deepEqual(ack.targets.nr,[]);
+    assert(await unavailable('lock-expert'));
+    assert.equal(await family.locator('option[value^="nr_"]').count(),0);
+    await fitsThemes();
+    await snapshot(process.env.HNC_SERVING_SCREEN);
+    const ackKeys=await guidedRead(ack,'nr',true);
+    await fitsThemes();
+    await snapshot(process.env.HNC_TARGET_SCREEN);
+    await guidedReview(ackKeys,'nr_channel',true);
+    await button('lock-accept').check();
+    assert(await button('lock-apply').isEnabled());
+    await tap('lock-edit');
+    await guidedReview(ackKeys,'nr_pci',true); // consent must not carry over to a different family
+    await fitsThemes();
+    await snapshot(process.env.HNC_CONSENT_SCREEN);
+    const ackStart=events.length;
+    await button('lock-apply').evaluate(b=>{ b.disabled=false; b.click(); b.disabled=true; });
+    await button('lock-accept').check();
+    assert.deepEqual(ops(ackStart),[]);
+    await tap('lock-apply');
+    assert.deepEqual(latest().input,{op:'apply',...ackKeys,family:'nr_pci',accept_unknown:true});
+    assert.equal(latest().status,200,await limits.innerText());
+    assert.equal(latest().lockWrites,1);
+    assert.equal(JSON.parse(latest().body).lock.service_match,true);
+    assert((await limits.innerText()).includes(JSON.parse(latest().body).lock.detail));
+    assert.match(await limits.innerText(),/后续仍可能切换小区/);
+    assert(await unavailable('lock-extend'));
+    assert(await button('lock-restore').isVisible());
+    await snapshot(process.env.HNC_MATCH_SCREEN);
+    await tap('lock-restore');
+    assert.deepEqual(ops(ackStart),['apply','restore']);
+    assert.equal(latest().status,409);
+    assert.equal(latest().lockWrites,2);
+    const end=JSON.parse(latest().body).lock;
+    assert.equal(end.state,'unconfirmed');
+    assert(!end.token);
+    assert.match(end.notice,/^[a-f0-9]{32}$/);
+    const unresolved=async canClose=>{
+      const text=await limits.innerText();
+      assert.match(text,/上次试用 · 卡 2 · 5G 频点[\s\S]*解除状态未确认/);
+      assert.match(text,/其他试用、回滚和卸载暂停/);
+      assert.match(text,/不会改动网络，也不能证明已解锁/);
+      for (const name of ['lock-restore','lock-extend','lock-apply','lock-probe-2','try-1','try-2','restore']) {
+        assert(await unavailable(name),name);
+      }
+      assert.equal(await button('lock-acknowledge').isVisible(),canClose);
+      assert(await button('lock-cancel').isVisible());
+      assert.equal(latest().lockWrites,2);
+      assert.equal(latest().writes,0);
+      assert.doesNotMatch(await panel.innerHTML(),/[a-f0-9]{32}/);
+    };
+    await unresolved(true);
+    assert((await limits.innerText()).includes(end.detail));
+    await fitsThemes();
+    await snapshot(process.env.HNC_UNCONFIRMED_SCREEN);
+    const noticeStart=events.length;
+    await button('lock-acknowledge').evaluate(el=>el.click()); // no synthetic dismissals
+    await tap('lock-cancel');
+    const pending=JSON.parse(latest().body).preference;
+    assert.equal(pending.state,'readonly');
+    assert(!pending.cards && !pending.can_trial && !pending.can_restore && !pending.token);
+    assert.equal(pending.lock.notice,end.notice);
+    assert.equal(pending.lock.slot,pending.slot);
+    assert.deepEqual(ops(noticeStart),['state']);
+    await unresolved(true);
+    for (mode of ['noticeReadLost','noNotice','legacyNotice','badNotice','noticeMismatch']) {
+      await tap('state');
+      await unresolved(false);
+    }
+    mode='';
+    await tap('state');
+    await unresolved(true);
+    assert(ops(noticeStart).every(op=>op==='state'));
+    // The inert warning survives restart, its old in-memory ID does not.
+    await call('restart');
+    const staleAck=events.length;
+    await tap('lock-acknowledge');
+    assert.deepEqual(ops(staleAck),['acknowledge']);
+    assert.deepEqual(latest().input,{op:'acknowledge',notice:end.notice});
+    assert.equal(latest().status,409);
+    await unresolved(false);
+    assert.match(await limits.innerText(),/请刷新偏好/);
+    await tap('lock-cancel');
+    await unresolved(true);
+    const current=JSON.parse(latest().body).preference.lock;
+    assert.notEqual(current.notice,end.notice);
+    assert.equal(current.family,'nr_pci');
+    assert.match(await limits.innerText(),/上次试用 · 卡 2 · 5G 频点 \+ PCI/);
+    const closeWarning=async (id,background)=>{
+      const start=events.length;
+      hold={op:'acknowledge',until:new Promise(r=>{release=r;})};
+      try {
+        await Promise.all([page.waitForRequest(base+prefix+'lock'),button('lock-acknowledge').tap()]);
+        assert(await unavailable('lock-acknowledge') && await unavailable('state'));
+        await button('lock-acknowledge').evaluate(el=>el.click());
+        if (background) await page.evaluate(()=>window.dispatchEvent(new Event('pagehide')));
+      } finally { release(); hold=null; }
+      await idle();
+      assert.deepEqual(ops(start),['acknowledge']);
+      assert.deepEqual(latest().input,{op:'acknowledge',notice:id});
+      assert.equal(latest().status,200);
+      assert.equal(latest().lockWrites,2);
+      assert.equal(latest().writes,0);
+      const closed=JSON.parse(latest().body).lock;
+      assert.equal(closed.state,'idle');
+      if (background) assert.equal(await limits.textContent(),'');
+      else {
+        assert((await limits.innerText()).includes(closed.detail));
+        assert(await unavailable('lock-acknowledge') && await unavailable('lock-probe-2'));
+      }
+    };
+    await closeWarning(current.notice,false);
+    await tap('lock-cancel');
+    assert(await button('lock-probe-2').isVisible());
+    assert.equal(latest().lockWrites,2);
+    console.log('PASS 未确认解除提醒跨重启保留，旧凭据、缺失回执及刷新失败不开放写入，本机主动关闭只发一次且不改网络');
+    // The same uncertain outcome comes back with HTTP 200 on a state read
+    // after the independent timer has already attempted the restoration.
+    const auto=await probeData('servingAck');
+    await guidedReview(await guidedRead(auto,'nr',true),'nr_channel',true);
+    await button('lock-accept').check();
+    await tap('lock-apply');
+    assert.equal(latest().lockWrites,1);
+    const autoStart=events.length;
+    await call('expireLock');
+    await tap('lock-state');
+    assert.deepEqual(ops(autoStart),['state']);
+    assert.equal(latest().status,200);
+    assert.equal(latest().lockWrites,2);
+    await unresolved(true);
+    await closeWarning(JSON.parse(latest().body).lock.notice,true);
+    console.log('PASS 320px 五种外观双色，5G 仅回执不开放手填，独立确认、无法延长、到期提醒与后台迟到回执隔离');
+    for (const [rig,rat,target] of [['modemRig','nr','nr_channel'],['servingLTE','lte','lte_pci']]) {
+      const offer=await probeData(rig);
+      const keys=await guidedRead(offer,rat);
+      await guidedReview(keys,target);
+      const start=events.length;
+      drop=rat==='lte';
+      await tap('lock-apply');
+      assert.deepEqual(latest().input,{op:'apply',...keys,family:target});
+      assert.deepEqual(ops(start),['apply']);
+      assert.equal(latest().status,200,await limits.innerText());
+      assert.equal(latest().lockWrites,1);
+      if (rat==='lte') {
+        assert.match(await limits.innerText(),/勿重复写入/);
+        await tap('lock-state');
+        assert.deepEqual(ops(start),['apply','state']);
+        assert.equal(latest().lockWrites,1);
+      }
+      assert(await button('lock-restore').isVisible(),await limits.innerText());
+      await tap('lock-restore');
+      assert.equal(latest().lockWrites,2);
+      assert.equal(JSON.parse(latest().body).lock.state,'restored');
+    }
+    console.log('PASS 当前 5G 单频点与 4G 频点 + PCI，核对和试用均只传凭据，丢失回执不重发');
+  }
 }
 
-runContract('Radio',source,verify).catch(e=>{console.error(e);process.exitCode=1;});
+// Each round has a fresh 90s Go process and isolated journal. The archive
+// runner builds one overlay and reuses its binary for both rounds.
+async function run() {
+  for (const guided of [false,true]) {
+    const start=Date.now();
+    await runContract('Radio',source,(page,html,call)=>verify(page,html,call,guided));
+    if (process.argv[2]==='--emit-contract-go') return;
+    if (process.argv[2]==='--contract-bin') console.log(guided?'当前小区联测':'偏好、诊断和手动试用联测',(Date.now()-start)/1000,'s');
+  }
+}
+run().catch(e=>{console.error(e);process.exitCode=1;});

@@ -12,6 +12,7 @@ import (
 // A token always chooses the subscription and backend. The slot echoed
 // by the UI is a consistency check, not authority to route a command.
 type radioLockRequest struct {
+	Notice        string `json:"notice,omitempty"`
 	Sample        string `json:"sample,omitempty"`
 	AcceptUnknown *bool  `json:"accept_unknown,omitempty"`
 	Op            string `json:"op"`
@@ -31,6 +32,12 @@ func (r radioLockRequest) hasCell() bool {
 }
 func (r radioLockRequest) valid() bool {
 	plain := r.Family == "" && r.Bands == nil && !r.hasCell() && r.Sample == "" && r.AcceptUnknown == nil
+	if r.Op == "acknowledge" {
+		return plain && len(r.Notice) == 32 && r.Token == "" && r.Slot == 0 && r.Backend == ""
+	}
+	if r.Notice != "" {
+		return false
+	}
 	switch r.Op {
 	case "state":
 		return plain && r.Token == "" && r.Slot == 0 && r.Backend == ""
@@ -65,6 +72,7 @@ func (r radioLockRequest) valid() bool {
 }
 
 type radioLockStatus struct {
+	Notice       string                   `json:"notice,omitempty"`
 	State        string                   `json:"state"`
 	Detail       string                   `json:"detail"`
 	Backend      string                   `json:"backend,omitempty"`
@@ -133,6 +141,10 @@ func (s *server) changeRadioLock(w http.ResponseWriter, r *http.Request) {
 		reject(409, errRadioJournal.Error())
 		return
 	}
+	if c.notice != nil && req.Op != "state" && req.Op != "acknowledge" {
+		reject(409, "请先在本机核对上次 5G 撤销结果。")
+		return
+	}
 	if c.trial != nil && c.trial.Modem == nil {
 		reject(409, "请先结束 4G / 5G 偏好试用。")
 		return
@@ -141,6 +153,18 @@ func (s *server) changeRadioLock(w http.ResponseWriter, r *http.Request) {
 	defer done()
 	var v radioLockStatus
 	switch req.Op {
+	case "acknowledge":
+		if c.notice == nil || c.trial != nil || req.Notice != c.noticeID {
+			reject(409, "提醒已变化，请重新查看。")
+			return
+		}
+		if !c.clear() {
+			c.loadFailed = true
+			reject(409, errRadioJournal.Error())
+			return
+		}
+		c.modem.last = radioLockStatus{}
+		v = radioLockStatus{State: "idle", Detail: "已关闭本机提醒。未下发命令，关闭提醒无法证明已解锁。"}
 	case "state":
 		v = c.lockStatus()
 	case "probe":

@@ -16,9 +16,11 @@ type modemRecord struct {
 	Current bool `json:"current,omitzero"`
 	// Only populated after the worker matched the target again and
 	// acknowledged the withdrawal. A new GET is still mandatory.
-	ClearAck bool                  `json:"clear_ack,omitzero"`
-	QMI      *qmibands.ControlPlan `json:"qmi,omitempty"`
-	Ranges   *rangePlan            `json:"ranges,omitempty"`
+	ClearAck bool `json:"clear_ack,omitzero"`
+	// A definite third value ends ownership even after service restart.
+	Displaced bool                  `json:"displaced,omitzero"`
+	QMI       *qmibands.ControlPlan `json:"qmi,omitempty"`
+	Ranges    *rangePlan            `json:"ranges,omitempty"`
 }
 type modemOffer struct {
 	token       string

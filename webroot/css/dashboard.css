@@ -562,6 +562,38 @@
 }
 .sheet #radio-lock-sample strong {font-size:15px;font-variant-numeric:tabular-nums}
 .sheet #sheet-body #radio-lock-sample .note {margin:3px 0 0}
+.sheet #radio-limits .radio-guide {
+  display:flex;align-items:center;gap:9px;width:100%;min-height:54px;padding:10px 12px;margin:8px 0;
+  border:1px solid var(--ui-edge);border-radius:var(--r-sm,14px);background:var(--field);
+  font:600 15px/1.4 var(--font);text-align:start;color:var(--ink-brand)
+}
+.sheet .radio-guide>svg:first-child {width:21px;height:21px}
+.sheet .radio-guide>span {flex:1;min-width:0}
+[data-glass=liquid] .sheet #radio-limits .radio-guide {
+  background:linear-gradient(112deg,color-mix(in srgb,var(--ink-brand) 8%,transparent),transparent 75%),var(--field);
+  box-shadow:inset 0 1px 0 rgb(255 255 255 / .18)
+}
+.sheet .radio-guide small,.sheet #radio-lock-android small {
+  display:block;margin-top:2px;font:450 12px/1.45 var(--font);color:var(--subtle)
+}
+.sheet .radio-guide:disabled,.sheet #radio-lock-apply[aria-disabled=true] {opacity:.55}
+.sheet .radio-current-head {
+  display:flex;align-items:baseline;justify-content:space-between;flex-wrap:wrap;gap:4px 8px;margin-top:12px;
+  color:var(--text-1);font:500 15px/1.45 var(--font)
+}
+.sheet #radio-lock-valid {font-size:13px;color:var(--ink-brand);font-variant-numeric:tabular-nums}
+.sheet #radio-lock-serving-info:empty,.sheet #radio-lock-target-info:empty {display:none}
+.sheet .radio-caution {
+  margin:10px 0 0;padding:10px 12px;background:var(--badge-warn-bg);border-radius:var(--r-sm,14px);
+  color:var(--text-1);font:500 14px/1.5 var(--font)
+}
+.sheet .radio-caution strong {display:flex;align-items:center;gap:6px;color:var(--badge-warn)}
+.sheet #sheet-body #radio-limits .radio-caution .note {margin:4px 0 0;color:var(--text-1)}
+.sheet .radio-caution label {
+  display:flex;align-items:center;gap:9px;min-height:44px;margin-top:8px;padding-top:8px;
+  border-top:1px solid var(--hairline);cursor:pointer
+}
+.sheet #radio-lock-accept {flex:none;margin:0;width:20px;height:20px;accent-color:var(--ink-brand)}
 .sheet .radio-band-head {margin:-7px 0 2px;display:flex;align-items:center;gap:4px;font:500 13px/1.4 var(--font);color:var(--ui-muted)}
 .sheet .radio-band-head span {flex:1}
 .sheet .radio-editor .radio-bands button {position:relative;text-align:center;color:var(--text-1);font-variant-numeric:tabular-nums}
@@ -588,7 +620,7 @@
 .sheet #radio-limits :focus-visible {outline:2px solid var(--ink-brand);outline-offset:-2px}
 .sheet #radio-lock-confirmation {overflow-wrap:anywhere}
 .sheet #radio-lock-confirmation:not(:empty) {padding-top:10px}
-.sheet #radio-lock-android {display:block;margin:3px auto 0;color:var(--ink-brand)}
+.sheet #radio-lock-android {display:block;margin:3px auto 0;padding:5px;text-align:center;color:var(--ink-brand)}
 .sheet #sheet-body .radio-lock summary {
   display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin:0 0 3px;padding:7px 0;
   border:none;min-height:44px;list-style:none;font-weight:550;color:var(--ink-brand)

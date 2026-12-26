@@ -34,6 +34,7 @@ type lockObservation struct {
 
 func (c *radioTrialController) observeLock(ctx context.Context, p *radioPending, m cardMap) lockObservation {
 	var v lockObservation
+	replaced := false
 	if q := p.Modem.QMI; q != nil {
 		s, why := c.getControl(ctx)
 		if why != "" {
@@ -46,6 +47,7 @@ func (c *radioTrialController) observeLock(ctx context.Context, p *radioPending,
 		}
 		v.snapshot = s
 		v.route = s.DataRoute
+		replaced = q.Replaced(*s)
 		v.original, v.applied, v.owned = q.Original(*s), q.Applied(*s), q.CanRestore(*s)
 		// A legitimate data handover is not a change of radio policy.
 		base := q.Base
@@ -66,13 +68,39 @@ func (c *radioTrialController) observeLock(ctx context.Context, p *radioPending,
 		v.original = v.raw == r.Before
 		v.applied = rangeHash(v.raw) == r.Digest
 		v.owned = v.applied
+		replaced = !v.original && !v.applied
+	}
+	if replaced && c.trial != nil {
+		// Persist before returning to a caller that may immediately probe
+		// again. A different writer can later choose our exact old target.
+		pending := *c.trial
+		record := *pending.Modem
+		record.Displaced = true
+		pending.Modem = &record
+		c.deadline = time.Time{}
+		if c.save(pending) != nil {
+			c.loadFailed = true
+			v.why = errRadioJournal.Error()
+		} else {
+			v.why = "检测到其他设置已替换本次目标，已停止写入。"
+		}
 	}
 	return v
 }
 
 func (c *radioTrialController) lockStatus() radioLockStatus {
-	if c.loadFailed || c.trial != nil && c.trial.Modem != nil && !c.ownsRecord() {
+	if c.loadFailed || (c.notice != nil || c.trial != nil && c.trial.Modem != nil) && !c.ownsRecord() {
 		return radioLockStatus{State: "conflict", Detail: errRadioJournal.Error()}
+	}
+	if n := c.notice; n != nil {
+		if c.noticeID == "" {
+			c.noticeID = radioChallenge()
+		}
+		detail := "已匹配本次目标并收到撤销回执。连续两次查询仅有回执，无法确认已解锁。请核对网络，未确认前请勿继续试用。"
+		if n.Other {
+			detail += " 其他设置也有变化。"
+		}
+		return radioLockStatus{State: "unconfirmed", Slot: n.Slot, Backend: "qmi", Family: n.Family, Notice: c.noticeID, Detail: detail}
 	}
 	p := c.trial
 	if p == nil || p.Modem == nil {
@@ -289,6 +317,9 @@ func (c *radioTrialController) restoreLock(manual bool) radioLockStatus {
 		c.loadFailed = true
 		return radioLockStatus{State: "conflict", Detail: errRadioJournal.Error()}
 	}
+	if p.Modem.Displaced {
+		return c.finishLock("conflict", "本次目标曾被其他设置替换。已停止试用，未再改动网络，请核对当前策略。")
+	}
 	defer func() {
 		if manual && c.trial != nil && !c.loadFailed {
 			select {
@@ -383,11 +414,8 @@ func (c *radioTrialController) restoreLock(manual bool) radioLockStatus {
 		if !p.Modem.ClearAck {
 			return pause("5G 查询仅有回执，未核实本次目标和撤销回执。不会盲目解锁，请核对网络及原有设置。")
 		}
-		detail := "已匹配本次目标并收到撤销回执。连续两次查询仅有回执，无法确认已解锁。请核对网络，未确认前请勿继续试用。"
-		if v.other || w.other || !sameCards(m, again) || !again.frame.peerOK(p) || radioComparable(again.frame.slots[p.Slot-1].mask) != radioComparable(p.Before) {
-			detail += " 其他设置也有变化。"
-		}
-		return c.finishLock("unconfirmed", detail)
+		return c.retainWithdrawal(v.other || w.other || !sameCards(m, again) || !again.frame.peerOK(p) ||
+			radioComparable(again.frame.slots[p.Slot-1].mask) != radioComparable(p.Before))
 	}
 	if v.other || w.other || !m.frame.peerOK(p) || !again.frame.peerOK(p) ||
 		radioComparable(m.frame.slots[p.Slot-1].mask) != radioComparable(p.Before) ||
@@ -433,6 +461,9 @@ func (c *radioTrialController) monitorLock() time.Duration {
 	c.restoreLock(false)
 	if c.trial == nil || c.loadFailed {
 		return 0
+	}
+	if c.trial.Modem.Displaced {
+		return 5 * time.Second
 	}
 	if left := radioRemaining(c.uncertainUntil); left > 0 {
 		return min(left, 5*time.Second)

@@ -100,7 +100,7 @@ func (c *radioTrialController) canReadServing(ctx context.Context, q *qmibands.R
 		return false
 	}
 	if p := c.trial; p != nil {
-		return p.Modem != nil && p.Modem.Current && p.Modem.QMI != nil && p.Modem.QMI.Client == q.Client &&
+		return p.Modem != nil && !p.Modem.Displaced && p.Modem.Current && p.Modem.QMI != nil && p.Modem.QMI.Client == q.Client &&
 			p.Slot == slot && p.ID == m.frame.slots[slot-1].binding && p.Attempts == 0 &&
 			p.Modem.QMI.Applied(q.Base) && c.ownsRecord()
 	}
@@ -109,7 +109,7 @@ func (c *radioTrialController) canReadServing(ctx context.Context, q *qmibands.R
 
 func (c *radioTrialController) workerOwns(ctx context.Context, j qmibands.ControlJob) bool {
 	p := c.trial
-	if c.loadFailed || c.bridge == nil || p == nil || p.Modem == nil || p.Modem.QMI == nil || j.Plan == nil ||
+	if c.loadFailed || c.bridge == nil || p == nil || p.Modem == nil || p.Modem.Displaced || p.Modem.QMI == nil || j.Plan == nil ||
 		!reflect.DeepEqual(p.Modem.QMI, j.Plan) {
 		return false
 	}
