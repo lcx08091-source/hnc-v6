@@ -33,6 +33,73 @@ func TestHotspotPerfMissingHelper(t *testing.T) {
 	r.expect(perfRX1, "3")
 }
 
+func finishPerfRestore(t *testing.T, r *perfRig) int {
+	t.Helper()
+	for queue, original := range map[string]string{"rx-0": "00000000,000000ff", "rx-1": "3"} {
+		if err := os.WriteFile(filepath.Join(r.dir, perfTestAP, "queues", queue, "rps_cpus"), []byte(original+"\n"), 0600); err != nil {
+			t.Error(err)
+			return 1
+		}
+		if err := os.Remove(filepath.Join(r.dir, "run/tc_tuning/abc-123/if.wlan1.8/perf."+queue)); err != nil {
+			t.Error(err)
+			return 1
+		}
+	}
+	return 0
+}
+
+// At loop entry and after selecting a tick, the controller requests a
+// recheck under mu. Start the loop with the setter notification still
+// queued to reproduce a tick that lost the lock to a failed disable.
+func TestHotspotPerfStaleTickAfterDisable(t *testing.T) {
+	r := newPerfRig(t)
+	r.toggle(true)
+	c := r.s.hotspotPerf
+	synctest.Test(t, func(t *testing.T) {
+		c.wake = make(chan struct{}, 1)
+		calls := 0
+		c.run = func(args ...string) int {
+			if args[0] != "perf-restore" {
+				t.Error("unexpected helper after disable")
+				return 1
+			}
+			calls++
+			if calls == 1 {
+				return 124
+			}
+			return finishPerfRestore(t, r)
+		}
+		if err := r.s.setHotspotPerf(false); err == nil || len(c.wake) != 1 {
+			t.Fatal("missing failed restore or setter notification")
+		}
+		pending := func() {
+			t.Helper()
+			st := r.s.hotspotPerfStatus()
+			if calls != 1 || st.Enabled || st.Active || st.State != "restore_pending" || !c.owned || !c.hasRecords() {
+				t.Fatalf("early retry: calls=%d owned=%t status=%+v", calls, c.owned, st)
+			}
+			r.expect(perfRX0, "70")
+			r.expect(perfRX1, "70")
+		}
+		pending()
+		stop, done := make(chan struct{}), make(chan struct{})
+		go func() { defer close(done); r.s.hotspotPerfLoop(stop) }()
+		defer func() { close(stop); <-done }()
+		synctest.Wait()
+		pending()
+		time.Sleep(14 * time.Second)
+		synctest.Wait()
+		pending()
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if calls != 2 || c.owned || c.hasRecords() || r.s.hotspotPerfStatus().State != "off" {
+			t.Fatalf("retry did not restore queues at 15s: calls=%d owned=%t", calls, c.owned)
+		}
+		r.expect(perfRX0, "00000000,000000ff")
+		r.expect(perfRX1, "3")
+	})
+}
+
 func TestHotspotPerfRecoveryBackoff(t *testing.T) {
 	r := newPerfRig(t)
 	r.toggle(true)
@@ -51,17 +118,7 @@ func TestHotspotPerfRecoveryBackoff(t *testing.T) {
 			if broken {
 				return 124
 			}
-			for queue, original := range map[string]string{"rx-0": "00000000,000000ff", "rx-1": "3"} {
-				if err := os.WriteFile(filepath.Join(r.dir, perfTestAP, "queues", queue, "rps_cpus"), []byte(original+"\n"), 0600); err != nil {
-					t.Error(err)
-					return 1
-				}
-				if err := os.Remove(filepath.Join(r.dir, "run/tc_tuning/abc-123/if.wlan1.8/perf."+queue)); err != nil {
-					t.Error(err)
-					return 1
-				}
-			}
-			return 0
+			return finishPerfRestore(t, r)
 		}
 		stop, done := make(chan struct{}), make(chan struct{})
 		go func() { defer close(done); r.s.hotspotPerfLoop(stop) }()
