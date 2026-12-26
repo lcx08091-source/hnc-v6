@@ -89,14 +89,15 @@ async function check(page, preview) {
     return testDevices.map(d => ({ name: d.name, mac: d.mac }));
   });
   assert.equal(devs.length, 2);
-  const setup = async ({ caps = {}, dev = {}, tpl = {}, batch = false } = {}) => {
+  const setup = async ({ caps = {}, dev = {}, tpl = {}, batch = false, connection = false } = {}) => {
     answer = () => ok;
     posts.length = 0;
-    await page.evaluate(({ caps, dev, tpl, batch }) => {
+    await page.evaluate(({ caps, dev, tpl, batch, connection }) => {
       clearTimeout(pollT); stopSlowPolls(); dismissUndo(true);
       S.page = 'devices'; S.open = {}; S.batch = batch; S.devTab = {}; S.filter = 'all'; S.q = '';
       S.caps = { tc_htb: true, tc_netem: true, uplink_supported: true, uplink_police_supported: true, ...caps };
       S.devices = testDevices.map(d => ({ ...d, ...dev }));
+      if (connection) { S.open[testDevices[0].mac] = true; S.devTab[testDevices[0].mac] = 'conn'; }
       S.picked = {}; S.appLimits = [];
       if (batch) S.devices.forEach(d => { S.picked[d.mac] = true; });
       S.templates = [{ name: '联测', down: 10, up: 4, delay: 101, jitter: 10, loss: 1.25, ...tpl }];
@@ -104,7 +105,7 @@ async function check(page, preview) {
       renderDevices(false);
       window.testUndo = null;
       testToasts.length = 0;
-    }, { caps, dev, tpl, batch });
+    }, { caps, dev, tpl, batch, connection });
   };
   const card = i => page.locator('#dev-list [data-dev="' + devs[i].mac + '"]');
   const field = f => card(0).locator('[data-f="' + f + '"]');
@@ -260,9 +261,76 @@ async function check(page, preview) {
   assert.deepEqual(posts, devs.map(d => ({ action: 'delay_clear', params: { mac: d.mac } })));
   assert.equal(deviceReads, 2);
   assert.deepEqual(await page.evaluate(() => testDevices.map(d => devBy(d.mac).delay)), [40, 0]);
+  console.log('PASS 弱网 409 保留草稿、仅刷新一次且无撤销，批量只计算完成的设备');
+
+  // 封锁脚本可能在写入后超时。名单反映配置，不能替代动作回执和两族规则核验。
+  const blocked = { ok:true, status:'verified', steps:{rules:'verified',script:'verified',v4_block:'verified',v6_block:'verified'} };
+  const interrupted = { http:500, ok:false, error:'partial', status:'partial', detail:'操作中断，重新核对后设备已封锁',
+    steps:{...blocked.steps,reconciliation:'verified'} };
+  const blockSetup = async (on, statuses, batch=false) => {
+    await setup({batch,connection:!batch,dev:{blocked:on,ip:'192.168.43.22'}});
+    deviceReads=0;
+    devicesReply={devices_available:true,rules_available:true,devices:activeRows.map((d,i)=>({...d,status:statuses[i] || 'allowed'}))};
+  };
+  const checkBlock = async (op, expected, level, batch=false) => {
+    const [text,tone]=await finish();
+    assert.match(text,expected);assert.equal(tone,level,text);
+    assert.deepEqual(posts,devs.slice(0,batch?2:1).map(d=>({action:op,params:{mac:d.mac}})));
+    assert.equal(deviceReads,1,'一次名单回读，不补写');
+    assert.equal(await page.evaluate(()=>api.syncBusy),'');
+    if(level!=='ok') assert.equal(await page.evaluate(()=>!!testUndo),false);
+  };
+  await blockSetup(false,['blocked']);
+  answer=()=>interrupted;
+  await card(0).locator('[data-act="hold"]').click({delay:950});
+  await checkBlock('bl_add',/未完整执行.*操作中断.*已封锁/,'warn');
+  assert(await card(0).locator('[data-act="unblock"]').isVisible());
+  for(const [reply,expected,tone,status] of [
+    [{http:0},/结果未确认/,'warn','allowed'],
+    [{...blocked,http:500},/结果未确认/,'warn','allowed'],
+    [{...blocked,ok:false},/结果未确认/,'warn','allowed'],
+    [{http:500,ok:false,status:'failed',detail:'timeout after 10s'},/结果未确认/,'warn','allowed'],
+    [{http:500,ok:false,status:'failed',steps:{reconciliation:'verified'},detail:'原规则已恢复'},/失败.*原规则已恢复/,'err','blocked'],
+    [{ok:true,status:'applied'},/规则未核验/,'warn','allowed'],
+    [{...blocked,steps:{...blocked.steps,v6_block:'unknown'}},/规则未核验/,'warn','allowed'],
+    [blocked,/不一致/,'warn','blocked'],
+    [blocked,/名单未确认/,'warn','unknown']
+  ]){
+    await blockSetup(true,[status]);answer=()=>reply;await action('unblock');
+    await checkBlock('bl_del',expected,tone);
+    assert.equal(await page.evaluate(()=>devBy(testDevices[0].mac).blocked),status==='blocked');
+  }
+  await blockSetup(true,['allowed']);
+  answer=()=>({...blocked,steps:{...blocked.steps,v6_block:'not_applicable'}});
+  await action('unblock');
+  await checkBlock('bl_del',/已解除封锁/,'ok');
+  assert.equal(await page.evaluate(()=>!!testUndo),true);
+  await page.evaluate(()=>{testUndo=null;testToasts.length=0;});
+  posts.length=deviceReads=0;devicesReply.devices[0].status='blocked';answer=()=>blocked;
+  await tap(page.locator('#undo-btn'));
+  await checkBlock('bl_add',/已封锁/,'ok');
+  assert(await card(0).locator('[data-act="unblock"]').isVisible());
+  assert.deepEqual(await page.evaluate(async result=>{
+    const item={mac:testDevices[0].mac,sim:false,block:true,result}, prior=await readDeviceBlocks();
+    const status=()=>deviceBlockFeedback(item,prior).mode;
+    const fresh=status();
+    await loadDevices();
+    return [fresh,status()];
+  },blocked),['complete','unknown'],'不能复用被后续读取淘汰的名单');
+  console.log('PASS 设备封锁和解封按回执与名单回读确认，超时不重发，核验后可撤销');
+  await blockSetup(false,['blocked','blocked'],true);
+  answer=(_,i)=>i===0?blocked:interrupted;
+  await tap(page.locator('[data-act="b-block"]'));await tap(page.locator('#cf-ok'));
+  await checkBlock('bl_add',/封锁 1\/2 台完成.*1 台部分完成.*操作中断/,'warn',true);
+  assert.deepEqual(await page.evaluate(()=>testDevices.map(d=>devBy(d.mac).blocked)),[true,true]);
+  await blockSetup(true,['allowed','blocked'],true);
+  answer=(_,i)=>i===0?{http:0}:blocked;
+  await tap(page.locator('[data-act="b-unblock"]'));await tap(page.locator('#cf-ok'));
+  await checkBlock('bl_del',/解除封锁 0\/2 台完成.*2 台未核验/,'warn',true);
+  assert.deepEqual(await page.evaluate(()=>testDevices.map(d=>devBy(d.mac).blocked)),[false,true]);
+  console.log('PASS 批量封锁和解封只计回执及名单均确认的设备，共用一次回读');
   await page.evaluate(() => { window.req = busySavedReq; window.loadDevices = busySavedLoad; });
   devicesReply = undefined;
-  console.log('PASS 弱网 409 保留草稿、仅刷新一次且无撤销，批量只计算完成的设备');
 
   await setup(); await open(); await delayInputs(); await field('jitter').fill('25');
   answer = () => partial;

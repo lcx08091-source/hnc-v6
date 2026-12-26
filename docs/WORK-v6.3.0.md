@@ -18,6 +18,8 @@
 | Apple 更新公告 | 仅本机面板依据已有系统标签合并提示，不发起探测、不读取系统版本、不向设备推送 | [Apple 公告](https://support.apple.com/en-us/150283)与 [CVE 记录](https://www.cve.org/CVERecord?id=CVE-2026-114015)。实际安装状态由设备所有者确认 |
 
 
+**封锁和解封的关联修复**　完整网络回归中发现脚本可能在内核和配置提交之间中断。注入停顿后，两个协议栈均有规则，保存的名单仍为空，普通规则重放不会主动移除这种残留。RC4 仅针对受影响设备按当前持久意图校正，保留网关、接口、地址归属与双栈检查，页面区分请求中断和实际读回。没有新增后台轮询。
+
 **单独 4G 频点的边界**　查阅了 Android [11 HIDL](https://android.googlesource.com/platform/hardware/interfaces/+/refs/tags/android-11.0.0_r1/radio/1.1/types.hal)、[13](https://android.googlesource.com/platform/hardware/interfaces/+/refs/tags/android-13.0.0_r1/radio/aidl/android/hardware/radio/network/RadioAccessSpecifier.aidl)、[16](https://android.googlesource.com/platform/hardware/interfaces/+/refs/tags/android-16.0.0_r1/radio/aidl/android/hardware/radio/network/RadioAccessSpecifier.aidl)、[17 AIDL](https://android.googlesource.com/platform/hardware/interfaces/+/refs/tags/android-17.0.0_r1/radio/aidl/android/hardware/radio/network/RadioAccessSpecifier.aidl) 的规范。单个指定项最多 8 个频段，信道数另计。设置范围会影响基带后台搜索。可完整还原的表才提供单 EARFCN，其他制式随原表保留。GT7 Pro 两行超限，未找到可证明无损的拆行、合并或清空替代办法。当前[高通 LTE 组合接口](https://github.com/btsearch/bunnylock/blob/016d3404dd97572c0d77e31bc719347025da9390/modem/src/main/java/dev/ririxi/bunnylock/backend/qualcomm/Qualcomm.kt)以频点和 PCI 为一组。不能假定 0 或特殊数值是通配符。
 
 ## RC3 · 选频段和本次读数
