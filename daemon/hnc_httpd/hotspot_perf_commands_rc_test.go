@@ -75,6 +75,10 @@ func TestHotspotPerfStaleTickAfterDisable(t *testing.T) {
 		pending := func() {
 			t.Helper()
 			st := r.s.hotspotPerfStatus()
+			// Wait orders past work, not a subsequent timer fired by
+			// advancing virtual time. Read the helper count under mu.
+			c.mu.Lock()
+			defer c.mu.Unlock()
 			if calls != 1 || st.Enabled || st.Active || st.State != "restore_pending" || !c.owned || !c.hasRecords() {
 				t.Fatalf("early retry: calls=%d owned=%t status=%+v", calls, c.owned, st)
 			}
@@ -92,7 +96,10 @@ func TestHotspotPerfStaleTickAfterDisable(t *testing.T) {
 		pending()
 		time.Sleep(time.Second)
 		synctest.Wait()
-		if calls != 2 || c.owned || c.hasRecords() || r.s.hotspotPerfStatus().State != "off" {
+		state := r.s.hotspotPerfStatus().State
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if calls != 2 || c.owned || c.hasRecords() || state != "off" {
 			t.Fatalf("retry did not restore queues at 15s: calls=%d owned=%t", calls, c.owned)
 		}
 		r.expect(perfRX0, "00000000,000000ff")
