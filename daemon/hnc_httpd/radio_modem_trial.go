@@ -120,6 +120,7 @@ func (c *radioTrialController) lockStatus() radioLockStatus {
 	v.ReceiptOnly = p.Modem.QMI != nil && p.Modem.QMI.AckTrial71
 	if c.canFinishExternal() {
 		v.ExternalReview = c.modem.externalReview
+		v.CanRecheckExternal = v.ExternalReview == ""
 	}
 	if left := radioRemaining(c.deadline); left > 0 {
 		v.State = "trial"
@@ -329,7 +330,16 @@ func (c *radioTrialController) canFinishExternal() bool {
 		radioRemaining(c.uncertainUntil) <= 0 && (c.modem.rechecks >= modemRecheckLimit || p.Attempts >= cardAutoRestores)
 }
 
-func (c *radioTrialController) finishExternal(ctx context.Context) radioLockStatus {
+func (c *radioTrialController) offerExternalReview() radioLockStatus {
+	c.modem.externalReview = radioChallenge()
+	c.modem.detail = "自动核对已结束。基带仍仅有回执，未能证实解除。请先通过独立的厂商工具核对。 已保留恢复记录。"
+	return c.lockStatus()
+}
+
+// A call or a lost GET can interrupt confirmation after the last
+// scheduled check. Explicit recheck must be read-only, unlike restore.
+// Require a fresh click and two more reads to actually retire the record.
+func (c *radioTrialController) reviewExternal(ctx context.Context, finish bool) radioLockStatus {
 	c.modem.externalReview = ""
 	p := c.trial
 	interrupted := func() radioLockStatus {
@@ -353,6 +363,9 @@ func (c *radioTrialController) finishExternal(ctx context.Context) radioLockStat
 			return interrupted()
 		}
 	}
+	if !finish {
+		return c.offerExternalReview()
+	}
 	return c.finishLock("ended_external", "已按你的核对结果停止本次恢复。未下发指令，HNC 无法确认已解锁。")
 }
 
@@ -368,7 +381,7 @@ func (c *radioTrialController) restoreLock(manual bool) radioLockStatus {
 		return c.finishLock("conflict", "本次目标曾被其他设置替换。已停止试用，未再改动网络，请核对当前策略。")
 	}
 	defer func() {
-		if manual && c.trial != nil && !c.loadFailed {
+		if manual && c.trial != nil && !c.loadFailed && c.modem.externalReview == "" {
 			select {
 			case c.wake <- struct{}{}:
 			default:
@@ -465,8 +478,7 @@ func (c *radioTrialController) restoreLock(manual bool) radioLockStatus {
 			if c.canFinishExternal() && sameCards(m, again) && again.frame.peerOK(p) &&
 				radioComparable(again.frame.slots[p.Slot-1].mask) == radioComparable(p.Before) &&
 				q.Base.Same(*v.snapshot) && q.Base.Same(*w.snapshot) {
-				c.modem.externalReview = radioChallenge()
-				return pause("自动核对已结束。基带仍仅有回执，未能证实解除。请先通过独立的厂商工具核对。")
+				return c.offerExternalReview()
 			}
 			return pause("5G 查询仅有回执，未核实本次目标和撤销回执。不会盲目解锁，请核对网络及原有设置。")
 		}
@@ -488,6 +500,10 @@ func (c *radioTrialController) restoreLock(manual bool) radioLockStatus {
 // opening a QRTR client on each tick. A confirmed link loss, stale route or
 // the deadline triggers a bounded read/compare/restore on the original card.
 func (c *radioTrialController) monitorLock() time.Duration {
+	// An earlier wake can be queued while the owner checks the result.
+	if c.modem.externalReview != "" && c.canFinishExternal() {
+		return 0
+	}
 	p := c.trial
 	if left := radioRemaining(c.deadline); left > 0 {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

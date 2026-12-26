@@ -12,6 +12,8 @@
 | 撤销回执丢失后恢复记录长期滞留 | 自动复核用尽且仅回执原状态两读一致时，可在独立核对解除后本机结束。关停前复读，不发命令。正常试用和已知残留不能使用此入口 | 模拟失去回执后跨服务重启复现，另测旧凭据、通话、换卡、第二次 GET 改变及远程拒绝 |
 | 回滚反复停掉本机核对界面 | 未处理记录存在时，保留正常监听的原版 HTTP 服务。显式暂停先检查本机健康，真正停机后仍需恢复核验 | 旧实现中守护程序可用与缺失两种自动回滚、手动暂停均复现。修复后用 Dash 和 BusyBox ash 隔离通过 |
 | 试用期间外部工具接管 | 发送前在同一客户端再查策略。见到其他目标后不因原数值再次出现而恢复写权限 | 隔离内核中模拟基带及 Go 时序测试，不代表真实调制解调器 |
+| 系统选网被其他工具接管 | 仅在还原读回时识别同一频段的合法多频点表。发现被替换后，即使重启时目标又相同也不再写入。试用与原表范围不变 | `TestRadioRangeMultiChannelReplacement` 覆盖撤销前后两种接管时机 |
+| 外部恢复确认遇到来电或读回中断 | 改为允许主动只读复核，需重新勾选确认。仅靠刷新不重发命令。短期保留已停止本机恢复的结果 | `TestRadioExternalRecoveryInterrupted` 与 WebUI 交互测试 |
 | 4G 单频点 | 按系统选网表判断可恢复性。对超宽表、部分高通缺少其他已允许制式与 DCS1800 回写风险给出原因 | [Android 接口](https://android.googlesource.com/platform/hardware/interfaces/+/refs/tags/android-16.0.0_r1/radio/aidl/android/hardware/radio/network/IRadioNetwork.aidl)和[社区兼容记录](https://github.com/btsearch/bunnylock/blob/016d3404dd97572c0d77e31bc719347025da9390/modem/src/main/java/dev/ririxi/bunnylock/backend/HalLocks.kt)。GT7 Pro 原表超宽，未试写 |
 | Apple 更新公告 | 仅本机面板依据已有系统标签合并提示，不发起探测、不读取系统版本、不向设备推送 | [Apple 公告](https://support.apple.com/en-us/150283)与 [CVE 记录](https://www.cve.org/CVERecord?id=CVE-2026-114015)。实际安装状态由设备所有者确认 |
 

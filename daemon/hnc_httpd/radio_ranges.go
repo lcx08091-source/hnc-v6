@@ -20,9 +20,8 @@ type rangeOptions struct {
 	NR  []int `json:"nr"`
 }
 type rangeRow struct {
-	ran     int
-	bands   []int
-	channel int // -1 means no channel filter
+	ran   int
+	bands []int
 }
 type rangeRows []rangeRow
 type rangePlan struct {
@@ -37,11 +36,20 @@ func decimalField(s string, limit int) (int, bool) {
 }
 
 func parseRanges(line string, baseline bool) (rangeRows, bool) {
+	if baseline {
+		return parseRangeTable(line, 0)
+	}
+	return parseRangeTable(line, 1)
+}
+
+// Return only the band lists. Ownership compares the complete canonical
+// table from RadioCards, including every channel, without rewriting it.
+func parseRangeTable(line string, maxChannels int) (rangeRows, bool) {
 	if len(line) == 0 || len(line) > 2048 {
 		return nil, false
 	}
 	var rows rangeRows
-	prev, channels := 0, 0
+	prev, hasChannels := 0, false
 	for _, s := range strings.Split(line, ";") {
 		parts := strings.Split(s, ":")
 		if len(parts) != 3 {
@@ -52,7 +60,7 @@ func parseRanges(line string, baseline bool) (rangeRows, bool) {
 			return nil, false
 		}
 		prev = n
-		row := rangeRow{ran: n, channel: -1}
+		row := rangeRow{ran: n}
 		last := 0
 		for _, b := range strings.Split(parts[1], ",") {
 			v, ok := decimalField(b, 512)
@@ -63,15 +71,18 @@ func parseRanges(line string, baseline bool) (rangeRows, bool) {
 			last = v
 		}
 		if parts[2] != "-" {
-			if baseline || channels != 0 || len(row.bands) != 1 || (n != 3 && n != 6) {
+			if maxChannels == 0 || hasChannels || len(row.bands) != 1 || (n != 3 && n != 6) {
 				return nil, false
 			}
-			v, ok := decimalField(parts[2], 3279165)
-			if !ok || !validRangeChannel(n, row.bands[0], v) {
-				return nil, false
+			last := -1 // LTE EARFCN zero is valid.
+			for i, field := range strings.Split(parts[2], ",") {
+				v, ok := decimalField(field, 3279165)
+				if i >= maxChannels || !ok || v <= last || !validRangeChannel(n, row.bands[0], v) {
+					return nil, false
+				}
+				last = v
 			}
-			row.channel = v
-			channels++
+			hasChannels = true
 		}
 		rows = append(rows, row)
 	}
@@ -200,7 +211,16 @@ func (c *radioTrialController) getRanges(ctx context.Context, slot int, id strin
 		return "", cardReason(line)
 	}
 	line = strings.TrimPrefix(line, "RANGES ")
-	if _, ok := parseRanges(line, false); !ok {
+	var ok bool
+	if recovery {
+		// A stable CHECK_RANGES can report another application's
+		// multi-channel selection. Only a replacement can have more
+		// than one channel. Keep the RadioAccessSpecifier limit.
+		_, ok = parseRangeTable(line, 32)
+	} else {
+		_, ok = parseRanges(line, false)
+	}
+	if !ok {
 		return "", "系统选网列表无法完整核对，未覆盖原有配置。"
 	}
 	return line, ""

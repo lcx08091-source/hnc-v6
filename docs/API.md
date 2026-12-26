@@ -2366,6 +2366,7 @@ RC3 的手动护航要求当前有明确设备归属，过期或冲突的旧地�
 | `apply` | 传 `slot`、`token`、一个 `family` 和对应参数。频段用 `lte`、`sa`、`nsa` 或系统选网的 `nr`，传 `bands` 非空子集。单频点用 `lte_channel` 或 `nr_channel`，传 `band`、`channel`。高通 `lte_pci` 和 `nr_pci` 另传 `pci`。高通 NR 还需 `scs`，单位 kHz，频点按 SSB 核对。允许的组合以本次核对为准 |
 | `extend` | 仅传当前试用 `token`。`can_extend` 为真时可延长一次，重新回读并更换令牌，不重复下发策略 |
 | `restore` | 仅传当前试用 `token`。只撤销仍可归属当前记录的修改。以 `restored` 判断设置已回读 |
+| `recheck_external` | 仅在 `recovering` 带有 `can_recheck_external=true` 时由机主点「只读复核」。传当前恢复 `token`。不发送设置、撤销或解锁指令。连续两次核对原卡与原策略后可签发新的 `external_review`，仍需机主单独确认 |
 | `finish_external` | 仅在 `recovering` 携带 `external_review` 时可见。用户通过厂商工具独立确认恢复后，传 `token`，值取自本次 `external_review`。常规试用令牌无效。重新核对两轮后可返回 `ended_external`，只表示停止 HNC 恢复，不能作为已解锁证据 |
 | `acknowledge` | 仅传 `notice`。用于本机用户已独立核对网络后关闭 `unconfirmed` 提醒。服务重启后要重新读取。关闭提醒不向基带发送指令，也不证明已解锁 |
 
@@ -2373,7 +2374,7 @@ RC3 的手动护航要求当前有明确设备归属，过期或冲突的旧地�
 
 **撤销回执**　精确目标已核实、撤销获确认、随后两次查询仍只有回执时返回 `unconfirmed`。手动恢复可能返回 HTTP 409，请用 `state` 或 `preference.lock` 查看提醒。它在本机保留至主动关闭，只有 `notice` 凭据，不再携带可恢复的目标。没有核实过目标或缺少撤销回执时可能仍为 `recovering`，不得把它当成可关闭的提醒。
 
-**丢失回执**　对 5G 旧锁仅有回执的当前小区试用，若自动核对已结束且两轮仍与原始仅回执状态一致，`external_review` 允许机主确认已独立恢复。该凭据只在内存中有效，新的恢复操作或重启使其失效。提交后再用原卡读取两次，原订阅、原策略、上网卡核对或返回类型不符时保留记录。这条路径不会下发选网命令，禁止自动调用。
+**丢失回执**　对 5G 旧锁仅有回执的当前小区试用，若自动核对已结束且两轮仍与原始仅回执状态一致，`external_review` 允许机主确认已独立恢复。该凭据只在内存中有效，新的恢复操作或重启使其失效。提交后再用原卡读取两次，原订阅、原策略、上网卡核对或返回类型不符时保留记录。这条路径不会下发选网命令，禁止自动调用。通话或读取中断时凭据作废，可手动只读复核。普通 `state` 不会启动基带重查。`ended_external` 会作为近期结果短暂保留，不能据此判断已解锁。
 
 频段列表与频点范围分开判定。`options.lte/sa/nsa` 或 `ranges.lte/nr` 为当前可比较的列表，不可按硬件全集补齐。频点与 PCI 使用 `targets.lte`、`targets.nr` 及高通的 `targets.scs`，后者按频段号返回 kHz 列表。读取精度不足或锁状态未知时相应候选可为空。旧后端缺少 `targets` 时请更新后端，不根据频段号猜测频点。`probe`、`observe`、`serving`、`review` 均不下发选网设置。
 

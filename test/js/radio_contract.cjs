@@ -264,6 +264,10 @@ func TestWebUIRadioContract(t *testing.T) {
 			if c.trial==nil||c.trial.Modem==nil {t.Fatal("no modem trial")}
 			c.deadline=time.Time{}
 			c.monitorLock()
+		case "externalCall":
+			rig.phone.guard="CALL"
+		case "externalIdle":
+			rig.phone.guard="OK"
 		case "dropClearReply":
 			rig.dropAck=true
 		case "checkClear":
@@ -1932,6 +1936,27 @@ async function verify(page, html, call, guided) {
       else assert.match(await pref.innerText(),/请刷新偏好/);
     }
     externalFailure=undefined;
+    // Interrupt a genuine local review, after all scheduled checks have stopped.
+    // A passive refresh must not re-arm it or send a modem command.
+    await reveal();
+    await call('externalCall');
+    await agreed.check();
+    await tap('lock-finish-external');
+    assert.equal(latest().status,409);
+    assert.equal(JSON.parse(latest().body).lock.can_recheck_external,true);
+    assert.equal(await section.count(),0);
+    await call('externalIdle');
+    await tap('state');
+    assert.equal(await section.count(),0);
+    const retry=events.length;
+    await tap('lock-recheck-external');
+    assert.deepEqual(ops(retry),['recheck_external']);
+    assert.equal(latest().status,200);
+    const renewed=JSON.parse(latest().body).lock;
+    assert.notEqual(renewed.external_review,exhausted.external_review);
+    assert.equal(renewed.token,exhausted.token);
+    assert(await summary.isVisible());
+    assert(!await agreed.isChecked());
     for (const background of [true,false]) {
       await reveal(background?{external_review:expired}:undefined);
       await fitsThemes();
@@ -1949,7 +1974,7 @@ async function verify(page, html, call, guided) {
       } finally { release(); hold=null; }
       await idle();
       assert.deepEqual(ops(start),['finish_external']);
-      assert.deepEqual(latest().input,{op:'finish_external',token:background?expired:exhausted.external_review});
+      assert.deepEqual(latest().input,{op:'finish_external',token:background?expired:renewed.external_review});
       if (background) {
         assert(await limits.isHidden());
         assert.doesNotMatch(await pref.innerText(),/无法确认本机恢复是否已停止/);
@@ -1962,7 +1987,11 @@ async function verify(page, html, call, guided) {
     assert((await pref.innerText()).includes(ended.detail));
     assert.match(await pref.innerText(),/无法确认已解锁/);
     assert.equal(await panel.getByRole('button',{name:'刷新偏好',exact:true}).count(),1);
-    assert(events.slice(afterClear).every(e=>['state','finish_external'].includes(e.op) && e.lockWrites===2 && e.writes===0));
+    await page.evaluate(()=>window.dispatchEvent(new Event('pagehide')));
+    await tap('state');
+    assert.equal(JSON.parse(latest().body).preference.recent_lock.state,'ended_external');
+    assert.match(await limits.innerText(),/上次试用.*无法确认已解锁/);
+    assert(events.slice(afterClear).every(e=>['state','recheck_external','finish_external'].includes(e.op) && e.lockWrites===2 && e.writes===0));
     console.log('PASS 撤销回执丢失且自动核对结束后，独立确认、专用凭据、失败重读、迟到回执隔离，结束本机恢复不写基带');
   }
 }
