@@ -408,7 +408,7 @@
       available = p.cards.slots.filter(function (s) {
         return s.known && (s.nr || s.lte) && s.can_probe === true;
       }).map(function (s) { return s.slot; });
-      if (last && known(last) && !last.token && ['restored','conflict'].indexOf(last.state) >= 0 &&
+      if (last && known(last) && !last.token && ['restored','conflict','ended_external'].indexOf(last.state) >= 0 &&
           Object.prototype.hasOwnProperty.call(labels, last.family) && typeof last.detail === 'string') {
         recent = '上次试用 · ' + card(last.slot) + ' · ' + labels[last.family] + '。' + last.detail;
       }
@@ -833,11 +833,16 @@
     }
     // Only the controller can determine whether its recovery attempts
     // are exhausted. A normal restore ticket never authorizes this exit.
-    function canFinishExternal(v) {
+    function isExternalRecovery(v) {
       return v && v.state === 'recovering' && v.backend === 'qmi' && validSlot(v.slot) &&
         v.receipt_only === true && (v.family === 'nr_pci' || v.family === 'nr_channel') &&
-        validToken(v) && validKey(v.external_review) && v.external_review !== v.token &&
-        !v.can_extend && !v.notice && !v.sample;
+        validToken(v) && !v.can_extend && !v.notice && !v.sample;
+    }
+    function canRecheckExternal(v) {
+      return isExternalRecovery(v) && v.can_recheck_external === true && !v.external_review;
+    }
+    function canFinishExternal(v) {
+      return isExternalRecovery(v) && !v.can_recheck_external && validKey(v.external_review) && v.external_review !== v.token;
     }
     function externalControls() {
       box.insertAdjacentHTML('beforeend', '<details class="radio-lock" id="radio-lock-external">' +
@@ -905,7 +910,8 @@
         box.innerHTML = title(heading(v)) + '<strong>' + labels[v.family] + '</strong>' + note(v.detail) +
           (v.service_match === true ? note('后续仍可能切换小区。') : '') +
           '<div class="note" id="radio-lock-left" role="status"></div>' +
-          group((v.state === 'trial' && v.can_extend === true && !v.receipt_only ? action('extend','延至 30 分钟') : action('state','刷新记录')) +
+          group((v.state === 'trial' && v.can_extend === true && !v.receipt_only ? action('extend','延至 30 分钟') :
+              canRecheckExternal(v) ? action('recheck-external','只读复核') : action('state','刷新记录')) +
             action('restore','立即恢复',true));
         if (canFinishExternal(v)) externalControls();
         if (v.state === 'trial') {
@@ -920,7 +926,7 @@
         }
         return;
       }
-      if (['idle','unavailable','conflict','restored'].indexOf(v.state)<0 || v.token) invalid();
+      if (['idle','unavailable','conflict','restored','ended_external'].indexOf(v.state)<0 || v.token) invalid();
       var canSwitch = v.state === 'unavailable' && v.backend === 'qmi' && validSlot(v.slot);
       if (canSwitch) subscriber = v.slot;
       box.innerHTML = title(known(v) ? heading(v) : '') + note(v.detail || '当前没有待恢复的试用。') +
@@ -941,7 +947,7 @@
       function live() { return seq === epoch && !document.hidden && !env.closed(); }
       function failure(e) {
         if (!live()) return;
-        if (e && e.status === 409 && e.body && e.body.lock && ['recovering','conflict','restored','trial','unconfirmed'].indexOf(e.body.lock.state) >= 0) {
+        if (e && e.status === 409 && e.body && e.body.lock && ['recovering','conflict','restored','trial','unconfirmed','ended_external'].indexOf(e.body.lock.state) >= 0) {
           try { result(e.body.lock); return; } catch (_) {}
         }
         var msg = write ? '未能核对操作结果。请核对本机试用状态，勿重复写入。' : '未能读取当前状态，请稍后再试。';
@@ -966,6 +972,7 @@
             op === 'apply' && (r.lock.slot !== body.slot || r.lock.family !== body.family || r.lock.state !== 'trial') ||
             op === 'apply' && body.sample && (r.lock.backend !== 'qmi' || r.lock.service_match !== true ||
               !!r.lock.receipt_only !== !!body.accept_unknown || r.lock.seconds > 60) ||
+            op === 'recheck_external' && (!canFinishExternal(r.lock) || r.lock.token !== body.token) ||
             op === 'restore' && !refused && r.lock.state !== 'restored') invalid();
         if (refused) {
           if (typeof r.lock.detail !== 'string' || r.lock.state === 'ready') invalid();
@@ -1019,6 +1026,7 @@
         }
       } else if (op === 'apply' && intent) applyIntent();
       else if (op === 'state') request({op:'state'});
+      else if (op === 'recheck-external' && canRecheckExternal(active)) request({op:'recheck_external',token:active.token});
       else if ((op === 'restore' || op === 'extend') && active) request({op:op,token:active.token});
     }
     return { reset:reset, fromPreference:controls, click: click };
