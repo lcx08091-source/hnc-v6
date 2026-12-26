@@ -824,8 +824,9 @@
         var v = r && r.lock;
         if (!v || r.ok !== true || v.state !== 'idle' || v.notice || v.token ||
             typeof v.detail !== 'string' || !v.detail.trim()) invalid();
-        env.invalidate(false);
-        box.innerHTML = title('') + note(v.detail) + group(action('cancel','刷新偏好'));
+        reset();
+        env.invalidate(false, v.detail);
+        $('#radio-pref').parentNode.scrollIntoView({block:'nearest'});
       }).catch(function () {
         if (live()) status.textContent = '无法确认提醒是否已关闭，请刷新偏好。';
       }).then(function () { if (!env.closed()) env.end(); });

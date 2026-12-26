@@ -1794,12 +1794,15 @@ async function verify(page, html, call, guided) {
       assert.equal(closed.state,'idle');
       if (background) assert.equal(await limits.textContent(),'');
       else {
-        assert((await limits.innerText()).includes(closed.detail));
+        assert((await pref.innerText()).includes(closed.detail));
+        assert(await limits.isHidden());
+        assert.equal(await panel.getByRole('button',{name:'刷新偏好',exact:true}).count(),1);
+        assert(await button('state').isVisible());
         assert(await unavailable('lock-acknowledge') && await unavailable('lock-probe-2'));
       }
     };
     await closeWarning(current.notice,false);
-    await tap('lock-cancel');
+    await tap('state');
     assert(await button('lock-probe-2').isVisible());
     assert.equal(latest().lockWrites,2);
     console.log('PASS 未确认解除提醒跨重启保留，旧凭据、缺失回执及刷新失败不开放写入，本机主动关闭只发一次且不改网络');
