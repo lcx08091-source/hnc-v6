@@ -85,9 +85,18 @@ async function check(page, html, readOnlyStorage = false) {
   assert.doesNotMatch(await patch.innerText(),/Private|private|192\.0\.2|02:00|已发现漏洞|已受影响/);
   assert(!await page.locator('#al-all').count() && !await page.locator('#al-clear').count());
   assert(!await page.locator('#sheet').getByText('一切正常').count());
+  // A rule read can fail even when devices_available is true. The UI
+  // keeps the old rows in that case, including the old "online" bit.
+  await page.evaluate(() => {
+    applyDevices({devices:[],hotspot_active:true,devices_available:true,rules_available:false});
+  });
+  assert(!await patch.count() && !await dot.isVisible(), 'partial snapshot retained an old update reminder');
+  await page.evaluate(() => {syntheticList();});
+  await patch.waitFor({state:'visible'});
+  assert(await dot.isVisible());
   await page.evaluate(() => {deviceSnapshotError(null);});
   assert(!await patch.count());
-  await page.evaluate(() => {syntheticList();});
+  await page.evaluate(() => {syntheticList(); paintFresh();});
   await patch.waitFor({state:'visible'});
   await page.addStyleTag({content: '#sheet,#sheet *{animation:none!important;transition:none!important}'});
   await page.evaluate(()=>new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(()=>done()))));
