@@ -26,6 +26,113 @@
 
 **单独 4G 频点的边界**　查阅了 Android [11 HIDL](https://android.googlesource.com/platform/hardware/interfaces/+/refs/tags/android-11.0.0_r1/radio/1.1/types.hal)、[13](https://android.googlesource.com/platform/hardware/interfaces/+/refs/tags/android-13.0.0_r1/radio/aidl/android/hardware/radio/network/RadioAccessSpecifier.aidl)、[16](https://android.googlesource.com/platform/hardware/interfaces/+/refs/tags/android-16.0.0_r1/radio/aidl/android/hardware/radio/network/RadioAccessSpecifier.aidl)、[17 AIDL](https://android.googlesource.com/platform/hardware/interfaces/+/refs/tags/android-17.0.0_r1/radio/aidl/android/hardware/radio/network/RadioAccessSpecifier.aidl) 的规范。单个指定项最多 8 个频段，信道数另计。设置范围会影响基带后台搜索。可完整还原的表才提供单 EARFCN，其他制式随原表保留。GT7 Pro 两行超限，未找到可证明无损的拆行、合并或清空替代办法。当前[高通 LTE 组合接口](https://github.com/btsearch/bunnylock/blob/016d3404dd97572c0d77e31bc719347025da9390/modem/src/main/java/dev/ririxi/bunnylock/backend/qualcomm/Qualcomm.kt)以频点和 PCI 为一组。不能假定 0 或特殊数值是通配符。
 
+### RC4 交付复核
+
+- 产品提交 [`e8da98da8188`](https://github.com/lcx08091-source/hnc-v6/commit/e8da98da81881d9f521011fe1c4572ae5aeb8773)。[打包与测试](https://github.com/lcx08091-source/hnc-v6/actions/runs/51921071391) · [Dev 预发布](https://github.com/lcx08091-source/hnc-v6/releases/tag/v6.3.0-rc.4) · [Android KVM](https://github.com/lcx08091-source/hnc-v6/actions/runs/51925083676) · [手机图解](RADIO-v6.3.0-rc4.md)。已检查 GitHub 的预发布标记、稳定版 `v6.2.0` 和 Dev 清单。旧稳定版 ARM64 及 RC3 ARMv7 的更新检查在 Linux QEMU 用户模式下请求公开清单，两种通道的版本和 ABI 地址均符合预期。
+- 候选包的 DEX 和 WebUI 经 AOSP x86_64 API 29 至 37.2 共 10 组镜像核验。29、30 只读，31 起共 8 组虚拟卡测试自动恢复。31 至 35 不提供原生选网正向结果，相应子项跳过并验证不开放写入。36 和 37.2 另在浏览器各做六项操作。模拟器不含实体基带。
+- Android 两种安装包逐一核对内容、校验值、版本和架构。临时目录模拟安装 8 种情况，另拒绝 4 种错误架构。压缩 WebUI 从 ARM64 包解出，与 Go 控制器、电话与基带替身联测。17 组前后端契约通过。公告提醒另测真实接口生成的合成设备数据，远程、过期及不完整快照不触发。
+- 整合了 [Dev 同期更新](https://github.com/lcx08091-source/hnc-v6/commit/db84306ff04af408557ccaedacf2109464e14d9a)。[计时测试](https://github.com/lcx08091-source/hnc-v6/commit/4fe727d89d4818b6a6c414cb9db614b11b0c08c8) 与候选标签的后端源码相同。[页面回归](https://github.com/lcx08091-source/hnc-v6/commit/9ecdcec36272bcabf8456f629f546b416216ad13) 与候选标签的 WebUI 和 JS 测试相同。合入回滚提示和地址换主修复后，另用候选标签核对完整契约、后台、脚本、双架构包和隔离内核。
+- Linux 宿主 `go vet` 和 `go test -race` 通过。后端 2059 项，dpid 854 项，另跳过设备发现一项。GitHub 打包的 Shell 套件通过 2487/2488，同一依赖跳过 1 项。隔离 Linux 另跑 `TestDevscanSim` 通过，用时 148.81 秒。前述通过数字按测试输出的顶层用例计，包含各包用例。
+- 另一次独立联测从本机 HTTP 处理器发出请求，经过恢复记录、内部消息编解码和 Linux QRTR 套接字。合成电话与基带分别模拟主副订阅。4G、SA、NSA 频段和 4G 频点加 PCI 恢复原值。两种 5G 目标撤销后仅有回执，接口均返回 409，重新加载后仍为「解除状态未确认」。共 6 次写入、6 次撤销，另一卡未变。未执行 Android 私有子进程或真实基带写入。
+- 按当前服务小区选点的 Go 接口与 Java 联测 7 项通过。Android API 36、37 的电话服务由 JVM 替身提供，基带由测试程序模拟。3 种请求分别在指定订阅写入并撤销，定位不可用、上网卡变化、制式切换与后台执行时制式变化 4 种情况写入数均为零。
+- 单独 4G 频点另用真实 Go 请求处理与 Java 助手联测。API 31、33、36、37 的 JVM 电话服务替身完成按卡写入、保留 5G 行与两次恢复核对。两种超宽表、空表、已有信道均未调用设置，否定回调后未补写。未接真实厂商 RIL。
+- 两次并行负载下的单应用限速测试各有 5 项超过 6 秒，两轮重合 3 项。编译错峰后使用相同的计时工具和 6 秒上限，58 项通过，成功下发最长 2.41 秒。完整打包套件另在独立目录从头执行，保留原断言。此处为 Linux 宿主与模拟命令结果，不代表手机耗时。
+- Linux 6.12.117 隔离来宾中同一设备的 1 个 IPv4 和 2 个 IPv6 地址同时上行，设置共享 1 Mbps。稳定段 40 秒，IP 层合计 0.995 Mbps，UDP 载荷 0.962 Mbps，撤销后对照 1.948 Mbps。另核对另一设备的动作未变化，全部撤销后无本次过滤器和标记。
+- ARMv7 与 ARM64 在 QEMU Linux 用户模式下分别通过 247 项和 247 项选定回归。另在无网卡 Linux 6.12.117 来宾运行真实 QRTR 套接字，基带使用协议替身，共 20 次模拟写请求，开始和结束均为 9 个文件描述符。
+- 使用真实时钟、模拟手机和基带。原锁仅回执时，超时和断网分别用时 1 分 1.02 秒 和 21.53 秒，都保留「解除状态未确认」。有明确可恢复原值的另一组试用延长后，30 分 1.14 秒 完成恢复。持续 45 分 2.03 秒 的联动检查完成 3 轮、8100 次状态读取，含自动共享、性能和制式恢复。
+- 附加的 IPv6 故障注入测试首次在独立模式 BusyBox 上有 6 项无法建立基线。确认内置 ip 截走了测试命令。按 PATH 加载替身，或在独立模式显式绑定同一组替身，两种方式均 6/6 通过。未改产品脚本或用例断言。
+- RC3 的外部计时脚本只允许五次策略查询。RC4 恢复增加独立的第二次读回，两个旧断言都在第六次查询报错，日志列为失败。新脚本严格核对六次查询的顺序、两次还原后读数与间隔，期间仅一次试用写入和一次还原写入。仓库内断言未放宽。
+- 较早的 45 分钟联测在第 3 轮第 742 秒复现关闭热点性能时的提前重试。独立用例复现多余的第 2 次立即恢复。修正后，注入同一故障的 45 分钟联测和第 14、15 秒定时边界都通过。测的是控制器、真实定时器与模拟的接收队列，未测手机温度和功耗。
+- 按卡读取服务制式的 JVM 测试曾将一次换卡报告成读数不稳定。确认与首次制式读取无结果有关。修复后，正常、未提供、拒绝和超时四种读取都识别换卡。旧代码同样拒绝写入。完整框架替身中，RadioCards 有 546 项，保留原断言和时限。
+- 初次核验中，本机 TCG 整套联测耗尽六分钟时限，双核复核时又遇到封锁脚本超时。独立故障注入复现了保存前中断导致名单为空、双栈仍封锁。修正后在隔离来宾先复测原故障，再分别在封锁和解封的保存前后中断。四次均只按当前名单校正，IPv4、IPv6 和持久状态吻合，原操作均报告未完整执行。
+- [首次 Linux KVM 核验](https://github.com/lcx08091-source/hnc-v6/actions/runs/51900630598) 有一组失败。原日志记录多出 66 字节，未抓包。隔离复现捕获了局域网 TCP 的最后一个确认包，在外网测试开始前计数就已增加 66 字节。局域网收尾改成双端确认，仍要求外网流量向局域网队列贡献零字节。另做反向验证，故意误分配一帧 66 字节的测试流量，原断言如期拦截。
+- 修复了只恢复部分队列时，旧的 IPv4 封禁残留给接手同一地址的设备的问题。原有 7 项通过、4 项失败，修复后 11 项通过。回滚测试新增校验，旧版无法识别共享限速动作编号时，保留归属信息并明确提示重启，不盲删其他规则。
+- [整合后 Linux KVM 核验](https://github.com/lcx08091-source/hnc-v6/actions/runs/51911485238) 八组均通过。以下数据来自该轮无外部网卡的隔离 Linux 6.12.117 来宾。使用合成热点能力、实际 HTTP 请求、veth、IFB 和内核队列。结果不代表手机的卸载路径或无线性能。
+- 限速经过 HTTP 写入并核对内核 HTB。下行 8、上行 12 Mbps 对应 1,000,000 和 1,500,000 B/s。改成 2 和 1 Mbps 后，扣除预热，TCP 应用层下行 1.913 Mbps（41.82 秒），上行 0.956 Mbps（41.82 秒）。撤销后复查两端队列和不限速吞吐。
+- 弱网配置往返 120 ms、每向抖动 20 ms。RTT 中位数从 0.05 到 116.00 ms，撤销后 0.04 ms。150 个抖动样本的 P10 / P90 为 81.80 / 163.00 ms。单向配置丢包 12.5%，下行 174/1200（14.50%），上行 138/1026（13.45%），往返 312/1200（26.00%）。计数与内核丢弃总和一致。
+- GitHub 提示部分 Actions 仍声明 Node.js 20，本次由平台使用 Node.js 24 执行。构建和 KVM 作业通过。后续维护工作流时再升级这些依赖。
+- 待实机确认的项目包括 GT7 Pro 两种 5G 目标撤销后的物理状态、另一卡、长时驻留、厂商 WebView 和 Root 管理器。Android 选网原表超宽仍跳过。无天玑私有锁小区写入结论。
+
+<details>
+<summary>Android 10 至 17 分镜像结果与各作业链接</summary>
+
+[仅模拟器的作业](https://github.com/lcx08091-source/hnc-v6/actions/runs/51925083676)  ·  [专用分支的测试源码](https://github.com/lcx08091-source/hnc-v6/tree/0b50355d9669513ddf34893f39d48bd5a7fcd212/tools/radio-kvm)
+
+各作业校验 ARM64 ZIP，取包内 38 个 WebUI 文件和 DEX，推入 DEX 后再从 Android 取回做二进制比对。Go 在同一产品源码上为 x86_64 编译，对比正式候选提交，daemon、src、webroot、bin 与 tools/applabel 目录只多出三个 AVD 测试文件。虚拟单卡，未刷入模块，无物理射频。独立旧版 SH 核对使用原测试构建，未替代 WebUI 的 DEX。
+
+- ARM64 ZIP SHA-256 `0d6f6415894403fa9879adfb7b216e1a281de7dcf7431f428f953515a6bb3304`
+- 程序内 DEX SHA-256 `16d65fadf010b9e172c975a3b144c07da166336ac26ad662d1d40c232950cff5`
+- 压缩 radio.js SHA-256 `05354c3ab567a02389ee2529e251ca0bfd68580d3d7dd888166370655034ea9e`
+
+| API 与证据 | Android 偏好读取 | 系统选网 | 试切及计时恢复 | 浏览器 | 频段权限检查 | 当前小区权限检查 |
+|---|---|---|---|---|---|---|
+| [29](https://github.com/lcx08091-source/hnc-v6/actions/runs/51925083676/job/160541149832) | 通过 | 旧接口 | 未执行 | 未执行 | 版本不提供 | 版本不提供 |
+| [30](https://github.com/lcx08091-source/hnc-v6/actions/runs/51925083676/job/160541149977) | 通过 | 旧接口 | 未执行 | 未执行 | 版本不提供 | 版本不提供 |
+| [31](https://github.com/lcx08091-source/hnc-v6/actions/runs/51925083676/job/160541149866) | 通过 | FRAMEWORK_NULL，正向项跳过 | 允许 5G，60.94 秒 | 未执行 | 关闭时拦截，开启后卡槽一致 | 关闭时拦截，开启后无可用数据路径 |
+| [32](https://github.com/lcx08091-source/hnc-v6/actions/runs/51925083676/job/160541149587) | 通过 | FRAMEWORK_NULL，正向项跳过 | 允许 5G，60.55 秒 | 未执行 | 关闭时拦截，开启后卡槽一致 | 关闭时拦截，开启后无可用数据路径 |
+| [33](https://github.com/lcx08091-source/hnc-v6/actions/runs/51925083676/job/160541149894) | 通过 | GET_FAILED，正向项跳过 | 允许 5G，61.33 秒 | 未执行 | 关闭时拦截，开启后卡槽一致 | 关闭时拦截，开启后无可用数据路径 |
+| [34](https://github.com/lcx08091-source/hnc-v6/actions/runs/51925083676/job/160541149898) | 通过 | GET_FAILED，正向项跳过 | 允许 5G，60.85 秒 | 未执行 | 关闭时拦截，开启后卡槽一致 | 关闭时拦截，开启后无可用数据路径 |
+| [35](https://github.com/lcx08091-source/hnc-v6/actions/runs/51925083676/job/160541150045) | 通过 | GET_FAILED，正向项跳过 | 允许 5G，61.32 秒 | 未执行 | 关闭时拦截，开启后卡槽一致 | 关闭时拦截，开启后无可用数据路径 |
+| [36](https://github.com/lcx08091-source/hnc-v6/actions/runs/51925083676/job/160541150049) | 通过 | EMPTY | 暂停 5G，61.30 秒 | 六项操作及最终还原 | 关闭时拦截，开启后卡槽一致 | 关闭时拦截，开启后活动卡和数据制式一致 |
+| [37.0](https://github.com/lcx08091-source/hnc-v6/actions/runs/51925083676/job/160541150006) | 通过 | EMPTY | 暂停 5G，60.79 秒 | 未执行 | 关闭时拦截，开启后卡槽一致 | 关闭时拦截，开启后活动卡和数据制式一致 |
+| [37.2](https://github.com/lcx08091-source/hnc-v6/actions/runs/51925083676/job/160541149917) | 通过 | EMPTY | 暂停 5G，60.97 秒 | 六项操作及最终还原 | 关闭时拦截，开启后卡槽一致 | 关闭时拦截，开启后活动卡和数据制式一致 |
+
+API 31–35 先验证原始无 LTE 环境拒写，再在一次性模拟器准备具备 LTE 的基线。计时包含请求、写入、回读和恢复。之后恢复虚拟卡原始配置。API 36 及以上采用原镜像支持的网络许可。所有涉及系统选网的作业都验证未出现不安全写入入口。
+
+</details>
+
+| GitHub 预发布附件 | 字节 | SHA-256 |
+|---|---:|---|
+| [HNC-v6_3_0-rc_4-arm64.zip](https://github.com/lcx08091-source/hnc-v6/releases/download/v6.3.0-rc.4/HNC-v6_3_0-rc_4-arm64.zip) | 14,835,342 | `0d6f6415894403fa9879adfb7b216e1a281de7dcf7431f428f953515a6bb3304` |
+| [HNC-v6_3_0-rc_4-armv7.zip](https://github.com/lcx08091-source/hnc-v6/releases/download/v6.3.0-rc.4/HNC-v6_3_0-rc_4-armv7.zip) | 15,641,828 | `caa780a67b13002c7a08b80fa269e28eb46561525488372158428e8ceedfe889` |
+| [dpi-rules.zip](https://github.com/lcx08091-source/hnc-v6/releases/download/v6.3.0-rc.4/dpi-rules.zip) | 46,985 | `e57df8fe4a389dbde18fa2e29d214219618249489d88c20beb0b9f24f6b2a5ad` |
+
+<details>
+<summary>4G 单频点的适用范围、9 项联测和资料出处</summary>
+
+**GT7 Pro 目前可验证的是 4G 频点与 PCI 的组合。** 用户 V7.0 脚本曾读回该组合，恢复后两次一致。V7.2 至 V7.4 报告的系统原表有 4G、5G 两行各超过 8 个频段。RC4 读到这样的原表时会保留它，跳过系统选网写入。是否启用取决于本次读回的表和系统能力，不按品牌或机型一刀切。
+
+**两条不同的路径**
+
+1. **高通小区控制**　已核对的 LTE 接口每个目标都要提供 EARFCN 和 PCI。PCI 0 表示一个有效的物理小区标识。即便列出眼下可见的全部 PCI，后来在同频出现的新小区也可能被排除。不能把这个策略当作任意 PCI 的单频点。
+2. **Android 系统选网**　只有可核对原表且能完整保留其他行时才显示试用。一条指定项的频段列表上限为 8，信道列表另计，不能把这解释成整部手机只支持 8 个频段。AOSP 描述的是后台搜索范围。即便精确读回 EARFCN 也不能证明设备会持续驻留。
+3. **不盲改原表**　有些厂商接受更长的列表。只有 GET 返回超宽表，无法保证 SET 和回滚都能完整接收它。截断会丢值，拆成重复制式的多行在部分实现上仅保留最后一行，发空表又可能清除原来的限制。其他软件的机型记录只能提供线索。HNC 未采用这些方式。
+4. **后续真机门槛**　在能完整恢复原表的设备单独验证。先独立确认无已有锁、无通话和共享依赖，保持手机解锁和可恢复。读到超宽、缺行或拒绝时直接记录原因，不写入。兼容设备可在本机短试一个当前已有频段内的有效 EARFCN，核对本次目标、另一卡以及撤销后整张表的两次读数。结果只反馈状态和原因类型。射频参数、SIM 标识和系统原始日志不必上传。
+
+**RC4 的跨语言离线复核**
+
+使用归档提交 `e8da98da81881d9f521011fe1c4572ae5aeb8773`。调用真实的 Go 请求处理、校验、记录和恢复代码，逐条把请求交给项目的 `RadioCards.java` 与 `RadioRanges.java`。Android 框架使用项目的 JVM 替身。只有 Java 设置方法收到正确的模拟卡和保留 5G 行的整张表时，适配器才推进模拟设备状态。表内的数字为合成数据，不使用个人手机读数。
+
+| 案例 | 耗时 | 结果 |
+|---|---:|---|
+| `API31_card1` | 13.96 秒 | 选中指定槽，保留 5G 行。试用一次，恢复一次，核对两次。 |
+| `API33_card2` | 9.62 秒 | 选中指定槽，保留 5G 行。试用一次，恢复一次，核对两次。 |
+| `API36_card1` | 5.76 秒 | 选中指定槽，保留 5G 行。试用一次，恢复一次，核对两次。 |
+| `API37_card2` | 7.84 秒 | 选中指定槽，保留 5G 行。试用一次，恢复一次，核对两次。 |
+| `over_eight_LTE` | 0.88 秒 | 未出现可写入口，未调用设置。 |
+| `over_eight_NR` | 1.19 秒 | 未出现可写入口，未调用设置。 |
+| `no_original_table` | 1.39 秒 | 未出现可写入口，未调用设置。 |
+| `preexisting_channel` | 1.19 秒 | 未出现可写入口，未调用设置。 |
+| `negative_callback` | 6.51 秒 | 只尝试一次，原表未改，未再下发。 |
+
+这组测试核实了请求格式、卡槽、回调及恢复结果。它无法验证厂商 RIL、真实基带的执行、目标频点长期驻留或断电后的策略。KVM 与真机状态另见总报告。
+
+**资料与版本**
+
+- [Android android-17.0.0_r1, RadioAccessSpecifier.aidl](https://android.googlesource.com/platform/hardware/interfaces/+/refs/tags/android-17.0.0_r1/radio/aidl/android/hardware/radio/network/RadioAccessSpecifier.aidl) · `dbd9bb97aaa1ba397b8a454ce72330786f94978387eae678e5de494ab19a687c`
+- [Android android-17.0.0_r1, IRadioNetwork.aidl](https://android.googlesource.com/platform/hardware/interfaces/+/refs/tags/android-17.0.0_r1/radio/aidl/android/hardware/radio/network/IRadioNetwork.aidl) · `ed04578d61c42e3ea77e5f7a456a951e114bc4574d6434ca9faad6dceb1b7073`
+- [Android android-16.0.0_r1, RadioAccessSpecifier.aidl](https://android.googlesource.com/platform/hardware/interfaces/+/refs/tags/android-16.0.0_r1/radio/aidl/android/hardware/radio/network/RadioAccessSpecifier.aidl) · `dbd9bb97aaa1ba397b8a454ce72330786f94978387eae678e5de494ab19a687c`
+- [Android android-16.0.0_r1, IRadioNetwork.aidl](https://android.googlesource.com/platform/hardware/interfaces/+/refs/tags/android-16.0.0_r1/radio/aidl/android/hardware/radio/network/IRadioNetwork.aidl) · `8b54f4350f6f4b37c89e969e78f710cbb89891d996d548eb1f2c9d48a77dd4a7`
+- [Android android-13.0.0_r1, RadioAccessSpecifier.aidl](https://android.googlesource.com/platform/hardware/interfaces/+/refs/tags/android-13.0.0_r1/radio/aidl/android/hardware/radio/network/RadioAccessSpecifier.aidl) · `2f35d2161336d8168a04fdeb37e80eb07c2e4b979823a19f2ee4465658a8ce3d`
+- [Android android-13.0.0_r1, IRadioNetwork.aidl](https://android.googlesource.com/platform/hardware/interfaces/+/refs/tags/android-13.0.0_r1/radio/aidl/android/hardware/radio/network/IRadioNetwork.aidl) · `ba50afa4911106b0c1c70bf048f51a7741240afb63b28e62a3137b7fef3847ea`
+- [Android android-11.0.0_r1, IRadio.hal](https://android.googlesource.com/platform/hardware/interfaces/+/refs/tags/android-11.0.0_r1/radio/1.3/IRadio.hal) · `a1c6b0761bcb89d6bf15a156f9306b8090b3a916a15fea1689b4b0c1738e382f`
+- [Android android-11.0.0_r1, types.hal](https://android.googlesource.com/platform/hardware/interfaces/+/refs/tags/android-11.0.0_r1/radio/1.1/types.hal) · `d8d6bf7b4d36c04ce587df75953c3f723cfbe71c896c1aa8ab6478eae126723d`
+- [btsearch/bunnylock · HalLocks.kt](https://github.com/btsearch/bunnylock/blob/016d3404dd97572c0d77e31bc719347025da9390/modem/src/main/java/dev/ririxi/bunnylock/backend/HalLocks.kt#L259) · `8838ab778fa4e4eb8decca4183c83e4f96f2416ba26b55d704c7ced60de49705`
+- [btsearch/bunnylock · Qualcomm.kt](https://github.com/btsearch/bunnylock/blob/016d3404dd97572c0d77e31bc719347025da9390/modem/src/main/java/dev/ririxi/bunnylock/backend/qualcomm/Qualcomm.kt) · `9603b856629b2be0f02c2cf1c11227a80791a799980c35a78668751f896355b3`
+- [Fronsipswu/qcom-band-menu · qcom-bandlockd_v5-0-1.c](https://github.com/Fronsipswu/qcom-band-menu/blob/4da72ab90912a54b1384f7009f526884af5e9397/app/binary/qcom-bandlockd_v5-0-1.c#L288) · `d0f260c4c431591ceb23a5dd91dcb2f6e84c9fb88406436d815a74af8c3f3bb2`
+
+</details>
+
 ## RC3 · 选频段和本次读数
 
 基线 `dev@7b9d20b0`，工作分支 `codex/radio-rc3`。Dev 目标 `v6.3.0-rc.3`（`6029303`）。用户报告 GT7 Pro 已成功切换 4G / 5G，未提供频段试用与还原回执。当前环境没有这台手机。保留 RC2 的选网通道和单一恢复记录，不凭硬件清单或成功回执授予小区解锁能力。
