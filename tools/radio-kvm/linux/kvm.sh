@@ -15,7 +15,7 @@ qemu-system-x86_64 --version
 qemu-system-x86_64 -accel help |grep -w kvm
 version=$(sed -n 's/^version=//p' module.prop)
 code=$(sed -n 's/^versionCode=//p' module.prop)
-[[ "$version" == v6.3.0-rc.3 && "$code" == 6029303 ]]
+[[ "$version" == v6.3.0-rc.4 && "$code" == 6029304 ]]
 (cd daemon/hnc_httpd
  CGO_ENABLED=0 go test -mod=readonly -c -tags hnc_kernel_vm -ldflags="-X main.version=$version -X main.versionCode=$code" -o "$root/tc.test" .)
 cd "$root"
