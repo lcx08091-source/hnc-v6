@@ -677,7 +677,14 @@ func (s *server) hotspotPerfLoop(stop <-chan struct{}) {
 		default:
 		}
 		if recheck {
-			c.reconcile(s)
+			// A tick can fire while the setter holds mu. Its queued
+			// notification supersedes that tick. Start a fresh interval
+			// instead of retrying a timed-out restore immediately.
+			select {
+			case <-c.wake:
+			default:
+				c.reconcile(s)
+			}
 		}
 		var tick <-chan time.Time
 		if c.status.Enabled && c.available && !c.suspended || c.owned {

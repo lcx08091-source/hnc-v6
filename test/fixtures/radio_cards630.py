@@ -619,6 +619,8 @@ def run(tmp):
     check(serving, "CHANGED", "fault=changeActive", "after=2", reads="a")
     check(serving, "CHANGED", "fault=changeActive", "after=2", "rat=0", reads="a")
     check(serving, "CHANGED", "fault=swap", "after=2", reads="a")
+    for missing in ("0", "denied", "stall"):
+        check(serving, "CHANGED", "fault=swap", "after=2", "rat=" + missing, reads="a")
     for fault in ("changeActive", "changeDefault"):
         check(serving, "CHANGED", "lateFault=" + fault, reads="aa")
     check(serving, "TOPOLOGY", "map=change", reads="aa")
