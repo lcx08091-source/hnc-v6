@@ -113,13 +113,23 @@ type rootDeviceTarget struct {
 
 func inspectRootDevice(fd, idx int, dir string, minor uint16, mark, mask uint32, qdiscs []rtnlQdiscBrief, classes map[string]HTBClassStat) (rootDeviceTarget, error) {
 	var res rootDeviceTarget
-	mid, ok := midFromHTBClassMinor(minor)
-	if !ok || mask == 0 || mask&0xffff != 0 {
-		return res, errors.New("tc: invalid device mark")
-	}
 	root, err := inspectOwnedHTBRoot(dir, idx, rtnlDefMinor, qdiscs, classes)
 	if err != nil {
 		return res, err
+	}
+	dump, err := deviceRootFiltersOnSocket(fd, idx)
+	if err != nil {
+		return res, err
+	}
+	return inspectDeviceAtRoot(root, idx, dir, minor, mark, mask, qdiscs, classes, dump)
+}
+
+// 同一批子类共用一次根、过滤器和叶队列读回，逐类验证归属。
+func inspectDeviceAtRoot(root ownedHTBState, idx int, dir string, minor uint16, mark, mask uint32, qdiscs []rtnlQdiscBrief, classes map[string]HTBClassStat, dump []deviceRootFilter) (rootDeviceTarget, error) {
+	var res rootDeviceTarget
+	mid, ok := midFromHTBClassMinor(minor)
+	if !ok || mask == 0 || mask&0xffff != 0 {
+		return res, errors.New("tc: invalid device mark")
 	}
 	if !root.haveRoot || !root.haveDef {
 		return res, errors.New("tc: missing HNC parent or default class")
@@ -130,10 +140,6 @@ func inspectRootDevice(fd, idx int, dir string, minor uint16, mark, mask uint32,
 	}
 	main, alt := deviceLeafHandles(res.classID, res.uplink)
 	if _, err := managedLeaf(qdiscs, res.classID, main, alt); err != nil {
-		return res, err
-	}
-	dump, err := deviceRootFiltersOnSocket(fd, idx)
-	if err != nil {
 		return res, err
 	}
 	if err := res.inspectFilters(dump); err != nil {

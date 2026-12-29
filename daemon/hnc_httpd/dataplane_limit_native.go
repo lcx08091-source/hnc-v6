@@ -30,6 +30,14 @@ func nlReadDeviceClassRate(ifidx int, minor uint16) (uint64, bool, error) {
 	if !ok {
 		return 0, false, nil
 	}
+	if minor == 1 {
+		if st.RateBps != 0 && st.CeilBps != 0 && st.RateBps != st.CeilBps {
+			return 0, false, errors.New("tc: 根类保证与上限不一致")
+		}
+		if err := verifyHTBBudget(classes, st.CeilBps); err != nil {
+			return 0, false, err
+		}
+	}
 	rate := st.CeilBps
 	if rate == 0 {
 		rate = st.RateBps

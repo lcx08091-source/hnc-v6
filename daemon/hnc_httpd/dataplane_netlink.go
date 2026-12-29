@@ -634,7 +634,10 @@ func buildHTBClassUpsertMsg(seq uint32, ifindex int, parent, classHandle uint32,
 		ceilBps = rateBps
 	}
 	opt, rtab, ctab := encodeHTBOpt(rateBps, ceilBps, burstBytes, cburstBytes, quantum, prio, tickInUsec)
+	return assembleHTBClassMsg(seq, ifindex, parent, classHandle, rateBps, ceilBps, opt, rtab, ctab, rtnlFRequest|rtnlFAck|rtnlFCreate|rtnlFReplace)
+}
 
+func assembleHTBClassMsg(seq uint32, ifindex int, parent, classHandle uint32, rateBps, ceilBps uint64, opt [rtnlHtbOptSize]byte, rtab, ctab [rtnlRtabSize]byte, flags uint16) []byte {
 	var opts []byte
 	opts = rtnlPutAttr(opts, rtnlTcaHtbParms, opt[:])
 	opts = rtnlPutAttr(opts, rtnlTcaHtbRtab, rtab[:])
@@ -646,7 +649,6 @@ func buildHTBClassUpsertMsg(seq uint32, ifindex int, parent, classHandle uint32,
 	attrs = rtnlPutAttrString(attrs, rtnlTcaKind, "htb")
 	attrs = rtnlPutAttr(attrs, rtnlTcaOptions, opts)
 
-	flags := uint16(rtnlFRequest | rtnlFAck | rtnlFCreate | rtnlFReplace)
 	return rtnlBuildTCMsg(rtnlNewTClass, flags, seq, ifindex, classHandle, parent, 0, attrs)
 }
 
@@ -1219,6 +1221,14 @@ func nlUpsertDeviceHTBWithDir(
 	}
 
 	// 1. 原地创建或更新设备 HTB 类 1:<classMinor> (NLM_F_CREATE|NLM_F_REPLACE 零闪断刷新)
+	// 全局整形已经生效后新加入的设备也要借用同一份父类预算。
+	if ceilBps == 0 {
+		ceilBps = rateBps
+	}
+	if quantum == 0 {
+		quantum = hncQuantumForRate(ceilBps)
+	}
+	rateBps, burstBytes = htbChildTerms(classes["1:1"].CeilBps, rateBps, ceilBps, burstBytes)
 	seqCls := rtnlNextSeq()
 	clsMsg := buildHTBClassUpsertMsg(seqCls, ifindex, rtnlHtbRootCls, classHandle, rateBps, ceilBps, burstBytes, cburstBytes, quantum, 3, tickInUsec)
 	if err := rtnlSendAndWaitAck(fd, clsMsg, seqCls); err != nil {

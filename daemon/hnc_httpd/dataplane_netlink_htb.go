@@ -125,26 +125,31 @@ func reconcileOwnedHTBRoot(dir string, fd, idx int, minor uint16, rate uint64, t
 		rate = DefaultHTBRootRateBps
 	}
 	def := rtnlHtbRootMaj | uint32(minor)
-	set := func(parent, h, prio uint32) error {
+	// 根和默认类分别恢复。根有上限时，默认类也从该根借用，
+	// 避免新建默认类固定在较低的旧总速率。
+	defaultRate, defaultBurst := htbChildTerms(rate, DefaultHTBRootRateBps, DefaultHTBRootRateBps, DefaultHTBRootBurstB)
+	set := func(parent, h uint32, guarantee, ceil uint64, burst, cburst, quantum, prio uint32) error {
 		seq := rtnlNextSeq()
-		burst := hncBurstBytesForRate(rate, false)
-		msg := buildHTBClassUpsertMsg(seq, idx, parent, h, rate, rate, burst, burst, hncQuantumForRate(rate), prio, readPschedTickInUsec())
+		msg := buildHTBClassUpsertMsg(seq, idx, parent, h, guarantee, ceil, burst, cburst, quantum, prio, readPschedTickInUsec())
 		if err := nlBatchSendAckFn(fd, msg, seq); err != nil {
 			return fmt.Errorf("tc: update %s: %w", formatTCHandle(h), err)
 		}
 		return nil
 	}
-	needs := func(st HTBClassStat, has bool) bool {
-		return !has || tune && (st.RateBps != rate || st.CeilBps != rate)
-	}
-	updateRoot, updateDef := needs(before.root, before.haveRoot), needs(before.def, before.haveDef)
+	updateRoot := !before.haveRoot || tune && (before.root.RateBps != rate || before.root.CeilBps != rate)
+	updateDef := !before.haveDef || tune && (before.def.RateBps != defaultRate || before.def.CeilBps != DefaultHTBRootRateBps)
 	if updateRoot {
-		if err := set(rtnlHtbRootMaj, rtnlHtbRootCls, 0); err != nil {
+		burst := hncBurstBytesForRate(rate, false)
+		if err := set(rtnlHtbRootMaj, rtnlHtbRootCls, rate, rate, burst, burst, hncQuantumForRate(rate), 0); err != nil {
 			return err
 		}
 	}
 	if updateDef {
-		if err := set(rtnlHtbRootCls, def, 7); err != nil {
+		prio, quantum := uint32(0), uint32(200000)
+		if defaultRate == htbSharedRate {
+			prio, quantum = 3, hncQuantumForRate(DefaultHTBRootRateBps)
+		}
+		if err := set(rtnlHtbRootCls, def, defaultRate, DefaultHTBRootRateBps, defaultBurst, DefaultHTBRootBurstB, quantum, prio); err != nil {
 			return err
 		}
 	}
@@ -169,6 +174,9 @@ func reconcileOwnedHTBRoot(dir string, fd, idx int, minor uint16, rate uint64, t
 		wantRate, wantCeil := pair.prior.RateBps, pair.prior.CeilBps
 		if pair.changed {
 			wantRate, wantCeil = rate, rate
+			if pair.current.HandleRaw == def {
+				wantRate, wantCeil = defaultRate, DefaultHTBRootRateBps
+			}
 		}
 		if pair.current.RateBps != wantRate || pair.current.CeilBps != wantCeil {
 			return fmt.Errorf("tc: unexpected rate after updating %s", pair.current.ClassID)

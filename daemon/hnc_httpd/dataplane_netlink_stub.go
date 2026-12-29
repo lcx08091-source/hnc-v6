@@ -1702,6 +1702,10 @@ var (
 	nlBatchSendAckFn         = rtnlSendAndWaitAck
 )
 
+func reconcileHTBBudget(_ string, _, _, _ int) error {
+	return errors.New("tc: HTB child shaping requires Linux")
+}
+
 func nlTuneGlobalShaperOnSocket(fd int, downIfindex int, downBps uint64, ifbIfindex int, upBps uint64) (int, error) {
 	tick := readPschedTickInUsec()
 	sent := 0

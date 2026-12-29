@@ -154,6 +154,7 @@ type DataplaneActor struct {
 
 // dpTierHooks 汇总底层探测与执行钩子, 生产环境直连原生 AF_NETLINK / 批处理管道, 单测可局部替换确定性桩。
 type dpTierHooks struct {
+	reconcileChildren func(dir string, fd, downIdx, ifbIdx int) error
 	expressTargets    func(dir, primary string) ([]V6ManagedDownstream, error)
 	ownedRoot         func(hncDir, iface string, index int) bool
 	ifbPathReady      func(downIdx, ifbIdx int) bool
@@ -183,14 +184,15 @@ var (
 
 func defaultDPTierHooks() dpTierHooks {
 	return dpTierHooks{
-		expressTargets:   liveExpressTargets,
-		ownedRoot:        ownedHTBRoot,
-		ifbPathReady:     nativeIFBPathReady,
-		openSocket:       openRTNetlinkSocket,
-		closeSocket:      nlCloseSocket,
-		ifaceIndex:       nlIfaceIndexByName,
-		probeKernel:      nlProbeKernelCapabilities,
-		tuneShaperOnSock: nlTuneGlobalShaperOnSocket,
+		reconcileChildren: reconcileHTBBudget,
+		expressTargets:    liveExpressTargets,
+		ownedRoot:         ownedHTBRoot,
+		ifbPathReady:      nativeIFBPathReady,
+		openSocket:        openRTNetlinkSocket,
+		closeSocket:       nlCloseSocket,
+		ifaceIndex:        nlIfaceIndexByName,
+		probeKernel:       nlProbeKernelCapabilities,
+		tuneShaperOnSock:  nlTuneGlobalShaperOnSocket,
 		// 专用队列入口已核验根归属，不得在探测与提交间抢建空根。
 		applyBatchOnSock:  func(fd int, msgs [][]byte) (int, error) { return nlSendVerifiedBatch(fd, msgs, false) },
 		runTier3Cmd:       defaultRunTier3PipeCmd,
@@ -1077,7 +1079,10 @@ func resetGlobalShaperOnActor(actor *DataplaneActor, hncDir string) error {
 		if a.nativeProbeAllowsRTNL(iface, downIdx) {
 			nlErr := a.runWithPersistentSocket(h, func(fd int) error {
 				_, err := h.tuneShaperOnSock(fd, downIdx, 0, ifbIdx, 0)
-				return err
+				if err != nil {
+					return err
+				}
+				return h.reconcileChildren(hncDir, fd, downIdx, ifbIdx)
 			})
 			if nlErr == nil {
 				delete(a.reconcileMap, "shaper:"+hncDir+":"+iface)
@@ -1097,6 +1102,9 @@ func resetGlobalShaperOnActor(actor *DataplaneActor, hncDir string) error {
 			if bErr := execTier3AtomicBatch(h, tcLines, nil, nil); bErr != nil {
 				a.publishSnapshotLocked()
 				return errors.New("ResetGlobalShaperNative: both netlink and tier3 batch failed")
+			}
+			if err := h.reconcileChildren(hncDir, -1, downIdx, ifbIdx); err != nil {
+				return err
 			}
 			a.tier3Batches.Add(1)
 		}
@@ -1189,7 +1197,10 @@ func tuneGlobalShaperOnActor(actor *DataplaneActor, hncDir string, downKbps, upK
 		if a.nativeProbeAllowsRTNL(iface, downIdx) {
 			nlErr := a.runWithPersistentSocket(h, func(fd int) error {
 				_, err := h.tuneShaperOnSock(fd, downIdx, downBps, ifbIdx, upBps)
-				return err
+				if err != nil {
+					return err
+				}
+				return h.reconcileChildren(hncDir, fd, downIdx, ifbIdx)
 			})
 			if nlErr == nil {
 				if a.shaperSpec.downKbps != downKbps || a.shaperSpec.upKbps != upKbps {
@@ -1217,6 +1228,9 @@ func tuneGlobalShaperOnActor(actor *DataplaneActor, hncDir string, downKbps, upK
 		tcLines := buildTier3GlobalShaperBatchLinesWithReset(iface, downKbps, downIdx > 0, ifbIdx > 0, upKbps, ifbIdx > 0)
 		if len(tcLines) > 0 {
 			if bErr := execTier3AtomicBatch(h, tcLines, nil, nil); bErr == nil {
+				if err := h.reconcileChildren(hncDir, -1, downIdx, ifbIdx); err != nil {
+					return err
+				}
 				a.tier3Batches.Add(1)
 				if a.shaperSpec.downKbps != downKbps || a.shaperSpec.upKbps != upKbps {
 					delete(a.reconcileMap, "express:"+hncDir+":"+iface)
