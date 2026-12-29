@@ -430,7 +430,7 @@ GET 响应包含 `ok`、`items`、`include_shared_ips`。缺失配置可返回�
 | `candidate_promote` | `apex`(域名,trim+小写后 3–253 字符、含点、`^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$`、无 `..`) | 追加到 `$HNC/etc/candidate_decisions.json` 的 `promote[]`(tmp+rename;文件损坏 → `read failed` 不覆盖)。detail `"approved <apex> — dpid promotes within 60s"` / `"<apex> already approved"` |
 | `candidate_reject` | `apex`(同上) | 追加到 `$HNC/etc/auto_expand_blocklist.json` 的 `blocked_apex[]`。detail `"blocklisted <apex> — …"` / `"<apex> already blocklisted"` |
 | `flywheel_exclude_set` | `op`=`add`\|`remove`,`pkg`=Android 包名(`^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*)+$`,3–255) | 读改写 `$HNC/etc/flywheel_exclude.json` 的 `exclude_pkgs[]`。detail `"excluded <pkg> — dpid applies within ~5 min"` / `"un-excluded …"` / `"… already excluded"` / `"… was not in the user list"`。当前用户列表可从 `/api/config.flywheel_exclude_user` 读 |
-| `dpi_rebind` | 省略 `iface` 或传 `auto` 自动选择。显式指定 1 至 15 位 ASCII 字母、数字、下划线、点或短横线，不以点或短横线开头，禁止连续的点 | 分别核对 `steps.config` 和 `steps.binding`。只有新请求与当前守护进程和接口的绑定回执一致才为 `verified`。绑定成功不能证明有可见流量 |
+| `dpi_rebind` | 省略 `iface` 或传 `auto` 自动选择。显式指定 1 至 15 位 ASCII 字母、数字、下划线、点或短横线，不以点或短横线开头，禁止连续的点 | 分别核对 `steps.config` 和 `steps.binding`。只有新请求与当前守护进程和接口的绑定回执一致才为 `verified`。绑定成功不能证明有可见流量  v6.2.1 在采集已停用、热点未开启或等待采集器时返回 HTTP 202、`ok=false`、`status=pending_sync`、`steps.binding=pending`。调用方按正文提示等待，不将其记为核验成功。 |
 
 `/api/dpi_history`(应用维度历史)见 §4.3。
 
@@ -561,7 +561,7 @@ Query:
 |---|---|---|---|
 | `whitelist_set` | `enabled`=`true`\|`false` | `json_set.sh top whitelist_mode <v>` | 见 §2.3 |
 | `auth_required_set` | `enabled`=`true`\|`false` | `json_set.sh top auth_required <v>` | **仅本机 loopback**;远程调用 → `500 {"ok":false,"error":"forbidden","detail":"this action is loopback-only (use the on-device KSU WebUI)"}` |
-| `global_shaper_set` | `enabled`(宽松布尔,同 `rule_sqm`);开启时 `rate_down`/`rate_up`(`"0"` 或 `<n>kbit`/`<n>mbit`,≥64kbit,至少一个非 0) | 关:`device_detect.sh iface` → 有接口则 `tc_manager.sh global_shaper <iface> off 0 0` → `json_set.sh top global_shaper_enabled false`。开:`tc_htb=false` → `unsupported`;无热点接口 → `no hotspot iface`;`tc_manager.sh global_shaper <iface> on <down> <up>` → 依次写 `global_shaper_down`、`global_shaper_up`、`global_shaper_enabled=true`(任一失败回写 enabled=false) | detail `"global shaper on down=… up=…"` / `"global shaper off"` |
+| `global_shaper_set` | `enabled`(宽松布尔,同 `rule_sqm`);开启时 `rate_down`/`rate_up`(`"0"` 或 `<n>kbit`/`<n>mbit`,≥64kbit,至少一个非 0) | 关:`device_detect.sh iface` → 有接口则 `tc_manager.sh global_shaper <iface> off 0 0` → `json_set.sh top global_shaper_enabled false`。开:`tc_htb=false` → `unsupported`;无热点接口 → `no hotspot iface`;`tc_manager.sh global_shaper <iface> on <down> <up>` → 依次写 `global_shaper_down`、`global_shaper_up`、`global_shaper_enabled=true`(任一失败回写 enabled=false) | detail `"global shaper on down=… up=…"` / `"global shaper off"`  v6.2.1 的普通设备与默认类共享总上限。设备独立上限按 `ceil` 核对，`rate` 在共享期间表示保底。 |
 | `flywheel_exclude_set` | 见 §5.4 | | |
 | `clsact_bpf_enabled_set` | `enabled`=`true`\|`false` | 见 §11.3(v5.18 起 = `clsact_mode_set` 别名) | |
 | `clsact_mode_set` | `mode`=`auto`\|`on`\|`off` | 见 §11.3 | v5.18 |
