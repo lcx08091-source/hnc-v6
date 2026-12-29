@@ -667,10 +667,17 @@ var alertFresh = {};   // 打开面板时还未读的告警: 本次面板里保�
 function openAlerts() {
   alertFresh = {}; S.alerts.list.forEach(function (a) { if (!a.seen) alertFresh[a.id] = 1; });
   renderAlertsSheet(false);
+  var opened = alertFresh;
   loadAlerts().then(function () {
+    // 只处理这一轮初次回读时的未读项。等待期间刚到或已移除的告警不能代为确认。
+    if (opened !== alertFresh) return;
+    var pending = S.alerts.list.filter(function (a) { return !a.seen; }).slice(0, 60).map(function (a) { return a.id; });
+    if (!pending.length) return;
     setTimeout(function () {
-      if ($('#sheet').dataset.kind !== 'alerts') return;
-      var ids = S.alerts.list.filter(function (a) { return !a.seen; }).slice(0, 60).map(function (a) { return a.id; });
+      if (opened !== alertFresh || document.hidden || SM.closing) return;
+      if (!$('#sheet.show[data-kind="alerts"]')) return;
+      var ids = S.alerts.list.filter(function (a) { return !a.seen && pending.indexOf(a.id) !== -1; })
+        .slice(0, 60).map(function (a) { return a.id; });
       if (ids.length) api.action('alert_mark_seen', { ids: ids.join(',') }).then(loadAlerts).catch(function () {});
     }, 800);
   });
