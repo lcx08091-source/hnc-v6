@@ -245,11 +245,29 @@ func TestPolicyHistory620OldStateDuringDamage(t *testing.T) {
 func TestPolicyHistory620RealZero(t *testing.T) {
 	now := nowBase()
 	f, _ := quotaInput620(t, now)
+	// 旧版设备表以文件时间区分采样。推进策略时钟不会产生新快照。
+	setSampleTime := func(at time.Time) {
+		t.Helper()
+		if err := os.Chtimes(filepath.Join(f.dir, "data", "devices.json"), at, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setSampleTime(now)
 	f.tickExpect(now, 0, "首条只建立基线")
 	checkMonth620(t, f, 200, "empty", 0, 0)
+	f.tickExpect(now.Add(30*time.Second), 0, "重读同一快照不能算作零增长")
+	checkMonth620(t, f, 200, "empty", 0, 0)
 	f.writeDevices(map[string][2]int64{tMAC: {0, 0}})
+	setSampleTime(now.Add(time.Minute))
 	f.tickExpect(now.Add(time.Minute), 0, "同周期再次测得零增长")
 	checkMonth620(t, f, 200, "ok", 0, 0)
+	// 文件时间精度较低时，真实变化仍应入账且只能计入一次。
+	f.writeDevices(map[string][2]int64{tMAC: {18, 7}})
+	setSampleTime(now.Add(time.Minute))
+	f.tickExpect(now.Add(90*time.Second), 0, "同一文件时间但计数变更")
+	checkMonth620(t, f, 200, "ok", 18, 7)
+	f.tickExpect(now.Add(2*time.Minute), 0, "再次读到同一计数")
+	checkMonth620(t, f, 200, "ok", 18, 7)
 }
 
 func TestPolicyHistory620AliasDisappears(t *testing.T) {
