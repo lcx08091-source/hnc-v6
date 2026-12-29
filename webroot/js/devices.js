@@ -126,6 +126,162 @@ function effLine(d) {
   }
   return '<div class="eff">' + esc(status) + ' · 目标 <b>' + esc(w) + '</b>' + srcHtml + '</div>' + note;
 }
+// 设备页按需读取原始核验报告。设置页可延迟加载，且展示用的归一化会给缺失字段填默认值。
+function limitCheckIssue(d) {
+  var hs = S.hotspot || {}, e = d.eff || {};
+  if (d.sim || e.sim) return '模拟设备不读取实际队列。';
+  if (!S.connected || S.devicesStale || S.rulesStale || e.observation_available === false) return '设备或规则暂不可读，请刷新后重试。';
+  if (d.blocked || e.blocked_pending_release) return '设备已封锁，无法用流量核验限速。';
+  if (d.limitPending || d.delayPending || e.pending_sync || /^(pending|pending_sync|failed)$/.test(d.limitMode)) return '规则尚未同步，暂时无法核验。';
+  if (!d.limitOn) return '当前未配置设备限速。';
+  if (d.limitMode === 'none') return '限速尚未下发。';
+  if (!d.online || hs.active !== true) return '请在热点和设备都在线时核验。';
+  if (typeof d.iface !== 'string' || !d.iface || d.iface !== hs.iface) return '未能确认设备所在的热点接口，请刷新后重试。';
+  if (!isMac(d.mac) || typeof d.ip !== 'string' || !d.ip || d.ip === '-' || !/^[1-9]\d?$/.test(String(d.mark)) || d.mergedInto) {
+    return '设备地址或队列标记不完整，请刷新后重试。';
+  }
+  if (rateIssue(d.down, d.up) || rateIssue(d.down, upTarget(d))) return '限速配置无法读取。';
+  return '';
+}
+function limitDirectionHtml(d, row, dir) {
+  var up = dir === 'up', target = up ? upTarget(d) : d.down, code = row.reason_code;
+  var h = '<div class="eff" data-limit-direction="' + dir + '"><b>' + (up ? '↑ 上行' : '↓ 下行') + '</b>';
+  if (!target) return h + '<span>未设限</span></div>';
+  h += '<span>配置 ' + mbpsToMBs(target) + ' MB/s</span>';
+  if (up && (d.targetUp > 0 || d.limitMode === 'down_only' || code === 'uplink_pending')) return h + '<span>待同步</span></div>';
+  if (up && code === 'police_counter_unavailable') return h + '<span>规则已核对，增量不可读</span></div>';
+  if (up && code === 'tc_up_redirect_missing') return h + '<span>上行重定向缺失</span></div>';
+  if (up && code === 'tc_up_read_failed') return h + '<span>队列不可读</span></div>';
+  if (code === 'tc_' + dir + '_filter_missing') return h + '<span>分类规则缺失</span></div>';
+  if (code === 'htb_' + dir + '_class_missing') return h + '<span>队列缺失</span></div>';
+  var ceil = row[dir + '_kernel_ceil_kbps'], want = Math.round(target * 1000);
+  if (!Number.isSafeInteger(ceil) || ceil <= 0) return h + '<span>队列上限未知</span></div>';
+  // 对齐后端 scaledDownBps 的整数千比特舍入和 limitRateMatch 的 2% 读回容差。
+  if (!up && (row.down_scale_percent != null || row.down_calibrated_kbps != null)) {
+    var scale = row.down_scale_percent;
+    if (!Number.isInteger(scale) || scale < 50 || scale > 120 || row.down_calibrated_kbps !== Math.round(want * scale / 100)) {
+      return h + '<span>校准值待核实</span></div>';
+    }
+    want = row.down_calibrated_kbps;
+    h += '<span>校准 ' + scale + '%</span>';
+  }
+  h += '<span>队列上限 ' + mbpsToMBs(ceil / 1000) + ' MB/s';
+  if (Math.abs(ceil - want) > Math.floor(want / 50) || code === 'htb_' + dir + '_rate_mismatch') return h + '（不符）</span></div>';
+  h += '（相符）</span>';
+  // 整机裁决可能来自对向或某个应用，必须有本方向的有效窗口和真实字节增长。
+  var rate = row[dir + '_observed_kbps'], delta = row[dir + '_delta_bytes'], sent = row[dir + '_sent_bytes'];
+  var measured = !code && row[dir + '_observed_kbps_ready'] === true && Number.isFinite(rate) && rate >= 0 &&
+    Number.isSafeInteger(delta) && delta >= 0 && Number.isSafeInteger(sent) && sent >= delta;
+  if (measured && row.verdict === 'hit' && delta > 0) h += '<b>命中 · 增量 +' + bytes(delta) + '</b>';
+  else if (measured && (row.verdict === 'idle' || row.verdict === 'hit') && delta === 0 && rate === 0) h += '<span>增量 0 B</span>';
+  else h += '<span>增量待确认</span>';
+  return h + '</div>';
+}
+function limitEvidenceHtml(d, report) {
+  var issue = limitCheckIssue(d);
+  if (issue) return esc(issue);
+  if (!report || report.ok !== true || report.sampled_ok === false || !Array.isArray(report.devices) ||
+      !report.summary || !/^(ok|idle|warn|fail|unavailable)$/.test(report.summary.overall_status)) return '核验结果不完整，请重试。';
+  if (report.stale || !Number.isSafeInteger(report.checked_at) || !freshNetworkSample(report.checked_at)) return '采样时间无效或已过期，请再次核验。';
+  if (report.hotspot_active !== true || report.iface !== d.iface) return '热点接口不一致，请刷新后重试。';
+  var summary = report.summary;
+  var incomplete = /^(diagnostic_incomplete|interface_changed|devices_unavailable|rules_unavailable)$/;
+  if (incomplete.test(report.reason_code) || incomplete.test(summary.reason_code)) return '本次采样不完整，请再次核验。';
+  var matches = report.devices.filter(function (v) { return v && typeof v.mac === 'string' && v.mac.toLowerCase() === d.mac; });
+  var row = matches[0], mark = Number(d.mark);
+  if (matches.length !== 1 || row.online !== true || row.ip !== d.ip || (row.iface != null && row.iface !== d.iface) || row.mark_id !== mark ||
+      row.class_id !== '1:' + (mark === 1 ? 100 : mark) || report.devices.some(function (v) {
+        return v && v !== row && (v.mark_id === mark || v.class_id === row.class_id || (v.online && v.ip === d.ip));
+      })) return '未找到唯一匹配的设备和队列，请刷新后重试。';
+  if (row.blacklisted || row.evidence === 'rule_ready') return '核验涉及阻断规则，无法确认限速。';
+  if (row.limit_pending_sync || row.reason_code === 'pending_sync' || row.down_limit_mbps !== d.down || row.up_limit_mbps !== d.up) {
+    return '核验时的规则与当前配置未同步，请刷新后重试。';
+  }
+  if (row.stale || row.evidence || (summary.overall_status === 'unavailable' && row.verdict !== 'unavailable') ||
+      (summary.overall_status === 'idle' && row.verdict === 'hit')) return '核验结果不可用，请稍后重试。';
+  var at = new Date(report.checked_at * 1000);
+  var note = '增量只反映经过队列的流量，网速需另测。';
+  if (row.reason_code === 'baseline') note = '尚无对照样本，请保持传输后再次核验。';
+  else if (row.verdict === 'bypass') note = '队列计数偏低，请保持传输后再次核验。';
+  else if (row.verdict === 'missing_class' || row.verdict === 'missing_rule') note = '队列或分类规则与目标不符，请检查限速配置。';
+  else if (row.verdict !== 'hit' && row.verdict !== 'idle') note = '核验信息不完整，请稍后重试。';
+  return '<div>' + esc(report.iface) + ' · ' + pad2(at.getHours()) + ':' + pad2(at.getMinutes()) + ':' + pad2(at.getSeconds()) + '</div>' +
+    limitDirectionHtml(d, row, 'down') + limitDirectionHtml(d, row, 'up') + '<div>' + note + '</div>';
+}
+// 只保留用户查过的设备摘要。完整报告只在同一次只读请求内共享，不写入设置页缓存。
+function limitCheckKey(d) {
+  var e = d.eff || {};
+  return JSON.stringify([S.dpiSession, S.hotspotRev, S.connRev, api.writeGen, S.hotspot.active, S.hotspot.iface,
+    S.hotspot.ip, S.devicesStale, S.rulesStale, S.connected, deviceEditorKey(d), d.iface, d.ip, d.mark, d.online,
+    d.blocked, d.limitOn, d.down, d.up, d.targetUp, d.limitMode, d.limitPending, d.delayPending, d.sqm, d.appQos,
+    e.sim, e.pending_sync, e.blocked_pending_release, e.observation_available]);
+}
+function limitCheckHtml(d) {
+  var slot = S.limitChecks && S.limitChecks.get(d.mac);
+  if (slot && slot.key !== limitCheckKey(d)) slot = null;
+  var pending = slot && slot.pending;
+  var action = pending ? '核验中…' : slot ? '再次核验' : '立即核验';
+  var html = slot && slot.at && !freshNetworkSample(slot.at) ? '采样已过期，请再次核验。' : slot && slot.html;
+  return '<div class="ctrl-t" style="justify-content:space-between"><span>限速实效</span>' +
+    '<button type="button" class="linkish" data-act="verify-limit" aria-label="' + action + ' · 设备限速"' +
+    (pending ? ' aria-disabled="true" aria-busy="true"' : '') + '>' + action + '</button></div>' +
+    '<div class="note" role="status" aria-atomic="true" data-limit-evidence' +
+    (html ? ' style="display:grid;gap:5px;overflow-wrap:anywhere"' : ' hidden') + '>' + (html || '') + '</div>';
+}
+function paintLimitCheck(d) {
+  var sel = cssEscMac(d.mac);
+  $$('[data-dev="' + sel + '"] [data-limit-check], [data-side="' + sel + '"] [data-limit-check]').forEach(function (el) {
+    morph(el, limitCheckHtml(d));
+  });
+}
+// 复用设备页已有的时效刷新。换网、写入、断连和离开设备页都会废弃在途结果。
+function refreshLimitChecks(clear) {
+  if (clear) S.limitRead = null;
+  S.limitChecks.forEach(function (slot, mac) {
+    var d = devBy(mac);
+    if (clear || !d || slot.key !== limitCheckKey(d) || !(wide() ? S.sel === mac : S.open[mac])) {
+      S.limitChecks.delete(mac);
+    } else if (slot.at && !freshNetworkSample(slot.at)) {
+      slot.at = 0;
+      slot.html = '采样已过期，请再次核验。';
+    } else return;
+    if (d) paintLimitCheck(d);
+  });
+}
+function verifyDeviceLimit(d) {
+  if (!backgroundReadsAllowed() || S.page !== 'devices') return;
+  if (api.writeInFlight || api.queuedActions || S.busy[d.mac]) { toast('正在保存规则，请稍后核验', 'warn'); return; }
+  var checks = S.limitChecks || (S.limitChecks = new Map()), key = limitCheckKey(d);
+  var prev = checks.get(d.mac);
+  if (prev && prev.pending && prev.key === key) return;
+  var issue = limitCheckIssue(d);
+  var slot = { key: key, pending: !issue, html: esc(issue) };
+  checks.set(d.mac, slot);
+  paintLimitCheck(d);
+  if (issue) return;
+  var generation = JSON.stringify([S.dpiSession, S.hotspotRev, S.connRev, api.writeGen]);
+  var read = S.limitRead;
+  if (!read || read.generation !== generation) {
+    // 不传 iface。后端的接口覆盖参数会跳过当前热点状态检查。
+    read = S.limitRead = { generation: generation,
+      promise: api.get('/api/dataplane_verify', null, { timeout: 16000, maxTime: 14 }) };
+  }
+  function finish(report, error) {
+    if (S.limitRead === read) S.limitRead = null;
+    if (checks.get(d.mac) !== slot) return;
+    var cur = devBy(d.mac);
+    if (!cur || !backgroundReadsAllowed() || S.page !== 'devices' || key !== limitCheckKey(cur) ||
+        api.writeInFlight || !(wide() ? S.sel === d.mac : S.open[d.mac])) {
+      checks.delete(d.mac);
+    } else {
+      slot.pending = false;
+      slot.at = report && Number.isSafeInteger(report.checked_at) && freshNetworkSample(report.checked_at) ? report.checked_at : 0;
+      slot.html = error ? (error.status === 429 ? '已有核验正在进行，请稍后重试。' : '读取队列失败，请再次核验。') : limitEvidenceHtml(cur, report);
+    }
+    if (cur) paintLimitCheck(cur);
+  }
+  return read.promise.then(function (report) { finish(report); }, function (error) { finish(null, error); });
+}
 function quotaPct(q) {
   var a = num(q.daily_gb) > 0 ? num(q.used_today) / (num(q.daily_gb) * GB) : 0, b = num(q.monthly_gb) > 0 ? num(q.used_month) / (num(q.monthly_gb) * GB) : 0;
   return Math.max(a, b) * 100;
@@ -605,6 +761,7 @@ function devBody(d) {
       (!d.sim && offloadRisk() ? '<div class="note warn">' + esc(offloadPresentation().hint || '请核对实际限速') + '</div>' : '') +
       '<div class="btns"><button class="btn sec press" data-act="clear-limit"' + busy + '>清除</button><button class="btn pri press" data-act="apply-limit"' + busy + dis + '>应用限速</button></div>' +
     '</div>' +
+    (d.sim ? '' : '<div class="ctrl" data-mkey="limit-check" data-limit-check>' + limitCheckHtml(d) + '</div>') +
     dFold('dly-' + d.mac, 'var(--ink-brand)', '延迟、抖动与丢包', weakState,
       '<div class="note">' + (d.sim || window.__HNC_MOCK_PREVIEW__ ? '当前仅预览参数，不影响实际网络。' :
         '应用后会影响此设备联网。延迟为往返总量，双向平分，余下 1 ms 计入下行。抖动和丢包率按方向设置，降级时仅作用于下行。') + '</div>' +
@@ -648,7 +805,7 @@ function devBody(d) {
   // ── Pane 3: 连接详情 (设备指纹 + 加密 DNS + 7天趋势 + 改名/封锁/详情) ──
   h += '<div class="dev-pane" data-dev-pane="conn"' + (curTab === 'conn' ? '' : ' hidden') + '>';
   if (d.online) {
-    h += '<div class="conn-strip"><span data-conn-mini>' + connMiniHtml(d.mac) + '</span>' +
+    h += '<div class="conn-strip"><div data-conn-mini role="group" aria-label="连接摘要" tabindex="-1">' + connMiniHtml(d.mac) + '</div>' +
       '<span style="display:inline-flex;align-items:center;gap:8px;flex-shrink:0">' +
         '<button type="button" class="v6-scalpel-entry press" data-v6-act="open-scalpel" data-mac="' + esc(d.mac) + '" data-ip="' + esc(d.ip || '') + '" data-name="' + esc(d.name) + '">' + ico('scalpel') + '<span>清理连接</span></button>' +
         '<button type="button" class="linkish" data-act="conns">全部连接</button>' +
@@ -759,7 +916,9 @@ function loadConns(mac) {
   slot.promise = api.get('/api/connections', { mac: mac }, { timeout: 8000 }).then(function (r) {
     if (!valid()) return;
     if (!r || r.ok === false || (r.mac && String(r.mac).toLowerCase() !== mac) ||
-        (r.readable !== false && !Array.isArray(r.conns))) throw new Error('未收到该设备的完整连接列表');
+        (r.readable !== false && (!Array.isArray(r.conns) || (!r.count_partial && r.total > 0 && !r.conns.length)))) {
+      throw new Error('未收到该设备的完整连接列表');
+    }
     if (r.readable !== false && (r.hotspot_readable === false || (r.sampled_at != null && !freshNetworkSample(r.sampled_at)))) {
       throw new Error('热点连接快照不可用，请刷新');
     }
@@ -921,15 +1080,22 @@ function connNotes(r) {
   return blockNote;
 }
 function connMiniHtml(mac) {
-  if (S.devicesStale || S.rulesStale) return '<div class="note warn">设备暂不可核验，等待刷新</div>';
+  if (S.connected === false || S.devicesStale || S.rulesStale) return '<div class="note warn" role="status">设备暂不可核验，等待刷新</div>';
   var c = S.conn[mac];
-  if (!c) return '<div class="note">加载中…</div>';
-  if (c.err) return '<div class="note err">' + esc(c.err) + '</div>';
+  if (!c) return '<div class="note" role="status">加载中…</div>';
   var r = c.r || {}, list = r.conns || [];
-  if (r.readable === false || (r.count_partial && !list.length)) return connNotes(r);
-  if (!list.length) return connNotes(r) + '<div class="note">当前没有连接</div>';
+  var notes = c.err ? '<div class="note err">' + esc(c.err) + '</div>' : connNotes(r);
+  if (c.err || r.readable === false || r.count_partial) {
+    // 用现有的读取槽判断忙碌，换地址时与旧的请求一起失效。保留按钮以维持键盘焦点。
+    var pending = !!connReads[mac];
+    notes = '<div role="status" style="overflow-wrap:anywhere">' + notes + '</div>' +
+      '<button type="button" class="linkish" data-act="conn-retry" data-mkey="conn-retry"' +
+      (pending ? ' aria-busy="true" aria-disabled="true">正在重试…' : '>重试') + '</button>';
+    if (c.err || r.readable === false || !list.length) return notes;
+  }
+  if (!list.length) return notes + '<div class="note" role="status">当前没有连接</div>';
   var d0 = devBy(mac), cs = d0 ? catShare(d0) : '';
-  return '<div class="cn-sum"><span>共 <b>' + num(r.total) + '</b> 条</span><span>↓↑ <b>' + (r.acct === false ? '—' : bpsTxt(r.bps)) + '</b></span>' + (r.groups && r.groups[0] ? '<span>最多 <b>' + esc(r.groups[0].label) + '</b></span>' : '') + '</div>' + (cs ? '<div class="note" style="margin:-4px 0 6px">' + esc(cs) + '</div>' : '') + connNotes(r) + list.slice(0, 4).map(function (item) { return connRow(item, r.acct); }).join('');
+  return '<div class="cn-sum"><span>共 <b>' + num(r.total) + '</b> 条</span><span>↓↑ <b>' + (r.acct === false ? '—' : bpsTxt(r.bps)) + '</b></span>' + (r.groups && r.groups[0] ? '<span>最多 <b>' + esc(r.groups[0].label) + '</b></span>' : '') + '</div>' + (cs ? '<div class="note" style="margin:-4px 0 6px">' + esc(cs) + '</div>' : '') + notes + list.slice(0, 4).map(function (item) { return connRow(item, r.acct); }).join('');
 }
 function cssEscMac(m) {
   var s = String(m == null ? '' : m);
@@ -937,9 +1103,19 @@ function cssEscMac(m) {
 }
 function paintConnMini(mac) {
   var sel = cssEscMac(mac);
-  $$('[data-dev="' + sel + '"] [data-conn-mini], [data-side="' + sel + '"] [data-conn-mini]').forEach(function (el) { morph(el, connMiniHtml(mac)); });
+  $$('[data-dev="' + sel + '"] [data-conn-mini], [data-side="' + sel + '"] [data-conn-mini]').forEach(function (el) {
+    var focused = el.contains(document.activeElement) && document.activeElement.dataset.act === 'conn-retry';
+    morph(el, connMiniHtml(mac));
+    if (focused && !el.contains(document.activeElement)) {
+      ($('[data-act="conn-retry"]', el) || el).focus({ preventScroll: true });
+    }
+  });
 }
-function refreshConnMini(mac) { return loadConns(mac).then(function () { paintConnMini(mac); }); }
+function refreshConnMini(mac, retry) {
+  var read = loadConns(mac);
+  if (retry) paintConnMini(mac);
+  return read.then(function () { paintConnMini(mac); });
+}
 var connT = null, connVisFn = null;
 function stopConnTimer() {
   if (connT) { clearInterval(connT); connT = null; }
@@ -1075,8 +1251,12 @@ function deviceRowInfo(d, macId, macEsc, meta, focus) {
     '<span class="dev-apps" data-apps' + (apps ? '' : ' hidden') + '>' + apps + '</span>' +
     '</span>';
 }
+// 卡片取设备快照的读数。单向缺测不能被 bps 转成 0 B/s。
+function deviceRate(value) {
+  return S.connected !== false && Number.isFinite(value) && value >= 0 ? bps(value) : { v: '—', u: '' };
+}
 function devCard(d) {
-  var r = bps(d.rx), t = bps(d.tx), open = !wide() && S.open[d.mac], closing = !open && !wide() && S.closingUntil && S.closingUntil[d.mac] > Date.now();
+  var r = deviceRate(d.rx), t = deviceRate(d.tx), open = !wide() && S.open[d.mac], closing = !open && !wide() && S.closingUntil && S.closingUntil[d.mac] > Date.now();
   var meta = d.online ? esc(d.idShort || d.vendor || '在线') :
     (d.idShort ? esc(d.idShort) + ' · ' : '') + '<span data-offline-seen>' + esc(offlineDeviceText(d)) + '</span>';
   var tintState = deviceTint(d), focus = focusLayout();
@@ -1231,6 +1411,7 @@ function freshText() {
   return { t: (age <= 1 ? '刚刚' : age + ' 秒前') + '更新 · ' + mode, c: '' };
 }
 function paintFresh() {
+  if (S.limitChecks && S.limitChecks.size) refreshLimitChecks(false);
   if (S.connCountsSampleAt && !freshNetworkSample(S.connCountsSampleAt)) {
     S.connCountsUnavailable = true;
     S.connCountsSampleAt = 0;
@@ -1469,6 +1650,7 @@ function renderDevices(anim1) {
     (wide() ? '<div class="dev-side" id="dev-side">' + devSide() + '</div>' : '') + '</div>';
   var p = $('#p-devices');
   // 已有内容时就地更新(批量模式切换 / 过滤 / 重连): 不丢滚动位置和展开状态, 不重放入场动画
+  stopDeviceRates(p);
   if (!anim1 && p.firstElementChild) morph(p, h); else p.innerHTML = h;
   restoreDeviceDrafts(p);
   watchDeviceRows(); syncDirtyBwControls(p);
@@ -1553,6 +1735,7 @@ function renderDevList(animate, options) {
   // 卡片元素复用 → 正在输入的框、焦点、光标位置天然保留(此前整表 innerHTML 要先快照再还原)
   var sd = wide() && $('#dev-side');
   retainDeviceDrafts(sd || list);
+  stopDeviceRates(list);
   morph(list, devListHtml());
   if (sd) morph(sd, devSide());
   restoreDeviceDrafts(sd || list);
@@ -1592,11 +1775,13 @@ function paintHero(tw) {
   var speed = function (sel, value) {
     var el = $(sel);
     if (!el) return;
-    if (el._twRaf) { cancelAnimationFrame(el._twRaf); el._twRaf = 0; }
-    if (unknown || !Number.isFinite(value) || value < 0) { setReading(el, '—'); return; }
+    var known = !unknown && Number.isFinite(value) && value >= 0;
+    var animate = tw && known && el.textContent !== '—';
+    if (!animate && el._twRaf) { cancelAnimationFrame(el._twRaf); el._twRaf = 0; }
+    if (!known) { setReading(el, '—'); return; }
     var rate = liveRateMBs(value);
-    places = Math.max(places, rate.toFixed(2).length - 3, tw && el.textContent ? el.textContent.length - 3 : 0);
-    if (tw) tween(el, rate, 2);
+    places = Math.max(places, rate.toFixed(2).length - 3, animate && el.textContent ? el.textContent.length - 3 : 0);
+    if (animate) tween(el, rate, 2);
     else setReading(el, rate.toFixed(2));
   };
   speed('#h-dn', l.rx_bps); speed('#h-up', l.tx_bps);
@@ -1676,33 +1861,48 @@ var deviceRateObserver;
 function watchDeviceRows() {
   if (typeof IntersectionObserver !== 'function') return;
   if (!deviceRateObserver) deviceRateObserver = new IntersectionObserver(function (entries) {
-    entries.forEach(function (entry) { entry.target._rateVisible = entry.isIntersecting; });
+    entries.forEach(function (entry) {
+      if (!entry.isIntersecting && entry.target._rateVisible) stopDeviceRates(entry.target, true);
+      entry.target._rateVisible = entry.isIntersecting;
+    });
   });
   deviceRateObserver.disconnect();
   $$('#dev-list > .dev[data-dev]').forEach(function (c) {
     deviceRateObserver.observe(c);
-    $$('[data-rx],[data-tx]', c).forEach(stopRateTween);
   });
 }
 function stopRateTween(el) {
   if (el._twRaf) { cancelAnimationFrame(el._twRaf); el._twRaf = 0; }
 }
+// 重绘前同步撤掉旧帧，避免复用节点后又写回上次读数。移出视口时保留本次目标。
+function stopDeviceRates(root, finish) {
+  $$('[data-rx],[data-tx],#h-dn,#h-up', root).forEach(function (el) {
+    if (!el._twRaf) return;
+    stopRateTween(el);
+    if (finish) setReading(el, el._twTarget);
+  });
+}
 function rollNum(el, reading, visible) {
   if (!el) return;
-  var unit = el.parentNode.lastChild, label = ' ' + reading.u;
-  stopRateTween(el);
-  if (unit.textContent !== label) {
-    unit.textContent = label;
+  if (!el.parentNode || el.isConnected === false) { stopRateTween(el); return; }
+  var unit = el.nextSibling, label = ' ' + reading.u;
+  if (!unit) unit = el.parentNode.appendChild(document.createTextNode(''));
+  if (!visible || !reading.u || unit.textContent !== label || el.textContent === '—') {
+    stopRateTween(el);
+    if (unit.textContent !== label) unit.textContent = label;
     setReading(el, reading.v);
-  } else if (el.textContent !== reading.v) {
-    if (visible) tween(el, parseFloat(reading.v), (reading.v.split('.')[1] || '').length);
-    else setReading(el, reading.v);
+  } else if (el._twRaf || el.textContent !== reading.v) {
+    // 新目标即使碰巧和当前中间帧相同，也要交给 tween 撤下旧目标。
+    tween(el, Number(reading.v), (reading.v.split('.')[1] || '').length);
   }
 }
 /* 轮询仅刷读数。移动端卡片和双栏详情的折叠面板均常驻 DOM，需要一起保持最新。 */
 function patchRates() {
   if (S.fgMac) refreshFgReason();
-  if (S.devicesStale || S.rulesStale) return;
+  if (S.devicesStale || S.rulesStale) {
+    $$('#dev-list [data-rx],#dev-list [data-tx]').forEach(function (el) { rollNum(el, deviceRate(null), false); });
+    return;
+  }
   function patchMarkup(el, html) {
     // 其他操作也可能已就地改过内容，不能只检查上次的输入字符串。
     if (el._h === html && el._painted === el.innerHTML) return;
@@ -1748,8 +1948,8 @@ function patchRates() {
     if (c.getAttribute('data-tint') !== tint) c.setAttribute('data-tint', tint);
     if (!d.online) setReading($('[data-offline-seen]', c), offlineDeviceText(d));
     else {
-      rollNum($('[data-rx]', c), bps(d.rx), c._rateVisible);
-      rollNum($('[data-tx]', c), bps(d.tx), c._rateVisible);
+      rollNum($('[data-rx]', c), deviceRate(d.rx), c._rateVisible);
+      rollNum($('[data-tx]', c), deviceRate(d.tx), c._rateVisible);
     }
     patchActivity($('[data-apps]', c), d);
     patchBadge(c, d);
@@ -1767,7 +1967,7 @@ function shapeOf(layoutOnly) { return [S.devLoaded, S.devicesStale, S.rulesStale
 function refreshCard(mac) {
   var d = devBy(mac); if (!d) return;
   var el = document.querySelector('.dev[data-dev="' + cssEscMac(mac) + '"]');
-  if (el) { el = morphOuter(el, devCard(d)); syncDirtyBwControls(el); placeSegs(el); paintOnlineHours(); }
+  if (el) { stopDeviceRates(el); el = morphOuter(el, devCard(d)); syncDirtyBwControls(el); placeSegs(el); paintOnlineHours(); }
   if (wide() && S.sel === mac) { var sd = $('#dev-side'); if (sd) { morph(sd, devSide()); syncDirtyBwControls(sd); placeSegs(sd); } }
 }
 
@@ -2036,16 +2236,29 @@ function blockDevice(d) {
   return confirmBlock(d).then(function (ok) { return ok ? changeDeviceBlock(d, true) : false; });
 }
 function renameSheet(mac, name, after) {
+  var open = true, focusTimer;
   sheet('<h3>重命名设备</h3><div class="sub mono">' + esc(mac) + '</div>' +
-    '<label class="field"><span class="box"><input id="rn" value="' + esc(name) + '" maxlength="32" placeholder="留空 = 恢复自动识别的名字" style="font-family:var(--font)"></span></label>' +
-    '<div class="btns" style="margin-top:12px"><button class="btn sec press" data-close>取消</button><button class="btn pri press" id="rn-ok">保存</button></div>');
-  var inp = $('#rn'); setTimeout(function () { try { inp.focus(); inp.select(); } catch (_) {} }, 350);
+    '<label class="field"><span class="box"><input id="rn" aria-label="设备备注" value="' + esc(name) + '" maxlength="32" placeholder="留空 = 恢复自动识别的名字" style="font-family:var(--font)"></span></label>' +
+    '<div class="btns" style="margin-top:12px"><button type="button" class="btn sec press" data-close>取消</button><button type="button" class="btn pri press" id="rn-ok">保存</button></div>',
+    { onClose: function () { open = false; clearTimeout(focusTimer); } });
+  var inp = $('#rn');
+  focusTimer = setTimeout(function () {
+    if (document.activeElement === $('#sheet')) { inp.focus(); inp.select(); }
+  }, 350);
   function save() {
-    var v = inp.value.trim().slice(0, 32); closeSheet();
-    devAct(mac, function () { return api.action('device_rename', { mac: mac, name: v }); }, v ? '已重命名为 ' + v : '已恢复自动名称').then(function () { if (after) after(); });
+    if (!open) return;
+    // 与后端一致，仅去除首尾空白。请求序列化及桥接引用由传输层完成。
+    var params = { mac: mac, name: inp.value.trim().slice(0, 32) };
+    closeSheet();
+    devAct(mac, function () { return api.action('device_rename', params); },
+      params.name ? '已重命名为 ' + params.name : '已恢复自动名称').then(function () { if (after) after(); });
   }
   $('#rn-ok').onclick = save;
-  inp.addEventListener('keydown', function (e) { if (e.key === 'Enter') save(); });
+  inp.addEventListener('keydown', function (e) {
+    if (e.key !== 'Enter' || e.isComposing || e.keyCode === 229 || e.repeat) return;
+    e.preventDefault();
+    save();
+  });
 }
 function loadTrend(d, box) {
   var el = $('[data-trend]', box); if (!el) return;

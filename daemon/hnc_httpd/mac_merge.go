@@ -1409,7 +1409,7 @@ func (s *server) apiMacMerge(w http.ResponseWriter, r *http.Request) {
 }
 
 // annotateMacMerge 给 /api/devices 行加 randomized_mac / merge_suggestion / merged_into / merged_from / merged_from_name。
-// 读 jsonCache(mtime 缓存), 高频轮询零解析开销。
+// 通过 jsonCache 限长读取并核对完整内容，命中时复用解码结果。
 func (s *server) annotateMacMerge(rows []map[string]interface{}, names map[string]interface{}) {
 	nowU := time.Now().Unix()
 	aliases := loadMACAliases(s.hncDir)

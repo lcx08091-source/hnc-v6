@@ -16,6 +16,10 @@ import (
 type tcFilterAttrs map[uint16][]byte
 
 func readTCFilterAttrs(buf []byte) (tcFilterAttrs, bool) {
+	return decodeTCFilterAttrs(buf, false)
+}
+
+func decodeTCFilterAttrs(buf []byte, root bool) (tcFilterAttrs, bool) {
 	attrs := make(tcFilterAttrs)
 	for len(buf) > 0 {
 		if len(buf) < rtnlAttrHdr {
@@ -26,6 +30,10 @@ func readTCFilterAttrs(buf []byte) (tcFilterAttrs, bool) {
 			return nil, false
 		}
 		kind := binary.LittleEndian.Uint16(buf[2:]) & nlaTypeMask
+		// 根分类器的签名不能由后一个属性覆盖前一个，尤其不能漏掉动作或链号。
+		if root && (kind == rtnlTcaKind || kind == rtnlTcaOptions || kind == 11) && attrs[kind] != nil {
+			return nil, false
+		}
 		attrs[kind] = buf[rtnlAttrHdr:n]
 		buf = buf[min(len(buf), rtnlAlign(n)):]
 	}
@@ -268,8 +276,9 @@ func parseTCFilterChunk(b []byte, seq uint32, ifidx int, wantParent uint32, filt
 			continue
 		}
 		info := binary.LittleEndian.Uint32(msg[32:])
-		a, ok := readTCFilterAttrs(msg[rtnlMsgHdrLen+rtnlTcMsgLen:])
-		if !ok {
+		root := parent == rtnlHtbRootMaj
+		a, ok := decodeTCFilterAttrs(msg[rtnlMsgHdrLen+rtnlTcMsgLen:], root)
+		if !ok || root && a[11] != nil && len(a[11]) != 4 {
 			return false, errors.New("tc filter: malformed attributes")
 		}
 		if a.u32(11) != 0 {
@@ -281,6 +290,12 @@ func parseTCFilterChunk(b []byte, seq uint32, ifidx int, wantParent uint32, filt
 		}
 		if !f.parseOptions(a[rtnlTcaOptions]) {
 			return false, errors.New("tc filter: malformed options")
+		}
+		// 设备 fw 只写 CLASSID 和 MASK 两个 uint32。即便已识别的值相同，
+		// 也不把额外条件、重复属性或未知动作当作无条件分类。
+		if root && f.kind == "fw" && f.classID != 0 && f.markMask != 0 &&
+			(len(a[rtnlTcaOptions]) != 2*(rtnlAttrHdr+4) || string(a[rtnlTcaKind]) != "fw\x00") {
+			f.hasActions = true
 		}
 		*filters = append(*filters, f)
 	}

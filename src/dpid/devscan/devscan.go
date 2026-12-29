@@ -193,14 +193,14 @@ func (d *device) observe(at, now time.Time) bool {
 	return d.LastSeen != prev.Unix()
 }
 
-// refreshIPv6OnlineLocked 对同热点口可达(NUD_REACHABLE)IPv6 邻居刷新已有 IPv4 在线设备的 LastSeen;
-// 严禁为尚未获得 IPv4 的纯 IPv6 邻居新建空 IP 条目。
+// 可达的 IPv6 邻居可刷新已知设备的 LastSeen，包括暂时没有 IPv4 的设备。
+// 不据此创建设备、恢复旧 IPv4 或计入该地址的流量。
 func (t *Table) refreshIPv6OnlineLocked(mac string, e neigh.Entry, now time.Time) bool {
 	if mac == "" || e.State&nudReachable == 0 || e.ConfirmedAgo < 0 || e.ConfirmedAgo > OfflineThreshold {
 		return false
 	}
 	d := t.devs[mac]
-	if d == nil || d.IP == "" {
+	if d == nil {
 		return false
 	}
 	seen := now
@@ -218,17 +218,14 @@ func (d *device) syncMainIP(best string, now time.Time) bool {
 		}
 		return false
 	}
-	prev := d.IP
 	d.IP = best
 	d.bindingEpoch++
 	if d.isPending() {
 		d.pendingSince = now // 新地址也要留足获取租约的时间
 	}
-	if prev != "" {
+	if d.resolveRetryIP != best {
 		d.resolveRetryIP = best
 		d.resolveRetries = 0
-	} else if d.resolveRetryIP == "" {
-		d.resolveRetryIP = best
 	}
 	return true
 }
@@ -263,35 +260,42 @@ func pickIP(cs map[string]cand) string {
 	return best
 }
 
-// Apply 一条邻居表事件(来自订阅)。返回表是否变化(变化 = 该写 devices.json)。
+// Apply 只返回展示行是否变化。发布统计的写者使用 ApplyEvent 同时接收复核信号。
+func (t *Table) Apply(e neigh.Entry, now time.Time) bool {
+	changed, _ := t.ApplyEvent(e, now)
+	return changed
+}
+
+// ApplyEvent 返回展示行变化和最后一个 IPv4 候选被回收的信号。
+// 后者立即停止统计和解析，等同一接口的完整快照确认后再撤下展示地址。
 //
 // 语义对齐 hotspotd.c nl_process:
 //   - 非热点 ifindex 忽略; 全零 MAC 忽略;
-//   - 同热点口可达 IPv6 邻居仅刷新已有 IPv4 在线设备的 LastSeen(禁建空 IP 条目);
+//   - 同热点口可达 IPv6 邻居仅刷新已知设备的 LastSeen(禁建空 IP 条目);
 //   - IPv4 表项可用(REACHABLE / STALE / DELAY / PROBE)→ 上线或更新: 刷新
 //     last_seen、重挑 IP、按 60 秒窗口与同 IP 重试上限重解析名字;
 //   - FAILED → 去掉这条候选, 一条不剩才下线(通知不带 MAC 时按 IP 找, 见
 //     failIPLocked; v5.32 审查);
 //   - 表项被回收(RTM_DELNEIGH, 非 FAILED)→ 只去掉这条候选, 不下线, 剩余候选重挑主 IP。
-func (t *Table) Apply(e neigh.Entry, now time.Time) bool {
+func (t *Table) ApplyEvent(e neigh.Entry, now time.Time) (changed, recheck bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.ifIndex != 0 && e.IfIndex != 0 && e.IfIndex != t.ifIndex {
-		return false // 非热点网卡
+		return false, false // 非热点网卡
 	}
 	mac := normMAC(e.MAC)
 	ip := entryIP(e)
 	if !e.Deleted && e.Usable() {
 		if mac == "" {
-			return false
+			return false, false
 		}
 		if ip == "" {
 			if isIPv6Entry(e) && e.State&nudReachable != 0 {
-				return t.refreshIPv6OnlineLocked(mac, e, now)
+				return t.refreshIPv6OnlineLocked(mac, e, now), false
 			}
-			return false
+			return false, false
 		}
-		return t.observeIPv4Locked(mac, ip, e, now, false)
+		return t.observeIPv4Locked(mac, ip, e, now, false), false
 	}
 	// 已看到旧表项消失。即使下次快照中该地址仍无内核时间，也能辨认出它是新建的。
 	if ip != "" && len(t.expired) > 0 && (e.Deleted || e.State&nudFailed != 0) {
@@ -307,11 +311,10 @@ func (t *Table) Apply(e neigh.Entry, now time.Time) bool {
 	}
 	// 下线路径: FAILED(网关去找它, 没人应答)移除候选并按需下线/切 IP。
 	if e.State&nudFailed != 0 {
-		return t.failIPLocked(mac, ip, now)
+		return t.failIPLocked(mac, ip, now), false
 	}
 	// 表项被回收(RTM_DELNEIGH, 内核常不带 NDA_LLADDR 即 mac==""): 按 IP 清理所有候选并重挑主 IP。
 	if e.Deleted && ip != "" {
-		changed := false
 		for m, cs := range t.cands {
 			if mac != "" && m != mac {
 				continue
@@ -319,14 +322,26 @@ func (t *Table) Apply(e neigh.Entry, now time.Time) bool {
 			if c, ok := cs[ip]; ok {
 				t.withdrawIPv4Locked(m, ip, c, now)
 				delete(cs, ip)
-				if d := t.devs[m]; d != nil && len(cs) > 0 {
-					if best := pickIP(cs); d.syncMainIP(best, now) {
-						changed = true
-					}
+				if len(cs) == 0 {
+					delete(t.cands, m)
+					recheck = true
+				} else if d := t.devs[m]; d != nil && d.syncMainIP(pickIP(cs), now) {
+					changed = true
 				}
 			}
 		}
-		return changed
+	}
+	return changed, recheck
+}
+
+// NeedsIPv4Check 用于取消已重连设备的补扫。仅在收到回收信号后查询。
+func (t *Table) NeedsIPv4Check() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for mac, d := range t.devs {
+		if d.IP != "" && len(t.cands[mac]) == 0 {
+			return true
+		}
 	}
 	return false
 }
@@ -343,7 +358,8 @@ func (t *Table) failIPLocked(mac, ip string, now time.Time) bool {
 	}
 	var macs []string
 	if mac != "" {
-		if t.devs[mac] != nil {
+		d := t.devs[mac]
+		if _, candidate := t.cands[mac][ip]; d != nil && (d.IP == ip || candidate) {
 			macs = append(macs, mac)
 		}
 	} else {
@@ -521,11 +537,10 @@ func (t *Table) claimIPLocked(mac, ip string, e neigh.Entry, seen, now time.Time
 	return true
 }
 
+// 保留同址重连的重试额度与冷却起点，只有实际换址才重置。
 func (d *device) clearAddress() {
 	d.IP = ""
 	d.bindingEpoch++
-	d.resolveRetryIP = ""
-	d.resolveRetries = 0
 }
 
 // hostnameSrcRank 主机名来源优先级(数值越高越可信), 用于重解析防降级。
@@ -678,8 +693,18 @@ func (t *Table) retireLocked(mac string) {
 // 快照里的 FAILED 表项走下线路径(丢事件兜底); 快照中已消失的
 // 旧 IPv4 候选从 cands 剔除并重挑剩余有效主 IP。
 func (t *Table) FullSync(es []neigh.Entry, now time.Time) bool {
+	changed, _ := t.FullSyncIf(0, es, now)
+	return changed
+}
+
+// FullSyncIf 在提交完整快照时复核读取前的接口编号。旧接口的空表不能撤销新接口地址。
+// 第二个返回值表示快照属于当前接口，编号 0 供不涉及异步读取的 FullSync 使用。
+func (t *Table) FullSyncIf(ifIndex int, es []neigh.Entry, now time.Time) (bool, bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if ifIndex != 0 && ifIndex != t.ifIndex {
+		return false, false
+	}
 	changed := false
 	for ip, prior := range t.withdrawn {
 		if prior.confirmed.After(now) || now.Sub(prior.confirmed) > OfflineThreshold {
@@ -705,7 +730,6 @@ func (t *Table) FullSync(es []neigh.Entry, now time.Time) bool {
 	}
 	present := make(map[string]map[string]struct{})
 	sawIPv4 := false
-	sawIPv6 := false
 	for _, e := range es {
 		mac := normMAC(e.MAC)
 		if t.ifIndex != 0 && e.IfIndex != 0 && e.IfIndex != t.ifIndex {
@@ -714,8 +738,6 @@ func (t *Table) FullSync(es []neigh.Entry, now time.Time) bool {
 		ip := entryIP(e)
 		if ip != "" {
 			sawIPv4 = true
-		} else if isIPv6Entry(e) {
-			sawIPv6 = true
 		}
 		if e.Deleted || !e.Usable() {
 			// FAILED 且还有设备认这个 IP → 补一次 FAILED(事件丢了也能追上; FAILED
@@ -729,7 +751,7 @@ func (t *Table) FullSync(es []neigh.Entry, now time.Time) bool {
 			continue
 		}
 		if ip == "" {
-			// NDP 只旁证已有 IPv4 设备。缺少确认时刻的重复快照不能充当新事件。
+			// NDP 只旁证已知设备。缺少确认时刻的重复快照不能充当新事件。
 			if isIPv6Entry(e) && e.HasCacheInfo && t.refreshIPv6OnlineLocked(mac, e, now) {
 				changed = true
 			}
@@ -749,8 +771,8 @@ func (t *Table) FullSync(es []neigh.Entry, now time.Time) bool {
 		}
 	}
 
-	// 剔除本次 IPv4 快照中已消失的候选 cands 并重挑剩余有效主 IP(纯 IPv6 单栈切片不误删 IPv4 候选)。
-	if !(sawIPv6 && !sawIPv4) {
+	// 成功读到的空表可以确认缺失。仅有其他接口或 IPv6 的非空切片不能撤回 IPv4。
+	if sawIPv4 || len(es) == 0 {
 		for key := range t.expired {
 			if _, exists := present[key.mac][key.ip]; !exists {
 				delete(t.expired, key)
@@ -783,18 +805,19 @@ func (t *Table) FullSync(es []neigh.Entry, now time.Time) bool {
 			if owner, ok := owners[ip]; ok && owner == "" && prior.mac != "" {
 				prior.mac = ""
 				t.withdrawn[ip] = prior
+				changed = true
 			}
 		}
-		// 有多个持有者与单纯未出现不同。备用地址已在上面重选，剩余冲突
-		// 地址不得继续发布到 devices.json / devices.flat，也不能用于归属统计。
-		for _, d := range t.devs {
-			if owner, ok := owners[d.IP]; ok && owner == "" {
+		// 备用地址已经重选。无剩余候选的设备保留身份，撤销旧地址。
+		// DELNEIGH 或接口重建可能已经清空候选，不能只遍历 cands。
+		for mac, d := range t.devs {
+			if d.IP != "" && len(t.cands[mac]) == 0 {
 				d.clearAddress()
 				changed = true
 			}
 		}
 	}
-	return changed
+	return changed, true
 }
 
 // EvictOffline 离线检查(每 30 秒一次; 语义 = hotspotd 主循环
@@ -994,13 +1017,13 @@ func (t *Table) renderJSON(stats map[string][2]int64, blacklist map[string]bool,
 	for mac, d := range t.devs {
 		c := d.Device
 		_, present := t.cands[mac][c.IP]
-		sameOwner := present && owners[c.IP] == (statsOwner{entry: d, epoch: d.bindingEpoch})
+		sameOwner := owners[c.IP] == (statsOwner{entry: d, epoch: d.bindingEpoch})
 		if blacklist[mac] {
 			c.Status = "blocked"
 		} else {
 			c.Status = "allowed"
 		}
-		if s, ok := stats[c.IP]; ok && c.IP != "" && (sameOwner || !observed && owners == nil) {
+		if s, ok := stats[c.IP]; ok && present && (sameOwner || !observed && owners == nil) {
 			c.RXBytes, c.TXBytes = s[0], s[1]
 		} else if observed {
 			out[mac] = unmeasured{Device: c}
@@ -1029,13 +1052,22 @@ func (t *Table) SnapshotLastSeen() map[string]int64 {
 	return out
 }
 
-// SnapshotMACIP 拷贝当前在线设备的 MAC(小写) → IPv4 映射, 供纯 Go 流量统计聚合双栈字节。
+// SnapshotMACIP 返回设备展示的地址，包括等待完整快照复核的旧地址。
 func (t *Table) SnapshotMACIP() map[string]string {
+	return t.snapshotMACIP(false)
+}
+
+// SnapshotStatsMACIP 仅返回仍有候选的地址，供统计聚合双栈字节。
+func (t *Table) SnapshotStatsMACIP() map[string]string {
+	return t.snapshotMACIP(true)
+}
+
+func (t *Table) snapshotMACIP(forStats bool) map[string]string {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	out := make(map[string]string, len(t.devs))
 	for mac, d := range t.devs {
-		if mac != "" && d.IP != "" {
+		if _, present := t.cands[mac][d.IP]; mac != "" && d.IP != "" && (!forStats || present) {
 			out[mac] = d.IP
 		}
 	}

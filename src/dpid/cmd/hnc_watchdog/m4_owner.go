@@ -10,6 +10,7 @@
 // 立即写; 否则等合并窗口(200ms 无新事件)或 30s 兜底; 距上次写 <200ms 硬限速不写。
 // 内容没变不写。rx/tx 在写前读取两族计数，必要时调用 ./bin/iptables_manager.sh stats_all。
 // 五秒缓存期内或证据不完整时，只为归属未变的设备沿用上次可信读数。
+// WebUI 活跃且仍有有效地址时，邻居没有变化也按五秒间隔补采，供实时速率差分。
 //
 // v6.0 RC2 加固:
 //   - 纯 Go 2s 进程组超时流式解析 iptables/ip6tables -nvxL HNC_STATS(兼容 legacy 9 列与
@@ -210,6 +211,7 @@ type m4GoRunner struct {
 	jsonSource, flatSource os.FileInfo  // 两表均已提交的代次，由 m4WriteMu 保护
 	alertSyncIndex         atomic.Int32 // 最近完整同步的 ifindex，失败则暂停设备通知
 	statsV6Paired          atomic.Bool  // 本轮热点是否已读到成对发布的 IPv6 结转文件
+	nextStatsPoll          time.Time    // 仅写者使用，补采失败也要限频，不改上次成功采样时间
 }
 
 // 写盘和刷新回执分别退避，设备表成功时不重复采集来弥补回执故障。
@@ -342,7 +344,8 @@ func (r *m4GoRunner) syncIfaceIndex() (curIdx int, changed bool) {
 	}
 	idx, err := r.ifIndexFn(r.iface)
 	if err != nil || idx <= 0 {
-		return prev, false
+		// 订阅仍按已知编号过滤，完整补扫却不能把旧接口上的空表当成撤址证据。
+		return 0, false
 	}
 	if idx == prev {
 		return idx, false
@@ -353,6 +356,23 @@ func (r *m4GoRunner) syncIfaceIndex() (curIdx int, changed bool) {
 	}
 	logf("m4_owner: 热点网卡重建 %s ifindex=%d", r.iface, idx)
 	return idx, true
+}
+
+// 手动刷新、例行补扫和地址复核共用成功条件。读错、接口换代都不能提交空表。
+func (r *m4GoRunner) syncNeighbors(now time.Time) (int, bool, error) {
+	idx, _ := r.syncIfaceIndex()
+	if idx == 0 {
+		return 0, false, errors.New("无法确认热点接口编号")
+	}
+	es, err := r.dumpIfFn(idx)
+	if err != nil {
+		return 0, false, err
+	}
+	changed, current := r.table.FullSyncIf(idx, es, now)
+	if !current {
+		return 0, false, errors.New("读取邻居表期间热点接口已重建")
+	}
+	return idx, changed, nil
 }
 
 // Stop 幂等停止运行器: 先调 stopCancel() 立即中断在途子进程与阻塞解析, 再关闭 stopCh。
@@ -447,11 +467,12 @@ func (r *m4GoRunner) run() {
 		resyncCh = make(chan struct{}, 1)
 	}
 	var (
-		subMu      sync.Mutex
-		stopping   bool
-		closeSub   func()
-		readWG     sync.WaitGroup
-		needResync bool
+		subMu        sync.Mutex
+		stopping     bool
+		closeSub     func()
+		readWG       sync.WaitGroup
+		needResync   bool
+		checkRemoval bool // 最后一个候选被回收，合并为一次复核，不单独加速空闲节拍
 	)
 	bindSub := func(src m4NeighSource) (func(), bool) {
 		once := sync.OnceFunc(func() { _ = src.Close() })
@@ -779,10 +800,15 @@ func (r *m4GoRunner) run() {
 							curIdx = nextIdx
 						}
 					}
-					if r.table.Apply(e, time.Now()) {
+					update, recheck := r.table.ApplyEvent(e, time.Now())
+					if update || recheck {
+						// 复核前也要发布统计缺测，不能让旧字节留到下一次成功扫描。
 						changed = true
 					}
+					checkRemoval = checkRemoval || recheck
 				}
+				// 同批次或等待期间已经恢复的地址不再触发额外补扫。
+				checkRemoval = checkRemoval && r.table.NeedsIPv4Check()
 				if changed {
 					markDirty()
 				}
@@ -792,19 +818,7 @@ func (r *m4GoRunner) run() {
 			r.tickN.Add(1)
 			now := time.Now()
 			if nonce, modNano, due := refreshDue(now); due {
-				curIdx, _ := r.syncIfaceIndex()
-				var (
-					es      []neigh.Entry
-					dumpErr error
-				)
-				if curIdx != 0 {
-					es, dumpErr = r.dumpIfFn(curIdx)
-					if dumpErr == nil {
-						r.table.FullSync(es, now)
-					}
-				} else {
-					dumpErr = errors.New("ifindex unavailable")
-				}
+				curIdx, _, dumpErr := r.syncNeighbors(now)
 				if dumpErr != nil {
 					r.alertSyncIndex.Store(0)
 				} else {
@@ -813,6 +827,7 @@ func (r *m4GoRunner) run() {
 					var writeErr error
 					lastWritten, writeErr = r.writeOutErr(lastWritten, &lastStatsAt, &lastStatsMap, true)
 					needResync = false
+					checkRemoval = false
 					lastSync = now
 					lastSyncAttempt = now
 					if writeErr != nil {
@@ -836,32 +851,32 @@ func (r *m4GoRunner) run() {
 				syncDue = lastSyncAttempt.IsZero() || now.Sub(lastSyncAttempt) >= syncRetryWait
 			} else if now.Sub(lastSync) >= m4FullSyncEvery {
 				syncDue = now.Sub(lastSyncAttempt) >= syncRetryWait
-			} else if needResync && now.Sub(lastSync) >= time.Second {
+			} else if (needResync || checkRemoval) && now.Sub(lastSync) >= time.Second {
 				syncDue = now.Sub(lastSyncAttempt) >= syncRetryWait
 			}
 			if syncDue {
+				// 一次性复核失败时保留展示地址，等待常规补扫，避免持续快拍重试。
+				checkRemoval = false
 				lastSyncAttempt = now
 				var synced int32
-				curIdx, _ := r.syncIfaceIndex()
-				if curIdx != 0 {
-					if es, dumpErr := r.dumpIfFn(curIdx); dumpErr == nil {
-						needResync = false
-						lastSync = now
-						syncRetryWait = time.Second
-						lastDumpErrMsg = ""
-						synced = int32(curIdx)
-						if r.table.FullSync(es, now) || !initialWritten || r.alertSyncIndex.Load() != synced {
-							markDirty()
-						}
-					} else if isNetlinkPermErr(dumpErr) {
-						syncRetryWait = m4PermErrBackoff
-						if msg := dumpErr.Error(); msg != lastDumpErrMsg {
-							lastDumpErrMsg = msg
-							logf("m4_owner: 邻居表全量同步受限(退避 %v): %v", m4PermErrBackoff, dumpErr)
-						}
-					} else {
-						syncRetryWait = time.Second
+				curIdx, changed, dumpErr := r.syncNeighbors(now)
+				if dumpErr == nil {
+					needResync = false
+					lastSync = now
+					syncRetryWait = time.Second
+					lastDumpErrMsg = ""
+					synced = int32(curIdx)
+					if changed || !initialWritten || r.alertSyncIndex.Load() != synced {
+						markDirty()
 					}
+				} else if isNetlinkPermErr(dumpErr) {
+					syncRetryWait = m4PermErrBackoff
+					if msg := dumpErr.Error(); msg != lastDumpErrMsg {
+						lastDumpErrMsg = msg
+						logf("m4_owner: 邻居表全量同步受限(退避 %v): %v", m4PermErrBackoff, dumpErr)
+					}
+				} else {
+					syncRetryWait = time.Second
 				}
 				r.alertSyncIndex.Store(synced)
 				if r.table.EvictOffline(now) > 0 {
@@ -924,6 +939,16 @@ func (r *m4GoRunner) run() {
 					}
 				}
 			}
+			// 正常事件与手动刷新优先。稳定邻居也需要第二份计数，复用原节拍、合并和去重路径。
+			if initialWritten && !dirty && !now.Before(writeRetry.at) && !now.Before(r.nextStatsPoll) {
+				r.nextStatsPoll = now.Add(m4StatsTTL)
+				if r.table.Count() > 0 {
+					s := actSnapshotFn()
+					if s.OK && s.Hotspot && s.WebUI && s.Clients > 0 && len(r.table.SnapshotStatsOwners()) > 0 {
+						markDirty()
+					}
+				}
+			}
 			if dirty && !now.Before(writeRetry.at) {
 				if nowMs := monoMs(); m4ShouldWrite(firstDirtyMs, lastEventMs, lastWriteMs, nowMs) {
 					var writeErr error
@@ -982,6 +1007,7 @@ func (r *m4GoRunner) writeOutErr(lastWritten []byte, lastStatsAt *time.Time, las
 			if s, err := statsFn(); err == nil {
 				*lastStatsMap, *lastStatsAt, r.statsOwners = s, now, owners
 			}
+			r.nextStatsPoll = time.Now().Add(m4StatsTTL)
 		}
 	}
 	b := r.table.RenderObservedJSON(*lastStatsMap, r.blacklistFn(), r.statsOwners)
@@ -1316,26 +1342,45 @@ func readProcNetARP(path, iface string, ifIdx int) ([]neigh.Entry, error) {
 
 	var out []neigh.Entry
 	sc := bufio.NewScanner(f)
+	// 真正空的 ARP 表也有表头。零字节、截断或无法解析的记录不能证明设备消失。
+	if !sc.Scan() {
+		if err := sc.Err(); err != nil {
+			return nil, err
+		}
+		return nil, errors.New("ARP 表缺失")
+	}
+	if header := strings.Fields(sc.Text()); len(header) < 6 || header[0] != "IP" || header[len(header)-1] != "Device" {
+		return nil, errors.New("ARP 表头不完整")
+	}
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
-		if line == "" || strings.HasPrefix(line, "IP ") {
+		if line == "" {
 			continue
 		}
 		fields := strings.Fields(line)
-		if len(fields) < 6 || fields[5] != iface {
+		if len(fields) < 6 {
+			return nil, errors.New("ARP 记录不完整")
+		}
+		if fields[5] != iface {
 			continue
 		}
 		flags, fErr := strconv.ParseUint(fields[2], 0, 32)
-		if fErr != nil || flags == 0 || (flags&0x2) == 0 {
+		if fErr != nil {
+			return nil, errors.New("ARP 状态无效")
+		}
+		if flags&0x2 == 0 {
 			continue
 		}
 		mac := strings.ToLower(fields[3])
-		if !isValidClientMAC(mac) {
+		if mac == "00:00:00:00:00:00" || mac == "ff:ff:ff:ff:ff:ff" {
 			continue
+		}
+		if !isValidClientMAC(mac) {
+			return nil, errors.New("ARP 链路地址无效")
 		}
 		ip := net.ParseIP(fields[0])
 		if ip == nil || ip.To4() == nil {
-			continue
+			return nil, errors.New("ARP 地址无效")
 		}
 		out = append(out, neigh.Entry{
 			IfIndex: ifIdx,
@@ -1543,7 +1588,7 @@ func collectStatsWithTable(ctx context.Context, table *devscan.Table, paired *at
 
 	macIP := map[string]string{}
 	if table != nil {
-		macIP = table.SnapshotMACIP()
+		macIP = table.SnapshotStatsMACIP()
 	} else if m4DevicesJSON != "" {
 		// 仅无在线表的兼容入口读磁盘。写者的旧文件可能仍将刚转让的 IP 分给前一设备。
 		if b, err := runfs.ReadRegular(m4DevicesJSON, m4DevicesLimit); err == nil && len(b) > 0 {

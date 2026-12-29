@@ -2006,39 +2006,108 @@ func scIsHotspotCandidate(n string) bool {
 	return isAPIfaceName(n) || hncAPMaybeIfaceRE.MatchString(n) || hncUSBTetherRE.MatchString(n) || hncBTTetherRE.MatchString(n)
 }
 
-var (
-	scTetherIfRE = regexp.MustCompile(`^\s*(\S+) - (\w+State)\b`)
-	scUpstreamRE = regexp.MustCompile(`(?i)current upstream interface\(s\):\s*(.+)`)
-)
-
-// scParseTethering `dumpsys tethering` → (被共享口列表, 上游描述)
-func scParseTethering(out string) ([]string, string) {
-	var tethered []string
-	up := ""
-	for _, ln := range strings.Split(out, "\n") {
-		if m := scTetherIfRE.FindStringSubmatch(ln); m != nil {
-			if m[2] == "TetheredState" || m[2] == "LocalHotspotState" {
-				tethered = append(tethered, m[1])
-			}
-		}
-		if up == "" {
-			if m := scUpstreamRE.FindStringSubmatch(ln); m != nil {
-				up = strings.TrimSpace(m[1])
-			}
-		}
-	}
-	return tethered, up
+// 当前共享段中的本地热点也能用于识别接口，但不能据此判断系统已共享网络。
+type scTetherState struct {
+	candidates []string
+	mode       string
+	lastError  string
+	wanted     string
+	upstream   string
 }
 
-// scFirstUpstreamIface "[rmnet_data3, v4-rmnet_data3]" → "rmnet_data3"(跳过 clat v4-*)
-func scFirstUpstreamIface(desc string) string {
-	f := strings.FieldsFunc(desc, func(r rune) bool { return r == '[' || r == ']' || r == ',' || r == ' ' || r == '\t' })
-	for _, n := range f {
-		if n != "" && n != "null" && !strings.HasPrefix(n, "v4-") && ifaceNameOK(n) {
-			return n
+func scCurrentTethering(out, iface string) scTetherState {
+	var d scTetherState
+	if radioSnapshotFailed(out) {
+		return d
+	}
+	inState := false
+	for raw := range strings.SplitSeq(out, "\n") {
+		line := strings.TrimSpace(raw)
+		switch strings.ToLower(line) {
+		case "log:", "logs:", "tethering log:", "tethering logs:", "hardware offload:":
+			return d
+		case "tether state:":
+			if inState {
+				return scTetherState{}
+			}
+			inState = true
+			continue
+		}
+		if !inState || line == "" {
+			continue
+		}
+		if value, ok := strings.CutPrefix(line, "Upstream wanted:"); ok {
+			if d.wanted != "" || d.upstream != "" {
+				return scTetherState{}
+			}
+			d.wanted = strings.TrimSpace(value)
+			continue
+		}
+		if value, ok := strings.CutPrefix(line, "Current upstream interface(s):"); ok {
+			if d.upstream != "" {
+				return scTetherState{}
+			}
+			d.upstream = strings.TrimSpace(value)
+			continue
+		}
+		if d.wanted != "" || d.upstream != "" {
+			continue
+		}
+		// 与 USB 共享检测共用完整的接口行格式，忽略其他共享口的模式和错误。
+		m := usbTetherRow.FindStringSubmatch(line)
+		if m == nil || !isValidHotspotIfaceName(m[1]) {
+			return scTetherState{}
+		}
+		if m[2] == "TetheredState" || m[2] == "LocalHotspotState" {
+			d.candidates = append(d.candidates, m[1])
+		}
+		if m[1] == iface {
+			if d.mode != "" {
+				return scTetherState{}
+			}
+			d.mode, d.lastError = m[2], m[3]
 		}
 	}
-	return ""
+	return d
+}
+
+// 保留旧版解析契约，返回包含仅本地热点的候选口列表和原始上游描述。
+func scParseTethering(out string) ([]string, string) {
+	d := scCurrentTethering(out, "")
+	return d.candidates, d.upstream
+}
+
+func scRouteIfaceOK(name string) bool {
+	switch name {
+	case "lo", "null", "unknown", "none", "ifb0":
+		return false
+	}
+	return isValidHotspotIfaceName(name)
+}
+
+// 只认一个明确的物理出口，允许与同名 464XLAT 接口一起出现。
+func scFirstUpstreamIface(desc string) string {
+	if !strings.HasPrefix(desc, "[") || !strings.HasSuffix(desc, "]") {
+		return ""
+	}
+	var up, clat string
+	for part := range strings.SplitSeq(desc[1:len(desc)-1], ",") {
+		n := strings.TrimSpace(part)
+		if !scRouteIfaceOK(n) || isVPNIface(n) {
+			return ""
+		}
+		if strings.HasPrefix(n, "v4-") && clat == "" {
+			clat = n
+		} else if up == "" && !strings.HasPrefix(n, "v4-") {
+			up = n
+		} else {
+			return ""
+		}
+	}
+	if clat != "" && clat != "v4-"+up {
+		return ""
+	}
+	return up
 }
 
 // readIfaceDetectFrom 经 scEnv 读 run/iface_detect.json(测试可注入)
@@ -2076,45 +2145,104 @@ func scWithClass(n string) string {
 	return n
 }
 
-// scUpstreamItem v5.20.1: 热点上游(tethering)与本机出口(可能是 VPN)分开显示。
-// 例: "热点上游 rmnet_data3(蜂窝) · 本机走 VPN tun0"
-func scUpstreamItem(local, tetherUp string, det ifaceDetect) scItem {
-	it := scItem{ID: "upstream", Label: "上游出口", Status: scOK}
-	if tetherUp == "" && det.TetherUpstream != "" && !isVPNIface(det.TetherUpstream) {
-		tetherUp = det.TetherUpstream
+func scLocalRoute(c *scCtx) (string, scItem) {
+	local := ""
+	if c.isReal() {
+		local = scNativeDefaultRouteIface()
 	}
-	vpn := isVPNIface(local) || det.VPNActive
-	phys := ""
-	if vpn && det.Upstream != "" && !isVPNIface(det.Upstream) {
-		phys = det.Upstream // hnc_iface.sh: VPN 下带 default route 的物理口
+	if local == "" {
+		if out, ok := c.run("ip", "route", "get", "1.1.1.1"); ok {
+			local = puParseRouteGet(out)
+		}
+	}
+	it := scItem{ID: "local_route", Label: "本机路由"}
+	if !scRouteIfaceOK(local) {
+		it.Status, it.Value = scInfo, "未知"
+		it.Detail = "未查到本机路由出口，可能未连接网络或系统限制读取。"
+		it.Fix = "检查手机的移动数据或 Wi-Fi，确认手机能打开网页后重新自检。"
+		return "", it
+	}
+	it.Status, it.Value = scOK, "已找到出口 "+scWithClass(local)
+	it.Detail = "手机路由指向此接口。热点使用哪个出口要看系统共享记录。"
+	return local, it
+}
+
+func scTetheringItem(iface string, d scTetherState, available bool) (scItem, string) {
+	it := scItem{ID: "tethering", Label: "系统共享状态", Status: scInfo, Value: "未知",
+		Fix: "在系统设置中确认已开启个人热点，连接一台设备后重新自检。"}
+	switch {
+	case !available:
+		it.Value = "未知（dumpsys tethering 不可用）"
+	case iface == "":
+		it.Detail = "尚未确认要核对的热点接口。"
+	case d.wanted != "true" && d.wanted != "false":
+		it.Detail = "未读到完整的系统共享状态。"
+	case d.mode == "":
+		it.Detail = "系统共享记录中未找到 " + iface + "。"
+		if len(d.candidates) > 0 {
+			it.Detail += "系统列出的其他接口为 " + scShort(strings.Join(d.candidates, ", "), 80) + "。"
+		}
+	case d.lastError != "0":
+		it.Status, it.Value = scWarn, iface+" 共享错误 "+scShort(d.lastError, 12)
+		it.Fix = "重新开启系统个人热点。若错误重复出现，请导出自检报告。"
+	case d.mode == "LocalHotspotState":
+		it.Value = iface + " 仅本地热点"
+		it.Fix = "如需上网，请在系统设置中开启可共享网络的个人热点。"
+	case d.mode == "AvailableState" || d.mode == "UnavailableState":
+		it.Value = iface + " 未共享"
+	case d.mode == "TetheredState" && d.wanted == "true":
+		it.Status, it.Value = scOK, iface+" 共享中"
+		it.Detail = "系统已将该接口列为共享，热点上游未知。"
+		it.Fix = ""
+		if d.upstream == "null" || d.upstream == "[]" {
+			it.Detail = "系统当前没有为共享指定上游。"
+		} else if up := scFirstUpstreamIface(d.upstream); up != "" && up != iface {
+			it.Detail = "系统为共享选择了上游 " + up + "。"
+			return it, up
+		}
+	default:
+		it.Detail = "系统未能确认 " + iface + " 的共享模式。"
+	}
+	return it, ""
+}
+
+// 保留原有出口摘要。只有本机路由或上次检测结果时，不能给热点上游打勾。
+func scUpstreamItem(local, tetherUp string, det ifaceDetect) scItem {
+	it := scItem{ID: "upstream", Label: "上游出口", Status: scOK,
+		Detail: "仅核对系统选择的上游，未验证热点客户端能否联网。",
+		Fix:    "请在连接热点的客户端打开网页，确认实际联网情况。"}
+	if tetherUp == "" {
+		it.Label, it.Status = "出口（仅本机）", scInfo
+		it.Detail = "热点上游未知。本机路由不能证明客户端可上网。"
+		it.Fix = "确认手机能上网，检查系统个人热点的网络共享设置后重新自检。"
+		if scRouteIfaceOK(det.TetherUpstream) && !isVPNIface(det.TetherUpstream) {
+			tetherUp = det.TetherUpstream
+			it.Label = "上游出口（上次记录）"
+			it.Detail = "本次热点上游未知。所列热点上游来自上次接口检测。"
+		}
 	}
 	var parts []string
 	if tetherUp != "" {
 		parts = append(parts, "热点上游 "+scWithClass(tetherUp))
 	}
 	switch {
-	case vpn && local != "":
+	case isVPNIface(local):
 		s := "本机走 VPN " + local
-		if tetherUp == "" && phys != "" {
-			s += "(物理出口 " + scWithClass(phys) + ")"
+		if tetherUp == "" && det.UpstreamSource == "route_physical" && scRouteIfaceOK(det.Upstream) && !isVPNIface(det.Upstream) {
+			s += "(物理出口 " + scWithClass(det.Upstream) + ")"
 		}
 		parts = append(parts, s)
-	case vpn:
-		parts = append(parts, "本机走 VPN")
+		it.Detail += "本机 VPN 路由只说明手机的出口。"
 	case local != "" && tetherUp == "":
 		parts = append(parts, local)
-	case local != "" && local != tetherUp && strings.TrimPrefix(local, "v4-") != tetherUp:
+	case local != "" && strings.TrimPrefix(local, "v4-") != tetherUp:
 		parts = append(parts, "本机出口 "+scWithClass(local))
 	}
 	if len(parts) == 0 {
-		it.Status, it.Value = scWarn, "无默认路由"
-		it.Detail = "手机当前没有可用的上网出口"
+		it.Label, it.Status, it.Value = "上游出口", scWarn, "未知（无默认路由信息）"
 		return it
 	}
 	it.Value = strings.Join(parts, " · ")
-	if vpn {
-		it.Detail = "手机开着 VPN: 本机流量经 VPN 隧道(字节计在承载它的物理口上), 热点客户端流量走系统共享上游、不经过手机 VPN; 本月流量按热点上游拆分"
-	}
 	return it
 }
 
@@ -2180,31 +2308,62 @@ func scNativeGlobalIPv6Count(iface string) (int, bool) {
 	return g, true
 }
 
-func scSectionNetwork(c *scCtx) []scItem {
-	var items []scItem
-	ifc := c.hotspotIface()
+// 接口名只在看门狗和系统都确认启用后交给后续自检，避免重新使用上次热点的缓存。
+func scNetworkHotspot(c *scCtx) (string, scItem) {
 	state := c.readTrim(c.hnc("run", "hnc_state"))
-	hit := scItem{ID: "hotspot_iface", Label: "热点接口"}
-	switch {
-	case ifc == "":
-		hit.Status, hit.Value = scInfo, "未识别"
-		hit.Detail = "热点未开启或尚未识别到接口"
-	case !c.env.Exists("/sys/class/net/" + ifc):
-		hit.Status, hit.Value = scWarn, ifc+"(接口不存在)"
-		hit.Detail = "记录的热点口已消失(热点已关闭?)"
-		hit.Fix = "开启热点后重新自检; 接口识别错误可在设置里手动指定热点接口"
+	ifc, active := strings.CutPrefix(state, "ACTIVE:")
+	it := scItem{ID: "hotspot_iface", Label: "热点接口", Status: scInfo, Value: "未知",
+		Fix: "开启系统个人热点后重新自检，若仍未识别，请在设置中核对热点接口。"}
+	if !active || (ifc != "wlan0" && !usableHotspotHint(ifc)) {
+		it.Detail = "尚未确认当前热点接口。"
+		if state != "" {
+			it.Detail += "hnc_state=" + scShort(state, 60)
+		}
+		return "", it
+	}
+	if !c.env.Exists("/sys/class/net/" + ifc) {
+		it.Status, it.Value = scWarn, ifc+"（状态未知）"
+		it.Detail = "系统中未找到记录的热点接口，或没有读取权限。"
+		return "", it
+	}
+	switch c.operstate(ifc) {
+	case "up":
+		it.Status, it.Value, it.Fix = scOK, ifc+"(up)", ""
+		it.Detail = "热点接口已启用，网络共享状态见下一项。"
+		return ifc, it
+	case "down":
+		it.Value = ifc + "(down)"
+		it.Detail = "已识别热点接口，当前未启用。"
 	default:
-		ost := c.operstate(ifc)
-		hit.Value = ifc + "(" + ost + ")"
-		hit.Status = scOK
-		if ost == "down" {
-			hit.Status = scInfo
+		it.Value = ifc + "（状态未知）"
+		it.Detail = "系统未提供明确的接口启用状态。"
+	}
+	return "", it
+}
+
+func scSectionNetwork(c *scCtx) []scItem {
+	local, route := scLocalRoute(c)
+	tethOut, ok := c.run("dumpsys", "tethering")
+	// 系统查询可能耗时数秒，返回后再核对当前热点，防止沿用期间已关闭的接口。
+	ifc, hit := scNetworkHotspot(c)
+	available := ok && strings.TrimSpace(tethOut) != ""
+	var d scTetherState
+	if available && ifc != "" {
+		d = scCurrentTethering(tethOut, ifc)
+	}
+	tit, up := scTetheringItem(ifc, d, available)
+	var det ifaceDetect
+	if !available && ifc != "" {
+		// 只在系统查询不可用时展示同接口的近期记录，不能覆盖本次明确的空上游。
+		prev := readIfaceDetectFrom(c)
+		if prev.Iface == ifc && radioUpstreamFresh(prev, c.env.Now().Unix()) {
+			det = prev
+			if det.UpstreamSource != "tethering" || det.TetherUpstream == ifc || strings.HasPrefix(det.TetherUpstream, "v4-") {
+				det.TetherUpstream = ""
+			}
 		}
 	}
-	if state != "" {
-		hit.Detail = strings.TrimSpace(hit.Detail + " hnc_state=" + scShort(state, 60))
-	}
-	items = append(items, hit)
+	items := []scItem{route, hit, tit, scUpstreamItem(local, up, det)}
 
 	var cands, cell []string
 	for _, n := range c.netIfaces() {
@@ -2219,39 +2378,6 @@ func scSectionNetwork(c *scCtx) []scItem {
 	}
 	items = append(items, scItem{ID: "iface_candidates", Label: "候选热点接口", Status: scInfo,
 		Value: strings.Join(cands, ", ")})
-
-	local := ""
-	if c.isReal() {
-		local = scNativeDefaultRouteIface()
-	}
-	if local == "" {
-		if out, ok := c.run("ip", "route", "get", "1.1.1.1"); ok {
-			local = puParseRouteGet(out)
-		}
-	}
-	tethOut, tethOK := c.run("dumpsys", "tethering")
-	tetherUp := ""
-	if tethOK {
-		_, desc := scParseTethering(tethOut)
-		tetherUp = scFirstUpstreamIface(desc)
-	}
-	items = append(items, scUpstreamItem(local, tetherUp, readIfaceDetectFrom(c)))
-
-	tit := scItem{ID: "tethering", Label: "系统共享状态", Status: scInfo}
-	if out, ok := tethOut, tethOK; ok && out != "" {
-		tethered, up := scParseTethering(out)
-		if len(tethered) > 0 {
-			tit.Value = "共享中: " + strings.Join(tethered, ", ")
-		} else {
-			tit.Value = "未共享"
-		}
-		if up != "" {
-			tit.Detail = "系统上游: " + scShort(up, 120)
-		}
-	} else {
-		tit.Value = "dumpsys tethering 不可用"
-	}
-	items = append(items, tit)
 
 	cit := scItem{ID: "cellular", Label: "蜂窝接口", Status: scInfo, Value: strings.Join(cell, ", ")}
 	if len(cell) == 0 {
@@ -2313,7 +2439,7 @@ func scSectionNetwork(c *scCtx) []scItem {
 		}
 		vit.Detail = strings.TrimSpace(vit.Detail + " forwarding=" + fwd)
 	} else {
-		vit.Value = "热点未开启"
+		vit.Value = "未知（尚未确认热点接口）"
 	}
 	items = append(items, vit)
 

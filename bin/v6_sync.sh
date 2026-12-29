@@ -620,21 +620,37 @@ v6_sync_police() {
         sh "$HNC_DIR/bin/tc_manager.sh" set_uplink_police "$iface" "$mid" --refresh "$idx" "$mac" >> "$LOG" 2>&1
 }
 
+# 宽限到期只赋予复核权限。等待双锁期间可能重启热点或撤销规则，
+# 必须仍是看门狗确认的同一热点会话。会话号是十进制纳秒串。
+v6_recheck_current() {
+    local state session
+    [ ! -e "$HNC_DIR/data/hnc.paused" ] &&
+        state=$(tc_marker_value "$HNC_DIR/run/hnc_state") && [ "$state" = "ACTIVE:$1" ] &&
+        session=$(tc_app_hotspot_session "$HNC_DIR/run") && [ "$session" != - ] &&
+        [ "$session" = "$HNC_V6_RECHECK_SESSION" ]
+}
+
 sync_one() {
     local mac=$1 iface=$2 expect=${3:-} require=${4:-} snap mid cid idx ifb ing=0
+    local review=${5:-} saved
     local prev_mark prev_idx prev_ifb prev_ap prev_iface prev_list now merged targets header apidx ifb_now merge_rc=0
     _v6_valid_mac "$mac" && tc_valid_iface "$iface" || return 1
     case "$mac" in *[A-F]*) mac=$(printf '%s' "$mac" | tr 'A-F' 'a-f') || return 1 ;; esac
     snap="$SNAP_DIR/$mac"
     mid=$(v6_current_mid "$mac") || return 1
     [ -z "$expect" ] || [ "$expect" = "$mid" ] || return 1
+    if [ -n "$review" ]; then
+        [ -n "$mid" ] && [ -f "$snap" ] && [ ! -L "$snap" ] &&
+            IFS= read -r saved < "$snap" && [ "$saved" = "$review" ] &&
+            v6_recheck_current "$iface" || return 1
+    fi
     if [ -z "$mid" ]; then
         [ -f "$snap" ] || return 0
         clear_one "$mac" "$iface"
         return $?
     fi
     cid=$mid; [ "$mid" != 1 ] || cid=100
-    v6_read_neighbors "$iface" || return 1
+    [ -n "$review" ] || v6_read_neighbors "$iface" || return 1
     idx=$(v6_class_index "$iface" "$cid") || return 1
     ifb=$(v6_class_index "$IFB_IFACE" "$cid") || return 1
     case "$require" in
@@ -644,12 +660,20 @@ sync_one() {
     esac
     v6_read_snapshot "$snap" || return 1
     [ "$ifb" = 0 ] || ing=1
+    if [ -n "$review" ]; then
+        # 其他设备执行过同步时，之前缓存的邻居可能已经回来。
+        V6_NEIGH_IFACE=""
+        v6_read_neighbors "$iface" && [ "$V6_NEIGH_INDEX" != 0 ] || return 1
+    fi
     # queue 仅用于双向队列。常规限速仍允许任一方向无设备类。
     if [ "$require" = queue ]; then [ "$idx" != 0 ] && [ "$ing" = 1 ] || return 1; fi
     # ifindex 表示下行设备类归属，纯上行时其值必须仍为 0。额外记下
     # 热点本身的代次，避免仅因 IFB 没换就沿用上一轮热点的地址。
     apidx=$V6_NEIGH_INDEX
     [ "$idx" = 0 ] || [ "$idx" = "$apidx" ] || return 1
+    header="#hnc_v6 iface=$iface mark=$mid ing=$ing ifindex=$idx ifbindex=$ifb"
+    if [ "$idx" = 0 ] && [ "$ing" = 1 ] && [ "$apidx" != 0 ]; then header="$header apindex=$apidx"; fi
+    [ -z "$review" ] || [ "$review" = "$header" ] || return 1
     if [ "$prev_idx" != 0 ]; then prev_ap=$prev_idx; fi
     # 第一次安装与全量收尾之间可能换代或丢失设备类。纯 IPv6 上行
     # 没有 IPv4 兜底，最终回读必须仍归属于刚刚核实的设备和接口。
@@ -693,6 +717,7 @@ sync_one() {
             fi ;;
     esac
     [ "$apidx" = 0 ] || tc_ifindex "$iface" "$apidx" || return 1
+    [ -z "$review" ] || v6_recheck_current "$iface" || return 1
     if [ -n "$prev_mark" ] && [ "$prev_mark" != "$mid" ]; then
         v6_retire "$mac" "${prev_iface:-$iface}" "$prev_mark" "$prev_idx" "$prev_ifb" || return 1
     elif [ -n "$prev_iface" ] && [ "$prev_iface" != "$iface" ]; then
@@ -706,18 +731,29 @@ sync_one() {
         v6_commit_marks "$mid" "$targets" && tc_lock_verify || return 1
     [ "$apidx" = 0 ] || tc_ifindex "$iface" "$apidx" || return 1
     [ "$ifb" = 0 ] || tc_ifindex "$IFB_IFACE" "$ifb" || return 1
-    header="#hnc_v6 iface=$iface mark=$mid ing=$ing ifindex=$idx ifbindex=$ifb"
-    if [ "$idx" = 0 ] && [ "$ing" = 1 ] && [ "$apidx" != 0 ]; then header="$header apindex=$apidx"; fi
+    [ -z "$review" ] || v6_recheck_current "$iface" || return 1
     v6_save_snapshot "$snap" "$header" "$merged"
 }
 
 sync_macs() {
-    local iface=$1 mac rc=0
+    local iface=$1 mac rc=0 review owner header
     shift
     tc_valid_iface "$iface" || return 1
+    if [ -n "${HNC_V6_RECHECK:-}" ]; then
+        . "${0%/*}/app_tree_ownership.sh" || return 1
+    fi
     for mac in "$@"; do
         if ! _v6_valid_mac "$mac"; then log "WARN: sync_macs: bad mac"; rc=1; continue; fi
-        sync_one "$mac" "$iface" || { log_error "failed to sync $mac on $iface"; rc=1; }
+        review=""
+        if [ -n "${HNC_V6_RECHECK:-}" ]; then
+            # 一批允许夹带独立的新地址事件，只对到期任务校验原快照头。
+            while read -r owner header; do
+                if [ "$owner" = "$mac" ]; then review=$header; break; fi
+            done <<EOF
+$HNC_V6_RECHECK
+EOF
+        fi
+        sync_one "$mac" "$iface" "" "" "$review" || { log_error "failed to sync $mac on $iface"; rc=1; }
     done
     return "$rc"
 }

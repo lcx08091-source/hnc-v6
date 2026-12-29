@@ -591,7 +591,12 @@ $('#scrim').addEventListener('click', function () {
 })();
 
 $('#sheet').addEventListener('click', function (e) { var t = evEl(e); if (t && t.closest && t.closest('[data-close]')) closeSheet(0); });
-document.addEventListener('keydown', function (e) { if (e.key === 'Escape') { closeSheet(0); closeDD(); } });
+document.addEventListener('keydown', function (e) {
+  if (e.key !== 'Escape') return;
+  var cancel = $('#sheet.show[data-kind="alerts"] #al-clear-cancel');
+  if (cancel) { cancel.click(); return; }
+  closeSheet(0); closeDD();
+});
 function confirmSheet(title, desc, okText, opt) {
   opt = opt || {};
   return new Promise(function (resolve) {
@@ -941,13 +946,14 @@ function updateNoticeHtml() {
     '<button type="button" class="linkish" id="al-hide-update">不再提醒此条</button></div></div></div>';
 }
 function renderAlertsSheet(keep) {
+  if (keep && !alertFooter()) return;
   var showUpdate = showUpdateNotice();
   var list = (S.alerts.list || []).slice().sort(function (a, b) { return num(b.ts) - num(a.ts); });
   var groups = groupAlertsForSheet(list);
   var subTxt = list.length
     ? '未读 ' + S.alerts.unread + ' · 共 ' + list.length + ' 条' + (groups.length < list.length ? ' · 已折叠为 ' + groups.length + ' 项' : '')
     : showUpdate ? '1 条系统更新提醒' : '暂时没有告警';
-  var html = '<h3>告警</h3><div class="sub">' + subTxt +
+  var html = '<div class="sub">' + subTxt +
     '</div><button type="button" class="btn sec wide press notify-entry" data-act="notifications-open">系统通知' + ico('right') + '</button>' +
     (showUpdate ? updateNoticeHtml() : '') +
     (groups.length ? '<div>' + groups.slice(0, 60).map(function (g) {
@@ -963,16 +969,18 @@ function renderAlertsSheet(keep) {
       if (a.kind === 'mac_merge_auto' && a.mac) acts += '<button class="linkish" data-al="unmerge">拆分恢复</button>';
       if (isUnread) acts += '<button class="linkish" data-al="seen">已读</button>';
       var cntBadge = g.count > 1 ? ' <span class="badge b-gray" style="vertical-align:1px">×' + g.count + '</span>' : '';
-      return '<div class="alrow' + (!isUnread && !g.hasFresh ? ' seen' : '') + '" data-alid="' + esc(actIds) + '" data-almac="' + esc(a.mac || '') + '"><i style="background:' + k[1] + '"></i><div style="min-width:0">' +
+      return '<div class="alrow' + (!isUnread && !g.hasFresh ? ' seen' : '') + '" data-mkey="' + esc(g.key) + '" data-alid="' + esc(actIds) + '" data-almac="' + esc(a.mac || '') + '"><i style="background:' + k[1] + '"></i><div style="min-width:0">' +
         '<div style="font-weight:700;font-size:14px">' + (k[2] ? '<span class="al-ic" style="color:' + k[1] + '">' + k[2] + '</span> ' : '') + esc(alertTitle(a)) + (nm ? ' · ' + esc(nm) : '') + cntBadge + '</div>' +
         '<div class="s">' + esc(a.detail || '') + (showIp ? ' · ' + esc(showIp) : '') + ' · ' + ago(a.ts) + '</div>' + (acts ? '<div class="acts">' + acts + '</div>' : '') + '</div></div>';
-    }).join('') + '</div>' : showUpdate ? '' : '<div class="empty">' + uiSvg('check') + ' 一切正常</div>') +
-    '<div class="btns al-foot-btns"><button type="button" class="btn sec press" data-close>关闭</button>' +
-    (list.length ? '<button type="button" class="btn dan press" id="al-clear">清空告警</button>' : '') +
-    (S.alerts.unread ? '<button type="button" class="btn pri press" id="al-all">全部已读</button>' : '') + '</div>';
-  var sbAl = sheetBodyEl();
-  if (keep && $('#sheet').dataset.kind === 'alerts') { var y = sbAl.scrollTop; sbAl.innerHTML = html; sbAl.scrollTop = y; }
-  else sheet(html, { kind: 'alerts', tall: true });
+    }).join('') + '</div>' : showUpdate ? '' : '<div class="empty">' + uiSvg('check') + ' 一切正常</div>');
+  // 回读和本机提醒只更新内容区。确认按钮和焦点属于本次打开的面板。
+  if (keep) {
+    var body = sheetBodyEl(), y = body.scrollTop;
+    morph($('#al-body'), html);
+    body.scrollTop = y;
+  } else sheet('<h3>告警</h3><div id="al-body">' + html + '</div><div id="al-actions" class="al-foot-btns"></div>',
+    { kind: 'alerts', tall: true });
+  renderAlertActions();
   if (showUpdate) {
     $('#al-copy-update').onclick = function () {
       copyText('https://www.cve.org/CVERecord?id=CVE-2026-114015').then(function (ok) {
@@ -991,25 +999,84 @@ function renderAlertsSheet(keep) {
       toast(saved ? '本机不再提醒此条公告' : '仅本次关闭，存储不可用');
     };
   }
-  var all = $('#al-all'); if (all) all.onclick = function () { api.action('alert_dismiss_all', {}).then(function () { toast('已全部标为已读'); return loadAlerts(); }).catch(function (e) { toast(errText(e), 'err'); }); };
-  var clr = $('#al-clear'); if (clr) clr.onclick = function () {
-    var p = api.action('alert_clear', {}).then(function () {
-      S.alerts = { unread: 0, list: [] };
-      alertFresh = {};
-      toast('已清空全部告警');
-      renderAlertsSheet(false);
-      return typeof loadAlerts === 'function' ? loadAlerts() : null;
-    }).catch(function (e) { toast(errText(e), 'err'); });
-    if (typeof busyWhile === 'function') busyWhile(clr, p);
+}
+// 清空写入跨面板互斥，确认本身只在当前面板有效。
+var alertClearBusy = false;
+function alertFooter() { return $('#sheet.show[data-kind="alerts"] #al-actions'); }
+function renderAlertActions(ask) {
+  var foot = alertFooter();
+  if (!foot) return;
+  var hasAlerts = S.alerts.list.length > 0, focused = foot.contains(document.activeElement);
+  function active(btn) { return !alertClearBusy && foot === alertFooter() && foot.contains(btn); }
+  var canClear = hasAlerts && !alertClearBusy;
+  if (canClear && ask == null && $('#al-clear-confirm', foot)) return;
+  if (canClear && ask) {
+    var session = S.dpiSession;
+    // 原来有三个按钮时，确认仅占最左一格，避免原位连点直接清空。
+    var limit = $('#al-all', foot) ? ' style="max-width:33%"' : '';
+    morph(foot, '<div class="note warn" id="al-clear-scope">将清空全部告警，包括已读、未读、折叠和未显示的记录，无法恢复。告警设置和系统更新提醒将保留。</div>' +
+      '<div class="btns" role="group" aria-label="清空全部告警" style="margin-top:8px">' +
+      '<button type="button" class="btn dan press" id="al-clear-confirm" aria-describedby="al-clear-scope"' + limit + '>确认清空</button>' +
+      '<button type="button" class="btn sec press" id="al-clear-cancel" aria-describedby="al-clear-scope">取消</button></div>');
+    var cancel = $('#al-clear-cancel'), ok = $('#al-clear-confirm');
+    cancel.onclick = function () {
+      if (!active(cancel)) return;
+      renderAlertActions(false);
+      ($('#al-clear') || $('#al-close')).focus({preventScroll:true});
+    };
+    ok.onclick = function () {
+      if (!active(ok)) return;
+      if (session !== S.dpiSession || !S.connected || !S.alerts.list.length) {
+        cancel.click();
+        toast('告警或连接已变化，请重新核对', 'warn');
+        return;
+      }
+      submitAlertClear(foot, session);
+    };
+    cancel.focus({preventScroll:true});
+    return;
+  }
+  var busy = alertClearBusy ? ' disabled aria-busy="true"' : '';
+  morph(foot, '<div class="btns"><button type="button" class="btn sec press" id="al-close" data-close>关闭</button>' +
+    (hasAlerts ? '<button type="button" class="btn dan press" id="al-clear"' + busy + '>' + (busy ? '清空中…' : '清空告警') + '</button>' : '') +
+    (S.alerts.unread ? '<button type="button" class="btn pri press" id="al-all"' + busy + '>全部已读</button>' : '') + '</div>');
+  if (focused && !foot.contains(document.activeElement)) $('#al-close').focus({preventScroll:true});
+  var all = $('#al-all'), clr = $('#al-clear');
+  if (all) all.onclick = function () {
+    if (!active(all)) return;
+    api.action('alert_dismiss_all', {}).then(function () { toast('已全部标为已读'); return loadAlerts(); })
+      .catch(function (e) { toast(errText(e), 'err'); });
   };
+  if (clr) clr.onclick = function () { if (active(clr)) renderAlertActions(true); };
+}
+function submitAlertClear(foot, session) {
+  alertClearBusy = true;
+  renderAlertActions();
+  api.action('alert_clear', {}).then(function () {
+    alertClearBusy = false;
+    if (session !== S.dpiSession) { renderAlertActions(); return; }
+    S.alerts = { unread: 0, list: [] };
+    alertFresh = {};
+    $('#bell-n').hidden = true;
+    renderAlertsSheet(true);
+    toast('已清空全部告警');
+    return loadAlerts();
+  }, function (e) {
+    alertClearBusy = false;
+    renderAlertActions();
+    if (session !== S.dpiSession) return;
+    if (foot === alertFooter() && document.activeElement === $('#al-close') && $('#al-clear')) $('#al-clear').focus({preventScroll:true});
+    toast(errText(e), 'err');
+  });
 }
 var alertFresh = {};   // 打开面板时还未读的告警: 本次面板里保持高亮, 不因为自动标已读而立刻变灰
 function openAlerts() {
   alertFresh = {}; S.alerts.list.forEach(function (a) { if (!a.seen) alertFresh[a.id] = 1; });
   renderAlertsSheet(false);
+  var foot = alertFooter();
   loadAlerts().then(function () {
     setTimeout(function () {
-      if ($('#sheet').dataset.kind !== 'alerts') return;
+      if (foot !== alertFooter() || alertClearBusy || $('#al-clear-confirm')) return;
       var ids = S.alerts.list.filter(function (a) { return !a.seen; }).slice(0, 60).map(function (a) { return a.id; });
       if (ids.length) api.action('alert_mark_seen', { ids: ids.join(',') }).then(loadAlerts).catch(function () {});
     }, 800);

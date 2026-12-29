@@ -2086,34 +2086,60 @@ gs_valid_rate() {
     }'
 }
 
-gs_rates() {
+# 无目标时保存原速率和两个桶，供失败时逐项还原。指定目标时只核对，不输出。
+# tc 文本中的 Kb 表示 1024 字节，速率 Kbit 表示 1000 位/秒。
+gs_read() {
     local line
     line=$(tc_class_line "$1" 1) || return 1
-    printf '%s\n' "$line" | awk '
+    printf '%s\n' "$line" | awk -v wr="${2:-}" -v wc="${3:-}" -v wb="${4:-}" -v wcb="${5:-}" '
+        function bits(v) {
+            v=tolower(v)
+            if (v !~ /^[0-9]+([.][0-9]+)?[kmg]?bit$/) return 0
+            return int((v+0)*(v~/gbit$/ ? 1000000000 : v~/mbit$/ ? 1000000 : v~/kbit$/ ? 1000 : 1)+0.5)
+        }
+        function size(v) {
+            v=tolower(v)
+            sub(/\/[0-9]+$/, "", v)
+            if (v !~ /^[0-9]+([.][0-9]+)?[km]?b?$/) return 0
+            return int((v+0)*(v~/mb?$/ ? 1048576 : v~/kb?$/ ? 1024 : 1)+0.5)
+        }
+        # tc 在换算到时钟刻度和从刻度转回字节时各可能截断一次微秒。
+        function same(got, want, rate, delta) {
+            delta=got-size(want)
+            return (delta<0 ? -delta : delta) <= int(rate/4000000)+1
+        }
         {for(i=4;i<NF;i++) {
             if($i=="rate") r=$(i+1)
             if($i=="ceil") c=$(i+1)
+            if($i=="burst") b=size($(i+1))
+            if($i=="cburst") cb=size($(i+1))
         }}
         END {
-            if(r !~ /^[0-9]+([.][0-9]+)?[kKmMgG]?[bB]it$/ || c !~ /^[0-9]+([.][0-9]+)?[kKmMgG]?[bB]it$/) exit 1
-            print r,c
+            if (!bits(r) || !bits(c) || !b || !cb) exit 1
+            if (wr=="") {printf "%s %s %.0fb %.0fb\n",r,c,b,cb; exit}
+            exit !(bits(r)==bits(wr) && bits(c)==bits(wc) && same(b,wb,bits(r)) && same(cb,wcb,bits(c)))
         }'
 }
 
-gs_match() {
-    local rates
-    rates=$(gs_rates "$1") || return 1
-    [ "$(rate_to_bps "${rates% *}")" = "$(rate_to_bps "$2")" ] &&
-        [ "$(rate_to_bps "${rates#* }")" = "$(rate_to_bps "$3")" ]
+gs_write() {
+    local dev=$1 idx=$2 r=$3 c=$4 b=${5:-} cb=${6:-}
+    [ -n "$idx" ] && [ "$(tc_ifindex "$dev")" = "$idx" ] && tc_htb_owned "$dev" || return 1
+    if [ -z "$b" ]; then
+        if [ "$r" = "$DEFAULT_RATE" ]; then b=200k; else b=$(burst_for_rate "$r") || return 1; fi
+        cb=$b
+    fi
+    [ -n "$b" ] && [ -n "$cb" ] || return 1
+    if gs_read "$dev" "$r" "$c" "$b" "$cb"; then return 0; fi
+    tc class change dev "$dev" parent 1: classid 1:1 htb rate "$r" ceil "$c" burst "$b" cburst "$cb" || return 1
+    [ "$(tc_ifindex "$dev")" = "$idx" ] && gs_read "$dev" "$r" "$c" "$b" "$cb"
 }
 
-gs_write() {
-    local dev=$1 idx=$2 r=$3 c=$4 b
-    [ -n "$idx" ] && [ "$(tc_ifindex "$dev")" = "$idx" ] && tc_htb_owned "$dev" || return 1
-    if gs_match "$dev" "$r" "$c"; then return 0; fi
-    if [ "$r" = "$DEFAULT_RATE" ]; then b=200k; else b=$(burst_for_rate "$r") || return 1; fi
-    tc class change dev "$dev" parent 1: classid 1:1 htb rate "$r" ceil "$c" burst "$b" cburst "$b" || return 1
-    [ "$(tc_ifindex "$dev")" = "$idx" ] && gs_match "$dev" "$r" "$c"
+gs_restore() {
+    local r c b cb
+    read -r r c b cb <<EOF
+$3
+EOF
+    gs_write "$1" "$2" "$r" "$c" "$b" "$cb"
 }
 
 # 无此接口或无 HNC 根时，关闭目标无需操作。已有归属凭据但内核不可读时拒绝假成功。
@@ -2135,7 +2161,7 @@ set_global_shaper() {
     tc_valid_iface "$iface" && [ "$iface" != "$IFB_IFACE" ] || return 1
     case "$want" in
         on)
-            gs_valid_rate "$down_rate" && gs_valid_rate "$up_rate" || return 1
+            [ "$TC_QOS_READY" = 1 ] && gs_valid_rate "$down_rate" && gs_valid_rate "$up_rate" || return 1
             _rate_is_nonzero "$down_rate" && down=1
             _rate_is_nonzero "$up_rate" && up=1
             [ "$down" = 1 ] || [ "$up" = 1 ] || return 1
@@ -2173,10 +2199,10 @@ set_global_shaper() {
         up=0
     fi
     if [ "$down" = 1 ]; then
-        di=$(tc_ifindex "$iface") && prev_d=$(gs_rates "$iface") || return 1
+        di=$(tc_ifindex "$iface") && prev_d=$(gs_read "$iface") || return 1
     fi
     if [ "$up" = 1 ]; then
-        ui=$(tc_ifindex "$IFB_IFACE") && prev_u=$(gs_rates "$IFB_IFACE") || return 1
+        ui=$(tc_ifindex "$IFB_IFACE") && prev_u=$(gs_read "$IFB_IFACE") || return 1
     fi
 
     if [ -n "$di" ]; then
@@ -2190,10 +2216,10 @@ set_global_shaper() {
     fi
     if [ "$rc" != 0 ]; then
         if [ -n "$ui" ]; then
-            gs_write "$IFB_IFACE" "$ui" "${prev_u% *}" "${prev_u#* }" || rollback=1
+            gs_restore "$IFB_IFACE" "$ui" "$prev_u" || rollback=1
         fi
         if [ -n "$di" ]; then
-            gs_write "$iface" "$di" "${prev_d% *}" "${prev_d#* }" || rollback=1
+            gs_restore "$iface" "$di" "$prev_d" || rollback=1
         fi
         if [ "$rollback" != 0 ]; then echo "GLOBAL_SHAPER=rollback_failed"; else echo "GLOBAL_SHAPER=failed_restored"; fi
         return 1

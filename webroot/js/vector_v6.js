@@ -1,4 +1,4 @@
-/* HNC WebUI · vector_v6.js —— HNC v6.3.0-rc.4 · 智能护航、本机守护、隐私安检与连接排障中心
+/* HNC WebUI · vector_v6.js —— HNC v6.5.0 · 智能护航、本机守护、隐私安检与连接排障中心
  * 设计准则:
  *   1. 全站原语彻底收口: 统一复用 .hero.v6-hero、.cc-bento-row/.cc-tile、seg() 弹簧胶囊与 .sgrp.scard.glass.open 标准卡片，零孤岛私有大卡。
  *   2. 诚实三态与正交双连接: 严格区分热点待机/热点就绪无设备/热点活跃三态；热点连接数与本机连接数正交独立展示与检索。
@@ -3051,28 +3051,24 @@ function v6FmtDurMs(ms) {
   return h + ' 小时' + (rm > 0 ? (' ' + rm + ' 分') : '');
 }
 
-/* 零唤醒租约定时器：仅当停留在「护航 -> 本机守护」且页面可见时续租 2.5s 采样，离开即刻归零 */
+/* 仅实时联网、后台耗流需要 2.5 秒采样。耗电与防火墙保留进入时的快照和手动刷新。 */
 function v6SyncHostPollTimer(forceStop) {
-  var shouldPoll = !forceStop && backgroundReadsAllowed() && (typeof S !== 'undefined' && S.page === 'vector' && V6.subtab === 'host' && !document.hidden);
-  if (!shouldPoll) {
-    if (V6.host.pollTimer) {
-      clearInterval(V6.host.pollTimer);
-      V6.host.pollTimer = 0;
-    }
+  var host = V6.host;
+  function shouldPoll() {
+    return S.page === 'vector' && V6.subtab === 'host' &&
+      (host.mode === 'live' || host.mode === 'traffic') && backgroundReadsAllowed();
+  }
+  if (forceStop || !shouldPoll()) {
+    if (host.pollTimer) clearInterval(host.pollTimer);
+    host.pollTimer = 0;
     return;
   }
-  if (!V6.host.pollTimer) {
-    V6.host.pollTimer = setInterval(function () {
-      if (!backgroundReadsAllowed() || S.page !== 'vector' || V6.subtab !== 'host') {
-        clearInterval(V6.host.pollTimer);
-        V6.host.pollTimer = 0;
-        return;
-      }
-      if (!V6.host.trafficLoading && (V6.host.mode === 'live' || V6.host.mode === 'traffic')) {
-        v6LoadHostTraffic(false);
-      }
-    }, 2500);
-  }
+  if (host.pollTimer) return;
+  var timer = host.pollTimer = setInterval(function () {
+    if (timer !== host.pollTimer) return;
+    if (!shouldPoll()) return v6SyncHostPollTimer(true);
+    if (!host.trafficLoading) v6LoadHostTraffic(false);
+  }, 2500);
 }
 
 // 子页面读取相互独立。刷新、换筛选或写配置后，先发后到的响应不能覆盖新结果。
@@ -3265,6 +3261,8 @@ function v6HostRefreshFeedback(results, names) {
 
 function v6EnsureHostModeLoaded(forceAll) {
   v6SyncHostPollTimer();
+  // 后台到达的子页跳转只记住目标，回前台或重连时再读取总览。
+  if (!forceAll && !backgroundReadsAllowed()) return;
   v6LoadHostTraffic(!!forceAll);
   v6LoadHostFirewall(!!forceAll);
   if (forceAll || V6.host.mode === 'power' || !V6.host.powerLoadedAt) {
@@ -6448,7 +6446,7 @@ function v6ExportBackupBundle(actEl) {
   if (typeof KSU !== 'undefined' && KSU && typeof shell === 'function' && typeof loadSecret === 'function') {
     var ksuVer = v6CleanBackupVer(window.S && S.live && S.live.backend_version) ||
       v6CleanBackupVer(window.S && S.lastHealth && (S.lastHealth.backend_version || S.lastHealth.version)) ||
-      'v6.3.0-rc.4';
+      'v6.5.0';
     var ksuFname = 'hnc-backup-' + ksuVer + '-' + Date.now() + '.json';
     var outPath = '/sdcard/Download/' + ksuFname;
     var runCurlSave = function (forceSec) {
@@ -6494,7 +6492,7 @@ function v6ExportBackupBundle(actEl) {
     var verTag = v6CleanBackupVer(bundle.module_version) ||
       v6CleanBackupVer(window.S && S.live && S.live.backend_version) ||
       v6CleanBackupVer(window.S && S.lastHealth && (S.lastHealth.backend_version || S.lastHealth.version)) ||
-      'v6.3.0-rc.4';
+      'v6.5.0';
     var fname = 'hnc-backup-' + verTag + '-' + Date.now() + '.json';
     try {
       var blob = new Blob([jsonStr], { type: 'application/json;charset=utf-8' });

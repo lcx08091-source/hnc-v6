@@ -30,7 +30,7 @@ func buildTestNLMsgDone(seq uint32) []byte {
 func TestWave4NativeDataplaneFixes(t *testing.T) {
 	// (a) nlTuneGlobalShaperOnSocket: down=0, up>0 且 ifbIfindex<=0 必须返回 errGlobalShaperNeedIFBInit;
 	//     单向 0 时必须将已建树的对应接口 1:1 复位回 DefaultHTBRootRateBps (1000mbit)
-	if _, err := nlTuneGlobalShaperOnSocket(99, 7, 0, 0, 5_000_000); !errors.Is(err, errGlobalShaperNeedIFBInit) {
+	if _, err := nlTuneGlobalShaperOnSocket(globalShaperProfile{}, 99, 7, 0, 0, 5_000_000); !errors.Is(err, errGlobalShaperNeedIFBInit) {
 		t.Fatalf("expected errGlobalShaperNeedIFBInit when down=0 up>0 ifb<=0, got %v", err)
 	}
 
@@ -42,7 +42,7 @@ func TestWave4NativeDataplaneFixes(t *testing.T) {
 		sentMsgs = append(sentMsgs, cp)
 		return nil
 	}
-	cnt, err := nlTuneGlobalShaperOnSocket(99, 7, 25_000_000, 8, 0)
+	cnt, err := nlTuneGlobalShaperOnSocket(globalShaperProfile{}, 99, 7, 25_000_000, 8, 0)
 	if err != nil || cnt != 2 || len(sentMsgs) != 2 {
 		t.Fatalf("nlTuneGlobalShaperOnSocket(down>0, up=0) = (%d, %v), msgs=%d", cnt, err, len(sentMsgs))
 	}

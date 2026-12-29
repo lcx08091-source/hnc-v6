@@ -17,17 +17,20 @@
 // rc30.12.31 (TASK-a Stage 2): added dpi_rules.d/ support. Loader globs
 // *.json by filename order (subset prefix 00..99 controls precedence),
 // merges all rules, dedups by id (last write wins, nginx conf.d style) so
-// 99-user-custom.json can reliably override curated rules. A single bad
-// subset file is skipped with a WARN log instead of killing the whole load.
+// 99-user-custom.json can reliably override curated rules.
+// 首次遇到的坏分包可以跳过。已生效分包更新失败时，整批保留上次快照。
 
 package output
 
 import (
+	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net"
 	"os"
 	"path/filepath"
@@ -42,8 +45,7 @@ import (
 const (
 	// Glob etc/dpi_rules.d/*.json and merge in filename order.
 	externalRulesDir = "/data/local/hnc/etc/dpi_rules.d"
-	// rc30.12.31 (TASK-a Stage 2): per-subset file size cap. A bad subset
-	// gets skipped with WARN; cap protects against runaway file growth.
+	// 每个规则分包的读取上限。
 	externalRulesSubsetMaxBytes = 1024 * 1024
 )
 
@@ -272,23 +274,34 @@ func readRuleSubset(path string) ([]byte, error) {
 }
 
 func readBoundedRule(path string, limit int64) ([]byte, error) {
+	var data bytes.Buffer
+	if err := copyBoundedRule(path, limit, &data, nil); err != nil {
+		return nil, err
+	}
+	return data.Bytes(), nil
+}
+
+func copyBoundedRule(path string, limit int64, dst io.Writer, buf []byte) error {
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer f.Close()
 	info, err := f.Stat()
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if !info.Mode().IsRegular() || info.Size() > limit {
-		return nil, fmt.Errorf("需要不超过 %d 字节的普通规则文件", limit)
+		return fmt.Errorf("需要不超过 %d 字节的普通规则文件", limit)
 	}
-	data, err := io.ReadAll(io.LimitReader(f, limit+1))
-	if int64(len(data)) > limit {
-		return nil, fmt.Errorf("规则文件超过 %d 字节", limit)
+	n, err := io.CopyBuffer(dst, io.LimitReader(f, limit+1), buf)
+	if err != nil {
+		return err
 	}
-	return data, err
+	if n != info.Size() {
+		return errors.New("读取期间规则文件大小发生变化")
+	}
+	return nil
 }
 
 // loadedRules is the compiled rule set + a version tag for telemetry.
@@ -306,8 +319,10 @@ const ruleRefreshEvery = 5 * time.Second
 type ruleSnapshot struct {
 	loadedRules
 	generation uint64
-	digest     uint64
 	refreshAt  time.Time
+	digests    map[string][sha256.Size]byte
+	active     map[string]bool // 上次确实编译出匹配器的分包，元说明与无效新文件不在内
+	loadError  string
 }
 
 type ruleSource struct {
@@ -342,131 +357,172 @@ func (src *ruleSource) load(now time.Time) loadedRules {
 	if prev != nil && prev.generation == gen && now.Before(prev.refreshAt) {
 		return prev.loadedRules
 	}
-	next := &ruleSnapshot{generation: gen, refreshAt: now.Add(ruleRefreshEvery)}
-	if !src.loadFromDir(prev, next) {
-		next.loadedRules = fallbackRules
+	next := &ruleSnapshot{loadedRules: fallbackRules}
+	if prev != nil {
+		*next = *prev
+	}
+	// 失败也消费本次通知，按原有间隔重试。下一次通知仍可立即触发恢复。
+	next.generation = gen
+	next.refreshAt = now.Add(ruleRefreshEvery)
+	if err := src.loadFromDir(next); err != nil {
+		if next.loadError != err.Error() {
+			log.Printf("WARN dpi_rules.d: 重载失败，保留当前规则并等待重试: %v", err)
+		}
+		next.loadError = err.Error()
+	} else {
+		next.loadError = ""
 	}
 	src.current.Store(next)
 	return next.loadedRules
 }
 
-func (src *ruleSource) loadFromDir(prev, next *ruleSnapshot) bool {
-	st, err := os.Lstat(src.dir)
-	if err != nil || !st.IsDir() {
-		return false
+// os.ReadDir 已按文件名排序，同层保持原序，用户自定义规则最后覆盖。
+func ruleFileOrder(name string) int {
+	switch {
+	case strings.HasPrefix(name, "99-"):
+		return 4
+	case name == "_auto_promoted.json" || name == "_auto_expanded.json":
+		return 3
+	case strings.HasPrefix(name, "_"):
+		return 2
+	default:
+		return 1
 	}
-	files, err := filepath.Glob(filepath.Join(src.dir, "*.json"))
-	if err != nil || len(files) == 0 {
-		return false
-	}
-	// Filename prefix (00- .. 99-) controls merge precedence. sort.Strings
-	// gives lexicographic order which matches the proposal's intent
-	// (00-core-meta first, 99-user-custom last so user overrides win).
-	// 显式分层排序: 00..98 内置规则 < _imported.json < _auto_expanded/_auto_promoted < 99-user-custom.json
-	// 修复 '_' (ASCII 0x5F) 排在 '9' (0x39) 之后导致外部导入规则覆盖 99-user-custom 用户自定义规则的问题。
-	ruleFileOrder := func(p string) (int, string) {
-		b := filepath.Base(p)
-		switch {
-		case strings.HasPrefix(b, "99-"):
-			return 4, b
-		case b == "_auto_promoted.json" || b == "_auto_expanded.json":
-			return 3, b
-		case strings.HasPrefix(b, "_"):
-			return 2, b
-		default:
-			return 1, b
-		}
-	}
-	sort.Slice(files, func(i, j int) bool {
-		ti, bi := ruleFileOrder(files[i])
-		tj, bj := ruleFileOrder(files[j])
-		if ti != tj {
-			return ti < tj
-		}
-		return bi < bj
-	})
+}
 
-	// Pass 1: stat + FNV-1a 结构摘要(含文件数、文件名、大小、纳秒 mtime, 彻底修复删空文件或 mtime 遮蔽漏检)。
-	var (
-		aggrDigest uint64 = 14695981039346656037
-		readable          = make([]string, 0, len(files))
-	)
-	mixU64 := func(v uint64) {
-		aggrDigest ^= v
-		aggrDigest *= 1099511628211
-	}
-	for _, f := range files {
-		fst, err := os.Lstat(f)
-		if err != nil {
-			log.Printf("WARN dpi_rules.d: stat %s err=%v (skipping subset)", f, err)
-			continue
-		}
-		if !fst.Mode().IsRegular() {
-			continue
-		}
-		mt := fst.ModTime().UnixNano()
-		// 有些安装器保留 mtime。同尺寸的原子替换仍有新 inode。
-		if st, ok := fst.Sys().(*syscall.Stat_t); ok {
-			mixU64(uint64(st.Ino))
-		}
-		for _, ch := range []byte(filepath.Base(f)) {
-			mixU64(uint64(ch))
-		}
-		mixU64(uint64(mt))
-		mixU64(uint64(fst.Size()))
-		if fst.Size() > externalRulesSubsetMaxBytes {
-			log.Printf("WARN dpi_rules.d: skip oversized %s (%d bytes > cap %d)",
-				f, fst.Size(), externalRulesSubsetMaxBytes)
-			continue
-		}
-		readable = append(readable, f)
-	}
-	mixU64(uint64(len(readable)))
+type ruleManifest struct {
+	dir     os.FileInfo
+	digests map[string][sha256.Size]byte
+}
 
-	next.digest = aggrDigest
-	if prev != nil && prev.generation == next.generation && prev.digest == aggrDigest && prev.seq != fallbackRules.seq {
-		next.loadedRules = prev.loadedRules
-		return true
+// 目录交换的间隙、枚举失败与真正的空目录要分开处理。按内容核对分包，
+// 即使原地等长改写且保留了 mtime，也能在下一次刷新发现。逐个读取以限制内存。
+func scanRuleDir(dir string, visit func(string, []byte, error) error) (ruleManifest, error) {
+	var m ruleManifest
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return m, err
 	}
-
-	// Pass 2: read+parse, cache miss only.
-	var (
-		versionParts = make([]string, 0, len(readable))
-		allRules     = make([]externalRule, 0, 256)
-		usableFiles  int
-	)
-	for _, f := range readable {
-		b, err := readRuleSubset(f)
-		if err != nil || len(b) == 0 {
-			next.digest = 0 // 权限或 I/O 暂时失败，下一次刷新继续尝试。
-			log.Printf("WARN dpi_rules.d: read %s err=%v (skipping subset)", f, err)
+	if !info.IsDir() {
+		return m, errors.New("规则目录类型无效")
+	}
+	files, err := os.ReadDir(dir)
+	if err != nil {
+		return m, err
+	}
+	m.dir = info
+	m.digests = make(map[string][sha256.Size]byte, len(files))
+	// 通常只需核对内容。全目录共用一块读缓冲，编译时才保留当前分包的原文。
+	buf := make([]byte, 32<<10)
+	sum := sha256.New()
+	var raw bytes.Buffer
+	var dst io.Writer = sum
+	if visit != nil {
+		dst = io.MultiWriter(sum, &raw)
+		sort.SliceStable(files, func(i, j int) bool {
+			return ruleFileOrder(files[i].Name()) < ruleFileOrder(files[j].Name())
+		})
+	}
+	for _, file := range files {
+		name := file.Name()
+		if !strings.HasSuffix(name, ".json") {
 			continue
 		}
+		raw.Reset()
+		sum.Reset()
+		var readErr error
+		if file.Type().IsRegular() {
+			readErr = copyBoundedRule(filepath.Join(dir, name), externalRulesSubsetMaxBytes, dst, buf)
+			if os.IsNotExist(readErr) {
+				// 列出后才消失，不能当作用户主动删除。
+				return m, readErr
+			}
+		} else {
+			readErr = errors.New("不是普通规则文件")
+		}
+		if readErr != nil {
+			// 不可读也保留文件名，避免把它误认成删除。
+			m.digests[name] = [sha256.Size]byte{}
+		} else {
+			m.digests[name] = [sha256.Size]byte(sum.Sum(nil))
+		}
+		if visit != nil {
+			if err := visit(name, raw.Bytes(), readErr); err != nil {
+				return m, err
+			}
+		}
+	}
+	end, err := os.Lstat(dir)
+	if err != nil {
+		return m, err
+	}
+	if !os.SameFile(info, end) || !info.ModTime().Equal(end.ModTime()) {
+		return m, errors.New("读取期间规则目录发生变化")
+	}
+	return m, nil
+}
+
+func (src *ruleSource) loadFromDir(next *ruleSnapshot) error {
+	before, err := scanRuleDir(src.dir, nil)
+	if err != nil {
+		return err
+	}
+	if next.digests != nil && maps.Equal(before.digests, next.digests) {
+		return nil
+	}
+	return src.compileDir(before, next)
+}
+
+func (src *ruleSource) compileDir(before ruleManifest, next *ruleSnapshot) error {
+	active := make(map[string]bool, len(before.digests))
+	var versions []string
+	var compiled []l3Rule
+	after, err := scanRuleDir(src.dir, func(name string, raw []byte, err error) error {
 		var sub externalRuleFile
-		if err := json.Unmarshal(b, &sub); err != nil {
-			log.Printf("WARN dpi_rules.d: parse %s err=%v (skipping subset, other subsets still load)", f, err)
-			continue
+		if err == nil {
+			err = json.Unmarshal(raw, &sub)
 		}
-		if v := strings.TrimSpace(sub.RulesVersion); v != "" {
-			versionParts = append(versionParts, v)
+		if err != nil {
+			if next.active[name] {
+				return fmt.Errorf("%s: %w", name, err)
+			}
+			log.Printf("WARN dpi_rules.d: 跳过未启用的分包 %s: %v", name, err)
+			return nil
 		}
-		if strings.HasPrefix(filepath.Base(f), "99-") {
+		if strings.HasPrefix(name, "99-") {
 			for i := range sub.Rules {
 				sub.Rules[i].userCustom = true
 			}
 		}
-		allRules = append(allRules, sub.Rules...)
-		usableFiles++
+		n := len(compiled)
+		compiled = appendExternalRules(compiled, sub.Rules)
+		if len(compiled) > n {
+			active[name] = true
+		} else if next.active[name] {
+			// 发现页删除最后一条用户规则会写入明确的空数组。缺字段、
+			// null、无法编译及普通分包被写空都不是删除指令。
+			if name != "99-user-custom.json" || sub.Rules == nil || len(sub.Rules) != 0 {
+				return fmt.Errorf("%s: 更新后没有可用规则", name)
+			}
+		}
+		if v := strings.TrimSpace(sub.RulesVersion); v != "" {
+			versions = append(versions, v)
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(before.dir, after.dir) || !maps.Equal(before.digests, after.digests) {
+		return errors.New("重载期间规则分包发生变化")
 	}
 
-	// 暂时不可读或全空时使用内置规则，下次刷新仍可自动恢复。
-	if usableFiles == 0 || len(allRules) == 0 {
-		return false
-	}
-
-	compiled := compileExternalRules(allRules)
+	// 只在两次清单一致后替换整套规则、版本、索引及其来源。
+	next.digests, next.active = after.digests, active
+	compiled = mergeExternalRules(compiled)
 	if len(compiled) == 0 {
-		return false
+		next.loadedRules = fallbackRules
+		return nil
 	}
 
 	compiledIDs := make(map[string]struct{}, len(compiled))
@@ -484,19 +540,22 @@ func (src *ruleSource) loadFromDir(prev, next *ruleSnapshot) bool {
 		merged = append(merged, br)
 	}
 
-	version := "external-d:" + strings.Join(versionParts, ",")
-	if len(versionParts) == 0 {
-		version = "external-d:" // unnamed subsets
-	}
-	next.loadedRules = indexedRules(version, merged)
-	return true
+	next.loadedRules = indexedRules("external-d:"+strings.Join(versions, ","), merged)
+	return nil
 }
 
 // compileExternalRules turns the loose external schema into compiled l3Rule.
 // Invalid rules are silently dropped so a typo doesn't kill the whole load.
 func compileExternalRules(in []externalRule) []l3Rule {
-	out := make([]l3Rule, 0, len(in))
+	return mergeExternalRules(appendExternalRules(nil, in))
+}
+
+// 先逐包编译以识别失效的旧分包，再跨包去重、挂靠和限制总数。
+func appendExternalRules(out []l3Rule, in []externalRule) []l3Rule {
 	for _, r := range in {
+		if len(out) >= maxRawExternalRules {
+			break
+		}
 		id := normalizeRuleID(r.ID)
 		name := strings.TrimSpace(r.Name)
 		if name == "" {
@@ -554,14 +613,11 @@ func compileExternalRules(in []externalRule) []l3Rule {
 			userCustom:    r.userCustom,
 		}
 		out = append(out, rule)
-		// v5.27: 原来在这里按「编译出的原始条数」截到 1024, 挂靠的子规则
-		// (自动扩展每个子域名一条)会把排在后面的真正应用规则挤掉。改为
-		// 先去重、挂靠, 再对剩下的独立规则截断(见函数末尾)。这里只留一个
-		// 宽松的防失控上限。
-		if len(out) >= maxRawExternalRules {
-			break
-		}
 	}
+	return out
+}
+
+func mergeExternalRules(out []l3Rule) []l3Rule {
 	// rc30.12.31 (TASK-a Stage 2): dedup by id, last-write-wins.
 	// Required by dpi_rules.d/ semantics so 99-user-custom.json can reliably
 	// override curated rules (nginx conf.d style). For the legacy single-file

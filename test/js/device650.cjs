@@ -1,0 +1,226 @@
+// node test/js/device650.cjs [隔离预览 HTML]
+// 在离线预览里操作真实设备卡和侧栏。速率使用可控帧，连接请求逐一交付。
+'use strict';
+const { chromium } = require('playwright');
+const assert = require('node:assert/strict');
+const { execFileSync } = require('node:child_process');
+const fs = require('node:fs'), os = require('node:os'), path = require('node:path');
+const pausePreview = require('./preview_idle.cjs');
+
+async function rates(page, mac) {
+  await page.evaluate(mac => {
+    const check = (ok, message) => { if (!ok) throw Error(message); };
+    const d = devBy(mac), card = $('[data-dev="' + mac + '"]'), rx = $('[data-rx]', card);
+    const frames = new Map(), raf = window.requestAnimationFrame, cancel = window.cancelAnimationFrame;
+    let next = 0;
+    window.requestAnimationFrame = fn => { frames.set(++next, fn); return next; };
+    window.cancelAnimationFrame = id => frames.delete(id);
+    function finish(el, delay = 3000) {
+      const id = el._twRaf, step = frames.get(id);
+      check(step, '应有一帧在等待绘制');
+      frames.delete(id);
+      step(performance.now() + delay);
+    }
+    try {
+      S.motion = FX.num = true;
+      PERF.low = calm = false;
+      document.documentElement.classList.remove('calm');
+      _scrollBusyUntil = S.scrollBusyUntil = 0;
+      card._rateVisible = true;
+      const show = (n, visible = true) => rollNum(rx, bps(n), visible);
+      show(100, false);
+      show(500);
+      const first = rx._twRaf;
+      for (let i = 0; i < 20; i++) show(500);
+      check(first && rx._twRaf === first && next === 1, '同一设备、单位和目标只能启动一次');
+      finish(rx);
+      check(!rx._twRaf && rx.textContent === '500', '动画应准确结束');
+      show(800);
+      const old = rx._twRaf;
+      show(500);
+      check(!frames.has(old) && !rx._twRaf && rx.textContent === '500', '改回起始值仍应撤掉旧目标');
+      show(800);
+      show(800000);
+      check(!rx._twRaf && rx.parentNode.textContent.includes('800 KB/s'), '换单位不能沿用旧动画');
+      show(100000);
+      show(100000, false);
+      check(!rx._twRaf && rx.textContent === '100', '移出可视范围直接落值');
+      for (const [key, change, restore] of [
+        ['滚动', () => { S.scrollBusyUntil = performance.now() + 2000; }, () => { S.scrollBusyUntil = 0; }],
+        ['关闭数字动画', () => { FX.num = false; }, () => { FX.num = true; }],
+        ['减少动态效果', () => { calm = true; }, () => { calm = false; }],
+        ['轻量模式', () => { PERF.low = true; }, () => { PERF.low = false; }]
+      ]) {
+        show(100000, false);
+        show(500000);
+        change();
+        finish(rx, 1);
+        check(!rx._twRaf && rx.textContent === '500', key + '应中断旧帧');
+        show(100000);
+        check(!rx._twRaf && rx.textContent === '100', key + '期间不得启动新帧');
+        restore();
+      }
+      show(300000);
+      d.rx = 450000;
+      refreshCard(mac);
+      check(!rx._twRaf && $('[data-rx]', card).textContent === '450', '卡片刷新不能再写入旧值');
+      show(600000);
+      const replacement = rx.cloneNode(true);
+      rx.replaceWith(replacement);
+      finish(rx, 1);
+      check(!rx._twRaf && replacement.textContent === '450', '已替换节点必须停止续帧');
+      const row = {mac, ip:d.ip, online:true, tx_bps:0};
+      applyDevices({devices:[row]});
+      renderDevList(false);
+      const missing = () => $('[data-rx]').textContent === '—' && !$('[data-rx]')._twRaf &&
+        !$('[data-rx]').parentNode.textContent.includes('/s') && $('[data-tx]').textContent === '0';
+      check(missing(), '完整列表缺测和真零要分别显示');
+      const brief = n => {
+        check(patchVectorDevicesInPlace([{...row,rx_bps:n}]), '简版快照应更新原设备');
+        patchRates();
+      };
+      brief(1234567);
+      check($('[data-rx]').parentNode.textContent.includes('1.23 MB/s'), '缺测后应显示新单位和读数');
+      $('[data-dev]')._rateVisible = true;
+      brief(4000000);
+      check($('[data-rx]')._twRaf, '有效同单位变化应有动画');
+      brief(null);
+      check(missing(), '简版缺测要取消动画和旧单位');
+      brief(2000000);
+      brief(4000000);
+      S.devicesStale = true;
+      patchRates();
+      check(!$('[data-rx]')._twRaf && $('[data-rx]').textContent === '—' && $('[data-tx]').textContent === '—',
+        '名册过期时两向读数都应撤下');
+      S.devicesStale = false;
+      S.live = {rx_bps:2000000,tx_bps:0};
+      S.ratesStale = false;
+      paintHero(false);
+      S.live.rx_bps = 3500000;
+      paintHero(true);
+      const hero = $('#h-dn'), heroFrame = hero._twRaf;
+      paintHero(true);
+      check(heroFrame && hero._twRaf === heroFrame, '首页相同速率不重启动画');
+      S.live.rx_bps = null;
+      paintHero(true);
+      check(!hero._twRaf && hero.textContent === '—' && !frames.has(heroFrame), '首页缺测立即取消动画');
+    } finally {
+      window.requestAnimationFrame = raf;
+      window.cancelAnimationFrame = cancel;
+    }
+  }, mac);
+}
+
+async function connections(page, mac) {
+  await page.evaluate(async mac => {
+    const check = (ok, message) => { if (!ok) throw Error(message); };
+    check(wide() === (innerWidth > 800), '应分别覆盖设备卡片与宽屏侧栏');
+    const requests = [], read = api.get;
+    api.get = function (path, params) {
+      if (path !== '/api/connections' || !params) return read.apply(this, arguments);
+      check(params.mac === mac, '只能重试本设备');
+      return new Promise((resolve, reject) => requests.push({resolve, reject}));
+    };
+    const answer = async result => {
+      const pending = requests.shift();
+      check(pending && !requests.length, '只应有一次读取');
+      if (result instanceof Error) pending.reject(result);
+      else pending.resolve({mac,ok:true,readable:true,total:0,conns:[],...result});
+      await new Promise(resolve => setTimeout(resolve, 0));
+    };
+    const box = $(wide() ? '[data-side="' + mac + '"]' : '[data-dev="' + mac + '"]');
+    const field = $('[data-f="down"]', box), mini = $('[data-conn-mini]', box);
+    const retry = () => $('button[data-act="conn-retry"]', mini);
+    const tab = key => $('[data-seg="dev-tab"] [data-v="' + key + '"]', box).click();
+    field.value = '3.25';
+    field.dispatchEvent(new Event('input',{bubbles:true}));
+    tab('conn');
+    check(/加载/.test(mini.textContent) && !retry(), '初次加载不显示重试');
+    await answer(new Error('本次读取未完成'));
+    check(mini.textContent.includes('本次读取未完成') && retry(), '读取失败原位提供重试');
+    const button = retry();
+    const bounds = mini.getBoundingClientRect(), rect = button.getBoundingClientRect();
+    check(rect.height >= 32 && rect.width > 0 && rect.left >= bounds.left && rect.right <= bounds.right,
+      '重试按钮应可点击且不被裁切');
+    button.focus();
+    button.click();
+    button.click();
+    refreshConnMini(mac);
+    check(requests.length === 1 && /重试中|正在重试/.test(mini.textContent) &&
+      retry() === button && document.activeElement === button, '连点与轮询合并，忙碌时保留焦点');
+    await answer({readable:false});
+    check(mini.textContent.includes('读不到') && retry() === button && document.activeElement === button,
+      '读取失败仍可重试并保留焦点');
+    button.click();
+    await answer({count_partial:true});
+    check(!mini.textContent.includes('当前没有连接') && retry(), '部分读取不能判断为空');
+    retry().click();
+    await answer({total:1});
+    check(!mini.textContent.includes('当前没有连接') && retry(), '声明有连接却漏掉全部记录时应可重试');
+    retry().click();
+    await answer({});
+    check(mini.textContent.includes('当前没有连接') && !retry() && box.contains(document.activeElement),
+      '真空列表没有重试按钮，焦点留在当前设备');
+    refreshConnMini(mac);
+    await answer(new Error('重新读取失败'));
+    retry().click();
+    const old = requests.shift();
+    tab('limit');
+    field.focus();
+    const dev = devBy(mac);
+    patchVectorDevicesInPlace([{mac, ip:'192.0.2.101', online:true, sim:dev.sim}]);
+    const fresh = refreshConnMini(mac);
+    await answer({total:1,conns:[{dst:'192.0.2.1',proto:'tcp'}]});
+    await fresh;
+    old.reject(new Error('旧地址失效'));
+    await new Promise(resolve => setTimeout(resolve, 0));
+    check(!!$('.cn-sum', mini) && !retry() && !mini.textContent.includes('旧地址失效'), '旧地址回包不能覆盖新列表');
+    check(field === $('[data-f="down"]', box) && field.value === '3.25' && document.activeElement === field,
+      '切换分栏后完成的重试不得移走焦点或清空草稿');
+  }, mac);
+}
+
+async function main() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(),'hnc-device650-'));
+  const html = process.argv[2] || path.join(dir, 'preview.html');
+  let browser;
+  try {
+    if (!process.argv[2]) execFileSync(process.execPath, [path.resolve(__dirname, '../../tools/ui_mock/build.js'), html]);
+    browser = await chromium.launch({executablePath:process.env.CHROMIUM_PATH});
+    const failures = [];
+    for (const [name, check, width] of [
+      ['速率更新', rates, 390], ['卡片重试', connections, 320], ['侧栏重试', connections, 1152]
+    ]) {
+      const page = await browser.newPage({viewport:{width,height:844},reducedMotion:check === rates ? 'no-preference':'reduce',
+        isMobile:width < 800,hasTouch:width < 800,locale:'zh-CN'});
+      const base = 'http://hnc-device.invalid/', errors = [];
+      page.setDefaultTimeout(8000);
+      page.on('pageerror', e => errors.push(String(e)));
+      await page.route('**/*', route => route.request().url() === base
+        ? route.fulfill({path:html,contentType:'text/html; charset=utf-8'}) : route.abort());
+      try {
+        await page.goto(base);
+        await pausePreview(page);
+        const mac = await page.evaluate(() => {
+          const mac = S.devices.find(d => d.online && !d.sim && !d.blocked).mac;
+          S.open[mac] = true;
+          S.sel = mac;
+          S.devTab[mac] = 'limit';
+          renderDevices(false);
+          return mac;
+        });
+        await check(page, mac);
+        assert.deepEqual(errors, []);
+        console.log('PASS',name);
+      } catch (e) {
+        failures.push(name);
+        console.error(name,e,errors);
+      } finally { await page.close(); }
+    }
+    assert.deepEqual(failures, []);
+  } finally {
+    if (browser) await browser.close();
+    fs.rmSync(dir, {recursive:true,force:true});
+  }
+}
+main().catch(e => { console.error(e); process.exitCode = 1; });

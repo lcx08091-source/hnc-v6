@@ -1,8 +1,8 @@
 /* HNC WebUI · settings.js —— 设置页: VPN 检测 / 随机 MAC 合并、加密 DNS、统计健康、全部设置条目、模拟环境、外观与动效、自检报告、更新日志 */
 'use strict';
 
-var HNC_UI_VER = 'v6.3.0-rc.4';
-var HNC_UI_VC = '6029304';
+var HNC_UI_VER = 'v6.5.0';
+var HNC_UI_VC = '6050000';
 var HNC_UI_CODE = HNC_UI_VC;
 var LG_VARIANT_FALLBACK_LABELS = { pure: '纯透无框', prism: '棱镜色散', dew: '凝脂水滴' };
 var LG_VARIANT_FALLBACK_DESCS = {
@@ -590,13 +590,13 @@ function qosCalibrationHtml(c) {
   if (!key) return '';
   var summary = (c.tc_qos_mode === 'precise' ? '精确' : '兼容') + ' · ' +
     (c.tc_qos_scale_explicit ? '手动 ' : '模式默认 ') + c.tc_qos_scale + '%';
-  return sFold('qos-calibration', ['cyan', 'gauge'], '设备下行校准', summary,
+  return sFold('qos-calibration', ['cyan', 'gauge'], '突发档位与下行校准', summary,
     '<div data-qos-current="' + key + '" style="display:grid;gap:8px">' +
-    '<div class="note" role="status">' + (qosSaving ? '正在核对下行校准…' : 'HTB 根队列模式') + '</div>' +
+    '<div class="note" role="status">' + (qosSaving ? '正在核对下行校准…' : 'HTB 突发档位') + '</div>' +
     seg('qos-mode', [['compat', '兼容'], ['precise', '精确']], c.tc_qos_mode, 'small') +
     '<div class="note">下行比例 · 未手动设置时，兼容默认 100%，精确默认 85%。</div>' +
     seg('qos-scale', [[100, '100%'], [85, '85%'], [75, '75%']], c.tc_qos_scale, 'small') +
-    '<div class="note">只校准设备下行目标，上行比例不变。下次应用设备限速时生效。</div></div>');
+    '<div class="note">档位影响设备和全局整形的双向突发量。比例只校准设备下行，上行比例不变。下次应用设备限速或全局整形时，对应设置生效。</div></div>');
 }
 var qosSaving = false;
 function setQos(kind, v, el) {
@@ -637,7 +637,8 @@ function setQos(kind, v, el) {
             (r.status === 'pending_sync' && steps.config !== 'verified')) {
           toast('下行校准提交未确认，已重新读取配置' + (failed ? ' · ' + errText(failed) : ''), 'warn'); return;
         }
-        toast('下行校准已保存为 ' + now.tc_qos_scale + '% · 下次应用设备限速时生效', 'ok');
+        toast(mode ? '已保存' + (v === 'precise' ? '精确' : '兼容') + '档 · 下次应用设备限速或全局整形时生效' :
+          '下行校准已保存为 ' + now.tc_qos_scale + '% · 下次应用设备限速时生效', 'ok');
       });
   });
   return task.catch(function () {

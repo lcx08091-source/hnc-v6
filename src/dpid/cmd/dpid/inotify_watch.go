@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -22,13 +23,44 @@ const (
 	watchMaxDelay = 8 * time.Second
 )
 
+type selfChange uint32
+
+const (
+	selfCheck selfChange = 1 << iota // 首次启动、监听回退或重新同步
+	selfConfig
+	selfStudio
+	selfRules
+)
+
+// 只合并待办类型，事件本身从不代表采集授权。单个消费者先取唤醒再
+// 交换位图，交换前的写入由本轮接收，之后的写入会再唤醒一次。
+type selfEvents struct {
+	pending atomic.Uint32
+	wake    chan struct{}
+}
+
+func newSelfEvents() *selfEvents {
+	return &selfEvents{wake: make(chan struct{}, 1)}
+}
+
+func (e *selfEvents) signal(change selfChange) {
+	if e == nil || change == 0 || e.pending.Or(uint32(change)) != 0 {
+		return
+	}
+	e.wake <- struct{}{}
+}
+
+func (e *selfEvents) take() selfChange {
+	return selfChange(e.pending.Swap(0))
+}
+
 // 热点和本机采集共用一个运行目录和一个 inotify 描述符。
 // 只有这个工作协程管理描述符并安排重试。
 type runDirWatch struct {
 	dir                             string
 	reader                          *activity.Reader
 	onWake, onShm, onSelf, onManual func()
-	selfEvents                      chan<- string
+	selfEvents                      *selfEvents
 	manual                          *manualRebind
 	open                            func(string) (*os.File, error)
 }
@@ -93,7 +125,7 @@ func (w runDirWatch) run(ctx context.Context, f *os.File, err error) {
 			// 监听失效后先复查采集授权，再等待恢复。
 			if ctx.Err() == nil {
 				flags = w.selfFlags()
-				w.selfSignal("")
+				w.selfEvents.signal(selfCheck)
 				if w.onSelf != nil {
 					w.onSelf()
 				}
@@ -151,19 +183,12 @@ func (w runDirWatch) wait(ctx context.Context, delay time.Duration, prior *selfF
 			current := w.selfFlags()
 			// 两次轮询之间可能已经处理过自训请求，
 			// 由采集协程自行核对当前跟踪状态。
-			w.selfSignal("")
+			w.selfEvents.signal(selfCheck)
 			if current != *prior && w.onSelf != nil {
 				w.onSelf()
 			}
 			*prior = current
 		}
-	}
-}
-
-func (w runDirWatch) selfSignal(name string) {
-	select {
-	case w.selfEvents <- name:
-	default:
 	}
 }
 
@@ -182,7 +207,7 @@ func (w runDirWatch) activityChanged(s activity.Snapshot) {
 
 func (w runDirWatch) resync() {
 	w.activityChanged(w.snapshot())
-	w.selfSignal("dpi_rules.reload")
+	w.selfEvents.signal(selfCheck | selfRules)
 	if w.onSelf != nil {
 		w.onSelf()
 	}
@@ -211,6 +236,7 @@ func (w runDirWatch) read(ctx context.Context, f *os.File) error {
 // 两种 Android ABI 上的 Linux inotify_event 都有 16 字节的固定头。
 func (w runDirWatch) dispatch(data []byte) error {
 	var wake, seenActivity, self bool
+	var changes selfChange
 	for len(data) > 0 {
 		if len(data) < syscall.SizeofInotifyEvent {
 			return syscall.EIO
@@ -246,15 +272,20 @@ func (w runDirWatch) dispatch(data []byte) error {
 			}
 		case "self_capture.enabled", "self_attrib.enabled":
 			self = true
-			w.selfSignal(name)
+			changes |= selfConfig
 		case "activity.json":
 			if mask&(syscall.IN_MOVED_TO|syscall.IN_CLOSE_WRITE) != 0 {
 				seenActivity = true
 			}
-		case "self_studio.poke", "self_runtime.json", "dpi_rules.reload", "dpi_fp_compiled.json":
-			w.selfSignal(name)
+		case "self_runtime.json":
+			changes |= selfConfig
+		case "self_studio.poke":
+			changes |= selfStudio
+		case "dpi_rules.reload", "dpi_fp_compiled.json":
+			changes |= selfRules
 		}
 	}
+	w.selfEvents.signal(changes)
 	if wake {
 		if seenActivity {
 			w.reader.Invalidate()

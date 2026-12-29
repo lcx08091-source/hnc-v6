@@ -193,7 +193,7 @@ func TestHTBRootRepairPreservesCapAndChecksRate(t *testing.T) {
 	if err := ensureMissingHTBClasses(dir, -1, 9, rtnlDefMinor, DefaultHTBRootRateBps); err != nil || sent != 0 {
 		t.Fatalf("recovery changed existing caps: %d %v", sent, err)
 	}
-	if err := reconcileOwnedHTBRoot(dir, -1, 9, rtnlDefMinor, DefaultHTBRootRateBps, true); err == nil || sent != 2 {
+	if err := reconcileOwnedHTBRoot(globalShaperProfile{dir: dir}, -1, 9, rtnlDefMinor, DefaultHTBRootRateBps, true); err == nil || sent != 2 {
 		t.Fatalf("root ack accepted without readback: %d %v", sent, err)
 	}
 }

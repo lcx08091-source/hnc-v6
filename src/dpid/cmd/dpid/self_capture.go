@@ -10,7 +10,7 @@
 // to a hotspot client.
 //
 // ── Lifecycle ──────────────────────────────────────────────────────────
-// Reconciler loop ticks every selfRescanInterval (30s):
+// 监听授权变更。只有采集启用时才每 30 秒复查接口。
 //
 //   - flag file (`/data/local/hnc/run/self_capture.enabled`) absent
 //     → cancel all live captures, push empty Interfaces[] to selfAttrib, idle
@@ -77,7 +77,7 @@ type labelSamplesHolder struct {
 
 var labelSamples atomic.Pointer[labelSamplesHolder]
 
-// startLabelSamples 幂等: 已在跑直接返回。只在 reconcile(持 liveMu)里调用。
+// startLabelSamples 幂等: 已在跑直接返回。只由本机采集主循环调用。
 func startLabelSamples(ctx context.Context, cfg Config) {
 	if h := labelSamples.Load(); h != nil {
 		select {
@@ -111,7 +111,7 @@ func startLabelSamples(ctx context.Context, cfg Config) {
 	log.Printf("self-capture: 本机样本工厂已启动(%s/label_samples.<日期>.jsonl)", studioDir)
 }
 
-// stopLabelSamples 幂等: 没在跑直接返回。只在 reconcile(持 liveMu)里调用。
+// stopLabelSamples 幂等: 没在跑直接返回。只由本机采集主循环调用。
 // 同步等 Run 退出, 保证关掉开关后不再有写入与残留句柄。
 func stopLabelSamples() {
 	h := labelSamples.Swap(nil)
@@ -211,8 +211,8 @@ func runSelfCaptures(
 	selfAttrib *output.SelfAttribAggregator,
 	ipNames *output.IPNameTable,
 	leakEngine *leakguard.Engine,
-	notifyCh <-chan string,
-	getAPIface func() string,
+	events *selfEvents,
+	discover func() ([]capture.SelfIfaceCandidate, error),
 	onStatus func(),
 ) {
 	flagPath := filepath.Join(cfg.RunDir, "self_capture.enabled")
@@ -225,9 +225,8 @@ func runSelfCaptures(
 
 	live := map[string]*liveCap{}
 	changed := make(chan struct{}, 1)
-	var liveMu sync.Mutex
 
-	// cancelSelected 停止选中的全部采集协程。调用方须持有 liveMu。
+	// 只有本循环读写 live，子协程通过 changed 通知句柄变化。
 	cancelSelected := func(names []string) {
 		// 先全部唤醒再等待，多个回退到 recvfrom 的接口共用一次 500ms 接收超时。
 		for _, name := range names {
@@ -240,9 +239,7 @@ func runSelfCaptures(
 		}
 	}
 
-	// pushState publishes the live[] snapshot into selfAttrib so the next
-	// dpi_state.json flush shows the right Interfaces[] block. Caller
-	// holds liveMu so atomic reads are coherent with map state.
+	// 复制当前接口状态，供下次发布 dpi_state.json 时使用。
 	pushState := func() {
 		statuses := make([]output.SelfIfaceState, 0, len(live))
 		for name, lc := range live {
@@ -261,60 +258,51 @@ func runSelfCaptures(
 		selfAttrib.SetIfaceState(statuses)
 	}
 
-	// cancelAll is for shutdown (defer) and for the disabled-flag branch.
+	var tk *time.Ticker
+	var tick <-chan time.Time
+	tracking := false
 	cancelAll := func() {
-		liveMu.Lock()
-		defer liveMu.Unlock()
+		if !tracking {
+			return
+		}
+		tracking = false
+		tk.Stop()
+		tick = nil
+		selfAttrib.SetLabelSink(nil)
 		names := make([]string, 0, len(live))
 		for n := range live {
 			names = append(names, n)
 		}
 		cancelSelected(names)
-		stopLabelSamples() // v5.24 T1: 与抓包同进同退
+		stopLabelSamples()
+		clearProcTCPRows()
 		pushState()
 	}
 	defer cancelAll()
-	defer selfAttrib.SetLabelSink(nil)
 
-	tracking := false
-	reconcile := func() {
-		liveMu.Lock()
-		defer liveMu.Unlock()
-
-		// Flag re-read on every tick — no caching. Cheap stat call,
-		// keeps the loop honest about user toggling via WebUI.
-		wasTracking := tracking
-		tracking = output.ControlFlagEnabled(flagPath)
-		if wasTracking != tracking {
-			if tracking {
-				selfAttrib.SetLabelSink(observeLabelSample)
-			} else {
-				selfAttrib.SetLabelSink(nil)
-				clearProcTCPRows()
-			}
-		}
-		if !tracking {
-			if len(live) > 0 {
-				log.Printf("self-capture: flag file absent, cancelling %d capture(s)", len(live))
-			}
-			names := make([]string, 0, len(live))
-			for n := range live {
-				names = append(names, n)
-			}
-			cancelSelected(names)
-			stopLabelSamples() // v5.24 T1: 开关关掉 → 不再采集样本
-			pushState()
+	// 每批事件都从磁盘复核授权。规则、工作台和运行策略的重复通知
+	// 不会重新枚举网卡，只有从关到开或周期复查需要扫描。
+	reconcile := func(periodic bool) {
+		if !output.ControlFlagEnabled(flagPath) {
+			cancelAll()
 			return
 		}
-
-		// v5.24 T1: 开关打开 → 拉起本机样本工厂(幂等)。
+		if !tracking {
+			tracking = true
+			tk = time.NewTicker(selfRescanInterval)
+			tick = tk.C
+			selfAttrib.SetLabelSink(observeLabelSample)
+		} else if !periodic || actReader.Get().Quiet {
+			return
+		}
 		startLabelSamples(ctx, cfg)
-
-		// Flag present — discover ifaces.
-		ap := getAPIface()
-		cands, err := capture.DiscoverSelfCandidates(ap)
+		cands, err := discover()
 		if err != nil {
 			log.Printf("self-capture: DiscoverSelfCandidates: %v", err)
+			return
+		}
+		if ctx.Err() != nil || selfFlagChanged(flagPath, tracking) {
+			cancelAll()
 			return
 		}
 		wantSet := map[string]struct{}{}
@@ -373,70 +361,83 @@ func runSelfCaptures(
 		pushState()
 	}
 
-	// Prime once so the first dpi_state.json flush already shows the
-	// populated Interfaces[] (rather than empty until first 30s tick).
-	reconcile()
-
 	pokePath := filepath.Join(cfg.RunDir, "self_studio.poke")
 	reloadFlagPath := filepath.Join(cfg.RunDir, "dpi_rules.reload")
 	var lastReloadMtime int64
 
-	handleSignals := func() {
-		if st, err := os.Stat(reloadFlagPath); err == nil {
-			if mt := st.ModTime().UnixNano(); mt != lastReloadMtime {
+	handle := func(changes selfChange, periodic bool) {
+		if ctx.Err() != nil {
+			return
+		}
+		wasTracking := tracking
+		reconcile(periodic)
+		if ctx.Err() != nil {
+			return
+		}
+		if changes&(selfCheck|selfRules) != 0 {
+			reload := changes&selfRules != 0
+			if st, err := os.Lstat(reloadFlagPath); err == nil && st.Mode().IsRegular() {
+				mt := st.ModTime().UnixNano()
+				reload = reload || mt != lastReloadMtime
 				lastReloadMtime = mt
+			}
+			if reload {
 				output.InvalidateRuleCache()
 			}
 		}
-		if req, err := os.Lstat(pokePath); err == nil && req.Mode().IsRegular() && ctx.Err() == nil {
-			reconcile()
-			if output.ControlFlagEnabled(flagPath) {
+		var req os.FileInfo
+		if changes&(selfCheck|selfStudio) != 0 {
+			if st, err := os.Lstat(pokePath); err == nil && st.Mode().IsRegular() {
+				req = st
+			}
+		}
+		var synced bool
+		if req != nil && ctx.Err() == nil {
+			if tracking && selfFlagChanged(flagPath, tracking) {
+				cancelAll()
+			}
+			if tracking {
 				selfAttrib.SampleNow()
 			}
-			synced := (!tracking || labelSamples.Load() != nil) && flushLabelSamplesNow()
-			selfAttrib.TriggerExpandNow()
-			liveMu.Lock()
-			pushState()
-			liveMu.Unlock()
-			if onStatus != nil {
-				onStatus()
+			synced = (!tracking || labelSamples.Load() != nil) && flushLabelSamplesNow()
+			if ctx.Err() != nil {
+				return
 			}
-			if synced && ctx.Err() == nil {
-				if err := output.UpdateStudioPoke(pokePath, req, func() error { return os.Remove(pokePath) }); err != nil && !os.IsNotExist(err) {
-					log.Printf("self-capture: studio sync pending: %v", err)
-				}
+			selfAttrib.TriggerExpandNow()
+			pushState()
+		}
+		if (wasTracking != tracking || req != nil) && onStatus != nil {
+			onStatus()
+		}
+		if synced && ctx.Err() == nil {
+			if err := output.UpdateStudioPoke(pokePath, req, func() error { return os.Remove(pokePath) }); err != nil && !os.IsNotExist(err) {
+				log.Printf("self-capture: studio sync pending: %v", err)
 			}
 		}
 	}
 
-	tk := time.NewTicker(selfRescanInterval)
-	defer tk.Stop()
-	for {
+	// 首次同步也处理进程启动前已写下的工作台请求。停采后只等事件，
+	// 监听失效期间由目录监听器已有的退避重试负责补查。
+	handle(selfCheck, false)
+	for ctx.Err() == nil {
 		select {
 		case <-ctx.Done():
 			return
 		case <-changed:
 			// 只发布句柄状态，避免 Open 失败通知反向触发无限重开。
-			liveMu.Lock()
-			pushState()
-			liveMu.Unlock()
-			if onStatus != nil {
-				onStatus()
+			if tracking {
+				handle(selfConfig, false)
+				if tracking && ctx.Err() == nil {
+					pushState()
+					if onStatus != nil {
+						onStatus()
+					}
+				}
 			}
-		case evName := <-notifyCh:
-			if evName == "dpi_rules.reload" || evName == "dpi_fp_compiled.json" {
-				output.InvalidateRuleCache()
-			}
-			if evName != "" || selfFlagChanged(flagPath, tracking) {
-				reconcile()
-			}
-			handleSignals()
-		case <-tk.C:
-			// 定期检查可弥补通知队列满时遗漏的事件，熄屏时也要检查。
-			if selfFlagChanged(flagPath, tracking) || tracking && !actReader.Get().Quiet {
-				reconcile()
-			}
-			handleSignals()
+		case <-events.wake:
+			handle(events.take(), false)
+		case <-tick:
+			handle(selfCheck, true)
 		}
 	}
 }
@@ -483,6 +484,9 @@ func runOneSelfCapture(
 		return
 	}
 	defer h.Close()
+	if ctx.Err() != nil || !output.ControlFlagEnabled(filepath.Join(cfg.RunDir, "self_capture.enabled")) {
+		return
+	}
 	lc.setErr("") // clear stale error on successful open
 	lc.setOpen(true)
 	lc.tunSelfIPs = detectSelfTUNIPv4s(lc.iface)

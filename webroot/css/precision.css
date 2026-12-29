@@ -286,7 +286,6 @@
 }
 @media (min-width:900px) {
   :root:not([data-style]) .dev-side {
-    max-height:calc(100dvh - var(--hnc-safe-top) - 130px - env(safe-area-inset-bottom,0px));
     border-radius:var(--r-lg); border-bottom:1px solid var(--stroke)
   }
 }

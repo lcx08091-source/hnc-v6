@@ -1,7 +1,7 @@
 // neigh_v6.go — v5.20 IPv6 邻居事件驱动的 v6 filter 同步
 //
 // 问题: IPv6 上行限速靠 ifb0 上的 u32 src 过滤器(ifb 在 netfilter 之前, 拿不到
-// iptables 的 MAC mark), 过滤器由 bin/v6_sync.sh 按 `ip -6 neigh` 的地址逐条装。
+// iptables 的 MAC mark), 过滤器由 ./bin/v6_sync.sh 按 `ip -6 neigh` 的地址逐条装。
 // 客户端按 RFC 4941 轮换临时地址后, 新地址在下次周期同步(watchdog 每 60s)之前
 // 完全不受上行限速。
 //
@@ -15,8 +15,9 @@
 //
 // 流程: 订阅 RTMGRP_NEIGH → 只看 AF_INET6 + 热点口 + REACHABLE/STALE/DELAY + 非
 // fe80:: + MAC 有限速/拉黑/配额规则 → (MAC, 地址) 是新的才触发 → 500ms 固定窗口
-// 合并 → 一次 `v6_sync.sh sync_macs <mac>...`(串行执行, 执行期间来的事件并入下一批)。
-// 接收队列溢出(ENOBUFS)→ 请求一次全量 `v6_sync.sh sync`。
+// 合并 → 一次 `./bin/v6_sync.sh sync_macs <mac>...`(串行执行, 执行期间来的事件并入下一批)。
+// 撤销时依受管快照登记宽限期限。到期合入同一队列，由脚本重读邻居。
+// 接收队列溢出(ENOBUFS)→ 请求一次全量 `./bin/v6_sync.sh sync`。
 //
 // 拉黑: ip6tables HNC_CTRL 里是 `-m mac --mac-source <mac> -j DROP`(+ TCP RESET),
 // 与地址无关, 新地址天然被拦, 不依赖本同步(这里仍触发是为了限速过滤器)。
@@ -30,6 +31,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"net"
 	"os"
@@ -41,6 +43,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"hnc.io/dpid/runfs"
 )
 
 const (
@@ -124,6 +128,8 @@ type v6SyncQueue struct {
 	pending map[string]bool
 	full    bool
 	kick    chan struct{}
+	filter  *v6NeighFilter
+	changed chan struct{}
 }
 
 func newV6SyncQueue(debounce time.Duration, run func(full bool, macs []string)) *v6SyncQueue {
@@ -166,14 +172,52 @@ func (q *v6SyncQueue) take() (bool, []string) {
 	return full, macs
 }
 
-// Loop 运行到 stop 关闭
-func (q *v6SyncQueue) Loop(stop <-chan struct{}) {
+// 所有待复核地址共用一个单次计时器。没有待办时只等事件，空闲时
+// 暂停计时，恢复后按含深睡的开机时长重新计算剩余宽限。
+func (q *v6SyncQueue) wait(stop <-chan struct{}) bool {
 	for {
+		var activity <-chan struct{}
+		var alarm <-chan time.Time
+		var timer *time.Timer
+		if q.filter != nil {
+			if d := q.filter.reviewDelay(); d >= 0 {
+				activity = activityChanged()
+				if lvl := activityNow().Level; lvl != lvlHotspotOff && lvl != lvlNoClients {
+					timer = time.NewTimer(d)
+					alarm = timer.C
+				}
+			}
+		}
+		ready := false
 		select {
 		case <-stop:
-			return
+		case <-q.changed:
+		case <-activity:
 		case <-q.kick:
+			ready = true
+		case <-alarm:
+			ready = true
 		}
+		if timer != nil {
+			timer.Stop()
+		}
+		select {
+		case <-stop:
+			return false
+		default:
+		}
+		if ready {
+			return true
+		}
+	}
+}
+
+// Loop 运行到 stop 关闭
+func (q *v6SyncQueue) Loop(stop <-chan struct{}) {
+	if q.filter != nil {
+		defer q.filter.ResetKnown()
+	}
+	for q.wait(stop) {
 		t := time.NewTimer(q.debounce)
 	wait:
 		for {
@@ -187,8 +231,13 @@ func (q *v6SyncQueue) Loop(stop <-chan struct{}) {
 			}
 		}
 		full, macs := q.take()
-		if !full && len(macs) == 0 {
+		if !full && len(macs) == 0 && q.filter == nil {
 			continue
+		}
+		select {
+		case <-stop:
+			return
+		default:
 		}
 		q.run(full, macs)
 	}
@@ -203,6 +252,11 @@ type v6NeighFilter struct {
 
 	mu         sync.Mutex
 	known      map[string]time.Time // "mac|ip" → 最近一次触发
+	session    string
+	reviews    map[string]v6Review // 与 known 使用同一地址键，重现时只取消该地址
+	changed    chan struct{}
+	uptime     func() time.Duration
+	grace      time.Duration
 	interest   map[string]bool
 	interestAt time.Time
 	ifName     string
@@ -213,8 +267,183 @@ type v6NeighFilter struct {
 	ifindexFn  func(name string) int
 }
 
+func v6GracePeriod() time.Duration {
+	raw := os.Getenv("HNC_V6_GRACE")
+	if raw == "" {
+		return 300 * time.Second
+	}
+	n, err := strconv.ParseUint(raw, 10, 32)
+	if err != nil {
+		return -1
+	}
+	return time.Duration(n) * time.Second
+}
+
 func newV6NeighFilter(hncDir string, iface func() string) *v6NeighFilter {
-	return &v6NeighFilter{hncDir: hncDir, now: time.Now, iface: iface, known: map[string]time.Time{}}
+	return &v6NeighFilter{hncDir: hncDir, now: time.Now, iface: iface, known: map[string]time.Time{},
+		uptime: bootUptime, grace: v6GracePeriod(), reviews: map[string]v6Review{}}
+}
+
+type v6Review struct {
+	due    time.Duration
+	header string
+}
+
+type v6SyncBatch struct {
+	full    bool
+	macs    []string
+	session string
+	owners  []string // 每行是 MAC 和原快照头，脚本持锁后复核
+}
+
+func (f *v6NeighFilter) syncQueue(debounce time.Duration, run func(v6SyncBatch)) *v6SyncQueue {
+	q := newV6SyncQueue(debounce, func(full bool, macs []string) {
+		b := v6SyncBatch{full: full, macs: macs}
+		f.mergeReviews(&b)
+		if b.full || len(b.macs) != 0 {
+			run(b)
+		}
+	})
+	f.changed = make(chan struct{}, 1)
+	q.filter, q.changed = f, f.changed
+	return q
+}
+
+func (f *v6NeighFilter) notifyLocked() {
+	select {
+	case f.changed <- struct{}{}:
+	default:
+	}
+}
+
+func (f *v6NeighFilter) reviewDelay() time.Duration {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.reviews) == 0 {
+		return -1
+	}
+	next := time.Duration(1<<63 - 1)
+	for _, r := range f.reviews {
+		next = min(next, r.due)
+	}
+	return max(0, next-f.uptime())
+}
+
+// 只接受 ./bin/v6_sync.sh 和原生恢复写出的同代、带索引快照。
+// 纯上行的 ifindex 为 0，必须有 apindex 才能定位原热点。
+func (f *v6NeighFilter) readReviewLocked(key string, up time.Duration) (v6Review, bool) {
+	mac, ip, _ := strings.Cut(key, "|")
+	if !validMAC(mac) || f.grace < 0 || f.session == "" || f.session == runfs.LegacySession {
+		return v6Review{}, false
+	}
+	// 同名同索引的热点也可能重启。文件时间只用于排除会话开始前的
+	// 快照，宽限期限始终使用文件内的开机秒。
+	path := filepath.Join(f.hncDir, "run", "v6", mac)
+	st, err := statusFileInfo(path, 16<<10)
+	if err != nil || !sessionCovers(f.session, st.ModTime().UnixNano()) {
+		return v6Review{}, false
+	}
+	b, err := readCurrentConfig(path, st)
+	if err != nil {
+		return v6Review{}, false
+	}
+	header, rows, _ := strings.Cut(string(b), "\n")
+	var name string
+	var mid, ing, idx, ifb int
+	const format = "#hnc_v6 iface=%s mark=%d ing=%d ifindex=%d ifbindex=%d"
+	if _, err := fmt.Sscanf(header, format, &name, &mid, &ing, &idx, &ifb); err != nil ||
+		name != f.ifName || mid < 1 || mid > 99 || idx != 0 && idx != f.ifIndex {
+		return v6Review{}, false
+	}
+	downOnly := ing == 0 && ifb == 0 && idx != 0
+	withUp := ing == 1 && ifb > 0 && ifb != f.ifIndex && f.index("ifb0") == ifb
+	if !downOnly && !withUp {
+		return v6Review{}, false
+	}
+	want := fmt.Sprintf(format, name, mid, ing, idx, ifb)
+	if idx == 0 {
+		want += " apindex=" + strconv.Itoa(f.ifIndex)
+	}
+	if header != want {
+		return v6Review{}, false
+	}
+	var r v6Review
+	for row := range strings.Lines(rows) {
+		fields := strings.Fields(row)
+		if len(fields) != 2 {
+			return v6Review{}, false
+		}
+		addr := net.ParseIP(fields[0])
+		stamp, err := strconv.ParseUint(fields[1], 10, 63)
+		if err != nil || !isSubtreeGlobalOrULAIPv6(addr) || stamp > uint64(up/time.Second) {
+			return v6Review{}, false
+		}
+		if addr.String() == ip {
+			r.header = header
+			r.due = max(r.due, time.Duration(stamp)*time.Second+f.grace)
+		}
+	}
+	return r, r.header != ""
+}
+
+func (f *v6NeighFilter) withdrawLocked(key string) {
+	delete(f.known, key)
+	if f.changed == nil || len(f.reviews) >= v6KnownMax {
+		return
+	}
+	if r, ok := f.readReviewLocked(key, f.uptime()); ok && f.reviews[key] != r {
+		f.reviews[key] = r
+		f.notifyLocked()
+	}
+}
+
+// 合并窗口结束后再取到期项。实时新增和全量对账优先，重复的 MAC
+// 只跑一次。快照消失、时间已刷新或归属变动时不复用旧授权。
+func (f *v6NeighFilter) mergeReviews(b *v6SyncBatch) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.reviews) == 0 {
+		return
+	}
+	if lvl := activityNow().Level; lvl == lvlHotspotOff || lvl == lvlNoClients {
+		return
+	}
+	up := f.uptime()
+	var owners map[string]bool
+	for key, r := range f.reviews {
+		if r.due > up {
+			continue
+		}
+		delete(f.reviews, key)
+		if b.full {
+			continue
+		}
+		if owners == nil {
+			if readHotspotIfaceName(f.hncDir) != f.ifName || f.index(f.ifName) != f.ifIndex || dpiSession(f.hncDir) != f.session {
+				f.resetLocked()
+				return
+			}
+			owners = make(map[string]bool)
+			for _, mac := range b.macs {
+				owners[mac] = true
+			}
+		}
+		mac, _, _ := strings.Cut(key, "|")
+		if owners[mac] {
+			continue
+		}
+		if cur, ok := f.readReviewLocked(key, up); !ok || cur != r {
+			continue
+		}
+		owners[mac] = true
+		b.macs = append(b.macs, mac)
+		b.owners = append(b.owners, mac+" "+r.header)
+		b.session = f.session
+	}
+	if len(b.owners) != 0 {
+		sort.Strings(b.macs)
+		sort.Strings(b.owners)
+	}
 }
 
 // v6InterestMACs 有限速 / 拉黑 / 配额或分时段策略的 MAC(小写)
@@ -257,6 +486,13 @@ func sysIfindex(name string) int {
 	return n
 }
 
+func (f *v6NeighFilter) index(name string) int {
+	if f.ifindexFn != nil {
+		return f.ifindexFn(name)
+	}
+	return sysIfindex(name)
+}
+
 func (f *v6NeighFilter) hotspotIfindexLocked(now time.Time) int {
 	if f.ifAt.IsZero() || now.Sub(f.ifAt) >= v6IfindexRefresh || now.Before(f.ifAt) {
 		name := ""
@@ -265,15 +501,13 @@ func (f *v6NeighFilter) hotspotIfindexLocked(now time.Time) int {
 		}
 		idx := 0
 		if name != "" {
-			if f.ifindexFn != nil {
-				idx = f.ifindexFn(name)
-			} else {
-				idx = sysIfindex(name)
-			}
+			idx = f.index(name)
 		}
-		if name != f.ifName || idx != f.ifIndex {
-			f.known = map[string]time.Time{} // 热点口换了: 地址记录作废
+		session := dpiSession(f.hncDir)
+		if name != f.ifName || idx != f.ifIndex || session != f.session {
+			f.resetLocked()
 		}
+		f.session = session
 		f.ifName, f.ifIndex, f.ifAt = name, idx, now
 	}
 	return f.ifIndex
@@ -293,31 +527,39 @@ func (f *v6NeighFilter) interestLocked(now time.Time) map[string]bool {
 
 // Handle 处理一条邻居事件; 返回需要触发同步的 MAC(空串 = 不触发)
 func (f *v6NeighFilter) Handle(ev neighEvent) string {
-	if ev.Family != syscall.AF_INET6 || ev.IP == nil {
+	if ev.Family != syscall.AF_INET6 || !isSubtreeGlobalOrULAIPv6(ev.IP) {
 		return ""
 	}
 	now := f.now()
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	withdraw := ev.Del || ev.State&(nudFailed|nudIncomplete) != 0
+	if withdraw && ev.Ifindex == f.ifIndex {
+		f.ifAt = time.Time{} // 登记前不沿用热点代次缓存
+	}
 	idx := f.hotspotIfindexLocked(now)
 	if idx == 0 || ev.Ifindex != idx {
 		return ""
 	}
 	key := strings.ToLower(ev.MAC) + "|" + ev.IP.String()
-	if !neighUsable(ev) {
-		// 删除 / FAILED / INCOMPLETE: 忘掉这条, 地址再出现时重新触发
-		if ev.Del || ev.State&(nudFailed|nudIncomplete) != 0 {
-			if ev.MAC != "" {
-				delete(f.known, key)
-			} else {
-				ip := "|" + ev.IP.String()
-				for k := range f.known {
-					if strings.HasSuffix(k, ip) {
-						delete(f.known, k)
-					}
+	if withdraw {
+		if ev.MAC != "" {
+			f.withdrawLocked(key)
+		} else {
+			ip := "|" + ev.IP.String()
+			for k := range f.known {
+				if strings.HasSuffix(k, ip) {
+					f.withdrawLocked(k)
 				}
 			}
 		}
+		return ""
+	}
+	if _, pending := f.reviews[key]; pending && ipv6NeighStateRank(ev.State) > 0 {
+		delete(f.reviews, key)
+		f.notifyLocked()
+	}
+	if !neighUsable(ev) {
 		return ""
 	}
 	mac := strings.ToLower(ev.MAC)
@@ -379,8 +621,9 @@ func v6NeighStatWrite(hncDir string, force bool) {
 	}
 }
 
-// runV6SyncScript 执行 v6_sync.sh(全量: sync; 否则 sync_macs <mac>...)
-func runV6SyncScript(hncDir string, full bool, macs []string) {
+// runV6SyncScript 执行 ./bin/v6_sync.sh(全量: sync; 否则 sync_macs <mac>...)
+func runV6SyncScript(parent context.Context, hncDir string, batch v6SyncBatch) {
+	full, macs := batch.full, batch.macs
 	args := []string{hncDir + "/bin/v6_sync.sh"}
 	if full {
 		args = append(args, "sync")
@@ -388,7 +631,7 @@ func runV6SyncScript(hncDir string, full bool, macs []string) {
 		args = append(args, "sync_macs")
 		args = append(args, macs...)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), v6RunTimeout)
+	ctx, cancel := context.WithTimeout(parent, v6RunTimeout)
 	defer cancel()
 	cmd := hardenCmd(exec.CommandContext(ctx, "sh", args...))
 	cmd.Env = []string{
@@ -396,9 +639,18 @@ func runV6SyncScript(hncDir string, full bool, macs []string) {
 		"HNC=" + hncDir,
 		"PATH=/system/bin:/system/xbin:/vendor/bin:/usr/bin:/bin",
 	}
+	if len(batch.owners) != 0 {
+		cmd.Env = append(cmd.Env, "HNC_V6_RECHECK_SESSION="+batch.session, "HNC_V6_RECHECK="+strings.Join(batch.owners, "\n"))
+	}
+	if grace := v6GracePeriod(); grace >= 0 {
+		cmd.Env = append(cmd.Env, "HNC_V6_GRACE="+strconv.FormatInt(int64(grace/time.Second), 10))
+	}
 	cmd.Stdout, cmd.Stderr = nil, nil // /dev/null: 脚本日志自己写 logs/v6_sync.log
 	start := time.Now()
 	err := cmd.Run()
+	if parent.Err() != nil {
+		return // 已结束的订阅不再发布结果
+	}
 	rc := 0
 	if err != nil {
 		rc = -1
@@ -411,6 +663,7 @@ func runV6SyncScript(hncDir string, full bool, macs []string) {
 		log.Printf("v6neigh: v6_sync.sh %v rc=%d: %v", args[1:], rc, err)
 	}
 	v6NeighStat.mu.Lock()
+	v6NeighStat.Triggers += uint64(len(batch.owners))
 	v6NeighStat.Runs++
 	if full {
 		v6NeighStat.FullRuns++
@@ -426,10 +679,19 @@ func runV6SyncScript(hncDir string, full bool, macs []string) {
 	v6NeighStatWrite(hncDir, false)
 }
 
+func (f *v6NeighFilter) resetLocked() {
+	clear(f.known)
+	if len(f.reviews) != 0 {
+		clear(f.reviews)
+		f.notifyLocked()
+	}
+	f.interest = nil
+	f.ifAt = time.Time{}
+}
+
 func (f *v6NeighFilter) ResetKnown() {
 	f.mu.Lock()
-	f.known = map[string]time.Time{}
-	f.ifAt = time.Time{}
+	f.resetLocked()
 	f.mu.Unlock()
 }
 
@@ -464,9 +726,6 @@ func (s *server) V6NeighLoop(stop <-chan struct{}) {
 		v6NeighSetState(s.hncDir, false, "disabled by HNC_V6_NEIGH_DISABLE")
 		return
 	}
-	q := newV6SyncQueue(v6Debounce, func(full bool, macs []string) { runV6SyncScript(s.hncDir, full, macs) })
-	go q.Loop(stop)
-	filter := newV6NeighFilter(s.hncDir, s.currentHotspotIface)
 	buf := make([]byte, 64*1024)
 	lastErr := ""
 	for {
@@ -476,7 +735,6 @@ func (s *server) V6NeighLoop(stop <-chan struct{}) {
 		default:
 		}
 		if s.netlinkShouldSleep() {
-			filter.ResetKnown()
 			v6NeighEnterStandby(s.hncDir)
 			ch := activityChanged()
 			if s.netlinkShouldSleep() {
@@ -506,17 +764,29 @@ func (s *server) V6NeighLoop(stop <-chan struct{}) {
 		v6NeighSetState(s.hncDir, true, "")
 		log.Printf("v6neigh: subscribed to RTMGRP_NEIGH (event-driven IPv6 filter sync, debounce %s)", v6Debounce)
 		sessDone := make(chan struct{})
-		go s.watchNetlinkSession(stop, sessDone, conn)
-
+		// 每次订阅独占队列，收包中断、待机和退出都先取消脚本再回收队列。
+		ctx, cancel := context.WithCancel(context.Background())
+		go func() {
+			s.watchNetlinkSession(stop, sessDone, conn)
+			cancel()
+		}()
+		filter := newV6NeighFilter(s.hncDir, s.currentHotspotIface)
+		q := filter.syncQueue(v6Debounce, func(batch v6SyncBatch) {
+			runV6SyncScript(ctx, s.hncDir, batch)
+		})
+		queueDone := make(chan struct{})
+		go func() {
+			defer close(queueDone)
+			q.Loop(ctx.Done())
+		}()
 		recvFailed := false
+	receive:
 		for {
 			n, rerr := conn.f.Read(buf)
 			if rerr != nil {
 				select {
 				case <-stop:
-					close(sessDone)
-					_ = conn.Close()
-					return
+					break receive
 				default:
 				}
 				if s.netlinkShouldSleep() || isNetlinkStopOrClosedErr(rerr) {
@@ -548,6 +818,11 @@ func (s *server) V6NeighLoop(stop <-chan struct{}) {
 				continue
 			}
 			for _, m := range msgs {
+				select {
+				case <-ctx.Done():
+					break receive
+				default:
+				}
 				ev, ok := parseNeighMsg(m.Header.Type, m.Data)
 				if !ok || ev.Family != syscall.AF_INET6 {
 					continue
@@ -564,10 +839,11 @@ func (s *server) V6NeighLoop(stop <-chan struct{}) {
 			}
 		}
 
+		cancel()
 		close(sessDone)
 		_ = conn.Close()
+		<-queueDone
 		if !recvFailed {
-			filter.ResetKnown()
 			continue
 		}
 		if !waitNetlinkRetryOrWake(stop, v6NeighRetry) {

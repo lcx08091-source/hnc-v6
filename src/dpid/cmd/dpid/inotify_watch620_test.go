@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"testing/synctest"
@@ -55,7 +56,20 @@ func TestRunWatchBackoff620(t *testing.T) {
 		start := time.Now()
 		var attempts []time.Duration
 		var all, shm, self []time.Duration
-		events := make(chan string, 32)
+		events := newSelfEvents()
+		var checks atomic.Int32
+		workers.Go(func() {
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-events.wake:
+					if events.take()&selfCheck != 0 {
+						checks.Add(1)
+					}
+				}
+			}
+		})
 		w := runDirWatch{
 			dir: dir, reader: activity.NewReader(dir),
 			onWake:     func() { all = append(all, time.Since(start)) },
@@ -72,7 +86,7 @@ func TestRunWatchBackoff620(t *testing.T) {
 		}
 		time.Sleep(24 * time.Second)
 		synctest.Wait()
-		idleChecks := len(events)
+		idleChecks := checks.Load()
 		putIdleActivity(t, dir, true)
 		time.Sleep(8 * time.Second)
 		synctest.Wait()

@@ -294,15 +294,8 @@
   :where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) #dev-list .dev.sel .dev-meta.extra {text-wrap:balance}
 }
 @media (min-width:900px) and (max-height:500px) {
-  :where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]:not(.ime-open)) #p-devices {
-    padding-bottom:calc(76px + env(safe-area-inset-bottom,0px));
-    scroll-padding-bottom:calc(76px + env(safe-area-inset-bottom,0px))
-  }
-  :where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]:not(.ime-open)) #dev-side {
-    max-height:calc(100dvh - var(--hnc-safe-top) - 132px - env(safe-area-inset-bottom,0px))
-  }
   :where(:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid]) #dev-side {
-    top:6px;
+    --side-gap:6px;
     --bandwidth-columns:auto minmax(0,1fr) auto;
     --bandwidth-areas:"title policy template" "rates rates rates" "presets presets presets" "actions actions actions";
     --bandwidth-actions:repeat(2,minmax(0,1fr));

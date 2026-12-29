@@ -155,45 +155,44 @@ func finalizeDataplaneRestore(s *server, hncDir, iface string, restoreIfindex in
 func verifyRootShaperReadback(iface string, ifidx int, snap ArbiterSnapshot) (error, bool) {
 	var errs []string
 	unavailable := false
-	if snap.EffectiveDownKbps > 0 {
-		want := kbpsToBytesPerSec(snap.EffectiveDownKbps)
-		rate, existed, unavail := nlReadDeviceClassState(ifidx, 1)
-		switch {
-		case unavail:
-			unavailable = true
-		case !existed:
-			errs = append(errs, fmt.Sprintf("%s 下行 1:1 缺失", iface))
-		case !limitRateMatch(rate, want):
-			errs = append(errs, fmt.Sprintf("%s 下行 1:1 rate=%d want=%d", iface, rate, want))
+	profile := globalShaperProfile{precise: snap.rootPrecise}
+	check := func(name string, idx, kbps int) {
+		classes, err := nlDumpClassesForRuleFn(idx)
+		st, ok := classes["1:1"]
+		if err == nil && !ok && kbps > 0 {
+			errs = append(errs, name+" 1:1 缺失")
+			return
 		}
-	} else if rate, existed, unavail := nlReadDeviceClassState(ifidx, 1); unavail {
-		unavailable = true
-	} else if existed && rate < DefaultHTBRootRateBps && !limitRateMatch(rate, DefaultHTBRootRateBps) {
-		errs = append(errs, fmt.Sprintf("%s 下行 1:1 仍残留限速 %d B/s", iface, rate))
-	}
-	idx, uErr := resolveIfaceIndexForRestore("ifb0")
-	if snap.EffectiveUpKbps > 0 {
-		if uErr != nil || idx <= 0 {
-			// 未读到上行根类时，下行核验不能代表整套整形已核验。
+		if err != nil || !ok || st.RateBps == 0 || st.CeilBps == 0 {
 			unavailable = true
-		} else {
-			want := kbpsToBytesPerSec(snap.EffectiveUpKbps)
-			rate, existed, unavail := nlReadDeviceClassState(idx, 1)
-			switch {
-			case unavail:
-				unavailable = true
-			case !existed:
-				errs = append(errs, "ifb0 上行 1:1 缺失")
-			case !limitRateMatch(rate, want):
-				errs = append(errs, fmt.Sprintf("ifb0 上行 1:1 rate=%d want=%d", rate, want))
+			return
+		}
+		want := kbpsToBytesPerSec(kbps)
+		if kbps <= 0 {
+			want = DefaultHTBRootRateBps
+			if st.RateBps < want && !limitRateMatch(st.RateBps, want) || st.CeilBps < want && !limitRateMatch(st.CeilBps, want) {
+				errs = append(errs, fmt.Sprintf("%s 1:1 仍残留限速 rate=%d ceil=%d B/s", name, st.RateBps, st.CeilBps))
+				return
 			}
+			// 未启用且原树容量高于复位值时，保留原有的不限速判定。
+			if st.RateBps > want || st.CeilBps > want {
+				return
+			}
+		} else if !limitRateMatch(st.RateBps, want) || !limitRateMatch(st.CeilBps, want) {
+			errs = append(errs, fmt.Sprintf("%s 1:1 rate=%d ceil=%d want=%d", name, st.RateBps, st.CeilBps, want))
+			return
 		}
-	} else if uErr == nil && idx > 0 {
-		if rate, existed, unavail := nlReadDeviceClassState(idx, 1); unavail {
+		if st.Buffer == 0 || st.CBuffer == 0 {
 			unavailable = true
-		} else if existed && rate < DefaultHTBRootRateBps && !limitRateMatch(rate, DefaultHTBRootRateBps) {
-			errs = append(errs, fmt.Sprintf("ifb0 上行 1:1 仍残留限速 %d B/s", rate))
+		} else if !profile.matchesBurst(st, want) {
+			errs = append(errs, fmt.Sprintf("%s 1:1 突发量不匹配，buffer=%d cbuffer=%d 刻度，目标 %d 字节", name, st.Buffer, st.CBuffer, profile.burst(want)))
 		}
+	}
+	check(iface+" 下行", ifidx, snap.EffectiveDownKbps)
+	if idx, err := resolveIfaceIndexForRestore("ifb0"); err == nil && idx > 0 {
+		check("ifb0 上行", idx, snap.EffectiveUpKbps)
+	} else if snap.EffectiveUpKbps > 0 {
+		unavailable = true
 	}
 	if len(errs) > 0 {
 		return errors.New(strings.Join(errs, "; ")), unavailable

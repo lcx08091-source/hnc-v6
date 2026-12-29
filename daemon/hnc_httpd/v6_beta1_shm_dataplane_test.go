@@ -381,20 +381,20 @@ func TestNlTuneGlobalShaperIfbErrorInterceptAndRebuild(t *testing.T) {
 		}
 		return nil
 	}
-	nlShaperEnsureHTBRootFn = func(fd int, ifindex int, defMinor uint16, rateBps uint64) error {
+	nlShaperEnsureHTBRootFn = func(_ globalShaperProfile, fd int, ifindex int, defMinor uint16, rateBps uint64) error {
 		ensureCalls++
 		return nil
 	}
 
-	sent, err := nlTuneGlobalShaperOnSocket(fakeFD, downIdx, downBps, ifbIdx, upBps)
+	sent, err := nlTuneGlobalShaperOnSocket(globalShaperProfile{}, fakeFD, downIdx, downBps, ifbIdx, upBps)
 	if err != nil || sent != 2 || ensureCalls != 1 {
 		t.Fatalf("expected sent=2 ensureCalls=1 err=nil, got sent=%d ensureCalls=%d err=%v", sent, ensureCalls, err)
 	}
 
-	nlShaperEnsureHTBRootFn = func(_ int, _ int, _ uint16, _ uint64) error {
+	nlShaperEnsureHTBRootFn = func(_ globalShaperProfile, _ int, _ int, _ uint16, _ uint64) error {
 		return syscall.EPERM
 	}
-	sentFail, errFail := nlTuneGlobalShaperOnSocket(fakeFD, downIdx, downBps, ifbIdx, upBps)
+	sentFail, errFail := nlTuneGlobalShaperOnSocket(globalShaperProfile{}, fakeFD, downIdx, downBps, ifbIdx, upBps)
 	if !errors.Is(errFail, syscall.ENOENT) || sentFail != 1 {
 		t.Fatalf("expected original ENOENT wrapped via %%w and sent=1, got sent=%d err=%v", sentFail, errFail)
 	}

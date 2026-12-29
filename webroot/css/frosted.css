@@ -163,9 +163,6 @@
   backdrop-filter:none;
   box-shadow:none;
 }
-:root[data-glass="frosted"] .page {
-  padding-bottom:calc(100px + env(safe-area-inset-bottom,0px));
-}
 :root[data-glass="frosted"] .page:not(#p-devices)::before {
   font-size:26px;
   font-weight:700;

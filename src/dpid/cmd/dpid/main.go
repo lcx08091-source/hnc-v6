@@ -191,6 +191,10 @@ type shmRuntimeTracker struct {
 	conntrackUpdatedUnix  atomic.Int64
 	sleeping              atomic.Bool
 
+	// 两个发布协程只在 conntrackScanMu 内核对、更新本轮采样的代次与结束时间。
+	scanSession string
+	scanEnded   time.Time
+
 	mu            sync.Mutex
 	devs          map[[6]byte]*shmDevEntry
 	ctClientFlows map[[6]byte]uint32
@@ -458,13 +462,13 @@ func (t *shmRuntimeTracker) updateConntrackSplit(split output.ConntrackFlowSplit
 	t.mu.Lock()
 	t.conntrackHotspotFlows.Store(uint64(split.HotspotFlows))
 	t.conntrackHostFlows.Store(uint64(split.HostFlows))
-	t.conntrackUpdatedUnix.Store(nowUnix)
 	clear(t.ctClientFlows)
 	for macStr, cnt := range split.PerClientFlows {
 		if mb, ok := shm.ParseMAC(macStr); ok && cnt > 0 {
 			t.ctClientFlows[mb] = cnt
 		}
 	}
+	t.conntrackUpdatedUnix.Store(nowUnix)
 	t.mu.Unlock()
 }
 
@@ -485,11 +489,13 @@ func (t *shmRuntimeTracker) snapshot(nowUnix int64, act activity.Snapshot) (slot
 	hotspotZero := act.OK && (!act.Hotspot || act.Clients <= 0)
 
 	t.mu.Lock()
-	// 写入时重查连接表年龄。独立包计数仍按自己的窗口保留。
-	if at := t.conntrackUpdatedUnix.Load(); at <= 0 || at < nowUnix-output.CaptureStaleSeconds || at > nowUnix+5 {
-		t.conntrackHotspotFlows.Store(0)
-		t.conntrackHostFlows.Store(0)
-		clear(t.ctClientFlows)
+	// 组帧只读取这轮采样，过期时不带入连接表计数。独立包计数沿用自己的窗口。
+	var ctHotspot uint32
+	var clientFlows map[[6]byte]uint32
+	if at := t.conntrackUpdatedUnix.Load(); at > 0 && at >= nowUnix-output.CaptureStaleSeconds && at <= nowUnix+5 {
+		ctHotspot = uint32(t.conntrackHotspotFlows.Load())
+		hostFlows = uint32(t.conntrackHostFlows.Load())
+		clientFlows = t.ctClientFlows
 	}
 	slots = make([]shm.DeviceSlot, 0, len(t.devs))
 	var sumFlows uint32
@@ -510,7 +516,7 @@ func (t *shmRuntimeTracker) snapshot(nowUnix int64, act activity.Snapshot) (slot
 		if isOnline && !hotspotZero {
 			onlineCount++
 			af = uint32(len(d.flows))
-			if ctAF := t.ctClientFlows[d.mac]; ctAF > af {
+			if ctAF := clientFlows[d.mac]; ctAF > af {
 				af = ctAF
 			}
 			sumFlows += af
@@ -538,8 +544,6 @@ func (t *shmRuntimeTracker) snapshot(nowUnix int64, act activity.Snapshot) (slot
 			Flags:       flags,
 		})
 	}
-	hostFlows = uint32(t.conntrackHostFlows.Load())
-	ctHotspot := uint32(t.conntrackHotspotFlows.Load())
 	t.mu.Unlock()
 
 	sort.Slice(slots, func(i, j int) bool {
@@ -793,7 +797,7 @@ func main() {
 		}
 	}
 	var captureWorkers sync.WaitGroup
-	selfEvents := make(chan string, 16)
+	selfEvents := newSelfEvents()
 	if !cfg.DisableCapture {
 		cfg.manual = newManualRebind(cfg.RunDir, *cfgPath)
 	}
@@ -853,10 +857,8 @@ func main() {
 		publishSHM := func() {
 			now := time.Now()
 			_, err := publisher.flush(now, func(w *shm.Writer) error {
-				nowUnix := now.Unix()
 				act := actReader.Get()
-				last := shmTracker.conntrackUpdatedUnix.Load()
-				if ctx.Err() == nil && !act.ShmShouldSleep() && (nowUnix-last >= 10 || last > nowUnix+5) {
+				if ctx.Err() == nil && !act.ShmShouldSleep() {
 					scanConntrackOrthogonal(cfg, sw, ipNames, shmTracker)
 				}
 				return cfg.lease.publishFrame(shmTracker, act, func(slots []shm.DeviceSlot, hotspotFlows, hostFlows uint32) error {
@@ -1006,10 +1008,10 @@ func main() {
 	captureWorkers.Add(2)
 	go func() {
 		defer captureWorkers.Done()
-		checkFlags := func() (captureEnabled bool, explicitEnabled bool) {
+		checkFlags := func() (captureEnabled, explicitEnabled, changed bool) {
 			captureEnabled = output.ControlFlagEnabled(selfAttribFlag)
 			explicitEnabled = captureEnabled || output.ControlFlagEnabled(selfAttribAltFlag)
-			changed := selfCaptureOn.Swap(captureEnabled) != captureEnabled
+			changed = selfCaptureOn.Swap(captureEnabled) != captureEnabled
 			explicitSelfCapture.Store(explicitEnabled)
 			if captureEnabled {
 				selfAttrib.SetEnabled(true, "")
@@ -1022,16 +1024,21 @@ func main() {
 				default:
 				}
 			}
-			return captureEnabled, explicitEnabled
+			return captureEnabled, explicitEnabled, changed
 		}
 
+		// 归因快照与采样器一起启停。停采后的开关复查由目录监听和退避补查负责。
 		var (
 			samplerCancel context.CancelFunc
 			samplerDone   chan struct{}
+			statusTicker  *time.Ticker
+			statusTick    <-chan time.Time
 		)
 		reconcileSampler := func(standby bool) {
 			if standby {
 				if samplerCancel != nil {
+					statusTicker.Stop()
+					statusTick = nil
 					samplerCancel()
 					<-samplerDone
 					samplerCancel = nil
@@ -1040,6 +1047,8 @@ func main() {
 				return
 			}
 			if samplerCancel == nil {
+				statusTicker = time.NewTicker(5 * time.Second)
+				statusTick = statusTicker.C
 				sctx, scancel := context.WithCancel(ctx)
 				done := make(chan struct{})
 				samplerCancel = scancel
@@ -1050,24 +1059,12 @@ func main() {
 				}()
 			}
 		}
-		defer func() {
-			if samplerCancel != nil {
-				samplerCancel()
-				<-samplerDone
-			}
-		}()
+		defer reconcileSampler(true)
 
-		captureInit, explicitInit := checkFlags()
-		actInit := actReader.Get()
-		wasOff := actInit.OK && !actInit.Hotspot
-		wasExplicit := explicitInit
-		cur := selfAttribTickEvery(actInit, explicitInit)
-		reconcileSampler(!captureInit)
-		tk := time.NewTicker(cur)
-		defer tk.Stop()
-
+		wasOff := actReader.Get().HotspotOff()
+		wasExplicit := explicitSelfCapture.Load()
 		step := func(doSnapshot bool) {
-			captureOn, explicit := checkFlags()
+			captureOn, explicit, changed := checkFlags()
 			s := actReader.Get()
 			off := s.OK && !s.Hotspot
 			if wasOff && !off {
@@ -1082,15 +1079,12 @@ func main() {
 			wasOff = off
 			wasExplicit = explicit
 			reconcileSampler(!captureOn)
-			if want := selfAttribTickEvery(s, explicit); want != cur {
-				cur = want
-				tk.Reset(cur)
-			}
-			if doSnapshot {
+			if doSnapshot || changed {
 				sw.SetSelf(selfAttrib.Snapshot())
 			}
 		}
 
+		step(true)
 		for {
 			select {
 			case <-ctx.Done():
@@ -1102,7 +1096,7 @@ func main() {
 				if err := sw.Flush(); err != nil {
 					log.Printf("WARN: publish self capture change: %v", err)
 				}
-			case <-tk.C:
+			case <-statusTick:
 				step(true)
 			}
 		}
@@ -1111,14 +1105,12 @@ func main() {
 	// v5.6.0-rc1 + v6.1.0: self-iface AF_PACKET capture supervisor (TLS SNI + HTTP LeakGuard + DNS ipNames).
 	go func() {
 		defer captureWorkers.Done()
-		runSelfCaptures(ctx, cfg, selfAttrib, ipNames, leakEngine, selfEvents, func() string {
-			if cur := resolveCurrentIface(cfg); cur != "" {
-				return cur
+		runSelfCaptures(ctx, cfg, selfAttrib, ipNames, leakEngine, selfEvents, func() ([]capture.SelfIfaceCandidate, error) {
+			ap := resolveCurrentIface(cfg)
+			if ap == "" && (pr.APIface != "wlan0" || isWlan0AllowedAsAP(cfg.RunDir)) {
+				ap = pr.APIface
 			}
-			if pr.APIface == "wlan0" && !isWlan0AllowedAsAP(cfg.RunDir) {
-				return ""
-			}
-			return pr.APIface
+			return capture.DiscoverSelfCandidates(ap)
 		}, func() {
 			select {
 			case selfStatusCh <- struct{}{}:
@@ -1209,6 +1201,8 @@ func seedKnownARPClients(eng *leakguard.Engine) {
 	}
 }
 
+const conntrackScanWindow = 10 * time.Second
+
 var conntrackScanMu sync.Mutex
 
 func localInterfaceIPs(iface string) []string {
@@ -1284,11 +1278,34 @@ func scanConntrackOrthogonal(
 	ipNames *output.IPNameTable,
 	shmTracker *shmRuntimeTracker,
 ) {
-	conntrackScanMu.Lock()
+	// 与 resetHotspotSession 保持同一锁序。取到扫描锁后换代只能等本轮
+	// 提交完再清空，因此读取连接表时不必一直持有热点锁。
+	var session string
+	if g := cfg.lease; g != nil {
+		g.mu.Lock()
+		if g.stopped {
+			g.mu.Unlock()
+			return
+		}
+		conntrackScanMu.Lock()
+		session = g.session
+		g.mu.Unlock()
+	} else {
+		conntrackScanMu.Lock()
+	}
 	defer conntrackScanMu.Unlock()
 
 	now := time.Now()
 	nowUnix := now.Unix()
+	// 等锁后再核对，命中时两个通道直接读上次提交的快照，不给旧证据续期。
+	// 未绑定会话不能复用。换代清掉时间戳，深睡或墙钟大幅回拨也要求重采。
+	if t := shmTracker; t != nil && session != "" && t.scanSession == session {
+		last := t.conntrackUpdatedUnix.Load()
+		if last > 0 && last <= nowUnix+5 && nowUnix-last <= int64(conntrackScanWindow/time.Second) &&
+			now.Sub(t.scanEnded) < conntrackScanWindow {
+			return
+		}
+	}
 	act := actReader.Get()
 
 	apIface := resolveCurrentIface(cfg)
@@ -1319,7 +1336,11 @@ func scanConntrackOrthogonal(
 	}, ipNames, now)
 	// 即使读取失败也记录本轮结束时间并撤销过期连接数。SHM 的秒级刷新
 	// 不能绕开连接表扫描的间隔，独立抓包的流量和连接证据仍然保留。
-	shmTracker.updateConntrackSplit(split, time.Now().Unix())
+	if shmTracker != nil {
+		shmTracker.scanSession = session
+		shmTracker.scanEnded = time.Now()
+		shmTracker.updateConntrackSplit(split, shmTracker.scanEnded.Unix())
+	}
 }
 
 // flushEvery 以固定周期调用 flush(v5.13: dpi_devid / dpi_ipname 共用)。
@@ -1579,10 +1600,15 @@ func runCapture(
 			}()
 		}
 
+		// 只在本次热点绑定的回调中累加。本机采集和热点共用进程，
+		// 不能用进程级的 QUIC 诊断计数推断热点握手数。
+		var quicHandshakes atomic.Uint64
 		attemptWG.Add(1)
 		go func(local captureRunner) {
 			defer attemptWG.Done()
 			for waitCaptureSample(attemptCtx, cfg.sampleWake, actReader.Get) {
+				// 回调前采集器已记录 TLS 总数。先取子集，避免跨样本时子集超过总数。
+				quic := quicHandshakes.Load()
 				s := local.Stats()
 				active := actReader.Get()
 				sw.ObserveCaptureStats(epoch, output.Stats{
@@ -1590,6 +1616,7 @@ func runCapture(
 					KernelDrops:    s.KernelDrops,
 					DNSEvents:      s.DNSEvents,
 					TLSEvents:      s.TLSEvents,
+					QUICHandshakes: quic,
 					FlowEvents:     s.FlowEvents,
 					IgnoredPackets: s.IgnoredPackets,
 					ParseErrors:    s.ParseErrors,
@@ -1666,6 +1693,9 @@ func runCapture(
 					sw.RecordDNSAnswersMeta(clientMAC, ev.DNS.QName, ev.DNS.Records, ev.Time)
 				}
 			case capture.EventTLSClientHello:
+				if ev.TLS.IsQUIC {
+					quicHandshakes.Add(1)
+				}
 				// DNS 关联仅作旁证，不得把推测的名称冒充为 TLS 明文 SNI。
 				sw.ObserveHandshakeSideChannel(clientMAC, clientIP, remoteIP, ev.TLS.SNI, ev.TLS.IsQUIC, ev.DSCP, ev.DstPort, ev.Time)
 				var firstALPN string
@@ -1842,13 +1872,6 @@ func sleepOrWake(ctx context.Context, d time.Duration, wakeCh <-chan struct{}) (
 	case <-t.C:
 		return true, false
 	}
-}
-
-func selfAttribTickEvery(s activity.Snapshot, explicitEnabled bool) time.Duration {
-	if !explicitEnabled && s.OK && !s.Hotspot {
-		return 30 * time.Second
-	}
-	return 5 * time.Second
 }
 
 func ipAppMapFlushEvery(s activity.Snapshot) time.Duration {

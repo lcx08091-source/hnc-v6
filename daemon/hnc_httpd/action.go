@@ -209,14 +209,8 @@ func (s *server) handleAction(w http.ResponseWriter, r *http.Request) {
 	if s.rejectExpiredAction(w, r) {
 		return
 	}
-	// write rate limit: 用 TokenID 作 key
-	// tid 此处必定非空(见上面强制校验)
-	rlKey := "wr-" + tid
-	if !s.checkWriteRate(rlKey) {
+	if !s.checkWriteRate(w, r) {
 		auditLog(s.hncDir, tid, req.Action, nil, "error", "write rate limited")
-		writeActionResp(w, http.StatusTooManyRequests, actionResp{
-			OK: false, Error: "write rate limited (60/min)",
-		})
 		return
 	}
 

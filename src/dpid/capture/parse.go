@@ -148,14 +148,12 @@ func parsePacket(b []byte, ts time.Time) (Event, ParseResult) {
 		return Event{}, ParseMalformed
 	}
 	etherType := binary.BigEndian.Uint16(b[12:14])
-	dstMAC := append(net.HardwareAddr(nil), b[0:6]...)
-	srcMAC := append(net.HardwareAddr(nil), b[6:12]...)
 
 	switch etherType {
 	case etherTypeIPv4:
-		return parseIPv4(b[14:], dstMAC, srcMAC, ts)
+		return parseIPv4(b[14:], b[:12], ts)
 	case etherTypeIPv6:
-		return parseIPv6(b[14:], dstMAC, srcMAC, ts)
+		return parseIPv6(b[14:], b[:12], ts)
 	default:
 		return Event{}, ParseIgnore
 	}
@@ -174,12 +172,11 @@ func parseRawIPPacket(b []byte, ts time.Time) (Event, ParseResult) {
 	if len(b) < 1 {
 		return Event{}, ParseMalformed
 	}
-	var emptyMAC net.HardwareAddr
 	switch b[0] >> 4 {
 	case 4:
-		return parseIPv4(b, emptyMAC, emptyMAC, ts)
+		return parseIPv4(b, nil, ts)
 	case 6:
-		return parseIPv6(b, emptyMAC, emptyMAC, ts)
+		return parseIPv6(b, nil, ts)
 	default:
 		// Not an IPv4 or IPv6 packet — could be a tunneled non-IP
 		// protocol (rare). Drop silently.
@@ -187,8 +184,25 @@ func parseRawIPPacket(b []byte, ts time.Time) (Event, ParseResult) {
 	}
 }
 
+// 每个事件独占一块地址存储，收包缓冲可立即复用。各段限制容量，防止
+// append 改写相邻地址。原始 IP 链路没有以太网头，两个 MAC 都保留 nil。
+func (ev *Event) copyAddresses(macs []byte, src, dst net.IP) {
+	const n = net.IPv6len
+	buf := make([]byte, 2*n+len(macs))
+	ev.SrcIP = buf[:n:n]
+	ev.DstIP = buf[n : 2*n : 2*n]
+	copy(ev.SrcIP, src.To16())
+	copy(ev.DstIP, dst.To16())
+	if len(macs) != 0 {
+		link := buf[2*n:]
+		copy(link, macs)
+		ev.DstMAC = link[:6:6]
+		ev.SrcMAC = link[6:]
+	}
+}
+
 // parseIPv4 handles an IPv4 packet (no Ethernet header).
-func parseIPv4(ip []byte, dstMAC, srcMAC net.HardwareAddr, ts time.Time) (Event, ParseResult) {
+func parseIPv4(ip, macs []byte, ts time.Time) (Event, ParseResult) {
 	if len(ip) < 20 {
 		return Event{}, ParseMalformed
 	}
@@ -208,21 +222,19 @@ func parseIPv4(ip []byte, dstMAC, srcMAC net.HardwareAddr, ts time.Time) (Event,
 		return Event{}, ParseMalformed
 	}
 	proto := ip[9]
-	srcIP := net.IPv4(ip[12], ip[13], ip[14], ip[15])
-	dstIP := net.IPv4(ip[16], ip[17], ip[18], ip[19])
 	payload := ip[ipHL:totalLen]
 
 	ev := Event{
-		Time: ts, SrcMAC: srcMAC, DstMAC: dstMAC,
-		SrcIP: srcIP, DstIP: dstIP, DSCP: ip[1] >> 2, Bytes: totalLen,
+		Time: ts, DSCP: ip[1] >> 2, Bytes: totalLen,
 		capTrunc: declared > len(ip), declaredBytes: uint32(declared),
 	}
+	ev.copyAddresses(macs, ip[12:16], ip[16:20])
 	return parseL4(ev, proto, payload)
 }
 
 // parseIPv6 handles an IPv6 packet (no Ethernet header).
 // Skips well-known extension headers to find the L4 payload.
-func parseIPv6(ip []byte, dstMAC, srcMAC net.HardwareAddr, ts time.Time) (Event, ParseResult) {
+func parseIPv6(ip, macs []byte, ts time.Time) (Event, ParseResult) {
 	if len(ip) < 40 {
 		return Event{}, ParseMalformed
 	}
@@ -231,11 +243,6 @@ func parseIPv6(ip []byte, dstMAC, srcMAC net.HardwareAddr, ts time.Time) (Event,
 	}
 	payloadLen := int(binary.BigEndian.Uint16(ip[4:6]))
 	nextHdr := ip[6]
-	srcIP := make(net.IP, 16)
-	copy(srcIP, ip[8:24])
-	dstIP := make(net.IP, 16)
-	copy(dstIP, ip[24:40])
-
 	totalLen := 40 + payloadLen
 	capTrunc := totalLen > len(ip)
 	if capTrunc {
@@ -282,10 +289,10 @@ done:
 
 	v6tc := ((ip[0] & 0x0f) << 4) | (ip[1] >> 4)
 	ev := Event{
-		Time: ts, SrcMAC: srcMAC, DstMAC: dstMAC,
-		SrcIP: srcIP, DstIP: dstIP, IsIPv6: true, DSCP: v6tc >> 2, Bytes: totalLen,
+		Time: ts, IsIPv6: true, DSCP: v6tc >> 2, Bytes: totalLen,
 		capTrunc: capTrunc, declaredBytes: uint32(40 + payloadLen),
 	}
+	ev.copyAddresses(macs, ip[8:24], ip[24:40])
 	return parseL4(ev, nextHdr, payload)
 }
 

@@ -196,6 +196,7 @@ function go(name) {
   }
   if (holdP) holdCancel();
   if (S.page === 'devices') S.cleanupView = (S.cleanupView || 0) + 1;
+  if (S.page === 'devices' && S.limitChecks) refreshLimitChecks(true);
   if (S.page === 'stats') { statsEntryPending = false; statsRefreshSeq++; }
   // 导航离开时取消尚未消费的深链，否则晚到的旧请求会抢回用户新选的子页。
   if (S.page === 'vector' && window.__pendingV6Subtab) window.__pendingV6Subtab = null;
@@ -211,6 +212,7 @@ function go(name) {
   }
   S.pendingEntry = '';
   S.page = name; closeDD();
+  if (typeof v6SyncHostPollTimer === 'function') v6SyncHostPollTimer();
   if (typeof syncFocusSearch === 'function') syncFocusSearch();
   syncTab(name); LS.set('hnc6.page', name); navSync();
   to.classList.add('on'); from.classList.remove('on');
@@ -2454,6 +2456,12 @@ document.addEventListener('click', function (e) {
         }
       }
       break;
+    case 'verify-limit': if (d && box) verifyDeviceLimit(d); break;
+    case 'conn-retry':
+      if (!d || !d.online || S.devicesStale || S.rulesStale || !backgroundReadsAllowed() || a.getAttribute('aria-disabled') === 'true') break;
+      if (api.writeInFlight) toast('正在保存规则，请稍后重试', 'warn');
+      else refreshConnMini(d.mac, true);
+      break;
     case 'conns': if (d) connSheet(d); break;
     case 'ident-edit': if (d) identSheet(d); break;
     case 'fg-tl': if (d) fgTimelineSheet(d); break;
@@ -3189,6 +3197,7 @@ document.addEventListener('visibilitychange', function () {
   if (hncControlBlocked()) return;
   if (typeof v6OnVisibility === 'function') v6OnVisibility(document.hidden);
   if (document.hidden) {
+    if (S.limitChecks) refreshLimitChecks(true);
     stopSignalSheetPoll();
     clearTimeout(pollT); stopSSE(); stopSlowPolls();
   } else {

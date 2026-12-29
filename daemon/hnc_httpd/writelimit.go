@@ -1,79 +1,63 @@
-// writelimit.go — Patch 3.a per-token write rate limit
-//
-// 分开放是为了把 Patch 3 专属的限流逻辑独立,不碰 Patch 2.b 的 ratelimit.go
-// (那个面向 PIN/unauth 两种场景已经够复杂了)
-//
-// 设计: 简单滑动窗口
-//   key = "wr-<TokenID 前 8 位>" 或 "wr-anon-<IP>"
-//   窗口: 60 秒
-//   阈值: 60 次
-//   达到阈值就拒绝, 直到最老的请求滑出窗口
-//
-// 不做 LRU 淘汰(写操作量有限, 顶多百余个 entry, 不会 OOM)
-// 做 GC: 每 5 分钟清理 lastSeen > 10 分钟的 entry
+// 管理写入使用独立于配对和匿名请求的滑动窗口。
+// 同一会话或本机管理身份共用配额，拒绝的请求不占名额、不延长窗口。
 
 package main
 
 import (
 	"sync"
 	"time"
+
+	"hnc.io/dpid/shm"
 )
 
 const (
-	writeWindowSec = 60
+	writeWindow    = 60 * time.Second
 	writeMaxPerWin = 60
 	writeEntryTTL  = 10 * time.Minute
 )
 
 type writeEntry struct {
-	timestamps []int64 // 最近 N 次请求的 unix ts, 按时间排序(最老在前)
-	lastSeen   int64
+	timestamps []time.Duration // 获准写入的时刻，最早的在前
+	lastSeen   time.Duration
 }
 
 type WriteCounter struct {
 	mu      sync.Mutex
+	nowNS   func() int64
 	entries map[string]*writeEntry
 }
 
 func NewWriteCounter() *WriteCounter {
 	return &WriteCounter{
+		nowNS:   shm.MonotonicNs,
 		entries: make(map[string]*writeEntry),
 	}
 }
 
-// CheckAndIncr 看当前窗口内是否还有配额,有则扣一次返 true,否则 false
-// 原子: 检查和扣减在同一个锁里
-func (wc *WriteCounter) CheckAndIncr(key string) bool {
+// CheckAndIncr 在同一把锁内检查并扣减配额，拒绝时返回距最早名额释放的秒数。
+func (wc *WriteCounter) CheckAndIncr(key string) (allowed bool, retryAfterSec int64) {
 	wc.mu.Lock()
 	defer wc.mu.Unlock()
-	now := time.Now().Unix()
-
-	e, ok := wc.entries[key]
-	if !ok {
+	// 沿用 WebUI 活跃度的开机时钟，Android 深睡也计入窗口，不受系统校时影响。
+	now := time.Duration(wc.nowNS())
+	e := wc.entries[key]
+	if e == nil {
 		e = &writeEntry{}
 		wc.entries[key] = e
 	}
 	e.lastSeen = now
 
-	// 裁剪窗口外的时间戳
-	cutoff := now - writeWindowSec
-	keepFrom := 0
-	for i, ts := range e.timestamps {
-		if ts > cutoff {
-			keepFrom = i
-			break
-		}
-		keepFrom = i + 1
+	cutoff := now - writeWindow
+	for len(e.timestamps) > 0 && e.timestamps[0] <= cutoff {
+		e.timestamps = e.timestamps[1:]
 	}
-	if keepFrom > 0 {
-		e.timestamps = e.timestamps[keepFrom:]
-	}
-
 	if len(e.timestamps) >= writeMaxPerWin {
-		return false
+		// 只在回包时向上取整，避免等待不足一秒时提示立即重试。
+		wait := e.timestamps[0] - cutoff
+		return false, int64((wait + time.Second - 1) / time.Second)
 	}
 	e.timestamps = append(e.timestamps, now)
-	return true
+	return true, 0
 }
 
 // GCLoop 每 5 分钟清理超过 TTL 没活动的 entry
@@ -93,10 +77,9 @@ func (wc *WriteCounter) GCLoop(stop <-chan struct{}) {
 func (wc *WriteCounter) gc() {
 	wc.mu.Lock()
 	defer wc.mu.Unlock()
-	now := time.Now().Unix()
-	ttl := int64(writeEntryTTL.Seconds())
+	now := time.Duration(wc.nowNS())
 	for k, e := range wc.entries {
-		if now-e.lastSeen > ttl {
+		if now-e.lastSeen > writeEntryTTL {
 			delete(wc.entries, k)
 		}
 	}

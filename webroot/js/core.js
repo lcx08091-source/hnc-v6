@@ -46,7 +46,15 @@ var $ = function (s, r) { return (r || document).querySelector(s); };
 var $$ = function (s, r) { return Array.prototype.slice.call((r || document).querySelectorAll(s)); };
 function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) { return { '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' }[c]; }); }
 function sum(a, f) { return a.reduce(function (s, x) { return s + (f ? f(x) : x); }, 0); }
-function num(v, d) { var n = parseFloat(v); return isFinite(n) ? n : (d || 0); }
+function num(v, d, min) {
+  // 指定下限时只接受完整的数值或旧版数字字符串，缺测可显式回退到 null。
+  if (min != null) {
+    if (typeof v === 'string' && /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(v.trim())) v = Number(v);
+    return Number.isFinite(v) && v >= min ? v : d;
+  }
+  var n = parseFloat(v);
+  return isFinite(n) ? n : (d || 0);
+}
 function clamp(v, a, b) { return Math.max(a, Math.min(b, v)); }
 function trim0(s) { return String(s).replace(/(\.\d*?[1-9])0+$/, '$1').replace(/\.0+$/, ''); }
 function pad2(n) { return String(n).padStart(2, '0'); }
@@ -740,6 +748,24 @@ function loadSecret(force) {
   return secretP;
 }
 function HttpError(msg, status, body) { var e = new Error(msg); e.status = status; e.body = body; return e; }
+// 浏览器可读响应头，本机桥接只带回正文和状态码。只提示用户，不重发写入。
+function responseError(method, status, body, headers) {
+  var msg = (body && body.error || 'HTTP ' + status) + (body && body.detail ? ' · ' + body.detail : '');
+  if (method === 'POST' && status === 429 && body && /^write rate limited\b/.test(body.error)) {
+    var sec = body.retry_after_sec;
+    if (!Number.isInteger(sec) || sec < 1 || sec > 60) {
+      var header = headers && headers.get && headers.get('Retry-After');
+      sec = /^[1-9]\d?$/.test(header) ? Number(header) : 0;
+    }
+    msg = '写入过于频繁，请' + (sec > 0 && sec <= 60 ? '在 ' + sec + ' 秒后' : '稍后') + '手动重试';
+    // 有的面板单独处理 429。没有通过通用错误提示显示等待时间时，补一次提醒。
+    if (typeof document !== 'undefined' && !document.hidden && typeof requestAnimationFrame === 'function') requestAnimationFrame(function () {
+      var t = $('#toast');
+      if (t && (!t.classList.contains('show') || t.textContent.indexOf(msg) < 0)) toast(msg, 'warn');
+    });
+  }
+  return HttpError(msg, status, body);
+}
 function parseJSON(txt, status) {
   if (!txt) return {};
   try { return JSON.parse(txt); }
@@ -849,7 +875,8 @@ function bridgeReq(method, path, body, opt, retried) {
     var obj = parseJSON(out, status);
     if (status === 401 && typeof invalidateDpiSession === 'function') invalidateDpiSession('本地密钥校验失败');
     if (status >= 400 || (opt.noRedirect && (status < 200 || status >= 300))) {
-      throw HttpError(status === 401 ? '本地密钥校验失败 (401) · 可在设置里重启服务' : (obj.error || ('HTTP ' + status)) + (obj.detail ? ' · ' + obj.detail : ''), status, obj);
+      if (status === 401) throw HttpError('本地密钥校验失败 (401) · 可在设置里重启服务', status, obj);
+      throw responseError(method, status, obj);
     }
     return obj;
   });
@@ -882,7 +909,7 @@ function fetchReq(method, path, body, opt) {
         throw HttpError('需要先配对这台设备', 401);
       }
       var obj = parseJSON(txt, resp.status);
-      if (!resp.ok) throw HttpError((obj.error || ('HTTP ' + resp.status)) + (obj.detail ? ' · ' + obj.detail : ''), resp.status, obj);
+      if (!resp.ok) throw responseError(method, resp.status, obj, resp.headers);
       return obj;
     });
   });
@@ -1053,6 +1080,13 @@ var toastT;
 function toast(m, kind) {
   var t = $('#toast'), ic = $('#toast-ic');
   if (!t || !ic) return;
+  // 窄屏上的回滚横幅会换行并覆盖提示。只在固定定位时避让，保留输入法的布局。
+  var banner = $('#rollback-banner');
+  if (t.style.top) t.style.removeProperty('top');
+  if (banner) {
+    var edge = Math.ceil(banner.getBoundingClientRect().bottom) + 8, style = getComputedStyle(t);
+    if (style.position === 'fixed' && edge > parseFloat(style.top)) t.style.top = edge + 'px';
+  }
   $('#toast-t').textContent = m;
   ic.style.color = kind === 'err' ? 'var(--red)' : kind === 'warn' ? 'var(--orange)' : 'var(--green)';
   ic.innerHTML = kind === 'err' ? I.x : kind === 'warn' ? I.warn : I.check;
@@ -1464,7 +1498,7 @@ function mapDevice(d) {
     ttype: d.traffic_type && typeof d.traffic_type === 'object' && d.traffic_type.type ? d.traffic_type : null
   };
   o.idText = identText(o.ident); o.idShort = identText(o.ident, 2);
-  if (o.online) { o.rx = num(d.rx_bps); o.tx = num(d.tx_bps); }
+  if (o.online) { o.rx = num(d.rx_bps, null, 0); o.tx = num(d.tx_bps, null, 0); }
   else clearDeviceActivity(o);
   o.hasDelay = o.delay > 0 || o.jitter > 0 || o.loss > 0;
   o.hasRule = o.limitOn || o.limitPending || o.hasDelay || o.delayPending || o.blocked || o.sqm || o.wl || !!o.quota || !!o.sched;
@@ -2072,8 +2106,8 @@ function patchVectorDevicesInPlace(arr) {
     d.online = online;
     if (S.hiddenOffline && (vd.online || vd.cleanup_has_entry === true || vd.limit_enabled === true || vd.status === 'blocked')) delete S.hiddenOffline[mk];
     // 简版快照不能覆盖完整规则，变化由签名触发完整拉取。
-    d.rx = d.online ? num(vd.rx_bps) : 0;
-    d.tx = d.online ? num(vd.tx_bps) : 0;
+    d.rx = d.online ? num(vd.rx_bps, null, 0) : 0;
+    d.tx = d.online ? num(vd.tx_bps, null, 0) : 0;
   });
   S.devices.forEach(function (d) {
     if (!seen[d.mac] && !d.sim) {

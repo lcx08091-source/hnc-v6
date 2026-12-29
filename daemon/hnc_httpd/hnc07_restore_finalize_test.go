@@ -89,7 +89,8 @@ func (k *hnc07Kernel) dump(ifidx int) (map[string]HTBClassStat, error) {
 	out := make(map[string]HTBClassStat, len(k.rates[ifidx]))
 	for minor, rate := range k.rates[ifidx] {
 		id := fmt.Sprintf("1:%x", minor)
-		out[id] = HTBClassStat{ClassID: id, RateBps: rate, CeilBps: rate}
+		ticks := tcCalcXmitTime(rate, hncBurstBytesForRate(rate, false), readPschedTickInUsec())
+		out[id] = HTBClassStat{ClassID: id, RateBps: rate, CeilBps: rate, Buffer: ticks, CBuffer: ticks}
 	}
 	return out, nil
 }

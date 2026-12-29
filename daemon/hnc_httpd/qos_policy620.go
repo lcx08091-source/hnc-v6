@@ -1,6 +1,8 @@
 package main
 
 import (
+	"math"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -48,15 +50,19 @@ func parseQoSPercent(v string) (int, bool) {
 	return n, err == nil && n >= 50 && n <= 120
 }
 
-func resolveTCQoS(dir string, root map[string]any, read func(string) ([]byte, error)) tcQoSConfig {
-	q := tcQoSConfig{mode: normalizeQoSMode(anyToRuleString(root["tc_qos_mode"]))}
-	if q.mode == "" {
-		v := strings.NewReplacer(" ", "", "\r", "").Replace(qosMarker(dir, "tc_qos_mode", read))
-		q.mode = normalizeQoSMode(v)
-		if q.mode == "" {
-			q.mode = "compat"
-		}
+func resolveTCQoSMode(dir string, root map[string]any, read func(string) ([]byte, error)) string {
+	if mode := normalizeQoSMode(anyToRuleString(root["tc_qos_mode"])); mode != "" {
+		return mode
 	}
+	v := strings.NewReplacer(" ", "", "\r", "").Replace(qosMarker(dir, "tc_qos_mode", read))
+	if mode := normalizeQoSMode(v); mode != "" {
+		return mode
+	}
+	return "compat"
+}
+
+func resolveTCQoS(dir string, root map[string]any, read func(string) ([]byte, error)) tcQoSConfig {
+	q := tcQoSConfig{mode: resolveTCQoSMode(dir, root, read)}
 	saved := strings.Trim(anyToRuleString(root["tc_qos_scale"]), " \t")
 	q.scale, q.explicit = parseQoSPercent(strings.TrimRight(strings.TrimSuffix(saved, "%"), " \t"))
 	if !q.explicit {
@@ -118,4 +124,44 @@ func (q tcQoSConfig) burst(rate uint64) uint32 {
 		return 0
 	}
 	return hncBurstBytesForRate(rate, true)
+}
+
+// 全局 1:1 只使用档位，不套用设备下行校准比例。上下行和修复共用同一份配置。
+type globalShaperProfile struct {
+	dir     string
+	precise bool
+}
+
+func readGlobalShaperProfile(dir string) (globalShaperProfile, error) {
+	p := globalShaperProfile{dir: dir}
+	if dir == "" {
+		return p, nil
+	}
+	// 持 TC 锁时只读当前快照，不能触发规则修复。首装允许仅有旧运行标记。
+	root, err := readControlRules(dir, nil)
+	if err != nil && !os.IsNotExist(err) {
+		return p, err
+	}
+	p.precise = resolveTCQoSMode(dir, root, nil) == "precise"
+	return p, nil
+}
+
+func (p globalShaperProfile) burst(rate uint64) uint32 {
+	if rate == 0 {
+		return DefaultHTBRootBurstB
+	}
+	return hncBurstBytesForRate(rate, p.precise)
+}
+
+// 内核回传的是调度时钟刻度。原生先截断到整微秒，部分 tc 先换算刻度再取整。
+// 只接受这一个微秒内的量化差，不能用速率容差掩盖另一档位或单边桶未更新。
+func (p globalShaperProfile) matchesBurst(st HTBClassStat, rate uint64) bool {
+	if rate == 0 || st.Buffer == 0 || st.CBuffer == 0 {
+		return false
+	}
+	tick := readPschedTickInUsec()
+	burst := p.burst(rate)
+	lo := tcCalcXmitTime(rate, burst, tick)
+	hi := uint32(math.Ceil(pschedTimeUnitsPerSec * (float64(burst) / float64(rate)) * tick))
+	return lo <= st.Buffer && st.Buffer <= hi && lo <= st.CBuffer && st.CBuffer <= hi
 }

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"maps"
 	"path/filepath"
 	"strconv"
 	"time"
@@ -42,7 +43,8 @@ func dpiInterfaceMatches(state liveHotspotState, snapshot map[string]any) bool {
 // 实时接口与自检均须核验锁。只修改归一化后的响应副本，保留独立的本机快照。
 func checkDPISession(root string, out map[string]any) {
 	state := readLiveHotspotState(root)
-	ready := sessionMatches(dpiSession(root), out["hotspot_session_ns"]) && dpiInterfaceMatches(state, out)
+	session := dpiSession(root)
+	ready := sessionMatches(session, out["hotspot_session_ns"]) && dpiInterfaceMatches(state, out)
 	out["hotspot_evidence_ready"] = ready
 	// 抓包样本和连接表独立更新。按整份状态的生成时间判断连接表，
 	// 不能用抓包样本的 45 秒时限否定同一快照里仍有效的空表。
@@ -67,6 +69,26 @@ func checkDPISession(root string, out map[string]any) {
 			out["capture_status"] = "idle"
 			out["capture_reason"] = "热点已关闭，等待重新采集"
 		}
+	}
+	checkQUICObservation(out, ready && session != runfs.LegacySession)
+}
+
+// UDP 443 只能识别部分握手。旧版快照不报告该计数，不能补零。
+// 严格核验热点绑定与采集时效，失效时只从响应副本移除计数。
+func checkQUICObservation(out map[string]any, bound bool) {
+	out["udp_443_visibility"] = "partial"
+	stats, _ := out["stats"].(map[string]any)
+	raw, reported := stats["quic_handshakes"]
+	count, valid := evidenceInteger(raw)
+	tls, tlsOK := evidenceInteger(stats["tls_events"])
+	packets, packetsOK := evidenceInteger(stats["packets"])
+	available := bound && out["capture_available"] == true && isValidHotspotIfaceName(asString(out["interface"])) &&
+		valid && count >= 0 && count < 1<<53 && tlsOK && count <= tls && packetsOK && count <= packets
+	out["quic_available"] = available
+	if reported && !available {
+		clean := maps.Clone(stats)
+		delete(clean, "quic_handshakes")
+		out["stats"] = clean
 	}
 }
 

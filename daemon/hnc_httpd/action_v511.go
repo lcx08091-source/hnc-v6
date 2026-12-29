@@ -55,7 +55,7 @@ func actionDeviceWhitelistSet(hncDir string, p map[string]string) actionResp {
 	return applyWhitelist(hncDir, mac, p["enabled"] == "true")
 }
 
-// ── QoS 策略(仅 root HTB 兼容链路时生效, 见 tc_manager.sh qos_*) ──
+// ── QoS 档位和设备下行校准 ──
 
 func actionQosSet(hncDir string, p map[string]string) actionResp {
 	fields := map[string]any{}
@@ -101,6 +101,9 @@ func actionQosSet(hncDir string, p map[string]string) actionResp {
 		}
 	}
 	result.OK, result.Status, result.Detail = true, actionStatusPendingSync, "校准设置已保存，将在下次应用设备限速时生效。"
+	if _, ok := fields["tc_qos_mode"]; ok {
+		result.Detail = "设置已保存，突发档位将在下次应用设备限速或全局整形时生效。"
+	}
 	return result.withStep("cache", actionStepApplied)
 }
 

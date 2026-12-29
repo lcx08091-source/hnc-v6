@@ -158,6 +158,7 @@ var dpStats dataplaneCounters
 
 // HTBClassStat 表示单个 HTB 类的内核实时统计与当前配置参数。
 type HTBClassStat struct {
+	deviceRateSpec    bool   // 原生快照已核对链路层、开销、最小包长和速率字段。
 	ByteStatsPresent  bool   `json:"-"`
 	QueueStatsPresent bool   `json:"-"`
 	ClassID           string `json:"class_id"`    // 十六进制主次类号, 如 "1:5", "1:100", "1:9001", "1:a015"
@@ -318,6 +319,22 @@ func calcHTBRateTable(rateBytesPerSec uint64, mtu uint32, mpu uint16, tickInUsec
 	return cellLog, rtab
 }
 
+// 设备类比对与发送共用默认值及刻度取整，命中时无需生成两张 256 项速率表。
+// 调用前已将未指定的 ceil 归一到 rate。
+func htbClassTiming(rateBps, ceilBps uint64, burstBytes, cburstBytes, quantum uint32, tickInUsec float64) (uint32, uint32, uint32) {
+	if burstBytes == 0 {
+		burstBytes = hncBurstBytesForRate(rateBps, false)
+	}
+	if cburstBytes == 0 {
+		cburstBytes = hncBurstBytesForRate(ceilBps, false)
+	}
+	if quantum == 0 {
+		quantum = hncQuantumForRate(rateBps)
+	}
+
+	return tcCalcXmitTime(rateBps, burstBytes, tickInUsec), tcCalcXmitTime(ceilBps, cburstBytes, tickInUsec), quantum
+}
+
 // encodeHTBOpt 使用纯 binary.LittleEndian 编码 struct tc_htb_opt(44B) 以及 rtab(1024B) / ctab(1024B)。
 //
 // struct tc_htb_opt 精确字节布局 (44B):
@@ -336,15 +353,7 @@ func encodeHTBOpt(rateBps, ceilBps uint64, burstBytes, cburstBytes, quantum, pri
 	if ceilBps == 0 {
 		ceilBps = rateBps
 	}
-	if burstBytes == 0 {
-		burstBytes = hncBurstBytesForRate(rateBps, false)
-	}
-	if cburstBytes == 0 {
-		cburstBytes = hncBurstBytesForRate(ceilBps, false)
-	}
-	if quantum == 0 {
-		quantum = hncQuantumForRate(rateBps)
-	}
+	bufTicks, cbufTicks, quantum := htbClassTiming(rateBps, ceilBps, burstBytes, cburstBytes, quantum, tickInUsec)
 
 	rCellLog, rtab := calcHTBRateTable(rateBps, rtnlDefaultMTU, 0, tickInUsec)
 	cCellLog, ctab := calcHTBRateTable(ceilBps, rtnlDefaultMTU, 0, tickInUsec)
@@ -365,8 +374,6 @@ func encodeHTBOpt(rateBps, ceilBps uint64, burstBytes, cburstBytes, quantum, pri
 	putRatespec(opt[0:12], rCellLog, rateBps)
 	putRatespec(opt[12:24], cCellLog, ceilBps)
 
-	bufTicks := tcCalcXmitTime(rateBps, burstBytes, tickInUsec)
-	cbufTicks := tcCalcXmitTime(ceilBps, cburstBytes, tickInUsec)
 	binary.LittleEndian.PutUint32(opt[24:28], bufTicks)
 	binary.LittleEndian.PutUint32(opt[28:32], cbufTicks)
 	binary.LittleEndian.PutUint32(opt[32:36], quantum)
@@ -1170,22 +1177,22 @@ func nlUpsertDeviceHTBWithDir(
 		parsedIP4 = ip.To4()
 	}
 
-	fd, err := openRTNetlinkSocket()
+	fd, err := nlOpenRuleSocketFn()
 	if err != nil {
 		dpStats.nlErrors.Add(1)
 		return err
 	}
-	defer syscall.Close(fd)
+	defer nlCloseSocket(fd)
 
 	classHandle := rtnlHtbRootMaj | uint32(classMinor)
 
 	// 在同一条 Netlink 连接上检查根树、子类占用状态(如 app_qos 3 档子类)及现有叶子队列
-	qdiscs, err := rtnlDumpQdiscsOnSocket(fd, ifindex)
+	qdiscs, err := nlBatchDumpQdiscsFn(fd, ifindex)
 	if err != nil {
 		dpStats.nlErrors.Add(1)
 		return err
 	}
-	classes, err := nlDumpHTBClassStatsOnSocket(fd, ifindex)
+	classes, err := nlBatchDumpClassesFn(fd, ifindex)
 	if err != nil {
 		dpStats.nlErrors.Add(1)
 		return err
@@ -1218,19 +1225,22 @@ func nlUpsertDeviceHTBWithDir(
 		}
 	}
 
-	// 1. 原地创建或更新设备 HTB 类 1:<classMinor> (NLM_F_CREATE|NLM_F_REPLACE 零闪断刷新)
-	seqCls := rtnlNextSeq()
-	clsMsg := buildHTBClassUpsertMsg(seqCls, ifindex, rtnlHtbRootCls, classHandle, rateBps, ceilBps, burstBytes, cburstBytes, quantum, 3, tickInUsec)
-	if err := rtnlSendAndWaitAck(fd, clsMsg, seqCls); err != nil {
-		dpStats.nlErrors.Add(1)
-		return fmt.Errorf("nlUpsertDeviceHTB: upsert class %s failed: %w", formatTCHandle(classHandle), err)
+	// 共享子树仍走原更新路径。叶类仅在同次内核快照能证明每项参数一致时保留令牌桶。
+	prior := classes[formatTCHandle(classHandle)]
+	if hasChildren || !target.matchesClass(prior, rateBps, ceilBps, burstBytes, cburstBytes, quantum, tickInUsec) {
+		seqCls := rtnlNextSeq()
+		clsMsg := buildHTBClassUpsertMsg(seqCls, ifindex, rtnlHtbRootCls, classHandle, rateBps, ceilBps, burstBytes, cburstBytes, quantum, 3, tickInUsec)
+		if err := nlSendSingleRtnlAckFn(fd, clsMsg, seqCls); err != nil {
+			dpStats.nlErrors.Add(1)
+			return fmt.Errorf("nlUpsertDeviceHTB: upsert class %s failed: %w", formatTCHandle(classHandle), err)
+		}
 	}
 
 	if !target.exists {
 		if err := writeFileAtomicWithPerm(target.marker, []byte(fmt.Sprintf("%x\n", classMinor)), 0600); err != nil {
 			seq := rtnlNextSeq()
 			del := rtnlBuildTCMsg(rtnlDelTClass, rtnlFRequest|rtnlFAck, seq, ifindex, classHandle, rtnlHtbRootCls, 0, nil)
-			return errors.Join(fmt.Errorf("tc: save ownership: %w", err), rtnlSendAndWaitAck(fd, del, seq))
+			return errors.Join(fmt.Errorf("tc: save ownership: %w", err), nlSendSingleRtnlAckFn(fd, del, seq))
 		}
 	}
 
@@ -1243,24 +1253,7 @@ func nlUpsertDeviceHTBWithDir(
 		}
 	}
 
-	// 3. 下发带正交掩码 fw 过滤器 (TCA_FW_CLASSID + TCA_FW_MASK = 0x00ff0000)
-	fwOK := false
-	if (markVal & markMask) != 0 {
-		seqFW := rtnlNextSeq()
-		fwMsg := buildFwFilterMsg(seqFW, ifindex, rtnlHtbRootMaj, rtnlFilterPrioFW, rtnlEthPAll, markVal, markMask, classHandle)
-		if err := rtnlSendAndWaitAck(fd, fwMsg, seqFW); err == nil {
-			fwOK = true
-		} else {
-			// 个别裁剪内核对 protocol all 的 cls_fw 返回 EINVAL, 自动回退双协议挂载
-			seqIP := rtnlNextSeq()
-			errIP := rtnlSendAndWaitAck(fd, buildFwFilterMsg(seqIP, ifindex, rtnlHtbRootMaj, rtnlFilterPrioFW, rtnlEthPIP, markVal, markMask, classHandle), seqIP)
-			seqV6 := rtnlNextSeq()
-			_ = rtnlSendAndWaitAck(fd, buildFwFilterMsg(seqV6, ifindex, rtnlHtbRootMaj, 3, rtnlEthPIPv6, markVal, markMask, classHandle), seqV6)
-			if errIP == nil {
-				fwOK = true
-			}
-		}
-	}
+	fwOK := target.ensureFW(fd, ifindex)
 
 	// 只删除前置快照中归属于本设备的精确句柄，不按整个优先级删除。
 	u32OK := false
@@ -1282,7 +1275,7 @@ func nlUpsertDeviceHTBWithDir(
 		if err != nil {
 			return err
 		}
-		if err := rtnlSendAndWaitAck(fd, msg, seqU32); err == nil {
+		if err := nlSendSingleRtnlAckFn(fd, msg, seqU32); err == nil {
 			u32OK = true
 		} else if !fwOK || isUplink {
 			dpStats.nlErrors.Add(1)
@@ -1519,15 +1512,11 @@ func parseTCClassDumpChunkWithSeq(b []byte, wantSeq uint32, wantIfIndex int, dst
 		}
 
 		var (
-			kind      string
-			rate32    uint64
-			ceil32    uint64
-			rate64    uint64
-			ceil64    uint64
-			hasRate64 bool
-			hasCeil64 bool
-			hasPkt64  bool
-			gotStats2 bool
+			kind                           string
+			rate32, ceil32, rate64, ceil64 uint64
+			hasRate64, hasCeil64           bool
+			hasPkt64, gotStats2            bool
+			haveKind, haveOpts, ambiguous  bool
 		)
 
 		for aoff := rtnlMsgHdrLen + rtnlTcMsgLen; aoff < len(msg); {
@@ -1544,8 +1533,12 @@ func parseTCClassDumpChunkWithSeq(b []byte, wantSeq uint32, wantIfIndex int, dst
 
 			switch atype {
 			case rtnlTcaKind:
+				ambiguous = ambiguous || haveKind || string(aval) != "htb\x00"
+				haveKind = true
 				kind = rtnlCString(aval)
 			case rtnlTcaOptions:
+				ambiguous = ambiguous || haveOpts
+				haveOpts = true
 				if err := parseHTBOptionsAttrs(aval, &st, &rate32, &ceil32, &rate64, &ceil64, &hasRate64, &hasCeil64); err != nil {
 					return false, err
 				}
@@ -1594,6 +1587,9 @@ func parseTCClassDumpChunkWithSeq(b []byte, wantSeq uint32, wantIfIndex int, dst
 		} else {
 			st.CeilBps = ceil32
 		}
+		_, duplicate := dst[st.ClassID]
+		st.deviceRateSpec = st.deviceRateSpec && haveKind && !ambiguous && !duplicate &&
+			min(st.RateBps, math.MaxUint32) == rate32 && min(st.CeilBps, math.MaxUint32) == ceil32
 		st.RateKbit = (st.RateBps * 8) / 1000
 		st.CeilKbit = (st.CeilBps * 8) / 1000
 		if !hasPkt64 {
@@ -1605,6 +1601,7 @@ func parseTCClassDumpChunkWithSeq(b []byte, wantSeq uint32, wantIfIndex int, dst
 }
 
 func parseHTBOptionsAttrs(b []byte, st *HTBClassStat, rate32, ceil32, rate64, ceil64 *uint64, hasRate64, hasCeil64 *bool) error {
+	valid, haveParms := true, false
 	for off := 0; off < len(b); {
 		rem := len(b) - off
 		if rem < rtnlAttrHdr {
@@ -1622,6 +1619,9 @@ func parseHTBOptionsAttrs(b []byte, st *HTBClassStat, rate32, ceil32, rate64, ce
 			if len(val) < rtnlHtbOptSize {
 				return fmt.Errorf("rtnl htb options: truncated tc_htb_opt (%d < %d)", len(val), rtnlHtbOptSize)
 			}
+			valid = valid && !haveParms && len(val) == rtnlHtbOptSize &&
+				deviceRateSpecMatches(val[:12]) && deviceRateSpecMatches(val[12:24])
+			haveParms = true
 			*rate32 = uint64(binary.LittleEndian.Uint32(val[8:12]))
 			*ceil32 = uint64(binary.LittleEndian.Uint32(val[20:24]))
 			st.Buffer = binary.LittleEndian.Uint32(val[24:28])
@@ -1633,14 +1633,21 @@ func parseHTBOptionsAttrs(b []byte, st *HTBClassStat, rate32, ceil32, rate64, ce
 			if len(val) < 8 {
 				return fmt.Errorf("rtnl htb options: truncated RATE64 (%d < 8)", len(val))
 			}
+			valid = valid && !*hasRate64 && len(val) == 8
 			*rate64 = binary.LittleEndian.Uint64(val[0:8])
 			*hasRate64 = true
 		case rtnlTcaHtbCeil64:
 			if len(val) < 8 {
 				return fmt.Errorf("rtnl htb options: truncated CEIL64 (%d < 8)", len(val))
 			}
+			valid = valid && !*hasCeil64 && len(val) == 8
 			*ceil64 = binary.LittleEndian.Uint64(val[0:8])
 			*hasCeil64 = true
+		case 8: // TCA_HTB_PAD，内核为 64 位速率补齐的空属性。
+			valid = valid && len(val) == 0
+		default:
+			// 其它内核扩展仍可用于统计，不据此省去设备类写入。
+			valid = false
 		}
 
 		adv := rtnlAlign(alen)
@@ -1650,6 +1657,7 @@ func parseHTBOptionsAttrs(b []byte, st *HTBClassStat, rate32, ceil32, rate64, ce
 			off += adv
 		}
 	}
+	st.deviceRateSpec = valid && haveParms
 	return nil
 }
 
@@ -3263,72 +3271,14 @@ func nlCloseSocket(fd int) {
 }
 
 // 全局速率调节发生失败时，仅在已确认归属的根上修复父类和默认类。
-func nlEnsureHTBRootOnSocket(fd int, ifindex int, defaultMinor uint16, rootRateBps uint64) error {
-	return reconcileOwnedHTBRoot(*flagHNCDir, fd, ifindex, defaultMinor, rootRateBps, true)
+func nlEnsureHTBRootOnSocket(profile globalShaperProfile, fd int, ifindex int, defaultMinor uint16, rootRateBps uint64) error {
+	return reconcileOwnedHTBRoot(profile, fd, ifindex, defaultMinor, rootRateBps, true)
 }
 
 var (
 	nlShaperSendAndWaitAckFn = rtnlSendAndWaitAck
 	nlShaperEnsureHTBRootFn  = nlEnsureHTBRootOnSocket
 )
-
-// nlTuneGlobalShaperOnSocket 在长连接 fd 上直接通过 RTM_NEWTCLASS 热更新根类 1:1 带宽 (< 0.2ms, 零 dump):
-//   - 当单向或双向速率为 0 时, 将已建树的对应接口 1:1 复位回默认 1000mbit (DefaultHTBRootRateBps);
-//   - 当请求上行限速但 ifb0 缺失且无下行可应用时, 返回 errGlobalShaperNeedIFBInit 触发建 ifb0。
-func nlTuneGlobalShaperOnSocket(fd int, downIfindex int, downBps uint64, ifbIfindex int, upBps uint64) (int, error) {
-	if downBps == 0 && upBps > 0 && ifbIfindex <= 0 {
-		return 0, errGlobalShaperNeedIFBInit
-	}
-	tick := readPschedTickInUsec()
-	sent := 0
-	if downIfindex > 0 {
-		effDown := downBps
-		if effDown == 0 {
-			effDown = DefaultHTBRootRateBps
-		}
-		burst := hncBurstBytesForRate(effDown, false)
-		seq := rtnlNextSeq()
-		msg := buildHTBClassUpsertMsg(seq, downIfindex, rtnlHtbRootMaj, rtnlHtbRootCls, effDown, effDown, burst, burst, hncQuantumForRate(effDown), 0, tick)
-		if err := nlShaperSendAndWaitAckFn(fd, msg, seq); err != nil {
-			if downBps > 0 {
-				if eErr := nlShaperEnsureHTBRootFn(fd, downIfindex, rtnlDefMinor, effDown); eErr != nil {
-					dpStats.nlErrors.Add(1)
-					return sent, fmt.Errorf("tune global shaper 1:1 failed (%w); ensure root failed: %v", err, eErr)
-				}
-				sent++
-			} else if !isIgnorableDelErr(err) {
-				dpStats.nlErrors.Add(1)
-				return sent, fmt.Errorf("reset global shaper down 1:1 failed: %w", err)
-			}
-		} else {
-			sent++
-		}
-	}
-	if ifbIfindex > 0 {
-		effUp := upBps
-		if effUp == 0 {
-			effUp = DefaultHTBRootRateBps
-		}
-		burst := hncBurstBytesForRate(effUp, false)
-		seq := rtnlNextSeq()
-		msg := buildHTBClassUpsertMsg(seq, ifbIfindex, rtnlHtbRootMaj, rtnlHtbRootCls, effUp, effUp, burst, burst, hncQuantumForRate(effUp), 0, tick)
-		if err := nlShaperSendAndWaitAckFn(fd, msg, seq); err != nil {
-			if upBps > 0 {
-				if eErr := nlShaperEnsureHTBRootFn(fd, ifbIfindex, rtnlDefMinor, effUp); eErr != nil {
-					dpStats.nlErrors.Add(1)
-					return sent, fmt.Errorf("tune global shaper 1:1 failed (%w); ensure root failed: %v", err, eErr)
-				}
-				sent++
-			} else if !isIgnorableDelErr(err) {
-				dpStats.nlErrors.Add(1)
-				return sent, fmt.Errorf("reset global shaper up 1:1 failed: %w", err)
-			}
-		} else {
-			sent++
-		}
-	}
-	return sent, nil
-}
 
 var (
 	nlBatchDumpQdiscsFn    = rtnlDumpQdiscsOnSocket

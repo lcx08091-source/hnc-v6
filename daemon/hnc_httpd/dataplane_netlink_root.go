@@ -3,6 +3,7 @@
 package main
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"net"
@@ -33,7 +34,7 @@ func readDeviceRootFilters(ifindex int) ([]deviceRootFilter, error) {
 }
 
 func deviceRootFiltersOnSocket(fd, ifindex int) ([]deviceRootFilter, error) {
-	raw, err := nlReadTCFilters(fd, ifindex, rtnlHtbRootMaj)
+	raw, err := nlBatchDumpFiltersFn(fd, ifindex, rtnlHtbRootMaj)
 	if err != nil {
 		return nil, err
 	}
@@ -109,6 +110,8 @@ type rootDeviceTarget struct {
 	marker              string
 	current             []deviceRootFilter
 	exists              bool
+	fw4                 uint16 // pref 1 的实际协议，all 或 ip。
+	fw6                 bool   // pref 3 的 ipv6。
 }
 
 func inspectRootDevice(fd, idx int, dir string, minor uint16, mark, mask uint32, qdiscs []rtnlQdiscBrief, classes map[string]HTBClassStat) (rootDeviceTarget, error) {
@@ -141,7 +144,7 @@ func inspectRootDevice(fd, idx int, dir string, minor uint16, mark, mask uint32,
 	}
 	if prior, found := classes[formatTCHandle(res.classID)]; found {
 		res.exists = true
-		if prior.ParentRaw != rtnlHtbRootCls {
+		if prior.HandleRaw != res.classID || prior.ParentRaw != rtnlHtbRootCls {
 			return res, fmt.Errorf("tc: unexpected parent for 1:%x", minor)
 		}
 		for _, f := range res.current {
@@ -158,6 +161,7 @@ func inspectRootDevice(fd, idx int, dir string, minor uint16, mark, mask uint32,
 
 func (t *rootDeviceTarget) inspectFilters(filters []deviceRootFilter) error {
 	t.current = nil
+	t.fw4, t.fw6 = 0, false
 	for _, f := range filters {
 		if f.Hash {
 			continue
@@ -165,6 +169,21 @@ func (t *rootDeviceTarget) inspectFilters(filters []deviceRootFilter) error {
 		if f.deviceSignature(t.mid, t.mark, t.mask, t.uplink) {
 			if f.Handle == 0 {
 				return fmt.Errorf("tc: missing filter handle at pref %d", f.Priority)
+			}
+			// 旧应用分流的 pref 50/51 可证明归属，不能代替设备的 pref 1/3。
+			if f.Kind == "fw" {
+				switch f.Priority {
+				case rtnlFilterPrioFW:
+					if t.fw4 != 0 {
+						return errors.New("tc: duplicate device fw filter at pref 1")
+					}
+					t.fw4 = f.Protocol
+				case 3:
+					if t.fw6 {
+						return errors.New("tc: duplicate device fw filter at pref 3")
+					}
+					t.fw6 = true
+				}
 			}
 			t.current = append(t.current, f)
 			continue
@@ -177,13 +196,63 @@ func (t *rootDeviceTarget) inspectFilters(filters []deviceRootFilter) error {
 	return nil
 }
 
+// 只接受以太网、零额外开销和零最小包长。内核可清零旧速率表的
+// cell_log 和 cell_align，也可保留原生编码（MTU 1600 对应 3 和 -1）。
+func deviceRateSpecMatches(spec []byte) bool {
+	align := binary.LittleEndian.Uint16(spec[4:])
+	return spec[1] == rtnlLinkLayerEth && binary.LittleEndian.Uint16(spec[2:]) == 0 &&
+		binary.LittleEndian.Uint16(spec[6:]) == 0 &&
+		(spec[0] == 0 && align == 0 || spec[0] == 3 && align == 0xffff)
+}
+
+func (t rootDeviceTarget) matchesClass(st HTBClassStat, rate, ceil uint64, burst, cburst, quantum uint32, tick float64) bool {
+	if !t.exists || !st.deviceRateSpec || st.HandleRaw != t.classID || st.ParentRaw != rtnlHtbRootCls ||
+		st.Level != 0 || st.Prio != 3 || st.RateBps != rate || st.CeilBps != ceil {
+		return false
+	}
+	b, cb, q := htbClassTiming(rate, ceil, burst, cburst, quantum, tick)
+	return b != 0 && cb != 0 && st.Buffer == b && st.CBuffer == cb && st.Quantum == q
+}
+
+// inspectFilters 已核对挂点、类号、句柄、掩码和动作。旧内核拆分双协议时
+// 仅补缺失的一侧。没有签名时仍先试 all，失败后走原来的分协议和 u32 回退。
+func (t *rootDeviceTarget) ensureFW(fd, idx int) bool {
+	if t.mark&t.mask == 0 {
+		return false
+	}
+	if !t.exists {
+		t.fw4, t.fw6 = 0, false
+	}
+	put := func(pref, proto uint16) bool {
+		seq := rtnlNextSeq()
+		msg := buildFwFilterMsg(seq, idx, rtnlHtbRootMaj, pref, proto, t.mark, t.mask, t.classID)
+		return nlSendSingleRtnlAckFn(fd, msg, seq) == nil
+	}
+	if t.fw4 == 0 {
+		first, fallback := uint16(rtnlEthPAll), uint16(rtnlEthPIP)
+		if t.fw6 {
+			// 只剩 pref 3 时先补 ip。若同一接口其它设备已在 pref 1 使用 all，仍能回退。
+			first, fallback = fallback, first
+		}
+		if put(rtnlFilterPrioFW, first) {
+			t.fw4 = first
+		} else if put(rtnlFilterPrioFW, fallback) {
+			t.fw4 = fallback
+		}
+	}
+	if t.fw4 != rtnlEthPAll && !t.fw6 {
+		t.fw6 = put(3, rtnlEthPIPv6)
+	}
+	return t.fw4 != 0
+}
+
 func deleteRootFilter(fd, idx int, f deviceRootFilter) error {
 	if f.Handle == 0 || f.Hash {
 		return errors.New("tc: refusing wildcard filter delete")
 	}
 	seq := rtnlNextSeq()
 	msg := buildDelFilterMsg(seq, idx, rtnlHtbRootMaj, f.Handle, f.Priority, f.Protocol, f.Kind)
-	if err := rtnlSendAndWaitAck(fd, msg, seq); !limitDelAbsent(err) {
+	if err := nlSendSingleRtnlAckFn(fd, msg, seq); !limitDelAbsent(err) {
 		return fmt.Errorf("tc: delete %s pref %d: %w", f.Kind, f.Priority, err)
 	}
 	return nil
@@ -194,6 +263,7 @@ func (t *rootDeviceTarget) readBack(fd, idx int, ipv4 string, present bool) erro
 	if err != nil {
 		return err
 	}
+	want4, want6 := t.fw4, t.fw6
 	if err := t.inspectFilters(dump); err != nil {
 		return err
 	}
@@ -202,6 +272,10 @@ func (t *rootDeviceTarget) readBack(fd, idx int, ipv4 string, present bool) erro
 			return fmt.Errorf("tc: device %d filters remain", t.mid)
 		}
 		return nil
+	}
+	// u32 仍在不能证明刚才复用或写入的 fw 仍在，尤其要检查拆分的 IPv6 一侧。
+	if want4 != 0 && t.fw4 != want4 || want6 && !t.fw6 {
+		return fmt.Errorf("tc: device %d fw filter changed during update", t.mid)
 	}
 	fw, ip := false, false
 	for _, f := range t.current {

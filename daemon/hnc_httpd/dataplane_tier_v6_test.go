@@ -134,7 +134,7 @@ func TestDataplaneActorSingleWriterAndLockFreeReads(t *testing.T) {
 				return 0, errors.New("unknown")
 			}
 		}
-		h.tuneShaperOnSock = func(fd int, downIdx int, downBps uint64, ifbIdx int, upBps uint64) (int, error) {
+		h.tuneShaperOnSock = func(_ globalShaperProfile, fd int, downIdx int, downBps uint64, ifbIdx int, upBps uint64) (int, error) {
 			cur := inFlight.Add(1)
 			for {
 				prev := maxConcurrent.Load()
@@ -501,7 +501,7 @@ func TestVectorExpressAsymmetric5GUplinkScalingAndZeroUpGuard(t *testing.T) {
 				return 0, errors.New("missing")
 			}
 		}
-		h.tuneShaperOnSock = func(_ int, _ int, _ uint64, _ int, _ uint64) (int, error) { return 2, nil }
+		h.tuneShaperOnSock = func(_ globalShaperProfile, _ int, _ int, _ uint64, _ int, _ uint64) (int, error) { return 2, nil }
 		h.applyBatchOnSock = func(_ int, msgs [][]byte) (int, error) {
 			captured = append([][]byte(nil), msgs...)
 			return len(msgs), nil

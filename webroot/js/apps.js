@@ -374,8 +374,8 @@ function appsRulesEditor(shown) {
   if (!shown && !$('#rules-text')) return '';
   return '<div class="glass' + (S.open.rules ? ' open' : '') + '" id="rules" data-foldkey="rules"' + (shown ? '' : ' hidden') + '><button class="card-h" data-act="fold" data-key="rules">' + gi('blue', 'doc') + '<span class="tx"><div class="t">自定义规则 JSON 编辑器</div><div class="s">导出 / 粘贴导入 / 检查在线规则库更新</div></span>' + ico('chev', 'chev') + '</button>' +
     '<div class="fold"><div><div class="fold-in set-body"><textarea class="textarea" id="rules-text" data-keep spellcheck="false" placeholder="点「导出」读取当前自定义规则 JSON，或由上方「生成规则」自动填入"></textarea>' +
-    '<div class="btns" style="flex-wrap:wrap"><button class="btn sec press" data-act="rules-export">导出当前规则</button><button class="btn pri press" data-act="rules-import">保存并重载</button></div>' +
-    '<div class="btns" style="flex-wrap:wrap"><button class="btn sec press" data-act="rules-update">检查在线更新</button><button class="btn dan press" data-act="rules-reset">恢复内置</button></div><div class="out" id="rules-out" data-keep hidden></div></div></div></div></div>';
+    '<div class="btns" style="flex-wrap:wrap"><button class="btn sec press" data-act="rules-export">导出当前规则</button><button class="btn pri press" data-act="rules-import">保存并请求重载</button></div>' +
+    '<div class="btns" style="flex-wrap:wrap"><button class="btn sec press" data-act="rules-update">检查在线更新</button><button class="btn dan press" data-act="rules-reset">恢复内置</button></div><div class="out" id="rules-out" role="status" data-keep hidden></div></div></div></div></div>';
 }
 
 function appsContent(focused) {

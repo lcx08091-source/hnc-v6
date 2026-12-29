@@ -46,6 +46,7 @@ const (
 
 // ArbiterSnapshot 暴露给 /api/live 与 /api/vector_sync extensions.arbiter 的实时仲裁快照。
 type ArbiterSnapshot struct {
+	rootPrecise         bool     // 仅供此次下发后的根类核验，避免换档时拿新设置核对旧命令。
 	HotspotActive       bool     `json:"hotspot_active"`
 	HotspotIface        string   `json:"hotspot_iface,omitempty"`
 	StaticEnabled       bool     `json:"static_enabled"`
@@ -113,6 +114,7 @@ type RootShaperArbiter struct {
 	// 最近一次计算与实际下发缓存
 	lastSnap        ArbiterSnapshot
 	appliedActive   bool
+	appliedPrecise  bool
 	upDeferred      bool
 	appliedIface    string
 	appliedDownKbps int
@@ -658,6 +660,7 @@ func (a *RootShaperArbiter) ResetForHotspotOff(now time.Time) {
 	a.autorateDown = 0
 	a.autorateUp = 0
 	a.appliedActive = false
+	a.appliedPrecise = false
 	a.upDeferred = false
 	a.appliedIface = ""
 	a.appliedDownKbps = 0
@@ -732,6 +735,9 @@ func (a *RootShaperArbiter) ReplayAfterRestoreErr(now time.Time, iface string) (
 		if err := a.applyArbitratedState(snap, true, false); err != nil {
 			return snap, err
 		}
+		a.mu.Lock()
+		snap.rootPrecise = a.appliedPrecise
+		a.mu.Unlock()
 	}
 	return snap, nil
 }
@@ -764,6 +770,7 @@ func (a *RootShaperArbiter) applyArbitratedState(snap ArbiterSnapshot, force boo
 	prevDown := a.appliedDownKbps
 	prevUp := a.appliedUpKbps
 	prevDeferred := a.upDeferred
+	prevPrecise := a.appliedPrecise
 	hook := a.applyHook
 	notifyFn := a.expressNotifyFn
 	a.mu.Unlock()
@@ -775,22 +782,33 @@ func (a *RootShaperArbiter) applyArbitratedState(snap ArbiterSnapshot, force boo
 		return nil
 	}
 
+	hncDir := ""
+	if a.srv != nil {
+		hncDir = a.srv.hncDir
+	}
+	// 速率未越过防抖阈值时，档位变化也必须能到达实际的整形执行器。
+	if wantActive {
+		profile, err := readGlobalShaperProfile(hncDir)
+		if err != nil {
+			return fmt.Errorf("读取全局整形档位失败: %w", err)
+		}
+		snap.rootPrecise = profile.precise
+	}
 	deadbandDown := int(math.Max(200, float64(prevDown)*arbiterTuneDeadbandRatio))
 	deadbandUp := int(math.Max(150, float64(prevUp)*arbiterTuneDeadbandRatio))
-	changed := force ||
+	rateChanged := force ||
 		strictInitial ||
 		wantActive != prevActive || prevDeferred != deferred || (prevUp > 0) != (snap.EffectiveUpKbps > 0) || (prevDown > 0) != (snap.EffectiveDownKbps > 0) ||
 		(wantActive && prevIface != iface) ||
 		absInt(snap.EffectiveDownKbps-prevDown) >= deadbandDown ||
 		absInt(snap.EffectiveUpKbps-prevUp) >= deadbandUp
 
-	if !changed {
-		return nil
-	}
-
-	hncDir := ""
-	if a.srv != nil {
-		hncDir = a.srv.hncDir
+	if !rateChanged {
+		if !wantActive || prevPrecise == snap.rootPrecise {
+			return nil
+		}
+		// 只改档位。保持阈值内的旧速率，不让细小波动顺带触发设备和特快队列重算。
+		snap.EffectiveDownKbps, snap.EffectiveUpKbps = prevDown, prevUp
 	}
 
 	var applyErr error
@@ -825,6 +843,7 @@ func (a *RootShaperArbiter) applyArbitratedState(snap ArbiterSnapshot, force boo
 
 	a.mu.Lock()
 	a.appliedActive = wantActive
+	a.appliedPrecise = snap.rootPrecise
 	a.upDeferred = deferred
 	if wantActive {
 		a.appliedIface = iface
@@ -838,6 +857,9 @@ func (a *RootShaperArbiter) applyArbitratedState(snap ArbiterSnapshot, force boo
 	a.lastSnap.ApplyTotal = a.applyTotal.Load()
 	a.mu.Unlock()
 
+	if !rateChanged {
+		return nil
+	}
 	// 根速率发生变更时通知 VectorExpress 动态重算同步 1:8010 与默认类 1:9999 保障带宽
 	if notifyFn != nil {
 		notifyFn(snap.EffectiveDownKbps, snap.EffectiveUpKbps)

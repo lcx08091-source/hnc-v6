@@ -46,6 +46,7 @@ type Stats struct {
 	KernelDrops    uint64 `json:"kernel_drops"`
 	DNSEvents      uint64 `json:"dns_events"`
 	TLSEvents      uint64 `json:"tls_events"`
+	QUICHandshakes uint64 `json:"quic_handshakes"` // 本次热点绑定已识别的握手事件，包含在 TLSEvents 内。保留真实零值。
 	FlowEvents     uint64 `json:"flow_events"`
 	IgnoredPackets uint64 `json:"ignored_packets"`
 	ParseErrors    uint64 `json:"parse_errors"`

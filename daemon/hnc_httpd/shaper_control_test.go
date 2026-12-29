@@ -179,7 +179,7 @@ func TestShaperActorBackendAndOwnership(t *testing.T) {
 		h.ifbPathReady = func(int, int) bool { return redirect }
 		h.openSocket = func() (int, error) { return 12, nil }
 		h.closeSocket = func(int) {}
-		h.tuneShaperOnSock = func(_ int, _ int, _ uint64, _ int, _ uint64) (int, error) {
+		h.tuneShaperOnSock = func(_ globalShaperProfile, _ int, _ int, _ uint64, _ int, _ uint64) (int, error) {
 			native++
 			if errNL {
 				return 0, errors.New("netlink unavailable")

@@ -348,8 +348,7 @@ func (s *server) requireMutationN(next http.HandlerFunc, maxBytes int64) http.Ha
 		// v5.11: 与 /api/action 共用 per-身份 60 次/分钟写限流。此前这几个状态
 		// 变更端点(尤其 /api/export —— 每次生成多 MB zip 且从不清理)可被
 		// 已鉴权客户端无限调用, 刷满 /data。
-		if !s.checkWriteRate(writeRateKey(r)) {
-			writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "write rate limited (60/min)"})
+		if !s.checkWriteRate(w, r) {
 			return
 		}
 		if s.rejectExpiredAction(w, r) || !readMutationObject(w, r, maxBytes) || s.rejectExpiredAction(w, r) {

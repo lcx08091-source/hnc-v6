@@ -26,11 +26,12 @@ import (
 )
 
 // rateSample — RateLoop 私有的"上一帧"快照: 字节计数器变化时才前移, ts 记录
-// 上次有变化的时刻 (不是上次采样时刻). 用来跨过 hotspotd 5s 刷新间隔而不掉零.
+// 上次读到变化的时刻。跨过看门狗刷新间隔时保留原样本。
 type rateSample struct {
 	rxBytes   int64
 	txBytes   int64
 	ts        time.Time // 单调时钟, 上次字节有变化的时刻(防 NTP 回拨冻速率)
+	published time.Time // 观察到字节变化的那份设备表的文件时间
 	iface, ip string    // 由看门狗当轮发布的热点接口和主 IPv4 地址
 }
 
@@ -108,8 +109,8 @@ type server struct {
 	// goroutine 刚 Rename 出来、尚未 ReadFile 的 .working → 该批撤销永久
 	// 丢失(marker 已被 rename 走, 60s poll 也补不回)。快路径不取锁。
 	revokeMu sync.Mutex
-	// v6 review fix: data/run 下 JSON 的 mtime+size 缓存, 服务 /api/live 等
-	// 高频轮询端点 (见 jsoncache.go)。命中时零读盘零解析。
+	// /api/live 等高频端点限长读取 data/run 下的 JSON，
+	// 完整内容与解码方式均相同时复用解码结果（见 jsoncache.go）。
 	jsonCache *jsonFileCache
 	// 设备配额 + 分时段限速控制器(limit_policy.go)
 	limitCtl *limitCtl
@@ -141,10 +142,16 @@ func newServer(hncDir string) *server {
 	return s
 }
 
-// checkWriteRate 限每 TokenID 60 写/分钟
-// 返回 true 允许, false 拒绝
-func (s *server) checkWriteRate(key string) bool {
-	return s.writeCounter.CheckAndIncr(key)
+// checkWriteRate 两类写入口共用一次窗口判定。浏览器和本机桥接收到相同的等待秒数。
+func (s *server) checkWriteRate(w http.ResponseWriter, r *http.Request) bool {
+	allowed, retry := s.writeCounter.CheckAndIncr(writeRateKey(r))
+	if !allowed {
+		w.Header().Set("Retry-After", int64ToStr(retry))
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{
+			"ok": false, "error": "write rate limited (60/min)", "retry_after_sec": retry,
+		})
+	}
+	return allowed
 }
 
 func (s *server) handler() http.Handler {
@@ -949,7 +956,7 @@ func (s *server) RateLoop(stop <-chan struct{}) {
 // 速率来自本轮有效的设备计数。文件或单个计数暂时不可读时保留差分基线，
 // 不得将缺失的方向当作零，旧速率仍须按空闲阈值到期。
 func (s *server) sampleRatesOnce() {
-	raw, _, err := s.jsonCache.readSnapshot(filepath.Join(s.hncDir, "data", "devices.json"), true)
+	raw, info, err := s.jsonCache.readSnapshot(filepath.Join(s.hncDir, "data", "devices.json"), true)
 	devices, _ := raw.(map[string]any)
 	now := time.Now()
 	s.rateMu.Lock()
@@ -966,6 +973,11 @@ func (s *server) sampleRatesOnce() {
 		}
 		return
 	}
+	// 前台两秒一次读取，文件迟于一次轮询太久、时间超前时，不用其时间做差。
+	var published time.Time
+	if age := now.Sub(info.ModTime()); age >= 0 && age <= 2500*time.Millisecond {
+		published = info.ModTime()
+	}
 	next := make(map[string]rateSample, len(devices))
 	rates := make(map[string]rateOut, len(devices))
 	for mac, row := range devices {
@@ -980,7 +992,8 @@ func (s *server) sampleRatesOnce() {
 			}
 			continue
 		}
-		sample := rateSample{rxBytes: rx, txBytes: tx, ts: now, iface: asString(dev["iface"]), ip: asString(dev["ip"])}
+		sample := rateSample{rxBytes: rx, txBytes: tx, ts: now, published: published,
+			iface: asString(dev["iface"]), ip: asString(dev["ip"])}
 		next[key], rates[key] = sample, rateOut{}
 		// HNC_STATS 的 IPv4 计数按地址累计，IPv6 再按 MAC 归到该地址。
 		// 已确认换口或换地址时，两份混合累计不再可比，只重建实时速率基线。
@@ -992,10 +1005,19 @@ func (s *server) sampleRatesOnce() {
 			next[key], rates[key] = prev, previousRate(key, prev)
 			continue
 		}
-		// 用单调时钟按实际刷新间隔换算字节/秒。单向计数器复位不抹去另一方向。
+		// 空闲过期、跨代、长间隔保护仍以单调时钟为准。
 		elapsed := now.Sub(prev.ts)
 		if elapsed < 0 || elapsed > 120*time.Second {
 			continue
+		}
+		// 五秒一份计数在两秒轮询下会交替相隔四秒和六秒。同一时钟且
+		// 两份发布都足够新鲜时，用发布间隔换算。时间重复、倒退或校时则用原间隔。
+		if !prev.published.IsZero() && !published.IsZero() {
+			window := published.Sub(prev.published)
+			wall := now.Round(0).Sub(prev.ts.Round(0))
+			if window >= time.Second && window <= 120*time.Second && (wall-elapsed).Abs() <= 100*time.Millisecond {
+				elapsed = window
+			}
 		}
 		rate := func(delta int64) int64 {
 			if delta <= 0 {

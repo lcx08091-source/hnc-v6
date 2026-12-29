@@ -46,9 +46,9 @@
 }
 
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
-:root{--hnc-safe-top:var(--hnc-top-min,0px)}
+:root{--hnc-safe-top:var(--hnc-top-min,0px);--hnc-safe-bottom:0px}
 @supports (padding-top:env(safe-area-inset-top,0px)){
-  :root{--hnc-safe-top:var(--hnc-top-min,env(safe-area-inset-top,0px))}
+  :root{--hnc-safe-top:var(--hnc-top-min,env(safe-area-inset-top,0px));--hnc-safe-bottom:env(safe-area-inset-bottom,0px)}
 }
 @supports (padding-top:max(0px,env(safe-area-inset-top,0px))){
   :root{--hnc-safe-top:max(var(--hnc-top-min,0px),env(safe-area-inset-top,0px))}
@@ -102,10 +102,11 @@ body{background:transparent}
 #bell-update{position:absolute;right:3px;top:3px;width:9px;height:9px;border-radius:50%;background:var(--orange);box-shadow:0 0 0 1px var(--card);pointer-events:none}
 #bell-n:not([hidden])+#bell-update{display:none}
 .hbadge{position:absolute;right:-2px;top:-3px;min-width:17px;height:17px;padding:0 4px;border-radius:12px;color:white;background:var(--red);font:700 10px/17px var(--font);text-align:center}
-.pages{position:relative;flex:1;min-height:0}
+.pages{position:relative;flex:1;min-height:0;--dock-cover:74px}
 .page{position:absolute;inset:0;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;scrollbar-width:none;
- padding:10px max(var(--page-pad),env(safe-area-inset-right)) calc(106px + env(safe-area-inset-bottom)) max(var(--page-pad),env(safe-area-inset-left));
- scroll-padding-block:16px calc(110px + env(safe-area-inset-bottom))}
+ --page-room:calc(var(--dock-cover) + var(--hnc-safe-bottom) + 12px);
+ padding:10px max(var(--page-pad),env(safe-area-inset-right)) var(--page-room) max(var(--page-pad),env(safe-area-inset-left));
+ scroll-padding-block:16px var(--page-room)}
 .page::-webkit-scrollbar,.quick-pills::-webkit-scrollbar{display:none}
 .page:not(.on){pointer-events:none}
 .page:not(.on):not([data-glide]){visibility:hidden}
@@ -257,8 +258,10 @@ input[type=range]{accent-color:var(--ink-brand);width:100%;min-height:32px}
 @media (min-width:900px) {
   .dev-split{grid-template-columns:minmax(0,1fr) minmax(360px,440px);align-items:start}
   .dev-side {
-    position:sticky;top:0;--identity-h:66px;max-height:calc(100vh - var(--hnc-safe-top) - 166px);
-    max-height:calc(100dvh - var(--hnc-safe-top) - 166px);overflow:auto;overscroll-behavior-y:contain;
+    --side-top:max(var(--side-gap,0px),var(--page-cut,0px));
+    position:sticky;top:var(--side-top);--identity-h:66px;
+    max-height:calc(var(--page-height,100vh) - var(--side-top) - var(--page-room));
+    overflow:auto;overscroll-behavior-y:contain;
     scroll-padding-block:calc(var(--identity-h) + 8px) 16px;scrollbar-width:thin;border-radius:var(--r-lg)
   }
 }
@@ -890,25 +893,23 @@ button[disabled],.btn[disabled]{opacity:.45;pointer-events:none}
   visibility:hidden!important;opacity:0!important;pointer-events:none!important;transition:none!important
 }
 :root.ime-open body::after {display:none!important}
-@media (min-width:900px) {
-  /* The keyboard hides the dock. Reserving its space on a short search
-     result pushes the sticky detail header above the visible page. */
-  :root:is([data-layout=focus],[data-layout=fusion])[data-glass=liquid].ime-open #p-devices {
-    padding-bottom:calc(8px + env(safe-area-inset-bottom,0px));
-    scroll-padding-bottom:calc(8px + env(safe-area-inset-bottom,0px))
-  }
-  :root.ime-open #dev-side {
-    max-height:calc(100vh - var(--hnc-safe-top) - 80px);
-    max-height:calc(100dvh - var(--hnc-safe-top) - 80px - env(safe-area-inset-bottom,0px))
-  }
+/* 宿主已缩短布局时底部遮挡为零。安全区只算一次，停在后台的页面保留原滚动范围。 */
+:root.ime-open {
+  --ime-top:max(var(--hnc-safe-top),var(--ime-start,0px));
+  --ime-bottom:max(var(--hnc-safe-bottom),var(--ime-end,0px))
+}
+:root.ime-open:not(.modal-open) .page.on {--page-room:calc(var(--ime-bottom) + 12px)}
+:root.ime-open :is(#sheet,#v6-scalpel-drawer) {
+  bottom:calc(var(--ime-bottom) + 12px);
+  max-height:min(88vh,calc(100% - var(--ime-top) - var(--ime-bottom) - 24px))
 }
 .input-feedback {display:contents}
 :root.ime-open .input-feedback {
-  position:fixed;z-index:94;inset-inline:0;top:calc(var(--hnc-safe-top) + 5px + var(--ime-start,0px));
+  position:fixed;z-index:94;inset-inline:0;top:calc(var(--ime-top) + 5px);
   pointer-events:none;display:flex;flex-direction:column;gap:5px;align-items:center
 }
 :root.ime-open .input-feedback.below {
-  top:auto;bottom:calc(var(--ime-end,0px) + env(safe-area-inset-bottom,0px) + 5px)
+  top:auto;bottom:calc(var(--ime-bottom) + 5px)
 }
 :root.ime-open .input-feedback :is(#undo-pill,#toast) {
   position:relative;top:auto;bottom:auto;left:auto;transform:none!important;transition:none!important

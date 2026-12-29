@@ -19,6 +19,18 @@
     <symbol id="cl-dataplane" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3L4.5 6.2v5.4c0 5.05 3.2 9.55 7.5 10.9 4.3-1.35 7.5-5.85 7.5-10.9V6.2L12 3z" fill="currentColor" fill-opacity=".16"/><path d="M12 3L4.5 6.2v5.4c0 5.05 3.2 9.55 7.5 10.9 4.3-1.35 7.5-5.85 7.5-10.9V6.2L12 3z"/><path d="M7.5 12.2h2.4l1.6-3.2 2.2 6 1.6-2.8h1.9"/></symbol>
   </defs>
 </svg>
+<div class="cl-section" id="release-v6-5-0" data-version="v6.5.0" data-version-code="6050000">
+  <div class="cl-title">v6.5.0 · 设备限速核验与热点稳定性</div>
+  <ul>
+    <li>在设备「网络控制」中核对双向限速。保持传输后再次核验，可查看经过队列的字节增量。</li>
+    <li>共享网络自检分开显示本机路由、热点接口和系统共享状态。连接摘要可就地重试。</li>
+    <li>分析页显示本次热点可识别的 QUIC 握手。规则更新失败时保留上次可用版本。</li>
+    <li>减少列表和表单中的模糊层，改善小屏输入和数字刷新。告警清空前增加确认，写入频繁时提示等待时间。</li>
+    <li>修复设备持续传输时首页速率可能一直为零的问题。</li>
+    <li>修复等长文件改写后读取旧数据的问题，复核双栈地址撤回和同速换档。</li>
+  </ul>
+</div>
+
 <div class="cl-section" id="release-v6-3-0-rc-4" data-version="v6.3.0-rc.4" data-version-code="6029304">
   <div class="cl-title">v6.3.0-rc.4 · Dev 候选版</div>
   <ul>

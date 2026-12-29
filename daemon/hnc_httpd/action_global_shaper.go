@@ -141,14 +141,15 @@ func actionGlobalShaperSet(s *server, p map[string]string) actionResp {
 // 读回时使用仲裁后的目标；只证明 1:1 配置，不把它当作真实吞吐量。
 func (a *RootShaperArbiter) inspectApplied(iface string) (actionResp, error) {
 	a.mu.Lock()
-	d, u, partial := a.appliedDownKbps, a.appliedUpKbps, a.upDeferred
+	snap := ArbiterSnapshot{EffectiveDownKbps: a.appliedDownKbps, EffectiveUpKbps: a.appliedUpKbps, rootPrecise: a.appliedPrecise}
+	partial := a.upDeferred
 	a.mu.Unlock()
 	r := actionResp{OK: true, Status: actionStatusApplied, Detail: "全局整形已下发，暂时无法核验队列", Steps: map[string]string{"down": actionStepApplied, "up": actionStepApplied}}
 	if current := globalShaperIface(a.srv.hncDir); current != iface {
 		return r, errors.New("热点接口在执行时已变化")
 	}
 	if idx, e := resolveIfaceIndexForRestore(iface); e == nil && idx > 0 {
-		mismatch, unavailable := verifyRootShaperReadback(iface, idx, ArbiterSnapshot{EffectiveDownKbps: d, EffectiveUpKbps: u})
+		mismatch, unavailable := verifyRootShaperReadback(iface, idx, snap)
 		if mismatch != nil {
 			return r, mismatch
 		}

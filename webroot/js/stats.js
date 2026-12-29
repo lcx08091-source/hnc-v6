@@ -908,6 +908,16 @@ function dpiL3ProbeRow(pr, hsStandby) {
   var hint = status.hint || '';
   return stRow(title, esc(status.label), status.warning || hint ? 'warn' : '', esc(hint));
 }
+// 仅传入当前仍在采集的热点快照。等待新事件时即使包数仍有效，也不沿用握手数。
+function dpiQuicHtml(st) {
+  var stats = st && st.stats || {}, n = stats.quic_handshakes;
+  var available = st && st.quic_available === true && st.udp_443_visibility === 'partial' &&
+    Number.isSafeInteger(n) && n >= 0 && Number.isSafeInteger(stats.tls_events) && n <= stats.tls_events &&
+    Number.isSafeInteger(stats.packets) && n <= stats.packets;
+  return '<div id="dpi-quic" class="note" style="margin-top:6px">' +
+    (available ? '本次热点会话的 TLS 事件中，识别到 QUIC 握手 <b class="num">' + n + '</b> 次。' : 'QUIC 握手计数暂不可用。') +
+    'UDP 443 仅支持部分观测，无法据此推算总连接数或总流量。</div>';
+}
 function paintDpi(observationOnly) {
   var hero = $('#dpi-hero'); if (!hero) return;
   var r = S.dpi, obs = dpiObservation(), dpiAlive = obs.active, st = dpiAlive ? r.state : null, s = obs.stats;
@@ -958,7 +968,7 @@ function paintDpi(observationOnly) {
     '<div class="grid">' + [['packets', '已抓包', 'var(--blue)'], ['dns_events', 'DNS 事件', 'var(--cyan)'], ['tls_events', 'TLS 事件', 'var(--purple)'], ['kernel_drops', '内核丢包', 'var(--red)']].map(function (x) {
       var sampled = obs.hasStats && Number.isFinite(s[x[0]]) && s[x[0]] >= 0;
       return '<div data-mkey="dpim:' + x[0] + '"><div class="n num">' + (sampled ? fmtN(s[x[0]]) : '—') + '</div><div class="l">' + x[1] + '</div>' + (sampled ? sparkSvg(S.dpiSpark[x[0]], x[2]) : '<svg class="spark-mini" width="100" height="26"></svg>') + '</div>'; }).join('') + '</div>' +
-    (focused ? '' : dpiMethodsHtml()) + '</div>');
+    dpiQuicHtml(st) + (focused ? '' : dpiMethodsHtml()) + '</div>');
   var curHeroCard = $('#dpihero-card', hero);
   if (curHeroCard && curHeroCard.style) {
     Object.keys(savedOptics).forEach(function (vp) {
@@ -991,7 +1001,7 @@ function paintDpi(observationOnly) {
     stRow('健康度', esc(health), ok ? 'ok' : 'warn') + stRow('规则库', fmtDpiRuleVersionHtml(st.l3_rule_version, st.dfp_enabled), '') +
     stRow('识别覆盖', ur && ur.total_bytes ? Math.round((1 - num(ur.ratio)) * 100) + '%' : '—', '', ur && ur.total_bytes ? '已识别 ' + bytes(ur.identified_bytes) + ' / ' + bytes(ur.total_bytes) : '按字节') +
     stRow('去重域名', num(st.unique_sni) + ' SNI · ' + num(st.unique_hostnames) + ' 主机名 · ' + num(st.unique_ja4) + ' 种指纹', '') +
-    (st.evidence_summary && st.evidence_summary.total ? stRow('识别依据统计', num(st.evidence_summary.total) + ' 条', '', Object.keys(st.evidence_summary.by_source || {}).map(function (k) { var zh = { sni: 'TLS域名', dns: 'DNS解析', cname: 'CNAME链', quic: 'QUIC握手', ja4: '协议指纹', fp: '学习指纹', burst: '并发关联', proto: '流量形态', ip: '已知IP' }[k] || k; return esc(zh) + ' ' + esc(st.evidence_summary.by_source[k]); }).join(' · ')) : '') +
+    (st.evidence_summary && st.evidence_summary.total ? stRow('识别依据统计', num(st.evidence_summary.total) + ' 条', '', Object.keys(st.evidence_summary.by_source || {}).map(function (k) { var zh = { sni: 'TLS域名', dns: 'DNS解析', cname: 'CNAME链', quic: 'QUIC 线索', ja4: '协议指纹', fp: '学习指纹', burst: '并发关联', proto: '流量形态', ip: '已知IP' }[k] || k; return esc(zh) + ' ' + esc(st.evidence_summary.by_source[k]); }).join(' · ')) : '') +
     rebindRow +
     (p ? stRow('进程健康', esc(p.status || '—'), /^(ok|healthy)$/i.test(p.status) ? 'ok' : 'warn', p.counts ? 'dpid ' + num(p.counts.hnc_dpid) + ' · httpd ' + num(p.counts.hnc_httpd) + ' · hotspotd ' + num(p.counts.hotspotd) + ' · watchdog ' + num(p.counts.watchdog_main) + ' · launcher ' + num(p.counts.dpid_guard_main) : esc(p.detail || '')) : ''));
   // 五层抓包与流量感知矩阵探测
@@ -1436,9 +1446,37 @@ function ruleTemplate(host) {
       delete ta.dataset.needsMerge;
     });
   }
-  toast('已加入规则模板（' + suf + '），改好 app / category 后点「保存并重载」');
+  toast('已加入规则模板（' + suf + '），改好 app / category 后点「保存并请求重载」');
 }
 function rulesOut(t, cls) { var o = $('#rules-out'); if (!o) return; o.hidden = false; o.textContent = t; o.style.color = cls === 'err' ? 'var(--badge-red)' : ''; }
+// 导入脚本只确认文件与通知。旧脚本缺少通知状态，不能从导出内容或规则版本推断已生效。
+function rulesWriteResult(ta, edit, r, error) {
+  if (!ta.isConnected || ta._rulesEdit !== edit) return;
+  delete ta._rulesEdit;
+  var detail = String((r && r.detail) || (error && error.detail) || '').trim();
+  var marker = /; reload_notification=(sent|skipped|failed); activation=pending$/.exec(detail);
+  var state = marker ? marker[1] : detail === 'ERR: rules saved but reload notification failed' ? 'failed' : '';
+  if (state !== 'failed' && (error || !r || r.ok !== true)) {
+    var missing = edit.reset ? '未确认自定义规则删除结果' : '未确认本次规则保存结果';
+    rulesOut(error ? errText(error) : detail || (r && r.error) || missing, 'err');
+    toast(missing, 'warn');
+    return;
+  }
+  // 回执只对应提交时的草稿，不能清掉等待期间新输入的内容。
+  var changed = ta.value !== edit.draft;
+  if (!changed) {
+    if (edit.reset) { ta.value = ''; delete ta.dataset.exported; }
+    else { if (edit.merged) ta.value = edit.merged; ta.dataset.exported = '1'; }
+    delete ta.dataset.needsMerge;
+    delete ta.dataset.mergeImport;
+  }
+  var notice = state === 'sent' ? '重载通知已发出' : state === 'failed' ? '重载通知失败' :
+    state === 'skipped' ? '未发送重载通知' : '重载通知待确认';
+  var msg = (edit.reset ? '自定义规则已删除' : '自定义规则已保存') + ' · ' + notice + ' · 生效待确认';
+  if (changed) msg += ' · 当前草稿未提交';
+  rulesOut(msg, state === 'failed' ? 'err' : '');
+  toast(msg, state === 'sent' ? '' : 'warn');
+}
 function rulesAct(act) {
   var ta = $('#rules-text');
   if (act === 'rules-export') {
@@ -1452,7 +1490,7 @@ function rulesAct(act) {
     }).catch(function (e) { rulesOut(errText(e), 'err'); });
   }
   if (act === 'rules-import' || act === 'rules-append') {
-    var txt = ta.value.trim(); if (!txt) { toast('先粘贴规则 JSON', 'warn'); return; }
+    var draft = ta.value, txt = draft.trim(); if (!txt) { toast('先粘贴规则 JSON', 'warn'); return; }
     var parsed;
     try { parsed = JSON.parse(txt); } catch (e) { rulesOut('JSON 格式错误：' + e.message, 'err'); return; }
     if (!parsed || !Array.isArray(parsed.rules)) { rulesOut('JSON 缺少顶层 rules 数组', 'err'); return; }
@@ -1465,11 +1503,12 @@ function rulesAct(act) {
     }
     var explicitAppend = act === 'rules-append' || ta.dataset.mergeImport === '1';
     var pendingTplMerge = !explicitAppend && ta.dataset.needsMerge === '1';
-    var desc = explicitAppend
-      ? '将与当前已有自定义规则按 id 追加合并保存（保留既有自定义规则，内置规则不受影响），dpid 随后自动重载。'
-      : '将以编辑器当前内容全量保存自定义规则库（已删除的自定义条目不会复活，内置规则不受影响），dpid 随后自动重载。';
+    var desc = explicitAppend || pendingTplMerge
+      ? '按 id 合并自定义规则，保留已有的其他条目。保存后将请求识别服务重载。'
+      : '用编辑器内容替换自定义规则，内置规则不受影响。保存后将请求识别服务重载。';
     return confirmSheet('保存自定义规则库？', desc, '保存', { safe: true }).then(function (ok) {
       if (!ok) return;
+      var edit = ta._rulesEdit = { draft: draft };
       rulesOut('保存中…');
       var prep = pendingTplMerge
         ? api.getSafe('/api/dpi_rules', null, null).then(function (r0) {
@@ -1477,26 +1516,27 @@ function rulesAct(act) {
               var finObj = mergeCustomDpiRules(r0.rules, parsed);
               var finTxt = JSON.stringify(finObj, null, 2);
               if (finTxt.length > 512 * 1024) throw new Error('合并后超过 512 KB');
-              if (ta && ta.isConnected) { ta.value = finTxt; ta.dataset.exported = '1'; delete ta.dataset.needsMerge; }
+              edit.merged = finTxt;
               return { txt: finTxt, merge: false };
             }
             return { txt: txt, merge: true };
           })
         : Promise.resolve({ txt: txt, merge: explicitAppend });
       return prep.then(function (payload) {
+        if (ta._rulesEdit !== edit) return;
         return api.post('/api/dpi_rules', { rules: payload.txt, merge: payload.merge }, { timeout: 30000, maxTime: 28 });
-      }).then(function (r) {
-        if (r.ok === false) throw new Error(r.error || '导入失败');
-        if (ta && ta.isConnected) { ta.dataset.exported = '1'; delete ta.dataset.needsMerge; delete ta.dataset.mergeImport; }
-        rulesOut(r.detail || '已保存');
-        toast('规则库已保存并重载');
-      }).catch(function (e) { rulesOut(errText(e), 'err'); });
+      }).then(function (r) { rulesWriteResult(ta, edit, r); },
+        function (e) { rulesWriteResult(ta, edit, e && e.body, e); });
     });
   }
   if (act === 'rules-reset') {
-    return confirmSheet('恢复内置规则库？', '删除自定义规则，回到模块自带的规则库。', '恢复').then(function (ok) {
+    return confirmSheet('恢复内置规则库？', '删除自定义规则后，将请求识别服务重载。', '恢复').then(function (ok) {
       if (!ok) return;
-      api.action('dpi_rules_reset', {}, { timeout: 30000, maxTime: 28 }).then(function (r) { rulesOut(r.detail || '已恢复内置'); ta.value = ''; delete ta.dataset.exported; delete ta.dataset.needsMerge; toast('已恢复内置规则库'); }).catch(function (e) { rulesOut(errText(e), 'err'); });
+      var edit = ta._rulesEdit = { draft: ta.value, reset: true };
+      rulesOut('删除中…');
+      return api.action('dpi_rules_reset', {}, { timeout: 30000, maxTime: 28 })
+        .then(function (r) { rulesWriteResult(ta, edit, r); },
+          function (e) { rulesWriteResult(ta, edit, e && e.body, e); });
     });
   }
   if (act === 'rules-update') {

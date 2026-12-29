@@ -5,7 +5,6 @@ import (
 	"path/filepath"
 	"reflect"
 	"testing"
-	"time"
 )
 
 func TestJSONFileCacheHitAndInvalidate(t *testing.T) {
@@ -36,24 +35,17 @@ func TestJSONFileCacheHitAndInvalidate(t *testing.T) {
 		t.Fatalf("cache miss on unchanged file")
 	}
 
-	// mtime 变化后必须重新读。
-	time.Sleep(10 * time.Millisecond) // 确保时间戳可区分
+	// 等长覆盖后首次读取就要得到新值，不能依赖时间戳推进。
 	if err := os.WriteFile(path, []byte(`{"v":2}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	// Windows/部分文件系统 mtime 粒度问题兜底: 若仍命中, 再等等重试一次。
-	var v3 interface{}
-	for i := 0; i < 3; i++ {
-		v3, err = c.read(path)
-		if err != nil {
-			t.Fatalf("third read: %v", err)
-		}
-		if m, _ := v3.(map[string]interface{}); m["v"].(float64) == 2 {
-			return
-		}
-		time.Sleep(20 * time.Millisecond)
+	v3, err := c.read(path)
+	if err != nil {
+		t.Fatalf("third read: %v", err)
 	}
-	t.Fatalf("stale cache after file change: %v", v3)
+	if m, _ := v3.(map[string]interface{}); m["v"].(float64) != 2 {
+		t.Fatalf("stale cache after file change: %v", v3)
+	}
 }
 
 func TestJSONFileCacheMissingFile(t *testing.T) {
@@ -74,7 +66,6 @@ func TestJSONFileCacheBadJSONNotCached(t *testing.T) {
 	if _, err := c.read(path); err == nil {
 		t.Fatal("expected parse error for invalid JSON")
 	}
-	time.Sleep(10 * time.Millisecond)
 	if err := os.WriteFile(path, []byte(`{"ok":true}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -117,4 +108,3 @@ func TestJsonCacheRC2DeleteEvictsMemory(t *testing.T) {
 		t.Fatal("deleted file entry must be evicted from jsonFileCache memory")
 	}
 }
-

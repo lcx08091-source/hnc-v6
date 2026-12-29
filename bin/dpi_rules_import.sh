@@ -234,10 +234,19 @@ merge_rules_json(){
   }' "$_old" "$_new"
 }
 
-rebind_dpi(){
-  if [ "${HNC_DPI_RULES_NO_REBIND:-0}" = "1" ]; then return 0; fi
-  sh "$HNC_DIR/bin/dpi_rebind.sh" --rules-reload >/dev/null ||
-    fail "rules saved but reload notification failed"
+# HTTP 接口转发末行。现有通道只确认写入重载通知，无法确认进程已采用本次规则。
+report_rules_change(){
+  if [ "${HNC_DPI_RULES_NO_REBIND:-0}" = "1" ]; then
+    _notification=skipped
+  elif sh "$HNC_DIR/bin/dpi_rebind.sh" --rules-reload >/dev/null; then
+    _notification=sent
+  else
+    _notification=failed
+  fi
+  _result="$1; reload_notification=$_notification; activation=pending"
+  write_state_note "$_result"
+  [ "$_notification" != failed ] || fail "$_result"
+  echo "ok: $_result"
 }
 
 MERGE_MODE=0
@@ -251,10 +260,8 @@ case "${1:-}" in
     ;;
   --reset)
     rm -f "$DST" 2>/dev/null || fail "cannot remove custom rules"
-    write_state_note "user-imported rules removed; curated rules active"
     log "reset custom rules"
-    rebind_dpi
-    echo "ok: user-imported DPI rules removed; curated rules active"
+    report_rules_change "user-imported DPI rules removed"
     exit 0
     ;;
   --merge)
@@ -319,13 +326,9 @@ else
 fi
 chmod 644 "$DST" 2>/dev/null || true
 if [ "$MERGE_MODE" = "1" ]; then
-  write_state_note "user rules merged into dpi_rules.d/99-user-custom.json"
   log "merged custom rules into $DST"
-  rebind_dpi
-  echo "ok: merged DPI rules into $DST (by id, existing rules preserved)"
+  report_rules_change "merged DPI rules into $DST (by id, existing rules preserved)"
 else
-  write_state_note "user rules imported as dpi_rules.d/99-user-custom.json"
   log "imported custom rules to $DST"
-  rebind_dpi
-  echo "ok: imported DPI rules to $DST (user subset, merged last by dpid)"
+  report_rules_change "imported DPI rules to $DST"
 fi

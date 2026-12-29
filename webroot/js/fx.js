@@ -221,47 +221,45 @@ function setReading(el, value) {
 var _scrollBusyUntil = 0;
 function tween(el, to, dec) {
   if (!el) return;
-  function scrolling(t) {
-    return t < Math.max(_scrollBusyUntil, (typeof S !== 'undefined' && S && S.scrollBusyUntil) || 0);
+  function allowed(t) {
+    var busy = Math.max(_scrollBusyUntil, (typeof S !== 'undefined' && S && S.scrollBusyUntil) || 0);
+    return t >= busy && !(typeof PERF !== 'undefined' && PERF.low) &&
+      (typeof fxOn === 'function' ? fxOn('num') : motionOn());
   }
-  if (el._twRaf) { cancelAnimationFrame(el._twRaf); el._twRaf = 0; }
-  var t0 = performance.now();
-  if (scrolling(t0)) { setReading(el, to.toFixed(dec)); return; }
-  var numOn = typeof fxOn !== 'function' || fxOn('num');
-  var tp = themePhys();
+  // 只合并仍在播放且显示精度相同的目标。滚动和动效降级必须先截停旧帧。
+  var t0 = performance.now(), target = to.toFixed(dec), animate = allowed(t0);
+  if (el._twRaf) {
+    if (animate && el.isConnected !== false && el._twTarget === target) return;
+    cancelAnimationFrame(el._twRaf);
+    el._twRaf = 0;
+  }
+  if (el.isConnected === false) return;
   var from = parseFloat(el.textContent) || 0;
-  var dur = motionOn() && numOn && !(typeof PERF !== 'undefined' && PERF.low) ? tp.numDur / (typeof motionParams === 'undefined' ? 1 : motionParams.speed) : 0;
-  if (!dur || Math.abs(to - from) < Math.pow(10, -dec)) {
-    setReading(el, to.toFixed(dec));
+  if (!animate || Math.abs(to - from) < Math.pow(10, -dec)) {
+    setReading(el, target);
     return;
   }
-  if (tp.numSteps > 0) {
-    // Cyber 战术终端阶梯跳变 + 冰蓝微闪指示
-    if (el.classList) {
-      el.classList.add('cy-num-tick');
-      clearTimeout(el._cyTickT);
-      el._cyTickT = setTimeout(function () { el.classList.remove('cy-num-tick'); }, 160);
-    }
-    var lastStep = -1;
-    (function stepCy(t) {
-      var k = scrolling(t) ? 1 : clamp((t - t0) / dur, 0, 1);
-      var qk = k >= 1 ? 1 : Math.floor(k * tp.numSteps) / tp.numSteps;
-      if (qk !== lastStep) {
-        lastStep = qk;
-        var e = 1 - Math.pow(1 - qk, 2);
-        setReading(el, (k === 1 ? to : from + (to - from) * e).toFixed(dec));
-      }
-      if (k < 1) el._twRaf = requestAnimationFrame(stepCy);
-      else el._twRaf = 0;
-    })(t0);
-    return;
+  var tp = themePhys(), dur = tp.numDur / (typeof motionParams === 'undefined' ? 1 : motionParams.speed);
+  if (!dur) { setReading(el, target); return; }
+  el._twTarget = target;
+  if (tp.numSteps > 0 && el.classList) {
+    el.classList.add('cy-num-tick');
+    clearTimeout(el._cyTickT);
+    el._cyTickT = setTimeout(function () { el.classList.remove('cy-num-tick'); }, 160);
   }
-  var pwr = tp.mode === 'liquid' ? 5 : tp.mode === 'frosted' ? 4 : 3;
+  // 赛博主题量化进度，其余主题连续移动，两者共用中断和收尾逻辑。
+  var lastStep = -1, pwr = tp.numSteps > 0 ? 2 : tp.mode === 'liquid' ? 5 : tp.mode === 'frosted' ? 4 : 3;
   (function step(t) {
-    var k = scrolling(t) ? 1 : clamp((t - t0) / dur, 0, 1), e = 1 - Math.pow(1 - k, pwr);
-    setReading(el, (k === 1 ? to : from + (to - from) * e).toFixed(dec));
-    if (k < 1) el._twRaf = requestAnimationFrame(step);
-    else el._twRaf = 0;
+    el._twRaf = 0;
+    if (el.isConnected === false) return;
+    if (t - t0 >= dur || !allowed(t)) { setReading(el, target); return; }
+    var k = Math.max(0, (t - t0) / dur);
+    if (tp.numSteps > 0) k = Math.floor(k * tp.numSteps) / tp.numSteps;
+    if (k !== lastStep) {
+      lastStep = k;
+      setReading(el, (from + (to - from) * (1 - Math.pow(1 - k, pwr))).toFixed(dec));
+    }
+    el._twRaf = requestAnimationFrame(step);
   })(t0);
 }
 
@@ -922,8 +920,12 @@ document.addEventListener('scroll', function (e) {
       !window.addEventListener || !window.requestAnimationFrame) return;
   var root = document.documentElement, vv = window.visualViewport;
   var vk = window.navigator && window.navigator.virtualKeyboard;
+  var pages = document.getElementById('pages'), dock = document.getElementById('tabbar');
+  var devices = document.getElementById('p-devices');
+  if (!pages || !dock || !devices) return;
   var feedback = document.querySelector('.input-feedback');
   var coarse = window.matchMedia && window.matchMedia('(pointer: coarse)');
+  var scrollHost = '#sheet-body, #v6-scalpel-body, #dev-side, .page';
   var frame = 0, tracking = false, shrunk = false, hidden = false;
   var width = window.innerWidth, baseline = height();
 
@@ -939,64 +941,94 @@ document.addEventListener('scroll', function (e) {
     if (hidden === on) return;
     hidden = on;
     root.classList.toggle('ime-open', on);
-    if (!on && feedback) {
-      feedback.classList.remove('below');
-      feedback.style.removeProperty('--ime-start');
-      feedback.style.removeProperty('--ime-end');
-    }
+    if (!on && feedback) feedback.classList.remove('below');
   }
-  function reveal(el, bottom) {
-    var host = el.closest('#sheet-body, #dev-side, .page');
+  function pixels(node, key, value) {
+    var px = value > 0 ? Math.ceil(value) + 'px' : '';
+    if (node.style.getPropertyValue(key) !== px) node.style.setProperty(key, px);
+  }
+  function reveal(el, start, bottom) {
+    var host = el.closest(scrollHost);
     if (!host) return;
-    var rect = el.getBoundingClientRect(), area = host.getBoundingClientRect();
-    var head = host.id === 'sheet-body' ? null : document.querySelector('.header');
-    var top = Math.max(area.top, vv && vv.offsetTop || 0, head ? head.getBoundingClientRect().bottom : 0) + 16;
+    var field = el.closest('.box,.search,.fd-search,.lgd-search-mini,.roster-search label') || el;
+    var rect = field.getBoundingClientRect(), area = host.getBoundingClientRect();
+    var top = Math.max(area.top, start), limit = Math.min(area.bottom, bottom);
     if (host.id === 'dev-side') {
       var label = host.querySelector('.side-head');
-      if (label) top = Math.max(top, label.getBoundingClientRect().bottom + 6);
+      if (label) top = Math.max(top, label.getBoundingClientRect().bottom);
     }
-    var limit = Math.min(area.bottom, bottom) - 18;
-    if (limit <= top) return;
+    if (limit <= top || (!hidden && (rect.bottom <= top || rect.top >= limit))) return;
+    // 优先露出完整控件。余量足够时，把同一表单末行的应用或保存按钮一起带入视区。
+    if (rect.height > limit - top) rect = el.getBoundingClientRect();
+    var end = rect.bottom;
+    var form = el.closest('.set-body,.ctrl,.dfold-in');
+    var action = form && form.querySelector(':scope > .btn.pri, :scope > .btns > .btn.pri');
+    if (action) {
+      var button = action.getBoundingClientRect();
+      if (button.height && button.bottom - rect.top + 2 <= limit - top) end = Math.max(end, button.bottom);
+    }
+    var margin = Math.max(0, Math.min(12, (limit - top - (end - rect.top)) / 2));
+    top += margin;
+    limit -= margin;
     // 搜索后还要看见首条结果。横屏高度不足时，仍以完整露出输入框为先。
     if (el.id === 'q' || el.id === 'app-q') {
       limit = Math.min(limit, Math.max(top + rect.height, limit - (el.id === 'q' ? 168 : 126)));
     }
-    var delta = rect.bottom > limit ? rect.bottom - limit : Math.min(0, rect.top - top);
+    var delta = end > limit ? end - limit : Math.min(0, rect.top - top);
+    var before = host.scrollTop;
     if (Math.abs(delta) >= 1) host.scrollTop += delta;
-    if (feedback) {
-      var start = vv && vv.offsetTop || 0;
-      feedback.classList.toggle('below', (rect.top + rect.bottom) / 2 - delta < (start + bottom) / 2);
-      feedback.style.setProperty('--ime-start', start + 'px');
-      feedback.style.setProperty('--ime-end', Math.max(0, window.innerHeight - bottom) + 'px');
+    if (hidden && feedback) {
+      var center = (rect.top + rect.bottom) / 2 - (host.scrollTop - before);
+      feedback.classList.toggle('below', center < (start + bottom) / 2);
     }
   }
   function sync() {
     frame = 0;
-    var el = document.activeElement, h = height();
-    if (!editor(el)) {
+    var el = document.activeElement, active = editor(el), h = height(), wasShrunk = shrunk, atEnd;
+    var box = vk && vk.boundingRect;
+    var overlay = box && box.height > 0 && box.top > 0 && box.top < window.innerHeight;
+    if (!active) {
       tracking = shrunk = false;
       width = window.innerWidth;
       baseline = h;
       hide(false);
-      return;
-    }
-    if (Math.abs(width - window.innerWidth) > 40) {
+    } else if (Math.abs(width - window.innerWidth) > 40) {
       // 横竖切换后，宿主可能直接给出扣掉键盘的高度。保留本次编辑和原屏幕的短边/长边。
       var turned = Math.abs(window.innerWidth - baseline) < Math.max(100, baseline * .18);
       baseline = turned ? Math.max(width, h) : h;
       width = window.innerWidth;
     }
-    var box = vk && vk.boundingRect, overlay = box && box.height > 0;
-    if (vv && vv.scale > 1.05 && !overlay) return;
-    if (!tracking && !overlay) return;
-    if (overlay || baseline - h > Math.max(80, baseline * .15)) {
-      shrunk = true;
-      hide(true);
-      reveal(el, overlay ? box.top : (vv && vv.offsetTop || 0) + h);
-    } else if (shrunk && h >= baseline - 48) {
-      // 系统返回键通常只收键盘，输入框依旧有焦点。
-      shrunk = false;
-      hide(false);
+    if (active && vv && vv.scale > 1.05 && !overlay) return;
+    if (active && (tracking || overlay || shrunk)) {
+      if (overlay || baseline - h > Math.max(80, baseline * .15)) {
+        shrunk = true;
+        hide(true);
+      } else if (shrunk && h >= baseline - 48) {
+        // 系统返回键通常只收键盘，输入框依旧有焦点。
+        var host = el.closest(scrollHost);
+        if (host && host.scrollTop > 0 && host.scrollTop + host.clientHeight >= host.scrollHeight - 1) atEnd = host;
+        shrunk = false;
+        hide(false);
+      }
+    }
+    // 坐标都相对布局视口。可视区平移不等于下方被遮住，两种键盘信号同时到达时取交集。
+    var start = hidden && vv ? Math.max(0, vv.offsetTop || 0) : 0;
+    var bottom = Math.min(window.innerHeight, start + h, overlay ? box.top : Infinity);
+    var area = pages.getBoundingClientRect(), nav = dock.getBoundingClientRect();
+    // 宽屏侧栏从滚动容器的内容起点停靠，不能把页首内边距再分给侧栏。
+    var style = getComputedStyle(devices), contentTop = area.top + (parseFloat(style.paddingTop) || 0);
+    // 底部安全区可能单独更新而不触发 resize，留给 CSS 实时相加。
+    var safe = parseFloat(style.getPropertyValue('--hnc-safe-bottom')) || 0;
+    pixels(pages, '--dock-cover', area.bottom - nav.top - safe);
+    pixels(devices, '--page-height', area.bottom - contentTop);
+    pixels(devices, '--page-cut', start && devices.contains(el) ? start - contentTop : 0);
+    pixels(root, '--ime-start', start);
+    pixels(root, '--ime-end', hidden ? window.innerHeight - bottom : 0);
+    // 横屏可视区若曾向下平移，导航回来时有可能比键盘多占一截。保持已滚到底的末行可见。
+    if (atEnd) atEnd.scrollTop = atEnd.scrollHeight;
+    else if (active && (shrunk || wasShrunk)) {
+      if (!hidden && pages.contains(el)) bottom = Math.min(bottom, nav.top);
+      reveal(el, start, bottom);
     }
   }
   function schedule() {
@@ -1017,8 +1049,17 @@ document.addEventListener('scroll', function (e) {
   }, true);
   window.addEventListener('resize', schedule);
   window.addEventListener('pageshow', schedule);
-  if (vv && vv.addEventListener) vv.addEventListener('resize', schedule);
+  if (vv && vv.addEventListener) {
+    vv.addEventListener('resize', schedule);
+    vv.addEventListener('scroll', schedule);
+  }
   if (vk && vk.addEventListener) vk.addEventListener('geometrychange', schedule);
+  if (typeof ResizeObserver === 'function') {
+    var observer = new ResizeObserver(schedule);
+    observer.observe(pages);
+    observer.observe(dock);
+  }
+  schedule();
 })();
 
 applyTheme();

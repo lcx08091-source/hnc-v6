@@ -51,10 +51,12 @@ func (s *server) apiDPIState(w http.ResponseWriter, r *http.Request) {
 	raw, err := s.jsonCache.read(path)
 	state := s.observeDPI(raw, time.Now())
 	response := map[string]interface{}{
-		"available":         false,
-		"capture_available": state["capture_available"],
-		"capture_status":    state["capture_status"],
-		"capture_reason":    state["capture_reason"],
+		"available":          false,
+		"capture_available":  state["capture_available"],
+		"capture_status":     state["capture_status"],
+		"capture_reason":     state["capture_reason"],
+		"quic_available":     state["quic_available"],
+		"udp_443_visibility": state["udp_443_visibility"],
 	}
 	_, legacyClients := state["clients"].(map[string]interface{})
 	if mode, _ := state["mode"].(string); err != nil || mode == "" && !legacyClients {

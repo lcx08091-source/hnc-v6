@@ -125,6 +125,7 @@
   --transmit:saturate(var(--glass-sat,1.08)) brightness(var(--glass-light,1));
   --regular:blur(calc(4px + var(--microblur,1.6px))) var(--transmit);
   --lip:inset 0 .65px .45px rgba(255,255,255,.23),inset 0 -.7px .6px rgb(var(--depth)/.11);
+  --data-shadow:0 2px 6px -3px rgb(var(--depth)/var(--elevation));
   --data:rgb(var(--glass-rgb)/min(.96,calc(var(--density) + .285 * var(--glass-opacity,1))))
 }
 [data-glass=liquid] .glass {border:0;background:var(--lg-paper,var(--data))}
@@ -135,24 +136,28 @@
   color:var(--lg-control-ink);background:var(--edit-fill,var(--lg-control));box-shadow:var(--lip),var(--shadow)
 }
 [data-glass=liquid] .top-tools .hbtn {color:inherit}
-/* Optical state controls sampling only. Keep the same ink and tint with
-   WebGL, while scrolling, on a context loss and in lightweight mode. */
+/* 数据区保留折射窗口，浏览器回退时靠底色分层。筛选项和表单不再各自取样。 */
+[data-glass=liquid] :is(.device-actions,.page .search,.device-query .dd-btn,.quick-pills) {
+  box-shadow:var(--lip),var(--data-shadow)
+}
 [data-glass=liquid] :where(.ahero,.app-cat-card,#v6-hero-card,.pu,.tool-rack,.scard-stack).glass {
   background:var(--lg-paper,var(--edit-fill,var(--reading)))
 }
-[data-glass=liquid]:where(:not([data-lg-scope=controls],.lowfx,[data-optics-lite])) :where(#dev-list,#dev-side,.app-cat-card,#v6-hero-card,.pu,.tool-rack,.scard-stack):not([data-refract]) {
+[data-glass=liquid] :where(.app-cat-card,.pu,.tool-rack,.scard-stack).glass {box-shadow:var(--data-shadow)}
+[data-glass=liquid]:where(:not([data-lg-scope=controls],.lowfx,[data-optics-lite])) :where(#v6-hero-card):not([data-refract]) {
   -webkit-backdrop-filter:var(--edit-micro,var(--native-reading));backdrop-filter:var(--edit-micro,var(--native-reading))
 }
 [data-glass=liquid]:where(:not([data-lg-scope=controls])) :where(.net-overview,.ahero):not([data-refract]),
 [data-glass=liquid]:where([data-layout=fusion]) :where(.net-overview,.fd-hero):not([data-refract]),
-[data-glass=liquid] :where(.top-tools,.sample,.search,.device-query .dd-btn,.quick-pills,.device-actions,.seg:not(.small)):not([data-refract]) {
+[data-glass=liquid] :where(.top-tools,.sample):not([data-refract]) {
   -webkit-backdrop-filter:var(--edit-micro,var(--native-control));backdrop-filter:var(--edit-micro,var(--native-control))
 }
 [data-glass=liquid] :is(.sheet,.v6-drawer,.dd-menu,.toast,.undo-pill) {
   -webkit-backdrop-filter:var(--regular);backdrop-filter:var(--regular)
 }
 [data-glass=liquid] .glass :is(.glass,.seg,.chip) {box-shadow:none}
-:root.lowfx[data-glass=liquid] :is(.glass,.fd-hero,.top-tools,.sample,.seg,.sheet,.search,.dd-menu,.toast,.quick-pills) {
+:root.lowfx[data-glass=liquid] #dev-list,
+:root.lowfx[data-glass=liquid] :is(.glass,.fd-hero,.top-tools,.sample,.seg,.sheet,.search,.dd-menu,.toast,.quick-pills,.device-actions,.dd-btn,.counters) {
   background:var(--card-solid);backdrop-filter:none;-webkit-backdrop-filter:none
 }
 [data-glass=liquid] .num {font-family:var(--lg-digits);letter-spacing:-.012em;font-variant-numeric:tabular-nums}
@@ -256,7 +261,7 @@
   display:block;position:absolute;inset:0;z-index:-1;border-radius:inherit;pointer-events:none
 }
 [data-glass=liquid] .quick-pills .qpill.on:after{content:none}
-[data-glass=liquid] #dev-list:not(:empty) {gap:0;background:var(--lg-paper,var(--reading));border-radius:var(--r-lg);box-shadow:var(--shadow)}
+[data-glass=liquid] #dev-list:not(:empty) {gap:0;background:var(--lg-paper,var(--data));border-radius:var(--r-lg);box-shadow:var(--data-shadow)}
 [data-glass=liquid] #dev-list .dev {background:none;box-shadow:none;border-radius:0;border:0}
 [data-glass=liquid] #dev-list .dev:first-child {border-radius:var(--r-lg) var(--r-lg) 0 0}
 [data-glass=liquid] #dev-list .dev:last-child {border-bottom-left-radius:var(--r-lg);border-bottom-right-radius:var(--r-lg)}
@@ -445,13 +450,19 @@
 [data-glass=liquid] .cc-tile .cc-orb {--mark:var(--text-3);border-radius:50%}
 [data-glass=liquid] .cc-tile.on .cc-orb {--mark:var(--orb-tone)}
 [data-glass=liquid] .v6-hero .cc-tile {padding:10px}
-[data-glass=liquid] .counter{padding-block:15px;border-radius:calc(var(--r-lg)*.73);background:var(--reading);backdrop-filter:var(--lg-surface-filter,var(--micro));-webkit-backdrop-filter:var(--lg-surface-filter,var(--micro))}
+/* 四项共用一层底色，切换范围或数字变化都不拆分图层。 */
+[data-glass=liquid] .counters {
+  gap:0;padding-block:15px;background:var(--lg-summary,var(--data));
+  border-radius:var(--panel-radius);box-shadow:var(--data-shadow)
+}
+[data-glass=liquid] .counter {padding-block:0;background:none;box-shadow:none;border-radius:0}
+[data-glass=liquid] .counter+.counter {border-inline-start:1px solid var(--lg-rule,var(--divider))}
 [data-glass=liquid] .counter .n {font-weight:600;font-size:29px}
 [data-glass=liquid] .counter .l {font-weight:500;color:var(--text-2)}
 [data-glass=liquid] .pu {padding:17px 18px}
 [data-glass=liquid] .hbar i {border-radius:9px}
 [data-glass=liquid] .tool-rack button:not([hidden]) {min-height:56px}
-[data-glass=liquid] .scard-stack {border-radius:var(--r-lg);box-shadow:var(--shadow)}
+[data-glass=liquid] .scard-stack {border-radius:var(--r-lg)}
 /* Keep preset swatches legible as the pane behind them changes density.
    Follow the recipe and global opacity without a second tint animation. */
 [data-glass=liquid][data-lg-scope=full] [data-foldkey=scard-look] {
@@ -460,7 +471,7 @@
 [data-glass=liquid] .scard-stack>.scard{background:none;box-shadow:none;border-radius:0}
 [data-glass=liquid] .scard-h>.gi {color:var(--ink-brand)}
 [data-glass=liquid] .set-lv-hd {font-size:17px}
-[data-glass=liquid] .scard-stack .scard-h {padding-block:15px}
+[data-glass=liquid] .scard-stack .scard-h {padding-block:13px}
 [data-glass=liquid] .row .t {font-weight:600}
 [data-glass=liquid] #gops {
   background:rgb(var(--glass-rgb)/clamp(.74,calc(.67 + var(--tone-delta) + var(--lg-filter-lift,.09)),.94));
@@ -532,12 +543,17 @@
 [data-glass=liquid][data-lg-scope=full][data-theme] .page .box:focus-within {
   border-color:var(--ink-brand);background:var(--card-solid)
 }
+/* 搜索框内部没有原生轮廓。行和分段控件用内描边，避免被圆角和横向滚动区裁切。 */
+[data-glass=liquid] :is(.search,.scard-rows .box):focus-within,
+[data-glass=liquid] :is(.seg button,.qpill,.dev-h,.scard-h,.tool-rack button,.device-actions button):focus-visible {
+  outline:2px solid var(--ink-brand);outline-offset:-2px
+}
 [data-glass=liquid] .btn {height:auto;min-height:40px;font-size:13px;font-weight:620;padding:9px 14px;white-space:normal;line-height:1.4;text-align:center}
 [data-glass=liquid] :is(.btn.pri,.chip.on) {background:var(--ink-brand);color:var(--sheet-on);border-color:transparent}
 [data-glass=liquid] .btn.sec {background:var(--input);color:var(--ink-brand);border:0}
 [data-glass=liquid] .seg {
-  background:var(--edit-fill,var(--lg-control,var(--reading)));border:0;border-radius:35px;
-  box-shadow:var(--lip),var(--shadow)
+  background:var(--edit-fill,var(--lg-control));border:0;border-radius:35px;
+  box-shadow:var(--lip),var(--data-shadow)
 }
 [data-glass=liquid] :is(.glass .seg,.seg.small,.sheet .seg) {
   background:var(--input);box-shadow:none;
@@ -671,14 +687,6 @@
 [data-glass=liquid] .skel{border:0;background:var(--card)}
 [data-glass=liquid] .banner {border:0;border-radius:var(--r-md);box-shadow:var(--shadow)}
 
-/* Section titles and their data form a single surface. The gaps below
-   are the existing grid row gaps, cancelled only for an adjacent pair. */
-[data-glass=liquid][data-lg-scope=controls] .counters {
-  gap:0;padding-block:15px;background:var(--lg-summary);
-  border-radius:var(--panel-radius);box-shadow:var(--shadow)
-}
-[data-glass=liquid][data-lg-scope=controls] .counter {padding-block:0;background:none;box-shadow:none;border-radius:0}
-[data-glass=liquid][data-lg-scope=controls] .counter+.counter {border-inline-start:1px solid var(--lg-rule)}
 [data-glass=liquid][data-lg-scope=controls] .counter .n {font-weight:650;letter-spacing:-.03em}
 [data-glass=liquid] #pu-dev-rank .hbar-btn {
   grid-template-columns:minmax(128px,28%) minmax(0,1fr) auto;border-radius:0;min-height:44px
@@ -699,7 +707,7 @@
   background:var(--lg-paper);color:var(--lg-info);padding:12px 16px;border-radius:var(--r-md)
 }
 [data-glass=liquid] .set-top-meta .linkish {
-  background:var(--edit-fill,var(--lg-control));color:var(--lg-control-ink);box-shadow:var(--lip),var(--shadow);border-radius:28px;padding-inline:12px
+  background:var(--edit-fill,var(--lg-control));color:var(--lg-control-ink);box-shadow:var(--lip),var(--data-shadow);border-radius:28px;padding-inline:12px
 }
 [data-glass=liquid][data-lg-scope=controls] .set-lv-sec {
   gap:0;background:var(--lg-paper);border-radius:var(--panel-radius)
@@ -714,7 +722,6 @@
 [data-glass=liquid][data-lg-scope=controls] .subview>div.sec+.glass {
   border-top-left-radius:0;border-top-right-radius:0;box-shadow:none
 }
-[data-glass=liquid][data-lg-scope=controls] .scard-stack .scard-h {padding-block:13px}
 [data-glass=liquid] .scard-h small {white-space:normal;overflow-wrap:anywhere}
 [data-glass=liquid] .pu-sim-act {
   color:var(--ink-brand);background:var(--lg-inset,var(--input));border:0;font-size:12px;min-height:32px;padding:4px 10px
@@ -827,28 +834,30 @@
  [data-glass=liquid] .dev-split{grid-template-columns:minmax(0,1fr) minmax(380px,44%)}
  [data-glass=liquid] .ahero .stats{grid-template-columns:repeat(4,1fr)}
  [data-glass=liquid][data-lg-scope=controls] .ahero .stats>div:nth-child(5){padding-left:16px;border-inline-start:1px solid var(--lg-rule)}
- [data-glass=liquid] .dev-split .dev-side{top:16px}
+ [data-glass=liquid] .dev-split .dev-side{--side-gap:16px}
+ /* 宽屏右栏不在折射窗口内，只在表单最外层保留原来的玻璃。 */
+ [data-glass=liquid][data-lg-scope=full][data-layout=standard]:not(.lowfx,[data-optics-lite]) .cols>.scard-stack+.scard-stack:not([data-refract]) {
+   -webkit-backdrop-filter:var(--edit-micro,var(--native-reading));backdrop-filter:var(--edit-micro,var(--native-reading))
+ }
  /* The window is fixed to the visible editor. Sampling the scrolling
     body instead would let its bottom lip move underneath the buttons. */
  [data-glass=liquid][data-lg-scope=full] #dev-side {
-   background:var(--data);box-shadow:var(--shadow)
+   background:var(--data);box-shadow:var(--data-shadow)
  }
  [data-glass=liquid][data-lg-scope=full] #dev-side>.glass {
    background:transparent;box-shadow:none
  }
  [data-glass=liquid][data-lg-scope=full] #dev-side .side-head {
-   background:rgb(var(--glass-rgb)/.75);
-   -webkit-backdrop-filter:blur(6px);backdrop-filter:blur(6px)
+   background:var(--card-solid)
  }
  @supports (animation-timeline:scroll()) and (animation-range:0px 16px) {
-   [data-glass=liquid][data-lg-scope=full] #dev-side .side-head {
-     background-color:transparent;-webkit-backdrop-filter:none;backdrop-filter:none;
+   [data-glass=liquid][data-lg-scope=full]:not(.fx-nofold,[data-optics-lite]) #dev-side .side-head {
      animation:lg-sticky-head linear both;
      animation-timeline:scroll(nearest block);animation-range:0px 16px
    }
    @keyframes lg-sticky-head {
-     from {background-color:transparent;-webkit-backdrop-filter:none;backdrop-filter:none}
-     to {background-color:rgb(var(--glass-rgb)/.80);-webkit-backdrop-filter:blur(6px);backdrop-filter:blur(6px)}
+     from {background-color:transparent}
+     to {background-color:var(--card-solid)}
    }
  }
  [data-glass=liquid][data-lg-scope=controls] #p-settings .tool-rack:not(.searching) {
@@ -870,5 +879,5 @@
  [data-glass=liquid] .net-rates>div{display:flex;align-items:center;gap:10px}
 }
 @media(prefers-reduced-transparency:reduce) {
- [data-glass=liquid] :is(.glass,.fd-hero,.sample,.top-tools,.sheet,.tabbar-bg,#dev-list,.search,.device-query .dd-btn,.quick-pills){background-color:var(--card-solid)!important;-webkit-backdrop-filter:none!important;backdrop-filter:none!important}
+ [data-glass=liquid] :is(.glass,.fd-hero,.sample,.top-tools,.sheet,.tabbar-bg,#dev-list,.search,.device-query .dd-btn,.quick-pills,.device-actions,.counters){background-color:var(--card-solid)!important;-webkit-backdrop-filter:none!important;backdrop-filter:none!important}
 }

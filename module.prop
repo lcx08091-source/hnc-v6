@@ -1,7 +1,7 @@
 id=hotspot_net_ctl
 name=Hotspot Network Control (HNC)
-version=v6.3.0-rc.4
-versionCode=6029304
+version=v6.5.0
+versionCode=6050000
 author=HNC Team
-description=HNC v6.3.0-rc.4 · Dev 候选版。按卡选频段，可从当前小区试用频点与 PCI。约 60 秒后尝试恢复。仅有回执时无法确认解锁。真机待验收。
+description=HNC v6.5.0 · 管理热点设备与带宽，核对双向限速和队列增量。支持双栈地址复核、DPI 规则热重载与轻量显示。需 Android Root。
 updateJson=https://raw.githubusercontent.com/lcx08091-source/hnc-v6/main/update.json

@@ -26,7 +26,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -161,7 +160,7 @@ type dpTierHooks struct {
 	closeSocket       func(fd int)
 	ifaceIndex        func(iface string) (int, error)
 	probeKernel       func(ifindex int) (hasRTNetlink bool, hasClsact bool, hasSchFQ bool)
-	tuneShaperOnSock  func(fd int, downIdx int, downBps uint64, ifbIdx int, upBps uint64) (int, error)
+	tuneShaperOnSock  func(profile globalShaperProfile, fd int, downIdx int, downBps uint64, ifbIdx int, upBps uint64) (int, error)
 	applyBatchOnSock  func(fd int, msgs [][]byte) (int, error)
 	runTier3Cmd       func(bin string, args []string, stdin []byte) error
 	resolveBin        func(name string) string
@@ -1012,6 +1011,45 @@ func systemSupportsIFB(hncDir string) bool {
 	return caps["ifb_supported"] != false && caps["uplink_supported"] != false && caps["uplink_mode"] != "police"
 }
 
+// 两个方向共用同一档位，速率为零时只复位已有归属的接口。热更新失败仍由原修复入口核对根归属。
+func nlTuneGlobalShaperOnSocket(profile globalShaperProfile, fd, downIfindex int, downBps uint64, ifbIfindex int, upBps uint64) (int, error) {
+	if downBps == 0 && upBps > 0 && ifbIfindex <= 0 {
+		return 0, errGlobalShaperNeedIFBInit
+	}
+	tick := readPschedTickInUsec()
+	sent := 0
+	for _, target := range []struct {
+		idx  int
+		rate uint64
+	}{{downIfindex, downBps}, {ifbIfindex, upBps}} {
+		if target.idx <= 0 {
+			continue
+		}
+		rate := target.rate
+		if rate == 0 {
+			rate = DefaultHTBRootRateBps
+		}
+		burst := profile.burst(rate)
+		seq := rtnlNextSeq()
+		msg := buildHTBClassUpsertMsg(seq, target.idx, rtnlHtbRootMaj, rtnlHtbRootCls, rate, rate, burst, burst, hncQuantumForRate(rate), 0, tick)
+		if err := nlShaperSendAndWaitAckFn(fd, msg, seq); err != nil {
+			if target.rate == 0 {
+				if isIgnorableDelErr(err) {
+					continue
+				}
+				dpStats.nlErrors.Add(1)
+				return sent, fmt.Errorf("复位接口 %d 全局整形失败: %w", target.idx, err)
+			}
+			if eErr := nlShaperEnsureHTBRootFn(profile, fd, target.idx, rtnlDefMinor, rate); eErr != nil {
+				dpStats.nlErrors.Add(1)
+				return sent, fmt.Errorf("更新接口 %d 全局整形失败 (%w)，修复根类失败: %v", target.idx, err, eErr)
+			}
+		}
+		sent++
+	}
+	return sent, nil
+}
+
 // TuneGlobalShaperNative 通过长连接 AF_NETLINK RTM_NEWTCLASS 原地更新下行热点口与 ifb0 的根类 1:1 带宽 (< 0.2ms, 0 子进程)。
 // 当处于单测假脚本环境 (!useNativeDataplane) 时立即返回错误, 由调用方无缝回退 runBin("tc_manager.sh", ...)。
 func TuneGlobalShaperNative(hncDir string, downKbps, upKbps int) error {
@@ -1063,13 +1101,13 @@ func resetGlobalShaperOnActor(actor *DataplaneActor, hncDir string) error {
 			return errors.New("无法确认可复位的 HNC 根队列")
 		}
 
+		delete(a.reconcileMap, "shaper:"+hncDir+":"+iface)
 		if a.nativeProbeAllowsRTNL(iface, downIdx) {
 			nlErr := a.runWithPersistentSocket(h, func(fd int) error {
-				_, err := h.tuneShaperOnSock(fd, downIdx, 0, ifbIdx, 0)
+				_, err := h.tuneShaperOnSock(globalShaperProfile{dir: hncDir}, fd, downIdx, 0, ifbIdx, 0)
 				return err
 			})
 			if nlErr == nil {
-				delete(a.reconcileMap, "shaper:"+hncDir+":"+iface)
 				delete(a.reconcileMap, "express:"+hncDir+":"+iface)
 				a.shaperSpec = v6ShaperDesiredState{backend: "netlink_htb", status: actionStatusApplied}
 				a.savedForks.Add(1)
@@ -1081,7 +1119,7 @@ func resetGlobalShaperOnActor(actor *DataplaneActor, hncDir string) error {
 			delete(a.reconcileMap, "leash:"+hncDir+":"+iface)
 		}
 
-		tcLines := buildTier3GlobalShaperBatchLinesWithReset(iface, 0, downIdx > 0, ifbIdx > 0, 0, ifbIdx > 0)
+		tcLines := buildTier3GlobalShaperBatchLines(globalShaperProfile{dir: hncDir}, iface, downIdx, 0, ifbIdx, 0)
 		if len(tcLines) > 0 {
 			if bErr := execTier3AtomicBatch(h, tcLines, nil, nil); bErr != nil {
 				a.publishSnapshotLocked()
@@ -1089,7 +1127,6 @@ func resetGlobalShaperOnActor(actor *DataplaneActor, hncDir string) error {
 			}
 			a.tier3Batches.Add(1)
 		}
-		delete(a.reconcileMap, "shaper:"+hncDir+":"+iface)
 		delete(a.reconcileMap, "express:"+hncDir+":"+iface)
 		a.shaperSpec = v6ShaperDesiredState{backend: "tc_batch", status: actionStatusApplied}
 		a.publishSnapshotLocked()
@@ -1141,14 +1178,6 @@ func tuneGlobalShaperOnActor(actor *DataplaneActor, hncDir string, downKbps, upK
 		a.trackIfindexLocked(hncDir, iface, downIdx)
 		a.trackIfindexLocked(hncDir, "ifb0", ifbIdx)
 		digestKey := "shaper:" + hncDir + ":" + iface
-		digestVal := fmt.Sprintf("%d:%d:%d:%d", downIdx, ifbIdx, downKbps, upKbps)
-		if prev, ok := a.reconcileMap[digestKey]; ok && prev == digestVal {
-			a.dedupHits.Add(1)
-			a.savedForks.Add(1)
-			a.publishSnapshotLocked()
-			return nil
-		}
-
 		prevDownHadShaper := a.shaperSpec.downKbps > 0
 		prevUpHadShaper := a.shaperSpec.upKbps > 0
 
@@ -1159,6 +1188,19 @@ func tuneGlobalShaperOnActor(actor *DataplaneActor, hncDir string, downKbps, upK
 			return lockErr
 		}
 		defer unlock()
+		// 与 qos_set 串行，避免同速切档被旧摘要拦截，两个方向和批处理回退只取一次档位。
+		profile, err := readGlobalShaperProfile(hncDir)
+		if err != nil {
+			return fmt.Errorf("读取全局整形档位失败: %w", err)
+		}
+		digestVal := fmt.Sprintf("%d:%d:%d:%d:%t", downIdx, ifbIdx, downKbps, upKbps, profile.precise)
+		if prev, ok := a.reconcileMap[digestKey]; ok && prev == digestVal {
+			a.dedupHits.Add(1)
+			a.savedForks.Add(1)
+			a.publishSnapshotLocked()
+			return nil
+		}
+
 		if !h.ownedRoot(hncDir, iface, downIdx) {
 			if downKbps > 0 || prevDownHadShaper {
 				return errors.New("热点根队列归属不明确")
@@ -1175,9 +1217,11 @@ func tuneGlobalShaperOnActor(actor *DataplaneActor, hncDir string, downKbps, upK
 			return errGlobalShaperNeedIFBInit
 		}
 
+		// 任一方向可能已写入。失败后不能继续沿用旧摘要。
+		delete(a.reconcileMap, digestKey)
 		if a.nativeProbeAllowsRTNL(iface, downIdx) {
 			nlErr := a.runWithPersistentSocket(h, func(fd int) error {
-				_, err := h.tuneShaperOnSock(fd, downIdx, downBps, ifbIdx, upBps)
+				_, err := h.tuneShaperOnSock(profile, fd, downIdx, downBps, ifbIdx, upBps)
 				return err
 			})
 			if nlErr == nil {
@@ -1203,7 +1247,7 @@ func tuneGlobalShaperOnActor(actor *DataplaneActor, hncDir string, downKbps, upK
 		}
 
 		// Tier 3 内存原子批处理兜底 (单次 `tc -force -batch -` 管道, <= 1 次子进程)
-		tcLines := buildTier3GlobalShaperBatchLinesWithReset(iface, downKbps, downIdx > 0, ifbIdx > 0, upKbps, ifbIdx > 0)
+		tcLines := buildTier3GlobalShaperBatchLines(profile, iface, downIdx, downKbps, ifbIdx, upKbps)
 		if len(tcLines) > 0 {
 			if bErr := execTier3AtomicBatch(h, tcLines, nil, nil); bErr == nil {
 				a.tier3Batches.Add(1)
@@ -1844,32 +1888,20 @@ func resolveTier3LeafQdiscSpec(hncDir string, isExpress bool, rateKbps int) stri
 	return scaledPfifoSpecForRateKbps(rateKbps)
 }
 
-func buildTier3GlobalShaperBatchLines(iface string, downKbps int, hasIFB bool, upKbps int) []string {
-	return buildTier3GlobalShaperBatchLinesWithReset(iface, downKbps, false, hasIFB, upKbps, false)
-}
-
-func buildTier3GlobalShaperBatchLinesWithReset(iface string, downKbps int, resetDown bool, hasIFB bool, upKbps int, resetUp bool) []string {
+func buildTier3GlobalShaperBatchLines(profile globalShaperProfile, iface string, downIdx, downKbps, ifbIdx, upKbps int) []string {
 	var lines []string
-	effDown := downKbps
-	if effDown <= 0 && resetDown {
-		effDown = dpDefaultRootRateKbp
+	add := func(dev string, idx, kbps int) {
+		if dev == "" || idx <= 0 {
+			return
+		}
+		if kbps <= 0 {
+			kbps = dpDefaultRootRateKbp
+		}
+		burstK := profile.burst(kbpsToBytesPerSec(kbps)) / 1024
+		lines = append(lines, fmt.Sprintf("class replace dev %s parent 1: classid 1:1 htb rate %dkbit ceil %dkbit burst %dk cburst %dk", dev, kbps, kbps, burstK, burstK))
 	}
-	if effDown > 0 && iface != "" {
-		bK := (hncBurstBytesForRate(kbpsToBytesPerSec(effDown), false) + 1023) / 1024
-		rateStr := strconv.Itoa(effDown) + "kbit"
-		bStr := strconv.FormatUint(uint64(bK), 10) + "k"
-		lines = append(lines, fmt.Sprintf("class replace dev %s parent 1: classid 1:1 htb rate %s ceil %s burst %s cburst %s", iface, rateStr, rateStr, bStr, bStr))
-	}
-	effUp := upKbps
-	if effUp <= 0 && resetUp {
-		effUp = dpDefaultRootRateKbp
-	}
-	if hasIFB && effUp > 0 {
-		bK := (hncBurstBytesForRate(kbpsToBytesPerSec(effUp), false) + 1023) / 1024
-		rateStr := strconv.Itoa(effUp) + "kbit"
-		bStr := strconv.FormatUint(uint64(bK), 10) + "k"
-		lines = append(lines, fmt.Sprintf("class replace dev ifb0 parent 1: classid 1:1 htb rate %s ceil %s burst %s cburst %s", rateStr, rateStr, bStr, bStr))
-	}
+	add(iface, downIdx, downKbps)
+	add("ifb0", ifbIdx, upKbps)
 	return lines
 }
 

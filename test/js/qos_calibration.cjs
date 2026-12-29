@@ -63,6 +63,7 @@ async function check(page,html) {
   await row.locator('button[data-act="fold"]').first().tap();
   await active('mode','compat');await active('scale',75);
   assert.match(await row.innerText(),/下次应用设备限速/);assert.match(await row.innerText(),/上行比例不变/);
+  assert.match(await row.innerText(),/设备和全局整形的双向突发量/);
   for(const width of [320,360,390]){
     await page.setViewportSize({width,height:844});
     const rects=await row.locator('.seg button').evaluateAll(bs=>bs.map(b=>{
@@ -100,6 +101,10 @@ async function check(page,html) {
     assert.deepEqual(ops,['read','write','read']);assert.deepEqual(last,{action:'qos_set',params:{[k]:String(v)}});
     assert.deepEqual(await page.evaluate(()=>budget),[23000,20]);
     assert.equal(tone,expected,text);assert.match(text,pattern);
+    if(expected==='ok'){
+      if(k==='mode')assert.match(text,/下次应用设备限速或全局整形/);
+      else assert.doesNotMatch(text,/全局整形/);
+    }
   };
   await page.setViewportSize({width:320,height:740});
   await reset();

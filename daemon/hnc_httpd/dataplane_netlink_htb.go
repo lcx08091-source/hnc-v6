@@ -110,7 +110,8 @@ func nlVerifyOwnedHTBRootOnSocket(dir string, fd, idx int) error {
 }
 
 // tune 为 false 时只补缺失的类。不可把局域网加速等功能触发的补挂变成重置全局限速。
-func reconcileOwnedHTBRoot(dir string, fd, idx int, minor uint16, rate uint64, tune bool) error {
+func reconcileOwnedHTBRoot(profile globalShaperProfile, fd, idx int, minor uint16, rate uint64, tune bool) error {
+	dir := profile.dir
 	if minor == 0 {
 		minor = rtnlDefMinor
 	}
@@ -127,7 +128,7 @@ func reconcileOwnedHTBRoot(dir string, fd, idx int, minor uint16, rate uint64, t
 	def := rtnlHtbRootMaj | uint32(minor)
 	set := func(parent, h, prio uint32) error {
 		seq := rtnlNextSeq()
-		burst := hncBurstBytesForRate(rate, false)
+		burst := hncBurstBytesForRate(rate, h == rtnlHtbRootCls && tune && profile.precise)
 		msg := buildHTBClassUpsertMsg(seq, idx, parent, h, rate, rate, burst, burst, hncQuantumForRate(rate), prio, readPschedTickInUsec())
 		if err := nlBatchSendAckFn(fd, msg, seq); err != nil {
 			return fmt.Errorf("tc: update %s: %w", formatTCHandle(h), err)
@@ -137,7 +138,10 @@ func reconcileOwnedHTBRoot(dir string, fd, idx int, minor uint16, rate uint64, t
 	needs := func(st HTBClassStat, has bool) bool {
 		return !has || tune && (st.RateBps != rate || st.CeilBps != rate)
 	}
-	updateRoot, updateDef := needs(before.root, before.haveRoot), needs(before.def, before.haveDef)
+	changeRate := needs(before.root, before.haveRoot)
+	updateRoot := changeRate || tune && !profile.matchesBurst(before.root, rate)
+	// 仅切换根类突发档位时，保留已有 1:9999 的独立带宽和桶深。
+	updateDef := !before.haveDef || changeRate && needs(before.def, before.haveDef)
 	if updateRoot {
 		if err := set(rtnlHtbRootMaj, rtnlHtbRootCls, 0); err != nil {
 			return err
@@ -174,6 +178,9 @@ func reconcileOwnedHTBRoot(dir string, fd, idx int, minor uint16, rate uint64, t
 			return fmt.Errorf("tc: unexpected rate after updating %s", pair.current.ClassID)
 		}
 	}
+	if tune && !profile.matchesBurst(after.root, rate) {
+		return errors.New("全局整形根类突发量未按档位生效")
+	}
 	if attached && after.leaf.handle != uint32(minor)<<16 ||
 		before.leaf.kind != "" && (before.leaf.handle != after.leaf.handle || before.leaf.kind != after.leaf.kind) {
 		return errors.New("tc: default leaf changed unexpectedly")
@@ -182,7 +189,7 @@ func reconcileOwnedHTBRoot(dir string, fd, idx int, minor uint16, rate uint64, t
 }
 
 func ensureMissingHTBClasses(dir string, fd, idx int, minor uint16, rate uint64) error {
-	return reconcileOwnedHTBRoot(dir, fd, idx, minor, rate, false)
+	return reconcileOwnedHTBRoot(globalShaperProfile{dir: dir}, fd, idx, minor, rate, false)
 }
 
 // 所有涉及的接口通过只读检查后才补挂。一个接口缺少归属不能使另一个先执行部分批次。
