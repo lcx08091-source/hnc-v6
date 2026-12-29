@@ -1,5 +1,7 @@
 # HNC hnc_httpd HTTP API 参考
 
+> v6.5.0 的读数有效期、管理写入退避和核验接口见下表。测试范围见 [v6.5 验收记录](v6.5/04-v6.5-release-gate-report.md)。
+>
 > v6.3.0-rc.4 的本机蜂窝、通知、USB 与热点性能接口见[本机功能](#本机功能-v630-rc4)。本机账单存储、校准和套餐的更新见第 18.2 节。
 >
 > v6.2.0 候选版已重新核对远程 Cookie 鉴权、第 2.1 节、手动清理与 DPI 重新绑定、第 4 节、第 5.1 至 5.3 节、第 10.6 节和文末模块更新通道。完整工程证据见 [验收记录](WORK-v6.2.0.md)。
@@ -9,6 +11,17 @@
 > 详情页速率字段的单位见具体接口。Mbps 是十进制兆比特每秒，MB/s 是十进制兆字节每秒，1 MB/s 等于 8 Mbps。
 
 ---
+
+## v6.5.0 接口变化与读数口径
+
+| 接口 | 读取或处理方式 |
+|---|---|
+| `GET /api/devices` 和 `GET /api/live` | 共享后台速率快照，`rx_bps`、`tx_bps` 为字节每秒。缺计数时不能直接把累计量当作零。首次采样、换接口和已确认换址后先建基线。前台有在线设备时，稳定邻居也可触发计数更新。两份发布时间有效且新鲜时用其间隔换算，过期或时钟异常时使用单调时钟。 |
+| `GET /api/dataplane_verify` | 设备详情复用已有只读接口。结合接口、设备、时间和方向核对目标与队列。在同一归属下取得连续样本后才使用 `down_delta_bytes`、`up_delta_bytes`。命中表示该队列有增量。客户端实收仍需单独测量。 |
+| `GET /api/dpi_state` | 响应及有效状态中提供 `quic_available` 和 `udp_443_visibility`。后者为 `partial`。仅当当前热点会话和计数均有效时展示 `state.stats.quic_handshakes`，0 表示已观测而未识别到握手。无效或旧快照省略计数。握手已含在 TLS 事件中。 |
+| `POST /api/dpi_rules` 和 `dpi_rules_reset` 动作 | `detail` 中 `reload_notification=sent` 表示已经发出通知，`activation=pending` 表示生效仍待确认。实际采用的规则版本查 `state.l3_rule_version`。读取或编译失败期间可能仍在使用上次有效规则。 |
+| `GET /api/selfcheck` | 网络区新增 `local_route`。原有热点、系统共享和上游出口检查保留。本机有路由、系统启用共享和终端实际联网分别判定。 |
+| 管理写入 | 同一身份在滑动 60 秒窗口共用 60 次配额。HTTP 429 的 `Retry-After` 与 `retry_after_sec` 都给出向上取整的整数秒数。等待后允许用户手动重试，客户端不自动重发变更。 |
 
 ## 0. 总览
 
@@ -147,7 +160,7 @@ Set-Cookie: hnc_token=<TokenID>.<Secret>; Path=/; Max-Age=2592000; HttpOnly; Sec
 |---|---|---|---|
 | unauth 令牌桶 | 仅 `/pair`、`/api/pair/verify` | 每源 IP 容量 20、每秒补 20;LRU 最多 512 个 IP,满且全在 PIN 锁定中时退化为全局桶 50/s | `429` + `Retry-After: 2`(全局桶为 1)+ `{"error":"rate limited"}` |
 | PIN 尝试 | `/api/pair/verify` | 每源 IP 60s 窗口,第 5 次消费即锁 10 分钟(即每 IP 每轮最多 4 次真比对);格式错误也消费名额;无活动配对时不消费。**v5.11 起另加全局上限:所有来源合计每 60s 最多 20 次消费** | `429` + `Retry-After` + `{"error":"too many pin attempts","locked_for_sec":N}` |
-| 写频率 | `/api/action`(**v5.11 起也含** `requireMutation` 包裹的 4 个 POST 端点) | 每身份 60 次 / 滑动 60s;key = `wr-<完整 TokenID>` 或 `wr-loopback` | action:`429 {"ok":false,"error":"write rate limited (60/min)"}`;其它:`429 {"error":"write rate limited (60/min)"}` |
+| 写频率 | `/api/action` 与使用 `requireMutation` 的写入口 | 每身份 60 次，滑动 60 秒。Cookie 身份按完整 TokenID 统计，本机桥接单列 | HTTP 429、`Retry-After` 和 JSON 中一致的 `retry_after_sec`，`ok=false` |
 | 写串行 | `/api/action` | 全局 `actionMu`,所有 action 严格排队执行(排队 >200ms 会记日志) | 不拒绝,只等待 |
 | 导出串行 | `/api/export`(v5.11) | 同一时刻只允许一个导出 | `409 {"error":"export already in progress"}` |
 | SSE 并发 | `/api/events` | 全进程最多 64 条 | `503` + `Retry-After: 10` + `{"error":"too many SSE connections"}` |

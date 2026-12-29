@@ -1,0 +1,154 @@
+"""从归档的 iperf3 接收端 JSON、ping 原文与稳态样本复算 full 结果，不联网。"""
+import hashlib
+import json
+import math
+from pathlib import Path
+import re
+import statistics
+import sys
+
+
+def check(ok, name):
+    if not ok:
+        raise ValueError(f"证据不一致或超出门槛 {name}")
+
+
+def p95(values):
+    return sorted(values)[math.ceil(len(values) * .95) - 1]
+
+
+def verify(directory):
+    def read(name):
+        return json.loads((directory / (name + ".json")).read_text())
+
+    def ping(name, record):
+        text = (directory / (name + ".ping")).read_text()
+        values = [float(s) for s in re.findall(r"time=([\d.]+) ms", text)]
+        check(values and record["received"] == len(values) and record["p95_ms"] == p95(values)
+              and record["p50_ms"] == sorted(values)[(len(values) - 1) // 2]
+              and record["max_ms"] == max(values) and record["lost"] == record["sent"] - len(values)
+              and f'{record["sent"]} packets transmitted, {len(values)} received' in text, name)
+
+    def rate(name, measurement):
+        raw = read(name)
+        test = raw["start"]["test_start"]
+        sums = [i["sum"] for i in raw["intervals"][2:12]]
+        check(test["duration"] == 12 and test["num_streams"] == measurement["streams"]
+              and test["protocol"] == measurement["protocol"] and len(sums) == 10
+              and abs(sums[0]["start"] - 2) <= .25 and abs(sums[-1]["end"] - 12) <= .5
+              and all(s["sender"] is False and not s["omitted"] and .5 < s["seconds"] < 1.5
+                      for s in sums), name)
+        if test["protocol"] == "UDP":
+            check(test["target_bitrate"] == measurement["target_mbps"] * 1050000, name)
+            check(round(raw["end"]["sum_received"]["lost_percent"], 3)
+                  == measurement["udp_lost_percent_total"] and test["blksize"] == 1200, name)
+        size = sum(s["bytes"] for s in sums)
+        seconds = sum(s["seconds"] for s in sums)
+        mbps = round(8 * size / seconds / 1e6, 4)
+        delta = round((mbps / measurement["target_mbps"] - 1) * 100, 3)
+        check(measurement["bytes"] == size and measurement["seconds"] == round(seconds, 6)
+              and measurement["mbps"] == mbps and measurement["error_pct"] == delta, name)
+        return abs(delta) <= 15
+
+    doc = read("sla_result")
+    check(doc.get("completed") and doc["suite"] == "full", "未完成全套验收")
+    env = doc["environment"]
+    check(env["module"]["version"] == env["dpi"]["module_version"] and
+          env["private_netns"] == 3 and set(env["programs"]) ==
+          {"hnc_httpd", "hnc_watchdog", "hnc_dpid", "hnc_launcher", "hotspotd"}, "运行环境")
+    native = hashlib.sha256()
+    rows = [line.split("  ") for line in (directory / "native.sha256").read_text().splitlines()]
+    for digest, name in sorted(rows, key=lambda pair: pair[1]):
+        native.update(name.encode() + b"\x00" + bytes.fromhex(digest))
+    check(env == read("info") and env["native_sha256"] == native.hexdigest(), "原生程序摘要")
+    required = {(ip, target, direction, protocol) for ip, target in
+                ((4, 1), (4, 20), (4, 100), (6, 20))
+                for direction in ("up", "down") for protocol in ("TCP", "UDP")}
+    for row in doc["throughput"]:
+        attempts = row["attempts"]
+        check(1 <= len(attempts) <= 2 and read(row["name"] + "-attempts") == attempts,
+              row["name"])
+        for seq, item in enumerate(attempts, 1):
+            name = f'{row["name"]}-{seq}'
+            expected = f'v{item["ip"]}-{item["target_mbps"]}-{item["direction"]}-{item["protocol"]}'
+            check(row["name"] == expected, name)
+            ok = rate(name, item)
+            if item["target_mbps"] == 20 and item["protocol"] == "TCP":
+                latency = item["latency"]
+                ping(name + "-loaded", latency["saturated"])
+                ping(name + "-recover", latency["recovery"])
+                family = doc["latency"]["v" + str(item["ip"])]
+                sat, recovered = latency["saturated"], latency["recovery"]
+                check(sat["sent"] == 100 and recovered["sent"] == 40, name)
+                ok = (ok and sat["p95_ms"] <= 250 and sat["lost"] <= 2 and recovered["lost"] == 0
+                      and recovered["p95_ms"] <= family["direct"]["p95_ms"] + 5)
+                if seq == len(attempts):
+                    check(family[item["direction"]] == latency, name)
+            check(item["passed"] == ok and ok == (seq == len(attempts)), name)
+        check(ok and item["passed"] and (item["protocol"] == "UDP" or
+              item["streams"] >= (100 if item["target_mbps"] == 100 else 4)), name)
+        required.remove((item["ip"], item["target_mbps"], item["direction"], item["protocol"]))
+    check(not required, required)
+    for family in ("v4", "v6"):
+        row = doc["latency"][family]
+        for stage in ("direct", "light"):
+            ping(stage + "-" + family, row[stage])
+        delta = round(row["light"]["p95_ms"] - row["direct"]["p95_ms"], 4)
+        check(delta == row["p95_delta_ms"] and delta <= 5 and
+              row["direct"]["sent"] == row["light"]["sent"] == 100 and
+              row["light"]["lost"] <= row["direct"]["lost"] + 1, family)
+    samples = read("steady-samples")
+    steady = doc["steady"]
+    check(180 <= steady["seconds"] < 195 and len(samples) == 180 and
+          steady["browser"] == read("live") and not steady["browser"]["errors"], "稳态")
+    check(steady == read("steady-result") and set(steady["poll"]) == {"devices", "health", "dpi_state"}
+          and set(steady["memory"]) == set(env["programs"]) and
+          samples[-1]["tls_events"] - samples[0]["tls_events"] == steady["tls_events_delta"] > 0,
+          "稳态采样范围")
+    timer = steady["browser"]["timer"]
+    check(timer["samples"] >= 1500 and timer["p95_delay_ms"] <= 50 and timer["max_delay_ms"] <= 1000
+          and steady["browser"]["apiResponses"] > 0 and len(steady["browser"]["pages"]) == 15,
+          "浏览器响应")
+    for key, stats in steady["poll"].items():
+        times = [s["api_ms"][key] for s in samples]
+        check(len(times) == stats["count"] and p95(times) == stats["p95_ms"] <= 250
+              and sorted(times)[89] == stats["p50_ms"] and max(times) == stats["max_ms"] < 2000, key)
+    for name, memory in steady["memory"].items():
+        for field in ("rss_kib", "fds"):
+            windows = [statistics.median(s["processes"][name][field] for s in samples
+                       if "processes" in s and s["time_s"] // 60 == minute) for minute in range(3)]
+            peak = max(s["processes"][name][field] for s in samples if "processes" in s)
+            bound = 8192 if field == "rss_kib" else 4
+            check(memory[field + "_median"] == windows and memory[field + "_peak"] == peak
+                  and windows[2] - windows[1] == memory[field + "_delta_last"] <= bound, name)
+    mixed = read("steady-load")
+    check(len(mixed) == steady["transfers"] == 12, "混合流量")
+    for index, transfer in enumerate(mixed):
+        check(rate(f"mix-{index:02}", transfer), index)
+    check(rate("ui-traffic", doc["ui_traffic"]), "页面联测")
+    ui = read("ui")
+    check(ui == doc["ui"] and not ui["errors"] and ui["quicHandshakes"] == "0" and
+          ui["renameReadback"] and "命中" in ui["limitEvidence"] and ui["liveDownMBps"] > .1 and
+          ui["apiResponses"] and all(p["width"] <= p["viewport"] + 1 for p in ui["pages"]), "页面检查")
+    live = read("ui-samples")
+    counts = [s["rx_bytes"] for s in live if s["rx_bytes"] is not None]
+    check(len(live) == 13 and len(counts) >= 2 and counts[-1] > counts[0] and
+          max(s["rx_bps"] for s in live) == doc["live_peak_down_Bps"] > 100000,
+          "真实下载实时速率")
+    ping("restart", doc["recovery"]["during_restart"])
+    recovery = doc["recovery"]
+    check(recovery["cleanup_passes"] == 2 and recovery["preserved_rule"] and
+          recovery["during_restart"]["lost"] == 0 and recovery["ipv4_ipv6_reachable"] and
+          0 < recovery["observed_new_pid_s"] <= recovery["observed_fresh_capture_s"] <= 22 and
+          doc["dpi_reload"]["tls_matches"] > 0, "恢复和重载")
+    control = doc["control"]
+    check([p["mode"] for p in control["modes"]] == ["compat", "precise", "compat"], "全局切档")
+    counters = control["device_counters_bytes"]
+    for iface in ("wlan2", "ifb0"):
+        first, pinged, repeated = [counters[k][iface] for k in ("before", "after_ping", "after_same_rule")]
+        check(first[0] == pinged[0] == repeated[0] and first[1] < pinged[1] <= repeated[1], iface)
+    print(env["module"]["version"], "接收速率、延迟、稳态样本与摘要一致")
+
+
+if __name__ == "__main__":
+    verify(Path(sys.argv[1]))

@@ -29,11 +29,11 @@
 | Go | 两个模块均通过 go build、go vet。src/dpid 中 27 个有测试的包全过。daemon/hnc_httpd 的全量测试发现下列 6 项失败 |
 | ./test/run_all.sh | 172 个文件，2485 项通过，3 项按条件跳过。在双架构构建副本补跑 2 项制品测试均通过，另在隔离用户及网络空间运行设备发现可选场景，全部步骤通过 |
 | Python 工具 | 23 项通过 |
+| 独立前端脚本 | 42 个通过，包括 Chromium 交互、语法与页面状态检查 |
 | Chromium 和 Go 契约 | 17 组通过。浏览器跑在独立 netns，契约夹具仅用于功能检查 |
 | Android | ARMv7 的 vet 和测试二进制交叉编译通过，arm64、armv7 两个 ZIP 与 DPI 规则包均已构建 |
 
 可选的 ./test/sim/run_devscan_sim.sh 首次因沙盒无法挂载独立 sysfs 失败，补全沙盒内挂载后原脚本通过。该用例使用真实 Linux 邻居和模拟 DHCP 名称。原有单元测试中的夹具只用于验证分支和契约。RC4 的链路预检只确认测量路径可用，v6.5 的正式实测另见同目录下的 sla_result.json。
-
 
 ## 未改动源码时的失败记录
 
