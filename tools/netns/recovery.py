@@ -5,7 +5,7 @@ import re
 import signal
 import time
 from measure import ping
-from sandbox import call, require, script
+from sandbox import call, require, script, write
 
 
 def recover(lab):
@@ -48,6 +48,26 @@ def recover(lab):
     for iface in ("wlan2", "ifb0"):
         require(re.search(r"rate 20Mbit\b", call("tc", "class", "show", "dev", iface)),
                 "恢复后原策略丢失")
+    busy = Path("run/tc_action.lock")
+    timeline = []
+    since = time.monotonic()
+
+    def observe(event):
+        row = {"step": event, "time_s": round(time.monotonic() - since, 4),
+               "locked": busy.exists(), "v6_locked": Path("run/v6_sync.lock").exists()}
+        if row["locked"]:
+            try:
+                fields = (busy / "owner").read_text().split()
+                if len(fields) == 3 and fields[0].isdigit() and re.fullmatch(r"[a-zA-Z0-9_-]+", fields[1]):
+                    pid = int(fields[0])
+                    row.update(pid=pid, operation=fields[1], alive=Path("/proc", fields[0]).is_dir(),
+                               service=next((k for k, p in lab.services.items() if p.pid == pid), "helper"))
+            except OSError:
+                pass
+        timeline.append(row)
+        write("stop.json", timeline)
+
+    observe("before_clear")
     result = lab.action("rule_clear", mac=lab.mac)
     require(result["status"] == "applied", "规则撤销不完整")
     for iface in ("wlan2", "ifb0"):
@@ -55,14 +75,16 @@ def recover(lab):
         require(set(re.findall(r"^class htb 1:(\w+)", rows, re.M)) == {"1", "9999"},
                 "存在残留设备队列")
     # 控制接口读回后，等待已排队的同步写结束。不能删除或伪造锁。
-    busy = Path("run/tc_action.lock")
+    observe("after_clear")
     deadline = time.monotonic() + 5
     while busy.exists() and time.monotonic() < deadline:
         time.sleep(.05)
     require(not busy.exists(), "规则撤销后控制锁仍被持有")
-    lab.stop()
-    for _ in range(2):
+    lab.stop(observe)
+    for index in range(2):
+        observe("before_cleanup_" + str(index + 1))
         require(not busy.exists(), "写者停止后控制锁未释放")
+        require(not Path("run/v6_sync.lock").exists(), "写者停止后 IPv6 同步锁未释放")
         script("tc_manager", "cleanup", "wlan2")
         script("iptables_manager", "cleanup", "wlan2")
         require("ifb0" not in os.listdir("/sys/class/net") and not
@@ -70,8 +92,54 @@ def recover(lab):
         for command in ("iptables-save", "ip6tables-save"):
             require("HNC" not in call(command), "残留 HNC 规则")
         lab.reachable()
+    observe("clean")
+    require(not busy.exists() and not Path("run/v6_sync.lock").exists(), "清理后锁未释放")
     require(during["lost"] == 0, "进程恢复期间转发丢包")
     return {"terminated": "hnc_dpid", "signal": "SIGKILL", "supervisor": "hnc_launcher",
             "observed_new_pid_s": round(restart, 3), "observed_fresh_capture_s": round(captured, 3),
             "during_restart": during, "preserved_rule": True, "cleanup_passes": 2,
             "ipv4_ipv6_reachable": True}
+
+
+def drain(lab):
+    """等真实撤限后的 IPv6 同步持锁，再要求同一沙盒的 HTTP 服务正常关闭。"""
+    lock = Path("run/tc_action.lock")
+    httpd = lab.services["hnc_httpd"]
+    lab.check()
+    # 第一次设限所触发的后台同步可能还在运行。
+    deadline = time.monotonic() + 4
+    while lock.exists() and time.monotonic() < deadline:
+        time.sleep(.01)
+    require(not lock.exists(), "设限后控制锁未释放")
+    result = lab.action("rule_clear", mac=lab.mac)
+    require(result["status"] == "applied", "撤限未生效")
+    end = time.monotonic() + 3
+    while time.monotonic() < end:
+        try:
+            owner = (lock / "owner").read_text()
+            match = re.fullmatch(r"([1-9][0-9]*) v6_sync [0-9]+\s*", owner)
+            if match:
+                helper = Path("/proc", match[1])
+                child = re.search(rf"^PPid:\s+{httpd.pid}$", (helper / "status").read_text(), re.M)
+                args = (helper / "cmdline").read_bytes().split(b"\0")
+                if (child and len(args) > 2 and args[1].endswith(b"/bin/v6_sync.sh") and
+                        args[2] == b"sync_macs" and owner == (lock / "owner").read_text()):
+                    break
+        except FileNotFoundError:
+            pass
+        time.sleep(.002)
+    else:
+        raise RuntimeError("未观测到本次 HTTP 服务的 IPv6 同步持锁")
+    start = time.monotonic()
+    httpd.terminate()
+    rc = httpd.wait(timeout=10)
+    row = {"service": "hnc_httpd", "command": "v6_sync", "owned_at_shutdown": True,
+           "exit_code": rc, "seconds": round(time.monotonic() - start, 4),
+           "tc_lock_released": not lock.exists(),
+           "v6_lock_released": not Path("run/v6_sync.lock").exists(),
+           "helper_reaped": not helper.exists()}
+    write("drain.json", row)
+    require(rc == 0 and row["tc_lock_released"] and row["v6_lock_released"] and row["helper_reaped"],
+            f"退出时同步未正常收尾 {row}")
+    lab.reachable()
+    return row

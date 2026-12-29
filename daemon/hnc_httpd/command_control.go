@@ -22,6 +22,11 @@ type commandSet struct {
 	mu      sync.Mutex
 	ctx     context.Context
 	cancel  context.CancelFunc
+	// ./bin/v6_sync.sh 的退出处理负责归还两把锁。只有已启动的后台同步
+	// 可在停服预算内收尾，普通请求和后续任务仍在 stop 时立即取消。
+	v6Ctx    context.Context
+	v6Cancel context.CancelFunc
+	v6Timer  *time.Timer
 }
 
 func newCommandSet() *commandSet {
@@ -32,22 +37,47 @@ func newCommandSet() *commandSet {
 var httpCommands = newCommandSet()
 
 func (g *commandSet) acquire() (context.Context, func()) {
+	return g.acquireFor("")
+}
+
+func (g *commandSet) acquireFor(script string) (context.Context, func()) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.ctx.Err() != nil {
 		return g.ctx, func() {}
 	}
 	g.running.Add(1)
+	if script == "v6_sync.sh" {
+		if g.v6Ctx == nil {
+			g.v6Ctx, g.v6Cancel = context.WithCancel(context.Background())
+		}
+		return g.v6Ctx, g.running.Done
+	}
 	return g.ctx, g.running.Done
 }
 
 func (g *commandSet) stop() {
 	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.ctx.Err() != nil {
+		return
+	}
 	g.cancel()
-	g.mu.Unlock()
+	if g.v6Cancel != nil {
+		// 最多留一秒给同步脚本正常退出。超时沿用原有进程组回收。
+		g.v6Timer = time.AfterFunc(time.Second, g.v6Cancel)
+	}
 }
+
 func (g *commandSet) wait() {
 	g.running.Wait()
+	g.mu.Lock()
+	if g.v6Timer != nil {
+		g.v6Timer.Stop()
+		g.v6Timer = nil
+		g.v6Cancel()
+	}
+	g.mu.Unlock()
 }
 
 const commandTextLimit = 1024

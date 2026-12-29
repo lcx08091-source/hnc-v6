@@ -2,11 +2,11 @@
 # 只接受普通用户。离线编译和试验均在独立 netns 中完成。
 set -euo pipefail
 umask 077
-if [[ $EUID != 0 && $# == 2 && $2 =~ ^(smoke|layout|ui|renew|rates|control|recovery|steady|full)$ ]]; then
+if [[ $EUID != 0 && $# == 2 && $2 =~ ^(smoke|layout|ui|renew|rates|control|recovery|drain|steady|full)$ ]]; then
     mkdir -m 700 -- "$1"
     report=$(realpath "$1")
 else
-    echo '请用普通用户运行 ./tools/netns/run.sh 新建报告目录 smoke|layout|ui|renew|rates|control|recovery|steady|full' >&2
+    echo '请用普通用户运行 ./tools/netns/run.sh 新建报告目录 smoke|layout|ui|renew|rates|control|recovery|drain|steady|full' >&2
     exit 2
 fi
 cd "$(dirname "$0")/../.."

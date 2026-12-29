@@ -1553,7 +1553,7 @@ func runBinDetached(hncDir, script string, args ...string) error {
 	parent, done := context.Background(), func() {}
 	// 只有负责停止或重启本进程的清理脚本需要在 httpd 之后继续工作。
 	if script != "cleanup.sh" {
-		parent, done = httpCommands.acquire()
+		parent, done = httpCommands.acquireFor(script)
 	}
 	ctx, cancel := context.WithTimeout(parent, detachedMaxLifetime)
 	cmd := exec.CommandContext(ctx, "sh", cmdArgs...)

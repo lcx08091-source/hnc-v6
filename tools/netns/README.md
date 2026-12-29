@@ -16,7 +16,7 @@ export PLAYWRIGHT_BROWSERS_PATH="$HOME/.cache/ms-playwright"
 python3 tools/netns/verify.py /tmp/hnc-accept
 ```
 
-脚本最后一个参数也可以指定单组。单组只出该组结果。full 包含控制面、测速、界面、稳态和恢复。layout 和 renew 是两组独立对照，后者只把实验进程的 HNC_V6_GRACE 从默认 300 秒缩短到 12 秒。
+脚本最后一个参数也可以指定单组。单组只出该组结果。full 包含控制面、测速、界面、稳态和恢复。layout、drain、renew 分别单独运行。只有 renew 把实验进程的 HNC_V6_GRACE 从默认 300 秒缩短到 12 秒。
 
 | 组 | 内容 |
 |---|---|
@@ -27,6 +27,7 @@ python3 tools/netns/verify.py /tmp/hnc-accept
 | ui | 一次性配对，在真实下载中同时核对设备计数、API、首页和详情页，限速核验，中文备注往返，五个主页面及 DPI 页，窄屏、横屏、桌面、暗色与轻量显示 |
 | steady | 180 秒，每 15 秒开始一次 12 秒传输，交替 TCP 和 UDP。每秒轮询三个 API，另有真实 HTTPS 和浏览器切页 |
 | renew | 附加 IPv6 地址正常分配、撤回、到期回收和宽限内回归。只对本组使用 12 秒宽限，读真实开机时间与内核事件。原地址继续用于双栈连通性检查 |
+| drain | 撤限后观察到本次 HTTP 服务启动的 ./bin/v6_sync.sh 真实持锁时，向该服务发出 TERM。要求子进程已回收、两把锁自然释放，双栈仍互通。若未观测到持锁窗口则报错 |
 | recovery | 用 pidfd 仅终止已验证为本次启动器子进程的 DPI 进程，观察自动恢复。撤销规则，按顺序停服并连续执行两次清理 |
 
 跨版本对照时，在 RC4 的干净归档中复制新版 tools/netns 目录，在两版各运行一次 layout。两个版本使用相同的 Chrome 和视口，先切到液态玻璃全量效果，再按同一顺序进入各页。该组仅用于核对布局，不能代替新版的完整交互与数据测试。
@@ -42,4 +43,4 @@ python3 tools/netns/verify.py /tmp/hnc-accept
 
 ## 证据
 
-sla_result.json 保存运行环境、实测和完成标志。分组 JSON 包含接收端区间和各流的本地、远端实验地址，复算时逐条核对地址族和方向。.ping 保存逐包时间，steady-samples.json 保存资源与接口样本。verify.py 按原始记录独立复算。输出目录还包含实验地址、程序日志与截图，对外分享前应检查内容。WebUI 摘要按文件相对路径的字典序逐个追加路径、空字节和文件 SHA-256 二进制摘要后再取 SHA-256，可和压缩后的安装包内容比对。
+sla_result.json 保存运行环境、实测和完成标志。分组 JSON 包含接收端区间和各流的本地、远端实验地址，复算时逐条核对地址族和方向。.ping 保存逐包时间，steady-samples.json 保存资源与接口样本。stop.json 记录各写者停服及清理前后的锁状态，独立 drain 组的 drain.json 记录持锁停服结果。verify.py 按原始记录独立复算。输出目录还包含实验地址、程序日志与截图，对外分享前应检查内容。WebUI 摘要按文件相对路径的字典序逐个追加路径、空字节和文件 SHA-256 二进制摘要后再取 SHA-256，可和压缩后的安装包内容比对。

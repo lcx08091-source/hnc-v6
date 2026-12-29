@@ -263,9 +263,13 @@ class Sandbox:
                     "-w", "%{http_code}", "https://files.hnc.test/")
         require(code == "200", "HTTPS 响应异常")
 
-    def stop(self):
+    def stop(self, observe=None):
         # 按正式关闭顺序先停看门狗，再停启动器和写者，最后才停热点进程。
-        for p in reversed(self.services.values()):
+        for name, p in reversed(self.services.items()):
             if p.poll() is None:
+                if observe:
+                    observe("before_" + name)
                 p.terminate()
                 p.wait(timeout=10)
+                if observe:
+                    observe("after_" + name)

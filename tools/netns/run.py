@@ -9,7 +9,7 @@ import sys
 import time
 
 from measure import ping, rates, transfer
-from recovery import recover
+from recovery import drain, recover
 from sandbox import OUT, Sandbox, require, write
 from shaping import control, reload_rules
 from steady import steady
@@ -44,7 +44,7 @@ def ui_transfer(lab):
 
 
 def run(mode):
-    require(mode in ("smoke", "layout", "renew", "rates", "steady", "ui", "control", "recovery", "full"), "未知测试组")
+    require(mode in ("smoke", "layout", "renew", "rates", "steady", "ui", "control", "recovery", "drain", "full"), "未知测试组")
     lab = Sandbox()
     result = {"started_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
               "suite": mode, "environment": lab.info, "completed": False}
@@ -97,6 +97,8 @@ def run(mode):
         if mode in ("steady", "full"):
             result["steady"] = steady(lab)
         lab.check()
+        if mode == "drain":
+            result["drain"] = drain(lab)
         if mode in ("recovery", "full"):
             result["recovery"] = recover(lab)
         lab.stop()

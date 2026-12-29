@@ -150,6 +150,10 @@ def verify(directory):
           max(s["rx_bps"] for s in live) == doc["live_peak_down_Bps"] > 100000,
           "真实下载实时速率")
     ping("restart", doc["recovery"]["during_restart"], 4)
+    stops = read("stop")
+    check([x["step"] for x in stops[-3:]] == ["before_cleanup_1", "before_cleanup_2", "clean"]
+          and all(not x["locked"] and not x["v6_locked"] for x in stops[-3:]),
+          "重复清理前后的流控与 IPv6 同步锁")
     recovery = doc["recovery"]
     check(recovery["cleanup_passes"] == 2 and recovery["preserved_rule"] and
           recovery["during_restart"]["lost"] == 0 and recovery["ipv4_ipv6_reachable"] and
