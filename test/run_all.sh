@@ -62,22 +62,23 @@ else
     exit 2
 fi
 
+# 独立 PID 空间可能分到相同进程号，且仍共享临时文件系统。
+# 复用 ./test/lib.sh 选好的可写父目录，计数和用例文件一并按运行隔离。
+_hnc_suite_dir=$(mktemp -d "${HNC_TEST_DIR%/*}/hnc.XXXXXX") || {
+    echo "无法创建独立的测试临时目录" >&2
+    exit 2
+}
+readonly _hnc_suite_dir
+trap 'rm -rf "$_hnc_suite_dir"' 0
+export TMPDIR="$_hnc_suite_dir"
+
 # 跑每个测试文件
 for test_file in $TEST_FILES; do
     rel_path=${test_file#$HNC_REPO_ROOT/}
     echo "── $rel_path ──"
     # 在 subshell 里跑,避免测试文件污染主 shell
     # 但 TEST_PASS / TEST_FAIL 等计数需要持久化 → 用临时文件传递
-    # 依次探测可写目录: Android 非 root 沙箱 /data/local/tmp 不可写, 需校验 -w
-    _counter_dir=""
-    for _d in "${TMPDIR:-}" /data/local/tmp /tmp "${HOME:-}"; do
-        if [ -n "$_d" ] && [ -d "$_d" ] && [ -w "$_d" ]; then
-            _counter_dir="$_d"
-            break
-        fi
-    done
-    [ -n "$_counter_dir" ] || _counter_dir="."
-    counter_file="$_counter_dir/hnc_test_counters_$$"
+    counter_file="$_hnc_suite_dir/counters"
     rm -f "$counter_file"
     (
         . "$HNC_REPO_ROOT/test/lib.sh"
