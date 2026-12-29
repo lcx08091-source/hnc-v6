@@ -28,8 +28,6 @@ case "$ARCH" in
     arm) OUTBIN="$BINDIR/armeabi-v7a" ;;
     *)   OUTBIN="$BINDIR" ;;
 esac
-BPF_SRC="../../src/dpid/bpf/hnc_clsact.bpf.c"
-
 mkdir -p "$BINDIR"
 
 # ── 1. BPF object (little-endian bpfel + strict -std=c11 -Wall -Wextra -Wcast-align -Werror) ──
@@ -43,8 +41,14 @@ if [ "${HNC_SKIP_BPF_BUILD:-0}" != "1" ]; then
             exit 1
         fi
     else
-        "$BPFCC" -O2 -g -target bpfel -mcpu=v2 -std=c11 -Wall -Wextra -Wcast-align -Werror -D__TARGET_ARCH_arm64 \
-            -c "$BPF_SRC" -o "$BINDIR/hnc_clsact.o"
+        # llvm-strip -g 会保留 BTF 行号。以仓库为根固定相对路径，避免记录构建机目录。
+        (
+            case "$BPFCC" in /*) ;; */*) BPFCC="$PWD/$BPFCC" ;; esac
+            cd ../..
+            "$BPFCC" -O2 -g -fdebug-compilation-dir=. -target bpfel -mcpu=v2 -std=c11 \
+                -Wall -Wextra -Wcast-align -Werror -D__TARGET_ARCH_arm64 \
+                -c src/dpid/bpf/hnc_clsact.bpf.c -o bin/hnc_clsact.o
+        )
         if [ -f "$BINDIR/hnc_clsact.o" ]; then
             llvm-strip -g "$BINDIR/hnc_clsact.o" 2>/dev/null \
               || strip -g "$BINDIR/hnc_clsact.o" 2>/dev/null || true
