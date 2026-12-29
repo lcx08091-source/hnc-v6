@@ -431,6 +431,153 @@ function copyText(t) {
 }
 function closeDD() { $$('.dd.open').forEach(function (d) { d.classList.remove('open'); }); }
 
+/* 只在打开或核对时读取。切换弹层后，旧请求不得重绘新面板或重发通知。 */
+(function () {
+  var path = '/api/notifications', writing = null;
+  var categories = {
+    unknown: '新设备接入', anomaly: '异常流量', quota: '流量配额',
+    online: '设备上线', offline: '设备离线', network: '网络卡顿', security: '隐私预警'
+  };
+  var switches = ['enabled'].concat(Object.keys(categories));
+  var modes = { auto: '自动 · 优先 Shell', shell: '仅 Shell', root: '仅 Root' };
+  function validHour(h) { return Number.isInteger(h) && h >= 0 && h <= 23; }
+  function valid(data) {
+    var c = data && data.config;
+    return c && data.ok === true && typeof data.local === 'boolean' && typeof data.revision === 'string' && data.revision.trim() &&
+      Object.keys(c).length === switches.length + 3 &&
+      Object.keys(modes).indexOf(c.mode) >= 0 && validHour(c.quiet_start) && validHour(c.quiet_end) &&
+      switches.every(function (key) { return typeof c[key] === 'boolean'; });
+  }
+  function same(c, saved) { return Object.keys(c).every(function (k) { return c[k] === saved[k]; }); }
+  function resultText(r) {
+    if (!r) return '暂无发送记录';
+    if (!Number.isSafeInteger(r.ts) || r.ts <= 0 || r.ts > 8640000000000) return '发送记录未确认';
+    // 不展示任意命令输出、告警正文或原始接口错误。
+    var source = r.via === 'shell' ? 'Shell' : r.via === 'root' ? 'Root' : '';
+    var label = r.category === 'test' ? '测试通知' : Object.keys(categories).indexOf(r.category) >= 0 ? categories[r.category] : '系统通知';
+    var number = r.category === 'test' && /^HNC 通知测试 · ([0-9]{4}) · /.exec(r.detail);
+    if (number) label += ' ' + number[1];
+    var status = r.status === 'posted' && source ? '查到系统记录，请下拉查看' :
+      r.status === 'unavailable' ? '发送方式不可用' : r.status === 'failed' ? '发送失败' : '系统未确认投递，请下拉查看';
+    return [label, source, new Date(r.ts * 1000).toLocaleString(), status].filter(Boolean).join(' · ');
+  }
+  function hourSelect(id, title, hour) {
+    var options = '';
+    for (var i = 0; i < 24; i++) options += '<option value="' + i + '"' + (hour === i ? ' selected' : '') + '>' + pad2(i) + ':00</option>';
+    return '<label class="field">' + title + '<select class="selbox" id="notify-' + id + '">' + options + '</select></label>';
+  }
+  function form(data) {
+    var c = data.config;
+    function row(k, label) {
+      return '<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;min-height:44px;font-weight:600;font-size:14px"><span>' + label + '</span>' +
+        toggle(c[k], 'data-local="notify-' + k + '" aria-label="' + label + '"') + '</div>';
+    }
+    return (data.local ? '' : '<div class="note warn">远程只读。请在运行 HNC 的手机上修改或试发。</div>') +
+      row('enabled', '发送系统通知') +
+      '<label class="field">发送方式<select id="notify-mode" class="selbox">' + Object.keys(modes).map(function (k) {
+        return '<option value="' + k + '"' + (c.mode === k ? ' selected' : '') + '>' + modes[k] + '</option>';
+      }).join('') + '</select></label>' +
+      '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(144px,1fr));column-gap:16px">' +
+        Object.keys(categories).map(function (k) { return row(k, categories[k]); }).join('') + '</div>' +
+      '<div class="note">各项检测和原有免打扰规则仍然生效。网络卡顿来自黑匣子，最多每 15 分钟提醒一次。</div>' +
+      '<div class="grid2">' + hourSelect('start', '免打扰开始', c.quiet_start) + hourSelect('end', '免打扰结束', c.quiet_end) + '</div>' +
+      '<div class="note">起止相同表示全天允许。手动试发使用已保存的方式，忽略通知开关与免打扰时段。</div>' +
+      '<div id="notify-last" class="note" role="status">' + (data.last ? '最近记录 · ' : '') + esc(resultText(data.last)) + '</div>' +
+      (data.local ? '<div class="btns"><button class="btn sec press" id="notify-test">试发一条</button>' +
+        '<button class="btn pri press" id="notify-save">保存设置</button></div>' : '');
+  }
+  function open() {
+    sheet('<h3>系统通知</h3><div class="sub">通知仅提示事件，不显示设备和隐私详情。来源可能显示为 Shell，横幅由系统决定。</div>' +
+      '<div id="notify-panel"><div id="notify-fields" style="display:grid;gap:10px"></div>' +
+      '<div class="note" role="status" id="notify-status" style="margin:10px 0"></div>' +
+      '<div class="btns"><button class="btn sec press" data-close>关闭</button>' +
+      '<button class="btn sec press" id="notify-read" hidden>重新读取</button></div></div>',
+      { kind: 'notifications', tall: true });
+    var panel = $('#notify-panel'), fields = $('#notify-fields'), retry = $('#notify-read'), state = null;
+    function active() { return $('#sheet').dataset.kind === 'notifications' && $('#notify-panel') === panel; }
+    function status(text, warn) {
+      var hint = $('#notify-status', panel);
+      hint.className = warn ? 'note warn' : 'note';
+      hint.textContent = text;
+    }
+    function lock(busy) {
+      panel.setAttribute('aria-busy', String(busy));
+      $$('select,button', fields).forEach(function (el) { el.disabled = busy || !state || !state.local; });
+      retry.disabled = busy;
+    }
+    function read(attempt) {
+      if (!active()) return;
+      lock(true);
+      status(attempt ? '正在核对结果…' : '正在读取通知设置…');
+      return api.get(path).then(function (data) {
+        if (!active()) return;
+        if (!valid(data)) throw Error('invalid notification response');
+        state = data;
+        fields.innerHTML = form(state);
+        retry.hidden = state.local;
+        lock(false);
+        if (!attempt) return status('');
+        if (attempt.ack && state.revision === attempt.ack && same(attempt.config, state.config)) {
+          return status('已保存并核对通知设置');
+        }
+        status((attempt.warning || '保存结果与预期不符') + '，现已显示后端设置。', true);
+      }).catch(function (e) {
+        if (!active()) return;
+        state = null;
+        fields.innerHTML = '';
+        retry.hidden = false;
+        lock(false);
+        var message = e.status === 401 || e.status === 403 ? '授权失效，请重新登录后读取' :
+          e.status === 404 ? '当前后端未提供系统通知接口' : '未能读取通知设置，请检查连接后重新读取';
+        status((attempt ? (attempt.warning || '保存结果待确认') + '。' : '') + message, true);
+      });
+    }
+    function submit(test) {
+      if (!active() || !state || !state.local || writing || panel.getAttribute('aria-busy') === 'true') return;
+      var c = { mode: $('#notify-mode', fields).value, quiet_start: Number($('#notify-start', fields).value), quiet_end: Number($('#notify-end', fields).value) };
+      switches.forEach(function (k) { c[k] = $('[data-local="notify-' + k + '"]', fields).getAttribute('aria-checked') === 'true'; });
+      if (test && !same(c, state.config)) return status('请先保存更改，再试发通知。', true);
+      lock(true);
+      status(test ? '正在试发…' : '正在保存…');
+      writing = api.post(test ? path + '/test' : path, test ? {} : { revision: state.revision, config: c }, { maxTime: 12, timeout: 15000 })
+        .then(function (data) {
+          if (!active()) return;
+          if (test) {
+            if (!data || data.ok !== true || !data.result || data.result.category !== 'test') return read({ warning: '试发结果待确认' });
+            $('#notify-last', fields).textContent = resultText(data.result);
+            status('');
+            lock(false);
+            return;
+          }
+          return read({ config: c, ack: valid(data) && data.local && same(c, data.config) && data.revision });
+        }, function (e) {
+          var warning = test ? '试发结果待确认，请检查通知栏' : '保存结果待确认';
+          if (e.status === 409) warning = '设置已变更或有操作正在进行，请核对后再操作';
+          if (e.status === 429) warning = test ? '试发过于频繁，请稍后再试' : '操作频繁，请稍后再试';
+          if (e.status === 401 || e.status === 403) warning = '无权操作，请检查本机授权';
+          return read({ warning: warning });
+        });
+      writing = writing.catch(function () { return read({ warning: '操作结果待确认' }); }).then(function () { writing = null; });
+    }
+    retry.onclick = function () { if (!retry.disabled) read(); };
+    fields.onclick = function (e) {
+      var t = evEl(e);
+      if (t.id === 'notify-save' || t.id === 'notify-test') submit(t.id === 'notify-test');
+      else if (t.hasAttribute('data-local') && !t.disabled) status('');
+    };
+    fields.onchange = function () { status(''); };
+    if (writing) {
+      lock(true);
+      status('等待上次操作完成…');
+      writing.then(function () { read(); });
+    } else read();
+  }
+  document.addEventListener('click', function (e) {
+    var target = evEl(e);
+    if (target && target.closest && target.closest('[data-act="notifications-open"]')) open();
+  });
+})();
+
 /* ═════════════════════ 告警 ═════════════════════ */
 var ALERT_KIND = {
   unknown_device: ['新设备接入', 'var(--orange)', devSvg('router', 'mini')],
@@ -479,7 +626,8 @@ function renderAlertsSheet(keep) {
   var subTxt = list.length
     ? '未读 ' + S.alerts.unread + ' · 共 ' + list.length + ' 条' + (groups.length < list.length ? ' · 已折叠为 ' + groups.length + ' 项' : '')
     : '暂时没有告警';
-  var html = '<h3>告警</h3><div class="sub">' + subTxt + '</div>' +
+  var html = '<h3>告警</h3><div class="sub">' + subTxt +
+    ' · <button type="button" class="linkish press" style="min-height:36px" data-act="notifications-open">系统通知</button></div>' +
     (groups.length ? '<div>' + groups.slice(0, 60).map(function (g) {
       var a = g.head, ex = a && a.extra && typeof a.extra === 'object' ? a.extra : null;
       var k = ALERT_KIND[a.kind] || ['告警', 'var(--blue)'], d = a.mac ? devBy(a.mac) : null, nm = d ? d.name : (a.mac || '');

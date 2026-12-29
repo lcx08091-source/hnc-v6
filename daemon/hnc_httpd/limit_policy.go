@@ -7,8 +7,7 @@
 //   - 生效: 与 WebUI 完全同一条路径 —— actionRuleSet / actionRuleClear /
 //     actionBLAdd / actionBLDel(→ apply_device_rule.sh → tc/iptables/rules.json),
 //     并持有 s.actionMu, 与用户动作严格串行, tc/iptables/rules.json 三者一致。
-//   - v6.0 锁解耦加固: 配额预警系统通知移出 s.actionMu 锁临界区异步投递并施加 3s 硬超时,
-//     彻底防止 ColorOS 通知服务卡顿冻结整个 WebUI 10 秒!
+//   - 同轮配额通知在释放 s.actionMu 和 c.mu 后合并为一个类别信号，异步执行由 notify 负责。
 //   - 手动基线(base): 控制器不改 rules.json 以外的"真相"。每轮读 rules.json 的
 //     当前规则(obs); 若 obs 与"控制器上次施加后观测到的"(LastObserved)不同,
 //     按字段采纳外部修改。显式手动操作另经 manualResult 保存，覆盖中断后按预写记录恢复。
@@ -31,7 +30,6 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -45,6 +43,7 @@ import (
 	"time"
 
 	"hnc.io/dpid/alert"
+	"hnc.io/dpid/notify"
 	"hnc.io/dpid/tzlocal"
 )
 
@@ -58,62 +57,13 @@ const (
 	defThrottleDownKb      = 1000
 	defThrottleUpKb        = 500
 	limitAuditTID          = "limitctl"
-	quotaNotifyTimeout     = 3 * time.Second // v6.0: 锁外异步系统通知硬超时上限
-	limitMaxTrackedDevices = 512             // v6.1 RC2: 设备跟踪表与日志表硬上限
+	limitMaxTrackedDevices = 512 // v6.1 RC2: 设备跟踪表与日志表硬上限
 	limitDeadDevPruneAge   = 30 * 24 * time.Hour
 )
 
 // limitUsageMonthKeep /api/usage_month 最近被请求后, DPI 下限保持计算多久(v5.26 T4)。必须长于
 // limitHistEvery: 下限每 15 分钟才刷新一次, 窗口短于它会让刷新时刻多半已过期 → 接口一直走回退。
 const limitUsageMonthKeep = 30 * time.Minute
-
-type quotaAsyncNotif struct {
-	title string
-	body  string
-}
-
-// quotaNotifyExecFn 系统通知执行钩子(默认走带进程组隔离与 3s 硬超时的 cmd notification; 单测可安全替换)。
-var (
-	quotaNotifyMu     sync.RWMutex
-	quotaNotifyExecFn = defaultQuotaNotifyExec
-)
-
-func getQuotaNotifyExecFn() func(context.Context, string, string) error {
-	quotaNotifyMu.RLock()
-	fn := quotaNotifyExecFn
-	quotaNotifyMu.RUnlock()
-	return fn
-}
-
-func setQuotaNotifyExecFn(fn func(context.Context, string, string) error) func() {
-	quotaNotifyMu.Lock()
-	old := quotaNotifyExecFn
-	quotaNotifyExecFn = fn
-	quotaNotifyMu.Unlock()
-	return func() {
-		quotaNotifyMu.Lock()
-		quotaNotifyExecFn = old
-		quotaNotifyMu.Unlock()
-	}
-}
-
-func defaultQuotaNotifyExec(ctx context.Context, title, body string) error {
-	const cmdBin = "/system/bin/cmd"
-	if _, err := os.Stat(cmdBin); err != nil {
-		return nil
-	}
-	_, err := ExecIsolatedAndroidCmd(
-		ctx,
-		quotaNotifyTimeout,
-		cmdBin,
-		"notification", "post",
-		"-S", "bigtext",
-		"-t", title,
-		"hnc_alert",
-		body,
-	)
-	return err
-}
 
 // ── 纯数据类型 ────────────────────────────────────────────────
 
@@ -498,8 +448,9 @@ type devObs struct {
 }
 
 type limitCtl struct {
-	hncDir   string
-	actionMu sync.Locker // = &server.actionMu; 锁序: actionMu → mu
+	emitNotify func(hncDir, category string)
+	hncDir     string
+	actionMu   sync.Locker // = &server.actionMu; 锁序: actionMu → mu
 
 	mu           sync.Mutex
 	policies     map[string]*devicePolicy
@@ -539,14 +490,15 @@ type limitCtl struct {
 
 func newLimitCtl(hncDir string, actionMu sync.Locker) *limitCtl {
 	c := &limitCtl{
-		hncDir:    hncDir,
-		actionMu:  actionMu,
-		policies:  map[string]*devicePolicy{},
-		st:        ctlStateFile{Version: 1, Devices: map[string]*ctlDevState{}},
-		logged:    map[string]string{},
-		view:      map[string]limitView{},
-		poke:      make(chan struct{}, 1),
-		jsonCache: newJSONFileCache(),
+		emitNotify: notify.Emit,
+		hncDir:     hncDir,
+		actionMu:   actionMu,
+		policies:   map[string]*devicePolicy{},
+		st:         ctlStateFile{Version: 1, Devices: map[string]*ctlDevState{}},
+		logged:     map[string]string{},
+		view:       map[string]limitView{},
+		poke:       make(chan struct{}, 1),
+		jsonCache:  newJSONFileCache(),
 	}
 	c.apply = c.applyViaActions
 	c.load()
@@ -1181,7 +1133,7 @@ func (c *limitCtl) tick(now time.Time) {
 		}
 	}
 
-	var pendingNotifs []quotaAsyncNotif
+	var deviceNotify bool
 	suppressed := len(keys) > 0 && cleanupRulesSuppressed(c.hncDir)
 	view := map[string]limitView{}
 	for _, mac := range keys {
@@ -1249,10 +1201,8 @@ func (c *limitCtl) tick(now time.Time) {
 		}
 		eff := effectiveRule(s.Base, quotaVerdictOf(q, exceeded || preserved), ws, now)
 
-		if exceeded && !sim {
-			if n := c.maybeAlert(mac, s, q, period, dayKey, monKey, usedDay, usedMon, now); n != nil {
-				pendingNotifs = append(pendingNotifs, *n)
-			}
+		if exceeded && !sim && c.maybeAlert(mac, s, q, period, dayKey, monKey, usedDay, usedMon, now) {
+			deviceNotify = true
 		}
 
 		if !sim && rulesOK && s.Adopted {
@@ -1337,17 +1287,16 @@ func (c *limitCtl) tick(now time.Time) {
 	c.viewMu.Unlock()
 
 	// v6.0/v6.1 锁解耦: 规则落地已完成, 立即释放 s.actionMu!
-	// 全局配额检查仅持 c.mu 写持久化告警状态, 所有 cmd notification 一律移出 c.mu 锁外异步投递!
+	// 全局配额检查仅持 c.mu 写持久化告警状态, 统一在 c.mu 锁外异步投递。
 	unlockAll()
 
 	c.mu.Lock()
-	globalNotifs := c.checkGlobalQuotaCachedLocked(monKey, ms, now, useIdleCache)
+	globalNotify := c.checkGlobalQuotaCachedLocked(monKey, ms, now, useIdleCache)
 	c.saveStateLocked(now, false)
 	c.mu.Unlock()
 
-	pendingNotifs = append(pendingNotifs, globalNotifs...)
-	if len(pendingNotifs) > 0 {
-		dispatchQuotaNotificationsAsync(pendingNotifs)
+	if (deviceNotify || globalNotify) && c.emitNotify != nil {
+		c.emitNotify(c.hncDir, "quota")
 	}
 }
 
@@ -1707,8 +1656,8 @@ func (c *limitCtl) applyViaActions(mac string, from, to limitRule) applyResult {
 	return out
 }
 
-// maybeAlert 写入持久化告警文件并返回待在锁外异步投递的系统通知载荷。
-func (c *limitCtl) maybeAlert(mac string, s *ctlDevState, q *quotaPolicy, period, dayKey, monKey string, usedDay, usedMon uint64, now time.Time) *quotaAsyncNotif {
+// maybeAlert 写入站内告警，成功时才请求锁外系统通知。详情不传给系统通知器。
+func (c *limitCtl) maybeAlert(mac string, s *ctlDevState, q *quotaPolicy, period, dayKey, monKey string, usedDay, usedMon uint64, now time.Time) bool {
 	key := dayKey
 	alerted := &s.AlertedDay
 	used, limGB := usedDay, q.DailyGB
@@ -1717,12 +1666,12 @@ func (c *limitCtl) maybeAlert(mac string, s *ctlDevState, q *quotaPolicy, period
 		key, alerted, used, limGB, label = monKey, &s.AlertedMonth, usedMon, q.MonthlyGB, "本计费月"
 	}
 	if *alerted == key {
-		return nil
+		return false
 	}
 	acfg := alert.NewConfig(c.hncDir)
 	uc := alert.LoadConfig(acfg.AlertsConfigPath)
 	if !uc.Enabled {
-		return nil
+		return false
 	}
 	act := "限速"
 	if q.Action == "block" {
@@ -1744,14 +1693,11 @@ func (c *limitCtl) maybeAlert(mac string, s *ctlDevState, q *quotaPolicy, period
 	}
 	if err := alert.Append(acfg.AlertsJSONLPath, a); err != nil { // v5.26 T7: 唯一权威(带 flock)
 		log.Printf("limitctl: alert append: %v", err)
-		return nil
+		return false
 	}
 	*alerted = key
 	c.dirty = true
-	return &quotaAsyncNotif{
-		title: "HNC · 设备配额",
-		body:  a.Detail,
-	}
+	return true
 }
 
 // ── actions ──────────────────────────────────────────────────

@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -24,7 +23,7 @@ import (
 func TestWave4RC6_LeakGuardHostCaptureAwakeWhenHotspotOff(t *testing.T) {
 	s, _, dir := newV6TestMux(t)
 	lg := s.v6State().leakGuard
-	lg.notifyExec = func(context.Context, string, ...string) error { return nil }
+	lg.emitNotify = nil
 
 	act := Activity{
 		Known:         true,
@@ -121,7 +120,7 @@ func TestWave4RC6_LeakGuardBothScopeRollbackAndProtectedMACFilter(t *testing.T) 
 	s, mux, dir := newV6TestMux(t)
 	filterStubConn(t, dir)
 	lg := s.v6State().leakGuard
-	lg.notifyExec = func(context.Context, string, ...string) error { return nil }
+	lg.emitNotify = nil
 
 	apMAC := "02:1a:2b:3c:4d:5e"
 	clientMAC := "aa:bb:cc:dd:ee:42"

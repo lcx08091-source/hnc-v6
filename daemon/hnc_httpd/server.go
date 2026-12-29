@@ -19,6 +19,7 @@ import (
 	"hnc_httpd/internal/webasset"
 
 	"hnc.io/dpid/clockhwm"
+	"hnc.io/dpid/notify"
 	"hnc.io/dpid/ruleseen"
 	"hnc.io/dpid/runfs"
 	"hnc.io/dpid/tzlocal"
@@ -48,6 +49,9 @@ type server struct {
 	draining                 atomic.Bool
 	manualRepair             atomic.Bool
 	filterSeen               atomic.Uint32 // 只读配置存在性，仅当前服务实例有效
+	notificationTestMu       sync.Mutex
+	notificationTestAt       time.Time
+	notificationTestSend     notify.Sender
 
 	blackboxWakeOnce       sync.Once
 	blackboxWakeCh         chan struct{}
@@ -171,6 +175,8 @@ func (s *server) handler() http.Handler {
 	mux.HandleFunc("/api/dpi_history", s.apiDPIHistory)
 	// rc30.5: alert log (unknown device detection)
 	mux.HandleFunc("/api/alert_config", s.apiAlertConfig)
+	mux.HandleFunc("/api/notifications", s.apiNotifications)
+	mux.HandleFunc("/api/notifications/test", s.apiNotificationTest)
 	mux.HandleFunc("/api/online_hours", s.apiOnlineHours)
 	mux.HandleFunc("/api/alerts", s.apiAlerts)
 	// rc30.6: per-app rate limit config

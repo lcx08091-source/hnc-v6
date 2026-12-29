@@ -4433,8 +4433,7 @@ function v6RenderPrivacySubviewHtml() {
         '<div class="v6-adv-body">' +
           '<div class="lgd-ctrl-bar">' +
             '<div class="lgd-switches">' +
-              '<div class="lgd-sw-row"><span>发现明文泄露时发系统通知<small>在手机状态栏实时弹出安全提醒</small></span>' + toggle(lg.notify_enabled, 'data-v6-tog="lgd-notify" aria-label="发现明文泄露时发系统通知"') + '</div>' +
-              '<div class="lgd-sw-row"><span>锁屏通知隐藏中间敏感数字<small>仅影响手机系统弹窗，下方列表始终展示完整原文</small></span>' + toggle(lg.lockscreen_mask, 'data-v6-tog="lgd-mask" aria-label="锁屏通知隐藏中间敏感数字"') + '</div>' +
+              '<div class="lgd-sw-row"><span>发现明文泄露时发系统通知<small>受本机系统通知设置控制，提醒不含泄露原文</small></span>' + toggle(lg.notify_enabled, 'data-v6-tog="lgd-notify" aria-label="发现明文泄露时发系统通知"') + '</div>' +
             '</div>' +
             '<div class="lgd-cfg-box">' +
               '<div class="v6-num-grid">' +
@@ -6523,9 +6522,7 @@ function v6BindEvents() {
       var kind = vTog.getAttribute('data-v6-tog');
       if (kind !== 'express' && kind !== 'express-auto' && kind !== 'leash') vTog.setAttribute('aria-checked', String(nextOn));
       if (kind === 'lgd-notify') {
-        v6SaveLeakGuardConfig({ notify_enabled: nextOn }, vTog, nextOn ? '已开启手机状态栏提醒' : '已关闭手机状态栏提醒');
-      } else if (kind === 'lgd-mask') {
-        v6SaveLeakGuardConfig({ lockscreen_mask: nextOn }, vTog, nextOn ? '已开启锁屏敏感位隐藏' : '已关闭锁屏敏感位隐藏');
+        v6SaveLeakGuardConfig({ notify_enabled: nextOn }, vTog, nextOn ? '已允许发送泄露提醒' : '已关闭手机状态栏提醒');
       } else if (kind === 'express') {
         v6PostExpress({ enabled: nextOn }, vTog);
       } else if (kind === 'express-auto') {

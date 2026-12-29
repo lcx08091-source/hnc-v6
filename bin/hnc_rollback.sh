@@ -74,7 +74,7 @@ rb_is_cfg_whitelisted() {
         leakguard_config.json|vector_express.json|update_leash.json|thermo_cruise.json|\
         rmac_policy.json|webui_access.json|dpi_fp_prototypes.json|self_policy.json|\
         rules.json|self_firewall.json|device_names.json|templates.json|conn_blocks.json|app_limits.json|\
-        limit_policies.json|autorate.json|alerts_config.json|app_controls.json|\
+        limit_policies.json|autorate.json|alerts_config.json|notifications.json|app_controls.json|\
         dns_takeover.json|encdns.json|mac_aliases.json|dpi_user_rules.json|\
         phone_usage_config.json|dpi_experiment.json|device_ident_override.json|\
         startup_fp.json|fp_prototypes.json|dpi_self_config.json)

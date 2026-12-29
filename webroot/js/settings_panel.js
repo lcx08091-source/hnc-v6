@@ -10,6 +10,7 @@ function renderSettingsPanel(anim1) {
   var alertIssue = S.alertCfgError || (!S.alertCfg ? '告警配置尚未读取' : '');
   var retryConfig = cfgIssue ? sBtn(['orange', 'refresh'], '配置状态未确认', esc(cfgIssue), 'cfg-retry', '重新读取') : '';
   var retryAlerts = alertIssue ? sBtn(['orange', 'refresh'], '告警设置未确认', esc(alertIssue), 'alert-retry', '重新读取') : '';
+  var notifications = sBtn(['blue', 'gear'], '系统通知', 'Android 通知栏 · 提醒类型与免打扰', 'notifications-open');
   var gsOn = c.global_shaper_enabled === true, hsAuto = c.hotspot_autostart === true, lv = S.live || {};
   var flowSt = setDualFlowStats(lv, rs), tempSt = setDualTempStats(lv, rs);
   var groups = [];
@@ -34,8 +35,8 @@ function renderSettingsPanel(anim1) {
     sItem(['orange', 'rocket'], '硬件 offload', '热点转发路径采样', val(esc(guardView.label), guardView.warning ? 'warn' : '')) +
     sItem(['red', 'shield'], '网站封锁 · DNS 层', '封锁网站时顺带拦掉该设备对这个域名的 DNS 查询，第一次连接就拦住', val({ available: '可用', unavailable: '内核不支持（只按 IP 拦）', unknown: '首次封锁时检测' }[c.conn_block_dns_layer] || '—', c.conn_block_dns_layer === 'unavailable' ? 'warn' : 'ok'))]);
   groups.push(['设备', rmacPolicyHtml(c) + mergeSettingsHtml()]);   // 随机 MAC 无感继承 + 防绕过护栏 + 合并建议
-  // 告警总开关 + 新设备接入提醒(后端早就有, 旧新界面都没做设置)
-  groups.push(['告警', sItem(['red', 'bolt'], '告警总开关', '关掉后所有提醒都不再产生（已有记录保留）', toggle(ac.enabled !== false, 'data-set="amaster" aria-label="告警总开关"')) +
+  // 系统通知和告警检测分别读取，任何一侧不可用时仍能操作另一侧。
+  groups.push(['告警', notifications + sItem(['red', 'bolt'], '告警总开关', '控制下方的告警检测，关闭后保留已有记录', toggle(ac.enabled !== false, 'data-set="amaster" aria-label="告警总开关"')) +
     sFold('ud', ['blue', 'wifi'], '新设备接入提醒', '陌生设备连上热点时提醒；认识的设备可在告警里点「认识它」',
       '<div class="grid2"><label class="field">免打扰开始' + inp('ud-qs', ud.quiet_hour_start != null ? ud.quiet_hour_start : 23, '点', 'type="number" min="0" max="23"') + '</label><label class="field">免打扰结束' + inp('ud-qe', ud.quiet_hour_end != null ? ud.quiet_hour_end : 7, '点', 'type="number" min="0" max="23"') + '</label></div>' +
       '<label class="field">同一台设备最短提醒间隔' + inp('ud-iv', num(ud.min_interval_sec, 1800) / 60, '分钟', 'type="number" min="0" step="any"') + '</label>' +
@@ -176,7 +177,7 @@ function renderSettingsPanel(anim1) {
     if ((alerts && alertIssue) || (cfgIssue && /^scard-(hs|rem|qos|guard|devm)$/.test(key))) {
       sub = alerts ? '告警设置未确认' : '配置状态未确认';
       badgeHtml = '<span class="badge b-warn">待核验</span>';
-      rowsHtml = alerts ? retryAlerts : retryConfig + (key === 'scard-rem' ? tokenRows : key === 'scard-devm' ? mergeSettingsHtml() : '');
+      rowsHtml = alerts ? retryAlerts + notifications : retryConfig + (key === 'scard-rem' ? tokenRows : key === 'scard-devm' ? mergeSettingsHtml() : '');
     }
     var isOpen = !!S.open[key];
     return '<div class="sgrp scard glass' + (isOpen ? ' open' : '') + '" data-foldkey="' + key + '" data-ic-color="' + ic[0] + '">' +
@@ -200,7 +201,7 @@ function renderSettingsPanel(anim1) {
       '<span class="badge b-acc">' + curStyleName.split(' · ')[0] + '</span>',
       gMap['外观'] || ''),
     scard('scard-alert', ['orange', 'bolt'], '告警与配额提醒',
-      '新设备接入提醒 · 月度流量配额 · 异常流量检测',
+      '系统通知 · 新设备接入 · 月度配额 · 异常流量',
       '<span class="badge ' + (ac.enabled !== false ? 'b-ok' : 'b-gray') + '">' + (ac.enabled !== false ? '已开启' : '已关闭') + '</span>',
       gMap['告警'] || '')
   ];

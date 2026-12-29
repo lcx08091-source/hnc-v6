@@ -1,11 +1,7 @@
-// Package alert handles HNC unauthorized-device detection and notification
-// persistence. It is consumed by hnc_watchdog on a 5-minute cadence:
-//
-//  1. Read hotspotd's devices.json (current active MACs).
-//  2. Diff against data/known_devices.json (everything ever observed).
-//  3. For each new MAC, emit an "unknown_device" alert.
-//  4. Append the alert to run/alerts.jsonl.
-//  5. Best-effort: post an Android system notification via `cmd notification`.
+// Package alert records unauthorized devices and traffic anomalies. The watchdog
+// scans a verified device snapshot on membership changes and every five minutes.
+// Traffic history is only scanned on the periodic pass. Delivery is asynchronous
+// and separate from in-app records. Only event categories leave this package.
 //
 // Why JSONL for alerts: append-only, no read-modify-write races, easy to
 // stream from /api/alerts, trivial to truncate when older than 30 days.
@@ -22,12 +18,10 @@
 package alert
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -36,8 +30,6 @@ import (
 	"time"
 
 	"hnc.io/dpid/runfs"
-
-	"hnc.io/dpid/safeexec"
 )
 
 // ──────────── config and storage paths ────────────
@@ -51,6 +43,8 @@ type Config struct {
 	AlertsConfigPath string // user prefs (enabled, quiet hours, etc.)
 	// Notification posting can be disabled in tests / when running outside Android.
 	DisableNotify bool
+	// Done suppresses queued work once the watchdog stops. Nil for one-shot callers.
+	Done <-chan struct{}
 }
 
 func NewConfig(hncDir string) Config {
@@ -161,21 +155,25 @@ func MarkKnown(cfg Config, mac string) error {
 
 // ──────────── devices.json reader ────────────
 
-type hotspotDev struct {
+// Device contains the fields needed from a verified devices.json snapshot.
+type Device struct {
 	IP       string `json:"ip"`
 	MAC      string `json:"mac"`
 	Hostname string `json:"hostname"`
 	HostSrc  string `json:"hostname_src"`
 	LastSeen int64  `json:"last_seen"`
 	Status   string `json:"status"`
+	Iface    string `json:"iface"`
+	Sim      bool   `json:"sim"`
+	Online   *bool  `json:"online"`
 }
 
-func readDevicesJSON(path string) map[string]hotspotDev {
-	b, err := os.ReadFile(path)
+func readDevicesJSON(path string) map[string]Device {
+	b, err := runfs.ReadRegular(path, 4<<20)
 	if err != nil || len(b) == 0 {
 		return nil
 	}
-	m := map[string]hotspotDev{}
+	m := map[string]Device{}
 	if err := json.Unmarshal(b, &m); err != nil {
 		return nil
 	}
@@ -237,10 +235,15 @@ func rotateAndAppendAlertsLocked(path string, curSize int64, line []byte) error 
 }
 
 func appendAlertUnderLock(path string, line []byte) error {
-	if st, err := os.Stat(path); err == nil && st.Size()+int64(len(line)) > alertsMaxFileBytes {
-		return rotateAndAppendAlertsLocked(path, st.Size(), line)
+	if st, err := os.Lstat(path); err == nil {
+		if !runfs.ValidRegular(st) {
+			return errors.New("告警记录类型无效")
+		}
+		if st.Size()+int64(len(line)) > alertsMaxFileBytes {
+			return rotateAndAppendAlertsLocked(path, st.Size(), line)
+		}
 	}
-	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0o644)
 	if err != nil {
 		return err
 	}
@@ -256,6 +259,12 @@ func appendAlertUnderLock(path string, line []byte) error {
 // 使用稳定旁路锁文件 path+".lock" 进行跨进程 flock(LOCK_EX), 超过 2MB 上限时通过
 // 临时文件 fsync + Rename 原子替换替代原地 Truncate(0), 防止无锁读者读到空文件或半截行。
 func Append(path string, a Alert) error {
+	return appendRecord(path, a, true)
+}
+
+// When the caller holds the known-device ledger, never wait for the alert
+// locks. A busy log leaves that MAC retryable on the next device scan.
+func appendRecord(path string, a Alert, wait bool) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
@@ -265,17 +274,24 @@ func Append(path string, a Alert) error {
 	}
 	line := append(b, '\n')
 
-	alertsAppendMu.Lock()
+	lockMode := syscall.LOCK_EX
+	if wait {
+		alertsAppendMu.Lock()
+	} else if !alertsAppendMu.TryLock() {
+		return errors.New("告警记录繁忙")
+	} else {
+		lockMode |= syscall.LOCK_NB
+	}
 	defer alertsAppendMu.Unlock()
 
 	lockPath := path + ".lock"
-	lf, lerr := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o644)
+	lf, lerr := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0o644)
 	if lerr != nil {
-		return appendAlertUnderLock(path, line)
+		return lerr
 	}
 	defer lf.Close()
-	if ferr := syscall.Flock(int(lf.Fd()), syscall.LOCK_EX); ferr != nil {
-		return appendAlertUnderLock(path, line)
+	if ferr := syscall.Flock(int(lf.Fd()), lockMode); ferr != nil {
+		return ferr
 	}
 	defer syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
 	return appendAlertUnderLock(path, line)
@@ -292,43 +308,8 @@ func makeAlertID(kind, mac string, ts int64) string {
 	return fmt.Sprintf("%s_%s_%d", kind, strings.ReplaceAll(mac, ":", ""), bucket)
 }
 
-// ──────────── notification posting (Android best-effort) ────────────
-
-// postNotification tries to surface the alert as an Android system
-// notification. Returns nil on success, error on failure — the caller
-// must NOT treat failure as fatal; we always have the in-app alert log.
-//
-// We try `cmd notification post` first (Android 8+, root required, works on
-// AOSP/Pixel and most GKI ROMs). Some MIUI / ColorOS builds reject this
-// call. There's no clean fallback that works everywhere, so we just log
-// and rely on the WebUI's bell-badge UX.
-func postNotification(title, body string) error {
-	// v5.12 + RC4: 10s 硬超时 + Setpgid 进程组强杀 + WaitDelay。
-	// `cmd notification` 依赖 ART 运行环境, 必须保留宿主进程中的
-	// BOOTCLASSPATH / SYSTEMSERVERCLASSPATH / ANDROID_* 等环境变量, 严禁清空。
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, "cmd", "notification", "post",
-		"-S", "bigtext",
-		"-t", title,
-		"hnc_alert",
-		body)
-	cmd.Env = os.Environ()
-	safeexec.Harden(cmd, 2*time.Second)
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("cmd notification: %v (out=%q)", err, string(out))
-	}
-	return nil
-}
-
-// ──────────── main detection entry point ────────────
-
-// Run executes one detection pass. Idempotent. Returns the number of new
-// alerts emitted (useful for tests and watchdog logging).
-//
-// Designed to be cheap when nothing has changed (no new MACs) — that's the
-// common case, called every 5 min.
+// Run retains the standalone, periodic scan entry point. The watchdog supplies
+// its verified snapshot directly to ScanDevices and schedules RunTraffic separately.
 func Run(cfg Config) (int, error) {
 	uc, _, err := ReadConfig(cfg.AlertsConfigPath)
 	if err != nil {
@@ -337,47 +318,46 @@ func Run(cfg Config) (int, error) {
 	if !uc.Enabled {
 		return 0, nil
 	}
-
-	emitted := 0
-	if uc.UnknownDevice.Enabled {
-		n, err := detectUnknownDevices(cfg, uc)
-		if err != nil {
-			return emitted, err
-		}
-		emitted += n
+	n, err := detectUnknownDevices(cfg, uc)
+	if err != nil {
+		return n, err
 	}
-	// rc30.7: anomaly traffic detection (off by default, opt-in).
-	if uc.AnomalyTraffic.Enabled {
-		n, err := detectAnomalyTraffic(cfg, uc)
-		if err != nil {
-			return emitted, err
-		}
-		emitted += n
-	}
-	// v5.26 T4: monthly quota 检测已迁到 httpd 的 limitCtl(与设备配额同一
-	// 数据源/口径), 此处不再做 —— 见 limit_policy.go checkGlobalQuotaLocked。
-	return emitted, nil
+	m, err := detectAnomalyTraffic(cfg, uc)
+	return n + m, err
 }
 
 func detectUnknownDevices(cfg Config, uc AlertConfig) (int, error) {
-	devs := readDevicesJSON(cfg.DevicesJSON)
-	if len(devs) == 0 {
+	if !uc.UnknownDevice.Enabled {
 		return 0, nil
 	}
+	return (DeviceEvent{Devices: readDevicesJSON(cfg.DevicesJSON)}).scan(cfg, uc)
+}
 
+// recordUnknown returns the MACs for which a new in-app alert actually landed.
+func recordUnknown(cfg Config, uc AlertConfig, devs map[string]Device) (map[string]bool, error) {
+	if len(devs) == 0 || !uc.Enabled || !uc.UnknownDevice.Enabled {
+		return nil, nil
+	}
 	now := time.Now().Unix()
-	// 锁内一次读改写，只登记这轮真正的新设备。旧快照不能重新添回
-	// 在扫描期间已被用户拆分、删除的记录，也不能在损坏时发出一批误报。
-	fresh := make(map[string]hotspotDev)
+	cooldown := uc.UnknownDevice.MinIntervalSec
+	if cooldown <= 0 {
+		cooldown = 1800
+	}
+	// Validate before writing anything. Record the in-app alert first, then
+	// acknowledge the MAC. If the ledger commit fails, the recent log tells
+	// the next scan which records already succeeded.
+	emitted := make(map[string]bool)
+	var appendErr error
 	err := withKnownDevicesLock(cfg.KnownDevicesPath, func() error {
 		ledger, err := checkedKnownLedger(cfg.KnownDevicesPath)
 		if err != nil {
 			return err
 		}
 		dirty := false
+		var recent map[string]struct{}
 		for m, d := range devs {
 			mac := normalizeMAC(m)
-			if mac == "" || d.Status == "blocked" {
+			if mac == "" || d.Status == "blocked" || d.Sim || (d.Online != nil && !*d.Online) {
 				continue
 			}
 			if e := ledger.MACs[mac]; e != nil {
@@ -387,8 +367,17 @@ func detectUnknownDevices(cfg Config, uc AlertConfig) (int, error) {
 				}
 				continue
 			}
+			if recent == nil {
+				recent = loadRecentAlerts(cfg.AlertsJSONLPath, now-cooldown)
+			}
+			if _, alerted := recent["unknown_device:"+mac]; !alerted {
+				if err := appendRecord(cfg.AlertsJSONLPath, unknownAlert(mac, d, now), false); err != nil {
+					appendErr = err
+					continue
+				}
+				emitted[mac] = true
+			}
 			ledger.MACs[mac] = &knownEntry{FirstSeen: now}
-			fresh[mac] = d
 			dirty = true
 		}
 		if dirty {
@@ -397,60 +386,25 @@ func detectUnknownDevices(cfg Config, uc AlertConfig) (int, error) {
 		return nil
 	})
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	if len(fresh) == 0 {
-		return 0, nil
+	return emitted, appendErr
+}
+
+func unknownAlert(mac string, d Device, now int64) Alert {
+	hostname := d.Hostname
+	if hostname == "" || d.HostSrc == "mac" {
+		hostname = "未识别设备"
 	}
-	emitted := 0
-	// First, find the cooldown window for re-alerting the same MAC.
-	cooldown := int64(uc.UnknownDevice.MinIntervalSec)
-	if cooldown <= 0 {
-		cooldown = 1800
+	return Alert{
+		ID:     makeAlertID("unknown_device", mac, now),
+		Ts:     now,
+		Kind:   "unknown_device",
+		MAC:    mac,
+		IP:     d.IP,
+		Detail: hostname,
+		Extra:  map[string]interface{}{"hostname_src": d.HostSrc},
 	}
-	recentAlerts := loadRecentAlerts(cfg.AlertsJSONLPath, now-cooldown)
-
-	for mac, d := range fresh {
-		// Recently alerted? Skip the noise.
-		if _, alerted := recentAlerts["unknown_device:"+mac]; alerted {
-			continue
-		}
-
-		// Build alert.
-		hostname := d.Hostname
-		if hostname == "" || d.HostSrc == "mac" {
-			hostname = "未识别设备"
-		}
-		a := Alert{
-			ID:     makeAlertID("unknown_device", mac, now),
-			Ts:     now,
-			Kind:   "unknown_device",
-			MAC:    mac,
-			IP:     d.IP,
-			Detail: hostname,
-			Extra: map[string]interface{}{
-				"hostname_src": d.HostSrc,
-			},
-		}
-		if err := appendAlert(cfg.AlertsJSONLPath, a); err != nil {
-			// Best-effort. Continue with next MAC.
-			continue
-		}
-		emitted++
-
-		// Try to post system notification — only if not in quiet hours.
-		// v5.12: 免打扰按真实本地时区判断(旧 time.Now() 在 Android 上是 UTC,
-		// 默认 23-7 免打扰在东八区变成 07:00-15:00: 白天静音、半夜推送)。
-		if !cfg.DisableNotify && !inQuietHours(nowLocal(), uc.UnknownDevice) {
-			title := "HNC · 陌生设备"
-			body := fmt.Sprintf("%s (%s) 已连入热点", hostname, mac)
-			_ = postNotification(title, body)
-			// We intentionally ignore the error: the in-app alert is
-			// the source of truth; system notifications are bonus.
-		}
-	}
-
-	return emitted, nil
 }
 
 // loadRecentAlerts streams the last ~50 KB of the alerts file and returns
@@ -459,11 +413,11 @@ func detectUnknownDevices(cfg Config, uc AlertConfig) (int, error) {
 // of how large the alerts file has grown.
 func loadRecentAlerts(path string, since int64) map[string]struct{} {
 	out := map[string]struct{}{}
-	st, err := os.Stat(path)
-	if err != nil {
+	st, err := os.Lstat(path)
+	if err != nil || !runfs.ValidRegular(st) {
 		return out
 	}
-	f, err := os.Open(path)
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
 	if err != nil {
 		return out
 	}

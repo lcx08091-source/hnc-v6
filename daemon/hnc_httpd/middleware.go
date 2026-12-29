@@ -289,6 +289,8 @@ func (s *server) authMiddleware(next http.Handler) http.Handler {
 func isWritePath(p string) bool {
 	switch p {
 	case "/api/action",
+		"/api/notifications",
+		"/api/notifications/test",
 		"/api/self/toggle",
 		"/api/self/auto_expand/toggle",
 		"/api/self/auto_promote/toggle",
@@ -406,6 +408,7 @@ func isSensitiveReadPath(p string) bool {
 		"/api/fg_compare",
 		"/api/dpi_rulepack",
 		"/api/alerts",
+		"/api/notifications",
 		"/api/dpi_history",
 		"/api/app_limits",
 		"/api/whoami",

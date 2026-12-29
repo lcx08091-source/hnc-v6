@@ -1764,25 +1764,3 @@ func appLimitApplyLoop() {
 }
 
 var appQosStateFn = readState
-
-func alertScanLoop() {
-	cfg := alert.NewConfig(hncDir)
-	if !sleepUntil(30 * time.Second) {
-		return
-	}
-	tk := time.NewTicker(alertScanEvery)
-	defer tk.Stop()
-	for {
-		n, err := alert.Run(cfg)
-		if err != nil {
-			logf("alert scan error: %v", err)
-		} else if n > 0 {
-			logf("alert scan: emitted %d new alert(s)", n)
-		}
-		select {
-		case <-stopCh:
-			return
-		case <-tk.C:
-		}
-	}
-}

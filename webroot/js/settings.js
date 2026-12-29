@@ -558,12 +558,14 @@ function schedDesc(c) {
   return a.length ? '已启用 · ' + a.join(' · ') : '按时段 / 充电状态自动开关热点 · 未启用';
 }
 function remoteUrl() { var i = S.ifaceInfo || {}, h = i.gateway || i.ip || S.hotspot.ip; return h ? 'https://' + h + ':8443' : ''; }
-/* USB / 蓝牙共享只上报不管控 */
+/* /api/live 只提供共享接口探测快照，不能据此判断某个设备的规则是否生效。 */
 function tetherNote(l) {
   var u = Array.isArray(l.usb_tether) ? l.usb_tether : [], b = Array.isArray(l.bt_tether) ? l.bt_tether : [];
   if (!u.length && !b.length) return '';
   var what = [u.length ? 'USB 共享' : '', b.length ? '蓝牙共享' : ''].filter(Boolean).join(' + ');
-  return '<div class="row">' + gi('orange', 'warn') + '<span class="tx"><div class="t">检测到' + what + '</div><div class="s">USB/蓝牙共享的设备不受 HNC 管控：限速、封锁、统计只作用于 WiFi 热点</div></span>' + val(esc(u.concat(b).join(' · ')), 'warn') + '</div>';
+  return sItem(['orange', 'warn'], '检测到' + what + '接口',
+    '<span style="overflow-wrap:anywhere">' + esc(u.concat(b).join(' · ')) + '</span>。仅凭接口无法确认设备限速、封锁或统计是否生效。' +
+    (u.length ? '请在系统设置中切换 USB 共享，HNC 不会自动切换。' : ''));
 }
 // 只有当前接口确实使用根 HTB 的配置回读才允许校准。旧能力探测和浏览器偏好均不能代替它。
 function qosConfigKey(c) {

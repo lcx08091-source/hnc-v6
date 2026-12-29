@@ -51,7 +51,7 @@ func doV6JSONReq(t *testing.T, mux *http.ServeMux, method, path, body string) *h
 	return rec
 }
 
-// ── 1. LeakGuard 全链路单测: 合并事件、实时设备名、防注入通知、锁屏打码、双栈封锁、SSE 与清空 ──
+// ── 1. LeakGuard 全链路单测: 合并事件、实时设备名、防注入通知、固定脱敏、双栈封锁、SSE 与清空 ──
 
 func TestV6LeakGuardFullLifecycleAndInjectionGuard(t *testing.T) {
 	s, mux, dir := newV6TestMux(t)
@@ -66,28 +66,15 @@ func TestV6LeakGuardFullLifecycleAndInjectionGuard(t *testing.T) {
 		"aa:bb:cc:dd:ee:01": "小明的Pad"
 	}`), 0o644)
 
-	// 拦截并记录 Android 状态栏原生通知调用参数（验证纯参数数组直调、/system/bin/cmd、控制字符与危险符号剥离）
-	var notifyMu sync.Mutex
-	type notifyCall struct {
-		bin  string
-		args []string
-	}
-	var calls []notifyCall
-	notifyDone := make(chan struct{}, 4)
-
+	// 系统通知进程的 argv 与超时由 notify 包验证。此处只允许安装目录和固定类别，
+	// 即使用户旧配置关闭了数字打码，也不应把任何事件内容送到系统通知器。
 	lg := s.v6State().leakGuard
-	lg.notifyExec = func(ctx context.Context, bin string, args ...string) error {
-		if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-			t.Errorf("notification context missing 2s timeout deadline")
+	var calls atomic.Int32
+	lg.emitNotify = func(hncDir, category string) {
+		if hncDir != dir || category != "security" {
+			t.Errorf("unexpected notification: %q %q", hncDir, category)
 		}
-		notifyMu.Lock()
-		calls = append(calls, notifyCall{bin: bin, args: append([]string(nil), args...)})
-		notifyMu.Unlock()
-		select {
-		case notifyDone <- struct{}{}:
-		default:
-		}
-		return nil
+		calls.Add(1)
 	}
 
 	// 模拟 dpid 写入含恶意命令注入字符的明文泄露事件
@@ -137,33 +124,8 @@ func TestV6LeakGuardFullLifecycleAndInjectionGuard(t *testing.T) {
 		t.Fatalf("WebUI raw_value/raw_snippet should remain unmasked: %+v", gotEv)
 	}
 
-	// 等待异步通知完成并校验防注入与锁屏打码
-	select {
-	case <-notifyDone:
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for async Android notification")
-	}
-	notifyMu.Lock()
-	if len(calls) != 1 {
-		t.Fatalf("expected 1 notification call, got %d", len(calls))
-	}
-	c0 := calls[0]
-	notifyMu.Unlock()
-
-	if c0.bin != "/system/bin/cmd" {
-		t.Fatalf("expected /system/bin/cmd, got %q", c0.bin)
-	}
-	if len(c0.args) != 6 || c0.args[0] != "notification" || c0.args[1] != "post" || c0.args[2] != "-t" {
-		t.Fatalf("unexpected cmd notification argv: %#v", c0.args)
-	}
-	maskedBody := c0.args[5]
-	for _, forbidden := range []string{";", "$", "`", "\n", "\r", "13812345678"} {
-		if strings.Contains(maskedBody, forbidden) {
-			t.Fatalf("notification body leaked unmasked/dangerous token %q: %q", forbidden, maskedBody)
-		}
-	}
-	if !strings.Contains(maskedBody, "****") || !strings.Contains(maskedBody, "[小明的Pad]") {
-		t.Fatalf("masked notification body missing expected markers: %q", maskedBody)
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("expected 1 security signal, got %d", got)
 	}
 
 	// 校验系统告警已通过 alert.Append 写入 run/alerts.jsonl
@@ -172,7 +134,7 @@ func TestV6LeakGuardFullLifecycleAndInjectionGuard(t *testing.T) {
 		t.Fatalf("expected alert.Append record in alerts.jsonl, err=%v content=%s", err, string(alertsBytes))
 	}
 
-	// 测试 POST /api/leakguard/config: 关闭 lockscreen_mask 后验证通知输出完整格式 + 写入 leakguard_ctrl.json
+	// 测试 POST /api/leakguard/config: 保留旧 lockscreen_mask 值与配置文件兼容性
 	cfgRec := doV6JSONReq(t, mux, http.MethodPost, "/api/leakguard/config",
 		`{"capacity":500,"cooldown_sec":0,"notify_enabled":true,"lockscreen_mask":false}`)
 	if cfgRec.Code != http.StatusOK {
@@ -196,17 +158,13 @@ func TestV6LeakGuardFullLifecycleAndInjectionGuard(t *testing.T) {
 		LeakType: "password",
 		RawValue: "MyPlainSecret99",
 	}})
-	select {
-	case <-notifyDone:
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for unmasked notification")
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("legacy lockscreen_mask=false should emit only a security signal, got %d total", got)
 	}
-	notifyMu.Lock()
-	unmaskedBody := calls[len(calls)-1].args[5]
-	notifyMu.Unlock()
-	wantExact := "[小明的Pad] 向 [plain.login.example] 明文泄露 [password]: [MyPlainSecret99]"
-	if unmaskedBody != wantExact {
-		t.Fatalf("lockscreen_mask=false body = %q, want %q", unmaskedBody, wantExact)
+	events := doV6JSONReq(t, mux, http.MethodGet, "/api/leakguard/events", "")
+	if err := json.Unmarshal(events.Body.Bytes(), &evResp); err != nil || evResp.Config.LockscreenMask ||
+		!strings.Contains(events.Body.String(), "MyPlainSecret99") {
+		t.Fatalf("legacy config or WebUI details lost: err=%v response=%s", err, events.Body)
 	}
 
 	// 测试 POST /api/leakguard/block-domain (域名拦截 + 纯 IPv6 拦截 + unblock)

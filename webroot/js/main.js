@@ -325,14 +325,21 @@ function ensureAboveTabbar(el) {
     }
     return;
   }
-  var waitMs = !motionOn() ? 30 : (typeof themePhys === 'function' ? themePhys().foldMs : 220);
-  setTimeout(function () {
-    var pg = $('#p-' + S.page); if (!pg) return;
+  var pg = $('#p-' + S.page);
+  var immediate = el.closest('[data-foldkey="scard-alert"]');
+  function align() {
+    if (!pg || !pg.contains(el) || pg.id !== 'p-' + S.page) return;
+    if (!el.open && !el.classList.contains('open')) return; // 原生 details 或 HNC 折叠卡
     var er = el.getBoundingClientRect(), br = bar.getBoundingClientRect();
     var overlap = er.bottom - (br.top - 16);
-    var maxUp = Math.min(320, Math.max(0, er.top - 76));
-    if (overlap > 0 && maxUp > 0) pg.scrollBy({ top: Math.min(overlap, maxUp), behavior: motionOn() ? 'smooth' : 'auto' });
-  }, waitMs);
+    var header = $('.header');
+    var top = header ? Math.max(76, header.getBoundingClientRect().bottom + 8) : 76;
+    var maxUp = Math.min(320, Math.max(0, er.top - top));
+    if (overlap > 0 && maxUp > 0) pg.scrollBy({ top: Math.min(overlap, maxUp), behavior: !immediate && motionOn() ? 'smooth' : 'auto' });
+  }
+  // 告警表单同步展开。避免聚焦输入框后再触发一次滚动。
+  if (immediate) align();
+  else setTimeout(align, !motionOn() ? 30 : (typeof themePhys === 'function' ? themePhys().foldMs : 220));
 }
 
 /* ═══ 顶栏热点手机本机 5G-A / Wi-Fi 7 MLO 全频段实时胶囊与双轨样条波形·四维干扰诊断弹层 ═══ */
@@ -3330,6 +3337,21 @@ function showRollbackBanner(rb) {
     }
   });
 
+  // 某些全屏 WebView 上报 0，而其他宿主已经避让了状态栏。仅在本机设置顶端留白下限。
+  var topInsets = ['0', '24', '32', '40', '48'];
+  var topInset = LS.get('hnc6.top_inset', '0');
+  function setTopInset(value) {
+    topInset = topInsets.indexOf(value) < 0 ? '0' : value;
+    if (topInset === '0') document.documentElement.style.removeProperty('--hnc-top-min');
+    else document.documentElement.style.setProperty('--hnc-top-min', topInset + 'px');
+  }
+  setTopInset(topInset);
+  document.addEventListener('change', function (e) {
+    if (e.target && e.target.id === 'top-inset') {
+      setTopInset(e.target.value);
+      LS.set('hnc6.top_inset', topInset);
+    }
+  });
   var _origRenderSettings = window.renderSettings;
   if (typeof _origRenderSettings === 'function') {
     window.renderSettings = function(anim1) {
@@ -3341,9 +3363,17 @@ function showRollbackBanner(rb) {
       if (bar && !$('#set-q')) {
         bar.insertAdjacentHTML('afterbegin',
           '<label class="glass search">' + ico('search') +
-            '<input id="set-q" type="search" placeholder="搜索设置项（如：密码、定时、限速、主题、备份、自检）" value="' + esc(S.setQ) + '" autocomplete="off">' +
+            '<input id="set-q" type="search" aria-label="搜索设置项" placeholder="搜索设置项，如密码、限速" value="' + esc(S.setQ) + '" autocomplete="off">' +
           '</label>'
         );
+      }
+      var look = $('#p-settings [data-foldkey="scard-look"] .scard-rows');
+      if (look && !$('#top-inset')) {
+        look.insertAdjacentHTML('beforeend',
+          '<label class="row"><span class="tx"><span class="t">顶部安全区</span><span class="s" style="display:block">状态栏挡住按钮时，调高最小留白。仅此浏览器生效。</span></span>' +
+          '<span class="box"><select id="top-inset" aria-label="顶部安全区">' + topInsets.map(function (v) {
+            return '<option value="' + v + '"' + (v === topInset ? ' selected' : '') + '>' + (v === '0' ? '自动' : v + ' px') + '</option>';
+          }).join('') + '</select></span></label>');
       }
       if (S.setQ && S.setQ.trim()) applySetSearch();
       if (wasFocused && $('#set-q')) {

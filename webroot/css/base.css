@@ -64,9 +64,17 @@
 }
 
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+/* 普通主题由 body 留白，固定顶栏主题由 header 和 page 留白。两者共用同一安全区。 */
+:root{--hnc-safe-top:var(--hnc-top-min,0px)}
+@supports (padding-top:env(safe-area-inset-top,0px)){
+  :root{--hnc-safe-top:var(--hnc-top-min,env(safe-area-inset-top,0px))}
+}
+@supports (padding-top:max(0px,env(safe-area-inset-top,0px))){
+  :root{--hnc-safe-top:max(var(--hnc-top-min,0px),env(safe-area-inset-top,0px))}
+}
 html,body{margin:0;height:100%}
 body{background:var(--bg);color:var(--text-1);font:15px/1.45 var(--font);-webkit-font-smoothing:antialiased;
-     display:flex;flex-direction:column;overflow:hidden;padding-top:env(safe-area-inset-top,0px)}
+     display:flex;flex-direction:column;overflow:hidden;padding-top:var(--hnc-safe-top)}
 button,input,select,textarea{font:inherit;color:inherit}
 button{background:none;border:0;padding:0;cursor:pointer;text-align:inherit}
 :focus-visible{outline:2px solid var(--blue);outline-offset:2px}
@@ -479,7 +487,7 @@ td.lb{font-family:var(--mono);font-weight:700;color:var(--text-1)}
 .al+.al{border-top:1px solid var(--divider)}
 .al i{width:9px;height:9px;border-radius:50%;margin-top:6px}
 .al .s{font-size:12px;color:var(--text-3)}
-.toast{position:fixed;z-index:94;left:50%;top:calc(env(safe-area-inset-top,0px) + 64px);transform:translate(-50%,-30px) scale(.8);opacity:0;pointer-events:none;visibility:hidden;
+.toast{position:fixed;z-index:94;left:50%;top:calc(var(--hnc-safe-top) + 64px);transform:translate(-50%,-30px) scale(.8);opacity:0;pointer-events:none;visibility:hidden;
   display:flex;align-items:center;gap:8px;max-width:calc(100% - 32px);padding:11px 18px 11px 14px;border-radius:999px;font-size:13.5px;font-weight:700;
   background:var(--card-solid);border:1px solid var(--stroke-2);box-shadow:var(--shadow-3);transition:transform .6s var(--q), opacity .25s, visibility 0s .6s}
 .toast.show{transform:translate(-50%,0);opacity:1;visibility:visible;transition:transform .6s var(--q), opacity .25s, visibility 0s}
@@ -727,7 +735,7 @@ button[disabled],.btn[disabled]{opacity:.45;pointer-events:none}
 .btns{flex-wrap:wrap}
 /* 保证 #sheet 确认弹层始终位于连接抽屉之上，绝不发生模态遮挡倒挂 */
 #scrim{z-index:82}
-#sheet{z-index:83;overflow:hidden!important;display:flex;flex-direction:column;max-height:88vh;max-height:min(88dvh,calc(100dvh - env(safe-area-inset-top,0px) - env(safe-area-inset-bottom,0px) - 20px))}
+#sheet{z-index:83;overflow:hidden!important;display:flex;flex-direction:column;max-height:88vh;max-height:min(88dvh,calc(100dvh - var(--hnc-safe-top) - env(safe-area-inset-bottom,0px) - 20px))}
 
 /* 已读水位状态：隐私安检已读后顶栏角标退去刺眼红底，转为柔和中性计数 */
 .hbtn #lgd-badge.is-read{
@@ -1134,7 +1142,7 @@ button[disabled],.btn[disabled]{opacity:.45;pointer-events:none}
   position:fixed!important;z-index:81;left:50%;bottom:calc(env(safe-area-inset-bottom,0px) + 10px);
   width:min(760px,calc(100% - 16px));
   max-height:86vh;
-  max-height:min(86dvh,calc(100dvh - env(safe-area-inset-top,0px) - env(safe-area-inset-bottom,0px) - 24px));
+  max-height:min(86dvh,calc(100dvh - var(--hnc-safe-top) - env(safe-area-inset-bottom,0px) - 24px));
   overflow:hidden;display:flex;flex-direction:column;padding:10px 15px 16px;border-radius:26px;
   background:var(--card-solid);border:1px solid var(--stroke-2);box-shadow:var(--shadow-3);
   transform:translate3d(-50%,calc(100% + 40px),0);opacity:0;pointer-events:none;

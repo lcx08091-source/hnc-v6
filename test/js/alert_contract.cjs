@@ -148,6 +148,13 @@ async function verify(page, html, call) {
     };
     S.alertCfg=null;
     go('settings');
+    // 展开后首个触摸立即保存，防止触摸命中按钮、合成 click 却落到相邻输入框。
+    window.aaSaveTargets=[];
+    for (const type of ['pointerdown','click']) {
+      document.addEventListener(type,e=>{
+        if (e.target.closest('[data-act="aa-save"]')) aaSaveTargets.push(type);
+      },true);
+    }
   });
   await page.waitForFunction(()=>S.alertCfg && S.alertCfg.monthly_quota && !S.alertCfgError);
   const open = async k => {
@@ -188,6 +195,7 @@ async function verify(page, html, call) {
   assert.equal(await an.locator('#aa-mb').inputValue(),'52');
   await an.locator('#aa-mb').fill('0');
   const zero=await submit(an.locator('[data-act="aa-save"]'));
+  assert.deepEqual(await page.evaluate(()=>window.aaSaveTargets),['pointerdown','click']);
   assert.equal(zero.status,200); assert.equal(zero.disk.detector.anomaly_traffic.min_bytes,0);
   const ud=await open('ud');
   assert.equal(await ud.locator('#ud-qs').inputValue(),'23');

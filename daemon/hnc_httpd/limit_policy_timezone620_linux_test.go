@@ -33,7 +33,6 @@ func zoneMonthView620(t *testing.T, f *ctlFixture, now time.Time, want uint64, s
 // 通过真实策略和历史文件建立一份已生效的旧账。系统命令和通知均由本地夹具接管。
 func zoneUsage620(t *testing.T, period string) (*ctlFixture, time.Time, string) {
 	t.Helper()
-	t.Cleanup(setQuotaNotifyExecFn(nil))
 	local := time.FixedZone("UTC+8", 8*3600)
 	now := time.Date(2026, 6, 5, 12, 0, 0, 0, local)
 	f := newFixture(t)
@@ -164,7 +163,6 @@ func TestPolicyTimezone620MissingThenZero(t *testing.T) {
 
 // 夏令时结束时，显示的小时和偏移会变，当天首秒和计费月首秒都不应变。
 func TestPolicyTimezone620DST(t *testing.T) {
-	t.Cleanup(setQuotaNotifyExecFn(nil))
 	// 固定 2026c 的月首回拨。用只含一次转换的 TZif v1 样本，避免系统升级后
 	// 失去重复午夜和账单月首重合的覆盖。真实时区由 calendarCases620 另外验证。
 	zone := make([]byte, 44)

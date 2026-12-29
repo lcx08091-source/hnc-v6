@@ -13,5 +13,3 @@ func FormatBytes(n uint64) string { return formatBytes(n) }
 func LookupHostname(devicesPath, mac string) string { return lookupHostname(devicesPath, mac) }
 
 func InQuietHours(now time.Time, u UnknownDevice) bool { return inQuietHours(now, u) }
-
-func PostNotification(title, body string) error { return postNotification(title, body) }

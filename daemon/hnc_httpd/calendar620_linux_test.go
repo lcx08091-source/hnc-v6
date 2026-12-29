@@ -147,7 +147,6 @@ func TestCalendar620DPIAndBilling(t *testing.T) {
 func TestCalendar620QuotaControl(t *testing.T) {
 	calendarCases620(t, func(t *testing.T, first, end time.Time) {
 		// 所有通知和执行均由现有控制器测试夹具截断，只改临时 rules.json。
-		t.Cleanup(setQuotaNotifyExecFn(nil))
 		f := newFixture(t)
 		f.writeDevices(map[string][2]int64{tMAC: {0, 0}})
 		if resp := f.c.actionQuotaSet(map[string]string{"mac": tMAC, "daily_gb": "0.001", "action": "block"}); !resp.OK {
