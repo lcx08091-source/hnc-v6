@@ -33,8 +33,7 @@ on:
 # PR runs stay isolated per ref and cancel superseded commits.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || 'release-serial' }}
-  # Supersede only the first 6.2.1 candidate after the combined-rate check failed.
-  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/release/v6.2.1' && github.event.before == '31ce618e0b3ea79ebd3dc50a0038b53de32ee820') }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build:
@@ -164,8 +163,6 @@ jobs:
             [ "$TAG" = "$MODULE_VERSION" ] \
               || { echo "ERROR: git tag '$TAG' != module.prop version '$MODULE_VERSION'" >&2; exit 1; }
             echo "Tag-push mode: release for $TAG (verified == module.prop)"
-          elif [ "$GITHUB_EVENT_NAME" = "push" ] && [ "$GITHUB_REF" = "refs/heads/release/v6.2.1" ]; then
-            echo "Build only while combined global and device shaping is under verification"
           elif [ "$GITHUB_EVENT_NAME" = "push" ] && { [ "$GITHUB_REF" = "refs/heads/main" ] || [ "$GITHUB_REF" = "refs/heads/release/$MODULE_VERSION" ]; }; then
             # 以 module.prop 版本发布。正式包可先从发布分支构建，
             # 下载就绪后再将同一提交同步到 main，切换稳定 OTA。
