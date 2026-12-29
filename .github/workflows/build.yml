@@ -588,7 +588,8 @@ jobs:
           # v5.22: webroot/css/*.css 与 webroot/js/*.js(WebUI 拆分后的样式/脚本)随
           # webroot/ 递归打包 —— 下面的排除规则不得匹配它们; artifact_sanity_check.sh
           # 的必需文件清单逐个校验(arm64 / armv7 两个包)。
-          zip -rqX "$OUT" . \
+          # 详细日志由 OTA 从对应标签读取。模块保留离线 WebUI 更新日志。
+          zip -9rqX "$OUT" . \
             -x ".*" \
             -x "*/.*" \
             -x "*.zip" \
@@ -635,6 +636,7 @@ jobs:
             -x "CODE-ARCHITECTURE-REVIEW-*.md" \
             -x "PATCH-NOTES-*.md" \
             -x "MIGRATION-PROPOSAL-*.md" \
+            -x "CHANGELOG.md" \
             -x "ARCHITECTURE.md" \
             -x "EVOLUTION.md" \
             -x "COMPATIBILITY.md" \
@@ -659,7 +661,7 @@ jobs:
           # C-78②: update.json zipUrl 仅指向 -arm64.zip, 移除 32 位包内 updateJson= 防止管理器 OTA 误拉 arm64 包被 customize.sh 中止
           sed -i '/^updateJson=/d' "$STAGE/module.prop"
           echo armeabi-v7a > "$STAGE/bin/hnc_pkg_abi"
-          (cd "$STAGE" && zip -rqX "$GITHUB_WORKSPACE/$OUT7" .)
+          (cd "$STAGE" && zip -9rqX "$GITHUB_WORKSPACE/$OUT7" .)
           rm -rf "$STAGE"
           echo "OUT_ZIP_ARMV7=$OUT7" >> $GITHUB_ENV
           ls -lh "$OUT7"
