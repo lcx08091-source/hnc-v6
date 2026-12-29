@@ -1,7 +1,7 @@
 id=hotspot_net_ctl
-name=Hotspot Network Control (HNC) · 6.2.1 Dev
-version=v6.2.0
-versionCode=6020000
+name=Hotspot Network Control (HNC)
+version=v6.2.1
+versionCode=6020001
 author=HNC Team
-description=HNC v6.2.0 · 6.2.1 开发快照，手动试装。新增本机系统通知，修复窄屏搜索、顶栏遮挡和告警保存错位。
+description=HNC v6.2.1 · 新增本机系统通知与免打扰，改善大字号和窄屏布局，修复设备归属、告警保存及重启恢复。
 updateJson=https://raw.githubusercontent.com/lcx08091-source/hnc-v6/main/update.json
