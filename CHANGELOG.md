@@ -16,7 +16,9 @@
 
 ## [Unreleased]
 
-## [6.5.0] - 2026-12-29
+## [6.5.0-rc.1] - 2026-12-29
+
+**Dev 真机候选版，版本码 `6049301`。** 从 `v6.3.0-rc.4`（`6029304`）升级前，先结束蜂窝试用并确认已恢复，导出配置，保留[同架构 RC4 原包](https://github.com/lcx08091-source/hnc-v6/releases/tag/v6.3.0-rc.4)。在「设置 → 关于 → 模块更新」选择 Dev。armv7 仅限 Magisk 手动安装。切回稳定通道只改变订阅。需要退回时手动安装 RC4 并重启，详见[真机测试与回退说明](https://github.com/lcx08091-source/hnc-v6/blob/v6.5.0-rc.1/docs/v6.5/05-rc1-phone.md)。
 
 ### Added
 
@@ -43,7 +45,7 @@
 ### Internals
 
 - 事件地址合并分配，同一热点会话共用短时连接表采样。采集配置通知合并，停采后释放相关计时器。
-- 新增离线 Linux 网络命名空间验收工具，复核真实进程、双向传输、短时稳态及异常恢复。Android 真机适配范围见 [兼容性](COMPATIBILITY.md)。
+- 新增离线 Linux 网络命名空间验收工具，复核真实进程、双向传输、短时稳态及异常恢复。Android 真机适配范围见[兼容性](https://github.com/lcx08091-source/hnc-v6/blob/v6.5.0-rc.1/COMPATIBILITY.md)。
 
 ## [6.3.0-rc.4] - 2026-12-26
 
