@@ -1,0 +1,1069 @@
+{
+  "started_utc": "2026-12-29T10:45:04+00:00",
+  "suite": "full",
+  "environment": {
+    "module": {
+      "version": "v6.5.0",
+      "versionCode": "6050000"
+    },
+    "linux": "6.12.122+deb13-cloud-amd64",
+    "arch": "x86_64",
+    "iperf3": "iperf 3.18",
+    "webroot_sha256": "b3a2a31ebf1029fc30e59dce1c4eb2045f055dd304c5dbe0e7f13a45a06dc391",
+    "native_sha256": "85e910bfcc6c0fb7dc60be2c80da3c179cba3a3ef8487c0219351dc8c0b455ee",
+    "private_netns": 3,
+    "offload": "adapter_null",
+    "veth": [
+      "wlan2",
+      "cell0"
+    ],
+    "capabilities": {
+      "probe_iface": "wlan2",
+      "tc_qos_mode": "compat",
+      "uplink_mode": "ifb_htb",
+      "tc_cake": true,
+      "tc_fq_codel": true,
+      "tc_htb": true
+    },
+    "discovery": "watchdog",
+    "programs": [
+      "hnc_dpid",
+      "hnc_httpd",
+      "hnc_launcher",
+      "hnc_watchdog",
+      "hotspotd"
+    ],
+    "dpi": {
+      "capture_status": "active",
+      "interface": "wlan2",
+      "mode": "ok",
+      "module_version": "v6.5.0",
+      "ipv6_capture": true,
+      "tls_events_at_start": 3
+    }
+  },
+  "completed": true,
+  "method": {
+    "seconds_per_transfer": 12,
+    "excluded_start_s": 2,
+    "receiver": "iperf3 -s",
+    "udp_offered_factor": 1.05,
+    "udp_payload_bytes": 1200,
+    "tolerance_percent": 15,
+    "max_attempts": 2,
+    "light_delta_ms": 5,
+    "saturated_p95_ms": 250,
+    "recovery_window_s": 2
+  },
+  "latency": {
+    "v4": {
+      "direct": {
+        "sent": 100,
+        "received": 100,
+        "lost": 0,
+        "p50_ms": 0.043,
+        "p95_ms": 0.071,
+        "max_ms": 0.151
+      },
+      "light": {
+        "sent": 100,
+        "received": 100,
+        "lost": 0,
+        "p50_ms": 0.081,
+        "p95_ms": 0.092,
+        "max_ms": 0.129
+      },
+      "p95_delta_ms": 0.021,
+      "down": {
+        "saturated": {
+          "sent": 100,
+          "received": 100,
+          "lost": 0,
+          "p50_ms": 0.341,
+          "p95_ms": 0.602,
+          "max_ms": 0.715
+        },
+        "recovery": {
+          "sent": 40,
+          "received": 40,
+          "lost": 0,
+          "p50_ms": 0.085,
+          "p95_ms": 0.098,
+          "max_ms": 0.134
+        }
+      },
+      "up": {
+        "saturated": {
+          "sent": 100,
+          "received": 100,
+          "lost": 0,
+          "p50_ms": 0.369,
+          "p95_ms": 0.635,
+          "max_ms": 0.803
+        },
+        "recovery": {
+          "sent": 40,
+          "received": 40,
+          "lost": 0,
+          "p50_ms": 0.088,
+          "p95_ms": 0.113,
+          "max_ms": 0.277
+        }
+      }
+    },
+    "v6": {
+      "direct": {
+        "sent": 100,
+        "received": 100,
+        "lost": 0,
+        "p50_ms": 0.049,
+        "p95_ms": 0.084,
+        "max_ms": 0.18
+      },
+      "light": {
+        "sent": 100,
+        "received": 100,
+        "lost": 0,
+        "p50_ms": 0.085,
+        "p95_ms": 0.097,
+        "max_ms": 0.144
+      },
+      "p95_delta_ms": 0.013,
+      "down": {
+        "saturated": {
+          "sent": 100,
+          "received": 100,
+          "lost": 0,
+          "p50_ms": 0.356,
+          "p95_ms": 0.629,
+          "max_ms": 0.652
+        },
+        "recovery": {
+          "sent": 40,
+          "received": 40,
+          "lost": 0,
+          "p50_ms": 0.081,
+          "p95_ms": 0.1,
+          "max_ms": 0.105
+        }
+      },
+      "up": {
+        "saturated": {
+          "sent": 100,
+          "received": 100,
+          "lost": 0,
+          "p50_ms": 0.369,
+          "p95_ms": 0.64,
+          "max_ms": 0.658
+        },
+        "recovery": {
+          "sent": 40,
+          "received": 40,
+          "lost": 0,
+          "p50_ms": 0.091,
+          "p95_ms": 0.126,
+          "max_ms": 0.604
+        }
+      }
+    }
+  },
+  "control": {
+    "modes": [
+      {
+        "mode": "compat",
+        "classes": {
+          "wlan2": "class htb 1:1 root rate 10Mbit ceil 10Mbit burst 25Kb cburst 25Kb",
+          "ifb0": "class htb 1:1 root rate 10Mbit ceil 10Mbit burst 25Kb cburst 25Kb"
+        }
+      },
+      {
+        "mode": "precise",
+        "classes": {
+          "wlan2": "class htb 1:1 root rate 10Mbit ceil 10Mbit burst 10Kb cburst 10Kb",
+          "ifb0": "class htb 1:1 root rate 10Mbit ceil 10Mbit burst 10Kb cburst 10Kb"
+        }
+      },
+      {
+        "mode": "compat",
+        "classes": {
+          "wlan2": "class htb 1:1 root rate 10Mbit ceil 10Mbit burst 25Kb cburst 25Kb",
+          "ifb0": "class htb 1:1 root rate 10Mbit ceil 10Mbit burst 25Kb cburst 25Kb"
+        }
+      }
+    ],
+    "reset": {
+      "wlan2": "class htb 1:1 root rate 1Gbit ceil 1Gbit burst 204744b cburst 204744b",
+      "ifb0": "class htb 1:1 root rate 1Gbit ceil 1Gbit burst 204744b cburst 204744b"
+    },
+    "device_counters_bytes": {
+      "before": {
+        "wlan2": [
+          "50",
+          26314
+        ],
+        "ifb0": [
+          "50",
+          7668
+        ]
+      },
+      "after_ping": {
+        "wlan2": [
+          "50",
+          26746
+        ],
+        "ifb0": [
+          "50",
+          8100
+        ]
+      },
+      "after_same_rule": {
+        "wlan2": [
+          "50",
+          26746
+        ],
+        "ifb0": [
+          "50",
+          8100
+        ]
+      }
+    }
+  },
+  "dpi_reload": {
+    "tls_matches": 18,
+    "applied_s": 4.649,
+    "removed_s": 5.153
+  },
+  "throughput": [
+    {
+      "name": "v4-1-down-TCP",
+      "attempts": [
+        {
+          "mbps": 0.9503,
+          "bytes": 1187840,
+          "seconds": 10.000002,
+          "protocol": "TCP",
+          "streams": 4,
+          "direction": "down",
+          "ip": 4,
+          "target_mbps": 1,
+          "error_pct": -4.97,
+          "passed": true
+        }
+      ]
+    },
+    {
+      "name": "v4-1-down-UDP",
+      "attempts": [
+        {
+          "mbps": 0.9657,
+          "bytes": 1207200,
+          "seconds": 10.000595,
+          "udp_lost_percent_total": 6.865,
+          "protocol": "UDP",
+          "streams": 1,
+          "direction": "down",
+          "ip": 4,
+          "target_mbps": 1,
+          "error_pct": -3.43,
+          "passed": true
+        }
+      ]
+    },
+    {
+      "name": "v4-1-up-TCP",
+      "attempts": [
+        {
+          "mbps": 0.9601,
+          "bytes": 1200128,
+          "seconds": 10.000002,
+          "protocol": "TCP",
+          "streams": 4,
+          "direction": "up",
+          "ip": 4,
+          "target_mbps": 1,
+          "error_pct": -3.99,
+          "passed": true
+        }
+      ]
+    },
+    {
+      "name": "v4-1-up-UDP",
+      "attempts": [
+        {
+          "mbps": 0.9656,
+          "bytes": 1207200,
+          "seconds": 10.001398,
+          "udp_lost_percent_total": 6.794,
+          "protocol": "UDP",
+          "streams": 1,
+          "direction": "up",
+          "ip": 4,
+          "target_mbps": 1,
+          "error_pct": -3.44,
+          "passed": true
+        }
+      ]
+    },
+    {
+      "name": "v6-1-down-TCP",
+      "attempts": [
+        {
+          "mbps": 0.9405,
+          "bytes": 1175552,
+          "seconds": 9.999606,
+          "protocol": "TCP",
+          "streams": 4,
+          "direction": "down",
+          "ip": 6,
+          "target_mbps": 1,
+          "error_pct": -5.95,
+          "passed": true
+        }
+      ]
+    },
+    {
+      "name": "v6-1-down-UDP",
+      "attempts": [
+        {
+          "mbps": 0.9514,
+          "bytes": 1189200,
+          "seconds": 9.999998,
+          "udp_lost_percent_total": 8.314,
+          "protocol": "UDP",
+          "streams": 1,
+          "direction": "down",
+          "ip": 6,
+          "target_mbps": 1,
+          "error_pct": -4.86,
+          "passed": true
+        }
+      ]
+    },
+    {
+      "name": "v6-1-up-TCP",
+      "attempts": [
+        {
+          "mbps": 0.9372,
+          "bytes": 1171456,
+          "seconds": 9.999234,
+          "protocol": "TCP",
+          "streams": 4,
+          "direction": "up",
+          "ip": 6,
+          "target_mbps": 1,
+          "error_pct": -6.28,
+          "passed": true
+        }
+      ]
+    },
+    {
+      "name": "v6-1-up-UDP",
+      "attempts": [
+        {
+          "mbps": 0.9505,
+          "bytes": 1188000,
+          "seconds": 9.998454,
+          "udp_lost_percent_total": 8.321,
+          "protocol": "UDP",
+          "streams": 1,
+          "direction": "up",
+          "ip": 6,
+          "target_mbps": 1,
+          "error_pct": -4.95,
+          "passed": true
+        }
+      ]
+    },
+    {
+      "name": "v4-20-down-TCP",
+      "attempts": [
+        {
+          "mbps": 19.118,
+          "bytes": 23891968,
+          "seconds": 9.997692,
+          "protocol": "TCP",
+          "streams": 4,
+          "direction": "down",
+          "ip": 4,
+          "target_mbps": 20,
+          "error_pct": -4.41,
+          "passed": true,
+          "latency": {
+            "saturated": {
+              "sent": 100,
+              "received": 100,
+              "lost": 0,
+              "p50_ms": 0.341,
+              "p95_ms": 0.602,
+              "max_ms": 0.715
+            },
+            "recovery": {
+              "sent": 40,
+              "received": 40,
+              "lost": 0,
+              "p50_ms": 0.085,
+              "p95_ms": 0.098,
+              "max_ms": 0.134
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "v4-20-down-UDP",
+      "attempts": [
+        {
+          "mbps": 19.3238,
+          "bytes": 24152400,
+          "seconds": 9.999015,
+          "udp_lost_percent_total": 7.747,
+          "protocol": "UDP",
+          "streams": 1,
+          "direction": "down",
+          "ip": 4,
+          "target_mbps": 20,
+          "error_pct": -3.381,
+          "passed": true
+        }
+      ]
+    },
+    {
+      "name": "v4-20-up-TCP",
+      "attempts": [
+        {
+          "mbps": 19.1216,
+          "bytes": 23900160,
+          "seconds": 9.999214,
+          "protocol": "TCP",
+          "streams": 4,
+          "direction": "up",
+          "ip": 4,
+          "target_mbps": 20,
+          "error_pct": -4.392,
+          "passed": true,
+          "latency": {
+            "saturated": {
+              "sent": 100,
+              "received": 100,
+              "lost": 0,
+              "p50_ms": 0.369,
+              "p95_ms": 0.635,
+              "max_ms": 0.803
+            },
+            "recovery": {
+              "sent": 40,
+              "received": 40,
+              "lost": 0,
+              "p50_ms": 0.088,
+              "p95_ms": 0.113,
+              "max_ms": 0.277
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "v4-20-up-UDP",
+      "attempts": [
+        {
+          "mbps": 19.324,
+          "bytes": 24154800,
+          "seconds": 9.999937,
+          "udp_lost_percent_total": 7.723,
+          "protocol": "UDP",
+          "streams": 1,
+          "direction": "up",
+          "ip": 4,
+          "target_mbps": 20,
+          "error_pct": -3.38,
+          "passed": true
+        }
+      ]
+    },
+    {
+      "name": "v6-20-down-TCP",
+      "attempts": [
+        {
+          "mbps": 18.8547,
+          "bytes": 23568384,
+          "seconds": 9.999998,
+          "protocol": "TCP",
+          "streams": 4,
+          "direction": "down",
+          "ip": 6,
+          "target_mbps": 20,
+          "error_pct": -5.726,
+          "passed": true,
+          "latency": {
+            "saturated": {
+              "sent": 100,
+              "received": 100,
+              "lost": 0,
+              "p50_ms": 0.356,
+              "p95_ms": 0.629,
+              "max_ms": 0.652
+            },
+            "recovery": {
+              "sent": 40,
+              "received": 40,
+              "lost": 0,
+              "p50_ms": 0.081,
+              "p95_ms": 0.1,
+              "max_ms": 0.105
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "v6-20-down-UDP",
+      "attempts": [
+        {
+          "mbps": 19.0176,
+          "bytes": 23772000,
+          "seconds": 9.999995,
+          "udp_lost_percent_total": 8.499,
+          "protocol": "UDP",
+          "streams": 1,
+          "direction": "down",
+          "ip": 6,
+          "target_mbps": 20,
+          "error_pct": -4.912,
+          "passed": true
+        }
+      ]
+    },
+    {
+      "name": "v6-20-up-TCP",
+      "attempts": [
+        {
+          "mbps": 18.8547,
+          "bytes": 23568384,
+          "seconds": 10.000013,
+          "protocol": "TCP",
+          "streams": 4,
+          "direction": "up",
+          "ip": 6,
+          "target_mbps": 20,
+          "error_pct": -5.726,
+          "passed": true,
+          "latency": {
+            "saturated": {
+              "sent": 100,
+              "received": 100,
+              "lost": 0,
+              "p50_ms": 0.369,
+              "p95_ms": 0.64,
+              "max_ms": 0.658
+            },
+            "recovery": {
+              "sent": 40,
+              "received": 40,
+              "lost": 0,
+              "p50_ms": 0.091,
+              "p95_ms": 0.126,
+              "max_ms": 0.604
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "v6-20-up-UDP",
+      "attempts": [
+        {
+          "mbps": 19.0168,
+          "bytes": 23770800,
+          "seconds": 9.999919,
+          "udp_lost_percent_total": 8.524,
+          "protocol": "UDP",
+          "streams": 1,
+          "direction": "up",
+          "ip": 6,
+          "target_mbps": 20,
+          "error_pct": -4.916,
+          "passed": true
+        }
+      ]
+    },
+    {
+      "name": "v4-100-down-TCP",
+      "attempts": [
+        {
+          "mbps": 95.6657,
+          "bytes": 119582720,
+          "seconds": 10.000047,
+          "protocol": "TCP",
+          "streams": 100,
+          "direction": "down",
+          "ip": 4,
+          "target_mbps": 100,
+          "error_pct": -4.334,
+          "passed": true
+        }
+      ]
+    },
+    {
+      "name": "v4-100-down-UDP",
+      "attempts": [
+        {
+          "mbps": 96.6088,
+          "bytes": 120759600,
+          "seconds": 9.999883,
+          "udp_lost_percent_total": 7.198,
+          "protocol": "UDP",
+          "streams": 1,
+          "direction": "down",
+          "ip": 4,
+          "target_mbps": 100,
+          "error_pct": -3.391,
+          "passed": true
+        }
+      ]
+    },
+    {
+      "name": "v4-100-up-TCP",
+      "attempts": [
+        {
+          "mbps": 95.6053,
+          "bytes": 119513088,
+          "seconds": 10.000541,
+          "protocol": "TCP",
+          "streams": 100,
+          "direction": "up",
+          "ip": 4,
+          "target_mbps": 100,
+          "error_pct": -4.395,
+          "passed": true
+        }
+      ]
+    },
+    {
+      "name": "v4-100-up-UDP",
+      "attempts": [
+        {
+          "mbps": 96.6126,
+          "bytes": 120769200,
+          "seconds": 10.000282,
+          "udp_lost_percent_total": 0.005,
+          "protocol": "UDP",
+          "streams": 1,
+          "direction": "up",
+          "ip": 4,
+          "target_mbps": 100,
+          "error_pct": -3.387,
+          "passed": true
+        }
+      ]
+    },
+    {
+      "name": "v6-100-down-TCP",
+      "attempts": [
+        {
+          "mbps": 94.3663,
+          "bytes": 117960704,
+          "seconds": 10.000237,
+          "protocol": "TCP",
+          "streams": 100,
+          "direction": "down",
+          "ip": 6,
+          "target_mbps": 100,
+          "error_pct": -5.634,
+          "passed": true
+        }
+      ]
+    },
+    {
+      "name": "v6-100-down-UDP",
+      "attempts": [
+        {
+          "mbps": 95.0938,
+          "bytes": 118878000,
+          "seconds": 10.000909,
+          "udp_lost_percent_total": 8.626,
+          "protocol": "UDP",
+          "streams": 1,
+          "direction": "down",
+          "ip": 6,
+          "target_mbps": 100,
+          "error_pct": -4.906,
+          "passed": true
+        }
+      ]
+    },
+    {
+      "name": "v6-100-up-TCP",
+      "attempts": [
+        {
+          "mbps": 94.3489,
+          "bytes": 117936128,
+          "seconds": 9.999999,
+          "protocol": "TCP",
+          "streams": 100,
+          "direction": "up",
+          "ip": 6,
+          "target_mbps": 100,
+          "error_pct": -5.651,
+          "passed": true
+        }
+      ]
+    },
+    {
+      "name": "v6-100-up-UDP",
+      "attempts": [
+        {
+          "mbps": 95.0835,
+          "bytes": 118854000,
+          "seconds": 9.999968,
+          "udp_lost_percent_total": 0,
+          "protocol": "UDP",
+          "streams": 1,
+          "direction": "up",
+          "ip": 6,
+          "target_mbps": 100,
+          "error_pct": -4.917,
+          "passed": true
+        }
+      ]
+    }
+  ],
+  "ui_traffic": {
+    "mbps": 19.1234,
+    "bytes": 23904256,
+    "seconds": 10.000016,
+    "protocol": "TCP",
+    "streams": 4,
+    "direction": "down",
+    "ip": 4,
+    "target_mbps": 20,
+    "error_pct": -4.383,
+    "passed": true
+  },
+  "live_peak_down_Bps": 3657837,
+  "ui": {
+    "apiResponses": 228,
+    "errors": [],
+    "warnings": 4,
+    "readPixelsWarnings": 4,
+    "pages": [
+      {
+        "label": "devices",
+        "width": 390,
+        "viewport": 390,
+        "height": 844,
+        "style": "liquid",
+        "lite": false,
+        "blur": 5,
+        "nested": 0
+      },
+      {
+        "label": "detail",
+        "width": 390,
+        "viewport": 390,
+        "height": 844,
+        "style": "liquid",
+        "lite": false,
+        "blur": 5,
+        "nested": 0
+      },
+      {
+        "label": "verified",
+        "width": 390,
+        "viewport": 390,
+        "height": 844,
+        "style": "liquid",
+        "lite": false,
+        "blur": 6,
+        "nested": 0
+      },
+      {
+        "label": "traffic",
+        "width": 390,
+        "viewport": 390,
+        "height": 844,
+        "style": "liquid",
+        "lite": false,
+        "blur": 5,
+        "nested": 0
+      },
+      {
+        "label": "tab-apps",
+        "width": 390,
+        "viewport": 390,
+        "height": 844,
+        "style": "liquid",
+        "lite": false,
+        "blur": 6,
+        "nested": 0
+      },
+      {
+        "label": "tab-vector",
+        "width": 390,
+        "viewport": 390,
+        "height": 844,
+        "style": "liquid",
+        "lite": false,
+        "blur": 7,
+        "nested": 0
+      },
+      {
+        "label": "tab-stats",
+        "width": 390,
+        "viewport": 390,
+        "height": 844,
+        "style": "liquid",
+        "lite": false,
+        "blur": 8,
+        "nested": 0
+      },
+      {
+        "label": "dpi",
+        "width": 390,
+        "viewport": 390,
+        "height": 844,
+        "style": "liquid",
+        "lite": false,
+        "blur": 8,
+        "nested": 0
+      },
+      {
+        "label": "tab-settings",
+        "width": 390,
+        "viewport": 390,
+        "height": 844,
+        "style": "liquid",
+        "lite": false,
+        "blur": 8,
+        "nested": 0
+      },
+      {
+        "label": "tab-devices",
+        "width": 390,
+        "viewport": 390,
+        "height": 844,
+        "style": "liquid",
+        "lite": false,
+        "blur": 7,
+        "nested": 0
+      },
+      {
+        "label": "narrow",
+        "width": 320,
+        "viewport": 320,
+        "height": 740,
+        "style": "liquid",
+        "lite": false,
+        "blur": 7,
+        "nested": 0
+      },
+      {
+        "label": "landscape",
+        "width": 844,
+        "viewport": 844,
+        "height": 390,
+        "style": "liquid",
+        "lite": false,
+        "blur": 7,
+        "nested": 0
+      },
+      {
+        "label": "desktop",
+        "width": 1250,
+        "viewport": 1250,
+        "height": 830,
+        "style": "liquid",
+        "lite": false,
+        "blur": 7,
+        "nested": 0
+      },
+      {
+        "label": "dark-lite",
+        "width": 360,
+        "viewport": 360,
+        "height": 780,
+        "style": "liquid",
+        "lite": true,
+        "blur": 1,
+        "nested": 0
+      },
+      {
+        "label": "dark-settings",
+        "width": 360,
+        "viewport": 360,
+        "height": 780,
+        "style": "liquid",
+        "lite": true,
+        "blur": 1,
+        "nested": 0
+      }
+    ],
+    "chromium": "161.0.8219.4",
+    "limitEvidence": "wlan2 · 10:50:58\n↓ 下行\n配置 2.5 MB/s\n队列上限 2.5 MB/s（相符）\n命中 · 增量 +10.4 MB\n↑ 上行\n配置 2.5 MB/s\n队列上限 2.5 MB/s（相符）\n命中 · 增量 +335 KB\n增量只反映经过队列的流量，网速需另测。",
+    "trafficEvidence": "likely",
+    "liveDownMBps": 2.55,
+    "renameReadback": true,
+    "quicHandshakes": "0"
+  },
+  "steady": {
+    "seconds": 180.0,
+    "poll": {
+      "health": {
+        "count": 180,
+        "p50_ms": 0.745,
+        "p95_ms": 1.044,
+        "max_ms": 3.445
+      },
+      "devices": {
+        "count": 180,
+        "p50_ms": 0.986,
+        "p95_ms": 5.248,
+        "max_ms": 10.535
+      },
+      "dpi_state": {
+        "count": 180,
+        "p50_ms": 0.607,
+        "p95_ms": 0.815,
+        "max_ms": 3.233
+      }
+    },
+    "memory": {
+      "hotspotd": {
+        "rss_kib_median": [
+          1956.0,
+          1956.0,
+          1956.0
+        ],
+        "rss_kib_peak": 1956,
+        "rss_kib_delta_last": 0.0,
+        "fds_median": [
+          7.0,
+          7.0,
+          7.0
+        ],
+        "fds_peak": 7,
+        "fds_delta_last": 0.0
+      },
+      "hnc_httpd": {
+        "rss_kib_median": [
+          47024.0,
+          47474.0,
+          48254.0
+        ],
+        "rss_kib_peak": 49452,
+        "rss_kib_delta_last": 780.0,
+        "fds_median": [
+          19.0,
+          19.0,
+          19.0
+        ],
+        "fds_peak": 19,
+        "fds_delta_last": 0.0
+      },
+      "hnc_launcher": {
+        "rss_kib_median": [
+          1784.0,
+          1784.0,
+          1784.0
+        ],
+        "rss_kib_peak": 1784,
+        "rss_kib_delta_last": 0.0,
+        "fds_median": [
+          5.0,
+          5.0,
+          5.0
+        ],
+        "fds_peak": 5,
+        "fds_delta_last": 0.0
+      },
+      "hnc_watchdog": {
+        "rss_kib_median": [
+          20764.0,
+          20674.0,
+          20580.0
+        ],
+        "rss_kib_peak": 20796,
+        "rss_kib_delta_last": -94.0,
+        "fds_median": [
+          9.0,
+          9.0,
+          9.0
+        ],
+        "fds_peak": 11,
+        "fds_delta_last": 0.0
+      },
+      "hnc_dpid": {
+        "rss_kib_median": [
+          19320.0,
+          19248.0,
+          19272.0
+        ],
+        "rss_kib_peak": 19444,
+        "rss_kib_delta_last": 24.0,
+        "fds_median": [
+          12.0,
+          12.0,
+          12.0
+        ],
+        "fds_peak": 12,
+        "fds_delta_last": 0.0
+      }
+    },
+    "tls_events_delta": 59,
+    "transfers": 12,
+    "mbps_range": [
+      18.8328,
+      19.3138
+    ],
+    "browser": {
+      "apiResponses": 958,
+      "errors": [],
+      "warnings": 4,
+      "readPixelsWarnings": 4,
+      "pages": [
+        "apps",
+        "vector",
+        "stats",
+        "settings",
+        "devices",
+        "apps",
+        "vector",
+        "stats",
+        "settings",
+        "devices",
+        "apps",
+        "vector",
+        "stats",
+        "settings",
+        "devices"
+      ],
+      "chromium": "161.0.8219.4",
+      "timer": {
+        "period_ms": 100,
+        "samples": 1800,
+        "elapsed_ms": 180008,
+        "p95_delay_ms": 0.3,
+        "max_delay_ms": 27.6,
+        "delays_over_250ms": 0
+      }
+    }
+  },
+  "recovery": {
+    "terminated": "hnc_dpid",
+    "signal": "SIGKILL",
+    "supervisor": "hnc_launcher",
+    "observed_new_pid_s": 2.05,
+    "observed_fresh_capture_s": 7.13,
+    "during_restart": {
+      "sent": 20,
+      "received": 20,
+      "lost": 0,
+      "p50_ms": 0.081,
+      "p95_ms": 0.088,
+      "max_ms": 0.092
+    },
+    "preserved_rule": true,
+    "cleanup_passes": 2,
+    "ipv4_ipv6_reachable": true
+  },
+  "finished_utc": "2026-12-29T10:54:27+00:00"
+}
