@@ -108,3 +108,19 @@ func TestGlobalBudget621LowestRateAndChildren(t *testing.T) {
 		t.Fatal("increased a very low limit")
 	}
 }
+
+func TestDeviceBudget621FollowsSharedDefault(t *testing.T) {
+	const rate, burst = 1500000, 24576
+	def := HTBClassStat{RateBps: DefaultHTBRootRateBps, CeilBps: DefaultHTBRootRateBps}
+	root := kbpsToBytesPerSec(2500000)
+	if r, b := htbDeviceTerms(root, def, rate, rate, burst); r != rate || b != burst {
+		t.Fatalf("standalone background on 2.5 Gbit: rate=%d burst=%d", r, b)
+	}
+	def.RateBps = htbSharedRate
+	if r, b := htbDeviceTerms(root, def, rate, rate, burst); r != htbSharedRate || b != htbSharedBurst {
+		t.Fatalf("shared background on same root: rate=%d burst=%d", r, b)
+	}
+	if r, b := htbDeviceTerms(root, def, rate/2, rate, burst); r != rate/2 || b != burst {
+		t.Fatalf("reserved allocation: rate=%d burst=%d", r, b)
+	}
+}

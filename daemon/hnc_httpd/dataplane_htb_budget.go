@@ -24,6 +24,15 @@ func htbChildTerms(root, rate, ceil uint64, burst uint32) (uint64, uint32) {
 	return rate, burst
 }
 
+// 根速率本身不代表已启用共享。既有树可能为默认类另设独立等额带宽。
+// 总控在锁内整批纳入已有设备，后续单设备写入沿用默认类的共享状态。
+func htbDeviceTerms(root uint64, def HTBClassStat, rate, ceil uint64, burst uint32) (uint64, uint32) {
+	if def.RateBps > 0 && (def.RateBps == htbSharedRate || def.RateBps < def.CeilBps) {
+		return htbChildTerms(root, rate, ceil, burst)
+	}
+	return rate, burst
+}
+
 func htbBudgetClass(c HTBClassStat, root uint64, tick float64) (HTBClassStat, bool) {
 	if c.ParentRaw != rtnlHtbRootCls || c.HandleRaw>>16 != 1 || c.CeilBps <= htbSharedRate || root == 0 {
 		return c, false

@@ -1228,7 +1228,7 @@ func nlUpsertDeviceHTBWithDir(
 	if quantum == 0 {
 		quantum = hncQuantumForRate(ceilBps)
 	}
-	rateBps, burstBytes = htbChildTerms(classes["1:1"].CeilBps, rateBps, ceilBps, burstBytes)
+	rateBps, burstBytes = htbDeviceTerms(classes["1:1"].CeilBps, classes["1:9999"], rateBps, ceilBps, burstBytes)
 	seqCls := rtnlNextSeq()
 	clsMsg := buildHTBClassUpsertMsg(seqCls, ifindex, rtnlHtbRootCls, classHandle, rateBps, ceilBps, burstBytes, cburstBytes, quantum, 3, tickInUsec)
 	if err := rtnlSendAndWaitAck(fd, clsMsg, seqCls); err != nil {

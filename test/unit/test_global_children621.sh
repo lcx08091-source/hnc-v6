@@ -146,3 +146,15 @@ if ! children_on && grep -qx GLOBAL_SHAPER=rollback_failed "$HNC_DIR/status" &&
     ! grep -q 'class change dev wlan2 .*classid 1:5 ' "$MOCK_LOG"; then test_pass
 else test_fail "换代后仍写入子类或误报已恢复"; fi
 mock_teardown
+
+test_start "2.5 Gbit 根及独立的等额默认类不应让新设备误入全局共享"
+children_env
+sed 's/^class htb 1:1 root rate 1Gbit ceil 1Gbit/class htb 1:1 root rate 2500Mbit ceil 2500Mbit/' "$down" > "$down.next" && mv "$down.next" "$down"
+if tc_state_run set_limit wlan2 5 12 6 192.168.43.5 >/dev/null &&
+    grep -q '^class htb 1:5 .*rate 12000kbit ceil 12000kbit ' "$down" &&
+    grep -q '^class htb 1:9999 .*rate 1Gbit ceil 1Gbit ' "$down" &&
+    grep -q '^class htb 1:1 root rate 2500Mbit ceil 2500Mbit ' "$down" &&
+    children_on && tc_state_run set_limit wlan2 5 9 4 192.168.43.5 >/dev/null &&
+    grep -q '^class htb 1:5 .*rate 512bit ceil 9000kbit ' "$down"; then test_pass
+else test_fail "需要按默认类的实际共享状态选择保底，不能只看根速率"; fi
+mock_teardown

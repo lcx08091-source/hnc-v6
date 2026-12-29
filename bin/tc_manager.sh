@@ -1188,9 +1188,18 @@ tc_child_rate() {
             n++
             for(i=4;i<NF;i++)if($i=="rate")root=bps($(i+1))
         }
+        $1=="class" && $2=="htb" && $3=="1:9999" && $4=="parent" && $5=="1:1" {
+            defaults++
+            for(i=6;i<NF;i++){
+                if($i=="rate")dr=bps($(i+1))
+                if($i=="ceil")dc=bps($(i+1))
+            }
+        }
         END{
-            if(n!=1 || root<=0 || bps(target)<=0)exit 1
-            print (root!=1000000000 && bps(target)>512 ? "512bit" : target)
+            if(n!=1 || root<=0 || bps(target)<=0 || defaults>1)exit 1
+            # 非默认根也可能搭配独立的等额背景类。总控整批切换后才跟随共享。
+            shared=(dr>0 && (dr==512 || dr<dc))
+            print (shared && root!=1000000000 && bps(target)>512 ? "512bit" : target)
         }'
 }
 
