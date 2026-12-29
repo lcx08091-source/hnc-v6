@@ -1351,10 +1351,18 @@ function dpvSummaryState(d) {
   }
   return { text: sum.hitting_count > 0 ? '有命中' : sum.rule_ready_count ? '规则就绪' : '待观察', sub: sum.sample_text, cls: 'b-acc' };
 }
-function dpvFetchVerifyStrict(leakOn) {
+function dpvFetchVerifyStrict(leakOn, shareRead) {
+  // 设置入口和详情可能在上一份诊断返回前同时读取。服务只允许一个核验，
+  // 仅在请求进行中合并同参数读取。动作完成后的复核总是发起独立请求。
+  var active = shareRead && DPV_STATE.reading;
+  if (active) {
+    if (active.leak === !!leakOn) return active.promise;
+    var readNext = function () { return dpvFetchVerifyStrict(leakOn, true); };
+    return active.promise.then(readNext, readNext);
+  }
   var params = leakOn ? { goroutineleak: '1' } : null;
   if (typeof api === 'object' && api && typeof api.get === 'function') {
-    return api.get(DPV_API_PATH, params).then(function (res) {
+    var request = api.get(DPV_API_PATH, params).then(function (res) {
       if (!res || typeof res !== 'object') {
         throw new Error('数据面核验响应无效');
       }
@@ -1365,6 +1373,15 @@ function dpvFetchVerifyStrict(leakOn) {
       if (!norm.sampled_ok) throw new Error('限速队列核验没有有效样本');
       return norm;
     });
+    if (shareRead) {
+      var slot = {leak: !!leakOn, promise: request};
+      DPV_STATE.reading = slot;
+      var clear = function () {
+        if (DPV_STATE.reading === slot) DPV_STATE.reading = null;
+      };
+      request.then(clear, clear);
+    }
+    return request;
   }
   return Promise.reject(new Error('API 请求通道不可用'));
 }
@@ -1427,7 +1444,7 @@ function dpvReadFailure(e) {
 function dpvLoadSilent() {
   if (DPV_STATE.loading) return Promise.resolve(DPV_STATE.lastData);
   var seq = ++DPV_STATE.seq;
-  return dpvFetchVerifyStrict(DPV_STATE.leakEnabled).catch(dpvReadFailure).then(function (norm) {
+  return dpvFetchVerifyStrict(DPV_STATE.leakEnabled, true).catch(dpvReadFailure).then(function (norm) {
     if (seq !== DPV_STATE.seq) return DPV_STATE.lastData;
     DPV_STATE.lastData = norm;
     dpvRefreshRenderedViews();
@@ -2122,7 +2139,7 @@ function dpvTriggerVerify(runAction, resync, isManualToggle) {
   if (doResync && typeof toast === 'function') toast('正在修复限速，最长约 3 分钟。其他修改请在完成后提交。', 'warn');
   var p = runAction
     ? dpvRunVerifyAction(DPV_STATE.leakEnabled, doResync)
-    : dpvFetchVerifyStrict(DPV_STATE.leakEnabled);
+    : dpvFetchVerifyStrict(DPV_STATE.leakEnabled, true);
 
   return p.then(function (norm) {
     if (mySeq === DPV_STATE.seq) {

@@ -1105,6 +1105,37 @@ cases['eval-history'] = async function () {
   assert(replies[2].args.refresh === 1 && /4 条样本/.test(output()) && !/不可用|连接中断/.test(output()), '刷新后恢复到新统计');
 };
 
+cases['diagnostics-concurrent-read'] = async function () {
+  const state = {loading:false,seq:0,lastData:null,leakEnabled:false};
+  const calls = [];
+  const c = loadSafe(js('settings_panel'), ['dpvFetchVerifyStrict','dpvLoadSilent','dpvReadFailure'], {
+    DPV_STATE:state, DPV_API_PATH:'/api/dataplane_verify',
+    api:{get:(url,params)=>new Promise((resolve,reject)=>calls.push({url,params,resolve,reject}))},
+    dpvRefreshRenderedViews:()=>{},dpvNormalize:(value)=>({...value,sampled_ok:true}),errText:e=>e.message
+  });
+  const a=c.dpvLoadSilent(), b=c.dpvLoadSilent();
+  const sheet=c.dpvFetchVerifyStrict(false,true);
+  assert(calls.length===1 && calls[0].url==='/api/dataplane_verify' && !calls[0].params,
+    '进入设置后立即展开核验，不能同时向服务端请求三个相同诊断');
+  calls[0].resolve({ok:true,id:1});
+  assert((await sheet).id===1,'详情应等到同一次核验的响应');
+  await Promise.all([a,b]);
+  assert(state.lastData.id===1,'回读完成后使用最新结果');
+  const next=c.dpvFetchVerifyStrict(false,true);
+  assert(calls.length===2,'已完成的样本不能复用为下一次核验');
+  const different=c.dpvFetchVerifyStrict(true,true);
+  assert(calls.length===2,'不同选项等待正在执行的读取结束');
+  calls[1].reject(new Error('读取中断'));
+  try { await next; throw Error('不应吞掉读取错误'); } catch (e) { assert(e.message==='读取中断','读取应返回实际错误'); }
+  assert(calls.length===3 && calls[2].params.goroutineleak==='1','前次失败后按新选项再读');
+  calls[2].resolve({ok:true,id:3});
+  assert((await different).id===3,'不同选项不能收到旧数据');
+  const retry=c.dpvFetchVerifyStrict(true,true);
+  assert(calls.length===4,'失败或成功后都应释放占用');
+  calls[3].resolve({ok:true,id:4});
+  assert((await retry).id===4,'重复核验仍读取新数据');
+};
+
 cases['diagnostics-stale'] = async function () {
   const state = { loading: false, seq: 0, lastData: null };
   const responses = [];
