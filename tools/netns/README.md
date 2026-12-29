@@ -22,7 +22,7 @@ python3 tools/netns/verify.py /tmp/hnc-accept
 |---|---|
 | smoke | 真实内核能力、设备发现、20 Mbit/s 双向下发、HTTPS 采集和一次 12 秒 TCP 下行 |
 | control | 兼容、精确、兼容三次同速应用，复位，重复设限的双向计数，按管理 API 导入和删除本地 HTTPS 域名规则 |
-| rates | IPv4 的 1、20、100 Mbit/s 和 IPv6 的 20 Mbit/s，每档双向 TCP 与 UDP。对照直通、轻载、20 Mbit/s TCP 满载和恢复 |
+| rates | IPv4、IPv6 各 1、20、100 Mbit/s，每档双向 TCP 与 UDP，共 24 组。对照直通、轻载、20 Mbit/s TCP 满载和恢复 |
 | layout | 跨版本布局对照专用。五个主页面、三种视口及暗色轻量模式。记录生成布局框的元素及伪元素中使用背景滤镜的元素数及其嵌套数，不等于实际 GPU 图层数 |
 | ui | 一次性配对，在真实下载中同时核对设备计数、API、首页和详情页，限速核验，中文备注往返，五个主页面及 DPI 页，窄屏、横屏、桌面、暗色与轻量显示 |
 | steady | 180 秒，每 15 秒开始一次 12 秒传输，交替 TCP 和 UDP。每秒轮询三个 API，另有真实 HTTPS 和浏览器切页 |
@@ -42,4 +42,4 @@ python3 tools/netns/verify.py /tmp/hnc-accept
 
 ## 证据
 
-sla_result.json 保存运行环境、实测和完成标志。分组 JSON 包含接收端区间，.ping 保存逐包时间，steady-samples.json 保存资源与接口样本。verify.py 按原始记录独立复算。输出目录还包含实验地址、程序日志与截图，对外分享前应检查内容。WebUI 摘要按文件相对路径的字典序逐个追加路径、空字节和文件 SHA-256 二进制摘要后再取 SHA-256，可和压缩后的安装包内容比对。
+sla_result.json 保存运行环境、实测和完成标志。分组 JSON 包含接收端区间和各流的本地、远端实验地址，复算时逐条核对地址族和方向。.ping 保存逐包时间，steady-samples.json 保存资源与接口样本。verify.py 按原始记录独立复算。输出目录还包含实验地址、程序日志与截图，对外分享前应检查内容。WebUI 摘要按文件相对路径的字典序逐个追加路径、空字节和文件 SHA-256 二进制摘要后再取 SHA-256，可和压缩后的安装包内容比对。

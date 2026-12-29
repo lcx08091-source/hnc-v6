@@ -80,8 +80,15 @@ def transfer(lab, family, direction, proto, rate, streams, label, loaded=False, 
                     p.wait()
         receiver.seek(0)
         raw = json.load(receiver)
-    # 只归档可复算的实测值，不带主机信息、令牌或服务端标识。
+    # 保存每条流实际的接收和发送地址，避免只凭文件名推断协议族与方向。
+    # 只保留本次实验的两端地址，不带端口、系统信息和其他连接标识。
+    peers = [{k: peer[k] for k in ("local_host", "remote_host")}
+             for peer in raw["start"]["connected"]]
+    src = CLIENT[family] if direction == "up" else SERVER[family]
+    require(len(peers) == streams and all(p["local_host"] == dst and p["remote_host"] == src
+                                          for p in peers), "接收端报告的地址不符合本次方向")
     raw["start"] = {k: raw["start"][k] for k in ("version", "test_start")}
+    raw["start"]["connected"] = peers
     write(label + ".json", raw)
     measured = receiver_summary(raw, seconds, streams, proto)
     measured.update(protocol=proto, streams=streams, direction=direction, ip=family,
@@ -101,7 +108,7 @@ def rates(lab, results):
                 light = ping(lab, f"light-v{family}", family)
                 delta = round(light["p95_ms"] - base["p95_ms"], 4)
                 latency[f"v{family}"].update(light=light, p95_delta_ms=delta)
-        for family in ((4, 6) if rate == 20 else (4,)):
+        for family in (4, 6):
             for direction in ("down", "up"):
                 for proto in ("TCP", "UDP"):
                     streams = 1 if proto == "UDP" else 100 if rate == 100 else 4

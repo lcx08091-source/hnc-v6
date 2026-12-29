@@ -17,12 +17,26 @@ def p95(values):
     return sorted(values)[math.ceil(len(values) * .95) - 1]
 
 
+LAN = {4: "192.168.43.5", 6: "2001:db8:1::5"}
+WAN = {4: "198.51.100.2", 6: "2001:db8:2::2"}
+
+
+def check_peers(raw, measurement, name):
+    ip = measurement["ip"]
+    check(ip in LAN and measurement["direction"] in ("up", "down"), name)
+    dst, src = (WAN[ip], LAN[ip]) if measurement["direction"] == "up" else (LAN[ip], WAN[ip])
+    peers = raw["start"]["connected"]
+    check(len(peers) == measurement["streams"] > 0 and
+          all(p["local_host"] == dst and p["remote_host"] == src for p in peers), name)
+
+
 def verify(directory):
     def read(name):
         return json.loads((directory / (name + ".json")).read_text())
 
-    def ping(name, record):
+    def ping(name, record, ip):
         text = (directory / (name + ".ping")).read_text()
+        check(text.startswith(f"PING {WAN[ip]} "), name)
         values = [float(s) for s in re.findall(r"time=([\d.]+) ms", text)]
         check(values and record["received"] == len(values) and record["p95_ms"] == p95(values)
               and record["p50_ms"] == sorted(values)[(len(values) - 1) // 2]
@@ -31,6 +45,7 @@ def verify(directory):
 
     def rate(name, measurement):
         raw = read(name)
+        check_peers(raw, measurement, name)
         test = raw["start"]["test_start"]
         sums = [i["sum"] for i in raw["intervals"][2:12]]
         check(test["duration"] == 12 and test["num_streams"] == measurement["streams"]
@@ -61,8 +76,7 @@ def verify(directory):
     for digest, name in sorted(rows, key=lambda pair: pair[1]):
         native.update(name.encode() + b"\x00" + bytes.fromhex(digest))
     check(env == read("info") and env["native_sha256"] == native.hexdigest(), "原生程序摘要")
-    required = {(ip, target, direction, protocol) for ip, target in
-                ((4, 1), (4, 20), (4, 100), (6, 20))
+    required = {(ip, target, direction, protocol) for ip in (4, 6) for target in (1, 20, 100)
                 for direction in ("up", "down") for protocol in ("TCP", "UDP")}
     for row in doc["throughput"]:
         attempts = row["attempts"]
@@ -75,8 +89,8 @@ def verify(directory):
             ok = rate(name, item)
             if item["target_mbps"] == 20 and item["protocol"] == "TCP":
                 latency = item["latency"]
-                ping(name + "-loaded", latency["saturated"])
-                ping(name + "-recover", latency["recovery"])
+                ping(name + "-loaded", latency["saturated"], item["ip"])
+                ping(name + "-recover", latency["recovery"], item["ip"])
                 family = doc["latency"]["v" + str(item["ip"])]
                 sat, recovered = latency["saturated"], latency["recovery"]
                 check(sat["sent"] == 100 and recovered["sent"] == 40, name)
@@ -92,7 +106,7 @@ def verify(directory):
     for family in ("v4", "v6"):
         row = doc["latency"][family]
         for stage in ("direct", "light"):
-            ping(stage + "-" + family, row[stage])
+            ping(stage + "-" + family, row[stage], int(family[1]))
         delta = round(row["light"]["p95_ms"] - row["direct"]["p95_ms"], 4)
         check(delta == row["p95_delta_ms"] and delta <= 5 and
               row["direct"]["sent"] == row["light"]["sent"] == 100 and
@@ -135,7 +149,7 @@ def verify(directory):
     check(len(live) == 13 and len(counts) >= 2 and counts[-1] > counts[0] and
           max(s["rx_bps"] for s in live) == doc["live_peak_down_Bps"] > 100000,
           "真实下载实时速率")
-    ping("restart", doc["recovery"]["during_restart"])
+    ping("restart", doc["recovery"]["during_restart"], 4)
     recovery = doc["recovery"]
     check(recovery["cleanup_passes"] == 2 and recovery["preserved_rule"] and
           recovery["during_restart"]["lost"] == 0 and recovery["ipv4_ipv6_reachable"] and
