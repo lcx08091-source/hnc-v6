@@ -1,19 +1,12 @@
 package main
 
-// jsonFileCache: mtime+size 失效的 readJSON 结果缓存。
-//
-// 动机 (v6 review): /api/live 是 WebUI 状态条 1-2s 轮询的热端点, 每次请求
-// 同步读 + 解析 devices/rules/device_names/dpi_state 多个 JSON, 其中
-// dpi_state.json 开启 self-capture 后可达上百 KB。而这些文件的写入方
-// (dpid/hotspotd) 都以 tmp+rename 原子发布, 刷新间隔最快 5s —— mtime+size
-// 未变即内容未变, 缓存命中率天然很高。
-//
-// 约定: 返回值是跨请求共享的, 调用方只读、绝不修改 (现有消费方
-// buildDevicesPayload / dpiAppsByMAC / currentHotspotIface 均满足)。
-// 读失败不缓存 (文件可能只是暂时缺失, 如 hotspotd 启动窗口)。
+// jsonFileCache 在 /api/live 等热路径复用只读的 JSON 解码结果。
+// 等长原地改写可能不改变文件时间和 inode，每次都须限长读取并核对完整内容。
+// 缓存只保存摘要和解码结果，不额外常驻一份大型 DPI 快照。读失败时驱逐旧值。
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
@@ -21,7 +14,6 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
-	"time"
 
 	"hnc.io/dpid/runfs"
 )
@@ -29,8 +21,7 @@ import (
 type jsonCacheEntry struct {
 	cleanupRevision string
 	exact           bool
-	file            os.FileInfo
-	modTime         time.Time
+	digest          [sha256.Size]byte
 	size            int64
 	val             interface{}
 }
@@ -55,7 +46,7 @@ func newJSONFileCache() *jsonFileCache {
 	return c
 }
 
-// Invalidate 驱逐指定路径的缓存条目(同毫秒原子写盘后主动调用, 消除 mtime+size 碰撞盲区)。
+// Invalidate 主动驱逐指定路径的缓存条目，同时清除只读内存快照。
 func (c *jsonFileCache) Invalidate(path string) {
 	if c == nil || path == "" {
 		return
@@ -159,21 +150,27 @@ func (c *jsonFileCache) readSnapshotVersion(path string, exact bool, revision *s
 		c.Invalidate(path)
 		return nil, nil, err
 	}
-	if c != nil {
-		c.mu.Lock()
-		e, ok := c.entries[path]
-		c.mu.Unlock()
-		if ok && e.exact == exact && sameStatusFile(e.file, st) {
-			if revision != nil {
-				*revision = e.cleanupRevision
-			}
-			return e.val, st, nil
-		}
-	}
 	data, _, err := readRegularSnapshot(path, st, limit)
+	if err == nil && int64(len(data)) != st.Size() {
+		err = os.ErrInvalid
+	}
 	if err != nil {
 		c.Invalidate(path)
 		return nil, nil, err
+	}
+	var digest [sha256.Size]byte
+	if c != nil {
+		digest = sha256.Sum256(data)
+		c.mu.Lock()
+		e, ok := c.entries[path]
+		c.mu.Unlock()
+		if ok && e.exact == exact && e.size == st.Size() && e.digest == digest {
+			if revision != nil {
+				*revision = e.cleanupRevision
+			}
+			// 同内容也可能是新一轮采样，文件时间始终取自这次读取。
+			return e.val, st, nil
+		}
 	}
 	var v any
 	if exact {
@@ -194,23 +191,25 @@ func (c *jsonFileCache) readSnapshotVersion(path string, exact bool, revision *s
 	var version string
 	if !exact && filepath.Base(path) == billingRules {
 		version = offlineRevision(data)
-		if revision != nil {
-			*revision = version
+	}
+	if c != nil {
+		// 读取中发布了下一代时，可以返回完整旧快照但不再缓存。
+		st2, err := statusFileInfo(path, limit)
+		if err != nil {
+			c.Invalidate(path)
+			return nil, nil, err
+		}
+		if sameStatusFile(st, st2) {
+			c.mu.Lock()
+			c.entries[path] = jsonCacheEntry{
+				digest: digest, size: st.Size(), val: v,
+				exact: exact, cleanupRevision: version,
+			}
+			c.mu.Unlock()
 		}
 	}
-	if c == nil {
-		return v, st, nil
-	}
-	// 读取中发布了下一代时，可以返回完整旧快照但不再缓存。
-	st2, err := statusFileInfo(path, limit)
-	if err != nil {
-		c.Invalidate(path)
-		return nil, nil, err
-	}
-	if sameStatusFile(st, st2) {
-		c.mu.Lock()
-		c.entries[path] = jsonCacheEntry{file: st, modTime: st.ModTime(), size: st.Size(), val: v, exact: exact, cleanupRevision: version}
-		c.mu.Unlock()
+	if revision != nil {
+		*revision = version
 	}
 	return v, st, nil
 }

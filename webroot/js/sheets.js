@@ -539,7 +539,7 @@ function closeDD() { $$('.dd.open').forEach(function (d) { d.classList.remove('o
       if (test && !same(c, state.config)) return status('请先保存更改，再试发通知。', true);
       lock(true);
       status(test ? '正在试发…' : '正在保存…');
-      writing = api.post(test ? path + '/test' : path, test ? {} : { revision: state.revision, config: c }, { maxTime: 12, timeout: 15000 })
+      writing = api.post(test ? path + '/test' : path, test ? { revision: state.revision } : { revision: state.revision, config: c }, { maxTime: 12, timeout: 15000 })
         .then(function (data) {
           if (!active()) return;
           if (test) {

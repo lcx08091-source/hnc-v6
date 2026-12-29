@@ -1172,26 +1172,44 @@ func TestV6SimulationPhysicalIsolationAndVectorSync(t *testing.T) {
 	fgSt.mu.Lock()
 	fgSt.devs[simMAC] = &fgDev{shown: "douyin"}
 	fgSt.mu.Unlock()
+	// 先按正常路径读取以保留真实摘要和解码方式，只替换缓存内的解析结果。
+	dpiPath := filepath.Join(dir, "run", "dpi_state.json")
+	if _, err := s.jsonCache.read(dpiPath); err != nil {
+		t.Fatal(err)
+	}
 	s.jsonCache.mu.Lock()
-	s.jsonCache.entries[filepath.Join(dir, "run", "dpi_state.json")] = jsonCacheEntry{
-		modTime: time.Now(),
-		size:    123,
-		val: map[string]any{
-			"clients": map[string]any{
-				"sim-" + simMAC: map[string]any{
-					"client_ip":  "192.168.43.201",
-					"client_mac": simMAC,
-					"last_seen":  float64(time.Now().Unix()),
-				},
+	entry := s.jsonCache.entries[dpiPath]
+	entry.val = map[string]any{
+		"clients": map[string]any{
+			"sim-" + simMAC: map[string]any{
+				"client_ip":  "192.168.43.201",
+				"client_mac": simMAC,
+				"last_seen":  float64(time.Now().Unix()),
 			},
 		},
 	}
+	s.jsonCache.entries[dpiPath] = entry
 	s.jsonCache.mu.Unlock()
+	hasCachedSim := func() bool {
+		t.Helper()
+		raw, err := s.jsonCache.read(dpiPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		clients := raw.(map[string]any)["clients"].(map[string]any)
+		return clients["sim-"+simMAC] != nil
+	}
+	if !hasCachedSim() {
+		t.Fatal("未能命中带有仿真残留的快照")
+	}
 	s.CoreHub().RefreshSnapshotNow()
 
 	// 3) 执行 sim_set(false): 必须立即清空残留并调用 CoreHub().RefreshSnapshotNow(), /api/vector_sync 瞬间剔除全部 02:5e:00:* 且 sim=false
 	if r := actionSimSet(s, map[string]string{"enabled": "false"}); !r.OK {
 		t.Fatalf("actionSimSet(false) failed: %+v", r)
+	}
+	if hasCachedSim() {
+		t.Fatal("关闭仿真后仍命中仿真残留")
 	}
 	vsOff := doV6JSONReq(t, mux, http.MethodGet, "/api/vector_sync", "")
 	if vsOff.Code != http.StatusOK {
