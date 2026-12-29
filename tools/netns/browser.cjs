@@ -65,6 +65,15 @@ async function inspect(page) {
   report.limitEvidence = await evidence.innerText();
   if (row.verdict !== 'hit' || !(row.down_delta_bytes > 0) ||
       !report.limitEvidence.includes('命中')) throw Error('真实下行流量未能在详情中核实');
+  const observation = card.locator('[data-traffic-evidence]');
+  if (await observation.count()) {
+    report.trafficEvidence = await observation.getAttribute('data-traffic-evidence');
+    const note = await observation.innerText();
+    if (report.trafficEvidence === 'likely' &&
+        (!note.includes('用途待确认') || !note.includes('测速') || note.includes('封锁对它无效'))) {
+      throw Error('普通测速的流量特征被误作确定结论');
+    }
+  }
   await snapshot(page, 'verified');
   await page.locator('#h-dn').scrollIntoViewIfNeeded();
   // 页面取样来自看门狗与速率循环，允许慢于内核即时核对。

@@ -37,13 +37,19 @@ function appearanceSubLabel() {
 
 /* ═══ VPN / 代理检测 · 随机 MAC 合并建议 ═══ */
 function pctTxt(v) { v = num(v); return Math.round((v <= 1 ? v * 100 : v)) + '%'; }
+function vpnLabel(v) { return v.level === 'certain' ? '在用 VPN/代理' : '用途待确认'; }
 function vpnBadge(v) {
-  var sure = v.level === 'certain', tip = (v.reason || (sure ? '协议特征' : '疑似隧道')) + ' · 近 ' + Math.round(num(v.window_sec, 300) / 60) + ' 分钟流量占 ' + pctTxt(v.share) + (v.dst ? ' · 对端 ' + v.dst : '');
-  return '<span class="badge ' + (sure ? 'b-pur' : 'b-warn') + '" title="' + esc(tip) + '">' + ico('tunnel', 'tun-i') + (sure ? '在用 VPN/代理' : '可能在用 VPN/代理') + '</span>';
+  var sure = v.level === 'certain', tip = (v.reason || (sure ? '协议特征' : '用途待确认')) + ' · 近 ' + Math.round(num(v.window_sec, 300) / 60) + ' 分钟流量占 ' + pctTxt(v.share) + (v.dst ? ' · 对端 ' + v.dst : '');
+  return '<span class="badge ' + (sure ? 'b-pur' : 'b-warn') + '" title="' + esc(tip) + '">' + ico('tunnel', 'tun-i') + vpnLabel(v) + '</span>';
 }
 function vpnNote(d) {
   var v = d.vpn; if (!v) return '';
-  return '<div class="note' + (v.level === 'certain' ? '' : ' warn') + '" style="padding:0 2px">' + ico('tunnel', 'tun-i') + (v.level === 'certain' ? '在用 VPN/代理' : '可能在用 VPN/代理') + '：近 ' + Math.round(num(v.window_sec, 300) / 60) + ' 分钟 ' + pctTxt(v.share) + ' 的流量（' + bytes(v.bytes) + '）走' + esc(v.reason || '隧道') + (v.dst ? '，对端 <span class="mono">' + esc(v.dst) + '</span>' : '') + '。隧道里是什么应用看不到，按应用限速 / 封锁对它无效</div>';
+  // 普通测速也会产生集中流量。启发式结果只说明观察到的特征。
+  var sure = v.level === 'certain';
+  var detail = sure ? '隧道内的应用无法单独识别。' : '测速或下载也可能出现类似特征，尚不能确认使用了 VPN 或代理。';
+  return '<div class="note' + (sure ? '' : ' warn') + '" data-traffic-evidence="' + (sure ? 'certain' : 'likely') + '" style="padding:0 2px">' +
+    ico('tunnel', 'tun-i') + vpnLabel(v) + ' · 近 ' + Math.round(num(v.window_sec, 300) / 60) + ' 分钟流量占 ' + pctTxt(v.share) + '（' + bytes(v.bytes) + '）' +
+    (v.reason ? '，' + esc(v.reason) : '') + (v.dst ? '，对端 <span class="mono">' + esc(v.dst) + '</span>' : '') + '。' + detail + '</div>';
 }
 /* 应用名: 伪应用 _tunnel 显示成「VPN/代理隧道」+ 隧道图标; 返回 HTML */
 var TUNNEL_ID = '_tunnel';

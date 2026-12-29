@@ -180,6 +180,35 @@ async function connections(page, mac) {
   }, mac);
 }
 
+async function trafficEvidence(page, mac) {
+  const states = await page.evaluate(mac => {
+    const d = devBy(mac);
+    function show(sample) {
+      d.vpn = sample;
+      renderDevices(false);
+      const card = $('[data-dev="' + mac + '"]');
+      return {text:card.innerText, tip:card.querySelector('.tun-i')?.closest('[title]')?.title || ''};
+    }
+    // 验证设备卡的三种展示状态。用途推测的回归来自真实 iperf3 联测。
+    return [
+      show({level:'likely', window_sec:300, share:1, bytes:349300000,
+        dst:'198.51.100.2', reason:'非标准端口 TCP/TLS(5201), 单一目的承载 100% 流量'}),
+      show({level:'certain', window_sec:300, share:0.8, bytes:8000000, reason:'已识别协议'}),
+      show(null)
+    ];
+  }, mac);
+  const [guess, confirmed, cleared] = states;
+  assert.match(guess.text, /用途待确认/);
+  assert.match(guess.text, /测速/);
+  assert.match(guess.text, /198\.51\.100\.2/);
+  assert.match(guess.tip, /5201/);
+  assert.doesNotMatch(guess.text, /在用 VPN|封锁对它无效/);
+  assert.match(confirmed.text, /在用 VPN\/代理/);
+  assert.match(confirmed.text, /已识别协议/);
+  assert.doesNotMatch(confirmed.text, /测速|用途待确认/);
+  assert.doesNotMatch(cleared.text, /用途待确认|在用 VPN|已识别协议/);
+}
+
 async function main() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(),'hnc-device650-'));
   const html = process.argv[2] || path.join(dir, 'preview.html');
@@ -189,7 +218,7 @@ async function main() {
     browser = await chromium.launch({executablePath:process.env.CHROMIUM_PATH});
     const failures = [];
     for (const [name, check, width] of [
-      ['速率更新', rates, 390], ['卡片重试', connections, 320], ['侧栏重试', connections, 1152]
+      ['流量判断依据', trafficEvidence, 390], ['速率更新', rates, 390], ['卡片重试', connections, 320], ['侧栏重试', connections, 1152]
     ]) {
       const page = await browser.newPage({viewport:{width,height:844},reducedMotion:check === rates ? 'no-preference':'reduce',
         isMobile:width < 800,hasTouch:width < 800,locale:'zh-CN'});
