@@ -3,6 +3,7 @@ package main
 import (
 	"compress/gzip"
 	"crypto/sha256"
+	"encoding/base64"
 	"fmt"
 	"io"
 	"net/http"
@@ -95,6 +96,56 @@ func TestWebUIAssetsMatchIndex(t *testing.T) {
 	for _, a := range webuiAssets {
 		if _, err := os.Stat(filepath.Join("../../webroot", a)); err != nil {
 			t.Errorf("webroot/%s missing", a)
+		}
+	}
+}
+
+// Chromium 会用 304 的响应头更新已缓存的页面。刷新时仍应允许原页面的
+// 本站脚本和内联启动脚本，即使重新校验请求由重启后的服务处理。
+func TestWebUIHTMLRevalidationKeepsScriptPolicy(t *testing.T) {
+	dir := t.TempDir()
+	const boot = "window.hncBoot = true;"
+	const doc = `<!doctype html><html><script>` + boot + `</script><script src="js/core.js"></script></html>`
+	for _, page := range []string{"index.html", "json-health.html", "changelog.html"} {
+		writeFileT(t, filepath.Join(dir, "webroot", page), doc)
+	}
+	writeFileT(t, filepath.Join(dir, "webroot", "js", "core.js"), "/* external */")
+	digest := sha256.Sum256([]byte(boot))
+	want := "script-src 'self' 'sha256-" + base64.StdEncoding.EncodeToString(digest[:]) + "';"
+	get := func(h http.Handler, path, encoding, etag string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.RemoteAddr = "127.0.0.1:1234"
+		req.Header.Set("Accept-Encoding", encoding)
+		if etag != "" {
+			req.Header.Set("If-None-Match", etag)
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		return w
+	}
+	first, restarted := newServer(dir).handler(), newServer(dir).handler()
+	for _, path := range []string{"/", "/json-health.html", "/changelog.html"} {
+		for _, encoding := range []string{"identity", "gzip"} {
+			t.Run(path+"-"+encoding, func(t *testing.T) {
+				full := get(first, path, encoding, "")
+				tag := full.Header().Get("ETag")
+				if full.Code != 200 || tag == "" || (encoding == "gzip") != (full.Header().Get("Content-Encoding") == "gzip") {
+					t.Fatalf("initial response %d etag=%q", full.Code, tag)
+				}
+				policy := full.Header().Get("Content-Security-Policy")
+				if !strings.Contains(policy, want) {
+					t.Errorf("missing page script policy on 200: %s", policy)
+				}
+				for _, h := range []http.Handler{first, restarted} {
+					cached := get(h, path, encoding, tag)
+					if cached.Code != 304 || cached.Body.Len() != 0 || cached.Header().Get("ETag") != tag {
+						t.Fatalf("invalid revalidation: code=%d bytes=%d", cached.Code, cached.Body.Len())
+					}
+					if got := cached.Header().Get("Content-Security-Policy"); got != policy {
+						t.Errorf("304 overwrote the cached page policy: %s", got)
+					}
+				}
+			})
 		}
 	}
 }
