@@ -113,7 +113,14 @@ tc_class_rate() {
 }
 
 tc_rate_from_class_line() {
-    printf '%s\n' "$1" | awk '{for(i=4;i<NF;i++) if($i=="rate"){print $(i+1);exit}}'
+    # 弱网队列和带宽估计依据设备可用上限，低保底不能用作设备上限。
+    printf '%s\n' "$1" | awk '{
+        for(i=4;i<NF;i++){
+            if($i=="ceil"){print $(i+1);exit}
+            if($i=="rate")r=$(i+1)
+        }
+        if(r!="")print r
+    }'
 }
 
 # 这些单行凭据在 root 下读取。只接受有限长度的普通文件，
@@ -445,13 +452,23 @@ tc_builtin_root() {
 
 # parent 1:1/默认类已存在时不修改原速率。复用外部 HTB 只允许加新类。
 tc_base_class() {
-    local dev=$1 parent=$2 cid=$3 line
-    line=$(tc_class_line "$dev" "$cid") || return 1
+    local dev=$1 parent=$2 cid=$3 line classes guaranteed=$DEFAULT_RATE
+    classes=$(tc_dump_dev class "$dev") || return 1
+    line=$(tc_class_line_from_dump "$classes" "$cid") || return 1
     if [ -z "$line" ]; then
-        tc class add dev "$dev" parent "$parent" classid "1:$cid" htb \
-            rate "$DEFAULT_RATE" ceil "$DEFAULT_RATE" burst 200k cburst 200k 2>/dev/null || return 1
+        if [ "$cid" = 9999 ]; then
+            guaranteed=$(tc_child_rate "$dev" "$DEFAULT_RATE" "$classes") || return 1
+        fi
+        set -- class add dev "$dev" parent "$parent" classid "1:$cid" htb rate "$guaranteed" ceil "$DEFAULT_RATE"
+        if [ "$guaranteed" = 512bit ]; then
+            set -- "$@" burst 1600b cburst 200k quantum 60000 prio 3
+        else
+            set -- "$@" burst 200k cburst 200k
+        fi
+        tc "$@" 2>/dev/null || return 1
         tc_class_owner "$dev" "$cid" add || return 1
         line=$(tc_class_line "$dev" "$cid") || return 1
+        [ "$guaranteed" != 512bit ] || tc_rate_matches "$line" "$DEFAULT_RATE" "$guaranteed" 3 || return 1
     fi
     case "$cid:$line" in
         '1:class htb 1:1 root '*|'1:class htb 1:1 parent 1: '*|'9999:class htb 1:9999 parent 1:1 '*) return 0 ;;
