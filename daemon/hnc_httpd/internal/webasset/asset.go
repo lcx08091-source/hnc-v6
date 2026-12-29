@@ -16,10 +16,11 @@ import (
 )
 
 type Cache struct {
-	mu       sync.Mutex
-	files    map[string]cachedFile
-	index    *Asset
-	indexKey string
+	mu        sync.Mutex
+	files     map[string]cachedFile
+	index     *Asset
+	indexKey  string
+	indexRefs []indexRef
 }
 
 type cachedFile struct {
@@ -83,37 +84,45 @@ func (a *Asset) Revision() string {
 	return a.revision
 }
 
-// Index adds content revisions to HTTP references. The on-disk HTML keeps its
-// original relative URLs for the manager WebView and offline previews.
+// 即使同一文件内容出现在不同路径，也应分别标记实际引用。
+type indexRef struct {
+	name     string
+	revision string
+	deferred bool
+}
+
+// Index 只在 HTTP 入口加版本参数，磁盘上的管理器和离线入口保持原样。
 func (c *Cache) Index(index *Asset, names []string, deferredScripts []string, lookup func(string) (*Asset, error)) *Asset {
-	var revisions strings.Builder
-	var replacements []string
-	revisions.WriteString(index.revision)
+	// lookup 也会进入 Cache.Read，不能在锁内调用。
+	refs := make([]indexRef, 0, len(names))
 	for _, name := range names {
-		asset, err := lookup(name)
-		if err != nil {
-			revisions.WriteByte('-')
-			continue
+		if asset, err := lookup(name); err == nil {
+			refs = append(refs, indexRef{name, asset.revision, slices.Contains(deferredScripts, name)})
 		}
-		revisions.WriteString(asset.revision)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.index != nil && c.indexKey == index.revision && slices.Equal(c.indexRefs, refs) {
+		return c.index
+	}
+
+	// 热读命中时不再逐个拼接 src、href 及延迟加载的替换字符串。
+	replacements := make([]string, 0, len(refs)*4)
+	for _, ref := range refs {
 		for _, attr := range []string{"href", "src"} {
-			prefix := attr + "=\"" + name
-			stamped := prefix + "?v=" + asset.revision + "\""
-			if attr == "src" && slices.Contains(deferredScripts, name) {
+			prefix := attr + "=\"" + ref.name
+			stamped := prefix + "?v=" + ref.revision + "\""
+			if attr == "src" && ref.deferred {
 				replacements = append(replacements, "<script "+prefix+"\"", "<script data-hnc-"+stamped)
 			} else {
 				replacements = append(replacements, prefix+"\"", stamped)
 			}
 		}
 	}
-	key := revisions.String()
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.index == nil || c.indexKey != key {
-		body := strings.NewReplacer(replacements...).Replace(string(index.body))
-		c.index = newAsset([]byte(body), time.Time{})
-		c.indexKey = key
-	}
+	body := strings.NewReplacer(replacements...).Replace(string(index.body))
+	c.index = newAsset([]byte(body), time.Time{})
+	c.indexKey = index.revision
+	c.indexRefs = refs
 	return c.index
 }
 
