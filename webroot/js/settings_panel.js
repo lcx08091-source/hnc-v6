@@ -158,6 +158,233 @@ var openHotspotPanel = (function () {
   return open;
 })();
 
+// 这些行只由设置面板创建。数据读取与跨页动作继续使用首屏的共享逻辑。
+// 共享与运行状态
+function capsSummary() {
+  var c = S.caps || {}, keys = ['tc_htb', 'tc_netem', 'uplink_supported', 'tc_cake', 'tc_fq_codel', 'ifb', 'sqm_supported'], ok = 0, n = 0;
+  keys.forEach(function (k) { if (typeof c[k] === 'boolean') { n++; if (c[k]) ok++; } });
+  var detected = n ? ok + ' / ' + n + ' 可用' : '未知';
+  return c.probe_complete === false ? detected + ' · 待重测' : detected;
+}
+function schedDesc(c) {
+  var a = [];
+  if (c.hotspot_time_enable) a.push((c.hotspot_time_start || '?') + ' – ' + (c.hotspot_time_end || '?'));
+  if (c.hotspot_charging_only) a.push('仅充电时');
+  return a.length ? '已启用 · ' + a.join(' · ') : '按时段 / 充电状态自动开关热点 · 未启用';
+}
+/* /api/live 只提供共享接口探测快照，不能据此判断某个设备的规则是否生效。 */
+function tetherNote(l) {
+  var u = Array.isArray(l.usb_tether) ? l.usb_tether : [], b = Array.isArray(l.bt_tether) ? l.bt_tether : [];
+  if (!u.length && !b.length) return '';
+  var what = [u.length ? 'USB 共享' : '', b.length ? '蓝牙共享' : ''].filter(Boolean).join(' + ');
+  return sItem(['orange', 'warn'], '检测到' + what + '接口',
+    '<span style="overflow-wrap:anywhere">' + esc(u.concat(b).join(' · ')) + '</span>。仅凭接口无法确认设备限速、封锁或统计是否生效。' +
+    (u.length ? '当前共享由系统管理，插线自动共享可在「USB 共享与热点性能」中设置。' : ''));
+}
+function setDualFlowStats(lv, rs) {
+  lv = lv || {}; rs = rs || {};
+  var onCnt = S.hotspot.active === false ? 0 : S.devices.filter(function (d) { return d.online; }).length;
+  var hsFlows = 0;
+  if (S.hotspot.active !== false && onCnt > 0) {
+    if (lv.hotspot_flows != null) hsFlows = Math.max(0, Math.round(num(lv.hotspot_flows, 0)));
+    else if (rs.hotspot_flows != null) hsFlows = Math.max(0, Math.round(num(rs.hotspot_flows, 0)));
+    else {
+      Object.keys(S.connCounts || {}).forEach(function (m) {
+        var d = devBy(m);
+        if (d && d.online) hsFlows += Math.max(0, Math.round(num(S.connCounts[m] && S.connCounts[m].n, 0)));
+      });
+    }
+  }
+  var hostFlows = 0;
+  if (lv.host_flows != null) hostFlows = Math.max(0, Math.round(num(lv.host_flows, 0)));
+  else if (rs.host_flows != null) hostFlows = Math.max(0, Math.round(num(rs.host_flows, 0)));
+  else if (S.self && S.self.apps_by_uid && typeof S.self.apps_by_uid === 'object') {
+    Object.keys(S.self.apps_by_uid).forEach(function (u) {
+      hostFlows += Math.max(0, Math.round(num(S.self.apps_by_uid[u] && S.self.apps_by_uid[u].active_conns, 0)));
+    });
+  }
+  return { hs: hsFlows, host: hostFlows, text: '热点连接 ' + hsFlows + ' · 本机连接 ' + hostFlows };
+}
+function setDualTempStats(lv, rs) {
+  var th = (lv && lv.thermo && typeof lv.thermo === 'object') ? lv.thermo
+    : ((window.V6 && V6.thermo && typeof V6.thermo === 'object') ? V6.thermo
+    : ((rs && rs.thermo && typeof rs.thermo === 'object') ? rs.thermo : null));
+  var bat = th && th.battery && typeof th.battery === 'object' ? th.battery : null;
+  var shellAvail = !!(th && (th.shell_temp_available === true || (bat && bat.shell_temp_available === true)));
+  var shellC = num(th && (th.shell_temp_c != null ? th.shell_temp_c : (bat && bat.shell_temp_c)), 0);
+  var batC = num(th && (th.battery_temp_c != null ? th.battery_temp_c : (bat && bat.temp_c)), 0);
+  var effC = num(th && th.temp_c, shellAvail && shellC > 0 ? shellC : batC);
+  var spoof = !!(th && (th.battery_spoof_suspected === true || (bat && bat.battery_spoof_suspected === true)));
+  if (shellAvail && shellC > 0 && batC > 0) {
+    return {
+      hasTemp: true,
+      shortText: effC.toFixed(1) + '°C',
+      label: '机身 ' + shellC.toFixed(1) + '°C · 电池 ' + batC.toFixed(1) + '°C',
+      sub: spoof ? '检测到电池锁温特征 · 已切换机身热区真实温度为准' : '机身热区与电池双传感器实时温度',
+      cls: effC >= 45 ? 'bad' : (effC >= 42 ? 'warn' : 'ok')
+    };
+  }
+  if (effC > 0 && effC < 95) {
+    return {
+      hasTemp: true,
+      shortText: effC.toFixed(1) + '°C',
+      label: effC.toFixed(1) + '°C',
+      sub: '设备实时热区与电池温控采样',
+      cls: effC >= 45 ? 'bad' : (effC >= 42 ? 'warn' : 'ok')
+    };
+  }
+  return { hasTemp: false, shortText: '待采样', label: '待采样', sub: '温控传感器按需低功耗采样', cls: '' };
+}
+
+// 设备与队列
+function qosCalibrationHtml(c) {
+  var key = qosConfigKey(c);
+  if (!key) return '';
+  var summary = (c.tc_qos_mode === 'precise' ? '精确' : '兼容') + ' · ' +
+    (c.tc_qos_scale_explicit ? '手动 ' : '模式默认 ') + c.tc_qos_scale + '%';
+  return sFold('qos-calibration', ['cyan', 'gauge'], '突发档位与下行校准', summary,
+    '<div data-qos-current="' + key + '" style="display:grid;gap:8px">' +
+    '<div class="note" role="status">' + (qosSaving ? '正在核对下行校准…' : 'HTB 突发档位') + '</div>' +
+    seg('qos-mode', [['compat', '兼容'], ['precise', '精确']], c.tc_qos_mode, 'small') +
+    '<div class="note">下行比例 · 未手动设置时，兼容默认 100%，精确默认 85%。</div>' +
+    seg('qos-scale', [[100, '100%'], [85, '85%'], [75, '75%']], c.tc_qos_scale, 'small') +
+    '<div class="note">档位影响设备和全局整形的双向突发量。比例只校准设备下行，上行比例不变。下次应用设备限速或全局整形时，对应设置生效。</div></div>');
+}
+function aqmRowHtml(c) {
+  var q = S.qcaps, mode = c.tc_leaf_aqm, av = q && Array.isArray(q.available) ? q.available : [];
+  var desc = !q ? '尚未探测内核队列' : !av.length ? '未探测到可用队列' :
+    '探测到 ' + av.map(function (x) { return QD_T[x] || x; }).join(' / ');
+  if (c.tc_leaf_aqm_override) desc += ' · 运行时覆盖为' + aqmModeText(c.tc_leaf_aqm_override);
+  if (mode === 'auto') desc += ' · 自动模式优先使用 CAKE 或 fq_codel';
+  return '<div class="row" style="align-items:flex-start" id="aqm-row">' + gi('cyan', 'layers') + '<span class="tx"><div class="t">默认队列 AQM</div><div class="s">限速设备的默认队列用 AQM 减少排队延迟 · 只影响之后新设 / 重设的限速</div>' +
+    '<div style="margin-top:8px">' + seg('aqm-mode', [['auto', '自动'], ['on', '开'], ['off', '关']], mode, 'small') + '</div><div class="note" style="margin-top:6px">' + esc(desc) + '</div></span>' + val(aqmModeText(mode)) + '</div>';
+}
+function autorateFoldHtml(c) {
+  var ar = c.autorate || {};
+  var on = ar.enabled === true, observation = S.autorate || ar;
+  var body = '<div id="ar-observation">' + autorateObservationHtml(observation) + '</div>' +
+    '<div class="grid2"><label class="field">下行保底' + inp('ar-dmin', num(ar.down_min_mbps, 24), 'Mbps', 'type="number" min="1" max="10000" step="0.001"') + '</label>' +
+    '<label class="field">下行峰值' + inp('ar-dmax', num(ar.down_max_mbps, 320), 'Mbps', 'type="number" min="5" max="10000" step="0.001"') + '</label></div>' +
+    '<div class="grid2"><label class="field">上行保底' + inp('ar-umin', num(ar.up_min_mbps, 8), 'Mbps', 'type="number" min="1" max="10000" step="0.001"') + '</label>' +
+    '<label class="field">上行峰值' + inp('ar-umax', num(ar.up_max_mbps, 80), 'Mbps', 'type="number" min="2" max="10000" step="0.001"') + '</label></div>' +
+    '<label class="field">拥塞退避 RTT 膨胀阈值 (ΔRTT)' + inp('ar-delta', num(ar.rtt_delta_ms, 25), 'ms', 'type="number" min="5" max="250" step="any"') + '</label>' +
+    '<div class="note">开启后保留静态基准，按更严格的上限执行。自适应控制最低目标为下行 5、上行 2 Mbps。</div>' +
+    '<button class="btn pri press" data-act="ar-save"' + (htbOk() ? '' : ' disabled') + '>保存自适应带宽策略</button>';
+  return sFold('autorate', ['blue', 'gauge'], '上游 5G 信号自适应总带宽', autorateSummary(observation),
+    body, toggle(on, 'data-set="autorate" aria-label="5G 自适应总带宽"' + (on || htbOk() ? '' : ' disabled')));
+}
+function rmacPolicyHtml(c) {
+  var rp = rmacPolicyValue(c), title = '随机 MAC 无感继承与槽位回收';
+  var iso = isolationRow(c, !!rp);
+  if (!rp) return sBtn(['orange', 'rmac'], title, '随机 MAC 策略不可读，请核对配置', 'cfg-retry', '重读') + iso;
+  var draft = S.rmacAutoDraft;
+  var body = '<div class="row" style="padding:4px 0;min-height:0"><span class="tx"><div class="t">高置信度老设备自动无感继承</div>' +
+    '<div class="s">随机 MAC 变化时，匹配分数达标且通过设备归属和冲突检查后，尝试迁移原有规则。请在设备列表核对结果。</div></span>' +
+    toggle(draft ? draft.value : rp.auto_inherit, 'id="rmac-auto" data-local="rmac-auto" data-rmac-base="' + rp.auto_inherit + '" aria-label="随机 MAC 自动无感继承"') + '</div>' +
+    '<div class="grid2"><label class="field">无感继承置信阈值' + inp('rmac-score', rp.auto_inherit_score, '分', 'type="number" min="65" max="100" step="1"') + '</label>' +
+    '<label class="field">短期随机 MAC 离线回收' + inp('rmac-gc', rp.ephemeral_gc_minutes, '分钟', 'type="number" min="5" max="1440" step="1"') + '</label></div>' +
+    '<div class="note">离线达到设定时间后，只尝试清理归属明确、无备注和手动规则的过期邻居缓存，保留设备记录。保存后设置才会生效。</div>' +
+    '<button class="btn pri press" data-act="rmac-save">保存随机 MAC 策略</button>';
+  var summary = rp.auto_inherit ? '已设自动继承 · 匹配阈值 ' + rp.auto_inherit_score + ' 分' : '已设手动合并';
+  return sFold('rmacpol', ['green', 'rmac'], title, summary, body, val(rp.auto_inherit ? '自动' : '手动')) + iso;
+}
+
+// 访问、采集和维护
+function webAccessPanel(a) {
+  if (!a) return '';
+  if (!webAccessKnown(a)) return sBtn(['orange', 'shield'], 'WebUI 访问控制', '访问配置缺失', 'cfg-retry', '重新读取');
+  var invalid = a.config_valid === false, mode = invalid ? 'local_only' : a.mode;
+  var summary = invalid ? '访问配置不可读，HTTP 已退回仅本机' : '当前 HTTP 访问策略 · ' + webAccessModes[mode];
+  if (invalid && !IS_LOCAL) return sItem(['orange', 'shield'], 'WebUI 访问控制', summary + '。请在本机重建名单', val('仅本机', 'warn'));
+  return sFold('webacc', ['red', 'shield'], 'WebUI 访问控制', summary,
+    seg('webacc-mode', [['all', '全部'], ['allowlist', '白名单'], ['local_only', '仅本机']], S.webaccMode || mode, 'small') +
+    '<label class="field" style="margin-top:10px">白名单（MAC 或 IP，逗号分隔，最多 32 个）' + inp('webacc-macs', invalid ? '' : a.macs.join(', '), '', 'placeholder="aa:bb:cc:dd:ee:ff, 192.168.43.25"') + '</label>' +
+    '<div class="note">保存后按所选模式限制登录页访问。名单为空时，白名单模式仅允许本机。防火墙规则单独核验。' +
+    (invalid ? '<br>原名单无法读取，只有主动确认重建才会覆盖。' : a.firewall ? '<br>上次防火墙记录 · ' + esc(a.firewall) : '') + '</div>' +
+    (S.webaccNotice ? '<div class="note warn">上次提交 · ' + esc(S.webaccNotice) + '</div>' : '') +
+    '<button class="btn pri wide press" data-act="webacc-save">' + (invalid ? '重建名单' : '保存') + '</button>', val(webAccessModes[mode], invalid ? 'warn' : ''));
+}
+function encdnsSettingsHtml(c0) {
+  var e = S.encdns;
+  if (!e) return sBtn(['gray', 'shield'], '加密 DNS 拦截', esc(S.encdnsError || '配置未读取'), 'encdns-retry', '重新读取');
+  var pol = ENC_T[e.policy] ? e.policy : 'off', c = e.counters, dp = e.dpid, nDev = Array.isArray(e.device_list) ? e.device_list.length : Object.keys(e.devices || {}).length;
+  var slT = { available: '支持', unavailable: '当前内核不支持（严格档仅按常见公共服务器 IP 拦截）', unknown: '未检测（首次开启严格档时自动检测）' }[e.string_layer] || '—';
+  var pk = function (k) { return c && c[k] ? num(c[k].pkts) : 0; };
+  var cnt = c ? '<div class="enc-cnt">' + [['dot', '私人 DNS'], ['doh_ip', '加密 DNS · IP'], ['doh_sni', '加密 DNS · 握手'], ['doh_dns', '加密 DNS · 域名']].map(function (x) { return '<div><div class="n num">' + fmtN(pk(x[0])) + '</div><div class="l">' + x[1] + '</div></div>'; }).join('') + '</div>' +
+      '<div class="note" style="margin-top:4px">已拦下的数据包（含设备自动重试）· 合计 ' + fmtN(c.total_pkts) + ' 包 · ' + bytes(c.total_bytes) + (num(c.v6_pkts) ? ' · 其中 IPv6 ' + fmtN(c.v6_pkts) : '') + ' · 规则重新同步时清零</div>'
+    : '<div class="note" style="margin-top:6px">' + (e.counters_error ? '拦截计数读取失败：' + esc(e.counters_error) : pol === 'off' ? '开启后这里显示实时拦截计数' : '暂无拦截计数') + '</div>';
+  var dpT = '';
+  if (dp && typeof dp === 'object') {
+    var rd = Array.isArray(dp.recent_doh) && dp.recent_doh.length ? dp.recent_doh[0] : null, rdd = rd && rd.client_mac ? devBy(rd.client_mac) : null;
+    dpT = '实时统计：普通 DNS ' + fmtN(dp.dns_seen) + ' 次 · 私人 DNS 尝试 ' + fmtN(dp.dot_attempts) + (num(dp.dot_flows) ? '（' + num(dp.dot_flows) + ' 条仍在连）' : '') + ' · 疑似内置加密 DNS ' + fmtN(dp.doh_suspect) +
+      (rd ? ' · 最近 <span class="mono">' + esc(rd.name || '?') + '</span>' + (rdd ? '（' + esc(rdd.name) + '）' : '') + (num(rd.ts) ? ' ' + ago(rd.ts) : '') : '');
+  }
+  return '<div class="row" style="align-items:flex-start" id="encdns-row">' + gi('red', 'shield') + '<span class="tx"><div class="t">加密 DNS 拦截</div><div class="s">拦下加密域名解析请求，让接入设备自动回退普通 DNS，使应用识别与网站封锁更准确</div>' +
+    '<div style="margin-top:8px">' + seg('encdns', [['off', '关闭'], ['dot', '标准'], ['strict', '严格']], pol, 'small') + '</div>' +
+    '<div class="note" style="margin-top:6px"><b>标准</b>：只拦手机系统默认自动私人 DNS，最稳妥不易断网；<b>严格</b>：额外封堵浏览器和 App 内置公共加密 DNS，封锁更彻底。手动指定私人 DNS 的设备如无法上网，可在设备卡里单独选「关闭」。</div>' +
+    (e.sync_pending ? '<div class="note warn">配置已保存，防火墙待同步</div>' : '') +
+    (e.tradeoff ? '<div class="note warn" style="margin-top:6px">' + esc(e.tradeoff) + '</div>' : '') +
+    '<div class="note" style="margin-top:6px">按域名精准识别能力：' + slT + (nDev ? ' · 已有 ' + nDev + ' 台设备单独设置（可在设备卡里修改）' : ' · 可在设备卡里按设备单独设置') + '</div>' + cnt +
+    (dpT ? '<div class="note" style="margin-top:4px">' + dpT + '</div>' : '') + '</span></div>';
+}
+function dnsTakeoverFold() {
+  return sFold('dnst', ['blue', 'shield'], 'DNS 解析接管', '<span id="dns-sum">' + esc(dnsSumTxt()) + '</span>', '<div id="dns-body"><div class="note">展开后加载</div></div>',
+    '<span id="dns-toggle">' + dnsToggleHtml() + '</span>');
+}
+function fgEngineFold() {
+  return sFold('fgeng', ['purple', 'gauge'], '前台应用判断模式', '<span id="fgeng-sum">' + esc(fgEngineSumTxt()) + '</span>', '<div id="fgeng-body"><div class="note">展开后加载</div></div>');
+}
+function powerFold() {
+  return sFold('pwr', ['orange', 'cpu'], '守护进程功耗自测', '<span id="pwr-sum">' + esc(powerSummary(S.power)) + '</span>', '<div id="pwr-body"><div class="note">展开后加载进程采样</div></div>');
+}
+function setVaultRowsHtml() {
+  var vSha = SET_VAULT.lastSha || (window.V6 && V6.vault && V6.vault.last_sha256) || '';
+  var vCnt = SET_VAULT.lastCount || (window.V6 && V6.vault && V6.vault.last_file_count) || 0;
+  var vRes = SET_VAULT.lastRestored || (window.V6 && V6.vault && V6.vault.last_restored) || 0;
+  var expSub = '一键打包设备备注、限速规则、本机防火墙与护航配置 JSON（自动剔除登录凭据）' +
+    (vSha ? (' · 摘要 ' + esc(String(vSha).slice(0, 12)) + '…' + (vCnt ? ' (' + vCnt + ' 项)' : '')) : '');
+  var impSub = '选择备份 JSON 快照或粘贴内容，校验 SHA256 后原子恢复整机配置' +
+    (vRes ? (' · 最近已恢复 ' + vRes + ' 项') : '');
+  return '<button type="button" class="row" data-set-vault="export">' + gi('blue', 'box') +
+      '<span class="tx"><div class="t">配置保险箱 · 导出全量快照</div><div class="s">' + expSub + '</div></span><span class="hint-a">导出</span></button>' +
+    '<button type="button" class="row" data-set-vault="import">' + gi('green', 'refresh') +
+      '<span class="tx"><div class="t">配置保险箱 · 恢复整机配置</div><div class="s">' + impSub + '</div></span><span class="hint-a">恢复</span></button>' +
+    (SET_VAULT.lastWarning ? '<div class="note warn">' + esc(SET_VAULT.lastWarning) + '</div>' : '') +
+    '<input id="set-vault-file" type="file" accept=".json,application/json" hidden>';
+}
+
+// 外观与调试
+function fxSettingsHtml() {
+  var pre = fxPreset();
+  var details = FX_LIST.map(function (x) {
+      var dis = !S.motion && x[0] !== 'title' && x[0] !== 'haptic';
+      return '<div class="row" style="padding:6px 0;min-height:0"><span class="tx"><div class="t">' + x[1] + '</div><div class="s">' + x[2] + '</div></span>' + toggle(FX[x[0]], 'data-set="fx-' + x[0] + '" aria-label="' + x[1] + '"' + (dis ? ' disabled' : '')) + '</div>';
+    }).join('') +
+    '<div class="row" style="padding:6px 0;min-height:0"><span class="tx"><div class="t">弹簧手感</div><div class="s">轻快：收放干脆利落 · 有弹性：轻微回弹更灵动</div></span>' + seg('fxspring', [['light', '轻快'], ['bouncy', '有弹性']], FX.spring, 'small') + '</div>' +
+    '<div class="note" style="margin:6px 0 -2px">效果演示</div><div class="chips">' + [['sheet', '弹层'], ['page', '切页'], ['list', '列表浮现'], ['num', '数字滚动']].map(function (b) { return '<button class="chip press" data-act="fx-demo" data-demo="' + b[0] + '">' + b[1] + '</button>'; }).join('') + '</div>' +
+    '<div class="note">演示数字：<b class="num" id="fx-num" style="color:var(--text-1)">128.00</b> MB/s</div>';
+  return '<div class="note" style="margin:8px 0 -2px">动画档位 · ' + FXP_T[pre] + '</div>' +
+    seg('fxp', [['off', '关闭'], ['calm', '克制'], ['std', '标准'], ['lively', '灵动']], pre, 'small') +
+    '<div class="row" style="padding:6px 0;min-height:0"><span class="tx"><div class="t">性能模式</div><div class="s">' + (PERF.low ? '已开启简化渲染（最高帧率）' : '高帧率优化已启用') + (PERF.probe ? ' · ' + PERF.probe : '') + '</div></span><button class="linkish" data-act="fx-perf">' + (PERF.low ? '恢复完整' : '手动简化') + '</button></div>' +
+    dFold('fx-more', 'var(--purple)', '展开 8 项动画细节与测试', FXP_T[pre], details);
+}
+function simGroupHtml() {
+  var sm = S.sim;
+  if (!sm) return sItem(['gray', 'flask'], '模拟环境', '当前后端不支持（需要新版 hnc_httpd）', val('—'));
+  var devs = sm.devices || [], mx = num(sm.max, 32), presets = Array.isArray(sm.presets) && sm.presets.length ? sm.presets : ['home', 'busy', 'idle'];
+  presets = ['home', 'busy', 'idle'].filter(function (x) { return presets.indexOf(x) >= 0; }).concat(presets.filter(function (x) { return !SIM_P[x]; }));
+  var list = devs.length ? devs.map(function (x) {
+    var t = SIM_T[x.type] || ['设备', devSvg('router', 'mini')], rx = bps(x.online === false ? 0 : num(x.cur_rx_bps, x.rx_bps)), tx = bps(x.online === false ? 0 : num(x.cur_tx_bps, x.tx_bps));
+    return '<div class="simdev"><span class="simdev-ic">' + t[1] + '</span><span class="tx"><div class="t">' + esc(x.name || x.hostname || x.mac) + '</div><div class="s">' + t[0] + (x.online === false ? ' · 离线' : ' · ↓ ' + rx.v + ' ' + rx.u + ' ↑ ' + tx.v + ' ' + tx.u) + (x.app_name ? ' · ' + esc(x.app_name) : '') + (x.blocked ? ' · 已拉黑' : '') + '</div></span>' +
+      '<button class="linkish danger" data-sim-del="' + esc(x.mac) + '" data-name="' + esc(x.name || x.mac) + '">删除</button></div>';
+  }).join('') + '<button class="btn dan press" data-act="sim-clear">清空全部模拟设备</button>' : '<div class="note">还没有模拟设备 · 点上面的预设一键载入，或手动添加</div>';
+  return sItem(['purple', 'flask'], '模拟环境', '用虚构设备和流量演示 / 调试界面；模拟设备的操作只改模拟状态，不碰 tc / iptables', toggle(sm.enabled === true, 'data-set="sim" aria-label="模拟环境"')) +
+    '<div class="row">' + gi('orange', 'layers') + '<span class="tx"><div class="t">一键载入预设</div><div class="s">替换现有模拟设备并自动开启</div><div class="chips" style="margin-top:8px">' +
+      presets.map(function (k) { return '<button class="chip press" data-sim-preset="' + esc(k) + '" title="' + esc((SIM_P[k] || [])[1] || '') + '">' + esc((SIM_P[k] || [k])[0]) + '</button>'; }).join('') + '</div></span></div>' +
+    sBtn(['blue', 'dev'], '添加模拟设备', '名称 · 类型 · 速率 · 应用 · ' + devs.length + ' / ' + mx + ' 台', 'sim-add', '添加') +
+    sFold('simlist', ['gray', 'dev'], '模拟设备列表', devs.length ? (sm.enabled ? '在线 ' + devs.filter(function (x) { return x.online !== false; }).length + ' 台 · 可逐台删除' : '模拟环境关闭中，设备页不显示') : '空', list, val(devs.length + ' 台'));
+}
+
 function vectorSettingsRows() {
   if (typeof v6SettingsBodyHtml === 'function') return v6SettingsBodyHtml();
   return '<div class="row"><span class="tx" role="status">' +
