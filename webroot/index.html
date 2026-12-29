@@ -659,6 +659,9 @@
 @media (min-width:900px){
   [data-glass="liquid"] .dev-split{grid-template-columns:minmax(0,1.38fr) minmax(360px,1fr);gap:24px}
   [data-glass="liquid"] .dev-side{top:70px}
+}
+/* 平板上信号和品牌同在标题左侧，保持副标题折行。宽屏移到另一侧后才展开。 */
+@media (min-width:1041px){
   [data-glass="liquid"] .header .brand-sub{max-width:none;font-size:9px;margin-left:4px}
 }
 @media (max-width:540px){

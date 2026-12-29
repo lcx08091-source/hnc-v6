@@ -25,7 +25,8 @@ async function check(page,html) {
     if (!window.demoStyle) throw Error('未找到预览样式表');
   });
   const bad=[];
-  for (const width of [320,340,360,375,390,412,430,460,480,481,540,768,769,810,900,960,1024,1280]) {
+  const widths = [320,340,360,375,390,412,430,460,480,481,540,768,769,810,899,900,901,960,1024,1040,1041,1280];
+  for (const width of widths) {
     await page.setViewportSize({width,height:844});
     const results=await page.evaluate(()=>{
       const root=document.documentElement, header=document.querySelector('.header');
@@ -109,7 +110,7 @@ async function check(page,html) {
   }
   assert.deepEqual(errors,[]);
   assert.equal(bad.length,0,JSON.stringify(bad));
-  console.log('PASS 生产样式与预览顶栏，液态与磨砂玻璃，18 种宽度，长短标题与有无信号，模拟与缓存标识及忙态保护');
+  console.log('PASS 生产样式与预览顶栏，液态与磨砂玻璃，'+widths.length+' 种宽度，长短标题与有无信号，模拟与缓存标识及忙态保护');
 }
 
 async function main() {
