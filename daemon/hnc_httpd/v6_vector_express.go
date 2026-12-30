@@ -648,19 +648,18 @@ func resolveConfiguredUpShaperKbpsWithServer(srv *server, hncDir string, actorUp
 	return 0
 }
 
+func expressBackgroundKbps(rootKbps, pct int) int {
+	if rootKbps <= 0 || pct <= 0 || pct >= 100 {
+		return 0
+	}
+	return max(1, rootKbps*pct/100)
+}
+
 func computeUpBgCeilKbpsForServer(srv *server, hncDir string, pct int) int {
 	if pct <= 0 || pct >= 100 {
 		return 0
 	}
-	upRootKbps := resolveConfiguredUpShaperKbpsWithServer(srv, hncDir, 0)
-	if upRootKbps <= 0 {
-		return 0
-	}
-	upBgKbps := (upRootKbps * pct) / 100
-	if upBgKbps <= 0 {
-		upBgKbps = 1
-	}
-	return upBgKbps
+	return expressBackgroundKbps(resolveConfiguredUpShaperKbpsWithServer(srv, hncDir, 0), pct)
 }
 
 func (e *vectorExpressEngine) computeBgCeilKbps(ceilPct int) int {
@@ -703,11 +702,7 @@ func (e *vectorExpressEngine) computeBgCeilKbps(ceilPct int) int {
 	if rootKbps <= 0 {
 		rootKbps = dpDefaultRootRateKbp
 	}
-	bgKbps := (rootKbps * ceilPct) / 100
-	if bgKbps <= 0 {
-		bgKbps = 1
-	}
-	return bgKbps
+	return expressBackgroundKbps(rootKbps, ceilPct)
 }
 
 // computeUpBgCeilKbps 独立折算 5G 非对称上行背景上限:
@@ -725,7 +720,7 @@ func (e *vectorExpressEngine) computeUpBgCeilKbps(pct int) int {
 }
 
 // OnRootRateChanged 当根类 1:1 速率因温控/5G 自适应/静态总限速变更时, 动态重算同步 1:8010 与默认类 1:9999 保障带宽。
-func (e *vectorExpressEngine) OnRootRateChanged(_, _ int) {
+func (e *vectorExpressEngine) OnRootRateChanged(downKbps, upKbps int) {
 	if e == nil || !e.isActive() {
 		return
 	}
@@ -737,7 +732,14 @@ func (e *vectorExpressEngine) OnRootRateChanged(_, _ int) {
 	}
 	seq, spec, hook := e.prepareDataplaneLocked(time.Now(), true, e.escortedMACs)
 	e.mu.Unlock()
-	e.commitDataplaneUnlocked(seq, spec, hook)
+	// 回调携带刚提交的根速率。关闭自适应时控制器和配置文件仍是旧值，
+	// 不能像周期巡检一样重新推算。下行撤限恢复默认根，未整形的上行不设背景上限。
+	if downKbps <= 0 {
+		downKbps = dpDefaultRootRateKbp
+	}
+	bgKbps := expressBackgroundKbps(downKbps, spec.BgPoolCeilPct)
+	upBgKbps := expressBackgroundKbps(upKbps, spec.BgPoolCeilPct)
+	e.enqueueExpressRatesUnlocked(seq, spec, hook, bgKbps, upBgKbps)
 }
 
 // BuildVectorExpressManglePayloads 构造双栈 *mangle 表 HNC_V6_EXPRESS 护航打标链载荷:
@@ -959,13 +961,17 @@ func (e *vectorExpressEngine) prepareDataplaneLocked(now time.Time, active bool,
 }
 
 func (e *vectorExpressEngine) commitDataplaneUnlocked(seq uint64, spec VectorExpressDataplaneSpec, hook func(spec VectorExpressDataplaneSpec) error) {
-	iface, lastIface := e.resolveCurrentIfaceAndLast()
 	bgKbps := 0
 	upBgKbps := 0
 	if spec.Active {
 		bgKbps = e.computeBgCeilKbps(spec.BgPoolCeilPct)
 		upBgKbps = e.computeUpBgCeilKbps(spec.BgPoolCeilPct)
 	}
+	e.enqueueExpressRatesUnlocked(seq, spec, hook, bgKbps, upBgKbps)
+}
+
+func (e *vectorExpressEngine) enqueueExpressRatesUnlocked(seq uint64, spec VectorExpressDataplaneSpec, hook func(spec VectorExpressDataplaneSpec) error, bgKbps, upBgKbps int) {
+	iface, lastIface := e.resolveCurrentIfaceAndLast()
 	e.enqueueDataplaneJobWithSeq(seq, expressDataplaneJob{
 		spec: spec, hook: hook,
 		active:          spec.Active,
@@ -1059,6 +1065,13 @@ func (e *vectorExpressEngine) isHotspotOffReadOnly() bool {
 	return act.Known && !act.HotspotActive && !sim
 }
 
+// 未匹配设备进入默认类 1:9999，在护航和冷却期同样受背景池上限约束。
+// 此字段只描述护航策略。旧规则待核实或归还失败时，不能承诺已恢复满速。
+func (e *vectorExpressEngine) unknownDevicesFullspeedLocked(status, mode string) bool {
+	return e.state == expressStateIdle && !e.lastApplied.Active && e.lastApplied.BgPoolCeilPct == 100 &&
+		e.dpCheckAfter.IsZero() && mode == "off" && (status == "idle" || status == "verified")
+}
+
 // ReadOnlySnapshot 在 HotspotOff 期间返回零副作用的纯配置只读视图,
 // 严禁推进 activeFlag / state, 严禁覆写 run/vector_express_state.json 或投递数据面启用任务。
 func (e *vectorExpressEngine) ReadOnlySnapshot(now time.Time) map[string]any {
@@ -1071,6 +1084,7 @@ func (e *vectorExpressEngine) ReadOnlySnapshot(now time.Time) map[string]any {
 	if status == "verified" && mode != "off" {
 		status, mode, detail = "pending_sync", "", "热点已关闭，待核实原有规则清理"
 	}
+	fullspeed := e.unknownDevicesFullspeedLocked(status, mode)
 	e.mu.Unlock()
 
 	spec := VectorExpressDataplaneSpec{
@@ -1103,7 +1117,7 @@ func (e *vectorExpressEngine) ReadOnlySnapshot(now time.Time) map[string]any {
 		"hold_after_end_sec":        cfg.HoldAfterEndSec,
 		"cooldown_remaining_sec":    0,
 		"since":                     int64(0),
-		"unknown_devices_fullspeed": true,
+		"unknown_devices_fullspeed": fullspeed,
 		"dataplane":                 spec,
 		"transitions":               e.transitions.Load(),
 		"config":                    cfg,
@@ -1143,7 +1157,7 @@ func (e *vectorExpressEngine) buildSnapshotLocked(now time.Time) map[string]any 
 		"hold_after_end_sec":        e.cfg.HoldAfterEndSec,
 		"cooldown_remaining_sec":    cooldownRem,
 		"since":                     sinceUnix,
-		"unknown_devices_fullspeed": true, // 硬门禁保证: 未知与随机 MAC 设备默认 100% 满速无干预
+		"unknown_devices_fullspeed": e.unknownDevicesFullspeedLocked(status, mode),
 		"dataplane":                 e.lastApplied,
 		"transitions":               e.transitions.Load(),
 		"config":                    e.cfg,

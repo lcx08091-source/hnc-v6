@@ -7,7 +7,7 @@ if [ -f "$base.reject" ] && printf '%s\n' "$*" | grep -Eq "$(cat "$base.reject")
 if [ -f "$base.noop" ] && printf '%s\n' "$*" | grep -Eq "$(cat "$base.noop")"; then exit 0; fi
 while [ "${1#-}" != "$1" ];do shift;done
 obj=$1 act=$2; shift 2
-key='' cid='' parent='' flow='' rate='' ceil='' dev='' kind='' proto='' pref='' handle='' ip='' direction=''
+key='' cid='' parent='' flow='' rate='' ceil='' burst='' cburst='' dev='' kind='' proto='' pref='' handle='' ip='' direction=''
 for word in "$@";do
     case "$key" in
         dev) dev=$word;;
@@ -19,6 +19,8 @@ for word in "$@";do
         pref|prio) pref=$word;;
         rate) rate=$word;;
         ceil) ceil=$word;;
+        burst) burst=$word;;
+        cburst) cburst=$word;;
         src|dst) direction=$key;ip=${word%/*};;
     esac
     case "$word" in fw|u32|matchall|fq_codel|pfifo|sfq|netem|cake|fq) kind=$word;; esac
@@ -51,7 +53,7 @@ class)
         awk -v c="$cid" '$5!=c' "$base.leaves" > "$base.tmp" && mv "$base.tmp" "$base.leaves"
         rm -f "$base.filters.$cid"
     else
-        echo "class htb $cid parent $parent prio ${pref:-0} rate $rate ceil ${ceil:-$rate}" >> "$base.classes"
+        echo "class htb $cid parent $parent prio ${pref:-0} rate $rate ceil ${ceil:-$rate}${burst:+ burst $burst}${cburst:+ cburst $cburst}" >> "$base.classes"
     fi;;
 qdisc)
     if [ "$act" != del ] && awk -v h="$handle" -v p="$parent" -v k="$kind" '$3==h && ($5!=p||$2!=k){bad=1} END{exit !bad}' "$base.leaves"; then exit 2;fi

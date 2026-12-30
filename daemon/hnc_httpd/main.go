@@ -494,7 +494,6 @@ func main() {
 	if err := srv.signalCtl.Close(ctx); err != nil {
 		log.Printf("signal monitor shutdown: %v", err)
 	}
-	srv.closeCoreHub(hub)
 	// HTTP draining always has its normal deadline. Only an outstanding
 	// recovery journal can justify waiting for a slower modem on graceful TERM.
 	workers := ctx
@@ -503,7 +502,7 @@ func main() {
 		workers, done = context.WithDeadline(context.Background(), shutdownAt.Add(5*time.Second+extra))
 		defer done()
 	}
-	if !srv.waitShutdownWorkers(workers) {
+	if !srv.drainAndCloseCoreHub(workers, hub) {
 		log.Printf("WARN: timed out waiting for helpers, persistence or feature loops on shutdown")
 	}
 	srv.flushCriticalStateOnShutdown(time.Now())
@@ -517,6 +516,14 @@ func (srv *server) beginShutdown() {
 	srv.draining.Store(true)
 	srv.rmacAsync.mu.Unlock()
 	srv.radioAPI.survey.stop("")
+}
+
+// CoreHub.Close 会删除 v6Registry 中的循环和护航队列。保持它们可见，
+// 直到所有生产者、在途写入退出，或共用停机期限到达。
+func (srv *server) drainAndCloseCoreHub(ctx context.Context, hub *CoreHub) bool {
+	drained := srv.waitShutdownWorkers(ctx)
+	srv.closeCoreHub(hub)
+	return drained
 }
 
 // 共用通知停机时创建的截止时间，不为各组任务重置超时。

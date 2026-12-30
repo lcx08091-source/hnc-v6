@@ -1,4 +1,4 @@
-/* HNC WebUI · vector_v6.js —— HNC v6.5.0-rc.1 · 智能护航、本机守护、隐私安检与连接排障中心
+/* HNC WebUI · vector_v6.js —— HNC v6.5.0-rc.2 · 智能护航、本机守护、隐私安检与连接排障中心
  * 设计准则:
  *   1. 全站原语彻底收口: 统一复用 .hero.v6-hero、.cc-bento-row/.cc-tile、seg() 弹簧胶囊与 .sgrp.scard.glass.open 标准卡片，零孤岛私有大卡。
  *   2. 诚实三态与正交双连接: 严格区分热点待机/热点就绪无设备/热点活跃三态；热点连接数与本机连接数正交独立展示与检索。
@@ -1298,6 +1298,10 @@ function v6ApplyThermoData(r, forceAccept) {
 
   V6.thermo.sensor_checked = true;
   var hasThermoSnap = !forceAccept || (bat != null || r.temp_c != null || r.stage != null || r.effective_stage != null || r.raw_thermal_stage != null || typeof r.bat_available === 'boolean' || 'reason_code' in r || 'reason_zh' in r || 'reason' in r);
+  if (hasThermoSnap) {
+    V6.thermo.is_charging = V6.thermo.vector_express_active = false;
+    V6.thermo.raw_stage = 0;
+  }
   if (r.reason_code != null || (bat && bat.reason_code != null)) {
     V6.thermo.reason_code = String(r.reason_code != null ? r.reason_code : bat.reason_code).trim();
   } else if (hasThermoSnap) {
@@ -1823,10 +1827,11 @@ function v6IngestVectorSync(r, hotspotRev) {
   var sfSrc = r.self_firewall || ext.self_firewall || v.self_firewall || null;
 
   if (lgSrc) v6ApplyLeakGuardData(lgSrc, false);
-  if (exSrc) v6ApplyExpressData(exSrc, false, true);
-  if (ulSrc) v6ApplyLeashData(ulSrc, false, true);
+  var currentHotspot = hotspotRev == null || hotspotRev === (S.hotspotRev || 0);
+  if (exSrc && currentHotspot) v6ApplyExpressData(exSrc, false, true);
+  if (ulSrc && currentHotspot) v6ApplyLeashData(ulSrc, false, true);
   if (thSrc) v6ApplyThermoData(thSrc, false);
-  if (scSrc && (hotspotRev == null || hotspotRev === (S.hotspotRev || 0))) v6ApplyScalpelData(scSrc, false);
+  if (scSrc && currentHotspot) v6ApplyScalpelData(scSrc, false);
   if (bbSrc) v6ApplyBlackboxData(bbSrc);
   if (hgSrc) v6ApplyHostSyncSummary(hgSrc);
   v6ApplyHostFirewallSummary(sfSrc);
@@ -1853,6 +1858,13 @@ function v6IngestVectorSync(r, hotspotRev) {
 
 /* ── 独立 REST 拉取与 SSE 实时通道管理 ── */
 var v6LeakRead, v6CockpitRead;
+// 同名热点重开也须撤下上一代执行状态。本机流量、耗电与安检各自保留读取槽。
+function v6ResetHotspotReadings() {
+  v6StopExpressWatch();
+  V6.express.directAt = V6.express.readAt = V6.leash.directAt = V6.leash.readAt = 0;
+  V6.leash.repairSHA = '';
+  if (S.connected && !document.hidden && S.page === 'vector') v6RefreshExpress();
+}
 // 写入代次可能跨连接保持不变。撤回旧读取槽，迟到的成功或失败都不能接管新会话。
 function v6InvalidateReads() {
   v6LeakRead = v6CockpitRead = null;
@@ -1863,8 +1875,6 @@ function v6InvalidateReads() {
     host[kind + 'LoadedAt'] = 0;
   });
   host.fwRequestedSummary = '';
-  V6.express.directAt = V6.express.readAt = V6.leash.directAt = V6.leash.readAt = 0;
-  V6.leash.repairSHA = '';
   if (S.page === 'vector') v6RefreshActiveSubviewDom();
 }
 
@@ -1902,26 +1912,27 @@ function v6LoadLeakGuard(forceAccept) {
 /* 全局轮询绝不携带单机抽屉的 scopeMac/scopeIp，彻底杜绝全局连接数被单机覆盖 */
 function v6LoadCockpitAll() {
   var guardGen = (typeof api === 'object' && api) ? (api.writeGen || 0) : 0;
-  if (v6CockpitRead && v6CockpitRead.gen === guardGen) return v6CockpitRead.promise;
+  if (v6CockpitRead && v6CockpitRead.gen === guardGen && v6CockpitRead.hotspotRev === S.hotspotRev) return v6CockpitRead.promise;
   var slot = v6CockpitRead = { gen: guardGen, hotspotRev: S.hotspotRev };
   var finish = function () { if (slot === v6CockpitRead) v6CockpitRead = null; };
   var isStale = function () {
     if (slot !== v6CockpitRead || !backgroundReadsAllowed()) return true;
     return typeof api === 'object' && api && (guardGen !== api.writeGen || api.writeInFlight > 0);
   };
+  function currentHotspot() { return slot.hotspotRev === S.hotspotRev && !isStale(); }
   slot.promise = Promise.all([
     V6.express && (V6.express.saving || V6.express.watching) ? null :
       api.get(V6_API.express, null, { timeout: 7000 }).then(function (r) {
-        if (!isStale()) { V6.apiSupported.v6 = true; v6ApplyExpressData(r, false); }
-      }, function () { if (!isStale()) v6ApplyExpressData(null, false); }),
+        if (currentHotspot()) { V6.apiSupported.v6 = true; v6ApplyExpressData(r, false); }
+      }, function () { if (currentHotspot()) v6ApplyExpressData(null, false); }),
     V6.leash && V6.leash.saving ? null :
       api.get(V6_API.updateLeash, null, { timeout: 7000 }).then(function (r) {
-        if (!isStale()) { V6.apiSupported.v6 = true; v6ApplyLeashData(r, false); }
-      }, function () { if (!isStale()) v6ApplyLeashData(null, false); }),
+        if (currentHotspot()) { V6.apiSupported.v6 = true; v6ApplyLeashData(r, false); }
+      }, function () { if (currentHotspot()) v6ApplyLeashData(null, false); }),
     api.get(V6_API.thermo, null, { timeout: 7000 }).then(function (r) { if (isStale()) return; V6.apiSupported.v6 = true; v6ApplyThermoData(r, false); }).catch(function () {}),
     api.get(V6_API.scalpelFlows, { scope: 'all', limit: 120 }, { timeout: 7000 }).then(function (r) {
-      if (!isStale() && slot.hotspotRev === S.hotspotRev) v6ApplyScalpelData(r, false);
-    }).catch(function () { if (!isStale() && slot.hotspotRev === S.hotspotRev && V6.scalpel) V6.scalpel.readable = false; }),
+      if (currentHotspot()) v6ApplyScalpelData(r, false);
+    }).catch(function () { if (currentHotspot() && V6.scalpel) V6.scalpel.readable = false; }),
     api.get(V6_API.blackbox, { limit: 12, incidents_only: '1' }, { timeout: 7000 }).then(function (r) { if (isStale()) return; v6ApplyBlackboxData(r); }).catch(function () {}),
     api.get(V6_API.multiIface, null, { timeout: 7000 }).then(function (r) { if (isStale()) return; v6ApplyMultiIfaceData(r); }, function () { if (!isStale()) v6ApplyMultiIfaceData(null); })
   ]).then(function () {
@@ -2808,8 +2819,8 @@ function v6RenderThermoCardHtml() {
     if (th.battery_spoof_suspected) {
       extraNotes += '<div class="note" style="margin:0;color:var(--text-2)">检测到电池温度读数偏低，已自动采用机身真实温度巡航</div>';
     }
-    if (th.enabled && th.raw_stage >= 2 && th.stage < 2 && th.stage2_exempt) {
-      extraNotes += '<div class="note" style="margin:0;color:var(--badge-warn)">机身温度已达二级降温线，因当前正在' + (th.is_charging ? '充电' : '游戏/通话优先护航') + '，暂不限制网速以保证体验</div>';
+    if (th.enabled && th.raw_stage === 2 && th.stage === 1 && th.stage2_exempt === true) {
+      extraNotes += '<div class="note" style="margin:0;color:var(--badge-warn)">本次免于二阶温控，其他限速仍生效</div>';
     } else if (th.cool_hold_remaining_sec > 0) {
       extraNotes += '<div class="note" style="margin:0">温度正在回落，稳态观察剩余 ' + th.cool_hold_remaining_sec + ' 秒（防止临界温度反复跳变）</div>';
     }
@@ -2821,8 +2832,9 @@ function v6RenderThermoCardHtml() {
       '<div class="v6-thermo-flags">' +
         '<span class="v6-mono-badge ' + stBadgeCls + '"><span class="v6-dot ' + stDotCls + '"></span>' + escapeHtml(sensorUnreadable ? '温度传感器不可读（已安全跳过控温）' : v6ThermoStageZh(th.stage)) + '</span>' +
         tempBadges +
-        (batStr ? '<span class="v6-mono-badge">电量 ' + escapeHtml(batStr) + (th.is_charging ? ' · 充电中不限速' : '') + '</span>' : '') +
-        (th.vector_express_active ? '<span class="v6-mono-badge b-ok">游戏通话中 · 不限速</span>' : '') +
+        (batStr ? '<span class="v6-mono-badge">电量 ' + escapeHtml(batStr) + '</span>' : '') +
+        (th.is_charging ? '<span class="v6-mono-badge">充电中</span>' : '') +
+        (th.vector_express_active ? '<span class="v6-mono-badge b-ok">护航中</span>' : '') +
         (th.low_battery_cruise ? '<span class="v6-mono-badge b-warn">低电量省电中</span>' : '') +
       '</div>' +
       extraNotes +
@@ -2830,7 +2842,7 @@ function v6RenderThermoCardHtml() {
         '<summary><span>修改温控触发阈值</span><span class="v6-adv-r"><span>' + th.stage1_temp_c + '°C 省电 / ' + th.stage2_temp_c + '°C 降温</span><span class="v6-adv-chev">' + v6Svg('chev') + '</span></span></summary>' +
         '<div class="v6-adv-body">' +
           '<div class="lgd-sw-row">' +
-            '<span>严重过热时自动收紧后台下载网速<small>达到二级降温温度且未充电、未打游戏时自动温和限流降温</small></span>' +
+            '<span>严重过热时自动收紧后台下载网速<small>达到二级降温温度且未获温控豁免时启用</small></span>' +
             toggle(th.stage2_shaper_enabled, 'data-v6-tog="thermo-shaper" aria-label="严重过热自动收紧后台网速"') +
           '</div>' +
           '<div class="v6-num-grid">' +
@@ -2848,13 +2860,13 @@ function v6RenderThermoCardHtml() {
     var attention = sensorUnreadable || th.enabled && (th.stage >= 1 || th.low_battery_cruise);
     if (th.enabled && !sensorUnreadable && th.low_battery_cruise) reading += ' · 低电量省电中';
     return v6FocusDisclosure('thermo', '高温与低电量保护', reading, gi(giColor, 'thermo'), button,
-      '<div class="note">热点发热时降低后台负载，充电或游戏优先时豁免限速。</div>' + body,
+      '<div class="note">热点发热时降低后台负载，温控豁免仅适用于二阶降温。</div>' + body,
       attention ? 'warn' : '', attention);
   }
   return '<div class="sgrp scard glass open" id="v6-card-thermo">' +
     '<div class="sgrp-h scard-h scard-head">' +
       gi(giColor, 'thermo') +
-      '<span class="tx"><b>高温与低电量自动保护</b><small>开热点机身发烫时自动降低后台负载降温，插电或游戏中自动豁免</small></span>' +
+      '<span class="tx"><b>高温与低电量自动保护</b><small>热点发热时降低后台负载，温控豁免仅适用于二阶降温</small></span>' +
       button +
     '</div>' +
     body + '</div>';
@@ -4934,6 +4946,7 @@ function v6RefreshActiveSubviewDom() {
       }
     });
     morph(sub, v6RenderSubviewHtml());
+    var restored = [];
     segSnaps.forEach(function (sn) {
       var sg2 = sub.querySelector('.seg[data-seg="' + sn.id + '"]');
       var th2 = sg2 && $('.thumb', sg2);
@@ -4942,10 +4955,14 @@ function v6RefreshActiveSubviewDom() {
         th2.style.width = sn.w;
         th2.style.transform = sn.tf;
         th2._lx = sn.lx;
-        void th2.offsetWidth;
-        th2.style.transition = '';
+        restored.push(th2);
       }
     });
+    if (restored.length) {
+      // 同一子页的滑块统一提交过渡起点，避免每写一个坐标就同步布局一次。
+      void sub.offsetWidth;
+      restored.forEach(function (th) { th.style.transition = ''; });
+    }
     if (typeof placeSegs === 'function') placeSegs(sub);
   }
 }
@@ -6446,7 +6463,7 @@ function v6ExportBackupBundle(actEl) {
   if (typeof KSU !== 'undefined' && KSU && typeof shell === 'function' && typeof loadSecret === 'function') {
     var ksuVer = v6CleanBackupVer(window.S && S.live && S.live.backend_version) ||
       v6CleanBackupVer(window.S && S.lastHealth && (S.lastHealth.backend_version || S.lastHealth.version)) ||
-      'v6.5.0-rc.1';
+      'v6.5.0-rc.2';
     var ksuFname = 'hnc-backup-' + ksuVer + '-' + Date.now() + '.json';
     var outPath = '/sdcard/Download/' + ksuFname;
     var runCurlSave = function (forceSec) {
@@ -6492,7 +6509,7 @@ function v6ExportBackupBundle(actEl) {
     var verTag = v6CleanBackupVer(bundle.module_version) ||
       v6CleanBackupVer(window.S && S.live && S.live.backend_version) ||
       v6CleanBackupVer(window.S && S.lastHealth && (S.lastHealth.backend_version || S.lastHealth.version)) ||
-      'v6.5.0-rc.1';
+      'v6.5.0-rc.2';
     var fname = 'hnc-backup-' + verTag + '-' + Date.now() + '.json';
     try {
       var blob = new Blob([jsonStr], { type: 'application/json;charset=utf-8' });

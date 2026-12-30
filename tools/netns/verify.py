@@ -30,7 +30,7 @@ def check_peers(raw, measurement, name):
           all(p["local_host"] == dst and p["remote_host"] == src for p in peers), name)
 
 
-def verify(directory):
+def verify(directory, suite="full"):
     def read(name):
         return json.loads((directory / (name + ".json")).read_text())
 
@@ -66,7 +66,8 @@ def verify(directory):
         return abs(delta) <= 15
 
     doc = read("sla_result")
-    check(doc.get("completed") and doc["suite"] == "full", "未完成全套验收")
+    check(suite in ("full", "stacked") and doc.get("completed") and doc["suite"] == suite,
+          "未完成指定验收")
     env = doc["environment"]
     check(env["module"]["version"] == env["dpi"]["module_version"] and
           env["private_netns"] == 3 and set(env["programs"]) ==
@@ -76,6 +77,30 @@ def verify(directory):
     for digest, name in sorted(rows, key=lambda pair: pair[1]):
         native.update(name.encode() + b"\x00" + bytes.fromhex(digest))
     check(env == read("info") and env["native_sha256"] == native.hexdigest(), "原生程序摘要")
+    if suite == "stacked":
+        expected = [("global", 4, 10, 10), ("added", 6, 10, 10), ("down", 4, 10, 20),
+                    ("up", 6, 20, 10), ("removed", 4, 20, 20), ("reapplied", 4, 10, 10)]
+        check(len(doc["measurements"]) == 12, "单设备叠加样本数")
+        for index, entry in enumerate(doc["measurements"]):
+            phase, family, down, up = expected[index // 2]
+            direction, target = ("up", up) if index % 2 else ("down", down)
+            label = phase + "-" + direction
+            check(entry["phase"] == phase and 1 <= len(entry["attempts"]) <= 2, label)
+            kernel = (directory / (label + ".classes")).read_text()
+            cap = "10Mbit" if target == 10 else "1Gbit"
+            check(re.search(rf"^class htb 1:1 root .*rate {cap} ceil {cap}\b", kernel, re.M), label)
+            device_rows = re.findall(r"^class htb 1:(?!9999\b)[0-9a-f]+ parent 1:1 .*"
+                                     r"rate (\S+) ceil (\S+)", kernel, re.M)
+            floor = "512bit" if target == 10 else "20Mbit"
+            check(device_rows == ([] if phase == "global" else [(floor, "20Mbit")]), label)
+            for number, item in enumerate(entry["attempts"], 1):
+                check(item["ip"] == family and item["direction"] == direction and
+                      item["target_mbps"] == target and item["protocol"] == "TCP" and
+                      item["streams"] == 4, label)
+                ok = rate(f"{label}-{number}", item)
+                check(ok == item["passed"] == (number == len(entry["attempts"])), label)
+        print(env["module"]["version"], "单设备总控、叠加、单向与恢复共 12 组实收符合目标")
+        return
     required = {(ip, target, direction, protocol) for ip in (4, 6) for target in (1, 20, 100)
                 for direction in ("up", "down") for protocol in ("TCP", "UDP")}
     for row in doc["throughput"]:
@@ -141,6 +166,11 @@ def verify(directory):
         check(rate(f"mix-{index:02}", transfer), index)
     check(rate("ui-traffic", doc["ui_traffic"]), "页面联测")
     ui = read("ui")
+    caps = ui["capabilities"]
+    check(caps["iface"] == "wlan2" and caps["sameInterface"] and caps["refreshed"]
+          and caps["matchedReadback"] and caps["matchedQueues"] and caps["htb"]
+          and {"capabilities-320", "capabilities-390"} <= {p["label"] for p in ui["pages"]},
+          "设置页重测及同一接口读回")
     check(ui == doc["ui"] and not ui["errors"] and ui["quicHandshakes"] == "0" and
           ui["renameReadback"] and "命中" in ui["limitEvidence"] and ui["liveDownMBps"] > .1 and
           ui["apiResponses"] and all(p["width"] <= p["viewport"] + 1 for p in ui["pages"]), "页面检查")
@@ -159,6 +189,13 @@ def verify(directory):
           recovery["during_restart"]["lost"] == 0 and recovery["ipv4_ipv6_reachable"] and
           0 < recovery["observed_new_pid_s"] <= recovery["observed_fresh_capture_s"] <= 22 and
           doc["dpi_reload"]["tls_matches"] > 0, "恢复和重载")
+    rebind = read("rebind")
+    check(rebind == doc["dpi_rebind"] and rebind["same_process"]
+          and rebind["paused_http"] == 202 and rebind["paused"]["status"] == "pending_sync"
+          and rebind["paused"]["steps"]["binding"] == "pending" and rebind["off"]["mode"] == "disabled"
+          and rebind["forwarding_https_200"] == 5 and rebind["resumed_http"] == 200
+          and rebind["resumed"]["steps"]["binding"] == "verified" and rebind["on"]["events"] > 0
+          and rebind["after_rebind"]["events"] > rebind["on"]["events"], "暂停、恢复采集与接口重绑")
     control = doc["control"]
     check([p["mode"] for p in control["modes"]] == ["compat", "precise", "compat"], "全局切档")
     counters = control["device_counters_bytes"]
@@ -169,4 +206,9 @@ def verify(directory):
 
 
 if __name__ == "__main__":
-    verify(Path(sys.argv[1]))
+    if len(sys.argv) == 2:
+        verify(Path(sys.argv[1]))
+    elif len(sys.argv) == 3 and sys.argv[2] == "stacked":
+        verify(Path(sys.argv[1]), "stacked")
+    else:
+        raise SystemExit("用法 python3 verify.py 报告目录 [stacked]")

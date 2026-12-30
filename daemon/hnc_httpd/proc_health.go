@@ -2,6 +2,7 @@ package main
 
 import (
 	"net/http"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -38,60 +39,70 @@ type phOut struct {
 	Pidfiles      map[string]phPidfile `json:"pidfiles"`
 }
 
-// buildProcHealth 用一次 /proc 扫描生成 proc_health 数据(语义与 rc17 相同):
-//   - counts.*_main = PPID==1 的主实例; *_total = cmdline 含关键字的全部进程
-//   - pidfile 只查存活(不校验 cmdline), 与旧版 kill -0 口径一致
-//   - 状态级联顺序与旧版一致, 后命中覆盖先命中
-func buildProcHealth(fs procfind.FS, hncDir string, now time.Time) phOut {
-	tab := fs.Table()
-	cl := map[int]string{} // pid → cmdline(只对本次要数的进程读一次)
-	for pid := range tab {
-		cl[pid] = fs.Cmdline(pid)
-	}
-	binPrefix := hncDir + "/bin/"
-
-	argv0Base := func(s string) string {
-		argv0 := strings.SplitN(s, " ", 2)[0]
-		if i := strings.LastIndexByte(argv0, '/'); i >= 0 {
-			return argv0[i+1:]
-		}
-		return argv0
-	}
-	countBase := func(name string) int { // 对应 rc17 count_proc_by_basename(排除 *.sh)
-		n := 0
-		for pid := range tab {
-			c := cl[pid]
-			if argv0Base(c) == name && !strings.Contains(c, ".sh") {
-				n++
+// procHealthRole 只核对真正启动的程序和独立参数。短时版本查询、离线维护、
+// 手动重绑等也会运行同一二进制，但不承担常驻职责。
+func procHealthRole(raw, hncDir string) string {
+	program, args, _ := strings.Cut(raw, "\x00")
+	base := filepath.Base(program)
+	switch base {
+	case "sh", "mksh", "ash", "dash", "bash", "busybox", "toybox":
+		script, rest, _ := strings.Cut(args, "\x00")
+		if base == "busybox" || base == "toybox" {
+			if script != "sh" && script != "ash" {
+				return ""
 			}
+			script, rest, _ = strings.Cut(rest, "\x00")
 		}
-		return n
-	}
-	countContains := func(needle string) int { // 对应 count_lines
-		n := 0
-		for pid := range tab {
-			if strings.Contains(cl[pid], needle) {
-				n++
-			}
+		op, _, _ := strings.Cut(rest, "\x00")
+		if script == hncDir+"/bin/watchdog.sh" && op == "action" {
+			return "watchdog-action"
 		}
-		return n
-	}
-	countMain := func(needles ...string) int { // 对应 count_main: cmdline 命中且 PPID==1
-		n := 0
-		for pid, r := range tab {
-			if r.PPID != 1 {
+		return ""
+	case "hnc_watchdog", "hnc_launcher":
+		if args != "" {
+			return ""
+		}
+	case "hnc_httpd", "hnc_dpid", "hotspotd":
+		for arg := range strings.SplitSeq(args, "\x00") {
+			if !strings.HasPrefix(arg, "-") {
 				continue
 			}
-			for _, k := range needles {
-				if strings.Contains(cl[pid], k) {
-					n++
-					break
-				}
+			key, _, _ := strings.Cut(arg, "=")
+			switch strings.TrimLeft(key, "-") {
+			case "version", "help", "h", "check-rules", "manual-rebind", "rebind-id",
+				"dpi-rules-update", "rescue-run", "cleanup-tun0", "recover-radio", "recover-backup", "rollback-config",
+				"internal-radio-control", "internal-radio-bands", "internal-radio-cells":
+				return ""
 			}
 		}
-		return n
+	default:
+		return ""
 	}
+	return base
+}
 
+// 主实例可能由 init 以外的 root 管理器收养。Go 看门狗与其当前的
+// watchdog.sh action 子进程分开计数，子进程永远不能替代主实例。
+func buildProcHealth(fs procfind.FS, hncDir string, now time.Time) phOut {
+	tab := fs.Table()
+	roles := make(map[int]string)
+	for pid, row := range tab {
+		// 常驻二进制名称都短于内核 comm 上限。除这些进程和看门狗
+		// 直属子进程外，不需要再为后台应用逐个打开 cmdline。
+		switch row.Comm {
+		case "hnc_watchdog", "hnc_launcher", "hnc_httpd", "hnc_dpid", "hotspotd":
+		default:
+			if tab[row.PPID].Comm != "hnc_watchdog" {
+				continue
+			}
+		}
+		raw, err := fs.ReadFile("/proc/" + strconv.Itoa(pid) + "/cmdline")
+		if err == nil {
+			if role := procHealthRole(string(raw), hncDir); role == "watchdog-action" || role == row.Comm {
+				roles[pid] = role
+			}
+		}
+	}
 	out := phOut{
 		SchemaVersion: 1,
 		Timestamp:     now.Unix(),
@@ -100,41 +111,39 @@ func buildProcHealth(fs procfind.FS, hncDir string, now time.Time) phOut {
 		Pidfiles:      map[string]phPidfile{},
 	}
 	c := &out.Counts
-	c.HncHTTPD = countBase("hnc_httpd")
-	c.HncDPID = countBase("hnc_dpid")
-	c.Hotspotd = countBase("hotspotd")
-	c.WatchdogTotal = countContains("watchdog.sh")
-	c.WatchdogMain = countMain(binPrefix+"hnc_watchdog", binPrefix+"watchdog.sh")
-	c.GuardTotal = countContains("hnc_launcher")
-	c.GuardMain = countBase("hnc_launcher")
-
-	// 看门狗主实例兜底: 父进程不一定是 1(各家 root 的收养者不同),
-	// PPID==1 没数到、但 pidfile 指向的进程活着且 cmdline 确实是看门狗 → 算 1。
-	readPid := func(name string) (string, int) {
-		b, err := fs.ReadFile(hncDir + "/run/" + name)
-		if err != nil {
-			return "", 0
-		}
-		s := strings.TrimSpace(string(b))
-		pid, _ := strconv.Atoi(s)
-		return s, pid
-	}
-	_, wPid := readPid("watchdog.pid")
-	if c.WatchdogMain == 0 && wPid > 0 {
-		if _, alive := tab[wPid]; alive && strings.Contains(fs.Cmdline(wPid), "watchdog") {
-			c.WatchdogMain = 1
+	for pid, role := range roles {
+		switch role {
+		case "hnc_httpd":
+			c.HncHTTPD++
+		case "hnc_dpid":
+			c.HncDPID++
+		case "hotspotd":
+			c.Hotspotd++
+		case "hnc_watchdog":
+			c.WatchdogMain++
+			c.WatchdogTotal++
+		case "watchdog-action":
+			if roles[tab[pid].PPID] == "hnc_watchdog" {
+				c.WatchdogTotal++
+			}
+		case "hnc_launcher":
+			c.GuardTotal++
+			c.GuardMain++
 		}
 	}
-
-	pf := func(key, file string) {
-		raw, pid := readPid(file)
-		out.Pidfiles[key] = phPidfile{Pid: raw, Alive: pid > 0 && func() bool { _, ok := tab[pid]; return ok }()}
+	// PID 复用时保留原登记数字方便定位，但仅在本次扫描确认角色时报告存活。
+	pf := func(key, role string) {
+		b, _ := fs.ReadFile(hncDir + "/run/" + key + ".pid")
+		raw := strings.TrimSpace(string(b))
+		pid, err := strconv.Atoi(raw)
+		alive := err == nil && pid > 0 && raw == strconv.Itoa(pid) && roles[pid] == role
+		out.Pidfiles[key] = phPidfile{Pid: raw, Alive: alive}
 	}
-	pf("httpd", "httpd.pid")
-	pf("dpid", "dpid.pid")
-	pf("dpid_guard", "dpid_guard.pid")
-	pf("hotspotd", "hotspotd.pid")
-	pf("watchdog", "watchdog.pid")
+	pf("httpd", "hnc_httpd")
+	pf("dpid", "hnc_dpid")
+	pf("dpid_guard", "hnc_launcher")
+	pf("hotspotd", "hotspotd")
+	pf("watchdog", "hnc_watchdog")
 
 	// 状态级联(顺序与 rc17 一致, 后命中覆盖)
 	warn := func(d string) { out.Status, out.Detail = "warn", d }
@@ -153,11 +162,14 @@ func buildProcHealth(fs procfind.FS, hncDir string, now time.Time) phOut {
 	if c.GuardMain > 1 {
 		warn("hnc_launcher 重复")
 	}
-	if c.WatchdogTotal > 3 {
+	if c.WatchdogTotal-c.WatchdogMain > 3 {
 		warn("watchdog 子进程偏多")
 	}
-	if c.GuardTotal > 6 {
-		warn("hnc_launcher 进程偏多")
+	if c.GuardMain == 0 {
+		choice, _ := fs.ReadFile(hncDir + "/run/dpid_launcher.choice")
+		if strings.TrimSpace(string(choice)) == "launcher" {
+			warn("hnc_launcher 未运行")
+		}
 	}
 	// rc30.8: dpid_guard pidfile 缺失不升 warn(choice=direct 时没有 launcher)
 	if !out.Pidfiles["hotspotd"].Alive {

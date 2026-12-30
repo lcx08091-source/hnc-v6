@@ -275,3 +275,42 @@ EOF
     fi
     mock_teardown
 done
+
+test_start "热重启只从已启用的当前模块启动，不能使用待刷入、旧版和未登记目录"
+restart_fixture
+current="$HNC_DIR/install/modules/hotspot_net_ctl"
+staged="$HNC_DIR/install/modules_update/hotspot_net_ctl"
+for path in "$staged" "$HNC_DIR/install/hnc" "$HNC_DIR/install/modules/hotspot_network_control"; do
+    mkdir -p "$path"
+    echo 'echo wrong >> "$HNC_DIR/restarts"' > "$path/service.sh"
+done
+echo "$staged" > "$HNC_DIR/run/service.path"
+echo 'echo "${HNC_RESUME:-0}" >> "$HNC_DIR/restarts"' > "$current/service.sh"
+echo 'echo "$1" >> "$HNC_DIR/nat.calls"' > "$HNC_DIR/bin/hnc_hotspot_nat.sh"
+touch "$HNC_DIR/run/hotspot_nat.owner"
+for tool in iptables ip6tables; do
+    printf '#!%s\necho "-P FORWARD ACCEPT"\n' "$HNC_TEST_SH" > "$MOCK_BIN_DIR/$tool"
+done
+restart_run() { sh "$HNC_DIR/bin/cleanup.sh" restart > "$HNC_DIR/answer" 2>&1; }
+if touch "$current/disable" && ! restart_run &&
+    mv "$current/disable" "$current/remove" && ! restart_run &&
+    rm "$current/remove" && mv "$current" "$current.off" && ! restart_run &&
+    ln -s "$staged" "$current" && ! restart_run &&
+    rm "$current" && mv "$current.off" "$current" &&
+    touch "$HNC_DIR/data/hnc.paused" && ! restart_run &&
+    ! grep -q 'restart scheduled' "$HNC_DIR/answer" && rm "$HNC_DIR/data/hnc.paused" &&
+    [ "$(grep -c '^cleanup$' "$HNC_DIR/nat.calls")" = 5 ] &&
+    [ ! -e "$HNC_DIR/restarts" ] && ! grep -q 'restart: respawning' "$HNC_DIR/logs/service.log" &&
+    restart_run; then
+    n=0
+    while [ ! -s "$HNC_DIR/restarts" ] && [ "$n" -lt 20 ]; do
+        sleep 0.1
+        n=$((n+1))
+    done
+    if [ "$(cat "$HNC_DIR/restarts" 2>/dev/null)" = 1 ] && [ "$(tail -n 1 "$HNC_DIR/nat.calls")" = handoff ]; then
+        test_pass
+    else test_fail "没有按手动恢复启动或没有交接现有共享"; fi
+else
+    test_fail "禁用、移除或待安装副本被当成当前模块"
+fi
+mock_teardown

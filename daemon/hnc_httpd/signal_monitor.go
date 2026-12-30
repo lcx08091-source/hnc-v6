@@ -795,7 +795,7 @@ func (m *signalMonitor) sampleHostSignal(s *server) hostSignalStatus {
 	} else if raw, err := dumpTelephonyRegistryHeadCtx(parent, 1800*time.Millisecond); err == nil && raw != "" {
 		st = parseTelephonyRegistryDumpWithSubMap(raw, upIf, now.Unix(), slotSubIDs)
 	}
-	if !st.Available {
+	if !st.Available && st.DiagnosisCN == "" {
 		st = hostSignalStatus{
 			Available:       false,
 			Mode:            "unknown",
@@ -1596,7 +1596,7 @@ var (
 	reDefaultSub        = regexp.MustCompile(`(?i)\b(?:mDefault(?:Data)?SubId|default\s*(?:data\s*)?sub(?:scription)?\s*id)\s*[=:]\s*(-?\d+)`)
 	reDefaultPhone      = regexp.MustCompile(`(?i)\b(?:mDefault(?:Data)?PhoneId|default\s*(?:data\s*)?phone\s*id)\s*[=:]\s*(-?\d+)`)
 	reSubIDField        = regexp.MustCompile(`\bmSubId\s*=\s*(-?\d+)`)
-	reDataConnState     = regexp.MustCompile(`\bmDataConnectionState\s*=\s*(-?\d+)`)
+	reDataConnState     = regexp.MustCompile(`\bmDataConnectionState\s*=\s*(-?\d+|CONNECTED)\b`)
 	reNrSignal          = regexp.MustCompile(`CellSignalStrengthNr:\s*\{[^}]*?ssRsrp\s*=\s*(-?\d+)[^}]*?ssRsrq\s*=\s*(-?\d+)[^}]*?ssSinr\s*=\s*(-?\d+)`)
 	reLteSignal         = regexp.MustCompile(`CellSignalStrengthLte:[^,}\n]*?\brssi\s*=\s*(-?\d+)\s+rsrp\s*=\s*(-?\d+)\s+rsrq\s*=\s*(-?\d+)\s+rssnr\s*=\s*(-?\d+)`)
 	reAccessTech        = regexp.MustCompile(`(?i)\b(?:m?access(?:Network)?Technology)\s*=\s*(LTE[\s_-]+CA\b|NR[\s_-]+(?:SA|NSA|ADVANCED|MMWAVE)\b|[A-Za-z0-9_+-]+)`)
@@ -1635,6 +1635,7 @@ var (
 type parsedServingCarrier struct {
 	IsPrimary     bool
 	IsNR          bool
+	ReportedNR    bool
 	Band          string
 	BandFromARFCN bool
 	BWMHz         int
@@ -1682,6 +1683,7 @@ type parsedPhoneSlot struct {
 	IsSA                 bool
 	IsNSA                bool
 	ExplicitNSA          bool
+	NRConnected          bool
 	IsLTE                bool
 	Is5GA                bool
 	IsLTECA              bool
@@ -1917,18 +1919,91 @@ func parseBandsBracket(s string, prefix string) string {
 }
 
 func parseCellBandwidthsMHz(s string) []int {
+	if strings.TrimSpace(s) == "" {
+		return nil
+	}
+	// 数组下标对应载波。省略未上报的项会把辅载波带宽记到主载波。
 	var out []int
-	for _, part := range strings.Split(s, ",") {
-		tok := strings.TrimSpace(part)
-		if tok == "" {
-			continue
+	for part := range strings.SplitSeq(s, ",") {
+		khz, err := strconv.Atoi(strings.TrimSpace(part))
+		if err != nil || khz < 1000 || khz > 400000 {
+			khz = 0
 		}
-		khz, err := strconv.Atoi(tok)
-		if err == nil && khz >= 1000 && khz <= 400000 {
-			out = append(out, khz/1000)
-		}
+		out = append(out, khz/1000)
 	}
 	return out
+}
+
+// 切回 LTE 后，已注册的 NR 小区仍可能留在 mCellInfo 缓存里。
+// EN-DC 可用、5G 图标或基于缓存推定的载波制式，都不能证明当前仍连接 NR。
+func (sl *parsedPhoneSlot) canUseCachedNR() bool {
+	if (!sl.HasLTEValid && !sl.IsLTE) || sl.IsSA || sl.NRConnected {
+		return true
+	}
+	for _, c := range sl.Carriers {
+		if c.ReportedNR {
+			return true
+		}
+	}
+	return false
+}
+
+// 先确定数据卡再读信号。双卡切换时，缺少电平不能成为选另一槽的依据。
+// 返回值中的 bool 表示本次归属尚未确定，供面板提示重试。
+func selectSignalSlot(slots []*parsedPhoneSlot, iface string, active int) (*parsedPhoneSlot, bool) {
+	var linked, subscribed, connected, only *parsedPhoneSlot
+	var count, online int
+	for _, sl := range slots {
+		if sl.SawSubID && sl.SubID <= 0 {
+			continue
+		}
+		count++
+		only = sl
+		if iface != "" && sl.Ifaces[iface] {
+			if linked != nil {
+				return nil, true
+			}
+			linked = sl
+		}
+		if active > 0 && sl.SubID == active {
+			if subscribed != nil {
+				return nil, true
+			}
+			subscribed = sl
+		}
+		if sl.DataConnState == 2 {
+			connected = sl
+			online++
+		}
+	}
+	if active < 0 && count > 1 {
+		return nil, true
+	}
+	var chosen *parsedPhoneSlot
+	switch {
+	case linked != nil:
+		chosen = linked
+	// 没有活动链路时，允许用明确的活动订阅与槽位映射查看待机信号。
+	// 双卡都在线时，不能仅凭默认卡或缓存映射判定归属。
+	case subscribed != nil && (subscribed.SawSubID || online == 0):
+		chosen = subscribed
+	case online > 1:
+		return nil, true
+	case online == 1:
+		chosen = connected
+	case count == 1:
+		chosen = only
+	default:
+		return nil, count > 1
+	}
+	if (active > 0 && chosen.SubID != 0 && chosen.SubID != active) || (subscribed != nil && subscribed != chosen) ||
+		(online == 1 && connected != chosen) || (online > 1 && chosen.DataConnState >= 0 && chosen.DataConnState != 2) {
+		return nil, true
+	}
+	if chosen.SubID == 0 && active > 0 {
+		chosen.SubID = active
+	}
+	return chosen, false
 }
 
 func parseTelephonyRegistryDump(raw, wantIface string, nowUnix int64) hostSignalStatus {
@@ -1954,7 +2029,16 @@ func parseTelephonyRegistryDumpWithSubMap(raw, wantIface string, nowUnix int64, 
 		if trimmed == "" {
 			continue
 		}
-		if activeSubID == 0 {
+		// -1 表示切卡中或同一份快照给出冲突订阅，0 表示 ROM 未提供。
+		if m := radioActiveSub.FindStringSubmatch(trimmed); m != nil {
+			id := radioNumber(m[1])
+			if !sigValidSubID(id) || (activeSubID != 0 && activeSubID != id) {
+				activeSubID = -1
+			} else {
+				activeSubID = id
+			}
+		} else if activeSubID == 0 {
+			// 兼容在组合字段中附带活动订阅的 ROM。
 			if m := reActiveSub.FindStringSubmatch(line); m != nil {
 				if id, err := strconv.Atoi(m[1]); err == nil && sigValidSubID(id) {
 					activeSubID = id
@@ -2011,7 +2095,9 @@ func parseTelephonyRegistryDumpWithSubMap(raw, wantIface string, nowUnix int64, 
 			}
 		}
 		if m := reDataConnState.FindStringSubmatch(line); m != nil {
-			if stCode, err := strconv.Atoi(m[1]); err == nil {
+			if m[1] == "CONNECTED" {
+				cur.DataConnState = 2
+			} else if stCode, err := strconv.Atoi(m[1]); err == nil {
 				cur.DataConnState = stCode
 			}
 		}
@@ -2034,9 +2120,7 @@ func parseTelephonyRegistryDumpWithSubMap(raw, wantIface string, nowUnix int64, 
 			}
 		}
 		if bm := reCellBandwidths.FindStringSubmatch(line); bm != nil {
-			if bws := parseCellBandwidthsMHz(bm[1]); len(bws) > 0 {
-				cur.ServiceCellBWMHzs = bws
-			}
+			cur.ServiceCellBWMHzs = parseCellBandwidthsMHz(bm[1])
 		}
 		for _, ifName := range sigExtractNonVoiceDataIfaces(line) {
 			cur.Ifaces[ifName] = true
@@ -2141,6 +2225,7 @@ func parseTelephonyRegistryDumpWithSubMap(raw, wantIface string, nowUnix int64, 
 			case techNorm == "NR" || techNorm == "NR_SA":
 				cur.IsSA = true
 			case techNorm == "NR_NSA":
+				cur.NRConnected = true
 				cur.IsNSA = true
 				cur.ExplicitNSA = true
 			case techNorm == "NR_ADVANCED" || techNorm == "NR_MMWAVE":
@@ -2157,10 +2242,14 @@ func parseTelephonyRegistryDumpWithSubMap(raw, wantIface string, nowUnix int64, 
 			cur.IsSA = true
 		}
 		if reRilDataRadioNSA.MatchString(line) {
+			cur.NRConnected = true
 			cur.IsNSA = true
 			cur.ExplicitNSA = true
 		}
-		if reEndcAvail.MatchString(line) || reNrConnected.MatchString(line) {
+		if reNrConnected.MatchString(line) {
+			cur.NRConnected = true
+		}
+		if reEndcAvail.MatchString(line) || cur.NRConnected {
 			cur.IsNSA = true
 		}
 		for _, dm := range reDispOverride.FindAllStringSubmatch(line, -1) {
@@ -2298,10 +2387,11 @@ func parseTelephonyRegistryDumpWithSubMap(raw, wantIface string, nowUnix int64, 
 					continue
 				}
 				isPri := sm[1] == "PrimaryServing" || sm[1] == "1"
-				isNR := false
+				isNR, reportedNR := false, false
 				if nm := reChanNetType.FindStringSubmatch(ent); nm != nil {
 					isNR = nm[1] == "NR" || nm[1] == "20"
-				} else if (cur.HasNRValid || cur.HasFallbackNRSignal) && !cur.IsLTE {
+					reportedNR = isNR
+				} else if (cur.HasNRValid || (cur.HasFallbackNRSignal && !cur.HasLTEValid)) && !cur.IsLTE {
 					isNR = true
 				}
 				var arfcn, bwMHz, pci int
@@ -2366,6 +2456,7 @@ func parseTelephonyRegistryDumpWithSubMap(raw, wantIface string, nowUnix int64, 
 					lineCarriers = append(lineCarriers, parsedServingCarrier{
 						IsPrimary:     isPri,
 						IsNR:          isNR,
+						ReportedNR:    reportedNR,
 						Band:          bandStr,
 						BandFromARFCN: bandFromARFCN,
 						BWMHz:         bwMHz,
@@ -2381,14 +2472,10 @@ func parseTelephonyRegistryDumpWithSubMap(raw, wantIface string, nowUnix int64, 
 		}
 	}
 
-	if activeSubID == 0 && sigValidSubID(defaultSubID) {
-		activeSubID = defaultSubID
-	}
-
 	filteredSlots := make([]*parsedPhoneSlot, 0, len(slots))
 	for _, sl := range slots {
 		// 仅当该槽主 mSignalStrength 未提取到有效值时, 兜底启用已注册 CellInfo 的电平
-		if !sl.HasNRValid && sl.HasFallbackNRSignal {
+		if !sl.HasNRValid && sl.HasFallbackNRSignal && sl.canUseCachedNR() {
 			sl.HasNRValid = true
 			sl.NRRsrp = sl.FallbackNRRsrp
 			sl.NRRsrq = sl.FallbackNRRsrq
@@ -2428,81 +2515,18 @@ func parseTelephonyRegistryDumpWithSubMap(raw, wantIface string, nowUnix int64, 
 	}
 	slots = filteredSlots
 
-	var chosen *parsedPhoneSlot
-	if wantIface != "" {
-		for _, sl := range slots {
-			if sl.Ifaces[wantIface] {
-				chosen = sl
-				break
-			}
-		}
-	}
-	if chosen == nil && activeSubID > 0 {
-		for _, sl := range slots {
-			if sl.SubID == activeSubID && (sl.HasNRValid || sl.HasLTEValid) {
-				chosen = sl
-				break
-			}
-		}
-		if chosen == nil {
-			for _, sl := range slots {
-				if sl.SubID == activeSubID {
-					chosen = sl
-					break
-				}
-			}
-		}
-	}
-	if chosen == nil {
-		// 缺 mSubId 时优先选取 mDataConnectionState=2 (CONNECTED) 的上网槽位
-		for _, sl := range slots {
-			if sl.SawSubID && sl.SubID <= 0 {
-				continue
-			}
-			if sl.DataConnState == 2 && (sl.HasNRValid || sl.HasLTEValid) {
-				chosen = sl
-				break
-			}
-		}
-	}
-	if chosen == nil && defaultPhoneID >= 0 && (activeSubID == 0 || activeSubID == defaultSubID) {
-		for _, sl := range slots {
-			if sl.SawSubID && sl.SubID <= 0 {
-				continue
-			}
-			if sl.PhoneID == defaultPhoneID && (sl.HasNRValid || sl.HasLTEValid) {
-				chosen = sl
-				break
-			}
-		}
-	}
-	if chosen == nil {
-		for _, sl := range slots {
-			if sl.SawSubID && sl.SubID <= 0 {
-				continue
-			}
-			if sl.HasNRValid || sl.HasLTEValid {
-				chosen = sl
-				break
-			}
+	chosen, ambiguous := selectSignalSlot(slots, wantIface, activeSubID)
+	if ambiguous {
+		return hostSignalStatus{
+			Mode: "unknown", RAT: "Unknown", UpstreamIface: wantIface,
+			Quality: "unknown", QualityCN: "上网卡待确认", RFCeilingFactor: 1,
+			Diagnosis: "idle", DiagnosisCN: "上网卡槽待确认，请等待网络稳定后刷新。",
+			UpdatedAt: nowUnix,
 		}
 	}
 	if chosen == nil || (!chosen.HasNRValid && !chosen.HasLTEValid) {
 		return hostSignalStatus{Available: false, UpdatedAt: nowUnix}
 	}
-	if chosen.SubID == 0 && !chosen.SawSubID && activeSubID > 0 {
-		taken := false
-		for _, sl := range slots {
-			if sl != chosen && sl.SubID == activeSubID {
-				taken = true
-				break
-			}
-		}
-		if !taken && (chosen.DataConnState == 2 || len(slots) == 1 || chosen.PhoneID == defaultPhoneID) {
-			chosen.SubID = activeSubID
-		}
-	}
-
 	if wantIface == "" {
 		for ifc := range chosen.Ifaces {
 			if !strings.HasPrefix(ifc, "v4-") && (wantIface == "" || ifc < wantIface) {
@@ -2514,6 +2538,7 @@ func parseTelephonyRegistryDumpWithSubMap(raw, wantIface string, nowUnix int64, 
 	// 汇总主载波、多载波聚合信息与物理小区标识
 	var priBand string
 	var priBW, priArfcn, totalBW, nrCount, activeCount int
+	primaryIndex := -1
 	var nrPCI, ltePCI int
 	var hasNRPCI, hasLTEPCI bool
 	var comboParts []string
@@ -2552,20 +2577,12 @@ func parseTelephonyRegistryDumpWithSubMap(raw, wantIface string, nowUnix int64, 
 			ltePCI = c.PCI
 			hasLTEPCI = true
 		}
-		if c.BWMHz > 0 {
-			totalBW += c.BWMHz
-		}
 		if c.Band != "" {
 			comboParts = append(comboParts, c.Band)
 		}
-		if c.IsPrimary && priBand == "" {
-			priBand = c.Band
-			priBW = c.BWMHz
-			priArfcn = c.ARFCN
-		} else if priBand == "" && (!wantNR || c.IsNR) {
-			priBand = c.Band
-			priBW = c.BWMHz
-			priArfcn = c.ARFCN
+		// 某些 ROM 先列辅载波。保留原数组顺序，主载波依据角色选择。
+		if c.IsPrimary && primaryIndex < 0 {
+			primaryIndex = len(outCarriers)
 		}
 
 		netType := "LTE"
@@ -2598,6 +2615,11 @@ func parseTelephonyRegistryDumpWithSubMap(raw, wantIface string, nowUnix int64, 
 			PCI:       cPCI,
 			HasPCI:    cHasPCI,
 		})
+	}
+
+	if primaryIndex >= 0 {
+		primary := outCarriers[primaryIndex]
+		priBand, priBW, priArfcn = primary.Band, primary.BWMHz, primary.ARFCN
 	}
 
 	if !hasNRPCI && chosen.HasFallbackNRPCI {
@@ -2635,7 +2657,8 @@ func parseTelephonyRegistryDumpWithSubMap(raw, wantIface string, nowUnix int64, 
 		if priArfcn == 0 {
 			priArfcn = chosen.FallbackLTEArfcn
 		}
-		if priBW == 0 {
+		if priBW == 0 && (priArfcn == 0 || chosen.FallbackLTEArfcn == 0 || priArfcn == chosen.FallbackLTEArfcn) &&
+			(priBand == "" || chosen.ExplicitLTEBand == "" || priBand == chosen.ExplicitLTEBand) {
 			priBW = chosen.FallbackLTEBWMHz
 		}
 		if priBand == "" && priArfcn > 0 {
@@ -2643,47 +2666,40 @@ func parseTelephonyRegistryDumpWithSubMap(raw, wantIface string, nowUnix int64, 
 		}
 	}
 
-	// ServiceState mCellBandwidths=[...] 兜底主载波带宽与多载波总带宽(全 0 时如实保 0, 绝不捏造假带宽)
-	if len(chosen.ServiceCellBWMHzs) > 0 {
-		if len(outCarriers) > 0 && len(chosen.ServiceCellBWMHzs) == len(outCarriers) {
-			recalcTotal := 0
-			for i := range outCarriers {
-				if outCarriers[i].BWMHz == 0 {
-					outCarriers[i].BWMHz = chosen.ServiceCellBWMHzs[i]
-				}
-				recalcTotal += outCarriers[i].BWMHz
-				if priBW == 0 && (outCarriers[i].IsPrimary || i == 0) {
-					priBW = outCarriers[i].BWMHz
-				}
-			}
-			if totalBW == 0 {
-				totalBW = recalcTotal
-			}
-		} else {
-			if priBW == 0 {
-				priBW = chosen.ServiceCellBWMHzs[0]
-				for i := range outCarriers {
-					if outCarriers[i].IsPrimary || i == 0 {
-						if outCarriers[i].BWMHz == 0 {
-							outCarriers[i].BWMHz = priBW
-						}
-						break
-					}
-				}
-			}
-			if totalBW == 0 {
-				for _, bw := range chosen.ServiceCellBWMHzs {
-					totalBW += bw
-				}
+	// 只有等长时才逐项回填。宽度缺失保留原下标，不能把辅载波计入两次。
+	widths := chosen.ServiceCellBWMHzs
+	if len(widths) == len(outCarriers) {
+		for i, bw := range widths {
+			if outCarriers[i].BWMHz == 0 {
+				outCarriers[i].BWMHz = bw
 			}
 		}
-		if len(chosen.ServiceCellBWMHzs) > activeCount {
-			activeCount = len(chosen.ServiceCellBWMHzs)
+	} else if priBW == 0 && len(widths) > 0 {
+		priBW = widths[0]
+	}
+	if primaryIndex >= 0 {
+		primary := &outCarriers[primaryIndex]
+		if primary.BWMHz == 0 {
+			primary.BWMHz = priBW
+		}
+		priBW = primary.BWMHz
+	}
+	// 按最终分项计算，避免只上报部分物理载波带宽时把刚补齐的数值漏掉。
+	for _, c := range outCarriers {
+		totalBW += c.BWMHz
+	}
+	reported, serviceBW := 0, 0
+	for _, bw := range widths {
+		if bw > 0 {
+			reported++
+			serviceBW += bw
 		}
 	}
-	if totalBW == 0 && priBW > 0 {
-		totalBW = priBW
+	activeCount = max(activeCount, reported)
+	if len(widths) > len(outCarriers) {
+		totalBW = max(totalBW, serviceBW)
 	}
+	totalBW = max(totalBW, priBW)
 	if activeCount == 0 && priBand != "" {
 		activeCount = 1
 	}

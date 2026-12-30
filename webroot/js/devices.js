@@ -693,6 +693,10 @@ function devBody(d) {
   var busy = S.busy[d.mac] ? ' disabled' : '';
   var focus = focusLayout();
   var canHtb = d.sim || htbOk(), canUp = d.sim || upOk(), canNetem = d.sim || netemOk();
+  var police = !d.sim && canUp && (cap('uplink_mode') === 'police' ||
+    (cap('uplink_supported') === false && cap('uplink_police_supported') === true));
+  var unknownLimit = d.sim ? '' : cap('probe_complete') === false || typeof cap('tc_htb') !== 'boolean' ?
+    '内核能力尚未确认' : canUp && !police && typeof cap('uplink_supported') !== 'boolean' ? '上行能力待确认' : '';
   var dis = canHtb ? '' : ' disabled', upDis = canUp ? '' : ' disabled', dlDis = canNetem ? '' : ' disabled';
   var noSqm = !d.sqm && queueConflict(d, 'sqm'), noAppQos = !d.appQos && queueConflict(d, 'appqos');
   var curTab = (S.devTab && S.devTab[d.mac]) || 'limit';
@@ -728,13 +732,15 @@ function devBody(d) {
   if (d.loss) weak.push('丢包 ' + d.loss + '%');
   var weakState = S.rulesStale || S.devicesStale ? '待刷新' :
     d.hasDelay ? weak.join(' · ') + modeSuffix('delay', d) :
-    d.delayMode === 'failed' ? '上次操作失败' : d.delayPending ? '清除待同步' : canNetem ? '未设置' : '不可用';
+    d.delayMode === 'failed' ? '上次操作失败' : d.delayPending ? '清除待同步' : !canNetem ? '不可用' :
+    !d.sim && typeof cap('tc_netem') !== 'boolean' ? '能力待确认' : '未设置';
   h += '<div class="dev-pane" data-dev-pane="limit"' + (curTab === 'limit' ? '' : ' hidden') + '>' +
     '<div class="ctrl lcc-ctrl bw-ctrl"><div class="ctrl-t" style="justify-content:space-between"><span>带宽上限</span><button type="button" class="linkish" data-act="tpl">限速模板</button></div>' +
       '<div style="display:contents">' + effLine(d) +
       (editor.temporary ? '<div class="note">' + (editor.known ? '下方编辑手动限速，临时策略结束后恢复。' : '手动限速暂时无法读取。下方是当前规则，保存会替换手动设置。') + '</div>' : '') +
       (d.applyError ? '<div class="note err">' + esc(d.applyError) + '</div>' : '') +
-      (cap('probe_complete') === false ? '<div class="note warn">内核能力尚未确认，等待重测。实际下发结果以服务回包为准。</div>' : '') +
+      (unknownLimit ? '<div class="note warn">' + unknownLimit + '，可尝试设置并核对结果。</div>' : '') +
+      (police ? '<div class="note">上行使用 police 兜底限速，超出上限的流量可能丢包。</div>' : '') +
       (canHtb ? '' : '<div class="note err">当前内核 / tc 不支持 HTB，限速不可用</div>') + '</div>' +
       '<div class="bw-cards">' +
         '<label class="bw-card dn' + (dnVal > 0 ? ' has-val' : '') + '">' +
@@ -1379,6 +1385,11 @@ function devStandbyHostBtnHtml(asCardRow) {
       ico('right', 'chev') +
     '</button></div>';
 }
+function deviceHotspotPending() {
+  if (S.hotspot.active === true) return false;
+  return !simOn() && (typeof hotspotStatusUnknown === 'function' ? hotspotStatusUnknown() :
+    S.hotspot.active === false && S.live && S.live.hotspot_state_available === false);
+}
 function devListHtml() {
   if ((S.devicesStale || S.rulesStale) && (!S.devLoaded || !S.devices.length)) {
     return '<div class="glass empty">设备或规则暂不可读，等待刷新。<button class="linkish" data-act="refresh">重新读取</button></div>';
@@ -1388,7 +1399,7 @@ function devListHtml() {
   // Only seed a split preview once it has a real, visible first row.
   if (window.__HNC_MOCK_PREVIEW__ && wide() && all.length && !S.sel) S.sel = all[0].mac;
   var onCnt = S.devices.filter(function (d) { return d.online; }).length;
-  var noOnline = (S.hotspot.active === false && !simOn()) || onCnt === 0;
+  var pending = deviceHotspotPending(), noOnline = !pending && ((S.hotspot.active === false && !simOn()) || onCnt === 0);
   if (all.length) return (noOnline && !S.q ? devStandbyHostBtnHtml(true) : '') + all.map(devCard).join('');
   if (focusLayout()) {
     if (S.q.trim()) return focusRosterEmpty('没有匹配的设备', '清除搜索', 'cancel-search');
@@ -1396,7 +1407,8 @@ function devListHtml() {
       return focusRosterEmpty('没有符合筛选条件的设备', '显示全部设备', 'show-all');
     }
   }
-  var msg = S.hotspot.active === false && !simOn() ? '热点未开启 · 在线设备会显示在这里' : S.q ? '没有匹配的设备，换个关键词试试' : S.filter === 'offline_rules' ? '没有留着规则的离线设备' : '暂无设备 · 连接热点后会出现在这里';
+  if (pending && !S.q) return '<div class="glass empty">热点状态待确认。<button class="linkish" data-act="refresh">重新读取</button></div>';
+  var msg = S.q ? '没有匹配的设备，换个关键词试试' : S.hotspot.active === false && !simOn() ? '热点未开启 · 在线设备会显示在这里' : S.filter === 'offline_rules' ? '没有留着规则的离线设备' : '暂无设备 · 连接热点后会出现在这里';
   return '<div class="glass empty">' + msg + (noOnline && !S.q ? devStandbyHostBtnHtml(false) : '') + '</div>';
 }
 function freshText() {
@@ -1615,17 +1627,12 @@ function restoreDeviceDrafts(root) {
 }
 function renderDevices(anim1) {
   retainDeviceDrafts($('#p-devices'));
-  var isSim = simOn();
-  var l = S.live || {}, on = (S.hotspot.active === false && !isSim) ? 0 : S.devices.filter(function (d) { return d.online; }).length;
-  var heroOff = S.hotspot.active === false && !isSim;
-  var heroSt = S.hotspot.active === false ? (isSim ? '模拟在线' : '热点关') : '在线';
-  var heroOn = heroOff ? 0 : Math.max(on, S.hotspot.active === false ? 0 : num(l.online, on));
-  var hsFlows = devHotspotFlows();
+  // 与局部刷新共用 paintHero，首次显示也不把缺测当作零。
   var focus = focusLayout();
   var h = '<div class="wrap' + (wide() ? ' dev-split' : '') + '"><div class="wrap" style="margin:0;max-width:none">' + bridgeBanner() + '<div id="sim-bn" style="display:contents">' + simBannerHtml() + '</div>' +
     '<div class="banner warn" id="offload-banner" hidden><span class="bi"><b>!</b></span><div style="min-width:0"><div class="bt">检测到硬件 offload 正在转发流量</div><div class="bm">系统的 BPF tether offload 可能绕过 tc，导致限速偏松。若限速失灵，可在系统设置里关闭热点硬件加速，或重开一次热点。</div></div><button class="bx" data-act="offload-dismiss" aria-label="忽略">×</button></div>' +
     '<section class="' + (liquidLayout() === 'focus' ? 'focus-monitor' : 'net-overview glass') + '" aria-label="热点概览">' +
-    '<div class="net-head"><span class="net-online"><i id="h-dot" class="breathe' + (heroOff ? ' off' : '') + '"></i><span id="h-state">' + heroSt + '</span> <b id="h-on">' + heroOn + '</b><span>/ <span id="h-total">' + Math.max(S.devices.length, num(l.total, S.devices.length)) + '</span> 台 · <span id="list-hs-flows">' + hsFlows + '</span> 连接</span></span>' +
+    '<div class="net-head"><span class="net-online"><i id="h-dot" class="breathe off"></i><span id="h-state">待确认</span> <b id="h-on">—</b><span>/ <span id="h-total">—</span> 台 · <span id="list-hs-flows">—</span> 连接</span></span>' +
     '<span class="fresh" id="fresh"></span></div>' +
     '<div class="net-rates">' + ['dn', 'up'].map(function (key) {
       return '<div><span class="net-label"><svg width="17" height="17" viewBox="0 0 20 20" aria-hidden="true"><path d="M10 3v14M4 11l6 6 6-6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>' + (key === 'dn' ? '下行' : '上行') + '</span>' +
@@ -1641,7 +1648,7 @@ function renderDevices(anim1) {
     // Keep #dev-list in a stable keyed parent. A layout change must not
     // replace the device editors or lose their pending values.
     '<div class="roster-frame"><div id="roster" class="' + (focus ? 'focus-surface focus-roster' : 'standard-roster') + '">' +
-    (focus ? focusDeviceControls(on) : standardDeviceControls(on)) +
+    (focus ? focusDeviceControls('—') : standardDeviceControls('—')) +
     (S.batch ? '<div class="glass batchbar swap"><div class="top"><span>已选 <b class="num" id="picked-n">' + Object.keys(S.picked).length + '</b> 台' + (focus ? '<small id="picked-hidden"></small>' : '') + '</span>' +
       '<button class="hint-a" data-act="b-all">全选</button><button class="hint-a" data-act="b-none">清空</button>' +
       (fusionLayout() ? '' : '<button class="hint-a" data-act="batch">退出</button>') + '</div>' +
@@ -1651,6 +1658,7 @@ function renderDevices(anim1) {
   var p = $('#p-devices');
   // 已有内容时就地更新(批量模式切换 / 过滤 / 重连): 不丢滚动位置和展开状态, 不重放入场动画
   stopDeviceRates(p);
+  stopDeviceMoves();
   if (!anim1 && p.firstElementChild) morph(p, h); else p.innerHTML = h;
   restoreDeviceDrafts(p);
   watchDeviceRows(); syncDirtyBwControls(p);
@@ -1659,6 +1667,7 @@ function renderDevices(anim1) {
     if (motionTheme() === 'liquid') plotSizeObserver.observe($('#spark',p));
   }
   placeSegs(p); paintHero(false); drawSpark(); paintFresh(); renderOffloadBanner(); paintOnlineHours();
+  S.renderedDeviceShape = shapeOf(true);
   if (anim1) stagger($('.wrap .wrap', p));
 }
 // 重新渲染与用户输入使用同一套换算和高亮规则，避免轮询时把仅上行重新标作不限速。
@@ -1719,19 +1728,20 @@ function devListCount() {
   var count = visibleDevs().length;
   return (count < S.devices.length ? '显示 ' + count + ' / ' : '') + '共 ' + S.devices.length;
 }
+function stopDeviceMoves(rows) {
+  (rows || $$('#dev-list > .dev')).forEach(function (c) {
+    if (c._moveRow) { c._moveRow.cancel(); c._moveRow = null; }
+  });
+}
 function renderDevList(animate, options) {
   if (S.fgMac) refreshFgReason();
   var list = $('#dev-list'); if (!list) return;
   var count = $('#list-count'); if (count) count.textContent = devListCount();
-  var before = {}, flip = !animate && !(options && options.entering) && motionOn() &&
+  var before = {}, flip = !animate && !(options && options.entering) && !lowFx() && fxOn('list') &&
     !(S.scrollBusyUntil > performance.now()) && list.firstElementChild;
-  if (flip || animate) {
-    var previous = $$('#dev-list > .dev');
-    if (flip) previous.forEach(function (c) { before[c.getAttribute('data-dev')] = c.getBoundingClientRect().top; });
-    // Search and quick filters can interrupt one another before the
-    // next frame. Retire any old row move before starting a stagger.
-    previous.forEach(function (c) { if (c._moveRow) { c._moveRow.cancel(); c._moveRow = null; } });
-  }
+  var previous = $$('#dev-list > .dev');
+  if (flip) previous.forEach(function (c) { before[c.getAttribute('data-dev')] = c.getBoundingClientRect().top; });
+  stopDeviceMoves(previous);
   // 卡片元素复用 → 正在输入的框、焦点、光标位置天然保留(此前整表 innerHTML 要先快照再还原)
   var sd = wide() && $('#dev-side');
   retainDeviceDrafts(sd || list);
@@ -1740,9 +1750,11 @@ function renderDevList(animate, options) {
   if (sd) morph(sd, devSide());
   restoreDeviceDrafts(sd || list);
   watchDeviceRows(); syncDirtyBwControls(list); placeSegs(list); paintOnlineHours(); paintSimBanner();
-  var lo = $('#list-on'); if (lo) lo.textContent = S.devicesStale || S.rulesStale || !S.devLoaded ? '—' : (S.hotspot.active === false && !simOn()) ? 0 : S.devices.filter(function (d) { return d.online; }).length;
-  var lf = $('#list-hs-flows'); if (lf) lf.textContent = devHotspotFlows();
+  var pending = S.devicesStale || S.rulesStale || !S.devLoaded || deviceHotspotPending();
+  var lo = $('#list-on'); if (lo) lo.textContent = pending ? '—' : (S.hotspot.active === false && !simOn()) ? 0 : S.devices.filter(function (d) { return d.online; }).length;
+  var lf = $('#list-hs-flows'); if (lf) lf.textContent = pending ? '—' : devHotspotFlows();
   if (sd) { syncDirtyBwControls(sd); placeSegs(sd); }
+  S.renderedDeviceShape = shapeOf(true);
   if (animate) { stagger(list); return; }
   if (flip) {
     var rows = $$('#dev-list > .dev'), changed = rows.length !== previous.length ||
@@ -1768,7 +1780,8 @@ function renderDevList(animate, options) {
 function paintHero(tw) {
   var isSim = simOn(), heroOff = S.hotspot.active === false && !isSim;
   var devOn = S.devices.filter(function (d) { return d.online; }).length;
-  var l = S.live || {}, unknown = !S.connected || S.ratesStale || S.devicesStale || l.devices_available === false;
+  var l = S.live || {}, unconfirmed = S.hotspot.active !== true && deviceHotspotPending();
+  var unknown = unconfirmed || !S.connected || S.ratesStale || S.devicesStale || l.devices_available === false;
   // Keep both columns on the same type scale. Reserve the longer endpoint
   // while tweening down through a power of ten. No per-frame text metrics.
   var places = 2;
@@ -1801,7 +1814,7 @@ function paintHero(tw) {
   var lf = $('#list-hs-flows'); if (lf) setReading(lf, pending ? '—' : devHotspotFlows());
   var dot = $('#h-dot'); if (dot) {
     dot.classList.toggle('off', heroOff || pending);
-    setReading($('#h-state'), pending ? '待刷新' : S.hotspot.active === false ? (isSim ? '模拟在线' : '热点关') : '在线');
+    setReading($('#h-state'), unconfirmed ? '待确认' : pending ? '待刷新' : S.hotspot.active === false ? (isSim ? '模拟在线' : '热点关') : '在线');
   }
   paintLimiterBar();
 }
@@ -1957,7 +1970,13 @@ function patchRates() {
   });
 }
 // 完整签名仍含计数器。轮询只比较布局和策略状态，递增用量由 patchRates 局部更新。
-function shapeOf(layoutOnly) { return [S.devLoaded, S.devicesStale, S.rulesStale, S.appLimitsStale].join(':') + '|' + S.devices.map(function (d) { return [d.mac, S.hiddenOffline && S.hiddenOffline[d.mac] ? 1 : 0, d.ip, d.merge ? d.merge.old_mac + '/' + d.merge.score : '', d.vpn ? d.vpn.level : '', d.rmac ? 1 : 0, d.mergedInto, d.mergedFrom || '', d.mergedFromName || '', d.autoInhFrom || '', d.iface || '', d.online ? 1 : 0, d.blocked ? 1 : 0, d.down, d.up, d.targetUp, d.delay, d.jitter, d.loss, d.sqm ? 1 : 0, d.wl ? 1 : 0, d.appQos ? 1 : 0, d.name, d.limitMode, d.delayMode, d.limitPending, d.delayPending, d.applyError, d.sim ? 1 : 0,
+function shapeOf(layoutOnly) {
+  // 只比较当前接口的有效结果。探测时间戳改变但能力未变时不重排。
+  var hs = S.hotspot || {};
+  var caps = typeof cap === 'function' ? [cap('probe_complete'), cap('tc_htb'), cap('tc_netem'), cap('uplink_supported'),
+    cap('uplink_police_supported'), cap('uplink_mode'), cap('ifb_supported'), typeof qdChosen === 'function' && qdChosen()].join('/') : '';
+  return [S.devLoaded, S.devicesStale, S.rulesStale, S.appLimitsStale, hs.active, hs.iface,
+    S.live && S.live.hotspot_state_available, S.capsLoaded, caps].join(':') + '|' + S.devices.map(function (d) { return [d.mac, S.hiddenOffline && S.hiddenOffline[d.mac] ? 1 : 0, d.ip, d.merge ? d.merge.old_mac + '/' + d.merge.score : '', d.vpn ? d.vpn.level : '', d.rmac ? 1 : 0, d.mergedInto, d.mergedFrom || '', d.mergedFromName || '', d.autoInhFrom || '', d.iface || '', d.online ? 1 : 0, d.blocked ? 1 : 0, d.down, d.up, d.targetUp, d.delay, d.jitter, d.loss, d.sqm ? 1 : 0, d.wl ? 1 : 0, d.appQos ? 1 : 0, d.name, d.limitMode, d.delayMode, d.limitPending, d.delayPending, d.applyError, d.sim ? 1 : 0,
   /* HNC-04: 新增的下发/核验状态也要进签名, 否则设备卡不会随状态变化重绘 */
   d.eff ? [d.eff.reason, d.eff.blocked ? 1 : 0, d.eff.down_mbps, d.eff.up_mbps, d.eff.apply_error || '', d.eff.apply_state || '', d.eff.applied ? 1 : 0, d.eff.verified ? 1 : 0, d.eff.pending_sync ? 1 : 0, d.eff.blocked_pending_release, d.eff.observation_available, JSON.stringify(d.eff.observed), JSON.stringify(d.eff.manual_limit), JSON.stringify(d.eff.steps)].join(',') : '', d.quota ? [d.quota.state, d.quota.applied ? 1 : 0, d.quota.daily_gb, d.quota.monthly_gb, d.quota.action, d.quota.throttle_mbps, d.quota.throttle_up_mbps, d.quota.triggered, d.quota.apply_state || '', d.quota.verified ? 1 : 0, d.quota.pending_sync ? 1 : 0,
     layoutOnly ? '' : d.quota.used_today, layoutOnly ? '' : d.quota.used_month, d.quota.billing_day, d.quota.exceeded_period, d.quota.apply_error,
@@ -2236,8 +2255,9 @@ function blockDevice(d) {
   return confirmBlock(d).then(function (ok) { return ok ? changeDeviceBlock(d, true) : false; });
 }
 function renameSheet(mac, name, after) {
-  var open = true, focusTimer;
+  var open = true, focusTimer, session = S.dpiSession;
   sheet('<h3>重命名设备</h3><div class="sub mono">' + esc(mac) + '</div>' +
+    (after ? '<div class="note">保存非空备注后，同时标记为认识的设备。</div>' : '') +
     '<label class="field"><span class="box"><input id="rn" aria-label="设备备注" value="' + esc(name) + '" maxlength="32" placeholder="留空 = 恢复自动识别的名字" style="font-family:var(--font)"></span></label>' +
     '<div class="btns" style="margin-top:12px"><button type="button" class="btn sec press" data-close>取消</button><button type="button" class="btn pri press" id="rn-ok">保存</button></div>',
     { onClose: function () { open = false; clearTimeout(focusTimer); } });
@@ -2247,11 +2267,17 @@ function renameSheet(mac, name, after) {
   }, 350);
   function save() {
     if (!open) return;
+    if (!S.connected || session !== S.dpiSession) {
+      toast('连接已变化，请重新核对设备', 'warn');
+      return;
+    }
     // 与后端一致，仅去除首尾空白。请求序列化及桥接引用由传输层完成。
     var params = { mac: mac, name: inp.value.trim().slice(0, 32) };
     closeSheet();
     devAct(mac, function () { return api.action('device_rename', params); },
-      params.name ? '已重命名为 ' + params.name : '已恢复自动名称').then(function () { if (after) after(); });
+      params.name ? '已重命名为 ' + params.name : '已恢复自动名称').then(function (ok) {
+        if (ok && params.name && after) return after();
+      });
   }
   $('#rn-ok').onclick = save;
   inp.addEventListener('keydown', function (e) {

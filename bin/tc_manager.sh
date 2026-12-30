@@ -390,7 +390,7 @@ lowlat_leaf_set() {
                 retry=$(tc_fresh_leaf_handle "$dev" "$cid" "$primary" "$k" "$idx" "$guard") || return 1
                 [ "$retry" = "$handle" ] && tc_ifindex "$dev" "$idx" || return 1
             fi
-            tc_lock_verify || return 1
+            netem_same_port "$dev" "$idx" && tc_lock_verify || return 1
             tc qdisc "$op" dev "$dev" parent "$parent" handle "${handle}:" "$k" 2>/dev/null || continue
         fi
         tc_leaf_matches "$dev" "$cid" "$handle" "$k" && netem_same_port "$dev" "$idx" && tc_lock_verify || return 1
@@ -1025,7 +1025,7 @@ ensure_device_class() {
     # v3.3.6 的 del+add 是为了刷新 cburst, 但在 ColorOS oplus_netd 接管 root htb
     # 时会出现 del 成功、add 失败的破坏性中间态。tc class change 可以原地刷新
     # rate/burst/cburst, 不触碰子 qdisc 和 filter, 是这里唯一安全的幂等路径。
-    local class_line idx classes leaves
+    local class_line idx classes leaves guaranteed TC_ROOT_REBUILT=0 TC_BASE_CREATED=0
     if [ "$#" = 6 ]; then
         idx=$6
         tc_ifindex "$dev" "$idx" || return 1
@@ -1034,6 +1034,15 @@ ensure_device_class() {
     fi
     if [ "$dev" != "$IFB_IFACE" ]; then tc_register_dev "$dev" || return 1; fi
     classes=$(tc_dump_dev class "$dev") || return 1
+    # ROM 仅清掉默认类时，不能让新设备或未分类流量脱离已生效的总控。
+    case "$classes" in
+        *' 1:9999 '*) ;;
+        *' 1:1 '*)
+            if tc_budget_shared "$dev" "$classes"; then
+                tc_ifindex "$dev" "$idx" && tc_lock_verify && tc_htb_owned "$dev" &&
+                    tc_base_class "$dev" 1:1 9999 shared "$idx" && classes=$(tc_dump_dev class "$dev") || return 1
+            fi ;;
+    esac
     class_line=$(tc_class_line_from_dump "$classes" "$class_id") || return 1
     if [ -z "$class_line" ]; then
         # 弱网和 SQM 已先核验出口能力。仅在同代且没有写入时借用刚读到的
@@ -1041,14 +1050,22 @@ ensure_device_class() {
         if [ "$dev" != "$IFB_IFACE" ]; then
             if [ "${4:-}" != keep_rate ] || [ "$#" != 6 ] || ! egress_htb_shape_ready "$dev" "$classes"; then
                 ensure_egress_htb_ready "$dev" ensure_device_class || return 1
+                # 只有初始化实际重建时，才重新取根类读数。
+                if [ "$TC_ROOT_REBUILT" = 1 ]; then classes=$(tc_dump_dev class "$dev") || return 1; fi
             fi
         fi
         tc_ifindex "$dev" "$idx" || return 1
-        tc_write_device_class add "$dev" "$idx" "$class_id" "$DEFAULT_RATE" 200k 60000 || return 1
+        guaranteed=$(tc_child_rate "$dev" "$DEFAULT_RATE" "$classes") || return 1
+        # 新增队列前先留出它自己的 512bit，避免预算已满时遗留半建的类。
+        [ "$guaranteed" != 512bit ] || gs_verify_budget "$dev" "$idx" "$classes" 512 || return 1
+        tc_write_device_class add "$dev" "$idx" "$class_id" "$DEFAULT_RATE" 200k 60000 "$guaranteed" || return 1
         tc_ifindex "$dev" "$idx" || return 1
         tc_class_owner "$dev" "$class_id" add || return 1
         # 新建后必须读回，不可沿用创建前的空表。
         classes=$(tc_dump_dev class "$dev") || return 1
+        class_line=$(tc_class_line_from_dump "$classes" "$class_id") || return 1
+        tc_rate_matches "$class_line" "$DEFAULT_RATE" "$guaranteed" || return 1
+        [ "$guaranteed" != 512bit ] || gs_verify_budget "$dev" "$idx" "$classes" || return 1
     fi
     leaves=$(tc_dump_dev qdisc "$dev") || return 1
     tc_device_class_owned_from_dump "$dev" "$class_id" "$idx" "$classes" "$leaves" || {
@@ -1144,18 +1161,22 @@ ensure_device_class() {
     rc=0
     tc_filter_fw_set "$dev" "$mark" "$class_id" || rc=$?
     if [ "$rc" != 0 ] && { [ "$rc" != 1 ] || [ "$u32_ok" != 1 ]; }; then return 1; fi
+    # 同一设备的限速紧接着下发，复用持锁期间取得的类表，写后重新查表。
+    [ "${4:-}" != rate ] || TC_DEVICE_CLASSES=$classes
     tc_ifindex "$dev" "$idx"
 }
 
 # 仅修改 class 的 rate/ceil/burst（不动 leaf qdisc）
 # v3.3.5：cburst 必须和 burst 一起改，不然 cburst 永远是初始建 class 时的值
 # v5.20: 可选第 5 参数 quantum。先带 quantum 下发; 个别魔改 tc 不认 quantum 时
-# 退回旧参数(不带 quantum), 绝不因为 quantum 让限速整体失败。ceil 恒 = rate(硬上限)。
+# 退回旧参数(不带 quantum), 绝不因为 quantum 让限速整体失败。ceil 始终保留设备硬上限。
 # 仅限设备类，低优先级默认类、根和应用子类使用各自的参数。
 tc_write_device_class() {
     local op=$1 dev=$2 idx=$3 cid=$4 rate=$5 burst=$6 quantum=$7 err rc=0 line dump
+    local guaranteed=$8 buffer=$burst
+    [ "$guaranteed" != 512bit ] || buffer=1600b
     tc_ifindex "$dev" "$idx" && tc_lock_verify || return 1
-    set -- class "$op" dev "$dev" parent 1:1 classid "1:$cid" htb rate "$rate" ceil "$rate" burst "$burst" cburst "$burst"
+    set -- class "$op" dev "$dev" parent 1:1 classid "1:$cid" htb rate "$guaranteed" ceil "$rate" burst "$buffer" cburst "$burst"
     if [ -n "$quantum" ]; then
         err=$(tc "$@" quantum "$quantum" prio 3 2>&1) || rc=$?
     else
@@ -1187,29 +1208,72 @@ set_rate_only() {
     local dev=$1 class_id=$2 rate=$3 burst=$4 quantum=${5:-} idx=${6:-} line
     if [ -n "$idx" ]; then tc_ifindex "$dev" "$idx" || return 1
     else idx=$(tc_ifindex "$dev") || return 1; fi
-    tc_write_device_class change "$dev" "$idx" "$class_id" "$rate" "$burst" "$quantum" || return 1
-    line=$(tc_class_line "$dev" "$class_id") || return 1
-    tc_ifindex "$dev" "$idx" && tc_lock_verify && tc_rate_matches "$line" "$rate"
+    local guaranteed classes adjust_app=0
+    if [ "$#" = 7 ]; then classes=$7
+    else classes=$(tc_dump_dev class "$dev") || return 1; fi
+    guaranteed=$(tc_child_rate "$dev" "$rate" "$classes") || return 1
+    # 独立模式下放宽设备上限不会挤压子类保底。即使应用状态不完整，也应
+    # 保留子树并让原有 app_limits_pending 流程处理，不阻止用户撤销设备限速。
+    case "$classes" in
+        *" parent 1:$class_id "*)
+            if [ "$guaranteed" = 512bit ]; then adjust_app=1
+            else
+                line=$(tc_class_line_from_dump "$classes" "$class_id") || return 1
+                adjust_app=$(printf '%s\n' "$line" | awk -v want="$rate" "$TC_RATE_AWK"'
+                    {for(i=6;i<NF;i++)if($i=="ceil")old=bps($(i+1))}
+                    END{if(old<=0 || bps(want)<=0)exit 1;print (old>bps(want)?1:0)}') || return 1
+            fi ;;
+    esac
+    tc_write_device_class change "$dev" "$idx" "$class_id" "$rate" "$burst" "$quantum" "$guaranteed" || return 1
+    classes=$(tc_dump_dev class "$dev") || return 1
+    line=$(tc_class_line_from_dump "$classes" "$class_id") || return 1
+    guaranteed=$(tc_child_rate "$dev" "$rate" "$classes") || return 1
+    tc_ifindex "$dev" "$idx" && tc_lock_verify && tc_rate_matches "$line" "$rate" "$guaranteed" || return 1
+    local limited=0 GS_APP_ROLLBACK=""
+    [ "$guaranteed" != 512bit ] || limited=1
+    if [ "$adjust_app" = 1 ]; then
+        command -v tc_sync_app_budget >/dev/null 2>&1 &&
+            tc_sync_app_budget "$dev" "$idx" "$classes" "$limited" "$class_id" || return 1
+        classes=$(tc_dump_dev class "$dev") || return 1
+    fi
+    [ "$limited" = 0 ] || gs_verify_budget "$dev" "$idx" "$classes" || return 1
+    tc_ifindex "$dev" "$idx" && tc_lock_verify
 }
 
-tc_rate_matches() {
-    printf '%s\n' "$1" | awk -v requested="$2" '
-        function bps(s, n){
-            s=tolower(s)
-            if(s!~/^[0-9]+([.][0-9]+)?[kmg]?bit$/)return -1
-            n=s+0
-            if(s~/gbit$/)n*=1000000000
-            else if(s~/mbit$/)n*=1000000
-            else if(s~/kbit$/)n*=1000
-            return n
+TC_SIZE_AWK='
+        function size(v) {
+            v=tolower(v)
+            sub(/\/[0-9]+$/, "", v)
+            if (v !~ /^[0-9]+([.][0-9]+)?[km]?b?$/) return 0
+            return int((v+0)*(v~/mb?$/ ? 1048576 : v~/kb?$/ ? 1024 : 1)+0.5)
         }
+        # tc 在换算到时钟刻度和从刻度转回字节时各可能截断一次微秒。
+        function same(got, want, rate, delta) {
+            delta=got-size(want)
+            return (delta<0 ? -delta : delta) <= int(rate/4000000)+1
+        }
+'
+
+tc_rate_matches() {
+    printf '%s\n' "$1" | awk -v requested="$2" -v guaranteed="${3:-$2}" -v priority="${4:-}" \
+        -v wb="${5:-}" -v wc="${6:-}" -v wq="${7:-}" "$TC_RATE_AWK$TC_SIZE_AWK"'
         $1=="class" && $2=="htb" && $4=="parent" && $5=="1:1"{
             for(i=6;i<NF;i++){
-                if($i=="rate")rate=bps($(i+1))
-                if($i=="ceil")ceil=bps($(i+1))
+                if($i=="rate"){rate=bps($(i+1));nr++}
+                if($i=="ceil"){ceil=bps($(i+1));nc++}
+                if($i=="prio")prio=$(i+1)
+                if($i=="burst")b=size($(i+1))
+                if($i=="cburst")cb=size($(i+1))
+                if($i=="quantum")q=$(i+1)
             }
         }
-        END{want=bps(requested);exit !(want>0 && rate==want && ceil==want)}'
+        END{
+            want=bps(requested); g=bps(guaranteed)
+            exit !(nr==1 && nc==1 && want>0 && g>0 && rate==g && ceil==want &&
+                (priority=="" || (prio!="" && prio==priority)) &&
+                (wb=="" || (b>0 && same(b,wb,rate))) && (wc=="" || (cb>0 && same(cb,wc,ceil))) &&
+                (wq=="" || wq=="-" || wq=="auto" || q=="" || q==wq))
+        }'
 }
 
 tc_reset_rate() {
@@ -1220,7 +1284,9 @@ tc_reset_rate() {
     tc_ifindex "$dev" "$idx" || return 1
     [ -n "$line" ] || return 0
     tc_device_class_owned "$dev" "$cid" || return 1
-    tc_rate_matches "$line" "$DEFAULT_RATE" && return 0
+    local guaranteed
+    guaranteed=$(tc_child_rate "$dev" "$DEFAULT_RATE") || return 1
+    tc_rate_matches "$line" "$DEFAULT_RATE" "$guaranteed" && return 0
     set_rate_only "$dev" "$cid" "$DEFAULT_RATE" 200k 60000 "$idx"
 }
 
@@ -2040,8 +2106,9 @@ set_sqm() {
 global_shaper_default_leaf() {
     # 默认类 1:9999 叶子升级成最优 AQM(整条链路抗 bufferbloat)
     # v5.20: 走 qdisc_caps 兜底链(cake → fq_codel → fq → sfq, 从 chosen 起)
-    local dev=$1
-    lowlat_leaf_set "$dev" 1:9999 9999 "$(lowlat_chain)"
+    local dev=$1 idx=$2
+    tc_ifindex "$dev" "$idx" && tc_root_marker "$dev" >/dev/null &&
+        lowlat_leaf_set "$dev" 1:9999 9999 "$(lowlat_chain)" replace "$idx"
 }
 _rate_is_nonzero() {
     local _r="${1:-}"
@@ -2090,24 +2157,9 @@ gs_valid_rate() {
 # tc 文本中的 Kb 表示 1024 字节，速率 Kbit 表示 1000 位/秒。
 gs_read() {
     local line
-    line=$(tc_class_line "$1" 1) || return 1
-    printf '%s\n' "$line" | awk -v wr="${2:-}" -v wc="${3:-}" -v wb="${4:-}" -v wcb="${5:-}" '
-        function bits(v) {
-            v=tolower(v)
-            if (v !~ /^[0-9]+([.][0-9]+)?[kmg]?bit$/) return 0
-            return int((v+0)*(v~/gbit$/ ? 1000000000 : v~/mbit$/ ? 1000000 : v~/kbit$/ ? 1000 : 1)+0.5)
-        }
-        function size(v) {
-            v=tolower(v)
-            sub(/\/[0-9]+$/, "", v)
-            if (v !~ /^[0-9]+([.][0-9]+)?[km]?b?$/) return 0
-            return int((v+0)*(v~/mb?$/ ? 1048576 : v~/kb?$/ ? 1024 : 1)+0.5)
-        }
-        # tc 在换算到时钟刻度和从刻度转回字节时各可能截断一次微秒。
-        function same(got, want, rate, delta) {
-            delta=got-size(want)
-            return (delta<0 ? -delta : delta) <= int(rate/4000000)+1
-        }
+    if [ "$#" = 6 ]; then line=$(tc_class_line_from_dump "$6" 1) || return 1
+    else line=$(tc_class_line "$1" 1) || return 1; fi
+    printf '%s\n' "$line" | awk -v wr="${2:-}" -v wc="${3:-}" -v wb="${4:-}" -v wcb="${5:-}" "$TC_RATE_AWK$TC_SIZE_AWK"'
         {for(i=4;i<NF;i++) {
             if($i=="rate") r=$(i+1)
             if($i=="ceil") c=$(i+1)
@@ -2115,23 +2167,308 @@ gs_read() {
             if($i=="cburst") cb=size($(i+1))
         }}
         END {
-            if (!bits(r) || !bits(c) || !b || !cb) exit 1
+            if (bps(r)<=0 || bps(r)!=bps(c) || !b || !cb) exit 1
             if (wr=="") {printf "%s %s %.0fb %.0fb\n",r,c,b,cb; exit}
-            exit !(bits(r)==bits(wr) && bits(c)==bits(wc) && same(b,wb,bits(r)) && same(cb,wcb,bits(c)))
+            exit !(bps(r)==bps(wr) && bps(c)==bps(wc) && same(b,wb,bps(r)) && same(cb,wcb,bps(c)))
         }'
 }
 
+# 1:1 和它的子类分开记账。显式 1000mbit 也是启用，只有关闭或本方向为零
+# 才恢复独立保底。失败时按写前快照逆序恢复，不由旧根速率猜测原子类。
 gs_write() {
-    local dev=$1 idx=$2 r=$3 c=$4 b=${5:-} cb=${6:-}
-    [ -n "$idx" ] && [ "$(tc_ifindex "$dev")" = "$idx" ] && tc_htb_owned "$dev" || return 1
-    if [ -z "$b" ]; then
+    local dev=$1 idx=$2 r=$3 c=$4 limited=$5 b= cb= expected_b
+    tc_ifindex "$dev" "$idx" && tc_lock_verify && tc_htb_owned "$dev" || return 1
+    if [ "$limited" = restore ]; then
+        b=$6; cb=$7
+    else
         if [ "$r" = "$DEFAULT_RATE" ]; then b=200k; else b=$(burst_for_rate "$r") || return 1; fi
         cb=$b
     fi
     [ -n "$b" ] && [ -n "$cb" ] || return 1
-    if gs_read "$dev" "$r" "$c" "$b" "$cb"; then return 0; fi
-    tc class change dev "$dev" parent 1: classid 1:1 htb rate "$r" ceil "$c" burst "$b" cburst "$cb" || return 1
-    [ "$(tc_ifindex "$dev")" = "$idx" ] && gs_read "$dev" "$r" "$c" "$b" "$cb"
+    if ! gs_read "$dev" "$r" "$c" "$b" "$cb"; then
+        # 原根或本轮目标之外的第三个值代表已有其他写入者接手。
+        if [ "$limited" = restore ]; then
+            if [ "$8" = "$DEFAULT_RATE" ]; then expected_b=200k
+            else expected_b=$(burst_for_rate "$8") || return 1; fi
+            gs_read "$dev" "$8" "$8" "$expected_b" "$expected_b" || return 1
+        fi
+        tc_ifindex "$dev" "$idx" && tc_lock_verify || return 1
+        tc class change dev "$dev" parent 1: classid 1:1 htb rate "$r" ceil "$c" burst "$b" cburst "$cb" || return 1
+        tc_ifindex "$dev" "$idx" && gs_read "$dev" "$r" "$c" "$b" "$cb" || return 1
+    fi
+    [ "$limited" = restore ] || gs_sync_children "$dev" "$idx" "$r" "$limited" "$b" "$cb"
+}
+
+# 原地调整直接设备类和已核验的专用类。保持 ceil、cburst、普通设备优先级
+# 以及护航的背景池上限，护航会在根速率提交之后重新核算背景池比例。
+gs_child_plan() {
+    # 部分 tc 仅在详细模式输出 quantum。无详细模式时按设备上限推算。
+    printf '%s\n' "$3" "--classes--" "$1" | awk -v limited="$2" -v up="$4" -v root="$5" "$TC_RATE_AWK$TC_SIZE_AWK"'
+        $1=="--classes--"{main=1; next}
+        !main {
+            if($1=="class" && $2=="htb" && $4=="parent" && $5=="1:1")
+                for(i=6;i<NF;i++)if($i=="quantum" && $(i+1)~/^[1-9][0-9]*$/)q[$3]=$(i+1)
+            next
+        }
+        $1=="class" && $2=="htb" && $3=="1:1" {
+            roots++
+            for(i=4;i<NF;i++){
+                if($i=="rate")actual=bps($(i+1))
+                if($i=="ceil")cap=bps($(i+1))
+            }
+        }
+        $1=="class" && $2=="htb" && $3~/^1:([2-9]|[1-9][0-9]|100|8010|9990|9999)$/ && $4=="parent" && $5=="1:1" {
+            cid=substr($3,3)
+            if(seen[cid]++)exit 1
+            rate=ceil=burst=cburst="-"
+            quantum=(($3 in q)?q[$3]:"-")
+            prio=cid=="9999" ? 0 : 3
+            for(i=6;i<NF;i++){
+                if($i=="rate")rate=$(i+1)
+                if($i=="ceil")ceil=$(i+1)
+                if($i=="burst")burst=$(i+1)
+                if($i=="cburst")cburst=$(i+1)
+                if($i=="prio")prio=$(i+1)
+                if($i=="quantum")quantum=$(i+1)
+            }
+            r=bps(rate); c=bps(ceil)
+            if(r<=0 || c<r || (cid=="8010" && prio!=0) || (cid=="9990" && prio!=7)){print cid,"invalid";next}
+            if((cid=="9999" || cid=="9990") && (c<=512 || (r!=c && r!=512)))exit 1
+            if(cid!="8010" && r!=c && r!=512)next
+            if(c<=512)next
+            oldq=quantum; oldp=prio
+            if(cid=="8010")quantum=1514
+            if(limited){
+                if(cid=="9999"){
+                    if(prio==0)prio=3
+                    if(quantum=="-" || quantum+0>=60000)quantum=60000
+                }
+                if(r==512 && oldp==prio && (oldq=="-" || oldq==quantum) && same(size(burst),"1600b",r))next
+                target="512bit"; buffer="1600b"
+            }else{
+                if(r!=512)next
+                target=ceil; buffer=cburst
+                if(cid=="9999" && prio==3){
+                    prio=0
+                    if(quantum=="-" || quantum+0>=60000)quantum="auto"
+                }else if(cid=="8010"){
+                    exp_rate=int(c/4000)
+                    if(exp_rate<20000)exp_rate=20000
+                    if(exp_rate*1000>c)exp_rate=int(c/1000)
+                    target=sprintf("%.0fkbit",exp_rate)
+                    buffer=up?"32k":"64k"
+                }else if(cid=="9990")buffer="precise"
+            }
+            if(!size(burst) || !size(cburst) || prio!~/^[0-7]$/ ||
+               (oldq!="-" && oldq!~/^[1-9][0-9]*$/)){print cid,"invalid";next}
+            print cid,target,ceil,buffer,cburst,prio,quantum,rate,burst,oldp,oldq
+        }
+        END{if(roots!=1 || actual<=0 || actual!=bps(root) || actual!=cap)exit 1}'
+}
+
+# 根代次、精确 fw 签名和叶子必须同时吻合。LAN 仅从公网预算中排除，
+# 不写入 1:fffe。设备类不借用此签名，一律走单设备归属检查。
+gs_specials() {
+    local dev=$1 idx=$2 classes=$3 leaves plan cid inner
+    case "$classes" in
+        *' 1:fffe '*) [ "$dev" != "$IFB_IFACE" ] || return 1 ;;
+        *' 1:8010 '*|*' 1:9990 '*) ;;
+        *) return 0 ;;
+    esac
+    tc_ifindex "$dev" "$idx" && tc_root_marker "$dev" >/dev/null || return 1
+    plan=$(tc_htb_cleanup_plan "$dev" "$idx" budget all "$classes") &&
+        leaves=$(tc_dump_dev qdisc "$dev") &&
+        tc_validate_cleanup_plan "$dev" "$plan" "$leaves" budget all &&
+        tc_ifindex "$dev" "$idx" || return 1
+    for cid in 8010 9990; do
+        case "$plan" in
+            *"class 1:$cid"*)
+                inner=$(tc filter show dev "$dev" parent "1:$cid" 2>/dev/null) && [ -z "$inner" ] || return 1 ;;
+        esac
+    done
+    printf '%s\n' "$plan"
+}
+
+# 从最深层向上汇总，父类至少消耗自身保底和其子树保底之中的较大值。
+# 未登记的其他类不改写，也不能从预算中消失。缺项或层级不明都不能报成功。
+gs_verify_budget() {
+    local dev=$1 idx=$2 classes=$3 special lan=0
+    gs_child_owned "$dev" "$idx" 9999 "$classes" || return 1
+    special=$(gs_specials "$dev" "$idx" "$classes") || return 1
+    case "$special" in *'class 1:fffe'*) lan=1 ;; esac
+    printf '%s\n' "$classes" | awk -v lan="$lan" -v reserve="${4:-0}" "$TC_RATE_AWK"'
+        $1=="class" && $2=="htb" && $3~/^1:/{
+            id=$3
+            if(seen[id]++)bad=1
+            if(id!="1:1"){
+                if($4!="parent" || $5!~/^1:[0-9a-f]+$/)bad=1
+                parent[id]=$5
+            }
+            for(i=4;i<NF;i++){
+                if($i=="rate"){rate[id]=bps($(i+1));nr[id]++}
+                if($i=="ceil"){cap[id]=bps($(i+1));nc[id]++}
+            }
+            if(nr[id]!=1 || nc[id]!=1 || rate[id]<=0 || cap[id]<rate[id])bad=1
+        }
+        END{
+            if(bad || !seen["1:1"] || rate["1:1"]!=cap["1:1"] || parent["1:9999"]!="1:1" ||
+                rate["1:9999"]!=512 || cap["1:9999"]<=512)exit 1
+            for(c in parent){
+                p=c
+                for(d=0;d<8 && p!="1:1";d++){
+                    if(!(p in parent))exit 1
+                    p=parent[p]
+                }
+                if(p!="1:1")exit 1
+                depth[c]=d
+            }
+            for(d=8;d>0;d--)for(c in parent)if(depth[c]==d){
+                if(lan && c=="1:fffe")continue
+                if(total[c]>cap[c])exit 1
+                total[parent[c]]+=total[c]>rate[c]?total[c]:rate[c]
+            }
+            exit (total["1:1"]+reserve>cap["1:1"])
+        }'
+}
+
+# 返回 2 表示未登记的外部设备类，只纳入总预算，不能改写。
+gs_child_owned() {
+    local dev=$1 idx=$2 cid=$3 classes=$4 marker leaves kind special
+    marker="$HNC_DIR/run/tc_class_owned_$dev.$idx.$cid"
+    kind=$(tc_root_marker "$dev") && tc_ifindex "$dev" "$idx" || return 1
+    leaves=$(tc_dump_dev qdisc "$dev") && tc_htb_header "$leaves" "$kind" || return 1
+    case "$cid" in
+        9999)
+            case "$classes" in *' parent 1:9999 '*) return 1 ;; esac
+            tc_regular_or_missing "$marker" || return 1
+            [ ! -f "$marker" ] || [ "$(tc_marker_value "$marker")" = 9999 ] || return 1
+            printf '%s\n' "$leaves" | awk "$TC_LEAF_AWK"'
+                $1=="qdisc" && $4=="parent" && $5=="1:9999" {
+                    if(++n>1 || !leaf_allowed("9999",$2,$3,0))exit 1
+                }' ;;
+        8010|9990)
+            special=$(gs_specials "$dev" "$idx" "$classes") && printf '%s\n' "$special" | grep -Fxq "class 1:$cid" ;;
+        *)
+            tc_device_class_owned_from_dump "$dev" "$cid" "$idx" "$classes" "$leaves" && return 0
+            [ ! -e "$marker" ] && [ ! -L "$marker" ] && return 2
+            return 1 ;;
+    esac
+}
+
+gs_change_child() {
+    local dev=$1 idx=$2 cid=$3 rate=$4 ceil=$5 burst=$6 cburst=$7 prio=$8 quantum=$9
+    if [ "$quantum" = - ]; then quantum=$(quantum_for_rate "$ceil") || return 1; fi
+    set -- class change dev "$dev" parent 1:1 classid "1:$cid" htb rate "$rate" ceil "$ceil" \
+        burst "$burst" cburst "$cburst"
+    [ "$quantum" = auto ] || set -- "$@" quantum "$quantum"
+    tc_ifindex "$dev" "$idx" && tc_lock_verify && tc "$@" prio "$prio"
+}
+
+gs_sync_children() {
+    local dev=$1 idx=$2 target=$3 limited=$4 root_burst=$5 root_cburst=$6
+    local classes detail plan cid rate ceil burst cburst prio quantum old oldb oldp oldq line check_prio rc
+    local uplink=0 marker pre=0 TC_BASE_CREATED=0
+    [ "$dev" != "$IFB_IFACE" ] || uplink=1
+    classes=$(tc_dump_dev class "$dev") || return 1
+    if [ "$limited" = 1 ] && [ -z "$(tc_class_line_from_dump "$classes" 9999)" ]; then
+        marker="$HNC_DIR/run/tc_class_owned_$dev.$idx.9999"
+        tc_regular_or_missing "$marker" || return 1
+        if [ -f "$marker" ]; then [ "$(tc_marker_value "$marker")" = 9999 ] || return 1; pre=1; fi
+        tc_ifindex "$dev" "$idx" && tc_lock_verify && tc_htb_owned "$dev" || return 1
+        rc=0
+        tc_base_class "$dev" 1:1 9999 shared "$idx" || rc=$?
+        [ "$TC_BASE_CREATED" = 0 ] || GS_NEW_DEFAULTS="$dev $idx $pre
+$GS_NEW_DEFAULTS"
+        [ "$rc" = 0 ] && classes=$(tc_dump_dev class "$dev") || return 1
+    fi
+    detail=$(tc -d class show dev "$dev" 2>/dev/null) || detail=""
+    plan=$(gs_child_plan "$classes" "$limited" "$detail" "$uplink" "$target") || return 1
+    tc_ifindex "$dev" "$idx" || return 1
+    while read -r cid rate ceil burst cburst prio quantum old oldb oldp oldq; do
+        [ -n "$cid" ] || continue
+        rc=0
+        gs_child_owned "$dev" "$idx" "$cid" "$classes" || rc=$?
+        [ "$rc" != 2 ] || continue
+        [ "$rc" = 0 ] && [ "$rate" != invalid ] || return 1
+        line=$(tc_class_line_from_dump "$classes" "$cid") || return 1
+        # 内层 HTB 类的 prio/quantum 在部分内核上不可见，普通叶类必须保持原优先级。
+        case "$line" in *' prio '*) check_prio=$oldp ;; *) check_prio="" ;; esac
+        tc_rate_matches "$line" "$ceil" "$old" "$check_prio" "$oldb" "$cburst" "$oldq" || return 1
+        if [ "$burst" = precise ]; then burst=$(hnc_burst_k "$(rate_to_mbps_num "$rate")" precise) || return 1; fi
+        GS_CHILD_ROLLBACK="$dev $idx $cid $old $ceil $oldb $cburst $oldp $oldq $rate $burst $prio $quantum
+$GS_CHILD_ROLLBACK"
+        gs_change_child "$dev" "$idx" "$cid" "$rate" "$ceil" "$burst" "$cburst" "$prio" "$quantum" || return 1
+        classes=$(tc_dump_dev class "$dev") && tc_ifindex "$dev" "$idx" || return 1
+        line=$(tc_class_line_from_dump "$classes" "$cid") || return 1
+        case "$cid:$check_prio" in 9999:*|8010:*|9990:*|*:[0-7]) check_prio=$prio ;; esac
+        tc_rate_matches "$line" "$ceil" "$rate" "$check_prio" "$burst" "$cburst" "$quantum" || return 1
+    done <<EOF
+$plan
+EOF
+    if command -v tc_sync_app_budget >/dev/null 2>&1; then
+        tc_sync_app_budget "$dev" "$idx" "$classes" "$limited" || return 1
+    fi
+    classes=$(tc_dump_dev class "$dev") || return 1
+    if [ "$limited" = 1 ]; then
+        gs_verify_budget "$dev" "$idx" "$classes" || { log_error "global shaper: unverified child budget on $dev"; return 1; }
+    fi
+    tc_ifindex "$dev" "$idx" && tc_lock_verify && tc_root_marker "$dev" >/dev/null &&
+        gs_read "$dev" "$target" "$target" "$root_burst" "$root_cburst" "$classes" || return 1
+    if [ "$uplink" = 1 ]; then GS_UP_TREE=$classes; else GS_DOWN_TREE=$classes; fi
+}
+
+# 另一方向及导流提交期间，前一方向也可能被重建。只比较同一接口的
+# HTB 参数，忽略叶队列随流量变化的 fq_codel 流编号和行顺序。
+gs_confirm_tree() {
+    local dev=$1 idx=$2 expected=$3 classes
+    tc_ifindex "$dev" "$idx" && tc_lock_verify &&
+        classes=$(tc_dump_dev class "$dev") && gs_child_owned "$dev" "$idx" 9999 "$classes" || return 1
+    printf '%s\n' "$expected" --live-- "$classes" | awk '
+        $1=="--live--"{live=1;next}
+        $1=="class" && $2=="htb" && $3~/^1:/{
+            if(!live){
+                if($3 in want)bad=1
+                want[$3]=$0
+            }else{
+                if(!($3 in want) || want[$3]!=$0)bad=1
+                delete want[$3]
+                if($3=="1:1")root=1
+            }
+        }
+        END{for(c in want)bad=1;exit (bad || !root)}' && tc_ifindex "$dev" "$idx"
+}
+
+gs_restore_children() {
+    local dev idx cid rate ceil burst cburst prio quantum changed newb newp newq classes line pre rc=0
+    while read -r dev idx cid rate ceil burst cburst prio quantum changed newb newp newq; do
+        [ -n "$dev" ] || continue
+        classes=$(tc_dump_dev class "$dev") && gs_child_owned "$dev" "$idx" "$cid" "$classes" &&
+            line=$(tc_class_line_from_dump "$classes" "$cid") || { rc=1; continue; }
+        case "$line" in *' prio '*) ;; *) prio=""; newp="" ;; esac
+        tc_rate_matches "$line" "$ceil" "$rate" "$prio" "$burst" "$cburst" "$quantum" && continue
+        tc_rate_matches "$line" "$ceil" "$changed" "$newp" "$newb" "$cburst" "$newq" &&
+            gs_change_child "$dev" "$idx" "$cid" "$rate" "$ceil" "$burst" "$cburst" "${prio:-3}" "$quantum" &&
+            tc_ifindex "$dev" "$idx" && line=$(tc_class_line "$dev" "$cid") &&
+            tc_rate_matches "$line" "$ceil" "$rate" "$prio" "$burst" "$cburst" "$quantum" || rc=1
+    done <<EOF
+$GS_CHILD_ROLLBACK
+EOF
+    if [ -n "$GS_APP_ROLLBACK" ]; then tc_restore_app_budget "$GS_APP_ROLLBACK" || rc=1; fi
+    while read -r dev idx pre; do
+        [ -n "$dev" ] || continue
+        classes=$(tc_dump_dev class "$dev") && gs_child_owned "$dev" "$idx" 9999 "$classes" &&
+            line=$(tc_class_line_from_dump "$classes" 9999) || { rc=1; continue; }
+        if [ -n "$line" ]; then
+            tc_rate_matches "$line" "$DEFAULT_RATE" 512bit 3 1600b 200k 60000 &&
+                tc_ifindex "$dev" "$idx" && tc_lock_verify &&
+                tc class del dev "$dev" parent 1:1 classid 1:9999 &&
+                line=$(tc_class_line "$dev" 9999) && [ -z "$line" ] || { rc=1; continue; }
+        fi
+        [ "$pre" = 1 ] || { tc_ifindex "$dev" "$idx" && tc_class_owner "$dev" 9999 del "$idx"; } || rc=1
+    done <<EOF
+$GS_NEW_DEFAULTS
+EOF
+    return "$rc"
 }
 
 gs_restore() {
@@ -2139,9 +2476,8 @@ gs_restore() {
     read -r r c b cb <<EOF
 $3
 EOF
-    gs_write "$1" "$2" "$r" "$c" "$b" "$cb"
+    gs_write "$1" "$2" "$r" "$c" restore "$b" "$cb" "$4"
 }
-
 # 无此接口或无 HNC 根时，关闭目标无需操作。已有归属凭据但内核不可读时拒绝假成功。
 gs_reset_needed() {
     local dev=$1 dump
@@ -2158,6 +2494,8 @@ gs_reset_needed() {
 set_global_shaper() {
     local iface=$1 want=$2 down_rate=${3:-0} up_rate=${4:-0} kind=${5:-setup}
     local prev_d= prev_u= di= ui= down=0 up=0 partial=0 rc=0 rollback=0
+    local down_active up_active wrote_up=0 GS_CHILD_ROLLBACK="" GS_NEW_DEFAULTS="" GS_APP_ROLLBACK=""
+    local GS_DOWN_TREE="" GS_UP_TREE="" ap_idx=""
     tc_valid_iface "$iface" && [ "$iface" != "$IFB_IFACE" ] || return 1
     case "$want" in
         on)
@@ -2173,6 +2511,8 @@ set_global_shaper() {
         off) ;;
         *) return 1 ;;
     esac
+    down_active=$down; up_active=$up
+    if [ "$want" = on ]; then ap_idx=$(tc_ifindex "$iface") || return 1; fi
     # 仅在显式设置时允许由初始化入口补齐缺少的树。热更新与恢复绝不递归建树。
     if [ "$up" = 1 ]; then
         if [ "$kind" = setup ] && uplink_supported_runtime && ! tc_ifb_path_ready "$iface"; then
@@ -2200,39 +2540,54 @@ set_global_shaper() {
     fi
     if [ "$down" = 1 ]; then
         di=$(tc_ifindex "$iface") && prev_d=$(gs_read "$iface") || return 1
+        [ -z "$ap_idx" ] || [ "$di" = "$ap_idx" ] || return 1
+        ap_idx=$di
     fi
     if [ "$up" = 1 ]; then
         ui=$(tc_ifindex "$IFB_IFACE") && prev_u=$(gs_read "$IFB_IFACE") || return 1
     fi
 
     if [ -n "$di" ]; then
-        gs_write "$iface" "$di" "$down_rate" "$down_rate" || rc=1
+        gs_write "$iface" "$di" "$down_rate" "$down_rate" "$down_active" || rc=1
     fi
     if [ "$rc" = 0 ] && [ -n "$ui" ]; then
-        gs_write "$IFB_IFACE" "$ui" "$up_rate" "$up_rate" || rc=1
+        wrote_up=1
+        gs_write "$IFB_IFACE" "$ui" "$up_rate" "$up_rate" "$up_active" || rc=1
     fi
     if [ "$rc" = 0 ] && [ "$want" = on ] && [ "$partial" = 0 ] && _rate_is_nonzero "${4:-0}"; then
         tc_ifb_path_ready "$iface" || rc=1
     fi
+    if [ "$rc" = 0 ]; then
+        [ -z "$di" ] || gs_confirm_tree "$iface" "$di" "$GS_DOWN_TREE" || rc=1
+        [ -z "$ui" ] || gs_confirm_tree "$IFB_IFACE" "$ui" "$GS_UP_TREE" || rc=1
+    fi
+    # AQM 是可选升级。缺算法时仍保留已验收的 HTB；代次或锁变更必须退出。
+    if [ "$rc" = 0 ] && [ "$want" = on ] && [ "$kind" = setup ]; then
+        if [ "$down_active" = 1 ]; then
+            global_shaper_default_leaf "$iface" "$di" || log "global shaper: no AQM leaf on $iface default class"
+        fi
+        tc_ifindex "$iface" "$ap_idx" && tc_lock_verify || rc=1
+        if [ "$rc" = 0 ] && [ "$partial" = 0 ] && [ "$up_active" = 1 ]; then
+            global_shaper_default_leaf "$IFB_IFACE" "$ui" || log "global shaper: no AQM leaf on $IFB_IFACE default class"
+        fi
+    fi
+    if [ "$rc" = 0 ]; then
+        [ -z "$ap_idx" ] || tc_ifindex "$iface" "$ap_idx" || rc=1
+        [ -z "$ui" ] || tc_ifindex "$IFB_IFACE" "$ui" || rc=1
+        tc_lock_verify || rc=1
+    fi
     if [ "$rc" != 0 ]; then
-        if [ -n "$ui" ]; then
-            gs_restore "$IFB_IFACE" "$ui" "$prev_u" || rollback=1
+        if [ "$wrote_up" = 1 ]; then
+            gs_restore "$IFB_IFACE" "$ui" "$prev_u" "$up_rate" || rollback=1
         fi
         if [ -n "$di" ]; then
-            gs_restore "$iface" "$di" "$prev_d" || rollback=1
+            gs_restore "$iface" "$di" "$prev_d" "$down_rate" || rollback=1
         fi
+        gs_restore_children || rollback=1
         if [ "$rollback" != 0 ]; then echo "GLOBAL_SHAPER=rollback_failed"; else echo "GLOBAL_SHAPER=failed_restored"; fi
         return 1
     fi
     if [ "$want" = off ]; then echo "GLOBAL_SHAPER=off"; return 0; fi
-    if [ "$kind" = setup ]; then
-        if _rate_is_nonzero "${3:-0}"; then
-            global_shaper_default_leaf "$iface" || log "global shaper: no AQM leaf on $iface default class"
-        fi
-        if [ "$partial" = 0 ] && _rate_is_nonzero "${4:-0}"; then
-            global_shaper_default_leaf "$IFB_IFACE" || log "global shaper: no AQM leaf on $IFB_IFACE default class"
-        fi
-    fi
     if [ "$partial" = 1 ]; then echo "GLOBAL_SHAPER=down_only"; return 8; fi
     echo "GLOBAL_SHAPER=on down=${3:-0} up=${4:-0}"
 }
@@ -2385,6 +2740,7 @@ ensure_egress_htb_ready() {
         return 1
     }
     if egress_htb_tree_ready "$iface"; then
+        [ "$where" != ensure_device_class ] || TC_ROOT_REBUILT=1
         log "$where: HNC HTB tree rebuilt on $iface"
         return 0
     fi
@@ -2484,6 +2840,7 @@ tc_apply_device_rate() {
     if ! gt0 "$mbps"; then tc_reset_rate "$dev" "$cid" "$idx"; return $?; fi
     tc_ifindex "$dev" "$idx" && tc_lock_verify || return 14
     if [ "$direction" = down ]; then ensure_egress_htb_ready "$dev" set_limit || return 1; fi
+    local TC_DEVICE_CLASSES=""
     tc_ifindex "$dev" "$idx" && tc_lock_verify || return 14
     ensure_device_class "$dev" "$cid" "$ip" rate "${5:-}" "$idx" || return $?
     args=$(class_args_for "$mbps" "$direction" "$dev") || return 1
@@ -2493,7 +2850,7 @@ EOF
     [ "$quantum" != - ] || quantum=""
     # 进入写入阶段后，失败可能意味着速率已改变但现场无法核实。
     # 交给事务恢复，不能再按能力不足清空 IFB 或提交仅下载。
-    set_rate_only "$dev" "$cid" "$rate" "$burst" "$quantum" "$idx" || return 14
+    set_rate_only "$dev" "$cid" "$rate" "$burst" "$quantum" "$idx" "$TC_DEVICE_CLASSES" || return 14
     tune_leaf_netem_limit "$dev" "$cid" "$eff" "$idx" || return 14
     if [ "$direction" = up ]; then
         tc_ifb_path_ready "$5" && tc_ifindex "$dev" "$idx" || return 14
@@ -2593,8 +2950,12 @@ set_limit() {
     fi
     # 下行建根、地址同步或多口修复结束后，上行仍须经过最初核实的路径。
     if [ "$mode" = full ] && gt0 "$up"; then
-        tc_ifb_path_ready "$iface" && line=$(tc_class_line "$IFB_IFACE" "$cid") &&
-            tc_rate_matches "$line" "$(mbps_to_rate "$up")" || return 14
+        local check_up check_guarantee check_classes
+        tc_ifb_path_ready "$iface" && check_classes=$(tc_dump_dev class "$IFB_IFACE") &&
+            line=$(tc_class_line_from_dump "$check_classes" "$cid") &&
+            check_up=$(mbps_to_rate "$up") &&
+            check_guarantee=$(tc_child_rate "$IFB_IFACE" "$check_up" "$check_classes") &&
+            tc_rate_matches "$line" "$check_up" "$check_guarantee" || return 14
     elif [ "$mode" = full_police ]; then
         tc_police_verify "$iface" "$ap_idx" "$cid" "$HNC_DIR/run/tc_police_$iface.$ap_idx.$cid" \
             "$police_keys" "$(mbps_to_rate "$up")" || return 14
@@ -2925,8 +3286,8 @@ tc_queue_peers() {
 # 只对有同代凭据的其它出口核对速率，不在旧口重建类，不向其它接口复制 IP。
 # 归属或读回不明必须保留待办；共享 IFB 和主口由下方一次性核验。
 tc_repair_extra() {
-    local primary=$1 cid=$2 down=$3 up=$4 shared=$5 path dev idx line args eff rate burst quantum rest
-    local plan row mid repair=${6:-}
+    local primary=$1 cid=$2 down=$3 up=$4 shared=$5 path dev idx cur line args eff rate burst quantum rest
+    local plan row mid guaranteed repair=${6:-}
     TC_EXTRA_APPS=0
     for path in "$HNC_DIR/run/tc_class_owned_"*."$cid" "$HNC_DIR/run/tc_police_"*."$cid"; do
         [ -e "$path" ] || [ -L "$path" ] || continue
@@ -2969,7 +3330,8 @@ $args
 EOF
                     [ "$quantum" != - ] || quantum=""
                     [ "$idx" = "$(tc_ifindex "$dev")" ] || return 1
-                    tc_rate_matches "$line" "$rate" || set_rate_only "$dev" "$cid" "$rate" "$burst" "$quantum" || return 1
+                    guaranteed=$(tc_child_rate "$dev" "$rate") || return 1
+                    tc_rate_matches "$line" "$rate" "$guaranteed" || set_rate_only "$dev" "$cid" "$rate" "$burst" "$quantum" || return 1
                 elif [ "$shared" = 1 ] || gt0 "$up" || [ "$TC_EXTRA_APPS" = 1 ]; then
                     tc_reset_rate "$dev" "$cid" "$idx" || return 1
                 else
@@ -3547,6 +3909,15 @@ case "$1" in
         if tc_lock_verify; then tc_snapshot_async "$2"; else rc=14; fi
         tc_action_unlock
         exit $rc ;;
+    verify_budget)
+        # 应用子树完成更新后在同一把锁内核对整个下行共享预算。只读，不补建。
+        [ "$#" = 3 ] && tc_valid_iface "$2" && [ "$2" != "$IFB_IFACE" ] && tc_ifindex "$2" "$3" || exit 14
+        tc_action_lock verify_budget || exit 12
+        rc=14
+        if tc_ifindex "$2" "$3" && classes=$(tc_dump_dev class "$2") &&
+            gs_verify_budget "$2" "$3" "$classes" && tc_lock_verify && tc_ifindex "$2" "$3"; then rc=0; fi
+        tc_action_unlock
+        exit "$rc" ;;
     global_shaper_tune)
         tc_action_lock global_shaper_tune || exit 12
         set_global_shaper_tune "$2" "$3" "$4"
@@ -3649,7 +4020,7 @@ case "$1" in
         echo "chosen=$(lowlat_chosen) chain=$(lowlat_chain | tr ' ' ',') default_chain=$(lowlat_chain_default | tr ' ' ',') tc_leaf_aqm=$(leaf_aqm_mode) default_leaf_aqm=$_dl"
         exit 0 ;;
     *)
-        echo "Usage: tc_manager.sh {init|set_limit|set_delay|set_sqm|global_shaper|global_shaper_tune|vector_express|remove|restore|ensure_ingress|ensure_class|set_uplink_police|cleanup}"
+        echo "Usage: tc_manager.sh {init|set_limit|set_delay|set_sqm|global_shaper|global_shaper_tune|verify_budget|vector_express|remove|restore|ensure_ingress|ensure_class|set_uplink_police|cleanup}"
         echo ""
         _tcm_root=$(CDPATH='' cd -P -- "$(dirname -- "$0")/.." 2>/dev/null && pwd -P)
         _tcm_ver=""

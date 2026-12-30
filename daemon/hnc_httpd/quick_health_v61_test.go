@@ -52,6 +52,8 @@ func setupQuickHealthTestDir(t *testing.T) string {
 
 func TestQuickHealthEndpointAllGreenAndZeroGoroutineLeak(t *testing.T) {
 	dir := setupQuickHealthTestDir(t)
+	// 正常待机由看门狗明确确认。未发布或损坏的记录由 TestQuickHealthTetherRC2 单测。
+	writeFileT(t, filepath.Join(dir, "run", "hnc_state"), "PENDING")
 	s := newServer(dir)
 	h := s.handler()
 
@@ -244,6 +246,7 @@ func TestQuickHealthDegradedAndFailureBranches(t *testing.T) {
 
 func TestQuickHealthJSONDoctorRepairActionAndCacheInvalidation(t *testing.T) {
 	dir := setupQuickHealthTestDir(t)
+	writeFileT(t, filepath.Join(dir, "run", "hnc_state"), "PENDING")
 	s := newServer(dir)
 	h := s.handler()
 

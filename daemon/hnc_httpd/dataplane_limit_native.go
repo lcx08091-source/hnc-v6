@@ -15,6 +15,11 @@ import (
 
 // nlReadDeviceClassRate 读回 ifindex 上 1:<minor> 的当前速率(补偿基线与核验)。
 func nlReadDeviceClassRate(ifidx int, minor uint16) (uint64, bool, error) {
+	return nlReadDeviceClassTerms(ifidx, minor, false)
+}
+
+// 补偿前允许读到尚未修复的旧状态，提交后的核验则不能只看 ceil。
+func nlReadDeviceClassTerms(ifidx int, minor uint16, verify bool) (uint64, bool, error) {
 	if ifidx <= 0 {
 		return 0, false, fmt.Errorf("nlReadDeviceClassRate: invalid ifindex %d", ifidx)
 	}
@@ -29,6 +34,21 @@ func nlReadDeviceClassRate(ifidx int, minor uint16) (uint64, bool, error) {
 	st, ok := classes[id]
 	if !ok {
 		return 0, false, nil
+	}
+	if minor == 1 {
+		if st.RateBps != 0 && st.CeilBps != 0 && st.RateBps != st.CeilBps {
+			return 0, false, errors.New("tc: 根类保证与上限不一致")
+		}
+		if st.CeilBps != DefaultHTBRootRateBps || htbSharedDefault(classes["1:9999"]) {
+			if err := verifyHTBTree(*flagHNCDir, -1, ifidx, classes, st.CeilBps); err != nil {
+				return 0, false, err
+			}
+		}
+	}
+	if _, device := midFromHTBClassMinor(minor); verify && device && st.CeilBps > htbSharedRate {
+		if htbSharedDefault(classes["1:9999"]) != (st.RateBps == htbSharedRate) {
+			return 0, false, fmt.Errorf("tc: %s 保底与根策略不一致", id)
+		}
 	}
 	rate := st.CeilBps
 	if rate == 0 {
@@ -47,7 +67,7 @@ func nlReadDeviceClassState(ifidx int, minor uint16) (rate uint64, existed bool,
 
 // nlVerifyDeviceClass 读回核验某个方向是否处于期望状态。
 func nlVerifyDeviceClass(ifidx int, minor uint16, wantExist bool, wantBps uint64) error {
-	rate, existed, err := nlReadDeviceClassRate(ifidx, minor)
+	rate, existed, err := nlReadDeviceClassTerms(ifidx, minor, wantExist)
 	if err != nil {
 		return fmt.Errorf("readback failed: %w", err)
 	}

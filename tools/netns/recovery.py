@@ -1,4 +1,5 @@
 """仅对本次沙盒中从属当前 C 启动器的 DPI 进程做一次异常终止和自动恢复验证。"""
+import json
 import os
 from pathlib import Path
 import re
@@ -6,6 +7,62 @@ import signal
 import time
 from measure import ping
 from sandbox import call, require, script, write
+
+
+def rebind(lab):
+    """仅切换沙盒本轮采集配置，核对原进程、HTTP 状态、采集结果和转发。"""
+    file = Path("etc/dpi_config.json")
+    original = file.read_bytes()
+    config = json.loads(original)
+    require(not config.get("disable_capture"), "需要已开启的采集器")
+    pid = lab.worker_pid()
+    detail = {}
+
+    def change(data):
+        tmp = file.with_suffix(".next")
+        tmp.write_bytes(data)
+        tmp.replace(file)
+
+    def wait_for(disabled, previous=0):
+        start = time.monotonic()
+        while time.monotonic() - start < 20:
+            lab.get_tls()
+            state = lab.api("dpi_state").get("state") or {}
+            require(lab.worker_pid() == pid, "停采或重绑时意外更换进程")
+            events = state.get("stats", {}).get("tls_events", 0)
+            if (disabled and state.get("mode") == "disabled" and not state.get("capture_available")
+                    or not disabled and state.get("capture_available") and state.get("interface") == "wlan2"
+                    and state.get("mode") == "ok" and events > previous):
+                return {"mode": state["mode"], "events": events, "s": round(time.monotonic() - start, 3)}
+            time.sleep(.45)
+        raise RuntimeError("DPI 状态未随配置更新")
+
+    request = {"action": "dpi_rebind", "params": {}}
+    try:
+        change(json.dumps(dict(config, disable_capture=True)).encode())
+        # 重绑请求通知运行中的进程重新核对采集配置并释放或重新打开句柄。
+        code, reply = lab.api_response("action", request)
+        detail["paused_http"], detail["paused"] = code, reply
+        require(code == 202 and reply.get("ok") is False and reply["status"] == "pending_sync"
+                and reply["steps"]["binding"] == "pending" and "已禁用" in reply["detail"],
+                f"暂停时未准确返回待同步状态 {reply}")
+        detail["off"] = wait_for(True)
+        for _ in range(5):
+            lab.get_tls()
+        lab.reachable()
+        detail["forwarding_https_200"] = 5
+    finally:
+        change(original)
+    code, reply = lab.api_response("action", request)
+    detail["resumed_http"], detail["resumed"] = code, reply
+    require(code == 200 and reply.get("ok") is True and reply.get("status") == "verified"
+            and reply["steps"]["binding"] == "verified", "重启采集后未核实绑定")
+    detail["on"] = wait_for(False)
+    detail["after_rebind"] = wait_for(False, detail["on"]["events"])
+    detail["same_process"] = lab.worker_pid() == pid
+    require(detail["same_process"], "重绑后原采集进程已变化")
+    write("rebind.json", detail)
+    return detail
 
 
 def recover(lab):

@@ -144,6 +144,26 @@ if [ -n "$QCM_DIR" ]; then
 fi
 qc_unset
 
+test_start "qdisc_caps: 手工复测不加载模块，守护程序仍仅有一次开机加载机会"
+qc_mock_setup
+export MOCK_QC_OK="sfq pfifo"
+QDISC_CAPS_NO_LOAD=manual QDISC_CAPS_PROBE_ID=FIRST qc_run probe >/dev/null
+QDISC_CAPS_NO_LOAD=manual QDISC_CAPS_PROBE_ID=SECOND qc_run probe >/dev/null
+manual=$(qc_json)
+calls1=$(cat "$QCM/calls.log")
+qc_run probe >/dev/null
+calls2=$(cat "$QCM/calls.log")
+: > "$QCM/calls.log"
+QDISC_CAPS_NO_LOAD=manual QDISC_CAPS_PROBE_ID=THIRD qc_run probe >/dev/null
+qc_run probe >/dev/null
+assert_contains "$manual" '"probe_id": "SECOND"' &&
+    assert_contains "$manual" '"module_probe_deferred": true' &&
+    assert_not_contains "$calls1" "modprobe|" "两次手工探测均不加载" &&
+    assert_contains "$calls2" "modprobe|sch_cake" "首次后台探测仍可尝试" &&
+    assert_not_contains "$(cat "$QCM/calls.log")" "modprobe|" "复测不能重置已尝试标记" &&
+    assert_contains "$(qc_json)" '"module_probe_deferred": false' && test_pass
+qc_unset
+
 test_start "qdisc_caps: 连 pfifo 都探测失败 → chosen 为空, chain 回落完整链, 仍 exit 0"
 qc_mock_setup
 export MOCK_QC_OK=""

@@ -22,6 +22,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	jsonv2 "encoding/json/v2"
 	"fmt"
@@ -38,6 +39,7 @@ import (
 	"syscall"
 	"time"
 
+	"hnc.io/dpid/dataplan"
 	"hnc.io/dpid/procfind" // v5.26 T3: 进程检测唯一权威
 )
 
@@ -61,6 +63,9 @@ type scItem struct {
 	Value  string `json:"value"`
 	Detail string `json:"detail,omitempty"`
 	Fix    string `json:"fix,omitempty"`
+	// 仅 cap_probe 返回。调用方还需和随后读回的能力快照核对同一轮编号。
+	Refresh string `json:"refresh,omitempty"`
+	ProbeID string `json:"probe_id,omitempty"`
 }
 
 type scSection struct {
@@ -112,6 +117,8 @@ type scEnv struct {
 	Sleep    func(ctx context.Context, d time.Duration)
 	// CtEvents conntrack DESTROY 事件订阅状态(ct_events.go 的进程内状态)
 	CtEvents func() (active bool, lastErr string)
+	// 以运行状态和当前 ifindex 为准，不能从历史缓存选取复测对象。
+	CapabilityTarget func() (string, int)
 }
 
 type scOptions struct {
@@ -134,10 +141,11 @@ type scCtx struct {
 	modsOnce sync.Once
 	mods     map[string]bool
 
-	capOnce          sync.Once
-	caps             map[string]interface{}
-	capNote          string
-	capRefreshFailed bool
+	capOnce    sync.Once
+	caps       map[string]interface{}
+	capNote    string
+	capRefresh string
+	capProbeID string
 	// v5.20.1: capabilities.json 存在但解析失败
 	capCorrupt bool
 }
@@ -282,41 +290,90 @@ func (c *scCtx) moduleMatching(re *regexp.Regexp) []string {
 	return out
 }
 
-// capabilities 复用 capability_probe.sh 的结果; 缺失或 reprobe 时先跑一次(自清理)。
+func (c *scCtx) readProbe(path string) map[string]any {
+	b, err := c.env.ReadFile(path)
+	if err != nil || len(b) > 1<<20 {
+		return nil
+	}
+	return dataplan.ParseCapabilities(b)
+}
+
+// 共享一次探测。普通自检只在文件缺失、损坏时补测。显式复测要同时核对
+// 请求编号和端口代次，即使同一秒内看门狗也写了快照，也不能把它当成本次结果。
 func (c *scCtx) capabilities() map[string]interface{} {
 	c.capOnce.Do(func() {
 		path := c.hnc("run", "capabilities.json")
-		m := c.readJSON(path)
-		if m == nil && c.env.Exists(path) {
-			// v5.20.1: 文件在但不是合法 JSON(真机: selinux_avc_denied_recent 写成 "0\n0")
-			c.capCorrupt = true
-		}
-		if m == nil || c.opts.Reprobe {
-			script := c.hnc("bin", "capability_probe.sh")
-			if c.env.Exists(script) {
-				cctx, cancel := context.WithTimeout(c.ctx, selfcheckCapTimeout)
-				_, err := c.env.Run(cctx, "sh", script)
-				cancel()
-				m2 := c.readJSON(path)
-				if m2 != nil {
-					m = m2
+		m := c.readProbe(path)
+		c.capCorrupt = m == nil && c.env.Exists(path)
+		c.caps = m
+		c.capRefresh = "cached"
+		var iface string
+		var idx int
+		if c.env.CapabilityTarget != nil {
+			iface, idx = c.env.CapabilityTarget()
+			if _, versioned := m["schema"]; versioned {
+				if err := checkCapabilitySnapshot(m, iface, idx, c.env.Now()); err != nil {
+					c.capNote, c.capRefresh, c.caps = err.Error(), "unconfirmed", nil
 				}
-				switch {
-				case err != nil:
-					c.capRefreshFailed = true
-					c.capNote = "capability_probe.sh 执行失败: " + scShort(err.Error(), 120)
-				case m2 == nil:
-					c.capRefreshFailed = true
-					c.capNote = "未读到有效的新探测结果"
-				default:
-					c.capNote = "本次自检已重新探测"
-				}
-			} else {
-				c.capRefreshFailed = true
-				c.capNote = "capability_probe.sh 不存在"
 			}
 		}
-		c.caps = m
+		if m != nil && !c.opts.Reprobe {
+			return
+		}
+
+		c.capRefresh = "unconfirmed"
+		script := c.hnc("bin", "capability_probe.sh")
+		if !c.env.Exists(script) {
+			c.capNote = "capability_probe.sh 不存在"
+			return
+		}
+		args := []string{script}
+		var id string
+		if c.opts.Reprobe || c.env.CapabilityTarget != nil {
+			if !isValidHotspotIfaceName(iface) || idx <= 0 {
+				c.capNote = errCapInactive.Error()
+				return
+			}
+			id = rand.Text()
+			args = append(args, "--refresh", iface, strconv.Itoa(idx), id)
+		}
+		ctx, cancel := context.WithTimeout(c.ctx, selfcheckCapTimeout)
+		defer cancel()
+		_, err := c.env.Run(ctx, "sh", args...)
+		next := c.readProbe(path)
+		if id != "" {
+			current, index := c.env.CapabilityTarget()
+			if current != iface || index != idx {
+				c.capNote, c.caps = errCapStale.Error(), nil
+				return
+			}
+			if next["probe_id"] != id {
+				c.capNote = "未收到本次复测的新结果，可能有其他探测正在运行"
+				return
+			}
+		}
+		if next == nil {
+			c.capNote = "未读到有效的新探测结果"
+			return
+		}
+		if id != "" {
+			e := checkCapabilitySnapshot(next, iface, idx, c.env.Now())
+			if e != nil && !(e == errCapUnconfirmed && next["probe_complete"] == false && next["schema"] == json.Number("2")) {
+				c.capNote, c.caps = e.Error(), nil
+				return
+			}
+			if e != nil || next["qdisc_probe"] != "done" {
+				c.capNote = "本次仅取得部分探测结果"
+				c.capRefresh, c.capProbeID, c.caps = "partial", id, next
+				return
+			}
+		}
+		if err != nil {
+			c.capNote = "能力探测执行失败，未确认本次结果"
+			return
+		}
+		c.caps, c.capNote = next, "本次自检已重新探测"
+		c.capRefresh, c.capProbeID = "fresh", id
 	})
 	return c.caps
 }
@@ -337,22 +394,6 @@ func (c *scCtx) capStr(key string) string {
 		return ""
 	}
 	return asString(m[key])
-}
-
-// hotspotIface 与 server.currentHotspotIface 同优先级: hnc_state ACTIVE: > iface.cache > rules.json
-func (c *scCtx) hotspotIface() string {
-	if s := c.readTrim(c.hnc("run", "hnc_state")); strings.HasPrefix(s, "ACTIVE:") {
-		if v := strings.TrimSpace(strings.TrimPrefix(s, "ACTIVE:")); v != "" {
-			return v
-		}
-	}
-	if s := c.readTrim(c.hnc("run", "iface.cache")); s != "" {
-		return strings.TrimSpace(strings.SplitN(s, "\n", 2)[0])
-	}
-	if m := c.readJSON(c.hnc("data", "rules.json")); m != nil {
-		return strings.TrimSpace(asString(m["hotspot_iface"]))
-	}
-	return ""
 }
 
 // ─── 运行框架 ────────────────────────────────────────────────────
@@ -1053,6 +1094,21 @@ var scTCFeatures = []scFeature{
 
 // scResolveFeature → (state: yes|no|maybe|unknown, source)
 func scResolveFeature(f scFeature, caps map[string]interface{}, qd map[string]bool, kcfg map[string]string, mods map[string]bool) (string, string) {
+	// clsact 与 ingress 是替代路径，不是同一能力的两个历史键名。
+	if f.ID == "tc_clsact" {
+		cl, hasCL := caps["tc_clsact_supported"].(bool)
+		in, hasIn := caps["tc_ingress_supported"].(bool)
+		switch {
+		case cl && in:
+			return "yes", "实测 clsact 和 ingress 均可用"
+		case cl:
+			return "yes", "实测 clsact 可用，未确认 ingress"
+		case in:
+			return "yes", "实测 ingress 可用，未确认 clsact"
+		case hasCL != hasIn:
+			return "unknown", "尚未确认另一种挂载方式"
+		}
+	}
 	qdiscOK, qdiscTested := qd[f.Qdisc]
 	if qdiscOK {
 		return "yes", "实测(低延迟兜底链)"
@@ -1184,21 +1240,32 @@ func scUnknownShapingMode(it *scItem) {
 	if it.Value == "" {
 		it.Detail = "探针未报告该模式"
 	}
-	it.Value, it.Fix = "unknown", "稍后在自检中选择「重新探测」"
+	it.Value, it.Fix = "unknown", "稍后在自检中选择「重新探测设备能力」"
 }
 
 func scSectionShaping(c *scCtx) []scItem {
 	var items []scItem
 	caps := c.capabilities()
 	qdiscProbe := asString(caps["qdisc_probe"])
-	cit := scItem{ID: "cap_probe", Label: "能力探测结果", Status: scOK}
-	if caps == nil {
+	qcRaw := c.readJSON(c.hnc("run", "qdisc_caps.json"))
+	cit := scItem{ID: "cap_probe", Label: "能力探测结果", Status: scOK, Refresh: c.capRefresh, ProbeID: c.capProbeID}
+	if caps != nil && (qdiscProbe == "" || qdiscProbe == "done") && !matchesProbeQueue(caps, qcRaw) {
+		qdiscProbe = "mismatch"
+		if cit.Refresh == "fresh" {
+			cit.Refresh = "partial"
+		}
+	}
+	queueFailed := qdiscProbe != "" && qdiscProbe != "done" && qdiscProbe != "pending"
+	if caps == nil && !c.capCorrupt && c.capRefresh == "unconfirmed" && (c.opts.Reprobe || c.env.Exists(c.hnc("run", "capabilities.json"))) {
+		cit.Status, cit.Value, cit.Detail = scWarn, "未确认", c.capNote
+		cit.Fix = "打开 Wi-Fi 热点并等待接口就绪，再选择「重新探测设备能力」"
+	} else if caps == nil {
 		cit.Status, cit.Value = scFail, "缺失"
 		cit.Detail = "run/capabilities.json 不存在或损坏; " + c.capNote
 		if c.capCorrupt {
 			cit.Detail = "run/capabilities.json 存在但不是合法 JSON(旧版探针的计数字段会写坏文件, 升级后自动修复); " + c.capNote
 		}
-		cit.Fix = "重启 HNC 服务或在自检里勾选「重新探测」"
+		cit.Fix = "重启 HNC 服务或在自检里选择「重新探测设备能力」"
 	} else {
 		ts, _ := toInt64(caps["generated_at"])
 		age := c.env.Now().Unix() - ts
@@ -1211,7 +1278,11 @@ func scSectionShaping(c *scCtx) []scItem {
 		case "pending":
 			cit.Detail += "; 低延迟队列探测进行中(基础能力已写出)"
 		case "timeout":
-			cit.Detail += "; 低延迟队列探测超时(本次开机不再尝试加载内核模块)"
+			cit.Detail += " · 低延迟队列探测超时"
+		case "mismatch":
+			cit.Detail += " · 队列快照与本次能力探测不一致"
+		case "skipped":
+			cit.Detail += " · 未执行低延迟队列探测"
 		case "failed":
 			cit.Detail += " · 低延迟队列探测失败"
 		}
@@ -1232,8 +1303,11 @@ func scSectionShaping(c *scCtx) []scItem {
 			case "tc_unavailable":
 				cit.Detail += "（tc 命令不可用）"
 			}
-			cit.Fix = "检查权限与探测环境后，在自检中选择「重新探测」"
-		} else if c.capRefreshFailed {
+			cit.Fix = "检查权限与探测环境后，在自检中选择「重新探测设备能力」"
+		} else if cit.Refresh == "partial" || queueFailed {
+			cit.Status = scWarn
+			cit.Fix = "检查探测环境后重新探测设备能力"
+		} else if c.capRefresh == "unconfirmed" {
 			cit.Status = scWarn
 			cit.Detail += " · 本次未能确认更新，以下为已保存的探测结果"
 			cit.Fix = "检查探针后重新探测"
@@ -1290,12 +1364,11 @@ func scSectionShaping(c *scCtx) []scItem {
 	items = append(items, kit)
 
 	mods := c.modules()
-	qcRaw := c.readJSON(c.hnc("run", "qdisc_caps.json"))
-	qd, chosen := scParseQdiscCaps(qcRaw)
-	if qdiscProbe == "pending" || qdiscProbe == "failed" || qdiscProbe == "timeout" {
+	if (c.capRefresh == "unconfirmed" && caps == nil) || qdiscProbe == "pending" || queueFailed {
 		// qdisc_caps.sh 探测未完成时会保留上次的文件，不能当作本次实测。
-		qd = nil
+		qcRaw = nil
 	}
+	qd, chosen := scParseQdiscCaps(qcRaw)
 	supported := map[string]bool{}
 	queueUnknown := false
 	for _, f := range scTCFeatures {
@@ -1328,14 +1401,14 @@ func scSectionShaping(c *scCtx) []scItem {
 	}
 
 	sqm := scItem{ID: "low_latency", Label: "低延迟队列", Status: scOK}
-	if chosen == "" {
+	if chosen == "" && (qcRaw == nil || qdiscProbe != "done") {
 		chosen = c.capStr("qdisc_lowlat_chosen")
 	}
 	switch {
 	case qdiscProbe == "pending":
 		sqm.Status, sqm.Value = scInfo, "探测中"
 		sqm.Detail = "等待本次队列探测完成"
-	case qdiscProbe == "timeout" || qdiscProbe == "failed":
+	case queueFailed:
 		sqm.Status, sqm.Value = scWarn, "未确认"
 		sqm.Detail = "本次队列探测未成功，旧记录仅供参考"
 	case chosen == "cake" || chosen == "fq_codel" || chosen == "fq":
@@ -2755,10 +2828,15 @@ func scNativeNeighV6(iface string) (map[string][]string, bool) {
 }
 
 func scSectionIPv6(c *scCtx) []scItem {
-	ifc := c.hotspotIface()
-	if ifc == "" || !c.env.Exists("/sys/class/net/"+ifc) {
-		return []scItem{{ID: "v6_neigh", Label: "IPv6 邻居", Status: scInfo, Value: "热点未开启, 跳过"}, c.v6NeighSubItem()}
+	skip := func(value string) []scItem {
+		return []scItem{{ID: "v6_neigh", Label: "IPv6 邻居", Status: scInfo, Value: value}, c.v6NeighSubItem()}
 	}
+	ifc, _ := scNetworkHotspot(c)
+	if ifc == "" {
+		return skip("未确认活动热点，跳过")
+	}
+	indexPath := "/sys/class/net/" + ifc + "/ifindex"
+	idx := c.readTrim(indexPath)
 	var neigh map[string][]string
 	nativeNeighOK := false
 	if c.isReal() {
@@ -2776,6 +2854,10 @@ func scSectionIPv6(c *scCtx) []scItem {
 	eo, _ := c.run("tc", "filter", "show", "dev", ifc, "parent", "1:")
 	io, _ := c.run("tc", "filter", "show", "dev", "ifb0", "parent", "1:")
 	co, _ := c.run("tc", "class", "show", "dev", "ifb0")
+	// 外部查询期间可能关停或重建同名热点。旧系统无法读取索引时仍核对名称与启用状态。
+	if current, _ := scNetworkHotspot(c); current != ifc || c.readTrim(indexPath) != idx {
+		return skip("采样期间热点接口发生变化，请重新自检")
+	}
 	devs := scIPv6Coverage(neigh, scParseMarkRules(mo), scParseMarkRules(m6),
 		scParseTCv6Filters(eo), scParseTCv6Filters(io), scParseClasses(co), c.markBase())
 
@@ -3477,15 +3559,16 @@ func scReadAppUsageDay(c *scCtx, date string) *appUsageDay {
 
 func realSelfcheckEnv(hncDir string) *scEnv {
 	return &scEnv{
-		HNCDir:       hncDir,
-		Version:      ServerVersion(hncDir),
-		VersionCode:  ServerVersionCode(hncDir),
-		SelfPID:      os.Getpid(),
-		LoopbackPort: *flagLoopbackPort,
-		CmdTimeout:   selfcheckCmdTimeout,
-		Budget:       selfcheckBudget,
-		RealSystem:   true,
-		Run:          scRealRunner(hncDir),
+		HNCDir:           hncDir,
+		Version:          ServerVersion(hncDir),
+		VersionCode:      ServerVersionCode(hncDir),
+		SelfPID:          os.Getpid(),
+		LoopbackPort:     *flagLoopbackPort,
+		CmdTimeout:       selfcheckCmdTimeout,
+		Budget:           selfcheckBudget,
+		RealSystem:       true,
+		Run:              scRealRunner(hncDir),
+		CapabilityTarget: func() (string, int) { return capabilityTarget(hncDir) },
 		ReadFile: func(p string) ([]byte, error) {
 			// 运行状态和配置必须来自有界的普通文件，不能阻塞在管道上。
 			// 系统伪文件的长度常为零，仍使用下方的流式读法。
@@ -3558,6 +3641,10 @@ func scRealRunner(hncDir string) func(ctx context.Context, name string, args ...
 			"HNC_DIR="+hncDir, "HNC="+hncDir,
 			"PATH=/system/bin:/system/xbin:/vendor/bin:"+hncDir+"/bin:/data/adb/ksu/bin:/data/adb/magisk:/data/adb/ap/bin",
 		)
+		if name == "sh" && len(args) > 0 && args[0] == filepath.Join(hncDir, "bin", "capability_probe.sh") {
+			// 自检总共只给探针 12 秒。给第一轮探测、第二次回写和临时接口清理留余量。
+			cmd.Env = append(cmd.Env, "CAP_QDISC_TIMEOUT=5")
+		}
 		var out bytes.Buffer
 		cmd.Stdout = &scLimitWriter{w: &out, n: 4 << 20}
 		err := cmd.Run()

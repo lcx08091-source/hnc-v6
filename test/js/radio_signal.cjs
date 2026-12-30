@@ -6,7 +6,7 @@ const assert = require('node:assert/strict');
 const path = require('node:path');
 const view = load(path.join(__dirname, '../../webroot/js/main.js'), [
   'clearSignalClientHistory', '_sigCtxKeyOf', '_sigSyncContext', '_sigValidDbm', 'rsrpTone', 'signalPowerGrade', '_sigRsrpLabel',
-  '_sigHasSinr', '_sigHasRsrq', '_sigNormPoint', 'ingestSignalSample', '_mergeSigHistory', '_svgCoord',
+  '_sigHasSinr', '_sigHasRsrq', '_sigPci', '_sigNormPoint', 'ingestSignalSample', '_mergeSigHistory', '_svgCoord',
   '_sigMonotoneCubicD', 'sigShortCarrier', '_sigIsWifiMlo', '_sigEffectiveQuality',
   '_buildSigCarrierStripHtml', '_buildSigWaveCardHtml', '_buildSigIntfCardHtml', 'signalSheetHtml'
 ], {
@@ -135,6 +135,35 @@ for (const sinr_db of [undefined,null,'',false,NaN,2147483647,-26,51]) {
   assert.equal(view._sigNormPoint(sample,false,0).has_sinr,false);
 }
 assert.equal(view._sigNormPoint({ts:ref,sinr_db:0,has_sinr:true},false,0).has_sinr,true);
-assert.doesNotMatch(render({has_lte_sinr:false,lte_sinr_db:12}),/4G 锚点/);
-assert.match(render({has_lte_sinr:true,lte_sinr_db:0}),/4G 锚点[\s\S]*?SINR 0 dB/);
+assert.doesNotMatch(render({rat:'5G NSA',has_lte_sinr:false,lte_sinr_db:12}),/4G 锚点/);
+assert.match(render({rat:'5G NSA',display_rat:'5G-A',has_lte_sinr:true,lte_sinr_db:0}),/4G 锚点[\s\S]*?SINR 0 dB/);
 console.log('PASS 未知质量保持中性，非法 SINR 不制造零值曲线或 4G 锚点读数');
+
+// 同一份 LTE 读数在 4G 下也会出现在 lte_sinr_db，只有 NSA 才能作为锚点。
+for (const rat of ['4G LTE','5G SA','Unknown',undefined]) {
+  const sample = {rat,display_rat:rat==='4G LTE'?'4G+':undefined,
+    has_sinr:true,sinr_db:0,has_lte_sinr:true,lte_sinr_db:0};
+  assert.doesNotMatch(render(sample),/4G 锚点/);
+  assert.equal(readings(sample)[1][2],'0 dB');
+}
+assert.match(render({available:false,diagnosis_cn:'上网卡槽待确认，请等待网络稳定后刷新。'}),/上网卡槽待确认/);
+// 5G NSA 时顶层 PCI 是 NR 小区，LTE 主载波无标识时不能用它填空。
+const mixed = {rat:'5G NSA',display_rat:'5G-A',band:'B3',band_combo:'B3+n78',
+  pci:817,has_pci:true,arfcn:640128,has_lte_pci:true,lte_pci:17,
+  carriers:[{net_type:'LTE',is_primary:true,band:'B3',bw_mhz:20},
+    {net_type:'NR',is_primary:false,band:'n78',pci:817,arfcn:640128}]};
+const mixedHtml = render(mixed);
+const rows = mixedHtml.split('<details')[0].split('<div class="sg-link"');
+assert.equal(rows.length,3);
+assert.match(rows[1],/B3/);
+assert.doesNotMatch(rows[1],/PCI 817|ARFCN 640128/);
+assert.match(rows[2],/PCI 817.*ARFCN 640128/);
+assert.match(mixedHtml,/4G 锚点.*?PCI 17/);
+assert.doesNotMatch(render({...mixed,carriers:[{net_type:'LTE',is_primary:true,band:'B3',bw_mhz:20}]}).split('<details')[0],/PCI 817|ARFCN 640128/);
+assert.doesNotMatch(render({...mixed,pci:186,carriers:[]}).split('<details')[0],/PCI 186/);
+assert.match(render({...mixed,carriers:[{is_primary:true,net_type:'LTE',has_pci:true,band:'B3'}]}),/B3.*PCI 0/);
+assert.doesNotMatch(render({...mixed,carriers:[{is_primary:true,net_type:'LTE',pci:818,has_pci:true,band:'B3'}]}),/PCI 818/);
+assert.doesNotMatch(render({...mixed,has_lte_pci:false}),/PCI 17/);
+assert.equal(draw([point(5,1),{...point(0,10),has_pci:false}]).handoverCount,0);
+assert.equal(draw([point(5,1),point(0,2147483647)]).handoverCount,0);
+console.log('PASS 4G、5G SA 与未知制式不误报锚点，NSA 逐载波不借用 NR PCI、频点或无效读数');

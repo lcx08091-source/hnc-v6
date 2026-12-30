@@ -27,6 +27,9 @@ async function pollTest() {
   assert.equal(ctx.pollDelay(), 15000);
   S.refreshMode = 'balanced';
   assert.equal(ctx.pollDelay(), 250);
+  S.page = 'apps';
+  assert.equal(ctx.pollDelay(), 5000, '离开设备页后不沿用快轮询');
+  S.page = 'devices';
   S.connected = false;
   assert.equal(ctx.pollDelay(), 4000);
   S.connected = true;
@@ -118,6 +121,7 @@ async function eventStreamTest() {
   sources[0].changed();
   assert.equal(timer, 1);
   assert.ok(S.sse && S.devRefreshPending);
+  assert.equal(ctx.burstUntil, 0, '事件只触发即时补读，不能无条件连续加速');
   ctx.stopSSE();
   ctx.startSSE();
   sources[1].onopen();
@@ -126,6 +130,52 @@ async function eventStreamTest() {
   ctx.stopSSE();
   blocked = true; ctx.startSSE();
   assert.equal(sources.length, 2);
+}
+
+async function pendingEventTest() {
+  const S = { connected:true, booted:true, page:'devices', refreshMode:'balanced', devices:[], live:{online:0},
+    devLoaded:true, sig:'one', renderedDeviceShape:'before', vectorSyncState:'supported' };
+  const queued = [], paints = [];
+  let next = 'one', shape = 'after', source, complete;
+  class Source {
+    constructor() { source = this; }
+    addEventListener(type, handler) { this[type] = handler; }
+  }
+  const ctx = load(file('main'), ['pollOnce', 'pollDelay', 'startSSE'], {
+    S, api:{writeGen:0, writeInFlight:0}, document:{hidden:false}, reportsReady:false, num:Number,
+    shapeOf:()=>shape, tickN:0, pollBusy:false, burstUntil:0, hncControlBlocked:()=>false,
+    es:null, esRetryT:0, esBackoff:3000, EventSource:Source, KSU:false, clearTimeout:()=>{},
+    loadVectorSync:async()=>({live:{devices_sig:next},got:{devices:true}}),
+    loadDevices:()=>new Promise(resolve=>{complete=resolve;}),
+    renderDevList:()=>{paints.push(shape);S.renderedDeviceShape=shape;},
+    paintHero:()=>{}, drawSpark:()=>{}, paintFresh:()=>{}, patchRates:()=>{},
+    schedulePoll:ms=>queued.push(ms)
+  });
+  ctx.startSSE(); source.onopen(); source.changed({data:'{"reason":"connect"}'});
+  assert.deepEqual(queued,[0]);
+  ctx.pollOnce(); await settle();
+  source.changed({data:'{"reason":"devices"}'}); ctx.pollOnce();
+  complete(); await settle();
+  assert.equal(queued.at(-1),0,'完整读取期间的事件需优先补读');
+  assert.deepEqual(paints,['after'],'前一帧在后台变更，当前请求拿到同一值仍要修复旧行');
+  assert.equal(ctx.pollDelay(),15000,'连接事件和计数更新不追加快轮询');
+  ctx.pollOnce(); await settle(); complete(); await settle();
+  assert.equal(S.devRefreshPending,0);
+  assert.equal(queued.at(-1),undefined,'已消费的事件不重试');
+  assert.equal(paints.length,1);
+  next='two'; shape='new-mac';
+  ctx.pollOnce(); await settle(); complete(); await settle();
+  assert.equal(ctx.pollDelay(),250,'确认设备变化后才限时加速');
+  const burst = ctx.burstUntil;
+  ctx.burstUntil = burst - 1000;
+  source.changed({data:'{"reason":"devices"}'});
+  ctx.pollOnce(); await settle(); complete(); await settle();
+  assert.equal(ctx.burstUntil,burst-1000,'相同设备重复通知不续期');
+  S.refreshMode='powersave'; next='three'; shape='new-ip';
+  ctx.burstUntil = 0;
+  ctx.pollOnce(); await settle(); complete(); await settle();
+  assert.equal(ctx.burstUntil,0);
+  assert.deepEqual(paints,['after','new-mac','new-ip']);
 }
 
 async function recordTest() {
@@ -200,6 +250,12 @@ async function vectorPollTest() {
   assert.deepEqual(paints, ['fresh']);
   ctx.v6OnVisibility(false);
   assert.equal(timers.size, 0);
+  open = true;
+  S.hotspotRev = 1;
+  const pending = ctx.v6LoadCockpitAll();
+  S.hotspotRev = 2;
+  requests.slice(18).forEach(resolve => resolve('other-hotspot')); await pending;
+  assert.deepEqual(paints, ['fresh'], '切网时上个热点的在途优先策略不能重新生效');
 }
 
 async function expressWatchTest() {
@@ -280,5 +336,5 @@ async function hotspotWaitTest() {
   });
   assert.equal(await stale.loadLive(undefined,true),null,'代次失效不能回退到缓存活动状态');
 }
-pollTest().then(recoveryTest).then(eventStreamTest).then(recordTest).then(vectorPollTest).then(expressWatchTest).then(hotspotWaitTest).then(() => console.log('OK: 省电刷新、后台切换、断线与聚合回退、事件源回收、服务暂停、录制状态轮询、热点待机、优先规则有限复查、慢查询与强制回收'))
+pollTest().then(recoveryTest).then(eventStreamTest).then(pendingEventTest).then(recordTest).then(vectorPollTest).then(expressWatchTest).then(hotspotWaitTest).then(() => console.log('OK: 省电刷新、后台切换、断线与聚合回退、慢读取期间补读、事件源回收、服务暂停、录制状态轮询、热点待机、优先规则有限复查、慢查询与强制回收'))
   .catch(err => { console.error(err); process.exitCode = 1; });

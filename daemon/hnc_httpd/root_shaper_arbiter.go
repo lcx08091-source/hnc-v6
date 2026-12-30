@@ -44,8 +44,44 @@ const (
 	arbiterTuneDeadbandRatio = 0.02
 )
 
+// 只在提交与读回之间传递，不写入静态配置。idx 为 0 表示本次未参与，
+// -1 是发给兼容脚本、等待建树的正目标。复位与未参与即使都是 0 kbps 也不能混淆。
+type rootShaperSide struct {
+	idx   int
+	owned bool // 提交时已核对内核根，后验不能仅凭残留标记认领
+}
+type rootShaperScope struct {
+	recorded bool
+	down, up rootShaperSide
+}
+
+// 只作为需要核验复位的证据。标记本身不能授予写权限。
+func shaperResetMarker(dir, dev string, idx int) bool {
+	return matchesHTBMarker(dir, dev, idx, 0xffffffff) || dev != "ifb0" && matchesHTBMarker(dir, dev, idx, 1)
+}
+
+func captureShaperScope(dir, iface string, downIdx, down, up int) rootShaperScope {
+	h := getDPTierHooks()
+	side := func(dev string, idx, kbps int) rootShaperSide {
+		if idx <= 0 {
+			idx, _ = h.ifaceIndex(dev)
+		}
+		owned := idx > 0 && h.ownedRoot(dir, dev, idx)
+		if !owned && kbps <= 0 && !shaperResetMarker(dir, dev, idx) {
+			return rootShaperSide{}
+		}
+		if idx <= 0 {
+			idx = -1
+		}
+		return rootShaperSide{idx: idx, owned: owned}
+	}
+	return rootShaperScope{recorded: true, down: side(iface, downIdx, down), up: side("ifb0", 0, up)}
+}
+
 // ArbiterSnapshot 暴露给 /api/live 与 /api/vector_sync extensions.arbiter 的实时仲裁快照。
 type ArbiterSnapshot struct {
+	rootScope           rootShaperScope
+	upDeferred          bool     // 仅用于本轮核验。未下发的上行保留原目标，等待 IFB 恢复。
 	rootPrecise         bool     // 仅供此次下发后的根类核验，避免换档时拿新设置核对旧命令。
 	HotspotActive       bool     `json:"hotspot_active"`
 	HotspotIface        string   `json:"hotspot_iface,omitempty"`
@@ -115,6 +151,7 @@ type RootShaperArbiter struct {
 	lastSnap        ArbiterSnapshot
 	appliedActive   bool
 	appliedPrecise  bool
+	appliedScope    rootShaperScope
 	upDeferred      bool
 	appliedIface    string
 	appliedDownKbps int
@@ -548,6 +585,19 @@ func (a *RootShaperArbiter) SetStaticBaseline(now time.Time, iface string, enabl
 	return a.applyArbitratedState(snap, false, strictApply)
 }
 
+// 更新仲裁输入和展示值，本身不写内核。补偿无法核实时仅恢复原意图。
+func (a *RootShaperArbiter) setAutorateInputLocked(now time.Time, iface string, active bool, downMbps, upMbps float64) ArbiterSnapshot {
+	a.reloadStaticFromDiskLocked()
+	a.autorateExplicit = active && (downMbps > 0 || upMbps > 0)
+	a.autorateActive = a.autorateExplicit
+	if a.autorateActive {
+		a.autorateDown, a.autorateUp = downMbps, upMbps
+	} else {
+		a.autorateDown, a.autorateUp = 0, 0
+	}
+	return a.recomputeLocked(now, iface)
+}
+
 // UpdateAutorate 更新 5G Autorate 动态速率输入并仲裁下发。
 func (a *RootShaperArbiter) UpdateAutorate(now time.Time, iface string, active bool, downMbps, upMbps float64, strictApply bool) (ArbiterSnapshot, error) {
 	if a == nil {
@@ -556,17 +606,7 @@ func (a *RootShaperArbiter) UpdateAutorate(now time.Time, iface string, active b
 	release := a.beginUpdate()
 	defer release()
 	a.mu.Lock()
-	a.reloadStaticFromDiskLocked()
-	a.autorateExplicit = active && (downMbps > 0 || upMbps > 0)
-	a.autorateActive = a.autorateExplicit
-	if a.autorateActive {
-		a.autorateDown = downMbps
-		a.autorateUp = upMbps
-	} else {
-		a.autorateDown = 0
-		a.autorateUp = 0
-	}
-	snap := a.recomputeLocked(now, iface)
+	snap := a.setAutorateInputLocked(now, iface, active, downMbps, upMbps)
 	a.mu.Unlock()
 
 	err := a.applyArbitratedState(snap, false, strictApply)
@@ -661,6 +701,7 @@ func (a *RootShaperArbiter) ResetForHotspotOff(now time.Time) {
 	a.autorateUp = 0
 	a.appliedActive = false
 	a.appliedPrecise = false
+	a.appliedScope = rootShaperScope{}
 	a.upDeferred = false
 	a.appliedIface = ""
 	a.appliedDownKbps = 0
@@ -737,6 +778,8 @@ func (a *RootShaperArbiter) ReplayAfterRestoreErr(now time.Time, iface string) (
 		}
 		a.mu.Lock()
 		snap.rootPrecise = a.appliedPrecise
+		snap.rootScope = a.appliedScope
+		snap.upDeferred = a.upDeferred
 		a.mu.Unlock()
 	}
 	return snap, nil
@@ -812,10 +855,14 @@ func (a *RootShaperArbiter) applyArbitratedState(snap ArbiterSnapshot, force boo
 	}
 
 	var applyErr error
+	var scope rootShaperScope
 	if hook != nil {
+		if hncDir != "" {
+			scope = captureShaperScope(hncDir, iface, 0, snap.EffectiveDownKbps, snap.EffectiveUpKbps)
+		}
 		applyErr = hook(iface, wantActive, snap.EffectiveDownKbps, snap.EffectiveUpKbps, prevActive)
 	} else if hncDir != "" {
-		applyErr = executeRootShaperDataplane(hncDir, iface, wantActive, snap.EffectiveDownKbps, snap.EffectiveUpKbps, prevActive, strictInitial || force)
+		applyErr = executeRootShaperDataplane(hncDir, iface, wantActive, snap.EffectiveDownKbps, snap.EffectiveUpKbps, prevActive, strictInitial || force, &scope)
 		if errors.Is(applyErr, errRootUploadDeferred) {
 			deferred = true
 			snap.EffectiveUpKbps = 0
@@ -844,6 +891,7 @@ func (a *RootShaperArbiter) applyArbitratedState(snap ArbiterSnapshot, force boo
 	a.mu.Lock()
 	a.appliedActive = wantActive
 	a.appliedPrecise = snap.rootPrecise
+	a.appliedScope = scope
 	a.upDeferred = deferred
 	if wantActive {
 		a.appliedIface = iface
@@ -888,7 +936,7 @@ func noteShaperState(hncDir, iface, backend, status string, downKbps, upKbps int
 	})
 }
 
-func executeRootShaperDataplane(hncDir, iface string, active bool, downKbps, upKbps int, prevActive, preferFullSetup bool) error {
+func executeRootShaperDataplane(hncDir, iface string, active bool, downKbps, upKbps int, prevActive, preferFullSetup bool, receipt ...*rootShaperScope) error {
 	if !isValidHotspotIfaceName(iface) || globalShaperIface(hncDir) != iface {
 		return errors.New("热点已关闭或网卡已变化，跳过旧接口")
 	}
@@ -903,12 +951,16 @@ func executeRootShaperDataplane(hncDir, iface string, active bool, downKbps, upK
 	if useNativeDataplane(hncDir) {
 		var err error
 		if !active {
-			err = ResetGlobalShaperNative(hncDir)
+			err = resetGlobalShaperOnActor(DefaultDataplaneActor(), hncDir, receipt...)
 		} else {
-			err = TuneGlobalShaperNative(hncDir, downKbps, upKbps)
+			err = tuneGlobalShaperOnActor(DefaultDataplaneActor(), hncDir, downKbps, upKbps, receipt...)
 		}
 		if err == nil {
 			return nil
+		}
+		if errors.Is(err, errHTBIncompleteRollback) {
+			// 不确定是否已恢复，不能让兼容脚本覆盖其他写者。由请求方报告补偿失败。
+			return err
 		}
 		if errors.Is(err, errGlobalShaperNeedIFBInit) {
 			needSetup = true
@@ -927,8 +979,22 @@ func executeRootShaperDataplane(hncDir, iface string, active bool, downKbps, upK
 	} else if needSetup {
 		args = []string{"global_shaper", iface, "on", down, up}
 	}
+	if len(receipt) > 0 && receipt[0] != nil {
+		*receipt[0] = captureShaperScope(hncDir, iface, 0, downKbps, upKbps)
+	}
 	rc, out := runBin(hncDir, "tc_manager.sh", args...)
-	if rc == 8 && downKbps > 0 && upKbps > 0 && strings.Contains(out, "GLOBAL_SHAPER=down_only") {
+	hasReceipt := func(want string) bool {
+		for line := range strings.SplitSeq(out, "\n") {
+			if strings.TrimSuffix(line, "\r") == want {
+				return true
+			}
+		}
+		return false
+	}
+	if rc != 0 && hasReceipt("GLOBAL_SHAPER=rollback_failed") {
+		return errors.Join(errHTBIncompleteRollback, fmt.Errorf("%s rc=%d: %s", args[0], rc, strings.TrimSpace(out)))
+	}
+	if rc == 8 && downKbps > 0 && upKbps > 0 && hasReceipt("GLOBAL_SHAPER=down_only") {
 		noteShaperState(hncDir, iface, "tc_shell", actionStatusPartial, downKbps, 0)
 		return errRootUploadDeferred
 	}

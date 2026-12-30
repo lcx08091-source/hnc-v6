@@ -901,7 +901,6 @@ func ensureDaemonRunning(d daemonSpec) {
 		}
 	}
 
-	dnsRemoved := false
 	if alivePid > 0 {
 		ensureDaemonProtectedOnce(alivePid)
 		if d.name != "hnc_httpd" {
@@ -914,7 +913,6 @@ func ensureDaemonRunning(d daemonSpec) {
 		logf("WARN: hnc_httpd pid=%d frozen/unresponsive (%s); removing dns_takeover before restart", alivePid, reason)
 		// 先跑 ./bin/dns_takeover.sh remove 解除 DNS 劫持保热点不断网, 再解冻并重拉 hnc_httpd
 		dnsTakeoverRemoveFn()
-		dnsRemoved = true
 		if daemonPidAlive(alivePid, d.name, expectedName) {
 			protectDaemonProcessFn(alivePid)
 			terminateFrozenDaemonFn(alivePid)
@@ -927,8 +925,15 @@ func ensureDaemonRunning(d daemonSpec) {
 		forgetProtectedPID(alivePid)
 		clearOwnedPID(watchPidFile, alivePid)
 		httpdUnresponsiveStreak = 0
+	} else if d.name == "hnc_httpd" && !watchdogShouldStop() {
+		// 转发器已退出，先恢复系统 DNS。缺少程序或处于重启冷却时也不能
+		// 继续把设备查询导向已停止的监听端口。
+		dnsTakeoverRemoveFn()
 	}
 
+	if watchdogShouldStop() {
+		return
+	}
 	if _, err := os.Stat(launcher); err != nil {
 		return
 	}
@@ -936,13 +941,6 @@ func ensureDaemonRunning(d daemonSpec) {
 		return
 	}
 
-	if d.name == "hnc_httpd" && !dnsRemoved {
-		dnsTakeoverRemoveFn()
-	}
-
-	if watchdogShouldStop() {
-		return
-	}
 	logf("%s: process gone, launching %s", d.name, launcher)
 	if err := spawnDaemonFn(launcher, launcherArgs, d.logFile, watchPidFile); err != nil {
 		logf("%s: launch failed: %v", d.name, err)

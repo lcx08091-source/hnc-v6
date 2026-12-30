@@ -389,6 +389,7 @@ type offloadResp struct {
 	SampleReason    string         `json:"sample_reason"`
 	iface           string
 	ifindex         int
+	binding         os.FileInfo
 	checkedAt       time.Time
 }
 
@@ -420,23 +421,28 @@ func applyMtkNoKnobHint(resp *offloadResp, guard map[string]any) {
 }
 
 func (s *server) runOffloadCheck() {
-	iface, down := offloadBinding(s.hncDir)
-	g := readOffloadGuard(s.hncDir)
+	iface, down, binding := offloadBindingSnapshot(s.hncDir)
+	g := readOffloadGuardForState(s.hncDir, binding)
+	idx := offloadIfindex(iface)
 	cached := offloadResp{Detail: "UNKNOWN", SampleReason: "probe_failed", iface: iface}
 	switch {
 	case down:
 		cached.Detail = "NOHOTSPOT"
 		cached.SampleReason = "no_hotspot"
-	case offloadFresh(g, iface, down, offloadSampleTTL):
+	case offloadFreshAtIndex(g, iface, down, offloadSampleTTL, time.Now(), func(string) int { return idx }):
 		cached = offloadFromGuard(g)
 	default:
+		// 独立采样需要数秒，热点同名重建后不能把上一个接口的读数交给新接口。
 		rc, out := runBin(s.hncDir, "check_offload.sh", "--json")
 		var sample struct {
 			State     string `json:"state"`
 			Available bool   `json:"available"`
 			Reason    string `json:"reason_code"`
 		}
-		if rc == 0 && json.Unmarshal([]byte(out), &sample) == nil {
+		if current, stopped, after := offloadBindingSnapshot(s.hncDir); stopped || current != iface ||
+			!sameStatusFile(binding, after) || offloadIfindex(current) != idx {
+			cached = offloadResp{Detail: "PENDING", SampleReason: "not_sampled", iface: current}
+		} else if rc == 0 && json.Unmarshal([]byte(out), &sample) == nil {
 			switch sample.State {
 			case "ACTIVE", "IDLE", "CAPABLE", "NOMAP", "UNKNOWN":
 				cached.Detail = sample.State
@@ -449,6 +455,8 @@ func (s *server) runOffloadCheck() {
 	if cached.checkedAt.IsZero() {
 		cached.checkedAt = time.Now()
 	}
+	cached.binding = binding
+	cached.ifindex = idx
 	s.offloadMu.Lock()
 	s.offloadCache = cached
 	s.offloadReady = true
@@ -475,17 +483,23 @@ func (s *server) apiOffloadStatus(w http.ResponseWriter, r *http.Request) {
 	ready := s.offloadReady
 	resp := s.offloadCache
 	s.offloadMu.RUnlock()
-	iface, down := offloadBinding(s.hncDir)
-	g := readOffloadGuard(s.hncDir)
-	age := time.Since(resp.checkedAt)
-	changed := resp.ifindex > 0 && (!isValidHotspotIfaceName(iface) || sysIfindex(iface) != resp.ifindex)
+	iface, down, binding := offloadBindingSnapshot(s.hncDir)
+	g := readOffloadGuardForState(s.hncDir, binding)
+	now := time.Now()
+	age := now.Sub(resp.checkedAt)
+	// 缓存和守护样本共用同一次接口查询，sysfs 受限时仍可通过 RTNL 核对。
+	idx := 0
+	if resp.ifindex > 0 || g["ifindex"] != nil {
+		idx = offloadIfindex(iface)
+	}
+	changed := !sameStatusFile(resp.binding, binding) || (resp.ifindex > 0 && idx != resp.ifindex)
 	if !ready || changed || age > offloadSampleTTL || age < -5*time.Second || iface != resp.iface {
 		resp = offloadResp{Detail: "PENDING", SampleReason: "not_sampled"}
 	}
 	if down {
 		resp = offloadResp{Detail: "NOHOTSPOT", SampleReason: "no_hotspot"}
 	}
-	if offloadFresh(g, iface, down, offloadSampleTTL) {
+	if offloadFreshAtIndex(g, iface, down, offloadSampleTTL, now, func(string) int { return idx }) {
 		latest := offloadFromGuard(g)
 		if !down && (resp.checkedAt.IsZero() || latest.checkedAt.Unix() >= resp.checkedAt.Unix()) {
 			resp = latest

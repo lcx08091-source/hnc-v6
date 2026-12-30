@@ -31,6 +31,11 @@ type expressSide struct {
 	generation dpTierSignature
 }
 
+// 默认类只有等额和 512 bit/s 共享保底两种约定，其他拆分可能属于外部策略。
+func (s v6SpecialState) unknownDefaultSplit() bool {
+	return s.def.RateBps != s.def.CeilBps && (s.def.RateBps != htbSharedRate || s.def.CeilBps <= htbSharedRate)
+}
+
 func expressSlotCanMigrate(dir, iface string, idx int) bool {
 	// 旧类 1:10 与设备编号重叠。配置或标识不可读时绝不执行旧类删除。
 	if _, e := os.Lstat(filepath.Join(dir, "run", fmt.Sprintf("tc_class_owned_%s.%d.10", iface, idx))); !os.IsNotExist(e) {
@@ -79,9 +84,16 @@ func newExpressSide(dir, iface string, idx, fd int, up, enable bool, mark, mask 
 	if root < 125 || root/125 > 1<<31-1 || st.root.RateBps == 0 || st.root.RateBps > root || st.def.RateBps == 0 || st.def.RateBps > st.def.CeilBps {
 		return expressSide{}, fmt.Errorf("护航根速率不可用: %s", iface)
 	}
+	if st.unknownDefaultSplit() && (enable || !st.target.absent() || !st.legacy.absent()) {
+		return expressSide{}, fmt.Errorf("护航无法核实默认类保底: %s", iface)
+	}
 	bg := root
 	if enable && bgKbps > 0 && kbpsToBytesPerSec(bgKbps) < root {
 		bg = kbpsToBytesPerSec(bgKbps)
+	} else if !enable && htbSharedDefault(st.def) {
+		// 撤护航并不撤总控。把背景上限归还给默认类，后续调高或撤销
+		// 总控时不会留下旧根的 1M/10M 上限。
+		bg = DefaultHTBRootRateBps
 	}
 	return expressSide{iface, idx, up, enable, root, bg, spec, st, generation}, nil
 }
@@ -93,15 +105,30 @@ func (side expressSide) satisfied(st v6SpecialState) bool {
 	if !side.enable && side.before.target.absent() && side.before.legacy.absent() {
 		return st.target.absent() && st.def.CeilBps == side.before.def.CeilBps && st.def.RateBps == side.before.def.RateBps
 	}
-	if !limitRateMatch(st.def.CeilBps, side.bg) || !limitRateMatch(st.def.RateBps, side.bg) {
+	if !limitRateMatch(st.def.CeilBps, side.bg) {
+		return false
+	}
+	shared := htbSharedDefault(side.before.def)
+	if shared {
+		prio := uint32(3)
+		if side.enable {
+			prio = 7
+		}
+		if st.def.RateBps != htbSharedRate || st.def.Prio != prio {
+			return false
+		}
+	} else if !limitRateMatch(st.def.RateBps, side.bg) {
 		return false
 	}
 	if !side.enable {
 		return st.target.absent()
 	}
 	s := st.target
-	rate := min(side.root, max(side.root/4, uint64(2500000)))
-	return !s.oldMask() && s.class.HandleRaw == side.spec.classID && s.class.Prio == 0 && limitRateMatch(s.class.RateBps, rate) &&
+	rateOK := s.class.RateBps == htbSharedRate
+	if !shared {
+		rateOK = limitRateMatch(s.class.RateBps, htbExpressGuarantee(side.root))
+	}
+	return !s.oldMask() && s.class.HandleRaw == side.spec.classID && s.class.Prio == 0 && rateOK &&
 		limitRateMatch(s.class.CeilBps, side.root) && s.leafHandle == side.spec.leafHandle && s.leafKind != "" &&
 		(s.all || s.ipv4 && s.ipv6)
 }
@@ -158,19 +185,32 @@ func (side expressSide) plan(dir string, fd int, tick float64) ([][]byte, []stri
 		return nil, nil
 	}
 	var c expressChange
+	shared := htbSharedDefault(side.before.def)
 	if !side.enable {
 		// 若先拆完签名，最后一步复位失败后下一轮就无从判断背景限速属于谁。
-		// 恢复到刚核实的本端根速率。失败立即停止，保留可供重试的归属。
-		reset := buildVectorExpressRemoveBatch(side.idx, side.up, side.root, side.spec.mark, side.spec.mask, tick)
-		c.add(reset[len(reset)-1], fmt.Sprintf("class replace dev %s parent 1:1 classid 1:9999 htb rate %dkbit ceil %dkbit prio 7", side.iface, side.bg/125, side.bg/125))
+		// 共享模式保留低保底和普通设备优先级。失败立即停止，保留可供重试的归属。
+		reset := buildVectorExpressRemoveBatch(side.idx, side.up, side.root, side.spec.mark, side.spec.mask, tick, shared)
+		prio := 0
+		if shared {
+			prio = 3
+		}
+		line := fmt.Sprintf("class replace dev %s parent 1:1 classid 1:9999 htb rate %dkbit ceil %dkbit prio %d", side.iface, side.bg/125, side.bg/125, prio)
+		if shared {
+			line = sharedSpecialClassLine(line)
+		}
+		c.add(reset[len(reset)-1], line)
 		c.teardown(side, true)
 		c.teardown(side, false)
 		return c.msgs, c.lines
 	}
 	p := side.before.target
-	b := buildVectorExpressUpsertBatch(side.idx, side.up, side.root, side.bg, side.spec.mark, side.spec.mask, tick)
+	b := buildVectorExpressUpsertBatch(side.idx, side.up, side.root, side.bg, side.spec.mark, side.spec.mask, tick, shared)
 	rate, bg := int(side.root/125), int(side.bg/125)
 	next := buildTier3VectorExpressBatchLinesWithCaps(dir, side.iface, false, true, false, false, side.spec.mark, side.spec.mask, bg, rate, 0)
+	if shared {
+		next[0] = sharedSpecialClassLine(next[0])
+		next[4] = sharedSpecialClassLine(next[4])
+	}
 	if side.up {
 		next[1] = strings.Replace(next[1], "handle 8010:", "handle 8110:", 1)
 	}

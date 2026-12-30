@@ -1,7 +1,7 @@
 id=hotspot_net_ctl
 name=Hotspot Network Control (HNC)
-version=v6.5.0-rc.1
-versionCode=6049301
+version=v6.5.0-rc.2
+versionCode=6049302
 author=HNC Team
-description=HNC v6.5.0-rc.1 · Dev 候选版。可核对双向限速与队列增量，查看 QUIC 握手和共享状态。修复首页速率与设备换址问题。升级前请备份配置并保留原包。
+description=HNC v6.5.0-rc.2 · Dev 候选版。修复全局与设备限速叠加、告警误读和采集等待提示。设置中可查看本机能力并重新检测。先备份配置，保留原架构安装包。
 updateJson=https://raw.githubusercontent.com/lcx08091-source/hnc-v6/main/update.json

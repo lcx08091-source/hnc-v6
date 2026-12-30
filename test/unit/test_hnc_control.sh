@@ -432,3 +432,35 @@ else
     test_fail "共享队列误删或漏删，缺少分类器时保护状态=$protected"
 fi
 mock_teardown
+
+test_start "管理器唤醒只恢复已启用的服务，超时不打开未就绪面板"
+control_env
+current="$HNC_DIR/modules/hotspot_net_ctl"
+staged="$HNC_DIR/modules_update/hotspot_net_ctl"
+for entry in "$current" "$staged"; do
+    mkdir -p "$entry"
+    cp "$HNC_REPO_ROOT/action.sh" "$HNC_DIR/service.sh" "$entry/"
+done
+# 仅加快轮询等待。服务入口写出的 PID 不存在，必须始终判定尚未就绪。
+printf '#!%s\nexit 0\n' "$HNC_TEST_SH" > "$MOCK_BIN_DIR/usleep"
+printf '#!%s\necho opened >> "$HNC_DIR/opened"\n' "$HNC_TEST_SH" > "$MOCK_BIN_DIR/am"
+chmod +x "$MOCK_BIN_DIR/usleep" "$MOCK_BIN_DIR/am"
+echo 'echo opened >> "$HNC_DIR/opened"' > "$HNC_DIR/bin/pair_gen.sh"
+if ! sh "$staged/action.sh" > "$HNC_DIR/result" && grep -q '待安装' "$HNC_DIR/result" &&
+    touch "$current/disable" && ! sh "$current/action.sh" > "$HNC_DIR/result" &&
+    grep -q '未启用' "$HNC_DIR/result" &&
+    mv "$current/disable" "$current/remove" && ! sh "$current/action.sh" > "$HNC_DIR/result" &&
+    grep -q '未启用' "$HNC_DIR/result" && [ ! -e "$HNC_DIR/starts" ] &&
+    rm "$current/remove" && ! sh "$current/action.sh" > "$HNC_DIR/result" &&
+    grep -q '尚未就绪' "$HNC_DIR/result" && [ ! -e "$HNC_DIR/opened" ]; then
+    n=0
+    while [ ! -s "$HNC_DIR/starts" ] && [ "$n" -lt 20 ]; do
+        sleep 0.1
+        n=$((n+1))
+    done
+    if [ "$(cat "$HNC_DIR/starts" 2>/dev/null)" = start ]; then test_pass
+    else test_fail "管理器唤醒未使用手动恢复模式"; fi
+else
+    test_fail "未区分禁用、待安装或未就绪"
+fi
+mock_teardown

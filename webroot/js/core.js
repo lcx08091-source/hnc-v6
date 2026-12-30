@@ -1188,7 +1188,7 @@ var DEFAULT_TEMPLATES = [
 ];
 var S = {
   page: 'devices', connected: false, booted: false, bootErr: '',
-  live: null, lastOk: 0, sig: '', hotspot: { active: null, iface: '', ip: '' },
+  live: null, lastOk: 0, sig: '', hotspot: { active: null, iface: '', ip: '', ifindex: 0 },
   devices: [], devLoaded: false, devicesStale: false, rulesStale: false, fullDevicesAt: 0, devRetryAt: 0,
   cfg: {}, caps: {}, capsLoaded: false,
   offload: { active: false, detail: '' }, alerts: { unread: 0, list: [] },
@@ -1219,9 +1219,19 @@ function saveFolds(k) {
 if (['realtime', 'balanced', 'powersave'].indexOf(S.refreshMode) < 0) S.refreshMode = 'balanced';
 
 /* ═════════════════════ 能力 ═════════════════════ */
+function hotspotStatusUnknown() {
+  return S.hotspot.active !== true && (S.hotspot.active !== false || !!(S.live && S.live.hotspot_state_available === false));
+}
+// 未确认时仍可向服务端提交，让当前接口的实际回执裁决。展示支持情况必须看明确的布尔值。
 function cap(k) {
-  var c = S.caps, iface = S.hotspot && S.hotspot.iface;
-  if (!c || (c.schema === 2 && iface && c.probe_iface !== iface)) return undefined;
+  var c = S.caps, hs = S.hotspot || {};
+  if (!c || (c.probe_complete === false && k !== 'probe_complete')) return undefined;
+  if (c.schema === 2) {
+    if (hs.active === false || !hs.iface || c.probe_iface !== hs.iface || c.qdisc_probe === 'pending' || c.qdisc_probe === 'failed') return undefined;
+    if (hs.ifindex > 0 && c.probe_ifindex !== hs.ifindex) return undefined;
+    if (c.generated_at != null && (!Number.isInteger(c.generated_at) ||
+        c.generated_at > Date.now() / 1000 + 5 || Date.now() / 1000 - c.generated_at >= 21600)) return undefined;
+  }
   return c[k];
 }
 function htbOk() { return cap('tc_htb') !== false; }
@@ -1229,32 +1239,36 @@ function netemOk() { return htbOk() && cap('tc_netem') !== false; }
 function upOk() { return htbOk() && (cap('uplink_supported') !== false || cap('uplink_police_supported') === true); }
 function qosFallback() { return cap('qos_fallback_required') === true || /root_htb|htb_root/.test(String(cap('downlink_mode') || '')) || S.cfg.qos_fallback === true; }
 var QD_T = { cake: 'CAKE', fq_codel: 'fq_codel', fq: 'fq', sfq: 'sfq', pfifo: 'pfifo' };
-function qdChosen() { return S.qcaps && S.qcaps.chosen ? String(S.qcaps.chosen) : ''; }
-function sqmLabel() { var c = qdChosen(); if (c) return QD_T[c] || c; return cap('tc_cake') === true ? 'CAKE' : cap('tc_fq_codel') === true ? 'fq_codel' : 'sfq'; }
-/* 低延迟开关实际用哪个队列(qdisc_caps.sh 实测; 没有实测结果时按旧能力位猜) */
-function qdiscNote() {
-  var c = qdChosen();
-  if (!c) return S.qcaps ? '内核没有测到可用的低延迟队列，效果有限' : '使用 ' + sqmLabel();
-  if (c === 'cake' || c === 'fq_codel') return '使用 ' + QD_T[c];
-  if (c === 'pfifo') return '内核无 cake / fq_codel / sfq，只有 pfifo，效果有限';
-  return '内核无 cake/fq_codel，使用 ' + (QD_T[c] || c);
+// 队列探测中断会保留上次文件。即使基础能力有效，也要核对本轮探测结果。
+function currentQdiscCaps() {
+  var c = S.caps || {}, q = S.qcaps;
+  if (!q || !Array.isArray(q.available) || q.available.some(function (k) { return !Object.prototype.hasOwnProperty.call(QD_T, k); }) ||
+      (q.available.length ? q.available.indexOf(q.chosen) < 0 : q.chosen !== '')) return null;
+  if ((c.probe_id || '') !== (q.probe_id || '')) return null;
+  if (c.schema === 2 && (cap('qdisc_probe') !== 'done' || q.chosen !== c.qdisc_lowlat_chosen)) return null;
+  return q;
 }
+function qdChosen() { var q = currentQdiscCaps(); return q ? q.chosen : ''; }
 var IFM_T = { override: '手动指定', tethering: '系统共享服务', tetherctrl: 'tetherctrl 转发表', wifi_softap: 'WiFi 热点服务', scan: '接口扫描（兜底）', none: '未识别' };
 function offloadGuardTakenOver(og) {
-  var g = og || (S.offload && S.offload.guard) || (S.cfg && S.cfg.offload_guard);
-  if (!g || g.stale === true || g.mode === 'off' || g.hwnat === 'detected_no_knob' || g.hwnat === 'failed' ||
+  var o = S.offload || {}, g = og || o.guard || (!o.unavailable && S.cfg && S.cfg.offload_guard);
+  if (!g || g.stale === true || g.generation_current === false || (g.iface && S.hotspot.iface && g.iface !== S.hotspot.iface) ||
+      g.mode === 'off' || g.hwnat === 'detected_no_knob' || g.hwnat === 'failed' ||
       g.clsact === 'degraded' || g.clsact === 'failed') return false;
   // 挂载 clsact、写入系统偏好、清零映射都不能单独证明已切换转发路径。
   return (g.fallback_active === true && g.hwnat !== 'already_disabled') || g.slowpath === 'ok' || g.slowpath_active === true ||
     g.hwnat === 'disabled' || g.hwnat === 'suppressed';
 }
 function applyOffloadStatus(o) {
-  if (!o || typeof o !== 'object') {
+  var guard = o && (o.offload_guard || o.guard) || {};
+  var iface = S.hotspot && S.hotspot.iface;
+  if (!o || typeof o !== 'object' || guard.stale === true || guard.generation_current === false ||
+      (iface && guard.iface && guard.iface !== iface) ||
+      (S.hotspot && S.hotspot.ifindex > 0 && guard.ifindex > 0 && guard.ifindex !== S.hotspot.ifindex) ||
+      (S.hotspot && S.hotspot.active === true && (o.detail || guard.offload_state) === 'NOHOTSPOT')) {
     S.offload = { active: false, detail: 'UNKNOWN', hint: '状态读取失败，等待重新检测', guard: null, unavailable: true };
     return;
   }
-  var guard = o.offload_guard || o.guard || {};
-  if (guard.stale === true) guard = {};
   if (typeof o.sample_available === 'boolean') guard = Object.assign({}, guard, { sample_available: o.sample_available, sample_reason: o.sample_reason });
   if (!guard.hwnat && o.hwnat) guard = Object.assign({}, guard, { hwnat: o.hwnat });
   var detail = o.detail || guard.offload_state || 'UNKNOWN';
@@ -1264,9 +1278,10 @@ function applyOffloadStatus(o) {
   };
 }
 function hasActiveControlPolicy(cfg) {
-  var c = cfg || S.cfg || {};
-  var og = (S.offload && S.offload.guard) || c.offload_guard || null;
-  if (og && (og.policy_active === true || og.has_active_policy === true)) return true;
+  var c = cfg || S.cfg || {}, o = S.offload || {};
+  var og = o.guard || (!o.unavailable && c.offload_guard);
+  if (og && !og.stale && og.generation_current !== false && (!og.iface || og.iface === S.hotspot.iface) &&
+      (og.policy_active === true || og.has_active_policy === true)) return true;
   if (c.global_shaper_enabled === true || (c.autorate && c.autorate.enabled === true) || c.quic_block === true || c.client_isolation_enabled === true || c.whitelist_mode === true || c.whitelist_enabled === true) return true;
   if (Array.isArray(c.blacklist) && c.blacklist.length > 0) return true;
   if ((S.appLimits || []).length > 0) return true;
@@ -1278,9 +1293,12 @@ function hasActiveControlPolicy(cfg) {
 }
 function offloadPresentation() {
   var o = S.offload || {}, c = S.cfg || {}, g = o.guard || (!o.unavailable && c.offload_guard) || {};
-  if (g.stale === true) g = {};
+  if (S.hotspot.active !== true && S.live && S.live.hotspot_state_available === false) {
+    return { label: '热点状态待确认', hint: '暂时无法读取热点状态，请稍后刷新', warning: false, idle: false, taken: false, key: 'unavailable' };
+  }
+  if (g.stale === true || g.generation_current === false || (g.iface && S.hotspot.iface && g.iface !== S.hotspot.iface)) { g = {}; o = {}; }
   var state = o.detail || g.offload_state || 'UNKNOWN';
-  var idle = S.hotspot.active === false || state === 'NOHOTSPOT';
+  var idle = S.hotspot.active === false || (state === 'NOHOTSPOT' && S.hotspot.active !== true);
   var degraded = g.hwnat === 'detected_no_knob' || g.hwnat === 'failed' || g.clsact === 'degraded' || g.clsact === 'failed';
   var active = o.active === true && state === 'ACTIVE' && g.sample_available !== false;
   var taken = !idle && !degraded && c.clsact_bpf_mode !== 'off' && offloadGuardTakenOver(g);
@@ -1288,13 +1306,13 @@ function offloadPresentation() {
   var label = idle ? '热点未开启 · 待机' : degraded ? '硬件加速控制受限' :
     active ? '采样发现硬件转发' : taken ? '已报告慢路径或硬件开关介入' :
     g.hwnat === 'already_disabled' ? '硬件开关原已关闭' :
-    state === 'PENDING' ? '等待检测' : state === 'IDLE' ? '采样未见活跃转发' :
+    state === 'PENDING' ? '等待检测' : state === 'IDLE' && g.sample_available !== false ? '采样未见活跃转发' :
     state === 'NOMAP' ? '未发现系统加速映射' : '硬件转发状态未确认';
   var hint = idle ? '' : o.hint || (degraded ? '缺少可用控制开关或挂载受限，请核对实际限速' :
     active ? '硬件转发可能绕过队列，请产生流量后重新核验' :
     unobserved ? '未取得有效计数样本，不能判断是否绕过队列' : '');
   var warning = !idle && (degraded || active || o.unavailable || !!o.hint || g.bypass_detected === true);
-  return { label: label, hint: hint, warning: !!warning, idle: idle, taken: taken, key: [state, g.hwnat, g.clsact, hint].join('|') };
+  return { label: label, hint: hint, warning: !!warning, idle: idle, taken: taken, key: [S.hotspot.iface, S.hotspotRev, state, g.hwnat, g.clsact, hint].join('|') };
 }
 function offloadRisk() {
   return hasActiveControlPolicy() && offloadPresentation().warning;
@@ -1420,6 +1438,11 @@ function resetConnectionReads(mac, switched) {
   // 名册或单机变化只影响连接读取。热点切换还须隔离旧接口上的在途响应。
   if (switched) {
     S.hotspotRev = (S.hotspotRev || 0) + 1;
+    S.caps = {}; S.qcaps = null; S.capsLoaded = false; S.capsReason = ''; S.capsCheckAt = 0; S.capsRetry = false;
+    S.offload = { active: false, detail: 'PENDING', guard: {} };
+    S.clsact = S.guardModeNotice = null;
+    if (typeof v6ResetHotspotReadings === 'function') v6ResetHotspotReadings();
+    if (typeof syncHotspotEvidence === 'function') syncHotspotEvidence(true);
     if (typeof closeScalpelDrawer === 'function' && V6.scalpel.open && V6.scalpel.scopeDomain !== 'host') closeScalpelDrawer();
   }
   // 详情页清理按钮绑定打开时的地址。换网或设备失联时连同轮询一起收回。
@@ -1439,9 +1462,17 @@ function resetConnectionReads(mac, switched) {
     if (typeof connReads !== 'undefined') connReads = Object.create(null);
   }
 }
-function hotspotChanged(active, iface, ip) {
-  return (typeof active === 'boolean' && active !== S.hotspot.active) ||
-    (iface && S.hotspot.iface && iface !== S.hotspot.iface) || (ip && S.hotspot.ip && ip !== S.hotspot.ip);
+// 热点可能在两帧之间重开并复用名称和网关地址。汇总和完整列表共用最后一次确认的接口索引。
+function hotspotChanged(active, iface, ip, ifindex) {
+  var hs = S.hotspot;
+  var index = hs.active === true && Number.isSafeInteger(ifindex) && ifindex > 0 ? ifindex : 0;
+  var prior = hs.ifindex || (S.caps && S.caps.probe_iface === iface && S.caps.probe_ifindex);
+  var changed = (typeof active === 'boolean' && active !== hs.active) ||
+    (iface && hs.iface && iface !== hs.iface) || (ip && hs.ip && ip !== hs.ip) ||
+    (index > 0 && prior > 0 && index !== prior);
+  // 旧版后端可能只有一个接口带索引，缺字段本身不表示切网。
+  if (index || changed || hs.active === false) hs.ifindex = index;
+  return changed;
 }
 function mapDevice(d) {
   var mac = String(d.mac || '').toLowerCase();
@@ -1501,7 +1532,8 @@ function mapDevice(d) {
   if (o.online) { o.rx = num(d.rx_bps, null, 0); o.tx = num(d.tx_bps, null, 0); }
   else clearDeviceActivity(o);
   o.hasDelay = o.delay > 0 || o.jitter > 0 || o.loss > 0;
-  o.hasRule = o.limitOn || o.limitPending || o.hasDelay || o.delayPending || o.blocked || o.sqm || o.wl || !!o.quota || !!o.sched;
+  o.hasRule = o.limitOn || o.limitPending || o.hasDelay || o.delayPending || o.blocked || o.sqm || o.wl ||
+    !!o.quota || !!o.sched || o.appQos || o.atl.length > 0 || o.cblocks.length > 0;
   o.icon = devIcon(o);
   return o;
 }
@@ -1539,9 +1571,13 @@ var statusReadSeq = 0, deviceRead;
 function statusReader(guardGen, options) {
   var writes = options && options.writes || api;
   var id = ++statusReadSeq, gen = guardGen == null ? writes.writeGen : guardGen, session = S.dpiSession || 0;
+  var hotspotRev = S.hotspotRev;
   return function (area, checkOnly) {
     if (session !== (S.dpiSession || 0)) return false;
     if (typeof hncControlBlocked === 'function' && hncControlBlocked()) return false;
+    // 只有发现切网的同一帧实时响应可以携带新热点的能力与转发证据。
+    if (hotspotRev !== S.hotspotRev && S.liveReadSeq !== id &&
+        (area === 'liveReadSeq' || area === 'vectorReadSeq' || area === 'devicesReadSeq' || area === 'capsReadSeq' || area === 'offloadReadSeq')) return false;
     // 身份、能力等独立信息可在操作期间到达，仍必须属于当前连接和最新一轮读取。
     if (!(options && options.duringWrite) && (gen !== writes.writeGen || writes.writeInFlight > 0)) return false;
     if (id < (S[area] || 0)) return false;
@@ -1561,7 +1597,7 @@ function deviceSnapshotError(r, brief) {
   if (typeof paintFresh === 'function') paintFresh();
   return S.devices;
 }
-function applyLive(l) {
+function applyLive(l, snapshot) {
   if (!l || typeof l !== 'object' || Array.isArray(l) ||
       (typeof l.hotspot_active !== 'boolean' && !Number.isFinite(l.rx_bps))) {
     throw new Error('后端未返回有效的实时状态');
@@ -1570,12 +1606,14 @@ function applyLive(l) {
   if (bv) l.backend_version = bv; else delete l.backend_version;
   var bvc = cleanVer(l.backend_version_code, '');
   if (bvc) l.backend_version_code = bvc; else delete l.backend_version_code;
+  var availabilityChanged = S.live && S.hotspot.active !== true &&
+    (S.live.hotspot_state_available === false) !== (l.hotspot_state_available === false);
   S.live = l; S.ratesStale = false; S.lastOk = Date.now(); S.connected = true;
   var oldIface = S.hotspot.iface, oldActive = S.hotspot.active, oldIP = S.hotspot.ip;
   var act = l.hotspot_active; S.hotspot.active = typeof act === 'boolean' ? act : S.hotspot.active;
   S.hotspot.iface = l.hotspot_iface || l.iface || (S.hotspot.active === false ? '' : S.hotspot.iface);
   S.hotspot.ip = S.hotspot.active === false ? '' : (l.hotspot_ip || (oldIface !== S.hotspot.iface ? '' : oldIP));
-  var changed = hotspotChanged(oldActive, oldIface, oldIP);
+  var changed = hotspotChanged(oldActive, oldIface, oldIP, l.hotspot_ifindex);
   if (changed) {
     S.spark.length = S.sparkTx.length = 0;
     deviceRead = null;
@@ -1584,6 +1622,9 @@ function applyLive(l) {
     resetConnectionReads(null, true);
     (S.devices || []).forEach(function (d) { if (!d.sim) clearDeviceActivity(d); });
     S.devRefreshPending = (S.devRefreshPending || 0) + 1;
+  } else if ((availabilityChanged || (oldActive && !oldIface && S.hotspot.iface) ||
+      (S.capsCheckAt && Date.now() >= S.capsCheckAt)) && typeof syncHotspotEvidence === 'function') {
+    syncHotspotEvidence(false);
   }
   // 实时汇总可能来自写入前的缓存。它只能更新观测，不能改写已读回的开关或带宽边界。
   var cfg = S.cfg && S.cfg.autorate, ar = l.autorate;
@@ -1608,12 +1649,18 @@ function applyLive(l) {
     if (typeof ingestSignalSample === 'function') { try { ingestSignalSample(l.signal); } catch (_) {} }
     if (typeof paintSignalPill === 'function') paintSignalPill();
   }
-  if (l.devices_available !== false && Number.isFinite(l.rx_bps) && l.rx_bps >= 0) {
+  // 快轮询可能多次命中同一聚合帧。仅曲线去重，旧实时接口每次仍是独立采样。
+  var frame = snapshot && Number.isSafeInteger(snapshot.seq) && snapshot.seq > 0 ?
+    [S.dpiSession || 0, S.hotspotRev || 0, snapshot.seq, snapshot.generated_mono_ns || snapshot.generated_at || ''].join('/') : '';
+  if (l.devices_available === false || !Number.isFinite(l.rx_bps) || l.rx_bps < 0) {
+    S.spark.length = S.sparkTx.length = 0;
+  } else if (!frame || frame !== S.sparkFrame || !S.spark.length) {
+    if (frame) S.sparkFrame = frame;
     S.spark.push(l.rx_bps); if (S.spark.length > 30) S.spark.shift();
     if (Number.isFinite(l.tx_bps) && l.tx_bps >= 0) {
       S.sparkTx.push(l.tx_bps); if (S.sparkTx.length > 30) S.sparkTx.shift();
     } else S.sparkTx.length = 0;
-  } else S.spark.length = S.sparkTx.length = 0;
+  }
   if (typeof renderOffloadBanner === 'function') renderOffloadBanner();
 }
 function loadLive(guardGen, requireFresh) {
@@ -1674,12 +1721,14 @@ function applyDevices(r) {
     if (r.hotspot_ip) S.hotspot.ip = r.hotspot_ip;
     else if (oldIface !== S.hotspot.iface) S.hotspot.ip = '';
   }
-  if (hotspotChanged(oldActive, oldIface, oldIP)) {
+  if (hotspotChanged(oldActive, oldIface, oldIP, r.hotspot_ifindex)) {
     // 完整列表也可能先于实时汇总发现切网。隔离上一接口的读数和在途响应。
     S.liveReadSeq = Math.max(S.liveReadSeq || 0, S.devicesReadSeq || 0);
     S.ratesStale = true;
     S.spark.length = S.sparkTx.length = 0;
     resetConnectionReads(null, true);
+  } else if (oldActive && !oldIface && S.hotspot.iface && typeof syncHotspotEvidence === 'function') {
+    syncHotspotEvidence(false);
   }
   S.devices = r.devices.map(mapDevice).sort(function (a, b) {
     // 稳定排序: 在线在前、封锁在后、再按名字 —— 不按实时速率, 否则每次轮询卡片都会跳来跳去
@@ -1765,15 +1814,69 @@ function readSettingsSnapshot(alerts, guardGen) {
 }
 function loadConfig(guardGen) { return readSettingsSnapshot(false, guardGen); }
 function loadAlertConfig(guardGen) { return readSettingsSnapshot(true, guardGen); }
+function applyCapabilitySnapshot(r, extraQ) {
+  var valid = r && typeof r === 'object' && !Array.isArray(r) && r.available !== false;
+  var caps = valid && (r.capabilities || (r.available == null && r));
+  var q = valid && (r.qdisc_caps || extraQ);
+  S.caps = caps && typeof caps === 'object' && !Array.isArray(caps) ? caps : {};
+  S.capsLoaded = true;
+  S.capsReason = !valid ? (r && r.reason || 'unconfirmed') : '';
+  if (S.caps.schema != null && (S.caps.schema !== 2 || S.caps.probe_complete !== true ||
+      !(S.caps.generated_at > 0) || !Number.isInteger(S.caps.probe_ifindex) || S.caps.probe_ifindex <= 0 || !cap('schema'))) {
+    S.capsReason = S.caps.qdisc_probe === 'pending' ? 'pending' : S.caps.probe_complete === true ? 'stale' : 'unconfirmed';
+    S.caps = {};
+    q = null;
+  }
+  S.qcaps = q && typeof q === 'object' && !Array.isArray(q) ? q : null;
+  if (S.caps.schema === 2) S.qcaps = currentQdiscCaps();
+  // 跟随已有实时刷新检查过期，不做后台探测。
+  S.capsCheckAt = S.caps.schema === 2 && S.caps.generated_at > 0 ? (S.caps.generated_at + 21600) * 1000 : 0;
+  if (S.capsCheckAt) S.capsRetry = false;
+  else if (!S.live && S.hotspot.active == null) S.capsCheckAt = Date.now(); // 兼容启动时 live 比能力晚到。
+  else if (S.capsReason === 'pending' && !S.capsRetry) {
+    S.capsRetry = true; S.capsCheckAt = Date.now() + 12000;
+  }
+}
+// 同名热点重新开启也会产生新代次。等当前帧合并完再补读，避免重发已经拿到的请求。
+function syncHotspotEvidence(switched) {
+  var rev = S.hotspotRev;
+  S.capsCheckAt = 0;
+  Promise.resolve().then(function () {
+    if (rev !== S.hotspotRev) return;
+    function paint() {
+      if (rev !== S.hotspotRev || document.hidden) return;
+      if (S.page === 'settings' && window.HNCSettingsPanel) renderSettings(false);
+      if (S.page === 'devices' && typeof renderOffloadBanner === 'function') renderOffloadBanner();
+    }
+    paint();
+    // 只收到开关帧时尚无可对应的目标。首次出现接口名时再补读。
+    if (S.hotspot.active !== true || !S.hotspot.iface) return;
+    if (!backgroundReadsAllowed()) {
+      if (S.connected && !S.capsCheckAt) S.capsCheckAt = Date.now();
+      return;
+    }
+    var reads = [];
+    if (!S.capsLoaded || S.capsReason === 'stale' || (!switched && typeof cap('tc_htb') !== 'boolean')) reads.push(loadCaps());
+    if (S.offload.detail === 'PENDING' || (switched && S.offload.unavailable)) reads.push(loadOffload());
+    if (!reads.length) return;
+    Promise.all(reads).then(function () {
+      if (rev !== S.hotspotRev || !backgroundReadsAllowed()) return;
+      if (switched && !S.capsCheckAt && !S.caps.schema && !S.capsRetry) {
+        S.capsRetry = true; S.capsCheckAt = Date.now() + 12000;
+      }
+      if (S.page === 'devices') renderDevList(false);
+      paint();
+    });
+  });
+}
 function loadCaps() {
   var accept = statusReader(null, { duringWrite: true });
   return api.get('/api/capabilities').then(function (r) {
     if (!accept('capsReadSeq')) return S.caps;
-    S.caps = r.capabilities || (r.available === false ? {} : r) || {}; S.capsLoaded = true;
-    S.qcaps = r.qdisc_caps && typeof r.qdisc_caps === 'object' ? r.qdisc_caps : null;   // 低延迟 qdisc 兜底链实测结果
+    applyCapabilitySnapshot(r);
     return S.caps;
   }).catch(function () {
-    if (accept('capsReadSeq')) { S.caps = {}; S.qcaps = null; S.capsLoaded = true; }
+    if (accept('capsReadSeq')) applyCapabilitySnapshot({ available: false, reason: 'read_failed' });
     return S.caps;
   });
 }
@@ -1789,11 +1892,12 @@ function loadAlerts() {
   var accept = statusReader(null, { writes: api.alertWrites });
   return api.getSafe('/api/alerts', null, null).then(function (a) {
     // 后端读取告警日志失败时仍返回 ok 和空数组，并用 error_hint 说明原因。
-    if (!a || a.error_hint || !Array.isArray(a.alerts) || !Number.isSafeInteger(a.unread) || a.unread < 0) return;
-    if (!accept('alertsReadSeq')) return;
+    if (!a || a.ok === false || a.error_hint || !Array.isArray(a.alerts) || !Number.isSafeInteger(a.unread) || a.unread < 0) return false;
+    if (!accept('alertsReadSeq')) return false;
     S.alerts = { unread: a.unread, list: a.alerts };
     var b = $('#bell-n'); b.hidden = !S.alerts.unread; b.textContent = S.alerts.unread > 99 ? '99+' : S.alerts.unread;
     if ($('#sheet').dataset.kind === 'alerts') renderAlertsSheet(true);
+    return true;
   });
 }
 // 应用、分析与慢轮询共用快照。可读、采集可见、统计有样本分别判断。
@@ -2036,16 +2140,26 @@ function usageOf(mac) {
 function paintUsage() {
   var partial = S.usage && S.usage.data_status === 'partial';
   var q = !partial && !S.usageUnavailable && !S.alertCfgError && S.alertCfg && S.alertCfg.enabled !== false && S.alertCfg.monthly_quota;
-  var lim = q && q.enabled ? num(q.limit_bytes) : 0;
+  var globalLimit = q && q.enabled ? num(q.limit_bytes, 0, 1) : 0;
+  var since = S.usage && num(S.usage.period_start || S.usage.since);
+  var od = S.usage && num(S.usage.oldest_data);
+  var coverage = since && od - since > 2 * 86400 ? '最早可见的应用流量记录为 ' + new Date(od * 1000).toLocaleDateString() + '，此前记录是否完整尚不确定。' : '';
   S.devices.forEach(function (d) {
     var el = document.getElementById('mu-' + d.mac.replace(/:/g, '')); if (!el) return;
-    var v = usageOf(d.mac);
+    var v = usageOf(d.mac), device = d.quota, lim = globalLimit, warn = q && num(q.warn_at_pct, 80);
+    // 单独设置月配额后引擎跳过全局月提醒；只有日配额的设备仍使用全局月提醒。
+    if (device && num(device.monthly_gb, 0, 0) > 0) {
+      lim = Math.floor(Number(device.monthly_gb) * 1073741824);
+      warn = 80;
+      if (device.state === 'unknown' || (device.history_status && device.history_status !== 'ok') ||
+          (since && device.month_start && num(device.month_start) !== since)) lim = 0;
+    }
+    if (!Number.isSafeInteger(lim) || v == null || partial || S.usageUnavailable || S.devicesStale || S.rulesStale || d.sim) lim = 0;
     if (S.usageUnavailable) el.textContent = ' · 本期用量不可用';
     else if (partial) el.textContent = v == null ? ' · 本期记录不完整' : ' · 本期（部分）' + bytes(v);
     else el.textContent = v == null || (v === 0 && S.usage.data_status !== 'ok') ? '' : ' · 本期 ' + bytes(v) + (lim ? '（配额 ' + Math.round(v / lim * 100) + '%）' : '');
-    var od = S.usage && num(S.usage.oldest_data), since = S.usage && num(S.usage.since);
-    el.title = od && od - since > 2 * 86400 ? '本月数据从 ' + new Date(od * 1000).toLocaleDateString() + ' 起（更早的已被清理）' : '';
-    el.style.color = lim && v >= lim ? 'var(--badge-red)' : lim && v >= lim * num(q.warn_at_pct, 80) / 100 ? 'var(--badge-warn)' : '';
+    el.title = v == null || d.sim ? '' : coverage;
+    el.style.color = lim && v >= lim ? 'var(--badge-red)' : lim && v >= lim * warn / 100 ? 'var(--badge-warn)' : '';
   });
 }
 function onlineMinOf(mac) { var h = S.onlineMin[mac] || S.onlineMin[mac.toUpperCase()]; if (!h) return 0; var t = today(); return num(h[t.replace(/-/g, '')] != null ? h[t.replace(/-/g, '')] : h[t]); }
@@ -2183,6 +2297,9 @@ function applyVectorSyncPayload(r, accept) {
     throw new Error('聚合快照已过期，改用实时接口');
   }
   if (!ordered) { got.stale = true; return got; }
+  // 新请求也可能命中切网前缓存的同一帧。不能让这帧再次覆盖独立实时读或完整名册。
+  var frame = S.coreSnap && Number.isSafeInteger(r.seq) && r.seq > 0 && S.coreSnap.seq === r.seq ? S.coreSnap : null;
+  if (frame && frame.hotspotRev != null && frame.hotspotRev !== (S.hotspotRev || 0)) { got.stale = true; return got; }
 
   var hObj = (r.health && typeof r.health === 'object') ? r.health : null;
   if (hObj || r.rollback || typeof r.healthy === 'boolean') {
@@ -2209,7 +2326,8 @@ function applyVectorSyncPayload(r, accept) {
     if (verCode && !cleanVer(lvObj.backend_version_code, '')) lvObj.backend_version_code = verCode;
     if (complete && rawDevArr && !lvObj.devices_sig) lvObj.devices_sig = 'vsync:' + computeVecDevSig(rawDevArr);
     if (!flags.devices_available) lvObj.devices_available = false;
-    applyLive(lvObj);
+    applyLive(lvObj, r);
+    if (frame) frame.hotspotRev = S.hotspotRev || 0;
     got.live = true;
   }
   if (!complete) {
@@ -2227,7 +2345,8 @@ function applyVectorSyncPayload(r, accept) {
         devices_sig: r.devices_sig || (lvObj && lvObj.devices_sig) || '',
         hotspot_active: lvObj ? lvObj.hotspot_active : r.hotspot_active,
         hotspot_iface: lvObj ? (lvObj.hotspot_iface || lvObj.iface) : r.hotspot_iface,
-        hotspot_ip: lvObj ? lvObj.hotspot_ip : r.hotspot_ip
+        hotspot_ip: lvObj ? lvObj.hotspot_ip : r.hotspot_ip,
+        hotspot_ifindex: lvObj ? lvObj.hotspot_ifindex : r.hotspot_ifindex
       });
       got.fullDevices = true;
       got.devices = !S.devicesStale && !S.rulesStale;
@@ -2246,12 +2365,12 @@ function applyVectorSyncPayload(r, accept) {
     if (typeof paintAutorateObservation === 'function') paintAutorateObservation();
     got.cfg = true;
   }
-  var capObj = r.capabilities || r.caps;
-  if (capObj && typeof capObj === 'object' && (!accept || accept('capsReadSeq'))) {
-    S.caps = capObj.capabilities || (capObj.available === false ? {} : capObj) || {};
-    S.capsLoaded = true;
-    if (capObj.qdisc_caps && typeof capObj.qdisc_caps === 'object') S.qcaps = capObj.qdisc_caps;
-    else if (r.qdisc_caps && typeof r.qdisc_caps === 'object') S.qcaps = r.qdisc_caps;
+  // 聚合包内分项单独缓存。旧接口的分项不能抹掉已经从明细接口读回的新证据。
+  var capObj = r.capabilities || r.caps, index = S.hotspot && S.hotspot.ifindex;
+  var probeIndex = capObj && (capObj.capabilities || capObj).probe_ifindex;
+  if (capObj && typeof capObj === 'object' && !(index > 0 && probeIndex > 0 && probeIndex !== index) &&
+      (!accept || accept('capsReadSeq'))) {
+    applyCapabilitySnapshot(capObj, r.qdisc_caps);
     got.caps = true;
   }
   if (r.alerts && typeof r.alerts === 'object' && (!accept || accept('alertsReadSeq'))) {
@@ -2261,7 +2380,9 @@ function applyVectorSyncPayload(r, accept) {
     got.alerts = true;
   }
   var offObj = r.offload_status || r.offload;
-  if (offObj && typeof offObj === 'object' && (!accept || accept('offloadReadSeq'))) {
+  var guardIndex = offObj && (offObj.offload_guard || offObj.guard || {}).ifindex;
+  if (offObj && typeof offObj === 'object' && !(index > 0 && guardIndex > 0 && guardIndex !== index) &&
+      (!accept || accept('offloadReadSeq'))) {
     applyOffloadStatus(offObj);
     if (typeof renderOffloadBanner === 'function') renderOffloadBanner();
     got.offload = true;

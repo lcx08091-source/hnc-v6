@@ -17,6 +17,7 @@ import (
 // ifindex、根、父类、叶子及分类器。读写双方均须持 tc_action.lock。
 const (
 	appTargetFile = "app_limits.targets"
+	appSlotFile   = "app_limits.slots.sig"
 	maxAppTargets = 64
 )
 
@@ -390,7 +391,7 @@ func beginNativeAppTargets(dir string, names []string, indexes []int, configured
 			return nil, err
 		}
 	}
-	for _, name := range []string{"app_limits.full_state.sig", "app_limits.applied.sig"} {
+	for _, name := range []string{"app_limits.full_state.sig", "app_limits.applied.sig", appSlotFile} {
 		if err := updateAppRecord(dir, name, nil); err != nil {
 			return nil, err
 		}
@@ -404,7 +405,7 @@ func (targets appTargets) finish(dir string, configured bool, assignments []V6Ap
 	if len(assignments) > 0 && (!configured || len(targets) == 0) {
 		return errors.New("应用限速子树缺少目标接口")
 	}
-	var devs, tree strings.Builder
+	var devs, tree, slots strings.Builder
 	var keep appTargets
 	retiring := map[string]bool{}
 	for _, t := range targets {
@@ -418,6 +419,7 @@ func (targets appTargets) finish(dir string, configured bool, assignments []V6Ap
 		}
 		if configured {
 			keep = append(keep, t)
+			fmt.Fprintf(&slots, "%s %d\n", t.name, t.index)
 		}
 		seen := map[int]bool{}
 		for _, a := range assignments {
@@ -440,6 +442,7 @@ func (targets appTargets) finish(dir string, configured bool, assignments []V6Ap
 				seen[mid] = true
 			}
 			fmt.Fprintf(&tree, "APP %s 1:%s 1:%x\n", t.name, cid, a.ClassMinor)
+			fmt.Fprintf(&slots, "%s %d %s %s %s %d %d\n", t.name, t.index, cid, a.MAC, a.AppID, a.Slot, a.CeilBps/125)
 		}
 	}
 	if len(retiring) > 0 {
@@ -467,6 +470,9 @@ func (targets appTargets) finish(dir string, configured bool, assignments []V6Ap
 		return err
 	}
 	if err := updateAppRecord(dir, "app_limits.devs", []byte(devs.String())); err != nil {
+		return err
+	}
+	if err := updateAppRecord(dir, appSlotFile, []byte(slots.String())); err != nil {
 		return err
 	}
 	if len(retiring) > 0 {

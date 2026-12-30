@@ -15,6 +15,8 @@ type leashSide struct {
 	idx, kbps int
 	spec      v6SpecialClassSpec
 	prior     v6SpecialSlot
+	root      uint64
+	shared    bool
 }
 
 func newLeashSide(dev string, idx, kbps int) leashSide {
@@ -25,12 +27,24 @@ func newLeashSide(dev string, idx, kbps int) leashSide {
 	return leashSide{dev: dev, idx: idx, kbps: kbps, spec: v6SpecialClassSpec{classID: rtnlHtbRootMaj | uint32(v6LeashClassMinor), leafHandle: leaf, mark: v6LeashDefaultMark, mask: v6SpecialFilterMask, prio4: v6LeashFilterPrioV4, prio6: v6LeashFilterPrioV6}}
 }
 
+// 细流的下载上限仍由用户配置决定。若本方向已共享总带宽，保底必须
+// 与其他设备一起借用根预算，避免 1.5M 的默认细流挤掉 1M 总限速。
+func (t leashSide) newClassProof() v6SpecialSlot {
+	ceil := kbpsToBytesPerSec(t.kbps)
+	rate := ceil
+	if t.shared {
+		rate = htbSharedRate
+	}
+	return v6SpecialSlot{class: HTBClassStat{HandleRaw: t.spec.classID, ParentRaw: rtnlHtbRootCls, Prio: 7, RateBps: rate, CeilBps: ceil}}
+}
+
 func (t leashSide) matches(s v6SpecialSlot, mode string) bool {
 	if t.kbps < 0 {
 		return s.absent()
 	}
-	rate := kbpsToBytesPerSec(t.kbps)
-	if s.oldMask() || s.class.HandleRaw != t.spec.classID || s.class.ParentRaw != rtnlHtbRootCls || s.class.Prio != 7 || !limitRateMatch(s.class.RateBps, rate) || !limitRateMatch(s.class.CeilBps, rate) ||
+	want := t.newClassProof().class
+	rateOK := s.class.RateBps == want.RateBps || !t.shared && limitRateMatch(s.class.RateBps, want.RateBps)
+	if s.oldMask() || s.class.HandleRaw != want.HandleRaw || s.class.ParentRaw != want.ParentRaw || s.class.Prio != want.Prio || !rateOK || !limitRateMatch(s.class.CeilBps, want.CeilBps) ||
 		s.leafHandle != t.spec.leafHandle || (!s.all && !s.ipv4) || !s.ipv6 {
 		return false
 	}
@@ -127,7 +141,12 @@ func (a *DataplaneActor) reconcileLeash(h dpTierHooks, dir string, kbps int) (re
 			}
 			return fmt.Errorf("UpdateLeash: inspect %s: %w", s.dev, e)
 		}
+		if s.kbps > 0 && state.unknownDefaultSplit() {
+			return fmt.Errorf("UpdateLeash: cannot verify default guarantee on %s", s.dev)
+		}
 		s.prior = state.target
+		s.root = state.root.CeilBps
+		s.shared = htbSharedDefault(state.def)
 		if s.matches(s.prior, aqm) && (kbps < 0 || aqm == "off" || s.prior.leafKind == "fq_codel" || a.reconcileMap[key] == digest) {
 			continue
 		}
@@ -162,7 +181,7 @@ func (a *DataplaneActor) reconcileLeash(h dpTierHooks, dir string, kbps int) (re
 				err = errors.Join(err, fmt.Errorf("UpdateLeash: verify %s: %w", s.dev, e))
 				continue
 			}
-			if !s.matches(state.target, aqm) {
+			if state.root.CeilBps != s.root || htbSharedDefault(state.def) != s.shared || s.kbps > 0 && state.unknownDefaultSplit() || !s.matches(state.target, aqm) {
 				err = errors.Join(err, fmt.Errorf("UpdateLeash: %s readback mismatch", s.dev))
 			}
 		}
@@ -227,8 +246,7 @@ func (t leashSide) execute(a *DataplaneActor, h dpTierHooks, dir string, fd int,
 	proof := t.prior
 	switch {
 	case fresh && (ack || fd >= 0 && specialFirstAddAck(n, c.msgs, t.idx, t.spec.classID)):
-		rate := kbpsToBytesPerSec(t.kbps)
-		proof = v6SpecialSlot{class: HTBClassStat{HandleRaw: t.spec.classID, ParentRaw: rtnlHtbRootCls, Prio: 7, RateBps: rate, CeilBps: rate}}
+		proof = t.newClassProof()
 	case t.kbps < 0 && proof.hasFW():
 		// 删除前的独立快照已经证明本类和叶子的归属。
 	default:
@@ -285,9 +303,12 @@ func (t leashSide) plan(dir, mode string, script bool, c *leashChange) {
 		return
 	}
 	rate := kbpsToBytesPerSec(t.kbps)
-	b := buildUpdateLeashUpsertBatch(t.idx, t.dev == "ifb0", rate, spec.mark, spec.mask, readPschedTickInUsec())
+	b := buildUpdateLeashUpsertBatch(t.idx, t.dev == "ifb0", rate, spec.mark, spec.mask, readPschedTickInUsec(), t.shared)
 	b = swapBatchLeafToScaledPfifoIfOff(b, t.idx, spec.classID, spec.leafHandle, rate, mode)
 	lines := buildTier3UpdateLeashBatchLines(t.dev, false, true, spec.mark, spec.mask, t.kbps, dir)
+	if t.shared {
+		lines[0] = sharedSpecialClassLine(lines[0])
+	}
 	if t.dev == "ifb0" {
 		lines[1] = strings.Replace(lines[1], "handle 9990:", "handle 9991:", 1)
 	}

@@ -1125,6 +1125,37 @@ cases['eval-history'] = async function () {
   assert(replies[2].args.refresh === 1 && /4 条样本/.test(output()) && !/不可用|连接中断/.test(output()), '刷新后恢复到新统计');
 };
 
+cases['diagnostics-concurrent-read'] = async function () {
+  const state = {loading:false,seq:0,lastData:null,leakEnabled:false};
+  const calls = [];
+  const c = loadSafe(js('settings_panel'), ['dpvFetchVerifyStrict','dpvLoadSilent','dpvReadFailure'], {
+    DPV_STATE:state, DPV_API_PATH:'/api/dataplane_verify',
+    api:{get:(url,params)=>new Promise((resolve,reject)=>calls.push({url,params,resolve,reject}))},
+    dpvRefreshRenderedViews:()=>{},dpvNormalize:(value)=>({...value,sampled_ok:true}),errText:e=>e.message
+  });
+  const a=c.dpvLoadSilent(), b=c.dpvLoadSilent();
+  const sheet=c.dpvFetchVerifyStrict(false,true);
+  assert(calls.length===1 && calls[0].url==='/api/dataplane_verify' && !calls[0].params,
+    '进入设置后立即展开核验，不能同时向服务端请求三个相同诊断');
+  calls[0].resolve({ok:true,id:1});
+  assert((await sheet).id===1,'详情应等到同一次核验的响应');
+  await Promise.all([a,b]);
+  assert(state.lastData.id===1,'回读完成后使用最新结果');
+  const next=c.dpvFetchVerifyStrict(false,true);
+  assert(calls.length===2,'已完成的样本不能复用为下一次核验');
+  const different=c.dpvFetchVerifyStrict(true,true);
+  assert(calls.length===2,'不同选项等待正在执行的读取结束');
+  calls[1].reject(new Error('读取中断'));
+  try { await next; throw Error('不应吞掉读取错误'); } catch (e) { assert(e.message==='读取中断','读取应返回实际错误'); }
+  assert(calls.length===3 && calls[2].params.goroutineleak==='1','前次失败后按新选项再读');
+  calls[2].resolve({ok:true,id:3});
+  assert((await different).id===3,'不同选项不能收到旧数据');
+  const retry=c.dpvFetchVerifyStrict(true,true);
+  assert(calls.length===4,'失败或成功后都应释放占用');
+  calls[3].resolve({ok:true,id:4});
+  assert((await retry).id===4,'重复核验仍读取新数据');
+};
+
 cases['diagnostics-stale'] = async function () {
   const state = { loading: false, seq: 0, lastData: null };
   const responses = [];
@@ -1702,11 +1733,56 @@ cases['usage-month-contract'] = async function () {
     await read(bad);
     assert(!S.usage && el.textContent.includes('不可用') && !el.style.color && rank().includes('暂不可用'), '不可用和非法数值不得沿用旧配额或伪装零');
   }
+  const GB = 1073741824, period = 1700000000;
+  const perDevice = { daily_gb: 0, monthly_gb: 10, month_start: period, used_month: 2 * GB, history_status: 'ok', state: 'ok' };
+  const usage = { ...full, period_start: period, since: period, oldest_data: period + 3 * 86400, devices: {
+    aa: { rx: 2 * GB, tx: 0 }, bb: { rx: GB, tx: 0 }
+  } };
+  S.devices[0].quota = perDevice;
+  S.devices[1].quota = { daily_gb: 5, monthly_gb: 0 };
+  S.alertCfg.monthly_quota = { enabled: true, limit_bytes: GB, warn_at_pct: 95 };
+  await read(usage);
+  assert(el.textContent.includes('20%') && !el.style.color && !el.title.includes('已被清理') &&
+    slots['mu-bb'].textContent.includes('100%') && slots['mu-bb'].style.color === 'var(--badge-red)',
+    '单机月配额优先，仅配每日限额的设备仍沿用全局月度告警；最早应用记录不能证明清理');
+  S.alertCfg.enabled = false;
+  S.devices[0].quota = { ...perDevice, used_month: 8 * GB, state: 'warn' };
+  await read({ ...usage, devices: { ...usage.devices, aa: { rx: 8 * GB, tx: 0 } } });
+  assert(el.textContent.includes('80%') && el.style.color === 'var(--badge-warn)' &&
+    !slots['mu-bb'].textContent.includes('%') && !slots['mu-bb'].style.color, '独立配额不跟随全局告警开关或预警值');
+  S.alertCfg.enabled = true;
+  for (const bad of [{history_status: 'partial'}, {history_status:'unavailable'}, {state:'unknown'}, {month_start: period - 86400}]) {
+    S.devices[0].quota = { ...perDevice, ...bad };
+    await read(usage);
+    assert(!el.textContent.includes('%') && !el.style.color, '单机配额未核实或跨期不能改用全局百分比');
+  }
+  S.devices[0].quota = perDevice;
+  for (const missing of [{...usage, devices: {}}, {...usage, data_status: 'partial'}, {...usage, data_status: 'empty'}]) {
+    await read(missing);
+    assert(!el.textContent.includes('%') && !el.style.color, '月样本缺失时不得借用另一份配额快照');
+  }
+  S.devices[0].quota = null;
+  await read(usage);
+  assert(el.textContent.includes('200%') && el.style.color === 'var(--badge-red)', '移除单机月额度后恢复全局告警口径');
+  S.alertCfg.monthly_quota = { enabled: true, limit_bytes: 100, warn_at_pct: 80 };
   const stale = h.loadUsage(), current = h.loadUsage();
   queue.pop()(full); await current;
   queue.shift()(null); await stale;
   assert(h.usageOf('aa') === 120 && el.textContent.includes('120%') && rank().includes('75%') &&
     !rank().includes('部分'), '恢复后重新显示当前比例，迟到的失败不能覆盖');
+};
+
+cases['offline-policy-rows'] = function () {
+  const S = {hotspot:{active:false}, devices:[], q:'', filter:'offline_rules'};
+  const h = loadSafe([js('core'),js('devices')], ['mapDevice','isMac','isRandomMac','devName','isJunkName','appQosOf',
+    'clearDeviceActivity','identText','num','deviceScopeList'], {S,devIcon:()=>''});
+  const mac = '02:01:01:01:01:01';
+  for (const row of [{quota:{monthly_gb:1}}, {schedule:{windows:[{}]}}, {app_qos:true}, {app_time_limits:[{}]}, {category_blocks:[{}]}]) {
+    S.devices = [h.mapDevice({mac, ...row})];
+    assert(h.deviceScopeList('offline_rules').length===1, '仅有策略配置时仍出现在离线规则中 ' + JSON.stringify(row));
+  }
+  S.devices = [h.mapDevice({mac, app_qos:false, app_time_limits:[], category_blocks:[]})];
+  assert(!h.deviceScopeList('offline_rules').length, '全部策略撤销后不再显示为有规则');
 };
 
 cases['usage-period-unavailable'] = async function () {

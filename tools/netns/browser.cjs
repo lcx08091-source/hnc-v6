@@ -98,10 +98,64 @@ async function inspect(page) {
   await inspectTabs(page, true);
 }
 
+// 使用已配对的页面走完整自检链路。只比对本次标识，不导出设备字段、令牌和原始报告。
+async function inspectCapabilities(page) {
+  const card = page.locator('#p-settings [data-foldkey="scard-caps"]');
+  const heading = card.locator('[data-key=scard-caps]');
+  await heading.waitFor();
+  if (!await card.locator('[data-cap-read]').isVisible()) await heading.click();
+  const record = async () => {
+    const [response] = await Promise.all([
+      page.waitForResponse(r => new URL(r.url()).pathname === '/api/capabilities'),
+      card.locator('[data-cap-read]:enabled').click()
+    ]);
+    const {available,capabilities:c,qdisc_caps:q} = await response.json();
+    if (!available || !c?.probe_complete || !c.probe_id || c.probe_iface !== 'wlan2' ||
+        !(c.probe_ifindex > 0) || !c.tc_htb || !c.uplink_supported)
+      throw Error('未确认当前接口的上下行能力');
+    if (c.qdisc_probe !== 'done' || q?.probe_id !== c.probe_id || q.chosen !== c.qdisc_lowlat_chosen)
+      throw Error('能力和队列记录不属于同一轮');
+    await card.locator('[data-cap-read]:enabled').waitFor();
+    return c;
+  };
+  const before = await record();
+  const [action] = await Promise.all([
+    page.waitForResponse(r => new URL(r.url()).pathname === '/api/action' &&
+      r.request().postDataJSON()?.action === 'selfcheck_run', {timeout:45000}),
+    card.locator('[data-cap-probe]:enabled').click()
+  ]);
+  const result = await action.json();
+  if (action.request().postDataJSON().params?.reprobe !== '1' || !result.ok)
+    throw Error('页面未完成主动探测');
+  const details = typeof result.detail === 'string' ? JSON.parse(result.detail) : result.detail;
+  const probe = details.sections.find(s => s.id === 'shaping')?.items.find(i => i.id === 'cap_probe');
+  if (probe?.refresh !== 'fresh' || !probe.probe_id || probe.probe_id === before.probe_id)
+    throw Error('自检没有生成新探测记录');
+  const sheet = page.locator('#sheet.show #sc-body');
+  await sheet.locator('[role=status]').filter({hasText:'已读回本轮设备能力'}).waitFor();
+  await sheet.locator('[data-close]').click();
+  const after = await record();
+  if (probe.probe_id !== after.probe_id || before.probe_ifindex !== after.probe_ifindex)
+    throw Error('本轮结果与活动接口读回不一致');
+  for (const name of ['下行限速','上行限速','弱网模拟','低延迟队列','限速队列核验'])
+    await card.getByText(name, {exact:false}).first().waitFor();
+  report.capabilities = {iface:after.probe_iface, sameInterface:true, refreshed:true,
+    matchedReadback:true, matchedQueues:true, htb:after.tc_htb, uplink:after.uplink_mode, netem:after.tc_netem};
+  for (const width of [320, 390]) {
+    await page.setViewportSize({width, height:844});
+    await card.evaluate(el => el.scrollIntoView({block:'center',behavior:'instant'}));
+    await snapshot(page, 'capabilities-' + width);
+    if (!await card.evaluate(el => [el,...el.querySelectorAll('[data-cap-read],[data-cap-probe]')]
+      .every(e => e.scrollWidth <= e.clientWidth + 1 && e.offsetHeight >= 44)))
+      throw Error('设备能力卡片或按钮尺寸异常');
+  }
+}
+
 async function inspectTabs(page, includeDpi) {
   for (const tab of tabs) {
     await visit(page, tab);
     await snapshot(page, 'tab-' + tab);
+    if (includeDpi && tab === 'settings') await inspectCapabilities(page);
     if (includeDpi && tab === 'stats') {
       await page.locator('[data-seg="aseg"] [data-v="dpi"]').click();
       const count = page.locator('#dpi-hero #dpi-quic .num');

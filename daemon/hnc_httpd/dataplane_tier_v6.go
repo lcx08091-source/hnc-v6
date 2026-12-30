@@ -153,6 +153,7 @@ type DataplaneActor struct {
 
 // dpTierHooks 汇总底层探测与执行钩子, 生产环境直连原生 AF_NETLINK / 批处理管道, 单测可局部替换确定性桩。
 type dpTierHooks struct {
+	reconcileShaper   func(htbShaperRequest, int, func(bool) error) error
 	expressTargets    func(dir, primary string) ([]V6ManagedDownstream, error)
 	ownedRoot         func(hncDir, iface string, index int) bool
 	ifbPathReady      func(downIdx, ifbIdx int) bool
@@ -182,6 +183,7 @@ var (
 
 func defaultDPTierHooks() dpTierHooks {
 	return dpTierHooks{
+		reconcileShaper:  reconcileHTBBudget,
 		expressTargets:   liveExpressTargets,
 		ownedRoot:        ownedHTBRoot,
 		ifbPathReady:     nativeIFBPathReady,
@@ -530,6 +532,9 @@ func (a *DataplaneActor) runWithPersistentSocket(h dpTierHooks, fn func(fd int) 
 	err = fn(fd)
 	if err != nil {
 		a.resetSocket(h)
+		if errors.Is(err, errHTBIncompleteRollback) {
+			return err
+		}
 		fd2, err2 := a.ensureSocket(h)
 		if err2 != nil {
 			return err
@@ -1062,7 +1067,7 @@ func ResetGlobalShaperNative(hncDir string) error {
 	return resetGlobalShaperOnActor(DefaultDataplaneActor(), hncDir)
 }
 
-func resetGlobalShaperOnActor(actor *DataplaneActor, hncDir string) error {
+func resetGlobalShaperOnActor(actor *DataplaneActor, hncDir string, receipt ...*rootShaperScope) error {
 	if !useNativeDataplane(hncDir) {
 		return errors.New("native dataplane disabled for test/compat environment")
 	}
@@ -1092,49 +1097,26 @@ func resetGlobalShaperOnActor(actor *DataplaneActor, hncDir string) error {
 		}
 		defer unlock()
 		if !h.ownedRoot(hncDir, iface, downIdx) {
+			if shaperResetMarker(hncDir, iface, downIdx) {
+				return errors.New("无法确认同代下行根队列能否复位")
+			}
 			downIdx = 0
 		}
 		if !h.ownedRoot(hncDir, "ifb0", ifbIdx) {
+			if shaperResetMarker(hncDir, "ifb0", ifbIdx) {
+				return errors.New("无法确认同代上行根队列能否复位")
+			}
 			ifbIdx = 0
 		}
 		if downIdx <= 0 && ifbIdx <= 0 {
 			return errors.New("无法确认可复位的 HNC 根队列")
 		}
 
-		delete(a.reconcileMap, "shaper:"+hncDir+":"+iface)
-		if a.nativeProbeAllowsRTNL(iface, downIdx) {
-			nlErr := a.runWithPersistentSocket(h, func(fd int) error {
-				_, err := h.tuneShaperOnSock(globalShaperProfile{dir: hncDir}, fd, downIdx, 0, ifbIdx, 0)
-				return err
-			})
-			if nlErr == nil {
-				delete(a.reconcileMap, "express:"+hncDir+":"+iface)
-				a.shaperSpec = v6ShaperDesiredState{backend: "netlink_htb", status: actionStatusApplied}
-				a.savedForks.Add(1)
-				a.publishSnapshotLocked()
-				return nil
-			}
-			a.nlFallbacks.Add(1)
-			delete(a.reconcileMap, "express:"+hncDir+":"+iface)
-			delete(a.reconcileMap, "leash:"+hncDir+":"+iface)
-		}
-
-		tcLines := buildTier3GlobalShaperBatchLines(globalShaperProfile{dir: hncDir}, iface, downIdx, 0, ifbIdx, 0)
-		if len(tcLines) > 0 {
-			if bErr := execTier3AtomicBatch(h, tcLines, nil, nil); bErr != nil {
-				a.publishSnapshotLocked()
-				return errors.New("ResetGlobalShaperNative: both netlink and tier3 batch failed")
-			}
-			a.tier3Batches.Add(1)
-		}
-		delete(a.reconcileMap, "express:"+hncDir+":"+iface)
-		a.shaperSpec = v6ShaperDesiredState{backend: "tc_batch", status: actionStatusApplied}
-		a.publishSnapshotLocked()
-		return nil
+		return a.commitGlobalShaper(h, htbShaperRequest{profile: globalShaperProfile{dir: hncDir}, iface: iface, downIdx: downIdx, ifbIdx: ifbIdx}, receipt...)
 	})
 }
 
-func tuneGlobalShaperOnActor(actor *DataplaneActor, hncDir string, downKbps, upKbps int) error {
+func tuneGlobalShaperOnActor(actor *DataplaneActor, hncDir string, downKbps, upKbps int, receipt ...*rootShaperScope) error {
 	if !useNativeDataplane(hncDir) {
 		return errors.New("native dataplane disabled for test/compat environment")
 	}
@@ -1168,16 +1150,12 @@ func tuneGlobalShaperOnActor(actor *DataplaneActor, hncDir string, downKbps, upK
 		return errGlobalShaperNeedIFBInit
 	}
 
-	downBps := kbpsToBytesPerSec(downKbps)
-	upBps := kbpsToBytesPerSec(upKbps)
-
 	return actor.Do("tune_global_shaper", func(a *DataplaneActor) error {
 		if a.reconcileMap == nil {
 			a.reconcileMap = make(map[string]string, 16)
 		}
 		a.trackIfindexLocked(hncDir, iface, downIdx)
 		a.trackIfindexLocked(hncDir, "ifb0", ifbIdx)
-		digestKey := "shaper:" + hncDir + ":" + iface
 		prevDownHadShaper := a.shaperSpec.downKbps > 0
 		prevUpHadShaper := a.shaperSpec.upKbps > 0
 
@@ -1193,83 +1171,115 @@ func tuneGlobalShaperOnActor(actor *DataplaneActor, hncDir string, downKbps, upK
 		if err != nil {
 			return fmt.Errorf("读取全局整形档位失败: %w", err)
 		}
-		digestVal := fmt.Sprintf("%d:%d:%d:%d:%t", downIdx, ifbIdx, downKbps, upKbps, profile.precise)
-		if prev, ok := a.reconcileMap[digestKey]; ok && prev == digestVal {
-			a.dedupHits.Add(1)
-			a.savedForks.Add(1)
-			a.publishSnapshotLocked()
-			return nil
-		}
-
+		// 即使下行 HTB 不归本模块，IFB 仍必须由当前热点的真实入口重定向。
+		ingressIdx := downIdx
 		if !h.ownedRoot(hncDir, iface, downIdx) {
-			if downKbps > 0 || prevDownHadShaper {
+			if downKbps > 0 || prevDownHadShaper || shaperResetMarker(hncDir, iface, downIdx) {
 				return errors.New("热点根队列归属不明确")
 			}
 			downIdx = 0
 		}
 		if !h.ownedRoot(hncDir, "ifb0", ifbIdx) {
-			if upKbps > 0 || (ifbIdx > 0 && prevUpHadShaper) {
+			if upKbps > 0 || (ifbIdx > 0 && prevUpHadShaper) || shaperResetMarker(hncDir, "ifb0", ifbIdx) {
 				return errGlobalShaperNeedIFBInit
 			}
 			ifbIdx = 0
 		}
-		if upKbps > 0 && !h.ifbPathReady(downIdx, ifbIdx) {
+		if upKbps > 0 && !h.ifbPathReady(ingressIdx, ifbIdx) {
 			return errGlobalShaperNeedIFBInit
 		}
 
-		// 任一方向可能已写入。失败后不能继续沿用旧摘要。
-		delete(a.reconcileMap, digestKey)
-		if a.nativeProbeAllowsRTNL(iface, downIdx) {
-			nlErr := a.runWithPersistentSocket(h, func(fd int) error {
-				_, err := h.tuneShaperOnSock(profile, fd, downIdx, downBps, ifbIdx, upBps)
-				return err
-			})
-			if nlErr == nil {
-				if a.shaperSpec.downKbps != downKbps || a.shaperSpec.upKbps != upKbps {
-					delete(a.reconcileMap, "express:"+hncDir+":"+iface)
-				}
-				a.reconcileMap[digestKey] = digestVal
-				a.shaperSpec = v6ShaperDesiredState{
-					backend: "netlink_htb", status: actionStatusApplied,
-					iface:    iface,
-					ifidx:    downIdx,
-					ifbIdx:   ifbIdx,
-					downKbps: downKbps,
-					upKbps:   upKbps,
-				}
-				a.savedForks.Add(1)
-				a.publishSnapshotLocked()
-				return nil
-			}
-			a.nlFallbacks.Add(1)
-			delete(a.reconcileMap, "express:"+hncDir+":"+iface)
-			delete(a.reconcileMap, "leash:"+hncDir+":"+iface)
-		}
-
-		// Tier 3 内存原子批处理兜底 (单次 `tc -force -batch -` 管道, <= 1 次子进程)
-		tcLines := buildTier3GlobalShaperBatchLines(profile, iface, downIdx, downKbps, ifbIdx, upKbps)
-		if len(tcLines) > 0 {
-			if bErr := execTier3AtomicBatch(h, tcLines, nil, nil); bErr == nil {
-				a.tier3Batches.Add(1)
-				if a.shaperSpec.downKbps != downKbps || a.shaperSpec.upKbps != upKbps {
-					delete(a.reconcileMap, "express:"+hncDir+":"+iface)
-				}
-				a.reconcileMap[digestKey] = digestVal
-				a.shaperSpec = v6ShaperDesiredState{
-					backend: "tc_batch", status: actionStatusApplied,
-					iface:    iface,
-					ifidx:    downIdx,
-					ifbIdx:   ifbIdx,
-					downKbps: downKbps,
-					upKbps:   upKbps,
-				}
-				a.publishSnapshotLocked()
-				return nil
-			}
-		}
-		a.publishSnapshotLocked()
-		return errors.New("TuneGlobalShaperNative: both netlink and tier3 batch failed")
+		return a.commitGlobalShaper(h, htbShaperRequest{profile: profile, iface: iface, downIdx: downIdx, ifbIdx: ifbIdx, downKbps: downKbps, upKbps: upKbps}, receipt...)
 	})
+}
+
+type htbShaperRequest struct {
+	cached                            bool
+	profile                           globalShaperProfile
+	iface                             string
+	downIdx, ifbIdx, downKbps, upKbps int
+}
+
+var errHTBIncompleteRollback = errors.New("tc: 无法确认已恢复原队列")
+
+// 同速缓存只代表请求相同。持锁核对两侧的真实根、保底和归属后才可省略写入。
+func (a *DataplaneActor) commitGlobalShaper(h dpTierHooks, r htbShaperRequest, receipt ...*rootShaperScope) (err error) {
+	// 在 TC 锁内记录实际参与的两个接口，去重命中也保留刚核实的代次。
+	if len(receipt) > 0 && receipt[0] != nil {
+		defer func() {
+			if err == nil {
+				*receipt[0] = rootShaperScope{recorded: true, down: rootShaperSide{r.downIdx, r.downIdx > 0}, up: rootShaperSide{r.ifbIdx, r.ifbIdx > 0}}
+			}
+		}()
+	}
+	dir, iface := r.profile.dir, r.iface
+	key := "shaper:" + dir + ":" + iface
+	active := r.downKbps > 0 || r.upKbps > 0
+	digest := fmt.Sprintf("%d:%d:%d:%d:%t", r.downIdx, r.ifbIdx, r.downKbps, r.upKbps, r.profile.precise)
+	prior := a.shaperSpec
+	r.cached = active && a.reconcileMap[key] == digest
+	delete(a.reconcileMap, key)
+	defer a.publishSnapshotLocked()
+	skipped := false
+	commit := func(fd int) error {
+		skipped = false
+		return h.reconcileShaper(r, fd, func(current bool) error {
+			if r.cached && current {
+				skipped = true
+				return nil
+			}
+			if fd >= 0 {
+				_, e := h.tuneShaperOnSock(r.profile, fd, r.downIdx, kbpsToBytesPerSec(r.downKbps), r.ifbIdx, kbpsToBytesPerSec(r.upKbps))
+				return e
+			}
+			lines := buildTier3GlobalShaperBatchLines(r.profile, iface, r.downIdx, r.downKbps, r.ifbIdx, r.upKbps)
+			if len(lines) == 0 {
+				return errors.New("tc: empty root plan")
+			}
+			return execTier3AtomicBatch(h, lines, nil, nil)
+		})
+	}
+	backend := "netlink_htb"
+	if !a.nativeProbeAllowsRTNL(iface, r.downIdx) {
+		backend = "tc_batch"
+	} else if err = a.runWithPersistentSocket(h, commit); err != nil {
+		a.nlFallbacks.Add(1)
+		delete(a.reconcileMap, "express:"+dir+":"+iface)
+		delete(a.reconcileMap, "leash:"+dir+":"+iface)
+		if errors.Is(err, errHTBIncompleteRollback) {
+			return err
+		}
+		backend = "tc_batch"
+	}
+	if backend == "tc_batch" {
+		if err = commit(-1); err != nil {
+			return fmt.Errorf("全局整形批处理失败: %w", err)
+		}
+	}
+	if skipped {
+		// 第一次读回时套接字失效会清空缓存。重连后已经核实当前根和预算，
+		// 应保留这份已知的下发记录，避免状态页与护航丢失原上行目标。
+		a.shaperSpec = prior
+		a.dedupHits.Add(1)
+		a.savedForks.Add(1)
+		a.reconcileMap[key] = digest
+		return nil
+	}
+	if backend == "tc_batch" {
+		a.tier3Batches.Add(1)
+	} else {
+		a.savedForks.Add(1)
+	}
+	if !active || a.shaperSpec.downKbps != r.downKbps || a.shaperSpec.upKbps != r.upKbps {
+		delete(a.reconcileMap, "express:"+dir+":"+iface)
+	}
+	a.shaperSpec = v6ShaperDesiredState{backend: backend, status: actionStatusApplied}
+	if active {
+		a.reconcileMap[key] = digest
+		a.shaperSpec.iface, a.shaperSpec.ifidx, a.shaperSpec.ifbIdx = iface, r.downIdx, r.ifbIdx
+		a.shaperSpec.downKbps, a.shaperSpec.upKbps = r.downKbps, r.upKbps
+	}
+	return nil
 }
 
 // ── 导出接口 2: ApplyVectorExpressNative (1:8010 prio 0 特快通道) ────────────
@@ -1490,7 +1500,20 @@ func replayVectorExpressIfActive(s *server, hncDir string) (bool, error) {
 	if !active {
 		return false, nil
 	}
-	InvalidateDataplaneReconcileNative(hncDir, "")
+	// 根与后台细流队列可能刚完成本轮核验。只让护航本身重新读取现场。
+	if err := DefaultDataplaneActor().Do("invalidate_express_replay", func(a *DataplaneActor) error {
+		for key := range a.reconcileMap {
+			if strings.HasPrefix(key, "express:") && reconcileKeyMatches(key, hncDir, "") {
+				delete(a.reconcileMap, key)
+				a.reconcileInvalidations.Add(1)
+			}
+		}
+		a.expressSpec = v6ExpressDesiredState{}
+		a.publishSnapshotLocked()
+		return nil
+	}); err != nil {
+		return true, err
+	}
 	// 运行中的引擎需要重放标记链和队列，并等待同代的回执。首次初始化
 	// 保留旧版磁盘快照的兼容重放，由引擎的首轮信号确认目标和清理。
 	if s != nil {

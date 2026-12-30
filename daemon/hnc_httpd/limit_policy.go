@@ -19,8 +19,8 @@
 //     · 时段窗口: 替换手动限速(down/up=0 表示该时段不限速)
 //     · 被封锁时限速字段保持 base 值(进/出封锁只动 iptables, 不动 tc)
 //   - 用量: 每 60s 对 devices.json 的 rx_bytes/tx_bytes(HNC_STATS iptables 累计
-//     计数器, 与 /api/stats legacy、RateLoop 同源)做差分累加; 计数器回退
-//     (full_restore -F / 设备换 IP 重建规则)按"复位后新增 = cur"计。
+//     计数器, 与 /api/stats legacy、RateLoop 同源)做差分累加。已确认换址或
+//     换口时重建基线，同一归属内计数器回退仍按“复位后新增 = cur”计。
 //     另每 15 分钟用 run/stats.YYYYMMDD.jsonl(DPI 15min 增量, /api/usage_month
 //     同源)求同窗口合计作为下限: used = max(自有累加, DPI 合计),
 //     补上 httpd 停机期间漏掉的量, 两者取 max 不会重复计。
@@ -315,6 +315,8 @@ func limitSkipMAC(mac string) bool { return strings.HasPrefix(strings.ToLower(ma
 type usageAcc struct {
 	HavePrev      bool   `json:"have_prev"`
 	PrevSampleNS  int64  `json:"prev_sample_ns,omitempty"`
+	PrevIP        string `json:"prev_ip,omitempty"`
+	PrevIface     string `json:"prev_iface,omitempty"`
 	MonthMeasured bool   `json:"month_measured,omitempty"`
 	PrevRx        int64  `json:"prev_rx"`
 	PrevTx        int64  `json:"prev_tx"`
@@ -379,9 +381,6 @@ func (u *usageAcc) addObserved(o devObs, dayKey, monthKey string, day, month, no
 	if rx < 0 || tx < 0 || o.observed < 0 {
 		return
 	}
-	if u.HavePrev && stamp != 0 && stamp == u.PrevSampleNS && rx == u.PrevRx && tx == u.PrevTx {
-		return
-	}
 	// 同一时钟范围内，已过账之前的整份旧快照不能当成计数器复位。
 	// 没有逐行时间的旧版表仍保留历史差分语义。
 	prev := u.PrevSampleNS / int64(time.Second)
@@ -391,8 +390,22 @@ func (u *usageAcc) addObserved(o devObs, dayKey, monthKey string, day, month, no
 	if u.HavePrev && o.observed > 0 && o.observed < prev && stamp < u.PrevSampleNS {
 		return
 	}
+	// IPv4 计数按地址，IPv6 计数会随同一 MAC 转到新地址。换址后合计
+	// 回退不能证明整份计数归零，增大也可能来自新地址之前的累计。
+	// 旧快照没有归属字段时沿用原差分逻辑，不冲掉已知的地址或接口。
+	changed := u.PrevIP != "" && o.ip != "" && u.PrevIP != o.ip ||
+		u.PrevIface != "" && o.iface != "" && u.PrevIface != o.iface
+	if o.ip != "" || !u.HavePrev {
+		u.PrevIP = o.ip
+	}
+	if o.iface != "" || !u.HavePrev {
+		u.PrevIface = o.iface
+	}
+	if u.HavePrev && !changed && stamp != 0 && stamp == u.PrevSampleNS && rx == u.PrevRx && tx == u.PrevTx {
+		return
+	}
 	u.PrevSampleNS = stamp
-	if !u.HavePrev {
+	if !u.HavePrev || changed {
 		u.HavePrev, u.PrevRx, u.PrevTx = true, rx, tx
 		// 重启后第一份可信读数也可能来自前一周期。
 		if o.observed > 0 && o.observed < day && u.DayBytes == 0 {
@@ -475,6 +488,7 @@ type limitView struct {
 }
 
 type devObs struct {
+	ip, iface string
 	fileStamp int64
 	observed  int64 // 秒。0 为旧表无时间，负值为时间损坏，计数可读但不能入账。
 	online    bool
@@ -792,6 +806,23 @@ func (c *limitCtl) Loop(stop <-chan struct{}) {
 	}
 }
 
+// 只补有明确策略的离线行。设备页不等待后台下发或读盘，亦不把
+// 已取消策略、仅有历史账目或模拟环境的设备加入真实名册。
+func (c *limitCtl) policyDeviceMACs() []string {
+	if c == nil {
+		return nil
+	}
+	c.viewMu.RLock()
+	defer c.viewMu.RUnlock()
+	var macs []string
+	for mac, v := range c.view {
+		if (v.Quota != nil || v.Schedule != nil) && !limitSkipMAC(mac) {
+			macs = append(macs, mac)
+		}
+	}
+	return macs
+}
+
 // 设备是否在线与设备页使用相同的活动窗口。热点关闭、明确离线或
 // 过期的地址均不能触发限速补挂。历史计数器仍可用于增量结算。
 func (c *limitCtl) readDevices(useCache bool, now time.Time) (map[string]devObs, bool) {
@@ -833,6 +864,12 @@ func (c *limitCtl) readDevices(useCache bool, now time.Time) (map[string]devObs,
 		tx, ok2 := toInt64(d["tx_bytes"])
 		if ok1 && ok2 && rx >= 0 && tx >= 0 {
 			o.rx, o.tx, o.hasCnt = rx, tx, true
+			if validLimitDeviceIPv4(ip) {
+				o.ip = ip
+			}
+			if iface := strings.TrimSpace(asString(d["iface"])); isValidHotspotIfaceName(iface) {
+				o.iface = iface
+			}
 			stamp := st.ModTime()
 			o.fileStamp = stamp.UnixNano()
 			// 旧版没有 last_seen 时沿用原口径。只有两个证据均早于周期

@@ -9,7 +9,7 @@ import sys
 import time
 
 from measure import ping, rates, transfer
-from recovery import drain, recover
+from recovery import drain, rebind, recover
 from sandbox import OUT, Sandbox, require, write
 from shaping import control, reload_rules
 from steady import steady
@@ -44,7 +44,7 @@ def ui_transfer(lab):
 
 
 def run(mode):
-    require(mode in ("smoke", "layout", "renew", "rates", "steady", "ui", "control", "recovery", "drain", "full"), "未知测试组")
+    require(mode in ("smoke", "layout", "renew", "rates", "steady", "ui", "control", "recovery", "drain", "stacked", "full"), "未知测试组")
     lab = Sandbox()
     result = {"started_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
               "suite": mode, "environment": lab.info, "completed": False}
@@ -60,12 +60,17 @@ def run(mode):
         if mode == "renew":
             os.environ["HNC_V6_GRACE"] = "12"
         lab.boot()
-        lab.limit(20)
+        if mode != "stacked":
+            lab.limit(20)
         lab.start_tls()
         write("info.json", lab.info)
+        if mode == "stacked":
+            from shaping import stacked
+            stacked(lab, result)
         if mode in ("control", "full"):
             result["control"] = control(lab)
             result["dpi_reload"] = reload_rules(lab)
+            result["dpi_rebind"] = rebind(lab)
         if mode == "renew":
             from renewal import renew
             result["renewal"] = renew(lab)
@@ -92,7 +97,8 @@ def run(mode):
                 require(len(counts) >= 2 and counts[-1] > counts[0] and
                         result["live_peak_down_Bps"] > 100000, "联测下载未触发实时速率变化")
                 lab.get_tls()
-                require(browser.wait(timeout=60) == 0, "浏览器检查未通过")
+                # 设置页主动复测有独立的 45 秒时限。传输已经结束，单次测速窗口保持 12 秒。
+                require(browser.wait(timeout=105) == 0, "浏览器检查未通过")
             result["ui"] = json.loads((OUT / "ui.json").read_text())
         if mode in ("steady", "full"):
             result["steady"] = steady(lab)

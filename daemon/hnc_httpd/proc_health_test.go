@@ -198,3 +198,72 @@ func TestBuildProcHealthLauncherCounted(t *testing.T) {
 		t.Fatalf("两个 launcher: main=%d status=%q detail=%q, want 2/warn/hnc_launcher 重复", out.Counts.GuardMain, out.Status, out.Detail)
 	}
 }
+
+// 同名辅助任务、被复用的 PID 和被 root 管理器收养的主进程不应混在一起。
+func TestProcHealthWatchdogRolesRC2(t *testing.T) {
+	f := phFake{files: map[string]string{}}
+	for pid, name := range map[int]string{7: "hnc_httpd", 10: "hotspotd", 11: "hnc_dpid", 12: "hnc_watchdog"} {
+		f.setStat(pid, 93, name)
+		f.setCmd(pid, "/hnc/bin/"+name)
+	}
+	f.files["/hnc/run/hotspotd.pid"] = "10\n"
+	f.files["/hnc/run/watchdog.pid"] = "12\n"
+	f.files["/hnc/run/dpid_launcher.choice"] = "direct\n"
+	read := func() phOut { return buildProcHealth(f.fs(), "/hnc", time.Unix(1, 0)) }
+	if p := read(); p.Status != "ok" || p.Counts.WatchdogMain != 1 || p.Counts.WatchdogTotal != 1 || p.Counts.GuardMain != 0 {
+		t.Errorf("direct mode: %+v", p)
+	}
+	f.files["/hnc/run/dpid_launcher.choice"] = "launcher\n"
+	if p := read(); p.Status != "warn" || p.Detail != "hnc_launcher 未运行" {
+		t.Errorf("launcher configured but missing: %+v", p)
+	}
+	f.files["/hnc/run/dpid_launcher.choice"] = "direct\n"
+	f.setStat(13, 12, "sh")
+	f.setCmd(13, "/system/bin/sh /hnc/bin/watchdog.sh action restore_rules")
+	f.setStat(14, 1, "cat")
+	f.setCmd(14, "cat /hnc/bin/hnc_watchdog /hnc/bin/watchdog.sh")
+	f.setStat(15, 1, "hnc_watchdog")
+	f.setCmd(15, "/hnc/bin/hnc_watchdog --version")
+	f.setStat(16, 12, "hnc_dpid")
+	f.setCmd(16, "/hnc/bin/hnc_dpid -config /hnc/etc/dpi_config.json -manual-rebind auto")
+	f.setStat(17, 12, "hnc_httpd")
+	f.setCmd(17, "/hnc/bin/hnc_httpd -hnc-dir /hnc -recover-radio")
+	f.setStat(19, 1, "sh")
+	f.setCmd(19, "sh /hnc/bin/watchdog.sh action full_restore")
+	f.setStat(20, 12, "sh")
+	f.files["/proc/20/cmdline"] = "sh\x00-c\x00/hnc/bin/watchdog.sh action full_restore\x00"
+	f.setStat(21, 12, "hnc_launcher")
+	f.setCmd(21, "/hnc/bin/hnc_launcher --version")
+	f.setStat(22, 12, "sh")
+	f.setCmd(22, "/hnc/bin/hnc_watchdog")
+	if p := read(); p.Status != "ok" || p.Counts.WatchdogMain != 1 || p.Counts.WatchdogTotal != 2 || !p.Pidfiles["watchdog"].Alive {
+		t.Errorf("temporary operations confused with daemons: %+v", p)
+	}
+	fs := f.fs()
+	readFile := fs.ReadFile
+	fs.ReadFile = func(path string) ([]byte, error) {
+		if path == "/proc/14/cmdline" || path == "/proc/19/cmdline" {
+			t.Errorf("unrelated cmdline read: %s", path)
+		}
+		return readFile(path)
+	}
+	buildProcHealth(fs, "/hnc", time.Unix(1, 0))
+	f.setStat(18, 48, "hnc_watchdog")
+	f.setCmd(18, "/hnc/bin/hnc_watchdog")
+	if p := read(); p.Counts.WatchdogMain != 2 || p.Status != "warn" || p.Detail != "watchdog 主实例重复" {
+		t.Errorf("two non-init parents: %+v", p)
+	}
+	delete(f.files, "/proc/18/stat")
+	for _, pid := range []string{"13", "14", "15", "broken"} {
+		f.files["/hnc/run/watchdog.pid"] = pid
+		if p := read(); p.Status != "warn" || p.Pidfiles["watchdog"].Alive || p.Counts.WatchdogMain != 1 {
+			t.Errorf("stale PID %s: %+v", pid, p)
+		}
+	}
+	f.files["/hnc/run/watchdog.pid"] = "12"
+	f.setStat(12, 1, "system_server")
+	f.setCmd(12, "system_server")
+	if p := read(); p.Status != "warn" || p.Pidfiles["watchdog"].Alive || p.Counts.WatchdogMain != 0 {
+		t.Errorf("missing watchdog with recycled PID: %+v", p)
+	}
+}

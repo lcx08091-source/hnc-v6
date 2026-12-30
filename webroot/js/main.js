@@ -203,7 +203,10 @@ function go(name) {
   var from = $('#p-' + S.page), to = $('#p-' + name);
   // Hidden tabs can receive a new device snapshot without updating any
   // rows. Compare layout and policy only, never fluctuating counters.
-  if (S.page === 'devices') from._deviceShape = shapeOf(true);
+  if (S.page === 'devices') {
+    from._deviceShape = S.renderedDeviceShape || shapeOf(true);
+    burstUntil = 0;
+  }
   // Leave the native scroll range intact while a resting tab's subtree
   // skips style/layout. Its real content height takes over before a glide.
   var last = from && from.firstElementChild;
@@ -770,6 +773,14 @@ function _sigHasRsrq(s, isWifi) {
   return Number.isFinite(s.rsrq_db) && s.rsrq_db >= -30 && s.rsrq_db <= 0;
 }
 
+// PCI 0 是合法值，Go 的 omitempty 可能只留下 has_pci。兼容旧版的正整数读数。
+function _sigPci(value, present, lte) {
+  if (present === false) return null;
+  if (present === true && value === undefined) return 0;
+  if (!Number.isInteger(value) || value < 0 || value > (lte ? 503 : 1007)) return null;
+  return value > 0 || present === true ? value : null;
+}
+
 function _sigNormPoint(pt, isWifiFallback, rttFallback) {
   if (!pt || typeof pt !== 'object') return null;
   var ts = Math.round(num(pt.ts, 0));
@@ -777,7 +788,7 @@ function _sigNormPoint(pt, isWifiFallback, rttFallback) {
   var rsrp = _sigValidDbm(pt.rsrp_dbm) ? Math.round(Number(pt.rsrp_dbm)) : 0;
   var wrssi = _sigValidDbm(pt.wifi_rssi_dbm) ? Math.round(Number(pt.wifi_rssi_dbm)) : 0;
   var hasSinr = _sigHasSinr(pt, isWifiFallback);
-  var hasPci = pt.has_pci === true || (pt.pci != null && Number(pt.pci) > 0);
+  var pci = isWifiFallback ? null : _sigPci(pt.pci, pt.has_pci);
   return {
     ts: ts,
     rsrp_dbm: rsrp,
@@ -785,8 +796,8 @@ function _sigNormPoint(pt, isWifiFallback, rttFallback) {
     sinr_db: hasSinr ? Math.round(num(pt.sinr_db, 0)) : 0,
     has_sinr: !!hasSinr,
     rsrq_db: pt.rsrq_db != null && isFinite(Number(pt.rsrq_db)) ? Math.round(Number(pt.rsrq_db)) : 0,
-    pci: hasPci ? Math.round(num(pt.pci, 0)) : 0,
-    has_pci: !!hasPci,
+    pci: pci == null ? 0 : pci,
+    has_pci: pci != null,
     band: String(pt.band || ''),
     rtt_ms: num(pt.rtt_ms, num(rttFallback, 0))
   };
@@ -814,7 +825,6 @@ function ingestSignalSample(sig) {
   var curTs = Math.round(num(sig.updated_at, 0));
   if (curTs > 0 && (_sigValidDbm(sig.rsrp_dbm) || _sigValidDbm(sig.wifi_rssi_dbm))) {
     var curHasSinr = _sigHasSinr(sig, isWifi);
-    var curHasPci = !isWifi && (sig.has_pci === true || num(sig.pci, 0) > 0);
     var curPt = _sigNormPoint({
       ts: curTs,
       rsrp_dbm: sig.rsrp_dbm,
@@ -823,7 +833,7 @@ function ingestSignalSample(sig) {
       has_sinr: curHasSinr,
       rsrq_db: sig.rsrq_db,
       pci: sig.pci,
-      has_pci: curHasPci,
+      has_pci: sig.has_pci,
       band: sig.band || sig.band_combo || '',
       rtt_ms: rttFb
     }, isWifi, rttFb);
@@ -967,14 +977,21 @@ function _buildSigCarrierStripHtml(sig, isWifi, combo) {
   list = Array.isArray(list) ? list.filter(function (v) { return v && typeof v === 'object'; }) : [];
   if (!list.length) {
     // 没有逐载波记录时，组合名只用于顶部的概览，不能拆成多个实测小区。
-    list = [Object.assign({}, sig, { is_primary:true, band:sig.band || (combo.indexOf('+') < 0 ? combo : '') })];
+    var single = Object.assign({}, sig, { is_primary:true, band:sig.band || (combo.indexOf('+') < 0 ? combo : '') });
+    // NSA 的汇总 PCI/频点可能来自 NR 辅载波，不能贴到 LTE 频段。
+    if (!isWifi && /^B\d/i.test(single.band) && /5G|NR|NSA/i.test(sig.rat || sig.display_rat || '')) {
+      single.pci = sig.lte_pci;
+      single.has_pci = sig.has_lte_pci;
+      single.arfcn = null;
+    }
+    list = [single];
   }
   var roles = list.some(function (v) { return typeof v.is_primary === 'boolean'; });
   var rows = list.map(function (c, idx) {
     var primary = roles ? c.is_primary === true : list.length === 1;
     var role = isWifi ? (primary ? '主链路' : '辅链路') : (primary ? '主载波' : '辅载波');
     if (!primary && c.is_primary !== false) role = (isWifi ? '链路 ' : '载波 ') + (idx + 1);
-    var band = c.band || c.net_type || (primary && sig.band) || '';
+    var band = c.band || c.net_type || (isWifi && primary && sig.band) || '';
     var width = num(c.bw_mhz || c.bandwidth_mhz, 0);
     var meta = [];
     if (width > 0) meta.push(Math.round(width) + ' MHz');
@@ -985,12 +1002,10 @@ function _buildSigCarrierStripHtml(sig, isWifi, combo) {
       var link = num(c.link_mbps || c.tx_mbps || c.rx_mbps, 0);
       if (link > 0) meta.push(Math.round(link) + ' Mbps');
     } else {
-      // Go 中 PCI 0 会省略数值但保留 has_pci，不能将二者都缺失当作 0。
-      var pci = c.has_pci == null && c.pci == null && primary ? sig : c;
-      if (pci.has_pci === true || (pci.has_pci !== false && num(pci.pci) > 0)) {
-        meta.push('PCI ' + Math.round(num(pci.pci, 0)));
-      }
-      var freq = num(c.arfcn || (primary && sig.arfcn), 0);
+      // 每条载波只展示自身读数。主载波不一定是顶层信号所属的小区。
+      var pci = _sigPci(c.pci, c.has_pci, /LTE/i.test(c.net_type) || /^B\d/i.test(band));
+      if (pci != null) meta.push('PCI ' + pci);
+      var freq = num(c.arfcn, 0);
       if (freq > 0) meta.push('ARFCN ' + Math.round(freq));
     }
     var power = isWifi ? (c.rssi_dbm || c.wifi_rssi_dbm) : c.rsrp_dbm;
@@ -1024,13 +1039,14 @@ function _buildSigWaveCardHtml(sig, isWifi, curDbm, curSinr) {
     }
   }
   if (!validPts.length && _sigValidDbm(curDbm)) {
+    var currentPci = isWifi ? null : _sigPci(sig.pci, sig.has_pci);
     validPts.push({
       ts: Math.round(num(sig.updated_at, 0)),
       dbm: Math.round(Number(curDbm)),
       sinr: Math.round(num(curSinr, 0)),
       has_sinr: hasSinrNow,
-      pci: Math.round(num(sig.pci, 0)),
-      has_pci: !isWifi && (sig.has_pci === true || num(sig.pci, 0) > 0),
+      pci: currentPci == null ? 0 : currentPci,
+      has_pci: currentPci != null,
       band: String(sig.band || sig.band_combo || '')
     });
   }
@@ -1230,8 +1246,9 @@ function signalSheetHtml() {
     return value ? '<div class="sg-row"><span>' + label + '</span><span>' + esc(String(value)) + '</span></div>' : '';
   }
   var lte = [];
-  if (!isWifi) {
-    if (sig.has_lte_pci || num(sig.lte_pci) > 0) lte.push('PCI ' + Math.round(num(sig.lte_pci, 0)));
+  if (!isWifi && /\bNSA\b/i.test(sig.rat || sig.display_rat || '')) {
+    var anchorPci = _sigPci(sig.lte_pci, sig.has_lte_pci, true);
+    if (anchorPci != null) lte.push('PCI ' + anchorPci);
     if (_sigValidDbm(sig.lte_rsrp_dbm)) lte.push('RSRP ' + Math.round(sig.lte_rsrp_dbm) + ' dBm');
     if (Number.isFinite(sig.lte_rsrq_db) && sig.lte_rsrq_db < 0) lte.push('RSRQ ' + Math.round(sig.lte_rsrq_db) + ' dB');
     if ((sig.lte_sinr_db !== 0 || sig.has_lte_sinr) && _sigHasSinr({sinr_db:sig.lte_sinr_db,has_sinr:sig.has_lte_sinr}, false)) {
@@ -1901,9 +1918,19 @@ function visibleSettingsCards() {
   });
 }
 function syncSetFoldLabel() {
+  // 搜索会临时展开匹配项，S.open 仅保存离开搜索后的展开状态。
+  $$('#p-settings [data-act="fold"][data-key]').forEach(function (trigger) {
+    var panel = trigger.closest('[data-foldkey]');
+    if (!panel || panel.dataset.foldkey !== trigger.dataset.key) return;
+    var open = panel.classList.contains('open');
+    if (trigger.getAttribute('aria-expanded') !== String(open)) trigger.setAttribute('aria-expanded', String(open));
+    var label = trigger.getAttribute('aria-label');
+    if (label === (open ? '展开' : '收起')) trigger.setAttribute('aria-label', open ? '收起' : '展开');
+  });
   var btn = $('#p-settings [data-act="set-fold-toggle"]');
   if (!btn) return;
   var anyOpen = visibleSettingsCards().some(function (c) { return c.classList.contains('open'); });
+  btn.setAttribute('aria-expanded', String(anyOpen));
   btn.textContent = anyOpen ? '全部收起' : S.setLv === 'all' ? '展开基础' : '全部展开';
 }
 function setLookAccent(value) {
@@ -2084,6 +2111,7 @@ function foldToggle(el, key) {
     placeSegs(el); ensureAboveTabbar(el);
   }
   saveFolds(key);
+  if (el.closest('#p-settings')) syncSetFoldLabel();
   scheduleWpSceneSync();
   setTimeout(scheduleWpSceneSync, 240);
   return on;
@@ -2401,7 +2429,6 @@ document.addEventListener('click', function (e) {
       if (opened && key === 'fgeng') loadFgEngine();
       if (opened && key === 'rpack') loadRulepack();
       if (opened && /^(at|cb)-/.test(key)) loadAppTime(key.slice(3));
-      if (a.closest('#p-settings')) syncSetFoldLabel();
       break;
     case 'toggle-dev':
       if (!d) break;
@@ -2647,7 +2674,7 @@ document.addEventListener('click', function (e) {
     case 'url-copy': copyText(remoteUrl()).then(function (ok) { toast(ok ? '已复制访问地址' : '复制失败', ok ? 'ok' : 'err'); }); break;
     case 'url-share': if (navigator.share) navigator.share({ title: 'HNC', url: remoteUrl() }).catch(function () {}); else copyText(remoteUrl()).then(function () { toast('已复制访问地址'); }); break;
     case 'pair-new': busyWhile(a, pairNew()); break;
-    case 'svc-restart': confirmSheet('重启 HNC 服务？', '将停止后台服务并清理运行中的规则，保留已保存的配置。清理失败时不会自动重启，请在本机查看服务日志。', '重启').then(function (ok) { if (ok) api.action('restart_service', {}, { timeout: 20000, maxTime: 18 }).then(function () { toast('已提交重启请求…'); setTimeout(function () { location.reload(); }, 2500); }).catch(function (e2) { toast(errText(e2), 'err'); }); }); break;
+    case 'svc-restart': restartService(a); break;
     case 'cache-clear': busyWhile(a, api.action('cache_clear')).then(function (r3) { toast('缓存已清理' + (r3.detail ? ' · ' + r3.detail : '')); }).catch(function (e2) { toast(errText(e2), 'err'); }); break;
     case 'eval-enable':
       busyWhile(a, api.post('/api/self/toggle', { enabled: true })).then(function (r) {
@@ -2998,7 +3025,7 @@ function startSSE() {
     curEs.addEventListener('changed', function () {
       if (es !== curEs || document.hidden || hncControlBlocked()) return;
       S.devRefreshPending = (S.devRefreshPending || 0) + 1;
-      burstUntil = Date.now() + 3000;
+      // 连接回执和纯计数写入也会触发 changed。先补读，确认设备有变化再加速。
       schedulePoll(0);
     });
     curEs.onerror = function () {
@@ -3020,7 +3047,7 @@ function stopSSE() {
 }
 function pollDelay() {
   if (!S.connected) return 4000;
-  if (S.refreshMode !== 'powersave' && Date.now() < burstUntil) return 250;
+  if (S.page === 'devices' && S.refreshMode !== 'powersave' && Date.now() < burstUntil) return 250;
   var l = S.live || {}, m = S.refreshMode, simAct = Boolean(l.sim || l.sim_active || (typeof simOn === 'function' && simOn()));
   var on = num(l.online) || (simAct ? S.devices.filter(function (x) { return x.online; }).length : 0);
   if (S.sse && (S.page !== 'devices' || (l.hotspot_active === false && !simAct) || !on)) return m === 'powersave' ? 30000 : 15000;
@@ -3040,7 +3067,7 @@ function pollOnce() {
   if (!S.booted || !S.connected) { boot(false); return; }
   pollBusy = true; tickN++;
   var pollGen = api.writeGen || 0;
-  var prevSig = S.sig, prevShape = shapeOf(true), wasOk = S.connected;
+  var prevSig = S.sig, prevShape = S.renderedDeviceShape || shapeOf(true), wasOk = S.connected;
   var hasAnyOn = num((S.live || {}).online) > 0 || S.devices.some(function (x) { return x.online; });
   // 设备页有在线设备时每轮都要刷新单台速率 → 直接用合并请求; 否则只拿汇总, 签名变了再补拉列表
   var wantDev = !S.devLoaded || (S.page === 'devices' && hasAnyOn && (S.refreshMode === 'realtime' || tickN % 2 === 0));
@@ -3069,22 +3096,24 @@ function pollOnce() {
   syncOrLive.then(function (l) {
     if (stopped() || pollGen !== api.writeGen || api.writeInFlight > 0 || !l) return;
     var sigChanged = l.devices_sig && l.devices_sig !== prevSig;
-    if (sigChanged && !S.devicesStale && !S.rulesStale) burstUntil = Date.now() + 5000;
     // 简版列表不含策略、弱网、DPI 和队列状态。即使设备签名未变也要定期读取完整配置。
     var missing = S.devicesStale || S.rulesStale || !S.devLoaded;
     var interval = S.refreshMode === 'powersave' ? 60000 : 20000;
     var due = S.page === 'devices' && S.fullDevicesAt && Date.now() - S.fullDevicesAt >= interval;
     var mustFetchFullDevs = !fullAttempted && !(S.devRetryAt > Date.now()) &&
       (missing || due || needsRefresh || sigChanged || (wantDev && !syncedDevs));
-    if (needsRefresh && needsRefresh === S.devRefreshPending && (mustFetchFullDevs || fullAttempted)) S.devRefreshPending = 0;
     return (mustFetchFullDevs ? loadDevices(pollGen) : Promise.resolve()).then(function () {
       if (stopped() || pollGen !== api.writeGen || api.writeInFlight > 0) return;
+      // 完整名册返回后才消费本轮事件。慢读取期间新到的事件留给下一轮。
+      if (needsRefresh && needsRefresh === S.devRefreshPending && (mustFetchFullDevs || fullAttempted)) S.devRefreshPending = 0;
       if (l.devices_sig && S.devLoaded && !S.devicesStale && !S.rulesStale && (fullAttempted || mustFetchFullDevs)) S.sig = l.devices_sig;
       if (!wasOk) { S.bootErr = ''; if (S.page === 'devices') renderDevices(false); }
       if (S.page === 'devices') {
         paintHero(false); drawSpark(); paintFresh();
-        if (shapeOf(true) !== prevShape) renderDevList(false);
-        else if (syncedDevs || wantDev || mustFetchFullDevs || fullAttempted) patchRates();
+        if (shapeOf(true) !== (S.renderedDeviceShape || prevShape)) {
+          if (prevSig && sigChanged && S.refreshMode !== 'powersave' && !S.devicesStale && !S.rulesStale) burstUntil = Date.now() + 5000;
+          renderDevList(false);
+        } else if (syncedDevs || wantDev || mustFetchFullDevs || fullAttempted) patchRates();
       }
       if (S.page === 'stats' && S.aseg === 'stats') updateStatsCounters();
       if (S.page === 'settings') {
@@ -3106,7 +3135,10 @@ function pollOnce() {
   }).then(function () {
     pollBusy = false;
     if (stopped()) return;
-    if (!S.connected || pollGen !== api.writeGen || api.writeInFlight > 0) { schedulePoll(); return; }
+    if (!S.connected || pollGen !== api.writeGen || api.writeInFlight > 0) {
+      schedulePoll(S.connected && S.devRefreshPending ? 300 : undefined);
+      return;
+    }
     if (!api.writeInFlight && typeof v6OnPollTick === 'function') v6OnPollTick(tickN);
     if (reportsReady && S.page === 'stats' && S.aseg === 'dpi' && tickN % 3 === 0 && !enterT && !statsEntryPending) {
       // 刚进入时已全量加载。避免同一轮或紧接着的聚合轮询重复发起，后续周期照常刷新。
@@ -3121,13 +3153,17 @@ function pollOnce() {
     if (reportsReady && S.page === 'apps' && tickN % 5 === 0) loadApps().then(function () {
       if (S.page === 'apps' && !stopped() && S.connected) paintAppsObservation();
     });
-    schedulePoll();
+    schedulePoll(S.devRefreshPending && S.devRefreshPending !== needsRefresh ? 0 : undefined);
   });
 }
 // 断连时废弃全部实时读取。已经发出的旧请求即使在重连之后返回，也不再持有当前读取槽。
 function invalidateDpiSession(reason) {
   if (typeof paintUpdateNotice === 'function') paintUpdateNotice();
   S.dpiSession = (S.dpiSession || 0) + 1;
+  S.spark.length = S.sparkTx.length = 0;
+  S.sparkFrame = '';
+  var banner = $('#rollback-banner');
+  if (banner) banner.remove();
   if (typeof syncFeaturePanel === 'function') syncFeaturePanel(false);
   if (typeof v6InvalidateReads === 'function') v6InvalidateReads();
   // 测量和二次确认只属于当前连接。复用退出时的清空、取消与迟到回执处理。
@@ -3156,7 +3192,7 @@ function invalidateDpiSession(reason) {
 // 仅比较有限状态；画像列表的下一个到期点由绘制时计算。这里不读接口，也不新增定时器。
 function observationKey() {
   var obs = dpiObservation(), attr = selfAttribution(), report = studioStatus();
-  return [obs.status, obs.hasStats, obs.reason, attr.status, report.v, report.cls].join('|');
+  return [obs.status, obs.usable, obs.hasStats, obs.reason, attr.status, report.v, report.cls].join('|');
 }
 function refreshObservationAge() {
   if (!reportsReady || document.hidden) return;
@@ -3182,12 +3218,28 @@ function stopSlowPolls() {
   clearInterval(freshT); freshT = 0;
   slowT.forEach(clearInterval); slowT = [];
 }
+// 归因样本仅在 10 秒内有效。前台使用轻量快照，避免跟随 SSE 空闲时的慢轮询。
+function refreshActiveDpi() {
+  var page = S.page, gen = api.writeGen, rev = S.hotspotRev, session = S.dpiSession, timers = slowT;
+  function visible() {
+    return reportsReady && backgroundReadsAllowed() && !api.writeInFlight && S.refreshMode !== 'powersave' &&
+      !enterT && S.page === page && (page === 'apps' || (page === 'stats' && S.aseg === 'dpi' && !statsEntryPending));
+  }
+  if (!visible() || !(S.self && S.self.enabled === true || S.studio && S.studio.capture && S.studio.capture.capture_requested === true)) return;
+  if (dpiRead && dpiRead.gen === gen && dpiRead.rev === rev) return;
+  return loadDpiState().then(function () {
+    if (timers !== slowT || gen !== api.writeGen || rev !== S.hotspotRev || session !== S.dpiSession || !visible()) return;
+    if (page === 'apps') paintAppsObservation();
+    else paintDpi(true);
+  });
+}
 function startSlowPolls() {
   stopSlowPolls();
   if (!backgroundReadsAllowed()) return;
   warmVector();
   startFreshTick();
-  slowT = [setInterval(function () { if (!document.hidden) loadAlerts(); }, 60000),
+  slowT = [setInterval(refreshActiveDpi, 5000),
+    setInterval(function () { if (!document.hidden) loadAlerts(); }, 60000),
     setInterval(function () { if (!document.hidden) loadOffload(); }, 60000),
     setInterval(function () { if (!document.hidden && S.page !== 'apps' && S.page !== 'stats') loadDpiState().then(paintAppsDot); }, 25000),
     setInterval(function () { if (!document.hidden && S.page === 'devices') { loadOnlineHours(); loadUsage(); } }, 600000),
@@ -3197,15 +3249,20 @@ document.addEventListener('visibilitychange', function () {
   if (hncControlBlocked()) return;
   if (typeof v6OnVisibility === 'function') v6OnVisibility(document.hidden);
   if (document.hidden) {
+    burstUntil = 0;
     if (S.limitChecks) refreshLimitChecks(true);
     stopSignalSheetPoll();
     clearTimeout(pollT); stopSSE(); stopSlowPolls();
   } else {
     if (S.booted && S.connected) {
       if (isSignalSheetOpen()) startSignalSheetPoll();
+      // 后台收到的响应可能先更新了内存，TTL 也可能已过。按上次实际绘制的行核对。
+      if (S.page === 'devices' && S.renderedDeviceShape && S.renderedDeviceShape !== shapeOf(true)) renderDevList(false, { entering: true });
       if (S.pendingEntry === S.page || (S.page === 'stats' && statsEntryPending)) onEnter(S.page);
       else refreshObservationAge();
-      startSlowPolls(); burstUntil = Date.now() + 2000; schedulePoll(0); loadAlerts(); startSSE();
+      startSlowPolls();
+      if (S.dpiReadAt && Date.now() - S.dpiReadAt >= 5000) refreshActiveDpi();
+      schedulePoll(0); loadAlerts(); startSSE();
     }
     else if (!booting) { boot(true); }
   }
@@ -3214,7 +3271,7 @@ document.addEventListener('visibilitychange', function () {
 /* ═════════════════════ 启动 ═════════════════════
  * 旧版 bug: health 失败后重试成功只恢复了设备轮询, 配置/能力/告警/offload 全停在默认值。
  * 这里 boot() 每次都走完整初始化。 */
-var booting = null;
+var booting = null, restartPending = false, rollbackReadSeq = 0;
 // 直接使用管理器本机桥接。后端已停止时仍能读取状态和恢复服务。
 var controlBusy = false, controlPaused = false;
 function hncControlBlocked() { return controlBusy || controlPaused || !!S.logoutNotice; }
@@ -3323,10 +3380,34 @@ function runLocalControl(action) {
     showLocalControl('暂时无法确认服务状态', errText(err), true, action === 'pause');
   });
 }
+function restartService(button) {
+  if (!backgroundReadsAllowed() || restartPending) return toast('请等待后端重新连接', 'warn');
+  var session = S.dpiSession;
+  return confirmSheet('重启 HNC 服务？', '将停止后台服务并清理运行中的规则，保留已保存的配置。清理失败时不会自动重启，请在本机查看服务日志。', '重启').then(function (ok) {
+    if (!ok || session !== S.dpiSession || !backgroundReadsAllowed() || restartPending) return;
+    restartPending = true;
+    return busyWhile(button, api.action('restart_service', {}, { timeout: 20000, maxTime: 18 })).then(function () {
+      if (session !== S.dpiSession || hncControlBlocked()) { restartPending = false; return; }
+      // 后端只确认已提交。保留页面，用断线时的初始化流程验证连接并重读全部数据。
+      S.booted = S.connected = false;
+      S.bootErr = '';
+      stopSSE(); stopSlowPolls();
+      invalidateDpiSession('等待后端重新连接');
+      if (typeof v6OnVisibility === 'function') v6OnVisibility(true);
+      if (KSU) { secret = ''; secretAt = 0; }
+      toast('已提交重启请求，正在等待后端重新连接…');
+      schedulePoll(2000);
+    }, function (err) {
+      restartPending = false;
+      if (session === S.dpiSession) toast(errText(err), 'err');
+    });
+  });
+}
 function boot(retry) {
   function stopped() { return document.hidden || hncControlBlocked(); }
   if (stopped()) return Promise.resolve();
   if (booting) return booting;
+  var bootHealth = null, receiptSeq = ++rollbackReadSeq;
   S.cleanupView = (S.cleanupView || 0) + 1;
   S.booted = false;
   S.vectorRetryAt = 0;
@@ -3349,8 +3430,7 @@ function boot(retry) {
     return api.get('/api/health', null, { timeout: 6000 }).then(function (h) {
       if (stopped()) return;
       if (h && typeof h === 'object') S.lastHealth = h;
-      // v5.29 T3: 升级回滚横幅(数据来自 /api/health 的 rollback 段)
-      try { showRollbackBanner(h && h.rollback); } catch (e) {}
+      bootHealth = h || {};
       return Promise.all([loadLive(), loadConfig().catch(function () {}), loadCaps(), loadTemplates(), loadAppLimits()]);
     }).then(function () {
       return bootDevices();
@@ -3361,7 +3441,9 @@ function boot(retry) {
     return loadVectorSync({ boot: 1, devices: 1 }).then(function (sr) {
       if (stopped()) return;
       var g = sr.got || {};
-      try { if (S.lastHealth && S.lastHealth.rollback) showRollbackBanner(S.lastHealth.rollback); } catch (_) {}
+      var raw = sr.raw || {};
+      if (raw.health && Object.prototype.hasOwnProperty.call(raw.health, 'rollback')) bootHealth = raw.health;
+      else if (Object.prototype.hasOwnProperty.call(raw, 'rollback')) bootHealth = raw;
       var rest = [];
       if (!g.live) rest.push(loadLive());
       if (!g.cfg) rest.push(loadConfig().catch(function () {}));
@@ -3381,6 +3463,7 @@ function boot(retry) {
     if (stopped()) return;
     if (!S.connected) throw new Error('未能确认当前连接状态');
     S.booted = true; S.bootErr = '';
+    checkBootRollback(bootHealth, receiptSeq);
     if (typeof paintUpdateNotice === 'function') paintUpdateNotice();
     if (typeof syncFeaturePanel === 'function') syncFeaturePanel(true);
     $('#mode-pill').hidden = false; $('#mode-pill').textContent = IS_LOCAL ? '本机' : '远程';
@@ -3403,7 +3486,8 @@ function boot(retry) {
     if (typeof v6BootInit === 'function') v6BootInit();
     loadEncdns().then(function (e) { if (e) S.devices.forEach(function (x) { if (S.open[x.mac] || S.sel === x.mac) refreshCard(x.mac); }); });   // 设备卡的按设备加密 DNS
     loadAlertConfig().then(paintUsage, paintUsage);
-    if (retry) toast('已连接 HNC 后端');
+    if (retry || restartPending) toast('已连接 HNC 后端');
+    restartPending = false;
   }).catch(function (e) {
     if (hncControlBlocked()) return;
     S.connected = false; S.bootErr = errText(e); stopSSE(); stopSlowPolls();
@@ -3471,25 +3555,49 @@ window.__hnc6 = { S: S, go: go, api: api, boot: boot, L: L, setLgVariant: setLgV
 // 数据: /api/health 的 rollback 段(rollback.go 转出; from = 启动失败的新版,
 // to = 退回到的上一版)。rolled 且未 ack 时显示, 带「导出诊断包」与「知道了」
 // (POST /api/rollback_ack 写 data/rollback.ack, 横幅消失)。
-function rollbackBannerText(rb) {
-  var bad = rb.from_name || rb.from, good = rb.to_name || rb.to;
-  var t = '检测到 ' + (bad && bad !== 'unknown' ? 'v' + bad : '新版本') + ' 启动失败';
-  if (rb.action === 'recorded_only') t += '(自动回滚已关闭,本次只记录)';
-  else if (rb.action === 'no_snapshot') t += ',但没有上一版的快照,无法自动退回';
-  else t += ',已自动退回 ' + (good && good !== 'unknown' ? 'v' + good : '上一版');
-  return t + ';请把诊断包发给开发者';
+function checkBootRollback(health, seq) {
+  // 聚合快照通常只有 healthy 布尔量。仅在本次连接建立后补读一次，不阻塞启动或周期轮询。
+  var session = S.dpiSession;
+  Promise.resolve().then(function () {
+    return health || api.get('/api/health', null, { timeout: 6000 });
+  }).then(function (h) {
+    if (seq !== rollbackReadSeq || session !== S.dpiSession || !S.booted || !S.connected || hncControlBlocked()) return;
+    if (h && Object.prototype.hasOwnProperty.call(h, 'rollback')) showRollbackBanner(h.rollback, h.version_code);
+  }).catch(function () { /* 回滚提示不可用不影响已验证的连接。 */ });
 }
-function showRollbackBanner(rb) {
-  if (!rb || !rb.rolled || rb.acknowledged) return;
+function rollbackBannerText(rb, runtimeCode) {
+  var bad = rb.from_name || rb.from;
+  var head = '检测到 ' + (bad && bad !== 'unknown' && bad !== '0' ? 'v' + bad : '新版本') + ' 启动失败。';
+  if (rb.action === 'recorded_only') return head + '自动回滚已关闭，本次只记录未回滚。';
+  if (rb.action === 'no_snapshot') return head + '没有可用快照，无法自动退回。';
+  var code = /^0*[1-9]\d{0,8}$/;
+  if (rb.action !== 'rolled_back' || !code.test(rb.from) || !code.test(rb.to) || Number(rb.to) === Number(rb.from)) {
+    return head + '回滚结果未确认，请核对运行版本和配置。';
+  }
+  if (code.test(runtimeCode) && Number(runtimeCode) !== Number(rb.to)) {
+    return head + '运行版本与回滚记录不一致，回退结果未确认。请核对版本和配置。';
+  }
+  var target = 'v' + (rb.to_name || rb.to);
+  var current = rb.pinned && code.test(runtimeCode) && Number(runtimeCode) === Number(rb.to) ? '已固定运行 ' + target : '记录显示已退回 ' + target;
+  var text = head + current + '，管理器可能仍显示安装版本。';
+  var reason = String(rb.reason || '').split(/\s+/);
+  if (reason.indexOf('config_restore=skipped') >= 0) return text + '跳过了配置恢复，保留了原有配置。';
+  if (reason.indexOf('config_restore=absent') >= 0) return text + '没有配置快照，请核对配置。';
+  if (reason.indexOf('config_restore=restored') >= 0) return text + '已恢复配置快照。';
+  return text + '记录未注明配置恢复结果，请核对配置。';
+}
+function showRollbackBanner(rb, runtimeCode) {
   var old = document.getElementById('rollback-banner');
   if (old) old.remove();
+  if (!rb || !rb.rolled || rb.acknowledged) return;
   var bar = document.createElement('div');
   bar.id = 'rollback-banner';
+  bar.setAttribute('role', 'status');
   bar.style.cssText = 'position:sticky;top:0;z-index:900;background:#5a3a00;color:#ffd79a;' +
     'padding:10px 14px;font-size:13px;line-height:1.6;display:flex;gap:10px;align-items:center;flex-wrap:wrap';
   var txt = document.createElement('span');
-  txt.style.flex = '1';
-  txt.textContent = rollbackBannerText(rb);
+  txt.style.cssText = 'flex:1 1 180px;min-width:0;overflow-wrap:anywhere';
+  txt.textContent = rollbackBannerText(rb, runtimeCode);
   var btnCss = 'padding:4px 14px;border:0;border-radius:6px;background:#ffd79a;color:#3a2a00;cursor:pointer';
   var diagBtn = document.createElement('button');
   diagBtn.textContent = '导出诊断包';
@@ -3499,8 +3607,17 @@ function showRollbackBanner(rb) {
   okBtn.textContent = '知道了';
   okBtn.style.cssText = btnCss;
   okBtn.onclick = function () {
-    api.post('/api/rollback_ack', {}).then(function () { bar.remove(); })
-      .catch(function () { toast('确认失败,请重试'); });
+    if (okBtn.disabled) return;
+    okBtn.disabled = true;
+    api.post('/api/rollback_ack', {}).then(function (reply) {
+      if (!reply || reply.acknowledged !== true) throw new Error('未收到回滚确认，请重试');
+      if (bar !== document.getElementById('rollback-banner')) return;
+      rollbackReadSeq++;
+      bar.remove();
+    }).catch(function (e) {
+      okBtn.disabled = false;
+      if (bar === document.getElementById('rollback-banner')) toast(errText(e), 'err');
+    });
   };
   bar.appendChild(txt); bar.appendChild(diagBtn); bar.appendChild(okBtn);
   var body = document.body || document.documentElement;
@@ -3728,7 +3845,7 @@ function showRollbackBanner(rb) {
         clearSignalClientHistory();
       }
       _lastLiveSim = curSim;
-      _origApplyLive(l);
+      return _origApplyLive.apply(this, arguments);
     };
   }
 

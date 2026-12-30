@@ -7,7 +7,7 @@ import (
 )
 
 func TestLeashActorRejectsUnverifiedState(t *testing.T) {
-	for _, mode := range []string{"foreign", "ack-only", "stale", "same-index", "script", "swapped"} {
+	for _, mode := range []string{"foreign", "ack-only", "stale", "same-index", "script", "swapped", "foreign-split"} {
 		t.Run(mode, func(t *testing.T) {
 			dir := setupNativeTierTestEnv(t, "wlan2")
 			actor := NewDataplaneActor()
@@ -57,6 +57,10 @@ func TestLeashActorRejectsUnverifiedState(t *testing.T) {
 				if mode == "foreign" || stale || dev != "wlan2" || i != idx {
 					return st, errors.New("unowned generation")
 				}
+				st.def.RateBps, st.def.CeilBps = DefaultHTBRootRateBps, DefaultHTBRootRateBps
+				if mode == "foreign-split" {
+					st.def.RateBps = kbpsToBytesPerSec(5000)
+				}
 				if !missing {
 					st.target = activeMockLeash(spec, 1500)
 				}
@@ -84,7 +88,7 @@ func TestLeashActorRejectsUnverifiedState(t *testing.T) {
 			if err == nil || actor.Status().UpdateLeashKbps != 0 {
 				t.Fatalf("unverified operation was published: err=%v writes=%d kbps=%d", err, writes, actor.Status().UpdateLeashKbps)
 			}
-			if (mode == "foreign" || mode == "swapped") && writes != 0 || mode == "stale" && writes != 1 {
+			if (mode == "foreign" || mode == "foreign-split" || mode == "swapped") && writes != 0 || mode == "stale" && writes != 1 {
 				t.Fatalf("unsafe writes=%d", writes)
 			}
 		})

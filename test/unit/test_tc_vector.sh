@@ -48,6 +48,42 @@ if ve_result 0 full; then
 else test_fail '无关过滤器阻止正常启用'; fi
 mock_teardown
 
+test_start "Vector：下行 1M、上行显式 1G，护航和撤销均保留两侧共享保底"
+tc_vector_env
+echo 1Mbit > "$HNC_DIR/tc-wlan2.main-rate"
+for dev in wlan2 ifb0; do
+    echo 'class htb 1:9999 parent 1:1 prio 3 rate 512bit ceil 1Gbit' > "$HNC_DIR/tc-$dev.bg"
+done
+ve_run wlan2 on 85
+if ve_result 0 full && grep -q 'rate 512bit ceil 1000kbit' "$HNC_DIR/tc-wlan2.ve" &&
+    grep -q 'rate 512bit ceil 1000000kbit' "$HNC_DIR/tc-ifb0.ve" &&
+    grep -q 'prio 7 rate 512bit ceil 850kbit' "$HNC_DIR/tc-wlan2.bg" &&
+    grep -q 'prio 7 rate 512bit ceil 850000kbit' "$HNC_DIR/tc-ifb0.bg"; then
+    ve_run wlan2 off
+    if ve_result 0 off && [ ! -s "$HNC_DIR/tc-wlan2.ve" ] && [ ! -s "$HNC_DIR/tc-ifb0.ve" ] &&
+        grep -q 'prio 3 rate 512bit ceil 1000000kbit' "$HNC_DIR/tc-wlan2.bg" &&
+        grep -q 'prio 3 rate 512bit ceil 1000000kbit' "$HNC_DIR/tc-ifb0.bg"; then test_pass
+    else test_fail '撤销护航未归还共享背景上限'; fi
+else test_fail '两侧共享保底或背景上限错误'; fi
+mock_teardown
+
+test_start "Vector：仅下行 10M，IFB 撤销失败后精确恢复两侧不同的保底"
+tc_vector_env
+echo 10Mbit > "$HNC_DIR/tc-wlan2.main-rate"
+echo 'class htb 1:9999 parent 1:1 prio 3 rate 512bit ceil 1Gbit' > "$HNC_DIR/tc-wlan2.bg"
+ve_run wlan2 on 85
+if ve_result 0 full; then
+    echo 'class del .*8010' > "$HNC_DIR/tc-ifb0.reject"
+    ve_run wlan2 off
+    if [ "$ve_rc" = 14 ] && grep -qx 'VECTOR_ROLLBACK=verified' "$HNC_DIR/result" &&
+        grep -q 'rate 512bit ceil 10000kbit' "$HNC_DIR/tc-wlan2.ve" &&
+        grep -q 'rate 512bit ceil 8500kbit' "$HNC_DIR/tc-wlan2.bg" &&
+        grep -q 'rate 100000kbit ceil 1000000kbit' "$HNC_DIR/tc-ifb0.ve" &&
+        grep -q 'rate 1Gbit ceil 1Gbit' "$HNC_DIR/tc-ifb0.bg"; then test_pass
+    else test_fail '失败补偿错误改写共享或独立背景池'; fi
+else test_fail '仅下行共享时无法启用护航'; fi
+mock_teardown
+
 for target in 'class add .*8010' 'qdisc replace .*8010' 'filter add .*prio 5' 'class change .*9999'; do
     test_start "Vector：IFB 虚假 ACK ($target)，回滚 AP 及 IFB"
     tc_vector_env
@@ -60,7 +96,7 @@ for target in 'class add .*8010' 'qdisc replace .*8010' 'filter add .*prio 5' 'c
     mock_teardown
 done
 
-for conflict in wrong_leaf default_leaf no_marker stale_cred bad_pref readback chain root; do
+for conflict in wrong_leaf default_leaf default_split no_marker stale_cred bad_pref readback chain root; do
     test_start "Vector：$conflict 预检失败不写任一方向"
     tc_vector_env
     case "$conflict" in
@@ -71,6 +107,7 @@ for conflict in wrong_leaf default_leaf no_marker stale_cred bad_pref readback c
                 echo 'qdisc fq_codel 7005: parent 1:8010' > "$HNC_DIR/tc-ifb0.ve-leaf"
             fi ;;
         default_leaf) echo 'qdisc sfq 8000: parent 1:9999' > "$HNC_DIR/tc-ifb0.default-leaf" ;;
+        default_split) echo 'class htb 1:9999 parent 1:1 prio 3 rate 5Mbit ceil 1Gbit' > "$HNC_DIR/tc-ifb0.bg" ;;
         stale_cred) echo 12 > "$HNC_SYS_NET/wlan2/ifindex" ;;
         bad_pref) echo 'filter protocol all pref 4 fw chain 0 handle 0x1000000/0x3000000 classid 1:11' > "$HNC_DIR/tc-wlan2.filters" ;;
         readback) touch "$HNC_DIR/tc-ifb0.filter-unreadable" ;;

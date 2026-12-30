@@ -105,12 +105,13 @@ printf '203.0.113.10 douyin aa:bb:cc:dd:ee:05\n2408:8000::99 douyin aa:bb:cc:dd:
 HNC_DIR="$HNC_TEST_DIR" sh "$HNC_REPO_ROOT/bin/apply_app_limits.sh" >/dev/null 2>&1
 
 assert_mock_called "qdisc del dev wlan2 parent 1:5" "转为内部节点前先摘除 1:5 直接叶子" && \
-assert_mock_called "class add dev wlan2 parent 1:5 classid 1:9001 htb rate 5000kbit ceil 5000kbit" "8Mbps 应用必须被钳制到父设备 ceil 5000kbit" && \
+assert_mock_called "class add dev wlan2 parent 1:5 classid 1:9001 htb rate 1666kbit ceil 5000kbit" "8Mbps 应用上限钳制到设备 5Mbps，三条保底各取至多一份" && \
 assert_mock_called "class add dev wlan2 parent 1:5 classid 1:9002 htb rate 1000kbit ceil 1000kbit" "1Mbps 应用挂在 parent 1:5 下" && \
 assert_mock_not_called "parent 1:1 classid 1:9001" "绝不能挂在根 1:1 下突破设备总限速" && \
 assert_mock_called "filter add dev wlan2 parent 1:5 protocol all prio 1 handle 0x04000000/0xfc000000 fw flowid 1:9001" && \
 assert_mock_called "filter add dev wlan2 parent 1:5 protocol all prio 1 handle 0x08000000/0xfc000000 fw flowid 1:9002" && \
-assert_mock_called "parent 1:5 classid 1:9e05 htb rate 1000kbit ceil 5000kbit" "剩余带宽不足时兜底子类保底 1000kbit 且 ceil=5000kbit" && \
+assert_mock_called "parent 1:5 classid 1:9e05 htb rate 2334kbit ceil 5000kbit" "兜底子类分配剩余 2334kbit 且 ceil=5000kbit" && \
+assert_eq 5000 "$(awk '$5=="1:5" {for(i=6;i<NF;i++)if($i=="rate")s+=$(i+1)}END{print s}' "$HNC_TEST_DIR/app-tc.classes")" "全部应用和兜底的保底之和等于设备上限" && \
 assert_mock_called "qdisc replace dev wlan2 parent 1:9e05 handle 9e05: fq_codel" && \
 assert_mock_called "filter add dev wlan2 parent 1:5 protocol all prio 9 u32 match u32 0 0 flowid 1:9e05" "兜底 u32 防逃逸至 1:9999" && \
 assert_eq "wlan2 5" "$(cat "$HNC_TEST_DIR/run/app_limits.devs")" "记录活跃 app_limits 设备类" && \

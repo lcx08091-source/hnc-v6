@@ -1141,6 +1141,7 @@ type dpiEvalStartup struct {
 	SwitchHit     int     `json:"switch_hit"`     // 其中被启动事件认出的
 	SwitchRate    float64 `json:"switch_rate"`    // 切换识别率
 	Events        int     `json:"events"`         // 交叉验证产生的事件数
+	EventsJudged  int     `json:"events_judged"`  // 有前台对照的事件数，明确上报 0
 	EventsCorrect int     `json:"events_correct"` // 其中事件时刻附近真值前台就是该应用的
 	EventAccuracy float64 `json:"event_accuracy"` // 事件准确率
 	MedianLagSec  float64 `json:"median_lag_sec"` // 事件与真值时刻差的中位数(事件 − 真值)
@@ -1263,13 +1264,17 @@ func evalStartup(hncDir string, now time.Time) *dpiEvalStartup {
 		}
 		for _, e := range events {
 			res.Events++
-			if startupFGMatch(truth, e.AppID, e.Ts-10, e.Ts+60) {
+			matched, judged := startupFGMatch(truth, e.AppID, e.Ts-10, e.Ts+60)
+			if judged {
+				res.EventsJudged++
+			}
+			if matched {
 				res.EventsCorrect++
 			}
 		}
 	}
 	res.SwitchRate = ratio(res.SwitchHit, res.Switches)
-	res.EventAccuracy = ratio(res.EventsCorrect, res.Events)
+	res.EventAccuracy = ratio(res.EventsCorrect, res.EventsJudged)
 	if len(lags) > 0 {
 		sort.Float64s(lags)
 		n := len(lags)
@@ -1283,20 +1288,21 @@ func evalStartup(hncDir string, now time.Time) *dpiEvalStartup {
 	return res
 }
 
-// startupFGMatch [from, to] 内是否有某时刻真值前台就是 app
-func startupFGMatch(truth []startupFGRec, app string, from, to int64) bool {
-	cur := ""
-	for _, t := range truth {
-		if t.ts <= from {
-			cur = t.app
-			continue
-		}
+// 前台仅在切换时记一行。窗口起点沿用当天最近记录，之后核对窗口内的切换。
+// 当天缺记录或第一条记录还在窗口之后时，保留识别事件，不将其计为认错。
+func startupFGMatch(truth []startupFGRec, app string, from, to int64) (matched, judged bool) {
+	start := sort.Search(len(truth), func(i int) bool { return truth[i].ts > from })
+	if start > 0 {
+		start--
+	}
+	for _, t := range truth[start:] {
 		if t.ts > to {
 			break
 		}
+		judged = true
 		if t.app == app {
-			return true
+			return true, true
 		}
 	}
-	return cur == app
+	return false, judged
 }

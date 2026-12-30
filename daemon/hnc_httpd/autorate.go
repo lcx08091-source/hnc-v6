@@ -4,6 +4,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net"
@@ -289,11 +290,25 @@ func (c *autorateCtl) resetDisabledStateLocked(sleepReason string) {
 	c.lastUpstreamIface = ""
 }
 
+// 仅还原控制器的原配置，不唤醒采样或重新提交网络操作。
+func (c *autorateCtl) restoreAutorateConfig(cfg autorateConfig, prior autorateStatus) error {
+	err := c.saveConfigToDisk(cfg)
+	c.mu.Lock()
+	c.revision++
+	c.cfg, c.st = cfg, prior
+	c.mu.Unlock()
+	if err != nil {
+		return fmt.Errorf("恢复自适应配置文件失败: %w", err)
+	}
+	return nil
+}
+
 func (c *autorateCtl) DisableFromStaticShaper() error {
 	cfg := c.Config()
 	if !cfg.Enabled {
 		return nil
 	}
+	prior := c.Snapshot()
 	cfg.Enabled = false
 	if err := c.saveConfigToDisk(cfg); err != nil {
 		return err
@@ -306,11 +321,23 @@ func (c *autorateCtl) DisableFromStaticShaper() error {
 	c.resetDisabledStateLocked("")
 	c.st.UpdatedAt = time.Now().Unix()
 	c.mu.Unlock()
-	c.Poke()
-	if srv != nil && globalShaperIface(srv.hncDir) != "" {
-		_, err := srv.shaperArbiter().UpdateAutorate(time.Now(), globalShaperIface(srv.hncDir), false, 0, 0, true)
-		return err
+	if srv != nil {
+		if iface := globalShaperIface(srv.hncDir); iface != "" {
+			arb := srv.shaperArbiter()
+			_, err := arb.UpdateAutorate(time.Now(), iface, false, 0, 0, true)
+			if errors.Is(err, errHTBIncompleteRollback) {
+				// 静态切换先保存了关闭开关。数据面无法确认时，原样归还动态配置，
+				// 不用 ApplyConfig 或 Poke 再触发一轮下发。
+				cfg.Enabled = true
+				saveErr := c.restoreAutorateConfig(cfg, prior)
+				arb.restoreAutorateIntent(iface, prior)
+				return errors.Join(err, saveErr)
+			}
+			c.Poke()
+			return err
+		}
 	}
+	c.Poke()
 	return nil
 }
 
@@ -412,8 +439,21 @@ func (c *autorateCtl) ApplyConfig(next autorateConfig, hotspotIface string) acti
 	return result
 }
 
+func (a *RootShaperArbiter) restoreAutorateIntent(iface string, prior autorateStatus) {
+	release := a.beginUpdate()
+	defer release()
+	a.mu.Lock()
+	a.setAutorateInputLocked(time.Now(), iface, prior.Enabled, prior.CurDownMbps, prior.CurUpMbps)
+	a.mu.Unlock()
+}
+
 func (a *RootShaperArbiter) undoAutorate(iface string, prior autorateStatus, kind string, cause error) actionResp {
 	r := actionResp{Error: kind, Status: actionStatusPartial, Detail: cause.Error(), Steps: map[string]string{"rollback": actionStepFailed}}
+	if errors.Is(cause, errHTBIncompleteRollback) {
+		a.restoreAutorateIntent(iface, prior)
+		r.Detail += "。已保留原自适应设置，原队列状态未能确认"
+		return r
+	}
 	if globalShaperIface(a.srv.hncDir) != iface {
 		a.ResetForHotspotOff(time.Now())
 		r.Detail += "。原接口已不可用，配置保持不变"

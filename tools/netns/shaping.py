@@ -2,7 +2,53 @@
 import math
 from pathlib import Path
 import re
-from sandbox import call, require
+from sandbox import call, require, write
+
+
+def stacked(lab, result):
+    """单设备上下行分离。先只开总控，再加设备、切单向、关总控、重开总控。"""
+    from measure import transfer
+    result["measurements"] = []
+    for case, family, down, up, device in (
+            ("global", 4, 10, 10, 0), ("added", 6, 10, 10, 20),
+            ("down", 4, 10, 0, 20), ("up", 6, 0, 10, 20),
+            ("removed", 4, 0, 0, 20), ("reapplied", 4, 10, 10, 20)):
+        if case == "added":
+            lab.limit(device, shared=True)
+        else:
+            options = dict(enabled="true", autorate_enabled="false",
+                           rate_down=f"{down}mbit" if down else "0", rate_up=f"{up}mbit" if up else "0")
+            if not down and not up:
+                options = dict(enabled="false")
+            reply = lab.action("global_shaper_set", **options)
+            require(reply.get("status") == "verified", "总控状态未核实 " + case)
+        for direction, target, iface in (("down", down, "wlan2"), ("up", up, "ifb0")):
+            label = case + "-" + direction
+            actual = call("tc", "-s", "class", "show", "dev", iface)
+            Path("/out", label + ".classes").write_text(actual + "\n")
+            cap = "10Mbit" if target else "1Gbit"
+            require(re.search(rf"^class htb 1:1 root .*rate {cap} ceil {cap}\b", actual, re.M),
+                    "总控与本轮接口不一致 " + label)
+            if device:
+                floor = "512bit" if target else f"{device}Mbit"
+                require(re.search(rf"^class htb 1:(?!9999\b)[0-9a-f]+ parent 1:1 .*"
+                                  rf"rate {floor} ceil {device}Mbit\b", actual, re.M),
+                        "单设备保底或上限不正确 " + label)
+            row = {"phase": case, "attempts": []}
+            result["measurements"].append(row)
+            for attempt in (1, 2):
+                sample, _ = transfer(lab, family, direction, "TCP", target or device,
+                                     4, f"{label}-{attempt}")
+                row["attempts"].append(sample)
+                write("sla_result.json", result)
+                print(label, sample["mbps"], "Mbps", flush=True)
+                if sample["passed"]:
+                    break
+            require(sample["passed"], "接收速率不符合目标 " + label)
+    require(lab.action("global_shaper_set", enabled="false").get("status") == "verified",
+            "最终撤销总控失败")
+    require(lab.action("rule_clear", mac=lab.mac)["status"] == "applied", "设备撤限失败")
+    lab.reachable()
 
 
 def root_classes(expected_speed, expected_kib):

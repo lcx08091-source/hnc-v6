@@ -114,29 +114,44 @@ type rootDeviceTarget struct {
 	fw6                 bool   // pref 3 的 ipv6。
 }
 
+func deviceClassMarker(dir, iface string, idx int, minor uint16) string {
+	return filepath.Join(dir, "run", fmt.Sprintf("tc_class_owned_%s.%d.%x", iface, idx, minor))
+}
+
+func hasDeviceClassMarker(path string, minor uint16) bool {
+	b, _, err := readBackupRegular(path, 128)
+	return err == nil && strings.TrimSpace(string(b)) == fmt.Sprintf("%x", minor)
+}
+
 func inspectRootDevice(fd, idx int, dir string, minor uint16, mark, mask uint32, qdiscs []rtnlQdiscBrief, classes map[string]HTBClassStat) (rootDeviceTarget, error) {
+	var res rootDeviceTarget
+	root, err := inspectOwnedHTBRoot(dir, idx, rtnlDefMinor, qdiscs, classes)
+	if err != nil {
+		return res, err
+	}
+	dump, err := deviceRootFiltersOnSocket(fd, idx)
+	if err != nil {
+		return res, err
+	}
+	return inspectDeviceAtRoot(root, idx, dir, minor, mark, mask, qdiscs, classes, dump)
+}
+
+// 同一批子类共用一次根、过滤器和叶队列读回，逐类验证归属。
+func inspectDeviceAtRoot(root ownedHTBState, idx int, dir string, minor uint16, mark, mask uint32, qdiscs []rtnlQdiscBrief, classes map[string]HTBClassStat, dump []deviceRootFilter) (rootDeviceTarget, error) {
 	var res rootDeviceTarget
 	mid, ok := midFromHTBClassMinor(minor)
 	if !ok || mask == 0 || mask&0xffff != 0 {
 		return res, errors.New("tc: invalid device mark")
-	}
-	root, err := inspectOwnedHTBRoot(dir, idx, rtnlDefMinor, qdiscs, classes)
-	if err != nil {
-		return res, err
 	}
 	if !root.haveRoot || !root.haveDef {
 		return res, errors.New("tc: missing HNC parent or default class")
 	}
 	res = rootDeviceTarget{
 		mid: mid, classID: rtnlHtbRootMaj | uint32(minor), mark: mark, mask: mask, uplink: root.iface == "ifb0",
-		marker: filepath.Join(dir, "run", fmt.Sprintf("tc_class_owned_%s.%d.%x", root.iface, idx, minor)),
+		marker: deviceClassMarker(dir, root.iface, idx, minor),
 	}
 	main, alt := deviceLeafHandles(res.classID, res.uplink)
 	if _, err := managedLeaf(qdiscs, res.classID, main, alt); err != nil {
-		return res, err
-	}
-	dump, err := deviceRootFiltersOnSocket(fd, idx)
-	if err != nil {
 		return res, err
 	}
 	if err := res.inspectFilters(dump); err != nil {
@@ -152,7 +167,7 @@ func inspectRootDevice(fd, idx int, dir string, minor uint16, mark, mask uint32,
 				return res, nil
 			}
 		}
-		if b, _, err := readBackupRegular(res.marker, 128); err != nil || strings.TrimSpace(string(b)) != fmt.Sprintf("%x", minor) {
+		if !hasDeviceClassMarker(res.marker, minor) {
 			return res, fmt.Errorf("tc: no ownership proof for 1:%x", minor)
 		}
 	}

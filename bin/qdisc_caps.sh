@@ -246,22 +246,34 @@ qc_proc_loaded() {
 }
 
 qc_probe() {
-    local force=${1:-} now boot prev_boot allow_load=1 kind mod chosen="" available="" reason="" skipped=""
+    local force=${1:-} now boot prev_boot="" allow_load=1 kind mod chosen="" available="" reason="" skipped=""
+    local deferred=false probe_id="${QDISC_CAPS_PROBE_ID:-}"
+    case "$probe_id" in *[!A-Z2-7]*) return 64 ;; esac
+    [ "${#probe_id}" -le 64 ] || return 64
     mkdir -p "$RUN" 2>/dev/null || true
     QC_TC=$(qc_find_tc)
     QC_IP=$(qc_find_ip)
     now=${QDISC_CAPS_NOW:-$(date +%s 2>/dev/null || echo 0)}
     boot=${QDISC_CAPS_BOOT_ID:-$(cat /proc/sys/kernel/random/boot_id 2>/dev/null | tr -d '\r\n')}
-    prev_boot=$(tr -d '\n' 2>/dev/null < "$OUT" | sed -n 's/.*"boot_id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)
-    # 模块加载每次开机只试一次(watchdog 会周期重跑 capability_probe → 本脚本)。
-    if [ "$force" != "--force" ] && [ -n "$boot" ] && [ "$boot" = "$prev_boot" ]; then
+    # 手动复测只查当前队列，不能消耗或重置本次开机的首次后台探测机会。
+    # 旧版没有 deferred 标记，沿用原有的同次开机限频逻辑。
+    if [ -f "$OUT" ] && [ ! -L "$OUT" ]; then
+        prev_boot=$(sed -n 's/.*"boot_id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$OUT" | head -1)
+    fi
+    if [ "$force" != "--force" ] && [ -n "$boot" ] && [ "$boot" = "$prev_boot" ] &&
+       ! grep -q '"module_probe_deferred":[[:space:]]*true' "$OUT"; then
         allow_load=0
     fi
     # v5.20.1: capability_probe 发现本次开机 qdisc 探测超时过 → 只做 tc 探测, 不再加载模块
     local load_skip="skipped: already attempted this boot (use --force)"
     if [ -n "$QDISC_CAPS_NO_LOAD" ] && [ "$force" != "--force" ]; then
+        if [ "$QDISC_CAPS_NO_LOAD" = manual ]; then
+            [ "$allow_load" != 1 ] || deferred=true
+            load_skip="skipped: manual read-only probe"
+        else
+            load_skip="skipped: module loading timed out earlier this boot"
+        fi
         allow_load=0
-        load_skip="skipped: module loading timed out earlier this boot"
     fi
 
     trap 'qc_cleanup_dev' EXIT
@@ -332,6 +344,8 @@ qc_probe() {
     cat > "$tmp" <<EOF_QC || { rm -f "$tmp"; return 1; }
 {
   "schema": 1,
+  "probe_id": "$probe_id",
+  "module_probe_deferred": $deferred,
   "probed_at": $now,
   "boot_id": "$(qc_json_escape "$boot")",
   "kernel": "$(qc_json_escape "$(uname -r 2>/dev/null)")",

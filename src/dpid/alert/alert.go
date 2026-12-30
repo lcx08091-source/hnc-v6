@@ -6,12 +6,9 @@
 // Why JSONL for alerts: append-only, no read-modify-write races, easy to
 // stream from /api/alerts, trivial to truncate when older than 30 days.
 //
-// Why a separate known_devices.json instead of inferring "known" from
-// device_names.json (rc30.2 manual rename) and hostname_cache.json (DHCP
-// observations)? Those answer "have we ever resolved a name for this MAC?"
-// — not "has the user explicitly acknowledged this device?". An unnamed
-// device discovered via OUI fallback ("Xiaomi 设备") is still unknown
-// until the user confirms it.
+// known_devices.json 分别保存首次发现和用户确认时间。每个 MAC 在账本中只触发
+// 一次陌生设备告警，重连走普通上线提醒。自动识别名称、已读和清空告警均不会
+// 写入用户确认时间。手动标记认识时保留首次发现时间。
 //
 // 未知设备和流量异常检测与 HTTP API 共用同一份设置。
 // httpd 使用 limitCtl 的账期计数判断月度配额。
@@ -38,7 +35,7 @@ type Config struct {
 	HNCDir string
 	// Path overrides (mostly for tests). Defaults are derived from HNCDir.
 	DevicesJSON      string // hotspotd output
-	KnownDevicesPath string // our acknowledged-MAC ledger
+	KnownDevicesPath string // first discovery and explicit acknowledgement
 	AlertsJSONLPath  string // append-only alert log
 	AlertsConfigPath string // user prefs (enabled, quiet hours, etc.)
 	// Notification posting can be disabled in tests / when running outside Android.
@@ -84,8 +81,8 @@ type UnknownDevice struct {
 	// (local time). Inclusive start, exclusive end. [0,0] = no quiet time.
 	QuietHourStart int `json:"quiet_hour_start"`
 	QuietHourEnd   int `json:"quiet_hour_end"`
-	// Per-MAC re-alert cooldown. Default 30 min — if user dismissed an
-	// unknown device once but didn't mark it known, don't spam again.
+	// 账本缺项时按 MAC 查近期告警去重，默认回看 30 分钟。
+	// 已登记过的 MAC 始终按重连处理，窗口到期不会再次报陌生设备。
 	MinIntervalSec int64 `json:"min_interval_sec"`
 }
 
@@ -344,7 +341,7 @@ func recordUnknown(cfg Config, uc AlertConfig, devs map[string]Device) (map[stri
 		cooldown = 1800
 	}
 	// Validate before writing anything. Record the in-app alert first, then
-	// acknowledge the MAC. If the ledger commit fails, the recent log tells
+	// store first discovery. If the ledger commit fails, the recent log tells
 	// the next scan which records already succeeded.
 	emitted := make(map[string]bool)
 	var appendErr error

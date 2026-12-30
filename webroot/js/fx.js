@@ -607,6 +607,7 @@ function canVib() { return !!(navigator.vibrate && (!navigator.userActivation ||
 function haptic(ms) { if (fxOn('haptic') && canVib()) try { navigator.vibrate(ms || 10); } catch (_) {} }
 function applyMotion() {
   var r = document.documentElement, tp = themePhys();
+  if ((lowFx() || !fxOn('list')) && typeof stopDeviceMoves === 'function') stopDeviceMoves();
   EASE.q = tp.q; EASE.soft = tp.soft;
   r.style.setProperty('--q', tp.q);
   r.style.setProperty('--q-soft', tp.soft);

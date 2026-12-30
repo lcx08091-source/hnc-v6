@@ -41,6 +41,7 @@ INACTIVE_MARKER="$RUN/app_limits_inactive.marker"
 IPSTATS_FLAT="$RUN/app_limits_ipstats.flat"
 AL_DEVS_FILE="$RUN/app_limits.devs"
 AL_TREE_FILE="$RUN/app_limits.tree"
+AL_SLOT_FILE="$RUN/app_limits.slots.sig"
 AL_INPUT=""
 AL_READ_OK=0
 AL_MUTATING=0
@@ -340,11 +341,13 @@ _al_cleanup() {
         { [ -n "$AL_SESSION" ] && ! al_session_current; }; } && al_still_owned; then
         detach_app_hooks || log_error "failed to detach partial netfilter rules"
     fi
+    # 清理仅限仍持锁的本轮，不能在解锁后抹掉原生恢复刚发布的新槽位。
+    if [ "$rc" != 0 ] && [ "$AL_READ_OK" = 1 ] && tc_lock_verify; then
+        rm -f "$FULL_SIG_FILE" "$IPSTATS_FLAT" "$AL_SLOT_FILE"
+    fi
     tc_lock_release || rc=14
     if [ "$rc" != 0 ]; then
         log_error "app_limits: unverified state rc=$rc; defer to watchdog"
-        # 未能读全输入时保留原有现场，不能让错误路径清掉旧签名和重试凭据。
-        if [ "$AL_READ_OK" = 1 ]; then rm -f "$FULL_SIG_FILE" "$IPSTATS_FLAT"; fi
         if [ ! -e "$DIRTY" ] && [ ! -L "$DIRTY" ]; then
             tc_save_marker "$DIRTY" "" || log_error "cannot mark app limits for retry"
         fi
@@ -515,10 +518,12 @@ al_session_current() {
 
 compute_full_sig() {
     {
-        printf 'iface=%s|v6=%s|rules=%s\n' "$IFACE" "$IPV6_OK" "$APP_FW_SIG"
+        printf 'budget=2|iface=%s|v6=%s|rules=%s\n' "$IFACE" "$IPV6_OK" "$APP_FW_SIG"
         cat "$LIMITS_FLAT" 2>/dev/null
         printf 'generation=%s|session=%s|flat=%s|names=%s\n%s\n' "$IFACE_IDX" "$AL_SESSION" "$FLAT_FRESH" "$NAMES_FRESH" "$DEV_MAC_IP_MAP"
         printf 'targets=%s\n' "$AL_LIVE"
+        if [ -f "$AL_INPUT/applied_slots" ]; then cat "$AL_INPUT/applied_slots"
+        elif [ -f "$AL_INPUT/old_slots" ]; then cat "$AL_INPUT/old_slots"; fi
         sort "$EFF_IP_APP_FLAT"
         sort "$IPNAME_APP_FLAT"
         cat "$RULES" 2>/dev/null
@@ -530,10 +535,12 @@ compute_full_sig() {
 # 签名须与当前 ifindex、内核 class 的 parent/rate/ceil、叶子及有效过滤器共同吻合。
 # 同一父类只读一轮过滤器，避免按目的 IP 数量启动 tc。
 app_classes_alive() {
-    local sig="${1:-}" classes leaves parents cid snap candidates
+    local sig="${1:-}" classes leaves parents cid snap candidates shared=1 rc=0
     [ -n "$sig" ] && al_still_owned || return 1
     classes=$(tc class show dev "$IFACE" 2>/dev/null) || return 1
     leaves=$(tc qdisc show dev "$IFACE" 2>/dev/null) || return 1
+    tc_budget_shared "$IFACE" "$classes" || rc=$?
+    case "$rc" in 0) ;; 1) shared=0 ;; *) return 1 ;; esac
     candidates=$(printf '%s\n' "$classes" | al_candidates) || return 1
     printf '%s\n' "$candidates" | awk -v sig=",$sig" '
         NF==2 && !index(sig,","$1"/"$2"="){exit 1}' || return 1
@@ -541,29 +548,25 @@ app_classes_alive() {
     [ -n "$parents" ] || return 1
     for cid in $parents; do
         snap=$(tc_app_tree_snapshot_from_dump "$IFACE" "$cid" "" "$IFACE_IDX" "$classes" "$leaves") || return 1
-        printf '%s\n' "$classes" "$leaves" "$snap" | awk -v sig="$sig" -v cid="$cid" -v v6="$IPV6_OK" '
-            function kbit(v, n){
-                n=v+0;v=tolower(v);sub(/^[0-9.]+/,"",v)
-                return int(0.5+n*(v=="gbit"?1000000:v=="mbit"?1000:v=="kbit"?1:v=="bit"?0.001:0))
-            }
+        printf '%s\n' "$classes" "$leaves" "$snap" | awk -v sig="$sig" -v cid="$cid" -v v6="$IPV6_OK" -v shared="$shared" "$TC_RATE_AWK$TC_APP_BUDGET_AWK"'
             BEGIN{
                 n=split(sig,a,",")
                 for(i=1;i<=n;i++){
                     if(!a[i])continue
                     if(split(a[i],b,"[/=:]")!=4 || b[1]!~/^[0-9]+$/ || b[2]!~/^([0-9a-f]+|parent)$/ || b[3]+0<=0 || b[4]+0<=0){bad=1;continue}
                     if(b[2]=="parent"){if(b[1]==cid)expected=b[4]+0;continue}
-                    if(b[1]==cid){rate[b[2]]=b[3]+0;ceil[b[2]]=b[4]+0;any=1}
+                    if(b[1]==cid){rate[b[2]]=b[3]~/bit$/?ab_b(b[3]):b[3]*125;ceil[b[2]]=b[4]+0;any=1}
                 }
             }
             $1=="class" && $2=="htb" && $3=="1:"cid && $5=="1:1" {
-                for(i=6;i<NF;i++)if($i=="ceil")actual=kbit($(i+1))
+                ab_read(); actual=ab_b(ac)/125; budget=ab_b(ar)
             }
             $1=="class" && $2=="htb" && $5=="1:"cid {
                 c=substr($3,3)
-                for(i=6;i<NF;i++){
-                    if($i=="rate")r[c]=kbit($(i+1))
-                    if($i=="ceil")k[c]=kbit($(i+1))
-                }
+                ab_read(); r[c]=ab_b(ar); k[c]=ab_b(ac)/125
+                if(!ab_valid_rate(r[c]) || r[c]>ab_b(ac))bad=1
+                total+=r[c]
+                if(c~/^90/)napp++
             }
             $1=="qdisc" && $4=="parent" && $3!="0:" {leaf[substr($5,3)]=1}
             $1=="C" && $2~/^9/ && !($2 in rate) {bad=1}
@@ -574,10 +577,15 @@ app_classes_alive() {
                 d=sprintf("9e%02x",cid==100?1:cid)
                 if((d in rate) ? tiers!=0 : tiers!=3)bad=1
                 if(d in rate)expected=ceil[d]
-                if(actual<=0||expected!=actual)bad=1
+                if(actual<=0 || expected!=actual || budget<=0 || budget>actual*125 || total>actual*125)bad=1
+                if(shared ? (budget!=64 || total>64+napp*16) : (total>budget))bad=1
                 exit (!any || bad)
             }' || return 1
     done
+    # 每增加一个应用保底均可能改变祖先总预算，同代共享根还需核验整树。
+    if [ "$shared" = 1 ]; then
+        al_still_owned && sh "$TCM" verify_budget "$IFACE" "$IFACE_IDX" >>"$LOG" 2>&1 || return 1
+    fi
     al_still_owned
 }
 
@@ -705,6 +713,7 @@ al_before_write() {
     al_still_owned && al_inputs_current &&
         tc_app_snapshot_current "$AL_DEVS_FILE" "$AL_INPUT/app_limits.devs" &&
         tc_app_snapshot_current "$AL_TREE_FILE" "$AL_INPUT/app_limits.tree" &&
+        tc_app_snapshot_current "$AL_SLOT_FILE" "$AL_INPUT/old_slots" &&
         tc_app_snapshot_current "$RUN/app_qos.state" "$AL_INPUT/app_qos.state" &&
         tc_app_snapshot_current "$RUN/app_qos.pending" "$AL_INPUT/app_qos.pending" || return 1
     if [ "$IPV6_OK" = 1 ]; then
@@ -718,6 +727,7 @@ tc_app_prepare_inputs "$AL_INPUT" &&
     tc_app_state_copy "$APP_SIG_FILE" "$AL_INPUT/applied.sig" &&
     tc_app_state_copy "$FULL_SIG_FILE" "$AL_INPUT/full.sig" &&
     tc_app_state_copy "$INACTIVE_MARKER" "$AL_INPUT/inactive" &&
+    tc_app_state_copy "$AL_SLOT_FILE" "$AL_INPUT/old_slots" &&
     tc_app_state_safe "$IPSTATS_FLAT" && al_still_owned || {
     log_error "application state unavailable or inconsistent; keeping previous rules"
     exit 14
@@ -998,6 +1008,14 @@ replay_al_batch_fallback() {
 LAST_RESET_DEVS=""
 # 只从实际 class 推导候选。parent + 子类号 + 精确过滤器 + 叶子归属全匹配才能清理。
 # 若中途断电导致状态文件丢失，仍能回收签名完整的 HNC 子树；绝不批量删根优先级。
+al_refresh_tiers() {
+    local classes shared=1 rc=0
+    classes=$(tc_dump_dev class "$IFACE") || return 1
+    tc_budget_shared "$IFACE" "$classes" || rc=$?
+    case "$rc" in 0) ;; 1) shared=0 ;; *) return 1 ;; esac
+    tc_sync_app_budget "$IFACE" "$IFACE_IDX" "$classes" "$shared" "$1"
+}
+
 restore_device_leaf() {
     local cid=$1 mid=$1 line qrc=0
     [ "$cid" != 100 ] || mid=1
@@ -1005,7 +1023,7 @@ restore_device_leaf() {
     [ -n "$line" ] || return 0
     tc_device_class_owned "$IFACE" "$cid" && al_still_owned || return 1
     has_app_qos_on_dev "$IFACE" "$cid" || qrc=$?
-    [ "$qrc" != 0 ] || return 0
+    if [ "$qrc" = 0 ]; then al_refresh_tiers "$cid"; return $?; fi
     [ "$qrc" = 1 ] || return 1
     # 原树中的设备 IPv4 可能已重新分配，回补叶子不用旧地址重写 u32。
     sh "$TCM" ensure_class "$IFACE" "$mid" "" >/dev/null 2>&1 || return 1
@@ -1053,7 +1071,7 @@ al_load_targets || { log_error "invalid or unavailable application targets"; exi
 if [ ! -s "$LIMITS_FLAT" ]; then
     AL_READ_OK=1
     al_preflight_targets && al_before_write && cleanup_ipt_app_limits && al_reset_targets 1 || exit 14
-    rm -f "$INACTIVE_MARKER" "$FULL_SIG_FILE" "$IPSTATS_FLAT" || exit 14
+    rm -f "$INACTIVE_MARKER" "$FULL_SIG_FILE" "$IPSTATS_FLAT" "$AL_SLOT_FILE" || exit 14
     log "no app_limits configured (cleaned old dual-stack rules and restored device leaves)"
     tc_snapshot_if_changed && al_finish_targets || exit 14
     exit 0
@@ -1188,6 +1206,8 @@ END{
 if [ ! -s "$EFF_IP_APP_FLAT" ]; then
     al_preflight_targets && al_before_write && cleanup_ipt_app_limits && al_reset_targets 1 || exit 14
     rm -f "$IPSTATS_FLAT"
+    printf '%s\n' "$AL_ACTIVE" | awk 'NF>=2 {print $1,$2}' > "$AL_INPUT/applied_slots" &&
+        tc_app_state_safe "$AL_SLOT_FILE" && mv -f "$AL_INPUT/applied_slots" "$AL_SLOT_FILE" || exit 14
     n_cfg=$(grep -c . "$LIMITS_FLAT" 2>/dev/null)
     case "$n_cfg" in *[!0-9]*|'') n_cfg=0 ;; esac
     since=$(sed -n '1p' "$AL_INPUT/inactive" 2>/dev/null)
@@ -1220,35 +1240,6 @@ classid_for_index() {
     local minor=$((APP_CLASS_MINOR_BASE + 1 + $1))
     [ "$minor" -gt "$APP_CLASS_MINOR_MAX" ] && { echo ""; return; }
     printf '1:%x\n' "$minor"
-}
-
-# 获取全局下行上限 kbit (默认 1000000kbit = 1000mbit)
-global_ceil_kbit() {
-    local gs_en gs_dn k
-    if [ -f "$RULES" ]; then
-        gs_en=$(tr -d '\r\n' < "$RULES" 2>/dev/null | sed -nE 's/.*"global_shaper_enabled"[[:space:]]*:[[:space:]]*(true|false).*/\1/p' | head -1)
-        if [ "$gs_en" = "true" ]; then
-            gs_dn=$(tr -d '\r\n' < "$RULES" 2>/dev/null | sed -nE 's/.*"global_shaper_down"[[:space:]]*:[[:space:]]*"?([0-9.a-zA-Z]+)"?.*/\1/p' | head -1)
-            if [ -n "$gs_dn" ] && [ "$gs_dn" != "0" ]; then
-                case "$gs_dn" in
-                    *[a-zA-Z]*)
-                        if awk -v v="$gs_dn" 'BEGIN{n=v; sub(/[A-Za-z]+$/,"",n); exit !(n+0 <= 0)}'; then
-                            k=1000000
-                        else
-                            k=$(to_kbit "$gs_dn")
-                            [ "${k:-0}" -lt 64 ] && k=64
-                        fi
-                        ;;
-                    *)
-                        k=$(awk -v v="$gs_dn" 'BEGIN{v=v+0; if(v<=0){print 1000000; exit} x=int(v*1000+0.5); if(x<64)x=64; print x}')
-                        ;;
-                esac
-                echo "$k"
-                return 0
-            fi
-        fi
-    fi
-    echo 1000000
 }
 
 if [ -f "$HNC_DIR/bin/tc_rate_calc.sh" ]; then
@@ -1457,7 +1448,7 @@ unset _sif
     fi
 } > "$IPNAME_APP_FLAT" 2>/dev/null || exit 14
 
-if [ "$HAD_DIRTY" = 0 ] && [ -s "$LIMITS_FLAT" ] && { [ -s "$IP_APP_FLAT" ] || [ -s "$USER_RULES_JSON" ]; } && [ -f "$AL_INPUT/full.sig" ] && [ -s "$AL_INPUT/applied.sig" ]; then
+if [ "$HAD_DIRTY" = 0 ] && [ -s "$LIMITS_FLAT" ] && { [ -s "$IP_APP_FLAT" ] || [ -s "$USER_RULES_JSON" ]; } && [ -f "$AL_INPUT/full.sig" ] && [ -s "$AL_INPUT/applied.sig" ] && [ -s "$AL_INPUT/old_slots" ]; then
     app_rules_digest || exit 14
     CUR_FULL_SIG=$(compute_full_sig)
     OLD_FULL_SIG=$(cat "$AL_INPUT/full.sig") || exit 14
@@ -1488,9 +1479,10 @@ al_preflight_targets && al_clean_read prepare && al_before_write || exit 14
 al_retire_legacy "$IPT" "$AL_INPUT/clean.v4.mangle" || exit 14
 if [ "$IPV6_OK" = 1 ]; then al_retire_legacy "$IP6T" "$AL_INPUT/clean.v6.mangle" || exit 14; fi
 AL_MUTATING=1
+rm -f "$AL_SLOT_FILE" || exit 14
 detach_app_hooks && al_reset_targets 0 || exit 14
 
-: > "$AL_INPUT/ipstats" || exit 14
+: > "$AL_INPUT/ipstats" && : > "$AL_INPUT/applied_slots" || exit 14
 : > "$DEV_META_MAP" 2>/dev/null
 : > "$V4_HDR"; : > "$V4_RULES"
 : > "$V6_HDR"; : > "$V6_RULES"
@@ -1525,13 +1517,14 @@ init_batch_top() {
 }
 
 # 确保客户端父设备 HTB 类 1:<dev_cid>、根 fw 过滤器、正交设备打标链 HNC_AL_C<slot> 就绪
-# DEV_META_MAP 每行: mac slot mid dev_cid parent_ceil_kbit sum_app_kbit v4
+# DEV_META_MAP 每行: mac slot mid dev_cid parent_ceil_kbit sum_app_bytes_sec v4 parent_bytes_sec per_slot_bytes_sec
 next_client_idx=1
 ALLOC_MIDS=""
 SUB_CHAIN=""
 CUR_DEV_MID=""
 CUR_DEV_CID=""
 CUR_DEV_CEIL_KBIT=1000000
+CUR_DEV_SHARE=0
 
 # 转为内部节点前仅允许拆本设备的空闲 HNC 叶子。未知 netem/其他模块句柄保留。
 app_parent_leaf() {
@@ -1565,6 +1558,7 @@ ensure_parent_device_ready() {
         CUR_DEV_MID="$3"
         CUR_DEV_CID="$4"
         CUR_DEV_CEIL_KBIT="$5"
+        CUR_DEV_SHARE="$9"
         return 0
     fi
     [ "$next_client_idx" -gt 99 ] && return 1
@@ -1599,7 +1593,7 @@ $mid"
     dev_cid=$(class_for_mid "$mid")
     dmark=$(hnc_dev_mark_hex "$mid") || return 1
 
-    # 读取内核现有 1:<dev_cid> ceil, 若不存在则按 rules.json down_mbps 或全局上限自动创建!
+    # 使用当前设备实际上限。未配设备限速时使用默认值，总控仅约束借用额度。
     al_still_owned || return 1
     shown=$(tc_class_line "$IFACE" "$dev_cid") || return 1
     if [ -n "$shown" ]; then
@@ -1623,17 +1617,22 @@ $mid"
         if [ "$le" = "true" ] && awk -v v="$dn" 'BEGIN{exit !(v+0 > 0)}'; then
             ceil_kbit=$(awk -v v="$dn" 'BEGIN{k=int(v*1000+0.5); if(k<1)k=1; print k}')
         else
-            ceil_kbit=$(global_ceil_kbit)
+            ceil_kbit=1000000
         fi
-        local ceil_mbps
+        local ceil_mbps burst
         ceil_mbps=$(awk -v k="$ceil_kbit" 'BEGIN{printf "%.2f", k/1000.0}')
         b=$(hnc_burst_k "$ceil_mbps" compat)
         q=$(hnc_quantum "$ceil_mbps")
+        r_tok="${ceil_kbit}kbit"; burst=$b
+        if [ "$shared" = 1 ]; then
+            awk "$TC_RATE_AWK$TC_APP_BUDGET_AWK"'BEGIN{exit !ab_valid_rate(64)}' || return 1
+            r_tok=512bit; burst=1600b
+        fi
         if [ -n "$q" ]; then
-            tc class add dev "$IFACE" parent 1:1 classid "1:$dev_cid" htb rate "${ceil_kbit}kbit" ceil "${ceil_kbit}kbit" burst "$b" cburst "$b" quantum "$q" 2>/dev/null \
-                || tc class add dev "$IFACE" parent 1:1 classid "1:$dev_cid" htb rate "${ceil_kbit}kbit" ceil "${ceil_kbit}kbit" burst "$b" cburst "$b" 2>/dev/null || return 1
+            tc class add dev "$IFACE" parent 1:1 classid "1:$dev_cid" htb rate "$r_tok" ceil "${ceil_kbit}kbit" burst "$burst" cburst "$b" quantum "$q" 2>/dev/null \
+                || tc class add dev "$IFACE" parent 1:1 classid "1:$dev_cid" htb rate "$r_tok" ceil "${ceil_kbit}kbit" burst "$burst" cburst "$b" 2>/dev/null || return 1
         else
-            tc class add dev "$IFACE" parent 1:1 classid "1:$dev_cid" htb rate "${ceil_kbit}kbit" ceil "${ceil_kbit}kbit" burst "$b" cburst "$b" 2>/dev/null || return 1
+            tc class add dev "$IFACE" parent 1:1 classid "1:$dev_cid" htb rate "$r_tok" ceil "${ceil_kbit}kbit" burst "$burst" cburst "$b" 2>/dev/null || return 1
         fi
         tc_save_marker "$RUN/tc_class_owned_$IFACE.$IFACE_IDX.$dev_cid" "$dev_cid" || return 1
     fi
@@ -1641,8 +1640,17 @@ $mid"
     al_still_owned && sh "$TCM" ensure_class "$IFACE" "$mid" "$filter_ip" >/dev/null 2>&1 || return 1
     al_still_owned && tc_device_class_owned "$IFACE" "$dev_cid" || return 1
     shown=$(tc_class_line "$IFACE" "$dev_cid") || return 1
-    c_tok=$(printf '%s\n' "$shown" | awk '{for(i=4;i<NF;i++)if($i=="ceil"){print $(i+1);exit}}')
-    [ -n "$c_tok" ] && [ "$(to_kbit "$c_tok")" = "$ceil_kbit" ] || return 1
+    local budget parent_rate
+    budget=$(printf '%s\n' "$shown" | awk -v m="$mac" -v c="1:$dev_cid" -v k="$ceil_kbit" -v shared="$shared" "$TC_RATE_AWK$TC_APP_BUDGET_AWK"'
+        FILENAME==ARGV[1]{if($1==m)n++;next}
+        $1=="class" && $2=="htb" && $3==c && $4=="parent" && $5=="1:1"{ab_read(); nr++}
+        END{
+            r=ab_b(ar); per=ab_share(r,ab_b(ac),shared,n)
+            if(nr!=1 || n<1 || ab_b(ac)!=k*125 || (shared && r!=64) || per<16 || !ab_valid_rate(per))exit 1
+            printf "%.0f %.0f\n",r,per
+        }' "$AL_INPUT/slots" -) || return 1
+    parent_rate=${budget% *}
+    CUR_DEV_SHARE=${budget#* }
     app_parent_leaf "$dev_cid" detach || return 1
 
     init_batch_top
@@ -1671,7 +1679,7 @@ $mid"
         } >> "$V6_RULES"
     fi
 
-    echo "$mac $cslot $mid $dev_cid $ceil_kbit 0 ${v4:--}" >> "$DEV_META_MAP"
+    echo "$mac $cslot $mid $dev_cid $ceil_kbit 0 ${v4:--} $parent_rate $CUR_DEV_SHARE" >> "$DEV_META_MAP" || return 1
     echo "$IFACE $dev_cid" >> "$DEVS_TMP" || return 1
     echo "DEV $IFACE $dev_cid $mid ${v4:--}" >> "$TREE_TMP" || return 1
 
@@ -1683,9 +1691,9 @@ $mid"
 }
 
 add_dev_app_sum() {
-    local mac=$1 add_k=$2
-    awk -v m="$mac" -v a="$add_k" '
-        $1 == m { $6 = $6 + a }
+    local mac=$1 add_bytes=$2
+    awk -v m="$mac" -v a="$add_bytes" '
+        $1 == m { $6 = sprintf("%.0f",$6+a) }
         { print }
     ' "$DEV_META_MAP" > "${DEV_META_MAP}.new" && mv -f "${DEV_META_MAP}.new" "$DEV_META_MAP"
 }
@@ -1745,8 +1753,12 @@ add_default_filters() {
 # 多口使用同一份已校验配置和客户端集合。槽位、应用优先级相同，
 # 只有父级实测速率、设备地址与是否需要 9eXX 兜底按接口单独判断。
 al_apply_target() {
-    local IFACE=$1 IFACE_IDX=$2 APP_SIG=""
+    local IFACE=$1 IFACE_IDX=$2 APP_SIG="" eligible=0 slot shared=1 rc=0
     al_still_owned || return 1
+    tc_budget_shared "$IFACE" || rc=$?
+    case "$rc" in 0) ;; 1) shared=0 ;; *) return 1 ;; esac
+    echo "$IFACE $IFACE_IDX" >> "$AL_INPUT/applied_slots" || return 1
+    : > "$AL_INPUT/slots" || return 1
     : > "$DEV_META_MAP" || return 1
     next_client_idx=1
     i=0
@@ -1794,14 +1806,18 @@ al_apply_target() {
             continue
         fi
 
+        # 先压紧有地址且确实可执行的条目。各设备的保底只分给这些活动槽。
+        eligible=$((eligible+1))
+        [ "$eligible" -le 63 ] || { log_error "app_limits slot exhausted (>63)"; return 1; }
+        echo "$MAC $APP $RATE $n_total $n_shared $eligible" >> "$AL_INPUT/slots" &&
+            printf '%s\n' "$APP_IPS" > "$AL_INPUT/slot.$eligible" || return 1
+    done < "$LIMITS_FLAT"
+    [ "$had_err" = 0 ] || return 1
+    while read -r MAC APP RATE n_total n_shared slot; do
+        CLIENT_IP=$(resolve_mac_ip "$MAC")
+        CLIENT_IP6S=$(resolve_mac_ip6s "$MAC")
+        APP_IPS=$(cat "$AL_INPUT/slot.$slot") || return 1
         next_slot_cand=$((app_slot + 1))
-        if [ "$next_slot_cand" -gt 63 ]; then
-            had_err=1
-            log "skip $MAC/$APP: orthogonal [31:26] app_limits slot exhausted (>63)"
-            skipped=$((skipped + 1))
-            i=$((i + 1))
-            continue
-        fi
         CID=$(classid_for_index "$app_slot")
         if [ -z "$CID" ]; then
             log "skip $MAC/$APP: classid space exhausted"
@@ -1826,21 +1842,27 @@ al_apply_target() {
         if [ "$EFF_CEIL_KBIT" -gt "$CUR_DEV_CEIL_KBIT" ]; then
             EFF_CEIL_KBIT=$CUR_DEV_CEIL_KBIT
         fi
-        EFF_RATE_KBIT=$EFF_CEIL_KBIT
-        EFF_MBPS=$(awk -v k="$EFF_RATE_KBIT" 'BEGIN{printf "%.2f", k/1000.0}')
-        APP_BURST=$(hnc_burst_k "$EFF_MBPS" compat)
-        APP_QUANTUM=$(hnc_quantum "$EFF_MBPS")
+        rate_info=$(awk -v c="$EFF_CEIL_KBIT" -v per="$CUR_DEV_SHARE" "$TC_RATE_AWK$TC_APP_BUDGET_AWK"'BEGIN{
+            r=ab_min(c*125,per)
+            if(!ab_valid_rate(r))exit 1
+            printf "%.0f %s",r,ab_token(r)
+        }') || return 1
+        EFF_RATE_BYTES=${rate_info% *}
+        EFF_RATE=${rate_info#* }
+        sizes=$(tc_app_term_size "$EFF_RATE" "${EFF_CEIL_KBIT}kbit") || return 1
+        set -- $sizes
+        APP_BURST=$1; APP_CBURST=$2; APP_QUANTUM=$3
         APP_LEAF_HEX=${CID#1:}
 
         al_still_owned || exit 14
         _cls_ok=0
         if [ -n "$APP_QUANTUM" ] && tc class add dev "$IFACE" parent "1:$CUR_DEV_CID" classid "$CID" htb \
-            rate "${EFF_RATE_KBIT}kbit" ceil "${EFF_CEIL_KBIT}kbit" prio 0 \
-            burst "$APP_BURST" cburst "$APP_BURST" quantum "$APP_QUANTUM" 2>/dev/null; then
+            rate "$EFF_RATE" ceil "${EFF_CEIL_KBIT}kbit" prio 0 \
+            burst "$APP_BURST" cburst "$APP_CBURST" quantum "$APP_QUANTUM" 2>/dev/null; then
             _cls_ok=1
         elif tc class add dev "$IFACE" parent "1:$CUR_DEV_CID" classid "$CID" htb \
-            rate "${EFF_RATE_KBIT}kbit" ceil "${EFF_CEIL_KBIT}kbit" prio 0 \
-            burst "$APP_BURST" cburst "$APP_BURST" 2>/dev/null; then
+            rate "$EFF_RATE" ceil "${EFF_CEIL_KBIT}kbit" prio 0 \
+            burst "$APP_BURST" cburst "$APP_CBURST" 2>/dev/null; then
             _cls_ok=1
         fi
         if [ "$_cls_ok" != 1 ] || ! app_child_leaf "$APP_LEAF_HEX" ||
@@ -1853,7 +1875,7 @@ al_apply_target() {
             continue
         fi
 
-        add_dev_app_sum "$MAC" "$EFF_RATE_KBIT" || exit 14
+        add_dev_app_sum "$MAC" "$EFF_RATE_BYTES" || exit 14
         echo "APP $IFACE 1:$CUR_DEV_CID $CID" >> "$TREE_TMP" || exit 14
 
         n_v4=0
@@ -1883,37 +1905,43 @@ al_apply_target() {
             # 只候选已通过 MAC、客户端、子类和过滤器核验且实际有目标的槽。
             if [ -z "$AL_CANDIDATE_MAC" ]; then AL_CANDIDATE_MAC=$MAC; fi
         fi
-        APP_SIG="$APP_SIG$CUR_DEV_CID/$APP_LEAF_HEX=$EFF_RATE_KBIT:$EFF_CEIL_KBIT,"
-        log "prepared $MAC (v4=${CLIENT_IP:-none}, parent=1:$CUR_DEV_CID) / $APP / ${EFF_RATE_KBIT}kbit(ceil=${EFF_CEIL_KBIT}kbit) / ips=${n_ips}(v4=$n_v4,v6=$n_v6,shared_skip=$n_shared) / mark=${MARK}/${APPLIM_MASK} class=$CID"
+        echo "$IFACE $IFACE_IDX $CUR_DEV_CID $MAC $APP $app_slot $RATE_KBIT" >> "$AL_INPUT/applied_slots" || return 1
+        APP_SIG="$APP_SIG$CUR_DEV_CID/$APP_LEAF_HEX=${EFF_RATE%kbit}:$EFF_CEIL_KBIT,"
+        log "prepared $MAC (v4=${CLIENT_IP:-none}, parent=1:$CUR_DEV_CID) / $APP / $EFF_RATE(ceil=${EFF_CEIL_KBIT}kbit) / ips=${n_ips}(v4=$n_v4,v6=$n_v6,shared_skip=$n_shared) / mark=${MARK}/${APPLIM_MASK} class=$CID"
         applied=$((applied + 1))
         i=$((i + 1))
-    done < "$LIMITS_FLAT"
+    done < "$AL_INPUT/slots"
 
     # 为每台开启了单应用限速但【未开启 app_qos】的设备建立默认兜底子类 1:9eXX + prio 9 u32 兜底过滤器!
     if [ "$applied" -gt 0 ] && [ -s "$DEV_META_MAP" ]; then
-        while read -r d_mac d_slot d_mid d_cid d_ceil d_sum d_ip; do
+        while read -r d_mac d_slot d_mid d_cid d_ceil d_sum d_ip d_rate d_share; do
             [ -n "$d_cid" ] || continue
             _qrc=0
             has_app_qos_on_dev "$IFACE" "$d_cid" || _qrc=$?
             [ "$_qrc" != 2 ] || exit 14
             if [ "$_qrc" = 0 ]; then
                 log "device $d_mac (1:$d_cid) has active app_qos; non-limited apps fall through to prio 2/9 1:a0XX tiers"
+                al_refresh_tiers "$d_cid" || exit 14
                 # 三档 QoS 不建 9eXX，所以需单独记住计算应用上限时的父级 ceil。
                 APP_SIG="$APP_SIG$d_cid/parent=$d_ceil:$d_ceil,"
                 continue
             fi
             def_hex=$(def_minor_for_mid "$d_mid")
-            rem_kbit=$((d_ceil - d_sum))
-            [ "$rem_kbit" -lt 1000 ] && rem_kbit=1000
-            [ "$rem_kbit" -gt "$d_ceil" ] && rem_kbit=$d_ceil
+            remainder=$(awk -v r="$d_rate" -v c="$d_ceil" -v shared="$shared" -v used="$d_sum" "$TC_RATE_AWK$TC_APP_BUDGET_AWK"'BEGIN{
+                rest=ab_rest(r,c*125,shared,used)
+                if(rest<16 || !ab_valid_rate(rest))exit 1
+                print ab_token(rest)
+            }') || exit 14
+            sizes=$(tc_app_term_size "$remainder" "${d_ceil}kbit") || exit 14
+            set -- $sizes
             al_still_owned && tc class add dev "$IFACE" parent "1:$d_cid" classid "1:$def_hex" htb \
-                rate "${rem_kbit}kbit" ceil "${d_ceil}kbit" prio 2 2>/dev/null || exit 14
+                rate "$remainder" ceil "${d_ceil}kbit" prio 2 burst "$1" cburst "$2" quantum "$3" 2>/dev/null || exit 14
             if ! app_child_leaf "$def_hex" || ! add_default_filters "$d_cid" "$def_hex" ||
                 ! tc_app_child_owned "$IFACE" "$d_cid" "$def_hex"; then
                 rollback_app_tc "$d_cid" "$def_hex" || log_error "cannot roll back default class 1:$def_hex"
                 exit 14
             fi
-            APP_SIG="$APP_SIG$d_cid/$def_hex=$rem_kbit:$d_ceil,"
+            APP_SIG="$APP_SIG$d_cid/$def_hex=${remainder%kbit}:$d_ceil,"
             echo "DEF $IFACE 1:$d_cid 1:$def_hex" >> "$TREE_TMP" || exit 14
         done < "$DEV_META_MAP"
     fi
@@ -2006,6 +2034,7 @@ fi
 
 log "summary: applied=$applied skipped=$skipped err=$had_err ipv6=$IPV6_OK"
 mv -f "$AL_INPUT/ipstats" "$IPSTATS_FLAT" || exit 14
+tc_app_state_safe "$AL_SLOT_FILE" && mv -f "$AL_INPUT/applied_slots" "$AL_SLOT_FILE" || exit 14
 tc_snapshot_if_changed && al_finish_targets || exit 14
 if [ "$applied" -gt 0 ] && [ "$batch_top_inited" = 1 ]; then
     # 快照和目标发布期间输入也可能换代。最后核对一次，再由退出路径在成功解锁后通知。

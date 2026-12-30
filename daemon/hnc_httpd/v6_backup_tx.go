@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -106,7 +107,14 @@ func readRegularSnapshot(path string, before os.FileInfo, maxBytes int64) ([]byt
 	if !st.Mode().IsRegular() || !os.SameFile(before, st) {
 		return nil, 0, errors.New("restore source changed")
 	}
-	raw, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	// 用已打开文件的大小预分配，避免大型状态快照分块增长后再整份复制。
+	// 给 ReadFrom 留出探测 EOF 所需的空间。长度变化仍由限长读取和调用方核验。
+	var buf bytes.Buffer
+	if n := st.Size(); n >= bytes.MinRead && n <= statusDevicesMaxBytes && n <= maxBytes {
+		buf.Grow(int(n) + bytes.MinRead)
+	}
+	_, err = buf.ReadFrom(io.LimitReader(f, maxBytes+1))
+	raw := buf.Bytes()
 	if err != nil {
 		return nil, 0, err
 	}

@@ -641,7 +641,10 @@ func buildHTBClassUpsertMsg(seq uint32, ifindex int, parent, classHandle uint32,
 		ceilBps = rateBps
 	}
 	opt, rtab, ctab := encodeHTBOpt(rateBps, ceilBps, burstBytes, cburstBytes, quantum, prio, tickInUsec)
+	return assembleHTBClassMsg(seq, ifindex, parent, classHandle, rateBps, ceilBps, opt, rtab, ctab, rtnlFRequest|rtnlFAck|rtnlFCreate|rtnlFReplace)
+}
 
+func assembleHTBClassMsg(seq uint32, ifindex int, parent, classHandle uint32, rateBps, ceilBps uint64, opt [rtnlHtbOptSize]byte, rtab, ctab [rtnlRtabSize]byte, flags uint16) []byte {
 	var opts []byte
 	opts = rtnlPutAttr(opts, rtnlTcaHtbParms, opt[:])
 	opts = rtnlPutAttr(opts, rtnlTcaHtbRtab, rtab[:])
@@ -653,7 +656,6 @@ func buildHTBClassUpsertMsg(seq uint32, ifindex int, parent, classHandle uint32,
 	attrs = rtnlPutAttrString(attrs, rtnlTcaKind, "htb")
 	attrs = rtnlPutAttr(attrs, rtnlTcaOptions, opts)
 
-	flags := uint16(rtnlFRequest | rtnlFAck | rtnlFCreate | rtnlFReplace)
 	return rtnlBuildTCMsg(rtnlNewTClass, flags, seq, ifindex, classHandle, parent, 0, attrs)
 }
 
@@ -1225,6 +1227,18 @@ func nlUpsertDeviceHTBWithDir(
 		}
 	}
 
+	// 1. 原地创建或更新设备 HTB 类 1:<classMinor> (NLM_F_CREATE|NLM_F_REPLACE 零闪断刷新)
+	// 全局整形已经生效后新加入的设备也要借用同一份父类预算。
+	if quantum == 0 {
+		quantum = hncQuantumForRate(ceilBps)
+	}
+	// 根速率本身不代表已启用共享。既有树可能为默认类另设独立等额带宽。
+	// 总控在持锁后整批纳入已有设备，后续单设备写入沿用默认类的共享状态。
+	def := classes["1:9999"]
+	if def.RateBps != def.CeilBps && !htbSharedDefault(def) {
+		return errors.New("tc: 默认类 1:9999 使用未知的自定义保底")
+	}
+	rateBps, burstBytes = htbChildTerms(htbSharedDefault(def), rateBps, ceilBps, burstBytes)
 	// 共享子树仍走原更新路径。叶类仅在同次内核快照能证明每项参数一致时保留令牌桶。
 	prior := classes[formatTCHandle(classHandle)]
 	if hasChildren || !target.matchesClass(prior, rateBps, ceilBps, burstBytes, cburstBytes, quantum, tickInUsec) {
@@ -3080,153 +3094,6 @@ func buildVectorExpressLegacyCleanupBatch(
 		msgs = append(msgs,
 			buildDelQdiscMsg(rtnlNextSeq(), ifindex, legacyCls, legacyLeaf),
 			buildDelClassMsg(rtnlNextSeq(), ifindex, rtnlHtbRootCls, legacyCls),
-		)
-	}
-	return msgs
-}
-
-// buildVectorExpressUpsertBatch 构造 1:8010 (prio 0) + 浅驻留 fq_codel (2ms/40ms/300B) + prio 4/5 fw 过滤器批消息。
-func buildVectorExpressUpsertBatch(
-	ifindex int,
-	isUplink bool,
-	rootRateBps, bgCeilBps uint64,
-	gameMark, gameMask uint32,
-	tickInUsec float64,
-) [][]byte {
-	keepDataplaneAPIMarkersAlive()
-	const low16Mask = uint32(0x0000ffff)
-	gameMark &^= low16Mask
-	gameMask &^= low16Mask
-	if rootRateBps == 0 {
-		rootRateBps = DefaultHTBRootRateBps
-	}
-	if gameMask == 0 {
-		gameMask = DefaultAppQoSMarkMask
-	}
-	expRate := rootRateBps / 4
-	const minExpRateBps = uint64(2_500_000) // >= 20 Mbps 保底高优承诺速率
-	if expRate < minExpRateBps {
-		expRate = minExpRateBps
-	}
-	if expRate > rootRateBps {
-		expRate = rootRateBps
-	}
-	expCls := rtnlHtbRootMaj | uint32(v6ExpressClassMinor)
-	leafHandle := v6ExpressLeafDown
-	if isUplink {
-		leafHandle = v6ExpressLeafUp
-	}
-
-	var msgs [][]byte
-	msgs = append(msgs,
-		buildHTBClassUpsertMsg(
-			rtnlNextSeq(), ifindex, rtnlHtbRootCls, expCls,
-			expRate, rootRateBps, 0, 0, 1514, 0, tickInUsec,
-		),
-		buildFqCodelCustomMsg(
-			rtnlNextSeq(), ifindex, expCls, leafHandle,
-			v6ExpressTargetUs, v6ExpressIntervalUs, v6ExpressQuantumB, v6ExpressLimitPkts,
-		),
-	)
-	if (gameMark & gameMask) != 0 {
-		msgs = append(msgs,
-			buildFwFilterMsg(rtnlNextSeq(), ifindex, rtnlHtbRootMaj, v6ExpressFilterPrioV4, rtnlEthPAll, gameMark, gameMask, expCls),
-			buildFwFilterMsg(rtnlNextSeq(), ifindex, rtnlHtbRootMaj, v6ExpressFilterPrioV6, rtnlEthPIPv6, gameMark, gameMask, expCls),
-		)
-	}
-	if bgCeilBps > 0 {
-		defCls := rtnlHtbRootMaj | uint32(rtnlDefMinor)
-		bgBurst := hncBurstBytesForRate(bgCeilBps, false)
-		msgs = append(msgs, buildHTBClassUpsertMsg(
-			rtnlNextSeq(), ifindex, rtnlHtbRootCls, defCls,
-			bgCeilBps, bgCeilBps, bgBurst, bgBurst, hncQuantumForRate(bgCeilBps), 7, tickInUsec,
-		))
-	}
-	return msgs
-}
-
-// buildVectorExpressRemoveBatch 构造停用 Vector Express 时拆除 prio 4/5 过滤器、叶子与 1:8010 类并恢复 1:9999 的消息序列。
-func buildVectorExpressRemoveBatch(
-	ifindex int,
-	isUplink bool,
-	restoreRootRateBps uint64,
-	gameMark, gameMask uint32,
-	tickInUsec float64,
-) [][]byte {
-	const low16Mask = uint32(0x0000ffff)
-	gameMark &^= low16Mask
-	gameMask &^= low16Mask
-	if restoreRootRateBps == 0 {
-		restoreRootRateBps = DefaultHTBRootRateBps
-	}
-	if gameMask == 0 {
-		gameMask = DefaultAppQoSMarkMask
-	}
-	expCls := rtnlHtbRootMaj | uint32(v6ExpressClassMinor)
-	leafHandle := v6ExpressLeafDown
-	if isUplink {
-		leafHandle = v6ExpressLeafUp
-	}
-	masked := gameMark & gameMask
-
-	var msgs [][]byte
-	if masked != 0 {
-		msgs = append(msgs,
-			buildDelFilterMsg(rtnlNextSeq(), ifindex, rtnlHtbRootMaj, masked, v6ExpressFilterPrioV4, rtnlEthPAll, "fw"),
-			buildDelFilterMsg(rtnlNextSeq(), ifindex, rtnlHtbRootMaj, masked, v6ExpressFilterPrioV4, rtnlEthPIP, "fw"),
-			buildDelFilterMsg(rtnlNextSeq(), ifindex, rtnlHtbRootMaj, masked, v6ExpressFilterPrioV6, rtnlEthPIPv6, "fw"),
-		)
-	}
-	msgs = append(msgs,
-		buildDelQdiscMsg(rtnlNextSeq(), ifindex, expCls, leafHandle),
-		buildDelClassMsg(rtnlNextSeq(), ifindex, rtnlHtbRootCls, expCls),
-	)
-	defCls := rtnlHtbRootMaj | uint32(rtnlDefMinor)
-	burst := hncBurstBytesForRate(restoreRootRateBps, false)
-	msgs = append(msgs, buildHTBClassUpsertMsg(
-		rtnlNextSeq(), ifindex, rtnlHtbRootCls, defCls,
-		restoreRootRateBps, restoreRootRateBps, burst, burst, DefaultHTBRootQuantumB, 7, tickInUsec,
-	))
-	return msgs
-}
-
-// buildUpdateLeashUpsertBatch 构造 1:9990 (默认 1500 Kbps, prio 7, cburst <= 32KiB) + fq_codel + prio 6/7 fw 过滤器批消息。
-func buildUpdateLeashUpsertBatch(
-	ifindex int,
-	isUplink bool,
-	rateBps uint64,
-	leashMark, leashMask uint32,
-	tickInUsec float64,
-) [][]byte {
-	if rateBps == 0 {
-		rateBps = (uint64(v6LeashDefaultKbps) * 1000) / 8
-	}
-	if leashMask == 0 {
-		leashMask = DefaultAppQoSMarkMask
-	}
-	leashCls := rtnlHtbRootMaj | uint32(v6LeashClassMinor)
-	leafHandle := v6LeashLeafDown
-	if isUplink {
-		leafHandle = v6LeashLeafUp
-	}
-	burst := hncBurstBytesForRate(rateBps, true)
-	cburst := burst
-	if cburst > v6LeashCBurstCapB {
-		cburst = v6LeashCBurstCapB
-	}
-
-	var msgs [][]byte
-	msgs = append(msgs,
-		buildHTBClassUpsertMsg(
-			rtnlNextSeq(), ifindex, rtnlHtbRootCls, leashCls,
-			rateBps, rateBps, burst, cburst, hncQuantumForRate(rateBps), 7, tickInUsec,
-		),
-		buildFqCodelLeafMsg(rtnlNextSeq(), ifindex, leashCls, leafHandle, true),
-	)
-	if (leashMark & leashMask) != 0 {
-		msgs = append(msgs,
-			buildFwFilterMsg(rtnlNextSeq(), ifindex, rtnlHtbRootMaj, v6LeashFilterPrioV4, rtnlEthPAll, leashMark, leashMask, leashCls),
-			buildFwFilterMsg(rtnlNextSeq(), ifindex, rtnlHtbRootMaj, v6LeashFilterPrioV6, rtnlEthPIPv6, leashMark, leashMask, leashCls),
 		)
 	}
 	return msgs

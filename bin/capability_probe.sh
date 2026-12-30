@@ -78,6 +78,8 @@ DUMMY_OWN=""
 PEER_OWN=""
 IFB_OWN=""
 RESTORE_TMP=""
+PROBE_LOCK="$RUN/capability_probe.lock"
+PROBE_LOCKED=0
 cleanup() {
     local err=0
     cap_del_owned "$DUMMY" "$DUMMY_OWN" || err=1
@@ -85,6 +87,9 @@ cleanup() {
     cap_del_owned "$IFB" "$IFB_OWN" || err=1
     [ -z "$RESTORE_TMP" ] || rm -f "$RESTORE_TMP" 2>/dev/null
     rm -f "$TMPERR" "$TMP" "$RUN/cap_qdisc_out.$$" 2>/dev/null || true
+    if [ "$PROBE_LOCKED" = 1 ] && [ ! -L "$PROBE_LOCK" ] && [ "$(tc_marker_value "$PROBE_LOCK/pid")" = "$$" ]; then
+        rm -f "$PROBE_LOCK/pid" && rmdir "$PROBE_LOCK" || err=1
+    fi
     if [ "$err" != 0 ]; then
         log "scratch cleanup incomplete pid=$$"
         exit 75
@@ -92,6 +97,42 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'exit 75' INT TERM
+
+# 启动、看门狗和手工复测都发布同一对快照。仅串行探测，不占用业务队列的锁。
+# 繁忙时由发起方稍后重试，异常退出留下的锁沿用已有的 PID 回收逻辑。
+if ! mkdir "$PROBE_LOCK" 2>/dev/null; then
+    (
+        HNC_DIR="$HNC"
+        _hnc_reclaim_only=1
+        [ -f "$HNC/bin/hnc_lock.sh" ] && [ ! -L "$HNC/bin/hnc_lock.sh" ] &&
+            . "$HNC/bin/hnc_lock.sh" && _try_reclaim_stale "$PROBE_LOCK"
+    ) && mkdir "$PROBE_LOCK" 2>/dev/null || exit 75
+fi
+(set -C; echo "$$" > "$PROBE_LOCK/pid") 2>/dev/null || exit 75
+PROBE_LOCKED=1
+
+# 由 HTTP 自检传入已确认的活动接口、代次与本轮编号。禁止回退到上次的 iface.cache。
+PROBE_ID=""
+cap_target_current() {
+    [ -z "$PROBE_ID" ] && return 0
+    [ "$(tc_marker_value "$RUN/hnc_state")" = "ACTIVE:$HNC_PROBE_IFACE" ] &&
+        [ "$(cap_index "$HNC_PROBE_IFACE")" = "$PROBE_INDEX" ]
+}
+if [ "${1:-}" = --refresh ]; then
+    [ "$#" -eq 4 ] && tc_valid_iface "$2" && [ "${#2}" -le 15 ] || exit 64
+    case "$3" in ''|0*|*[!0-9]*|???????????*) exit 64 ;; esac
+    case "$4" in ''|*[!A-Z2-7]*) exit 64 ;; esac
+    [ "${#4}" -le 64 ] || exit 64
+    HNC_PROBE_IFACE=$2 PROBE_INDEX=$3 PROBE_ID=$4
+    cap_target_current || exit 75
+fi
+# 后台与手动探测的两份 JSON 都必须可关联。编号只用于区分轮次，
+# 手动探测的接口校验、禁止加载模块等策略仍由 PROBE_ID 单独指示。
+CAP_ROUND_ID=$PROBE_ID
+if [ -z "$CAP_ROUND_ID" ]; then
+    _cap_epoch=$(json_int "$(date +%s 2>/dev/null)" 0)
+    CAP_ROUND_ID=$(printf 'AUTO%sX%s' "$_cap_epoch" "$$" | tr '0123456789' 'ABCDEFGHIJ') || exit 1
+fi
 
 # 仅在明确可用的沙箱中判定内核能力。权限、忙碌、接口消失等不证明内核不支持。
 PROBE_COMPLETE=true
@@ -472,6 +513,7 @@ TMP="$OUT.tmp.$$"
 cat > "$TMP" <<EOF_JSON || return 1
 {
   "schema": 2,
+  "probe_id": "$CAP_ROUND_ID",
   "generated_at": $NOW,
   "probe_complete": $PROBE_COMPLETE,
   "probe_reason": "$PROBE_REASON",
@@ -550,7 +592,7 @@ cat > "$TMP" <<EOF_JSON || return 1
 }
 EOF_JSON
 
-[ ! -d "$OUT" ] && chmod 600 "$TMP" && mv -f "$TMP" "$OUT"
+cap_target_current && [ ! -d "$OUT" ] && chmod 600 "$TMP" && mv -f "$TMP" "$OUT"
 }
 
 # 仅记录同一活动接口从降级到可用的变化，通知看门狗恢复规则。
@@ -577,24 +619,27 @@ write_caps_json || exit 1
 # 第 2 步: 带总超时的低延迟 qdisc 兜底链探测, 结果变化时重测并重写
 if [ "$QDISC_PROBE_STATE" = pending ]; then
     _qc_boot=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null | tr -d '\r\n')
+    # 手工复测仅核对当前可用的队列，不尝试加载模块，也不影响守护程序的开机重试。
     _qc_noload=""
+    [ -z "$PROBE_ID" ] || _qc_noload=manual
     if [ -n "$_qc_boot" ] && [ "$(tc_marker_value "$RUN/qdisc_caps_timeout")" = "$_qc_boot" ]; then
         _qc_noload=1   # 本次开机已超时过一次: 只做 tc 探测, 不再碰内核模块
     fi
     _qc_out="$RUN/cap_qdisc_out.$$"
     _qc_prev="$QDISC_LOWLAT_CHOSEN"
     HNC_DIR="$HNC"; QDISC_CAPS_NO_LOAD="$_qc_noload"
-    export HNC_DIR TC_BIN QDISC_CAPS_NO_LOAD
+    QDISC_CAPS_PROBE_ID=$CAP_ROUND_ID
+    export HNC_DIR TC_BIN QDISC_CAPS_NO_LOAD QDISC_CAPS_PROBE_ID
     if cap_run_bounded "$CAP_QDISC_TIMEOUT" "$_qc_out" sh "$HNC/bin/qdisc_caps.sh" probe; then
         QDISC_PROBE_STATE=done
     else
         _qc_rc=$?
         if [ "$_qc_rc" = 124 ]; then
             QDISC_PROBE_STATE=timeout
-            if [ -n "$_qc_boot" ] && tc_regular_or_missing "$RUN/qdisc_caps_timeout"; then
+            if [ -z "$PROBE_ID" ] && [ -n "$_qc_boot" ] && tc_regular_or_missing "$RUN/qdisc_caps_timeout"; then
                 tc_save_marker "$RUN/qdisc_caps_timeout" "$_qc_boot" || log "cannot persist qdisc timeout"
             fi
-            log "qdisc_caps.sh probe timed out after ${CAP_QDISC_TIMEOUT}s; module loading disabled for this boot"
+            log "qdisc_caps.sh probe timed out after ${CAP_QDISC_TIMEOUT}s"
         else
             QDISC_PROBE_STATE=failed
             cap_incomplete sandbox_unavailable
@@ -602,7 +647,11 @@ if [ "$QDISC_PROBE_STATE" = pending ]; then
     fi
     _qc_new=$(tail -1 "$_qc_out" 2>/dev/null | tr -d '\r\n ')
     rm -f "$_qc_out" 2>/dev/null
-    case "$_qc_new" in cake|fq_codel|fq|sfq|pfifo) QDISC_LOWLAT_CHOSEN="$_qc_new" ;; esac
+    # 本次返回 none、失败或超时均不能继承旧队列。超时仍保留已完成的基础探测。
+    QDISC_LOWLAT_CHOSEN=""
+    if [ "$QDISC_PROBE_STATE" = done ]; then
+        case "$_qc_new" in cake|fq_codel|fq|sfq|pfifo) QDISC_LOWLAT_CHOSEN="$_qc_new" ;; esac
+    fi
     # 新加载了模块(或选择变化) → 重测 fq_codel/cake(一次性 dummy 仍在, EXIT 时才清理)
     if [ "$QDISC_LOWLAT_CHOSEN" != "$_qc_prev" ] && [ "$DUMMY_CREATE" = true ] && [ "$TC_BINARY_OK" = true ]; then
         if probe_root_qdisc fq_codel; then TC_FQ_CODEL=true; TC_FQ_CODEL_ERR=""; else TC_FQ_CODEL=false; TC_FQ_CODEL_ERR=$(last_err); fi
@@ -624,7 +673,7 @@ fi
 } | tee "$RAW" 2>/dev/null
 
 
-if [ "$CAP_PROMOTED" = 1 ] && [ "$IFINDEX" = "$(cap_index "$IFACE")" ] &&
+if [ "$PROBE_COMPLETE" = true ] && [ "$CAP_PROMOTED" = 1 ] && [ "$IFINDEX" = "$(cap_index "$IFACE")" ] &&
    [ "$(tc_marker_value "$RUN/hnc_state")" = "ACTIVE:$IFACE" ] &&
    [ ! -e "$HNC/data/hnc.paused" ]; then
     # 每次晋级都是独立的新请求，不能复用已被上一轮恢复领取的文件。

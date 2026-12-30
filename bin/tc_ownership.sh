@@ -113,7 +113,109 @@ tc_class_rate() {
 }
 
 tc_rate_from_class_line() {
-    printf '%s\n' "$1" | awk '{for(i=4;i<NF;i++) if($i=="rate"){print $(i+1);exit}}'
+    # 弱网队列和带宽估计依据设备可用上限，低保底不能用作设备上限。
+    printf '%s\n' "$1" | awk '{
+        for(i=4;i<NF;i++){
+            if($i=="ceil"){print $(i+1);exit}
+            if($i=="rate")r=$(i+1)
+        }
+        if(r!="")print r
+    }'
+}
+
+# HTB 在保证速率以内不向父级借用带宽。全局生效时，各普通类只保留
+# 512 bit/s 的保底，借用上限仍是设备原速率。与原生路径保持相同单位。
+TC_RATE_AWK='
+function bps(s, n){
+    s=tolower(s)
+    if(s!~/^[0-9]+([.][0-9]+)?[kmg]?bit$/)return -1
+    n=s+0
+    if(s~/gbit$/)n*=1000000000
+    else if(s~/mbit$/)n*=1000000
+    else if(s~/kbit$/)n*=1000
+    return n
+}
+'
+# 共享根和关闭总限速都可能是 1000 Mbit/s。设备和应用使用已生效的默认类
+# 判断。默认类丢失时仅在恢复窗口按其余低保底或非默认根补建。
+# 返回 0 共享、1 独立、2 无法判断。可复用同锁同代的 class dump。
+tc_budget_shared() {
+    local dev=$1 classes rc=0 enabled rate key=global_shaper_down candidates idx cid
+    tc_root_marker "$dev" >/dev/null || return 1
+    if [ "$#" = 2 ]; then classes=$2
+    else classes=$(tc_dump_dev class "$dev") || return 2; fi
+    candidates=$(printf '%s\n' "$classes" | awk "$TC_RATE_AWK"'
+        $1=="class" && $3=="1:9999" && ($2!="htb" || $4!="parent" || $5!="1:1"){bad=1}
+        $1=="class" && $4=="parent" && $5=="1:9999"{bad=1}
+        $1=="class" && $2=="htb" && $3=="1:1" {
+            n++
+            for(i=4;i<NF;i++)if($i=="rate"){root=bps($(i+1));nr++}
+        }
+        $1=="class" && $2=="htb" && $4=="parent" && $5=="1:1" {
+            if($3=="1:9999"){
+                defaults++
+                for(i=6;i<NF;i++){
+                    if($i=="rate"){dr=bps($(i+1));nd++}
+                    if($i=="ceil"){dc=bps($(i+1));nc++}
+                }
+            }else if($3~/^1:([2-9]|[1-9][0-9]|100)$/){
+                r=c=0
+                for(i=6;i<NF;i++){
+                    if($i=="rate")r=bps($(i+1))
+                    if($i=="ceil")c=bps($(i+1))
+                }
+                if(r==512 && c>r)low[substr($3,3)]=1
+            }
+        }
+        END{
+            if(bad || n!=1 || nr!=1 || root<=0 || defaults>1)exit 2
+            if(defaults){
+                if(nd!=1 || nc!=1 || dr<=0 || dc<=512 || dc<dr || (dr!=512 && dr!=dc))exit 2
+                exit !(dr==512)
+            }
+            if(root==1000000000){
+                for(cid in low)print cid
+                exit 3
+            }
+        }') || rc=$?
+    [ "$rc" = 3 ] || return "$rc"
+    # 低保底本身不能证明设备归属。只认同代设备记录，不借用护航标记。
+    if [ -n "$candidates" ]; then
+        idx=$(tc_ifindex "$dev") && tc_root_marker "$dev" >/dev/null || return 2
+        for cid in $candidates; do
+            [ "$(tc_marker_value "$HNC_DIR/run/tc_class_owned_$dev.$idx.$cid")" = "$cid" ] || continue
+            tc_ifindex "$dev" "$idx" || return 2
+            return 0
+        done
+    fi
+    # 根恰为 1G，且没有默认类、没有可信低保底设备时，仅剩当前方向的持久化
+    # 开关可以消除歧义。已有完整内核树的读回过程不会触发这里的 JSON 查询。
+    tc_regular_or_missing "$HNC_DIR/data/rules.json" || return 2
+    [ -f "$HNC_DIR/data/rules.json" ] || return 1
+    grep -q '"global_shaper_enabled"' "$HNC_DIR/data/rules.json" || return $?
+    enabled=$(sh "$HNC_DIR/bin/json_set.sh" top_get global_shaper_enabled) || return 2
+    [ "$enabled" = true ] || return 1
+    [ "$dev" != "$IFB_IFACE" ] || key=global_shaper_up
+    rate=$(sh "$HNC_DIR/bin/json_set.sh" top_get "$key") || return 2
+    case "$rate" in ""|0|0mbit|0kbit) return 1 ;; esac
+    awk -v target="$rate" "$TC_RATE_AWK"'BEGIN{
+        n=bps(target)
+        if(n<64000 || n>10000000000)exit 2
+    }'
+}
+
+tc_child_rate() {
+    local dev=$1 target=$2 rc=0
+    shift 2
+    tc_budget_shared "$dev" "$@" || rc=$?
+    case "$rc" in
+        0) awk -v target="$target" "$TC_RATE_AWK"'BEGIN{
+               n=bps(target); if(n<=0)exit 1
+               print (n>512 ? "512bit" : target)
+           }' ;;
+        1) printf '%s\n' "$target" ;;
+        *) return 1 ;;
+    esac
 }
 
 # 这些单行凭据在 root 下读取。只接受有限长度的普通文件，
@@ -445,13 +547,31 @@ tc_builtin_root() {
 
 # parent 1:1/默认类已存在时不修改原速率。复用外部 HTB 只允许加新类。
 tc_base_class() {
-    local dev=$1 parent=$2 cid=$3 line
-    line=$(tc_class_line "$dev" "$cid") || return 1
+    local dev=$1 parent=$2 cid=$3 line classes guaranteed=$DEFAULT_RATE
+    local mode=${4:-} idx=${5:-}
+    classes=$(tc_dump_dev class "$dev") || return 1
+    line=$(tc_class_line_from_dump "$classes" "$cid") || return 1
+    if [ "$mode" = shared ]; then
+        # 上一次读取时该类不存在。若已有别人补建，不可接管或在回退时删除。
+        [ "$cid" = 9999 ] && [ -z "$line" ] && tc_ifindex "$dev" "$idx" && tc_lock_verify || return 1
+    fi
     if [ -z "$line" ]; then
-        tc class add dev "$dev" parent "$parent" classid "1:$cid" htb \
-            rate "$DEFAULT_RATE" ceil "$DEFAULT_RATE" burst 200k cburst 200k 2>/dev/null || return 1
-        tc_class_owner "$dev" "$cid" add || return 1
+        if [ "$mode" = shared ]; then
+            guaranteed=512bit
+        elif [ "$cid" = 9999 ]; then
+            guaranteed=$(tc_child_rate "$dev" "$DEFAULT_RATE" "$classes") || return 1
+        fi
+        set -- class add dev "$dev" parent "$parent" classid "1:$cid" htb rate "$guaranteed" ceil "$DEFAULT_RATE"
+        if [ "$guaranteed" = 512bit ]; then
+            set -- "$@" burst 1600b cburst 200k quantum 60000 prio 3
+        else
+            set -- "$@" burst 200k cburst 200k
+        fi
+        tc "$@" 2>/dev/null || return 1
+        [ "$mode" != shared ] || TC_BASE_CREATED=1
+        tc_class_owner "$dev" "$cid" add "$idx" || return 1
         line=$(tc_class_line "$dev" "$cid") || return 1
+        [ "$guaranteed" != 512bit ] || tc_rate_matches "$line" "$DEFAULT_RATE" "$guaranteed" 3 1600b 200k 60000 || return 1
     fi
     case "$cid:$line" in
         '1:class htb 1:1 root '*|'1:class htb 1:1 parent 1: '*|'9999:class htb 1:9999 parent 1:1 '*) return 0 ;;
@@ -1104,7 +1224,7 @@ tc_cleanup_ingress() {
 tc_htb_cleanup_plan() {
     local dev=$1 idx=$2 scope=$3 want=$4 run="$HNC_DIR/run" f cid classes filters marker markers="" existing="" lan
     if [ "$#" = 5 ]; then
-        # 只接收 tc_cleanup_htb 在最后一次删除之后刚刚读回的 class 表。
+        # 同锁、同代，接收清理或总控刚刚读回的 class 表。
         tc_ifindex "$dev" "$idx" || return 1
         classes=$5
     else
@@ -1169,6 +1289,7 @@ tc_htb_cleanup_plan() {
         }
         BEGIN{
             full=(want=="all" && scope!="shared")
+            budget=(scope=="budget")
             for(i=1;i<=99;i++){
                 c="1:" (i==1 ? 100 : i)
                 id[c]=i;expected[c]=sprintf("0x%x0000/0xff0000",128+i)
@@ -1218,6 +1339,8 @@ tc_htb_cleanup_plan() {
                 } else if(expected[c]!=key || !(c in id) ||
                     !(p==1 || p==50 || ((p==3 || p==51) && pr=="ipv6"))){bad[c]=1;next}
                 sig[c]=1
+                if(pr=="all" || pr=="ip")v4[c]=1
+                if(pr=="all" || pr=="ipv6")v6[c]=1
             } else if(k=="u32"){
                 if(h!~/^[[:xdigit:]]+::[[:xdigit:]]+$/ || !((c in id) && (p==100+id[c] || p==200+id[c]) ||
                     c=="1:fffe")){bad[c]=1;next}
@@ -1244,6 +1367,18 @@ tc_htb_cleanup_plan() {
         (checks || (k=="fw" && h!="")) && /police|mirred|action order|indev / {bad[c]=1}
         END {
             end_u32()
+            # 总控仅借用此处的签名校验，不执行清理。不能仅凭保留编号
+            # 豁免 LAN，也不能仅凭遗留的 marker 改写两个专用类。
+            if(budget){
+                for(c in parent){
+                    if(c!="1:fffe" && !(c in special))continue
+                    if(parent[c]!="1:1" || bad[c] || !ours(c) || !sig[c] || index(" " old " "," " c " "))exit 2
+                    if(!v4[c] || !v6[c])exit 2
+                    print "class",c
+                }
+                for(c in parent)if(parent[c]=="1:fffe" || (parent[c] in special))exit 2
+                exit
+            }
             for(c in parent){
                 if(parent[c]=="1:1" && (ours(c) || (full && c=="1:9999")))owned[c]=1
             }
@@ -1268,17 +1403,22 @@ tc_htb_cleanup_plan() {
 # 其他模块对象后，按 class 号或同优先级把它一并移除。
 tc_validate_cleanup_plan() {
     local dev=$1 plan=$2 dump=$3 scope=$4 want=$5 parents cid full=0
-    if [ "$scope" != shared ] && [ "$want" = all ]; then full=1; fi
-    parents=$(printf '%s\n%s\n' "$plan" "$dump" | awk -v iface="$dev" -v full="$full" \
+    if [ "$scope" != shared ] && [ "$scope" != budget ] && [ "$want" = all ]; then full=1; fi
+    parents=$(printf '%s\n%s\n' "$plan" "$dump" | awk -v iface="$dev" -v full="$full" -v scope="$scope" \
         -v ifb="${IFB_IFACE:-ifb0}" "$TC_LEAF_AWK"'
         $1=="class"{own[$2]=1}
         $1=="child"{parents[$2]=1;children[$3]=1}
         $1=="qdisc" && $4=="parent" && $5~/^1:/ {
             if($5 in children)next
             if(!full && !($5 in own))next
+            if(scope=="budget" && $3=="0:")bad=1
             if (++seen[$5]>1 || !leaf_allowed(substr($5,3),$2,$3,iface==ifb))bad=1
         }
-        END{if(bad || (own["1:fffe"] && !seen["1:fffe"]))exit 1;for(parent in parents)print substr(parent,3)}') || return 1
+        END{
+            if(bad || (own["1:fffe"] && !seen["1:fffe"]))exit 1
+            if(scope=="budget")for(c in own)if(own[c] && !seen[c])exit 1
+            for(parent in parents)print substr(parent,3)
+        }') || return 1
     [ -n "$parents" ] || return 0
     command -v tc_app_tree_owned >/dev/null 2>&1 || return 1
     while read -r cid; do

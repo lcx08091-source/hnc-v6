@@ -43,6 +43,12 @@ else
     . "$HNC_DIR/bin/app_tree_ownership.sh"
 fi
 
+if [ -f "${0%/*}/tc_rate_calc.sh" ]; then
+    . "${0%/*}/tc_rate_calc.sh"
+else
+    . "$HNC_DIR/bin/tc_rate_calc.sh"
+fi
+
 if [ -f "$HNC_DIR/bin/hnc_constants.sh" ]; then
     . "$HNC_DIR/bin/hnc_constants.sh"
 elif [ -f "${0%/*}/hnc_constants.sh" ]; then
@@ -93,12 +99,6 @@ class_rate_ceil() {
         END { if (n!=1 || !r) exit 1; if (c=="") c=r; print r,c }'
 }
 
-to_kbit() {
-    awk -v v="$1" 'BEGIN{
-        n = v + 0; u = v; sub(/^[0-9.]+/, "", u); u = tolower(u)
-        if (u ~ /^g/) k = n * 1000000; else if (u ~ /^m/) k = n * 1000; else if (u ~ /^k/) k = n; else k = n / 1000
-        k = int(k + 0.5); if (k < 1) k = 1; print k }'
-}
 
 # 当关闭某台设备的 app_qos 但该设备仍有 app_limits 时, 自动恢复 1:9eXX 兜底子类 + prio 9 过滤器, 严防逃逸至 1:9999!
 # 一个新子类必须在同一把动作锁内完成建类、挂叶子、绑定和读回；
@@ -198,7 +198,7 @@ aq_recover_child() {
 
 aq_child() {
     local dev=$1 cid=$2 child=$3 major=$4 tier=$5 rate=$6 ceil=$7 prio=$8
-    local snap bound created=0 idx marker line mode=add
+    local snap bound created=0 idx marker line mode=add sizes
     idx=$(tc_ifindex "$dev") || return 1
     marker="$RUN/tc_aq_new_$dev.$idx.$cid"
     snap=$(tc_app_tree_snapshot "$dev" "$cid") || return 1
@@ -209,13 +209,19 @@ aq_child() {
         line=$(tc_class_line "$dev" "$child") && [ -z "$line" ] || return 1
     fi
     [ "$idx" = "$(tc_ifindex "$dev")" ] || return 1
-    tc class "$mode" dev "$dev" parent "1:$cid" classid "1:$child" htb rate "$rate" ceil "$ceil" prio "$prio" 2>/dev/null || return 1
+    sizes=$(tc_app_term_size "$rate" "$ceil") || return 1
+    set -- $sizes
+    tc class "$mode" dev "$dev" parent "1:$cid" classid "1:$child" htb rate "$rate" ceil "$ceil" prio "$prio" \
+        burst "$1" cburst "$2" quantum "$3" 2>/dev/null || return 1
     if [ "$mode" = add ]; then
         created=1
         tc_save_marker "$marker" "$child" || return 1
     fi
     if line=$(tc_class_line "$dev" "$child") &&
         [ "${line#class htb 1:$child parent 1:$cid }" != "$line" ] &&
+        printf '%s\n' "$line" | awk -v r="$rate" -v c="$ceil" -v p="$prio" "$TC_RATE_AWK$TC_APP_BUDGET_AWK"'
+            {ab_read()}
+            END{exit !(NR==1 && bps(ar)==bps(r) && bps(ac)==bps(c) && ap!="" && ap==p)}' &&
         aq_ensure_leaf "$dev" "$child" "$major" &&
         aq_bind "$dev" "$cid" "$child" "$tier" "$bound" &&
         [ "$idx" = "$(tc_ifindex "$dev")" ]; then
@@ -230,16 +236,12 @@ aq_child() {
 }
 
 restore_applim_default_child() {
-    local iface=$1 mid=$2 cid rc ceil ck def_hex def_rate
+    local iface=$1 mid=$2 cid def_hex available
     cid=$(class_for_mid "$mid")
     def_hex=$(applim_def_minor "$mid")
-    rc=$(class_rate_ceil "$iface" "$cid") || return 1
-    ceil=${rc#* }
-    ck=$(to_kbit "$ceil")
-    def_rate=$((ck / 2))
-    [ "$def_rate" -lt 1000 ] && def_rate=1000
-    [ "$def_rate" -gt "$ck" ] && def_rate="$ck"
-    aq_child "$iface" "$cid" "$def_hex" "$def_hex" default "${def_rate}kbit" "${ck}kbit" 2
+    available=$(tc_app_available "$iface" "$cid") || return 1
+    set -- $available
+    [ "$#" -ge 2 ] && aq_child "$iface" "$cid" "$def_hex" "$def_hex" default "$2" "$1" 2
 }
 
 AQ_LOCK="$RUN/app_qos.lock"
@@ -407,51 +409,31 @@ aq_parent_leaf() {
 
 children_ok() {
     local iface=$1; shift
-    local all
+    local all shared=1 rc=0
     all=$(tc class show dev "$iface" 2>/dev/null) || return 1
     [ -n "$all" ] || return 1
-    printf '%s\n' "$all" | awk -v mids="$*" '
-        function kbit(v,   n, u, k) {
-            n = v + 0; u = v; sub(/^[0-9.]+/, "", u); u = tolower(u)
-            if (u ~ /^g/) k = n * 1000000
-            else if (u ~ /^m/) k = n * 1000
-            else if (u ~ /^k/) k = n
-            else k = n / 1000
-            k = int(k + 0.5)
-            return (k < 1) ? 1 : k
+    tc_budget_shared "$iface" "$all" || rc=$?
+    case "$rc" in 0) ;; 1) shared=0 ;; *) return 1 ;; esac
+    printf '%s\n' "$all" | awk -v mids="$*" -v shared="$shared" "$TC_RATE_AWK$TC_APP_BUDGET_AWK"'
+        $1=="class" && $2=="htb" && $4=="parent" {
+            ab_read()
+            count[$3]++; parent[$3]=$5; prio[$3]=ap
+            rate[$3]=ab_b(ar); ceil[$3]=ab_b(ac)
+            if($3~/^1:90(0[1-9a-f]|[1-3][0-9a-f])$/)used[$5]+=rate[$3]
         }
-        $1 == "class" && $2 == "htb" {
-            r = ""; c = ""
-            for (i = 4; i <= NF; i++) {
-                if ($i == "rate") r = $(i+1)
-                if ($i == "ceil") c = $(i+1)
-                if ($i == "parent") parent[$3] = $(i+1)
-                if ($i == "prio") prio[$3] = $(i+1)
-            }
-            if (r != "") {
-                if (c == "") c = r
-                rate_k[$3] = kbit(r)
-                ceil_k[$3] = kbit(c)
-            }
-        }
-        END {
-            n = split(mids, arr, " ")
-            pct[1] = 50; pct[2] = 35; pct[3] = 15
-            for (idx = 1; idx <= n; idx++) {
-                mid = arr[idx] + 0
-                if (mid <= 0) continue
-                pcid = (mid == 1) ? "1:100" : sprintf("1:%d", mid)
-                if (!(pcid in rate_k)) exit 1
-                pr = rate_k[pcid]; pc = ceil_k[pcid]
-                for (t = 1; t <= 3; t++) {
-                    ccid = sprintf("1:%x", 40960 + mid * 4 + t)
-                    if (!(ccid in rate_k) || parent[ccid]!=pcid || !(ccid in prio) || prio[ccid]!=(t-1)) exit 1
-                    want = int(pr * pct[t] / 100)
-                    if (want < 1) want = 1
-                    d = rate_k[ccid] - want
-                    if (d < 0) d = -d
-                    if (d > want * 0.02 + 1) exit 1
-                    if (ceil_k[ccid] != pc) exit 1
+        END{
+            n=split(mids,arr," ")
+            for(idx=1;idx<=n;idx++){
+                mid=arr[idx]+0
+                if(mid<=0)continue
+                p=(mid==1)?"1:100":sprintf("1:%d",mid)
+                if(count[p]!=1 || parent[p]!="1:1" || rate[p]<=0 || rate[p]>ceil[p] || (shared && rate[p]!=64))exit 1
+                rest=ab_rest(rate[p],ceil[p],shared,used[p])
+                if(!ab_tiers(rest,tiers))exit 1
+                for(t=1;t<=3;t++){
+                    id=sprintf("1:%x",40960+mid*4+t)
+                    if(count[id]!=1 || parent[id]!=p || prio[id]=="" || prio[id]!=t-1 ||
+                       rate[id]!=tiers[t] || ceil[id]!=ceil[p])exit 1
                 }
             }
         }'
@@ -476,7 +458,7 @@ aq_ready() {
 }
 
 build_dev() {
-    local dev=$1 mid=$2 ip=$3 cid info rate ceil rk t r p child idx snapshot
+    local dev=$1 mid=$2 ip=$3 cid info rate ceil available t r p child idx snapshot
     cid=$(class_for_mid "$mid")
     idx=$(tc_ifindex "$dev") || return 1
     aq_root_rows "$dev" "$mid" "$cid" >/dev/null || return 1
@@ -487,8 +469,10 @@ build_dev() {
     tc_device_class_owned "$dev" "$cid" &&
         aq_recover_child "$dev" "$cid" "$RUN/tc_aq_new_$dev.$idx.$cid" "$idx" || return 1
     snapshot=$(tc_app_tree_snapshot "$dev" "$cid") && aq_parent_leaf "$dev" "$cid" "$idx" check || return 1
-    rate=${info% *}; ceil=${info#* }
-    rk=$(to_kbit "$rate") || return 1
+    available=$(tc_app_available "$dev" "$cid") || return 1
+    set -- $available
+    [ "$#" = 5 ] || return 1
+    ceil=$1; rate=$2
     [ "$idx" = "$(tc_ifindex "$dev")" ] || return 1
     if ! printf '%s\n' "$snapshot" | grep -q '^C a'; then
         AQ_NEW="$dev $mid"
@@ -499,10 +483,9 @@ build_dev() {
     fi
     # 先建立兜底队列；如分类器安装失败，未分类流量仍有去处。
     for t in 2 1 3; do
-        case "$t" in 1) p=0; r=$((rk / 2)) ;; 2) p=1; r=$((rk * 35 / 100)) ;; 3) p=2; r=$((rk * 15 / 100)) ;; esac
-        [ "$r" -ge 1 ] || r=1
+        case "$t" in 1) p=0; r=$3 ;; 2) p=1; r=$4 ;; 3) p=2; r=$5 ;; esac
         child=$(child_minor "$mid" "$t")
-        aq_child "$dev" "$cid" "$child" "$(leaf_major "$mid" "$t")" "$t" "${r}kbit" "$ceil" "$p" || return 1
+        aq_child "$dev" "$cid" "$child" "$(leaf_major "$mid" "$t")" "$t" "$r" "$ceil" "$p" || return 1
     done
     aq_root_enable "$dev" "$mid" "$cid" &&
         aq_ready "$dev" "$mid" "$cid" && children_ok "$dev" "$mid" &&
@@ -1105,6 +1088,11 @@ EOF
     done <<EOF
 $rows
 EOF
+    if tc_budget_shared "$IFACE"; then
+        tc_lock_verify && sh "$TCM" verify_budget "$IFACE" "$AQ_IDX" >>"$LOG" 2>&1 || return 1
+    else
+        [ "$?" = 1 ] || return 1
+    fi
     [ "$rc" = 0 ] && aq_check_clients && aq_inputs_current && ipt_build && aq_inputs_current &&
         [ "$AQ_IDX" = "$(tc_ifindex "$IFACE")" ] || return 1
     if [ "$AQ_SAVED" != "$desired" ] || [ ! -f "$STATE" ]; then

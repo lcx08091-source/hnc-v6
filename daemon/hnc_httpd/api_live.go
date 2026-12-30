@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -30,10 +32,14 @@ func (s *server) apiCapabilities(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeJSON(w, http.StatusOK, map[string]interface{}{
 			"available":  false,
+			"reason":     capabilityUnavailableReason(err),
 			"error":      err.Error(),
 			"qdisc_caps": qdiscCaps,
 		})
 		return
+	}
+	if phase := asString(capRaw["qdisc_probe"]); (phase != "" && phase != "done") || !matchesProbeQueue(capRaw, qdiscCaps) {
+		qdiscCaps = nil
 	}
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"available":    true,
@@ -67,9 +73,12 @@ func (s *server) apiLive(w http.ResponseWriter, r *http.Request) {
 	online := 0
 	var rxBps, txBps int64
 	for _, d := range devices {
-		if b, _ := d["online"].(bool); b {
-			online++
+		if d["online"] != true {
+			// RateLoop 的上次采样可能早于离线事件。累计字节仍按原样保留。
+			d["rx_bps"], d["tx_bps"] = int64(0), int64(0)
+			continue
 		}
+		online++
 		if v, ok := toInt64(d["rx_bps"]); ok {
 			rxBps += v
 		}
@@ -78,15 +87,12 @@ func (s *server) apiLive(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	state := readLiveHotspotState(s.hncDir)
-	iface := s.hotspotIfaceFrom(state)
-	ip := ifaceIPv4(iface)
-	active := state.active(iface, ip, online)
-	// 模拟环境开启且有模拟设备: 视为热点在线(否则前端把所有设备画成离线)
+	// 名册已同时读取接口地址、代次和看门狗状态，避免在同一帧跨过一次热点重建。
+	iface := asString(payload["hotspot_iface"])
+	ip := asString(payload["hotspot_ip"])
+	active, _ := payload["hotspot_active"].(bool)
+	known, _ := payload["hotspot_state_available"].(bool)
 	simLive := s.simActive()
-	if simLive {
-		active = true
-	}
 	if !active && !simLive {
 		online = 0
 		rxBps = 0
@@ -105,7 +111,8 @@ func (s *server) apiLive(w http.ResponseWriter, r *http.Request) {
 
 	resp := map[string]interface{}{
 		"hotspot_active":          active,
-		"hotspot_state_available": state.iface != "" || state.off != "",
+		"hotspot_state_available": known,
+		"hotspot_ifindex":         payload["hotspot_ifindex"],
 		"devices_available":       payload["devices_available"],
 		"rules_available":         payload["rules_available"],
 		"iface":                   iface,
@@ -122,15 +129,18 @@ func (s *server) apiLive(w http.ResponseWriter, r *http.Request) {
 		"backend_version":         s.serverVersion(),
 		"backend_version_code":    s.serverVersionCode(),
 	}
-	// v5.20: 探测来源 + USB/蓝牙共享(只上报, 不管控), 供 WebUI/自检展示
-	if d := readIfaceDetect(s.hncDir); d.Method != "" {
+	d := readLiveIfaceDetect(s.hncDir, iface, ip, time.Now())
+	if d.Method != "" {
 		resp["iface_method"] = d.Method
-		if len(d.USBTether) > 0 {
-			resp["usb_tether"] = d.USBTether
-		}
-		if len(d.BTTether) > 0 {
-			resp["bt_tether"] = d.BTTether
-		}
+	}
+	if len(d.USBTether) > 0 {
+		resp["usb_tether"] = d.USBTether
+	}
+	if len(d.BTTether) > 0 {
+		resp["bt_tether"] = d.BTTether
+	}
+	if len(d.EthTether) > 0 {
+		resp["eth_tether"] = d.EthTether
 	}
 	// v5.12: ?devices=1 顺带返回设备列表(与上面汇总同一份快照)。本机 KSU 页
 	// 每次请求都要拉起一个 curl 进程, 合并后每轮轮询从 2 次降到 1 次。
@@ -146,7 +156,7 @@ func (s *server) apiLive(w http.ResponseWriter, r *http.Request) {
 	if s.signalCtl != nil {
 		resp["signal"] = s.signalCtl.Snapshot(s)
 	}
-	if !active && state.off != "" && !simLive {
+	if !active && known && !simLive {
 		resp["throttle_sources"] = []string{}
 		resp["active_limiter_reason"] = ""
 	} else {
@@ -170,6 +180,10 @@ type liveHotspotState struct {
 	iface   string
 	off     string
 	invalid bool
+}
+
+func (state liveHotspotState) available() bool {
+	return state.iface != "" || state.off != ""
 }
 
 func readLiveHotspotState(hncDir string) liveHotspotState {
@@ -263,6 +277,9 @@ type ifaceDetect struct {
 	IPv4          string   `json:"ipv4"`
 	USBTether     []string `json:"usb_tether"`
 	BTTether      []string `json:"bt_tether"`
+	EthTether     []string `json:"eth_tether"`
+	LocalOnly     []string `json:"local_only"`
+	Tethered      []string `json:"tethered"`
 	Upstream      string   `json:"upstream"`
 	UpstreamClass string   `json:"upstream_class"`
 	// v5.20.1: 热点上游(tethering)与本机出口(可能是 VPN)分开
@@ -291,6 +308,32 @@ func readIfaceDetect(hncDir string) ifaceDetect {
 	return d
 }
 
+// 与 hnc_iface.sh 的 HNC_ETH_IFACE_ERE 一致。此处只生成展示用摘要，不扩展受管接口。
+var liveEthernetRE = regexp.MustCompile(`^eth[0-9]+$`)
+
+func readLiveIfaceDetect(dir, iface, ip string, now time.Time) ifaceDetect {
+	d := readIfaceDetect(dir)
+	// 看门狗每五分钟刷新一次。时间回拨、过期和无时间戳的记录不能冒充当前共享。
+	if d.Ts <= 0 || d.Ts > now.Unix()+5 || now.Unix()-d.Ts > 300 {
+		return ifaceDetect{}
+	}
+	keep := func(names []string, pattern *regexp.Regexp) []string {
+		return slices.DeleteFunc(names, func(name string) bool {
+			return !isValidHotspotIfaceName(name) || !pattern.MatchString(name) ||
+				name == d.Upstream || name == d.LocalUpstream || name == d.TetherUpstream
+		})
+	}
+	d.USBTether = keep(d.USBTether, hncUSBTetherRE)
+	d.BTTether = keep(d.BTTether, hncBTTetherRE)
+	d.EthTether = keep(d.EthTether, liveEthernetRE)
+	// 有线和蓝牙共享可独立存在。热点换口、换址后不沿用旧的 Wi-Fi 探测方式和上游。
+	if iface == "" || d.Iface != iface || d.Method == "none" || ip != "" && d.IPv4 != "" && d.IPv4 != ip ||
+		iface == "wlan0" && !d.Authoritative && !d.Wlan0AP {
+		return ifaceDetect{USBTether: d.USBTether, BTTether: d.BTTether, EthTether: d.EthTether}
+	}
+	return d
+}
+
 // ifaceNameOK 与 shell 侧校验同一字符集(空串视为合法 = 未探到)
 func ifaceNameOK(s string) bool {
 	if len(s) > 32 {
@@ -305,26 +348,35 @@ func ifaceNameOK(s string) bool {
 }
 
 func ifaceIPv4(iface string) string {
+	ip, _ := ifaceIPv4AndIndex(iface)
+	return ip
+}
+
+// 同名、同地址的热点也可能换代。与地址共用一次接口查询，索引未知时返回 0。
+func ifaceIPv4AndIndex(iface string) (string, int) {
 	if iface == "" {
-		return ""
+		return "", 0
 	}
 	ifc, err := net.InterfaceByName(iface)
-	if err != nil || ifc == nil || ifc.Flags&net.FlagUp == 0 {
-		return ""
+	if err != nil || ifc == nil {
+		return "", 0
+	}
+	if ifc.Flags&net.FlagUp == 0 {
+		return "", ifc.Index
 	}
 	addrs, err := ifc.Addrs()
 	if err != nil {
-		return ""
+		return "", ifc.Index
 	}
 	for _, a := range addrs {
 		if ipn, ok := a.(*net.IPNet); ok {
 			ip4 := ipn.IP.To4()
 			if isHotspotPrivateIPv4(ip4) {
-				return ip4.String()
+				return ip4.String(), ifc.Index
 			}
 		}
 	}
-	return ""
+	return "", ifc.Index
 }
 
 func hotspotActiveFromState(hncDir, iface, ip string, online int) bool {

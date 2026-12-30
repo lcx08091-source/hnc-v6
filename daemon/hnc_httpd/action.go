@@ -248,13 +248,9 @@ func (s *server) handleAction(w http.ResponseWriter, r *http.Request) {
 	manualRepair := req.Action == "dataplane_verify_run" && wantsDPRepair(req.Params)
 	if req.Action == "dataplane_verify_run" && !manualRepair {
 		if resp, ok := dispatchDPVerifyContext(r.Context(), s, req.Action, req.Params); ok {
-			st := http.StatusOK
-			if !resp.OK {
-				st = http.StatusInternalServerError
-			}
 			auditLog(s.hncDir, tid, req.Action, redactSensitive(req.Params),
 				map[bool]string{true: "ok", false: "error"}[resp.OK], resp.Error)
-			writeActionResp(w, st, resp)
+			writeActionResp(w, actionHTTPStatus(resp), resp)
 			return
 		}
 	}

@@ -9,7 +9,7 @@ import (
 )
 
 func TestExpress620PreflightBeforeMutation(t *testing.T) {
-	for _, mode := range []string{"foreign", "silent", "hotplug", "tc-foreign", "tc-silent"} {
+	for _, mode := range []string{"foreign", "silent", "hotplug", "tc-foreign", "tc-silent", "foreign-split", "tc-foreign-split"} {
 		t.Run(mode, func(t *testing.T) {
 			dir := setupNativeTierTestEnv(t, "wlan2")
 			actor := NewDataplaneActor()
@@ -28,6 +28,9 @@ func TestExpress620PreflightBeforeMutation(t *testing.T) {
 				s := v6SpecialState{}
 				s.root.RateBps, s.root.CeilBps = DefaultHTBRootRateBps, DefaultHTBRootRateBps
 				s.def.RateBps, s.def.CeilBps = DefaultHTBRootRateBps, DefaultHTBRootRateBps
+				if strings.HasSuffix(mode, "-split") {
+					s.def.RateBps = kbpsToBytesPerSec(5000)
+				}
 				return s, nil
 			}
 			withMockDPTierHooks(t, func(h *dpTierHooks) {

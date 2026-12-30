@@ -276,14 +276,16 @@ jobs:
         # 必须拦住构建。
         run: |
           sh ./bin/ci_preflight.sh
-          sh ./test/run_all.sh unit/test_hnc_json_lock_backup
-          sh ./test/run_all.sh unit/test_v533_json_single
+          ./tools/netns/unit.sh sh ./test/run_all.sh unit/test_hnc_json_lock_backup
+          ./tools/netns/unit.sh sh ./test/run_all.sh unit/test_v533_json_single
 
       # v5.9.0: Go 静态检查与单元测试(含 64 位原子字段 8 字节对齐断言与 shm 测试)。host GOOS 跑。
       - name: Go vet + test (hnc_httpd + dpid)
         run: |
-          (cd daemon/hnc_httpd && go vet ./... && go test ./...)
-          (cd src/dpid && go vet ./... && go test ./...)
+          for dir in daemon/hnc_httpd src/dpid; do
+            (cd "$dir" && go mod download && go mod verify)
+            ./tools/netns/unit.sh bash -ec 'cd "$1" && go vet ./... && go test ./...' -- "$dir"
+          done
 
       # v5.22 / v6.1.0-rc.4: 32 位 ARMv7 静态检查 + 真实 GOOS=android GOARCH=arm GOARM=7
       # 全包及测试二进制交叉编译门禁(触发全部 32 位类型尺寸、Bionic 链接与编译期 8 字节对齐断言)。
@@ -545,8 +547,8 @@ jobs:
       # ─── Shell & integration unit test suite ──────────────
       - name: Run shell unit test suite (test/run_all.sh)
         run: |
-          PREFIX="$(dirname "$(dirname "$(command -v node)")")" sh ./test/run_all.sh
-          python3 -m unittest discover -s tools -p 'test_*.py'
+          ./tools/netns/unit.sh env PREFIX="$(dirname "$(dirname "$(command -v node)")")" sh ./test/run_all.sh
+          ./tools/netns/unit.sh python3 -m unittest discover -s tools -p 'test_*.py'
 
       # ─── v5.9.3 · BUG-015 B: 文档版本占位符注入 ────────────
       # bin/inject_version_to_docs.sh 从 rc30.12.34 就写好了, 但从来没被任何
@@ -573,8 +575,8 @@ jobs:
         run: |
           npm ci --prefix tools/webui --ignore-scripts --no-audit --no-fund
           node tools/webui/minify.cjs webroot
-          node test/js/ksu_bridge.js webroot/js/core.js
-          node test/js/ksu_radio.cjs webroot/js/core.js
+          ./tools/netns/unit.sh node test/js/ksu_bridge.js webroot/js/core.js
+          ./tools/netns/unit.sh node test/js/ksu_radio.cjs webroot/js/core.js
           for script in webroot/hyalite.js webroot/js/*.js; do node --check "$script"; done
           # 压缩后的脚本也必须能提取离线预览，且不能把 Root 桥接带入预览页。
           node tools/ui_mock/build.js --sealed "$RUNNER_TEMP/hnc-ui-preview.html"
@@ -586,6 +588,19 @@ jobs:
           OUT7="HNC-${{ steps.version.outputs.version_safe }}-armv7.zip"
           # v5.22: 包 ABI 标记(customize.sh / bin/hnc_arch.sh 安装期据此校验设备)
           echo arm64-v8a > bin/hnc_pkg_abi
+          # 只改打包工作副本。保留离线更新记录，其余未收录的文档链接固定到同版源码。
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          version = next(line.split("=",1)[1] for line in Path("module.prop").read_text().splitlines()
+                         if line.startswith("version="))
+          base = f"https://github.com/lcx08091-source/hnc-v6/blob/{version}/"
+          file = Path("README.md")
+          text = file.read_text().replace("](CHANGELOG.md)", "](webroot/changelog.html)")
+          text = re.sub(r"\]\((docs/[^)]+|COMPATIBILITY\.md|ARCHITECTURE\.md)\)",
+                        lambda m: "](" + base + m.group(1) + ")", text)
+          file.write_text(text)
+          PY
           
           # Clean build artifacts before zipping
           rm -rf daemon/hotspotd/prebuilt
@@ -597,7 +612,8 @@ jobs:
           # v5.22: webroot/css/*.css 与 webroot/js/*.js(WebUI 拆分后的样式/脚本)随
           # webroot/ 递归打包 —— 下面的排除规则不得匹配它们; artifact_sanity_check.sh
           # 的必需文件清单逐个校验(arm64 / armv7 两个包)。
-          zip -rqX "$OUT" . \
+          # 详细日志由 OTA 从对应标签读取。模块保留离线 WebUI 更新日志。
+          zip -9rqX "$OUT" . \
             -x ".*" \
             -x "*/.*" \
             -x "*.zip" \
@@ -628,6 +644,7 @@ jobs:
             -x "daemon/**/*.go" \
             -x "daemon/**/*.c" \
             -x "daemon/**/*.h" \
+            -x "daemon/hnc_httpd/internal*" -x "daemon/hnc_httpd/cmd*" \
             -x "daemon/hnc_httpd/testdata*" \
             -x "daemon/hnc_httpd/go.mod" \
             -x "daemon/hnc_httpd/go.sum" \
@@ -644,6 +661,7 @@ jobs:
             -x "CODE-ARCHITECTURE-REVIEW-*.md" \
             -x "PATCH-NOTES-*.md" \
             -x "MIGRATION-PROPOSAL-*.md" \
+            -x "CHANGELOG.md" \
             -x "ARCHITECTURE.md" \
             -x "EVOLUTION.md" \
             -x "COMPATIBILITY.md" \
@@ -668,7 +686,7 @@ jobs:
           # C-78②: update.json zipUrl 仅指向 -arm64.zip, 移除 32 位包内 updateJson= 防止管理器 OTA 误拉 arm64 包被 customize.sh 中止
           sed -i '/^updateJson=/d' "$STAGE/module.prop"
           echo armeabi-v7a > "$STAGE/bin/hnc_pkg_abi"
-          (cd "$STAGE" && zip -rqX "$GITHUB_WORKSPACE/$OUT7" .)
+          (cd "$STAGE" && zip -9rqX "$GITHUB_WORKSPACE/$OUT7" .)
           rm -rf "$STAGE"
           echo "OUT_ZIP_ARMV7=$OUT7" >> $GITHUB_ENV
           ls -lh "$OUT7"

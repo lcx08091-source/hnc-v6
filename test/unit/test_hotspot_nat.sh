@@ -103,7 +103,14 @@ STUB
     hn_owner="$HNC_DIR/run/hotspot_nat.owner"
 }
 hn_own() { cat "$HNC_DIR"/rules.* | grep -c 'hnc-hs-'; }
-hn_nat() { PATH="$HNC_DIR/stub:$PATH" sh "$HNC_DIR/bin/hnc_hotspot_nat.sh" "$@"; }
+# 独立模式的 BusyBox ash 优先使用内置 ip，忽略 PATH 中的测试接口。
+# 只在本用例的子 shell 中绑定已有夹具，仍执行原脚本及完整参数。
+hn_nat() {
+    PATH="$HNC_DIR/stub:$PATH" sh -c '
+        ip() { "$HNC_DIR/stub/ip" "$@"; }
+        . "$0"
+    ' "$HNC_DIR/bin/hnc_hotspot_nat.sh" "$@"
+}
 hn_count() { grep -c " $1 " "$HNC_DIR/ipt.calls" 2>/dev/null; }
 
 test_start "hotspot NAT: source prefix, repeated apply, migration and foreign rule preservation"
@@ -272,3 +279,30 @@ hn_nat apply ap0 rmnet0; rc=$?
 count=$(hn_own)
 hn_nat cleanup; cleared=$?
 assert_eq "0 3 0 0" "$rc $count $cleared $(hn_own)" && test_pass
+
+test_start "hotspot NAT: restart keeps verified sharing, never installs rules or retains retired links"
+hn_rules
+hn_nat apply ap0 rmnet0; rc=$?
+before=$(cat "$HNC_DIR"/rules.*)
+saved=$(cat "$hn_owner")
+hn_nat handoff; warm=$?
+still=$(cat "$HNC_DIR"/rules.*)
+after=$(cat "$hn_owner")
+echo 13 > "$HNC_SYS_NET/ap0/ifindex"
+hn_nat handoff; retired=$?
+hn_nat handoff; gone=$?
+assert_eq "0 0 0 0" "$rc $warm $retired $gone" && assert_eq "$before" "$still" &&
+    assert_eq "$saved" "$after" && assert_eq 3 "$(hn_count -A)" && assert_eq 0 "$(hn_own)" &&
+    assert_eq "" "$(cat "$hn_owner" 2>/dev/null)" && test_pass
+
+test_start "hotspot NAT: restart defers uncertain reads, full cleanup still removes shared path"
+hn_rules
+hn_nat apply ap0 rmnet0; rc=$?
+before=$(cat "$HNC_DIR"/rules.*)
+touch "$HNC_DIR/unknown"
+hn_nat handoff; deferred=$?
+after=$(cat "$HNC_DIR"/rules.*)
+rm "$HNC_DIR/unknown"
+hn_nat cleanup; cleared=$?
+assert_eq "0 0 0" "$rc $deferred $cleared" && assert_eq "$before" "$after" &&
+    assert_eq 0 "$(hn_own)" && assert_contains "$(cat "$HNC_DIR/logs/hotspot.log")" "handoff deferred" && test_pass

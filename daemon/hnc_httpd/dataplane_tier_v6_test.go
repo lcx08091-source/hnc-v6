@@ -38,6 +38,13 @@ func withMockDPTierHooks(t *testing.T, custom func(h *dpTierHooks)) {
 	orig := activeDPHooks
 	mock := defaultDPTierHooks()
 	mock.expressTargets = nil
+	// 该调度单测的 fd 和 ifindex 是虚拟的，不得用它们操作主机。真实树在 netns 复核。
+	mock.reconcileShaper = func(r htbShaperRequest, fd int, writeRoots func(bool) error) error {
+		if r.profile.dir == "" || (r.downIdx <= 0 && r.ifbIdx <= 0) || fd < -1 {
+			return errors.New("invalid child reconciliation target")
+		}
+		return writeRoots(true)
+	}
 	// 单写者测试只构造内存中的网卡，真实归属与重定向由独立分支覆盖。
 	mock.ownedRoot = func(_, _ string, idx int) bool { return idx > 0 }
 	mock.ifbPathReady = func(d, u int) bool { return d > 0 && u > 0 }

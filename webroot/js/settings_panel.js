@@ -160,11 +160,110 @@ var openHotspotPanel = (function () {
 
 // 这些行只由设置面板创建。数据读取与跨页动作继续使用首屏的共享逻辑。
 // 共享与运行状态
-function capsSummary() {
-  var c = S.caps || {}, keys = ['tc_htb', 'tc_netem', 'uplink_supported', 'tc_cake', 'tc_fq_codel', 'ifb', 'sqm_supported'], ok = 0, n = 0;
-  keys.forEach(function (k) { if (typeof c[k] === 'boolean') { n++; if (c[k]) ok++; } });
-  var detected = n ? ok + ' / ' + n + ' 可用' : '未知';
-  return c.probe_complete === false ? detected + ' · 待重测' : detected;
+function uploadCapability() {
+  var htb = cap('tc_htb'), up = cap('uplink_supported'), police = cap('uplink_police_supported');
+  if (htb === false || (up === false && police === false))
+    return { status: '不支持', style: 'bad', detail: '无法限制单台或全局上传' };
+  if (htb === true && up === false && police === true)
+    return { status: '仅限速', style: 'warn', detail: '可限制单台上传，无法设置全局上行或排队（police）' };
+  if (htb === true && up == null && police === true && cap('uplink_mode') === 'police')
+    return { status: '部分确认', style: 'warn', detail: '可限制单台上传（police），全局上行和排队待确认' };
+  if (htb === true && up === false)
+    return { status: '待确认', style: 'warn', detail: '单台上传待确认，无法设置全局上行或排队' };
+  if (htb === true && up === true && cap('ifb_supported') !== false && cap('tc_ifb') !== false && cap('uplink_mode') !== 'police')
+    return { status: '支持', style: 'ok', full: true, detail: '可限制单台和全局上传，支持上行排队（IFB）' };
+  return { status: '待确认', detail: '单台和全局上行能力待确认' };
+}
+// 只解释当前 Wi-Fi 热点的实际探测项。内核支持、规则回读和流量验证是三份独立证据。
+function capabilityCard(scard, guard) {
+  var hs = S.hotspot, c = S.caps || {}, active = hs.active === true && !!hs.iface;
+  var rows = '', title = '待确认', tone = 'b-gray', sub = '开启 Wi-Fi 热点后可查看支持情况';
+  var htb = cap('tc_htb'), upload = uploadCapability();
+  var em = cap('tc_netem'), q = currentQdiscCaps(), chosen = q && q.chosen;
+  var current = active && S.connected && c.schema === 2 && cap('probe_complete') === true;
+  var limited = false, unknown = false;
+  function row(icon, label, detail, state, style) {
+    if (!state || state === '待确认') { state = '待确认'; unknown = true; }
+    if (style === 'warn' || style === 'bad') limited = true;
+    rows += sItem(['gray', icon], label, esc(detail), val(esc(state), style));
+  }
+  if (!S.connected) sub = '等待重新连接 HNC 服务';
+  else if (hotspotStatusUnknown() || (hs.active && !hs.iface)) sub = '热点状态待确认，请稍后刷新';
+  else if (!active) title = '待开热点';
+  else if (!current) {
+    var reason = S.capsReason;
+    sub = !S.capsLoaded ? '读取中…' : reason === 'read_failed' ? '读取失败，请刷新状态' :
+      reason === 'not_active' ? '热点尚未就绪，请稍后刷新' : reason === 'pending' ? '探测进行中，请稍后刷新' :
+      reason === 'stale' || c.schema === 2 ? '结果已过期或接口已切换，请重新探测' :
+      c.tc_htb != null ? '缺少当前接口的探测记录，请重新探测' : '尚未取得有效结果，请重新探测';
+  } else {
+    if (htb === true) row('gauge', '下行限速', '可限制单台和全局下载', '支持', 'ok');
+    else if (htb === false) row('gauge', '下行限速', '当前内核或 tc 缺少 HTB', '不支持', 'bad');
+    else row('gauge', '下行限速', '尚未确认 HTB');
+
+    row('layers', '上行限速', upload.detail, upload.status, upload.style);
+
+    if (htb === false || em === false) row('flask', '弱网模拟', '需要 HTB 和 netem', '不支持', 'bad');
+    else if (htb !== true || em !== true) row('flask', '弱网模拟', '尚未确认延迟、抖动与丢包能力');
+    else if (upload.full) row('flask', '弱网模拟', '可模拟延迟、抖动与丢包', '双向支持', 'ok');
+    else if (cap('uplink_supported') === false) row('flask', '弱网模拟', '缺少上行整形，仅作用于下载', '仅下行', 'warn');
+    else row('flask', '弱网模拟', '下行支持，上行待确认');
+
+    if (htb === false) row('bolt', '低延迟队列', '按设备启用需要 HTB', '不支持', 'bad');
+    else if (!q || htb !== true) row('bolt', '低延迟队列', c.qdisc_probe === 'timeout' ? '本轮队列探测超时' : '尚未取得本轮队列结果');
+    else if (chosen === 'cake' || chosen === 'fq_codel') row('bolt', '低延迟队列', '可供 SQM 选择，按规则启用', QD_T[chosen], 'ok');
+    else if (chosen) row('bolt', '低延迟队列', '可选 ' + QD_T[chosen] + '，降低排队延迟的效果有限', '基础队列', 'warn');
+    else row('bolt', '低延迟队列', '本轮未测到可用队列', '未测到', 'warn');
+    title = htb === false ? '限速不可用' : limited ? '部分受限' : unknown ? '待确认' : guard.warning ? '效果待核验' : '支持双向';
+    tone = limited || guard.warning ? 'b-warn' : unknown ? 'b-gray' : 'b-ok';
+    sub = '下行' + (htb === true ? '支持' : htb === false ? '不支持' : '待确认') + ' · 上行' + upload.status;
+  }
+  if (SC.running && SC.probing) { title = '探测中'; tone = 'b-acc'; }
+  var stamp = current && c.generated_at > 0 ? ' · ' + ago(c.generated_at) + '探测' : '';
+  var tip = current ? '这是内核能力。设备产生流量后，在「诊断 → 限速队列核验」查看实际效果。' : sub;
+  if (active && S.connected && !current) tip += '。单台和全局上行能力待确认。';
+  if (current && guard.warning) tip = guard.label + '。' + tip;
+  var intro = sItem(['blue', 'wifi'], active ? 'Wi-Fi 热点 · ' + esc(hs.iface) + esc(stamp) : 'Wi-Fi 热点', esc(tip));
+  var actions = '<div class="row" style="flex-wrap:wrap">' +
+    '<button type="button" class="btn sec press" data-cap-read style="flex:1;min-height:44px"' + (SC.running || !S.connected ? ' disabled' : '') + '>' + ico('refresh') + '刷新状态</button>' +
+    (active ? '<button type="button" class="btn sec press" data-cap-probe style="flex:1;min-height:44px"' + (SC.running || !S.connected ? ' disabled' : '') + '>重新探测</button>' : '') + '</div>';
+  if (current || (active && S.connected && c.schema == null && typeof c.tc_htb === 'boolean')) {
+    var details = Object.keys(c).sort().map(function (k) {
+      var v = c[k];
+      if (v !== null && typeof v === 'object') return '';
+      return '<dt>' + esc(k) + '</dt><dd>' + esc(v == null || v === 'unknown' ? '未知' : String(v)) + '</dd>';
+    }).join('');
+    rows += sFold('caps', ['gray', 'doc'], '原始探测字段', current ? '兼容性 · tc / IFB / netem / 队列 / 启动器' : '旧版记录，当前接口未确认',
+      '<dl class="kv" style="grid-template-columns:minmax(0,1fr) minmax(0,1fr);overflow-wrap:anywhere">' + details + '</dl>');
+  }
+  return scard('scard-caps', ['cyan', 'gauge'], '设备能力', esc(sub),
+    '<span class="badge ' + tone + '">' + title + '</span>', intro + rows + capNotice() + actions);
+}
+function capNotice() {
+  var note = SC.capNotice;
+  if (!note || note.rev !== S.hotspotRev || note.run !== SC.runId || (note.id && note.id !== cap('probe_id'))) return '';
+  return '<div role="status" class="note' + (note.warn ? ' warn' : '') + '" style="padding:8px 14px">' + esc(note.text) + '</div>';
+}
+function bindCapActions(root) {
+  var probe = $('[data-cap-probe]', root), read = $('[data-cap-read]', root);
+  if (probe) probe.onclick = function () {
+    if (SC.running) return;
+    if (root.id === 'sc-body') scRun(true);
+    else scSheet(true);
+  };
+  if (read) read.onclick = function () {
+    if (read.disabled || !backgroundReadsAllowed()) return;
+    var rev = S.hotspotRev;
+    SC.capNotice = null;
+    read.disabled = true;
+    read.textContent = '刷新中…';
+    var refresh = S.hotspot.active === true && S.hotspot.iface ? Promise.all([loadCaps(), loadOffload()]) : loadLive();
+    refresh.catch(function () { toast('热点状态读取失败，请稍后重试', 'warn'); }).then(function () {
+      if (rev !== S.hotspotRev || S.page !== 'settings') return;
+      renderSettings(false);
+      if (S.hotspot.active === true && S.capsReason === 'read_failed') toast('设备能力读取失败，请稍后重试', 'warn');
+    });
+  };
 }
 function schedDesc(c) {
   var a = [];
@@ -175,10 +274,11 @@ function schedDesc(c) {
 /* /api/live 只提供共享接口探测快照，不能据此判断某个设备的规则是否生效。 */
 function tetherNote(l) {
   var u = Array.isArray(l.usb_tether) ? l.usb_tether : [], b = Array.isArray(l.bt_tether) ? l.bt_tether : [];
-  if (!u.length && !b.length) return '';
-  var what = [u.length ? 'USB 共享' : '', b.length ? '蓝牙共享' : ''].filter(Boolean).join(' + ');
+  var e = Array.isArray(l.eth_tether) ? l.eth_tether : [];
+  if (!u.length && !b.length && !e.length) return '';
+  var what = [u.length ? 'USB 共享' : '', b.length ? '蓝牙共享' : '', e.length ? '以太网共享' : ''].filter(Boolean).join(' + ');
   return sItem(['orange', 'warn'], '检测到' + what + '接口',
-    '<span style="overflow-wrap:anywhere">' + esc(u.concat(b).join(' · ')) + '</span>。仅凭接口无法确认设备限速、封锁或统计是否生效。' +
+    '<span style="overflow-wrap:anywhere">' + esc(u.concat(b, e).join(' · ')) + '</span>。仅凭接口无法确认设备限速、封锁或统计是否生效。' +
     (u.length ? '当前共享由系统管理，插线自动共享可在「USB 共享与热点性能」中设置。' : ''));
 }
 function setDualFlowStats(lv, rs) {
@@ -203,7 +303,7 @@ function setDualFlowStats(lv, rs) {
       hostFlows += Math.max(0, Math.round(num(S.self.apps_by_uid[u] && S.self.apps_by_uid[u].active_conns, 0)));
     });
   }
-  return { hs: hsFlows, host: hostFlows, text: '热点连接 ' + hsFlows + ' · 本机连接 ' + hostFlows };
+  return { hs: hsFlows, host: hostFlows, text: '热点连接 ' + (hotspotStatusUnknown() ? '待确认' : hsFlows) + ' · 本机连接 ' + hostFlows };
 }
 function setDualTempStats(lv, rs) {
   var th = (lv && lv.thermo && typeof lv.thermo === 'object') ? lv.thermo
@@ -251,8 +351,8 @@ function qosCalibrationHtml(c) {
     '<div class="note">档位影响设备和全局整形的双向突发量。比例只校准设备下行，上行比例不变。下次应用设备限速或全局整形时，对应设置生效。</div></div>');
 }
 function aqmRowHtml(c) {
-  var q = S.qcaps, mode = c.tc_leaf_aqm, av = q && Array.isArray(q.available) ? q.available : [];
-  var desc = !q ? '尚未探测内核队列' : !av.length ? '未探测到可用队列' :
+  var q = currentQdiscCaps(), mode = c.tc_leaf_aqm, av = q && q.available || [];
+  var desc = !q ? '本轮可用队列待确认' : !av.length ? '未探测到可用队列' :
     '探测到 ' + av.map(function (x) { return QD_T[x] || x; }).join(' / ');
   if (c.tc_leaf_aqm_override) desc += ' · 运行时覆盖为' + aqmModeText(c.tc_leaf_aqm_override);
   if (mode === 'auto') desc += ' · 自动模式优先使用 CAKE 或 fq_codel';
@@ -391,6 +491,18 @@ function vectorSettingsRows() {
     (vectorError ? esc(vectorError) : '正在加载智能护航…') + '</span>' +
     (vectorError ? '<button type="button" class="btn sec" data-act="settings-vector-retry">重新加载护航</button>' : '') + '</div>';
 }
+function quickHealthSettingsCard() {
+  var qh = S.quickHealth;
+  var result = qh && !qh._err && typeof qhSummaryState === 'function' ? qhSummaryState(qh) : null;
+  var status = result && result.status;
+  var text = result ? result.headline : qh && qh._err ? '体检结果不可用，点击重新检查' : '转发设置 · 后台负载 · 限速规则 · 运行空间';
+  var color = status === 'fail' ? 'red' : status === 'warn' ? 'orange' : status === 'ok' ? 'green' : 'gray';
+  var badge = status === 'fail' ? '<span class="badge b-red">需处理</span>' : status === 'warn' ? '<span class="badge b-warn">需留意</span>' :
+    status === 'ok' ? '<span class="badge b-ok">检查通过</span>' : '<span class="badge b-gray">' + (status === 'info' ? '提示' : qh ? '待确认' : '待检查') + '</span>';
+  return '<div class="sgrp scard" data-ic-color="' + color + '"><button type="button" class="sgrp-h scard-h press" data-act="quick-health">' +
+    gi(color, 'shield') + '<span class="tx"><b>省电体检</b><small>' + esc(text) + '</small></span>' +
+    badge + ico('right', 'chev') + '</button></div>';
+}
 function renderSettingsPanel(anim1) {
   var c = S.cfg || {}, ac = S.alertCfg || {}, mq = ac.monthly_quota || {}, an = ac.anomaly_traffic || {}, ud = ac.unknown_device || {}, sla = S.sla || {}, rs = S.runStatus || {};
   var guardView = offloadPresentation();
@@ -399,9 +511,11 @@ function renderSettingsPanel(anim1) {
   var retryConfig = cfgIssue ? sBtn(['orange', 'refresh'], '配置状态未确认', esc(cfgIssue), 'cfg-retry', '重新读取') : '';
   var retryAlerts = alertIssue ? sBtn(['orange', 'refresh'], '告警设置未确认', esc(alertIssue), 'alert-retry', '重新读取') : '';
   var gsOn = c.global_shaper_enabled === true, hsAuto = c.hotspot_autostart === true, lv = S.live || {};
+  var hsUnknown = hotspotStatusUnknown(), hsIdle = !hsUnknown && S.hotspot.active === false;
   var flowSt = setDualFlowStats(lv, rs), tempSt = setDualTempStats(lv, rs);
   var groups = [];
-  var scR = scRep(), scW = scR ? (num((scR.summary || {}).fail) ? 'fail' : num((scR.summary || {}).warn) ? 'warn' : 'ok') : '';
+  var scR = scRep(), scS = scR && scR.summary || {};
+  var scW = scR ? (num(scS.fail) ? 'fail' : num(scS.warn) ? 'warn' : num(scS.ok) ? 'ok' : 'info') : '';
   groups.push(['诊断', sBtn([scW === 'fail' ? 'red' : scW === 'warn' ? 'orange' : 'green', 'check'], '自检报告', SC.running ? '正在自检…' : scR ? scAgo(scR.generated_at) + '生成 · ' + scSumTxt(scR.summary) : '一键检查限速能力、防火墙、热点、IPv6、时间等，约 20 秒', 'sc-open', scR ? '查看' : '一键自检') + sFold('logs', ['gray', 'doc'], '运行日志', 'service · hotspotd · dpid · iptables/tc 等',
     '<div style="display:flex;gap:8px"><select class="selbox" id="log-file" style="flex:1">' + LOG_FILES.map(function (f) { return '<option' + (f === S.logFile ? ' selected' : '') + '>' + f + '</option>'; }).join('') + '</select><button class="btn sec press" data-act="log-refresh">' + ico('refresh') + '刷新</button><button class="btn sec press" data-act="log-copy">' + ico('copy') + '</button></div>' +
     '<div class="logv" id="logv"><div class="t">展开后自动加载</div></div>')]);
@@ -417,7 +531,7 @@ function renderSettingsPanel(anim1) {
       '<div class="row" style="padding:4px 0;min-height:0"><span class="tx"><div class="t">只在充电时开热点</div><div class="s">插电开启，拔线关闭。仍遵守时段限制</div></span>' + toggle(c.hotspot_charging_only, 'data-local="sched-charge" aria-label="只在充电时开热点"') + '</div>' +
       '<div class="note">仅在时段或充电状态切换时执行。时段外仍可手动开启，开机自启也遵守这些规则。</div>' +
       '<button class="btn pri press" data-act="sched-save">保存</button>') +
-    sItem(['blue', 'wifi'], '热点接口', '当前热点使用的接口（实时）' + (lv.iface_method ? ' · 识别方式：' + esc(IFM_T[lv.iface_method] || lv.iface_method) : ''), val(esc(S.hotspot.iface || '—') + (S.hotspot.active === false ? ' · 未开启' : ''))) + tetherNote(lv) +
+    sItem(['blue', 'wifi'], '热点接口', '当前热点使用的接口（实时）' + (lv.iface_method ? ' · 识别方式：' + esc(IFM_T[lv.iface_method] || lv.iface_method) : ''), val(hsUnknown ? '待确认' : esc(S.hotspot.iface || '—') + (hsIdle ? ' · 未开启' : ''))) + tetherNote(lv) +
     sFold('iface', ['cyan', 'wifi'], '热点接口偏好', '默认自动识别；ColorOS 常见 wlan2', '<div style="display:flex;gap:8px">' + inp('iface-pref', c.hotspot_iface || 'auto', '', 'maxlength="15" placeholder="auto" style="font-family:var(--mono)"') + '<button class="btn pri press" data-act="iface-save">保存</button></div><div class="note">填 auto 让 HNC 自动识别；手动填接口名（如 wlan2 / ap0）用于识别不准的机型。</div>', val(esc(c.hotspot_iface || 'auto'))) +
     sItem(['orange', 'rocket'], '硬件 offload', '热点转发路径采样', val(esc(guardView.label), guardView.warning ? 'warn' : '')) +
     sItem(['red', 'shield'], '网站封锁 · DNS 层', '封锁域名时同步拦截该设备的 DNS 查询', val({ available: '可用', unavailable: '内核不支持（只按 IP 拦）', unknown: '首次封锁时检测' }[c.conn_block_dns_layer] || '—', c.conn_block_dns_layer === 'unavailable' ? 'warn' : 'ok'))]);
@@ -437,11 +551,12 @@ function renderSettingsPanel(anim1) {
   groups.push(['告警', sItem(['red', 'bolt'], '告警总开关', '关闭检测后保留已有记录', toggle(ac.enabled !== false, 'data-set="amaster" aria-label="告警总开关"')) +
     sFold('ud', ['blue', 'dev'], '新设备接入提醒', quietText,
       '<div class="grid2"><label class="field">免打扰开始' + inp('ud-qs', ud.quiet_hour_start != null ? ud.quiet_hour_start : 23, '点', 'type="number" min="0" max="23"') + '</label><label class="field">免打扰结束' + inp('ud-qe', ud.quiet_hour_end != null ? ud.quiet_hour_end : 7, '点', 'type="number" min="0" max="23"') + '</label></div>' +
-      '<label class="field">同一台设备最短提醒间隔' + inp('ud-iv', num(ud.min_interval_sec, 1800) / 60, '分钟', 'type="number" min="0" step="any"') + '</label>' +
-      '<div class="note">免打扰只静默陌生设备提醒，仍记录告警。起止相同可取消。点告警中的「认识它」可标记熟悉设备。</div><button class="btn pri press" data-act="ud-save">保存</button>',
+      '<label class="field">同一 MAC 告警去重时长' + inp('ud-iv', num(ud.min_interval_sec, 1800) / 60, '分钟', 'type="number" min="0" step="any"') + '</label>' +
+      '<div class="note">新 MAC 首次登记时提醒，重连不重复提醒。登记记录丢失时，按上面的时长查找近期告警，避免重复。可在告警里点「认识它」。</div>' +
+      '<div class="note">此处免打扰会静默陌生设备、异常流量和全局月配额预警，仍保留记录。超额提醒不受此时段限制。起止相同可取消。各类推送还受「系统通知」的开关和免打扰时段控制。</div><button class="btn pri press" data-act="ud-save">保存</button>',
       toggle(ud.enabled !== false, 'data-set="ud" aria-label="新设备接入提醒"')) +
     sFold('aq', ['orange', 'gauge'], '月度流量配额', quotaText,
-      '<div class="grid2"><label class="field">配额' + inp('aq-gb', alertQuotaGB(mq.limit_bytes), 'GB/台/月', 'type="number" min="0.01" max="10240" step="any"') + '</label><label class="field">预警' + inp('aq-pct', mq.warn_at_pct || 80, '%', 'type="number" min="1" max="99"') + '</label></div><div class="note">按计费日起算，与设备卡「本月」一致。已单独设置配额的设备，按各自配额提醒。</div><button class="btn pri press" data-act="aq-save">保存并启用</button>',
+      '<div class="grid2"><label class="field">配额' + inp('aq-gb', alertQuotaGB(mq.limit_bytes), 'GB/台/月', 'type="number" min="0.01" max="10240" step="any"') + '</label><label class="field">预警' + inp('aq-pct', mq.warn_at_pct || 80, '%', 'type="number" min="1" max="99"') + '</label></div><div class="note">按计费日起算，与设备卡「本月」一致。单独设置月配额后，该设备按自己的月配额提醒。只设日配额仍会收到这里的月度提醒。</div><button class="btn pri press" data-act="aq-save">保存并启用</button>',
       toggle(mq.enabled, 'data-set="aq" aria-label="月度流量配额"')) +
     sFold('aa', ['red', 'heart'], '异常流量检测', anomalyText,
       '<div class="grid2"><label class="field">倍数阈值' + inp('aa-ratio', an.ratio_threshold || 3, '倍', 'type="number" min="0" max="1000" step="any"') + '</label><label class="field">最低流量' + inp('aa-mb', num(an.min_bytes, 52 * 1048576) / 1048576, 'MB') + '</label></div><div class="note">本小时流量同时达到倍数阈值和最低流量时提醒。基线为近 7 天同时段均值，最低 4 MB。</div><button class="btn pri press" data-act="aa-save">保存并启用</button>',
@@ -449,7 +564,7 @@ function renderSettingsPanel(anim1) {
   groups.push(['全局带宽整形', autorateFoldHtml(c) + sFold('gs', ['purple', 'layers'], '固定总带宽整形（静态上限）', '点「应用」更新静态上限并停用 5G 自适应',
     '<div class="grid2"><label class="field">下行上限' + inp('gs-down', rateToMbps(c.global_shaper_down), 'Mbps', 'type="number" min="0" max="10485.76" step="0.001"') + '</label><label class="field">上行上限' + inp('gs-up', rateToMbps(c.global_shaper_up), 'Mbps', 'type="number" min="0" max="10485.76" step="0.001"') + '</label></div>' +
     '<div class="note" id="gs-observation">' + esc(shaperObservationText(S.shaper)) + '</div>' +
-    '<div class="note">留空或 0 表示该方向不限。目标与规则状态不代表实测吞吐。' + (htbOk() ? '' : ' · <b>内核不支持 HTB，无法启用</b>') + '</div><button class="btn pri press" data-act="gs-apply"' + (htbOk() ? '' : ' disabled') + '>应用</button>',
+    '<div class="note">留空或 0 表示该方向不限。目标与规则状态不代表实测吞吐。' + (htbOk() ? esc(uploadCapability().detail) + '。' : '<b>内核不支持 HTB，无法启用</b>') + '</div><button class="btn pri press" data-act="gs-apply"' + (htbOk() ? '' : ' disabled') + '>应用</button>',
     toggle(gsOn, 'data-set="gs" aria-label="全局带宽整形"' + (gsOn || htbOk() ? '' : ' disabled'))) + aqmRowHtml(c) + qosCalibrationHtml(c)]);
   var fx = c.flywheel_exclude_user || [];
   groups.push(['飞轮排除名单', sFold('fw', ['cyan', 'shield'], '不参与规则学习的应用', 'VPN / 代理会代理别的应用流量，排除后不污染规则 · ' + fx.length + ' 个',
@@ -459,8 +574,7 @@ function renderSettingsPanel(anim1) {
   groups.push(['刷新与功耗', sFold('rmode', ['green', 'refresh'], '设备页刷新模式', '实时更跟手；省电会降低前台轮询频率', seg('rmode', [['realtime', '实时'], ['balanced', '均衡'], ['powersave', '省电']], S.refreshMode), val({ realtime: '实时', balanced: '均衡', powersave: '省电' }[S.refreshMode])) +
     sItem(['gray', 'info'], '数据新鲜度', '/api/live 最近一次成功返回', val(age == null ? '—' : age <= 2 ? '刚刚' : age + ' 秒前', age != null && age <= 8 ? 'ok' : 'warn'), ' id="fresh-row"') +
     sItem(['gray', 'cpu'], '控制面指标', m.instrumented === false ? '实时读取（未开启埋点）' : 'snapshot ' + (m.snapshot_age_ms != null ? m.snapshot_age_ms + 'ms' : '—') + ' · cache ' + num(m.json_cache_hits) + '/' + num(m.json_cache_misses) + ' · shell 兜底 ' + num(m.shell_fallback_count), val(S.metrics ? '正常' : '—', S.metrics ? 'ok' : '')) +
-    powerFold() +
-    sFold('caps', ['gray', 'flask'], '兼容性能力', 'tc / IFB / netem / 队列 / 启动器', '<dl class="kv">' + Object.keys(S.caps || {}).filter(function (k) { var v = S.caps[k]; return v === null || typeof v !== 'object'; }).sort().map(function (k) { var v = S.caps[k]; return '<dt>' + esc(k) + '</dt><dd style="color:' + (v === true ? 'var(--badge-ok)' : v === false ? 'var(--badge-red)' : 'inherit') + '">' + esc(v == null || v === 'unknown' ? '未知 · 待重测' : String(v)) + '</dd>'; }).join('') + '</dl>', val(capsSummary()))]);
+    powerFold()]);
   var rUrl = remoteUrl(), remOn = c.remote_enabled === true;
   var tokenRows = sFold('tokens', ['gray', 'dev'], '已授权设备', '管理能远程访问的设备' + (IS_LOCAL ? '' : ' · 撤销只能在本机操作'), '<div id="tokens-list" class="note">展开后加载</div>');
   groups.push(['远程访问', (IS_LOCAL ? sItem(['blue', 'globe'], '启用远程访问服务', '允许热点内设备通过 8443 端口访问，约 1 分钟生效', toggle(remOn, 'data-set="remote" aria-label="远程访问服务"')) : sItem(['blue', 'globe'], '远程访问服务', '你正在通过远程访问使用 HNC；开关只能在本机 WebUI 里改', val('已开启', 'ok'))) +
@@ -473,7 +587,7 @@ function renderSettingsPanel(anim1) {
     sItem(['cyan', 'link'], '活跃连接分流', '热点和本机分别统计，关闭热点不影响本机计数', val(esc(flowSt.text), flowSt.hs > 0 || flowSt.host > 0 ? 'ok' : '')) +
     sItem(['orange', 'thermo'], '真实机身与电池温度', esc(tempSt.sub), val(esc(tempSt.label), tempSt.cls)) +
     (!S.runStatus ? sItem(['gray', 'cpu'], '守护进程运行态', '后端暂未提供 /api/run_status', val('—')) :
-      sItem(['green', 'cpu'], 'hotspotd 进程', rs.hotspotd_pid ? 'pid ' + rs.hotspotd_pid + (rs.hotspotd_rss_kb ? ' · ' + Math.round(rs.hotspotd_rss_kb / 1024) + ' MB' : '') : (S.hotspot.active === false ? '热点未开启 · 按需休眠' : '未运行'), val(rs.hotspotd === 'up' ? '运行中' : (S.hotspot.active === false ? '待机休眠' : '未运行'), rs.hotspotd === 'up' ? 'ok' : (S.hotspot.active === false ? '' : 'bad'))) +
+      sItem(['green', 'cpu'], 'hotspotd 进程', rs.hotspotd_pid ? 'pid ' + rs.hotspotd_pid + (rs.hotspotd_rss_kb ? ' · ' + Math.round(rs.hotspotd_rss_kb / 1024) + ' MB' : '') : (hsUnknown ? '热点状态待确认' : hsIdle ? '热点未开启 · 按需休眠' : '未运行'), val(rs.hotspotd === 'up' ? '运行中' : (hsUnknown ? '待确认' : hsIdle ? '待机休眠' : '未运行'), rs.hotspotd === 'up' ? 'ok' : (S.hotspot.active === false ? '' : 'bad'))) +
       sItem(['purple', 'layers'], 'tc 规则数', 'qdisc + class（热点接口 + IFB）', val(num(rs.tc_rules))) +
       sItem(['orange', 'shield'], 'iptables 规则', 'mangle 表里 HNC 的 MARK 规则', val(num(rs.ipt_rules))) +
       sItem(['blue', 'heart'], '看门狗 watchdog', '规则巡检 / 进程保活 / 定时开关热点' + (rs.watchdog_pid ? ' · pid ' + rs.watchdog_pid : '') + (num(rs.watchdog_hb_age) > 120 ? ' · 心跳 ' + num(rs.watchdog_hb_age) + ' 秒未更新' : ''),
@@ -501,8 +615,8 @@ function renderSettingsPanel(anim1) {
     sBtn(['purple', 'rule_hub'], '应用规则中心', '新发现应用、候选晋级、识别纠正与规则包已统一整合至此', 'go-rules-hub', '前往') +
     sBtn(['cyan', 'flask'], '应用识别学习与准确率自测', '利用本机日常联网自动学习新应用特征、查看识别准确率，已整合至「分析」页', 'go-dpi-studio', '前往')]);
   var cs = clsactSummary(S.clsact);
-  var gm = c.clsact_bpf_mode || 'auto', og = S.offload.guard || c.offload_guard || null;
-  if (og && og.stale) og = null;
+  var gm = c.clsact_bpf_mode || 'auto', og = S.offload.guard || (!S.offload.unavailable && c.offload_guard) || null;
+  if (og && (og.stale || og.generation_current === false || (og.iface && S.hotspot.iface && og.iface !== S.hotspot.iface))) og = null;
   var ogS = guardView.label + (guardView.hint ? ' · ' + guardView.hint : '');
   var modeNote = S.guardModeNotice ? '<br>' + esc('上次设置 · ' + S.guardModeNotice.text) : '';
   groups.push(['硬件加速兜底', sItem(['orange', 'rocket'], '防止系统热点加速绕过限速', '自动模式会根据策略和检测结果尝试切换转发路径。请结合队列计数和客户端测速确认实际效果。', '') +
@@ -563,7 +677,7 @@ function renderSettingsPanel(anim1) {
     }
     var isOpen = !!S.open[key];
     return '<div class="sgrp scard' + (isOpen ? ' open' : '') + '" data-foldkey="' + key + '" data-ic-color="' + ic[0] + '">' +
-      '<button class="sgrp-h scard-h press" data-act="fold" data-key="' + key + '">' +
+      '<button class="sgrp-h scard-h press" data-act="fold" data-key="' + key + '" aria-expanded="' + isOpen + '">' +
       gi(ic[0], ic[1]) +
       '<span class="tx"><b>' + title + '</b><small' + (key === 'scard-look' ? ' id="appearance-sub"' : '') + '>' + sub + '</small></span>' +
       (badgeHtml || '') + ico('chev', 'chev') + '</button>' +
@@ -573,8 +687,9 @@ function renderSettingsPanel(anim1) {
     scard('scard-hs', ['blue', 'wifi'], '热点管理',
       '接口 ' + esc(S.hotspot.iface || '待确认') + ' · ' + (hsAuto ? '开机自启已开' : '手动开启') + ' · 定时',
       '<span class="badge ' + (S.hotspot.active === true ? 'b-ok' : 'b-gray') + '">' +
-        (S.hotspot.active === true ? '运行中' : S.hotspot.active === false ? '未开启' : '待确认') + '</span>',
+        (S.hotspot.active === true ? '运行中' : hsIdle ? '未开启' : '待确认') + '</span>',
       gMap['热点'] || ''),
+    capabilityCard(scard, guardView),
     scard('scard-rem', ['indigo', 'globe'], '远程访问与授权',
       remOn ? esc(rUrl || ':8443 监听中') : '配对码 · 访问白名单',
       '<span class="badge ' + (remOn ? 'b-ok' : 'b-gray') + '">' + (remOn ? '已开启' : '已关闭') + '</span>',
@@ -618,27 +733,18 @@ function renderSettingsPanel(anim1) {
   var dpvSubTxt = dpvStatus.sub;
   var dpvBadgeHtml = '<span class="badge ' + dpvStatus.cls + '" id="dpv-scard-badge">' + esc(dpvStatus.text) + '</span>';
   var diagCards = [
-    (function () {
-      var qh = S.quickHealth && !S.quickHealth._err ? S.quickHealth : null;
-      var qhSt = qh && typeof qhNormStatus === 'function' ? qhNormStatus(qh.overall || qh.status || qh.overall_status || qh.level) : '';
-      var qhSub = qh && (qh.headline || qh.one_liner || qh.summary_text) ? String(qh.headline || qh.one_liner || qh.summary_text) : '热点转发 · 后台负载 · 限速防绕过 · 内存空间';
-      if (qh && qhSt === 'ok' && qhPickCards(qh).some(qhAppPending)) { qhSt = 'warn'; qhSub = '应用限速待同步，请稍后复测'; }
-      var qhBdg = qhSt === 'fail' ? '<span class="badge b-red">需修复</span>' : qhSt === 'warn' ? '<span class="badge b-warn">可优化</span>' : qh ? '<span class="badge b-ok">健康</span>' : '<span class="badge b-ok">秒检</span>';
-      return '<div class="sgrp scard" data-ic-color="green"><button type="button" class="sgrp-h scard-h press" data-act="quick-health">' +
-        gi('green', 'shield') + '<span class="tx"><b>省电体检</b><small>' + esc(qhSub) + '</small></span>' +
-        qhBdg + ico('right', 'chev') + '</button></div>';
-    })(),
+    quickHealthSettingsCard(),
     scard('scard-dpv', [dpvHasErr ? 'orange' : 'green', 'shield'], '限速队列核验',
       esc(dpvSubTxt),
       dpvBadgeHtml,
       dpvRenderSettingsSlotHtml()),
     scard('scard-diag', [scW === 'fail' ? 'red' : scW === 'warn' ? 'orange' : 'green', 'check'], '自检与日志',
       (scR ? '自检 ' + scSumTxt(scR.summary) : '一键兼容性自检') + ' · 14 类系统与守护日志',
-      scR ? '<span class="badge ' + (scW === 'fail' ? 'b-red' : scW === 'warn' ? 'b-warn' : 'b-ok') + '">' + esc(scSumTxt(scR.summary)) + '</span>' : '<span class="badge b-gray">可自检</span>',
+      scR ? '<span class="badge ' + (scW === 'fail' ? 'b-red' : scW === 'warn' ? 'b-warn' : scW === 'info' ? 'b-gray' : 'b-ok') + '">' + esc(scSumTxt(scR.summary)) + '</span>' : '<span class="badge b-gray">可自检</span>',
       gMap['诊断'] || ''),
     scard('scard-stat', ['blue', 'heart'], '运行状态',
       esc(flowSt.text) + (tempSt.hasTemp ? ' · ' + esc(tempSt.label) : '') + ' · tc ' + num(rs.tc_rules) + ' / ipt ' + num(rs.ipt_rules),
-      '<span class="badge ' + (rs.hotspotd === 'up' ? 'b-ok' : (S.hotspot.active === false && S.runStatus && num(rs.watchdog) > 0 ? 'b-ok' : 'b-gray')) + '">' + (rs.hotspotd === 'up' ? '运行正常' : (S.hotspot.active === false ? '待机省电' : '状态')) + '</span>',
+      '<span class="badge ' + (rs.hotspotd === 'up' ? 'b-ok' : (hsIdle && S.runStatus && num(rs.watchdog) > 0 ? 'b-ok' : 'b-gray')) + '">' + (rs.hotspotd === 'up' ? '运行正常' : (hsUnknown ? '待确认' : hsIdle ? '待机省电' : '状态')) + '</span>',
       (gMap['运行状态'] || '') + (gMap['运行健康'] || '')),
     scard('scard-maint', ['orange', 'tool'], '维护与备份',
       '配置保险箱（快照导出/恢复）· 刷新模式（' + ({ realtime: '实时', balanced: '均衡', powersave: '省电' }[S.refreshMode]) + '）· 诊断导出',
@@ -712,6 +818,7 @@ function renderSettingsPanel(anim1) {
       });
     }
   } else p.innerHTML = h;
+  bindCapActions(p);
   syncSetFoldLabel();
   placeSegs(p);
   if (S.page !== 'settings' || !backgroundReadsAllowed()) return;
@@ -749,8 +856,22 @@ function resetSelfcheck() {
   SC.runId++;
   clearInterval(SC.timer); clearInterval(SC.waitT);
   SC.timer = SC.waitT = SC.seenAt = 0;
-  SC.running = false; S.sc = null;
+  SC.running = SC.probing = false; S.sc = SC.capNotice = null;
   paintSc();
+  // 断线使旧会话的诊断及排队中的回读全部失效。
+  DPV_STATE.seq++;
+  DPV_STATE.session++;
+  DPV_STATE.reading = DPV_STATE.lastData = null;
+  DPV_STATE.loading = DPV_STATE.resyncing = DPV_STATE.guardSwitching = false;
+  dpvRefreshRenderedViews();
+  S.quickHealthSeq = (S.quickHealthSeq || 0) + 1;
+  S.quickHealth = null;
+  var entry = $('#p-settings [data-act="quick-health"]');
+  if (entry && entry.parentNode) morphOuter(entry.parentNode, quickHealthSettingsCard());
+  var sh = $('#sheet');
+  if (sh && sh.classList.contains('show') && sh.dataset.kind === 'quick-health') {
+    renderQuickHealthSheet({ _err: '连接已断开，请重新连接后再体检' }, true);
+  }
 }
 function loadSelfcheck() {
   if (SC.running) return Promise.resolve(S.sc);
@@ -770,7 +891,7 @@ function scFind(sec, id) { var s = scSec(sec); if (!s) return null; var it = s.i
 function scStat(st) { return SC_ST[st] ? st : 'info'; }
 function scWorst(items) { var w = 'info'; (items || []).forEach(function (x) { var s = scStat(x.status); if (SC_RANK[s] > SC_RANK[w]) w = s; }); return w; }
 function scCount(items) { var c = { ok: 0, warn: 0, fail: 0, info: 0 }; (items || []).forEach(function (x) { c[scStat(x.status)]++; }); return c; }
-function scSumTxt(s) { s = s || {}; return '正常 ' + num(s.ok) + ' · 警告 ' + num(s.warn) + ' · 失败 ' + num(s.fail); }
+function scSumTxt(s) { s = s || {}; return !s.ok && !s.warn && !s.fail ? '仅有信息 ' + num(s.info) + ' 项' : '正常 ' + num(s.ok) + ' · 警告 ' + num(s.warn) + ' · 失败 ' + num(s.fail); }
 function scAgo(ts) { return Date.now() / 1000 - num(ts) < 10 ? '刚刚' : ago(ts); }
 function scDur(ms) { ms = num(ms); return ms >= 1000 ? (ms / 1000).toFixed(1) + ' 秒' : Math.round(ms) + ' 毫秒'; }
 function scItemHtml(it) {
@@ -783,6 +904,12 @@ function scBody() {
   var r = scRep(), h = '', el = SC.running ? Math.floor((Date.now() - SC.t0) / 1000) : 0;
   h += SC.running ? '<button class="btn pri wide" data-act="sc-run" disabled><span class="spin"></span>正在自检… <span id="sc-el">' + el + '</span> 秒</button><div class="pbar" style="margin-top:8px"><i id="sc-pb" style="width:' + Math.min(95, el / 18 * 100).toFixed(0) + '%;animation:none;transition:width .5s linear"></i></div><div class="note" style="text-align:center;margin-top:6px">大约需要 20 秒，期间可以关掉这个窗口</div>'
     : '<button class="btn pri wide press" data-act="sc-run">' + ico('check') + (r ? '重新自检' : '一键自检') + '</button>';
+  if (!SC.running) {
+    h += S.hotspot.active === true && S.hotspot.iface ?
+      '<button type="button" class="btn sec wide press" style="margin-top:8px;min-height:44px" data-cap-probe>重新探测设备能力</button><div class="note">在临时接口上重测限速与队列能力，并更新自检报告。</div>' :
+      '<div class="note">开启 Wi-Fi 热点后可重新探测设备能力。</div>';
+    h += capNotice();
+  } else if (SC.probing) h += '<div role="status" class="note">正在重新探测设备能力，已有报告仅供参考。</div>';
   var extraTools = '<div class="btns" style="margin-top:6px"><button class="btn sec press" data-act="compat-report" style="flex:1">' + ico('down') + '导出兼容性报告(脱敏)</button></div>' +
     '<div class="btns" style="margin-top:6px"><button class="btn sec press" data-act="rec-start" style="flex:2.2">' + ico('flask') + '录制握手流量 10 分钟</button><button class="btn sec press" data-act="rec-stop" style="flex:1">停止</button></div>' +
     '<div id="rec-hint" style="margin-top:4px;font-size:12px;opacity:.7">录制内容包含连接设备访问的域名,只存本机、请勿随意分享。录完自动出现在「导出」列表。</div>';
@@ -801,7 +928,7 @@ function scBody() {
   h += '<div class="rows sc-secs">' + r.sections.map(function (sec) {
     var items = sec.items || [], w = scWorst(items), c = scCount(items);
     var sub = [c.fail ? c.fail + ' 失败' : '', c.warn ? c.warn + ' 警告' : '', c.ok ? c.ok + ' 正常' : '', c.info ? c.info + ' 信息' : ''].filter(Boolean).join(' · ') + (sec.elapsed_ms != null ? ' · 用时 ' + scDur(sec.elapsed_ms) : '');
-    var badge = w === 'fail' ? '<span class="badge b-red">' + c.fail + ' 项失败</span>' : w === 'warn' ? '<span class="badge b-warn">' + c.warn + ' 项警告</span>' : '<span class="badge b-ok">正常</span>';
+    var badge = w === 'fail' ? '<span class="badge b-red">' + c.fail + ' 项失败</span>' : w === 'warn' ? '<span class="badge b-warn">' + c.warn + ' 项警告</span>' : w === 'ok' ? '<span class="badge b-ok">正常</span>' : '<span class="badge b-gray">' + (items.length ? '信息' : '无检查项') + '</span>';
     return sFold('sc-' + sec.id, [w === 'fail' ? 'red' : w === 'warn' ? 'orange' : w === 'ok' ? 'green' : 'gray', SC_IC[sec.id] || 'flask'], esc(sec.title || sec.id), sub,
       '<div class="sc-items">' + (items.length ? items.map(scItemHtml).join('') : '<div class="note">（无检查项）</div>') + '</div>', badge);
   }).join('') + '</div>';
@@ -812,11 +939,13 @@ function scBody() {
 }
 function paintSc() {
   var b = $('#sc-body'); if (!b || $('#sheet').dataset.kind !== 'selfcheck') return;
-  b.innerHTML = scBody(); placeSegs(b);
+  b.innerHTML = scBody(); bindCapActions(b); placeSegs(b);
 }
-function scSheet() {
-  sheet('<h3>自检报告</h3><div class="sub">检查这台手机能不能完整支持 HNC 的各项功能</div><div id="sc-body">' + scBody() + '</div>', { tall: true, kind: 'selfcheck', onClose: function () { stopRecPolling(); if (S.page === 'settings') renderSettings(false); } });
-  if (!SC.running) loadSelfcheck();
+function scSheet(probe) {
+  sheet('<h3>自检报告</h3><div class="sub">检查系统与服务。限速效果请用设备流量和队列核验确认。</div><div id="sc-body">' + scBody() + '</div>', { tall: true, kind: 'selfcheck', onClose: function () { stopRecPolling(); if (S.page === 'settings') renderSettings(false); } });
+  bindCapActions($('#sc-body'));
+  if (probe === true) scRun(true);
+  else if (!SC.running) loadSelfcheck();
 }
 function scTick() {
   clearInterval(SC.timer);
@@ -827,8 +956,21 @@ function scTick() {
     if (e) e.textContent = Math.floor(s); if (p) p.style.width = Math.min(95, s / 18 * 100).toFixed(0) + '%';
   }, 500);
 }
-function scDone() { SC.running = false; clearInterval(SC.timer); paintSc(); if (S.page === 'settings' && $('#sheet').dataset.kind !== 'selfcheck') renderSettings(false); }
+function scDone() {
+  SC.running = SC.probing = false;
+  clearInterval(SC.timer);
+  paintSc();
+  if (S.page === 'settings' && $('#sheet').dataset.kind !== 'selfcheck') renderSettings(false);
+  if (S.page === 'devices' && backgroundReadsAllowed()) renderDevList(false);
+}
 function scBusy(e) { return !!e && (e.body ? e.body.error === 'busy' : /\bbusy\b/.test(String(e.message || ''))); }
+function scReadCaps() {
+  if (backgroundReadsAllowed()) return loadCaps();
+  // 隐藏期间结束的探测不补发请求，等恢复后的实时快照再读。
+  applyCapabilitySnapshot({ available: false, reason: 'unconfirmed' });
+  S.capsCheckAt = Date.now();
+  return Promise.resolve();
+}
 /* 别处(另一个窗口 / 导出时顺带)正在跑: 每 2 秒看一次, 跑完就刷新 */
 function scWaitIdle() {
   if (SC.running) return;
@@ -844,28 +986,50 @@ function scWaitIdle() {
     api.getSafe('/api/selfcheck', null, null).then(function (r) {
       if (SC.waitT !== timer) return;
       pending = false;
-      if (r && !r.running) { clearInterval(timer); SC.waitT = 0; scCache(r); scDone(); }
+      if (r && !r.running) {
+        clearInterval(timer); SC.waitT = 0; scCache(r);
+        var run = SC.runId;
+        scReadCaps().then(function () { if (run === SC.runId) scDone(); });
+      }
     });
   }, 2000);
 }
-function scRun() {
+function scRun(probe) {
   if (SC.running) return;
   if (!backgroundReadsAllowed()) { toast('请在服务重新连接后自检', 'warn'); return; }
-  var run = ++SC.runId;
+  if (probe === true && (S.hotspot.active !== true || !S.hotspot.iface)) { toast('请在 Wi-Fi 热点开启后重新探测', 'warn'); return; }
+  var run = ++SC.runId, rev = S.hotspotRev;
+  SC.probing = probe === true; SC.capNotice = null;
   SC.running = true; SC.t0 = Date.now(); paintSc(); scTick();
-  api.action('selfcheck_run', {}, { timeout: 45000, maxTime: 43 }).then(function (r) {
+  api.action('selfcheck_run', SC.probing ? { reprobe: '1' } : {}, { timeout: 45000, maxTime: 43 }).then(function (r) {
     if (run !== SC.runId) return;
     var rep = detailJSON(r);
     if (!scComplete(rep) || rep.available === false || rep.running) throw new Error('自检报告不完整，请重新自检');
     rep.available = true; rep.running = false; S.sc = rep;
-    var s = rep.summary;
-    toast('自检完成 · ' + scSumTxt(s), num(s.fail) ? 'err' : num(s.warn) ? 'warn' : 'ok');
-    scDone();
+    // 自检可能在另一窗口完成。只有新报告和当前接口读回的探测标识一致，才能认领本轮结果。
+    return scReadCaps().then(function () {
+      if (run !== SC.runId) return;
+      var s = rep.summary, text = '自检完成 · ' + scSumTxt(s), warn = num(s.warn) > 0;
+      if (SC.probing) {
+        var item = scFind('shaping', 'cap_probe');
+        var matches = rev === S.hotspotRev && item && typeof item.probe_id === 'string' && item.probe_id.trim() &&
+          item.probe_id === cap('probe_id') && cap('probe_complete') === true && cap('schema') === 2;
+        var fresh = matches && item.refresh === 'fresh';
+        text = fresh ? '已读回本轮设备能力，可在「设置 → 设备能力」查看' :
+          rev !== S.hotspotRev ? '热点已切换，请在当前热点重新探测' :
+          matches && item.refresh === 'partial' ? '仅确认部分探测结果，请查看自检详情' :
+          '本轮探测结果未确认，请检查热点状态和自检报告';
+        SC.capNotice = { text: text, warn: !fresh, rev: S.hotspotRev, run: run, id: matches && item.probe_id };
+        warn = warn || !fresh;
+      }
+      toast(text, num(s.fail) ? 'err' : warn ? 'warn' : 'ok');
+      scDone();
+    });
   }).catch(function (e) {
     if (run !== SC.runId) return;
-    SC.running = false; clearInterval(SC.timer);
+    SC.running = SC.probing = false; clearInterval(SC.timer);
     if (scBusy(e)) { toast('自检正在进行，请稍候', 'warn'); scWaitIdle(); return; }
-    toast('自检失败：' + errText(e), 'err'); paintSc();
+    toast('自检失败：' + errText(e), 'err'); scDone();
   });
 }
 function scExport(btn) {
@@ -1148,6 +1312,8 @@ var DPV_APP_NAMES = {
 };
 var DPV_STATE = {
   loading: false,
+  reading: null,
+  session: 0,
   resyncing: false,
   guardSwitching: false,
   seq: 0,
@@ -1818,10 +1984,22 @@ function dpvSummaryState(d) {
   }
   return { text: sum.hitting_count > 0 ? '有命中' : sum.rule_ready_count ? '规则就绪' : '待观察', sub: sum.sample_text, cls: 'b-acc' };
 }
-function dpvFetchVerifyStrict(leakOn) {
+function dpvFetchVerifyStrict(leakOn, shareRead) {
+  // 设置入口和详情可能在上一份诊断返回前同时读取。服务只允许一个核验，
+  // 仅在请求进行中合并同参数读取。动作完成后的复核总是发起独立请求。
+  var active = shareRead && DPV_STATE.reading;
+  if (active) {
+    if (active.leak === !!leakOn) return active.promise;
+    var session = DPV_STATE.session;
+    var readNext = function () {
+      if (session !== DPV_STATE.session) throw new Error('连接已变更，请重新核验');
+      return dpvFetchVerifyStrict(leakOn, true);
+    };
+    return active.promise.then(readNext, readNext);
+  }
   var params = leakOn ? { goroutineleak: '1' } : null;
   if (typeof api === 'object' && api && typeof api.get === 'function') {
-    return api.get(DPV_API_PATH, params).then(function (res) {
+    var request = api.get(DPV_API_PATH, params).then(function (res) {
       if (!res || typeof res !== 'object') {
         throw new Error('数据面核验响应无效');
       }
@@ -1832,17 +2010,28 @@ function dpvFetchVerifyStrict(leakOn) {
       if (!norm.sampled_ok) throw new Error('限速队列核验没有有效样本');
       return norm;
     });
+    if (shareRead) {
+      var slot = {leak: !!leakOn, promise: request};
+      DPV_STATE.reading = slot;
+      var clear = function () {
+        if (DPV_STATE.reading === slot) DPV_STATE.reading = null;
+      };
+      request.then(clear, clear);
+    }
+    return request;
   }
   return Promise.reject(new Error('API 请求通道不可用'));
 }
 
 function dpvRunVerifyAction(leakOn, resync) {
+  var seq = DPV_STATE.seq;
   var payload = leakOn
     ? { check_goroutineleak: '1', goroutineleak: '1' }
     : { check_goroutineleak: '0' };
   if (resync) payload.resync = '1';
   if (typeof api === 'object' && api && typeof api.action === 'function') {
     return api.action(DPV_RUN_ACT, payload, resync ? undefined : { timeout: 25000, maxTime: 22 }).then(function (res) {
+      if (seq !== DPV_STATE.seq) return DPV_STATE.lastData;
       if (res && typeof res === 'object') {
         // HNC-07: 修复未完全生效(重放动态带宽 / 读回核验失败)时不得静默回退成「读取成功」。
         if (resync && (res.ok === false || res.status === 'partial' || res.status === 'failed' || res.status === 'pending_sync')) {
@@ -1870,7 +2059,11 @@ function dpvRunVerifyAction(leakOn, resync) {
       }
       return dpvFetchVerifyStrict(leakOn);
     }, function (actErr) {
-      if (actErr.body && actErr.body.error === 'repair_busy') throw actErr;
+      if (seq !== DPV_STATE.seq) return DPV_STATE.lastData;
+      // 服务明确拒绝时不追加读取，以免掩盖忙状态或再次占用核验锁。
+      var code = actErr.body && actErr.body.error;
+      if (code === 'diagnostic busy') throw new Error('限速核验正在进行，本次操作未提交，请稍后重试');
+      if (actErr.status === 429 || code === 'repair_busy' || code === 'sync_busy' || code === 'action busy') throw actErr;
       if (resync) {
         return dpvFetchVerifyStrict(leakOn).then(function (norm) {
           norm.restore_issue = { status: actErr.status === 0 ? 'unknown' : 'failed', detail: errText(actErr) };
@@ -1889,12 +2082,15 @@ function dpvRunVerifyAction(leakOn, resync) {
 }
 
 function dpvReadFailure(e) {
-  return dpvNormalize({ ok: false, verdict: 'unavailable', available: false, unavailable_reason: errText(e) });
+  var reason = e && e.body && e.body.error === 'diagnostic busy' ? '限速核验正在进行，请稍后重试' : errText(e);
+  return dpvNormalize({ ok: false, verdict: 'unavailable', available: false, unavailable_reason: reason });
 }
 function dpvLoadSilent() {
-  if (DPV_STATE.loading) return Promise.resolve(DPV_STATE.lastData);
+  if (DPV_STATE.loading || (typeof S === 'object' && S.quickRepairBusy) || (typeof api === 'object' && api.repairBusy)) {
+    return Promise.resolve(DPV_STATE.lastData);
+  }
   var seq = ++DPV_STATE.seq;
-  return dpvFetchVerifyStrict(DPV_STATE.leakEnabled).catch(dpvReadFailure).then(function (norm) {
+  return dpvFetchVerifyStrict(DPV_STATE.leakEnabled, true).catch(dpvReadFailure).then(function (norm) {
     if (seq !== DPV_STATE.seq) return DPV_STATE.lastData;
     DPV_STATE.lastData = norm;
     dpvRefreshRenderedViews();
@@ -2457,7 +2653,7 @@ function dpvRefreshRenderedViews() {
       if (tf) tf.open = true;
     }
     var scardEl = document.querySelector('.scard[data-foldkey="scard-dpv"]');
-    if (scardEl && DPV_STATE.lastData && DPV_STATE.lastData.sampled_ok) {
+    if (scardEl) {
       var dn = dpvNormalize(DPV_STATE.lastData, DPV_STATE.leakEnabled);
       var subEl = scardEl.querySelector('.scard-h small');
       var bdgEl = document.getElementById('dpv-scard-badge');
@@ -2522,7 +2718,10 @@ function dpvOpenSheet() {
 }
 
 function dpvSetOffloadGuardAlways() {
-  if (DPV_STATE.loading) return Promise.resolve(DPV_STATE.lastData);
+  if (DPV_STATE.loading || DPV_STATE.reading || S.quickRepairBusy || api.repairBusy) {
+    toast('限速核验或修复正在进行，本次操作未提交，请稍后重试', 'warn');
+    return Promise.resolve(DPV_STATE.lastData);
+  }
   var mySeq = ++DPV_STATE.seq;
   DPV_STATE.loading = true;
   DPV_STATE.resyncing = false;
@@ -2531,6 +2730,7 @@ function dpvSetOffloadGuardAlways() {
 
   var notice;
   return changeGuardMode('on').then(function (result) {
+    if (mySeq !== DPV_STATE.seq) return null;
     notice = result;
     return Promise.all([
       typeof loadConfig === 'function' ? loadConfig().catch(function () {}) : Promise.resolve(),
@@ -2540,7 +2740,8 @@ function dpvSetOffloadGuardAlways() {
       (result.saved ? dpvRunVerifyAction(DPV_STATE.leakEnabled, false) : dpvFetchVerifyStrict(DPV_STATE.leakEnabled)).catch(dpvReadFailure)
     ]);
   }).then(function (arr) {
-    var norm = arr && arr[2] ? arr[2] : dpvDefaultData(DPV_STATE.leakEnabled);
+    if (!arr) return DPV_STATE.lastData;
+    var norm = arr[2] || dpvDefaultData(DPV_STATE.leakEnabled);
     if (!notice.ok) norm.guard_notice = notice.text;
     if (mySeq === DPV_STATE.seq) {
       DPV_STATE.lastData = norm;
@@ -2574,8 +2775,8 @@ function dpvSetOffloadGuardAlways() {
 }
 
 function dpvTriggerVerify(runAction, resync, isManualToggle) {
-  if (DPV_STATE.loading || S.quickRepairBusy || api.repairBusy) {
-    if (runAction && typeof toast === 'function') toast('限速核验或修复正在进行，请稍候', 'warn');
+  if (DPV_STATE.loading || (runAction && DPV_STATE.reading) || S.quickRepairBusy || api.repairBusy) {
+    if (runAction && typeof toast === 'function') toast('限速核验或修复正在进行，本次操作未提交，请稍后重试', 'warn');
     return Promise.resolve(DPV_STATE.lastData);
   }
   if (runAction && resync && (api.queuedActions || api.writeInFlight)) {
@@ -2592,7 +2793,7 @@ function dpvTriggerVerify(runAction, resync, isManualToggle) {
   if (doResync && typeof toast === 'function') toast('正在修复限速，最长约 3 分钟。其他修改请在完成后提交。', 'warn');
   var p = runAction
     ? dpvRunVerifyAction(DPV_STATE.leakEnabled, doResync)
-    : dpvFetchVerifyStrict(DPV_STATE.leakEnabled);
+    : dpvFetchVerifyStrict(DPV_STATE.leakEnabled, true);
 
   return p.then(function (norm) {
     if (mySeq === DPV_STATE.seq) {
@@ -2674,11 +2875,9 @@ function dpvBindGlobalDelegate() {
       dpvSetOffloadGuardAlways();
     } else if (act === 'sheet') {
       ev.preventDefault();
-      if (!DPV_STATE.lastData || !DPV_STATE.lastData.sampled_ok) {
-        dpvTriggerVerify(false, false).then(function () { dpvOpenSheet(); });
-      } else {
-        dpvOpenSheet();
-      }
+      if (!DPV_STATE.lastData || !DPV_STATE.lastData.sampled_ok) dpvTriggerVerify(false, false);
+      // 立即打开详情，回包只更新仍存在的面板，避免迟到结果覆盖新弹层。
+      dpvOpenSheet();
     } else if (act === 'toggle-leak') {
       ev.preventDefault();
       var curOn = dpvIsLeakToggleOn(DPV_STATE.lastData, false);

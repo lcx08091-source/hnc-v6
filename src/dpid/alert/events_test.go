@@ -108,6 +108,84 @@ func TestAlertEventsPerCategory(t *testing.T) {
 	}
 }
 
+func TestFirstDiscoveryAndAcknowledgement(t *testing.T) {
+	cfg, keys := eventFixture(t)
+	e := arrivals()
+	delete(e.Devices, secondMAC)
+	delete(e.Joined, secondMAC)
+	if n, err := ScanDevices(cfg, e); n != 1 || err != nil || !slices.Equal(*keys, []string{"unknown_online"}) {
+		t.Fatalf("first discovery: count=%d err=%v emitted=%v", n, err, *keys)
+	}
+	ledger, err := KnownDevices(cfg)
+	if err != nil || ledger[firstMAC].FirstSeen <= 0 || ledger[firstMAC].MarkedKnownAt != 0 {
+		t.Fatalf("discovery must not imply acknowledgement: %v %v", ledger, err)
+	}
+
+	// 重连时日志即使已清空、去重窗口也已过去，仍然记得首次发现。
+	first := time.Now().Add(-48 * time.Hour).Unix()
+	if err := RestoreKnown(cfg, map[string]*KnownDevice{firstMAC: {FirstSeen: first}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(cfg.AlertsJSONLPath); err != nil {
+		t.Fatal(err)
+	}
+	*keys = nil
+	if n, err := ScanDevices(cfg, e); n != 0 || err != nil || !slices.Equal(*keys, []string{"online"}) {
+		t.Fatalf("reconnect: count=%d err=%v emitted=%v", n, err, *keys)
+	}
+	ledger, err = KnownDevices(cfg)
+	if err != nil || ledger[firstMAC] != (KnownDevice{FirstSeen: first}) {
+		t.Fatalf("reconnect changed ledger: %v %v", ledger, err)
+	}
+	if err := MarkKnown(cfg, firstMAC); err != nil {
+		t.Fatal(err)
+	}
+	ledger, err = KnownDevices(cfg)
+	if err != nil || ledger[firstMAC].FirstSeen != first || ledger[firstMAC].MarkedKnownAt <= 0 {
+		t.Fatalf("explicit acknowledgement: %v %v", ledger, err)
+	}
+}
+
+func TestRecentAlertRecoversMissingDiscovery(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		age   time.Duration
+		count int
+		key   string
+	}{
+		{"within window", time.Minute, 0, "online"},
+		{"past configured window", 10 * time.Minute, 1, "unknown_online"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, keys := eventFixture(t)
+			e := arrivals()
+			delete(e.Devices, secondMAC)
+			delete(e.Joined, secondMAC)
+			if err := os.WriteFile(cfg.AlertsConfigPath, []byte(`{"unknown_device":{"min_interval_sec":180}}`), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := Append(cfg.AlertsJSONLPath, unknownAlert(firstMAC, e.Devices[firstMAC], time.Now().Add(-tc.age).Unix())); err != nil {
+				t.Fatal(err)
+			}
+			if n, err := ScanDevices(cfg, e); n != tc.count || err != nil || !slices.Equal(*keys, []string{tc.key}) {
+				t.Fatalf("recovery: count=%d err=%v emitted=%v", n, err, *keys)
+			}
+			ledger, err := KnownDevices(cfg)
+			if err != nil || ledger[firstMAC].FirstSeen <= 0 || ledger[firstMAC].MarkedKnownAt != 0 {
+				t.Fatalf("missing discovery or unintended acknowledgement: %v %v", ledger, err)
+			}
+			*keys = nil
+			if n, err := ScanDevices(cfg, DeviceEvent{Devices: e.Devices}); n != 0 || err != nil || len(*keys) > 0 {
+				t.Fatalf("periodic rescan: count=%d err=%v emitted=%v", n, err, *keys)
+			}
+			records, err := ListRecent(cfg, 10)
+			if err != nil || len(records) != tc.count+1 {
+				t.Fatalf("unexpected alert log: %v %v", records, err)
+			}
+		})
+	}
+}
+
 func TestAlertEventsTrafficPeriodicOnly(t *testing.T) {
 	for _, quiet := range []bool{false, true} {
 		cfg, keys := eventFixture(t)

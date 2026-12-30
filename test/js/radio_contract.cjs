@@ -534,6 +534,12 @@ async function verify(page, html, call, guided) {
     const n=events.length;
     await button(op).tap();
     await button('confirm').waitFor();
+    if (op==='allow_nr' || op==='disable_nr') {
+      const message=await page.locator('#radio-prompt').textContent();
+      assert.match(message,/保留 4G 和其他制式/);
+      if (op==='allow_nr') assert.match(message,/不能保证接入 5G/);
+      assert.doesNotMatch(message,/仅允许 5G/);
+    }
     assert.equal(events.length,n);
     await tap('confirm');
     assert.equal(events[n].op,op);
@@ -794,6 +800,8 @@ async function verify(page, html, call, guided) {
   const chips=preview.locator('.radio-bands button'), markers=preview.locator('[role="status"]');
   n=events.length;
   assert.match(await preview.innerText(),/状态未确认[\s\S]*不更改网络/);
+  assert.match(await preview.innerText(),/预览不代表支持试用/);
+  assert.doesNotMatch(await preview.innerText(),/回到上方按卡选择/);
   assert.deepEqual(await families.locator('option').allTextContents(),
     ['主订阅 · LTE','主订阅 · NR SA','主订阅 · NR NSA','副订阅 · LTE','副订阅 · NR SA','副订阅 · NR NSA']);
   assert.deepEqual(await chips.allTextContents(),['B1','B3','B66']);
@@ -1155,6 +1163,8 @@ async function verify(page, html, call, guided) {
   assert.equal(events.length,beforeChoose);
   await button('try-2').tap();
   assert.match(await page.locator('#radio-prompt').textContent(),/卡 2.*允许 5G/);
+  assert.match(await page.locator('#radio-prompt').textContent(),/保留 4G 和其他制式.*不能保证接入 5G/);
+  assert.doesNotMatch(await page.locator('#radio-prompt').textContent(),/仅允许 5G/);
   await tap('confirm');
   assert.deepEqual(latest().input,{op:'allow_nr',token:tickets[1]});
   assert.deepEqual(latest().allowed,[true,true]);

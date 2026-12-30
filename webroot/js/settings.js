@@ -1,8 +1,8 @@
 /* HNC WebUI · settings.js —— 设置页: VPN 检测 / 随机 MAC 合并、加密 DNS、统计健康、全部设置条目、模拟环境、外观与动效、自检报告、更新日志 */
 'use strict';
 
-var HNC_UI_VER = 'v6.5.0-rc.1';
-var HNC_UI_VC = '6049301';
+var HNC_UI_VER = 'v6.5.0-rc.2';
+var HNC_UI_VC = '6049302';
 var HNC_UI_CODE = HNC_UI_VC;
 var LG_VARIANT_FALLBACK_LABELS = { pure: '纯透无框', prism: '棱镜色散', dew: '凝脂水滴' };
 var LG_VARIANT_FALLBACK_DESCS = {
@@ -1024,7 +1024,7 @@ function evalSumTxt() {
   if (state === 'unavailable') return '评估样本不可用 · 请刷新';
   if (state === 'empty') return '已开启 · 所选时段暂无评估样本';
   var m = (r.methods || {}).combined || {};
-  return (state === 'partial' ? '部分记录 · ' : '') + num(r.samples) + ' 条样本 · 综合覆盖 ' + evalCoverage(m) + ' · 准确 ' + evalAcc(m);
+  return (state === 'partial' ? '本机部分记录 · ' : '本机 ') + num(r.samples) + ' 条样本 · 综合覆盖 ' + evalCoverage(m) + ' · 准确 ' + evalAcc(m);
 }
 function evalFold() {
   return sFold('deval', ['blue', 'gauge'], '识别自评', '<span id="eval-sum">' + esc(evalSumTxt()) + '</span>',
@@ -1066,10 +1066,11 @@ function clearEvalSamples(btn) {
 }
 /* 准确率: 没有可判对错的样本(全是系统应用等无标准答案的)时显示「—」而不是 0% */
 function evalAcc(m) {
-  return m && !m.accuracy_na && m.judged > 0 && Number.isFinite(m.accuracy) && m.accuracy >= 0 && m.accuracy <= 1 ? pct100(m.accuracy) + '%' : '—';
+  return m && !m.accuracy_na && Number.isSafeInteger(m.judged) && m.judged > 0 && Number.isFinite(m.accuracy) && m.accuracy >= 0 && m.accuracy <= 1 ? pct100(m.accuracy) + '%' : '—';
 }
-function evalCoverage(m) {
-  return m && m.samples > 0 && Number.isFinite(m.coverage) && m.coverage >= 0 && m.coverage <= 1 ? pct100(m.coverage) + '%' : '—';
+function evalCoverage(m, samples) {
+  if (samples === undefined && m) samples = m.samples;
+  return m && Number.isSafeInteger(samples) && samples > 0 && Number.isFinite(m.coverage) && m.coverage >= 0 && m.coverage <= 1 ? pct100(m.coverage) + '%' : '—';
 }
 var EVAL_M = [['rule', '规则库'], ['fp', '加密特征'], ['owner', 'IP 归属']];
 
@@ -1136,7 +1137,7 @@ function paintEval() {
     '<div class="en"><b class="num">' + evalCoverage(comb) + '</b><span>覆盖率</span></div>' +
     '<div class="en"><b class="num">' + (evalAcc(comb) === '—' ? '—' : pct100(comb.accuracy) + '<i>%</i>') + '</b><span>准确率</span></div>' +
     '<div class="en"><b class="num">' + num(r.apps) + '</b><span>涉及应用</span></div></div>' +
-    '<div class="note">覆盖率＝这些连接里成功认出应用的比例；准确率＝认出来的结果里完全认对的比例。（综合优先级：手动纠正 &gt; 规则库 &gt; 加密特征）</div>';
+    '<div class="note">覆盖率按本机样本中给出应用判断的比例计算。准确率只比较有包名对照的判断（本次可判 ' + num(comb.judged) + ' 条），不能推算热点客户端识别率。综合判断优先使用手动纠正，再参考规则库和加密特征。</div>';
   // 各方法一行
   h += '<dl class="kv">';
   EVAL_M.forEach(function (x) {
@@ -1146,15 +1147,23 @@ function paintEval() {
   h += '</dl>';
   // QUIC 样本特征对比
   var qq = r.quic || {};
-  if (num(qq.samples) > 0) {
+  if (Number.isSafeInteger(qq.samples) && qq.samples > 0) {
     var qw = qq.fp_with_qtp || {}, qj = qq.fp_ja4_only || {};
-    h += '<div class="note">QUIC 加密流量特征覆盖 ' + evalCoverage(qw) + ' · 准确 ' + evalAcc(qw) + '（基础特征：覆盖 ' + evalCoverage(qj) + ' · 准确 ' + evalAcc(qj) + '）· 共 ' + num(qq.samples) + ' 条样本</div>';
+    h += '<div class="note">QUIC 加密流量特征覆盖 ' + evalCoverage(qw, qq.samples) + ' · 准确 ' + evalAcc(qw) + '（基础特征：覆盖 ' + evalCoverage(qj, qq.samples) + ' · 准确 ' + evalAcc(qj) + '）· 共 ' + num(qq.samples) + ' 条样本</div>';
   }
   // 应用打开瞬间特征学习
   var su = r.startup;
   if (su) {
-    h += '<div class="note" style="margin-bottom:-2px">应用启动特征学习（后台静默观察，不影响现有识别）</div><div class="note">已掌握 ' + num(su.apps_learned) + ' 个应用' +
-      (num(su.days) >= 2 ? ' · 切换识别率 ' + pct100(su.switch_rate) + '% · 准确率 ' + pct100(su.event_accuracy) + '%' + (num(su.switches) ? '（' + num(su.switch_hit) + '/' + num(su.switches) + ' 次切换）' : '') : ' · ' + esc(su.note || '')) +
+    // 训练天数不代表采到前台切换。旧版未上报可判事件总数，仅有切换对照时沿用其统计。
+    var days = Number.isSafeInteger(su.days) && su.days >= 2;
+    var sw = evalAcc({ judged: su.switches, accuracy: su.switch_rate });
+    var judged = su.events_judged === undefined && sw !== '—' ? su.events : su.events_judged;
+    var events = Number.isSafeInteger(su.events) && judged <= su.events ? judged : 0;
+    var eventRate = evalAcc({ judged: events, accuracy: su.event_accuracy });
+    h += '<div class="note" style="margin-bottom:-2px">应用启动特征学习（按天交叉验证）</div><div class="note">已掌握 ' + num(su.apps_learned) + ' 个应用' +
+      (days ? ' · 切换识别率 ' + sw + (sw === '—' ? '（暂无切换对照）' : '（' + num(su.switch_hit) + '/' + num(su.switches) + ' 次切换）') +
+        ' · 事件准确率 ' + eventRate + (eventRate === '—' ? '（暂无可判事件）' :
+          su.events_judged === undefined ? '（旧版统计）' : '（可判 ' + events + '/' + su.events + ' 次）') : ' · ' + esc(su.note || '样本不足 2 天，无法交叉验证')) +
       '</div><button class="linkish" data-act="startup-list" style="justify-self:start">' + (S.startupOpen ? '收起已掌握的应用' : '查看已掌握的应用') + '</button><div id="startup-list">' + (S.startupOpen ? startupListHtml() : '') + '</div>';
   }
   // 新应用自动发现准确度
@@ -1659,8 +1668,12 @@ function changeGuardMode(mode) {
 }
 
 function clsactSummary(cs) {
-  if (S.hotspot.active === false) return { label: '热点未开启 · 待机' };
+  var hs = S.hotspot || {};
+  if ((S.live && S.live.hotspot_state_available === false) || typeof hs.active !== 'boolean') return { label: '热点状态待确认，请稍后检查' };
+  if (!hs.active) return { label: '热点未开启 · 待机' };
   if (!cs) return { label: '点「检查」查看' };
+  if ((cs.iface && hs.iface && cs.iface !== hs.iface) || (cs === S.clsact &&
+      (S.clsactRev !== S.hotspotRev || S.clsactSession !== S.dpiSession))) return { label: '热点或连接已变更，请重新检查' };
   if (cs.check_available === false) return { label: '挂载信息不可读，请重新检查' };
   var repair = cs.egress_degraded === true || cs.ok === false;
   var label = [['clsact', '队列挂点'], ['bpf_filter', '入口分流'], ['egress_filter', '出口分流'],
@@ -1686,7 +1699,12 @@ function repairClsact() {
 }
 
 function clsactCheck(quiet) {
+  var rev = S.hotspotRev, session = S.dpiSession;
+  var seq = S.clsactCheckSeq = (S.clsactCheckSeq || 0) + 1;
   var show = function (check) {
+    if (rev !== S.hotspotRev || session !== S.dpiSession || seq !== S.clsactCheckSeq) return;
+    S.clsactRev = rev;
+    S.clsactSession = session;
     S.clsact = check || { check_available: false };
     if (S.page === 'settings') renderSettings(false);
   };

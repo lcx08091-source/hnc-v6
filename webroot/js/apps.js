@@ -187,7 +187,7 @@ function focusHotspotApps(usage) {
   var entry = S.appUsage && S.appUsage[1];
   var status = dpiObservation();
   var head = '<header class="fd-title"><h2>今日热点用量</h2>' +
-    '<span class="fd-status"><span class="fd-led' + (status.usable ? ' ok' : '') + '"></span>DPI ' + esc(status.label) + '</span></header>';
+    '<span class="fd-status"><span class="fd-led' + (status.active ? ' ok' : '') + '"></span>DPI ' + esc(status.label) + '</span></header>';
   var list = usage ? appUsageBars(usage, 6, 'hotspot') : '';
   if (!list) list = '<div class="empty">' +
     (!entry ? '读取今日应用用量…' : entry.err ? esc(entry.err) : '今天还没有可见的应用流量') + '</div>';
@@ -235,14 +235,15 @@ function appsHeroHtml() {
   var summary = appsOverview(), active = summary.active, hsAppCnt = summary.hsAppCnt, pend = summary.pend;
   var attr = summary.attr, capNow = attr.complete;
   var st = [attr.label, capNow ? 'var(--badge-ok)' : 'var(--text-3)'];
-  var foot = '热点 DPI · ' + dpiObservation().label + ' · 自训工作台位于「分析 → DPI 与自训」';
+  var obs = dpiObservation();
+  var foot = '热点 DPI · ' + obs.label + ' · 自训工作台位于「分析 → DPI 与自训」';
 
   return '<div class="glass ahero"><div class="stats">' +
       '<div><div class="l">热点今日应用</div><div class="v num">' + hsAppCnt + '</div></div><div class="hero-div"></div>' +
       '<div class="press" data-apps-host-jump="live" role="button" tabindex="0" title="点击打开本机守护实时管控" style="cursor:pointer"><div class="l">本机活跃应用</div><div class="v num">' + active + (summary.total > active ? '<small style="font-size:12px;color:var(--text-3)"> / ' + summary.total + '</small>' : '') + '</div></div><div class="hero-div"></div>' +
       '<div><div class="l">待确认新规则</div><div class="v num" style="color:' + (pend ? 'var(--orange)' : 'var(--text-1)') + '">' + pend + '</div></div><div class="hero-div"></div>' +
       '<div class="press" data-apps-host-jump="live" role="button" tabindex="0" title="实时网速 · 后台耗电耗流 · 本机防火墙" style="cursor:pointer"><div class="l">本机归因</div><div class="v" style="color:' + st[1] + '">' + st[0] + '</div></div></div>' +
-      '<div class="foot2"><span class="breathe' + (capNow ? '' : ' off') + '"></span><span>' + foot + '</span></div></div>';
+      '<div class="foot2"><span class="breathe' + (obs.active ? '' : ' off') + '"></span><span>' + foot + '</span></div></div>';
 }
 
 // 轮询和本地到期只刷新观测数据，避免重新进入规则页、覆盖草稿或触发额外加载。

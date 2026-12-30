@@ -49,12 +49,13 @@ cap_fake_qdisc() {
         printf '#!%s\n' "${HNC_TEST_SH:-/system/bin/sh}"
         cat <<'EOF'
 case "$1" in
-    chosen) echo "" ; exit 0 ;;
+    chosen) echo "${MOCK_QC_PREVIOUS:-}" ; exit 0 ;;
 esac
 echo "noload=$QDISC_CAPS_NO_LOAD" >> "$HNC_DIR/run/fake_qc.log"
 case "$MOCK_QC_MODE" in
     hang) exec sleep 30 ;;
     cake) echo cake ;;
+    none) echo none ;;
     *) echo sfq ;;
 esac
 exit 0
@@ -166,6 +167,34 @@ assert_contains "$(cat "$HNC_TEST_DIR/run/fake_qc.log")" "noload=" && \
     assert_contains "$(cap_json)" '"qdisc_probe": "done"' && \
     assert_contains "$(cap_json)" '"qdisc_lowlat_chosen": "sfq"' && test_pass
 unset MOCK_QC_MODE MOCK_DMESG_FILE
+
+test_start "capability_probe: 本轮无可用队列时清空旧选择"
+cap_mock_setup
+cap_fake_qdisc
+export MOCK_QC_PREVIOUS=cake MOCK_QC_MODE=none
+cap_run
+assert_contains "$(cap_json)" '"qdisc_probe": "done"' &&
+    assert_contains "$(cap_json)" '"qdisc_lowlat_chosen": ""' && test_pass
+unset MOCK_QC_PREVIOUS MOCK_QC_MODE MOCK_DMESG_FILE
+
+test_start "capability_probe: 手工队列探测超时不沿用旧队列，也不关闭后续后台加载机会"
+cap_mock_setup
+cap_fake_qdisc
+export MOCK_QC_PREVIOUS=cake MOCK_QC_MODE=hang HNC_SYS_NET="$HNC_TEST_DIR/sys/net"
+mkdir -p "$HNC_SYS_NET/wlan0"
+echo 49 > "$HNC_SYS_NET/wlan0/ifindex"
+echo "ACTIVE:wlan0" > "$HNC_TEST_DIR/run/hnc_state"
+echo "ap0" > "$HNC_TEST_DIR/run/iface.cache"
+CAP_QDISC_TIMEOUT=1 cap_run --refresh wlan0 49 ABCDEF
+j=$(cap_json)
+assert_contains "$j" '"qdisc_probe": "timeout"' &&
+    assert_contains "$j" '"qdisc_lowlat_chosen": ""' &&
+    assert_contains "$j" '"probe_iface": "wlan0"' &&
+    assert_contains "$j" '"probe_id": "ABCDEF"' &&
+    assert_contains "$(cat "$HNC_TEST_DIR/run/fake_qc.log")" "noload=manual" &&
+    assert_eq "0" "$([ -e "$HNC_TEST_DIR/run/qdisc_caps_timeout" ] && echo 1 || echo 0)" &&
+    assert_eq "0" "$([ -e "$HNC_TEST_DIR/run/capability_probe.lock" ] && echo 1 || echo 0)" && test_pass
+unset MOCK_QC_PREVIOUS MOCK_QC_MODE MOCK_DMESG_FILE HNC_SYS_NET
 
 test_start "capability_probe: 临时设备名冲突保留未知能力，绝不删除非本次创建的设备"
 cap_mock_setup

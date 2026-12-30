@@ -1,6 +1,6 @@
 # HNC hnc_httpd HTTP API 参考
 
-> v6.5.0-rc.1 的读数有效期、管理写入退避和核验接口见下表。测试范围见 [v6.5 验收记录](v6.5/04-v6.5-release-gate-report.md)。
+> v6.5.0-rc.2 的读数有效期、管理写入退避和核验接口见下表。测试范围见 [RC2 验收记录](v6.5/07-rc2-gate.md)。[早期 v6.5 验收](v6.5/04-v6.5-release-gate-report.md)使用不同的本地构建。
 >
 > v6.3.0-rc.4 的本机蜂窝、通知、USB 与热点性能接口见[本机功能](#本机功能-v630-rc4)。本机账单存储、校准和套餐的更新见第 18.2 节。
 >
@@ -12,11 +12,13 @@
 
 ---
 
-## v6.5.0-rc.1 接口变化与读数口径
+## v6.5.0-rc.2 接口变化与读数口径
 
 | 接口 | 读取或处理方式 |
 |---|---|
 | `GET /api/devices` 和 `GET /api/live` | 共享后台速率快照，`rx_bps`、`tx_bps` 为字节每秒。缺计数时不能直接把累计量当作零。首次采样、换接口和已确认换址后先建基线。前台有在线设备时，稳定邻居也可触发计数更新。两份发布时间有效且新鲜时用其间隔换算，过期或时钟异常时使用单调时钟。 |
+| `GET /api/live`、`GET /api/devices` 和 `GET /api/vector_sync` 的 `live` | `hotspot_ifindex` 是当前热点的内核接口索引。正数变化时，即使接口名和 IP 相同，也丢弃旧能力、转发和队列读数。0 或缺失表示索引未知。 |
+| `GET /api/capabilities`、`POST /api/action` 的 `selfcheck_run` | 单纯刷新只读。主动复测传 `params.reprobe="1"`。检查自检的 `cap_probe`、能力快照和队列记录的 `probe_id`，同时核对 `probe_iface`、`probe_ifindex`、`probe_complete` 和时间。仅本轮标识相符且 `refresh=fresh` 才能确认本次复测。旧版快照两侧均无编号时可读取，不能据此确认新一轮复测。 |
 | `GET /api/dataplane_verify` | 设备详情复用已有只读接口。结合接口、设备、时间和方向核对目标与队列。在同一归属下取得连续样本后才使用 `down_delta_bytes`、`up_delta_bytes`。命中表示该队列有增量。客户端实收仍需单独测量。 |
 | `GET /api/dpi_state` | 响应及有效状态中提供 `quic_available` 和 `udp_443_visibility`。后者为 `partial`。仅当当前热点会话和计数均有效时展示 `state.stats.quic_handshakes`，0 表示已观测而未识别到握手。无效或旧快照省略计数。握手已含在 TLS 事件中。 |
 | `POST /api/dpi_rules` 和 `dpi_rules_reset` 动作 | `detail` 中 `reload_notification=sent` 表示已经发出通知，`activation=pending` 表示生效仍待确认。实际采用的规则版本查 `state.l3_rule_version`。读取或编译失败期间可能仍在使用上次有效规则。 |
@@ -308,22 +310,24 @@ RC3 对上述三个操作保留 120 秒 HTTP 写入时限。取得操作锁后�
 ```json
 {
   "hotspot_active": true,              // bool,见下
+  "hotspot_state_available": true,     // false 表示当前状态未知，不能判定为已关闭
   "iface": "ap0",                      // string,热点接口名,可能为 ""
   "hotspot_iface": "ap0",              // 同 iface(兼容字段)
+  "hotspot_ifindex": 12,               // 当前内核接口索引，未知为 0
   "hotspot_ip": "192.168.43.1",        // string,该接口的私网 IPv4,取不到为 ""
   "online": 3,                         // number,online=true 的设备数
   "total": 5,                          // number,devices 数组长度(含离线虚行)
-  "rx_bps": 1048576,                   // number,全部设备下载速率之和,Byte/s
-  "tx_bps": 65536,                     // number,上传速率之和,Byte/s
+  "rx_bps": 1048576,                   // number,在线设备下载速率之和,Byte/s
+  "tx_bps": 65536,                     // number,在线设备上传速率之和,Byte/s
   "devices_sig": "3f0c…(40 位 hex)",   // string,设备关键字段的 SHA-1 指纹;变了才需要重拉 /api/devices
-  "backend_version": "v5.10.0",        // string,编译时注入(module.prop version)
-  "backend_version_code": "5100"       // string(注意是字符串),module.prop versionCode
+  "backend_version": "v6.5.0-rc.2",    // string,实际运行版本
+  "backend_version_code": "6049302"    // string,实际运行版本码
 }
 ```
 
-- `iface` 来源优先级:`run/hnc_state` 为 `ACTIVE:<iface>` → `run/iface.cache` → `rules.json.hotspot_iface`。
-- `hotspot_active`:`run/hnc_state` 以 `INACTIVE`/`OFF`/`DOWN` 开头 → false;以 `ACTIVE` 开头 → true;否则 iface 和 IP 都有 → true;否则 `online>0`。
-- `devices_sig` 覆盖字段:`active`、`iface`,以及每台的 `mac|ip|online|status|limit_enabled|delay_enabled|down_mbps|up_mbps|delay_ms|jitter_ms|loss_pct`(**不含**速率、hostname、sqm_enabled、dpi_apps)。
+- `hotspot_state_available` 表明是否读到明确状态。`ACTIVE:<iface>` 指向当前接口。`INACTIVE`、`OFF`、`DOWN`、`PENDING`、`IDLE` 和 `PASSIVE` 均不激活热点。缺少状态时可能按有效的接口探测、地址或设备信息推断活动情况。缺失或损坏时的 `hotspot_active=false` 不能证明已关闭。
+- 可选的 `usb_tether`、`bt_tether`、`eth_tether` 是近期共享接口名数组。记录超过 300 秒、时间明显异常或接口同时充当上游时，不把它当成当前共享。该信息不扩展 Wi-Fi 管控范围。
+- `devices_sig` 还包含设备名、低延迟、白名单和识别概要等字段。它用于决定何时重读详情，实时速率需另读。
 
 推荐轮询:`/api/live` 每 2s;`devices_sig` 变化或用户操作后再拉 `/api/devices`。
 
@@ -451,7 +455,7 @@ GET 响应包含 `ok`、`items`、`include_shared_ips`。缺失配置可返回�
 | `candidate_promote` | `apex`(域名,trim+小写后 3–253 字符、含点、`^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$`、无 `..`) | 追加到 `$HNC/etc/candidate_decisions.json` 的 `promote[]`(tmp+rename;文件损坏 → `read failed` 不覆盖)。detail `"approved <apex> — dpid promotes within 60s"` / `"<apex> already approved"` |
 | `candidate_reject` | `apex`(同上) | 追加到 `$HNC/etc/auto_expand_blocklist.json` 的 `blocked_apex[]`。detail `"blocklisted <apex> — …"` / `"<apex> already blocklisted"` |
 | `flywheel_exclude_set` | `op`=`add`\|`remove`,`pkg`=Android 包名(`^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*)+$`,3–255) | 读改写 `$HNC/etc/flywheel_exclude.json` 的 `exclude_pkgs[]`。detail `"excluded <pkg> — dpid applies within ~5 min"` / `"un-excluded …"` / `"… already excluded"` / `"… was not in the user list"`。当前用户列表可从 `/api/config.flywheel_exclude_user` 读 |
-| `dpi_rebind` | 省略 `iface` 或传 `auto` 自动选择。显式指定 1 至 15 位 ASCII 字母、数字、下划线、点或短横线，不以点或短横线开头，禁止连续的点 | 分别核对 `steps.config` 和 `steps.binding`。只有新请求与当前守护进程和接口的绑定回执一致才为 `verified`。绑定成功不能证明有可见流量 |
+| `dpi_rebind` | 省略 `iface` 或传 `auto` 自动选择。显式指定 1 至 15 位 ASCII 字母、数字、下划线、点或短横线，不以点或短横线开头，禁止连续的点 | 分别核对 `steps.config` 和 `steps.binding`。遇停采、等待热点或采集器尚未就绪时返回 HTTP 202、`ok=false`、`status=pending_sync` 和 `steps.binding=pending`。界面显示等待原因。只有新请求与当前守护进程和接口的绑定回执一致才为 `verified`。绑定成功后另看新采集事件 |
 
 `/api/dpi_history`(应用维度历史)见 §4.3。
 
@@ -815,21 +819,23 @@ CLI 撤销队列未能确认时，其他远程会话也可能暂收 503。不会
 ### 12.1 GET `/api/health` — 探活(公开)
 
 ```json
-{ "status": "ok", "version": "v5.10.0", "watchdog_passive": false }
+{ "status": "ok", "version": "v6.5.0-rc.2", "version_code": "6049302", "watchdog_passive": false, "rollback": null }
 ```
 
 - 公开;本机即使没有 secret 也可访问(watchdog 靠它判活)。`watchdog_passive` = `run/watchdog_passive.marker` 存在(watchdog 连续自检失败进入被动模式)。
-- `version` 为编译时注入的 module.prop `version`(未注入时 `"dev"`)。`versionCode` 请从 `/api/live.backend_version_code` 取。
+- `version` 与 `version_code` 为服务实际运行的版本与字符串版本码。启动保护使用旧快照时，可能与管理器已安装版本不同。`rollback` 为回退记录或 `null`。聚合首屏另读探活回执，重启请求被接收后仍需等待服务重新就绪。
 
 ### 12.2 GET `/api/capabilities` — 内核/tc 能力探测结果
 
 - 读取 `bin/capability_probe.sh` 生成的 `$HNC/run/capabilities.json`。版本化结果须为 schema 2，探测已完成，热点接口与 ifindex 匹配，生成时间在本次启动内且不足 6 小时。失效时返回 `available=false`，按未知能力处理。兼容旧版无 schema 的布尔表。
-- 成功:`{"available":true,"capabilities":{…}}`;失败(200):`{"available":false,"error":"<Go 错误串>"}`。
+- 可用时返回 `available=true` 和 `capabilities`。不可用时 HTTP 状态仍为 200，返回 `available=false`、`error` 和 `reason`。界面按 `not_active`、`pending`、`stale`、`unconfirmed` 区分未开热点、探测中、结果过期或换口、尚未确认。
+- `qdisc_caps` 是队列快照或 `null`。使用前先确认能力可用。新探测在两份记录写入相同的 `probe_id`。只有 `qdisc_probe=done`、标识与选中队列一致时才展示该轮队列。超时不沿用旧队列。
+- 刷新能力只读。手动重测向 `POST /api/action` 提交 `{"action":"selfcheck_run","params":{"reprobe":"1"}}`。自检报告 `shaping` 下的 `cap_probe.refresh` 可能为 `fresh`、`partial`、`cached` 或 `unconfirmed`。仅当热点未切换、标识一致且为 `fresh` 时确认本轮完整读回。手动重测使用临时接口，不主动加载内核模块。并行自检忙时返回 HTTP 409。
 - 常用字段(均为 bool,除注明外):`tc_htb`、`tc_netem`、`tc_fq_codel`、`tc_cake`、`sqm_supported`、`sqm_recommended_mode`(string)、`tc_ingress_supported`、`tc_clsact_supported`、
   `tc_u32_supported`、`tc_flower_supported`、`tc_matchall`、`tc_police_supported`、`tc_mirred`、`ifb_supported`、`uplink_supported`、`uplink_police_supported`、
   `downlink_mode`/`uplink_mode`/`delay_mode`/`tc_qos_mode`(string)、`qos_fallback_required`、`tc_binary`/`tc_binary_source`/`tc_version`(string)、`generated_at`(number)、
   各 `*_error`(string,失败原因),以及 fork/launcher 相关 `c_fork_supported`、`go_fork_supported`、`selected_launcher`、`dpid_version` 等。
-- 后端写操作的门控只认 `tc_htb`、`tc_netem`、`uplink_supported` 三个键:**显式 false 才拒绝**,缺失/未知按支持处理。
+- 能力缺失时交由实际下发与读回确认。单台限上行可使用 `uplink_police_supported` 兜底，完整排队和全局上行依赖 IFB。探测支持某项能力不能证明流量实际经由该队列，仍需核验规则、字节增量和接收端速率。
 
 ### 12.3 GET `/api/metrics`
 

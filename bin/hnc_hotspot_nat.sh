@@ -218,6 +218,7 @@ hs_main() {
     case "$1" in
         apply) hs_iface "$2" && hs_iface "$3" && [ "$2" != "$3" ] || return 64 ;;
         check) hs_iface "$2" || return 64 ;;
+        handoff) [ "$#" = 1 ] || return 64 ;;
         cleanup) [ -z "${2:-}" ] || hs_iface "$2" || return 64 ;;
         *) return 64 ;;
     esac
@@ -236,6 +237,15 @@ hs_main() {
         else
             case "$1" in
                 cleanup) [ -z "${2:-}" ] || [ "$ap" = "$2" ] || return 0 ;;
+                handoff)
+                    # 热重启只交接已登记的现有共享，不新建规则。沿用看门狗的
+                    # 接口、上游和规则读回校验。短暂不可读时保留凭据供下一轮核对。
+                    hs_keep check "$ap" "$ai"
+                    case $? in
+                        0) return 0 ;;
+                        1) ;;
+                        *) log_error "handoff deferred, retry on active interface"; return 0 ;;
+                    esac ;;
                 check|apply)
                     hs_keep "$@"
                     case $? in 0) return 0 ;; 1) ;; *) return 75 ;; esac ;;

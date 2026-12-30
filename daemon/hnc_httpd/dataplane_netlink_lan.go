@@ -66,6 +66,9 @@ func readLANFastlane(dir string, fd, idx int) (lanFastlaneSnapshot, error) {
 	if err != nil {
 		return s, err
 	}
+	if h.iface == "ifb0" {
+		return s, errors.New("LAN fastlane: upload shaping cannot bypass the root budget")
+	}
 	if !h.haveRoot || !h.haveDef {
 		return s, errLANMissingRootClass
 	}

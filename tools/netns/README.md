@@ -12,6 +12,8 @@
 export NODE_PATH="$PWD/node_modules"
 export PLAYWRIGHT_BROWSERS_PATH="$HOME/.cache/ms-playwright"
 ./tools/netns/run.sh /tmp/hnc-quick smoke
+./tools/netns/run.sh /tmp/hnc-stacked stacked
+python3 tools/netns/verify.py /tmp/hnc-stacked stacked
 ./tools/netns/run.sh /tmp/hnc-accept full
 python3 tools/netns/verify.py /tmp/hnc-accept
 ```
@@ -21,10 +23,11 @@ python3 tools/netns/verify.py /tmp/hnc-accept
 | 组 | 内容 |
 |---|---|
 | smoke | 真实内核能力、设备发现、20 Mbit/s 双向下发、HTTPS 采集和一次 12 秒 TCP 下行 |
-| control | 兼容、精确、兼容三次同速应用，复位，重复设限的双向计数，按管理 API 导入和删除本地 HTTPS 域名规则 |
+| control | 兼容、精确、兼容三次同速应用，复位，重复设限的双向计数，按管理 API 导入和删除本地 HTTPS 域名规则。再切换本次沙盒的采集配置，核对重绑 202 和 200、暂停期间的正常 HTTPS 以及恢复后两次采样 |
 | rates | IPv4、IPv6 各 1、20、100 Mbit/s，每档双向 TCP 与 UDP，共 24 组。对照直通、轻载、20 Mbit/s TCP 满载和恢复 |
 | layout | 跨版本布局对照专用。五个主页面、三种视口及暗色轻量模式。记录生成布局框的元素及伪元素中使用背景滤镜的元素数及其嵌套数，不等于实际 GPU 图层数 |
-| ui | 一次性配对，在真实下载中同时核对设备计数、API、首页和详情页，限速核验，中文备注往返，五个主页面及 DPI 页，窄屏、横屏、桌面、暗色与轻量显示 |
+| ui | 一次性配对，在真实下载中核对设备计数、API、首页和详情页，限速核验，中文备注往返，五个主页面及 DPI 页，窄屏、横屏、桌面、暗色与轻量显示。RC2 还在设置页重测设备能力，对照自动与手动两轮的接口索引、能力和队列记录，并检查 320 与 390 像素宽度下的按钮和内容 |
+| stacked | 单客户端附加组。仅开 10 Mbps 总控、再加单台 20 Mbps、只限下行、只限上行、撤销总控、重新开启。每次双向各测 12 秒，并保存每一方向的内核队列与 TCP 接收端数据 |
 | steady | 180 秒，每 15 秒开始一次 12 秒传输，交替 TCP 和 UDP。每秒轮询三个 API，另有真实 HTTPS 和浏览器切页 |
 | renew | 附加 IPv6 地址正常分配、撤回、到期回收和宽限内回归。只对本组使用 12 秒宽限，读真实开机时间与内核事件。原地址继续用于双栈连通性检查 |
 | drain | 撤限后观察到本次 HTTP 服务启动的 ./bin/v6_sync.sh 真实持锁时，向该服务发出 TERM。要求子进程已回收、两把锁自然释放，双栈仍互通。若未观测到持锁窗口则报错 |

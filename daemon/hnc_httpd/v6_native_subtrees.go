@@ -365,9 +365,6 @@ func BuildAppQoSSubtreeNetlinkBatch(
 	if devMarkMask == 0 {
 		devMarkMask = DefaultDevMarkMask
 	}
-	if ratios.Tier1Pct+ratios.Tier2Pct+ratios.Tier3Pct != 100 || ratios.Tier1Pct <= 0 || ratios.Tier2Pct <= 0 || ratios.Tier3Pct <= 0 {
-		ratios = ComputeDynamicQoSRatios(0, 0)
-	}
 	if tickInUsec <= 0 {
 		tickInUsec = pschedDefaultTickUsec
 	}
@@ -389,7 +386,10 @@ func BuildAppQoSSubtreeNetlinkBatch(
 
 	// 2. 旧 1:9eXX 及其过滤器由 cleanupOwnedHTB 根据现场签名回收。
 	// 这里没有现场句柄，禁止按 pref 9 整段删除或按推测的 classid 回收。
-	pcts := [3]int{ratios.Tier1Pct, ratios.Tier2Pct, ratios.Tier3Pct}
+	tiers, err := appTierBudget(min(parentRateBps, parentCeilBps), ratios)
+	if err != nil {
+		return nil, err
+	}
 	var tierHandles [3]uint32
 	for t := 1; t <= 3; t++ {
 		cMinor, mErr := appQoSChildMinor(mid, t)
@@ -399,17 +399,15 @@ func BuildAppQoSSubtreeNetlinkBatch(
 		cHandle := rtnlHtbRootMaj | uint32(cMinor)
 		tierHandles[t-1] = cHandle
 
-		rBps := (parentRateBps * uint64(pcts[t-1])) / 100
-		if rBps < 125 { // >= 1 kbit/s
-			rBps = 125
-		}
-		if rBps > parentCeilBps {
-			rBps = parentCeilBps
+		rBps := tiers[t-1]
+		burst, err := appReserveBurst(rBps, tickInUsec)
+		if err != nil {
+			return nil, err
 		}
 		prio := uint32(t - 1) // Tier1->0, Tier2->1, Tier3->2
 		msgs = append(msgs, buildHTBClassUpsertMsg(
 			rtnlNextSeq(), ifindex, parentHandle, cHandle,
-			rBps, parentCeilBps, 0, 0, 0, prio, tickInUsec,
+			rBps, parentCeilBps, burst, 0, hncQuantumForRate(parentCeilBps), prio, tickInUsec,
 		))
 
 		leafMaj := appQoSLeafMajor(mid, t)
@@ -504,38 +502,44 @@ func buildAppLimitSubtreeNetlinkBatchWithAQM(
 	}
 
 	// 2. 逐条创建 1:9001+ 应用限速子类 + 叶子队列(tc_leaf_aqm=off 时挂缩放 pfifo) + prio 1 正交高位 fw 过滤器
-	var reservedSum uint64
+	var selected []V6AppLimitSlotAssignment
+	var ceilings []uint64
+	var slots [v6AppLimitMaxSlots + 1]bool
 	for _, asg := range assignments {
-		if asg.Mid != mid || asg.Slot < 1 || asg.Slot > v6AppLimitMaxSlots {
+		if asg.Mid != mid {
 			continue
 		}
-		appMinor := v6AppLimitMinorStart + uint16(asg.Slot-1)
-		if asg.ClassMinor >= v6AppLimitMinorStart && asg.ClassMinor <= v6AppLimitMinorEnd {
-			appMinor = asg.ClassMinor
+		if asg.Slot < 1 || asg.Slot > v6AppLimitMaxSlots || slots[asg.Slot] {
+			return nil, errors.New("应用限速槽位重复或越界")
 		}
-		if appMinor > v6AppLimitMinorEnd {
-			return nil, fmt.Errorf("app limit minor 0x%x exceeds 0x%x", appMinor, v6AppLimitMinorEnd)
+		slots[asg.Slot] = true
+		minor := v6AppLimitMinorStart + uint16(asg.Slot-1)
+		if asg.ClassMinor != 0 && asg.ClassMinor != minor {
+			return nil, errors.New("应用限速槽位与类号不符")
 		}
+		if asg.CeilBps == 0 {
+			asg.CeilBps = asg.RateBps
+		}
+		asg.ClassMinor = minor
+		ceilings = append(ceilings, min(parentCeilBps, asg.CeilBps))
+		selected = append(selected, asg)
+	}
+	per, defRate, err := appBudget(parentRateBps, parentCeilBps, parentRateBps == htbSharedRate, ceilings)
+	if err != nil {
+		return nil, err
+	}
+	for i, asg := range selected {
+		appMinor := asg.ClassMinor
 		appHandle := rtnlHtbRootMaj | uint32(appMinor)
-
-		ceilBps := asg.CeilBps
-		if ceilBps == 0 {
-			ceilBps = asg.RateBps
+		ceilBps := ceilings[i]
+		rateBps := min(per, ceilBps)
+		burst, err := appReserveBurst(rateBps, tickInUsec)
+		if err != nil {
+			return nil, err
 		}
-		if ceilBps == 0 {
-			continue
+		if burst == 0 {
+			burst = hncBurstBytesForRate(rateBps, true)
 		}
-		// 铁律: 单应用 ceil 绝不能突破父设备总上限 parentCeilBps!
-		if ceilBps > parentCeilBps {
-			ceilBps = parentCeilBps
-		}
-		rateBps := asg.RateBps
-		if rateBps == 0 || rateBps > ceilBps {
-			rateBps = ceilBps
-		}
-		reservedSum += rateBps
-
-		burst := hncBurstBytesForRate(rateBps, true)
 		cburst := hncBurstBytesForRate(ceilBps, true)
 		if cburst > v6AppLimitCBurstCapB {
 			cburst = v6AppLimitCBurstCapB
@@ -546,7 +550,7 @@ func buildAppLimitSubtreeNetlinkBatchWithAQM(
 
 		msgs = append(msgs, buildHTBClassUpsertMsg(
 			rtnlNextSeq(), ifindex, parentHandle, appHandle,
-			rateBps, ceilBps, burst, cburst, 0, 1, tickInUsec,
+			rateBps, ceilBps, burst, cburst, hncQuantumForRate(ceilBps), 0, tickInUsec,
 		))
 		leafMaj := uint32(appMinor) << 16
 		if aqmMode == "off" {
@@ -566,19 +570,13 @@ func buildAppLimitSubtreeNetlinkBatchWithAQM(
 	if !hasAppQoS {
 		defMinor := v6AppLimitDefBase + uint16(mid)
 		defHandle := rtnlHtbRootMaj | uint32(defMinor)
-		defRate := parentRateBps / 2
-		if parentRateBps > reservedSum && parentRateBps-reservedSum > defRate {
-			defRate = parentRateBps - reservedSum
-		}
-		if defRate < 125_000 { // 至少 1000 kbit/s
-			defRate = 125_000
-		}
-		if defRate > parentCeilBps {
-			defRate = parentCeilBps
+		burst, err := appReserveBurst(defRate, tickInUsec)
+		if err != nil {
+			return nil, err
 		}
 		msgs = append(msgs, buildHTBClassUpsertMsg(
 			rtnlNextSeq(), ifindex, parentHandle, defHandle,
-			defRate, parentCeilBps, 0, 0, 0, 2, tickInUsec,
+			defRate, parentCeilBps, burst, 0, hncQuantumForRate(parentCeilBps), 2, tickInUsec,
 		))
 		if aqmMode == "off" {
 			msgs = append(msgs, buildPfifoScaledLeafMsg(rtnlNextSeq(), ifindex, defHandle, uint32(defMinor)<<16, parentCeilBps))
@@ -725,10 +723,8 @@ func (s *server) planAppLimitFile(af AppLimitFile, midByMAC map[string]int) []V6
 		if err != nil {
 			continue
 		}
-		bps, err := mbpsStrToBytesPerSec(fmt.Sprintf("%g", it.DownMbps))
-		if err != nil || bps == 0 {
-			continue
-		}
+		// 与 Shell 限速相同，应用上限按整数 kbit/s 下发，最小 1 kbit/s。
+		bps := max(uint64(1), uint64(math.Round(it.DownMbps*1000))) * 125
 		kept, _ := appLimitSplitShared(it.AppID, appLimitIPs(appIPs, mac, it.AppID), nameApp, includeShared)
 		var v4s, v6s []string
 		for _, rawIP := range kept {
@@ -1962,22 +1958,34 @@ func (s *server) NativeFullRestoreV6() (rep V6NativeRestoreReport, retErr error)
 						deviceFailure(ds.mac, fmt.Errorf("%s 下行: %w", name, err))
 						continue
 					}
-					applyChild := func(batch [][]byte, err error) bool {
-						if err == nil {
-							var sent int
-							sent, err = restoreOwnedSubtree(s.hncDir, name, fd, idx, ds.mid, needV6, batch)
-							rep.NetlinkMessages += sent
-						}
-						deviceFailure(ds.mac, err)
-						return err == nil
+					// 同一设备的应用限速和三档共用预算，必须在持锁的同一份
+					// 父类读回上合并计划，不能先写满额应用再追加整份三档。
+					apps := byDevAsg[ds.mid]
+					var batch [][]byte
+					var buildErr error
+					if len(apps) > 0 {
+						batch, buildErr = buildAppLimitSubtreeNetlinkBatchWithAQM(idx, ds.mid, effDn, effDn, markVal, markMask, apps, ds.appQoSOn, tick, aqmMode)
 					}
-					if len(byDevAsg[ds.mid]) > 0 {
-						if applyChild(buildAppLimitSubtreeNetlinkBatchWithAQM(idx, ds.mid, effDn, effDn, markVal, markMask, byDevAsg[ds.mid], ds.appQoSOn, tick, aqmMode)) {
+					if buildErr == nil && ds.appQoSOn {
+						var tiers [][]byte
+						tiers, buildErr = BuildAppQoSSubtreeNetlinkBatch(idx, ds.mid, effDn, effDn, markVal, markMask, rep.QoSRatios, tick)
+						batch = append(batch, tiers...)
+					}
+					if buildErr != nil {
+						deviceFailure(ds.mac, buildErr)
+						continue
+					}
+					if len(batch) > 0 {
+						sent, applyErr := restoreOwnedSubtree(s.hncDir, name, fd, idx, ds.mid, needV6, batch)
+						rep.NetlinkMessages += sent
+						if applyErr != nil {
+							deviceFailure(ds.mac, applyErr)
+							continue
+						}
+						if len(apps) > 0 {
 							globalV6Subtrees.appLimitApplies.Add(1)
 						}
-					}
-					if ds.appQoSOn && !failed[ds.mac] {
-						if applyChild(BuildAppQoSSubtreeNetlinkBatch(idx, ds.mid, effDn, effDn, markVal, markMask, rep.QoSRatios, tick)) {
+						if ds.appQoSOn {
 							globalV6Subtrees.appQoSApplies.Add(1)
 						}
 					}

@@ -40,18 +40,20 @@ _port_ready() {
     _pr_port="${1:-8444}"
     _pr_hex=$(printf '%04X' "$_pr_port" 2>/dev/null)
     [ -n "$_pr_hex" ] || _pr_hex="20FC"
-    if [ ! -r /proc/net/tcp ] && [ ! -r /proc/net/tcp6 ]; then
-        return 0
-    fi
+    set --
+    for _pr_tab in /proc/net/tcp /proc/net/tcp6; do
+        [ ! -r "$_pr_tab" ] || set -- "$@" "$_pr_tab"
+    done
+    [ "$#" -gt 0 ] || return 0
     awk -v hp=":$_pr_hex" '
         toupper($2) ~ (hp "$") && toupper($4) == "0A" { ok = 1; exit }
         END { exit !ok }
-    ' /proc/net/tcp /proc/net/tcp6 2>/dev/null
+    ' "$@" 2>/dev/null
 }
 
 _httpd_ready() {
-    _hr_pid=$(head -n 1 "$RUN/httpd.pid" 2>/dev/null | tr -dc '0-9')
-    [ -n "$_hr_pid" ] && kill -0 "$_hr_pid" 2>/dev/null || return 1
+    _hr_pid=$(pidfile_live_pid "$RUN/httpd.pid" hnc_httpd 2>/dev/null) || return 1
+    kill -0 "$_hr_pid" 2>/dev/null || return 1
     _port_ready "$LOOP_PORT"
 }
 
@@ -111,19 +113,34 @@ _service_starting() {
 }
 
 # 点击管理器「操作」只负责打开面板，不能偷偷解除用户主动暂停。
-if [ -f "$HNC_DIR/data/hnc.paused" ]; then
+if [ -e "$HNC_DIR/data/hnc.paused" ] || [ -L "$HNC_DIR/data/hnc.paused" ]; then
     echo "- HNC 已设置暂停。如需恢复，请在管理器 WebUI 点击恢复，或以 root 执行："
     echo "  sh $MODDIR/bin/hnc_control.sh resume"
     exit 0
 fi
 
+case "$MODDIR" in
+    */modules_update/*) echo "- HNC 更新待安装，请重启系统后再打开面板"; exit 1 ;;
+esac
+for marker in "$MODDIR/disable" "$MODDIR/remove"; do
+    if [ -e "$marker" ] || [ -L "$marker" ]; then
+        echo "- HNC 模块未启用，请在管理器确认模块状态"
+        exit 1
+    fi
+done
+
+# 复用服务启动时的 PID 和进程名核对，防止旧 PID 配合无关端口被误判为面板已启动。
+for _proc in "$MODDIR/bin/hnc_proc.sh" "$HNC_DIR/bin/hnc_proc.sh"; do
+    if [ -f "$_proc" ] && [ ! -L "$_proc" ]; then . "$_proc"; break; fi
+done
+
 if ! _httpd_ready; then
     if _service_starting; then
         echo "- HNC: 检测到服务正在启动中，等待 WebUI 就绪..."
-    elif [ -f "$MODDIR/service.sh" ]; then
+    elif [ -f "$MODDIR/service.sh" ] && [ ! -L "$MODDIR/service.sh" ] && [ ! -L "$MODDIR" ]; then
         echo "- HNC: WebUI 守护进程未就绪，正在后台唤醒服务..."
         mkdir -p "$HNC_DIR/logs" 2>/dev/null
-        nohup sh "$MODDIR/service.sh" </dev/null >>"$HNC_DIR/logs/service.log" 2>&1 &
+        HNC_RESUME=1 nohup sh "$MODDIR/service.sh" </dev/null >>"$HNC_DIR/logs/service.log" 2>&1 &
     fi
     if [ -f "$MODDIR/service.sh" ] || _service_starting; then
         # 最多等待 12 秒(24 * 0.5s), 轮询 httpd.pid 存活且 :8444 监听就绪
@@ -139,6 +156,10 @@ if ! _httpd_ready; then
                 _wait_i=$((_wait_i + 2))
             fi
         done
+    fi
+    if ! _httpd_ready; then
+        echo "- HNC 本机面板尚未就绪，请稍后重试，或查看 $HNC_DIR/logs/service.log"
+        exit 1
     fi
 fi
 

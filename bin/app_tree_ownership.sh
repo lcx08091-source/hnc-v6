@@ -289,3 +289,241 @@ tc_app_hotspot_session() {
     fi
     [ -f "$lock" ] && [ -r "$lock" ] && tc_app_read_session "$dir" < "$lock"
 }
+
+# 计算统一用字节/秒，传给 tc 时才转换成 bit/kbit。与 HTTPD 的 appBudget
+# 保持一致。共享保底 512bit 不能先四舍五入成 1kbit 再分三档。
+TC_APP_BUDGET_AWK='
+function ab_b(v, n) { n=bps(v); return n>0 ? int(n/8+0.5) : 0 }
+function ab_hex(s, h,i,n){
+    if(s!~/^[0-9a-fA-F]+$/)return 0
+    for(i=1;i<=length(s);i++){
+        h=index("0123456789abcdef",tolower(substr(s,i,1)))-1
+        n=n*16+h
+    }
+    return n
+}
+# 低于 1 kbit 时固定使用 1600 字节桶；拒绝超出内核 32 位时钟的参数。
+function ab_valid_rate(r, rec,parts,x,y,z){
+    if(r<8)return 0
+    if(r>=125)return 1
+    if(!tick){
+        if((getline rec < "/proc/net/psched")<=0)return 0
+        close("/proc/net/psched")
+        if(split(rec,parts," ")<3)return 0
+        x=ab_hex(parts[1]); y=ab_hex(parts[2]); z=ab_hex(parts[3])
+        if(!x || !y || !z)return 0
+        tick=x/y*z/1000000
+    }
+    return int(1600000000/r)*tick<4294967295
+}
+function ab_min(a,b) { return a<b?a:b }
+function ab_max(a,b) { return a>b?a:b }
+function ab_quant(v) {
+    return v>=125000000 ? int(v/125000)*125000 : v>=125000 ? int(v/125)*125 : int(v)
+}
+function ab_token(v) {
+    return v%125==0 ? sprintf("%.0fkbit",v/125) : sprintf("%.0fbit",v*8)
+}
+function ab_share(r,c,shared,n, per) {
+    if(r<=0 || r>c || n>63) return -1
+    per=ab_quant((shared?c:r)/(n+1))
+    return shared?ab_min(per,16):per
+}
+function ab_rest(r,c,shared,used, v) {
+    v=(shared?c:r)-used
+    return shared?ab_min(64,v):ab_quant(v)
+}
+function ab_tiers(v,out,w1,w2,total) {
+    if(v<24)return 0
+    if(total<1000){w1=50;w2=35;total=100}
+    out[1]=ab_quant(ab_min(v-16,ab_max(8,int(v*w1/total))))
+    out[2]=ab_quant(ab_min(v-out[1]-8,ab_max(8,int(v*w2/total))))
+    out[3]=ab_quant(v-out[1]-out[2])
+    return ab_valid_rate(out[1]) && ab_valid_rate(out[2]) && ab_valid_rate(out[3])
+}
+function ab_read( i) {
+    ar=ac=ap=aq=ab=acb=""
+    for(i=6;i<NF;i++){
+        if($i=="rate")ar=$(i+1)
+        if($i=="ceil")ac=$(i+1)
+        if($i=="prio")ap=$(i+1)
+        if($i=="quantum")aq=$(i+1)
+        if($i=="burst")ab=$(i+1)
+        if($i=="cburst")acb=$(i+1)
+    }
+}
+'
+
+# 低保底的 burst 不能沿用上限桶；cburst 和轮询量仍依据实际可借用上限。
+# 由调用者加载 tc_rate_calc.sh，与设备限速使用相同的参数换算。
+tc_app_term_size() {
+    local values burst cburst q
+    values=$(awk -v r="$1" -v c="$2" "$TC_RATE_AWK$TC_APP_BUDGET_AWK"'BEGIN{
+        r=ab_b(r); c=ab_b(c)
+        if(r>c || !ab_valid_rate(r))exit 1
+        printf "%.6f %.6f %.0f",r/125000,c/125000,r
+    }') || return 1
+    set -- $values
+    cburst=$(hnc_burst_k "$2" compat) && q=$(hnc_quantum "$2") || return 1
+    if [ "$3" -lt 125 ]; then burst=1600b
+    elif [ "$1" = "$2" ]; then burst=$cburst
+    else burst=$(hnc_burst_k "$1" compat) || return 1; fi
+    printf '%s %s %s\n' "$burst" "$cburst" "$q"
+}
+
+# 三档启停只使用未被单应用占用的余量。先读实际应用保底，不能把
+# 未核验的意图算作已经释放的额度。
+tc_app_available() {
+    local dev=$1 cid=$2 classes shared=1 rc=0
+    classes=$(tc_dump_dev class "$dev") || return 1
+    tc_budget_shared "$dev" "$classes" || rc=$?
+    case "$rc" in 0) ;; 1) shared=0 ;; *) return 1 ;; esac
+    printf '%s\n' "$classes" | awk -v p="1:$cid" -v shared="$shared" "$TC_RATE_AWK$TC_APP_BUDGET_AWK"'
+        $1=="class" && $2=="htb" && $4=="parent" {
+            if($3==p && $5=="1:1"){ ab_read(); nr++; r=ab_b(ar); c=ab_b(ac); ceil=ac }
+            if($5==p && $3~/^1:90(0[1-9a-f]|[1-3][0-9a-f])$/){
+                ab_read()
+                if(ab_b(ar)<16 || ab_b(ar)>ab_b(ac) || (shared && ab_b(ar)!=16))bad=1
+                used+=ab_b(ar)
+            }
+        }
+        END{
+            rest=ab_rest(r,c,shared,used)
+            if(bad || nr!=1 || r<=0 || r>c || rest<16 || !ab_valid_rate(rest) || (shared && r!=64))exit 1
+            if(!ab_tiers(rest,t)) {print ceil,ab_token(rest);exit}
+            print ceil,ab_token(rest),ab_token(t[1]),ab_token(t[2]),ab_token(t[3])
+        }'
+}
+
+# 仅为已知二级树制定计划。其它树由外层预算检查计入，不取得修改权。
+# 输出为 parent child oldRate newRate ceil oldBurst newBurst cburst prio quantum。
+tc_app_budget_plan() {
+    local classes=$1 limited=$2 selected=${3:-} detail=${4:-}
+    printf '%s\n' "$detail" --classes-- "$classes" | awk -v shared="$limited" -v only="$selected" "$TC_RATE_AWK$TC_APP_BUDGET_AWK"'
+        $1=="--classes--"{main=1;next}
+        $1=="class" && $2=="htb" && $4=="parent" {
+            id=substr($3,3); p=substr($5,3)
+            if(!main){ab_read(); if(aq~/^[1-9][0-9]*$/)q[id]=aq;next}
+            if($5=="1:1" && $3~/^1:([2-9]|[1-9][0-9]|100)$/){
+                ab_read(); pr[id]=ab_b(ar); pc[id]=ab_b(ac); parents[id]++; next
+            }
+            if($5!~/^1:([2-9]|[1-9][0-9]|100)$/ || (only!="" && only!=p))next
+            ab_read()
+            if($3!~/^1:[a-f0-9]+$/ || seen[id]++ || ab_b(ar)<=0 || ab_b(ac)<ab_b(ar))bad[p]=1
+            child[p,++count[p]]=id
+            rate[id]=ar; ceil[id]=ac; burst[id]=ab; cb[id]=acb; prio[id]=ap
+            if(aq!="")q[id]=aq
+            mid=p==100?1:p+0
+            if(id~/^90(0[1-9a-f]|[1-3][0-9a-f])$/){apps[p]++;app[id]=1}
+            else if(id==sprintf("9e%02x",mid))def[p]=id
+            else {
+                for(t=1;t<=3;t++)if(id==sprintf("%x",40960+mid*4+t))break
+                if(t==4){unknown[p]=1;next}
+                tier[p,t]=id; nt[p]++; ts[p]+=ab_b(ar)
+            }
+        }
+        function valid_size(v){return v~/^[1-9][0-9]*([.][0-9]+)?([kKmMgG][bB]?|[bB])$/}
+        END{
+            for(p in count){
+                if(only=="" && pr[p]!=pc[p] && pr[p]!=64)continue
+                if(!apps[p] && !nt[p] && !(p in def))continue
+                if(bad[p] || unknown[p] || parents[p]!=1 ||
+                   ((p in def) ? (!apps[p] || nt[p]) : nt[p]!=3))exit 1
+                per=ab_share(pr[p],pc[p],shared,apps[p])
+                used=0
+                for(i=1;i<=count[p];i++){
+                    id=child[p,i]
+                    if(!app[id])continue
+                    want[id]=ab_min(per,ab_b(ceil[id]))
+                    if(want[id]<16)exit 1
+                    used+=want[id]
+                }
+                rest=ab_rest(pr[p],pc[p],shared,used)
+                if(rest<16)exit 1
+                if(p in def)want[def[p]]=ab_min(rest,ab_b(ceil[def[p]]))
+                else {
+                    if(!ab_tiers(rest,tiers,ab_b(rate[tier[p,1]]),ab_b(rate[tier[p,2]]),ts[p]))exit 1
+                    keep=(ts[p]==rest)
+                    for(t=1;t<=3;t++)if(ab_b(rate[tier[p,t]])<8)keep=0
+                    for(t=1;t<=3;t++){
+                        id=tier[p,t]
+                        want[id]=keep?ab_b(rate[id]):ab_min(tiers[t],ab_b(ceil[id]))
+                    }
+                }
+                for(i=1;i<=count[p];i++){
+                    id=child[p,i]; old=ab_b(rate[id])
+                    if(!ab_valid_rate(want[id]))exit 1
+                    if(want[id]==old)continue
+                    if(!valid_size(burst[id]) || !valid_size(cb[id]) || prio[id]!~/^[0-7]$/ ||
+                       (q[id]!="" && q[id]!~/^[1-9][0-9]*$/))exit 1
+                    # 降低保底的行先提交。上限桶、调度量与优先级保持不变。
+                    b=want[id]<125 || want[id]*64<ab_b(ceil[id]) ? "1600b" : cb[id]
+                    row=p" "id" "rate[id]" "ab_token(want[id])" "ceil[id]" "burst[id]" "b" "cb[id]" "prio[id]" "(q[id]!=""?q[id]:"-")
+                    if(want[id]<old)print row
+                    else raise[++k]=row
+                }
+            }
+            for(i=1;i<=k;i++)print raise[i]
+        }'
+}
+
+tc_app_term_matches() {
+    local line
+    line=$(tc_class_line "$1" "$4") || return 1
+    printf '%s\n' "$line" | awk -v p="1:$3" -v h="1:$4" -v r="$5" -v c="$6" -v pr="$7" "$TC_RATE_AWK$TC_APP_BUDGET_AWK"'
+        $1=="class" && $2=="htb" && $3==h && $4=="parent" && $5==p {ab_read();n++}
+        END{exit !(n==1 && bps(ar)==bps(r) && bps(ac)==bps(c) && ap!="" && ap==pr)}' &&
+        tc_ifindex "$1" "$2"
+}
+
+tc_set_app_term() {
+    local dev=$1 idx=$2 p=$3 child=$4 r=$5 c=$6 b=$7 cb=$8 pr=$9 q=${10}
+    set -- class change dev "$dev" parent "1:$p" classid "1:$child" htb rate "$r" ceil "$c" burst "$b" cburst "$cb" prio "$pr"
+    [ "$q" = - ] || set -- "$@" quantum "$q"
+    tc_ifindex "$dev" "$idx" && tc_lock_verify && tc "$@"
+}
+
+tc_restore_app_budget() {
+    local dev idx p child old new ceil ob nb cb pr q rc=0
+    while read -r dev idx p child old new ceil ob nb cb pr q; do
+        [ -n "$dev" ] || continue
+        if tc_app_term_matches "$dev" "$idx" "$p" "$child" "$old" "$ceil" "$pr"; then continue; fi
+        tc_app_tree_owned "$dev" "$p" &&
+            tc_app_term_matches "$dev" "$idx" "$p" "$child" "$new" "$ceil" "$pr" &&
+            tc_set_app_term "$dev" "$idx" "$p" "$child" "$old" "$ceil" "$ob" "$cb" "$pr" "$q" &&
+            tc_app_term_matches "$dev" "$idx" "$p" "$child" "$old" "$ceil" "$pr" || rc=1
+    done <<APP_REVERSE
+$1
+APP_REVERSE
+    return "$rc"
+}
+
+# 在同一把 tc_action.lock 内应用计划。跨方向失败由外层恢复 GS_APP_ROLLBACK。
+tc_sync_app_budget() {
+    local dev=$1 idx=$2 classes=$3 limited=$4 selected=${5:-} detail plan leaves parents
+    local p child old new ceil ob nb cb pr q reverse="" rc=0
+    case "$classes" in *"class htb 1:90"*|*"class htb 1:9e"*|*"class htb 1:a"*) ;; *) return 0 ;; esac
+    detail=$(tc -d class show dev "$dev" 2>/dev/null) || detail=""
+    plan=$(tc_app_budget_plan "$classes" "$limited" "$selected" "$detail") || return 1
+    [ -n "$plan" ] || return 0
+    [ "$dev" != ifb0 ] && tc_ifindex "$dev" "$idx" && tc_lock_verify || return 1
+    leaves=$(tc_dump_dev qdisc "$dev") || return 1
+    parents=$(printf '%s\n' "$plan" | awk '!seen[$1]++ {print $1}') || return 1
+    for p in $parents; do
+        tc_app_tree_snapshot_from_dump "$dev" "$p" "" "$idx" "$classes" "$leaves" >/dev/null || return 1
+    done
+    while read -r p child old new ceil ob nb cb pr q; do
+        if ! tc_app_term_matches "$dev" "$idx" "$p" "$child" "$old" "$ceil" "$pr"; then rc=1; break; fi
+        reverse="$dev $idx $p $child $old $new $ceil $ob $nb $cb $pr $q
+$reverse"
+        if ! tc_set_app_term "$dev" "$idx" "$p" "$child" "$new" "$ceil" "$nb" "$cb" "$pr" "$q" ||
+           ! tc_app_term_matches "$dev" "$idx" "$p" "$child" "$new" "$ceil" "$pr"; then rc=1; break; fi
+    done <<APP_PLAN
+$plan
+APP_PLAN
+    if [ "$rc" != 0 ]; then
+        tc_restore_app_budget "$reverse" || GS_APP_ROLLBACK="$reverse${GS_APP_ROLLBACK:-}"
+        return 1
+    fi
+    GS_APP_ROLLBACK="$reverse${GS_APP_ROLLBACK:-}"
+}

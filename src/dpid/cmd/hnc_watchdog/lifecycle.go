@@ -184,6 +184,11 @@ func reapDaemon(cmd *exec.Cmd, pidFile string) {
 			clearOwnedPID(pidFile, cmd.Process.Pid)
 		}
 		delete(spawnedProcs, pidFile)
+		// 只为本次仍在跟踪的退出唤醒巡检，沿用事件合并和各服务的重启冷却。
+		// 服务交接、停机以及已被新实例替代的旧进程均不能触发恢复。
+		if !watchdogShouldStop() {
+			wakeMain()
+		}
 	}
 	spawnedProcsMu.Unlock()
 	forgetProtectedPID(cmd.Process.Pid)

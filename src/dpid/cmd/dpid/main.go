@@ -1031,14 +1031,28 @@ func main() {
 		var (
 			samplerCancel context.CancelFunc
 			samplerDone   chan struct{}
-			statusTicker  *time.Ticker
-			statusTick    <-chan time.Time
+			sampled       <-chan struct{}
+			lastPublish   time.Time
 		)
+		canSample := func() bool {
+			if !selfCaptureOn.Load() {
+				return false
+			}
+			if output.ControlFlagEnabled(selfAttribFlag) {
+				return true
+			}
+			// 丢失停采通知时也先跳过本轮，再唤醒开关复核。
+			select {
+			case wakeSelfCh <- struct{}{}:
+			default:
+			}
+			return false
+		}
 		reconcileSampler := func(standby bool) {
 			if standby {
 				if samplerCancel != nil {
-					statusTicker.Stop()
-					statusTick = nil
+					sampled = nil
+					lastPublish = time.Time{}
 					samplerCancel()
 					<-samplerDone
 					samplerCancel = nil
@@ -1047,15 +1061,16 @@ func main() {
 				return
 			}
 			if samplerCancel == nil {
-				statusTicker = time.NewTicker(5 * time.Second)
-				statusTick = statusTicker.C
+				// 每次启用都换通知通道，旧采样的完成信号不能跨代。
+				ready := make(chan struct{}, 1)
+				sampled = ready
 				sctx, scancel := context.WithCancel(ctx)
 				done := make(chan struct{})
 				samplerCancel = scancel
 				samplerDone = done
 				go func() {
 					defer close(done)
-					selfAttrib.RunSampler(sctx, func() bool { return selfCaptureOn.Load() })
+					selfAttrib.RunSamplerNotify(sctx, canSample, ready)
 				}()
 			}
 		}
@@ -1080,12 +1095,15 @@ func main() {
 			wasExplicit = explicit
 			reconcileSampler(!captureOn)
 			if doSnapshot || changed {
-				sw.SetSelf(selfAttrib.Snapshot())
+				state := selfAttrib.Snapshot()
+				if ctx.Err() == nil {
+					sw.SetSelf(state)
+				}
 			}
 		}
 
 		step(true)
-		for {
+		for ctx.Err() == nil {
 			select {
 			case <-ctx.Done():
 				return
@@ -1093,11 +1111,23 @@ func main() {
 				step(false)
 			case <-selfStatusCh:
 				step(true)
+				if ctx.Err() != nil {
+					return
+				}
 				if err := sw.Flush(); err != nil {
 					log.Printf("WARN: publish self capture change: %v", err)
 				}
-			case <-statusTick:
+			case <-sampled:
+				// 等 UID 表提交完成再取快照，避免两个独立的同周期定时器总读到上一轮。
 				step(true)
+				now := time.Now()
+				if ctx.Err() != nil || !selfCaptureOn.Load() || !selfPublishDue(actReader.Get(), lastPublish, now) {
+					continue
+				}
+				lastPublish = now
+				if err := sw.FlushSelfIfIdle(now); err != nil {
+					log.Printf("WARN: publish self sample: %v", err)
+				}
 			}
 		}
 	}()
@@ -1872,6 +1902,12 @@ func sleepOrWake(ctx context.Context, d time.Duration, wakeCh <-chan struct{}) (
 	case <-t.C:
 		return true, false
 	}
+}
+
+// 只为活跃界面补发本机采样。工作台的立即采样请求也会走这里，合并密集通知。
+// 正常采样间隔为 5 秒，允许调度抖动，避免隔轮才发布。
+func selfPublishDue(s activity.Snapshot, last, now time.Time) bool {
+	return s.OK && s.WebUI && !s.Quiet && (last.IsZero() || now.Sub(last) >= output.SelfAttribInterval-time.Second)
 }
 
 func ipAppMapFlushEvery(s activity.Snapshot) time.Duration {

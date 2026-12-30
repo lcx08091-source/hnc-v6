@@ -6,6 +6,10 @@
   }
   function group(body) { return body ? '<div class="btns">' + body + '</div>' : ''; }
   function note(text) { return text ? '<div class="note">' + esc(text) + '</div>' : ''; }
+  function trialImpact(op) {
+    return op === 'disable_nr' ? '仅暂停 5G，保留 4G 和其他制式。' :
+      '保留 4G 和其他制式。不能保证接入 5G。';
+  }
   function validSlot(n) { return n === 1 || n === 2; }
   function card(n) { return validSlot(n) ? '卡 ' + n : '上网卡未确认'; }
   // The endpoint deliberately omits SIM identity. Compare only per-slot
@@ -317,7 +321,7 @@
       box.innerHTML += note('本次未获得与制式匹配的频段偏好。');
       return box;
     }
-    box.innerHTML += note('仅在本页比较，不更改网络。要实际试用，请回到上方按卡选择。') +
+    box.innerHTML += note('仅在本页比较，不更改网络。预览不代表支持试用，具体以本机按卡核对结果为准。') +
       '<select class="selbox" aria-label="预览订阅和制式">' + options + '</select><div class="radio-bands"></div>' +
       '<div class="note" role="status"></div><button type="button" class="linkish">重置预览</button>';
     var select = box.querySelector('select'), grid = box.querySelector('.radio-bands'), info = box.querySelector('[role="status"]');
@@ -1395,7 +1399,7 @@
         choice = v;
         pending = v.nr ? 'disable_nr' : 'allow_nr';
         prompt.innerHTML = '<strong>' + card(v.slot) + ' · ' + (v.nr ? '试用 4G' : '允许 5G') + '</strong>' +
-          note((v.nr ? '仅暂停 5G，保留 4G 和其他制式。' : '仅允许 5G，不能保证接入 5G。') +
+          note(trialImpact(pending) +
             '可能短暂断网。60 秒内未保留将自动尝试恢复，请勿换卡或同时修改设置。') +
           group(button('cancel', '取消') + button('confirm', '确认试用', true));
         $('#radio-confirm').scrollIntoView({ block: 'nearest' });
@@ -1412,7 +1416,8 @@
         pending = op;
         prompt.innerHTML = note(card(preference.slot) + ' · ' + actions[op] +
           (op === 'verify_nr' ? '可能短暂断网。30 秒后尝试恢复原偏好，无法保留。' :
-            op === 'keep' ? '后不再自动恢复。' : op === 'restore' ? '可能短暂断网。' : '可能使热点短暂断网，60 秒内未保留将尝试恢复。')) +
+            op === 'keep' ? '后不再自动恢复。' : op === 'restore' ? '可能短暂断网。' :
+              '。' + trialImpact(op) + '可能使热点短暂断网，60 秒内未保留将尝试恢复。')) +
           group(button('cancel', '取消') + button('confirm', '确认' + actions[op], true));
         $('#radio-confirm').scrollIntoView({ block: 'nearest' });
       } else if (['assess', 'quality', 'state', 'settings', 'check', 'capabilities', 'modem'].indexOf(op) >= 0) send(op);

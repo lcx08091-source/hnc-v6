@@ -674,7 +674,7 @@ function barTip(col) {
 var MODE_T = { ok: 'AF_PACKET 旁路抓包', af_packet: 'AF_PACKET 旁路抓包', conntrack: 'conntrack 连接表旁路', waiting: '等待热点拉起', rebinding: '重新绑定网卡中', unavailable: '抓包不可用', blind: '盲区（硬件旁路或受限）' };
 function dpiProbeKey() {
   var hs = S.hotspot || {};
-  return [api.writeGen, hs.active, hs.iface, hs.ip].join('|');
+  return [api.writeGen, S.dpiSession, S.hotspotRev, hs.active, hs.iface, hs.ip].join('|');
 }
 function currentDpiProbe() {
   var key = dpiProbeKey();
@@ -709,7 +709,10 @@ function loadDpi(full, force) {
   if (full) {
     ps.push(loadDpiProbe(force));
     ps.push(loadDpiHist(S.dpiDays, force)); ps.push(loadAppUsage(S.dpiDays, force)); ps.push(loadDpiUnk(S.dpiDays, force));
-    if (KSU || S.procHealthOk !== false) ps.push(loadProcHealth());
+    // /proc 扫描只跟完整刷新。临时失败退避，手动刷新和新连接可立即重试。
+    if (KSU || S.procHealthOk !== false || (S.procRetryAt && (force || S.procSession !== S.dpiSession || Date.now() >= S.procRetryAt))) {
+      ps.push(loadProcHealth());
+    }
     ps.push(loadDisc());
     ps.push(loadSelfStudio());
   }
@@ -744,11 +747,19 @@ function rebindDpi(btn) {
 }
 function loadProcHealth() {
   var session = S.dpiSession;
-  return api.get('/api/proc_health', null, { timeout: 9000 }).then(function (r) {
-    if (session === S.dpiSession) { S.proc = r; S.procHealthOk = true; }
-  }).catch(function () {
-    if (session === S.dpiSession) { S.proc = null; S.procHealthOk = false; }
-  });
+  if (S.procRead && S.procRead.session === session) return S.procRead.promise;
+  var slot = S.procRead = { session: session };
+  function finish(r) {
+    if (slot !== S.procRead) return;
+    S.procRead = null;
+    if (session !== S.dpiSession) return;
+    S.procSession = session;
+    S.procHealthOk = !!r && r.ok !== false && typeof r.status === 'string' && !!r.status.trim();
+    S.proc = S.procHealthOk ? r : null;
+    S.procRetryAt = S.procHealthOk ? 0 : Date.now() + 30000;
+  }
+  slot.promise = api.get('/api/proc_health', null, { timeout: 9000 }).then(finish, function () { finish(null); });
+  return slot.promise;
 }
 var HIST_COLORS_CYBER = ['#38BDF8', '#F59E0B', '#34D399', '#A78BFA', '#FB7185', '#2DD4BF', '#60A5FA', '#FBBF24'];
 function activeHistColors() {
@@ -761,24 +772,45 @@ function hsMonthRankHtml() {
   if (!um) return '<div class="note">加载设备月度用量中…</div>';
   var partial = S.usage.data_status === 'partial', keys = Object.keys(um);
   var note = partial ? '<div class="note warn">本期仅显示已读取的部分用量，暂不计算占比。</div>' : '';
-  var all = keys.map(function (mac) {
-    var u = um[mac] || {}, d = devBy(mac);
-    return { mac: mac, name: d ? d.name : mac, online: !!(d && d.online), v: num(u.rx) + num(u.tx), rx: num(u.rx), tx: num(u.tx) };
-  }).filter(function (x) { return x.v > 0; }).sort(function (a, b) { return b.v - a.v; });
-  var list = all.slice(0, 8);
-  if (!list.length) {
-    if (partial) return '<div class="note warn">本期记录不完整，暂无可列出的设备用量。</div>';
-    return '<div class="note">' + (keys.length && S.usage.data_status === 'ok' ? '本计费周期已记录设备用量合计 0 B' : '本计费周期暂无热点设备流量记录') + '</div>';
+  var real = [], simulated = [], realSeen = false;
+  keys.forEach(function (mac) {
+    var u = um[mac] || {}, sim = u.sim === true, v = num(u.rx) + num(u.tx);
+    if (!sim) realSeen = true;
+    if (v <= 0) return;
+    // 模拟标记以本期账单为准。名单可能尚未到达，不能据此推断离线。
+    var d = devBy(mac);
+    if (d && (d.sim === true) !== sim) d = null;
+    var known = d && !S.devicesStale && typeof d.online === 'boolean' &&
+      (sim || !S.live || S.live.hotspot_state_available !== false);
+    (sim ? simulated : real).push({ mac: mac, name: d && d.name || mac, online: known ? d.online : null, v: v });
+  });
+  function bars(list) {
+    list.sort(function (a, b) { return b.v - a.v; });
+    var mx = list[0].v, tot = sum(list, function (x) { return x.v; }), pal = activeHistColors();
+    return list.slice(0, 8).map(function (x, i) {
+      var known = x.online !== null;
+      var tag = known ? 'button' : 'div';
+      var link = known ? ' type="button" data-jump-mac="' + esc(x.mac) + '" title="' + (x.online ? '当前在线 · 点击定位到该设备' : '当前离线 · 点击定位到历史记录') + '"' : ' style="cursor:default"';
+      return '<' + tag + link + ' class="hbar hbar-btn' + (known ? ' press' : '') + (x.online === false ? ' is-offline' : '') + '" data-mkey="hmr:' + esc(x.mac) + '">' +
+        '<span class="n"><em class="rk-idx">0' + (i + 1) + '</em>' +
+          (known ? '<i class="rk-dot ' + (x.online ? 'on' : 'off') + '" aria-hidden="true"></i>' : '') +
+          '<span class="rk-nm">' + esc(x.name) + '</span></span>' +
+        '<span><i class="b" style="display:block;width:' + Math.max(2, x.v / mx * 100).toFixed(1) + '%;background:' + pal[i % pal.length] + '"></i></span>' +
+        '<span class="v">' + bytes(x.v) + (partial ? '' : ' · ' + Math.round(x.v / tot * 100) + '%') +
+          (known ? '' : '<small>在线状态未知</small>') + '</span>' +
+      '</' + tag + '>';
+    }).join('');
   }
-  var mx = list[0].v || 1, tot = sum(all, function (x) { return x.v; }) || 1, pal = activeHistColors();
-  return note + list.map(function (x, i) {
-    var rk = (i < 9 ? '0' : '') + (i + 1);
-    return '<button type="button" class="hbar hbar-btn press' + (x.online ? '' : ' is-offline') + '" data-mkey="hmr:' + esc(x.mac) + '" data-jump-mac="' + esc(x.mac) + '" title="' + (x.online ? '当前在线 · 点击定位到该设备' : '当前离线 · 点击定位到历史记录') + '">' +
-      '<span class="n"><em class="rk-idx">' + rk + '</em><i class="rk-dot ' + (x.online ? 'on' : 'off') + '" aria-hidden="true"></i><span class="rk-nm">' + esc(x.name) + '</span></span>' +
-      '<span><i class="b" style="display:block;width:' + Math.max(2, x.v / mx * 100).toFixed(1) + '%;background:' + pal[i % 8] + '"></i></span>' +
-      '<span class="v">' + bytes(x.v) + (partial ? '' : ' · ' + Math.round(x.v / tot * 100) + '%') + '</span>' +
-    '</button>';
-  }).join('');
+  if (!real.length) {
+    if (partial && !simulated.length) return '<div class="note warn">本期记录不完整，暂无可列出的设备用量。</div>';
+    note += partial ? '<div class="note">暂无可列出的真实设备用量。</div>' :
+      '<div class="note">' + (realSeen && S.usage.data_status === 'ok' ? '本计费周期已记录真实设备用量合计 0 B' : '本计费周期暂无真实热点设备流量记录') + '</div>';
+  } else {
+    if (simulated.length) note += '<div class="note">真实热点设备</div>';
+    note += bars(real);
+  }
+  if (simulated.length) note += '<div class="note">模拟设备 · 估算预览' + (partial ? '' : '（独立计算占比）') + '</div>' + bars(simulated);
+  return note;
 }
 
 function dpiMethodsHtml() {
@@ -876,10 +908,21 @@ function isNonApProbeIface(s) {
   var v = String(s || '').trim();
   return !v || /^(vgate\d*|veth\w*|tun\d*|Meta|lo|dummy\d*|sit\d*|ip6tnl\d*|rmnet\w*|ccmni\w*)$/i.test(v);
 }
-function dpiL2ProbeRow(pr) {
-  var read = pr && pr.conntrack_readable;
-  return stRow('L2 · 内核连接表', typeof read !== 'boolean' ? '未上报' : read ? '启动时可读' : '启动时不可读',
-    read === false ? 'warn' : '', '采集服务启动时的探测结果，当前可见性可能变化');
+function dpiL2ProbeRow(pr, state) {
+  var read = pr && pr.conntrack_readable, title = 'L2 · 内核连接表';
+  var boot = typeof read !== 'boolean' ? '启动探测未上报' : read ? '启动时可读' : '启动时不可读';
+  var hs = S.hotspot || {};
+  // 连接表随独立的状态快照更新。不能把启动时探测当成当前可读，也不能把缺样当成空表。
+  if (state && hs.active === true && (!S.live || S.live.hotspot_state_available !== false) &&
+      S.dpiHotspotRev === S.hotspotRev && state.hotspot_evidence_ready === true &&
+      (!hs.iface || !state.interface || hs.iface === state.interface) && typeof state.conntrack_readable === 'boolean') {
+    var n = state.conntrack_flows;
+    if (state.conntrack_available === true && state.conntrack_readable && Number.isSafeInteger(n) && n >= 0) {
+      return stRow(title, '近期可读 · 热点 ' + n + ' 条', 'ok', boot);
+    }
+    return stRow(title, '近期未确认可读', 'warn', boot);
+  }
+  return stRow(title, boot, read === false ? 'warn' : '', '暂缺当前热点的有效连接表样本');
 }
 function dpiL3ProbeRow(pr, hsStandby) {
   var status = offloadPresentation(), title = 'L3 · 热点转发路径观测';
@@ -992,23 +1035,31 @@ function paintDpi(observationOnly) {
   var stSlot = $('#dpi-studio-slot');
   if (stSlot && typeof selfStudioCardHtml === 'function') { morph(stSlot, selfStudioCardHtml()); placeSegs(stSlot); }
   // 状态
-  var p = S.proc;
+  var p = S.proc, counts = p && p.counts;
+  var summary = counts ? [['dpid', 'hnc_dpid'], ['httpd', 'hnc_httpd'], ['hotspotd', 'hotspotd'],
+    ['watchdog', 'watchdog_main'], ['launcher', 'dpid_guard_main']].map(function (entry) {
+      var n = counts[entry[1]];
+      return entry[0] + ' ' + (Number.isSafeInteger(n) && n >= 0 ? n : '—');
+    }).join(' · ') : '';
+  var procRow = p ? stRow('进程健康', esc(p.status || '—'), /^(ok|healthy)$/i.test(p.status) ? 'ok' : 'warn',
+    [esc(p.detail || ''), summary].filter(Boolean).join(' · ')) :
+    S.procHealthOk === false && S.procSession === S.dpiSession ? stRow('进程健康', '暂不可读', 'warn', '可点刷新重试') : '';
   var rebindRow = !hsStandby && obs.status !== 'disabled' && (dpiAlive || S.hotspot.active === true) ?
     stRow('重新绑定', st && Number.isFinite(st.rebind_count) ? st.rebind_count + ' 次' : '未上报', '',
       '<button class="linkish" data-act="dpi-rebind">立即重新绑定</button>') : '';
   morph($('#dpi-status'), !dpiAlive ? stRow('热点 DPI 采集', esc(obs.label), badge[1] === 'b-warn' ? 'warn' : '', esc(obs.reason)) + rebindRow +
-    (p ? stRow('进程健康', esc(p.status || '—'), /^(ok|healthy)$/i.test(p.status) ? 'ok' : 'warn', p.counts ? 'dpid ' + num(p.counts.hnc_dpid) + ' · httpd ' + num(p.counts.hnc_httpd) + ' · hotspotd ' + num(p.counts.hotspotd) + ' · watchdog ' + num(p.counts.watchdog_main) + ' · launcher ' + num(p.counts.dpid_guard_main) : esc(p.detail || '')) : '') :
+    procRow :
     stRow('健康度', esc(health), ok ? 'ok' : 'warn') + stRow('规则库', fmtDpiRuleVersionHtml(st.l3_rule_version, st.dfp_enabled), '') +
     stRow('识别覆盖', ur && ur.total_bytes ? Math.round((1 - num(ur.ratio)) * 100) + '%' : '—', '', ur && ur.total_bytes ? '已识别 ' + bytes(ur.identified_bytes) + ' / ' + bytes(ur.total_bytes) : '按字节') +
     stRow('去重域名', num(st.unique_sni) + ' SNI · ' + num(st.unique_hostnames) + ' 主机名 · ' + num(st.unique_ja4) + ' 种指纹', '') +
     (st.evidence_summary && st.evidence_summary.total ? stRow('识别依据统计', num(st.evidence_summary.total) + ' 条', '', Object.keys(st.evidence_summary.by_source || {}).map(function (k) { var zh = { sni: 'TLS域名', dns: 'DNS解析', cname: 'CNAME链', quic: 'QUIC 线索', ja4: '协议指纹', fp: '学习指纹', burst: '并发关联', proto: '流量形态', ip: '已知IP' }[k] || k; return esc(zh) + ' ' + esc(st.evidence_summary.by_source[k]); }).join(' · ')) : '') +
     rebindRow +
-    (p ? stRow('进程健康', esc(p.status || '—'), /^(ok|healthy)$/i.test(p.status) ? 'ok' : 'warn', p.counts ? 'dpid ' + num(p.counts.hnc_dpid) + ' · httpd ' + num(p.counts.hnc_httpd) + ' · hotspotd ' + num(p.counts.hotspotd) + ' · watchdog ' + num(p.counts.watchdog_main) + ' · launcher ' + num(p.counts.dpid_guard_main) : esc(p.detail || '')) : ''));
+    procRow);
   // 五层抓包与流量感知矩阵探测
   var l4St = selfAttribution();
   morph($('#dpi-probe'),
     stRow('L1 · AF_PACKET 采集', esc(obs.label), dpiAlive ? 'ok' : badge[1] === 'b-warn' ? 'warn' : '', esc(obs.reason)) +
-    dpiL2ProbeRow(pr) +
+    dpiL2ProbeRow(pr, obs.usable ? r.state : null) +
     dpiL3ProbeRow(pr, hsStandby) +
     stRow('L4 · 本机 UID 归因', l4St.label, l4St.complete ? 'ok' : l4St.status === 'disabled' ? '' : 'warn', esc(l4St.note)) +
     stRow('L5 · 被动终端画像', !dpiAlive ? esc(obs.label) : st.dfp_enabled === true ? '已配置' : '基础模式', '',

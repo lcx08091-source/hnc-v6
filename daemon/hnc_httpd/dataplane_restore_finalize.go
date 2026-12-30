@@ -74,8 +74,9 @@ func finalizeDataplaneRestore(s *server, hncDir, iface string, restoreIfindex in
 	res.RootActive = snap.EffectiveDownKbps > 0 || snap.EffectiveUpKbps > 0
 
 	// 3) 读回核验根类 1:1: 读回不一致是错误; 读不回来只标记「未核验」, 不等于失败。
-	if res.RootApplied {
-		mm, unavail := verifyRootShaperReadback(res.Iface, curIdx, snap)
+	verifyRoot := func() {
+		res.RootVerified, res.RootVerifyUnavailable = false, false
+		mm, unavail := verifyRootShaperReadbackInDir(hncDir, res.Iface, curIdx, snap)
 		switch {
 		case mm != nil:
 			res.RootErr = mm.Error()
@@ -85,6 +86,10 @@ func finalizeDataplaneRestore(s *server, hncDir, iface string, restoreIfindex in
 		default:
 			res.RootVerified = true
 		}
+	}
+
+	if res.RootApplied {
+		verifyRoot()
 	}
 
 	// 4) 按依赖重放活跃策略: VectorExpress 依赖根速率, 必须放在根速率之后。
@@ -119,6 +124,10 @@ func finalizeDataplaneRestore(s *server, hncDir, iface string, restoreIfindex in
 		}
 	}
 
+	// 护航重放会写 1:8010 和 1:9999，需要复核重放后的整树保底。
+	if res.RootApplied && res.RootErr == "" && expActive {
+		verifyRoot()
+	}
 	if current, err := resolveIfaceIndexForRestore(res.Iface); err != nil || current != curIdx {
 		res.IfindexChanged = true
 		res.RootVerified, res.ExpressVerified = false, false
@@ -126,6 +135,10 @@ func finalizeDataplaneRestore(s *server, hncDir, iface string, restoreIfindex in
 	}
 	// 5) 汇总: 只有全部已下发且已核验才算「已核验」; 读不回来时只算「已下发」。
 	switch {
+	case len(res.Errors) == 0 && snap.upDeferred:
+		res.OK = true
+		res.Status = actionStatusPartial
+		res.Detail = "仅下行已下发，上行目标已保留，等待上传整形能力恢复"
 	case len(res.Errors) == 0 && res.RootVerified && res.ExpressVerified:
 		res.OK = true
 		res.Status = actionStatusVerified
@@ -153,10 +166,37 @@ func finalizeDataplaneRestore(s *server, hncDir, iface string, restoreIfindex in
 // 返回 (不一致错误, 是否读不回来): 读回不一致必须报错; 读不回来只是无法核验。
 // 未启用根整形时不允许残留旧限速(恢复可能把静态上限写回去)。
 func verifyRootShaperReadback(iface string, ifidx int, snap ArbiterSnapshot) (error, bool) {
+	return verifyRootShaperReadbackInDir(*flagHNCDir, iface, ifidx, snap)
+}
+
+func verifyRootShaperReadbackInDir(dir, iface string, ifidx int, snap ArbiterSnapshot) (error, bool) {
 	var errs []string
 	unavailable := false
 	profile := globalShaperProfile{precise: snap.rootPrecise}
-	check := func(name string, idx, kbps int) {
+	scope := snap.rootScope
+	if !scope.recorded {
+		scope = captureShaperScope(dir, iface, ifidx, snap.EffectiveDownKbps, snap.EffectiveUpKbps)
+	}
+	if scope.down.idx == 0 && scope.up.idx == 0 && snap.EffectiveDownKbps <= 0 && snap.EffectiveUpKbps <= 0 {
+		return nil, true
+	}
+	changed := false
+	check := func(dev, name string, side rootShaperSide, idx, kbps int) {
+		if side.idx == 0 && kbps <= 0 {
+			return
+		}
+		if idx <= 0 {
+			unavailable = true
+			return
+		}
+		if side.idx > 0 && side.idx != idx ||
+			side.owned && !getDPTierHooks().ownedRoot(dir, dev, idx) ||
+			!side.owned && kbps <= 0 && !shaperResetMarker(dir, dev, idx) {
+			// 用户动作不得在接口已被其他模块接手后自动执行第二次写入。
+			changed = true
+			errs = append(errs, name+" 接口代次或根归属已改变")
+			return
+		}
 		classes, err := nlDumpClassesForRuleFn(idx)
 		st, ok := classes["1:1"]
 		if err == nil && !ok && kbps > 0 {
@@ -169,6 +209,10 @@ func verifyRootShaperReadback(iface string, ifidx int, snap ArbiterSnapshot) (er
 		}
 		want := kbpsToBytesPerSec(kbps)
 		if kbps <= 0 {
+			if err := verifyHTBTree(dir, -1, idx, classes, 0); err != nil {
+				errs = append(errs, fmt.Sprintf("%s %v", name, err))
+				return
+			}
 			want = DefaultHTBRootRateBps
 			if st.RateBps < want && !limitRateMatch(st.RateBps, want) || st.CeilBps < want && !limitRateMatch(st.CeilBps, want) {
 				errs = append(errs, fmt.Sprintf("%s 1:1 仍残留限速 rate=%d ceil=%d B/s", name, st.RateBps, st.CeilBps))
@@ -182,20 +226,32 @@ func verifyRootShaperReadback(iface string, ifidx int, snap ArbiterSnapshot) (er
 			errs = append(errs, fmt.Sprintf("%s 1:1 rate=%d ceil=%d want=%d", name, st.RateBps, st.CeilBps, want))
 			return
 		}
+		if kbps > 0 {
+			if err := verifyHTBTree(dir, -1, idx, classes, st.CeilBps); err != nil {
+				errs = append(errs, fmt.Sprintf("%s %v", name, err))
+				return
+			}
+		}
 		if st.Buffer == 0 || st.CBuffer == 0 {
 			unavailable = true
 		} else if !profile.matchesBurst(st, want) {
 			errs = append(errs, fmt.Sprintf("%s 1:1 突发量不匹配，buffer=%d cbuffer=%d 刻度，目标 %d 字节", name, st.Buffer, st.CBuffer, profile.burst(want)))
 		}
 	}
-	check(iface+" 下行", ifidx, snap.EffectiveDownKbps)
-	if idx, err := resolveIfaceIndexForRestore("ifb0"); err == nil && idx > 0 {
-		check("ifb0 上行", idx, snap.EffectiveUpKbps)
-	} else if snap.EffectiveUpKbps > 0 {
-		unavailable = true
+	check(iface, iface+" 下行", scope.down, ifidx, snap.EffectiveDownKbps)
+	if !snap.upDeferred && (scope.up.idx != 0 || snap.EffectiveUpKbps > 0) {
+		idx, err := resolveIfaceIndexForRestore("ifb0")
+		if err != nil {
+			idx = 0
+		}
+		check("ifb0", "ifb0 上行", scope.up, idx, snap.EffectiveUpKbps)
 	}
 	if len(errs) > 0 {
-		return errors.New(strings.Join(errs, "; ")), unavailable
+		err := errors.New(strings.Join(errs, "; "))
+		if changed {
+			err = errors.Join(errHTBIncompleteRollback, err)
+		}
+		return err, unavailable
 	}
 	return nil, unavailable
 }

@@ -211,12 +211,15 @@ class Sandbox:
         return pid
 
     def api(self, path, action=None):
+        return self.api_response(path, action)[1]
+
+    def api_response(self, path, action=None):
         request = urllib.request.Request("http://127.0.0.1:8444/api/" + path,
             data=json.dumps(action).encode() if action else None,
             headers={"X-HNC-Local-Admin": self.secret, "X-HNC-CSRF": "1",
                      "Content-Type": "application/json"})
         with urllib.request.urlopen(request, timeout=40 if action else 4) as response:
-            return json.load(response)
+            return response.status, json.load(response)
 
     def action(self, name, **params):
         result = self.api("action", {"action": name, "params": params})
@@ -226,7 +229,7 @@ class Sandbox:
         require(result.get("ok") is True, f"{name} 失败 {result}")
         return result
 
-    def limit(self, rate):
+    def limit(self, rate, *, shared=False):
         value = f"{rate}mbit"
         result = self.action("rule_set", mac=self.mac, rate_down=value, rate_up=value)
         require(result.get("status") == "applied" and
@@ -234,7 +237,10 @@ class Sandbox:
         for iface in ("wlan2", "ifb0"):
             classes = call("tc", "-s", "class", "show", "dev", iface)
             (OUT / f"{rate}-{iface}.txt").write_text(classes + "\n")
-            require(re.search(rf"rate {rate}Mbit\b", classes), f"{iface} 无目标限速 {classes}")
+            floor = "512bit" if shared else f"{rate}Mbit"
+            require(re.search(rf"^class htb 1:(?!9999\b)[0-9a-f]+ parent 1:1 .*"
+                              rf"rate {floor} ceil {rate}Mbit\b", classes, re.M),
+                    f"{iface} 设备保底或上限与目标不符 {classes}")
 
     def start_tls(self):
         call("openssl", "req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",

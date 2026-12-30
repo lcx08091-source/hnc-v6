@@ -918,28 +918,31 @@ func (b *Bulkhead) Health() BulkheadHealth {
 // ─── WorldSnapshot 无锁 RCU 原子快照与 CoreHub 中枢 ──────────────────
 
 type VectorLiveSummary struct {
-	DevicesAvailable    bool           `json:"devices_available"`
-	RulesAvailable      bool           `json:"rules_available"`
-	HotspotActive       bool           `json:"hotspot_active"`
-	Iface               string         `json:"iface"`
-	HotspotIface        string         `json:"hotspot_iface"`
-	HotspotIP           string         `json:"hotspot_ip"`
-	IfaceMethod         string         `json:"iface_method,omitempty"`
-	USBTether           []string       `json:"usb_tether,omitempty"`
-	BTTether            []string       `json:"bt_tether,omitempty"`
-	Online              int            `json:"online"`
-	Total               int            `json:"total"`
-	HotspotFlows        int            `json:"hotspot_flows"`
-	HostFlows           int            `json:"host_flows"`
-	RxBps               int64          `json:"rx_bps"`
-	TxBps               int64          `json:"tx_bps"`
-	Sim                 bool           `json:"sim,omitempty"`
-	Signal              any            `json:"signal,omitempty"`
-	Autorate            any            `json:"autorate,omitempty"`
-	ThrottleSources     []string       `json:"throttle_sources"`
-	ActiveLimiterReason string         `json:"active_limiter_reason"`
-	ActivityLevel       string         `json:"activity_level,omitempty"`
-	Devices             []VectorDevice `json:"devices"`
+	DevicesAvailable      bool           `json:"devices_available"`
+	RulesAvailable        bool           `json:"rules_available"`
+	HotspotActive         bool           `json:"hotspot_active"`
+	HotspotStateAvailable bool           `json:"hotspot_state_available"`
+	Iface                 string         `json:"iface"`
+	HotspotIface          string         `json:"hotspot_iface"`
+	HotspotIfindex        int            `json:"hotspot_ifindex"`
+	HotspotIP             string         `json:"hotspot_ip"`
+	IfaceMethod           string         `json:"iface_method,omitempty"`
+	USBTether             []string       `json:"usb_tether,omitempty"`
+	BTTether              []string       `json:"bt_tether,omitempty"`
+	EthTether             []string       `json:"eth_tether,omitempty"`
+	Online                int            `json:"online"`
+	Total                 int            `json:"total"`
+	HotspotFlows          int            `json:"hotspot_flows"`
+	HostFlows             int            `json:"host_flows"`
+	RxBps                 int64          `json:"rx_bps"`
+	TxBps                 int64          `json:"tx_bps"`
+	Sim                   bool           `json:"sim,omitempty"`
+	Signal                any            `json:"signal,omitempty"`
+	Autorate              any            `json:"autorate,omitempty"`
+	ThrottleSources       []string       `json:"throttle_sources"`
+	ActiveLimiterReason   string         `json:"active_limiter_reason"`
+	ActivityLevel         string         `json:"activity_level,omitempty"`
+	Devices               []VectorDevice `json:"devices"`
 }
 
 type VectorDevice struct {
@@ -2297,8 +2300,10 @@ func buildVectorLiveSummaryInternal(s *server, now time.Time, shmRes dpiShmReadR
 		return sum
 	}
 
-	iface := s.currentHotspotIface()
-	ip := ifaceIPv4(iface)
+	state := readLiveHotspotState(s.hncDir)
+	sum.HotspotStateAvailable = state.available()
+	iface := s.hotspotIfaceFrom(state)
+	ip, idx := ifaceIPv4AndIndex(iface)
 	simLive := s.simActive()
 
 	// 复制内存速率表(极短锁, 纯内存 map 拷贝, 零 I/O)
@@ -2360,15 +2365,17 @@ func buildVectorLiveSummaryInternal(s *server, now time.Time, shmRes dpiShmReadR
 		seenMAC[macKey] = true
 		devIP := strings.TrimSpace(asString(dm["ip"]))
 		isOnline := isDeviceEntryOnline(dm, devIP, nowUnix, shmOnline[macKey])
+		var rt rateOut
 		if isOnline {
 			online++
+			var found bool
+			rt, found = ratesSnap[macKey]
+			if !found && macKey != mac {
+				rt = ratesSnap[mac]
+			}
+			totalRx += rt.rxBps
+			totalTx += rt.txBps
 		}
-		rt := ratesSnap[macKey]
-		if rt.rxBps == 0 && rt.txBps == 0 {
-			rt = ratesSnap[mac]
-		}
-		totalRx += rt.rxBps
-		totalTx += rt.txBps
 
 		status := asString(dm["status"])
 		if blSet[macKey] {
@@ -2415,11 +2422,13 @@ func buildVectorLiveSummaryInternal(s *server, now time.Time, shmRes dpiShmReadR
 				hn = v.D.Name
 			}
 			isOnline := !v.D.Offline
+			var rx, tx int64
 			if isOnline {
 				online++
+				rx, tx = v.Rx, v.Tx
+				totalRx += rx
+				totalTx += tx
 			}
-			totalRx += v.Rx
-			totalTx += v.Tx
 			status := "allowed"
 			if v.D.Blocked {
 				status = "blocked"
@@ -2430,8 +2439,8 @@ func buildVectorLiveSummaryInternal(s *server, now time.Time, shmRes dpiShmReadR
 				Hostname:     hn,
 				Online:       isOnline,
 				Status:       status,
-				RxBps:        v.Rx,
-				TxBps:        v.Tx,
+				RxBps:        rx,
+				TxBps:        tx,
 				LimitEnabled: v.D.LimitDownMbps > 0 || v.D.LimitUpMbps > 0,
 				DownMbps:     v.D.LimitDownMbps,
 				UpMbps:       v.D.LimitUpMbps,
@@ -2440,7 +2449,7 @@ func buildVectorLiveSummaryInternal(s *server, now time.Time, shmRes dpiShmReadR
 		}
 	}
 
-	active := hotspotActiveFromState(s.hncDir, iface, ip, online)
+	active := state.active(iface, ip, online)
 	if simLive {
 		active = true
 	}
@@ -2454,15 +2463,9 @@ func buildVectorLiveSummaryInternal(s *server, now time.Time, shmRes dpiShmReadR
 			devices[i].TxBps = 0
 		}
 	}
-	if det := readIfaceDetect(s.hncDir); det.Method != "" {
-		sum.IfaceMethod = det.Method
-		if len(det.USBTether) > 0 {
-			sum.USBTether = det.USBTether
-		}
-		if len(det.BTTether) > 0 {
-			sum.BTTether = det.BTTether
-		}
-	}
+	det := readLiveIfaceDetect(s.hncDir, iface, ip, now)
+	sum.IfaceMethod = det.Method
+	sum.USBTether, sum.BTTether, sum.EthTether = det.USBTether, det.BTTether, det.EthTether
 	if s.signalCtl != nil {
 		if allowAsyncSignal {
 			sum.Signal = s.signalCtl.Get(s)
@@ -2478,7 +2481,7 @@ func buildVectorLiveSummaryInternal(s *server, now time.Time, shmRes dpiShmReadR
 			sum.Autorate = ar
 		}
 	}
-	if !active && hotspotExplicitlyInactive(s.hncDir) && !simLive {
+	if !active && state.off != "" && !simLive {
 		sum.ThrottleSources = []string{}
 		sum.ActiveLimiterReason = ""
 	} else {
@@ -2494,6 +2497,9 @@ func buildVectorLiveSummaryInternal(s *server, now time.Time, shmRes dpiShmReadR
 	sum.HotspotActive = active
 	sum.Iface = iface
 	sum.HotspotIface = iface
+	if active {
+		sum.HotspotIfindex = idx
+	}
 	sum.HotspotIP = ip
 	sum.Online = online
 	sum.Total = len(devices)

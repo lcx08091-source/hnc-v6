@@ -49,8 +49,11 @@ func (s expressSide) newClassProof(fd int) v6SpecialSlot {
 	if fd < 0 {
 		ceil = ceil / 125 * 125
 	}
-	rate := min(ceil, max(ceil/4, uint64(2500000)))
-	if fd < 0 {
+	rate := htbExpressGuarantee(ceil)
+	if htbSharedDefault(s.before.def) {
+		// 共享保底精确到 bit，不能在 tc 批处理路径取整到 0 kbit。
+		rate = htbSharedRate
+	} else if fd < 0 {
 		rate = rate / 125 * 125
 	}
 	return v6SpecialSlot{class: HTBClassStat{HandleRaw: s.spec.classID, ParentRaw: rtnlHtbRootCls, RateBps: rate, CeilBps: ceil}}

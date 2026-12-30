@@ -181,7 +181,101 @@ async function check(browser) {
   console.log('PASS 清空范围、取消与焦点、窄屏、异步重绘、重复提交防护、失败重试、关闭后回执与其他面板');
 }
 
+async function checkActions(browser) {
+  const mac = '02:ab:cd:00:00:01', id = 'new-device', writes = [];
+  const alert = {mac,id,kind:'unknown_device',detail:'客厅',seen:false,ts:1700000020};
+  let fail = '', blocked = false;
+  const {page,origin,errors} = await panel(browser,'devices',async (url,req) => {
+    if (url.pathname === '/api/alerts') return {json:{ok:true,alerts:[alert],unread:alert.seen ? 0 : 1}};
+    if (url.pathname === '/api/devices' && blocked) return {json:{devices_available:true,rules_available:true,
+      devices:[{mac,status:'blocked',online:false}],hotspot_active:false}};
+    if (url.pathname === '/api/action') {
+      const data = req.postDataJSON();
+      writes.push(data);
+      if (data.action === fail) return {status:429,json:{ok:false,error:'稍后重试'}};
+      if (data.action === 'bl_add') {
+        blocked = true;
+        return {json:{ok:true,status:'verified',steps:{rules:'verified',v4_block:'verified',v6_block:'not_applicable'}}};
+      }
+      if (data.action === 'alert_mark_seen') alert.seen = true;
+      return {json:{ok:true}};
+    }
+  });
+  await page.goto(origin+'/');
+  await page.waitForFunction(() => S.booted && !booting && S.alerts.list.length === 1);
+  const checkWrites = expected => assert.deepEqual(writes.splice(0), expected);
+  const known = {action:'alert_mark_known',params:{mac}};
+  const seen = {action:'alert_mark_seen',params:{ids:id}};
+  const rename = name => ({action:'device_rename',params:{mac,name}});
+  const toast = () => page.locator('#toast-t').textContent();
+  const settle = async () => {
+    await page.waitForFunction(mac => !SM.closing && !S.busy[mac] && !api.writeInFlight && !api.queuedActions, mac);
+    await page.evaluate(() => api._q);
+  };
+  const edit = async value => {
+    await page.evaluate(value => {
+      renderAlertsSheet(false);
+      $('[data-al="rename"]').click();
+      if (!$('#sheet').textContent.includes('认识的设备')) throw Error('起名前应告知确认效果');
+      if (value == null) $('#sheet [data-close]').click();
+      else { $('#rn').value = value; $('#rn-ok').click(); }
+    }, value);
+    await settle();
+  };
+  await edit(null);
+  checkWrites([]);
+  await page.evaluate(() => {
+    renderAlertsSheet(false);
+    $('[data-al="rename"]').click();
+    $('#rn').value = '重连前的备注';
+    invalidateDpiSession('断开后重新连接');
+    $('#rn-ok').click();
+  });
+  assert.match(await toast(),/连接已变化/);
+  await page.locator('#sheet [data-close]').tap();
+  await settle();
+  checkWrites([]);
+  await edit('   ');
+  checkWrites([rename('')]);
+  fail = 'device_rename';
+  await edit('新设备');
+  checkWrites([rename('新设备')]);
+  fail = 'alert_mark_known';
+  await edit(' 新设备 ');
+  checkWrites([rename('新设备'),known]);
+  assert.match(await toast(),/备注已保存，认识状态未确认/);
+  await page.evaluate(() => { openAlerts(); $('[data-al="known"]').click(); });
+  await settle();
+  await page.waitForTimeout(950);
+  checkWrites([known]);
+  assert.match(await toast(),/认识状态未确认/);
+  fail = 'alert_mark_seen';
+  await page.evaluate(() => $('[data-al="seen"]').click());
+  await settle();
+  checkWrites([seen]);
+  assert.match(await toast(),/已读未确认/);
+  await page.evaluate(() => $('[data-al="known"]').click());
+  await settle();
+  checkWrites([known,seen]);
+  assert.match(await toast(),/已记为认识的设备，已读未确认/);
+  fail = '';
+  await edit(' 电视 ');
+  await page.waitForFunction(() => S.alerts.unread === 0);
+  checkWrites([rename('电视'),known,seen]);
+  alert.seen = false;
+  await page.evaluate(async () => {
+    await loadAlerts();
+    renderAlertsSheet(false);
+    $('[data-al="block"]').click();
+  });
+  await page.waitForFunction(() => S.alerts.unread === 0);
+  checkWrites([{action:'bl_add',params:{mac}},seen]);
+  assert.deepEqual(errors,[]);
+  await page.close();
+  console.log('PASS 告警起名取消、重连、空备注、写入失败、认识与已读先后顺序、封锁保持陌生');
+}
+
 (async () => {
   const browser = await chromium.launch({executablePath:process.env.CHROMIUM_PATH});
-  try { await check(browser); } finally { await browser.close(); }
+  try { await check(browser); await checkActions(browser); } finally { await browser.close(); }
 })().catch(e => { console.error(e); process.exitCode = 1; });

@@ -8,8 +8,7 @@
 //	data/rollback.ack   用户点过「知道了」(横幅消失)
 //
 // 判定逻辑不在本文件: 触发条件(连续 6 次 / 崩溃 ≥ 5)在 hnc_rollback.sh,
-// 本文件只把结果带给前端(横幅「检测到 vX 启动失败, 已自动退回 vY; 请把
-// 诊断包发给开发者」+「知道了」按钮)。
+// 本文件只读取回执。存在记录不一定已完成回退，运行版本和配置分别核对。
 package main
 
 import (
@@ -29,6 +28,27 @@ type rollbackJSON struct {
 	Reason string `json:"reason"`
 	At     int64  `json:"at"`
 	Action string `json:"action"`
+}
+
+func (r rollbackJSON) validTarget() bool {
+	// 与脚本 rb_norm_vc 一样，忽略前导零后最多九位。0/unknown 不能确认版本。
+	from, errFrom := strconv.ParseUint(r.From, 10, 32)
+	to, errTo := strconv.ParseUint(r.To, 10, 32)
+	return errFrom == nil && errTo == nil && from > 0 && from < 1e9 && to > 0 && to < 1e9 && to != from
+}
+
+func (r rollbackJSON) configNote() string {
+	for _, field := range strings.Fields(r.Reason) {
+		switch field {
+		case "config_restore=skipped":
+			return "跳过了配置恢复，保留了原有配置。"
+		case "config_restore=absent":
+			return "没有配置快照，请核对配置。"
+		case "config_restore=restored":
+			return "已恢复配置快照。"
+		}
+	}
+	return "记录未注明配置恢复结果，请核对配置。"
 }
 
 // isStaleRollbackRecord 仅当 runtime_version 非空(且非 "0")且既不等于 from 也不等于 to 时,
@@ -59,18 +79,19 @@ type rollbackOut struct {
 // rollbackStatus 读文件构造输出(文件缺失 / 坏 JSON → nil, 不报错:
 // 横幅是增强功能, 不能影响探活)。
 func (s *server) rollbackStatus() *rollbackOut {
-	b, err := os.ReadFile(filepath.Join(s.hncDir, "data", "rollback.json"))
+	data := filepath.Join(s.hncDir, "data")
+	b, err := readStatusFile(filepath.Join(data, "rollback.json"), 64<<10)
 	if err != nil {
 		return nil
 	}
 	var r rollbackJSON
-	if json.Unmarshal(b, &r) != nil {
+	if json.Unmarshal(b, &r) != nil || r.From == "" {
 		return nil
 	}
-	if rvBytes, err := os.ReadFile(filepath.Join(s.hncDir, "data", "runtime_version")); err == nil {
-		if isStaleRollbackRecord(string(rvBytes), r.From, r.To) {
-			return nil
-		}
+	rvBytes, _ := readStatusFile(filepath.Join(data, "runtime_version"), 256)
+	rv := strings.TrimSpace(string(rvBytes))
+	if isStaleRollbackRecord(rv, r.From, r.To) {
+		return nil
 	}
 	out := &rollbackOut{
 		Rolled:   true,
@@ -82,11 +103,12 @@ func (s *server) rollbackStatus() *rollbackOut {
 		At:       r.At,
 		Action:   r.Action,
 	}
-	if _, err := os.Stat(filepath.Join(s.hncDir, "data", "rollback.ack")); err == nil {
+	if _, err := os.Stat(filepath.Join(data, "rollback.ack")); err == nil {
 		out.Acknowledged = true
 	}
-	if _, err := os.Stat(filepath.Join(s.hncDir, "data", "rollback.pinned")); err == nil {
-		out.Pinned = true
+	if r.Action == "rolled_back" && r.validTarget() && rv != r.From {
+		pin, err := readStatusFile(filepath.Join(data, "rollback.pinned"), 256)
+		out.Pinned = err == nil && strings.TrimSpace(string(pin)) == r.From
 	}
 	return out
 }
@@ -161,39 +183,57 @@ func (s *server) apiRollbackAck(w http.ResponseWriter, r *http.Request) {
 // scRollbackItem 自检「升级状态」行(rollback.go 顶部注释同源)。
 func scRollbackItem(c *scCtx) scItem {
 	it := scItem{ID: "rollback", Label: "升级状态"}
-	m := c.readJSON(c.hnc("data", "rollback.json"))
-	if m == nil {
+	b, err := c.env.ReadFile(c.hnc("data", "rollback.json"))
+	if os.IsNotExist(err) {
 		it.Status, it.Value = scOK, "正常"
-		it.Detail = "没有发生过自动回滚(rollback.json 不存在)"
+		it.Detail = "没有回滚记录"
 		return it
 	}
-	from, _ := m["from"].(string)
-	to, _ := m["to"].(string)
-	if isStaleRollbackRecord(c.readTrim(c.hnc("data", "runtime_version")), from, to) {
-		it.Status, it.Value = scOK, "正常"
-		it.Detail = "没有发生过当前版本的自动回滚"
+	var r rollbackJSON
+	if err != nil || len(b) > 64<<10 || json.Unmarshal(b, &r) != nil || r.From == "" {
+		it.Status, it.Value = scWarn, "回滚结果未确认"
+		it.Detail = "回滚记录无法读取或不完整，请核对当前运行版本和配置。"
 		return it
 	}
-	reason, _ := m["reason"].(string)
-	action, _ := m["action"].(string)
-	from, to = vcName(from), vcName(to)
-	if _, err := os.Stat(c.hnc("data", "rollback.ack")); err != nil {
-		it.Status = scWarn
-		switch action {
-		case "recorded_only":
-			it.Value = fmt.Sprintf("%s 启动失败(仅记录)", from)
-			it.Detail = fmt.Sprintf("检测到 %s 启动失败(%s); 自动回滚已关闭(data/rollback.disabled), 本次只记录未回滚", from, reason)
-		case "no_snapshot":
-			it.Value = fmt.Sprintf("%s 启动失败(无快照)", from)
-			it.Detail = fmt.Sprintf("检测到 %s 启动失败(%s), 但没有上一版的快照, 无法自动退回", from, reason)
-		default:
-			it.Value = fmt.Sprintf("已自动退回 %s", to)
-			it.Detail = fmt.Sprintf("检测到 %s 启动失败(%s), 已退回 %s; 刷入更新的版本后自动解除钉住", from, reason, to)
+	rv := c.readTrim(c.hnc("data", "runtime_version"))
+	if isStaleRollbackRecord(rv, r.From, r.To) {
+		it.Status, it.Value = scOK, "正常"
+		it.Detail = "没有当前版本的自动回滚记录"
+		return it
+	}
+	from, to := vcName(r.From), vcName(r.To)
+	if from == "unknown" || from == "0" {
+		from = "新版本"
+	}
+	it.Status, it.Value = scWarn, "回滚结果未确认"
+	it.Detail = fmt.Sprintf("检测到 %s 启动失败。", from)
+	switch {
+	case r.Action == "recorded_only":
+		it.Value = from + " 启动失败(仅记录)"
+		it.Detail += "自动回滚已关闭，本次只记录未回滚。"
+	case r.Action == "no_snapshot":
+		it.Value = from + " 启动失败(无快照)"
+		it.Detail += "没有可用快照，无法自动退回。"
+	case r.Action != "rolled_back" || !r.validTarget():
+		it.Detail += "回滚结果未确认，请核对当前运行版本和配置。"
+	case rv == r.From:
+		it.Detail += "运行版本与回滚记录不一致，请核对实际版本和配置。"
+	default:
+		it.Value = "已自动退回 " + to
+		if rv == r.To && c.readTrim(c.hnc("data", "rollback.pinned")) == r.From {
+			it.Detail += "已固定运行 " + to + "，管理器可能仍显示安装版 " + from + "。"
+		} else {
+			it.Detail += "记录显示已退回 " + to + "，管理器显示的是安装版本。"
 		}
-		it.Fix = "点顶部横幅的「知道了」;请把诊断包发给开发者"
-		return it
+		it.Detail += r.configNote()
 	}
-	it.Status, it.Value = scOK, fmt.Sprintf("%s 启动失败(已确认)", from)
-	it.Detail = fmt.Sprintf("%s 启动失败, 处理结果 %s, 用户已确认", from, action)
+	if _, err := os.Stat(c.hnc("data", "rollback.ack")); err == nil {
+		if r.Action == "no_snapshot" || r.Action == "recorded_only" || (r.Action == "rolled_back" && r.validTarget() && rv != r.From) {
+			it.Status = scOK
+		}
+		it.Value += "(已确认)"
+	} else {
+		it.Fix = "核对后点顶部横幅的「知道了」。如需分享诊断包，请先检查并脱敏。"
+	}
 	return it
 }

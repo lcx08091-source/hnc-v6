@@ -60,6 +60,18 @@ cleanup_error() {
     printf '%s\n' "$1" >&2
 }
 
+# 热重启只能使用管理器已启用的当前模块。旧版路径缓存及待重启安装目录
+# 不能用于选择要启动的版本。交接共享和启动之前分别复核。
+SERVICE_SH="/data/adb/modules/hotspot_net_ctl/service.sh"
+restart_available() {
+    local installed="${SERVICE_SH%/*}"
+    [ -d "$installed" ] && [ ! -L "$installed" ] &&
+        [ -f "$SERVICE_SH" ] && [ ! -L "$SERVICE_SH" ] &&
+        [ ! -e "$installed/disable" ] && [ ! -L "$installed/disable" ] &&
+        [ ! -e "$installed/remove" ] && [ ! -L "$installed/remove" ] &&
+        [ ! -e "$HNC_DIR/data/hnc.paused" ] && [ ! -L "$HNC_DIR/data/hnc.paused" ]
+}
+
 # 进程清理可能在 HTTPD 完成电话服务回读前将其强停。只在停机时接手，
 # 恢复记录由原生控制器在实例锁下核销，shell 不读取内容也不删除。
 _radio_pending=0
@@ -221,10 +233,14 @@ if [ "$_proot" != "/proc" ] || { [ "${HNC_DIR:-/data/local/hnc}" = "/data/local/
 fi
 # 在 TC 锁外执行，避免等待电话服务时占用网络控制锁。
 _recover_radio || _radio_pending=1
-# 只撤销本模块给本地热点加的规则。规则模式保留热点共享及其凭据。
+# 全停撤销本模块添加的本地热点共享。热重启保留仍然有效的共享。
 if [ -e "$RUN/hotspot_nat.owner" ] || [ -L "$RUN/hotspot_nat.owner" ]; then
-    HNC_DIR="$HNC_DIR" sh "$HNC_DIR/bin/hnc_hotspot_nat.sh" cleanup >> "$LOG" 2>&1 ||
-        cleanup_error "manual hotspot sharing cleanup failed"
+    _nat_action=cleanup
+    if [ "$MODE" = restart ] && [ "$cleanup_rc" = 0 ] && restart_available; then
+        _nat_action=handoff
+    fi
+    HNC_DIR="$HNC_DIR" sh "$HNC_DIR/bin/hnc_hotspot_nat.sh" "$_nat_action" >> "$LOG" 2>&1 ||
+        cleanup_error "manual hotspot sharing $_nat_action failed"
 fi
 fi  # end MODE=all|restart 的进程清理分支
 
@@ -502,23 +518,10 @@ if [ "$MODE" != rules ] && _radio_evidence; then _radio_pending=1; fi
 # 但 watchdog 在上面 kill 循环里已经死了, 没人读 marker.
 # 改为直接 fork service.sh · nohup + & 脱离 cleanup.sh 生命周期
 # (cleanup.sh exit 后 service.sh 仍活 + setsid 保留 session 独立).
-if [ "$MODE" = "restart" ] && [ "$cleanup_rc" = 0 ] && [ ! -f "$HNC_DIR/data/hnc.paused" ]; then
-    SERVICE_SH=""
-    # 只接受实际安装位置，运行时缓存不能引入新的 root 执行路径。
-    MODDIR_READ=$(cat "$RUN/service.path" 2>/dev/null)
-    # 路径 2 (兜底): KSU / SukiSU / Magisk 常见安装位置
-    for c in /data/adb/modules/hotspot_net_ctl/service.sh \
-             /data/adb/modules_update/hotspot_net_ctl/service.sh \
-             /data/adb/modules/hotspot_network_control/service.sh \
-             /data/adb/modules_update/hotspot_network_control/service.sh \
-             /data/adb/hnc/service.sh; do
-        [ -f "$c" ] && [ ! -L "$c" ] && [ ! -e "${c%/*}/disable" ] && [ ! -e "${c%/*}/remove" ] || continue
-        if [ "$MODDIR_READ/service.sh" = "$c" ]; then SERVICE_SH="$c"; break; fi
-        [ -n "$SERVICE_SH" ] || SERVICE_SH="$c"
-    done
-    if [ -n "$SERVICE_SH" ]; then
+if [ "$MODE" = "restart" ] && [ "$cleanup_rc" = 0 ]; then
+    if restart_available; then
         log "restart: respawning $SERVICE_SH"
-        nohup sh "$SERVICE_SH" </dev/null >> "$LOG" 2>&1 &
+        HNC_RESUME=1 nohup sh "$SERVICE_SH" </dev/null >> "$LOG" 2>&1 &
         log "service.sh forked, new pid=$!"
         if [ "$_radio_pending" = 1 ]; then
             log "radio trial recovery unconfirmed, service restart scheduled"
@@ -526,7 +529,7 @@ if [ "$MODE" = "restart" ] && [ "$cleanup_rc" = 0 ] && [ ! -f "$HNC_DIR/data/hnc
             exit 0
         fi
     else
-        cleanup_error "cannot locate active service.sh for restart"
+        cleanup_error "restart unavailable: module paused, disabled, removed or not installed"
     fi
 fi
 

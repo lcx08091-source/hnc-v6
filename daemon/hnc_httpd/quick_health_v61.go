@@ -3,7 +3,7 @@
 // 设计原则:
 //  1. 零常驻开销: 0 后台 goroutine、0 Ticker、0 外部子进程 fork; 仅在前端显式请求时毫秒级只读聚合。
 //  2. 四维大白话卡片:
-//     - hotspot_forward    热点与转发通畅度 (网卡/网关 IPv4/ip_forward/看门狗被动保护态)
+//     - hotspot_forward    热点与转发设置 (网卡/网关 IPv4/ip_forward/看门狗被动保护态)
 //     - zero_wakeup_power  守护进程后台负载 (活动档位/后台 CPU 秒数/看门狗动作频率)
 //     - shaping_offload    限速与加速规则一致性 (受控策略数/HTB 能力/硬件加速旁路/修复失败计数)
 //     - tmpfs_config       内存盘与配置文件健康度 (run/ 32M tmpfs syscall.Statfs + 核心 JSON 完整性)
@@ -18,6 +18,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -189,7 +190,7 @@ func (s *server) buildQuickHealthReport(env quickHealthEnv) QuickHealthCheckRepo
 		if failCnt == 1 && firstFail != "" {
 			headline = firstFail
 		} else {
-			headline = fmt.Sprintf("发现 %d 项关键异常，建议立即一键处理", failCnt)
+			headline = fmt.Sprintf("发现 %d 项异常，请查看各项原因", failCnt)
 		}
 		subline = fmt.Sprintf("共体检 4 项核心指标：正常 %d · 留意 %d · 异常 %d", okCnt, warnCnt, failCnt)
 	case warnCnt > 0:
@@ -197,16 +198,16 @@ func (s *server) buildQuickHealthReport(env quickHealthEnv) QuickHealthCheckRepo
 		if warnCnt == 1 && firstWarn != "" {
 			headline = firstWarn
 		} else {
-			headline = fmt.Sprintf("整体运行可用，有 %d 项细节建议留意", warnCnt)
+			headline = fmt.Sprintf("有 %d 项需要核对", warnCnt)
 		}
-		subline = fmt.Sprintf("共体检 4 项核心指标：正常 %d · 留意 %d，基础热点上网不受影响", okCnt, warnCnt)
+		subline = fmt.Sprintf("共体检 4 项核心指标 · 正常 %d · 留意 %d", okCnt, warnCnt)
 	default:
 		if hotspotActive {
-			headline = "热点转发、后台负载和限速规则检查通过"
+			headline = "热点设置、后台负载和规则配置未见异常"
 		} else {
 			headline = "热点待机，当前未发现后台进程负载异常"
 		}
-		subline = "4 项检查通过 · 热点转发 · 后台负载 · 限速规则 · 配置存储"
+		subline = "4 项检查通过 · 联网和限速效果需在客户端核对"
 	}
 
 	durMs := time.Since(start).Milliseconds()
@@ -229,52 +230,50 @@ func (s *server) buildQuickHealthReport(env quickHealthEnv) QuickHealthCheckRepo
 	}
 }
 
-// ─── 卡片 1: 热点与转发通畅度 ─────────────────────────────────────────
+// ─── 卡片 1: 热点与转发设置 ─────────────────────────────────────────
 
 func (s *server) evalHotspotForwardCard(hncDir string, now time.Time, env quickHealthEnv) (QuickHealthCheckItem, bool) {
 	item := QuickHealthCheckItem{
 		ID:        "hotspot_forward",
-		Title:     "热点与转发通畅度",
+		Title:     "热点与转发设置",
 		Status:    qhStatusOK,
 		FixKind:   qhFixNone,
 		FixParams: map[string]string{},
 		Metrics:   map[string]any{},
 	}
 
-	var iface string
-	var simLive bool
-	if s != nil {
-		iface = s.currentHotspotIface()
-		simLive = s.simActive()
-	}
+	// 体检只报告真实热点。模拟设备和上次保存的接口名均不能证明本次热点已开启。
+	state := readLiveHotspotState(hncDir)
+	iface := state.iface
+	hotspotActive := iface != ""
 	ip := env.IfaceIPv4(iface)
-
 	onlineCount := 0
-	if hncDir != "" {
-		nowSec := float64(now.Unix())
-		if raw, err := s.readCachedJSON(filepath.Join(hncDir, "data", "devices.json")); err == nil {
-			if dm, ok := raw.(map[string]any); ok {
-				for _, v := range dm {
-					if dev, ok2 := v.(map[string]any); ok2 {
-						ls, _ := dev["last_seen"].(float64)
-						if ls > 0 && (nowSec-ls) < 90 {
-							onlineCount++
-						}
-					}
+	devicesAvailable := false
+	if s != nil && hncDir != "" {
+		rows, available, _ := s.jsonCache.readDeviceListing(filepath.Join(hncDir, "data", "devices.json"), now.Unix())
+		devicesAvailable = available
+		if available && hotspotActive {
+			for mac, raw := range rows {
+				d, _ := raw.(map[string]any)
+				if !simulatedListingRow(mac, d) && isDeviceEntryOnline(d, strings.TrimSpace(asString(d["ip"])), now.Unix(), false) {
+					onlineCount++
 				}
 			}
 		}
 	}
 
-	hotspotActive := hotspotActiveFromState(hncDir, iface, ip, onlineCount)
-	if simLive {
-		hotspotActive = true
-	}
-
-	det := readIfaceDetect(hncDir)
-	upstream := det.TetherUpstream
-	if upstream == "" {
-		upstream = det.Upstream
+	// 本机默认出口可能是 VPN，另一个共享口也可能有自己独立的上游。
+	det := readLiveIfaceDetect(hncDir, iface, ip, now)
+	localOnly := slices.Contains(det.LocalOnly, iface)
+	upstream := ""
+	if !localOnly && (det.Tethered == nil || slices.Contains(det.Tethered, iface)) {
+		upstream = det.TetherUpstream
+		if upstream == "" && det.UpstreamSource == "tethering" {
+			upstream = det.Upstream
+		}
+		if upstream == iface || !scRouteIfaceOK(upstream) || isVPNIface(upstream) {
+			upstream = ""
+		}
 	}
 
 	ipForward := -1
@@ -295,35 +294,52 @@ func (s *server) evalHotspotForwardCard(hncDir string, now time.Time, env quickH
 	}
 
 	item.Metrics = map[string]any{
-		"hotspot_active":   hotspotActive,
-		"iface":            iface,
-		"hotspot_ip":       ip,
-		"online_devices":   onlineCount,
-		"upstream":         upstream,
-		"ip_forward":       ipForward,
-		"ip_forward_known": ipForwardKnown,
-		"watchdog_passive": watchdogPassive,
+		"hotspot_active":          hotspotActive,
+		"hotspot_state_available": state.available(),
+		"devices_available":       devicesAvailable,
+		"iface":                   iface,
+		"hotspot_ip":              ip,
+		"online_devices":          nil,
+		"upstream":                upstream,
+		"ip_forward":              ipForward,
+		"ip_forward_known":        ipForwardKnown,
+		"watchdog_passive":        watchdogPassive,
+	}
+	if devicesAvailable && state.available() {
+		item.Metrics["online_devices"] = onlineCount
 	}
 
 	switch {
-	case hotspotActive && ipForwardKnown && ipForward == 0:
+	case hotspotActive && !localOnly && ipForwardKnown && ipForward == 0:
 		item.Status = qhStatusFail
 		item.ReasonCode = "ip_forward_disabled"
-		item.Badge = "转发中断"
-		item.Verdict = "热点已开启，但系统网络转发未打开，连接设备可能无法上网"
-		item.Detail = "检测到内核 IPv4 转发开关为关闭状态，点击下方按钮即可重新开启并恢复网关转发"
+		item.Badge = "IPv4 转发关闭"
+		item.Verdict = "热点已开启，系统 IPv4 转发开关已关闭，设备可能无法上网。"
+		item.Detail = "请在系统设置中核对网络共享。重新扫描只更新设备列表，不会更改转发开关。"
 		item.FixKind = qhFixAction
-		item.FixLabel = "一键恢复转发"
+		item.FixLabel = "重新扫描设备"
 		item.FixAction = "refresh"
 	case watchdogPassive:
 		item.Status = qhStatusWarn
 		item.ReasonCode = "watchdog_passive"
 		item.Badge = "守护暂停"
 		item.Verdict = "后台守护因连续重试失败已进入保护暂停模式"
-		item.Detail = "自动恢复巡检暂时挂起，建议一键重启后台服务恢复全自动守护"
+		item.Detail = "自动恢复巡检暂时挂起。可在本机重启服务，再检查守护状态。"
 		item.FixKind = qhFixAction
 		item.FixLabel = "重启后台服务"
 		item.FixAction = "restart_service"
+	case !state.available():
+		item.Status = qhStatusUnavailable
+		item.ReasonCode = "hotspot_state_unavailable"
+		item.Badge = "热点待确认"
+		item.Verdict = "暂时无法确认热点是否开启。"
+		item.Detail = "请在系统设置中核对个人热点，等待看门狗更新后重新体检。"
+	case localOnly:
+		item.Status = qhStatusWarn
+		item.ReasonCode = "hotspot_local_only"
+		item.Badge = "仅本地热点"
+		item.Verdict = "系统记录显示此热点仅用于本地连接。"
+		item.Detail = "如需让设备上网，请在系统设置中开启网络共享。"
 	case !ipForwardKnown:
 		item.Status = qhStatusWarn
 		item.ReasonCode = "ip_forward_unreadable"
@@ -332,46 +348,42 @@ func (s *server) evalHotspotForwardCard(hncDir string, now time.Time, env quickH
 		item.Detail = "读取 /proc/sys/net/ipv4/ip_forward 失败（可能受系统权限或内核节点限制），建议检查 Root 授权后重试"
 		if hotspotActive {
 			item.FixKind = qhFixAction
-			item.FixLabel = "一键恢复转发"
+			item.FixLabel = "重新扫描设备"
 			item.FixAction = "refresh"
 		}
-	case hotspotActive && ip == "" && !simLive:
+	case hotspotActive && ip == "":
 		item.Status = qhStatusWarn
 		item.ReasonCode = "hotspot_ip_missing"
 		item.Badge = "地址待就绪"
 		item.Verdict = "热点已开启，但尚未识别到网关内网地址"
-		item.Detail = "常见于刚开热点或网卡切换瞬间，可点击重新识别热点网卡"
+		item.Detail = "刚开热点或切换接口后，稍等片刻再体检。"
 		item.FixKind = qhFixAction
-		item.FixLabel = "重新识别网卡"
+		item.FixLabel = "重新扫描设备"
 		item.FixAction = "refresh"
 	case !hotspotActive:
 		item.Status = qhStatusOK
-		item.Badge = "待机就绪"
-		item.Verdict = "当前手机热点未开启，网关静默待机中"
-		item.Detail = "打开系统个人热点后会自动识别网卡并接管转发，平时不占网络资源"
+		item.Badge = "热点待机"
+		item.Verdict = "看门狗当前未报告活动 Wi-Fi 热点。"
+		item.Detail = "开启热点并连接设备后，可再检查转发开关和限速队列。"
+	case !devicesAvailable:
+		item.Status = qhStatusUnavailable
+		item.ReasonCode = "hotspot_devices_unavailable"
+		item.Badge = "设备数待确认"
+		item.Verdict = "IPv4 转发开关已开启，暂时无法确认在线设备数。"
+		item.Detail = "设备列表缺失、过期或不完整，请刷新后重新体检。"
+		item.FixKind = qhFixAction
+		item.FixLabel = "重新扫描设备"
+		item.FixAction = "refresh"
 	default:
-		item.Status = qhStatusOK
-		item.Badge = "转发通畅"
-		if onlineCount > 0 {
-			item.Verdict = fmt.Sprintf("热点转发通畅，当前 %d 台设备在线上网", onlineCount)
-		} else {
-			item.Verdict = "热点网关已就绪，转发通道畅通，等待设备连接"
-		}
-		parts := make([]string, 0, 3)
-		if iface != "" {
-			parts = append(parts, "热点口 "+iface)
-		}
-		if ip != "" {
-			parts = append(parts, "网关 "+ip)
-		}
+		item.Badge = "转发已开启"
+		item.Verdict = fmt.Sprintf("系统 IPv4 转发开关已开启，设备表显示 %d 台在线。", onlineCount)
+		item.Detail = "热点口 " + iface + " · 网关 " + ip
 		if upstream != "" {
-			parts = append(parts, "上游 "+upstream)
-		}
-		if len(parts) > 0 {
-			item.Detail = strings.Join(parts, " · ")
+			item.Detail += " · 共享上游 " + upstream
 		} else {
-			item.Detail = "网关内网与上游转发状态正常"
+			item.Detail += " · 共享上游待确认"
 		}
+		item.Detail += "。请在客户端核对实际联网情况。"
 	}
 
 	return item, hotspotActive
@@ -408,10 +420,10 @@ func (s *server) evalZeroWakeupPowerCard(hncDir string, hotspotActive bool, now 
 		}
 	}
 	if lvl == lvlUnknown {
-		if !hotspotActive {
-			lvl = lvlHotspotOff
-		} else {
+		if hotspotActive {
 			lvl = lvlActive
+		} else if hotspotExplicitlyInactive(hncDir) {
+			lvl = lvlHotspotOff
 		}
 	}
 
@@ -618,13 +630,9 @@ func (s *server) evalShapingOffloadCardAt(hncDir string, hotspotActive bool, now
 		totalPolicies++
 	}
 
-	htbSupported := true
-	htbKnown := false
+	var htbSupported, htbKnown bool
 	if hncDir != "" {
-		if sup, known := tcHTBSupported(hncDir); known {
-			htbSupported = sup
-			htbKnown = true
-		}
+		htbSupported, htbKnown = tcHTBSupported(hncDir)
 	}
 
 	var tcRepairFails int64
@@ -689,13 +697,16 @@ func (s *server) evalShapingOffloadCardAt(hncDir string, hotspotActive bool, now
 		"clsact_mode":           clsactMode,
 		"offload_state":         offloadState,
 		"offload_guard_present": offloadGuardPresent, "offload_guard_fresh": guardFresh, "sample_available": available, "rules_available": rulesReady && appsReady,
-		"tc_htb_supported": htbSupported,
+		"tc_htb_supported": nil,
 		"tc_htb_known":     htbKnown,
 		"tc_repair_fails":  tcRepairFails,
 		"qos_fallback":     qosFallback,
 		"restore_pending":  restorePending,
 		"restore_partial":  restorePartial,
 		"ipv6_capacity":    v6Capacity,
+	}
+	if htbKnown {
+		item.Metrics["tc_htb_supported"] = htbSupported
 	}
 
 	switch {
@@ -709,13 +720,13 @@ func (s *server) evalShapingOffloadCardAt(hncDir string, hotspotActive bool, now
 		item.Status = qhStatusWarn
 		item.ReasonCode = "hotspot_inactive"
 		item.Badge = "等待热点"
-		item.Verdict = fmt.Sprintf("已保存 %d 项策略，热点关闭时无法核验队列。", totalPolicies)
+		item.Verdict = fmt.Sprintf("已保存 %d 项策略，尚未确认热点已开启，无法核验队列。", totalPolicies)
 		item.Detail = "开启热点后再检查方向、速率和流量计数。"
 	case (controlledDevices > 0 || appLimitsCount > 0 || globalShaper) && htbKnown && !htbSupported:
 		item.Status = qhStatusFail
 		item.ReasonCode = "tc_htb_unsupported"
 		item.Badge = "内核受限"
-		item.Verdict = "当前手机内核未开启 HTB 流量整形支持，限速规则无法挂入内核"
+		item.Verdict = "本次探测未能使用 HTB，限速队列可能无法建立。"
 		item.Detail = "可前往设置页查看兼容性自检。防火墙和流量统计需要分别核验。"
 		item.FixKind = qhFixNav
 		item.FixLabel = "查看兼容自检"
@@ -725,7 +736,7 @@ func (s *server) evalShapingOffloadCardAt(hncDir string, hotspotActive bool, now
 		item.ReasonCode = "tc_repair_failed"
 		item.Badge = "规则失步"
 		item.Verdict = fmt.Sprintf("限速规则同步连续失败 %d 次，部分限速可能未生效", tcRepairFails)
-		item.Detail = "点击一键重同步将立即校准硬件卸载慢路径并重新挂载全部设备限速队列"
+		item.Detail = "可尝试重新同步规则。完成后，请在数据面自检中核对队列和流量计数。"
 		item.FixKind = qhFixAction
 		item.FixLabel = "一键重同步规则"
 		item.FixAction = "dataplane_verify_run"
@@ -733,9 +744,9 @@ func (s *server) evalShapingOffloadCardAt(hncDir string, hotspotActive bool, now
 	case hotspotActive && offloadBypass:
 		item.Status = qhStatusWarn
 		item.ReasonCode = "offload_bypass_risk"
-		item.Badge = "加速抢跑"
+		item.Badge = "硬件加速活跃"
 		item.Verdict = "系统硬件加速处于活跃态且防旁路兜底已关闭，测速可能绕过限速"
-		item.Detail = "建议将防旁路模式切回自动，或点击一键校准让受控设备流量走限速队列"
+		item.Detail = "可将防旁路模式切回自动，再核对设备实际速率和队列计数。"
 		item.FixKind = qhFixAction
 		item.FixLabel = "开启自动防旁路"
 		item.FixAction = "clsact_mode_set"
@@ -745,7 +756,7 @@ func (s *server) evalShapingOffloadCardAt(hncDir string, hotspotActive bool, now
 		item.ReasonCode = "tc_restore_pending"
 		item.Badge = "待重校准"
 		item.Verdict = "检测到限速队列有待恢复标记，建议执行一次规则校准"
-		item.Detail = "点击下方按钮可立即核验内核命中计数并补齐缺失规则"
+		item.Detail = "可尝试重新同步规则，再查看受影响设备的限速状态。"
 		item.FixKind = qhFixAction
 		item.FixLabel = "一键校准规则"
 		item.FixAction = "dataplane_verify_run"
@@ -773,7 +784,7 @@ func (s *server) evalShapingOffloadCardAt(hncDir string, hotspotActive bool, now
 		item.ReasonCode = "offload_guard_missing"
 		item.Badge = "加速状态未知"
 		item.Verdict = "热点已开启，但缺少硬件卸载守卫状态快照，暂无法确认是否防旁路"
-		item.Detail = "未读取到 run/offload_guard.json，建议点击一键校准重新探测并同步硬件加速守卫状态"
+		item.Detail = "未读取到 run/offload_guard.json。可尝试重新同步规则，等待新采样后再检查。"
 		item.FixKind = qhFixAction
 		item.FixLabel = "一键校准规则"
 		item.FixAction = "dataplane_verify_run"
@@ -801,6 +812,12 @@ func (s *server) evalShapingOffloadCardAt(hncDir string, hotspotActive bool, now
 		item.Badge = "兼容模式"
 		item.Verdict = "系统记录了队列降级，暂不能确认双向限速效果。"
 		item.Detail = "请检查实际分类器、速率和计数。"
+	case !htbKnown && (controlledDevices > 0 || appLimitsCount > 0 || globalShaper):
+		item.Status = qhStatusUnavailable
+		item.ReasonCode = "tc_htb_unknown"
+		item.Badge = "限速能力待确认"
+		item.Verdict = "已保存队列配置，当前热点的 HTB 探测结果暂不可用。"
+		item.Detail = "请在设置中重新检测设备能力，再查看限速队列和收发计数。"
 	default:
 		item.Status = qhStatusOK
 		item.Badge = "配置可读"

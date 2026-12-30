@@ -111,6 +111,90 @@ async function rates(page, mac) {
   }, mac);
 }
 
+async function deviceState(page, mac) {
+  await page.evaluate(mac => {
+    const check = (ok, message) => { if (!ok) throw Error(message); };
+    const card = () => $('[data-dev="' + mac + '"]');
+    const up = () => $('[data-f="up"]', card());
+    S.motion = FX.list = true;
+    calm = PERF.low = false;
+    _scrollBusyUntil = S.scrollBusyUntil = 0;
+    document.documentElement.classList.remove('calm');
+    S.devices = S.devices.filter(d => !d.sim);
+    S.cfg.sim_enabled = false;
+    S.devicesStale = S.rulesStale = S.ratesStale = false;
+    S.hotspot = {active:true, iface:'ap0'};
+    S.live = {hotspot_state_available:true, rx_bps:1000000, tx_bps:0};
+    S.caps = {probe_complete:true,tc_htb:true,tc_netem:true,uplink_supported:false,uplink_police_supported:false};
+    renderDevices(false);
+    check(S.renderedDeviceShape === shapeOf(true) && up().disabled, '上行明确不可用时禁用');
+    const field = $('[data-f="down"]', card());
+    field.value = '3.25';
+    field.dispatchEvent(new Event('input',{bubbles:true}));
+    const refresh = reason => {
+      check(S.renderedDeviceShape !== shapeOf(true), reason+'应触发结构更新');
+      renderDevList(false);
+      check(S.renderedDeviceShape === shapeOf(true), reason+'应保存新签名');
+      check(field.isConnected && field.value === '3.25', reason+'不应丢失下行草稿');
+    };
+    S.caps.uplink_police_supported = true;
+    refresh('上行 police 兜底');
+    check(!up().disabled && card().textContent.includes('police'), '上行兜底能操作并有说明');
+    S.caps.tc_netem = false;
+    refresh('弱网能力变化');
+    check($('[data-f="delay"]', card()).disabled, '弱网不可用时禁用');
+    S.caps = {tc_htb:true, uplink_supported:null};
+    refresh('仅上行待确认');
+    check(!up().disabled && card().textContent.includes('上行能力待确认'), '上行待确认时允许按回执核验');
+    S.caps = {};
+    refresh('能力未知');
+    check(!up().disabled && card().textContent.includes('内核能力尚未确认'), '未知状态不阻止提交');
+    S.caps.generated_at = 1;
+    check(S.renderedDeviceShape === shapeOf(true), '无关的探测时间戳不得触发更新');
+    S.hotspot.iface = 'ap1';
+    refresh('热点接口切换');
+    S.hotspot.active = false;
+    refresh('热点开关');
+    S.live.hotspot_state_available = false;
+    refresh('热点状态不可读');
+    paintHero(false);
+    check($('#h-state').textContent === '待确认' && !$('[data-mkey="dev-host-standby"]'), '状态未知不能报热点关');
+    for (const id of ['h-dn','h-up','h-total','h-on','list-hs-flows','list-on']) {
+      check($('#'+id).textContent === '—',id+' 应显示缺测');
+    }
+    const row = card(), geometry = row.getBoundingClientRect.bind(row);
+    let reads = 0;
+    row.getBoundingClientRect = () => { reads++; return geometry(); };
+    for (const low of [true,false]) {
+      const move = row._moveRow = row.animate([{opacity:0.9},{opacity:1}], {duration:5000});
+      PERF.low = low;
+      FX.list = low;
+      applyMotion();
+      check(!row._moveRow && move.playState === 'idle', '降级时应立即取消进行中的位移');
+      reads = 0;
+      renderDevList(false);
+      check(!reads && !row._moveRow, '轻量模式或关闭列表动画时不能读取 FLIP 几何位置');
+    }
+    FX.list = true;
+    renderDevList(false);
+    check(reads >= 2, '恢复列表动画后仍可使用 FLIP');
+    delete row.getBoundingClientRect;
+    S.devices = [];
+    S.q = '';
+    S.filter = S.qpill = 'all';
+    renderDevices(false);
+    check($('#dev-list').textContent.includes('热点状态待确认'), '未知状态空列表应提供刷新入口');
+    delete S.live.hotspot_state_available;
+    renderDevices(false);
+    check($('#h-state').textContent === '热点关' && $('#list-on').textContent === '0' &&
+      $('#list-hs-flows').textContent === '0' && $('#dev-list').textContent.includes('热点未开启'), '旧服务沿用热点关闭显示');
+    S.cfg.sim_enabled = true;
+    S.live.hotspot_state_available = false;
+    renderDevices(false);
+    check($('#h-state').textContent === '模拟在线', '模拟模式不与未知热点混淆');
+  }, mac);
+}
+
 async function connections(page, mac) {
   await page.evaluate(async mac => {
     const check = (ok, message) => { if (!ok) throw Error(message); };
@@ -218,7 +302,8 @@ async function main() {
     browser = await chromium.launch({executablePath:process.env.CHROMIUM_PATH});
     const failures = [];
     for (const [name, check, width] of [
-      ['流量判断依据', trafficEvidence, 390], ['速率更新', rates, 390], ['卡片重试', connections, 320], ['侧栏重试', connections, 1152]
+      ['流量判断依据', trafficEvidence, 390], ['速率更新', rates, 390], ['能力切换、热点待确认和轻量模式', deviceState, 390],
+      ['卡片重试', connections, 320], ['侧栏重试', connections, 1152]
     ]) {
       const page = await browser.newPage({viewport:{width,height:844},reducedMotion:check === rates ? 'no-preference':'reduce',
         isMobile:width < 800,hasTouch:width < 800,locale:'zh-CN'});

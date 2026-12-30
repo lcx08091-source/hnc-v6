@@ -58,6 +58,10 @@ func guardBootMatches(id any) bool {
 // 旧版状态文件仍可展示采样值。要确认干预状态，
 // 必须核实新版文件中的启动标识和热点代次仍然有效。
 func readOffloadGuard(hncDir string) map[string]any {
+	return readOffloadGuardForState(hncDir, nil)
+}
+
+func readOffloadGuardForState(hncDir string, state os.FileInfo) map[string]any {
 	if hncDir == "" {
 		return nil
 	}
@@ -78,9 +82,11 @@ func readOffloadGuard(hncDir string) map[string]any {
 	delete(m, "generation_current")
 	if id, ok := m["boot_id"]; ok {
 		delete(m, "boot_id")
-		state, err := os.Lstat(filepath.Join(hncDir, "run", "hnc_state"))
+		if state == nil {
+			state, _ = os.Lstat(filepath.Join(hncDir, "run", "hnc_state"))
+		}
 		_, pauseErr := os.Lstat(filepath.Join(hncDir, "data", "hnc.paused"))
-		m["generation_current"] = os.IsNotExist(pauseErr) && err == nil && state.Mode().IsRegular() &&
+		m["generation_current"] = os.IsNotExist(pauseErr) && state != nil && state.Mode().IsRegular() &&
 			!state.ModTime().After(st.ModTime()) && guardBootMatches(id)
 	}
 	return m
@@ -90,18 +96,24 @@ const offloadSampleTTL = 90 * time.Second
 
 // hnc_state 是状态机发布的物理接口。不能用缓存中过期的 ACTIVE 冒充新一代的流量。
 func offloadBinding(hncDir string) (iface string, down bool) {
+	iface, down, _ = offloadBindingSnapshot(hncDir)
+	return iface, down
+}
+
+// 看门狗在热点切换时原子发布 hnc_state。同名同索引重开也不能复用上一轮流量样本。
+func offloadBindingSnapshot(hncDir string) (iface string, down bool, state os.FileInfo) {
 	if hncDir == "" {
-		return "", false
+		return "", false, nil
 	}
 	b, st := readOffloadSnapshot(filepath.Join(hncDir, "run", "hnc_state"), 128)
 	if st == nil {
-		return "", false
+		return "", false, nil
 	}
 	line := strings.TrimSpace(string(b))
 	if name, ok := strings.CutPrefix(line, "ACTIVE:"); ok && isValidHotspotIfaceName(name) {
-		return name, false
+		return name, false, st
 	}
-	return "", line == "PENDING"
+	return "", line == "PENDING", st
 }
 
 func offloadFresh(g map[string]any, iface string, down bool, maxAge time.Duration) bool {

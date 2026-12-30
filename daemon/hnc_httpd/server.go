@@ -657,7 +657,11 @@ func (s *server) buildDevicesPayload() (int, map[string]interface{}) {
 		}
 	}
 
-	explicitInactive := hotspotExplicitlyInactive(s.hncDir) && !s.simActive()
+	state := readLiveHotspotState(s.hncDir)
+	hsIface := s.hotspotIfaceFrom(state)
+	hsIP, hsIndex := ifaceIPv4AndIndex(hsIface)
+	simLive := s.simActive()
+	explicitInactive := state.off != "" && !simLive
 	simOn := s.simOn()
 
 	// 速率: 读后台 RateLoop 发布的快照 (只读, 不在请求里计算). 拷一份避免持锁遍历.
@@ -788,9 +792,11 @@ func (s *server) buildDevicesPayload() (int, map[string]interface{}) {
 			merged["traffic_type"] = trafficType{Type: ttUnknown, Label: trafficTypeLabels[ttUnknown]}
 		}
 
-		// 速率: 只读 RateLoop 发布的快照 (按 macKey 小写索引). 单一采样源 →
-		// /api/devices 与 /api/live 永远一致.
-		r := ratesSnap[macKey]
+		// 设备可能在两次采样之间离线。仅清除瞬时速率，历史累计仍要入账。
+		var r rateOut
+		if online {
+			r = ratesSnap[macKey]
+		}
 		merged["rx_bps"] = r.rxBps
 		merged["tx_bps"] = r.txBps
 
@@ -861,11 +867,18 @@ func (s *server) buildDevicesPayload() (int, map[string]interface{}) {
 	for mac := range namesMap {
 		appendRuleOnly(mac, nil)
 	}
-	// 模拟环境(sim_merge.go): 追加模拟设备行(带 "sim":true); 关闭时直接返回
+	// 配额、时段和应用控制独立持久化，尚未触发时可能没有普通规则。
+	for _, mac := range s.limitCtl.policyDeviceMACs() {
+		appendRuleOnly(mac, nil)
+	}
+	ctl, controlsAvailable, controlsPending := s.appControlsView(now)
+	for mac := range ctl {
+		if !limitSkipMAC(mac) {
+			appendRuleOnly(mac, nil)
+		}
+	}
+	// 模拟设备仅由模拟环境加入。关闭后保留其配置，不再生成离线占位行。
 	out = s.simAppendDevices(out, seen)
-
-	// v6.x: 应用时长上限 / 类别封锁(app_time.go); 只给有配置的设备加这两个字段
-	ctl, controlsAvailable, controlsPending := s.appControlsView(time.Now())
 	if len(ctl) > 0 {
 		for _, d := range out {
 			if c := ctl[strings.ToLower(asString(d["mac"]))]; c != nil {
@@ -918,10 +931,9 @@ func (s *server) buildDevicesPayload() (int, map[string]interface{}) {
 			onlineCount++
 		}
 	}
-	hsIface := s.currentHotspotIface()
-	hsActive := hotspotActiveFromState(s.hncDir, hsIface, ifaceIPv4(hsIface), onlineCount)
-	if s.simActive() {
-		hsActive = true
+	hsActive := simLive || state.active(hsIface, hsIP, onlineCount)
+	if !hsActive {
+		hsIndex = 0
 	}
 	return http.StatusOK, map[string]interface{}{
 		"devices":                   out,
@@ -931,6 +943,10 @@ func (s *server) buildDevicesPayload() (int, map[string]interface{}) {
 		"app_controls_sync_pending": controlsPending,
 		"devices_available":         devicesReady,
 		"hotspot_active":            hsActive,
+		"hotspot_state_available":   state.available(),
+		"hotspot_iface":             hsIface,
+		"hotspot_ip":                hsIP,
+		"hotspot_ifindex":           hsIndex,
 		"whitelist_mode":            rulesMap["whitelist_mode"],
 		"remote_enabled":            rulesMap["remote_enabled"],
 	}

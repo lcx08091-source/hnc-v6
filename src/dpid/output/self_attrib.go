@@ -764,10 +764,29 @@ func (a *SelfAttribAggregator) Snapshot() *SelfState {
 	return s
 }
 
-// RunSampler is the goroutine main loop. Blocks until ctx done. Reads
-// the enable flag every tick from a runtime hook callback (so the
-// supervisor in main.go controls whether sampling runs).
+// FlushSelfIfIdle 仅补发热点采样器未按 5 秒节奏发布的本机状态。
+// 普通热点采样会随下次 Flush 带上最新 UID 快照，避免双倍序列化和写盘。
+// 补发只改变整份快照的生成时间，不更新抓包事件、采样时间或连接表时钟。
+func (w *Writer) FlushSelfIfIdle(now time.Time) error {
+	w.mu.Lock()
+	at := w.state.StatsSampledAt
+	recent := w.state.Mode == "ok" && at > 0 && at <= now.Unix() && now.Unix()-at <= int64(SelfAttribInterval/time.Second)
+	enabled := w.state.Self != nil && w.state.Self.Enabled
+	w.mu.Unlock()
+	if !enabled || recent {
+		return nil
+	}
+	return w.Flush()
+}
+
+// RunSampler runs the sampler until ctx is cancelled.
 func (a *SelfAttribAggregator) RunSampler(ctx context.Context, isEnabled func() bool) {
+	a.RunSamplerNotify(ctx, isEnabled, nil)
+}
+
+// RunSamplerNotify 在样本已提交或数据源不可用后提示读取最新状态。
+// 单个待处理通知即可，停机或切换采集策略不能被读取方阻塞。
+func (a *SelfAttribAggregator) RunSamplerNotify(ctx context.Context, isEnabled func() bool, sampled chan<- struct{}) {
 	t := time.NewTicker(SelfAttribInterval)
 	defer t.Stop()
 	lastTrimDay := ""
@@ -790,9 +809,19 @@ func (a *SelfAttribAggregator) RunSampler(ctx context.Context, isEnabled func() 
 				lastTrimDay = day
 			}
 		}
-		if err := a.sampleOnceContext(ctx); err != nil && ctx.Err() == nil && time.Since(lastError) >= time.Minute {
+		err := a.sampleOnceContext(ctx)
+		if ctx.Err() != nil || err == context.Canceled {
+			continue
+		}
+		if err != nil && time.Since(lastError) >= time.Minute {
 			log.Printf("self-attrib: sample tick failed: %v", err)
 			lastError = time.Now()
+		}
+		if sampled != nil {
+			select {
+			case sampled <- struct{}{}:
+			default:
+			}
 		}
 	}
 }

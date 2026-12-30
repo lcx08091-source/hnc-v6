@@ -860,9 +860,107 @@ type dpControlledSpec struct {
 	appLimits    []dpIndexedAppLimit
 }
 
+const (
+	dpAppPending = -1 // 已核对当前代，本应用还没有可用地址
+	dpAppUnknown = -2 // 无法把当前应用与具体的活动槽关联
+)
+
 type dpIndexedAppLimit struct {
-	globalIdx int // 对应 apply_app_limits.sh 顺序分配的 1:9001 + globalIdx
+	globalIdx int // 仅使用已提交的活动槽顺序，跳过未获得地址的应用
+	parentID  string
 	item      AppLimitItem
+}
+
+// 活动槽会因设备下线、目标地址过期或共享 IP 而前移。采样前后各读一次
+// 发布清单，只有同一接口代次、配置和父类均吻合才允许使用对应的计数器。
+func dpAppSlots(env *dpVerifyEnv, specs []dpControlledSpec) ([]byte, error) {
+	for _, sp := range specs {
+		if len(sp.appLimits) > 0 && env.ReadFile != nil {
+			if env.Exists != nil {
+				for _, name := range []string{"app_limits.lock", "app_limit.dirty", "app_limit.dirty.processing", "app_limit.dirty.applying"} {
+					if env.Exists(filepath.Join(env.HNCDir, "run", name)) {
+						return nil, os.ErrInvalid
+					}
+				}
+			}
+			return env.ReadFile(filepath.Join(env.HNCDir, "run", appSlotFile))
+		}
+	}
+	return nil, nil
+}
+
+func dpBindAppSlots(specs []dpControlledSpec, iface string, idx int, data []byte, legacy bool) {
+	type binding struct {
+		parent string
+		slot   int
+	}
+	items := make(map[string]*dpIndexedAppLimit)
+	for _, sp := range specs {
+		for i := range sp.appLimits {
+			a := &sp.appLimits[i]
+			a.globalIdx, a.parentID = dpAppUnknown, dpClassIDForMark(sp.markID)
+			items[appLimitOwnerKey(sp.mac, a.item.AppID)] = a
+		}
+	}
+	if legacy && len(items) == 1 {
+		// 兼容旧版仅有一条应用规则的情形，仍需现场父类、上限和计数器验证。
+		for _, a := range items {
+			if a.parentID != "" {
+				a.globalIdx = 0
+			}
+		}
+		return
+	}
+	if idx <= 0 || len(data) == 0 || len(data) > 1<<20 {
+		return
+	}
+	bound := make(map[string]binding)
+	parents := make(map[string]string)
+	owners := make(map[string]string)
+	seen := false
+	for _, line := range strings.Split(string(data), "\n") {
+		f := strings.Fields(line)
+		if len(f) == 0 || f[0] != iface {
+			continue
+		}
+		if len(f) < 2 || f[1] != strconv.Itoa(idx) {
+			return
+		}
+		if len(f) == 2 {
+			if seen {
+				return
+			}
+			seen = true
+			continue
+		}
+		if !seen || len(f) != 7 || !appSlotValid(f[2]) {
+			return
+		}
+		parent, mac := "1:"+f[2], f[3]
+		key := appLimitOwnerKey(mac, f[4])
+		a := items[key]
+		if a == nil || a.parentID != "" && a.parentID != parent || bound[key].slot != 0 ||
+			parents[mac] != "" && parents[mac] != parent || owners[parent] != "" && owners[parent] != mac {
+			return
+		}
+		want := max(1, int(math.Round(a.item.DownMbps*1000)))
+		slot, err := strconv.Atoi(f[5])
+		if err != nil || slot != len(bound)+1 || slot > v6AppLimitMaxSlots || f[6] != strconv.Itoa(want) {
+			return
+		}
+		parents[mac], owners[parent] = parent, mac
+		bound[key] = binding{parent, slot}
+	}
+	if !seen {
+		return
+	}
+	for key, a := range items {
+		if b, ok := bound[key]; ok {
+			a.globalIdx, a.parentID = b.slot-1, b.parent
+		} else {
+			a.globalIdx = dpAppPending
+		}
+	}
 }
 
 type dpReadHealth struct {
@@ -938,9 +1036,16 @@ func runDataplaneVerify(env *dpVerifyEnv, opts dpVerifyOptions) *DataplaneVerify
 		readHealth.downScale = readHealth.qos.downScale(env.HNCDir, iface, readHealth.downIndex, env.ReadFile)
 	}
 
+	slotBefore, slotErr := dpAppSlots(env, specs)
 	// 2. 读取下行热点口与上行 ifb0 的 HTB 队列统计(优先 Go 原生 Netlink, 失败自动回退 tc -s 文本)
 	downStats, downEngine, downHTBOK := dpCollectHTBStats(env, iface, hotspotActive)
 	upStats, _, upHTBOK := dpCollectHTBStats(env, uplinkIface, hotspotActive)
+	slotAfter, slotAfterErr := dpAppSlots(env, specs)
+	legacy := os.IsNotExist(slotErr) && os.IsNotExist(slotAfterErr)
+	if slotErr != nil || slotAfterErr != nil || !bytes.Equal(slotBefore, slotAfter) {
+		slotAfter = nil
+	}
+	dpBindAppSlots(specs, iface, readHealth.downIndex, slotAfter, legacy)
 	engineMode := downEngine
 	if engineMode == "" {
 		engineMode = dpEngineShellCompat
@@ -1287,6 +1392,17 @@ func dpLoadControlledSpecs(env *dpVerifyEnv) ([]dpControlledSpec, bool) {
 }
 func dpLoadSpecsWithHealth(env *dpVerifyEnv, h *dpReadHealth) ([]dpControlledSpec, bool) {
 	rulesMap, devsMap, appLimits := dpReadRules(env, h)
+	// 兼容尚未迁移 JSON 的旧配置。存在 JSON 时绝不复活过期伴生表。
+	if !h.appsUnavailable && len(appLimits) == 0 && env.Exists != nil && env.Exists(filepath.Join(env.HNCDir, appLimitsFlatRelPath)) &&
+		!env.Exists(filepath.Join(env.HNCDir, appLimitsJSONRelPath)) {
+		flat, err := env.ReadFile(filepath.Join(env.HNCDir, appLimitsFlatRelPath))
+		f, parseErr := parseAppLimitFlat(flat)
+		if err != nil || parseErr != nil {
+			h.appsUnavailable = true
+		} else {
+			appLimits = f.Items
+		}
+	}
 	h.qos = resolveTCQoS(env.HNCDir, rulesMap, env.ReadFile)
 	namesMap := dpReadJSONMap(env, filepath.Join(env.HNCDir, "data", "device_names.json"))
 
@@ -1304,21 +1420,19 @@ func dpLoadSpecsWithHealth(env *dpVerifyEnv, h *dpReadHealth) ([]dpControlledSpe
 	}
 
 	appByMAC := make(map[string][]dpIndexedAppLimit)
-	validIdx := 0
 	for _, it := range appLimits {
 		cm := canonMAC(it.MAC)
 		if cm == "" || it.DownMbps <= 0 || math.IsNaN(it.DownMbps) {
 			continue
 		}
 		appByMAC[cm] = append(appByMAC[cm], dpIndexedAppLimit{
-			globalIdx: validIdx,
+			globalIdx: dpAppUnknown,
 			item: AppLimitItem{
 				MAC:      cm,
 				AppID:    it.AppID,
 				DownMbps: it.DownMbps,
 			},
 		})
-		validIdx++
 	}
 
 	devRulesRaw, _ := rulesMap["devices"].(map[string]interface{})
@@ -1462,10 +1576,37 @@ func dpEvaluateDevice(
 	appsReady := len(sp.appLimits) > 0
 	var appSentSum, appDeltaSum, appDropsSum, appOverlimitsSum uint64
 
+	activeApps := 0
 	for _, al := range sp.appLimits {
+		if al.globalIdx < 0 {
+			verdict := "idle"
+			if hotspotActive && (al.globalIdx == dpAppUnknown || !readHealth.downHTBReadOK) {
+				readHealth.appUnavailable = true
+				verdict = "unavailable"
+			}
+			appEntries = append(appEntries, DataplaneAppClassEntry{AppID: al.item.AppID, DownLimitMbps: al.item.DownMbps, Verdict: verdict})
+			continue
+		}
+		activeApps++
 		minor := dpAppClassMinBase + 1 + al.globalIdx
 		appCID := fmt.Sprintf("1:%x", minor)
 		ast, present := downStats[appCID]
+		parentID := al.parentID
+		if parentID == "" {
+			parentID = classID
+		}
+		parent, haveParent := downStats[parentID]
+		unavailable := readHealth.interfaceChanged || !readHealth.downHTBReadOK || ast.BytesUnavailable || ast.CeilKbps == 0 || parent.CeilKbps == 0
+		mismatch := !haveParent || parentID == "" || parent.ParentID != "1:1" || ast.ParentID != parentID ||
+			(classID != "" && classID != parentID)
+		if !unavailable {
+			want := min(parent.CeilKbps, max(uint64(1), uint64(math.Round(al.item.DownMbps*1000))))
+			mismatch = mismatch || !limitRateMatch(ast.CeilKbps, want)
+		}
+		if mismatch || unavailable {
+			// 保留现场父级供排查，不向错误设备或应用归入该队列的字节和丢包。
+			ast = TCClassStats{ParentID: ast.ParentID, BytesUnavailable: true}
+		}
 		var aDeltaB, aDeltaD uint64
 		var aKbps float64
 		var aReady bool
@@ -1478,19 +1619,19 @@ func dpEvaluateDevice(
 		aVerdict := "idle"
 		if !hotspotActive {
 			aVerdict = "idle"
-		} else if !readHealth.downHTBReadOK {
+		} else if readHealth.interfaceChanged || !readHealth.downHTBReadOK {
 			aVerdict = "unavailable"
 		} else if !present {
 			if sp.online {
 				aVerdict = "missing_class"
 				anyAppMissing = true
 			}
-		} else if ast.BytesUnavailable || ast.CeilKbps == 0 {
-			aVerdict = "unavailable"
-			readHealth.appUnavailable = true
-		} else if !dpClassRateMatches(ast.CeilKbps, al.item.DownMbps) || (ast.ParentID != "" && ast.ParentID != classID && ast.ParentID != "1:1") {
+		} else if mismatch {
 			aVerdict = "missing_rule"
 			readHealth.appMismatch = true
+		} else if unavailable {
+			aVerdict = "unavailable"
+			readHealth.appUnavailable = true
 		} else if aReady && aDeltaB > 0 {
 			aVerdict = "hit"
 			anyAppHit = true
@@ -1505,7 +1646,7 @@ func dpEvaluateDevice(
 			ClassID:           appCID,
 			ParentClassID:     ast.ParentID,
 			DownLimitMbps:     al.item.DownMbps,
-			ClassPresent:      present,
+			ClassPresent:      present && !mismatch,
 			SentBytes:         ast.SentBytes,
 			DeltaBytes:        aDeltaB,
 			Drops:             ast.Drops,
@@ -1562,6 +1703,9 @@ func dpEvaluateDevice(
 	// 应用分类只覆盖目标流量。模拟丢包也会降低发送字节，两者都不能据此推断旁路。
 	if sp.delayEnabled || sp.appQoS || len(sp.appLimits) > 0 {
 		comparable = false
+	}
+	if !wantDown && !wantUp && activeApps == 0 && len(sp.appLimits) > 0 && !readHealth.appUnavailable {
+		sp.pendingSync = true
 	}
 	readHealth.windowReady = (!wantDown || downObsReady) && (!wantUp || upObsReady) && (wantDown || wantUp || appsReady)
 	readHealth.inWindow = true
@@ -2548,7 +2692,7 @@ func dpLookupDeviceHTBStats(stats map[string]TCClassStats, classID string, mid i
 		var childSent, childPkts, childDrops, childOverlimits uint64
 		for tier := 1; tier <= 3; tier++ {
 			cID := fmt.Sprintf("1:%x", dpAppQosMinorBase+mid*4+tier)
-			if cst, cok := stats[cID]; cok {
+			if cst, cok := stats[cID]; cok && cst.ParentID == classID {
 				childSent += cst.SentBytes
 				childPkts += cst.SentPkts
 				childDrops += cst.Drops

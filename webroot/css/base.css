@@ -94,7 +94,7 @@ body{background:transparent}
 .sig-pill>span{overflow:hidden;text-overflow:ellipsis;min-width:0}
 @media(max-width:540px){.sig-band,.sig-unit{display:none}}
 .sig-pill .sig-ic{width:16px;height:16px}
-.sample{padding:0 8px;font-size:11px;font-weight:650;height:30px;color:var(--ink-brand);background:var(--input);border-radius:12px;white-space:nowrap}
+.sample{min-width:32px;padding:0 8px;font-size:11px;font-weight:650;height:30px;color:var(--ink-brand);background:var(--input);border-radius:12px;white-space:nowrap}
 .hbtn{position:relative;width:40px;height:40px;flex:none}
 .hbtn svg{width:20px;height:20px}
 .top-tools{display:contents}

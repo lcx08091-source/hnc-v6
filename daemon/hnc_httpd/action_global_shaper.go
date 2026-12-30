@@ -10,8 +10,9 @@ import (
 
 // 静态基准只由用户修改。保留期望的上行值，实际下发值由仲裁器按能力裁剪。
 type shaperEdit struct {
-	before map[string]any
-	after  map[string]any
+	before        map[string]any
+	after         map[string]any
+	priorAutorate autorateStatus
 }
 
 // 三项在同一次 rules.json 事务中提交。补偿只还原本次修改过且未被其他写者更新的字段。
@@ -112,6 +113,7 @@ func actionGlobalShaperSet(s *server, p map[string]string) actionResp {
 	if disableAR && s.autorate != nil {
 		s.autorate.bindServer(s)
 		prevAR = s.autorate.Config()
+		edit.priorAutorate = s.autorate.Snapshot()
 	}
 	// 热点已关闭时不触碰曾作为 AP 的接口。静态设置留待下次实际建树时同步。
 	if iface == "" {
@@ -138,28 +140,41 @@ func actionGlobalShaperSet(s *server, p map[string]string) actionResp {
 	return result
 }
 
-// 读回时使用仲裁后的目标；只证明 1:1 配置，不把它当作真实吞吐量。
+// 读回时使用仲裁后的目标；核对根带宽和子树保底，不把它当作真实吞吐量。
 func (a *RootShaperArbiter) inspectApplied(iface string) (actionResp, error) {
 	a.mu.Lock()
-	snap := ArbiterSnapshot{EffectiveDownKbps: a.appliedDownKbps, EffectiveUpKbps: a.appliedUpKbps, rootPrecise: a.appliedPrecise}
-	partial := a.upDeferred
+	snap := ArbiterSnapshot{EffectiveDownKbps: a.appliedDownKbps, EffectiveUpKbps: a.appliedUpKbps, rootPrecise: a.appliedPrecise, upDeferred: a.upDeferred, rootScope: a.appliedScope}
 	a.mu.Unlock()
 	r := actionResp{OK: true, Status: actionStatusApplied, Detail: "全局整形已下发，暂时无法核验队列", Steps: map[string]string{"down": actionStepApplied, "up": actionStepApplied}}
 	if current := globalShaperIface(a.srv.hncDir); current != iface {
 		return r, errors.New("热点接口在执行时已变化")
 	}
-	if idx, e := resolveIfaceIndexForRestore(iface); e == nil && idx > 0 {
-		mismatch, unavailable := verifyRootShaperReadback(iface, idx, snap)
+	idx, e := resolveIfaceIndexForRestore(iface)
+	if !snap.rootScope.recorded {
+		snap.rootScope = captureShaperScope(a.srv.hncDir, iface, idx, snap.EffectiveDownKbps, snap.EffectiveUpKbps)
+	}
+	if snap.rootScope.down.idx == 0 && snap.EffectiveDownKbps <= 0 {
+		r.Steps["down"] = actionStepSkipped
+	}
+	if snap.rootScope.up.idx == 0 && snap.EffectiveUpKbps <= 0 {
+		r.Steps["up"] = actionStepSkipped
+	}
+	if e == nil && idx > 0 {
+		mismatch, unavailable := verifyRootShaperReadbackInDir(a.srv.hncDir, iface, idx, snap)
 		if mismatch != nil {
 			return r, mismatch
 		}
 		if !unavailable {
 			r.Status = actionStatusVerified
 			r.Detail = "已核对全局整形队列"
-			r.Steps["down"], r.Steps["up"] = actionStepVerified, actionStepVerified
+			for direction, step := range r.Steps {
+				if step == actionStepApplied {
+					r.Steps[direction] = actionStepVerified
+				}
+			}
 		}
 	}
-	if partial {
+	if snap.upDeferred {
 		r.Status = actionStatusPartial
 		r.Steps["up"] = actionStepUnsupported
 		r.Detail = "仅下行已下发，上行目标已保留，等待上传整形能力恢复"
@@ -176,6 +191,18 @@ func (edit *shaperEdit) rollback(s *server, iface string, prevAR autorateConfig,
 	}
 	if err := edit.write(s, true); err != nil {
 		return fail(err)
+	}
+	if errors.Is(cause, errHTBIncompleteRollback) {
+		// 提交已完成但读回前接口换代时，自动调速开关可能也已落盘。
+		// 只还原配置和仲裁意图，不再触碰无法确认归属的内核树。
+		var restoreErr error
+		if prevAR.Enabled && s.autorate != nil && !s.autorate.Config().Enabled {
+			restoreErr = s.autorate.restoreAutorateConfig(prevAR, edit.priorAutorate)
+			s.shaperArbiter().restoreAutorateIntent(iface, edit.priorAutorate)
+		} else {
+			s.shaperArbiter().Snapshot()
+		}
+		return fail(errors.Join(errors.New("已还原静态配置，原队列未能确认，需重新检查数据面"), restoreErr))
 	}
 	if iface == "" || globalShaperIface(s.hncDir) != iface {
 		return fail(errors.New("原热点接口已不可用，已还原静态配置"))

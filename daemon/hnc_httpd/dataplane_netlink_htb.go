@@ -14,6 +14,7 @@ type ownedHTBState struct {
 	iface             string
 	root, def         HTBClassStat
 	haveRoot, haveDef bool
+	sharedDevice      bool
 	leaf              rtnlQdiscBrief
 }
 
@@ -70,6 +71,12 @@ func inspectHTBRootForIface(dir, iface string, idx int, minor uint16, qs []rtnlQ
 		return state, fmt.Errorf("tc: invalid default class on %s", iface)
 	}
 	for _, c := range cs {
+		if !state.haveDef && !state.sharedDevice && c.ParentRaw == rtnlHtbRootCls && c.HandleRaw>>16 == 1 && c.RateBps == htbSharedRate && c.CeilBps > htbSharedRate {
+			minor := uint16(c.HandleRaw)
+			if _, ok := midFromHTBClassMinor(minor); ok {
+				state.sharedDevice = hasDeviceClassMarker(deviceClassMarker(dir, iface, idx, minor), minor)
+			}
+		}
 		if c.ParentRaw == def {
 			return state, fmt.Errorf("tc: default class on %s has external children", iface)
 		}
@@ -126,29 +133,46 @@ func reconcileOwnedHTBRoot(profile globalShaperProfile, fd, idx int, minor uint1
 		rate = DefaultHTBRootRateBps
 	}
 	def := rtnlHtbRootMaj | uint32(minor)
-	set := func(parent, h, prio uint32) error {
+	// 根和默认类分别恢复。根有上限时，默认类也从该根借用，
+	// 避免新建默认类固定在较低的旧总速率。
+	// 已有默认类只信内核。恰好 1 Gbit/s 且默认类缺失时，优先使用同代设备的
+	// 共享证据；没有设备可供确认才看持久配置，并且只能读本方向。
+	limited := rate != DefaultHTBRootRateBps || htbSharedDefault(before.def)
+	if !before.haveDef && rate == DefaultHTBRootRateBps {
+		limited = before.sharedDevice
+		if !limited {
+			down, up := readStaticShaperDiskBps(dir)
+			limited = before.iface == "ifb0" && up > 0 || before.iface != "ifb0" && down > 0
+		}
+	}
+	defaultRate, defaultBurst := htbChildTerms(limited, DefaultHTBRootRateBps, DefaultHTBRootRateBps, DefaultHTBRootBurstB)
+	set := func(parent, h uint32, guarantee, ceil uint64, burst, cburst, quantum, prio uint32) error {
 		seq := rtnlNextSeq()
-		burst := hncBurstBytesForRate(rate, h == rtnlHtbRootCls && tune && profile.precise)
-		msg := buildHTBClassUpsertMsg(seq, idx, parent, h, rate, rate, burst, burst, hncQuantumForRate(rate), prio, readPschedTickInUsec())
+		msg := buildHTBClassUpsertMsg(seq, idx, parent, h, guarantee, ceil, burst, cburst, quantum, prio, readPschedTickInUsec())
 		if err := nlBatchSendAckFn(fd, msg, seq); err != nil {
 			return fmt.Errorf("tc: update %s: %w", formatTCHandle(h), err)
 		}
 		return nil
 	}
-	needs := func(st HTBClassStat, has bool) bool {
-		return !has || tune && (st.RateBps != rate || st.CeilBps != rate)
-	}
-	changeRate := needs(before.root, before.haveRoot)
+	changeRate := !before.haveRoot || tune && (before.root.RateBps != rate || before.root.CeilBps != rate)
 	updateRoot := changeRate || tune && !profile.matchesBurst(before.root, rate)
-	// 仅切换根类突发档位时，保留已有 1:9999 的独立带宽和桶深。
-	updateDef := !before.haveDef || changeRate && needs(before.def, before.haveDef)
+	// 热调速已先转换子类。遇到 ACK 重试不能把自动护航背景池的独立上限写成 1 Gbit/s。
+	if before.haveDef && before.def.RateBps != before.def.CeilBps && !htbSharedDefault(before.def) {
+		return errors.New("tc: 默认类 1:9999 使用未知的自定义保底")
+	}
+	updateDef := !before.haveDef || changeRate && !htbSharedDefault(before.def) && before.def.Prio != 7 && (before.def.RateBps != defaultRate || before.def.CeilBps != DefaultHTBRootRateBps)
 	if updateRoot {
-		if err := set(rtnlHtbRootMaj, rtnlHtbRootCls, 0); err != nil {
+		burst := hncBurstBytesForRate(rate, tune && profile.precise)
+		if err := set(rtnlHtbRootMaj, rtnlHtbRootCls, rate, rate, burst, burst, hncQuantumForRate(rate), 0); err != nil {
 			return err
 		}
 	}
 	if updateDef {
-		if err := set(rtnlHtbRootCls, def, 7); err != nil {
+		prio, quantum := uint32(0), uint32(200000)
+		if defaultRate == htbSharedRate {
+			prio, quantum = 3, hncQuantumForRate(DefaultHTBRootRateBps)
+		}
+		if err := set(rtnlHtbRootCls, def, defaultRate, DefaultHTBRootRateBps, defaultBurst, DefaultHTBRootBurstB, quantum, prio); err != nil {
 			return err
 		}
 	}
@@ -173,6 +197,9 @@ func reconcileOwnedHTBRoot(profile globalShaperProfile, fd, idx int, minor uint1
 		wantRate, wantCeil := pair.prior.RateBps, pair.prior.CeilBps
 		if pair.changed {
 			wantRate, wantCeil = rate, rate
+			if pair.current.HandleRaw == def {
+				wantRate, wantCeil = defaultRate, DefaultHTBRootRateBps
+			}
 		}
 		if pair.current.RateBps != wantRate || pair.current.CeilBps != wantCeil {
 			return fmt.Errorf("tc: unexpected rate after updating %s", pair.current.ClassID)

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """从可信 git archive 验收 WebUI 和 Go 处理函数，保留独立进程、临时数据和每组日志。
 
-python3 test/js/run_contracts.py --ref HEAD --out /tmp/hnc-accept
-python3 test/js/run_contracts.py --archive src.tar.gz --out /tmp/hnc-accept2
+./tools/netns/unit.sh python3 test/js/run_contracts.py --ref HEAD --out /tmp/hnc-contracts
+./tools/netns/unit.sh python3 test/js/run_contracts.py --archive src.tar.gz --pages --out /tmp/hnc-pages
 
 需要含 tarfile.data_filter 的 Python 3.11+、Go（支持 -race）、Node、Playwright 和 Chromium。
 用 NODE_PATH 指定已安装的 Playwright，用 CHROMIUM_PATH 指定浏览器。不会启动网络监听。
@@ -44,8 +44,12 @@ def run(args, work, out):
         raise SystemExit("归档应包含唯一的 test/js/ui_contract.cjs")
     root, js = roots[0], roots[0] / "test/js"
     cases = sorted(f.name for f in js.glob("*_contract.cjs") if f.name != "ui_contract.cjs")
+    if args.pages:
+        helpers = {"extract_fns.js", "reports_http.cjs", "preview_idle.cjs"}
+        cases = sorted(f.name for f in js.iterdir() if f.suffix in (".cjs", ".js")
+                       and f.name not in helpers and not f.name.endswith("_contract.cjs"))
     if not cases:
-        raise SystemExit("归档中没有前后端联动用例")
+        raise SystemExit("归档中没有指定类型的用例")
     env = os.environ.copy()
     env["GOWORK"] = "off"
     env["NODE_PATH"] = os.pathsep.join(filter(None, [env.get("NODE_PATH"), str(REPO / "node_modules")]))
@@ -61,8 +65,9 @@ def run(args, work, out):
     started = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
     index = out / "index.md"
     index.write_text("\n".join([
-        "# HNC 移动页面与 Go 联动验收", "",
-        "Chromium 拦截页面请求，经标准输入送入独立的 Go 测试进程。使用临时配置和脚本回执，未验证 Android、内核限速或防火墙效果。", "",
+        "# HNC 独立页面回归" if args.pages else "# HNC 移动页面与 Go 联动验收", "",
+        ("运行归档自带的页面脚本、离线预览和浏览器断言。该组不验证实际网络或 Android 硬件。" if args.pages else
+         "Chromium 拦截页面请求，经标准输入送入独立的 Go 测试进程。使用临时配置和脚本回执，未验证 Android、内核限速或防火墙效果。"), "",
         f"- 开始时间 {started}", f"- 源码提交 {revision}", f"- 归档 SHA-256 {digest}",
         f"- {platform.system()} {platform.machine()} · {output('go', 'version')} · GOMAXPROCS={env['GOMAXPROCS']}",
         f"- Node {output('node', '-v')} · Playwright {playwright} · {output(browser, '--version')}",
@@ -82,7 +87,7 @@ def run(args, work, out):
 
     # 不替换归档里的测试或网页。新版只编译一次，历史版本沿用各自的编译入口。
     extra = []
-    if "--emit-contract-go" in (js / "ui_contract.cjs").read_text(encoding="utf-8"):
+    if not args.pages and "--emit-contract-go" in (js / "ui_contract.cjs").read_text(encoding="utf-8"):
         go = root / "daemon/hnc_httpd"
         overlay, binary = work / "overlay.json", work / "httpd.test"
         files = {}
@@ -97,7 +102,11 @@ def run(args, work, out):
                 print("\n构建失败，未执行 " + "、".join(cases), file=report)
             return 1
         extra = ["--contract-bin", binary]
-    results = [step(Path(case).stem, ["node", js / case, *extra]) for case in cases]
+    results = []
+    for case in cases:
+        # 历史行为对照默认只记录观察结果。验收必须启用修复后的断言。
+        args_for_case = [root, "fixed"] if case == "check-ui.cjs" else extra
+        results.append(step(Path(case).stem, ["node", js / case, *args_for_case]))
     with index.open("a", encoding="utf-8") as report:
         print(f"\n已执行归档内的 {len(results)} 组，{sum(results)} 组通过，{results.count(False)} 组失败。", file=report)
         print("\n结束时间 " + dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"), file=report)
@@ -110,6 +119,7 @@ if __name__ == "__main__":
     source.add_argument("--ref", help="本地 git 提交或分支")
     source.add_argument("--archive", type=Path, help="可信 git archive 生成的 tar 或 tar.gz 文件")
     parser.add_argument("--out", type=Path, required=True, help="新的或空的日志目录")
+    parser.add_argument("--pages", action="store_true", help="运行独立页面回归，包含设备能力和回退提示")
     options = parser.parse_args()
     os.umask(0o077)
     logs = options.out.resolve()

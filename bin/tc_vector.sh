@@ -8,7 +8,8 @@ VE_OLD_SIG=0x01000000/0x03000000
 
 # 输出 idx 根ceil 背景rate 背景ceil 背景prio 特快rate 特快ceil 叶子 协议4 协议6 旧协议4。
 # 旧掩码在相应协议前加 old.，确保两个方向、两族都能独立迁移或恢复。
-# 速率均为整数 kbit/s，缺少类/叶子/过滤器用 0 或 - 表示，绝不以默认 1G 推断根。
+# 上限均为整数 kbit/s。保底另允许总控的精确值 512bit，不能四舍五入为 1kbit。
+# 缺少类/叶子/过滤器用 0 或 - 表示，绝不以默认 1G 推断根。
 ve_read() {
     local dev=$1 idx own=0 marker classes leaves filters out
     if ! idx=$(tc_ifindex "$dev"); then
@@ -31,13 +32,15 @@ ve_read() {
         filters=$(tc filter show dev "$dev" parent 1: 2>/dev/null) || return 1
     out=$(printf '%s\n' "$classes" "$leaves" "$filters" |
         awk -v idx="$idx" -v own="$own" -v up="$([ "$dev" = "$IFB_IFACE" ] && echo 1 || echo 0)" "$TC_LEAF_AWK"'
-        function kb(s,    n){
+        function kb(s,guaranteed,    n){
             s=tolower(s)
             if(s!~/^[0-9]+([.][0-9]+)?[kmg]?bit$/)return 0
             n=s*(s~/gbit$/?1000000:s~/mbit$/?1000:s~/kbit$/?1:0.001)
+            if(guaranteed && n==0.512)return n
             if(n<1 || n>10000000 || n!=int(n))return 0
             return n
         }
+        function floor_value(n){return n==0.512?"512bit":sprintf("%.0f",n)}
         BEGIN{leaf=v4=v6=old="-"; e=ec=0}
         $1=="class" {
             if($4=="parent" && ($5=="1:8010" || $5=="1:9999"))bad=1
@@ -47,7 +50,7 @@ ve_read() {
             if($2!="htb" || seen[$3]++ || ($3!="1:1" && ($4!="parent" || $5!="1:1")))bad=1
             r=c=0; p=""
             for(i=4;i<NF;i++){
-                if($i=="rate")r=kb($(i+1))
+                if($i=="rate")r=kb($(i+1),$3!="1:1")
                 if($i=="ceil")c=kb($(i+1))
                 if($i=="prio")p=$(i+1)
             }
@@ -99,7 +102,7 @@ ve_read() {
             if(bad || !root || !bg || (!e && leaf!="-"))exit 1
             if(!own && (e || v4!="-" || v6!="-") && (!e || leaf=="-" || v4=="-" || v6=="-"))exit 1
             if((old!="-" || old6) && (!legacy || !oldleaf || other10 || child || old=="-" || !old6))exit 1
-            printf "%s %.0f %.0f %.0f %s %.0f %.0f %s %s %s %s\n",idx,root,bg,bc,bp,e,ec,leaf,v4,v6,old
+            printf "%s %.0f %s %.0f %s %s %.0f %s %s %s %s\n",idx,root,floor_value(bg),bc,bp,floor_value(e),ec,leaf,v4,v6,old
         }') || return 1
     [ "$idx" = "$(tc_ifindex "$dev")" ] || return 1
     printf '%s\n' "$out"
@@ -188,29 +191,40 @@ ve_migrate() {
 }
 
 ve_target() {
-    local dev=$1 snap=$2 mode=$3 pct=$4 kb=$5 root bg exp cap=250000
+    local dev=$1 snap=$2 mode=$3 pct=$4 kb=$5 root bg exp cap=250000 shared=0
     if [ "$snap" = - ]; then [ "$mode" = off ] || return 1; echo -; return; fi
     set -- $snap
     root=$2
+    # 由本方向的已核验默认类判断，1G 也可能是用户显式设置的总限速。
+    if [ "$3" = 512bit ]; then shared=1; fi
     if [ "$mode" = off ]; then
         if [ "$6" = 0 ] && [ "$9" = - ] && [ "${10}" = - ] && [ "${11}" = - ] &&
             [ ! -f "$HNC_DIR/run/tc_class_owned_$dev.$1.8010" ]; then
             echo "$snap"
+        elif [ "$shared" = 1 ]; then
+            # 根负责总上限。不能把此时的 1M/10M 固化到撤限后的默认队列。
+            echo "$1 $root 512bit 1000000 3 0 0 - - - -"
         else
-            echo "$1 $root $root $root 7 0 0 - - - -"
+            [ "$3" = "$4" ] || return 1
+            echo "$1 $root $root $root 0 0 0 - - - -"
         fi
         return
     fi
+    [ "$shared" = 1 ] || [ "$3" = "$4" ] || return 1
     if [ "$pct" = kbps ]; then
         if [ "$kb" = 0 ]; then bg=$root
         else
             [ "$kb" -ge $((root*50/100)) ] && [ "$kb" -le $((root*98/100)) ] || return 1
             bg=$kb
         fi
-    elif [ "$dev" = "$IFB_IFACE" ] && ! _ve_up_shaper_active "$root"; then
+    elif [ "$dev" = "$IFB_IFACE" ] && [ "$shared" != 1 ] && ! _ve_up_shaper_active "$root"; then
         bg=$root
     else
         bg=$((root*pct/100))
+    fi
+    if [ "$shared" = 1 ]; then
+        echo "$1 $root 512bit $bg 7 512bit $root best either ipv6 -"
+        return
     fi
     [ "$dev" != "$IFB_IFACE" ] || cap=100000
     exp=$((root/4))
@@ -250,14 +264,22 @@ ve_leaf() {
 }
 
 ve_set_bg() {
-    local dev=$1 rate=$2 ceil=$3 prio=$4 burst
-    burst=$(burst_for_rate "${rate}kbit") || return 1
-    tc class change dev "$dev" parent 1:1 classid 1:9999 htb rate "${rate}kbit" ceil "${ceil}kbit" \
-        burst "$burst" cburst "$burst" prio "$prio"
+    local dev=$1 rate=$2 ceil=$3 prio=$4 burst cburst quantum
+    cburst=$(burst_for_rate "${ceil}kbit") || return 1
+    if [ "$rate" = 512bit ]; then
+        quantum=$(quantum_for_rate "${ceil}kbit") && [ -n "$quantum" ] || return 1
+        tc class change dev "$dev" parent 1:1 classid 1:9999 htb rate 512bit ceil "${ceil}kbit" \
+            burst 1600b cburst "$cburst" prio "$prio" quantum "$quantum"
+    else
+        burst=$cburst
+        [ "$rate" = "$ceil" ] || burst=$(burst_for_rate "${rate}kbit") || return 1
+        tc class change dev "$dev" parent 1:1 classid 1:9999 htb rate "${rate}kbit" ceil "${ceil}kbit" \
+            burst "$burst" cburst "$cburst" prio "$prio"
+    fi
 }
 
 ve_apply() {
-    local dev=$1 from=$2 target=$3 now inner idx bg rate ceil leaf proto v6 op burst=64k
+    local dev=$1 from=$2 target=$3 now inner idx bg rate ceil leaf proto v6 op burst=64k cburst=200k guaranteed
     [ "$from" != - ] || [ "$target" = - ] || return 1
     [ "$from" != - ] || return 0
     set -- $from
@@ -272,9 +294,15 @@ ve_apply() {
     fi
     if [ "$6" != 0 ] && { [ "$6" != "$rate" ] || [ "$7" != "$ceil" ]; }; then
         [ "$dev" != "$IFB_IFACE" ] || burst=32k
+        guaranteed=${6}kbit
+        if [ "$6" = 512bit ]; then
+            guaranteed=512bit
+            burst=1600b
+            cburst=$(burst_for_rate "${7}kbit") || return 1
+        fi
         if [ "$rate" = 0 ]; then op=add; else op=change; fi
-        tc class "$op" dev "$dev" parent 1:1 classid 1:8010 htb rate "${6}kbit" ceil "${7}kbit" \
-            burst "$burst" cburst 200k prio 0 quantum 1514 || return 1
+        tc class "$op" dev "$dev" parent 1:1 classid 1:8010 htb rate "$guaranteed" ceil "${7}kbit" \
+            burst "$burst" cburst "$cburst" prio 0 quantum 1514 || return 1
         if [ "$op" = add ]; then
             class_exists "$dev" 8010 && ve_guard "$dev" "$idx" || return 1
             if ! tc_class_owner "$dev" 8010 add; then

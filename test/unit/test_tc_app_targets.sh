@@ -36,7 +36,11 @@ target_apply() {
     assert_eq "$1" "$target_rc" "application exit status"
 }
 target_rate() {
-    assert_contains "$(awk '$3=="1:9001"' "$1.classes")" "parent 1:5 prio 0 rate $2kbit ceil $2kbit" &&
+    local budget rate=$2
+    budget=$(awk '$3=="1:5" {for(i=6;i<NF;i++)if($i=="ceil")print 1000*$(i+1)}' "$1.classes")
+    if [ "$rate" -gt "$((budget/2))" ]; then rate=$((budget/2)); fi
+    assert_contains "$(awk '$3=="1:9001"' "$1.classes")" "parent 1:5 prio 0 rate ${rate}kbit ceil $2kbit" &&
+    assert_eq "$budget" "$(awk '$5=="1:5" && $3~/^1:(9001|9e05|a01[567])$/ {for(i=6;i<NF;i++)if($i=="rate")s+=$(i+1)}END{print s}' "$1.classes")" "应用和兜底保底之和" &&
     assert_contains "$(cat "$1.filters.1:5")" 'handle 0x04000000/0xfc000000 classid 1:9001'
 }
 target_released() {
@@ -89,6 +93,7 @@ echo 'class htb 1:9012 parent 1:5 prio 1 rate 1Mbit ceil 1Mbit' >> "$peer.classe
 target_apply 14 && target_no_tc_writes &&
 assert_eq '' "$(grep -E '^ip6?tables\|.* -(N|I|A|F|X|D) ' "$MOCK_LOG")" &&
 assert_file_exists "$dirty" && assert_file_exists "$targets" &&
+assert_contains "$(cat "$peer.classes")" "1:9012 parent 1:5 prio 1 rate 1Mbit ceil 1Mbit" &&
 target_rate "$primary" 4000 && target_rate "$peer" 3000 &&
 sed -i '/1:9012 /d' "$peer.classes" &&
 echo 'class del .*classid 1:9001' > "$peer.reject" && target_apply 14 &&
@@ -141,7 +146,7 @@ test_start "仅次接口有三档 QoS 时主口保留默认子类，次口共享
 targets_seed
 sed -i '/1005: parent 1:5/d' "$peer.leaves"
 for child in 015 016 017; do
-    echo "class htb 1:a$child parent 1:5 prio 2 rate 1Mbit ceil 3Mbit" >> "$peer.classes"
+    echo "class htb 1:a$child parent 1:5 prio 2 rate 1000kbit ceil 3Mbit burst 16k cburst 16k" >> "$peer.classes"
     echo "qdisc fq_codel b$child: parent 1:a$child" >> "$peer.leaves"
 done
 cat > "$peer.filters.1:5" <<'QOS'
@@ -154,6 +159,7 @@ peer_before=$(cat "$peer.classes" "$peer.filters.1:5" "$peer.leaves")
 target_apply 0 && target_rate "$primary" 4000 && target_rate "$peer" 3000 &&
 assert_contains "$(cat "$primary.classes")" '1:9e05 parent 1:5 ' &&
 assert_not_contains "$(cat "$peer.classes")" '1:9e05 ' &&
+assert_eq 3 "$(grep -c '1:a01. parent 1:5 prio 2 rate 500kbit ceil 3Mbit burst 16k cburst 16k' "$peer.classes")" "保留三档比例并为应用预留 1500kbit" &&
 sed -i '/htb 1:5 parent 1:1 /s/3Mbit/6Mbit/g' "$peer.classes" &&
 target_apply 0 && target_rate "$peer" 4000 &&
 sed -i '/htb 1:5 parent 1:1 /s/6Mbit/3Mbit/g' "$peer.classes" &&

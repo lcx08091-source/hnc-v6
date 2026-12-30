@@ -950,13 +950,16 @@ function renderAlertsSheet(keep) {
   var showUpdate = showUpdateNotice();
   var list = (S.alerts.list || []).slice().sort(function (a, b) { return num(b.ts) - num(a.ts); });
   var groups = groupAlertsForSheet(list);
+  var expanded = keep && $('#al-body').dataset.expanded === '1';
+  var shown = expanded ? groups : groups.slice(0, 60), unread = new Set();
   var subTxt = list.length
     ? '未读 ' + S.alerts.unread + ' · 共 ' + list.length + ' 条' + (groups.length < list.length ? ' · 已折叠为 ' + groups.length + ' 项' : '')
     : showUpdate ? '1 条系统更新提醒' : '暂时没有告警';
   var html = '<div class="sub">' + subTxt +
     '</div><button type="button" class="btn sec wide press notify-entry" data-act="notifications-open">系统通知' + ico('right') + '</button>' +
     (showUpdate ? updateNoticeHtml() : '') +
-    (groups.length ? '<div>' + groups.slice(0, 60).map(function (g) {
+    (groups.length ? '<div>' + shown.map(function (g) {
+      g.unreadIds.forEach(function (id) { unread.add(id); });
       var a = g.head, ex = a && a.extra && typeof a.extra === 'object' ? a.extra : null;
       var k = ALERT_KIND[a.kind] || ['告警', 'var(--blue)'], d = a.mac ? devBy(a.mac) : null, nm = d ? d.name : (a.mac || '');
       var isHostOrigin = !!(ex && ex.origin === 'host') || (a.kind === 'leakguard' && !a.mac && /^198\.1[89]\./.test(a.ip || ''));
@@ -973,6 +976,7 @@ function renderAlertsSheet(keep) {
         '<div style="font-weight:700;font-size:14px">' + (k[2] ? '<span class="al-ic" style="color:' + k[1] + '">' + k[2] + '</span> ' : '') + esc(alertTitle(a)) + (nm ? ' · ' + esc(nm) : '') + cntBadge + '</div>' +
         '<div class="s">' + esc(a.detail || '') + (showIp ? ' · ' + esc(showIp) : '') + ' · ' + ago(a.ts) + '</div>' + (acts ? '<div class="acts">' + acts + '</div>' : '') + '</div></div>';
     }).join('') + '</div>' : showUpdate ? '' : '<div class="empty">' + uiSvg('check') + ' 一切正常</div>');
+  if (shown.length < groups.length) html += '<button type="button" class="btn sec wide press" id="al-more">显示剩余 ' + (groups.length - shown.length) + ' 项</button>';
   // 回读和本机提醒只更新内容区。确认按钮和焦点属于本次打开的面板。
   if (keep) {
     var body = sheetBodyEl(), y = body.scrollTop;
@@ -980,6 +984,14 @@ function renderAlertsSheet(keep) {
     body.scrollTop = y;
   } else sheet('<h3>告警</h3><div id="al-body">' + html + '</div><div id="al-actions" class="al-foot-btns"></div>',
     { kind: 'alerts', tall: true });
+  $('#al-body')._shownUnread = unread;
+  var more = $('#al-more');
+  if (more) more.onclick = function () {
+    $('#al-body').dataset.expanded = '1';
+    renderAlertsSheet(true);
+    var next = $$('#al-body .alrow')[shown.length];
+    if (next) { next.tabIndex = -1; next.focus({preventScroll:true}); }
+  };
   renderAlertActions();
   if (showUpdate) {
     $('#al-copy-update').onclick = function () {
@@ -1044,8 +1056,7 @@ function renderAlertActions(ask) {
   var all = $('#al-all'), clr = $('#al-clear');
   if (all) all.onclick = function () {
     if (!active(all)) return;
-    api.action('alert_dismiss_all', {}).then(function () { toast('已全部标为已读'); return loadAlerts(); })
-      .catch(function (e) { toast(errText(e), 'err'); });
+    alertAction('all');
   };
   if (clr) clr.onclick = function () { if (active(clr)) renderAlertActions(true); };
 }
@@ -1073,34 +1084,72 @@ var alertFresh = {};   // 打开面板时还未读的告警: 本次面板里保�
 function openAlerts() {
   alertFresh = {}; S.alerts.list.forEach(function (a) { if (!a.seen) alertFresh[a.id] = 1; });
   renderAlertsSheet(false);
-  var foot = alertFooter();
-  loadAlerts().then(function () {
+  var opened = alertFresh, foot = alertFooter(), session = S.dpiSession;
+  function active() {
+    return opened === alertFresh && session === S.dpiSession && S.connected && foot && foot === alertFooter() && !foot._manualAll;
+  }
+  loadAlerts().then(function (ok) {
+    // 只确认初次回读和提交时都已展示的分组，分页以外、后来新增或已移除的记录仍由用户处理。
+    if (ok === false || !active()) return;
+    var pending = Array.from($('#al-body')._shownUnread).slice(0, 60);
+    if (!pending.length) return;
     setTimeout(function () {
-      if (foot !== alertFooter() || alertClearBusy || $('#al-clear-confirm')) return;
-      var ids = S.alerts.list.filter(function (a) { return !a.seen; }).slice(0, 60).map(function (a) { return a.id; });
-      if (ids.length) api.action('alert_mark_seen', { ids: ids.join(',') }).then(loadAlerts).catch(function () {});
+      if (!active() || document.hidden || SM.closing || alertClearBusy || $('#al-clear-confirm')) return;
+      var visible = $('#al-body')._shownUnread;
+      var ids = pending.filter(function (id) { return visible.has(id) && !(foot._manualIds && foot._manualIds.has(String(id))); });
+      if (ids.length) alertAction('auto', ids.join(','));
     }, 800);
   });
 }
 function alertAction(kind, id, mac) {
+  var session = S.dpiSession, foot = alertFooter();
+  // 手动提交失败时，自动已读不能替用户重试。其他分组仍按原窗口处理。
+  if (foot && kind === 'all') foot._manualAll = true;
+  else if (foot && kind !== 'auto') {
+    if (!foot._manualIds) foot._manualIds = new Set();
+    String(id).split(',').forEach(function (key) { foot._manualIds.add(key); });
+  }
+  if (!S.connected) { toast('尚未连接，请稍后重试', 'warn'); return; }
   var firstId = String(id || '').split(',')[0];
   var d = devBy(mac) || { mac: mac, name: mac, ip: '' };
-  var seen = function () { return api.action('alert_mark_seen', { ids: String(id) }).catch(function () {}); };
-  var known = function () { return api.action('alert_mark_known', { mac: mac }).catch(function () {}); };
-  if (kind === 'seen') return seen().then(loadAlerts);
-  if (kind === 'merge') { var al = (S.alerts.list || []).filter(function (x) { return String(x.id) === firstId; })[0], ex = al && al.extra && typeof al.extra === 'object' ? al.extra : null; seen().then(loadAlerts); mergeSheet(mac, ex && ex.old_mac, ex); return; }
+  function current() { return S.connected && session === S.dpiSession; }
+  function seen() {
+    var write = kind === 'all' ? api.action('alert_dismiss_all', {}) : api.action('alert_mark_seen', { ids: String(id) });
+    return write.then(function () {
+      if (!current()) return;
+      if (kind === 'all') toast('已全部标为已读');
+      return loadAlerts().then(function (ok) {
+        if (ok === false && current() && foot === alertFooter()) toast('已标为已读，刷新失败，请重新核对', 'warn');
+      });
+    }, function (e) {
+      var saved = kind === 'known' || kind === 'rename' ? '已记为认识的设备，' : kind === 'block' ? '已封锁，' : '';
+      if (current() && (kind !== 'auto' || foot === alertFooter())) toast(saved + '已读未确认 · ' + errText(e), 'warn');
+    });
+  }
+  function known() {
+    if (!current()) return;
+    return api.action('alert_mark_known', { mac: mac }).then(function () {
+      if (!current()) return;
+      if (kind === 'known') toast('已记为认识的设备');
+      return seen();
+    }, function (e) {
+      if (current()) toast((kind === 'rename' ? '备注已保存，' : '') + '认识状态未确认 · ' + errText(e), 'warn');
+    });
+  }
+  if (kind === 'seen' || kind === 'auto' || kind === 'all') return seen();
+  if (kind === 'merge') { var al = (S.alerts.list || []).filter(function (x) { return String(x.id) === firstId; })[0], ex = al && al.extra && typeof al.extra === 'object' ? al.extra : null; seen(); mergeSheet(mac, ex && ex.old_mac, ex); return; }
   if (kind === 'unmerge') {
     var alU = (S.alerts.list || []).filter(function (x) { return String(x.id) === firstId; })[0];
     var exU = alU && alU.extra && typeof alU.extra === 'object' ? alU.extra : null;
-    seen().then(loadAlerts);
+    seen();
     if (typeof unmergeSheet === 'function') unmergeSheet(mac, (exU && (exU.old_mac || exU.from_mac)) || d.mergedFrom || '', (exU && exU.old_name) || d.mergedFromName || '');
     return;
   }
-  if (kind === 'known') return Promise.all([known(), seen()]).then(function () { toast('已记为认识的设备'); return loadAlerts(); });
-  if (kind === 'rename') { Promise.all([known(), seen()]).then(loadAlerts); renameSheet(mac, d.name === mac ? '' : d.name); return; }
+  if (kind === 'known') return known();
+  if (kind === 'rename') return renameSheet(mac, d.name === mac ? '' : d.name, known);
   if (kind === 'block') {
     closeSheet(0);
-    return blockDevice(d).then(function (ok) { if (ok) return Promise.all([seen(), known()]).then(loadAlerts); });
+    return blockDevice(d).then(function (ok) { if (ok && current()) return seen(); });
   }
 }
 
@@ -1393,9 +1442,9 @@ function drawerExitDelay() {
 
 /* ═════════════════════ v6.1.0-rc.1 一句话热点省电与健康体检单（按需拉取 · 平时 0 轮询） ═════════════════════ */
 var QH_DEF_META = {
-  hotspot_forward: { title: '热点连通与转发通路', icon: 'wifi', color: 'blue', target: 'scard-hs', targetLabel: '热点设置' },
+  hotspot_forward: { title: '热点与转发设置', icon: 'wifi', color: 'blue', target: 'scard-hs', targetLabel: '热点设置' },
   zero_wakeup_power: { title: '守护进程后台负载', icon: 'bolt', color: 'green', target: 'pwr', targetLabel: '功耗自测' },
-  shaping_offload: { title: '限速生效与防加速绕过', icon: 'shield', color: 'orange', target: 'scard-dpv', targetLabel: '限速检验' },
+  shaping_offload: { title: '限速与加速规则一致性', icon: 'shield', color: 'orange', target: 'scard-dpv', targetLabel: '限速检验' },
   tmpfs_config: { title: '内存空间与配置完整性', icon: 'cpu', color: 'purple', target: 'json-health', targetLabel: '配置健康' }
 };
 var QH_FIX_LABELS = {
@@ -1405,7 +1454,7 @@ var QH_FIX_LABELS = {
   dataplane_verify_run: '一键重下发修复限速',
   self_attrib_purge: '一键清理运行空间',
   json_doctor_repair: '一键修复损坏配置',
-  refresh: '一键恢复网关转发',
+  refresh: '重新扫描设备',
   clsact_mode_set: '一键切为始终兜底',
   cache_clear: '一键释放运行空间'
 };
@@ -1420,14 +1469,35 @@ function qhNormStatus(raw) {
 }
 function qhPickCards(r) {
   if (!r || typeof r !== 'object') return [];
-  if (Array.isArray(r.cards)) return r.cards;
-  if (Array.isArray(r.items)) return r.items;
-  if (Array.isArray(r.checks)) return r.checks;
-  if (Array.isArray(r.dimensions)) return r.dimensions;
-  return [];
+  var cards = [r.cards, r.items, r.checks, r.dimensions].find(Array.isArray);
+  return cards && cards.every(function (c) {
+    return c && typeof c === 'object' && (c.id || c.key || c.title || c.label || c.name);
+  }) ? cards : [];
 }
 function qhAppPending(c) {
   return !!c && c.id === 'shaping_offload' && (c.reason_code === 'app_limits_pending' || !!c.metrics && c.metrics.app_limits_pending === true);
+}
+// 设置摘要与弹层使用相同结论，避免总评正常掩盖待同步或不可读的分项。
+function qhSummaryState(raw) {
+  var cards = qhPickCards(raw);
+  var declared = raw.overall || raw.status || raw.overall_status || raw.level || raw.grade;
+  var initial = declared ? qhNormStatus(declared) : 'ok';
+  var worst = cards.length ? initial : 'unavailable';
+  var rank = { ok: 0, info: 1, unavailable: 2, warn: 3, fail: 4 };
+  cards.forEach(function (c) {
+    var st = qhNormStatus(c.status || c.level || c.state);
+    if (rank[st] > rank[worst]) worst = st;
+  });
+  var fallback = { ok: '当前检查项未见异常', fail: '有异常项，请查看下方原因', warn: '部分设置需要核对',
+    unavailable: '部分状态暂不可读，请稍后复测', info: '请查看各项检查结果' };
+  var summary = raw.summary && typeof raw.summary === 'object' ? raw.summary : null;
+  var headline = worst === initial && (raw.headline || raw.one_liner || raw.summary_text ||
+    (typeof raw.summary === 'string' && raw.summary) || (summary && (summary.headline || summary.text)));
+  if (worst !== 'fail' && initial === 'ok' && cards.some(qhAppPending)) {
+    worst = 'warn';
+    headline = '应用限速待同步，请稍后复测';
+  }
+  return { status: worst, headline: String(headline || fallback[worst]) };
 }
 function qhParseActionSpec(specStr, extraParams) {
   var raw = String(specStr || '').trim();
@@ -1457,14 +1527,14 @@ function qhParseActionSpec(specStr, extraParams) {
 function renderQuickHealthSheet(raw, keepScroll) {
   var sh = $('#sheet');
   var bodyHtml = '';
+  var heading = '<h3>一句话省电与健康体检</h3>' +
+    '<div class="sub">按需检查转发设置、后台负载、限速规则和运行空间。实际联网与速率请在客户端验证。</div>';
   if (!raw) {
-    bodyHtml = '<h3>一句话省电与健康体检</h3>' +
-      '<div class="sub">按需秒检热点转发、待机省电、限速生效与内存空间（平时 0 轮询）</div>' +
+    bodyHtml = heading +
       '<div class="dbox" style="text-align:center;padding:24px 14px"><span class="spin" style="margin-right:8px;vertical-align:-2px"></span>正在读取实时健康状态…</div>' +
       '<div class="btns" style="margin-top:12px"><button type="button" class="btn sec wide press" data-close>关闭</button></div>';
   } else if (raw._err) {
-    bodyHtml = '<h3>一句话省电与健康体检</h3>' +
-      '<div class="sub">按需秒检热点转发、待机省电、限速生效与内存空间（平时 0 轮询）</div>' +
+    bodyHtml = heading +
       '<div class="qh-hero is-warn">' +
         '<span class="qh-hero-ic">' + ico('warn') + '</span>' +
         '<div class="qh-hero-txt"><div class="qh-hero-t">暂未获取到实时体检结果</div><div class="qh-hero-s">' + esc(raw._err) + '</div></div>' +
@@ -1477,31 +1547,10 @@ function renderQuickHealthSheet(raw, keepScroll) {
       '<div class="btns" style="margin-top:12px"><button type="button" class="btn sec press" data-act="qh-refresh">' + ico('refresh') + '<span>重试体检</span></button><button type="button" class="btn pri press" data-close>关闭</button></div>';
   } else {
     var cards = qhPickCards(raw);
-    var hasExplicitOverall = Boolean(raw.overall || raw.status || raw.overall_status || raw.level || raw.grade);
-    var worst = hasExplicitOverall ? qhNormStatus(raw.overall || raw.status || raw.overall_status || raw.level || raw.grade) : (cards.length ? 'ok' : 'unavailable');
-    var rankOf = function (st) {
-      return st === 'fail' ? 4 : (st === 'warn' ? 3 : (st === 'unavailable' ? 2 : (st === 'info' ? 1 : 0)));
-    };
-    if (!hasExplicitOverall && cards.length) {
-      cards.forEach(function (c) {
-        var cs = qhNormStatus(c && (c.status || c.level || c.state));
-        if (rankOf(cs) > rankOf(worst)) worst = cs;
-      });
-    }
+    var outcome = qhSummaryState(raw), worst = outcome.status, headline = outcome.headline;
     var sumObj = raw.summary && typeof raw.summary === 'object' ? raw.summary : null;
-    var defaultHeadline = worst === 'ok'
-      ? '热点转发、后台负载和限速规则检查通过'
-      : (worst === 'fail'
-        ? '发现影响上网或限速的异常项，可点击下方按钮一键修复'
-        : (worst === 'warn'
-          ? '热点运行正常，有部分省电或加速项可一键优化'
-          : (worst === 'unavailable'
-            ? '部分内核或系统状态暂不可读，已按中性提示如实展示'
-            : '当前体检快照已就绪，可按提示查看各分项状态')));
-    var headline = String(raw.headline || raw.one_liner || raw.summary_text || (typeof raw.summary === 'string' ? raw.summary : '') || (sumObj && (sumObj.headline || sumObj.text)) || defaultHeadline);
     var subline = String(raw.subline || raw.subtitle || raw.detail || (sumObj && sumObj.detail) || ('本机按需快照检测 · 平时后台 0 额外轮询' + (raw.checked_at ? ' · ' + ago(raw.checked_at) : '')));
-    if (worst === 'ok' && cards.some(qhAppPending)) { worst = 'warn'; headline = '应用限速待同步，请稍后复测'; }
-    var heroCls = worst === 'fail' ? ' is-fail' : (worst === 'warn' ? ' is-warn' : '');
+    var heroCls = worst === 'fail' ? ' is-fail' : (worst === 'ok' ? '' : ' is-warn');
     var heroIc = worst === 'fail' ? 'warn' : (worst === 'warn' || worst === 'unavailable' || worst === 'info' ? 'info' : 'shield');
     var shownPowerBtn = false;
 
@@ -1529,6 +1578,13 @@ function renderQuickHealthSheet(raw, keepScroll) {
       var fixParams = (c.fix_params && typeof c.fix_params === 'object') ? c.fix_params : ((c.fix && typeof c.fix.params === 'object') ? c.fix.params : null);
       var spec = c.fix_kind === 'nav' ? null : qhParseActionSpec(fixRaw, fixParams);
       var fixLbl = String(c.fix_label || c.fix_text || (c.fix && c.fix.label) || (spec && QH_FIX_LABELS[spec.name]) || '一键修复');
+      // 兼容旧服务端把 refresh 标成恢复转发的回包。
+      if (spec && spec.name === 'refresh') {
+        fixLbl = QH_FIX_LABELS.refresh;
+        if (c.reason_code === 'ip_forward_disabled' || /恢复.*转发/.test(cDet)) {
+          cDet = '请在系统设置中核对网络共享。重新扫描只更新设备列表，不会更改转发开关。';
+        }
+      }
       var jumpTo = String(c.jump_target || c.target || c.nav_target || meta.target || '');
       var jumpLbl = String((c.fix_kind === 'nav' && c.fix_label) ? c.fix_label : (c.jump_label || c.target_label || meta.targetLabel || '前往设置'));
       var acts = '';
@@ -1562,8 +1618,7 @@ function renderQuickHealthSheet(raw, keepScroll) {
       '</div>';
     }
 
-    bodyHtml = '<h3>一句话省电与健康体检</h3>' +
-      '<div class="sub">按需秒检热点转发、待机省电、限速生效与内存空间（平时 0 轮询）</div>' +
+    bodyHtml = heading +
       '<div class="qh-hero' + heroCls + '">' +
         '<span class="qh-hero-ic">' + ico(heroIc) + '</span>' +
         '<div class="qh-hero-txt"><div class="qh-hero-t">' + esc(headline) + '</div><div class="qh-hero-s">' + esc(subline) + '</div></div>' +
@@ -1581,27 +1636,28 @@ function renderQuickHealthSheet(raw, keepScroll) {
   }
 }
 function openQuickHealthSheet(forceRefresh) {
-  var isOpen = $('#sheet') && $('#sheet').classList.contains('show') && $('#sheet').dataset.kind === 'quick-health';
-  if (!forceRefresh && S.quickHealth && !S.quickHealth._err && isOpen) {
-    renderQuickHealthSheet(S.quickHealth, true);
-  } else if (!isOpen) {
-    renderQuickHealthSheet(S.quickHealth && !forceRefresh ? S.quickHealth : null, false);
+  var isOpen = function () {
+    var sh = $('#sheet');
+    return sh && sh.classList.contains('show') && sh.dataset.kind === 'quick-health';
+  };
+  if (S.quickHealthFixBusy) {
+    if (!isOpen()) renderQuickHealthSheet({ _err: '体检操作仍在进行，请稍后重新检查' }, false);
+    else toast('体检操作仍在进行，请稍候', 'warn');
+    return Promise.resolve(null);
   }
+  var seq = S.quickHealthSeq = (S.quickHealthSeq || 0) + 1, session = S.dpiSession;
+  renderQuickHealthSheet(null, isOpen());
   return api.get('/api/health_check', forceRefresh ? { refresh: 1 } : null, { timeout: 12000 }).then(function (r) {
-    S.quickHealth = r || {};
-    if ($('#sheet') && $('#sheet').classList.contains('show') && $('#sheet').dataset.kind === 'quick-health') {
-      renderQuickHealthSheet(S.quickHealth, true);
-    }
-    if (S.page === 'settings' && typeof renderSettings === 'function') renderSettings(false);
-    return S.quickHealth;
+    if (!qhPickCards(r).length) throw new Error('未收到完整体检结果');
+    return r;
   }).catch(function (e) {
-    var errObj = { _err: errText(e) };
-    if ($('#sheet') && $('#sheet').classList.contains('show') && $('#sheet').dataset.kind === 'quick-health') {
-      renderQuickHealthSheet(errObj, true);
-    } else {
-      toast('体检读取失败：' + errText(e), 'err');
-    }
-    return errObj;
+    return { _err: errText(e) };
+  }).then(function (r) {
+    if (seq !== S.quickHealthSeq || session !== S.dpiSession) return null;
+    S.quickHealth = r;
+    if (isOpen()) renderQuickHealthSheet(r, true);
+    if (S.page === 'settings' && typeof renderSettings === 'function') renderSettings(false);
+    return r;
   });
 }
 function execQuickHealthFix(fixActRaw, fixParamsObj, btnEl) {
@@ -1617,21 +1673,27 @@ function execQuickHealthFix(fixActRaw, fixParamsObj, btnEl) {
   }
   var label = QH_FIX_LABELS[spec.name] || '解除连接封锁';
   var repair = isDataplaneRepair(spec.name, spec.params);
+  var verify = spec.name === 'dataplane_verify_run';
   if (api.syncBusy) { toast(errText(repairConflict()), 'warn'); return Promise.resolve(false); }
-  if (api.repairBusy || (repair && (S.quickRepairBusy || (typeof DPV_STATE !== 'undefined' && DPV_STATE.loading) || api.queuedActions || api.writeInFlight))) {
+  if (S.quickHealthFixBusy || S.quickRepairBusy || api.repairBusy ||
+      (verify && typeof DPV_STATE !== 'undefined' && (DPV_STATE.loading || DPV_STATE.reading)) ||
+      (repair && (api.queuedActions || api.writeInFlight))) {
     toast('有其他操作正在执行，本次未提交，请稍后重试', 'warn');
     return Promise.resolve(false);
   }
-  if (repair) {
-    S.quickRepairBusy = true;
-    toast('正在修复限速，最长约 3 分钟。其他修改请在完成后提交。', 'warn');
-  }
+  // 从提交到复测共用同一代次。旧快照和旧会话不能覆盖本次结果或继续执行下一步。
+  var seq = S.quickHealthSeq = (S.quickHealthSeq || 0) + 1, session = S.dpiSession;
+  var current = function () { return seq === S.quickHealthSeq && session === S.dpiSession; };
+  S.quickHealthFixBusy = true;
+  if (verify) S.quickRepairBusy = true;
+  if (repair) toast('正在修复限速，最长约 3 分钟。其他修改请在完成后提交。', 'warn');
   var feedback = function (r) {
     var status = r && r.status;
     if (spec.name === 'hotspot_start' && r && r.ok === true && status === 'queued') {
       return { ok: true, text: '热点启动请求已提交，等待系统确认', tone: 'warn' };
     }
     var ok = !!r && r.ok === true && (!status || status === 'applied' || status === 'verified');
+    if (ok && spec.name === 'refresh') return { ok: true, text: '已请求重新扫描设备，不会更改转发开关', tone: 'ok' };
     var state = status === 'partial' ? '仅部分完成' : status === 'pending_sync' ? '待同步' :
       !ok ? '执行未确认' : status === 'verified' ? '已核验' : '请求已下发';
     var text = label + ' · ' + state;
@@ -1641,6 +1703,7 @@ function execQuickHealthFix(fixActRaw, fixParamsObj, btnEl) {
   var runChain = function () {
     if (spec.name === 'clsact_mode_set') return changeGuardMode(spec.params.mode);
     return api.action(spec.name, spec.params).then(function (res) {
+      if (!current()) return null;
       if (spec.name === 'self_studio_start') return studioWriteFeedback(res, spec.params.mode);
       var first = feedback(res);
       var next = spec.name === 'self_attrib_purge' ? 'cache_clear' : spec.name === 'cache_clear' ? 'self_attrib_purge' : '';
@@ -1654,12 +1717,17 @@ function execQuickHealthFix(fixActRaw, fixParamsObj, btnEl) {
     });
   };
   var run = runChain().catch(function (e) {
+    if (e.body && e.body.error === 'diagnostic busy') {
+      return { ok: false, text: '限速核验正在进行，本次操作未提交，请稍后重试', tone: 'warn' };
+    }
     if (e.body && (e.body.status === 'partial' || e.body.status === 'pending_sync')) return feedback(e.body);
     return { ok: false, text: label + '未确认 · ' + errText(e), tone: 'err' };
   }).then(function (result) {
+    if (!current()) return false;
     toast(result.text, result.tone);
     var waitMs = !result.ok ? 0 : spec.name === 'restart_service' ? 2200 : spec.name === 'hotspot_start' ? 1500 : 250;
     return new Promise(function (resolve) { setTimeout(resolve, waitMs); }).then(function () {
+      if (!current()) return null;
       return Promise.all([
         api.get('/api/health_check', { refresh: 1 }, { timeout: 12000 }).then(function (hr) {
           if (!hr || !qhPickCards(hr).length) throw new Error('未收到完整体检结果');
@@ -1669,6 +1737,7 @@ function execQuickHealthFix(fixActRaw, fixParamsObj, btnEl) {
         typeof loadConfig === 'function' ? loadConfig().catch(function () {}) : Promise.resolve()
       ]);
     }).then(function (values) {
+      if (!values || !current()) return false;
       var hr = values[0];
       S.quickHealth = hr;
       var sh = $('#sheet');
@@ -1683,11 +1752,14 @@ function execQuickHealthFix(fixActRaw, fixParamsObj, btnEl) {
       return result.ok && !hr._err;
     });
   }).catch(function (e) {
-    toast(errText(e), 'err');
+    if (current()) toast(errText(e), 'err');
     return false;
   });
-  if (repair) run = run.then(function (ok) { S.quickRepairBusy = false; return ok; },
-    function (e) { S.quickRepairBusy = false; throw e; });
+  var release = function () {
+    S.quickHealthFixBusy = false;
+    if (verify) S.quickRepairBusy = false;
+  };
+  run = run.then(function (ok) { release(); return ok; }, function (e) { release(); throw e; });
   return btnEl && typeof busyWhile === 'function' ? busyWhile(btnEl, run) : run;
 }
 function jumpQuickHealthTarget(target, cardId) {

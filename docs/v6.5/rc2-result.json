@@ -1,0 +1,847 @@
+{
+  "version": "v6.5.0-rc.2",
+  "versionCode": "6049302",
+  "webroot_sha256": "6f6a914713523612756371aefb61e5c6d09a94981ac51015e68949512f0ed829",
+  "native_sha256": "ee524de136c8efbd497206d50f442588e76e127a34c78a06b4a843423e6abc30",
+  "private_netns": 3,
+  "programs": [
+    "hnc_dpid",
+    "hnc_httpd",
+    "hnc_launcher",
+    "hnc_watchdog",
+    "hotspotd"
+  ],
+  "linux": {
+    "kernel": "6.12.122+deb13-cloud-amd64",
+    "environment": "isolated-netns",
+    "start": "2026-12-30T00:43:45+00:00",
+    "end": "2026-12-30T00:53:26+00:00",
+    "sha256_sla": "f520e73273e3d3bd66d536427e125375330b94d3cb51b2ad2e89ca2b6aed9302"
+  },
+  "iperf3": "iperf 3.18",
+  "iperf3_single": {
+    "rates_mbps": {
+      "1": {
+        "n": 8,
+        "min": 0.9437,
+        "max": 0.9658
+      },
+      "20": {
+        "n": 8,
+        "min": 18.859,
+        "max": 19.3238
+      },
+      "100": {
+        "n": 8,
+        "min": 94.3368,
+        "max": 96.6188
+      }
+    },
+    "max_abs_percent": 5.705,
+    "retries": 0,
+    "udp_overload_loss_percent": {
+      "n": 12,
+      "min": 0,
+      "max": 8.622
+    }
+  },
+  "parallel": {
+    "netlink_htb": {
+      "total_mbps_10": {
+        "n": 8,
+        "min": 9.427,
+        "max": 9.5683
+      },
+      "each_mbps_after_global_off": {
+        "n": 8,
+        "min": 18.8616,
+        "max": 19.1292
+      },
+      "measurements": [
+        {
+          "name": "default-v4-down",
+          "total_mbps": 9.5683,
+          "error_pct": -4.317,
+          "devices_mbps": [
+            4.7939,
+            4.7744
+          ]
+        },
+        {
+          "name": "default-v4-up",
+          "total_mbps": 9.5604,
+          "error_pct": -4.396,
+          "devices_mbps": [
+            4.785,
+            4.7754
+          ]
+        },
+        {
+          "name": "default-v6-down",
+          "total_mbps": 9.437,
+          "error_pct": -5.63,
+          "devices_mbps": [
+            4.7085,
+            4.7285
+          ]
+        },
+        {
+          "name": "default-v6-up",
+          "total_mbps": 9.427,
+          "error_pct": -5.73,
+          "devices_mbps": [
+            4.722,
+            4.705
+          ]
+        },
+        {
+          "name": "both-v4-down",
+          "total_mbps": 9.5679,
+          "error_pct": -4.321,
+          "devices_mbps": [
+            4.7904,
+            4.7775
+          ]
+        },
+        {
+          "name": "both-v4-up",
+          "total_mbps": 9.5619,
+          "error_pct": -4.381,
+          "devices_mbps": [
+            4.7907,
+            4.7712
+          ]
+        },
+        {
+          "name": "both-v6-down",
+          "total_mbps": 9.4408,
+          "error_pct": -5.592,
+          "devices_mbps": [
+            4.7255,
+            4.7153
+          ]
+        },
+        {
+          "name": "both-v6-up",
+          "total_mbps": 9.4314,
+          "error_pct": -5.686,
+          "devices_mbps": [
+            4.722,
+            4.7094
+          ]
+        },
+        {
+          "name": "reset-v4-down",
+          "total_mbps": 38.2547,
+          "error_pct": -4.363,
+          "devices_mbps": [
+            19.129,
+            19.1257
+          ]
+        },
+        {
+          "name": "reset-v4-up",
+          "total_mbps": 38.2533,
+          "error_pct": -4.367,
+          "devices_mbps": [
+            19.1292,
+            19.1241
+          ]
+        },
+        {
+          "name": "reset-v6-down",
+          "total_mbps": 37.7261,
+          "error_pct": -5.685,
+          "devices_mbps": [
+            18.8617,
+            18.8644
+          ]
+        },
+        {
+          "name": "reset-v6-up",
+          "total_mbps": 37.7262,
+          "error_pct": -5.685,
+          "devices_mbps": [
+            18.8616,
+            18.8646
+          ]
+        }
+      ]
+    },
+    "tc_shell": {
+      "total_mbps_10": {
+        "n": 8,
+        "min": 9.422,
+        "max": 9.6341
+      },
+      "each_mbps_after_global_off": {
+        "n": 8,
+        "min": 18.8618,
+        "max": 19.1341
+      },
+      "measurements": [
+        {
+          "name": "default-v4-down",
+          "total_mbps": 9.5715,
+          "error_pct": -4.285,
+          "devices_mbps": [
+            4.7776,
+            4.7939
+          ]
+        },
+        {
+          "name": "default-v4-up",
+          "total_mbps": 9.6341,
+          "error_pct": -3.659,
+          "devices_mbps": [
+            4.8239,
+            4.8102
+          ]
+        },
+        {
+          "name": "default-v6-down",
+          "total_mbps": 9.4396,
+          "error_pct": -5.604,
+          "devices_mbps": [
+            4.7285,
+            4.7111
+          ]
+        },
+        {
+          "name": "default-v6-up",
+          "total_mbps": 9.4283,
+          "error_pct": -5.717,
+          "devices_mbps": [
+            4.7546,
+            4.6737
+          ]
+        },
+        {
+          "name": "both-v4-down",
+          "total_mbps": 9.5682,
+          "error_pct": -4.318,
+          "devices_mbps": [
+            4.7743,
+            4.7939
+          ]
+        },
+        {
+          "name": "both-v4-up",
+          "total_mbps": 9.5628,
+          "error_pct": -4.372,
+          "devices_mbps": [
+            4.7716,
+            4.7912
+          ]
+        },
+        {
+          "name": "both-v6-down",
+          "total_mbps": 9.4241,
+          "error_pct": -5.759,
+          "devices_mbps": [
+            4.7186,
+            4.7055
+          ]
+        },
+        {
+          "name": "both-v6-up",
+          "total_mbps": 9.422,
+          "error_pct": -5.78,
+          "devices_mbps": [
+            4.7194,
+            4.7026
+          ]
+        },
+        {
+          "name": "reset-v4-down",
+          "total_mbps": 38.2587,
+          "error_pct": -4.353,
+          "devices_mbps": [
+            19.1341,
+            19.1246
+          ]
+        },
+        {
+          "name": "reset-v4-up",
+          "total_mbps": 38.2496,
+          "error_pct": -4.376,
+          "devices_mbps": [
+            19.1229,
+            19.1267
+          ]
+        },
+        {
+          "name": "reset-v6-down",
+          "total_mbps": 37.7303,
+          "error_pct": -5.674,
+          "devices_mbps": [
+            18.8652,
+            18.8651
+          ]
+        },
+        {
+          "name": "reset-v6-up",
+          "total_mbps": 37.7274,
+          "error_pct": -5.681,
+          "devices_mbps": [
+            18.8618,
+            18.8656
+          ]
+        }
+      ]
+    }
+  },
+  "two_clients": {
+    "total_mbps_10": {
+      "n": 16,
+      "min": 9.422,
+      "max": 9.6341
+    },
+    "global_off_cases": 8,
+    "each_mbps_20": {
+      "n": 16,
+      "min": 18.8616,
+      "max": 19.1341
+    }
+  },
+  "one_client": [
+    {
+      "phase": "global",
+      "target_mbps": 10,
+      "direction": "down",
+      "mbps": 9.5652,
+      "passed": true
+    },
+    {
+      "phase": "global",
+      "target_mbps": 10,
+      "direction": "up",
+      "mbps": 9.5583,
+      "passed": true
+    },
+    {
+      "phase": "added",
+      "target_mbps": 10,
+      "direction": "down",
+      "mbps": 9.4369,
+      "passed": true
+    },
+    {
+      "phase": "added",
+      "target_mbps": 10,
+      "direction": "up",
+      "mbps": 9.43,
+      "passed": true
+    },
+    {
+      "phase": "down",
+      "target_mbps": 10,
+      "direction": "down",
+      "mbps": 9.5582,
+      "passed": true
+    },
+    {
+      "phase": "down",
+      "target_mbps": 20,
+      "direction": "up",
+      "mbps": 19.1269,
+      "passed": true
+    },
+    {
+      "phase": "up",
+      "target_mbps": 20,
+      "direction": "down",
+      "mbps": 18.8615,
+      "passed": true
+    },
+    {
+      "phase": "up",
+      "target_mbps": 10,
+      "direction": "up",
+      "mbps": 9.4247,
+      "passed": true
+    },
+    {
+      "phase": "removed",
+      "target_mbps": 20,
+      "direction": "down",
+      "mbps": 19.1175,
+      "passed": true
+    },
+    {
+      "phase": "removed",
+      "target_mbps": 20,
+      "direction": "up",
+      "mbps": 19.1299,
+      "passed": true
+    },
+    {
+      "phase": "reapplied",
+      "target_mbps": 10,
+      "direction": "down",
+      "mbps": 9.5651,
+      "passed": true
+    },
+    {
+      "phase": "reapplied",
+      "target_mbps": 10,
+      "direction": "up",
+      "mbps": 9.6044,
+      "passed": true
+    }
+  ],
+  "rebind": {
+    "paused_http": 202,
+    "paused": {
+      "ok": false,
+      "error": "dpi rebind failed",
+      "detail": "DPI 采集已禁用。启用采集后请重新核验。",
+      "status": "pending_sync",
+      "steps": {
+        "binding": "pending",
+        "config": "skipped"
+      }
+    },
+    "off": {
+      "mode": "disabled",
+      "events": 0,
+      "s": 0.022
+    },
+    "forwarding_https_200": 5,
+    "resumed_http": 200,
+    "resumed": {
+      "ok": true,
+      "detail": "已核验 DPI 绑定到 wlan2（ifindex 2）。流量可见性请以新采样为准。",
+      "status": "verified",
+      "steps": {
+        "binding": "verified",
+        "config": "skipped"
+      }
+    },
+    "on": {
+      "mode": "ok",
+      "events": 11,
+      "s": 5.172
+    },
+    "after_rebind": {
+      "mode": "ok",
+      "events": 23,
+      "s": 5.108
+    },
+    "same_process": true
+  },
+  "latency_ms": {
+    "v4": {
+      "direct": {
+        "sent": 100,
+        "received": 100,
+        "lost": 0,
+        "p50_ms": 0.037,
+        "p95_ms": 0.043,
+        "max_ms": 1.18
+      },
+      "light": {
+        "sent": 100,
+        "received": 100,
+        "lost": 0,
+        "p50_ms": 0.067,
+        "p95_ms": 0.074,
+        "max_ms": 0.526
+      },
+      "p95_delta_ms": 0.031,
+      "down": {
+        "saturated": {
+          "sent": 100,
+          "received": 100,
+          "lost": 0,
+          "p50_ms": 0.326,
+          "p95_ms": 0.581,
+          "max_ms": 0.635
+        },
+        "recovery": {
+          "sent": 40,
+          "received": 40,
+          "lost": 0,
+          "p50_ms": 0.063,
+          "p95_ms": 0.077,
+          "max_ms": 0.085
+        }
+      },
+      "up": {
+        "saturated": {
+          "sent": 100,
+          "received": 100,
+          "lost": 0,
+          "p50_ms": 0.376,
+          "p95_ms": 0.616,
+          "max_ms": 0.644
+        },
+        "recovery": {
+          "sent": 40,
+          "received": 40,
+          "lost": 0,
+          "p50_ms": 0.068,
+          "p95_ms": 0.119,
+          "max_ms": 0.193
+        }
+      }
+    },
+    "v6": {
+      "direct": {
+        "sent": 100,
+        "received": 100,
+        "lost": 0,
+        "p50_ms": 0.044,
+        "p95_ms": 0.058,
+        "max_ms": 0.227
+      },
+      "light": {
+        "sent": 100,
+        "received": 100,
+        "lost": 0,
+        "p50_ms": 0.068,
+        "p95_ms": 0.081,
+        "max_ms": 0.119
+      },
+      "p95_delta_ms": 0.023,
+      "down": {
+        "saturated": {
+          "sent": 100,
+          "received": 100,
+          "lost": 0,
+          "p50_ms": 0.321,
+          "p95_ms": 0.618,
+          "max_ms": 0.875
+        },
+        "recovery": {
+          "sent": 40,
+          "received": 40,
+          "lost": 0,
+          "p50_ms": 0.07,
+          "p95_ms": 0.08,
+          "max_ms": 0.798
+        }
+      },
+      "up": {
+        "saturated": {
+          "sent": 100,
+          "received": 100,
+          "lost": 0,
+          "p50_ms": 0.266,
+          "p95_ms": 0.618,
+          "max_ms": 0.677
+        },
+        "recovery": {
+          "sent": 40,
+          "received": 40,
+          "lost": 0,
+          "p50_ms": 0.072,
+          "p95_ms": 0.084,
+          "max_ms": 0.094
+        }
+      }
+    }
+  },
+  "stable": {
+    "seconds": 180.0,
+    "poll": {
+      "health": {
+        "count": 180,
+        "p50_ms": 0.683,
+        "p95_ms": 0.84,
+        "max_ms": 2.053
+      },
+      "devices": {
+        "count": 180,
+        "p50_ms": 0.865,
+        "p95_ms": 5.188,
+        "max_ms": 6.433
+      },
+      "dpi_state": {
+        "count": 180,
+        "p50_ms": 0.526,
+        "p95_ms": 0.767,
+        "max_ms": 3.365
+      }
+    },
+    "memory": {
+      "hotspotd": {
+        "rss_kib_median": [
+          1980.0,
+          1980.0,
+          1980.0
+        ],
+        "rss_kib_peak": 1980,
+        "rss_kib_delta_last": 0.0,
+        "fds_median": [
+          7.0,
+          7.0,
+          7.0
+        ],
+        "fds_peak": 7,
+        "fds_delta_last": 0.0
+      },
+      "hnc_httpd": {
+        "rss_kib_median": [
+          43656.0,
+          43856.0,
+          44300.0
+        ],
+        "rss_kib_peak": 44968,
+        "rss_kib_delta_last": 444.0,
+        "fds_median": [
+          19.0,
+          19.0,
+          19.0
+        ],
+        "fds_peak": 19,
+        "fds_delta_last": 0.0
+      },
+      "hnc_launcher": {
+        "rss_kib_median": [
+          1796.0,
+          1796.0,
+          1796.0
+        ],
+        "rss_kib_peak": 1796,
+        "rss_kib_delta_last": 0.0,
+        "fds_median": [
+          5.0,
+          5.0,
+          5.0
+        ],
+        "fds_peak": 5,
+        "fds_delta_last": 0.0
+      },
+      "hnc_watchdog": {
+        "rss_kib_median": [
+          18136.0,
+          18442.0,
+          18300.0
+        ],
+        "rss_kib_peak": 18576,
+        "rss_kib_delta_last": -142.0,
+        "fds_median": [
+          9.0,
+          9.0,
+          9.0
+        ],
+        "fds_peak": 9,
+        "fds_delta_last": 0.0
+      },
+      "hnc_dpid": {
+        "rss_kib_median": [
+          17682.0,
+          17696.0,
+          17746.0
+        ],
+        "rss_kib_peak": 17928,
+        "rss_kib_delta_last": 50.0,
+        "fds_median": [
+          12.0,
+          12.0,
+          12.0
+        ],
+        "fds_peak": 12,
+        "fds_delta_last": 0.0
+      }
+    },
+    "tls_events_delta": 60,
+    "transfers": 12,
+    "mbps_range": [
+      18.8317,
+      19.3171
+    ],
+    "browser": {
+      "apiResponses": 309,
+      "errors": [],
+      "warnings": 4,
+      "readPixelsWarnings": 4,
+      "pages": [
+        "apps",
+        "vector",
+        "stats",
+        "settings",
+        "devices",
+        "apps",
+        "vector",
+        "stats",
+        "settings",
+        "devices",
+        "apps",
+        "vector",
+        "stats",
+        "settings",
+        "devices"
+      ],
+      "chromium": "145.0.7632.6",
+      "timer": {
+        "period_ms": 100,
+        "samples": 1800,
+        "elapsed_ms": 180011,
+        "p95_delay_ms": 0.1,
+        "max_delay_ms": 10.4,
+        "delays_over_250ms": 0
+      }
+    }
+  },
+  "recovery": {
+    "terminated": "hnc_dpid",
+    "signal": "SIGKILL",
+    "supervisor": "hnc_launcher",
+    "observed_new_pid_s": 2.059,
+    "observed_fresh_capture_s": 7.124,
+    "during_restart": {
+      "sent": 20,
+      "received": 20,
+      "lost": 0,
+      "p50_ms": 0.063,
+      "p95_ms": 0.074,
+      "max_ms": 0.096
+    },
+    "preserved_rule": true,
+    "cleanup_passes": 2,
+    "ipv4_ipv6_reachable": true
+  },
+  "drain": {
+    "service": "hnc_httpd",
+    "command": "v6_sync",
+    "owned_at_shutdown": true,
+    "exit_code": 0,
+    "seconds": 0.0654,
+    "tc_lock_released": true,
+    "v6_lock_released": true,
+    "helper_reaped": true
+  },
+  "renew": {
+    "grace_s": 12,
+    "removed_after_stamp_s": 12.73,
+    "both_families_reachable": true
+  },
+  "webui": {
+    "errors": [],
+    "warnings": 4,
+    "readPixelsWarnings": 4,
+    "chromium": "145.0.7632.6",
+    "liveDownMBps": 2.55,
+    "renameReadback": true,
+    "capabilities": {
+      "iface": "wlan2",
+      "sameInterface": true,
+      "refreshed": true,
+      "matchedReadback": true,
+      "matchedQueues": true,
+      "htb": true,
+      "uplink": "ifb_htb",
+      "netem": true
+    }
+  },
+  "app": {
+    "single_mbps": 3.7742459428996957,
+    "both_mbps": [
+      2.826003395809439,
+      6.815852372052716
+    ],
+    "aggregate_mbps": 9.641855767862156
+  },
+  "benchmarks": {
+    "rc1": {
+      "BenchmarkJSONSnapshotRead/4KiB": {
+        "B/op": 11312.0,
+        "allocs/op": 18.0,
+        "ns/op": 17034.0
+      },
+      "BenchmarkJSONSnapshotRead/256KiB": {
+        "B/op": 630576.0,
+        "allocs/op": 29.0,
+        "ns/op": 332750.0
+      },
+      "BenchmarkJSONSnapshotRead/1024KiB": {
+        "B/op": 2228912.0,
+        "allocs/op": 33.0,
+        "ns/op": 1197499.0
+      },
+      "BenchmarkIndexReuse/16": {
+        "B/op": 9352.0,
+        "allocs/op": 79.0,
+        "ns/op": 4507.0
+      },
+      "BenchmarkIndexReuse/32": {
+        "B/op": 20360.0,
+        "allocs/op": 146.0,
+        "ns/op": 9310.0
+      }
+    },
+    "rc2": {
+      "BenchmarkJSONSnapshotRead/4KiB": {
+        "B/op": 5808.0,
+        "allocs/op": 10.0,
+        "ns/op": 9328.0
+      },
+      "BenchmarkJSONSnapshotRead/256KiB": {
+        "B/op": 271280.0,
+        "allocs/op": 10.0,
+        "ns/op": 209032.0
+      },
+      "BenchmarkJSONSnapshotRead/1024KiB": {
+        "B/op": 1057712.0,
+        "allocs/op": 10.0,
+        "ns/op": 754121.0
+      },
+      "BenchmarkIndexReuse/16": {
+        "B/op": 704.0,
+        "allocs/op": 1.0,
+        "ns/op": 477.5
+      },
+      "BenchmarkIndexReuse/32": {
+        "B/op": 1408.0,
+        "allocs/op": 1.0,
+        "ns/op": 892.6
+      }
+    }
+  },
+  "benchmarks_note": "Linux amd64. Identical benchmarks on RC1 and RC2. Median of three runs. Per-operation allocation is distinct from RSS and battery consumption.",
+  "android_emulated": {
+    "versions": [
+      "v6.5.0-rc.1",
+      "v6.3.0-rc.4",
+      "v6.2.1",
+      "v6.2.0",
+      "v6.2.0-rc.4"
+    ],
+    "arm": [
+      "arm64",
+      "armv7"
+    ],
+    "candidate": "v6.5.0-rc.2",
+    "stable": "v6.2.1",
+    "channel_checks": 24,
+    "stage_paths": 45,
+    "service_starts": 40,
+    "runtime_paths": 26
+  },
+  "local_web_checks": {
+    "pages": 59,
+    "contracts": 20,
+    "minified": 13
+  },
+  "host_go_checks": {
+    "test-hnc_httpd": 6,
+    "race-hnc_httpd": 6,
+    "test-dpid": 27,
+    "race-dpid": 27
+  },
+  "android_checks": {
+    "arm64": [
+      "PASS arm64 daemon/hnc_httpd 6",
+      "PASS arm64 13 update and rollback tests",
+      "PASS arm64 src/dpid 27"
+    ],
+    "arm": [
+      "PASS arm daemon/hnc_httpd 6",
+      "PASS arm 13 update and rollback tests",
+      "PASS arm src/dpid 27"
+    ]
+  },
+  "notice": "Release candidate preflight. Linux network results are not Android phone measurements. QEMU uses Android userspace. No measurement of physical radio, battery or vendor offload."
+}

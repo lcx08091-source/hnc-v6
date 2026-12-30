@@ -426,8 +426,10 @@ func restoreOwnedSubtree(dir, iface string, fd, idx, mid int, needV6 bool, batch
 	if !current.exists || current.uplink {
 		return 0, errors.New("应用子树缺少已核验的下行设备父类")
 	}
-	want := extractBatchParentCeilRates(batch)
-	delete(want, parent)
+	want, err := appRestoreBudget(idx, mid, parent, classes, batch)
+	if err != nil {
+		return 0, err
+	}
 	if len(want) == 0 {
 		return 0, errors.New("应用子树计划没有有效子类")
 	}
@@ -451,6 +453,7 @@ func restoreOwnedSubtree(dir, iface string, fd, idx, mid int, needV6 bool, batch
 			return 0, fmt.Errorf("设备子类 %s 缺少 HNC 过滤器", cl.ClassID)
 		}
 	}
+	tick := readPschedTickInUsec()
 	wantLeaf := make(map[uint32]uint32)
 	var filtered [][]byte
 	for _, msg := range batch {
@@ -465,9 +468,13 @@ func restoreOwnedSubtree(dir, iface string, fd, idx, mid int, needV6 bool, batch
 			if h == parent {
 				continue
 			}
-			if p != parent || want[h] == 0 {
+			if p != parent || want[h].CeilBps == 0 {
 				return 0, fmt.Errorf("异常的应用子类 %x", h)
 			}
+			// 复用原位调整的编码，但恢复必须保留原消息的创建标志。
+			seq, flags := binary.LittleEndian.Uint32(msg[8:]), binary.LittleEndian.Uint16(msg[6:])
+			msg = htbBudgetMessage(seq, want[h], idx, tick)
+			binary.LittleEndian.PutUint16(msg[6:], flags)
 			if prev, ok := classes[formatTCHandle(h)]; ok && prev.ParentRaw != p {
 				return 0, fmt.Errorf("应用子类 %x 仍属于其他设备", h)
 			}
@@ -476,7 +483,7 @@ func restoreOwnedSubtree(dir, iface string, fd, idx, mid int, needV6 bool, batch
 				continue
 			}
 			var f []tcIngressFilter
-			if _, err := parseTCFilterChunk(msg, 0, idx, parent, &f); err != nil || len(f) != 1 || want[f[0].classID] == 0 {
+			if _, err := parseTCFilterChunk(msg, 0, idx, parent, &f); err != nil || len(f) != 1 || want[f[0].classID].CeilBps == 0 {
 				return 0, fmt.Errorf("应用分类器指向其他设备")
 			}
 			if f[0].kind == "u32" {
@@ -493,7 +500,7 @@ func restoreOwnedSubtree(dir, iface string, fd, idx, mid int, needV6 bool, batch
 				}
 			}
 		case rtnlNewQdisc:
-			if want[p] == 0 {
+			if want[p].CeilBps == 0 {
 				return 0, errors.New("应用叶子指向其他设备")
 			}
 			attrs, ok := readTCFilterAttrs(msg[36:])
@@ -553,8 +560,8 @@ func restoreOwnedSubtree(dir, iface string, fd, idx, mid int, needV6 bool, batch
 	}
 	for class, rate := range want {
 		stat, ok := after[formatTCHandle(class)]
-		if !ok || stat.ParentRaw != parent || !limitRateMatch(stat.CeilBps, rate) {
-			return sent, fmt.Errorf("应用子类 %s 速率或父级不一致", formatTCHandle(class))
+		if !ok || !htbTermsMatch(stat, rate) {
+			return sent, fmt.Errorf("应用子类 %s 的父级、速率、令牌桶或调度参数不一致", formatTCHandle(class))
 		}
 		v4, v6 := false, false
 		for _, f := range attached {
