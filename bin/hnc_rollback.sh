@@ -147,6 +147,7 @@ rb_safe_home() {
          rollback.lastpid_httpd rollback.lastpid_watchdog rollback.pinned rollback.ack rollback.json rollback.disabled; do
         rb_regular_or_absent "$1/data/$_rh_name" && rb_regular_or_absent "$1/data/$_rh_name.tmp" || return 1
     done
+    rb_regular_or_absent "$1/run/rollback.restart" || return 1
     for _rh_file in "$1/run/httpd.lock" "$1/run/.json_fd" "$1/run/"*.pid; do
         rb_regular_or_absent "$_rh_file" || return 1
     done
@@ -185,6 +186,69 @@ rb_take_runtime_lock() {
     fi
     : > "$_guard/pid.$$" || return 1
     trap 'rm -f "$_guard/pid.$$"; rmdir "$_guard" 2>/dev/null || true' EXIT
+}
+
+# 重启标记与观察者共用短临界区；标记内容是清理进程 PID 和 /proc 启动时刻。
+# 进程被强杀后下一轮观察可识别旧标记，清空基线而不误计主动重启。
+rb_proc_start() {
+    case "$1" in ''|0*|*[!0-9]*) return 1 ;; esac
+    _ps_file="/proc/$1/stat"
+    [ -r "$_ps_file" ] || return 1
+    IFS= read -r _ps_line < "$_ps_file" || return 1
+    case "$_ps_line" in *') '*) _ps_line=${_ps_line##*) } ;; *) return 1 ;; esac
+    set -- $_ps_line
+    [ "$#" -ge 20 ] || return 1
+    shift 19
+    case "$1" in ''|*[!0-9]*) return 1 ;; esac
+    _rb_proc_start=$1
+}
+
+# 已不存在的基线保持不存在，避免卷无空闲 inode 时在停机后创建新文件。
+rb_clear_restart_baselines() {
+    for _rcb_file in "$1/data/rollback.lastpid_httpd" "$1/data/rollback.lastpid_watchdog"; do
+        [ ! -e "$_rcb_file" ] || : > "$_rcb_file" || return 1
+    done
+}
+
+# 返回 0 表示重启仍在进行或标记损坏(安全跳过)，1 表示没有进行中的重启。
+rb_restart_pending() {
+    _rp_marker="$1/run/rollback.restart"
+    [ -s "$_rp_marker" ] || return 1
+    _rp_pid=""; _rp_birth=""; _rp_extra=""; _rp_complete=0; _rp_reused=0
+    # read 在无换行时会赋值但返回非零；截断 birth 不足以证明 PID 已复用。
+    if read -r _rp_pid _rp_birth _rp_extra < "$_rp_marker"; then _rp_complete=1; fi
+    case "$_rp_pid" in ''|0*|*[!0-9]*) return 0 ;; esac
+    case "$_rp_birth" in ''|*[!0-9]*) _rp_birth="" ;; esac
+    [ -z "$_rp_extra" ] || _rp_birth=""
+    if [ "$_rp_complete" = 1 ] && [ -n "$_rp_birth" ] && rb_proc_start "$_rp_pid"; then
+        [ "$_rp_birth" = "$_rb_proc_start" ] && return 0
+        _rp_reused=1
+    fi
+    # 仅完整记录的启动时刻不匹配能证明复用；否则活 PID 一律视为正在清理。
+    [ "$_rp_reused" = 1 ] || [ ! -d "/proc/$_rp_pid" ] || return 0
+    rb_clear_restart_baselines "$1" && : > "$_rp_marker" || return 0
+    return 1
+}
+
+rb_restart_mark() {
+    rb_safe_home "$1" && rb_proc_start "$2" || return 74
+    _rm_birth=$_rb_proc_start
+    rb_take_runtime_lock "$1" || return 75
+    rb_restart_pending "$1" && return 75
+    printf '%s %s\n' "$2" "$_rm_birth" > "$1/run/rollback.restart" || {
+        : > "$1/run/rollback.restart"
+        return 74
+    }
+}
+
+rb_restart_finish() {
+    rb_safe_home "$1" || return 74
+    rb_take_runtime_lock "$1" || return 75
+    _rf_marker="$1/run/rollback.restart"
+    read -r _rf_pid _rf_birth _rf_extra < "$_rf_marker" || return 74
+    [ "$_rf_pid" = "$2" ] && [ -z "$_rf_extra" ] &&
+        rb_proc_start "$2" && [ "$_rf_birth" = "$_rb_proc_start" ] || return 74
+    rb_clear_restart_baselines "$1" && : > "$_rf_marker" || return 74
 }
 
 # 同包的同步脚本只加载上述锁及路径检查函数，独立调用仍走末尾的子命令分发。
@@ -811,6 +875,7 @@ rb_snapshot() {
 rb_observe() {
     rb_safe_home "$1" || { rb_log "observe: unsafe paths"; return 1; }
     rb_take_runtime_lock "$1" || return 1
+    rb_restart_pending "$1" && return 0
     [ ! -e "$1/.hnc-sync-v1" ] && [ ! -L "$1/.hnc-sync-v1" ] || return 74
     rb_resume_runtime "$1" || return $?
     _hnc="$1"; _d=$(rb_data "$_hnc"); _r=$(rb_run "$_hnc")
@@ -1155,7 +1220,9 @@ case "${1:-}" in
     recover-pending) [ "$#" -eq 3 ] || exit 4; rb_recover_pending "$2" "$3"; exit $? ;;
     snapshot) [ "$#" -eq 3 ] && [ -n "$2" ] && [ -n "$3" ] || exit 4; rb_snapshot "$2" "$3"; exit $? ;;
     observe)  [ "$#" -eq 2 ] && [ -n "$2" ] || exit 4; rb_observe "$2"; exit $? ;;
+    restart-mark) [ "$#" -eq 3 ] || exit 4; rb_restart_mark "$2" "$3"; exit $? ;;
+    restart-finish) [ "$#" -eq 3 ] || exit 4; rb_restart_finish "$2" "$3"; exit $? ;;
     *)
-        echo "usage: $0 recover-pending <moddir> <hncdir> | snapshot <moddir> <hncdir> | observe <hncdir>" >&2
+        echo "usage: $0 recover-pending <moddir> <hncdir> | snapshot <moddir> <hncdir> | observe <hncdir> | restart-mark|restart-finish <hncdir> <pid>" >&2
         exit 4 ;;
 esac
