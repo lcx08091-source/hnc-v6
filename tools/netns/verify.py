@@ -1,4 +1,4 @@
-"""从归档的 iperf3 接收端 JSON、ping 原文与稳态样本复算 full 结果，不联网。"""
+"""离线复算 full、stacked 或 steady。读取归档的 iperf3 接收端、ping 和稳态记录。"""
 import hashlib
 import json
 import math
@@ -28,6 +28,45 @@ def check_peers(raw, measurement, name):
     peers = raw["start"]["connected"]
     check(len(peers) == measurement["streams"] > 0 and
           all(p["local_host"] == dst and p["remote_host"] == src for p in peers), name)
+
+
+def verify_steady(doc, read, rate):
+    env = doc["environment"]
+    samples = read("steady-samples")
+    steady = doc["steady"]
+    check(180 <= steady["seconds"] < 195 and len(samples) == 180 and
+          steady["browser"] == read("live") and not steady["browser"]["errors"], "稳态")
+    check(steady == read("steady-result") and set(steady["poll"]) == {"devices", "health", "dpi_state"}
+          and set(steady["memory"]) == set(env["programs"]) and
+          samples[-1]["tls_events"] - samples[0]["tls_events"] == steady["tls_events_delta"] > 0,
+          "稳态采样范围")
+    timer = steady["browser"]["timer"]
+    check(timer["samples"] >= 1500 and timer["p95_delay_ms"] <= 50 and timer["max_delay_ms"] <= 1000
+          and steady["browser"]["apiResponses"] > 0 and len(steady["browser"]["pages"]) == 15,
+          "浏览器响应")
+    for key, stats in steady["poll"].items():
+        times = [s["api_ms"][key] for s in samples]
+        check(len(times) == stats["count"] and p95(times) == stats["p95_ms"] <= 250
+              and sorted(times)[89] == stats["p50_ms"] and max(times) == stats["max_ms"] < 2000, key)
+    for name, memory in steady["memory"].items():
+        for field in ("rss_kib", "fds"):
+            windows = [statistics.median(s["processes"][name][field] for s in samples
+                       if "processes" in s and s["time_s"] // 60 == minute) for minute in range(3)]
+            peak = max(s["processes"][name][field] for s in samples if "processes" in s)
+            bound = 8192 if field == "rss_kib" else 4
+            check(memory[field + "_median"] == windows and memory[field + "_peak"] == peak
+                  and windows[2] - windows[1] == memory[field + "_delta_last"] <= bound, name)
+    mixed = read("steady-load")
+    check(len(mixed) == steady["transfers"] == 12, "混合流量")
+    for index, transfer in enumerate(mixed):
+        expected = (4 if index % 4 < 2 else 6, "up" if index % 3 == 1 else "down",
+                    "TCP" if index % 2 == 0 else "UDP", 4 if index % 2 == 0 else 1, 20)
+        fields = ("ip", "direction", "protocol", "streams", "target_mbps")
+        check(tuple(transfer[key] for key in fields) == expected and transfer["passed"] is True,
+              f"混合传输 {index} 的协议、方向或目标")
+        check(rate(f"mix-{index:02}", transfer), index)
+    speeds = [transfer["mbps"] for transfer in mixed]
+    check(steady["mbps_range"] == [min(speeds), max(speeds)], "混合传输速率范围")
 
 
 def verify(directory, suite="full"):
@@ -66,7 +105,7 @@ def verify(directory, suite="full"):
         return abs(delta) <= 15
 
     doc = read("sla_result")
-    check(suite in ("full", "stacked") and doc.get("completed") and doc["suite"] == suite,
+    check(suite in ("full", "stacked", "steady") and doc.get("completed") and doc["suite"] == suite,
           "未完成指定验收")
     env = doc["environment"]
     check(env["module"]["version"] == env["dpi"]["module_version"] and
@@ -77,6 +116,10 @@ def verify(directory, suite="full"):
     for digest, name in sorted(rows, key=lambda pair: pair[1]):
         native.update(name.encode() + b"\x00" + bytes.fromhex(digest))
     check(env == read("info") and env["native_sha256"] == native.hexdigest(), "原生程序摘要")
+    if suite == "steady":
+        verify_steady(doc, read, rate)
+        print(env["module"]["version"], "三分钟混合传输、轮询、进程及浏览器记录复算通过")
+        return
     if suite == "stacked":
         expected = [("global", 4, 10, 10), ("added", 6, 10, 10), ("down", 4, 10, 20),
                     ("up", 6, 20, 10), ("removed", 4, 20, 20), ("reapplied", 4, 10, 10)]
@@ -136,34 +179,7 @@ def verify(directory, suite="full"):
         check(delta == row["p95_delta_ms"] and delta <= 5 and
               row["direct"]["sent"] == row["light"]["sent"] == 100 and
               row["light"]["lost"] <= row["direct"]["lost"] + 1, family)
-    samples = read("steady-samples")
-    steady = doc["steady"]
-    check(180 <= steady["seconds"] < 195 and len(samples) == 180 and
-          steady["browser"] == read("live") and not steady["browser"]["errors"], "稳态")
-    check(steady == read("steady-result") and set(steady["poll"]) == {"devices", "health", "dpi_state"}
-          and set(steady["memory"]) == set(env["programs"]) and
-          samples[-1]["tls_events"] - samples[0]["tls_events"] == steady["tls_events_delta"] > 0,
-          "稳态采样范围")
-    timer = steady["browser"]["timer"]
-    check(timer["samples"] >= 1500 and timer["p95_delay_ms"] <= 50 and timer["max_delay_ms"] <= 1000
-          and steady["browser"]["apiResponses"] > 0 and len(steady["browser"]["pages"]) == 15,
-          "浏览器响应")
-    for key, stats in steady["poll"].items():
-        times = [s["api_ms"][key] for s in samples]
-        check(len(times) == stats["count"] and p95(times) == stats["p95_ms"] <= 250
-              and sorted(times)[89] == stats["p50_ms"] and max(times) == stats["max_ms"] < 2000, key)
-    for name, memory in steady["memory"].items():
-        for field in ("rss_kib", "fds"):
-            windows = [statistics.median(s["processes"][name][field] for s in samples
-                       if "processes" in s and s["time_s"] // 60 == minute) for minute in range(3)]
-            peak = max(s["processes"][name][field] for s in samples if "processes" in s)
-            bound = 8192 if field == "rss_kib" else 4
-            check(memory[field + "_median"] == windows and memory[field + "_peak"] == peak
-                  and windows[2] - windows[1] == memory[field + "_delta_last"] <= bound, name)
-    mixed = read("steady-load")
-    check(len(mixed) == steady["transfers"] == 12, "混合流量")
-    for index, transfer in enumerate(mixed):
-        check(rate(f"mix-{index:02}", transfer), index)
+    verify_steady(doc, read, rate)
     check(rate("ui-traffic", doc["ui_traffic"]), "页面联测")
     ui = read("ui")
     caps = ui["capabilities"]
@@ -208,7 +224,7 @@ def verify(directory, suite="full"):
 if __name__ == "__main__":
     if len(sys.argv) == 2:
         verify(Path(sys.argv[1]))
-    elif len(sys.argv) == 3 and sys.argv[2] == "stacked":
-        verify(Path(sys.argv[1]), "stacked")
+    elif len(sys.argv) == 3 and sys.argv[2] in ("stacked", "steady"):
+        verify(Path(sys.argv[1]), sys.argv[2])
     else:
-        raise SystemExit("用法 python3 verify.py 报告目录 [stacked]")
+        raise SystemExit("用法 python3 verify.py 报告目录 [stacked|steady]")

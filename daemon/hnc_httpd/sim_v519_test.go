@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -24,16 +25,13 @@ func getBody(t *testing.T, h http.HandlerFunc, url string) string {
 	return rec.Body.String()
 }
 
-// simPresetAndWarm 载入 busy 预设, 并把累计往后推 2 分钟(实时段), 保证有活跃秒数。
-// 返回一台在跑、没限速、有应用的设备和一台被拉黑的设备。
-func simPresetAndWarm(t *testing.T, s *server) (active, blocked, appID string) {
+// 返回 busy 预设中一台在跑、没限速、有应用的设备和一台被拉黑的设备。
+func simBusyPreset(t *testing.T, s *server) (active, blocked, appID string) {
 	t.Helper()
 	mustOK(t, dispatchAction(s, "sim_preset", map[string]string{"preset": "busy"}, false), "preset")
 	st := simFor(s.hncDir)
 	st.mu.Lock()
 	defer st.mu.Unlock()
-	st.advanceLocked(time.Now())
-	st.advanceLocked(time.Now().Add(2 * time.Minute))
 	for _, d := range st.f.Devices {
 		switch {
 		case d.Blocked:
@@ -48,13 +46,47 @@ func simPresetAndWarm(t *testing.T, s *server) (active, blocked, appID string) {
 	return
 }
 
+func simPresetAndWarm(t *testing.T, s *server) (active, blocked, appID string) {
+	t.Helper()
+	active, blocked, appID = simBusyPreset(t, s)
+	now := time.Now()
+	st := simFor(s.hncDir)
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	st.advanceLocked(now)
+	st.advanceLocked(now.Add(2 * time.Minute))
+	return
+}
+
 func TestSimMergeAppTime(t *testing.T) {
+	// 进程共享的常驻执行器必须在虚拟时钟外启动。
+	DefaultDataplaneActor()
+	for _, offset := range []time.Duration{0, 68 * time.Minute} {
+		t.Run(offset.String(), func(t *testing.T) {
+			// 活动广播通道随本次虚拟时钟创建和回收。
+			old := actState.ch
+			defer func() { actState.ch = old }()
+			synctest.Test(t, func(t *testing.T) {
+				actState.ch = make(chan struct{})
+				start := localDayStart(time.Now().AddDate(0, 0, 1)).Add(offset)
+				time.Sleep(time.Until(start))
+				checkSimMergeAppTime(t)
+			})
+		})
+	}
+}
+
+func checkSimMergeAppTime(t *testing.T) {
 	s, marker := simTestEnv(t)
 	base := getBody(t, s.apiAppTime, "/api/app_time?days=1")
 	if strings.Contains(base, `"sim_included"`) || strings.Contains(base, `"sim":`) {
 		t.Fatalf("disabled output has sim fields: %s", base)
 	}
-	active, _, appID := simPresetAndWarm(t, s)
+	active, _, appID := simBusyPreset(t, s)
+	// 保证至少两台设备同时使用同一应用，覆盖凌晨合计超过当天已过秒数的情况。
+	peer := simAddOne(t, s, map[string]string{"type": "pc", "rx": "4m", "app": appID})
+	s.simViews(time.Now())
+	time.Sleep(2 * time.Minute)
 
 	all := getJSON(t, s.apiAppTime, "/api/app_time?days=1")
 	if all["sim_included"] != true || all["total_active_sec"].(float64) <= 0 {
@@ -86,9 +118,33 @@ func TestSimMergeAppTime(t *testing.T) {
 	if hsum != all["total_active_sec"].(float64) {
 		t.Errorf("by_hour sum %v != total %v", hsum, all["total_active_sec"])
 	}
-	// 活跃秒数不超过已过去的时间
-	if sec := found["active_sec"].(float64); sec > float64(time.Now().Unix()-localDayStart(time.Now()).Unix()+300) {
-		t.Errorf("active_sec %v exceeds elapsed day", sec)
+	// 逐台限制已过时长，再核对未指定 MAC 时各小时、全天和模拟贡献的精确和值。
+	now := time.Now()
+	elapsed := now.Sub(localDayStart(now)).Seconds()
+	views, _ := s.simViews(now)
+	var sum float64
+	var hours [24]float64
+	for _, v := range views {
+		if v.D.AppID != appID || !simCountsAppTime(&v.D) {
+			continue
+		}
+		row := getJSON(t, s.apiAppTime, "/api/app_time?days=1&mac="+v.D.MAC)
+		sec := row["total_active_sec"].(float64)
+		if sec != float64(v.ActiveSec()) || sec > elapsed || ((v.D.MAC == active || v.D.MAC == peer) && sec < 120) {
+			t.Errorf("%s active_sec %v, device %d, elapsed %v", v.D.MAC, sec, v.ActiveSec(), elapsed)
+		}
+		sum += sec
+		for h, n := range v.Active {
+			hours[h] += float64(n)
+		}
+	}
+	if sum < 240 || found["active_sec"] != sum || found["sim_active_sec"] != sum {
+		t.Errorf("app %s: device sum %v, merged %v", appID, sum, found)
+	}
+	for h, n := range hours {
+		if got := found["by_hour"].([]interface{})[h]; got != n {
+			t.Errorf("app %s hour %d: device sum %v, merged %v", appID, h, n, got)
+		}
 	}
 
 	// 时长上限: 模拟设备可配置(1 分钟 → 用完), 只显示不下发
@@ -134,6 +190,32 @@ func TestSimMergeAppTime(t *testing.T) {
 	mustOK(t, dispatchAction(s, "sim_set", map[string]string{"enabled": "false"}, false), "off")
 	if off := getBody(t, s.apiAppTime, "/api/app_time?days=1"); off != base {
 		t.Errorf("disabled output differs:\n%s\n%s", base, off)
+	}
+}
+
+func TestSimOutOfOrderSnapshots(t *testing.T) {
+	s, _ := simTestEnv(t)
+	active, _, _ := simBusyPreset(t, s)
+	start := time.Date(2026, 1, 8, 0, 0, 0, 0, time.Local)
+	read := func(offset time.Duration) simView {
+		views, _ := s.simViews(start.Add(offset))
+		for _, v := range views {
+			if v.D.MAC == active {
+				return v
+			}
+		}
+		t.Fatal("active device missing")
+		return simView{}
+	}
+	read(0)
+	first := read(2 * time.Minute)
+	read(time.Minute) // 较早取到时间的请求较晚拿到锁。
+	again := read(2 * time.Minute)
+	if first.ActiveSec() != 120 || first.Down == 0 || first.Hours != again.Hours || first.Active != again.Active {
+		t.Fatalf("recounted interval: %ds/%d bytes -> %ds/%d bytes", first.ActiveSec(), first.Down, again.ActiveSec(), again.Down)
+	}
+	if next := read(3 * time.Minute); next.ActiveSec() != 180 || next.Down <= first.Down {
+		t.Errorf("new interval: %ds/%d bytes", next.ActiveSec(), next.Down)
 	}
 }
 

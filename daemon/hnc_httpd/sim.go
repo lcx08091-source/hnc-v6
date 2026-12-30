@@ -383,6 +383,10 @@ func (st *simStore) advanceLocked(now time.Time) {
 			a = &simAcc{day: today, last: midnight, backfillTo: n}
 			st.acc[d.MAC] = a
 		}
+		// 读请求可能在加锁前取时。较早的同日快照不能让积分起点倒退。
+		if n <= a.last {
+			continue
+		}
 		countsTime := simCountsAppTime(d)
 		for t := a.last; t < n; {
 			dt := int64(simLiveDT)

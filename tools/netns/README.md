@@ -20,6 +20,8 @@ python3 tools/netns/verify.py /tmp/hnc-accept
 
 脚本最后一个参数也可以指定单组。单组只出该组结果。full 包含控制面、测速、界面、稳态和恢复。layout、drain、renew 分别单独运行。只有 renew 把实验进程的 HNC_V6_GRACE 从默认 300 秒缩短到 12 秒。
 
+只需比较两个版本在相同页面操作下的开销时，可以各运行一次 `steady`，每次使用新目录。例如 `./tools/netns/run.sh /tmp/hnc-compare-a steady`，再用 `python3 tools/netns/verify.py /tmp/hnc-compare-a steady` 离线复算。先确认两版都完成 12 次传输、相同的 15 次切页和 540 次独立轮询，再分别比较浏览器 API 响应次数、计时器延误和各进程逐分钟 RSS。浏览器请求与独立轮询分开统计。
+
 | 组 | 内容 |
 |---|---|
 | smoke | 真实内核能力、设备发现、20 Mbit/s 双向下发、HTTPS 采集和一次 12 秒 TCP 下行 |
