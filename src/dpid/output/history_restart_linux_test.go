@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"syscall"
 	"testing"
 	"time"
@@ -223,6 +224,19 @@ func TestHistoryRestartWithoutLatestPage(t *testing.T) {
 		{"新页已发布但旧提示尚未更新", true, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			// RLIMIT_FSIZE 作用于整个进程。即使随后复原，写缓存依赖日志时
+			// 遇到的短写仍会让 go test 在 PASS 后失败。每个场景单独限写。
+			if os.Getenv("HNC_HISTORY_PAGE_CHILD") != "1" {
+				ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+				defer cancel()
+				cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^"+regexp.QuoteMeta(t.Name())+"$", "-test.v")
+				cmd.Env = append(os.Environ(), "HNC_HISTORY_PAGE_CHILD=1")
+				out, err := cmd.CombinedOutput()
+				if err != nil || !bytes.Contains(out, []byte("--- PASS: "+t.Name()+" ")) {
+					t.Fatalf("子进程未完成限写测试 %v\n%s", err, out)
+				}
+				return
+			}
 			h, w, _ := historyFixture620(t)
 			base := time.Date(2026, 12, 11, 0, 10, 0, 0, time.UTC)
 			var lock *os.File
