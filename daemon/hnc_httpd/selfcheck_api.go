@@ -74,7 +74,7 @@ func selfcheckIsRunning() bool {
 var errSelfcheckBusy = fmt.Errorf("selfcheck already running")
 
 // selfcheckRun 跑一次并更新缓存(内存 + run/selfcheck.json, 0600: 含 MAC/IP)
-func selfcheckRun(hncDir string, opts scOptions) (*scReport, error) {
+func selfcheckRun(s *server, opts scOptions) (*scReport, error) {
 	if !selfcheckState.running.TryLock() {
 		return nil, errSelfcheckBusy
 	}
@@ -88,12 +88,14 @@ func selfcheckRun(hncDir string, opts scOptions) (*scReport, error) {
 		selfcheckState.mu.Unlock()
 	}()
 
-	rep := runSelfcheck(selfcheckEnvFactory(hncDir), opts)
+	env := selfcheckEnvFactory(s.hncDir)
+	env.DNSState = s.confirmedDNSState
+	rep := runSelfcheck(env, opts)
 	selfcheckState.mu.Lock()
 	selfcheckState.last, selfcheckState.loaded = rep, true
 	selfcheckState.mu.Unlock()
 	if b, err := json.Marshal(rep); err == nil {
-		_ = scWriteFile0600(selfcheckCachePath(hncDir), b)
+		_ = scWriteFile0600(selfcheckCachePath(s.hncDir), b)
 	}
 	return rep, nil
 }
@@ -173,9 +175,9 @@ func scParamOn(v string) bool {
 func dispatchSelfcheckAction(s *server, action string, p map[string]string) (actionResp, bool) {
 	switch action {
 	case "selfcheck_run":
-		return actionSelfcheckRun(s.hncDir, p), true
+		return actionSelfcheckRun(s, p), true
 	case "selfcheck_export":
-		return actionSelfcheckExport(s.hncDir, p), true
+		return actionSelfcheckExport(s, p), true
 	case "compat_report": // v5.29 T5: 兼容性报告(脱敏, 白名单收集)
 		return actionCompatReport(s), true
 	case "capture_record", "capture_record_stop": // v5.29 T4: 流量录制
@@ -199,8 +201,8 @@ func selfcheckActionStatus(r actionResp) int {
 	return http.StatusInternalServerError
 }
 
-func actionSelfcheckRun(hncDir string, p map[string]string) actionResp {
-	rep, err := selfcheckRun(hncDir, scOptions{Reprobe: scParamOn(p["reprobe"])})
+func actionSelfcheckRun(s *server, p map[string]string) actionResp {
+	rep, err := selfcheckRun(s, scOptions{Reprobe: scParamOn(p["reprobe"])})
 	if err != nil {
 		return actionResp{OK: false, Error: "busy", Detail: "自检正在进行, 请稍候"}
 	}
@@ -211,7 +213,8 @@ func actionSelfcheckRun(hncDir string, p map[string]string) actionResp {
 	return actionResp{OK: true, Detail: string(b)}
 }
 
-func actionSelfcheckExport(hncDir string, p map[string]string) actionResp {
+func actionSelfcheckExport(s *server, p map[string]string) actionResp {
+	hncDir := s.hncDir
 	redact := true
 	if v, ok := p["redact"]; ok && strings.TrimSpace(v) != "" {
 		redact = scParamOn(v)
@@ -219,7 +222,7 @@ func actionSelfcheckExport(hncDir string, p map[string]string) actionResp {
 	rep := selfcheckCached(hncDir)
 	if rep == nil || scParamOn(p["fresh"]) {
 		var err error
-		if rep, err = selfcheckRun(hncDir, scOptions{}); err != nil {
+		if rep, err = selfcheckRun(s, scOptions{}); err != nil {
 			return actionResp{OK: false, Error: "busy", Detail: "自检正在进行, 请稍候"}
 		}
 	}

@@ -261,6 +261,29 @@ i=0; while [ $i -lt 6 ]; do rbrun observe "$HNC" >/dev/null 2>&1; i=$((i+1)); do
 [ -f "$HNC/data/rollback.json" ] && [ ! -f "$HNC/data/rollback.ack" ] \
   && test_pass || test_fail "ack 仍在: $(ls "$HNC/data")"
 
+test_start "rollback: 同一秒重复发布内容相同的回执也有独立标识，写入失败不覆盖原件"
+rbseed 5290001 5280001
+if sh -ec '
+    _hnc_import_guard=1
+    . "$1"
+    publish() { rb_write_record "$2" 5290001 5280001 "failstreak=6 restarts=0 config_restore=absent" 100 rolled_back; }
+    receipt_id() { sed -n "s/.*\"record_id\":\"\\([a-zA-Z0-9-]*\\)\".*/\\1/p" "$1/rollback.json"; }
+    publish "$@"
+    first=$(receipt_id "$2")
+    test -n "$first"
+    printf "%s\n" "$first" > "$2/rollback.ack"
+    publish "$@"
+    second=$(receipt_id "$2")
+    test -n "$second" && test "$first" != "$second" && test ! -e "$2/rollback.ack" || exit 1
+    mktemp() { return 1; }
+    if publish "$@"; then exit 1; fi
+    test "$(receipt_id "$2")" = "$second"
+' hnc_control.sh "$RBSCRIPT" "$HNC/data"; then
+    test_pass
+else
+    test_fail "回执编号重复、旧确认未清理或写入失败时丢失原件"
+fi
+
 test_start "rollback: 只有同代 RC 回退副本时，混合运行树不能替换原程序或配置"
 rbseed 6019302 6019301
 echo "versionCode=6019301" > "$HNC/module.prop"

@@ -104,6 +104,7 @@ get_setting() {
 # MASQUERADE 到上联(默认路由)接口,让连上的设备能用手机流量上网。
 # 只对本模块已确认的本地热点和可用出口尝试，不能核实共享时单独返回 8。
 detect_up_iface() {
+    tc_bind_iproute "$HNC_DIR" || return 1
     # rc26: Android 用策略路由(per-network 路由表),main 表常无 default route,
     # `ip route show default` 探不到。改用 `ip route get` 探实际互联网出口接口。
     # rc39 (P2-28): 不止探 1.1.1.1 —— 受限网络(企业/学校/部分地区)1.1.1.1 不可达
@@ -124,12 +125,8 @@ detect_ap_iface() {
         echo "$candidate"
         return 0
     fi
-    # 旧设备缺少探测器时，不凭私网 IPv4 将 STA 或副 STA 当作热点。
-    for candidate in ap0 swlan0; do
-        [ "$candidate" = "$up" ] && continue
-        ip addr show "$candidate" 2>/dev/null | grep -q 'inet ' && { echo "$candidate"; return 0; }
-    done
-    return 1
+    # 无法核实接口代次和角色，交给上层延后重试。
+    return 75
 }
 setup_nat() {
     local ap=$1 up
@@ -246,7 +243,19 @@ start|start-now)
     fi
     hnc_softap_probe
     CHAIN="$HNC_SOFTAP_CHAIN"
-    USED=""; START_METHOD=""
+    USED=""; START_METHOD=""; RECEIPT=""
+    # 回复未知时，启动前就存在的接口不足以证明本次请求已生效。
+    prior_ap=$(detect_ap_iface "")
+    prior_rc=$?
+    prior_idx=""
+    [ -z "$prior_ap" ] || prior_idx=$(tc_ifindex "$prior_ap")
+    matches_start_request() {
+        local current_idx
+        [ "$RECEIPT" != 0 ] && [ "$prior_rc" != 1 ] || return 0
+        [ "$prior_rc" = 0 ] || return 1
+        [ "$1" = "$prior_ap" ] || return 0
+        [ -n "$prior_idx" ] && current_idx=$(tc_ifindex "$1") && [ "$current_idx" != "$prior_idx" ]
+    }
     try_hotspot_method() {
         local method=$1 rc
         hotspot_require_current
@@ -256,6 +265,7 @@ start|start-now)
         hotspot_require_current
         case "$rc" in 0|75) ;; *) log "method $method failed"; return 1 ;; esac
         USED=$method
+        RECEIPT=$rc
         case "$method" in softap*) START_METHOD=softap_local ;; *) START_METHOD=system ;; esac
         return 0
     }
@@ -278,7 +288,7 @@ start|start-now)
     ap=""; i=0
     while [ "$i" -lt 8 ]; do
         hotspot_require_current
-        ap=$(detect_ap_iface "") && [ -n "$ap" ] && break
+        ap=$(detect_ap_iface "") && [ -n "$ap" ] && matches_start_request "$ap" && break
         ap=""; i=$((i+1)); sleep 1
     done
     if [ -z "$ap" ]; then
@@ -324,8 +334,6 @@ status)
         [ "${2:-}" != --fresh ] || probe=detect
         candidate=$(HNC_DIR="$HNC_DIR" sh "$HNC_DIR/bin/hnc_iface.sh" "$probe" 2>/dev/null)
         case $? in 0) [ -n "$candidate" ] || exit 75; echo 1 ;; 1) echo 0 ;; *) exit 75 ;; esac
-    elif detect_ap_iface "" >/dev/null; then
-        echo 1
     else
         exit 75
     fi

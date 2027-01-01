@@ -5,8 +5,8 @@
 #   1. T+0 主动慢路径压制: auto 模式下只要检测到激活策略(limit_enabled / app_qos / blacklist /
 #      global_shaper_enabled 或 data/app_limits.flat 非空), 即使 check_offload 当前处于 CAPABLE
 #      (新连接尚无流量窗口), 也立即触发 OFFLOAD_DISABLE_GLOBAL, 消除前数秒千兆旁路泄漏!
-#   2. Settings.Global.tether_offload_disabled 三态(null/0/1)无损备份至 run/orig_tether_offload_disabled
-#      并在撤销时精确还原(原值 1 保持 1、0 写回 0、null 执行 settings delete), 绝不误改用户原配置!
+#   2. Settings.Global.tether_offload_disabled 三态(null/0/1)备份至 data/ 并镜像至 run/
+#      维护前更新外部调整过的恢复值。撤销时 1 保持 1、0 写回 0、null 执行 settings delete。
 #   3. 严守硬件安全边界: 仅联动 bin/hnc_mtk_hwnat.sh, 零触碰高危 FOE 节点与厂商守护进程。
 #   4. prio 解耦识别: 仅当 mirred 仍霸占旧版 pref 1 时才跳过 clsact; prio 2 mirred 与 pref 1 clsact 完美共存!
 
@@ -253,19 +253,26 @@ has_orig_tether_backup() {
     [ -f "$ORIG_TETHER_DATA" ] || [ -f "$ORIG_TETHER_FILE" ] || [ -f "$SUPPRESSED_FLAG_DATA" ]
 }
 
-_sync_orig_tether_mirror() {
-    local _val="$1" _rtmp="${ORIG_TETHER_FILE}.tmp.$$"
-    [ -n "$_val" ] || return 0
-    mkdir -p "$RUN" 2>/dev/null || true
-    if printf '%s\n' "$_val" > "$_rtmp" 2>/dev/null && [ -s "$_rtmp" ]; then
-        mv -f "$_rtmp" "$ORIG_TETHER_FILE" 2>/dev/null || rm -f "$_rtmp" 2>/dev/null || true
-    else
-        rm -f "$_rtmp" 2>/dev/null || true
+tether_backup_paths_valid() {
+    local path
+    for path in "$ORIG_TETHER_DATA" "$ORIG_TETHER_FILE" "$SUPPRESSED_FLAG_DATA"; do
+        [ ! -L "$path" ] && { [ ! -e "$path" ] || [ -f "$path" ]; } || return 1
+    done
+}
+
+write_tether_backup() {
+    local tmp="$1.tmp.$$"
+    if (set -C; printf '%s\n' "$2" > "$tmp") && mv -f "$tmp" "$1"; then
+        return 0
     fi
+    rm -f "$tmp"
+    return 1
 }
 
 # 限定系统设置服务的等待时间，避免暂停时锁住整个清理流程。
 tether_settings() {
+    # 写操作即使超时也可能已经生效。只有后续读回才能确认当前值。
+    case "$1" in put|delete) TETHER_VALUE="" ;; esac
     if command -v timeout >/dev/null 2>&1; then
         timeout 3 "$SETTINGS_BIN" "$@"
     else
@@ -307,8 +314,8 @@ tether_hal_suppress() {
         TETHER_VALUE=1
         return 0
     fi
-    local orig tmp="$ORIG_TETHER_DATA.tmp.$$"
-    read_tether_value || return 1
+    local orig saved mirror
+    tether_backup_paths_valid && read_tether_value || return 1
     # 设置原本已处于要求的状态，HNC 没有需要归还的修改。
     if [ "$TETHER_VALUE" = 1 ] && ! has_orig_tether_backup; then return 0; fi
     # 旧版 run/ 备份优先于系统当前值，避免重启后误记已压制的 1。
@@ -322,12 +329,17 @@ tether_hal_suppress() {
         orig="$TETHER_VALUE"
     fi
     case "$orig" in 0|1|null) ;; *) return 1 ;; esac
-    if [ ! -f "$ORIG_TETHER_DATA" ]; then
-        (umask 077; printf '%s\n' "$orig" > "$tmp") && mv -f "$tmp" "$ORIG_TETHER_DATA" ||
-            { rm -f "$tmp"; return 1; }
+    # HNC 只写 1。若维护时读到 0 或 null，就是当前应归还的值。
+    # 重写系统开关前先更新持久备份和镜像。发布中断时下一轮按实际值补齐。
+    saved="$orig"
+    [ "$TETHER_VALUE" = 1 ] || saved="$TETHER_VALUE"
+    if [ ! -f "$ORIG_TETHER_DATA" ] || [ "$saved" != "$orig" ]; then
+        write_tether_backup "$ORIG_TETHER_DATA" "$saved" || return 1
     fi
-    [ -f "$ORIG_TETHER_FILE" ] || _sync_orig_tether_mirror "$orig"
-    [ -f "$SUPPRESSED_FLAG_DATA" ] || printf '1\n' > "$SUPPRESSED_FLAG_DATA" || return 1
+    if [ ! -f "$ORIG_TETHER_FILE" ] || ! read -r mirror < "$ORIG_TETHER_FILE" || [ "$mirror" != "$saved" ]; then
+        write_tether_backup "$ORIG_TETHER_FILE" "$saved" || return 1
+    fi
+    [ -f "$SUPPRESSED_FLAG_DATA" ] || write_tether_backup "$SUPPRESSED_FLAG_DATA" 1 || return 1
     if [ "$TETHER_VALUE" != 1 ]; then
         tether_settings put global tether_offload_disabled 1 >/dev/null 2>&1 || return 1
         read_tether_value && [ "$TETHER_VALUE" = 1 ] || return 1
@@ -336,6 +348,7 @@ tether_hal_suppress() {
 }
 
 tether_hal_restore() {
+    tether_backup_paths_valid || return 1
     has_orig_tether_backup || return 0
     local orig
     if [ -f "$ORIG_TETHER_DATA" ]; then
@@ -1040,9 +1053,7 @@ case "${1:-}" in
         trap 'og_unlock' EXIT
         trap 'exit 1' HUP INT TERM
         [ ! -L "$DATA_DIR/hnc.paused" ] && [ -f "$DATA_DIR/hnc.paused" ] || exit 74
-        for _rt_path in "$ORIG_TETHER_DATA" "$ORIG_TETHER_FILE" "$SUPPRESSED_FLAG_DATA"; do
-            [ ! -L "$_rt_path" ] && { [ ! -e "$_rt_path" ] || [ -f "$_rt_path" ]; } || exit 74
-        done
+        tether_backup_paths_valid || exit 74
         for _rt_role in httpd watchdog service sentinel hotspotd dpid; do
             [ ! -e "$RUN/$_rt_role.pid" ] || exit 74
         done

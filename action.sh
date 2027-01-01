@@ -57,55 +57,23 @@ _httpd_ready() {
     _port_ready "$LOOP_PORT"
 }
 
-_is_service_sh_pid() {
-    _isp_p="$1"
-    _isp_proot="${HNC_PROC_ROOT:-/proc}"
-    case "$_isp_p" in ''|*[!0-9]*) return 1 ;; esac
-    [ "$_isp_p" = "$$" ] && return 1
-    [ -n "${PPID:-}" ] && [ "$_isp_p" = "$PPID" ] && return 1
-    kill -0 "$_isp_p" 2>/dev/null || [ "$_isp_proot" != "/proc" ] || return 1
-    [ -r "$_isp_proot/$_isp_p/cmdline" ] || return 1
-    _isp_a0=$(tr '\000' '\n' < "$_isp_proot/$_isp_p/cmdline" 2>/dev/null | sed -n '1p')
-    _isp_a1=$(tr '\000' '\n' < "$_isp_proot/$_isp_p/cmdline" 2>/dev/null | sed -n '2p')
-    case "$_isp_a0" in
-        */hotspot_net_ctl/service.sh|*/hotspot_network_control/service.sh|/data/adb/hnc/service.sh|"$MODDIR/service.sh")
-            return 0
-            ;;
-    esac
-    case "${_isp_a0##*/}" in
-        sh|mksh|ash|dash|busybox|toybox)
-            [ "$_isp_a1" = "-c" ] && return 1
-            case "$_isp_a1" in
-                */hotspot_net_ctl/service.sh|*/hotspot_network_control/service.sh|/data/adb/hnc/service.sh|"$MODDIR/service.sh")
-                    return 0
-                    ;;
-            esac
-            ;;
-    esac
-    return 1
-}
-
 _service_starting() {
-    _ss_proot="${HNC_PROC_ROOT:-/proc}"
-    if [ -f "$RUN/service.pid" ]; then
-        _ss_spid=$(head -n 1 "$RUN/service.pid" 2>/dev/null | tr -dc '0-9')
-        if [ -n "$_ss_spid" ] && _is_service_sh_pid "$_ss_spid"; then
+    local _ss_proot="${HNC_PROC_ROOT:-/proc}" _ss_sent="" _ss_spid _ss_d _ss_p
+    # 哨兵与启动脚本共用命令行，排除登记的哨兵，继续查找尚未发布 PID 的启动进程。
+    if [ -f "$RUN/sentinel.pid" ] && [ ! -L "$RUN/sentinel.pid" ]; then
+        _ss_sent=$(head -c 32 "$RUN/sentinel.pid" 2>/dev/null)
+    fi
+    if [ -f "$RUN/service.pid" ] && [ ! -L "$RUN/service.pid" ]; then
+        _ss_spid=$(head -c 32 "$RUN/service.pid" 2>/dev/null)
+        if [ "$_ss_spid" != "$_ss_sent" ] && hnc_is_service_sh_pid "$_ss_spid" "$_ss_proot" "$MODDIR"; then
             return 0
         fi
     fi
-    _ss_sent=""
-    if [ -f "$RUN/sentinel.pid" ]; then
-        _ss_sent=$(head -n 1 "$RUN/sentinel.pid" 2>/dev/null | tr -dc '0-9')
-        if [ -n "$_ss_sent" ] && _is_service_sh_pid "$_ss_sent"; then
-            return 1
-        fi
-    fi
-    [ -d "$_ss_proot" ] || return 1
     for _ss_d in "$_ss_proot"/[0-9]*; do
         [ -r "$_ss_d/cmdline" ] || continue
         _ss_p=${_ss_d##*/}
-        [ -n "$_ss_sent" ] && [ "$_ss_p" = "$_ss_sent" ] && continue
-        if _is_service_sh_pid "$_ss_p"; then
+        [ "$_ss_p" = "$_ss_sent" ] && continue
+        if hnc_is_service_sh_pid "$_ss_p" "$_ss_proot" "$MODDIR"; then
             return 0
         fi
     done
@@ -135,6 +103,10 @@ for _proc in "$MODDIR/bin/hnc_proc.sh" "$HNC_DIR/bin/hnc_proc.sh"; do
 done
 
 if ! _httpd_ready; then
+    if ! command -v hnc_is_service_sh_pid >/dev/null 2>&1; then
+        echo "- HNC 无法核验启动状态，请检查模块文件是否完整"
+        exit 1
+    fi
     if _service_starting; then
         echo "- HNC: 检测到服务正在启动中，等待 WebUI 就绪..."
     elif [ -f "$MODDIR/service.sh" ] && [ ! -L "$MODDIR/service.sh" ] && [ ! -L "$MODDIR" ]; then

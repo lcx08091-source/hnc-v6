@@ -15,17 +15,21 @@ import (
 
 // nlReadDeviceClassRate 读回 ifindex 上 1:<minor> 的当前速率(补偿基线与核验)。
 func nlReadDeviceClassRate(ifidx int, minor uint16) (uint64, bool, error) {
-	return nlReadDeviceClassTerms(ifidx, minor, false)
+	return nlReadDeviceClassTerms(ifidx, minor, false, false)
 }
 
 // 补偿前允许读到尚未修复的旧状态，提交后的核验则不能只看 ceil。
-func nlReadDeviceClassTerms(ifidx int, minor uint16, verify bool) (uint64, bool, error) {
+func nlReadDeviceClassTerms(ifidx int, minor uint16, verify, allowEmpty bool) (uint64, bool, error) {
 	if ifidx <= 0 {
 		return 0, false, fmt.Errorf("nlReadDeviceClassRate: invalid ifindex %d", ifidx)
 	}
 	classes, err := nlDumpClassesForRuleFn(ifidx)
 	if err != nil {
 		return 0, false, err
+	}
+	// 仅在核对未使用且没有共享队列的方向时，完整空表才足以证明无残留。
+	if allowEmpty && classes != nil && len(classes) == 0 {
+		return 0, false, nil
 	}
 	if _, ok := classes["1:1"]; !ok {
 		return 0, false, errors.New("HTB 根类不存在或读取不完整")
@@ -67,7 +71,7 @@ func nlReadDeviceClassState(ifidx int, minor uint16) (rate uint64, existed bool,
 
 // nlVerifyDeviceClass 读回核验某个方向是否处于期望状态。
 func nlVerifyDeviceClass(ifidx int, minor uint16, wantExist bool, wantBps uint64) error {
-	rate, existed, err := nlReadDeviceClassTerms(ifidx, minor, wantExist)
+	rate, existed, err := nlReadDeviceClassTerms(ifidx, minor, wantExist, false)
 	if err != nil {
 		return fmt.Errorf("readback failed: %w", err)
 	}
@@ -238,7 +242,7 @@ func limitCompensate(hncDir string, prev limitPrevKernel, res *limitNativeResult
 }
 
 // 脚本成功后同时核验已提交配置、两方向设备类、上行挂点和旧 police 残留。
-func verifyDeviceLimitApplied(dir, mac, down, up string) (bool, string) {
+func verifyDeviceLimitApplied(dir, mac, down, up string, paths ...scriptLimitPath) (bool, string) {
 	iface := readHotspotIfaceName(dir)
 	if !useNativeDataplane(dir) {
 		return true, "native readback unavailable"
@@ -254,19 +258,29 @@ func verifyDeviceLimitApplied(dir, mac, down, up string) (bool, string) {
 		return false, "限速配置与请求不一致"
 	}
 	mid := anyToRuleInt(dm["mark_id"])
+	ports := activeLimitPorts(dir, iface)
+	client, err := ports.client(dir, mac)
+	if err != nil || !client.Online {
+		return false, "限速客户端已离线或地址归属未确认"
+	}
+	iface = ports.devicePort(client)
 	idx, _ := nlResolveIfaceIndexFn(iface)
 	ifb, _ := nlResolveIfaceIndexFn("ifb0")
+	police := false
+	if len(paths) == 1 && paths[0].mode != "" {
+		p := paths[0]
+		if p.iface != iface || p.idx != idx || p.ifb != ifb {
+			return false, "设备限速接口代次发生变化"
+		}
+		police = p.mode == "full_police"
+	}
 	dnBps, e1 := mbpsStrToBytesPerSec(down)
 	upBps, e2 := mbpsStrToBytesPerSec(up)
 	if e1 != nil || e2 != nil {
 		return false, "非法限速值"
 	}
-	ip, online := isDeviceCurrentlyOnlineForLimit(dir, iface, mac)
-	if !online {
-		return false, "限速客户端已离线或地址归属未确认"
-	}
 	dnBps = scaledDownBps(dnBps, qos.downScale(dir, iface, idx, nil))
-	if err := checkLimitQueues(dir, iface, mac, ip, mid, idx, ifb, dnBps, upBps, deviceHasSecondaryQdiscOwner(dir, iface, mac, mid, dm), deviceHasUplinkQdiscOwner(dm)); err != nil {
+	if err := checkLimitQueues(dir, iface, mac, client.IP, mid, idx, ifb, dnBps, upBps, deviceHasSecondaryQdiscOwner(dir, iface, mac, mid, dm), deviceHasUplinkQdiscOwner(dm), police); err != nil {
 		return false, err.Error()
 	}
 	return true, ""
@@ -284,6 +298,12 @@ func captureClearTarget(dir, mac string) clearTarget {
 	t.mid = anyToRuleInt(dm["mark_id"])
 	if t.mid < 1 || t.mid > 99 {
 		return t
+	}
+	ports := activeLimitPorts(dir, t.iface)
+	if len(ports.names) > 1 {
+		if client, err := ports.client(dir, mac); err == nil && client.Online {
+			t.iface = ports.devicePort(client)
+		}
 	}
 	t.idx, _ = nlResolveIfaceIndexFn(t.iface)
 	t.ifb, _ = nlResolveIfaceIndexFn("ifb0")
@@ -353,7 +373,7 @@ func checkClearedLimit(dir, mac string, t clearTarget, res limitNativeResult) ac
 		r.Steps[limitStepDown], r.Steps[limitStepUp] = actionStepUnknown, actionStepUnknown
 		return r
 	}
-	if err != nil || idx <= 0 || idx != t.idx || readHotspotIfaceName(dir) != t.iface {
+	if err != nil || idx <= 0 || idx != t.idx || !limitPortCurrent(dir, t.iface, t.idx) {
 		fail("iface", "热点接口已变化或不可读，需重新核验限速")
 		return r
 	}
@@ -363,9 +383,9 @@ func checkClearedLimit(dir, mac string, t clearTarget, res limitNativeResult) ac
 		return r
 	}
 	check := func(step string, index int, shared bool) {
-		rate, exists, unknown := nlReadDeviceClassState(index, minor)
+		rate, exists, err := nlReadDeviceClassTerms(index, minor, false, !shared)
 		switch {
-		case unknown:
+		case err != nil:
 			r.Steps[step] = actionStepUnknown
 		case shared && (!exists || !limitRateMatch(rate, DefaultHTBRootRateBps)):
 			fail(step, step+" 共享队列未恢复默认速率")

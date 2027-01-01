@@ -1,7 +1,7 @@
 /* test_hotspotd_ipc.c — v5.33: 只剩硬件加速兜底 + 控制接口的 hotspotd。
  *
  * 沿用方案 G: #define HNC_TEST_MODE 后 include hotspotd.c, main() / 打开 socket /
- * 信号 / PID 文件被排除, 测真实的 handle_client / nl_process /
+ * 信号被排除, 测真实的 handle_client / nl_process /
  * count_devices_in_file_at(调度器用桩记调用次数):
  *   1. count_devices_in_file_at: 两台设备 / hostname 含 "mac":" 字样不误数 /
  *      空对象 / 文件不存在。
@@ -26,8 +26,53 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <errno.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+/* 只替换被测编译单元的调用，socketpair、观察者及实际文件仍使用系统接口。 */
+enum fault { NONE, SPACE, INTERRUPT, SHORT, TRUNCATE, FULL, CORRUPT, TIME_IO, TIME_NOOP };
+static enum fault inject;
+
+static ssize_t test_write(int fd, const void *buf, size_t n) {
+    enum fault f = inject;
+    if (f == FULL || f == SPACE || f == INTERRUPT) {
+        if (f != FULL) inject = NONE;
+        errno = f == INTERRUPT ? EINTR : ENOSPC;
+        return -1;
+    }
+    if (f == SHORT || f == CORRUPT) {
+        inject = NONE;
+        if (f == SHORT) return write(fd, buf, 1);
+        char wrong[32] = {0};
+        return write(fd, wrong, n);
+    }
+    return write(fd, buf, n);
+}
+
+static int test_truncate(int fd, off_t len) {
+    if (inject == TRUNCATE) {
+        inject = NONE;
+        errno = EIO;
+        return -1;
+    }
+    return ftruncate(fd, len);
+}
+
+static int test_time(int fd, const struct timespec times[2]) {
+    if (inject == TIME_IO) { errno = EIO; return -1; }
+    if (inject == TIME_NOOP) return 0;
+    return futimens(fd, times);
+}
+
 #define HNC_TEST_MODE 1
+#define write test_write
+#define ftruncate test_truncate
+#define futimens test_time
 #include "../hotspotd.c"
+#undef write
+#undef ftruncate
+#undef futimens
 
 /* offload 调度器桩(真实实现在 scheduler.c, 会拖 BPF 依赖) */
 static int g_refresh_calls = 0;
@@ -107,6 +152,45 @@ static void nl_feed(unsigned short type) {
     close(sv[1]);
 }
 
+static void test_pid(const char *dir) {
+    char path[512], old[512], expected[32];
+    snprintf(path, sizeof(path), "%s/hotspotd.pid", dir);
+    snprintf(old, sizeof(old), "%s/hotspotd.pid.previous", dir);
+    snprintf(expected, sizeof(expected), "%d\n", (int)getpid());
+    g_pid_path = path;
+    const struct { enum fault fault; const char *label; } cases[] = {
+        {SPACE, "ENOSPC"}, {INTERRUPT, "EINTR"}, {SHORT, "短写"},
+        {TRUNCATE, "截断失败"}, {CORRUPT, "写后校验"}, {NONE, "恢复"}
+    };
+    for (size_t i = 0; i < sizeof(cases)/sizeof(*cases); ++i) {
+        write_tmp(path, "87234\n");
+        inject = cases[i].fault;
+        check(cases[i].label, write_pid(), 0);
+        check("注入已触发", inject, NONE);
+        char actual[32] = {0};
+        check("登记完整", (int)pread(g_pid_lock_fd, actual, sizeof(actual)-1, 0), (int)strlen(expected));
+        check_str("登记属于持锁者", actual, expected);
+        check("第二实例不得进入", write_pid() < 0, 1);
+        if (i == 0) {
+            check("移走锁文件", rename(path, old), 0);
+            write_tmp(path, "87234\n");
+            cleanup_pid();
+            check("旧实例保留另一代文件", access(path, F_OK), 0);
+            unlink(old);
+            unlink(path);
+        } else {
+            cleanup_pid();
+        }
+    }
+    inject = FULL;
+    check("写入持续失败拒绝进入服务", write_pid() < 0, 1);
+    check("失败释放描述符", g_pid_lock_fd, -1);
+    inject = NONE;
+    check("故障后重新取得锁", write_pid(), 0);
+    cleanup_pid();
+    g_pid_path = NULL;
+}
+
 int main(void) {
     const char *dir = getenv("TMPDIR");
     char p1[512], p2[512], p3[512], pr[512], want[256], resp[4096];
@@ -115,6 +199,8 @@ int main(void) {
     snprintf(p2, sizeof(p2), "%s/ndev_odd.json", dir);
     snprintf(p3, sizeof(p3), "%s/ndev_empty.json", dir);
     snprintf(pr, sizeof(pr), "%s/devices.refresh", dir);
+
+    test_pid(dir);
 
     /* 1) count_devices_in_file_at */
     const char *two =
@@ -137,6 +223,24 @@ int main(void) {
     ipc("REFRESH\n", resp, sizeof(resp));
     check_str("REFRESH 回复", resp, "OK:queued\n");
     check("REFRESH touch 了 run/devices.refresh", access(pr, F_OK) == 0, 1);
+
+    g_refresh_path = dir;
+    ipc("REFRESH\n", resp, sizeof(resp));
+    check("无法创建标记时报错", strncmp(resp, "ERR:", 4), 0);
+    g_refresh_path = pr;
+    write_tmp(pr, "request-id");
+    struct timespec past[2] = {{1600000000, 0}, {1600000000, 0}};
+    check("设置初始时间", utimensat(AT_FDCWD, pr, past, 0), 0);
+    for (inject = TIME_IO; inject <= TIME_NOOP; ++inject) {
+        ipc("REFRESH\n", resp, sizeof(resp));
+        check("更新时间失败或未改变时报错", strncmp(resp, "ERR:", 4), 0);
+    }
+    inject = NONE;
+    ipc("REFRESH\n", resp, sizeof(resp));
+    check_str("重试确实更新", resp, "OK:queued\n");
+    struct stat updated;
+    check("更新文件保留现有请求", stat(pr, &updated) == 0 &&
+          updated.st_mtime != past[1].tv_sec && updated.st_size == 10, 1);
 
     ipc("STATUS\n", resp, sizeof(resp));
     snprintf(want, sizeof(want), "running:1 devices:2 pid:%d\n", (int)getpid());

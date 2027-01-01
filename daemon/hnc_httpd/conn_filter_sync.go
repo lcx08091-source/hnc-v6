@@ -81,11 +81,15 @@ func connFileFail(err error) actionResp {
 // 不持有跨进程 JSON 锁运行脚本，执行前后对两份源文件与两份派生文件分别核验。
 func (s *server) syncConnFilters(x connSources, prev filterSync, force bool) actionResp {
 	dir := s.hncDir
+	now := time.Now()
+	f, err := s.effectiveBlocks(x, now)
+	s.syncUpdateLeashBlocks(f, err)
+	if err != nil {
+		return connFileFail(err)
+	}
 	if err := backupDirCheck(filepath.Join(dir, "run"), false); err != nil {
 		return connFileFail(err)
 	}
-	now := time.Now()
-	f := s.effectiveBlocks(x, now)
 	ips, waitClient := s.expandConnBlockTargets(f)
 	dns := expandConnBlockDomains(f)
 	flat, dnsFlat := []byte(joinLines(ips)), []byte(joinLines(dns))
@@ -111,6 +115,7 @@ func (s *server) syncConnFilters(x connSources, prev filterSync, force bool) act
 		target = filterDigest(flat, dnsFlat, []byte(iface), []byte("pending-client"))
 	}
 	rec := filterSync{ActiveApps: derivedEvidence(f), Iface: iface, HadConfig: x.blockData != nil, HadApps: x.appData != nil, Source: x.digest(), Target: target, State: actionStepUnknown, Attempts: 1}
+	rec.recordAppTime(dir, x, prev, now)
 	rec.RetryDelete = x.retryDelete
 	if rec.RetryDelete == "" && prev.Source == rec.Source {
 		rec.RetryDelete = prev.RetryDelete
@@ -121,7 +126,7 @@ func (s *server) syncConnFilters(x connSources, prev filterSync, force bool) act
 	if !force && same {
 		switch {
 		case prev.Target == target && prev.State == actionStepVerified, prev.State == "" && !waitClient && len(flat) == 0 && len(dnsFlat) == 0:
-			if prev.State != "" && (prev.Source != rec.Source || !maps.Equal(prev.ActiveApps, rec.ActiveApps)) {
+			if prev.State != "" && (prev.Source != rec.Source || !maps.Equal(prev.ActiveApps, rec.ActiveApps) || !maps.Equal(prev.TimeBindings, rec.TimeBindings)) {
 				rec.State, rec.Attempts, rec.At = prev.State, 0, prev.At
 				if err := rec.store(dir, connSyncFile); err != nil {
 					return connFileFail(err)
@@ -136,6 +141,7 @@ func (s *server) syncConnFilters(x connSources, prev filterSync, force bool) act
 		}
 	}
 	if !x.unchanged(dir) {
+		s.syncUpdateLeashBlocks(connBlockFile{}, errors.New("封锁策略已变化，请重读"))
 		return filterReadbackFailed("封锁策略已变化，请重读", false)
 	}
 	if err := rec.store(dir, connSyncFile); err != nil {
@@ -168,6 +174,7 @@ func (s *server) syncConnFilters(x connSources, prev filterSync, force bool) act
 	}
 	rc, out := runBin(dir, "connblock_sync.sh")
 	if !x.unchanged(dir) {
+		s.syncUpdateLeashBlocks(connBlockFile{}, errors.New("封锁策略同步期间发生变化"))
 		return filterReadbackFailed("封锁策略同步期间发生变化", true)
 	}
 	valid, pending := connBlockReceipt(rc, out, ips, dns)
@@ -188,6 +195,7 @@ func (s *server) connBlockApplyLocked(force bool) actionResp {
 	prev := lastFilterSync(s.hncDir, connSyncFile)
 	x, err := s.readConnSources(prev)
 	if err != nil {
+		s.syncUpdateLeashBlocks(connBlockFile{}, err)
 		return filterRejected("read failed", err.Error())
 	}
 	return s.syncConnFilters(x, prev, force)

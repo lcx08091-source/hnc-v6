@@ -174,6 +174,8 @@ valid_nonneg_num() {
 # ── main ─────────────────────────────────────────────────────────
 
 CMD=$1
+LIMIT_PORTS=""
+LIMIT_LINKS=""
 MAC=$2
 shift 2
 
@@ -182,31 +184,39 @@ if ! valid_mac "$MAC"; then
 fi
 
 live_v6_neighbour() {
-    local _n6
+    local _n6 target
     [ -n "$IFACE" ] || return 1
-    if command -v tc_read_neighbours6 >/dev/null 2>&1; then
-        _n6=$(tc_bind_iproute "$HNC_DIR" && tc_read_neighbours6 "$IFACE") || return 1
-    else
-        # alloc_mid 等旧入口未进入限速事务，也未加载 TC 公共函数。
-        _n6=$(ip -6 neigh show dev "$IFACE" 2>/dev/null) || _n6=$(ip neigh show dev "$IFACE" 2>/dev/null) || return 1
+    if [ -n "$LIMIT_PORTS" ]; then
+        _n6=$(sh "$HNC_DIR/bin/tc_restore_plan.sh" "$MAC" --limit-neighbors6 "${1:--}" $LIMIT_PORTS) || return 1
+        target=$(printf '%s\n' "$_n6" | awk -v m="$MAC" '$2==m {print $3;exit}') || return 1
+        tc_valid_iface "$target" && { [ "${1:--}" = - ] || [ "$target" = "$1" ]; } || return 1
+        # ARP 只能否定“纯 IPv6”，不能替代设备清单作为共享 IFB 的下发依据。
+        if [ "$CMD" = limit ]; then
+            _n6=$(ip -4 neigh show dev "$target" 2>/dev/null) ||
+                _n6=$(ip neigh show dev "$target" 2>/dev/null) || return 1
+            printf '%s\n' "$_n6" | awk -v mac="$MAC" -v dev="$target" '
+                $1~/^[0-9.]+$/ && toupper($NF)~/^(REACHABLE|STALE|DELAY|PROBE)$/ {
+                    for(i=2;i<NF;i++) if($i=="dev" && $(i+1)!=dev) next
+                    for(i=2;i<NF;i++) if($i=="lladdr" && tolower($(i+1))==mac) exit 1
+                }' || return 1
+        fi
+        IFACE=$target
+        limit_target_check
+        return 0
     fi
-    printf '%s\n' "$_n6" | awk -v m="$MAC" '
-        $1~/^[[:xdigit:]:]+$/ && $1~/:/ && tolower($1)!~/^(fe[89ab]|ff)/ &&
-        $1!="::" && $1!="::1" && $NF!~/^(FAILED|INCOMPLETE)$/ {
-            for(i=2;i<NF;i++) if ($i=="lladdr") {
-                addr=tolower($1); owner=tolower($(i+1))
-                if ((addr in seen) && seen[addr]!=owner) bad[addr]=1
-                seen[addr]=owner
-            }
-        }
-        END{for(ip in seen) if(seen[ip]==m && !bad[ip])exit 0; exit 1}'
+    _n6=$(sh "$HNC_DIR/bin/tc_restore_plan.sh" "$IFACE" --neighbors6) || return 1
+    printf '%s\n' "$_n6" | awk -v m="$MAC" '$2==m {found=1} END {exit !found}'
 }
 
 # 设备表的离线、冲突和过期信息优先于缓存或 IPv6 邻居。不要从存档 IP 回填。
 load_limit_target() {
     local plan rc=0 allow_v6=1 row
     IP=""; MID=""; OFFLINE=true; PREV_LIMIT=false; LIMIT_SHARED=0
-    plan=$(sh "$HNC_DIR/bin/tc_restore_plan.sh" "${IFACE:--}" --clients) || rc=$?
+    if [ -n "$LIMIT_PORTS" ]; then
+        plan=$(sh "$HNC_DIR/bin/tc_restore_plan.sh" "$LIMIT_PRIMARY" --limit-clients "$LIMIT_PORTS") || rc=$?
+    else
+        plan=$(sh "$HNC_DIR/bin/tc_restore_plan.sh" "${IFACE:--}" --clients) || rc=$?
+    fi
     case "$rc" in
         0) ;;
         3)
@@ -218,12 +228,25 @@ load_limit_target() {
     row=$(printf '%s\n' "$plan" | awk -v m="$MAC" '$1=="client" && $2==m { print; exit }') || return 1
     if [ -n "$row" ]; then
         set -- $row
-        [ "$#" = 10 ] || return 1
+        if [ "$rc" = 0 ] && [ -n "$LIMIT_PORTS" ]; then
+            [ "$#" = 11 ] || return 1
+            if [ "${11}" != - ]; then
+                tc_valid_iface "${11}" || return 1
+                IFACE=${11}
+                limit_target_check
+            fi
+        else
+            [ "$#" = 10 ] || return 1
+        fi
         [ "$5" = 0 ] || MID=$5
         [ "$7" != 1 ] || PREV_LIMIT=true
         if [ "$8" = 1 ] || [ "$9" = 1 ]; then LIMIT_SHARED=1; fi
         if [ "${10}" = 1 ]; then
-            if [ "$4" = 1 ]; then
+            if [ -n "$LIMIT_PORTS" ] && [ "$3" = - ]; then
+                case "$4" in
+                    probe|1) if live_v6_neighbour "${11}"; then OFFLINE=false; fi ;;
+                esac
+            elif [ "$4" = 1 ]; then
                 [ "$3" = "-" ] || IP=$3
                 OFFLINE=false
             fi
@@ -322,10 +345,30 @@ limit_offline_ready() {
 }
 
 limit_hotspot() {
-    local p="$HNC_DIR/run/hnc_state"
-    if [ ! -e "$p" ] && [ ! -L "$p" ]; then echo absent; return 0; fi
-    [ "$(tc_marker_value "$p")" = "ACTIVE:$IFACE" ] || return 1
-    echo "ACTIVE:$IFACE"
+    local p="$HNC_DIR/run/hnc_state" link
+    if [ -z "$LIMIT_PORTS" ] && [ ! -e "$p" ] && [ ! -L "$p" ]; then echo absent; return 0; fi
+    [ "$(tc_marker_value "$p")" = "ACTIVE:$LIMIT_PRIMARY" ] || return 1
+    for link in $LIMIT_LINKS; do
+        tc_ifindex "${link%/*}" "${link##*/}" || return 1
+    done
+    [ "$IFACE" = "$LIMIT_PRIMARY" ] || tc_root_marker "$IFACE" >/dev/null || return 1
+    echo "ACTIVE:$LIMIT_PRIMARY"
+}
+
+# 双栈 MARK 也会写 IPv6 目的地址。冲突时保留已提交的 IPv4 策略和旧速率。
+limit_dual_current() {
+    [ "$CMD" = limit ] && [ -n "$LIMIT_PORTS" ] && [ -n "$IP" ] || return 0
+    sh "$HNC_DIR/bin/tc_restore_plan.sh" "$MAC" --limit-neighbors6 "$IFACE" $LIMIT_PORTS >/dev/null
+}
+
+# 分配或批写槽位期间，设备清单可由看门狗换代。按同一批端口重新排除地址冲突。
+limit_binding_current() {
+    [ -n "$LIMIT_PORTS" ] || return 0
+    (
+        expected="$IFACE $MID $IP $OFFLINE"
+        IFACE=$LIMIT_PRIMARY
+        load_limit_target && limit_dual_current && [ "$expected" = "$IFACE $MID $IP $OFFLINE" ]
+    )
 }
 
 limit_current() {
@@ -337,6 +380,7 @@ limit_current() {
 
 limit_tc() {
     limit_current || return 14
+    HNC_IPT_IFACE="$IFACE" HNC_LIMIT_PORTS="$LIMIT_PORTS" HNC_LIMIT_PRIMARY_INDEX="$LIMIT_PRIMARY_IDX" \
     HNC_LIMIT_TXN=1 HNC_CLIENT_MAC="$MAC" HNC_LIMIT_IFINDEX="$LIMIT_IDX" \
         HNC_LIMIT_STATE="$LIMIT_STATE" HNC_LIMIT_CLEAR_GENERATION="${LIMIT_CLEAR_GENERATION:-}" sh "$TC" "$@"
 }
@@ -373,6 +417,9 @@ limit_arm() {
     prev=$(limit_row) || emit_err "invalid or changed device slot"
     set -- $prev
     # 排队或写槽时地址已变化，只允许使用现在可以证明仍归本设备的地址。
+    if [ -n "$LIMIT_PORTS" ]; then
+        [ "${IP:--}" = "$4" ] && limit_binding_current || emit_err "limit client binding changed"
+    fi
     IP=$4
     [ "$IP" != - ] || IP=""
     LIMIT_SHARED=$7
@@ -393,7 +440,7 @@ limit_arm() {
 
 limit_finish() {
     local row
-    limit_current && tc_app_states_safe "$HNC_DIR" && row=$(limit_row) || return 1
+    limit_current && limit_binding_current && tc_app_states_safe "$HNC_DIR" && row=$(limit_row) || return 1
     printf '%s\n' "$row" | awk -v dn="$1" -v up="$2" -v enabled="$3" -v target="$4" '
         NF==11 && $5+0==dn+0 && $6+0==up+0 && $8==enabled && $9==0 && $10+0==target+0 {ok=1}
         END {exit !ok}' || return 1
@@ -418,7 +465,7 @@ limit_finish() {
 
 limit_repair() {
     local result rc=0
-    limit_current || return 1
+    limit_current && limit_binding_current || return 1
     result=$(limit_tc repair_limit "$IFACE" "$MID" "$MAC" 2>&1) || rc=$?
     log "repair mid=$MID rc=$rc: $result"
     [ ! -e "$LIMIT_FILE" ] && [ ! -L "$LIMIT_FILE" ] || return 1
@@ -436,7 +483,7 @@ limit_repair() {
 # 正在使用的队列不能因为请求被拒而重建。
 limit_refused() {
     if [ "$CMD" = limit ] && [ "$PREV_LIMIT" != true ] && ! has_other_tc_policy; then
-        limit_current && sh "$IPT" unmark "${IP:--}" "$MAC" "$MID" >> "$LOG" 2>&1 ||
+        limit_current && HNC_IPT_IFACE="$IFACE" sh "$IPT" unmark "${IP:--}" "$MAC" "$MID" >> "$LOG" 2>&1 ||
             limit_pending_error "iptables rollback failed (mid=$MID)"
     fi
     limit_current && rm -f "$LIMIT_FILE" || limit_pending_error "$1"
@@ -472,6 +519,28 @@ limit_target_check() {
 }
 
 # tc_manager 在成功或下行部分降级时单独报告核验结果。旧脚本仅退出 0 时不能伪造已验证。
+# 两端代次必须来自同一条已通过最终读回的 set_limit，不能按 IFB 是否存在猜测实际路径。
+limit_tc_path() {
+    local path
+    path=$(printf '%s\n' "$1" | awk -v ap="$IFACE" -v idx="$LIMIT_IDX" -v rc="$TC_RC" '
+        /^LIMIT_APPLY_MODE=/{mode=substr($0,18); modes++}
+        /^LIMIT_PORTS=/{
+            if(NF!=3 || $1!="LIMIT_PORTS=" ap || $2!=idx || ($3!="-" && $3!~/^[1-9][0-9]*$/))bad=1
+            up=$3; ports++
+        }
+        END {
+            if (modes!=1 || ports!=1 || bad || (rc==8 ? mode!="down_only" : (mode!="full" && mode!="full_police")))exit 1
+            print mode,up
+        }') || return 1
+    LIMIT_MODE=${path% *}
+    LIMIT_IFB=${path##* }
+    if [ "$LIMIT_IFB" = - ]; then
+        ! tc_ifindex ifb0 >/dev/null && tc_missing_dev ifb0
+    else
+        tc_ifindex ifb0 "$LIMIT_IFB"
+    fi
+}
+
 limit_tc_verified() {
     printf '%s\n' "$1" | awk '/^LIMIT_VERIFY=/{n++; if($0!="LIMIT_VERIFY=verified")bad=1} END{exit !(n==1 && !bad)}'
 }
@@ -623,10 +692,12 @@ case "$CMD" in
         limit_lock
         IFACE=$(sh "$DETECT" iface 2>/dev/null)
         limit_target_check
+        tc_limit_ports "$IFACE" || emit_err "invalid limit ports"
         load_limit_target || emit_err "invalid device or rule snapshot"
         if [ -z "$IFACE" ] || { [ "$IFACE" = wlan0 ] && ! is_authoritative_wlan0_ap; }; then
             OFFLINE=true
         fi
+        limit_dual_current || emit_err "无法核实 IPv6 地址归属，保留原限速"
         gate_lock || emit_err "TC_ACTION_BUSY=1 gate_lock timeout"
         if ! MID=$(get_or_assign_mid "$MAC"); then
             gate_unlock
@@ -657,7 +728,7 @@ case "$CMD" in
         gate_unlock
         limit_arm
         log "limit mac=$MAC ip=${IP:-(v6-only)} mid=$MID dn=$DN_MBPS up=$UP_MBPS iface=$IFACE"
-        sh "$IPT" mark "${IP:--}" "$MAC" "$MID" >> "$LOG" 2>&1 ||
+        HNC_IPT_IFACE="$IFACE" HNC_LIMIT_PORTS="$LIMIT_PORTS" sh "$IPT" mark "${IP:--}" "$MAC" "$MID" >> "$LOG" 2>&1 ||
             limit_pending_error "iptables mark failed (mid=$MID)"
         TC_OUT=$(limit_tc set_limit "$IFACE" "$MID" "$DN_MBPS" "$UP_MBPS" "$IP" 2>&1)
         TC_RC=$?
@@ -677,7 +748,7 @@ case "$CMD" in
             UP_MBPS=0
             RESULT="ok partial_tc_fail=uplink"
         fi
-        limit_tc_verified "$TC_OUT" || limit_pending_error "tc set_limit: missing or ambiguous readback"
+        limit_tc_verified "$TC_OUT" && limit_tc_path "$TC_OUT" || limit_pending_error "tc set_limit: missing or ambiguous readback"
         [ -n "$IP" ] && js_set_dev ip "$IP"
         js_set_dev down_mbps "$DN_MBPS"
         js_set_dev up_mbps "$UP_MBPS"
@@ -685,14 +756,14 @@ case "$CMD" in
         js_set_dev limit_pending_sync false
         js_set_dev limit_target_up_mbps "$PENDING_UP"
         js_set_dev last_seen_persist "$(now_ts)"
-        limit_current || limit_pending_error "limit interface or owner changed"
+        limit_current && limit_binding_current || limit_pending_error "limit interface or owner changed"
         js_set_dev_flush || limit_pending_error "partial_json_fail=$JSON_FAILED"
         limit_finish "$DN_MBPS" "$UP_MBPS" 1 "$PENDING_UP" || limit_pending_error "unverified limit commit"
         notify_offload "$MAC" 1
         if [ -x "$HNC_DIR/bin/hnc_clsact_sync.sh" ]; then
             sh "$HNC_DIR/bin/hnc_clsact_sync.sh" >> "$LOG" 2>&1 || log "clsact map sync pending"
         fi
-        echo "$RESULT limit_verified=1 limit_mid=$MID"
+        echo "$RESULT limit_verified=1 limit_mid=$MID limit_apply_mode=$LIMIT_MODE limit_iface=$IFACE limit_ifindex=$LIMIT_IDX limit_ifb=$LIMIT_IFB"
         ;;
 
     alloc_mid)
@@ -746,6 +817,7 @@ case "$CMD" in
         limit_lock
         IFACE=$(sh "$DETECT" iface 2>/dev/null)
         limit_target_check
+        tc_limit_ports "$IFACE" || emit_err "invalid limit ports"
         load_limit_target || emit_err "invalid device or rule snapshot"
         RESULT="ok"
         RELEASE=false
@@ -764,7 +836,7 @@ case "$CMD" in
                 # 空地址不代表在线。仅在设备在线且有实时 IPv6 证据时
                 # 才显式撤旧 IPv4，TC 侧在同锁内再次核实上传源地址。
                 shared_ip=$IP
-                if [ -z "$shared_ip" ] && [ "$OFFLINE" = false ] && live_v6_neighbour; then shared_ip=-; fi
+                if [ -z "$shared_ip" ] && [ "$OFFLINE" = false ] && live_v6_neighbour "$IFACE"; then shared_ip=-; fi
                 TC_OUT=$(limit_tc set_limit "$IFACE" "$MID" 0 0 "$shared_ip" 2>&1)
                 TC_RC=$?
             else
@@ -784,7 +856,7 @@ case "$CMD" in
             if [ "$RELEASE" = true ]; then
                 limit_clear_current || limit_clear_conflict
                 unmark_rc=0
-                sh "$IPT" unmark "$IP" "$MAC" "$MID" >> "$LOG" 2>&1 || unmark_rc=$?
+                HNC_IPT_IFACE="$IFACE" sh "$IPT" unmark "$IP" "$MAC" "$MID" >> "$LOG" 2>&1 || unmark_rc=$?
                 limit_clear_current || limit_clear_conflict
                 [ "$unmark_rc" = 0 ] || limit_pending_error "iptables unmark failed (mid=$MID)"
             fi

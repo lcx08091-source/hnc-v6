@@ -31,6 +31,7 @@ type detectJSON struct {
 	Schema        int    `json:"schema"`
 	Ts            int64  `json:"ts"`
 	Iface         string `json:"iface"`
+	Ifindex       int    `json:"ifindex"`
 	Authoritative bool   `json:"authoritative"`
 	Wlan0AP       bool   `json:"wlan0_ap"`
 	IPv4          string `json:"ipv4"`
@@ -38,7 +39,7 @@ type detectJSON struct {
 
 // Read 返回当前权威热点网卡名。
 //   - iface_detect.json 存在且 iface 非空、ts 距 now 在 10 分钟内 → 用它
-//   - 否则回退 runDir/hotspot_iface(单行, 字符白名单 [-_a-zA-Z0-9], 长度 1..32)
+//   - 否则回退 runDir/hotspot_iface(单行, 字符白名单 [-._a-zA-Z0-9], 长度 1..32)
 //   - 都没有 → ("", false)
 func Read(runDir string, now time.Time) (string, bool) {
 	if iface, ok := ReadDetect(runDir, now, FreshWindow); ok {
@@ -69,14 +70,20 @@ func ReadAuthoritative(runDir string, now time.Time, window time.Duration) (stri
 	return d.Iface, d.Authoritative || d.Wlan0AP, ok
 }
 
-// ReadAPBinding 返回同一次探测的热点接口和地址，旧探测器没有 ipv4 时只校验接口。
-// 单网卡机型会把 wlan0 切回 STA，此时不能仅凭接口存在或任意私网地址认定仍是热点。
+// ReadAPBinding 兼容只需要热点名称和地址的调用方。
 func ReadAPBinding(runDir string, now time.Time, window time.Duration) (string, string, bool) {
+	name, addr, _, ok := ReadAPIdentity(runDir, now, window)
+	return name, addr, ok
+}
+
+// ReadAPIdentity 返回同一次探测的热点接口、地址和编号。旧提示没有编号时返回 0。
+// 单网卡机型会把 wlan0 切回 STA，此时不能仅凭接口存在或任意私网地址认定仍是热点。
+func ReadAPIdentity(runDir string, now time.Time, window time.Duration) (string, string, int, bool) {
 	d, ok := readCurrentDetect(runDir, now, window)
 	if !ok || d.Iface == "" || (d.Iface == "wlan0" && !d.Authoritative && !d.Wlan0AP) {
-		return "", "", false
+		return "", "", 0, false
 	}
-	return d.Iface, d.IPv4, true
+	return d.Iface, d.IPv4, d.Ifindex, true
 }
 
 // ReadDetect 只读 iface_detect.json(不回退 hotspot_iface), 且要求 ts 在
@@ -87,13 +94,13 @@ func ReadDetect(runDir string, now time.Time, window time.Duration) (string, boo
 	return iface, ok
 }
 
-// validIface 与 v5.26 前 capture.readHNCHint 的校验一致。
+// 与控制面一致，允许 ap0.7 这样的接口名，点号只能出现在两个有效字符之间。
 func validIface(s string) bool {
-	if len(s) == 0 || len(s) > 32 {
+	if len(s) == 0 || len(s) > 32 || s[0] == '-' || s[0] == '.' || s[len(s)-1] == '.' || strings.Contains(s, "..") {
 		return false
 	}
 	for _, r := range s {
-		if !(r == '-' || r == '_' || (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9')) {
+		if !(r == '-' || r == '_' || r == '.' || (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9')) {
 			return false
 		}
 	}
@@ -136,7 +143,7 @@ func readCurrentDetect(runDir string, now time.Time, window time.Duration) (dete
 	var method string
 	fields := map[string]any{
 		"schema": &d.Schema, "ts": &d.Ts, "iface": &d.Iface, "method": &method,
-		"ipv4": &d.IPv4, "authoritative": &d.Authoritative, "wlan0_ap": &d.Wlan0AP,
+		"ifindex": &d.Ifindex, "ipv4": &d.IPv4, "authoritative": &d.Authoritative, "wlan0_ap": &d.Wlan0AP,
 	}
 	for decoder.More() {
 		token, err := decoder.Token()
@@ -169,10 +176,10 @@ func readCurrentDetect(runDir string, now time.Time, window time.Duration) (dete
 		return empty, false
 	}
 	if d.Iface == "" {
-		if d.IPv4 != "" || d.Authoritative || d.Wlan0AP || fields["method"] == nil && method != "none" {
+		if d.Ifindex != 0 || d.IPv4 != "" || d.Authoritative || d.Wlan0AP || fields["method"] == nil && method != "none" {
 			return empty, false
 		}
-	} else if !validIface(d.Iface) || method == "none" {
+	} else if !validIface(d.Iface) || method == "none" || fields["ifindex"] == nil && d.Ifindex <= 0 {
 		return empty, false
 	}
 	return d, true

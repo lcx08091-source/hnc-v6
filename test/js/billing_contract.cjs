@@ -58,12 +58,16 @@ async function verify(page, html, call) {
   async function check(used, label, detail, alarm, raw) {
     const data = response('GET', 200), row = data.by_sim[0];
     assert.deepEqual([data.config.warn_percent, row.slot, row.plan_bytes, row.cycle_used], [80, 1, plan, used]);
+    // 夹具在账期中途才开始采样，卡片和告警区必须同时说明计量起点。
+    assert.equal(data.sources.history_incomplete, true);
+    assert.match(data.sources.history_note, /未覆盖整个账期/);
     const card = await page.locator('.pu-sim').innerText();
     assert.ok(card.includes('本期已用 ' + label + ' · ' + detail), card);
     if (used === plan) assert.doesNotMatch(card, /已超出|剩余/);
     assert.ok((await page.locator('[data-key="fd-sims"]').innerText()).includes('卡1 ' + label));
     const alarms = await page.locator('#pu-body .note.warn').allInnerTexts();
-    assert.deepEqual(alarms, alarm ? ['卡1 ' + label + ' ' + alarm] : []);
+    const expected = alarm ? ['卡1 ' + label + ' ' + alarm] : [];
+    assert.deepEqual(alarms, [...expected, data.sources.history_note]);
     if (raw !== undefined) {
       assert.deepEqual([row.raw_cycle_used, row.cycle_used_source], [raw, 'carrier_anchor']);
       assert.match(card, /已按掌厅账单校准/);
@@ -73,8 +77,8 @@ async function verify(page, html, call) {
 
   const near = '接近套餐上限', full = '已达套餐上限';
   for (const [bytes, alert, used, label, detail, alarm] of [
-    [4 * g - 1, undefined, 4 * g - 1, '<80%', '剩余 1.00 GB', ''],
-    [g, 'warn', plan - 1, '<100%', '剩余 1 B', near],
+    [4 * g - 1, undefined, 4 * g - 1, '<80%', '按现有记录剩余 1.00 GB', ''],
+    [g, 'warn', plan - 1, '<100%', '按现有记录剩余 1 B', near],
     [1, 'over', plan, '100%', full, full],
     [1, undefined, plan + 1, '>100%', '已超出套餐 1 B', full] // 同一档不重复通知
   ]) {
@@ -97,10 +101,10 @@ async function verify(page, html, call) {
   assert.equal(response('POST', 200).ok, true);
   assert.match(await page.locator('#toast-t').innerText(), /已保存卡1/);
   const atAnchor = plan + 1 + g / 8;
-  await check(3.5 * g, '70%', '剩余 1.50 GB', '', atAnchor);
+  await check(3.5 * g, '70%', '按现有记录剩余 1.50 GB', '', atAnchor);
   await call('sample', { bytes: g / 2 });
   await refresh();
-  const calibrated = () => check(4 * g, '80%', '剩余 1.00 GB', near, atAnchor + g / 2);
+  const calibrated = () => check(4 * g, '80%', '按现有记录剩余 1.00 GB', near, atAnchor + g / 2);
   await calibrated();
 
   const { day } = await call('corrupt');

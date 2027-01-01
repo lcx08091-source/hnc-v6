@@ -39,7 +39,7 @@ func hnc02Health(v4OK, v6OK, v6Applicable bool) dpReadHealth {
 func hnc02Verdict(h dpReadHealth, v4, v6 string) (verdict, reasonCode, label, reason string) {
 	v, code, lbl, rsn, _, _ := dpComputeDeviceVerdictEx(
 		true, hnc02Spec(), h, "", false, false,
-		TCClassStats{}, TCClassStats{}, 0, 0, 0, false, 0,
+		TCClassStats{}, TCClassStats{}, 0, 0,
 		false, false, nil, nil, nil, false,
 		v4, v6, DataplaneBPFMaps{}, DataplaneOffloadGuard{}, "IDLE",
 	)

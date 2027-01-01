@@ -20,8 +20,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
-	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -154,6 +152,7 @@ type DataplaneActor struct {
 // dpTierHooks 汇总底层探测与执行钩子, 生产环境直连原生 AF_NETLINK / 批处理管道, 单测可局部替换确定性桩。
 type dpTierHooks struct {
 	reconcileShaper   func(htbShaperRequest, int, func(bool) error) error
+	shaperTargets     func(string, string) []V6ManagedDownstream
 	expressTargets    func(dir, primary string) ([]V6ManagedDownstream, error)
 	ownedRoot         func(hncDir, iface string, index int) bool
 	ifbPathReady      func(downIdx, ifbIdx int) bool
@@ -184,6 +183,7 @@ var (
 func defaultDPTierHooks() dpTierHooks {
 	return dpTierHooks{
 		reconcileShaper:  reconcileHTBBudget,
+		shaperTargets:    v6WiFiTargets,
 		expressTargets:   liveExpressTargets,
 		ownedRoot:        ownedHTBRoot,
 		ifbPathReady:     nativeIFBPathReady,
@@ -239,6 +239,13 @@ func NewDataplaneActor() *DataplaneActor {
 		ActiveTier: DataplaneTierNativeNetlink,
 		UpdatedAt:  now,
 	})
+	lane := laneDataplaneActor
+	lane.errMu.Lock()
+	if lane.actors == nil {
+		lane.actors = make(map[*DataplaneActor]struct{})
+	}
+	lane.actors[a] = struct{}{}
+	lane.errMu.Unlock()
 	a.start()
 	return a
 }
@@ -267,6 +274,9 @@ func (a *DataplaneActor) Close() {
 		a.closedFlag.Store(1)
 		close(a.stopCh)
 		<-a.doneCh
+		laneDataplaneActor.errMu.Lock()
+		delete(laneDataplaneActor.actors, a)
+		laneDataplaneActor.errMu.Unlock()
 	})
 }
 
@@ -285,7 +295,12 @@ func (a *DataplaneActor) writerLoop() {
 		case <-a.stopCh:
 			return
 		case job := <-a.reqCh:
+			if a.closedFlag.Load() != 0 {
+				return
+			}
+			laneDataplaneActor.running.Add(1)
 			err := a.runGuardedJob(job)
+			laneDataplaneActor.running.Add(-1)
 			if job.respCh != nil {
 				job.respCh <- err
 			}
@@ -323,7 +338,6 @@ func (a *DataplaneActor) doInner(op string, fn func(a *DataplaneActor) error) er
 	}
 	a.start()
 	respCh := make(chan error, 1)
-	laneDataplaneActor.setQueueDepth(len(a.reqCh) + 1)
 	job := dataplaneActorJob{
 		op:     op,
 		fn:     fn,
@@ -333,6 +347,7 @@ func (a *DataplaneActor) doInner(op string, fn func(a *DataplaneActor) error) er
 	case <-a.stopCh:
 		return errors.New("dataplane actor stopped")
 	case a.reqCh <- job:
+		laneDataplaneActor.observeQueue(len(a.reqCh))
 	}
 	select {
 	case <-a.stopCh:
@@ -964,18 +979,6 @@ func defaultCheckClsactPinnedReady(hncDir, iface string) bool {
 	return err == nil && result.OK
 }
 
-func nativeIFBPathReady(downIdx, ifbIdx int) bool {
-	if downIdx <= 0 || ifbIdx <= 0 {
-		return false
-	}
-	dev, err := net.InterfaceByIndex(ifbIdx)
-	if err != nil || dev.Name != "ifb0" || dev.Flags&net.FlagUp == 0 {
-		return false
-	}
-	_, redirect := parseIngressPrioLayout(nlDumpIngressFilterSummary(downIdx))
-	return redirect
-}
-
 func defaultCheckSchFQSysReady(hncDir string) bool {
 	if _, err := os.Stat("/sys/module/sch_fq"); err == nil {
 		return true
@@ -1096,23 +1099,27 @@ func resetGlobalShaperOnActor(actor *DataplaneActor, hncDir string, receipt ...*
 			return lockErr
 		}
 		defer unlock()
+		ingressIdx := downIdx
 		if !h.ownedRoot(hncDir, iface, downIdx) {
-			if shaperResetMarker(hncDir, iface, downIdx) {
+			if shaperResetMarker(hncDir, iface, downIdx) || shaperParticipated(hncDir, iface, downIdx) {
 				return errors.New("无法确认同代下行根队列能否复位")
 			}
 			downIdx = 0
 		}
 		if !h.ownedRoot(hncDir, "ifb0", ifbIdx) {
-			if shaperResetMarker(hncDir, "ifb0", ifbIdx) {
+			if shaperResetMarker(hncDir, "ifb0", ifbIdx) || shaperParticipated(hncDir, "ifb0", ifbIdx) {
 				return errors.New("无法确认同代上行根队列能否复位")
 			}
 			ifbIdx = 0
 		}
-		if downIdx <= 0 && ifbIdx <= 0 {
+		r := htbShaperRequest{profile: globalShaperProfile{dir: hncDir}, iface: iface, downIdx: downIdx, ifbIdx: ifbIdx}
+		if err := r.bindPorts(h, ingressIdx); err != nil {
+			return err
+		}
+		if ifbIdx <= 0 && !(rootShaperScope{ports: r.ports}).hasDownRoot() {
 			return errors.New("无法确认可复位的 HNC 根队列")
 		}
-
-		return a.commitGlobalShaper(h, htbShaperRequest{profile: globalShaperProfile{dir: hncDir}, iface: iface, downIdx: downIdx, ifbIdx: ifbIdx}, receipt...)
+		return a.commitGlobalShaper(h, r, receipt...)
 	})
 }
 
@@ -1156,8 +1163,8 @@ func tuneGlobalShaperOnActor(actor *DataplaneActor, hncDir string, downKbps, upK
 		}
 		a.trackIfindexLocked(hncDir, iface, downIdx)
 		a.trackIfindexLocked(hncDir, "ifb0", ifbIdx)
-		prevDownHadShaper := a.shaperSpec.downKbps > 0
-		prevUpHadShaper := a.shaperSpec.upKbps > 0
+		prevDownHadShaper := a.shaperSpec.downKbps > 0 && a.shaperSpec.iface == iface && a.shaperSpec.ifidx == downIdx
+		prevUpHadShaper := a.shaperSpec.upKbps > 0 && a.shaperSpec.ifbIdx == ifbIdx
 
 		unlock, lockErr := h.acquireLock(hncDir, "tune_global_shaper")
 		if lockErr != nil {
@@ -1174,26 +1181,27 @@ func tuneGlobalShaperOnActor(actor *DataplaneActor, hncDir string, downKbps, upK
 		// 即使下行 HTB 不归本模块，IFB 仍必须由当前热点的真实入口重定向。
 		ingressIdx := downIdx
 		if !h.ownedRoot(hncDir, iface, downIdx) {
-			if downKbps > 0 || prevDownHadShaper || shaperResetMarker(hncDir, iface, downIdx) {
+			if prevDownHadShaper || shaperParticipated(hncDir, iface, downIdx) || shaperResetMarker(hncDir, iface, downIdx) {
 				return errors.New("热点根队列归属不明确")
 			}
 			downIdx = 0
 		}
 		if !h.ownedRoot(hncDir, "ifb0", ifbIdx) {
-			if upKbps > 0 || (ifbIdx > 0 && prevUpHadShaper) || shaperResetMarker(hncDir, "ifb0", ifbIdx) {
+			if upKbps > 0 || (ifbIdx > 0 && prevUpHadShaper) || shaperParticipated(hncDir, "ifb0", ifbIdx) || shaperResetMarker(hncDir, "ifb0", ifbIdx) {
 				return errGlobalShaperNeedIFBInit
 			}
 			ifbIdx = 0
 		}
-		if upKbps > 0 && !h.ifbPathReady(ingressIdx, ifbIdx) {
-			return errGlobalShaperNeedIFBInit
+		r := htbShaperRequest{profile: profile, iface: iface, downIdx: downIdx, ifbIdx: ifbIdx, downKbps: downKbps, upKbps: upKbps}
+		if err := r.bindPorts(h, ingressIdx); err != nil {
+			return err
 		}
-
-		return a.commitGlobalShaper(h, htbShaperRequest{profile: profile, iface: iface, downIdx: downIdx, ifbIdx: ifbIdx, downKbps: downKbps, upKbps: upKbps}, receipt...)
+		return a.commitGlobalShaper(h, r, receipt...)
 	})
 }
 
 type htbShaperRequest struct {
+	ports                             []shaperPort
 	cached                            bool
 	profile                           globalShaperProfile
 	iface                             string
@@ -1204,11 +1212,11 @@ var errHTBIncompleteRollback = errors.New("tc: 无法确认已恢复原队列")
 
 // 同速缓存只代表请求相同。持锁核对两侧的真实根、保底和归属后才可省略写入。
 func (a *DataplaneActor) commitGlobalShaper(h dpTierHooks, r htbShaperRequest, receipt ...*rootShaperScope) (err error) {
-	// 在 TC 锁内记录实际参与的两个接口，去重命中也保留刚核实的代次。
+	// 在 TC 锁内记录实际参与的各个接口，去重命中也保留刚核实的代次。
 	if len(receipt) > 0 && receipt[0] != nil {
 		defer func() {
 			if err == nil {
-				*receipt[0] = rootShaperScope{recorded: true, down: rootShaperSide{r.downIdx, r.downIdx > 0}, up: rootShaperSide{r.ifbIdx, r.ifbIdx > 0}}
+				*receipt[0] = rootShaperScope{ports: r.ports, recorded: true, down: rootShaperSide{r.downIdx, r.downIdx > 0}, up: rootShaperSide{r.ifbIdx, r.ifbIdx > 0}}
 			}
 		}()
 	}
@@ -1216,6 +1224,9 @@ func (a *DataplaneActor) commitGlobalShaper(h dpTierHooks, r htbShaperRequest, r
 	key := "shaper:" + dir + ":" + iface
 	active := r.downKbps > 0 || r.upKbps > 0
 	digest := fmt.Sprintf("%d:%d:%d:%d:%t", r.downIdx, r.ifbIdx, r.downKbps, r.upKbps, r.profile.precise)
+	for _, p := range r.ports {
+		digest += fmt.Sprintf(":%s/%d/%d/%t", p.name, p.idx, p.down.idx, p.missingUp)
+	}
 	prior := a.shaperSpec
 	r.cached = active && a.reconcileMap[key] == digest
 	delete(a.reconcileMap, key)
@@ -1223,20 +1234,39 @@ func (a *DataplaneActor) commitGlobalShaper(h dpTierHooks, r htbShaperRequest, r
 	skipped := false
 	commit := func(fd int) error {
 		skipped = false
-		return h.reconcileShaper(r, fd, func(current bool) error {
-			if r.cached && current {
-				skipped = true
-				return nil
-			}
-			if fd >= 0 {
-				_, e := h.tuneShaperOnSock(r.profile, fd, r.downIdx, kbpsToBytesPerSec(r.downKbps), r.ifbIdx, kbpsToBytesPerSec(r.upKbps))
-				return e
-			}
-			lines := buildTier3GlobalShaperBatchLines(r.profile, iface, r.downIdx, r.downKbps, r.ifbIdx, r.upKbps)
-			if len(lines) == 0 {
-				return errors.New("tc: empty root plan")
-			}
-			return execTier3AtomicBatch(h, lines, nil, nil)
+		return r.withShaperMarkers(func(record func() error) error {
+			return h.reconcileShaper(r, fd, func(current bool) (writeErr error) {
+				defer func() {
+					if writeErr == nil && !skipped {
+						writeErr = r.checkIngress(h)
+					}
+					if writeErr == nil {
+						writeErr = record()
+					}
+				}()
+				if r.cached && current {
+					skipped = true
+					return nil
+				}
+				if fd >= 0 {
+					_, e := h.tuneShaperOnSock(r.profile, fd, r.downIdx, kbpsToBytesPerSec(r.mainRate()), r.ifbIdx, kbpsToBytesPerSec(r.upKbps))
+					for i := 1; e == nil && i < len(r.ports); i++ {
+						if p := r.ports[i]; p.down.idx > 0 {
+							_, e = h.tuneShaperOnSock(r.profile, fd, p.down.idx, kbpsToBytesPerSec(p.kbps), 0, 0)
+						}
+					}
+					return e
+				}
+				lines := buildTier3GlobalShaperBatchLines(r.profile, iface, r.downIdx, r.mainRate(), r.ifbIdx, r.upKbps)
+				for i := 1; i < len(r.ports); i++ {
+					p := r.ports[i]
+					lines = append(lines, buildTier3GlobalShaperBatchLines(r.profile, p.name, p.down.idx, p.kbps, 0, 0)...)
+				}
+				if len(lines) == 0 {
+					return errors.New("tc: empty root plan")
+				}
+				return execTier3AtomicBatch(h, lines, nil, nil)
+			})
 		})
 	}
 	backend := "netlink_htb"
@@ -1365,6 +1395,8 @@ func applyVectorExpressOnActor(actor *DataplaneActor, hncDir string, enable bool
 	})
 }
 
+// resolveActiveVectorExpressParamsFull 检查当前 Vector Express 是否处于活跃护航态,
+// 聚合 DataplaneActor 内存期望、server.v6State().express 实时状态与 run/vector_express_state.json。
 func resolveActiveVectorExpressParamsFull(s *server, hncDir string) (active bool, gameMark uint32, bgCeilKbps int, upBgCeilKbps int) {
 	if hncDir == "" && s != nil {
 		hncDir = s.hncDir
@@ -1372,24 +1404,9 @@ func resolveActiveVectorExpressParamsFull(s *server, hncDir string) (active bool
 	gameMark = v6ExpressDefaultMark
 	var globalDownKbps, globalUpKbps int
 
-	if s != nil {
-		arbDown, arbUp := s.shaperArbiter().EffectiveRateKbps()
-		if arbDown > 0 {
-			globalDownKbps = arbDown
-		}
-		if arbUp > 0 {
-			globalUpKbps = arbUp
-		}
-	}
-
 	if defaultDPActorReady.Load() {
 		st := CurrentDataplaneTierStatus()
-		if globalDownKbps <= 0 {
-			globalDownKbps = st.GlobalDownKbps
-		}
-		if globalUpKbps <= 0 {
-			globalUpKbps = st.GlobalUpKbps
-		}
+		globalDownKbps, globalUpKbps = st.GlobalDownKbps, st.GlobalUpKbps
 		if st.ExpressGameMark != 0 {
 			gameMark = st.ExpressGameMark
 		}
@@ -1440,52 +1457,13 @@ func resolveActiveVectorExpressParamsFull(s *server, hncDir string) (active bool
 		}
 	}
 	if active && bgPct > 0 && bgPct < 100 {
-		baseDownKbps := globalDownKbps
-		if baseDownKbps <= 0 {
-			diskDownMbps, _ := readAutorateDiskCurMbps(hncDir)
-			if s != nil && s.autorate != nil {
-				if ar := s.autorate.Snapshot(); ar.Enabled && ar.CurDownMbps > 0 && (diskDownMbps <= 0 || (ar.State != "sleeping" && ar.State != "disabled")) {
-					baseDownKbps = int(math.Round(ar.CurDownMbps * 1000.0))
-				}
-			}
-			if baseDownKbps <= 0 && diskDownMbps > 0 {
-				baseDownKbps = int(math.Round(diskDownMbps * 1000.0))
-			}
-		}
-		if baseDownKbps <= 0 {
-			var downBps int64
-			if s != nil && s.jsonCache != nil {
-				downBps, _ = s.readStaticGlobalShaperBps()
-			}
-			if downBps <= 0 && hncDir != "" {
-				downBps, _ = readStaticShaperDiskBps(hncDir)
-			}
-			if downBps > 0 {
-				baseDownKbps = int((downBps * 8) / 1000)
-			}
-		}
-		if baseDownKbps > 0 {
-			bgCeilKbps = (baseDownKbps * bgPct) / 100
-			if bgCeilKbps <= 0 {
-				bgCeilKbps = 1
-			}
-		}
-		baseUpKbps := resolveConfiguredUpShaperKbpsWithServer(s, hncDir, globalUpKbps)
-		if baseUpKbps > 0 {
-			upBgCeilKbps = (baseUpKbps * bgPct) / 100
-			if upBgCeilKbps <= 0 {
-				upBgCeilKbps = 1
-			}
-		}
+		baseDown, baseUp := expressRootRates(s, hncDir, globalDownKbps, globalUpKbps)
+		// 旧版状态只记录百分比。没有可核实的根速率时不猜测基数，
+		// 留给引擎下一轮按实际链路设置。
+		bgCeilKbps = expressBackgroundKbps(baseDown, bgPct)
+		upBgCeilKbps = expressBackgroundKbps(baseUp, bgPct)
 	}
 	return active, gameMark &^ uint32(0x0000ffff), bgCeilKbps, upBgCeilKbps
-}
-
-// resolveActiveVectorExpressParams 检查当前 Vector Express 是否处于活跃护航态,
-// 聚合 DataplaneActor 内存期望、server.v6State().express 实时状态与 run/vector_express_state.json。
-func resolveActiveVectorExpressParams(s *server, hncDir string) (active bool, gameMark uint32, bgCeilKbps int) {
-	active, gameMark, bgCeilKbps, _ = resolveActiveVectorExpressParamsFull(s, hncDir)
-	return active, gameMark, bgCeilKbps
 }
 
 // replayVectorExpressIfActive 在数据面 resync / 全量恢复后若 Vector Express 处于活跃态则幂等重放 1:8010。
@@ -2121,20 +2099,6 @@ func kbpsToBytesPerSec(kbps int) uint64 {
 		return 1
 	}
 	return bps
-}
-
-func effectiveRootRateKbps(configuredKbps int) int {
-	if configuredKbps > 0 {
-		return configuredKbps
-	}
-	return dpDefaultRootRateKbp
-}
-
-func effectiveRootRateBps(configuredKbps int) uint64 {
-	if configuredKbps > 0 {
-		return kbpsToBytesPerSec(configuredKbps)
-	}
-	return DefaultHTBRootRateBps
 }
 
 func resolveOrthogonalFilterMask(markVal, preferredMask uint32) uint32 {

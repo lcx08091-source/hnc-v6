@@ -58,6 +58,7 @@ func TestPuDamagedDay630(t *testing.T) {
 // 固定种子驱动多个跨日、接口重建和进程重启场景。每次输入是已知的流量增量。
 // 模拟手机重启时清空 run，实际时间只随测试进程流逝。
 func TestPuMixedRestarts630(t *testing.T) {
+	mono := fakeMono(t)
 	const seed = 6300189
 	rng := rand.New(rand.NewSource(seed))
 	dir := t.TempDir()
@@ -80,6 +81,7 @@ func TestPuMixedRestarts630(t *testing.T) {
 	totals := map[string][2]uint64{}
 	events := map[string]int{}
 	for step := 1; step <= 72; step++ {
+		*mono += time.Minute
 		now := start.Add(time.Duration(step) * time.Minute)
 		day := now.Format("20060102")
 		cur := f.ctr[iface]

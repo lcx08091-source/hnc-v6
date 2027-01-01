@@ -430,7 +430,7 @@ func (targets appTargets) finish(dir string, configured bool, assignments []V6Ap
 			}
 			if !seen[mid] {
 				ip := live[a.MAC]
-				if !validLimitDeviceIPv4(ip) {
+				if owner := a.downstream[ip]; !validLimitDeviceIPv4(ip) || owner != "" && owner != t.name {
 					ip = "-"
 				}
 				fmt.Fprintf(&devs, "%s %s\n", t.name, cid)

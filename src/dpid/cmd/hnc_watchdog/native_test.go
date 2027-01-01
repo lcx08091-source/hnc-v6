@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"hnc.io/dpid/nlroute"
+	"hnc.io/dpid/tcpath"
 )
 
 // natTestEnv 每个用例的假世界: 临时目录当 run/, 注入各外部调用。
@@ -51,7 +52,7 @@ func (e *natTestEnv) inject(t *testing.T, iface string, qdiscs []nlroute.Qdisc,
 	nlHTBClassesFn = func(int) (map[uint32]bool, error) { return map[uint32]bool{0x10001: true}, nil }
 	t.Cleanup(func() { nlHTBClassesFn = oldClasses })
 	oldMirred, oldTargets := nlIngressMirredFn, iptTargetsPath
-	ifaceHintReadFn = func() (string, string, bool) { return iface, "", iface != "" }
+	ifaceHintReadFn = func() (string, string, int, bool) { return iface, "", 0, iface != "" }
 	if iface == "wlan0" {
 		ifaceHintReadFn = readAPBinding
 	}
@@ -379,7 +380,7 @@ func TestUplinkAllGoodNoShell(t *testing.T) {
 	e.inject(t, "wlan2", htbRoot(), nil)
 	old := execCommandFn
 	execCommandFn = func(name string, args ...string) (string, int, error) {
-		return "filter parent ffff: protocol all pref 1 flower action mirred egress redirect dev ifb0\n", 0, nil
+		return "filter parent ffff: protocol all pref 2 matchall action mirred egress redirect dev ifb0\n", 0, nil
 	}
 	t.Cleanup(func() { execCommandFn = old })
 	if ok, unknown := nativeUplinkOK("wlan2"); !ok || unknown {
@@ -399,7 +400,7 @@ func TestUplinkTCIngressFallbackParentFFFF(t *testing.T) {
 				return "Bad syntax\n", 1, &fakeExitErr{code: 1}
 			}
 		}
-		return "filter parent ffff: protocol all flower action mirred egress redirect dev ifb0\n", 0, nil
+		return "filter parent ffff: protocol all pref 2 matchall action mirred egress redirect dev ifb0\n", 0, nil
 	}
 	t.Cleanup(func() { execCommandFn = old })
 	if ok, unknown := nativeUplinkOK("wlan2"); !ok || unknown {
@@ -419,7 +420,7 @@ func TestUplinkTCIngressEmptyStillTriesParentFFFF(t *testing.T) {
 				return "", 0, nil
 			}
 		}
-		return "filter parent ffff: protocol all flower action mirred egress redirect dev ifb0\n", 0, nil
+		return "filter parent ffff: protocol all pref 2 matchall action mirred egress redirect dev ifb0\n", 0, nil
 	}
 	t.Cleanup(func() { execCommandFn = old })
 	if ok, unknown := nativeUplinkOK("wlan2"); !ok || unknown {
@@ -489,7 +490,7 @@ func TestProbeHotspotStaleRunsDetectOnce(t *testing.T) {
 	e := newNatTestEnv(t)
 	e.inject(t, "", nil, nil)
 	noShellAction(t)
-	n := withDetect(t, func() { ifaceHintReadFn = func() (string, string, bool) { return "wlan2", "", true } })
+	n := withDetect(t, func() { ifaceHintReadFn = func() (string, string, int, bool) { return "wlan2", "", 0, true } })
 	old := netInterfaceByNameFn
 	netInterfaceByNameFn = func(name string) (*net.Interface, error) {
 		return &net.Interface{Name: name, Index: 5, Flags: net.FlagUp}, nil
@@ -681,7 +682,7 @@ func TestUplinkNativeNetlinkMirredFastPath(t *testing.T) {
 	forked := 0
 	e.inject(t, "wlan2", htbRoot(), func(name string, args ...string) (string, int, error) {
 		forked++
-		return "filter parent ffff: protocol all action mirred egress redirect dev ifb0\n", 0, nil
+		return "filter parent ffff: protocol all pref 2 matchall action mirred egress redirect dev ifb0\n", 0, nil
 	})
 
 	nlIngressMirredFn = func(devIdx, ifbIdx int) (bool, error) {
@@ -1008,10 +1009,10 @@ func TestUplinkRequiresExactDuplexRedirect(t *testing.T) {
 		{"filter protocol all action mirred egress redirect dev ifb01\n", false},
 		{"filter protocol all action mirred egress mirror dev ifb0\n", false},
 		{"filter protocol all action mirred ingress redirect dev ifb0\n", false},
-		{"filter protocol ip\n mirred (Egress Redirect to device ifb0) stolen\nfilter protocol ipv6\n mirred (Egress Redirect to device ifb0) stolen\n", true},
-		{"filter protocol all\n mirred (Egress Redirect to device ifb0) stolen\n", true},
+		{"filter protocol ip pref 2 u32\n match 00000000/00000000 at 0\n mirred (Egress Redirect to device ifb0) stolen\nfilter protocol ipv6 pref 3 u32\n match 00000000/00000000 at 0\n mirred (Egress Redirect to device ifb0) stolen\n", true},
+		{"filter protocol all pref 2 matchall\n mirred (Egress Redirect to device ifb0) stolen\n", true},
 	} {
-		if got := hasMirredIfb0(tc.dump); got != tc.ok {
+		if got := tcpath.FromText(tc.dump).Complete(true); got != tc.ok {
 			t.Errorf("dump %q: got %v want %v", tc.dump, got, tc.ok)
 		}
 	}

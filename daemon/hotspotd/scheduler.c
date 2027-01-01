@@ -598,8 +598,8 @@ static int load_policy(struct policy *out)
 
 /* v5.9.0: 原 refresh_primary_upstream_locked 拆为 probe(锁外) + apply(锁内)。
  *
- * 为什么必须拆: 探测链 Tier3/4 是纯 bpf syscall(<1ms), 但 Tier1 是外部
- * `ip route get`(现带 500ms 超时, 曾经无超时)。旧实现持 sched.lock 探测,
+ * 探测配额与活动流后，歧义时需读共享服务（800ms 超时），路由兜底
+ * 也可能派生 ip（500ms 超时）。旧实现持 sched.lock 探测，
  * 主线程的 OFFLOAD_NOTIFY_LIMIT 和 OFFLOAD_STATUS 共用这把锁。
  * init、worker、notify 均锁外探测，锁内提交。 */
 
@@ -611,16 +611,17 @@ static int probe_primary_upstream(int *idx, char *name, size_t name_sz)
 
 /* 只做赋值与日志。调用方需持 sched.lock。
  * probe_rc != 0 时沿用 alpha.2 的"瞬态不清缓存"语义。 */
-static void apply_primary_upstream_locked(int probe_rc, int idx, const char *name)
+static int apply_primary_upstream_locked(int probe_rc, int idx, const char *name)
 {
     if (probe_rc == 0) {
-        if (idx != sched.primary_upstream_ifindex ||
-            strcmp(name, sched.primary_upstream_ifname) != 0) {
+        int moved = idx != sched.primary_upstream_ifindex || strcmp(name, sched.primary_upstream_ifname) != 0;
+        if (moved) {
             fprintf(stderr, "[sched] primary upstream: %s (ifindex=%d)\n", name, idx);
         }
         sched.primary_upstream_ifindex = idx;
         snprintf(sched.primary_upstream_ifname,
                  sizeof(sched.primary_upstream_ifname), "%s", name);
+        return moved;
     } else {
         fprintf(stderr, "[sched] primary upstream not found (all tiers failed)\n");
         /* 注: alpha.2 不再清零 cached 值 — 如果上次探到过, 保留它.
@@ -629,6 +630,7 @@ static void apply_primary_upstream_locked(int probe_rc, int idx, const char *nam
         if (sched.primary_upstream_ifindex == 0) {
             sched.primary_upstream_ifname[0] = '\0';
         }
+        return 0;
     }
 }
 
@@ -699,7 +701,8 @@ static offload_err_t trigger_adapter_disable_locked(int global, int known_upstre
     if (primary) {
         /* 失败探测保留上一次名称仅供诊断，不能把新写入定向到旧接口。
          * 全局降级由 guard 在独立验证整套策略后显式触发。 */
-        if (!known_upstream || sched.primary_upstream_ifindex <= 0) e = OFFLOAD_EAGAIN;
+        if (!known_upstream || !upstream_is_current(sched.primary_upstream_ifindex,
+                                                     sched.primary_upstream_ifname)) e = OFFLOAD_EAGAIN;
         else if (a->disable_upstream) e = a->disable_upstream(sched.primary_upstream_ifindex);
     } else if (a->disable_global) {
         e = a->disable_global();
@@ -930,8 +933,7 @@ static void *worker_main(void *arg)
         int known = load_policy(&policy);
         pthread_mutex_lock(&sched.lock);
         ap = hotspot_state(&ifindex);
-        int previous = sched.primary_upstream_ifindex;
-        apply_primary_upstream_locked(p_rc, p_idx, p_name);
+        int moved = apply_primary_upstream_locked(p_rc, p_idx, p_name);
         int old_count = sched.limited_count;
         if (ap == AP_OFF || !known || policy.mode == GUARD_OFF || !policy_current(&policy)) {
             cancel_suppression_locked();
@@ -951,9 +953,12 @@ static void *worker_main(void *arg)
                 !same_files(&policy.files, &restored_files))) sched.hold_restore = 0;
             sched.limited_count = sched.hold_restore ? 0 : policy_count(&policy, ap);
             int newly_limited = !old_count && sched.limited_count && !sched.force_global_disabled;
-            int moved = p_rc == 0 && previous != sched.primary_upstream_ifindex;
             if (!sched.limited_count && !sched.force_global_disabled) {
                 cancel_suppression_locked();
+            } else if (p_rc != 0 && !sched.force_global_disabled &&
+                       sched.adapter->granularity == OFFLOAD_GRAN_PER_UPSTREAM) {
+                sched.last_quota_op = "disable_primary";
+                sched.last_quota_error = OFFLOAD_EAGAIN;
             } else if (promoted || newly_limited || moved || sched.eempty_retry_pending ||
                        (sched.last_quota_error == OFFLOAD_EAGAIN && p_rc == 0)) {
                 trigger_adapter_disable_locked(sched.force_global_disabled, p_rc == 0);

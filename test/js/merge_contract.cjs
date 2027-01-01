@@ -42,6 +42,11 @@ func TestWebUIMergeContract(t *testing.T) {
 				mmWrite(t,dir,"data/device_names.json",names)
 			}
 			out["from"], out["to"] = mmOld, mmNew
+		case "stack":
+			const extra = "02:00:11:22:33:44"
+			result := dispatchAction(s, "device_merge", map[string]string{"from_mac":extra, "to_mac":mmNew}, false)
+			if !result.OK { t.Fatal(result) }
+			out["latest"] = extra
 		case "review":
 			f := loadMacMergeArchives(dir)
 			if len(f.Archives)!=1 { t.Fatal("missing archive") }
@@ -190,6 +195,21 @@ async function verify(page,html,call) {
   r=await submit('repaired',/已拆分.*别名/,'ok','#mm-unmerge-ok');
   assert.equal(r.alias,undefined);assert.equal(writes.at(-1).r.status,'applied');
   console.log('PASS 旧规则未清理显示部分提交，重建服务后拆分出错保留别名与归档，明确重试可成功');
+  await reset('ok');
+  assert.match(await page.locator('#sheet-body').textContent(),/历史建议.*手动确认/);
+  assert.match(await page.evaluate(()=>mergeScoreTxt({score:100,manual_review:true})),/100 分.*需人工确认/);
+  await submit('ok',/已合并.*别名/,'ok');
+  const {latest}=await call('stack'),count=writes.length;
+  await page.evaluate(()=>sheetSettled());
+  await page.evaluate(()=>unmergeSheet(pair.to,pair.from));
+  await page.waitForSelector('#mm-latest');
+  assert((await page.locator('#sheet-body').textContent()).includes('请先拆分 '+latest));
+  assert((await page.evaluate(()=>mergeSettingsHtml())).includes('请先拆分 '+latest));
+  assert.equal(await page.locator('#mm-unmerge-ok').count(),0);
+  await tap('#mm-latest');await page.waitForSelector('#mm-unmerge-ok');
+  assert((await page.locator('#sheet-body').textContent()).includes(latest));
+  assert.equal(writes.length,count);
+  console.log('PASS 历史与相近建议提示手动确认，乱序拆分只引导查看最后一笔，不代替用户提交');
   await reset('rollback-fail');
   r=await submit('rollback-fail',/回滚.*未核实/,'err');
   assert.equal(writes.at(-1).r.steps.rollback,'failed');assert.equal(r.alias,undefined);

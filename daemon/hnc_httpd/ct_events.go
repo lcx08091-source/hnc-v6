@@ -14,7 +14,7 @@
 // 设备/应用归属), 避免与轮询差分交叉重复计数 —— 规则见 appUsageAcctStep。
 //
 // 丢事件: socket 接收队列溢出(ENOBUFS)时内核会丢广播, 此时记一次 lost, 当轮之后
-// 退化为轮询口径(仍不会重复计数, 只是可能少算), precise 置 false 直到下个干净周期。
+// 日表记录事件缺口。precise 只描述订阅能力，历史是否有缺口看 events_lost。
 
 package main
 
@@ -49,6 +49,12 @@ const (
 	ctaProtoNum              = 1
 	ctaProtoSrcPort          = 2
 	ctaProtoDstPort          = 3
+	ctaProtoICMPID           = 4
+	ctaProtoICMPType         = 5
+	ctaProtoICMPCode         = 6
+	ctaProtoICMPv6ID         = 7
+	ctaProtoICMPv6Type       = 8
+	ctaProtoICMPv6Code       = 9
 	ctaCountersBytes         = 2
 	ctaCounters32Bytes       = 4 // 老内核的 32 位计数器
 	ctEventMaxBuffered       = 1 << 16
@@ -170,8 +176,9 @@ type ctDestroy struct {
 var ctEvents struct {
 	mu      sync.Mutex
 	buf     []ctDestroy
-	active  bool // 订阅成功且在收
-	lost    bool // 自上次 drain 以来发生过丢事件/缓冲溢出
+	active  bool              // 订阅成功且在收
+	lost    bool              // 自上次 drain 以来发生过丢事件/缓冲溢出
+	losses  map[string]uint64 // 自上次取队以来按原因计数
 	lastErr string
 	// v5.21: 给 /api/stats_health 的累计计数(进程内单调递增, 不随 drain 清零)
 	received uint64
@@ -235,13 +242,23 @@ func parseCtDestroy(msgType uint16, payload []byte, at time.Time) (ctDestroy, bo
 
 // ctEventsDrain 取走缓冲的事件; 返回 (事件, 订阅是否在线, 本周期是否丢过)
 func ctEventsDrain() ([]ctDestroy, bool, bool) {
+	events, active, losses := takeCTEvents()
+	return events, active, len(losses) > 0
+}
+
+func takeCTEvents() ([]ctDestroy, bool, map[string]uint64) {
 	ctEvents.mu.Lock()
 	defer ctEvents.mu.Unlock()
 	evs := ctEvents.buf
 	ctEvents.buf = nil
-	lost := ctEvents.lost
+	return evs, ctEvents.active, takeCTLossesLocked()
+}
+
+func takeCTLossesLocked() map[string]uint64 {
+	losses := ctEvents.losses
+	ctEvents.losses = nil
 	ctEvents.lost = false
-	return evs, ctEvents.active, lost
+	return losses
 }
 
 // ctEventsPrecise 给 API 用: 订阅在线即精确模式
@@ -251,12 +268,30 @@ func ctEventsPrecise() bool {
 	return ctEvents.active
 }
 
+func ctEventLostLocked(reason string) {
+	if ctEvents.losses == nil {
+		ctEvents.losses = map[string]uint64{}
+	}
+	ctEvents.losses[reason]++
+	ctEvents.lost = true
+	ctEvents.lostN++
+}
+
+func (feed ctFeed) eventLost(reason string) {
+	usageFeed.RLock()
+	defer usageFeed.RUnlock()
+	if feed == usageFeed.stop {
+		ctEvents.mu.Lock()
+		ctEventLostLocked(reason)
+		ctEvents.mu.Unlock()
+	}
+}
+
 func ctEventsPush(ev ctDestroy) {
 	ctEvents.mu.Lock()
 	ctEvents.received++
 	if len(ctEvents.buf) >= ctEventMaxBuffered {
-		ctEvents.lost = true // appUsageTick 长时间没 drain(不应发生), 丢弃并标记
-		ctEvents.lostN++
+		ctEventLostLocked("queue_full")
 	} else {
 		ctEvents.buf = append(ctEvents.buf, ev)
 	}
@@ -269,9 +304,7 @@ func ctEventsSetState(active bool, errStr string) {
 	if active || errStr != "" {
 		ctEvents.lastErr = errStr
 	}
-	if !active {
-		ctEvents.buf = nil
-	}
+	// 短暂重订阅不应丢弃此前已到达的事件。换代统一在 rotateCTFeed 清空。
 	ctEvents.mu.Unlock()
 }
 
@@ -352,10 +385,7 @@ func (s *server) CtEventLoop(stop <-chan struct{}) {
 				case errors.Is(rerr, syscall.EAGAIN), errors.Is(rerr, syscall.EINTR):
 					continue
 				case errors.Is(rerr, syscall.ENOBUFS):
-					ctEvents.mu.Lock()
-					ctEvents.lost = true
-					ctEvents.lostN++
-					ctEvents.mu.Unlock()
+					feed.eventLost("enobufs")
 					continue
 				default:
 					log.Printf("app_usage: conntrack event recv: %v, resubscribing", rerr)
@@ -368,11 +398,16 @@ func (s *server) CtEventLoop(stop <-chan struct{}) {
 			}
 			msgs, perr := syscall.ParseNetlinkMessage(buf[:n])
 			if perr != nil {
+				feed.eventLost("invalid_event")
 				continue
 			}
 			for _, m := range msgs {
 				if ev, ok := parseCtDestroy(m.Header.Type, m.Data, now); ok {
 					feed.pushDestroy(ev)
+				} else if m.Header.Type == syscall.NLMSG_OVERRUN {
+					feed.eventLost("enobufs")
+				} else if m.Header.Type == nfnlSubsysCtnetlink<<8|ipctnlMsgCtDelete {
+					feed.eventLost("invalid_event")
 				}
 			}
 		}

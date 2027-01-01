@@ -146,7 +146,7 @@ func (p qualityProbe) sample(ctx context.Context, h *radioQualityHistory) (radio
 		if i != 0 {
 			select {
 			case <-ctx.Done():
-				return r, ctx.Err()
+				return unconfirmed("采样已中断，无法复核上网卡和出口。")
 			case <-time.After(p.gap):
 			}
 		}
@@ -159,7 +159,7 @@ func (p qualityProbe) sample(ctx context.Context, h *radioQualityHistory) (radio
 		d, err := p.connect(child, link)
 		cancel()
 		if ctx.Err() != nil {
-			return r, ctx.Err()
+			return unconfirmed("采样已中断，无法复核上网卡和出口。")
 		}
 		if errors.Is(err, errQualityBinding) {
 			return unconfirmed("无法确认绑定蜂窝接口，未改用其他网络。")

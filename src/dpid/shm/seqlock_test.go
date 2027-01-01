@@ -3,6 +3,7 @@ package shm
 import (
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -68,15 +69,15 @@ func assertStruct64BitAlignment(t *testing.T, rt reflect.Type, baseOff uintptr, 
 }
 
 func TestSeqLockWireLayoutInvariants(t *testing.T) {
-	if SchemaVersion != 3 || Version != 3 {
-		t.Fatalf("unexpected SchemaVersion=%d Version=%d, want 3", SchemaVersion, Version)
+	if SchemaVersion != 4 || Version != 4 {
+		t.Fatalf("unexpected SchemaVersion=%d Version=%d, want 4", SchemaVersion, Version)
 	}
 	if FileSize != 16384 || HeaderSize != 64 || SlotSize != 8160 || DeviceSlotSize != 64 || MaxDevices != 126 {
 		t.Fatalf("unexpected geometry: FileSize=%d HeaderSize=%d SlotSize=%d DeviceSlotSize=%d MaxDevices=%d",
 			FileSize, HeaderSize, SlotSize, DeviceSlotSize, MaxDevices)
 	}
-	if SlotHeaderSize+MaxDevices*DeviceSlotSize > slotEndSeqOff {
-		t.Fatalf("device table overflows slotEndSeqOff: %d > %d", SlotHeaderSize+MaxDevices*DeviceSlotSize, slotEndSeqOff)
+	if SlotHeaderSize+MaxDevices*DeviceSlotSize != slotSessionOff || slotSessionOff+8 != slotIfaceOff || slotIfaceOff+16 != slotEndSeqOff {
+		t.Fatalf("双槽会话代次和接口不得覆盖设备表或尾序号")
 	}
 
 	// Verify 32-bit/64-bit Go struct 8-byte alignment for all 64-bit fields and array strides.
@@ -101,7 +102,7 @@ func TestSeqLockWireLayoutInvariants(t *testing.T) {
 	}
 	for slotIdx := 0; slotIdx < 2; slotIdx++ {
 		base := HeaderSize + slotIdx*SlotSize
-		for _, rel := range []int{0, 8, 16, 32, slotEndSeqOff} {
+		for _, rel := range []int{0, 8, 16, 32, slotSessionOff, slotEndSeqOff} {
 			if (base+rel)%8 != 0 {
 				t.Fatalf("slot %d 64-bit offset %d not 8-byte aligned", slotIdx, base+rel)
 			}
@@ -149,7 +150,7 @@ func TestSeqLockMmapAndFallbackRoundTrip(t *testing.T) {
 			t.Fatalf("initial ReadInto: %v", err)
 		}
 		if string(snap.Header.Magic[:]) != Magic ||
-			snap.Header.Version != 3 ||
+			snap.Header.Version != 4 ||
 			snap.Header.HeaderSize != HeaderSize ||
 			snap.Header.DeviceSlotSize != DeviceSlotSize ||
 			snap.Header.SlotSize != SlotSize ||
@@ -216,49 +217,69 @@ func TestSeqLockMmapAndFallbackRoundTrip(t *testing.T) {
 }
 
 func TestSeqLockLatchFallbackOnTornActiveSlot(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, DefaultFileName)
+	for _, fallback := range []bool{false, true} {
+		t.Run(fmt.Sprintf("fallback_%v", fallback), func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, DefaultFileName)
 
-	w, err := OpenWriterPath(path, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer w.Close()
+			w, err := OpenWriterPath(path, fallback)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer w.Close()
 
-	devs := sampleDevices()
-	// Write twice so both Slot 0 and Slot 1 contain valid historical snapshots.
-	if err := w.Write(1000, 10, 1, devs[:1]); err != nil {
-		t.Fatal(err)
-	}
-	if err := w.Write(2000, 20, 2, devs); err != nil {
-		t.Fatal(err)
-	}
+			devs := sampleDevices()
+			const first int64 = 1712345678901234567
+			const second = first - 6000000000
+			// Write twice so both Slot 0 and Slot 1 contain valid historical snapshots.
+			if err := w.WriteSession(1000, 10, 3, 1, 0, devs[:1], first, "wlan2"); err != nil {
+				t.Fatal(err)
+			}
+			if err := w.WriteSession(2000, 20, 4, 2, 0, devs, second, "ap0"); err != nil {
+				t.Fatal(err)
+			}
 
-	// Simulate an in-progress writer on the active slot (odd BeginSeq).
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	hdrSeq := binary.LittleEndian.Uint64(raw[16:24])
-	activeSlotOff := HeaderSize + int(hdrSeq&1)*SlotSize
-	binary.LittleEndian.PutUint64(raw[activeSlotOff:activeSlotOff+8], (hdrSeq<<1)|1)
-	if err := os.WriteFile(path, raw, 0o644); err != nil {
-		t.Fatal(err)
-	}
+			for _, invalid := range []string{"ap01234567890123", "ap0\x00old"} {
+				if err := w.WriteSession(3000, 30, 5, 3, 0, nil, second+1, invalid); err == nil {
+					t.Fatalf("接口不可截断 %q", invalid)
+				}
+			}
+			primary, err := OpenReaderPath(path, fallback)
+			if err != nil {
+				t.Fatal(err)
+			}
+			active, err := primary.Read()
+			_ = primary.Close()
+			if err != nil || active.Header.HotspotSessionNS != second || active.Header.InterfaceName() != "ap0" || active.Header.DeviceCount != 2 {
+				t.Fatalf("主槽代次/接口不一致 %+v %v", active.Header, err)
+			}
+			// Simulate an in-progress writer on the active slot (odd BeginSeq).
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			hdrSeq := binary.LittleEndian.Uint64(raw[16:24])
+			activeSlotOff := HeaderSize + int(hdrSeq&1)*SlotSize
+			binary.LittleEndian.PutUint64(raw[activeSlotOff:activeSlotOff+8], (hdrSeq<<1)|1)
+			if _, err := w.file.WriteAt(raw[activeSlotOff:activeSlotOff+8], int64(activeSlotOff)); err != nil {
+				t.Fatal(err)
+			}
 
-	r, err := OpenReaderPath(path, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer r.Close()
+			r, err := OpenReaderPath(path, fallback)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Close()
 
-	snap, err := r.Read()
-	if err != nil {
-		t.Fatalf("latch fallback failed: %v", err)
-	}
-	// Reader must seamlessly return the previous quiescent slot (UpdatedMonoNs=1000).
-	if snap.Header.UpdatedMonoNs != 1000 || snap.Header.DeviceCount != 1 {
-		t.Fatalf("expected quiescent fallback slot, got %+v", snap.Header)
+			snap, err := r.Read()
+			if err != nil {
+				t.Fatalf("latch fallback failed: %v", err)
+			}
+			// Reader must seamlessly return the previous quiescent slot (UpdatedMonoNs=1000).
+			if snap.Header.UpdatedMonoNs != 1000 || snap.Header.DeviceCount != 1 || snap.Header.HotspotSessionNS != first || snap.Header.InterfaceName() != "wlan2" {
+				t.Fatalf("expected quiescent fallback slot, got %+v", snap.Header)
+			}
+		})
 	}
 }
 
@@ -323,41 +344,43 @@ func TestSeqLockHotUpgradeSchemaMismatchAndTruncation(t *testing.T) {
 		}
 	})
 
-	t.Run("version_2_with_current_magic_and_writer_auto_upgrade", func(t *testing.T) {
-		raw := makeValidRaw(t)
-		binary.LittleEndian.PutUint32(raw[8:12], 2)
-		for sIdx := 0; sIdx < 2; sIdx++ {
-			sOff := HeaderSize + sIdx*SlotSize
-			binary.LittleEndian.PutUint32(raw[sOff+44:sOff+48], 2)
-		}
-		p := filepath.Join(t.TempDir(), DefaultFileName)
-		if err := os.WriteFile(p, raw, 0o644); err != nil {
-			t.Fatal(err)
-		}
-		for _, fb := range []bool{false, true} {
-			if _, err := OpenReaderPath(p, fb); !errors.Is(err, ErrSchemaMismatch) {
-				t.Fatalf("fallback=%v: expected ErrSchemaMismatch for Version=2, got %v", fb, err)
+	for _, legacy := range []uint32{2, 3} {
+		t.Run(fmt.Sprintf("version_%d_with_current_magic_and_writer_auto_upgrade", legacy), func(t *testing.T) {
+			raw := makeValidRaw(t)
+			binary.LittleEndian.PutUint32(raw[8:12], legacy)
+			for sIdx := 0; sIdx < 2; sIdx++ {
+				sOff := HeaderSize + sIdx*SlotSize
+				binary.LittleEndian.PutUint32(raw[sOff+44:sOff+48], legacy)
 			}
-		}
+			p := filepath.Join(t.TempDir(), DefaultFileName)
+			if err := os.WriteFile(p, raw, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			for _, fb := range []bool{false, true} {
+				if _, err := OpenReaderPath(p, fb); !errors.Is(err, ErrSchemaMismatch) {
+					t.Fatalf("fallback=%v: expected ErrSchemaMismatch for Version=%d, got %v", fb, legacy, err)
+				}
+			}
 
-		// Opening Writer on legacy v2 file must automatically wipe and rebuild to SchemaVersion=3.
-		w, err := OpenWriterPath(p, false)
-		if err != nil {
-			t.Fatalf("OpenWriterPath v2->v3 auto-upgrade failed: %v", err)
-		}
-		defer w.Close()
+			// Opening Writer on legacy file must automatically wipe and rebuild to SchemaVersion=4.
+			w, err := OpenWriterPath(p, false)
+			if err != nil {
+				t.Fatalf("OpenWriterPath legacy->v4 auto-upgrade failed: %v", err)
+			}
+			defer w.Close()
 
-		r, err := OpenReaderPath(p, false)
-		if err != nil {
-			t.Fatalf("OpenReaderPath after v2->v3 upgrade failed: %v", err)
-		}
-		defer r.Close()
-		snap, err := r.Read()
-		if err != nil || snap.Header.Version != 3 || snap.Header.DeviceCount != 0 {
-			t.Fatalf("expected clean upgraded SchemaVersion=3 snapshot, got snap=%+v err=%v", snap.Header, err)
-		}
-	})
+			r, err := OpenReaderPath(p, false)
+			if err != nil {
+				t.Fatalf("OpenReaderPath after legacy->v4 upgrade failed: %v", err)
+			}
+			defer r.Close()
+			snap, err := r.Read()
+			if err != nil || snap.Header.Version != 4 || snap.Header.DeviceCount != 0 {
+				t.Fatalf("expected clean upgraded SchemaVersion=4 snapshot, got snap=%+v err=%v", snap.Header, err)
+			}
+		})
 
+	}
 	t.Run("mismatched_header_slotsize_devicesize_endiantag_devcount", func(t *testing.T) {
 		mutators := []struct {
 			name string
@@ -755,4 +778,3 @@ func TestSeqLockPwriteOddLatchBeforePayloadAndReaderFileInfo(t *testing.T) {
 		t.Fatalf("expected ErrClosed from closed Reader.FileInfo(), got %v", err)
 	}
 }
-

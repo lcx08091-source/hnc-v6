@@ -253,6 +253,7 @@ _wd_ipt_setup() {
     install_iptables_mock "$MOCK_BIN_DIR"
     mkdir -p "$HNC_TEST_DIR/net/wlan2"
     echo 5 > "$HNC_TEST_DIR/net/wlan2/ifindex"
+    echo 'case "$1" in targets) echo "wlan2 5" ;; *) echo wlan2 ;; esac' > "$HNC_TEST_DIR/bin/hnc_iface.sh"
     echo "wlan2" > "$HNC_TEST_DIR/run/iface.cache"
 }
 
@@ -323,8 +324,12 @@ mock_teardown
 test_start "device_detect iface: 缓存接口已无 IPv4 时不返回旧值"
 mock_setup
 echo "wlan9" > "$HNC_TEST_DIR/run/iface.cache"
-mock_set_stdout ip "9: wlan9: <BROADCAST,MULTICAST> mtu 1500 state DOWN"
+mkdir -p "$HNC_TEST_DIR/net/wlan1"
+echo 8 > "$HNC_TEST_DIR/net/wlan1/ifindex"
+echo 0x1003 > "$HNC_TEST_DIR/net/wlan1/flags"
+mock_set_stdout ip "9: wlan9: <BROADCAST,MULTICAST> mtu 1500 state DOWN
+8: wlan1 inet 192.168.43.1/24 scope global wlan1"
 mock_set_stdout iptables "   10   800 ACCEPT     all  --  wlan1  rmnet_data0  0.0.0.0/0            0.0.0.0/0"
-out=$(HNC_DIR="$HNC_TEST_DIR" sh "$HNC_REPO_ROOT/bin/device_detect.sh" iface 2>/dev/null)
+out=$(HNC_SYS_NET="$HNC_TEST_DIR/net" HNC_DIR="$HNC_TEST_DIR" sh "$HNC_REPO_ROOT/bin/device_detect.sh" iface 2>/dev/null)
 assert_eq "wlan1" "$out" "应重新探测到 wlan1 而不是缓存里已失效的 wlan9" && test_pass
 mock_teardown

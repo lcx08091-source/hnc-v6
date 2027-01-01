@@ -77,7 +77,7 @@ func TestHNC04QuotaThrottleOnlyNeverBlocks(t *testing.T) {
 
 // HNC-04-2: 策略到期 —— 时段结束必须恢复手动基线。
 func TestHNC04ScheduleWindowEndRestoresManualBaseline(t *testing.T) {
-	f := newFixture(t)
+	f := scheduledFixture(t)
 	f.rules[tMAC] = limitRule{DownKbit: 10000}
 	f.writeRules()
 	f.writeDevices(map[string][2]int64{tMAC: {0, 0}})
@@ -122,7 +122,7 @@ func TestHNC04QuotaClearedRestoresManualBaseline(t *testing.T) {
 
 // HNC-04-2: 手动覆盖 —— 外部手动改动被采纳为新基线, 策略到期后回到新基线而不是旧基线。
 func TestHNC04ManualOverrideAdoptedAsNewBaseline(t *testing.T) {
-	f := newFixture(t)
+	f := scheduledFixture(t)
 	f.rules[tMAC] = limitRule{DownKbit: 10000}
 	f.writeRules()
 	f.writeDevices(map[string][2]int64{tMAC: {0, 0}})
@@ -171,7 +171,7 @@ func TestHNC04ManualBlockWinsOverSchedule(t *testing.T) {
 // HNC-04-2: 重启后的基线恢复 —— 新控制器只能从磁盘恢复,
 // 不得把策略下发值当成手动基线。
 func TestHNC04RestartKeepsManualBaseline(t *testing.T) {
-	f := newFixture(t)
+	f := scheduledFixture(t)
 	f.rules[tMAC] = limitRule{DownKbit: 10000}
 	f.writeRules()
 	f.writeDevices(map[string][2]int64{tMAC: {0, 0}})

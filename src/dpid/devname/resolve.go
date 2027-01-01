@@ -22,6 +22,8 @@ import (
 	"embed"
 	"encoding/binary"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -35,7 +37,7 @@ import (
 	"time"
 
 	"hnc.io/dpid/hostname"
-
+	"hnc.io/dpid/runfs"
 	"hnc.io/dpid/safeexec"
 )
 
@@ -297,107 +299,41 @@ func LookupDevID(mac, devIDPath string) (string, string, bool) {
 	return hn, src, true
 }
 
-// LookupManual 与 hnc_lookup_manual_name 一致: 容错的子串匹配
-// "「mac」 : 「name」"(mac 大小写不敏感, 冒号两侧容忍空白, value 做
-// JSON 反转义), 取第一条命中。
+// DecodeManualNames 在查询、改名、合并及看门狗解析前统一旧备份中的键名，
+// 否则保存时才转为小写会让旧值和新值按随机遍历顺序互相覆盖。
+func DecodeManualNames(data []byte) (map[string]string, error) {
+	var entries map[string]*string
+	if err := jsonv2.Unmarshal(data, &entries); err != nil || entries == nil {
+		return nil, errors.New("device_names.json 格式错误，已保留原文件")
+	}
+	names := make(map[string]string, len(entries))
+	for key, value := range entries {
+		mac := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(key), "-", ":"))
+		if macBytes(mac) == nil || value == nil {
+			return nil, errors.New("设备备注中的 MAC 或名称无效，已保留原文件")
+		}
+		if _, exists := names[mac]; exists {
+			return nil, errors.New("同一 MAC 有多条设备备注，请先核对原文件")
+		}
+		names[mac] = *value
+	}
+	return names, nil
+}
+
+// ReadManualNames 只接受完整发布的名称表，空表和读失败分开处理。
+func ReadManualNames(path string) (map[string]string, error) {
+	data, err := runfs.ReadPublished(path, 16<<20)
+	if err != nil {
+		return nil, err
+	}
+	return DecodeManualNames(data)
+}
+
 func LookupManual(mac, namesPath string) (string, bool) {
-	if namesPath == "" {
-		return "", false
-	}
-	b, err := os.ReadFile(namesPath)
-	if err != nil || len(b) == 0 {
-		return "", false
-	}
-	key := `"` + strings.ToLower(mac) + `"`
-	// 只在「找 MAC」时不分大小写(C 是逐字节 tolower 比较); 名字从原文取, 不能跟着
-	// 变小写(v5.31 审查: 「客厅的Mac」曾变成「客厅的mac」)。只折叠 ASCII 字母,
-	// 字节偏移与原文一一对应。
-	orig := string(b)
-	s := asciiLower(orig)
-	off := 0
-	for {
-		i := strings.Index(s[off:], key)
-		if i < 0 {
-			return "", false
-		}
-		i += off
-		p := i + len(key)
-		for p < len(s) && (s[p] == ' ' || s[p] == '\t' || s[p] == '\n' || s[p] == '\r') {
-			p++
-		}
-		if p >= len(s) || s[p] != ':' {
-			off = i + len(key) // 是 value 里的字符串, 继续找下一个 key
-			continue
-		}
-		p++
-		for p < len(s) && (s[p] == ' ' || s[p] == '\t' || s[p] == '\n' || s[p] == '\r') {
-			p++
-		}
-		if p >= len(s) || s[p] != '"' {
-			return "", false
-		}
-		p++
-		var out []byte
-		for p < len(orig) {
-			c := orig[p]
-			if c == '"' {
-				break
-			}
-			if c == '\\' && p+1 < len(orig) {
-				p++
-				switch orig[p] {
-				case 'n':
-					out = append(out, '\n')
-				case 'r':
-					out = append(out, '\r')
-				case 't':
-					out = append(out, '\t')
-				case 'u':
-					if p+4 < len(orig) {
-						if v, err := strconv.ParseUint(orig[p+1:p+5], 16, 32); err == nil {
-							// 与 C 的对称编解码一致: BMP 内按 UTF-8 编出
-							out = appendRune(out, rune(v))
-							p += 4
-						}
-					}
-				default:
-					out = append(out, orig[p]) // \" \\ 等
-				}
-				p++
-				continue
-			}
-			out = append(out, c)
-			p++
-		}
-		hn := strings.TrimSpace(string(out))
-		if hn != "" {
-			return hn, true
-		}
-		return "", false
-	}
-}
-
-// asciiLower 只把 A–Z 变小写(长度不变, 偏移可与原文对照)。
-func asciiLower(s string) string {
-	b := []byte(s)
-	for i, c := range b {
-		if c >= 'A' && c <= 'Z' {
-			b[i] = c + 'a' - 'A'
-		}
-	}
-	return string(b)
-}
-
-func appendRune(out []byte, r rune) []byte {
-	switch {
-	case r < 0x80:
-		out = append(out, byte(r))
-	case r < 0x800:
-		out = append(out, byte(0xC0|r>>6), byte(0x80|r&0x3F))
-	default:
-		out = append(out, byte(0xE0|r>>12), byte(0x80|r>>6&0x3F), byte(0x80|r&0x3F))
-	}
-	return out
+	names, _ := ReadManualNames(namesPath)
+	key := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(mac), "-", ":"))
+	name := strings.TrimSpace(names[key])
+	return name, name != ""
 }
 
 // tryDHCP 与 hnc_ns_dhcp_pick_hostname + try_ns_dhcp_resolve 一致:

@@ -209,7 +209,10 @@ _hncip_static() {
                 -j MARK --set-xmark 0x0/0xffff0000 ;;
         HNC_RESTORE)
             _hncip_run "$cmd" mangle "$op" "$chain" -m connmark ! --mark "0x0/$CONNMARK_MASK" \
-                -j CONNMARK --restore-mark --nfmask "$CONNMARK_MASK" --ctmask "$CONNMARK_MASK" ;;
+                -j CONNMARK --restore-mark --nfmask "$CONNMARK_MASK" --ctmask "$CONNMARK_MASK" || return 1
+            # 连接只保留设备和三档归属。最后一条应用规则撤回后也不能恢复旧槽位。
+            _hncip_run "$cmd" mangle "$op" "$chain" -m mark --mark 0x00800000/0x00800000 \
+                -j MARK --set-xmark 0x0/0xfc000000 ;;
         HNC_SAVE)
             _hncip_run "$cmd" mangle "$op" "$chain" -m mark ! --mark "0x0/$CONNMARK_MASK" \
                 -j CONNMARK --save-mark --nfmask "$CONNMARK_MASK" --ctmask "$CONNMARK_MASK" ;;
@@ -229,8 +232,8 @@ _hncip_static() {
 _hncip_static_ready() {
     local file=$1 chain=$2
     awk -v c="$chain" '
-        $1=="-A" && $2==c {n++; last=($3=="!" && $4=="-o" && $5=="rmnet+")}
-        END {exit !(c=="HNC_EGRESS_FIX" ? n==14 && last : n==1)}
+        $1=="-A" && $2==c {n++; last=($3=="!" && $4=="-o" && $5=="rmnet+"); reset=($(NF-1)=="--set-xmark")}
+        END {exit !(c=="HNC_EGRESS_FIX" ? n==14 && last : c=="HNC_RESTORE" ? n==2 && reset : n==1)}
     ' "$file"
 }
 

@@ -67,9 +67,11 @@ func TestPuCheckpointFailure630(t *testing.T) {
 				t.Fatal(r)
 			}
 			var now time.Time
+			mono := fakeMono(t)
 			sample := func(minutes int, cumulative uint64) {
 				t.Helper()
 				now = start.Add(time.Duration(minutes) * time.Minute)
+				*mono = time.Hour + now.Sub(start)
 				f.ctr[cell] = [2]uint64{1024 + cumulative*MiB, 0}
 				if eng.tick(now) == nil {
 					t.Fatal("sample failed")

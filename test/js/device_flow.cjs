@@ -24,10 +24,11 @@ async function check(page, preview) {
       assert.equal(req.method(), 'GET');
       return route.fulfill({ json: firewallReply });
     }
-    if (req.url() === base + '/api/devices' && devicesReply) {
+    if ([base + '/api/devices', base + '/api/live?devices=1'].includes(req.url()) && devicesReply) {
       deviceReads++;
       assert.equal(req.method(), 'GET');
-      return route.fulfill({ json: devicesReply });
+      const json = req.url().includes('/api/live?') ? { hotspot_active: true, rx_bps: 0, app_controls_available: true, ...devicesReply } : devicesReply;
+      return route.fulfill({ json });
     }
     if (req.url().startsWith(base + '/api/v6/scalpel/flows?') && flowReply) {
       assert.equal(req.method(), 'GET');
@@ -204,6 +205,35 @@ async function check(page, preview) {
   assert.equal(posts[0].action, 'schedule_set');
   assert.deepEqual(JSON.parse(posts[0].params.windows), windows);
   console.log('PASS 全天限速与跨夜不限速规则可以原样保存');
+  // 弹层打开或配额有草稿后，后台刷新了另一位操作者的新定义。
+  // 使用草稿开始时的版本提交，409 不得提示保存成功。
+  for (const quota of [false, true]) {
+    await setup({ dev: { ...night, sched: { windows }, scheduleRevision: 's1',
+      quota: { daily_gb: 1, monthly_gb: 10, action: 'block' }, quotaRevision: 'q1' } });
+    await open();
+    await tap(card(0).locator('[data-seg="dev-tab"] [data-v="quota"]'));
+    await tap(card(0).locator(quota ? '[data-key^="q-"]' : '[data-key^="s-"]'));
+    if (quota) await field('q-month').fill('12');
+    else await action('sched-edit');
+    await page.evaluate(() => {
+      const d = S.devices[0];
+      d.scheduleRevision = 's2';
+      d.sched.windows[1].end = '05:45';
+      d.quotaRevision = 'q2';
+      d.quota.daily_gb = 2;
+      refreshCard(d.mac);
+    });
+    answer = () => ({ http: 409, ok: false, error: 'conflict', detail: '配置已更新，本次未保存' });
+    if (quota) await action('quota-save');
+    else await tap(page.locator('#sw-save'));
+    const notice = await finish();
+    assert.equal(posts.length, 1);
+    assert.equal(posts[0].params.revision, quota ? 'q1' : 's1');
+    assert.match(notice[0], /配置已更新/);
+    assert.equal(notice[1], 'err');
+  }
+  console.log('PASS 已打开的时段和配额草稿不会在重绘时冒用新版本');
+
   await setup({ dev: { ...night, sched: null } }); await open();
   await tap(card(0).locator('[data-seg="dev-tab"] [data-v="quota"]'));
   await tap(card(0).locator('[data-key^="s-"]'));
@@ -253,7 +283,7 @@ async function check(page, preview) {
     window.busySavedLoad = loadDevices;
     window.loadDevices = testLoadDevices;
     window.req = function (method, url, data, options) {
-      if (url === '/api/devices') return fetchReq(method, url, data, options);
+      if (url === '/api/devices' || url === '/api/live?devices=1') return fetchReq(method, url, data, options);
       return busySavedReq(...arguments);
     };
   });
@@ -293,14 +323,14 @@ async function check(page, preview) {
   const interrupted = { http:500, ok:false, error:'partial', status:'partial', detail:'操作中断，重新核对后设备已封锁',
     steps:{...blocked.steps,reconciliation:'verified'} };
   const blockSetup = async (on, statuses, batch=false) => {
-    await setup({batch,connection:!batch,dev:{blocked:on,ip:'192.168.43.22'}});
+    await setup({batch,connection:!batch,dev:{blocked:on,eff:{manual_blocked:on},ip:'192.168.43.22'}});
     deviceReads=0;
     devicesReply={devices_available:true,rules_available:true,devices:activeRows.map((d,i)=>({...d,status:statuses[i] || 'allowed'}))};
   };
-  const checkBlock = async (op, expected, level, batch=false) => {
+  const checkBlock = async (op, expected, level, batch=false, extra={}) => {
     const [text,tone]=await finish();
     assert.match(text,expected);assert.equal(tone,level,text);
-    assert.deepEqual(posts,devs.slice(0,batch?2:1).map(d=>({action:op,params:{mac:d.mac}})));
+    assert.deepEqual(posts,devs.slice(0,batch?2:1).map(d=>({action:op,params:{mac:d.mac,...extra}})));
     assert.equal(deviceReads,1,'一次名单回读，不补写');
     assert.equal(await page.evaluate(()=>api.syncBusy),'');
     if(level!=='ok') assert.equal(await page.evaluate(()=>!!testUndo),false);
@@ -326,14 +356,15 @@ async function check(page, preview) {
     assert.equal(await page.evaluate(()=>devBy(testDevices[0].mac).blocked),status==='blocked');
   }
   await blockSetup(true,['allowed']);
-  answer=()=>({...blocked,steps:{...blocked.steps,v6_block:'not_applicable'}});
+  devicesReply.devices[0].effective={manual_blocked:false};
+  answer=()=>({...blocked,undo_token:'device-change',steps:{...blocked.steps,v6_block:'not_applicable'}});
   await action('unblock');
   await checkBlock('bl_del',/已解除封锁/,'ok');
   assert.equal(await page.evaluate(()=>!!testUndo),true);
   await page.evaluate(()=>{testUndo=null;testToasts.length=0;});
-  posts.length=deviceReads=0;devicesReply.devices[0].status='blocked';answer=()=>blocked;
+  posts.length=deviceReads=0;devicesReply.devices[0].status='blocked';devicesReply.devices[0].effective={manual_blocked:true};answer=()=>blocked;
   await tap(page.locator('#undo-btn'));
-  await checkBlock('bl_add',/已封锁/,'ok');
+  await checkBlock('bl_add',/已封锁/,'ok',false,{undo_token:'device-change'});
   assert(await card(0).locator('[data-act="unblock"]').isVisible());
   assert.deepEqual(await page.evaluate(async result=>{
     const item={mac:testDevices[0].mac,sim:false,block:true,result}, prior=await readDeviceBlocks();
@@ -542,6 +573,9 @@ async function check(page, preview) {
   assert.match(await quotaBox.innerText(), /历史不可用[\s\S]*暂保留/);
   assert.doesNotMatch(await quotaBox.innerText(), /已达配额|已超|用量超额|0 B|%/);
   await patchQuota({ state: 'ok', history_status: 'ok', preserved: false, used_month: 100000000 });
+  assert.equal(await quotaBox.locator('.pbar').count(), 1);
+  assert.match(await quotaBox.locator('.qrow').first().innerText(), /待核实/);
+  await patchQuota({ used_today: 0 });
   assert.equal(await quotaBox.locator('.pbar').count(), 2);
   const stat = await quotaBox.locator('.qrow').last().innerText();
   await patchQuota({ used_month: 200000000 });
@@ -1437,21 +1471,37 @@ async function checkSettings(page, preview) {
   assert.deepEqual(errors,[]);
   console.log('PASS WebUI 访问模式、名单规范化、分层核验、409 分流、旧版本、断连、编辑冲突、配置损坏重建');
 
-  const bundle = JSON.stringify({files:{'rules.json':'{}'},file_count:1,sha256:'a'.repeat(64)});
-  await page.evaluate(()=>{
+  const bundle = '{"files":{"templates.json":{"simple":{"down_mbps":8.50}}},"file_count":1,"sha256":"'+'a'.repeat(64)+'"}';
+  await page.evaluate(raw=>{
     const prior = req;
     window.restores=[];
+    window.backupReads=0;
     window.req = function(method,path,body,opt) {
+      if (path==='/api/backup' && method==='GET') {
+        backupReads++;
+        return Promise.resolve(opt.rawJSON ? raw : JSON.parse(raw));
+      }
       if (path==='/api/backup' && method==='POST') {
         restores.push({body,seconds:opt.maxTime,ms:opt.timeout});
         return Promise.resolve({ok:true,status:'partial',restored_count:1,warnings:['防火墙待核验'],dataplane_reloaded:false});
       }
       return prior(...arguments);
     };
-  });
+  },bundle);
+  const exportSnapshot=async (button, count)=>{
+    const wait=page.waitForEvent('download');
+    await button.tap();
+    const file=await wait;
+    assert.match(file.suggestedFilename(),/^hnc-backup-.*\.json$/);
+    assert.equal(await page.evaluate(()=>backupReads),count);
+    const raw=fs.readFileSync(await file.path(),'utf8');
+    assert.equal(raw,bundle);
+    return raw;
+  };
   const vault = await open('scard-maint');
+  const first=await exportSnapshot(vault.locator('[data-set-vault="export"]'),1);
   await vault.locator('[data-set-vault="import"]').tap();
-  await page.locator('#sv-paste-txt').fill(bundle);
+  await page.locator('#sv-paste-txt').fill(first);
   await page.locator('#sv-apply-btn').tap();
   const confirmRestore = async n=>{
     await page.locator('#cf-ok').waitFor();
@@ -1464,6 +1514,7 @@ async function checkSettings(page, preview) {
   };
   await confirmRestore(1);
   const cockpit = await open('scard-v6');
+  const second=await exportSnapshot(cockpit.locator('[data-v6-act="backup-export"]'),2);
   const pick = cockpit.locator('[data-v6-act="backup-import-pick"]');
   const choose = async content=>{
     const picker = page.waitForEvent('filechooser');
@@ -1473,13 +1524,13 @@ async function checkSettings(page, preview) {
   await choose('{"files":{}}');
   await page.waitForFunction(()=>notices.at(-1)[0].includes('缺少 SHA256'));
   assert.equal(await page.evaluate(()=>restores.length),1);
-  await choose(bundle); await confirmRestore(2);
+  await choose(second); await confirmRestore(2);
   const saved = await page.evaluate(()=>restores);
   assert.equal(saved.length,2);
-  assert.deepEqual(saved[0],{body:JSON.parse(bundle),seconds:425,ms:430000});
+  assert.deepEqual(saved[0],{body:bundle,seconds:425,ms:430000});
   assert.deepEqual(saved[0],saved[1]);
   assert.deepEqual(errors,[]);
-  console.log('PASS 设置与护航导入共用摘要校验、手动确认、恢复回读及部分警告');
+  console.log('PASS 设置与护航各读取并下载一份原文，粘贴和文件导入保留小数、摘要校验、手动确认、恢复回读及部分警告');
 
   const presentation=await page.evaluate(()=>{
     const old=V6.multiIface;

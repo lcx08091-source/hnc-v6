@@ -85,7 +85,32 @@ func scriptLimitError(dir string, rc int, out string) actionResp {
 
 // 动作脚本回传的是本次实际写入的槽位。旧版本没有这项时，只有此前
 // 已经存在的槽位可供核对，不能让迟到的失败回执改写另一台设备的目标。
+type scriptLimitPath struct {
+	mode, iface string
+	idx, ifb    int
+}
+
+func readScriptLimitPath(out string) (scriptLimitPath, error) {
+	var p scriptLimitPath
+	if !strings.Contains(out, "limit_apply_mode=") && !strings.Contains(out, "limit_ifindex=") && !strings.Contains(out, "limit_ifb=") && !strings.Contains(out, "limit_iface=") {
+		return p, nil // 旧脚本未明确回传模式，仍按既有严格路径核验。
+	}
+	mode, m := limitReceiptValue(out, "limit_apply_mode")
+	iface, d := limitReceiptValue(out, "limit_iface")
+	idx, i := limitReceiptValue(out, "limit_ifindex")
+	ifb, u := limitReceiptValue(out, "limit_ifb")
+	ap, n := strconv.Atoi(idx)
+	ifbIdx, e := strconv.Atoi(ifb)
+	if !m || !d || !i || !u || !isValidHotspotIfaceName(iface) || n != nil || ap <= 0 || idx != strconv.Itoa(ap) ||
+		ifb != "-" && (e != nil || ifbIdx <= 0 || ifbIdx == ap || ifb != strconv.Itoa(ifbIdx)) ||
+		(mode != "full" && mode != "full_police" && mode != "down_only") || !limitReceipt(out, "limit_verified", "1") {
+		return p, fmt.Errorf("限速路径回执不完整或冲突")
+	}
+	return scriptLimitPath{mode, iface, ap, ifbIdx}, nil
+}
+
 type scriptLimitIntent struct {
+	path             scriptLimitPath
 	down, up, target string
 	mid              int
 	enabled, pending bool
@@ -126,7 +151,6 @@ func (w scriptLimitIntent) mismatch(dm map[string]any) error {
 func repairScriptLimit(dir, mac string, before map[string]any, want scriptLimitIntent, r actionResp) actionResp {
 	lease, err := acquireNativeDataplaneLease(dir, "limit_recheck")
 	if err == nil {
-		defer lease.release()
 		err = rulesStore.Mutate(dir, func(root map[string]any) error {
 			if !lease.current() {
 				return errLimitChanged
@@ -156,6 +180,18 @@ func repairScriptLimit(dir, mac string, before map[string]any, want scriptLimitI
 			}
 			return nil
 		})
+		lease.release()
+	}
+	if err == nil && want.path.mode != "" {
+		// 释放原生锁后交还脚本持锁复核同一槽、代次和最新意图，失败才转入异步恢复。
+		ifb := "-"
+		if want.path.ifb > 0 {
+			ifb = strconv.Itoa(want.path.ifb)
+		}
+		rc, out := runBin(dir, "tc_manager.sh", "repair_limit", want.path.iface, strconv.Itoa(want.mid), mac, strconv.Itoa(want.path.idx), ifb)
+		if _, e := os.Lstat(limitRepairPath(dir, want.mid)); rc == 0 && strings.TrimSpace(out) == "LIMIT_ROLLBACK=verified" && os.IsNotExist(e) {
+			return r.withStep("rollback", actionStepCompensated).withStep("repair", actionStepVerified)
+		}
 	}
 	if err != nil {
 		r.Detail += "; 撤销限速配置失败: " + err.Error()
@@ -216,8 +252,13 @@ func scriptSetLimit(dir, mac, down, up, targetUp string, wantDown, wantUp, block
 	verified := limitReceipt(out, "limit_verified", "1")
 	pending := limitReceipt(out, "limit_pending_sync", "1")
 	ok, why := true, ""
-	if !pending {
-		ok, why = verifyDeviceLimitApplied(dir, mac, down, up)
+	path, parseErr := readScriptLimitPath(out)
+	if parseErr != nil {
+		ok, why = false, parseErr.Error()
+	} else if path.mode != "" && (pending || (path.mode == "full_police" && (blocked || !wantUp)) || path.mode == "full" && wantUp && !blocked && path.ifb <= 0) {
+		ok, why = false, "限速回执模式与目标冲突"
+	} else if !pending {
+		ok, why = verifyDeviceLimitApplied(dir, mac, down, up, path)
 	}
 	if !pending && why != "" && !verified {
 		ok = false
@@ -225,7 +266,7 @@ func scriptSetLimit(dir, mac, down, up, targetUp string, wantDown, wantUp, block
 	if blocked && !wantDown {
 		ok, why = false, "单上行请求未生效"
 	}
-	intent := scriptLimitIntent{mid: scriptLimitSlot(out, prev), down: down, up: up, enabled: true, pending: pending}
+	intent := scriptLimitIntent{path: path, mid: scriptLimitSlot(out, prev), down: down, up: up, enabled: true, pending: pending}
 	if blocked {
 		intent.target = targetUp
 	}

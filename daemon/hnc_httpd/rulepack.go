@@ -1,7 +1,7 @@
 // rulepack.go — v5.27 T6 导出 / 导入「我的规则包」(hnc-rulepack, schema 1)
 //
 // 把这台手机自己学到的 / 用户自己加的高可信规则打包导出(不含模块自带规则), 可备份、
-// 可分享给另一台 HNC; 另一台导入后立即生效(只用来给流量贴应用标签)。
+// 可分享给另一台 HNC。导入后按目录容量和重载结果给流量贴应用标签。
 //
 // 「我的」规则从哪来(导出时汇总, 全部只读):
 //
@@ -19,23 +19,24 @@
 // 导入(包可能来自别人, 当不可信输入处理):
 //
 //	校验  format / schema 必须匹配; 未知顶层字段忽略; 条数上限(后缀 ≤ 5000、指纹 ≤ 2000、
-//	      启动指纹 ≤ 500), 超了整包拒绝; id ^[a-z0-9_]{1,64}$; 后缀: 合法主机名、≥ 2 段、
+//	      启动指纹 ≤ 500), 超了整包拒绝; id ^[a-z0-9_-]{1,64}$; 后缀: 合法主机名、≥ 2 段、
 //	      ≤ 253、不是公共后缀本身、不是 auto_expand_blocklist 里的共享 apex 本身; 类别必须是
-//	      本机规则里出现过的; JA4 用 dpiJA4RE; qtp ^qtp1_[0-9a-f]{12}$。
+//	      本机已有类别、发现页选项或生成器保留类别。 JA4 用 dpiJA4RE; qtp ^qtp1_[0-9a-f]{12}$。
 //	冲突  后缀在本机规则(不含已导入的)里按最长后缀匹配已归给别的应用 → 跳过; 本机别的应用
 //	      的子域名落在这个后缀下面(会被它「盖住」)→ 也跳过。防止别人的包把关键域名(如微信)
 //	      挂到被限时的应用上。
-//	落地  按 id / key 合并, 重复导入幂等, 原子写:
-//	      域名规则 → etc/dpi_rules.d/_imported.json, id 改成 imp_<原 id>, attach_to 写成
-//	      _parent_rule_id(T1 挂靠: 后缀并进本机同名应用), _source = "rulepack:<note>@<created>";
+//	落地  按 id / key 幂等合并，校验三类完整结果后统一发布。
+//	      域名规则 → etc/dpi_rules.d/_imported.json, id 添加 imp_ 前缀，长名保留 _origin_id，attach_to 写成
+//	      _parent_rule_id(T1 挂靠: 后缀并进本机同名应用), _source = "rulepack:<note>@<created>" (超限时引用 _sources);
 //	      指纹 → data/fp_imported.json(fp_learn.go 在学习表之后、种子表之前查);
 //	      启动指纹 → data/startup_fp_imported.json(startup_fp.go 识别时并入, 本机学到的优先)。
-//	生效  dpid 不需要重启 / rebind: rule.go 的 loadL3RulesFromDir 每次查询都 stat 规则目录,
-//	      (最大 mtime, 总大小)变了就重编译; httpd 的应用目录同样按文件 mtime 缓存。
+//	生效  dpid 收到通知或到达刷新间隔后核对分包内容，再切换完整快照。
+//	      导入报告只说明已保存数量及当前目录的编译结果，实际生效待运行进程重载。
 //
 // 接口:
 //
-//	GET  /api/dpi_rulepack[?summary=1] → 各来源可导出条数 + 已导入条数
+//	GET  /api/dpi_rulepack[?summary=1] → 各来源可导出条数、已导入条数及预编译状态
+//	GET  /api/dpi_rulepack?recover=domains|fingerprints|startup → 只读下载指定原件
 //	POST /api/dpi_rulepack {pack: "<json 文本>"} → 导入报告
 //	action dpi_rulepack_export {note?, include_imported?} → exports/hnc-rulepack-YYYYMMDD-HHMMSS.json
 //	action dpi_rulepack_clear → 删除全部已导入内容
@@ -44,17 +45,22 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
+	"maps"
 	"math"
 	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 	"unicode"
+
+	"hnc.io/dpid/output"
 )
 
 const (
@@ -74,10 +80,10 @@ const (
 )
 
 var (
-	rulepackIDRE   = regexp.MustCompile(`^[a-z0-9_]{1,64}$`)
+	rulepackIDRE   = regexp.MustCompile(`^[a-z0-9_-]{1,64}$`)
 	rulepackDateRE = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}$`)
 	rulepackTokRE  = regexp.MustCompile(`^[a-z0-9#_-]+(\.[a-z0-9#_-]+)+$`)
-	rulepackMu     sync.Mutex // 导入 / 清除 串行
+	rulepackMu     sync.RWMutex // 防止摘要、分享包跨越一次提交
 )
 
 // 多租户托管后缀: 子域属于各不相同的用户, 后缀本身不能归给任何一个应用
@@ -105,25 +111,30 @@ type rulepackCounts struct {
 }
 
 type rulepackDomain struct {
-	ID       string   `json:"id"`
-	App      string   `json:"app"`
-	Category string   `json:"category"`
-	AttachTo string   `json:"attach_to,omitempty"`
-	Suffixes []string `json:"suffixes"`
-	Source   string   `json:"source"`
+	ID        string                     `json:"id"`
+	App       string                     `json:"app"`
+	Category  string                     `json:"category"`
+	AttachTo  string                     `json:"attach_to,omitempty"`
+	Suffixes  []string                   `json:"suffixes"`
+	Source    string                     `json:"source"`
+	Matchers  []output.RuleDomainMatcher `json:"matchers,omitempty"`
+	NoApp     bool                       `json:"do_not_attribute_to_app,omitempty"`
+	NoUserApp bool                       `json:"do_not_attribute_to_user_app,omitempty"`
 }
 
 type rulepackFP struct {
-	JA4      string  `json:"ja4"`
-	ALPN     string  `json:"alpn"`
-	Port     string  `json:"port"`
-	QTP      string  `json:"qtp,omitempty"`
-	AppID    string  `json:"app_id"`
-	App      string  `json:"app"`
-	Category string  `json:"category"`
-	Purity   float64 `json:"purity"`
-	Support  float64 `json:"support"`
-	Source   string  `json:"source"`
+	MatchScope string  `json:"match_scope,omitempty"` // ja4 只匹配指纹，其余精确匹配传输参数
+	OriginID   string  `json:"_origin_id,omitempty"`  // 仅本地持久化，转发时还原来源 ID
+	JA4        string  `json:"ja4"`
+	ALPN       string  `json:"alpn"`
+	Port       string  `json:"port"`
+	QTP        string  `json:"qtp,omitempty"`
+	AppID      string  `json:"app_id"`
+	App        string  `json:"app"`
+	Category   string  `json:"category"`
+	Purity     float64 `json:"purity"`
+	Support    float64 `json:"support"`
+	Source     string  `json:"source"`
 }
 
 type rulepack struct {
@@ -141,13 +152,17 @@ type rulepack struct {
 // ─── 本机规则 ─────────────────────────────────────────────────────────
 
 type rpRawRule struct {
-	ID       string   `json:"id"`
-	App      string   `json:"app"`
-	Name     string   `json:"name"`
-	Category string   `json:"category"`
-	Suffixes []string `json:"suffixes"`
-	Domains  []string `json:"domains"`
-	Parent   string   `json:"_parent_rule_id"`
+	OriginID  string                     `json:"_origin_id,omitempty"`
+	ID        string                     `json:"id"`
+	App       string                     `json:"app"`
+	Name      string                     `json:"name"`
+	Category  string                     `json:"category"`
+	Suffixes  []string                   `json:"suffixes"`
+	Domains   []string                   `json:"domains"`
+	Parent    string                     `json:"_parent_rule_id"`
+	Matchers  []output.RuleDomainMatcher `json:"matchers,omitempty"`
+	NoApp     bool                       `json:"do_not_attribute_to_app,omitempty"`
+	NoUserApp bool                       `json:"do_not_attribute_to_user_app,omitempty"`
 }
 
 func (r rpRawRule) appName() string {
@@ -160,14 +175,31 @@ func (r rpRawRule) appName() string {
 	return r.ID
 }
 
-func (r rpRawRule) allSuffixes() []string {
-	var out []string
-	for _, s := range append(append([]string{}, r.Suffixes...), r.Domains...) {
-		if h := rpNormHost(s); h != "" {
-			out = append(out, h)
-		}
+func (r rpRawRule) domains() ([]string, []string) {
+	return output.NormalizeRuleDomains(r.Suffixes, r.Domains, r.Matchers)
+}
+
+func (d rulepackDomain) count() int {
+	return len(d.Suffixes) + len(d.Matchers)
+}
+
+func rpSource(note, created string) string {
+	note = strings.NewReplacer("@", "_", ":", "_").Replace(note)
+	return "rulepack:" + rpCleanText(note, 64) + "@" + created
+}
+
+func rpAppName(name, id string) string {
+	if name = rpCleanText(name, 64); name != "" {
+		return name
 	}
-	return out
+	return id
+}
+
+func rpCategory(s string) string {
+	if s == "" {
+		return "other"
+	}
+	return strings.ReplaceAll(strings.ToLower(strings.TrimSpace(s)), "-", "_")
 }
 
 func rpNormHost(s string) string {
@@ -179,8 +211,8 @@ func rpNormHost(s string) string {
 
 // rpReadRuleFile 读一个规则文件({"rules":[...]} 或裸数组), 上限 2 MB
 func rpReadRuleFile(path string) ([]rpRawRule, bool) {
-	b, err := os.ReadFile(path)
-	if err != nil || len(b) > 2<<20 {
+	b, _, err := readBackupRegular(path, 2<<20)
+	if err != nil {
 		return nil, false
 	}
 	var wrap struct {
@@ -190,7 +222,7 @@ func rpReadRuleFile(path string) ([]rpRawRule, bool) {
 		return wrap.Rules, true
 	}
 	var arr []rpRawRule
-	if json.Unmarshal(b, &arr) == nil {
+	if json.Unmarshal(b, &arr) == nil && arr != nil {
 		return arr, true
 	}
 	return nil, false
@@ -211,6 +243,7 @@ type rpLocal struct {
 	byID       map[string]rpRawRule // 同 id 后写覆盖
 	factory    map[string]map[string]bool
 	owner      map[string]string   // 后缀 → 根应用 id
+	exactOwner map[string]string   // 精确域 → 根应用 id
 	childOwner map[string][]string // 后缀 p → 本机落在 p 下面(真子域)的后缀的根应用 id
 	cats       map[string]bool
 	blocked    map[string]bool
@@ -234,7 +267,8 @@ func (l *rpLocal) root(id string) string {
 
 func rpLoadLocal(hncDir string) *rpLocal {
 	l := &rpLocal{byID: map[string]rpRawRule{}, factory: map[string]map[string]bool{}, owner: map[string]string{},
-		childOwner: map[string][]string{}, cats: map[string]bool{}, blocked: map[string]bool{}}
+		exactOwner: map[string]string{}, childOwner: map[string][]string{}, cats: map[string]bool{"auto_identified": true, "other": true}, blocked: map[string]bool{}}
+	maps.Copy(l.cats, validCategories)
 	files := dpiRuleFiles(hncDir)
 	sort.Strings(files)
 	order := []string{}
@@ -257,7 +291,7 @@ func rpLoadLocal(hncDir string) *rpLocal {
 				order = append(order, id)
 			}
 			l.byID[id] = r
-			if c := strings.ToLower(strings.TrimSpace(r.Category)); c != "" {
+			if c := rpCategory(r.Category); c != "" {
 				l.cats[c] = true
 			}
 			if rpIsFactoryFile(base) {
@@ -266,17 +300,26 @@ func rpLoadLocal(hncDir string) *rpLocal {
 					set = map[string]bool{}
 					l.factory[id] = set
 				}
-				for _, s := range r.allSuffixes() {
+				suffixes, exact := r.domains()
+				for _, s := range suffixes {
 					set[s] = true
+				}
+				for _, h := range exact {
+					set["="+h] = true
 				}
 			}
 		}
 	}
 	for _, id := range order {
 		owner := l.root(id)
-		for _, s := range l.byID[id].allSuffixes() {
-			if _, ok := l.owner[s]; !ok {
-				l.owner[s] = owner
+		suffixes, exact := l.byID[id].domains()
+		for i, s := range append(suffixes, exact...) {
+			index := l.owner
+			if i >= len(suffixes) {
+				index = l.exactOwner
+			}
+			if _, ok := index[s]; !ok {
+				index[s] = owner
 			}
 			// 父域 → 子域归属(「盖住别的应用」检查用)
 			for p := s; ; {
@@ -322,6 +365,9 @@ func loadMergedAutoExpandBlockSet(hncDir string) map[string]bool {
 
 // longestOwner h 自身或父域在本机规则里的最长匹配 → 根应用 id
 func (l *rpLocal) longestOwner(h string) (string, bool) {
+	if owner, ok := l.exactOwner[h]; ok {
+		return owner, true
+	}
 	for cur := h; ; {
 		if o, ok := l.owner[cur]; ok {
 			return o, true
@@ -371,19 +417,25 @@ func rpCleanText(s string, maxRunes int) string {
 // ─── 导出 ─────────────────────────────────────────────────────────────
 
 type rpSources struct {
+	sourceErr                                          string
+	storageErrors                                      map[string]string
 	autoExpanded, autoPromoted, userCustom, userDomain []rulepackDomain
 	fps, userJA4                                       []rulepackFP
 	startup                                            []startupPackEntry
 	impDomain                                          []rulepackDomain
 	impFP                                              []rulepackFP
+	importedFPCount                                    int
 	impStartup                                         []startupPackEntry
 }
 
-func rpDomainFromRule(r rpRawRule, source string, suffixes []string, attach string, l *rpLocal) rulepackDomain {
+func rpDomainFromRule(r rpRawRule, source string, suffixes, exact []string, attach string, l *rpLocal) rulepackDomain {
 	cat := strings.ToLower(strings.TrimSpace(r.Category))
 	app := r.appName()
-	if attach != "" {
+	if r.NoApp || r.NoUserApp {
+		attach = ""
+	} else if attach != "" {
 		if p, ok := l.byID[attach]; ok {
+			r.NoApp, r.NoUserApp = p.NoApp, p.NoUserApp
 			app = p.appName() // 用父应用的名字(自动扩展规则名带「(自动扩展: …)」)
 			if cat == "" {
 				cat = strings.ToLower(strings.TrimSpace(p.Category))
@@ -391,15 +443,87 @@ func rpDomainFromRule(r rpRawRule, source string, suffixes []string, attach stri
 		}
 	}
 	sort.Strings(suffixes)
-	return rulepackDomain{ID: r.ID, App: app, Category: cat, AttachTo: attach, Suffixes: suffixes, Source: source}
+	sort.Strings(exact)
+	d := rulepackDomain{ID: r.ID, App: app, Category: rpCategory(cat), AttachTo: attach, Source: source,
+		NoApp: r.NoApp, NoUserApp: r.NoUserApp}
+	// 老版 schema 1 只读 suffixes。排除项用 matchers 携带，防止旧版当成普通应用。
+	if d.NoApp || d.NoUserApp {
+		d.AttachTo = ""
+		for _, h := range suffixes {
+			d.Matchers = append(d.Matchers, output.RuleDomainMatcher{Type: "domain_suffix", Value: h})
+		}
+	} else {
+		d.Suffixes = suffixes
+	}
+	for _, h := range exact {
+		d.Matchers = append(d.Matchers, output.RuleDomainMatcher{Type: "exact_domain", Value: h})
+	}
+	return d
+}
+
+// 实时编译与分享包共用手工指纹过滤。编译不需要读取整个域名库。
+func rpUserFingerprints(corrections []dpiUserRule, now int64) []rulepackFP {
+	var out []rulepackFP
+	for _, u := range corrections {
+		if u.Kind != "ja4" || !u.live(now) || !rpExportableApp(u.AppID) || !dpiJA4RE.MatchString(u.Value) {
+			continue
+		}
+		out = append(out, rulepackFP{JA4: u.Value, AppID: u.AppID, App: u.app().Name, Category: rpCategory(u.Category),
+			Purity: 1, Source: "user_correction", MatchScope: "ja4"})
+	}
+	return out
+}
+
+// 合并同一应用的多条域名纠正，保留首条的名称、类别和应用顺序。按应用一次排序去重。
+func (l *rpLocal) userDomains(corrections []dpiUserRule, now int64) []rulepackDomain {
+	idx := map[string]int{}
+	var out []rulepackDomain
+	for _, u := range corrections {
+		if u.Kind != "domain" || !u.live(now) || !rpExportableApp(u.AppID) {
+			continue
+		}
+		h := rpNormHost(u.Value)
+		if !rpValidHost(h) {
+			continue
+		}
+		if i, ok := idx[u.AppID]; ok {
+			out[i].Suffixes = append(out[i].Suffixes, h)
+			continue
+		}
+		idx[u.AppID] = len(out)
+		attach := ""
+		if _, ok := l.byID[u.AppID]; ok {
+			attach = u.AppID
+		}
+		out = append(out, rulepackDomain{ID: u.AppID, App: u.app().Name, Category: rpCategory(u.Category), AttachTo: attach,
+			Suffixes: []string{h}, Source: "user_correction"})
+	}
+	for i, d := range out {
+		sort.Strings(d.Suffixes)
+		out[i].Suffixes = slices.Compact(d.Suffixes)
+	}
+	return out
 }
 
 func rpCollect(hncDir string, now time.Time) rpSources {
 	var src rpSources
-	l := rpLoadLocal(hncDir)
 	dir := rpRulesDir(hncDir)
+	release, err := output.ReadRuleDirectory(dir)
+	if err != nil {
+		src.sourceErr = err.Error()
+		return src
+	}
+	defer release()
+	l := rpLoadLocal(hncDir)
 	readOwn := func(file, source string) []rulepackDomain {
-		rules, _ := rpReadRuleFile(filepath.Join(dir, file))
+		path := filepath.Join(dir, file)
+		rules, ok := rpReadRuleFile(path)
+		if !ok {
+			if _, err := os.Lstat(path); !os.IsNotExist(err) {
+				src.sourceErr = file + " 无法读取，请先检查原件"
+			}
+			return nil
+		}
 		var out []rulepackDomain
 		for _, r := range rules {
 			id := strings.ToLower(strings.TrimSpace(r.ID))
@@ -407,10 +531,10 @@ func rpCollect(hncDir string, now time.Time) rpSources {
 				continue
 			}
 			r.ID = id
-			sufs := r.allSuffixes()
+			sufs, exact := r.domains()
 			attach := strings.ToLower(strings.TrimSpace(r.Parent))
 			if source == "user_custom" {
-				if fs, ok := l.factory[id]; ok {
+				if fs, ok := l.factory[id]; ok && !r.NoApp && !r.NoUserApp {
 					// 与出厂规则同 id: 只导出出厂没有的后缀, 挂靠到出厂规则
 					var extra []string
 					for _, s := range sufs {
@@ -419,12 +543,19 @@ func rpCollect(hncDir string, now time.Time) rpSources {
 						}
 					}
 					sufs, attach = extra, id
+					extra = nil
+					for _, h := range exact {
+						if !fs["="+h] {
+							extra = append(extra, h)
+						}
+					}
+					exact = extra
 				}
 			}
-			if len(sufs) == 0 {
+			if len(sufs)+len(exact) == 0 {
 				continue
 			}
-			out = append(out, rpDomainFromRule(r, source, sufs, attach, l))
+			out = append(out, rpDomainFromRule(r, source, sufs, exact, attach, l))
 		}
 		return out
 	}
@@ -434,54 +565,39 @@ func rpCollect(hncDir string, now time.Time) rpSources {
 
 	// 用户纠正: domain / ja4(ip 不导出)
 	now64 := now.Unix()
-	for _, u := range readDPIUserRules(hncDir) {
-		if !u.live(now64) || !rulepackIDRE.MatchString(u.AppID) {
-			continue
-		}
-		cat := strings.ToLower(strings.TrimSpace(u.Category))
-		name := u.AppName
-		if name == "" {
-			name = u.AppID
-		}
-		switch u.Kind {
-		case "domain":
-			h := rpNormHost(u.Value)
-			if !rpValidHost(h) {
-				continue
-			}
-			attach := ""
-			if _, ok := l.byID[u.AppID]; ok {
-				attach = u.AppID
-			}
-			src.userDomain = append(src.userDomain, rulepackDomain{ID: u.AppID, App: name, Category: cat, AttachTo: attach,
-				Suffixes: []string{h}, Source: "user_correction"})
-		case "ja4":
-			if !dpiJA4RE.MatchString(u.Value) {
-				continue
-			}
-			src.userJA4 = append(src.userJA4, rulepackFP{JA4: u.Value, AppID: u.AppID, App: name, Category: cat,
-				Purity: 1, Support: 0, Source: "user_correction"})
-		}
+	corrections, err := loadDPIUserRules(hncDir)
+	if err != nil {
+		src.sourceErr = err.Error()
 	}
-	// 合并同一应用的多条域名纠正
-	src.userDomain = rpMergeDomains(src.userDomain)
+	src.userDomain = l.userDomains(corrections, now64)
 
-	// 学到的指纹
+	// 转发后所有指纹都进入导入表。按本机归属顺序保留有效的人工纠正和未被覆盖的学习项。
+	localFP := map[string]bool{}
 	st := fpFor(hncDir)
 	st.mu.Lock()
 	st.loadLocked()
-	for _, e := range st.m {
+	for _, f := range rpUserFingerprints(corrections, now64) {
+		if !st.ja4GenericLocked(f.JA4, f.AppID, now64) {
+			src.userJA4 = append(src.userJA4, f)
+			localFP[f.JA4] = true
+		}
+	}
+	for key, e := range st.m {
+		if localFP[e.JA4] {
+			continue
+		}
 		v := e.verdict(now64)
 		if !v.Usable || v.Generic || v.Conf < rulepackMinFPConf || v.Support < rulepackMinFPSupport ||
-			!rulepackIDRE.MatchString(v.Top) || appTier(v.TopCat) == tierHidden {
+			!rpExportableApp(v.Top) || appTier(v.TopCat) == tierHidden {
 			continue
 		}
 		name := v.TopName
 		if name == "" {
 			name = v.Top
 		}
+		localFP[key] = true
 		src.fps = append(src.fps, rulepackFP{JA4: e.JA4, ALPN: e.ALPN, Port: e.Port, QTP: e.QTP, AppID: v.Top, App: name,
-			Category: strings.ToLower(v.TopCat), Purity: round2(v.Purity), Support: math.Round(v.Support), Source: "learned"})
+			Category: rpCategory(v.TopCat), Purity: round2(v.Purity), Support: math.Round(v.Support), Source: "learned"})
 	}
 	st.mu.Unlock()
 	sort.Slice(src.fps, func(i, j int) bool { return rpFPKey(src.fps[i]) < rpFPKey(src.fps[j]) })
@@ -490,7 +606,7 @@ func rpCollect(hncDir string, now time.Time) rpSources {
 	learned, _ := startupFor(hncDir).learnedView(now)
 	cat := loadAppCatalog(hncDir)
 	for _, a := range learned {
-		if !a.Usable || a.Starts < startupMinStarts || !rulepackIDRE.MatchString(a.AppID) {
+		if !a.Usable || a.Starts < startupMinStarts || !rpExportableApp(a.AppID) {
 			continue
 		}
 		e := startupPackEntry{AppID: a.AppID, App: a.Name, Starts: int(math.Round(a.Starts))}
@@ -507,59 +623,70 @@ func rpCollect(hncDir string, now time.Time) rpSources {
 		}
 	}
 
-	// 已导入的(默认不导出)
-	if rules, ok := rpReadRuleFile(filepath.Join(dir, rulepackImportedFile)); ok {
+	// 已导入的(默认不导出)。超限旧件可以只读查看，但不得视为正常分包。
+	src.storageErrors = map[string]string{}
+	domainPath := filepath.Join(dir, rulepackImportedFile)
+	if err := rpReadPart(domainPath, output.RuleSubsetMaxBytes, &rpImportedDomainFile{}); err != nil {
+		src.storageErrors["domains"] = err.Error()
+	}
+	if rules, ok := rpReadRuleFile(domainPath); ok {
 		for _, r := range rules {
-			id := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(r.ID)), rulepackIDPrefix)
+			id := rpOriginalID(r.ID, r.OriginID)
 			if !rulepackIDRE.MatchString(id) {
 				continue
 			}
-			sufs := r.allSuffixes()
-			if len(sufs) == 0 {
+			sufs, exact := r.domains()
+			if len(sufs)+len(exact) == 0 {
 				continue
 			}
-			sort.Strings(sufs)
-			src.impDomain = append(src.impDomain, rulepackDomain{ID: id, App: r.appName(), Category: strings.ToLower(r.Category),
-				AttachTo: strings.ToLower(strings.TrimSpace(r.Parent)), Suffixes: sufs, Source: "imported"})
+			r.ID = id
+			src.impDomain = append(src.impDomain, rpDomainFromRule(r, "imported", sufs, exact, r.Parent, l))
 		}
 	}
-	for _, f := range rpReadImportedFP(hncDir) {
+	var fp rpImportedFPFile
+	if err := rpReadPart(fpImportedPath(hncDir), rpFPMaxBytes, &fp); err != nil {
+		src.storageErrors["fingerprints"] = err.Error()
+		fp.Entries = nil
+	}
+	src.importedFPCount = len(fp.Entries)
+	for _, f := range fp.Entries {
+		// 本机学习会先试带 QTP 的键，再回落普通键，两者都排在导入项之前。
+		if localFP[f.JA4] || localFP[rpFPKey(f)] || f.QTP != "" && localFP[fpKeyOf(f.JA4, f.ALPN, f.Port)] {
+			continue
+		}
+		if f.OriginID != "" {
+			f.AppID, f.OriginID = f.OriginID, ""
+		}
 		f.Source = "imported"
 		src.impFP = append(src.impFP, f)
 	}
-	src.impStartup = rpReadImportedStartup(hncDir)
+	var startup rpImportedStartupFile
+	if err := rpReadPart(startupImportedPath(hncDir), startupFileMaxBytes, &startup); err != nil {
+		src.storageErrors["startup"] = err.Error()
+	} else {
+		for _, e := range startup.Startup {
+			if e.OriginID != "" {
+				e.AppID, e.OriginID = e.OriginID, ""
+			}
+			src.impStartup = append(src.impStartup, e)
+		}
+	}
 	return src
 }
 
-func rpMergeDomains(in []rulepackDomain) []rulepackDomain {
-	idx := map[string]int{}
-	var out []rulepackDomain
-	for _, d := range in {
-		k := d.ID + "|" + d.Source
-		if i, ok := idx[k]; ok {
-			seen := map[string]bool{}
-			for _, s := range out[i].Suffixes {
-				seen[s] = true
-			}
-			for _, s := range d.Suffixes {
-				if !seen[s] {
-					out[i].Suffixes = append(out[i].Suffixes, s)
-				}
-			}
-			sort.Strings(out[i].Suffixes)
-			continue
-		}
-		idx[k] = len(out)
-		out = append(out, d)
+func rpFPKey(f rulepackFP) string {
+	if f.MatchScope == "ja4" {
+		return f.JA4
 	}
-	return out
+	return fpKeyQ(f.JA4, f.ALPN, f.Port, f.QTP)
 }
-
-func rpFPKey(f rulepackFP) string { return fpKeyQ(f.JA4, f.ALPN, f.Port, f.QTP) }
 
 // buildRulepack 生成规则包(纯读)
 func buildRulepack(hncDir, note string, includeImported bool, version string, now time.Time) rulepack {
-	src := rpCollect(hncDir, now)
+	return rpAssemble(rpCollect(hncDir, now), note, includeImported, version, now)
+}
+
+func rpAssemble(src rpSources, note string, includeImported bool, version string, now time.Time) rulepack {
 	p := rulepack{Format: rulepackFormat, Schema: rulepackSchema, Created: now.Format("2006-01-02"),
 		HNCVersion: version, Note: rpCleanText(note, 200),
 		DomainRules: []rulepackDomain{}, Fingerprints: []rulepackFP{}, Startup: []startupPackEntry{}}
@@ -583,10 +710,9 @@ func buildRulepack(hncDir, note string, includeImported bool, version string, no
 			}
 		}
 	}
+	rpMapExportIDs(&p)
 	p.Counts.DomainRules = len(p.DomainRules)
-	for _, d := range p.DomainRules {
-		p.Counts.Suffixes += len(d.Suffixes)
-	}
+	p.Counts.Suffixes = rpSuffixCount(p.DomainRules)
 	p.Counts.Fingerprints = len(p.Fingerprints)
 	p.Counts.Startup = len(p.Startup)
 	return p
@@ -595,21 +721,25 @@ func buildRulepack(hncDir, note string, includeImported bool, version string, no
 func rpSuffixCount(l []rulepackDomain) int {
 	n := 0
 	for _, d := range l {
-		n += len(d.Suffixes)
+		n += d.count()
 	}
 	return n
 }
 
 // rulepackSummary 各来源可导出条数(给前端显示)
 func rulepackSummary(hncDir string, now time.Time) map[string]interface{} {
+	rulepackMu.RLock()
+	defer rulepackMu.RUnlock()
 	src := rpCollect(hncDir, now)
 	part := func(l []rulepackDomain) map[string]int {
 		return map[string]int{"rules": len(l), "suffixes": rpSuffixCount(l)}
 	}
 	domain := len(src.autoExpanded) + len(src.autoPromoted) + len(src.userCustom) + len(src.userDomain)
-	return map[string]interface{}{
-		"ok":      true,
-		"version": ServerVersion(hncDir),
+	result := map[string]interface{}{
+		"ok":             true,
+		"version":        ServerVersion(hncDir),
+		"storage_errors": src.storageErrors,
+		"source_error":   src.sourceErr,
 		"sources": map[string]interface{}{
 			"auto_expanded":    part(src.autoExpanded),
 			"auto_promoted":    part(src.autoPromoted),
@@ -622,8 +752,25 @@ func rulepackSummary(hncDir string, now time.Time) map[string]interface{} {
 			Suffixes:     rpSuffixCount(src.autoExpanded) + rpSuffixCount(src.autoPromoted) + rpSuffixCount(src.userCustom) + rpSuffixCount(src.userDomain),
 			Fingerprints: len(src.fps) + len(src.userJA4), Startup: len(src.startup)},
 		"imported": rulepackCounts{DomainRules: len(src.impDomain), Suffixes: rpSuffixCount(src.impDomain),
-			Fingerprints: len(src.impFP), Startup: len(src.impStartup)},
+			Fingerprints: src.importedFPCount, Startup: len(src.impStartup)},
 	}
+	if _, bad := src.storageErrors["domains"]; !bad && len(src.impDomain) > 0 {
+		dir := rpRulesDir(hncDir)
+		plan, err := output.PreviewRuleDir(dir, "", nil)
+		if err != nil {
+			result["activation_error"] = err.Error()
+		} else if len(plan.Invalid) > 0 {
+			result["activation_error"] = "存在无法编译的分包，当前重载状态无法确认"
+		} else {
+			domains, _ := rpReadRuleFile(filepath.Join(dir, rulepackImportedFile))
+			ids := make([]string, 0, len(domains))
+			for _, d := range domains {
+				ids = append(ids, d.ID)
+			}
+			result["activation"] = rpActivationFor(plan, ids)
+		}
+	}
+	return result
 }
 
 func rulepackExportName(now time.Time) string {
@@ -638,21 +785,48 @@ func isRulepackExport(n string) bool {
 func actionDPIRulepackExport(s *server, p map[string]string) actionResp {
 	now := time.Now()
 	inc := p["include_imported"] == "1" || p["include_imported"] == "true"
-	pack := buildRulepack(s.hncDir, p["note"], inc, s.serverVersion(), now)
-	b, err := json.MarshalIndent(pack, "", "  ")
+	rulepackMu.RLock()
+	src := rpCollect(s.hncDir, now)
+	rulepackMu.RUnlock()
+	if src.sourceErr != "" {
+		return actionResp{OK: false, Error: src.sourceErr, Detail: "未生成不完整的规则包"}
+	}
+	if inc && len(src.storageErrors) > 0 {
+		return actionResp{OK: false, Error: "已导入分包读取失败，请先下载原件", Detail: "未生成不完整的规则包"}
+	}
+	pack := rpAssemble(src, p["note"], inc, s.serverVersion(), now)
+	if err := rpCheckCounts(pack.Counts); err != nil {
+		return actionResp{OK: false, Error: err.Error(), Detail: err.Error()}
+	}
+	b, err := rpMarshalBounded(pack, rulepackMaxBody, true)
 	if err != nil {
-		return actionResp{OK: false, Error: "marshal failed", Detail: err.Error()}
+		return actionResp{OK: false, Error: "无法生成可回导的规则包", Detail: err.Error()}
+	}
+	if err := rpCheckExportDomains(pack); err != nil {
+		return actionResp{OK: false, Error: err.Error(), Detail: err.Error()}
 	}
 	dir := filepath.Join(s.hncDir, "exports")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return actionResp{OK: false, Error: "mkdir failed", Detail: err.Error()}
 	}
+	// 同秒重复导出也要能按各自的回执下载。名称选择和发布由同一把锁保护。
+	rulepackMu.Lock()
+	defer rulepackMu.Unlock()
 	name := rulepackExportName(now)
+	base := strings.TrimSuffix(name, ".json")
 	path := filepath.Join(dir, name)
-	if err := writeFileAtomic(path, b); err != nil {
+	for n := 2; ; n++ {
+		if _, err := os.Lstat(path); os.IsNotExist(err) {
+			break
+		} else if err != nil {
+			return actionResp{Error: "write failed", Detail: err.Error()}
+		}
+		name = fmt.Sprintf("%s-%d.json", base, n)
+		path = filepath.Join(dir, name)
+	}
+	if err := writeFileAtomicWithPerm(path, b, 0600); err != nil {
 		return actionResp{OK: false, Error: "write failed", Detail: err.Error()}
 	}
-	_ = os.Chmod(path, 0o600)
 	d, _ := json.Marshal(map[string]interface{}{"name": name, "path": path, "counts": pack.Counts, "bytes": len(b)})
 	return actionResp{OK: true, Detail: string(d)}
 }
@@ -660,6 +834,8 @@ func actionDPIRulepackExport(s *server, p map[string]string) actionResp {
 // ─── 导入 ─────────────────────────────────────────────────────────────
 
 type rulepackReport struct {
+	Warning   string         `json:"warning,omitempty"`
+	Preview   *rpActivation  `json:"preview,omitempty"`
 	OK        bool           `json:"ok"`
 	Added     rulepackCounts `json:"added"`     // 新增(域名规则 = 新的 imp_ id)
 	Merged    rulepackCounts `json:"merged"`    // 并进已导入的同 id / 同 key
@@ -675,6 +851,19 @@ func (r *rulepackReport) skip(reason string, n int) {
 	}
 }
 
+type impRule struct {
+	OriginID  string                     `json:"_origin_id,omitempty"`
+	ID        string                     `json:"id"`
+	App       string                     `json:"app"`
+	Category  string                     `json:"category"`
+	Suffixes  []string                   `json:"suffixes"`
+	Parent    string                     `json:"_parent_rule_id,omitempty"`
+	Source    string                     `json:"_source,omitempty"`
+	Matchers  []output.RuleDomainMatcher `json:"matchers,omitempty"`
+	NoApp     bool                       `json:"do_not_attribute_to_app,omitempty"`
+	NoUserApp bool                       `json:"do_not_attribute_to_user_app,omitempty"`
+}
+
 type rpImportedFPFile struct {
 	Schema  int          `json:"schema"`
 	Entries []rulepackFP `json:"entries"`
@@ -683,26 +872,16 @@ type rpImportedFPFile struct {
 func fpImportedPath(hncDir string) string { return filepath.Join(hncDir, "data", "fp_imported.json") }
 
 func rpReadImportedFP(hncDir string) []rulepackFP {
-	b, err := os.ReadFile(fpImportedPath(hncDir))
-	if err != nil || len(b) > 4<<20 {
-		return nil
-	}
 	var f rpImportedFPFile
-	if json.Unmarshal(b, &f) != nil {
+	if err := rpReadPart(fpImportedPath(hncDir), rpFPMaxBytes, &f); err != nil {
 		return nil
 	}
 	return f.Entries
 }
 
 func rpReadImportedStartup(hncDir string) []startupPackEntry {
-	b, err := os.ReadFile(startupImportedPath(hncDir))
-	if err != nil || len(b) > startupFileMaxBytes {
-		return nil
-	}
-	var f struct {
-		Startup []startupPackEntry `json:"startup"`
-	}
-	if json.Unmarshal(b, &f) != nil {
+	var f rpImportedStartupFile
+	if err := rpReadPart(startupImportedPath(hncDir), startupFileMaxBytes, &f); err != nil {
 		return nil
 	}
 	return f.Startup
@@ -711,8 +890,54 @@ func rpReadImportedStartup(hncDir string) []startupPackEntry {
 var errRulepackFormat = errors.New("不是 HNC 规则包(format / schema 不匹配)")
 
 // importRulepack 校验并落地一个规则包(不可信输入)
-func importRulepack(hncDir string, body []byte, now time.Time) (rulepackReport, error) {
-	rep := rulepackReport{Skipped: map[string]int{}}
+func importRulepack(hncDir string, body []byte, now time.Time) (rep rulepackReport, err error) {
+	rep = rulepackReport{Skipped: map[string]int{}}
+	defer func() {
+		if err != nil {
+			// 失败时不得把预计落盘数量当成已保存结果。
+			rep.Added, rep.Merged = rulepackCounts{}, rulepackCounts{}
+		}
+	}()
+	pack, err := rpDecodeImport(body, &rep)
+	if err != nil {
+		return rep, err
+	}
+
+	rulepackMu.Lock()
+	defer rulepackMu.Unlock()
+	release, err := rpLock(hncDir)
+	if err != nil {
+		return rep, err
+	}
+	defer release()
+	l := rpLoadLocal(hncDir)
+	var files rpImportFiles
+	if err := files.read(hncDir); err != nil {
+		return rep, err
+	}
+	apps, err := files.mergeDomains(pack.domains, l, &rep)
+	if err != nil {
+		return rep, err
+	}
+	files.mergeFingerprints(pack.fingerprints, apps, &rep)
+	files.mergeStartup(pack.startup, apps, &rep)
+	if err := files.publish(hncDir, now, &rep); err != nil {
+		return rep, err
+	}
+	rep.OK = true
+	return rep, nil
+}
+
+// 容量校验需要先数清域名匹配项。其余两类待旧件读完再逐条解析，保留失败回执的跳过顺序。
+type rpIncoming struct {
+	domains               []rulepackDomain
+	fingerprints, startup []json.RawMessage
+}
+
+func rpDecodeImport(body []byte, rep *rulepackReport) (rpIncoming, error) {
+	if len(body) > rulepackMaxBody {
+		return rpIncoming{}, errors.New("规则包超过 1.2 MiB")
+	}
 	var pack struct {
 		Format       string            `json:"format"`
 		Schema       int               `json:"schema"`
@@ -723,338 +948,207 @@ func importRulepack(hncDir string, body []byte, now time.Time) (rulepackReport, 
 		Startup      []json.RawMessage `json:"startup"`
 	}
 	if err := json.Unmarshal(body, &pack); err != nil {
-		return rep, errors.New("JSON 解析失败")
+		return rpIncoming{}, errors.New("JSON 解析失败")
 	}
 	if pack.Format != rulepackFormat || pack.Schema != rulepackSchema {
-		return rep, errRulepackFormat
+		return rpIncoming{}, errRulepackFormat
 	}
 	doms := make([]rulepackDomain, 0, len(pack.DomainRules))
-	nSuf := 0
+	// 原始条数含解码失败的行。后缀和精确域在去重、过滤前合计。
+	counts := rulepackCounts{
+		DomainRules: len(pack.DomainRules), Fingerprints: len(pack.Fingerprints), Startup: len(pack.Startup),
+	}
 	for _, raw := range pack.DomainRules {
 		var d rulepackDomain
 		if json.Unmarshal(raw, &d) != nil {
 			rep.skip("bad_entry", 1)
 			continue
 		}
-		nSuf += len(d.Suffixes)
+		counts.Suffixes += d.count()
 		doms = append(doms, d)
 	}
-	if nSuf > rulepackMaxSuffixes || len(pack.DomainRules) > rulepackMaxSuffixes {
-		return rep, errors.New("域名后缀超过 " + strconv.Itoa(rulepackMaxSuffixes) + " 条, 整包拒绝")
+	if err := rpCheckCounts(counts); err != nil {
+		return rpIncoming{}, err
 	}
-	if len(pack.Fingerprints) > rulepackMaxFP {
-		return rep, errors.New("指纹超过 " + strconv.Itoa(rulepackMaxFP) + " 条, 整包拒绝")
+	if !rulepackDateRE.MatchString(pack.Created) {
+		pack.Created = ""
 	}
-	if len(pack.Startup) > rulepackMaxStartup {
-		return rep, errors.New("启动指纹超过 " + strconv.Itoa(rulepackMaxStartup) + " 个应用, 整包拒绝")
-	}
-	created := ""
-	if rulepackDateRE.MatchString(pack.Created) {
-		created = pack.Created
-	}
-	rep.Source = "rulepack:" + rpCleanText(strings.NewReplacer("@", "_", ":", "_").Replace(pack.Note), 64) + "@" + created
+	rep.Source = rpSource(pack.Note, pack.Created)
+	return rpIncoming{domains: doms, fingerprints: pack.Fingerprints, startup: pack.Startup}, nil
+}
 
-	rulepackMu.Lock()
-	defer rulepackMu.Unlock()
-	l := rpLoadLocal(hncDir)
+// 普通指纹按传输参数精确匹配。手工纠正允许仅指定 JA4，输入的来源要在覆盖前判定。
+func (apps rpImportApps) decodeFP(raw json.RawMessage, f *rulepackFP, source string) string {
+	if json.Unmarshal(raw, f) != nil {
+		return "bad_entry"
+	}
+	f.Port = strings.TrimSpace(f.Port)
+	// 早期手工纠正的来源可辨认，仅靠空端口则无法区分损坏的普通指纹。
+	if f.MatchScope == "" && f.Source == "user_correction" && f.Port == "" {
+		f.MatchScope = "ja4"
+	}
+	f.Category = rpCategory(f.Category)
+	switch {
+	case !dpiJA4RE.MatchString(f.JA4):
+		return "bad_ja4"
+	case f.QTP != "" && !fpQTPRE.MatchString(f.QTP):
+		return "bad_qtp"
+	case !rulepackIDRE.MatchString(f.AppID):
+		return "bad_id"
+	case !apps.local.cats[f.Category] || appTier(f.Category) == tierHidden:
+		return "bad_category"
+	case f.MatchScope == "ja4" && (f.Port != "" || f.ALPN != "" || f.QTP != "") ||
+		f.MatchScope != "ja4" && (f.MatchScope != "" || f.Port == ""):
+		return "bad_fp_scope"
+	case f.MatchScope == "" && f.Port != "443" && f.Port != "80" && f.Port != "other":
+		return "bad_port"
+	case len(f.ALPN) > 32 || strings.ContainsAny(f.ALPN, "|\"\\") || rpCleanText(f.ALPN, 32) != f.ALPN:
+		return "bad_alpn"
+	case math.IsNaN(f.Purity) || f.Purity < 0 || f.Purity > 1 || math.IsNaN(f.Support) || f.Support < 0 || f.Support > 1e9:
+		return "bad_value"
+	}
+	f.AppID, f.OriginID = apps.resolve(f.AppID)
+	if f.AppID == "" {
+		return "no_app"
+	}
+	f.App = rpAppName(f.App, f.AppID)
+	f.Source = source
+	f.Support = math.Round(f.Support)
+	f.Purity = round2(f.Purity)
+	return ""
+}
 
-	// ── 域名规则 ──
-	type impRule struct {
-		ID       string   `json:"id"`
-		App      string   `json:"app"`
-		Category string   `json:"category"`
-		Suffixes []string `json:"suffixes"`
-		Parent   string   `json:"_parent_rule_id,omitempty"`
-		Source   string   `json:"_source,omitempty"`
-	}
-	impPath := filepath.Join(rpRulesDir(hncDir), rulepackImportedFile)
-	var existing []impRule
-	if b, err := os.ReadFile(impPath); err == nil && len(b) <= 2<<20 {
-		var f struct {
-			Rules []impRule `json:"rules"`
-		}
-		if json.Unmarshal(b, &f) == nil {
-			existing = f.Rules
-		}
-	}
-	exIdx := map[string]int{}
-	for i, r := range existing {
-		exIdx[r.ID] = i
-	}
-	domChanged := false
-	for _, d := range doms {
-		id := strings.TrimSpace(d.ID)
-		if !rulepackIDRE.MatchString(id) {
-			rep.skip("bad_id", len(d.Suffixes))
-			continue
-		}
-		cat := strings.ToLower(strings.TrimSpace(d.Category))
-		if !l.cats[cat] {
-			rep.skip("bad_category", len(d.Suffixes))
-			continue
-		}
-		attach := strings.TrimSpace(d.AttachTo)
-		if attach != "" && !rulepackIDRE.MatchString(attach) {
-			rep.skip("bad_attach", len(d.Suffixes))
-			continue
-		}
-		// 归属目标: 挂靠到本机已有应用(的根), 否则是一个新应用 imp_<id>
-		impID := rulepackIDPrefix + id
-		if len(impID) > 64 {
-			impID = impID[:64]
-		}
-		target := impID
-		if attach != "" {
-			if _, ok := l.byID[attach]; ok {
-				target = l.root(attach)
-			}
-		}
-		var keep []string
-		seen := map[string]bool{}
-		for _, raw := range d.Suffixes {
-			h := rpNormHost(raw)
-			switch {
-			case !rpValidHost(h):
-				rep.skip("bad_suffix", 1)
-				continue
-			case rpPublicSuffix(h):
-				rep.skip("public_suffix", 1)
-				continue
-			case l.blocked[h]:
-				rep.skip("shared_apex", 1)
-				continue
-			case seen[h]:
-				continue
-			}
-			if o, ok := l.longestOwner(h); ok {
-				if o == target {
-					rep.skip("already_local", 1)
-				} else {
-					rep.skip("conflict", 1)
-					if len(rep.Conflicts) < 20 {
-						rep.Conflicts = append(rep.Conflicts, h+" → 已归 "+o)
-					}
-				}
-				continue
-			}
-			if covered := rpOtherOwner(l.childOwner[h], target); covered != "" {
-				rep.skip("conflict", 1)
-				if len(rep.Conflicts) < 20 {
-					rep.Conflicts = append(rep.Conflicts, h+" → 会盖住 "+covered+" 的子域名")
-				}
-				continue
-			}
-			seen[h] = true
-			keep = append(keep, h)
-		}
-		if len(keep) == 0 {
-			continue
-		}
-		app := rpCleanText(d.App, 64)
-		if app == "" {
-			app = id
-		}
-		if i, ok := exIdx[impID]; ok {
-			have := map[string]bool{}
-			for _, s := range existing[i].Suffixes {
-				have[s] = true
-			}
-			added := 0
-			for _, s := range keep {
-				if !have[s] {
-					existing[i].Suffixes = append(existing[i].Suffixes, s)
-					added++
-				}
-			}
-			if added > 0 {
-				sort.Strings(existing[i].Suffixes)
-				existing[i].Source = rep.Source
-				rep.Merged.DomainRules++
-				rep.Merged.Suffixes += added
-				domChanged = true
-			} else {
-				rep.Unchanged.DomainRules++
-			}
-			rep.Unchanged.Suffixes += len(keep) - added
-			continue
-		}
-		sort.Strings(keep)
-		r := impRule{ID: impID, App: app, Category: cat, Suffixes: keep, Source: rep.Source}
-		if attach != "" {
-			r.Parent = attach
-		}
-		exIdx[impID] = len(existing)
-		existing = append(existing, r)
-		rep.Added.DomainRules++
-		rep.Added.Suffixes += len(keep)
-		domChanged = true
-	}
-
-	// ── 指纹 ──
-	fpList := rpReadImportedFP(hncDir)
+func (p *rpImportFiles) mergeFingerprints(rows []json.RawMessage, apps rpImportApps, rep *rulepackReport) {
+	fpList := p.fp.Entries[:0]
 	fpIdx := map[string]int{}
-	for i, f := range fpList {
-		fpIdx[rpFPKey(f)] = i
+	for _, f := range p.fp.Entries {
+		if id, change := apps.relink(f.AppID, f.OriginID); change {
+			p.fpChanged = true
+			if id == "" {
+				continue
+			}
+			f.AppID, f.OriginID = id, f.AppID
+		}
+		fpIdx[rpFPKey(f)] = len(fpList)
+		fpList = append(fpList, f)
 	}
-	fpChanged := false
-	for _, raw := range pack.Fingerprints {
+	for _, raw := range rows {
 		var f rulepackFP
-		if json.Unmarshal(raw, &f) != nil {
-			rep.skip("bad_entry", 1)
+		if reason := apps.decodeFP(raw, &f, rep.Source); reason != "" {
+			rep.skip(reason, 1)
 			continue
 		}
-		f.Port = strings.TrimSpace(f.Port)
-		if f.Port == "" {
-			f.Port = "443"
-		}
-		cat := strings.ToLower(strings.TrimSpace(f.Category))
-		switch {
-		case !dpiJA4RE.MatchString(f.JA4):
-			rep.skip("bad_ja4", 1)
-			continue
-		case f.QTP != "" && !fpQTPRE.MatchString(f.QTP):
-			rep.skip("bad_qtp", 1)
-			continue
-		case !rulepackIDRE.MatchString(f.AppID):
-			rep.skip("bad_id", 1)
-			continue
-		case !l.cats[cat] || appTier(cat) == tierHidden:
-			rep.skip("bad_category", 1)
-			continue
-		case f.Port != "443" && f.Port != "80" && f.Port != "other":
-			rep.skip("bad_port", 1)
-			continue
-		case len(f.ALPN) > 32 || strings.ContainsAny(f.ALPN, "|\"\\") || rpCleanText(f.ALPN, 32) != f.ALPN:
-			rep.skip("bad_alpn", 1)
-			continue
-		case math.IsNaN(f.Purity) || f.Purity < 0 || f.Purity > 1 || math.IsNaN(f.Support) || f.Support < 0 || f.Support > 1e9:
-			rep.skip("bad_value", 1)
-			continue
-		}
-		f.Category = cat
-		f.App = rpCleanText(f.App, 64)
-		if f.App == "" {
-			f.App = f.AppID
-		}
-		f.Source = rep.Source
-		f.Support = math.Round(f.Support)
-		f.Purity = round2(f.Purity)
 		k := rpFPKey(f)
 		if i, ok := fpIdx[k]; ok {
 			old := fpList[i]
-			if old.AppID == f.AppID && old.App == f.App && old.Category == f.Category && old.Purity == f.Purity && old.Support == f.Support {
+			// 同一指纹只改来源时沿用旧件。
+			if old.AppID == f.AppID && old.OriginID == f.OriginID && old.App == f.App &&
+				old.Category == f.Category && old.Purity == f.Purity && old.Support == f.Support {
 				rep.Unchanged.Fingerprints++
 				continue
 			}
 			fpList[i] = f
 			rep.Merged.Fingerprints++
-			fpChanged = true
+		} else {
+			fpIdx[k] = len(fpList)
+			fpList = append(fpList, f)
+			rep.Added.Fingerprints++
+		}
+		p.fpChanged = true
+	}
+	p.fp.Entries = fpList
+}
+
+// 启动指纹允许空类别。先逐项统计坏 token，至少保留足够特征后再核对应用归属。
+func (apps rpImportApps) decodeStartup(raw json.RawMessage, s *startupPackEntry, rep *rulepackReport) string {
+	if json.Unmarshal(raw, s) != nil {
+		return "bad_entry"
+	}
+	s.Category = strings.ToLower(strings.TrimSpace(s.Category))
+	if !rulepackIDRE.MatchString(s.AppID) {
+		return "bad_id"
+	}
+	if s.Category != "" && !apps.local.cats[s.Category] {
+		return "bad_category"
+	}
+	if s.Starts < 0 || s.Starts > 1e6 {
+		return "bad_value"
+	}
+	var toks []startupPackTok
+	seen := map[string]bool{}
+	for _, t := range s.Tokens {
+		tt := strings.ToLower(strings.TrimSpace(t.T))
+		if len(tt) > 253 || !rulepackTokRE.MatchString(tt) || seen[tt] || math.IsNaN(t.F) || t.F <= 0 || t.F > 1 {
+			rep.skip("bad_token", 1)
 			continue
 		}
-		fpIdx[k] = len(fpList)
-		fpList = append(fpList, f)
-		rep.Added.Fingerprints++
-		fpChanged = true
+		seen[tt] = true
+		toks = append(toks, startupPackTok{T: tt, F: round2(t.F)})
+		if len(toks) >= rulepackMaxStartupTok {
+			break
+		}
 	}
+	if len(toks) < startupMinFeat {
+		return "too_few_tokens"
+	}
+	s.AppID, s.OriginID = apps.resolve(s.AppID)
+	if s.AppID == "" {
+		return "no_app"
+	}
+	s.App = rpAppName(s.App, s.AppID)
+	s.Tokens = toks
+	return ""
+}
 
-	// ── 启动指纹 ──
-	suList := rpReadImportedStartup(hncDir)
+// 两边均来自 JSON，新项已满足最少特征数。逐项比较保留顺序及旧件中 -0 与 0 的区别。
+func rpSameStartup(a, b startupPackEntry) bool {
+	return a.AppID == b.AppID && a.OriginID == b.OriginID && a.App == b.App &&
+		a.Category == b.Category && a.Starts == b.Starts &&
+		slices.EqualFunc(a.Tokens, b.Tokens, func(x, y startupPackTok) bool {
+			return x.T == y.T && math.Float64bits(x.F) == math.Float64bits(y.F)
+		})
+}
+
+func (p *rpImportFiles) mergeStartup(rows []json.RawMessage, apps rpImportApps, rep *rulepackReport) {
+	suList := p.startup.Startup[:0]
 	suIdx := map[string]int{}
-	for i, s := range suList {
+	for i, s := range p.startup.Startup {
 		suIdx[s.AppID] = i
 	}
-	suChanged := false
-	for _, raw := range pack.Startup {
-		var s startupPackEntry
-		if json.Unmarshal(raw, &s) != nil {
-			rep.skip("bad_entry", 1)
-			continue
-		}
-		cat := strings.ToLower(strings.TrimSpace(s.Category))
-		if !rulepackIDRE.MatchString(s.AppID) {
-			rep.skip("bad_id", 1)
-			continue
-		}
-		if cat != "" && !l.cats[cat] {
-			rep.skip("bad_category", 1)
-			continue
-		}
-		if s.Starts < 0 || s.Starts > 1e6 {
-			rep.skip("bad_value", 1)
-			continue
-		}
-		var toks []startupPackTok
-		seen := map[string]bool{}
-		for _, t := range s.Tokens {
-			tt := strings.ToLower(strings.TrimSpace(t.T))
-			if len(tt) > 253 || !rulepackTokRE.MatchString(tt) || seen[tt] || math.IsNaN(t.F) || t.F <= 0 || t.F > 1 {
-				rep.skip("bad_token", 1)
+	for _, s := range p.startup.Startup {
+		id, change := apps.relink(s.AppID, s.OriginID)
+		if _, taken := suIdx[id]; change && (id == "" || !taken) {
+			p.startupChanged = true
+			delete(suIdx, s.AppID)
+			if id == "" {
 				continue
 			}
-			seen[tt] = true
-			toks = append(toks, startupPackTok{T: tt, F: round2(t.F)})
-			if len(toks) >= rulepackMaxStartupTok {
-				break
-			}
+			s.AppID, s.OriginID = id, s.AppID
 		}
-		if len(toks) < startupMinFeat {
-			rep.skip("too_few_tokens", 1)
+		suIdx[s.AppID] = len(suList)
+		suList = append(suList, s)
+	}
+	for _, raw := range rows {
+		var s startupPackEntry
+		if reason := apps.decodeStartup(raw, &s, rep); reason != "" {
+			rep.skip(reason, 1)
 			continue
 		}
-		e := startupPackEntry{AppID: s.AppID, App: rpCleanText(s.App, 64), Category: cat, Starts: s.Starts, Tokens: toks}
-		if e.App == "" {
-			e.App = e.AppID
-		}
-		if i, ok := suIdx[e.AppID]; ok {
-			ob, _ := json.Marshal(suList[i])
-			nb, _ := json.Marshal(e)
-			if string(ob) == string(nb) {
+		if i, ok := suIdx[s.AppID]; ok {
+			if rpSameStartup(suList[i], s) {
 				rep.Unchanged.Startup++
 				continue
 			}
-			suList[i] = e
+			suList[i] = s
 			rep.Merged.Startup++
-			suChanged = true
-			continue
+		} else {
+			suIdx[s.AppID] = len(suList)
+			suList = append(suList, s)
+			rep.Added.Startup++
 		}
-		suIdx[e.AppID] = len(suList)
-		suList = append(suList, e)
-		rep.Added.Startup++
-		suChanged = true
+		p.startupChanged = true
 	}
-
-	// ── 落地(原子写)──
-	if domChanged {
-		sort.Slice(existing, func(i, j int) bool { return existing[i].ID < existing[j].ID })
-		doc := map[string]interface{}{
-			"schema_version": "2.0", "subset": "_imported",
-			"rules_version": "imported-" + now.Format("20060102"), "rules": existing,
-		}
-		b, _ := json.MarshalIndent(doc, "", "  ")
-		if err := os.MkdirAll(rpRulesDir(hncDir), 0o755); err != nil {
-			return rep, err
-		}
-		if err := writeFileAtomic(impPath, b); err != nil {
-			return rep, err
-		}
-		_ = os.Chmod(impPath, 0o644)
-	}
-	if fpChanged {
-		sort.Slice(fpList, func(i, j int) bool { return rpFPKey(fpList[i]) < rpFPKey(fpList[j]) })
-		b, _ := json.Marshal(rpImportedFPFile{Schema: 1, Entries: fpList})
-		if err := writeFileAtomic(fpImportedPath(hncDir), b); err != nil {
-			return rep, err
-		}
-	}
-	if suChanged {
-		sort.Slice(suList, func(i, j int) bool { return suList[i].AppID < suList[j].AppID })
-		b, _ := json.Marshal(map[string]interface{}{"schema": 1, "startup": suList})
-		if err := writeFileAtomic(startupImportedPath(hncDir), b); err != nil {
-			return rep, err
-		}
-	}
-	rep.OK = true
-	return rep, nil
+	p.startup.Startup = suList
 }
 
 // rpOtherOwner 子域名归属里第一个不是 target 的应用
@@ -1071,15 +1165,28 @@ func rpOtherOwner(owners []string, target string) string {
 func actionDPIRulepackClear(hncDir string) actionResp {
 	rulepackMu.Lock()
 	defer rulepackMu.Unlock()
-	n := 0
-	for _, p := range []string{filepath.Join(rpRulesDir(hncDir), rulepackImportedFile), fpImportedPath(hncDir), startupImportedPath(hncDir)} {
-		if err := os.Remove(p); err == nil {
-			n++
-		} else if !os.IsNotExist(err) {
+	release, err := rpLock(hncDir)
+	if err != nil {
+		return actionResp{OK: false, Error: err.Error()}
+	}
+	defer release()
+	updates := map[string][]byte{}
+	for key, path := range rpTargets(hncDir) {
+		if st, err := rpRegular(path); err != nil {
 			return actionResp{OK: false, Error: "remove failed", Detail: err.Error()}
+		} else if st != nil {
+			updates[key] = nil
 		}
 	}
-	return actionResp{OK: true, Detail: "removed " + strconv.Itoa(n) + " file(s)"}
+	if err := rpCommit(hncDir, updates); err != nil {
+		return actionResp{OK: false, Error: "remove failed", Detail: err.Error()}
+	}
+	if _, changed := updates["fingerprints"]; changed {
+		if note := refreshCompiledFPIfPresent(hncDir); note != "" {
+			return savedFPChange("已清除导入的规则", note)
+		}
+	}
+	return actionResp{OK: true, Detail: "removed " + strconv.Itoa(len(updates)) + " file(s)"}
 }
 
 // ─── HTTP ─────────────────────────────────────────────────────────────
@@ -1087,6 +1194,10 @@ func actionDPIRulepackClear(hncDir string) actionResp {
 // apiDPIRulepack GET → 摘要; POST {pack} → 导入
 func (s *server) apiDPIRulepack(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet {
+		if key := r.URL.Query().Get("recover"); key != "" {
+			s.rpRecoverDownload(w, r, key)
+			return
+		}
 		writeJSON(w, http.StatusOK, rulepackSummary(s.hncDir, time.Now()))
 		return
 	}

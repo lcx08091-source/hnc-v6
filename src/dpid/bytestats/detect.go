@@ -16,7 +16,10 @@
 
 package bytestats
 
-import "log"
+import (
+	"context"
+	"log"
+)
 
 // NoneSampler is the always-available zero-data fallback. It exists so
 // callers don't need nil checks: ByteSampler is never nil, just sometimes
@@ -31,6 +34,14 @@ func (n *NoneSampler) Sample() (map[int]ByteCounts, error) { return map[int]Byte
 // nil — at worst, NoneSampler. Callers should still check Source() to
 // decide whether to surface byte data in the UI.
 func Detect() ByteSampler {
+	return DetectContext(context.Background())
+}
+
+// DetectContext 将可能阻塞的 dumpsys 探测和后续采样限定在本次开启期间。
+func DetectContext(ctx context.Context) ByteSampler {
+	if ctx.Err() != nil {
+		return &NoneSampler{}
+	}
 	if s, err := NewEBPFSampler(); err == nil {
 		log.Printf("bytestats: eBPF backend active (map_netd_app_uid_stats_map)")
 		return s
@@ -47,13 +58,16 @@ func Detect() ByteSampler {
 		log.Printf("bytestats: tethering unavailable (%v), trying dumpsys", err)
 	}
 
-	if s, err := NewDumpsysSampler(); err == nil {
+	if ctx.Err() != nil {
+		return &NoneSampler{}
+	}
+	if s, err := newDumpsysSampler(ctx); err == nil {
 		log.Printf("bytestats: dumpsys backend active (fork+parse mode)")
 		return s
 	} else {
 		log.Printf("bytestats: dumpsys unavailable (%v), using none", err)
 	}
 
-	log.Printf("bytestats: [WARN] no backend available, per-uid byte stats disabled")
+	log.Printf("bytestats: [WARN] no backend available for per-uid byte stats")
 	return &NoneSampler{}
 }

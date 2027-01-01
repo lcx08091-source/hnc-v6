@@ -33,7 +33,7 @@ func TestByteSamplerSleepsUntilExplicitlyEnabled(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		runByteSampler(ctx, agg, enabled.Load, changed, func() bytestats.ByteSampler { return probe })
+		runByteSampler(ctx, agg, enabled.Load, changed, func(context.Context) bytestats.ByteSampler { return probe })
 	}()
 	select {
 	case changed <- struct{}{}:

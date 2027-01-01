@@ -69,8 +69,8 @@ func TestV6MultiIfaceDiscoveryTun0GuardAndLANFastlane(t *testing.T) {
 	if !snap.DualBandOrMLO || !snap.USBTetherActive {
 		t.Fatalf("expected DualBandOrMLO=true & USBTetherActive=true, got %+v", snap)
 	}
-	if got := strings.Join(snap.ShapeTargets, ","); got != "wlan2,wlan1,rndis0" {
-		t.Fatalf("ShapeTargets=%q want wlan2,wlan1,rndis0 (wlan0 STA must be excluded)", got)
+	if got := strings.Join(snap.ShapeTargets, ","); got != "wlan2,wlan1" || len(snap.ManagedDownstreams) != 3 || snap.ManagedDownstreams[2].Name != "rndis0" || snap.ManagedDownstreams[2].ShapeEnabled {
+		t.Fatalf("三层整形目标 %q，USB 应仅供观察，详情 %+v", got, snap.ManagedDownstreams)
 	}
 	if !snap.Tun0Guard.VPNActive || !snap.Tun0Guard.LoopRiskDetected || !snap.Tun0Guard.Low16MarkSafe {
 		t.Fatalf("unexpected Tun0Guard state: %+v", snap.Tun0Guard)
@@ -87,8 +87,8 @@ func TestV6MultiIfaceDiscoveryTun0GuardAndLANFastlane(t *testing.T) {
 		{Name: "ncm0", Ifindex: 33, OperUp: true, IPv4CIDRs: []string{"192.168.42.1/24"}},
 	}
 	bSnap := AnalyzeMultiInterfaces(bridged, "", nil)
-	if !bSnap.DualBandOrMLO || strings.Join(bSnap.ShapeTargets, ",") != "ap_br_wlan0,ncm0" {
-		t.Fatalf("bridged MLO ShapeTargets=%v want [ap_br_wlan0 ncm0]", bSnap.ShapeTargets)
+	if !bSnap.DualBandOrMLO || strings.Join(bSnap.ShapeTargets, ",") != "ap_br_wlan0" || !bSnap.USBTetherActive || len(bSnap.ManagedDownstreams) != 2 || bSnap.ManagedDownstreams[1].Name != "ncm0" || bSnap.ManagedDownstreams[1].ShapeEnabled {
+		t.Fatalf("桥接 MLO 只整形主桥，应保留 NCM 观察结果，详情 %+v", bSnap)
 	}
 
 	// 验证 1:fffe 2.5Gbps 局域网直通类 Netlink 报文编码

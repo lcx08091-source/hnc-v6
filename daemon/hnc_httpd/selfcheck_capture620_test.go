@@ -39,3 +39,16 @@ func TestSelfcheckCapture620(t *testing.T) {
 		})
 	}
 }
+
+func TestSelfcheckDistinguishesDPIDMaintenance(t *testing.T) {
+	f := fixtureColorOSQualcomm("/data/local/hnc")
+	c := &scCtx{env: f.scEnv(), ctx: context.Background()}
+	d := scProcDef{Proc: "hnc_dpid"}
+	if got := c.findPID(d); got != 5151 {
+		t.Fatalf("launcher child = %d", got)
+	}
+	f.files["/proc/5151/cmdline"] += "-manual-rebind\x00wlan2\x00-rebind-id\x00local-test\x00"
+	if got := c.findPID(d); got != 0 {
+		t.Fatalf("one-shot command treated as daemon: %d", got)
+	}
+}

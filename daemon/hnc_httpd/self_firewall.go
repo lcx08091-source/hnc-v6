@@ -16,7 +16,6 @@
 package main
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -29,7 +28,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -109,6 +108,8 @@ type SelfFirewallUIDRule struct {
 	UID           int      `json:"uid"`
 	SDKSandboxUID int      `json:"sdk_sandbox_uid,omitempty"`
 	Pkg           string   `json:"pkg,omitempty"`
+	Packages      []string `json:"packages,omitempty"`
+	SharedUID     bool     `json:"shared_uid,omitempty"`
 	AppName       string   `json:"app_name,omitempty"`
 	DisplayName   string   `json:"display_name,omitempty"`
 	Mode          string   `json:"mode"` // "allow"(with non-empty block_targets) | "block_cleartext" | "block_cellular" | "block_all"
@@ -121,6 +122,7 @@ type selfFirewallPersistDoc struct {
 	UpdatedAt      int64                 `json:"updated_at"`
 	UIDRules       []SelfFirewallUIDRule `json:"uid_rules"`
 	BlockedDomains []string              `json:"blocked_domains"`
+	ReselectUIDs   []int                 `json:"reselect_uids,omitempty"`
 }
 
 type selfFirewallGuardError struct {
@@ -171,6 +173,9 @@ type selfFirewallEngine struct {
 	uidRules                map[int]SelfFirewallUIDRule
 	blockedDomains          map[string]bool
 	packagesListPath        string
+	packageSource           os.FileInfo
+	reselectUIDs            []int
+	bindingRepair           bool
 	forceDataplane          bool
 	cellularVPNHook         func() bool
 	restoreExec             selfFirewallRestoreFunc
@@ -218,9 +223,9 @@ func newSelfFirewallEngine(s *server) *selfFirewallEngine {
 	}
 	eng.restoreExec = eng.defaultPipeRestore
 	eng.iptExec = eng.defaultIptExec
-	hasActive, _ := eng.loadFromDisk()
-
-	if hasActive && s != nil && useNativeDataplane(s.hncDir) {
+	_, _ = eng.loadFromDisk()
+	// 已落盘的空表同样有清理意图，允许启动脚本失败后自动补偿。
+	if eng.diskSource != nil && s != nil && useNativeDataplane(s.hncDir) {
 		eng.syncDirty.Store(true)
 		_ = eng.syncDataplane()
 	}
@@ -250,8 +255,9 @@ func isProtectedSelfFirewallSystemUID(uid int) bool {
 }
 
 func stripSyntheticSelfFirewallPkg(raw string) string {
-	p := strings.ToLower(strings.TrimSpace(raw))
-	if strings.HasPrefix(p, "uid:") || strings.HasPrefix(p, "isolated:") {
+	p := strings.TrimSpace(raw)
+	low := strings.ToLower(p)
+	if strings.HasPrefix(low, "uid:") || strings.HasPrefix(low, "isolated:") {
 		return ""
 	}
 	return p
@@ -321,98 +327,34 @@ func sanitizeSelfFirewallText(s string, maxRunes int) string {
 }
 
 func isValidAndroidPkgName(pkg string) bool {
-	if len(pkg) == 0 || len(pkg) > 160 {
+	return len(pkg) <= 160 && strings.Contains(pkg, ".") && validPackageToken(pkg)
+}
+
+// packages.list 也可能包含 android 等没有点号的系统包。
+func validPackageToken(pkg string) bool {
+	if len(pkg) == 0 {
 		return false
 	}
 	if strings.HasPrefix(pkg, ".") || strings.HasSuffix(pkg, ".") || strings.Contains(pkg, "..") {
 		return false
 	}
-	hasDot := false
 	for i := 0; i < len(pkg); i++ {
 		c := pkg[i]
 		if c == '.' {
-			hasDot = true
 			continue
 		}
 		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') {
 			return false
 		}
 	}
-	return hasDot
+	return true
 }
 
 const selfFirewallFileMaxBytes = 16 << 20
 
 var errSelfFirewallPackages = errors.New("无法核实 packages.list 的应用归属")
 
-// 一次读取并索引整份应用归属快照。截断、损坏和权限错误都不能等同于
-// 该 UID 没有归属。非 Android 开发环境允许从未安装系统包管理器。
-type selfFirewallPackages map[int][]string
-
-func readSelfFirewallPackages(path, hncDir string) (selfFirewallPackages, error) {
-	if path == "" {
-		path = defaultAndroidPackagesListPath
-	}
-	before, err := statusFileInfo(path, selfFirewallFileMaxBytes)
-	if os.IsNotExist(err) && path == defaultAndroidPackagesListPath && runtime.GOOS != "android" && !strings.HasPrefix(filepath.Clean(hncDir), "/data/") {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, errSelfFirewallPackages
-	}
-	data, _, err := readRegularSnapshot(path, before, selfFirewallFileMaxBytes)
-	if err != nil {
-		return nil, errSelfFirewallPackages
-	}
-	index := make(selfFirewallPackages)
-	sc := bufio.NewScanner(bytes.NewReader(data))
-	sc.Buffer(make([]byte, 4096), 1<<20)
-	for sc.Scan() {
-		fields := strings.Fields(sc.Text())
-		if len(fields) == 0 || strings.HasPrefix(fields[0], "#") {
-			continue
-		}
-		if len(fields) < 2 {
-			return nil, errSelfFirewallPackages
-		}
-		uid, err := strconv.Atoi(fields[1])
-		if err != nil || uid < 0 || uid > selfFirewallMaxAppUID {
-			return nil, errSelfFirewallPackages
-		}
-		_, id := splitSelfFirewallUID(uid)
-		index[id] = append(index[id], strings.ToLower(fields[0]))
-	}
-	after, err := statusFileInfo(path, selfFirewallFileMaxBytes)
-	if sc.Err() != nil || len(index) == 0 || err != nil || !sameStatusFile(before, after) {
-		return nil, errSelfFirewallPackages
-	}
-	return index, nil
-}
-
-func (pkgs selfFirewallPackages) byUID(uid int) []string {
-	if isProtectedSelfFirewallSystemUID(uid) {
-		return nil
-	}
-	_, id := splitSelfFirewallUID(uid)
-	ids := []int{id}
-	if id >= selfFirewallSandboxMinUID+selfFirewallSandboxOffset && id <= selfFirewallSandboxMaxUID+selfFirewallSandboxOffset {
-		ids = append(ids, id-selfFirewallSandboxOffset)
-	}
-	seen := make(map[string]bool)
-	var out []string
-	for _, key := range ids {
-		for _, pkg := range pkgs[key] {
-			if !seen[pkg] {
-				seen[pkg] = true
-				out = append(out, pkg)
-			}
-		}
-	}
-	sort.Strings(out)
-	return out
-}
-
-func (e *selfFirewallEngine) packages() (selfFirewallPackages, error) {
+func (e *selfFirewallEngine) packages() (*appPackageCatalog, error) {
 	var path string
 	if e != nil {
 		e.mu.Lock()
@@ -820,16 +762,18 @@ func isValidSelfFirewallMode(mode string) bool {
 // 非法结构、重复字段或不含任何规则集合的残缺文件解释为清空指令。
 func decodeSelfFirewallConfig(raw []byte) (selfFirewallPersistDoc, error) {
 	var src struct {
-		Version   int                   `json:"version"`
-		UpdatedAt int64                 `json:"updated_at"`
-		UIDRules  []SelfFirewallUIDRule `json:"uid_rules"`
-		Domains   json.RawMessage       `json:"blocked_domains"`
+		Version      int                   `json:"version"`
+		UpdatedAt    int64                 `json:"updated_at"`
+		UIDRules     []SelfFirewallUIDRule `json:"uid_rules"`
+		Domains      json.RawMessage       `json:"blocked_domains"`
+		ReselectUIDs []int                 `json:"reselect_uids"`
 	}
 	var doc selfFirewallPersistDoc
 	if !jsontext.Value(raw).IsValid() || json.Unmarshal(raw, &src) != nil || src.Version < 0 || src.Version > 1 {
 		return doc, errors.New("本机防火墙配置格式无效")
 	}
 	doc.Version, doc.UpdatedAt, doc.UIDRules = src.Version, src.UpdatedAt, src.UIDRules
+	doc.ReselectUIDs = src.ReselectUIDs
 	if b := bytes.TrimSpace(src.Domains); len(b) > 0 && !bytes.Equal(b, []byte("null")) {
 		if json.Unmarshal(b, &doc.BlockedDomains) != nil {
 			var legacy []struct {
@@ -847,11 +791,28 @@ func decodeSelfFirewallConfig(raw []byte) (selfFirewallPersistDoc, error) {
 	if doc.UIDRules == nil && doc.BlockedDomains == nil {
 		return doc, errors.New("本机防火墙配置缺少规则集合")
 	}
-	if len(doc.UIDRules) > selfFirewallMaxUIDRules || len(doc.BlockedDomains) > selfFirewallMaxDomains {
+	if len(doc.UIDRules) > selfFirewallMaxUIDRules || len(doc.BlockedDomains) > selfFirewallMaxDomains || len(doc.ReselectUIDs) > selfFirewallMaxUIDRules {
 		return doc, errors.New("本机防火墙规则数量超限")
 	}
 	seen := make(map[int]bool)
+	for _, uid := range doc.ReselectUIDs {
+		if uid < 1 || uid > selfFirewallMaxAppUID || seen[uid] {
+			return doc, errors.New("invalid reselect_uids")
+		}
+		seen[uid] = true
+	}
 	for _, r := range doc.UIDRules {
+		if r.Packages != nil {
+			if len(r.Packages) == 0 || r.Pkg == "" {
+				return doc, errors.New("invalid uid_rules packages")
+			}
+			slices.Sort(r.Packages)
+			for i, pkg := range r.Packages {
+				if !isValidAndroidPkgName(pkg) || i > 0 && pkg == r.Packages[i-1] {
+					return doc, errors.New("invalid uid_rules packages")
+				}
+			}
+		}
 		if seen[r.UID] || r.UID <= 0 || r.UID > selfFirewallMaxAppUID || !isValidSelfFirewallMode(strings.ToLower(strings.TrimSpace(r.Mode))) || len(r.BlockTargets) > selfFirewallMaxTargets {
 			return doc, errors.New("invalid or duplicate uid_rules")
 		}
@@ -905,7 +866,7 @@ func (e *selfFirewallEngine) loadFromDisk() (bool, error) {
 	e.mu.Unlock()
 	st, raw, err := readSelfFirewallSource(p)
 	var doc selfFirewallPersistDoc
-	var index selfFirewallPackages
+	var index *appPackageCatalog
 	if err == nil {
 		if st == nil {
 			if !required {
@@ -928,16 +889,6 @@ func (e *selfFirewallEngine) loadFromDisk() (bool, error) {
 				continue
 			}
 			pkg := stripSyntheticSelfFirewallPkg(r.Pkg)
-			protected := isProtectedSelfFirewallPkg(pkg)
-			for _, sp := range index.byUID(r.UID) {
-				if isProtectedSelfFirewallPkg(sp) {
-					protected = true
-					break
-				}
-			}
-			if protected {
-				continue
-			}
 			r.Mode = strings.ToLower(strings.TrimSpace(r.Mode))
 			r.BlockTargets = sanitizePersistedSelfBlockTargets(e.srv, r.BlockTargets)
 			if r.Mode == SelfFirewallModeAllow && len(r.BlockTargets) == 0 {
@@ -972,6 +923,9 @@ func (e *selfFirewallEngine) loadFromDisk() (bool, error) {
 	e.diskSource, e.diskDigest = st, backupDigest(raw)
 	e.loadErr = nil
 	e.uidRules, e.blockedDomains, e.updatedAt = uids, domains, doc.UpdatedAt
+	e.reselectUIDs = doc.ReselectUIDs
+	e.bindingRepair = false
+	e.bindUIDRulesLocked(index)
 	return len(uids) > 0 || len(domains) > 0, nil
 }
 
@@ -1000,6 +954,9 @@ func (e *selfFirewallEngine) refreshDiskStatus() {
 	defer e.applyMu.Unlock()
 	e.mu.Lock()
 	current := e.diskStatusLocked() == nil
+	if current {
+		e.refreshBindingsLocked()
+	}
 	e.mu.Unlock()
 	if !current {
 		if _, err := e.loadFromDisk(); err == nil {
@@ -1019,6 +976,7 @@ func (e *selfFirewallEngine) sortedSnapshotLocked() ([]SelfFirewallUIDRule, []st
 	rules := make([]SelfFirewallUIDRule, 0, len(e.uidRules))
 	for _, r := range e.uidRules {
 		cp := r
+		cp.Packages = slices.Clone(r.Packages)
 		if len(r.BlockTargets) > 0 {
 			cp.BlockTargets = append([]string(nil), r.BlockTargets...)
 		}
@@ -1054,12 +1012,17 @@ func (e *selfFirewallEngine) saveLocked(now int64, withdraw bool) error {
 	}
 	rules, domains, _ := e.sortedSnapshotLocked()
 	doc := selfFirewallPersistDoc{Version: 1, UpdatedAt: now, UIDRules: rules, BlockedDomains: domains}
+	for _, uid := range e.reselectUIDs {
+		if _, active := e.uidRules[uid]; !active {
+			doc.ReselectUIDs = append(doc.ReselectUIDs, uid)
+		}
+	}
 	b, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {
 		return err
 	}
 	b = append(b, '\n')
-	release, err := acquireCrossProcJSONLock(e.srvHncDir())
+	release, err := acquireConfigWriteLock(e.srvHncDir())
 	if err != nil {
 		return err
 	}
@@ -1076,6 +1039,8 @@ func (e *selfFirewallEngine) saveLocked(now int64, withdraw bool) error {
 		return err
 	}
 	e.diskSource, e.diskDigest, e.updatedAt = next, backupDigest(b), now
+	e.reselectUIDs = doc.ReselectUIDs
+	e.bindingRepair = false
 	if len(e.uidRules) == 0 {
 		e.loadErr = nil
 	}
@@ -1337,12 +1302,8 @@ func (e *selfFirewallEngine) shouldBlockCellularVPN() bool {
 	return selfFirewallIsCellularOnlyVPNActive(e.srvHncDir())
 }
 
-// buildSelfUIDRestorePayload 生成 *filter 表 HNC_SELF_UID 子链的 --noflush 载荷。
+// buildSelfUIDRestorePayloadWithOpts 生成 *filter 表 HNC_SELF_UID 子链的 --noflush 载荷。
 // 当 rules 非空时, 链首第 1 条铁定且仅放行 -o lo (本机 127.0.0.1 及本机局域网 IP 均经内核 table local 走 lo, 严禁无目的 IP 豁免 8080/8443)。
-func buildSelfUIDRestorePayload(isIPv6 bool, rules []SelfFirewallUIDRule) (payload string, ruleCount int) {
-	return buildSelfUIDRestorePayloadWithOpts(isIPv6, rules, false)
-}
-
 func buildSelfUIDRestorePayloadWithOpts(isIPv6 bool, rules []SelfFirewallUIDRule, blockCellVPN bool) (payload string, ruleCount int) {
 	var b strings.Builder
 	b.WriteString("*filter\n")
@@ -1585,21 +1546,41 @@ func (e *selfFirewallEngine) ensureOutputHookOutsideLock(iptFn selfFirewallIptFu
 	return nil
 }
 
-func (e *selfFirewallEngine) detachAndRemoveChainOutsideLock(iptFn selfFirewallIptFunc, restoreFn selfFirewallRestoreFunc, isIPv6 bool, chain string) {
-	if iptFn != nil {
-		for i := 0; i < 16; i++ {
-			if _, err := iptFn(isIPv6, "-t", "filter", "-D", "OUTPUT", "-j", chain); err != nil {
+// 删除命令只有在明确告知规则或链不存在时才算已完成。锁忙、权限和超时
+// 必须交回同步器重试，不能在挂钩仍可能存在时继续销毁链。
+func selfFirewallAlreadyAbsent(op, text string) bool {
+	m := strings.ToLower(text)
+	return strings.Contains(m, "no chain/target/match") ||
+		strings.Contains(m, "chain does not exist") ||
+		strings.Contains(m, "chain_delete failed (no such file or directory)") ||
+		op == "-D" && (strings.Contains(m, "bad rule (does a matching rule exist") ||
+			strings.Contains(m, "rule_delete failed (no such file or directory)") ||
+			strings.Contains(m, "already detached"))
+}
+
+func (e *selfFirewallEngine) detachAndRemoveChainOutsideLock(iptFn selfFirewallIptFunc, restoreFn selfFirewallRestoreFunc, isIPv6 bool, chain string) error {
+	if iptFn == nil {
+		if restoreFn != nil {
+			return restoreFn(isIPv6, "*filter\n:"+chain+" - [0:0]\nCOMMIT\n")
+		}
+		return nil
+	}
+	for i := 0; i < 16; i++ {
+		out, err := iptFn(isIPv6, "-t", "filter", "-D", "OUTPUT", "-j", chain)
+		if err != nil {
+			if selfFirewallAlreadyAbsent("-D", out+" "+err.Error()) {
 				break
 			}
+			return fmt.Errorf("-D OUTPUT: %w (%s)", err, strings.TrimSpace(out))
 		}
-		_, _ = iptFn(isIPv6, "-t", "filter", "-F", chain)
-		_, _ = iptFn(isIPv6, "-t", "filter", "-X", chain)
-		return
 	}
-	if restoreFn != nil {
-		emptyPayload := "*filter\n:" + chain + " - [0:0]\nCOMMIT\n"
-		_ = restoreFn(isIPv6, emptyPayload)
+	for _, op := range []string{"-F", "-X"} {
+		out, err := iptFn(isIPv6, "-t", "filter", op, chain)
+		if err != nil && !selfFirewallAlreadyAbsent(op, out+" "+err.Error()) {
+			return fmt.Errorf("%s: %w (%s)", op, err, strings.TrimSpace(out))
+		}
 	}
+	return nil
 }
 
 func isSelfDNSXtStringUnsupported(err error) bool {
@@ -1624,13 +1605,12 @@ func isSelfFirewallIPv6Unsupported(err error) bool {
 	if strings.Contains(msg, "address family not supported") || strings.Contains(msg, "eafnosupport") {
 		return true
 	}
-	if strings.Contains(msg, "can't initialize ip6tables table") ||
+	if strings.Contains(msg, "table does not exist") ||
 		strings.Contains(msg, "table 'filter' does not exist") ||
-		strings.Contains(msg, "table `filter' does not exist") ||
-		strings.Contains(msg, "ip6table_filter") {
+		strings.Contains(msg, "table `filter' does not exist") {
 		return true
 	}
-	if strings.Contains(msg, "ip6_tables") && (strings.Contains(msg, "does not exist") || strings.Contains(msg, "no such file") || strings.Contains(msg, "not found")) {
+	if (strings.Contains(msg, "ip6_tables") || strings.Contains(msg, "ip6table_filter")) && (strings.Contains(msg, "does not exist") || strings.Contains(msg, "no such file") || strings.Contains(msg, "not found")) {
 		return true
 	}
 	return false
@@ -1664,6 +1644,31 @@ func (e *selfFirewallEngine) syncDataplaneLocked() error {
 		e.mu.Unlock()
 		return err
 	}
+	// 重试与切网也会重新生成整表，不能沿用上次选择时的 UID。
+	if len(e.uidRules) > 0 {
+		index, err := readSelfFirewallPackages(e.packagesListPath, e.srvHncDir())
+		if err != nil {
+			e.loadFailedLocked(err)
+			e.mu.Unlock()
+			return err
+		}
+		e.bindUIDRulesLocked(index)
+	}
+	var syncErr error
+	if e.bindingRepair {
+		// 持久化失配提示，防止旧 UID 再次分配后被磁盘旧规则重新启用。
+		syncErr = e.saveLocked(time.Now().Unix(), true)
+		if err := e.diskStatusLocked(); err != nil {
+			e.loadFailedLocked(err)
+			e.mu.Unlock()
+			return err
+		}
+		if syncErr != nil && !enabled {
+			e.loadFailedLocked(syncErr)
+			e.mu.Unlock()
+			return syncErr
+		}
+	}
 	if !enabled {
 		e.syncDirty.Store(false)
 		e.lastSyncErr = ""
@@ -1691,7 +1696,6 @@ func (e *selfFirewallEngine) syncDataplaneLocked() error {
 		blockCellVPN = e.shouldBlockCellularVPN()
 	}
 
-	var syncErr error
 	recordErr := func(isV6 bool, stage string, err error) {
 		if err == nil {
 			return
@@ -1712,6 +1716,13 @@ func (e *selfFirewallEngine) syncDataplaneLocked() error {
 	}
 
 	for _, isV6 := range []bool{false, true} {
+		e.mu.Lock()
+		changed := !sameStatusFile(source, e.diskSource) || e.packageSourceChangedLocked()
+		e.mu.Unlock()
+		if changed {
+			recordErr(isV6, "HNC_SELF_UID", errors.New("配置或应用归属已更新，等待重新核对"))
+			break
+		}
 		// 1) HNC_SELF_UID 子链同步或零开销拆链
 		if hasUID {
 			uidPayload, _ := buildSelfUIDRestorePayloadWithOpts(isV6, rules, blockCellVPN)
@@ -1728,7 +1739,7 @@ func (e *selfFirewallEngine) syncDataplaneLocked() error {
 				}
 			}
 		} else {
-			e.detachAndRemoveChainOutsideLock(iptFn, restoreFn, isV6, selfFirewallUIDChain)
+			recordErr(isV6, "cleanup HNC_SELF_UID", e.detachAndRemoveChainOutsideLock(iptFn, restoreFn, isV6, selfFirewallUIDChain))
 		}
 
 		// 2) HNC_SELF_DNS 子链同步或零开销拆链（独立提交避免裁剪 xt_string 内核连坐回滚 HNC_SELF_UID）
@@ -1745,12 +1756,12 @@ func (e *selfFirewallEngine) syncDataplaneLocked() error {
 				}
 			} else if isSelfDNSXtStringUnsupported(derr) || (isV6 && isSelfFirewallIPv6Unsupported(derr)) {
 				// 裁剪内核无 xt_string 或无 IPv6 filter 表时优雅降级保留配置并保护已成功的 UID/IPv4 链
-				e.detachAndRemoveChainOutsideLock(iptFn, nil, isV6, selfFirewallDNSChain)
+				recordErr(isV6, "cleanup HNC_SELF_DNS", e.detachAndRemoveChainOutsideLock(iptFn, nil, isV6, selfFirewallDNSChain))
 			} else {
 				recordErr(isV6, "restore HNC_SELF_DNS", derr)
 			}
 		} else {
-			e.detachAndRemoveChainOutsideLock(iptFn, restoreFn, isV6, selfFirewallDNSChain)
+			recordErr(isV6, "cleanup HNC_SELF_DNS", e.detachAndRemoveChainOutsideLock(iptFn, restoreFn, isV6, selfFirewallDNSChain))
 		}
 	}
 
@@ -1760,8 +1771,8 @@ func (e *selfFirewallEngine) syncDataplaneLocked() error {
 		e.mu.Unlock()
 		return err
 	}
-	if !sameStatusFile(source, e.diskSource) {
-		syncErr = errors.New("本机防火墙配置已更新，等待新一轮下发")
+	if !sameStatusFile(source, e.diskSource) || e.packageSourceChangedLocked() {
+		syncErr = errors.New("本机防火墙配置或应用归属已更新，等待新一轮下发")
 	}
 	if syncErr != nil {
 		e.syncDirty.Store(true)
@@ -1816,10 +1827,16 @@ func (e *selfFirewallEngine) CheckNetworkFlipAndSync() (bool, error) {
 }
 
 // ReconcileIfNeeded 执行 SyncIfDirty 冷却补偿与 block_cellular 切网/VPN 翻转按需重同步。
-// 铁律: 无脏标记且无 block_cellular 规则时立即返回; 熄屏且无脏标记时严禁无变化高频探测空转。
+// 包表未换代且没有待同步项时，不为普通规则启动外部命令。
 func (e *selfFirewallEngine) ReconcileIfNeeded(minDirtyCooldown time.Duration) (bool, error) {
 	if e == nil || !e.shouldRunDataplane() {
 		return false, nil
+	}
+	if !e.syncDirty.Load() && e.applyMu.TryLock() {
+		e.mu.Lock()
+		e.refreshBindingsLocked()
+		e.mu.Unlock()
+		e.applyMu.Unlock()
 	}
 	if e.syncDirty.Load() {
 		err := e.SyncIfDirtyAfterCooldown(minDirtyCooldown)
@@ -1859,6 +1876,7 @@ func (e *selfFirewallEngine) triggerAsyncReconcile(minDirtyCooldown time.Duratio
 	}
 	e.mu.Lock()
 	forced := e.forceDataplane
+	checkPackages := !forced && !e.syncDirty.Load() && e.packageSourceChangedLocked()
 	hasCell := false
 	for _, r := range e.uidRules {
 		if r.Mode == SelfFirewallModeBlockCellular {
@@ -1868,7 +1886,7 @@ func (e *selfFirewallEngine) triggerAsyncReconcile(minDirtyCooldown time.Duratio
 	}
 	e.mu.Unlock()
 	// 单测显式开启 forceDataplane 时不派发后台异步协程防与断言竞态, 由同步 API / ReconcileIfNeeded 验证
-	if forced || (!e.syncDirty.Load() && !hasCell) {
+	if forced || (!e.syncDirty.Load() && !hasCell && !checkPackages) {
 		return
 	}
 	if !e.reconcileInFlight.CompareAndSwap(false, true) {
@@ -1894,7 +1912,7 @@ func protectedUIDReasonDetail(uid int) string {
 //   - rawTargets == nil (未传 block_targets) 时自动继承该 UID 已有的 BlockTargets;
 //   - mode == "allow" 且最终 block_targets 为空时调用 RemoveUIDRule 删除整条规则;
 //   - mode == "allow" 且最终 block_targets 非空时保留单 UID 的 IP 封禁规则。
-func (e *selfFirewallEngine) SetUIDRule(uid int, mode, rawPkg, rawAppName string, rawTargets []string) (*SelfFirewallUIDRule, bool, error) {
+func (e *selfFirewallEngine) SetUIDRule(uid int, mode, rawPkg, rawAppName string, rawTargets []string, expected ...string) (*SelfFirewallUIDRule, bool, error) {
 	if e == nil {
 		return nil, false, errors.New("selfFirewall engine unavailable")
 	}
@@ -1952,25 +1970,17 @@ func (e *selfFirewallEngine) SetUIDRule(uid int, mode, rawPkg, rawAppName string
 		normTargets = parsed
 	}
 
+	pkg, members, ownerErr := e.confirmUIDSelection(uid, inPkg, expected, normMode == SelfFirewallModeAllow && len(normTargets) == 0)
+	if ownerErr != nil {
+		return nil, false, ownerErr
+	}
 	// mode == "allow" 且无任何单 IP 拦截目标时: 移除该 UID 的全部防火墙限制
 	if normMode == SelfFirewallModeAllow && len(normTargets) == 0 {
 		removed, err := e.RemoveUIDRule(uid)
 		return nil, removed, err
 	}
 
-	if isProtectedSelfFirewallPkg(inPkg) {
-		e.guardRejects.Add(1)
-		return nil, false, &selfFirewallValidationError{
-			Code:   "protected_package",
-			Detail: fmt.Sprintf("禁止封禁受保护的核心管理器/WebView/宿主应用 (%s)，防止设备自锁失联", inPkg),
-		}
-	}
-
-	index, indexErr := e.packages()
-	if indexErr != nil {
-		return nil, false, indexErr
-	}
-	resolvedPkg, resolvedAppName, allPkgs := e.resolveAppMetadataFrom(uid, inPkg, rawAppName, index.byUID(uid))
+	resolvedPkg, resolvedAppName, allPkgs := e.resolveAppMetadataFrom(uid, pkg, rawAppName, members)
 	for _, p := range allPkgs {
 		if isProtectedSelfFirewallPkg(p) {
 			e.guardRejects.Add(1)
@@ -1986,6 +1996,8 @@ func (e *selfFirewallEngine) SetUIDRule(uid int, mode, rawPkg, rawAppName string
 		UID:           uid,
 		SDKSandboxUID: sdkSandboxUIDForApp(uid),
 		Pkg:           resolvedPkg,
+		Packages:      members,
+		SharedUID:     len(members) > 1,
 		AppName:       resolvedAppName,
 		Mode:          normMode,
 		BlockTargets:  normTargets,
@@ -2012,11 +2024,14 @@ func (e *selfFirewallEngine) SetUIDRule(uid int, mode, rawPkg, rawAppName string
 	if dpErr != nil {
 		return &rule, true, fmt.Errorf("%w: %w", errSelfFirewallCommitted, dpErr)
 	}
+	if !e.sameActiveOwner(rule) {
+		return nil, false, changedSelfOwner(uid)
+	}
 	return &rule, true, nil
 }
 
 // AddUIDBlockTarget 为指定应用 UID 追加单个远端公网 IP/ip:port 封禁目标（保留该 UID 原有 Mode, 无规则时以 mode="allow" 承载）。
-func (e *selfFirewallEngine) AddUIDBlockTarget(uid int, rawTarget, rawPkg, rawAppName string) (*SelfFirewallUIDRule, bool, error) {
+func (e *selfFirewallEngine) AddUIDBlockTarget(uid int, rawTarget, rawPkg, rawAppName string, expected ...string) (*SelfFirewallUIDRule, bool, error) {
 	if e == nil {
 		return nil, false, errors.New("selfFirewall engine unavailable")
 	}
@@ -2061,11 +2076,11 @@ func (e *selfFirewallEngine) AddUIDBlockTarget(uid int, rawTarget, rawPkg, rawAp
 	}
 	canonTgt := normOne[0]
 
-	index, indexErr := e.packages()
-	if indexErr != nil {
-		return nil, false, indexErr
+	pkg, members, ownerErr := e.confirmUIDSelection(uid, inPkg, expected, false)
+	if ownerErr != nil {
+		return nil, false, ownerErr
 	}
-	resolvedPkg, resolvedAppName, allPkgs := e.resolveAppMetadataFrom(uid, inPkg, rawAppName, index.byUID(uid))
+	resolvedPkg, resolvedAppName, allPkgs := e.resolveAppMetadataFrom(uid, pkg, rawAppName, members)
 	for _, p := range allPkgs {
 		if isProtectedSelfFirewallPkg(p) {
 			e.guardRejects.Add(1)
@@ -2119,6 +2134,8 @@ func (e *selfFirewallEngine) AddUIDBlockTarget(uid int, rawTarget, rawPkg, rawAp
 		UID:           uid,
 		SDKSandboxUID: sdkSandboxUIDForApp(uid),
 		Pkg:           resolvedPkg,
+		Packages:      members,
+		SharedUID:     len(members) > 1,
 		AppName:       resolvedAppName,
 		Mode:          mode,
 		BlockTargets:  merged,
@@ -2135,6 +2152,9 @@ func (e *selfFirewallEngine) AddUIDBlockTarget(uid int, rawTarget, rawPkg, rawAp
 	e.notifyLeakGuardChanged()
 	if dpErr != nil {
 		return &nextRule, !already, fmt.Errorf("%w: %w", errSelfFirewallCommitted, dpErr)
+	}
+	if !e.sameActiveOwner(nextRule) {
+		return nil, false, changedSelfOwner(uid)
 	}
 	return &nextRule, !already, nil
 }
@@ -2173,7 +2193,7 @@ func (e *selfFirewallEngine) RemoveUIDBlockTarget(uid int, rawTarget string) (bo
 	cur, exists := e.uidRules[uid]
 	if !exists || len(cur.BlockTargets) == 0 {
 		e.mu.Unlock()
-		return false, nil
+		return false, e.SyncIfDirty()
 	}
 	var kept []string
 	removed := false
@@ -2186,7 +2206,7 @@ func (e *selfFirewallEngine) RemoveUIDBlockTarget(uid int, rawTarget string) (bo
 	}
 	if !removed {
 		e.mu.Unlock()
-		return false, nil
+		return false, e.SyncIfDirty()
 	}
 	var next *SelfFirewallUIDRule
 	if !(cur.Mode == "" || cur.Mode == SelfFirewallModeAllow) || len(kept) > 0 {
@@ -2271,8 +2291,10 @@ func (e *selfFirewallEngine) ClearAll(scope string) (removedUIDs, removedDomains
 	now := time.Now().Unix()
 	e.mu.Lock()
 	oldUIDs, oldDomains := e.uidRules, e.blockedDomains
+	oldReselect := e.reselectUIDs
 	if sc == "all" || sc == "uid" {
 		removedUIDs = len(e.uidRules)
+		e.reselectUIDs = nil
 		e.uidRules = make(map[int]SelfFirewallUIDRule)
 	}
 	if sc == "all" || sc == "dns" {
@@ -2282,6 +2304,7 @@ func (e *selfFirewallEngine) ClearAll(scope string) (removedUIDs, removedDomains
 	saveErr := e.saveLocked(now, true)
 	if saveErr != nil {
 		e.uidRules, e.blockedDomains = oldUIDs, oldDomains
+		e.reselectUIDs = oldReselect
 	}
 	e.mu.Unlock()
 	if saveErr != nil {
@@ -2430,6 +2453,20 @@ func (e *selfFirewallEngine) IsDomainBlocked(host string) bool {
 	return false
 }
 
+func (e *selfFirewallEngine) effectiveUIDRule(uid int) (SelfFirewallUIDRule, bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.effectiveUIDRuleLocked(uid)
+}
+
+func (e *selfFirewallEngine) effectiveUIDRuleLocked(uid int) (SelfFirewallUIDRule, bool) {
+	r, ok := e.uidRules[uid]
+	if !ok {
+		r, ok = e.uidRules[selfHostUID(uid)]
+	}
+	return r, ok
+}
+
 // IsHostEventBlocked 综合判定 LeakGuard 本机事件是否已被本机 DNS 拦截或该应用 UID 防火墙规则阻断。
 func (e *selfFirewallEngine) IsHostEventBlocked(uid int, dstHost, dstIP string, dstPort int, proto string) bool {
 	if e == nil {
@@ -2441,17 +2478,7 @@ func (e *selfFirewallEngine) IsHostEventBlocked(uid int, dstHost, dstIP string, 
 	if isProtectedSelfFirewallSystemUID(uid) || uid > selfFirewallMaxAppUID {
 		return false
 	}
-	lookupUID := uid
-	if _, appID := splitSelfFirewallUID(uid); appID >= selfFirewallSandboxMinUID+selfFirewallSandboxOffset && appID <= selfFirewallSandboxMaxUID+selfFirewallSandboxOffset {
-		lookupUID = uid - selfFirewallSandboxOffset
-	}
-
-	e.mu.Lock()
-	r, ok := e.uidRules[uid]
-	if !ok && lookupUID != uid {
-		r, ok = e.uidRules[lookupUID]
-	}
-	e.mu.Unlock()
+	r, ok := e.effectiveUIDRule(uid)
 	if !ok {
 		return false
 	}
@@ -2506,7 +2533,7 @@ func (s *server) selfFirewallBlockedDomainCount() int {
 	return 0
 }
 
-func (e *selfFirewallEngine) snapshotPayload() map[string]any {
+func (e *selfFirewallEngine) snapshotPayload(selected ...int) map[string]any {
 	if e == nil {
 		return map[string]any{
 			"ok":                 false,
@@ -2523,10 +2550,15 @@ func (e *selfFirewallEngine) snapshotPayload() map[string]any {
 	}
 	e.mu.Lock()
 	rules, domains, updatedAt := e.sortedSnapshotLocked()
+	reselect := slices.Clone(e.reselectUIDs)
+	var active SelfFirewallUIDRule
+	if len(selected) > 0 {
+		active, _ = e.effectiveUIDRuleLocked(selected[0])
+	}
 	available, stale, lastErr := e.loadErr == nil, e.loadErr != nil && e.diskSource != nil, e.lastSyncErr
 	dirty := e.syncDirty.Load()
 	e.mu.Unlock()
-	var index selfFirewallPackages
+	var index *appPackageCatalog
 	packagesRead := false
 	for i := range rules {
 		cleanPkg := stripSyntheticSelfFirewallPkg(rules[i].Pkg)
@@ -2556,6 +2588,7 @@ func (e *selfFirewallEngine) snapshotPayload() map[string]any {
 		"snapshot_stale":       stale,
 		"updated_at":           updatedAt,
 		"uid_rules":            rules,
+		"reselect_uids":        reselect,
 		"blocked_domains":      domains,
 		"protected_packages":   append([]string(nil), selfFirewallProtectedPackages...),
 		"uid_rule_count":       len(rules),
@@ -2564,6 +2597,14 @@ func (e *selfFirewallEngine) snapshotPayload() map[string]any {
 	}
 	if !available {
 		out["error"] = "configuration unavailable"
+	} else if len(selected) > 0 {
+		out["effective_mode"] = SelfFirewallModeAllow
+		if active.UID != 0 {
+			out["effective_mode"] = active.Mode
+			if active.UID != selected[0] {
+				out["inherited_from"] = active.UID
+			}
+		}
 	}
 	if lastErr != "" {
 		out["last_sync_error"] = lastErr
@@ -2700,6 +2741,12 @@ func dispatchSelfFirewallAction(s *server, action string, p map[string]string) a
 		return selfFirewallWriteFailure(err)
 	}
 
+	var expected []string
+	if raw, ok := p["packages"]; ok && (action == "self_firewall_set" || action == "self_firewall_remove") {
+		if json.Unmarshal([]byte(raw), &expected) != nil || len(expected) == 0 {
+			return actionResp{OK: false, Error: "bad params", Detail: "packages 必须是非空包名数组"}
+		}
+	}
 	switch action {
 	case "self_firewall_set":
 		uidStr := strings.TrimSpace(p["uid"])
@@ -2715,11 +2762,14 @@ func dispatchSelfFirewallAction(s *server, action string, p map[string]string) a
 		if rawTgt, hasTgt := p["block_targets"]; hasTgt {
 			targets = parseExplicitTargetStrings(rawTgt)
 		}
-		rule, _, serr := eng.SetUIDRule(uid, mode, p["pkg"], p["app_name"], targets)
+		rule, _, serr := eng.SetUIDRule(uid, mode, p["pkg"], p["app_name"], targets, expected...)
 		if serr != nil {
 			return mapErrToActionResp(serr)
 		}
 		if rule == nil {
+			if active, ok := eng.effectiveUIDRule(uid); ok && active.UID != uid {
+				return actionResp{OK: true, Detail: fmt.Sprintf("uid=%d mode=%s inherited_from=%d", uid, active.Mode, active.UID)}
+			}
 			return actionResp{OK: true, Detail: fmt.Sprintf("uid=%d mode=allow (rule removed)", uid)}
 		}
 		return actionResp{OK: true, Detail: fmt.Sprintf("uid=%d mode=%s applied", rule.UID, rule.Mode)}
@@ -2730,9 +2780,17 @@ func dispatchSelfFirewallAction(s *server, action string, p map[string]string) a
 		if err != nil {
 			return actionResp{OK: false, Error: "bad params", Detail: "valid numeric uid is required"}
 		}
+		if p["pkg"] != "" || expected != nil {
+			if _, _, err := eng.confirmUIDSelection(uid, stripSyntheticSelfFirewallPkg(p["pkg"]), expected, true); err != nil {
+				return mapErrToActionResp(err)
+			}
+		}
 		removed, rerr := eng.RemoveUIDRule(uid)
 		if rerr != nil {
 			return mapErrToActionResp(rerr)
+		}
+		if active, ok := eng.effectiveUIDRule(uid); ok && active.UID != uid {
+			return actionResp{OK: true, Detail: fmt.Sprintf("uid=%d removed=%v mode=%s inherited_from=%d", uid, removed, active.Mode, active.UID)}
 		}
 		return actionResp{OK: true, Detail: fmt.Sprintf("uid=%d removed=%v", uid, removed)}
 
@@ -2775,8 +2833,17 @@ func dispatchSelfFirewallAction(s *server, action string, p map[string]string) a
 func (s *server) apiSelfFirewall(w http.ResponseWriter, r *http.Request) {
 	eng := s.v6State().selfFirewall
 	if r.Method == http.MethodGet {
+		var selected []int
+		if raw := r.URL.Query().Get("uid"); raw != "" {
+			uid, err := strconv.Atoi(raw)
+			if err != nil || uid < 0 || uid > selfFirewallMaxAppUID {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "bad params"})
+				return
+			}
+			selected = []int{uid}
+		}
 		eng.refreshDiskStatus()
-		writeSelfFirewallSnapshot(w, eng)
+		writeSelfFirewallSnapshot(w, eng, selected...)
 		return
 	}
 	s.requireMutation(func(w http.ResponseWriter, r *http.Request) {
@@ -2784,6 +2851,7 @@ func (s *server) apiSelfFirewall(w http.ResponseWriter, r *http.Request) {
 			Action       string          `json:"action"`
 			UID          *int            `json:"uid"`
 			Pkg          string          `json:"pkg"`
+			Packages     []string        `json:"packages"`
 			AppName      string          `json:"app_name"`
 			Mode         string          `json:"mode"`
 			BlockTargets json.RawMessage `json:"block_targets"`
@@ -2802,7 +2870,11 @@ func (s *server) apiSelfFirewall(w http.ResponseWriter, r *http.Request) {
 		writeErr := func(err error) {
 			var verr *selfFirewallValidationError
 			if errors.As(err, &verr) {
-				writeJSON(w, http.StatusBadRequest, map[string]any{
+				status := http.StatusBadRequest
+				if verr.Code == "conflict" {
+					status = http.StatusConflict
+				}
+				writeJSON(w, status, map[string]any{
 					"ok":          false,
 					"error":       verr.Code,
 					"reason_code": verr.Code,
@@ -2870,7 +2942,7 @@ func (s *server) apiSelfFirewall(w http.ResponseWriter, r *http.Request) {
 				writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "bad params", "detail": "uid is required"})
 				return
 			}
-			if _, _, err := eng.SetUIDRule(*req.UID, req.Mode, req.Pkg, req.AppName, parsedTargets); err != nil {
+			if _, _, err := eng.SetUIDRule(*req.UID, req.Mode, req.Pkg, req.AppName, parsedTargets, req.Packages...); err != nil {
 				writeErr(err)
 				return
 			}
@@ -2878,6 +2950,12 @@ func (s *server) apiSelfFirewall(w http.ResponseWriter, r *http.Request) {
 			if req.UID == nil {
 				writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "bad params", "detail": "uid is required"})
 				return
+			}
+			if req.Pkg != "" || req.Packages != nil {
+				if _, _, err := eng.confirmUIDSelection(*req.UID, stripSyntheticSelfFirewallPkg(req.Pkg), req.Packages, true); err != nil {
+					writeErr(err)
+					return
+				}
 			}
 			if _, err := eng.RemoveUIDRule(*req.UID); err != nil {
 				writeErr(err)
@@ -2915,12 +2993,16 @@ func (s *server) apiSelfFirewall(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
+		if req.UID != nil && (act == "set" || act == "self_firewall_set" || act == "remove" || act == "self_firewall_remove") {
+			writeSelfFirewallSnapshot(w, eng, *req.UID)
+			return
+		}
 		writeSelfFirewallSnapshot(w, eng)
 	})(w, r)
 }
 
-func writeSelfFirewallSnapshot(w http.ResponseWriter, e *selfFirewallEngine) {
-	result := e.snapshotPayload()
+func writeSelfFirewallSnapshot(w http.ResponseWriter, e *selfFirewallEngine, selected ...int) {
+	result := e.snapshotPayload(selected...)
 	code := http.StatusOK
 	if result["config_available"] == false {
 		code = http.StatusServiceUnavailable

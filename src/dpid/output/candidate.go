@@ -99,7 +99,8 @@ type apexCandidate struct {
 
 // candidateAccumulator is owned by the single expander goroutine (no locks).
 type candidateAccumulator struct {
-	byApex map[string]*apexCandidate
+	retryWrite bool // 同步占锁等失败要等下一轮补写
+	byApex     map[string]*apexCandidate
 }
 
 func newCandidateAccumulator() *candidateAccumulator {
@@ -269,8 +270,13 @@ func isCandidateSharedInfra(host, apex string, si *SharedInfra) bool {
 // shadow summary, and — only when auto_promote.enabled — writes HIGH-tier
 // brand-new apexes as rules and auto-demotes contradicted ones.
 func (a *SelfAttribAggregator) processCandidates(pending map[string]map[int]struct{}, acc *candidateAccumulator, promoted map[string]autoExpandedRule, runDir string, now int64) {
+	// 用户拒绝后，旧批准仍可能留在决策文件里。清单不完整时不能重新晋级。
+	blocklist, err := loadBlocklist()
+	if err != nil {
+		log.Printf("auto-promote: 拒绝清单读取失败，等待重试: %v", err)
+		return
+	}
 	rules := loadL3Rules().rules
-	blocklist, _ := loadBlocklist()
 	entityDB := loadEntityDB()
 	sharedInfra := loadCandidateSharedInfra(runDir)
 
@@ -371,7 +377,7 @@ func (a *SelfAttribAggregator) processCandidates(pending map[string]map[int]stru
 	}
 	a.SetConduitUIDs(conduitSet)
 
-	changed := false
+	changed := acc.retryWrite
 	// v5.7.0-rc33 + C073: demote already-promoted rules whose attributed app is now a
 	// VPN/proxy (explicit or dynamic TUN OwnerUid), a detected conduit, or a shared_infra domain.
 	for apex, r := range promoted {
@@ -456,14 +462,18 @@ func (a *SelfAttribAggregator) processCandidates(pending map[string]map[int]stru
 	}
 	sort.Slice(sum.samples, func(i, j int) bool { return sum.samples[i].Apex < sum.samples[j].Apex })
 	sum.promoted = len(promoted)
-	a.SetCandidateSummary(sum)
 
 	if changed {
 		if err := writePromotedRules(promoted); err != nil {
+			acc.retryWrite = true
 			log.Printf("auto-promote: write %s failed: %v", autoPromotedOutFile, err)
 		} else {
+			acc.retryWrite = false
 			invalidateRuleCache()
 		}
+	}
+	if !acc.retryWrite {
+		a.SetCandidateSummary(sum)
 	}
 
 	// Persist the accumulator so window/uid progress survives dpid restarts
@@ -530,14 +540,7 @@ func writePromotedRules(promoted map[string]autoExpandedRule) error {
 	if err != nil {
 		return fmt.Errorf("marshal: %w", err)
 	}
-	dst := filepath.Join(candPromotedRulesDir, autoPromotedOutFile)
-	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-		return fmt.Errorf("mkdir %s: %w", filepath.Dir(dst), err)
-	}
-	if err := atomicWrite(dst, body, 0o644); err != nil {
-		return fmt.Errorf("atomic write %s: %w", dst, err)
-	}
-	return nil
+	return writeGeneratedRules(candPromotedRulesDir, autoPromotedOutFile, body)
 }
 
 // candidateDecisionsData is the on-disk shape of candidate_decisions.json,
@@ -617,28 +620,4 @@ func loadCandidateDecisions() map[string]struct{} {
 		}
 	}
 	return out
-}
-
-// loadExistingPromoted reloads the previous run's promoted rules (keyed by apex).
-func loadExistingPromoted() (map[string]autoExpandedRule, error) {
-	dst := filepath.Join(candPromotedRulesDir, autoPromotedOutFile)
-	data, err := os.ReadFile(dst)
-	if err != nil {
-		return nil, err
-	}
-	var file autoExpandedFile
-	if err := json.Unmarshal(data, &file); err != nil {
-		return nil, err
-	}
-	out := map[string]autoExpandedRule{}
-	for _, r := range file.Rules {
-		key := r.Apex
-		if key == "" && len(r.Suffixes) > 0 {
-			key = r.Suffixes[0]
-		}
-		if key != "" {
-			out[key] = r
-		}
-	}
-	return out, nil
 }

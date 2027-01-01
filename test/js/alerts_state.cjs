@@ -65,18 +65,33 @@ async function test() {
   assert.equal(S.alerts.list[0].id, '旧告警', '较早读取不能覆盖新快照');
   assert.equal(bell.textContent, 1);
 
-  for (const bad of [new Error('断网'), {ok:true, unread:0, alerts:null}, {ok:true, alerts:[]},
+  const lateError = read();
+  await read()(old);
+  await lateError({...empty, error_hint:'旧错误'});
+  assert.ok(!S.alerts.failed, '更早发起的失败请求不能抹掉新回执');
+  for (const bad of [new Error('断网'), {ok:true, unread:0, alerts:null}, {ok:true, alerts:[]}, {...empty, alerts:[null]},
     {...empty, error_hint:'读取告警日志失败'}]) {
     await read()(old);
     const dismiss = await write('alert_dismiss_all');
     await dismiss();
     const valid = read(), poll = read(), count = renders;
     await poll(bad);
-    assert.equal(renders, count, '失败或损坏的回包不能清空告警');
+    assert.equal(renders, count + 1, '面板应及时显示读取失败');
+    assert.equal(S.alerts.failed, true);
+    assert.equal(S.alerts.list[0].id, '旧告警', '失败或损坏的回包不能清空告警');
+    assert.equal(S.alerts.unread, 1);
+    assert.equal(bell.textContent, 1);
     await valid(seen);
     assert.equal(bell.hidden, true, '无效轮询不能抢先占用已读回包的序号');
     assert.equal(S.alerts.list[0].seen, true);
   }
+
+  const failedBatch = ctx.applyVectorSyncPayload({alerts:{...empty,error_hint:'日志不可读'}});
+  assert.equal(failedBatch.alerts, false);
+  assert.equal(S.alerts.failed, true);
+  assert.equal(S.alerts.list[0].id, '旧告警', '汇总中的读错不能当作空列表');
+  assert.equal(ctx.applyVectorSyncPayload({alerts:{list:seen.alerts,unread:0}}).alerts, true);
+  assert.ok(!S.alerts.failed, '兼容旧版汇总字段');
 
   const late = read(), mark = await write('alert_mark_seen');
   await mark();

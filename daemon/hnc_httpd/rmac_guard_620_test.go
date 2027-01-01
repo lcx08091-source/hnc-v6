@@ -17,9 +17,12 @@ func seedAuto620(t *testing.T, dir string, now time.Time) {
 	defer macMergeMu.Unlock()
 	f := loadMacMergeFile(dir)
 	f.Bootstrapped = true
-	f.Profiles[mmOld] = &macProfile{FirstSeen: now.Unix() - 600, LastSeen: now.Unix() - 180, DHCPName: "Xiaoming-Mi-10"}
-	f.Profiles[mmNew] = &macProfile{FirstSeen: now.Unix() - 10, LastSeen: now.Unix(), DHCPName: "Xiaoming-Mi-10", New: true}
-	f.Suggestions[mmNew] = []macMergeCand{{OldMAC: mmOld, Score: 93, Ts: now.Unix()}}
+	f.Profiles[mmOld] = &macProfile{FirstSeen: now.Unix() - 600, LastSeen: now.Unix() - 180, DHCPName: "Xiaoming-Mi-10", MDNSName: "Mi10-Xiaoming", DHCPFP: "1,3,6,15", OS: "Android"}
+	f.Profiles[mmNew] = &macProfile{FirstSeen: now.Unix() - 10, LastSeen: now.Unix(), DHCPName: "Xiaoming-Mi-10", MDNSName: "Mi10-Xiaoming", DHCPFP: "1,3,6,15", OS: "Android", New: true}
+	f.Suggestions[mmNew] = macMergeCandidates(f, mmNew, nil, now.Unix())
+	if c := f.Suggestions[mmNew]; len(c) != 1 || c[0].Score != 93 {
+		t.Fatalf("自动继承夹具没有得到预期的 93 分 %v", c)
+	}
 	if err := saveMacMergeFile(dir, f); err != nil {
 		t.Fatal(err)
 	}

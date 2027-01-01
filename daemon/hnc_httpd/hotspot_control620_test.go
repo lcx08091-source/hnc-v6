@@ -169,3 +169,26 @@ func TestHotspotScheduleConcurrentSnapshots620(t *testing.T) {
 		t.Logf("读取了 %d 份完整快照", n)
 	}
 }
+
+func TestHotspotScheduleResaveKeepsEdge(t *testing.T) {
+	for _, tc := range []struct {
+		name, original, edge string
+		params               map[string]string
+	}{
+		{"night", `{"hotspot_time_enable":true,"hotspot_time_start":"22:00","hotspot_time_end":"06:00"}`, "on", map[string]string{"time_enable": "true", "start": "22:00", "end": "06:00", "charging_only": "false"}},
+		{"day", `{"hotspot_time_enable":"true","hotspot_time_start":"8:00","hotspot_time_end":"23:00"}`, "off", map[string]string{"time_enable": "true", "start": "08:00", "end": "23:00"}},
+		{"charge_only", `{"hotspot_charging_only":true}`, "on", map[string]string{"time_enable": "false", "start": "08:00", "end": "23:00", "charging_only": "true"}},
+		{"retry", `{"hotspot_charging_only":true}`, "off pending 1 none", map[string]string{"charging_only": "true"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "run/hotspot_schedule.last")
+			writeFileT(t, filepath.Join(dir, "data/rules.json"), tc.original)
+			writeFileT(t, path, tc.edge+"\n")
+			got := actionHotspotScheduleSet(dir, tc.params)
+			if b, err := os.ReadFile(path); !got.OK || got.Steps["schedule"] != "verified" || err != nil || string(b) != tc.edge+"\n" {
+				t.Fatalf("保存同一计划覆盖了原判定，操作=%+v 记录=%q 错误=%v", got, b, err)
+			}
+		})
+	}
+}

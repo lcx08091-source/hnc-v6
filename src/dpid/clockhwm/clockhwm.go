@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"hnc.io/dpid/runfs"
 )
@@ -106,7 +107,19 @@ func Load(path string) (Snapshot, error) {
 // FileSane 给只读消费者使用。坏文件先等待权威写入器修复。
 func FileSane(path string, now int64) bool {
 	s, err := Load(path)
-	return err == nil && Sane(now, s.Unix)
+	return err == nil && Sane(now, s.Unix) && s.dateOK(path, now)
+}
+
+func (s Snapshot) dateOK(path string, now int64) bool {
+	a, err := LoadAnchor(filepath.Dir(path))
+	if err != nil {
+		return false
+	}
+	up, _ := Uptime()
+	current := Anchor{Wall: now, Up: int64(up / time.Second), Boot: BootID()}
+	wall := time.Unix(now, 0)
+	expected, _, rollback := a.DateBounds(wall, current, s.Unix)
+	return !rollback && DateOK(wall, expected)
 }
 
 // ReadHWM 保留旧接口的首行兼容语义。需要判定能否记账时使用 FileSane。

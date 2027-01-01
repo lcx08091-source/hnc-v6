@@ -17,12 +17,36 @@ import (
 	"runtime"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
 type featureSoakCommands struct{ apply, restore, timeout int }
 
+// 保留真实时钟下经子进程返回超时的路径。加速测试只在命令边界注入同一回执。
 func TestSoakFeatures630(t *testing.T) {
+	runFeatureCycles(t, func(dir, marker string) int {
+		rc, _ := execHelper(context.Background(), dir, "slow.sh", []string{marker}, true, 1, 128)
+		return rc
+	})
+}
+
+// 例：HNC_SOAK=24h go test -tags hnc_soak -run '^TestFeatureTimeline630$' -count=1 .
+// 使用 Go 虚拟时钟驱动三个实际控制循环。不能据此宣称完成实时时长或功耗验证。
+func TestFeatureTimeline630(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		runFeatureCycles(t, func(_, marker string) int {
+			if err := os.WriteFile(marker, []byte("started"), 0600); err != nil {
+				t.Error(err)
+				return 1
+			}
+			time.Sleep(time.Second)
+			return 124
+		})
+	})
+}
+
+func runFeatureCycles(t *testing.T, timeoutCommand func(dir, marker string) int) {
 	const period = 15 * time.Minute
 	duration, err := time.ParseDuration(os.Getenv("HNC_SOAK"))
 	if runtime.GOOS != "linux" || err != nil || duration < period || duration > 24*time.Hour || duration%period != 0 {
@@ -48,7 +72,7 @@ func TestSoakFeatures630(t *testing.T) {
 	mobile := d.server()
 	radio := mobile.radioTrial
 
-	// Execute a private, inert command through the real bounded transport.
+	// 两种时钟均使用独立临时目录。只有真实时钟运行外部命令。
 	// All access to the fault switch and command counters is under perf.mu.
 	r.write("bin/slow.sh", "#!/bin/sh\necho started > \"$1\" || exit 1\nexec /bin/sleep 30")
 	marker := filepath.Join(r.dir, "run/slow.started")
@@ -64,7 +88,7 @@ func TestSoakFeatures630(t *testing.T) {
 				timeoutNext = false
 				calls.timeout++
 				start := time.Now()
-				rc, _ := execHelper(context.Background(), r.dir, "slow.sh", []string{marker}, true, 1, 128)
+				rc := timeoutCommand(r.dir, marker)
 				elapsed := time.Since(start)
 				t.Logf("private restore timeout rc=%d elapsed=%v", rc, elapsed)
 				if rc != 124 || elapsed < time.Second || elapsed > 5*time.Second {

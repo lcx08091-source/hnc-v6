@@ -124,7 +124,20 @@ func parseRestoreMarker(b []byte) (iface string, ifindex, attempt int) {
 // 脚本在收尾期间发布的新 done 始终留给下一轮，不能盲删或覆盖。
 func consumeRestoreDoneMarker(hncDir string) bool {
 	work := restoreMarkerPath(hncDir, restoreWorkingName)
-	err := os.Rename(restoreMarkerPath(hncDir, restoreDoneMarkerName), work)
+	done := restoreMarkerPath(hncDir, restoreDoneMarkerName)
+	previous, _ := os.Lstat(work)
+	if previous != nil {
+		// 重排在 Link 后中断时，两路径指向同一文件，Rename 会成功但不改名。
+		// 只撤掉 HTTP 独占的 working，脚本刚发布的 done 仍由下面的 Rename 领取。
+		if next, err := os.Lstat(done); err == nil && os.SameFile(previous, next) {
+			if err := os.Remove(work); err != nil {
+				log.Printf("restore release: %v", err)
+				return false
+			}
+			previous = nil
+		}
+	}
+	err := os.Rename(done, work)
 	if err == nil {
 		return true
 	}
@@ -132,8 +145,7 @@ func consumeRestoreDoneMarker(hncDir string) bool {
 		log.Printf("restore claim: %v", err)
 		return false
 	}
-	_, err = os.Lstat(work)
-	return err == nil
+	return previous != nil
 }
 
 func readRestoreWorking(hncDir string) (iface string, ifindex, attempt int, ok bool) {
@@ -177,36 +189,14 @@ func finishRestoreNow(s *server, iface string, idx int, script bool) restoreFina
 		claimed = ok && got == iface && (idx <= 0 || n <= 0 || n == idx)
 	}
 	res := finalizeDataplaneRestore(s, s.hncDir, iface, idx)
-	recordRestoreFinalize(res)
 	if claimed && (res.OK || res.onlyExpressDownstream()) {
 		discardRestoreWorking(s.hncDir)
 	}
 	return res
 }
 
-// ── 收尾串行化与最近一次结果 ────────────────────────────────────────────────
-
+// 手动和后台触发的恢复收尾必须串行，防止重复消费标记。
 var restoreFinalizeMu sync.Mutex
-
-var restoreFinalizeState struct {
-	mu       sync.Mutex
-	last     restoreFinalizeResult
-	lastUnix int64
-}
-
-func recordRestoreFinalize(res restoreFinalizeResult) {
-	restoreFinalizeState.mu.Lock()
-	restoreFinalizeState.last = res
-	restoreFinalizeState.lastUnix = time.Now().Unix()
-	restoreFinalizeState.mu.Unlock()
-}
-
-// lastRestoreFinalizeResult 返回最近一次恢复收尾结果(只读快照, 供诊断与测试读取)。
-func lastRestoreFinalizeResult() (restoreFinalizeResult, int64) {
-	restoreFinalizeState.mu.Lock()
-	defer restoreFinalizeState.mu.Unlock()
-	return restoreFinalizeState.last, restoreFinalizeState.lastUnix
-}
 
 // restoreFinalizeLoop 低频轮询脚本恢复完成标记(只做 stat/rename, 不启动任何外部命令)。
 func (s *server) restoreFinalizeLoop(stop <-chan struct{}) {
@@ -253,7 +243,6 @@ func (s *server) consumeRestoreDoneOnce() {
 	if active == iface {
 		res = finalizeDataplaneRestore(s, s.hncDir, iface, ifidx)
 	}
-	recordRestoreFinalize(res)
 	if res.OK || res.onlyExpressDownstream() {
 		discardRestoreWorking(s.hncDir)
 		log.Printf("restore finalize %s (iface=%s ifindex=%d changed=%v)", res.Status, res.Iface, res.Ifindex, res.IfindexChanged)

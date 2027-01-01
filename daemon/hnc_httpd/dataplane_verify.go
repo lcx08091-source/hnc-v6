@@ -39,29 +39,28 @@ import (
 	"sync/atomic"
 	"time"
 
+	"hnc.io/dpid/tcpath"
 	"hnc_httpd/internal/tcstats"
 )
 
 // ── 常量定义(显式无符号宽度, 严防 32 位 GOARCH=arm 常量溢出) ────────────
 
 const (
-	dpMarkLayoutV540        = "orthogonal_v540_0xffff0000"
-	dpMarkLayoutLegacy      = "legacy_low16_overlap"
-	dpEngineNativeNetlink   = "go_native_netlink"
-	dpEngineShellCompat     = "shell_compat"
-	dpDefaultUplinkIFB      = "ifb0"
-	dpDiagLeakFlagRelPath   = "run/diag_goroutineleak.enabled"
-	dpBPFMACMapPath         = "/sys/fs/bpf/hnc/mac_mark_map"
-	dpBPFIPMapPath          = "/sys/fs/bpf/hnc/ip_mark_map"
-	dpBPFAppPolicyPath      = "/sys/fs/bpf/hnc_app_policy"
-	dpBPFTetherLimitPath    = "/sys/fs/bpf/tethering/map_offload_tether_limit_map"
-	dpCmdTimeout            = 3 * time.Second
-	dpActiveTrafficBytes    = 4096
-	dpBypassWindowMinBytes  = 64 * 1024
-	dpBypassCaptureMinRatio = 0.30
-	dpLeakMaxPreviewStacks  = 5
-	dpLeakMaxLinesPerStack  = 6
-	dpLeakMaxCharsPerStack  = 480
+	dpMarkLayoutV540       = "orthogonal_v540_0xffff0000"
+	dpMarkLayoutLegacy     = "legacy_low16_overlap"
+	dpEngineNativeNetlink  = "go_native_netlink"
+	dpEngineShellCompat    = "shell_compat"
+	dpDefaultUplinkIFB     = "ifb0"
+	dpDiagLeakFlagRelPath  = "run/diag_goroutineleak.enabled"
+	dpBPFMACMapPath        = "/sys/fs/bpf/hnc/mac_mark_map"
+	dpBPFIPMapPath         = "/sys/fs/bpf/hnc/ip_mark_map"
+	dpBPFAppPolicyPath     = "/sys/fs/bpf/hnc_app_policy"
+	dpBPFTetherLimitPath   = "/sys/fs/bpf/tethering/map_offload_tether_limit_map"
+	dpCmdTimeout           = 3 * time.Second
+	dpBypassWindowMinBytes = 64 * 1024
+	dpLeakMaxPreviewStacks = 5
+	dpLeakMaxLinesPerStack = 6
+	dpLeakMaxCharsPerStack = 480
 
 	dpBypassDualPathAdvice = "本次窗口内设备计数明显高于对应的流控队列。请在持续传输时再采样，核对分类规则、计数刷新间隔和热点硬件加速。仅凭计数差无法确定芯片或绕过原因。"
 
@@ -159,6 +158,12 @@ type DataplaneDeviceEntry struct {
 	UpLimitMbps           float64                  `json:"up_limit_mbps"`
 	AppQoS                bool                     `json:"app_qos"`
 	AppLimitsCount        int                      `json:"app_limits_count"`
+	CoveragePending       bool                     `json:"coverage_pending,omitempty"`
+	CoverageDirection     string                   `json:"coverage_direction,omitempty"`
+	DownCoverageReady     bool                     `json:"down_coverage_ready,omitempty"`
+	UpCoverageReady       bool                     `json:"up_coverage_ready,omitempty"`
+	DownDeviceBytes       uint64                   `json:"down_device_delta_bytes,omitempty"`
+	UpDeviceBytes         uint64                   `json:"up_device_delta_bytes,omitempty"`
 	DevDeltaBytes         uint64                   `json:"dev_delta_bytes,omitempty"`
 	CaptureRatio          float64                  `json:"capture_ratio,omitempty"`
 	DownSentBytes         uint64                   `json:"down_sent_bytes"`
@@ -221,11 +226,6 @@ type dpCounterSnap struct {
 	observedAt time.Time
 	sentBytes  uint64
 	drops      uint64
-}
-
-type dpDevByteSnap struct {
-	tsNano     int64
-	totalBytes uint64
 }
 
 // dpVerifySnapshotStore 维护 HTB 类计数与设备流量计数上一帧快照。
@@ -311,32 +311,6 @@ func (st *dpVerifySnapshotStore) observeAndDiff(key string, now time.Time, sentB
 	}
 	kbps := float64(deltaBytes) * 8 / (elapsed.Seconds() * 1000)
 	return deltaBytes, deltaDrops, math.Round(kbps*100) / 100, true
-}
-
-// observeDeviceBytes 记录客户端收发总字节数并返回本窗口增量字节。
-func (st *dpVerifySnapshotStore) observeDeviceBytes(iface, mac string, now time.Time, totalBytes uint64) (delta uint64, hadPrev bool) {
-	nowNs := now.UnixNano()
-	key := iface + "|dev|" + mac
-	st.mu.Lock()
-	defer st.mu.Unlock()
-
-	prev, exists := st.devSnaps[key]
-	if !exists && st.previous != nil {
-		prev, exists = st.previous.devSnaps[key]
-	}
-	if len(st.devSnaps) >= dpSampleMax {
-		clear(st.devSnaps)
-	}
-	elapsed := time.Duration(nowNs - prev.tsNano)
-	if exists && elapsed < 50*time.Millisecond {
-		st.devSnaps[key] = prev
-		return 0, false
-	}
-	st.devSnaps[key] = dpDevByteSnap{tsNano: nowNs, totalBytes: totalBytes}
-	if !exists || elapsed > dpSampleLifetime || totalBytes < prev.totalBytes {
-		return 0, false
-	}
-	return totalBytes - prev.totalBytes, true
 }
 
 var globalDPVerifySnaps = newDPVerifySnapshotStore()
@@ -841,6 +815,7 @@ func scGoroutineLeakItem(c *scCtx) (scItem, bool) {
 // ── 数据面全链路采集、快照差分与四态根因判定主引擎 ──────────────────────
 
 type dpControlledSpec struct {
+	// 保留发布表的累计值供设备清单使用，覆盖率必须重新同步采样。
 	downBytes, upBytes                     uint64
 	delay                                  delayTarget
 	egressOnly, pendingSync, pendingUplink bool
@@ -964,8 +939,11 @@ func dpBindAppSlots(specs []dpControlledSpec, iface string, idx int, data []byte
 }
 
 type dpReadHealth struct {
-	qos       tcQoSConfig
-	downScale int
+	counterOwners map[string]string
+	coverage      *dpCoverageFrame
+	lowCoverage   dpCoverage
+	qos           tcQoSConfig
+	downScale     int
 	dpInspection
 	downHTBReadOK   bool
 	upHTBUnreadable bool
@@ -1038,8 +1016,12 @@ func runDataplaneVerify(env *dpVerifyEnv, opts dpVerifyOptions) *DataplaneVerify
 
 	slotBefore, slotErr := dpAppSlots(env, specs)
 	// 2. 读取下行热点口与上行 ifb0 的 HTB 队列统计(优先 Go 原生 Netlink, 失败自动回退 tc -s 文本)
+	coverageStart := env.Now()
 	downStats, downEngine, downHTBOK := dpCollectHTBStats(env, iface, hotspotActive)
 	upStats, _, upHTBOK := dpCollectHTBStats(env, uplinkIface, hotspotActive)
+	if hotspotActive {
+		dpCaptureCoverage(env, specs, &readHealth, iface, uplinkIface, coverageStart)
+	}
 	slotAfter, slotAfterErr := dpAppSlots(env, specs)
 	legacy := os.IsNotExist(slotErr) && os.IsNotExist(slotAfterErr)
 	if slotErr != nil || slotAfterErr != nil || !bytes.Equal(slotBefore, slotAfter) {
@@ -1300,11 +1282,6 @@ func dpRunQuickErr(env *dpVerifyEnv, name string, args ...string) (string, error
 	return env.RunCmd(ctx, name, args...)
 }
 
-func dpRunQuick(env *dpVerifyEnv, name string, args ...string) string {
-	out, _ := dpRunQuickErr(env, name, args...)
-	return out
-}
-
 func dpRunIptablesQuickErr(env *dpVerifyEnv, bin string, args ...string) (string, error) {
 	if env == nil || env.RunCmd == nil {
 		return "", fmt.Errorf("%s: runner unavailable", bin)
@@ -1392,6 +1369,7 @@ func dpLoadControlledSpecs(env *dpVerifyEnv) ([]dpControlledSpec, bool) {
 }
 func dpLoadSpecsWithHealth(env *dpVerifyEnv, h *dpReadHealth) ([]dpControlledSpec, bool) {
 	rulesMap, devsMap, appLimits := dpReadRules(env, h)
+	h.counterOwners = dpCounterOwners(devsMap, env.Now())
 	// 兼容尚未迁移 JSON 的旧配置。存在 JSON 时绝不复活过期伴生表。
 	if !h.appsUnavailable && len(appLimits) == 0 && env.Exists != nil && env.Exists(filepath.Join(env.HNCDir, appLimitsFlatRelPath)) &&
 		!env.Exists(filepath.Join(env.HNCDir, appLimitsJSONRelPath)) {
@@ -1679,31 +1657,28 @@ func dpEvaluateDevice(
 	wantDown := (sp.limitEnabled && sp.downMbps > 0) || sp.appQoS || sp.sqmEnabled || sp.delayEnabled
 	wantUp := sp.limitEnabled && sp.upMbps > 0 && !policeActive
 	measuredDown, measuredUp := uint64(0), uint64(0)
-	devDeltaBytes := uint64(0)
-	comparable := true
+
+	var downCoverage, upCoverage dpCoverage
+	eligible := sp.coverageEligible()
 	if wantDown {
 		measuredDown = downDeltaBytes
-		d, ok := snaps.observeDeviceBytes(sensor, "rx", now, sp.downBytes)
-		if downObsReady {
-			devDeltaBytes += d
+		if eligible && downClassPresent {
+			downCoverage = readHealth.coverage.observe(snaps, sensor, sp.ip, classID, false, downSt, downObsReady)
 		}
-		comparable = comparable && ok && downObsReady
 	}
 	if wantUp {
 		measuredUp = upDeltaBytes
-		u, ok := snaps.observeDeviceBytes(sensor, "tx", now, sp.upBytes)
-		if upObsReady {
-			devDeltaBytes += u
+		if eligible && upClassPresent {
+			upCoverage = readHealth.coverage.observe(snaps, sensor, sp.ip, classID, true, upSt, upObsReady)
 		}
-		comparable = comparable && ok && upObsReady
 	}
-	if !wantDown && !wantUp {
-		comparable = false
+	pendingCoverage := eligible && ((wantDown && !downCoverage.ready) || (wantUp && !upCoverage.ready))
+	for _, d := range []dpCoverage{downCoverage, upCoverage} {
+		if d.low && (!readHealth.lowCoverage.low || d.ratio() < readHealth.lowCoverage.ratio()) {
+			readHealth.lowCoverage = d
+		}
 	}
-	// 应用分类只覆盖目标流量。模拟丢包也会降低发送字节，两者都不能据此推断旁路。
-	if sp.delayEnabled || sp.appQoS || len(sp.appLimits) > 0 {
-		comparable = false
-	}
+	devDeltaBytes := downCoverage.device + upCoverage.device
 	if !wantDown && !wantUp && activeApps == 0 && len(sp.appLimits) > 0 && !readHealth.appUnavailable {
 		sp.pendingSync = true
 	}
@@ -1712,9 +1687,12 @@ func dpEvaluateDevice(
 	if readHealth.redirectMatches != nil {
 		bpfMaps.IFBRedirectPrio2 = readHealth.redirectMatches(sp)
 	}
+
 	var captureRatio float64
-	if comparable && devDeltaBytes > 0 {
-		captureRatio = math.Round(min(1.0, float64(measuredDown+measuredUp)/float64(devDeltaBytes))*1000) / 1000
+	if readHealth.lowCoverage.low {
+		captureRatio = readHealth.lowCoverage.ratio()
+	} else if !pendingCoverage && devDeltaBytes > 0 {
+		captureRatio = math.Round(min(1.0, (float64(downCoverage.queueMax)+float64(upCoverage.queueMax))/float64(devDeltaBytes))*1000) / 1000
 	}
 
 	verdict, reasonCode, label, reason, advice, fix := dpComputeDeviceVerdictEx(
@@ -1726,7 +1704,7 @@ func dpEvaluateDevice(
 		upClassPresent,
 		downSt,
 		upSt,
-		measuredDown, measuredUp, devDeltaBytes, comparable, 0,
+		measuredDown, measuredUp,
 		anyAppMissing,
 		anyAppHit,
 		fwFlowMap,
@@ -1769,6 +1747,12 @@ func dpEvaluateDevice(
 		UpLimitMbps:           effUpMbps,
 		AppQoS:                sp.appQoS,
 		AppLimitsCount:        len(sp.appLimits),
+		CoveragePending:       pendingCoverage,
+		CoverageDirection:     readHealth.lowCoverage.direction,
+		DownCoverageReady:     downCoverage.ready,
+		UpCoverageReady:       upCoverage.ready,
+		DownDeviceBytes:       downCoverage.device,
+		UpDeviceBytes:         upCoverage.device,
 		DevDeltaBytes:         devDeltaBytes,
 		CaptureRatio:          captureRatio,
 		DownSentBytes:         downSt.SentBytes,
@@ -1817,10 +1801,6 @@ func dpComputeDeviceVerdict(
 	offGuard DataplaneOffloadGuard,
 	offloadRawState string,
 ) (verdict, label, reason, fix string) {
-	var synthDevDelta uint64
-	if clientHasTraffic {
-		synthDevDelta = dpActiveTrafficBytes
-	}
 	v, _, lbl, rsn, _, fx := dpComputeDeviceVerdictEx(
 		hotspotActive,
 		sp,
@@ -1832,9 +1812,6 @@ func dpComputeDeviceVerdict(
 		upSt,
 		downDeltaBytes,
 		upDeltaBytes,
-		synthDevDelta,
-		clientHasTraffic,
-		0,
 		anyAppMissing,
 		anyAppHit,
 		fwFlowMap,
@@ -1861,9 +1838,6 @@ func dpComputeDeviceVerdictEx(
 	upSt TCClassStats,
 	downDeltaBytes uint64,
 	upDeltaBytes uint64,
-	devDeltaBytes uint64,
-	hadPrevDevSnap bool,
-	liveBps int64,
 	anyAppMissing bool,
 	anyAppHit bool,
 	fwFlowMap map[string]uint32,
@@ -1939,16 +1913,16 @@ func dpComputeDeviceVerdictEx(
 	if sp.pendingUplink {
 		return "unavailable", "uplink_pending", "上行待同步", "已保留原上行目标，当前只能核对下行。", "", ""
 	}
-	// 若内核 tc HTB 类或过滤器读取失败, 严禁假报 idle 或误报 missing!
-	if !readHealth.downHTBReadOK || !readHealth.tcFilterReadOK {
+	needDownClass := (sp.limitEnabled && sp.downMbps > 0) || sp.appQoS || sp.sqmEnabled || sp.delayEnabled
+	needUpClass := sp.limitEnabled && sp.upMbps > 0
+	// 仅上传时核对热点入口和 IFB，热点出口的读取结果不参与核验。
+	upOnly := needUpClass && !needDownClass && len(sp.appLimits) == 0
+	if !upOnly && (!readHealth.downHTBReadOK || !readHealth.tcFilterReadOK) {
 		return "unavailable", "tc_read_failed", "流控队列不可读",
 			"无法读取内核 tc 流控队列或过滤器状态，暂无法确认限速规则是否命中（严禁伪报空闲）",
 			"请确认手机 Root 权限正常及内核支持 Netlink/tc 查询后重试",
 			"检查系统权限后重新执行数据面检验"
 	}
-
-	needDownClass := (sp.limitEnabled && sp.downMbps > 0) || sp.appQoS || sp.sqmEnabled || sp.delayEnabled
-	needUpClass := sp.limitEnabled && sp.upMbps > 0
 
 	// 1. 检查 missing_class: 配置开启了限速但内核缺少对应 1:<cid> HTB 类
 	if needDownClass && (classID == "" || !downClassPresent) {
@@ -2036,12 +2010,14 @@ func dpComputeDeviceVerdictEx(
 		return "idle", "baseline", "正在采样", "当前只有累计值或计数刚重置，请保持传输并再次检验。", "", ""
 	}
 	delta := downDeltaBytes + upDeltaBytes
-	if hadPrevDevSnap && devDeltaBytes >= dpBypassWindowMinBytes && float64(delta) < float64(devDeltaBytes)*dpBypassCaptureMinRatio {
+	coverage := readHealth.lowCoverage
+	if coverage.low {
+		devDeltaBytes, delta := coverage.device, coverage.queueMax
 		rc := "hw_offload_bypass"
 		if bpfMaps.TetherBPFDetected {
 			rc = "tether_bpf_bypass"
 		}
-		return "bypass", rc, "队列计数偏低", fmt.Sprintf("本窗口设备 %s，队列 %s（%.1f%%）。%s", formatDPBytesMB(devDeltaBytes), formatDPBytesMB(delta), float64(delta)*100/float64(devDeltaBytes), dpBypassDualPathAdvice), dpBypassDualPathAdvice, ""
+		return "bypass", rc, "队列计数偏低", fmt.Sprintf("本窗口%s设备 %s，队列至多 %s（%.1f%%）。%s", coverage.direction, formatDPBytesMB(devDeltaBytes), formatDPBytesMB(delta), float64(delta)*100/float64(devDeltaBytes), dpBypassDualPathAdvice), dpBypassDualPathAdvice, ""
 	}
 	if delta > 0 || anyAppHit {
 		if anyAppHit && delta == 0 {
@@ -2214,7 +2190,8 @@ func dpInspectBPFMaps(
 		return out
 	}
 	// 仅凭优先级为 1 的入站过滤器，无法确认出站挂钩或映射绑定。
-	_, out.IFBRedirectPrio2 = parseIngressPrioLayout(tcIngressFilters)
+	needV6 := env.Ifindex == nil || tcpath.IPv6Required(env.Ifindex(iface))
+	out.IFBRedirectPrio2 = tcpath.FromText(tcIngressFilters).Complete(needV6)
 	ctl, m := clsactProbe(env, iface, false)
 	out.ClsactCheckAvailable = ctl.Available
 	out.ClsactAttached = ctl.OK
@@ -2391,12 +2368,8 @@ func parseIngressPrioLayout(out string) (hasBPFPrio1 bool, hasIFBPrio2 bool) {
 		if p == 1 && strings.Contains(normalized, " bpf ") && strings.Contains(normalized, " hnc_clsact ") && strings.Contains(normalized, " direct-action ") {
 			hasBPFPrio1 = true
 		}
-		if p == 2 && (strings.Contains(normalized, " protocol all ") || strings.Contains(normalized, " protocol ip ")) &&
-			(strings.Contains(normalized, " matchall ") || strings.Contains(normalized, " u32 ")) &&
-			(strings.Contains(normalized, " mirred (egress redirect to device ifb0)") || strings.Contains(normalized, " mirred egress redirect dev ifb0 ")) {
-			hasIFBPrio2 = true
-		}
 	}
+	hasIFBPrio2 = tcpath.FromText(out).Complete(true)
 	return
 }
 
@@ -2492,31 +2465,6 @@ func checkNetdLow16Protection(iptMangleV4, iptMangleV6, tcEgressFilters string) 
 		}
 	}
 	return dpMarkLayoutV540, true
-}
-
-func parseTCFWFilterHandles(tcOut string) map[string]uint32 {
-	out := make(map[string]uint32)
-	for _, m := range tcFWLineRE.FindAllStringSubmatch(tcOut, -1) {
-		hStr, _, cid := extractTCFWMatch(m)
-		if hStr == "" || cid == "" {
-			continue
-		}
-		h64, err := strconv.ParseUint(hStr, 0, 32)
-		if err == nil {
-			out[tcstats.NormalizeClassID(cid)] = uint32(h64)
-		}
-	}
-	return out
-}
-
-func parseTCFilterFlowIDs(tcOut string) map[string]bool {
-	out := make(map[string]bool)
-	for _, m := range tcFlowIDRE.FindAllStringSubmatch(tcOut, -1) {
-		if len(m) >= 2 {
-			out[tcstats.NormalizeClassID(m[1])] = true
-		}
-	}
-	return out
 }
 
 func dpSlowpathActiveFromGuardMap(m map[string]interface{}) bool {

@@ -43,7 +43,7 @@ func TestDelay620TimeoutAfterBothWrites(t *testing.T) {
 			t.Errorf("%s 留下本次失败新规则 %q", dev, actual)
 		}
 	}
-	if text := delayRead(t, dir, "run/tc_delay_5"); !strings.HasSuffix(text, "20 0 1 full") {
+	if text := delayRead(t, dir, "run/tc_delay_5"); !strings.HasSuffix(text, "20 0 1 full ifb0:6") {
 		t.Errorf("恢复状态未核实 %q", text)
 	}
 }

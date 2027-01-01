@@ -100,7 +100,7 @@ async function verify(page, html) {
     api.action = async (op, params) => {
       receiptCalls.push(op);
       if (op === 'candidate_promote') return {ok:true,detail:'approved ' + params.apex};
-      if (op === 'dpi_correct') return {ok:true,detail};
+      if (op === 'dpi_correct') { window.lastCorrection = params; return {ok:true,detail}; }
       throw Error('意外写入 ' + op);
     };
     candAct('promote', 'hnc-sample.example');
@@ -118,6 +118,56 @@ async function verify(page, html) {
   await page.locator('#fix-done').tap();
   assert.equal(await page.evaluate(()=>window.fixReturned), true);
   assert.deepEqual(await page.evaluate(()=>window.receiptCalls), ['candidate_promote','dpi_correct']);
+  assert.equal(await page.evaluate(()=>!lastCorrection.app_id && lastCorrection.app_name === 'sample' && lastCorrection.kinds === 'domain,ip'), true);
+  await page.evaluate(() => {
+    dpiFixSheet({live:[{id:'douyin',name:'抖音'}],apps:[],mac:'00:11:22:33:44:55'},
+      {src:'192.168.43.11',sport:40100,dst:'203.0.113.117',dport:8443,proto:'tcp',
+       name:'asset.alicdn.com',hotspot_session_ns:'1797200000000000001'}, () => {});
+  });
+  const scope = page.locator('#fix-device');
+  assert.equal(await scope.isChecked(),false);
+  assert.match(await page.locator('#fix-scope').innerText(), /共享.*203\.0\.113\.117:8443.*7 天.*所有设备/);
+  await scope.check();
+  await page.locator('#fix-pick [data-fix="douyin"]').tap();
+  await page.locator('#fix-ok').tap();
+  await page.locator('#fix-detail').waitFor();
+  assert.deepEqual(await page.evaluate(()=>window.lastCorrection),{
+    app_id:'douyin', app_name:'抖音', mac:'00:11:22:33:44:55', src_ip:'192.168.43.11', src_port:'40100',
+    dst_ip:'203.0.113.117', dst_port:'8443', proto:'tcp', hotspot_session_ns:'1797200000000000001',
+    scope:'device', kinds:'ip'
+  });
+  await page.evaluate(() => {
+    dpiFixSheet({live:[],apps:[],mac:'00:11:22:33:44:55'},
+      {src:'2001:db8::2',sport:40101,dst:'2001:db8::7',dport:443,proto:'udp',
+       name:'stream.example',ja4:'q13d1516h2_aaaaaaaaaaaa_bbbbbbbbbbbb',hotspot_session_ns:'1797200000000000002'}, () => {});
+  });
+  assert.match(await page.locator('#fix-scope').innerText(), /\[2001:db8::7\]:443.*7 天.*所有设备/);
+  await page.locator('#fix-name').fill('阅读笔记');
+  await page.locator('#fix-ok').tap();
+  await page.locator('#fix-detail').waitFor();
+  assert.deepEqual(await page.evaluate(()=>window.lastCorrection), {
+    app_name:'阅读笔记', mac:'00:11:22:33:44:55', src_ip:'2001:db8::2', src_port:'40101', dst_ip:'2001:db8::7',
+    dst_port:'443', proto:'udp', hotspot_session_ns:'1797200000000000002', name:'stream.example',ja4:'q13d1516h2_aaaaaaaaaaaa_bbbbbbbbbbbb'
+  });
+  console.log('PASS 手填名称交给后端分配标识，共享域的地址范围和设备选项可见，保留会话和五元组');
+  const fp = await page.evaluate(() => {
+    const box = document.createElement('div');
+    box.innerHTML = fpFold();
+    document.body.prepend(box);
+    S.fpl = {user_rules:null, user_rules_error:'纠正原件无法读取', learned:[]};
+    paintFP();
+    const error = box.querySelector('#fp-body').textContent;
+    S.fpl = {user_rules:[{value:'2001:db8::7',kind:'ip',scope:'device',mac:'00:11:22:33:44:55',
+      id:'t1',port:443,app_name:'阅读笔记'}],learned:[]};
+    paintFP();
+    const active = box.querySelector('#fp-body').textContent;
+    box.remove();
+    return {error,active};
+  });
+  assert.match(fp.error, /纠正原件无法读取/);
+  assert.doesNotMatch(fp.error, /你纠正过的（0）/);
+  assert.match(fp.active, /\[2001:db8::7\]:443.*阅读笔记.*仅 00:11:22:33:44:55.*撤销/);
+  console.log('PASS 设置页显示读取异常和单设备作用范围');
   assert.deepEqual(errors, []);
   console.log('PASS 规则批准等待确认，纠正结果保留已保存与跳过项目，返回连接不重复写入');
 }

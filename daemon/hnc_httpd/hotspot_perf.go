@@ -117,6 +117,9 @@ func (c *hotspotPerfController) hasRecords() bool {
 	}
 	// Glob silently discards directory I/O errors. An inaccessible snapshot
 	// cannot count as evidence that cleanup succeeded.
+	if err := backupDirCheck(dir, false); err != nil {
+		return !os.IsNotExist(err)
+	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return !os.IsNotExist(err)
@@ -133,7 +136,8 @@ func (c *hotspotPerfController) hasRecords() bool {
 			return true
 		}
 		for _, file := range files {
-			if strings.HasPrefix(file.Name(), "perf.rx-") {
+			if isPerfRecord(file.Name()) &&
+				!removePerfTemp(dir, filepath.Join(dir, entry.Name(), file.Name())) {
 				return true
 			}
 		}
@@ -386,14 +390,13 @@ func (c *hotspotPerfController) restore() bool {
 	if !c.owned {
 		return true
 	}
-	rc := 0
 	if c.mask == "" || c.hasRecords() {
 		if !c.toolsReady() {
 			c.set("restore_pending", perfNoRestoreTools)
 			c.status.Available = false
 			return false
 		}
-		rc = c.run("perf-restore")
+		rc := c.run("perf-restore")
 		if rc != 0 && rc != 12 || c.hasRecords() {
 			c.restoreFailures++
 			c.set("restore_pending", "暂未确认接收队列恢复，保留记录并重试")
@@ -406,12 +409,7 @@ func (c *hotspotPerfController) restore() bool {
 		return false
 	}
 	c.restoreFailures = 0
-	if rc == 12 {
-		c.blocked = c.active
-		if c.blocked.name == "" {
-			c.blocked = c.hotspot()
-		}
-	}
+	// 恢复脚本按每条快照的实际实例登记外部修改，当前热点可能已经换口。
 	c.owned = false
 	c.active = perfAP{}
 	c.mask = ""
@@ -460,6 +458,10 @@ func (c *hotspotPerfController) permitted(s *server) bool {
 	if !enabled || c.stopped || s.draining.Load() {
 		c.suspend("off", "性能模式未运行")
 		if !c.owned {
+			if !enabled && c.clearExternalChanges() != nil {
+				c.set("error", "无法清除外部调整标记，请重新关闭性能模式")
+				return false
+			}
 			c.blocked = perfAP{}
 			c.baselineAP, c.baseline = perfAP{}, nil
 		}
@@ -470,13 +472,40 @@ func (c *hotspotPerfController) permitted(s *server) bool {
 
 func (c *hotspotPerfController) cool(s *server) bool {
 	temp, valid := c.temperature(s)
-	if !valid || temp >= thermoDefaultStage1TempC || c.hot && temp > thermoDefaultStage1TempC-thermoHysteresisC {
-		c.hot = true
+	paused := !valid || temp >= thermoDefaultStage1TempC
+	path, marked, err := c.pauseMarker(perfAP{}, paused)
+	c.hot = c.hot || marked || paused
+	if err != nil {
+		c.suspend("error", "无法核对本次开机的温控暂停标记，已停止调优")
+		return false
+	}
+	if paused || c.hot && temp > thermoDefaultStage1TempC-thermoHysteresisC {
 		c.suspend("thermal", "温度较高或温控数据不可用，已暂停性能模式")
+		return false
+	}
+	if marked && os.Remove(path) != nil {
+		c.suspend("error", "无法清除温控暂停标记，已停止调优")
 		return false
 	}
 	c.hot = false
 	return true
+}
+
+// 控制器还会发现快照遗失、暂停期间队列变化等恢复脚本无法看见的情况。
+func (c *hotspotPerfController) externalChange(ap perfAP, observed bool) bool {
+	if observed {
+		c.blocked = ap
+	}
+	_, marked, err := c.pauseMarker(ap, c.blocked == ap)
+	if err != nil {
+		c.suspend("error", "无法核对接收队列的外部调整标记，已停止调优")
+		return true
+	}
+	if marked {
+		c.blocked = ap
+		c.suspend("changed", "接收队列或恢复记录已变化，关闭后重新开启可重试")
+	}
+	return marked
 }
 
 // Called under mu. Steady state only reads local files; no recurring shell or
@@ -491,11 +520,7 @@ func (c *hotspotPerfController) reconcile(s *server) {
 		return
 	}
 	monitoring := c.active == ap && c.mask != ""
-	if monitoring && c.blocked != ap && !c.activeConfirmed() {
-		c.blocked = ap
-	}
-	if c.blocked == ap {
-		c.suspend("changed", "接收队列或恢复记录已变化，关闭后重新开启可重试")
+	if c.externalChange(ap, monitoring && c.blocked != ap && !c.activeConfirmed()) {
 		return
 	}
 	if !c.cool(s) {
@@ -517,11 +542,7 @@ func (c *hotspotPerfController) reconcile(s *server) {
 		c.set("unsupported", "无法核对热点接收队列或恢复记录")
 		return
 	}
-	if c.baselineAP == ap && !maps.Equal(c.baseline, original) {
-		c.blocked = ap
-	}
-	if c.blocked == ap {
-		c.set("changed", "已保留外部调整，请关闭后重新开启")
+	if c.externalChange(ap, c.baselineAP == ap && !maps.Equal(c.baseline, original)) {
 		return
 	}
 	if s.draining.Load() || c.hotspot() != ap {
@@ -549,8 +570,7 @@ func (c *hotspotPerfController) reconcile(s *server) {
 		c.active = perfAP{}
 		c.set("waiting", "队列调优忙，稍后重试")
 	case rc == 12:
-		c.blocked = ap
-		c.suspend("changed", "已保留外部调整，请关闭后重新开启")
+		c.externalChange(ap, true)
 	default:
 		c.suspend("error", "无法确认所有接收队列生效，已停止调优并保留外部修改")
 	}

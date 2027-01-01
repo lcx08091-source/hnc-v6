@@ -169,16 +169,13 @@ func getBlocklistCachedFile(path string) *CachedFile[map[string]struct{}] {
 	}
 	p := path
 	cf := NewCachedFile(p, func(data []byte) (map[string]struct{}, error) {
-		var bd blocklistData
-		if err := json.Unmarshal(data, &bd); err != nil {
+		_, items, err := parseBlocklist(data)
+		if err != nil {
 			return nil, fmt.Errorf("parse %s: %w", p, err)
 		}
-		out := make(map[string]struct{}, len(bd.BlockedApex))
-		for _, a := range bd.BlockedApex {
-			a = strings.ToLower(strings.TrimSpace(a))
-			if a != "" {
-				out[a] = struct{}{}
-			}
+		out := make(map[string]struct{}, len(items))
+		for _, a := range items {
+			out[strings.ToLower(strings.TrimSpace(a))] = struct{}{}
 		}
 		return out, nil
 	})
@@ -294,7 +291,7 @@ type autoExpandState struct {
 //  5. If confirmed map grew: rewrite _auto_expanded.json atomically.
 func (a *SelfAttribAggregator) RunAutoExpander(ctx context.Context, runDir string) {
 	flagPath := filepath.Join(runDir, autoExpandFlagFile)
-	st := &autoExpandState{confirmed: map[string]autoExpandedRule{}}
+	st := &autoExpandState{}
 
 	// v5.6.0-rc3: unconditional startup log. Pre-rc3 we only logged when
 	// existing _auto_expanded.json was loaded (or failed to load), so a
@@ -303,16 +300,6 @@ func (a *SelfAttribAggregator) RunAutoExpander(ctx context.Context, runDir strin
 	log.Printf("auto-expand: goroutine started (tick=%v, flag=%s, out=%s/%s, min_hits=%d)",
 		autoExpandTick, flagPath, externalRulesDir, autoExpandOutFile, autoExpandMinHits)
 
-	// Load existing _auto_expanded.json on startup so we don't re-process
-	// already-confirmed candidates after a dpid restart.
-	if existing, err := loadExistingExpansions(); err == nil {
-		st.confirmed = existing
-		a.SetAutoExpandedCount(len(existing))
-		log.Printf("auto-expand: loaded %d existing expansions from %s", len(existing), autoExpandOutFile)
-	} else if !os.IsNotExist(err) {
-		log.Printf("auto-expand: failed to read existing %s: %v (starting fresh)", autoExpandOutFile, err)
-	}
-
 	// v5.7: brand-new-apex candidate accumulator ("走法 2", see candidate.go).
 	// Runs every tick regardless of the auto_expand flag (shadow calibration);
 	// only writes rules when auto_promote.enabled exists.
@@ -320,13 +307,27 @@ func (a *SelfAttribAggregator) RunAutoExpander(ctx context.Context, runDir strin
 	if n := loadCandidateAccum(acc); n > 0 {
 		log.Printf("auto-promote: restored %d candidate apexes from %s (survives hotspot-toggle restarts)", n, candidateAccumFile)
 	}
-	promoted := map[string]autoExpandedRule{}
-	if existing, err := loadExistingPromoted(); err == nil {
-		promoted = existing
-		log.Printf("auto-promote: loaded %d existing promoted rules from %s", len(promoted), autoPromotedOutFile)
-	} else if !os.IsNotExist(err) {
-		log.Printf("auto-promote: failed to read existing %s: %v (starting fresh)", autoPromotedOutFile, err)
+	// 同步换目录时读取失败，不能按空库继续写。受影响的分包单独等待下一轮重读。
+	var promoted map[string]autoExpandedRule
+	restore := func() {
+		if st.confirmed == nil {
+			if existing, err := loadGeneratedRules(externalRulesDir, autoExpandOutFile); err != nil {
+				log.Printf("auto-expand: 旧分包无法读取，等待重试: %v", err)
+			} else {
+				st.confirmed = existing
+				a.SetAutoExpandedCount(len(existing))
+			}
+		}
+		if promoted == nil {
+			if existing, err := loadGeneratedRules(candPromotedRulesDir, autoPromotedOutFile); err != nil {
+				log.Printf("auto-promote: 旧分包无法读取，等待重试: %v", err)
+			} else {
+				promoted = existing
+			}
+		}
 	}
+	restore()
+	retryWrite := false
 
 	tk := time.NewTicker(autoExpandTick)
 	defer tk.Stop()
@@ -339,23 +340,26 @@ func (a *SelfAttribAggregator) RunAutoExpander(ctx context.Context, runDir strin
 		}
 		// Drain once; feed BOTH the brand-new-apex candidate accumulator
 		// (always, for shadow calibration) and the same-apex expander below.
+		restore()
 		pending := a.drainUnmatchedSNIs()
 
-		a.processCandidates(pending, acc, promoted, runDir, time.Now().Unix())
+		if promoted != nil {
+			a.processCandidates(pending, acc, promoted, runDir, time.Now().Unix())
+		}
 
 		// Same-apex auto-expand: gated by auto_expand.enabled.
-		if !ControlFlagEnabled(flagPath) {
+		if st.confirmed == nil || !ControlFlagEnabled(flagPath) {
 			continue
 		}
-		if len(pending) == 0 {
+		if len(pending) == 0 && !retryWrite {
 			continue
 		}
 
 		rules := loadL3Rules().rules
 		blocklist, err := loadBlocklist()
 		if err != nil {
-			log.Printf("auto-expand: blocklist load failed: %v (treating as empty)", err)
-			// fallthrough — continue with empty blocklist
+			log.Printf("auto-expand: 拒绝清单读取失败，等待重试: %v", err)
+			continue
 		}
 		now := time.Now().Unix()
 
@@ -373,13 +377,15 @@ func (a *SelfAttribAggregator) RunAutoExpander(ctx context.Context, runDir strin
 					sni, rule.ID, uid, hits, expanded.Apex)
 			}
 		}
-		needWrite := added > 0
+		needWrite := added > 0 || retryWrite
 		st.mu.Unlock()
 
 		if needWrite {
 			if err := writeExpansions(st); err != nil {
+				retryWrite = true
 				log.Printf("auto-expand: write failed: %v", err)
 			} else {
+				retryWrite = false
 				a.SetAutoExpandedCount(len(st.confirmed))
 				log.Printf("auto-expand: wrote %s (+%d new, %d total)", autoExpandOutFile, added, len(st.confirmed))
 				st.lastWrittenAt = now
@@ -526,37 +532,7 @@ func writeExpansions(st *autoExpandState) error {
 		return fmt.Errorf("marshal: %w", err)
 	}
 
-	dst := filepath.Join(externalRulesDir, autoExpandOutFile)
-	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-		return fmt.Errorf("mkdir %s: %w", filepath.Dir(dst), err)
-	}
-	if err := atomicWrite(dst, body, 0o644); err != nil {
-		return fmt.Errorf("atomic write %s: %w", dst, err)
-	}
-	return nil
-}
-
-// loadExistingExpansions reads the on-disk file if it exists, so the expander
-// goroutine starts with the previous run's confirmed expansions in memory
-// (avoids re-processing the same SNIs after a dpid restart).
-func loadExistingExpansions() (map[string]autoExpandedRule, error) {
-	dst := filepath.Join(externalRulesDir, autoExpandOutFile)
-	data, err := os.ReadFile(dst)
-	if err != nil {
-		return nil, err
-	}
-	var file autoExpandedFile
-	if err := json.Unmarshal(data, &file); err != nil {
-		return nil, err
-	}
-	out := map[string]autoExpandedRule{}
-	for _, r := range file.Rules {
-		// Key by the first suffix (which is always the SNI we expanded under).
-		if len(r.Suffixes) > 0 {
-			out[r.Suffixes[0]] = r
-		}
-	}
-	return out, nil
+	return writeGeneratedRules(externalRulesDir, autoExpandOutFile, body)
 }
 
 // 递增版本使下一次分类立即刷新，即使更新前后的文件大小、时间或路径相同。

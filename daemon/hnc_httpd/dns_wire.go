@@ -27,6 +27,7 @@ const (
 	dnsTypeOPT   = 41
 	dnsTypeSVCB  = 64
 	dnsTypeHTTPS = 65
+	dnsTypeANY   = 255
 
 	dnsRcodeNoError  = 0
 	dnsRcodeServFail = 2
@@ -248,6 +249,7 @@ type dnsMsgInfo struct {
 	Q          dnsQuery
 	Answers    []dnsRR // 答案段 A/AAAA/CNAME
 	ANCount    int
+	NoData     bool   // 答案段可能有 CNAME，但链末没有请求类型的记录
 	TTLOffsets []int  // 所有非 OPT 记录 TTL 字段偏移(缓存改写用)
 	MinTTL     uint32 // 非 OPT 记录最小 TTL(无记录 = 0)
 	HaveTTL    bool
@@ -264,7 +266,7 @@ func dnsParseResponse(b []byte) (dnsMsgInfo, error) {
 	m.ID = binary.BigEndian.Uint16(b[0:2])
 	m.Flags = binary.BigEndian.Uint16(b[2:4])
 	m.Rcode = int(m.Flags & 0x000F)
-	if binary.BigEndian.Uint16(b[4:6]) != 1 {
+	if m.Flags&dnsFlagQR == 0 || binary.BigEndian.Uint16(b[4:6]) != 1 {
 		return m, errDNSBad
 	}
 	name, p, err := dnsReadName(b, 12)
@@ -284,6 +286,10 @@ func dnsParseResponse(b []byte) (dnsMsgInfo, error) {
 		return m, errDNSBad
 	}
 	p = m.Q.QEnd
+	// 对 TXT、HTTPS 等未保留正文的类型也要核对归属。记录可能乱序，
+	// 先收集原问题类型的所有者，再沿 CNAME 链定位真正的答案。
+	owners := map[string]bool{}
+	haveAlias := false
 	for i := 0; i < an+ns+ar; i++ {
 		owner, np, err := dnsReadName(b, p)
 		if err != nil {
@@ -312,16 +318,29 @@ func dnsParseResponse(b []byte) (dnsMsgInfo, error) {
 		if !m.HaveTTL || ttl < m.MinTTL {
 			m.MinTTL, m.HaveTTL = ttl, true
 		}
+		if binary.BigEndian.Uint16(b[np+2:np+4]) != m.Q.QClass {
+			continue
+		}
 		switch {
-		case i < an && typ == dnsTypeA && rdl == 4:
-			m.Answers = append(m.Answers, dnsRR{owner, typ, ttl, net.IP(append([]byte(nil), rd...)).String()})
-		case i < an && typ == dnsTypeAAAA && rdl == 16:
-			m.Answers = append(m.Answers, dnsRR{owner, typ, ttl, net.IP(append([]byte(nil), rd...)).String()})
-		case i < an && typ == dnsTypeCNAME:
-			if cn, _, err := dnsReadName(b, rdStart); err == nil {
+		case i < an:
+			switch typ {
+			case dnsTypeA, dnsTypeAAAA:
+				if (typ == dnsTypeA && rdl != net.IPv4len) || (typ == dnsTypeAAAA && rdl != net.IPv6len) {
+					continue
+				}
+				m.Answers = append(m.Answers, dnsRR{owner, typ, ttl, net.IP(rd).String()})
+			case dnsTypeCNAME:
+				cn, end, err := dnsReadName(b, rdStart)
+				if err != nil || end != p {
+					continue
+				}
 				m.Answers = append(m.Answers, dnsRR{owner, typ, ttl, cn})
+				haveAlias = true
 			}
-		case i >= an && i < an+ns && typ == dnsTypeSOA:
+			if typ == m.Q.QType || m.Q.QType == dnsTypeANY {
+				owners[owner] = true
+			}
+		case i < an+ns && typ == dnsTypeSOA:
 			// MNAME RNAME SERIAL REFRESH RETRY EXPIRE MINIMUM
 			q, err := dnsSkipName(b, rdStart)
 			if err == nil {
@@ -338,12 +357,22 @@ func dnsParseResponse(b []byte) (dnsMsgInfo, error) {
 			}
 		}
 	}
+	if m.Rcode == dnsRcodeNoError {
+		target, valid := m.Q.QName, true
+		if haveAlias && m.Q.QType != dnsTypeCNAME && m.Q.QType != dnsTypeANY {
+			_, target, valid = dnsCNAMEChain(target, m.Answers)
+		}
+		m.NoData = !valid || !owners[target]
+	}
 	return m, nil
 }
 
-// dnsAnswerIPs 跟随 CNAME 链: 链上(qname 或其 CNAME 目标)拥有的 A/AAAA 地址,
-// 以及链末端规范名(无 CNAME 时 = "")。
-func dnsAnswerIPs(qname string, rrs []dnsRR) (ips []dnsRR, cname string) {
+func (m dnsMsgInfo) positiveAnswer() bool {
+	return m.Rcode == dnsRcodeNoError && m.ANCount > 0 && !m.NoData
+}
+
+// 非法循环或过长的别名链没有可信的终点。
+func dnsCNAMEChain(qname string, rrs []dnsRR) (map[string]bool, string, bool) {
 	cn := map[string]string{}
 	for _, r := range rrs {
 		if r.Type == dnsTypeCNAME {
@@ -354,14 +383,23 @@ func dnsAnswerIPs(qname string, rrs []dnsRR) (ips []dnsRR, cname string) {
 	}
 	in := map[string]bool{qname: true}
 	final := qname
-	for i := 0; i < 16; i++ {
+	for {
 		nx, ok := cn[final]
-		if !ok || in[nx] {
-			break
+		if !ok {
+			return in, final, true
+		}
+		if in[nx] || len(in) > 16 {
+			return in, final, false
 		}
 		in[nx] = true
 		final = nx
 	}
+}
+
+// dnsAnswerIPs 跟随 CNAME 链: 链上(qname 或其 CNAME 目标)拥有的 A/AAAA 地址,
+// 以及链末端规范名(无 CNAME 时 = "")。
+func dnsAnswerIPs(qname string, rrs []dnsRR) (ips []dnsRR, cname string) {
+	in, final, _ := dnsCNAMEChain(qname, rrs)
 	if final != qname {
 		cname = final
 	}

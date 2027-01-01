@@ -27,13 +27,16 @@ import (
 )
 
 type connBlock struct {
-	MAC     string `json:"mac"`
-	Kind    string `json:"kind"` // domain | ip
-	Value   string `json:"value"`
-	Label   string `json:"label,omitempty"`
-	Ts      int64  `json:"ts"`
-	Owner   string `json:"owner,omitempty"`
-	OwnerID string `json:"owner_id,omitempty"`
+	// 仅派生项携带。手工添加的域名始终是独立的完整后缀。
+	exact      bool
+	exceptions *domainExceptions
+	MAC        string `json:"mac"`
+	Kind       string `json:"kind"` // domain | ip
+	Value      string `json:"value"`
+	Label      string `json:"label,omitempty"`
+	Ts         int64  `json:"ts"`
+	Owner      string `json:"owner,omitempty"`
+	OwnerID    string `json:"owner_id,omitempty"`
 	// v6.x 派生封锁项(app_time.go, 不落 conn_blocks.json, 每次展开时现算):
 	//   source = "app_time"(应用时长用完, until = 本地次日 0 点自动失效) | "category"(按类别封锁)
 	//   ref    = app_id / category
@@ -84,23 +87,87 @@ func isNonExpandableBlockIP(ipStr string) bool {
 	return false
 }
 
-// expandConnBlockDomains 域名封锁项 → 排好序的 "mac domain" 行(DNS 层用)
+// 普通后缀继续使用两列格式。三列的首列限定 exact、except 或 except-exact。
+// 先合并同设备的所有独立意图。任何一项仍明确要求拦截，就不能被另一项豁免。
 func expandConnBlockDomains(f connBlockFile) []string {
-	set := map[string]bool{}
+	type selector struct {
+		mac, host string
+		exact     bool
+	}
+	positives := make(map[selector][]*domainExceptions)
+	exceptions := make(map[selector]bool)
 	for _, it := range f.Items {
-		if it.Kind != "domain" {
+		if it.Kind != "domain" || !validMAC(it.MAC) {
 			continue
 		}
 		d := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(it.Value)), ".")
-		if validMAC(it.MAC) && domainRe.MatchString(d) && len(d) <= 253 {
-			set[it.MAC+" "+d] = true
+		if len(d) > 253 || !domainRe.MatchString(d) {
+			continue
+		}
+		key := selector{it.MAC, d, it.exact}
+		positives[key] = append(positives[key], it.exceptions)
+		if it.exceptions != nil {
+			for h := range it.exceptions.suffix {
+				exceptions[selector{it.MAC, h, false}] = true
+			}
+			for h := range it.exceptions.exact {
+				exceptions[selector{it.MAC, h, true}] = true
+			}
 		}
 	}
-	out := make([]string, 0, len(set))
-	for k := range set {
-		out = append(out, k)
+	keys := make([]selector, 0, len(positives)+len(exceptions))
+	for k := range positives {
+		keys = append(keys, k)
 	}
-	sort.Strings(out)
+	for k := range exceptions {
+		if _, ok := positives[k]; ok {
+			continue
+		}
+		covered := false
+		for h := k.host; h != "" && !covered; h = parentDomain(h) {
+			for _, e := range positives[selector{k.mac, h, false}] {
+				if e == nil {
+					covered = true
+					break
+				}
+				_, exclude := closestDomain(e.suffix, k.host)
+				if !exclude && (!k.exact || !e.exact[k.host]) {
+					covered = true
+					break
+				}
+			}
+		}
+		if !covered {
+			keys = append(keys, k)
+		}
+	}
+	// 内核按顺序处理，先全局手工规则，再从具体名字到父域，同名先精确后后缀。
+	sort.Slice(keys, func(i, j int) bool {
+		a, b := keys[i], keys[j]
+		if a.mac != b.mac {
+			return a.mac < b.mac
+		}
+		if len(a.host) != len(b.host) {
+			return len(a.host) > len(b.host)
+		}
+		if a.host != b.host {
+			return a.host < b.host
+		}
+		return a.exact && !b.exact
+	})
+	out := make([]string, 0, len(keys))
+	for _, k := range keys {
+		prefix := ""
+		if _, block := positives[k]; !block {
+			prefix = "except "
+			if k.exact {
+				prefix = "except-exact "
+			}
+		} else if k.exact {
+			prefix = "exact "
+		}
+		out = append(out, prefix+k.mac+" "+k.host)
+	}
 	return out
 }
 
@@ -209,7 +276,7 @@ func (s *server) expandConnBlockTargets(f connBlockFile) ([]string, bool) {
 					continue
 				}
 				h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(nm.Name)), ".")
-				if h != d && !strings.HasSuffix(h, "."+d) {
+				if !it.matchesDomain(h, d) {
 					continue
 				}
 				if isNonExpandableBlockIP(ip) {

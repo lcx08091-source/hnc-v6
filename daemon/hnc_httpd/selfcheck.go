@@ -117,6 +117,8 @@ type scEnv struct {
 	Sleep    func(ctx context.Context, d time.Duration)
 	// CtEvents conntrack DESTROY 事件订阅状态(ct_events.go 的进程内状态)
 	CtEvents func() (active bool, lastErr string)
+	// DNSState 返回当前控制器已核验的状态，空串表示未知。
+	DNSState func() string
 	// 以运行状态和当前 ifindex 为准，不能从历史缓存选取复测对象。
 	CapabilityTarget func() (string, int)
 }
@@ -697,31 +699,34 @@ func scKernelInfo(rel string) (string, bool) {
 }
 
 type scRoot struct {
-	Impls    []string // KernelSU / SukiSU / KernelSU-Next / Magisk / APatch
-	Label    string   // 单一实现时的显示名(可能是 "KernelSU 系(可能为 SukiSU)")
-	Evidence []string // KernelSU 分支识别证据
-	Version  string
-	SuSFS    bool
-	Meta     []string
-	Detail   string
+	Impls      []string // KernelSU / SukiSU / KernelSU-Next / Magisk / APatch
+	Label      string   // 单一实现时的显示名(可能是 "KernelSU 系(可能为 SukiSU)")
+	Evidence   []string // KernelSU 分支识别证据
+	Confidence string
+	Version    string
+	SuSFS      bool
+	Meta       []string
+	Detail     string
 }
 
 var scVerMajorRE = regexp.MustCompile(`(\d+)\.\d+`)
 
-// ksuVariant v5.20.1: KernelSU 分支识别(与 bin/hnc_compat.sh hnc_root_detect 同一套证据):
-//
-//	强: ksud -V 含 "suki" / 管理器数据目录 com.sukisu.ultra
-//	中: ksud --help 有 kpm 子命令 / /data/adb/kpm(KPM 在 KSU 系里是 SukiSU 独有)
-//	弱: SuSFS、ksud 主版本 ≥3(官方 KernelSU / KSU-Next 仍是 1.x–2.x)
-//
-// 只有弱证据 → ("KernelSU", "KernelSU 系(可能为 SukiSU)")。真机 RMX5010 的 ksud -V 是
-// "KernelSU ksud 4.2.0-rc1 (uapi: 2)", 不含 suki。
-func (c *scCtx) ksuVariant(ver string) (name, label string, ev []string) {
+// 与 ./bin/hnc_compat.sh 共用判定顺序。当前程序有明确分支名时，
+// 其它管理器的目录只降低置信度。仅有 SuSFS 或大版本号时保留家族名。
+func (c *scCtx) ksuVariant(ver string) (name, label, confidence string, ev []string) {
 	ex := c.env.Exists
 	strong, medium, weak := false, false, false
 	lv := strings.ToLower(ver)
-	if strings.Contains(lv, "suki") {
-		strong, ev = true, append(ev, "ksud_version_sukisu")
+	sukiVer, nextVer := strings.Contains(lv, "suki"), strings.Contains(lv, "next")
+	if sukiVer {
+		ev = append(ev, "ksud_version_sukisu")
+	}
+	if nextVer {
+		ev = append(ev, "ksud_version_next")
+	}
+	nextApp := ex("/data/data/com.rifsxd.ksunext") || ex("/data/user_de/0/com.rifsxd.ksunext")
+	if nextApp {
+		ev = append(ev, "manager_com.rifsxd.ksunext")
 	}
 	for _, d := range []string{"/data/data/com.sukisu.ultra", "/data/user_de/0/com.sukisu.ultra"} {
 		if ex(d) {
@@ -736,7 +741,7 @@ func (c *scCtx) ksuVariant(ver string) (name, label string, ev []string) {
 		if out, ok := c.run(b, "--help"); ok {
 			for _, ln := range strings.Split(out, "\n") {
 				f := strings.Fields(ln)
-				if len(f) > 0 && strings.EqualFold(f[0], "kpm") && strings.HasPrefix(ln, " ") {
+				if len(f) > 0 && strings.EqualFold(f[0], "kpm") && strings.TrimLeft(ln, " \t") != ln {
 					medium, ev = true, append(ev, "ksud_kpm_cmd")
 					break
 				}
@@ -747,7 +752,7 @@ func (c *scCtx) ksuVariant(ver string) (name, label string, ev []string) {
 	if ex("/data/adb/kpm") {
 		medium, ev = true, append(ev, "adb_kpm_dir")
 	}
-	if ex("/data/adb/ksu/bin/ksu_susfs") || ex("/data/adb/modules/susfs4ksu") {
+	if ex("/data/adb/ksu/bin/ksu_susfs") || ex("/data/adb/modules/susfs4ksu") || ex("/data/adb/ksu/susfs4ksu") {
 		weak, ev = true, append(ev, "susfs")
 	}
 	if m := scVerMajorRE.FindStringSubmatch(ver); m != nil {
@@ -755,15 +760,27 @@ func (c *scCtx) ksuVariant(ver string) (name, label string, ev []string) {
 			weak, ev = true, append(ev, "ksud_major_ge3")
 		}
 	}
+	sukiHint := strong || medium
 	switch {
-	case strong || medium:
-		return "SukiSU", "SukiSU", ev
-	case ex("/data/data/com.rifsxd.ksunext") || strings.Contains(lv, "next"):
-		return "KernelSU-Next", "KernelSU-Next", ev
+	case nextVer && sukiVer, !nextVer && !sukiVer && nextApp && sukiHint:
+		return "KernelSU", "KernelSU 系(分支线索冲突)", "low", append(ev, "variant_conflict")
+	case nextVer:
+		if sukiHint {
+			return "KernelSU-Next", "KernelSU-Next", "medium", append(ev, "variant_conflict")
+		}
+		return "KernelSU-Next", "KernelSU-Next", "high", ev
+	case sukiVer && nextApp:
+		return "SukiSU", "SukiSU", "medium", append(ev, "variant_conflict")
+	case sukiVer || strong:
+		return "SukiSU", "SukiSU", "high", ev
+	case medium:
+		return "SukiSU", "SukiSU", "medium", ev
+	case nextApp:
+		return "KernelSU-Next", "KernelSU-Next", "high", ev
 	case weak:
-		return "KernelSU", "KernelSU 系(可能为 SukiSU)", ev
+		return "KernelSU", "KernelSU 系(可能为 SukiSU)", "low", ev
 	}
-	return "KernelSU", "KernelSU", ev
+	return "KernelSU", "KernelSU", "medium", ev
 }
 
 func scNativeUnameRelease() string {
@@ -799,10 +816,13 @@ func (c *scCtx) detectRoot() scRoot {
 		if v == "" {
 			v = c.env.Getenv("KSU_VER")
 		}
-		name, r.Label, r.Evidence = c.ksuVariant(v)
+		name, r.Label, r.Confidence, r.Evidence = c.ksuVariant(v)
 		r.Impls = append(r.Impls, name)
 		if v != "" {
-			vers = append(vers, name+" "+v)
+			if !strings.HasPrefix(strings.ToLower(v), strings.ToLower(name)) {
+				v = name + " " + v
+			}
+			vers = append(vers, v)
 		}
 	}
 	hasMagiskPath := ex("/data/adb/magisk") || ex("/data/adb/magisk.db") || ex("/sbin/magisk") || ex("/debug_ramdisk/magisk")
@@ -952,6 +972,9 @@ func scSectionSystem(c *scCtx) []scItem {
 	}
 	if root.SuSFS {
 		dt = append(dt, "SuSFS: 已安装")
+	}
+	if root.Confidence != "" {
+		dt = append(dt, "分支置信度 "+root.Confidence)
 	}
 	if len(root.Evidence) > 0 {
 		dt = append(dt, "分支识别依据: "+strings.Join(root.Evidence, ","))
@@ -1797,6 +1820,23 @@ func scAnalyzeTProxyAndFwmark(mangleOut, natOut string) scTProxyDiag {
 	return res
 }
 
+// 自检只读当前服务已发布的结果。没有控制器、尚在应用或清理中的规则都不能证明已礼让。
+func (s *server) confirmedDNSState() string {
+	dnsTKReg.Lock()
+	t := dnsTKReg.m[s]
+	dnsTKReg.Unlock()
+	if t == nil || t.stopped() {
+		return ""
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if !t.rulesVerified || t.cleanupPending || t.active != (t.state == "active") ||
+		t.yieldTProxy != (t.state == "yield_tproxy") {
+		return ""
+	}
+	return t.state
+}
+
 func scTProxyCoexistItem(c *scCtx) scItem {
 	it := scItem{ID: "tproxy_coexist", Label: "透明代理与标记共存"}
 	mOut, mOK := c.run("iptables", "-t", "mangle", "-S")
@@ -1840,15 +1880,26 @@ func scTProxyCoexistItem(c *scCtx) scItem {
 		if labelWho == "" {
 			labelWho = "53端口重定向"
 		}
-		dnsCfg := c.readJSON(c.hnc("data", "dns_takeover.json"))
-		dnsEnabled := dnsCfg != nil && boolField(dnsCfg, "enabled")
-		dnsForce := dnsCfg != nil && boolField(dnsCfg, "force_takeover")
-		if diag.DNS53Intercepted && dnsEnabled && !dnsForce {
-			it.Value = "共存正常(DNS 已自动礼让)"
-			it.Detail = "检测到透明代理(" + scShort(labelWho, 80) + ")接管 53 端口且未触碰高 16 位 fwmark(0xffff0000), HNC DNS 接管自动礼让共存"
-		} else {
-			it.Value = "共存正常"
-			it.Detail = "检测到透明代理(" + scShort(labelWho, 80) + "), 未触碰 HNC 高 16 位 fwmark(0xffff0000)"
+		it.Value = "共存正常"
+		it.Detail = "检测到透明代理(" + scShort(labelWho, 80) + ")，未发现覆盖 HNC 高 16 位 fwmark 的规则"
+		if diag.DNS53Intercepted {
+			it.Detail += "。发现代理的 53 端口规则"
+			state := ""
+			if c.env.DNSState != nil {
+				state = c.env.DNSState()
+			}
+			switch state {
+			case "yield_tproxy":
+				it.Value = "共存正常(DNS 已自动礼让)"
+				it.Detail += "，HNC 已核验让位结果"
+			case "active":
+				it.Status, it.Value = scInfo, "检测到代理规则，HNC DNS 接管中"
+				it.Detail += "，HNC 接管规则仍在，尚未礼让"
+			case "off":
+				it.Value = "共存正常(HNC DNS 已关闭)"
+			default:
+				it.Status, it.Value = scInfo, "检测到代理规则，HNC DNS 状态待核验"
+			}
 		}
 		return it
 	}

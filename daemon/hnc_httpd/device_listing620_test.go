@@ -88,7 +88,7 @@ func TestListing620LegacyPresence(t *testing.T) {
 			if live, n, _, _ := scalpelHotspotOnlineState(s); n != want || live != tc.online {
 				t.Errorf("连接范围: active=%v online=%d", live, n)
 			}
-			if n := s.activityClients(now); (n > 0) != tc.active {
+			if n := s.activityClients(now, readLiveHotspotState(s.hncDir)); (n > 0) != tc.active {
 				t.Errorf("后台活动设备: %d", n)
 			}
 			for _, cached := range []bool{false, true} {
@@ -123,7 +123,7 @@ func TestListing620MissingVsEmpty(t *testing.T) {
 			_, body := s.buildDevicesPayload()
 			v := buildVectorLiveSummary(s, now)
 			_, ok := s.limitCtl.readDevices(true, now)
-			active := s.activityClients(now)
+			active := s.activityClients(now, readLiveHotspotState(s.hncDir))
 			if body["devices_available"] != tc.ok || v.DevicesAvailable != tc.ok || ok != tc.ok || v.Online != 0 || active != 0 {
 				t.Errorf("可用性: 设备=%v 向量=%v 计量=%v 在线=%d 后台=%d", body["devices_available"], v.DevicesAvailable, ok, v.Online, active)
 			}
@@ -174,7 +174,7 @@ func TestListing620CachedWindowAndIndependentSources(t *testing.T) {
 		now := stamp.Add(time.Duration(tc.age) * time.Second)
 		rows, ok, err := s.jsonCache.readDeviceListing(path, now.Unix())
 		d, _ := rows[listingMAC620].(map[string]any)
-		a := Activity{Known: true, HotspotActive: true, ScreenKnown: true, ClientsOnline: s.activityClients(now)}
+		a := Activity{Known: true, HotspotActive: true, ScreenKnown: true, ClientsOnline: s.activityClients(now, readLiveHotspotState(s.hncDir))}
 		level := lvlNoClients
 		if tc.fresh {
 			level = lvlBackground
@@ -249,5 +249,67 @@ func TestListing620InjectedEvidence(t *testing.T) {
 	_, rows, _ := dpReadRules(env, &h)
 	if h.devicesUnavailable || rows[listingMAC620] == nil {
 		t.Fatalf("注入读取不应回退到磁盘: %+v", rows)
+	}
+}
+
+// 同一份名册连读时，手动备注、离线补行和规则可用性必须跟随新提交的配置。
+// 配置损坏时不能让旧规则冒充本轮读回，更不能改写看门狗的原始记录。
+func TestListingSourcePriorityAndInvalidation(t *testing.T) {
+	const found, remembered, named = listingMAC620, "02:5a:00:00:00:22", "02:5a:00:00:00:33"
+	const body = `{"02:5a:00:00:00:11":{"ip":"192.0.2.10","online":true,"hostname":"旧备注","hostname_src":"manual","down_mbps":99,"live_apps":["old"],"counter_gap":"old","last_seen_source":"rule"}}`
+	now := time.Now()
+	s := listingServer620(t, body, now)
+	data := filepath.Join(s.hncDir, "data")
+	rules := filepath.Join(data, "rules.json")
+	names := filepath.Join(data, "device_names.json")
+	writeFileT(t, filepath.Join(s.hncDir, "run", "hnc_state"), "ACTIVE:wlan2")
+	writeFileT(t, filepath.Join(s.hncDir, "run", "dpi_devid.json"), `{"devices":{"02:5a:00:00:00:11":{"hostname":"Pad","hostname_src":"dhcp"},"02:5a:00:00:00:22":{"hostname":"TV","hostname_src":"mdns"}}}`)
+	writeFileT(t, names, `{"02:5a:00:00:00:22":"客厅","02:5a:00:00:00:33":"书房"}`)
+	writeFileT(t, rules, `{"devices":{"02:5A:00:00:00:11":{"down_mbps":3},"02:5A:00:00:00:22":{"ip":"192.0.2.2"}},"blacklist":["02:5a:00:00:00:22"," 02:5A:00:00:00:11 "]}`)
+	read := func(available bool, count int) map[string]map[string]any {
+		t.Helper()
+		p := captureGETHandlerJSON(s.apiDevices, "/api/devices")
+		rows, _ := p["devices"].([]any)
+		if p["rules_available"] != available || len(rows) != count {
+			t.Fatalf("配置可用性或补行有误 %+v", p)
+		}
+		out := make(map[string]map[string]any)
+		for _, raw := range rows {
+			d := raw.(map[string]any)
+			out[asString(d["mac"])] = d
+		}
+		return out
+	}
+	rows := read(true, 3)
+	if d := rows[found]; d["online"] != true || d["status"] != "allowed" || d["hostname"] != "Pad" || d["hostname_src"] != "dhcp" ||
+		d["down_mbps"] != float64(3) || d["cleanup_has_entry"] != true || d["live_apps"] != nil || d["counter_gap"] != nil || d["last_seen_source"] != nil {
+		t.Fatalf("实测行继承了已失效字段 %+v", d)
+	}
+	// 旧版简表允许黑名单键有首尾空白，也不添加只有配置的设备。
+	summary := buildVectorLiveSummary(s, now)
+	if len(summary.Devices) != 1 || summary.Devices[0].MAC != found || summary.Devices[0].Status != "blocked" {
+		t.Fatalf("简表兼容性变化 %+v", summary.Devices)
+	}
+	if d := rows[remembered]; d["online"] != false || d["status"] != "blocked" || d["hostname"] != "客厅" ||
+		d["ip"] != "192.0.2.2" || d["ident"] == nil || d["cleanup_has_entry"] != true || d["vpn"] != nil {
+		t.Fatalf("配置补行错误 %+v", d)
+	}
+	if d := rows[named]; d["online"] != false || d["hostname"] != "书房" || d["cleanup_has_entry"] != false {
+		t.Fatalf("仅有备注的设备错误 %+v", d)
+	}
+
+	writeFileT(t, rules, "{")
+	rows = read(false, 3)
+	if rows[found]["status"] != "unknown" || rows[found]["down_mbps"] != nil ||
+		rows[remembered]["status"] != "allowed" || rows[remembered]["cleanup_has_entry"] != false {
+		t.Fatalf("规则损坏后仍在使用旧状态 %+v", rows)
+	}
+	writeFileT(t, names, "{")
+	writeFileT(t, rules, "{}")
+	if d := read(true, 1)[found]; d["hostname"] != "旧备注" || d["status"] != "allowed" {
+		t.Fatalf("备注表不可读时丢失已确认的名称 %+v", d)
+	}
+	if b, err := os.ReadFile(filepath.Join(data, "devices.json")); err != nil || string(b) != body {
+		t.Fatalf("只读合并改写了名册 %s %v", b, err)
 	}
 }

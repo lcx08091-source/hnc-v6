@@ -46,5 +46,35 @@ fi
 # Deleting a missing key must remain a valid no-op.
 sh "$DIR/bin/json_set.sh" tpl_del "$TPL"
 sh "$DIR/bin/hnc_json" validate "$DIR/data/templates.json"
+# 恢复使用的编码器会把部分字符写成 Unicode 转义。比较解码后的键，
+# 同时验证普通中文、代理对、看似转义的名称和数值形式的名称。
+file="$DIR/data/templates.json"
+cat > "$file" <<'JSON'
+{"A\u0026B":1,"Au0026B":2,"\u4e2d\u6587":3,"\ud840\udc00":4,"01":5,"1":6}
+JSON
+get_tpl() { sh "$DIR/bin/hnc_json" get-object-key "$file" "$1"; }
+[ "$(get_tpl 'A&B')" = 1 ] && [ "$(get_tpl 'Au0026B')" = 2 ] || exit 1
+[ "$(get_tpl '中文')" = 3 ] && [ "$(get_tpl '𠀀')" = 4 ] || exit 1
+[ "$(get_tpl 01)" = 5 ] && [ "$(get_tpl 1)" = 6 ] || exit 1
+sh "$DIR/bin/json_set.sh" tpl_del Au0026B
+[ "$(get_tpl 'A&B')" = 1 ]
+if get_tpl Au0026B; then exit 1; else [ "$?" = 3 ]; fi
+sh "$DIR/bin/json_set.sh" tpl_set 'A&B' 1.25 0
+get_tpl 'A&B' | grep -q '"down_mbps":1.25'
+sh "$DIR/bin/json_set.sh" tpl_del 'A&B'
+if get_tpl 'A&B'; then exit 1; else [ "$?" = 3 ]; fi
+[ "$(get_tpl '中文')" = 3 ]
+# 转义跨越读取缓存边界时，仍须只改目标；嵌套字符串内的同名文本保持不变。
+awk 'BEGIN { printf "{\"pad\":\"";for(i=0;i<16369;i++)printf "z";printf "\",\"A\\u0026B\":3,\"Au0026B\":4,\"nested\":{\"A\\u0026B\":9}}\n" }' > "$file"
+[ "$(get_tpl 'A&B')" = 3 ]
+sh "$DIR/bin/json_set.sh" tpl_del 'A&B'
+[ "$(get_tpl Au0026B)" = 4 ]
+[ "$(get_tpl nested)" = '{"A\u0026B":9}' ]
+for op in tpl_set tpl_del; do
+    printf '%s\n' '{"A\u0026B":{},"A&B":{}}' > "$file"
+    cp "$file" "$DIR/original"
+    if sh "$DIR/bin/json_set.sh" "$op" 'A&B' 2 >/dev/null 2>&1; then exit 1; fi
+    cmp "$file" "$DIR/original"
+done
 rm -rf "$DIR"
 echo "test_json_set_templates_hnc_json_bridge: OK"

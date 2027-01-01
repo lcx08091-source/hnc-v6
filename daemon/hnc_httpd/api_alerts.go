@@ -14,6 +14,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
@@ -26,7 +27,11 @@ import (
 func (s *server) apiAlerts(w http.ResponseWriter, r *http.Request) {
 	cfg := alert.NewConfig(s.hncDir)
 
-	list, err := alert.ListRecent(cfg, 100)
+	list, seen, err := alert.ReadRecentWithSeen(cfg, 100)
+	if errors.Is(err, alert.ErrSeenUnavailable) {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": alert.ErrSeenUnavailable.Error()})
+		return
+	}
 	if err != nil {
 		writeJSON(w, http.StatusOK, map[string]interface{}{
 			"ok":         true,
@@ -37,7 +42,6 @@ func (s *server) apiAlerts(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	seen := alert.LoadSeen(cfg)
 	unread := 0
 	for _, a := range list {
 		if _, ok := seen[a.ID]; !ok {
@@ -145,17 +149,23 @@ func actionAlertDismissAll(hncDir string, p map[string]string) actionResp {
 func actionAlertClear(hncDir string, p map[string]string) actionResp {
 	cfg := alert.NewConfig(hncDir)
 	kind := strings.ToLower(strings.TrimSpace(p["kind"]))
+	failed := func(err error) actionResp {
+		if errors.Is(err, alert.ErrClearPartial) {
+			return actionResp{OK: false, Error: alert.ErrClearPartial.Error(), Detail: err.Error(), Status: actionStatusPartial}
+		}
+		return actionResp{OK: false, Error: "write failed", Detail: err.Error()}
+	}
 	if kind != "" && kind != "all" {
 		if kind != "leakguard" {
 			return actionResp{OK: false, Error: "bad params", Detail: "kind must be all|leakguard"}
 		}
 		if err := alert.PurgeLeakGuard(cfg, nil); err != nil {
-			return actionResp{OK: false, Error: "write failed", Detail: err.Error()}
+			return failed(err)
 		}
 		return actionResp{OK: true, Detail: "cleared leakguard alerts"}
 	}
 	if err := alert.Clear(cfg); err != nil {
-		return actionResp{OK: false, Error: "write failed", Detail: err.Error()}
+		return failed(err)
 	}
 	return actionResp{OK: true, Detail: "cleared all alerts"}
 }

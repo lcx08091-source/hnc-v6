@@ -72,6 +72,7 @@
 /* 单测改路径用(test/test_hotspotd_ipc.c); 生产 = 上面的常量 */
 static const char *g_devices_path = DEVICES_JSON;
 static const char *g_refresh_path = REFRESH_FILE;
+static const char *g_pid_path = PID_FILE;
 
 static FILE *g_log    = NULL;
 
@@ -172,25 +173,33 @@ static void nl_process(int fd) {
    UNIX Socket Server（IPC）
 ══════════════════════════════════════════════════════════ */
 
-/* v5.31 T4: touch run/devices.refresh —— Go 写者(看门狗 m4_owner.go)每拍看
- * 它的 mtime, 变了就立刻全量扫一次并写 devices.json。open(O_CREAT) +
- * futimens 更新 mtime; 失败只记日志(「立即扫描」是加速项, 不是正确性
- * 依赖 —— Go 每 30 秒本来就有全量兜底)。
- * v5.33: device_detect.sh scan 自己写这个文件(带 nonce 等回执), 这里只给
- * REFRESH / SIGUSR1 的旧调用方用。 */
-static void touch_refresh_file(void) {
-    int fd = open(g_refresh_path, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+/* 看门狗只接受单链接、至多 128 字节的普通文件，以 nonce 和 mtime
+ * 判断是否有新请求。旧命令只更新时间，不能覆盖 ./bin/device_detect.sh 的 nonce。 */
+static int refresh_marker_valid(const struct stat *st) {
+    return S_ISREG(st->st_mode) && st->st_nlink == 1 && st->st_size <= 128;
+}
+
+static int touch_refresh_file(void) {
+    const int flags = O_WRONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW;
+    int fd = open(g_refresh_path, flags | O_CREAT | O_EXCL, 0644);
+    int created = fd >= 0;
+    if (!created && errno == EEXIST) fd = open(g_refresh_path, flags);
     if (fd < 0) {
-        hlog("WARN: cannot touch %s: %s", g_refresh_path, strerror(errno));
-        return;
+        hlog("WARN: cannot open %s: %s", g_refresh_path, strerror(errno));
+        return -1;
     }
-    struct timespec ts[2];
-    clock_gettime(CLOCK_REALTIME, &ts[0]);
-    ts[1] = ts[0];
-    if (futimens(fd, ts) != 0) {
-        hlog("WARN: futimens %s: %s", g_refresh_path, strerror(errno));
+    struct stat before, after;
+    int ok = fstat(fd, &before) == 0 && refresh_marker_valid(&before) &&
+             (created || futimens(fd, NULL) == 0) &&
+             lstat(g_refresh_path, &after) == 0 && refresh_marker_valid(&after) &&
+             after.st_dev == before.st_dev && after.st_ino == before.st_ino &&
+             (created || after.st_mtim.tv_sec != before.st_mtim.tv_sec ||
+                         after.st_mtim.tv_nsec != before.st_mtim.tv_nsec);
+    if (close(fd) != 0 || !ok) {
+        hlog("WARN: cannot confirm refresh request at %s", g_refresh_path);
+        return -1;
     }
-    close(fd);
+    return 0;
 }
 
 /* STATUS 的 devices:N 从 devices.json 数 —— 不解析 JSON(那是 Go 写者的文件),
@@ -338,8 +347,8 @@ static void handle_client(int cfd) {
             fclose(f);
         }
     } else if (strcmp(req, "REFRESH") == 0) {
-        touch_refresh_file();
-        (void)send_all_deadline(cfd, "OK:queued\n", 10, tot_deadline_ms);
+        const char *reply = touch_refresh_file() == 0 ? "OK:queued\n" : "ERR:refresh failed\n";
+        (void)send_all_deadline(cfd, reply, strlen(reply), tot_deadline_ms);
     } else if (strcmp(req, "STATUS") == 0) {
         char resp[128];
         snprintf(resp, sizeof(resp), "running:1 devices:%d pid:%d\n",
@@ -395,9 +404,9 @@ static void handle_client(int cfd) {
 }
 
 /* ══════════════════════════════════════════════════════════
- * 以下只给生产 main 用(打开 socket / 信号 / PID 文件 / main)。
+ * 生产 main 打开 socket 并安装信号处理函数。
  * 单测(#define HNC_TEST_MODE 后 #include 本文件, 见 test/test_hotspotd_ipc.c)
- * 自带 main, 只测上面的 nl_process / handle_client / count_devices_in_file_at。
+ * 自带 main，在临时目录测试 IPC 及 PID 登记。
  * ══════════════════════════════════════════════════════════ */
 #ifndef HNC_TEST_MODE
 
@@ -476,59 +485,84 @@ static int unix_server_open(void) {
 ══════════════════════════════════════════════════════════ */
 static void sig_usr1(int s) { (void)s; g_need_refresh = 1; }
 static void sig_term(int s) { (void)s; g_running      = 0; }
+#endif /* HNC_TEST_MODE */
 
 /* ══════════════════════════════════════════════════════════
    PID 文件 (flock + st_dev/st_ino 一致性校验防 unlink 孤岛双实例)
 ══════════════════════════════════════════════════════════ */
 static int g_pid_lock_fd = -1;
 
+enum { PID_BUSY = -1, PID_ERROR = -2 };
+
+static int pid_current(int fd) {
+    struct stat held, path;
+    return fstat(fd, &held) == 0 && S_ISREG(held.st_mode) && held.st_nlink == 1 &&
+           stat(g_pid_path, &path) == 0 && held.st_dev == path.st_dev && held.st_ino == path.st_ino;
+}
+
+/* 重试期间始终在原描述符上持锁。中断或写失败时重新截断再登记，
+ * 短写只补齐剩余部分。读回含换行的完整内容才准许进入服务。 */
+static int register_pid(int fd) {
+    char buf[32], actual[32];
+    int n = snprintf(buf, sizeof(buf), "%d\n", (int)getpid());
+    if (n <= 0 || (size_t)n >= sizeof(buf)) return -1;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        if (ftruncate(fd, 0) != 0 || lseek(fd, 0, SEEK_SET) != 0) continue;
+        size_t off = 0;
+        while (off < (size_t)n) {
+            ssize_t wrote = write(fd, buf + off, (size_t)n - off);
+            if (wrote <= 0) break;
+            off += (size_t)wrote;
+        }
+        if (off == (size_t)n && pread(fd, actual, sizeof(actual), 0) == n &&
+            memcmp(actual, buf, (size_t)n) == 0) return 0;
+    }
+    return -1;
+}
+
 static int write_pid(void) {
     for (int attempt = 0; attempt < 4; attempt++) {
-        int fd = open(PID_FILE, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+        int fd = open(g_pid_path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0644);
         if (fd < 0) {
             hlog("ERROR: cannot open PID file: %s", strerror(errno));
-            return -1;
+            return PID_ERROR;
         }
         if (flock(fd, LOCK_EX | LOCK_NB) < 0) {
+            int busy = errno == EWOULDBLOCK;
+            hlog("ERROR: PID flock: %s", strerror(errno));
             close(fd);
-            hlog("ERROR: another hotspotd instance holds PID flock, exiting");
-            return -1;
+            return busy ? PID_BUSY : PID_ERROR;
         }
-        struct stat st_fd, st_path;
-        if (fstat(fd, &st_fd) != 0 || stat(PID_FILE, &st_path) != 0 ||
-            st_fd.st_dev != st_path.st_dev || st_fd.st_ino != st_path.st_ino) {
+        if (!pid_current(fd)) {
             close(fd);
-            continue; /* 并发旧实例刚 unlink 了该孤岛 inode, 重试打开当前路径 */
+            continue; /* 并发旧实例刚移走锁文件，重试打开当前路径 */
         }
-        if (ftruncate(fd, 0) == 0) {
-            (void)lseek(fd, 0, SEEK_SET);
-            char buf[32];
-            int n = snprintf(buf, sizeof(buf), "%d\n", (int)getpid());
-            if (n <= 0 || write(fd, buf, (size_t)n) != n) {
-                hlog("WARN: write PID file short/failed: %s", strerror(errno));
-            }
+        if (register_pid(fd) != 0) {
+            hlog("ERROR: cannot register PID in %s", g_pid_path);
+            if (pid_current(fd)) unlink(g_pid_path);
+            close(fd);
+            return PID_ERROR;
+        }
+        if (!pid_current(fd)) {
+            close(fd);
+            continue;
         }
         g_pid_lock_fd = fd; /* 随进程生命周期保持打开 */
         return 0;
     }
-    hlog("ERROR: failed to acquire stable inode lock on %s", PID_FILE);
-    return -1;
+    hlog("ERROR: failed to acquire stable inode lock on %s", g_pid_path);
+    return PID_ERROR;
 }
 
 static void cleanup_pid(void) {
     if (g_pid_lock_fd >= 0) {
-        struct stat st_fd, st_path;
-        if (fstat(g_pid_lock_fd, &st_fd) == 0 &&
-            stat(PID_FILE, &st_path) == 0 &&
-            st_fd.st_dev == st_path.st_dev &&
-            st_fd.st_ino == st_path.st_ino) {
-            unlink(PID_FILE);
-        }
+        if (pid_current(g_pid_lock_fd)) unlink(g_pid_path);
         close(g_pid_lock_fd);
         g_pid_lock_fd = -1;
     }
 }
 
+#ifndef HNC_TEST_MODE
 
 /* ══════════════════════════════════════════════════════════
  * v5.0.0-beta.4 hotfix3: SIGSEGV / SIGBUS / SIGABRT handler
@@ -633,9 +667,10 @@ int main(int argc, char *argv[]) {
     if (g_log) fcntl(fileno(g_log), F_SETFD, FD_CLOEXEC);
 
     /* PID 文件: 若别的实例还活着则直接干净退出, 跳过 cleanup */
-    if (write_pid() < 0) {
+    int pid_rc = write_pid();
+    if (pid_rc < 0) {
         if (g_log) fclose(g_log);
-        return 0;
+        return pid_rc == PID_BUSY ? 0 : 1;
     }
 
     harden_daemon_process();
@@ -699,7 +734,7 @@ int main(int argc, char *argv[]) {
 
         if (g_need_refresh) {
             g_need_refresh = 0;
-            touch_refresh_file();
+            (void)touch_refresh_file();
         }
 
         struct pollfd pfds[2];

@@ -13,7 +13,11 @@ import (
 // 规则中的 ip 只是历史记录。首次建表前的显式目标可以来自已确认的调用者；
 // 一旦有实时清单，连目标设备也必须按本次在线归属重查。
 func currentFirewallAddresses(dir, iface, target, explicit string) (map[string]string, error) {
-	live, err := readLimitLiveDevices(dir, iface, time.Now())
+	return firewallAddressesForPorts(dir, []string{iface}, iface, target, explicit)
+}
+
+func firewallAddressesForPorts(dir string, ports []string, iface, target, explicit string) (map[string]string, error) {
+	live, err := readLimitLiveDevicesForPorts(dir, ports, time.Now())
 	out := make(map[string]string, len(live))
 	if os.IsNotExist(err) {
 		if target != "" && validLimitDeviceIPv4(explicit) {
@@ -29,7 +33,7 @@ func currentFirewallAddresses(dir, iface, target, explicit string) (map[string]s
 			out[mac] = d.IP
 		}
 	}
-	if explicit != "" && out[target] != explicit {
+	if explicit != "" && (out[target] != explicit || live[target].Iface != "" && live[target].Iface != iface) {
 		return nil, fmt.Errorf("设备 %s 的地址归属已改变", target)
 	}
 	return out, nil

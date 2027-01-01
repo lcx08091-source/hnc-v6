@@ -90,6 +90,30 @@ stats620_wait() {
     return 1
 }
 
+test_start "旧 awk 识别设备、跨闰日归档并保留有效上下行"
+stats620_seed
+# 在具备传统模式的构建机上执行不支持区间重复符的 awk，其余平台运行原生命令。
+if command -v mawk >/dev/null 2>&1 && mawk -Wtraditional 'BEGIN { exit ("ab" ~ /^a{1}b$/) }' 2>/dev/null; then
+    ln -s "$(command -v mawk)" "$st/tools/mawk"
+    echo 'awk() { command mawk -Wtraditional "$@"; }' >> "$st/hooks"
+fi
+echo 'export HNC_CLOCK_UPTIME=$((HNC_CLOCK_NOW - 1835380000))' >> "$st/hooks"
+STATS620_AT=1835394900
+if stats620_call sample && grep -Fq '"rx":41,"tx":14' "$raw" &&
+    echo '192.0.2.5 165 35' > "$st/in" && STATS620_AT=1835395190 && stats620_call sample &&
+    STATS620_AT=1835395210 && stats620_call sample &&
+    grep -Fq '"date":"2028-02-28","mac":"aa:bb:cc:dd:ee:05","rx":124,"tx":21' "$daily" &&
+    grep -qx 2028-02-29 "$marker"; then test_pass
+else test_fail "传统 awk 未正确采样或归档 $(cat "$st/sample.out" "$daily" 2>/dev/null)"; fi
+
+for bad in 'aa:bb:cc:d:eee:05 192.0.2.5' 'aa:bb:cc:dd:ee:05 192.0000.2.5' 'aa:bb:cc:dd:ee:05 192.0.2.256'; do
+    test_start "设备地址不合法时不得采错归属 ($bad)"
+    stats620_seed
+    echo "$bad wlan2" > "$st/run/devices.flat"
+    if stats620_rejected sample && [ ! -s "$raw" ] && [ ! -e "$marker" ]; then test_pass
+    else test_fail "无效地址被接受"; fi
+done
+
 for problem in exit partial format; do
     test_start "统计读端失败不得提交部分样本或推进跨日标志 ($problem)"
     stats620_seed
@@ -107,7 +131,7 @@ for problem in exit partial format; do
     else test_fail "返回码 $sr，读失败被视为有效采样"; fi
 done
 
-for item in sample:data/stats_raw.jsonl sample:run/stats_last_date sample:run/stats_raw.lock \
+for item in sample:data/stats_raw.jsonl sample:run/stats_last_date sample:run/stats_last_date.start sample:run/stats_raw.lock \
     sample:run/devices.flat sample:data/clock_hwm sample:run/clock.stats_sample sample:logs/stats.log \
     rollup:data/stats_raw.jsonl rollup:data/stats_daily.jsonl rollup:data/devices.json \
     rollup:data/device_names.json rollup:run/stats_raw.lock; do
@@ -470,7 +494,7 @@ for ending in complete partial; do
     printf '%s' "$tail_row" > "$raw"
     if stats620_call sample && [ "$(wc -l < "$raw")" = 2 ] &&
         [ "$(head -n 1 "$raw")" = "$tail_row" ] &&
-        tail -n 1 "$raw" | grep -Eq '^\{"ts":[0-9]+,"mac":"aa:bb:cc:dd:ee:05","rx":41,"tx":14\}$'; then test_pass
+        tail -n 1 "$raw" | grep -Eq '^\{"ts":[0-9]+,"counter_source":"192[.]0[.]2[.]5@wlan2@-","mac":"aa:bb:cc:dd:ee:05","rx":41,"tx":14\}$'; then test_pass
     else test_fail "旧记录或新样本被拼接污染"; fi
 done
 
@@ -807,6 +831,38 @@ for parser in native epoch; do
     done
 done
 
+test_start "旧 Toybox 返回成功但按 UTC 解读上海时间时，按秒格式重试并核对闰日"
+stats620_seed
+STATS620_TZ=Asia/Shanghai
+STATS620_AT=1835452920
+STATS620_RETAIN=96
+STATS620_DAYS=90
+stats620_add_row 1835366399 100 1
+stats620_add_row 1835366400 125 2
+stats620_add_row 1835452799 300 7
+stats620_add_row 1835452800 700 8
+cat >> "$st/hooks" <<'DATE_SHIM'
+date() {
+    case "$1" in
+        -d) case "$2" in
+                @*) command date -d "@$((${2#@}-28800))" "$3" ;;
+                *) return 1 ;;
+            esac ;;
+        -D) [ "$2" = '%s' ] && [ "$3" = -d ] || return 1
+            command date -d "@$4" "$5" ;;
+        *) command date "$@" ;;
+    esac
+}
+DATE_SHIM
+if stats620_call rollup 2028-02-29 &&
+    grep -Fq '"date":"2028-02-29"' "$daily" && grep -Fq '"rx":200,"tx":6' "$daily" &&
+    TZ="$STATS620_TZ" HNC_DIR="$st" "$HNC_TEST_SH" -c '
+        . "$HNC_DIR/hooks"; . "$HNC_DIR/bin/hnc_clock.sh"
+        [ "$(_hnc_clock_day 1835366399)" = 20280228 ] &&
+        [ "$(_hnc_clock_day 1835366400)" = 20280229 ]'
+then test_pass
+else test_fail "确认日期和秒值时未尝试可用的第二种日期格式"; fi
+
 test_start "当地 00 点被跳过，重启后仍能找回上一日的最后半小时"
 stats620_seed
 stats620_epoch_only
@@ -1074,3 +1130,287 @@ if stats620_call rollup "$mid" && stats620_log_done &&
     [ "$(stat -c %s "$st/logs/oversize")" = 33554433 ] &&
     [ ! -e "$st/data/.hnc-stats-logs/$(TZ=UTC0 date +%Y%m%d)" ]; then test_pass
 else test_fail "超大日志未得到保护"; fi
+# 同一虚拟墙钟与开机时间同步前进，时区另行切换。
+stats_local_at() {
+    STATS620_AT=$((1786147200+$1))
+    export HNC_CLOCK_UPTIME=$(($1+3600))
+    shift
+    stats620_call "$@"
+}
+
+STATS620_BACKUPS=0
+test_start "向西换区跨回前一天继续采集，走到次日只结算一次"
+stats620_seed
+STATS620_TZ=Etc/GMT-1
+if stats_local_at 83100 sample && grep -qx '2026-08-09' "$marker" &&
+    STATS620_TZ=UTC0 && echo '192.0.2.5 65 17' > "$st/in" && stats_local_at 83400 sample &&
+    grep -qx '2026-08-08' "$marker" && echo '192.0.2.5 85 21' > "$st/in" && stats_local_at 86100 sample &&
+    stats_local_at 86400 sample && stats_local_at 86700 sample && [ "$(wc -l < "$raw")" -eq 5 ] &&
+    grep -qx '2026-08-09' "$marker" && [ "$(wc -l < "$daily")" -eq 1 ] &&
+    grep -Fq '"date":"2026-08-08","mac":"aa:bb:cc:dd:ee:05","rx":44,"tx":7' "$daily"; then test_pass
+else test_fail "日期回退后断采或重复归档"; fi
+
+test_start "手工归档不能提前封存未结束的日期"
+stats620_seed
+if echo '192.0.2.5 0 0' > "$st/in" && stats_local_at 0 sample &&
+    echo '192.0.2.5 120 0' > "$st/in" && stats_local_at 3600 sample &&
+    ! stats_local_at 7200 rollup 2026-08-08 && [ ! -s "$daily" ] &&
+    echo '192.0.2.5 820 0' > "$st/in" && stats_local_at 72000 sample &&
+    stats_local_at 86400 sample && stats_local_at 86400 rollup 2026-08-08 &&
+    [ "$(wc -l < "$daily")" -eq 1 ] && grep -Fq '"rx":820,"tx":0' "$daily"; then test_pass
+else test_fail "当日流量被提前定稿或午夜后丢失"; fi
+
+for gap in baseline device middle; do
+    test_start "手工重算缺少原始覆盖时保留全部日表 ($gap)"
+    stats620_seed
+    cat > "$raw" <<'ROWS'
+{"ts":1786147190,"mac":"aa:bb:cc:dd:ee:05","rx":0,"tx":0}
+{"ts":1786147200,"mac":"aa:bb:cc:dd:ee:05","rx":100,"tx":0}
+{"ts":1786147300,"mac":"aa:bb:cc:dd:ee:05","rx":200,"tx":0}
+{"ts":1786147400,"mac":"aa:bb:cc:dd:ee:05","rx":300,"tx":0}
+{"ts":1786147200,"mac":"aa:bb:cc:dd:ee:06","rx":0,"tx":0}
+{"ts":1786147300,"mac":"aa:bb:cc:dd:ee:06","rx":700,"tx":0}
+ROWS
+    case "$gap" in baseline) cutrows=1d ;; device) cutrows=5,6d ;; middle) cutrows=3d ;; esac
+    if stats_local_at 86400 rollup 2026-08-08 && cp "$daily" "$st/committed" &&
+        stats_local_at 86400 rollup 2026-08-08 && cmp -s "$daily" "$st/committed" &&
+        grep -Fq '"rx":300,"tx":0' "$daily" && grep -Fq '"rx":700,"tx":0' "$daily" &&
+        sed "$cutrows" "$raw" > "$st/reduced" && cp "$st/reduced" "$raw" &&
+        ! stats_local_at 86500 rollup 2026-08-08 && cmp -s "$raw" "$st/reduced" &&
+        cmp -s "$daily" "$st/committed"; then test_pass
+    else test_fail "不完整样本未被识别或覆盖了原表"; fi
+done
+unset HNC_CLOCK_UPTIME
+
+test_start "首笔非零只记起点，按设备区分无基线、零起点和跨日计量"
+stats620_seed
+# 曾在更早日期出现过的设备，当前没有可用基线时也应标明起点。
+echo '{"raw_start":1785542400,"raw_end":1785542700,"raw_points":2,"date":"2026-08-01","mac":"aa:bb:cc:dd:ee:08","rx":1,"tx":2}' > "$daily"
+cat > "$raw" <<'ROWS'
+{"ts":1786147199,"mac":"aa:bb:cc:dd:ee:06","rx":15,"tx":6}
+{"ts":1786147220,"mac":"aa:bb:cc:dd:ee:05","rx":50,"tx":23}
+{"ts":1786147200,"mac":"aa:bb:cc:dd:ee:05","rx":0,"tx":7}
+{"ts":1786147200,"mac":"aa:bb:cc:dd:ee:06","rx":30,"tx":8}
+{"ts":1786147200,"mac":"aa:bb:cc:dd:ee:07","rx":0,"tx":0}
+{"ts":1786147200,"mac":"aa:bb:cc:dd:ee:08","rx":2,"tx":0}
+ROWS
+if stats_local_at 86400 rollup 2026-08-08 &&
+    [ "$(grep -c '"counter_unverified":true' "$daily")" = 2 ] && ! grep -q '"partial":true' "$daily" &&
+    grep 'ee:05","rx":50,"tx":16,' "$daily" | grep -q '"counter_unverified":true' &&
+    grep 'ee:08","rx":0,"tx":0,' "$daily" | grep '"sampled":false' | grep -q '"counter_unverified":true' &&
+    grep -q 'ee:06","rx":15,"tx":2,' "$daily" && grep 'ee:07' "$daily" | grep -q '"sampled":false'; then test_pass
+else test_fail "未区分起点与实测增量 $(cat "$daily")"; fi
+
+test_start "自动接续已提交日表只累计新差值，保留旧起点提示"
+stats620_seed
+: > "$st/in"
+echo 2026-08-08 > "$marker"
+echo '{"raw_start":1786147200,"raw_end":1786147210,"raw_points":2,"date":"2026-08-08","mac":"aa:bb:cc:dd:ee:05","rx":10,"tx":5,"counter_unverified":true}' > "$daily"
+stats620_add_row 1786147210 20 7
+stats620_add_row 1786147220 23 12
+if stats_local_at 86400 sample && [ "$(wc -l < "$daily")" = 1 ] &&
+    grep -q '"rx":13,"tx":10,' "$daily" && grep -q '"counter_unverified":true' "$daily" &&
+    cp "$daily" "$st/committed" && echo 2026-08-08 > "$marker" &&
+    stats_local_at 86700 sample && cmp -s "$st/committed" "$daily"; then test_pass
+else test_fail "续写后原提示或已计量字节不一致 $(cat "$daily")"; fi
+
+test_start "同日小幅回拨不追加倒序读数，时间追上后按上次可信样本续算"
+stats620_seed
+echo '192.0.2.5 10 10' > "$st/in"
+if stats_local_at 1800 sample && echo '192.0.2.5 100 90' > "$st/in" && stats_local_at 2100 sample &&
+    echo '192.0.2.5 120 110' > "$st/in" && STATS620_AT=1786149240 &&
+    export HNC_CLOCK_UPTIME=5760 && stats620_call sample &&
+    echo '192.0.2.5 180 150' > "$st/in" && STATS620_AT=1786149600 &&
+    export HNC_CLOCK_UPTIME=6120 && stats620_call sample && STATS620_AT=1786233600 &&
+    export HNC_CLOCK_UPTIME=90120 && stats620_call sample && grep -q '"rx":170,"tx":140,' "$daily" && [ "$(wc -l < "$raw")" -eq 4 ]; then test_pass
+else test_fail "回拨使同一段用量被多次累计 $(cat "$daily")"; fi
+unset HNC_CLOCK_UPTIME
+
+test_start "按族求差保留另一族增长，下降方向不能重复计入旧地址的存量"
+stats620_seed
+cat > "$raw" <<'ROWS'
+{"ts":1786147199,"mac":"aa:bb:cc:dd:ee:05","rx":120,"tx":150,"stats_families":[100,90,20,60]}
+{"ts":1786147210,"mac":"aa:bb:cc:dd:ee:05","rx":190,"tx":120,"stats_families":[10,100,180,20]}
+{"ts":1786147220,"mac":"aa:bb:cc:dd:ee:05","rx":90,"tx":155,"stats_families":[30,120,60,35]}
+ROWS
+if stats_local_at 86400 rollup 2026-08-08 && grep -q '"rx":180,"tx":45,' "$daily" &&
+    grep -q '"partial":true' "$daily" && ! grep -q 'counter_unverified' "$daily"; then test_pass
+else test_fail "分族回退污染其他方向，或把退役旧量当作新流量 $(cat "$daily")"; fi
+
+test_start "按族结转跨多次复位，乱序和重复行不能重复计入"
+stats620_seed
+cat > "$raw" <<'ROWS'
+{"ts":1786147200,"mac":"aa:bb:cc:dd:ee:05","rx":120,"tx":150,"stats_families":[100,90,20,60],"stats_carry":[0,0,0,0]}
+{"ts":1786147220,"mac":"aa:bb:cc:dd:ee:05","rx":90,"tx":155,"stats_families":[30,120,60,35],"stats_carry":[100,0,180,60]}
+{"ts":1786147210,"mac":"aa:bb:cc:dd:ee:05","rx":190,"tx":120,"stats_families":[10,100,180,20],"stats_carry":[100,0,0,60]}
+{"ts":1786147210,"mac":"AA:BB:CC:DD:EE:05","rx":190,"tx":120,"stats_families":[10, 100, 180, 20],"stats_carry":[100,0,0,60]}
+ROWS
+if stats_local_at 86400 rollup 2026-08-08 && grep -q '"rx":250,"tx":65,' "$daily" &&
+    grep -q '"counter_unverified":true' "$daily" && ! grep -q 'partial' "$daily" &&
+    cp "$daily" "$st/committed" && stats_local_at 86401 rollup 2026-08-08 &&
+    cmp -s "$st/committed" "$daily"; then test_pass
+else test_fail "同源实测结转被遗漏或重复累计 $(cat "$daily")"; fi
+
+test_start "旧合计与分族切换不重复补扣，单地址复位时结转只计入已确认差值"
+stats620_seed
+cat > "$raw" <<'ROWS'
+{"ts":1786147200,"mac":"aa:bb:cc:dd:ee:05","rx":20,"tx":5}
+{"ts":1786147210,"mac":"aa:bb:cc:dd:ee:05","rx":100,"tx":10,"stats_families":[0,10,100,0],"stats_carry":[0,0,70,0]}
+{"ts":1786147220,"mac":"aa:bb:cc:dd:ee:05","rx":120,"tx":12,"stats_families":[0,12,120,0]}
+{"ts":1786147230,"mac":"aa:bb:cc:dd:ee:05","rx":130,"tx":13,"stats_families":[0,13,130,0],"stats_carry":[0,0,70,0]}
+{"ts":1786147240,"mac":"aa:bb:cc:dd:ee:05","rx":105,"tx":14,"stats_families":[0,14,105,0],"stats_carry":[0,0,100,0]}
+ROWS
+if stats_local_at 86400 rollup 2026-08-08 && grep -q '"rx":115,"tx":9,' "$daily" &&
+    ! grep -q 'partial' "$daily"; then test_pass
+else test_fail "来源切换或单地址结转差值不对 $(cat "$daily")"; fi
+
+test_start "大整数分族和结转精确到单字节，结转倒退仅截断对应方向"
+stats620_seed
+cat > "$raw" <<'ROWS'
+{"ts":1786147199,"mac":"aa:bb:cc:dd:ee:05","rx":9007199254740994,"tx":40,"stats_families":[1,20,9007199254740993,20],"stats_carry":[0,0,9007199254740992,99]}
+{"ts":1786147200,"mac":"aa:bb:cc:dd:ee:05","rx":9007199254740994,"tx":90,"stats_families":[2,30,9007199254740992,60],"stats_carry":[0,0,9007199254740994,95]}
+ROWS
+if stats_local_at 86400 rollup 2026-08-08 && grep -q '"rx":2,"tx":10,' "$daily" &&
+    grep -q '"partial":true' "$daily"; then test_pass
+else test_fail "分族计数精度不足或未识别结转倒退 $(cat "$daily")"; fi
+
+test_start "同秒合计相同而分族不同，不能任取一份差分"
+stats620_seed
+cat > "$raw" <<'ROWS'
+{"ts":1786147199,"mac":"aa:bb:cc:dd:ee:05","rx":10,"tx":1,"stats_families":[1,0,9,1]}
+{"ts":1786147200,"mac":"aa:bb:cc:dd:ee:05","rx":20,"tx":2,"stats_families":[5,0,15,2]}
+{"ts":1786147200,"mac":"aa:bb:cc:dd:ee:05","rx":20,"tx":2,"stats_families":[6,0,14,2]}
+{"ts":1786147220,"mac":"aa:bb:cc:dd:ee:05","rx":25,"tx":4,"stats_families":[8,0,17,4]}
+ROWS
+if stats_local_at 86400 rollup 2026-08-08 && grep -q '"rx":0,"tx":0,' "$daily" &&
+    grep -q '"sampled":false,"partial":true' "$daily" && ! grep -q 'counter_unverified' "$daily"; then test_pass
+else test_fail "同秒分族冲突未切断差值 $(cat "$daily")"; fi
+
+for field in '"stats_families":[0,1,2]' '"stats_families":[1,1,2,3]' '"stats_families":[0,-1,2,5]' \
+    '"stats_families":[0,0,2,4],"stats_carry":[1,2,3,null]' '"stats_carry":[1,2,3,4]' \
+    '"Stats_families":[0,0,2,4]' '"Counter_unverified":true' '"counter_unverified":"yes"'; do
+    test_start "原始分族或起点标记错误，不能改写或裁剪原件 ($field)"
+    stats620_seed
+    printf '{"ts":1786147200,"mac":"aa:bb:cc:dd:ee:05","rx":2,"tx":4,%s}\n' "$field" > "$raw"
+    cp "$raw" "$st/invalid"
+    STATS620_RETAIN=1
+    if ! stats_local_at 86400 rollup 2026-08-08 && cmp -s "$st/invalid" "$raw" &&
+        [ ! -s "$daily" ]; then test_pass
+    else test_fail "坏行被当作有效采样或丢失"; fi
+done
+unset HNC_CLOCK_UPTIME
+
+test_start "直接读取九列计数，退役量已在 IPv6 内，采样至日表一致"
+stats620_seed
+if echo '192.0.2.5 120 150 100 90 20 60 10 5' > "$st/in" && stats_local_at 60 sample &&
+    echo '192.0.2.5 190 120 10 100 180 20 10 5' > "$st/in" && stats_local_at 360 sample &&
+    echo '192.0.2.5 90 155 30 120 60 35 10 5' > "$st/in" && stats_local_at 660 sample &&
+    grep -Fq '"stats_families":[10,100,180,20]' "$raw" && ! grep -q '"stats_carry"' "$raw" &&
+    : > "$st/in" && stats_local_at 86400 sample && grep -q '"rx":180,"tx":45,' "$daily" &&
+    grep -q '"partial":true' "$daily" && grep -q '"counter_unverified":true' "$daily"; then test_pass
+else test_fail "九列计量不一致 $(cat "$raw" "$daily" 2>/dev/null)"; fi
+
+for counters in '120 150 100 90 20 60 21 5' '120 150 100 90 20 60 0 61' \
+    '120 150 100 90 21 60 0 0' '120 150 100 90 20 60 0' '120 150 100 90 20 60 -1 0'; do
+    test_start "分族与合计或退休量冲突，拒绝发布 ($counters)"
+    stats620_seed
+    echo "192.0.2.5 $counters" > "$st/in"
+    if ! stats_local_at 60 sample && [ ! -s "$raw" ] && [ ! -e "$marker" ]; then test_pass
+    else test_fail "损坏计数被交给日表"; fi
+done
+
+test_start "看门狗同源实测保留原始秒和完整结转，不能拼接较新的内核读数"
+stats620_seed
+echo '192.0.2.5 1000 1000 990 990 10 10 0 0' > "$st/in"
+echo '{"aa:bb:cc:dd:ee:05":{"ip":"192.0.2.5","iface":"wlan2","stats_binding":"one","rx_bytes":120,"tx_bytes":150,"stats_families":[100,90,20,60]}}' > "$st/data/devices.json"
+if touch -d @1786147259 "$st/data/devices.json" && stats_local_at 60 sample &&
+    grep -Fq '"ts":1786147259,' "$raw" && grep -Fq '"stats_carry":[0,0,0,0]' "$raw" &&
+    grep -Fq '"rx":120,"tx":150' "$raw" &&
+    echo '{"aa:bb:cc:dd:ee:05":{"ip":"192.0.2.5","iface":"wlan2","stats_binding":"one","rx_bytes":90,"tx_bytes":155,"stats_families":[30,120,60,35],"stats_carry":[100,0,180,60],"stats_at_ms":1786147558123}}' > "$st/data/devices.json" &&
+    touch -d @1786147559 "$st/data/devices.json" && stats_local_at 360 sample &&
+    grep -Fq '"ts":1786147558,' "$raw" && grep -Fq '"stats_carry":[100,0,180,60]' "$raw" &&
+    : > "$st/in" && stats_local_at 86400 sample && grep -q '"rx":250,"tx":65,' "$daily" &&
+    ! grep -q 'partial' "$daily"; then test_pass
+else test_fail "新内核读数和设备旧结转混用 $(cat "$raw" "$daily" 2>/dev/null)"; fi
+
+for mode in midnight cached stale future unbound; do
+    test_start "不可复用的看门狗观测使用本次实测且不继承旧结转 ($mode)"
+    stats620_seed
+    binding='"stats_binding":"one",'
+    extra=''
+    at=1786147259
+    sample_at=60
+    case "$mode" in
+        midnight) at=1786147199; sample_at=1 ;;
+        cached) extra='"stats_cached":true,' ;;
+        stale) extra='"stats_at_ms":1786147220000,' ;;
+        future) extra='"stats_at_ms":1786147261000,' ;;
+        unbound) binding='' ;;
+    esac
+    printf '{"aa:bb:cc:dd:ee:05":{"ip":"192.0.2.5",%s%s"rx_bytes":120,"tx_bytes":150,"stats_families":[100,90,20,60],"stats_carry":[100,0,5,7]}}\n' "$binding" "$extra" > "$st/data/devices.json"
+    echo '192.0.2.5 123 154 103 90 20 64 0 0' > "$st/in"
+    if touch -d "@$at" "$st/data/devices.json" && stats_local_at "$sample_at" sample &&
+        grep -Fq "\"ts\":$((1786147200+sample_at))," "$raw" &&
+        grep -Fq '"stats_families":[103,90,20,64]' "$raw" && ! grep -q 'stats_carry' "$raw" &&
+        grep -q '"rx":123,"tx":154' "$raw"; then test_pass
+    else test_fail "使用了错误的快照或时间戳 $(cat "$raw" 2>/dev/null)"; fi
+done
+unset HNC_CLOCK_UPTIME
+
+test_start "时钟前调保留旧对时记录后又回拨，已落盘的较新时间不能被倒序覆盖"
+stats620_seed
+echo '192.0.2.5 10 10' > "$st/in"
+if stats_local_at 1800 sample && echo '192.0.2.5 100 90' > "$st/in" &&
+    STATS620_AT=1786149400 && export HNC_CLOCK_UPTIME=5700 && stats620_call sample &&
+    echo '192.0.2.5 120 110' > "$st/in" && stats_local_at 2160 sample &&
+    echo '192.0.2.5 180 150' > "$st/in" && stats_local_at 2400 sample &&
+    stats_local_at 86400 sample && grep -q '"rx":170,"tx":140,' "$daily" &&
+    [ "$(wc -l < "$raw")" -eq 4 ]; then test_pass
+else test_fail "对时记录未推进导致重复计量 $(cat "$daily" 2>/dev/null)"; fi
+unset HNC_CLOCK_UPTIME
+
+for missing in same_day next_day earlier_target; do
+    test_start "已归档末点缺失，只累加后续独立区间，不能漏计或跨日重计 ($missing)"
+    stats620_seed
+    : > "$st/in"
+    start_day=2026-08-08
+    [ "$missing" != earlier_target ] || start_day=2026-08-09
+    echo "$start_day" > "$marker"
+    echo '{"raw_start":1786147200,"raw_end":1786147210,"raw_points":2,"date":"2026-08-08","mac":"aa:bb:cc:dd:ee:05","rx":10,"tx":5,"counter_unverified":true}' > "$daily"
+    stats620_add_row 1786147200 10 2
+    if [ "$missing" = same_day ]; then
+        stats620_add_row 1786147220 25 11
+        stats620_add_row 1786147230 28 19
+        expected='"rx":13,"tx":13,'
+        rows=1
+    else
+        stats620_add_row 1786233620 25 11
+        stats620_add_row 1786233630 28 19
+        expected='"rx":3,"tx":8,'
+        rows=2
+    fi
+    if stats_local_at 172800 sample && [ "$(wc -l < "$daily")" = "$rows" ] &&
+        grep -F "$expected" "$daily" | grep -q '"partial":true' &&
+        [ "$(grep -c '"counter_unverified":true' "$daily")" = 1 ] &&
+        cp "$daily" "$st/committed" && echo "$start_day" > "$marker" &&
+        stats_local_at 172900 sample && cmp -s "$st/committed" "$daily"; then test_pass
+    else test_fail "缺少已提交末点时未准确标记或重放后总量变化 $(cat "$daily")"; fi
+done
+unset HNC_CLOCK_UPTIME
+
+test_start "向东换区使旧日表末点落入新日期，已计区间不能再计"
+stats620_seed
+: > "$st/in"
+echo 2026-08-09 > "$marker"
+echo '{"raw_start":1786233500,"raw_end":1786233900,"raw_points":3,"date":"2026-08-08","mac":"aa:bb:cc:dd:ee:05","rx":40,"tx":10}' > "$daily"
+stats620_add_row 1786233500 10 2
+stats620_add_row 1786233600 30 7
+stats620_add_row 1786233900 50 12
+stats620_add_row 1786234200 62 15
+if stats_local_at 172800 sample && [ "$(wc -l < "$daily")" = 2 ] &&
+    grep '2026-08-09' "$daily" | grep -q '"rx":12,"tx":3,' &&
+    ! grep -Eq 'partial|counter_unverified' "$daily" &&
+    cp "$daily" "$st/committed" && stats_local_at 172900 rollup 2026-08-09 &&
+    cmp -s "$st/committed" "$daily"; then test_pass
+else test_fail "换区后重复计入已封存区间 $(cat "$daily")"; fi
+unset HNC_CLOCK_UPTIME

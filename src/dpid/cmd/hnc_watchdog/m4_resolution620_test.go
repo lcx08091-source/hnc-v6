@@ -118,3 +118,82 @@ func TestM4Resolution620ManualWinsDuringLookup(t *testing.T) {
 		t.Errorf("过时的名字写入缓存 %s %v", b, err)
 	}
 }
+
+// 不靠新的邻居事件触发。写者应识别名称表的原子替换并重新查询。
+func TestM4ResolutionClearWithoutRenewal(t *testing.T) {
+	m4TestEnv(t)
+	const mac, ip = "02:5a:00:00:01:03", "192.168.43.103"
+	if err := os.WriteFile(m4NamesPath, []byte(`{"`+mac+`":"OldName"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	r := newStubM4Runner("wlan2")
+	r.hooks.Fast = nil
+	lookedUp := make(chan string, 1)
+	r.hooks.Full = func(_ string, addr string) (string, string) {
+		select {
+		case lookedUp <- addr:
+		default:
+		}
+		return "CurrentName", "dhcp"
+	}
+	r.applyHooks()
+	r.start()
+	defer stopRunner(t, r)
+	if !r.table.Apply(neigh.Entry{MAC: mac, IP: net.ParseIP(ip), IfIndex: 7, State: 2}, time.Now()) || !bytes.Contains(r.table.RenderJSON(nil, nil), []byte("OldName")) {
+		t.Fatal("初始备注未生效")
+	}
+	if err := os.WriteFile(m4NamesPath+".new", []byte("{}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(m4NamesPath+".new", m4NamesPath); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case got := <-lookedUp:
+		if got != ip {
+			t.Fatalf("意外的查询地址 %q", got)
+		}
+	case <-time.After(6 * time.Second):
+		t.Fatal("名称表变化后未触发重解析")
+	}
+	if table, ok := waitDevices(t, 3*time.Second, func(raw string) bool {
+		return bytes.Contains([]byte(raw), []byte("CurrentName")) && !bytes.Contains([]byte(raw), []byte("OldName"))
+	}); !ok {
+		t.Fatalf("写者没有发布新名称 %s", table)
+	}
+}
+
+// 读不到完整备注表时不能把所有设备误判为已清除。恢复后仍要响应新的备注。
+func TestM4ResolutionManualTableReplacement(t *testing.T) {
+	m4TestEnv(t)
+	const mac, ip = "02:5a:00:00:01:04", "192.168.43.104"
+	replace := func(contents string) {
+		t.Helper()
+		if err := os.WriteFile(m4NamesPath+".new", []byte(contents), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(m4NamesPath+".new", m4NamesPath); err != nil {
+			t.Fatal(err)
+		}
+	}
+	replace(`{"` + mac + `":"OldName"}`)
+	r := newStubM4Runner("wlan2")
+	r.hooks.Fast = nil
+	r.applyHooks()
+	now := time.Now()
+	r.table.Apply(neigh.Entry{MAC: mac, IP: net.ParseIP(ip), IfIndex: 7, State: 2}, now)
+	for _, invalid := range []string{"{", "null", `{"` + mac + `":null}`, `{"` + mac + `":"A","02-5A-00-00-01-04":"B"}`} {
+		replace(invalid)
+		if r.table.RefreshManualNames(now) || r.table.HasPending() || !bytes.Contains(r.table.RenderJSON(nil, nil), []byte("OldName")) {
+			t.Fatalf("坏表 %q 被当成清除备注", invalid)
+		}
+	}
+	replace(`{"02-5A-00-00-01-04":"NewName"}`)
+	if !r.table.RefreshManualNames(now) || !bytes.Contains(r.table.RenderJSON(nil, nil), []byte("NewName")) {
+		t.Fatal("未读取新备注")
+	}
+	replace("{}")
+	if !r.table.RefreshManualNames(now) || !r.table.HasPending() {
+		t.Fatal("未安排重查")
+	}
+}

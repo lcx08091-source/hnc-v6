@@ -1,27 +1,7 @@
-// clock_guard.go — v5.20 时钟健壮性(按天落盘的写入器共用)
-//
-// 为什么: Android 可能在 NTP 同步前就把服务拉起(时钟停在 1970 / 2000, 或 RTC
-// 过期停在几天前), 运行中 NTP/用户改时间也会让墙钟跳变。按天落盘的写入器
-// (app_usage / app_time / phone_usage / limit_policy 用量)都用 now.Format 定位
-// 「今天」、用两次采样的计数器差分记账, 时钟一错就会:
-//   - 写出 app_usage.19700101.json 这类错日文件, 或把字节记到错的天/小时;
-//   - limit_policy 的 dayKey/monthKey 变成 1970 → rollover 把当日/当月配额用量清零;
-//   - 保留期清理(now − N 天)在时钟跑到未来时把历史全删。
-//
-// 规则:
-//   clockSane(now): 年份 ≥ 2025, 且不早于我们持久化过的最晚时间戳(高水位,
-//                   data/clock_hwm, 容忍 10 分钟的小幅回拨)。时钟不可信时写入器
-//                   整轮跳过(不写文件、不消费计数器、不做保留期清理)。
-//   clockGuard:     每个写入器一个, 比较相邻两次采样的「墙钟间隔」与「单调时钟
-//                   间隔」, 差 > 10 分钟即判跳变(前跳/回跳/深睡眠), 写入器此时
-//                   重建基线(丢弃这一段差分)而不是把一大坨增量记进一个桶或错的天。
-//                   从「不可信」恢复时, 若不可信持续超过 10 分钟同样按跳变处理。
-//
-// 高水位自愈: 如果高水位本身是错的(曾经时钟跑到未来并被记下), 时钟年份合法但
-// 持续落后高水位超过 6 小时(单调时钟计), 视为高水位有误, 以当前时间重置。
-//
-// 单调时钟: Go 的 monotonic 读数在 Android 上是 CLOCK_MONOTONIC(不含深睡眠)。
-// 深睡眠 > 10 分钟也会被判成「跳变」→ 重建基线; 深睡眠期间无转发流量, 损失可忽略。
+// 按日记账前先用含挂起的开机时间核验日期，再检查单个写入器的计数基线。
+// 未确认的跨日前跳不能推进高水位、重置配额或删除历史。校时恢复后，
+// 写入器从上一次可信采样继续。冷启动和脚本共读 data/clock_anchor。
+// 自动对时需经过稳定观察才能确认新日期，手动设置沿用六小时自愈窗口。
 
 package main
 
@@ -80,13 +60,8 @@ func monoNow() time.Duration { return time.Since(monoStart) }
 // bootUptime v5.25: 开机以来的时长(/proc/uptime, CLOCK_BOOTTIME, 含深睡眠, 不受改时间影响)。
 // 读不到时退回进程单调时钟。落后时间从本进程观察到同一份异常水位时算起。
 func bootUptime() time.Duration {
-	b, err := os.ReadFile("/proc/uptime")
-	if err == nil {
-		if f := strings.Fields(string(b)); len(f) > 0 {
-			if v, err := strconv.ParseFloat(f[0], 64); err == nil && v > 0 {
-				return time.Duration(v * float64(time.Second))
-			}
-		}
+	if up, ok := clockhwm.Uptime(); ok {
+		return up
 	}
 	return monoNow()
 }
@@ -143,6 +118,9 @@ type clockDirState struct {
 	savedHWM       int64
 	source         clockhwm.Snapshot
 	sourceErr      error
+	anchor         clockhwm.Anchor
+	anchorErr      error
+	candidate      clockhwm.Anchor // 只供稳定性复核；绝不作为清理或换期日期
 	loaded         bool
 	persistPending bool
 	behindSince    time.Duration // 年份合法但落后高水位的起点(单调); -1 = 未落后
@@ -181,8 +159,11 @@ func clockDirLocked(hncDir string) *clockDirState {
 		}
 		clockStates.dirs[hncDir] = st
 	}
-	if !st.loaded || !st.source.Current(st.path) {
+	if !st.loaded || st.anchorErr != nil || !st.source.Current(st.path) {
 		st.source, st.sourceErr = clockhwm.Load(st.path)
+		if st.sourceErr == nil || st.sourceErr == clockhwm.ErrInvalid {
+			st.anchor, st.anchorErr = clockhwm.LoadAnchor(filepath.Dir(st.path))
+		}
 		st.loaded = st.sourceErr == nil || st.sourceErr == clockhwm.ErrInvalid
 		st.behindSince = -1
 		if st.sourceErr == nil {
@@ -200,20 +181,64 @@ func clockForget(hncDir string) {
 	clockStates.mu.Unlock()
 }
 
-// clockSaneMono 全局判定(含高水位自愈); mono 为调用方的单调时钟读数。
-func clockSaneMono(hncDir string, now time.Time, mono time.Duration) bool {
+func clockPoint(now time.Time, boot time.Duration) clockhwm.Anchor {
+	return clockhwm.Anchor{Wall: now.Unix(), Up: int64(boot / time.Second), Boot: clockhwm.BootID()}
+}
+
+// 同日大幅校时仍按原有契约重建采样基线，但只有开机经过时间能证明的
+// 日期才可换期。未经佐证的时间不能用作下一次判断前跳的基准。
+func (st *clockDirState) checkForward(now time.Time, cur clockhwm.Anchor) (allowed, aligned bool) {
+	expected, _, rollback := st.anchor.DateBounds(now, cur, st.hwm)
+	if rollback {
+		st.candidate = clockhwm.Anchor{}
+		return false, false
+	}
+	delta := cur.Wall - expected
+	sameDate := clockhwm.DateOK(now, expected)
+	// 短重启后即使仍在同日，也要开始观察新一代开机时间。否则每次
+	// 更新水位都会清空观察起点，到午夜仍只有上一代的时间对。
+	aligned = sameDate && delta <= clockhwm.BackTolerance
+	if aligned && (st.anchor.Wall == 0 || st.anchor.SameBoot(cur)) {
+		st.candidate = clockhwm.Anchor{}
+		return true, true
+	}
+	p := st.candidate
+	drift := (cur.Wall - p.Wall) - (cur.Up - p.Up)
+	if p.Wall == 0 || p.Boot != cur.Boot || cur.Up < p.Up || drift > 2 || drift < -2 {
+		st.candidate = cur
+		return sameDate, aligned
+	}
+	stable := time.Duration(cur.Up-p.Up) * time.Second
+	confirmed := stable >= clockHWMHealAfter
+	if !confirmed && stable >= clockTrustAfterBoot {
+		on, known := clockAutoTime()
+		confirmed = on && known
+	}
+	if confirmed && st.commit(cur.Wall, cur) {
+		st.hwm = cur.Wall
+		st.candidate = clockhwm.Anchor{}
+		return true, true
+	}
+	return sameDate, aligned
+}
+
+func clockObserve(hncDir string, now time.Time, boot time.Duration) (bool, bool) {
 	clockStates.mu.Lock()
 	defer clockStates.mu.Unlock()
 	st := clockDirLocked(hncDir)
-	// 即使系统开启自动对时，越过上下界的墙钟也不能用于修复。
-	if !clockSaneAt(now, 0) || !st.loaded {
+	if !clockSaneAt(now, 0) || !st.loaded || st.anchorErr != nil {
 		st.behindSince = -1
 		st.publish(false, now)
-		return false
+		return false, false
 	}
+	cur := clockPoint(now, boot)
 	ok := st.sourceErr == nil && clockSaneAt(now, st.hwm)
-	if !ok {
-		boot := clockBootUp()
+	aligned := false
+	if ok {
+		st.behindSince = -1
+		ok, aligned = st.checkForward(now, cur)
+	} else {
+		st.candidate = clockhwm.Anchor{}
 		if st.behindSince < 0 || boot < st.behindSince {
 			st.behindSince = boot
 		}
@@ -223,43 +248,78 @@ func clockSaneMono(hncDir string, now time.Time, mono time.Duration) bool {
 		} else if boot-st.behindSince >= clockHWMHealAfter {
 			reason = "behind_6h"
 		}
-		if reason != "" && st.commit(now.Unix()) {
+		if reason != "" && st.commit(now.Unix(), cur) {
 			log.Printf("时钟高水位已重置，原因 %s，原值 %d，新值 %d", reason, st.hwm, now.Unix())
 			st.noteReset(reason, now)
 			st.hwm = now.Unix()
-			ok = true
+			st.behindSince = -1
+			ok, aligned = true, true
 		}
 	}
-	if ok {
-		st.behindSince = -1
-	}
 	st.publish(ok, now)
+	return ok, aligned
+}
+
+func clockSaneMono(hncDir string, now time.Time, mono time.Duration) bool {
+	ok, _ := clockObserve(hncDir, now, clockBootUp())
 	return ok
 }
 
-// clockSane 生产入口: 用进程单调时钟
 func clockSane(hncDir string, now time.Time) bool {
 	return clockSaneMono(hncDir, now, clockMono())
 }
 
-// clockNote 记录一次可信时间(推进高水位, 至多每 5 分钟落盘一次)
 func clockNote(hncDir string, now time.Time) {
+	clockNoteAt(hncDir, now, clockBootUp())
+}
+
+// 单独调用也要重核时间。小幅校时可在同日推进水位，不能把提前的几分钟
+// 记成已经走过的开机时长，否则下一拍恰好越过午夜时仍会提前删账。
+func clockNoteAt(hncDir string, now time.Time, boot time.Duration) {
 	clockStates.mu.Lock()
 	defer clockStates.mu.Unlock()
 	st := clockDirLocked(hncDir)
-	if st.sourceErr != nil || !clockSaneAt(now, st.hwm) {
+	if st.sourceErr != nil || st.anchorErr != nil || !clockSaneAt(now, st.hwm) {
 		return
 	}
+	cur := clockPoint(now, boot)
+	expected, _, rollback := st.anchor.DateBounds(now, cur, st.hwm)
+	if rollback || !clockhwm.DateOK(now, expected) || cur.Wall-expected > clockhwm.BackTolerance {
+		return
+	}
+	next := st.anchor
+	if next.Wall == 0 || cur.Wall <= expected {
+		next = cur
+	}
 	st.hwm = max(st.hwm, now.Unix())
-	if st.savedHWM > 0 && st.hwm-st.savedHWM < int64(clockHWMPersistEvery/time.Second) {
+	// 可信新日的首拍立即保存，避免在五分钟节流窗口内重启并回拨时重开旧账。
+	if st.savedHWM > 0 && st.hwm-st.savedHWM < int64(clockHWMPersistEvery/time.Second) && clockhwm.DateOK(now, st.savedHWM) {
 		return
 	}
 	prev := st.persistPending
-	st.persistPending = !st.commit(st.hwm)
+	st.persistPending = !st.commit(st.hwm, next)
+	if st.anchor.Wall == 0 && st.persistPending {
+		st.anchor = next
+	}
 	if prev != st.persistPending {
 		st.lastSane = -1
 		st.publish(true, now)
 	}
+}
+
+// clockReportAt 在首次采样之前也可调用。查询不确认候选时间、不推进水位，
+// 只在跨日证据不足或时钟异常时沿用最后可信时刻，避免暂时显示下一期的零用量。
+func clockReportAt(hncDir string, now time.Time) (time.Time, bool) {
+	cur := clockPoint(now, clockBootUp())
+	clockStates.mu.Lock()
+	defer clockStates.mu.Unlock()
+	st := clockDirLocked(hncDir)
+	expected, known, rollback := st.anchor.DateBounds(now, cur, st.hwm)
+	if known <= 0 || !rollback && st.sourceErr == nil && st.anchorErr == nil &&
+		clockSaneAt(now, st.hwm) && clockhwm.DateOK(now, expected) {
+		return now, false
+	}
+	return time.Unix(known, 0).In(now.Location()), true
 }
 
 // clockHighWater 当前高水位(unix 秒, 0 = 无)
@@ -271,7 +331,7 @@ func clockHighWater(hncDir string) int64 {
 
 // 与 ./bin/hnc_clock.sh 使用同一个 data 目录锁，锁忙留给下一次采样。
 // 持锁重验源文件并读回新值，失败时不报告恢复，不改动内存中的已提交水位。
-func (st *clockDirState) commit(target int64) bool {
+func (st *clockDirState) commit(target int64, anchor clockhwm.Anchor) bool {
 	if !st.loaded || !clockhwm.Sane(target, 0) {
 		return false
 	}
@@ -290,6 +350,10 @@ func (st *clockDirState) commit(target int64) bool {
 	if !st.source.Current(st.path) {
 		return false
 	}
+	// 先提交经核验的时间对。两次改名之间崩溃，旧高水位仍然有效。
+	if err := writeFileAtomicWithPerm(filepath.Join(dir, clockhwm.AnchorName), []byte(anchor.String()+"\n"), 0600); err != nil {
+		return false
+	}
 	if err := writeFileAtomicWithPerm(st.path, []byte(strconv.FormatInt(target, 10)+"\n"), 0600); err != nil {
 		return false
 	}
@@ -298,6 +362,7 @@ func (st *clockDirState) commit(target int64) bool {
 		return false
 	}
 	st.source, st.sourceErr, st.savedHWM = current, nil, target
+	st.anchor = anchor
 	st.persistPending = false
 	return true
 }
@@ -328,7 +393,8 @@ func (st *clockDirState) writeState(sane bool, now time.Time) {
 		"now":                 now.Unix(),
 		"high_water":          st.hwm,
 		"hwm_persist_pending": st.persistPending,
-		"hwm_readable":        st.sourceErr == nil,
+		"hwm_readable":        st.sourceErr == nil && st.anchorErr == nil,
+		"forward_pending":     st.candidate.Wall != 0,
 		"min_year":            clockMinYear,
 		"jumps":               st.jumps,
 		"last_jump_at":        st.lastJumpAt,
@@ -357,6 +423,7 @@ type clockGuard struct {
 	have        bool
 	lastWall    time.Time
 	lastMono    time.Duration
+	lastBoot    time.Duration
 	insane      bool
 	insaneSince time.Duration
 }
@@ -367,7 +434,9 @@ type clockGuard struct {
 //   - 不可信持续超过阈值后恢复 → clockJump(积压的差分跨度太长, 不能记进一个桶)
 //   - 否则 clockOK, 并推进全局高水位
 func (g *clockGuard) check(hncDir string, now time.Time, mono time.Duration) clockVerdict {
-	if !clockSaneMono(hncDir, now, mono) {
+	boot := clockBootUp()
+	ok, aligned := clockObserve(hncDir, now, boot)
+	if !ok || !aligned && g.have && now.Round(0).Before(g.lastWall.Add(-clockJumpThreshold)) {
 		if !g.insane {
 			g.insane, g.insaneSince = true, mono
 		}
@@ -383,16 +452,19 @@ func (g *clockGuard) check(hncDir string, now time.Time, mono time.Duration) clo
 	}
 	if v == clockOK && g.have {
 		wall := now.Round(0).Sub(g.lastWall)
-		mon := mono - g.lastMono
+		// CLOCK_MONOTONIC 不含深睡，/proc/uptime 包含。读取暂时失败或
+		// 退回进程时钟时仍以已知清醒时长为下限。
+		mon := max(mono-g.lastMono, boot-g.lastBoot)
 		if d := wall - mon; d > clockJumpThreshold || d < -clockJumpThreshold {
 			v, delta = clockJump, d
 		}
 	}
-	g.have, g.lastWall, g.lastMono = true, now.Round(0), mono
+	g.have, g.lastWall, g.lastMono, g.lastBoot = true, now.Round(0), mono, boot
 	if v == clockJump {
 		clockRecordJump(hncDir, now, delta, g.name)
+	} else if aligned {
+		clockNoteAt(hncDir, now, boot)
 	}
-	clockNote(hncDir, now)
 	return v
 }
 

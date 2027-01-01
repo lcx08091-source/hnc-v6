@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -11,7 +12,8 @@ import (
 
 // 运行真实脚本和 Go 入口。PATH 只允许文本工具和本测试的模拟命令，
 // 不安装 iptables 或 ip6tables，任何未替换的网络命令都无法执行。
-func TestDNSTKScriptIntegration620(t *testing.T) {
+func dnsScriptHarness620(t *testing.T) *tkHarness {
+	t.Helper()
 	h := newTKHarness(t)
 	h.tk.hotspotSharedTUNHook = func(string) bool { return false }
 	bin := filepath.Join(h.dir, "bin")
@@ -46,6 +48,11 @@ HNC_IPT="env FAM=4 sh $HNC_DIR/bin/stub.sh"
 HNC_IP6T="env FAM=6 sh $HNC_DIR/bin/stub.sh"
 `))
 	h.tk.runScript = h.tk.runDNSScript
+	return h
+}
+
+func TestDNSTKScriptIntegration620(t *testing.T) {
+	h := dnsScriptHarness620(t)
 	if r := actionDNSTakeoverSet(h.s, map[string]string{"enabled": "true"}); !r.OK || r.Status != actionStatusVerified {
 		t.Fatalf("apply failed: %+v", r)
 	}
@@ -153,4 +160,104 @@ func TestDNSTKLoopShutdown620(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("loop did not stop when controller shut down")
 	}
+}
+
+// 两条时间线使用同一组代理规则，只有接管控制器读回撤销成功才算礼让。
+func TestSelfcheckDNSProxyOrder(t *testing.T) {
+	old := selfcheckEnvFactory
+	defer func() { selfcheckEnvFactory = old }()
+	defer resetSelfcheckState()
+	const proxy = "-N BOX_EXTERNAL\n-A PREROUTING -j BOX_EXTERNAL\n-A BOX_EXTERNAL -p udp --dport 53 -j REDIRECT --to-ports 1053\n"
+	const jump = "-A PREROUTING -j HNC_DNSTK\n"
+	for _, order := range []string{"proxy_first", "proxy_late"} {
+		t.Run(order, func(t *testing.T) {
+			resetSelfcheckState()
+			h := dnsScriptHarness620(t)
+			sf := filepath.Join(h.dir, "run", "save.4.nat")
+			rf := filepath.Join(h.dir, "run", "rules.4.nat")
+			writeFileT(t, rf, "")
+			if order == "proxy_first" {
+				writeFileT(t, sf, proxy)
+			}
+			result := actionDNSTakeoverSet(h.s, map[string]string{"enabled": "true"})
+			if !result.OK {
+				t.Fatal(result)
+			}
+			check := func(wantState, text string) {
+				t.Helper()
+				d := dnsSnapshot620(t, h)
+				rules := filterRead(t, rf)
+				if d["state"] != wantState || d["rules_verified"] != true || d["active"] != (wantState == "active") ||
+					d["yield_tproxy"] != (wantState == "yield_tproxy") || strings.Contains(rules, jump) != (wantState == "active") {
+					t.Fatalf("状态 %v，规则 %q", d, rules)
+				}
+				f := newFakeSys(h.dir)
+				f.now = h.now
+				f.files[dnsTKPath(h.dir)] = filterRead(t, dnsTKPath(h.dir))
+				f.cmds["iptables -t mangle -S"] = "-P PREROUTING ACCEPT\n"
+				f.cmds["iptables -t nat -S"] = "-P PREROUTING ACCEPT\n" + filterRead(t, sf) + rules
+				selfcheckEnvFactory = func(string) *scEnv { return f.scEnv() }
+				reply, handled := dispatchSelfcheckAction(h.s, "selfcheck_run", nil)
+				var report scReport
+				if !handled || !reply.OK || json.Unmarshal([]byte(reply.Detail), &report) != nil {
+					t.Fatal(reply)
+				}
+				item := findItem(t, &report, "firewall", "tproxy_coexist")
+				t.Logf("接管状态 %s，自检 %s", wantState, item.Value)
+				if !strings.Contains(item.Value, text) || (wantState == "active" && strings.Contains(item.Value+item.Detail, "已自动礼让")) {
+					t.Errorf("自检与接管状态不符 %+v", item)
+				}
+				if filterRead(t, rf) != rules {
+					t.Fatal("自检改写了接管规则")
+				}
+			}
+			if order == "proxy_late" {
+				writeFileT(t, sf, proxy)
+				h.advance(time.Minute)
+				h.tk.tick()
+				check("active", "接管中")
+				writeFileT(t, rf, strings.ReplaceAll(filterRead(t, rf), jump, ""))
+				h.advance(10 * time.Second)
+				h.tk.tick()
+			}
+			check("yield_tproxy", "DNS 已自动礼让")
+		})
+	}
+}
+
+// 配置开启和旧的礼让状态都不能替代本次核验。
+func TestSelfcheckDNSProxyUnconfirmed(t *testing.T) {
+	h := newTKHarness(t)
+	h.tk.hotspotSharedTUNHook = func(string) bool { return false }
+	f := newFakeSys(h.dir)
+	f.files[dnsTKPath(h.dir)] = `{"enabled":true}`
+	f.cmds["iptables -t mangle -S"] = "-P PREROUTING ACCEPT\n"
+	f.cmds["iptables -t nat -S"] = "-A PREROUTING -p udp --dport 53 -j REDIRECT --to-ports 1053\n"
+	env := f.scEnv()
+	check := func(want string) {
+		t.Helper()
+		got := scTProxyCoexistItem(&scCtx{env: env, ctx: t.Context()})
+		if !strings.Contains(got.Value, want) {
+			t.Errorf("预期 %q，实际 %+v", want, got)
+		}
+	}
+	check("待核验")
+	env.DNSState = h.s.confirmedDNSState
+	check("待核验")
+	h.tk.tick()
+	check("已关闭")
+	h.conf(f.files[dnsTKPath(h.dir)])
+	original := h.tk.runScript
+	h.tk.runScript = func(args ...string) (int, string) {
+		if args[0] == "apply" {
+			check("待核验")
+			return 0, "DNSTK=yield_tproxy"
+		}
+		return original(args...)
+	}
+	h.tk.tick()
+	check("已自动礼让")
+	h.advance(time.Minute)
+	h.tk.tick()
+	check("已自动礼让")
 }

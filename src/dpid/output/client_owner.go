@@ -161,5 +161,10 @@ func (w *Writer) removeClientLocked(key string) {
 			w.totalActiveFlows = 0
 		}
 	}
+	if c.ClientMAC != "" && w.history.loc != nil {
+		for _, app := range c.Apps {
+			w.history.seal(c.ClientMAC, app)
+		}
+	}
 	delete(w.clients, key)
 }

@@ -57,7 +57,7 @@
 }
 .tabbar-bg, .lens-tint {
   position: absolute;
-  inset: 0;
+  top: 0; right: 0; bottom: 0; left: 0;
   border-radius: inherit;
   pointer-events: none;
 }
@@ -150,7 +150,7 @@
   --rail-fill: rgb(var(--nav-tone) /
     calc((var(--nav-density) + .22 * var(--gx-up, 0) - .14 * var(--gx-dn, 0)) * var(--glass-opacity, 1)));
 }
-:root:where([data-theme="dark"])[data-glass="liquid"] {
+[data-theme="dark"][data-glass="liquid"] {
   --nav-ink: #fff;
   --nav-tone: 26 26 29;
   --nav-density: .68;
@@ -189,6 +189,14 @@
   background: var(--edit-fill, var(--rail-fill));
   -webkit-backdrop-filter: var(--rail-filter);
   backdrop-filter: var(--rail-filter);
+}
+/* Older WebViews cannot extend the backdrop past the rail. Clipping that
+   unextended box would expose the page behind the navigation labels. */
+@supports not (inset: 0) {
+  [data-glass="liquid"] .tabbar-bg {
+    clip-path: none;
+    background: var(--card-solid);
+  }
 }
 [data-glass="liquid"] .tabbar::after {
   content: "";
@@ -298,7 +306,8 @@
   transform-origin: left center;
 }
 [data-glass="liquid"] .projecting .lens-in .tab { transform: scale(var(--zoom, 1)) }
-[data-glass="liquid"] :is(.tabbar:not(.projecting) .tab.on, .lens-in .tab) {
+[data-glass="liquid"] .tabbar:not(.projecting) .tab.on,
+[data-glass="liquid"] .lens-in .tab {
   --cover: 1;
   --nav-fill: 1;
   --nav-etch: rgb(var(--nav-tone));

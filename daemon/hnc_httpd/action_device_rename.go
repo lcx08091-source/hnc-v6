@@ -2,7 +2,6 @@ package main
 
 import (
 	"encoding/json"
-	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"os"
@@ -10,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"unicode/utf8"
+
+	"hnc.io/dpid/devname"
 )
 
 // 看门狗按 MAC 读取本机备注。清除自定义名称后，设备恢复自动识别。
@@ -33,6 +34,11 @@ func actionDeviceRename(hncDir string, p map[string]string) actionResp {
 	deviceNamesWriteMu.Lock()
 	defer deviceNamesWriteMu.Unlock()
 
+	release, lockErr := acquireConfigWriteLock(hncDir)
+	if lockErr != nil {
+		return actionResp{Error: "config unavailable", Status: actionStatusFailed, Detail: lockErr.Error()}
+	}
+	defer release()
 	names, err := loadDeviceNames(path)
 	if err != nil {
 		return actionResp{OK: false, Error: "read failed", Detail: err.Error()}
@@ -70,25 +76,8 @@ func loadDeviceNames(path string) (map[string]string, error) {
 	return decodeDeviceNames(data)
 }
 
-// 旧备份中的 MAC 可能是大写。必须在查询、改名或合并前统一键名，
-// 否则保存时才转为小写会让旧值和新值按随机遍历顺序互相覆盖。
 func decodeDeviceNames(data []byte) (map[string]string, error) {
-	var entries map[string]*string
-	if err := jsonv2.Unmarshal(data, &entries); err != nil || entries == nil {
-		return nil, errors.New("device_names.json 格式错误，已保留原文件")
-	}
-	names := make(map[string]string, len(entries))
-	for key, value := range entries {
-		mac := normalizeMAC(key)
-		if mac == "" || value == nil {
-			return nil, errors.New("设备备注中的 MAC 或名称无效，已保留原文件")
-		}
-		if _, exists := names[mac]; exists {
-			return nil, errors.New("同一 MAC 有多条设备备注，请先核对原文件")
-		}
-		names[mac] = *value
-	}
-	return names, nil
+	return devname.DecodeManualNames(data)
 }
 
 // 直接写入已规范化的键，保留旧版读取器需要的紧凑格式。

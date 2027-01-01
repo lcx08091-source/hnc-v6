@@ -62,14 +62,17 @@ hs_local_ap() {
         '"tethering"') locals=$(hs_field local_only) || return 75 ;;
     esac
     [ "$file_tag" = "$(stat -c '%d:%i' "$run/iface_detect.json" 2>/dev/null)" ] && [ "$iface" = "\"$ap\"" ] || return 75
-    [ "$detected" = "\"$up\"" ] && [ "$vpn" = false ] && [ "$tether" = '[]' ] || return 1
+    [ "$vpn" = false ] && [ "$tether" = '[]' ] || return 1
     case "$defaults" in *"\"$ap\""*) return 1 ;; esac
     case "$method" in
-        '"wifi_softap"'|'"override"') [ "$auth" = true ] ;;
-        '"tethering"') case "$locals" in *"\"$ap\""*) return 0 ;; *) return 1 ;; esac ;;
-        '"scan"') case "$ap" in ap[0-9]*|swlan[0-9]*|softap[0-9]*|ap_br_*) return 0 ;; *) return 1 ;; esac ;;
+        '"wifi_softap"'|'"override"') [ "$auth" = true ] || return 1 ;;
+        '"tethering"') case "$locals" in *"\"$ap\""*) ;; *) return 1 ;; esac ;;
+        '"scan"') case "$ap" in ap[0-9]*|swlan[0-9]*|softap[0-9]*|ap_br_*) ;; *) return 1 ;; esac ;;
         *) return 1 ;;
     esac
+    # 路由查询暂时失败或返回空值，不能证明上游迁移，也不能授权新装。
+    case "$detected" in '""'|''|null) return 75 ;; esac
+    [ "$detected" = "\"$up\"" ]
 }
 hs_bound() {
     [ ! -e "$HNC_DIR/data/hnc.paused" ] && [ ! -L "$HNC_DIR/data/hnc.paused" ] &&
@@ -195,11 +198,12 @@ hs_add() {
 # 探测暂时失败或规则不可读时，保留现有转发路径。
 # 确认要切换路径后，必须清理原来的规则。
 hs_keep() {
-    local side observed
+    local side observed probe=0
     [ "$phase" = active ] && [ "$ap" = "$2" ] || return 1
-    if [ "$1" = check ]; then [ "$ai" = "$3" ] || return 1
-    else [ "$up" = "$3" ] || return 1; fi
-    hs_local_ap || return $?
+    [ "$1" != check ] || [ "$ai" = "$3" ] || return 1
+    hs_local_ap || probe=$?
+    [ "$probe" != 1 ] || return 1
+    # 即使出口暂不可读，也不能把同名新接口当作原绑定。
     observed=$(tc_ifindex "$ap") || return 75
     [ "$observed" = "$ai" ] || return 1
     observed=$(tc_ifindex "$up") || return 75
@@ -208,6 +212,8 @@ hs_keep() {
     [ "$observed" = "$subnet" ] || return 1
     observed=$(cat "$forward" 2>/dev/null) || return 75
     [ "$observed" = 1 ] || return 1
+    [ "$probe" = 0 ] || return 75
+    [ "$1" = check ] || [ "$up" = "$3" ] || return 75
     for side in nat in out; do
         hs_lookup "$side"
         case $? in 0) ;; 1) return 1 ;; *) return 75 ;; esac
@@ -222,6 +228,9 @@ hs_main() {
         cleanup) [ -z "${2:-}" ] || hs_iface "$2" || return 64 ;;
         *) return 64 ;;
     esac
+    if [ "$1" != cleanup ]; then
+        tc_bind_iproute "$HNC_DIR" || return 75
+    fi
     _HC_TIMEOUT=$(command -v timeout 2>/dev/null) || _HC_TIMEOUT=""
     if [ -f "$HNC_DIR/bin/hnc_xt_timeout.sh" ] && [ ! -L "$HNC_DIR/bin/hnc_xt_timeout.sh" ] &&
         [ -r "$HNC_DIR/bin/hnc_xt_timeout.sh" ]; then

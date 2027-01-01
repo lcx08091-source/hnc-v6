@@ -1,8 +1,13 @@
 #!/system/bin/sh
 # 校验同一批只读快照，再一次提取顶层白名单字段。
 # tc_restore_plan.sh IFACE [MID] 输出 TC 重放计划或指定槽的唯一 MAC。
+# --restore 在普通计划前输出同一规则快照的总控目标；--shaper 只输出这一行。
 # tc_restore_plan.sh IFACE --firewall [SNAPSHOT_DIR] 仅列出需持有的 MARK 与黑名单。
 # tc_restore_plan.sh IFACE --clients [SNAPSHOT_DIR] 输出规则与当前设备并集
+# tc_restore_plan.sh IFACE --limit-clients "主口 附加口 ..." 跨口判重，第 11 列返回设备所在口或 -。
+# tc_restore_plan.sh IFACE --clsact-live 在 --clients 第 11 列列出有效标记位，再输出 v6 IPv6 MAC。
+# tc_restore_plan.sh IFACE --neighbors6 仅列出当前接口、无冲突的 IPv6 MAC 对。
+# tc_restore_plan.sh MAC --limit-neighbors6 设备口或- 主口 附加口 ... 第 3 列给出设备口，目标冲突返回 4。
 # tc_restore_plan.sh IFACE --stale 在 --clients 末尾追加配置时间或 -、保留标志。
 # tc_restore_plan.sh - --whitelist 仅读取配置，输出模式和可授权的非模拟 MAC。
 # tc_restore_plan.sh - --slots 仅取配置，不读取地址表，供离线保存使用。
@@ -25,6 +30,101 @@ export LC_ALL=C
 data="$base/data"
 flat="$base/run/devices.flat"
 lookup=${2:-}
+limit_mac=""
+limit_iface=""
+# 写入路径共享同一个接口范围和邻居归属判据。先展开 IPv6 再判重，
+# 以免同一个地址的两种压缩写法覆盖了另一个持有者。
+neighbor_rows6() (
+    case "$1" in ''|-*|.|..|*[!a-zA-Z0-9_.:-]*|????????????????*) return 1 ;; esac
+    if [ -f "$base/bin/tc_ownership.sh" ]; then
+        . "$base/bin/tc_ownership.sh"
+        tc_bind_iproute "$base" || return 1
+        ifindex=$(tc_ifindex "$1") || ifindex=""
+        neighbors=$(tc_read_neighbours6 "$1") || return 1
+        [ -z "$ifindex" ] || tc_ifindex "$1" "$ifindex" || return 1
+    else
+        neighbors=$(ip -6 neigh show dev "$1" 2>/dev/null) ||
+            neighbors=$(ip neigh show dev "$1" 2>/dev/null) || return 1
+    fi
+    printf '%s\n' "$neighbors"
+)
+plan_neighbors6() (
+    neighbors=""
+    for dev in "$@"; do
+        part=$(neighbor_rows6 "$dev") || return 1
+        neighbors="$neighbors
+@ $dev
+$part"
+    done
+    printf '%s\n' "$neighbors" | awk -v multi="$#" -v target="$limit_mac" -v wanted="$limit_iface" '
+    $1=="@" && NF==2 {iface=$2;next}
+    function canonical(ip,   i,n,left,right,p,q,s,a,b) {
+        if (ip!~/^[0-9a-f:]+$/ || ip!~/:/ || ip~/:::|::.*::|^:[^:]|[^:]:$/) return ""
+        n=split(ip,p,"::")
+        left=split(p[1],a,":"); right=split(p[2],b,":")
+        if ((n==1 && left!=8) || (n==2 && left+right>=8)) return ""
+        s=""
+        for (i=1;i<=8;i++) {
+            q=(i<=left ? a[i] : (i>8-right ? b[i+right-8] : "0"))
+            if (length(q)<1 || length(q)>4) return ""
+            s=s substr("0000" q,length(q)+1)
+        }
+        if (s~/^(fe[89ab]|ff|00000000000000000000ffff)/ || s~/^0000000000000000000000000000000[01]$/) return ""
+        return s
+    }
+    NF>=4 && toupper($NF)~/^(REACHABLE|STALE|DELAY|PROBE|PERMANENT)$/ {
+        key=canonical(tolower($1))
+        if (key=="") next
+        mac=""
+        for (i=2;i<NF;i++) {
+            if ($i=="dev" && $(i+1)!=iface) next
+            if ($i=="lladdr") mac=tolower($(i+1))
+        }
+        if (split(mac,octet,":")!=6 || mac=="00:00:00:00:00:00" || mac=="ff:ff:ff:ff:ff:ff") next
+        for (i=1;i<=6;i++) if (octet[i]!~/^[0-9a-f][0-9a-f]$/) next
+        if ((key in owner) && (owner[key]!=mac || port[key]!=iface)) {
+            conflict[key]=1
+            if (mac==target || owner[key]==target) unsafe=1
+        }
+        if (mac==target && wanted!="-" && iface!=wanted) unsafe=1
+        if ((mac in device) && device[mac]!=iface) ambiguous[mac]=1
+        owner[key]=mac; addr[key]=tolower($1); port[key]=device[mac]=iface
+    }
+    END {
+        if (unsafe || (target in ambiguous)) exit 4
+        for (key in owner) if (!(key in conflict) && !(owner[key] in ambiguous)) {
+            if (multi>1) print addr[key],owner[key],port[key]
+            else print addr[key],owner[key]
+        }
+    }'
+)
+if [ "$lookup" = --limit-neighbors6 ]; then
+    [ "$#" -ge 5 ] && [ -n "$1" ] && [ -n "$3" ] || exit 1
+    limit_mac=$1; limit_iface=$3
+    shift 3
+    plan_neighbors6 "$@"
+    exit
+fi
+if [ "$lookup" = --neighbors6 ]; then
+    [ "$#" = 2 ] || exit 1
+    plan_neighbors6 "$1"
+    exit
+fi
+limit_ports=''
+if [ "$lookup" = --limit-clients ]; then
+    [ "$#" = 3 ] && [ -n "$3" ] || exit 1
+    limit_ports=$3; lookup=--clients; set -- "$1" "$lookup"
+fi
+report_clsact=0
+if [ "$lookup" = --clsact-live ]; then
+    [ "$#" = 2 ] || exit 1
+    lookup=--clients; report_clsact=1
+fi
+report_shaper=0
+case "$lookup" in
+    --restore) report_shaper=1; lookup='' ;;
+    --shaper) report_shaper=2; lookup='' ;;
+esac
 report_stale=0
 snapshot_bytes=0
 if [ "$lookup" = --stale ]; then
@@ -94,10 +194,41 @@ expire_live() {
     printf '{}\n' > "$tmp/live"
     : > "$tmp/flat"
 }
+# 只有计数刷新需要额外复核策略。原来缺失的策略也不得在核验期间出现。
+same_input() {
+    if [ -z "$3" ]; then missing "$1"; return; fi
+    [ -f "$1" ] && [ ! -L "$1" ] && cmp -s "$2" "$1" &&
+        [ "$3" = "$(stat -c '%d:%i:%s:%Y' "$1")" ]
+}
+rules_id='' apps_id='' app_json_id=''
 if [ "$lookup" = --app-limits ] || { { [ "$lookup" = --clients ] || [ "$lookup" = --slots ]; } && missing "$data/rules.json"; }; then
     printf '{}\n' > "$tmp/rules"
 else
     snapshot "$data/rules.json" "$tmp/rules" 4194304
+    rules_id=$ident
+fi
+# get-top 返回 3 才是合法缺键。取值失败时不允许用 0 解除原上限。
+shaper_field() {
+    if raw=$(sh "${HNC_JSON:-$base/bin/hnc_json}" get-top "$tmp/rules" "global_shaper_$1"); then
+        case "$1:$raw" in
+            enabled:true|enabled:false|down:0|up:0) ;;
+            down:\"*\"|up:\"*\")
+                raw=${raw#\"}; raw=${raw%\"}
+                case "$raw" in ''|*[!a-z0-9]*) return 1 ;; esac ;;
+            *) return 1 ;;
+        esac
+        printf '%s\n' "$raw"
+    else
+        [ "$?" = 3 ] || return 1
+        printf '%s\n' "$2"
+    fi
+}
+if [ "$report_shaper" != 0 ]; then
+    enabled=$(shaper_field enabled false) || exit 1
+    down=$(shaper_field down 0) || exit 1
+    up=$(shaper_field up 0) || exit 1
+    printf 'shaper %s %s %s\n' "$enabled" "$down" "$up"
+    [ "$report_shaper" != 2 ] || exit 0
 fi
 printf '{}\n' > "$tmp/live"
 : > "$tmp/flat"
@@ -105,13 +236,15 @@ printf '{}\n' > "$tmp/live"
 : > "$tmp/app_json"
 app_json=0
 app_flat=0
-if { [ "$lookup" != --clients ] || [ "$report_stale" = 1 ]; } && [ "$lookup" != --slots ] && [ "$lookup" != --whitelist ] && [ "$lookup" != --qos ] && ! missing "$data/app_limits.flat"; then
+if { [ "$lookup" != --clients ] || [ "$report_stale" = 1 ] || [ "$report_clsact" = 1 ]; } && [ "$lookup" != --slots ] && [ "$lookup" != --whitelist ] && [ "$lookup" != --qos ] && ! missing "$data/app_limits.flat"; then
     snapshot "$data/app_limits.flat" "$tmp/apps" 1048576
+    apps_id=$ident
     app_flat=1
 fi
-if { [ "$report_stale" = 1 ] || [ "$lookup" = --repairs ] || [ "$lookup" = --offload ] || [ "$lookup" = --app-limits ] || [ -z "$lookup" ]; } &&
+if { [ "$report_stale" = 1 ] || [ "$report_clsact" = 1 ] || [ "$lookup" = --repairs ] || [ "$lookup" = --offload ] || [ "$lookup" = --app-limits ] || [ -z "$lookup" ]; } &&
     ! missing "$data/app_limits.json"; then
     snapshot "$data/app_limits.json" "$tmp/app_json" 1048576
+    app_json_id=$ident
     sh "$base/bin/json_guard.sh" "$tmp/app_json" >/dev/null
     app_json=1
 fi
@@ -159,8 +292,16 @@ if [ "$report_stale" = 1 ]; then
     text_bytes=$(cat "$@" | tr -d '\000' | wc -c) || exit 1
     [ "$snapshot_bytes" -eq "$text_bytes" ] || exit 1
 fi
+# 与原生 appOwners.holds("", mac, mid, dm) 一致，保留尚有在用子类的设备位。
+# 一次读取全部归属，读取失败时由调用方保留旧映射，避免撤销仍需保护的编号。
+app_mids=''
+if [ "${report_clsact:-0}" = 1 ]; then
+    app_mids=$( . "$base/bin/tc_ownership.sh"; tc_app_recorded_parent "$base/run" "" --mids ) || exit 1
+fi
+counter_delta=
 build_plan() {
-awk -v report_stale="$report_stale" -v now="$now" -v stamp="$live_stamp" -v iface="$iface" -v lookup="$lookup" \
+awk -v counter_delta="$counter_delta" -v report_clsact="$report_clsact" -v report_stale="$report_stale" -v now="$now" -v stamp="$live_stamp" -v iface="$iface" -v lookup="$lookup" \
+    -v limit_ports="$limit_ports" -v app_mids="$app_mids" \
     -v has_json="$app_json" -v has_flat="$app_flat" -v compare_apps="$compare_apps" -v report_apps="$report_apps" '
 function skip() { while (ch() ~ /[ \t\r\n]/) pos++ }
 # 固定两段缓存，避免部分 awk 每次取字符都回到整张表的开头。
@@ -279,6 +420,31 @@ function read_apps(    i) {
     }
     pos++
 }
+# 只在动态表换代时比较。按 JSON 位置逐段比对计数值以外的所有原文，
+# 包括没有槽位的设备、未知字段和地址的完整会话、代次及确认时间。
+function unchanged(to,    text) {
+    text=piece(kept,to-kept)
+    part++
+    if (!second) original[part]=text
+    else if (!(part in original) || original[part]!=text) bad()
+}
+function counter(k,    start,raw,n,i,v) {
+    unchanged(pos)
+    start=pos
+    value()
+    raw=piece(start,pos-start)
+    if (k=="stats_families" || k=="stats_carry") {
+        if (substr(raw,1,1)!="[" || substr(raw,length(raw))!="]") bad()
+        n=split(substr(raw,2,length(raw)-2),v,",")
+        if (n!=4) bad()
+    } else { n=1; v[1]=raw }
+    for (i=1;i<=n;i++) {
+        if (v[i]!~/^[0-9]+$/ || length(v[i])>19 ||
+            (length(v[i])==19 && ("x" v[i])>"x9223372036854775807")) bad()
+    }
+    skipped+=pos-start
+    kept=pos
+}
 function object(kind,m,    k,n,v,key,external) {
     if (ch()!="{") bad()
     external=report_stale && kind~/^(limit_policies|policies|app_controls|conn_blocks|items|time_limits|category_blocks)$/
@@ -365,6 +531,8 @@ function object(kind,m,    k,n,v,key,external) {
             if (!macok(n) || used[kind,n]++) bad()
             if (kind=="rules") { order[++count]=n; object("rule",n) }
             else { clients[n]=1; object("client",n) }
+        } else if (counter_delta!="" && kind=="client" && k~/^(rx_bytes|tx_bytes|stats_families|stats_carry)$/) {
+            counter(k)
         } else {
             if (report_stale && kind=="rule") n=ch()
             v=value()
@@ -378,7 +546,7 @@ function object(kind,m,    k,n,v,key,external) {
                         (k=="delay_apply_mode" && v=="none"))) protect[m]=1
                 }
             }
-            if (kind=="client" && k~/^(mac|ip|iface|online|last_seen)$/) live[m,k]=v
+            if (kind=="client" && k~/^(mac|ip|iface|online|last_seen|sim)$/) live[m,k]=v
         }
         skip()
         if (ch()==",") { pos++; skip() }
@@ -394,6 +562,7 @@ function parse(s,kind) {
 function flag(m,k,fallback,   v) {
     if (!((m,k) in rule)) return fallback
     v=rule[m,k]
+    if (k=="app_qos") {gsub(/^[[:space:]]+|[[:space:]]+$/, "", v); v=tolower(v)}
     if (v~/^(true|1|on|yes)$/) return 1
     if (v~/^(false|0|off|no)$/) return 0
     invalid=k
@@ -438,6 +607,12 @@ function offload_device(m,    mid,limit,delay,sqm,app,rates,netem,pending,delay_
     sqm=flag(m,"sqm_enabled",0)
     app=flag(m,"app_qos",0)
     if (invalid!="") bad()
+    # 设备有效位与保留槽号分开。对照原生 needsMark，待恢复弱网仍持有叶子，
+    # 待同步限速由单独的修复流程持有，不能仅凭历史限速设置打标。
+    if (report_clsact) {
+        app=app || apps[m] || index(" " app_mids " "," " mid " ")>0
+        delay_pending=0
+    }
     return mid+0>0 && ((limit && !pending && rates>0) || (delay && !delay_pending && netem>0) || sqm || app)
 }
 # 仅识别可路由 IPv6 形式，地址本身仍由实时邻居表取得。
@@ -475,7 +650,10 @@ function client(m,    mid,d,u,enabled,conflict,app,ip,online,delay,netem) {
     }
     if (invalid!="") bad()
     ip=address[m]; online=(active[m] && (ip=="" || refs[ip]==1))
-    result[m]="client " m " " ((online && ip!="") ? ip : "-") " " (online+0) " " (mid+0) " " d " " enabled " " conflict " " app " " ((m in clients)+0)
+    if (limit_ports!="" && ip!="" && refs[ip]!=1) probe[m]=0
+    result[m]="client " m " " ((online && ip!="") ? ip : "-") " " (probe[m] ? (limit_ports!="" ? "probe" : "?") : online+0) " " (mid+0) " " d " " enabled " " conflict " " app " " ((m in clients)+0)
+    if (limit_ports!="") result[m]=result[m] " " ((online || probe[m]) && live[m,"iface"]!="" ? live[m,"iface"] : "-")
+    if (report_clsact) result[m]=result[m] " " (offload_device(m)+0)
     if (report_stale) result[m]=result[m] " " ((m in persisted)?persisted[m]:"-") " " (protect[m]+0)
 }
 function device(m,    mid,d,u,rtt,jitter,loss,ip,pending,target,sqm,app) {
@@ -542,6 +720,17 @@ FILENAME==ARGV[3] && NF && $1!~/^#/ {
 }
 report_stale && FILENAME!=ARGV[3] && FILENAME!=ARGV[4] { extra[FILENAME]=extra[FILENAME] $0 "\n" }
 END {
+    if (counter_delta!="") {
+        # 两份文档沿用同一个解析器。额外核对字节差，避免行读取掩盖末尾换行变化。
+        kept=1; parse(config,"live"); unchanged(docSize+1)
+        parts=part; first_bytes=skipped
+        for (i in seen) delete seen[i]
+        for (i in used) delete used[i]
+        second=1; part=skipped=0
+        kept=1; parse(current,"live"); unchanged(docSize+1)
+        if (part!=parts || skipped-first_bytes!=counter_delta+0) bad()
+        exit 0
+    }
     for (i=6;i<ARGC;i++) {
         path=ARGV[i]; source=path; sub(/^.*\//,"",source)
         parse(extra[path],source)
@@ -550,8 +739,11 @@ END {
         if (source=="conn_blocks" && !((source,"","items") in seen)) bad()
     }
     if (has_json) parse(app_doc,"appdoc")
-    if (app_error && (lookup=="--offload" || lookup=="--app-limits" || lookup=="--repairs" || lookup=="")) bad()
+    if (app_error && (report_clsact || lookup=="--offload" || lookup=="--app-limits" || lookup=="--repairs" || lookup=="")) bad()
     if (lookup=="--app-limits") {
+        # 标记高六位仅有 63 个非零槽。与原生恢复一致，按全表正速率项
+        # 预检，不因当前暂时没有地址而让超额配置写入或撤掉旧队列。
+        if ((has_json ? json_count : flat_count)>63) bad()
         # 撤销和故障恢复取两份配置的并集保护父类。只有实际重建应用子树前，
         # 才需要私有快照中两个来源的同一键指向同一目标。
         if (compare_apps && has_json && has_flat) {
@@ -605,8 +797,18 @@ END {
     if (flat_error) bad()
     parse(current,"live")
     oldest=newest=stamp+0
+    if (limit_ports!="") {
+        n=split(limit_ports,ports," ")
+        if (n<2 || ports[1]!=iface) bad()
+        for (i=1;i<=n;i++) {
+            if (ports[i]!~/^[a-zA-Z0-9_.:-]+$/ || allowed[ports[i]]++) bad()
+        }
+    }
     for (m in clients) {
-        if (live[m,"iface"]!="" && live[m,"iface"]!=iface) continue
+        if (limit_ports!="") {
+            if (m~/^02:5e:00:/ || live[m,"sim"]~/^(true|1)$/) continue
+            if (live[m,"iface"]!="" && !(live[m,"iface"] in allowed)) continue
+        } else if (live[m,"iface"]!="" && live[m,"iface"]!=iface) continue
         if (live[m,"mac"]!="" && tolower(live[m,"mac"])!=m) continue
         ip=live[m,"ip"]
         if (((m,"online") in live) && live[m,"online"]!~/^(true|1)$/) continue
@@ -616,8 +818,16 @@ END {
             if (ts+0<oldest) oldest=ts+0
             if (ts+0>newest) newest=ts+0
         }
+        if (limit_ports!="" && live[m,"iface"]=="") {
+            if (ipok(ip)) { refs[ip]++; address[m]=ip; probe[m]=1 }
+            else if (ip=="" || ip=="-" || ip6ok(ip)) probe[m]=1
+            continue
+        }
         if (ipok(ip)) { refs[ip]++; address[m]=ip; active[m]=1 }
-        else if ((m,"online") in live && (ip=="" || ip=="-" || ip6ok(ip))) active[m]=1
+        else if (ip=="" || ip=="-" || ip6ok(ip)) {
+            if ((m,"online") in live) active[m]=1
+            else if (lookup=="--clients" && !report_stale && iface!="-") probe[m]=1
+        }
     }
     # 仅供下方发布前复核，不输出到调用者。覆盖文件时间和已采纳的逐条证据。
     if (stamp!="") printf "%.0f:%.0f\n", oldest, newest
@@ -650,17 +860,58 @@ for pass in 1 2; do
     case "$bounds" in *[!0-9:]*|:*|*:|*:*:*) exit 1 ;; *:*) ;; *) exit 1 ;; esac
     case "$rows" in *"$newline"*) rows=${rows#*"$newline"} ;; *) rows= ;; esac
 
+    # 只有空地址且无明确在线状态才允许由实时 IPv6 补充。clsact 与客户端行
+    # 使用同一次 NDP 快照。读取失败时不把任何未知设备判在线。
+    case "$limit_ports:$report_clsact:$rows" in
+        :1:?*|:0:*" ? "*)
+            neighbors=$(plan_neighbors6 "$iface") || {
+                # 整表覆盖前必须得到可核实的邻居快照。单设备限速可退回预存。
+                [ "$report_clsact" = 0 ] || exit 1
+                neighbors=""
+            }
+            rows=$(printf '%s\n' "$neighbors" "$rows" | awk -v clsact="$report_clsact" '
+                NF==2 {known[$2]=1; if(clsact) print "v6",$1,$2; next}
+                $1=="client" {if ($4=="?") $4=(($2 in known)+0); print}
+            ') || exit 1
+            ;;
+    esac
     published=$(date +%s) || exit 1
     [ -f "$live_src" ] && [ ! -L "$live_src" ] || exit 1
     current=$(stat -c '%d:%i:%s:%Y' "$live_src") || exit 1
     if [ "$current" != "$live_id" ]; then
-        # 定期原子刷新相同内容不应阻止恢复。只有大小一致且比对期间未再次换代才接受。
+        # 原件相同沿用旧快照。只有看门狗的 JSON 可再取一次稳定副本核实纯计数变化。
         bytes=${current%:*}
-        [ "${bytes##*:}" = "$live_size" ] && cmp -s "$live_copy" "$live_src" || exit 1
+        difference=1
+        if [ "${bytes##*:}" = "$live_size" ]; then
+            difference=0
+            cmp -s "$live_copy" "$live_src" || difference=$?
+        fi
+        if [ "$difference" != 0 ]; then
+            [ "$difference" = 1 ] && [ "$live_src" = "$base/data/devices.json" ] &&
+                [ "$report_stale" = 0 ] && [ "$report_clsact" = 0 ] || exit 1
+            # JSON 与 flat 互斥。复用空置的 flat 副本，保留中断回收的目录白名单。
+            refreshed="$tmp/flat"
+            snapshot "$live_src" "$refreshed" 4194304
+            [ "$ident" = "$current" ] || exit 1
+            sh "$base/bin/json_guard.sh" "$refreshed" >/dev/null || exit 1
+            # 部分 awk 把空字节当作行尾，不能以合法前缀证明后续内容相同。
+            text_bytes=$(cat "$live_copy" "$refreshed" | tr -d '\000' | wc -c) || exit 1
+            [ "$text_bytes" -eq "$((live_size + size))" ] || exit 1
+            counter_delta=$((size-live_size))
+            build_plan "$live_copy" "$refreshed" || exit 1
+            same_input "$data/rules.json" "$tmp/rules" "$rules_id" || exit 1
+            if [ "$lookup" != --clients ]; then
+                same_input "$data/app_limits.flat" "$tmp/apps" "$apps_id" &&
+                    same_input "$data/app_limits.json" "$tmp/app_json" "$app_json_id" || exit 1
+            fi
+            published=$(date +%s) || exit 1
+        fi
     fi
     if [ "$published" != "$now" ] || [ "$current" != "$live_id" ]; then
         live_window "$published" "$live_stamp" "${current##*:}" "${bounds%:*}" "${bounds#*:}" || {
-            case "$?" in
+            rc=$?
+            [ -z "$counter_delta" ] || exit 1
+            case "$rc" in
                 3) expire_live; build_plan "$@"; exit ;;
                 # 仍是有效文件，只重新计算一次跨过时限的行，不重新读取配置或设备表。
                 4) [ "$pass" = 1 ] || exit 1; now=$published; continue ;;

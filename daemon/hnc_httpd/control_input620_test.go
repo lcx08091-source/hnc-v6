@@ -17,7 +17,7 @@ func TestControlInput620DuplicateSnapshot(t *testing.T) {
 		_, page := s.buildDevicesPayload()
 		v := buildVectorLiveSummary(s, now)
 		_, ok := s.limitCtl.readDevices(true, now)
-		active := s.activityClients(now)
+		active := s.activityClients(now, readLiveHotspotState(s.hncDir))
 		if page["devices_available"] != false || v.DevicesAvailable || v.Online != 0 || ok || active != 0 {
 			t.Errorf("重复行应视为不可用 devices=%v vector=%v online=%d policy=%v activity=%d", page["devices_available"], v.DevicesAvailable, v.Online, ok, active)
 		}

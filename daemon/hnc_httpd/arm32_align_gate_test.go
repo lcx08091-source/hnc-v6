@@ -894,7 +894,7 @@ func TestCoreHubHotUpgradeSilentShmFallbackAndArtEnvWhitelist(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Build a valid v2 image as template, then mutate into hot-upgrade transient states.
+	// 使用当前布局构造旧版和升级期间的中间状态。
 	tmpShm := filepath.Join(t.TempDir(), shm.DefaultFileName)
 	tw, err := shm.OpenWriterPath(tmpShm, true)
 	if err != nil {
@@ -907,6 +907,8 @@ func TestCoreHubHotUpgradeSilentShmFallbackAndArtEnvWhitelist(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	v3Img := append([]byte(nil), validImg...)
+	binary.LittleEndian.PutUint32(v3Img[8:12], 3)
 	v1Img := append([]byte(nil), validImg...)
 	binary.LittleEndian.PutUint32(v1Img[8:12], 1) // simulate old RC3 Version=1
 
@@ -922,6 +924,7 @@ func TestCoreHubHotUpgradeSilentShmFallbackAndArtEnvWhitelist(t *testing.T) {
 		wantReason string
 	}{
 		{"schema_v1", v1Img, "schema_mismatch"},
+		{"schema_v3", v3Img, "schema_mismatch"},
 		{"short_region", shortImg, "short_region"},
 		{"bad_magic", badMagicImg, "bad_magic"},
 	}

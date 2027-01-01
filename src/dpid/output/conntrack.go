@@ -398,7 +398,7 @@ func dumpCTNetlinkFamily(family uint8, seq uint32, maxLines int, onLine func(str
 		return 0, err
 	}
 
-	req := buildCTNetlinkDumpReq(family, seq)
+	req := ConntrackDumpRequest(family, seq)
 	for {
 		err := syscall.Sendto(fd, req, 0, &syscall.SockaddrNetlink{Family: syscall.AF_NETLINK})
 		if errors.Is(err, syscall.EINTR) {
@@ -439,9 +439,11 @@ func dumpCTNetlinkFamily(family uint8, seq uint32, maxLines int, onLine func(str
 	}
 }
 
-func buildCTNetlinkDumpReq(family uint8, seq uint32) []byte {
+// ConntrackDumpRequest builds the IPCTNL_MSG_CT_GET request shared by the
+// connection panel and the daemon. Netlink headers use native byte order.
+func ConntrackDumpRequest(family uint8, seq uint32) []byte {
 	req := make([]byte, ctNlHdrLen+ctNfGenMsgLen)
-	native := binary.LittleEndian
+	native := binary.NativeEndian
 	native.PutUint32(req[0:4], uint32(len(req)))
 	native.PutUint16(req[4:6], ctnlMsgGet)
 	native.PutUint16(req[6:8], syscall.NLM_F_REQUEST|syscall.NLM_F_DUMP)
@@ -708,7 +710,9 @@ func parseCTCounters(b []byte) ctCounters {
 	return c
 }
 
-func ctTCPStateName(st uint8) string {
+// ConntrackTCPStateName returns the nf_conntrack TCP state name. An unknown
+// value has no label in either the JSON view or the proc-compatible line.
+func ConntrackTCPStateName(st uint8) string {
 	switch st {
 	case 1:
 		return "SYN_SENT"
@@ -765,7 +769,7 @@ func formatCTCompatLine(e ctEntryData) string {
 	sb.WriteString(strconv.FormatUint(uint64(e.timeout), 10))
 
 	if e.orig.proto == 6 && e.hasTCPSt {
-		if st := ctTCPStateName(e.tcpState); st != "" {
+		if st := ConntrackTCPStateName(e.tcpState); st != "" {
 			sb.WriteByte(' ')
 			sb.WriteString(st)
 		}

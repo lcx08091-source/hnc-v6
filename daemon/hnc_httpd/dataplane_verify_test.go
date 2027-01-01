@@ -216,7 +216,7 @@ func TestDataplaneVerifyFourVerdictsAndDelta(t *testing.T) {
 			case strings.Contains(joined, "hnc_clsact_ctl check wlan2"):
 				return clsactReportText(clsactTestReport("wlan2", 11)), nil
 			case strings.Contains(joined, "tc filter show dev wlan2 ingress"):
-				return "filter parent ffff: protocol all pref 1 bpf chain 0 handle 0x1 hnc_clsact direct-action\nfilter parent ffff: protocol all pref 2 u32 chain 0 action mirred (Egress Redirect to device ifb0)\n", nil
+				return "filter parent ffff: protocol all pref 1 bpf chain 0 handle 0x1 hnc_clsact direct-action\nfilter parent ffff: protocol all pref 2 matchall chain 0 action mirred (Egress Redirect to device ifb0)\n", nil
 			case strings.Contains(joined, "tc filter show dev wlan2"):
 				return "filter parent 1: protocol all pref 50 fw chain 0 handle 0x00810000/0x00ff0000 fw classid 1:100\n" +
 					"filter parent 1: protocol all pref 50 fw chain 0 handle 0x00820000/0x00ff0000 fw classid 1:2\n" +
@@ -239,6 +239,7 @@ func TestDataplaneVerifyFourVerdictsAndDelta(t *testing.T) {
 		Snaps: snaps,
 	}
 
+	dpUseSynchronousCounters(env)
 	// 第一帧只建立基线，已有累计值不能证明本窗口有流量。
 	rep1 := runDataplaneVerify(env, dpVerifyOptions{})
 	if len(rep1.Devices) != 5 || rep1.Devices[0].ReasonCode != "baseline" || rep1.Devices[0].AppClasses[0].Verdict != "idle" {
@@ -706,6 +707,7 @@ func TestDataplaneVerifyRC4RatioBypassAndUnavailableAndHonestBPFMaps(t *testing.
 		Snaps: snaps,
 	}
 
+	dpUseSynchronousCounters(env)
 	// 1. 首帧建基线 + 验证 BPF Map 不可读时诚实置 BpfMapReadable=false 且条目数为 0 (绝不拿 rules.json 条数冒充!)
 	rep1 := runDataplaneVerify(env, dpVerifyOptions{})
 	if rep1.BPFMaps.BpfMapReadable || rep1.BPFMaps.MACMarkEntries != 0 || rep1.BPFMaps.IPMarkEntries != 0 {

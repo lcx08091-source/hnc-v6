@@ -146,11 +146,13 @@ func (s *server) saveExpressConfig(e *vectorExpressEngine, patch expressPatch) (
 		return 409, errors.New("其他配置操作正在进行，请刷新后重试")
 	}
 	defer s.actionMu.Unlock()
-	if err := checkConfigWriteTarget(s.hncDir); err != nil {
-		return 503, err
-	}
 	e.cfgSaveMu.Lock()
 	defer e.cfgSaveMu.Unlock()
+	release, err := acquireConfigWriteLock(s.hncDir)
+	if err != nil {
+		return 503, err
+	}
+	defer release()
 	current, err := e.readExpressConfig()
 	if err != nil {
 		return 503, err

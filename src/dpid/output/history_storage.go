@@ -118,12 +118,16 @@ func appendHistoryRows(path string, appendTo func(*bufio.Writer) error) error {
 
 // 一个批次写入失败时撤销尚未提交的尾部。保留原文件未换行的末条完整记录。
 func appendHistoryBatch(f *os.File, appendTo func(*bufio.Writer) error) error {
+	return appendHistoryData(f, true, appendTo)
+}
+
+func appendHistoryData(f *os.File, separate bool, appendTo func(*bufio.Writer) error) error {
 	offset, err := f.Seek(0, io.SeekEnd)
 	if err != nil {
 		return err
 	}
 	dst := bufio.NewWriter(f)
-	if offset > 0 {
+	if separate && offset > 0 {
 		var last [1]byte
 		if _, err = f.ReadAt(last[:], offset-1); err != nil {
 			return err
@@ -169,6 +173,7 @@ func MigrateLegacyHistory(legacyDir, targetDir string) error {
 		return err
 	}
 	var first error
+	var pending *HistorySampler
 	for _, entry := range files {
 		name := entry.Name()
 		if !strings.HasPrefix(name, HistoryFilePrefix) || !strings.HasSuffix(name, HistoryFileSuffix) {
@@ -178,7 +183,21 @@ func MigrateLegacyHistory(legacyDir, targetDir string) error {
 		if _, err := time.Parse("20060102", day); err != nil {
 			continue
 		}
-		if err := migrateSingleHistoryFile(filepath.Join(legacyDir, name), filepath.Join(targetDir, name)); err != nil && first == nil {
+		if pending == nil {
+			pending = &HistorySampler{dir: targetDir}
+			if err := pending.loadPending(time.UTC); err != nil {
+				return err
+			}
+		}
+		dst := filepath.Join(targetDir, name)
+		// 不能在待补偏移处插入旧行。只补齐已定位的前缀，保留凭据供启动采样器复核。
+		if pending.position != nil && pending.pathFor(pending.pendingAt) == dst {
+			if _, err := pending.commitNextDay(); err != nil {
+				first = errors.Join(first, err)
+				continue
+			}
+		}
+		if err := migrateSingleHistoryFile(filepath.Join(legacyDir, name), dst); err != nil && first == nil {
 			first = err
 		}
 	}
@@ -258,12 +277,13 @@ func migrateSingleHistoryFile(src, dst string) error {
 	}
 
 	// 源文件达到极端大小时不再扩张内存，不删除未迁移的内容。
-	keys := make(map[[sha256.Size]byte]struct{})
+	// 相同内容也可能是同一秒的两次真实增量。只抵消目标已有的份数。
+	keys := make(map[[sha256.Size]byte]int)
 	if err := scanHistoryLines(old, func(b []byte) error {
 		if len(keys) >= maxClients*maxCompiledRules {
 			return errors.New("DPI 历史迁移行数超过内存预算")
 		}
-		keys[sha256.Sum256(b)] = struct{}{}
+		keys[sha256.Sum256(b)]++
 		return nil
 	}); err != nil {
 		return err
@@ -273,17 +293,25 @@ func migrateSingleHistoryFile(src, dst string) error {
 		return err
 	}
 	defer target.Close()
-	if err := scanHistoryLines(target, func(b []byte) error { delete(keys, sha256.Sum256(b)); return nil }); err != nil {
+	if err := scanHistoryLines(target, func(b []byte) error {
+		key := sha256.Sum256(b)
+		if keys[key] > 1 {
+			keys[key]--
+		} else {
+			delete(keys, key)
+		}
+		return nil
+	}); err != nil {
 		return err
 	}
 	if len(keys) > 0 {
 		if err := appendHistoryBatch(target, func(dst *bufio.Writer) error {
 			return scanHistoryLines(old, func(line []byte) error {
 				key := sha256.Sum256(line)
-				if _, ok := keys[key]; !ok {
+				if keys[key] == 0 {
 					return nil
 				}
-				delete(keys, key)
+				keys[key]--
 				if _, err := dst.Write(line); err != nil {
 					return err
 				}

@@ -153,14 +153,21 @@ sqm_preferred_leaf() {
     esac
 }
 
+tc_needs_v6_redirect() {
+    tc_valid_iface "$1" && [ "$(cat "/proc/sys/net/ipv6/conf/$1/disable_ipv6" 2>/dev/null)" != 1 ]
+}
+
 tc_has_ifb_redirect() {
-    local dump pref2
+    local dump pref2 family=ip
     dump=$(tc_ingress_dump "$1") || return 2
-    pref2=$(tc_read_mirred "$dump" 2) || pref2=""
+    tc_needs_v6_redirect "$1" && family=all
+    pref2=$(tc_read_mirred "$dump" 2 "$family") || return 1
     case "$pref2" in
-        'all matchall') return 0 ;;
-        'ip u32') [ "$(tc_read_mirred "$dump" 3)" = 'ipv6 u32' ] ;;
-        *) [ "$(tc_read_mirred "$dump" 1)" = 'all matchall' ] ;;
+        'all matchall'|'all u32') return 0 ;;
+        'ip u32'|'ip matchall')
+            [ "$family" = ip ] && return 0
+            case "$(tc_read_mirred "$dump" 3 ipv6)" in 'ipv6 u32'|'ipv6 matchall') return 0 ;; *) return 1 ;; esac ;;
+        *) return 1 ;;
     esac
 }
 tc_ifb_up() {
@@ -383,6 +390,11 @@ lowlat_leaf_set() {
             sfq) set -- perturb 10 ;;
             *) continue ;;
         esac
+        if [ "$cid" = 9999 ] && [ "$op" = replace ] && tc_leaf_matches "$dev" "$cid" "$handle" "$k"; then
+            netem_same_port "$dev" "$idx" && tc_lock_verify || return 1
+            LOWLAT_APPLIED=$k
+            return 0
+        fi
         netem_same_port "$dev" "$idx" && tc_lock_verify || return 1
         if ! tc qdisc "$op" dev "$dev" parent "$parent" handle "${handle}:" "$k" "$@" 2>/dev/null; then
             case "$k" in cake|fq_codel) ;; *) continue ;; esac
@@ -2143,13 +2155,13 @@ _ve_up_shaper_active() {
 }
 
 # 只有已拥有且可读回的根类才能改速。0 表示撤销该方向限制，不创建新树。
-# 预检两个方向后再写，兼容脚本与原生路径使用相同的 64 kbit..10 Gbit 边界。
+# 预检两个方向后再写，兼容脚本与原生路径使用相同的 64..10485760 kbit/s 边界。
 gs_valid_rate() {
-    case "$1" in 0|0mbit|0kbit) return 0 ;; esac
+    case "$1" in 0|0mbit|0kbit|0gbit) return 0 ;; esac
     awk -v r="$1" 'BEGIN {
         if (r !~ /^[0-9]+(kbit|mbit)$/) exit 1
         v=(r+0)*(r ~ /mbit$/ ? 1000 : 1)
-        exit !(v >= 64 && v <= 10000000)
+        exit !(v >= 64 && v <= 10485760)
     }'
 }
 
@@ -2478,24 +2490,65 @@ $3
 EOF
     gs_write "$1" "$2" "$r" "$c" restore "$b" "$cb" "$4"
 }
-# 无此接口或无 HNC 根时，关闭目标无需操作。已有归属凭据但内核不可读时拒绝假成功。
+# 只有缺文件或合法的其他代次才能排除本口，损坏的凭据也要留待核实。
+gs_active_index() {
+    local file="$HNC_DIR/run/tc_shaper_active_$1" old
+    if [ ! -e "$file" ] && [ ! -L "$file" ]; then echo -; return 0; fi
+    old=$(tc_marker_value "$file") || return 1
+    case "$old" in ''|0*|*[!0-9]*) return 1 ;; esac
+    [ "${#old}" -le 10 ] && [ "$old" -le 2147483647 ] || return 1
+    printf '%s\n' "$old"
+}
+
+# 归属标记用于授权；活动标记仅表示曾参与，缺少授权时必须停止撤销。
+# 已消失或换代的网卡不再参与，未参与的外部 HTB 不读写其类。
 gs_reset_needed() {
-    local dev=$1 dump
+    local dev=$1 idx old
+    if ! idx=$(tc_ifindex "$dev"); then
+        [ ! -d "${HNC_SYS_NET:-/sys/class/net}/$dev" ] || return 2
+        return 1
+    fi
     if ! tc_root_marker "$dev" >/dev/null; then
-        dump=$(tc_dump_dev qdisc "$dev") || return 2
-        if printf '%s\n' "$dump" | grep -Eq '^qdisc htb 1: (root|parent 0?:1)( |$)'; then
-            return 2
-        fi
+        old=$(gs_active_index "$dev") && [ "$old" != "$idx" ] || return 2
         return 1
     fi
     tc_htb_owned "$dev" || return 2
 }
 
+# 先记录所有根及活动代次。整组读回通过后才确认限速方向。
+gs_plan_root() {
+    local dev=$1 idx=$2 prev prior
+    tc_ifindex "$dev" "$idx" && prev=$(gs_read "$dev") && prior=$(gs_active_index "$dev") || return 1
+    GS_PLAN="$GS_PLAN$dev $idx $3 $4 $prior $prev
+"
+}
+
+gs_record_root() {
+    local file="$HNC_DIR/run/tc_shaper_active_$1" value=$2
+    [ "$value" != "$3" ] || return 0
+    if [ "$value" = - ]; then rm -f "$file"; else tc_save_marker "$file" "$value"; fi
+}
+
+# 只允许默认根进入初始化。外部 HTB 即使句柄和 HNC 相同也不接管。
+gs_prepare_root() {
+    local dev=$1 idx=$2 dump
+    tc_ifindex "$dev" "$idx" && tc_lock_verify || return 1
+    tc_htb_owned "$dev" && return 0
+    [ "$3" != tune ] && dump=$(tc_dump_dev qdisc "$dev") && tc_builtin_root "$dump" || return 1
+    if [ "$dev" = "$IFB_IFACE" ]; then
+        ensure_ifb_root_v1 || return 1
+    else
+        tc_ifindex "$dev" "$idx" && ensure_egress_htb_ready "$dev" set_global_shaper || return 1
+    fi
+    tc_ifindex "$dev" "$idx" && tc_htb_owned "$dev"
+}
+
 set_global_shaper() {
     local iface=$1 want=$2 down_rate=${3:-0} up_rate=${4:-0} kind=${5:-setup}
-    local prev_d= prev_u= di= ui= down=0 up=0 partial=0 rc=0 rollback=0
-    local down_active up_active wrote_up=0 GS_CHILD_ROLLBACK="" GS_NEW_DEFAULTS="" GS_APP_ROLLBACK=""
-    local GS_DOWN_TREE="" GS_UP_TREE="" ap_idx=""
+    local up=0 down=0 partial=0 down_only=0 rc=0 rollback=0 covered_down=0
+    local GS_CHILD_ROLLBACK="" GS_NEW_DEFAULTS="" GS_APP_ROLLBACK="" GS_IN_PROGRESS=1
+    local GS_DOWN_TREE="" GS_UP_TREE="" GS_PLAN="" ap_idx targets count budget n=0
+    local dev idx rate active prior desired prev ui expected trees="" undo="" verified="" path=0
     tc_valid_iface "$iface" && [ "$iface" != "$IFB_IFACE" ] || return 1
     case "$want" in
         on)
@@ -2511,84 +2564,122 @@ set_global_shaper() {
         off) ;;
         *) return 1 ;;
     esac
-    down_active=$down; up_active=$up
-    if [ "$want" = on ]; then ap_idx=$(tc_ifindex "$iface") || return 1; fi
-    # 仅在显式设置时允许由初始化入口补齐缺少的树。热更新与恢复绝不递归建树。
+    ap_idx=$(tc_ifindex "$iface") && targets=$(tc_wifi_targets "$iface" "$ap_idx") || return 1
+    count=$(printf '%s\n' "$targets" | awk 'END{print NR}') || return 1
+    if [ "$down" = 1 ] && [ "$count" -gt 1 ]; then
+        budget=$(awk -v r="$down_rate" 'BEGIN{printf "%.0f",(r+0)*(r~/mbit$/ ? 1000 : 1)}') || return 1
+        [ "$budget" -ge "$count" ] || return 1
+    fi
     if [ "$up" = 1 ]; then
-        if [ "$kind" = setup ] && uplink_supported_runtime && ! tc_ifb_path_ready "$iface"; then
-            if ensure_ifb_root_v1 && tc_htb_owned "$IFB_IFACE"; then
-                ensure_ingress_mirred_v1 "$iface" || log "global shaper: ingress unavailable"
+        # 所有入口共享一棵 IFB 树，只有开启上行时才允许尝试补齐。
+        if ui=$(tc_ifindex "$IFB_IFACE"); then
+            gs_prepare_root "$IFB_IFACE" "$ui" "$kind" || ui=''
+        elif [ "$kind" != tune ] && ensure_ifb_root_v1 && tc_htb_owned "$IFB_IFACE"; then
+            ui=$(tc_ifindex "$IFB_IFACE") || return 1
+        fi
+    fi
+    while read -r dev idx; do
+        tc_ifindex "$dev" "$idx" && tc_lock_verify || return 1
+        if [ "$down" = 1 ]; then
+            if gs_prepare_root "$dev" "$idx" "$kind"; then
+                rate=$down_rate
+                if [ "$count" -gt 1 ]; then
+                    rate=$((budget/count + (n < budget%count)))kbit
+                fi
+                gs_plan_root "$dev" "$idx" "$rate" 1 || return 1
+                covered_down=1
+            elif [ "$count" -gt 1 ] && ! tc_root_marker "$dev" >/dev/null &&
+                    prior=$(gs_active_index "$dev") && [ "$prior" != "$idx" ]; then
+                echo "GLOBAL_SHAPER_MISSING=down $dev $idx"
+                partial=1
+            else
+                return 1
+            fi
+        elif gs_reset_needed "$dev"; then
+            gs_plan_root "$dev" "$idx" "$DEFAULT_RATE" 0 || return 1
+        else
+            [ "$?" = 1 ] || return 1
+        fi
+        n=$((n+1))
+        if [ "$up" = 1 ]; then
+            if [ -n "$ui" ] && [ "$kind" != tune ] && ! tc_ifb_path_ready "$dev" &&
+                    uplink_supported_runtime && tc_ifindex "$dev" "$idx" && tc_ifindex "$IFB_IFACE" "$ui"; then
+                ensure_ingress_mirred_v1 "$dev" || log "global shaper: ingress unavailable on $dev"
+            fi
+            if [ -n "$ui" ] && tc_ifb_path_ready "$dev"; then
+                verified="$verified$dev $idx
+"
+                path=1
+            else
+                echo "GLOBAL_SHAPER_MISSING=up $dev $idx"
+                partial=1
             fi
         fi
-        if ! tc_htb_owned "$IFB_IFACE" || ! tc_ifb_path_ready "$iface"; then
-            if [ "$down" = 0 ]; then echo "GLOBAL_SHAPER=unsupported"; return 66; fi
-            partial=1
-        fi
-    fi
-    if [ "$down" = 1 ]; then
-        if [ "$kind" = setup ]; then ensure_egress_htb_ready "$iface" "set_global_shaper" || return 1; fi
-        tc_htb_owned "$iface" || return 1
-    else
-        down_rate=$DEFAULT_RATE
-        gs_reset_needed "$iface" && down=1 || { [ "$?" = 1 ] || return 1; }
-    fi
-    if [ "$up" = 0 ]; then
-        up_rate=$DEFAULT_RATE
-        gs_reset_needed "$IFB_IFACE" && up=1 || { [ "$?" = 1 ] || return 1; }
-    elif [ "$partial" = 1 ]; then
-        up=0
-    fi
-    if [ "$down" = 1 ]; then
-        di=$(tc_ifindex "$iface") && prev_d=$(gs_read "$iface") || return 1
-        [ -z "$ap_idx" ] || [ "$di" = "$ap_idx" ] || return 1
-        ap_idx=$di
-    fi
+    done <<EOF
+$targets
+EOF
+    # 主口仅决定排序。主口缺失也可保护其他路径，但不能整组都没有实际覆盖。
+    if [ "$down" = 1 ] && [ "$covered_down" = 0 ] && [ "$path" = 0 ]; then return 1; fi
     if [ "$up" = 1 ]; then
-        ui=$(tc_ifindex "$IFB_IFACE") && prev_u=$(gs_read "$IFB_IFACE") || return 1
+        if [ "$path" = 1 ]; then
+            gs_plan_root "$IFB_IFACE" "$ui" "$up_rate" 1 || return 1
+        elif [ "$down" = 0 ]; then echo "GLOBAL_SHAPER=unsupported"; return 66
+        else down_only=1; fi
+    elif gs_reset_needed "$IFB_IFACE"; then
+        ui=$(tc_ifindex "$IFB_IFACE") && gs_plan_root "$IFB_IFACE" "$ui" "$DEFAULT_RATE" 0 || return 1
+    else
+        [ "$?" = 1 ] || return 1
     fi
 
-    if [ -n "$di" ]; then
-        gs_write "$iface" "$di" "$down_rate" "$down_rate" "$down_active" || rc=1
-    fi
-    if [ "$rc" = 0 ] && [ -n "$ui" ]; then
-        wrote_up=1
-        gs_write "$IFB_IFACE" "$ui" "$up_rate" "$up_rate" "$up_active" || rc=1
-    fi
-    if [ "$rc" = 0 ] && [ "$want" = on ] && [ "$partial" = 0 ] && _rate_is_nonzero "${4:-0}"; then
-        tc_ifb_path_ready "$iface" || rc=1
-    fi
-    if [ "$rc" = 0 ]; then
-        [ -z "$di" ] || gs_confirm_tree "$iface" "$di" "$GS_DOWN_TREE" || rc=1
-        [ -z "$ui" ] || gs_confirm_tree "$IFB_IFACE" "$ui" "$GS_UP_TREE" || rc=1
-    fi
-    # AQM 是可选升级。缺算法时仍保留已验收的 HTB；代次或锁变更必须退出。
-    if [ "$rc" = 0 ] && [ "$want" = on ] && [ "$kind" = setup ]; then
-        if [ "$down_active" = 1 ]; then
-            global_shaper_default_leaf "$iface" "$di" || log "global shaper: no AQM leaf on $iface default class"
+    while read -r dev idx rate active prior prev; do
+        [ -n "$dev" ] || continue
+        undo="$dev $idx $rate $active $prior $prev
+$undo"
+        gs_write "$dev" "$idx" "$rate" "$rate" "$active" || { rc=1; break; }
+        if [ "$dev" = "$IFB_IFACE" ]; then expected=$GS_UP_TREE; else expected=$GS_DOWN_TREE; fi
+        trees="$trees$(printf '%s\n' "$expected" | awk -v d="$dev" '{print d "|" $0}')
+"
+    done <<EOF
+$GS_PLAN
+EOF
+    while read -r dev idx; do
+        [ "$rc" = 0 ] && [ -n "$dev" ] || break
+        tc_ifindex "$dev" "$idx" && tc_ifb_path_ready "$dev" || rc=1
+    done <<EOF
+$verified
+EOF
+    while read -r dev idx rate active prior prev; do
+        [ "$rc" = 0 ] && [ -n "$dev" ] || break
+        expected=$(printf '%s\n' "$trees" | awk -v d="$dev|" 'index($0,d)==1{print substr($0,length(d)+1)}')
+        gs_confirm_tree "$dev" "$idx" "$expected" || { rc=1; break; }
+        if [ "$active" = 1 ] && [ "$kind" = setup ]; then
+            global_shaper_default_leaf "$dev" "$idx" || log "global shaper: no AQM leaf on $dev default class"
         fi
-        tc_ifindex "$iface" "$ap_idx" && tc_lock_verify || rc=1
-        if [ "$rc" = 0 ] && [ "$partial" = 0 ] && [ "$up_active" = 1 ]; then
-            global_shaper_default_leaf "$IFB_IFACE" "$ui" || log "global shaper: no AQM leaf on $IFB_IFACE default class"
-        fi
-    fi
+        desired=-
+        [ "$active" = 0 ] || desired=$idx
+        tc_ifindex "$dev" "$idx" && tc_lock_verify && gs_record_root "$dev" "$desired" "$prior" || rc=1
+    done <<EOF
+$GS_PLAN
+EOF
     if [ "$rc" = 0 ]; then
-        [ -z "$ap_idx" ] || tc_ifindex "$iface" "$ap_idx" || rc=1
-        [ -z "$ui" ] || tc_ifindex "$IFB_IFACE" "$ui" || rc=1
-        tc_lock_verify || rc=1
+        [ "$targets" = "$(tc_wifi_targets "$iface" "$ap_idx")" ] && tc_lock_verify || rc=1
     fi
     if [ "$rc" != 0 ]; then
-        if [ "$wrote_up" = 1 ]; then
-            gs_restore "$IFB_IFACE" "$ui" "$prev_u" "$up_rate" || rollback=1
-        fi
-        if [ -n "$di" ]; then
-            gs_restore "$iface" "$di" "$prev_d" "$down_rate" || rollback=1
-        fi
+        while read -r dev idx rate active prior prev; do
+            [ -n "$dev" ] || continue
+            gs_restore "$dev" "$idx" "$prev" "$rate" &&
+                desired=$(gs_active_index "$dev") && gs_record_root "$dev" "$prior" "$desired" || rollback=1
+        done <<EOF
+$undo
+EOF
         gs_restore_children || rollback=1
         if [ "$rollback" != 0 ]; then echo "GLOBAL_SHAPER=rollback_failed"; else echo "GLOBAL_SHAPER=failed_restored"; fi
         return 1
     fi
     if [ "$want" = off ]; then echo "GLOBAL_SHAPER=off"; return 0; fi
-    if [ "$partial" = 1 ]; then echo "GLOBAL_SHAPER=down_only"; return 8; fi
+    [ "$partial" = 0 ] || [ "$count" = 1 ] || echo "GLOBAL_SHAPER=partial"
+    [ "$down_only" = 0 ] || echo "GLOBAL_SHAPER=down_only"
+    [ "$partial" = 0 ] || return 8
     echo "GLOBAL_SHAPER=on down=${3:-0} up=${4:-0}"
 }
 
@@ -2638,21 +2729,31 @@ _hnc_mark_restore_done() {
     tc_save_marker "$donefile" "iface=$1 ifindex=$idx attempt=0 epoch=$now"
 }
 
+# 构树和恢复都先校验完整配置。恢复重用设备计划来自的快照，不在写入后重读。
+gs_snapshot() {
+    local header extra
+    read -r header GS_ENABLED GS_DOWN GS_UP extra <<EOF
+$1
+EOF
+    [ "$header" = shaper ] && [ -z "$extra" ] && gs_valid_rate "$GS_DOWN" && gs_valid_rate "$GS_UP" || return 1
+    case "$GS_ENABLED" in
+        false) return 0 ;;
+        true) _rate_is_nonzero "$GS_DOWN" || _rate_is_nonzero "$GS_UP" ;;
+        *) return 1 ;;
+    esac
+}
+
 apply_global_shaper_if_enabled() {
-    local _gs_iface=$1
-    [ -n "$_gs_iface" ] || return 0
-    local _gs_en
-    _gs_en=$(sh "$HNC_DIR/bin/json_set.sh" top_get global_shaper_enabled 2>/dev/null)
-    [ "$_gs_en" = "true" ] || return 0
-    local _gs_down _gs_up
-    _gs_down=$(sh "$HNC_DIR/bin/json_set.sh" top_get global_shaper_down 2>/dev/null); [ -n "$_gs_down" ] || _gs_down=0
-    _gs_up=$(sh "$HNC_DIR/bin/json_set.sh" top_get global_shaper_up 2>/dev/null);     [ -n "$_gs_up" ]   || _gs_up=0
-    if set_global_shaper "$_gs_iface" on "$_gs_down" "$_gs_up" replay >/dev/null 2>&1; then
-        log "global shaper (re)applied: down=$_gs_down up=$_gs_up iface=$_gs_iface"
+    [ "$GS_ENABLED" = true ] || return 0
+    local result rc=0
+    result=$(set_global_shaper "$1" on "$GS_DOWN" "$GS_UP" replay) || rc=$?
+    if [ "$rc" = 0 ]; then
+        log "global shaper (re)applied: down=$GS_DOWN up=$GS_UP iface=$1"
     else
-        local _gs_rc=$?
-        log_error "global shaper (re)apply incomplete: down=$_gs_down up=$_gs_up iface=$_gs_iface rc=$_gs_rc"
-        return "$_gs_rc"
+        printf '%s\n' "$result"
+        if [ "$rc" = 8 ]; then GS_PARTIAL=$result; fi
+        log_error "global shaper (re)apply incomplete: iface=$1 rc=$rc $result"
+        return "$rc"
     fi
 }
 
@@ -2755,8 +2856,10 @@ ensure_egress_htb_ready() {
 # ═══════════════════════════════════════════════════════════════
 init_tc() {
     local iface=${1:-$(sh "$HNC_DIR/bin/device_detect.sh" iface)}
-    if ! tc_valid_iface "$iface" || ! ip link show "$iface" >/dev/null 2>&1; then
-        log_error "init_tc: invalid or missing iface"
+    local GS_ENABLED=false GS_DOWN=0 GS_UP=0 snapshot targets idx
+    if ! tc_valid_iface "$iface" || ! ip link show "$iface" >/dev/null 2>&1 ||
+        ! idx=$(tc_ifindex "$iface") || ! targets=$(tc_wifi_targets "$iface" "$idx"); then
+        log_error "init_tc: invalid or missing Wi-Fi hotspot iface"
         return 1
     fi
     if ! tc_limit_supported_runtime; then
@@ -2764,7 +2867,11 @@ init_tc() {
         echo "TC_INIT_MODE=unsupported"
         return 0
     fi
-    tc_adopt_legacy_mirred "$iface" && tc_register_dev "$iface" && tc_ensure_root "$iface" || {
+    if [ "${GS_IN_PROGRESS:-0}" != 1 ]; then
+        snapshot=$(sh "$HNC_DIR/bin/tc_restore_plan.sh" "$iface" --shaper) && gs_snapshot "$snapshot" || return 1
+    fi
+    tc_ifindex "$iface" "$idx" && tc_adopt_legacy_mirred "$iface" && tc_register_dev "$iface" &&
+        tc_ifindex "$iface" "$idx" && tc_ensure_root "$iface" || {
         log_error "init_tc: HTB root or base classes unavailable on $iface"
         return 1
     }
@@ -2782,7 +2889,7 @@ init_tc() {
     apply_global_shaper_if_enabled "$iface" || _gs_init_rc=$?
     case "$_gs_init_rc" in
         0) ;;
-        8) echo "GLOBAL_SHAPER=down_only" ;;
+        8) ;;
         *) echo "GLOBAL_SHAPER=failed"; return "$_gs_init_rc" ;;
     esac
     log "=== TC init OK ==="
@@ -2962,6 +3069,7 @@ set_limit() {
     fi
     tc_queue_current "$iface" "$ap_idx" "$up_idx" || return 14
     echo "LIMIT_APPLY_MODE=$mode"
+    echo "LIMIT_PORTS=$iface $ap_idx $up_idx"
     echo "LIMIT_VERIFY=verified"
     return "$rc"
 }
@@ -2996,7 +3104,17 @@ delay_runtime_state() {
     local iface=$1 mid=$2 idx=$7 marker
     tc_ifindex "$iface" "$idx" || return 1
     marker="$HNC_DIR/run/tc_delay_$mid"
-    tc_save_marker "$marker" "$iface $idx $3 $4 $5 $6"
+    local extra=''
+    if [ "$6" = full ]; then
+        # 第七列为必要上传半程的代次。仅 1ms 且无抖动、丢包时上传为零。
+        if [ "$3" -ge 2 ] || gt0 "$4" || gt0 "$5"; then
+            tc_ifindex "$IFB_IFACE" "$DELAY_UP_IDX" || return 1
+            extra=" $IFB_IFACE:$DELAY_UP_IDX"
+        else
+            extra=' -'
+        fi
+    fi
+    tc_save_marker "$marker" "$iface $idx $3 $4 $5 $6$extra"
 }
 
 # 同一个 tc_action.lock 内先保存两侧，后写入并核验。只有确认旧上行
@@ -3440,7 +3558,15 @@ tc_repair_state() {
     if [ ! -e "$file" ] && [ ! -L "$file" ]; then echo absent; return 0; fi
     state=$(tc_marker_value "$file") || return 1
     # 迁移时看门狗先退回 PENDING，再为新接口重放，最后才写 ACTIVE。
-    case "$state" in "ACTIVE:$1"|PENDING) echo "$state" ;; *) return 1 ;; esac
+    case "$state" in
+        "ACTIVE:$1"|PENDING) ;;
+        ACTIVE:*)
+            # 仅允许由持锁的设备事务指定附加口。独立恢复仍以当前主口为准。
+            [ "${HNC_LIMIT_TXN:-}" = 1 ] && [ "$state" = "$HNC_LIMIT_STATE" ] &&
+                tc_limit_link "${state#ACTIVE:}" "$HNC_LIMIT_PRIMARY_INDEX" "$1" "$HNC_LIMIT_IFINDEX" || return 1 ;;
+        *) return 1 ;;
+    esac
+    echo "$state"
 }
 
 tc_repair_one() {
@@ -3630,10 +3756,17 @@ restore_rules() {
         log_error "restore_rules: invalid iface=$iface"
         return 1
     fi
-    plan=$(sh "$HNC_DIR/bin/tc_restore_plan.sh" "$iface") || {
+    local GS_ENABLED=false GS_DOWN=0 GS_UP=0 GS_PARTIAL=''
+    plan=$(sh "$HNC_DIR/bin/tc_restore_plan.sh" "$iface" --restore) && gs_snapshot "$plan" || {
         log_error "restore_rules: cannot validate configuration snapshots"
         return 1
     }
+    case "$plan" in
+        *'
+'*) plan=${plan#*'
+'} ;;
+        *) plan='' ;;
+    esac
     while read -r type mac mid ip down up delay jitter loss sqm pending target; do
         [ -n "$type" ] || continue
         tc_action_lock_renew || return 12
@@ -3667,8 +3800,22 @@ EOF
     apply_global_shaper_if_enabled "$iface" || rc=$?
     case "$rc" in
         0) ;;
-        # 只恢复了下行。上行留给 HTTPD 能力恢复轮询，避免重建整棵树。
-        8) restore_partial "$iface" 0 down_only ;;
+        8)
+            # 以主口登记本次恢复，同时保留真实方向和缺失的口，便于逐口重试。
+            if printf '%s\n' "$GS_PARTIAL" | grep -Fxq 'GLOBAL_SHAPER=partial'; then
+                local missing port generation extra seen=0
+                while read -r missing port generation extra; do
+                    case "$missing" in GLOBAL_SHAPER_MISSING=down|GLOBAL_SHAPER_MISSING=up) ;; *) continue ;; esac
+                    tc_valid_iface "$port" && tc_ifindex "$port" "$generation" && [ -z "$extra" ] || return 1
+                    restore_partial "$iface" 0 "shaper_${missing#*=}_missing_$port"
+                    seen=1
+                done <<EOF
+$GS_PARTIAL
+EOF
+                [ "$seen" = 1 ] || return 1
+            else
+                restore_partial "$iface" 0 down_only
+            fi ;;
         *) failures=$((failures+1)) ;;
     esac
     _hnc_install_clsact_bpf "$iface"
@@ -3681,7 +3828,8 @@ EOF
     [ "$idx" = "$(tc_ifindex "$iface")" ] || return 1
     if [ -n "$RESTORE_PARTIAL" ]; then
         tc_save_marker "$partial" "${RESTORE_PARTIAL%?}" || return 1
-        if tc_htb_owned "$iface"; then RESTORE_NOTIFY=1; fi
+        # 主口未参与时，已写入的次口和共享 IFB 也须重放动态目标。
+        if [ -n "$GS_PARTIAL" ] || tc_htb_owned "$iface"; then RESTORE_NOTIFY=1; fi
         rc=8
     else
         rm -f "$partial" || return 1
@@ -3822,12 +3970,14 @@ case "$1" in
         exit $rc ;;
     repair_limit)
         tc_valid_iface "$2" && [ "$2" != "$IFB_IFACE" ] && _validate_mark_id "$3" &&
-            [ -n "$4" ] && [ "$#" = 4 ] || exit 14
+            [ -n "$4" ] && { [ "$#" = 4 ] || [ "$#" = 6 ]; } || exit 14
         tc_action_lock repair_limit || exit 12
         gate_lock || { tc_action_unlock; exit 11; }
         export HNC_GATE_HELD=$$
         rc=14
-        if idx=$(tc_ifindex "$2") && tc_repair_limits "$2" "$idx" "$3" "$4" ""; then
+        if idx=$(tc_ifindex "$2") &&
+           { [ "$#" = 4 ] || { [ "$idx" = "$5" ] && tc_queue_port_current "$IFB_IFACE" "$6" && [ "$(tc_repair_state "$2")" = "ACTIVE:$2" ]; }; } &&
+           tc_repair_limits "$2" "$idx" "$3" "$4" ""; then
             echo LIMIT_ROLLBACK=verified
             rc=0
         fi

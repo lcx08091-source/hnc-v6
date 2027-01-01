@@ -100,12 +100,15 @@ func (f *fakeGuardianBPFSampler) SampleDetail() (*bytestats.NetdDetailSnapshot, 
 		cpFg[k] = v
 	}
 	return &bytestats.NetdDetailSnapshot{
-		ByUID:             cpByUID,
-		ForegroundUIDs:    cpFg,
-		HasStatsAB:        f.snap.HasStatsAB,
-		HasCounterSetMap:  f.snap.HasCounterSetMap,
-		HasIfaceNameMap:   f.snap.HasIfaceNameMap,
-		StatsABTotalBytes: f.snap.StatsABTotalBytes,
+		ByUID:              cpByUID,
+		ForegroundUIDs:     cpFg,
+		HasStatsAB:         f.snap.HasStatsAB,
+		HasCounterSetMap:   f.snap.HasCounterSetMap,
+		HasIfaceNameMap:    f.snap.HasIfaceNameMap,
+		HasUnresolvedIface: f.snap.HasUnresolvedIface,
+		StatsABTotalBytes:  f.snap.StatsABTotalBytes,
+		StatsABytes:        f.snap.StatsABytes,
+		StatsBBytes:        f.snap.StatsBBytes,
 	}, nil
 }
 
@@ -137,6 +140,8 @@ func TestHostGuardianAtomic64Alignment(t *testing.T) {
 		{"totalRxBpsSnap", unsafe.Offsetof(z.totalRxBpsSnap)},
 		{"totalTxBpsSnap", unsafe.Offsetof(z.totalTxBpsSnap)},
 		{"lastPrivacyRisky", unsafe.Offsetof(z.lastPrivacyRisky)},
+		{"lastBPFSampleNs", unsafe.Offsetof(z.lastBPFSampleNs)},
+		{"rateEpoch", unsafe.Offsetof(z.rateEpoch)},
 	}
 	if checks[0].offset != 0 {
 		t.Fatalf("first 64-bit atomic field must sit at offset 0, got %d", checks[0].offset)
@@ -255,6 +260,7 @@ func checkGuardianTrafficLease(t *testing.T) {
 
 	fixedNow := time.Date(2026, 11, 23, 18, 0, 0, 0, time.UTC)
 	e.nowFn = func() time.Time { return fixedNow }
+	e.bootTimeNsFn = func() (int64, bool) { return monoNowNs(), true }
 	e.packagesListPath = pkgListPath
 	e.procNetDir = procDir
 	e.leaseTTL = 140 * time.Millisecond
@@ -376,8 +382,12 @@ func checkGuardianTrafficLease(t *testing.T) {
 	}
 	fakeBPF.setSnap(snap1)
 
+	// 首次拉取归档后还会独立复核一次 A/B，不能据此推进实时差分。
+	if fakeBPF.sampleCalls.Load() != 2 {
+		t.Fatal("首帧未核对归档后的计数")
+	}
 	synctest.Sleep(e.tickInterval)
-	if !e.leaseRunning.Load() || e.rateWarmingUp.Load() || fakeBPF.sampleCalls.Load() != 2 {
+	if !e.leaseRunning.Load() || e.rateWarmingUp.Load() || fakeBPF.sampleCalls.Load() != 3 {
 		t.Fatalf("应在同一租约内收到第二帧，已采样 %d 次", fakeBPF.sampleCalls.Load())
 	}
 
@@ -420,7 +430,7 @@ func checkGuardianTrafficLease(t *testing.T) {
 	}
 	fakeBPF.setSnap(snapRotated)
 	synctest.Sleep(e.tickInterval)
-	if e.latestBPFSnap == nil || e.latestBPFSnap.StatsABTotalBytes != 1_000 || fakeBPF.sampleCalls.Load() != 3 {
+	if e.latestBPFSnap == nil || e.latestBPFSnap.StatsABTotalBytes != 1_000 || fakeBPF.sampleCalls.Load() != 4 {
 		t.Fatal("翻转后未在下一帧采样")
 	}
 	_, respRot := doGuardianGET(t, h, dir, "/api/local_apps/traffic?sort=bg_bytes")
@@ -825,8 +835,17 @@ func (p *guardianRatePair) SampleDetail() (*bytestats.NetdDetailSnapshot, error)
 func (*guardianRatePair) Close() error { return nil }
 
 func TestRC7GuardianLiveLabelsOrphanTCPFakeIPAndVPNConduitRateDedup(t *testing.T) {
+	DefaultDataplaneActor()
+	synctest.Test(t, func(t *testing.T) {
+		synctest.Sleep(time.Until(coreBootEpoch.Add(time.Second)))
+		checkGuardianVPNRate(t)
+	})
+}
+
+func checkGuardianVPNRate(t *testing.T) {
 	s, h, dir := newGuardianTestEnv(t)
 	e := s.guardianEngine()
+	e.bootTimeNsFn = func() (int64, bool) { return monoNowNs(), true }
 
 	// 1) B004: data/app_labels_live.json 优先于 run/app_labels_live.json, 且缺省回退 run/
 	pkgListPath := filepath.Join(dir, "packages.list")
@@ -918,9 +937,10 @@ func TestRC7GuardianLiveLabelsOrphanTCPFakeIPAndVPNConduitRateDedup(t *testing.T
 	}
 
 	_, _ = doGuardianGET(t, h, dir, "/api/local_apps/traffic")
-	waitEngineCond(t, time.Second, "BPF rate tick with active VPN conduit", func() bool {
-		return !e.rateWarmingUp.Load()
-	})
+	synctest.Sleep(e.tickInterval)
+	if e.rateWarmingUp.Load() {
+		t.Fatal("有 VPN 导管时未收到第二帧")
+	}
 
 	codeTr, respTr := doGuardianGET(t, h, dir, "/api/local_apps/traffic")
 	if codeTr != http.StatusOK || respTr["available"] != true {
@@ -1004,5 +1024,93 @@ func TestHostGuardianCapturePolicyPrecedence(t *testing.T) {
 				t.Fatal("读取状态不应改写标记")
 			}
 		})
+	}
+}
+
+func TestGuardianReportSharedUIDFindings(t *testing.T) {
+	h := newGuardianUsageFixture(t)
+	h.e.fgUIDsFallbackFn = func() (map[int]bool, bool) { return nil, true }
+	writeFileT(t, h.e.packagesListPath, "sample.one 10123 0\nsample.two 10123 0\n")
+	writeFileT(t, filepath.Join(h.s.hncDir, "run", "dpi_ipname.json"), fmt.Sprintf(
+		`{"entries":{"203.0.113.23":{"name":"metrics.example.invalid","src":"dns","ts":%d,"category":"ads","app_name":"示例 SDK"}}}`, time.Now().Unix()))
+	line := fmt.Sprintf("  1: %s %s 01 00000001:00000000 00:00000000 00000000 10123 0 101\n",
+		encodeProcIPv4AddrPort("10.0.0.2", 42000), encodeProcIPv4AddrPort("203.0.113.23", 80))
+	writeFileT(t, filepath.Join(h.e.procNetDir, "tcp"), "header\n"+line+line)
+	t.Setenv("HNC_CONNTRACK_PATH", filepath.Join(h.s.hncDir, "empty"))
+	t.Setenv("HNC_CONNTRACK_ACCT_PATH", filepath.Join(h.s.hncDir, "missing"))
+	flow := ctEntry{Proto: "tcp", Src: "10.0.0.2", Sport: 42000, Dst: "203.0.113.23", Dport: 80, UpB: 100, DnB: 200}
+	ctState.mu.Lock()
+	old := ctState.snap
+	ctState.snap = &ctSnapshot{at: time.Now(), readable: true, entries: []ctEntry{flow}, upBps: map[string]float64{flow.key(): 1024}}
+	ctState.mu.Unlock()
+	t.Cleanup(func() {
+		ctState.mu.Lock()
+		ctState.snap = old
+		ctState.mu.Unlock()
+	})
+	rec := httptest.NewRecorder()
+	h.s.apiLocalAppsPrivacyAudit(rec, httptest.NewRequest("GET", "/api/local_apps/privacy_audit", nil))
+	var doc struct {
+		Summary  LocalAppPrivacySummary
+		Findings []LocalAppPrivacyFinding
+	}
+	want := LocalAppPrivacySummary{CleartextHTTPConns: 1, TrackerSDKConns: 1, BgActiveConns: 1, RiskyAppsCount: 1}
+	if err := json.Unmarshal(rec.Body.Bytes(), &doc); err != nil || doc.Summary != want || len(doc.Findings) != 3 {
+		t.Fatalf("同一共享 UID 的重复记录应按类型分别去重，得到 %s", rec.Body)
+	}
+	for _, f := range doc.Findings {
+		if f.UID != 10123 || !f.SharedUID || len(f.Packages) != 2 || f.AppState != "background" || f.Domain != "metrics.example.invalid" {
+			t.Fatalf("应用归属或显示字段不一致 %+v", f)
+		}
+		if f.UpBytes != 100 || f.DownBytes != 200 || f.UpBps != 128 {
+			t.Fatalf("重复记录不叠加流量，速率应换成字节每秒 %+v", f)
+		}
+		sdk := ""
+		if f.RiskType == "tracker_sdk" {
+			sdk = "示例 SDK"
+		}
+		if f.SDKName != sdk {
+			t.Fatalf("SDK 名称只属于对应的明细 %+v", f)
+		}
+	}
+	if h.e.leaseStarts.Load() != 0 {
+		t.Fatal("读取报告不应启动流量采样")
+	}
+}
+
+func TestGuardianReportPowerRankingTies(t *testing.T) {
+	const sample = `Statistics since last charge:
+  u0a123:
+    Wake lock Z: 10s partial (1 times)
+    Wake lock A: 5s partial (2 times)
+    Wake lock A: 5s partial (3 times)
+    Wakeup alarm Z: 4 wakeups
+    Wakeup alarm A: 2 wakeups
+    Wakeup alarm A:
+      2 wakeups
+`
+	for _, tc := range []struct {
+		extra, first string
+		length       int
+	}{
+		{"", "Z", 2},
+		{"    Wake lock C: 2s partial (1 times)\n    Wake lock D: 1s partial (1 times)\n    Wakeup alarm C: 2 wakeups\n    Wakeup alarm D: 1 wakeups\n", "A", 3},
+	} {
+		h := newGuardianUsageFixture(t)
+		h.e.batterystatsStreamFn = func(context.Context) (io.ReadCloser, error) {
+			return io.NopCloser(strings.NewReader(sample + tc.extra)), nil
+		}
+		rec := httptest.NewRecorder()
+		h.s.apiLocalAppsPower(rec, httptest.NewRequest("GET", "/api/local_apps/power", nil))
+		var doc struct{ Apps []LocalAppPowerRow }
+		if err := json.Unmarshal(rec.Body.Bytes(), &doc); err != nil || len(doc.Apps) != 1 {
+			t.Fatalf("耗电明细不可读 %s", rec.Body)
+		}
+		row := doc.Apps[0]
+		if len(row.TopWakelocks) != tc.length || len(row.TopWakeupAlarms) != tc.length ||
+			row.TopWakelocks[0].Name != tc.first || row.TopWakeupAlarms[0].Name != tc.first ||
+			row.TopWakelocks[0].DurationMs != 10000 || row.TopWakeupAlarms[0].Count != 4 {
+			t.Fatalf("同名累计保持原先并列顺序，新增名称再按次级条件选前三项，得到 %+v", row)
+		}
 	}
 }

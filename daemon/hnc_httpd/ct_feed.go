@@ -20,13 +20,14 @@ func currentCTFeed() ctFeed {
 	return usageFeed.stop
 }
 
-func rotateCTFeed() {
+func rotateCTFeed() map[string]uint64 {
 	usageFeed.Lock()
 	defer usageFeed.Unlock()
 	close(usageFeed.stop)
 	usageFeed.stop = make(chan struct{})
-	_, _, _ = ctEventsDrain()
+	_, _, losses := takeCTEvents()
 	_, _ = ctNewDrain()
+	return losses
 }
 
 // 入队与清空之间互斥。已解码的旧消息即使跨越换代才获得调度也会被抛弃。

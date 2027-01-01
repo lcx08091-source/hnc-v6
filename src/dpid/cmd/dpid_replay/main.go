@@ -12,13 +12,14 @@
 // miss, 字段仍输出(空), 方便真机录制的包带分类回归。
 //
 // 用法: dpid_replay <file.pcap> [file2.pcap ...]
-// 退出码 0 = 全部解析完(包括 0 事件); 1 = 文件读不了 / 不是 pcap。
+// 退出码 0 = 全部解析完(包括 0 事件); 1 = 参数、输入文件、编码或输出写入失败。
 package main
 
 import (
 	"bufio"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"time"
 
@@ -72,12 +73,17 @@ func main() {
 		os.Exit(1)
 	}
 	out := bufio.NewWriter(os.Stdout)
-	defer out.Flush()
 	rc := 0
 	for _, path := range os.Args[1:] {
 		if err := replayFile(path, out); err != nil {
 			fmt.Fprintf(os.Stderr, "replay: %s: %v\n", path, err)
 			rc = 1
+		}
+		// os.Exit 不运行 defer。即使后半段输入损坏，也先交付已完整解析的记录。
+		if err := out.Flush(); err != nil {
+			fmt.Fprintf(os.Stderr, "replay: %s: 写入标准输出失败: %v\n", path, err)
+			rc = 1
+			break
 		}
 	}
 	os.Exit(rc)
@@ -100,8 +106,11 @@ func replayFile(path string, out *bufio.Writer) error {
 func replayPcap(rd *capture.PcapReader, enc *json.Encoder) error {
 	for {
 		b, ts, err := rd.Next()
-		if err != nil { // io.EOF
-			break
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("读取第 %d 条记录失败: %w", rd.Packets()+1, err)
 		}
 		ev, res := capture.ParseForReplay(b, ts, rd.Ethernet)
 		if res != capture.ParseOK {
@@ -137,8 +146,7 @@ func replayPcap(rd *capture.PcapReader, enc *json.Encoder) error {
 			}
 		}
 		if err := enc.Encode(line); err != nil {
-			return err
+			return fmt.Errorf("输出第 %d 条记录失败: %w", rd.Packets(), err)
 		}
 	}
-	return nil
 }

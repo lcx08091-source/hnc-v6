@@ -48,6 +48,8 @@ func TestWebUIHotspotFeaturesContract(t *testing.T) {
 				v.State = "waiting"
 				if k == in.Active {
 					v.Active, v.State = true, "verified"
+				} else if k == "usb" && in.Active == "unconfirmed" {
+					v.State = "unconfirmed"
 				}
 			}
 			return v
@@ -195,6 +197,12 @@ async function verify(page, html, call) {
   active='usb';
   await tap(refresh);
   assert.match(await panel.textContent(),/已检测到共享/);
+  active='unconfirmed';
+  await tap(refresh);
+  assert.match(await page.locator('#hf-usb-state').textContent(),/待确认/);
+  assert.doesNotMatch(await panel.textContent(),/已检测到共享/);
+  assert.equal(await checked(usb),'true');
+  assert.equal(latest().writes,1);
   active=''; unavailable='usb';
   await tap(refresh);
   assert.equal(await usb.isDisabled(),false);

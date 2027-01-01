@@ -16,6 +16,8 @@ package main
 
 import (
 	"encoding/json"
+	"io"
+	"maps"
 	"math"
 	"net/http"
 	"os"
@@ -29,13 +31,14 @@ import (
 )
 
 const (
-	thermoDefaultSysfsRoot   = "/sys/class/power_supply"
-	thermoDefaultThermalRoot = "/sys/class/thermal"
-	thermoDefaultStage1TempC = 42.0
-	thermoDefaultStage2TempC = 45.0
-	thermoDefaultLowBatPct   = 20
-	thermoHysteresisC        = 3.0
-	thermoCoolHoldDuration   = 60 * time.Second
+	thermoDefaultSysfsRoot    = "/sys/class/power_supply"
+	thermoDefaultThermalRoot  = "/sys/class/thermal"
+	thermoDefaultStage1TempC  = 42.0
+	thermoDefaultStage2TempC  = 45.0
+	thermoDefaultLowBatPct    = 20
+	thermoHysteresisC         = 3.0
+	thermoCoolHoldDuration    = 60 * time.Second
+	thermoDefaultPollInterval = 10 * time.Second
 
 	ThermoReasonSensorUnreadable = "sensor_unreadable"
 	ThermoReasonSensorSentinel   = "sensor_sentinel"
@@ -133,10 +136,8 @@ type thermoCruiseEngine struct {
 	// 非 64 位原子字段与通道/钩子严格排在全部 64 位原子字段之后
 	loopMode        atomic.Int32
 	stage1RelaxFlag atomic.Bool
-	wakeOnce        sync.Once
-	wakeCh          chan struct{}
+	v6EngineSignals
 
-	srv                  *server
 	mu                   sync.Mutex
 	cfg                  ThermoCruiseConfig
 	sysfsRoot            string
@@ -156,26 +157,23 @@ type thermoCruiseEngine struct {
 	summaryReading       ThermoBatteryReading
 	lastSnap             map[string]any
 	lastPersistedKey     string
+	evalSeq              uint64 // 每次发布配置使在途旧评估失效，由 mu 保护
 	cfgSaveMu            sync.Mutex
-	cfgSaveSeq           uint64
-	lastSavedCfgSeq      uint64
+	configErr            error
 
 	pollInterval      time.Duration
 	coolHoldDur       time.Duration
 	idleSummaryMinGap time.Duration
-	activityHook      func() (<-chan struct{}, Activity)
-	simActiveHook     func() bool
 	batteryReadHook   func() ThermoBatteryReading
 }
 
 func newThermoCruiseEngine(s *server) *thermoCruiseEngine {
 	eng := &thermoCruiseEngine{
-		wakeCh:    make(chan struct{}, 1),
-		srv:       s,
-		cfg:       defaultThermoCruiseConfig(),
-		sysfsRoot: thermoDefaultSysfsRoot,
+		v6EngineSignals: v6EngineSignals{srv: s},
+		cfg:             defaultThermoCruiseConfig(),
+		sysfsRoot:       thermoDefaultSysfsRoot,
 	}
-	eng.loadConfigLocked()
+	eng.loadThermoConfig()
 	return eng
 }
 
@@ -191,7 +189,7 @@ func (e *thermoCruiseEngine) effectivePollInterval() time.Duration {
 	if e != nil && e.pollInterval > 0 {
 		return e.pollInterval
 	}
-	return 10 * time.Second
+	return thermoDefaultPollInterval
 }
 
 func (e *thermoCruiseEngine) effectiveCoolHoldDuration() time.Duration {
@@ -201,27 +199,10 @@ func (e *thermoCruiseEngine) effectiveCoolHoldDuration() time.Duration {
 	return thermoCoolHoldDuration
 }
 
-func (e *thermoCruiseEngine) ensureWakeCh() chan struct{} {
-	if e == nil {
-		return nil
-	}
-	e.wakeOnce.Do(func() {
-		if e.wakeCh == nil {
-			e.wakeCh = make(chan struct{}, 1)
-		}
-	})
-	return e.wakeCh
-}
-
 // Wake 非阻塞唤醒温控巡航协程（配置修改或外部事件触发时即时重算）。
 func (e *thermoCruiseEngine) Wake() {
-	ch := e.ensureWakeCh()
-	if ch == nil {
-		return
-	}
-	select {
-	case ch <- struct{}{}:
-	default:
+	if e != nil {
+		e.wake()
 	}
 }
 
@@ -258,38 +239,14 @@ func isGlobalLiveThermoStage1Relaxed() bool {
 	return eng != nil && eng.IsStage1PollingRelaxed()
 }
 
-func (e *thermoCruiseEngine) loadConfigLocked() {
-	if e.srv == nil || e.srv.hncDir == "" {
-		return
-	}
-	b, err := os.ReadFile(e.configPath())
-	if err != nil {
-		return
-	}
-	var c ThermoCruiseConfig
-	if json.Unmarshal(b, &c) != nil {
-		return
-	}
-	if !math.IsNaN(c.Stage1TempC) && !math.IsInf(c.Stage1TempC, 0) &&
-		!math.IsNaN(c.Stage2TempC) && !math.IsInf(c.Stage2TempC, 0) &&
-		c.Stage1TempC >= 30.0 && c.Stage1TempC <= 70.0 &&
-		c.Stage2TempC >= c.Stage1TempC && c.Stage2TempC-c.Stage1TempC < 1.0-1e-6 {
-		c.Stage2TempC = math.Max(32.0, math.Min(75.0, math.Round((c.Stage1TempC+1.0)*10)/10))
-	}
-	if validThermoConfig(c) == "" {
-		e.cfg = c
-	}
-}
-
 // ReloadFromDisk 在整机备份恢复后从磁盘重新加载 ThermoCruise 配置。
 func (e *thermoCruiseEngine) ReloadFromDisk() {
 	if e == nil {
 		return
 	}
-	e.mu.Lock()
-	e.cfg = defaultThermoCruiseConfig()
-	e.loadConfigLocked()
-	e.mu.Unlock()
+	e.cfgSaveMu.Lock()
+	e.loadThermoConfig()
+	e.cfgSaveMu.Unlock()
 	if !e.isHotspotOffReadOnly() {
 		e.Wake()
 	}
@@ -309,22 +266,6 @@ func validThermoConfig(c ThermoCruiseConfig) string {
 		return "low_bat_pct must be 1..80"
 	}
 	return ""
-}
-
-func (e *thermoCruiseEngine) persistConfigBytesUnlocked(seq uint64, b []byte) error {
-	if e.srv == nil || e.srv.hncDir == "" || len(b) == 0 {
-		return nil
-	}
-	e.cfgSaveMu.Lock()
-	defer e.cfgSaveMu.Unlock()
-	if seq < e.lastSavedCfgSeq {
-		return nil
-	}
-	if err := discoverWriteAtomic(e.configPath(), b); err != nil {
-		return err
-	}
-	e.lastSavedCfgSeq = seq
-	return nil
 }
 
 // ── 零子进程 sysfs 多量纲自适应温度解析与坏传感器熔断 (<50µs) ─────────────────
@@ -719,6 +660,10 @@ func calibrateThermoDualReading(rd ThermoBatteryReading) ThermoBatteryReading {
 
 // ReadBatteryFromSysfs 直接通过 os.ReadFile 读取电芯/壳温热区节点并执行量纲自适应与双温校准（典型耗时 15~45µs）。
 func (e *thermoCruiseEngine) ReadBatteryFromSysfs() ThermoBatteryReading {
+	return e.readBatteryFromSysfs(true)
+}
+
+func (e *thermoCruiseEngine) readBatteryFromSysfs(countFault bool) ThermoBatteryReading {
 	t0 := time.Now()
 
 	e.mu.Lock()
@@ -792,7 +737,9 @@ func (e *thermoCruiseEngine) ReadBatteryFromSysfs() ThermoBatteryReading {
 	}
 
 	if !gotValid {
-		e.sensorFaultCount.Add(1)
+		if countFault {
+			e.sensorFaultCount.Add(1)
+		}
 		reason := firstFaultCode
 		if reason == "" {
 			reason = ThermoReasonSensorUnreadable
@@ -854,10 +801,16 @@ func (e *thermoCruiseEngine) ReadBatteryFromSysfs() ThermoBatteryReading {
 }
 
 func (e *thermoCruiseEngine) sampleBattery() ThermoBatteryReading {
+	return e.batteryReading(true)
+}
+
+func (e *thermoCruiseEngine) batteryReading(countFault bool) ThermoBatteryReading {
 	if e != nil && e.batteryReadHook != nil {
 		rd := e.batteryReadHook()
 		if !rd.Available {
-			e.sensorFaultCount.Add(1)
+			if countFault {
+				e.sensorFaultCount.Add(1)
+			}
 			if rd.ReasonCode == "" {
 				rd.ReasonCode = ThermoReasonSensorUnreadable
 			}
@@ -865,7 +818,7 @@ func (e *thermoCruiseEngine) sampleBattery() ThermoBatteryReading {
 		}
 		return calibrateThermoDualReading(rd)
 	}
-	return e.ReadBatteryFromSysfs()
+	return e.readBatteryFromSysfs(countFault)
 }
 
 // PeekQuickState 纯内存零 sysfs IO 读取最新缓存的温控状态（供 200ms 黑匣子归因与信号诊断高频调用）。
@@ -873,9 +826,9 @@ func (e *thermoCruiseEngine) PeekQuickState() ThermoQuickState {
 	if e == nil {
 		return ThermoQuickState{}
 	}
-	eff := int(e.effectiveStage.Load())
 	faults := e.sensorFaultCount.Load()
 	e.mu.Lock()
+	eff := int(e.effectiveStage.Load())
 	cfg := e.cfg
 	raw := e.rawThermalStage
 	rd := calibrateThermoDualReading(e.lastReading)
@@ -924,15 +877,72 @@ func (s *server) peekThermoQuickState() ThermoQuickState {
 
 // ── 3.0°C 施密特回差 + 60s 持续冷却 + 快充/游戏护航豁免推演核心 ───────────────
 
-// Evaluate 给定当前时刻、电池读数与 Vector Express 激活标志, 推进温控巡航状态机。
+// 在读取传感器、活动度之前登记代次。写入时再检查，避免旧采样晚于新配置生效。
+type thermoEvaluation struct {
+	seq uint64
+	cfg ThermoCruiseConfig
+}
+
+func (e *thermoCruiseEngine) beginEvaluation() thermoEvaluation {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.evalSeq++
+	return thermoEvaluation{seq: e.evalSeq, cfg: e.cfg}
+}
+
+func (e *thermoCruiseEngine) patrol(now time.Time, retry *thermoRetry) map[string]any {
+	var eval thermoEvaluation
+	if retry == nil {
+		eval = e.beginEvaluation()
+	} else {
+		// 重试只能借用当前代次，不能让已开始的新策略或升温巡检失效。
+		e.mu.Lock()
+		eval = thermoEvaluation{seq: e.evalSeq, cfg: e.cfg}
+		e.mu.Unlock()
+	}
+	rd := e.sampleBattery()
+	return e.evaluate(eval, now, rd, e.srv != nil && e.srv.isVectorExpressActive(), retry)
+}
+
+// Evaluate 给定当前时刻、电池读数与 Vector Express 激活标志，推进温控巡航状态机。
 func (e *thermoCruiseEngine) Evaluate(now time.Time, rd ThermoBatteryReading, expressActive bool) map[string]any {
-	e.evalCount.Add(1)
+	return e.evaluate(e.beginEvaluation(), now, rd, expressActive, nil)
+}
+
+func retiredThermoEvaluation() map[string]any {
+	return map[string]any{"ok": false, "status": "superseded", "error": "温控评估已由新状态替代，请刷新确认"}
+}
+
+func (e *thermoCruiseEngine) evaluate(eval thermoEvaluation, now time.Time, rd ThermoBatteryReading, expressActive bool, retry *thermoRetry) map[string]any {
+	var arb *RootShaperArbiter
+	noClients := false
+	if e.srv != nil {
+		_, act, sim := e.readActivity()
+		noClients = act.Known && act.HotspotActive && act.ClientsOnline <= 0 && !act.WebUIActive && !sim
+		arb = e.srv.shaperArbiter()
+		release := arb.beginUpdate()
+		defer release()
+		if retry != nil {
+			arb.mu.Lock()
+			current := arb.thermoPending == retry
+			arb.mu.Unlock()
+			same, _ := retry.current(e.srv.hncDir)
+			if !current || !same {
+				return retiredThermoEvaluation()
+			}
+		}
+	}
 	holdDur := e.effectiveCoolHoldDuration()
 	faultCnt := e.sensorFaultCount.Load()
 	rd = calibrateThermoDualReading(rd)
 
 	e.mu.Lock()
 	cfg := e.cfg
+	if eval.seq != e.evalSeq || cfg != eval.cfg {
+		e.mu.Unlock()
+		return retiredThermoEvaluation()
+	}
+	e.evalCount.Add(1)
 	if !rd.Available && rd.ReasonCode == "" {
 		rd.ReasonCode = ThermoReasonSensorUnreadable
 	}
@@ -1042,137 +1052,77 @@ func (e *thermoCruiseEngine) Evaluate(now time.Time, rd ThermoBatteryReading, ex
 			}
 		}
 	}
-	e.lastStage2Shaper = stage2ShaperActive
-	e.lastStage2Exempt = stage2Exempt
-	e.effectiveStage.Store(int64(effStage))
-	e.stage1RelaxFlag.Store(stage1PollingRelax)
 
-	coolHoldRemSec := 0
-	if rawStage == 2 && !e.coolBelowStage2Since.IsZero() {
-		rem := holdDur - now.Sub(e.coolBelowStage2Since)
-		if rem > 0 {
-			coolHoldRemSec = int((rem + time.Second - 1) / time.Second)
-		}
-	} else if rawStage == 1 && !e.coolBelowStage1Since.IsZero() {
-		rem := holdDur - now.Sub(e.coolBelowStage1Since)
-		if rem > 0 {
-			coolHoldRemSec = int((rem + time.Second - 1) / time.Second)
-		}
-	}
+	coolHoldRemSec := thermoCoolRemaining(now, holdDur, rawStage, e.coolBelowStage1Since, e.coolBelowStage2Since)
 
-	exemptReasonStr := strings.Join(exemptReasons, "+")
-	snap := map[string]any{
-		"ok":                      true,
-		"enabled":                 cfg.Enabled,
-		"available":               rd.Available,
-		"reason_code":             rd.ReasonCode,
-		"sensor_fault_count":      faultCnt,
-		"stage2_shaper_enabled":   cfg.Stage2ShaperEnabled,
-		"stage1_temp_c":           cfg.Stage1TempC,
-		"stage2_temp_c":           cfg.Stage2TempC,
-		"stage1_exit_temp_c":      math.Round(exitStage1Temp*10) / 10,
-		"stage2_exit_temp_c":      math.Round(exitStage2Temp*10) / 10,
-		"hysteresis_c":            thermoHysteresisC,
-		"low_bat_pct":             cfg.LowBatPct,
-		"raw_thermal_stage":       rawStage,
-		"effective_stage":         effStage,
-		"stage1_polling_relaxed":  stage1PollingRelax,
-		"stage2_shaper_active":    stage2ShaperActive,
-		"stage2_exempt":           stage2Exempt,
-		"exempt_reason":           exemptReasonStr,
-		"low_battery_cruise":      lowBatActive,
-		"bypass_supply_active":    rd.IsBypassSupply,
-		"vector_express_active":   expressActive,
-		"cool_hold_remaining_sec": coolHoldRemSec,
-		"temp_c":                  rd.TempC,
-		"battery_temp_c":          rd.BatteryTempC,
-		"shell_temp_c":            rd.ShellTempC,
-		"shell_temp_available":    rd.ShellTempAvailable,
-		"battery_spoof_suspected": rd.BatterySpoofSuspected,
-		"battery":                 rd,
-		"config":                  cfg,
-		"updated_at":              now.Unix(),
-	}
-	if rd.ShellZone != "" {
-		snap["shell_zone"] = rd.ShellZone
-	}
-	e.lastSnap = snap
-
-	// 状态脏检查(忽略 updated_at 与 read_latency_ns): 状态无实质变化时不重复刷盘 run/thermo_state.json
-	stateKey := buildThermoPersistKey(cfg, rawStage, effStage, stage1PollingRelax, stage2ShaperActive, stage2Exempt, exemptReasonStr, lowBatActive, expressActive, coolHoldRemSec, rd, externalPower)
-	needPersist := stateKey == "" || stateKey != e.lastPersistedKey
-	srv := e.srv
 	e.mu.Unlock()
-
-	if srv != nil {
-		_, act, sim := e.readActivity()
-		noClients := act.Known && act.HotspotActive && act.ClientsOnline <= 0 && !act.WebUIActive && !sim
+	snap := thermoSnapshot(now, cfg, rd, faultCnt)
+	snap["raw_thermal_stage"] = rawStage
+	snap["effective_stage"] = effStage
+	snap["stage1_polling_relaxed"] = stage1PollingRelax
+	snap["stage2_shaper_active"] = stage2ShaperActive
+	snap["stage2_exempt"] = stage2Exempt
+	snap["exempt_reason"] = strings.Join(exemptReasons, "+")
+	snap["low_battery_cruise"] = lowBatActive
+	snap["vector_express_active"] = expressActive
+	snap["cool_hold_remaining_sec"] = coolHoldRemSec
+	if arb != nil {
 		immediateRelease := !cfg.Enabled || !rd.Available || !cfg.Stage2ShaperEnabled || stage2Exempt || (!stage2ShaperActive && noClients)
-		arbSnap := srv.shaperArbiter().UpdateThermoStage2(now, stage2ShaperActive, rd.TempC, immediateRelease)
-		snap["thermo_cap_down_mbps"] = arbSnap.ThermoCapDownMbps
-		snap["thermo_cap_up_mbps"] = arbSnap.ThermoCapUpMbps
-		snap["thermo_recovering"] = arbSnap.ThermoRecovering
+		result := arb.updateThermoStage2(now, stage2ShaperActive, rd.TempC, immediateRelease, e.effectivePollInterval())
+		addThermoResult(snap, result)
+		if (result.ThermoSuppressed || result.ThermoApplyPending) && stage2ShaperActive {
+			snap["stage2_shaper_active"] = false
+			snap["effective_stage"] = 1
+		}
 	}
+	return e.publishThermoState(eval, snap)
+}
 
-	if needPersist && srv != nil && srv.hncDir != "" {
-		if b, err := json.MarshalIndent(snap, "", "  "); err == nil {
-			if discoverWriteAtomic(e.stateRunPath(), b) == nil && stateKey != "" {
-				e.mu.Lock()
-				e.lastPersistedKey = stateKey
-				e.mu.Unlock()
-			}
+func addThermoResult(snap map[string]any, result ArbiterSnapshot) {
+	snap["thermo_cap_down_mbps"] = result.ThermoCapDownMbps
+	snap["thermo_cap_up_mbps"] = result.ThermoCapUpMbps
+	snap["thermo_recovering"] = result.ThermoRecovering
+	snap["thermo_apply_pending"] = result.ThermoApplyPending
+	snap["thermo_release_pending"] = result.ThermoReleasePending
+	snap["thermo_suppressed"] = result.ThermoSuppressed
+	if result.ThermoApplyPending {
+		snap["ok"] = false
+		snap["status"] = actionStatusPartial
+		snap["error"] = "温控队列调整未完成，将自动重试"
+		snap["detail"] = result.ThermoApplyError
+	}
+}
+
+// 仲裁完成后才发布快照。判等覆盖实际的双向温控上限、恢复和待重试标记，
+// 排除采样时钟、耗时及累计故障次数，稳定期间不重复写临时盘。
+func (e *thermoCruiseEngine) publishThermoState(eval thermoEvaluation, snap map[string]any) map[string]any {
+	view := maps.Clone(snap)
+	delete(view, "updated_at")
+	delete(view, "sensor_fault_count")
+	rd := view["battery"].(ThermoBatteryReading)
+	rd.ReadLatency = 0
+	view["battery"] = rd
+	key, keyErr := json.Marshal(view)
+	e.mu.Lock()
+	if eval.seq != e.evalSeq || eval.cfg != e.cfg {
+		e.mu.Unlock()
+		return retiredThermoEvaluation()
+	}
+	e.lastSnap = maps.Clone(snap)
+	e.lastStage2Shaper = snap["stage2_shaper_active"].(bool)
+	e.lastStage2Exempt = snap["stage2_exempt"].(bool)
+	e.effectiveStage.Store(int64(snap["effective_stage"].(int)))
+	e.stage1RelaxFlag.Store(snap["stage1_polling_relaxed"].(bool))
+	needPersist := keyErr == nil && string(key) != e.lastPersistedKey
+	e.mu.Unlock()
+	if needPersist && e.srv != nil && e.srv.hncDir != "" {
+		if b, err := json.MarshalIndent(snap, "", "  "); err == nil && discoverWriteAtomic(e.stateRunPath(), b) == nil {
+			e.mu.Lock()
+			e.lastPersistedKey = string(key)
+			e.mu.Unlock()
 		}
 	}
 	return snap
-}
-
-func buildThermoPersistKey(
-	cfg ThermoCruiseConfig,
-	rawStage, effStage int,
-	s1Relax, s2Active, s2Exempt bool,
-	exemptReason string,
-	lowBat, express bool,
-	coolRem int,
-	rd ThermoBatteryReading,
-	plugged bool,
-) string {
-	db, err := json.Marshal(struct {
-		Cfg          ThermoCruiseConfig `json:"cfg"`
-		RawStage     int                `json:"raw"`
-		EffStage     int                `json:"eff"`
-		S1Relax      bool               `json:"s1"`
-		S2Active     bool               `json:"s2"`
-		S2Exempt     bool               `json:"ex"`
-		ExemptReason string             `json:"exr"`
-		LowBat       bool               `json:"lb"`
-		Express      bool               `json:"exp"`
-		CoolRem      int                `json:"cr"`
-		Avail        bool               `json:"av"`
-		Reason       string             `json:"rc"`
-		Node         string             `json:"nd"`
-		TempC        float64            `json:"tc"`
-		BatTempC     float64            `json:"btc"`
-		ShellTempC   float64            `json:"stc"`
-		ShellAvail   bool               `json:"sav"`
-		ShellZone    string             `json:"szn"`
-		Spoof        bool               `json:"spf"`
-		CapPct       int                `json:"cp"`
-		Status       string             `json:"st"`
-		Plugged      bool               `json:"pl"`
-		Bypass       bool               `json:"bp"`
-	}{
-		Cfg: cfg, RawStage: rawStage, EffStage: effStage, S1Relax: s1Relax,
-		S2Active: s2Active, S2Exempt: s2Exempt, ExemptReason: exemptReason,
-		LowBat: lowBat, Express: express, CoolRem: coolRem,
-		Avail: rd.Available, Reason: rd.ReasonCode, Node: rd.SupplyNode, TempC: rd.TempC,
-		BatTempC: rd.BatteryTempC, ShellTempC: rd.ShellTempC, ShellAvail: rd.ShellTempAvailable,
-		ShellZone: rd.ShellZone, Spoof: rd.BatterySpoofSuspected,
-		CapPct: rd.CapacityPct, Status: rd.Status, Plugged: plugged, Bypass: rd.IsBypassSupply,
-	})
-	if err != nil {
-		return ""
-	}
-	return string(db)
 }
 
 // resetForHotspotOff 在热点关闭时即刻复位温控阶数与冷却计时, 并归零落盘 thermo_state.json。
@@ -1180,8 +1130,19 @@ func (e *thermoCruiseEngine) resetForHotspotOff(now time.Time) {
 	if now.IsZero() {
 		now = time.Now()
 	}
+	eval := e.beginEvaluation()
+	var arb *RootShaperArbiter
+	if e.srv != nil {
+		arb = e.srv.shaperArbiter()
+		release := arb.beginUpdate()
+		defer release()
+	}
 	faultCnt := e.sensorFaultCount.Load()
 	e.mu.Lock()
+	if eval.seq != e.evalSeq || eval.cfg != e.cfg {
+		e.mu.Unlock()
+		return
+	}
 	cfg := e.cfg
 	rd := calibrateThermoDualReading(e.lastReading)
 	e.rawThermalStage = 0
@@ -1193,64 +1154,13 @@ func (e *thermoCruiseEngine) resetForHotspotOff(now time.Time) {
 	e.effectiveStage.Store(0)
 	e.stage1RelaxFlag.Store(false)
 
-	exitStage2Temp := cfg.Stage2TempC - thermoHysteresisC
-	exitStage1Temp := cfg.Stage1TempC - thermoHysteresisC
-	pluggedIn := rd.IsCharging || strings.EqualFold(rd.Status, "Charging") || strings.EqualFold(rd.Status, "Full")
-
-	snap := map[string]any{
-		"ok":                      true,
-		"enabled":                 cfg.Enabled,
-		"available":               rd.Available,
-		"reason_code":             rd.ReasonCode,
-		"sensor_fault_count":      faultCnt,
-		"stage2_shaper_enabled":   cfg.Stage2ShaperEnabled,
-		"stage1_temp_c":           cfg.Stage1TempC,
-		"stage2_temp_c":           cfg.Stage2TempC,
-		"stage1_exit_temp_c":      math.Round(exitStage1Temp*10) / 10,
-		"stage2_exit_temp_c":      math.Round(exitStage2Temp*10) / 10,
-		"hysteresis_c":            thermoHysteresisC,
-		"low_bat_pct":             cfg.LowBatPct,
-		"raw_thermal_stage":       0,
-		"effective_stage":         0,
-		"stage1_polling_relaxed":  false,
-		"stage2_shaper_active":    false,
-		"stage2_exempt":           false,
-		"exempt_reason":           "",
-		"low_battery_cruise":      false,
-		"bypass_supply_active":    rd.IsBypassSupply,
-		"vector_express_active":   false,
-		"cool_hold_remaining_sec": 0,
-		"temp_c":                  rd.TempC,
-		"battery_temp_c":          rd.BatteryTempC,
-		"shell_temp_c":            rd.ShellTempC,
-		"shell_temp_available":    rd.ShellTempAvailable,
-		"battery_spoof_suspected": rd.BatterySpoofSuspected,
-		"battery":                 rd,
-		"config":                  cfg,
-		"updated_at":              now.Unix(),
-	}
-	if rd.ShellZone != "" {
-		snap["shell_zone"] = rd.ShellZone
-	}
-	e.lastSnap = snap
-	stateKey := buildThermoPersistKey(cfg, 0, 0, false, false, false, "", false, false, 0, rd, pluggedIn)
-	needPersist := stateKey == "" || stateKey != e.lastPersistedKey
-	srv := e.srv
 	e.mu.Unlock()
-
-	if srv != nil {
-		srv.shaperArbiter().UpdateThermoStage2(now, false, 0, true)
+	snap := thermoSnapshot(now, cfg, rd, faultCnt)
+	if arb != nil {
+		result := arb.updateThermoStage2(now, false, 0, true, e.effectivePollInterval())
+		addThermoResult(snap, result)
 	}
-
-	if needPersist && srv != nil && srv.hncDir != "" {
-		if b, err := json.MarshalIndent(snap, "", "  "); err == nil {
-			if discoverWriteAtomic(e.stateRunPath(), b) == nil && stateKey != "" {
-				e.mu.Lock()
-				e.lastPersistedKey = stateKey
-				e.mu.Unlock()
-			}
-		}
-	}
+	e.publishThermoState(eval, snap)
 }
 
 func (e *thermoCruiseEngine) needsHotspotOffCleanup() bool {
@@ -1271,21 +1181,15 @@ func (e *thermoCruiseEngine) isHotspotOffReadOnly() bool {
 		return false
 	}
 	_, act, sim := e.readActivity()
-	return act.Known && !act.HotspotActive && !sim
+	if act.Known && !act.HotspotActive && !sim {
+		return true
+	}
+	current := activityNow()
+	return current.Known && !current.HotspotActive && (e.srv == nil || !e.srv.simActive())
 }
 
-// ReadOnlySnapshot 在 HotspotOff 期间返回配置与实时传感器读数的纯只读快照,
-// 严禁推进 effectiveStage / rawThermalStage, 严禁覆写 run/thermo_state.json。
-func (e *thermoCruiseEngine) ReadOnlySnapshot(now time.Time, rd ThermoBatteryReading) map[string]any {
-	if now.IsZero() {
-		now = time.Now()
-	}
-	rd = calibrateThermoDualReading(rd)
-	faultCnt := e.sensorFaultCount.Load()
-	e.mu.Lock()
-	cfg := e.cfg
-	e.mu.Unlock()
-
+// 巡检、热点关闭与只读查询共用配置和传感器字段，阶段初始值为待机。
+func thermoSnapshot(now time.Time, cfg ThermoCruiseConfig, rd ThermoBatteryReading, faultCnt uint64) map[string]any {
 	exitStage2Temp := cfg.Stage2TempC - thermoHysteresisC
 	exitStage1Temp := cfg.Stage1TempC - thermoHysteresisC
 	snap := map[string]any{
@@ -1324,6 +1228,52 @@ func (e *thermoCruiseEngine) ReadOnlySnapshot(now time.Time, rd ThermoBatteryRea
 		snap["shell_zone"] = rd.ShellZone
 	}
 	return snap
+}
+
+// ReadOnlySnapshot 只采纳已提交的阶段与队列结果，同时展示实时传感器读数。
+// 严禁推进 effectiveStage / rawThermalStage, 严禁覆写 run/thermo_state.json。
+func (e *thermoCruiseEngine) ReadOnlySnapshot(now time.Time, rd ThermoBatteryReading) map[string]any {
+	active := !e.isHotspotOffReadOnly()
+	if now.IsZero() {
+		now = time.Now()
+	}
+	rd = calibrateThermoDualReading(rd)
+	faultCnt := e.sensorFaultCount.Load()
+	e.mu.Lock()
+	cfg := e.cfg
+	last := e.lastSnap
+	c1, c2 := e.coolBelowStage1Since, e.coolBelowStage2Since
+	e.mu.Unlock()
+
+	snap := thermoSnapshot(now, cfg, rd, faultCnt)
+	if active && last["config"] == cfg {
+		for _, key := range []string{
+			"raw_thermal_stage", "effective_stage", "stage1_polling_relaxed", "stage2_shaper_active",
+			"stage2_exempt", "exempt_reason", "low_battery_cruise", "vector_express_active",
+			"thermo_cap_down_mbps", "thermo_cap_up_mbps", "thermo_recovering",
+			"thermo_apply_pending", "thermo_release_pending", "thermo_suppressed", "status", "detail",
+		} {
+			if val, ok := last[key]; ok {
+				snap[key] = val
+			}
+		}
+		snap["cool_hold_remaining_sec"] = thermoCoolRemaining(now, e.effectiveCoolHoldDuration(), snap["raw_thermal_stage"].(int), c1, c2)
+	}
+	return snap
+}
+
+func thermoCoolRemaining(now time.Time, hold time.Duration, stage int, c1, c2 time.Time) int {
+	since := c1
+	if stage == 2 {
+		since = c2
+	}
+	if stage == 0 || since.IsZero() {
+		return 0
+	}
+	if rem := hold - now.Sub(since); rem > 0 {
+		return int((rem + time.Second - 1) / time.Second)
+	}
+	return 0
 }
 
 func (e *thermoCruiseEngine) effectiveIdleSummaryGap() time.Duration {
@@ -1346,6 +1296,7 @@ func (e *thermoCruiseEngine) summary() map[string]any {
 	cfg := e.cfg
 	rawStage := e.rawThermalStage
 	lastS2Shaper := e.lastStage2Shaper
+	committed := e.lastSnap
 	lastS2Exempt := e.lastStage2Exempt
 	c2 := e.coolBelowStage2Since
 	c1 := e.coolBelowStage1Since
@@ -1369,7 +1320,7 @@ func (e *thermoCruiseEngine) summary() map[string]any {
 	if needReadOnlySample {
 		// 热点未开启或后台未轮询时: 3s 内存节流的无副作用只读传感器采样,
 		// 严禁修改 effectiveStage / rawThermalStage / lastReading, 严禁写入 run/thermo_state.json!
-		sampled := calibrateThermoDualReading(e.sampleBattery())
+		sampled := calibrateThermoDualReading(e.batteryReading(false))
 		sampleTs := time.Now()
 		e.mu.Lock()
 		e.summaryReadAt = sampleTs
@@ -1377,6 +1328,7 @@ func (e *thermoCruiseEngine) summary() map[string]any {
 		cfg = e.cfg
 		rawStage = e.rawThermalStage
 		lastS2Shaper = e.lastStage2Shaper
+		committed = e.lastSnap
 		lastS2Exempt = e.lastStage2Exempt
 		c2 = e.coolBelowStage2Since
 		c1 = e.coolBelowStage1Since
@@ -1386,18 +1338,7 @@ func (e *thermoCruiseEngine) summary() map[string]any {
 		rd = calibrateThermoDualReading(rd)
 	}
 
-	coolHoldRemSec := 0
-	if rawStage == 2 && !c2.IsZero() {
-		rem := holdDur - now.Sub(c2)
-		if rem > 0 {
-			coolHoldRemSec = int((rem + time.Second - 1) / time.Second)
-		}
-	} else if rawStage == 1 && !c1.IsZero() {
-		rem := holdDur - now.Sub(c1)
-		if rem > 0 {
-			coolHoldRemSec = int((rem + time.Second - 1) / time.Second)
-		}
-	}
+	coolHoldRemSec := thermoCoolRemaining(now, holdDur, rawStage, c1, c2)
 	externalPower := rd.IsCharging || rd.ChargerOnline || rd.IsBypassSupply ||
 		strings.EqualFold(rd.Status, "Charging") || strings.EqualFold(rd.Status, "Full")
 	lowBatCruise := loopActive && cfg.Enabled && rd.Available && !externalPower &&
@@ -1436,29 +1377,14 @@ func (e *thermoCruiseEngine) summary() map[string]any {
 	if rd.ShellZone != "" {
 		out["shell_zone"] = rd.ShellZone
 	}
-	return out
-}
-
-func (e *thermoCruiseEngine) readActivity() (<-chan struct{}, Activity, bool) {
-	if e.activityHook != nil {
-		ch, act := e.activityHook()
-		sim := false
-		if e.simActiveHook != nil {
-			sim = e.simActiveHook()
-		} else if e.srv != nil && e.srv.hncDir != "" {
-			sim = e.srv.simActive()
+	if committed["config"] == cfg {
+		for _, key := range []string{"thermo_suppressed", "thermo_apply_pending", "thermo_release_pending", "thermo_recovering", "thermo_cap_down_mbps", "thermo_cap_up_mbps"} {
+			if val, ok := committed[key]; ok {
+				out[key] = val
+			}
 		}
-		return ch, act, sim
 	}
-	ch := activityChanged()
-	act := activityNow()
-	sim := false
-	if e.simActiveHook != nil {
-		sim = e.simActiveHook()
-	} else if e.srv != nil && e.srv.hncDir != "" {
-		sim = e.srv.simActive()
-	}
-	return ch, act, sim
+	return out
 }
 
 func (e *thermoCruiseEngine) evalNoClientsRelease(now time.Time, probedOnce *bool) (time.Duration, bool) {
@@ -1476,22 +1402,15 @@ func (e *thermoCruiseEngine) evalNoClientsRelease(now time.Time, probedOnce *boo
 		if probedOnce != nil {
 			*probedOnce = true
 		}
-		rd := e.sampleBattery()
-		e.Evaluate(now, rd, e.srv != nil && e.srv.isVectorExpressActive())
+		e.patrol(now, nil)
 	}
 
 	holdDur := e.effectiveCoolHoldDuration()
 	e.mu.Lock()
 	rawStage = e.rawThermalStage
-	lastS2 := e.lastStage2Shaper
 	c2 := e.coolBelowStage2Since
 	c1 := e.coolBelowStage1Since
 	e.mu.Unlock()
-
-	// 若二阶温控已解除但仲裁器仍处于渐进爬坡恢复期, 0 客户端下立即一步解限恢复 100% 满速后再进入休眠!
-	if !lastS2 && e.srv != nil && e.srv.shaperArbiter().IsThermoRecovering() {
-		e.srv.shaperArbiter().UpdateThermoStage2(now, false, 0, true)
-	}
 
 	if rawStage <= 0 {
 		if e.srv != nil && e.srv.shaperArbiter().IsThermoRecovering() {
@@ -1521,96 +1440,40 @@ func (e *thermoCruiseEngine) runLoop(stop <-chan struct{}) {
 	wakeCh := e.ensureWakeCh()
 	activeLiveThermoEngine.Store(e)
 
-	var (
-		tk              *time.Ticker
-		tkCh            <-chan time.Time
-		relTimer        *time.Timer
-		relTimerCh      <-chan time.Time
-		wasActive       bool
-		resetDone       bool
-		noClientsProbed bool
-	)
-	stopTicker := func() {
-		if tk != nil {
-			tk.Stop()
-			tk = nil
-			tkCh = nil
-		}
-	}
-	ensureTicker := func(d time.Duration) {
-		if tk == nil {
-			tk = time.NewTicker(d)
-			tkCh = tk.C
-		}
-	}
-	stopRelTimer := func() {
-		if relTimer != nil {
-			if !relTimer.Stop() {
-				select {
-				case <-relTimer.C:
-				default:
-				}
-			}
-			relTimer = nil
-			relTimerCh = nil
-		}
-	}
-	armRelTimer := func(d time.Duration) {
-		stopRelTimer()
-		if d <= 0 {
-			d = time.Millisecond
-		}
-		relTimer = time.NewTimer(d)
-		relTimerCh = relTimer.C
-	}
+	var timers v6PatrolTimers
 	defer func() {
-		stopTicker()
-		stopRelTimer()
+		timers.stop()
 		activeLiveThermoEngine.CompareAndSwap(e, nil)
 		e.loopMode.Store(int32(v6EngineModeSleeping))
 	}()
 
-	patrolOnce := func(now time.Time) {
-		rd := e.sampleBattery()
-		e.Evaluate(now, rd, e.srv.isVectorExpressActive())
-	}
-
+	var resetDone, noClientsProbed bool
 	for {
 		actCh, act, simOn := e.readActivity()
 		now := time.Now()
 
-		if isV6EngineActive(act, simOn) {
+		switch {
+		case isV6EngineActive(act, simOn):
 			resetDone = false
 			noClientsProbed = false
-			stopRelTimer()
-			if !wasActive {
-				patrolOnce(now)
-				wasActive = true
+			timers.stopRelease()
+			if timers.ticker == nil {
+				e.patrol(now, nil)
 			}
-			ensureTicker(e.effectivePollInterval())
-			e.loopMode.Store(int32(v6EngineModeActive))
-		} else if !act.HotspotActive {
-			wasActive = false
+			timers.ensureTicker(e.effectivePollInterval())
+		case !act.HotspotActive:
 			noClientsProbed = false
-			stopTicker()
-			stopRelTimer()
-			if !resetDone || e.effectiveStage.Load() != 0 || e.needsHotspotOffCleanup() {
+			timers.stop()
+			if !resetDone || e.needsHotspotOffCleanup() {
 				e.resetForHotspotOff(now)
 				resetDone = true
 			}
-			e.loopMode.Store(int32(v6EngineModeSleeping))
-		} else {
-			wasActive = false
+		default:
 			resetDone = false
-			stopTicker()
-			if rem, pending := e.evalNoClientsRelease(now, &noClientsProbed); pending {
-				armRelTimer(rem)
-				e.loopMode.Store(int32(v6EngineModeReleaseTimer))
-			} else {
-				stopRelTimer()
-				e.loopMode.Store(int32(v6EngineModeSleeping))
-			}
+			timers.stopTicker()
+			timers.setRelease(e.evalNoClientsRelease(now, &noClientsProbed))
 		}
+		e.loopMode.Store(int32(timers.mode()))
 
 		select {
 		case <-stop:
@@ -1618,15 +1481,14 @@ func (e *thermoCruiseEngine) runLoop(stop <-chan struct{}) {
 		case <-actCh:
 		case <-wakeCh:
 			noClientsProbed = false
-			if wasActive {
-				patrolOnce(time.Now())
+			if timers.ticker != nil {
+				e.patrol(time.Now(), nil)
 			}
-		case tickNow := <-tkCh:
-			patrolOnce(tickNow)
-		case timerNow := <-relTimerCh:
-			relTimer = nil
-			relTimerCh = nil
-			patrolOnce(timerNow)
+		case tickNow := <-timers.ticks():
+			e.patrol(tickNow, nil)
+		case timerNow := <-v6TimerChannel(timers.release):
+			timers.release = nil
+			e.patrol(timerNow, nil)
 		}
 	}
 }
@@ -1635,94 +1497,49 @@ func (e *thermoCruiseEngine) runLoop(stop <-chan struct{}) {
 
 func (s *server) apiThermoCruise(w http.ResponseWriter, r *http.Request) {
 	eng := s.v6State().thermo
-	isOffReadOnly := func() bool {
-		if eng.isHotspotOffReadOnly() {
-			return true
-		}
-		if act := activityNow(); act.Known && !act.HotspotActive && (s == nil || !s.simActive()) {
-			return true
-		}
-		return false
-	}
 	if r.Method == http.MethodGet {
-		rd := eng.sampleBattery()
-		if isOffReadOnly() {
-			writeJSON(w, http.StatusOK, eng.ReadOnlySnapshot(time.Now(), rd))
-			return
-		}
-		snap := eng.Evaluate(time.Now(), rd, s.isVectorExpressActive())
-		writeJSON(w, http.StatusOK, snap)
+		rd := eng.batteryReading(false)
+		writeJSON(w, http.StatusOK, eng.ReadOnlySnapshot(time.Now(), rd))
 		return
 	}
 	s.requireMutation(func(w http.ResponseWriter, r *http.Request) {
-		var req struct {
-			Enabled             *bool    `json:"enabled"`
-			Stage2ShaperEnabled *bool    `json:"stage2_shaper_enabled"`
-			Stage1TempC         *float64 `json:"stage1_temp_c"`
-			Stage2TempC         *float64 `json:"stage2_temp_c"`
-			LowBatPct           *int     `json:"low_bat_pct"`
-		}
-		dec := json.NewDecoder(r.Body)
-		dec.DisallowUnknownFields()
-		if err := dec.Decode(&req); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "bad json", "detail": err.Error()})
+		raw, err := io.ReadAll(r.Body)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "bad json"})
 			return
 		}
-
-		eng.mu.Lock()
-		prevCfg := eng.cfg
-		next := eng.cfg
-		if req.Enabled != nil {
-			next.Enabled = *req.Enabled
-		}
-		if req.Stage2ShaperEnabled != nil {
-			next.Stage2ShaperEnabled = *req.Stage2ShaperEnabled
-		}
-		if req.Stage1TempC != nil {
-			next.Stage1TempC = *req.Stage1TempC
-		}
-		if req.Stage2TempC != nil {
-			next.Stage2TempC = *req.Stage2TempC
-		}
-		if req.LowBatPct != nil {
-			next.LowBatPct = *req.LowBatPct
-		}
-		if msg := validThermoConfig(next); msg != "" {
-			eng.mu.Unlock()
-			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "bad params", "detail": msg})
+		if s.rejectExpiredAction(w, r) {
 			return
 		}
-		eng.cfg = next
-		eng.cfgSaveSeq++
-		saveSeq := eng.cfgSaveSeq
-		cfgBytes, mErr := json.MarshalIndent(eng.cfg, "", "  ")
-		eng.mu.Unlock()
-
-		if mErr != nil {
-			eng.mu.Lock()
-			if eng.cfgSaveSeq == saveSeq {
-				eng.cfg = prevCfg
+		if code, err := s.saveThermoConfig(eng, raw); err != nil {
+			kind := "write failed"
+			switch code {
+			case http.StatusConflict:
+				kind = "conflict"
+			case http.StatusBadRequest:
+				kind = "bad params"
 			}
-			eng.mu.Unlock()
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "write failed", "detail": mErr.Error()})
+			writeJSON(w, code, map[string]any{"ok": false, "error": kind, "detail": err.Error()})
 			return
 		}
-		if err := eng.persistConfigBytesUnlocked(saveSeq, cfgBytes); err != nil {
+		if eng.isHotspotOffReadOnly() {
 			eng.mu.Lock()
-			if eng.cfgSaveSeq == saveSeq {
-				eng.cfg = prevCfg
-			}
+			cfg := eng.cfg
 			eng.mu.Unlock()
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "write failed", "detail": err.Error()})
+			writeJSON(w, http.StatusOK, thermoSnapshot(time.Now(), cfg, eng.batteryReading(false), eng.sensorFaultCount.Load()))
 			return
 		}
-		rd := eng.sampleBattery()
-		if isOffReadOnly() {
-			writeJSON(w, http.StatusOK, eng.ReadOnlySnapshot(time.Now(), rd))
-			return
-		}
-		snap := eng.Evaluate(time.Now(), rd, s.isVectorExpressActive())
+		snap := eng.patrol(time.Now(), nil)
 		eng.Wake()
+		if snap["ok"] != true {
+			snap["config_saved"] = true
+			code := http.StatusServiceUnavailable
+			if snap["status"] == "superseded" {
+				code = http.StatusConflict
+			}
+			writeJSON(w, code, snap)
+			return
+		}
 		writeJSON(w, http.StatusOK, snap)
 	})(w, r)
 }

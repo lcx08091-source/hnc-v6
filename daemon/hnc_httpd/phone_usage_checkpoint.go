@@ -2,54 +2,155 @@ package main
 
 import (
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"fmt"
-	"log"
 	"os"
 	"path/filepath"
+	"strconv"
 	"time"
 )
 
-// 日账和采样计数器是同一笔提交。先写带本轮脏日快照的临时状态；
-// 日账全部替换成功后再把它改名为正式状态。正常路径仍只写一次状态，
-// 重启时按保存顺序恢复尚未提交的日账。正式状态中的快照一律不重放。
+// v1 解码固定数组会截断多余项、补齐短数组，并把 null 变成零。
+// v2 检查长度和重复字段，两个指针额外区分未提供的方向和真实零值。
+var puDayPairs = jsonv2.WithUnmarshalers(jsonv2.UnmarshalFunc(func(b []byte, out *[2]uint64) error {
+	var pair [2]*uint64
+	if err := jsonv2.Unmarshal(b, &pair); err != nil || pair[0] == nil || pair[1] == nil {
+		return fmt.Errorf("流量必须是完整的收发字节对")
+	}
+	*out = [2]uint64{*pair[0], *pair[1]}
+	return nil
+}))
+
+// 主账、旧 run 日账、待提交与冷启动副本只能通过这个解码入口。
+// 旧版允许缺少按卡、小时等附加字段，但始终必须有蜂窝映射。
+func (d *puDay) UnmarshalJSON(b []byte) error {
+	type diskDay puDay
+	x := diskDay(*newPuDay(""))
+	x.Version, x.Cell = 0, nil
+	if err := jsonv2.Unmarshal(b, &x, puDayPairs); err != nil {
+		return err
+	}
+	if x.Version < 0 || x.Version > 1 || x.Checkpoint < 0 || x.Cell == nil || x.LocalSIM == nil || x.HsVia == nil || x.Hours == nil {
+		return fmt.Errorf("流量账单版本、序号或必要映射无效")
+	}
+	if x.DayStart < 0 || x.DayEnd < 0 || (x.DayStart == 0) != (x.DayEnd == 0) || x.DayStart > 0 && x.DayStart >= x.DayEnd {
+		return fmt.Errorf("流量账单日界无效")
+	}
+	if x.Version == 1 {
+		var required struct {
+			Wifi      *[2]uint64      `json:"wifi"`
+			Hotspot   *[2]uint64      `json:"hotspot"`
+			LocalCell *[2]uint64      `json:"local_cell"`
+			LocalWifi *[2]uint64      `json:"local_wifi"`
+			LocalSIM  json.RawMessage `json:"local_cell_by_sim"`
+			Hours     map[string]struct {
+				Cell    *[2]uint64 `json:"cell"`
+				Wifi    *[2]uint64 `json:"wifi"`
+				Hotspot *[2]uint64 `json:"hotspot"`
+				Local   *[2]uint64 `json:"local"`
+			} `json:"hours"`
+		}
+		if jsonv2.Unmarshal(b, &required) != nil || x.Date == "" || required.Wifi == nil || required.Hotspot == nil || required.LocalCell == nil || required.LocalWifi == nil || required.LocalSIM == nil {
+			return fmt.Errorf("流量账单缺少日期或分类用量")
+		}
+		for _, h := range required.Hours {
+			if h.Cell == nil || h.Wifi == nil || h.Hotspot == nil || h.Local == nil {
+				return fmt.Errorf("流量账单缺少小时分类用量")
+			}
+		}
+	}
+	if x.Date != "" {
+		if _, err := time.Parse("20060102", x.Date); err != nil {
+			return fmt.Errorf("流量账单日期无效")
+		}
+	}
+	for _, binding := range x.CellBindings {
+		if binding.Slot < 1 || binding.Slot > 3 || binding.SubID <= 0 || binding.SubID >= 2147483647 {
+			return fmt.Errorf("流量账单卡槽或订阅号无效")
+		}
+	}
+	for k, h := range x.Hours {
+		n, err := strconv.Atoi(k)
+		if err != nil || n < 0 || n > 23 || strconv.Itoa(n) != k || h == nil {
+			return fmt.Errorf("流量账单小时无效")
+		}
+	}
+	*d = puDay(x)
+	return nil
+}
+
+func (c *puCtr) UnmarshalJSON(raw []byte) error {
+	type counter puCtr
+	var fields struct {
+		Rx *uint64 `json:"rx"`
+		Tx *uint64 `json:"tx"`
+	}
+	if jsonv2.Unmarshal(raw, &fields) != nil || fields.Rx == nil || fields.Tx == nil {
+		return fmt.Errorf("流量基线缺少收发计数")
+	}
+	return jsonv2.Unmarshal(raw, (*counter)(c))
+}
+
+// 计数器和同一批日账共享提交序号。正式状态优先于等序号的恢复项，
+// 因为改名成功意味着该批日账已经提交。旧正式状态中的快照永不重放。
 func puReadState(hncDir string) (*puState, error) {
 	path := puStatePath(hncDir)
-	run, err := puReadCheckpoint(path+".pending", true)
-	if run == nil && err == nil {
-		run, err = puReadCheckpoint(path, false)
-	}
+	run, err := puReadCheckpoint(path, false)
 	if err != nil {
 		return nil, err
 	}
+	pending, err := puReadCheckpoint(path+".pending", true)
+	if err != nil {
+		return nil, err
+	}
+	if pending != nil && (run == nil || pending.Checkpoint > run.Checkpoint) {
+		run = pending
+	}
+	// 即使正式状态不再携带待恢复日账，也须核对最后一次采样所在的日期。
+	// 若该日账已更新，不能再从更早的接口读数补差。
+	if run != nil && run.Zone != nil && run.Coverage.Through > 0 && len(run.Days) == 0 {
+		date := time.Unix(run.Coverage.Through, 0).In(run.Zone.loc).Format("20060102")
+		if disk, ok := puLoadDay(hncDir, date); ok && disk.Checkpoint > run.Checkpoint {
+			run.Counters = nil
+			run.Checkpoint = disk.Checkpoint
+		}
+	}
 	boot, err := puReadCheckpoint(puBootPath(hncDir), true)
 	if err != nil {
-		if run == nil {
-			return nil, err
+		return nil, err
+	}
+	if boot != nil && (run == nil || boot.Checkpoint > run.Checkpoint) {
+		// 仅告警去重更新时，标记不携带计数器，不可丢掉同次开机的有效基线。
+		if run != nil && len(boot.Days) == 0 && boot.BootID == run.BootID {
+			run.Fired, run.Checkpoint = boot.Fired, boot.Checkpoint
+		} else {
+			run = boot
 		}
-		// 冷启动副本不可用，但本机运行状态完整，下一次提交重新建立副本。
-		log.Printf("phone_usage: cold-start marker unavailable: %v", err)
+	}
+	if run == nil || len(run.Days) == 0 {
 		return run, nil
 	}
-	if boot == nil || (run != nil && boot.Checkpoint <= run.Checkpoint) {
-		return run, nil
-	}
-	// run 可能是空间已满的 tmpfs。若只有告警记录更新，保留原计数器。
-	if run != nil && len(boot.Days) == 0 {
-		run.Fired, run.Checkpoint = boot.Fired, boot.Checkpoint
-		return run, nil
-	}
-	// 仅在异常恢复时读取待重放的日期。日账重试成功与清理恢复副本之间
-	// 若发生重启，已落盘的较新日账优先，同次开机也不能再从旧计数补差。
-	pending := boot.Days[:0]
-	for _, d := range boot.Days {
-		if disk, ok := puLoadDay(hncDir, d.Date); ok && disk.Checkpoint > boot.Checkpoint {
-			boot.Counters = nil
+	replay := run.Days[:0]
+	latest := run.Checkpoint
+	for _, d := range run.Days {
+		disk, ok := puLoadDay(hncDir, d.Date)
+		if disk == nil {
+			return nil, fmt.Errorf("%s 主账不可读，不能恢复", d.Date)
+		}
+		version := d.Checkpoint
+		if version == 0 {
+			version = run.Checkpoint
+		}
+		if ok && disk.Checkpoint > version {
+			latest = max(latest, disk.Checkpoint)
+			// 文件集混代时不能将旧计数器与较新的日账配对，否则会跨期补差。
+			run.Counters = nil
 			continue
 		}
-		pending = append(pending, d)
+		replay = append(replay, d)
 	}
-	boot.Days = pending
-	return boot, nil
+	run.Days, run.Checkpoint = replay, latest
+	return run, nil
 }
 
 func puReadCheckpoint(path string, pending bool) (*puState, error) {
@@ -61,10 +162,19 @@ func puReadCheckpoint(path string, pending bool) (*puState, error) {
 		return nil, err
 	}
 	var st puState
-	if err := json.Unmarshal(b, &st); err != nil {
+	if err := jsonv2.Unmarshal(b, &st); err != nil {
 		return nil, err
 	}
-	if st.At <= 0 {
+	if err := st.Zone.resolve(); err != nil {
+		return nil, fmt.Errorf("无法读取流量计费时区：%w", err)
+	}
+	if st.Coverage.Through > 0 && len(st.Counters) == 0 {
+		return nil, fmt.Errorf("流量采样状态缺少接口计数")
+	}
+	if st.Coverage.From < 0 || st.Coverage.From > st.Coverage.Through || st.Coverage.FromNsec < 0 || st.Coverage.FromNsec >= int(time.Second) {
+		return nil, fmt.Errorf("无效的采样覆盖区间")
+	}
+	if st.At <= 0 || st.Checkpoint < 0 {
 		return nil, fmt.Errorf("流量采样状态缺少时间")
 	}
 	if st.Checkpoint == 0 {
@@ -73,11 +183,12 @@ func puReadCheckpoint(path string, pending bool) (*puState, error) {
 	if !pending {
 		st.Days = nil
 	}
+	seen := map[string]bool{}
 	for _, d := range st.Days {
-		if d == nil || !puIsAllDigits8(d.Date) {
-			return nil, fmt.Errorf("无效的待恢复账单日期")
+		if d == nil || d.Date == "" || seen[d.Date] || d.Checkpoint > st.Checkpoint {
+			return nil, fmt.Errorf("无效的待恢复账单日期或序号")
 		}
-		d.normalize(d.Date)
+		seen[d.Date] = true
 	}
 	return &st, nil
 }
@@ -94,10 +205,13 @@ func (e *puEngine) recordBootLocked(now time.Time) error {
 		return nil
 	}
 	e.bootRecorded = false
-	marker := puState{Checkpoint: e.checkpoint, BootID: e.bootID, Fired: e.fired, At: now.Unix()}
+	marker := puState{Zone: e.zone, Checkpoint: e.checkpoint, BootID: e.bootID, Fired: e.fired, At: now.Unix()}
 	if uncommitted {
 		marker.Days = e.unsavedDaysLocked()
-		marker.Counters = e.prev
+		for _, d := range marker.Days {
+			d.Checkpoint = e.checkpoint
+		}
+		marker.Counters, marker.Coverage = e.prev, e.coverage
 	}
 	b, err := json.Marshal(marker)
 	if err != nil {
@@ -133,7 +247,7 @@ func (e *puEngine) saveStateLocked(now time.Time) ([]*puDay, error) {
 	for _, d := range snaps {
 		d.Checkpoint = e.checkpoint
 	}
-	st := puState{Checkpoint: e.checkpoint, BootID: e.bootID, At: now.Unix(), Counters: e.prev, Fired: e.fired, Days: snaps}
+	st := puState{Zone: e.zone, Coverage: e.coverage, Checkpoint: e.checkpoint, BootID: e.bootID, At: now.Unix(), Counters: e.prev, Fired: e.fired, Days: snaps}
 	b, err := json.Marshal(st)
 	if err != nil {
 		return nil, err
@@ -150,7 +264,7 @@ func (e *puEngine) saveStateLocked(now time.Time) ([]*puDay, error) {
 
 func (e *puEngine) persist(now time.Time) (result error) {
 	e.mu.Lock()
-	if !e.loaded {
+	if !e.loaded.Load() {
 		e.mu.Unlock()
 		return fmt.Errorf("流量基线未就绪")
 	}

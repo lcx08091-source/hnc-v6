@@ -59,13 +59,15 @@ func resolveStatsJSONLPath(hncDir, dayKey string) (string, bool) {
 }
 
 type histRow struct {
-	Ts    int64  `json:"t"`
-	MAC   string `json:"mac"`
-	App   string `json:"app,omitempty"`
-	AppID string `json:"app_id,omitempty"`
-	Cat   string `json:"cat,omitempty"`
-	TX    uint64 `json:"tx,omitempty"`
-	RX    uint64 `json:"rx,omitempty"`
+	Ts            int64  `json:"t"`
+	MAC           string `json:"mac"`
+	App           string `json:"app,omitempty"`
+	AppID         string `json:"app_id,omitempty"`
+	Cat           string `json:"cat,omitempty"`
+	TX            uint64 `json:"tx"`
+	RX            uint64 `json:"rx"`
+	EventTime     bool   `json:"event_time,omitempty"`
+	TimeUncertain bool   `json:"time_uncertain,omitempty"`
 	// 旧行可按 JSON 语法读取，但没有计数证据时不能参与展示或结算。
 	missingCounters bool
 }
@@ -95,9 +97,10 @@ type appBucket struct {
 }
 
 type hourBucket struct {
-	Hour int    `json:"hour"`
-	TX   uint64 `json:"tx"`
-	RX   uint64 `json:"rx"`
+	Sampled bool   `json:"sampled"`
+	Hour    int    `json:"hour"`
+	TX      uint64 `json:"tx"`
+	RX      uint64 `json:"rx"`
 }
 
 type clientAppRow struct {
@@ -142,6 +145,7 @@ func (s *server) apiDPIHistoryAt(w http.ResponseWriter, r *http.Request, now tim
 	// 过滤: UTC+8 下 days=1 实际是本地 08:00 起(凌晨看到的是昨天 08:00 以后),
 	// 与 by_hour 的本地小时口径打架。现按窗口覆盖的日期集合找文件(dpid 以
 	// UTC 日期命名, 见 dayFileKeys)并按行 t 过滤。
+	now, pending := clockReportAt(s.hncDir, now)
 	windowStart := tzlocal.DayStart(now, 1-days)
 	fromTs, toTs := windowStart.Unix(), now.Unix()
 
@@ -190,6 +194,10 @@ func (s *server) apiDPIHistoryAt(w http.ResponseWriter, r *http.Request, now tim
 		if row.Ts < fromTs || row.Ts > toTs {
 			return true
 		}
+		if row.TimeUncertain {
+			note("writer_failed")
+			return true
+		}
 		if row.MAC != "" {
 			row.MAC = resolve(strings.ToLower(row.MAC))
 			if !macRE.MatchString(row.MAC) {
@@ -212,6 +220,7 @@ func (s *server) apiDPIHistoryAt(w http.ResponseWriter, r *http.Request, now tim
 		totalTx += row.TX
 		totalRx += row.RX
 		h := time.Unix(row.Ts, 0).In(now.Location()).Hour()
+		byHour[h].Sampled = true
 		byHour[h].TX += row.TX
 		byHour[h].RX += row.RX
 		if row.AppID == "" {
@@ -264,7 +273,7 @@ func (s *server) apiDPIHistoryAt(w http.ResponseWriter, r *http.Request, now tim
 				note(status)
 			}
 		}
-		for _, row := range s.simHistRows(fromTs, toTs, macFilter) {
+		for _, row := range s.simHistRows(fromTs, now, macFilter) {
 			if !add(row) {
 				return
 			}
@@ -332,6 +341,9 @@ func (s *server) apiDPIHistoryAt(w http.ResponseWriter, r *http.Request, now tim
 		"by_hour":        byHour,
 		"by_client":      clientList,
 	}
+	if pending {
+		resp["clock_pending"] = true
+	}
 	if includeRaw {
 		if err := raw.finish(resp); err != nil && r.Context().Err() == nil {
 			log.Printf("DPI 历史响应未写完：%v", err)
@@ -343,25 +355,20 @@ func (s *server) apiDPIHistoryAt(w http.ResponseWriter, r *http.Request, now tim
 
 // 写失败标记保留原始采样时间，历史缺口只影响覆盖对应日期的查询。
 func historyWriterStatus(root string, from, to int64) string {
-	marker := filepath.Join(root, statsPrimaryDirRel, "stats.write_err")
-	f, n, err := output.OpenHistorySnapshot(marker)
-	if os.IsNotExist(err) {
-		return ""
-	}
+	reason, _ := historyWriterIssues(root, from, from, to)
+	return reason
+}
+
+// 配额的月账和日账使用同一份缺口记录，避免补写在两次读取之间完成。
+func historyWriterIssues(root string, from, day, to int64) (string, bool) {
+	coverage, err := output.ReadHistoryCoverage(filepath.Join(root, statsPrimaryDirRel))
 	if err != nil {
-		return "read_failed"
+		return "read_failed", true
 	}
-	defer f.Close()
-	b, err := io.ReadAll(io.LimitReader(f, min(n, 4096)))
-	if err != nil {
-		return "read_failed"
+	if coverage.Missing(from, to, false) {
+		return "writer_failed", day == from || coverage.Missing(day, to, false)
 	}
-	text, _, _ := strings.Cut(string(b), ": ")
-	when, err := time.Parse(time.RFC3339, text)
-	if err != nil || when.Unix() >= from && when.Unix() <= to {
-		return "writer_failed"
-	}
-	return ""
+	return "", false
 }
 
 // 请求 raw=1 时先写原始数组，再追加聚合字段。沿用 writeJSON 的响应头。
@@ -422,6 +429,11 @@ func walkHistoryBudget(path string, budget *int64, lineLimit int, visit func(his
 		return "read_failed"
 	}
 	defer f.Close()
+	return walkHistorySnapshot(f, size, budget, lineLimit, func(row histRow, _ int64) bool { return visit(row) })
+}
+
+// 偏移取行首。旧末行没有换行符时，写者追加的分隔符不能让这条旧记录跨过分界。
+func walkHistorySnapshot(f io.Reader, size int64, budget *int64, lineLimit int, visit func(histRow, int64) bool) string {
 	limit := *budget
 	n := min(size, limit)
 	*budget -= n
@@ -431,13 +443,17 @@ func walkHistoryBudget(path string, budget *int64, lineLimit int, visit func(his
 	reason := ""
 	if size > limit {
 		reason = "truncated"
-		sc.Split(func(b []byte, atEOF bool) (int, []byte, error) {
-			if atEOF && len(b) > 0 && bytes.IndexByte(b, '\n') < 0 {
-				return len(b), nil, nil
-			}
-			return bufio.ScanLines(b, atEOF)
-		})
 	}
+	var start, offset int64
+	sc.Split(func(b []byte, atEOF bool) (int, []byte, error) {
+		if size > limit && atEOF && len(b) > 0 && bytes.IndexByte(b, '\n') < 0 {
+			return len(b), nil, nil
+		}
+		advance, line, err := bufio.ScanLines(b, atEOF)
+		start = offset
+		offset += int64(advance)
+		return advance, line, err
+	})
 	type historyInput struct {
 		histRow
 		RX historyCounter `json:"rx"`
@@ -458,7 +474,7 @@ func walkHistoryBudget(path string, budget *int64, lineLimit int, visit func(his
 		row := input.histRow
 		row.missingCounters = !input.RX.present && !input.TX.present
 		row.RX, row.TX = input.RX.value, input.TX.value
-		if !visit(row) {
+		if !visit(row, start) {
 			return "cancelled"
 		}
 	}

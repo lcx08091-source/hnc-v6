@@ -2,7 +2,7 @@
 //
 // 配置 data/dns_takeover.json:
 //   {"enabled":false,"block_mode":"nxdomain"|"zero","log_queries":false,"log_redact":false,
-//    "upstream":"" (空 = 自动), "ts":N}
+//    "upstream":"" (空 = 自动), "force_takeover":false, "ts":N}
 //
 // 打开后(热点在线时):
 //   1. httpd 内的转发器(dns_forwarder.go)监听 <热点口 IPv4>:15353(UDP+TCP),
@@ -11,16 +11,16 @@
 //      -i <热点口> -d <热点口自身地址> --dport 53 → DNAT 到转发器(只接管「发给网关」的
 //      DNS, 设备写死的 8.8.8.8 等不改, 仍由 dpid 被动嗅探); filter/INPUT 挂
 //      HNC_DNSTK_IN 放行 15353。IPv6 仅在 ip6tables nat 可用时接管, 否则不动(状态里报告)。
-//   3. 上游选择(按序探测, 任何非 REFUSED 应答即可用):
+//   3. 上游选择(按序探测, 拒绝 SERVFAIL 和 REFUSED):
 //        custom  —— 配置里写死的 upstream
 //        tether  —— 热点口各 IPv4 地址的 :53(= 热点设备原本在问的那个系统解析器:
 //                   dnsmasq / netd DNS 代理), 答案与接管前完全一致, 首选
-//        system  —— getprop net.dns1..4 / dumpsys connectivity 里默认网络的 DNS
+//        system  —— dumpsys connectivity 里默认网络的 DNS
 //                   (仅当网关 :53 不回本机查询时兜底; 状态里 upstream_kind 标明)
 //      防环: 转发器发往上游的包是本机发出的, 只走 OUTPUT, 不经过 PREROUTING; DNAT
 //      规则又只匹配 -i <热点口> 的入包 —— 本机自身流量永远不会被 DNAT。
-//   4. 每 10 秒健康检查: 自检查询(经转发器 → 上游)无应答(重试一次)、上游错误率
-//      ≥50%(窗口内 ≥20 次)、或 DNAT 计数在涨而转发器一条客户端查询都没收到 →
+//   4. 每 10 秒健康检查: 自检查询(经转发器 → 上游)失败(重试一次)、客户端上游交换
+//      连续失败 10 次或满 20 次错误率 ≥50%、或 DNAT 计数在涨而转发器一条客户端查询都没收到 →
 //      立即删除 DNAT 规则(fail-open, 设备回到系统 DNS), 发 dns_takeover_failopen 告警,
 //      退避 1 分钟起翻倍(上限 30 分钟)后再试。规则被别人清掉会自动补回。
 //      httpd 收到 SIGTERM 时同步删规则; httpd 被杀 / 崩溃时 watchdog 发现 pid 死掉
@@ -36,14 +36,15 @@
 //     加密 DNS strict 档的 DoH 解析器主机名 —— DNAT 后 iptables 的 xt_string DNS 层
 //     (目标端口 53)不再匹配, 由这里接管, 回 NXDOMAIN 或 0.0.0.0/::。
 //
-// 动作 dns_takeover_set {enabled?, block_mode?, log_queries?, log_redact?, upstream?}
+// 动作 dns_takeover_set {enabled?, block_mode?, log_queries?, log_redact?, upstream?, force_takeover?}
 //   至少带一个; 写配置后立即同步一次, detail 为当前状态摘要。
 //
 // GET /api/dns →
 //   {ok, enabled, active, healthy, state, iface, listen:[..], port, upstream, upstream_kind,
 //    v6:{status, reason}, block_mode, log_queries, log_redact,
 //    stats:{queries, cached, blocked, errors, ratelimited, dropped, upstream, upstream_errs,
-//           upstream_tcp, servfail, stale, stale_flushes, p50_ms, p95_ms, cache_entries},
+//           upstream_tcp, upstream_success_rate, selftests, selftest_errs, selftest_success_rate,
+//           servfail, stale, stale_flushes, p50_ms, p95_ms, cache_entries},
 //    top_domains_today:[{name,count}], recent:[...](仅 log_queries 时), blocklist:{devices, global},
 //    failopen:{count, last_ts, reason, retry_at}, last_error, last_check, selftest_ms, ip_names}
 // GET /api/dns/log?mac=&limit= → {ok, log_queries, entries:[...] (新→旧)}
@@ -80,21 +81,23 @@ import (
 )
 
 const (
-	dnsTKTick          = 10 * time.Second
-	dnsTKProbeTimeout  = 1500 * time.Millisecond
-	dnsTKBackoffMin    = time.Minute
-	dnsTKBackoffMax    = 30 * time.Minute
-	dnsTKYieldRecheck  = 60 * time.Second
-	dnsTKRingSize      = 2000
-	dnsTKRecentN       = 50
-	dnsTKTopMax        = 5000
-	dnsTKTopN          = 20
-	dnsTKLogRetainDays = 3
-	dnsTKLogMaxBytes   = 32 << 20
-	dnsTKNamesMax      = 4096
-	dnsTKNameMinKeep   = 600
-	dnsTKNameMaxKeep   = 6 * 3600
-	dnsTKAlertKind     = "dns_takeover_failopen"
+	dnsHealthMinSamples  = 20
+	dnsHealthMaxFailures = 10
+	dnsTKTick            = 10 * time.Second
+	dnsTKProbeTimeout    = 1500 * time.Millisecond
+	dnsTKBackoffMin      = time.Minute
+	dnsTKBackoffMax      = 30 * time.Minute
+	dnsTKYieldRecheck    = 60 * time.Second
+	dnsTKRingSize        = 2000
+	dnsTKRecentN         = 50
+	dnsTKTopMax          = 5000
+	dnsTKTopN            = 20
+	dnsTKLogRetainDays   = 3
+	dnsTKLogMaxBytes     = 32 << 20
+	dnsTKNamesMax        = 4096
+	dnsTKNameMinKeep     = 600
+	dnsTKNameMaxKeep     = 6 * 3600
+	dnsTKAlertKind       = "dns_takeover_failopen"
 )
 
 type dnsTKConf struct {
@@ -103,7 +106,7 @@ type dnsTKConf struct {
 	LogQueries    bool   `json:"log_queries"`
 	LogRedact     bool   `json:"log_redact"`
 	Upstream      string `json:"upstream,omitempty"`
-	ForceTakeover bool   `json:"force_takeover,omitempty"`
+	ForceTakeover bool   `json:"force_takeover"`
 	Ts            int64  `json:"ts,omitempty"`
 }
 
@@ -185,18 +188,19 @@ func dnsNormUpstream(s string) string {
 // ─── 健康判定(纯函数, 单测)────────────────────────────────────────────
 
 type dnsHealthIn struct {
-	SelfOK  bool
-	DUp     int64 // 窗口内发往上游的查询
-	DUpErr  int64 // 窗口内上游错误
-	DPkts   int64 // 窗口内 DNAT 规则命中包数(-1 = 读不到)
-	DClient int64 // 窗口内转发器收到的客户端查询
+	SelfOK      bool
+	DUp         int64 // 窗口内发往上游的查询
+	DUpErr      int64 // 窗口内上游错误
+	Consecutive int64 // 客户端上游交换连续失败次数
+	DPkts       int64 // 窗口内 DNAT 规则命中包数(-1 = 读不到)
+	DClient     int64 // 窗口内转发器收到的客户端查询
 }
 
 func dnsHealthEval(in dnsHealthIn) (bool, string) {
 	if !in.SelfOK {
 		return false, "selftest"
 	}
-	if in.DUp >= 20 && in.DUpErr*2 >= in.DUp {
+	if in.Consecutive >= dnsHealthMaxFailures || (in.DUp >= dnsHealthMinSamples && in.DUpErr*2 >= in.DUp) {
 		return false, "upstream_errors"
 	}
 	if in.DPkts >= 10 && in.DClient == 0 {
@@ -224,32 +228,31 @@ func dnsTKReasonText(r string) string {
 // ─── 封锁表 ─────────────────────────────────────────────────────────────
 
 type dnsBlockSet struct {
-	perMAC     map[string]map[string]bool // mac → 域名集合
-	connGlobal map[string]bool            // conn_blocks 全局域名封锁(00:00:00:00:00:00, 对全体设备生效)
-	global     map[string]bool            // 全部设备(除 exempt)
-	exempt     map[string]bool            // 不受 global 影响的 MAC
+	// 精确匹配优先于最长后缀。false 表示此处起不再沿用较短后缀。
+	perMAC     map[string]map[string]bool
+	perExact   map[string]map[string]bool
+	strict     map[string]map[string]bool // 加密 DNS 单独计算，不受类别例外影响
+	connGlobal map[string]bool
+	global     map[string]bool
+	exempt     map[string]bool
 }
 
 func (b *dnsBlockSet) match(mac, qname string) bool {
 	if b == nil {
 		return false
 	}
-	set := b.perMAC[mac]
-	useConnGlobal := len(b.connGlobal) > 0
-	useGlobal := len(b.global) > 0 && !b.exempt[mac]
-	if set == nil && !useConnGlobal && !useGlobal {
-		return false
-	}
 	n := strings.TrimSuffix(strings.ToLower(qname), ".")
-	for n != "" {
-		if set[n] || (useConnGlobal && b.connGlobal[n]) || (useGlobal && b.global[n]) {
+	if hit, ok := b.perExact[mac][n]; ok {
+		if hit {
 			return true
 		}
-		i := strings.IndexByte(n, '.')
-		if i < 0 {
-			break
+	} else if hit, _ := closestDomain(b.perMAC[mac], n); hit {
+		return true
+	}
+	for h := n; h != ""; h = parentDomain(h) {
+		if b.connGlobal[h] || b.global[h] && !b.exempt[mac] || b.strict[mac][h] {
+			return true
 		}
-		n = n[i+1:]
 	}
 	return false
 }
@@ -259,8 +262,14 @@ func (b *dnsBlockSet) counts() (int, int) {
 		return 0, 0
 	}
 	n := 0
-	for _, s := range b.perMAC {
-		n += len(s)
+	for _, groups := range []map[string]map[string]bool{b.perMAC, b.perExact, b.strict} {
+		for _, rules := range groups {
+			for _, hit := range rules {
+				if hit {
+					n++
+				}
+			}
+		}
 	}
 	return n, len(b.global) + len(b.connGlobal)
 }
@@ -295,30 +304,39 @@ func dnsResolverHosts(hncDir string) []string {
 // buildDNSBlockSet conn_blocks(含派生项)域名 + 加密 DNS strict 的 DoH 主机名
 func buildDNSBlockSet(connDNS []string, enc encdnsConf, resolverHosts []string) *dnsBlockSet {
 	b := &dnsBlockSet{
-		perMAC:     map[string]map[string]bool{},
-		connGlobal: map[string]bool{},
-		global:     map[string]bool{},
-		exempt:     map[string]bool{},
+		perMAC: map[string]map[string]bool{}, perExact: map[string]map[string]bool{}, strict: map[string]map[string]bool{},
+		connGlobal: map[string]bool{}, global: map[string]bool{}, exempt: map[string]bool{},
 	}
-	add := func(mac, d string) {
+	add := func(group map[string]map[string]bool, mac, h string, hit bool) {
 		if dpiCtlSkipMAC(mac) {
 			return
 		}
-		if mac == "00:00:00:00:00:00" {
-			b.connGlobal[d] = true
-			return
+		if group[mac] == nil {
+			group[mac] = map[string]bool{}
 		}
-		s := b.perMAC[mac]
-		if s == nil {
-			s = map[string]bool{}
-			b.perMAC[mac] = s
-		}
-		s[d] = true
+		group[mac][h] = hit
 	}
 	for _, ln := range connDNS {
-		f := strings.Fields(ln)
-		if len(f) == 2 && validMAC(f[0]) {
-			add(strings.ToLower(f[0]), strings.ToLower(f[1]))
+		fields := strings.Fields(ln)
+		mode := ""
+		if len(fields) == 3 {
+			mode, fields = fields[0], fields[1:]
+		}
+		if len(fields) != 2 || !validMAC(fields[0]) {
+			continue
+		}
+		mac, h := strings.ToLower(fields[0]), strings.ToLower(fields[1])
+		if mac == allHotspotMAC {
+			if mode == "" {
+				b.connGlobal[h] = true
+			}
+			continue
+		}
+		switch mode {
+		case "", "except":
+			add(b.perMAC, mac, h, mode == "")
+		case "exact", "except-exact":
+			add(b.perExact, mac, h, mode == "exact")
 		}
 	}
 	if enc.Policy == "strict" {
@@ -331,7 +349,7 @@ func buildDNSBlockSet(connDNS []string, enc encdnsConf, resolverHosts []string) 
 		case "strict":
 			b.exempt[mac] = true
 			for _, h := range resolverHosts {
-				add(mac, h)
+				add(b.strict, mac, h, true)
 			}
 		default: // off / dot: 按设备覆盖 = 不受全局 strict 影响
 			b.exempt[mac] = true
@@ -795,7 +813,6 @@ type dnsTakeover struct {
 	lastCheck         int64
 	selftestMS        float64
 	prevStats         dnsFwdStats
-	prevUpStats       dnsFwdStats
 	prevPkts          int64
 	havePrev          bool
 	cfg               dnsTKConf
@@ -884,7 +901,11 @@ func newDNSTakeover(s *server) *dnsTakeover {
 		if err != nil {
 			return nil
 		}
-		return buildDNSBlockSet(expandConnBlockDomains(s.effectiveBlocks(src, now)), enc, dnsResolverHosts(s.hncDir))
+		blocks, err := s.effectiveBlocks(src, now)
+		if err != nil {
+			return nil
+		}
+		return buildDNSBlockSet(expandConnBlockDomains(blocks), enc, dnsResolverHosts(s.hncDir))
 	}
 	t.emitAlert = func(a alert.Alert) {
 		cfg := alert.NewConfig(s.hncDir)
@@ -1378,20 +1399,46 @@ func dnsIfaceAddrs(iface string) (v4, v6 []string) {
 	return v4, v6
 }
 
-var dumpsysDNSRe = regexp.MustCompile(`DnsAddresses: \[([^\]]*)\]`)
+var (
+	dumpsysDNSRe     = regexp.MustCompile(`DnsAddresses:\s*\[([^\]]*)\]`)
+	dumpsysDefaultRe = regexp.MustCompile(`(?im)^[ \t]*Active default network:[ \t]*(?:network\{)?([0-9]*)`)
+	dumpsysAgentIDRe = regexp.MustCompile(`(?i)(?:\bnetwork\s*\{\s*|\bnetId\s*[:=]\s*|^\s*\[[^\]\n]*-\s*)([0-9]+)\b`)
+)
 
-// parseDumpsysDNS 从 dumpsys connectivity 输出取 DNS 地址(按出现顺序去重)
+// 有默认网络标识时只接受该 NetworkAgentInfo 的地址。旧版未给出标识的
+// 单独 LinkProperties 输出仍按原顺序解析。过滤和去重都在四地址上限之前。
 func parseDumpsysDNS(out string) []string {
+	records := []string{out}
+	if active := dumpsysDefaultRe.FindStringSubmatch(out); active != nil {
+		if active[1] == "" {
+			return nil
+		}
+		records = nil
+		for _, agent := range strings.Split(out, "NetworkAgentInfo")[1:] {
+			header, _, ok := strings.Cut(agent, "DnsAddresses:")
+			if !ok {
+				continue
+			}
+			if id := dumpsysAgentIDRe.FindStringSubmatch(header); id != nil && id[1] == active[1] {
+				// 只取该接口的第一组 DNS，跳过其后附带的其他接口和历史记录。
+				if m := dumpsysDNSRe.FindString(agent); m != "" {
+					records = append(records, m)
+				}
+			}
+		}
+	}
 	var res []string
 	seen := map[string]bool{}
-	for _, m := range dumpsysDNSRe.FindAllStringSubmatch(out, -1) {
-		for _, f := range strings.Split(m[1], ",") {
-			f = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(f), "/"))
-			if ip := net.ParseIP(f); ip != nil && !ip.IsLoopback() && !ip.IsUnspecified() {
-				s := ip.String()
-				if !seen[s] {
-					seen[s] = true
-					res = append(res, s)
+	for _, record := range records {
+		for _, m := range dumpsysDNSRe.FindAllStringSubmatch(record, -1) {
+			for _, f := range strings.Split(m[1], ",") {
+				f = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(f), "/"))
+				if ip := net.ParseIP(f); ip != nil && !ip.IsLoopback() && !ip.IsUnspecified() && !ip.IsMulticast() {
+					s := ip.String()
+					if !seen[s] {
+						seen[s] = true
+						res = append(res, s)
+					}
 				}
 			}
 		}
@@ -1401,27 +1448,14 @@ func parseDumpsysDNS(out string) []string {
 
 // dnsSystemServers 默认网络的 DNS: 直接从 dumpsys connectivity 解析(Android 8+ net.dns1..4 已废弃, 不再白跑 4 次 getprop)
 func dnsSystemServers(parent context.Context) []string {
-	var out []string
-	seen := map[string]bool{}
-	add := func(s string) {
-		if ip := net.ParseIP(strings.TrimSpace(s)); ip != nil && !ip.IsLoopback() && !ip.IsUnspecified() && !seen[ip.String()] {
-			seen[ip.String()] = true
-			out = append(out, ip.String())
-		}
-	}
 	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 	defer cancel()
 	b, err := hardenCmd(exec.CommandContext(ctx, "dumpsys", "connectivity")).Output()
 	if err != nil {
 		return nil
 	}
-	for _, s := range parseDumpsysDNS(string(b)) {
-		add(s)
-		if len(out) >= 4 {
-			break
-		}
-	}
-	return out
+	out := parseDumpsysDNS(string(b))
+	return out[:min(len(out), 4)]
 }
 
 type dnsNeighborCache struct {
@@ -1660,7 +1694,7 @@ func (t *dnsTakeover) closeForwarderLocked() {
 	t.mu.Lock()
 	fwd := t.fwd
 	t.fwd, t.listen = nil, nil
-	t.upstream, t.upstreamKind = "", ""
+	t.upstream, t.upstreamKind, t.upCheckedAt = "", "", time.Time{}
 	t.mu.Unlock()
 	if fwd != nil {
 		fwd.Close()
@@ -2036,7 +2070,7 @@ type dnsTKCounters struct {
 
 func readDNSTKCounters(out string) (dnsTKCounters, bool) {
 	var c dnsTKCounters
-	if json.Unmarshal([]byte(lastLine(strings.TrimSpace(out))), &c) != nil ||
+	if _, ok := decodeScriptJSON(out, &c); !ok ||
 		c.Present == nil || c.Pkts == nil || *c.Pkts < 0 || (c.V6Present == nil) != (c.PktsV6 == nil) {
 		return c, false
 	}
@@ -2188,15 +2222,13 @@ func (t *dnsTakeover) tickLocked() {
 	if cfg.Upstream != "" {
 		wantUp = dnsNormUpstream(cfg.Upstream)
 	}
-	if up == "" || checked.IsZero() || (wantUp != "" && (up != wantUp || t.pointsAtListener(wantUp))) || (wantUp == "" && kind == "custom") ||
+	// 模式也是选择身份的一部分。新监听器没有继承上次实例的配置。
+	modeChanged := (wantUp != "") != (kind == "custom")
+	if needRestart || up == "" || checked.IsZero() || modeChanged || (wantUp != "" && (up != wantUp || t.pointsAtListener(wantUp))) ||
 		(kind != "tether" && now.Sub(checked) > time.Minute) {
 		nu, nk := t.chooseUpstream(cfg, v4)
 		fwd.SetUpstream(nu)
-		stNow := fwd.Stats()
 		t.mu.Lock()
-		if nu != up {
-			t.prevUpStats = stNow
-		}
 		t.upCheckedAt = now
 		t.upstream, t.upstreamKind = nu, nk
 		up = t.upstream
@@ -2220,6 +2252,8 @@ func (t *dnsTakeover) tickLocked() {
 	t.mu.Lock()
 	if perr == nil {
 		t.selftestMS = float64(rtt.Microseconds()) / 1000
+	} else {
+		t.upCheckedAt = time.Time{}
 	}
 	t.mu.Unlock()
 
@@ -2284,43 +2318,17 @@ func (t *dnsTakeover) tickLocked() {
 		return
 	}
 	st := fwd.Stats()
-	in := dnsHealthIn{SelfOK: perr == nil, DPkts: -1}
+	// 即使还没读到第一组 DNAT 包计数，也要检查挂接后已完成的客户端交换。
+	w := fwd.clientHealth()
+	in := dnsHealthIn{SelfOK: perr == nil, DPkts: -1, DUp: w.total, DUpErr: w.failed, Consecutive: w.consecutive}
 	t.mu.Lock()
-	if !t.havePrev {
-		t.prevStats = st
-		t.prevUpStats = st
-		t.havePrev = true
-		if cok {
-			t.prevPkts = pkts
-		} else {
-			t.prevPkts = -1
-		}
+	if !t.havePrev || st.Queries < t.prevStats.Queries || !cok || t.prevPkts < 0 || pkts < t.prevPkts {
+		t.prevStats, t.prevPkts, t.havePrev = st, pkts, cok
 	} else {
-		if st.Upstream < t.prevUpStats.Upstream || st.UpstreamErrs < t.prevUpStats.UpstreamErrs {
-			t.prevUpStats = st
-		} else {
-			in.DUp = st.Upstream - t.prevUpStats.Upstream
-			in.DUpErr = st.UpstreamErrs - t.prevUpStats.UpstreamErrs
-			// 仅当累计满 20 次上游查询判定窗才推进基线, 防止稀疏流量每轮 <20 次永远无法触发 upstream_errors
-			if in.DUp >= 20 {
-				t.prevUpStats = st
-			}
-		}
-
-		if st.Queries < t.prevStats.Queries || !cok || t.prevPkts < 0 || pkts < t.prevPkts {
-			t.prevStats = st
-			if cok {
-				t.prevPkts = pkts
-			} else {
-				t.prevPkts = -1
-			}
-		} else {
-			in.DClient = st.Queries - t.prevStats.Queries
-			in.DPkts = pkts - t.prevPkts
-			if in.DClient > 0 || in.DPkts >= 10 {
-				t.prevStats = st
-				t.prevPkts = pkts
-			}
+		in.DClient = st.Queries - t.prevStats.Queries
+		in.DPkts = pkts - t.prevPkts
+		if in.DClient > 0 || in.DPkts >= 10 {
+			t.prevStats, t.prevPkts = st, pkts
 		}
 	}
 	t.mu.Unlock()
@@ -2345,11 +2353,8 @@ func (t *dnsTakeover) tickLocked() {
 	t.mu.Unlock()
 }
 
-func (t *dnsTakeover) onForwarderFlush() {
-	if t == nil {
-		return
-	}
-	t.names.clear()
+// 同一网络内改用备用上游也会清缓存，但不能提前解除对原上游的隔离。
+func (t *dnsTakeover) onNetChange() {
 	t.mu.Lock()
 	t.upCheckedAt = time.Time{}
 	t.badFakeIPUntil = nil
@@ -2363,7 +2368,8 @@ func (t *dnsTakeover) openForwarder(listen []string) (*dnsForwarder, []string, e
 	mk := func() *dnsForwarder {
 		nf := newDNSForwarder()
 		nf.macOf, nf.blocked, nf.onLog, nf.onAnswer = t.macOf, t.activeBlock, t.onLog, t.recordAnswer
-		nf.onFlush = t.onForwarderFlush
+		nf.onFlush = t.names.clear
+		nf.onNetChange = t.onNetChange
 		nf.netSig = t.currentUpstreamSig
 		nf.rejectFakeIP = t.shouldRejectUntetheredFakeIP
 		nf.onFakeIPReject = t.onFakeIPRejected
@@ -2418,9 +2424,8 @@ func (t *dnsTakeover) applyLocked(iface, listen4 string, v4, v6 []string, sig st
 	}
 	last := lastLine(strings.TrimSpace(out))
 	if note, isYield := parseDNSTKYieldTProxy(last); rc == 0 && isYield && !force {
+		t.closeForwarderLocked()
 		t.mu.Lock()
-		fwd := t.fwd
-		t.fwd, t.listen = nil, nil
 		t.active, t.healthy = false, false
 		t.rulesVerified, t.cleanupPending = true, false
 		t.state, t.lastErr = "yield_tproxy", ""
@@ -2431,9 +2436,6 @@ func (t *dnsTakeover) applyLocked(iface, listen4 string, v4, v6 []string, sig st
 		t.havePrev = false
 		t.healthySince = time.Time{}
 		t.mu.Unlock()
-		if fwd != nil {
-			fwd.Close()
-		}
 		log.Printf("dns_takeover: yield to transparent proxy iface=%s (%s)", iface, last)
 		return
 	}
@@ -2461,6 +2463,9 @@ func (t *dnsTakeover) applyLocked(iface, listen4 string, v4, v6 []string, sig st
 		v6st, v6r = "active", ""
 	}
 	t.mu.Lock()
+	if !t.active {
+		t.fwd.resetClientHealth()
+	}
 	t.active, t.healthy, t.state, t.lastErr = true, true, "active", ""
 	t.rulesVerified, t.cleanupPending = true, false
 	t.yieldTProxy, t.yieldNote, t.yieldUntil = false, "", time.Time{}
@@ -2479,6 +2484,8 @@ func (t *dnsTakeover) failOpenLocked(reason string, alertIt bool) {
 	needCleanup := wasActive || t.cleanupPending
 	now := t.now()
 	t.retryAt = now.Add(t.backoff)
+	// 冷却期间不探测。到期后重新按配置选择，不能沿用失效的网关。
+	t.upCheckedAt = time.Time{}
 	retry := t.retryAt
 	if t.backoff < dnsTKBackoffMax {
 		t.backoff *= 2
@@ -2849,20 +2856,28 @@ func (s *server) apiDNS(w http.ResponseWriter, r *http.Request) {
 			resp["last_error"] = "DNS config unreadable; preserved"
 		}
 	}
-	stats := map[string]interface{}{"queries": 0, "cached": 0, "blocked": 0, "errors": 0, "ratelimited": 0,
-		"dropped": 0, "upstream": 0, "upstream_errs": 0, "upstream_tcp": 0, "servfail": 0,
-		"stale": 0, "stale_flushes": 0,
-		"p50_ms": 0, "p95_ms": 0, "cache_entries": 0}
+	var st dnsFwdStats
+	var p50, p95 float64
+	var entries int
 	if fwd != nil {
-		st := fwd.Stats()
-		p50, p95 := fwd.Percentiles()
-		stats = map[string]interface{}{"queries": st.Queries, "cached": st.Cached, "blocked": st.Blocked,
-			"errors": st.Errors, "ratelimited": st.RateLimited, "dropped": st.Dropped, "upstream": st.Upstream,
-			"upstream_errs": st.UpstreamErrs, "upstream_tcp": st.UpstreamTCP, "servfail": st.ServFail,
-			"stale": st.Stale, "stale_flushes": st.StaleFlushes,
-			"p50_ms": p50, "p95_ms": p95, "cache_entries": fwd.cache.Len()}
+		st = fwd.Stats()
+		p50, p95 = fwd.Percentiles()
+		entries = fwd.cache.Len()
 	}
-	resp["stats"] = stats
+	successRate := func(total, failed int64) any {
+		if total == 0 {
+			return nil
+		}
+		return float64(total-failed) / float64(total)
+	}
+	resp["stats"] = map[string]interface{}{"queries": st.Queries, "cached": st.Cached, "blocked": st.Blocked,
+		"errors": st.Errors, "ratelimited": st.RateLimited, "dropped": st.Dropped, "upstream": st.Upstream,
+		"upstream_errs": st.UpstreamErrs, "upstream_tcp": st.UpstreamTCP, "servfail": st.ServFail,
+		"upstream_success_rate": successRate(st.Upstream, st.UpstreamErrs),
+		"selftests":             st.SelfTests, "selftest_errs": st.SelfTestErrs,
+		"selftest_success_rate": successRate(st.SelfTests, st.SelfTestErrs),
+		"stale":                 st.Stale, "stale_flushes": st.StaleFlushes,
+		"p50_ms": p50, "p95_ms": p95, "cache_entries": entries}
 	top := t.top.top(time.Now().Format("20060102"), dnsTKTopN)
 	if !cfg.Enabled {
 		top = []map[string]interface{}{}

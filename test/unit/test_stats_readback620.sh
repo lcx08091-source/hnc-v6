@@ -79,11 +79,29 @@ stats620_done() {
     unset HNC_IPT HNC_IP6T HNC_DIR
     mock_teardown
 }
+# BusyBox 独立模式下 ip、mv 内置命令优先于 PATH。用同一份临时目录替身，
+# 故障时只终止正在执行维护的测试子进程。
+stats620_run() {
+    timeout 5 sh -c '
+        ip() { "$HNC_DIR/mock_bin/ip" "$@"; }
+        mv() {
+            case "$*" in
+                */stats_v6_retired) [ ! -e "$HNC_DIR/fail-retired" ] || return 1 ;;
+            esac
+            command mv "$@" || return 1
+            case "$*" in
+                */stats_v6_map) [ ! -e "$HNC_DIR/kill-map" ] || kill -KILL "$$" ;;
+                */stats_v6_retired) [ ! -e "$HNC_DIR/kill-retired" ] || kill -KILL "$$" ;;
+            esac
+        }
+        . "$0"
+    ' "$sq" "$@"
+}
 stats620_exec() {
     echo "$1" > "$HNC_DIR/mode4"
     echo "$2" > "$HNC_DIR/mode6"
     sc=0
-    timeout 5 sh "$sq" "${3:-stats_all}" > "$so" 2>"$so.err" || sc=$?
+    stats620_run "${3:-stats_all}" > "$so" 2>"$so.err" || sc=$?
     [ "$sc" != 124 ] && [ "$sc" != 137 ]
 }
 stats620_counters() {
@@ -98,6 +116,7 @@ test_start "双栈统计：legacy/nft、大小写 MAC、压缩 IPv6、退休流�
 stats620_setup
 stats620_counters
 if stats620_exec ok ok && [ "$sc" = 0 ] && [ "$(cat "$so")" = "192.0.2.5 8712 5137" ] &&
+    timeout 5 sh "$sq" stats_all families > "$so" && [ "$(cat "$so")" = "192.0.2.5 8712 5137 8192 4096 520 1041 8 17" ] &&
     stats620_exec raw raw && [ "$sc" = 0 ] && [ "$(cat "$so")" = "192.0.2.5 8712 5137" ] &&
     [ ! -e "$sr/stats_v6.lock" ]; then test_pass
 else stats620_fail "双栈合并或锁释放错误"; fi
@@ -211,21 +230,46 @@ stats620_setup
 stats620_counters
 cp "$sr/stats_v6_map" "$sr/map.orig"
 cp "$sr/stats_v6_retired" "$sr/ret.orig"
-export STATS_REAL_MV
-STATS_REAL_MV=$(command -v mv)
-{ echo "#!$HNC_TEST_SH"; cat <<'MOCK'
-case "$*" in
-    *"/stats_v6_retired") exit 1 ;;
-    *) exec "$STATS_REAL_MV" "$@" ;;
-esac
-MOCK
-} > "$MOCK_BIN_DIR/mv"
-chmod +x "$MOCK_BIN_DIR/mv"
+: > "$HNC_DIR/fail-retired"
 if stats620_exec ok ok ensure_stats_online && [ "$sc" != 0 ] &&
     cmp -s "$sr/map.orig" "$sr/stats_v6_map" && cmp -s "$sr/ret.orig" "$sr/stats_v6_retired" &&
     [ ! -f "$HNC_DIR/removed" ] && [ ! -d "$sr/stats_v6.lock" ] &&
-    rm "$MOCK_BIN_DIR/mv" && stats620_exec ok ok ensure_stats_online && [ "$sc" = 0 ] &&
+    rm "$HNC_DIR/fail-retired" && stats620_exec ok ok ensure_stats_online && [ "$sc" = 0 ] &&
     [ "$(cat "$sr/stats_v6_retired")" = "$sm 520 17" ]; then test_pass
 else stats620_fail "第二份提交失败丢失规则或恢复后重复计费"; fi
-unset STATS_REAL_MV
+stats620_done
+
+for killed_after in map retired; do
+    test_start "统计维护：提交 $killed_after 后进程被杀，下次读取保留已计字节，重试只结转一次"
+    stats620_setup
+    stats620_counters
+    : > "$HNC_DIR/kill-$killed_after"
+    sc=0
+    stats620_run ensure_stats_online > "$so" 2>"$so.err" || sc=$?
+    if [ "$sc" = 137 ] && [ ! -s "$sr/stats_v6_map" ] && [ ! -e "$HNC_DIR/removed" ] &&
+        rm "$HNC_DIR/kill-$killed_after" && stats620_exec ok ok && [ "$sc" = 0 ] &&
+        [ "$(cat "$so")" = "192.0.2.5 8712 5137" ] &&
+        stats620_exec ok ok ensure_stats_online && [ "$sc" = 0 ] &&
+        [ "$(cat "$sr/stats_v6_retired")" = "$sm 520 17" ] &&
+        stats620_exec ok ok && [ "$sc" = 0 ] && [ "$(cat "$so")" = "192.0.2.5 8712 5137" ]; then test_pass
+    else stats620_fail "中断后丢失或重复结转"; fi
+    stats620_done
+done
+
+test_start "实际采样入口按族读取，IPv6 地址退役后不把结转再计一次"
+stats620_setup
+stats620_counters
+raw="$HNC_DIR/data/stats_raw.jsonl"
+daily="$HNC_DIR/data/stats_daily.jsonl"
+stats620_sample_at() {
+    STATS_ALL_CMD='' BACKUP_RETAIN_DAYS=0 TZ=UTC0 HNC_CLOCK_NOW=$((1786147200+$1)) \
+        HNC_CLOCK_UPTIME=$((3600+$1)) timeout 5 sh "$HNC_DIR/bin/stats_sample.sh"
+}
+if stats620_sample_at 60 && stats620_exec ok ok ensure_stats_online && [ "$sc" = 0 ] &&
+    [ "$(cat "$sr/stats_v6_retired")" = "$sm 520 17" ] && stats620_sample_at 360 &&
+    [ "$(grep -Fc '"stats_families":[8192,4096,520,1041]' "$raw")" = 2 ] &&
+    [ "$(grep -Fc '"rx":8712,"tx":5137' "$raw")" = 2 ] && stats620_sample_at 86400 &&
+    grep -Fq '"rx":0,"tx":0,' "$daily" && grep -q '"counter_unverified":true' "$daily" &&
+    ! grep -Eq 'partial|sampled' "$daily"; then test_pass
+else test_fail "实际采样未按族读取或重复累计 $(cat "$raw" "$daily" 2>/dev/null)"; fi
 stats620_done

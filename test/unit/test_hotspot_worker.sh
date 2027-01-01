@@ -39,7 +39,7 @@ case "$1" in 37) gate ;; *) PATH=/bin:/usr/bin:/system/bin sleep 0.05 ;; esac
 STUB
     chmod +x "$HNC_DIR"/stub/*
 }
-worker_cmd() { PATH="$HNC_DIR/stub:$PATH" sh "$HNC_DIR/bin/hotspot_autostart.sh" "$@" 2>> "$wr/stderr"; }
+worker_cmd() { IP_BIN=${IP_BIN:-$HNC_DIR/stub/ip} PATH="$HNC_DIR/stub:$PATH" sh "$HNC_DIR/bin/hotspot_autostart.sh" "$@" 2>> "$wr/stderr"; }
 worker_wait() {
     count=0
     while [ ! -e "$wr/entered" ] && [ "$count" -lt 100 ]; do count=$((count+1)); sleep 0.02; done
@@ -114,3 +114,83 @@ worker_cmd stop; stopped=$?
 assert_eq "0 137 0" "$ready $killed $stopped" &&
     assert_eq '' "$(ls "$wr/hotspot_radio.lock" 2>/dev/null)" &&
     assert_eq "start stop " "$(tr '\n' ' ' < "$wr/events")" && test_pass
+
+for status in 124 137 143 denied pending; do
+    test_start "hotspot worker: $status 先读取有效接口，再决定是否继续"
+    worker_fixture
+    echo "$status" > "$wr/result"
+    cat > "$HNC_DIR/bin/hnc_iface.sh" <<'STUB'
+[ "$1" = detect ] || exit 0
+[ -e "$HNC_DIR/run/up" ] || exit 1
+echo ap0
+STUB
+    cat > "$HNC_DIR/bin/hnc_hotspot_nat.sh" <<'STUB'
+echo "$*" >> "$HNC_DIR/run/events"
+STUB
+    echo 'echo "1.1.1.1 dev rmnet0"' >> "$HNC_DIR/stub/ip"
+    printf '#!%s\n' "$HNC_TEST_SH" > "$HNC_DIR/stub/cmd"
+    cat >> "$HNC_DIR/stub/cmd" <<'STUB'
+case "$1 $2" in
+    "wifi status") echo ready ;;
+    "wifi help") echo 'start-softap <ssid> (wpa2|wpa3) <passphrase>' ;;
+    "wifi start-softap")
+        echo "start $4" >> "$HNC_DIR/run/events"
+        read -r rc < "$HNC_DIR/run/result"
+        [ "$rc" != pending ] || exit 124
+        touch "$HNC_DIR/run/up"
+        [ "$rc" != denied ] || { echo 'failed'; exit 1; }
+        exit "$rc" ;;
+    *) exit 1 ;;
+esac
+STUB
+    worker_cmd start-now; rc=$?
+    if [ "$status" = pending ]; then
+        assert_eq 75 "$rc" && assert_eq 'start wpa2' "$(cat "$wr/events")" &&
+            assert_contains "$(cat "$wr/softap_method.json")" '"last_ok":false' && test_pass
+    else
+        assert_eq 0 "$rc" && assert_eq 'start wpa2
+apply ap0 rmnet0' "$(cat "$wr/events")" &&
+            assert_contains "$(cat "$wr/softap_method.json")" '"last_ok":true' &&
+            assert_not_contains "$(cat "$wr/softap_method.json")" 'sec=wpa3' && test_pass
+    fi
+done
+
+for svc_line in tethering "  tethering" "tethering " "$(printf '\ttethering\r')" tethering_test; do
+    test_start "hotspot worker: 缩进的 tethering 服务名须整行匹配 [$svc_line]"
+    worker_fixture
+    echo "$svc_line" > "$wr/services"
+    printf '#!%s\n' "$HNC_TEST_SH" > "$HNC_DIR/stub/cmd"
+    cat >> "$HNC_DIR/stub/cmd" <<'STUB'
+case "$1 $2" in
+    "wifi status") echo ready ;;
+    "-l ") cat "$HNC_DIR/run/services" ;;
+    "tethering help") echo "Tethering commands: tether <type>" ;;
+    "tethering tether") echo tether >> "$HNC_DIR/run/events"; echo ok ;;
+    *) exit 1 ;;
+esac
+STUB
+    worker_cmd start-now; rc=$?
+    if [ "$svc_line" = tethering_test ]; then
+        assert_eq 1 "$rc" && assert_file_not_exists "$wr/events" && test_pass
+    else
+        assert_eq 0 "$rc" && assert_eq tether "$(cat "$wr/events")" && test_pass
+    fi
+done
+
+for chosen in working failed; do
+    test_start "热点启动：按指定 ip 查询上联，工具状态 $chosen"
+    worker_fixture
+    echo 'echo "$*" >> "$HNC_DIR/run/events"' > "$HNC_DIR/bin/hnc_hotspot_nat.sh"
+    echo 'echo "1.1.1.1 dev wlan0"' >> "$HNC_DIR/stub/ip"
+    printf '#!%s\n' "$HNC_TEST_SH" > "$HNC_DIR/chosen-ip"
+    if [ "$chosen" = working ]; then
+        echo 'echo "1.1.1.1 dev rmnet0"' >> "$HNC_DIR/chosen-ip"
+        expected='0/start apply ap0 rmnet0 '
+    else
+        echo 'exit 2' >> "$HNC_DIR/chosen-ip"
+        expected='8/start '
+    fi
+    chmod +x "$HNC_DIR/chosen-ip"
+    IP_BIN="$HNC_DIR/chosen-ip" worker_cmd start-now; rc=$?
+    assert_eq "$expected" "$rc/$(tr '\n' ' ' < "$wr/events")" && test_pass
+done

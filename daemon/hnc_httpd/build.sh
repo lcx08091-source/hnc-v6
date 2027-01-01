@@ -11,10 +11,7 @@ export GOOS=android
 OUT_BIN=hnc_httpd
 _ndk="${ANDROID_NDK:-${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}}"
 _host="$(uname -s | tr '[:upper:]' '[:lower:]')-$(uname -m)"
-_strip=""
-if [ -n "$_ndk" ] && [ -x "$_ndk/toolchains/llvm/prebuilt/$_host/bin/llvm-strip" ]; then
-    _strip="$_ndk/toolchains/llvm/prebuilt/$_host/bin/llvm-strip"
-fi
+_strip="$_ndk/toolchains/llvm/prebuilt/$_host/bin/llvm-strip"
 
 case "$HNC_ARCH" in
     arm64)
@@ -67,7 +64,7 @@ if [ "$HNC_ARCH" = "arm64" ]; then
             CGO_ENABLED=1 CC="$_cc64" go build -buildvcs=false -trimpath \
                 -ldflags="-s -w -X main.version=$VERSION -X main.versionCode=$VERSION_CODE -extldflags=-Wl,-z,max-page-size=16384" \
                 -o "$OUT_BIN" .
-            [ -n "$_strip" ] && "$_strip" "$OUT_BIN" 2>/dev/null || true
+            "$_strip" "$OUT_BIN"
         else
             echo "ERROR: go build failed for android/arm64 and NDK clang unavailable" >&2
             exit 1
@@ -77,7 +74,7 @@ else
     go build -buildvcs=false -trimpath \
         -ldflags="-s -w -X main.version=$VERSION -X main.versionCode=$VERSION_CODE -extldflags=-Wl,-z,max-page-size=16384" \
         -o "$OUT_BIN" .
-    [ -n "$_strip" ] && "$_strip" "$OUT_BIN" 2>/dev/null || true
+    "$_strip" "$OUT_BIN"
 fi
 
 echo "OK: $(ls -la "$OUT_BIN")"

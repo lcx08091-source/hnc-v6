@@ -143,16 +143,21 @@ else
 fi
 
 # ── [7/14] 数据文件 ──────────────────────────────────────
-RULES_COUNT=0
-DEV_COUNT=0
-NAMES_COUNT=0
-if [ -f "$HNC/data/rules.json" ]; then
-    RULES_COUNT=$(grep -c '"mark_id"' "$HNC/data/rules.json" 2>/dev/null)
-    case "$RULES_COUNT" in ''|*[!0-9]*) RULES_COUNT=0 ;; esac
-fi
-[ -f "$HNC/data/devices.json" ] && DEV_COUNT=$(grep -oE '"[0-9a-f:]{17}"' "$HNC/data/devices.json" 2>/dev/null | wc -l)
-[ -f "$HNC/data/device_names.json" ] && NAMES_COUNT=$(grep -oE '"[0-9a-f:]{17}":' "$HNC/data/device_names.json" 2>/dev/null | wc -l)
-ok "数据文件" "rules=$RULES_COUNT 设备 / devices=$DEV_COUNT 在线 / names=$NAMES_COUNT 命名"
+diag_device_count() {
+    if [ ! -e "$HNC/data/$1.json" ] && [ ! -L "$HNC/data/$1.json" ]; then
+        echo 0
+        return
+    fi
+    sh "$HNC/bin/hnc_json" count-devices "$HNC/data/$1.json" "$2" 2>/dev/null
+}
+RULES_COUNT=$(diag_device_count rules rules) || RULES_COUNT='?'
+DEV_COUNT=$(diag_device_count devices devices) || DEV_COUNT='?'
+NAMES_COUNT=$(diag_device_count device_names names) || NAMES_COUNT='?'
+counts="rules=$RULES_COUNT 设备 / devices=$DEV_COUNT 在线 / names=$NAMES_COUNT 命名"
+case "$counts" in
+    *'?'*) warn "数据文件" "$counts" ;;
+    *) ok "数据文件" "$counts" ;;
+esac
 
 # ── [8/14] hostname 缓存 ────────────────────────────────
 # v5.33: shell 扫描的 run/hostname_cache 随 shell 兜底删了; 名字缓存只有 Go 写者的

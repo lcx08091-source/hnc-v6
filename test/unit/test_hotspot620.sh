@@ -74,3 +74,43 @@ if grep -Eq 'magiskpolicy|sepolicy[[:space:]]+patch|setenforce|sysctl[[:space:]]
 else
     test_pass
 fi
+
+# 使用假进程表和未就绪的面板。管理器点击在调度之前到达，原启动继续安排一次热点工作。
+hs_boot_action() (
+    mock_setup
+    export HNC_PROC_ROOT="$HNC_DIR/proc" HNC_TEST_MODE=1
+    cp "$HNC_REPO_ROOT/action.sh" "$HNC_DIR/action.sh"
+    echo 'exit 1' > "$HNC_DIR/service.sh"
+    printf '#!%s\nexit 0\n' "$HNC_TEST_SH" > "$MOCK_BIN_DIR/usleep"
+    printf '#!%s\nexit 0\n' "$HNC_TEST_SH" > "$MOCK_BIN_DIR/nohup"
+    chmod +x "$MOCK_BIN_DIR/usleep" "$MOCK_BIN_DIR/nohup"
+    echo '{"hotspot_auto":true}' > "$RULES_JSON"
+    mkdir -p "$HNC_PROC_ROOT/9000001" "$HNC_PROC_ROOT/9000002"
+    echo 9000001 > "$RUN/service.pid"
+    for argv in direct sh "busybox sh" "busybox ash" "toybox sh"; do
+        set -- $argv
+        [ "$argv" != direct ] || set --
+        printf '%s\000' "$@" "$HNC_DIR/service.sh" > "$HNC_PROC_ROOT/9000001/cmdline"
+        echo "${1:-service.sh}" > "$HNC_PROC_ROOT/9000001/comm"
+        sh "$HNC_DIR/action.sh" > "$RUN/result" && exit 1
+        grep -q '正在启动中' "$RUN/result" || { echo "$argv"; exit 1; }
+    done
+    # 旧哨兵与新启动可短时共存。尚未写入 service.pid 也要找到启动进程。
+    cp "$HNC_PROC_ROOT/9000001/cmdline" "$HNC_PROC_ROOT/9000002/cmdline"
+    echo 9000002 > "$RUN/sentinel.pid"
+    rm -f "$RUN/service.pid"
+    sh "$HNC_DIR/action.sh" > "$RUN/result" && exit 1
+    grep -q '正在启动中' "$RUN/result" || exit 1
+    hs_schedule
+    [ "$(cat "$RUN/worker")" = start ] || exit 1
+    # 只剩哨兵时可以唤醒。命令文本中的脚本路径也不能阻拦唤醒。
+    for argv in 'sh -c' 'busybox ash -c'; do
+        printf '%s\000' $argv "$HNC_DIR/service.sh" > "$HNC_PROC_ROOT/9000001/cmdline"
+        echo "${argv%% *}" > "$HNC_PROC_ROOT/9000001/comm"
+        sh "$HNC_DIR/action.sh" > "$RUN/result" && exit 1
+        grep -q '后台唤醒服务' "$RUN/result" || exit 1
+    done
+)
+test_start "开机遇管理器操作时复用已有启动，区分哨兵及命令文本，热点只调度一次"
+hs_fixture
+if hs_boot_action; then test_pass; else test_fail "误判服务启动状态或错误调度热点"; fi

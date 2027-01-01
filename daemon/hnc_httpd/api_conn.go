@@ -21,7 +21,7 @@ package main
 import (
 	"bufio"
 	"encoding/binary"
-	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"math"
@@ -29,6 +29,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -71,9 +72,20 @@ type ctEntry struct {
 	Assured bool
 	Unrepl  bool
 	TTL     int // 剩余超时秒数
+
+	EchoID             uint16
+	ICMPType, ICMPCode uint8
+}
+
+func (e *ctEntry) icmp() bool {
+	return e.Proto == "icmp" || e.Proto == "icmpv6"
 }
 
 func (e *ctEntry) key() string {
+	if e.icmp() {
+		// 保留五段格式。回显无端口，不向服务识别器传递虚构的目的端口。
+		return e.Proto + "|" + e.Src + "|" + strconv.Itoa(int(e.EchoID)) + ":" + strconv.Itoa(int(e.ICMPType)) + ":" + strconv.Itoa(int(e.ICMPCode)) + "|" + e.Dst + "|0"
+	}
 	return e.Proto + "|" + e.Src + "|" + strconv.Itoa(e.Sport) + "|" + e.Dst + "|" + strconv.Itoa(e.Dport)
 }
 
@@ -94,12 +106,15 @@ var ctScanBufPool = sync.Pool{
 }
 
 const (
-	ctSeenSrc uint8 = 1 << iota
+	ctSeenSrc uint16 = 1 << iota
 	ctSeenDst
 	ctSeenSport
 	ctSeenDport
 	ctSeenPkts
 	ctSeenBytes
+	ctSeenID
+	ctSeenType
+	ctSeenCode
 )
 
 func splitASCIIFieldsInto(dst []string, line string) []string {
@@ -177,10 +192,13 @@ func parseConntrackLinePooled(line string, v6Intern map[string]string) (ctEntry,
 		return ctEntry{}, false
 	}
 	e := ctEntry{Family: fam, Proto: f[2]}
+	if e.Proto == "ipv6-icmp" {
+		e.Proto = "icmpv6"
+	}
 	e.TTL, _ = strconv.Atoi(f[4])
 
 	grp := 0 // 0 = 原方向, 1 = 应答方向
-	var seen [2]uint8
+	var seen [2]uint16
 	badCount := false
 	anyKV := false
 	for _, t := range f[5:] {
@@ -203,7 +221,7 @@ func parseConntrackLinePooled(line string, v6Intern map[string]string) (ctEntry,
 			continue
 		}
 		k, v := t[:eq], t[eq+1:]
-		var bit uint8
+		var bit uint16
 		switch k {
 		case "src":
 			bit = ctSeenSrc
@@ -217,6 +235,18 @@ func parseConntrackLinePooled(line string, v6Intern map[string]string) (ctEntry,
 			bit = ctSeenPkts
 		case "bytes":
 			bit = ctSeenBytes
+		case "id", "type", "code":
+			if !e.icmp() || grp != 0 {
+				continue
+			}
+			switch k {
+			case "id":
+				bit = ctSeenID
+			case "type":
+				bit = ctSeenType
+			case "code":
+				bit = ctSeenCode
+			}
 		}
 		if bit != 0 {
 			if bit == ctSeenSrc && seen[0]&ctSeenSrc != 0 {
@@ -243,13 +273,25 @@ func parseConntrackLinePooled(line string, v6Intern map[string]string) (ctEntry,
 					e.Dst = v
 				}
 			}
-		case "sport", "dport":
+		case "type", "code":
+			n, err := strconv.ParseUint(v, 10, 8)
+			if err != nil {
+				return ctEntry{}, false
+			}
+			if k == "type" {
+				e.ICMPType = uint8(n)
+			} else {
+				e.ICMPCode = uint8(n)
+			}
+		case "sport", "dport", "id":
 			n, err := strconv.ParseUint(v, 10, 16)
 			if err != nil {
 				return ctEntry{}, false
 			}
 			if grp == 0 {
-				if k == "sport" {
+				if k == "id" {
+					e.EchoID = uint16(n)
+				} else if k == "sport" {
 					e.Sport = int(n)
 				} else {
 					e.Dport = int(n)
@@ -277,7 +319,8 @@ func parseConntrackLinePooled(line string, v6Intern map[string]string) (ctEntry,
 	if e.Proto == "tcp" || e.Proto == "udp" {
 		required |= ctSeenSport | ctSeenDport
 	}
-	if seen[0]&seen[1]&required != required {
+	const echo = ctSeenID | ctSeenType | ctSeenCode
+	if seen[0]&seen[1]&required != required || e.icmp() && (seen[0]&echo != echo || (e.Proto == "icmp") != (fam == "ipv4")) {
 		return ctEntry{}, false
 	}
 	// 只有已确认未回复且整组应答计数都不存在时才可补零。坏值不能
@@ -362,42 +405,6 @@ const (
 	ctnlDumpRcvBuf        = 512 * 1024
 )
 
-func ctnlTCPStateName(st uint8) string {
-	switch st {
-	case 1:
-		return "SYN_SENT"
-	case 2:
-		return "SYN_RECV"
-	case 3:
-		return "ESTABLISHED"
-	case 4:
-		return "FIN_WAIT"
-	case 5:
-		return "CLOSE_WAIT"
-	case 6:
-		return "LAST_ACK"
-	case 7:
-		return "TIME_WAIT"
-	case 8:
-		return "CLOSE"
-	case 9:
-		return "SYN_SENT2"
-	}
-	return ""
-}
-
-// buildCtNetlinkGetDumpReq 构造 IPCTNL_MSG_CT_GET | NLM_F_REQUEST | NLM_F_DUMP 报文(nlmsghdr 16B + nfgenmsg 4B)
-func buildCtNetlinkGetDumpReq(family uint8, seq uint32) []byte {
-	var req [20]byte
-	binary.NativeEndian.PutUint32(req[0:4], 20)
-	binary.NativeEndian.PutUint16(req[4:6], uint16(nfnlSubsysCtnetlink<<8|ctnlMsgCtGet))
-	binary.NativeEndian.PutUint16(req[6:8], uint16(syscall.NLM_F_REQUEST|syscall.NLM_F_DUMP))
-	binary.NativeEndian.PutUint32(req[8:12], seq)
-	req[16] = family
-	req[17] = 0 // NFNETLINK_V0
-	return req[:]
-}
-
 func readCtNetlinkCounters(v []byte) (pkts, bytes uint64, hasBytes bool) {
 	var bad bool
 	complete := nlAttrs(v, func(t uint16, x []byte) {
@@ -459,6 +466,8 @@ func parseCtAttributes(payload []byte, v6Intern map[string]string) (ctEntry, boo
 		}
 	}
 	var haveSport, haveDport, seenStatus bool
+	// 先记下每个字段的出现位，协议号可能排在嵌套属性末尾。
+	var seenICMP uint16
 	var seenUp, seenDown, upOK, downOK, badCount bool
 	attrs(payload[4:], func(t uint16, v []byte) {
 		switch t {
@@ -491,6 +500,23 @@ func parseCtAttributes(payload []byte, v6Intern map[string]string) (ctEntry, boo
 				case ctaTupleProto:
 					attrs(v2, func(t3 uint16, v3 []byte) {
 						switch {
+						case t3 >= ctaProtoICMPID && t3 <= ctaProtoICMPv6Code:
+							mask := uint16(1) << t3
+							if seenICMP&mask != 0 {
+								complete = false
+								return
+							}
+							seenICMP |= mask
+							switch {
+							case (t3 == ctaProtoICMPID || t3 == ctaProtoICMPv6ID) && len(v3) == 2:
+								e.EchoID = binary.BigEndian.Uint16(v3)
+							case (t3 == ctaProtoICMPType || t3 == ctaProtoICMPv6Type) && len(v3) == 1:
+								e.ICMPType = v3[0]
+							case (t3 == ctaProtoICMPCode || t3 == ctaProtoICMPv6Code) && len(v3) == 1:
+								e.ICMPCode = v3[0]
+							default:
+								complete = false
+							}
 						case t3 == ctaProtoNum && len(v3) == 1:
 							e.Proto = ctProtoName(v3[0])
 						case t3 == ctaProtoSrcPort && len(v3) == 2:
@@ -521,7 +547,7 @@ func parseCtAttributes(payload []byte, v6Intern map[string]string) (ctEntry, boo
 				if t2 == ctnlProtoInfoTCP {
 					attrs(v2, func(t3 uint16, v3 []byte) {
 						if t3 == ctnlProtoInfoTCPState && len(v3) >= 1 {
-							e.State = ctnlTCPStateName(v3[0])
+							e.State = output.ConntrackTCPStateName(v3[0])
 						}
 					})
 				}
@@ -536,6 +562,15 @@ func parseCtAttributes(payload []byte, v6Intern map[string]string) (ctEntry, boo
 			e.DnPkts, e.DnB, downOK = readCtNetlinkCounters(v)
 		}
 	})
+	if e.icmp() {
+		expected := uint16(7 << ctaProtoICMPID)
+		if e.Proto == "icmpv6" {
+			expected = 7 << ctaProtoICMPv6ID
+		}
+		if seenICMP != expected || (e.Proto == "icmp") != (e.Family == "ipv4") {
+			return ctEntry{}, false
+		}
+	}
 	if !complete || e.Src == "" || e.Dst == "" || e.Proto == "" || (e.Family != "ipv4" && e.Family != "ipv6") ||
 		(e.Proto == "tcp" || e.Proto == "udp") && !(haveSport && haveDport) {
 		return ctEntry{}, false
@@ -665,7 +700,7 @@ func dumpConntrackNetlinkOS() ([]ctEntry, bool, error) {
 			return false, fmt.Errorf("conntrack send timeout setup: %w", err)
 		}
 
-		req := buildCtNetlinkGetDumpReq(family, seq)
+		req := output.ConntrackDumpRequest(family, seq)
 		for {
 			err := syscall.Sendto(fd, req, 0, &syscall.SockaddrNetlink{Family: syscall.AF_NETLINK})
 			if err == nil {
@@ -942,7 +977,11 @@ func (s *server) loadIPNames() map[string]ipName {
 	return out
 }
 
-type ipApp struct{ ID, Name, Category, Client string }
+type ipApp struct {
+	ID, Name, Category, Client string
+	// 仅同址多客户端时使用。按客户端复用只读地址表，逐条连接查询不复制整表。
+	byClient map[string]map[string]ipApp
+}
 
 func (s *server) loadIPApps() map[string]ipApp {
 	out := map[string]ipApp{}
@@ -964,6 +1003,13 @@ func (s *server) loadIPApps() map[string]ipApp {
 	}
 	legacyFresh := !hasEpoch && freshDPIFile(path, now)
 	list, _ := root["entries"].([]interface{})
+	shared := make(map[string]map[string]ipApp)
+	index := func(ip string, a ipApp) {
+		if shared[a.Client] == nil {
+			shared[a.Client] = make(map[string]ipApp)
+		}
+		shared[a.Client][ip] = a
+	}
 	for _, it := range list {
 		m, _ := it.(map[string]interface{})
 		if !currentDPIApp(m, now, legacyFresh, hasEpoch) {
@@ -977,7 +1023,20 @@ func (s *server) loadIPApps() map[string]ipApp {
 		if name == "" {
 			name = asString(m["app_id"])
 		}
-		out[ip] = ipApp{ID: asString(m["app_id"]), Name: name, Category: asString(m["category"]), Client: asString(m["client"])}
+		a := ipApp{ID: asString(m["app_id"]), Name: name, Category: asString(m["category"]), Client: strings.ToLower(asString(m["client"]))}
+		prev := out[ip]
+		if prev.byClient == nil && (prev.Client == "" || prev.Client == a.Client) {
+			out[ip] = a
+			continue
+		}
+		if a.Client == "" {
+			continue // 已有客户端归属，旧的无归属观察不能取代它。
+		}
+		if prev.byClient == nil {
+			index(ip, prev)
+			out[ip] = ipApp{byClient: shared}
+		}
+		index(ip, a)
 	}
 	if session != dpiSession(s.hncDir) {
 		clear(out)
@@ -992,11 +1051,39 @@ func (s *server) deviceIPsByMAC() map[string][]string {
 
 // ─── handler ──────────────────────────────────────────────────────────
 
-const connListCap = 150
+const (
+	connListCap  = 150
+	connGroupCap = 12
+)
 
-func scalpelClassifiedFlowToConnItem(fl scalpelClassifiedFlow) (map[string]interface{}, string) {
-	item := map[string]interface{}{
-		"scope":      fl.Scope,
+type connRow struct {
+	item  map[string]any
+	rate  float64
+	bytes uint64
+}
+
+type connGroup struct {
+	Bps   int64  `json:"bps"`
+	Bytes uint64 `json:"bytes"`
+	Label string `json:"label"`
+	N     int    `json:"n"`
+}
+
+type connList struct {
+	rows     []connRow
+	groups   map[string]connTotals
+	up, down uint64
+	rate     float64
+}
+
+type connTotals struct {
+	n     int
+	bytes uint64
+	rate  float64
+}
+
+func (fl *scalpelClassifiedFlow) connItem() map[string]any {
+	item := map[string]any{
 		"proto":      fl.Proto,
 		"src":        fl.SrcIP,
 		"dst":        fl.DstIP,
@@ -1015,81 +1102,181 @@ func scalpelClassifiedFlowToConnItem(fl scalpelClassifiedFlow) (map[string]inter
 	if fl.Unreplied {
 		item["unreplied"] = true
 	}
-	if fl.MAC != "" {
-		item["mac"] = fl.MAC
-		item["device_name"] = fl.DeviceName
-	}
-	label := ""
-	if fl.Domain != "" {
-		item["name"] = fl.Domain
-		if fl.DomainSrc != "" {
-			item["name_src"] = fl.DomainSrc
-		}
-		label = fl.Domain
-	}
-	if fl.JA4 != "" {
-		item["ja4"] = fl.JA4
-	}
-	if fl.AppName != "" {
-		item["app"] = fl.AppName
-		if fl.AppID != "" {
-			item["app_id"] = fl.AppID
-		}
-		if fl.AppSrc != "" {
-			item["app_src"] = fl.AppSrc
-		}
-		if fl.AppConf > 0 {
-			item["app_conf"] = round2(fl.AppConf)
-		}
-		if fl.IsSDK {
-			item["sdk"] = true
-		} else {
-			label = fl.AppName
-		}
-	}
-	if fl.OwnerJSON != nil {
-		item["owner"] = fl.OwnerJSON
-	}
-	if fl.Company != "" {
-		item["company"] = fl.Company
-	}
-	if fl.TrafficType != "" {
-		item["traffic_type"] = fl.TrafficType
-		item["traffic_conf"] = fl.TrafficConf
-	}
+	return item
+}
+
+// 所有明细都用 B/s。行按原始速率排序，分组和合计累加后再取整。
+func (list *connList) add(fl *scalpelClassifiedFlow, item map[string]any, label string) {
 	if svc := wellKnownSvc(fl.Proto, fl.Dport); svc != "" {
 		item["svc"] = svc
 		if label == "" {
 			label = svc
 		}
 	}
-	if isPrivateIP(fl.DstIP) {
-		item["local"] = true
-	}
-	if fl.Scope == scalpelHostScopeHost {
-		item["uid"] = fl.UID
-		item["package"] = fl.Package
-		item["host_app_name"] = fl.HostAppName
-		item["is_system"] = fl.IsSystem
-		item["cleartext_risk"] = fl.CleartextRisk
-		if fl.HostAppName != "" && (label == "" || label == "HTTPS" || label == "HTTP" || label == "QUIC / HTTP3") {
-			label = fl.HostAppName
-		}
+
+	if fl.Scope == scalpelHostScopeHost && fl.HostAppName != "" &&
+		(label == "" || label == "HTTPS" || label == "HTTP" || label == "QUIC / HTTP3") {
+		label = fl.HostAppName
 	}
 	if label == "" {
 		label = "未识别"
 	}
-	return item, label
+	rate, bytes := fl.UpBps+fl.DownBps, fl.UpBytes+fl.DownBytes
+	group := list.groups[label]
+	group.n++
+	group.bytes += bytes
+	group.rate += rate
+	list.groups[label] = group
+	list.up += fl.UpBytes
+	list.down += fl.DownBytes
+	list.rate += rate
+	list.rows = append(list.rows, connRow{item, rate, bytes})
+}
+
+func (list *connList) addClassified(flows []scalpelClassifiedFlow) {
+	list.rows = slices.Grow(list.rows, len(flows))
+	for i := range flows {
+		fl := &flows[i]
+		item := fl.connItem()
+		item["scope"] = fl.Scope
+		if fl.MAC != "" {
+			item["mac"] = fl.MAC
+			item["device_name"] = fl.DeviceName
+		}
+		label := ""
+		if fl.Domain != "" {
+			item["name"] = fl.Domain
+			if fl.DomainSrc != "" {
+				item["name_src"] = fl.DomainSrc
+			}
+			label = fl.Domain
+		}
+		if fl.JA4 != "" {
+			item["ja4"] = fl.JA4
+		}
+		if fl.AppName != "" {
+			item["app"] = fl.AppName
+			if fl.AppID != "" {
+				item["app_id"] = fl.AppID
+			}
+			if fl.AppSrc != "" {
+				item["app_src"] = fl.AppSrc
+			}
+			if fl.AppConf > 0 {
+				item["app_conf"] = round2(fl.AppConf)
+			}
+			if fl.IsSDK {
+				item["sdk"] = true
+			} else {
+				label = fl.AppName
+			}
+		}
+		if fl.OwnerJSON != nil {
+			item["owner"] = fl.OwnerJSON
+		}
+		if fl.Company != "" {
+			item["company"] = fl.Company
+		}
+		if fl.TrafficType != "" {
+			item["traffic_type"] = fl.TrafficType
+			item["traffic_conf"] = fl.TrafficConf
+		}
+		if isPrivateIP(fl.DstIP) {
+			item["local"] = true
+		}
+		if fl.Scope == scalpelHostScopeHost {
+			item["uid"] = fl.UID
+			item["package"] = fl.Package
+			item["host_app_name"] = fl.HostAppName
+			item["is_system"] = fl.IsSystem
+			item["cleartext_risk"] = fl.CleartextRisk
+		}
+		list.add(fl, item, label)
+	}
+}
+
+func (list *connList) addTo(base map[string]any) {
+	rows := list.rows
+	sort.Slice(rows, func(i, j int) bool {
+		if rows[i].rate != rows[j].rate {
+			return rows[i].rate > rows[j].rate
+		}
+		return rows[i].bytes > rows[j].bytes
+	})
+	conns := make([]map[string]any, min(len(rows), connListCap))
+	for i := range conns {
+		conns[i] = rows[i].item
+	}
+	groups := make([]connGroup, 0, len(list.groups))
+	for label, g := range list.groups {
+		groups = append(groups, connGroup{Label: label, N: g.n, Bytes: g.bytes, Bps: int64(g.rate)})
+	}
+	sort.Slice(groups, func(i, j int) bool {
+		a, b := groups[i], groups[j]
+		if a.Bps != b.Bps {
+			return a.Bps > b.Bps
+		}
+		if a.Bytes != b.Bytes {
+			return a.Bytes > b.Bytes
+		}
+		// 同分时固定“最多”和前 12 组的名单。
+		return a.Label < b.Label
+	})
+	base["total"] = len(rows)
+	base["conns"] = conns
+	base["groups"] = groups[:min(len(groups), connGroupCap)]
+	base["up_bytes"] = list.up
+	base["down_bytes"] = list.down
+	base["bps"] = int64(list.rate)
+}
+
+// 设备角标只统计源地址归属明确的连接，保留速率小数。
+func (sn *ctSnapshot) deviceConnCounts(ipsBy map[string][]string) map[string]map[string]any {
+	owner := make(map[string]string, len(ipsBy))
+	for mac, ips := range ipsBy {
+		for _, ip := range ips {
+			owner[ip] = mac
+		}
+	}
+	totals := make(map[string]connTotals)
+	for i := range sn.entries {
+		e := &sn.entries[i]
+		mac, ok := owner[e.Src]
+		if !ok {
+			continue
+		}
+		k := e.key()
+		c := totals[mac]
+		c.n++
+		c.rate += (sn.upBps[k] + sn.dnBps[k]) / 8
+		totals[mac] = c
+	}
+	counts := make(map[string]map[string]any, len(totals))
+	for mac, c := range totals {
+		counts[mac] = map[string]any{"n": c.n, "bps": c.rate}
+	}
+	return counts
+}
+
+func (obs scalpelFlowObservation) addPanelCounts(base map[string]any, scope string, hotspot, host uint32) {
+	obs.addTo(base)
+	base["hotspot_flows"] = int(hotspot)
+	base["active_flows"] = int(hotspot)
+	base["host_flows"] = int(host)
+	if scope != "" {
+		base["scope"] = scope
+	}
 }
 
 func (s *server) apiConnections(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
-		writeJSON(w, http.StatusMethodNotAllowed, map[string]interface{}{"error": "method not allowed"})
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
 		return
 	}
-	rawScope := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("scope")))
-	if rawScope != "" && rawScope != scalpelHostScopeAll && rawScope != scalpelHostScopeHotspot && rawScope != scalpelHostScopeHost {
-		writeJSON(w, http.StatusBadRequest, map[string]interface{}{"ok": false, "error": "invalid scope"})
+	query := r.URL.Query()
+	scope := strings.ToLower(strings.TrimSpace(query.Get("scope")))
+	if scope != "" && scope != scalpelHostScopeAll && scope != scalpelHostScopeHotspot && scope != scalpelHostScopeHost {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid scope"})
 		return
 	}
 
@@ -1097,206 +1284,75 @@ func (s *server) apiConnections(w http.ResponseWriter, r *http.Request) {
 	noteConnectionsPanelTouch()
 
 	hsActive, onlineCnt, _, _ := scalpelHotspotOnlineState(s)
-	hsFlows, hostFlows := s.liveFlowCountsWithSim(hsActive, onlineCnt)
+	hsFlows, hostFlows := s.liveFlowCountsWithSim(liveFlowDirectory{active: hsActive, online: onlineCnt})
 	if !hsActive || onlineCnt == 0 {
 		hsFlows = 0
 	}
 
-	mac := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("mac")))
-	// 模拟环境: 模拟设备的连接明细直接合成(不读 conntrack)
+	mac := strings.ToLower(strings.TrimSpace(query.Get("mac")))
 	if simResp, ok := s.simConnections(mac); ok {
-		scalpelFlowObservation{source: "simulation", sampledAt: time.Now().Unix(), hotspot: true, host: hostFlows > 0}.addTo(simResp)
-		simResp["hotspot_flows"] = int(hsFlows)
-		simResp["host_flows"] = int(hostFlows)
-		simResp["active_flows"] = int(hsFlows)
-		if rawScope != "" {
-			simResp["scope"] = rawScope
-		}
+		obs := scalpelFlowObservation{source: "simulation", sampledAt: time.Now().Unix(), hotspot: true, host: hostFlows > 0}
+		obs.addPanelCounts(simResp, scope, hsFlows, hostFlows)
 		writeJSON(w, http.StatusOK, simResp)
 		return
 	}
 
 	sn := conntrackSnapshot()
-	dualForHost := rawScope == scalpelHostScopeHost || rawScope == scalpelHostScopeAll
+	base := map[string]any{"ok": true, "ts": sn.at.Unix(), "acct": sn.acct}
+	dualForHost := scope == scalpelHostScopeHost || scope == scalpelHostScopeAll
 	var dualSnap scalpelDualFlowSnapshot
 	if dualForHost {
 		dualSnap = scalpelCollectDualDomainFlows(s, nil, nil)
-		hsFlows = uint32(dualSnap.HotspotFlows)
-		hostFlows = uint32(dualSnap.HostFlows)
-	}
-
-	readable := sn.readable
-	if dualForHost && dualSnap.Readable {
-		readable = true
-	}
-	base := map[string]interface{}{
-		"ok":            true,
-		"ts":            sn.at.Unix(),
-		"readable":      readable,
-		"acct":          sn.acct,
-		"active_flows":  int(hsFlows),
-		"hotspot_flows": int(hsFlows),
-		"host_flows":    int(hostFlows),
-	}
-	if dualForHost {
-		dualSnap.observation.addTo(base)
+		dualSnap.observation.addPanelCounts(base, scope, uint32(dualSnap.HotspotFlows), uint32(dualSnap.HostFlows))
 	} else {
-		scalpelObserveSources(sn, nil).addTo(base)
+		scalpelObserveSources(sn, nil).addPanelCounts(base, scope, hsFlows, hostFlows)
 	}
-	if rawScope != "" {
-		base["scope"] = rawScope
-	}
-	if !readable {
+	if !sn.readable && !dualSnap.Readable {
 		base["error"] = "conntrack 不可读: " + sn.err
 	}
-	ipsBy := s.deviceIPsByMAC()
 
-	if mac == "" {
-		// 汇总计数: 每台热点设备的连接数与总速率
-		owner := map[string]string{}
-		for m, ips := range ipsBy {
-			for _, ip := range ips {
-				owner[ip] = m
-			}
-		}
-		counts := map[string]map[string]interface{}{}
-		for _, e := range sn.entries {
-			m, ok := owner[e.Src]
-			if !ok {
-				continue
-			}
-			c := counts[m]
-			if c == nil {
-				c = map[string]interface{}{"n": 0, "bps": 0.0}
-				counts[m] = c
-			}
-			c["n"] = c["n"].(int) + 1
-			k := e.key()
-			c["bps"] = c["bps"].(float64) + (sn.upBps[k]+sn.dnBps[k])/8
-		}
-		s.simMergeConnCounts(counts) // 模拟环境; 关闭时不动
+	list := connList{groups: make(map[string]connTotals)}
+	switch {
+	case mac == "":
+		counts := sn.deviceConnCounts(s.deviceIPsByMAC())
+		s.simMergeConnCounts(counts)
 		base["counts"] = counts
-
-		if rawScope == scalpelHostScopeHost || rawScope == scalpelHostScopeAll {
-			type scopedRow struct {
-				m     map[string]interface{}
-				score float64
-				total uint64
-			}
-			var srows []scopedRow
-			appAgg := map[string]*struct {
-				n     int
-				b     uint64
-				bps   float64
-				label string
-			}{}
-			var totUp, totDn uint64
-			var totBps float64
-
-			// 注: dualSnap 产出的 scalpelClassifiedFlow.UpBps/DownBps 已在 v6_host_conns.go 转为 bytes/s, 严禁重复除 8
-			appendClassified := func(list []scalpelClassifiedFlow) {
-				for _, fl := range list {
-					item, label := scalpelClassifiedFlowToConnItem(fl)
-					ag := appAgg[label]
-					if ag == nil {
-						ag = &struct {
-							n     int
-							b     uint64
-							bps   float64
-							label string
-						}{label: label}
-						appAgg[label] = ag
-					}
-					ag.n++
-					ag.b += fl.UpBytes + fl.DownBytes
-					ag.bps += fl.UpBps + fl.DownBps
-					totUp += fl.UpBytes
-					totDn += fl.DownBytes
-					totBps += fl.UpBps + fl.DownBps
-					srows = append(srows, scopedRow{
-						m:     item,
-						score: fl.UpBps + fl.DownBps,
-						total: fl.UpBytes + fl.DownBytes,
-					})
-				}
-			}
-
-			if rawScope == scalpelHostScopeAll && dualSnap.HotspotFlows > 0 {
-				appendClassified(dualSnap.HotspotList)
-			}
-			appendClassified(dualSnap.HostList)
-
-			sort.Slice(srows, func(i, j int) bool {
-				if srows[i].score != srows[j].score {
-					return srows[i].score > srows[j].score
-				}
-				return srows[i].total > srows[j].total
-			})
-			outConns := make([]map[string]interface{}, 0, len(srows))
-			for i, rw := range srows {
-				if i >= connListCap {
-					break
-				}
-				outConns = append(outConns, rw.m)
-			}
-			groups := make([]map[string]interface{}, 0, len(appAgg))
-			for _, ag := range appAgg {
-				groups = append(groups, map[string]interface{}{
-					"label": ag.label,
-					"n":     ag.n,
-					"bytes": ag.b,
-					"bps":   int64(ag.bps),
-				})
-			}
-			sort.Slice(groups, func(i, j int) bool {
-				bi, bj := groups[i]["bps"].(int64), groups[j]["bps"].(int64)
-				if bi != bj {
-					return bi > bj
-				}
-				return groups[i]["bytes"].(uint64) > groups[j]["bytes"].(uint64)
-			})
-			if len(groups) > 12 {
-				groups = groups[:12]
-			}
-			base["total"] = len(srows)
-			base["conns"] = outConns
-			base["groups"] = groups
-			base["up_bytes"] = totUp
-			base["down_bytes"] = totDn
-			base["bps"] = int64(totBps)
-		}
-
-		writeJSON(w, http.StatusOK, base)
-		return
-	}
-
-	if rawScope == scalpelHostScopeHost {
-		base["mac"] = mac
-		base["ips"] = []string{}
-		base["total"] = 0
-		base["conns"] = []map[string]interface{}{}
-		base["groups"] = []map[string]interface{}{}
-		base["up_bytes"] = uint64(0)
-		base["down_bytes"] = uint64(0)
-		base["bps"] = int64(0)
-		writeJSON(w, http.StatusOK, base)
-		return
-	}
-
-	ips := ipsBy[mac]
-	mine := map[string]bool{}
-	for _, ip := range ips {
-		mine[ip] = true
-	}
-	if q := strings.TrimSpace(r.URL.Query().Get("ip")); q != "" {
-		addr, err := netip.ParseAddr(q)
-		if err != nil || !mine[addr.Unmap().String()] {
-			writeJSON(w, http.StatusBadRequest, map[string]interface{}{"ok": false, "error": "设备与地址的当前归属无法确认"})
+		if !dualForHost {
+			writeJSON(w, http.StatusOK, base)
 			return
 		}
+		if scope == scalpelHostScopeAll && dualSnap.HotspotFlows > 0 {
+			list.addClassified(dualSnap.HotspotList)
+		}
+		list.addClassified(dualSnap.HostList)
+	case scope == scalpelHostScopeHost:
+		base["mac"] = mac
+		base["ips"] = []string{}
+	default:
+		ips := s.deviceIPsByMAC()[mac]
+		mine := map[string]bool{}
+		for _, ip := range ips {
+			mine[ip] = true
+		}
+		if q := strings.TrimSpace(query.Get("ip")); q != "" {
+			addr, err := netip.ParseAddr(q)
+			if err != nil || !mine[addr.Unmap().String()] {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "设备与地址的当前归属无法确认"})
+				return
+			}
+		}
+		base["mac"] = mac
+		base["ips"] = ips
+		s.addDeviceConnections(&list, base, sn, mac, mine)
 	}
+	list.addTo(base)
+	writeJSON(w, http.StatusOK, base)
+}
+
+func (s *server) addDeviceConnections(list *connList, base map[string]any, sn *ctSnapshot, mac string, mine map[string]bool) {
 	names, apps := s.currentAppEvidence()
 	fpSt, now := fpForCurrentSession(s.hncDir), time.Now() // v6.x DPI v2
+	session := dpiSession(s.hncDir)
 	liveFlows := s.currentUsageFlows(now)
 	blocked := map[string]bool{}
 	devBlocks, blocksOK, blocksPending := s.blocksForAPI(mac, now) // v6.x: 含时长用完 / 类别封锁的派生项(带 source)
@@ -1306,37 +1362,18 @@ func (s *server) apiConnections(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	type row struct {
-		m     map[string]interface{}
-		score float64
-		total uint64
-	}
-	var rows []row
-	appAgg := map[string]*struct {
-		n     int
-		b     uint64
-		bps   float64
-		label string
-	}{}
-	var totUp, totDn uint64
-	var totBps float64
-	for _, e := range sn.entries {
+	base["blocks"] = devBlocks
+	base["blocks_available"] = blocksOK
+	base["blocks_sync_pending"] = blocksPending
+
+	for i := range sn.entries {
+		e := &sn.entries[i]
 		if !mine[e.Src] {
 			continue
 		}
-		k := e.key()
-		up, dn := sn.upBps[k]/8, sn.dnBps[k]/8
-		item := map[string]interface{}{
-			"proto": e.Proto, "src": e.Src, "dst": e.Dst, "dport": e.Dport, "sport": e.Sport,
-			"up_bytes": e.UpB, "down_bytes": e.DnB, "up_bps": int64(up), "down_bps": int64(dn),
-			"v6": e.Family == "ipv6", "ttl": e.TTL,
-		}
-		if e.State != "" {
-			item["state"] = e.State
-		}
-		if e.Unrepl {
-			item["unreplied"] = true
-		}
+		fl := sn.scalpelFlow(i, false)
+		k := fl.FlowKey
+		item := fl.connItem()
 		flowApps, flowNames := dpiFlowEvidence(mac, e.Src, e.Dst, apps, names)
 		label := ""
 		if n, ok := flowNames[e.Dst]; ok {
@@ -1347,8 +1384,10 @@ func (s *server) apiConnections(w http.ResponseWriter, r *http.Request) {
 		// v6.x DPI v2(fp_learn.go): 用户纠正 > 规则库 > 学习指纹; app_src = user|rule|name|fp|seed,
 		// app_conf = 置信度(fp/seed/user), ja4 = 这条连接的 ClientHello 指纹(给「纠正」用)
 		fa, faOK := fpSt.attribute(k, flowApps, flowNames, now, mac)
-		if fa.JA4 != "" {
-			item["ja4"] = fa.JA4
+		// 归属可用短期端点兜底，永久纠正只展示所选五元组的握手。
+		item["hotspot_session_ns"] = session
+		if ja4 := fpSt.correctionJA4(session, k, mac, e.Dst, e.Dport, now); ja4 != "" {
+			item["ja4"] = ja4
 		}
 		if faOK {
 			a := fa.App
@@ -1365,12 +1404,12 @@ func (s *server) apiConnections(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		// DPI v2: 目的 IP 的归属组织(ip_owner.go); 没名字也没应用时, 消费级运营方归「XX系(未细分)」
-		if !mine[e.Dst] && !isPrivateIP(e.Dst) {
-			if o, ok := ipOwnerLookup(e.Dst); ok {
-				item["owner"] = o.JSON()
-				if label == "" && o.Kind == ipOwnerKindApp {
-					label = o.AppName()
-				}
+		if mine[e.Dst] || isPrivateIP(e.Dst) {
+			item["local"] = true
+		} else if o, ok := ipOwnerLookup(e.Dst); ok {
+			item["owner"] = o.JSON()
+			if label == "" && o.Kind == ipOwnerKindApp {
+				label = o.AppName()
 			}
 		}
 		// DPI v2: 流形态(flow_shape.go): video_stream / live_stream / voice_call / video_call /
@@ -1382,20 +1421,11 @@ func (s *server) apiConnections(w http.ResponseWriter, r *http.Request) {
 		}
 		// v5.28 B3: 流量形状猜类别(影子, flow_cls.go): 只给规则库/指纹没认出
 		// 应用的行加 cls_category / cls_conf, 不改归属与显示名。
-		if _, hasApp := item["app"]; !hasApp && shapeOK {
+		if !faOK && shapeOK {
 			if cat, conf, ok := flowClsPredict(k); ok {
 				item["cls_category"] = cat
 				item["cls_conf"] = round2(conf)
 			}
-		}
-		if svc := wellKnownSvc(e.Proto, e.Dport); svc != "" {
-			item["svc"] = svc
-			if label == "" {
-				label = svc
-			}
-		}
-		if mine[e.Dst] || isPrivateIP(e.Dst) {
-			item["local"] = true
 		}
 		if blocked[e.Dst] {
 			if blocksPending {
@@ -1404,66 +1434,8 @@ func (s *server) apiConnections(w http.ResponseWriter, r *http.Request) {
 				item["blocked"] = true
 			}
 		}
-		if label == "" {
-			label = "未识别"
-		}
-		ag := appAgg[label]
-		if ag == nil {
-			ag = &struct {
-				n     int
-				b     uint64
-				bps   float64
-				label string
-			}{label: label}
-			appAgg[label] = ag
-		}
-		ag.n++
-		ag.b += e.UpB + e.DnB
-		ag.bps += up + dn
-		totUp += e.UpB
-		totDn += e.DnB
-		totBps += up + dn
-		rows = append(rows, row{item, up + dn, e.UpB + e.DnB})
+		list.add(&fl, item, label)
 	}
-	sort.Slice(rows, func(i, j int) bool {
-		if rows[i].score != rows[j].score {
-			return rows[i].score > rows[j].score
-		}
-		return rows[i].total > rows[j].total
-	})
-	list := make([]map[string]interface{}, 0, len(rows))
-	for i, rw := range rows {
-		if i >= connListCap {
-			break
-		}
-		list = append(list, rw.m)
-	}
-	groups := make([]map[string]interface{}, 0, len(appAgg))
-	for _, ag := range appAgg {
-		groups = append(groups, map[string]interface{}{"label": ag.label, "n": ag.n, "bytes": ag.b, "bps": int64(ag.bps)})
-	}
-	sort.Slice(groups, func(i, j int) bool {
-		bi, bj := groups[i]["bps"].(int64), groups[j]["bps"].(int64)
-		if bi != bj {
-			return bi > bj
-		}
-		return groups[i]["bytes"].(uint64) > groups[j]["bytes"].(uint64)
-	})
-	if len(groups) > 12 {
-		groups = groups[:12]
-	}
-	base["mac"] = mac
-	base["ips"] = ips
-	base["blocks"] = devBlocks
-	base["blocks_available"] = blocksOK
-	base["blocks_sync_pending"] = blocksPending
-	base["total"] = len(rows)
-	base["conns"] = list
-	base["groups"] = groups
-	base["up_bytes"] = totUp
-	base["down_bytes"] = totDn
-	base["bps"] = int64(totBps)
-	writeJSON(w, http.StatusOK, base)
 }
 
 func isPrivateIP(s string) bool {
@@ -1554,13 +1526,32 @@ func identOverridePath(hncDir string) string {
 	return filepath.Join(hncDir, "data", "device_ident_override.json")
 }
 
-func readIdentOverrides(hncDir string) map[string]map[string]interface{} {
-	out := map[string]map[string]interface{}{}
-	b, err := os.ReadFile(identOverridePath(hncDir))
-	if err != nil {
-		return out
+func decodeIdentOverrides(b []byte) (map[string]map[string]any, error) {
+	var out map[string]map[string]any
+	if err := jsonv2.Unmarshal(b, &out); err != nil || out == nil {
+		return nil, errors.New("设备识别纠正记录格式异常，原件已保留")
 	}
-	_ = json.Unmarshal(b, &out)
+	for _, row := range out {
+		if row == nil {
+			return nil, errors.New("设备识别纠正记录缺少设备信息，原件已保留")
+		}
+	}
+	return out, nil
+}
+
+func loadIdentOverrides(hncDir string) (map[string]map[string]any, error) {
+	b, _, err := readBackupRegular(identOverridePath(hncDir), v6BackupMaxBodyBytes)
+	if os.IsNotExist(err) {
+		return make(map[string]map[string]any), nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return decodeIdentOverrides(b)
+}
+
+func readIdentOverrides(hncDir string) map[string]map[string]any {
+	out, _ := loadIdentOverrides(hncDir)
 	return out
 }
 
@@ -1573,7 +1564,15 @@ func actionDeviceIdentSet(hncDir string, p map[string]string) actionResp {
 	if !validMAC(mac) {
 		return actionResp{OK: false, Error: "bad params", Detail: "invalid mac"}
 	}
-	all := readIdentOverrides(hncDir)
+	release, lockErr := acquireConfigWriteLock(hncDir)
+	if lockErr != nil {
+		return actionResp{Error: "config unavailable", Status: actionStatusFailed, Detail: lockErr.Error()}
+	}
+	defer release()
+	all, err := loadIdentOverrides(hncDir)
+	if err != nil {
+		return actionResp{Error: "read failed", Status: actionStatusFailed, Detail: err.Error()}
+	}
 	if p["clear"] == "true" {
 		delete(all, mac)
 	} else {
@@ -1594,7 +1593,10 @@ func actionDeviceIdentSet(hncDir string, p map[string]string) actionResp {
 		}
 		all[mac] = ov
 	}
-	b, _ := json.MarshalIndent(all, "", "  ")
+	b, err := rpMarshalBounded(all, int(v6BackupMaxBodyBytes), true)
+	if err != nil {
+		return actionResp{Error: "write failed", Detail: err.Error()}
+	}
 	if err := discoverWriteAtomic(identOverridePath(hncDir), b); err != nil {
 		return actionResp{OK: false, Error: "write failed", Detail: err.Error()}
 	}
@@ -1703,6 +1705,10 @@ func (s *server) liveAppsByMAC() map[string][]map[string]interface{} {
 
 // 应用和通话在同一轮连接差分、同一份设备表下取值，避免两次取数间换代。
 func (s *server) liveAppsAndCallsByMAC() (map[string][]map[string]interface{}, map[string]map[string]interface{}) {
+	return s.liveAppsForOwners(nil)
+}
+
+func (s *server) liveAppsForOwners(owner map[string]string) (map[string][]map[string]any, map[string]map[string]any) {
 	sn := conntrackSnapshot()
 	out := map[string][]map[string]interface{}{}
 	session := dpiSession(s.hncDir)
@@ -1715,8 +1721,7 @@ func (s *server) liveAppsAndCallsByMAC() (map[string][]map[string]interface{}, m
 		liveAppState.m = map[string]map[string]*liveAppAcc{}
 	}
 	fresh := !sn.at.Equal(liveAppState.snapAt)
-	var owner map[string]string
-	if fresh || len(liveAppState.calls) != 0 {
+	if owner == nil && (fresh || len(liveAppState.calls) != 0) {
 		owner = liveAddressOwners(s.deviceIPsByMAC())
 	}
 	var callNow map[string]liveCall
@@ -1737,16 +1742,11 @@ func (s *server) liveAppsAndCallsByMAC() (map[string][]map[string]interface{}, m
 			}
 			flowApps, flowNames := dpiFlowEvidence(mac, e.Src, e.Dst, apps, names)
 			addLiveCall(callNow, mac, e, sn.upBps[k], sn.dnBps[k], flowApps, flowNames)
-			a, ok := appForIP(e.Dst, flowApps, flowNames)
-			if !ok && !isPrivateIP(e.Dst) { // v6.x DPI v2: 无域名连接按指纹/用户纠正归属
-				var fa flowAttr
-				if fa, ok = fpSt.attribute(k, flowApps, flowNames, sn.at, mac); ok {
-					a = fa.App
-				}
-			}
+			fa, ok := fpSt.attribute(k, flowApps, flowNames, sn.at, mac)
 			if !ok {
 				continue
 			}
+			a := fa.App
 			tier := appTier(a.Category)
 			if tier == tierHidden {
 				continue

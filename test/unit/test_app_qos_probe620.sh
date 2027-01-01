@@ -194,6 +194,7 @@ case "$AQP_FAULT:$*" in
         fi
         echo '1 foreign 1' > "$HNC_DIR/run/tc_action.lock/owner" || exit 1
         [ "$AQP_FAULT" = applied ] && exit 0 ;;
+    stall:-w\ --noflush) exec sleep 15 ;;
     busy:-w\ --noflush) exit 4 ;;
     compat:--noflush) exec sh "$HNC_DIR/app_restore_mock" iptables < "$HNC_DIR/submitted" ;;
 esac
@@ -202,6 +203,15 @@ AQP_BATCH
     } > "$HNC_IPT_RESTORE" && chmod +x "$HNC_IPT_RESTORE" || return 1
     aqp_step=重建分类时核对每次批处理及入口写入
     case "$aqp_case" in
+        stall)
+            aqp_run 14 && grep -qx 'restore|-w --noflush' "$MOCK_LOG" &&
+                [ "$(grep -c '^restore|' "$MOCK_LOG")" = 2 ] &&
+                cmp -s "$aqp_v4.before" "$aqp_v4" && cmp -s "$aqp_v6.before" "$aqp_v6" &&
+                ! grep -Eq 'tables\|.* -[AIFDXN] ' "$MOCK_LOG" &&
+                [ ! -e "$aqp_run_dir/app_qos.sig" ] && grep -qx 1 "$aqp_marker" || return 1
+            unset HNC_IPT_RESTORE AQP_FAULT
+            rm "$MOCK_BIN_DIR/iptables-restore" && aqp_run 0 &&
+                grep -q '^-A HNC_APP_QOS_IP -s 203.0.113.5 ' "$aqp_v4" ;;
         busy|compat)
             aqp_run 0 && grep -qx -e 'restore|-w 2 --noflush' "$MOCK_LOG" &&
                 grep -qx -e 'restore|-w --noflush' "$MOCK_LOG" &&
@@ -228,14 +238,14 @@ AQP_BATCH
     esac
 }
 
-for aqp_case in preserve fresh missing unsupported residual legacy lost applied busy compat; do
+for aqp_case in preserve fresh missing unsupported residual legacy lost applied busy compat stall; do
     test_start "应用调度 IPv6 持锁预检与恢复 ($aqp_case)"
     aqp_step=隔离替身
     aqp_rc=未运行
     if aqp_setup && {
         case "$aqp_case" in
             missing|unsupported) aqp_ipv4 ;;
-            lost|applied|busy|compat) aqp_batch ;;
+            lost|applied|busy|compat|stall) aqp_batch ;;
             *) "aqp_$aqp_case" ;;
         esac
     }; then test_pass

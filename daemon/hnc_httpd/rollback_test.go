@@ -40,8 +40,11 @@ func TestRollbackStatusRecordAndAck(t *testing.T) {
 	if !got.Pinned || got.Acknowledged {
 		t.Fatalf("pinned=%v ack=%v, want true/false", got.Pinned, got.Acknowledged)
 	}
+	if !strings.HasPrefix(got.RecordID, "legacy-") || s.rollbackStatus().RecordID != got.RecordID {
+		t.Fatal("旧版回执缺少稳定编号")
+	}
 	// ack 之后 acknowledged=true
-	if err := os.WriteFile(filepath.Join(data, "rollback.ack"), nil, 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(data, "rollback.ack"), []byte(got.RecordID), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if got := s.rollbackStatus(); got == nil || !got.Acknowledged {
@@ -50,10 +53,9 @@ func TestRollbackStatusRecordAndAck(t *testing.T) {
 }
 
 func TestScRollbackItemStates(t *testing.T) {
-	// 用现有 fakeSys 基建构造 scCtx(readJSON / Stat 走真文件)
+	// 回执和已读标识都来自同一虚拟文件系统。
 	f := newFakeSys(t.TempDir())
 	c := &scCtx{env: f.scEnv()}
-	// readJSON 走 fakeSys 的文件表; os.Stat(ack) 走真文件 —— 两种都喂
 	f.files[f.h("data", "rollback.json")] = `{"from":"5290001","to":"5280001","reason":"failstreak=6","at":1791204231,"action":"rolled_back"}`
 	it := scRollbackItem(c)
 	if it.Status != scWarn {
@@ -65,12 +67,11 @@ func TestScRollbackItemStates(t *testing.T) {
 		strings.Contains(it.Detail, "仅记录") {
 		t.Fatalf("rolled_back 文案不对: value=%q detail=%q", it.Value, it.Detail)
 	}
-	f.files[f.h("data", "rollback.json")] = `{"from":"5290001","to":"5280001","reason":"failstreak=6","at":1791204231,"action":"recorded_only"}`
+	f.files[f.h("data", "rollback.json")] = `{"from":"5290001","to":"5280001","reason":"failstreak=6","at":1791204231,"action":"recorded_only","record_id":"first"}`
 	if it := scRollbackItem(c); !strings.Contains(it.Detail, "只记录未回滚") || strings.Contains(it.Value, "已自动退回") {
 		t.Fatalf("recorded_only 文案不对: value=%q detail=%q", it.Value, it.Detail)
 	}
-	os.MkdirAll(f.h("data"), 0o755)
-	os.WriteFile(f.h("data", "rollback.ack"), nil, 0o600)
+	f.files[f.h("data", "rollback.ack")] = "first\n"
 	if it := scRollbackItem(c); it.Status != scOK {
 		t.Fatalf("已 ack 应 OK, got %v", it.Status)
 	}
@@ -296,7 +297,7 @@ func TestRollbackAckRequiresMutation(t *testing.T) {
 	}
 
 	// 合法 JSON + CSRF → 200 并写 rollback.ack
-	req = httptest.NewRequest(http.MethodPost, "/api/rollback_ack", strings.NewReader("{}"))
+	req = httptest.NewRequest(http.MethodPost, "/api/rollback_ack", strings.NewReader(seedRollbackAck(t, s)))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-HNC-CSRF", "1")
 	rec = httptest.NewRecorder()
@@ -307,4 +308,11 @@ func TestRollbackAckRequiresMutation(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dir, "data", "rollback.ack")); err != nil {
 		t.Fatalf("rollback.ack not written: %v", err)
 	}
+}
+
+// 写限流测试和确认入口均提交确实存在的回执。
+func seedRollbackAck(t *testing.T, s *server) string {
+	t.Helper()
+	writeFileT(t, filepath.Join(s.hncDir, "data", "rollback.json"), `{"from":"6049302","to":"6049301","action":"recorded_only","record_id":"first"}`)
+	return `{"record_id":"first"}`
 }

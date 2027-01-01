@@ -30,7 +30,7 @@ func TestRecordTLSBlindQUICCausalPropagationAndQTPAnchor(t *testing.T) {
 	w.RecordTLS(mac, clientIP, blindQUICIP, "", blindJA4, t0.Add(75*time.Millisecond), qtp)
 
 	w.IPAppMap.mu.Lock()
-	blindObs := w.IPAppMap.entries[blindQUICIP]
+	blindObs := w.IPAppMap.entries[ipAppKey(blindQUICIP, mac)]
 	w.IPAppMap.mu.Unlock()
 	if blindObs == nil || blindObs.AppID != "douyin" {
 		t.Fatalf("expected blind QUIC IP %s attributed to douyin via 120ms causal burst + QTP, got %+v", blindQUICIP, blindObs)
@@ -57,7 +57,7 @@ func TestRecordTLSBlindQUICCausalPropagationAndQTPAnchor(t *testing.T) {
 	w.RecordTLS(mac, clientIP, cascadeQUICIP, "", blindJA4, t0.Add(135*time.Millisecond), qtp)
 
 	w.IPAppMap.mu.Lock()
-	cascadeObs := w.IPAppMap.entries[cascadeQUICIP]
+	cascadeObs := w.IPAppMap.entries[ipAppKey(cascadeQUICIP, mac)]
 	w.IPAppMap.mu.Unlock()
 	if cascadeObs != nil {
 		t.Fatalf("expected blind QUIC outside 120ms window (and no secondary anchor cascade) not to propagate, got %+v", cascadeObs)
@@ -80,7 +80,7 @@ func TestRecordTLSBlindQUICConflictVetoAndOutOfWindow(t *testing.T) {
 	w.RecordTLS(mac1, cip1, "198.51.100.11", "", ja4A, t0.Add(150*time.Millisecond), qtp)
 
 	w.IPAppMap.mu.Lock()
-	lateObs := w.IPAppMap.entries["198.51.100.11"]
+	lateObs := w.IPAppMap.entries[ipAppKey("198.51.100.11", mac1)]
 	w.IPAppMap.mu.Unlock()
 	if lateObs != nil {
 		t.Fatalf("expected blind QUIC at +150ms (>120ms window) not to propagate, got %+v", lateObs)
@@ -95,7 +95,7 @@ func TestRecordTLSBlindQUICConflictVetoAndOutOfWindow(t *testing.T) {
 	w.RecordTLS(mac2, cip2, "198.51.100.29", "", ja4A, t0.Add(55*time.Millisecond), qtp)
 
 	w.IPAppMap.mu.Lock()
-	conflictObs := w.IPAppMap.entries["198.51.100.29"]
+	conflictObs := w.IPAppMap.entries[ipAppKey("198.51.100.29", mac2)]
 	w.IPAppMap.mu.Unlock()
 	if conflictObs != nil {
 		t.Fatalf("expected 80ms multi-app conflict veto to block propagation, got %+v", conflictObs)

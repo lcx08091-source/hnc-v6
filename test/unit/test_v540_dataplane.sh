@@ -113,7 +113,7 @@ assert_mock_called "filter add dev wlan2 parent 1:5 protocol all prio 1 handle 0
 assert_mock_called "parent 1:5 classid 1:9e05 htb rate 2334kbit ceil 5000kbit" "兜底子类分配剩余 2334kbit 且 ceil=5000kbit" && \
 assert_eq 5000 "$(awk '$5=="1:5" {for(i=6;i<NF;i++)if($i=="rate")s+=$(i+1)}END{print s}' "$HNC_TEST_DIR/app-tc.classes")" "全部应用和兜底的保底之和等于设备上限" && \
 assert_mock_called "qdisc replace dev wlan2 parent 1:9e05 handle 9e05: fq_codel" && \
-assert_mock_called "filter add dev wlan2 parent 1:5 protocol all prio 9 u32 match u32 0 0 flowid 1:9e05" "兜底 u32 防逃逸至 1:9999" && \
+assert_mock_called "filter add dev wlan2 parent 1:5 protocol all prio 1020 matchall flowid 1:9e05" "兜底 matchall 防逃逸至 1:9999" && \
 assert_eq "wlan2 5" "$(cat "$HNC_TEST_DIR/run/app_limits.devs")" "记录活跃 app_limits 设备类" && \
 test_pass
 mock_teardown
@@ -171,9 +171,9 @@ assert_exit_zero "$?" "安装三档队列" && assert_exit_zero "$_al_rc" "预置
 assert_mock_not_regex '^tc\|filter del dev wlan2 parent 1:5$' "不得盲删整个 parent 1:5 过滤器(保护 prio 1)" && \
 assert_mock_not_called "parent 1:5 prio 1" "不得碰 prio 1 单应用限速过滤器" && \
 assert_mock_called "class del dev wlan2 parent 1:5 classid 1:9e05" "开启 app_qos 后移除冗余 1:9e05, 改走 1:a015..a017" && \
-assert_mock_called "parent 1:5 protocol all prio 2 handle 0x01000000/0x03000000 fw flowid 1:a015" && \
-assert_mock_called "parent 1:5 protocol all prio 2 handle 0x03000000/0x03000000 fw flowid 1:a017" && \
-assert_mock_called "parent 1:5 protocol all prio 9 u32 match u32 0 0 flowid 1:a016" || { mock_teardown; true; }
+assert_mock_called "parent 1:5 protocol all prio 5 handle 0x01000000/0x03000000 fw flowid 1:a015" && \
+assert_mock_called "parent 1:5 protocol all prio 5 handle 0x03000000/0x03000000 fw flowid 1:a017" && \
+assert_mock_called "parent 1:5 protocol all prio 1022 matchall flowid 1:a016" || { mock_teardown; true; }
 
 if [ -n "$MOCK_BIN_DIR" ]; then
     : > "$MOCK_LOG"
@@ -181,11 +181,11 @@ if [ -n "$MOCK_BIN_DIR" ]; then
     HNC_DIR="$HNC_TEST_DIR" sh "$HNC_REPO_ROOT/bin/apply_app_qos.sh" >/dev/null 2>&1
     assert_exit_zero "$?" "拆除三档队列" && \
     assert_mock_not_regex '^tc\|filter del dev wlan2 parent 1:5$' "关闭 app_qos 时不得盲删 prio 1" && \
-    assert_mock_called "parent 1:5 protocol all pref 2 handle 0x01000000/0x03000000 fw" "精确拆除 prio 2 QoS 过滤器" && \
+    assert_mock_called "parent 1:5 protocol all pref 5 handle 0x01000000/0x03000000 fw" "精确拆除 prio 5 QoS 过滤器" && \
     assert_mock_called "class del dev wlan2 parent 1:5 classid 1:a015" && \
     grep -q "pref 1 fw .*classid 1:9001" "$HNC_TEST_DIR/app-tc.filters.1:5" && \
     assert_mock_called "parent 1:5 classid 1:9e05 htb" "仍有 app_limits 时自动补回 1:9e05 默认兜底子类" && \
-    assert_mock_called "parent 1:5 protocol all prio 9 u32 match u32 0 0 flowid 1:9e05" && \
+    assert_mock_called "parent 1:5 protocol all prio 1020 matchall flowid 1:9e05" && \
     test_pass
     mock_teardown
 fi
@@ -230,7 +230,7 @@ cat > "$HNC_TEST_DIR/data/devices.json" <<'EOF'
 {"aa:bb:cc:dd:ee:05":{"ip":"192.168.43.55","online":true}}
 EOF
 cat > "$HNC_TEST_DIR/data/rules.json" <<'EOF'
-{"clsact_bpf_mode":"on","devices":{"aa:bb:cc:dd:ee:05":{"ip":"192.168.43.55","mark_id":5,"limit_enabled":true}}}
+{"clsact_bpf_mode":"on","devices":{"aa:bb:cc:dd:ee:05":{"ip":"192.168.43.55","mark_id":5,"down_mbps":5,"limit_enabled":true}}}
 EOF
 : > "$HNC_TEST_DIR/bin/hnc_clsact.o"
 {

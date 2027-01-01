@@ -218,7 +218,9 @@ func TestAppPeriod620FIFOs(t *testing.T) {
 				defer close(done)
 				switch op {
 				case "day":
-					_ = appUsageDayCopy(dir, date)
+					if day, err := copyAppUsageDay(dir, date); day != nil || err == nil {
+						t.Error("FIFO 应作为读取异常返回")
+					}
 				case "migration":
 					migrateAndPruneAppUsageFiles(dir, "20200101")
 				case "catalog":
@@ -255,7 +257,9 @@ func TestAppPeriod620DirIsolation(t *testing.T) {
 	appUsage.day = loadAppUsageDay(dir, d.Date)
 	appUsage.mu.Unlock()
 	other := t.TempDir()
-	if otherDay := appUsageDayCopy(other, d.Date); otherDay != nil {
+	if otherDay, err := copyAppUsageDay(other, d.Date); err != nil {
+		t.Fatal(err)
+	} else if otherDay != nil {
 		t.Errorf("同名文件读取到了其他目录的时长 %+v", otherDay.Active)
 	}
 }
@@ -569,7 +573,7 @@ func TestAppPeriod620HourCollision(t *testing.T) {
 
 func TestAppPeriod620LegacyHourAppend(t *testing.T) {
 	dir, s := period620Setup(t)
-	now := dayStart(time.Now())
+	now := dayStart(time.Now()).Add(10 * time.Second) // 区间从本地日首开始，完整落在 00 桶
 	key := period620Dev + "|douyin"
 	d := newDay(now.Format("20060102"))
 	d.Hours["00"] = map[string][2]uint64{key: {5, 6}}

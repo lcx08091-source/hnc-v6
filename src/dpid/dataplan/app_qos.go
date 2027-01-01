@@ -115,3 +115,24 @@ func AppQoSIPLines(raw []byte, now int64) string {
 }
 
 var fakeQoSIPv4 = netip.MustParsePrefix("198.18.0.0/15")
+
+// AppQoSFlag 兼容历史设备清单。第二个返回值区分明确关闭与损坏的配置。
+func AppQoSFlag(raw any) (bool, bool) {
+	switch v := raw.(type) {
+	case bool:
+		return v, true
+	case float64:
+		return v == 1, v == 0 || v == 1
+	case json.Number:
+		n, err := v.Float64()
+		return n == 1, err == nil && (n == 0 || n == 1)
+	case string:
+		switch strings.ToLower(strings.TrimSpace(v)) {
+		case "true", "on", "yes", "1":
+			return true, true
+		case "false", "off", "no", "0":
+			return false, true
+		}
+	}
+	return false, false
+}

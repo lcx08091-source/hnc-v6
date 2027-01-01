@@ -128,7 +128,10 @@
   try { const saved=JSON.parse(localStorage.getItem(presets)); if(Array.isArray(saved)) library=saved.filter(p=>p&&typeof p.name==='string').slice(0,32); } catch (_) {}
   const status = msg=>{ el('status').textContent=msg; };
   function updateList() {
-    el('list').replaceChildren(...(library.length ? library.map((p,i)=>new Option(p.name,i)) : [new Option('暂无预设','')]));
+    const list=el('list');
+    list.options.length=0;
+    library.forEach((p,i)=>list.add(new Option(p.name,i)));
+    if (!library.length) list.add(new Option('暂无预设',''));
     el('read').disabled=!library.length;
   }
   function snapshot() {
@@ -243,7 +246,7 @@
       medianMs:pct(.5),p95Ms:pct(.95),maxMs:pct(1),above33ms:sorted.filter(v=>v>33).length,intervals});
     reports.length=Math.min(2,reports.length);
     const table=el('timing'), rows=table.tBodies[0];
-    rows.replaceChildren();
+    rows.textContent='';
     for(const r of reports) {
       const row=rows.insertRow();
       const path=r.render.endPath;

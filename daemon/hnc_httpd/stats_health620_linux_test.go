@@ -88,6 +88,40 @@ func TestStatsHealth620RawSample(t *testing.T) {
 	}
 }
 
+// ./bin/stats_sample.sh 同批混合本轮直接读数与五秒内的看门狗观测。
+// 两台设备的写入顺序不能改变健康页的采样年龄或停采告警。
+func TestStatsHealthMixedBatch(t *testing.T) {
+	now := time.Date(2026, 11, 3, 0, 20, 4, 0, time.UTC)
+	ts := now.Unix() - 1199
+	direct := shRaw620(ts)
+	observed := strings.Replace(shRaw620(ts-4), "00:01", "00:02", 1)
+	partial := strings.Replace(observed, "{", `{"partial":true,`, 1)
+	for _, tc := range []struct {
+		name, raw      string
+		age            any
+		status, reason string
+	}{
+		{"direct_first", direct + observed, int64(1199), "ok", "ok"},
+		{"direct_last", observed + direct, int64(1199), "ok", "ok"},
+		{"future_before_tail", shRaw620(now.Unix()+1) + shRaw620(now.Unix()-3), nil, "clock_untrusted", "future_ts"},
+		{"damaged_tail", direct + observed + "{", int64(1199), "partial", "invalid_tail"},
+		{"damaged_between", direct + "{}\n" + observed, int64(1199), "partial", "invalid_tail"},
+		{"partial_tail", direct + partial, int64(1199), "partial", "invalid_tail"},
+		{"partial_latest", strings.Replace(direct, "{", `{"partial":true,`, 1) + observed, int64(1199), "partial", "invalid_tail"},
+		{"earlier_damage", "{}\n" + direct + observed, int64(1199), "ok", "ok"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeFileT(t, filepath.Join(dir, "data", "stats_raw.jsonl"), tc.raw)
+			h := shRead620(t, dir, now, true)
+			shCheck620(t, h, tc.age, tc.status, tc.reason)
+			if strings.Contains(shIDs(h["issues"].([]shIssue)), "stats_sample_stale") {
+				t.Error("同批有新样本却发出停采告警")
+			}
+		})
+	}
+}
+
 func TestStatsHealth620ReadBoundary(t *testing.T) {
 	now := time.Unix(1790000000, 0)
 	dir := t.TempDir()

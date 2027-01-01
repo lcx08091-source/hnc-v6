@@ -33,16 +33,16 @@ hnc_act_load() {
     ACT_CLIENTS=1
     ACT_WEBUI=1
     _act_f="${HNC_DIR:-/data/local/hnc}/run/activity.json"
-    [ -r "$_act_f" ] || return 1
+    [ -f "$_act_f" ] && [ ! -L "$_act_f" ] && [ -r "$_act_f" ] || return 1
     _act_l=""
     IFS= read -r _act_l < "$_act_f" 2>/dev/null
     case "$_act_l" in
-        '{"ts":'*) ;;
+        '{"ts":'*'}') ;;
         *) return 1 ;;
     esac
     _act_v=${_act_l#*\"ts\":}
     _act_v=${_act_v%%[,\}]*}
-    case "$_act_v" in ''|*[!0-9]*) return 1 ;; esac
+    case "$_act_v" in ''|0*|*[!0-9]*|???????????*) return 1 ;; esac
     ACT_TS=$_act_v
     case "$_act_l" in
         *'"level":"hotspot_off"'*) ACT_LEVEL=hotspot_off ;;
@@ -50,7 +50,11 @@ hnc_act_load() {
         *'"level":"background"'*)  ACT_LEVEL=background ;;
         *'"level":"active"'*)      ACT_LEVEL=active ;;
     esac
-    case "$_act_l" in *'"hotspot_active":false'*) ACT_HOTSPOT=0 ;; esac
+    case "$_act_l" in
+        *'"hotspot_active":false'*) ACT_HOTSPOT=0 ;;
+        *'"hotspot_active":true'*)  ACT_HOTSPOT=1 ;;
+        *) return 0 ;;
+    esac
     case "$_act_l" in *'"webui_active":false'*) ACT_WEBUI=0 ;; esac
     case "$_act_l" in
         *'"screen_on":false,"screen_known":true'*) ACT_SCREEN_OFF=1 ;;
@@ -58,13 +62,20 @@ hnc_act_load() {
     esac
     _act_v=${_act_l#*\"clients_online\":}
     _act_v=${_act_v%%[,\}]*}
-    case "$_act_v" in ''|*[!0-9]*) ;; *) ACT_CLIENTS=$_act_v ;; esac
-    if [ -n "$1" ]; then
-        case "$1" in ''|*[!0-9]*) return 0 ;; esac
-        # 新鲜: 不早于 now-MAX_AGE, 也不比 now 晚 60s 以上(时钟回拨保护)
-        if [ $(($1 - ACT_TS)) -le "$HNC_ACT_MAX_AGE" ] && [ $((ACT_TS - $1)) -le 60 ]; then
-            [ "$ACT_LEVEL" != unknown ] && ACT_OK=1
-        fi
+    case "$_act_v" in ''|*[!0-9]*|0?*) return 0 ;; *) ACT_CLIENTS=$_act_v ;; esac
+    # 旧格式省略 known 时沿用明确的热点和设备数。显式未知、字段矛盾均按活跃处理。
+    case "$_act_l" in
+        *'"known":true,'*|*'"known":true}') ;;
+        *'"known"'*) return 0 ;;
+    esac
+    case "$ACT_LEVEL:$ACT_HOTSPOT:$ACT_CLIENTS" in
+        hotspot_off:0:0|no_clients:1:0|active:1:[1-9]*|background:1:[1-9]*) ;;
+        *) return 0 ;;
+    esac
+    # 与 Go 的整秒时间戳同用 [0, 120s)，时钟回拨后绝不采纳未来快照。
+    case "${1:-}" in ''|0*|*[!0-9]*|???????????*) return 0 ;; esac
+    if [ "$ACT_TS" -le "$1" ] && [ "$(($1 - ACT_TS))" -lt "$HNC_ACT_MAX_AGE" ]; then
+        ACT_OK=1
     fi
     return 0
 }

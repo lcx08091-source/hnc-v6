@@ -51,8 +51,10 @@ type rootShaperSide struct {
 	owned bool // 提交时已核对内核根，后验不能仅凭残留标记认领
 }
 type rootShaperScope struct {
-	recorded bool
-	down, up rootShaperSide
+	ports          []shaperPort
+	recorded       bool
+	scriptVerified bool
+	down, up       rootShaperSide
 }
 
 // 只作为需要核验复位的证据。标记本身不能授予写权限。
@@ -67,7 +69,7 @@ func captureShaperScope(dir, iface string, downIdx, down, up int) rootShaperScop
 			idx, _ = h.ifaceIndex(dev)
 		}
 		owned := idx > 0 && h.ownedRoot(dir, dev, idx)
-		if !owned && kbps <= 0 && !shaperResetMarker(dir, dev, idx) {
+		if !owned && kbps <= 0 && !shaperResetMarker(dir, dev, idx) && !shaperParticipated(dir, dev, idx) {
 			return rootShaperSide{}
 		}
 		if idx <= 0 {
@@ -111,6 +113,12 @@ type ArbiterSnapshot struct {
 	FloorClamps         uint64   `json:"floor_clamps"`
 	RecoverySteps       uint64   `json:"recovery_steps"`
 	UpdatedAt           int64    `json:"updated_at"`
+
+	// 目标速率与执行回执分开，禁止由目标为零推断队列已经解限。
+	ThermoApplyPending   bool   `json:"thermo_apply_pending"`
+	ThermoReleasePending bool   `json:"thermo_release_pending"`
+	ThermoSuppressed     bool   `json:"thermo_suppressed"`
+	ThermoApplyError     string `json:"thermo_apply_error,omitempty"`
 }
 
 // RootShaperArbiter 统一根类 1:1 速率仲裁器。
@@ -143,6 +151,10 @@ type RootShaperArbiter struct {
 	thermoStage2Active  bool
 	thermoRecovering    bool
 	thermoRecoveryRound int
+	thermoRecoveryAt    time.Time
+	thermoPending       *thermoRetry
+	thermoSuppressed    bool
+	thermoNeedRefresh   bool
 	thermoTempC         float64
 	thermoCurDown       float64
 	thermoCurUp         float64
@@ -261,31 +273,20 @@ func (a *RootShaperArbiter) syncPassiveInputsLocked() {
 		return
 	}
 
-	// 若未通过 UpdateAutorate 显式推送, 被动同步 server.autorate 或 run/autorate.json
-	if a.srv.autorate != nil {
-		ar := a.srv.autorate.Snapshot()
-		if ar.Enabled && ar.State != "disabled" && ar.SleepReason != "hotspot_off" {
-			if ar.CurDownMbps > 0 || ar.CurUpMbps > 0 {
-				a.autorateActive = true
-				a.autorateDown = ar.CurDownMbps
-				a.autorateUp = ar.CurUpMbps
-			}
+	// 未显式推送时每次重新获取当前输入。控制器停用、热点关闭或旧文件
+	// 消失都意味着撤销动态上限，不能沿用上一轮已撤销的带宽。
+	a.autorateActive = false
+	a.autorateDown, a.autorateUp = 0, 0
+	if c := a.srv.autorate; c != nil {
+		ar := c.Snapshot()
+		if !ar.Enabled || ar.State == "disabled" || ar.SleepReason == "hotspot_off" {
 			return
 		}
+		a.autorateDown, a.autorateUp = ar.CurDownMbps, ar.CurUpMbps
+	} else {
+		a.autorateDown, a.autorateUp = readAutorateDiskCurMbps(a.srv.hncDir)
 	}
-	if a.srv.hncDir != "" {
-		if dMbps, uMbps := readAutorateDiskCurMbps(a.srv.hncDir); dMbps > 0 || uMbps > 0 {
-			a.autorateActive = true
-			a.autorateDown = dMbps
-			a.autorateUp = uMbps
-			return
-		}
-	}
-	if a.srv.autorate != nil && !a.srv.autorate.Snapshot().Enabled {
-		a.autorateActive = false
-		a.autorateDown = 0
-		a.autorateUp = 0
-	}
+	a.autorateActive = a.autorateDown > 0 || a.autorateUp > 0
 }
 
 func (a *RootShaperArbiter) computeThermoStage2TargetLocked() (downMbps, upMbps float64) {
@@ -508,6 +509,7 @@ func (a *RootShaperArbiter) recomputeLocked(now time.Time, ifaceHint string) Arb
 		RecoverySteps:       a.recoverySteps.Load(),
 		UpdatedAt:           now.Unix(),
 	}
+	a.thermoReceiptLocked(&snap)
 	a.lastSnap = snap
 	return snap
 }
@@ -613,39 +615,122 @@ func (a *RootShaperArbiter) UpdateAutorate(now time.Time, iface string, active b
 	return snap, err
 }
 
-// UpdateThermoStage2 接收 ThermoCruise 温度状态推进:
-//   - immediateRelease=true (坏传感器熔断 / 热点关闭 / 温控关闭 / 无在线设备退出): 立即清除温控压速, 零残留;
-//   - stage2Active=true: 进入或保持二阶温控软顶 (静态未开 40/15 Mbps, 静态已开 60% 基准, 保底 5/2 Mbps);
-//   - stage2Active=false 且此前处于二阶或恢复中: 按每轮 +20% 平滑回升直至达到基准后彻底解除。
+// 失败时只记下失效范围，不缓存待回放的旧命令。后续巡检按当前配置、静态基准和
+// 自适应上限重新仲裁。同名接口重建或 IFB 换代后也不得重放旧解除。
+type thermoRetry struct {
+	iface string
+	scope rootShaperScope
+	cause string
+}
+
+// 区分真正换代与暂时读不到索引。前者要作废旧重试，后者应等确认后再发。
+func (p *thermoRetry) current(dir string) (same, known bool) {
+	cur := globalShaperIface(dir)
+	if cur == "" {
+		return false, hotspotExplicitlyInactive(dir)
+	}
+	if cur != p.iface {
+		return false, true
+	}
+	check := func(dev string, want int) (bool, bool) {
+		if want <= 0 {
+			return true, true
+		}
+		idx, err := resolveIfaceIndexForRestore(dev)
+		if err != nil || idx <= 0 {
+			return false, false
+		}
+		return idx == want, true
+	}
+	if same, known := check(p.iface, p.scope.down.idx); !same {
+		return false, known
+	}
+	return check("ifb0", p.scope.up.idx)
+}
+
+func (a *RootShaperArbiter) thermoReceiptLocked(snap *ArbiterSnapshot) {
+	snap.ThermoSuppressed = a.thermoSuppressed
+	snap.ThermoApplyPending = a.thermoPending != nil
+	snap.ThermoReleasePending = snap.ThermoApplyPending && !snap.ThermoStage2Active && !snap.ThermoRecovering
+	snap.ThermoApplyError = ""
+	if a.thermoPending != nil {
+		snap.ThermoApplyError = a.thermoPending.cause
+	}
+}
+
+func (a *RootShaperArbiter) clearThermoLocked() {
+	a.thermoStage2Active = false
+	a.thermoRecovering = false
+	a.thermoRecoveryRound = 0
+	a.thermoRecoveryAt = time.Time{}
+	a.thermoCurDown, a.thermoCurUp = 0, 0
+	a.thermoPending = nil
+}
+
+// UpdateThermoStage2 返回仲裁目标与执行结果。温控引擎持有同一写入序列，
+// 让配置代次校验、下发与运行态发布始终有序。
 func (a *RootShaperArbiter) UpdateThermoStage2(now time.Time, stage2Active bool, tempC float64, immediateRelease bool) ArbiterSnapshot {
 	if a == nil {
 		return ArbiterSnapshot{ThrottleSources: []string{}}
 	}
 	release := a.beginUpdate()
 	defer release()
+	return a.updateThermoStage2(now, stage2Active, tempC, immediateRelease, thermoDefaultPollInterval)
+}
+
+// 调用方持有 beginUpdate 的写入槽，执行命令时不持有状态锁。
+func (a *RootShaperArbiter) updateThermoStage2(now time.Time, stage2Active bool, tempC float64, immediateRelease bool, interval time.Duration) ArbiterSnapshot {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	dir := ""
+	if a.srv != nil {
+		dir = a.srv.hncDir
+	}
+	suppressed := cleanupRulesSuppressedAt(dir, now)
 	a.mu.Lock()
 	a.syncPassiveInputsLocked()
 	prevHadThermo := a.thermoStage2Active || a.thermoRecovering
+	pending := a.thermoPending
 	a.thermoTempC = tempC
-
+	a.thermoSuppressed = suppressed
+	if suppressed {
+		// 撤销已拆除旧树。到期后即使同一温度和速率也要重新下发。
+		a.thermoNeedRefresh = true
+		a.clearThermoLocked()
+		snap := a.recomputeLocked(now, "")
+		a.mu.Unlock()
+		return snap
+	}
+	scopeKnown := true
+	if pending != nil {
+		same, known := pending.current(dir)
+		scopeKnown = known
+		if known && !same {
+			a.clearThermoLocked()
+			a.thermoNeedRefresh = true
+			pending = nil
+			prevHadThermo = false
+		}
+	}
 	switch {
 	case immediateRelease:
-		a.thermoStage2Active = false
-		a.thermoRecovering = false
-		a.thermoRecoveryRound = 0
-		a.thermoCurDown = 0
-		a.thermoCurUp = 0
-
+		a.clearThermoLocked()
 	case stage2Active:
 		targetDown, targetUp := a.computeThermoStage2TargetLocked()
 		a.thermoStage2Active = true
 		a.thermoRecovering = false
 		a.thermoRecoveryRound = 0
+		a.thermoRecoveryAt = time.Time{}
 		a.thermoCurDown = targetDown
 		a.thermoCurUp = targetUp
 
 	case a.thermoStage2Active || a.thermoRecovering:
-		// 降温退出 Stage 2: 每轮 +20% 平滑回升直至追平目标上限后彻底解除!
+		// 首步在退档时立即执行。短时间唤醒、倒退的时钟和未完成的步进都不能加速恢复。
+		if a.thermoRecovering && (pending != nil || now.Sub(a.thermoRecoveryAt) < interval) {
+			break
+		}
+		a.thermoRecoveryAt = now
 		a.thermoStage2Active = false
 		a.thermoRecoveryRound++
 		a.recoverySteps.Add(1)
@@ -671,14 +756,51 @@ func (a *RootShaperArbiter) UpdateThermoStage2(now time.Time, stage2Active bool,
 		}
 	}
 
+	if !scopeKnown {
+		// 保留重试范围，待同步的方向和目标则以本轮评估为准。
+		a.thermoPending = pending
+	}
 	nowHasThermo := a.thermoStage2Active || a.thermoRecovering
 	snap := a.recomputeLocked(now, "")
-	shouldApply := prevHadThermo || nowHasThermo
+	shouldApply := prevHadThermo || nowHasThermo || pending != nil
+	// 解除时即使差值低于普通调速的防抖阈值，也应恢复原目标。
+	force := a.thermoNeedRefresh || pending != nil || (prevHadThermo && !nowHasThermo &&
+		(snap.EffectiveDownKbps != a.appliedDownKbps || snap.EffectiveUpKbps != a.appliedUpKbps))
+	scope, prevIface := a.appliedScope, a.appliedIface
 	a.mu.Unlock()
 
-	if shouldApply {
-		_ = a.applyArbitratedState(snap, false, false)
+	if !scopeKnown || !shouldApply {
+		return snap
 	}
+	var err error
+	iface := snap.HotspotIface
+	if iface == "" {
+		if prevIface == "" || hotspotExplicitlyInactive(dir) {
+			return snap
+		}
+		// 检测文件暂时缺失不能证明原队列已解除。等同一接口恢复后才重试。
+		iface = prevIface
+		err = errors.New("热点接口暂时不可用")
+	} else {
+		err = a.applyArbitratedState(snap, force, false)
+		if err == nil && dir != "" && snap.ApplyTotal != a.applyTotal.Load() {
+			_, err = a.inspectApplied(iface)
+		}
+	}
+	a.mu.Lock()
+	a.thermoPending = nil
+	if err != nil {
+		a.thermoPending = &thermoRetry{iface: iface, scope: scope, cause: err.Error()}
+	} else {
+		a.thermoNeedRefresh = false
+		if pending != nil && a.thermoRecovering {
+			// 重试成功后，从本步实际生效的时刻起等待下一轮。
+			a.thermoRecoveryAt = now
+		}
+	}
+	a.thermoReceiptLocked(&snap)
+	a.thermoReceiptLocked(&a.lastSnap)
+	a.mu.Unlock()
 	return snap
 }
 
@@ -690,11 +812,9 @@ func (a *RootShaperArbiter) ResetForHotspotOff(now time.Time) {
 	release := a.beginUpdate()
 	defer release()
 	a.mu.Lock()
-	a.thermoStage2Active = false
-	a.thermoRecovering = false
-	a.thermoRecoveryRound = 0
-	a.thermoCurDown = 0
-	a.thermoCurUp = 0
+	a.clearThermoLocked()
+	a.thermoSuppressed = false
+	a.thermoNeedRefresh = false
 	a.autorateExplicit = false
 	a.autorateActive = false
 	a.autorateDown = 0
@@ -724,6 +844,7 @@ func (a *RootShaperArbiter) Snapshot() ArbiterSnapshot {
 	a.syncPassiveInputsLocked()
 	snap := a.recomputeLocked(time.Now(), "")
 	cp := snap
+	cp.rootScope = a.appliedScope
 	cp.ThrottleSources = append([]string(nil), snap.ThrottleSources...)
 	if cp.ThrottleSources == nil {
 		cp.ThrottleSources = []string{}
@@ -732,13 +853,13 @@ func (a *RootShaperArbiter) Snapshot() ArbiterSnapshot {
 	return cp
 }
 
-// EffectiveRateKbps 返回当前仲裁生效的根类 1:1 上限 (kbps, 0 表示该方向未限速)。
+// EffectiveRateKbps 返回主口和 IFB 实际分得的根类 1:1 上限 (kbps, 0 表示该方向未限速)。
 func (a *RootShaperArbiter) EffectiveRateKbps() (downKbps, upKbps int) {
 	if a == nil {
 		return 0, 0
 	}
 	snap := a.Snapshot()
-	return snap.EffectiveDownKbps, snap.EffectiveUpKbps
+	return snap.rootScope.primaryRate(snap.EffectiveDownKbps), snap.EffectiveUpKbps
 }
 
 // IsThermoRecovering 纯内存零 IO 查询当前仲裁器是否处于温控降温爬坡恢复期。
@@ -768,11 +889,15 @@ func (a *RootShaperArbiter) ReplayAfterRestoreErr(now time.Time, iface string) (
 	defer release()
 	a.mu.Lock()
 	a.syncPassiveInputsLocked()
+	if a.thermoStage2Active {
+		a.thermoCurDown, a.thermoCurUp = a.computeThermoStage2TargetLocked()
+	}
 	prevActive := a.appliedActive
 	snap := a.recomputeLocked(now, iface)
 	a.mu.Unlock()
 
-	if snap.EffectiveDownKbps > 0 || snap.EffectiveUpKbps > 0 || prevActive {
+	if snap.EffectiveDownKbps > 0 || snap.EffectiveUpKbps > 0 || prevActive ||
+		a.srv != nil && shaperNeedsReset(a.srv.hncDir, iface) {
 		if err := a.applyArbitratedState(snap, true, false); err != nil {
 			return snap, err
 		}
@@ -868,9 +993,9 @@ func (a *RootShaperArbiter) applyArbitratedState(snap ArbiterSnapshot, force boo
 			snap.EffectiveUpKbps = 0
 			applyErr = nil
 		}
-		if applyErr != nil || deferred || prevDeferred {
+		if applyErr != nil || deferred || prevDeferred || scope.incomplete() {
 			state := actionStatusApplied
-			if deferred {
+			if deferred || scope.incomplete() {
 				state = actionStatusPartial
 			}
 			if applyErr != nil {
@@ -909,10 +1034,11 @@ func (a *RootShaperArbiter) applyArbitratedState(snap ArbiterSnapshot, force boo
 		return nil
 	}
 	// 根速率发生变更时通知 VectorExpress 动态重算同步 1:8010 与默认类 1:9999 保障带宽
+	primaryRate := scope.primaryRate(snap.EffectiveDownKbps)
 	if notifyFn != nil {
-		notifyFn(snap.EffectiveDownKbps, snap.EffectiveUpKbps)
+		notifyFn(primaryRate, snap.EffectiveUpKbps)
 	} else if a.srv != nil {
-		a.srv.notifyVectorExpressRootRateChanged(snap.EffectiveDownKbps, snap.EffectiveUpKbps)
+		a.srv.notifyVectorExpressRootRateChanged(primaryRate, snap.EffectiveUpKbps)
 	}
 	return nil
 }
@@ -979,8 +1105,26 @@ func executeRootShaperDataplane(hncDir, iface string, active bool, downKbps, upK
 	} else if needSetup {
 		args = []string{"global_shaper", iface, "on", down, up}
 	}
+	var scope rootShaperScope
 	if len(receipt) > 0 && receipt[0] != nil {
-		*receipt[0] = captureShaperScope(hncDir, iface, 0, downKbps, upKbps)
+		scope = captureShaperScope(hncDir, iface, 0, downKbps, upKbps)
+		h := getDPTierHooks()
+		idx, _ := h.ifaceIndex(iface)
+		if idx > 0 {
+			ports, e := shaperPorts(h, hncDir, iface, idx, downKbps)
+			if e != nil {
+				return e
+			}
+			scope.ports = ports
+			scope.ports[0].down = scope.down
+			for i := 1; i < len(ports); i++ {
+				p := &ports[i]
+				if owned := h.ownedRoot(hncDir, p.name, p.idx); owned || p.kbps > 0 || shaperResetMarker(hncDir, p.name, p.idx) || shaperParticipated(hncDir, p.name, p.idx) {
+					p.down = rootShaperSide{p.idx, owned}
+				}
+			}
+		}
+		*receipt[0] = scope
 	}
 	rc, out := runBin(hncDir, "tc_manager.sh", args...)
 	hasReceipt := func(want string) bool {
@@ -994,6 +1138,25 @@ func executeRootShaperDataplane(hncDir, iface string, active bool, downKbps, upK
 	if rc != 0 && hasReceipt("GLOBAL_SHAPER=rollback_failed") {
 		return errors.Join(errHTBIncompleteRollback, fmt.Errorf("%s rc=%d: %s", args[0], rc, strings.TrimSpace(out)))
 	}
+	if rc == 8 && hasReceipt("GLOBAL_SHAPER=partial") && len(scope.ports) > 1 {
+		for i := 0; i < len(scope.ports); i++ {
+			p := &scope.ports[i]
+			suffix := fmt.Sprintf(" %s %d", p.name, p.idx)
+			if p.kbps > 0 && hasReceipt("GLOBAL_SHAPER_MISSING=down"+suffix) {
+				p.down = rootShaperSide{}
+			}
+			if upKbps > 0 && hasReceipt("GLOBAL_SHAPER_MISSING=up"+suffix) {
+				p.missingUp = true
+			}
+		}
+		if scope.incomplete() {
+			noteShaperState(hncDir, iface, "tc_shell", actionStatusPartial, downKbps, upKbps)
+			if hasReceipt("GLOBAL_SHAPER=down_only") {
+				return errRootUploadDeferred
+			}
+			return nil
+		}
+	}
 	if rc == 8 && downKbps > 0 && upKbps > 0 && hasReceipt("GLOBAL_SHAPER=down_only") {
 		noteShaperState(hncDir, iface, "tc_shell", actionStatusPartial, downKbps, 0)
 		return errRootUploadDeferred
@@ -1001,11 +1164,25 @@ func executeRootShaperDataplane(hncDir, iface string, active bool, downKbps, upK
 	if rc != 0 {
 		return fmt.Errorf("%s rc=%d: %s", args[0], rc, strings.TrimSpace(out))
 	}
+	if len(receipt) > 0 && receipt[0] != nil {
+		want := "GLOBAL_SHAPER=off"
+		if active {
+			want = "GLOBAL_SHAPER=on down=" + down + " up=" + up
+		}
+		receipt[0].scriptVerified = hasReceipt(want)
+		// 首次全量设置可由脚本创建 IFB。只补记原先不存在的编号，保留已有代次供读回比对。
+		if upKbps > 0 && receipt[0].up.idx < 0 {
+			h := getDPTierHooks()
+			if idx, err := h.ifaceIndex("ifb0"); err == nil && idx > 0 {
+				receipt[0].up = rootShaperSide{idx: idx, owned: h.ownedRoot(hncDir, "ifb0", idx)}
+			}
+		}
+	}
 	noteShaperState(hncDir, iface, "tc_shell", actionStatusApplied, downKbps, upKbps)
 	return nil
 }
 
-// 借用已有恢复轮询，只有确实欠一个上传目标时才读能力；无新进程和常驻定时器。
+// 复用恢复轮询。温控失败重新采样评估，活动整形只在拓扑或可用方向变化后重放。
 func (s *server) retryDeferredRoot(now time.Time) {
 	v, ok := rootShaperArbiterRegistry.Load(s)
 	if !ok {
@@ -1013,22 +1190,38 @@ func (s *server) retryDeferredRoot(now time.Time) {
 	}
 	a := v.(*RootShaperArbiter)
 	a.mu.Lock()
-	pending := a.upDeferred
+	pending, active, scope, prior := a.upDeferred, a.appliedActive, a.appliedScope, a.appliedIface
+	upload := a.appliedUpKbps > 0
+	retry := a.thermoPending
 	a.mu.Unlock()
-	if !pending || cleanupRulesSuppressed(s.hncDir) {
+	if (retry == nil && !pending && (!active || len(scope.ports) == 0)) || cleanupRulesSuppressedAt(s.hncDir, now) {
 		return
 	}
 	last := a.lastRecoveryUnix.Load()
 	if (last > 0 && now.Unix() >= last && now.Unix()-last < 60) || !a.lastRecoveryUnix.CompareAndSwap(last, now.Unix()) {
 		return
 	}
-	if !systemSupportsIFB(s.hncDir) || !s.actionMu.TryLock() {
+	if !s.actionMu.TryLock() {
 		return
 	}
 	defer s.actionMu.Unlock()
+	if retry != nil {
+		same, _ := retry.current(s.hncDir)
+		if v, ok := v6Registry.Load(s); ok && same {
+			v.(*v6ServerState).thermo.patrol(now, retry)
+		}
+		return
+	}
 	if iface := globalShaperIface(s.hncDir); iface != "" {
+		h := getDPTierHooks()
+		if iface == prior && !scope.incomplete() && (!pending || !systemSupportsIFB(s.hncDir)) && scope.matchesTopology(h, s.hncDir, iface) {
+			// 热点口不变时，IFB 换代或任一上行入口丢失也需要重放。
+			if !upload || checkShaperIngress(h, scope.ports, scope.up.idx) == nil {
+				return
+			}
+		}
 		if _, err := a.ReplayAfterRestoreErr(now, iface); err != nil {
-			log.Printf("全局上传恢复仍未完成: %v", err)
+			log.Printf("全局整形重放未完成: %v", err)
 		}
 	}
 }

@@ -1,33 +1,56 @@
 // rollback.go — v5.29 T3: 升级自动回滚的界面侧(只读转出 + ack)。
 //
-// 数据来源(全由 bin/hnc_rollback.sh 写, 原子 tmp+rename):
+// 数据来源（由 ./bin/hnc_rollback.sh 写入回执，HTTPD 写入已读标识）：
 //
-//	data/rollback.json  {"from","to","reason","at","action"} — 回滚已发生
+//	data/rollback.json  {"from","to","reason","at","action","record_id"} — 回滚已发生
 //	                    from = 启动失败的新版, to = 退回到的上一版(versionCode);
 //	                    action = rolled_back / recorded_only / no_snapshot
-//	data/rollback.ack   用户点过「知道了」(横幅消失)
+//	data/rollback.ack   已确认的 record_id，与当前回执一致才隐藏横幅。
 //
 // 判定逻辑不在本文件: 触发条件(连续 6 次 / 崩溃 ≥ 5)在 hnc_rollback.sh,
 // 本文件只读取回执。存在记录不一定已完成回退，运行版本和配置分别核对。
 package main
 
 import (
-	"encoding/json"
+	"crypto/sha256"
+	"encoding/json/v2"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 )
 
 // rollbackJSON hnc_rollback.sh 写的文件结构(字段名与 shell printf 一致)。
 type rollbackJSON struct {
-	From   string `json:"from"`
-	To     string `json:"to"`
-	Reason string `json:"reason"`
-	At     int64  `json:"at"`
-	Action string `json:"action"`
+	RecordID string `json:"record_id,omitempty"`
+	From     string `json:"from"`
+	To       string `json:"to"`
+	Reason   string `json:"reason"`
+	At       int64  `json:"at"`
+	Action   string `json:"action"`
+}
+
+var rollbackIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
+
+// 旧脚本的回执缺少独立编号，用原件摘要给同一条记录提供稳定标识。
+// 空文件无法证明曾确认哪一条，重新确认后即可迁移到带编号的格式。
+func parseRollbackRecord(b []byte) (rollbackJSON, bool) {
+	var r rollbackJSON
+	if len(b) > 64<<10 || json.Unmarshal(b, &r) != nil || r.From == "" {
+		return r, false
+	}
+	if r.RecordID == "" {
+		r.RecordID = fmt.Sprintf("legacy-%x", sha256.Sum256(b))
+	}
+	return r, rollbackIDPattern.MatchString(r.RecordID)
+}
+
+func (r rollbackJSON) acknowledged(b []byte) bool {
+	return strings.TrimSuffix(string(b), "\n") == r.RecordID
 }
 
 func (r rollbackJSON) validTarget() bool {
@@ -62,8 +85,9 @@ func isStaleRollbackRecord(runtimeVer, from, to string) bool {
 }
 
 // rollbackOut /api/health 的 rollback 段。rolled=false 且无文件时整个为
-// nil(前端不显示)。acknowledged = data/rollback.ack 存在。
+// nil(前端不显示)。已读须与本次回执编号相符。
 type rollbackOut struct {
+	RecordID     string `json:"record_id"`
 	Rolled       bool   `json:"rolled"`
 	From         string `json:"from,omitempty"`
 	To           string `json:"to,omitempty"`
@@ -84,8 +108,8 @@ func (s *server) rollbackStatus() *rollbackOut {
 	if err != nil {
 		return nil
 	}
-	var r rollbackJSON
-	if json.Unmarshal(b, &r) != nil || r.From == "" {
+	r, ok := parseRollbackRecord(b)
+	if !ok {
 		return nil
 	}
 	rvBytes, _ := readStatusFile(filepath.Join(data, "runtime_version"), 256)
@@ -94,6 +118,7 @@ func (s *server) rollbackStatus() *rollbackOut {
 		return nil
 	}
 	out := &rollbackOut{
+		RecordID: r.RecordID,
 		Rolled:   true,
 		From:     r.From,
 		To:       r.To,
@@ -103,8 +128,8 @@ func (s *server) rollbackStatus() *rollbackOut {
 		At:       r.At,
 		Action:   r.Action,
 	}
-	if _, err := os.Stat(filepath.Join(data, "rollback.ack")); err == nil {
-		out.Acknowledged = true
+	if ack, err := readStatusFile(filepath.Join(data, "rollback.ack"), 256); err == nil {
+		out.Acknowledged = r.acknowledged(ack)
 	}
 	if r.Action == "rolled_back" && r.validTarget() && rv != r.From {
 		pin, err := readStatusFile(filepath.Join(data, "rollback.pinned"), 256)
@@ -163,21 +188,47 @@ func vcName(code string) string {
 	return name
 }
 
-// apiRollbackAck 横幅「知道了」: 写 data/rollback.ack(空文件, 存在即语义)。
-// 走鉴权(不在 isPublicPath); POST / 空 body 均可。
+// 只确认用户实际看到的记录。脚本发布新回执不依赖 HTTPD，故写后还要复核。
 func (s *server) apiRollbackAck(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "POST only"})
 		return
 	}
-	ack := filepath.Join(s.hncDir, "data", "rollback.ack")
-	if _, err := os.Stat(ack); err != nil {
-		if err := os.WriteFile(ack, nil, 0o600); err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "write failed"})
-			return
-		}
+	var req struct {
+		RecordID string `json:"record_id"`
 	}
-	writeJSON(w, http.StatusOK, map[string]interface{}{"acknowledged": true})
+	b, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1024))
+	if err != nil || json.Unmarshal(b, &req, json.RejectUnknownMembers(true)) != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "回退确认参数无效，请刷新后重试"})
+		return
+	}
+	ok, err := s.confirmRollback(req.RecordID)
+	switch {
+	case err != nil:
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "无法保存回退确认"})
+	case !ok:
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "回退记录已变化，请刷新后确认"})
+	default:
+		writeJSON(w, http.StatusOK, map[string]any{"acknowledged": true, "record_id": req.RecordID})
+	}
+}
+
+func (s *server) confirmRollback(id string) (bool, error) {
+	s.rollbackAckMu.Lock()
+	defer s.rollbackAckMu.Unlock()
+	current := s.rollbackStatus()
+	if current == nil || current.RecordID != id {
+		return false, nil
+	}
+	if current.Acknowledged {
+		return true, nil
+	}
+	ack := filepath.Join(s.hncDir, "data", "rollback.ack")
+	if err := writeFileAtomicWithPerm(ack, []byte(id+"\n"), 0600); err != nil {
+		return false, err
+	}
+	current = s.rollbackStatus()
+	return current != nil && current.RecordID == id && current.Acknowledged, nil
 }
 
 // scRollbackItem 自检「升级状态」行(rollback.go 顶部注释同源)。
@@ -189,8 +240,8 @@ func scRollbackItem(c *scCtx) scItem {
 		it.Detail = "没有回滚记录"
 		return it
 	}
-	var r rollbackJSON
-	if err != nil || len(b) > 64<<10 || json.Unmarshal(b, &r) != nil || r.From == "" {
+	r, ok := parseRollbackRecord(b)
+	if err != nil || !ok {
 		it.Status, it.Value = scWarn, "回滚结果未确认"
 		it.Detail = "回滚记录无法读取或不完整，请核对当前运行版本和配置。"
 		return it
@@ -227,7 +278,7 @@ func scRollbackItem(c *scCtx) scItem {
 		}
 		it.Detail += r.configNote()
 	}
-	if _, err := os.Stat(c.hnc("data", "rollback.ack")); err == nil {
+	if ack, err := c.env.ReadFile(c.hnc("data", "rollback.ack")); err == nil && r.acknowledged(ack) {
 		if r.Action == "no_snapshot" || r.Action == "recorded_only" || (r.Action == "rolled_back" && r.validTarget() && rv != r.From) {
 			it.Status = scOK
 		}

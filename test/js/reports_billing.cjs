@@ -57,6 +57,11 @@ async function thresholds(browser) {
     assert.match(r.alarms,/卡2 80% 接近套餐上限/);
     assert.deepEqual(r.bars,['pbar','pbar warn']);
 
+    r = await refresh(sim(16 * 2**20,50,32 * 2**20),sim(0,0,30.25 * 2**30));
+    console.log('小数套餐',r.details);
+    assert.match(r.details[0],/16\.0 MB \/ 32\.0 MB.*50% · 剩余 16\.0 MB/);
+    assert.match(r.details[1],/0 B \/ 30\.25 GB/);
+
     r = await refresh(sim(undefined,120),sim(0,null,0));
     assert.match(r.details[0],/本期用量暂不可用/);
     assert.doesNotMatch(r.details[0],/已用|0 B|剩余|已超出/);

@@ -13,7 +13,8 @@ import (
 func countAt630(t *testing.T, f *ctlFixture, at time.Time, rx, tx int64) {
 	t.Helper()
 	p := filepath.Join(f.dir, "data", "devices.json")
-	writeFileT(t, p, fmt.Sprintf(`{"%s":{"ip":"192.168.43.10","online":true,"last_seen":%d,"rx_bytes":%d,"tx_bytes":%d}}`, tMAC, at.Unix(), rx, tx))
+	// 夹具确认两方向均来自同一 IPv4 链，复位后当前值有明确来源。
+	writeFileT(t, p, fmt.Sprintf(`{"%s":{"ip":"192.168.43.10","online":true,"last_seen":%d,"rx_bytes":%d,"tx_bytes":%d,"stats_families":[%d,%d,0,0]}}`, tMAC, at.Unix(), rx, tx, rx, tx))
 	if err := os.Chtimes(p, at, at); err != nil {
 		t.Fatal(err)
 	}

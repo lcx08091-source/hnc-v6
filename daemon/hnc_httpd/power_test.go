@@ -228,7 +228,7 @@ func TestCountOnlineClients(t *testing.T) {
 		"aa:aa:aa:aa:aa:04": map[string]interface{}{"last_seen": 0.0},
 		"bad":               "x",
 	}
-	if n := countOnlineClients(devs, now, 90); n != 2 {
+	if n := countOnlineClients(devs, int64(now), 90, true, deviceListingScope{}); n != 2 {
 		t.Errorf("online=%d want 2", n)
 	}
 }
@@ -589,8 +589,8 @@ func TestTakePowerSample(t *testing.T) {
 		"/proc/100/status":             "Name:\thnc_httpd\nVmRSS:\t  25000 kB\n",
 		"/proc/100/task/100/schedstat": "1 2 30\n",
 		"/proc/100/task/101/schedstat": "1 2 12\n",
-		"/proc/200/stat":               statLine(200, 1, "sh", 20, 10, 400, 300, 600),
-		"/proc/200/cmdline":            "sh\x00/data/local/hnc/bin/watchdog.sh",
+		"/proc/200/stat":               statLine(200, 1, "hnc_watchdog", 20, 10, 400, 300, 600),
+		"/proc/200/cmdline":            "/data/local/hnc/bin/hnc_watchdog\x00",
 		"/proc/200/status":             "VmRSS:\t 1500 kB\n",
 		"/proc/201/stat":               statLine(201, 200, "sh", 5, 5, 0, 0, 700), // 存活子进程(如 v6_sync.sh)
 		"/proc/201/cmdline":            "sh\x00/data/local/hnc/bin/v6_sync.sh",

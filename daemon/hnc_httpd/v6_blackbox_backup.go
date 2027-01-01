@@ -65,9 +65,10 @@ const (
 	BlackboxDimUpstreamJitter  = "upstream_jitter"
 
 	// /api/backup 整机备份参数
-	v6BackupSchemaVersion = "hnc.backup.v6"
-	v6BackupMaxBodyBytes  = int64(4 << 20) // 4 MiB 上限
-	v6BackupMaxSingleFile = 512 << 10      // 单个 JSON 配置文件 <= 512 KiB
+	v6BackupSchemaVersion  = "hnc.backup.v6"
+	v6BackupMaxBodyBytes   = int64(4 << 20) // 普通配置和清单的总预算
+	v6BackupMaxSingleFile  = 512 << 10      // 普通配置默认上限
+	v6BackupMaxBundleBytes = v6BackupMaxBodyBytes + startupFileMaxBytes + protoStoreMaxBytes
 )
 
 // ── 1. 200ms 纯内存环形卡顿黑匣子 JitterBlackbox ───────────────────────────
@@ -1301,20 +1302,17 @@ func (s *server) StartBlackboxFlightLoop(stop <-chan struct{}) {
 	for {
 		actCh, act := s.currentBlackboxActivity()
 		now := time.Now()
-		capturing := s.isBlackboxCaptureActive(now)
 
 		var (
 			target time.Duration
 			mode   blackboxLoopMode
 		)
 		switch {
-		case capturing:
-			target = s.effectiveBlackboxActiveDur()
-			mode = blackboxModeActive
-		case act.Known && (!act.HotspotActive || act.ClientsOnline <= 0):
+		case isBlackboxIdleActivity(act):
+			// 录制器独立等来源或记录本机握手，黑匣子等客户加入再恢复。
 			target = 0
 			mode = blackboxModeSleeping
-		case s.hasRecentBlackboxActivity(now):
+		case s.isBlackboxCaptureActive(now) || s.hasRecentBlackboxActivity(now):
 			target = s.effectiveBlackboxActiveDur()
 			mode = blackboxModeActive
 		default:
@@ -1340,8 +1338,7 @@ func (s *server) StartBlackboxFlightLoop(stop <-chan struct{}) {
 			if mode != blackboxModeActive {
 				wakeNow := time.Now()
 				_, wakeAct := s.currentBlackboxActivity()
-				activeReady := !(wakeAct.Known && (!wakeAct.HotspotActive || wakeAct.ClientsOnline <= 0)) && s.hasRecentBlackboxActivity(wakeNow)
-				if activeReady || s.isBlackboxCaptureActive(wakeNow) {
+				if !isBlackboxIdleActivity(wakeAct) && (s.hasRecentBlackboxActivity(wakeNow) || s.isBlackboxCaptureActive(wakeNow)) {
 					s.sampleBlackbox(wakeNow, false)
 				}
 			}
@@ -1557,6 +1554,7 @@ func sanitizeBackupRulesJSON(canon []byte) ([]byte, error) {
 	if err := dec.Decode(&root); err != nil || root == nil {
 		return canon, nil
 	}
+	normalizeLegacyAppQoS(root)
 	stripBackupSensitiveKeys(root)
 	reEncoded, err := json.Marshal(root)
 	if err != nil {
@@ -1565,14 +1563,58 @@ func sanitizeBackupRulesJSON(canon []byte) ([]byte, error) {
 	return canonicalCompactJSON(reEncoded)
 }
 
-// canonicalCompactJSON 对任意合法 JSON 字节做紧凑规范化(排序键 + 去空白), 确保跨平台 SHA256 完全确定性一致。
+// 导出、校验、恢复及离线回滚使用同一份按文件类型划分的容量表。
+// 两个学习模型可各自占满引擎的 4 MiB，不扩大其他配置及其读者的预算。
+func backupFileLimit(name string) int64 {
+	if current, ok := v6BackupLegacyKeyMap[name]; ok {
+		name = current
+	}
+	switch name {
+	case "self_policy.json":
+		return studioPolicyLimit
+	case "dpi_experiment.json":
+		return fgExperimentLimit
+	case "startup_fp.json":
+		return startupFileMaxBytes
+	case "dpi_fp_prototypes.json":
+		return protoStoreMaxBytes
+	case "app_limits.json":
+		return appLimitConfigMaxBytes
+	case "webui_access.json":
+		return webuiACLMaxBytes
+	case "vector_express.json":
+		return expressConfigLimit
+	case "update_leash.json":
+		return leashConfigLimit
+	case backupLocalCtlState:
+		return v6BackupMaxBodyBytes
+	default:
+		return v6BackupMaxSingleFile
+	}
+}
+
+// 旧版与新版模型键同时出现时，只为实际恢复的那份预留额外空间。
+func backupBundleFits(files map[string]json.RawMessage, total int64) bool {
+	proto := files["dpi_fp_prototypes.json"]
+	if proto == nil {
+		proto = files["fp_prototypes.json"]
+	}
+	return total <= v6BackupMaxBundleBytes && total-int64(len(files["startup_fp.json"]))-int64(len(proto)) <= v6BackupMaxBodyBytes
+}
+
 func canonicalCompactJSON(raw []byte) ([]byte, error) {
+	return canonicalBackupFile("", raw)
+}
+
+// 排序键、去空白，保留数字拼法。转义可能使规范化后的输出比原件更大。
+func canonicalBackupFile(name string, raw []byte) ([]byte, error) {
+	limit := backupFileLimit(name)
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
 		return nil, errors.New("empty json content")
 	}
-	if len(trimmed) > v6BackupMaxSingleFile {
-		return nil, fmt.Errorf("json file exceeds %d bytes cap", v6BackupMaxSingleFile)
+	if int64(len(raw)) > limit {
+		return nil, fmt.Errorf("json file exceeds %d bytes cap", limit)
 	}
 	if !jsontext.Value(trimmed).IsValid() {
 		return nil, errors.New("invalid json or duplicate field in backup")
@@ -1587,7 +1629,11 @@ func canonicalCompactJSON(raw []byte) ([]byte, error) {
 	if err := dec.Decode(&extra); err != io.EOF {
 		return nil, errors.New("trailing garbage after json value")
 	}
-	return json.Marshal(val)
+	canon, err := json.Marshal(val)
+	if err == nil && int64(len(canon)) > limit {
+		return nil, fmt.Errorf("canonical json exceeds %d bytes cap", limit)
+	}
+	return canon, err
 }
 
 func computeBackupManifestSHA256(canonFiles map[string][]byte) (string, map[string]string) {
@@ -1609,20 +1655,6 @@ func computeBackupManifestSHA256(canonFiles map[string][]byte) (string, map[stri
 		h.Write([]byte{'\n'})
 	}
 	return hex.EncodeToString(h.Sum(nil)), perFile
-}
-
-func backupCollectionLen(v any) (int, bool) {
-	if v == nil {
-		return 0, true
-	}
-	switch c := v.(type) {
-	case []any:
-		return len(c), true
-	case map[string]any:
-		return len(c), true
-	default:
-		return 0, false
-	}
 }
 
 var v6BackupSysNetRoot = "/sys/class/net"
@@ -1772,75 +1804,14 @@ func validateBackupFileSemanticsWithDir(hncDir, name string, canon []byte) error
 		return fmt.Errorf("%s: root must be a JSON object", name)
 	}
 
+	var decodeErr error
 	switch name {
-	case billingPhone:
-		if _, _, err := decodePhoneConfig(canon); err != nil {
-			return fmt.Errorf("phone_usage_config.json: %w", err)
-		}
-	case "alerts_config.json":
-		_, _, err := alert.DecodeConfig(canon)
-		return err
-	case "notifications.json":
-		if _, err := notify.DecodeConfig(canon); err != nil {
-			return fmt.Errorf("notifications.json: %w", err)
-		}
 	case "rules.json":
-		if !validRuleContainers(rootObj) {
-			return errors.New("rules.json: invalid devices or access lists")
-		}
-		for _, key := range []string{"quic_block", "whitelist_mode"} {
-			if v, has := rootObj[key]; has {
-				if _, ok := v.(bool); !ok {
-					return fmt.Errorf("rules.json: invalid %s", key)
-				}
-			}
-		}
-		if rootObj["whitelist_mode"] == true && len(whitelistMembers(rootObj)) == 0 {
-			return errEmptyWhitelist
-		}
-		if day, ok := rootObj["billing_day"]; ok && checkedBillingDay(day, 31) == 0 {
-			return errors.New("rules.json: invalid billing_day")
-		}
-		if devs, ok := rootObj["devices"]; ok && devs != nil {
-			dm, ok := devs.(map[string]any)
-			if !ok {
-				return errors.New("rules.json: devices must be an object")
-			}
-			for mac, entry := range dm {
-				normMAC := strings.ToLower(strings.TrimSpace(mac))
-				if !macRE.MatchString(normMAC) {
-					return fmt.Errorf("rules.json: invalid device mac %q", mac)
-				}
-				d, ok := entry.(map[string]any)
-				if !ok {
-					return fmt.Errorf("rules.json: device %q value must be an object", mac)
-				}
-				if err := validateBackupDevice(hncDir, normMAC, d); err != nil {
-					return fmt.Errorf("rules.json: %s: %w", normMAC, err)
-				}
-			}
-		}
-		for _, listKey := range []string{"blacklist", "whitelist"} {
-			if rawList, ok := rootObj[listKey]; ok && rawList != nil {
-				arr, ok := rawList.([]any)
-				if !ok {
-					return fmt.Errorf("rules.json: %s must be an array", listKey)
-				}
-				for _, item := range arr {
-					s, ok := item.(string)
-					normMAC := strings.ToLower(strings.TrimSpace(s))
-					if !ok || !macRE.MatchString(normMAC) {
-						return fmt.Errorf("rules.json: invalid mac in %s", listKey)
-					}
-					if protectedSpecialMACs[normMAC] {
-						return fmt.Errorf("rules.json: protected special mac %q forbidden in %s", s, listKey)
-					}
-					if listKey == "blacklist" && isBackupProtectedHostMAC(hncDir, normMAC) {
-						return fmt.Errorf("rules.json: protected host mac %q forbidden in blacklist", s)
-					}
-				}
-			}
-		}
+		return validateBackupRules(hncDir, rootObj)
+	case "leakguard_config.json":
+		return validateBackupLeakGuard(canon, rootObj)
+	case "self_firewall.json":
+		return validateBackupSelfFirewall(hncDir, canon)
 	case "limit_policies.json":
 		policies, err := decodePolicyFile(canon)
 		if err != nil {
@@ -1852,12 +1823,16 @@ func validateBackupFileSemanticsWithDir(hncDir, name string, canon []byte) error
 			}
 		}
 	case "device_names.json":
-		for mac, val := range rootObj {
+		// 运行时会将 MAC 统一成小写。原始键不同的两条备注也可能指向同一设备。
+		names, err := decodeDeviceNames(canon)
+		if err != nil {
+			return fmt.Errorf("%s: %w", name, err)
+		}
+		for mac := range rootObj {
 			if !macRE.MatchString(strings.ToLower(strings.TrimSpace(mac))) {
 				return fmt.Errorf("device_names.json: invalid mac key %q", mac)
 			}
-			s, ok := val.(string)
-			if !ok || len([]rune(s)) > 64 {
+			if len([]rune(names[normalizeMAC(mac)])) > 64 {
 				return fmt.Errorf("device_names.json: invalid alias for %q", mac)
 			}
 		}
@@ -1866,97 +1841,178 @@ func validateBackupFileSemanticsWithDir(hncDir, name string, canon []byte) error
 		if err != nil {
 			return fmt.Errorf("app_limits.json: %w", err)
 		}
+		if err := checkAppLimitCapacity(af); err != nil {
+			return fmt.Errorf("app_limits.json: %w", err)
+		}
 		for _, it := range af.Items {
 			if it.MAC != strings.TrimSpace(it.MAC) || it.DownMbps > 0 && isBackupProtectedHostMAC(hncDir, canonMAC(it.MAC)) {
 				return fmt.Errorf("app_limits.json: invalid item (%s, %s, %v)", it.MAC, it.AppID, it.DownMbps)
 			}
 		}
+
+	// 以下四种配置沿用解码器原始错误。
+	case "autorate.json":
+		_, err := decodeBackupAutorate(canon)
+		return err
+	case "alerts_config.json":
+		_, _, err := alert.DecodeConfig(canon)
+		return err
+	case "mac_aliases.json":
+		_, _, err := decodeAliasTable(canon)
+		return err
+	case "dpi_user_rules.json":
+		_, err := decodeDPIUserRules(canon)
+		return err
+
+	// 其余解码错误统一附带映射后的配置名。
+	case billingPhone:
+		_, _, decodeErr = decodePhoneConfig(canon)
+	case "notifications.json":
+		_, decodeErr = notify.DecodeConfig(canon)
+	case "thermo_cruise.json":
+		_, decodeErr = decodeThermoConfig(canon, defaultThermoCruiseConfig(), true)
+	case "update_leash.json":
+		if len(canon) > leashConfigLimit {
+			return errors.New("update_leash.json 超过更新限速配置上限")
+		}
+		_, decodeErr = parseLeashPatch(canon, true)
+	case "vector_express.json":
+		if len(canon) > expressConfigLimit {
+			return errors.New("vector_express.json 超过护航配置上限")
+		}
+		_, decodeErr = parseExpressPatch(canon, true)
 	case "conn_blocks.json":
-		if _, err := decodeConnBlocks(canon); err != nil {
-			return fmt.Errorf("conn_blocks.json: %w", err)
-		}
+		_, decodeErr = decodeConnBlocks(canon)
 	case "app_controls.json":
-		if _, err := decodeAppControls(canon); err != nil {
-			return fmt.Errorf("app_controls.json: %w", err)
-		}
+		_, decodeErr = decodeAppControls(canon)
 	case "encdns.json":
-		if _, err := decodeEncdns(canon); err != nil {
-			return fmt.Errorf("encdns.json: %w", err)
-		}
+		_, decodeErr = decodeEncdns(canon)
 	case "webui_access.json":
-		if _, err := decodeWebUIACL(canon); err != nil {
-			return fmt.Errorf("webui_access.json: %w", err)
+		_, decodeErr = decodeWebUIACL(canon)
+	case "device_ident_override.json":
+		_, decodeErr = decodeIdentOverrides(canon)
+	case "self_policy.json":
+		decodeErr = validateStudioPolicy(canon)
+	}
+	if decodeErr != nil {
+		return fmt.Errorf("%s: %w", name, decodeErr)
+	}
+	return nil
+}
+
+func validateBackupRules(hncDir string, root map[string]any) error {
+	if !validRuleContainers(root) {
+		return errors.New("rules.json: invalid devices or access lists")
+	}
+	for _, key := range []string{"quic_block", "whitelist_mode"} {
+		v, has := root[key]
+		if _, ok := v.(bool); has && !ok {
+			return fmt.Errorf("rules.json: invalid %s", key)
 		}
-	case "leakguard_config.json":
-		scopes := []map[string]any{rootObj}
-		if cfgSub, ok := rootObj["config"].(map[string]any); ok && cfgSub != nil {
-			scopes = append(scopes, cfgSub)
+	}
+	if root["whitelist_mode"] == true && len(whitelistMembers(root)) == 0 {
+		return errEmptyWhitelist
+	}
+	if day, ok := root["billing_day"]; !validBillingDayKey(root) || ok && checkedBillingDay(day, 31) == 0 {
+		return errors.New("rules.json: invalid billing_day")
+	}
+
+	// validRuleContainers 已检查设备表、各设备对象和两份名单。旧版可缺少这些字段。
+	devices, _ := root["devices"].(map[string]any)
+	for mac, entry := range devices {
+		normMAC := strings.ToLower(strings.TrimSpace(mac))
+		if !macRE.MatchString(normMAC) {
+			return fmt.Errorf("rules.json: invalid device mac %q", mac)
 		}
-		for _, sc := range scopes {
-			if rawIR, exists := sc["ignore_rules"]; exists {
-				n, ok := backupCollectionLen(rawIR)
-				if !ok {
-					return errors.New("leakguard_config.json: ignore_rules must be an array or object")
-				}
-				if n > 256 {
-					return fmt.Errorf("leakguard_config.json: ignore_rules exceeds 256 limit (got %d)", n)
-				}
+		d, _ := entry.(map[string]any)
+		if err := validateBackupDevice(hncDir, normMAC, d); err != nil {
+			return fmt.Errorf("rules.json: %s: %w", normMAC, err)
+		}
+	}
+	for _, listKey := range []string{"blacklist", "whitelist"} {
+		arr, _ := root[listKey].([]any)
+		for _, item := range arr {
+			s, ok := item.(string)
+			normMAC := strings.ToLower(strings.TrimSpace(s))
+			if !ok || !macRE.MatchString(normMAC) {
+				return fmt.Errorf("rules.json: invalid mac in %s", listKey)
 			}
-			if rawUS, exists := sc["undo_stack"]; exists {
-				if rawUS != nil {
-					arr, ok := rawUS.([]any)
-					if !ok {
-						return errors.New("leakguard_config.json: undo_stack must be an array")
-					}
-					if len(arr) > 10 {
-						return fmt.Errorf("leakguard_config.json: undo_stack exceeds 10 limit (got %d)", len(arr))
-					}
-				}
+			if protectedSpecialMACs[normMAC] {
+				return fmt.Errorf("rules.json: protected special mac %q forbidden in %s", s, listKey)
+			}
+			if listKey == "blacklist" && isBackupProtectedHostMAC(hncDir, normMAC) {
+				return fmt.Errorf("rules.json: protected host mac %q forbidden in blacklist", s)
 			}
 		}
-	case "self_firewall.json":
-		sfDoc, err := decodeSelfFirewallConfig(canon)
+	}
+	return nil
+}
+
+func validateBackupLeakGuard(canon []byte, root map[string]any) error {
+	if err := validateLeakGuardState(canon, root); err != nil {
+		return fmt.Errorf("leakguard_config.json: %w", err)
+	}
+	// 兼容旧版嵌套配置，先检查根对象，再检查 config 中的同名集合。
+	cfg, _ := root["config"].(map[string]any)
+	for _, scope := range []map[string]any{root, cfg} {
+		var n int
+		switch rules := scope["ignore_rules"].(type) {
+		case nil:
+		case []any:
+			n = len(rules)
+		case map[string]any:
+			n = len(rules)
+		default:
+			return errors.New("leakguard_config.json: ignore_rules must be an array or object")
+		}
+		if n > 256 {
+			return fmt.Errorf("leakguard_config.json: ignore_rules exceeds 256 limit (got %d)", n)
+		}
+		if raw := scope["undo_stack"]; raw != nil {
+			arr, ok := raw.([]any)
+			if !ok {
+				return errors.New("leakguard_config.json: undo_stack must be an array")
+			}
+			if len(arr) > 10 {
+				return fmt.Errorf("leakguard_config.json: undo_stack exceeds 10 limit (got %d)", len(arr))
+			}
+		}
+	}
+	return nil
+}
+
+// 解码器已检查 UID 上限和模式。恢复时还要确认目标机的系统应用保护和归属。
+func validateBackupSelfFirewall(hncDir string, canon []byte) error {
+	sfDoc, err := decodeSelfFirewallConfig(canon)
+	if err != nil {
+		return fmt.Errorf("self_firewall.json: %w", err)
+	}
+	var pkgs *appPackageCatalog
+	if len(sfDoc.UIDRules) > 0 {
+		pkgs, err = readSelfFirewallPackages("", hncDir)
 		if err != nil {
 			return fmt.Errorf("self_firewall.json: %w", err)
 		}
-		var pkgs selfFirewallPackages
-		if len(sfDoc.UIDRules) > 0 {
-			pkgs, err = readSelfFirewallPackages("", hncDir)
-			if err != nil {
-				return fmt.Errorf("self_firewall.json: %w", err)
-			}
+	}
+	for _, r := range sfDoc.UIDRules {
+		if isProtectedSelfFirewallSystemUID(r.UID) {
+			return fmt.Errorf("self_firewall.json: forbidden or protected system uid %d (must be non-system app uid >= %d)", r.UID, selfFirewallMinAppUID)
 		}
-		for _, r := range sfDoc.UIDRules {
-			if r.UID < selfFirewallMinAppUID || r.UID > selfFirewallMaxAppUID || isProtectedSelfFirewallSystemUID(r.UID) {
-				return fmt.Errorf("self_firewall.json: forbidden or protected system uid %d (must be non-system app uid >= %d)", r.UID, selfFirewallMinAppUID)
-			}
-			pkg := strings.ToLower(strings.TrimSpace(r.Pkg))
-			if pkg != "" && !isValidAndroidPkgName(pkg) {
-				return fmt.Errorf("self_firewall.json: invalid package name %q", r.Pkg)
-			}
-			if isProtectedSelfFirewallPkg(pkg) {
-				return fmt.Errorf("self_firewall.json: protected package %q cannot be blocked", r.Pkg)
-			}
-			for _, resolvedPkg := range pkgs.byUID(r.UID) {
-				if isProtectedSelfFirewallPkg(resolvedPkg) {
-					return fmt.Errorf("self_firewall.json: uid %d belongs to protected package %q", r.UID, resolvedPkg)
-				}
-			}
-			mode := strings.ToLower(strings.TrimSpace(r.Mode))
-			if mode == "" || !isValidSelfFirewallMode(mode) {
-				return fmt.Errorf("self_firewall.json: invalid mode %q for uid %d", r.Mode, r.UID)
-			}
-			if len(r.BlockTargets) > 0 {
-				if _, err := normalizeSelfBlockTargetsList(r.BlockTargets); err != nil {
-					return fmt.Errorf("self_firewall.json: invalid block_targets for uid %d: %w", r.UID, err)
-				}
-			}
+		pkg := strings.TrimSpace(r.Pkg)
+		if pkg != "" && !isValidAndroidPkgName(pkg) {
+			return fmt.Errorf("self_firewall.json: invalid package name %q", r.Pkg)
 		}
-		for _, rawDom := range sfDoc.BlockedDomains {
-			nd, _ := normalizeSelfDNSBlockDomain(rawDom)
-			if dec := evaluateLeakBlockDomainGuard("", nd); dec.Level == leakGuardLevelHardBlock {
-				return fmt.Errorf("self_firewall.json: core public domain %q cannot be blocked (%s)", nd, dec.Vendor)
-			}
+		if _, _, err := pkgs.firewallOwner(r.UID, pkg, r.Packages, true); err != nil {
+			return fmt.Errorf("self_firewall.json: %w", err)
+		}
+		if _, err := normalizeSelfBlockTargetsList(r.BlockTargets); err != nil {
+			return fmt.Errorf("self_firewall.json: invalid block_targets for uid %d: %w", r.UID, err)
+		}
+	}
+	for _, rawDom := range sfDoc.BlockedDomains {
+		nd, _ := normalizeSelfDNSBlockDomain(rawDom)
+		if dec := evaluateLeakBlockDomainGuard("", nd); dec.Level == leakGuardLevelHardBlock {
+			return fmt.Errorf("self_firewall.json: core public domain %q cannot be blocked (%s)", nd, dec.Vendor)
 		}
 	}
 	return nil
@@ -1994,14 +2050,21 @@ func ExportBackupBundle(hncDir string) (V6BackupBundle, error) {
 	canonMap := make(map[string][]byte)
 	rawFiles := make(map[string]json.RawMessage)
 	for _, name := range candidates {
-		b, _, err := readBackupRegular(filepath.Join(dataDir, name), v6BackupMaxSingleFile)
+		b, _, err := readBackupRegular(filepath.Join(dataDir, name), backupFileLimit(name))
+		if name == "app_limits.json" && os.IsNotExist(err) {
+			var legacy AppLimitFile
+			legacy, err = readLegacyAppLimits(hncDir)
+			if err == nil {
+				b, err = json.Marshal(legacy)
+			}
+		}
 		if err != nil {
 			if os.IsNotExist(err) {
 				continue
 			}
 			return V6BackupBundle{}, fmt.Errorf("read %s: %w", name, err)
 		}
-		canon, err := canonicalCompactJSON(b)
+		canon, err := canonicalBackupFile(name, b)
 		if err != nil {
 			return V6BackupBundle{}, fmt.Errorf("%s: %w", name, err)
 		}
@@ -2009,11 +2072,6 @@ func ExportBackupBundle(hncDir string) (V6BackupBundle, error) {
 			canon, err = sanitizeBackupRulesJSON(canon)
 			if err != nil {
 				return V6BackupBundle{}, fmt.Errorf("cannot sanitize rules: %w", err)
-			}
-		}
-		if name == "app_limits.json" || name == "notifications.json" {
-			if err := validateBackupFileSemanticsWithDir(hncDir, name, canon); err != nil {
-				return V6BackupBundle{}, err
 			}
 		}
 		canonMap[name] = canon
@@ -2039,6 +2097,18 @@ func ExportBackupBundle(hncDir string) (V6BackupBundle, error) {
 		canonMap["rules.json"] = projected
 		rawFiles["rules.json"] = projected
 	}
+	// 只对实际将要交付的配置执行恢复端同一套校验，避免成功下载不可恢复的备份。
+	for name, canon := range canonMap {
+		if err := validateBackupFileSemanticsWithDir(hncDir, name, canon); err != nil {
+			return V6BackupBundle{}, err
+		}
+	}
+	// 两份配置都在包中时，不能把目标机无论如何都无法恢复的队列组合交付给用户。
+	if canonMap["rules.json"] != nil && canonMap["app_limits.json"] != nil {
+		if err := validateRestoredQueues(dataDir, canonMap); err != nil {
+			return V6BackupBundle{}, fmt.Errorf("rules.json / app_limits.json: %w", err)
+		}
+	}
 	manifestSHA, fileSHAs := computeBackupManifestSHA256(canonMap)
 	bundle := V6BackupBundle{
 		ManualPolicyRules: manual && canonMap["limit_policies.json"] != nil,
@@ -2055,7 +2125,7 @@ func ExportBackupBundle(hncDir string) (V6BackupBundle, error) {
 	if err != nil {
 		return V6BackupBundle{}, err
 	}
-	if len(rawFiles) > 64 || int64(len(encoded))+1 > v6BackupMaxBodyBytes || len(projected) > v6BackupMaxSingleFile {
+	if len(rawFiles) > 64 || !backupBundleFits(rawFiles, int64(len(encoded))+1) || len(projected) > v6BackupMaxSingleFile {
 		return V6BackupBundle{}, errors.New("backup exceeds restore limits")
 	}
 	return bundle, nil
@@ -2081,11 +2151,13 @@ func validateBackupBundleWithDir(hncDir string, bundle V6BackupBundle) (map[stri
 	}
 
 	canonMap := make(map[string][]byte, len(bundle.Files))
+	var total int64
 	for name, raw := range bundle.Files {
+		total += int64(len(raw))
 		if !isAllowedBackupConfigName(name) {
 			return nil, fmt.Errorf("forbidden or invalid config filename %q", name)
 		}
-		canon, err := canonicalCompactJSON(raw)
+		canon, err := canonicalBackupFile(name, raw)
 		if err != nil {
 			return nil, fmt.Errorf("invalid json in %s: %w", name, err)
 		}
@@ -2095,6 +2167,9 @@ func validateBackupBundleWithDir(hncDir string, bundle V6BackupBundle) (map[stri
 		canonMap[name] = canon
 	}
 
+	if !backupBundleFits(bundle.Files, total) {
+		return nil, errors.New("backup payload too large")
+	}
 	wantManifest, wantPerFile := computeBackupManifestSHA256(canonMap)
 	gotManifest := strings.ToLower(strings.TrimSpace(bundle.SHA256))
 	if subtle.ConstantTimeCompare([]byte(gotManifest), []byte(wantManifest)) != 1 {
@@ -2110,10 +2185,10 @@ func validateBackupBundleWithDir(hncDir string, bundle V6BackupBundle) (map[stri
 	return canonMap, nil
 }
 
-func (s *server) reloadAfterBackupRestore(replaceRules bool) {
+func (s *server) reloadAfterBackupRestore(replaceRules bool, restoredAuto *autorateConfig) error {
 	s.invalidateServerJSONCaches()
 	if s == nil {
-		return
+		return nil
 	}
 	if s.hncDir != "" {
 		rulesStore.Invalidate(s.hncDir)
@@ -2125,24 +2200,21 @@ func (s *server) reloadAfterBackupRestore(replaceRules bool) {
 		s.refreshDNSTKBlocklist(time.Now())
 		s.dnsTK().wake()
 	}
-	if s.autorate != nil {
-		cfg := s.autorate.loadConfigFromDisk()
-		s.autorate.mu.Lock()
-		s.autorate.cfg = cfg
-		s.autorate.syncStatusConfigLocked(cfg)
-		s.autorate.mu.Unlock()
-		s.autorate.Poke()
+	iface := globalShaperIface(s.hncDir)
+	if restoredAuto != nil {
+		s.restoreAutorateInput(*restoredAuto, iface)
 	}
 	if v, ok := v6Registry.Load(s); ok {
 		if st, ok := v.(*v6ServerState); ok && st != nil {
 			st.reloadAllFromDisk()
 		}
 	}
-	s.shaperArbiter().ReplayAfterRestore(time.Now(), s.currentHotspotIface())
+	return s.replayBackupRoot(iface, restoredAuto)
 }
 
-func reloadRuntimeCachesAndV6Engines(hncDir string, replaceRules bool, optSrv ...*server) *server {
+func reloadRuntimeCachesAndV6Engines(hncDir string, replaceRules bool, restoredAuto *autorateConfig, optSrv ...*server) (*server, error) {
 	var primary *server
+	var rootErr error
 	cleanDir := filepath.Clean(strings.TrimSpace(hncDir))
 	if cleanDir != "" {
 		rulesStore.Invalidate(cleanDir)
@@ -2154,7 +2226,7 @@ func reloadRuntimeCachesAndV6Engines(hncDir string, replaceRules bool, optSrv ..
 				primary = s
 			}
 			seen[s] = true
-			s.reloadAfterBackupRestore(replaceRules)
+			rootErr = errors.Join(rootErr, s.reloadAfterBackupRestore(replaceRules, restoredAuto))
 		}
 	}
 	v6Registry.Range(func(key, _ any) bool {
@@ -2167,14 +2239,14 @@ func reloadRuntimeCachesAndV6Engines(hncDir string, replaceRules bool, optSrv ..
 				primary = srv
 			}
 			seen[srv] = true
-			srv.reloadAfterBackupRestore(replaceRules)
+			rootErr = errors.Join(rootErr, srv.reloadAfterBackupRestore(replaceRules, restoredAuto))
 		}
 		return true
 	})
 	if len(seen) == 0 {
 		((*server)(nil)).invalidateServerJSONCaches()
 	}
-	return primary
+	return primary, rootErr
 }
 
 // 该错误只在事务提交后返回。调用方仍应展示已恢复的文件和后续同步警告。
@@ -2214,6 +2286,10 @@ func restoreBackupFiles(hncDir string, canonMap map[string][]byte, reload bool, 
 		effectiveMap[k] = v
 	}
 
+	restoredAuto, err := decodeBackupAutorate(effectiveMap["autorate.json"])
+	if err != nil {
+		return nil, err
+	}
 	_, replaceRules := effectiveMap["rules.json"]
 	if replaceRules {
 		raw, err := restoredLocalPolicyState(hncDir, optSrv)
@@ -2242,8 +2318,20 @@ func restoreBackupFiles(hncDir string, canonMap map[string][]byte, reload bool, 
 	}
 	defer releaseAllLocks()
 
-	if err := rollbackBackupLocked(dataDir); err != nil {
+	// 若上次中断已留下第三版配置，先完成撤销并刷新在线读者，
+	// 本次导入明确提示核对，不在同一请求中覆盖这批外部修改。
+	restoreFailure := func(err error) ([]string, error) {
+		var notice backupConflictNotice
+		if reload && errors.As(err, &notice) {
+			releaseAllLocks()
+			_, reloadErr := reloadRuntimeCachesAndV6Engines(hncDir, false, nil, optSrv...)
+			err = errors.Join(err, reloadErr)
+			invalidateMACAliasCache()
+		}
 		return nil, err
+	}
+	if err := rollbackBackupLocked(dataDir); err != nil {
+		return restoreFailure(err)
 	}
 	if err := backupDirCheck(filepath.Join(dataDir, ".json_backups"), false); err != nil && !os.IsNotExist(err) {
 		return nil, err
@@ -2259,7 +2347,19 @@ func restoreBackupFiles(hncDir string, canonMap map[string][]byte, reload bool, 
 			if _, _, err := readBackupRegular(rulesPath, v6BackupMaxBodyBytes); err != nil && !os.IsNotExist(err) {
 				return nil, err
 			}
-			raw = mergePreservedSensitiveRulesJSON(raw, rulesPath)
+			// 先按备份原文校验清单，通过后再将旧开关写成布尔值。
+			dec := json.NewDecoder(bytes.NewReader(raw))
+			dec.UseNumber()
+			var root map[string]any
+			if err := dec.Decode(&root); err != nil {
+				return nil, err
+			}
+			normalizeLegacyAppQoS(root)
+			normalized, err := json.Marshal(root)
+			if err != nil {
+				return nil, err
+			}
+			raw = mergePreservedSensitiveRulesJSON(normalized, rulesPath)
 		}
 		if name == "app_limits.json" {
 			af, err := decodeAppLimits(raw)
@@ -2268,20 +2368,22 @@ func restoreBackupFiles(hncDir string, canonMap map[string][]byte, reload bool, 
 			}
 			formatted[backupTxnFlat] = appLimitFlatBytes(af)
 		}
-		var buf bytes.Buffer
-		if name == "webui_access.json" {
-			buf.Write(raw)
-		} else if err := json.Indent(&buf, raw, "", "  "); err != nil {
-			return nil, fmt.Errorf("format %s: %w", name, err)
+		// 先检查敏感字段回填后的实际长度。模型沿用学习引擎的紧凑格式，
+		// 其他文件只有在缩进和末尾换行仍能完整读回时才写入排版版本。
+		limit := backupFileLimit(name)
+		if int64(len(raw)) > limit {
+			return nil, fmt.Errorf("%s 超过 %d 字节上限", name, limit)
 		}
-		buf.WriteByte('\n')
-		formatted[name] = buf.Bytes()
-		// 接近上限时，缩进可能将可用清单扩展成应用读取器甚至无法打开的文件。
-		if name == "app_limits.json" && buf.Len() > v6BackupMaxSingleFile {
-			if len(raw) > v6BackupMaxSingleFile {
-				return nil, errors.New("app_limits.json 超过备份上限")
+		formatted[name] = raw
+		if name != "startup_fp.json" && name != "dpi_fp_prototypes.json" && name != "webui_access.json" {
+			var buf bytes.Buffer
+			if err := json.Indent(&buf, raw, "", "  "); err != nil {
+				return nil, fmt.Errorf("format %s: %w", name, err)
 			}
-			formatted[name] = raw
+			buf.WriteByte('\n')
+			if int64(buf.Len()) <= limit {
+				formatted[name] = buf.Bytes()
+			}
 		}
 		if name != backupLocalCtlState {
 			restored = append(restored, name)
@@ -2297,7 +2399,7 @@ func restoreBackupFiles(hncDir string, canonMap map[string][]byte, reload bool, 
 		return nil, fmt.Errorf("stage restore: %w", err)
 	}
 	if err = commitBackupLocked(dataDir, items); err != nil {
-		return nil, err
+		return restoreFailure(err)
 	}
 	for name, b := range formatted {
 		path := filepath.Join(dataDir, name)
@@ -2310,14 +2412,34 @@ func restoreBackupFiles(hncDir string, canonMap map[string][]byte, reload bool, 
 			rulesStore.writeGoodBackupLocked(hncDir, path, b)
 		}
 	}
+	var syncWarnings filterRestoreWarnings
+	if replaceRules {
+		if err := syncRestoredQoS(hncDir, formatted["rules.json"]); err != nil {
+			log.Printf("backup restore: QoS cache: %v", err)
+			syncWarnings = append(syncWarnings, "设备下行校准已恢复，兼容缓存未同步，请核对校准设置")
+		}
+	}
 	releaseAllLocks()
 	if !reload {
+		if len(syncWarnings) > 0 {
+			return restored, syncWarnings
+		}
 		return restored, nil
 	}
 	notifyErr := triggerAppLimitApply(hncDir)
 
 	// 清空服务端 JSON 缓存并触发全部活跃 v6 引擎从磁盘热重载最新配置
-	primary := reloadRuntimeCachesAndV6Engines(hncDir, replaceRules, optSrv...)
+	primary, rootErr := reloadRuntimeCachesAndV6Engines(hncDir, replaceRules, restoredAuto, optSrv...)
+	if rootErr != nil {
+		log.Printf("backup restore: root shaper: %v", rootErr)
+		syncWarnings = append(syncWarnings, "全局整形配置已恢复，根队列待同步，请核对热点状态后重试")
+	}
+	if formatted["dpi_user_rules.json"] != nil {
+		dpiUserRulesRefresh(hncDir)
+		if note := refreshCompiledFPIfPresent(hncDir); note != "" {
+			syncWarnings = append(syncWarnings, note)
+		}
+	}
 	// 严守叶子锁序: 在全部外层锁释放后的末尾独立短持 macAliasMu 清空 macAliasCache(防同秒同字节恢复命中旧缓存)
 	invalidateMACAliasCache()
 	if notifyErr != nil {
@@ -2334,7 +2456,63 @@ func restoreBackupFiles(hncDir string, canonMap map[string][]byte, reload bool, 
 			}
 		}
 	}
+	if warnings := append(syncWarnings, primary.restoredEngineWarnings(formatted)...); len(warnings) > 0 {
+		var prior filterRestoreWarnings
+		if filterErr == nil || errors.As(filterErr, &prior) {
+			filterErr = append(prior, warnings...)
+		} else {
+			filterErr = errors.Join(filterErr, warnings)
+		}
+	}
 	return restored, errors.Join(notifyErr, filterErr)
+}
+
+// 文件提交与活动引擎重载分开进行。若在交接时读到损坏或已换代的配置，
+// 回执需标明对应文件，同时保留已恢复的文件列表。
+func (s *server) restoredEngineWarnings(files map[string][]byte) (warnings filterRestoreWarnings) {
+	if s == nil {
+		return nil
+	}
+	v, _ := v6Registry.Load(s)
+	st, _ := v.(*v6ServerState)
+	if st == nil {
+		return nil
+	}
+	check := func(name string, unavailable bool) {
+		digest, err := backupCurrent(filepath.Join(s.hncDir, "data", name))
+		if unavailable || err != nil || digest != backupDigest(files[name]) {
+			warnings = append(warnings, name+" 已提交，重载时配置不可用或已变更，请重新读取核对")
+		}
+	}
+	if e := st.leakGuard; e != nil && files["leakguard_config.json"] != nil {
+		e.mu.Lock()
+		failed, digest := e.reloadErr != nil, e.diskDigest
+		e.mu.Unlock()
+		if failed {
+			warnings = append(warnings, "leakguard_config.json 已提交，防泄露运行状态或告警记录同步失败，请重试")
+		} else {
+			check("leakguard_config.json", digest != backupDigest(files["leakguard_config.json"]))
+		}
+	}
+	if e := st.leash; e != nil && files["update_leash.json"] != nil {
+		e.mu.Lock()
+		failed := e.configError != ""
+		e.mu.Unlock()
+		check("update_leash.json", failed)
+	}
+	if e := st.express; e != nil && files["vector_express.json"] != nil {
+		e.mu.Lock()
+		failed := e.configError != ""
+		e.mu.Unlock()
+		check("vector_express.json", failed)
+	}
+	if e := st.thermo; e != nil && files["thermo_cruise.json"] != nil {
+		e.mu.Lock()
+		failed := e.configErr != nil
+		e.mu.Unlock()
+		check("thermo_cruise.json", failed)
+	}
+	return warnings
 }
 
 func isEmptyBackupSensitiveValue(v any) bool {
@@ -2491,6 +2669,9 @@ func (s *server) apiBackupGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.URL.Query().Get("download") == "1" {
+		// 管理器直接把响应体写入下载目录，只从同一次响应的头部读取摘要及文件数。
+		w.Header().Set("X-HNC-Backup-SHA256", bundle.SHA256)
+		w.Header().Set("X-HNC-Backup-Count", strconv.Itoa(bundle.FileCount))
 		w.Header().Set("Content-Disposition", `attachment; filename="hnc-v6-backup.json"`)
 	}
 	writeJSON(w, http.StatusOK, bundle)
@@ -2503,7 +2684,7 @@ func (s *server) apiBackupPost(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 网络读取、JSON 解析与 SHA256 语义校验全部在 s.actionMu 之外完成, 防止慢速大载荷长期阻塞全局操作锁
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, v6BackupMaxBodyBytes))
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, v6BackupMaxBundleBytes))
 	if err != nil {
 		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"ok": false, "error": "backup payload too large or read error"})
 		return
@@ -2511,6 +2692,10 @@ func (s *server) apiBackupPost(w http.ResponseWriter, r *http.Request) {
 	var bundle V6BackupBundle
 	if err := json.Unmarshal(body, &bundle); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid backup json: " + err.Error()})
+		return
+	}
+	if !backupBundleFits(bundle.Files, int64(len(body))) {
+		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"ok": false, "error": "backup payload too large"})
 		return
 	}
 	hncDir := ""
@@ -2555,7 +2740,7 @@ func (s *server) apiBackupPost(w http.ResponseWriter, r *http.Request) {
 	if useNativeDataplane(s.hncDir) {
 		rep, nErr := s.NativeFullRestoreV6()
 		switch {
-		case nErr == errNativeIPv6Partial:
+		case nErr == errNativeIPv6Partial || nErr == errNativeAppQueueConflict:
 			warnings = append(warnings, "配置已保存，"+nErr.Error())
 		case nErr != nil:
 			log.Printf("backup restore: NativeFullRestoreV6 failed: %v", nErr)
@@ -2618,7 +2803,7 @@ func (s *server) registerV6ScreenshotPackRoutes(mux *http.ServeMux) {
 		}
 	})
 
-	postBackup := s.requireMutationN(s.apiBackupPost, v6BackupMaxBodyBytes)
+	postBackup := s.requireMutationN(s.apiBackupPost, v6BackupMaxBundleBytes)
 	mux.HandleFunc("/api/backup", func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case http.MethodGet:

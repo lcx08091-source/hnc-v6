@@ -132,10 +132,12 @@ type puSIMProbe struct {
 }
 
 type puSubInfo struct {
-	SubID       int
-	SlotIndex   int // 0-based, -1 未插
-	DisplayName string
-	CarrierName string
+	SubID          int
+	SlotIndex      int // 0-based, -1 未插或非物理订阅
+	DisplayName    string
+	CarrierName    string
+	NameSource     string
+	MCC, MNC, IMSI string
 }
 
 // puRunCmd 跑一个系统命令, 5s 超时。name 先按常见绝对路径找, 再退 PATH。
@@ -205,7 +207,7 @@ func puIsLocalLogsHeader(line string) bool {
 // puParseSubID "1\n" -> 1; "null"/空/非正数 -> 0
 func puParseSubID(s string) int {
 	n, err := strconv.Atoi(strings.TrimSpace(s))
-	if err != nil || n <= 0 {
+	if err != nil || n <= 0 || n >= 2147483647 {
 		return 0
 	}
 	return n
@@ -252,6 +254,8 @@ type puIsubEntry struct {
 
 // puIsubSnapshot 表示原生 `dumpsys isub` 解析快照。
 type puIsubSnapshot struct {
+	excludedIMSI     []string
+	excluded         map[int]bool        // 原生记录明确排除的订阅，回退数据也不能采用
 	MaxSlots         int                 // 物理卡槽上限(默认夹紧在 [1, 2], 明确三卡硬件时为 3)
 	ModemCount       int                 // Active modem count 原始值(0=未出现)
 	ActiveDataSubID  int                 // activeDataSubId (最高优先级)
@@ -260,6 +264,18 @@ type puIsubSnapshot struct {
 	Subs             []puIsubEntry       // 在位物理卡列表(按 Slot 升序)
 	BySlot           map[int]puIsubEntry // 1-based slot -> puIsubEntry
 	BySubID          map[int]puIsubEntry // subId -> puIsubEntry
+}
+
+func (s puIsubSnapshot) allows(slotIndex, subID int) bool {
+	if s.excluded[subID] {
+		return false
+	}
+	for slot, id := range s.LogicalSlotSubID {
+		if slot == slotIndex && id != subID || id == subID && slot != slotIndex {
+			return false
+		}
+	}
+	return true
 }
 
 func puCleanSimField(s string) string {
@@ -494,11 +510,12 @@ func puParseIsubDump(raw string) puIsubSnapshot {
 	sc.Buffer(make([]byte, 64*1024), puIsubScanMaxBuf)
 
 	var mergedByID map[int]map[string]string
+	snap.excluded = map[int]bool{}
 	var idOrder []int
 	mergeRec := func(kv map[string]string) {
 		idStr := puFirstNonEmpty(kv, "id", "subId", "mId")
-		id, err := strconv.Atoi(idStr)
-		if err != nil || id <= 0 {
+		id := puParseSubID(idStr)
+		if id == 0 {
 			return
 		}
 		if mergedByID == nil {
@@ -509,6 +526,12 @@ func puParseIsubDump(raw string) puIsubSnapshot {
 			dst = make(map[string]string, len(kv))
 			mergedByID[id] = dst
 			idOrder = append(idOrder, id)
+		} else if puFirstNonEmpty(dst, "simSlotIndex", "mSimSlotIndex", "slotIndex") != puFirstNonEmpty(kv, "simSlotIndex", "mSimSlotIndex", "slotIndex") {
+			snap.excluded[id] = true
+		}
+		if puIsOpportunisticVal(puFirstNonEmpty(kv, "isOpportunistic", "mIsOpportunistic")) ||
+			puIsRemoteSubType(puFirstNonEmpty(kv, "subscriptionType", "mSubscriptionType")) {
+			snap.excluded[id] = true
 		}
 		for k, v := range kv {
 			if prev := puCleanSimField(dst[k]); prev == "" && puCleanSimField(v) != "" {
@@ -594,16 +617,16 @@ func puParseIsubDump(raw string) puIsubSnapshot {
 		}
 		if m := puIsubLogicalSlotRE.FindStringSubmatch(trimmed); m != nil {
 			slotIdx, e1 := strconv.Atoi(m[1])
-			subID, e2 := strconv.Atoi(m[2])
-			if e1 == nil && e2 == nil && slotIdx >= 0 && subID > 0 {
+			subID := puParseSubID(m[2])
+			if e1 == nil && slotIdx >= 0 && subID > 0 {
 				snap.LogicalSlotSubID[slotIdx] = subID
 			}
 		}
 		if m := puIsubSlotMapRE.FindStringSubmatch(trimmed); m != nil {
 			for _, pm := range puIsubSlotPairRE.FindAllStringSubmatch(m[1], -1) {
 				slotIdx, e1 := strconv.Atoi(pm[1])
-				subID, e2 := strconv.Atoi(pm[2])
-				if e1 == nil && e2 == nil && slotIdx >= 0 && subID > 0 {
+				subID := puParseSubID(pm[2])
+				if e1 == nil && slotIdx >= 0 && subID > 0 {
 					if _, exists := snap.LogicalSlotSubID[slotIdx]; !exists {
 						snap.LogicalSlotSubID[slotIdx] = subID
 					}
@@ -623,24 +646,7 @@ func puParseIsubDump(raw string) puIsubSnapshot {
 		snap.MaxSlots = 2
 	}
 
-	entryBetter := func(cand, cur puIsubEntry) bool {
-		if wantSub, ok := snap.LogicalSlotSubID[cand.SlotIndex]; ok && wantSub > 0 {
-			if cand.SubID == wantSub && cur.SubID != wantSub {
-				return true
-			}
-			if cur.SubID == wantSub && cand.SubID != wantSub {
-				return false
-			}
-		}
-		if cand.SubID == snap.ActiveDataSubID && cur.SubID != snap.ActiveDataSubID {
-			return true
-		}
-		if cur.SubID == snap.ActiveDataSubID && cand.SubID != snap.ActiveDataSubID {
-			return false
-		}
-		return cand.SubID > cur.SubID
-	}
-
+	owners := puSlotOwners{}
 	for _, id := range idOrder {
 		kv := mergedByID[id]
 		slotStr := puFirstNonEmpty(kv, "simSlotIndex", "mSimSlotIndex", "slotIndex")
@@ -648,16 +654,7 @@ func puParseIsubDump(raw string) puIsubSnapshot {
 		if err != nil {
 			continue
 		}
-		// 门禁 1: 剔除历史拔出残留卡(simSlotIndex < 0)
-		if slotIdx < 0 {
-			continue
-		}
-		// 门禁 2: 剔除 opportunistic 临时/伴随虚拟订阅
-		if puIsOpportunisticVal(puFirstNonEmpty(kv, "isOpportunistic", "mIsOpportunistic")) {
-			continue
-		}
-		// 门禁 3: 剔除 REMOTE_SIM 远程卡
-		if puIsRemoteSubType(puFirstNonEmpty(kv, "subscriptionType", "mSubscriptionType")) {
+		if slotIdx < 0 || !snap.allows(slotIdx, id) {
 			continue
 		}
 		imsi := puCleanIMSI(puFirstNonEmpty(kv, "imsi", "mImsi"))
@@ -698,24 +695,32 @@ func puParseIsubDump(raw string) puIsubSnapshot {
 			IccID:             iccID,
 			CardString:        cardStr,
 		}
-		if prev, exists := snap.BySlot[slot]; !exists || entryBetter(entry, prev) {
-			if exists {
-				delete(snap.BySubID, prev.SubID)
-			}
-			snap.BySlot[slot] = entry
-			snap.BySubID[entry.SubID] = entry
-		}
+		owners.claim(slotIdx, id)
+		snap.BySlot[slot] = entry
 	}
 
 	if len(snap.BySlot) > 0 {
 		slots := make([]int, 0, len(snap.BySlot))
-		for s := range snap.BySlot {
+		for s, entry := range snap.BySlot {
+			if owners[entry.SlotIndex] != entry.SubID {
+				delete(snap.BySlot, s)
+				continue
+			}
+			snap.BySubID[entry.SubID] = entry
 			slots = append(slots, s)
 		}
 		sort.Ints(slots)
 		snap.Subs = make([]puIsubEntry, 0, len(slots))
 		for _, s := range slots {
 			snap.Subs = append(snap.Subs, snap.BySlot[s])
+		}
+	}
+	for _, id := range idOrder {
+		if _, ok := snap.BySubID[id]; !ok {
+			snap.excluded[id] = true
+			if imsi := puCleanIMSI(puFirstNonEmpty(mergedByID[id], "imsi", "mImsi")); imsi != "" {
+				snap.excludedIMSI = append(snap.excludedIMSI, imsi)
+			}
 		}
 	}
 	return snap
@@ -812,39 +817,35 @@ func puResolveProbeFromIsub(isub puIsubSnapshot, reg puRegistryDataState) (puSIM
 		if e, ok := isub.BySubID[subID]; ok {
 			return toSIM(e, src), true
 		}
-		for slotIdx, sid := range isub.LogicalSlotSubID {
-			if sid == subID {
-				if e, ok := isub.BySlot[slotIdx+1]; ok {
-					s := toSIM(e, src)
-					s.SubID = subID
-					return s, true
-				}
-			}
-		}
 		return puSIM{}, false
 	}
 
 	isSlotDataConnected := func(slot int) bool {
 		ps, ok := reg.Phones[slot-1]
-		return ok && ps.DataConnected
+		return ok && ps.DataConnected && (ps.SubID == 0 || isub.BySlot[slot].SubID == ps.SubID)
 	}
 
-	// 1. 最高优先级: activeDataSubId (双卡智能切换/通话临时上网的真实当前流量卡)
-	if reg.ActiveDataSubID > 0 && reg.ActiveDataSubID != isub.ActiveDataSubID {
-		if regSim, ok := pickBySubID(reg.ActiveDataSubID, "isub"); ok {
-			isubSim, hasIsubActive := pickBySubID(isub.ActiveDataSubID, "isub")
-			if !hasIsubActive || (isSlotDataConnected(regSim.Slot) && !isSlotDataConnected(isubSim.Slot)) {
-				probe.Active = regSim
-				return probe, true
+	// 两次独立探测可能跨越切卡，只有唯一连接且订阅吻合时才能消歧。
+	a, b := isub.ActiveDataSubID, reg.ActiveDataSubID
+	if a > 0 || b > 0 {
+		probe.Active = puSIM{Carrier: puUnknownSIM}
+		switch {
+		case a == 0 || b == 0 || a == b:
+			probe.Active.SubID = max(a, b)
+			if s, ok := pickBySubID(max(a, b), "isub"); ok {
+				probe.Active = s
+			}
+		default:
+			one, first := pickBySubID(a, "isub")
+			two, second := pickBySubID(b, "registry")
+			first = first && isSlotDataConnected(one.Slot)
+			second = second && isSlotDataConnected(two.Slot)
+			if first && !second {
+				probe.Active = one
+			} else if second && !first {
+				probe.Active = two
 			}
 		}
-	}
-	if s, ok := pickBySubID(isub.ActiveDataSubID, "isub"); ok {
-		probe.Active = s
-		return probe, true
-	}
-	if s, ok := pickBySubID(reg.ActiveDataSubID, "isub"); ok {
-		probe.Active = s
 		return probe, true
 	}
 
@@ -871,7 +872,7 @@ func puResolveProbeFromIsub(isub puIsubSnapshot, reg puRegistryDataState) (puSIM
 	}
 
 	// 4. 整机仅插有唯一 1 张真实物理卡: 蜂窝流量物理上只能走该卡
-	if len(isub.Subs) == 1 {
+	if len(isub.Subs) == 1 && isub.DefaultDataSubID == 0 {
 		probe.Active = toSIM(isub.Subs[0], "isub")
 		return probe, true
 	}
@@ -910,32 +911,75 @@ func puParseContentRow(line string) map[string]string {
 	return out
 }
 
+// 物理卡探测和系统对账共用资格检查。保留无效订阅号以区分被排除的卡和缺少订阅记录。
 func puParseSiminfo(out string) []puSubInfo {
 	var subs []puSubInfo
-	for _, line := range strings.Split(out, "\n") {
+	for line := range strings.Lines(out) {
 		kv := puParseContentRow(line)
-		if kv == nil {
+		id := puParseSubID(kv["_id"])
+		if id == 0 {
 			continue
 		}
-		id, err := strconv.Atoi(strings.TrimSpace(kv["_id"]))
-		if err != nil {
-			continue
+		imsi := puCleanIMSI(kv["imsi"])
+		// 两列可能分别使用旧版整型和新版字符串，独立回退，保留 MNC 前导零。
+		mcc, mnc := puCleanSimField(kv["mcc_string"]), puCleanSimField(kv["mnc_string"])
+		if mcc == "" || mcc == "0" {
+			mcc = kv["mcc"]
 		}
-		slot := -1
-		if v, err := strconv.Atoi(strings.TrimSpace(kv["sim_id"])); err == nil {
-			slot = v
+		if mnc == "" {
+			mnc = kv["mnc"]
 		}
-		clean := func(s string) string {
-			s = strings.TrimSpace(s)
-			if s == "NULL" || s == "null" {
-				return ""
-			}
-			return s
+		mcc, mnc = puCleanMCCMNC(mcc, mnc, "", imsi)
+		carrier, display := puCleanSimField(kv["carrier_name"]), puCleanSimField(kv["display_name"])
+		slot, err := strconv.Atoi(strings.TrimSpace(kv["sim_id"]))
+		if err != nil || slot < 0 || puIsOpportunisticVal(kv["is_opportunistic"]) ||
+			puIsRemoteSubType(kv["subscription_type"]) ||
+			puIsCloudVirtualSim(mcc, imsi, carrier, display, kv["card_id"], kv["icc_id"], kv["group_owner"]) {
+			slot = -1
 		}
-		subs = append(subs, puSubInfo{SubID: id, SlotIndex: slot,
-			DisplayName: clean(kv["display_name"]), CarrierName: clean(kv["carrier_name"])})
+		subs = append(subs, puSubInfo{
+			SubID: id, SlotIndex: slot, DisplayName: display, CarrierName: carrier,
+			NameSource: puCleanSimField(puFirstNonEmpty(kv, "name_source", "display_name_source")),
+			MCC:        mcc, MNC: mnc, IMSI: imsi,
+		})
 	}
 	return subs
+}
+
+// 同一槽位出现不同订阅时，只有系统给出的明确映射可以消歧。零表示冲突。
+type puSlotOwners map[int]int
+
+func (m puSlotOwners) claim(slotIdx, id int) {
+	if old, ok := m[slotIdx]; ok && old != id {
+		id = 0
+	}
+	m[slotIdx] = id
+}
+
+func puCurrentSiminfo(out string, maxSlots int, snap puIsubSnapshot) []puSubInfo {
+	rows := puParseSiminfo(out)
+	owners, slots := puSlotOwners{}, puSlotOwners{}
+	for _, s := range rows {
+		i := s.physicalIndex(maxSlots)
+		if i >= 0 && snap.allows(i, s.SubID) {
+			owners.claim(i, s.SubID)
+			slots.claim(s.SubID, i+1)
+		}
+	}
+	for j, s := range rows {
+		i := s.physicalIndex(maxSlots)
+		if i < 0 || owners[i] != s.SubID || slots[s.SubID] != i+1 {
+			rows[j].SlotIndex = -1
+		}
+	}
+	return rows
+}
+
+func (s puSubInfo) physicalIndex(maxSlots int) int {
+	if s.SlotIndex < 0 || s.SlotIndex >= maxSlots {
+		return -1
+	}
+	return s.SlotIndex
 }
 
 // puParseAlpha "中国移动,中国联通" -> ["中国移动","中国联通"]
@@ -953,6 +997,10 @@ func puParseAlpha(s string) []string {
 
 // puResolveSIM 纯函数(兼容 content query 回退链路与既有单测): 各数据源 -> 默认数据卡
 func puResolveSIM(subID int, source string, subs []puSubInfo, alpha []string) puSIM {
+	return puResolveSIMForSlots(subID, source, subs, alpha, 2)
+}
+
+func puResolveSIMForSlots(subID int, source string, subs []puSubInfo, alpha []string, maxSlots int) puSIM {
 	alphaAt := func(slot int) string {
 		if slot >= 1 && slot <= len(alpha) {
 			return alpha[slot-1]
@@ -961,7 +1009,7 @@ func puResolveSIM(subID int, source string, subs []puSubInfo, alpha []string) pu
 	}
 	if subID > 0 {
 		for _, s := range subs {
-			if s.SubID == subID && s.SlotIndex >= 0 && s.SlotIndex < 2 {
+			if s.SubID == subID && s.physicalIndex(maxSlots) >= 0 {
 				slot := s.SlotIndex + 1
 				name := s.DisplayName
 				if name == "" {
@@ -974,12 +1022,12 @@ func puResolveSIM(subID int, source string, subs []puSubInfo, alpha []string) pu
 			}
 		}
 	}
+	if len(subs) > 0 || subID > 0 {
+		return puSIM{Carrier: puUnknownSIM, SubID: subID}
+	}
 	// 只有一张物理卡槽有运营商名 -> 数据只能走它
 	only := 0
-	limit := len(alpha)
-	if limit > 2 {
-		limit = 2
-	}
+	limit := min(len(alpha), maxSlots)
 	for i := 0; i < limit; i++ {
 		if alpha[i] != "" {
 			if only != 0 {
@@ -1001,15 +1049,13 @@ func puDetectSIMProbeWith(run func(name string, args ...string) (string, bool)) 
 	var isubSnap puIsubSnapshot
 	if out, ok := run("dumpsys", "isub"); ok && strings.TrimSpace(out) != "" {
 		isubSnap = puParseIsubDump(out)
-		if len(isubSnap.Subs) > 0 {
-			var reg puRegistryDataState
-			if regOut, rok := run("dumpsys", "telephony.registry"); rok && regOut != "" {
-				reg = puParseRegistryDataState(regOut)
-			}
-			if probe, resolved := puResolveProbeFromIsub(isubSnap, reg); resolved {
-				return probe
-			}
-		}
+	}
+	var reg puRegistryDataState
+	if regOut, ok := run("dumpsys", "telephony.registry"); ok {
+		reg = puParseRegistryDataState(regOut)
+	}
+	if probe, resolved := puResolveProbeFromIsub(isubSnap, reg); resolved {
+		return probe
 	}
 
 	// 回退链路: 带 BOOTCLASSPATH 的 settings + content query + getprop
@@ -1020,6 +1066,8 @@ func puDetectSIMProbeWith(run func(name string, args ...string) (string, bool)) 
 	subID, source := 0, ""
 	if isubSnap.ActiveDataSubID > 0 {
 		subID, source = isubSnap.ActiveDataSubID, "isub"
+	} else if reg.ActiveDataSubID > 0 {
+		subID, source = reg.ActiveDataSubID, "registry"
 	} else if isubSnap.DefaultDataSubID > 0 {
 		subID, source = isubSnap.DefaultDataSubID, "isub"
 	}
@@ -1032,51 +1080,33 @@ func puDetectSIMProbeWith(run func(name string, args ...string) (string, bool)) 
 	}
 	var subs []puSubInfo
 	slots := map[int]puSIM{}
-	slotsKnown := false
-	if out, ok := run("content", "query", "--uri", "content://telephony/siminfo"); ok && strings.TrimSpace(out) != "" {
-		for _, line := range strings.Split(out, "\n") {
-			kv := puParseContentRow(line)
-			if kv == nil {
+	slotsKnown, hasRows := false, false
+	excluded := reg.ActiveDataSubID > 0 && isubSnap.ActiveDataSubID > 0 && reg.ActiveDataSubID != isubSnap.ActiveDataSubID
+	if out, ok := run("content", "query", "--uri", "content://telephony/siminfo"); ok {
+		hasRows = strings.Contains(out, "Row:")
+		for _, s := range puCurrentSiminfo(out, maxSlots, isubSnap) {
+			if s.physicalIndex(maxSlots) < 0 {
+				excluded = excluded || s.SubID == subID
 				continue
 			}
-			id, err := strconv.Atoi(strings.TrimSpace(kv["_id"]))
-			if err != nil {
-				continue
-			}
-			slotIdx := -1
-			if v, err := strconv.Atoi(strings.TrimSpace(kv["sim_id"])); err == nil {
-				slotIdx = v
-			}
-			if slotIdx < 0 || slotIdx >= maxSlots {
-				continue
-			}
-			if puIsOpportunisticVal(kv["is_opportunistic"]) || puIsRemoteSubType(kv["subscription_type"]) {
-				continue
-			}
-			imsi := puCleanIMSI(kv["imsi"])
-			mcc, mnc := puCleanMCCMNC(kv["mcc_string"], kv["mnc_string"], "", imsi)
-			if mcc == "" {
-				mcc, mnc = puCleanMCCMNC(kv["mcc"], kv["mnc"], "", imsi)
-			}
-			rawCarrier := puCleanSimField(kv["carrier_name"])
-			rawDisplay := puCleanSimField(kv["display_name"])
-			if puIsCloudVirtualSim(mcc, imsi, rawCarrier, rawDisplay, kv["card_id"], kv["icc_id"]) {
-				continue
-			}
-			nameSrc := puCleanSimField(puFirstNonEmpty(kv, "name_source", "display_name_source"))
-			slot := slotIdx + 1
-			carrier, customName := puNormalizeIsubCarrier(slot, mcc, mnc, rawCarrier, rawDisplay, nameSrc)
+			slot := s.SlotIndex + 1
+			carrier, customName := puNormalizeIsubCarrier(slot, s.MCC, s.MNC, s.CarrierName, s.DisplayName, s.NameSource)
 			slotsKnown = true
-			subs = append(subs, puSubInfo{SubID: id, SlotIndex: slotIdx, DisplayName: carrier, CarrierName: carrier})
-			slots[slot] = puSIM{Slot: slot, Carrier: carrier, CustomName: customName, SubID: id, Source: "siminfo"}
+			s.DisplayName, s.CarrierName = carrier, carrier
+			subs = append(subs, s)
+			slots[slot] = puSIM{Slot: slot, Carrier: carrier, CustomName: customName, SubID: s.SubID, Source: "siminfo"}
 		}
 	}
 	var alpha []string
-	if out, ok := run("getprop", "gsm.sim.operator.alpha"); ok {
-		alpha = puParseAlpha(out)
+	if subID == 0 && !hasRows && len(isubSnap.excluded) == 0 {
+		if out, ok := run("getprop", "gsm.sim.operator.alpha"); ok {
+			alpha = puParseAlpha(out)
+		}
 	}
-	active := puResolveSIM(subID, source, subs, alpha)
-	if active.Slot == 0 && slotsKnown && len(slots) == 1 {
+	active := puResolveSIMForSlots(subID, source, subs, alpha, maxSlots)
+	if excluded || active.Slot > maxSlots {
+		active = puSIM{Carrier: puUnknownSIM, SubID: subID}
+	} else if active.Slot == 0 && subID == 0 && slotsKnown && len(slots) == 1 {
 		for _, onlySim := range slots {
 			active = onlySim
 		}
@@ -1101,7 +1131,7 @@ func puDetectSIMProbe() puSIMProbe {
 	})
 }
 
-// puDetectSIM 真机探测默认/当前数据卡(由引擎缓存 5 分钟)
+// puDetectSIM 真机探测默认/当前数据卡，缓存最长 5 分钟。
 func puDetectSIM() puSIM {
 	return puDetectSIMProbe().Active
 }

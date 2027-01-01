@@ -12,6 +12,8 @@ import (
 	"time"
 )
 
+const CompiledFPMaxBytes = 4 << 20
+
 var compiledForceReloadGen atomic.Uint64
 
 func BumpCompiledFPGen() {
@@ -48,8 +50,7 @@ type compiledFPCache struct {
 	loadMu sync.Mutex
 	mu     sync.RWMutex
 	path   string
-	modNs  int64
-	size   int64
+	file   os.FileInfo
 }
 
 var defaultCompiledFP = &compiledFPCache{
@@ -63,8 +64,7 @@ func SetCompiledFPPath(runDir string) {
 	defaultCompiledFP.loadMu.Lock()
 	defaultCompiledFP.mu.Lock()
 	defaultCompiledFP.path = filepath.Join(runDir, "dpi_fp_compiled.json")
-	defaultCompiledFP.modNs = 0
-	defaultCompiledFP.size = 0
+	defaultCompiledFP.file = nil
 	defaultCompiledFP.lastCheckUnix.Store(0)
 	defaultCompiledFP.snap.Store(nil)
 	defaultCompiledFP.mu.Unlock()
@@ -89,22 +89,21 @@ func (c *compiledFPCache) ensureLoaded() {
 
 	c.mu.RLock()
 	path := c.path
-	prevModNs := c.modNs
-	prevSize := c.size
+	prev := c.file
 	c.mu.RUnlock()
 
 	st, err := os.Lstat(path)
-	if err != nil || !st.Mode().IsRegular() || st.Size() > 4<<20 {
+	if err != nil || !st.Mode().IsRegular() || st.Size() > CompiledFPMaxBytes {
 		c.snap.Store(nil)
 		c.seenGen.Store(gen)
 		c.lastCheckUnix.Store(now)
 		return
 	}
-	if prevModNs == st.ModTime().UnixNano() && prevSize == st.Size() && c.seenGen.Load() == gen && c.snap.Load() != nil {
+	if prev != nil && os.SameFile(st, prev) && st.ModTime().Equal(prev.ModTime()) && st.Size() == prev.Size() && c.seenGen.Load() == gen && c.snap.Load() != nil {
 		c.lastCheckUnix.Store(now)
 		return
 	}
-	b, err := readBoundedRule(path, 4<<20)
+	b, err := readBoundedRule(path, CompiledFPMaxBytes)
 	if err != nil {
 		c.snap.Store(nil)
 		c.seenGen.Store(gen)
@@ -120,8 +119,7 @@ func (c *compiledFPCache) ensureLoaded() {
 	}
 	c.snap.Store(&next)
 	c.mu.Lock()
-	c.modNs = st.ModTime().UnixNano()
-	c.size = st.Size()
+	c.file = st
 	c.mu.Unlock()
 	c.seenGen.Store(gen)
 	c.lastCheckUnix.Store(now)
@@ -163,7 +161,9 @@ func (r CompiledSPLTRule) usable() bool {
 }
 
 func (r CompiledSPLTRule) matchesTLS(ja4, alpn string) bool {
-	return r.usable() && (r.Port == "" || r.Port == "443") && (r.JA4 == "" || r.JA4 == ja4) && (r.ALPN == "" || r.ALPN == alpn)
+	// 学习指纹携带端口类，空 ALPN 也要求精确匹配。手工 JA4 及旧版无端口通配项仍可跨 ALPN。
+	matchesALPN := r.ALPN == alpn || r.Port == "" && r.ALPN == ""
+	return r.usable() && (r.Port == "" || r.Port == "443") && (r.JA4 == "" || r.JA4 == ja4) && matchesALPN
 }
 
 func MatchCompiledEncrypted(ja4, alpn, qtp, udpSig string, remoteIP net.IP, spltPrefix string, spltSig64 uint64) (CompiledSPLTRule, bool) {

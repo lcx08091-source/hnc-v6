@@ -1,4 +1,4 @@
-/* HNC WebUI · vector_v6.js —— HNC v6.5.0-rc.2 · 智能护航、本机守护、隐私安检与连接排障中心
+/* HNC WebUI · vector_v6.js —— HNC v6.5.0-rc.3 · 智能护航、本机守护、隐私安检与连接排障中心
  * 设计准则:
  *   1. 全站原语彻底收口: 统一复用 .hero.v6-hero、.cc-bento-row/.cc-tile、seg() 弹簧胶囊与 .sgrp.scard.glass.open 标准卡片，零孤岛私有大卡。
  *   2. 诚实三态与正交双连接: 严格区分热点待机/热点就绪无设备/热点活跃三态；热点连接数与本机连接数正交独立展示与检索。
@@ -24,7 +24,6 @@ var V6_API = {
   blackbox: '/api/v6/blackbox',
   multiIface: '/api/v6/multi_iface',
   nativeSubtrees: '/api/v6/native_subtrees',
-  backup: '/api/backup',
   localTraffic: '/api/local_apps/traffic',
   localPower: '/api/local_apps/power',
   localPrivacy: '/api/local_apps/privacy_audit',
@@ -204,7 +203,8 @@ var V6 = (typeof window !== 'undefined' && window.HNCVectorV6 && window.HNCVecto
     self_blocked_domains: 0,
     blocked_domains: 0,
     blocked_set: {},
-    hit_ledger: {},
+    epoch: '', revision: 0, detailRevision: null, clearSeq: 0,
+    pushSeq: 0, retryCount: 0, retryT: 0,
     notify_enabled: true,
     lockscreen_mask: true,
     capacity: 300,
@@ -224,7 +224,7 @@ var V6 = (typeof window !== 'undefined' && window.HNCVectorV6 && window.HNCVecto
     sseFailed: false
   },
   express: {
-    configKnown: false, macsKnown: false, readAt: 0, directAt: 0, saving: false, watching: null,
+    configKnown: false, macsKnown: false, macsAt: 0, readAt: 0, directAt: 0, saving: false, watching: null,
     enabled: false, auto_detect: false, state: '', active: null,
     forced_macs: [], escorted_macs: [], escort_reasons: {},
     bg_ceil_pct: null, configured_bg_ceil_pct: null, cooldown_remaining_sec: 0, transitions: null,
@@ -311,7 +311,9 @@ var V6 = (typeof window !== 'undefined' && window.HNCVectorV6 && window.HNCVecto
     traffic: {
       available: true,
       reason: '',
+      rate_source: 'unavailable',
       rate_warming_up: false,
+      history_limited: false,
       bg_split_available: true,
       summary: {
         total_rx_bps: 0,
@@ -483,11 +485,6 @@ function leakTypeGroup(tp) {
   return 'OTHER';
 }
 
-function leakHitKey(origin, uid, mac, srcIp, dstHost, lType, rawVal) {
-  var who = origin === 'host' ? ('uid:' + (uid || 0)) : (mac || srcIp || '-');
-  return who + '|' + String(dstHost || '').toLowerCase() + '|' + lType + '|' + rawVal;
-}
-
 /* ── 三级公共基础设施域名守卫识别与归一化 ── */
 var V6_HARD_PROTECTED_HOSTS = [
   'connectivitycheck.gstatic.com', 'clients3.google.com', 'captive.apple.com',
@@ -644,24 +641,76 @@ function v6NormUndoBlockItem(it, idx) {
   };
 }
 
-/* ── 已读水位线管理：看完隐私安检即消去刺眼红点，有新增或白名单过滤后实时重算水位 ── */
-function v6SeenLeakHits() {
-  var saved = Math.max(0, Math.round(num(LS.get('hnc6.lg_seen_hits', 0), 0)));
-  if (saved > num(V6.lg.total_hits, 0)) {
-    saved = num(V6.lg.total_hits, 0);
-    LS.set('hnc6.lg_seen_hits', String(saved));
+// 清空代次内按稳定 ID 保存已展示次数。旧的窗口总数无法区分等量换入，不能据此确认新行。
+var V6_LEAK_RECEIPTS = 'hnc6.lg_seen_events';
+
+function v6LeakReceipts() {
+  var lg = V6.lg, text = LS.get(V6_LEAK_RECEIPTS, '');
+  if (text !== lg.receiptText) {
+    lg.receiptText = text;
+    lg.receipts = null;
+    if (text) {
+      try {
+        var saved = JSON.parse(text);
+        if (saved && saved.hits && typeof saved.hits === 'object') lg.receipts = saved;
+      } catch (_) {}
+    }
   }
-  return saved;
+  return lg.receipts;
 }
 
 function v6UnreadLeakHits() {
-  return Math.max(0, num(V6.lg.total_hits, 0) - v6SeenLeakHits());
+  var lg = V6.lg, saved = v6LeakReceipts();
+  if (!saved || saved.clear_seq < lg.clearSeq) return lg.total_hits;
+  if (saved.clear_seq > lg.clearSeq) return 0;
+  var seen = 0;
+  if (!lg.loadedAt && lg.epoch && saved.epoch === lg.epoch && saved.revision === lg.revision) {
+    seen = num(saved.confirmed, 0);
+  } else {
+    lg.events.forEach(function (ev) {
+      seen += Math.min(ev.hit_count, Math.max(0, num(saved.hits['@' + ev.id], 0)));
+    });
+  }
+  return Math.max(0, lg.total_hits - seen);
 }
 
-function v6MarkLeakGuardSeen() {
-  LS.set('hnc6.lg_seen_hits', String(Math.max(0, num(V6.lg.total_hits, 0))));
+function v6RefreshLeakBadges() {
   v6PaintHeaderBadges();
-  if (typeof S !== 'undefined' && S.page === 'vector') v6RefreshNavBadges();
+  if (S.page === 'vector') v6RefreshNavBadges();
+}
+
+// 只有当前页实际插入列表的行才算已展示。被筛选或尚未展开的行保留角标。
+function v6MarkLeakGuardSeen() {
+  var lg = V6.lg;
+  if (S.page !== 'vector' || V6.subtab !== 'privacy' || !backgroundReadsAllowed() ||
+      !lg.loadedAt || lg.readErr || lg.detailDirty || (v6LeakRead && !v6LeakRead.complete)) return;
+  var list = document.getElementById('lgd-stream-list');
+  if (!list || !list.closest('#p-vector.on')) return;
+  var saved = v6LeakReceipts();
+  if (saved && (saved.clear_seq > lg.clearSeq ||
+      (saved.epoch === lg.epoch && saved.revision > lg.revision))) return;
+  var hits = saved && saved.clear_seq === lg.clearSeq ? saved.hits : {};
+  var shown = Object.create(null), next = Object.create(null), changed = false, confirmed = 0;
+  $$('[data-lgd-id]', list).forEach(function (row) { shown[row.getAttribute('data-lgd-id')] = true; });
+  lg.events.forEach(function (ev) {
+    var key = '@' + ev.id, count = Math.max(0, num(hits[key], 0));
+    if (shown[ev.id] && count < ev.hit_count) {
+      count = ev.hit_count;
+      changed = true;
+    }
+    if (count) next[key] = count;
+    confirmed += Math.min(ev.hit_count, count);
+  });
+  if (!changed) return;
+  // 兼容旧版无版本号的回包。保留其他窗口刚确认的 ID，总量不超过服务端最大容量。
+  var room = 2000 - Object.keys(next).length;
+  Object.keys(hits).forEach(function (key) {
+    if (room > 0 && !next[key]) { next[key] = hits[key]; room--; }
+  });
+  LS.set(V6_LEAK_RECEIPTS, JSON.stringify({ clear_seq: lg.clearSeq, epoch: lg.epoch,
+    revision: lg.revision, hits: next, confirmed: confirmed }));
+  v6RefreshLeakBadges();
+  v6RefreshHeroDom();
 }
 
 function v6RecalcLeakWatermark(data) {
@@ -695,13 +744,7 @@ function v6RecalcLeakWatermark(data) {
   V6.lg.hotspot_affected_devices = Object.keys(devSeen).length;
   V6.lg.affected_apps = Object.keys(appSeen).length;
   V6.lg.affected_devices = V6.lg.hotspot_affected_devices + V6.lg.affected_apps;
-  v6SeenLeakHits();
-  if (S.page === 'vector' && V6.subtab === 'privacy') {
-    v6MarkLeakGuardSeen();
-  } else {
-    v6PaintHeaderBadges();
-    if (S.page === 'vector') v6RefreshNavBadges();
-  }
+  v6RefreshLeakBadges();
 }
 
 /* ── LeakGuard 数据归一化（对齐 v6_leakguard_api.go LeakEvent: 支持本机 host 与热点 hotspot 双来源） ── */
@@ -719,7 +762,7 @@ function v6FlowDevice(mac, ip) {
   return candidates.length === 1 ? candidates[0] : null;
 }
 
-function v6NormLeakEvent(raw, idx, batchCounts) {
+function v6NormLeakEvent(raw, idx) {
   raw = raw || {};
   var ts = num(raw.ts != null ? raw.ts : (raw.timestamp != null ? raw.timestamp : raw.created_at), 0);
   var mac = String(raw.mac || raw.client_mac || raw.src_mac || '').toLowerCase();
@@ -755,13 +798,7 @@ function v6NormLeakEvent(raw, idx, batchCounts) {
       !!v6HostAppBlockingModeForEvent(uid, dstPortNum, protoStr)
     ));
   var infraGuard = v6NormInfraGuard(raw.infra_guard, raw.guard_level, raw.guard_label || raw.infra_label, dstHost);
-  var hKey = leakHitKey(origin, uid, mac, srcIp, dstHost, lType, rawVal);
-  var computedHits = Math.max(
-    1,
-    Math.round(num(raw.hit_count != null ? raw.hit_count : raw.hits, 0)),
-    num(batchCounts && batchCounts[hKey], 0),
-    num(V6.lg.hit_ledger[hKey], 0)
-  );
+  var computedHits = Math.max(1, Math.round(num(raw.hit_count != null ? raw.hit_count : raw.hits, 1)));
   var devLabel = origin === 'host'
     ? v6HostEventAppLabel(appName, pkg, uid)
     : (raw.device_name || (d ? d.name : '') || (srcIp || mac || '未知设备'));
@@ -769,7 +806,6 @@ function v6NormLeakEvent(raw, idx, batchCounts) {
 
   return {
     id: id,
-    hKey: hKey,
     ts: ts,
     timeStr: raw.time_str || fmtClockTs(ts),
     origin: origin,
@@ -800,10 +836,38 @@ function v6NormLeakEvent(raw, idx, batchCounts) {
   };
 }
 
+// 明细、聚合摘要和 SSE 共用同一版本。后台重启允许版本重新计数，旧连接的迟到响应不得接管。
+function v6AdvanceLeakVersion(d) {
+  var lg = V6.lg;
+  if (d.events_epoch && Number.isSafeInteger(d.events_revision)) {
+    if (lg.epoch !== d.events_epoch) {
+      if (lg.previousEpoch === d.events_epoch) return false;
+      lg.previousEpoch = lg.epoch;
+      lg.epoch = d.events_epoch;
+      lg.detailRevision = null;
+    } else if (d.events_revision < lg.revision) return false;
+    lg.revision = d.events_revision;
+    lg.detailDirty = lg.detailRevision !== lg.revision;
+  }
+  if (Number.isSafeInteger(d.clear_seq) && d.clear_seq !== lg.clearSeq) {
+    lg.clearSeq = d.clear_seq;
+    lg.events = [];
+    lg.openIds = {};
+    lg.inspectedId = '';
+    lg.loadedAt = 0;
+    lg.detailDirty = true;
+    var saved = v6LeakReceipts();
+    if (saved && saved.clear_seq < lg.clearSeq) {
+      LS.set(V6_LEAK_RECEIPTS, JSON.stringify({ clear_seq: lg.clearSeq, hits: {} }));
+    }
+  }
+  return true;
+}
+
 function v6ApplyLeakGuardData(d, forceAccept) {
   if (!d || typeof d !== 'object' || d.ok === false) return;
   var cfgLocked = !forceAccept && Date.now() < V6.mutUntil.lg;
-  if (cfgLocked) return;
+  if (cfgLocked || !v6AdvanceLeakVersion(d)) return false;
 
   var cfg = (d.config && typeof d.config === 'object') ? d.config : d;
   var stats = (d.stats && typeof d.stats === 'object') ? d.stats : d;
@@ -855,18 +919,8 @@ function v6ApplyLeakGuardData(d, forceAccept) {
   var hasEventsArr = Array.isArray(d.events) || Array.isArray(d.items);
   if (hasEventsArr) {
     var rawArr = d.events || d.items || [];
-    var batchCounts = {};
-    rawArr.forEach(function (it) {
-      if (!it) return;
-      var mac0 = String(it.mac || '').toLowerCase();
-      var ip0 = String(it.src_ip || '');
-      var uid0 = it.uid != null ? Math.round(num(it.uid, 0)) : 0;
-      var orig0 = (String(it.origin || '').toLowerCase() === 'host' || (!it.origin && !mac0 && (uid0 > 0 || it.pkg))) ? 'host' : 'hotspot';
-      var hk = leakHitKey(orig0, uid0, mac0, ip0, it.dst_host, leakTypeBadgeCode(it.leak_type), String(it.raw_value != null ? it.raw_value : ''));
-      batchCounts[hk] = (batchCounts[hk] || 0) + 1;
-    });
     var list = rawArr.map(function (it, idx) {
-      var ev = v6NormLeakEvent(it, idx, batchCounts);
+      var ev = v6NormLeakEvent(it, idx);
       if (ev.is_blocked && ev.dst_host) {
         if (ev.origin !== 'host') {
           V6.lg.blocked_set[ev.dst_host.toLowerCase()] = 1;
@@ -881,7 +935,9 @@ function v6ApplyLeakGuardData(d, forceAccept) {
     }).filter(function (ev) {
       return !v6IsEventWhitelisted(ev, V6.lg.whitelist);
     });
-    list.sort(function (a, b) { return b.ts - a.ts; });
+    if (!d.events_epoch) list.sort(function (a, b) { return b.ts - a.ts; });
+    V6.lg.detailRevision = V6.lg.revision;
+    V6.lg.detailDirty = false;
     V6.lg.events = list.slice(0, V6.lg.capacity || 300);
     V6.lg.loadedAt = Date.now();
     V6.lg.readErr = '';
@@ -981,67 +1037,73 @@ function v6ApplyLeakGuardData(d, forceAccept) {
     V6.lg.blocked_domains = V6.lg.hotspot_blocked_domains + V6.lg.self_blocked_domains;
   }
 
-  if (hasEventsArr && V6.lg.events.length === 0) {
-    LS.set('hnc6.lg_seen_hits', String(Math.max(0, num(V6.lg.total_hits, 0))));
+  v6RefreshLeakBadges();
+  return true;
+}
+
+// 旧后端没有版本号时，窗口次数、累计次数或条数变化也需要核对完整记录。
+function v6IngestLeakSummary(d) {
+  var lg = V6.lg, previous = lg.raw_total_hits;
+  if (!v6ApplyLeakGuardData(d, false)) return;
+  if (!d.events_epoch && (lg.loadedAt || lg.readErr) && !Array.isArray(d.events) &&
+      ((d.total_hits != null && d.total_hits !== previous) ||
+       (d.buffered_events != null && d.buffered_events !== lg.events.length) ||
+       (d.window_hits != null && d.window_hits !== sum(lg.events, function (ev) { return ev.hit_count; })))) {
+    lg.detailDirty = true;
   }
-  v6SeenLeakHits();
-  if (S.page === 'vector' && V6.subtab === 'privacy') {
-    v6MarkLeakGuardSeen();
-  } else {
-    v6PaintHeaderBadges();
-    if (S.page === 'vector') v6RefreshNavBadges();
+  // 同一版本失败后有限重试。新版本到达时仍须补读，包括流未断开、自动重试已耗尽的情况。
+  if (!lg.detailDirty || lg.retryT || !V6.apiSupported.lg || !backgroundReadsAllowed() ||
+      api.writeInFlight || !(S.page === 'vector' || lg.loadedAt || v6LeakReceipts())) return;
+  if (lg.readErr) {
+    if (lg.failedEpoch === lg.epoch && lg.failedRevision === lg.revision &&
+        (lg.epoch || lg.failedTotal === lg.raw_total_hits)) return;
+    lg.retryCount = 0;
   }
+  v6LoadLeakGuard();
 }
 
 function v6PushStreamEvent(evObj) {
   if (!evObj || typeof evObj !== 'object') return;
   if (Array.isArray(evObj.events) || evObj.stats || evObj.config) {
-    v6ApplyLeakGuardData(evObj, false);
+    v6IngestLeakSummary(evObj);
     v6RefreshActiveSubviewDom();
     return;
   }
   if (!evObj.leak_type && evObj.raw_value === undefined && !evObj.raw_snippet) return;
 
-  var tmpEv = v6NormLeakEvent(evObj, Date.now() % 10000, null);
-  if (v6IsEventWhitelisted(tmpEv, V6.lg.whitelist)) return;
-  V6.lg.hit_ledger[tmpEv.hKey] = num(V6.lg.hit_ledger[tmpEv.hKey], 0) + 1;
-  tmpEv.hit_count = Math.max(tmpEv.hit_count, V6.lg.hit_ledger[tmpEv.hKey]);
+  v6MergeLeakRows([evObj]);
+}
 
-  for (var i = V6.lg.events.length - 1; i >= 0; i--) {
-    var cur = V6.lg.events[i];
-    if (cur.id === tmpEv.id) {
-      V6.lg.events.splice(i, 1);
-    } else if (cur.hKey === tmpEv.hKey) {
-      tmpEv.hit_count = Math.max(tmpEv.hit_count, num(cur.hit_count, 1) + 1);
-      V6.lg.hit_ledger[tmpEv.hKey] = tmpEv.hit_count;
-    }
-  }
-  V6.lg.events.unshift(tmpEv);
-  if (V6.lg.events.length > (V6.lg.capacity || 300)) {
-    V6.lg.events.length = V6.lg.capacity || 300;
-  }
-  V6.lg.total_hits = num(V6.lg.total_hits) + 1;
-  V6.lg.window_hits = V6.lg.total_hits;
-  if (V6.lg.raw_total_hits > 0) V6.lg.raw_total_hits += 1;
-  if (tmpEv.origin === 'host') V6.lg.host_hits = num(V6.lg.host_hits) + 1;
-  else V6.lg.hotspot_hits = num(V6.lg.hotspot_hits) + 1;
-  var devSeen = {}, appSeen = {};
-  V6.lg.events.forEach(function (x) {
-    if (x.origin === 'host') {
-      var ak = x.pkg ? ('pkg:' + String(x.pkg).toLowerCase()) : (x.uid > 0 ? ('uid:' + x.uid) : (x.app_name ? ('app:' + String(x.app_name).toLowerCase()) : 'host'));
-      appSeen[ak] = 1;
-    } else {
-      var dk = x.mac || x.src_ip;
-      if (dk) devSeen[dk] = 1;
-    }
+// 一次合并一批，按 ID 替换或新增。相同 ID 的重放不增加次数，窗口淘汰后按保留行重算。
+function v6MergeLeakRows(batch, version) {
+  var lg = V6.lg, byId = Object.create(null), added = [], delta = 0;
+  lg.events.forEach(function (ev) { byId[ev.id] = ev; });
+  batch.forEach(function (raw, i) {
+    var ev = v6NormLeakEvent(raw, i);
+    if (v6IsEventWhitelisted(ev, lg.whitelist)) return;
+    var old = byId[ev.id];
+    if (old && ev.hit_count < old.hit_count) return;
+    if (!old) added.push(ev.id);
+    delta += ev.hit_count - (old ? old.hit_count : 0);
+    byId[ev.id] = ev;
   });
-  V6.lg.hotspot_affected_devices = Math.max(V6.lg.hotspot_affected_devices, Object.keys(devSeen).length);
-  V6.lg.affected_apps = Math.max(V6.lg.affected_apps, Object.keys(appSeen).length);
-  V6.lg.affected_devices = Math.max(V6.lg.affected_devices, V6.lg.hotspot_affected_devices + V6.lg.affected_apps);
-  if (S.page === 'vector' && V6.subtab === 'privacy') v6MarkLeakGuardSeen();
-  else v6PaintHeaderBadges();
-  if (S.page === 'vector') v6RefreshNavBadges();
+  var ids = added.reverse().concat(lg.events.map(function (ev) { return ev.id; }));
+  var rows = ids.slice(0, lg.capacity).map(function (id) { return byId[id]; });
+  if (version && (rows.length !== version.buffered_events ||
+      sum(rows, function (ev) { return ev.hit_count; }) !== version.window_hits)) return false;
+  lg.events = rows;
+  lg.pushSeq++;
+  lg.raw_total_hits = version ? version.total_hits : lg.raw_total_hits + delta;
+  if (version) {
+    lg.detailRevision = version.events_revision;
+    lg.detailDirty = false;
+  }
+  // 首次完整读取未成功时，摘要中还可能有未收到明细的事件。
+  v6RecalcLeakWatermark(lg.loadedAt ? version : { window_hits: lg.total_hits + delta });
+  if (S.page === 'devices') v6RefreshDevicesBannerDom();
+  v6RefreshHeroDom();
   v6RefreshActiveSubviewDom();
+  return true;
 }
 
 // 每次只采纳同一来源的层级与核验证据，旧版字符串不得继承上一帧就绪标志。
@@ -1096,16 +1158,32 @@ function v6ApplyExpressData(response, forceAccept, aggregate) {
   if (!forceAccept && (ex.saving || ex.watching || now < V6.mutUntil.express)) return false;
   var r = v6ExpressSnapshot(response), cfg = v6ExpressConfig(r);
   if (r) v6RecordTier([r.dataplane, r.dataplane_tier]);
-  // 摘要可能来自旧缓存，优先保留刚刚取得的明细或明细读取失败的提示。
-  if (aggregate && (now - ex.directAt < 10000 || !cfg)) return false;
+  if (aggregate && !cfg) return false;
+  // 普通摘要省略常驻名单，不更新名单时间或抹去确认结果。明细失败、无效名单与空名单分开处理。
+  var omitted = aggregate && !Object.prototype.hasOwnProperty.call(r, 'forced_macs') &&
+    !Object.prototype.hasOwnProperty.call(r.config || {}, 'forced_macs');
+  if (omitted) {
+    if (ex.macsKnown) cfg.forced_macs = ex.forced_macs.slice();
+  } else {
+    ex.macsKnown = !!(cfg && cfg.forced_macs);
+    if (ex.macsKnown) {
+      ex.forced_macs = cfg.forced_macs.slice();
+      ex.macsAt = now;
+    }
+  }
+  // 执行回执仍优先用刚取得的明细。显式名单（包括 []）也用于提交前的变更核对。
+  if (aggregate && now - ex.directAt < 10000) {
+    if (!omitted && V6._committed.express) {
+      V6._committed.express = Object.assign({}, V6._committed.express, { forced_macs: cfg.forced_macs });
+    }
+    return false;
+  }
   if (!aggregate) ex.directAt = now;
   ex.readAt = now;
   ex.configKnown = !!cfg;
-  ex.macsKnown = !!(cfg && cfg.forced_macs);
   if (cfg) {
     ex.enabled = cfg.enabled;
     ex.auto_detect = cfg.auto_detect;
-    if (ex.macsKnown) ex.forced_macs = cfg.forced_macs.slice();
     V6._committed.express = cfg;
   }
   r = r || {};
@@ -1162,6 +1240,15 @@ function v6LeashConfig(r) {
   if (['enabled', 'grace_mb', 'leash_kbps'].some(function (k) { return k in r && r[k] !== cfg[k]; })) return null;
   return { enabled: cfg.enabled, grace_mb: cfg.grace_mb, leash_kbps: cfg.leash_kbps };
 }
+function v6LeashCoverage(rules) {
+  if (!Array.isArray(rules)) return '';
+  return rules.map(function (r) {
+    if (!r || !r.value) return '其他封锁规则';
+    var source = r.owner === 'update_leash' ? '更新暂停' : r.owner === 'leakguard' ? '防泄露' :
+      r.source === 'app_time' ? '应用时长' : r.source === 'category' ? '应用类别' : '连接封锁';
+    return (r.mac === '00:00:00:00:00:00' ? '全热点' : '') + source + ' ' + r.value;
+  }).join('、');
+}
 function v6ApplyLeashData(r, forceAccept, aggregate) {
   var ul = V6.leash, now = Date.now(), cfg = v6LeashConfig(r);
   if (!forceAccept && (ul.saving || now < V6.mutUntil.leash)) return false;
@@ -1185,20 +1272,29 @@ function v6ApplyLeashData(r, forceAccept, aggregate) {
   ul.hotspotAtRead = S.hotspot && S.hotspot.active === true;
   var rows = Array.isArray(r.sessions) ? r.sessions : (Array.isArray(r.leashed_flows) ? r.leashed_flows : null);
   ul.sessionsKnown = !!rows;
+  ul.pauseKnown = r.pause_available !== false;
+  ul.pauseError = ul.pauseKnown ? '' : String(r.pause_error || '暂停状态未知，请重新读取');
+  ul.sampleError = String(r.sample_error || '');
   var counts = Object.create(null);
   ul.sessions = (rows || []).filter(function (s) { return s && typeof s === 'object'; }).map(function (s) {
     var mac = v6ValidMac(s.mac) ? String(s.mac).trim().toLowerCase() : '';
     var d = mac && !S.devicesStale ? devBy(mac) : null;
     var key = String(s.session_key || s.id || ''), host = String(s.dst_host || s.dst_ip || '');
-    var download = v6FlowNumber(s.down_bytes, Number.MAX_SAFE_INTEGER, null);
-    var remaining = v6FlowNumber(s.grace_remaining_bytes, Number.MAX_SAFE_INTEGER, null);
-    var bps = v6FlowNumber(s.down_bps, Number.MAX_SAFE_INTEGER, null);
+    var accounting = s.accounting == null ? 'available' : s.accounting;
+    var download = accounting === 'available' || accounting === 'partial' ? v6FlowNumber(s.down_bytes, Number.MAX_SAFE_INTEGER, null) : null;
+    var remaining = accounting === 'available' ? v6FlowNumber(s.grace_remaining_bytes, Number.MAX_SAFE_INTEGER, null) : null;
+    var bps = s.rate_available === false || download == null ? null : v6FlowNumber(s.down_bps, Number.MAX_SAFE_INTEGER, null);
     var state = String(s.state || '');
     var paused = s.paused === true || state === 'paused', bypass = s.bypass_once === true || state === 'bypassed';
     var target = state === 'leashed' && !paused && !bypass;
+    // 新接口逐行核对所有地址。旧版只提供展示地址时仍按原方式保守比对。
+    var owner = s.owner_verified == null ? !(d && d.ip && s.src_ip && d.ip !== s.src_ip) : s.owner_verified === true;
+    var identity = !!(mac && host && key === mac + '|' + host && !/^(00:00:00:00:00:00|ff:ff:ff:ff:ff:ff|02:5e:00:)/.test(mac) && !(paused && bypass));
     counts[key] = (counts[key] || 0) + 1;
     return {
       session_key: key, mac: mac, src_ip: String(s.src_ip || ''), dst_host: host,
+      accounting: accounting, coverage: v6LeashCoverage(s.covering_rules), identity: identity,
+      owner_verified: s.owner_verified, applied_verified: s.applied_verified, owner: owner,
       devName: s.device_name || (d && d.name) || mac || s.src_ip || '归属未知',
       vendor_label: String(s.vendor_label || ''), state: state, paused: paused, bypass_once: bypass, target: target,
       down_mb: download == null ? null : download / 1048576,
@@ -1206,15 +1302,20 @@ function v6ApplyLeashData(r, forceAccept, aggregate) {
       cur_kbps: bps == null ? null : bps * 8 / 1000,
       applied_kbps: target ? v6FlowNumber(s.applied_kbps, 1000000, 0) : 0,
       // 服务端一次放行支持省略选择器。页面只允许操作当前这一台设备和这一组域名。
-      selectable: !!(mac && host && key === mac + '|' + host && !/^(00:00:00:00:00:00|ff:ff:ff:ff:ff:ff|02:5e:00:)/.test(mac) &&
-        !(paused && bypass) && !(d && d.ip && s.src_ip && d.ip !== s.src_ip))
+      selectable: identity && ul.pauseKnown && (owner || paused && r.pause_available === true)
     };
   });
   var targets = 0, verified = 0;
+  ul.verifiedCount = 0;
   ul.sessions.forEach(function (s) {
-    if (counts[s.session_key] !== 1) s.selectable = false;
+    if (counts[s.session_key] !== 1) s.selectable = s.identity = false;
     if (s.target) targets++;
-    if (s.target && s.applied_kbps > 0 && s.applied_kbps === ul.leash_kbps && s.selectable) verified++;
+    // 批次核对以执行回执为准。操作权限只影响本行，不能抹掉另一设备的有效回执。
+    var applied = s.target && s.applied_kbps > 0 && s.applied_kbps === ul.leash_kbps &&
+      (s.applied_verified === true || s.applied_verified == null && s.owner_verified == null);
+    if (applied) verified++;
+    s.verified = !!(applied && s.identity && s.owner);
+    if (s.verified) ul.verifiedCount++;
   });
   ul.leashed_count = v6FlowNumber(r.leashed_count, Number.MAX_SAFE_INTEGER, targets);
   ul.applied_count = v6FlowNumber(r.applied_count, Number.MAX_SAFE_INTEGER, null);
@@ -1234,7 +1335,7 @@ function v6LeashReading(ul) {
     return view;
   }
   view.fresh = true;
-  if (active && ul.evidence) view.applied = ul.applied_count;
+  if (active && ul.evidence) view.applied = ul.verifiedCount;
   if (status === 'partial' || status === 'failed') {
     view.text = status === 'failed' ? '规则执行失败' : '规则部分执行';
     if (view.applied > 0) view.text += ' · 已核验 ' + view.applied + '/' + ul.leashed_count;
@@ -1244,6 +1345,15 @@ function v6LeashReading(ul) {
     view.text = '共享上限已核验 ' + view.applied + ' 项'; view.tone = 'ok';
   } else if (status === 'idle' && !ul.leashed_count) {
     view.text = ul.enabled ? '策略待命' : '配置已关闭'; view.tone = 'ok';
+  }
+  var issue = [ul.pauseError, ul.sampleError].filter(Boolean).join(' · ');
+  if (active && ul.enabled && ul.sessions.some(function (s) { return !s.paused && s.accounting !== 'available'; })) {
+    if (status === 'idle') view.text = '更新计量不完整';
+    issue = [issue, '部分下载缺少计数，剩余额度未知'].filter(Boolean).join(' · ');
+  }
+  if (issue) {
+    view.detail = [view.detail, issue].filter(Boolean).join(' · ');
+    view.tone = 'warn';
   }
   return view;
 }
@@ -1266,6 +1376,8 @@ function v6EffectiveTempC(th) {
 }
 
 function v6ThermoStageZh(stage) {
+  if (V6.thermo.release_pending) return '解除限速未完成，将自动重试';
+  if (V6.thermo.apply_pending) return '温控限速未同步，将自动重试';
   if (!V6.thermo.enabled) return '已关闭';
   if (v6IsThermoSensorUnreadable(V6.thermo)) return '温度传感器不可读（已安全跳过控温）';
   if (V6.thermo.bat_available === null && !(v6EffectiveTempC(V6.thermo) > 0)) return '待读取';
@@ -1300,6 +1412,9 @@ function v6ApplyThermoData(r, forceAccept) {
   var hasThermoSnap = !forceAccept || (bat != null || r.temp_c != null || r.stage != null || r.effective_stage != null || r.raw_thermal_stage != null || typeof r.bat_available === 'boolean' || 'reason_code' in r || 'reason_zh' in r || 'reason' in r);
   if (hasThermoSnap) {
     V6.thermo.is_charging = V6.thermo.vector_express_active = false;
+    V6.thermo.release_pending = r.thermo_release_pending === true;
+    V6.thermo.apply_pending = V6.thermo.release_pending || r.thermo_apply_pending === true;
+    V6.thermo.suppressed = r.thermo_suppressed === true;
     V6.thermo.raw_stage = 0;
   }
   if (r.reason_code != null || (bat && bat.reason_code != null)) {
@@ -1826,7 +1941,7 @@ function v6IngestVectorSync(r, hotspotRev) {
   var hgSrc = ext.host_guardian || r.host_guardian || v.host_guardian || null;
   var sfSrc = r.self_firewall || ext.self_firewall || v.self_firewall || null;
 
-  if (lgSrc) v6ApplyLeakGuardData(lgSrc, false);
+  if (lgSrc) v6IngestLeakSummary(lgSrc);
   var currentHotspot = hotspotRev == null || hotspotRev === (S.hotspotRev || 0);
   if (exSrc && currentHotspot) v6ApplyExpressData(exSrc, false, true);
   if (ulSrc && currentHotspot) v6ApplyLeashData(ulSrc, false, true);
@@ -1878,18 +1993,39 @@ function v6InvalidateReads() {
   if (S.page === 'vector') v6RefreshActiveSubviewDom();
 }
 
-function v6LoadLeakGuard(forceAccept) {
+function v6RetryLeakRead() {
+  var lg = V6.lg, waits = [1000, 4000, 12000];
+  if (lg.retryT || lg.retryCount >= waits.length || !V6.apiSupported.lg || !backgroundReadsAllowed()) return;
+  lg.retryT = setTimeout(function () {
+    lg.retryT = 0;
+    if (!backgroundReadsAllowed()) return;
+    if (api.writeInFlight || Date.now() < V6.mutUntil.lg) v6RetryLeakRead();
+    else v6LoadLeakGuard();
+  }, waits[lg.retryCount++]);
+}
+
+function v6LoadLeakGuard(forceAccept, following) {
   var guardGen = (typeof api === 'object' && api) ? (api.writeGen || 0) : 0;
   if (v6LeakRead && v6LeakRead.gen === guardGen && (!forceAccept || v6LeakRead.force)) return v6LeakRead.promise;
-  var slot = v6LeakRead = { gen: guardGen, force: !!forceAccept };
+  var lg = V6.lg;
+  if (lg.retryT) clearTimeout(lg.retryT);
+  lg.retryT = 0;
+  if (forceAccept) lg.retryCount = 0;
+  var slot = v6LeakRead = { gen: guardGen, force: !!forceAccept, pushSeq: lg.pushSeq };
   var accept = function () {
     return v6LeakRead === slot && backgroundReadsAllowed() && guardGen === (api.writeGen || 0) && !api.writeInFlight;
   };
   slot.promise = api.get(V6_API.lgEvents, null, { timeout: 8000 }).then(function (r) {
     if (!accept() || (!forceAccept && Date.now() < V6.mutUntil.lg)) return null;
     if (!r || r.ok === false || (!Array.isArray(r.events) && !Array.isArray(r.items))) throw new Error('安检记录读取不完整');
+    // 旧后端的帧不带版本号。读取期间收到推送时只补读一次，避免旧快照抹掉已展示的行。
+    if (slot.pushSeq !== lg.pushSeq || v6ApplyLeakGuardData(r, !!forceAccept) === false) {
+      slot.follow = true;
+      return null;
+    }
+    slot.complete = true;
+    lg.retryCount = 0;
     V6.apiSupported.lg = true;
-    v6ApplyLeakGuardData(r, !!forceAccept);
     V6.loaded = true;
     if (S.page === 'vector') {
       v6RefreshHeroDom();
@@ -1900,12 +2036,31 @@ function v6LoadLeakGuard(forceAccept) {
     return r;
   }).catch(function (e) {
     if (accept()) {
+      if (slot.pushSeq !== lg.pushSeq) {
+        slot.follow = true;
+        return null;
+      }
       if (e && e.status === 404) V6.apiSupported.lg = false;
-      V6.lg.readErr = errText(e);
-      if (S.page === 'vector' && V6.subtab === 'privacy') v6RefreshActiveSubviewDom();
+      lg.readErr = errText(e);
+      lg.failedEpoch = lg.epoch;
+      lg.failedRevision = lg.revision;
+      lg.failedTotal = lg.raw_total_hits;
+      if (S.page === 'vector') {
+        v6RetryLeakRead();
+        if (V6.subtab === 'privacy') v6RefreshActiveSubviewDom();
+      }
     }
     return null;
-  }).then(function (r) { if (v6LeakRead === slot) v6LeakRead = null; return r; });
+  }).then(function (r) {
+    if (v6LeakRead === slot) {
+      v6LeakRead = null;
+      if (slot.follow && backgroundReadsAllowed()) {
+        if (!following) return v6LoadLeakGuard(false, true);
+        v6RetryLeakRead();
+      }
+    }
+    return r;
+  });
   return slot.promise;
 }
 
@@ -1960,24 +2115,49 @@ function v6StartLeakGuardSSE() {
       V6.lg.sseActive = true;
       v6UpdateStreamBadgeDom();
     };
-    stream.addEventListener('ready', function () {
-      if (V6.sse !== stream) return;
-      V6.lg.sseActive = true;
+    var batch = [];
+    stream.addEventListener('ready', function (ev) {
+      if (V6.sse !== stream || !backgroundReadsAllowed()) return;
+      var lg = V6.lg, ready = {};
+      try { ready = JSON.parse(ev.data); } catch (_) {}
+      lg.sseActive = true;
       v6UpdateStreamBadgeDom();
+      if (ready) v6AdvanceLeakVersion(ready);
+      if ((lg.streamLost || !lg.loadedAt || lg.detailDirty) && !api.writeInFlight &&
+          (S.page === 'vector' || lg.loadedAt || v6LeakReceipts())) v6LoadLeakGuard();
+      lg.streamLost = false;
     });
     var onPayload = function (ev) {
       if (V6.sse !== stream || !backgroundReadsAllowed() || !ev || !ev.data) return;
-      try {
-        var data = JSON.parse(ev.data);
-        v6PushStreamEvent(data);
-      } catch (_) {}
+      var data;
+      try { data = JSON.parse(ev.data); } catch (_) { return; }
+      if (ev.type === 'leak' && data && data.events_epoch) {
+        // 以 revision 帧提交整批；未收到完整批次时不更改已读进度。
+        if (batch.length < 2000) batch.push(data);
+      } else v6PushStreamEvent(data);
     };
+    stream.addEventListener('revision', function (ev) {
+      if (V6.sse !== stream || !backgroundReadsAllowed()) return;
+      var rows = batch, lg = V6.lg, end;
+      batch = [];
+      try { end = JSON.parse(ev.data); } catch (_) { return; }
+      if (!end || !end.events_epoch || !Number.isSafeInteger(end.events_revision)) return;
+      if (end.events_epoch === lg.epoch && end.events_revision <= lg.detailRevision && lg.loadedAt) return;
+      var matches = !end.reset && lg.loadedAt && !lg.readErr && end.events_epoch === lg.epoch &&
+        end.clear_seq === lg.clearSeq && end.previous_revision === lg.detailRevision &&
+        rows.length === end.updates && rows.every(function (row) {
+          return row.events_epoch === end.events_epoch && row.events_revision === end.events_revision;
+        });
+      if (!v6AdvanceLeakVersion(end)) return;
+      if (!matches || !v6MergeLeakRows(rows, end)) v6IngestLeakSummary(end);
+    });
     stream.onmessage = onPayload;
     stream.addEventListener('leak', onPayload);
     stream.addEventListener('snapshot', onPayload);
     stream.onerror = function () {
       if (V6.sse !== stream) return;
       V6.lg.sseActive = false;
+      V6.lg.streamLost = true;
       try { stream.close(); } catch (_) {}
       V6.sse = null;
       V6.lg.sseFailed = true;
@@ -2000,6 +2180,10 @@ function v6EnsureLeakStream() {
 }
 
 function v6StopLeakGuardSSE() {
+  // 隐藏时作废明细读取槽，回到前台不复用旧请求（包括没有 SSE 的 WebView）。
+  v6LeakRead = null;
+  clearTimeout(V6.lg.retryT);
+  V6.lg.retryT = V6.lg.retryCount = 0;
   clearTimeout(V6.sseRetryT);
   V6.sseRetryT = 0;
   if (V6.sse) {
@@ -2009,6 +2193,10 @@ function v6StopLeakGuardSSE() {
   }
   V6.lg.sseActive = false;
   V6.lg.sseFailed = false;
+  if (!document.hidden && S.page === 'vector') {
+    v6RefreshHeroDom();
+    v6UpdateStreamBadgeDom();
+  }
 }
 
 /* ── 顶栏、底栏与跨页面徽章渲染（含已读水位消点逻辑） ── */
@@ -2041,8 +2229,7 @@ function v6IsDeviceEscorted(mac) {
 function v6IsDeviceLeashed(d) {
   if (!d || !d.online || S.devicesStale || !v6LeashReading(V6.leash).applied) return false;
   return V6.leash.sessions.some(function (s) {
-    return s.selectable && s.target && s.mac === d.mac && s.applied_kbps === V6.leash.leash_kbps &&
-      !(d.ip && s.src_ip && d.ip !== s.src_ip);
+    return s.verified && s.mac === d.mac && (s.owner_verified === true || !(d.ip && s.src_ip && d.ip !== s.src_ip));
   });
 }
 
@@ -2106,6 +2293,9 @@ function v6DevicesStripHtml() {
     dotCls = 'bad';
   } else if (!hv.overall.ok) {
     parts.push(hv.overall.text);
+    dotCls = 'warn';
+  } else if (hsActive && V6.thermo.apply_pending) {
+    parts.push(v6ThermoStageZh(V6.thermo.stage));
     dotCls = 'warn';
   } else if (V6.thermo.enabled && !sensorUnreadable && V6.thermo.stage >= 2) {
     parts.push('机身偏热已启动降温保护' + (tempTxt ? '（' + tempTxt + '）' : ''));
@@ -2181,11 +2371,13 @@ function v6SettingsBodyHtml() {
       '<button type="button" class="v6-mini-btn press" data-v6-act="open-scalpel" data-scope="all" data-mac="" data-ip="" data-name="">管理连接</button>' +
     '</div>' +
     '<div class="row">' +
-      '<span class="tx"><div class="t">整机配置一键备份与恢复</div>' +
-      '<div class="s">导出或恢复全部设备备注、本机防火墙规则与智能护航参数</div></span>' +
+      '<span class="tx"><div class="t">配置快照备份与恢复</div>' +
+      '<div class="s">配置快照不含自定义域名规则（含发现页确认项）和已导入的规则包，请单独迁移</div></span>' +
       '<span style="display:inline-flex;gap:6px;flex-wrap:wrap">' +
         '<button type="button" class="v6-mini-btn press" data-v6-act="backup-export">导出备份</button>' +
         '<button type="button" class="v6-mini-btn press" data-v6-act="backup-import-pick">恢复备份</button>' +
+        '<button type="button" class="v6-mini-btn press" data-set-vault="domains-export">导出自定义域名</button>' +
+        '<button type="button" class="v6-mini-btn press" data-set-vault="domains-import">恢复自定义域名</button>' +
       '</span>' +
     '</div>';
 }
@@ -2284,8 +2476,17 @@ function v6HeroHeadlineInfo() {
   var effTemp = v6EffectiveTempC(V6.thermo);
 
   var hv = v6BulkheadHumanHtml(true);
+  if (S.connected === false) {
+    return { dot: 'warn', title: '与 HNC 后端连接中断', sub: '正在重试，等待重新读取护航状态' };
+  }
+  if (hv.overall.state === 'stale') {
+    return { dot: 'warn', title: '健康数据已过期', sub: '等待新的健康快照，当前策略状态待确认' };
+  }
   if (hv.overall.state === 'bad') {
     return { dot: 'bad', title: '部分底层服务异常，已自动隔离降级', sub: '基础联网不受影响，点击右侧状态按钮可查看具体模块' };
+  }
+  if (hsActive && V6.thermo.apply_pending) {
+    return { dot: 'warn', title: v6ThermoStageZh(V6.thermo.stage), sub: '当前队列可能仍沿用上一次限速' };
   }
   if (V6.thermo.enabled && !v6IsThermoSensorUnreadable(V6.thermo) && V6.thermo.stage >= 2) {
     return {
@@ -2359,7 +2560,7 @@ function v6BulkheadHumanHtml(wantVerdict) {
   var nowMs = (typeof Date !== 'undefined' && Date.now) ? Date.now() : 0;
   var ageMs = (snap && snap.observedAt) ? (nowMs - snap.observedAt) : -1;
   var ttlMs = (snap && snap.ttlMs > 0) ? snap.ttlMs : 60000;
-  var fresh = !!(snap && !S.coreSyncErr && ageMs >= 0 && ageMs <= ttlMs);
+  var fresh = !!(snap && !snap.offline && S.connected !== false && !S.coreSyncErr && ageMs >= 0 && ageMs <= ttlMs);
   var unsupported = S.vectorSyncState === 'unsupported';
   var items = map.map(function (it) {
     var st = bh ? bh[it[0]] : null;
@@ -2459,6 +2660,8 @@ function v6RenderHeroCardHtml() {
   var hl = v6HeroHeadlineInfo();
   var hv = v6BulkheadHumanHtml(true);
   var allOk = hv.overall.ok;
+  V6.healthDeadline = hv.fresh ? S.coreSnap.observedAt + hv.ttlMs : 0;
+  var stale = S.connected === false || !!(S.coreSnap && !hv.fresh);
   var focus = typeof focusLayout === 'function' && focusLayout();
   // Remember a manual collapse for this report, across refreshes and layouts.
   // A new fault (including a core failure while a component is already down)
@@ -2489,7 +2692,9 @@ function v6RenderHeroCardHtml() {
       : (V6.thermo.stage >= 2
         ? (tempShort + ' · 降温中')
         : (tempShort + (batShort ? (' · ' + batShort) : ' · 正常'))));
+  if (V6.thermo.apply_pending) thSub = v6ThermoStageZh(V6.thermo.stage);
   var thStateCls = (!sensorUnreadable && V6.thermo.stage >= 2) ? 'th-hot' : ((!sensorUnreadable && V6.thermo.stage === 1) ? 'th-warn' : 'th-ok');
+  if (stale) expSub = leashSub = thSub = '状态待刷新';
   var bSvg = typeof bentoSvg === 'function' ? bentoSvg : function (k) { return v6Svg(k === 'sqm' ? 'express' : k); };
 
   var headline = '<div class="v6-hero-top" data-mkey="v6-hero-top">' +
@@ -2514,15 +2719,15 @@ function v6RenderHeroCardHtml() {
       '</button>' +
     '</div>';
   var shortcuts = '<div class="cc-bento-row" data-mkey="v6-bento-row" role="group" aria-label="核心护航快捷控制">' +
-      '<button type="button" class="cc-tile sqm-tile press' + (V6.express.configKnown && V6.express.enabled ? ' on sqm-on' : '') + '" data-v6-tile="express">' +
+      '<button type="button" class="cc-tile sqm-tile press' + (!stale && V6.express.configKnown && V6.express.enabled ? ' on sqm-on' : '') + '" data-v6-tile="express">' +
         '<span class="cc-orb">' + bSvg('sqm') + '</span>' +
         '<span class="cc-txt"><b>游戏通话优先</b><small>' + escapeHtml(expSub) + '</small></span>' +
       '</button>' +
-      '<button type="button" class="cc-tile qos-tile press' + (leashView.fresh && V6.leash.enabled ? ' on qos-on' : '') + '" data-v6-tile="leash">' +
+      '<button type="button" class="cc-tile qos-tile press' + (!stale && leashView.fresh && V6.leash.enabled ? ' on qos-on' : '') + '" data-v6-tile="leash">' +
         '<span class="cc-orb">' + bSvg('leash') + '</span>' +
         '<span class="cc-txt"><b>后台更新限幅</b><small>' + escapeHtml(leashSub) + '</small></span>' +
       '</button>' +
-      '<button type="button" class="cc-tile th-tile press' + (V6.thermo.enabled ? (' on ' + thStateCls) : '') + '" data-v6-tile="thermo">' +
+      '<button type="button" class="cc-tile th-tile press' + (!stale && V6.thermo.enabled ? (' on ' + thStateCls) : '') + '" data-v6-tile="thermo">' +
         '<span class="cc-orb">' + bSvg('thermo') + '</span>' +
         '<span class="cc-txt"><b>机身温控</b><small>' + escapeHtml(thSub) + '</small></span>' +
       '</button>' +
@@ -2711,11 +2916,14 @@ function v6LeashRows(ul, view) {
     !v6IsHotspotActive() ? '热点未开启，等待新会话' : '本次未观测到符合条件的更新会话') + '</span></div>';
   return '<div class="v6-flow-list">' + list.map(function (s, i) {
     var current = view.fresh && v6IsHotspotActive();
-    var verified = view.applied > 0 && s.selectable && s.target && s.applied_kbps === ul.leash_kbps;
-    var state = !view.fresh ? '待刷新' : s.paused ? '已设暂停' : !current ? '待刷新' : s.bypass_once ? '本次放行标记' :
-      verified ? '共享上限已核验' : s.target ? '限幅待核验' : s.state === 'grace_fullspeed' ?
+    var verified = view.applied > 0 && s.verified;
+    var state = !view.fresh ? '待刷新' : !ul.pauseKnown ? '暂停状态未知' : s.paused ? '已设暂停' : !current ? '待刷新' :
+      s.bypass_once ? '本次放行标记' : verified ? '共享上限已核验' : s.target ? '限幅待核验' :
+      s.state === 'waiting_resume' ? '等待续传' : s.accounting !== 'available' ? '计量不完整' : s.state === 'grace_fullspeed' ?
         '额度内' + (s.rem_mb == null ? '' : ' · 余 ' + trim0(s.rem_mb.toFixed(1)) + ' MiB') : '状态未知';
-    var amount = s.down_mb == null ? '累计未知' : '累计 ' + trim0(s.down_mb.toFixed(1)) + ' MiB';
+    var amount = s.down_mb == null ? '累计未知' : s.accounting === 'partial' ?
+      '累计至少 ' + trim0((Math.floor(s.down_mb * 10) / 10).toFixed(1)) + ' MiB' : '累计 ' + trim0(s.down_mb.toFixed(1)) + ' MiB';
+    if (s.accounting !== 'available') amount += ' · 余量未知';
     var rate = current && s.cur_kbps != null ? '采样 ' + trim0((s.cur_kbps / 1000).toFixed(3)) + ' Mbps' : '速率待采样';
     var attrs = ' data-skey="' + escapeHtml(s.session_key) + '" data-mac="' + escapeHtml(s.mac) + '" data-host="' + escapeHtml(s.dst_host) + '"';
     var controls = '';
@@ -2733,7 +2941,8 @@ function v6LeashRows(ul, view) {
       '<div class="v6-flow-main"><div class="v6-flow-t"><span class="v6-mono-badge b-' +
         (verified ? 'ok' : s.paused ? 'bad' : s.target ? 'warn' : 'acc') + '">' + state + '</span><span>' +
         escapeHtml(s.devName) + ' · ' + escapeHtml(s.vendor_label || s.dst_host || '未知服务') + '</span></div>' +
-        '<div class="v6-flow-s">' + amount + ' · ' + escapeHtml(s.dst_host || '未知地址') + ' · ' + rate + '</div></div>' +
+        '<div class="v6-flow-s">' + amount + ' · ' + escapeHtml(s.dst_host || '未知地址') + ' · ' + rate + '</div>' +
+        (s.coverage && ul.pauseKnown ? '<div class="note warn">仍受以下规则限制 · ' + escapeHtml(s.coverage) + '</div>' : '') + '</div>' +
       '<div style="display:inline-flex;gap:6px;flex-wrap:wrap">' + controls + '</div></div>';
   }).join('') + '</div>';
 }
@@ -2826,11 +3035,18 @@ function v6RenderThermoCardHtml() {
     }
   }
 
+  if (th.apply_pending) {
+    stBadgeCls = 'b-warn';
+    stDotCls = 'warn';
+    extraNotes += '<div class="note" style="margin:0;color:var(--badge-warn)">当前队列可能仍沿用上一次限速。</div>';
+  } else if (th.suppressed && th.enabled && th.stage2_shaper_enabled) {
+    extraNotes += '<div class="note" style="margin:0">规则撤销期间暂停温控限速，撤销满十分钟后按当时的温度重新判断。</div>';
+  }
   var giColor = (!sensorUnreadable && th.stage >= 2) ? 'red' : 'orange';
   var button = toggle(th.enabled, 'data-v6-tog="thermo" aria-label="高温与低电量自动保护总开关"');
   var body = '<div class="v6-scard-body">' +
       '<div class="v6-thermo-flags">' +
-        '<span class="v6-mono-badge ' + stBadgeCls + '"><span class="v6-dot ' + stDotCls + '"></span>' + escapeHtml(sensorUnreadable ? '温度传感器不可读（已安全跳过控温）' : v6ThermoStageZh(th.stage)) + '</span>' +
+        '<span class="v6-mono-badge ' + stBadgeCls + '"><span class="v6-dot ' + stDotCls + '"></span>' + escapeHtml(v6ThermoStageZh(th.stage)) + '</span>' +
         tempBadges +
         (batStr ? '<span class="v6-mono-badge">电量 ' + escapeHtml(batStr) + '</span>' : '') +
         (th.is_charging ? '<span class="v6-mono-badge">充电中</span>' : '') +
@@ -2857,7 +3073,7 @@ function v6RenderThermoCardHtml() {
     '</div>';
   if (typeof focusLayout === 'function' && focusLayout()) {
     var reading = (hasTemp ? effTemp.toFixed(1) + '°C · ' : '') + v6ThermoStageZh(th.stage);
-    var attention = sensorUnreadable || th.enabled && (th.stage >= 1 || th.low_battery_cruise);
+    var attention = th.apply_pending || sensorUnreadable || th.enabled && (th.stage >= 1 || th.low_battery_cruise);
     if (th.enabled && !sensorUnreadable && th.low_battery_cruise) reading += ' · 低电量省电中';
     return v6FocusDisclosure('thermo', '高温与低电量保护', reading, gi(giColor, 'thermo'), button,
       '<div class="note">热点发热时降低后台负载，温控豁免仅适用于二阶降温。</div>' + body,
@@ -3159,7 +3375,12 @@ function v6LoadHostTraffic(manual) {
   }, function (r) {
     var t = V6.host.traffic;
     t.available = true;
+    t.rate_source = r.rate_source || 'unavailable';
     t.rate_warming_up = r.rate_warming_up === true;
+    t.rate_valid_for_ms = r.rate_valid_for_ms;
+    t.history_limited = r.history_limited === true;
+    t.history_source = r.history_source || '';
+    t.history_reason_code = r.history_reason_code || '';
     t.bg_split_available = r.bg_split_available !== false;
     t.summary = r.summary || {};
     t.apps = r.apps;
@@ -3197,6 +3418,7 @@ function v6LoadHostPrivacy(forceAccept) {
 
 function v6ApplyHostFirewallData(r) {
   if (!r || typeof r !== 'object') return;
+  V6.host.firewall.reselect_uids = Array.isArray(r.reselect_uids) ? r.reselect_uids.slice() : [];
   V6.host.firewall.sync_dirty = r.sync_dirty === true;
   V6.host.firewall.last_sync_error = r.sync_dirty ? String(r.last_sync_error || '').slice(0, 180) : '';
   V6.host.firewall.updated_at = num(r.updated_at, 0);
@@ -3219,6 +3441,7 @@ function v6ApplyHostFirewallData(r) {
         uid: u,
         sdk_sandbox_uid: Math.round(num(it.sdk_sandbox_uid, 0)),
         pkg: v6CleanHostRealPkg(it.pkg || it.package || ''),
+        packages: Array.isArray(it.packages) ? it.packages.slice().sort() : [],
         app_name: String(it.app_name || it.display_name || ''),
         mode: v6NormFwMode(it.mode),
         block_targets: bTargets,
@@ -3404,30 +3627,74 @@ function v6FetchHostAppFlows() {
 
 function v6HostFirewallPendingHtml() {
   var fw = V6.host.firewall;
-  return fw.sync_dirty ? '<div class="note warn">已保存的规则仍待防火墙同步' +
-    (fw.last_sync_error ? ' · ' + escapeHtml(fw.last_sync_error) : '') + '</div>' : '';
+  var stale = fw.reselect_uids || [];
+  return (stale.length ? '<div class="note warn">应用归属已变化，旧规则已停用。请重新选择 UID ' +
+    escapeHtml(stale.join('、')) + ' 对应的应用。</div>' : '') +
+    (fw.sync_dirty ? '<div class="note warn">已保存的规则仍待防火墙同步' +
+    (fw.last_sync_error ? ' · ' + escapeHtml(fw.last_sync_error) : '') + '</div>' : '');
 }
 
-function v6HostAppSheetIpTargetsInnerHtml(uid, pkg, appName) {
+function v6HostAppSheetIpTargetsInnerHtml(uid, pkg, appName, members) {
   var note = v6HostReadNote('fw');
   if (note) return note;
   var pending = v6HostFirewallPendingHtml();
-  var targets = v6HostUidBlockTargets(uid);
+  // 沙盒继承的 IP 规则只能从宿主入口调整。
+  var rule = V6.host.firewall.uid_map[String(uid)];
+  var targets = rule && rule.block_targets || [];
   if (!targets.length) return pending;
   var cleanPkg = v6CleanHostRealPkg(pkg);
+  if (rule.packages && rule.packages.length) {
+    if ((members || []).join(',') !== rule.packages.join(',') ||
+        (cleanPkg && members.indexOf(cleanPkg) < 0) || (rule.pkg && members.indexOf(rule.pkg) < 0)) {
+      return pending + '<div class="note warn">应用归属已变化，请重新选择。</div>';
+    }
+    // 同一共享 UID 的流量行与目标规则可能由不同成员代表。
+    cleanPkg = rule.pkg || cleanPkg;
+  }
   var disp = v6HostEventAppLabel(appName, cleanPkg, uid);
   return pending + '<div style="margin:12px 0 4px">' +
     '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px">' +
       '<b style="font-size:12.5px;color:var(--text-2)">该应用的目标 IP 规则（' + targets.length + ' 项）</b>' +
-      (targets.length > 1 ? '<button type="button" class="v6-mini-btn ok press" data-v6-act="host-uid-ip-clear" data-uid="' + uid + '" data-pkg="' + escapeHtml(cleanPkg) + '" data-name="' + escapeHtml(disp) + '">全部解封</button>' : '') +
+      (targets.length > 1 ? '<button type="button" class="v6-mini-btn ok press" data-v6-act="host-uid-ip-clear" data-uid="' + uid + '" data-pkg="' + escapeHtml(cleanPkg) + '" data-name="' + escapeHtml(disp) + '"' + v6HostMembersAttr(rule) + '>全部解封</button>' : '') +
     '</div>' +
     '<div class="v6-flow-list">' + targets.map(function (t) {
       return '<div class="v6-flow-item" data-mkey="hsip-' + uid + '-' + escapeHtml(t) + '">' +
         '<div class="v6-flow-main"><div class="v6-flow-t"><span class="v6-mono-badge b-bad">IP拦截</span><span class="mono">' + escapeHtml(t) + '</span></div></div>' +
-        '<button type="button" class="v6-mini-btn ok press" data-v6-act="host-ip-unblock" data-uid="' + uid + '" data-ip="' + escapeHtml(t) + '" data-pkg="' + escapeHtml(cleanPkg) + '" data-name="' + escapeHtml(disp) + '">解除封禁</button>' +
+        '<button type="button" class="v6-mini-btn ok press" data-v6-act="host-ip-unblock" data-uid="' + uid + '" data-ip="' + escapeHtml(t) + '" data-pkg="' + escapeHtml(cleanPkg) + '" data-name="' + escapeHtml(disp) + '"' + v6HostMembersAttr(rule) + '>解除封禁</button>' +
       '</div>';
     }).join('') + '</div>' +
   '</div>';
+}
+
+// 点击详情时固定当时看到的完整成员，防止后台刷新将用户的选择悄悄换成新应用。
+function v6HostMembersAttr(app) {
+  return Array.isArray(app.packages) && app.packages.length
+    ? ' data-members="' + escapeHtml(app.packages.join(',')) + '"' : '';
+}
+
+function v6HostSharedBadge(app) {
+  return Array.isArray(app.packages) && app.packages.length > 1
+    ? '<span class="v6-mono-badge b-warn">共享 UID · ' + app.packages.length + ' 包合计</span>' : '';
+}
+
+function v6HostSharedNames(members) {
+  return Array.isArray(members) && members.length > 1
+    ? '<div class="note warn" style="overflow-wrap:anywhere">共享 UID 的用量为所有成员合计。更改规则会影响 ' +
+      escapeHtml(members.join('、')) + '。</div>' : '';
+}
+
+function v6HostAppOwnerHtml(uid, members) {
+  var html = v6HostSharedNames(members);
+  var appId = uid % 100000;
+  if (appId < 20000 || appId > 29999 || V6.host.fwErr || !V6.host.fwLoadedAt) return html;
+  var map = V6.host.firewall.uid_map, parent = map[String(uid - 10000)];
+  if (!parent) return html;
+  var mode = parent.mode === 'allow' ? '单独的 IP 限制' : v6FwModeZh(parent.mode);
+  return html + '<div class="note warn">' + (map[String(uid)] ? '移除沙盒规则后将继承' : '当前继承') +
+    '宿主 UID ' + parent.uid + ' 的' + mode + ' ' +
+    '<button type="button" class="v6-mini-btn press" data-v6-act="host-app-open" data-uid="' + parent.uid +
+    '" data-pkg="' + escapeHtml(parent.pkg) + '" data-name="' + escapeHtml(parent.app_name) + '"' +
+    v6HostMembersAttr(parent) + '>查看宿主规则</button></div>';
 }
 
 function v6PaintHostAppSheetFwButtons() {
@@ -3437,15 +3704,18 @@ function v6PaintHostAppSheetFwButtons() {
   $$('#v6-host-fw-picker [data-fw-mode]').forEach(function (b) {
     var m = b.getAttribute('data-fw-mode');
     b.classList.toggle('on', m === curMode);
-    if (!b.classList.contains('busy')) b.disabled = !curMode || (m !== 'allow' && v6IsHostAppProtected(st.uid, st.pkg));
+    if (!b.classList.contains('busy')) b.disabled = !curMode || (m !== 'allow' && (v6IsHostAppProtected(st.uid, st.pkg) ||
+      (st.packages || []).some(function (p) { return v6IsHostAppProtected(st.uid, p); })));
   });
+  var owner = document.getElementById('v6-host-sheet-owner');
+  if (owner) morph(owner, v6HostAppOwnerHtml(st.uid, st.packages || []));
   var ipBox = document.getElementById('v6-host-sheet-ips');
   if (ipBox) {
-    morph(ipBox, v6HostAppSheetIpTargetsInnerHtml(st.uid, st.pkg, st.appName));
+    morph(ipBox, v6HostAppSheetIpTargetsInnerHtml(st.uid, st.pkg, st.appName, st.packages));
   }
 }
 
-function v6OpenHostAppSheet(uid, pkg, appName, isSystem) {
+function v6OpenHostAppSheet(uid, pkg, appName, isSystem, memberList) {
   uid = Math.round(num(uid, -1));
   if (uid < 0 || typeof sheet !== 'function') return;
   pkg = v6CleanHostRealPkg(pkg);
@@ -3453,12 +3723,19 @@ function v6OpenHostAppSheet(uid, pkg, appName, isSystem) {
   v6PauseHostAppSheetTimer();
 
   var curMode = V6.host.fwErr || !V6.host.fwLoadedAt ? '' : v6HostUidMode(uid);
-  var isProt = v6IsHostAppProtected(uid, pkg);
+  var members = memberList ? memberList.split(',').sort() : [];
+  if (!members.length) {
+    var known = v6LookupHostUidRule(uid);
+    if (known && known.packages && known.packages.indexOf(pkg) >= 0) members = known.packages.slice();
+    else if (pkg) members = [pkg];
+  }
+  var isProt = v6IsHostAppProtected(uid, pkg) || members.some(function (name) { return v6IsHostAppProtected(uid, name); });
   var disAttr = isProt || !curMode ? ' disabled' : '';
 
   var html = '<h3>' + escapeHtml(appName) + '</h3>' +
     '<div class="sub mono">' + escapeHtml((pkg ? pkg + ' · ' : '') + 'UID ' + uid + (isSystem ? ' · 系统组件' : '')) + '</div>' +
     '<div style="margin:10px 0 6px;font-size:12.5px;font-weight:700;color:var(--text-2)">本机应用联网规则（按 UID）</div>' +
+    '<div id="v6-host-sheet-owner">' + v6HostAppOwnerHtml(uid, members) + '</div>' +
     (isProt ? '<div class="note warn" style="margin:0 0 8px">该组件属于 Android 核心系统、隔离沙盒或 Root / WebView 保护白名单，已锁定防断网自锁，仅支持查看连接</div>' : '') +
     '<div class="v6-fw-grid' + (isProt ? ' v6-dimmed' : '') + '" id="v6-host-fw-picker">' +
       '<button type="button" class="v6-fw-btn m-allow press' + (curMode === 'allow' ? ' on' : '') + '" data-v6-act="host-fw-set" data-fw-mode="allow" data-uid="' + uid + '" data-pkg="' + escapeHtml(pkg) + '" data-name="' + escapeHtml(appName) + '"' + (curMode ? '' : ' disabled') + '><b><span>正常放行</span></b><small>保留单独设置的 IP 规则</small></button>' +
@@ -3466,7 +3743,7 @@ function v6OpenHostAppSheet(uid, pkg, appName, isSystem) {
       '<button type="button" class="v6-fw-btn m-mob press' + (curMode === 'block_cellular' ? ' on' : '') + '" data-v6-act="host-fw-set" data-fw-mode="block_cellular" data-uid="' + uid + '" data-pkg="' + escapeHtml(pkg) + '" data-name="' + escapeHtml(appName) + '"' + disAttr + '><b><span>禁移动数据</span></b><small>仅允许Wi-Fi联网，省流量</small></button>' +
       '<button type="button" class="v6-fw-btn m-all press' + (curMode === 'block_all' ? ' on' : '') + '" data-v6-act="host-fw-set" data-fw-mode="block_all" data-uid="' + uid + '" data-pkg="' + escapeHtml(pkg) + '" data-name="' + escapeHtml(appName) + '"' + disAttr + '><b><span>全局禁网</span></b><small>阻断前后台一切联网</small></button>' +
     '</div>' +
-    '<div id="v6-host-sheet-ips">' + v6HostAppSheetIpTargetsInnerHtml(uid, pkg, appName) + '</div>' +
+    '<div id="v6-host-sheet-ips">' + v6HostAppSheetIpTargetsInnerHtml(uid, pkg, appName, members) + '</div>' +
     '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin:14px 0 8px">' +
       '<b style="font-size:13px;color:var(--text-1)">当前活跃连接</b>' +
       '<span class="v6-mono-badge" id="v6-host-sheet-cnt">读取中…</span>' +
@@ -3479,6 +3756,7 @@ function v6OpenHostAppSheet(uid, pkg, appName, isSystem) {
   V6.host.appSheet.open = true;
   V6.host.appSheet.uid = uid;
   V6.host.appSheet.pkg = pkg;
+  V6.host.appSheet.packages = members;
   V6.host.appSheet.appName = appName;
   V6.host.appSheet.isSystem = !!isSystem;
   V6.host.appSheet.flows = [];
@@ -3534,6 +3812,7 @@ function v6CommitHostFirewall(triggerEl, prepare, onError) {
           '防火墙同步失败，当前配置未确认，请重新读取', 'warn');
         return false;
       }
+      if (op && body.error === 'conflict' && /重新选择/.test(body.detail || '')) throw new Error(body.detail);
       if (steps.config === 'failed') throw new Error('本机规则未保存 · ' + (host.fwErr || errText(e)));
       throw e;
     });
@@ -3546,7 +3825,7 @@ function v6CommitHostFirewall(triggerEl, prepare, onError) {
   });
 }
 
-function v6SetHostUidFirewall(uid, rawMode, pkg, appName, triggerEl, fromUndo, expectedMode) {
+function v6SetHostUidFirewall(uid, rawMode, pkg, appName, triggerEl, fromUndo, expectedMode, expectedMembers) {
   uid = Number(uid);
   if (!Number.isInteger(uid) || uid < 0 || !/^(allow|block_cleartext|block_cellular|block_all)$/.test(rawMode)) {
     toast('应用或联网模式无效', 'err'); return Promise.resolve(false);
@@ -3556,26 +3835,45 @@ function v6SetHostUidFirewall(uid, rawMode, pkg, appName, triggerEl, fromUndo, e
     toast('该系统或管理组件受保护', 'warn'); return Promise.resolve(false);
   }
   var shown = expectedMode || (V6.host.fwLoadedAt && !V6.host.fwErr ? v6HostUidMode(uid) : '');
+  var fromList = triggerEl && triggerEl.getAttribute('data-members');
+  var st = V6.host.appSheet;
+  var members = expectedMembers || (fromList ? fromList.split(',') :
+    (st && st.open && st.uid === uid && st.packages || (pkg ? [pkg] : [])));
+  members = members.slice().sort();
   return v6CommitHostFirewall(triggerEl, function (fw) {
+    if ((fw.reselect_uids || []).indexOf(uid) >= 0 && shown !== v6HostUidMode(uid)) throw new Error('应用归属已变化，请重新选择');
     if (!shown || shown !== v6HostUidMode(uid)) throw new Error('应用联网规则已变化，请核对后再操作');
     if (rawMode !== 'allow' && v6IsHostAppProtected(uid, pkg)) throw new Error('该系统或管理组件受保护');
     var previous = fw.uid_map[String(uid)];
-    if (previous && previous.pkg && pkg && previous.pkg !== pkg) throw new Error('应用归属已变化，请重新选择');
+    if (previous && previous.pkg && pkg && previous.pkg !== pkg && members.indexOf(previous.pkg) < 0) {
+      throw new Error('应用归属已变化，请重新选择');
+    }
     var prevMode = previous ? previous.mode : 'allow';
     var targets = previous && previous.block_targets || [];
     var params = { uid: String(uid), mode: rawMode, pkg: pkg, app_name: appName || '' };
+    if (members.length) params.packages = JSON.stringify(members);
+    var appId = uid % 100000;
+    var parent = rawMode === 'allow' && !targets.length && appId >= 20000 && appId <= 29999
+      ? fw.uid_map[String(uid - 10000)] : null;
+    var effective = parent ? parent.mode : rawMode;
+    var inherited = parent && ('仍继承宿主 UID ' + parent.uid + ' 的' +
+      (parent.mode === 'allow' ? '单独的 IP 限制' : v6FwModeZh(parent.mode)) + '，请从宿主规则调整');
     return {
       // 即使切回放行，也由后端保留其他入口写入的单 IP 限制。
       send: function () { return api.action('self_firewall_set', params); },
       matches: function (current) {
         var rule = current.uid_map[String(uid)];
-        return (rule ? rule.mode : 'allow') === rawMode &&
+        var active = v6LookupHostUidRule(uid);
+        return (rule ? rule.mode : 'allow') === rawMode && v6HostUidMode(uid) === effective &&
+          (!parent || (active && active.uid === parent.uid)) &&
+          (!rule || !rule.packages || !rule.packages.length || !members.length ||
+            rule.packages.join(',') === members.join(',')) &&
           targets.every(function (target) { return rule && rule.block_targets.indexOf(target) !== -1; });
       },
-      message: '已保存「' + (appName || pkg || 'UID ' + uid) + '」' + v6FwModeZh(rawMode) +
+      message: inherited || '已保存「' + (appName || pkg || 'UID ' + uid) + '」' + v6FwModeZh(rawMode) +
         (targets.length && rawMode === 'allow' ? ' · 保留单独的 IP 限制' : ''),
       undo: !fromUndo && prevMode !== rawMode ? function () {
-        return v6SetHostUidFirewall(uid, prevMode, pkg, appName, null, true, rawMode);
+        return v6SetHostUidFirewall(uid, prevMode, pkg, appName, null, true, effective, members);
       } : null
     };
   });
@@ -3588,28 +3886,35 @@ function v6UnblockHostUidIp(uid, targetRaw, pkg, appName, triggerEl, fromUndo) {
   var cleanPkg = v6CleanHostRealPkg(pkg);
   var dispApp = v6HostEventAppLabel(appName, cleanPkg, uid);
   var isIp = v6ValidIp(target);
+  var shown = triggerEl && triggerEl.getAttribute('data-members');
+  var selectedPackages = shown ? shown.split(',') : (V6.host.firewall.uid_map[String(uid)] || {}).packages;
+  var sameOwner = function (rule) {
+    return (rule.packages || []).join(',') === (selectedPackages || []).join(',') &&
+      (!rule.pkg || !cleanPkg || rule.pkg === cleanPkg);
+  };
   var changeIp = function (block) {
     return api.post(V6_API.lgBlockDomain, {
       action: block ? 'block' : 'unblock', target_scope: 'host', uid: uid, dst_host: target, mac: '',
-      pkg: cleanPkg, app_name: appName || '', force: false
+      pkg: cleanPkg, packages: selectedPackages, app_name: appName || '', force: false
     });
   };
   return v6CommitHostFirewall(triggerEl, function (fw) {
     var rule = fw.uid_map[String(uid)];
-    if (!rule || rule.block_targets.indexOf(target) < 0 || (rule.pkg && cleanPkg && rule.pkg !== cleanPkg)) {
+    if (!rule || rule.block_targets.indexOf(target) < 0 || !sameOwner(rule)) {
       throw new Error('当前应用的 IP 规则已变化，请重新选择');
     }
     var kept = rule.block_targets.filter(function (x) { return x !== target; });
     return {
       send: function () {
         return isIp ? changeIp(false) : api.action('self_firewall_set', {
-          uid: String(uid), mode: rule.mode, pkg: cleanPkg, app_name: appName || '', block_targets: JSON.stringify(kept)
+          uid: String(uid), mode: rule.mode, pkg: cleanPkg, app_name: appName || '', block_targets: JSON.stringify(kept),
+          packages: rule.packages && rule.packages.length ? JSON.stringify(rule.packages) : undefined
         });
       },
       matches: function (current) {
         var next = current.uid_map[String(uid)];
         var targets = next && next.block_targets || [];
-        return (next ? next.mode : 'allow') === rule.mode && targets.indexOf(target) < 0 &&
+        return (!next || sameOwner(next)) && (next ? next.mode : 'allow') === rule.mode && targets.indexOf(target) < 0 &&
           kept.every(function (t) { return targets.indexOf(t) >= 0; });
       },
       message: '已移除「' + dispApp + '」的 IP 规则 · ' + target,
@@ -3617,12 +3922,12 @@ function v6UnblockHostUidIp(uid, targetRaw, pkg, appName, triggerEl, fromUndo) {
       undo: !fromUndo && isIp ? function () {
         return v6CommitHostFirewall(null, function (current) {
           var prev = current.uid_map[String(uid)];
-          if (prev && prev.pkg && cleanPkg && prev.pkg !== cleanPkg) throw new Error('应用归属已变化，请重新选择');
+          if (prev && !sameOwner(prev)) throw new Error('应用归属已变化，请重新选择');
           return {
             send: function () { return changeIp(true); },
             matches: function (active) {
               var next = active.uid_map[String(uid)];
-              return next && next.block_targets.indexOf(target) >= 0;
+              return next && sameOwner(next) && next.block_targets.indexOf(target) >= 0;
             },
             message: '已恢复「' + dispApp + '」的 IP 规则 · ' + target,
             leak: true
@@ -3637,20 +3942,24 @@ function v6ClearHostUidIps(uid, pkg, appName, triggerEl) {
   uid = Number(uid);
   if (!Number.isInteger(uid) || uid <= 0) return Promise.resolve(false);
   var cleanPkg = v6CleanHostRealPkg(pkg);
-  var previous = (V6.host.firewall.uid_map[String(uid)] || {}).block_targets || [];
+  var currentRule = V6.host.firewall.uid_map[String(uid)] || {};
+  var previous = currentRule.block_targets || [];
+  var members = (triggerEl && triggerEl.getAttribute('data-members')) || (currentRule.packages || []).join(',');
   return v6CommitHostFirewall(triggerEl, function (fw) {
     var rule = fw.uid_map[String(uid)];
-    if (!rule || !previous.length || rule.block_targets.length !== previous.length ||
+    if (!rule || (rule.packages || []).join(',') !== members || !previous.length || rule.block_targets.length !== previous.length ||
         previous.some(function (t) { return rule.block_targets.indexOf(t) < 0; }) ||
         (rule.pkg && cleanPkg && rule.pkg !== cleanPkg)) throw new Error('该应用的 IP 规则已变化，请重新核对');
     return {
       send: function () {
         return api.action('self_firewall_set', { uid: String(uid), mode: rule.mode, pkg: cleanPkg,
-          app_name: appName || '', block_targets: '[]' });
+          app_name: appName || '', block_targets: '[]',
+          packages: rule.packages && rule.packages.length ? JSON.stringify(rule.packages) : undefined });
       },
       matches: function (current) {
         var next = current.uid_map[String(uid)];
-        return (next ? next.mode : 'allow') === rule.mode && (!next || !next.block_targets.length);
+        return (!next || (next.packages || []).join(',') === members) &&
+          (next ? next.mode : 'allow') === rule.mode && (!next || !next.block_targets.length);
       },
       message: '已清除「' + v6HostEventAppLabel(appName, cleanPkg, uid) + '」的 ' + previous.length + ' 项 IP 规则',
       leak: true
@@ -3766,7 +4075,7 @@ function v6FilterHostApps(list) {
     var doms = Array.isArray(a.top_domains) ? a.top_domains.join(' ') : '';
     var wls = (a.top_wakelocks || []).map(function (w) { return (w && (w.tag || w.name || (typeof w === 'string' ? w : ''))) || ''; }).join(' ');
     var als = (a.top_wakeup_alarms || []).map(function (al) { return (al && (al.tag || al.name || (typeof al === 'string' ? al : ''))) || ''; }).join(' ');
-    var hay = ((a.app_name || '') + ' ' + (a.package || '') + ' ' + a.uid + ' ' + doms + ' ' + wls + ' ' + als).toLowerCase();
+    var hay = ((a.app_name || '') + ' ' + (a.package || '') + ' ' + (a.packages || []).join(' ') + ' ' + a.uid + ' ' + doms + ' ' + wls + ' ' + als).toLowerCase();
     return hay.indexOf(q) >= 0;
   });
 }
@@ -3779,13 +4088,42 @@ function v6HostReadNote(kind) {
   return loaded ? '' : '<div class="note">等待读取…</div>';
 }
 
+function v6HostHistoryNote(tf) {
+  if (tf.history_reason_code === 'netstats_too_large') return '系统统计超过 32 MiB，未能完整读取。';
+  if (tf.history_reason_code === 'netstats_boot_boundary_unknown') return '无法核验设备开机时间，已跳过系统历史。';
+  if (tf.history_reason_code === 'netstats_rotation_uncertain') return '系统正在归档，暂时无法合并历史流量。';
+  if (!tf.history_limited) return '';
+  if (tf.history_source === 'netstats_boot_limited') return '系统仅提供开机以来的记录，所选时段可能不完整。';
+  if (tf.history_source === 'ebpf_unarchived_only') return '系统历史不可用，仅显示尚未归档的流量。';
+  return '系统记录未覆盖整个时段，累计流量可能不完整。';
+}
+
+function v6HostFrameExpired(tf) {
+  var age = Date.now() - V6.host.trafficLoadedAt;
+  return tf.rate_source === 'ebpf_uid_map' && Number.isFinite(tf.rate_valid_for_ms) && (age < 0 || age >= tf.rate_valid_for_ms);
+}
+
+function v6HostRateNote(tf, rx, tx) {
+  if (tf.rate_source !== 'ebpf_uid_map' || v6HostFrameExpired(tf)) return '速率不可用';
+  if (tf.rate_warming_up) return '等待速率采样';
+  return Number.isFinite(rx) && rx >= 0 && Number.isFinite(tx) && tx >= 0 ? '' : '速率不可用';
+}
+
+function v6HostLiveRate(tf, a) {
+  return v6HostRateNote(tf, a.rx_bps, a.tx_bps) ? 0 : a.rx_bps + a.tx_bps;
+}
+
+function v6HostIsBackground(a) {
+  return a.current_state === 'bg' || a.current_state === 'background';
+}
+
 function v6RenderHostLiveListHtml() {
   var tf = V6.host.traffic;
   var readNote = v6HostReadNote('traffic');
   if (readNote) return readNote;
   var apps = v6FilterHostApps((tf.apps || []).slice());
   apps.sort(function (a, b) {
-    return (num(b.total_bps, 0) - num(a.total_bps, 0)) || (num(b.active_conns, 0) - num(a.active_conns, 0)) || (num(b.bg_total_bytes, 0) - num(a.bg_total_bytes, 0));
+    return (v6HostLiveRate(tf, b) - v6HostLiveRate(tf, a)) || (num(b.active_conns, 0) - num(a.active_conns, 0)) || (num(b.bg_total_bytes, 0) - num(a.bg_total_bytes, 0));
   });
   if (!apps.length) {
     return '<div class="empty">' + (V6.host.q ? '没有匹配搜索词的本机应用' : '当前暂无产生流量的本机应用') + '</div>';
@@ -3794,22 +4132,25 @@ function v6RenderHostLiveListHtml() {
     var uid = Math.round(num(a.uid, 0));
     var pkg = v6CleanHostRealPkg(a.package);
     var nm = v6HostEventAppLabel(a.app_name, pkg, uid);
-    var isFg = a.current_state === 'fg' || a.current_state === 'foreground';
+    var expired = v6HostFrameExpired(tf);
+    var isFg = !expired && (a.current_state === 'fg' || a.current_state === 'foreground');
     var stateBadge = isFg
       ? '<span class="v6-mono-badge b-ok">前台</span>'
-      : '<span class="v6-mono-badge b-warn">后台</span>';
-    var fwBadge = v6HostModeBadgeHtml(uid);
+      : !expired && v6HostIsBackground(a) ? '<span class="v6-mono-badge b-warn">后台</span>'
+      : '<span class="v6-mono-badge">状态未知</span>';
+    var fwBadge = v6HostSharedBadge(a) + v6HostModeBadgeHtml(uid);
     var flags = Array.isArray(a.cleartext_flags) ? a.cleartext_flags : [];
     var riskHtml = '';
     if (flags.indexOf('http_cleartext') >= 0) riskHtml += '<span class="v6-mono-badge b-bad">HTTP明文</span>';
     if (flags.indexOf('dns_direct') >= 0) riskHtml += '<span class="v6-mono-badge b-warn">直连DNS</span>';
     var sysBadge = a.is_system ? '<span class="v6-mono-badge">系统</span>' : '';
 
+    var rateNote = v6HostRateNote(tf, a.rx_bps, a.tx_bps);
     var rx = bps(a.rx_bps), tx = bps(a.tx_bps);
-    var connsCnt = Math.round(num(a.active_conns, 0));
+    var connsCnt = expired ? 0 : Math.round(num(a.active_conns, 0));
     var doms = Array.isArray(a.top_domains) && a.top_domains.length ? ('近期访问：' + a.top_domains.slice(0, 3).join('、')) : '';
 
-    return '<div class="v6-app-row press" role="button" tabindex="0" data-mkey="hlive-' + uid + '" data-v6-act="host-app-open" data-uid="' + uid + '" data-pkg="' + escapeHtml(pkg) + '" data-name="' + escapeHtml(nm) + '" data-sys="' + (a.is_system ? '1' : '0') + '">' +
+    return '<div class="v6-app-row press" role="button" tabindex="0" data-mkey="hlive-' + uid + '" data-v6-act="host-app-open" data-uid="' + uid + '" data-pkg="' + escapeHtml(pkg) + '" data-name="' + escapeHtml(nm) + '" data-sys="' + (a.is_system ? '1' : '0') + '"' + v6HostMembersAttr(a) + '>' +
       v6AppAvatarHtml(nm, pkg, uid) +
       '<div class="v6-app-main">' +
         '<div class="v6-app-t"><span class="nm">' + escapeHtml(nm) + '</span>' + stateBadge + fwBadge + riskHtml + sysBadge + '</div>' +
@@ -3817,8 +4158,9 @@ function v6RenderHostLiveListHtml() {
         (doms ? '<div class="v6-app-doms">' + escapeHtml(doms) + '</div>' : '') +
       '</div>' +
       '<div class="v6-app-metrics">' +
-        '<span class="rx">↓ ' + rx.v + ' ' + rx.u + '</span>' +
-        '<span class="tx">↑ ' + tx.v + ' ' + tx.u + '</span>' +
+        (rateNote ? '<small>' + rateNote + '</small>' :
+          '<span class="rx">↓ ' + rx.v + ' ' + rx.u + '</span>' +
+          '<span class="tx">↑ ' + tx.v + ' ' + tx.u + '</span>') +
         '<small>累计 ' + bytes(a.total_bytes) + '</small>' +
       '</div>' +
     '</div>';
@@ -3851,9 +4193,9 @@ function v6RenderHostTrafficRankHtml() {
     var bgW = splitOk ? Math.min(100, (bgB / maxTot) * 100) : 0;
     var fgW = splitOk ? Math.min(100 - bgW, (fgB / maxTot) * 100) : Math.min(100, (totB / maxTot) * 100);
     var bgPct = splitOk ? Math.round(clamp(num(a.bg_ratio_pct, (bgB / totB) * 100), 0, 100)) : 0;
-    var fwBadge = v6HostModeBadgeHtml(uid);
+    var fwBadge = v6HostSharedBadge(a) + v6HostModeBadgeHtml(uid);
 
-    return '<div class="hbar is-dual press" role="button" tabindex="0" data-mkey="htrf-' + uid + '" data-v6-act="host-app-open" data-uid="' + uid + '" data-pkg="' + escapeHtml(pkg) + '" data-name="' + escapeHtml(nm) + '" data-sys="' + (a.is_system ? '1' : '0') + '">' +
+    return '<div class="hbar is-dual press" role="button" tabindex="0" data-mkey="htrf-' + uid + '" data-v6-act="host-app-open" data-uid="' + uid + '" data-pkg="' + escapeHtml(pkg) + '" data-name="' + escapeHtml(nm) + '" data-sys="' + (a.is_system ? '1' : '0') + '"' + v6HostMembersAttr(a) + '>' +
       '<span class="n" style="min-width:0">' +
         '<span style="display:flex;align-items:center;gap:5px;flex-wrap:wrap"><b style="font-weight:700;color:var(--text-1)">' + escapeHtml(nm) + '</b>' + fwBadge + '</span>' +
         '<small style="display:block;font-size:10.5px;color:var(--text-3)">' + (splitOk ? ('后台占比 ' + bgPct + '%') : escapeHtml(pkg || ('UID ' + uid))) + '</small>' +
@@ -3900,8 +4242,11 @@ function v6RenderHostPowerListHtml() {
     var uid = Math.round(num(a.uid, 0));
     var pkg = v6CleanHostRealPkg(a.package);
     var nm = v6HostEventAppLabel(a.app_name, pkg, uid);
-    var fwBadge = v6HostModeBadgeHtml(uid);
-    var wlMs = Math.max(num(a.wakelock_bg_ms, 0), num(a.wakelock_partial_ms, 0));
+    var fwBadge = v6HostSharedBadge(a) + v6HostModeBadgeHtml(uid);
+    var wlMs = num(a.wakelock_partial_ms, 0);
+    var byWake = V6.host.powerSort === 'wakelock_ms';
+    var hasBg = a.wakelock_bg_available !== false && a.wakelock_bg_ms != null;
+    var bgWake = hasBg ? v6FmtDurMs(a.wakelock_bg_ms) : '未提供';
     var radioMs = num(a.mobile_radio_active_ms, 0);
     var cpuBgMs = num(a.cpu_bg_ms, 0);
     var alarms = Math.round(num(a.wakeup_alarms_count, 0));
@@ -3912,7 +4257,7 @@ function v6RenderHostPowerListHtml() {
 
     var detailParts = [];
     if (fgsMah > 0) detailParts.push('前台服务 ' + fgsMah.toFixed(1) + ' mAh');
-    if (wlMs > 0) detailParts.push('持锁 ' + v6FmtDurMs(wlMs));
+    if (!byWake && wlMs > 0) detailParts.push('总持锁 ' + v6FmtDurMs(wlMs));
     if (radioMs > 0) detailParts.push('射频 ' + v6FmtDurMs(radioMs));
     if (cpuBgMs > 0) detailParts.push('后台CPU ' + v6FmtDurMs(cpuBgMs));
     if (alarms > 0) detailParts.push('唤醒 ' + alarms + ' 次');
@@ -3920,7 +4265,10 @@ function v6RenderHostPowerListHtml() {
 
     var rightMain = '';
     var rightSub = '';
-    if (a.bg_mah_available && (bgMah > 0 || fgsMah > 0)) {
+    if (byWake) {
+      rightMain = '<span>后台持锁 ' + bgWake + '</span>';
+      rightSub = '总持锁 ' + v6FmtDurMs(wlMs);
+    } else if (a.bg_mah_available && (bgMah > 0 || fgsMah > 0)) {
       rightMain = bgMah > 0
         ? ('<span style="color:var(--badge-warn)">后台 ' + bgMah.toFixed(1) + ' mAh</span>')
         : ('<span style="color:var(--badge-warn)">前台服务 ' + fgsMah.toFixed(1) + ' mAh</span>');
@@ -3935,7 +4283,7 @@ function v6RenderHostPowerListHtml() {
       rightSub = cpuBgMs > 0 ? ('后台CPU ' + v6FmtDurMs(cpuBgMs)) : '点击管控联网';
     }
 
-    return '<div class="v6-app-row press" role="button" tabindex="0" data-mkey="hpwr-' + uid + '" data-v6-act="host-app-open" data-uid="' + uid + '" data-pkg="' + escapeHtml(pkg) + '" data-name="' + escapeHtml(nm) + '" data-sys="' + (a.is_system ? '1' : '0') + '">' +
+    return '<div class="v6-app-row press" role="button" tabindex="0" data-mkey="hpwr-' + uid + '" data-v6-act="host-app-open" data-uid="' + uid + '" data-pkg="' + escapeHtml(pkg) + '" data-name="' + escapeHtml(nm) + '" data-sys="' + (a.is_system ? '1' : '0') + '"' + v6HostMembersAttr(a) + '>' +
       v6AppAvatarHtml(nm, pkg, uid) +
       '<div class="v6-app-main">' +
         '<div class="v6-app-t"><span class="nm">' + escapeHtml(nm) + '</span>' + fwBadge + (a.is_system ? '<span class="v6-mono-badge">系统</span>' : '') + '</div>' +
@@ -3976,7 +4324,8 @@ function v6RenderHostFirewallModeHtml() {
       var rIp = f.remote_ip || f.dst_ip || '';
       var rPort = f.remote_port != null ? f.remote_port : (f.dport != null ? f.dport : '');
       var targetStr = f.domain ? v6FmtHostPort(f.domain, rPort) : v6FmtHostPort(rIp, rPort);
-      var isProt = v6IsHostAppProtected(uid, pkg);
+      var isProt = v6IsHostAppProtected(uid, pkg) ||
+        (f.packages || []).some(function (name) { return v6IsHostAppProtected(uid, name); });
       var curMode = V6.host.fwErr || !V6.host.fwLoadedAt ? '' : v6HostUidMode(uid);
       var domBlocked = !!(f.domain && fw.blocked_set[String(f.domain).toLowerCase()]);
       var isBgState = (f.app_state === 'background' || f.app_state === 'bg' || f.current_state === 'background');
@@ -3988,17 +4337,18 @@ function v6RenderHostFirewallModeHtml() {
         '<div class="v6-flow-main">' +
           '<div class="v6-flow-t">' + rBadge + '<span>' + escapeHtml(appNm) + '</span>' + (isBgState ? '<span class="v6-mono-badge">后台</span>' : '') + '</div>' +
           '<div class="v6-flow-s">' + escapeHtml(targetStr + (f.detail ? (' · ' + f.detail) : '')) + '</div>' +
+          v6HostSharedNames(f.packages) +
         '</div>' +
         '<div style="display:inline-flex;gap:6px;flex-wrap:wrap">' +
           (!fwNote && !isProt && isHttpClear && curMode !== 'block_cleartext' && curMode !== 'block_all'
-            ? '<button type="button" class="v6-mini-btn pri press" data-v6-act="host-fw-set" data-fw-mode="block_cleartext" data-uid="' + uid + '" data-pkg="' + escapeHtml(pkg) + '" data-name="' + escapeHtml(appNm) + '">仅禁明文</button>'
+            ? '<button type="button" class="v6-mini-btn pri press" data-v6-act="host-fw-set" data-fw-mode="block_cleartext" data-uid="' + uid + '" data-pkg="' + escapeHtml(pkg) + '" data-name="' + escapeHtml(appNm) + '"' + v6HostMembersAttr(f) + '>仅禁明文</button>'
             : '') +
           (!fwNote && f.domain
             ? (domBlocked
               ? '<span class="v6-mono-badge b-acc">已有域名规则</span>'
               : '<button type="button" class="v6-mini-btn warn press" data-v6-act="host-dns-block" data-domain="' + escapeHtml(f.domain) + '">拦截域名</button>')
             : '') +
-          '<button type="button" class="v6-mini-btn press" data-v6-act="host-app-open" data-uid="' + uid + '" data-pkg="' + escapeHtml(pkg) + '" data-name="' + escapeHtml(appNm) + '" data-sys="' + (f.is_system ? '1' : '0') + '">管控</button>' +
+          '<button type="button" class="v6-mini-btn press" data-v6-act="host-app-open" data-uid="' + uid + '" data-pkg="' + escapeHtml(pkg) + '" data-name="' + escapeHtml(appNm) + '" data-sys="' + (f.is_system ? '1' : '0') + '"' + v6HostMembersAttr(f) + '>管控</button>' +
         '</div>' +
       '</div>';
     }).join('') + '</div>';
@@ -4011,7 +4361,7 @@ function v6RenderHostFirewallModeHtml() {
     var bts = Array.isArray(r.block_targets) ? r.block_targets : [];
     bts.forEach(function (t) {
       var ts = String(t || '').trim();
-      if (ts) ipTargetEntries.push({ uid: r.uid, pkg: rPkg, disp: disp, target: ts });
+      if (ts) ipTargetEntries.push({ uid: r.uid, pkg: rPkg, packages: r.packages, disp: disp, target: ts });
     });
   });
 
@@ -4026,16 +4376,19 @@ function v6RenderHostFirewallModeHtml() {
     var subMeta = (rPkg ? rPkg + ' · ' : '') + 'UID ' + r.uid +
       (r.sdk_sandbox_uid > 0 ? (' · 同步沙箱 ' + r.sdk_sandbox_uid) : '') +
       (bts.length ? (' · 目标 IP ' + bts.slice(0, 3).join('、') + (bts.length > 3 ? (' 等 ' + bts.length + ' 项') : '')) : '');
+    var inherits = !bts.length && r.uid % 100000 >= 20000 && r.uid % 100000 <= 29999 &&
+      fw.uid_map[String(r.uid - 10000)];
     var rightBtnHtml = rMode !== 'allow'
-      ? '<button type="button" class="v6-mini-btn ok press" data-v6-act="host-fw-set" data-fw-mode="allow" data-uid="' + r.uid + '" data-pkg="' + escapeHtml(rPkg) + '" data-name="' + escapeHtml(disp) + '">恢复放行</button>'
-      : '<button type="button" class="v6-mini-btn ok press" data-v6-act="host-uid-ip-clear" data-uid="' + r.uid + '" data-pkg="' + escapeHtml(rPkg) + '" data-name="' + escapeHtml(disp) + '">清空IP封禁</button>';
+      ? '<button type="button" class="v6-mini-btn ok press" data-v6-act="host-fw-set" data-fw-mode="allow" data-uid="' + r.uid + '" data-pkg="' + escapeHtml(rPkg) + '" data-name="' + escapeHtml(disp) + '"' + v6HostMembersAttr(r) + '>' + (inherits ? '恢复继承' : '恢复放行') + '</button>'
+      : '<button type="button" class="v6-mini-btn ok press" data-v6-act="host-uid-ip-clear" data-uid="' + r.uid + '" data-pkg="' + escapeHtml(rPkg) + '" data-name="' + escapeHtml(disp) + '"' + v6HostMembersAttr(r) + '>清空IP封禁</button>';
     return '<div class="v6-flow-item" data-mkey="hfwu-' + r.uid + '">' +
       '<div class="v6-flow-main">' +
-        '<div class="v6-flow-t">' + modeBadges + '<span>' + escapeHtml(disp) + '</span></div>' +
+        '<div class="v6-flow-t">' + v6HostSharedBadge(r) + modeBadges + '<span>' + escapeHtml(disp) + '</span></div>' +
         '<div class="v6-flow-s">' + escapeHtml(subMeta) + '</div>' +
+        v6HostSharedNames(r.packages) +
       '</div>' +
       '<div style="display:inline-flex;gap:6px;flex-wrap:wrap">' +
-        '<button type="button" class="v6-mini-btn press" data-v6-act="host-app-open" data-uid="' + r.uid + '" data-pkg="' + escapeHtml(rPkg) + '" data-name="' + escapeHtml(disp) + '" data-sys="0">改档位</button>' +
+        '<button type="button" class="v6-mini-btn press" data-v6-act="host-app-open" data-uid="' + r.uid + '" data-pkg="' + escapeHtml(rPkg) + '" data-name="' + escapeHtml(disp) + '" data-sys="0"' + v6HostMembersAttr(r) + '>改档位</button>' +
         rightBtnHtml +
       '</div>' +
     '</div>';
@@ -4046,8 +4399,9 @@ function v6RenderHostFirewallModeHtml() {
       '<div class="v6-flow-main">' +
         '<div class="v6-flow-t"><span class="v6-mono-badge b-bad">应用级IP拦截</span><span class="mono">' + escapeHtml(it.target) + '</span></div>' +
         '<div class="v6-flow-s">' + escapeHtml('所属应用：' + it.disp + '（' + (it.pkg ? it.pkg + ' · ' : '') + 'UID ' + it.uid + '）') + '</div>' +
+        v6HostSharedNames(it.packages) +
       '</div>' +
-      '<button type="button" class="v6-mini-btn ok press" data-v6-act="host-ip-unblock" data-uid="' + it.uid + '" data-ip="' + escapeHtml(it.target) + '" data-pkg="' + escapeHtml(it.pkg) + '" data-name="' + escapeHtml(it.disp) + '">解除封禁</button>' +
+      '<button type="button" class="v6-mini-btn ok press" data-v6-act="host-ip-unblock" data-uid="' + it.uid + '" data-ip="' + escapeHtml(it.target) + '" data-pkg="' + escapeHtml(it.pkg) + '" data-name="' + escapeHtml(it.disp) + '"' + v6HostMembersAttr(it) + '>解除封禁</button>' +
     '</div>';
   }).join('') + '</div>') : '<div class="note" style="margin:0">暂无按应用封禁的纯 IP 目标（可在「隐私安检」对直连公网 IP 的明文请求一键封禁）</div>';
 
@@ -4116,10 +4470,12 @@ function v6RenderHostSubviewHtml() {
   var trafficKnown = V6.host.trafficLoadedAt && !V6.host.trafficErr;
   var powerKnown = V6.host.powerLoadedAt && !V6.host.powerErr;
   var fwKnown = V6.host.fwLoadedAt && !V6.host.fwErr;
-  var rateKnown = trafficKnown && !tf.rate_warming_up && Number.isFinite(ts.total_rx_bps) && Number.isFinite(ts.total_tx_bps);
+  var rateNote = trafficKnown ? v6HostRateNote(tf, ts.total_rx_bps, ts.total_tx_bps)
+    : V6.host.trafficErr ? '速率不可用' : '等待读取';
   var rxB = bps(ts.total_rx_bps), txB = bps(ts.total_tx_bps);
-  var bgSneakCnt = (tf.apps || []).filter(function (a) {
-    return a.current_state !== 'fg' && a.current_state !== 'foreground' && (num(a.total_bps, 0) > 0 || num(a.active_conns, 0) > 0);
+  var historyNote = trafficKnown && v6HostHistoryNote(tf);
+  var bgSneakCnt = v6HostFrameExpired(tf) ? 0 : (tf.apps || []).filter(function (a) {
+    return v6HostIsBackground(a) && (num(a.active_conns, 0) > 0 || v6HostLiveRate(tf, a) > 0);
   }).length;
   var fwTotal = num(fw.uid_rule_count, 0) + num(fw.blocked_domain_count, 0);
 
@@ -4201,9 +4557,10 @@ function v6RenderHostSubviewHtml() {
       '</div>' +
       '<div class="v6-scard-body">' +
         (stale.length ? '<div class="note err">' + stale.join('、') + '暂不可用，请刷新重试</div>' : '') +
+        (historyNote ? '<div class="note">' + historyNote + '</div>' : '') +
         '<div class="v6-ov-grid">' +
-          '<div class="v6-ov-cell"><span>本机实时网速</span><b>' + (rateKnown ? '↓' + rxB.v + rxB.u : '—') +
-            '</b><small>' + (rateKnown ? '↑' + txB.v + txB.u : '等待速率采样') + '</small></div>' +
+          '<div class="v6-ov-cell"><span>本机实时网速</span><b>' + (rateNote ? '—' : '↓' + rxB.v + rxB.u) +
+            '</b><small>' + (rateNote || '↑' + txB.v + txB.u) + '</small></div>' +
           '<div class="v6-ov-cell"><span>后台活跃联网</span><b>' + (trafficKnown ? bgSneakCnt + ' 款' : '—') +
             '</b><small>' + (trafficKnown && tf.bg_split_available && num(ts.total_bytes) > 0 && Number.isFinite(ts.bg_ratio_pct)
               ? '后台流量占比 ' + Math.round(clamp(ts.bg_ratio_pct, 0, 100)) + '%' : '暂无前后台占比') + '</small></div>' +
@@ -4231,6 +4588,7 @@ function v6RenderHostSubviewHtml() {
 
 /* ═════════════════════ Sub-Tab 3: 隐私安检 (LeakGuard 零解密明文外泄取证 · 支持本机+热点双来源) ═════════════════════ */
 function v6StreamModeBadgeHtml() {
+  if (S.connected === false) return '<span class="v6-mono-badge b-warn"><span class="v6-dot warn"></span>连接已断开</span>';
   if (KSU) return '<span class="v6-mono-badge b-acc"><span class="v6-dot acc"></span>自动巡检中</span>';
   if (V6.lg.sseActive) return '<span class="v6-mono-badge b-ok"><span class="v6-dot ok"></span>实时监测中</span>';
   return '<span class="v6-mono-badge b-acc"><span class="v6-dot acc"></span>定时巡检中</span>';
@@ -4240,8 +4598,6 @@ function v6UpdateStreamBadgeDom() {
   var el = document.getElementById('lgd-stream-mode');
   if (!el) return;
   var nextHtml = v6StreamModeBadgeHtml();
-  if (el.firstElementChild && el._v6LastHtml === nextHtml) return;
-  el._v6LastHtml = nextHtml;
   if (el.firstElementChild && typeof morph === 'function') morph(el, nextHtml);
   else el.innerHTML = nextHtml;
 }
@@ -4481,6 +4837,7 @@ function v6LeakSummaryInnerHtml() {
   var lg = V6.lg;
   if (lg.readErr) return '<span>安检读取失败' + (lg.loadedAt ? ' · 已保留上次记录' : '') + '</span>';
   if (!lg.loadedAt && !lg.events.length) return '<span>等待安检记录…</span>';
+  if (lg.detailDirty) return '<span>正在同步安检记录…</span>';
   var curCnt = Array.isArray(lg.events) ? lg.events.length : 0;
   var wlCnt = Math.max(lg.whitelist ? lg.whitelist.length : 0, Math.round(num(lg.whitelist_count, 0)));
   var blkCnt = Math.max(0, Math.round(num(lg.blocked_domains, 0)));
@@ -4858,7 +5215,6 @@ function v6RenderSubviewHtml() {
 function renderVectorPage(anim1) {
   var p = document.getElementById('p-vector');
   if (!p) return;
-  if (V6.subtab === 'privacy') v6MarkLeakGuardSeen();
   var focus = typeof focusLayout === 'function' && focusLayout();
   // These two forms move between their own surfaces and expandable rows.
   // Restore only their unsent values and only against an unchanged readback.
@@ -4881,8 +5237,14 @@ function renderVectorPage(anim1) {
     }
   });
   if (typeof placeSegs === 'function') placeSegs(p);
+  v6MarkLeakGuardSeen();
   v6SyncHostPollTimer();
   if (anim1 && typeof stagger === 'function') stagger($('.v6-shell', p));
+}
+
+// 沿用前台已有的时间检查，健康帧过期时重绘一次。
+function v6RefreshHealthAge() {
+  if (V6.healthDeadline && Date.now() > V6.healthDeadline) v6RefreshHeroDom();
 }
 
 function v6RefreshHeroDom() {
@@ -4894,14 +5256,21 @@ function v6RefreshHeroDom() {
   morph(m, nextHtml);
 }
 
+function v6RefreshLeakRows() {
+  var list = document.getElementById('lgd-stream-list');
+  if (list) {
+    morph(list, v6LeakStreamHtml());
+    v6MarkLeakGuardSeen();
+  }
+}
+
 function v6RefreshActiveSubviewDom() {
   if (S.page !== 'vector') return;
   var ae = document.activeElement;
   // 域名编辑器以固定 ID 保留输入，仍须刷新防火墙权限与同步提示。其他输入框只刷新列表。
   if (ae && ae.tagName === 'INPUT' && ae.closest('#p-vector') && ae.id !== 'v6-host-dom-inp') {
     if (V6.subtab === 'privacy') {
-      var st = document.getElementById('lgd-stream-list');
-      if (st) morph(st, v6LeakStreamHtml());
+      v6RefreshLeakRows();
       var gb = document.getElementById('lgd-guard-body');
       if (gb) morph(gb, v6RenderLeakGuardManagerBodyHtml());
       var lg = V6.lg;
@@ -4946,6 +5315,7 @@ function v6RefreshActiveSubviewDom() {
       }
     });
     morph(sub, v6RenderSubviewHtml());
+    v6MarkLeakGuardSeen();
     var restored = [];
     segSnaps.forEach(function (sn) {
       var sg2 = sub.querySelector('.seg[data-seg="' + sn.id + '"]');
@@ -4972,9 +5342,7 @@ function onEnterVectorPage() {
     var pend = window.__pendingV6Subtab;
     window.__pendingV6Subtab = null;
     openV6Subtab(pend.tab, pend.opts);
-    return;
   }
-  if (V6.subtab === 'privacy') v6MarkLeakGuardSeen();
   if (V6.apiSupported.lg) v6LoadLeakGuard();
   if (V6.apiSupported.v6) v6LoadCockpitAll();
   if (!KSU) v6StartLeakGuardSSE();
@@ -4996,7 +5364,6 @@ function openV6Subtab(tab, opts) {
   }
   V6.subtab = nextTab;
   LS.set('hnc6.v6_subtab', nextTab);
-  if (nextTab === 'privacy') v6MarkLeakGuardSeen();
 
   if (typeof S !== 'undefined' && S.page !== 'vector' && typeof go === 'function') {
     go('vector');
@@ -5397,22 +5764,12 @@ function v6ClearLeakGuard(btn) {
     if (!ok) return;
     if (api && typeof api.bumpWriteGen === 'function') api.bumpWriteGen();
     V6.mutUntil.lg = Date.now() + 1500;
-    busyWhile(btn, api.post(V6_API.lgClear, {}, { timeout: 8000 })).then(function () {
-      V6.lg.events = [];
-      V6.lg.hit_ledger = {};
-      V6.lg.total_hits = 0;
-      V6.lg.window_hits = 0;
-      V6.lg.raw_total_hits = 0;
-      V6.lg.hit_offset = 0;
-      LS.set('hnc6.lg_hit_offset', '0');
-      V6.lg.host_hits = 0;
-      V6.lg.hotspot_hits = 0;
-      V6.lg.hotspot_affected_devices = 0;
-      V6.lg.affected_apps = 0;
-      V6.lg.affected_devices = 0;
-      V6.lg.openIds = {};
-      V6.lg.inspectedId = '';
-      v6MarkLeakGuardSeen();
+    busyWhile(btn, api.post(V6_API.lgClear, {}, { timeout: 8000 })).then(function (r) {
+      V6.mutUntil.lg = 0;
+      var empty = Object.assign({}, r, { events: [], total_hits: 0, window_hits: 0, host_hits: 0,
+        hotspot_hits: 0, affected_apps: 0, affected_devices: 0 });
+      if (empty.clear_seq == null) empty.clear_seq = V6.lg.clearSeq + 1;
+      v6ApplyLeakGuardData(empty, true);
       v6RefreshHeroDom();
       v6RefreshNavBadges();
       v6RefreshActiveSubviewDom();
@@ -6170,9 +6527,9 @@ function v6PostExpress(op, el) {
   });
 }
 
-function v6LeashSession(ul, body) {
+function v6LeashSession(ul, body, readback) {
   var rows = ul.sessions.filter(function (s) {
-    return s.selectable && s.session_key === body.session_key && s.mac === body.mac && s.dst_host === body.dst_host;
+    return (readback ? s.identity : s.selectable) && s.session_key === body.session_key && s.mac === body.mac && s.dst_host === body.dst_host;
   });
   return rows.length === 1 ? rows[0] : null;
 }
@@ -6262,11 +6619,19 @@ function v6PostLeash(body, el, undoExpected, displayed) {
       keys.forEach(function (k) { undo[k] = ul[k]; });
     } else {
       var selected = v6LeashSession(ul, body);
-      if (!selected || (act === 'resume_update' ? !selected.paused :
+      var restoring = act === 'pause_update' && undoExpected && undoExpected.restoreKey === body.session_key;
+      if (restoring) {
+        // 过期后已经没有下载行。只有刚刚核验过的同一条暂停才可以按原目标撤销。
+        var sameKey = ul.sessions.filter(function (s) { return s.session_key === body.session_key; });
+        if (gen !== undoExpected.restoreGen || !ul.sessionsKnown || response.pause_available !== true ||
+            (undoExpected.ended ? sameKey.length !== 0 : sameKey.length !== 1 || !sameKey[0].identity || sameKey[0].paused || sameKey[0].coverage)) {
+          toast('暂停目标已变化，未撤销', 'warn'); return false;
+        }
+      } else if (!selected || (act === 'resume_update' ? !selected.paused :
           selected.paused || !ul.enabled || !v6IsHotspotActive() || (act === 'bypass_once' && selected.bypass_once))) {
         toast('更新会话已变化或无法唯一确定，未提交', 'warn'); return false;
       }
-      if (act !== 'bypass_once' && !selected.bypass_once) {
+      if (!restoring && act !== 'bypass_once' && !selected.bypass_once) {
         undo = Object.assign({}, body, { action: act === 'pause_update' ? 'resume_update' : 'pause_update' });
       }
     }
@@ -6290,10 +6655,30 @@ function v6PostLeash(body, el, undoExpected, displayed) {
         sync(true);
         feedback = { text: (repair ? '限幅配置已重建并回读' : undoExpected ? '已撤销限幅配置变更' : '更新限幅配置已保存') + ' · ' + view.text, tone: view.tone };
       } else {
-        var row = v6LeashSession(ul, body);
+        var row = v6LeashSession(ul, body, act !== 'bypass_once');
         var matched = row && (act === 'bypass_once' ? row.bypass_once && r.bypassed_sessions > 0 :
           row.paused === (act === 'pause_update'));
+        var confirmed = act !== 'bypass_once' && (r.pause_available != null || r.session_key != null);
+        var ended = false, covered = row && row.coverage;
+        if (confirmed) {
+          var exact = r.action === act && r.mac === body.mac && r.dst_host === body.dst_host && r.session_key === body.session_key &&
+            r.paused === (act === 'pause_update');
+          var known = r.pause_available === true && r.coverage_known === true && Array.isArray(r.covering_rules);
+          var single = r.pause_changed === true && Array.isArray(r.changed_targets) && r.changed_targets.length === 1 && r.changed_targets[0] === body.dst_host;
+          ended = exact && known && single && act === 'resume_update' && ul.sessionsKnown &&
+            (r.session_end_reason === 'idle_expired' || r.session_end_reason === 'rule_only') &&
+            !ul.sessions.some(function (s) { return s.session_key === body.session_key; });
+          matched = exact && (known ? matched || ended : null);
+          covered = v6LeashCoverage(r.covering_rules) || covered;
+          if (!single) undo = null;
+        }
         feedback = filterFeedback(label, r, null, matched);
+        if (feedback.tone === 'ok' && ended) feedback.text = '本组暂停规则已解除，' + (r.session_end_reason === 'idle_expired' ? '会话已结束' : '当前无下载会话');
+        if (act !== 'pause_update' && covered) {
+          feedback.text = (feedback.tone === 'ok' ? (act === 'resume_update' ? '本组暂停已解除' : '本组已设放行') : feedback.text) +
+            '，仍受以下规则限制 · ' + covered;
+          feedback.tone = 'warn';
+        }
         if (feedback.tone !== 'ok') undo = null;
         if (ul.dataplane_status === 'partial' || ul.dataplane_status === 'pending_sync') {
           feedback.text += ' · ' + view.text;
@@ -6302,6 +6687,9 @@ function v6PostLeash(body, el, undoExpected, displayed) {
       }
       if (!undoExpected && undo) {
         var expected = V6._committed.leash;
+        if (act === 'resume_update' && confirmed) {
+          expected = Object.assign({}, expected, { restoreKey: body.session_key, restoreGen: api.writeGen, ended: ended });
+        }
         undoToast(feedback.text, function () { return v6PostLeash(undo, null, expected); }, { kind: feedback.tone });
       } else toast(feedback.text, feedback.tone);
       return true;
@@ -6370,7 +6758,15 @@ function v6PostThermo(payload, el, msg, fromUndo) {
     }
   }).catch(function (e) {
     V6.mutUntil.thermo = 0;
-    toast(errText(e), 'err');
+    if (e && e.body && e.body.config_saved && e.body.thermo_apply_pending) {
+      v6ApplyThermoData(e.body, true);
+      v6RefreshHeroDom();
+      v6RefreshActiveSubviewDom();
+      v6RefreshDevicesBannerDom();
+      toast('配置已保存，' + v6ThermoStageZh(V6.thermo.stage), 'warn');
+    } else {
+      toast(errText(e), 'err');
+    }
     v6LoadCockpitAll();
   });
 }
@@ -6452,91 +6848,16 @@ function v6RestoreSubtrees(btn) {
     return false;
   });
 }
-function v6CleanBackupVer(v) {
-  var s = String(v == null ? '' : v).trim();
-  if (!s || /^(dev|unknown|none|-|null|undefined)$/i.test(s)) return '';
-  return s.replace(/[^a-zA-Z0-9._+-]/g, '_');
-}
-
-/* 备份文件导出（同时兼容普通浏览器下载与 Android KSU WebView 直写落盘 /sdcard/Download，绕过 128KB MAX_ARG_STRLEN） */
-function v6ExportBackupBundle(actEl) {
-  if (typeof KSU !== 'undefined' && KSU && typeof shell === 'function' && typeof loadSecret === 'function') {
-    var ksuVer = v6CleanBackupVer(window.S && S.live && S.live.backend_version) ||
-      v6CleanBackupVer(window.S && S.lastHealth && (S.lastHealth.backend_version || S.lastHealth.version)) ||
-      'v6.5.0-rc.2';
-    var ksuFname = 'hnc-backup-' + ksuVer + '-' + Date.now() + '.json';
-    var outPath = '/sdcard/Download/' + ksuFname;
-    var runCurlSave = function (forceSec) {
-      return loadSecret(!!forceSec).then(function (sec) {
-        var cmd = 'mkdir -p /sdcard/Download && curl -g -sS -f --connect-timeout 2 --max-time 15' +
-          (sec ? ' -H ' + sq('X-HNC-Local-Admin: ' + sec) : '') +
-          ' -H ' + sq('Cache-Control: no-cache') +
-          ' ' + sq(API_BASE + V6_API.backup) +
-          ' -o ' + sq(outPath) +
-          ' && sed -n \'s/.*"sha256"[[:space:]]*:[[:space:]]*"\\([^"]*\\)".*/sha=\\1/p; s/.*"file_count"[[:space:]]*:[[:space:]]*\\([0-9]*\\).*/cnt=\\1/p\' ' + sq(outPath);
-        return shell(cmd);
-      });
-    };
-    busyWhile(actEl, runCurlSave(false).catch(function () {
-      return runCurlSave(true);
-    }).then(function (metaOut) {
-      var mSha = String(metaOut || '').match(/(?:^|\n)sha=([^\r\n]+)/);
-      var mCnt = String(metaOut || '').match(/(?:^|\n)cnt=(\d+)/);
-      if (mSha && mSha[1]) V6.vault.last_sha256 = mSha[1].trim();
-      if (mCnt && mCnt[1]) V6.vault.last_file_count = Math.round(num(mCnt[1], 0));
-      v6RefreshActiveSubviewDom();
-      toast('已保存到手机下载目录：' + ksuFname);
-    }).catch(function (err) {
-      return api.get(V6_API.backup, null, { timeout: 10000 }).then(function (bundle) {
-        if (!bundle || typeof bundle !== 'object') throw err;
-        var rawJson = JSON.stringify(bundle, null, 2);
-        if (typeof copyText === 'function') {
-          return copyText(rawJson).then(function (ok) {
-            toast(ok ? '写入下载目录失败，已复制备份内容到剪贴板' : '保存失败', ok ? 'warn' : 'err');
-          });
-        }
-        toast('保存失败', 'err');
-      }).catch(function (e2) { toast(errText(e2 || err), 'err'); });
-    }));
-    return;
-  }
-  busyWhile(actEl, api.get(V6_API.backup, null, { timeout: 10000 }).then(function (bundle) {
-    if (!bundle || typeof bundle !== 'object') { toast('导出数据为空', 'err'); return; }
-    V6.vault.last_sha256 = String(bundle.sha256 || '');
-    V6.vault.last_file_count = Math.round(num(bundle.file_count, 0));
-    v6RefreshActiveSubviewDom();
-    var jsonStr = JSON.stringify(bundle, null, 2);
-    var verTag = v6CleanBackupVer(bundle.module_version) ||
-      v6CleanBackupVer(window.S && S.live && S.live.backend_version) ||
-      v6CleanBackupVer(window.S && S.lastHealth && (S.lastHealth.backend_version || S.lastHealth.version)) ||
-      'v6.5.0-rc.2';
-    var fname = 'hnc-backup-' + verTag + '-' + Date.now() + '.json';
-    try {
-      var blob = new Blob([jsonStr], { type: 'application/json;charset=utf-8' });
-      var url = URL.createObjectURL(blob);
-      var a = document.createElement('a');
-      a.href = url;
-      a.download = fname;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      setTimeout(function () { URL.revokeObjectURL(url); }, 3000);
-      toast('配置备份已导出（共 ' + V6.vault.last_file_count + ' 项）');
-    } catch (_) {
-      if (typeof copyText === 'function') {
-        copyText(jsonStr).then(function (ok) {
-          toast(ok ? '配置备份已复制到剪贴板' : '复制备份失败', ok ? 'ok' : 'err');
-        });
-      }
-    }
-  })).catch(function (e) { toast(errText(e), 'err'); });
-}
-var v6ExportBackup = v6ExportBackupBundle;
-
 /* ═════════════════════ 全局事件委托与生命周期钩子 ═════════════════════ */
 function v6BindEvents() {
   if (typeof document === 'undefined' || document.__v6Bound) return;
   document.__v6Bound = true;
+  window.addEventListener('storage', function (ev) {
+    if (ev.key !== V6_LEAK_RECEIPTS) return;
+    v6RefreshLeakBadges();
+    v6RefreshHeroDom();
+    v6RefreshDevicesBannerDom();
+  });
 
   var scScrim = document.getElementById('v6-scalpel-scrim');
   if (scScrim) scScrim.addEventListener('click', function () { closeScalpelDrawer(false); });
@@ -6587,8 +6908,7 @@ function v6BindEvents() {
     if (t.id === 'lgd-q') {
       V6.lg.q = t.value;
       V6.lg.visibleLimit = 30;
-      var st = document.getElementById('lgd-stream-list');
-      if (st) morph(st, v6LeakStreamHtml());
+      v6RefreshLeakRows();
     } else if (t.id === 'v6-sc-q') {
       V6.scalpel.q = t.value;
       v6RefreshScalpelDrawerList();
@@ -6631,7 +6951,6 @@ function v6BindEvents() {
         if (sk === 'v6-tab') {
           V6.subtab = sv || 'escort';
           LS.set('hnc6.v6_subtab', V6.subtab);
-          if (V6.subtab === 'privacy') v6MarkLeakGuardSeen();
           v6RefreshHeroDom();
           v6RefreshNavBadges();
           v6RefreshActiveSubviewDom();
@@ -6862,7 +7181,8 @@ function v6BindEvents() {
           num(actEl.getAttribute('data-uid'), -1),
           actEl.getAttribute('data-pkg') || '',
           actEl.getAttribute('data-name') || '',
-          actEl.getAttribute('data-sys') === '1'
+          actEl.getAttribute('data-sys') === '1',
+          actEl.getAttribute('data-members') || ''
         );
         break;
       case 'host-fw-set':
@@ -6932,8 +7252,7 @@ function v6BindEvents() {
           b.setAttribute('aria-pressed', String(b === actEl));
         });
         if (typeof focusLayout === 'function' && focusLayout()) v6FocusFilterLabel();
-        var stOrig = document.getElementById('lgd-stream-list');
-        if (stOrig) morph(stOrig, v6LeakStreamHtml());
+        v6RefreshLeakRows();
         break;
       case 'lgd-filter':
         V6.lg.typeFilter = actEl.getAttribute('data-type') || 'ALL';
@@ -6943,13 +7262,11 @@ function v6BindEvents() {
           b.setAttribute('aria-pressed', String(b === actEl));
         });
         if (typeof focusLayout === 'function' && focusLayout()) v6FocusFilterLabel();
-        var stL = document.getElementById('lgd-stream-list');
-        if (stL) morph(stL, v6LeakStreamHtml());
+        v6RefreshLeakRows();
         break;
       case 'lgd-show-more':
         V6.lg.visibleLimit = Math.max(30, num(V6.lg.visibleLimit, 30)) + 50;
-        var stMore = document.getElementById('lgd-stream-list');
-        if (stMore) morph(stMore, v6LeakStreamHtml());
+        v6RefreshLeakRows();
         break;
       case 'lgd-copy-raw':
         var cpId = actEl.getAttribute('data-id');
@@ -7071,7 +7388,7 @@ function v6BindEvents() {
         break;
       case 'subtrees-sync': v6RestoreSubtrees(actEl); break;
       case 'backup-export':
-        v6ExportBackupBundle(actEl);
+        window.HNCSettingsPanel.exportBackup(actEl);
         break;
       case 'backup-import-pick':
         var fin = document.getElementById('v6-backup-file');
@@ -7108,6 +7425,7 @@ function v6BootInit() {
 function v6OnPollTick(tickN) {
   v6SyncHostPollTimer();
   if (S.page === 'vector') {
+    if (S.coreSyncErr || !V6.healthDeadline) v6RefreshHeroDom();
     if ((KSU || !V6.lg.sseActive) && tickN % 2 === 0 && V6.apiSupported.lg) v6LoadLeakGuard();
     if (tickN % 3 === 0 && V6.apiSupported.v6) v6LoadCockpitAll();
   } else if (S.vectorSyncState !== 'supported' && tickN % 10 === 0) {

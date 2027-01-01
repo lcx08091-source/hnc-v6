@@ -204,7 +204,7 @@ func TestWriterRecordFlowIPNameFallback(t *testing.T) {
 	tb.RecordDNS("upos-sz-mirrorcos.bilivideo.com", []string{"203.0.113.9"}, 300, now)
 	w.RecordDNS("aa:bb:cc:dd:ee:01", "192.168.43.20", "192.168.43.1", "example.org", now)
 	w.RecordFlow("aa:bb:cc:dd:ee:01", "192.168.43.20", "203.0.113.9", false, 443, 1500, false, now)
-	if e, ok := w.IPAppMap.entries["203.0.113.9"]; !ok || e.AppID != "bilibili" {
+	if e, ok := w.IPAppMap.entries[ipAppKey("203.0.113.9", "aa:bb:cc:dd:ee:01")]; !ok || e.AppID != "bilibili" {
 		t.Fatalf("ipname fallback not applied: %+v ok=%v", e, ok)
 	}
 	w.mu.Lock()

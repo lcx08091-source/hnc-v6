@@ -91,34 +91,46 @@ type dnsFwdStats struct {
 	Errors       int64 `json:"errors"`        // 回给客户端 SERVFAIL 的次数(上游失败 / 应答不合法)
 	RateLimited  int64 `json:"ratelimited"`   // 限速回 REFUSED
 	Dropped      int64 `json:"dropped"`       // 过载 / 不可解析丢弃
-	Upstream     int64 `json:"upstream"`      // 发往上游的查询
-	UpstreamErrs int64 `json:"upstream_errs"` // 上游超时 / 网络错误 / 串包
+	Upstream     int64 `json:"upstream"`      // 已完成的客户端上游交换，含保活刷新，不含自检
+	UpstreamErrs int64 `json:"upstream_errs"` // 网络或报文错误、拒绝的 Fake-IP、SERVFAIL、REFUSED
+	SelfTests    int64 `json:"selftests"`     // 已完成的本机自检上游交换
+	SelfTestErrs int64 `json:"selftest_errs"`
 	UpstreamTCP  int64 `json:"upstream_tcp"`  // TC 后改走 TCP 的次数
 	ServFail     int64 `json:"servfail"`      // 上游自己回的 SERVFAIL
 	Stale        int64 `json:"stale"`         // 弱网过期保活命中(Serve-Stale)
 	StaleFlushes int64 `json:"stale_flushes"` // 上游/网络切换清空缓存次数
 }
 
+type dnsClientWindow struct {
+	total, failed, consecutive int64
+}
+
 type dnsForwarder struct {
-	// st 与 wg 必须紧邻位于结构体顶部: 32 位 armeabi-v7a (GOARCH=arm) 下所有 64 位原子字段(含 sync.WaitGroup 内部 state)严格 8 字节对齐。
+	// st、healthEpoch 与 wg 必须紧邻位于结构体顶部: 32 位 armeabi-v7a (GOARCH=arm) 下所有 64 位原子字段(含 sync.WaitGroup 内部 state)严格 8 字节对齐。
 	st struct {
 		queries, cached, blocked, errors, limited, dropped atomic.Int64
 		upstream, upErrs, upTCP, servfail                  atomic.Int64
 		stale, staleFlush, netCheckNs                      atomic.Int64
 	}
-	wg sync.WaitGroup
+	healthEpoch atomic.Uint64
+	wg          sync.WaitGroup
+
+	selftests, selfErrs int64
+	window              dnsClientWindow
+	exchangeMu          sync.Mutex // 交换完成时一起发布分子、分母和当前网络的健康窗口
 
 	upstream  atomic.Value // string "ip:port"
 	blockMode atomic.Value // string
 	timeout   time.Duration
 	staleWait time.Duration
 
-	macOf    func(ip net.IP) string
-	blocked  func(mac, qname string) bool
-	onAnswer func(ev dnsAnswerEvent)
-	onLog    func(e dnsLogEntry)
-	netSig   func() string
-	onFlush  func()
+	macOf       func(ip net.IP) string
+	blocked     func(mac, qname string) bool
+	onAnswer    func(ev dnsAnswerEvent)
+	onLog       func(e dnsLogEntry)
+	netSig      func() string
+	onFlush     func()
+	onNetChange func()
 
 	cache   *dnsCache
 	limiter *dnsRateLimiter
@@ -188,6 +200,7 @@ func (f *dnsForwarder) FlushCache() {
 	f.answerMu.Lock()
 	defer f.answerMu.Unlock()
 	f.cache.Flush()
+	f.resetClientHealth()
 	f.st.staleFlush.Add(1)
 	if f.onFlush != nil {
 		f.onFlush()
@@ -233,6 +246,9 @@ func (f *dnsForwarder) SyncNetSig(sig string) bool {
 		return false
 	}
 	f.FlushCache()
+	if f.onNetChange != nil {
+		f.onNetChange()
+	}
 	return true
 }
 
@@ -516,6 +532,10 @@ func (f *dnsForwarder) handle(query []byte, src net.IP, proto string) []byte {
 			resp = dnsTruncate(resp, limit)
 		}
 		if !internal {
+			// 只按交付的应答计错，上游 SERVFAIL 后成功保活不算客户端失败。
+			if len(resp) >= 4 && resp[3]&0x0f == dnsRcodeServFail {
+				f.st.errors.Add(1)
+			}
 			f.addLat(float64(time.Since(t0).Microseconds()) / 1000)
 		}
 		return resp
@@ -558,40 +578,17 @@ func (f *dnsForwarder) handle(query []byte, src net.IP, proto string) []byte {
 	if cacheable && !internal && !isProbe && f.cache.hasStale(key, t0) {
 		return f.handleWithStale(query, q, proto, key, mac, t0, logIt, finish)
 	}
+	epoch := f.healthEpoch.Load()
 	seq := f.cache.seq()
-	resp, err := f.exchange(query, q, proto)
-	if err != nil {
-		f.st.errors.Add(1)
+	res := f.exchangeCtx(f.baseCtx(), query, q, proto, internal, epoch)
+	if res.err != nil {
 		out := dnsRcodeReply(query, q, dnsRcodeServFail)
 		logIt(out, dnsLogEntry{})
 		return finish(out)
 	}
-	m, perr := dnsParseResponse(resp)
-	if perr != nil || !dnsSameQuestion(q, m) {
-		f.st.errors.Add(1)
-		f.st.upErrs.Add(1)
-		out := dnsRcodeReply(query, q, dnsRcodeServFail)
-		logIt(out, dnsLogEntry{})
-		return finish(out)
-	}
-	if m.Rcode == dnsRcodeServFail {
-		f.st.servfail.Add(1)
-		f.st.upErrs.Add(1)
-	} else if m.Rcode == dnsRcodeRefused {
-		f.st.upErrs.Add(1)
-	}
-	if !internal && f.rejectFakeIP != nil && dnsHasFakeIPv4Answer(m) && f.rejectFakeIP() {
-		f.st.errors.Add(1)
-		f.st.upErrs.Add(1)
-		if f.onFakeIPReject != nil {
-			f.onFakeIPReject()
-		}
-		out := dnsRcodeReply(query, q, dnsRcodeServFail)
-		logIt(out, dnsLogEntry{})
-		return finish(out)
-	}
+	resp, m := res.resp, res.info
 	captiveHijack := dnsHasCaptiveHijackAnswer(m)
-	if (isProbe || captiveHijack) && m.Rcode == dnsRcodeNoError && m.ANCount > 0 {
+	if (isProbe || captiveHijack) && (m.Rcode == dnsRcodeNoError || m.Rcode == dnsRcodeNXDomain) {
 		resp = append([]byte(nil), resp...)
 		clampDNSWireTTLs(resp, m.TTLOffsets, dnsCaptiveMaxTTL)
 		m = clampDNSMsgInfoTTLs(m, dnsCaptiveMaxTTL)
@@ -599,7 +596,7 @@ func (f *dnsForwarder) handle(query []byte, src net.IP, proto string) []byte {
 	if cacheable && m.Flags&dnsFlagTC == 0 {
 		f.cache.putIfSeq(seq, key, resp, m, t0)
 	}
-	if !internal && !isProbe && !captiveHijack && f.onAnswer != nil && m.Rcode == dnsRcodeNoError {
+	if !internal && !isProbe && !captiveHijack && f.onAnswer != nil && m.positiveAnswer() {
 		if ips, cn := dnsAnswerIPs(q.QName, m.Answers); len(ips) > 0 {
 			f.publishAnswer(seq, dnsAnswerEvent{MAC: mac, QName: q.QName, CNAME: cn, IPs: ips, Ts: t0})
 		}
@@ -632,6 +629,7 @@ func dnsHasFakeIPv4Answer(m dnsMsgInfo) bool {
 
 type dnsExchResult struct {
 	resp []byte
+	info dnsMsgInfo
 	err  error
 }
 
@@ -656,7 +654,6 @@ func (f *dnsForwarder) handleWithStale(
 			logIt(sresp, dnsLogEntry{Cached: true, Answers: dnsLogAnswers(sinfo)})
 			return finish(sresp)
 		}
-		f.st.errors.Add(1)
 		out := dnsRcodeReply(query, q, dnsRcodeServFail)
 		logIt(out, dnsLogEntry{})
 		return finish(out)
@@ -667,10 +664,11 @@ func (f *dnsForwarder) handleWithStale(
 		wait = dnsStaleFastWait
 	}
 
+	epoch := f.healthEpoch.Load()
 	seq := f.cache.seq()
 	var res dnsExchResult
 	if f.timeout > 0 && wait >= f.timeout {
-		res.resp, res.err = f.exchange(query, q, proto)
+		res = f.exchangeCtx(f.baseCtx(), query, q, proto, false, epoch)
 	} else {
 		f.mu.Lock()
 		if f.closed {
@@ -686,8 +684,8 @@ func (f *dnsForwarder) handleWithStale(
 		bgSave := make(chan bool, 1)
 		go func() {
 			defer f.wg.Done()
-			r, err := f.exchangeCtx(ctx, query, q, proto)
-			ch <- dnsExchResult{resp: r, err: err}
+			r := f.exchangeCtx(ctx, query, q, proto, false, epoch)
+			ch <- r
 			if <-bgSave {
 				defer func() {
 					cancelExch()
@@ -695,31 +693,8 @@ func (f *dnsForwarder) handleWithStale(
 						<-f.bgSem
 					}
 				}()
-				if err == nil && ctx.Err() == nil {
-					m, perr := dnsParseResponse(r)
-					if perr != nil || !dnsSameQuestion(q, m) {
-						f.st.upErrs.Add(1)
-						return
-					}
-					if m.Rcode == dnsRcodeServFail {
-						f.st.servfail.Add(1)
-						f.st.upErrs.Add(1)
-						return
-					}
-					if m.Rcode == dnsRcodeRefused {
-						f.st.upErrs.Add(1)
-						return
-					}
-					if f.rejectFakeIP != nil && dnsHasFakeIPv4Answer(m) && f.rejectFakeIP() {
-						f.st.upErrs.Add(1)
-						if f.onFakeIPReject != nil {
-							f.onFakeIPReject()
-						}
-						return
-					}
-					if m.Flags&dnsFlagTC == 0 {
-						f.cache.putIfSeq(seq, key, r, m, time.Now())
-					}
+				if r.err == nil && ctx.Err() == nil && dnsProbeHealthyRcode(r.info.Rcode) && r.info.Flags&dnsFlagTC == 0 {
+					f.cache.putIfSeq(seq, key, r.resp, r.info, time.Now())
 				}
 			}
 		}()
@@ -755,32 +730,12 @@ func (f *dnsForwarder) handleWithStale(
 		}
 	}
 
-	if res.err != nil {
+	if res.err != nil || res.info.Rcode == dnsRcodeServFail {
 		return fallback()
 	}
-	m, perr := dnsParseResponse(res.resp)
-	if perr != nil || !dnsSameQuestion(q, m) {
-		f.st.upErrs.Add(1)
-		return fallback()
-	}
-	if m.Rcode == dnsRcodeServFail {
-		f.st.servfail.Add(1)
-		f.st.upErrs.Add(1)
-		return fallback()
-	}
-	if m.Rcode == dnsRcodeRefused {
-		f.st.upErrs.Add(1)
-	}
-	if f.rejectFakeIP != nil && dnsHasFakeIPv4Answer(m) && f.rejectFakeIP() {
-		f.st.upErrs.Add(1)
-		if f.onFakeIPReject != nil {
-			f.onFakeIPReject()
-		}
-		return fallback()
-	}
-	outResp := res.resp
+	outResp, m := res.resp, res.info
 	captiveHijack := dnsHasCaptiveHijackAnswer(m)
-	if (isCaptivePortalProbeDomain(q.QName) || captiveHijack) && m.Rcode == dnsRcodeNoError && m.ANCount > 0 {
+	if (isCaptivePortalProbeDomain(q.QName) || captiveHijack) && (m.Rcode == dnsRcodeNoError || m.Rcode == dnsRcodeNXDomain) {
 		outResp = append([]byte(nil), outResp...)
 		clampDNSWireTTLs(outResp, m.TTLOffsets, dnsCaptiveMaxTTL)
 		m = clampDNSMsgInfoTTLs(m, dnsCaptiveMaxTTL)
@@ -789,7 +744,7 @@ func (f *dnsForwarder) handleWithStale(
 	if m.Flags&dnsFlagTC == 0 {
 		f.cache.putIfSeq(seq, key, outResp, m, now)
 	}
-	if !captiveHijack && !isCaptivePortalProbeDomain(q.QName) && f.onAnswer != nil && m.Rcode == dnsRcodeNoError {
+	if !captiveHijack && !isCaptivePortalProbeDomain(q.QName) && f.onAnswer != nil && m.positiveAnswer() {
 		if ips, cn := dnsAnswerIPs(q.QName, m.Answers); len(ips) > 0 {
 			f.publishAnswer(seq, dnsAnswerEvent{MAC: mac, QName: q.QName, CNAME: cn, IPs: ips, Ts: now})
 		}
@@ -813,40 +768,93 @@ func dnsLogAnswers(m dnsMsgInfo) []string {
 	return out
 }
 
-// exchange 发往上游: UDP(TC → TCP 重取)或 TCP
-func (f *dnsForwarder) exchange(query []byte, q dnsQuery, proto string) ([]byte, error) {
-	return f.exchangeCtx(f.baseCtx(), query, q, proto)
+// 切网或接管成功时只重置判定窗口。本次运行累计统计保留，旧代在途查询
+// 即使在切换后才结束，也不能影响新网络的健康状态。
+func (f *dnsForwarder) resetClientHealth() {
+	f.exchangeMu.Lock()
+	f.healthEpoch.Add(1)
+	f.window = dnsClientWindow{}
+	f.exchangeMu.Unlock()
 }
 
-func (f *dnsForwarder) exchangeCtx(ctx context.Context, query []byte, q dnsQuery, proto string) ([]byte, error) {
-	up := f.Upstream()
-	if up == "" {
-		f.st.upErrs.Add(1)
-		return nil, errors.New("no upstream")
+func (f *dnsForwarder) clientHealth() dnsClientWindow {
+	f.exchangeMu.Lock()
+	defer f.exchangeMu.Unlock()
+	w := f.window
+	if w.total >= dnsHealthMinSamples {
+		f.window.total, f.window.failed = 0, 0
+	}
+	return w
+}
+
+func (f *dnsForwarder) recordExchange(epoch uint64, internal, failed, servfail bool) {
+	f.exchangeMu.Lock()
+	defer f.exchangeMu.Unlock()
+	if internal {
+		f.selftests++
+		if failed {
+			f.selfErrs++
+		}
+		return
 	}
 	f.st.upstream.Add(1)
+	if failed {
+		f.st.upErrs.Add(1)
+	}
+	if servfail {
+		f.st.servfail.Add(1)
+	}
+	if epoch != f.healthEpoch.Load() {
+		return
+	}
+	f.window.total++
+	if failed {
+		f.window.failed++
+		f.window.consecutive++
+	} else {
+		f.window.consecutive = 0
+	}
+}
+
+// 同步转发、前台保活和后台刷新共用一个完成点。取消的刷新不是成功样本。
+func (f *dnsForwarder) exchangeCtx(ctx context.Context, query []byte, q dnsQuery, proto string, internal bool, epoch uint64) dnsExchResult {
+	up := f.Upstream()
+	if up == "" {
+		return dnsExchResult{err: errors.New("no upstream")}
+	}
+	var r dnsExchResult
 	if proto == "tcp" {
-		resp, err := dnsExchangeTCPCtx(ctx, up, query, f.timeout)
-		if err != nil && ctx.Err() == nil {
-			f.st.upErrs.Add(1)
+		r.resp, r.err = dnsExchangeTCPCtx(ctx, up, query, f.timeout)
+	} else {
+		r.resp, r.err = dnsExchangeUDPCtx(ctx, up, query, q, f.timeout)
+		if r.err == nil && len(r.resp) >= 4 && binary.BigEndian.Uint16(r.resp[2:4])&dnsFlagTC != 0 {
+			if !internal {
+				f.st.upTCP.Add(1)
+			}
+			// TCP 重取失败时仍回原截断包，让客户端自行改走 TCP。
+			if full, err := dnsExchangeTCPCtx(ctx, up, query, f.timeout); err == nil {
+				r.resp = full
+			}
 		}
-		return resp, err
 	}
-	resp, err := dnsExchangeUDPCtx(ctx, up, query, q, f.timeout)
-	if err != nil {
-		if ctx.Err() == nil {
-			f.st.upErrs.Add(1)
+	if ctx.Err() != nil {
+		return dnsExchResult{err: ctx.Err()}
+	}
+	if r.err == nil {
+		r.info, r.err = dnsParseResponse(r.resp)
+		if r.err == nil && !dnsSameQuestion(q, r.info) {
+			r.err = errDNSBad
 		}
-		return nil, err
 	}
-	if len(resp) >= 4 && binary.BigEndian.Uint16(resp[2:4])&dnsFlagTC != 0 {
-		f.st.upTCP.Add(1)
-		if full, terr := dnsExchangeTCPCtx(ctx, up, query, f.timeout); terr == nil {
-			return full, nil
+	servfail := r.err == nil && r.info.Rcode == dnsRcodeServFail
+	if r.err == nil && !internal && f.rejectFakeIP != nil && dnsHasFakeIPv4Answer(r.info) && f.rejectFakeIP() {
+		r.err = errDNSBad
+		if f.onFakeIPReject != nil && epoch == f.healthEpoch.Load() {
+			f.onFakeIPReject()
 		}
-		// TCP 重取失败: 把截断应答原样给客户端, 客户端自己会再走 TCP
 	}
-	return resp, nil
+	f.recordExchange(epoch, internal, r.err != nil || !dnsProbeHealthyRcode(r.info.Rcode), servfail)
+	return r
 }
 
 // dnsExchangeUDP 用一次性 connected UDP socket(随机源端口) + crypto/rand 独立随机 16-bit TXID 问上游;
@@ -962,18 +970,21 @@ func (f *dnsForwarder) Percentiles() (p50, p95 float64) {
 }
 
 func (f *dnsForwarder) Stats() dnsFwdStats {
+	f.exchangeMu.Lock()
+	defer f.exchangeMu.Unlock()
 	return dnsFwdStats{
 		Queries: f.st.queries.Load(), Cached: f.st.cached.Load(),
 		Blocked: f.st.blocked.Load(), Errors: f.st.errors.Load(),
 		RateLimited: f.st.limited.Load(), Dropped: f.st.dropped.Load(),
 		Upstream: f.st.upstream.Load(), UpstreamErrs: f.st.upErrs.Load(),
 		UpstreamTCP: f.st.upTCP.Load(), ServFail: f.st.servfail.Load(),
+		SelfTests: f.selftests, SelfTestErrs: f.selfErrs,
 		Stale: f.st.stale.Load(), StaleFlushes: f.st.staleFlush.Load(),
 	}
 }
 
 // dnsProbe 自检: 向 addr 发一个随机名字的 A 查询(.invalid, 不会被缓存命中),
-// 收到 ID 一致的任何应答(含 NXDOMAIN)即视为通。返回往返时间与 rcode。
+// 只接受能解析且问题一致的应答（含 NXDOMAIN）。返回往返时间与 rcode。
 func dnsProbe(addr string, timeout time.Duration) (time.Duration, int, error) {
 	return dnsProbeCtx(context.Background(), addr, timeout)
 }
@@ -990,7 +1001,11 @@ func dnsProbeCtx(ctx context.Context, addr string, timeout time.Duration) (time.
 	if err != nil {
 		return 0, -1, err
 	}
-	return time.Since(t0), int(binary.BigEndian.Uint16(resp[2:4]) & 0xF), nil
+	m, err := dnsParseResponse(resp)
+	if err != nil {
+		return 0, -1, err
+	}
+	return time.Since(t0), m.Rcode, nil
 }
 
 // ─── 缓存(单锁 + Serve-Stale)─────────────────────────────────────────────
@@ -1038,7 +1053,7 @@ func dnsCacheKey(q dnsQuery) string {
 func dnsCacheTTL(m dnsMsgInfo) uint32 {
 	switch m.Rcode {
 	case dnsRcodeNoError:
-		if m.ANCount > 0 {
+		if m.positiveAnswer() {
 			if !m.HaveTTL || m.MinTTL == 0 {
 				return 0
 			}
@@ -1052,10 +1067,12 @@ func dnsCacheTTL(m dnsMsgInfo) uint32 {
 		if !m.HaveSOA || m.NegTTL == 0 {
 			return 0
 		}
-		if m.NegTTL > dnsCacheMaxNegTTL {
-			return dnsCacheMaxNegTTL
+		ttl := min(m.NegTTL, dnsCacheMaxNegTTL)
+		if m.ANCount > 0 && m.HaveTTL {
+			// 否定回答连同别名链一起复用时，也不能超过链上最短的有效期。
+			ttl = min(ttl, m.MinTTL)
 		}
-		return m.NegTTL
+		return ttl
 	}
 	return 0
 }
@@ -1141,7 +1158,7 @@ var captivePortalExactDomains = map[string]bool{
 }
 
 // isCaptivePortalProbeDomain 判定查询域名是否属于主流操作系统的 Captive Portal（酒店/校园网认证页）连通性探测域名。
-// 命中时彻底禁用 serve-stale, 正向缓存 TTL 硬夹紧 <= 2s, 且绝不写入 dnsIPNames 反查表。
+// 命中时彻底禁用 serve-stale, 首答与缓存的正向、否定 TTL 均不超过 2 秒, 且绝不写入 dnsIPNames 反查表。
 func isCaptivePortalProbeDomain(qname string) bool {
 	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(qname)), ".")
 	for cur := h; cur != ""; {
@@ -1223,6 +1240,7 @@ func clampDNSWireTTLs(msg []byte, offsets []int, maxTTL uint32) {
 }
 
 func clampDNSMsgInfoTTLs(m dnsMsgInfo, maxTTL uint32) dnsMsgInfo {
+	m.NegTTL = min(m.NegTTL, maxTTL)
 	if m.HaveTTL && m.MinTTL > maxTTL {
 		m.MinTTL = maxTTL
 	}
@@ -1296,7 +1314,7 @@ func (c *dnsCache) putInternal(seq uint64, checkSeq bool, key string, msg []byte
 	expire := now.Add(time.Duration(ttl) * time.Second)
 	staleUntil := expire
 	// 仅对正向非截断且不含 0.0.0.0/:: 黑洞、Fake-IP、门户探测域及门户私网劫持的应答赋予 180s Serve-Stale 宽限
-	if m.Rcode == dnsRcodeNoError && m.ANCount > 0 && m.Flags&dnsFlagTC == 0 && !dnsHasZeroAnswer(m) && !clampPortal {
+	if m.positiveAnswer() && m.Flags&dnsFlagTC == 0 && !dnsHasZeroAnswer(m) && !clampPortal {
 		staleUntil = expire.Add(dnsStaleMaxAge)
 	}
 	storedMsg := append([]byte(nil), msg...)
@@ -1314,8 +1332,9 @@ func (c *dnsCache) putInternal(seq uint64, checkSeq bool, key string, msg []byte
 		if t > 0x7FFFFFFF {
 			t = 0
 		}
-		if clampPortal && t > dnsCaptiveMaxTTL {
-			t = dnsCaptiveMaxTTL
+		// SOA 的 MINIMUM 不会随缓存年龄变化，否定应答要按实际有效期递减 SOA 的 TTL。
+		if !m.positiveAnswer() && binary.BigEndian.Uint16(storedMsg[off-4:off-2]) == dnsTypeSOA {
+			t = min(t, ttl)
 		}
 		e.ttls = append(e.ttls, t)
 	}

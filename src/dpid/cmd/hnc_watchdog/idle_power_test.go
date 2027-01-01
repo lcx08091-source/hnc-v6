@@ -171,3 +171,86 @@ func TestNativeProbeRechecksSTAAddressChange(t *testing.T) {
 		t.Fatalf("复用旧接口、地址已变应重查一次，得到 %+v 次数 %d", r, *n)
 	}
 }
+
+func TestProbeRevalidatesSameAddressAPRole(t *testing.T) {
+	for _, scenario := range []string{"renumbered", "same", "unknown", "current"} {
+		t.Run(scenario, func(t *testing.T) {
+			e := newNatTestEnv(t)
+			e.inject(t, "wlan0", nil, nil)
+			ts := strconv.FormatInt(nowFn().Unix(), 10)
+			idx := "5"
+			if scenario == "renumbered" {
+				idx = "4"
+			}
+			active := `{"schema":1,"ts":` + ts + `,"iface":"wlan0","method":"tethering","authoritative":true,"ifindex":` + idx + `,"ipv4":"192.168.43.1"}`
+			e.write(t, "iface_detect.json", active)
+			if scenario == "renumbered" && nativeProbeHotspot().ok {
+				t.Fatal("提示属于同名旧口")
+			}
+			previous := ifaceDetectFn
+			t.Cleanup(func() { ifaceDetectFn = previous })
+			ifaceDetectFn = func() bool {
+				switch scenario {
+				case "unknown":
+					return false
+				case "current":
+					e.write(t, "iface.next", active)
+				default:
+					e.write(t, "iface.next", `{"schema":1,"ts":`+ts+`,"iface":"","method":"none","local_upstream":"wlan0"}`)
+				}
+				if err := os.Rename(filepath.Join(natRunDir, "iface.next"), filepath.Join(natRunDir, "iface_detect.json")); err != nil {
+					t.Fatal(err)
+				}
+				return scenario != "current"
+			}
+			want := 1
+			switch scenario {
+			case "unknown":
+				want = 2
+			case "current":
+				want = 0
+			}
+			if r := probeHotspot(); r.exitCode != want {
+				t.Fatalf("热点角色切换后返回 %+v，期望 rc=%d", r, want)
+			}
+		})
+	}
+}
+
+func TestProbeHotspotIdentityThroughAddressRead(t *testing.T) {
+	for _, tc := range []struct {
+		name, iface string
+		index       int
+		after       string
+		active      bool
+	}{
+		{"stable", "wlan2", 5, "5", true},
+		{"dotted", "ap0.7", 5, "5", true},
+		{"leading-dot", ".ap0", 5, "5", false},
+		{"double-dot", "ap0..7", 5, "5", false},
+		{"trailing-dot", "ap0.", 5, "5", false},
+		{"recreated-before-address", "wlan2", 6, "6", false},
+		{"recreated-after-address", "wlan2", 5, "6", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newNatTestEnv(t)
+			e.inject(t, tc.iface, nil, nil)
+			ifaceHintReadFn = readAPBinding
+			e.write(t, "iface_detect.json", `{"schema":1,"ts":`+strconv.FormatInt(nowFn().Unix(), 10)+`,"iface":"`+tc.iface+`","method":"tethering","authoritative":true,"ifindex":5,"ipv4":"192.168.43.1"}`)
+			netInterfaceByNameFn = func(name string) (*net.Interface, error) {
+				return &net.Interface{Name: name, Index: tc.index, Flags: net.FlagUp}, nil
+			}
+			addrs := netIfAddrsFn
+			netIfAddrsFn = func(ni *net.Interface) ([]net.Addr, error) {
+				sysIfIndexFn = func(string) (string, error) { return tc.after, nil }
+				return addrs(ni)
+			}
+			withDetect(t, func() {})
+			r := probeHotspot()
+			if tc.active && (r.exitCode != 0 || r.stdout != tc.iface+" 192.168.43.1") ||
+				!tc.active && (r.exitCode != 2 || r.stdout != "") {
+				t.Fatalf("热点身份不符，返回 %+v", r)
+			}
+		})
+	}
+}

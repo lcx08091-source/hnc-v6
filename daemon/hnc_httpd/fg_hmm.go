@@ -23,7 +23,7 @@
 //
 // ── 引擎开关 ─────────────────────────────────────────────────────────────
 //
-//	data/dpi_experiment.json {"fg_engine":"hmm"|"classic"}, 按 mtime 缓存读取, 缺失或未显式设为 classic = hmm。
+//	data/dpi_experiment.json {"fg_engine":"hmm"|"classic"}, 按文件身份、时间和大小缓存读取, 缺失或未显式设为 classic = hmm。
 //	action dpi_fg_engine {engine}。
 //
 // ── 对比统计(无论选哪个引擎都记)──────────────────────────────────────────
@@ -36,6 +36,8 @@ package main
 
 import (
 	"encoding/json"
+	"encoding/json/jsontext"
+	"fmt"
 	"math"
 	"net/http"
 	"os"
@@ -48,16 +50,16 @@ import (
 )
 
 const (
-	hmmTau        = 180.0 // 秒: 前台平均停留时间尺度; p_stay = exp(−dt/τ), 10 秒一轮 ≈ 0.946
-	hmmKappa      = 4.0   // 观测强度: 本轮分 100 → 似然 ×e^4
-	hmmTheta      = 20.0  // _none 的等效分数: 所有应用都低于它时「没有前台」占优
-	hmmEta        = 2.5   // 启动事件的额外对数似然(≈ ×12)
-	hmmInitPrior  = 0.02  // 新出现的应用的初始先验
-	hmmMaxStates  = 12    // 含 _none
-	hmmPick       = 0.55  // 后验最大者 ≥ 它才切过去
-	hmmHold       = 0.25  // 当前前台后验 ≥ 它就保持
-	hmmNone       = "_none"
-	hmmShortSegS  = 30 // 短于 30 秒就结束的前台段算「短段」(来回跳)
+	hmmTau          = 180.0 // 秒: 前台平均停留时间尺度; p_stay = exp(−dt/τ), 10 秒一轮 ≈ 0.946
+	hmmKappa        = 4.0   // 观测强度: 本轮分 100 → 似然 ×e^4
+	hmmTheta        = 20.0  // _none 的等效分数: 所有应用都低于它时「没有前台」占优
+	hmmEta          = 2.5   // 启动事件的额外对数似然(≈ ×12)
+	hmmInitPrior    = 0.02  // 新出现的应用的初始先验
+	hmmMaxStates    = 12    // 含 _none
+	hmmPick         = 0.55  // 后验最大者 ≥ 它才切过去
+	hmmHold         = 0.25  // 当前前台后验 ≥ 它就保持
+	hmmNone         = "_none"
+	hmmShortSegS    = 30 // 短于 30 秒就结束的前台段算「短段」(来回跳)
 	fgEngineHMM     = "hmm"
 	fgEngineClass   = "classic"
 	fgCmpKeepDays   = 7
@@ -304,6 +306,8 @@ func hmmConfidence(a *fgApp, post, dt float64) int {
 
 // ─── 引擎开关 ─────────────────────────────────────────────────────────
 
+const fgExperimentLimit = 64 << 10
+
 func fgExperimentPath(hncDir string) string {
 	return filepath.Join(hncDir, "data", "dpi_experiment.json")
 }
@@ -311,36 +315,67 @@ func fgExperimentPath(hncDir string) string {
 var fgEngineCache struct {
 	mu     sync.Mutex
 	path   string
-	key    string
+	info   os.FileInfo
 	engine string
 }
 
-// fgEngineFor 读当前前台引擎(按 mtime 缓存); 目录为空 / 文件缺失 / 未显式设为 classic = hmm。
+// 文件被等长替换时也要刷新。缺失或未显式设为 classic 时默认为 hmm。
 func fgEngineFor(hncDir string) string {
 	if hncDir == "" {
 		return fgEngineHMM
 	}
 	p := fgExperimentPath(hncDir)
-	key := "-"
-	if fi, err := os.Stat(p); err == nil {
-		key = strconv.FormatInt(fi.ModTime().UnixNano(), 10) + ":" + strconv.FormatInt(fi.Size(), 10)
+	info, err := statusFileInfo(p, fgExperimentLimit)
+	if err != nil {
+		return fgEngineHMM
 	}
 	fgEngineCache.mu.Lock()
 	defer fgEngineCache.mu.Unlock()
-	if fgEngineCache.path == p && fgEngineCache.key == key {
+	if fgEngineCache.path == p && sameStatusFile(fgEngineCache.info, info) {
 		return fgEngineCache.engine
 	}
-	eng := fgEngineHMM
-	if b, err := os.ReadFile(p); err == nil && len(b) <= 64<<10 {
-		var f struct {
-			FgEngine string `json:"fg_engine"`
-		}
-		if json.Unmarshal(b, &f) == nil && strings.TrimSpace(f.FgEngine) == fgEngineClass {
-			eng = fgEngineClass
-		}
+	b, _, err := readRegularSnapshot(p, info, fgExperimentLimit)
+	if err != nil {
+		return fgEngineHMM
 	}
-	fgEngineCache.path, fgEngineCache.key, fgEngineCache.engine = p, key, eng
+	eng := fgEngineHMM
+	var f struct {
+		FgEngine string `json:"fg_engine"`
+	}
+	if jsontext.Value(b).IsValid() && json.Unmarshal(b, &f) == nil && strings.TrimSpace(f.FgEngine) == fgEngineClass {
+		eng = fgEngineClass
+	}
+	fgEngineCache.path, fgEngineCache.info, fgEngineCache.engine = p, info, eng
 	return eng
+}
+
+func saveFgEngineConfig(hncDir, eng string) error {
+	release, err := acquireConfigWriteLock(hncDir)
+	if err != nil {
+		return err
+	}
+	defer release()
+	path := fgExperimentPath(hncDir)
+	m := map[string]json.RawMessage{}
+	if raw, _, err := readBackupRegular(path, fgExperimentLimit); err == nil {
+		if !jsontext.Value(raw).IsValid() || json.Unmarshal(raw, &m) != nil || m == nil {
+			return fmt.Errorf("dpi_experiment.json 损坏，已保留原件")
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	m["fg_engine"], err = json.Marshal(eng)
+	if err != nil {
+		return err
+	}
+	b, err := rpMarshalBounded(m, fgExperimentLimit, true)
+	if err != nil {
+		return err
+	}
+	if err = os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		return err
+	}
+	return writeFileAtomic(path, b)
 }
 
 // actionDPIFgEngine 切换前台识别引擎(原子写, 保留文件里的其它键)。
@@ -349,22 +384,12 @@ func actionDPIFgEngine(hncDir string, p map[string]string) actionResp {
 	if eng != fgEngineClass && eng != fgEngineHMM {
 		return actionResp{OK: false, Error: "invalid engine", Detail: "engine must be classic or hmm"}
 	}
-	path := fgExperimentPath(hncDir)
-	m := map[string]interface{}{}
-	if b, err := os.ReadFile(path); err == nil && len(b) <= 64<<10 {
-		_ = json.Unmarshal(b, &m)
-	}
-	m["fg_engine"] = eng
-	b, _ := json.MarshalIndent(m, "", "  ")
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return actionResp{OK: false, Error: "mkdir failed", Detail: err.Error()}
-	}
-	if err := writeFileAtomic(path, b); err != nil {
-		return actionResp{OK: false, Error: "write failed", Detail: err.Error()}
+	if err := saveFgEngineConfig(hncDir, eng); err != nil {
+		return actionResp{Error: "write failed", Detail: err.Error(), Status: actionStatusFailed}
 	}
 	fgEngineCache.mu.Lock()
 	fgEngineCache.path = ""
-	fgEngineCache.key = ""
+	fgEngineCache.info = nil
 	fgEngineCache.mu.Unlock()
 	fgSt.mu.Lock()
 	sameDir := fgSt.dir == hncDir

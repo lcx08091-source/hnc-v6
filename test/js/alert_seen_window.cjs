@@ -35,7 +35,8 @@ const pausePreview = require('./preview_idle.cjs');
         return Promise.resolve();
       };
       const show = (ids, read) => {
-        const list = ids.map((id,index) => ({id, seen:id === read, kind:'watchdog_stall', ts:500-index, detail:id}));
+        // 这里用独立主体检验 60 条上限。同组折叠和展开另见 alert_details.cjs。
+        const list = ids.map((id,index) => ({id, seen:id === read, kind:'watchdog_stall', extra:{uid:id}, ts:500-index, detail:id}));
         S.alerts = {unread:list.filter(a=>!a.seen).length, list};
       };
       const pause = ms => new Promise(resolve => setTimeout(resolve, ms));

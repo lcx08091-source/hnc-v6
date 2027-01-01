@@ -109,17 +109,13 @@ type flowScalpelEngine struct {
 	guardBlocked atomic.Uint64
 	hostCutTotal atomic.Uint64
 
-	tickerActive  atomic.Bool
-	loopRunning   atomic.Bool
-	wakeOnce      sync.Once
-	wakeCh        chan struct{}
+	tickerActive atomic.Bool
+	loopRunning  atomic.Bool
+	v6EngineSignals
 	sweepInterval time.Duration
 	ruleCountHook func() int
 	sweepHook     func(time.Time)
-	activityHook  func() (<-chan struct{}, Activity)
-	simActiveHook func() bool
 
-	srv               *server
 	applyMu           sync.Mutex
 	mu                sync.Mutex
 	timerMu           sync.Mutex
@@ -142,10 +138,9 @@ type flowScalpelEngine struct {
 
 func newFlowScalpelEngine(s *server) *flowScalpelEngine {
 	eng := &flowScalpelEngine{
-		wakeCh:        make(chan struct{}, 1),
-		srv:           s,
-		resetDuration: scalpelResetTTL,
-		freezeDur:     scalpelFreezeTTL,
+		v6EngineSignals: v6EngineSignals{srv: s},
+		resetDuration:   scalpelResetTTL,
+		freezeDur:       scalpelFreezeTTL,
 	}
 	eng.ctDelRunner = eng.defaultDeleteConntrackNetlink
 	eng.sockDestroyRunner = defaultScalpelHostSockDestroy
@@ -928,9 +923,10 @@ func (e *flowScalpelEngine) effectiveHostIptRunner() scalpelRestoreRunner {
 }
 
 // CutHost 执行手机本机双阶段真实斩流:
-//   Step 1: 五道防自锁门禁（含按 uid % 100000 双向配对主应用 10000..19999 与 SDK 沙盒 20000..29999）通过后，
-//           先发 NETLINK_SOCK_DIAG SOCK_DESTROY 销毁本机 socket + CTNETLINK 清 conntrack；
-//   Step 2: 原子提交 *filter 表 HNC_SCALPEL_HOST 独立子链 (挂载于 OUTPUT 链第 1 位)，同步冻结配对主应用与 SDK 沙盒 UID，到期自动回空链零开销。
+//
+//	Step 1: 五道防自锁门禁（含按 uid % 100000 双向配对主应用 10000..19999 与 SDK 沙盒 20000..29999）通过后，
+//	        先发 NETLINK_SOCK_DIAG SOCK_DESTROY 销毁本机 socket + CTNETLINK 清 conntrack；
+//	Step 2: 原子提交 *filter 表 HNC_SCALPEL_HOST 独立子链 (挂载于 OUTPUT 链第 1 位)，同步冻结配对主应用与 SDK 沙盒 UID，到期自动回空链零开销。
 func (e *flowScalpelEngine) CutHost(now time.Time, tuple ScalpelTuple, mode string, reqUID int, hasReqUID bool) (map[string]any, error) {
 	norm, _, isV6, err := validateScalpelTuple(tuple)
 	if err != nil {
@@ -1387,7 +1383,7 @@ func (e *flowScalpelEngine) summary() map[string]any {
 	var obs scalpelFlowObservation
 	if e.srv != nil && e.srv.hncDir != "" {
 		hsActive, online, _, _ := scalpelHotspotOnlineState(e.srv)
-		hsFlows, hostFlows, obs = scalpelLiveFlowObservation(e.srv, hsActive, online)
+		hsFlows, hostFlows, obs = scalpelLiveFlowObservation(e.srv, liveFlowDirectory{active: hsActive, online: online})
 	}
 	out := map[string]any{
 		"active_flows":      int(hsFlows),
@@ -1406,26 +1402,9 @@ func (e *flowScalpelEngine) summary() map[string]any {
 
 const v6FlowScalpelSweepInterval = 5 * time.Second
 
-func (e *flowScalpelEngine) ensureWakeCh() chan struct{} {
-	if e == nil {
-		return nil
-	}
-	e.wakeOnce.Do(func() {
-		if e.wakeCh == nil {
-			e.wakeCh = make(chan struct{}, 1)
-		}
-	})
-	return e.wakeCh
-}
-
 func (e *flowScalpelEngine) notifyRuleAdded() {
-	ch := e.ensureWakeCh()
-	if ch == nil {
-		return
-	}
-	select {
-	case ch <- struct{}{}:
-	default:
+	if e != nil {
+		e.wake()
 	}
 }
 
@@ -1487,28 +1466,6 @@ func (e *flowScalpelEngine) sweepOnce(now time.Time) {
 	e.SweepExpired(now)
 }
 
-func (e *flowScalpelEngine) readActivity() (<-chan struct{}, Activity, bool) {
-	if e.activityHook != nil {
-		ch, act := e.activityHook()
-		sim := false
-		if e.simActiveHook != nil {
-			sim = e.simActiveHook()
-		} else if e.srv != nil && e.srv.hncDir != "" {
-			sim = e.srv.simActive()
-		}
-		return ch, act, sim
-	}
-	ch := activityChanged()
-	act := activityNow()
-	sim := false
-	if e.simActiveHook != nil {
-		sim = e.simActiveHook()
-	} else if e.srv != nil && e.srv.hncDir != "" {
-		sim = e.srv.simActive()
-	}
-	return ch, act, sim
-}
-
 func (e *flowScalpelEngine) nextExpiryWait(now time.Time) (time.Duration, bool) {
 	if earliest, ok := e.earliestExpiry(); ok {
 		if !now.Before(earliest) {
@@ -1535,40 +1492,21 @@ func (e *flowScalpelEngine) runLoop(stop <-chan struct{}) {
 	e.loopRunning.Store(true)
 	e.stopStandaloneTimer()
 
-	var (
-		expTimer       *time.Timer
-		timerCh        <-chan time.Time
-		hotspotCleared bool
-	)
+	var expTimer *time.Timer
 	stopTimer := func() {
-		if expTimer != nil {
-			if !expTimer.Stop() {
-				select {
-				case <-expTimer.C:
-				default:
-				}
-			}
-			expTimer = nil
-			timerCh = nil
-		}
+		stopV6Timer(expTimer)
+		expTimer = nil
 		e.tickerActive.Store(false)
-	}
-	armTimer := func(d time.Duration) {
-		stopTimer()
-		if d <= 0 {
-			d = time.Millisecond
-		}
-		expTimer = time.NewTimer(d)
-		timerCh = expTimer.C
-		e.tickerActive.Store(true)
 	}
 	defer func() {
 		stopTimer()
 		e.loopRunning.Store(false)
 	}()
 
+	var hotspotCleared bool
 	for {
 		actCh, act, simOn := e.readActivity()
+		var ruleCount int
 		if !simOn && (act.Level == lvlHotspotOff || (act.Known && !act.HotspotActive)) {
 			if !hotspotCleared || e.HotspotActiveRuleCount() > 0 {
 				if e.sweepHook == nil {
@@ -1576,28 +1514,23 @@ func (e *flowScalpelEngine) runLoop(stop <-chan struct{}) {
 				}
 				hotspotCleared = true
 			}
-			if e.HostActiveRuleCount() <= 0 {
-				stopTimer()
-			} else {
-				waitDur, expiredNow := e.nextExpiryWait(time.Now())
-				if expiredNow {
-					e.sweepOnce(time.Now())
-					continue
-				}
-				armTimer(waitDur)
-			}
+			ruleCount = e.HostActiveRuleCount()
 		} else {
 			hotspotCleared = false
-			if e.ActiveRuleCount() <= 0 {
-				stopTimer()
-			} else {
-				waitDur, expiredNow := e.nextExpiryWait(time.Now())
-				if expiredNow {
-					e.sweepOnce(time.Now())
-					continue
-				}
-				armTimer(waitDur)
+			ruleCount = e.ActiveRuleCount()
+		}
+
+		if ruleCount <= 0 {
+			stopTimer()
+		} else {
+			waitDur, expiredNow := e.nextExpiryWait(time.Now())
+			if expiredNow {
+				e.sweepOnce(time.Now())
+				continue
 			}
+			stopTimer()
+			expTimer = newV6Timer(waitDur)
+			e.tickerActive.Store(true)
 		}
 
 		select {
@@ -1605,9 +1538,8 @@ func (e *flowScalpelEngine) runLoop(stop <-chan struct{}) {
 			return
 		case <-actCh:
 		case <-wakeCh:
-		case timerNow := <-timerCh:
+		case timerNow := <-v6TimerChannel(expTimer):
 			expTimer = nil
-			timerCh = nil
 			e.tickerActive.Store(false)
 			e.sweepOnce(timerNow)
 		}

@@ -69,6 +69,8 @@ func actionHTTPStatus(resp actionResp) int {
 	switch {
 	case resp.Error == "diagnostic busy":
 		return http.StatusTooManyRequests
+	case resp.Status == actionStatusPendingSync && resp.stepState("scan") == actionStepPending:
+		return http.StatusAccepted
 	case resp.Error == "dpi rebind failed" && resp.Status == actionStatusPendingSync && resp.stepState("binding") == actionStepPending:
 		// 采集停用、热点空闲或采集器尚未就绪。保留 ok=false 和待同步提示，
 		// 旧版 WebUI 遇到 409 会按操作冲突跳过本次状态刷新。

@@ -39,6 +39,7 @@ import (
 	"hnc.io/dpid/devscan"
 	"hnc.io/dpid/ifacehint"
 	"hnc.io/dpid/nlroute"
+	"hnc.io/dpid/tcpath"
 
 	"hnc.io/dpid/safeexec"
 )
@@ -145,9 +146,19 @@ func runIfaceDetectAt(script string) bool {
 func probeHotspot() actionResult {
 	r := nativeProbeHotspot()
 	confirmedOff := false
-	if r.unknown {
+	// 单卡 wlan0 可能在同一地址、同一编号下切回 STA。探测失败时
+	// 旧文件仍在磁盘上，必须确认本轮已原子发布新结果。
+	if r.unknown || r.iface == "wlan0" {
+		path := filepath.Join(natRunDir, "iface_detect.json")
+		before, _ := os.Lstat(path)
 		confirmedOff = ifaceDetectFn()
 		r = nativeProbeHotspot()
+		if r.ok && r.iface == "wlan0" {
+			after, err := os.Lstat(path)
+			if err != nil || before != nil && os.SameFile(before, after) {
+				return actionResult{exitCode: 2}
+			}
+		}
 	}
 	if r.ok {
 		return actionResult{exitCode: 0, stdout: r.iface + " " + r.ip}
@@ -201,17 +212,17 @@ func isHotspotPrivateIPv4(ip net.IP) bool {
 	return ip4[0] == 100 && (ip4[1]&0xc0) == 64
 }
 
-func readAPBinding() (string, string, bool) {
-	return ifacehint.ReadAPBinding(natRunDir, nowFn(), natHintFresh)
+func readAPBinding() (string, string, int, bool) {
+	return ifacehint.ReadAPIdentity(natRunDir, nowFn(), natHintFresh)
 }
 
 // nativeProbeHotspot 照 v5.32 及以前的 shell probe_valid_hotspot 写的:
-//   - device_detect.sh iface → ifacehint.ReadAPBinding(陈旧或地址改变即 unknown, probeHotspot 刷新);
+//   - device_detect.sh iface → ifacehint.ReadAPIdentity(陈旧或地址改变即 unknown, probeHotspot 刷新);
 //   - ip -4 addr show <口> → net.InterfaceByName + Addrs;
 //   - 「必须是私网 IPv4」→ RFC1918 或 100.64.0.0/10;
 //   - wlan0 默认视为 STA 口拒绝, 仅当 iface_detect.json 明确含 authoritative=true 或 wlan0_ap=true 时放行。
 func nativeProbeHotspot() nativeProbeResult {
-	iface, detectedIP, ok := ifaceHintReadFn()
+	iface, detectedIP, detectedIndex, ok := ifaceHintReadFn()
 	if !ok || iface == "" {
 		return nativeProbeResult{unknown: true}
 	}
@@ -219,12 +230,16 @@ func nativeProbeHotspot() nativeProbeResult {
 	if errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.ENOBUFS) {
 		return nativeProbeResult{unknown: true, blocked: true}
 	}
-	if err != nil || ni == nil || ni.Flags&net.FlagUp == 0 {
+	if err != nil || ni == nil || ni.Flags&net.FlagUp == 0 || detectedIndex > 0 && ni.Index != detectedIndex {
 		return nativeProbeResult{unknown: true}
 	}
 	addrs, err := netIfAddrsFn(ni)
 	if err != nil {
 		return nativeProbeResult{unknown: true, blocked: true}
+	}
+	// 地址查询按接口编号执行，读取期间也可能同名重建。
+	if detectedIndex > 0 && readPositiveIfIndex(iface) != detectedIndex {
+		return nativeProbeResult{unknown: true}
 	}
 	for _, a := range addrs {
 		ipn, ok := a.(*net.IPNet)
@@ -569,65 +584,25 @@ func (scan *limitScan) nativeUplinkOK(iface string) (ok, unknown bool) {
 			scan.checkIFB(ifb.Index, classes)
 		}
 	}()
-	if devIdx := ifIndex(iface); devIdx > 0 && nlIngressMirredFn != nil {
+	devIdx := ifIndex(iface)
+	if devIdx > 0 && nlIngressMirredFn != nil {
 		if hasMirred, nlErr := nlIngressMirredFn(devIdx, ifb.Index); nlErr == nil {
 			return hasMirred, false
 		}
 	}
 	out1, rc1, _ := execSysCmd("tc", "filter", "show", "dev", iface, "ingress")
-	if rc1 == 0 && hasMirredIfb0(out1) {
+	needV6 := tcpath.IPv6Required(devIdx)
+	if rc1 == 0 && tcpath.FromText(out1).Complete(needV6) {
 		return true, false
 	}
 	out2, rc2, _ := execSysCmd("tc", "filter", "show", "dev", iface, "parent", "ffff:")
-	if rc2 == 0 && hasMirredIfb0(out2) {
+	if rc2 == 0 && tcpath.FromText(out2).Complete(needV6) {
 		return true, false
 	}
 	if rc1 != 0 && rc2 != 0 {
 		return false, true // 两种写法都跑不动 → 判不了
 	}
 	return false, false
-}
-
-// tc 文本回退也要求协议覆盖完整且目标名精确匹配，不能把 ifb01 或镜像误判为 ifb0。
-func hasMirredIfb0(out string) bool {
-	proto := ""
-	var ip, ip6 bool
-	for _, ln := range strings.Split(strings.ToLower(out), "\n") {
-		fields := strings.Fields(strings.NewReplacer("(", " ", ")", " ").Replace(ln))
-		if len(fields) == 0 {
-			continue
-		}
-		if fields[0] == "filter" {
-			proto = ""
-			for i, f := range fields {
-				if f == "protocol" && i+1 < len(fields) {
-					proto = fields[i+1]
-					break
-				}
-			}
-		}
-		for i, f := range fields {
-			if f != "mirred" || i+4 >= len(fields) || fields[i+1] != "egress" || fields[i+2] != "redirect" {
-				continue
-			}
-			dev := fields[i+3:]
-			if dev[0] == "to" {
-				dev = dev[1:]
-			}
-			if len(dev) < 2 || (dev[0] != "dev" && dev[0] != "device") || dev[1] != "ifb0" {
-				continue
-			}
-			switch proto {
-			case "all":
-				return true
-			case "ip":
-				ip = true
-			case "ipv6":
-				ip6 = true
-			}
-		}
-	}
-	return ip && ip6
 }
 
 // wdActionsSnapshotExtra actionstats.flush 之外带出的计数

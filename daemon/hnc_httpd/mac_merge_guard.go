@@ -66,10 +66,13 @@ func checkArchivedDevice(mac string, snap macDeviceSnap) error {
 	if snap.EncdnsPolicy != "" && !validEncdnsPolicy(snap.EncdnsPolicy) {
 		return bad
 	}
+	// 旧 JSON 的零速率预设不占槽，仍需原样归档和恢复。
+	appIDs := make(map[string]bool, len(snap.AppLimits))
 	for _, item := range snap.AppLimits {
-		if item.MAC != mac || !validAppID(item.AppID) || item.DownMbps <= 0 || item.DownMbps > 10000 {
+		if item.MAC != mac || !validAppID(item.AppID) || item.DownMbps < 0 || item.DownMbps > 10000 || appIDs[item.AppID] {
 			return bad
 		}
+		appIDs[item.AppID] = true
 	}
 	for _, item := range snap.TimeLimits {
 		if item.MAC != mac || !validCtlID(item.AppID) || item.Minutes < 1 || item.Minutes > appTimeMaxMinutes {
@@ -150,7 +153,11 @@ func checkedArchiveFileUnlocked(dir string, now int64) (*macMergeArchiveFile, er
 			return nil, err
 		}
 	}
-	f.Archives = pruneMacMergeArchivesList(f.Archives, now)
+	aliases, _, err := checkedAliases(dir, now)
+	if err != nil {
+		return nil, err
+	}
+	f.Archives = pruneMacMergeArchivesList(f.Archives, aliases, now)
 	return f, nil
 }
 

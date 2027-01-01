@@ -19,6 +19,17 @@
     <symbol id="cl-dataplane" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3L4.5 6.2v5.4c0 5.05 3.2 9.55 7.5 10.9 4.3-1.35 7.5-5.85 7.5-10.9V6.2L12 3z" fill="currentColor" fill-opacity=".16"/><path d="M12 3L4.5 6.2v5.4c0 5.05 3.2 9.55 7.5 10.9 4.3-1.35 7.5-5.85 7.5-10.9V6.2L12 3z"/><path d="M7.5 12.2h2.4l1.6-3.2 2.2 6 1.6-2.8h1.9"/></symbol>
   </defs>
 </svg>
+<div class="cl-section" id="release-v6-5-0-rc-3" data-version="v6.5.0-rc.3" data-version-code="6049303">
+  <div class="cl-title">v6.5.0-rc.3 · Dev 候选版</div>
+  <ul>
+    <li>修正双栈计数器单独清零、跨午夜、换时区重启，以及设备合并和拆分引起的漏计或重复计量。</li>
+    <li>有缺口时列出可以核实的用量和原因。已确认超额的设备仍会按策略处理。</li>
+    <li>双卡账单区分换卡、换槽、校准和系统读数晚到。应用用量按实际连接归属和采样时段计算。</li>
+    <li>修正小时用量图刻度、大字套餐编辑和旧版 WebView 的柱色。改进大批量历史记录读取与补写。</li>
+    <li>改进副接口、共享限速和撤销恢复。请结合内核回读与客户端实收判断控制是否生效。</li>
+    <li>升级前备份配置和重要记录，保留同架构原包。旧版不能完整理解新增的分段账本。请先在备用机验证。</li>
+  </ul>
+</div>
 <div class="cl-section" id="release-v6-5-0-rc-2" data-version="v6.5.0-rc.2" data-version-code="6049302">
   <div class="cl-title">v6.5.0-rc.2 · Dev 候选版</div>
   <ul>

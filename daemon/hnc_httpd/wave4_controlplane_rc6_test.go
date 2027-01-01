@@ -628,9 +628,9 @@ func TestWave4ControlplaneRC6_ZeroRateClearAndGatewayBlacklistGuard(t *testing.T
 	if !r1.OK || r1.Detail != "limit cleared" {
 		t.Fatalf("actionRuleSet(0mbit,0kbit) expected 'limit cleared', got %+v", r1)
 	}
-	r2 := actionTemplateApply(dir, map[string]string{"mac": targetMAC, "rate_down": "0mbit", "rate_up": "0"})
+	r2 := dispatchAction(&server{hncDir: dir}, "template_apply", map[string]string{"mac": targetMAC, "rate_down": "0mbit", "rate_up": "0"}, true)
 	if !r2.OK || r2.Detail != "limit cleared" {
-		t.Fatalf("actionTemplateApply(0mbit,0) expected 'limit cleared', got %+v", r2)
+		t.Fatalf("template_apply(0mbit,0) expected 'limit cleared', got %+v", r2)
 	}
 	logBytes, err := os.ReadFile(callLog)
 	if err != nil {

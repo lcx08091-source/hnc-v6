@@ -326,43 +326,6 @@ func (window queueWindow) clearDelay(hncDir string, p map[string]string) actionR
 }
 
 // ────────────────────────────────────────────────────────────────
-// 模板 (单设备 apply) — 修 Bug S
-// ────────────────────────────────────────────────────────────────
-
-// actionTemplateApply · 单设备应用模板
-// params: mac, rate_down, rate_up (前端已展开模板字段, 复用 rule_set 逻辑)
-// 当上下行均为零速率(如 "0"/"0mbit"/"0kbit"/"0gbit")时直接转调 actionRuleClear, 避免落入 apply_device_rule.sh 离线报错。
-func actionTemplateApply(hncDir string, p map[string]string) actionResp {
-	mac := p["mac"]
-	if !macRE.MatchString(mac) {
-		return actionResp{OK: false, Error: "bad params", Detail: "invalid mac"}
-	}
-	if isProtectedMAC(hncDir, mac) {
-		return actionResp{OK: false, Error: "protected mac",
-			Detail: "cannot modify host/broadcast/null mac"}
-	}
-	rateDown := p["rate_down"]
-	rateUp := p["rate_up"]
-	if rateDown == "" && rateUp == "" {
-		return actionResp{OK: false, Error: "bad params", Detail: "at least one of rate_down/rate_up required"}
-	}
-	if rateDown != "" {
-		if err := validateRate(rateDown); err != nil {
-			return actionResp{OK: false, Error: "bad params", Detail: "rate_down: " + err.Error()}
-		}
-	}
-	if rateUp != "" {
-		if err := validateRate(rateUp); err != nil {
-			return actionResp{OK: false, Error: "bad params", Detail: "rate_up: " + err.Error()}
-		}
-	}
-	if (rateDown == "" || isZeroRateStr(rateDown)) && (rateUp == "" || isZeroRateStr(rateUp)) {
-		return actionRuleClear(hncDir, p)
-	}
-	return actionRuleSet(hncDir, p)
-}
-
-// ────────────────────────────────────────────────────────────────
 // 热点控制 · 修 Bug M
 // ────────────────────────────────────────────────────────────────
 
@@ -506,40 +469,21 @@ func actionHotspotSave(hncDir string, p map[string]string) actionResp {
 	if autostart != "" && autostart != "true" && autostart != "false" {
 		return actionResp{OK: false, Error: "bad params", Detail: "autostart must be true/false"}
 	}
-	// 内核能力降级不应改变配置写入语义。一次持锁事务保存整组键，
-	// SSID 和密码始终按字符串处理，也不经过 shell argv 或回传执行输出。
-	if ssid == "" && pass == "" && delayStr == "" && autostart == "" {
-		return actionResp{Error: "bad params", Detail: "no hotspot settings supplied"}
+	// 空密码保留原值。与接口、定时设置共用一次写入和读回核验。
+	fields := make(map[string]any)
+	if ssid != "" {
+		fields["hotspot_ssid"] = ssid
 	}
-	// 空密码意为保留当前密码。已损坏的源文件不能默默回滚到备份里的旧密码或自启状态。
-	if _, err := readControlRules(hncDir, nil); err != nil && !os.IsNotExist(err) {
-		return actionResp{Error: "hotspot config unavailable"}
+	if pass != "" {
+		fields["hotspot_pass"] = pass
 	}
-	err := rulesStore.Mutate(hncDir, func(m map[string]any) error {
-		if ssid != "" {
-			m["hotspot_ssid"] = ssid
-		}
-		if pass != "" {
-			m["hotspot_pass"] = pass
-		}
-		if delayStr != "" {
-			m["hotspot_delay"] = delay
-		}
-		if autostart != "" {
-			m["hotspot_auto"] = autostart == "true"
-		}
-		return nil
-	})
-	if err != nil {
-		return actionResp{Error: "save hotspot config failed"}
+	if delayStr != "" {
+		fields["hotspot_delay"] = json.Number(strconv.Itoa(delay))
 	}
-	saved, err := readControlRules(hncDir, nil)
-	if err != nil || ssid != "" && saved["hotspot_ssid"] != ssid || pass != "" && saved["hotspot_pass"] != pass ||
-		delayStr != "" && saved["hotspot_delay"] != json.Number(strconv.Itoa(delay)) ||
-		autostart != "" && saved["hotspot_auto"] != (autostart == "true") {
-		return actionResp{Error: "hotspot config verification failed", Detail: "写入后的读回不一致，请刷新配置后重试"}
+	if autostart != "" {
+		fields["hotspot_auto"] = autostart == "true"
 	}
-	return actionResp{OK: true, Status: "saved", Detail: "热点配置已保存"}
+	return saveHotspotFields(hncDir, fields)
 }
 
 // ────────────────────────────────────────────────────────────────
@@ -605,13 +549,80 @@ func actionRemoteEnabledSet(s *server, p map[string]string) actionResp {
 // 其他 · refresh / pair / cleanup
 // ────────────────────────────────────────────────────────────────
 
-func actionRefresh(hncDir string) actionResp {
-	rc, out := runBin(hncDir, "device_detect.sh", "scan")
-	if rc != 0 {
-		return actionResp{OK: false, Error: "scan failed", Detail: out}
+// 未确认的扫描只引用旧表中真实的最近观测时间。文件重写或后备查询的时间不能代替它。
+func refreshObservedAt(hncDir string) int64 {
+	raw, err := readStatusFile(filepath.Join(hncDir, "data", "devices.json"), statusDevicesMaxBytes)
+	var rows map[string]any
+	if err != nil || json.Unmarshal(raw, &rows) != nil || !deviceSnapshotAvailable(rows) {
+		return 0
 	}
-	observeRefreshAckForNeighFallback(hncDir)
-	return actionResp{OK: true, Detail: strings.TrimSpace(out)}
+	now := time.Now().Unix()
+	var last int64
+	for mac, raw := range rows {
+		row := raw.(map[string]any)
+		if !validMAC(mac) || simulatedListingRow(mac, row) {
+			continue
+		}
+		if at, ok := neighLastSeenSec(row["last_seen"]); ok && at > last && at <= now {
+			last = at
+		}
+	}
+	return last
+}
+
+func actionRefresh(hncDir string) (resp actionResp) {
+	defer func() {
+		if resp.Status != actionStatusVerified {
+			resp.ObservedAt = refreshObservedAt(hncDir)
+		}
+	}()
+	resp = actionResp{Error: "scan failed", Status: actionStatusFailed, Steps: map[string]string{"scan": actionStepFailed, "fallback": actionStepSkipped}}
+	// 本次动作自己生成标识，防止其它命令替换请求和回执后被当作本次确认。
+	nonce, err := randomBase64URL(15)
+	if err != nil {
+		resp.Detail = "无法生成设备刷新标识"
+		return resp
+	}
+	rc, out := runBin(hncDir, "device_detect.sh", "scan", "--request", nonce)
+	if rc != 0 {
+		resp.Detail = out
+		return resp
+	}
+	fields := strings.Fields(out)
+	// 旧版脚本只输出计数，无法确认本次扫描，仍可触发原有的只读后备。
+	if len(fields) == 2 && (fields[0] == "verified" || fields[0] == "pending") {
+		fields = fields[1:]
+	}
+	if len(fields) != 1 || !intRE.MatchString(fields[0]) {
+		resp.Detail = "设备扫描回执格式异常"
+		return resp
+	}
+	resp.Detail = fields[0]
+	req, ack, armed := refreshAckState(hncDir)
+	if ack == nonce {
+		resp.OK, resp.Error, resp.Status = true, "", actionStatusVerified
+		resp.Steps["scan"] = actionStepVerified
+		return resp
+	}
+	if req == "" {
+		resp.Detail = "未读到设备刷新请求"
+		return resp
+	}
+	resp.Error, resp.Status = "等待设备扫描回执", actionStatusPendingSync
+	resp.Steps["scan"] = actionStepPending
+	if armed && !simFor(hncDir).hasDev.Load() {
+		if iface, active := readActiveHotspotIfaceFromState(hncDir); active {
+			st := getNeighFallbackDirState(hncDir)
+			entries, _ := st.sampleIfTriggered(iface, filepath.Join(hncDir, "data", "devices.json"))
+			if entries != nil {
+				resp.OK, resp.Error, resp.Status = true, "", actionStatusPartial
+				resp.Steps["fallback"] = actionStepVerified
+			} else {
+				resp.Steps["fallback"] = actionStepFailed
+			}
+		}
+	}
+	return resp
 }
 
 func actionPairNew(hncDir string) actionResp {

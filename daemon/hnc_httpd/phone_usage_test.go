@@ -690,16 +690,16 @@ func TestPhoneUsageNoGhostThirdCardAndZeroSlotReconcile(t *testing.T) {
 	e.tick(t0.Add(2 * time.Minute))
 	e.flush(t0.Add(2 * time.Minute))
 
-	// 今日记录中的 "0|蜂窝(未知卡)" 必须已被自动归并进 "2|中国移动" 并彻底删除
+	// 默认数据卡首次可见，不能证明更早的 10 MiB 属于它。
 	d, ok := puLoadDay(dir, "20260920")
 	if !ok {
 		t.Fatal("missing saved day")
 	}
-	if _, exists := d.Cell["0|"+puUnknownSIM]; exists {
-		t.Fatalf("unknown SIM bucket was not reconciled in tick: %v", d.Cell)
+	if got := d.Cell["0|"+puUnknownSIM]; got != [2]uint64{8 * mib, 2 * mib} {
+		t.Fatalf("unknown SIM bucket changed: %v", d.Cell)
 	}
-	if got := d.Cell["2|中国移动"]; got[0]+got[1] != 30*(1<<20) {
-		t.Fatalf("slot2 reconciled cell=%v, want 30MiB", got)
+	if got := d.Cell["2|中国移动"]; got != [2]uint64{16 * mib, 4 * mib} {
+		t.Fatalf("slot2 cell=%v, want 20MiB", got)
 	}
 
 	// 校验报表: 最多只有卡1、卡2 两张卡片, 严禁出现第 3 张卡片, 且卡2 输出 custom_name="中国移不动"
@@ -718,10 +718,10 @@ func TestPhoneUsageNoGhostThirdCardAndZeroSlotReconcile(t *testing.T) {
 		t.Errorf("card1 should not have custom_name: %+v", bySim[0])
 	}
 	if bySim[1]["slot"] != 2 || bySim[1]["carrier"] != "中国移动" || bySim[1]["custom_name"] != "中国移不动" ||
-		bySim[1]["cycle_used"] != uint64(30*(1<<20)) || bySim[1]["is_default_data"] != true {
+		bySim[1]["cycle_used"] != uint64(20*mib) || bySim[1]["is_default_data"] != true {
 		t.Errorf("card2 mismatch: %+v", bySim[1])
 	}
-	if rep["unattributed_cell_bytes"] != uint64(0) || rep["unattributed_cycle_bytes"] != uint64(0) {
+	if rep["unattributed_cell_bytes"] != uint64(10*mib) || rep["unattributed_cycle_bytes"] != uint64(10*mib) {
 		t.Errorf("unexpected unattributed bytes: cell=%v cycle=%v", rep["unattributed_cell_bytes"], rep["unattributed_cycle_bytes"])
 	}
 
@@ -746,13 +746,13 @@ func TestPhoneUsageNoGhostThirdCardAndZeroSlotReconcile(t *testing.T) {
 			t.Fatalf("illegal slot %d leaked into by_sim", s)
 		}
 	}
-	wantUnattrib := uint64(8 * (1 << 20))
+	wantUnattrib := uint64(18 * mib)
 	if rep2["unattributed_cycle_bytes"] != wantUnattrib || rep2["unattributed_cell_bytes"] != wantUnattrib {
 		t.Fatalf("unattributed bytes got cell=%v cycle=%v, want %d",
 			rep2["unattributed_cell_bytes"], rep2["unattributed_cycle_bytes"], wantUnattrib)
 	}
 
-	// 4) 单物理卡在位确定性归并: 拔掉卡1仅留卡2在位时, 历史 "0|蜂窝(未知卡)" 自动归并进唯一在位物理卡2
+	// 4) 仅拔掉卡1不能改写过去。整账期只有卡2耗流，且系统桶覆盖未知区间时才可归并。
 	singleDay := newPuDay("20260919")
 	singleDay.Cell["0|"+puUnknownSIM] = [2]uint64{12 * (1 << 20), 0}
 	_ = os.Remove(puDayPath(dir, "20260918"))
@@ -766,6 +766,17 @@ func TestPhoneUsageNoGhostThirdCardAndZeroSlotReconcile(t *testing.T) {
 		MaxSlots:   2,
 	}
 	e.tick(t0.Add(10 * time.Minute))
+	repSingle := e.report("cycle", t0.Add(10*time.Minute))
+	if repSingle["unattributed_cycle_bytes"] != uint64(22*mib) {
+		t.Fatalf("unconfirmed historical usage reassigned: %+v", repSingle)
+	}
+	c := calInstall(dir, calEnv{})
+	defer func() { calReg.mu.Lock(); delete(calReg.m, dir); calReg.mu.Unlock() }()
+	c.last = &calResult{
+		NetstatsOK: true, WindowFull: true, CycleStart: calCycle.Unix(), WindowStart: calCycle.Unix(),
+		CheckedAt:         t0.Add(10 * time.Minute).Unix(),
+		NetstatsCellBySim: []calCellSim{{Slot: 2, Total: 42 * mib, buckets: []puPendingCell{{From: t0.Unix(), Until: t0.Add(time.Hour).Unix(), Bytes: 30 * mib}}}},
+	}
 	rep3 := e.report("cycle", t0.Add(10*time.Minute))
 	bySim3 := rep3["by_sim"].([]map[string]interface{})
 	if len(bySim3) != 1 || bySim3[0]["slot"] != 2 || bySim3[0]["cycle_used"] != uint64(42*(1<<20)) {
@@ -777,6 +788,7 @@ func TestPhoneUsageNoGhostThirdCardAndZeroSlotReconcile(t *testing.T) {
 }
 
 func TestPhoneUsageLockFreeSubprocessAndPendingDaysRetry(t *testing.T) {
+	mono := fakeMono(t)
 	dir := t.TempDir()
 	_ = os.MkdirAll(filepath.Join(dir, "run"), 0o755)
 	_ = os.MkdirAll(filepath.Join(dir, "data"), 0o755)
@@ -836,6 +848,7 @@ func TestPhoneUsageLockFreeSubprocessAndPendingDaysRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctr["rmnet_data0"] = [2]uint64{100 + 8192, 100 + 4096}
+	*mono += tDay2.Sub(tDay1)
 	eng.tick(tDay2)
 
 	ents, _ := os.ReadDir(filepath.Join(dir, "data"))
@@ -868,4 +881,24 @@ func TestPhoneUsageLockFreeSubprocessAndPendingDaysRetry(t *testing.T) {
 	}
 }
 
-
+// PID 复用后，前次中断留下的临时账本不属于本次写者。
+func TestPhoneUsageFirstCheckpointCollision(t *testing.T) {
+	dir := t.TempDir()
+	path := puDayPath(dir, "20261231")
+	if err := os.Mkdir(filepath.Dir(path), 0755); err != nil {
+		t.Fatal(err)
+	}
+	stale := fmt.Sprintf("%s.tmp.%d.1", path, os.Getpid())
+	if err := os.WriteFile(stale, []byte("prior"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := puSaveDay(dir, &puDay{Date: "20261231"}); err != nil {
+		t.Error(err)
+	}
+	if raw, err := os.ReadFile(stale); err != nil || string(raw) != "prior" {
+		t.Errorf("旧临时账本被改动 %q %v", raw, err)
+	}
+	if raw, err := os.ReadFile(path); err != nil || !json.Valid(raw) {
+		t.Errorf("新日账未写入 %q %v", raw, err)
+	}
+}

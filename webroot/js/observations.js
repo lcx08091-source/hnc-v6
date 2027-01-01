@@ -25,12 +25,47 @@ S.dpiUnk = {};
 // 重连不会改变写入代次或日期。释放旧请求槽，避免新连接复用旧响应或短时缓存。
 // 套餐编辑框的基准保留至新配置读回，避免重连中途抹掉正在编辑的值。
 function invalidateReportReads() {
-  appsRead = puRead = null;
+  appsRead = null;
+  usageWindowReads = {};
+  S.dpiHist = {}; S.dpiUnk = {};
+  S.onlineRead = null; S.onlineMin = {}; S.onlineDate = ''; S.onlinePending = false; S.onlineStatus = '';
+  invalidateBillingReads();
+}
+
+// 日期、账期和模拟环境都决定账单内容。缓存与正在读取的请求必须同时失效。
+function invalidateBillingReads() {
+  puRead = S.usageRequest = null;
+  atBusy = {}; S.appTime = {};
   statsRefreshSeq++; puRefreshSeq++;
-  statsReads = {}; statsErrors = {}; usageWindowReads = {};
+  statsReads = {}; statsErrors = {};
   S.stats = { today: null, week: null, month: null };
-  S.statsStatus = null;
-  S.pu = {}; S.appUsage = {}; S.dpiHist = {}; S.dpiUnk = {};
+  S.statsStatus = S.statsInfo = null;
+  S.pu = {}; S.appUsage = {};
+  S.usage = null; S.usageUnavailable = false; S.usageNotice = '';
+  S.billingDate = ''; S.usageAt = 0;
+  Object.keys(usageWindowReads).forEach(function (key) {
+    if (key.indexOf('/api/app_usage/') === 0) delete usageWindowReads[key];
+  });
+}
+
+function simulationUsageChanged() {
+  invalidateReportReads();
+  if (reportsReady && $('#pu-body')) {
+    paintPU(); paintStatsApps();
+    var rank = $('#pu-dev-rank');
+    if (rank) morph(rank, hsMonthRankHtml());
+  }
+  // 关闭回执可能在切入 DPI 历史后到达。先撤下上一模式的内容，
+  // 若已退到后台，就由回到前台的进入回调读取新历史。
+  if (reportsReady && S.page === 'stats' && S.aseg === 'dpi') {
+    paintDpiHist(); paintUnkTraffic();
+    if (document.hidden) statsEntryPending = true;
+    else if (!enterT && backgroundReadsAllowed()) loadDpi(true);
+    return;
+  }
+  if (!backgroundReadsAllowed()) return;
+  if (S.page === 'devices') { loadOnlineHours(); loadUsage(); }
+  if (reportsReady && S.page === 'stats' && S.aseg === 'stats') refreshBilling(true);
 }
 
 // 设备详情与分析页共用的历史数据展示规则。
@@ -68,7 +103,7 @@ function loadUsageWindow(path, cache, days, force) {
   var ttl = dpi ? 300000 : path === '/api/dpi_unknown' ? 120000 : 60000;
   if (!dpi && c && c.d && /^(partial|unavailable)$/.test(c.d.history_status)) ttl = 15000;
   if (dpi && c && c.d && (c.d.history_status !== 'available' || !(c.d.sample_count > 0))) ttl = 15000;
-  if (c && !force && c.dk === stamp && Date.now() >= c.at && Date.now() - c.at < ttl) return Promise.resolve(c.d);
+  if (c && !force && !(c.d && c.d.clock_pending) && c.dk === stamp && Date.now() >= c.at && Date.now() - c.at < ttl) return Promise.resolve(c.d);
   var slot = usageWindowReads[key] = { gen: gen, stamp: stamp };
   var save = function (r, err) {
     // 同一时间窗只接受最近的刷新。较早的成功不应覆盖断线或服务重启后的错误。
@@ -93,14 +128,25 @@ function loadAppUsage(days, force) {
 // 三个接口使用同一历史来源。readable 只说明此刻能否读连接表，不抹去已保存的历史。
 function appHistoryReading(r) {
   var status = r && r.history_status;
-  var reasons = { aliases_unavailable: '设备归属不可用', invalid_day: '日期记录异常', read_failed: '历史读取失败' };
+  var reasons = { events_lost: '曾丢失连接事件，流量和时长可能少计', aliases_unavailable: '设备归属不可用', invalid_day: '日期记录异常', read_failed: '历史读取失败',
+    unknown_destinations_incomplete: '旧记录中部分去向无法区分模拟流量，已从列表省略' };
   var reason = r && Object.prototype.hasOwnProperty.call(reasons, r.history_reason) ? ' · ' + reasons[r.history_reason] : '';
-  if (!r || r.ok === false || (status && !/^(available|partial|empty)$/.test(status))) {
-    return { unavailable: true, note: '应用历史不可用' + reason };
+  var c = r && r.coverage, coverage = '';
+  if (c && Number.isInteger(c.total_days) && c.total_days > 0 && c.total_days <= 31 &&
+      Number.isInteger(c.covered_days) && c.covered_days >= 0 && c.covered_days <= c.total_days &&
+      (r.days == null || r.days === c.total_days)) {
+    coverage = '样本覆盖 ' + c.covered_days + '/' + c.total_days + ' 天';
+    if (Array.isArray(c.zero_dates) && c.zero_dates.length) coverage += ' · 零值 ' + c.zero_dates.length + ' 天';
+    if (Array.isArray(c.missing_dates) && c.missing_dates.length) coverage += ' · 无样本 ' + c.missing_dates.length + ' 天';
+    if (Array.isArray(c.error_dates) && c.error_dates.length) coverage += ' · 读取异常 ' + c.error_dates.length + ' 天';
   }
-  if (status === 'empty') return { empty: true, note: '暂无应用历史样本' };
-  if (status === 'partial') return { partial: true, note: '部分记录 · 仅汇总已读取的样本' + reason };
-  return {};
+  var suffix = coverage ? ' · ' + coverage : '';
+  if (!r || r.ok === false || (status && !/^(available|partial|empty)$/.test(status))) {
+    return { unavailable: true, note: '应用历史不可用' + reason + suffix };
+  }
+  if (status === 'partial') return { partial: true, note: '部分记录 · 仅汇总已读取的样本' + reason + suffix };
+  if (status === 'empty' || (coverage && !c.covered_days)) return { empty: true, note: '暂无应用历史样本' + suffix };
+  return { coverage: coverage };
 }
 
 // DPI 历史只含可见的握手样本。完整性、样本数与实际业务流量分别判断。
@@ -126,6 +172,30 @@ function dpiHistoryReading(r) {
   if (!status) note += ' · 旧版未报告完整性';
   if (!total) note += ' · 样本合计 0 B';
   return { total: total, apps: apps || [], hours: hours || [], warn: partial || !status, note: note };
+}
+
+// 文字和柱共用时间桶的列号。首尾始终保留，24 小时的中点是 12:00。
+function timeTicks(n, label) {
+  var count = n >= 16 ? 5 : Math.min(n, 3), ticks = '';
+  for (var k = 0; k < count; k++) {
+    var i = k === count - 1 ? n - 1 : Math.floor(k * n / (count - 1));
+    ticks += '<span' + (count === 5 && k % 2 ? ' class="axis-extra"' : '') +
+      ' style="grid-column:' + (i + 1) + '">' + esc(label(i)) + '</span>';
+  }
+  return ticks;
+}
+
+function miniHourChart(hours, view) {
+  var values = hours.map(function (h) { return view === 'app' ? num(h.up) + num(h.down) : h.rx + h.tx; });
+  var max = Math.max.apply(null, values) || 1;
+  return '<div class="mini-bars" data-mkey="dh-hr-bars">' + hours.map(function (h, i) {
+    var value = values[i], missing = h.sampled === false;
+    var title = i + ':00 · ' + (missing ? '暂无采样' : bytes(value));
+    var height = !missing && value > 0 ? Math.max(1.5, value / max * 100) : 0;
+    return '<i data-mkey="mb:' + i + '" role="img" aria-label="' + title + '" title="' + title +
+      '" style="height:' + height.toFixed(1) + '%;animation-delay:' + i * 15 + 'ms"></i>';
+  }).join('') + '</div><div class="mini-axis" data-mkey="dh-hr-ax">' +
+    timeTicks(hours.length, function (i) { return view === 'device' && !i ? '0 时' : String(i); }) + '</div>';
 }
 
 function loadDisc() {
@@ -349,6 +419,24 @@ function studioWriteFeedback(r, target, label) {
   return { ok: synced, tone: synced ? 'ok' : 'warn', mode: mode,
     text: name + '已保存 · ' + (synced ? '已通知采集端' : '等待采集端同步') };
 }
+// 期限和长期偏好由服务端一起恢复；撤销时原快训可能已到期，以本次回执为准。
+function presentStudioChange(r, feedback, label) {
+  if (!r.undo_token) { toast(feedback.text, feedback.tone); return; }
+  undoToast(feedback.text, function () {
+    function refresh() {
+      return loadApps().then(function () {
+        if (reportsReady && S.page === 'apps') renderApps(false);
+        if (reportsReady && S.page === 'stats' && S.aseg === 'dpi') paintDpi();
+      });
+    }
+    return api.action('self_studio_start', { mode: 'undo', undo_token: r.undo_token }, { timeout: 22000, maxTime: 20 }).then(function (restored) {
+      var mode = detailJSON(restored).mode;
+      if (['off', 'lease_15m', 'smart_screen'].indexOf(mode) < 0) throw new Error('撤销采集策略未确认，请刷新核对');
+      var result = studioWriteFeedback(restored, mode);
+      toast('已撤销' + (label || '') + ' · ' + result.text, result.tone);
+    }).then(refresh, function (err) { return refresh().then(function () { throw err; }); });
+  }, { kind: feedback.tone });
+}
 function studioDistillFeedback(r) {
   var raw = r && detailJSON(r), d = raw && (raw.distill || raw);
   if (!r || r.ok !== true || !d || !Number.isFinite(d.exclusive_fps) || !Number.isFinite(d.startup_usable)) {
@@ -374,9 +462,13 @@ function studioDistillFeedback(r) {
     focusChartPick = { period: panel.dataset.period, label: sample.dataset.label };
     setReading($('.fd-picked', panel), sample.dataset.caption);
     var legend = $$('.fd-key .num', panel);
+    var combined = sample.hasAttribute('data-local');
+    legend[0].parentNode.hidden = legend[1].parentNode.hidden = combined;
+    legend[2].parentNode.hidden = !combined;
     setReading(legend[0], sample.dataset.cell);
     setReading(legend[1], sample.dataset.wifi);
-    setReading(legend[2], sample.dataset.shared);
+    setReading(legend[2], sample.dataset.local || '—');
+    setReading(legend[3], sample.dataset.shared);
     field.setAttribute('aria-valuetext', sample.dataset.detail);
   });
 })();
@@ -384,12 +476,20 @@ function studioDistillFeedback(r) {
 (function bindAppsHostEntryDelegate() {
   if (typeof document === 'undefined' || document.__appsHostEntryBound) return;
   document.__appsHostEntryBound = true;
+  document.addEventListener('keydown', function (ev) {
+    if (ev.defaultPrevented || ev.altKey || ev.ctrlKey || ev.metaKey || (ev.key !== 'Enter' && ev.key !== ' ')) return;
+    var el = ev.target;
+    if (!el || !el.matches || !el.matches('[data-apps-host-jump][role=button]') || el.tagName === 'BUTTON') return;
+    ev.preventDefault();
+    if (!ev.repeat) el.click();
+  });
   document.addEventListener('click', function (ev) {
     var t = typeof evEl === 'function' ? evEl(ev) : (ev && ev.target);
     if (!t || typeof t.closest !== 'function') return;
     var btn = t.closest('[data-apps-host-jump]');
     if (!btn) return;
     ev.preventDefault();
+    S.hostTileFocus = ev.detail === 0 ? $$('.ahero [data-apps-host-jump]').indexOf(btn) : -1;
     var md = btn.getAttribute('data-apps-host-jump') || 'live';
     if (typeof haptic === 'function') haptic(8);
     if (typeof window.openV6Subtab === 'function') {

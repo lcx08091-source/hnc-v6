@@ -144,8 +144,8 @@ func queueIfaceIndex(iface string) int {
 	return n
 }
 
-// 保护记录只能排除冲突，不能单独证明队列已经生效。旧版和 1ms RTT 的
-// 零半程可能没有记录。跨口沿用回执时必须另有当前主口的同代记录。
+// 保护记录只能排除冲突，不能单独证明队列已经生效。需要上传半程时
+// 必须有同代记录。跨口沿用回执时还需要当前主口的同代记录。
 func delayMarkerMatches(dir, root, iface, classID string, want delayTarget, required bool) bool {
 	path := filepath.Join(dir, "run", "tc_netem_"+iface+"."+classID)
 	record, _, err := readBackupRegular(path, 160)
@@ -178,7 +178,7 @@ func delayDeviceStatus(hncDir, mac string, dm map[string]interface{}) (mode stri
 		return "none", !os.IsNotExist(err) || pending || t.active()
 	}
 	fields := strings.Fields(string(b))
-	if len(fields) != 6 || !isValidHotspotIfaceName(fields[0]) || fields[5] == "pending" {
+	if (len(fields) != 6 && len(fields) != 7) || !isValidHotspotIfaceName(fields[0]) || fields[5] == "pending" || (len(fields) == 7 && fields[5] != "full") {
 		return "none", true
 	}
 	if !t.active() {
@@ -208,13 +208,28 @@ func delayDeviceStatus(hncDir, mac string, dm map[string]interface{}) (mode stri
 		up := t
 		up.delay = t.delay / 2
 		down.delay -= up.delay
-		if !delayMarkerMatches(hncDir, root, "ifb0", classID, up, false) {
+		// 新收据将必要上行绑定到具体 IFB 代次。旧版六列收据至少要求现有
+		// 同代保护记录，防止 IFB 被清理后从待同步重新变成双向。
+		if len(fields) == 7 {
+			want := "-"
+			if up.active() {
+				idx, ok := readSmallSysfsFile(filepath.Join(root, "ifb0", "ifindex"))
+				if !ok {
+					return "none", true
+				}
+				want = "ifb0:" + idx
+			}
+			if fields[6] != want {
+				return "none", true
+			}
+		}
+		if !delayMarkerMatches(hncDir, root, "ifb0", classID, up, up.active()) {
 			return "none", true
 		}
 	}
 	// 多口重放最后写入的下游可能不是主口。仅凭旧接口仍存在，无法
 	// 区分同一轮多口重放与主口已被替换但尚未恢复的旧会话。
-	if !delayMarkerMatches(hncDir, root, fields[0], classID, down, false) ||
+	if !delayMarkerMatches(hncDir, root, fields[0], classID, down, len(fields) == 7) ||
 		state.iface != "" && state.iface != fields[0] && !delayMarkerMatches(hncDir, root, state.iface, classID, down, true) {
 		return "none", true
 	}

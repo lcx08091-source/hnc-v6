@@ -278,3 +278,22 @@ func TestAlertLoopRetryAndFirstArrival(t *testing.T) {
 		}
 	})
 }
+
+func TestAlertStartupPresence(t *testing.T) {
+	var p alertPresence
+	now := time.Now()
+	first := map[string]alert.Device{macA: {}}
+	p.observe(now, first)
+	p.observe(now, nil)
+	p.observe(now, map[string]alert.Device{})
+	e, _ := p.observe(now.Add(alertLeaveGrace-time.Second), map[string]alert.Device{macA: {}, macB: {}})
+	if !e.Startup[macA] || e.Startup[macB] || !e.Joined[macB] {
+		t.Fatalf("离线尚未确认，已有设备不应被当作新加入 %+v", e)
+	}
+	p.observe(now.Add(alertLeaveGrace), map[string]alert.Device{macB: {}})
+	p.observe(now.Add(2*alertLeaveGrace), map[string]alert.Device{macB: {}})
+	e, _ = p.observe(now.Add(3*alertLeaveGrace), first)
+	if e.Startup[macA] || !e.Joined[macA] {
+		t.Fatalf("确认离线后重连应是新加入 %+v", e)
+	}
+}

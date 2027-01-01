@@ -5,7 +5,9 @@
 # data/stats_raw.jsonl。Go 看门狗 bin/hnc_watchdog 按 duties.go statsSampleDue 节拍调用。
 #
 # 输出格式(单行 JSON,每行一条):
-#   {"ts":<unix>,"mac":"aa:..","rx":<cum_bytes>,"tx":<cum_bytes>}
+#   {"ts":<unix>,"counter_source":"IPv4@接口@代次","mac":"aa:..","rx":<cum_bytes>,"tx":<cum_bytes>}
+# 可选 stats_families、stats_carry 四列依次为 IPv4 收发、IPv6 收发。
+# 旧版多地址按字典序排列，以 ! 分隔；缺少接口或代次用 - 占位。
 #
 # 注意这里存的是**累计字节数**而非 delta,因为:
 #   - 跨重启 / cleanup 归零导致的跳变,在 rollup 时用 max(0, cur-prev) 处理
@@ -39,7 +41,7 @@ _run_stats_all() {
     # shellcheck disable=SC2086
     $STATS_ALL_CMD
   else
-    sh "$IPT_MGR" stats_all
+    sh "$IPT_MGR" stats_all families
   fi
 }
 
@@ -67,7 +69,8 @@ _sample_cleanup() {
 trap _sample_cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' HUP TERM
-_stats_prepare && _stats_file "$MARKER" 32 && _stats_file "$DEVICES_FLAT" 4194304 &&
+_stats_prepare && _stats_file "$MARKER" 32 && _stats_file "$MARKER.start" 32 &&
+    _stats_file "$DEVICES_FLAT" 4194304 &&
     _stats_file "$HNC_DIR/run/clock.stats_sample" 64 || exit 1
 _stats_lock || exit 11
 _stats_history_ok || exit 1
@@ -78,11 +81,29 @@ _stats_history_ok || exit 1
 _stats_load_clock || { log "ERROR: 请检查 bin/hnc_clock.sh，未采样或归档"; exit 1; }
 ts=$(hnc_clock_now) && [ -n "$ts" ] || { log "WARN: date +%s failed"; exit 1; }
 if ! hnc_clock_sane "$ts"; then
+    [ -z "${_hc_forward_pending:-}" ] || log "clock jumped ${_hc_forward_pending}s vs uptime, waiting for date confirmation"
     log "WARN: clock not trustworthy (ts=$ts high_water=$(hnc_clock_hwm)), sample skipped"
     exit 0
 fi
+# 同日回拨可通过公共时钟校验。前调后时钟助手还可能保留更早的对时记录，
+# 因此以已落盘样本为准。只读末尾一个行上限，兼容中断后没有换行的残行。
+_stats_check_order() {
+    previous_ts=
+    [ -s "$RAW_FILE" ] || return 0
+    tail -c 65536 "$RAW_FILE" > "$MAP_TMP" || return 1
+    previous_ts=$(LC_ALL=C awk -F '[:,]' '
+        length($2)==10 && /^[{]"ts":[0-9]+,"(counter_source|mac)":"/ && /[}]$/ && $2+0>last+0 { last=$2 }
+        END { if (last) print last }' "$MAP_TMP") || return 1
+    if _hnc_clock_wall "$previous_ts" && [ "$ts" -lt "$previous_ts" ]; then
+        log "WARN: 采样时钟回拨，等待追上 $previous_ts 后续算"
+        exit 0
+    fi
+}
+MAP_TMP=$(mktemp "$HNC_DIR/run/.stats-map.XXXXXX") || exit 1
+_stats_check_order || exit 1
 CLOCK_JUMPED=""
-if _jd=$(hnc_clock_jump stats_sample "$ts"); then
+# 无持久化时间对时，跳变记录是唯一的跨日凭据。不能用提前的墙钟覆盖它。
+if [ -z "${_hc_keep_sample:-}" ] && _jd=$(hnc_clock_jump stats_sample "$ts"); then
     CLOCK_JUMPED=$_jd
     log "clock jumped ${_jd}s vs uptime since last sample"
 fi
@@ -108,17 +129,24 @@ _pending_stats_day() {
     [ -z "$first" ] || _stats_local_date "$first"
 }
 
-# 仅在可信的首次落盘或上一日归档成功后原子推进标记。
-_stats_commit_date() {
-    _stats_owned && _stats_file "$MARKER" 32 &&
-        MARKER_TMP=$(mktemp "$MARKER.tmp.XXXXXX") &&
-        printf '%s\n' "$1" > "$MARKER_TMP" &&
-        mv -f "$MARKER_TMP" "$MARKER" || return 1
+_stats_write_marker() {
+    _stats_owned && _stats_file "$1" 32 &&
+        MARKER_TMP=$(mktemp "$1.tmp.XXXXXX") &&
+        printf '%s\n' "$2" > "$MARKER_TMP" &&
+        mv -f "$MARKER_TMP" "$1" || return 1
     MARKER_TMP=
 }
 
+# 旧版整文件读取日期。另存同一日期的日首秒，最后提交旧格式的日期标记。
+_stats_commit_date() {
+    local start
+    start=$(_stats_day_edge "$1" start) &&
+        _stats_write_marker "$MARKER.start" "$1 $start" &&
+        _stats_write_marker "$MARKER" "$1"
+}
+
 _check_daily_rollup() {
-    local today last_date="" current="" marker_value
+    local today last_date="" current="" marker_value last_start saved="" shifted
     first_sample_date=
     today=$(_stats_local_date "$ts") || {
         log "ERROR: 无法确认本地采样日期，请检查 date 和时区设置"
@@ -127,6 +155,17 @@ _check_daily_rollup() {
     [ -n "$today" ] && _stats_owned && _stats_file "$MARKER" 32 || return 1
     if [ -f "$MARKER" ]; then last_date=$(cat "$MARKER") || return 1; fi
     marker_value=$last_date
+    # 向西换区后，即使日期标签相同，原先凌晨的样本也可能属于新的前一天。
+    # 从原日首现在对应的日期续算，已提交的区间由归档器核对末点并跳过。
+    if [ -n "$last_date" ] && [ -f "$MARKER.start" ]; then
+        _stats_file "$MARKER.start" 32 || return 1
+        if read -r saved last_start < "$MARKER.start" && [ "$saved" = "$last_date" ] && _hnc_clock_wall "$last_start"; then
+            shifted=$(_stats_local_date "$last_start") || return 1
+            if [ "$shifted" \< "$last_date" ]; then last_date=$shifted; fi
+        else
+            saved=
+        fi
+    fi
     if [ -z "$last_date" ] && [ -s "$RAW_FILE" ]; then
         last_date=$(_pending_stats_day "$today") || {
             log "ERROR: 无法核实待归档记录和本地日界，保留原件和日期"
@@ -134,7 +173,16 @@ _check_daily_rollup() {
         }
     fi
     if [ -n "$last_date" ]; then
-        [ "$today" != "$last_date" ] || return 0
+        if [ "$today" = "$last_date" ]; then
+            [ "$marker_value" = "$today" ] && [ "$saved" = "$today" ] || first_sample_date=$today
+            return 0
+        fi
+        # 切换时区可使本地日期退回。保留绝对时间样本，在下一次过午夜时再归档。
+        if [ "$today" \< "$last_date" ]; then
+            last_start=$(_stats_day_edge "$last_date" start) && [ "$last_start" -gt "$ts" ] || return 1
+            first_sample_date=$today
+            return 0
+        fi
         [ -z "$CLOCK_JUMPED" ] || log "date change coincides with a clock jump (${CLOCK_JUMPED}s)"
         log "date changed: $last_date -> $today, triggering rollup"
         # 归档器独立取锁。返回后复查上次日期，避免覆盖另一个成功发布的新标记。
@@ -143,10 +191,12 @@ _check_daily_rollup() {
             log "ERROR: rollup failed, keeping stats_last_date=$last_date for retry"
             return 1
         fi
-        _stats_lock && _stats_file "$MARKER" 32 || return 1
+        _stats_lock && _stats_file "$MARKER" 32 && _stats_file "$RAW_FILE" "$_stats_raw_limit" && _stats_check_order || return 1
         if [ -f "$MARKER" ]; then current=$(cat "$MARKER") || return 1; fi
-        [ "$current" != "$today" ] || return 0
-        [ "$current" = "$marker_value" ] || return 1
+        if [ "$current" != "$marker_value" ]; then
+            [ "$current" = "$today" ] || return 1
+            return 0
+        fi
         _stats_commit_date "$today" || return 1
     else
         first_sample_date=$today
@@ -181,23 +231,30 @@ fi
 # ═══════════════════════════════════════════════════════════════
 # 2. 按同一批设备快照核对归属。JSON 已有时，旧 flat 不得重新启用离线设备
 #    或把 IP 让给不同 MAC/接口。只有 flat 的旧版仍允许同一 MAC 使用多个地址。
-MAP_TMP=$(mktemp "$HNC_DIR/run/.stats-map.XXXXXX") || exit 1
+: > "$MAP_TMP" || exit 1
 has_json=0
 if [ -f "$DEVICES_FILE" ]; then
-    _stats_devices map "$DEVICES_FILE" "" "$ts" > "$MAP_TMP" || exit 1
+    # 看门狗五秒内可重发同一读数。跨本地日界或时间已落后于上轮时，
+    # 使用本轮直接读取的计数，不能让当前结转量和旧时刻的字节错配。
+    oldest=$((ts-5))
+    if _hnc_clock_wall "$previous_ts" && [ "$previous_ts" -gt "$oldest" ]; then oldest=$previous_ts; fi
+    first=$(_stats_date_key "$oldest") && last=$(_stats_date_key "$ts") &&
+        [ "$first" = "$last" ] || oldest=$ts
+    mtime=$(stat -c %Y "$DEVICES_FILE") || exit 1
+    _stats_devices map "$DEVICES_FILE" "" "$ts" "$oldest" "$mtime" > "$MAP_TMP" || exit 1
     has_json=1
 fi
 if [ -s "$DEVICES_FLAT" ]; then
-    awk -F'[ \t|]+' '
+    LC_ALL=C awk -F'[ \t|]+' "$_stats_keys"'
         !/^[[:space:]]*(#|$)/ {
             mac = ""; ip = ""
             for (i = 1; i <= NF; i++) {
                 tok = tolower($i)
-                if (mac == "" && tok ~ /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/) mac = tok
-                else if (ip == "" && tok ~ /^([0-9]{1,3}\.){3}[0-9]{1,3}$/) ip = tok
+                if (mac == "" && row_mac(tok)) mac = tok
+                else if (ip == "" && row_ip(tok)) ip = tok
             }
             if (ip == "" || mac == "") exit 1
-            print "flat",ip,mac,(NF==3 && $3!="" ? $3 : "-")
+            print "flat",ip,mac,(NF==3 && $3!="" ? $3 : "-"),"-"
         }
     ' "$DEVICES_FLAT" >> "$MAP_TMP" || exit 1
 fi
@@ -207,7 +264,15 @@ fi
 aggregated=$(printf '%s\n' "$stats_out" | awk -v mapfile="$MAP_TMP" -v ts="$ts" -v has_json="$has_json" "$_stats_counts"'
 BEGIN {
     while ((r = getline line < mapfile) > 0) {
-        if (split(line, a, " ") != 4) exit 1
+        size=split(line, a, " ")
+        if ((size!=5 && size!=10) || a[4] !~ /^[a-zA-Z0-9_.:-]+$/) exit 1
+        if (size==10) {
+            observed[a[2]]=a[6]
+            observed_rx[a[2]]=a[7]
+            observed_tx[a[2]]=a[8]
+            observed_family[a[2]]=a[9]
+            observed_carry[a[2]]=a[10]
+        }
         ip=a[2]
         if (has_json && a[1]=="flat" && !(ip in ip2mac)) exit 1
         if (ip in ip2mac && ip2mac[ip]!=a[3]) exit 1
@@ -215,6 +280,7 @@ BEGIN {
             if (ip in on_iface && on_iface[ip]!=a[4]) exit 1
             on_iface[ip]=a[4]
         }
+        if (a[1]=="json") binding[ip]=a[5]
         ip2mac[ip]=a[3]
     }
     close(mapfile)
@@ -222,18 +288,47 @@ BEGIN {
 }
 !NF {next}
 {
-    if (NF != 3 || $2 !~ /^[0-9]+$/ || $3 !~ /^[0-9]+$/ || split($1, part, /[.]/)!=4) exit 1
-    for (j=1;j<=4;j++) if (part[j] !~ /^[0-9]+$/ || part[j]+0>255) exit 1
+    if ((NF!=3 && NF!=9) || (width && width!=NF) || !row_ip($1)) exit 1
+    width=NF
     a_rx = count_text($2)
     a_tx = count_text($3)
+    if (width==9) {
+        # 末两列是已含在 IPv6 中的退役量，不得再加一次。
+        for (j=4;j<=9;j++) col[j]=count_text($j)
+        if (("x" count_calc(col[4],col[6],1))!=("x" a_rx) ||
+            ("x" count_calc(col[5],col[7],1))!=("x" a_tx) ||
+            count_calc(col[6],col[8],-1)=="-1" || count_calc(col[7],col[9],-1)=="-1") exit 1
+    }
     mac = ip2mac[$1]
     if (mac == "") next
+    if (sampled[$1]++) exit 1
+    # 只使用本轮真实出现的计数器。旧版一台设备多个地址时，输入顺序不影响归属。
+    key=$1 "@" (($1 in on_iface) ? on_iface[$1] : "-") "@" (($1 in binding) ? binding[$1] : "-")
+    n=++count[mac]
+    only_ip[mac]=$1
+    if (width==9) for (j=4;j<=7;j++) fam[mac,j]=count_calc(fam[mac,j],col[j],1)
+    while (n>1 && keys[mac,n-1]>key) { keys[mac,n]=keys[mac,n-1]; n-- }
+    keys[mac,n]=key
     rx[mac] = count_calc(rx[mac], a_rx, 1)
     tx[mac] = count_calc(tx[mac], a_tx, 1)
 }
 END {
     for (mac in rx) {
-        printf "{\"ts\":%.0f,\"mac\":\"%s\",\"rx\":%s,\"tx\":%s}\n", ts + 0, mac, rx[mac], tx[mac]
+        source=keys[mac,1]
+        for(j=2;j<=count[mac];j++) source=source "!" keys[mac,j]
+        if (length(source)>32768) exit 1
+        when=ts
+        detail=""
+        ip=only_ip[mac]
+        if (count[mac]==1 && (ip in observed)) {
+            when=observed[ip]
+            rx[mac]=observed_rx[ip]
+            tx[mac]=observed_tx[ip]
+            detail=",\"stats_families\":[" observed_family[ip] "],\"stats_carry\":[" observed_carry[ip] "]"
+        } else if (width==9) {
+            detail=",\"stats_families\":[" fam[mac,4] "," fam[mac,5] "," fam[mac,6] "," fam[mac,7] "]"
+        }
+        printf "{\"ts\":%.0f,\"counter_source\":\"%s\"%s,\"mac\":\"%s\",\"rx\":%s,\"tx\":%s}\n", when + 0, source, detail, mac, rx[mac], tx[mac]
     }
 }
 ') || { log "ERROR: incomplete counters or ambiguous client mapping"; exit 1; }

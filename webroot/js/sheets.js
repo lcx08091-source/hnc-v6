@@ -890,25 +890,25 @@ var ALERT_KIND = {
 };
 function alertTitle(a) { return (ALERT_KIND[a.kind] || [a.kind || '告警'])[0]; }
 function groupAlertsForSheet(list) {
-  var map = {}, groups = [];
+  var map = new Map(), groups = [];
   list.forEach(function (a) {
-    var ex = a && a.extra && typeof a.extra === 'object' ? a.extra : null;
-    var subj = a.mac || '';
-    if (!subj && ex) subj = String(ex.pkg || ex.app_name || ex.uid || ex.origin || '');
+    var ex = a.extra || {}, subj = a.mac || ex.pkg || ex.app_name || ex.uid || ex.origin || '';
     if (!subj && a.kind === 'leakguard' && a.detail) subj = String(a.detail).split(' 向 ')[0] || '';
     if (!subj && a.kind === 'auth_bruteforce') subj = a.ip || '';
-    var gk = String(a.kind || 'alert') + '|' + subj;
-    var g = map[gk];
+    // 同一设备可能同时触发日、月配额或多款应用的提醒。旧记录缺少细分字段时按编号分开。
+    var key = [a.kind || 'alert', subj];
+    if (a.kind === 'phone_quota') key.push(ex.slot || a.id, ex.cycle_start || a.id);
+    if (a.kind === 'device_quota') key.push(ex.period || a.id, ex.period_key || a.id);
+    if (a.kind === 'monthly_quota') key.push(ex.month || a.id);
+    if (a.kind === 'app_time_warn' || a.kind === 'app_time_exhausted') key.push(ex.app_id || a.id);
+    var gk = JSON.stringify(key), g = map.get(gk);
     if (!g) {
-      g = { key: gk, head: a, count: 0, unreadIds: [], hasFresh: false };
-      map[gk] = g;
+      g = { key: gk, items: [], unread: 0 };
+      map.set(gk, g);
       groups.push(g);
     }
-    g.count++;
-    if (a.id != null) {
-      if (!a.seen) g.unreadIds.push(a.id);
-      if (alertFresh[a.id]) g.hasFresh = true;
-    }
+    g.items.push(a);
+    if (!a.seen) g.unread++;
   });
   return groups;
 }
@@ -951,31 +951,46 @@ function renderAlertsSheet(keep) {
   var list = (S.alerts.list || []).slice().sort(function (a, b) { return num(b.ts) - num(a.ts); });
   var groups = groupAlertsForSheet(list);
   var expanded = keep && $('#al-body').dataset.expanded === '1';
+  var openGroups = keep && $('#al-body')._openGroups || new Set();
   var shown = expanded ? groups : groups.slice(0, 60), unread = new Set();
+  var loading = S.alerts.loading, failed = !loading && S.alerts.failed;
   var subTxt = list.length
-    ? '未读 ' + S.alerts.unread + ' · 共 ' + list.length + ' 条' + (groups.length < list.length ? ' · 已折叠为 ' + groups.length + ' 项' : '')
-    : showUpdate ? '1 条系统更新提醒' : '暂时没有告警';
-  var html = '<div class="sub">' + subTxt +
-    '</div><button type="button" class="btn sec wide press notify-entry" data-act="notifications-open">系统通知' + ico('right') + '</button>' +
+    ? '未读 ' + S.alerts.unread + ' · 共 ' + list.length + ' 条' + (groups.length < list.length ? ' · 共 ' + groups.length + ' 组' : '')
+    : showUpdate ? '1 条系统更新提醒' : loading || failed ? '' : '暂时没有告警';
+  var hint = loading ? '正在读取告警…' : failed ? '告警读取失败' : '';
+  if (hint && list.length) hint += '，以下为上次读取的记录';
+  function rowHtml(a, g, head, open) {
+    var ex = a.extra || {};
+    var k = ALERT_KIND[a.kind] || ['告警', 'var(--blue)'], d = a.mac ? devBy(a.mac) : null, nm = d ? d.name : (a.mac || '');
+    var isHostOrigin = ex.origin === 'host' || (a.kind === 'leakguard' && !a.mac && /^198\.1[89]\./.test(a.ip || ''));
+    var showIp = (!isHostOrigin && a.ip && String(a.detail || '').indexOf(a.ip) < 0) ? a.ip : '';
+    var isUnread = !a.seen, acts = '', badge = '';
+    // 每行只携带自己的编号。只有实际渲染、明确未读的有效记录才进入自动已读名单。
+    if (a.seen === false && typeof a.id === 'string' && a.id.trim() && !a.id.includes(',')) unread.add(a.id);
+    if (a.kind === 'unknown_device' && a.mac) acts += '<button class="linkish" data-al="rename">起名</button><button class="linkish" data-al="known">认识它</button><button class="linkish danger" data-al="block">拉黑</button>';
+    if (a.kind === 'mac_merge_suggest' && a.mac) acts += '<button class="linkish" data-al="merge">查看建议</button>';
+    if (a.kind === 'mac_merge_auto' && a.mac) acts += '<button class="linkish" data-al="unmerge">拆分恢复</button>';
+    if (isUnread && a.id) acts += '<button class="linkish" data-al="seen">已读</button>';
+    if (head && g.items.length > 1) {
+      badge = ' <span class="badge b-gray" style="vertical-align:1px">×' + g.items.length + '</span>';
+      var hiddenUnread = g.unread - (isUnread ? 1 : 0);
+      var label = open ? '收起' : '展开其余 ' + (g.items.length - 1) + ' 条' + (hiddenUnread ? '（' + hiddenUnread + ' 条未读）' : '');
+      acts += '<button type="button" class="linkish" data-mkey="group" data-al-group="' + esc(g.key) + '" aria-expanded="' + open + '">' + label + '</button>';
+    }
+    var dim = !isUnread && !alertFresh[a.id] && !(head && !open && g.unread);
+    return '<div class="alrow' + (dim ? ' seen' : '') + '"' + (head ? ' data-al-head' : '') + ' data-mkey="' + esc(JSON.stringify([g.key,a.id])) + '" data-alid="' + esc(a.id || '') + '" data-almac="' + esc(a.mac || '') + '"><i style="background:' + k[1] + '"></i><div style="min-width:0">' +
+      '<div style="font-weight:700;font-size:14px">' + (k[2] ? '<span class="al-ic" style="color:' + k[1] + '">' + k[2] + '</span> ' : '') + esc(alertTitle(a)) + (nm ? ' · ' + esc(nm) : '') + badge + '</div>' +
+      '<div class="s">' + esc(a.detail || '') + (showIp ? ' · ' + esc(showIp) : '') + ' · ' + ago(a.ts) + '</div>' + (acts ? '<div class="acts">' + acts + '</div>' : '') + '</div></div>';
+  }
+  var html = (hint ? '<div role="status" class="note' + (failed ? ' warn' : '') + '">' + hint +
+      (failed ? ' <button type="button" class="linkish" id="al-retry">重试</button>' : '') + '</div>' : '') +
+    (subTxt ? '<div class="sub">' + subTxt + '</div>' : '') +
+    '<button type="button" class="btn sec wide press notify-entry" data-act="notifications-open">系统通知' + ico('right') + '</button>' +
     (showUpdate ? updateNoticeHtml() : '') +
-    (groups.length ? '<div>' + shown.map(function (g) {
-      g.unreadIds.forEach(function (id) { unread.add(id); });
-      var a = g.head, ex = a && a.extra && typeof a.extra === 'object' ? a.extra : null;
-      var k = ALERT_KIND[a.kind] || ['告警', 'var(--blue)'], d = a.mac ? devBy(a.mac) : null, nm = d ? d.name : (a.mac || '');
-      var isHostOrigin = !!(ex && ex.origin === 'host') || (a.kind === 'leakguard' && !a.mac && /^198\.1[89]\./.test(a.ip || ''));
-      var showIp = (!isHostOrigin && a.ip && String(a.detail || '').indexOf(a.ip) < 0) ? a.ip : '';
-      var isUnread = g.unreadIds.length > 0;
-      var actIds = isUnread ? g.unreadIds.join(',') : String(a.id || '');
-      var acts = '';
-      if (a.kind === 'unknown_device' && a.mac) acts += '<button class="linkish" data-al="rename">起名</button><button class="linkish" data-al="known">认识它</button><button class="linkish danger" data-al="block">拉黑</button>';
-      if (a.kind === 'mac_merge_suggest' && a.mac) acts += '<button class="linkish" data-al="merge">查看建议</button>';
-      if (a.kind === 'mac_merge_auto' && a.mac) acts += '<button class="linkish" data-al="unmerge">拆分恢复</button>';
-      if (isUnread) acts += '<button class="linkish" data-al="seen">已读</button>';
-      var cntBadge = g.count > 1 ? ' <span class="badge b-gray" style="vertical-align:1px">×' + g.count + '</span>' : '';
-      return '<div class="alrow' + (!isUnread && !g.hasFresh ? ' seen' : '') + '" data-mkey="' + esc(g.key) + '" data-alid="' + esc(actIds) + '" data-almac="' + esc(a.mac || '') + '"><i style="background:' + k[1] + '"></i><div style="min-width:0">' +
-        '<div style="font-weight:700;font-size:14px">' + (k[2] ? '<span class="al-ic" style="color:' + k[1] + '">' + k[2] + '</span> ' : '') + esc(alertTitle(a)) + (nm ? ' · ' + esc(nm) : '') + cntBadge + '</div>' +
-        '<div class="s">' + esc(a.detail || '') + (showIp ? ' · ' + esc(showIp) : '') + ' · ' + ago(a.ts) + '</div>' + (acts ? '<div class="acts">' + acts + '</div>' : '') + '</div></div>';
-    }).join('') + '</div>' : showUpdate ? '' : '<div class="empty">' + uiSvg('check') + ' 一切正常</div>');
+    (groups.length ? '<div data-mkey="alert-rows">' + shown.map(function (g) {
+      var open = openGroups.has(g.key), rows = open ? g.items : [g.items[0]];
+      return rows.map(function (a, i) { return rowHtml(a, g, i === 0, open); }).join('');
+    }).join('') + '</div>' : showUpdate || hint ? '' : '<div class="empty">' + uiSvg('check') + ' 一切正常</div>');
   if (shown.length < groups.length) html += '<button type="button" class="btn sec wide press" id="al-more">显示剩余 ' + (groups.length - shown.length) + ' 项</button>';
   // 回读和本机提醒只更新内容区。确认按钮和焦点属于本次打开的面板。
   if (keep) {
@@ -984,12 +999,30 @@ function renderAlertsSheet(keep) {
     body.scrollTop = y;
   } else sheet('<h3>告警</h3><div id="al-body">' + html + '</div><div id="al-actions" class="al-foot-btns"></div>',
     { kind: 'alerts', tall: true });
-  $('#al-body')._shownUnread = unread;
+  var content = $('#al-body');
+  content._shownUnread = unread;
+  content._openGroups = openGroups;
+  if (failed) alertFooter()._autoCancelled = true;
+  content.onclick = function (e) {
+    var toggle = evEl(e).closest('[data-al-group]');
+    if (!toggle) return;
+    var key = toggle.dataset.alGroup;
+    if (openGroups.has(key)) openGroups.delete(key);
+    else openGroups.add(key);
+    renderAlertsSheet(true);
+  };
+  var retry = $('#al-retry');
+  if (retry) retry.onclick = function () {
+    if (!retry.isConnected || S.alerts.loading) return;
+    S.alerts.loading = true;
+    renderAlertsSheet(true);
+    readAlertsForSheet();
+  };
   var more = $('#al-more');
   if (more) more.onclick = function () {
     $('#al-body').dataset.expanded = '1';
     renderAlertsSheet(true);
-    var next = $$('#al-body .alrow')[shown.length];
+    var next = $$('#al-body [data-al-head]')[shown.length];
     if (next) { next.tabIndex = -1; next.focus({preventScroll:true}); }
   };
   renderAlertActions();
@@ -1055,48 +1088,66 @@ function renderAlertActions(ask) {
   if (focused && !foot.contains(document.activeElement)) $('#al-close').focus({preventScroll:true});
   var all = $('#al-all'), clr = $('#al-clear');
   if (all) all.onclick = function () {
-    if (!active(all)) return;
-    alertAction('all');
+    if (!active(all) || all.disabled) return;
+    busyWhile(all, alertAction('all'));
   };
   if (clr) clr.onclick = function () { if (active(clr)) renderAlertActions(true); };
 }
 function submitAlertClear(foot, session) {
   alertClearBusy = true;
+  foot._autoCancelled = true;
   renderAlertActions();
   api.action('alert_clear', {}).then(function () {
     alertClearBusy = false;
     if (session !== S.dpiSession) { renderAlertActions(); return; }
-    S.alerts = { unread: 0, list: [] };
+    S.alerts = { unread: 0, list: [], loading: true };
     alertFresh = {};
     $('#bell-n').hidden = true;
     renderAlertsSheet(true);
     toast('已清空全部告警');
-    return loadAlerts();
+    return readAlertsForSheet();
   }, function (e) {
     alertClearBusy = false;
     renderAlertActions();
     if (session !== S.dpiSession) return;
     if (foot === alertFooter() && document.activeElement === $('#al-close') && $('#al-clear')) $('#al-clear').focus({preventScroll:true});
-    toast(errText(e), 'err');
+    if (e && e.body && e.body.status === 'partial') toast('告警清空只完成了一部分，正在重新读取', 'warn');
+    else toast(errText(e), 'err');
+    // 清空回执失败也可能已有部分改动。重新核对磁盘状态，不猜测哪些行还在。
+    S.alerts.loading = true;
+    renderAlertsSheet(true);
+    return readAlertsForSheet();
   });
 }
-var alertFresh = {};   // 打开面板时还未读的告警: 本次面板里保持高亮, 不因为自动标已读而立刻变灰
+function readAlertsForSheet() {
+  var foot = alertFooter(), session = S.dpiSession;
+  return loadAlerts().then(function (ok) {
+    // 写入期间被丢弃的回包不能让本次面板一直停在加载中。
+    if (ok === false && S.alerts.loading && foot === alertFooter() && session === S.dpiSession) applyAlertSnapshot(null);
+    return ok;
+  });
+}
+var alertFresh = {};   // 打开面板时还未读的告警，本次面板里保持高亮，不因为自动标已读而立刻变灰。
 function openAlerts() {
+  var reliable = !S.alerts.failed && (S.alerts.session == null || S.alerts.session === (S.dpiSession || 0));
   alertFresh = {}; S.alerts.list.forEach(function (a) { if (!a.seen) alertFresh[a.id] = 1; });
+  S.alerts.loading = true;
   renderAlertsSheet(false);
   var opened = alertFresh, foot = alertFooter(), session = S.dpiSession;
+  // 首次显示就冻结名单。首读期间新到的、折叠的、分页外的详情都不能补进来。
+  var initial = reliable ? Array.from($('#al-body')._shownUnread).slice(0, 60) : [];
   function active() {
-    return opened === alertFresh && session === S.dpiSession && S.connected && foot && foot === alertFooter() && !foot._manualAll;
+    return opened === alertFresh && session === S.dpiSession && S.connected && foot && foot === alertFooter() && !foot._manualAll && !foot._autoCancelled;
   }
-  loadAlerts().then(function (ok) {
-    // 只确认初次回读和提交时都已展示的分组，分页以外、后来新增或已移除的记录仍由用户处理。
+  readAlertsForSheet().then(function (ok) {
     if (ok === false || !active()) return;
-    var pending = Array.from($('#al-body')._shownUnread).slice(0, 60);
+    var shown = $('#al-body')._shownUnread;
+    var pending = initial.filter(function (id) { return shown.has(id); });
     if (!pending.length) return;
     setTimeout(function () {
       if (!active() || document.hidden || SM.closing || alertClearBusy || $('#al-clear-confirm')) return;
       var visible = $('#al-body')._shownUnread;
-      var ids = pending.filter(function (id) { return visible.has(id) && !(foot._manualIds && foot._manualIds.has(String(id))); });
+      var ids = pending.filter(function (id) { return visible.has(id) && !(foot._manualIds && foot._manualIds.has(id)); });
       if (ids.length) alertAction('auto', ids.join(','));
     }, 800);
   });
@@ -1693,6 +1744,18 @@ function execQuickHealthFix(fixActRaw, fixParamsObj, btnEl) {
       return { ok: true, text: '热点启动请求已提交，等待系统确认', tone: 'warn' };
     }
     var ok = !!r && r.ok === true && (!status || status === 'applied' || status === 'verified');
+    if (spec.name === 'json_doctor_repair') {
+      var report = r && r.json_repair;
+      if (!report || !Number.isInteger(report.repaired_count) || report.repaired_count < 0 || !Array.isArray(report.remaining_files)) {
+        return { ok: false, text: '未收到配置修复明细，请核对复测结果', tone: 'warn' };
+      }
+      var remaining = report.remaining_files;
+      var summary = '已修复 ' + report.repaired_count + ' 项，剩余异常 ' + remaining.length + ' 项';
+      if (remaining.length) summary += '（' + remaining.join('、') + '）';
+      if (status === 'unsupported') summary += '，无可自动恢复的同名备份';
+      ok = ok && status === 'verified' && !remaining.length;
+      return { ok: ok, text: summary, tone: ok ? 'ok' : status === 'failed' ? 'err' : 'warn' };
+    }
     if (ok && spec.name === 'refresh') return { ok: true, text: '已请求重新扫描设备，不会更改转发开关', tone: 'ok' };
     var state = status === 'partial' ? '仅部分完成' : status === 'pending_sync' ? '待同步' :
       !ok ? '执行未确认' : status === 'verified' ? '已核验' : '请求已下发';
@@ -1720,7 +1783,8 @@ function execQuickHealthFix(fixActRaw, fixParamsObj, btnEl) {
     if (e.body && e.body.error === 'diagnostic busy') {
       return { ok: false, text: '限速核验正在进行，本次操作未提交，请稍后重试', tone: 'warn' };
     }
-    if (e.body && (e.body.status === 'partial' || e.body.status === 'pending_sync')) return feedback(e.body);
+    if (e.body && (e.body.status === 'partial' || e.body.status === 'pending_sync' ||
+        (spec.name === 'json_doctor_repair' && e.body.json_repair))) return feedback(e.body);
     return { ok: false, text: label + '未确认 · ' + errText(e), tone: 'err' };
   }).then(function (result) {
     if (!current()) return false;

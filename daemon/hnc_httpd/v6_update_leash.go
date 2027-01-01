@@ -28,15 +28,15 @@ import (
 )
 
 const (
-	leashDefaultGraceMB   = 200
-	leashMinGraceMB       = 10
-	leashMaxGraceMB       = 10240
-	leashDefaultKbps      = 1500
-	leashMinKbps          = 128
-	leashMaxKbps          = 1000000
-	leashFlowIdleExpire   = 10 * time.Minute
-	leashUnidirMaxUpRatio = 0.25 // 上行/下行 < 25% 才视为单向大包下载, 绝不误伤双向联机游戏流
+	leashDefaultGraceMB = 200
+	leashMinGraceMB     = 10
+	leashMaxGraceMB     = 10240
+	leashDefaultKbps    = 1500
+	leashMinKbps        = 128
+	leashMaxKbps        = 1000000
+	leashFlowIdleExpire = 10 * time.Minute
 
+	leashStateWaiting  = "waiting_resume"
 	leashStateGrace    = "grace_fullspeed"
 	leashStateLeashed  = "leashed"
 	leashStateBypassed = "bypassed"
@@ -100,17 +100,19 @@ func defaultUpdateLeashConfig() UpdateLeashConfig {
 
 // UpdateFlowInput 单条观测流输入（支持 conntrack 自动采集与单元测试直接喂入）。
 type UpdateFlowInput struct {
-	FlowKey   string
-	MAC       string
-	SrcIP     string
-	DstIP     string
-	DstHost   string
-	AppID     string
-	AppName   string
-	Proto     string
-	UpBytes   uint64
-	DownBytes uint64
-	DownBps   int64
+	FlowKey         string
+	MAC             string
+	SrcIP           string
+	DstIP           string
+	DstHost         string
+	AppID           string
+	AppName         string
+	Proto           string
+	UpBytes         uint64
+	DownBytes       uint64
+	DownBps         int64
+	CountersMissing bool
+	RateMissing     bool
 }
 
 // UpdateLeashSession 单个更新会话跟踪记录。
@@ -128,16 +130,22 @@ type UpdateLeashSession struct {
 	GraceLimitBytes uint64 `json:"grace_limit_bytes"`
 	GraceRemainingB uint64 `json:"grace_remaining_bytes"`
 	AppliedKbps     int    `json:"applied_kbps"` // 0 表示没有已核验速率，包括待同步及失败。
-	State           string `json:"state"`        // grace_fullspeed | leashed | bypassed | paused
+	State           string `json:"state"`        // grace_fullspeed | leashed | bypassed | paused | waiting_resume
 	BypassOnce      bool   `json:"bypass_once"`
 	Paused          bool   `json:"paused"`
 	FirstSeen       int64  `json:"first_seen"`
 	UpdatedAt       int64  `json:"updated_at"`
 
-	endpoints      []leashEndpoint
-	lastFlowTotals map[string]uint64
-	accumFromEnded uint64
-	updatedTime    time.Time
+	Accounting      string       `json:"accounting"` // available 完整，partial 累计下界，unavailable 无可信计数。
+	RateAvailable   bool         `json:"rate_available"`
+	OwnerVerified   bool         `json:"owner_verified"`
+	AppliedVerified bool         `json:"applied_verified"`
+	CoveringRules   []leashCover `json:"covering_rules,omitempty"`
+
+	endpoints            []leashEndpoint
+	fragments            map[string]leashFragment
+	measured, historyGap bool
+	updatedTime          time.Time
 }
 
 type updateLeashEngine struct {
@@ -147,10 +155,8 @@ type updateLeashEngine struct {
 
 	// 非 64 位原子字段、通道与钩子严格排在全部 64 位原子字段之后
 	loopMode atomic.Int32
-	wakeOnce sync.Once
-	wakeCh   chan struct{}
+	v6EngineSignals
 
-	srv                *server
 	mu                 sync.Mutex
 	cfg                UpdateLeashConfig
 	sessions           map[string]*UpdateLeashSession // key = mac + "|" + targetHostOrIP
@@ -167,11 +173,12 @@ type updateLeashEngine struct {
 	lastMangleDigestV6 string
 	cfgSaveMu          sync.Mutex
 	configError        string
+	sampleError        string
+	pauseError         string
+	blockRules         map[leashRuleKey][]leashCover
 
 	pollInterval     time.Duration
 	idleExpire       time.Duration
-	activityHook     func() (<-chan struct{}, Activity)
-	simActiveHook    func() bool
 	flowsHook        func() []UpdateFlowInput
 	applyDataplaneFn func(hncDir string, leashMark uint32, rateKbps int) error
 	removeNativeFn   func(hncDir string, leashMark uint32) error
@@ -181,15 +188,15 @@ type updateLeashEngine struct {
 
 func newUpdateLeashEngine(s *server) *updateLeashEngine {
 	eng := &updateLeashEngine{
-		wakeCh:      make(chan struct{}, 1),
-		srv:         s,
-		cfg:         defaultUpdateLeashConfig(),
-		sessions:    make(map[string]*UpdateLeashSession),
-		bypassedSet: make(map[string]bool),
-		pausedSet:   make(map[string]bool),
+		v6EngineSignals: v6EngineSignals{srv: s},
+		cfg:             defaultUpdateLeashConfig(),
+		sessions:        make(map[string]*UpdateLeashSession),
+		bypassedSet:     make(map[string]bool),
+		pausedSet:       make(map[string]bool),
 	}
 	eng.loadConfigLocked()
 	eng.reloadRuleSuffixesLocked()
+	eng.setPauseRulesLocked(eng.readPauseRules())
 	return eng
 }
 
@@ -207,54 +214,33 @@ func (e *updateLeashEngine) effectiveIdleExpire() time.Duration {
 	return leashFlowIdleExpire
 }
 
-func (e *updateLeashEngine) ensureWakeCh() chan struct{} {
-	if e == nil {
-		return nil
-	}
-	e.wakeOnce.Do(func() {
-		if e.wakeCh == nil {
-			e.wakeCh = make(chan struct{}, 1)
-		}
-	})
-	return e.wakeCh
-}
-
 // Wake 非阻塞唤醒更新拴绳协程（配置变更或手动放行/暂停后即时重算）。
 func (e *updateLeashEngine) Wake() {
-	ch := e.ensureWakeCh()
-	if ch == nil {
-		return
-	}
-	select {
-	case ch <- struct{}{}:
-	default:
+	if e != nil {
+		e.wake()
 	}
 }
 
 // LoopMode 返回当前更新拴绳协程的休眠/一次性释放定时器/活跃周期档位。
 func (e *updateLeashEngine) LoopMode() v6EngineLoopMode {
 	if e == nil {
-		return v6EngineLoopModeSleepingFallback()
+		return v6EngineModeSleeping
 	}
 	return v6EngineLoopMode(e.loopMode.Load())
 }
 
-func v6EngineLoopModeSleepingFallback() v6EngineLoopMode {
-	return v6EngineModeSleeping
-}
-
-func (e *updateLeashEngine) sampleLiveFlows() []UpdateFlowInput {
+func (e *updateLeashEngine) sampleLiveFlows() leashFlowSample {
 	if e == nil {
-		return nil
+		return leashFlowSample{}
 	}
 	e.mu.Lock()
 	active := e.cfg.Enabled && e.configError == ""
 	e.mu.Unlock()
 	if !active {
-		return nil
+		return leashFlowSample{}
 	}
 	if e.flowsHook != nil {
-		return e.flowsHook()
+		return leashFlowSample{rows: e.flowsHook()}
 	}
 	return e.collectLiveFlows()
 }
@@ -272,16 +258,8 @@ func (e *updateLeashEngine) ReloadFromDisk() {
 	if e == nil {
 		return
 	}
-	var (
-		cbf       connBlockFile
-		hasHncDir bool
-	)
-	if e.srv != nil && e.srv.hncDir != "" {
-		hasHncDir = true
-		cbf = readConnBlocks(e.srv.hncDir)
-	}
-	now := time.Now()
-
+	connBlockMu.Lock()
+	f, readErr := e.readPauseRules()
 	e.cfgSaveMu.Lock()
 	e.mu.Lock()
 	e.cfg = defaultUpdateLeashConfig()
@@ -294,68 +272,10 @@ func (e *updateLeashEngine) ReloadFromDisk() {
 	e.hasPersistedState = false
 	e.lastPersistedKey = ""
 
-	if hasHncDir {
-		newPaused := make(map[string]bool)
-		for _, it := range cbf.Items {
-			cm := canonMAC(it.MAC)
-			if cm == "" || cm == "00:00:00:00:00:00" {
-				continue
-			}
-			grpHost := canonicalUpdateHostGroup(it.Value, it.Value)
-			if grpHost == "" {
-				continue
-			}
-			skey := cm + "|" + grpHost
-			matched, vendor := e.matchUpdateTargetLocked(it.Value, "")
-			if !matched {
-				matched, vendor = e.matchUpdateTargetLocked(grpHost, "")
-			}
-			if isLeashBlock(it) || (it.Owner == "" && it.Label == "UpdateLeash 暂停更新") {
-				newPaused[skey] = true
-				delete(e.bypassedSet, skey)
-				if sess, exists := e.sessions[skey]; exists {
-					sess.Paused = true
-					sess.BypassOnce = false
-					sess.State = leashStatePaused
-					sess.AppliedKbps = 0
-				} else {
-					if vendor == "" {
-						vendor = "系统大包 OTA"
-					}
-					e.sessions[skey] = &UpdateLeashSession{
-						SessionKey:     skey,
-						MAC:            cm,
-						DstHost:        grpHost,
-						VendorLabel:    vendor,
-						State:          leashStatePaused,
-						Paused:         true,
-						FirstSeen:      now.Unix(),
-						UpdatedAt:      now.Unix(),
-						updatedTime:    now,
-						lastFlowTotals: make(map[string]uint64),
-					}
-				}
-			}
-		}
-		for oldKey := range e.pausedSet {
-			if newPaused[oldKey] {
-				continue
-			}
-			if sess, exists := e.sessions[oldKey]; exists {
-				if sess.DownBytes == 0 && len(sess.lastFlowTotals) == 0 {
-					delete(e.sessions, oldKey)
-				} else {
-					sess.Paused = false
-					if sess.State == leashStatePaused {
-						sess.State = leashStateGrace
-					}
-				}
-			}
-		}
-		e.pausedSet = newPaused
-	}
+	e.setPauseRulesLocked(f, readErr)
 	e.mu.Unlock()
 	e.cfgSaveMu.Unlock()
+	connBlockMu.Unlock()
 
 	if !e.isHotspotOffReadOnly() {
 		e.Wake()
@@ -450,13 +370,13 @@ func canonicalUpdateHostGroup(host, dstIP string) string {
 }
 
 // collectLiveFlows 从 conntrack 快照 + IP->域名/应用表提取候选流。
-func (e *updateLeashEngine) collectLiveFlows() []UpdateFlowInput {
+func (e *updateLeashEngine) collectLiveFlows() leashFlowSample {
 	if e.srv == nil {
-		return nil
+		return leashFlowSample{issue: "连接表无法读取，保留上次计量"}
 	}
 	sn := conntrackSnapshot()
 	if sn == nil || !sn.readable {
-		return nil
+		return leashFlowSample{issue: "连接表无法读取，保留上次计量"}
 	}
 	ipsBy := e.srv.deviceIPsByMAC()
 	owner := make(map[string]string)
@@ -468,13 +388,28 @@ func (e *updateLeashEngine) collectLiveFlows() []UpdateFlowInput {
 	names := e.srv.loadIPNames()
 	apps := e.srv.loadIPApps()
 
-	out := []UpdateFlowInput{}
+	e.mu.Lock()
+	sample := leashFlowSample{rows: []UpdateFlowInput{}, present: e.trackedKeysLocked()}
+	e.mu.Unlock()
+	if sn.partial || sn.err != "" {
+		sample.issue = "连接表不完整，部分分片待核对"
+	}
 	for _, ent := range sn.entries {
 		mac := owner[ent.Src]
-		if mac == "" || isPrivateIP(ent.Dst) {
+		if isPrivateIP(ent.Dst) {
+			continue
+		}
+		if mac == "" && len(sample.present) == 0 {
 			continue
 		}
 		k := ent.key()
+		if mac == "" {
+			if _, tracked := sample.present[k]; tracked {
+				sample.present[k] = true
+			}
+			continue
+		}
+		speed, rateOK := sn.dnBps[k]
 		apps, names := dpiFlowEvidence(mac, ent.Src, ent.Dst, apps, names)
 		nm := names[ent.Dst]
 		ap := apps[ent.Dst]
@@ -484,151 +419,67 @@ func (e *updateLeashEngine) collectLiveFlows() []UpdateFlowInput {
 			appID = nm.App
 			appName = nm.AppName
 		}
-		out = append(out, UpdateFlowInput{
-			FlowKey:   k,
-			MAC:       mac,
-			SrcIP:     ent.Src,
-			DstIP:     ent.Dst,
-			DstHost:   nm.Name,
-			AppID:     appID,
-			AppName:   appName,
-			Proto:     ent.Proto,
-			UpBytes:   ent.UpB,
-			DownBytes: ent.DnB,
-			DownBps:   int64(sn.dnBps[k] / 8),
+		sample.rows = append(sample.rows, UpdateFlowInput{
+			FlowKey:         k,
+			MAC:             mac,
+			SrcIP:           ent.Src,
+			DstIP:           ent.Dst,
+			DstHost:         nm.Name,
+			AppID:           appID,
+			AppName:         appName,
+			Proto:           ent.Proto,
+			UpBytes:         ent.UpB,
+			DownBytes:       ent.DnB,
+			DownBps:         int64(speed / 8),
+			CountersMissing: !ent.Acct,
+			RateMissing:     !rateOK,
 		})
 	}
-	return out
+	return sample
 }
 
 // ObserveFlows 推演一轮 200MB 免死缓冲与 1500 Kbps 拴绳状态机。
 func (e *updateLeashEngine) ObserveFlows(now time.Time, flows []UpdateFlowInput) []UpdateLeashSession {
+	return e.observeSample(now, leashFlowSample{rows: flows})
+}
+
+func (e *updateLeashEngine) observeSample(now time.Time, sample leashFlowSample) []UpdateLeashSession {
 	e.dpMu.Lock()
 	defer e.dpMu.Unlock()
 	nameByMAC, _ := e.srv.buildDeviceDirectory()
+	var live map[string][]string
+	if e.mangleApplyFn == nil {
+		live = e.srv.deviceIPsByMAC()
+		if live == nil {
+			live = map[string][]string{}
+		}
+	}
 
 	e.mu.Lock()
 	cfg := e.cfg
 	graceBytes := uint64(cfg.GraceMB) * 1024 * 1024
-	nowUnix := now.Unix()
-
-	// 按会话键 (mac + "|" + canonicalHost) 汇总当前活跃连接字节
-	activeFlowSums := make(map[string]map[string]uint64)
-	endpoints := make(map[string][]leashEndpoint)
-	activeUpSums := make(map[string]uint64)
-	activeBpsSums := make(map[string]int64)
-	metaSample := make(map[string]UpdateFlowInput)
-	metaVendor := make(map[string]string)
-
-	for _, fl := range flows {
-		mac := canonMAC(fl.MAC)
-		if mac == "" {
-			continue
-		}
-		matched, vendor := e.matchUpdateTargetLocked(fl.DstHost, fl.AppID)
-		if !matched {
-			continue
-		}
-		// 仅针对单向下行主导的流量生效, 保护双向交互流量
-		if fl.DownBytes > 0 && fl.UpBytes > 0 {
-			if float64(fl.UpBytes)/float64(fl.DownBytes) > leashUnidirMaxUpRatio {
-				continue
-			}
-		}
-		grpHost := canonicalUpdateHostGroup(fl.DstHost, fl.DstIP)
-		if grpHost == "" {
-			continue
-		}
-		skey := mac + "|" + grpHost
-		fk := fl.FlowKey
-		if fk == "" {
-			fk = fl.Proto + "|" + fl.SrcIP + "|" + fl.DstIP
-		}
-		if activeFlowSums[skey] == nil {
-			activeFlowSums[skey] = make(map[string]uint64)
-		}
-		activeFlowSums[skey][fk] = fl.DownBytes
-		endpoints[skey] = append(endpoints[skey], leashEndpoint{fl.SrcIP, fl.DstIP})
-		activeUpSums[skey] += fl.UpBytes
-		activeBpsSums[skey] += fl.DownBps
-		if _, exists := metaSample[skey]; !exists {
-			metaSample[skey] = fl
-			metaVendor[skey] = vendor
-		}
-	}
-
-	for skey, flowMap := range activeFlowSums {
-		fl := metaSample[skey]
-		grpHost := canonicalUpdateHostGroup(fl.DstHost, fl.DstIP)
-		sess, ok := e.sessions[skey]
-		if !ok {
-			sess = &UpdateLeashSession{
-				SessionKey:     skey,
-				MAC:            canonMAC(fl.MAC),
-				SrcIP:          fl.SrcIP,
-				DstHost:        grpHost,
-				DstIP:          fl.DstIP,
-				VendorLabel:    metaVendor[skey],
-				FirstSeen:      nowUnix,
-				lastFlowTotals: make(map[string]uint64),
-			}
-			e.sessions[skey] = sess
-		}
-		// 若某条旧子连接已关闭, 将其历史下行字节沉淀进 accumFromEnded, 支持分片多连接断点续传累计
-		var curActiveDown uint64
-		for prevFK, prevB := range sess.lastFlowTotals {
-			if curB, stillHere := flowMap[prevFK]; !stillHere {
-				sess.accumFromEnded += prevB
-				delete(sess.lastFlowTotals, prevFK)
-			} else if curB < prevB {
-				sess.accumFromEnded += prevB
-			}
-		}
-		for fk, curB := range flowMap {
-			sess.lastFlowTotals[fk] = curB
-			curActiveDown += curB
-		}
-		totalDown := sess.accumFromEnded + curActiveDown
-		sess.DownBytes = totalDown
-		sess.UpBytes = activeUpSums[skey]
-		sess.DownBps = activeBpsSums[skey]
-		sess.SrcIP, sess.DstIP = fl.SrcIP, fl.DstIP
-		sess.endpoints = endpoints[skey]
-		sess.UpdatedAt = nowUnix
-		sess.updatedTime = now
-	}
-
+	// 唤醒后先用上次活动时间淘汰已到期的额度与本次放行，再合并新下载。
+	e.expireSessionsLocked(now)
+	e.mergeSampleLocked(now, sample)
 	prevLeashed := e.leashedCount.Load()
-	idleExp := e.effectiveIdleExpire()
-
-	// 清理超期空闲会话并刷新全部会话状态
-	leashedList := []UpdateLeashSession{}
+	var leashedList []UpdateLeashSession
 	var leashedCnt int64
 	for skey, sess := range e.sessions {
-		expired := false
-		if !sess.updatedTime.IsZero() {
-			expired = now.Sub(sess.updatedTime) >= idleExp
-		} else {
-			expired = nowUnix-sess.UpdatedAt >= int64(idleExp/time.Second)
-		}
-		if expired && !e.pausedSet[skey] {
-			delete(e.sessions, skey)
-			delete(e.bypassedSet, skey)
-			continue
-		}
 		if nm := nameByMAC[sess.MAC]; nm != "" {
 			sess.DeviceName = nm
 		} else if sess.DeviceName == "" {
 			sess.DeviceName = sess.MAC
 		}
 		sess.GraceLimitBytes = graceBytes
-		if sess.DownBytes < graceBytes {
+		if sess.Accounting == "available" && sess.DownBytes < graceBytes {
 			sess.GraceRemainingB = graceBytes - sess.DownBytes
 		} else {
 			sess.GraceRemainingB = 0
 		}
 		sess.BypassOnce = e.bypassedSet[skey]
 		sess.Paused = e.pausedSet[skey]
+		sess.AppliedVerified = false
+		sess.OwnerVerified = sess.ownsAllEndpoints(live)
 
 		switch {
 		case sess.Paused:
@@ -640,6 +491,9 @@ func (e *updateLeashEngine) ObserveFlows(now time.Time, flows []UpdateFlowInput)
 			} else {
 				sess.State = leashStateGrace
 			}
+			sess.AppliedKbps = 0
+		case len(sess.endpoints) == 0:
+			sess.State = leashStateWaiting
 			sess.AppliedKbps = 0
 		case sess.DownBytes >= graceBytes:
 			sess.State = leashStateLeashed
@@ -660,7 +514,7 @@ func (e *updateLeashEngine) ObserveFlows(now time.Time, flows []UpdateFlowInput)
 	hook := e.applyHook
 	e.mu.Unlock()
 
-	verified, detail := e.syncLeashTargets(now, leashedList, cfg.LeashKbps, prevLeashed > 0, reload, false)
+	verified, detail := e.syncLeashTargets(now, leashedList, cfg.LeashKbps, prevLeashed > 0, reload, false, live)
 	e.mu.Lock()
 	if e.cfg != cfg {
 		verified = nil
@@ -670,6 +524,8 @@ func (e *updateLeashEngine) ObserveFlows(now time.Time, flows []UpdateFlowInput)
 		sess := e.sessions[target.SessionKey]
 		if verified[target.SessionKey] && sess != nil && sess.State == leashStateLeashed && !e.pausedSet[target.SessionKey] && !e.bypassedSet[target.SessionKey] {
 			sess.AppliedKbps = cfg.LeashKbps
+			sess.AppliedVerified = true
+			leashedList[i].AppliedVerified = true
 			leashedList[i].AppliedKbps = cfg.LeashKbps
 		}
 	}
@@ -794,7 +650,12 @@ func (e *updateLeashEngine) sortedSessionsLocked() []UpdateLeashSession {
 	out := make([]UpdateLeashSession, 0, len(e.sessions))
 	for _, s := range e.sessions {
 		cp := *s
-		cp.lastFlowTotals = nil
+		cp.fragments = nil
+		if len(e.blockRules) > 0 {
+			if kind, value, ok := normalizeBlockTarget(cp.DstHost); ok {
+				cp.CoveringRules = e.coveringRulesLocked(cp.MAC, kind, value)
+			}
+		}
 		cp.updatedTime = time.Time{}
 		out = append(out, cp)
 	}
@@ -852,6 +713,7 @@ func (e *updateLeashEngine) resetForHotspotOff() {
 	defer e.dpMu.Unlock()
 	e.mu.Lock()
 	hadLeashed := e.leashedCount.Load() > 0
+	e.sampleError = ""
 	e.dpStatus, e.dpError = "pending_sync", ""
 	for skey, sess := range e.sessions {
 		if !e.pausedSet[skey] {
@@ -863,12 +725,18 @@ func (e *updateLeashEngine) resetForHotspotOff() {
 		sess.Paused = true
 		sess.AppliedKbps = 0
 		sess.DownBps = 0
+		sess.RateAvailable = false
+		sess.AppliedVerified = false
+		sess.OwnerVerified = false
+		// 保留持久暂停。上次热点的连接和端点不能用于下一轮打标。
+		sess.endpoints = nil
+		clear(sess.fragments)
 	}
 	e.leashedCount.Store(0)
 	hook := e.applyHook
 	e.mu.Unlock()
 
-	_, detail := e.syncLeashTargets(time.Now(), nil, 0, hadLeashed, true, true)
+	_, detail := e.syncLeashTargets(time.Now(), nil, 0, hadLeashed, true, true, nil)
 	e.mu.Lock()
 	e.finishLeashStatusLocked(false, detail)
 	e.mu.Unlock()
@@ -973,7 +841,7 @@ func (e *updateLeashEngine) saveLeashReceipt(leashed []UpdateLeashSession, pendi
 
 func (e *updateLeashEngine) snapshot(refreshLive bool) map[string]any {
 	if refreshLive {
-		e.ObserveFlows(time.Now(), e.sampleLiveFlows())
+		e.observeSample(time.Now(), e.sampleLiveFlows())
 	} else {
 		e.ObserveFlows(time.Now(), nil)
 	}
@@ -982,28 +850,6 @@ func (e *updateLeashEngine) snapshot(refreshLive bool) map[string]any {
 
 func (e *updateLeashEngine) summary() map[string]any {
 	return e.leashSnapshot(false, true)
-}
-
-func (e *updateLeashEngine) readActivity() (<-chan struct{}, Activity, bool) {
-	if e.activityHook != nil {
-		ch, act := e.activityHook()
-		sim := false
-		if e.simActiveHook != nil {
-			sim = e.simActiveHook()
-		} else if e.srv != nil && e.srv.hncDir != "" {
-			sim = e.srv.simActive()
-		}
-		return ch, act, sim
-	}
-	ch := activityChanged()
-	act := activityNow()
-	sim := false
-	if e.simActiveHook != nil {
-		sim = e.simActiveHook()
-	} else if e.srv != nil && e.srv.hncDir != "" {
-		sim = e.srv.simActive()
-	}
-	return ch, act, sim
 }
 
 func (e *updateLeashEngine) evalNoClientsRelease(now time.Time) (time.Duration, bool) {
@@ -1059,107 +905,66 @@ func (e *updateLeashEngine) runLoop(stop <-chan struct{}) {
 	}
 	wakeCh := e.ensureWakeCh()
 
-	var (
-		tk                *time.Ticker
-		tkCh              <-chan time.Time
-		relTimer          *time.Timer
-		relTimerCh        <-chan time.Time
-		wasActive         bool
-		hotspotOffCleaned bool
-	)
-	stopTicker := func() {
-		if tk != nil {
-			tk.Stop()
-			tk = nil
-			tkCh = nil
-		}
-	}
-	ensureTicker := func(d time.Duration) {
-		if tk == nil {
-			tk = time.NewTicker(d)
-			tkCh = tk.C
-		}
-	}
-	stopRelTimer := func() {
-		if relTimer != nil {
-			if !relTimer.Stop() {
-				select {
-				case <-relTimer.C:
-				default:
-				}
-			}
-			relTimer = nil
-			relTimerCh = nil
-		}
-	}
-	armRelTimer := func(d time.Duration) {
-		stopRelTimer()
-		if d <= 0 {
-			d = time.Millisecond
-		}
-		relTimer = time.NewTimer(d)
-		relTimerCh = relTimer.C
-	}
+	var timers v6PatrolTimers
 	defer func() {
-		stopTicker()
-		stopRelTimer()
+		timers.stop()
 		e.loopMode.Store(int32(v6EngineModeSleeping))
 	}()
 
-	patrolOnce := func(now time.Time) {
-		e.ObserveFlows(now, e.sampleLiveFlows())
-	}
-
+	sampleDue := true
+	var hotspotOffCleaned, releaseDue bool
 	for {
 		actCh, act, simOn := e.readActivity()
 		now := time.Now()
+		off := e.hotspotOff(act, simOn)
+		poll := isV6EngineActive(act, simOn)
+		if !poll {
+			timers.stopTicker()
+		}
 
-		if isV6EngineActive(act, simOn) {
-			hotspotOffCleaned = false
-			stopRelTimer()
-			if !wasActive {
-				patrolOnce(now)
-				wasActive = true
-			}
-			ensureTicker(e.effectivePollInterval())
-			e.loopMode.Store(int32(v6EngineModeActive))
-		} else if !act.HotspotActive {
-			wasActive = false
-			stopTicker()
-			stopRelTimer()
+		switch {
+		case off:
+			sampleDue = true
+			timers.stopRelease()
 			if !hotspotOffCleaned || e.needsHotspotOffCleanup() {
 				e.resetForHotspotOff()
 				hotspotOffCleaned = true
 			}
-			e.loopMode.Store(int32(v6EngineModeSleeping))
-		} else {
-			wasActive = false
-			hotspotOffCleaned = false
-			stopTicker()
-			if rem, pending := e.evalNoClientsRelease(now); pending {
-				armRelTimer(rem)
-				e.loopMode.Store(int32(v6EngineModeReleaseTimer))
-			} else {
-				stopRelTimer()
-				e.loopMode.Store(int32(v6EngineModeSleeping))
+		case poll:
+			if sampleDue {
+				hotspotOffCleaned = false
+				timers.stopRelease()
+				e.observeSample(now, e.sampleLiveFlows())
+				sampleDue = false
 			}
+		default:
+			sampleDue = true
+			hotspotOffCleaned = false
+			if releaseDue {
+				e.ObserveFlows(now, nil)
+			}
+			timers.setRelease(e.evalNoClientsRelease(now))
 		}
 
+		// 接口可能先于活动度关停。清掉旧会话，仍按原周期核对，避免错过快速重开。
+		if poll {
+			timers.ensureTicker(e.effectivePollInterval())
+		}
+		e.loopMode.Store(int32(timers.mode()))
+		releaseDue = false
 		select {
 		case <-stop:
 			return
 		case <-actCh:
 		case <-wakeCh:
+			// 唤醒和时钟都可能与关停同时到达。回到循环开头核对本轮活动状态后再采样。
 			hotspotOffCleaned = false
-			if wasActive {
-				patrolOnce(time.Now())
-			}
-		case tickNow := <-tkCh:
-			patrolOnce(tickNow)
-		case timerNow := <-relTimerCh:
-			relTimer = nil
-			relTimerCh = nil
-			e.ObserveFlows(timerNow, nil)
+			sampleDue = true
+		case <-timers.ticks():
+			sampleDue = true
+		case <-v6TimerChannel(timers.release):
+			timers.release = nil
+			releaseDue = true
 		}
 	}
 }
@@ -1171,7 +976,11 @@ func (e *updateLeashEngine) isHotspotOffReadOnly() bool {
 		return false
 	}
 	_, act, sim := e.readActivity()
-	return act.Known && !act.HotspotActive && !sim
+	return e.hotspotOff(act, sim)
+}
+
+func (e *updateLeashEngine) hotspotOff(act Activity, sim bool) bool {
+	return !sim && (act.Known && !act.HotspotActive || e.srv != nil && hotspotExplicitlyInactive(e.srv.hncDir))
 }
 
 // ReadOnlySnapshot 在 HotspotOff 期间返回零副作用的纯内存只读快照,
@@ -1199,6 +1008,14 @@ func (s *server) apiUpdateLeash(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.requireMutation(func(w http.ResponseWriter, r *http.Request) {
+		afterWrite := func() map[string]any {
+			if isOffReadOnly() {
+				return eng.ReadOnlySnapshot()
+			}
+			resp := eng.snapshot(false)
+			eng.Wake()
+			return resp
+		}
 		var req struct {
 			RepairSHA256 json.RawMessage `json:"repair_sha256"`
 			Action       string          `json:"action"` // "" | "config" | "bypass_once" | "pause_update" | "resume_update"
@@ -1244,13 +1061,7 @@ func (s *server) apiUpdateLeash(w http.ResponseWriter, r *http.Request) {
 				writeJSON(w, code, map[string]any{"ok": false, "error": kind, "detail": err.Error()})
 				return
 			}
-			if isOffReadOnly() {
-				writeJSON(w, http.StatusOK, eng.ReadOnlySnapshot())
-				return
-			}
-			resp := eng.snapshot(false)
-			eng.Wake()
-			writeJSON(w, http.StatusOK, resp)
+			writeJSON(w, http.StatusOK, afterWrite())
 
 		case "bypass_once":
 			mac, _, target, valid := parseLeashSelector(req.MAC, req.DstHost, req.SessionKey, true)
@@ -1302,8 +1113,7 @@ func (s *server) apiUpdateLeash(w http.ResponseWriter, r *http.Request) {
 			matched := 0
 			eng.mu.Lock()
 			for k := range keys {
-				delete(eng.pausedSet, k)
-				if sess := eng.sessions[k]; sess != nil {
+				if sess := eng.sessions[k]; sess != nil && !eng.pausedSet[k] {
 					// 只为可随真实会话过期的键记录一次性放行，避免注入永久豁免。
 					eng.bypassedSet[k] = true
 					matched++
@@ -1311,6 +1121,7 @@ func (s *server) apiUpdateLeash(w http.ResponseWriter, r *http.Request) {
 					sess.Paused = false
 					sess.State = leashStateBypassed
 					sess.AppliedKbps = 0
+					sess.AppliedVerified = false
 				}
 			}
 			eng.mu.Unlock()
@@ -1318,13 +1129,7 @@ func (s *server) apiUpdateLeash(w http.ResponseWriter, r *http.Request) {
 				writeActionResp(w, actionHTTPStatus(cbResp), cbResp)
 				return
 			}
-			var resp map[string]any
-			if isOffReadOnly() {
-				resp = eng.ReadOnlySnapshot()
-			} else {
-				resp = eng.snapshot(false)
-				eng.Wake()
-			}
+			resp := afterWrite()
 			resp["action"] = "bypass_once"
 			resp["bypassed_sessions"] = matched
 			resp["status"], resp["steps"] = cbResp.Status, cbResp.Steps
@@ -1341,58 +1146,22 @@ func (s *server) apiUpdateLeash(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			defer s.actionMu.Unlock()
-			cbResp := s.changeUpdatePause(mac, kind, normVal, pause)
-			if !cbResp.OK && cbResp.stepState("config") != actionStepVerified {
-				writeActionResp(w, actionHTTPStatus(cbResp), cbResp)
-				return
-			}
-			grpHost := canonicalUpdateHostGroup(normVal, normVal)
-			skey := mac + "|" + grpHost
-			now := time.Now()
+			skey := mac + "|" + canonicalUpdateHostGroup(normVal, normVal)
+			var before *UpdateLeashSession
 			eng.mu.Lock()
-			if pause {
-				eng.pausedSet[skey] = true
-				delete(eng.bypassedSet, skey)
-				if sess := eng.sessions[skey]; sess != nil {
-					sess.BypassOnce = false
-					sess.Paused = true
-					sess.State = leashStatePaused
-					sess.AppliedKbps = 0
-				} else {
-					_, vendor := eng.matchUpdateTargetLocked(grpHost, "")
-					eng.sessions[skey] = &UpdateLeashSession{
-						SessionKey:     skey,
-						MAC:            mac,
-						DstHost:        grpHost,
-						VendorLabel:    vendor,
-						State:          leashStatePaused,
-						Paused:         true,
-						FirstSeen:      now.Unix(),
-						UpdatedAt:      now.Unix(),
-						updatedTime:    now,
-						lastFlowTotals: make(map[string]uint64),
-					}
-				}
-			} else {
-				delete(eng.pausedSet, skey)
-				if sess := eng.sessions[skey]; sess != nil {
-					sess.Paused = false
-					if sess.State == leashStatePaused {
-						sess.State = leashStateGrace
-					}
-				}
+			if old := eng.sessions[skey]; old != nil {
+				cp := *old
+				before = &cp
 			}
 			eng.mu.Unlock()
+			cbResp, changed := s.changeUpdatePause(mac, kind, normVal, pause)
 			if !cbResp.OK {
 				writeActionResp(w, actionHTTPStatus(cbResp), cbResp)
 				return
 			}
-			resp := eng.snapshot(false)
-			resp["status"], resp["steps"] = cbResp.Status, cbResp.Steps
-			resp["action"] = act
-			resp["paused"] = pause
-			resp["dst_host"] = normVal
-			eng.Wake()
+			resp := afterWrite()
+			resp["status"], resp["steps"], resp["action"] = cbResp.Status, cbResp.Steps, act
+			eng.pauseReceipt(resp, mac, kind, normVal, changed, before)
 			writeJSON(w, http.StatusOK, resp)
 
 		default:

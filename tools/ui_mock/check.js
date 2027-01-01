@@ -62,11 +62,6 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     // 走界面自带的「减少动态效果」模式, 动画直接到终点, 截图也更稳定(视觉样式不变)
     const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, colorScheme: scheme, reducedMotion: 'reduce', isMobile: true, hasTouch: true, locale: 'zh-CN', timezoneId: 'Asia/Shanghai' });
     // 截图稳定: 关掉自动降级探测(无头浏览器帧率不准, 否则会把液态玻璃自动简化掉)
-    // 预览在未写偏好时默认浅色。明确选择跟随系统，逐屏核对实际渲染的模式。
-    await ctx.addInitScript(() => {
-      localStorage.setItem('hnc6.theme', 'auto');
-      localStorage.setItem('hnc6.lowfx', '0');
-    });
     const page = await ctx.newPage();
     await page.route('**/*', route => route.request().url() === fileUrl
       ? route.fulfill({ path: pageFile, contentType: 'text/html; charset=utf-8' })
@@ -127,7 +122,17 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     };
 
     try {
+      // 在首次浅色冷启动复现 WebView 74 缺少 replaceChildren 的环境。
+      if (scheme === 'light') await page.addInitScript(() => { delete Element.prototype.replaceChildren; });
       await page.goto(fileUrl);
+      if (!await page.evaluate(() => !!window.HNCLab && document.getElementById('lab-list').options.length > 0))
+        problems.push(tag('离线预设列表初始化失败'));
+      // 带 --review-id 的预览有独立偏好键。用页面的存储接口设置跟随系统，再验证首帧和切页。
+      await page.evaluate(() => {
+        LS.set('hnc6.theme', 'auto');
+        LS.set('hnc6.lowfx', '0');
+      });
+      await page.reload();
       // 启动: 演示标记 + 设备列表画出来 + 速率已经有数
       await page.waitForFunction(() => {
         const p = document.getElementById('mode-pill');

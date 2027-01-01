@@ -16,7 +16,7 @@ func limitScriptEnv(t *testing.T) (string, string) {
 	dir := setupNativeTierTestEnv(t, hnc08Iface)
 	hnc08Online(t, dir)
 	hnc08Seed(t, dir, "10", "2")
-	installLimitScriptFixture(t, dir)
+	installLimitScriptFixture(t, dir, 5, 6)
 	return dir, filepath.Join(dir, "run", "script.trace")
 }
 
@@ -322,5 +322,34 @@ func TestLimitScriptMixedTCReceiptsDoNotCommit(t *testing.T) {
 	}
 	if d, u := hnc08Cfg(t, dir); d != "10" || u != "2" {
 		t.Fatalf("lost old rule: %s/%s", d, u)
+	}
+}
+
+// 仅替换 TC 返回值。动作脚本必须在改写配置前核对模式和两个接口代次。
+func TestLimitScriptRejectsInconsistentPortReceipt(t *testing.T) {
+	for _, tc := range []struct{ name, output string }{
+		{"missing", "LIMIT_APPLY_MODE=full"},
+		{"stale-ap", "LIMIT_APPLY_MODE=full\nLIMIT_PORTS=wlan2 15 6"},
+		{"stale-ifb", "LIMIT_APPLY_MODE=full\nLIMIT_PORTS=wlan2 5 16"},
+		{"absent-ifb", "LIMIT_APPLY_MODE=full\nLIMIT_PORTS=wlan2 5 -"},
+		{"duplicate", "LIMIT_APPLY_MODE=full\nLIMIT_PORTS=wlan2 5 6\nLIMIT_PORTS=wlan2 5 6"},
+		{"wrong-mode", "LIMIT_APPLY_MODE=down_only\nLIMIT_PORTS=wlan2 5 6"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, _ := limitScriptEnv(t)
+			setLimitCaps(t, dir, true)
+			body := "[ \"$1\" = set_limit ] || exit 14\nprintf '%s\\n' '" + tc.output + "' LIMIT_VERIFY=verified\n"
+			if err := os.WriteFile(filepath.Join(dir, "bin", "tc_manager.sh"), []byte(body), 0700); err != nil {
+				t.Fatal(err)
+			}
+			r := actionRuleSet(dir, map[string]string{"mac": hnc08MAC, "rate_down": "12mbit", "rate_up": "3mbit"})
+			if r.OK || r.Status != actionStatusPartial || !strings.Contains(r.Detail, "missing or ambiguous readback") {
+				t.Fatalf("未在写入前拒绝错误 TC 回执 %+v", r)
+			}
+			if down, up := hnc08Cfg(t, dir); down != "10" || up != "2" {
+				t.Fatalf("错误回执覆盖旧目标 %s/%s", down, up)
+			}
+			checkLimitScriptTicket(t, dir, true)
+		})
 	}
 }

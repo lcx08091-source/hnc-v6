@@ -1,175 +1,160 @@
-// Package alert · anomaly traffic detection (rc30.7).
-//
-// Compares each MAC's traffic in the CURRENT clock-hour against that same
-// MAC's average across the SAME clock-hour over the last N days.
-//
-// Trigger condition:
-//
-//   current_bytes > baseline_bytes * RatioThreshold
-//     AND
-//   current_bytes > MinBytes
-//
-// The MinBytes floor (default 50 MB) prevents tiny absolute volumes from
-// firing alerts — early-morning idle traffic can easily be 100× last week
-// in ratio but only a few hundred KB, which is noise.
-//
-// Data source: rc30.4 stats.YYYYMMDD.jsonl files written every 15 min by
-// the HistorySampler. Each line:
-//   {"t":1700000000,"mac":"aa:bb:cc:...","app_id":"douyin","tx":...,"rx":...}
-//
-// Read cost: 7 daily files × ~400KB each = ~3 MB worst case. We walk them
-// once per 5-min alert tick, so amortized cost is negligible.
-
+// 按本地时钟比较最近七天的同一小时。旧记录按采样结束时刻，新行按实际事件时间。
 package alert
 
 import (
 	"bufio"
+	"bytes"
+	"encoding/json/v2"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"time"
 
+	"hnc.io/dpid/output"
 	"hnc.io/dpid/runfs"
 	"hnc.io/dpid/tzlocal"
 )
 
 const (
-	// How many days of history to use for the baseline. 7 days = a full
-	// week; covers the weekday/weekend pattern of a typical user.
 	anomalyBaselineDays = 7
+	anomalyCooldown     = 24 * time.Hour
 )
 
-// detectAnomalyTraffic walks the last N days of history JSONL files and
-// emits unknown_device-style alerts for any MAC whose current-hour total
-// exceeds (baseline × ratio) AND a minimum-bytes floor.
-//
-// Returns the number of alerts emitted. Called from alert.Run() under the
-// AnomalyTraffic.Enabled flag.
+// 每个窗口单独记录覆盖。没有有效行的时段不进分母，有其他设备
+// 记录而本设备没有记录的时段才可按本设备用量为零参与平均。
+type trafficWindow struct {
+	from, to time.Time // 左闭右开，样本精度为秒
+	totals   map[string]uint64
+	failed   bool
+	hourly   bool
+}
+
+func trafficHour(start, end time.Time) *trafficWindow {
+	// 样本 t=14:00:00 代表上一批增量，属于 (13:00:00,14:00:00]。
+	return &trafficWindow{
+		from:   start.Add(time.Second),
+		hourly: true,
+		to:     end.Truncate(time.Second).Add(time.Second),
+		totals: make(map[string]uint64),
+	}
+}
+
+func (w *trafficWindow) hasCandidate(floor uint64) bool {
+	if w.failed {
+		return false
+	}
+	for _, total := range w.totals {
+		if total >= floor {
+			return true
+		}
+	}
+	return false
+}
+
+// 冷却区间是 [记录时刻, 记录时刻+24h)。时间戳按秒保存。
+func anomalySince(now time.Time) int64 { return now.Add(-anomalyCooldown).Unix() + 1 }
+
 func detectAnomalyTraffic(cfg Config, uc AlertConfig) (int, error) {
 	an := uc.AnomalyTraffic
 	if !an.Enabled || an.RatioThreshold <= 0 {
 		return 0, nil
 	}
-	// v5.12: 用真实本地时区(Android 上 time.Local 恒为 UTC, 见 tzlocal 包)。
 	now := nowLocal()
-	hour := now.Hour()
-
-	// RC2: HistorySampler now writes to HNCDir/data/dpi_history (moved out of
-	// 32M tmpfs run/). Scan data/dpi_history first and merge/fallback to
-	// HNCDir/run so legacy files and tests writing to <tmp>/run still work.
-	historyDirs := historyDirsForHNC(cfg.HNCDir)
-
-	// Step 1: current-hour totals (MAC → bytes summed across all apps).
-	curHourStart := time.Date(now.Year(), now.Month(), now.Day(), hour, 0, 0, 0, now.Location()).Unix()
-	curHourEnd := now.Unix()
-	current := map[string]uint64{}
-	// v8 修正: stats.YYYYMMDD.jsonl 在整刻写入代表过去 15 分钟增量(t=14:00:00 实属 13:45~14:00),
-	// 故排除左端点 curHourStart(+1), 采用 (curHourStart, curHourEnd] 左开右闭窗口。
-	if err := sumByMACDirs(historyDirs, curHourStart+1, curHourEnd+1, current); err != nil {
-		// Probably "today's file doesn't exist yet". Not fatal —
-		// nothing to compare against, just exit cleanly.
-		return 0, nil
-	}
-	if len(current) == 0 {
-		return 0, nil
-	}
-
-	// Step 2: build baseline for the SAME clock-hour over the last 7 days.
-	// (Skip "today" — we don't want to bias the baseline with the very
-	// observation we're testing.)
-	//
-	// baseline[mac] = average of per-day sums for that mac's same-hour window.
-	validHistoryDays := 0
-	seenAnyHour := map[string]bool{}
-	dayTotals := map[string]uint64{}
-	for offset := 1; offset <= anomalyBaselineDays; offset++ {
-		dayStart := time.Date(now.Year(), now.Month(), now.Day(), hour, 0, 0, 0, now.Location()).
-			AddDate(0, 0, -offset)
-		dayEnd := dayStart.Add(time.Hour)
-		perDay := map[string]uint64{}
-		if err := sumByMACDirs(historyDirs, dayStart.Unix()+1, dayEnd.Unix()+1, perDay); err != nil {
+	start := tzlocal.HourStart(now, now.Hour())
+	prev := start.Add(-time.Second)
+	// 每轮同时复核刚结束的一个本地小时，覆盖跨整点扫描和迟到的采样。
+	// 用日历边界合并回拨的两段同名小时，并跳过不存在的钟点。
+	starts := []time.Time{tzlocal.HourStart(prev, prev.Hour()), start}
+	current := []*trafficWindow{trafficHour(starts[0], start), trafficHour(start, now)}
+	dirs := historyDirsForHNC(cfg.HNCDir)
+	scanErr := readTrafficWindows(dirs, current)
+	var history []*trafficWindow
+	prior := make([][]*trafficWindow, len(current))
+	for i, cur := range current {
+		if !cur.hasCandidate(uint64(an.MinBytes)) {
 			continue
 		}
-		validHistoryDays++
-		for mac, b := range perDay {
-			dayTotals[mac] += b
-			seenAnyHour[mac] = true
-		}
-	}
-	const minBaselineFloor = 4 * 1024 * 1024 // 4 MB 基线下限保底, 防止历史 10KB 心跳造出 5000x 假阳性
-	baseline := map[string]float64{}
-	if validHistoryDays > 0 {
-		for mac, total := range dayTotals {
-			if !seenAnyHour[mac] {
+		at := starts[i]
+		for d := 1; d <= anomalyBaselineDays; d++ {
+			day := tzlocal.DayStart(at, -d)
+			if tzlocal.CivilDate(day, 0) != tzlocal.CivilDate(at, -d) {
 				continue
 			}
-			b := float64(total) / float64(validHistoryDays)
-			if b < minBaselineFloor {
-				b = minBaselineFloor
-			}
-			baseline[mac] = b
+			w := trafficHour(tzlocal.HourStart(day, at.Hour()), tzlocal.HourStart(day, at.Hour()+1))
+			prior[i] = append(prior[i], w)
+			history = append(history, w)
 		}
 	}
-
-	// Step 3: evaluate. To keep the alert log from getting hammered when a
-	// user is genuinely watching Netflix for hours, we use a per-MAC daily
-	// dedup ("kind:anomaly_traffic:<mac>:<YYYYMMDD>") via the existing
-	// loadRecentAlerts machinery — but with a 24h window instead of the
-	// 30min unknown-device cooldown.
-	dayBucketCutoff := now.Unix() - 24*3600
-	recentAlerts := loadRecentAlerts(cfg.AlertsJSONLPath, dayBucketCutoff)
+	if len(history) == 0 {
+		return 0, scanErr
+	}
+	scanErr = errors.Join(scanErr, readTrafficWindows(dirs, history))
+	recent, err := recentMACs(cfg.AlertsJSONLPath, "anomaly_traffic", anomalySince(now))
+	if err != nil {
+		return 0, errors.Join(scanErr, err)
+	}
 	emitted := 0
-	for mac, curBytes := range current {
-		// Need a baseline to compare against. A device that's NEW (no
-		// history at all) won't fire here — that's the unknown_device
-		// detector's job. We only flag established devices.
-		base, ok := baseline[mac]
-		if !ok || base <= 0 {
+	for i, cur := range current {
+		total := map[string]float64{}
+		days := 0
+		for _, w := range prior[i] {
+			if w.failed || len(w.totals) == 0 {
+				continue
+			}
+			days++
+			for mac, b := range w.totals {
+				total[mac] += float64(b)
+			}
+		}
+		if days == 0 {
 			continue
 		}
-		minBytes := uint64(an.MinBytes)
-		if curBytes < minBytes {
-			continue
+		for mac, used := range cur.totals {
+			sum, known := total[mac]
+			if !known || used < uint64(an.MinBytes) || recent[mac] {
+				continue
+			}
+			base := max(sum/float64(days), 4<<20)
+			ratio := float64(used) / base
+			if ratio < an.RatioThreshold {
+				continue
+			}
+			host := lookupHostname(cfg.DevicesJSON, mac)
+			if host == "" {
+				host = mac
+			}
+			at := starts[i]
+			a := Alert{
+				ID:     makeAlertID("anomaly_traffic", mac, at.Unix()),
+				Ts:     now.Unix(),
+				Kind:   "anomaly_traffic",
+				MAC:    mac,
+				Detail: fmt.Sprintf("%s 在 %s 时段使用 %s，是历史同时段基线的 %.1f 倍（近一周有 %d 天记录）", host, at.Format("01-02 15:04"), formatBytes(used), ratio, days),
+				Extra: map[string]interface{}{
+					"current_bytes":  used,
+					"baseline_bytes": uint64(base),
+					"baseline_days":  days,
+					"ratio":          ratio,
+					"hour":           at.Hour(),
+					"hour_start":     at.Unix(),
+				},
+			}
+			if err := appendAlert(cfg.AlertsJSONLPath, a); err != nil {
+				scanErr = errors.Join(scanErr, err)
+				continue
+			}
+			recent[mac] = true
+			emitted++
 		}
-		ratio := float64(curBytes) / base
-		if ratio < an.RatioThreshold {
-			continue
-		}
-		// Per-MAC, per-day dedup.
-		if _, alerted := recentAlerts["anomaly_traffic:"+mac]; alerted {
-			continue
-		}
-
-		// Pull a friendly hostname if hotspotd's devices.json knows one.
-		hostname := lookupHostname(cfg.DevicesJSON, mac)
-		if hostname == "" {
-			hostname = mac
-		}
-		a := Alert{
-			ID:   makeAlertID("anomaly_traffic", mac, now.Unix()),
-			Ts:   now.Unix(),
-			Kind: "anomaly_traffic",
-			MAC:  mac,
-			Detail: fmt.Sprintf("%s 当前小时 %s, 比 7 日同时段均值高 %.1f×",
-				hostname, formatBytes(curBytes), ratio),
-			Extra: map[string]interface{}{
-				"current_bytes":  curBytes,
-				"baseline_bytes": uint64(base),
-				"ratio":          ratio,
-				"hour":           hour,
-			},
-		}
-		if err := appendAlert(cfg.AlertsJSONLPath, a); err != nil {
-			continue
-		}
-		emitted++
 	}
 	if emitted > 0 && !inQuietHours(now, uc.UnknownDevice) {
 		cfg.emit("anomaly")
 	}
-	return emitted, nil
+	return emitted, scanErr
 }
 
 // nowLocal v5.12: 告警侧的"现在", 带真实本地时区。可在测试中替换。
@@ -187,14 +172,13 @@ func dayFileKeys(from, to time.Time) []string {
 	seen := map[string]bool{}
 	var keys []string
 	add := func(start, end time.Time) {
-		d := time.Date(start.Year(), start.Month(), start.Day(), 0, 0, 0, 0, start.Location())
-		for !d.After(end) {
+		last := tzlocal.CivilDate(end, 0)
+		for d := tzlocal.CivilDate(start, 0); !d.After(last); d = d.AddDate(0, 0, 1) {
 			k := d.Format("20060102")
 			if !seen[k] {
 				seen[k] = true
 				keys = append(keys, k)
 			}
-			d = d.AddDate(0, 0, 1)
 		}
 	}
 	add(from, to)
@@ -203,14 +187,6 @@ func dayFileKeys(from, to time.Time) []string {
 	return keys
 }
 
-// sumByMAC walks the history file(s) that overlap [startTs, endTs) and
-// accumulates (tx + rx) by MAC.
-//
-// v5.12: 旧实现按调用方传入的 dayHint 的"本地日期"找文件, 而文件按 UTC 日期
-// 命名 → 东八区本地 0-8 点的窗口读错天(当前小时读不到数据、基线取到别的
-// 时段)。改为按窗口覆盖的本地∪UTC 日期集合找文件(dayFileKeys), 并把窗口
-// 改为左闭右开 —— 旧的两端闭区间会让恰好落在边界秒的行在相邻两个窗口里各算
-// 一次(配额按天分段累加时重复计数)。
 func historyDirsForHNC(hncDir string) []string {
 	return []string{
 		filepath.Join(hncDir, "data", "dpi_history"),
@@ -219,77 +195,128 @@ func historyDirsForHNC(hncDir string) []string {
 }
 
 func sumByMAC(dir string, startTs, endTs int64, out map[string]uint64) error {
-	return sumByMACDirs([]string{dir}, startTs, endTs, out)
+	loc := tzlocal.Location()
+	w := &trafficWindow{from: time.Unix(startTs, 0).In(loc), to: time.Unix(endTs, 0).In(loc), totals: out}
+	return readTrafficWindows([]string{dir}, []*trafficWindow{w})
 }
 
-func sumByMACDirs(dirs []string, startTs, endTs int64, out map[string]uint64) error {
-	if endTs <= startTs || len(dirs) == 0 {
+// 同一文件覆盖相邻小时或跨 UTC 日界时只扫一次。读取失败保留错误，
+// 排除受影响窗口的部分合计，缺失文件则只表示没有来自该文件的记录。
+func readTrafficWindows(dirs []string, windows []*trafficWindow) error {
+	if len(dirs) == 0 {
 		return nil
 	}
-	loc := tzlocal.Location()
-	from := time.Unix(startTs, 0).In(loc)
-	to := time.Unix(endTs-1, 0).In(loc)
-	for _, key := range dayFileKeys(from, to) {
-		fileName := "stats." + key + ".jsonl"
-		var existing []string
-		seenDir := map[string]struct{}{}
-		for _, d := range dirs {
-			if d == "" {
-				continue
-			}
-			cd := filepath.Clean(d)
-			if _, dup := seenDir[cd]; dup {
-				continue
-			}
-			seenDir[cd] = struct{}{}
-			p := filepath.Join(cd, fileName)
-			if _, err := os.Stat(p); err == nil {
-				existing = append(existing, p)
-			}
+	coverage, err := output.ReadHistoryCoverage(dirs[0])
+	if err != nil {
+		for _, w := range windows {
+			w.failed = true
 		}
-		if len(existing) == 0 {
+		return err
+	}
+	byDay := make(map[string][]*trafficWindow)
+	for _, w := range windows {
+		if !w.from.Before(w.to) {
 			continue
 		}
-
-		var dedup map[string]struct{}
-		if len(existing) > 1 {
-			dedup = make(map[string]struct{}, 256)
+		if coverage.Missing(w.from.Unix(), w.to.Unix()-1, w.hourly) {
+			w.failed = true
+			continue
 		}
-		for _, p := range existing {
-			f, err := os.Open(p)
-			if err != nil {
-				continue
-			}
-			sc := bufio.NewScanner(f)
-			sc.Buffer(make([]byte, 0, 8192), 64*1024)
-			for sc.Scan() {
-				line := sc.Bytes()
-				if len(line) < 10 {
-					continue
-				}
-				t := jsonExtractInt(line, `"t":`)
-				if t < startTs || t >= endTs { // v5.12: 左闭右开
-					continue
-				}
-				if dedup != nil {
-					sline := strings.TrimSpace(string(line))
-					if _, dup := dedup[sline]; dup {
-						continue
-					}
-					dedup[sline] = struct{}{}
-				}
-				mac := jsonExtractString(line, `"mac":"`)
-				if mac == "" {
-					continue
-				}
-				tx := jsonExtractUint(line, `"tx":`)
-				rx := jsonExtractUint(line, `"rx":`)
-				out[mac] += tx + rx
-			}
-			_ = f.Close()
+		for _, key := range dayFileKeys(w.from, w.to.Add(-time.Second)) {
+			byDay[key] = append(byDay[key], w)
 		}
 	}
-	return nil
+	var scanErr error
+	for key, group := range byDay {
+		// 与历史接口一致。新目录缺少该日文件时才查旧目录。同一份日文件
+		// 里的两条相同行可以是独立事件，不能按内容压成一条。
+		for _, dir := range dirs {
+			path := filepath.Join(dir, "stats."+key+".jsonl")
+			err := readTrafficFile(path, group)
+			if os.IsNotExist(err) {
+				continue
+			}
+			if err != nil {
+				scanErr = errors.Join(scanErr, fmt.Errorf("流量历史 %s: %w", key, err))
+				if !errors.Is(err, errUncertainTraffic) {
+					for _, w := range group {
+						w.failed = true
+					}
+				}
+			}
+			break
+		}
+	}
+	return scanErr
+}
+
+var errUncertainTraffic = errors.New("流量样本无法核实所属时段")
+
+func readTrafficFile(path string, group []*trafficWindow) error {
+	f, size, err := output.OpenHistorySnapshot(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	src := &io.LimitedReader{R: f, N: size}
+	sc := bufio.NewScanner(src)
+	sc.Buffer(make([]byte, 8192), 64<<10)
+	var uncertain error
+	for sc.Scan() {
+		line := bytes.TrimSpace(sc.Bytes())
+		if len(line) == 0 {
+			continue
+		}
+		var r struct {
+			Ts            int64   `json:"t"`
+			MAC           string  `json:"mac"`
+			TX            *uint64 `json:"tx"`
+			RX            *uint64 `json:"rx"`
+			TimeUncertain bool    `json:"time_uncertain"`
+			EventTime     bool    `json:"event_time"`
+		}
+		if err := json.Unmarshal(line, &r); err != nil {
+			return err
+		}
+		for _, w := range group {
+			at := r.Ts
+			if r.EventTime && w.hourly {
+				// 真实流事件按 [起点, 终点) 归属。旧样本仍按 (起点, 终点]。
+				at++
+			}
+			if at < w.from.Unix() || at >= w.to.Unix() {
+				continue
+			}
+			if r.TimeUncertain {
+				w.failed = true
+				uncertain = errUncertainTraffic
+				break
+			}
+			mac := normalizeMAC(r.MAC)
+			if mac == "" || r.TX == nil && r.RX == nil {
+				return errors.New("无效流量样本")
+			}
+			total := w.totals[mac]
+			for _, part := range []*uint64{r.TX, r.RX} {
+				if part == nil {
+					continue
+				}
+				if *part > ^uint64(0)-total {
+					return errors.New("流量累计溢出")
+				}
+				total += *part
+			}
+			w.totals[mac] = total
+			break
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return err
+	}
+	if src.N != 0 {
+		return io.ErrUnexpectedEOF
+	}
+	return uncertain
 }
 
 // jsonExtractString returns the value of the first occurrence of `key` in
@@ -342,51 +369,6 @@ func jsonExtractString(buf []byte, key string) string {
 			searchFrom++ // skip past closing '"'
 		}
 	}
-}
-
-// jsonExtractInt returns the value of the first occurrence of `key:` (no
-// closing quote, since it's a number). Returns 0 if not present or unparsable.
-func jsonExtractInt(buf []byte, key string) int64 {
-	s := string(buf)
-	i := strings.Index(s, key)
-	if i < 0 {
-		return 0
-	}
-	i += len(key)
-	// Walk forward to the end of the number.
-	j := i
-	for j < len(s) && (s[j] == '-' || (s[j] >= '0' && s[j] <= '9')) {
-		j++
-	}
-	if j == i {
-		return 0
-	}
-	v := int64(0)
-	neg := false
-	for k := i; k < j; k++ {
-		if s[k] == '-' {
-			// L-4 fix: only accept '-' at the very first position of
-			// the number. A '-' anywhere else is invalid — stop parsing.
-			if k == i {
-				neg = true
-				continue
-			}
-			break // invalid character, stop parsing
-		}
-		v = v*10 + int64(s[k]-'0')
-	}
-	if neg {
-		return -v
-	}
-	return v
-}
-
-func jsonExtractUint(buf []byte, key string) uint64 {
-	v := jsonExtractInt(buf, key)
-	if v < 0 {
-		return 0
-	}
-	return uint64(v)
 }
 
 // lookupHostname best-effort reads hotspotd's devices.json and returns the

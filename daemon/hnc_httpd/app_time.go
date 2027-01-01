@@ -27,6 +27,7 @@ package main
 
 import (
 	"encoding/json"
+	"log"
 	"net"
 	"net/http"
 	"os"
@@ -38,6 +39,7 @@ import (
 	"time"
 
 	"hnc.io/dpid/alert"
+	"hnc.io/dpid/output"
 	"hnc.io/dpid/runfs"
 	"hnc.io/dpid/tzlocal"
 )
@@ -85,19 +87,15 @@ var appTimeLastTick time.Time // 受 appUsage.mu 保护
 // appTimeTickSec 本轮代表多少秒(调用方持 appUsage.mu)
 func appTimeTickSec(now time.Time) int {
 	last := appTimeLastTick
+	if !last.IsZero() && now.Unix() <= last.Unix() {
+		return 0
+	}
 	appTimeLastTick = now
-	def := int(appUsageEvery / time.Second)
-	if last.IsZero() || !now.After(last) {
-		return def
+	if last.IsZero() {
+		return int(appUsageEvery / time.Second)
 	}
-	sec := int((now.Sub(last) + time.Second/2) / time.Second)
-	if sec < 1 {
-		sec = 1
-	}
-	if c := appTimeTickCap(); sec > c { // v5.22: 后台 30s 档时上限随之放宽(power_sched.go)
-		sec = c
-	}
-	return sec
+	// 与 appTimeStep 的整秒区间共用端点，逐轮四舍五入会重复或漏掉边界秒。
+	return int(min(now.Unix()-last.Unix(), int64(appTimeTickCap())))
 }
 
 // appTimeActive 本轮字节是否算「在用」(阈值按间隔折算)
@@ -109,38 +107,67 @@ func appTimeActive(bytes uint64, tickSec int) bool {
 	return bytes*per >= uint64(appActiveMinBytes)*uint64(tickSec)
 }
 
-// appTimeStep tick: "mac|app" → 本轮字节; cats: app → 类别。调用方持锁。
+// appTimeStep 按整轮字节和有效秒数判活跃，再把 [now-tickSec, now) 分给
+// 各本地小时。调用方持 appUsage.mu，旧日表在本轮归类和计时全部完成后提交。
 func appTimeStep(d *appUsageDay, tick map[string]uint64, cats map[string]string, now time.Time, tickSec int) {
-	hour := appHourKey(d.Active, now.Hour())
-	ts := now.Unix()
-	for mk, b := range tick {
-		sep := strings.IndexByte(mk, '|')
-		if sep < 0 {
-			continue
+	if tickSec <= 0 || len(tick) == 0 {
+		return
+	}
+	end := now.Truncate(time.Second)
+	for at := end.Add(-time.Duration(tickSec) * time.Second); at.Before(end); {
+		h, minute, second := at.Clock()
+		next := at.Add(time.Duration(3600-minute*60-second) * time.Second)
+		// 夏令时不一定在整点切换，重复的本地小时共用同一个桶。
+		if _, bound := at.ZoneBounds(); bound.After(at) && bound.Before(next) {
+			next = bound
 		}
-		id := mk[sep+1:]
-		if id == appUnknownID || id == appLocalID || id == tunnelAppID || isOrgAppID(id) || appTier(cats[id]) != tierApp { // v5.21: VPN/代理隧道不算应用时长; DPI v2: 「XX系(未细分)」也不算
-			continue
+		if next.After(end) {
+			next = end
 		}
-		if !appTimeActive(b, tickSec) {
-			continue
+		date := at.Format("20060102")
+		day := d
+		if date != d.Date {
+			if d != appUsage.day || !appUsage.pending.belongsTo(d.dir) || appUsage.pending.Date != date {
+				at = next
+				continue
+			}
+			day = appUsage.pending
 		}
-		if d.Active == nil {
-			d.Active = map[string]map[string]uint32{}
+		sec := uint32(next.Sub(at) / time.Second)
+		hour := appHourKey(day.Active, h)
+		ts := next.Unix()
+		if next.Format("20060102") != date {
+			ts-- // 不能把前日的最后活跃时刻记到下一天
 		}
-		if d.Active[hour] == nil {
-			d.Active[hour] = map[string]uint32{}
+		for mk, b := range tick {
+			_, id, ok := strings.Cut(mk, "|")
+			if !ok || id == appUnknownID || id == appLocalID || id == tunnelAppID || isOrgAppID(id) || appTier(cats[id]) != tierApp || !appTimeActive(b, tickSec) {
+				continue
+			}
+			if day.Active == nil {
+				day.Active = map[string]map[string]uint32{}
+			}
+			if day.Active[hour] == nil {
+				day.Active[hour] = map[string]uint32{}
+			}
+			day.Active[hour][mk] += sec
+			if day.Seen == nil {
+				day.Seen = map[string][2]int64{}
+			}
+			v := day.Seen[mk]
+			if v[0] == 0 || ts < v[0] {
+				v[0] = ts
+			}
+			v[1] = max(v[1], ts)
+			day.Seen[mk] = v
+			if day != d {
+				if meta, ok := d.Apps[id]; ok {
+					day.Apps[id] = meta
+				}
+				appUsage.pendingDirty = true
+			}
 		}
-		d.Active[hour][mk] += uint32(tickSec)
-		if d.Seen == nil {
-			d.Seen = map[string][2]int64{}
-		}
-		v, ok := d.Seen[mk]
-		if !ok || v[0] == 0 {
-			v[0] = ts
-		}
-		v[1] = ts
-		d.Seen[mk] = v
+		at = next
 	}
 }
 
@@ -216,28 +243,6 @@ func appUnknownPrune(m map[string]*appUnknownAgg, keep int) {
 	}
 }
 
-// 查询者可能叠加模拟数据，禁止向外暴露可变内存表。
-func copyAppUsageDay(dir, date string) (*appUsageDay, error) {
-	appUsage.mu.Lock()
-	d := currentAppDayLocked(dir, date)
-	if d == nil {
-		appUsage.mu.Unlock()
-		return readAppUsageDay(dir, date)
-	}
-	b, err := marshalAppDay(d)
-	appUsage.mu.Unlock()
-	var snapshot appUsageDay
-	if err != nil || json.Unmarshal(b, &snapshot) != nil {
-		return nil, errAppDay
-	}
-	return &snapshot, nil
-}
-
-func appUsageDayCopy(dir, date string) *appUsageDay {
-	d, _ := copyAppUsageDay(dir, date)
-	return d
-}
-
 // 显式空表是合法拆分。确认有过别名之后，文件丢失不能解释为用户主动拆分。
 func appUsageAliases(dir string) (map[string]string, bool, error) {
 	al, present, err := cachedMACAliases(dir)
@@ -296,23 +301,20 @@ func appTimeUsedToday(dir string, now time.Time) (map[string]int, bool, error) {
 			return nil, false, err
 		}
 	}
+	// 采样已切日，而调用者在午夜前取得的日期没有日表。用 nil 和 true 区分
+	// 这个已确认的换日与同日读回的有效空表，后者仍可能落后于达限回执。
+	if d == nil && rolled {
+		return nil, true, nil
+	}
 	out := map[string]int{}
 	if !sumAppActive(d, out) {
 		return nil, false, errAppDay
 	}
-	return out, d != nil || rolled, nil
+	return out, d != nil, nil
 }
 
-// 同一天的回执只用来保护本设备本应用已展开的目标。部分支持的设备
-// 也可能有有效的 IPv4 规则，仍保留其目标，并继续向界面报告待核实。
-func confirmedAppTime(prev filterSync, l appTimeLimit, now time.Time) bool {
-	return (prev.State == actionStepVerified || prev.State == actionStepPartial) && prev.HadApps && prev.At >= l.Ts &&
-		prev.At >= dayStart(now).Unix() && prev.At < nextLocalMidnight(now).Unix() &&
-		prev.ActiveApps[appEvidenceKey(l.MAC, connBlockSrcAppTime, l.AppID)]
-}
-
-// 当前日表或设备映射文件缺失时，额外检查同日回执。首次运行、
-// 正常跨日及明确保存的空别名表均允许从零开始。
+// 日表缺失，或可读的旧表落后于同日已确认的达限记录，均不能当成新的可用额度。
+// 新日首次记账和用户主动改限、拆分仍可正常从当前值开始。
 func (s *server) appHistoryGap(now time.Time, d *appUsageDay) string {
 	prev := lastFilterSync(s.hncDir, connSyncFile)
 	if !prev.HadApps || len(prev.ActiveApps) == 0 {
@@ -326,22 +328,32 @@ func (s *server) appHistoryGap(now time.Time, d *appUsageDay) string {
 	if !sumAppActive(d, used) {
 		return "invalid_day"
 	}
-	return missingAppSource(x, prev, now, used, d != nil)
+	// 加载新日表的调用者可能已经持有 appUsage.mu，只读别名缓存。
+	al, present, err := cachedMACAliases(s.hncDir)
+	if err != nil && d != nil {
+		return "" // 按设备查询由 resolver 另报归属错误，未识别目的不依赖别名
+	}
+	return missingAppSource(x, prev, now, mergeTimeKeys(al, used), d != nil, al, present)
 }
 
-func missingAppSource(x connSources, prev filterSync, now time.Time, used map[string]int, found bool) string {
+func missingAppSource(x connSources, prev filterSync, now time.Time, used map[string]int, found bool, aliases map[string]string, present bool) string {
 	for _, l := range x.apps.TimeLimits {
-		if !confirmedAppTime(prev, l, now) || used[l.MAC+"|"+l.AppID] >= l.Minutes*60 {
+		if used[l.MAC+"|"+l.AppID] >= l.Minutes*60 || !confirmedAppTime(prev, l, now, aliases, present) {
 			continue
 		}
 		if !found {
 			return "read_failed"
 		}
-		// 热重启后若同一应用的记录仅在其它 MAC 下，缺少合并表不足以证明主动拆分。
-		for k := range used {
-			if strings.HasSuffix(k, "|"+l.AppID) && k != l.MAC+"|"+l.AppID {
-				return "aliases_unavailable"
+		if !present {
+			// 热重启后若同一应用的记录仅在其它 MAC 下，缺少合并表不足以证明主动拆分。
+			for k := range used {
+				if strings.HasSuffix(k, "|"+l.AppID) && k != l.MAC+"|"+l.AppID {
+					return "aliases_unavailable"
+				}
 			}
+		}
+		if prev.TimeBindings != nil || !present && prev.Source == x.digest() {
+			return "invalid_day"
 		}
 	}
 	return ""
@@ -355,14 +367,18 @@ func (s *server) controlTimeUsage(x connSources, prev filterSync, now time.Time)
 	if err != nil {
 		return nil, false
 	}
+	if found && used == nil {
+		return map[string]int{}, true // 已切日，不再以旧日回执重新激活
+	}
 	al, present, err := appUsageAliases(s.hncDir)
 	if err != nil {
 		return nil, false
 	}
-	if (!found || !present) && missingAppSource(x, prev, now, used, found) != "" {
+	used = mergeTimeKeys(al, used)
+	if missingAppSource(x, prev, now, used, found, al, present) != "" {
 		return nil, false
 	}
-	return mergeTimeKeys(al, used), true
+	return used, true
 }
 
 func nextLocalMidnight(now time.Time) time.Time {
@@ -372,13 +388,15 @@ func nextLocalMidnight(now time.Time) time.Time {
 // ─── 规则库(应用 → 域名后缀 / 类别)────────────────────────────────────
 
 type catalogApp struct {
-	ID, Name, Category string
-	Suffixes           []string
+	ID, Name, Category     string
+	Suffixes, ExactDomains []string
 }
 
 type appCatalog struct {
-	apps  map[string]*catalogApp
-	byCat map[string][]string // category → 排好序的 app id
+	domains appDomainOwners
+	preview *output.RulePreview
+	apps    map[string]*catalogApp
+	byCat   map[string][]string // category → 排好序的 app id
 }
 
 var appCatalogCache struct {
@@ -387,155 +405,56 @@ var appCatalogCache struct {
 	cat *appCatalog
 }
 
-type catalogRawRule struct {
-	ID        string   `json:"id"`
-	App       string   `json:"app"`
-	Category  string   `json:"category"`
-	Suffixes  []string `json:"suffixes"`
-	NoAttr    bool     `json:"do_not_attribute_to_app"`
-	NoAttrUsr bool     `json:"do_not_attribute_to_user_app"`
-	Parent    string   `json:"_parent_rule_id"` // v5.27 T1 挂靠, 语义同 dpid rule.go
+// 运行目录已存在但为空时采集器只加载内置规则。开机尚未同步时仍允许从
+// 模块副本读取。交换中断、目录或已启用分包损坏时保留同一实例的上次有效目录。
+func catalogPreview(hncDir string, prev *output.RulePreview) (*output.RulePreview, error) {
+	dir := rpRulesDir(hncDir)
+	release, err := output.ReadRuleDirectory(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	if _, err := os.Lstat(dir); os.IsNotExist(err) {
+		if files := dpiRuleFiles(hncDir); len(files) > 0 {
+			dir = filepath.Dir(files[0])
+		}
+	}
+	if err := backupDirCheck(dir, false); err != nil {
+		return nil, err
+	}
+	return prev.Refresh(dir)
 }
 
+// 与分类器共用分包解析、优先级、挂靠、容量和内置规则补全。
+// 说明性条目不产生匹配器，不能列为可选应用。
 func loadAppCatalog(hncDir string) *appCatalog {
-	files := dpiRuleFiles(hncDir) // 与 dpid 同源(hnc_paths.go)
-	var kb strings.Builder
-	for _, f := range files {
-		if st, err := statusFileInfo(f, 2<<20); err == nil && runfs.ValidRegular(st) {
-			kb.WriteString(f + ":" + strconv.FormatInt(st.ModTime().UnixNano(), 10) + ":" + strconv.FormatInt(st.Size(), 10) + ";")
-		}
-	}
-	key := kb.String()
 	appCatalogCache.mu.Lock()
 	defer appCatalogCache.mu.Unlock()
-	if appCatalogCache.cat != nil && appCatalogCache.key == key {
+	var prev *output.RulePreview
+	if appCatalogCache.key == hncDir && appCatalogCache.cat != nil {
+		prev = appCatalogCache.cat.preview
+	}
+	plan, err := catalogPreview(hncDir, prev)
+	if prev != nil && (err != nil || plan == prev) {
 		return appCatalogCache.cat
 	}
-	c := &appCatalog{apps: map[string]*catalogApp{}, byCat: map[string][]string{}}
-	parentOf := map[string]string{}
-	for _, f := range files {
-		if err := backupDirCheck(filepath.Dir(f), false); err != nil {
-			continue
-		}
-		b, err := runfs.ReadRegular(f, 2<<20)
-		if err != nil {
-			continue
-		}
-		var rules []catalogRawRule
-		var wrap struct {
-			Rules []catalogRawRule `json:"rules"`
-		}
-		if json.Unmarshal(b, &wrap) == nil && len(wrap.Rules) > 0 {
-			rules = wrap.Rules
-		} else {
-			_ = json.Unmarshal(b, &rules)
-		}
-		for _, r := range rules {
-			id := strings.TrimSpace(r.ID)
-			if id == "" {
-				continue
-			}
-			if r.NoAttr || r.NoAttrUsr {
-				delete(c.apps, id) // 后写覆盖: 用户规则把它改成不归属时也要去掉
-				continue
-			}
-			a := &catalogApp{ID: id, Name: strings.TrimSpace(r.App), Category: strings.ToLower(strings.TrimSpace(r.Category))}
-			if a.Name == "" {
-				a.Name = id
-			}
-			seen := map[string]bool{}
-			for _, sfx := range r.Suffixes {
-				sfx = strings.TrimSuffix(strings.TrimPrefix(strings.TrimPrefix(strings.ToLower(strings.TrimSpace(sfx)), "*."), "."), ".")
-				if sfx == "" || seen[sfx] || !domainRe.MatchString(sfx) || len(sfx) > 253 || !strings.Contains(sfx, ".") {
-					continue
-				}
-				seen[sfx] = true
-				a.Suffixes = append(a.Suffixes, sfx)
-			}
-			c.apps[id] = a
-			if p := strings.TrimSpace(r.Parent); p != "" && p != id {
-				parentOf[id] = p
-			} else {
-				delete(parentOf, id) // 后写覆盖: 新的同 id 规则不再挂靠
-			}
-		}
+	if err != nil {
+		plan = output.BuiltinRulePreview()
 	}
-	attachCatalogChildren(c.apps, parentOf)
-	for id, a := range c.apps {
-		c.byCat[a.Category] = append(c.byCat[a.Category], id)
+	c := &appCatalog{preview: plan, apps: map[string]*catalogApp{}, byCat: map[string][]string{}}
+	for _, r := range plan.Active {
+		if !r.AppSignal() {
+			continue
+		}
+		c.apps[r.ID] = &catalogApp{ID: r.ID, Name: r.Name, Category: r.Category, Suffixes: r.Suffixes, ExactDomains: r.ExactDomains}
+		c.byCat[r.Category] = append(c.byCat[r.Category], r.ID)
 	}
 	for k := range c.byCat {
 		sort.Strings(c.byCat[k])
 	}
-	appCatalogCache.key, appCatalogCache.cat = key, c
+	c.domains = compileDomainOwners(c)
+	appCatalogCache.key, appCatalogCache.cat = hncDir, c
 	return c
-}
-
-// attachCatalogChildren 与 dpid 的规则挂靠(src/dpid/output/rule.go attachChildRules)
-// 保持一致: 带 _parent_rule_id 且父应用存在的规则, 后缀并进(链式挂靠的)根应用,
-// 自身不再作为独立应用出现; 父不存在 / 成环 → 保持独立。
-func attachCatalogChildren(apps map[string]*catalogApp, parentOf map[string]string) {
-	if len(parentOf) == 0 {
-		return
-	}
-	rootOf := func(id string) string {
-		cur := id
-		for depth := 0; depth < 8; depth++ {
-			p, ok := parentOf[cur]
-			if !ok {
-				break
-			}
-			if _, exists := apps[p]; !exists {
-				break
-			}
-			if p == id {
-				return "" // 成环
-			}
-			cur = p
-		}
-		if _, still := parentOf[cur]; still {
-			if _, exists := apps[parentOf[cur]]; exists {
-				return "" // 过深(环不经过自己)
-			}
-		}
-		if cur == id {
-			return ""
-		}
-		return cur
-	}
-	ids := make([]string, 0, len(parentOf))
-	for id := range parentOf {
-		if _, ok := apps[id]; ok {
-			ids = append(ids, id)
-		}
-	}
-	sort.Strings(ids)
-	roots := make(map[string]string, len(ids))
-	for _, id := range ids {
-		if r := rootOf(id); r != "" {
-			roots[id] = r
-		}
-	}
-	for _, id := range ids {
-		r, ok := roots[id]
-		if !ok {
-			continue
-		}
-		dst := apps[r]
-		seen := make(map[string]bool, len(dst.Suffixes))
-		for _, s := range dst.Suffixes {
-			seen[s] = true
-		}
-		for _, s := range apps[id].Suffixes {
-			if !seen[s] {
-				seen[s] = true
-				dst.Suffixes = append(dst.Suffixes, s)
-			}
-		}
-	}
-	for id := range roots {
-		delete(apps, id)
-	}
 }
 
 // ─── 配置文件 ──────────────────────────────────────────────────────────
@@ -592,7 +511,19 @@ func saveAppControls(hncDir string, f appControlsFile) error {
 // 结果确定(排序后截断), 否则每 10 秒展开结果都不同会反复重跑脚本。
 func appBlockItems(mac, source, ref, label string, until int64, apps []*catalogApp,
 	match func(appID, category string) bool, names map[string]ipName, ipApps map[string]ipApp, maxDomains int) []connBlock {
-	return appBlockItemsForDir("", mac, source, ref, label, until, apps, match, names, ipApps, maxDomains)
+	owners := appDomainOwners{suffix: map[string]string{}, exact: map[string]string{}}
+	for _, a := range apps {
+		if a == nil {
+			continue
+		}
+		for _, s := range a.Suffixes {
+			owners.suffix[s] = a.ID
+		}
+		for _, s := range a.ExactDomains {
+			owners.exact[s] = a.ID
+		}
+	}
+	return appBlockItemsForDir("", mac, source, ref, label, until, apps, match, names, ipApps, maxDomains, orderedDomains(owners.suffix, owners.exact))
 }
 
 func appBlockDomainAllowed(hncDir, host, ownerAppID string, match func(appID, category string) bool) bool {
@@ -611,52 +542,14 @@ func appBlockDomainAllowed(hncDir, host, ownerAppID string, match func(appID, ca
 }
 
 func appBlockItemsForDir(hncDir, mac, source, ref, label string, until int64, apps []*catalogApp,
-	match func(appID, category string) bool, names map[string]ipName, ipApps map[string]ipApp, maxDomains int) []connBlock {
-	var sfx []string
-	seen := map[string]bool{}
-	for _, a := range apps {
-		if a == nil {
-			continue
-		}
-		for _, s := range a.Suffixes {
-			if !appBlockDomainAllowed(hncDir, s, a.ID, match) {
-				continue
-			}
-			if !seen[s] {
-				seen[s] = true
-				sfx = append(sfx, s)
-			}
-		}
-	}
-	// 先按根域归并剔除已被父域覆盖的冗余子域，再稳定排序截断
-	sort.Slice(sfx, func(i, j int) bool {
-		di, dj := strings.Count(sfx[i], "."), strings.Count(sfx[j], ".")
-		if di != dj {
-			return di < dj
-		}
-		return sfx[i] < sfx[j]
-	})
-	pruned := sfx[:0]
-	for _, s := range sfx {
-		sub := false
-		for _, r := range pruned {
-			if s == r || strings.HasSuffix(s, "."+r) {
-				sub = true
-				break
-			}
-		}
-		if !sub {
-			pruned = append(pruned, s)
-		}
-	}
-	sfx = pruned
-	sort.Strings(sfx)
-	if len(sfx) > maxDomains {
-		sfx = sfx[:maxDomains]
-	}
+	match func(appID, category string) bool, names map[string]ipName, ipApps map[string]ipApp, maxDomains int, owners appDomainOwners) []connBlock {
+	domains := owners.targets(hncDir, apps, match, maxDomains)
 	covered := func(h string) bool {
-		for _, s := range sfx {
-			if h == s || strings.HasSuffix(h, "."+s) {
+		if owner, ok := owners.owner(h); ok && !match(owner, "") {
+			return true
+		}
+		for _, it := range domains {
+			if it.matchesDomain(h, it.Value) {
 				return true
 			}
 		}
@@ -685,13 +578,20 @@ func appBlockItemsForDir(hncDir, mac, source, ref, label string, until int64, ap
 		extra = extra[:appBlockMaxExtraNames]
 	}
 	var ips []string
-	for ip, a := range ipApps {
-		if !dpiOwnerMatches(a.Client, mac, "") || a.ID == "" || !match(a.ID, strings.ToLower(a.Category)) || isPrivateIP(ip) || isNonExpandableBlockIP(ip) || net.ParseIP(ip) == nil {
+	for ip := range ipApps {
+		a := dpiClientApps(mac, "", ip, ipApps)[ip]
+		if a.ID == "" || !match(a.ID, strings.ToLower(a.Category)) || isPrivateIP(ip) || isNonExpandableBlockIP(ip) || net.ParseIP(ip) == nil {
 			continue
 		}
 		if nm, ok := names[ip]; ok {
-			if nm.Name != "" && !appBlockDomainAllowed(hncDir, nm.Name, a.ID, match) {
-				continue
+			if nm.Name != "" {
+				h := strings.TrimSuffix(strings.ToLower(nm.Name), ".")
+				if !appBlockDomainAllowed(hncDir, h, a.ID, match) {
+					continue
+				}
+				if id, known := owners.owner(h); known && !match(id, "") {
+					continue
+				}
 			}
 			if nm.App != "" && !match(nm.App, strings.ToLower(nm.Category)) {
 				continue
@@ -703,15 +603,19 @@ func appBlockItemsForDir(hncDir, mac, source, ref, label string, until int64, ap
 	if len(ips) > appBlockMaxIPs {
 		ips = ips[:appBlockMaxIPs]
 	}
-	out := make([]connBlock, 0, len(sfx)+len(extra)+len(ips))
+	out := make([]connBlock, 0, len(domains)+len(extra)+len(ips))
 	mk := func(kind, v string) connBlock {
 		return connBlock{MAC: mac, Kind: kind, Value: v, Label: label, Source: source, Ref: ref, Until: until}
 	}
-	for _, s := range sfx {
-		out = append(out, mk("domain", s))
+	for _, d := range domains {
+		item := mk("domain", d.Value)
+		item.exact, item.exceptions = d.exact, d.exceptions
+		out = append(out, item)
 	}
 	for _, h := range extra {
-		out = append(out, mk("domain", h))
+		item := mk("domain", h)
+		item.exact = true
+		out = append(out, item)
 	}
 	for _, ip := range ips {
 		out = append(out, mk("ip", net.ParseIP(ip).String()))
@@ -739,14 +643,17 @@ func (s *server) connBlockDerived(now time.Time) []connBlock {
 	if err != nil {
 		return nil
 	}
-	return s.connBlockDerivedFrom(x, now)
+	items, _ := s.connBlockDerivedFrom(x, now)
+	return items
 }
 
 // loadAppCatalogWithUserRules 在不修改 loadAppCatalog 全局缓存副本的前提下(Copy-on-Write),
 // 将 data/dpi_user_rules.json 中未过期的用户纠正规则合并进应用目录(支持 user:xxx 自定义应用与已有应用新增域名后缀)。
 func loadAppCatalogWithUserRules(hncDir string, now time.Time) *appCatalog {
-	base := loadAppCatalog(hncDir)
-	userRules := readDPIUserRules(hncDir)
+	return catalogWithUserRules(loadAppCatalog(hncDir), readDPIUserRules(hncDir), now)
+}
+
+func catalogWithUserRules(base *appCatalog, userRules []dpiUserRule, now time.Time) *appCatalog {
 	if len(userRules) == 0 {
 		return base
 	}
@@ -826,12 +733,15 @@ func loadAppCatalogWithUserRules(hncDir string, now time.Time) *appCatalog {
 	if !changed {
 		return base
 	}
-	return &appCatalog{apps: apps, byCat: byCat}
+	return &appCatalog{preview: base.preview, domains: base.domains, apps: apps, byCat: byCat}
 }
 
 // mergeUserRulesIntoBlockMaps 将 data/dpi_user_rules.json 中未过期的 domain / ip 纠正规则合并入派生封锁所需的反查表与 IP 归属表副本。
 func mergeUserRulesIntoBlockMaps(hncDir string, names map[string]ipName, ipApps map[string]ipApp, now time.Time) (map[string]ipName, map[string]ipApp) {
-	userRules := readDPIUserRules(hncDir)
+	return mergeBlockObservations(readDPIUserRules(hncDir), names, ipApps, now)
+}
+
+func mergeBlockObservations(userRules []dpiUserRule, names map[string]ipName, ipApps map[string]ipApp, now time.Time) (map[string]ipName, map[string]ipApp) {
 	if len(userRules) == 0 {
 		return names, ipApps
 	}
@@ -910,23 +820,31 @@ func mergeUserRulesIntoBlockMaps(hncDir string, names map[string]ipName, ipApps 
 	return outNames, outIPApps
 }
 
-func (s *server) connBlockDerivedFrom(x connSources, now time.Time) []connBlock {
+func (s *server) connBlockDerivedFrom(x connSources, now time.Time) ([]connBlock, error) {
 	ctl := x.apps
 	prev := lastFilterSync(s.hncDir, connSyncFile)
 	used, available := s.controlTimeUsage(x, prev, now)
 	exh := appTimeExhausted(ctl, used)
 	if !available {
+		al, present, _ := cachedMACAliases(s.hncDir)
 		for _, l := range ctl.TimeLimits {
-			if confirmedAppTime(prev, l, now) {
+			if confirmedAppTime(prev, l, now, al, present) {
 				exh[l.MAC+"|"+l.AppID] = 0
 			}
 		}
 	}
 	if len(exh) == 0 && len(ctl.CategoryBlocks) == 0 {
-		return nil
+		return nil, nil
 	}
-	cat := loadAppCatalogWithUserRules(s.hncDir, now)
-	names, ipApps := mergeUserRulesIntoBlockMaps(s.hncDir, s.loadIPNames(), s.loadIPApps(), now)
+	// 目录与反查使用同一份纠正，避免两次读文件之间发生更新。
+	userRules, err := loadDPIUserRules(s.hncDir)
+	if err != nil {
+		return nil, err
+	}
+	cat := catalogWithUserRules(loadAppCatalog(s.hncDir), userRules, now)
+	owners := catalogDomainOwners(cat, userRules, now)
+	names, ipApps := s.currentAppEvidence()
+	names, ipApps = mergeBlockObservations(userRules, names, ipApps, now)
 	var out []connBlock
 	until := nextLocalMidnight(now).Unix()
 	for _, l := range ctl.TimeLimits {
@@ -940,7 +858,7 @@ func (s *server) connBlockDerivedFrom(x connSources, now time.Time) []connBlock 
 		}
 		id := l.AppID
 		out = append(out, appBlockItemsForDir(s.hncDir, l.MAC, connBlockSrcAppTime, id, label, until, apps,
-			func(appID, _ string) bool { return appID == id }, names, ipApps, appBlockMaxDomains)...)
+			func(appID, _ string) bool { return appID == id }, names, ipApps, appBlockMaxDomains, owners)...)
 	}
 	for _, cb := range ctl.CategoryBlocks {
 		var apps []*catalogApp
@@ -954,9 +872,9 @@ func (s *server) connBlockDerivedFrom(x connSources, now time.Time) []connBlock 
 					return a.Category == c
 				}
 				return category == c
-			}, names, ipApps, appCatMaxDomains)...)
+			}, names, ipApps, appCatMaxDomains, owners)...)
 	}
-	return out
+	return out, nil
 }
 
 // connBlocksEffective 用户封锁项 + 派生项, 去掉模拟设备(永不下发 iptables)
@@ -987,12 +905,88 @@ func (s *server) connBlocksForWithDerived(mac string, now time.Time) []connBlock
 
 // ─── 告警 ──────────────────────────────────────────────────────────────
 
+type appTimeAlertState struct {
+	Date string           `json:"date"`
+	Sent map[string]int64 `json:"sent"`
+}
+
 var appTimeAlerts struct {
-	mu     sync.Mutex
-	loaded bool
-	dir    string
-	Date   string           `json:"date"`
-	Sent   map[string]int64 `json:"sent"`
+	mu            sync.Mutex
+	loaded, dirty bool
+	dir           string
+	appTimeAlertState
+}
+
+func appTimeEventID(l appTimeLimit, kind, date string) string {
+	return kind + "_" + strings.ReplaceAll(l.MAC, ":", "") + "_" + l.AppID + "_" + date
+}
+
+// 只记已写入的事件或用户明确关闭的提醒。用尽后不再追发当日预警。
+func markAppTimeAlert(l appTimeLimit, kind string, ts int64) {
+	mark := func(k string) {
+		key := l.MAC + "|" + l.AppID + "|" + k
+		if _, ok := appTimeAlerts.Sent[key]; !ok {
+			appTimeAlerts.Sent[key] = ts
+			appTimeAlerts.dirty = true
+		}
+	}
+	mark(kind)
+	if kind == "app_time_exhausted" {
+		mark("app_time_warn")
+	}
+}
+
+// 日志和去重表分两步写入。进程可能在中间退出，重载时用已落盘的
+// 完整事件编号补表。已读标记独立保存，不能用于判定是否已经发过。
+func loadAppTimeAlerts(cfg alert.Config, date string, limits []appTimeLimit) error {
+	if appTimeAlerts.loaded && appTimeAlerts.dir == cfg.HNCDir && appTimeAlerts.Date == date {
+		return nil
+	}
+	var st appTimeAlertState
+	if b, err := runfs.ReadRegular(appTimeAlertStatePath(cfg.HNCDir), 1<<20); err == nil {
+		if err := json.Unmarshal(b, &st); err != nil {
+			return err
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	if st.Date != date || st.Sent == nil {
+		st = appTimeAlertState{Date: date, Sent: map[string]int64{}}
+	}
+	ids, err := alert.AppTimeAlertIDs(cfg, date)
+	if err != nil {
+		return err
+	}
+	appTimeAlerts.appTimeAlertState = st
+	appTimeAlerts.dir, appTimeAlerts.loaded, appTimeAlerts.dirty = cfg.HNCDir, true, false
+	for _, l := range limits {
+		for _, kind := range []string{"app_time_warn", "app_time_exhausted"} {
+			if ts, ok := ids[appTimeEventID(l, kind, date)]; ok {
+				markAppTimeAlert(l, kind, ts)
+			}
+		}
+	}
+	return nil
+}
+
+// 保存失败保留内存标记和待写状态，无需等下一条新提醒才重试。
+func saveAppTimeAlerts(path string) {
+	if !appTimeAlerts.dirty {
+		return
+	}
+	if st, err := os.Lstat(path); !os.IsNotExist(err) && (err != nil || !runfs.ValidRegular(st)) {
+		log.Printf("应用时长告警去重文件不可写，将重试")
+		return
+	}
+	b, err := json.Marshal(appTimeAlerts.appTimeAlertState)
+	if err == nil {
+		err = writeFileAtomicWithPerm(path, b, 0600)
+	}
+	if err != nil {
+		log.Printf("应用时长告警去重状态保存失败，将重试：%v", err)
+		return
+	}
+	appTimeAlerts.dirty = false
 }
 
 func appTimeAlertStatePath(hncDir string) string {
@@ -1025,29 +1019,17 @@ func (s *server) appTimeEnforce(now time.Time) {
 	if backupDirCheck(filepath.Dir(path), false) != nil {
 		return
 	}
-	if !appTimeAlerts.loaded || appTimeAlerts.dir != s.hncDir {
-		appTimeAlerts.loaded = false
-		appTimeAlerts.Date, appTimeAlerts.Sent = "", nil
-		if b, err := runfs.ReadRegular(path, 1<<20); err == nil {
-			var st struct {
-				Date string           `json:"date"`
-				Sent map[string]int64 `json:"sent"`
-			}
-			if json.Unmarshal(b, &st) != nil {
-				return
-			}
-			appTimeAlerts.Date, appTimeAlerts.Sent = st.Date, st.Sent
-		} else if !os.IsNotExist(err) {
-			return
-		}
-		appTimeAlerts.dir, appTimeAlerts.loaded = s.hncDir, true
-	}
-	if appTimeAlerts.Date != date || appTimeAlerts.Sent == nil {
-		appTimeAlerts.Date, appTimeAlerts.Sent = date, map[string]int64{}
-	}
-	changed := false
 	cfg := alert.NewConfig(s.hncDir)
-	enabled := alert.LoadConfig(cfg.AlertsConfigPath).Enabled
+	if err := loadAppTimeAlerts(cfg, date, ctl.TimeLimits); err != nil {
+		log.Printf("应用时长告警去重状态不可读，将重试：%v", err)
+		return
+	}
+	defer saveAppTimeAlerts(path)
+	uc, _, err := alert.ReadConfig(cfg.AlertsConfigPath)
+	if err != nil {
+		log.Printf("告警配置不可读，暂缓应用时长提醒：%v", err)
+		return
+	}
 	for _, l := range ctl.TimeLimits {
 		if l.Minutes <= 0 {
 			continue
@@ -1067,15 +1049,8 @@ func (s *server) appTimeEnforce(now time.Time) {
 		if _, sent := appTimeAlerts.Sent[sk]; sent {
 			continue
 		}
-		markSent := func() {
-			if kind == "app_time_exhausted" {
-				appTimeAlerts.Sent[l.MAC+"|"+l.AppID+"|app_time_warn"] = now.Unix()
-			}
-			appTimeAlerts.Sent[sk] = now.Unix()
-			changed = true
-		}
-		if !enabled {
-			markSent()
+		if !uc.Enabled {
+			markAppTimeAlert(l, kind, now.Unix())
 			continue
 		}
 		name := l.AppID
@@ -1087,7 +1062,7 @@ func (s *server) appTimeEnforce(now time.Time) {
 			detail = "「" + name + "」今天已用 " + strconv.Itoa(u/60) + " 分钟, 还剩约 " + strconv.Itoa((lim-u+59)/60) + " 分钟达到上限"
 		}
 		a := alert.Alert{
-			ID:     kind + "_" + strings.ReplaceAll(l.MAC, ":", "") + "_" + l.AppID + "_" + date,
+			ID:     appTimeEventID(l, kind, date),
 			Ts:     now.Unix(),
 			Kind:   kind,
 			MAC:    l.MAC,
@@ -1095,15 +1070,11 @@ func (s *server) appTimeEnforce(now time.Time) {
 			Extra: map[string]interface{}{"app_id": l.AppID, "app_name": name, "minutes": l.Minutes,
 				"used_sec": u, "until": nextLocalMidnight(now).Unix()},
 		}
-		if alert.Append(cfg.AlertsJSONLPath, a) == nil {
-			markSent()
+		if err := alert.Append(cfg.AlertsJSONLPath, a); err != nil {
+			log.Printf("应用时长告警写入失败，将重试：%v", err)
+			continue
 		}
-	}
-	if changed {
-		b, _ := json.Marshal(map[string]interface{}{"date": appTimeAlerts.Date, "sent": appTimeAlerts.Sent})
-		if st, err := os.Lstat(path); os.IsNotExist(err) || err == nil && runfs.ValidRegular(st) {
-			_ = writeFileAtomicWithPerm(path, b, 0600)
-		}
+		markAppTimeAlert(l, kind, now.Unix())
 	}
 }
 
@@ -1351,7 +1322,11 @@ func (s *server) appControlsView(now time.Time) (map[string]map[string]interface
 		}
 		return should && current && matched
 	}
-	cat := loadAppCatalogWithUserRules(s.hncDir, now)
+	userRules, err := loadDPIUserRules(s.hncDir)
+	if err != nil {
+		current, pending = false, true
+	}
+	cat := catalogWithUserRules(loadAppCatalog(s.hncDir), userRules, now)
 	used, usageOK := s.controlTimeUsage(x, prev, now)
 	if !usageOK {
 		pending = true
@@ -1423,12 +1398,13 @@ func (s *server) apiAppTime(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid mac"})
 		return
 	}
-	hist := appHistoryStatus{byMAC: mac != ""}
+	hist := appHistoryStatus{byMAC: mac != "", samples: make([]appDaySample, 0, days)}
 	resolve := hist.resolver(s.hncDir)
 	if mac != "" {
 		mac = resolve(mac)
+		hist.selected = mac
 	}
-	now := time.Now()
+	now, pending := clockReportAt(s.hncDir, time.Now())
 	type acc struct {
 		sec         uint64
 		first, last int64
@@ -1442,15 +1418,12 @@ func (s *server) apiAppTime(w http.ResponseWriter, r *http.Request) {
 	simSec := map[string]uint64{} // 模拟设备贡献的秒数(sim_merge.go)
 	for i := days - 1; i >= 0; i-- {
 		date := tzlocal.CivilDate(now, -i).Format("20060102")
-		d := hist.day(s, date, now)
+		d, sample := hist.day(s, date, now)
 		if d == nil {
 			continue
 		}
 		if since == "" {
 			since = date
-		}
-		for id, m := range d.Apps {
-			meta[id] = m
 		}
 		for h, cells := range d.Active {
 			hi, err := strconv.Atoi(h)
@@ -1463,11 +1436,13 @@ func (s *server) apiAppTime(w http.ResponseWriter, r *http.Request) {
 					continue
 				}
 				id := mk[sep+1:]
+				d.useLabel(meta, id, isSimMAC(mk[:sep]))
 				a := byApp[id]
 				if a == nil {
 					a = &acc{}
 					byApp[id] = a
 				}
+				sample.add(sec != 0)
 				a.sec += uint64(sec)
 				if isSimMAC(mk[:sep]) {
 					simSec[id] += uint64(sec)
@@ -1540,8 +1515,9 @@ func (s *server) apiAppTime(w http.ResponseWriter, r *http.Request) {
 	resp := map[string]interface{}{
 		"ok": true, "days": days, "mac": mac, "since": since,
 		"total_active_sec": total, "apps": apps, "by_hour": hours,
-		"categories":      cats,
-		"threshold_bytes": appActiveMinBytes, "tick_sec": int(appUsageEvery / time.Second),
+		"informational_rule_ids": cat.preview.InformationalIDs,
+		"categories":             cats,
+		"threshold_bytes":        appActiveMinBytes, "tick_sec": int(appUsageEvery / time.Second),
 	}
 	if len(simSec) > 0 {
 		resp["sim_included"] = true
@@ -1556,26 +1532,34 @@ func (s *server) apiAppTime(w http.ResponseWriter, r *http.Request) {
 		resp["app_time_limits"], resp["category_blocks"] = c["app_time_limits"], c["category_blocks"]
 	}
 	hist.report(resp)
+	if pending {
+		resp["clock_pending"] = true
+	}
 	writeJSON(w, http.StatusOK, resp)
 }
 
 // GET /api/dpi_unknown?days=1
 func (s *server) apiDPIUnknown(w http.ResponseWriter, r *http.Request) {
 	days := parseDaysParam(r)
-	now := time.Now()
+	now, pending := clockReportAt(s.hncDir, time.Now())
 	var hist appHistoryStatus
 	agg := map[string]*appUnknownAgg{}
 	var total, tunnelTotal, inferredTotal, orgTotal uint64
+	var simIncluded, unknownGap bool
 	for i := days - 1; i >= 0; i-- {
 		date := tzlocal.CivilDate(now, -i).Format("20060102")
-		d := hist.day(s, date, now)
+		d, _ := hist.day(s, date, now)
 		if d == nil {
 			continue
 		}
+		unknownGap = unknownGap || d.unknownGap
 		for _, cells := range d.Hours { // 总量按字节账算(聚合表有条数上限, 尾部被裁掉的也算进来)
 			for mk, v := range cells {
 				if strings.HasSuffix(mk, "|"+appUnknownID) {
 					total += v[0] + v[1]
+					// 合计包含榜外和混合去向的字节，不能靠前 100 条纯模拟去向判定。
+					mac, _, _ := strings.Cut(mk, "|")
+					simIncluded = simIncluded || (v[0] != 0 || v[1] != 0) && isSimMAC(mac)
 				} else if strings.HasSuffix(mk, "|"+tunnelAppID) {
 					tunnelTotal += v[0] + v[1]
 				} else if sep := strings.IndexByte(mk, '|'); sep >= 0 && isOrgAppID(mk[sep+1:]) {
@@ -1624,7 +1608,6 @@ func (s *server) apiDPIUnknown(w http.ResponseWriter, r *http.Request) {
 		keys = keys[:100]
 	}
 	items := make([]map[string]interface{}, 0, len(keys))
-	simIncluded := false
 	for _, k := range keys {
 		a := agg[k]
 		kind := "domain"
@@ -1642,9 +1625,8 @@ func (s *server) apiDPIUnknown(w http.ResponseWriter, r *http.Request) {
 				it["owner"] = o.JSON()
 			}
 		}
-		if simOnlyMACs(macs) { // 只来自模拟设备的目的(sim_merge.go 造的)
+		if len(macs) > 0 && countSimMACs(macs) == len(macs) { // 只来自模拟设备的目的(sim_merge.go 造的)
 			it["sim"] = true
-			simIncluded = true
 		}
 		items = append(items, it)
 	}
@@ -1657,6 +1639,12 @@ func (s *server) apiDPIUnknown(w http.ResponseWriter, r *http.Request) {
 	if simIncluded {
 		resp["sim_included"] = true
 	}
+	if unknownGap && hist.reason == "" && len(hist.losses) == 0 {
+		hist.reason = "unknown_destinations_incomplete"
+	}
 	hist.report(resp)
+	if pending {
+		resp["clock_pending"] = true
+	}
 	writeJSON(w, http.StatusOK, resp)
 }

@@ -1,8 +1,8 @@
 #!/bin/sh
 # v5.11: 新版 WebUI (webroot/index.html, "HNC WebUI v6") 的静态回归测试。
 #   - 内联 JS 与 webroot/js/*.js 都能被 node 解析
-#   - 前端用到的每个 /api/action 动作名, 后端 dispatchAction 都有对应 case
-#   - 前端请求的每个 /api/* 路径, 后端 server.go 都注册了路由
+#   - 前端用到的每个 /api/action 动作名, 后端 dispatchActionAt 都有对应 case
+#   - 前端请求的每个 /api/* 路径, 在后端实际启动的 ServeMux 都有对应注册
 #   - 旧版已知 bug 不回归: 保存热点配置保留独立自启开关 / 配对链接用 ?prefill= /
 #     curl 取 HTTP 状态码 / 告警拉黑走网关保护
 # v5.22: 页面拆成 index.html + css/*.css + js/*.js —— 内容类检查对三者拼接后的
@@ -11,7 +11,6 @@
 set -u
 ROOT="${HNC_TEST_ROOT:-$(cd "$(dirname "${HNC_TEST_FILE:-$0}")/../.." && pwd)}"
 HTML="$ROOT/webroot/index.html"
-ACTION_GO="$ROOT/daemon/hnc_httpd/action.go"
 SERVER_GO="$ROOT/daemon/hnc_httpd/server.go"
 fail=0
 ok() { echo "[OK] $1"; }
@@ -49,7 +48,8 @@ for f in "$ROOT"/webroot/css/*.css "$ROOT"/webroot/js/*.js; do
 done
 [ -z "$extra" ] && ok "no orphan css/js under webroot" || bad "css/js not referenced by index.html:$extra"
 
-if command -v node >/dev/null 2>&1; then
+_node=${_hnc_node:-$(command -v node 2>/dev/null)}
+if [ -n "$_node" ]; then
   # 1. 全量独立 .js 语法校验: 含 webroot/js/*.js、webroot/hyalite.js、webroot/js/vendor/hyalite.js 及 tools/ui_mock/fake_api.js
   js_err=""
   js_cnt=0
@@ -57,7 +57,7 @@ if command -v node >/dev/null 2>&1; then
     [ -f "$jsf" ] || continue
     js_cnt=$((js_cnt + 1))
     rel_js="${jsf#"$ROOT"/}"
-    node --check "$jsf" 2>/dev/null || js_err="$js_err $rel_js"
+    "$_node" --check "$jsf" 2>/dev/null || js_err="$js_err $rel_js"
   done
   if [ "$js_cnt" -gt 0 ] && [ -z "$js_err" ]; then
     ok "all $js_cnt standalone .js files parse (webroot + vendor/hyalite + tools/ui_mock)"
@@ -76,7 +76,7 @@ if command -v node >/dev/null 2>&1; then
   for hf in "$ROOT"/webroot/*.html "$ROOT"/daemon/hnc_httpd/web/*.html; do
     [ -f "$hf" ] || continue
     rel_hf="${hf#"$ROOT"/}"
-    _blk_list=$(node -e '
+    _blk_list=$("$_node" -e '
       const fs = require("fs");
       const path = require("path");
       const htmlPath = process.argv[1];
@@ -111,7 +111,7 @@ if command -v node >/dev/null 2>&1; then
       while IFS="$(printf '\t')" read -r _bidx _bfile; do
         [ -n "$_bfile" ] && [ -f "$_bfile" ] || continue
         inline_total=$((inline_total + 1))
-        if ! node --check "$_bfile" 2>/dev/null; then
+        if ! "$_node" --check "$_bfile" 2>/dev/null; then
           html_err="$html_err ${rel_hf}#script${_bidx}"
         fi
       done <<EOF_BLKS
@@ -129,28 +129,25 @@ else
   echo "[SKIP] node not found"
 fi
 
-# 动作名对齐
-missing=""
-for a in $(grep -oE "api\.action\('[a-z_]+'" "$SRC" | sed "s/.*('//; s/'//" | sort -u) \
-         $(grep -oE "\? '(candidate_promote|candidate_reject)'" "$SRC" | grep -oE "[a-z_]+" | sort -u); do
-  grep -q "case \"$a\"" "$ACTION_GO" || grep -qE "case .*\"$a\"" "$ACTION_GO" || missing="$missing $a"
-done
-[ -z "$missing" ] && ok "all frontend actions exist in dispatchAction" || bad "actions missing in backend:$missing"
-
-# 路由对齐
-missing=""
-for p in $(grep -oE "api\.(get|getSafe|post)\(./api/[a-z_/]+" "$SRC" | sed "s/.*(.//" | grep -v "/$" | sort -u); do
-  grep -q "\"$p\"" "$SERVER_GO" || missing="$missing $p"
-done
-for p in $(grep -oE "api\.post\('/api/self/' \+ path" "$SRC" >/dev/null && echo /api/self/toggle /api/self/auto_expand/toggle /api/self/auto_promote/toggle); do
-  grep -q "\"$p\"" "$SERVER_GO" || missing="$missing $p"
-done
-[ -z "$missing" ] && ok "all frontend API paths are registered" || bad "routes missing in backend:$missing"
+# 从 JS 语法树追踪参数，核对后端分派和实际路由。go test 没有匹配项时也会退出 0，
+# 因此还要核对目标用例确实执行并通过。
+_go=${_hnc_go:-$(command -v go 2>/dev/null)}
+if [ -z "$_go" ] || [ -z "$_node" ]; then
+  bad "检查页面动作和请求路径需要宿主 Go 和 Node"
+elif (cd "$ROOT/daemon/hnc_httpd" && HNC_WEBUI_NODE="$_node" "$_go" test -count=1 -v -run '^TestWebUIRegisteredAPIs$' .) > "$SRC.api" 2>&1 &&
+     grep -q '^--- PASS: TestWebUIRegisteredAPIs (' "$SRC.api"; then
+  cat "$SRC.api"
+  ok "页面动作与请求路径均有对应的分派和注册"
+else
+  cat "$SRC.api"
+  bad "页面动作或请求路径检查失败"
+fi
+rm -f "$SRC.api"
 
 # 旧版 bug 不回归
 # 后端未传 autostart 即保留旧值。回填网页缓存的旧开关会覆盖其他客户端已保存的修改。
-if command -v node >/dev/null 2>&1; then
-  node "$ROOT/test/js/hnc_fixes_ui.js" "$ROOT" hotspot-autostart-isolation &&
+if [ -n "$_node" ]; then
+  "$_node" "$ROOT/test/js/hnc_fixes_ui.js" "$ROOT" hotspot-autostart-isolation &&
     ok "hotspot_save preserves concurrent autostart changes and toggles independently" || bad "hotspot_save changed unrelated fields"
 else
   grep -q "case 'hs-auto': saveSetting(el, 'hotspot_save', { autostart: String(on) }" "$SRC" &&

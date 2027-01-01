@@ -24,7 +24,9 @@ func (s *server) lockFilterWrite(w http.ResponseWriter, r *http.Request, allowRo
 
 // 每个目标只在配置中出现一次。暂停更新只能撤销本模块实际创建的条目，
 // 不凭域名分组、用户可编辑的 label 或曾经暂停过的会话认领规则。
-func isLeashBlock(it connBlock) bool { return it.Owner == ownerLeash }
+func isLeashBlock(it connBlock) bool {
+	return it.Owner == ownerLeash && it.Source == "" && it.OwnerID == ""
+}
 
 // session_key 和单列设备、主机同时出现时必须指向同一会话。
 // 不把非法 MAC 归一成空字符串后匹配全部设备，也不接受全热点占位 MAC。
@@ -59,13 +61,14 @@ func parseLeashSelector(rawMAC, rawHost, rawKey string, partial bool) (mac, kind
 	return
 }
 
-func (s *server) changeUpdatePause(mac, kind, value string, pause bool) actionResp {
+func (s *server) changeUpdatePause(mac, kind, value string, pause bool) (actionResp, []string) {
 	item, r := newConnItem(mac, kind, value, "UpdateLeash 暂停更新", pause)
 	if !r.OK {
-		return r
+		return r, nil
 	}
 	item.Owner = ownerLeash
-	return s.editConnBlocks(func(f *connBlockFile) actionResp {
+	changed := []string{}
+	result := s.editConnBlocks(func(f *connBlockFile) actionResp {
 		if !pause {
 			// 会话列表展示规范化主机名。按该主机恢复时也要找到原先暂停的具体子域名。
 			// 具体子域名请求不能扩大到其余兄弟项。
@@ -78,7 +81,13 @@ func (s *server) changeUpdatePause(mac, kind, value string, pause bool) actionRe
 					return filterRejected("conflict", "同组存在其他来源或目标的封锁，已保留原规则")
 				}
 			}
-			f.Items = slices.DeleteFunc(f.Items, sameGroup)
+			f.Items = slices.DeleteFunc(f.Items, func(cur connBlock) bool {
+				if !sameGroup(cur) {
+					return false
+				}
+				changed = append(changed, cur.Value)
+				return true
+			})
 			return actionResp{OK: true}
 		}
 		for _, cur := range f.Items {
@@ -90,9 +99,13 @@ func (s *server) changeUpdatePause(mac, kind, value string, pause bool) actionRe
 			}
 			return actionResp{OK: true}
 		}
-		_, result := f.add(item)
+		added, result := f.add(item)
+		if added {
+			changed = append(changed, item.Value)
+		}
 		return result
 	})
+	return result, changed
 }
 
 type leakFilterBatch struct {

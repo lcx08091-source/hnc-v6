@@ -41,19 +41,7 @@ var (
 // appQosTier 识别类别 → 档位。
 func appQosTier(category string) int { return dataplan.AppQoSTier(category) }
 
-// boolish rules.json 里的布尔可能是 true / "true"。
-func boolish(v interface{}) bool {
-	switch x := v.(type) {
-	case bool:
-		return x
-	case string:
-		s := strings.ToLower(strings.TrimSpace(x))
-		return s == "true" || s == "1" || s == "on"
-	case float64:
-		return x != 0
-	}
-	return false
-}
+func boolish(v any) bool { return appQosFlagIs(v, true) }
 
 func intish(v interface{}) int {
 	switch x := v.(type) {
@@ -86,6 +74,17 @@ func decodeAppQosRules(raw []byte) *appQosRules {
 	for _, row := range r.Devices {
 		if row == nil {
 			return nil
+		}
+		if v, exists := row["app_qos"]; exists {
+			on, known := dataplan.AppQoSFlag(v)
+			if !known {
+				return nil
+			}
+			if sqm, present := row["sqm_enabled"]; present && on {
+				if _, known := dataplan.AppQoSFlag(sqm); !known {
+					return nil
+				}
+			}
 		}
 	}
 	return r
@@ -204,7 +203,7 @@ func (r *appQosRules) plan(devs map[string]map[string]any, iface string, now int
 // 调度与空计划收尾必须依据同一组证据。
 func appQosNeedsCleanup(runPath string) (bool, error) {
 	pending := false
-	for _, name := range []string{"app_qos.state", "app_qos.pending", "app_qos.sig", "app_qos.ip6"} {
+	for _, name := range []string{"app_qos.state", "app_qos.pending", "app_qos.bindings", "app_qos.sig", "app_qos.ip6"} {
 		st, err := os.Lstat(filepath.Join(runPath, name))
 		if os.IsNotExist(err) {
 			continue
@@ -222,20 +221,8 @@ func appQosNeedsCleanup(runPath string) (bool, error) {
 
 // 下发空计划会撤回所有已建队列。兼容旧版开关，同时区分未配置和损坏值。
 func appQosFlagIs(raw any, on bool) bool {
-	switch v := raw.(type) {
-	case bool:
-		return v == on
-	case float64:
-		return on && v == 1 || !on && v == 0
-	case string:
-		switch strings.ToLower(strings.TrimSpace(v)) {
-		case "true", "on", "yes", "1":
-			return on
-		case "false", "off", "no", "0":
-			return !on
-		}
-	}
-	return false
+	value, known := dataplan.AppQoSFlag(raw)
+	return known && value == on
 }
 
 // DelayActive 识别弱网占用。仅在准备清空整表时，另核实目标能按
@@ -326,6 +313,31 @@ func appQosTick(iface string) error {
 		// 则保留原计划并由应用调度器重试，不阻止上面的显式关闭。
 		if devErr != nil && (source != nil || !os.IsNotExist(devErr)) {
 			return fmt.Errorf("read QoS devices: %w", devErr)
+		}
+		profile, err := dataplan.ReadAppQoSProfile(appQosRunDir, iface)
+		if err != nil {
+			return err
+		}
+		if profile.Targets[0].Index != 0 {
+			// 多口未明确绑定的旧地址不能同时发布到两个出口。
+			if len(profile.Targets) > 1 {
+				for mac, device := range devs {
+					if bound, _ := device["iface"].(string); bound == "" {
+						delete(devs, mac)
+					}
+				}
+			}
+			var sections strings.Builder
+			hasLocalIP = false
+			for _, target := range profile.Targets {
+				part, _, hasIP := r.plan(devs, target.Iface, now, current)
+				_, rows, _ := strings.Cut(part, "\n")
+				sections.WriteString(target.Header())
+				sections.WriteString(rows)
+				hasLocalIP = hasLocalIP || hasIP
+			}
+			sections.WriteString(profile.Weights())
+			plan = sections.String()
 		}
 		// 设备表缺失或过期且没有可核实的本地地址时，生成纯槽位计划。
 		// 不能混入旧会话的 epoch 或任何远端 IP，脚本只核对配置并撤回地址。

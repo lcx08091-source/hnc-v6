@@ -8,14 +8,14 @@
 # 在时钟不可信时应跳过, 否则会写出 1970 的日期、或被跑到未来的时钟把历史/规则当过期删掉。
 #
 # 规则与 httpd 一致:
-#   可信 = 时间戳在 MIN_TS 与 MAX_TS 之间（含端点），且不早于高水位减 600 秒
+#   可信 = 时间戳在 MIN_TS 与 MAX_TS 之间（含端点），且不早于高水位减 600 秒，跨日还须核验开机时间对
 #   高水位 = 各写入器在时钟可信时记下的最晚时间(单行 unix 秒; Go/shell 共用)
 #   跳变 = 相邻两次调用之间 墙钟间隔 与 /proc/uptime 间隔 相差 > 600s
 #
 # 用法(source 后调用函数, 或直接当命令):
 #   . "$HNC_DIR/bin/hnc_clock.sh"
 #   hnc_clock_sane [now]        → rc 0 可信 / 1 不可信
-#   hnc_clock_note [now]        → 每 300 秒最多推进一次，1 表示不可信，2 表示写入或加锁失败
+#   hnc_clock_note [now]        → 同日每 300 秒最多推进一次，可信新日首拍立即提交，1 表示不可信，2 表示写入或加锁失败
 #   hnc_clock_jump <name> [now] → rc 0 = 刚发生跳变(stdout 输出偏差秒数) / 1 = 无跳变;
 #                                  状态记在 run/clock.<name>，参数或读写错误返回 2
 #   sh hnc_clock.sh sane|note|jump <name>|status
@@ -89,21 +89,118 @@ hnc_clock_hwm() {
     _hnc_clock_seconds "$v" && printf '%s\n' "$v"
 }
 
+# Android 9 的 Toybox 可能成功解析 @秒数，却输出 UTC 日历及偏移后的秒值。
+# 每种写法都要验证秒数原样返回。首选命令正确时不再调用第二次。
+_hnc_clock_day() {
+    local stamp method
+    for method in epoch format; do
+        if [ "$method" = epoch ]; then
+            stamp=$(date -d "@$1" '+%Y%m%d:%s' 2>/dev/null) || continue
+        else
+            stamp=$(date -D '%s' -d "$1" '+%Y%m%d:%s' 2>/dev/null) || continue
+        fi
+        case "$stamp" in
+            [1-9][0-9][0-9][0-9][01][0-9][0-3][0-9]:"$1")
+                printf '%s\n' "${stamp%:*}"
+                return ;;
+        esac
+    done
+    return 1
+}
+
+# 与 clockhwm.Anchor 共用一行“墙钟秒 开机秒 boot_id”。先按同一开机的
+# 经过时间推演今日，跨日不能套用 600 秒容差。换代或升级没有时间对时，
+# 由 HTTP 服务观察稳定时间并发布新基准，脚本不得自行推测关机时长。
+_hnc_clock_forward() {
+    local now=$1 hwm=$2 root="${HNC_DIR:-/data/local/hnc}" f line='' pw pu id boot='-' up skew day expected known
+    _hc_forward_pending=
+    _hc_keep_sample=
+    up=$(hnc_clock_uptime) && _hnc_clock_seconds "$up" && [ "$up" -le "$now" ] || return 1
+    if ! IFS= read -r boot 2>/dev/null < /proc/sys/kernel/random/boot_id ||
+        [ "${#boot}" -ne 36 ]; then boot=-; fi
+    case "$boot" in *[!0-9a-fA-F-]*) boot=- ;; esac
+    _hc_pair="$now $up $boot"
+    f="$root/data/clock_anchor"
+    _hnc_clock_regular "$f" || return 1
+    if [ -e "$f" ]; then
+        line=$(_hnc_clock_line < "$f") && [ -n "$line" ] || return 1
+    elif [ -f "$root/run/clock.stats_sample" ]; then
+        # 缺少 flock 时不能向 data 提交。保留同一开机最后一次可信采样的证据。
+        f="$root/run/clock.stats_sample"
+        _hnc_clock_dir_ok "$root/run" && _hnc_clock_regular "$f" || return 1
+        line=$(_hnc_clock_line < "$f") || return 1
+        line="$line $boot"
+    fi
+    skew=$((now-hwm))
+    if [ -n "$line" ]; then
+        pw=${line%% *}
+        pu=${line#* }
+        id=${pu#* }
+        pu=${pu%% *}
+        [ "$line" = "$pw $pu $id" ] && _hnc_clock_wall "$pw" &&
+            _hnc_clock_seconds "$pu" && [ "$pu" -le "$pw" ] || return 1
+        case "$id" in *[!0-9a-fA-F-]*) return 1 ;; esac
+        [ "$id" = - ] || [ "${#id}" -eq 36 ] || return 1
+        if [ "$id" = "$boot" ] && [ "$up" -ge "$pu" ]; then
+            skew=$(((now-up)-(pw-pu)))
+        elif [ "$pw" -gt "$hwm" ]; then
+            skew=$((now-pw))
+        fi
+        # 提前数分钟或刚重启的样本可以推进同日水位，不能重新定义午夜。
+        if [ "$skew" -gt 0 ]; then
+            _hc_pair=$line
+            if [ "$f" = "$root/run/clock.stats_sample" ]; then _hc_keep_sample=1; fi
+        fi
+        # 在当前时区核验已确认的日期，向西换区仍按同一时区比较。
+        known=$hwm
+        if [ "$pw" -gt "$known" ]; then known=$pw; fi
+        if [ "$now" -lt "$known" ] && [ "$skew" -lt 0 ]; then
+            if [ "$skew" -gt "$((now-known))" ]; then known=$((now-skew)); fi
+            day=$(_hnc_clock_day "$now") && expected=$(_hnc_clock_day "$known") &&
+                [ "$day" = "$expected" ] || return 1
+        fi
+    elif [ "$hwm" -lt "$HNC_CLOCK_MIN_TS" ]; then
+        return 0
+    fi
+    [ "$skew" -gt 0 ] || return 0
+    if [ "$skew" -le "$HNC_CLOCK_JUMP" ] || [ -z "$line" ]; then
+        day=$(_hnc_clock_day "$now") && expected=$(_hnc_clock_day "$((now-skew))") &&
+            [ "$day" = "$expected" ] && return 0
+    fi
+    _hc_forward_pending=$skew
+    return 1
+}
+
 hnc_clock_sane() {
     local now="${1:-}" hwm
     [ -n "$now" ] || now=$(hnc_clock_now) || return 1
     _hnc_clock_wall "$now" && hwm=$(hnc_clock_hwm) &&
-        [ "$now" -ge "$((hwm - HNC_CLOCK_TOLERANCE))" ]
+        [ "$now" -ge "$((hwm - HNC_CLOCK_TOLERANCE))" ] && _hnc_clock_forward "$now" "$hwm"
+}
+
+# 同一日按五分钟节流。新日首次提交后即使进程重启，也不能把已归档的日期重新打开。
+_hnc_clock_due() {
+    local day prev
+    [ "$1" -ge "$(($2 + HNC_CLOCK_PERSIST_EVERY))" ] && return 0
+    [ "$1" -gt "$2" ] && day=$(_hnc_clock_day "$1") && prev=$(_hnc_clock_day "$2") &&
+        [ "$day" != "$prev" ]
 }
 
 # 与 HTTP 服务在 data 目录上互斥。只在到达落盘间隔后尝试加锁，
 # 加锁后重读，避免覆盖刚由其他写入器推进的高水位。
 _hnc_clock_publish() {
-    local hwm
+    local hwm pair
     flock -n -x 9 9>&9 || return 2
     [ /proc/self/fd/9 -ef "$1" ] && hwm=$(hnc_clock_hwm) || return 2
-    [ "$2" -ge "$((hwm - HNC_CLOCK_TOLERANCE))" ] || return 1
-    [ "$2" -ge "$((hwm + HNC_CLOCK_PERSIST_EVERY))" ] || return 0
+    [ "$2" -ge "$((hwm - HNC_CLOCK_TOLERANCE))" ] && _hnc_clock_forward "$2" "$hwm" || return 1
+    _hnc_clock_due "$2" "$hwm" || return 0
+    pair=$(mktemp "$1/clock_anchor.tmp.XXXXXX") || return 2
+    if ! { printf '%s\n' "$_hc_pair" > "$pair" && _hnc_clock_regular "$1/clock_anchor" &&
+        mv -f "$pair" "$1/clock_anchor" && [ ! -e "$pair" ] &&
+        _hnc_clock_regular "$1/clock_anchor" && [ "$(_hnc_clock_line < "$1/clock_anchor")" = "$_hc_pair" ]; }; then
+        rm -f "$pair"
+        return 2
+    fi
     mv -f "$3" "$1/clock_hwm" && [ ! -e "$3" ] &&
         hwm=$(hnc_clock_hwm) && [ "$hwm" = "$2" ] || return 2
 }
@@ -112,8 +209,8 @@ hnc_clock_note() {
     local now="${1:-}" dir="${HNC_DIR:-/data/local/hnc}/data" hwm tmp rc=2
     [ -n "$now" ] || now=$(hnc_clock_now) || return 1
     _hnc_clock_wall "$now" && hwm=$(hnc_clock_hwm) || return 1
-    [ "$now" -ge "$((hwm - HNC_CLOCK_TOLERANCE))" ] || return 1
-    [ "$now" -ge "$((hwm + HNC_CLOCK_PERSIST_EVERY))" ] || return 0
+    [ "$now" -ge "$((hwm - HNC_CLOCK_TOLERANCE))" ] && _hnc_clock_forward "$now" "$hwm" || return 1
+    _hnc_clock_due "$now" "$hwm" || return 0
     # 缺少 flock 时交给 HTTP 服务推进，不能无锁覆盖。
     command -v flock >/dev/null 2>&1 || return 2
     [ -d "$dir" ] || mkdir -p "$dir" || return 2
@@ -170,8 +267,7 @@ case "${0##*/}" in
                 now=$(hnc_clock_now) || exit 2
                 hwm=$(hnc_clock_hwm) || hwm=invalid
                 s=0
-                if _hnc_clock_wall "$now" && [ "$hwm" != invalid ] &&
-                    [ "$now" -ge "$((hwm - HNC_CLOCK_TOLERANCE))" ]; then s=1; fi
+                if hnc_clock_sane "$now"; then s=1; fi
                 echo "now=$now sane=$s high_water=$hwm min_ts=$HNC_CLOCK_MIN_TS"
                 exit 0 ;;
             *) echo "Usage: $0 {sane [now]|note [now]|jump <name> [now]|status}" >&2; exit 2 ;;

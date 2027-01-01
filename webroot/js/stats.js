@@ -34,24 +34,45 @@ function calSimLine(r, sm) {
 }
 
 /* ═════════════════════ 分析页 · 流量统计(原版统计页) ═════════════════════ */
-var RANGE_T = { today: '今日 24 小时', week: '近 7 天', month: '近 30 天' };
+var RANGE_T = { today: '今日分时', week: '近 7 天', month: '近 30 天' };
 /* 统计基于可见的 iptables 计数器。应用用量读取 /api/app_usage 的连接表字节。 */
-function loadStats(range) {
+function loadStats(range, batch) {
   var current = statsReads[range], day = today();
   if (current && current.day === day && current.gen === api.writeGen) return current.promise;
   current = statsReads[range] = { day: day, gen: api.writeGen };
-  var status = S.statsStatus || (S.statsStatus = {});
+  var status = S.statsStatus || (S.statsStatus = {}), info = S.statsInfo || (S.statsInfo = {});
   status[range] = 'loading';
+  info[range] = null;
   statsErrors[range] = '';
   S.stats[range] = null;
-  current.promise = api.get('/api/stats', { source: 'legacy', range: range }, { timeout: 12000 }).then(function (r) {
+  function single() { return api.get('/api/stats', { source: 'legacy', range: range }, { timeout: 12000 }); }
+  var read = batch ? batch.then(function (r) {
+    if (statsReads[range] !== current || day !== today() || range === 'today') return r;
+    if (r && r.included !== undefined) {
+      var extra = r.included && r.included[range];
+      if (extra && extra.available !== false && extra.range !== range) throw new Error('热点流量统计窗口不匹配');
+      return extra;
+    }
+    // 旧后端忽略 include。只补读缺少的窗口，断连或切后台后不再追加请求。
+    if (!r || (r.range && r.range !== 'today') || !Array.isArray(r.buckets) || document.hidden ||
+        current.day !== today() || current.gen !== api.writeGen) return null;
+    return single();
+  }) : single();
+  current.promise = read.then(function (r) {
     if (statsReads[range] !== current) return;
+    if (day !== today() || current.gen !== api.writeGen) throw new Error('状态已变化，请重新读取统计');
     if (!r || r.ok === false || r.available === false ||
         (r.data_status != null && ['ok', 'empty', 'partial'].indexOf(r.data_status) < 0)) throw new Error('热点流量统计不可用');
+    var total = 0;
     if ((r.range && r.range !== range) || !Array.isArray(r.buckets) || !r.buckets.every(function (b) {
-      return b && (b.sampled === false || ((b.sampled === undefined || b.sampled === true) &&
-        Number.isFinite(b.rx) && b.rx >= 0 && Number.isFinite(b.tx) && b.tx >= 0));
+      if (b && b.sampled === false) return true;
+      if (!b || (b.sampled !== undefined && b.sampled !== true) || !Number.isSafeInteger(b.rx) || b.rx < 0 ||
+          !Number.isSafeInteger(b.tx) || b.tx < 0) return false;
+      total += b.rx + b.tx;
+      return Number.isSafeInteger(total);
     })) throw new Error('热点流量统计不完整');
+    info[range] = { pending: r.clock_pending === true, gap: r.counter_unverified === true,
+      end: typeof r.window_end === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(r.window_end) ? r.window_end : '' };
     status[range] = r.data_status || 'ok';
     // 无采样的时段保留横轴位置，不能贡献总量或参与昨日比较。旧后端没有 sampled。
     S.stats[range] = r.data_status === 'empty' ? [] : r.buckets.map(function (b) {
@@ -68,9 +89,17 @@ function loadStats(range) {
   });
   return current.promise;
 }
+// 版式变化或换日重读会重建卡片。只有原卡槽、原配置未变时才接回尚未保存的套餐值。
+function restorePlanDraft(draft) {
+  draft.forEach(function (input) {
+    var next = document.getElementById(input.id);
+    if (next && next !== input && next.defaultValue === input.defaultValue && !next.hasAttribute('data-dirty')) {
+      next.value = input.value;
+      markDirtyInput(next);
+    }
+  });
+}
 function renderStats(anim1) {
-  // The plan editor moves inside a disclosure in Focus. Restore only the
-  // current SIM and only if its server base is identical in the new view.
   var old = $('#aseg-body');
   var switching = old && old.classList.contains('focus-data') !== focusLayout();
   var draft = switching ? $$('.pu-sim-editor input[data-dirty="1"]', old) : [];
@@ -87,13 +116,7 @@ function renderStats(anim1) {
     if (slot && slot !== exportFold) slot.replaceWith(exportFold);
   }
   placeSegs(p);
-  draft.forEach(function (input) {
-    var next = document.getElementById(input.id);
-    if (next && next !== input && next.defaultValue === input.defaultValue) {
-      next.value = input.value;
-      markDirtyInput(next);
-    }
-  });
+  restorePlanDraft(draft);
   if (anim1) stagger($('.wrap', p));
   // 启动预绘、主题和屏幕尺寸变化都可能走到这里。只重画已有结果，
   // 数据读取由进入分析页或切换子页的入口负责。
@@ -105,16 +128,19 @@ function renderStats(anim1) {
 }
 /* ═══ 本机 / 热点流量(按 SIM 卡、计费周期) ═══ */
 var PU_C = { cell: 'var(--blue)', wifi: 'var(--cyan)', hotspot: 'var(--orange)', local: 'var(--green)' };
+function phoneClockPending(c) {
+  return !!(c && c.r && c.r.sources && c.r.sources.clock_pending);
+}
 function loadPhoneUsage(period, force) {
   var cache = S.pu, c = cache[period], dk = new Date().toDateString();
-  if (puRead && puRead.cache === cache && puRead.period === period) return puRead.promise;
-  if (c && !c.err && !force && c.dk === dk && Date.now() - c.at < 60000) {
+  if (puRead && puRead.cache === cache && puRead.period === period && puRead.dk === dk) return puRead.promise;
+  if (c && !c.err && !force && !phoneClockPending(c) && c.dk === dk && Date.now() >= c.at && Date.now() - c.at < 60000) {
     puRead = null;
     return Promise.resolve(c);
   }
-  var slot = puRead = { cache: cache, period: period };
+  var slot = puRead = { cache: cache, period: period, dk: dk };
   slot.promise = api.get('/api/phone_usage', { period: period }, { timeout: 10000 }).then(function (r) {
-    if (puRead !== slot || S.pu !== cache) return;
+    if (puRead !== slot || S.pu !== cache || dk !== new Date().toDateString()) return;
     var cfg = r && r.config;
     if (!cfg || r.ok === false || (r.period && r.period !== period) ||
         !Number.isInteger(cfg.billing_day) || cfg.billing_day < 1 || cfg.billing_day > 28 ||
@@ -125,7 +151,7 @@ function loadPhoneUsage(period, force) {
     S.puCfg = cfg;
     cache[period] = { at: Date.now(), dk: dk, r: r };
   }).catch(function (e) {
-    if (puRead !== slot || S.pu !== cache) return;
+    if (puRead !== slot || S.pu !== cache || dk !== new Date().toDateString()) return;
     S.puCfg = null;
     S.pu = {};
     S.pu[period] = { err: e && e.status === 404 ? '当前后端还没有本机流量统计（需要新版 hnc_httpd）' : errText(e) };
@@ -161,7 +187,7 @@ function md(ts, minusOneDay) {
 // cancellation, arrows, Home/End and screen-reader scrubbing on the same index.
 // The description also points to visible readings because some Chromium
 // WebViews expose only the numeric index as the accessible range value.
-function focusTimeline(rows) {
+function focusTimeline(rows, clockPending) {
   if (!rows.length) return '<div class="note">这段时间还没有流量明细</div>';
   var peak = rows.reduce(function (best, x, i) { return x.t > rows[best].t ? i : best; }, 0);
   var n = rows.length, high = rows[peak].t;
@@ -173,45 +199,50 @@ function focusTimeline(rows) {
     selected = n - 1;
     while (selected > 0 && !(rows[selected].t > 0)) selected--;
   }
-  var labels = [], columns = [];
+  var columns = [];
   if (!(high > 0)) return '<div class="note">这段时间没有记录到流量增量</div>';
   function series(v, tone) {
     return v > 0 ? '<i style="height:' + (100 * v / high).toFixed(2) + '%;background:' + tone + '"></i>' : '';
   }
   var hourly = S.puPeriod === 'today';
-  var period = { today: '今天', cycle: '本计费周期', '7d': '近七天', '30d': '近三十天' }[S.puPeriod] || '';
-  function desc(x) {
-    var date = hourly ? x.l : x.l.replace(/^(\d+)-(\d+)$/, '$1 月 $2 日');
-    return date + '，合计 ' + bytes(x.t) + '，其中本机蜂窝约 ' + bytes(x.cl) +
-      '，本机 Wi-Fi 约 ' + bytes(x.wl) + '，热点 ' + bytes(x.hh);
-  }
+  var period = clockPending ? '上次可信日期对应的' : { today: '今天', cycle: '本计费周期', '7d': '近七天', '30d': '近三十天' }[S.puPeriod] || '';
   rows.forEach(function (x, i) {
     columns.push('<span class="fd-col' + (i === selected ? ' on' : '') + '" data-label="' + esc(x.l) +
-      '" data-caption="' + esc(x.l + ' · ' + bytes(x.t)) + '" data-detail="' + esc(desc(x)) +
-      '" data-cell="' + bytes(x.cl) + '" data-wifi="' + bytes(x.wl) + '" data-shared="' + bytes(x.hh) + '">' +
-      series(x.cl, 'var(--fd-cell)') + series(x.wl, 'var(--fd-wifi)') + series(x.hh, 'var(--fd-hotspot)') + '</span>');
+      '" data-caption="' + esc(x.l + ' · ' + bytes(x.t)) + '" data-detail="' + esc(puIntervalText(x)) +
+      '" data-cell="' + puCardBytes(x.cl) + '" data-wifi="' + puCardBytes(x.wl) + '" data-shared="' + bytes(x.hh) +
+      '"' + (x.split ? '' : ' data-local="' + puCardBytes(x.local) + '"') + '>' +
+      (x.split ? series(x.cl, 'var(--fd-cell)') + series(x.wl, 'var(--fd-wifi)') : series(x.local, PU_C.local)) +
+      series(x.hh, 'var(--fd-hotspot)') + '</span>');
   });
-  // Four aligned ticks leave space for multi-byte dates even at 320 px.
-  var ticks = Math.min(n, 4);
-  for (var k = 0; k < ticks; k++) {
-    var i = Math.round(k * (n - 1) / Math.max(1, ticks - 1));
-    labels.push('<span style="grid-column:' + (i + 1) + '">' + esc(rows[i].l) + '</span>');
-  }
   var x = rows[selected];
   return '<section class="fd-timeline" style="--samples:' + n + '" data-period="' + esc(S.puPeriod) + '">' +
     '<div class="fd-plot-title"><span class="fd-picked num" id="fd-selected">' + esc(rows[selected].l) + ' · ' + bytes(rows[selected].t) + '</span>' +
       '<span>峰值 ' + bytes(high) + '</span></div>' +
     '<div class="fd-plot">' + columns.join('') +
       '<input class="fd-scrub" type="range" min="0" max="' + (n - 1) + '" step="1" value="' + selected +
-        '" aria-describedby="fd-selected fd-legend" aria-valuetext="' + esc(desc(x)) + '" aria-label="' + period + '流量，按' + (hourly ? '小时' : '日期') + '查看明细"></div>' +
-    '<div class="fd-axis" aria-hidden="true">' + labels.join('') + '</div>' +
-    '<div class="fd-key" id="fd-legend"><span>本机蜂窝 <b class="num">' + bytes(x.cl) + '</b></span>' +
-      '<span>本机 Wi-Fi <b class="num">' + bytes(x.wl) + '</b></span>' +
+        '" aria-describedby="fd-selected fd-legend" aria-valuetext="' + esc(puIntervalText(x)) + '" aria-label="' + period + '流量，按' + (hourly ? '小时' : '日期') + '查看明细"></div>' +
+    '<div class="fd-axis" aria-hidden="true">' + timeTicks(n, function (i) { return rows[i].l; }) + '</div>' +
+    '<div class="fd-key" id="fd-legend"><span' + (x.split ? '' : ' hidden') + '>本机蜂窝 <b class="num">' + puCardBytes(x.cl) + '</b></span>' +
+      '<span' + (x.split ? '' : ' hidden') + '>本机 Wi-Fi <b class="num">' + puCardBytes(x.wl) + '</b></span>' +
+      '<span class="fd-local"' + (x.split ? ' hidden' : '') + '>本机合计 <b class="num">' + puCardBytes(x.local) + '</b></span>' +
       '<span>热点 <b class="num">' + bytes(x.hh) + '</b></span></div></section>';
+}
+
+function puIntervalText(x) {
+  var date = S.puPeriod === 'today' ? x.l : x.l.replace(/^(\d+)-(\d+)$/, '$1 月 $2 日');
+  var local = x.split ? '本机蜂窝约 ' + bytes(x.cl) + '，本机 Wi-Fi 约 ' + bytes(x.wl) : '本机合计 ' + puCardBytes(x.local);
+  return date + '，合计 ' + bytes(x.t) + '，其中' + local + '，热点 ' + bytes(x.hh);
 }
 
 function puByteCount(n) { return Number.isSafeInteger(n) && n >= 0 ? n : null; }
 function puCardBytes(n) { return puByteCount(n) == null ? '—' : bytes(n); }
+
+// 卡片与编辑器使用同一配置精度。旧回包缺少配置或字节数不符时，以计费字节为准。
+function puPlanLabel(plan, configured) {
+  if (plan < 1073741824) return bytes(plan);
+  var matches = Number.isFinite(configured) && Math.round(configured * 1073741824) === plan;
+  return (matches ? configured : trim0(gb(plan).toFixed(2))) + ' GB';
+}
 
 // 与 puAlertDecision 对齐。used_pct 已舍入到一位小数，不能据此判定提醒或超额。
 function puPlanProgress(sm, warn) {
@@ -239,13 +270,13 @@ function focusUsageOverview(totals, rows, plans, sections) {
   var plan = [], alarms = [];
   plans.forEach(function (p) {
     if (!p.label) return;
-    var text = '卡' + p.slot + ' ' + p.label;
+    var text = (sections.simulation ? '模拟预览 · ' : '') + '卡' + p.slot + ' ' + p.label;
     plan.push(text);
     if (p.near || p.full) alarms.push(esc(text) + (p.full ? ' 已达套餐上限' : ' 接近套餐上限'));
   });
   var summary = '<div class="fd-total fd-usage-total"><div class="num">' + selected[0] + ' <span>' + selected[1] + '</span></div>' +
     '<div class="fd-total-label">蜂窝与 Wi-Fi 合计</div></div>' +
-    focusTimeline(rows) +
+    sections.simulation + focusTimeline(rows, sections.clockPending) +
     '<div class="fd-breakdown">' +
       '<button type="button" class="press" data-stats-host-jump="traffic" aria-label="本机约 ' + bytes(phone) + '，查看本机应用流量排行">' +
         '<span>本机估算' + pct(phone) + ico('right') + '</span><b class="num">' + bytes(phone) + '</b></button>' +
@@ -267,7 +298,9 @@ function puBodyParts() {
   var cycEnd = r.cycle_end_inclusive ? md(r.cycle_end_inclusive) : (r.cycle_end_date ? md(r.cycle_end_date, true) : (r.cycle_end ? md(num(r.cycle_end) - 1) : ''));
   var sinceRaw = r.since_date || (S.puPeriod !== 'today' && Array.isArray(r.by_day) && r.by_day[0] && r.by_day[0].date) || r.since;
   var focused = focusLayout();
-  var cycle = '<div class="pu-cyc">' + (cycStart ? '计费周期 ' + cycStart + ' – ' + cycEnd + ' · 每月 ' + num(r.billing_day || cfg.billing_day, 1) + ' 号起算' : '') + (S.puPeriod !== 'cycle' && sinceRaw ? ' · 当前查看 ' + md(sinceRaw) + ' 起' : '') + '</div>';
+  var simulation = r.sim_included === true ? '<div class="note">模拟预览 · 所选时段已计入模拟热点流量 ' +
+    puCardBytes(r.sim_hotspot && r.sim_hotspot.total) + '。模拟量不计入真实账单和套餐告警。</div>' : '';
+  var cycle = '<div class="pu-cyc">' + (cycStart ? '计费周期 ' + cycStart + ' – ' + cycEnd + ' · 每月 ' + num(r.billing_day || cfg.billing_day, 1) + ' 号起算' : '') + (r.billing_timezone ? ' · 计费时区 ' + esc(r.billing_timezone) : '') + (S.puPeriod !== 'cycle' && sinceRaw ? ' · 当前查看 ' + md(sinceRaw) + ' 起' : '') + '</div>';
   var calibration = calHtml(r);
   var rawMaxSlots = num(r.max_slots || r.modem_count || (r.sources && (r.sources.max_slots || r.sources.modem_count)));
   var maxSlots = rawMaxSlots > 0 ? rawMaxSlots : 2;
@@ -281,11 +314,12 @@ function puBodyParts() {
     var slotN = num(sm.slot);
     var carrierStr = String(sm.carrier || '').trim();
     var customStr = String(sm.custom_name || '').trim();
-    var lab = '卡' + slotN;
+    var lab = (simulation ? '模拟预览 · ' : '') + '卡' + slotN;
     if (carrierStr && customStr && customStr !== carrierStr) lab += ' · ' + carrierStr + '（' + customStr + '）';
     else if (carrierStr || customStr) lab += ' · ' + (carrierStr || customStr);
     var p = plans[i], plan = p.plan, used = p.used;
-    var planGB = num(slotN === 1 ? cfg.plan_sim1_gb : cfg.plan_sim2_gb, plan ? gb(plan) : 0);
+    var configured = cfg['plan_sim' + slotN + '_gb'];
+    var planGB = num(configured, plan ? gb(plan) : 0);
     var canEdit = slotN === 1 || slotN === 2;
     var editing = canEdit && S.puEditSlot === slotN;
     var ancVal = slotN === 1 ? cfg.anchor_sim1_gb : cfg.anchor_sim2_gb;
@@ -300,7 +334,7 @@ function puBodyParts() {
           '<label class="field">卡' + slotN + ' 套餐上限<span class="box"><input type="number" min="0" max="100000" step="any" inputmode="decimal" id="pu-in-plan-' + slotN + '" value="' + (planGB || '') + '" placeholder="填 0 为不限"><span class="u">GB</span></span></label>' +
           '<label class="field">每月计费日<span class="box"><input type="number" min="1" max="28" inputmode="numeric" id="pu-in-bd-' + slotN + '" value="' + num(cfg.billing_day, 1) + '"><span class="u">号</span></span></label>' +
         '</div>' +
-        '<label class="field">运营商掌厅当前已用校准（可选，解决免流包或半途装机误差）<span class="box"><input type="number" min="0" max="100000" step="any" inputmode="decimal" id="pu-in-anc-' + slotN + '" value="' + (ancVal != null && isFinite(Number(ancVal)) && Number(ancVal) >= 0 ? String(num(ancVal)) : '') + '" placeholder="留空则按网卡/系统自动统计"><span class="u">GB</span></span></label>' +
+        '<label class="field">运营商掌厅当前已用校准（可选，解决免流包或半途装机误差）<span class="box"><input type="number" min="0" max="100000" step="any" inputmode="decimal" id="pu-in-anc-' + slotN + '" value="' + (ancVal != null && isFinite(Number(ancVal)) && Number(ancVal) >= 0 ? String(num(ancVal)) : '') + '" placeholder="留空自动统计"><span class="u">GB</span></span></label>' +
         '<div class="btns"><button type="button" class="btn sec press" data-act="pu-sim-edit" data-slot="0">取消</button><button type="button" class="btn pri press" data-act="pu-inline-save" data-slot="' + slotN + '">保存卡' + slotN + ' 设置</button></div>' +
       '</div>'
     ) : '';
@@ -310,12 +344,12 @@ function puBodyParts() {
     } else if (plan === 0) {
       usage = '<div class="note">本期已用 ' + bytes(used) + ' · 点上方「+ 设套餐」一键配置套餐容量与免流校准</div>';
     } else {
-      var detail = used === plan ? '已达套餐上限' : p.full ? '已超出套餐 ' + bytes(used - plan) : '剩余 ' + bytes(plan - used);
+      var detail = used === plan ? '已达套餐上限' : p.full ? '已超出套餐 ' + bytes(used - plan) : (r.sources && r.sources.history_incomplete ? '按现有记录剩余 ' : '剩余 ') + bytes(plan - used);
       usage = '<div class="pbar' + (p.full ? ' over' : p.near ? ' warn' : '') + '"><i style="width:' + p.width + '%"></i></div>' +
         '<div class="note' + (p.full ? ' err' : p.near ? ' warn' : '') + '">本期已用 ' + esc(p.label) + ' · ' + detail + '</div>';
     }
-    return '<div class="pu-sim"><div class="h"><span class="n">' + ico('sim') + ' ' + esc(lab) + (sm.is_default_data ? '<span class="badge b-acc">上网卡</span>' : '') + editBtn + '</span><span class="v num">' + puCardBytes(used) +
-      (plan ? '<span style="color:var(--text-3);font-weight:500"> / ' + trim0(gb(plan).toFixed(1)) + ' GB</span>' : plan === 0 ? '<span style="color:var(--text-3);font-size:12px;font-weight:500"> · 未设套餐</span>' : '') + '</span></div>' +
+    return '<div class="pu-sim"><div class="h"><span class="n">' + ico('sim') + ' ' + esc(lab) + (sm.is_default_data ? '<span class="badge b-acc">上网卡</span>' : '') + editBtn + '</span><span class="v num" style="min-width:0;white-space:normal;word-break:break-word">' + puCardBytes(used) +
+      (plan ? '<span style="color:var(--text-3);font-weight:500"> / ' + puPlanLabel(plan, configured) + '</span>' : plan === 0 ? '<span style="color:var(--text-3);font-size:12px;font-weight:500"> · 未设套餐</span>' : '') + '</span></div>' +
       usage + calSimLine(r, sm) +
       '<div class="note">' + (S.puPeriod === 'cycle' ? '' : '所选时段 ' + puCardBytes(sm.total) + ' · ') + '其中热点分摊 ' + puCardBytes(sm.hotspot_total) + '</div>' + editorHtml + '</div>';
   }).join('') + '</div>' : '<div class="note">这段时间还没有蜂窝流量记录</div>';
@@ -336,45 +370,58 @@ function puBodyParts() {
       '<button type="button" class="pu-tile press" data-stats-host-jump="traffic" title="点击查看本机应用前后台流量排行" style="text-align:left;cursor:pointer;width:100%">' +
         '<div class="l" style="justify-content:space-between"><span style="display:inline-flex;align-items:center;gap:5px"><i style="width:8px;height:8px;border-radius:2px;background:' + PU_C.local + '"></i>本机流量' + (tot > 0 ? ' · ' + Math.round(lo / tot * 100) + '%' : '') + '</span><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="opacity:.65;flex-shrink:0" aria-hidden="true"><path d="m9.5 6.5 5.5 5.5-5.5 5.5"/></svg></div>' +
         '<div class="v num">' + bytes(lo) + '</div>' +
-        '<div style="font-size:11px;color:var(--text-3);margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">查看应用后台耗流排行</div>' +
+        '<div style="font-size:11px;color:var(--text-3);margin-top:2px">查看应用后台耗流排行</div>' +
       '</button>' +
       '<div class="pu-tile">' +
         '<div class="l"><i style="background:' + PU_C.hotspot + '"></i>热点流量' + (tot > 0 ? ' · ' + Math.round(hs / tot * 100) + '%' : '') + '</div>' +
         '<div class="v num">' + bytes(hs) + '</div>' +
-        '<div style="font-size:11px;color:var(--text-3);margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">下挂设备共享合计</div>' +
+        '<div style="font-size:11px;color:var(--text-3);margin-top:2px">下挂设备共享合计</div>' +
       '</div>' +
     '</div>' +
     route +
   '</div>';
-  // 每天(今天按小时)堆叠: 蜂窝本机 / Wi-Fi 本机 / 热点。上游量含热点, 热点按蜂窝:Wi-Fi 比例从两者里扣掉, 三段相加 = 上游总量
-  var rows = S.puPeriod === 'today' && Array.isArray(r.by_hour) ? r.by_hour.map(function (x) { return { l: pad2(num(x.h)) + ':00', c: num(x.cell), w: num(x.wifi), hs: num(x.hotspot) }; })
-    : (r.by_day || []).map(function (x) { var ymd = parseYMD(x.date); return { l: ymd ? (pad2(ymd.m) + '-' + pad2(ymd.d)) : String(x.date || '').slice(5), c: num(x.cell), w: num(x.wifi), hs: num(x.hotspot) }; });
-  rows.forEach(function (x) {
-    var up = x.c + x.w, hs2 = Math.min(x.hs, up), k = up ? x.c / up : 0;
-    x.cl = Math.max(0, x.c - hs2 * k); x.wl = Math.max(0, x.w - hs2 * (1 - k));
-    x.hh = hs2; x.t = x.cl + x.wl + x.hh;
+  // 只使用采样时逐方向扣除热点后记下的本机分量。旧小时保留合计，热点独立计量。
+  var src = r.sources || {};
+  var hourly = S.puPeriod === 'today' && Array.isArray(r.by_hour);
+  var rows = (hourly ? r.by_hour : (r.by_day || [])).map(function (x) {
+    var ymd = parseYMD(x.date);
+    var label = hourly ? pad2(num(x.h)) + ':00' : ymd ? pad2(ymd.m) + '-' + pad2(ymd.d) : String(x.date || '').slice(5);
+    var local = puByteCount(x.local), cell = puByteCount(x.local_cell), wifi = puByteCount(x.local_wifi);
+    var split = cell != null && wifi != null && cell + wifi === local;
+    var shared = num(x.hotspot);
+    return { l: label, cl: split ? cell : null, wl: split ? wifi : null, local: local, split: split, hh: shared, t: num(local) + shared };
   });
   var chart = '';
   if (!focused && rows.length) {
-    var mx = Math.max.apply(null, rows.map(function (x) { return x.t; }).concat([1])), every = Math.max(1, Math.ceil(rows.length / 5));
-    chart = '<div><div class="note" style="margin-bottom:6px">' + (S.puPeriod === 'today' ? '今天每小时' : '每天') + ' · 峰值 ' + bytes(mx) + '</div><div class="stk">' + rows.map(function (x) {
+    var mx = Math.max.apply(null, rows.map(function (x) { return x.t; }));
+    var showSplit = rows.some(function (x) { return x.split && x.local > 0; });
+    var showLocal = rows.some(function (x) { return !x.split && x.local > 0; });
+    chart = '<div><div class="note" style="margin-bottom:6px">' + (hourly ? (src.clock_pending ? '按小时' : '今天每小时') : '每天') + ' · 峰值 ' + bytes(mx) + '</div><div class="stk">' + rows.map(function (x) {
       var f = function (v, col) { return v > 0 ? '<i style="height:' + (v / mx * 100).toFixed(2) + '%;background:' + col + '"></i>' : ''; };
-      return '<span class="c" title="' + esc(x.l) + ' · 蜂窝 ' + bytes(x.c) + ' · Wi-Fi ' + bytes(x.w) + '（均含热点）· 热点 ' + bytes(x.hs) + '">' + f(x.cl, PU_C.cell) + f(x.wl, PU_C.wifi) + f(x.hh, PU_C.hotspot) + '</span>';
-    }).join('') + '</div><div class="stk-ax">' + rows.filter(function (x, i) { return i % every === 0; }).map(function (x) { return '<span>' + esc(x.l) + '</span>'; }).join('') + '</div>' +
-      '<div class="split-l" style="justify-content:flex-start;gap:12px"><span><i style="background:' + PU_C.cell + '"></i>蜂窝（本机）</span><span><i style="background:' + PU_C.wifi + '"></i>Wi-Fi（本机）</span><span><i style="background:' + PU_C.hotspot + '"></i>热点</span></div></div>';
+      var title = esc(puIntervalText(x));
+      return '<span class="c" role="img" aria-label="' + title + '" title="' + title + '">' +
+        (x.split ? f(x.cl, PU_C.cell) + f(x.wl, PU_C.wifi) : f(x.local, PU_C.local)) + f(x.hh, PU_C.hotspot) + '</span>';
+    }).join('') + '</div><div class="stk-ax">' + timeTicks(rows.length, function (i) { return rows[i].l; }) + '</div>' +
+      '<div class="split-l" style="justify-content:flex-start;gap:12px;flex-wrap:wrap">' +
+      (showSplit ? '<span><i style="background:' + PU_C.cell + '"></i>蜂窝（本机）</span><span><i style="background:' + PU_C.wifi + '"></i>Wi-Fi（本机）</span>' : '') +
+      (showLocal ? '<span><i style="background:' + PU_C.local + '"></i>本机合计</span>' : '') +
+      '<span><i style="background:' + PU_C.hotspot + '"></i>热点</span></div></div>';
   }
-  var src = r.sources || {};
   var note = '<div class="note">本机 = 上游（蜂窝 + Wi-Fi）− 热点设备，是近似值；套餐百分比永远按计费周期算。' + (src.sim_detect && src.sim_detect !== 'ok' ? '当前暂未识别上网卡槽，瞬态蜂窝流量已计入总账期。' : '') + (src.error ? ' 采样出错：' + esc(src.error) : '') + '</div>';
+  if (src.history_incomplete || src.history_note) note += '<div class="note warn">' + esc(src.history_note || '本机用量记录不完整，仅列已记录的部分。') + '</div>';
+  if (src.date_note) note += '<div class="note warn">' + esc(src.date_note) + '</div>';
+  if (src.clock_pending) note += '<div class="note warn">系统时间待确认，暂时显示上次可信日期的用量。</div>';
   if (focused) {
-    var warnings = (src.sim_detect && src.sim_detect !== 'ok') || src.error;
+    var warnings = (src.sim_detect && src.sim_detect !== 'ok') || src.error || src.history_incomplete || src.history_note || src.date_note || src.clock_pending;
     var alert = r.calibration && (r.calibration.status !== 'ok' || r.calibration.stale || r.calibration.low_volume || (r.calibration.text_cn || []).length);
     return focusUsageOverview(g, rows, plans, {
+      simulation: simulation, clockPending: src.clock_pending,
       warnings: (warnings ? note : '') + (alert ? calibration : '') + extra,
       sources: overview + route + (warnings ? '' : note),
       billing: cycle + (alert ? '' : calibration) + simCardsHtml
     });
   }
-  return { summary: cycle + calibration + simCardsHtml + extra + overview + split + chart + note };
+  return { summary: cycle + simulation + calibration + simCardsHtml + extra + overview + split + chart + note };
 }
 function puSetSummary() { var c = S.puCfg; if (!c) return ''; var a = ['每月 ' + num(c.billing_day, 1) + ' 号']; if (num(c.plan_sim1_gb)) a.push('卡1 ' + String(num(c.plan_sim1_gb)) + ' GB'); if (num(c.plan_sim2_gb)) a.push('卡2 ' + String(num(c.plan_sim2_gb)) + ' GB'); if (c.use_netstats === 'prefer') a.push('以系统为准'); else if (c.use_netstats === 'off') a.push('仅 HNC'); return a.join(' · '); }
 function puSetHtml() {
@@ -391,13 +438,27 @@ function paintPU() {
   // 切换时段时新数据还没回来 → 保留旧内容(变淡)而不是先换成「加载中…」再撑开, 避免整页上下跳; 回来后就地 morph
   var b = $('#pu-body'), folds = $('#pu-folds');
   if (b) {
-    var waiting = !S.pu[S.puPeriod] && (folds || b).querySelector('.pu-tiles, .pu-sim-editor');
+    var waiting = b._puCache === S.pu && !S.pu[S.puPeriod] && (folds || b).querySelector('.pu-tiles, .pu-sim-editor');
     b.style.opacity = waiting ? '.55' : '';
     if (folds) folds.style.opacity = b.style.opacity;
     if (!waiting) {
+      if (b._puCache !== S.pu && !S.pu[S.puPeriod]) {
+        var draft = $$('.pu-sim-editor input[data-dirty="1"]', folds || b);
+        if (draft.length) b._planDraft = draft.map(function (el) {
+          return { id: el.id, value: el.value, defaultValue: el.defaultValue };
+        });
+      }
+      b._puCache = S.pu;
+      var pending = phoneClockPending(S.pu[S.puPeriod]);
+      setReading($('[data-seg="pu-period"] [data-v="today"]'), pending ? '1 天' : '今天');
+      setReading($('[data-seg="pu-period"] [data-v="cycle"]'), pending ? '账期' : '本期');
       var parts = puBodyParts();
       morph(b, parts.summary);
       if (folds) morph(folds, parts.folds || '');
+      if (b._planDraft && S.pu[S.puPeriod] && S.pu[S.puPeriod].r) {
+        restorePlanDraft(b._planDraft);
+        b._planDraft = null;
+      }
     }
   }
   var ss = $('#pu-set-s'); if (ss) ss.textContent = puSetSummary();
@@ -499,14 +560,34 @@ function puSave(btn, slot, source) {
       (editing && btn.isConnected ? '，后续修改待保存' : ''));
   }).catch(function (e) { puSaving = false; toast(errText(e), 'err'); });
 }
+function billingPeriodChanged() {
+  if (S.billingDate !== today()) return true;
+  var c = S.pu[S.puPeriod], end = c && c.r && num(c.r.cycle_end) * 1000;
+  return !!(end && c.at < end && Date.now() >= end);
+}
+
+function billingNeedsRead() {
+  var now = Date.now(), c = S.pu[S.puPeriod], a = S.appUsage[RANGE_DAYS[S.statsRange]];
+  function stale(at) { return !at || now < at || now - at >= 60000; }
+  return billingPeriodChanged() || !!(S.statsInfo && S.statsInfo.today && S.statsInfo.today.pending) ||
+    !!(S.usage && S.usage.clock_pending) || phoneClockPending(c) || !!(a && a.d && a.d.clock_pending) ||
+    stale(S.usageAt) || stale(c && c.at) || stale(a && a.at);
+}
+
+function refreshBilling(force) {
+  if (S.billingDate && billingPeriodChanged()) invalidateBillingReads();
+  S.billingDate = today();
+  updateStatsCounters(); refreshStats(); refreshPU(force); paintStatsApps();
+  var updateRank = function () {
+    if (S.page !== 'stats' || S.aseg !== 'stats') return;
+    var rk = $('#pu-dev-rank'); if (rk) morph(rk, hsMonthRankHtml());
+  };
+  updateRank();
+  loadUsage().then(function () { updateRank(); scheduleWpSceneSync(); });
+}
 function afterAseg() {
   if (S.aseg === 'stats') {
-    updateStatsCounters(); refreshStats(); refreshPU();
-    loadUsage().then(function () {
-      if (S.page !== 'stats' || S.aseg !== 'stats') return;
-      var rk = $('#pu-dev-rank'); if (rk) morph(rk, hsMonthRankHtml());
-      scheduleWpSceneSync();
-    });
+    refreshBilling(false);
   } else {
     S.dpiEntryTick = tickN; S.dpiEntryAt = performance.now();
     paintDpi(); loadDpi(true);
@@ -536,15 +617,15 @@ function statsBody() {
       '</div>' + (reports || '') + '</div>';
   }
   var source = '<div class="note" style="margin:2px 4px 10px">热点用量按可见的内核计数增量汇总，包含未识别应用。硬件分流或采样中断时可能漏计。</div>';
-  var chart = '<div class="grid2"><div class="glass stat"><div class="l">今日下行</div><div class="v num"><span id="day-rx">—</span><span class="u">GB</span></div><div class="tr" id="day-rx-tr">&nbsp;</div></div>' +
-      '<div class="glass stat"><div class="l">今日上行</div><div class="v num"><span id="day-tx">—</span><span class="u">GB</span></div><div class="tr" id="day-tx-tr">&nbsp;</div></div></div>' +
-    '<div class="glass chart"><div class="chart-h"><h3 id="chart-title">' + RANGE_T[S.statsRange] + '</h3>' + seg('range', [['today', '24h'], ['week', '7d'], ['month', '30d']], S.statsRange, 'small') + '</div>' +
+  var chart = '<div class="grid2"><div class="glass stat"><div class="l" id="day-rx-label">今日下行</div><div class="v num"><span id="day-rx">—</span><span class="u">GB</span></div><div class="tr" id="day-rx-tr">&nbsp;</div></div>' +
+      '<div class="glass stat"><div class="l" id="day-tx-label">今日上行</div><div class="v num"><span id="day-tx">—</span><span class="u">GB</span></div><div class="tr" id="day-tx-tr">&nbsp;</div></div></div>' +
+    '<div class="glass chart"><div class="chart-h"><h3 id="chart-title">' + RANGE_T[S.statsRange] + '</h3>' + seg('range', [['today', '分时'], ['week', '7d'], ['month', '30d']], S.statsRange, 'small') + '</div>' +
       '<div class="bars" id="bars"></div><div class="axis" id="axis"></div>' +
       '<div class="legend"><span><i style="background:var(--rx)"></i>下行</span><span><i style="background:var(--tx)"></i>上行</span><span style="margin-left:auto;color:var(--text-3)">点柱子看数值</span></div></div>';
   var breakdown = '<div class="sec"><span>按应用 <small id="st-apps-t">' + RANGE_T[S.statsRange] + ' · 可见流量</small></span></div><div class="glass" id="st-apps"' + (focused ? '' : ' style="padding:12px 14px"') + '><div class="note">加载中…</div></div>';
   var detail = '<div class="glass' + (S.open.detail ? ' open' : '') + '" id="detail"><button class="card-h" data-act="fold" data-key="detail"><span class="tx"><div class="t">流量明细</div><div class="s">只列有流量的时段 · 点开查看</div></span>' + ico('chev', 'chev') + '</button>' +
       '<div class="fold"><div><div class="fold-in tbl" id="tbl"></div></div></div></div>';
-  var rank = '<div class="sec"><span>热点设备本月排行 <small>计费周期口径</small></span><span class="r rk-legend"><i class="rk-dot on"></i>在线 <i class="rk-dot off"></i>离线</span></div>' +
+  var rank = '<div class="sec"><span>热点设备本期排行 <small>按计费周期</small></span><span class="r rk-legend"><i class="rk-dot on"></i>在线 <i class="rk-dot off"></i>离线</span></div>' +
     '<div class="glass" id="pu-dev-rank"' + (focused ? '' : ' style="padding:12px 14px"') + '>' + hsMonthRankHtml() + '</div>';
   if (focused) {
     var reports =
@@ -554,7 +635,7 @@ function statsBody() {
     if (fusion) return '<div class="fd-hero">' + periodHeader + overview + '</div>' + planHtml(reports);
     return periodHeader + planHtml() + reports;
   }
-  return counters + '<div class="sec"><span>本月流量 <small>本机 · 热点</small></span>' + period + '</div>' +
+  return counters + '<div class="sec"><span>流量用量 <small>本机 · 热点</small></span>' + period + '</div>' +
     planHtml() + source + chart + breakdown + detail + rank;
 }
 var RANGE_DAYS = { today: 1, week: 7, month: 30 };
@@ -562,24 +643,34 @@ var RANGE_DAYS = { today: 1, week: 7, month: 30 };
 function appUsageBars(r, max, view) {
   var history = appHistoryReading(r);
   var note = history.note ? '<div class="note' + (history.empty ? '' : ' warn') + '">' + esc(history.note) + '</div>' : '';
+  if (r) note = appClockWarning(r) + note;
+  if (history.coverage) note += '<div class="note">' + esc(history.coverage) + '</div>';
+  if (r && num(r.pending_owner_flows) > 0) {
+    note += '<div class="note warn">当前有 ' + num(r.pending_owner_flows) + ' 条连接来源未确认，可能包含本机连接，未计入设备用量。</div>';
+  }
   if (history.unavailable || history.empty) return note;
   if (r.readable === false) {
     if (!r.history_status) return '<div class="note warn">读不到内核连接表，按应用统计不可用（总量统计不受影响）</div>';
     note += '<div class="note warn">当前连接表不可读，仅显示已保存的历史。</div>';
   }
-  var apps = (r.by_app || []).map(function (a) { return { id: a.id, n: a.name || a.id, cat: a.category, v: num(a.up) + num(a.down), t: num(a.active_sec), inf: num(a.inferred_bytes), gray: a.id === '_unknown' || a.id === '_local' || a.sdk }; });
+  if (r.sim_included) {
+    note += '<div class="note warn" data-mkey="aub-sim">' + (r.sim ? '全部为模拟流量' : '含模拟流量') +
+      ' ↓ ' + bytes(r.sim_down) + ' · ↑ ' + bytes(r.sim_up) + '</div>';
+  }
+  var apps = (r.by_app || []).map(function (a) { return { id: a.id, preview: a.sim ? '模拟' : a.sim_included ? '含模拟 ' + bytes(num(a.sim_up) + num(a.sim_down)) : '', n: a.name || a.id, cat: a.category, v: num(a.up) + num(a.down), t: num(a.active_sec), inf: num(a.inferred_bytes), gray: a.id === '_unknown' || a.id === '_local' || a.sdk }; });
   var tot = num(r.total_up) + num(r.total_down);
   if (!tot) return note;
   if (view === 'hotspot' && focusLayout()) return note + focusHotspotRank(r, apps, history, tot, max);
   var top = apps.slice(0, max || 8), rest = sum(apps.slice(max || 8), function (a) { return a.v; }); if (rest > 0) top.push({ id: '_rest', n: '其他', v: rest, gray: true });
   var mx = Math.max.apply(null, top.map(function (a) { return a.v; }).concat([1])), unk = apps.filter(function (a) { return a.n === '未识别'; })[0], pal = activeHistColors();
   return note + '<div class="note" style="margin-bottom:6px;color:var(--text-2)" data-mkey="aub-sum">' + (history.partial ? '已记录' : '合计') + ' ↓ ' + bytes(r.total_down) + ' · ↑ ' + bytes(r.total_up) + (unk && !history.partial ? ' · 未识别占 ' + Math.round(unk.v / tot * 100) + '%' : '') + (num(r.inferred_bytes) > 0 ? ' · 其中 ' + bytes(r.inferred_bytes) + ' 为推测归属' : '') + '</div>' +
-    top.map(function (a, i) { return '<div class="hbar" data-mkey="aub:' + esc(a.id || a.n || i) + '"><span class="n" style="color:var(--text-1);font-weight:600"' + (a.id === TUNNEL_ID ? ' title="VPN/代理隧道：隧道里的应用看不到，按协议特征归到这里"' : '') + '>' + appNmH(a.id, a.n) + '</span><span><i class="b" style="display:block;width:' + Math.max(2, a.v / mx * 100).toFixed(1) + '%;background:' + (a.gray ? 'var(--text-3)' : pal[i % 8]) + ';animation-delay:' + i * 40 + 'ms"></i></span><span class="v" style="color:var(--text-2)">' + bytes(a.v) + (history.partial ? '' : ' · ' + (a.v / tot * 100).toFixed(0) + '%') + (a.t >= 60 && !a.gray && a.id !== TUNNEL_ID ? '<small style="color:var(--text-2)">使用 ' + fmtDur(a.t) + '</small>' : '') + (a.inf > 0 ? '<small style="color:var(--text-2)" title="目的地址没有域名，按同一时刻建连的应用推测">含推测 ' + bytes(a.inf) + '</small>' : '') + '</span></div>'; }).join('');
+    top.map(function (a, i) { return '<div class="hbar" data-mkey="aub:' + esc(a.id || a.n || i) + '"><span class="n" style="color:var(--text-1);font-weight:600"' + (a.id === TUNNEL_ID ? ' title="VPN/代理隧道：隧道里的应用看不到，按协议特征归到这里"' : '') + '>' + appNmH(a.id, a.n) + (a.preview ? ' · ' + esc(a.preview) : '') + '</span><span><i class="b" style="display:block;width:' + Math.max(2, a.v / mx * 100).toFixed(1) + '%;background:' + (a.gray ? 'var(--text-3)' : pal[i % 8]) + ';animation-delay:' + i * 40 + 'ms"></i></span><span class="v" style="color:var(--text-2);min-width:0;white-space:normal">' + bytes(a.v) + (history.partial ? '' : ' · ' + (a.v / tot * 100).toFixed(0) + '%') + (a.t >= 60 && !a.gray && a.id !== TUNNEL_ID ? '<small style="color:var(--text-2)">使用 ' + fmtDur(a.t) + '</small>' : '') + (a.inf > 0 ? '<small style="color:var(--text-2)" title="目的地址没有域名，按同一时刻建连的应用推测">含推测 ' + bytes(a.inf) + '</small>' : '') + '</span></div>'; }).join('');
 }
 function paintStatsApps() {
   var el = $('#st-apps'); if (!el) return;
-  var t = $('#st-apps-t'); if (t) t.textContent = RANGE_T[S.statsRange] + ' · 可见流量';
-  var c = S.appUsage[RANGE_DAYS[S.statsRange]];
+  var days = RANGE_DAYS[S.statsRange], c = S.appUsage[days];
+  var range = c && c.d && c.d.clock_pending ? days + ' 天' : RANGE_T[S.statsRange];
+  setReading($('#st-apps-t'), range + ' · 可见流量');
   if (!c) { morph(el, '<div class="note">加载中…</div>'); return; }
   var r = c.d;
   if (!r) { morph(el, '<div class="note err">' + esc(c.err || '加载失败') + '</div>'); return; }
@@ -588,8 +679,15 @@ function paintStatsApps() {
 }
 function refreshStats() {
   var seq = ++statsRefreshSeq, wantRange = S.statsRange;
-  var reads = [loadStats('today'), loadStats('week')];
-  if (wantRange !== 'today' && wantRange !== 'week') reads.push(loadStats(wantRange));
+  var ranges = wantRange === 'month' ? ['today', 'week', 'month'] : ['today', 'week'];
+  var day = today(), missing = ranges.filter(function (range) {
+    var slot = statsReads[range];
+    return !slot || slot.day !== day || slot.gen !== api.writeGen;
+  });
+  // 同一个请求只读一次原始表和日表。各窗仍各自管理在途状态和错误。
+  var batch = missing[0] === 'today' && missing.length > 1 ?
+    api.get('/api/stats', { source: 'legacy', range: 'today', include: missing.slice(1).join(',') }, { timeout: 12000 }) : null;
+  var reads = ranges.map(function (range) { return loadStats(range, batch); });
   paintDay(); renderBars();
   return Promise.all(reads)
     .then(function () {
@@ -602,6 +700,13 @@ function refreshStats() {
 }
 function paintDay() {
   var t = S.stats.today || [], w = S.stats.week || [], status = S.statsStatus || {};
+  var info = S.statsInfo || {}, day = info.today || {}, week = info.week || {};
+  var remote = day.end && day.end !== today(), prior = remote ? '前一日' : '昨日';
+  var label = day.pending ? '上次记录' : remote ? day.end.slice(5) : '今日';
+  var warning = day.pending ? '系统时间待确认' : day.gap ? '计数起点不完整' : '';
+  var down = $('#day-rx-label'), up = $('#day-tx-label');
+  if (down) down.textContent = label + '下行';
+  if (up) up.textContent = label + '上行';
   if (!t.some(function (b) { return b.sampled !== false; })) {
     ['rx', 'tx'].forEach(function (dir) {
       var value = $('#day-' + dir), trend = $('#day-' + dir + '-tr');
@@ -611,7 +716,7 @@ function paintDay() {
       }
       if (trend) {
         trend.textContent = status.today === 'loading' ? '读取中…' : statsErrors.today ? '今日统计不可用' :
-          status.today === 'partial' ? '记录不完整' : '暂无采样';
+          (warning ? warning + '，' : '') + (status.today === 'partial' ? '记录不完整' : '暂无采样');
         trend.className = 'tr';
       }
     });
@@ -620,22 +725,28 @@ function paintDay() {
   var rx = sum(t, function (b) { return num(b.rx); }), tx = sum(t, function (b) { return num(b.tx); });
   tween($('#day-rx'), gb(rx), 2); tween($('#day-tx'), gb(tx), 2);
   var y = w.length >= 2 && w[w.length - 2].sampled !== false ? w[w.length - 2] : null;
-  var partial = status.today === 'partial' ? '今日仅含部分记录' : status.week === 'partial' ? '近 7 天仅含部分记录' : '';
+  var partial = warning || (status.today === 'partial' ? label + '仅含部分记录' :
+    week.pending || (week.end && day.end && week.end !== day.end) ? '统计日期待核实' :
+    week.gap ? '近 7 天计数起点不完整' : status.week === 'partial' ? '近 7 天仅含部分记录' : '');
   [['#day-rx-tr', rx, y && num(y.rx)], ['#day-tx-tr', tx, y && num(y.tx)]].forEach(function (x) {
     var el = $(x[0]); if (!el) return;
     if (partial || !x[2]) {
-      el.textContent = partial || (statsErrors.week ? '昨日统计不可用' : y ? '昨日未记录增量' : '昨日无数据');
+      el.textContent = partial || prior + (statsErrors.week ? '统计不可用' : y ? '未记录增量' : '无数据');
       el.className = 'tr'; el.style.color = 'var(--text-3)'; return;
     }
     var pct = Math.round((x[1] - x[2]) / x[2] * 100); el.style.color = '';
-    el.className = 'tr' + (pct < 0 ? ' dn' : ''); el.textContent = (pct >= 0 ? '↑ ' : '↓ ') + Math.abs(pct) + '% 较昨日';
+    el.className = 'tr' + (pct < 0 ? ' dn' : ''); el.textContent = (pct >= 0 ? '↑ ' : '↓ ') + Math.abs(pct) + '% 较' + prior;
   });
 }
 function niceTop(v) { if (!(v > 0)) return 1; var p = Math.pow(10, Math.floor(Math.log10(v))), n = v / p, st = [1, 2, 2.5, 5, 10]; for (var i = 0; i < st.length; i++) if (n <= st[i]) return st[i] * p; return 10 * p; }
 function renderBars() {
   var bars = $('#bars'); if (!bars) return;
   var data = S.stats[S.statsRange] || [], status = (S.statsStatus || {})[S.statsRange];
-  $('#chart-title').textContent = RANGE_T[S.statsRange] + (status === 'partial' ? ' · 部分记录' : '');
+  var info = (S.statsInfo || {})[S.statsRange] || {};
+  var partial = status === 'partial' || info.gap || info.pending;
+  var title = S.statsRange === 'today' && info.end && info.end !== today() ? info.end.slice(5) + ' 分时' : RANGE_T[S.statsRange];
+  $('#chart-title').textContent = info.pending ? '系统时间待确认' :
+    title + (info.gap ? ' · 起点不完整' : status === 'partial' ? ' · 部分记录' : '');
   var tots = data.map(function (b) { return num(b.rx) + num(b.tx); }), mx = Math.max.apply(null, tots.concat([0]));
   if (!data.length || !mx) {
     var sampled = data.some(function (b) { return b.sampled !== false; });
@@ -649,15 +760,17 @@ function renderBars() {
     var r = gb(b.rx) / top * 100, t = gb(b.tx) / top * 100;
     return '<div class="bcol" data-i="' + i + '" data-mkey="bc:' + i + '"><div class="bar tx" style="--i:' + i + ';height:' + (b.tx > 0 ? Math.max(t, .8) : 0).toFixed(2) + '%"></div><div class="bar rx" style="--i:' + i + ';height:' + (b.rx > 0 ? Math.max(r, .8) : 0).toFixed(2) + '%"></div></div>';
   }).join(''));
-  var every = Math.ceil(data.length / 7);
-  morph($('#axis'), data.map(function (b, i) {
-    if (i % every !== 0) return '<span></span>';
-    var ymd = parseYMD(b.label);
-    return '<span>' + esc(ymd ? (pad2(ymd.m) + '-' + pad2(ymd.d)) : String(b.label).replace(/^\d{4}-/, '')) + '</span>';
-  }).join(''));
+  morph($('#axis'), timeTicks(data.length, function (i) {
+    var label = data[i].label, ymd = parseYMD(label);
+    return ymd ? pad2(ymd.m) + '-' + pad2(ymd.d) : String(label).replace(/^\d{4}-/, '');
+  }));
   var tot = sum(tots);
-  morph($('#tbl'), '<table><thead><tr><th>' + (S.statsRange === 'today' ? '时段' : '日期') + '</th><th>下行</th><th>上行</th><th>合计</th><th>占比</th></tr></thead><tbody>' +
-    data.map(function (b, i) { var s = tots[i]; if (!s) return ''; return '<tr><td class="lb">' + esc(b.label) + '</td><td>' + bytes(b.rx) + '</td><td>' + bytes(b.tx) + '</td><td>' + bytes(s) + '</td><td class="pct"><i style="width:' + (s / mx * 100).toFixed(0) + '%"></i><span>' + (s / tot * 100).toFixed(1) + '%</span></td></tr>'; }).join('') + '</tbody></table>');
+  morph($('#tbl'), '<table><thead><tr><th>' + (S.statsRange === 'today' ? '时段' : '日期') + '</th><th>下行</th><th>上行</th><th>合计</th>' +
+    (partial ? '' : '<th>占比</th>') + '</tr></thead><tbody>' + data.map(function (b, i) {
+      var s = tots[i]; if (!s) return '';
+      var share = partial ? '' : '<td class="pct"><i style="width:' + (s / mx * 100).toFixed(0) + '%"></i><span>' + (s / tot * 100).toFixed(1) + '%</span></td>';
+      return '<tr><td class="lb">' + esc(b.label) + '</td><td>' + bytes(b.rx) + '</td><td>' + bytes(b.tx) + '</td><td>' + bytes(s) + '</td>' + share + '</tr>';
+    }).join('') + '</tbody></table>');
 }
 function barTip(col) {
   var bars = $('#bars'), b = (S.stats[S.statsRange] || [])[+col.getAttribute('data-i')]; if (!b) return;
@@ -767,11 +880,17 @@ function activeHistColors() {
   return palette.map(function (color, i) { return 'var(--chart-' + i + ',' + color + ')'; });
 }
 function hsMonthRankHtml() {
-  if (S.usageUnavailable) return '<div class="note warn">本计费周期用量暂不可用，请检查结算日配置或稍后刷新。</div>';
+  if (S.usageUnavailable) return '<div class="note warn">本计费周期用量暂不可用，' +
+    (S.usageNotice || '请检查结算日配置或稍后刷新') + '。</div>';
   var um = S.usage && S.usage.devices;
   if (!um) return '<div class="note">加载设备月度用量中…</div>';
-  var partial = S.usage.data_status === 'partial', keys = Object.keys(um);
-  var note = partial ? '<div class="note warn">本期仅显示已读取的部分用量，暂不计算占比。</div>' : '';
+  var partial = S.usage.data_status === 'partial' || !!S.usageNotice, keys = Object.keys(um);
+  var note = S.usageNotice ? '<div class="note warn">' + S.usageNotice + '，仅列已核实用量。</div>' :
+    partial ? '<div class="note warn">本期仅显示已读取的部分用量，暂不计算占比。</div>' : '';
+  if (!S.devicesStale && (S.devices || []).some(function (d) { return d.counterGap && !d.sim; })) {
+    partial = true;
+    note += '<div class="note warn">仅见 IPv6 的设备暂未计量，合计用量可能偏低。</div>';
+  }
   var real = [], simulated = [], realSeen = false;
   keys.forEach(function (mac) {
     var u = um[mac] || {}, sim = u.sim === true, v = num(u.rx) + num(u.tx);
@@ -802,7 +921,7 @@ function hsMonthRankHtml() {
     }).join('');
   }
   if (!real.length) {
-    if (partial && !simulated.length) return '<div class="note warn">本期记录不完整，暂无可列出的设备用量。</div>';
+    if (partial && !simulated.length) return note + '<div class="note">暂无可列出的设备用量。</div>';
     note += partial ? '<div class="note">暂无可列出的真实设备用量。</div>' :
       '<div class="note">' + (realSeen && S.usage.data_status === 'ok' ? '本计费周期已记录真实设备用量合计 0 B' : '本计费周期暂无真实热点设备流量记录') + '</div>';
   } else {
@@ -1084,17 +1203,20 @@ function paintUnkTraffic() {
   if (c.err) { morph(el, '<div class="note" style="padding:12px 14px">' + esc(c.err) + '</div>'); return; }
   var r = c.d || c.r, history = appHistoryReading(r);
   var note = history.note ? '<div class="note' + (history.empty ? '' : ' warn') + '" style="padding:10px 14px">' + esc(history.note) + '</div>' : '';
+  if (r && r.clock_pending) note = '<div style="padding:10px 14px 0">' + appClockWarning(r) + '</div>' + note;
   if (history.unavailable || history.empty) { morph(el, note); return; }
+  if (r.sim_included) note += '<div class="note warn" style="padding:10px 14px 0">未识别流量包含模拟预览</div>';
   var items = (r.items || []).slice(0, 20), tot = num(r.total_unknown_bytes), tb = num(r.tunnel_bytes), ib = num(r.inferred_bytes);
   // 已从「未识别」里分出去的两块 —— VPN/代理隧道、共现推断
   var split = tb > 0 || ib > 0 ? '<div class="note" style="padding:10px 14px 0">另有 ' + [tb > 0 ? '<b>' + bytes(tb) + '</b> 已归为 ' + ico('tunnel', 'tun-i') + 'VPN 隧道' : '', ib > 0 ? '<b>' + bytes(ib) + '</b> 为推测归属（按同一时刻建连的应用）' : ''].filter(Boolean).join('、') + '，不算在未识别里</div>' : '';
   split = note + split;
   if (history.partial && !items.length && !tot) { morph(el, split); return; }
   if (!items.length) { morph(el, split + '<div class="empty">' + (tot ? '有 ' + bytes(tot) + ' 未识别流量，但没记下去向' : '这段时间暂无未识别流量记录') + '</div>'); return; }
-  morph(el, split + '<div class="note" style="padding:10px 14px 0">' + ({ 1: '今日', 3: '近 3 天', 7: '近 7 天' }[S.dpiDays] || '') + (history.partial ? '已记录未识别 ' : '未识别共 ') + bytes(tot) + ' · 下面是最多的 ' + items.length + ' 个去向</div>' +
+  var range = r.clock_pending ? S.dpiDays + ' 天 · ' : ({ 1: '今日', 3: '近 3 天', 7: '近 7 天' }[S.dpiDays] || '');
+  morph(el, split + '<div class="note" style="padding:10px 14px 0">' + range + (history.partial ? '已记录未识别 ' : '未识别共 ') + bytes(tot) + ' · 下面是最多的 ' + items.length + ' 个去向</div>' +
     items.map(function (u) {
       var ds = devNames(u.macs || []);
-      return '<div class="client unk2" data-mkey="unk2:' + esc(u.name_or_ip) + '"><div class="top"><span class="nm">' + esc(u.name_or_ip) + '</span><span class="pill-count">' + bytes(u.bytes) + '</span></div>' +
+      return '<div class="client unk2" data-mkey="unk2:' + esc(u.name_or_ip) + '"><div class="top"><span class="nm">' + esc(u.name_or_ip) + (u.sim ? ' · 模拟' : '') + '</span><span class="pill-count">' + bytes(u.bytes) + '</span></div>' +
         '<div class="sub">' + (u.kind === 'ip' ? 'IP（没抓到域名）' : '域名') + (u.sample && u.sample !== u.name_or_ip ? ' · 例 <span class="mono">' + esc(u.sample) + '</span>' : '') + ' · ' + num(u.devices, ds.length) + ' 台设备' + (ds.length ? '：' + esc(ds.slice(0, 3).join('、')) + (ds.length > 3 ? ' 等' : '') : '') + '</div></div>';
     }).join('') +
     '<div class="note" style="padding:8px 14px 12px">可在 <button class="linkish" data-act="disc-open" style="font-size:inherit">新发现的应用</button> 里把它们加进规则库</div>');
@@ -1104,17 +1226,21 @@ function paintDpiHist() {
   // 优先用连接表的真实按应用流量; 还没有累计数据时才退回 DPI 历史(只含握手包, 偏小)
   var au = S.appUsage[S.dpiDays], ar = au && au.d;
   var c = S.dpiHist[S.dpiDays], r = c && c.d, view = dpiHistoryReading(r);
-  var history = appHistoryReading(ar);
+  var history = appHistoryReading(ar), pending = ar && ar.clock_pending || r && r.clock_pending;
+  setReading($('[data-seg="hist"] [data-v="1"]'), pending ? '1 天' : '今日');
+  setReading($('[data-foldkey="fd-history"] .fd-summary'), pending ? '1 天 · 3 天 · 7 天' : '今天 · 3 天 · 7 天');
   if (ar && !history.unavailable && !history.empty && (ar.readable !== false || ar.history_status) && num(ar.total_up) + num(ar.total_down) > 0) {
-    var hrs0 = history.partial ? [] : ar.by_hour || [], hm0 = Math.max.apply(null, hrs0.map(function (h) { return num(h.up) + num(h.down); }).concat([1]));
-    morph(el, appUsageBars(ar, 7) + (S.dpiDays === 1 && hrs0.length ? '<div class="note" style="margin-top:10px" data-mkey="dh-hr-lbl">按小时分布</div><div class="mini-bars" data-mkey="dh-hr-bars">' + hrs0.map(function (h, i) { var v = num(h.up) + num(h.down); return '<i data-mkey="mb:' + i + '" title="' + i + ':00 · ' + bytes(v) + '" style="height:' + Math.max(1.5, v / hm0 * 100).toFixed(1) + '%;animation-delay:' + i * 15 + 'ms"></i>'; }).join('') + '</div><div class="mini-axis" data-mkey="dh-hr-ax"><span>0</span><span>6</span><span>12</span><span>18</span><span>23</span></div>' : '') +
+    var hrs0 = history.partial ? [] : ar.by_hour || [];
+    morph(el, appUsageBars(ar, 7) + (S.dpiDays === 1 && hrs0.length ?
+      '<div class="note" style="margin-top:10px" data-mkey="dh-hr-lbl">按小时分布</div>' + miniHourChart(hrs0, 'app') : '') +
       '<div class="note" style="margin-top:8px" data-mkey="dh-src-note">内核连接表可见流量</div>' +
       (c && (view.warn || c.err) ? '<div class="note warn">' + esc(c.err ? 'DPI 历史读取失败 · ' + c.err : view.note) + '</div>' : ''));
     return;
   }
   // 切换到 DPI 握手样本时保留连接表历史的缺失原因。
-  var reason = au && (au.err || history.note);
-  var prior = reason ? '<div class="note' + (history.empty ? '' : ' warn') + '">按应用流量 · ' + esc(reason) + '</div>' : '';
+  var reason = au && (au.err || history.note || history.coverage);
+  var prior = reason ? '<div class="note' + (history.empty || history.coverage ? '' : ' warn') + '">按应用流量 · ' + esc(reason) + '</div>' : '';
+  if (pending) prior = appClockWarning(ar && ar.clock_pending ? ar : r) + prior;
   if (!c) { morph(el, prior + '<div class="note">加载中…</div>'); return; }
   if (!r) { morph(el, prior + '<div class="note err">' + esc(c.err || '加载失败') + '</div>'); return; }
   var note = prior + '<div class="note' + (view.warn ? ' warn' : '') + '">' + esc(view.note) + '</div>';
@@ -1123,10 +1249,10 @@ function paintDpiHist() {
   var tot = view.total;
   var top = apps.slice(0, 7), rest = sum(apps.slice(7), function (a) { return a.v; }); if (rest > 0) top.push({ id: '_rest', n: '其他', v: rest, gray: true });
   var mx = Math.max.apply(null, top.map(function (a) { return a.v; }).concat([1])), pal = activeHistColors();
-  var hrs = view.hours, hm = Math.max.apply(null, hrs.map(function (h) { return h.rx + h.tx; }).concat([1]));
+  var hrs = view.hours;
   morph(el, note + '<div class="note" style="margin-bottom:6px;color:var(--text-2)" data-mkey="dh-sum">样本合计 ↓ ' + bytes(r.total_rx) + ' · ↑ ' + bytes(r.total_tx) + (r.sample_count > 0 ? ' · ' + num(r.sample_count) + ' 个采样' : '') + '</div>' +
-    top.map(function (a, i) { return '<div class="hbar" data-mkey="dhb:' + esc(a.id || a.n || i) + '"><span class="n" style="color:var(--text-1);font-weight:600">' + appNmH(a.id, a.n) + '</span><span><i class="b" style="display:block;width:' + Math.max(2, a.v / mx * 100).toFixed(1) + '%;background:' + (a.gray ? 'var(--text-3)' : pal[i % 8]) + ';animation-delay:' + i * 40 + 'ms"></i></span><span class="v" style="color:var(--text-2)">' + bytes(a.v) + ' · ' + (a.v / tot * 100).toFixed(0) + '%</span></div>'; }).join('') +
-    (hrs.length ? '<div class="note" style="margin-top:10px" data-mkey="dh-hr-lbl">按小时分布</div><div class="mini-bars" data-mkey="dh-hr-bars">' + hrs.map(function (h, i) { var v = num(h.rx) + num(h.tx); return '<i data-mkey="mb:' + i + '" title="' + i + ':00 · ' + bytes(v) + '" style="height:' + Math.max(1.5, v / hm * 100).toFixed(1) + '%;animation-delay:' + i * 15 + 'ms"></i>'; }).join('') + '</div><div class="mini-axis" data-mkey="dh-hr-ax"><span>0</span><span>6</span><span>12</span><span>18</span><span>23</span></div>' : ''));
+    top.map(function (a, i) { return '<div class="hbar" data-mkey="dhb:' + esc(a.id || a.n || i) + '"><span class="n" style="color:var(--text-1);font-weight:600">' + appNmH(a.id, a.n) + '</span><span><i class="b" style="display:block;width:' + Math.max(2, a.v / mx * 100).toFixed(1) + '%;background:' + (a.gray ? 'var(--text-3)' : pal[i % 8]) + ';animation-delay:' + i * 40 + 'ms"></i></span><span class="v" style="color:var(--text-2)">' + bytes(a.v) + (view.warn || pending ? '' : ' · ' + (a.v / tot * 100).toFixed(0) + '%') + '</span></div>'; }).join('') +
+    (hrs.length ? '<div class="note" style="margin-top:10px" data-mkey="dh-hr-lbl">按小时分布</div>' + miniHourChart(hrs, 'dpi') : ''));
 }
 // dpid 在接口重绑或 IP 换主时保留按 MAC 累计的画像，清空失效的地址。
 // 仅用本条记录中的合法地址判断活跃度，不能用设备列表或历史域名补回旧绑定。
@@ -1259,10 +1385,12 @@ function discListHtml() {
   var r = S.disc;
   if (!r) return '<div class="note">加载中…</div>';
   var sc = r.apk_scan || {}, gs = r.groups || [];
-  var head = '<div class="dbox" style="margin-bottom:6px"><div class="row2"><span class="k">本机安装包</span><span class="v">' + (sc.app_count ? '已扫描 ' + sc.app_count + ' 个 App · ' + ago(sc.generated_at) : '还没扫描') + (sc.requested ? ' · 排队中' : '') + '</span></div>' +
+  var scanText = sc.generated_at ? '已扫描 ' + sc.app_count + ' 个 App · ' + ago(sc.generated_at) : '还没扫描';
+  if (sc.stale) scanText = (sc.generated_at ? '上次' + scanText + ' · ' : '') + '安装目录暂不可读，将重试';
+  var head = '<div class="dbox" style="margin-bottom:6px"><div class="row2"><span class="k">本机安装包</span><span class="v">' + scanText + (sc.requested ? ' · 排队中' : '') + '</span></div>' +
     '<div class="row2"><span class="k">服务器证书</span><span class="v">' + (r.cert_probe ? '自动获取中' : '已关闭') + '</span></div>' +
     '<div class="btns" style="margin:2px 0 0"><button class="btn sec press" data-act="disc-scan">' + ico('refresh') + '立即扫描本机 App</button></div></div>';
-  if (!gs.length) return head + '<div class="note" style="text-align:center;padding:20px 0">' + (r.available === false ? 'dpid 还没产出发现结果（需要 DPI 运行一段时间）' : uiSvg('check') + ' 暂时没有规则库认不出的应用') + '</div>';
+  if (!gs.length) head += '<div class="note" style="text-align:center;padding:20px 0">' + (r.available === false ? 'dpid 还没产出发现结果（需要 DPI 运行一段时间）' : uiSvg('check') + ' 暂时没有规则库认不出的应用') + '</div>';
   return head + gs.map(function (g) {
     var gs2 = g.guess || {}, sg2 = g.suggest || {};
     return '<button class="dg press" data-disc="' + esc(g.id) + '"><span class="h"><span class="nm">' + esc(sg2.name || gs2.name || (g.suffixes || [])[0] || g.id) + '</span><span class="pill-count">' + num(g.hits) + ' 次</span>' + ico('right', 'chev') + '</span>' +
@@ -1295,7 +1423,7 @@ function discGroup(id) { var gs = (S.disc && S.disc.groups) || []; for (var i = 
 function paintDiscSheet() {
   var el = $('#disc-body'); if (!el) return;
   if (S.discManage) { el.innerHTML = discManageHtml(); return; }
-  if (S.discSel) { var ni = $('#dc-name'); if (ni && document.activeElement === ni) return; if (ni && S.discForm) S.discForm.name = ni.value; var g = discGroup(S.discSel); if (g) { var sb = $('#sheet-body') || $('#sheet'), st = sb ? sb.scrollTop : 0; el.innerHTML = discDetailHtml(g); if (sb) sb.scrollTop = st; return; } S.discSel = null; }
+  if (S.discSel) { var ni = $('#dc-name'); if (ni && document.activeElement === ni) return; if (ni && S.discForm) S.discForm.name = ni.value; var g = discGroup(S.discSel) || (S.discForm && S.discForm.completed); if (g) { var sb = $('#sheet-body') || $('#sheet'), st = sb ? sb.scrollTop : 0; el.innerHTML = discDetailHtml(g); if (sb) sb.scrollTop = st; return; } S.discSel = null; }
   el.innerHTML = discListHtml();
 }
 function discOpenDetail(id) {
@@ -1348,20 +1476,33 @@ function discDetailHtml(g) {
   return h;
 }
 function discAct(act) {
-  var id = S.discSel, g = id && discGroup(id);
+  var id = S.discSel, g = id && discGroup(id), form = S.discForm;
+  function finishGroup(message) {
+    toast(message);
+    if (S.discSel === id) {
+      // 每次打开都会创建新表单。旧回执不能关掉同一候选的新草稿。
+      if (S.discForm === form) S.discSel = null;
+      else if (S.discForm) S.discForm.completed = g;
+    }
+    if (S.disc && S.disc.groups) S.disc.groups = S.disc.groups.filter(function (x) { return x.id !== id; });
+    if (!S.discSel) paintDiscSheet();
+    paintDiscEntry();
+    loadDisc();
+  }
   if (act === 'disc-open') return discSheet();
   if (act === 'disc-back') { S.discSel = null; S.discManage = false; $('#disc-body').innerHTML = discListHtml(); return; }
   if (act === 'disc-manage') { S.discSel = null; S.discManage = true; $('#disc-body').innerHTML = discManageHtml(); return; }
   if (act === 'disc-scan') return api.action('apk_scan').then(function (r) { toast(r.detail || '已请求扫描'); loadDisc(); }).catch(function (e) { toast(errText(e), 'err'); });
+  if (id && form && form.completed) { toast('此候选已处理，保留了当前草稿，请返回列表', 'warn'); return; }
   if (!g) return;
   if (act === 'disc-probe') { toast('正在连接 ' + ((g.domains || [])[0] || {}).name + ' 读取证书…'); return api.action('discover_probe', { id: id }, { timeout: 20000, maxTime: 18 }).then(function () { toast('已获取证书'); }).catch(function (e) { toast(errText(e), 'warn'); }).then(loadDisc); }
-  if (act === 'disc-ignore') return api.action('discover_ignore', { id: id }).then(function () { toast('已忽略'); S.discSel = null; S.disc.groups = S.disc.groups.filter(function (x) { return x.id !== id; }); paintDiscSheet(); paintDiscEntry(); loadDisc(); }).catch(function (e) { toast(errText(e), 'err'); });
+  if (act === 'disc-ignore') return api.action('discover_ignore', { id: id }).then(function () { finishGroup('已忽略'); }).catch(function (e) { toast(errText(e), 'err'); });
   if (act === 'disc-confirm') {
     var name = ($('#dc-name').value || '').trim(), f = S.discForm, sufs = Object.keys(f.sufs).filter(function (x) { return f.sufs[x]; });
     if (!name) { toast('先填应用名称', 'warn'); $('#dc-name').focus(); return; }
     if (!sufs.length) { toast('至少保留一个域名', 'warn'); return; }
     return api.action('discover_confirm', { id: id, name: name, category: f.cat, suffixes: sufs.join(',') }).then(function (r) {
-      toast('「' + name + '」已加入规则库'); S.discSel = null; S.disc.groups = S.disc.groups.filter(function (x) { return x.id !== id; }); paintDiscSheet(); paintDiscEntry(); loadDisc();
+      finishGroup(r.detail || ('「' + name + '」已加入规则库'));
     }).catch(function (e) { toast(errText(e), 'err'); });
   }
 }
@@ -1467,6 +1608,20 @@ function findInvalidOrSharedRuleDomain(rulesArr) {
   }
   return null;
 }
+// 请求只属于发起时的编辑器和草稿。用户即使改动后又改回原文，旧导出也已失效。
+function invalidateRulesRead(ta) {
+  if (!ta || !ta._rulesRead) return;
+  if (ta._rulesRead.exporting && $('#rules-text') === ta) rulesOut('已保留当前草稿');
+  ta._rulesRead = null;
+}
+function beginRulesRead(ta, exporting) {
+  var slot = ta._rulesRead = { draft: ta.value, exporting: exporting };
+  return function () {
+    if (ta._rulesRead !== slot || $('#rules-text') !== ta || !ta.isConnected || ta._rulesEdit) return false;
+    ta._rulesRead = null;
+    return ta.value === slot.draft;
+  };
+}
 function ruleTemplate(host) {
   var suf = guessSuffix(host), ta = $('#rules-text'); if (!ta || !suf) return;
   var inf0 = typeof classifyInfraHost === 'function' ? classifyInfraHost(suf) : null;
@@ -1475,6 +1630,7 @@ function ruleTemplate(host) {
     return;
   }
   var rule = { id: ('user_' + suf.replace(/[^a-z0-9]+/g, '_')).replace(/_+$/, '').slice(0, 48), app: '待确认应用', category: 'unknown', confidence: 'user', suffixes: [suf] };
+  invalidateRulesRead(ta);
   var wasEmpty = !ta.value.trim();
   var obj = null; try { obj = !wasEmpty ? JSON.parse(ta.value) : null; } catch (_) { obj = null; }
   if (obj && Array.isArray(obj.rules)) {
@@ -1485,9 +1641,10 @@ function ruleTemplate(host) {
   }
   ta.value = JSON.stringify(obj, null, 2);
   S.open.rules = true; var rb = $('#rules'); if (rb) rb.classList.add('open');
-  if (wasEmpty) {
+  if (wasEmpty && !ta._rulesEdit) {
+    var accept = beginRulesRead(ta, false);
     api.getSafe('/api/dpi_rules', null, null).then(function (r) {
-      if (!r || !r.rules || !ta.isConnected) return;
+      if (!accept() || !r || !r.rules) return;
       if (document.activeElement === ta) return;
       var cur = null; try { cur = ta.value.trim() ? JSON.parse(ta.value) : null; } catch (_) { cur = null; }
       if (!cur || !Array.isArray(cur.rules)) return;
@@ -1530,16 +1687,21 @@ function rulesWriteResult(ta, edit, r, error) {
 }
 function rulesAct(act) {
   var ta = $('#rules-text');
+  if (!ta) return;
   if (act === 'rules-export') {
+    if (ta._rulesEdit) { toast('规则变更尚未确认，请稍后重读', 'warn'); return; }
+    var accept = beginRulesRead(ta, true);
     rulesOut('读取中…');
     return api.get('/api/dpi_rules', null, { timeout: 15000, maxTime: 13 }).then(function (r) {
+      if (!accept()) return;
       ta.value = typeof r.rules === 'string' ? r.rules : JSON.stringify(r.rules || r, null, 2);
       ta.dataset.exported = '1';
       delete ta.dataset.needsMerge;
       delete ta.dataset.mergeImport;
       rulesOut('已读取 · 来源 ' + (r.source || '—') + ' · ' + (ta.value.length / 1024).toFixed(1) + ' KB');
-    }).catch(function (e) { rulesOut(errText(e), 'err'); });
+    }, function (e) { if (accept()) rulesOut(errText(e), 'err'); });
   }
+  invalidateRulesRead(ta);
   if (act === 'rules-import' || act === 'rules-append') {
     var draft = ta.value, txt = draft.trim(); if (!txt) { toast('先粘贴规则 JSON', 'warn'); return; }
     var parsed;
@@ -1559,6 +1721,7 @@ function rulesAct(act) {
       : '用编辑器内容替换自定义规则，内置规则不受影响。保存后将请求识别服务重载。';
     return confirmSheet('保存自定义规则库？', desc, '保存', { safe: true }).then(function (ok) {
       if (!ok) return;
+      invalidateRulesRead(ta);
       var edit = ta._rulesEdit = { draft: draft };
       rulesOut('保存中…');
       var prep = pendingTplMerge
@@ -1583,6 +1746,7 @@ function rulesAct(act) {
   if (act === 'rules-reset') {
     return confirmSheet('恢复内置规则库？', '删除自定义规则后，将请求识别服务重载。', '恢复').then(function (ok) {
       if (!ok) return;
+      invalidateRulesRead(ta);
       var edit = ta._rulesEdit = { draft: ta.value, reset: true };
       rulesOut('删除中…');
       return api.action('dpi_rules_reset', {}, { timeout: 30000, maxTime: 28 })

@@ -13,6 +13,7 @@ async function main() {
   try {
     const page = await browser.newPage({ viewport: {width: 390, height: 844}, hasTouch: true, isMobile: true, reducedMotion: 'reduce' });
     const errors = [];
+    let healthCode = 6049303;
     page.setDefaultTimeout(10000);
     page.on('pageerror', err => errors.push(err.message));
     await page.route('**/*', route => {
@@ -20,7 +21,12 @@ async function main() {
       const file = path.resolve(root, '.' + url.pathname);
       if (url.origin === origin && file.startsWith(root + path.sep) && fs.existsSync(file)) return route.fulfill({path: file});
       if (url.origin === origin && url.pathname === '/api/module_update') {
-        return route.fulfill({json: {channel: url.searchParams.get('channel'), version:'v6.1.1', version_code:6010001, current_code:6010001}});
+        // 旧服务没有随手动检查返回回退记录，页面应再读一次运行版。
+        return route.fulfill({json: {channel:url.searchParams.get('channel'), version:'v6.5.0-rc.3',
+          version_code:6049303, current:'v6.5.0-rc.3', current_code:6049303, preview:true}});
+      }
+      if (url.origin === origin && url.pathname === '/api/health') {
+        return route.fulfill({json:{version_code:healthCode, rollback:null}});
       }
       // 聚合接口保留空响应，校验普通接口降级。实时状态和设备列表需满足真实契约。
       if (url.origin === origin && url.pathname === '/api/live') return route.fulfill({json: {hotspot_active:false, online:0, total:0, rx_bps:0, tx_bps:0}});
@@ -62,9 +68,11 @@ async function main() {
           out = JSON.stringify({ok:true, available:true, channel:localStorage.managerChannel || 'stable'});
         } else if (cmd.includes('/api/module_update')) {
           const dev = cmd.includes('channel=dev');
-          out = JSON.stringify({channel: dev?'dev':'stable', version: dev?'v6.2.0-rc.5':'v6.1.1',
-            version_code: dev?6019305:6010001, current_code:6010001, preview:dev,
-            download_url:'https://github.com/lcx08091-source/hnc-v6/releases/download/v6.1.1/HNC-v6_1_1-arm64.zip'}) + '\n__HNC_HTTP__200';
+          const tag = dev ? 'v6.5.0-rc.3' : 'v6.2.1';
+          out = JSON.stringify({channel:dev?'dev':'stable', version:tag,
+            version_code:dev?6049303:6020001, current:'v6.5.0-rc.2', current_code:6049302,
+            preview:dev, rollback:null,
+            download_url:'https://github.com/lcx08091-source/hnc-v6/releases/download/'+tag+'/HNC-'+tag.replace(/\./g,'_')+'-arm64.zip'}) + '\n__HNC_HTTP__200';
         } else if (cmd.startsWith('cat ')) out = 'a'.repeat(64);
         else if (cmd.includes('/api/live')) out = JSON.stringify({hotspot_active:false, online:0, total:0, rx_bps:0, tx_bps:0}) + '\n__HNC_HTTP__200';
         else if (cmd.includes('/api/devices')) out = JSON.stringify({devices:[], devices_available:true, rules_available:true, hotspot_active:false}) + '\n__HNC_HTTP__200';
@@ -123,7 +131,8 @@ async function main() {
     assert.equal(await page.evaluate(() => window.commands.some(c => c.includes('/api/module_update'))),false);
     await page.click('#upd-dev');
     await page.click('#upd-check');
-    await page.locator('#upd-result').filter({hasText:'预发布'}).waitFor();
+    await page.locator('#upd-result').filter({hasText:/发现新版本.*v6\.5\.0-rc\.3.*预发布/}).waitFor();
+    await page.locator('#upd-result button').filter({hasText:'安装包'}).waitFor();
     assert.equal(await page.evaluate(() => localStorage.managerChannel),undefined);
     await page.evaluate(() => { window.delayChannel = true; });
     await page.tap('#upd-apply');
@@ -153,6 +162,13 @@ async function main() {
     await updates.evaluate(el => el.scrollIntoView({block: 'center', behavior: 'instant'}));
     await updates.click();
     await page.click('#upd-dev');
+    await page.click('#upd-check');
+    await page.locator('#upd-result').filter({hasText:/已是最新版本.*v6\.5\.0-rc\.3/}).waitFor();
+    healthCode = 6049302;
+    await page.click('#upd-check');
+    await page.locator('#upd-result').filter({hasText:'运行版本已变化'}).waitFor();
+    assert.equal(await page.locator('#upd-result button').count(),0);
+    healthCode = 6049303;
     await page.click('#upd-check');
     await page.locator('#upd-result').filter({hasText:'已是最新版本'}).waitFor();
     assert.equal(await page.locator('#upd-apply').isVisible(),false);

@@ -25,6 +25,7 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -196,19 +197,22 @@ type signalMonitor struct {
 	handoverTs  []int64
 }
 
+func pendingSignalStatus(diagnosis string) hostSignalStatus {
+	return hostSignalStatus{
+		Mode:            "unknown",
+		RAT:             "Unknown",
+		Quality:         "unknown",
+		QualityCN:       "待采样",
+		RFCeilingFactor: 1.0,
+		Diagnosis:       "idle",
+		DiagnosisCN:     diagnosis,
+	}
+}
+
 func newSignalMonitor(hncDir string) *signalMonitor {
 	m := &signalMonitor{
 		hncDir: hncDir,
-		last: hostSignalStatus{
-			Available:       false,
-			Mode:            "unknown",
-			RAT:             "Unknown",
-			Quality:         "unknown",
-			QualityCN:       "待采样",
-			RFCeilingFactor: 1.0,
-			Diagnosis:       "idle",
-			DiagnosisCN:     "等待后台异步信号采样",
-		},
+		last:   pendingSignalStatus("等待后台异步信号采样"),
 	}
 	m.stopCtx, m.cancel = context.WithCancel(context.Background())
 	m.sampleFn = m.sampleHostSignal
@@ -271,14 +275,7 @@ func (m *signalMonitor) Get(s *server) hostSignalStatus {
 		return simSignalSnapshot(s)
 	}
 	if m == nil {
-		return hostSignalStatus{
-			Mode:            "unknown",
-			RAT:             "Unknown",
-			Quality:         "unknown",
-			QualityCN:       "待采样",
-			RFCeilingFactor: 1.0,
-			Diagnosis:       "idle",
-		}
+		return pendingSignalStatus("")
 	}
 	ttl := m.currentTTL()
 	m.mu.RLock()
@@ -310,14 +307,7 @@ func (m *signalMonitor) PeekCached(s *server) hostSignalStatus {
 		return simSignalSnapshot(s)
 	}
 	if m == nil {
-		return hostSignalStatus{
-			Mode:            "unknown",
-			RAT:             "Unknown",
-			Quality:         "unknown",
-			QualityCN:       "待采样",
-			RFCeilingFactor: 1.0,
-			Diagnosis:       "idle",
-		}
+		return pendingSignalStatus("")
 	}
 	m.mu.RLock()
 	cp := cloneHostSignalStatus(m.last)
@@ -454,11 +444,7 @@ func (m *signalMonitor) Refresh(s *server) hostSignalStatus {
 	m.recordHistoryLocked(&st, curRTT)
 	m.mu.Unlock()
 
-	if s != nil {
-		enrichSignalDiagnosis(&st, s)
-	} else if st.Available {
-		computeInterference4D(&st, autorateStatus{})
-	}
+	enrichSignalDiagnosis(&st, s)
 
 	m.mu.Lock()
 	m.last = cloneHostSignalStatus(st)
@@ -527,26 +513,17 @@ func (m *signalMonitor) recordHistoryLocked(st *hostSignalStatus, curRTT float64
 		st.HandoverCount = 0
 	}
 
-	sinrVal, hasSINR := effectiveSINR(st)
-	rsrqVal, _ := effectiveRSRQ(st)
 	pt := SignalHistoryPoint{
 		Ts:    st.UpdatedAt,
 		Band:  st.Band,
 		RTTMs: curRTT,
 	}
+	pt.SINRdB, pt.HasSINR = effectiveSINR(st)
 	if st.Mode == "wifi_sta" {
 		pt.WifiRSSIdBm = st.WifiRSSIdBm
-		if hasSINR {
-			pt.SINRdB = sinrVal
-			pt.HasSINR = true
-		}
 	} else {
 		pt.RSRPdBm = st.RSRPdBm
-		if hasSINR {
-			pt.SINRdB = sinrVal
-			pt.HasSINR = true
-		}
-		pt.RSRQdB = rsrqVal
+		pt.RSRQdB, _ = effectiveRSRQ(st)
 		if st.HasPCI {
 			pt.PCI = st.PCI
 			pt.HasPCI = true
@@ -629,10 +606,7 @@ func isWifiSTAUpstream(det ifaceDetect, upIf string) bool {
 	if strings.EqualFold(strings.TrimSpace(det.UpstreamClass), "wifi") && !isCellIface {
 		return true
 	}
-	if up != "" && (strings.HasPrefix(up, "wlan") || strings.HasPrefix(up, "sta")) {
-		return true
-	}
-	return false
+	return strings.HasPrefix(up, "wlan") || strings.HasPrefix(up, "sta")
 }
 
 func sampleWifiSTASignal(upIf, apIface string, nowUnix int64, runWifiCmd func() (string, error), readWireless func() (string, error)) hostSignalStatus {
@@ -647,33 +621,23 @@ func sampleWifiSTASignal(upIf, apIface string, nowUnix int64, runWifiCmd func() 
 	if readWireless != nil {
 		if raw, err := readWireless(); err == nil && raw != "" {
 			fb := parseProcNetWireless(raw, upIf, apIface, nowUnix)
-			if !st.Available && fb.Available {
+			if !st.Available {
 				st = fb
-			} else if st.Available && fb.Available {
-				if st.WifiNoiseDbm == 0 && fb.WifiNoiseDbm < 0 {
-					st.WifiNoiseDbm = fb.WifiNoiseDbm
-				}
-				if !st.HasSINR && validWifiNoise(st.WifiNoiseDbm) {
-					snr := st.WifiRSSIdBm - st.WifiNoiseDbm
-					if validSINR(snr) {
-						st.SINRdB = snr
-						st.HasSINR = true
-						st.RSRPLabel, st.SINRLabel, st.RSRQLabel, st.SpeedPotentialPct, st.SpeedPotentialText = build4DSignalLabels(
-							0, st.SINRdB, 0, true, false, st.RFCeilingFactor, true, st.WifiRSSIdBm,
-						)
-					}
-				}
+			} else if fb.Available {
 				if st.UpstreamIface == "" {
 					st.UpstreamIface = fb.UpstreamIface
 				}
-				computeInterference4D(&st, autorateStatus{})
+				if st.WifiNoiseDbm == 0 && fb.WifiNoiseDbm < 0 {
+					st.WifiNoiseDbm = fb.WifiNoiseDbm
+					finishWifiSignal(&st)
+				}
 			}
 		}
 	}
 	if st.Available {
 		return st
 	}
-	// 严禁回退蜂窝基带 dumpTelephonyRegistryHead, 避免 Wi-Fi STA 串台显示 SIM 卡信号!
+	// 严禁回退蜂窝基带 dumpTelephonyRegistryHeadCtx, 避免 Wi-Fi STA 串台显示 SIM 卡信号!
 	return hostSignalStatus{
 		Available:       false,
 		Mode:            "wifi_sta",
@@ -901,10 +865,7 @@ func simSignalSnapshot(s *server) hostSignalStatus {
 		AvgDbm:             int(math.Round(float64(sumDbm) / float64(simPts))),
 		History:            hist,
 	}
-	computeInterference4D(&st, autorateStatus{})
-	if s != nil {
-		enrichSignalDiagnosis(&st, s)
-	}
+	enrichSignalDiagnosis(&st, s)
 	return st
 }
 
@@ -968,449 +929,306 @@ func effectiveRSRQ(st *hostSignalStatus) (int, bool) {
 }
 
 func sigClampInt(v, lo, hi int) int {
-	if v < lo {
-		return lo
+	return min(max(v, lo), hi)
+}
+
+// 等级、总评和分项建议共用 25%、50%、75% 三条分界线。
+func interferenceText(pct int, clean, mild, moderate, severe string) string {
+	switch {
+	case pct >= 75:
+		return severe
+	case pct >= 50:
+		return moderate
+	case pct >= 25:
+		return mild
+	default:
+		return clean
 	}
-	if v > hi {
-		return hi
-	}
-	return v
 }
 
 func interferenceLevelFromPct(pct int) (level, label string) {
-	p := sigClampInt(pct, 0, 100)
+	return interferenceText(pct, "clean", "mild", "moderate", "severe"),
+		interferenceText(pct, "信道纯净低噪", "轻度环境干扰", "中度射频干扰", "强干扰易跳Ping")
+}
+
+func (src SignalInterferenceSource) measured(pct int, value, summary string) SignalInterferenceSource {
+	src.Available, src.Pct = true, pct
+	src.Level, _ = interferenceLevelFromPct(pct)
+	src.Value, src.Summary = value, summary
+	return src
+}
+
+func (src SignalInterferenceSource) missing(reason, value, summary string) SignalInterferenceSource {
+	src.Level, src.ReasonCode = "unavailable", reason
+	src.Value, src.Summary = value, summary
+	return src
+}
+
+// 同时有 RSSI 和底噪时只认二者的差。差值越界也不能用其他读数掩盖。
+func wifiNoiseInterference(st *hostSignalStatus, snr int, measured bool) SignalInterferenceSource {
+	src := SignalInterferenceSource{ID: "co_channel", Name: "同频与底噪干扰"}
+	if st.WifiNoiseDbm < 0 && st.WifiRSSIdBm < 0 {
+		snr = st.WifiRSSIdBm - st.WifiNoiseDbm
+		measured = validSINR(snr)
+	}
+	if !measured {
+		return src.missing("metric_unavailable", "底噪未上报", "当前无线网卡驱动未上报信道底噪（Noise），不作同频干扰估算")
+	}
+	var pct int
 	switch {
-	case p >= 75:
-		return "severe", "强干扰易跳Ping"
-	case p >= 50:
-		return "moderate", "中度射频干扰"
-	case p >= 25:
-		return "mild", "轻度环境干扰"
+	case snr >= 40:
+		pct = 0
+	case snr >= 30:
+		pct = 40 - snr
+	case snr >= 20:
+		pct = sigClampInt(25+(29-snr)*2, 25, 48)
+	case snr >= 12:
+		pct = sigClampInt(52+(19-snr)*3, 50, 74)
 	default:
-		return "clean", "信道纯净低噪"
+		pct = sigClampInt(78+(11-snr)*3, 75, 98)
+	}
+	return src.measured(pct, "SNR "+strconv.Itoa(snr)+" dB", interferenceText(pct,
+		"无线回传信道底噪干净，信噪比充裕",
+		"存在轻度同频 Wi-Fi 共享环境底噪，整体连接可用",
+		"周边存在明显邻道 Wi-Fi 争抢，吞吐波动偏大",
+		"Wi-Fi 信道底噪极高或同频路由严重拥挤，建议切换至 5GHz 低干扰信道"))
+}
+
+func cellularNoiseInterference(sinr int, measured bool) SignalInterferenceSource {
+	src := SignalInterferenceSource{ID: "co_channel", Name: "同频与底噪干扰"}
+	if !measured {
+		return src.missing("metric_unavailable", "基带未上报", "当前基带未上报实时 SINR 信噪比，不作估算")
+	}
+	var pct int
+	switch {
+	case sinr >= 30:
+		pct = 0
+	case sinr >= 20:
+		pct = 30 - sinr
+	case sinr >= 13:
+		pct = sigClampInt(12+(20-sinr)*10/7, 12, 23)
+	case sinr >= 6:
+		pct = sigClampInt(30+(13-sinr)*15/7, 28, 48)
+	case sinr >= 3:
+		pct = sigClampInt(52+(6-sinr)*6, 52, 70)
+	case sinr >= 0:
+		pct = sigClampInt(76+(3-sinr)*4, 76, 88)
+	default:
+		pct = sigClampInt(88+(-sinr)*2, 88, 100)
+	}
+	return src.measured(pct, "SINR "+strconv.Itoa(sinr)+" dB", interferenceText(pct,
+		"信噪比较好",
+		"信噪比一般，可比较不同位置的测量值",
+		"信噪比较低，可尝试避开墙体遮挡",
+		"信噪比很低，建议在开阔处复测信号和延迟"))
+}
+
+func wifiRateInterference(mbps int) SignalInterferenceSource {
+	src := SignalInterferenceSource{ID: "cell_load", Name: "Wi-Fi 协商速率"}
+	if mbps <= 0 {
+		return src.missing("metric_unavailable", "速率未上报", "当前系统未上报无线物理握手速率，不作负载估算")
+	}
+	var pct int
+	switch {
+	case mbps >= 600:
+		pct = 0
+	case mbps >= 300:
+		pct = (600 - mbps) * 15 / 300
+	case mbps >= 144:
+		pct = 15 + (300-mbps)*15/156
+	case mbps > 72:
+		pct = 30 + (144-mbps)*22/72
+	default:
+		pct = sigClampInt(55+(72-mbps)*25/72, 55, 85)
+	}
+	summary := "上游路由器物理握手速率正常"
+	if pct >= 50 {
+		summary = "本地 Wi-Fi 物理协商速率偏低，空口占空比受限"
+	}
+	return src.measured(pct, strconv.Itoa(mbps)+" Mbps", summary)
+}
+
+func cellularQualityInterference(rsrq int, measured bool) SignalInterferenceSource {
+	src := SignalInterferenceSource{ID: "cell_load", Name: "参考信号接收质量"}
+	if !measured {
+		return src.missing("metric_unavailable", "基带未上报", "当前基带未上报 RSRQ，接收质量未知")
+	}
+	var pct int
+	switch {
+	case rsrq >= -6:
+		pct = 0
+	case rsrq >= -12:
+		pct = (-6 - rsrq) * 22 / 6
+	case rsrq >= -15:
+		pct = sigClampInt(30+(-13-rsrq)*8, 30, 46)
+	case rsrq >= -17:
+		pct = sigClampInt(56+(-16-rsrq)*12, 56, 70)
+	default:
+		pct = sigClampInt(80+(-18-rsrq)*4, 78, 96)
+	}
+	return src.measured(pct, "RSRQ "+strconv.Itoa(rsrq)+" dB", interferenceText(pct,
+		"接收质量较好，实际速度还取决于网络负载",
+		"接收质量一般，建议结合延迟和丢包判断",
+		"接收质量偏低，可换个位置复测",
+		"接收质量较差，单凭 RSRQ 无法判断网络是否拥塞"))
+}
+
+func signalJitterScore(db int) int {
+	switch {
+	case db <= 0:
+		return 0
+	case db <= 3:
+		return db * 5
+	case db <= 6:
+		return 20 + (db-4)*3
+	case db <= 10:
+		return 32 + (db-7)*5
+	case db <= 15:
+		return 52 + (db-11)*5
+	default:
+		return sigClampInt(76+(db-16)*3, 76, 98)
 	}
 }
 
-// buildSignalInterferenceSources 构建四维真实射频/空口干扰源评估切片。
-// 铁律: 当底层指标(蜂窝 SINR/RSRQ、Wi-Fi Noise/LinkMbps、多点电平差分、Autorate 真实 RTT)不可读或未开启探测时,
-// 如实返回 Available: false, Pct: 0, ReasonCode: "metric_unavailable" / "probe_disabled", 严禁伪造任何固定基础百分比!
-func buildSignalInterferenceSources(st *hostSignalStatus, ar autorateStatus) []SignalInterferenceSource {
-	sinrVal, hasSINR := effectiveSINR(st)
-	rsrqVal, hasRSRQ := effectiveRSRQ(st)
-
-	sources := make([]SignalInterferenceSource, 4)
-
-	// 1. co_channel: 同频与邻区底噪干扰 (仅依赖真实蜂窝 SINR 或真实 Wi-Fi RSSI-Noise 信噪比, 含 0 dB!)
-	if st.Mode == "wifi_sta" {
-		var snr int
-		var hasWifiSNR bool
-		if st.WifiNoiseDbm < 0 && st.WifiRSSIdBm < 0 {
-			cand := st.WifiRSSIdBm - st.WifiNoiseDbm
-			if validSINR(cand) {
-				snr, hasWifiSNR = cand, true
-			}
-		} else if hasSINR {
-			snr, hasWifiSNR = sinrVal, true
-		}
-		if hasWifiSNR {
-			var coPct int
-			switch {
-			case snr >= 40:
-				coPct = 0
-			case snr >= 30:
-				coPct = 40 - snr
-			case snr >= 20:
-				coPct = sigClampInt(25+(29-snr)*2, 25, 48)
-			case snr >= 12:
-				coPct = sigClampInt(52+(19-snr)*3, 50, 74)
-			default:
-				coPct = sigClampInt(78+(11-snr)*3, 75, 98)
-			}
-			coLvl, _ := interferenceLevelFromPct(coPct)
-			var coSum string
-			switch {
-			case coPct >= 75:
-				coSum = "Wi-Fi 信道底噪极高或同频路由严重拥挤，建议切换至 5GHz 低干扰信道"
-			case coPct >= 50:
-				coSum = "周边存在明显邻道 Wi-Fi 争抢，吞吐波动偏大"
-			case coPct >= 25:
-				coSum = "存在轻度同频 Wi-Fi 共享环境底噪，整体连接可用"
-			default:
-				coSum = "无线回传信道底噪干净，信噪比充裕"
-			}
-			sources[0] = SignalInterferenceSource{
-				ID:        "co_channel",
-				Name:      "同频与底噪干扰",
-				Available: true,
-				Pct:       coPct,
-				Level:     coLvl,
-				Value:     "SNR " + strconv.Itoa(snr) + " dB",
-				Summary:   coSum,
-			}
-		} else {
-			sources[0] = SignalInterferenceSource{
-				ID:         "co_channel",
-				Name:       "同频与底噪干扰",
-				Available:  false,
-				ReasonCode: "metric_unavailable",
-				Pct:        0,
-				Level:      "unavailable",
-				Value:      "底噪未上报",
-				Summary:    "当前无线网卡驱动未上报信道底噪（Noise），不作同频干扰估算",
-			}
-		}
-	} else if hasSINR {
-		var coPct int
-		switch {
-		case sinrVal >= 30:
-			coPct = 0
-		case sinrVal >= 20:
-			coPct = 30 - sinrVal
-		case sinrVal >= 13:
-			coPct = sigClampInt(12+(20-sinrVal)*10/7, 12, 23)
-		case sinrVal >= 6:
-			coPct = sigClampInt(30+(13-sinrVal)*15/7, 28, 48)
-		case sinrVal >= 3:
-			coPct = sigClampInt(52+(6-sinrVal)*6, 52, 70)
-		case sinrVal >= 0:
-			coPct = sigClampInt(76+(3-sinrVal)*4, 76, 88)
-		default:
-			coPct = sigClampInt(88+(-sinrVal)*2, 88, 100)
-		}
-		coLvl, _ := interferenceLevelFromPct(coPct)
-		var coSum string
-		switch {
-		case coPct >= 75:
-			coSum = "信噪比很低，建议在开阔处复测信号和延迟"
-		case coPct >= 50:
-			coSum = "信噪比较低，可尝试避开墙体遮挡"
-		case coPct >= 25:
-			coSum = "信噪比一般，可比较不同位置的测量值"
-		default:
-			coSum = "信噪比较好"
-		}
-		sources[0] = SignalInterferenceSource{
-			ID:        "co_channel",
-			Name:      "同频与底噪干扰",
-			Available: true,
-			Pct:       coPct,
-			Level:     coLvl,
-			Value:     "SINR " + strconv.Itoa(sinrVal) + " dB",
-			Summary:   coSum,
-		}
-	} else {
-		sources[0] = SignalInterferenceSource{
-			ID:         "co_channel",
-			Name:       "同频与底噪干扰",
-			Available:  false,
-			ReasonCode: "metric_unavailable",
-			Pct:        0,
-			Level:      "unavailable",
-			Value:      "基带未上报",
-			Summary:    "当前基带未上报实时 SINR 信噪比，不作估算",
-		}
-	}
-
-	// 2. cell_load: 保留原 API 字段。实际观察到的是蜂窝 RSRQ 或 Wi-Fi 协商速率。
-	if st.Mode == "wifi_sta" {
-		if st.WifiLinkMbps > 0 {
-			var loadPct int
-			switch {
-			case st.WifiLinkMbps >= 600:
-				loadPct = 0
-			case st.WifiLinkMbps >= 300:
-				loadPct = (600 - st.WifiLinkMbps) * 15 / 300
-			case st.WifiLinkMbps >= 144:
-				loadPct = 15 + (300-st.WifiLinkMbps)*15/156
-			case st.WifiLinkMbps > 72:
-				loadPct = 30 + (144-st.WifiLinkMbps)*22/72
-			default:
-				loadPct = sigClampInt(55+(72-st.WifiLinkMbps)*25/72, 55, 85)
-			}
-			loadLvl, _ := interferenceLevelFromPct(loadPct)
-			loadSum := "上游路由器物理握手速率正常"
-			if loadPct >= 50 {
-				loadSum = "本地 Wi-Fi 物理协商速率偏低，空口占空比受限"
-			}
-			sources[1] = SignalInterferenceSource{
-				ID:        "cell_load",
-				Name:      "Wi-Fi 协商速率",
-				Available: true,
-				Pct:       loadPct,
-				Level:     loadLvl,
-				Value:     strconv.Itoa(st.WifiLinkMbps) + " Mbps",
-				Summary:   loadSum,
-			}
-		} else {
-			sources[1] = SignalInterferenceSource{
-				ID:         "cell_load",
-				Name:       "Wi-Fi 协商速率",
-				Available:  false,
-				ReasonCode: "metric_unavailable",
-				Pct:        0,
-				Level:      "unavailable",
-				Value:      "速率未上报",
-				Summary:    "当前系统未上报无线物理握手速率，不作负载估算",
-			}
-		}
-	} else if hasRSRQ {
-		var loadPct int
-		switch {
-		case rsrqVal >= -6:
-			loadPct = 0
-		case rsrqVal >= -12:
-			loadPct = (-6 - rsrqVal) * 22 / 6
-		case rsrqVal >= -15:
-			loadPct = sigClampInt(30+(-13-rsrqVal)*8, 30, 46)
-		case rsrqVal >= -17:
-			loadPct = sigClampInt(56+(-16-rsrqVal)*12, 56, 70)
-		default:
-			loadPct = sigClampInt(80+(-18-rsrqVal)*4, 78, 96)
-		}
-		loadLvl, _ := interferenceLevelFromPct(loadPct)
-		var loadSum string
-		switch {
-		case loadPct >= 75:
-			loadSum = "接收质量较差，单凭 RSRQ 无法判断网络是否拥塞"
-		case loadPct >= 50:
-			loadSum = "接收质量偏低，可换个位置复测"
-		case loadPct >= 25:
-			loadSum = "接收质量一般，建议结合延迟和丢包判断"
-		default:
-			loadSum = "接收质量较好，实际速度还取决于网络负载"
-		}
-		sources[1] = SignalInterferenceSource{
-			ID:        "cell_load",
-			Name:      "参考信号接收质量",
-			Available: true,
-			Pct:       loadPct,
-			Level:     loadLvl,
-			Value:     "RSRQ " + strconv.Itoa(rsrqVal) + " dB",
-			Summary:   loadSum,
-		}
-	} else {
-		sources[1] = SignalInterferenceSource{
-			ID:         "cell_load",
-			Name:       "参考信号接收质量",
-			Available:  false,
-			ReasonCode: "metric_unavailable",
-			Pct:        0,
-			Level:      "unavailable",
-			Value:      "基带未上报",
-			Summary:    "当前基带未上报 RSRQ，接收质量未知",
-		}
-	}
-
-	// 3. multipath_fading: 多径衰落与乒乓切换 (零基础常数: 0 dB 抖动且无切换无边缘衰落即为 0%)
-	var jitterScore, hoScore, fadeScore int
-	hasMultiSample := len(st.History) >= 2 || st.JitterdB > 0 || st.HandoverCount > 0
-	if hasMultiSample {
-		switch {
-		case st.JitterdB <= 0:
-			jitterScore = 0
-		case st.JitterdB <= 3:
-			jitterScore = st.JitterdB * 5
-		case st.JitterdB <= 6:
-			jitterScore = 20 + (st.JitterdB-4)*3
-		case st.JitterdB <= 10:
-			jitterScore = 32 + (st.JitterdB-7)*5
-		case st.JitterdB <= 15:
-			jitterScore = 52 + (st.JitterdB-11)*5
-		default:
-			jitterScore = sigClampInt(76+(st.JitterdB-16)*3, 76, 98)
-		}
-	}
-	if st.Mode == "cellular" {
-		switch {
-		case st.HandoverCount >= 3:
-			hoScore = sigClampInt(78+(st.HandoverCount-3)*6, 78, 98)
-		case st.HandoverCount == 2:
-			hoScore = 52
-		case st.HandoverCount == 1:
-			hoScore = 28
-		}
-		if validRSRP(st.RSRPdBm) {
-			switch {
-			case st.RSRPdBm <= -115:
-				fadeScore = 72
-			case st.RSRPdBm <= -108:
-				fadeScore = 46
-			case st.RSRPdBm <= -100:
-				fadeScore = 26
-			}
-			if hasSINR && sinrVal < 10 && st.RSRPdBm < -88 && fadeScore < 26 {
-				fadeScore = 26
-			}
-		}
-	} else if st.WifiRSSIdBm < 0 {
+func signalFadingScore(st *hostSignalStatus, sinr int, hasSINR bool) int {
+	if st.Mode != "cellular" {
 		switch {
 		case st.WifiRSSIdBm <= -82:
-			fadeScore = 64
+			return 64
 		case st.WifiRSSIdBm <= -74:
-			fadeScore = 34
+			return 34
+		}
+	} else if validRSRP(st.RSRPdBm) {
+		switch {
+		case st.RSRPdBm <= -115:
+			return 72
+		case st.RSRPdBm <= -108:
+			return 46
+		case st.RSRPdBm <= -100 || (hasSINR && sinr < 10 && st.RSRPdBm < -88):
+			return 26
 		}
 	}
-	if !hasMultiSample && fadeScore == 0 {
-		sources[2] = SignalInterferenceSource{
-			ID:         "multipath_fading",
-			Name:       "电平与连接变化",
-			Available:  false,
-			ReasonCode: "metric_unavailable",
-			Pct:        0,
-			Level:      "unavailable",
-			Value:      "采样积累中",
-			Summary:    "至少需要两次连续采样才能比较电平与连接参数",
-		}
-	} else {
-		mpPct := jitterScore
-		if hoScore > mpPct {
-			mpPct = hoScore
-		}
-		if fadeScore > mpPct {
-			mpPct = fadeScore
-		}
-		mpPct = sigClampInt(mpPct, 0, 100)
-		mpLvl, _ := interferenceLevelFromPct(mpPct)
-		var mpVal, mpSum string
-		if st.Mode == "cellular" {
-			mpVal = "波动 " + strconv.Itoa(st.JitterdB) + " dB · 参数变化 " + strconv.Itoa(st.HandoverCount) + " 次/5m"
-		} else {
-			mpVal = "波动 " + strconv.Itoa(st.JitterdB) + " dB"
-		}
-		switch {
-		case st.Mode == "cellular" && st.HandoverCount >= 3:
-			mpSum = "近 5 分钟发生 " + strconv.Itoa(st.HandoverCount) + " 次 PCI 或主频段变化，建议固定手机位置再测"
-		case st.JitterdB >= 10:
-			mpSum = "信号电平起伏达 " + strconv.Itoa(st.JitterdB) + " dB，可尝试固定位置或避开遮挡再测"
-		case mpPct >= 25:
-			mpSum = "建议换到靠窗位置，对比接收电平及波动"
-		default:
-			mpSum = "近期样本的电平波动较小"
-		}
-		sources[2] = SignalInterferenceSource{
-			ID:        "multipath_fading",
-			Name:      "电平与连接变化",
-			Available: true,
-			Pct:       mpPct,
-			Level:     mpLvl,
-			Value:     mpVal,
-			Summary:   mpSum,
-		}
-	}
-
-	// 4. bufferbloat: 空口排队与延迟膨胀 (探测关闭返 probe_disabled, 无有效 RTT 返 metric_unavailable)
-	if !ar.Enabled {
-		sources[3] = SignalInterferenceSource{
-			ID:         "bufferbloat",
-			Name:       "空口排队膨胀",
-			Available:  false,
-			ReasonCode: "probe_disabled",
-			Pct:        0,
-			Level:      "unavailable",
-			Value:      "探测未开启",
-			Summary:    "自适应带宽 RTT 探测未开启，暂不评估空口排队抖动",
-		}
-	} else if (ar.RTTMs <= 0 && ar.DeltaRTTMs <= 0) || invalidFiniteFloat(ar.DeltaRTTMs) {
-		sources[3] = SignalInterferenceSource{
-			ID:         "bufferbloat",
-			Name:       "空口排队膨胀",
-			Available:  false,
-			ReasonCode: "metric_unavailable",
-			Pct:        0,
-			Level:      "unavailable",
-			Value:      "待采样",
-			Summary:    "RTT 探测尚未采集到有效时延增量样本，不作估算",
-		}
-	} else {
-		thr := math.Max(20, ar.RTTDeltaMs)
-		ratio := 0.0
-		if ar.DeltaRTTMs > 0 {
-			ratio = ar.DeltaRTTMs / thr
-		}
-		var bloatPct int
-		switch {
-		case ratio <= 0:
-			bloatPct = 0
-		case ratio <= 0.35:
-			bloatPct = sigClampInt(int(math.Round(ratio*55)), 0, 20)
-		case ratio < 1.0:
-			bloatPct = sigClampInt(int(math.Round(25+(ratio-0.35)/0.65*23)), 25, 48)
-		case ratio < 1.8:
-			bloatPct = sigClampInt(int(math.Round(52+(ratio-1.0)/0.8*22)), 52, 74)
-		default:
-			bloatPct = sigClampInt(int(math.Round(76+(ratio-1.8)*15)), 76, 98)
-		}
-		bloatLvl, _ := interferenceLevelFromPct(bloatPct)
-		bloatVal := "+" + strconv.FormatFloat(math.Max(0, ar.DeltaRTTMs), 'f', 1, 64) + " ms"
-		var bloatSum string
-		switch {
-		case bloatPct >= 50:
-			bloatSum = "空口队列积压导致 RTT 明显抬升，智能带宽正在主动削峰稳延迟"
-		case bloatPct >= 25:
-			bloatSum = "大流量突发引起轻微空口排队波动，整体延迟受控"
-		default:
-			bloatSum = "空口转发时延紧贴基线，无队列膨胀积压"
-		}
-		sources[3] = SignalInterferenceSource{
-			ID:        "bufferbloat",
-			Name:      "空口排队膨胀",
-			Available: true,
-			Pct:       bloatPct,
-			Level:     bloatLvl,
-			Value:     bloatVal,
-			Summary:   bloatSum,
-		}
-	}
-
-	return sources
+	return 0
 }
 
-// computeInterference4D 计算四维干扰源(同频底噪 / 基站负载 / 多径切换 / 空口排队)及峰值加权总干扰指数。
-// Copy-on-Write 铁律: 每次调用总是 make 全新 []SignalInterferenceSource 切片, 绝不原地修改已发布切片!
+func signalVariationInterference(st *hostSignalStatus, sinr int, hasSINR bool) SignalInterferenceSource {
+	src := SignalInterferenceSource{ID: "multipath_fading", Name: "电平与连接变化"}
+	fade := signalFadingScore(st, sinr, hasSINR)
+	if len(st.History) < 2 && st.JitterdB <= 0 && st.HandoverCount <= 0 && fade == 0 {
+		return src.missing("metric_unavailable", "采样积累中", "至少需要两次连续采样才能比较电平与连接参数")
+	}
+
+	pct := max(signalJitterScore(st.JitterdB), fade)
+	value := "波动 " + strconv.Itoa(st.JitterdB) + " dB"
+	if st.Mode == "cellular" {
+		value += " · 参数变化 " + strconv.Itoa(st.HandoverCount) + " 次/5m"
+		switch {
+		case st.HandoverCount >= 3:
+			pct = max(pct, sigClampInt(78+(st.HandoverCount-3)*6, 78, 98))
+		case st.HandoverCount == 2:
+			pct = max(pct, 52)
+		case st.HandoverCount == 1:
+			pct = max(pct, 28)
+		}
+	}
+	var summary string
+	switch {
+	case st.Mode == "cellular" && st.HandoverCount >= 3:
+		summary = "近 5 分钟发生 " + strconv.Itoa(st.HandoverCount) + " 次 PCI 或主频段变化，建议固定手机位置再测"
+	case st.JitterdB >= 10:
+		summary = "信号电平起伏达 " + strconv.Itoa(st.JitterdB) + " dB，可尝试固定位置或避开遮挡再测"
+	case pct >= 25:
+		summary = "建议换到靠窗位置，对比接收电平及波动"
+	default:
+		summary = "近期样本的电平波动较小"
+	}
+	return src.measured(pct, value, summary)
+}
+
+func queueInterference(ar *autorateStatus) SignalInterferenceSource {
+	src := SignalInterferenceSource{ID: "bufferbloat", Name: "空口排队膨胀"}
+	if !ar.Enabled {
+		return src.missing("probe_disabled", "探测未开启", "自适应带宽 RTT 探测未开启，暂不评估空口排队抖动")
+	}
+	if (ar.RTTMs <= 0 && ar.DeltaRTTMs <= 0) || invalidFiniteFloat(ar.DeltaRTTMs) {
+		return src.missing("metric_unavailable", "待采样", "RTT 探测尚未采集到有效时延增量样本，不作估算")
+	}
+	thr := math.Max(20, ar.RTTDeltaMs)
+	ratio := 0.0
+	if ar.DeltaRTTMs > 0 {
+		ratio = ar.DeltaRTTMs / thr
+	}
+	var pct int
+	switch {
+	case ratio <= 0:
+		pct = 0
+	case ratio <= 0.35:
+		pct = sigClampInt(int(math.Round(ratio*55)), 0, 20)
+	case ratio < 1.0:
+		pct = sigClampInt(int(math.Round(25+(ratio-0.35)/0.65*23)), 25, 48)
+	case ratio < 1.8:
+		pct = sigClampInt(int(math.Round(52+(ratio-1.0)/0.8*22)), 52, 74)
+	default:
+		pct = sigClampInt(int(math.Round(76+(ratio-1.8)*15)), 76, 98)
+	}
+	value := "+" + strconv.FormatFloat(math.Max(0, ar.DeltaRTTMs), 'f', 1, 64) + " ms"
+	var summary string
+	switch {
+	case pct >= 50:
+		summary = "空口队列积压导致 RTT 明显抬升，智能带宽正在主动削峰稳延迟"
+	case pct >= 25:
+		summary = "大流量突发引起轻微空口排队波动，整体延迟受控"
+	default:
+		summary = "空口转发时延紧贴基线，无队列膨胀积压"
+	}
+	return src.measured(pct, value, summary)
+}
+
+// 前两项按制式读取。保留 cell_load 这个 API 字段名，实际只报告 RSRQ 或 Wi-Fi 协商速率。
+func buildSignalInterferenceSources(st *hostSignalStatus, ar *autorateStatus) []SignalInterferenceSource {
+	sinr, hasSINR := effectiveSINR(st)
+	var noise, load SignalInterferenceSource
+	if st.Mode == "wifi_sta" {
+		noise = wifiNoiseInterference(st, sinr, hasSINR)
+		load = wifiRateInterference(st.WifiLinkMbps)
+	} else {
+		noise = cellularNoiseInterference(sinr, hasSINR)
+		load = cellularQualityInterference(effectiveRSRQ(st))
+	}
+	return []SignalInterferenceSource{
+		noise, load, signalVariationInterference(st, sinr, hasSINR), queueInterference(ar),
+	}
+}
+
+// 每次发布新切片。仅排序已测分数，保留界面上的四项顺序。
 func computeInterference4D(st *hostSignalStatus, ar autorateStatus) {
 	if st == nil || !st.Available {
 		return
 	}
-	sources := buildSignalInterferenceSources(st, ar)
-
-	// 仅对真实可读(Available == true)的维度执行峰值加权合成
-	var availPcts []int
-	for _, src := range sources {
+	st.InterferenceSources = buildSignalInterferenceSources(st, &ar)
+	scores := make([]int, 0, 4)
+	for _, src := range st.InterferenceSources {
 		if src.Available {
-			availPcts = append(availPcts, src.Pct)
+			scores = append(scores, src.Pct)
 		}
 	}
-	if len(availPcts) == 0 {
+	if len(scores) == 0 {
 		st.InterferencePct = 0
 		st.InterferenceLevel = "unavailable"
 		st.InterferenceLabel = "指标未上报"
-		st.InterferenceSources = sources
 		return
 	}
-	for i := 0; i < len(availPcts)-1; i++ {
-		for j := i + 1; j < len(availPcts); j++ {
-			if availPcts[j] > availPcts[i] {
-				availPcts[i], availPcts[j] = availPcts[j], availPcts[i]
-			}
-		}
-	}
+	slices.Sort(scores)
+	peak := len(scores) - 1
 	var boost float64
-	if len(availPcts) >= 2 {
-		boost += 0.18 * math.Max(0, float64(availPcts[1]-12))
+	for i, weight := range [...]float64{0.18, 0.10, 0.06} {
+		if i >= peak {
+			break
+		}
+		boost += weight * float64(max(0, scores[peak-i-1]-12))
 	}
-	if len(availPcts) >= 3 {
-		boost += 0.10 * math.Max(0, float64(availPcts[2]-12))
-	}
-	if len(availPcts) >= 4 {
-		boost += 0.06 * math.Max(0, float64(availPcts[3]-12))
-	}
-	totalPct := sigClampInt(int(math.Round(float64(availPcts[0])+boost)), 0, 100)
-	totLvl, totLbl := interferenceLevelFromPct(totalPct)
-
-	st.InterferencePct = totalPct
-	st.InterferenceLevel = totLvl
-	st.InterferenceLabel = totLbl
-	st.InterferenceSources = sources
+	st.InterferencePct = sigClampInt(int(math.Round(float64(scores[peak])+boost)), 0, 100)
+	st.InterferenceLevel, st.InterferenceLabel = interferenceLevelFromPct(st.InterferencePct)
 }
 
 func enrichSignalDiagnosis(st *hostSignalStatus, s *server) {
@@ -1513,10 +1331,6 @@ func enrichSignalDiagnosis(st *hostSignalStatus, s *server) {
 	}
 }
 
-func dumpTelephonyRegistryHead(timeout time.Duration) (string, error) {
-	return dumpTelephonyRegistryHeadCtx(context.Background(), timeout)
-}
-
 func dumpTelephonyRegistryHeadCtx(parentCtx context.Context, timeout time.Duration) (string, error) {
 	bins := []string{"/system/bin/dumpsys", "dumpsys"}
 	var binPath string
@@ -1585,11 +1399,6 @@ func dumpTelephonyRegistryHeadCtx(parentCtx context.Context, timeout time.Durati
 	return sb.String(), nil
 }
 
-func runFastSystemCmd(timeout time.Duration, name string, args ...string) (string, error) {
-	out, err := ExecIsolatedAndroidCmd(context.Background(), timeout, name, args...)
-	return string(out), err
-}
-
 var (
 	rePhoneBlock        = regexp.MustCompile(`^\s*Phone Id\s*=\s*(-?\d+)`)
 	reActiveSub         = regexp.MustCompile(`(?i)\b(?:mActiveDataSubId|active\s*data\s*sub(?:scription)?\s*id)\s*[=:]\s*(-?\d+)`)
@@ -1631,79 +1440,6 @@ var (
 	reBandsArray        = regexp.MustCompile(`mBands\s*=\s*\[([0-9,\s]+)\]`)
 	reLteBwField        = regexp.MustCompile(`mBandwidth\s*=\s*(\d+)`)
 )
-
-type parsedServingCarrier struct {
-	IsPrimary     bool
-	IsNR          bool
-	ReportedNR    bool
-	Band          string
-	BandFromARFCN bool
-	BWMHz         int
-	ARFCN         int
-	PCI           int
-	HasPCI        bool
-}
-
-type parsedPhoneSlot struct {
-	PhoneID              int
-	SubID                int
-	DataConnState        int
-	AlphaLong            string
-	AlphaShort           string
-	MCCMNC               string
-	Ifaces               map[string]bool
-	HasNRValid           bool
-	NRRsrp               int
-	NRRsrq               int
-	NRSinr               int
-	HasNRRsrq            bool
-	HasNRSinr            bool
-	HasFallbackNRSignal  bool
-	FallbackNRRsrp       int
-	FallbackNRRsrq       int
-	FallbackNRSinr       int
-	HasFallbackNRRsrq    bool
-	HasFallbackNRSinr    bool
-	HasLTEValid          bool
-	LTERssi              int
-	HasLTERssi           bool
-	LTERsrp              int
-	LTERsrq              int
-	LTESinr              int
-	HasLTERsrq           bool
-	HasLTESinr           bool
-	HasFallbackLTESignal bool
-	FallbackLTERssi      int
-	HasFallbackLTERssi   bool
-	FallbackLTERsrp      int
-	FallbackLTERsrq      int
-	FallbackLTESinr      int
-	HasFallbackLTERsrq   bool
-	HasFallbackLTESinr   bool
-	IsSA                 bool
-	IsNSA                bool
-	ExplicitNSA          bool
-	NRConnected          bool
-	IsLTE                bool
-	Is5GA                bool
-	IsLTECA              bool
-	Carriers             []parsedServingCarrier
-	ServiceCellBWMHzs    []int
-	ExplicitNRBand       string
-	CellIDNRBands        map[int]string
-	FallbackNRBand       string
-	FallbackNRArfcn      int
-	FallbackNRPCI        int
-	HasFallbackNRPCI     bool
-	ExplicitLTEBand      string
-	CellIDLTEBands       map[int]string
-	FallbackLTEBand      string
-	FallbackLTEArfcn     int
-	FallbackLTEBWMHz     int
-	FallbackLTEPCI       int
-	HasFallbackLTEPCI    bool
-	SawSubID             bool
-}
 
 func sigValidSubID(v int) bool  { return v > 0 && v != sigUnavailable }
 func validRSRP(v int) bool      { return v != sigUnavailable && v >= -145 && v <= -40 }
@@ -1884,32 +1620,8 @@ func sigIsRegistryTopSection(trimmed string) bool {
 		strings.HasPrefix(low, "subscription")
 }
 
-func sigResolveMaxSlots(raw string) int {
-	tripleHW := puIsubTripleSimRE.MatchString(raw)
-	modemCount := 0
-	for _, line := range strings.Split(raw, "\n") {
-		if puIsLocalLogsHeader(line) {
-			break
-		}
-		if m := puIsubModemCountRE.FindStringSubmatch(line); m != nil {
-			if n, err := strconv.Atoi(m[1]); err == nil && n > 0 {
-				modemCount = n
-				break
-			}
-		}
-	}
-	switch {
-	case modemCount == 1:
-		return 1
-	case tripleHW && modemCount >= 3:
-		return 3
-	default:
-		return 2
-	}
-}
-
 func parseBandsBracket(s string, prefix string) string {
-	for _, part := range strings.Split(s, ",") {
+	for part := range strings.SplitSeq(s, ",") {
 		n, err := strconv.Atoi(strings.TrimSpace(part))
 		if err == nil && n > 0 && n < 1000 {
 			return prefix + strconv.Itoa(n)
@@ -1931,925 +1643,6 @@ func parseCellBandwidthsMHz(s string) []int {
 		}
 		out = append(out, khz/1000)
 	}
-	return out
-}
-
-// 切回 LTE 后，已注册的 NR 小区仍可能留在 mCellInfo 缓存里。
-// EN-DC 可用、5G 图标或基于缓存推定的载波制式，都不能证明当前仍连接 NR。
-func (sl *parsedPhoneSlot) canUseCachedNR() bool {
-	if (!sl.HasLTEValid && !sl.IsLTE) || sl.IsSA || sl.NRConnected {
-		return true
-	}
-	for _, c := range sl.Carriers {
-		if c.ReportedNR {
-			return true
-		}
-	}
-	return false
-}
-
-// 先确定数据卡再读信号。双卡切换时，缺少电平不能成为选另一槽的依据。
-// 返回值中的 bool 表示本次归属尚未确定，供面板提示重试。
-func selectSignalSlot(slots []*parsedPhoneSlot, iface string, active int) (*parsedPhoneSlot, bool) {
-	var linked, subscribed, connected, only *parsedPhoneSlot
-	var count, online int
-	for _, sl := range slots {
-		if sl.SawSubID && sl.SubID <= 0 {
-			continue
-		}
-		count++
-		only = sl
-		if iface != "" && sl.Ifaces[iface] {
-			if linked != nil {
-				return nil, true
-			}
-			linked = sl
-		}
-		if active > 0 && sl.SubID == active {
-			if subscribed != nil {
-				return nil, true
-			}
-			subscribed = sl
-		}
-		if sl.DataConnState == 2 {
-			connected = sl
-			online++
-		}
-	}
-	if active < 0 && count > 1 {
-		return nil, true
-	}
-	var chosen *parsedPhoneSlot
-	switch {
-	case linked != nil:
-		chosen = linked
-	// 没有活动链路时，允许用明确的活动订阅与槽位映射查看待机信号。
-	// 双卡都在线时，不能仅凭默认卡或缓存映射判定归属。
-	case subscribed != nil && (subscribed.SawSubID || online == 0):
-		chosen = subscribed
-	case online > 1:
-		return nil, true
-	case online == 1:
-		chosen = connected
-	case count == 1:
-		chosen = only
-	default:
-		return nil, count > 1
-	}
-	if (active > 0 && chosen.SubID != 0 && chosen.SubID != active) || (subscribed != nil && subscribed != chosen) ||
-		(online == 1 && connected != chosen) || (online > 1 && chosen.DataConnState >= 0 && chosen.DataConnState != 2) {
-		return nil, true
-	}
-	if chosen.SubID == 0 && active > 0 {
-		chosen.SubID = active
-	}
-	return chosen, false
-}
-
-func parseTelephonyRegistryDump(raw, wantIface string, nowUnix int64) hostSignalStatus {
-	return parseTelephonyRegistryDumpWithSubMap(raw, wantIface, nowUnix, nil)
-}
-
-func parseTelephonyRegistryDumpWithSubMap(raw, wantIface string, nowUnix int64, slotSubIDs map[int]int) hostSignalStatus {
-	wantIface = strings.TrimPrefix(strings.TrimSpace(wantIface), "v4-")
-	maxSlots := sigResolveMaxSlots(raw)
-	activeSubID := 0
-	defaultSubID := 0
-	defaultPhoneID := -1
-
-	var slots []*parsedPhoneSlot
-	var cur *parsedPhoneSlot
-	curIndent := -1
-	for _, line := range strings.Split(raw, "\n") {
-		if puIsLocalLogsHeader(line) {
-			cur = nil
-			break
-		}
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" {
-			continue
-		}
-		// -1 表示切卡中或同一份快照给出冲突订阅，0 表示 ROM 未提供。
-		if m := radioActiveSub.FindStringSubmatch(trimmed); m != nil {
-			id := radioNumber(m[1])
-			if !sigValidSubID(id) || (activeSubID != 0 && activeSubID != id) {
-				activeSubID = -1
-			} else {
-				activeSubID = id
-			}
-		} else if activeSubID == 0 {
-			// 兼容在组合字段中附带活动订阅的 ROM。
-			if m := reActiveSub.FindStringSubmatch(line); m != nil {
-				if id, err := strconv.Atoi(m[1]); err == nil && sigValidSubID(id) {
-					activeSubID = id
-				}
-			}
-		}
-		if defaultSubID == 0 {
-			if m := reDefaultSub.FindStringSubmatch(line); m != nil {
-				if id, err := strconv.Atoi(m[1]); err == nil && sigValidSubID(id) {
-					defaultSubID = id
-				}
-			}
-		}
-		if defaultPhoneID < 0 {
-			if m := reDefaultPhone.FindStringSubmatch(line); m != nil {
-				if pid, err := strconv.Atoi(m[1]); err == nil && pid >= 0 && pid < maxSlots {
-					defaultPhoneID = pid
-				}
-			}
-		}
-		if m := rePhoneBlock.FindStringSubmatch(line); m != nil {
-			pid, err := strconv.Atoi(m[1])
-			if err != nil || pid < 0 || pid >= maxSlots {
-				cur = nil
-				curIndent = -1
-				continue
-			}
-			curIndent = sigLineIndent(line)
-			cur = &parsedPhoneSlot{
-				PhoneID:        pid,
-				DataConnState:  -1,
-				Ifaces:         map[string]bool{},
-				CellIDNRBands:  map[int]string{},
-				CellIDLTEBands: map[int]string{},
-			}
-			slots = append(slots, cur)
-			continue
-		}
-		if cur == nil {
-			continue
-		}
-		lineIndent := sigLineIndent(line)
-		if sigIsRegistryTopSection(trimmed) || lineIndent == 0 || (curIndent > 0 && lineIndent <= curIndent) {
-			cur = nil
-			curIndent = -1
-			continue
-		}
-		if m := reSubIDField.FindStringSubmatch(line); m != nil {
-			cur.SawSubID = true
-			if cur.SubID == 0 {
-				if id, err := strconv.Atoi(m[1]); err == nil && sigValidSubID(id) {
-					cur.SubID = id
-				}
-			}
-		}
-		if m := reDataConnState.FindStringSubmatch(line); m != nil {
-			if m[1] == "CONNECTED" {
-				cur.DataConnState = 2
-			} else if stCode, err := strconv.Atoi(m[1]); err == nil {
-				cur.DataConnState = stCode
-			}
-		}
-		if m := reOperatorLong.FindStringSubmatch(line); m != nil && cur.AlphaLong == "" {
-			if v := cleanOperatorToken(m[1]); v != "" {
-				cur.AlphaLong = v
-			}
-		}
-		if m := reOperatorShrt.FindStringSubmatch(line); m != nil && cur.AlphaShort == "" {
-			if v := cleanOperatorToken(m[1]); v != "" {
-				cur.AlphaShort = v
-			}
-		}
-		if m := reOperatorNum.FindStringSubmatch(line); m != nil && cur.MCCMNC == "" {
-			cur.MCCMNC = m[1]
-		}
-		if cur.MCCMNC == "" {
-			if m := reMccMncPair.FindStringSubmatch(line); m != nil {
-				cur.MCCMNC = m[1] + m[2]
-			}
-		}
-		if bm := reCellBandwidths.FindStringSubmatch(line); bm != nil {
-			cur.ServiceCellBWMHzs = parseCellBandwidthsMHz(bm[1])
-		}
-		for _, ifName := range sigExtractNonVoiceDataIfaces(line) {
-			cur.Ifaces[ifName] = true
-			if phys := strings.TrimPrefix(ifName, "v4-"); phys != "" {
-				cur.Ifaces[phys] = true
-			}
-		}
-
-		isCellInfoLine := strings.Contains(line, "mCellInfo") || reCellInfoLineStart.MatchString(trimmed)
-		cellScanLine := line
-		if isCellInfoLine {
-			cellScanLine = sigStripUnregisteredCellInfo(line)
-			// mCellInfo 行仅将已注册小区的信号存为 fallback, 绝不覆盖主 mSignalStrength 实时电平(根除 RMX5010 9dB 偏差)!
-			hasRegMarker := !strings.Contains(cellScanLine, "mRegistered") || reCellRegisteredYes.MatchString(cellScanLine)
-			if hasRegMarker {
-				if m := reNrSignal.FindStringSubmatch(cellScanLine); m != nil && !cur.HasFallbackNRSignal {
-					rsrp, _ := strconv.Atoi(m[1])
-					rsrq, _ := strconv.Atoi(m[2])
-					sinr, _ := strconv.Atoi(m[3])
-					if validRSRP(rsrp) {
-						cur.HasFallbackNRSignal = true
-						cur.FallbackNRRsrp = rsrp
-						if validRSRQ(rsrq) {
-							cur.FallbackNRRsrq = rsrq
-							cur.HasFallbackNRRsrq = true
-						}
-						if validSINR(sinr) {
-							cur.FallbackNRSinr = sinr
-							cur.HasFallbackNRSinr = true
-						}
-					}
-				}
-				if m := reLteSignal.FindStringSubmatch(cellScanLine); m != nil && !cur.HasFallbackLTESignal {
-					rssi, _ := strconv.Atoi(m[1])
-					rsrp, _ := strconv.Atoi(m[2])
-					rsrq, _ := strconv.Atoi(m[3])
-					sinr, _ := strconv.Atoi(m[4])
-					if validRSRP(rsrp) {
-						cur.HasFallbackLTESignal = true
-						cur.FallbackLTERsrp = rsrp
-						if validRSSI(rssi) {
-							cur.FallbackLTERssi = rssi
-							cur.HasFallbackLTERssi = true
-						}
-						if validRSRQ(rsrq) {
-							cur.FallbackLTERsrq = rsrq
-							cur.HasFallbackLTERsrq = true
-						}
-						if validSINR(sinr) {
-							cur.FallbackLTESinr = sinr
-							cur.HasFallbackLTESinr = true
-						}
-					}
-				}
-			}
-		} else {
-			if m := reNrSignal.FindStringSubmatch(line); m != nil {
-				rsrp, _ := strconv.Atoi(m[1])
-				rsrq, _ := strconv.Atoi(m[2])
-				sinr, _ := strconv.Atoi(m[3])
-				if validRSRP(rsrp) {
-					cur.HasNRValid = true
-					cur.NRRsrp = rsrp
-					if validRSRQ(rsrq) {
-						cur.NRRsrq = rsrq
-						cur.HasNRRsrq = true
-					}
-					if validSINR(sinr) {
-						cur.NRSinr = sinr
-						cur.HasNRSinr = true
-					}
-				}
-			}
-			if m := reLteSignal.FindStringSubmatch(line); m != nil {
-				rssi, _ := strconv.Atoi(m[1])
-				rsrp, _ := strconv.Atoi(m[2])
-				rsrq, _ := strconv.Atoi(m[3])
-				sinr, _ := strconv.Atoi(m[4])
-				if validRSRP(rsrp) {
-					cur.HasLTEValid = true
-					cur.LTERsrp = rsrp
-					if validRSSI(rssi) {
-						cur.LTERssi = rssi
-						cur.HasLTERssi = true
-					}
-					if validRSRQ(rsrq) {
-						cur.LTERsrq = rsrq
-						cur.HasLTERsrq = true
-					}
-					if validSINR(sinr) {
-						cur.LTESinr = sinr
-						cur.HasLTESinr = true
-					}
-				}
-			}
-		}
-
-		for _, am := range reAccessTech.FindAllStringSubmatch(line, -1) {
-			tech := strings.ToUpper(strings.TrimSpace(am[1]))
-			techNorm := strings.NewReplacer(" ", "_", "-", "_").Replace(tech)
-			switch {
-			case techNorm == "NR" || techNorm == "NR_SA":
-				cur.IsSA = true
-			case techNorm == "NR_NSA":
-				cur.NRConnected = true
-				cur.IsNSA = true
-				cur.ExplicitNSA = true
-			case techNorm == "NR_ADVANCED" || techNorm == "NR_MMWAVE":
-				cur.IsSA = true
-				cur.Is5GA = true
-			case strings.Contains(techNorm, "LTE"):
-				cur.IsLTE = true
-				if strings.Contains(techNorm, "CA") {
-					cur.IsLTECA = true
-				}
-			}
-		}
-		if reRilDataRadioSA.MatchString(line) {
-			cur.IsSA = true
-		}
-		if reRilDataRadioNSA.MatchString(line) {
-			cur.NRConnected = true
-			cur.IsNSA = true
-			cur.ExplicitNSA = true
-		}
-		if reNrConnected.MatchString(line) {
-			cur.NRConnected = true
-		}
-		if reEndcAvail.MatchString(line) || cur.NRConnected {
-			cur.IsNSA = true
-		}
-		for _, dm := range reDispOverride.FindAllStringSubmatch(line, -1) {
-			switch dm[1] {
-			case "NR_NSA":
-				cur.IsNSA = true
-				cur.ExplicitNSA = true
-			case "NR_ADVANCED", "NR_MMWAVE":
-				// 严禁把 SA 下的 NR_ADVANCED (5G-A) 误标为 NSA!
-				cur.Is5GA = true
-			case "LTE_CA", "LTE_ADVANCED_PRO":
-				cur.IsLTECA = true
-			}
-		}
-
-		// 提取 CellIdentityNr / CellIdentityLte 频段、频点与 PCI (使用平衡花括号提取并屏蔽未注册邻区污染)
-		for _, nrBlk := range sigExtractBracedBlocks(cellScanLine, "CellIdentityNr") {
-			var arfcn, pci, bw int
-			var hasPCI bool
-			var explicitBand, band string
-			if am := reNrArfcnField.FindStringSubmatch(nrBlk); am != nil {
-				if v, err := strconv.Atoi(am[1]); err == nil && v > 0 && v != sigUnavailable {
-					arfcn = v
-				}
-			}
-			if pm := rePciField.FindStringSubmatch(nrBlk); pm != nil {
-				if v, err := strconv.Atoi(pm[1]); err == nil && validNRPCI(v) {
-					pci = v
-					hasPCI = true
-				}
-			}
-			if bm := reBandsArray.FindStringSubmatch(nrBlk); bm != nil {
-				explicitBand = parseBandsBracket(bm[1], "n")
-				band = explicitBand
-			}
-			if bwm := reLteBwField.FindStringSubmatch(nrBlk); bwm != nil {
-				if khz, err := strconv.Atoi(bwm[1]); err == nil && khz >= 1000 && khz <= 400000 {
-					bw = khz / 1000
-				}
-			}
-			if pci == 0 && arfcn == 0 && band == "" && bw == 0 {
-				continue
-			}
-			if explicitBand != "" {
-				if arfcn > 0 && (!isCellInfoLine || cur.CellIDNRBands[arfcn] == "") {
-					cur.CellIDNRBands[arfcn] = explicitBand
-				}
-				if !isCellInfoLine || cur.ExplicitNRBand == "" {
-					cur.ExplicitNRBand = explicitBand
-				}
-			}
-			if arfcn > 0 {
-				if !isCellInfoLine || cur.FallbackNRArfcn == 0 {
-					cur.FallbackNRArfcn = arfcn
-				}
-				if band == "" {
-					band, _ = nrBandFromARFCN(arfcn, cur.MCCMNC)
-				}
-			}
-			if hasPCI && (!isCellInfoLine || !cur.HasFallbackNRPCI) {
-				cur.FallbackNRPCI = pci
-				cur.HasFallbackNRPCI = true
-			}
-			if band != "" && (cur.FallbackNRBand == "" || (!isCellInfoLine && explicitBand != "")) {
-				cur.FallbackNRBand = band
-			}
-		}
-		for _, lteBlk := range sigExtractBracedBlocks(cellScanLine, "CellIdentityLte") {
-			var earfcn, pci, bw int
-			var hasEarfcn, hasPCI bool
-			var explicitBand, band string
-			if am := reEarfcnField.FindStringSubmatch(lteBlk); am != nil {
-				if v, err := strconv.Atoi(am[1]); err == nil && v >= 0 && v != sigUnavailable {
-					earfcn = v
-					hasEarfcn = true
-				}
-			}
-			if pm := rePciField.FindStringSubmatch(lteBlk); pm != nil {
-				if v, err := strconv.Atoi(pm[1]); err == nil && validLTEPCI(v) {
-					pci = v
-					hasPCI = true
-				}
-			}
-			if bm := reBandsArray.FindStringSubmatch(lteBlk); bm != nil {
-				explicitBand = parseBandsBracket(bm[1], "B")
-				band = explicitBand
-			}
-			if bwm := reLteBwField.FindStringSubmatch(lteBlk); bwm != nil {
-				if khz, err := strconv.Atoi(bwm[1]); err == nil && khz >= 1000 && khz <= 100000 {
-					bw = khz / 1000
-				}
-			}
-			if pci == 0 && earfcn == 0 && band == "" && bw == 0 {
-				continue
-			}
-			if explicitBand != "" {
-				if hasEarfcn && (!isCellInfoLine || cur.CellIDLTEBands[earfcn] == "") {
-					cur.CellIDLTEBands[earfcn] = explicitBand
-				}
-				if !isCellInfoLine || cur.ExplicitLTEBand == "" {
-					cur.ExplicitLTEBand = explicitBand
-				}
-			}
-			if hasEarfcn {
-				if !isCellInfoLine || cur.FallbackLTEArfcn == 0 {
-					cur.FallbackLTEArfcn = earfcn
-				}
-				if band == "" {
-					band, _ = lteBandFromEARFCN(earfcn)
-				}
-			}
-			if hasPCI && (!isCellInfoLine || !cur.HasFallbackLTEPCI) {
-				cur.FallbackLTEPCI = pci
-				cur.HasFallbackLTEPCI = true
-			}
-			if band != "" && (cur.FallbackLTEBand == "" || (!isCellInfoLine && explicitBand != "")) {
-				cur.FallbackLTEBand = band
-			}
-			if bw > 0 && (cur.FallbackLTEBWMHz == 0 || !isCellInfoLine) {
-				cur.FallbackLTEBWMHz = bw
-			}
-		}
-
-		// 提取 PhysicalChannelConfigList 中全部主/辅载波 (PrimaryServing + SecondaryServing), 支持 5G-A 2CC/3CC 聚合计算
-		if strings.Contains(line, "mConnectionStatus") {
-			entries := rePhysChanEntry.FindAllString(line, -1)
-			if len(entries) == 0 {
-				entries = []string{line}
-			}
-			// 仅采信最新一行非空的 PhysicalChannelConfigList 快照, 避免历史同槽行重复累加
-			var lineCarriers []parsedServingCarrier
-			for _, ent := range entries {
-				sm := reChanConnStatus.FindStringSubmatch(ent)
-				if sm == nil {
-					continue
-				}
-				isPri := sm[1] == "PrimaryServing" || sm[1] == "1"
-				isNR, reportedNR := false, false
-				if nm := reChanNetType.FindStringSubmatch(ent); nm != nil {
-					isNR = nm[1] == "NR" || nm[1] == "20"
-					reportedNR = isNR
-				} else if (cur.HasNRValid || (cur.HasFallbackNRSignal && !cur.HasLTEValid)) && !cur.IsLTE {
-					isNR = true
-				}
-				var arfcn, bwMHz, pci int
-				var hasPCI bool
-				if cm := reChanDLArfcn.FindStringSubmatch(ent); cm != nil {
-					if v, err := strconv.Atoi(cm[1]); err == nil && v > 0 && v != sigUnavailable {
-						arfcn = v
-					}
-				}
-				if bm := reChanDLKhz.FindStringSubmatch(ent); bm != nil {
-					if khz, err := strconv.Atoi(bm[1]); err == nil && khz >= 1000 && khz <= 400000 {
-						bwMHz = khz / 1000
-					}
-				}
-				if pm := rePhysCellId.FindStringSubmatch(ent); pm != nil {
-					if v, err := strconv.Atoi(pm[1]); err == nil {
-						if (isNR && validNRPCI(v)) || (!isNR && validLTEPCI(v)) {
-							pci = v
-							hasPCI = true
-						}
-					}
-				}
-				bandStr := ""
-				bandFromARFCN := false
-				if mdm := reChanBand.FindStringSubmatch(ent); mdm != nil {
-					if bNum, err := strconv.Atoi(mdm[1]); err == nil && bNum > 0 && bNum < 1000 {
-						if isNR {
-							bandStr = "n" + strconv.Itoa(bNum)
-						} else {
-							bandStr = "B" + strconv.Itoa(bNum)
-						}
-					}
-				}
-				// 仅当通道自身 pci==0 且无频段/带宽/频点 全空占位时立即跳过(严禁先回填 CellIdentity.mBands 导致全零假 PCI=0 留存!),
-				// 同时严禁盲删带有频段/带宽/频点的合法 3GPP PCI=0!
-				if hasPCI && pci == 0 && bandStr == "" && bwMHz == 0 && arfcn == 0 {
-					continue
-				}
-				// 当 mBand=0 时优先采用 CellIdentity 已给出的 mBands, 再回退 ARFCN 查表
-				if bandStr == "" {
-					if isNR {
-						if arfcn > 0 && cur.CellIDNRBands[arfcn] != "" {
-							bandStr = cur.CellIDNRBands[arfcn]
-						} else if isPri && cur.ExplicitNRBand != "" && (arfcn == 0 || cur.FallbackNRArfcn == 0 || arfcn == cur.FallbackNRArfcn) {
-							bandStr = cur.ExplicitNRBand
-						} else if arfcn > 0 {
-							bandStr, _ = nrBandFromARFCN(arfcn, cur.MCCMNC)
-							bandFromARFCN = bandStr != ""
-						}
-					} else {
-						if arfcn > 0 && cur.CellIDLTEBands[arfcn] != "" {
-							bandStr = cur.CellIDLTEBands[arfcn]
-						} else if isPri && cur.ExplicitLTEBand != "" && (arfcn == 0 || cur.FallbackLTEArfcn == 0 || arfcn == cur.FallbackLTEArfcn) {
-							bandStr = cur.ExplicitLTEBand
-						} else if arfcn > 0 {
-							bandStr, _ = lteBandFromEARFCN(arfcn)
-							bandFromARFCN = bandStr != ""
-						}
-					}
-				}
-				if bandStr != "" || bwMHz > 0 || arfcn > 0 || hasPCI {
-					lineCarriers = append(lineCarriers, parsedServingCarrier{
-						IsPrimary:     isPri,
-						IsNR:          isNR,
-						ReportedNR:    reportedNR,
-						Band:          bandStr,
-						BandFromARFCN: bandFromARFCN,
-						BWMHz:         bwMHz,
-						ARFCN:         arfcn,
-						PCI:           pci,
-						HasPCI:        hasPCI,
-					})
-				}
-			}
-			if len(lineCarriers) > 0 {
-				cur.Carriers = lineCarriers
-			}
-		}
-	}
-
-	filteredSlots := make([]*parsedPhoneSlot, 0, len(slots))
-	for _, sl := range slots {
-		// 仅当该槽主 mSignalStrength 未提取到有效值时, 兜底启用已注册 CellInfo 的电平
-		if !sl.HasNRValid && sl.HasFallbackNRSignal && sl.canUseCachedNR() {
-			sl.HasNRValid = true
-			sl.NRRsrp = sl.FallbackNRRsrp
-			sl.NRRsrq = sl.FallbackNRRsrq
-			sl.HasNRRsrq = sl.HasFallbackNRRsrq
-			sl.NRSinr = sl.FallbackNRSinr
-			sl.HasNRSinr = sl.HasFallbackNRSinr
-		}
-		if !sl.HasLTEValid && sl.HasFallbackLTESignal {
-			sl.HasLTEValid = true
-			sl.LTERsrp = sl.FallbackLTERsrp
-			sl.LTERssi = sl.FallbackLTERssi
-			sl.HasLTERssi = sl.HasFallbackLTERssi
-			sl.LTERsrq = sl.FallbackLTERsrq
-			sl.HasLTERsrq = sl.HasFallbackLTERsrq
-			sl.LTESinr = sl.FallbackLTESinr
-			sl.HasLTESinr = sl.HasFallbackLTESinr
-		}
-		// Phone Id 块缺 mSubId= (SubID==0) 时联动 phoneUsage 的 isub 槽位映射或底部 mDefaultPhoneId/mDefaultSubId 回填
-		if sl.SubID == 0 && !sl.SawSubID {
-			if slotSubIDs != nil {
-				if id := slotSubIDs[sl.PhoneID+1]; sigValidSubID(id) {
-					sl.SubID = id
-				}
-			}
-			if sl.SubID == 0 && defaultPhoneID == sl.PhoneID && sigValidSubID(defaultSubID) {
-				sl.SubID = defaultSubID
-			}
-		}
-		mcc := ""
-		if len(sl.MCCMNC) >= 3 {
-			mcc = sl.MCCMNC[:3]
-		}
-		if puIsCloudVirtualSim(mcc, "", sl.AlphaLong, sl.AlphaShort) {
-			continue
-		}
-		filteredSlots = append(filteredSlots, sl)
-	}
-	slots = filteredSlots
-
-	chosen, ambiguous := selectSignalSlot(slots, wantIface, activeSubID)
-	if ambiguous {
-		return hostSignalStatus{
-			Mode: "unknown", RAT: "Unknown", UpstreamIface: wantIface,
-			Quality: "unknown", QualityCN: "上网卡待确认", RFCeilingFactor: 1,
-			Diagnosis: "idle", DiagnosisCN: "上网卡槽待确认，请等待网络稳定后刷新。",
-			UpdatedAt: nowUnix,
-		}
-	}
-	if chosen == nil || (!chosen.HasNRValid && !chosen.HasLTEValid) {
-		return hostSignalStatus{Available: false, UpdatedAt: nowUnix}
-	}
-	if wantIface == "" {
-		for ifc := range chosen.Ifaces {
-			if !strings.HasPrefix(ifc, "v4-") && (wantIface == "" || ifc < wantIface) {
-				wantIface = ifc
-			}
-		}
-	}
-
-	// 汇总主载波、多载波聚合信息与物理小区标识
-	var priBand string
-	var priBW, priArfcn, totalBW, nrCount, activeCount int
-	primaryIndex := -1
-	var nrPCI, ltePCI int
-	var hasNRPCI, hasLTEPCI bool
-	var comboParts []string
-	var outCarriers []SignalCarrierInfo
-	wantNR := chosen.HasNRValid
-	isEffectiveNSA := chosen.IsNSA && (!chosen.IsSA || chosen.ExplicitNSA)
-
-	for _, c := range chosen.Carriers {
-		if wantNR && !c.IsNR && !isEffectiveNSA {
-			continue
-		}
-		// 若 CellIdentity 行出现在 PhysicalChannelConfigList 之后, 再次优先校准 mBands
-		if c.BandFromARFCN || c.Band == "" {
-			if c.IsNR {
-				if c.ARFCN > 0 && chosen.CellIDNRBands[c.ARFCN] != "" {
-					c.Band = chosen.CellIDNRBands[c.ARFCN]
-				} else if c.IsPrimary && chosen.ExplicitNRBand != "" && (c.ARFCN == 0 || chosen.FallbackNRArfcn == 0 || c.ARFCN == chosen.FallbackNRArfcn) {
-					c.Band = chosen.ExplicitNRBand
-				}
-			} else {
-				if c.ARFCN > 0 && chosen.CellIDLTEBands[c.ARFCN] != "" {
-					c.Band = chosen.CellIDLTEBands[c.ARFCN]
-				} else if c.IsPrimary && chosen.ExplicitLTEBand != "" && (c.ARFCN == 0 || chosen.FallbackLTEArfcn == 0 || c.ARFCN == chosen.FallbackLTEArfcn) {
-					c.Band = chosen.ExplicitLTEBand
-				}
-			}
-		}
-		activeCount++
-		if c.IsNR {
-			nrCount++
-			if c.HasPCI && (!hasNRPCI || c.IsPrimary) {
-				nrPCI = c.PCI
-				hasNRPCI = true
-			}
-		} else if c.HasPCI && (!hasLTEPCI || c.IsPrimary) {
-			ltePCI = c.PCI
-			hasLTEPCI = true
-		}
-		if c.Band != "" {
-			comboParts = append(comboParts, c.Band)
-		}
-		// 某些 ROM 先列辅载波。保留原数组顺序，主载波依据角色选择。
-		if c.IsPrimary && primaryIndex < 0 {
-			primaryIndex = len(outCarriers)
-		}
-
-		netType := "LTE"
-		if c.IsNR {
-			netType = "NR"
-		}
-		cFreq := lookupBandFreqMHz(c.Band)
-		if cFreq == 0 && c.ARFCN > 0 {
-			if c.IsNR {
-				_, cFreq = nrBandFromARFCN(c.ARFCN, chosen.MCCMNC)
-			} else {
-				_, cFreq = lteBandFromEARFCN(c.ARFCN)
-			}
-		}
-		cPCI, cHasPCI := c.PCI, c.HasPCI
-		if !cHasPCI && c.IsPrimary {
-			if c.IsNR && chosen.HasFallbackNRPCI {
-				cPCI, cHasPCI = chosen.FallbackNRPCI, true
-			} else if !c.IsNR && chosen.HasFallbackLTEPCI {
-				cPCI, cHasPCI = chosen.FallbackLTEPCI, true
-			}
-		}
-		outCarriers = append(outCarriers, SignalCarrierInfo{
-			IsPrimary: c.IsPrimary,
-			NetType:   netType,
-			Band:      c.Band,
-			BWMHz:     c.BWMHz,
-			ARFCN:     c.ARFCN,
-			FreqMHz:   cFreq,
-			PCI:       cPCI,
-			HasPCI:    cHasPCI,
-		})
-	}
-
-	if primaryIndex >= 0 {
-		primary := outCarriers[primaryIndex]
-		priBand, priBW, priArfcn = primary.Band, primary.BWMHz, primary.ARFCN
-	}
-
-	if !hasNRPCI && chosen.HasFallbackNRPCI {
-		nrPCI = chosen.FallbackNRPCI
-		hasNRPCI = true
-	}
-	if !hasLTEPCI && chosen.HasFallbackLTEPCI {
-		ltePCI = chosen.FallbackLTEPCI
-		hasLTEPCI = true
-	}
-
-	// 若 PhysicalChannelConfigList 未给出频段, 启用 CellIdentity mBands / NR-ARFCN / EARFCN 兜底反推
-	if wantNR {
-		if priBand == "" {
-			if chosen.ExplicitNRBand != "" {
-				priBand = chosen.ExplicitNRBand
-			} else {
-				priBand = chosen.FallbackNRBand
-			}
-		}
-		if priArfcn == 0 {
-			priArfcn = chosen.FallbackNRArfcn
-		}
-		if priBand == "" && priArfcn > 0 {
-			priBand, _ = nrBandFromARFCN(priArfcn, chosen.MCCMNC)
-		}
-	} else {
-		if priBand == "" {
-			if chosen.ExplicitLTEBand != "" {
-				priBand = chosen.ExplicitLTEBand
-			} else {
-				priBand = chosen.FallbackLTEBand
-			}
-		}
-		if priArfcn == 0 {
-			priArfcn = chosen.FallbackLTEArfcn
-		}
-		if priBW == 0 && (priArfcn == 0 || chosen.FallbackLTEArfcn == 0 || priArfcn == chosen.FallbackLTEArfcn) &&
-			(priBand == "" || chosen.ExplicitLTEBand == "" || priBand == chosen.ExplicitLTEBand) {
-			priBW = chosen.FallbackLTEBWMHz
-		}
-		if priBand == "" && priArfcn > 0 {
-			priBand, _ = lteBandFromEARFCN(priArfcn)
-		}
-	}
-
-	// 只有等长时才逐项回填。宽度缺失保留原下标，不能把辅载波计入两次。
-	widths := chosen.ServiceCellBWMHzs
-	if len(widths) == len(outCarriers) {
-		for i, bw := range widths {
-			if outCarriers[i].BWMHz == 0 {
-				outCarriers[i].BWMHz = bw
-			}
-		}
-	} else if priBW == 0 && len(widths) > 0 {
-		priBW = widths[0]
-	}
-	if primaryIndex >= 0 {
-		primary := &outCarriers[primaryIndex]
-		if primary.BWMHz == 0 {
-			primary.BWMHz = priBW
-		}
-		priBW = primary.BWMHz
-	}
-	// 按最终分项计算，避免只上报部分物理载波带宽时把刚补齐的数值漏掉。
-	for _, c := range outCarriers {
-		totalBW += c.BWMHz
-	}
-	reported, serviceBW := 0, 0
-	for _, bw := range widths {
-		if bw > 0 {
-			reported++
-			serviceBW += bw
-		}
-	}
-	activeCount = max(activeCount, reported)
-	if len(widths) > len(outCarriers) {
-		totalBW = max(totalBW, serviceBW)
-	}
-	totalBW = max(totalBW, priBW)
-	if activeCount == 0 && priBand != "" {
-		activeCount = 1
-	}
-	bandCombo := strings.Join(comboParts, "+")
-	if bandCombo == "" && priBand != "" {
-		bandCombo = priBand
-	}
-
-	is5GA := false
-	if wantNR && (chosen.Is5GA || nrCount >= 2 || totalBW >= 140) {
-		is5GA = true
-	}
-
-	carrierFull, carrierShort, sharingMode := normalizeCarrierAndMOCN(
-		chosen.AlphaLong, chosen.AlphaShort, chosen.MCCMNC, priBand, bandCombo,
-	)
-
-	freqMHz := lookupBandFreqMHz(priBand)
-	if freqMHz == 0 && priArfcn > 0 {
-		if wantNR {
-			_, freqMHz = nrBandFromARFCN(priArfcn, chosen.MCCMNC)
-		} else {
-			_, freqMHz = lteBandFromEARFCN(priArfcn)
-		}
-	}
-
-	out := hostSignalStatus{
-		Available:     true,
-		Mode:          "cellular",
-		Is5GA:         is5GA,
-		Slot:          chosen.PhoneID + 1,
-		SubID:         chosen.SubID,
-		Carrier:       carrierFull,
-		CarrierShort:  carrierShort,
-		MCCMNC:        chosen.MCCMNC,
-		SharingMode:   sharingMode,
-		UpstreamIface: wantIface,
-		Band:          priBand,
-		BandwidthMHz:  priBW,
-		BWMHz:         priBW,
-		BandCombo:     bandCombo,
-		TotalBWMHz:    totalBW,
-		CACount:       activeCount,
-		ARFCN:         priArfcn,
-		FreqMHz:       freqMHz,
-		BandTrait:     describeBandTrait(priBand, bandCombo, totalBW, activeCount, false),
-		UpdatedAt:     nowUnix,
-	}
-
-	// 强制优先采信有效 NR 载波指标 (规避 mLteAsPrimaryInNrNsa=true 导致的 LTE 锚点假满格)
-	hasValidRSRQ := false
-	if chosen.HasNRValid {
-		out.RSRPdBm = chosen.NRRsrp
-		out.RSRQdB = chosen.NRRsrq
-		out.HasRSRQ = chosen.HasNRRsrq
-		out.SINRdB = chosen.NRSinr
-		out.HasSINR = chosen.HasNRSinr
-		hasValidRSRQ = chosen.HasNRRsrq
-		if hasNRPCI {
-			out.PCI = nrPCI
-			out.HasPCI = true
-		}
-		if chosen.HasLTEValid {
-			out.LTERSRPdBm = chosen.LTERsrp
-			if chosen.HasLTERsrq {
-				out.LTERSRQdB = chosen.LTERsrq
-			}
-			if chosen.HasLTESinr {
-				out.LTESINRdB = chosen.LTESinr
-				out.HasLTESINR = true
-				if !out.HasSINR {
-					out.SINRdB = chosen.LTESinr
-					out.HasSINR = true
-				}
-			}
-			if chosen.HasLTERssi {
-				out.RSSIdBm = chosen.LTERssi
-			}
-			if hasLTEPCI {
-				out.LTEPCI = ltePCI
-				out.HasLTEPCI = true
-			}
-		}
-		// 若明确为 SA 且未启用 EN-DC 锚点, RAT 记为 "5G SA", 否则记为 "5G NSA" (100% 保持既有单测兼容);
-		// 5G-A 图标展示统一走 DisplayRAT = "5G-A"。
-		if chosen.IsSA && !isEffectiveNSA {
-			out.RAT = "5G SA"
-		} else if chosen.IsSA && !chosen.HasLTEValid && !chosen.ExplicitNSA {
-			out.RAT = "5G SA"
-		} else {
-			out.RAT = "5G NSA"
-		}
-		if is5GA {
-			out.DisplayRAT = "5G-A"
-		} else {
-			out.DisplayRAT = out.RAT
-		}
-	} else {
-		out.RSRPdBm = chosen.LTERsrp
-		out.RSRQdB = chosen.LTERsrq
-		out.HasRSRQ = chosen.HasLTERsrq
-		out.SINRdB = chosen.LTESinr
-		out.HasSINR = chosen.HasLTESinr
-		out.LTESINRdB = chosen.LTESinr
-		out.HasLTESINR = chosen.HasLTESinr
-		hasValidRSRQ = chosen.HasLTERsrq
-		if chosen.HasLTERssi {
-			out.RSSIdBm = chosen.LTERssi
-		}
-		if hasLTEPCI {
-			out.PCI = ltePCI
-			out.HasPCI = true
-		}
-		out.RAT = "4G LTE"
-		if chosen.IsLTECA || activeCount >= 2 {
-			out.DisplayRAT = "4G+"
-		} else {
-			out.DisplayRAT = "4G LTE"
-		}
-	}
-
-	if len(outCarriers) == 0 && (priBand != "" || priArfcn > 0 || out.HasPCI) {
-		netType := "LTE"
-		if wantNR {
-			netType = "NR"
-		}
-		outCarriers = []SignalCarrierInfo{
-			{
-				IsPrimary: true,
-				NetType:   netType,
-				Band:      priBand,
-				BWMHz:     priBW,
-				ARFCN:     priArfcn,
-				FreqMHz:   freqMHz,
-				PCI:       out.PCI,
-				HasPCI:    out.HasPCI,
-			},
-		}
-	}
-	out.Carriers = outCarriers
-
-	out.Bars, out.Quality, out.QualityCN, out.RFCeilingFactor = scoreCellularSignal4D(
-		out.RSRPdBm, out.SINRdB, out.RSRQdB, out.HasSINR, hasValidRSRQ, strings.HasPrefix(out.RAT, "5G"), is5GA,
-	)
-	out.RSRPLabel, out.SINRLabel, out.RSRQLabel, out.SpeedPotentialPct, out.SpeedPotentialText = build4DSignalLabels(
-		out.RSRPdBm, out.SINRdB, out.RSRQdB, out.HasSINR, hasValidRSRQ, out.RFCeilingFactor, false, 0,
-	)
-	out.Diagnosis = "ok"
-	out.DiagnosisCN = "蜂窝射频状态已同步"
-	computeInterference4D(&out, autorateStatus{})
 	return out
 }
 
@@ -2939,15 +1732,10 @@ var (
 	reWifiMLOState      = regexp.MustCompile(`(?i)\bstate\s*[=:]\s*([A-Za-z0-9_]+)`)
 )
 
-type parsedWifiMLOLink struct {
-	Band     string
-	Channel  int
-	FreqMHz  int
-	BWMHz    int
-	RSSI     int
-	HasRSSI  bool
-	LinkMbps int
-	MAC      string
+// 链路地址只在解析期间使用，返回给界面的载波明细不含地址。
+type wifiLink struct {
+	SignalCarrierInfo
+	mac string
 }
 
 func validWifiRSSI(v int) bool {
@@ -3086,21 +1874,19 @@ func parseWifiBandwidthMHz(text string) int {
 }
 
 func parseWifiSpeedMbps(text string) int {
-	best := 0
-	for _, m := range reWifiTxSpeed.FindAllStringSubmatch(text, -1) {
-		if v, err := strconv.Atoi(m[1]); err == nil && v > best {
-			best = v
+	// 取最大的发送速率，只有无有效发送速率时才看接收速率。
+	for _, re := range []*regexp.Regexp{reWifiTxSpeed, reWifiRxSpeed} {
+		best := 0
+		for _, m := range re.FindAllStringSubmatch(text, -1) {
+			if v, err := strconv.Atoi(m[1]); err == nil {
+				best = max(best, v)
+			}
+		}
+		if best > 0 {
+			return best
 		}
 	}
-	if best > 0 {
-		return best
-	}
-	for _, m := range reWifiRxSpeed.FindAllStringSubmatch(text, -1) {
-		if v, err := strconv.Atoi(m[1]); err == nil && v > best {
-			best = v
-		}
-	}
-	return best
+	return 0
 }
 
 func extractWifiMLOLinkBlocks(mloRaw string) []string {
@@ -3135,71 +1921,55 @@ func extractWifiMLOLinkBlocks(mloRaw string) []string {
 
 	var blocks []string
 	var cur strings.Builder
-	inLink := false
 	baseIndent := -1
-	for _, line := range strings.Split(mloRaw, "\n") {
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" {
+	for line := range strings.SplitSeq(mloRaw, "\n") {
+		if strings.TrimSpace(line) == "" {
 			continue
 		}
 		indent := sigLineIndent(line)
 		if reWifiMLOLinkHdr.MatchString(line) {
-			if inLink && cur.Len() > 0 {
+			if cur.Len() > 0 {
 				blocks = append(blocks, cur.String())
 				cur.Reset()
 			}
-			inLink = true
 			if baseIndent < 0 || indent < baseIndent {
 				baseIndent = indent
 			}
-			cur.WriteString(line)
-			cur.WriteByte('\n')
+		} else if baseIndent < 0 {
 			continue
+		} else if indent == 0 || indent < baseIndent {
+			break
 		}
-		if inLink {
-			if indent == 0 || (baseIndent > 0 && indent < baseIndent) {
-				break
-			}
-			cur.WriteString(line)
-			cur.WriteByte('\n')
-		}
+		cur.WriteString(line)
+		cur.WriteByte('\n')
 	}
-	if inLink && cur.Len() > 0 {
+	if cur.Len() > 0 {
 		blocks = append(blocks, cur.String())
 	}
 	return blocks
 }
 
-func parseSingleWifiMLOLink(blk string) (parsedWifiMLOLink, bool) {
-	var out parsedWifiMLOLink
-	explicitActive := false
-	if sm := reWifiMLOState.FindStringSubmatch(blk); sm != nil {
-		st := strings.ToUpper(strings.TrimSpace(sm[1]))
-		if strings.Contains(st, "IDLE") ||
-			strings.Contains(st, "INACTIVE") ||
-			strings.Contains(st, "UNASSOCIATED") ||
-			strings.Contains(st, "INVALID") ||
-			strings.Contains(st, "DISCONNECTED") ||
-			strings.Contains(st, "DISABLED") ||
-			st == "OFF" || st == "0" || st == "1" || st == "2" {
-			return out, false
-		}
-		if strings.Contains(st, "ACTIVE") || strings.Contains(st, "CONNECTED") || strings.Contains(st, "ASSOCIATED") || st == "3" {
-			explicitActive = true
+func wifiPowerField(re *regexp.Regexp, text string) int {
+	if m := re.FindStringSubmatch(text); m != nil {
+		if v, err := strconv.Atoi(m[1]); err == nil {
+			return v
 		}
 	}
-	if rm := reWifiRSSI.FindStringSubmatch(blk); rm != nil {
-		if v, err := strconv.Atoi(rm[1]); err == nil {
-			if validWifiRSSI(v) {
-				out.RSSI = v
-				out.HasRSSI = true
-			} else if v < -100 {
-				// 如 -127 dBm 未关联/休眠哨兵
-				if !explicitActive {
-					return out, false
-				}
-			}
-		}
+	return 0
+}
+
+func wifiAddressField(re *regexp.Regexp, text string) string {
+	if m := re.FindStringSubmatch(text); m != nil && validWifiBSSID(m[1]) {
+		return m[1]
+	}
+	return ""
+}
+
+// 顶层和每条链路共用频率、信道、带宽与速率的单位和补齐规则。
+func parseWifiCarrier(blk string, rssi int) SignalCarrierInfo {
+	var out SignalCarrierInfo
+	if validWifiRSSI(rssi) {
+		out.RSSIdBm = rssi
 	}
 	out.LinkMbps = parseWifiSpeedMbps(blk)
 	if fm := reWifiFreq.FindStringSubmatch(blk); fm != nil {
@@ -3223,19 +1993,74 @@ func parseSingleWifiMLOLink(blk string) (parsedWifiMLOLink, bool) {
 		out.Band, out.FreqMHz = wifiChannelToFreq(out.Band, out.Channel)
 	}
 	out.BWMHz = parseWifiBandwidthMHz(blk)
-	if mm := reWifiMloMac.FindStringSubmatch(blk); mm != nil && validWifiBSSID(mm[1]) {
-		out.MAC = mm[1]
-	} else if bm := reWifiBSSID.FindStringSubmatch(blk); bm != nil && validWifiBSSID(bm[1]) {
-		out.MAC = bm[1]
-	}
+	return out
+}
 
-	if out.Band == "" {
+func parseSingleWifiMLOLink(blk string, topRSSI int) (wifiLink, bool) {
+	var out wifiLink
+	explicitActive := false
+	if sm := reWifiMLOState.FindStringSubmatch(blk); sm != nil {
+		st := strings.ToUpper(strings.TrimSpace(sm[1]))
+		if strings.Contains(st, "IDLE") ||
+			strings.Contains(st, "INACTIVE") ||
+			strings.Contains(st, "UNASSOCIATED") ||
+			strings.Contains(st, "INVALID") ||
+			strings.Contains(st, "DISCONNECTED") ||
+			strings.Contains(st, "DISABLED") ||
+			st == "OFF" || st == "0" || st == "1" || st == "2" {
+			return out, false
+		}
+		if strings.Contains(st, "ACTIVE") || strings.Contains(st, "CONNECTED") || strings.Contains(st, "ASSOCIATED") || st == "3" {
+			explicitActive = true
+		}
+	}
+	rssi := wifiPowerField(reWifiRSSI, blk)
+	if !explicitActive && rssi < -100 {
+		return out, false // -127 dBm 等未关联或休眠哨兵
+	}
+	out.SignalCarrierInfo = parseWifiCarrier(blk, rssi)
+	if out.Band == "" || (!explicitActive && out.RSSIdBm == 0 && out.LinkMbps == 0) {
 		return out, false
 	}
-	if !explicitActive && !out.HasRSSI && out.LinkMbps <= 0 {
-		return out, false
+	// 先确认链路活跃，缺少电平时才能借用顶层 RSSI。
+	if out.RSSIdBm == 0 {
+		out.RSSIdBm = topRSSI
+	}
+	out.mac = wifiAddressField(reWifiMloMac, blk)
+	if out.mac == "" {
+		out.mac = wifiAddressField(reWifiBSSID, blk)
 	}
 	return out, true
+}
+
+func activeWifiLinks(section string, topRSSI int) []wifiLink {
+	var links []wifiLink
+	for _, blk := range extractWifiMLOLinkBlocks(section) {
+		if link, ok := parseSingleWifiMLOLink(blk, topRSSI); ok {
+			links = append(links, link)
+		}
+	}
+	if len(links) < 2 {
+		return links
+	}
+	// 按频段、速率、带宽和电平优选主链路。0 表示缺测，排在所有有效负电平之后。
+	sort.SliceStable(links, func(i, j int) bool {
+		a, b := links[i], links[j]
+		if ra, rb := wifiBandRank(a.Band), wifiBandRank(b.Band); ra != rb {
+			return ra > rb
+		}
+		if a.LinkMbps != b.LinkMbps {
+			return a.LinkMbps > b.LinkMbps
+		}
+		if a.BWMHz != b.BWMHz {
+			return a.BWMHz > b.BWMHz
+		}
+		if a.RSSIdBm == 0 || b.RSSIdBm == 0 {
+			return a.RSSIdBm < b.RSSIdBm
+		}
+		return a.RSSIdBm > b.RSSIdBm
+	})
+	return links
 }
 
 func resolveWifiGeneration(raw string, hasMLO, has6GHz bool, bwMHz int) string {
@@ -3277,264 +2102,110 @@ func resolveWifiGeneration(raw string, hasMLO, has6GHz bool, bwMHz int) string {
 }
 
 func parseWifiStatusOutput(raw, upIf string, nowUnix int64) hostSignalStatus {
-	headRaw := raw
-	mloRaw := ""
-	hasAffiliatedSection := false
+	head, section := raw, ""
 	if loc := reWifiAffiliatedHdr.FindStringIndex(raw); loc != nil {
-		headRaw = raw[:loc[0]]
-		mloRaw = raw[loc[1]:]
-		hasAffiliatedSection = true
+		head, section = raw[:loc[0]], raw[loc[1]:]
+	}
+	top := parseWifiCarrier(head, wifiPowerField(reWifiRSSI, head))
+	var links []wifiLink
+	if section != "" {
+		links = activeWifiLinks(section, top.RSSIdBm)
 	}
 
-	var topRSSI, topSpeed, topFreq, topChannel, topBW, noise int
-	hasTopRSSI := false
-	if rm := reWifiRSSI.FindStringSubmatch(headRaw); rm != nil {
-		if v, err := strconv.Atoi(rm[1]); err == nil && validWifiRSSI(v) {
-			topRSSI = v
-			hasTopRSSI = true
-		}
-	}
-	topSpeed = parseWifiSpeedMbps(headRaw)
-	if fm := reWifiFreq.FindStringSubmatch(headRaw); fm != nil {
-		topFreq, _ = strconv.Atoi(fm[1])
-	}
-	if cm := reWifiChannel.FindStringSubmatch(headRaw); cm != nil {
-		topChannel, _ = strconv.Atoi(cm[1])
-	}
-	topBW = parseWifiBandwidthMHz(headRaw)
-	if nm := reWifiNoise.FindStringSubmatch(raw); nm != nil {
-		if nv, err := strconv.Atoi(nm[1]); err == nil && validWifiNoise(nv) {
-			noise = nv
-		}
-	}
-
-	var apMLD, topBSSID string
-	if mm := reWifiAPMLD.FindStringSubmatch(raw); mm != nil && validWifiBSSID(mm[1]) {
-		apMLD = mm[1]
-	}
-	if bm := reWifiBSSID.FindStringSubmatch(headRaw); bm != nil && validWifiBSSID(bm[1]) {
-		topBSSID = bm[1]
-	} else if bm := reWifiBSSID.FindStringSubmatch(raw); bm != nil && validWifiBSSID(bm[1]) {
-		topBSSID = bm[1]
-	}
-
-	var activeLinks []parsedWifiMLOLink
-	if hasAffiliatedSection {
-		for _, blk := range extractWifiMLOLinkBlocks(mloRaw) {
-			if lnk, ok := parseSingleWifiMLOLink(blk); ok {
-				if !lnk.HasRSSI && hasTopRSSI {
-					lnk.RSSI = topRSSI
-					lnk.HasRSSI = true
-				}
-				activeLinks = append(activeLinks, lnk)
+	apMLD := wifiAddressField(reWifiAPMLD, raw)
+	hasMLO := len(links) >= 2 || apMLD != ""
+	netType := "WLAN"
+	if len(links) == 0 {
+		if top.RSSIdBm == 0 && section != "" {
+			if v := wifiPowerField(reWifiRSSI, raw); validWifiRSSI(v) {
+				top.RSSIdBm = v
 			}
 		}
+		if top.Band == "" {
+			top.Band = "2.4GHz"
+		}
+		links = []wifiLink{{SignalCarrierInfo: top}}
+	} else if hasMLO {
+		netType = "MLO"
 	}
 
-	// 按活跃链路 6GHz > 5GHz > 2.4GHz 及最高速率优选主链路(杜绝被首条 2.4GHz 保底链误导)
-	if len(activeLinks) > 1 {
-		sort.SliceStable(activeLinks, func(i, j int) bool {
-			a, b := activeLinks[i], activeLinks[j]
-			if ra, rb := wifiBandRank(a.Band), wifiBandRank(b.Band); ra != rb {
-				return ra > rb
-			}
-			if a.LinkMbps != b.LinkMbps {
-				return a.LinkMbps > b.LinkMbps
-			}
-			if a.BWMHz != b.BWMHz {
-				return a.BWMHz > b.BWMHz
-			}
-			if a.HasRSSI != b.HasRSSI {
-				return a.HasRSSI
-			}
-			return a.RSSI > b.RSSI
-		})
+	// 只给主链路摘要补速率和带宽，明细保留设备对每条链路的原始上报。
+	primary := links[0]
+	if primary.RSSIdBm == 0 {
+		return hostSignalStatus{Available: false, UpdatedAt: nowUnix}
+	}
+	if primary.LinkMbps == 0 {
+		primary.LinkMbps = top.LinkMbps
+	}
+	if primary.BWMHz == 0 && len(links) == 1 {
+		primary.BWMHz = top.BWMHz
+	}
+	bands := make([]string, len(links))
+	carriers := make([]SignalCarrierInfo, len(links))
+	totalBW := 0
+	for i, link := range links {
+		bands[i] = link.Band
+		totalBW += link.BWMHz
+		carriers[i] = link.SignalCarrierInfo
+		carriers[i].IsPrimary = i == 0
+		carriers[i].NetType = netType
+	}
+	if totalBW == 0 {
+		totalBW = primary.BWMHz
 	}
 
-	var rssi, linkMbps, freq, channel, priBW, totalBW, caCount int
-	var band, bandCombo, primaryMAC string
-	var outCarriers []SignalCarrierInfo
-	has6GHz := false
-
-	if len(activeLinks) > 0 {
-		pri := activeLinks[0]
-		if pri.HasRSSI {
-			rssi = pri.RSSI
-		} else if hasTopRSSI {
-			rssi = topRSSI
-		} else {
-			return hostSignalStatus{Available: false, UpdatedAt: nowUnix}
-		}
-		band = pri.Band
-		freq = pri.FreqMHz
-		channel = pri.Channel
-		priBW = pri.BWMHz
-		if priBW == 0 && len(activeLinks) == 1 && topBW > 0 {
-			priBW = topBW
-		}
-		linkMbps = pri.LinkMbps
-		if linkMbps == 0 {
-			linkMbps = topSpeed
-		}
-		primaryMAC = pri.MAC
-		caCount = len(activeLinks)
-
-		comboParts := make([]string, 0, len(activeLinks))
-		outCarriers = make([]SignalCarrierInfo, 0, len(activeLinks))
-		for i, lnk := range activeLinks {
-			if lnk.Band == "6GHz" {
-				has6GHz = true
-			}
-			comboParts = append(comboParts, lnk.Band)
-			totalBW += lnk.BWMHz
-			netType := "WLAN"
-			if len(activeLinks) >= 2 || apMLD != "" {
-				netType = "MLO"
-			}
-			cRSSI := 0
-			if lnk.HasRSSI {
-				cRSSI = lnk.RSSI
-			}
-			outCarriers = append(outCarriers, SignalCarrierInfo{
-				IsPrimary: i == 0,
-				NetType:   netType,
-				Band:      lnk.Band,
-				BWMHz:     lnk.BWMHz,
-				FreqMHz:   lnk.FreqMHz,
-				Channel:   lnk.Channel,
-				LinkMbps:  lnk.LinkMbps,
-				RSSIdBm:   cRSSI,
-			})
-		}
-		if totalBW == 0 && priBW > 0 {
-			totalBW = priBW
-		}
-		bandCombo = strings.Join(comboParts, "+")
-	} else {
-		if !hasTopRSSI {
-			if rm := reWifiRSSI.FindStringSubmatch(raw); rm != nil {
-				if v, err := strconv.Atoi(rm[1]); err == nil && validWifiRSSI(v) {
-					topRSSI = v
-					hasTopRSSI = true
-				}
-			}
-		}
-		if !hasTopRSSI {
-			return hostSignalStatus{Available: false, UpdatedAt: nowUnix}
-		}
-		rssi = topRSSI
-		linkMbps = topSpeed
-		freq = topFreq
-		channel = topChannel
-		priBW = topBW
-		totalBW = priBW
-		caCount = 1
-
-		if bm := reWifiBandField.FindStringSubmatch(headRaw); bm != nil {
-			band = normalizeWifiBandToken(bm[1])
-		}
-		if freq > 0 {
-			fbBand, fbCh := wifiFreqToChannel(freq)
-			if band == "" {
-				band = fbBand
-			}
-			if channel == 0 {
-				channel = fbCh
-			}
-		} else if channel > 0 {
-			band, freq = wifiChannelToFreq(band, channel)
-		}
-		if band == "" {
-			band = "2.4GHz"
-		}
-		if band == "6GHz" {
-			has6GHz = true
-		}
-		bandCombo = band
-		outCarriers = []SignalCarrierInfo{
-			{
-				IsPrimary: true,
-				NetType:   "WLAN",
-				Band:      band,
-				BWMHz:     priBW,
-				FreqMHz:   freq,
-				Channel:   channel,
-				LinkMbps:  linkMbps,
-				RSSIdBm:   rssi,
-			},
-		}
+	mac := apMLD
+	if mac == "" {
+		mac = wifiAddressField(reWifiBSSID, raw)
 	}
-
-	hasMLO := len(activeLinks) >= 2 || apMLD != ""
-	wifiGen := resolveWifiGeneration(raw, hasMLO, has6GHz, priBW)
-	displayRAT := "Wi-Fi 中继"
-	if wifiGen != "" {
-		if len(activeLinks) >= 2 {
-			displayRAT = wifiGen + " MLO"
-		} else {
-			displayRAT = wifiGen
-		}
+	if mac == "" {
+		mac = primary.mac
 	}
-
-	bssidForHash := apMLD
-	if bssidForHash == "" {
-		bssidForHash = topBSSID
+	noise := wifiPowerField(reWifiNoise, raw)
+	if !validWifiNoise(noise) {
+		noise = 0
 	}
-	if bssidForHash == "" {
-		bssidForHash = primaryMAC
-	}
-	bssidTag := hashWifiBSSIDTag(bssidForHash)
-
-	var snr int
-	var hasSNR bool
-	if validWifiNoise(noise) {
-		cand := rssi - noise
-		if validSINR(cand) {
-			snr = cand
-			hasSNR = true
-		}
-	}
-
-	bars, q, qCN, alpha := scoreWifiSignal(rssi)
-	rsrpLbl, sinrLbl, rsrqLbl, spPct, spTxt := build4DSignalLabels(0, snr, 0, hasSNR, false, alpha, true, rssi)
+	combo := strings.Join(bands, "+")
+	gen := resolveWifiGeneration(raw, hasMLO, primary.Band == "6GHz", primary.BWMHz)
 	out := hostSignalStatus{
-		Available:          true,
-		Mode:               "wifi_sta",
-		RAT:                "Wi-Fi 中继",
-		DisplayRAT:         displayRAT,
-		WifiGen:            wifiGen,
-		UpstreamIface:      upIf,
-		Band:               band,
-		BandwidthMHz:       priBW,
-		BWMHz:              priBW,
-		Channel:            channel,
-		BSSIDTag:           bssidTag,
-		BandCombo:          bandCombo,
-		TotalBWMHz:         totalBW,
-		CACount:            caCount,
-		FreqMHz:            freq,
-		BandTrait:          describeBandTrait(band, bandCombo, totalBW, caCount, true),
-		WifiRSSIdBm:        rssi,
-		WifiLinkMbps:       linkMbps,
-		WifiNoiseDbm:       noise,
-		SINRdB:             snr,
-		HasSINR:            hasSNR,
-		RSRPLabel:          rsrpLbl,
-		SINRLabel:          sinrLbl,
-		RSRQLabel:          rsrqLbl,
-		SpeedPotentialPct:  spPct,
-		SpeedPotentialText: spTxt,
-		Bars:               bars,
-		Quality:            q,
-		QualityCN:          qCN,
-		RFCeilingFactor:    alpha,
-		Diagnosis:          "ok",
-		DiagnosisCN:        "上游 Wi-Fi 中继状态已同步",
-		UpdatedAt:          nowUnix,
-		Carriers:           outCarriers,
+		WifiGen:       gen,
+		DisplayRAT:    gen,
+		UpstreamIface: upIf,
+		Band:          primary.Band,
+		BandwidthMHz:  primary.BWMHz,
+		Channel:       primary.Channel,
+		BSSIDTag:      hashWifiBSSIDTag(mac),
+		BandCombo:     combo,
+		TotalBWMHz:    totalBW,
+		CACount:       len(links),
+		FreqMHz:       primary.FreqMHz,
+		BandTrait:     describeBandTrait(primary.Band, combo, totalBW, len(links), true),
+		WifiRSSIdBm:   primary.RSSIdBm,
+		WifiLinkMbps:  primary.LinkMbps,
+		WifiNoiseDbm:  noise,
+		UpdatedAt:     nowUnix,
+		Carriers:      carriers,
 	}
-	computeInterference4D(&out, autorateStatus{})
+	if gen != "" && len(links) >= 2 {
+		out.DisplayRAT += " MLO"
+	}
+	finishWifiSignal(&out)
 	return out
+}
+
+// 命令和 /proc 只负责读取数据。统一计算 SNR、等级、标签和干扰源，保留 0 dB 的有效标志。
+func finishWifiSignal(st *hostSignalStatus) {
+	st.Available = true
+	st.Mode, st.RAT = "wifi_sta", "Wi-Fi 中继"
+	if st.DisplayRAT == "" {
+		st.DisplayRAT = st.RAT
+	}
+	st.Diagnosis, st.DiagnosisCN = "ok", "上游 Wi-Fi 中继状态已同步"
+	syncSignalPresenceFlags(st)
+	st.Bars, st.Quality, st.QualityCN, st.RFCeilingFactor = scoreWifiSignal(st.WifiRSSIdBm)
+	st.RSRPLabel, st.SINRLabel, st.RSRQLabel, st.SpeedPotentialPct, st.SpeedPotentialText = build4DSignalLabels(
+		0, st.SINRdB, 0, st.HasSINR, false, st.RFCeilingFactor, true, st.WifiRSSIdBm)
+	computeInterference4D(st, autorateStatus{})
 }
 
 func parseWirelessDotInt(tok string) (int, bool) {
@@ -3558,7 +2229,7 @@ func parseProcNetWireless(raw, upIf, apIface string, nowUnix int64) hostSignalSt
 	want := strings.TrimSpace(upIf)
 	ap := strings.TrimSpace(apIface)
 
-	for _, line := range strings.Split(raw, "\n") {
+	for line := range strings.SplitSeq(raw, "\n") {
 		colonIdx := strings.IndexByte(line, ':')
 		if colonIdx <= 0 {
 			continue
@@ -3581,7 +2252,7 @@ func parseProcNetWireless(raw, upIf, apIface string, nowUnix int64) hostSignalSt
 			continue
 		}
 		rssi, ok := parseWirelessDotInt(fields[2])
-		if !ok || rssi < -100 || rssi > -15 {
+		if !ok || !validWifiRSSI(rssi) {
 			continue
 		}
 		var noise int
@@ -3590,45 +2261,16 @@ func parseProcNetWireless(raw, upIf, apIface string, nowUnix int64) hostSignalSt
 				noise = nv
 			}
 		}
-		var snr int
-		var hasSNR bool
-		if noise < 0 {
-			cand := rssi - noise
-			if validSINR(cand) {
-				snr = cand
-				hasSNR = true
-			}
-		}
-
-		bars, q, qCN, alpha := scoreWifiSignal(rssi)
-		rsrpLbl, sinrLbl, rsrqLbl, spPct, spTxt := build4DSignalLabels(0, snr, 0, hasSNR, false, alpha, true, rssi)
 		out := hostSignalStatus{
-			Available:          true,
-			Mode:               "wifi_sta",
-			RAT:                "Wi-Fi 中继",
-			DisplayRAT:         "Wi-Fi 中继",
-			UpstreamIface:      ifc,
-			Band:               "Wi-Fi",
-			BandCombo:          "Wi-Fi",
-			BandTrait:          "无线中继回传链路 · 自动跟踪主路由信号与信道底噪",
-			WifiRSSIdBm:        rssi,
-			WifiNoiseDbm:       noise,
-			SINRdB:             snr,
-			HasSINR:            hasSNR,
-			RSRPLabel:          rsrpLbl,
-			SINRLabel:          sinrLbl,
-			RSRQLabel:          rsrqLbl,
-			SpeedPotentialPct:  spPct,
-			SpeedPotentialText: spTxt,
-			Bars:               bars,
-			Quality:            q,
-			QualityCN:          qCN,
-			RFCeilingFactor:    alpha,
-			Diagnosis:          "ok",
-			DiagnosisCN:        "上游 Wi-Fi 中继状态已同步",
-			UpdatedAt:          nowUnix,
+			UpstreamIface: ifc,
+			Band:          "Wi-Fi",
+			BandCombo:     "Wi-Fi",
+			BandTrait:     "无线中继回传链路 · 自动跟踪主路由信号与信道底噪",
+			WifiRSSIdBm:   rssi,
+			WifiNoiseDbm:  noise,
+			UpdatedAt:     nowUnix,
 		}
-		computeInterference4D(&out, autorateStatus{})
+		finishWifiSignal(&out)
 		return out
 	}
 	return hostSignalStatus{Available: false, UpdatedAt: nowUnix}

@@ -5,6 +5,8 @@
 #   json_doctor.sh list                # list JSON backups
 #   json_doctor.sh restore <file>      # restore latest valid backup for file basename
 #   json_doctor.sh repair              # restore invalid managed JSON files from latest valid backup
+#   json_doctor.sh repair <file>=<backup> ...
+#   json_doctor.sh repair --checked <file>=<backup> <current_sha256|missing> <backup_sha256> ...
 #
 # This script is intentionally dependency-light for Android shell. It uses
 # bin/json_guard.sh when available, and never modifies live files in status/list mode.
@@ -47,13 +49,19 @@ now_ts() { date +%Y-%m-%dT%H:%M:%S%z 2>/dev/null || date 2>/dev/null || echo unk
 
 validate_json() {
     f="$1"
-    [ -f "$f" ] || return 2
+    [ ! -L "$f" ] || return 4
+    [ -e "$f" ] || return 2
+    [ -f "$f" ] && [ -r "$f" ] || return 4
     [ -s "$f" ] || return 3
-    if [ -f "$GUARD" ]; then
-        sh "$GUARD" "$f" >/dev/null 2>&1
-        return $?
-    fi
-    awk 'BEGIN{q=0;esc=0;b=0;s=0} {for(i=1;i<=length($0);i++){c=substr($0,i,1); if(q){ if(esc){esc=0;continue} if(c=="\\"){esc=1;continue} if(c=="\"")q=0; continue } if(c=="\""){q=1;continue} if(c=="{")b++; else if(c=="}")b--; else if(c=="[")s++; else if(c=="]")s--; if(b<0||s<0)exit 1 }} END{exit (q||esc||b||s)?1:0}' "$f" >/dev/null 2>&1
+    # 受管配置的顶层必须是对象。null 和数组虽符合 JSON 语法，业务读取器无法使用。
+    awk '/[^[:space:]]/ { found=($0 ~ /^[[:space:]]*[{]/); exit } END { exit !found }' "$f" >/dev/null 2>&1 || return 1
+    [ -f "$GUARD" ] && [ -r "$GUARD" ] || return 5
+    sh "$GUARD" "$f" >/dev/null 2>&1
+    case "$?" in
+        0) return 0 ;;
+        1) return 1 ;;
+        *) return 5 ;;
+    esac
 }
 
 status_word() {
@@ -61,32 +69,62 @@ status_word() {
         0) echo ok ;;
         2) echo missing ;;
         3) echo empty ;;
+        4) echo unreadable ;;
+        5) echo unchecked ;;
         *) echo invalid ;;
     esac
 }
 
+can_restore() {
+    for managed in $RESTORE_FILES; do
+        [ "$1" = "$managed" ] && return 0
+    done
+    return 1
+}
+
+valid_backup() {
+    [ ! -L "$BACKUP_DIR" ] && [ -f "$1" ] && [ ! -L "$1" ] || return 1
+    case "$1" in *.bad.bak) return 1 ;; esac
+    validate_json "$1"
+}
+
 latest_valid_backup() {
     base="$1"
-    [ -d "$BACKUP_DIR" ] || return 1
+    [ -d "$BACKUP_DIR" ] && [ ! -L "$BACKUP_DIR" ] || return 1
     for bak in $(ls -1t "$BACKUP_DIR/$base".*.bak 2>/dev/null); do
-        validate_json "$bak"
-        [ "$?" = "0" ] && { echo "$bak"; return 0; }
+        valid_backup "$bak" && { echo "$bak"; return 0; }
     done
     return 1
 }
 
 restore_one() {
     base="$1"
-    case " $RESTORE_FILES " in
-        *" $base "*) ;;
-        *) echo "json_doctor: refusing restore for unmanaged file: $base" >&2; return 2 ;;
-    esac
-    bak=$(latest_valid_backup "$base") || { echo "json_doctor: no valid backup found for $base" >&2; return 1; }
+    can_restore "$base" || { echo "json_doctor: refusing restore for unmanaged file: $base" >&2; return 2; }
+    if [ -n "$2" ]; then
+        case "$2" in
+            */*) return 2 ;;
+            "$base".*.bak) bak="$BACKUP_DIR/$2" ;;
+            *) return 2 ;;
+        esac
+        valid_backup "$bak" || return 1
+    else
+        bak=$(latest_valid_backup "$base") || { echo "json_doctor: no valid backup found for $base" >&2; return 1; }
+    fi
     target="$DATA_DIR/$base"
     # v5.33: 交给 hnc_json replace —— 持 run/json.lock(与所有 JSON 写者同一把, 不会被
     # 并发写覆盖 / 覆盖掉刚写入的更新)、先备份现有文件(坏的也备份)、原子替换。之前这里
     # 自己实现了一份 json.lock 协议 + 自己备份 + cp/mv。
-    sh "$HNC_JSON" replace "$target" < "$bak" || return 1   # sh 跑, 不靠 shebang / 执行位
+    if [ -n "$3" ]; then
+        expected="$4"
+        if [ -z "$expected" ]; then
+            expected=$(sha256sum < "$bak") || return 1
+            expected=${expected%% *}
+            valid_backup "$bak" || return 1
+        fi
+        sh "$HNC_JSON" replace "$target" "$3" "$expected" < "$bak" || return 1
+    else
+        sh "$HNC_JSON" replace "$target" < "$bak" || return 1
+    fi
     validate_json "$target"
     rc=$?
     [ "$rc" = "0" ] || { echo "json_doctor: restored file still invalid: $base" >&2; return 1; }
@@ -95,6 +133,12 @@ restore_one() {
 }
 
 write_reports() {
+    for report in "$REPORT_JSON" "$REPORT_TXT"; do
+        if [ -L "$report" ] || { [ -e "$report" ] && [ ! -f "$report" ]; }; then
+            echo "json_doctor: 报告路径不可用 $report" >&2
+            return 1
+        fi
+    done
     tmpj="$REPORT_JSON.tmp.$$"
     tmpt="$REPORT_TXT.tmp.$$"
     bad=0
@@ -130,8 +174,10 @@ write_reports() {
         fi
         checked=$((checked + 1))
         size=0; mtime=""
-        [ -f "$f" ] && size=$(wc -c < "$f" 2>/dev/null | tr -d ' ')
-        [ -f "$f" ] && mtime=$(ls -l "$f" 2>/dev/null | awk '{print $6" "$7" "$8}')
+        if [ "$rc" != 4 ] && [ -f "$f" ]; then
+            size=$(wc -c < "$f" 2>/dev/null | tr -d ' ')
+            mtime=$(ls -l "$f" 2>/dev/null | awk '{print $6" "$7" "$8}')
+        fi
         bak=$(latest_valid_backup "$base" 2>/dev/null)
         [ -n "$bak" ] || bak=""
         echo "$base status=$st size=$size mtime=$mtime backup=$bak" >> "$tmpt"
@@ -163,10 +209,11 @@ write_reports() {
         echo "}"
     } >> "$tmpj"
 
-    mv "$tmpj" "$REPORT_JSON" 2>/dev/null || cp "$tmpj" "$REPORT_JSON" 2>/dev/null
-    mv "$tmpt" "$REPORT_TXT" 2>/dev/null || cp "$tmpt" "$REPORT_TXT" 2>/dev/null
-    chmod 600 "$REPORT_JSON" "$REPORT_TXT" 2>/dev/null || true
-    cat "$REPORT_TXT"
+    # 输出本轮检查结果，不能在写入失败或并发巡检时读回另一份报告。
+    if ! cat "$tmpt" || ! chmod 600 "$tmpj" "$tmpt" || ! mv "$tmpj" "$REPORT_JSON" || ! mv "$tmpt" "$REPORT_TXT"; then
+        rm -f "$tmpj" "$tmpt"
+        return 1
+    fi
     [ "$bad" -eq 0 ]
 }
 
@@ -177,15 +224,42 @@ list_backups() {
 
 repair_all() {
     repaired=0; failed=0
-    for base in $RESTORE_FILES; do
+    # 体检只传本次确认可恢复的目标。保留无参数命令行的全量检查。
+    [ "$#" -gt 0 ] || set -- $RESTORE_FILES
+    checked_sources=0
+    if [ "$1" = --checked ]; then
+        checked_sources=1; shift
+        [ "$#" -gt 0 ] && [ $(( $# % 3 )) -eq 0 ] || return 2
+    fi
+    while [ "$#" -gt 0 ]; do
+        requested=$1; shift
+        base=${requested%%=*}
+        can_restore "$base" || return 2
+        selected=""
+        case "$requested" in
+            *=*) selected=${requested#*=}; [ -n "$selected" ] || return 2 ;;
+        esac
         f="$DATA_DIR/$base"
-        validate_json "$f"
-        rc=$?
-        [ "$rc" = "0" ] && continue
-        # 可选文件不存在不是损坏, 不去"恢复"(否则会凭空复活用户已删掉的文件)
-        [ "$rc" = "2" ] && ! is_required "$base" && continue
-        echo "json_doctor: $base is $(status_word "$rc"), attempting restore" >&2
-        restore_one "$base"
+        if [ "$checked_sources" = 1 ]; then
+            # 体检使用各业务读取器判定损坏，交给唯一写者在锁内比对两份内容。
+            [ -n "$selected" ] && [ -n "$1" ] && [ -n "$2" ] || return 2
+            current=$1; source_sum=$2; shift 2
+        else
+            current=missing; source_sum=""
+            if [ -e "$f" ] || [ -L "$f" ]; then
+                if [ -L "$f" ] || [ ! -f "$f" ] || ! current=$(sha256sum < "$f"); then
+                    failed=$((failed+1)); continue
+                fi
+                current=${current%% *}
+            fi
+            validate_json "$f"
+            rc=$?
+            [ "$rc" = 0 ] && continue
+            [ "$rc" = 2 ] && ! is_required "$base" && continue
+            if [ "$rc" = 4 ] || [ "$rc" = 5 ]; then failed=$((failed+1)); continue; fi
+            echo "json_doctor: $base is $(status_word "$rc"), attempting restore" >&2
+        fi
+        restore_one "$base" "$selected" "$current" "$source_sum"
         r=$?
         if [ "$r" = "0" ]; then repaired=$((repaired+1)); else failed=$((failed+1)); fi
     done
@@ -237,7 +311,8 @@ case "$CMD" in
         ;;
     repair)
         lock_for_write || exit 1
-        repair_all
+        shift
+        repair_all "$@"
         exit $?
         ;;
     *)

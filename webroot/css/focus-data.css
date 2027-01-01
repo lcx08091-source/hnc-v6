@@ -246,6 +246,8 @@
 .focus-data .fd-picked { font-weight: 620; color: var(--text-1); font-size: 13px }
 .focus-data .fd-plot,
 .focus-data .fd-axis {
+  margin-left: 12px;
+  margin-right: 12px;
   display: grid;
   grid-template-columns: repeat(var(--samples),minmax(0,1fr));
 }
@@ -310,9 +312,6 @@
   font: 510 11px/1.5 var(--lg-digits);
   margin-top: 7px;
 }
-.focus-data .fd-axis span { white-space: nowrap; justify-self: center }
-.focus-data .fd-axis span:first-child { justify-self: start }
-.focus-data .fd-axis span:last-child:not(:first-child) { justify-self: end }
 .focus-data .fd-key {
   display: grid;
   grid-template-columns: repeat(3,minmax(0,1fr));
@@ -335,7 +334,8 @@
   background: var(--fd-cell);
 }
 .focus-data .fd-key span:nth-child(2)::before { background: var(--fd-wifi) }
-.focus-data .fd-key span:nth-child(3)::before { background: var(--fd-hotspot) }
+.focus-data .fd-key .fd-local::before { background: var(--green) }
+.focus-data .fd-key span:last-child::before { background: var(--fd-hotspot) }
 .focus-data .fd-breakdown,
 .focus-data .fd-counters {
   display: grid;

@@ -13,6 +13,11 @@ import sys
 import tempfile
 import time
 
+if __package__:
+    from .ci_runtime import LinuxHTTPD
+else:
+    from ci_runtime import LinuxHTTPD
+
 
 class Sandbox:
     def __init__(self, root, binary):
@@ -152,6 +157,24 @@ def exercise(box, case):
         for name in ("rules.json", "remote_tokens.json", "limit_ctl_state.json", "v6_extra.json"):
             dest = backup / (name + ".last")
             assert dest.read_bytes() == (data / name).read_bytes() and dest.stat().st_mode & 0o777 == 0o600
+    elif case in ("empty-sync", "owner-only-sync", "unknown-sync"):
+        # 提交收尾的两处中断都不应永久拦截卸载。未知目录和未决记录保持原状。
+        for applet in ("id", "flock"):
+            (box.shim / applet).symlink_to(shutil.which(applet))
+        for helper in ("hnc_rollback.sh", "hnc_runtime_sync.sh"):
+            shutil.copy2("bin/" + helper, box.mod / "bin" / helper)
+        stage = home / ".hnc-sync-v1"
+        stage.mkdir(mode=0o700)
+        if case != "empty-sync":
+            (stage / "owner").write_text("hnc-sync-v1\n")
+        if case == "unknown-sync":
+            (stage / ".private").write_text("keep")
+            box.call(75)
+            assert (stage / ".private").read_text() == "keep" and not log.read_text()
+            box.preserved()
+        else:
+            box.call(0)
+            assert not stage.exists() and config.read_bytes() == (data / "rules.json").read_bytes()
     elif case in ("busy", "recovery", "missing-helper"):
         if case == "busy":
             (data / "hnc_control.lock").mkdir()
@@ -288,24 +311,46 @@ exec {shutil.which("mv")} "$@"
                 assert "put" not in log.read_text() and "delete" not in log.read_text()
 
 
+UNINSTALL_CASES = (
+    "plain", "tmpfs", "module-fallback", "relative", "busy", "recovery", "missing-helper",
+    "empty-sync", "owner-only-sync", "unknown-sync",
+    "child", "binding", "unknown", "bad", "ambiguous", "umount-fail", "umount-lie", "mount-change", "mount-replaced",
+    "cleanup-failed", "unresolved-tun", "unresolved-tc", "unresolved-hwnat", "source-link", "target-link",
+    "source-fifo", "directory-link", "copy-failed", "rename-failed", "rename-lie", "recover-rules", "invalid-rules",
+    "migrate", "conflict", "zero", "one", "null",
+    "external", "mirror-only", "invalid", "denied", "empty", "ignored", "rejected", "retry-ready",
+    "retry-replaced", "retry-edited", "retry-restarted", "retry-resumed"
+)
+
+
+def enable_subreaper():
+    if ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) != 0:
+        raise RuntimeError("Linux child subreaper unavailable")
+
+
+def uninstall_scenario(httpd, case_name):
+    with tempfile.TemporaryDirectory(prefix="hnc-uninstall-") as tmp:
+        exercise(Sandbox(Path(tmp), httpd), case_name)
+
+
+class TestUninstall(LinuxHTTPD):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        enable_subreaper()
+
+
+TestUninstall.register(UNINSTALL_CASES, uninstall_scenario)
+
+
 if __name__ == "__main__":
     if not __debug__ or len(sys.argv) != 2:
         raise SystemExit("python3 -Bu tools/test_uninstall.py /absolute/path/to/linux-hnc_httpd")
     httpd = Path(sys.argv[1]).resolve(strict=True)
-    if ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) != 0:
-        raise SystemExit("Linux child subreaper unavailable")
+    enable_subreaper()
     print("linux binary SHA256", hashlib.sha256(httpd.read_bytes()).hexdigest())
     start = time.monotonic()
-    for case_name in (
-        "plain", "tmpfs", "module-fallback", "relative", "busy", "recovery", "missing-helper",
-        "child", "binding", "unknown", "bad", "ambiguous", "umount-fail", "umount-lie", "mount-change", "mount-replaced",
-        "cleanup-failed", "unresolved-tun", "unresolved-tc", "unresolved-hwnat", "source-link", "target-link",
-        "source-fifo", "directory-link", "copy-failed", "rename-failed", "rename-lie", "recover-rules", "invalid-rules",
-        "migrate", "conflict", "zero", "one", "null",
-        "external", "mirror-only", "invalid", "denied", "empty", "ignored", "rejected", "retry-ready",
-        "retry-replaced", "retry-edited", "retry-restarted", "retry-resumed"
-    ):
-        with tempfile.TemporaryDirectory(prefix="hnc-uninstall-") as tmp:
-            exercise(Sandbox(Path(tmp), httpd), case_name)
+    for case_name in UNINSTALL_CASES:
+        uninstall_scenario(httpd, case_name)
         print("PASS", case_name)
     print("elapsed_s", round(time.monotonic() - start, 3))

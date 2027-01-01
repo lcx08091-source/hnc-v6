@@ -154,6 +154,9 @@ type NetdDetailSnapshot struct {
 	HasIfaceNameMap    bool
 	HasUnresolvedIface bool
 	StatsABTotalBytes  uint64
+	// 单表清零可被另一张表的新增流量抵消。
+	StatsABytes uint64
+	StatsBBytes uint64
 }
 
 // NetdDetailSampler reads netd_shared BPF maps with reusable, heap-pinned,
@@ -596,7 +599,7 @@ func (s *NetdDetailSampler) SampleDetail() (*NetdDetailSnapshot, error) {
 	}
 
 	// 4. Read live unarchived foreground/background per-iface counters from stats_map_A/B.
-	var abTotal uint64
+	var bytesA, bytesB uint64
 	hasAB := s.statsAFD >= 0 || s.statsBFD >= 0
 	hasUnresolved := false
 	missedThisPass := make(map[uint32]bool, 4)
@@ -605,7 +608,7 @@ func (s *NetdDetailSampler) SampleDetail() (*NetdDetailSnapshot, error) {
 		if err != nil {
 			return nil, err
 		}
-		abTotal += totA
+		bytesA = totA
 		hasUnresolved = hasUnresolved || unresA
 	}
 	if s.statsBFD >= 0 {
@@ -613,7 +616,7 @@ func (s *NetdDetailSampler) SampleDetail() (*NetdDetailSnapshot, error) {
 		if err != nil {
 			return nil, err
 		}
-		abTotal += totB
+		bytesB = totB
 		hasUnresolved = hasUnresolved || unresB
 	}
 
@@ -632,7 +635,9 @@ func (s *NetdDetailSampler) SampleDetail() (*NetdDetailSnapshot, error) {
 		HasCounterSetMap:   s.counterSetFD >= 0,
 		HasIfaceNameMap:    hasIfaceMap,
 		HasUnresolvedIface: hasUnresolved,
-		StatsABTotalBytes:  abTotal,
+		StatsABTotalBytes:  bytesA + bytesB,
+		StatsABytes:        bytesA,
+		StatsBBytes:        bytesB,
 	}, nil
 }
 

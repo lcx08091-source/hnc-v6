@@ -1,8 +1,8 @@
 // dpi_eval.go — v5.24 T4 识别自评。
 //
-// 干什么: 拿 dpid 落下的「本机带标签样本」(run/label_samples.*.jsonl, T1) 当
+// 干什么: 拿 dpid 落下的「本机带标签样本」(data/self_studio/label_samples.*.jsonl, T1) 当
 // 标准答案, 逐条算 HNC 现有几种识别方法的预测, 统计覆盖率 / 准确率 / 最容易认错
-// 的应用, 结果写 run/dpi_eval.json 并由 GET /api/dpi_eval 返回。
+// 的应用, 结果写 data/self_studio/dpi_eval.json 并由 GET /api/dpi_eval 返回。
 //
 // 边界(工作文档 §2): 纯只读评估旁路。不改任何识别 / 限速 / 封锁行为, 不碰
 // tc/iptables, 不上传数据, 不新增第三方依赖。样本本身只含本机自己的流量。
@@ -14,7 +14,7 @@
 //   - owner:    目的 IP 归属是 app 类时预测为 _org:<key>(只认「哪家公司」)。
 //     真值是「应用」, 拿不到 应用→公司 的可靠映射, 所以按 §8 降级:
 //     owner 只算覆盖率, 不算准确率, 并在 note 里说明。
-//   - combined: 按现有优先级 用户纠正 > 规则 > 指纹 取第一个有结果的。
+//   - combined: 优先用户 IP / 域名纠正和采集时规则，缺少可用域名时才尝试指纹。
 //
 // 真值(T3): truth = pkg_app_map[pkg]; 包名不在表里记 "pkg:"+pkg, 这样仍能统计
 // 「这个包从来没被认出来」。
@@ -128,7 +128,7 @@ type dpiEvalUnknown struct {
 	SNIs  []string `json:"snis"`
 }
 
-// dpiEvalResult 就是 GET /api/dpi_eval 的返回体, 也是 run/dpi_eval.json 的内容。
+// dpiEvalResult 就是 GET /api/dpi_eval 的返回体, 也是 data/self_studio/dpi_eval.json 的内容。
 type dpiEvalResult struct {
 	HistoryStatus      string                   `json:"history_status,omitempty"`
 	HistoryReason      string                   `json:"history_reason,omitempty"`
@@ -277,21 +277,11 @@ func fpPredict(hncDir, ja4, alpn string, dport int, qtp string, now time.Time) (
 	v, _, qGeneric := st.verdictForKeysLocked(qKey, fpKey, nowUnix)
 	var impID, impName string
 	if !v.Usable && !v.Generic && !qGeneric {
-		if imp := st.importedLocked(); imp != nil {
-			var ie rulepackFP
-			var ok bool
-			if qKey != "" {
-				ie, ok = imp[qKey]
-			}
-			if !ok {
-				ie, ok = imp[fpKey]
-			}
-			if ok && ie.AppID != "" && (qKey != "" || !st.ja4GenericLocked(ja4, ie.AppID, nowUnix)) {
-				impID = ie.AppID
-				impName = ie.App
-				if impName == "" {
-					impName = ie.AppID
-				}
+		if ie, ok := st.importedForKeysLocked(ja4, qKey, fpKey, nowUnix); ok && ie.AppID != "" &&
+			(ie.MatchScope == "ja4" || qKey != "" || !st.ja4GenericLocked(ja4, ie.AppID, nowUnix)) {
+			impID, impName = ie.AppID, ie.App
+			if impName == "" {
+				impName = ie.AppID
 			}
 		}
 	}
@@ -305,27 +295,35 @@ func fpPredict(hncDir, ja4, alpn string, dport int, qtp string, now time.Time) (
 	return "", ""
 }
 
-// userPredict combined 的用户纠正匹配(只读 fp_user_rules.go)。
-// 顺序严格对齐生产归属链路(fp_learn.go / api_conn.go): IP(+端口) > 域名 > JA4。
-func userPredict(sni, ja4, rip string, dport int, now time.Time) (id, name string) {
-	if a, ok := dpiUserMatchIP(rip, dport, now); ok && a.ID != "" {
-		return a.ID, a.Name
-	}
-	if a, ok := dpiUserMatchName(sni); ok && a.ID != "" {
-		return a.ID, a.Name
-	}
-	if r, ok := dpiUserMatchJA4(ja4); ok && r.AppID != "" {
-		a := r.app()
-		return a.ID, a.Name
-	}
-	return "", ""
+// 一批历史样本共用同一份纠正快照。只按回算时刻过滤过期规则，
+// 不依赖当前在线连接的全局指针，也不使用其他设备专属的 IP 纠正。
+type evalCorrections struct {
+	rules []dpiUserRule
+	err   error
 }
 
-func userJA4PredictFiltered(hncDir, sni, ja4 string, now time.Time) (id, name string) {
-	if ja4 == "" || sni != "" {
-		return "", ""
+func readEvalCorrections(dir string, now time.Time) evalCorrections {
+	if _, err := output.HistoryFileInfo(dpiUserRulesPath(dir)); err != nil {
+		if os.IsNotExist(err) {
+			return evalCorrections{}
+		}
+		return evalCorrections{err: err}
 	}
-	r, ok := dpiUserMatchJA4(ja4)
+	rules, err := loadDPIUserRules(dir)
+	if err != nil {
+		return evalCorrections{err: err}
+	}
+	live := rules[:0]
+	for i := range rules {
+		if rules[i].live(now.Unix()) {
+			live = append(live, rules[i])
+		}
+	}
+	return evalCorrections{rules: live}
+}
+
+func userJA4PredictFiltered(hncDir string, rules *dpiUserRuleSet, ja4 string, now time.Time) (id, name string) {
+	r, ok := rules.matchJA4(ja4)
 	if !ok || r.AppID == "" {
 		return "", ""
 	}
@@ -349,6 +347,10 @@ func ownerPredict(rip string) (id, name string) {
 // evalDPI 读最近 days 天的样本, 算四种方法的指标 + 按应用汇总 + top 榜。
 // 纯函数式: 不写文件, 不改任何全局识别状态。
 func evalDPI(hncDir string, days int, now time.Time) dpiEvalResult {
+	return evalDPIWithCorrections(hncDir, days, now, readEvalCorrections(hncDir, now))
+}
+
+func evalDPIWithCorrections(hncDir string, days int, now time.Time, corrections evalCorrections) dpiEvalResult {
 	enabled := selfFGEnabled(hncDir)
 	if !enabled {
 		res := emptyEvalResult(days, false, "需要在设置里开启本机流量归因, 才会采集样本并评估", now)
@@ -357,6 +359,8 @@ func evalDPI(hncDir string, days int, now time.Time) dpiEvalResult {
 	}
 
 	var history evalHistory
+	history.fileError(corrections.err)
+	userRules := buildDPIUserRuleSet(corrections.rules)
 	pmap := history.pkgAppMap(hncDir)
 	rnames, hiddenRules := history.ruleMeta(hncDir)
 	names := map[string]string{} // 评估过程中动态收集的 预测id→显示名
@@ -449,21 +453,22 @@ func evalDPI(hncDir string, days int, now time.Time) dpiEvalResult {
 		if ownID != "" {
 			names[ownID] = ownName
 		}
-		// combined: 用户 IP(+端口) > 用户域名 > 静态规则(rule) > 用户 JA4(!ja4Generic) > 学习指纹(fp)
-		var combID, combName string
-		if a, ok := dpiUserMatchIP(s.RIP, s.DPort, now); ok && a.ID != "" {
-			combID, combName = a.ID, a.Name
-			names[combID] = combName
-		} else if a, ok := dpiUserMatchName(s.SNI); ok && a.ID != "" {
-			combID, combName = a.ID, a.Name
-			names[combID] = combName
+		// 单项 fp 保留全部样本上的能力统计。综合项的普通域名限制与在线一致。
+		var combID string
+		if a, ok := userRules.matchIP(s.RIP, s.DPort, now); ok && a.ID != "" {
+			combID = a.ID
+			names[combID] = a.Name
+		} else if a, ok := userRules.matchName(s.SNI); ok && a.ID != "" {
+			combID = a.ID
+			names[combID] = a.Name
 		} else if ruleID != "" {
-			combID, combName = ruleID, ruleName
-		} else if uJA4ID, uJA4Name := userJA4PredictFiltered(hncDir, s.SNI, s.JA4, now); uJA4ID != "" {
-			combID, combName = uJA4ID, uJA4Name
-			names[combID] = combName
-		} else if fpID != "" {
-			combID, combName = fpID, fpName
+			combID = ruleID
+		} else if allowFingerprintFallback(s.SNI, output.IsECHPublicName(s.SNI)) {
+			combID = fpID
+			if id, name := userJA4PredictFiltered(hncDir, userRules, s.JA4, now); id != "" {
+				combID = id
+				names[id] = name
+			}
 		}
 
 		preds := map[string]string{"rule": ruleID, "fp": fpID, "owner": ownID, "combined": combID}
@@ -614,6 +619,10 @@ func evalDPI(hncDir string, days int, now time.Time) dpiEvalResult {
 			res.Note += " "
 		}
 		res.Note += "规则库认成广告 / 统计 SDK / CDN 的 " + strconv.Itoa(res.SDKSamples) + " 条样本不算规则预测(那是第三方服务, 不代表 App 本身)。"
+	}
+	res.Note = strings.TrimSpace("综合结果按采集时的规则命中和回算时的纠正、指纹计算。样本未保留全部在线上下文。 " + res.Note)
+	if corrections.err != nil {
+		res.Note = "用户纠正规则无法读取，本次回算未使用纠正。 " + res.Note
 	}
 	if res.HistoryReason != "" || res.FGTruth.HistoryReason != "" {
 		res.Note = strings.TrimSpace("部分评估历史无法核实，结果只反映已读记录。 " + res.Note)
@@ -856,10 +865,14 @@ var dpiEvalCache atomic.Value // dpiEvalResult
 // 10 分钟缓存只适用于同一数据目录、采集开关和未换代的证据文件。
 // 缓存文件不记录设备标识、路径或样本内容，目录和文件元数据只参与本机摘要。
 func evalSourceTag(dir string, days int, now time.Time) string {
-	if days != 1 && days != 7 {
+	return evalSourceTagWithCorrections(dir, days, now, readEvalCorrections(dir, now))
+}
+
+func evalSourceTagWithCorrections(dir string, days int, now time.Time, corrections evalCorrections) string {
+	if corrections.err != nil || days != 1 && days != 7 {
 		return ""
 	}
-	paths := []string{filepath.Join(dir, "run", "self_capture.enabled")}
+	paths := []string{filepath.Join(dir, "run", "self_capture.enabled"), dpiUserRulesPath(dir)}
 	paths = append(paths, dataCandidates(dir, "pkg_app_map.json")...)
 	paths = append(paths, dpiRuleFiles(dir)...)
 	labels := evalDates(now.Add(-time.Duration(days)*24*time.Hour).Unix(), now)
@@ -875,6 +888,11 @@ func evalSourceTag(dir string, days int, now time.Time) string {
 		}
 	}
 	sum := sha256.New()
+	// 文件未改写时 IP 纠正也会自然过期。将本次实际生效的规则参与摘要，
+	// 同时使旧版综合口径的缓存失效。摘要中没有明文纠正规则。
+	if err := json.NewEncoder(sum).Encode(corrections.rules); err != nil {
+		return ""
+	}
 	for _, p := range paths {
 		fmt.Fprintf(sum, "%q ", p)
 		st, err := output.HistoryFileInfo(p)
@@ -912,8 +930,9 @@ type evalDiskCache struct {
 
 // 计算期间发生文件轮换时不覆盖上次可核实的快照。失败结果也不占用内存缓存。
 func evalCompute(hncDir string, days int, now time.Time) dpiEvalResult {
-	tag := evalSourceTag(hncDir, days, now)
-	r := evalDPI(hncDir, days, now)
+	corrections := readEvalCorrections(hncDir, now)
+	tag := evalSourceTagWithCorrections(hncDir, days, now, corrections)
+	r := evalDPIWithCorrections(hncDir, days, now, corrections)
 	if tag == "" || !r.ready(days, now) || tag != evalSourceTag(hncDir, days, now) {
 		// 锁忙或临时权限失败并不一定改变文件身份。清除当前代次的可用标记，
 		// 下次应重试读取，不得立即回到出错前的同代磁盘缓存。

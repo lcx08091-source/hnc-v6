@@ -22,9 +22,9 @@
 //	data/mac_merge_suggestions.json  画像并入新 MAC, 相关建议清掉
 //	data/mac_aliases.json    写 old→new, 历史用量读路径据此把旧 MAC 的历史算到新 MAC 上
 //
-// 原子性(尽力而为): 阶段一先写所有"新 MAC"状态(旧的保留), 最后写别名表 = 提交点;
+// 原子性(尽力而为): 阶段一先写新 MAC 状态，应用限速整表替换并保留回滚快照，最后写别名表作为提交点。
 // 阶段一任何一步失败 → 逆序回滚已做的步骤(文件恢复快照, 规则用反向动作撤销),
-// 旧 MAC 状态从未动过。提交后阶段二再逐项拆掉旧 MAC 的状态; 这一阶段的失败只记
+// 提交后阶段二再逐项拆掉旧 MAC 的剩余状态; 这一阶段的失败只记
 // 警告(新 MAC 已完整生效, 旧 MAC 残留的规则无害, 可在设备卡上手动清)。
 //
 // 冲突: to_mac 已有与旧 MAC 不同的同类设置(限速值不同、延迟不同、名称不同、识别
@@ -44,6 +44,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -56,7 +57,7 @@ import (
 const (
 	macMergeAuditTID        = "macmerge"
 	macMergeArchivesRelPath = "data/mac_merge_archives.json"
-	macMergeArchiveMax      = 64
+	macMergeArchiveMax      = 64 // 未绑定的旧归档。有效绑定另受别名数和文件字节上限约束。
 	macMergeArchiveTTL      = int64(90 * 86400)
 )
 
@@ -251,8 +252,8 @@ func readRuleStates(hncDir string) (map[string]ruleState, error) {
 			return nil, fmt.Errorf("delay for %s: %w", mac, err)
 		}
 		r.delay, r.delayMs, r.jitterMs, r.loss = tgt.active(), tgt.delay, tgt.jitter, tgt.lossString()
-		r.sqm, r.wl = truthy(d["sqm_enabled"]), truthy(d["whitelist"])
-		r.appQos = truthy(d["app_qos"])
+		r.sqm, r.wl = anyToRuleBool(d["sqm_enabled"]), truthy(d["whitelist"])
+		r.appQos = anyToRuleBool(d["app_qos"])
 		out[strings.ToLower(mac)] = r
 	}
 	bl, _ := root["blacklist"].([]interface{})
@@ -268,22 +269,6 @@ func readRuleStates(hncDir string) (map[string]ruleState, error) {
 	return out, nil
 }
 
-// ctlBase 配额/时段控制器记录的"手动基线"(控制器可能正施加着节流/封锁, rules.json
-// 里看到的是覆盖后的值; 搬家要搬的是用户手动设的那份)。没有采纳过则 ok=false。
-func (s *server) ctlBase(mac string) (limitRule, bool) {
-	c := s.limitCtl
-	if c == nil {
-		return limitRule{}, false
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	st := c.st.Devices[mac]
-	if st == nil || !st.Adopted {
-		return limitRule{}, false
-	}
-	return st.Base, true
-}
-
 func withBase(r ruleState, b limitRule) ruleState {
 	r.down, r.up, r.bl = b.DownKbit, b.UpKbit, b.Blocked
 	r.limit = r.down > 0 || r.up > 0
@@ -291,43 +276,6 @@ func withBase(r ruleState, b limitRule) ruleState {
 }
 
 // ─── 事务 ──────────────────────────────────────────────────────────────
-
-type fileSnap struct {
-	path    string
-	data    []byte
-	existed bool
-	mode    os.FileMode
-}
-
-func (f fileSnap) restore() error {
-	if !f.existed {
-		if err := os.Remove(f.path); err != nil && !os.IsNotExist(err) {
-			return err
-		}
-		return nil
-	}
-	mode := f.mode
-	if mode == 0 {
-		mode = 0600
-	}
-	if err := writeFileAtomicWithPerm(f.path, f.data, mode); err != nil {
-		return err
-	}
-	got, err := mergeSnapshot(f.path)
-	if err != nil {
-		return err
-	}
-	if !got.existed || !reflect.DeepEqual(got.data, f.data) {
-		return fmt.Errorf("%s 快照恢复读回失败", filepath.Base(f.path))
-	}
-	return nil
-}
-
-type mergeStep struct {
-	name string
-	do   func() error
-	undo func() // 只撤销本步已经做了的部分; 可在 do 失败后调用
-}
 
 type mergeResult struct {
 	Migrated  []string
@@ -416,78 +364,174 @@ func actionDeviceMergeDismiss(s *server, p map[string]string) actionResp {
 // deviceMerge 调用方持 s.actionMu(经 dispatchAction 或 rmacReconcile)。
 func (s *server) deviceMerge(from, to string, force bool, now time.Time) (*mergeResult, error) {
 	h := s.hncDir
-	ops := macMergeOpsFor(s)
-	res := &mergeResult{}
-	if !canMigrateMACs(h, from, to) {
-		return nil, &mergeErr{"bad params", "不允许合并这两台设备"}
+	tx := mergeTransaction{dir: h, ops: macMergeOpsFor(s), migrated: make(map[string]bool)}
+	aliases, history, err := checkMergeBinding(h, from, to, now.Unix())
+	if err != nil {
+		return nil, err
 	}
-
-	// 在 s.actionMu 内拦截重复合并: 已合并的旧 MAC 其原规则/名称已被阶段二清理, 重复合并会生成空 FromSnap 覆盖原归档快照!
-	curAliases, _, err := checkedAliases(h, now.Unix())
+	states, err := readRuleStates(h)
 	if err != nil {
 		return nil, &mergeErr{"read failed", err.Error()}
 	}
-	if _, err := checkedArchives(h, now.Unix()); err != nil {
-		return nil, &mergeErr{"read failed", err.Error()}
-	}
-	if curAliases[to] != "" {
-		return nil, &mergeErr{"conflict", "目标设备已经合并，请先拆分原绑定"}
-	}
-	if rawTarget, alreadyMerged := curAliases[from]; alreadyMerged {
-		resolvedTarget := resolveMACAlias(curAliases, rawTarget)
-		return nil, &mergeErr{"conflict", fmt.Sprintf("旧设备 %s 已处于合并状态(指向 %s)，请勿重复合并；如需调整请先无损拆分", from, resolvedTarget)}
-	}
-
-	// ── 读取双方现状 ──
-	rs, err := readRuleStates(h)
+	source, target := s.mergeEndpoint(from, states[from]), s.mergeEndpoint(to, states[to])
+	in, err := s.mergeConfigSnapshot()
 	if err != nil {
 		return nil, &mergeErr{"read failed", err.Error()}
 	}
-	oldObs, newObs := rs[from], rs[to]
-	oldWant, newBase := oldObs, newObs
-	if b, ok := s.ctlBase(from); ok {
-		oldWant = withBase(oldObs, b)
-	}
-	if b, ok := s.ctlBase(to); ok {
-		newBase = withBase(newObs, b)
-	}
-	namesPath := filepath.Join(h, deviceNamesRelPath)
-	inputs, err := s.mergeConfigSnapshot()
-	if err != nil {
-		return nil, &mergeErr{"read failed", err.Error()}
-	}
-	names, idents := inputs.names, inputs.idents
-	var oldPol, newPol *devicePolicy
 	if c := s.limitCtl; c != nil {
 		c.mu.Lock()
-		if p := c.policies[from]; p != nil {
-			cp := clonePolicy(p)
-			oldPol = cp
+		source.policy = clonePolicy(c.policies[from])
+		target.policy = clonePolicy(c.policies[to])
+		c.mu.Unlock()
+	}
+	apps, err := readRestoreAppLimits(h)
+	if err != nil {
+		return nil, &mergeErr{"read failed", err.Error()}
+	}
+	rules := planMergeRules(source.manual, target.observed)
+	conflicts, err := in.mergeConflicts(h, source, target, apps, rules, now.Unix())
+	if err != nil {
+		return nil, &mergeErr{"read failed", err.Error()}
+	}
+
+	// force 只解决可覆盖的设置差异，不能授权落地无法恢复的队列组合。
+	res := &mergeResult{}
+	mergedApps := mergedAppLimits(apps, from, to, force)
+	if err := checkMergeQueues(mergedApps, states, from, to, ruleState{}, rules.queues()); err != nil {
+		return res, &mergeErr{"conflict", err.Error()}
+	}
+	res.Conflicts = conflicts
+	if len(conflicts) > 0 && !force {
+		return res, &mergeErr{"conflict", "新 MAC 已有不同的设置: " + strings.Join(conflicts, "、") +
+			"; 确认以旧设备的设置为准请带 force=true"}
+	}
+	// 限速/延迟/低延迟需要新 MAC 在线(./bin/apply_device_rule.sh 要它的 IP)。
+	if rules.needsOnline() && lookupCurrentDeviceIP(h, to) == "" {
+		return res, &mergeErr{"device offline", "新 MAC 当前不在线: 限速/延迟/低延迟需要设备在线才能下发, 请等它连上热点后再合并"}
+	}
+
+	a := s.buildMergeArchiveBeforeCommit(source, target, &in, apps, now)
+	a.resume, err = s.mergeLedgerApplied(findArchiveInSlice(history.Archives, from, to), from, to, false, now.Unix())
+	if err != nil {
+		return nil, err
+	}
+	if !a.resume {
+		if err := history.previewMerge(a, aliases); err != nil {
+			return nil, &mergeErr{"conflict", err.Error()}
 		}
-		if p := c.policies[to]; p != nil {
-			newPol = clonePolicy(p)
+	}
+
+	// 阶段一先保存目标和归档。只有别名提交成功，才允许清理来源。
+	tx.stageRules(to, source.observed, rules)
+	tx.stageIdentity(&in, a, force)
+	if len(a.FromSnap.AppLimits) > 0 {
+		tx.stageAppLimits(apps, mergedApps)
+	}
+	tx.stageFilters(&in.src, a, force)
+	if source.policy != nil && s.limitCtl != nil {
+		tx.stagePolicy(s.limitCtl, to, source.policy, force)
+	}
+	tx.stageEncdns(s, &in, a, force, now)
+	tx.stageArchiveAndAlias(s, a, now)
+	if err := tx.commit(from, to); err != nil {
+		res.Warnings = tx.warnings
+		return res, err
+	}
+
+	// 阶段二的失败只记警告，不再撤回别名。
+	tx.clearSourceRules(from, source.observed)
+	tx.clearSourceConfig(s, &in, a, now)
+	if a.FromSnap.KnownMarkedAt > 0 {
+		if err := alert.MarkKnown(alert.NewConfig(h), to); err != nil {
+			tx.warn("已知设备标记未迁移，待核对")
+		} else {
+			tx.migrated["known_devices"] = true
+		}
+	}
+	if err := s.macMergeAfterMerge(from, to); err != nil {
+		tx.warn("mac_merge_suggestions: %v", err)
+	} else {
+		tx.migrated["mac_merge_suggestions"] = true
+	}
+	invalidateMergeUsage()
+	res.Warnings = tx.warnings
+	for k := range tx.migrated {
+		res.Migrated = append(res.Migrated, k)
+	}
+	sort.Strings(res.Migrated)
+	auditLog(h, macMergeAuditTID, "device_merge_commit", map[string]string{
+		"from_mac": from, "to_mac": to, "force": strconv.FormatBool(force),
+		"migrated": strings.Join(res.Migrated, ","), "conflicts": strings.Join(res.Conflicts, ","),
+	}, map[bool]string{true: "ok", false: "partial"}[len(res.Warnings) == 0], strings.Join(res.Warnings, " | "))
+	return res, nil
+}
+
+func invalidateMergeUsage() {
+	usageCache.mu.Lock()
+	usageCache.out = nil
+	usageCache.mu.Unlock()
+}
+
+// 在 actionMu 内拦截重复合并。旧设备的原规则和名称已清理，不能用空快照覆盖原归档。
+func checkMergeBinding(h, from, to string, now int64) (map[string]string, *macMergeArchiveFile, error) {
+	if !canMigrateMACs(h, from, to) {
+		return nil, nil, &mergeErr{"bad params", "不允许合并这两台设备"}
+	}
+	aliases, _, err := checkedAliases(h, now)
+	if err != nil {
+		return nil, nil, &mergeErr{"read failed", err.Error()}
+	}
+	history, err := checkedArchives(h, now)
+	if err != nil {
+		return nil, nil, &mergeErr{"read failed", err.Error()}
+	}
+	if aliases[to] != "" {
+		return nil, nil, &mergeErr{"conflict", "目标设备已经合并，请先拆分原绑定"}
+	}
+	if raw, ok := aliases[from]; ok {
+		return nil, nil, &mergeErr{"conflict", fmt.Sprintf("旧设备 %s 已处于合并状态(指向 %s)，请勿重复合并；如需调整请先无损拆分", from, resolveMACAlias(aliases, raw))}
+	}
+	if len(aliases) >= macAliasesMax {
+		return nil, nil, &mergeErr{"conflict", "设备别名已满，请先拆分不再使用的绑定"}
+	}
+	return aliases, history, nil
+}
+
+// 迁移和冲突检查用手动基线，实际下发、清理和回滚则要对照正在执行的规则。
+type mergeEndpoint struct {
+	mac              string
+	observed, manual ruleState
+	policy           *devicePolicy
+}
+
+func (s *server) mergeEndpoint(mac string, observed ruleState) mergeEndpoint {
+	e := mergeEndpoint{mac: mac, observed: observed, manual: observed}
+	// 控制器可能正在节流或封锁，rules.json 是覆盖后的值。只有采纳过的基线才代表手动设置。
+	if c := s.limitCtl; c != nil {
+		c.mu.Lock()
+		if st := c.st.Devices[mac]; st != nil && st.Adopted {
+			e.manual = withBase(observed, st.Base)
 		}
 		c.mu.Unlock()
 	}
-	appLim, err := readAppLimits(h)
-	if err != nil {
-		return nil, &mergeErr{"read failed", err.Error()}
-	}
-	appCtl := inputs.src.apps
-	cbFile := inputs.src.blocks
-	encCfg, encRaw := inputs.enc, inputs.encRaw
+	return e
+}
 
-	// ── 冲突检查 ──
+func (in *mergeConfigInputs) mergeConflicts(h string, source, target mergeEndpoint, apps AppLimitFile, rules mergeRulePlan, now int64) ([]string, error) {
+	from, to := source.mac, target.mac
+	names, idents := in.names, in.idents
+	oldWant, newBase := source.manual, target.manual
+	oldPol, newPol := source.policy, target.policy
 	var conflicts []string
-	if old, new := encCfg.Devices[from], encCfg.Devices[to]; old != "" && new != "" && old != new {
+	if old, new := in.enc.Devices[from], in.enc.Devices[to]; old != "" && new != "" && old != new {
 		conflicts = append(conflicts, "加密 DNS 设备策略")
 	}
 	macMergeMu.Lock()
 	mfPre := loadMacMergeFile(h)
-	apartLocked := isMacMutexApart(mfPre, from, to, now.Unix())
+	apartLocked := isMacMutexApart(mfPre, from, to, now)
 	macMergeMu.Unlock()
 	if mfPre.readErr != nil {
-		return nil, &mergeErr{"read failed", mfPre.readErr.Error()}
+		return nil, mfPre.readErr
 	}
 	if apartLocked {
 		conflicts = append(conflicts, "双端曾同时在线产生真实流量(互斥锁保护中)")
@@ -501,9 +545,7 @@ func (s *server) deviceMerge(from, to string, force bool, now time.Time) (*merge
 	// v5.32 审查修复: 按应用分优先级与延迟模拟互斥(都占设备的下行叶子队列; app_qos_set /
 	// delay_set 在另一项开着时都拒绝)。旧设备开着一项、新 MAC 开着另一项, 照搬过去会被
 	// 动作拒绝、整个合并回滚 —— 先报冲突; force 时以旧设备为准, 先关掉新 MAC 那一项。
-	qosOffNew := oldWant.delay && !oldWant.appQos && newObs.appQos
-	delayOffNew := oldWant.appQos && !oldWant.delay && newObs.delay
-	if qosOffNew || delayOffNew {
+	if rules.clearQoS || rules.clearDelay {
 		conflicts = append(conflicts, "按应用分优先级 / 延迟模拟(两者互斥)")
 	}
 	if names[from] != "" && names[to] != "" && names[from] != names[to] {
@@ -520,715 +562,27 @@ func (s *server) deviceMerge(from, to string, force bool, now time.Time) (*merge
 			conflicts = append(conflicts, "分时段限速")
 		}
 	}
-	for _, o := range appLim.Items {
+	for _, o := range apps.Items {
 		if o.MAC != from {
 			continue
 		}
-		for _, n := range appLim.Items {
+		for _, n := range apps.Items {
 			if n.MAC == to && n.AppID == o.AppID && n.DownMbps != o.DownMbps {
 				conflicts = append(conflicts, "应用限速("+o.AppID+")")
 			}
 		}
 	}
-	for _, o := range appCtl.TimeLimits {
+	for _, o := range in.src.apps.TimeLimits {
 		if o.MAC != from {
 			continue
 		}
-		for _, n := range appCtl.TimeLimits {
+		for _, n := range in.src.apps.TimeLimits {
 			if n.MAC == to && n.AppID == o.AppID && n.Minutes != o.Minutes {
 				conflicts = append(conflicts, "应用时长上限("+o.AppID+")")
 			}
 		}
 	}
-	res.Conflicts = conflicts
-	if len(conflicts) > 0 && !force {
-		return res, &mergeErr{"conflict", "新 MAC 已有不同的设置: " + strings.Join(conflicts, "、") +
-			"; 确认以旧设备的设置为准请带 force=true"}
-	}
-
-	// 限速/延迟/低延迟需要新 MAC 在线(apply_device_rule.sh 要它的 IP)
-	needOnline := (oldWant.limit && !(newObs.limit && oldWant.down == newObs.down && oldWant.up == newObs.up)) ||
-		(oldWant.delay && !(newObs.delay && oldWant.delayEq(newObs))) ||
-		(oldWant.sqm && !newObs.sqm)
-	if needOnline && lookupCurrentDeviceIP(h, to) == "" {
-		return res, &mergeErr{"device offline", "新 MAC 当前不在线: 限速/延迟/低延迟需要设备在线才能下发, 请等它连上热点后再合并"}
-	}
-
-	// 采集轻量合并前完整快照与旧 MAC 水位(仅在阶段一提交成功后才写入 mac_merge_archives.json)
-	pendingArchive := s.buildMergeArchiveBeforeCommit(from, to, oldWant, oldObs, newBase, newObs, names, idents, appLim, appCtl, oldPol, newPol, now, cbFile, encCfg, inputs.known)
-	for mac, target := range curAliases {
-		if target == from {
-			pendingArchive.RedirectedAliases = append(pendingArchive.RedirectedAliases, mac)
-		}
-	}
-	sort.Strings(pendingArchive.RedirectedAliases)
-
-	// ── 阶段一: 写新 MAC 状态 ──
-	var steps []mergeStep
-	var deferredWarnings []string
-	var rollbackConnSync bool
-	mig := map[string]bool{}
-
-	// 1) rules.json + tc/iptables(正常动作路径)
-	{
-		var undos []func()
-		touched := false
-		var partialFailure error
-		var pending []string
-		run := func(action string, p map[string]string) error {
-			if partialFailure != nil {
-				return partialFailure
-			}
-			r := ops.rule(action, p)
-			if !r.OK {
-				err := fmt.Errorf("%s 执行失败 (%s)", action, r.Status)
-				if r.stepState("config") == actionStepVerified || r.stepState("config") == actionStepApplied {
-					// 失败的是数据面，配置已经提交。先登记对应逆操作，下一步前中止。
-					partialFailure = err
-					return nil
-				}
-				if r.Status == actionStatusPartial {
-					res.Warnings = append(res.Warnings, action+" 配置未确认")
-				}
-				return err
-			}
-			if r.Status == actionStatusPartial || r.Status == actionStatusPendingSync {
-				pending = append(pending, action+" 已保存，待同步")
-			}
-			return nil
-		}
-		rollbackRule := func(action string, p map[string]string) {
-			if action == "rules_device_remove" && len(res.Warnings) > 0 {
-				return
-			}
-			if r := ops.rule(action, p); !r.OK || r.Status == actionStatusPartial || r.Status == actionStatusPendingSync {
-				res.Warnings = append(res.Warnings, action+" 回退未确认")
-			}
-		}
-		limitParams := func(mac string, r ruleState) map[string]string {
-			p := map[string]string{"mac": mac}
-			if r.down > 0 {
-				p["rate_down"] = kbitRateStr(r.down)
-			}
-			if r.up > 0 {
-				p["rate_up"] = kbitRateStr(r.up)
-			}
-			return p
-		}
-		delayParams := func(mac string, r ruleState) map[string]string {
-			return map[string]string{"mac": mac, "delay_ms": strconv.Itoa(r.delayMs),
-				"jitter_ms": strconv.Itoa(r.jitterMs), "loss_pct": r.loss}
-		}
-		steps = append(steps, mergeStep{name: "rules", do: func() error {
-			if !newObs.exists && (oldWant.bl || oldWant.limit || oldWant.delay || oldWant.sqm || oldWant.wl || oldWant.appQos) {
-				// 新 MAC 原来没有规则条目: 回滚最后把我们建的条目删掉(释放 mark_id)
-				undos = append(undos, func() { rollbackRule("rules_device_remove", map[string]string{"mac": to}) })
-			}
-			if oldWant.bl && !newObs.bl {
-				if err := run("bl_add", map[string]string{"mac": to}); err != nil {
-					return err
-				}
-				touched = true
-				undos = append(undos, func() { rollbackRule("bl_del", map[string]string{"mac": to}) })
-			}
-			if oldWant.limit && !(newObs.limit && oldWant.down == newObs.down && oldWant.up == newObs.up) {
-				if err := run("rule_set", limitParams(to, oldWant)); err != nil {
-					return err
-				}
-				touched = true
-				undos = append(undos, func() {
-					if newObs.limit {
-						rollbackRule("rule_set", limitParams(to, newObs))
-					} else {
-						rollbackRule("rule_clear", map[string]string{"mac": to})
-					}
-				})
-			}
-			if qosOffNew { // force 才走到这里(见冲突检查): 先关新 MAC 的按应用分优先级
-				if err := run("app_qos_set", map[string]string{"mac": to, "enabled": "false"}); err != nil {
-					return err
-				}
-				touched = true
-				undos = append(undos, func() {
-					rollbackRule("app_qos_set", map[string]string{"mac": to, "enabled": "true"})
-				})
-			}
-			if oldWant.delay && !(newObs.delay && oldWant.delayEq(newObs)) {
-				if err := run("delay_set", delayParams(to, oldWant)); err != nil {
-					return err
-				}
-				touched = true
-				undos = append(undos, func() {
-					if newObs.delay {
-						rollbackRule("delay_set", delayParams(to, newObs))
-					} else {
-						rollbackRule("delay_clear", map[string]string{"mac": to})
-					}
-				})
-			}
-			if oldWant.sqm && !newObs.sqm {
-				if err := run("rule_sqm", map[string]string{"mac": to, "enabled": "true"}); err != nil {
-					return err
-				}
-				touched = true
-				undos = append(undos, func() { rollbackRule("rule_sqm", map[string]string{"mac": to, "enabled": "false"}) })
-			}
-			if oldWant.wl && !newObs.wl {
-				if err := run("device_whitelist_set", map[string]string{"mac": to, "enabled": "true"}); err != nil {
-					return err
-				}
-				touched = true
-				undos = append(undos, func() {
-					rollbackRule("device_whitelist_set", map[string]string{"mac": to, "enabled": "false"})
-				})
-			}
-			// v5.32 T1: 按应用分优先级此前不在 ruleState 里, 合并会静默丢。
-			// 下发走 app_qos_set(只写 rules.json + run/app_limit.dirty, 看门狗
-			// 3 秒内重排计划, 不需要设备在线); 与延迟模拟的互斥见冲突检查。
-			if delayOffNew { // force 才走到这里(见冲突检查): 先关新 MAC 的延迟模拟
-				if err := run("delay_clear", map[string]string{"mac": to}); err != nil {
-					return err
-				}
-				touched = true
-				undos = append(undos, func() { rollbackRule("delay_set", delayParams(to, newObs)) })
-			}
-			if oldWant.appQos && !newObs.appQos {
-				if err := run("app_qos_set", map[string]string{"mac": to, "enabled": "true"}); err != nil {
-					return err
-				}
-				touched = true
-				undos = append(undos, func() {
-					rollbackRule("app_qos_set", map[string]string{"mac": to, "enabled": "false"})
-				})
-			}
-			if partialFailure != nil {
-				return partialFailure
-			}
-			deferredWarnings = append(deferredWarnings, pending...)
-			if touched || oldObs.exists || oldObs.bl {
-				mig["rules"] = true
-			}
-			return nil
-		}, undo: func() {
-			for i := len(undos) - 1; i >= 0; i-- {
-				undos[i]()
-			}
-		}})
-	}
-
-	// 2) 设备名称
-	if nm := names[from]; nm != "" && (names[to] == "" || force) && names[to] != nm {
-		var change mergeWrite
-		steps = append(steps, mergeStep{name: "device_names", do: func() error {
-			deviceNamesWriteMu.Lock()
-			defer deviceNamesWriteMu.Unlock()
-			names[to] = nm
-			var err error
-			change, err = writeMergeConfig(h, namesPath, &inputs.nameData, names)
-			mig["device_names"] = err == nil
-			return err
-		}, undo: func() {
-			deviceNamesWriteMu.Lock()
-			defer deviceNamesWriteMu.Unlock()
-			if err := change.undo(h); err != nil {
-				res.Warnings = append(res.Warnings, err.Error())
-			}
-		}})
-	} else if names[from] != "" {
-		mig["device_names"] = true
-	}
-
-	// 3) 设备识别纠正
-	if ov := idents[from]; ov != nil && (idents[to] == nil || force) {
-		var change mergeWrite
-		steps = append(steps, mergeStep{name: "ident_override", do: func() error {
-			cp := cloneIdentMap(ov)
-			cp["ts"] = now.Unix()
-			idents[to] = cp
-			var err error
-			change, err = writeMergeConfig(h, identOverridePath(h), &inputs.identData, idents)
-			mig["ident_override"] = err == nil
-			return err
-		}, undo: func() {
-			if err := change.undo(h); err != nil {
-				res.Warnings = append(res.Warnings, err.Error())
-			}
-		}})
-	}
-
-	// 4) 按应用限速
-	if hasAppLimitFor(appLim, from) {
-		var sj, sf fileSnap
-		steps = append(steps, mergeStep{name: "app_limits", do: func() error {
-			appLimitMu.Lock()
-			defer appLimitMu.Unlock()
-			f, err := readAppLimits(h)
-			if err != nil {
-				return err
-			}
-			snap := func(rel string) (fileSnap, error) {
-				path := filepath.Join(h, rel)
-				b, err := readDPIRulesFile(path, appLimitConfigMaxBytes)
-				if err != nil && !os.IsNotExist(err) {
-					return fileSnap{}, err
-				}
-				return fileSnap{path: path, data: b, existed: err == nil}, nil
-			}
-			beforeJSON, err := snap(appLimitsJSONRelPath)
-			if err != nil {
-				return err
-			}
-			beforeFlat, err := snap(appLimitsFlatRelPath)
-			if err != nil {
-				return err
-			}
-			sj, sf = beforeJSON, beforeFlat
-			var add []AppLimitItem
-			for _, o := range f.Items {
-				if o.MAC != from {
-					continue
-				}
-				found := false
-				for i := range f.Items {
-					if f.Items[i].MAC == to && f.Items[i].AppID == o.AppID {
-						found = true
-						if force {
-							f.Items[i].DownMbps = o.DownMbps
-						}
-					}
-				}
-				if !found {
-					add = append(add, AppLimitItem{MAC: to, AppID: o.AppID, DownMbps: o.DownMbps})
-				}
-			}
-			f.Items = append(f.Items, add...)
-			mig["app_limits"] = true
-			if err := saveAppLimits(h, f); err != nil {
-				return err
-			}
-			return ops.syncAppLimits()
-		}, undo: func() {
-			appLimitMu.Lock()
-			defer appLimitMu.Unlock()
-			if sj.path != "" {
-				if err := errors.Join(sj.restore(), sf.restore(), ops.syncAppLimits()); err != nil {
-					res.Warnings = append(res.Warnings, "app_limits rollback: "+err.Error())
-				}
-			}
-		}})
-	}
-
-	// 5) 应用时长上限 / 类别封锁(conn_blocks 同步时展开派生项, 所以排在 conn_blocks 之前)
-	if hasAppCtlFor(appCtl, from) {
-		var change mergeWrite
-		steps = append(steps, mergeStep{name: "app_controls", do: func() error {
-			appCtlMu.Lock()
-			defer appCtlMu.Unlock()
-			f, err := decodeAppControls(inputs.src.appData)
-			if err != nil {
-				return err
-			}
-			var addL []appTimeLimit
-			for _, o := range f.TimeLimits {
-				if o.MAC != from {
-					continue
-				}
-				found := false
-				for i := range f.TimeLimits {
-					if f.TimeLimits[i].MAC == to && f.TimeLimits[i].AppID == o.AppID {
-						found = true
-						if force {
-							f.TimeLimits[i].Minutes, f.TimeLimits[i].Ts = o.Minutes, now.Unix()
-						}
-					}
-				}
-				if !found {
-					addL = append(addL, appTimeLimit{MAC: to, AppID: o.AppID, Minutes: o.Minutes, Ts: now.Unix()})
-				}
-			}
-			f.TimeLimits = append(f.TimeLimits, addL...)
-			var addC []categoryBlock
-			for _, o := range f.CategoryBlocks {
-				if o.MAC != from {
-					continue
-				}
-				found := false
-				for _, n := range f.CategoryBlocks {
-					if n.MAC == to && n.Category == o.Category {
-						found = true
-					}
-				}
-				if !found {
-					addC = append(addC, categoryBlock{MAC: to, Category: o.Category, Ts: now.Unix()})
-				}
-			}
-			f.CategoryBlocks = append(f.CategoryBlocks, addC...)
-			mig["app_controls"] = true
-			change, err = writeMergeConfig(h, appControlsPath(h), &inputs.src.appData, f)
-			inputs.src.apps = f
-			return err
-		}, undo: func() {
-			appCtlMu.Lock()
-			defer appCtlMu.Unlock()
-			if err := change.undo(h); err != nil {
-				res.Warnings = append(res.Warnings, err.Error())
-			}
-		}})
-	}
-
-	// 6) 连接/域名封锁和应用控制派生项
-	if hasConnBlockFor(cbFile, from) || hasAppCtlFor(appCtl, from) {
-		var change mergeWrite
-		steps = append(steps, mergeStep{name: "conn_blocks", do: func() error {
-			connBlockMu.Lock()
-			defer connBlockMu.Unlock()
-			f, err := decodeConnBlocks(inputs.src.blockData)
-			if err != nil {
-				return err
-			}
-			var add []connBlock
-			for _, o := range f.Items {
-				if o.MAC != from {
-					continue
-				}
-				dup := false
-				for _, n := range f.Items {
-					if n.MAC == to && n.Kind == o.Kind && n.Value == o.Value {
-						dup = true
-					}
-				}
-				if !dup {
-					cp := o
-					cp.MAC, cp.Ts = to, now.Unix()
-					add = append(add, cp)
-				}
-			}
-			if len(f.Items)+len(add) > connBlockMaxItems {
-				return fmt.Errorf("封锁项将超过上限 %d", connBlockMaxItems)
-			}
-			if len(add) > 0 {
-				f.Items = append(f.Items, add...)
-				change, err = writeMergeConfig(h, connBlocksPath(h), &inputs.src.blockData, f)
-				if err != nil {
-					return err
-				}
-				inputs.src.blocks = f
-				mig["conn_blocks"] = true
-			}
-			if !inputs.src.unchanged(h) {
-				return errors.New("连接或应用封锁配置有变化")
-			}
-			rollbackConnSync = true
-			return ops.syncConnBlocks()
-		}, undo: func() {
-			connBlockMu.Lock()
-			defer connBlockMu.Unlock()
-			if err := change.undo(h); err != nil {
-				res.Warnings = append(res.Warnings, err.Error())
-			}
-		}})
-	}
-
-	// 7) 流量配额 / 分时段限速(控制器内存 + data/limit_policies.json)
-	if oldPol != nil && s.limitCtl != nil {
-		c := s.limitCtl
-		var prev *devicePolicy
-		var hadPrev bool
-		var snap fileSnap
-		steps = append(steps, mergeStep{name: "limit_policies", do: func() error {
-			c.mu.Lock()
-			defer c.mu.Unlock()
-			var snapErr error
-			snap, snapErr = mergeSnapshot(c.policyPath())
-			if snapErr != nil {
-				return snapErr
-			}
-			prev, hadPrev = c.policies[to]
-			np := &devicePolicy{}
-			if prev != nil {
-				np = clonePolicy(prev)
-			}
-			if oldPol.Quota != nil && (np.Quota == nil || force) {
-				q := *oldPol.Quota
-				np.Quota = &q
-			}
-			if len(oldPol.Schedule) > 0 && (len(np.Schedule) == 0 || force) {
-				np.Schedule = append([]schedWindow(nil), oldPol.Schedule...)
-			}
-			c.policies[to] = np
-			mig["limit_policies"] = true
-			return c.savePoliciesLocked()
-		}, undo: func() {
-			c.mu.Lock()
-			defer c.mu.Unlock()
-			if snap.path == "" {
-				return
-			}
-			if hadPrev {
-				c.policies[to] = prev
-			} else {
-				delete(c.policies, to)
-			}
-			if err := snap.restore(); err != nil {
-				res.Warnings = append(res.Warnings, err.Error())
-			}
-		}})
-	}
-
-	// 7b) 加密 DNS 按设备豁免/覆盖策略 (data/encdns.json)
-	if oldEncPol, ok := encCfg.Devices[from]; ok {
-		if _, hasNew := encCfg.Devices[to]; !hasNew || force {
-			var snapEnc fileSnap
-			steps = append(steps, mergeStep{name: "encdns", do: func() error {
-				old, err := mergeSnapshot(encdnsPath(h))
-				if err != nil {
-					return err
-				}
-				b, _, err := s.migrateEncdns(encRaw, now, func(m map[string]string) { m[to] = oldEncPol }, false)
-				if err != nil {
-					return err
-				}
-				snapEnc, encRaw = old, b
-				mig["encdns"] = true
-				return nil
-			}, undo: func() {
-				if snapEnc.path != "" {
-					encdnsMu.Lock()
-					defer encdnsMu.Unlock()
-					if err := (mergeWrite{before: snapEnc, written: encRaw}).undo(h); err != nil {
-						res.Warnings = append(res.Warnings, "encdns: "+err.Error())
-					}
-					encdnsCountersInvalidate()
-				}
-			}})
-		}
-	}
-
-	// 别名提交前先保存可拆分快照。目标和原设备仍在 actionMu 下，使用副本预演账单转移。
-	{
-		var snap fileSnap
-		steps = append(steps, mergeStep{name: "mac_merge_archives", do: func() error {
-			dst := cloneCtlDevState(pendingArchive.ToBefore.CtlState)
-			if dst == nil {
-				dst = &ctlDevState{}
-			}
-			pendingArchive.UsageTransferred = mergeCtlUsageWithTransfer(dst, pendingArchive.FromSnap.CtlState)
-			var err error
-			pendingArchive.AutoTarget, err = s.mergeFingerprint(pendingArchive, true)
-			if err != nil {
-				return err
-			}
-			snap, err = stageMergeArchive(h, pendingArchive, now.Unix())
-			return err
-		}, undo: func() {
-			if snap.path != "" {
-				macArchiveMu.Lock()
-				defer macArchiveMu.Unlock()
-				if err := snap.restore(); err != nil {
-					res.Warnings = append(res.Warnings, "归档: "+err.Error())
-				}
-			}
-		}})
-	}
-
-	// 8) 别名表 = 提交点
-	{
-		var snap fileSnap
-		steps = append(steps, mergeStep{name: "mac_aliases", do: func() error {
-			var err error
-			err = s.commitMergeLedger(pendingArchive, now, false, func() error {
-				var saveErr error
-				snap, saveErr = commitMACAliasStep(h, from, to, now.Unix())
-				return saveErr
-			})
-			if errors.Is(err, errMergeLedgerRollback) {
-				res.Warnings = append(res.Warnings, err.Error())
-			}
-			if err != nil {
-				return err
-			}
-			mig["mac_aliases"] = true
-			if pendingArchive.FromSnap.CtlState != nil {
-				mig["limit_ctl_state"] = true
-			}
-			return nil
-		}, undo: func() {
-			if err := undoMACAliasStep(snap); err != nil {
-				res.Warnings = append(res.Warnings, "别名: "+err.Error())
-			}
-		}})
-	}
-
-	for i, st := range steps {
-		var err error
-		if macMergeFailStep == st.name {
-			err = errors.New("injected failure")
-		} else {
-			err = st.do()
-		}
-		if err != nil {
-			for j := i; j >= 0; j-- {
-				steps[j].undo()
-			}
-			// 先回退 app_controls 和 conn_blocks，再从同一版输入重建派生封锁。
-			if rollbackConnSync {
-				connBlockMu.Lock()
-				if err := ops.syncConnBlocks(); err != nil {
-					res.Warnings = append(res.Warnings, "派生封锁恢复未确认")
-				}
-				connBlockMu.Unlock()
-			}
-			auditLog(h, macMergeAuditTID, "device_merge_rollback",
-				map[string]string{"from_mac": from, "to_mac": to, "failed_step": st.name}, "error", err.Error())
-			detail := "步骤 " + st.name + " 失败: " + err.Error()
-			if len(res.Warnings) == 0 {
-				detail += "，已回滚"
-			}
-			return res, &mergeErr{"merge failed", detail}
-		}
-	}
-
-	// ── 阶段二: 拆掉旧 MAC(失败只记警告) ──
-	warn := func(format string, a ...interface{}) { res.Warnings = append(res.Warnings, fmt.Sprintf(format, a...)) }
-	res.Warnings = append(res.Warnings, deferredWarnings...)
-	oldClean := true
-	clearOld := func(action string, p map[string]string) {
-		if r := ops.rule(action, p); !r.OK || r.Status == actionStatusPendingSync || r.Status == actionStatusPartial {
-			oldClean = false
-			warn("%s 清理未核实", action)
-		}
-	}
-	if oldObs.bl {
-		clearOld("bl_del", map[string]string{"mac": from})
-	}
-	if oldObs.wl {
-		clearOld("device_whitelist_set", map[string]string{"mac": from, "enabled": "false"})
-	}
-	if oldObs.sqm {
-		clearOld("rule_sqm", map[string]string{"mac": from, "enabled": "false"})
-	}
-	if oldObs.limit {
-		clearOld("rule_clear", map[string]string{"mac": from})
-	}
-	if oldObs.delay {
-		clearOld("delay_clear", map[string]string{"mac": from})
-	}
-	// v5.32 T1: 旧设备的按应用分优先级也一并关掉(与 sqm/wl 同款清理)
-	if oldObs.appQos {
-		clearOld("app_qos_set", map[string]string{"mac": from, "enabled": "false"})
-	}
-	if oldObs.exists && oldClean {
-		clearOld("rules_device_remove", map[string]string{"mac": from})
-	}
-	if names[from] != "" {
-		deviceNamesWriteMu.Lock()
-		delete(names, from)
-		if _, err := writeMergeConfig(h, namesPath, &inputs.nameData, names); err != nil {
-			warn("device_names: %v", err)
-		}
-		deviceNamesWriteMu.Unlock()
-	}
-	if idents[from] != nil {
-		delete(idents, from)
-		if _, err := writeMergeConfig(h, identOverridePath(h), &inputs.identData, idents); err != nil {
-			warn("ident_override: %v", err)
-		} else {
-			mig["ident_override"] = true
-		}
-	}
-	if hasAppLimitFor(appLim, from) {
-		appLimitMu.Lock()
-		f, err := readAppLimits(h)
-		if err == nil {
-			kept := f.Items[:0]
-			for _, it := range f.Items {
-				if it.MAC != from {
-					kept = append(kept, it)
-				}
-			}
-			f.Items = kept
-			err = saveAppLimits(h, f)
-		}
-		appLimitMu.Unlock()
-		if err == nil {
-			err = ops.syncAppLimits()
-		}
-		if err != nil {
-			warn("app_limits: %v", err)
-		}
-	}
-	if hasAppCtlFor(appCtl, from) {
-		appCtlMu.Lock()
-		f := inputs.src.apps
-		kl := f.TimeLimits[:0]
-		for _, l := range f.TimeLimits {
-			if l.MAC != from {
-				kl = append(kl, l)
-			}
-		}
-		f.TimeLimits = kl
-		kc := f.CategoryBlocks[:0]
-		for _, c := range f.CategoryBlocks {
-			if c.MAC != from {
-				kc = append(kc, c)
-			}
-		}
-		f.CategoryBlocks = kc
-		if _, err := writeMergeConfig(h, appControlsPath(h), &inputs.src.appData, f); err != nil {
-			warn("app_controls: %v", err)
-		}
-		appCtlMu.Unlock()
-	}
-	if hasConnBlockFor(cbFile, from) || hasAppCtlFor(appCtl, from) {
-		connBlockMu.Lock()
-		f := inputs.src.blocks
-		kept := f.Items[:0]
-		for _, it := range f.Items {
-			if it.MAC != from {
-				kept = append(kept, it)
-			}
-		}
-		f.Items = kept
-		if _, err := writeMergeConfig(h, connBlocksPath(h), &inputs.src.blockData, f); err != nil {
-			warn("conn_blocks: %v", err)
-		} else if err := ops.syncConnBlocks(); err != nil {
-			warn("conn_blocks sync: %v", err)
-		}
-		connBlockMu.Unlock()
-	}
-	if _, hadEnc := encCfg.Devices[from]; hadEnc {
-		_, message, err := s.migrateEncdns(encRaw, now, func(m map[string]string) { delete(m, from) }, true)
-		if err != nil {
-			warn("encdns: %v", err)
-		} else if message != "" {
-			warn("%s", message)
-		}
-	}
-	if pendingArchive.FromSnap.KnownMarkedAt > 0 {
-		if err := alert.MarkKnown(alert.NewConfig(h), to); err != nil {
-			warn("已知设备标记未迁移，待核对")
-		} else {
-			mig["known_devices"] = true
-		}
-	}
-	if err := s.macMergeAfterMerge(from, to); err != nil {
-		warn("mac_merge_suggestions: %v", err)
-	} else {
-		mig["mac_merge_suggestions"] = true
-	}
-	usageCache.mu.Lock()
-	usageCache.out = nil
-	usageCache.mu.Unlock()
-
-	for k := range mig {
-		res.Migrated = append(res.Migrated, k)
-	}
-	sort.Strings(res.Migrated)
-	auditLog(h, macMergeAuditTID, "device_merge_commit", map[string]string{
-		"from_mac": from, "to_mac": to, "force": strconv.FormatBool(force),
-		"migrated": strings.Join(res.Migrated, ","), "conflicts": strings.Join(res.Conflicts, ","),
-	}, map[bool]string{true: "ok", false: "partial"}[len(res.Warnings) == 0], strings.Join(res.Warnings, " | "))
-	return res, nil
+	return conflicts, nil
 }
 
 func clonePolicy(p *devicePolicy) *devicePolicy {
@@ -1288,12 +642,57 @@ func hasConnBlockFor(f connBlockFile, mac string) bool {
 	return false
 }
 
-// mergeCtlUsage 把旧 MAC 的当日/当周期已用量并入新 MAC(同一周期才加), 告警去重标记沿用。
-func mergeCtlUsage(dst, src *ctlDevState) {
-	_ = mergeCtlUsageWithTransfer(dst, src)
+// 多次转入和原地址重连都可能追加月内凭据。只合并完整转入的分段，不能改原快照。
+func combinedMonthEvidence(prior *monthEvidence, source usageAcc, tr macUsageTransfer) *monthEvidence {
+	out := &monthEvidence{}
+	if prior != nil {
+		out.Segments = slices.Clone(prior.Segments)
+	}
+	if tr.MonthBytes != source.MonthBytes || tr.MonthRx != source.MonthRx || tr.MonthTx != source.MonthTx {
+		return out
+	}
+	for _, e := range []*monthEvidence{source.ImportedMonth, source.Evidence} {
+		if e != nil {
+			out.Segments = append(out.Segments, e.Segments...)
+		}
+	}
+	if len(out.Segments) <= maxMonthSegments {
+		return out
+	}
+	// 多次合并仍沿用每月分段上限。同一天内取最早起点，换区时不会多计。
+	rows := out.Segments
+	sort.Slice(rows, func(i, j int) bool { return rows[i].First < rows[j].First })
+	out.Segments = rows[:0]
+	var day int64
+	for _, row := range rows {
+		start := localDayStart(time.Unix(row.First, 0)).Unix()
+		if n := len(out.Segments); n > 0 && start == day {
+			out.Segments[n-1].Last = max(out.Segments[n-1].Last, row.Last)
+			out.Segments[n-1].RX += row.RX
+			out.Segments[n-1].TX += row.TX
+		} else {
+			out.Segments = append(out.Segments, row)
+			day = start
+		}
+	}
+	if len(out.Segments) > maxMonthSegments {
+		out.Segments = out.Segments[len(out.Segments)-maxMonthSegments:]
+	}
+	return out
 }
 
+// mergeCtlUsageWithTransfer 把旧 MAC 的当日/当周期已用量并入新 MAC(同一周期才加), 告警去重标记沿用。
 func mergeCtlUsageWithTransfer(dst, src *ctlDevState) macUsageTransfer {
+	tr := addCtlUsage(dst, src)
+	if tr.MonthKey != "" {
+		// 转入与后续采样分开保存。即使没有分段，非空指针也标明此笔还在累计内，直到自然换月。
+		tr.MonthTracked = true
+		dst.Usage.ImportedMonth = combinedMonthEvidence(dst.Usage.ImportedMonth, src.Usage, tr)
+	}
+	return tr
+}
+
+func addCtlUsage(dst, src *ctlDevState) macUsageTransfer {
 	var tr macUsageTransfer
 	if dst == nil || src == nil {
 		return tr
@@ -1362,11 +761,28 @@ func revertCtlUsageTransfer(dst *ctlDevState, tr macUsageTransfer, archive ...*m
 		}
 		return 0
 	}
-	if tr.DayKey != "" && dst.Usage.DayKey == tr.DayKey {
+	// 换区时标签可变，换日后也可切回原标签。有实际起点时只按合并窗口核对。
+	sameDay := dst.Usage.DayKey == tr.DayKey
+	if tr.DayKey != "" && dst.Usage.DayWindow.First > 0 && len(archive) != 0 && archive[0] != nil {
+		if src := archive[0].FromSnap.CtlState; src != nil {
+			window := before.DayWindow.merged(src.Usage.DayWindow, rxTxPair{RX: before.DayBytes}, rxTxPair{RX: tr.DayBytes})
+			if window.First > 0 {
+				sameDay = window.First == dst.Usage.DayWindow.First
+			}
+		}
+	}
+	if tr.DayKey != "" && sameDay {
 		dst.Usage.DayBytes = subU64(dst.Usage.DayBytes, tr.DayBytes)
 		dst.Usage.DayWindow = before.DayWindow.restored(base, rxTxPair{RX: before.DayBytes}, rxTxPair{RX: dst.Usage.DayBytes})
 	}
-	if tr.MonthKey != "" && dst.Usage.MonthKey == tr.MonthKey {
+	// 旧归档没有转入标记。结算日改变后只在累计起点能证明尚未换月时扣回。
+	containsTransfer := dst.Usage.ImportedMonth != nil
+	if !tr.MonthTracked {
+		containsTransfer = dst.Usage.MonthKey == tr.MonthKey ||
+			len(archive) != 0 && archive[0] != nil && dst.Usage.MonthWindow.First > 0 && dst.Usage.MonthWindow.First <= archive[0].MergedAt
+	}
+	if tr.MonthKey != "" && containsTransfer {
+		dst.Usage.ImportedMonth = before.ImportedMonth
 		dst.Usage.MonthBytes = subU64(dst.Usage.MonthBytes, tr.MonthBytes)
 		dst.Usage.MonthRx = subU64(dst.Usage.MonthRx, tr.MonthRx)
 		dst.Usage.MonthTx = subU64(dst.Usage.MonthTx, tr.MonthTx)
@@ -1386,6 +802,9 @@ func (s *server) macMergeAfterMerge(from, to string) error {
 	defer macMergeMu.Unlock()
 	f := loadMacMergeFile(s.hncDir)
 	op, np := f.Profiles[from], f.Profiles[to]
+	if op != nil && f.Observed[to] == nil {
+		f.Observed[to] = &macProfile{}
+	}
 	switch {
 	case op != nil && np == nil:
 		cp := *op
@@ -1474,6 +893,7 @@ type macUsageTransfer struct {
 	DayKey         string `json:"day_key,omitempty"`
 	DayBytes       uint64 `json:"day_bytes,omitempty"`
 	MonthKey       string `json:"month_key,omitempty"`
+	MonthTracked   bool   `json:"month_tracked,omitempty"`
 	MonthBytes     uint64 `json:"month_bytes,omitempty"`
 	MonthRx        uint64 `json:"month_rx,omitempty"`
 	MonthTx        uint64 `json:"month_tx,omitempty"`
@@ -1482,6 +902,13 @@ type macUsageTransfer struct {
 }
 
 type macMergeArchive struct {
+	// 仅供这一次预演和提交核实。归档里的 CtlState 已结算到同一读数。
+	resume           bool
+	priorUsage       *usageAcc
+	priorTargetUsage *usageAcc
+	sourceBaseline   *ctlDevState
+	activeAliases    map[string]string
+
 	AutoTarget          string           `json:"auto_target,omitempty"`
 	ManualReview        bool             `json:"manual_review,omitempty"`
 	RedirectedAliases   []string         `json:"redirected_aliases,omitempty"`
@@ -1573,6 +1000,65 @@ func cloneMacProfile(p *macProfile) *macProfile {
 	return &cp
 }
 
+// 老版本没有独立观测记录。只能认领与来源不同的字段及更新的活动时间。
+func distinctTargetProfile(current, source *macProfile) *macProfile {
+	if current == nil || source == nil {
+		return current
+	}
+	p := cloneMacProfile(current)
+	for field, old := range map[*string]string{
+		&p.DHCPName: source.DHCPName, &p.MDNSName: source.MDNSName, &p.DHCPFP: source.DHCPFP, &p.VendorClass: source.VendorClass,
+		&p.Type: source.Type, &p.Brand: source.Brand, &p.Model: source.Model, &p.OS: source.OS,
+	} {
+		if *field == old {
+			*field = ""
+		}
+	}
+	p.Apps = slices.DeleteFunc(p.Apps, func(v string) bool { return slices.Contains(source.Apps, v) })
+	p.JA4 = slices.DeleteFunc(p.JA4, func(v string) bool { return slices.Contains(source.JA4, v) })
+	if len(p.Apps) == 0 {
+		p.Apps = nil
+	}
+	if len(p.JA4) == 0 {
+		p.JA4 = nil
+	}
+	if p.LastSeen <= source.LastSeen {
+		p.LastSeen = 0
+	}
+	if p.FirstSeen == source.FirstSeen {
+		p.FirstSeen = p.LastSeen
+	}
+	return p
+}
+
+func (f *macMergeFile) restoreMergeProfiles(a *macMergeArchive) {
+	from, to := a.FromMAC, a.ToMAC
+	if a.FromSnap.Profile == nil {
+		return // 没有迁入画像，保留目标后来获得的信号。
+	}
+	f.Profiles[from] = cloneMacProfile(a.FromSnap.Profile)
+	before := cloneMacProfile(a.ToBefore.Profile)
+	own := f.Observed[to]
+	if before == nil {
+		if own == nil {
+			own = distinctTargetProfile(f.Profiles[to], a.FromSnap.Profile)
+		}
+		if own == nil || reflect.DeepEqual(*own, macProfile{}) {
+			delete(f.Profiles, to)
+		} else {
+			f.Profiles[to] = own
+		}
+		return
+	}
+	if own != nil {
+		// 目标原有信号与后续独立观测都应保留。
+		before.applyObs(&macObs{lastSeen: own.LastSeen, dhcpName: own.DHCPName, mdnsName: own.MDNSName,
+			dhcpFP: own.DHCPFP, vendorClass: own.VendorClass, typ: own.Type, brand: own.Brand, model: own.Model, os: own.OS,
+			ja4: own.JA4, apps: own.Apps})
+	}
+	f.Profiles[to] = before
+}
+
 func cloneIdentMap(m map[string]interface{}) map[string]interface{} {
 	if m == nil {
 		return nil
@@ -1608,95 +1094,127 @@ func restoreKnownDevicesAfterUnmerge(hncDir, from string, fromSnap macDeviceSnap
 	return alert.RestoreKnown(cfg, map[string]*alert.KnownDevice{from: record(fromSnap), to: record(toBefore)})
 }
 
-func (s *server) buildMergeArchiveBeforeCommit(
-	from, to string,
-	oldWant, oldObs, newBase, newObs ruleState,
-	names map[string]string,
-	idents map[string]map[string]interface{},
-	appLim AppLimitFile,
-	appCtl appControlsFile,
-	oldPol, newPol *devicePolicy,
-	now time.Time, cbFile connBlockFile, encCfg encdnsConf, known map[string]alert.KnownDevice,
-) *macMergeArchive {
+// 采集双方完整快照和旧 MAC 水位。配置按预检时的版本归档，控制器用量在执行前再取一次。
+func (s *server) buildMergeArchiveBeforeCommit(source, target mergeEndpoint, in *mergeConfigInputs, apps AppLimitFile, now time.Time) *macMergeArchive {
 	h := s.hncDir
-
-	var oldCtl, newCtl *ctlDevState
-	if c := s.limitCtl; c != nil {
-		c.mu.Lock()
-		oldCtl = cloneCtlDevState(c.st.Devices[from])
-		newCtl = cloneCtlDevState(c.st.Devices[to])
-		c.mu.Unlock()
-	}
-
-	macMergeMu.Lock()
-	mf := loadMacMergeFile(h)
-	fromProf := cloneMacProfile(mf.Profiles[from])
-	toProf := cloneMacProfile(mf.Profiles[to])
-	fromDisp := macDisplayName(names, mf, from)
-	toDisp := macDisplayName(names, mf, to)
-	macMergeMu.Unlock()
-
-	snapFor := func(mac string, want, obs ruleState, pol *devicePolicy, ctl *ctlDevState, prof *macProfile) macDeviceSnap {
-		sn := mergeDeviceSettings(mac, want, obs, names, idents, appLim, appCtl, cbFile, encCfg, pol)
-		sn.CtlState = ctl
-		sn.Profile = prof
-		e, ok := known[mac]
-		sn.KnownExisted, sn.KnownFirstSeen, sn.KnownMarkedAt = ok, e.FirstSeen, e.MarkedKnownAt
+	from, to := source.mac, target.mac
+	snapFor := func(e mergeEndpoint) macDeviceSnap {
+		sn := mergeDeviceSettings(e.mac, e.manual, e.observed, in.names, in.idents, apps, in.src.apps, in.src.blocks, in.enc, e.policy)
+		known, ok := in.known[e.mac]
+		sn.KnownExisted, sn.KnownFirstSeen, sn.KnownMarkedAt = ok, known.FirstSeen, known.MarkedKnownAt
 		return sn
 	}
-
-	var oldInDevs bool
-	var oldLS, oldBytes int64
-	if devsMap := readJSONMap(filepath.Join(h, "data", "devices.json")); devsMap != nil {
-		if raw, ok := devsMap[from]; ok {
-			if dm, ok2 := raw.(map[string]interface{}); ok2 && dm != nil {
-				oldInDevs = true
-				oldLS, _ = toInt64(dm["last_seen"])
-				rx, _ := toInt64(dm["rx_bytes"])
-				tx, _ := toInt64(dm["tx_bytes"])
-				if rx < 0 {
-					rx = 0
-				}
-				if tx < 0 {
-					tx = 0
-				}
-				oldBytes = rx + tx
-			}
+	a := &macMergeArchive{
+		FromMAC:  from,
+		ToMAC:    to,
+		FromSnap: snapFor(source),
+		ToBefore: snapFor(target),
+		MergedAt: now.Unix(),
+	}
+	devs, info := policyDeviceSnapshot(h, nil)
+	if c := s.limitCtl; c != nil {
+		c.mu.Lock()
+		a.FromSnap.CtlState = cloneCtlDevState(c.st.Devices[from])
+		a.ToBefore.CtlState = cloneCtlDevState(c.st.Devices[to])
+		billingDay := c.st.BillingDay
+		c.mu.Unlock()
+		if billingDay == 0 && devs != nil {
+			billingDay = c.readBillingDay()
+		}
+		if billingDay > 0 && devs != nil {
+			a.settleSourceCounter(c.deviceObservations(devs, info, now), now, billingDay)
 		}
 	}
+	macMergeMu.Lock()
+	mf := loadMacMergeFile(h)
+	a.FromSnap.Profile = cloneMacProfile(mf.Profiles[from])
+	a.ToBefore.Profile = cloneMacProfile(mf.Profiles[to])
+	a.FromName = macDisplayName(in.names, mf, from)
+	a.ToName = macDisplayName(in.names, mf, to)
+	macMergeMu.Unlock()
 
-	return &macMergeArchive{
-		FromMAC:             from,
-		ToMAC:               to,
-		FromName:            fromDisp,
-		ToName:              toDisp,
-		MergedAt:            now.Unix(),
-		OldInDevicesAtMerge: oldInDevs,
-		OldLastSeenAtMerge:  oldLS,
-		OldBytesAtMerge:     oldBytes,
-		FromSnap:            snapFor(from, oldWant, oldObs, oldPol, oldCtl, fromProf),
-		ToBefore:            snapFor(to, newBase, newObs, newPol, newCtl, toProf),
+	if old, _ := devs[from].(map[string]any); old != nil {
+		a.OldInDevicesAtMerge = true
+		a.OldLastSeenAtMerge, _ = toInt64(old["last_seen"])
+		rx, _ := toInt64(old["rx_bytes"])
+		tx, _ := toInt64(old["tx_bytes"])
+		a.OldBytesAtMerge = max(rx, 0) + max(tx, 0)
 	}
+	return a
 }
 
-func pruneMacMergeArchivesList(list []*macMergeArchive, now int64) []*macMergeArchive {
+// 预演只推进用量副本。指纹在迁移后生成，预检只计入字段名和固定长度，不写占位值。
+func (f *macMergeArchiveFile) previewMerge(a *macMergeArchive, aliases map[string]string) error {
+	a.activeAliases = aliases
+	for mac, target := range aliases {
+		if target == a.FromMAC {
+			a.RedirectedAliases = append(a.RedirectedAliases, mac)
+		}
+	}
+	sort.Strings(a.RedirectedAliases)
+	dst := cloneCtlDevState(a.ToBefore.CtlState)
+	if dst == nil {
+		dst = &ctlDevState{}
+	}
+	a.UsageTransferred = mergeCtlUsageWithTransfer(dst, a.FromSnap.CtlState)
+	f.stage(a)
+	f.Archives = pruneMacMergeArchivesList(f.Archives, aliases, a.MergedAt)
+	_, err := f.encode(len(`,"auto_target":""`) + len(filterDigest()))
+	return err
+}
+
+// 归档顺序即提交顺序，同秒合并或校时回拨也不能按时间戳重排。
+// 重定向会延续旧别名的有效期，恢复链上的原始归档跟随来源别名，不单独过期。
+func pruneMacMergeArchivesList(list []*macMergeArchive, aliases map[string]string, now int64) []*macMergeArchive {
 	kept := make([]*macMergeArchive, 0, len(list))
-	for _, a := range list {
+	unbound := 0
+	for i := len(list) - 1; i >= 0; i-- {
+		a := list[i]
 		if a == nil || !validMAC(a.FromMAC) || !validMAC(a.ToMAC) || a.FromMAC == a.ToMAC {
 			continue
 		}
-		if now > 0 && a.MergedAt > 0 && now-a.MergedAt > macMergeArchiveTTL {
-			continue
+		if aliases[a.FromMAC] == "" {
+			if unbound >= macMergeArchiveMax || now > 0 && a.MergedAt > 0 && now-a.MergedAt > macMergeArchiveTTL {
+				continue
+			}
+			unbound++
 		}
 		kept = append(kept, a)
 	}
-	sort.SliceStable(kept, func(i, j int) bool {
-		return kept[i].MergedAt < kept[j].MergedAt
-	})
-	if len(kept) > macMergeArchiveMax {
-		kept = append([]*macMergeArchive(nil), kept[len(kept)-macMergeArchiveMax:]...)
-	}
+	slices.Reverse(kept)
 	return kept
+}
+
+func (f *macMergeArchiveFile) stage(arch *macMergeArchive) {
+	kept := f.Archives[:0]
+	for _, a := range f.Archives {
+		if a.FromMAC != arch.FromMAC {
+			kept = append(kept, a)
+		}
+	}
+	f.Archives = append(kept, arch)
+}
+
+func (f *macMergeArchiveFile) encode(reserve int) ([]byte, error) {
+	b, err := json.Marshal(f)
+	if err != nil {
+		return nil, err
+	}
+	if len(b)+reserve > mergeSnapshotMax {
+		return nil, errors.New("设备归档超出容量，请先拆分不再使用的绑定")
+	}
+	return b, nil
+}
+
+// 每笔都保存了目标当时的完整设置。较早的快照只能在后续合并撤销后使用。
+func (f *macMergeArchiveFile) latestSources(aliases map[string]string) map[string]string {
+	latest := make(map[string]string)
+	for _, a := range f.Archives {
+		if aliases[a.FromMAC] == a.ToMAC && aliases[a.ToMAC] == "" {
+			latest[a.ToMAC] = a.FromMAC
+		}
+	}
+	return latest
 }
 
 func loadMacMergeArchivesUnlocked(hncDir string, now int64) *macMergeArchiveFile {
@@ -1715,13 +1233,14 @@ func loadMacMergeArchives(hncDir string) *macMergeArchiveFile {
 
 func saveMacMergeArchivesUnlocked(hncDir string, f *macMergeArchiveFile, now int64) error {
 	f.Version = 1
-	f.Archives = pruneMacMergeArchivesList(f.Archives, now)
-	b, err := json.Marshal(f)
+	aliases, _, err := checkedAliases(hncDir, now)
 	if err != nil {
 		return err
 	}
-	if len(b) > mergeSnapshotMax {
-		return errors.New("设备归档超出容量")
+	f.Archives = pruneMacMergeArchivesList(f.Archives, aliases, now)
+	b, err := f.encode(0)
+	if err != nil {
+		return err
 	}
 	if err := writeFileAtomicWithPerm(macMergeArchivesPath(hncDir), b, 0600); err != nil {
 		return err
@@ -1756,13 +1275,7 @@ func stageMergeArchive(hncDir string, arch *macMergeArchive, now int64) (fileSna
 	if err != nil {
 		return fileSnap{}, err
 	}
-	kept := f.Archives[:0]
-	for _, a := range f.Archives {
-		if a.FromMAC != arch.FromMAC {
-			kept = append(kept, a)
-		}
-	}
-	f.Archives = append(kept, arch)
+	f.stage(arch)
 	if err = saveMacMergeArchivesUnlocked(hncDir, f, now); err != nil {
 		return snap, err
 	}
@@ -1817,75 +1330,6 @@ func firstNonEmptyStr(vals ...string) string {
 	return ""
 }
 
-func applyRuleStateOnline(ops mergeOps, cur, want ruleState, mac string, warnings *[]string) error {
-	run := func(action string, p map[string]string) bool {
-		r := ops.rule(action, p)
-		if !r.OK {
-			*warnings = append(*warnings, fmt.Sprintf("%s 恢复未核实", action))
-			return false
-		}
-		if r.Status == actionStatusPartial || r.Status == actionStatusPendingSync {
-			*warnings = append(*warnings, action+" 已保存，待同步")
-		}
-		return true
-	}
-	limitParams := func(m string, r ruleState) map[string]string {
-		p := map[string]string{"mac": m}
-		if r.down > 0 {
-			p["rate_down"] = kbitRateStr(r.down)
-		}
-		if r.up > 0 {
-			p["rate_up"] = kbitRateStr(r.up)
-		}
-		return p
-	}
-	delayParams := func(m string, r ruleState) map[string]string {
-		return map[string]string{
-			"mac": m, "delay_ms": strconv.Itoa(r.delayMs),
-			"jitter_ms": strconv.Itoa(r.jitterMs), "loss_pct": r.loss,
-		}
-	}
-
-	allOK := true
-	if want.bl && !cur.bl {
-		allOK = run("bl_add", map[string]string{"mac": mac}) && allOK
-	} else if !want.bl && cur.bl {
-		allOK = run("bl_del", map[string]string{"mac": mac}) && allOK
-	}
-	// 先关闭互斥对立项, 避免后续开启另一项时报 conflict
-	if cur.appQos && !want.appQos {
-		allOK = run("app_qos_set", map[string]string{"mac": mac, "enabled": "false"}) && allOK
-	}
-	if cur.delay && !want.delay {
-		allOK = run("delay_clear", map[string]string{"mac": mac}) && allOK
-	}
-	if want.limit && !(cur.limit && want.down == cur.down && want.up == cur.up) {
-		allOK = run("rule_set", limitParams(mac, want)) && allOK
-	} else if !want.limit && cur.limit {
-		allOK = run("rule_clear", map[string]string{"mac": mac}) && allOK
-	}
-	if want.delay && !(cur.delay && want.delayEq(cur)) {
-		allOK = run("delay_set", delayParams(mac, want)) && allOK
-	}
-	if want.appQos && !cur.appQos {
-		allOK = run("app_qos_set", map[string]string{"mac": mac, "enabled": "true"}) && allOK
-	}
-	if want.sqm != cur.sqm {
-		allOK = run("rule_sqm", map[string]string{"mac": mac, "enabled": strconv.FormatBool(want.sqm)}) && allOK
-	}
-	if want.wl != cur.wl {
-		allOK = run("device_whitelist_set", map[string]string{"mac": mac, "enabled": strconv.FormatBool(want.wl)}) && allOK
-	}
-	hasDev := want.exists || want.limit || want.delay || want.sqm || want.wl || want.appQos
-	if !hasDev && cur.exists && allOK {
-		allOK = run("rules_device_remove", map[string]string{"mac": mac}) && allOK
-	}
-	if !allOK {
-		return ops.persistOfflineRule(mac, want)
-	}
-	return nil
-}
-
 func actionDeviceUnmerge(s *server, p map[string]string) actionResp {
 	from := normalizeMAC(firstNonEmptyStr(p["from_mac"], p["old_mac"]))
 	to := normalizeMAC(firstNonEmptyStr(p["to_mac"], p["new_mac"]))
@@ -1912,22 +1356,19 @@ func actionDeviceUnmerge(s *server, p map[string]string) actionResp {
 			to = arch.ToMAC
 		}
 	} else if from == "" && to != "" {
-		var bestOld string
-		var bestTs int64 = -1
-		archFile := loadMacMergeArchives(s.hncDir)
-		for oldMAC, rawTo := range aliases {
-			if resolveMACAlias(aliases, rawTo) != to {
-				continue
-			}
-			var ts int64
-			if a := findArchiveInSlice(archFile.Archives, oldMAC, to); a != nil {
-				ts = a.MergedAt
-			}
-			if bestOld == "" || ts > bestTs || (ts == bestTs && oldMAC < bestOld) {
-				bestOld, bestTs = oldMAC, ts
+		history, err := checkedArchives(s.hncDir, time.Now().Unix())
+		if err != nil {
+			return mergeFailed("read failed", err.Error(), nil)
+		}
+		from = history.latestSources(aliases)[to]
+		if from == "" {
+			// 旧版无快照。保留按地址顺序选择的兼容行为。
+			for oldMAC, rawTo := range aliases {
+				if resolveMACAlias(aliases, rawTo) == to && (from == "" || oldMAC < from) {
+					from = oldMAC
+				}
 			}
 		}
-		from = bestOld
 	}
 	if from == "" || to == "" {
 		return actionResp{OK: false, Error: "bad params", Detail: "from_mac / to_mac 必须是有效的已合并 MAC"}
@@ -1971,13 +1412,109 @@ func actionDeviceUnmerge(s *server, p map[string]string) actionResp {
 //   - 统一移除 mac_aliases.json 别名、清理 rmac_guard_state.json AutoInherited[to]、写入 MutexApart 与双向 Dismissed。
 func (s *server) deviceUnmerge(from, to string, auto bool, now time.Time) (*unmergeResult, error) {
 	h := s.hncDir
-	nowU := now.Unix()
 	ops := macMergeOpsFor(s)
-	res := &unmergeResult{}
-	warn := func(format string, a ...interface{}) {
-		res.Warnings = append(res.Warnings, fmt.Sprintf(format, a...))
+	binding, err := s.checkUnmergeBinding(from, to, auto, now.Unix())
+	if err != nil {
+		return nil, err
+	}
+	to = binding.to
+	a := binding.archive
+	res := &unmergeResult{LegacyFallback: a == nil}
+	var restored []string
+	if a != nil && !a.resume {
+		// 所有规则、文件和队列都要先读完并通过校验，再向任一设备写入。
+		states, err := readRuleStates(h)
+		if err != nil {
+			return nil, &mergeErr{"read failed", err.Error()}
+		}
+		in, err := s.mergeConfigSnapshot()
+		if err != nil {
+			return nil, &mergeErr{"read failed", err.Error()}
+		}
+		apps, err := readRestoreAppLimits(h)
+		if err != nil {
+			return nil, &mergeErr{"read failed", err.Error()}
+		}
+		next := unmergedAppLimits(apps, a)
+		source := mergeEndpoint{mac: from, observed: states[from], manual: snapToRuleState(a.FromSnap.Rule)}
+		target := mergeEndpoint{mac: to, observed: states[to], manual: snapToRuleState(a.ToBefore.Rule)}
+		if err := checkMergeQueues(next, states, from, to, source.manual, target.manual); err != nil {
+			return nil, &mergeErr{"conflict", err.Error()}
+		}
+		// 先恢复旧设备，失败时目标仍保有继承规则。
+		if err := source.restoreRule(h, ops, &res.Warnings); err != nil {
+			res.warn("恢复原设备规则失败: %v", err)
+			return res, &mergeErr{"unmerge failed", "旧设备恢复未完成，已保留绑定和归档"}
+		}
+		if err := target.restoreRule(h, ops, &res.Warnings); err != nil {
+			res.warn("恢复目标设备规则失败: %v", err)
+			return res, &mergeErr{"unmerge failed", "目标恢复未完成，已保留绑定和归档"}
+		}
+
+		// 拆分时各配置尽量恢复。写入未完成则不移交账本，保留别名和归档供重试。
+		writes := unmergeWrites{result: res, restored: []string{"rules"}}
+		writes.restoreIdentity(h, &in, a)
+		writes.restoreAppLimits(h, ops, a, apps, next)
+		writes.restoreFilters(h, ops, &in.src, a)
+		writes.restoreEncdns(s, &in, a, now)
+		if !writes.incomplete {
+			writes.record("known_devices", restoreKnownDevicesAfterUnmerge(h, from, a.FromSnap, to, a.ToBefore))
+		}
+		if writes.incomplete {
+			return res, &mergeErr{"unmerge failed", "拆分写入未完成，已保留绑定和归档"}
+		}
+		restored = writes.restored
 	}
 
+	// 有归档时同步移交账本。旧版只有别名的记录也走同一解绑与防反弹路径。
+	if err := s.commitMergeLedger(a, now, true, func() error {
+		if macMergeFailStep == "unmerge_alias" {
+			return errors.New("injected alias failure")
+		}
+		return releaseMergedAlias(h, from, to, a, now.Unix())
+	}); err != nil {
+		res.warn("mac_aliases: %v", err)
+		return res, &mergeErr{"unmerge failed", "解除绑定失败，已保留归档"}
+	}
+	restored = append(restored, "mac_aliases")
+	if a != nil {
+		if s.limitCtl != nil {
+			restored = append(restored, "limit_policies", "limit_ctl_state")
+		}
+		if err := removeMacMergeArchive(h, from, to, now.Unix()); err != nil {
+			res.warn("mac_merge_archives: %v", err)
+		}
+	}
+	if err := binding.clearInheritance(h); err != nil {
+		res.warn("%v", err)
+	}
+	if err := binding.restoreProfiles(h, now.Unix()); err != nil {
+		res.warn("mac_merge_suggestions: %v", err)
+	} else {
+		restored = append(restored, "mac_merge_suggestions")
+	}
+	invalidateMergeUsage()
+	res.Restored = restored
+	sort.Strings(res.Restored)
+	auditLog(h, macMergeAuditTID, "device_unmerge", map[string]string{
+		"from_mac": from, "to_mac": to, "auto": strconv.FormatBool(auto),
+		"legacy": strconv.FormatBool(res.LegacyFallback), "restored": strings.Join(res.Restored, ","),
+	}, map[bool]string{true: "ok", false: "partial"}[len(res.Warnings) == 0], strings.Join(res.Warnings, " | "))
+	return res, nil
+}
+
+func (r *unmergeResult) warn(format string, args ...any) {
+	r.Warnings = append(r.Warnings, fmt.Sprintf(format, args...))
+}
+
+type unmergeBinding struct {
+	from, to     string
+	archive      *macMergeArchive
+	keepObserved bool
+}
+
+func (s *server) checkUnmergeBinding(from, to string, auto bool, nowU int64) (*unmergeBinding, error) {
+	h := s.hncDir
 	aliases, _, err := checkedAliases(h, nowU)
 	if err != nil {
 		return nil, &mergeErr{"read failed", err.Error()}
@@ -2005,6 +1542,9 @@ func (s *server) deviceUnmerge(from, to string, auto bool, now time.Time) (*unme
 	if err != nil {
 		return nil, &mergeErr{"read failed", err.Error()}
 	}
+	if latest := history.latestSources(aliases)[to]; latest != "" && latest != from {
+		return nil, &mergeErr{"conflict", fmt.Sprintf("同一目标须按合并的逆序拆分，请先拆分 %s → %s", latest, to)}
+	}
 	arch := findArchiveInSlice(history.Archives, from, "")
 	if arch != nil && arch.ToMAC != to {
 		return nil, &mergeErr{"conflict", "归档属于另一设备，请先拆分最近的合并"}
@@ -2019,302 +1559,72 @@ func (s *server) deviceUnmerge(from, to string, auto bool, now time.Time) (*unme
 			return nil, errMergeReview
 		}
 	}
-	restoredSet := map[string]bool{}
+
+	resume, err := s.mergeLedgerApplied(arch, from, to, true, nowU)
+	if err != nil {
+		return nil, err
+	}
+	// 拆分前仍按原绑定核对两端历史。保留副本，后面的解绑预演不影响这份归属。
 	if arch != nil {
-		// 1) 还原双方规则(在线走 ops.rule 实时挂载, 离线走 ops.persistOfflineRule 经 rulesStore 写回)
-		curRS, err := readRuleStates(h)
-		if err != nil {
-			return nil, &mergeErr{"read failed", err.Error()}
-		}
-		inputs, err := s.mergeConfigSnapshot()
-		if err != nil {
-			return nil, &mergeErr{"read failed", err.Error()}
-		}
-		if _, err := readAppLimits(h); err != nil {
-			return nil, &mergeErr{"read failed", err.Error()}
-		}
-		restoreRule := func(mac string, snap macRuleSnap) error {
-			want := snapToRuleState(snap)
-			if lookupCurrentDeviceIP(h, mac) != "" {
-				return applyRuleStateOnline(ops, curRS[mac], want, mac, &res.Warnings)
-			}
-			return ops.persistOfflineRule(mac, want)
-		}
-		// 先恢复旧设备，失败时新设备仍保有继承规则。
-		if err := restoreRule(from, arch.FromSnap.Rule); err != nil {
-			warn("恢复原设备规则失败: %v", err)
-			return res, &mergeErr{"unmerge failed", "旧设备恢复未完成，已保留绑定和归档"}
-		}
-		if err := restoreRule(to, arch.ToBefore.Rule); err != nil {
-			warn("恢复目标设备规则失败: %v", err)
-			return res, &mergeErr{"unmerge failed", "目标恢复未完成，已保留绑定和归档"}
-		}
-		restoredSet["rules"] = true
-
-		incomplete := false
-		configFail := func(name string, err error) {
-			incomplete = true
-			warn("%s: %v", name, err)
-		}
-		// 2) 还原设备名称
-		{
-			namesPath := filepath.Join(h, deviceNamesRelPath)
-			deviceNamesWriteMu.Lock()
-			curNames := inputs.names
-			for mac, name := range map[string]string{to: arch.ToBefore.DeviceName, from: arch.FromSnap.DeviceName} {
-				if name == "" {
-					delete(curNames, mac)
-				} else {
-					curNames[mac] = name
-				}
-			}
-			if _, err := writeMergeConfig(h, namesPath, &inputs.nameData, curNames); err != nil {
-				configFail("device_names", err)
-			} else {
-				restoredSet["device_names"] = true
-			}
-			deviceNamesWriteMu.Unlock()
-		}
-
-		// 3) 还原设备识别手动纠正
-		{
-			all := inputs.idents
-			if arch.ToBefore.IdentOverride != nil {
-				all[to] = cloneIdentMap(arch.ToBefore.IdentOverride)
-			} else {
-				delete(all, to)
-			}
-			if arch.FromSnap.IdentOverride != nil {
-				all[from] = cloneIdentMap(arch.FromSnap.IdentOverride)
-			} else {
-				delete(all, from)
-			}
-			if len(all) > 0 || inputs.identData != nil {
-				if _, err := writeMergeConfig(h, identOverridePath(h), &inputs.identData, all); err != nil {
-					configFail("ident_override", err)
-				} else {
-					restoredSet["ident_override"] = true
-				}
-			}
-		}
-
-		// 4) 还原按应用限速(JSON + flat)
-		{
-			appLimitMu.Lock()
-			f, err := readAppLimits(h)
-			hadAny := hasAppLimitFor(f, from) || hasAppLimitFor(f, to) || len(arch.ToBefore.AppLimits) > 0 || len(arch.FromSnap.AppLimits) > 0
-			if hadAny && err == nil {
-				kept := make([]AppLimitItem, 0, len(f.Items))
-				for _, it := range f.Items {
-					if it.MAC != from && it.MAC != to {
-						kept = append(kept, it)
-					}
-				}
-				kept = append(kept, arch.ToBefore.AppLimits...)
-				kept = append(kept, arch.FromSnap.AppLimits...)
-				f.Items = kept
-				err = saveAppLimits(h, f)
-				if err == nil {
-					restoredSet["app_limits"] = true
-				}
-			}
-			appLimitMu.Unlock()
-			if err != nil {
-				configFail("app_limits", err)
-			} else if hadAny {
-				if err = ops.syncAppLimits(); err != nil {
-					warn("app_limits: %v", err)
-				}
-			}
-		}
-
-		// 5) 还原应用时长上限与类别封锁
-		hadAppCtl := false
-		{
-			appCtlMu.Lock()
-			f := inputs.src.apps
-			hadAppCtl = hasAppCtlFor(f, from) || hasAppCtlFor(f, to) ||
-				len(arch.ToBefore.TimeLimits) > 0 || len(arch.ToBefore.CategoryBlocks) > 0 ||
-				len(arch.FromSnap.TimeLimits) > 0 || len(arch.FromSnap.CategoryBlocks) > 0
-			if hadAppCtl {
-				kl := make([]appTimeLimit, 0, len(f.TimeLimits))
-				for _, l := range f.TimeLimits {
-					if l.MAC != from && l.MAC != to {
-						kl = append(kl, l)
-					}
-				}
-				kl = append(kl, arch.ToBefore.TimeLimits...)
-				kl = append(kl, arch.FromSnap.TimeLimits...)
-				f.TimeLimits = kl
-
-				kc := make([]categoryBlock, 0, len(f.CategoryBlocks))
-				for _, c := range f.CategoryBlocks {
-					if c.MAC != from && c.MAC != to {
-						kc = append(kc, c)
-					}
-				}
-				kc = append(kc, arch.ToBefore.CategoryBlocks...)
-				kc = append(kc, arch.FromSnap.CategoryBlocks...)
-				f.CategoryBlocks = kc
-
-				if _, err := writeMergeConfig(h, appControlsPath(h), &inputs.src.appData, f); err != nil {
-					configFail("app_controls", err)
-				} else {
-					restoredSet["app_controls"] = true
-				}
-			}
-			appCtlMu.Unlock()
-		}
-
-		// 6) 还原连接/域名封锁并同步
-		{
-			connBlockMu.Lock()
-			f := inputs.src.blocks
-			hadCB := hasConnBlockFor(f, from) || hasConnBlockFor(f, to) ||
-				len(arch.ToBefore.ConnBlocks) > 0 || len(arch.FromSnap.ConnBlocks) > 0 || hadAppCtl
-			if hadCB {
-				kept := make([]connBlock, 0, len(f.Items))
-				for _, it := range f.Items {
-					if it.MAC != from && it.MAC != to {
-						kept = append(kept, it)
-					}
-				}
-				kept = append(kept, arch.ToBefore.ConnBlocks...)
-				kept = append(kept, arch.FromSnap.ConnBlocks...)
-				f.Items = kept
-				if _, err := writeMergeConfig(h, connBlocksPath(h), &inputs.src.blockData, f); err != nil {
-					configFail("conn_blocks", err)
-				} else if err := ops.syncConnBlocks(); err != nil {
-					warn("conn_blocks sync: %v", err)
-				} else {
-					restoredSet["conn_blocks"] = true
-				}
-			}
-			connBlockMu.Unlock()
-		}
-
-		// 7) 还原加密 DNS 按设备策略
-		if inputs.enc.Devices[to] != "" || inputs.enc.Devices[from] != "" || arch.ToBefore.EncdnsPolicy != "" || arch.FromSnap.EncdnsPolicy != "" {
-			_, message, err := s.migrateEncdns(inputs.encRaw, now, func(m map[string]string) {
-				delete(m, to)
-				delete(m, from)
-				if a := arch.ToBefore.EncdnsPolicy; a != "" {
-					m[to] = a
-				}
-				if a := arch.FromSnap.EncdnsPolicy; a != "" {
-					m[from] = a
-				}
-			}, true)
-			if err != nil {
-				configFail("encdns", err)
-			} else {
-				restoredSet["encdns"] = true
-				if message != "" {
-					warn("%s", message)
-				}
-			}
-		}
-
-		if !incomplete {
-			if err := restoreKnownDevicesAfterUnmerge(h, from, arch.FromSnap, to, arch.ToBefore); err != nil {
-				configFail("known_devices", err)
-			} else {
-				restoredSet["known_devices"] = true
-			}
-		}
-		if incomplete {
-			return res, &mergeErr{"unmerge failed", "拆分写入未完成，已保留绑定和归档"}
-		}
-	} else {
-		res.LegacyFallback = true
+		arch.resume = resume
+		arch.activeAliases = cloneAliasMap(aliases)
 	}
+	delete(aliases, from)
+	return &unmergeBinding{from: from, to: to, archive: arch, keepObserved: history.latestSources(aliases)[to] != ""}, nil
+}
 
-	// 公共收尾 A: 移除 mac_aliases.json 中的别名绑定
-	if err := s.commitMergeLedger(arch, now, true, func() error {
-		if macMergeFailStep == "unmerge_alias" {
-			return errors.New("injected alias failure")
+func (binding *unmergeBinding) clearInheritance(h string) error {
+	from, to := binding.from, binding.to
+	rmacMu.Lock()
+	defer rmacMu.Unlock()
+	st := loadRMACState(h)
+	if st.readErr != nil {
+		return errors.New("自动继承记录损坏，未清理")
+	} else if rec, ok := st.AutoInherited[to]; ok && (rec.OldMAC == "" || rec.OldMAC == from) {
+		delete(st.AutoInherited, to)
+		if err := saveRMACState(h, st); err != nil {
+			return errors.New("自动继承记录清理失败")
 		}
-		return releaseMergedAlias(h, from, to, arch, nowU)
-	}); err != nil {
-		warn("mac_aliases: %v", err)
-		return res, &mergeErr{"unmerge failed", "解除绑定失败，已保留归档"}
 	}
-	restoredSet["mac_aliases"] = true
+	return nil
+}
+
+// 恢复画像并写入 MutexApart 和双向 Dismissed，防止重连后立刻再次合并。
+func (binding *unmergeBinding) restoreProfiles(h string, nowU int64) error {
+	from, to, arch := binding.from, binding.to, binding.archive
+	macMergeMu.Lock()
+	defer macMergeMu.Unlock()
+	f := loadMacMergeFile(h)
 	if arch != nil {
-		if s.limitCtl != nil {
-			restoredSet["limit_policies"], restoredSet["limit_ctl_state"] = true, true
-		}
-		if err := removeMacMergeArchive(h, from, to, nowU); err != nil {
-			warn("mac_merge_archives: %v", err)
-		}
+		f.restoreMergeProfiles(arch)
 	}
-
-	// 公共收尾 B: 清理 rmac_guard_state.json AutoInherited[to]
-	{
-		rmacMu.Lock()
-		st := loadRMACState(h)
-		if st.readErr != nil {
-			warn("自动继承记录损坏，未清理")
-		} else if rec, ok := st.AutoInherited[to]; ok && (rec.OldMAC == "" || rec.OldMAC == from) {
-			delete(st.AutoInherited, to)
-			if err := saveRMACState(h, st); err != nil {
-				warn("自动继承记录清理失败")
-			}
-		}
-		rmacMu.Unlock()
+	if !binding.keepObserved {
+		delete(f.Observed, to)
 	}
-
-	// 公共收尾 C: 恢复画像并写入 MutexApart + 双向 Dismissed 防反弹重合并
-	{
-		macMergeMu.Lock()
-		f := loadMacMergeFile(h)
-		if arch != nil {
-			if arch.FromSnap.Profile != nil {
-				f.Profiles[from] = cloneMacProfile(arch.FromSnap.Profile)
+	if k := macMutexApartKey(from, to); k != "" {
+		f.MutexApart[k] = nowU
+		pruneMutexApartMap(f.MutexApart, nowU)
+	}
+	f.Dismissed[macMergeDismissKey(to, from)] = nowU
+	f.Dismissed[macMergeDismissKey(from, to)] = nowU
+	for mac, cs := range f.Suggestions {
+		kept := cs[:0]
+		for _, c := range cs {
+			// 原本没有画像的目标可能曾凭迁入信号成为其他设备的候选，不能继续展示这份旧评分。
+			if arch != nil && arch.ToBefore.Profile == nil && arch.FromSnap.Profile != nil && c.OldMAC == to {
+				continue
 			}
-			if arch.ToBefore.Profile != nil {
-				f.Profiles[to] = cloneMacProfile(arch.ToBefore.Profile)
+			if (mac == to && c.OldMAC == from) || (mac == from && c.OldMAC == to) {
+				continue
 			}
+			kept = append(kept, c)
 		}
-		if k := macMutexApartKey(from, to); k != "" {
-			f.MutexApart[k] = nowU
-			pruneMutexApartMap(f.MutexApart, nowU)
-		}
-		f.Dismissed[macMergeDismissKey(to, from)] = nowU
-		f.Dismissed[macMergeDismissKey(from, to)] = nowU
-		for mac, cs := range f.Suggestions {
-			kept := cs[:0]
-			for _, c := range cs {
-				if (mac == to && c.OldMAC == from) || (mac == from && c.OldMAC == to) {
-					continue
-				}
-				kept = append(kept, c)
-			}
-			if len(kept) == 0 {
-				delete(f.Suggestions, mac)
-			} else {
-				f.Suggestions[mac] = kept
-			}
-		}
-		if err := saveMacMergeFile(h, f); err != nil {
-			warn("mac_merge_suggestions: %v", err)
+		if len(kept) == 0 {
+			delete(f.Suggestions, mac)
 		} else {
-			restoredSet["mac_merge_suggestions"] = true
+			f.Suggestions[mac] = kept
 		}
-		macMergeMu.Unlock()
 	}
 
-	usageCache.mu.Lock()
-	usageCache.out = nil
-	usageCache.mu.Unlock()
-
-	for k := range restoredSet {
-		res.Restored = append(res.Restored, k)
-	}
-	sort.Strings(res.Restored)
-	auditLog(h, macMergeAuditTID, "device_unmerge", map[string]string{
-		"from_mac": from, "to_mac": to, "auto": strconv.FormatBool(auto),
-		"legacy": strconv.FormatBool(res.LegacyFallback), "restored": strings.Join(res.Restored, ","),
-	}, map[bool]string{true: "ok", false: "partial"}[len(res.Warnings) == 0], strings.Join(res.Warnings, " | "))
-	return res, nil
+	return saveMacMergeFile(h, f)
 }

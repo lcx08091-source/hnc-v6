@@ -543,7 +543,7 @@ function morphAttrs(a, b) {
   if (isTextInp && keepDirty) {
     var baseVal = a.getAttribute('data-dirty-base');
     if (baseVal == null) baseVal = '';
-    var control = a.closest && a.closest('.bw-ctrl, [data-foldkey^="dly-"], [data-foldkey="gs"], [data-foldkey="autorate"], [data-foldkey="hs"], [data-foldkey="hsched"], [data-foldkey="iface"], [data-foldkey="rmacpol"], #v6-card-leash, #webacc-macs');
+    var control = a.closest && a.closest('.bw-ctrl, [data-applim], [data-foldkey^="dly-"], [data-foldkey^="q-"], [data-foldkey="gs"], [data-foldkey="autorate"], [data-foldkey="hs"], [data-foldkey="hsched"], [data-foldkey="iface"], [data-foldkey="rmacpol"], #v6-card-leash, #webacc-macs');
     // 编辑后又改回原值时，未聚焦的数字框应接受其他终端更新，避免用旧值覆盖新配置。
     var unchangedNumber = a !== activeEl && a.type === 'number' && baseVal !== '' && a.value === baseVal;
     if (bVal === a.value || unchangedNumber || (!control && bVal !== baseVal)) {
@@ -562,7 +562,7 @@ function morphAttrs(a, b) {
   }
   for (i = 0; i < b.attributes.length; i++) {
     at = b.attributes[i];
-    if (isTextInp && keepDirty && at.name === 'value') continue;
+    if (isTextInp && keepDirty && (at.name === 'value' || at.name === 'data-limit-mbps')) continue;
     var cur = a.getAttribute(at.name); if (cur === at.value) continue;
     if (at.name === 'class') {
       if (frozen) continue;
@@ -771,6 +771,11 @@ function parseJSON(txt, status) {
   try { return JSON.parse(txt); }
   catch (_) { throw HttpError(status >= 400 ? 'HTTP ' + status + ' · ' + String(txt).slice(0, 60) : '返回的不是 JSON: ' + String(txt).slice(0, 60), status); }
 }
+// 保险箱按原始数值拼法核验摘要。普通对象仍按原接口编码。
+function postJSONText(path, body) {
+  if (path === '/api/backup' && typeof body === 'string') return body;
+  return JSON.stringify(body || {});
+}
 // Linux 的单参数限制按字节计算。sq 会把每个单引号转为 4 个 ASCII 字节。
 // 每段最多 96 KiB，给 curl、请求头与管理器包装预留 32 KiB，完整保留 UTF-16 代理对。
 function splitShellBody(str) {
@@ -808,7 +813,7 @@ function curlCmd(method, path, bodyStr, sec, maxTime, bodyFile) {
   return runner + c + ' -H ' + sq('Cache-Control: no-cache') + ' ' + sq(API_BASE + path);
 }
 function ksuBridge(method, path, body, sec, opt) {
-  var bodyStr = method === 'POST' ? JSON.stringify(body || {}) : '';
+  var bodyStr = method === 'POST' ? postJSONText(path, body) : '';
   var tmo = (opt.timeout || 9000) + 2000;
   var parts = splitShellBody(bodyStr);
   if (method !== 'POST' || parts.length === 1) {
@@ -872,6 +877,7 @@ function bridgeReq(method, path, body, opt, retried) {
       if (method === 'GET') return loadSecret(true).then(function () { return bridgeReq(method, path, body, opt, true); });
     }
     if (status < 400 && !out.trim()) throw HttpError('管理器桥接未返回响应正文，请用本机浏览器打开面板', status);
+    if (opt.rawJSON && method === 'GET' && status === 200) return out;
     var obj = parseJSON(out, status);
     if (status === 401 && typeof invalidateDpiSession === 'function') invalidateDpiSession('本地密钥校验失败');
     if (status >= 400 || (opt.noRedirect && (status < 200 || status >= 300))) {
@@ -896,7 +902,7 @@ function fetchReq(method, path, body, opt) {
   if (opt.noRedirect) init.redirect = 'error';
   // 超时覆盖响应正文; Promise.race 也让没有 AbortController 的旧 WebView 能释放请求队列。
   var response = Promise.resolve().then(function () {
-    if (method === 'POST') { init.headers['Content-Type'] = 'application/json'; init.headers['X-HNC-CSRF'] = '1'; init.body = JSON.stringify(body || {}); }
+    if (method === 'POST') { init.headers['Content-Type'] = 'application/json'; init.headers['X-HNC-CSRF'] = '1'; init.body = postJSONText(path, body); }
     return fetch(path, init);
   }).then(function (resp) {
     return resp.text().then(function (txt) {
@@ -908,6 +914,7 @@ function fetchReq(method, path, body, opt) {
         }, 600);
         throw HttpError('需要先配对这台设备', 401);
       }
+      if (opt.rawJSON && method === 'GET' && resp.status === 200) return txt;
       var obj = parseJSON(txt, resp.status);
       if (!resp.ok) throw responseError(method, resp.status, obj, resp.headers);
       return obj;
@@ -994,9 +1001,11 @@ var api = {
     var alerts = /^(alert_|\/api\/leakguard\/)/.test(key);
     api.bumpWriteGen(); api.writeInFlight++;
     if (alerts) { api.alertWrites.writeGen++; api.alertWrites.writeInFlight++; }
-    return function () {
+    return function (reply) {
       api.writeInFlight = Math.max(0, api.writeInFlight - 1); api.bumpWriteGen();
       if (alerts) { api.alertWrites.writeInFlight--; api.alertWrites.writeGen++; }
+      // 只有明确成功的模拟写入改变历史来源。先废弃旧响应，再发起当前页面的刷新。
+      if (reply && reply.ok === true && /^sim_/.test(key) && typeof simulationUsageChanged === 'function') simulationUsageChanged();
     };
   },
   get: function (path, params, opt) {
@@ -1013,7 +1022,7 @@ var api = {
     var run = function () {
       var done = api.beginWrite(skipFence, path === '/api/action' ? body && body.action : path);
       return Promise.resolve().then(function () { return req('POST', path, body, sync || opt); })
-        .then(function (r) { done(); return r; }, function (e) { done(); throw e; });
+        .then(function (r) { done(r); return r; }, function (e) { done(); throw e; });
     };
     return sync ? runSyncWrite(sync, run) : run();
   },
@@ -1041,7 +1050,7 @@ var api = {
       return Promise.resolve().then(function () {
         return req('POST', '/api/action', { action: name, params: p }, options);
       }).then(function (o) {
-        done();
+        done(o);
         if (!o || o.ok !== true) { var e = HttpError((o && o.error) || '操作失败或回包无效', 200, o); e.detail = o && o.detail; throw e; }
         return o;
       }, function (e) {
@@ -1129,10 +1138,12 @@ function bindUndoOnce() {
     var cur = undoCur;
     if (typeof haptic === 'function') haptic(8);
     Promise.resolve().then(cur.fn).then(function (res) {
+      if (cur !== undoCur) return;
       var uMsg = cur.opt && cur.opt.undoMsg;
       dismissUndo(true);
       if (uMsg) toast(typeof uMsg === 'function' ? uMsg(res) : String(uMsg));
     }, function (e) {
+      if (cur !== undoCur) return;
       dismissUndo(true);
       toast(errText(e), 'err');
     });
@@ -1422,7 +1433,10 @@ function isJunkName(s) {
   return ['null', '(null)', 'nil', 'none', '(none)', 'undefined', 'unknown', 'localhost', 'localhost.localdomain', '*', '-'].indexOf(s.toLowerCase()) >= 0;
 }
 /* v5.30 T4: 按应用分优先级(rules.json devices[mac].app_qos; 旧后端没有这个字段 → 关) */
-function appQosOf(d) { return d.app_qos === true || d.app_qos === 'true'; }
+function appQosOf(d) {
+  var flag = d.app_qos;
+  return flag === true || flag === 1 || (typeof flag === 'string' && /^(true|1|on|yes)$/i.test(flag.trim()));
+}
 /* 设备显示名: 主机名 > name > 厂商 > MAC; 手动命名原样用, 其余跳过垃圾名 */
 function devName(d, mac) {
   var hn = d.hostname_src === 'manual' ? d.hostname : (isJunkName(d.hostname) ? '' : d.hostname);
@@ -1508,6 +1522,8 @@ function mapDevice(d) {
     ident: d.ident && typeof d.ident === 'object' ? d.ident : null, hnSrc: d.hostname_src || '',
     // 模拟设备 / 配额 / 分时段 / 实际生效 / 应用时长 / 类别封锁(旧后端没有这些字段时全部为空)
     sim: d.sim === true, quota: d.quota && typeof d.quota === 'object' ? d.quota : null,
+    quotaRevision: typeof d.quota_revision === 'string' ? d.quota_revision : '',
+    scheduleRevision: typeof d.schedule_revision === 'string' ? d.schedule_revision : '',
     sched: d.schedule && typeof d.schedule === 'object' && Array.isArray(d.schedule.windows) ? d.schedule : null,
     eff: d.effective && typeof d.effective === 'object' ? d.effective : null,
     atl: Array.isArray(d.app_time_limits) ? d.app_time_limits : [], cblocks: Array.isArray(d.category_blocks) ? d.category_blocks : [],
@@ -1529,7 +1545,11 @@ function mapDevice(d) {
     ttype: d.traffic_type && typeof d.traffic_type === 'object' && d.traffic_type.type ? d.traffic_type : null
   };
   o.idText = identText(o.ident); o.idShort = identText(o.ident, 2);
-  if (o.online) { o.rx = num(d.rx_bps, null, 0); o.tx = num(d.tx_bps, null, 0); }
+  o.counterGap = o.online && d.counter_gap === 'ipv6_without_ipv4';
+  if (o.online) {
+    o.rx = o.counterGap ? null : num(d.rx_bps, null, 0);
+    o.tx = o.counterGap ? null : num(d.tx_bps, null, 0);
+  }
   else clearDeviceActivity(o);
   o.hasDelay = o.delay > 0 || o.jitter > 0 || o.loss > 0;
   o.hasRule = o.limitOn || o.limitPending || o.hasDelay || o.delayPending || o.blocked || o.sqm || o.wl ||
@@ -1708,7 +1728,7 @@ function loadDevices(guardGen, requireSnapshot) {
   }).then(function (v) { finish(); return v; }, function (e) { finish(); throw e; });
   return result(request);
 }
-function applyDevices(r) {
+function applyDevices(r, rowsOnly) {
   if (!r || !Array.isArray(r.devices) || r.devices_available === false || r.rules_available === false ||
       r.devices.some(function (d) { return !d || !isMac(d.mac); })) return deviceSnapshotError(r);
   var oldIface = S.hotspot.iface, oldActive = S.hotspot.active, oldIP = S.hotspot.ip, oldDevices = S.devices;
@@ -1734,11 +1754,17 @@ function applyDevices(r) {
     // 稳定排序: 在线在前、封锁在后、再按名字 —— 不按实时速率, 否则每次轮询卡片都会跳来跳去
     return (b.online - a.online) || (a.blocked - b.blocked) || (a.online ? 0 : b.lastSeen - a.lastSeen) || a.name.localeCompare(b.name, 'zh-CN') || a.mac.localeCompare(b.mac);
   });
-  if (r.app_controls_available != null || r.app_controls_sync_pending != null) {
+  // 旧版实时接口只附设备行，不能清除名单级告警或推迟下一次完整核对。
+  if (!rowsOnly) {
+    S.fullDevicesAt = Date.now();
+    S.appControlsUnknown = r.app_controls_available === false;
+    S.appControlsPending = r.app_controls_sync_pending === true;
+  }
+  if (S.appControlsUnknown || S.appControlsPending) {
     S.devices.forEach(function (d) {
       if (d.sim) return;
-      if (r.app_controls_available != null) d.appControlsUnknown = r.app_controls_available === false;
-      if (r.app_controls_sync_pending != null) d.appControlsPending = r.app_controls_sync_pending === true;
+      if (S.appControlsUnknown) d.appControlsUnknown = true;
+      if (S.appControlsPending) d.appControlsPending = true;
     });
   }
   S.devLoaded = true;
@@ -1757,7 +1783,6 @@ function applyDevices(r) {
       if (!d || !d.online || !c || d.ip !== c.ip || !!d.sim !== c.sim) delete S.conn[mac];
     });
   }
-  S.fullDevicesAt = Date.now();
   if (typeof paintUpdateNotice === 'function') paintUpdateNotice();
   S.devRetryAt = 0;
   // 后端有没有限速策略引擎(配额 / 分时段) —— 旧后端的设备行里没有 effective 字段, 此时不显示这两块
@@ -1767,18 +1792,31 @@ function applyDevices(r) {
   return S.devices;
 }
 /* 一次请求同时拿汇总和设备列表(本机桥接每个请求都要拉起一个 curl 进程) */
-function loadLiveAndDevices(guardGen, stopped) {
+function loadLiveAndDevices(guardGen, stopped, options) {
   var gen = guardGen == null ? api.writeGen : guardGen, accept = statusReader(gen);
-  return api.get('/api/live', { devices: 1 }, { timeout: 8000 }).then(function (l) {
-    if (!accept('liveReadSeq')) return S.live || l;
+  var prior = options && options.ifChanged, snapshot = options && options.snapshot;
+  var query = prior ? { devices_if_changed: prior } : { devices: 1 };
+  return api.get('/api/live', query, { timeout: 8000 }).then(function (l) {
+    if (!accept('liveReadSeq')) return snapshot ? null : S.live || l;
     applyLive(l);
-    // 旧后端可能只返回汇总。此时仍要检查代次和顺序，但不能抢占回退时
-    // 复用的在途列表序号。明确不可用和可信空列表都应使旧读取失效。
-    var hasSnapshot = Array.isArray(l.devices) || l.devices_available === false || l.rules_available === false;
-    if (!accept('devicesReadSeq', !hasSnapshot)) return l;
-    if (hasSnapshot) applyDevices(l);
-    else if (!stopped || !stopped()) return loadDevices(gen).then(function () { return l; });
-    return l;
+    // 只有本轮实际采纳的完整响应才能用于操作核对。旧后端只给摘要时复用在途列表。
+    // 部分旧版只附设备行。首次、定期和操作后核对时仍须取得名单级应用管控状态。
+    var checkControls = options && (options.checkControls || options.fallback || snapshot);
+    var rowsOnly = Array.isArray(l.devices) && l.devices.length > 0 && typeof l.app_controls_available !== 'boolean';
+    var hasList = Array.isArray(l.devices) && !(rowsOnly && checkControls);
+    var hasSnapshot = hasList || l.devices_available === false || l.rules_available === false;
+    if (!accept('devicesReadSeq', !hasSnapshot)) return snapshot ? null : l;
+    if (hasSnapshot) {
+      applyDevices(l, rowsOnly);
+      return snapshot && (S.devicesStale || S.rulesStale) ? null : l;
+    }
+    // 按签名读取时，是否需要补拉旧后端的列表由轮询统一判断。
+    if (prior || (stopped && stopped())) return snapshot ? null : l;
+    var fallback = options && options.fallback ? options.fallback(gen) : loadDevices(gen, snapshot);
+    return fallback.then(function (raw) { return snapshot ? raw : l; });
+  }, function (e) {
+    if (snapshot && accept('devicesReadSeq')) deviceSnapshotError(null);
+    throw e;
   });
 }
 // 首屏、设置页、保存后的回读可能同时在途。旧代次、旧请求及空正文均不能重置开关。
@@ -1888,16 +1926,33 @@ function loadOffload(options) {
     renderOffloadBanner();
   });
 }
+// 日志不可读时明细接口仍可能返回 ok 与空数组。汇总包也不能用这种回包覆盖已验证的列表。
+function alertSnapshot(a, legacy) {
+  if (!a || a.ok === false || a.error_hint || !Number.isSafeInteger(a.unread) || a.unread < 0) return null;
+  var list = legacy && a.alerts == null ? a.list : a.alerts;
+  if (!Array.isArray(list) || list.some(function (row) { return !row || typeof row !== 'object' || Array.isArray(row); })) return null;
+  return { unread: a.unread, list: list, session: S.dpiSession || 0 };
+}
+function applyAlertSnapshot(snapshot) {
+  if (snapshot) {
+    S.alerts = snapshot;
+    var b = $('#bell-n');
+    if (b) { b.hidden = !snapshot.unread; b.textContent = snapshot.unread > 99 ? '99+' : snapshot.unread; }
+  } else {
+    S.alerts.failed = true;
+    S.alerts.loading = false;
+  }
+  var sh = $('#sheet');
+  if (sh && sh.dataset.kind === 'alerts') renderAlertsSheet(true);
+}
 function loadAlerts() {
   var accept = statusReader(null, { writes: api.alertWrites });
   return api.getSafe('/api/alerts', null, null).then(function (a) {
-    // 后端读取告警日志失败时仍返回 ok 和空数组，并用 error_hint 说明原因。
-    if (!a || a.ok === false || a.error_hint || !Array.isArray(a.alerts) || !Number.isSafeInteger(a.unread) || a.unread < 0) return false;
-    if (!accept('alertsReadSeq')) return false;
-    S.alerts = { unread: a.unread, list: a.alerts };
-    var b = $('#bell-n'); b.hidden = !S.alerts.unread; b.textContent = S.alerts.unread > 99 ? '99+' : S.alerts.unread;
-    if ($('#sheet').dataset.kind === 'alerts') renderAlertsSheet(true);
-    return true;
+    var snapshot = alertSnapshot(a);
+    // 失败只更新提示，不占用序号。仍允许同一代较早发出的有效回读更新列表。
+    if (!accept('alertsReadSeq', !snapshot)) return false;
+    applyAlertSnapshot(snapshot);
+    return !!snapshot;
   });
 }
 // 应用、分析与慢轮询共用快照。可读、采集可见、统计有样本分别判断。
@@ -2054,13 +2109,15 @@ function loadOnlineHours() {
   var current = S.onlineRead, day = today();
   if (current && current.day === day && current.gen === api.writeGen) return current.promise;
   current = S.onlineRead = { day: day, gen: api.writeGen };
-  S.onlineMin = {};
+  S.onlineMin = {}; S.onlineDate = ''; S.onlinePending = false;
   S.onlineStatus = 'loading';
   paintOnlineHours();
   current.promise = api.getSafe('/api/online_hours', { days: 7 }, null).then(function (r) {
     if (S.onlineRead !== current) return;
     S.onlineRead = null;
-    var m = onlineMinMap(r);
+    var m = current.gen === api.writeGen && current.day === today() ? onlineMinMap(r) : null;
+    S.onlineDate = m && typeof r.window_end === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(r.window_end) ? r.window_end : '';
+    S.onlinePending = !!(m && r.clock_pending);
     S.onlineMin = m || {};
     S.onlineStatus = m ? r.data_status || 'ok' : 'unavailable';
     paintOnlineHours();
@@ -2098,13 +2155,41 @@ function loadTemplates() {
     if (accept('templatesReadSeq')) applyTemplates(r);
   });
 }
+function counterNotice(reason) {
+  if (reason === 'ipv6_without_ipv4') return '仅见 IPv6，设备流量暂未计量';
+  if (reason === 'period_unverified') return '账期起点待核实';
+  if (reason === 'counter_unverified') return '计数起点不完整';
+  if (reason === 'handoff_unverified') return '设备合并或拆分前后的用量归属待核实';
+  if (reason === 'writer_failed') return '历史记录的写入或采样时间待核实';
+  if (reason === 'read_failed') return '未能完整读取历史记录';
+  if (reason === 'truncated') return '历史记录超出本次读取范围';
+  if (reason === 'invalid_row') return '部分历史记录缺少有效计数';
+  if (reason === 'counter_pending') return '正在等待新的计数';
+  return '';
+}
+// 进度条和设备卡共用字节阈值，避免刚好在阈值下方时四舍五入成达限。
+function quotaReading(used, limit, warn) {
+  if (!Number.isFinite(used) || used < 0 || used > Number.MAX_SAFE_INTEGER ||
+      !Number.isSafeInteger(limit) || limit <= 0) return null;
+  var pct = used / limit * 100, rounded = Math.round(pct), label = rounded + '%';
+  var full = used >= limit, near = used >= Math.floor(limit / 100) * warn + Math.ceil((limit % 100) * warn / 100);
+  if (rounded === 0 && used > 0) label = '<1%';
+  else if ((!full && rounded === 100) || (!near && rounded === warn)) label = '<' + label;
+  else if (used > limit && rounded === 100) label = '>100%';
+  return { pct: pct, label: label, full: full, near: near };
+}
 /* 本计费周期流量与月度配额告警同源，读取失败不可沿用上个周期的数值。 */
 S.usage = null;
 function loadUsage() {
-  var accept = statusReader();
-  return api.getSafe('/api/usage_month', null, null).then(function (r) {
-    if (!accept('usageReadSeq')) return;
+  var accept = statusReader(), request = S.usageRequest = new Date();
+  return api.get('/api/usage_month').catch(function (e) {
+    return { ok: false, history_reason: e && e.body && e.body.history_reason };
+  }).then(function (r) {
+    if (S.usageRequest !== request) return;
+    if (request.toDateString() !== new Date().toDateString() || !accept('usageReadSeq')) r = null;
+    S.usageAt = Date.now();
     S.usage = null;
+    S.usageNotice = r && r.clock_pending ? '系统时间待确认，按上次可信日期显示' : counterNotice(r && r.history_reason);
     if (r && r.ok !== false && r.available !== false && r.devices && typeof r.devices === 'object' &&
         !Array.isArray(r.devices) && (r.data_status == null || ['ok', 'empty', 'partial'].indexOf(r.data_status) >= 0)) {
       // 旧版常规路径使用 RX/TX，冷启动读取使用 rx/tx。只选一次，卡片和排行共用。
@@ -2138,7 +2223,7 @@ function usageOf(mac) {
   return u ? u.rx + u.tx : null;
 }
 function paintUsage() {
-  var partial = S.usage && S.usage.data_status === 'partial';
+  var partial = S.usage && (S.usage.data_status === 'partial' || S.usageNotice);
   var q = !partial && !S.usageUnavailable && !S.alertCfgError && S.alertCfg && S.alertCfg.enabled !== false && S.alertCfg.monthly_quota;
   var globalLimit = q && q.enabled ? num(q.limit_bytes, 0, 1) : 0;
   var since = S.usage && num(S.usage.period_start || S.usage.since);
@@ -2154,15 +2239,18 @@ function paintUsage() {
       if (device.state === 'unknown' || (device.history_status && device.history_status !== 'ok') ||
           (since && device.month_start && num(device.month_start) !== since)) lim = 0;
     }
-    if (!Number.isSafeInteger(lim) || v == null || partial || S.usageUnavailable || S.devicesStale || S.rulesStale || d.sim) lim = 0;
-    if (S.usageUnavailable) el.textContent = ' · 本期用量不可用';
-    else if (partial) el.textContent = v == null ? ' · 本期记录不完整' : ' · 本期（部分）' + bytes(v);
-    else el.textContent = v == null || (v === 0 && S.usage.data_status !== 'ok') ? '' : ' · 本期 ' + bytes(v) + (lim ? '（配额 ' + Math.round(v / lim * 100) + '%）' : '');
+    if (!Number.isSafeInteger(lim) || v == null || partial || S.usageUnavailable || S.devicesStale || S.rulesStale || d.sim || d.counterGap) lim = 0;
+    var progress = quotaReading(v, lim, warn);
+    var note = d.counterGap ? counterNotice('ipv6_without_ipv4') : S.usageNotice;
+    if (S.usageUnavailable) el.textContent = ' · 本期用量不可用' + (note ? '，' + note : '');
+    else if (note) el.textContent = ' · ' + note + (v > 0 ? ' · 已记录 ' + bytes(v) : '');
+    else if (partial) el.textContent = v > 0 ? ' · 本期（部分）' + bytes(v) : ' · 本期记录不完整';
+    else el.textContent = v == null || (v === 0 && S.usage.data_status !== 'ok') ? '' : ' · 本期 ' + bytes(v) + (progress ? '（配额 ' + progress.label + '）' : '');
     el.title = v == null || d.sim ? '' : coverage;
-    el.style.color = lim && v >= lim ? 'var(--badge-red)' : lim && v >= lim * warn / 100 ? 'var(--badge-warn)' : '';
+    el.style.color = progress && progress.full ? 'var(--badge-red)' : progress && progress.near ? 'var(--badge-warn)' : '';
   });
 }
-function onlineMinOf(mac) { var h = S.onlineMin[mac] || S.onlineMin[mac.toUpperCase()]; if (!h) return 0; var t = today(); return num(h[t.replace(/-/g, '')] != null ? h[t.replace(/-/g, '')] : h[t]); }
+function onlineMinOf(mac) { var h = S.onlineMin[mac] || S.onlineMin[mac.toUpperCase()]; if (!h) return 0; var t = S.onlineDate || today(); return num(h[t.replace(/-/g, '')] != null ? h[t.replace(/-/g, '')] : h[t]); }
 /* < 60 分钟显示「N 分钟」, ≥ 60 显示「N.N 小时」, 0 不显示 */
 function onlineText(min, partial) {
   min = Math.round(num(min)); if (min <= 0) return '';
@@ -2178,6 +2266,8 @@ function paintOnlineHours() {
     else if (S.onlineStatus === 'unavailable') text = ' · 在线时长不可用';
     else if (S.onlineStatus === 'empty') text = ' · 暂无在线记录';
     else if (S.onlineStatus === 'partial' && !text) text = ' · 在线记录不完整';
+    if (S.onlinePending) text = ' · 系统时间待确认' + text.replace('今日', '上次记录');
+    else if (S.onlineDate && S.onlineDate !== today()) text = text.replace('今日', S.onlineDate.slice(5) + ' ');
     el.textContent = text;
   });
 }
@@ -2193,7 +2283,7 @@ function computeVecDevSig(arr) {
   if (!Array.isArray(arr)) return '';
   return arr.map(function (d) {
     if (!d || !d.mac) return '?';
-    return [String(d.mac || '').toLowerCase(), d.ip || '', d.online ? 1 : 0, d.status || '', d.limit_enabled ? 1 : 0, num(d.down_mbps), num(d.up_mbps), d.hostname || ''].join(':');
+    return [String(d.mac || '').toLowerCase(), d.ip || '', d.counter_gap || '', d.online ? 1 : 0, d.status || '', d.limit_enabled ? 1 : 0, num(d.down_mbps), num(d.up_mbps), d.hostname || ''].join(':');
   }).join('|');
 }
 function patchVectorDevicesInPlace(arr) {
@@ -2220,13 +2310,14 @@ function patchVectorDevicesInPlace(arr) {
     d.online = online;
     if (S.hiddenOffline && (vd.online || vd.cleanup_has_entry === true || vd.limit_enabled === true || vd.status === 'blocked')) delete S.hiddenOffline[mk];
     // 简版快照不能覆盖完整规则，变化由签名触发完整拉取。
-    d.rx = d.online ? num(vd.rx_bps, null, 0) : 0;
-    d.tx = d.online ? num(vd.tx_bps, null, 0) : 0;
+    d.counterGap = online && vd.counter_gap === 'ipv6_without_ipv4';
+    d.rx = d.counterGap ? null : online ? num(vd.rx_bps, null, 0) : 0;
+    d.tx = d.counterGap ? null : online ? num(vd.tx_bps, null, 0) : 0;
   });
   S.devices.forEach(function (d) {
     if (!seen[d.mac] && !d.sim) {
       if (d.online) { onlineChanged = true; resetConnectionReads(d.mac); }
-      d.online = false; d.rx = 0; d.tx = 0;
+      d.online = d.counterGap = false; d.rx = 0; d.tx = 0;
       clearDeviceActivity(d);
     }
   });
@@ -2373,11 +2464,12 @@ function applyVectorSyncPayload(r, accept) {
     applyCapabilitySnapshot(capObj, r.qdisc_caps);
     got.caps = true;
   }
-  if (r.alerts && typeof r.alerts === 'object' && (!accept || accept('alertsReadSeq'))) {
-    S.alerts = { unread: num(r.alerts.unread), list: Array.isArray(r.alerts.alerts) ? r.alerts.alerts : (Array.isArray(r.alerts.list) ? r.alerts.list : []) };
-    var bEl = $('#bell-n');
-    if (bEl) { bEl.hidden = !S.alerts.unread; bEl.textContent = S.alerts.unread > 99 ? '99+' : S.alerts.unread; }
-    got.alerts = true;
+  if (r.alerts && typeof r.alerts === 'object') {
+    var snapshot = alertSnapshot(r.alerts, true);
+    if (!accept || accept('alertsReadSeq', !snapshot)) {
+      applyAlertSnapshot(snapshot);
+      got.alerts = !!snapshot;
+    }
   }
   var offObj = r.offload_status || r.offload;
   var guardIndex = offObj && (offObj.offload_guard || offObj.guard || {}).ifindex;

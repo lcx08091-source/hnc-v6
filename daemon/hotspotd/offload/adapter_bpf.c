@@ -16,10 +16,12 @@
 
 #include "adapter.h"
 #include "quota_journal.h"
+#include "../upstream.h"
 
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <net/if.h>
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -130,7 +132,14 @@ static int hnc_bpf_map_get_next_key(int fd, const void *key, void *next_key)
     attr.map_fd   = (uint32_t)fd;
     attr.key      = key ? hnc_ptr_to_u64(key) : 0ULL;
     attr.next_key = hnc_ptr_to_u64(next_key);
-    return (int)hnc_sys_bpf(BPF_MAP_GET_NEXT_KEY, &attr, sizeof(attr));
+    int rc = (int)hnc_sys_bpf(BPF_MAP_GET_NEXT_KEY, &attr, sizeof(attr));
+    /* 与上游探测保持一致。两张表的键都是正的 32 位 ifindex。 */
+    if (rc < 0 && !key && errno == ENOENT) {
+        uint32_t seed = 0;
+        attr.key = hnc_ptr_to_u64(&seed);
+        rc = (int)hnc_sys_bpf(BPF_MAP_GET_NEXT_KEY, &attr, sizeof(attr));
+    }
+    return rc;
 }
 
 static int hnc_bpf_obj_get_info_by_fd(int fd, struct bpf_map_info *info, uint32_t *info_len)
@@ -292,6 +301,8 @@ static int suppress_limit_locked(uint32_t key, bool allow_create)
     if (exists && original == zero) return 0;
     if (i >= HNC_QUOTA_MAX) { errno = ENOSPC; return -1; }
 
+    char expected[IFNAMSIZ];
+    if (!if_indextoname(key, expected)) { errno = EAGAIN; return -1; }
     int old_count = s.disabled_upstream_count;
     struct hnc_quota_entry old = s.owned[i];
     s.owned[i] = (struct hnc_quota_entry){.ifindex = (int32_t)key, .original = original};
@@ -304,6 +315,8 @@ static int suppress_limit_locked(uint32_t key, bool allow_create)
         if (hnc_bpf_map_lookup_elem(s.fd_limit, &key, &current) != 0) goto rollback;
         if (current != original) { errno = EAGAIN; goto rollback; }
     }
+    /* 日志落盘期间接口可能已重建，按编号、名称和物理角色一起复核。 */
+    if (!upstream_is_current((int)key, expected)) { errno = EAGAIN; goto rollback; }
     if (hnc_bpf_map_update_elem(s.fd_limit, &key, &zero,
                                 exists ? BPF_EXIST : BPF_NOEXIST) != 0) goto rollback;
     /* 命令已成功而读取失败时不能丢弃恢复记录。 */
@@ -586,12 +599,15 @@ static offload_err_t bpf_disable_global(void)
         if (ensure_limit_fd() != 0) { ret = errno_to_offload(errno); goto out; }
         rc = hnc_bpf_map_get_next_key(s.fd_limit, NULL, &key);
     }
-    int changed = 0, errs = 0, seen = 0;
+    int changed = 0, errs = 0, seen = 0, physical = 0;
     while (rc == 0 && seen < 128) {
         seen++;
-        int result = suppress_limit_locked(key, false);
-        if (result < 0) errs++;
-        else changed += result;
+        if (upstream_is_current((int)key, NULL)) {
+            physical++;
+            int result = suppress_limit_locked(key, false);
+            if (result < 0) errs++;
+            else changed += result;
+        }
         uint32_t next_key = 0;
         rc = hnc_bpf_map_get_next_key(s.fd_limit, &key, &next_key);
         key = next_key;
@@ -599,9 +615,9 @@ static offload_err_t bpf_disable_global(void)
     /* 只有 ENOENT 表示正常结束，遍历中断或超出上限不能伪报成功。 */
     if (rc == 0 || errno != ENOENT) errs++;
     /* 当前表为空并不表示成功，也不能据此写入其他并非热点上游的接口。 */
-    s.globally_disabled = seen > 0 && !errs;
+    s.globally_disabled = physical > 0 && !errs;
     if (errs) ret = OFFLOAD_EINTERNAL;
-    else if (!seen) ret = OFFLOAD_EEMPTY;
+    else if (!physical) ret = OFFLOAD_EEMPTY;
     fprintf(stderr, "[bpf] disable_global: seen=%d changed=%d errs=%d\n", seen, changed, errs);
 out:
     BPF_UNLOCK();

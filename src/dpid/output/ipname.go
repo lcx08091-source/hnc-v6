@@ -29,6 +29,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -101,6 +102,7 @@ type DNSAnswer struct {
 }
 
 type ipNameFile struct {
+	RulesSeq    uint64                 `json:"rules_seq,omitempty"`
 	Schema      int                    `json:"schema"`
 	GeneratedAt int64                  `json:"generated_at"`
 	Entries     map[string]IPNameEntry `json:"entries"`
@@ -117,6 +119,7 @@ type ipNameItem struct {
 
 // IPNameTable 是并发安全的 IP → 域名 LRU 表。
 type IPNameTable struct {
+	appMap   atomic.Pointer[IPAppMap]
 	flushMu  sync.Mutex
 	rulesSeq uint64
 	mu       sync.Mutex
@@ -542,6 +545,9 @@ func (t *IPNameTable) Len() int {
 
 // Flush 清理过期条目, 有变化时原子写 JSON。无变化直接返回 nil。
 func (t *IPNameTable) Flush(now time.Time) error {
+	if m := t.appMap.Load(); m != nil {
+		return m.flushLinked(t, now, false)
+	}
 	t.flushMu.Lock()
 	defer t.flushMu.Unlock()
 	return t.flushWithRules(now, loadL3Rules())
@@ -560,11 +566,11 @@ func (t *IPNameTable) flushWithRules(now time.Time, rules loadedRules) error {
 		}
 		el = prev
 	}
-	if !t.dirty && (t.rulesSeq == rules.seq || t.ll.Len() == 0) {
+	if !t.dirty && (t.rulesSeq == rules.seq || t.rulesSeq == 0 && t.ll.Len() == 0) {
 		t.mu.Unlock()
 		return nil
 	}
-	out := ipNameFile{Schema: 1, GeneratedAt: n, Entries: make(map[string]IPNameEntry, t.ll.Len())}
+	out := ipNameFile{RulesSeq: rules.seq, Schema: 1, GeneratedAt: n, Entries: make(map[string]IPNameEntry, t.ll.Len())}
 	oldExp := make(map[*ipNameItem]int64, len(t.m))
 	var hotspot bool
 	for ip, el := range t.m {
@@ -573,10 +579,7 @@ func (t *IPNameTable) flushWithRules(now time.Time, rules loadedRules) error {
 		if e.Ambiguous {
 			continue
 		}
-		r, ok := rules.classifyHost(e.Name)
-		if (!ok || r.ID == "") && e.CNAME != "" {
-			r, ok = rules.classifyHost(e.CNAME)
-		}
+		r, ok := rules.classifyName(e.Name, e.CNAME)
 		if ok && r.ID != "" && !r.noApp {
 			e.App, e.AppName, e.Category = r.ID, r.Name, r.Category
 		}
@@ -588,7 +591,6 @@ func (t *IPNameTable) flushWithRules(now time.Time, rules loadedRules) error {
 	}
 	path := t.path
 	t.dirty = false
-	t.rulesSeq = rules.seq
 	t.mu.Unlock()
 
 	b, err := json.Marshal(out)
@@ -605,5 +607,6 @@ func (t *IPNameTable) flushWithRules(now time.Time, rules loadedRules) error {
 		t.mu.Unlock()
 		return err
 	}
+	t.rulesSeq = rules.seq
 	return nil
 }

@@ -136,11 +136,14 @@ cutoff_date_approx() {
   now="$(num_or_zero "$now")"
   if uint_gt "$now" "0" && is_num "$days"; then
     ts="$(awk -v n="$now" -v dy="$days" 'BEGIN { printf "%.0f\n", (n + 0) - (dy + 0) * 86400 }')"
-    d="$(date -d "@$ts" +%Y-%m-%d 2>/dev/null)"
-    if [ -z "$d" ]; then
-      d="$(epoch_to_ymd_posix "$ts" 2>/dev/null)"
+    helper="${0%/*}/hnc_clock.sh"
+    if [ -f "$helper" ] && [ ! -L "$helper" ] &&
+        key=$(. "$helper" && _hnc_clock_day "$ts" 2>/dev/null); then
+      ym=${key%??}
+      printf '%s-%s-%s\n' "${ym%??}" "${ym#????}" "${key#??????}"
+    else
+      epoch_to_ymd_posix "$ts" 2>/dev/null
     fi
-    echo "$d"
   else
     echo ""
   fi

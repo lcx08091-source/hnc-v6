@@ -457,15 +457,29 @@ fi
 HNC_LAUNCHER_PRESENT=false
 [ -x "$HNC/bin/hnc_launcher" ] && HNC_LAUNCHER_PRESENT=true
 
-# dpid 是否含 rc30.12.3 字符串匹配 retry 修复
+# HTTP 优先读 dpi_state.json。这里仅离线识别引擎版本和旧版接口重试标记。
+# Go 字符串池里的引擎前缀后面可能紧接别的常量，不能把它们当作模块版本。
 DPID_HAS_IFACE_RETRY=false
 DPID_VERSION="unknown"
-if [ -x "$HNC/bin/hnc_dpid" ]; then
-    if strings "$HNC/bin/hnc_dpid" 2>/dev/null | grep -q "iface-retry"; then
-        DPID_HAS_IFACE_RETRY=true
+if [ -f "$HNC/bin/hnc_dpid" ] && [ -x "$HNC/bin/hnc_dpid" ]; then
+    _dpid_markers=$(strings "$HNC/bin/hnc_dpid" 2>/dev/null | LC_ALL=C awk '
+        /iface-retry/ { retry = 1 }
+        /0[.]5[.]/ {
+            for (i = 1; i <= NF; i++) {
+                v = $i
+                if (v !~ /^0[.]5[.][0-9]+(-|$)/) continue
+                if (v !~ /^0[.]5[.][0-9]+-rc[0-9]+([.][0-9]+)*(-iface-retry)?$/) sub(/-.*/, "", v)
+                if (length(v) > 64) continue
+                if (version != "" && version != v) version = "unknown"
+                else version = v
+            }
+        }
+        END { print (retry ? "true" : "false"), (version == "" ? "unknown" : version) }
+    ')
+    if [ -n "$_dpid_markers" ]; then
+        DPID_HAS_IFACE_RETRY=${_dpid_markers%% *}
+        DPID_VERSION=${_dpid_markers#* }
     fi
-    DPID_VERSION=$(strings "$HNC/bin/hnc_dpid" 2>/dev/null | grep -oE '0\.5\.[0-9]+[-0-9A-Za-z._+]*' | head -1)
-    [ -z "$DPID_VERSION" ] && DPID_VERSION="unknown"
 fi
 
 # SELinux 状态

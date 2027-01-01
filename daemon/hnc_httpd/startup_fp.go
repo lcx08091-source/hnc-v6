@@ -43,7 +43,6 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -576,6 +575,7 @@ func (r *startupRecognizer) feed(m *startupModel, mac string, ts int64, tok stri
 // startupPackEntry 启动指纹的交换格式(规则包 startup 段 / data/startup_fp_imported.json)。
 // 只有应用与特征 token 频率, 不含包名、设备、时间。
 type startupPackEntry struct {
+	OriginID string           `json:"_origin_id,omitempty"` // 仅本地持久化，转发时还原来源 ID
 	AppID    string           `json:"app_id"`
 	App      string           `json:"app"`
 	Category string           `json:"category,omitempty"`
@@ -607,7 +607,7 @@ type startupStore struct {
 	stats         startupStats
 	model         *startupModel
 	modelAt       int64
-	impKey        string
+	impFile       rpPartState
 	imported      map[string]startupImported
 	rec           *startupRecognizer
 	events        []startupEvent
@@ -730,27 +730,12 @@ func (st *startupStore) commitLearningLocked(next *startupStore, now time.Time) 
 	return nil
 }
 
-// importedLocked 读导入的启动指纹(按 mtime 缓存)。
 func (st *startupStore) importedLocked() map[string]startupImported {
-	p := startupImportedPath(st.hncDir)
-	key := "-"
-	if fi, err := os.Stat(p); err == nil {
-		key = strconv.FormatInt(fi.ModTime().UnixNano(), 10) + ":" + strconv.FormatInt(fi.Size(), 10)
-	}
-	if key == st.impKey {
+	var f rpImportedStartupFile
+	if !st.impFile.reload(st.hncDir, startupImportedPath(st.hncDir), startupFileMaxBytes, &f) {
 		return st.imported
 	}
-	st.impKey, st.imported, st.model = key, nil, nil
-	b, err := os.ReadFile(p)
-	if err != nil || len(b) > startupFileMaxBytes {
-		return nil
-	}
-	var f struct {
-		Startup []startupPackEntry `json:"startup"`
-	}
-	if json.Unmarshal(b, &f) != nil {
-		return nil
-	}
+	st.model = nil
 	st.imported = map[string]startupImported{}
 	for _, s := range f.Startup {
 		if s.AppID == "" {

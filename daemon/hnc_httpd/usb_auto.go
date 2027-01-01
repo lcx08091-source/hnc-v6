@@ -15,6 +15,9 @@ import (
 const (
 	usbSampleInterval = 3 * time.Second
 	usbFlagInterval   = 30 * time.Second
+	// 复用插线采样节拍。预留一次采样和一次有界的系统查询时间。
+	usbReviewInterval = time.Minute
+	usbVerifiedTTL    = usbReviewInterval + 2*usbSampleInterval
 )
 
 type usbCable uint8
@@ -46,6 +49,7 @@ type usbAutoController struct {
 	status        featureStatus
 	verifiedIface string
 	verifiedIndex int
+	verifiedAt    time.Time
 	ready         bool
 	suspended     bool // flag save failed; keep the last persistent value visible, stop watching
 	stopped       bool
@@ -98,6 +102,13 @@ func (u *usbAutoController) sessionEnabled(ctx context.Context) bool {
 	return ctx.Err() == nil && !u.stopped && !u.suspended && u.savedStatusLocked().Enabled
 }
 
+// Android 休眠期间单调时钟可能暂停。墙钟跳变也不能延长共享凭据的寿命。
+func usbElapsed(at time.Time, delay time.Duration) bool {
+	now := time.Now()
+	wall := now.UnixMilli() - at.UnixMilli()
+	return wall < 0 || wall >= delay.Milliseconds() || now.Sub(at) >= delay
+}
+
 func (s *server) usbAutoStatus() featureStatus {
 	u := s.usbAuto
 	if u == nil {
@@ -110,6 +121,11 @@ func (s *server) usbAutoStatus() featureStatus {
 	// changing the listener's two-sample arming state.
 	if st.Active && (u.hw.cable() != usbConnected || u.hw.link(u.verifiedIface) != u.verifiedIndex) {
 		st.Active, st.State, st.Detail = false, "changed", "连接或共享接口已变化，请核对当前 USB 用途。"
+		// 刷新可能比监听器先看到断开，旧读数及其在途复查不能再次生效。
+		u.status, u.verifiedAt = st, time.Time{}
+	} else if st.Active && usbElapsed(u.verifiedAt, usbVerifiedTTL) {
+		st.Active, st.State, st.Detail = false, "unconfirmed", "USB 共享读数已过期，等待重新核实。"
+		u.status = st
 	}
 	if !st.Enabled {
 		switch st.State {
@@ -264,11 +280,16 @@ func (u *usbAutoController) report(ctx context.Context, state, detail string) {
 	u.status = featureStatus{Enabled: true, Available: state != "unavailable", State: state, Detail: detail}
 }
 
-func (u *usbAutoController) reportVerified(ctx context.Context, iface string, index int) {
+func (u *usbAutoController) reportVerified(ctx context.Context, iface string, index int, previous time.Time) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	if ctx.Err() == nil {
+		if !previous.IsZero() && previous != u.verifiedAt {
+			u.status = featureStatus{Enabled: true, Available: true, State: "unconfirmed", Detail: "复查期间 USB 连接已变化，等待重新核实。"}
+			return
+		}
 		u.verifiedIface, u.verifiedIndex = iface, index
+		u.verifiedAt = time.Now()
 		u.status = featureStatus{Enabled: true, Available: true, Active: true, State: "verified", Detail: "已核实 USB 共享接口，未检测对端能否上网。"}
 	}
 }
@@ -304,6 +325,7 @@ func (s *server) watchUSB(ctx context.Context, ready bool) {
 	var armed, consumed bool
 	var link string
 	var index int
+	var lastReview time.Time
 	// Piggyback on enabled cable sampling. No wakeups, commands or file
 	// checks are scheduled for a disabled or retired listener.
 	nextCheck := time.Now().Add(usbFlagInterval)
@@ -337,6 +359,7 @@ func (s *server) watchUSB(ctx context.Context, ready bool) {
 				// Consume before any external call, including failed and timed-out attempts.
 				armed, consumed = false, true
 				link, index = s.attemptUSB(ctx)
+				lastReview = time.Now()
 				u.mu.Lock()
 				available := u.status.Available
 				u.mu.Unlock()
@@ -352,6 +375,28 @@ func (s *server) watchUSB(ctx context.Context, ready bool) {
 			case link != "" && (cable != usbConnected || u.hw.link(link) != index):
 				link = ""
 				u.report(ctx, "changed", "共享接口状态已变化。本次连接不再自动切换。")
+			case link != "" && usbElapsed(lastReview, usbReviewInterval):
+				// 一次插线只消费一次启动机会。网卡仍在并不能证明系统继续共享。
+				if !u.sessionEnabled(ctx) {
+					return
+				}
+				u.mu.Lock()
+				previous := u.verifiedAt
+				u.mu.Unlock()
+				iface, ok := u.hw.tether(ctx)
+				if !u.sessionEnabled(ctx) || s.draining.Load() {
+					return
+				}
+				lastReview = time.Now()
+				switch {
+				case u.hw.cable() != usbConnected || u.hw.link(link) != index:
+					link = ""
+					u.report(ctx, "changed", "连接或共享接口已变化，本次连接不再自动切换。")
+				case !ok || iface != link:
+					u.report(ctx, "unconfirmed", "系统未确认当前 USB 共享，请查看系统设置。本次连接不再请求启动。")
+				default:
+					u.reportVerified(ctx, link, index, previous)
+				}
 			}
 		default:
 			armed, consumed = false, false
@@ -413,7 +458,7 @@ func (s *server) attemptUSB(ctx context.Context) (string, int) {
 			}
 			if iface, ok := u.hw.tether(ctx); ok && iface != "" && u.allowed(ctx) {
 				if idx := u.hw.link(iface); idx > 0 {
-					u.reportVerified(ctx, iface, idx)
+					u.reportVerified(ctx, iface, idx, time.Time{})
 					return iface, idx
 				}
 			}

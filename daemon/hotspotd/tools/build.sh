@@ -53,7 +53,7 @@ else
         HOST_TAG=$(uname -s | tr '[:upper:]' '[:lower:]')-$(uname -m)
         TOOLCHAIN="$ANDROID_NDK/toolchains/llvm/prebuilt/$HOST_TAG"
         CC="$TOOLCHAIN/bin/${TARGET}${API}-clang"
-        [ -x "$TOOLCHAIN/bin/llvm-strip" ] && STRIP="$TOOLCHAIN/bin/llvm-strip"
+        STRIP="$TOOLCHAIN/bin/llvm-strip"
     fi
 
     CFLAGS="-O2 -std=c11 -Wall -Wextra -Wsign-compare -Wcast-align -Werror -D_GNU_SOURCE -DANDROID -D_FILE_OFFSET_BITS=64 -fPIE"
@@ -68,7 +68,7 @@ build_one() {
     echo "[build] -> $OUT"
     # shellcheck disable=SC2086
     $CC $CFLAGS -DHNC_VERSION="\"${HNC_VER}\"" -o "$OUT" "$MAIN" $LDFLAGS
-    [ "$ARCH" != "host" ] && "${STRIP:-strip}" "$OUT" 2>/dev/null || true
+    if [ "$ARCH" != "host" ]; then "${STRIP:-strip}" "$OUT"; fi
     ls -lh "$OUT" | awk '{print "         " $5 "  " $9}'
 }
 

@@ -216,7 +216,7 @@ func readLearningFile(path string, limit int64) ([]byte, os.FileInfo, error) {
 }
 
 func commitLearningFile(dir, path string, data []byte, rev *os.FileInfo) error {
-	unlock, err := acquireCrossProcJSONLock(dir)
+	unlock, err := acquireConfigWriteLock(dir)
 	if err != nil {
 		return err
 	}

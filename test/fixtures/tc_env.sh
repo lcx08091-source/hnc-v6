@@ -7,6 +7,7 @@ tc_state_bind() {
     export HNC_DIR="$1" HNC_SKIP_TC_SNAPSHOT=1 HNC_SKIP_INNER_V6_SYNC=1 HNC_SYS_NET="$1/net"
     mkdir -p "$HNC_SYS_NET/wlan2" "$HNC_SYS_NET/ifb0"
     echo 5 > "$HNC_SYS_NET/wlan2/ifindex"
+    echo 0x1003 > "$HNC_SYS_NET/wlan2/flags"
     echo 6 > "$HNC_SYS_NET/ifb0/ifindex"
     echo 5 > "$HNC_DIR/run/tc_ifindex_wlan2"
     echo 6 > "$HNC_DIR/run/tc_ifb_root_ifb0"
@@ -31,6 +32,8 @@ tc_state_bind() {
     { echo "#!$HNC_TEST_SH"; cat <<'TC_IP'
 echo "ip|$*" >> "$MOCK_LOG"
 case "$*" in
+    '-4 -o addr show') echo "5: wlan2 inet 192.168.43.1/24 scope global wlan2"
+        [ ! -e "$HNC_SYS_NET/wlan3/ifindex" ] || printf '%s: wlan3 inet 192.168.44.1/24 scope global wlan3\n' "$(cat "$HNC_SYS_NET/wlan3/ifindex")" ;;
     *'addr show wlan2'*|*'addr show dev wlan2'*) echo '    inet 192.168.43.1/24 scope global wlan2' ;;
     *neigh*)
         [ ! -f "$HNC_DIR/tc-neigh-denied" ] || exit 2

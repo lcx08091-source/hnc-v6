@@ -18,10 +18,10 @@ rbad=0; HNC_CLOCK_NOW=abc clk sane || rbad=1
 assert_eq "1 1 1 0 1" "$r1970 $r2000 $r2024 $r2026 $rbad" "年份闸门" && test_pass
 
 test_start "hnc_clock sane: 落后高水位 > 600s 不可信, 容忍 600s 内的回拨"
-echo "$T2026" > "$HNC_TEST_DIR/data/clock_hwm"
+HNC_CLOCK_UPTIME=1000 clk note "$T2026"
 a=0; HNC_CLOCK_NOW=$((T2026 - 1000)) clk sane || a=1
 b=0; HNC_CLOCK_NOW=$((T2026 - 500)) clk sane || b=1
-c=0; HNC_CLOCK_NOW=$((T2026 + 86400)) clk sane || c=1
+c=0; HNC_CLOCK_UPTIME=87400 HNC_CLOCK_NOW=$((T2026 + 86400)) clk sane || c=1
 assert_eq "1 0 0" "$a $b $c" "高水位闸门" && test_pass
 
 # ═══ note ════════════════════════════════════════════════

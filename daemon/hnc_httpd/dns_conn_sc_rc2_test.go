@@ -12,6 +12,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"hnc.io/dpid/output"
 )
 
 func TestDNSFakeIPFilterAndNoServeStale(t *testing.T) {
@@ -382,10 +384,12 @@ func TestConntrackNetlinkParseAndFallbackGuard(t *testing.T) {
 	}
 
 	// 验证请求构造头部字段
-	req := buildCtNetlinkGetDumpReq(syscall.AF_INET6, 7)
-	if len(req) != 20 || req[16] != syscall.AF_INET6 ||
+	req := output.ConntrackDumpRequest(syscall.AF_INET6, 7)
+	if len(req) != 20 || req[16] != syscall.AF_INET6 || req[17] != 0 ||
+		binary.NativeEndian.Uint32(req[:4]) != 20 || binary.NativeEndian.Uint32(req[8:12]) != 7 ||
+		binary.NativeEndian.Uint16(req[6:8]) != syscall.NLM_F_REQUEST|syscall.NLM_F_DUMP ||
 		binary.NativeEndian.Uint16(req[4:6]) != uint16(nfnlSubsysCtnetlink<<8|ctnlMsgCtGet) {
-		t.Fatalf("bad buildCtNetlinkGetDumpReq: %x", req)
+		t.Fatalf("bad ConntrackDumpRequest: %x", req)
 	}
 
 	// 3. 验证防雷铁律: HNC_CONNTRACK_PATH 非空时严禁调用 ctNetlinkDumpFn!
@@ -536,7 +540,9 @@ func TestSelfcheckRC2NativeAndCompat(t *testing.T) {
 	f.cmds["iptables -t mangle -S"] = mangleOK
 	f.cmds["iptables -t nat -S"] = natOK
 
-	r := runSelfcheck(f.scEnv(), scOptions{})
+	env := f.scEnv()
+	env.DNSState = func() string { return "yield_tproxy" }
+	r := runSelfcheck(env, scOptions{})
 	mt := expectStatus(t, r, "offload", "mtk_hwnat", scWarn)
 	mustContain(t, "mtk value", mt.Value, "未找到可用开关")
 	mustContain(t, "mtk fix", mt.Fix, "设置尚未核实")

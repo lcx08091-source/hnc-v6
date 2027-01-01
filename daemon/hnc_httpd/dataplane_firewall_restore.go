@@ -162,6 +162,10 @@ func fwNormRow(row []string) (string, bool) {
 			if target != "" {
 				return "", false
 			}
+		case "-o":
+			if target != "" || !isValidHotspotIfaceName(v) {
+				return "", false
+			}
 		case "-s", "-d":
 			if target != "" {
 				return "", false

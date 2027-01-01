@@ -97,6 +97,22 @@ rb_readable_dir() {
     [ ! -L "$1" ] && [ -d "$1" ] && [ -r "$1" ] && [ -x "$1" ]
 }
 
+# mkdir 与首次写入归属标记之间可能被中断。持锁时只回收同一用户的
+# 私有空目录，或仅剩单链接、零字节归属标记的目录。
+rb_clear_unstarted() (
+    _cu_uid=$(id -u) && rb_readable_dir "$1" &&
+        [ "$(stat -c '%u:%a' "$1")" = "$_cu_uid:700" ] &&
+        rb_regular_or_absent "$1/$2" || exit 1
+    if [ -f "$1/$2" ]; then
+        [ "$(stat -c '%u:%h:%s' "$1/$2")" = "$_cu_uid:1:0" ] || exit 1
+        for _cu_item in "$1"/* "$1"/.[!.]* "$1"/..?*; do
+            [ ! -L "$_cu_item" ] && { [ ! -e "$_cu_item" ] || [ "$_cu_item" = "$1/$2" ]; } || exit 1
+        done
+        rm "$1/$2" || exit 1
+    fi
+    rmdir "$1" 2>/dev/null
+)
+
 rb_known_config_files() {
     [ ! -L "$1" ] || return 1
     [ -e "$1" ] || return 0
@@ -156,39 +172,102 @@ rb_safe_home() {
     done
 }
 
-# 快照和哨兵使用同一把锁。没有 flock 的旧系统以带进程号的独占目录降级。
-rb_take_runtime_lock() {
-    _guard="$1/run/.rollback-guard"
-    if command -v flock >/dev/null 2>&1; then
-        rb_regular_or_absent "$_guard.fd" || return 1
-        exec 8>>"$_guard.fd"
-        flock -n -x 8 8>&8
-        return $?
-    fi
-    if ! mkdir "$_guard" 2>/dev/null; then
-        [ -d "$_guard" ] && [ ! -L "$_guard" ] || return 1
-        set -- "$_guard"/pid.*
-        [ "$#" = 1 ] && [ ! -L "$1" ] || return 1
-        if [ -f "$1" ]; then
-            _guard_pid=${1##*.}
-            case "$_guard_pid" in ''|0*|*[!0-9]*) return 1 ;; esac
-            [ ! -d "/proc/$_guard_pid" ] || return 1
-            rm -f "$1" || return 1
-        else
-            # mkdir 后即被中断时留下空目录，短时间内保留给正在初始化的调用者。
-            _guard_ts=$(stat -c %Y "$_guard" 2>/dev/null) || return 1
-            _guard_now=$(date +%s) || return 1
-            case "$_guard_ts$_guard_now" in ''|*[!0-9]*) return 1 ;; esac
-            [ $((_guard_now - _guard_ts)) -ge 5 ] || return 1
-        fi
-        rmdir "$_guard" && mkdir "$_guard" || return 1
-    fi
-    : > "$_guard/pid.$$" || return 1
-    trap 'rm -f "$_guard/pid.$$"; rmdir "$_guard" 2>/dev/null || true' EXIT
+# /proc/<pid>/stat 的进程名可含右括号。去掉最后一个 ") " 后，
+# 第 20 项即启动时刻（字段 22），按字符串比较，避免 32 位溢出。
+rb_guard_instance() {
+    { IFS= read -r _rg_stat < "/proc/$1/stat"; } 2>/dev/null || return 1
+    case "$_rg_stat" in "$1 ("*") "*) ;; *) return 1 ;; esac
+    set -- ${_rg_stat##*) }
+    [ "$#" -ge 20 ] || return 1
+    _rg_state=$1
+    _rg_start=${20}
+    case "$_rg_start" in ''|*[!0-9]*) return 1 ;; esac
+    [ "${#_rg_start}" -le 19 ]
 }
 
-# 同包的同步脚本只加载上述锁及路径检查函数，独立调用仍走末尾的子命令分发。
-if [ "${_hnc_import_guard:-}" = 1 ] && [ "${0##*/}" = hnc_runtime_sync.sh ]; then return 0; fi
+# 在绑定的目录中核对唯一登记，拒绝链接、陌生文件和混杂的持有者。
+rb_guard_owner() {
+    _rg_owner=
+    for _rg_file in ./* ./.[!.]* ./..?*; do
+        [ ! -L "$_rg_file" ] || return 1
+        [ -e "$_rg_file" ] || continue
+        [ -z "$_rg_owner" ] && [ -f "$_rg_file" ] || return 1
+        case "$_rg_file" in ./pid.*) _rg_owner=$_rg_file ;; *) return 1 ;; esac
+    done
+}
+
+# 传入目录和原身份时只释放自己；仅传路径时只回收已确认退出的实例。
+# cd 后的 rm 只作用于已核实的原目录，最后用 rmdir 仲裁并发恢复。
+rb_drop_runtime_dir() (
+    _rg_path=$1
+    _rg_mine=${2:-}
+    rb_readable_dir "$_rg_path" && cd -P "$_rg_path" || exit 1
+    _rg_id=$(stat -c '%d:%i' .) || exit 1
+    rb_guard_owner || exit 1
+    if [ -z "$_rg_owner" ]; then
+        [ -z "$_rg_mine" ] || exit 1
+        _rg_ts=$(stat -c %Y .) && _rg_now=$(date +%s) || exit 1
+        case "$_rg_ts:$_rg_now" in :*|*:|*[!0-9:]*) exit 1 ;; esac
+        [ $((_rg_now - _rg_ts)) -ge 5 ] || exit 1
+    else
+        _rg_pid=${_rg_owner#./pid.}
+        case "$_rg_pid" in ''|0*|*[!0-9]*) exit 1 ;; esac
+        [ "${#_rg_pid}" -le 10 ] && [ "$_rg_pid" -le 2147483647 ] || exit 1
+        _rg_file_id=$(stat -c '%d:%i:%h:%s' "$_rg_owner") || exit 1
+        _rg_len=${_rg_file_id##*:}
+        case "$_rg_file_id" in *:1:"$_rg_len") ;; *) exit 1 ;; esac
+        _rg_record=
+        if [ "$_rg_len" -gt 0 ]; then
+            # 与 Go 同样只接受最多 19 位十进制时钟节拍和一个换行。
+            [ "$_rg_len" -le 20 ] && IFS= read -r _rg_record < "$_rg_owner" || exit 1
+            case "$_rg_record" in ''|0?*|*[!0-9]*) exit 1 ;; esac
+            [ $((${#_rg_record}+1)) -eq "$_rg_len" ] || exit 1
+        fi
+        if [ -n "$_rg_mine" ]; then
+            [ "$_rg_mine" = "$_rg_id" ] && [ "$_rg_pid" = "$$" ] &&
+                [ "$_rg_record" = "$3" ] || exit 1
+        elif [ -d "/proc/$_rg_pid" ]; then
+            rb_guard_instance "$_rg_pid" || exit 1
+            case "$_rg_state" in
+                Z|X|x) ;;
+                *) [ -n "$_rg_record" ] && [ "$_rg_record" != "$_rg_start" ] || exit 1 ;;
+            esac
+        else
+            [ -r "/proc/$$/stat" ] || exit 1
+        fi
+        [ "$(stat -c '%d:%i' "$_rg_path")" = "$_rg_id" ] &&
+            [ "$(stat -c '%d:%i:%h:%s' "$_rg_owner")" = "$_rg_file_id" ] &&
+            rm "$_rg_owner" || exit 1
+    fi
+    [ "$(stat -c '%d:%i' "$_rg_path")" = "$_rg_id" ] && rmdir "$_rg_path"
+)
+
+# 与 Go 启动入口双向核验。首次使用 flock 前先确认目录锁已释放，
+# 一旦 .fd 存在就不能因工具暂缺退回目录锁。8 号描述符供离线助手继承。
+rb_take_runtime_lock() {
+    _guard="$1/run/.rollback-guard"
+    rb_regular_or_absent "$_guard.fd" && [ ! -L "$_guard" ] || return 1
+    if [ -e "$_guard" ]; then rb_drop_runtime_dir "$_guard" || return 1; fi
+    if command -v flock >/dev/null 2>&1; then
+        exec 8>>"$_guard.fd"
+        if flock -n -x 8 8>&8 && [ ! -e "$_guard" ] && [ ! -L "$_guard" ] &&
+            [ ! -L "$_guard.fd" ] && [ -f "$_guard.fd" ] &&
+            _rg_fd=$(stat -Lc '%d:%i:%h' "/proc/$$/fd/8") &&
+            [ "$_rg_fd" = "$(stat -c '%d:%i' "$_guard.fd"):1" ]; then
+            return 0
+        fi
+        exec 8>&-
+        return 1
+    fi
+    [ ! -e "$_guard.fd" ] && rb_guard_instance "$$" && mkdir "$_guard" 2>/dev/null || return 1
+    _guard_start=$_rg_start
+    _guard_id=$(stat -c '%d:%i' "$_guard") || return 1
+    (set -C; printf '%s\n' "$_guard_start" > "$_guard/pid.$$") 2>/dev/null || return 1
+    trap 'rb_drop_runtime_dir "$_guard" "$_guard_id" "$_guard_start" 2>/dev/null || true' EXIT
+    [ ! -e "$_guard.fd" ] && [ ! -L "$_guard.fd" ] && rb_readable_dir "$_guard" &&
+        (cd -P "$_guard" && [ "$(stat -c '%d:%i' .)" = "$_guard_id" ] &&
+            rb_guard_owner && [ "$_rg_owner" = "./pid.$$" ])
+}
 
 # 拒绝跨文件系统的复制退路和把目录嵌进另一个同名目录。即使工具返回
 # 成功，也要同时核实源已消失、目标仍是刚才检查过的 inode。
@@ -222,6 +301,29 @@ rb_commit_config() {
         rb_move "$1/commit.tmp" "$1/committed"
 }
 
+# 原版覆盖安装会同时清掉 pin 和公开回执。成功恢复配置后，用硬链接
+# 记住当时的快照代次。拷贝的标记、同版新快照和符号链接都不能作证。
+rb_restore_proof() (
+    _proof="$1/data/rollback.restored"
+    _marker="$1/.prev/.hnc-snapshot"
+    # 原生助手才能校验并刷新脱敏快照，不用旧版裸拷贝的成功记录触发刷新。
+    [ ! -L "$_proof" ] && [ ! -L "$_marker" ] && [ -f "$_marker" ] &&
+        [ -f "$1/.prev/config.version" ] && [ "$(cat "$1/.prev/config.version")" = 1 ] &&
+        [ -s "$1/.prev/data_cfg/manifest.sha256" ] || return 1
+    if [ "$2" = save ] && [ ! -e "$_proof" ]; then
+        ln "$_marker" "$_proof" 2>/dev/null || return 1
+    fi
+    [ -f "$_proof" ] && [ "$_proof" -ef "$_marker" ] 2>/dev/null
+)
+
+rb_forget_restore_proof() {
+    if [ -f "$1/data/rollback.restored" ] && [ ! -L "$1/data/rollback.restored" ] &&
+        [ -f "$1/.prev/.hnc-snapshot" ] && [ ! -L "$1/.prev/.hnc-snapshot" ] &&
+        cmp -s "$1/data/rollback.restored" "$1/.prev/.hnc-snapshot"; then
+        rm -f "$1/data/rollback.restored" || rb_log "rollback: could not retire restore proof"
+    fi
+}
+
 rb_publish_runtime() {
     _rp_stage="$1/.rollback-runtime"
     printf '%s\n' "$2" > "$_rp_stage/pinned" &&
@@ -230,6 +332,10 @@ rb_publish_runtime() {
         rb_move "$_rp_stage/version" "$1/data/runtime_version" || return 1
     rb_write_record "$1/data" "$2" "$3" "$4" "$(date +%s)" rolled_back || return 1
     rb_observe_cleanup "$1/data" || return 1
+    case "$4" in
+        *" config_restore=restored")
+            rb_restore_proof "$1" save || rb_log "rollback: cannot bind restore proof, relying on public receipt" ;;
+    esac
     # 热回退不会重置内核。旧版本无法识别带动作编号的凭据，不能删行
     # 伪造旧格式，也不能在这里越过 tc 锁清理尚在使用的上行过滤。
     for _rp_proof in "$1/run"/tc_police_*; do
@@ -260,6 +366,7 @@ rb_resume_config() {
     fi
     rb_norm_vc "$_rr_bad" && rb_norm_vc "$_rr_good" && rb_runtime_ok "$_rr_home" &&
         rb_known_snapshot "$_rr_home/.prev" && [ "$(cat "$_rr_home/.prev/version")" = "$_rr_good" ] || return 1
+    rb_check_release "$_rr_home" "$_rr_good" "$_rr_home/.prev" || return 1
     _rr_version=$(cat "$_rr_home/data/runtime_version") || return 1
     if [ "$_rr_version" != "$_rr_bad" ]; then
         [ "$_rr_version" = "$_rr_good" ] && [ -f "$_rr_stage/committed" ] &&
@@ -296,6 +403,10 @@ rb_resume_runtime() (
     [ ! -L "$_rr_stage" ] || return 1
     [ -e "$_rr_stage" ] || return 0
     rb_check_instance "$1" || return 75
+    if [ ! -s "$_rr_stage/owner" ]; then
+        rb_clear_unstarted "$_rr_stage" owner
+        return $?
+    fi
     rb_readable_dir "$_rr_stage" && [ ! -L "$_rr_stage/owner" ] && [ -f "$_rr_stage/owner" ] &&
         [ "$(cat "$_rr_stage/owner")" = hnc-v1 ] || return 1
     for _rr_p in "$_rr_stage/"* "$_rr_stage"/.[!.]* "$_rr_stage"/..?*; do
@@ -618,6 +729,9 @@ rb_write_observing() {
     case "$_wo_ep" in ''|*[!0-9]*) _wo_ep=0 ;; esac
     _wo_up=$(rb_uptime_sec 2>/dev/null || true)
     _wo_bid=$(rb_boot_id 2>/dev/null || true)
+    # 首字段带目标版本。发布撤回后，旧哨兵只接受纯数字开头的记录，
+    # 会跳过尚未发布的版本。独立 snapshot 仍写旧格式。
+    if [ "${HNC_RB_DEFER_VERSION:-}" = 1 ]; then _wo_ep="target=$2 $_wo_ep"; fi
     if [ -n "$_wo_up" ] && [ -n "$_wo_bid" ]; then
         printf '%s %s %s\n' "$_wo_ep" "$_wo_up" "$_wo_bid" > "$_wo_d/rollback.observing.tmp" || return 1
     else
@@ -682,14 +796,25 @@ rb_keep_snapshot() (
 
 # 只有明确完成回退之后才能更新该底包的用户配置。单凭版本号相同
 # 不能区分回退、普通重启和上次同步中断。核对上次回执、钉住版本及核心
-# 文件。仅识别本脚本生成的两种成功回执，跳过配置恢复时仍保留旧快照。
+# 文件。仅恢复过配置才刷新。旧版正常回执没有配置结果，需有原配置目录
+# 才能排除缺少快照的情况。旧版跳过恢复时已明确写入 skipped。
 rb_confirmed_rollback() (
     [ "$_old_norm" = "$_prev_norm" ] && [ -n "$_new_norm" ] && [ "$_new_norm" != "$_old_norm" ] &&
-        [ ! -e "$_d/rollback.observing" ] && rb_norm_vc "$_pin" && [ "$_rb_vc" -gt 0 ] &&
+        [ ! -e "$_d/rollback.observing" ] && [ -d "$_prev/data_cfg" ] && [ ! -L "$_prev/data_cfg" ] || return 1
+    # 不绕过残缺或冲突的公开回执。原版已解钉时还须核对整版必需文件和架构。
+    if [ ! -e "$_d/rollback.pinned" ] && [ ! -e "$_d/rollback.json" ]; then
+        [ ! -e "$_d/rollback.ack" ] && rb_restore_proof "$_hnc" check &&
+            [ -f "$_prev/module.prop" ] && rb_runtime_ok "$_hnc" && rb_check_release "$_hnc" "$_old" "$_prev"
+        return $?
+    fi
+    rb_norm_vc "$_pin" && [ "$_rb_vc" -gt 0 ] &&
         [ "$_rb_vc" != "$_old_norm" ] && [ "$_rb_vc" != "$_new_norm" ] || return 1
     awk -v prefix="{\"from\":\"$_pin\",\"to\":\"$_old\",\"reason\":\"" '
-        NR == 1 && index($0, prefix) == 1 &&
-        substr($0, length(prefix)+1) ~ /^(failstreak=[0-9]+ restarts=[0-9]+|interrupted config_restore=restored)","at":[0-9]+,"action":"rolled_back"[}]$/ { ok=1 }
+        NR == 1 && index($0, prefix) == 1 {
+            body=substr($0, length(prefix)+1)
+            if (body ~ /^(failstreak=[0-9]+ restarts=[0-9]+|interrupted) config_restore=restored","at":[0-9]+,"action":"rolled_back"(,"record_id":"[a-zA-Z0-9-]+")?[}]$/ ||
+                body ~ /^failstreak=[0-9]+ restarts=[0-9]+","at":[0-9]+,"action":"rolled_back"[}]$/) ok=1
+        }
         END { exit !(ok && NR == 1) }
     ' "$_d/rollback.json" 2>/dev/null || return 1
     rb_runtime_ok "$_hnc" && [ "$(rb_mod_vc "$_hnc")" = "$_old" ] || return 1
@@ -728,6 +853,14 @@ rb_snapshot() {
         rb_log "snapshot: pinned at $_new (module unchanged), skip sync"
         return 3
     fi
+    # 先检查展开件，再轮换快照或解除旧钉住。已钉住的同一失败包不参与修复。
+    if [ "$_new" != "$_old" ] && { [ "$_hnc" = /data/local/hnc ] ||
+        [ -e "$_moddir/bin/hnc_pkg_abi" ] || [ -e "$_moddir/bin/hnc_runtime.manifest" ] ||
+        [ -e "$_moddir/bin/hnc_manifest.sh" ]; }; then
+        [ -f "$_moddir/bin/hnc_manifest.sh" ] && [ ! -L "$_moddir/bin/hnc_manifest.sh" ] &&
+            . "$_moddir/bin/hnc_manifest.sh" && hnc_manifest_verify "$_moddir" ||
+            { rb_log "snapshot: module manifest verification failed, retaining previous generation"; return 74; }
+    fi
     if [ "$_new" != "$_old" ] && ! ( rb_check_instance "$_hnc" ); then
         rb_log "snapshot: previous httpd still active, defer version $_new"
         return 75
@@ -740,6 +873,7 @@ rb_snapshot() {
         mkdir -p "$_d" 2>/dev/null || true
         for _snap_dir in "$_prev" "$_tmp" "$_bak"; do
             if [ -e "$_snap_dir" ] && ! rb_known_snapshot "$_snap_dir"; then
+                if [ "$_snap_dir" = "$_tmp" ] && rb_clear_unstarted "$_tmp" .hnc-snapshot; then continue; fi
                 rb_log "snapshot: unknown or inaccessible directory $_snap_dir, preserving files"
                 return 74
             fi
@@ -773,7 +907,7 @@ rb_snapshot() {
             : > "$_d/rollback.lastpid_httpd" 2>/dev/null || true
             : > "$_d/rollback.lastpid_watchdog" 2>/dev/null || true
             if [ "$_new_norm" != "$_prev_norm" ]; then
-                rb_write_observing "$_d" || return 74
+                rb_write_observing "$_d" "$_new" || return 74
             else
                 rm -f "$_d/rollback.observing" 2>/dev/null || true
             fi
@@ -783,7 +917,7 @@ rb_snapshot() {
                 rb_log "snapshot: v$_old -> v$_new packed to .prev"
                 rm -f "$_d/rollback.pinned" "$_d/rollback.json" "$_d/rollback.ack" 2>/dev/null || true
                 # 观察期标记(10 分钟, 哨兵按 30 秒一轮调 observe)
-                rb_write_observing "$_d" || return 74
+                rb_write_observing "$_d" "$_new" || return 74
                 echo 0 > "$_d/rollback.failstreak" 2>/dev/null || true
                 echo 0 > "$_d/rollback.restarts" 2>/dev/null || true
                 : > "$_d/rollback.lastpid_httpd" 2>/dev/null || true
@@ -801,6 +935,7 @@ rb_snapshot() {
             fi
         fi
     fi
+    [ "$_new" = "$_old" ] || rb_forget_restore_proof "$_hnc"
     if [ -n "$_pin" ] && [ "$_pin" != "$_new" ]; then
         rb_log "snapshot: new version $_new != pinned $_pin, unpin"
         rm -f "$_d/rollback.pinned" "$_d/rollback.json" "$_d/rollback.ack" 2>/dev/null || true
@@ -824,6 +959,10 @@ rb_observe() {
     _obs="$_d/rollback.observing"
     [ -f "$_obs" ] || return 0
     _obs_raw=$(sed -n '1p' "$_obs" 2>/dev/null | tr -d '\r')
+    _obs_target=""
+    case "$_obs_raw" in
+        target=*" "*) _obs_target=${_obs_raw%% *}; _obs_raw=${_obs_raw#* } ;;
+    esac
     _start=""; _start_up=""; _start_bid=""
     {
         read -r _start _start_up _start_bid _obs_rest
@@ -851,6 +990,7 @@ EOF
         fi
     fi
 
+    [ -z "$_obs_target" ] || [ "${_obs_target#target=}" = "$(cat "$_d/runtime_version" 2>/dev/null)" ] || return 0
     rb_load_proc "$_hnc"
     # 测试注入: HNC_RB_STUB 指向桩脚本时可覆盖 pidfile_pid_matches /
     # rb_port_listening(沙箱里没法造 /proc 状态; 生产无此变量, 不生效)。
@@ -994,6 +1134,75 @@ rb_stop_core() {
     fi
 }
 
+# 启动器调用时参照模块 ABI。运行中的哨兵调用时参照正被替换的运行树。
+rb_matches_abi() (
+    _ab_marker="$1/bin/hnc_pkg_abi"
+    _ab_active="$RB_SELF_DIR/hnc_pkg_abi"
+    rb_regular_or_absent "$_ab_marker" && rb_regular_or_absent "$_ab_active" || exit 1
+    if [ ! -f "$_ab_marker" ]; then [ ! -f "$_ab_active" ]; exit $?; fi
+    _ab_target=$(cat "$_ab_marker") || exit 1
+    case "$_ab_target" in arm64-v8a|armeabi-v7a) ;; *) exit 1 ;; esac
+    [ ! -f "$_ab_active" ] || [ "$(cat "$_ab_active")" = "$_ab_target" ]
+)
+
+# 历史裸目录至少核对三个核心文件。带 ABI 标记的包还须具备启动程序和网页脚本。
+rb_required_paths() {
+    _rp_vc=$1; shift
+    printf '%s\n' 'bin/hnc_watchdog daemon/hnc_httpd/hnc_httpd webroot/index.html'
+    for _rp_root in "$@"; do
+        if [ -e "$_rp_root/bin/hnc_pkg_abi" ] || [ -L "$_rp_root/bin/hnc_pkg_abi" ]; then
+            printf '%s\n' 'bin/hnc_pkg_abi webroot/js/core.js bin/hotspotd bin/hnc_ipc bin/hnc_tc_ingress' \
+                'bin/mdns_resolve bin/hnc_dpid bin/hnc_launcher bin/fork_probe bin/hnc_clsact_ctl'
+            # 同步脚本在 5.33.0-rc1 开发期间引入，之后的包都应包含它。
+            if rb_norm_vc "$_rp_vc" && [ "$_rb_vc" -gt 5330001 ]; then
+                printf '%s\n' bin/hnc_runtime_sync.sh
+            fi
+            return 0
+        fi
+    done
+}
+
+# 6.2.0 覆盖运行目录时可能留下新版清单。此时要求同步脚本确实早于
+# 清单协议，且两个目录中的高版清单相同。新版缺少清单和校验脚本时同样拒绝。
+rb_legacy_release() (
+    _pl_manifest=bin/hnc_runtime.manifest
+    _pl_sync="$1/bin/hnc_runtime_sync.sh"
+    rb_regular_or_absent "$1/$_pl_manifest" && rb_regular_or_absent "$1/bin/hnc_manifest.sh" &&
+        rb_regular_or_absent "$_pl_sync" || exit 1
+    if [ ! -e "$1/$_pl_manifest" ] && [ ! -e "$1/bin/hnc_manifest.sh" ]; then
+        [ -e "$_pl_sync" ] || exit 0
+    else
+        [ -f "$1/$_pl_manifest" ] && [ ! -L "$1/bin/hnc_pkg_abi" ] && [ -f "$1/bin/hnc_pkg_abi" ] &&
+            read -r _pl_kind _pl_abi _pl_vc _pl_rest < "$1/$_pl_manifest" &&
+            [ "$_pl_kind" = hnc-runtime-v1 ] && [ "$_pl_abi" = "$(cat "$1/bin/hnc_pkg_abi")" ] &&
+            rb_norm_vc "$_pl_vc" && [ "$_rb_vc" -gt "$2" ] &&
+            [ ! -L "$3/$_pl_manifest" ] && [ -f "$3/$_pl_manifest" ] &&
+            cmp -s "$1/$_pl_manifest" "$3/$_pl_manifest" || exit 1
+    fi
+    [ -s "$_pl_sync" ] || exit 1
+    grep -q '^SYNC_MANIFEST=' "$_pl_sync"
+    [ "$?" = 1 ]
+)
+
+# 轮换快照、停服和中断重放前都检查实际副本。旧包没有摘要，逐个比对必需文件。
+rb_check_release() (
+    rb_matches_abi "$1" || exit 1
+    if [ -f "$3/module.prop" ] || [ -f "$3/bin/hnc_pkg_abi" ]; then
+        [ -f "$1/module.prop" ] && [ "$(rb_mod_vc "$1")" = "$2" ] && cmp -s "$3/module.prop" "$1/module.prop" || exit 1
+    fi
+    if rb_legacy_release "$3" "$2" "$1"; then
+        for _rel in $(rb_required_paths "$2" "$1" "$3"); do
+            [ ! -L "$1/$_rel" ] && [ -f "$1/$_rel" ] && [ -s "$1/$_rel" ] &&
+                cmp -s "$3/$_rel" "$1/$_rel" || exit 1
+        done
+        exit 0
+    fi
+    [ ! -L "$RB_SELF_DIR/hnc_manifest.sh" ] && [ -f "$RB_SELF_DIR/hnc_manifest.sh" ] &&
+        . "$RB_SELF_DIR/hnc_manifest.sh" &&
+        [ ! -L "$3/bin/hnc_runtime.manifest" ] && [ -f "$3/bin/hnc_runtime.manifest" ] &&
+        hnc_manifest_verify "$1" && cmp -s "$3/bin/hnc_runtime.manifest" "$1/bin/hnc_runtime.manifest"
+)
+
 rb_stage_runtime() {
     _rs_src="$1"; _rs_dst="$2"
     rb_runtime_ok "$_rs_src" && mkdir "$_rs_dst" || return 1
@@ -1017,7 +1226,8 @@ rb_pack_snapshot() (
     rb_clear_snapshot "$_bak" || return 74
     _ps_src=$_hnc
     if [ "${1:-}" = refresh ]; then _ps_src=$_prev; fi
-    rb_stage_runtime "$_ps_src" "$_tmp" snapshot || return 1
+    rb_stage_runtime "$_ps_src" "$_tmp" snapshot &&
+        rb_check_release "$_tmp" "$_old" "$_ps_src" || return 1
     rb_pack_cfg_snapshot "$_hnc" "$_moddir" "${1:-}" || return $?
     if [ "${1:-}" = refresh ]; then
         # 清空规则会留下有效的空列表。曾存在的文件消失不能当作用户清空。
@@ -1128,6 +1338,7 @@ rb_restore_runtime() {
     if ! printf 'hnc-v1\n' > "$_rb_stage/owner" ||
        ! mkdir "$_rb_stage/old" ||
        ! rb_stage_runtime "$_prev" "$_rb_stage/new" ||
+       ! rb_check_release "$_rb_stage/new" "$_good" "$_prev" ||
        ! printf '%s\n' "$_bad" > "$_rb_stage/pinned" ||
        ! printf '%s\n' "$_good" > "$_rb_stage/version" ||
        ! rb_install_runtime; then
@@ -1140,7 +1351,7 @@ rb_restore_runtime() {
         rb_log "rollback: staging / configuration failed; no successful rollback recorded"
         return 1
     fi
-    if [ "$_rb_config_state" = skipped ]; then _reason="$_reason config_restore=skipped"; fi
+    _reason="$_reason config_restore=$_rb_config_state"
     if ! rb_commit_config "$_rb_stage" "$_bad" "$_good" "$_rb_config_state" ||
        ! rb_publish_runtime "$_hnc" "$_bad" "$_good" "$_reason"; then
         rb_log "rollback: restored files but pin/version publication failed; preserving previous runtime"
@@ -1157,9 +1368,10 @@ rb_do_rollback() {
     [ -n "$_good" ] || _good=unknown
     _at=$(date +%s)
 
+    rb_forget_restore_proof "$_hnc"
     if [ -f "$_d/rollback.disabled" ]; then
         rb_log "rollback: DISABLED — record only (reason=$_reason)"
-        rb_write_record "$_d" "$_bad" "$_good" "$_reason" "$_at" "recorded_only"
+        rb_write_record "$_d" "$_bad" "$_good" "$_reason" "$_at" "recorded_only" || return 1
         rb_observe_cleanup "$_d"
         return 0
     fi
@@ -1170,23 +1382,25 @@ rb_do_rollback() {
         return 0
     fi
     rb_log "rollback WARN: no .prev to restore (reason=$_reason)"
-    rb_write_record "$_d" "$_bad" "$_good" "$_reason" "$_at" "no_snapshot"
+    rb_write_record "$_d" "$_bad" "$_good" "$_reason" "$_at" "no_snapshot" || return 1
     rb_observe_cleanup "$_d"
     return 1
 }
 
 # rollback.json: from = 启动失败的新版, to = 退回到的上一版(versionCode);
 # action = rolled_back / recorded_only(rollback.disabled)/ no_snapshot。
-# 新记录覆盖旧记录时一并删掉 rollback.ack, 否则上一次的「知道了」会把
-# 这次的横幅也藏掉。
-rb_write_record() {
+# 时间、PID 和本次创建的临时文件随机后缀组成独立标识。即使同一秒同一版本
+# 再次发生回退，也不沿用上一条确认。发布前仍清掉旧标记以兼容历史后端。
+rb_write_record() (
     _d="$1"; _from="$2"; _to="$3"; _reason="$4"; _at="$5"; _action="$6"
-    rm -f "$_d/rollback.ack" 2>/dev/null || true
-    printf '{"from":"%s","to":"%s","reason":"%s","at":%s,"action":"%s"}\n' \
-        "$_from" "$_to" "$_reason" "$_at" "$_action" \
-        > "$_d/rollback.json.tmp" 2>/dev/null \
-        && rb_move "$_d/rollback.json.tmp" "$_d/rollback.json" 2>/dev/null
-}
+    umask 077
+    _tmp=$(mktemp "$_d/rollback.json.tmp.XXXXXXXXXXXX") || exit 1
+    trap 'rm -f "$_tmp"' EXIT
+    _id="$_at-$$-${_tmp##*.}"
+    printf '{"from":"%s","to":"%s","reason":"%s","at":%s,"action":"%s","record_id":"%s"}\n' \
+        "$_from" "$_to" "$_reason" "$_at" "$_action" "$_id" > "$_tmp" &&
+        rm -f "$_d/rollback.ack" && rb_move "$_tmp" "$_d/rollback.json"
+)
 
 rb_observe_cleanup() {
     _d="$1"
@@ -1196,7 +1410,9 @@ rb_observe_cleanup() {
 
 # 本机控制器仅借用同一把运行锁和快照检查，不能经此脚本
 # 的命令行进入降级准备。普通引导和观察不会整理或替换兼容副本。
-if [ "${_hnc_import_guard:-}" = 1 ] && [ "${0##*/}" = hnc_control.sh ]; then return 0; fi
+if [ "${_hnc_import_guard:-}" = 1 ]; then
+    case "${0##*/}" in hnc_control.sh|hnc_runtime_sync.sh) return 0 ;; esac
+fi
 
 case "${1:-}" in
     recover-pending) [ "$#" -eq 3 ] || exit 4; rb_recover_pending "$2" "$3"; exit $? ;;

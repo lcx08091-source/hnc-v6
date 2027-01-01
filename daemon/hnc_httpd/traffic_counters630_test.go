@@ -117,7 +117,7 @@ func TestRateUsageColdStart630(t *testing.T) {
 			t.Fatalf("第 %d 帧可用性异常 %+v", i, d)
 		}
 		if d.hasCnt {
-			u.addObserved(d, "day", "month", 0, 0, now.Unix())
+			u.addObserved(d, "day", "month", time.Unix(0, 0), 0, now.Unix())
 		}
 		if i < 3 && (s.rates[mac] != (rateOut{}) || u.MonthBytes != 0) {
 			t.Fatalf("恢复时重复统计 %+v %+v", s.rates[mac], u)
@@ -142,7 +142,7 @@ func TestRateInvalidTime630(t *testing.T) {
 		if !ok || !d.hasCnt || d.rx != int64(rx) {
 			t.Fatalf("计数读取失败 %+v", d)
 		}
-		u.addObserved(d, "day", "month", 0, 0, now.Unix())
+		u.addObserved(d, "day", "month", time.Unix(0, 0), 0, now.Unix())
 	}
 	frame("", 500)
 	frame(`"last_seen":null,`, 900)

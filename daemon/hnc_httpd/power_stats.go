@@ -25,6 +25,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -34,6 +35,7 @@ import (
 	"time"
 
 	"hnc.io/dpid/procfind" // v5.26 T3: 进程检测唯一权威
+	"hnc.io/dpid/shm"
 )
 
 const (
@@ -71,6 +73,7 @@ type powerProcSample struct {
 type powerSample struct {
 	At      time.Time // 含单调时钟
 	Wall    int64
+	BootNS  int64 // 含深睡的开机时长，和 CPU 计量窗口的 /proc/uptime 同源
 	UptimeS float64
 	Level   string
 	Procs   map[string]powerProcSample
@@ -81,6 +84,7 @@ type powerFS struct {
 	ReadFile func(string) ([]byte, error)
 	ReadDir  func(string) ([]string, error)
 	SelfPID  int
+	BootNS   func() int64
 }
 
 func osPowerFS() powerFS {
@@ -98,6 +102,7 @@ func osPowerFS() powerFS {
 			return out, nil
 		},
 		SelfPID: os.Getpid(),
+		BootNS:  shm.MonotonicNs,
 	}
 }
 
@@ -191,10 +196,23 @@ func validScheduleDelta(prev, cur powerProcSample) bool {
 	return true
 }
 
+// 墙钟跳变只影响样本时间戳。两次采样的间隔按含深睡的经过时间计算。
+func (fs powerFS) age(now time.Time, sample powerSample) time.Duration {
+	if sample.BootNS > 0 && fs.BootNS != nil {
+		if ns := fs.BootNS(); ns >= sample.BootNS {
+			return time.Duration(ns - sample.BootNS)
+		}
+	}
+	return now.Sub(sample.At)
+}
+
 // takePowerSample 采一次(纯 I/O, 无全局状态)
 func takePowerSample(fs powerFS, hncDir string, now time.Time, level string) powerSample {
-	tab := fs.procTable()
 	smp := powerSample{At: now, Wall: now.Unix(), Level: level, Procs: map[string]powerProcSample{}}
+	if fs.BootNS != nil {
+		smp.BootNS = fs.BootNS()
+	}
+	tab := fs.procTable()
 	if f := strings.Fields(fs.readTrim("/proc/uptime")); len(f) > 0 {
 		smp.UptimeS, _ = strconv.ParseFloat(f[0], 64)
 	}
@@ -236,7 +254,11 @@ func takePowerSample(fs powerFS, hncDir string, now time.Time, level string) pow
 // Android 的单调时钟可能跳过深度休眠。按 /proc/uptime 计算整段耗时，避免夸大息屏负载。
 func sampleElapsed(prev, cur powerSample) time.Duration {
 	if prev.UptimeS > 0 && cur.UptimeS > 0 {
-		return time.Duration((cur.UptimeS - prev.UptimeS) * float64(time.Second))
+		// /proc/uptime 精确到百分之一秒。先还原整数再相减，避免整分钟被截短。
+		return time.Duration(math.Round(cur.UptimeS*100)-math.Round(prev.UptimeS*100)) * (time.Second / 100)
+	}
+	if prev.BootNS > 0 && cur.BootNS > prev.BootNS {
+		return time.Duration(cur.BootNS - prev.BootNS)
 	}
 	return cur.At.Sub(prev.At)
 }
@@ -494,6 +516,9 @@ func readPowerTotals(m map[string]any, now time.Time) (powerTotal, string) {
 	if m == nil {
 		return t, "power_stats_missing"
 	}
+	if m["reason_code"] == "power_stats_read_failed" {
+		return t, "power_stats_read_failed"
+	}
 	total, _ := m["total"].(map[string]any)
 	at, okAt := toInt64(m["sampled_at"])
 	n, okCount := toInt64(m["samples"])
@@ -513,10 +538,11 @@ func readPowerTotals(m map[string]any, now time.Time) (powerTotal, string) {
 }
 
 var powerIssueText = map[string]string{
-	"power_stats_missing": "暂无后台负载样本",
-	"power_stats_invalid": "后台负载样本字段异常或时间无效",
-	"power_stats_stale":   "后台负载样本已过期",
-	"power_stats_pending": "有效样本不足，等待下一次后台负载采样",
+	"power_stats_read_failed": "无法读取采样进程的负载数据",
+	"power_stats_missing":     "暂无后台负载样本",
+	"power_stats_invalid":     "后台负载样本字段异常或时间无效",
+	"power_stats_stale":       "后台负载样本已过期",
+	"power_stats_pending":     "有效样本不足，等待下一次后台负载采样",
 }
 
 // ─── 采样器 + API ─────────────────────────────────────────────────
@@ -531,8 +557,14 @@ var powerSt struct {
 func (s *server) powerSampleNow(now time.Time, minGap time.Duration) bool {
 	powerSt.mu.Lock()
 	defer powerSt.mu.Unlock()
-	if n := len(powerSt.ring); n > 0 && now.Sub(powerSt.ring[n-1].At) < minGap {
-		return false
+	if n := len(powerSt.ring); n > 0 {
+		last := powerSt.ring[n-1]
+		// 合并十秒内的重复请求。校时后旧时间戳已失效时允许手动补采，
+		// 但不能让等待锁的旧请求抢在新样本后面倒写。
+		invalid := last.Wall > now.Unix() || now.Unix()-last.Wall > int64(powerSampleMaxAge/time.Second)
+		if now.Before(last.At) || (powerSt.fs.age(now, last) < minGap && !(minGap == powerMinOnDemand && invalid)) {
+			return false
+		}
 	}
 	if powerSt.fs.ReadFile == nil {
 		powerSt.fs = osPowerFS()
@@ -554,16 +586,33 @@ func (s *server) powerSampleNow(now time.Time, minGap time.Duration) bool {
 func (s *server) powerReport(now time.Time) map[string]interface{} {
 	powerSt.mu.Lock()
 	ring := append([]powerSample(nil), powerSt.ring...)
+	var age time.Duration
+	if len(ring) > 0 {
+		age = powerSt.fs.age(now, ring[len(ring)-1])
+	}
 	levels := powerLevelViews(powerSt.levels)
 	powerSt.mu.Unlock()
 	a := activityNow()
 	f := s.appUsageFlags()
 	procs, tot := powerProcViews(ring)
+	// 读取失败也要遵守限频，不能用失败时间替换最近一次有效观测时间。
 	var sampledAt int64
+	issue := "power_stats_missing"
 	if len(ring) > 0 {
-		sampledAt = ring[len(ring)-1].Wall
+		last := ring[len(ring)-1]
+		for i := len(ring) - 1; i >= 0; i-- {
+			if _, ok := ring[i].Procs["hnc_httpd"]; ok {
+				sampledAt = ring[i].Wall
+				break
+			}
+		}
+		issue = powerSampleIssue(now, sampledAt, int64(len(ring)), tot.CPUAvailable)
+		if _, ok := last.Procs["hnc_httpd"]; !ok {
+			issue = "power_stats_read_failed"
+		} else if age > powerSampleMaxAge {
+			issue = "power_stats_stale"
+		}
 	}
-	issue := powerSampleIssue(now, sampledAt, int64(len(ring)), tot.CPUAvailable)
 	tips := []string{powerIssueText[issue]}
 	if issue == "" {
 		tips = powerTips(a, procs, tot, f)
@@ -597,13 +646,13 @@ func (s *server) powerReport(now time.Time) map[string]interface{} {
 	}
 }
 
-func (s *server) writePowerStats(now time.Time) {
-	b, err := json.Marshal(s.powerReport(now))
+func (s *server) writePowerStats(report map[string]any) error {
+	b, err := json.Marshal(report)
 	if err != nil {
-		return
+		return err
 	}
 	p := filepath.Join(s.hncDir, "run", "power_stats.json")
-	_ = writeFileAtomic(p, b)
+	return writeFileAtomic(p, b)
 }
 
 // 所有等待都锚定在最近一次实际采样。广播也可能只是屏幕、仿真或
@@ -620,7 +669,7 @@ func powerSampleWait() (wait, gap time.Duration) {
 	if last.Level != activityNow().computeLevel() {
 		gap = powerMinOnChange
 	}
-	return time.Until(last.At.Add(gap)), gap
+	return gap - powerSt.fs.age(time.Now(), last), gap
 }
 
 // PowerSamplerLoop 每 5 分钟采样; 活动档位变化时(间隔 ≥60s)也采, 让 by_level 分得清。
@@ -646,7 +695,7 @@ func (s *server) PowerSamplerLoop(stop <-chan struct{}) {
 		}
 		now := time.Now()
 		if s.powerSampleNow(now, minGap) {
-			s.writePowerStats(now)
+			_ = s.writePowerStats(s.powerReport(now))
 			powerRecord("power_sampler", powerSampleEvery, "固定(档位变化时加采)", now)
 		}
 	}
@@ -658,13 +707,17 @@ func (s *server) apiPower(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "GET only"})
 		return
 	}
-	now := time.Now()
-	if r.URL.Query().Get("refresh") == "1" {
-		if s.powerSampleNow(now, powerMinOnDemand) {
-			s.writePowerStats(now)
-		}
+	refresh := r.URL.Query().Get("refresh") == "1"
+	attempted := refresh && s.powerSampleNow(time.Now(), powerMinOnDemand)
+	report := s.powerReport(time.Now())
+	if attempted {
+		report["persisted"] = s.writePowerStats(report) == nil
 	}
-	writeJSON(w, http.StatusOK, s.powerReport(now))
+	if refresh {
+		issue := report["reason_code"]
+		report["refreshed"] = attempted && (issue == "" || issue == "power_stats_pending")
+	}
+	writeJSON(w, http.StatusOK, report)
 }
 
 // ─── 自检 ─────────────────────────────────────────────────────────

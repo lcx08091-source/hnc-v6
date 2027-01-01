@@ -802,10 +802,8 @@ func (a *SelfAttribAggregator) RunSamplerNotify(ctx context.Context, isEnabled f
 			continue
 		}
 		if a.jsonlDir != "" {
-			if day := time.Now().Format("20060102"); day != lastTrimDay {
-				if info, err := os.Lstat(a.jsonlDir); err == nil && info.IsDir() {
-					trimDailyFiles(a.jsonlDir, "self_attrib.", SelfAttribRetainDays, time.Now())
-				}
+			now := time.Now()
+			if day := now.Format("20060102"); day != lastTrimDay && trimDailyFiles(a.jsonlDir, "self_attrib.", SelfAttribRetainDays, now) {
 				lastTrimDay = day
 			}
 		}
@@ -1478,23 +1476,6 @@ func loadPackagesList(path string) (map[int]string, map[string]struct{}, error) 
 	return m, sys, nil
 }
 
-// loadPkgUIDsFromList parses /data/system/packages.list, the authoritative
-// root-readable package↔uid table.
-func loadPkgUIDsFromList() (map[int]string, error) {
-	m, _, err := loadPackagesList(packagesListPath)
-	return m, err
-}
-
-// loadPkgUIDs prefers /data/system/packages.list and falls back to
-// `pm list packages -U` only when packages.list is unreadable or empty.
-func loadPkgUIDs() (map[int]string, error) {
-	if m, lerr := loadPkgUIDsFromList(); lerr == nil && len(m) > 0 {
-		return m, nil
-	}
-	return loadPkgUIDsViaPM()
-}
-
-func loadPkgUIDsViaPM() (map[int]string, error) { return loadPkgUIDsViaPMContext(context.Background()) }
 func loadPkgUIDsViaPMContext(ctx context.Context) (map[int]string, error) {
 	cmd, cancel := pmCommandContext(ctx, pmTimeout, "pm", "list", "packages", "-U")
 	defer cancel()

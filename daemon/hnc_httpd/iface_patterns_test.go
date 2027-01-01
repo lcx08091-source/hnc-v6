@@ -13,6 +13,9 @@ func TestIfacePatternsMatchShell(t *testing.T) {
 		t.Skipf("bin/hnc_iface.sh not reachable: %v", err)
 	}
 	want := map[string]string{
+		"HNC_IGNORE_IFACE_ERE":   hncIgnoreIfaceERE,
+		"HNC_P2P_IFACE_ERE":      hncP2PIfaceERE,
+		"HNC_ETH_IFACE_ERE":      liveEthernetRE.String(),
 		"HNC_CELL_IFACE_ERE":     hncCellIfaceERE,
 		"HNC_AP_IFACE_ERE":       hncAPIfaceERE,
 		"HNC_AP_MAYBE_IFACE_ERE": hncAPMaybeIfaceERE,
@@ -36,7 +39,7 @@ func TestIfacePatternsMatchShell(t *testing.T) {
 func TestIfacePatternClassification(t *testing.T) {
 	cell := []string{"rmnet_data0", "rmnet_data11", "rmnet0", "rmnet7", "ccmni0", "ccmni2",
 		"seth_lte0", "seth_w0", "sipa_eth0", "gti0", "gti1", "wwan0"}
-	notCell := []string{"v4-rmnet_data0", "r_rmnet_data0", "rmnet_ipa0", "rmnet_mhi0", "rmnet_usb0",
+	notCell := []string{"v4-rmnet_data0", "v4-ccmni1", "ip6tnl0", "r_rmnet_data0", "rmnet_ipa0", "rmnet_mhi0", "rmnet_usb0",
 		"wlan0", "wlan2", "ap0", "rndis0", "ifb0", "dummy0", "ccmni", "rmnet_data", "gti"}
 	for _, n := range cell {
 		if !isCellIface(n) {
@@ -48,8 +51,8 @@ func TestIfacePatternClassification(t *testing.T) {
 			t.Errorf("%s should NOT be cell", n)
 		}
 	}
-	vpn := []string{"tun0", "tap0", "ppp0", "wg0", "ipsec0", "xfrm0", "tailscale0", "tailscale", "utun", "utun2", "sing_tun", "sing_tun0", "Meta"}
-	notVPN := []string{"wlan0", "wlan2", "rmnet_data0", "Meta0", "metax"}
+	vpn := []string{"tun0", "tun2", "tap0", "tap1", "ppp0", "wg0", "wg3", "ipsec0", "xfrm0", "tailscale0", "tailscale", "utun", "utun0", "utun2", "sing_tun", "sing_tun0", "Meta"}
+	notVPN := []string{"ccmni0", "ccmni1", "eth0", "wlan0", "wlan2", "rmnet_data0", "Meta0", "metax"}
 	for _, n := range vpn {
 		if !isVPNIface(n) {
 			t.Errorf("%s should be VPN", n)
@@ -72,7 +75,7 @@ func TestIfacePatternClassification(t *testing.T) {
 			t.Errorf("%s should NOT be AP name", n)
 		}
 	}
-	if !hncUSBTetherRE.MatchString("rndis0") || !hncUSBTetherRE.MatchString("ncm0") || !hncBTTetherRE.MatchString("bt-pan") {
+	if !hncUSBTetherRE.MatchString("rndis0") || !hncUSBTetherRE.MatchString("ncm0") || !hncBTTetherRE.MatchString("bt-pan") || !hncBTTetherRE.MatchString("bnep0") {
 		t.Error("usb/bt tether patterns")
 	}
 	// phone_usage 分类: 新增的 SoC 名字归蜂窝, 热点口未知时 ap_br_* 按热点兜底

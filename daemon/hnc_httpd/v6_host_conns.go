@@ -1047,16 +1047,6 @@ func isScalpelSockENOENT(err error) bool {
 	return errors.Is(err, errScalpelSockENOENT) || errors.Is(err, syscall.ENOENT)
 }
 
-func isScalpelBenignSockDestroyErr(err error) bool {
-	if err == nil || isScalpelSockENOENT(err) {
-		return true
-	}
-	return errors.Is(err, syscall.EOPNOTSUPP) ||
-		errors.Is(err, syscall.EAFNOSUPPORT) ||
-		errors.Is(err, syscall.EPROTONOSUPPORT) ||
-		errors.Is(err, syscall.EINVAL)
-}
-
 func defaultScalpelHostSockDestroy(tuple ScalpelTuple, seq uint32) error {
 	norm, _, isV6, err := validateScalpelTuple(tuple)
 	if err != nil {
@@ -1621,7 +1611,7 @@ func scalpelHotspotOnlineState(s *server) (hotspotActive bool, onlineCount int, 
 		devMap, _, _ := s.jsonCache.readDeviceListing(filepath.Join(s.hncDir, "data", "devices.json"), nowUnix)
 		shmRes := s.readDpiShmSnapshotReadonly(now)
 		var shmOnline map[string]bool
-		devMap, shmOnline = s.mergeLiveObservationsReadonly(devMap, shmRes, now)
+		devMap, shmOnline, _ = s.mergeLiveObservationsReadonly(devMap, shmRes, now, readLiveHotspotState(s.hncDir))
 		for mac, raw := range devMap {
 			dm, _ := raw.(map[string]any)
 			if dm == nil {
@@ -1862,9 +1852,69 @@ type scalpelDualFlowSnapshot struct {
 	HostList     []scalpelClassifiedFlow
 }
 
+// 真实连接只在这里换算速率。反向显示时同时交换端点和收发计量，
+// 仍用原始 conntrack 键读取速率。套接字的展示键另按本机方向确定。
+func (ct *ctSnapshot) scalpelFlow(i int, reversed bool) scalpelClassifiedFlow {
+	e := &ct.entries[i]
+	key := e.key()
+	f := scalpelClassifiedFlow{
+		FlowKey:   key,
+		Proto:     e.Proto,
+		SrcIP:     e.Src,
+		Sport:     e.Sport,
+		DstIP:     e.Dst,
+		Dport:     e.Dport,
+		IsV6:      e.Family == "ipv6",
+		State:     e.State,
+		TTL:       e.TTL,
+		UID:       -1,
+		UpBytes:   e.UpB,
+		DownBytes: e.DnB,
+		UpBps:     ct.upBps[key] / 8, // conntrack 存 bit/s，连接行返回 B/s
+		DownBps:   ct.dnBps[key] / 8,
+		Unreplied: e.Unrepl,
+	}
+	if reversed {
+		f.SrcIP, f.DstIP = f.DstIP, f.SrcIP
+		f.Sport, f.Dport = f.Dport, f.Sport
+		f.UpBytes, f.DownBytes = f.DownBytes, f.UpBytes
+		f.UpBps, f.DownBps = f.DownBps, f.UpBps
+	}
+	return f
+}
+
+func (f *scalpelClassifiedFlow) frozenUntil(rules []ScalpelActiveRule) int64 {
+	mac := canonMAC(f.MAC)
+	for _, r := range rules {
+		if r.Mode != "freeze_15m" || r.Tuple.DstIP != f.DstIP || r.Tuple.Dport != f.Dport || r.Tuple.Proto != f.Proto {
+			continue
+		}
+		if f.Scope == scalpelHostScopeHost {
+			if f.UID >= 0 && (r.UID == f.UID || scalpelSameOrPairedHostUID(r.UID, f.UID)) {
+				return r.ExpiresUnix
+			}
+		} else if (mac != "" && canonMAC(r.ClientMAC) == mac) || r.Tuple.SrcIP == f.SrcIP {
+			return r.ExpiresUnix
+		}
+	}
+	return 0
+}
+
 // scalpelCollectDualDomainFlows 执行四路内存 JOIN (/proc/net/* + conntrack + DPI 域名/应用表 + ip_owner)
 // 并将连接严格正交拆分为 hotspot 与 host 两个集合。
 func scalpelCollectDualDomainFlows(s *server, activeHotspotRules, activeHostRules []ScalpelActiveRule) scalpelDualFlowSnapshot {
+	return collectFlowsWithDirectory(s, activeHotspotRules, activeHostRules, liveFlowDirectory{})
+}
+
+// /api/live 已核实多口名册，汇总连接数不再探测另一轮拓扑。
+type liveFlowDirectory struct {
+	active    bool
+	online    int
+	iface, ip string
+	owners    map[string]string
+}
+
+func collectFlowsWithDirectory(s *server, activeHotspotRules, activeHostRules []ScalpelActiveRule, directory liveFlowDirectory) scalpelDualFlowSnapshot {
 	var out scalpelDualFlowSnapshot
 	if s == nil {
 		return out
@@ -1873,11 +1923,14 @@ func scalpelCollectDualDomainFlows(s *server, activeHotspotRules, activeHostRule
 	ctSnap := conntrackSnapshot()
 	procSnap := hostConnReadProcSnapshot()
 	out.observation = scalpelObserveSources(ctSnap, procSnap)
-	out.Readable = out.observation.hotspot || out.observation.host
 
-	hotspotActive, onlineCount, hsIface, hsIP := scalpelHotspotOnlineState(s)
-	ifSnap := hostConnLocalIfaceSnapshot(hsIface)
-	nameByMAC, macByIP := scalpelBuildDeviceDirectory(s)
+	var nameByMAC map[string]string
+	if directory.owners == nil {
+		directory.active, directory.online, directory.iface, directory.ip = scalpelHotspotOnlineState(s)
+		nameByMAC, directory.owners = scalpelBuildDeviceDirectory(s)
+	}
+	hotspotActive, onlineCount, hsIP, macByIP := directory.active, directory.online, directory.ip, directory.owners
+	ifSnap := hostConnLocalIfaceSnapshot(directory.iface)
 	v6PfxOwners := scalpelBuildTetherV6PrefixOwners(macByIP, hsIP, ifSnap, procSnap)
 	names, apps := s.currentAppEvidence()
 	fpSt, now := fpForCurrentSession(s.hncDir), time.Now()
@@ -1887,186 +1940,115 @@ func scalpelCollectDualDomainFlows(s *server, activeHotspotRules, activeHostRule
 		return scalpelIsSelfLocalAddr(ip, hsIP, ifSnap, procSnap)
 	}
 
-	frozenHotspot := func(mac, src, dst string, dport int, proto string) int64 {
-		cMac := canonMAC(mac)
-		for _, r := range activeHotspotRules {
-			if r.Mode != "freeze_15m" || r.Tuple.DstIP != dst || r.Tuple.Dport != dport || r.Tuple.Proto != proto {
-				continue
-			}
-			rMac := canonMAC(r.ClientMAC)
-			if (rMac != "" && cMac != "" && rMac == cMac) || r.Tuple.SrcIP == src {
-				return r.ExpiresUnix
-			}
-		}
-		return 0
-	}
-
-	frozenHost := func(uid int, dst string, dport int, proto string) int64 {
-		for _, r := range activeHostRules {
-			if r.Mode != "freeze_15m" || r.Tuple.DstIP != dst || r.Tuple.Dport != dport || r.Tuple.Proto != proto {
-				continue
-			}
-			if uid >= 0 && (r.UID == uid || scalpelSameOrPairedHostUID(r.UID, uid)) {
-				return r.ExpiresUnix
-			}
-		}
-		return 0
-	}
-
-	enrichTarget := func(flowKey, proto, dstIP string, dport int, clientMAC, clientIP string) (domain, domainSrc, appID, appName, appSrc string, appConf float64, ja4, company string, ownerJSON map[string]interface{}, isSDK bool) {
-		apps, names := dpiFlowEvidence(clientMAC, clientIP, dstIP, apps, names)
-		if nm, ok := names[dstIP]; ok {
-			domain = nm.Name
-			domainSrc = nm.Src
-			appID = nm.App
-			appName = nm.AppName
+	enrichTarget := func(f *scalpelClassifiedFlow, clientMAC, clientIP string) {
+		apps, names := dpiFlowEvidence(clientMAC, clientIP, f.DstIP, apps, names)
+		if nm, ok := names[f.DstIP]; ok {
+			f.Domain, f.DomainSrc = nm.Name, nm.Src
+			f.AppID, f.AppName = nm.App, nm.AppName
 		}
 		if fpSt != nil {
-			if fa, ok := fpSt.attribute(flowKey, apps, names, now, clientMAC); ok {
-				appID = fa.App.ID
-				appName = fa.App.Name
-				appSrc = fa.Src
-				appConf = fa.Conf
-				ja4 = fa.JA4
-				isSDK = appTier(fa.App.Category) == tierHidden
+			if fa, ok := fpSt.attribute(f.FlowKey, apps, names, now, clientMAC); ok {
+				f.AppID, f.AppName = fa.App.ID, fa.App.Name
+				f.AppSrc, f.AppConf = fa.Src, fa.Conf
+				f.JA4 = fa.JA4
+				f.IsSDK = appTier(fa.App.Category) == tierHidden
 			} else if fa.JA4 != "" {
-				ja4 = fa.JA4
+				f.JA4 = fa.JA4
 			}
 		}
-		if appName == "" {
-			if ap, ok := apps[dstIP]; ok {
-				appID = ap.ID
-				appName = ap.Name
-				if appSrc == "" {
-					appSrc = "rule"
+		if f.AppName == "" {
+			if ap, ok := apps[f.DstIP]; ok {
+				f.AppID, f.AppName = ap.ID, ap.Name
+				if f.AppSrc == "" {
+					f.AppSrc = "rule"
 				}
-				isSDK = appTier(ap.Category) == tierHidden
+				f.IsSDK = appTier(ap.Category) == tierHidden
 			}
 		}
-		if !isPrivateIP(dstIP) {
-			if org, ok := ipOwnerLookup(dstIP); ok {
-				company = org.Name
-				ownerJSON = org.JSON()
-				if appName == "" && org.Kind == ipOwnerKindApp {
-					appName = org.AppName()
+		if !isPrivateIP(f.DstIP) {
+			if org, ok := ipOwnerLookup(f.DstIP); ok {
+				f.Company, f.OwnerJSON = org.Name, org.JSON()
+				if f.AppName == "" && org.Kind == ipOwnerKindApp {
+					f.AppName = org.AppName()
 				}
 			}
 		}
-		if appName == "" {
-			appName = wellKnownSvc(proto, dport)
+		if f.AppName == "" {
+			f.AppName = wellKnownSvc(f.Proto, f.Dport)
 		}
-		return
+		f.TrafficType, f.TrafficConf, _ = liveFlows.lookup(f.FlowKey, clientMAC)
 	}
 
-	appendHotspotEntry := func(ent ctEntry, clientMAC, clientIP, remoteIP string, sport, dport int, reversed bool) {
-		if !s.simOn() && strings.HasPrefix(strings.ToLower(clientMAC), simMACPrefix) {
+	appendHotspot := func(i int, mac string, reversed bool) {
+		if !s.simOn() && strings.HasPrefix(strings.ToLower(mac), simMACPrefix) {
 			return
 		}
-		upB, dnB := ent.UpB, ent.DnB
-		k := ent.key()
-		var upBps, dnBps float64
-		if ctSnap != nil {
-			// ctSnap 内部存 bits/s (供 liveAppMinBps 使用), 对外连接行统一 / 8 输出 bytes/s
-			upBps, dnBps = ctSnap.upBps[k]/8, ctSnap.dnBps[k]/8
-		}
-		if reversed {
-			upB, dnB = ent.DnB, ent.UpB
-			upBps, dnBps = dnBps, upBps
-		}
-		devName := ""
-		if clientMAC != "" {
-			devName = nameByMAC[clientMAC]
-			if devName == "" {
-				devName = clientMAC
-			}
+		f := ctSnap.scalpelFlow(i, reversed)
+		f.Scope, f.MAC = scalpelHostScopeHotspot, mac
+		if mac == "" {
+			f.DeviceName = f.SrcIP
+		} else if name := nameByMAC[mac]; name != "" {
+			f.DeviceName = name
 		} else {
-			devName = clientIP
+			f.DeviceName = mac
 		}
-		domain, domainSrc, appID, appName, appSrc, appConf, ja4, company, ownerJSON, isSDK := enrichTarget(k, ent.Proto, remoteIP, dport, clientMAC, clientIP)
-		tt, tconf, _ := liveFlows.lookup(k, clientMAC)
-
-		out.HotspotList = append(out.HotspotList, scalpelClassifiedFlow{
-			Scope:       scalpelHostScopeHotspot,
-			FlowKey:     k,
-			Proto:       ent.Proto,
-			SrcIP:       clientIP,
-			Sport:       sport,
-			DstIP:       remoteIP,
-			Dport:       dport,
-			IsV6:        ent.Family == "ipv6",
-			State:       ent.State,
-			TTL:         ent.TTL,
-			MAC:         clientMAC,
-			DeviceName:  devName,
-			UID:         -1,
-			Company:     company,
-			OwnerJSON:   ownerJSON,
-			Domain:      domain,
-			DomainSrc:   domainSrc,
-			AppID:       appID,
-			AppName:     appName,
-			AppSrc:      appSrc,
-			AppConf:     appConf,
-			JA4:         ja4,
-			IsSDK:       isSDK,
-			UpBytes:     upB,
-			DownBytes:   dnB,
-			UpBps:       upBps,
-			DownBps:     dnBps,
-			Unreplied:   ent.Unrepl,
-			TrafficType: tt,
-			TrafficConf: tconf,
-			FrozenUntil: frozenHotspot(clientMAC, clientIP, remoteIP, dport, ent.Proto),
-		})
+		enrichTarget(&f, mac, f.SrcIP)
+		f.FrozenUntil = f.frozenUntil(activeHotspotRules)
+		out.HotspotList = append(out.HotspotList, f)
 	}
 
-	// 为 conntrack 建立五元组索引供 /proc/net 本机 socket 双向 JOIN 字节与速率
-	type ctIndexed struct {
-		idx int
-		ent ctEntry
+	appendHost := func(f scalpelClassifiedFlow, sk *hostConnSockEntry) {
+		f.Scope = scalpelHostScopeHost
+		if sk != nil {
+			f.Proto = sk.Proto
+			f.SrcIP, f.Sport = sk.SrcIP, sk.Sport
+			f.DstIP, f.Dport = sk.DstIP, sk.Dport
+			f.UID, f.IsV6 = sk.UID, sk.IsV6
+			f.Inode, f.TxQueue, f.RxQueue = sk.Inode, sk.TxQueue, sk.RxQueue
+			if sk.State != "" {
+				f.State = sk.State
+			}
+		}
+		id := scalpelResolveHostUID(s.hncDir, f.UID)
+		f.HostAppName, f.DeviceName = id.AppName, id.AppName
+		f.Package, f.IsSystem = id.Package, id.IsSystem
+		f.CleartextRisk = scalpelDetectCleartextRiskForTarget(f.Proto, f.DstIP, f.Dport, f.UID)
+		enrichTarget(&f, selfDPIClient, "")
+		// 缺少套接字时，不能用“本机连接”补目标应用名。
+		if sk != nil {
+			if f.AppName == "" {
+				f.AppName = id.AppName
+			}
+			f.FrozenUntil = f.frozenUntil(activeHostRules)
+		}
+		out.HostList = append(out.HostList, f)
 	}
+
+	// 已知热点和被排除的行不进入本机匹配。索引只存原表行号，
+	// 同键仍取最后一行，未匹配行仍按 conntrack 原顺序处理。
 	var ctEntries []ctEntry
 	if ctSnap != nil && ctSnap.readable {
 		ctEntries = ctSnap.entries
 	}
-	ctByKey := make(map[string]ctIndexed, len(ctEntries))
-	ctByRev := make(map[string]ctIndexed, len(ctEntries))
-	usedCT := make([]bool, len(ctEntries))
-
+	byKey := make(map[string]int, len(ctEntries))
+	pending := make([]bool, len(ctEntries))
 	for i, ent := range ctEntries {
 		if ent.Proto != "tcp" && ent.Proto != "udp" {
-			usedCT[i] = true
 			continue
 		}
-		k := ent.key()
-		ctByKey[k] = ctIndexed{idx: i, ent: ent}
-		rk := ent.Proto + "|" + ent.Dst + "|" + strconv.Itoa(ent.Dport) + "|" + ent.Src + "|" + strconv.Itoa(ent.Sport)
-		ctByRev[rk] = ctIndexed{idx: i, ent: ent}
-	}
-
-	// Step A: 分类所有命中下游热点客户端 IP/MAC 的连接 (scope == "hotspot")
-	for i, ent := range ctEntries {
-		if usedCT[i] {
-			continue
-		}
-		srcAddr, errS := netip.ParseAddr(ent.Src)
-		dstAddr, errD := netip.ParseAddr(ent.Dst)
-		if errS == nil && srcAddr.Unmap().IsLoopback() {
-			usedCT[i] = true
-			continue
-		}
-		if errD == nil && dstAddr.Unmap().IsLoopback() {
-			usedCT[i] = true
-			continue
-		}
-
 		macSrc := macByIP[ent.Src]
 		macDst := macByIP[ent.Dst]
 		if macSrc == "" && macDst == "" {
+			byKey[ent.key()] = i
+			pending[i] = true
 			continue
 		}
-		usedCT[i] = true
 
+		srcAddr, errS := netip.ParseAddr(ent.Src)
+		dstAddr, errD := netip.ParseAddr(ent.Dst)
+		if (errS == nil && srcAddr.Unmap().IsLoopback()) || (errD == nil && dstAddr.Unmap().IsLoopback()) {
+			continue
+		}
 		// 排除下游设备发往手机网关本机的 :53/:67/:68/:8443/:8444/:8080 管理与基础服务流
 		if macSrc != "" && (isGatewayAddr(ent.Dst) || isPrivateIP(ent.Dst)) && scalpelIsGatewayLocalServicePort(ent.Dport) {
 			continue
@@ -2076,15 +2058,22 @@ func scalpelCollectDualDomainFlows(s *server, activeHotspotRules, activeHostRule
 		}
 
 		if macSrc != "" {
-			appendHotspotEntry(ent, macSrc, ent.Src, ent.Dst, ent.Sport, ent.Dport, false)
+			appendHotspot(i, macSrc, false)
 		} else {
-			appendHotspotEntry(ent, macDst, ent.Dst, ent.Src, ent.Dport, ent.Sport, true)
+			appendHotspot(i, macDst, true)
 		}
 	}
 
-	// Step B: 四路内存 JOIN 构建手机本机连接 (scope == "host")
-	// B1) 遍历 /proc/net/{tcp,tcp6,udp,udp6} 本机活跃外联 socket 并关联 conntrack 字节/速率
-	if procSnap != nil && len(procSnap.list) > 0 {
+	// 先按热点网段判断。只有单独命中已知 IPv6 前缀时，才可能推回唯一的 MAC。
+	matchTether := func(ip string, addr netip.Addr) (bool, string) {
+		if scalpelIsLikelyUnregisteredTetherClient(ip, hsIP, ifSnap) {
+			return true, ""
+		}
+		return scalpelMatchExplicitTetherV6Prefix(addr, ifSnap, v6PfxOwners)
+	}
+
+	// 遍历 /proc/net/{tcp,tcp6,udp,udp6} 本机活跃外联 socket 并关联 conntrack 字节/速率
+	if procSnap != nil {
 		for _, sk := range procSnap.list {
 			// 排除手机网关被动响应下游热点客户端的反向服务端 socket
 			if macByIP[sk.SrcIP] != "" || macByIP[sk.DstIP] != "" {
@@ -2093,105 +2082,33 @@ func scalpelCollectDualDomainFlows(s *server, activeHotspotRules, activeHostRule
 			if scalpelIsGatewayLocalServicePort(sk.Sport) && isPrivateIP(sk.DstIP) {
 				continue
 			}
-			if scalpelIsLikelyUnregisteredTetherClient(sk.DstIP, hsIP, ifSnap) {
-				continue
-			}
 			if dstA, err := netip.ParseAddr(sk.DstIP); err == nil {
-				if matched, _ := scalpelMatchExplicitTetherV6Prefix(dstA.Unmap(), ifSnap, v6PfxOwners); matched {
+				if matched, _ := matchTether(sk.DstIP, dstA.Unmap()); matched {
 					continue
 				}
 			}
 
-			k := sk.key()
-			var (
-				upB, dnB     uint64
-				upBps, dnBps float64
-				ttl          int
-				state        = sk.State
-				unreplied    bool
-			)
-			if hit, ok := ctByKey[k]; ok {
-				usedCT[hit.idx] = true
-				upB, dnB = hit.ent.UpB, hit.ent.DnB
-				if ctSnap != nil {
-					hk := hit.ent.key()
-					upBps, dnBps = ctSnap.upBps[hk]/8, ctSnap.dnBps[hk]/8
-				}
-				ttl = hit.ent.TTL
-				if state == "" {
-					state = hit.ent.State
-				}
-				unreplied = hit.ent.Unrepl
-			} else if revHit, ok := ctByRev[k]; ok {
-				usedCT[revHit.idx] = true
-				upB, dnB = revHit.ent.DnB, revHit.ent.UpB
-				if ctSnap != nil {
-					rk := revHit.ent.key()
-					upBps, dnBps = ctSnap.dnBps[rk]/8, ctSnap.upBps[rk]/8
-				}
-				ttl = revHit.ent.TTL
-				if state == "" {
-					state = revHit.ent.State
-				}
-				unreplied = revHit.ent.Unrepl
+			// 正向优先。匹配后只退出兜底分流，不能改写共享快照。
+			key := sk.key()
+			i, matched := byKey[key]
+			reversed := !matched
+			if reversed {
+				i, matched = byKey[sk.reverseKey()]
 			}
-
-			id := scalpelResolveHostUID(s.hncDir, sk.UID)
-			risk := scalpelDetectCleartextRiskForTarget(sk.Proto, sk.DstIP, sk.Dport, sk.UID)
-			domain, domainSrc, appID, appName, appSrc, appConf, ja4, company, ownerJSON, isSDK := enrichTarget(k, sk.Proto, sk.DstIP, sk.Dport, selfDPIClient, "")
-			if appName == "" {
-				appName = id.AppName
+			var f scalpelClassifiedFlow
+			if matched {
+				pending[i] = false
+				f = ctSnap.scalpelFlow(i, reversed)
 			}
-			tt, tconf, _ := liveFlows.lookup(k, selfDPIClient)
-
-			out.HostList = append(out.HostList, scalpelClassifiedFlow{
-				Scope:         scalpelHostScopeHost,
-				FlowKey:       k,
-				Proto:         sk.Proto,
-				SrcIP:         sk.SrcIP,
-				Sport:         sk.Sport,
-				DstIP:         sk.DstIP,
-				Dport:         sk.Dport,
-				IsV6:          sk.IsV6,
-				State:         state,
-				TTL:           ttl,
-				MAC:           "",
-				DeviceName:    id.AppName,
-				UID:           sk.UID,
-				Package:       id.Package,
-				HostAppName:   id.AppName,
-				IsSystem:      id.IsSystem,
-				CleartextRisk: risk,
-				Company:       company,
-				OwnerJSON:     ownerJSON,
-				Domain:        domain,
-				DomainSrc:     domainSrc,
-				AppID:         appID,
-				AppName:       appName,
-				AppSrc:        appSrc,
-				AppConf:       appConf,
-				JA4:           ja4,
-				IsSDK:         isSDK,
-				UpBytes:       upB,
-				DownBytes:     dnB,
-				UpBps:         upBps,
-				DownBps:       dnBps,
-				Inode:         sk.Inode,
-				TxQueue:       sk.TxQueue,
-				RxQueue:       sk.RxQueue,
-				Unreplied:     unreplied,
-				TrafficType:   tt,
-				TrafficConf:   tconf,
-				FrozenUntil:   frozenHost(sk.UID, sk.DstIP, sk.Dport, sk.Proto),
-			})
+			f.FlowKey = key
+			appendHost(f, &sk)
 		}
 	}
 
-	// B2) 对剩余未命中 /proc/net 活跃 socket 的 conntrack 条目做双域精准分流:
-	//   - 若命中下游热点子网、已知客户端 /64 前缀或热点激活态下的非本机临时隐私 IPv6 转发流 -> 归入 HotspotList (C058)；
-	//   - 仅本机自身短命/TIME_WAIT 外联流归入 HostList。
+	// 剩余连接先判断热点子网和临时 IPv6 转发流（C058），
+	// 本机短连接或 TIME_WAIT 等缺少套接字的外联流保留未知 UID。
 	for i, ent := range ctEntries {
-		if usedCT[i] {
+		if !pending[i] {
 			continue
 		}
 		srcAddr, errS := netip.ParseAddr(ent.Src)
@@ -2210,11 +2127,7 @@ func scalpelCollectDualDomainFlows(s *server, activeHotspotRules, activeHostRule
 
 		// 1) 正向检查未入 macByIP 的热点客户端 (IPv4 热点网段 / IPv6 已知 /64 前缀 / 热点激活态非本机临时隐私 IPv6)
 		if !srcIsSelf {
-			srcExplicitTether := scalpelIsLikelyUnregisteredTetherClient(ent.Src, hsIP, ifSnap)
-			inferredMAC := ""
-			if !srcExplicitTether && srcU.Is6() {
-				srcExplicitTether, inferredMAC = scalpelMatchExplicitTetherV6Prefix(srcU, ifSnap, v6PfxOwners)
-			}
+			srcExplicitTether, inferredMAC := matchTether(ent.Src, srcU)
 			srcUnregHotspotV6 := !srcExplicitTether && hotspotActive &&
 				procSnap != nil && procSnap.readable &&
 				scalpelIsRoutableUnicastV6(srcU) && !dstIsSelf && !isPrivateIP(ent.Dst) &&
@@ -2225,7 +2138,7 @@ func scalpelCollectDualDomainFlows(s *server, activeHotspotRules, activeHostRule
 					continue
 				}
 				if hotspotActive && !dstIsSelf {
-					appendHotspotEntry(ent, inferredMAC, ent.Src, ent.Dst, ent.Sport, ent.Dport, false)
+					appendHotspot(i, inferredMAC, false)
 				}
 				continue
 			}
@@ -2233,17 +2146,13 @@ func scalpelCollectDualDomainFlows(s *server, activeHotspotRules, activeHostRule
 
 		// 2) 反向检查确定性热点子网/前缀 (远端主动包先入 conntrack 的场景)
 		if !dstIsSelf && !srcIsSelf && !isPrivateIP(ent.Src) {
-			dstExplicitTether := scalpelIsLikelyUnregisteredTetherClient(ent.Dst, hsIP, ifSnap)
-			inferredMAC := ""
-			if !dstExplicitTether && dstU.Is6() {
-				dstExplicitTether, inferredMAC = scalpelMatchExplicitTetherV6Prefix(dstU, ifSnap, v6PfxOwners)
-			}
+			dstExplicitTether, inferredMAC := matchTether(ent.Dst, dstU)
 			if dstExplicitTether {
 				if scalpelIsGatewayLocalServicePort(ent.Sport) {
 					continue
 				}
 				if hotspotActive {
-					appendHotspotEntry(ent, inferredMAC, ent.Dst, ent.Src, ent.Dport, ent.Sport, true)
+					appendHotspot(i, inferredMAC, true)
 				}
 				continue
 			}
@@ -2253,167 +2162,105 @@ func scalpelCollectDualDomainFlows(s *server, activeHotspotRules, activeHostRule
 			continue
 		}
 
-		k := ent.key()
-		var upBps, dnBps float64
-		if ctSnap != nil {
-			upBps, dnBps = ctSnap.upBps[k]/8, ctSnap.dnBps[k]/8
-		}
-		id := scalpelResolveHostUID(s.hncDir, -1)
-		risk := scalpelDetectCleartextRiskForTarget(ent.Proto, ent.Dst, ent.Dport, -1)
-		domain, domainSrc, appID, appName, appSrc, appConf, ja4, company, ownerJSON, isSDK := enrichTarget(k, ent.Proto, ent.Dst, ent.Dport, selfDPIClient, "")
-		tt, tconf, _ := liveFlows.lookup(k, selfDPIClient)
-
-		out.HostList = append(out.HostList, scalpelClassifiedFlow{
-			Scope:         scalpelHostScopeHost,
-			FlowKey:       k,
-			Proto:         ent.Proto,
-			SrcIP:         ent.Src,
-			Sport:         ent.Sport,
-			DstIP:         ent.Dst,
-			Dport:         ent.Dport,
-			IsV6:          ent.Family == "ipv6",
-			State:         ent.State,
-			TTL:           ent.TTL,
-			MAC:           "",
-			DeviceName:    id.AppName,
-			UID:           -1,
-			Package:       "",
-			HostAppName:   id.AppName,
-			IsSystem:      false,
-			CleartextRisk: risk,
-			Company:       company,
-			OwnerJSON:     ownerJSON,
-			Domain:        domain,
-			DomainSrc:     domainSrc,
-			AppID:         appID,
-			AppName:       appName,
-			AppSrc:        appSrc,
-			AppConf:       appConf,
-			JA4:           ja4,
-			IsSDK:         isSDK,
-			UpBytes:       ent.UpB,
-			DownBytes:     ent.DnB,
-			UpBps:         upBps,
-			DownBps:       dnBps,
-			Unreplied:     ent.Unrepl,
-			TrafficType:   tt,
-			TrafficConf:   tconf,
-		})
+		appendHost(ctSnap.scalpelFlow(i, false), nil)
 	}
 
-	// Step C (B015): 模拟环境开启时合并在线且未拉黑 (!Offline && !Blocked) 的 simConnsFor 模拟连接流;
-	// 当 !s.simOn() 时主动剔除任何残留 02:5e:00:* 模拟条目确保隔离。
-	if s.simActive() {
-		views, seed := s.simViews(now)
-		lib := func(id string) (simApp, bool) { return simFindApp(s.hncDir, id) }
-		for i := range views {
-			v := &views[i]
-			d := &v.D
-			if d.Offline || d.Blocked {
-				continue
-			}
-			out.Readable = true
-			out.observation.source, out.observation.hotspot = "simulation", true
-			if out.observation.sampledAt == 0 {
-				out.observation.sampledAt = now.Unix()
-			}
-			srcIP := strings.TrimSpace(d.IP)
-			if srcIP == "" {
-				srcIP = "192.168.43.200"
-			}
-			devName := d.Name
-			if devName == "" {
-				devName = d.Hostname
-			}
-			if devName == "" {
-				devName = d.MAC
-			}
-			simAID, simAName, _ := simAppIDName(d)
-			for _, c := range simConnsFor(v, seed, lib) {
-				blocked := simConnBlocked(d.ConnBlocks, c.host, c.ip)
-				upBps := float64(v.Tx) * c.weight
-				dnBps := float64(v.Rx) * c.weight
-				if blocked {
-					upBps, dnBps = 0, 0
-				}
-				avg := float64(d.RxBps+d.TxBps) * c.weight
-				dnB := uint64(avg * c.age * 0.9)
-				upB := uint64(float64(d.TxBps) * c.weight * c.age)
-				if c.dport == 53 || c.dport == 123 {
-					dnB, upB = uint64(200+c.sport%800), uint64(80+c.sport%300)
-				}
-				fk := c.proto + "|" + srcIP + "|" + strconv.Itoa(c.sport) + "|" + c.ip + "|" + strconv.Itoa(c.dport)
-				st := ""
-				ttl := 30 + c.sport%150
-				if c.proto == "tcp" {
-					st = "ESTABLISHED"
-					ttl = 431000 + c.sport%999
-				}
-				fAppID, fAppName, fAppSrc := "", "", ""
-				if c.app && d.AppID != "" {
-					fAppID = simAID
-					fAppName = simAName
-					fAppSrc = "rule"
-				}
-				if fAppName == "" {
-					fAppName = wellKnownSvc(c.proto, c.dport)
-				}
-				var company string
-				var ownerJSON map[string]interface{}
-				if !isPrivateIP(c.ip) {
-					if org, ok := ipOwnerLookup(c.ip); ok {
-						company = org.Name
-						ownerJSON = org.JSON()
-					}
-				}
-				out.HotspotList = append(out.HotspotList, scalpelClassifiedFlow{
-					Scope:       scalpelHostScopeHotspot,
-					FlowKey:     fk,
-					Proto:       c.proto,
-					SrcIP:       srcIP,
-					Sport:       c.sport,
-					DstIP:       c.ip,
-					Dport:       c.dport,
-					IsV6:        false,
-					State:       st,
-					TTL:         ttl,
-					MAC:         d.MAC,
-					DeviceName:  devName,
-					UID:         -1,
-					Company:     company,
-					OwnerJSON:   ownerJSON,
-					Domain:      c.host,
-					DomainSrc:   c.nameSrc,
-					AppID:       fAppID,
-					AppName:     fAppName,
-					AppSrc:      fAppSrc,
-					UpBytes:     upB,
-					DownBytes:   dnB,
-					UpBps:       upBps,
-					DownBps:     dnBps,
-					FrozenUntil: frozenHotspot(d.MAC, srcIP, c.ip, c.dport, c.proto),
-				})
-			}
-		}
-	} else if !s.simOn() && len(out.HotspotList) > 0 {
-		filtered := out.HotspotList[:0]
-		for _, fl := range out.HotspotList {
-			if strings.HasPrefix(strings.ToLower(fl.MAC), simMACPrefix) {
-				continue
-			}
-			filtered = append(filtered, fl)
-		}
-		out.HotspotList = filtered
-	}
-
-	// 铁律校准: 当热点关闭或当前在线热点客户端数为 0 时，hotspot_flows 严格归零，绝不混入本机流或离线残留流！
+	out.mergeSimFlows(s, now, activeHotspotRules)
+	out.Readable = out.observation.hotspot || out.observation.host
+	out.HostFlows = len(out.HostList)
+	// 热点关闭或没有在线客户端时，汇总严格归零。保留按 MAC 或 IP 单查所需的明细。
 	if hotspotActive && onlineCount > 0 {
 		out.HotspotFlows = len(out.HotspotList)
-	} else {
-		out.HotspotFlows = 0
 	}
-	out.HostFlows = len(out.HostList)
 	return out
+}
+
+// B015 仅合并在线且未拉黑的仿真设备。开关可能在处理真实连接时发生变化，
+// 关闭时再次检查并剔除残留的仿真地址。
+func (out *scalpelDualFlowSnapshot) mergeSimFlows(s *server, now time.Time, rules []ScalpelActiveRule) {
+	if !s.simActive() {
+		if !s.simOn() && len(out.HotspotList) > 0 {
+			filtered := out.HotspotList[:0]
+			for _, fl := range out.HotspotList {
+				if !strings.HasPrefix(strings.ToLower(fl.MAC), simMACPrefix) {
+					filtered = append(filtered, fl)
+				}
+			}
+			out.HotspotList = filtered
+		}
+		return
+	}
+
+	views, seed := s.simViews(now)
+	lib := func(id string) (simApp, bool) { return simFindApp(s.hncDir, id) }
+	for i := range views {
+		v := &views[i]
+		d := &v.D
+		if d.Offline || d.Blocked {
+			continue
+		}
+		out.observation.source, out.observation.hotspot = "simulation", true
+		if out.observation.sampledAt == 0 {
+			out.observation.sampledAt = now.Unix()
+		}
+		srcIP := strings.TrimSpace(d.IP)
+		if srcIP == "" {
+			srcIP = "192.168.43.200"
+		}
+		devName := d.Name
+		if devName == "" {
+			devName = d.Hostname
+		}
+		if devName == "" {
+			devName = d.MAC
+		}
+		simAID, simAName, _ := simAppIDName(d)
+		for _, c := range simConnsFor(v, seed, lib) {
+			f := scalpelClassifiedFlow{
+				Scope:      scalpelHostScopeHotspot,
+				FlowKey:    c.proto + "|" + srcIP + "|" + strconv.Itoa(c.sport) + "|" + c.ip + "|" + strconv.Itoa(c.dport),
+				Proto:      c.proto,
+				SrcIP:      srcIP,
+				Sport:      c.sport,
+				DstIP:      c.ip,
+				Dport:      c.dport,
+				TTL:        30 + c.sport%150,
+				MAC:        d.MAC,
+				DeviceName: devName,
+				UID:        -1,
+				Domain:     c.host,
+				DomainSrc:  c.nameSrc,
+			}
+			if !simConnBlocked(d.ConnBlocks, c.host, c.ip) {
+				f.UpBps = float64(v.Tx) * c.weight
+				f.DownBps = float64(v.Rx) * c.weight
+			}
+			if c.dport == 53 || c.dport == 123 {
+				f.DownBytes, f.UpBytes = uint64(200+c.sport%800), uint64(80+c.sport%300)
+			} else {
+				avg := float64(d.RxBps+d.TxBps) * c.weight
+				f.DownBytes = uint64(avg * c.age * 0.9)
+				f.UpBytes = uint64(float64(d.TxBps) * c.weight * c.age)
+			}
+			if c.proto == "tcp" {
+				f.State = "ESTABLISHED"
+				f.TTL = 431000 + c.sport%999
+			}
+			if c.app && d.AppID != "" {
+				f.AppID, f.AppName, f.AppSrc = simAID, simAName, "rule"
+			}
+			if f.AppName == "" {
+				f.AppName = wellKnownSvc(c.proto, c.dport)
+			}
+			if !isPrivateIP(c.ip) {
+				if org, ok := ipOwnerLookup(c.ip); ok {
+					f.Company, f.OwnerJSON = org.Name, org.JSON()
+				}
+			}
+			f.FrozenUntil = f.frozenUntil(rules)
+			out.HotspotList = append(out.HotspotList, f)
+		}
+	}
 }
 
 // ── 6. 轻量级双域计数缓存（供 CoreHub 降级、/api/live、/api/connections、scalpel.summary 共享） ──
@@ -2435,11 +2282,12 @@ var hostConnSplitCountCache struct {
 }
 
 func scalpelCountSplitFlowsCached(s *server, hotspotActive bool, onlineCount int) (hotspotFlows, hostFlows uint32) {
-	hs, hf, _ := scalpelCountSplitWithObservation(s, hotspotActive, onlineCount)
+	hs, hf, _ := scalpelCountSplitWithObservation(s, liveFlowDirectory{active: hotspotActive, online: onlineCount})
 	return hs, hf
 }
 
-func scalpelCountSplitWithObservation(s *server, hotspotActive bool, onlineCount int) (uint32, uint32, scalpelFlowObservation) {
+func scalpelCountSplitWithObservation(s *server, directory liveFlowDirectory) (uint32, uint32, scalpelFlowObservation) {
+	hotspotActive, onlineCount := directory.active, directory.online
 	if s == nil || s.hncDir == "" {
 		return 0, 0, scalpelFlowObservation{}
 	}
@@ -2467,7 +2315,7 @@ func scalpelCountSplitWithObservation(s *server, hotspotActive bool, onlineCount
 		hostConnSplitCountCache.mu.Unlock()
 	}
 
-	snap := scalpelCollectDualDomainFlows(s, nil, nil)
+	snap := collectFlowsWithDirectory(s, nil, nil, directory)
 	rawHotspot := uint32(len(snap.HotspotList))
 	rawHost := uint32(snap.HostFlows)
 
@@ -2498,11 +2346,12 @@ func scalpelCountSplitWithObservation(s *server, hotspotActive bool, onlineCount
 // scalpelLiveFlowCounts 结合 CoreHub 最新 SHM 快照（若有效且新鲜）或轻量正交分类计数，
 // 确保热点关闭或 0 在线设备时 hotspot_flows 恒为 0，且模拟环境激活时准确计入模拟连接流。
 func scalpelLiveFlowCounts(s *server, hotspotActive bool, onlineCount int) (hotspotFlows, hostFlows uint32) {
-	hs, hf, _ := scalpelLiveFlowObservation(s, hotspotActive, onlineCount)
+	hs, hf, _ := scalpelLiveFlowObservation(s, liveFlowDirectory{active: hotspotActive, online: onlineCount})
 	return hs, hf
 }
 
-func scalpelLiveFlowObservation(s *server, hotspotActive bool, onlineCount int) (uint32, uint32, scalpelFlowObservation) {
+func scalpelLiveFlowObservation(s *server, directory liveFlowDirectory) (uint32, uint32, scalpelFlowObservation) {
+	hotspotActive, onlineCount := directory.active, directory.online
 	if s == nil || s.hncDir == "" {
 		return 0, 0, scalpelFlowObservation{}
 	}
@@ -2511,7 +2360,9 @@ func scalpelLiveFlowObservation(s *server, hotspotActive bool, onlineCount int) 
 			if hub, _ := v.(*CoreHub); hub != nil {
 				if ws := hub.Snapshot(); ws != nil && ws.Live.Sim == s.simOn() && ws.GeneratedMonoNs > 0 && ws.GeneratedMonoNs <= monoNowNs() && monoNowNs()-ws.GeneratedMonoNs < int64(5*time.Second) {
 					hs := uint32(0)
-					if hotspotActive && onlineCount > 0 && ws.Live.HotspotFlows > 0 {
+					// 有独立的新设备在线时也不可复用上一接口或会话的流量。本机流量不受切换影响。
+					if hotspotActive && onlineCount > 0 && ws.Live.HotspotFlows > 0 &&
+						(ws.Live.shmSession == "" || s.frameFallbackReason(ws.Live.shmSession, ws.Live.HotspotIface) == "") {
 						hs = uint32(ws.Live.HotspotFlows)
 					}
 					hf := uint32(0)
@@ -2529,5 +2380,5 @@ func scalpelLiveFlowObservation(s *server, hotspotActive bool, onlineCount int) 
 			}
 		}
 	}
-	return scalpelCountSplitWithObservation(s, hotspotActive, onlineCount)
+	return scalpelCountSplitWithObservation(s, directory)
 }

@@ -7,6 +7,42 @@ if [ "${DRY:-}" != 1 ] && [ -f "$HNC_DIR/bin/hnc_xt_timeout.sh" ] && [ ! -L "$HN
     . "$HNC_DIR/bin/hnc_xt_timeout.sh"
 fi
 
+# 三个独立策略入口都已加载本库。仅 rc=2 表示语法不兼容，不回退到裸 -w。
+hncf_probe_wait() {
+    [ "${DRY:-}" != 1 ] && [ -z "${HNC_TEST_MODE:-}" ] || return 0
+    if [ -z "${HNC_IPT:-}" ] && command -v iptables >/dev/null 2>&1; then
+        iptables -w 2 -t filter -L -n >/dev/null 2>&1 || [ "$?" != 2 ] || IPT=iptables
+    fi
+    if [ -z "${HNC_IP6T:-}" ] && command -v ip6tables >/dev/null 2>&1; then
+        ip6tables -w 2 -t filter -L -n >/dev/null 2>&1 || [ "$?" != 2 ] || IP6T=ip6tables
+    fi
+}
+
+# 兼容旧版环境以及只复制本库与策略入口的部署。
+command -v hnc_fwd_query >/dev/null 2>&1 || _HNC_FWD_ORDER="HNC_SCALPEL HNC_ISOLATE HNC_CTRL HNC_WHITELIST HNC_QUIC HNC_QUIC_APPLIM HNC_ENCDNS HNC_CONNBLK_DNS HNC_CONNBLK"
+command -v hnc_fwd_insert_pos >/dev/null 2>&1 || {
+    hnc_fwd_insert_pos() {
+        local cmd=$1 pos
+        [ -n "$cmd" ] && [ -n "$2" ] || { echo 1; return 0; }
+        pos=$($cmd -t filter -S FORWARD 2>/dev/null | awk -v target="$2" -v order="$_HNC_FWD_ORDER" '
+            BEGIN {
+                n=split(order,names," ")
+                for (i=1;i<=n;i++) rank[names[i]]=i
+            }
+            $1=="-A" && $2=="FORWARD" {
+                idx++
+                for (i=3;i<NF;i++) if ($i=="-j" || $i=="-g") {
+                    if ($(i+1) in rank && rank[$(i+1)]<rank[target]+0) pred=idx
+                    break
+                }
+            }
+            END {printf "%d\n",pred+1}
+        ' 2>/dev/null)
+        case "$pos" in ''|*[!0-9]*|0) pos=1 ;; esac
+        printf '%s\n' "$pos"
+    }
+}
+
 # 只串行化同一策略的重放和配置更新，避免占用 TC / 恢复主锁。
 hncf_unlock() {
     local owner
@@ -266,13 +302,13 @@ hncf_dns_caps() {
 # iptables -S 会移动 -p/-m 参数，扩展 MAC 和目标前缀，并把十进制标签的
 # DNS/SNI 匹配内容打印为纯十六进制。按顺序比较每条规则的实际语义。
 hncf_dns_diff() {
-    printf '%s\n' "$3" | LC_ALL=C awk -v kind="$1" -v phase="${4:-full}" '
+    printf '%s\n' "$3" | LC_ALL=C awk -v kind="$1" -v phase="${4:-full}" -v fwd="$_HNC_FWD_ORDER" '
     BEGIN {
         if(kind=="encdns") names="HNC_ENCDNS HNC_ENCDNS_STRICT HNC_ENCDNS_DOT"
         else if(kind=="connblock") names="HNC_CONNBLK_DNS HNC_CONNBLK"
         else bad=1
         n=split(names,order," ");for(i=1;i<=n;i++)own[order[i]]=1
-        ranks=split("HNC_SCALPEL HNC_ISOLATE HNC_CTRL HNC_WHITELIST HNC_QUIC HNC_QUIC_APPLIM HNC_ENCDNS HNC_CONNBLK_DNS HNC_CONNBLK",namesByRank," ")
+        ranks=split(fwd,namesByRank," ")
         for(i=1;i<=ranks;i++)rank[namesByRank[i]]=i
         for(i=32;i<127;i++)code[sprintf("%c",i)]=sprintf("%02x",i)
     }
@@ -327,7 +363,8 @@ hncf_dns_diff() {
         if(c=="HNC_CONNBLK"){
             if(!sel || !ip || proto || pat || jump!="DROP")bad=1
         }else if(c=="HNC_CONNBLK_DNS"){
-            if(!sel || ip || jump!="DROP" || (pat?port!=53:port!=853))bad=1
+            # 允许有设备选择器、DNS 问题匹配器的例外返回到调用链。
+            if(!sel || ip || (jump!="DROP" && !(mac && pat && jump=="RETURN")) || (pat?port!=53:port!=853))bad=1
         }else if(c=="HNC_ENCDNS"){
             if(!sel || ip || pat || (jump=="RETURN"?(!mac||port):(jump=="HNC_ENCDNS_DOT"?port!=853:(jump!="HNC_ENCDNS_STRICT"||!port))))bad=1
         }else if(c=="HNC_ENCDNS_DOT"){

@@ -40,6 +40,7 @@ type modemSession struct {
 	blocked                       bool
 	rechecks                      int
 	externalReview                string // transient, only after exhausted and inconclusive recovery
+	externalDefault               int    // 凭据签发时的默认数据卡，活动卡由当前小区试用记录绑定
 	offer                         modemOffer
 	nextProbe, nextRanges, nextRF time.Time
 	last                          radioLockStatus

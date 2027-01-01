@@ -71,6 +71,68 @@ async function check(browser, html, desktop) {
     reads.shift().resolve(answer('今天已记录'));
     await turn();
     passed.nullCurrent=text().includes('今天已记录')&&!text().includes('旧依据');
+    const previous=new Date();
+    previous.setHours(-24,0,0,0);
+    const startDay=previous.getTime()/1000;
+    const oneDay=()=>$('#sheet [data-seg="fgdays"] [data-v="1"]').textContent;
+    loadFgTl(dev,1);
+    reads.shift().resolve({...answer('上次记录'),clock_pending:true,window_start:startDay,now:startDay+7200,
+      sessions:[{app_id:'saved',start:startDay+3600,end:startDay+7200}]});
+    await turn();
+    passed.clockTimeline=oneDay()==='1 天' && text().includes('系统时间待确认') && text().includes('上次记录')
+      && !/今天|现在/.test(text()) && $('#fgtl-body .bar i')?.style.width==='50%';
+    loadFgTl(dev,1);
+    reads.shift().resolve({...answer('缺少时间范围'),clock_pending:true});
+    await turn();
+    passed.clockNoRange=text().includes('系统时间待确认') && text().includes('缺少时间范围') && !$('#fgtl-body .ax');
+    loadFgTl(dev,3);
+    reads.shift().resolve({...answer('已接续的会话'),save_pending_dates:['20261229']});
+    await turn();
+    passed.pendingTimeline=text().includes('已接续的会话')&&text().includes('尚未保存')&&text().includes('重试');
+    loadFgTl(dev,3);
+    reads.shift().resolve(answer('已接续的会话'));
+    await turn();
+    passed.timelineSaved=text().includes('已接续的会话')&&!text().includes('尚未保存');
+    passed.clockRestored=oneDay()==='今天' && text().includes('现在') && !text().includes('系统时间待确认');
+    // 手机在纽约，查询跨过夏令时。浏览器时钟和时区都不能决定时间轴。
+    const from=Date.parse('2026-03-07T05:00:00Z')/1000, to=Date.parse('2026-03-09T16:00:00Z')/1000;
+    for(const days of [3,7]){
+      const start=from-(days-3)*86400, mid=(start+to)/2;
+      loadFgTl(dev,days);
+      reads.shift().resolve({...answer('有效会话'),now:to,window_start:start,
+        sessions:[{app_id:'saved',start:mid,end:to}],
+        history_status:'partial',history_reason:'invalid_day',
+        coverage:{total_days:days,covered_days:1,error_dates:['20260308'],missing_dates:['20260309']},
+        active_history:{history_status:'unavailable',history_reason:'read_failed'}});
+      await turn();
+      const bar=$('#fgtl-body .bar i');
+      passed['phoneDays'+days]=!!bar && bar.style.left==='50%' && bar.style.width==='50%' &&
+        !$('#fgtl-body .ax').textContent.includes(days+' 天前');
+      passed['timelineGap'+days]=text().includes('有效会话') && text().includes('部分记录') &&
+        text().includes('无样本') && text().includes('读取异常') && text().includes('有流量') && text().includes('读取失败');
+    }
+    loadFgTl(dev,1);
+    reads.shift().resolve({ok:true,sessions:[],by_app:[],history_status:'unavailable',history_reason:'invalid_day'});
+    await turn();
+    passed.timelineCorrupt=text().includes('记录异常')&&!text().includes('这段时间还没有前台记录');
+    loadFgTl(dev,1);
+    reads.shift().resolve({ok:true,sessions:[],by_app:[],history_status:'empty',history_reason:'no_samples'});
+    await turn();
+    passed.timelineEmpty=/没有前台记录|暂无.*样本/.test(text())&&!/异常|不可用/.test(text());
+    loadFgTl(dev,1);
+    reads.shift().resolve({ok:true,sessions:[],history_status:'empty',
+      by_app:[{app_id:'video',name:'零值样本',fg_sec:0,sessions:0,active_sec:0,active_recorded:true}],
+      active_history:{history_status:'available'}});
+    await turn();
+    passed.timelineZero=text().includes('有流量 0 分') && !text().includes('前台 0 分');
+    const legacyStart=new Date(2026,2,7).getTime()/1000, legacyNow=new Date(2026,2,9,12).getTime()/1000;
+    loadFgTl(dev,3);
+    reads.shift().resolve({ok:true,now:legacyNow,sessions:[{app_id:'video',start:legacyStart,end:legacyNow}],
+      by_app:[{app_id:'video',name:'旧版会话',fg_sec:64,active_sec:7},{app_id:'other',name:'未知时长',fg_sec:3,active_sec:0}]});
+    await turn();
+    const legacyBar=$('#fgtl-body .bar i');
+    passed.timelineLegacy=!!legacyBar && legacyBar.style.left==='0%' && legacyBar.style.width==='100%' &&
+      text().includes('有流量 不到 1 分') && !text().includes('有流量 0 分') && !text().includes('读取失败');
     const liveAnswer={...answer('保留的历史'),current:active.fg};
     loadFgTl(dev,1); reads.shift().resolve(liveAnswer);
     await turn();
@@ -208,6 +270,26 @@ async function check(browser, html, desktop) {
     passed.noFalseProgress=!badges().length && !quotaBars().length && !quota().textContent.includes('%')
       && quota().textContent.includes(bytes(.99*GB)) && appLimit().textContent.includes('时长待核实')
       && !$('.pbar',appLimit());
+    const usage={ok:true,mac,days:1,clock_pending:true,history_status:'available',total_active_sec:720,
+      apps:[{id:'video',name:'视频',active_sec:720}]};
+    api.get=(endpoint,...args)=>endpoint==='/api/app_time' ? Promise.resolve({...usage}) : original.call(api,endpoint,...args);
+    const usageBox=()=>$('[data-foldkey="at-'+mac+'"]',body());
+    const limit=observed.atl.pop();
+    await loadAppTime(mac,true);
+    passed.clockUsage=usageBox().textContent.includes('系统时间待确认') && usageBox().textContent.includes('12 分')
+      && !/今天|今日/.test(usageBox().textContent) && !!$('[data-atl="video"]',usageBox());
+    observed.atl.push({...limit,usage_available:true,used_sec:720,exhausted:true});
+    refreshCard(mac);
+    appTimeSheet(observed,'video','视频');
+    passed.clockLimit=appLimit().textContent.includes('时长待核实') && !$('.pbar',appLimit())
+      && !/已用完|时长用完/.test($('#p-devices').textContent) && !/今天已用|已用完/.test($('#sheet').textContent)
+      && !!$('#atm-del') && !!$('#atm-ok');
+    closeSheet();
+    Object.assign(usage,{clock_pending:false,total_active_sec:840});
+    await loadAppTime(mac);
+    passed.clockUsageRestored=usageBox().textContent.includes('今天共 14 分') && !usageBox().textContent.includes('系统时间待确认')
+      && appLimit().textContent.includes('已用完');
+    api.get=original;
     return passed;
   }, desktop);
   console.log(desktop?'desktop':'mobile',checks,issues);

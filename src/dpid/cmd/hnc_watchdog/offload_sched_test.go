@@ -339,6 +339,39 @@ func TestWatchdogHeartbeatBoundToMainLoopProgress(t *testing.T) {
 	if !heartbeatTickOnce() || exitCode.Load() != -1 {
 		t.Fatalf("planned 180s Doze sleep must remain healthy at 150s (exitCode=%d)", exitCode.Load())
 	}
+
+	// 主循环读钟准备发布唤醒进度时，另一个协程恰好检查心跳。
+	for _, elapsed := range []int64{90, 119, 120, 180} {
+		exitCode.Store(-1)
+		beginMainLoopSleep(180 * time.Second)
+		fakeMono.Add(elapsed * int64(time.Second))
+		if !heartbeatTickOnce() {
+			t.Fatal("计划内心跳停报")
+		}
+		var first atomic.Bool
+		during := false
+		wdMonoNowFn = func() int64 {
+			if first.CompareAndSwap(false, true) {
+				beat := make(chan bool)
+				go func() { beat <- heartbeatTickOnce() }()
+				during = <-beat
+			}
+			return fakeMono.Load()
+		}
+		endMainLoopSleep()
+		wdMonoNowFn = fakeMono.Load
+		if !during || !heartbeatTickOnce() || exitCode.Load() != -1 {
+			t.Errorf("休眠 %d 秒后正常唤醒，交接心跳=%t，退出码=%d", elapsed, during, exitCode.Load())
+		}
+	}
+
+	// 真正超出计划和宽限后依然要退出。
+	exitCode.Store(-1)
+	beginMainLoopSleep(180 * time.Second)
+	fakeMono.Add(int64((180 + 5 + 120) * time.Second))
+	if heartbeatTickOnce() || exitCode.Load() != 1 {
+		t.Fatal("计划休眠超时后未识别真实停滞")
+	}
 }
 
 func TestClsactPureGoZeroForkCheck(t *testing.T) {

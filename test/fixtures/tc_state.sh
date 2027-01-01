@@ -264,6 +264,7 @@ case "$1 $2" in
             case "$*" in *' matchall '*) [ ! -f "$base.no-matchall" ] || exit 2; kind=matchall ;; *) kind=u32 ;; esac
             case "$*" in *' protocol ip '*) proto=ip; pref=2 ;; *' protocol ipv6 '*) proto=ipv6; pref=3; [ ! -f "$base.no-ipv6" ] || exit 2 ;; *) proto=all; pref=2 ;; esac
             echo "filter protocol $proto pref $pref $kind chain 0" >> "$base.ingress"
+            [ "$kind" != u32 ] || echo "  match 00000000/00000000 at 0" >> "$base.ingress"
             echo '    action order 1: mirred (Egress Redirect to device ifb0) stolen' >> "$base.ingress"
         ;; esac ;;
 

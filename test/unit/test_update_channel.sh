@@ -1,6 +1,7 @@
 #!/system/bin/sh
 # 在测试目录内模拟当前模块和等待重启的安装包，使用真实的切换、安装入口。
 : "${HNC_TEST_DIR:?请通过 test/run_all.sh 运行}"
+. "$HNC_REPO_ROOT/test/fixtures/runtime_manifest.sh"
 export HNC_TEST_MODE=1 HNC_MODULES_DIR="$HNC_TEST_DIR/modules"
 live="$HNC_MODULES_DIR/hotspot_net_ctl"
 stage="$HNC_TEST_DIR/modules_update/hotspot_net_ctl"
@@ -96,7 +97,7 @@ for old in fresh stable dev other unknown removed duplicate; do
     esac
     # 旧版本的额外元数据不能被复制进新包，安装过程也不能改动当前版本。
     if [ -f "$prop" ]; then echo 'author=previous' >> "$prop"; cp "$prop" "$live/original"; fi
-    if MODPATH="$stage" HNC_ABI_OVERRIDE=arm64-v8a sh "$HNC_REPO_ROOT/customize.sh" > "$HNC_TEST_DIR/install.log" &&
+    if fixture_runtime_manifest "$stage" && MODPATH="$stage" HNC_ABI_OVERRIDE=arm64-v8a sh "$HNC_REPO_ROOT/customize.sh" > "$HNC_TEST_DIR/install.log" &&
         channel_prop "$want" | cmp -s - "$stage/module.prop" &&
         { [ "$old" = fresh ] && [ ! -e "$prop" ] || cmp -s "$live/original" "$prop"; }; then
         test_pass

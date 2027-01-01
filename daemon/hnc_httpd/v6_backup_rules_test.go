@@ -87,6 +87,21 @@ func TestBackupChecksFinalQueueOwners(t *testing.T) {
 	}
 }
 
+func TestBackupRejectsConflictingQueueExport(t *testing.T) {
+	f := newFixture(t)
+	writeFileT(t, rulesFilePath(f.dir), policyBackupRules(`"sqm_enabled":true`))
+	app := filepath.Join(f.dir, "data", "app_limits.json")
+	writeFileT(t, app, `{"version":1,"items":[{"mac":"`+tMAC+`","app_id":"video","down_mbps":1.5}]}`)
+	if b, err := ExportBackupBundle(f.dir); err == nil || len(b.Files) != 0 {
+		t.Fatal("冲突的队列被导出")
+	}
+	writeFileT(t, app, `{"version":1,"items":[]}`)
+	b := policyBundle(t, f.dir)
+	if _, err := RestoreBackupBundle(newFixture(t).dir, b); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestBackupManualPendingUploadSurvivesRoundTrip(t *testing.T) {
 	f := newFixture(t)
 	raw := policyBackupRules(`"limit_enabled":true,"down_mbps":"1.25","up_mbps":0,"limit_pending_sync":true,"limit_target_up_mbps":0.5`)

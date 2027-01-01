@@ -28,11 +28,14 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"hnc.io/dpid/dataplan"
 )
 
 var (
 	errMarkIDExhausted  = errors.New("rulesStore: mark_id pool [1..99] exhausted")
 	errRulesLockTimeout = errors.New("rulesStore: cross-process json lock timeout")
+	errRulesDirSync     = errors.New("规则文件已替换，目录同步失败")
 )
 
 const rulesMaxGoodBackups = 5
@@ -120,6 +123,17 @@ func normalizeLegacyDeviceLimits(root map[string]any) {
 	for _, raw := range devs {
 		if d, ok := raw.(map[string]any); ok && legacyDeviceLimit(d) {
 			d["limit_enabled"] = true
+		}
+	}
+	normalizeLegacyAppQoS(root)
+}
+
+func normalizeLegacyAppQoS(root map[string]any) {
+	devs, _ := root["devices"].(map[string]any)
+	for _, raw := range devs {
+		d, _ := raw.(map[string]any)
+		if on, known := dataplan.AppQoSFlag(d["app_qos"]); known {
+			d["app_qos"] = on
 		}
 	}
 }
@@ -762,7 +776,10 @@ func (rs *rulesStoreEngine) saveHoldingCrossLock(hncDir string, root map[string]
 	// 全局锁序尾环: rulesStore.mu -> flock -> json.lock -> jsonCache.mu
 	invalidateJSONCaches(path)
 	rs.writeGoodBackupLocked(hncDir, path, payload)
-	return syncBackupDir(dataDir)
+	if err := syncBackupDir(dataDir); err != nil {
+		return fmt.Errorf("%w: %w", errRulesDirSync, err)
+	}
+	return nil
 }
 
 // Invalidate 使指定 hncDir 的进程内 rulesStore 快照与 jsonFileCache 缓存立即失效(外部脚本写盘成功后调用)。

@@ -84,6 +84,12 @@ mount_kind() {
     ' "$_mounts"
 }
 mounted=$(mount_kind) || stop 74 "cannot verify runtime mount"
+# 只收尾提交后遗留的空目录。带清单、备份或未知内容时仍保留现场。
+if [ -e "$HNC/.hnc-sync-v1" ] || [ -L "$HNC/.hnc-sync-v1" ]; then
+    _sync="$MODDIR/bin/hnc_runtime_sync.sh"
+    regular "$_sync" && sh "$_sync" finish-empty "$MODDIR" "$HNC" >> "$LOG" 2>&1 ||
+        stop 75 "recovery pending, preserve $HNC/.hnc-sync-v1"
+fi
 for _txn in "$HNC/.hnc-sync-v1" "$HNC/.rollback-runtime" "$DATA/.hnc-restore-v1"; do
     [ ! -e "$_txn" ] && [ ! -L "$_txn" ] || stop 75 "recovery pending, preserve $_txn"
 done

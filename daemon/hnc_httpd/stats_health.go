@@ -121,6 +121,8 @@ func shIssues(in shInput) []shIssue {
 		switch {
 		case in.CalStatus == "drift" && in.DriftPct != nil:
 			add("warn", "netstats_drift", "本机蜂窝流量与系统统计相差 "+calFmtPct(*in.DriftPct)+", 需要与系统设置一致可把对账模式设为 prefer")
+		case in.CalReason == "config_unavailable":
+			add("warn", "config_unavailable", "套餐配置或计费日不可读，已暂停本机对账和套餐提醒")
 		case !in.NetstatsOK && in.CalReason != "pending" && in.CalReason != "":
 			add("info", "netstats_unavailable", "读不到系统流量统计(dumpsys netstats), 无法与系统设置对账")
 		}
@@ -219,12 +221,14 @@ func (s *server) shEnvDefault() shEnv {
 	}
 }
 
-// 归档会重写原始文件。只认最后一条可用记录的 ts，保留实测零值和无结尾换行的完整行。
+// 归档会重写原始文件。同批设备的观测秒也可能不同，按尾段内最新有效 ts 计算年龄。
 // 多读一个边界字节，防止把截断行里恰好形似 JSON 的后缀当成样本。
 const shTailBytes = 64 << 10
 
 func shSampleTail(b []byte, now int64) (int64, string, string) {
-	bad := false
+	var newest int64
+	var bad, partial bool
+	labels := make(statsLabels)
 	cut := len(b) > shTailBytes
 	if cut {
 		i := bytes.IndexByte(b, '\n')
@@ -241,15 +245,22 @@ func shSampleTail(b []byte, now int64) (int64, string, string) {
 			continue
 		}
 		var row legacyStatsRow
-		if line[0] != '{' || !row.decode(line) || row.TS == nil || *row.TS <= 0 || row.Sampled != nil && !*row.Sampled {
+		if line[0] != '{' || !row.decodeUsing(line, labels) || row.TS == 0 {
 			bad = true
 			continue
 		}
-		if *row.TS > now {
+		if row.TS > now {
 			return -1, "clock_untrusted", "future_ts"
 		}
-		age := now - *row.TS
-		if bad || row.Partial {
+		// 倒序查找，保留最新观测及其后所有坏行。更早的损坏不影响新一批。
+		bad = bad || row.Partial
+		if row.TS > newest {
+			newest, partial = row.TS, bad
+		}
+	}
+	if newest != 0 {
+		age := now - newest
+		if partial {
 			return age, "partial", "invalid_tail"
 		}
 		if age > shSampleStale {
@@ -461,10 +472,14 @@ func statsHealth(hncDir string, env shEnv, st *shState, now time.Time) map[strin
 	var gap interface{}
 	netstatsAvail := false
 	calStatus := "unavailable"
+	billingNow, zoneErr := puBillingAt(hncDir, activePhoneUsage(hncDir), now)
 	var checkedAt interface{}
-	if mode == "off" {
+	if cfg.BillingDay == 0 {
+		in.CalReason, mode = "config_unavailable", ""
+	} else if mode == "off" {
 		in.CalReason = "disabled"
-	} else if cal == nil || cal.NetstatsOK && !calUsable(cal, puCycleStart(now, cfg.BillingDay), now) {
+	} else if zoneErr != nil || cal == nil || cal.Reason == "config_unavailable" ||
+		cal.NetstatsOK && !calUsable(cal, puCycleStart(billingNow, cfg.BillingDay), billingNow) {
 		// 账期或时钟已变化，等待新的校准，不沿用旧窗口的分流结论。
 		in.CalReason = "pending"
 	} else {

@@ -58,22 +58,9 @@ func procHealthRole(raw, hncDir string) string {
 			return "watchdog-action"
 		}
 		return ""
-	case "hnc_watchdog", "hnc_launcher":
-		if args != "" {
+	case "hnc_watchdog", "hnc_launcher", "hnc_httpd", "hnc_dpid", "hotspotd":
+		if !procfind.DaemonArgs(base, args) {
 			return ""
-		}
-	case "hnc_httpd", "hnc_dpid", "hotspotd":
-		for arg := range strings.SplitSeq(args, "\x00") {
-			if !strings.HasPrefix(arg, "-") {
-				continue
-			}
-			key, _, _ := strings.Cut(arg, "=")
-			switch strings.TrimLeft(key, "-") {
-			case "version", "help", "h", "check-rules", "manual-rebind", "rebind-id",
-				"dpi-rules-update", "rescue-run", "cleanup-tun0", "recover-radio", "recover-backup", "rollback-config",
-				"internal-radio-control", "internal-radio-bands", "internal-radio-cells":
-				return ""
-			}
 		}
 	default:
 		return ""

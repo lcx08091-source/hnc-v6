@@ -5,7 +5,7 @@
 #   1) PATH 硬化: 仅在未设置 HNC_SKIP_PATH_HARDENING 与 HNC_TEST_MODE 时生效,
 #      强制将 /system/bin 置于最前, 彻底阻断阉割版 busybox ip / tc / iptables 抢道,
 #      并将各 Root 管理器目录与 /data/local/hnc/bin 放在末尾作为 applet 兜底。
-#   2) hnc_ipt_wait_args: 探测并缓存 xtables 锁等待参数 (-w 2 -> -w -> 空参数 三级回退)。
+#   2) hnc_ipt_wait_args: 探测并缓存 xtables 锁等待参数 (-w 2 或不等待)。
 #   3) hnc_provision_fallback_tools: 提前在 /data/local/hnc/bin 建立 .hnc_mc 静态副本与安全
 #      applet 软链白名单(含 awk / base64 / strings / paste, 严禁软链 ip / tc / iptables)。
 
@@ -21,153 +21,93 @@ if [ -z "${HNC_SKIP_PATH_HARDENING:-}" ] && [ -z "${HNC_TEST_MODE:-}" ]; then
 fi
 
 # hnc_ipt_wait_args [iptables_bin]
-# 输出当前环境支持的 xtables 锁等待参数: "-w 2" / "-w" / ""
+# 只缓存已验证的「-w 2」或「none」。升级遗留的裸 -w 需重探，不能无限等锁。
 hnc_ipt_wait_args() {
-    _hiw_bin="${1:-iptables}"
+    local bin=${1:-iptables} run=${HNC_DIR:-${HNC:-/data/local/hnc}}/run
+    local key=ipt file cached="" args=""
     if [ -n "${HNC_IPT_WAIT_OVERRIDE+1}" ]; then
-        printf '%s\n' "${HNC_IPT_WAIT_OVERRIDE}"
-        unset _hiw_bin
+        printf '%s\n' "$HNC_IPT_WAIT_OVERRIDE"
         return 0
     fi
-    # 兼容 test/lib.sh mock_setup: 存在 MOCK_LOG 且未显式强制探测时不污染调用日志
     if [ -n "${MOCK_LOG:-}" ] && [ -z "${HNC_IPT_FORCE_PROBE:-}" ]; then
         printf '%s\n' "-w 2"
-        unset _hiw_bin
         return 0
     fi
-    _hiw_key="ipt"
-    case "$_hiw_bin" in *ip6tables*) _hiw_key="ip6t" ;; esac
-    if [ "$_hiw_key" = "ip6t" ] && [ "${_HNC_IP6T_WAIT_PROBED:-0}" = "1" ]; then
-        printf '%s\n' "${_HNC_IP6T_WAIT_ARGS:-}"
-        unset _hiw_bin _hiw_key
-        return 0
+    case "$bin" in
+        *ip6tables*)
+            key=ip6t
+            [ "${_HNC_IP6T_WAIT_PROBED:-0}" != 1 ] || cached=${_HNC_IP6T_WAIT_ARGS:-none} ;;
+        *)  [ "${_HNC_IPT_WAIT_PROBED:-0}" != 1 ] || cached=${_HNC_IPT_WAIT_ARGS:-none} ;;
+    esac
+    file="$run/${key}_wait.args"
+    if [ -z "$cached" ] && [ -z "${HNC_IPT_FORCE_PROBE:-}" ] && [ -f "$file" ]; then
+        cached=$(cat "$file" 2>/dev/null) || cached=""
     fi
-    if [ "$_hiw_key" = "ipt" ] && [ "${_HNC_IPT_WAIT_PROBED:-0}" = "1" ]; then
-        printf '%s\n' "${_HNC_IPT_WAIT_ARGS:-}"
-        unset _hiw_bin _hiw_key
-        return 0
-    fi
-    _hiw_run="${HNC_DIR:-${HNC:-/data/local/hnc}}/run"
-    _hiw_cf="$_hiw_run/${_hiw_key}_wait.args"
-    if [ -z "${HNC_IPT_FORCE_PROBE:-}" ] && [ -f "$_hiw_cf" ]; then
-        _hiw_cached=$(cat "$_hiw_cf" 2>/dev/null)
-        case "$_hiw_cached" in
-            "-w 2"|"-w")
-                if [ "$_hiw_key" = "ip6t" ]; then
-                    _HNC_IP6T_WAIT_PROBED=1; _HNC_IP6T_WAIT_ARGS="$_hiw_cached"
-                else
-                    _HNC_IPT_WAIT_PROBED=1; _HNC_IPT_WAIT_ARGS="$_hiw_cached"
-                fi
-                printf '%s\n' "$_hiw_cached"
-                unset _hiw_bin _hiw_key _hiw_run _hiw_cf _hiw_cached
-                return 0
-                ;;
-            "none")
-                if [ "$_hiw_key" = "ip6t" ]; then
-                    _HNC_IP6T_WAIT_PROBED=1; _HNC_IP6T_WAIT_ARGS=""
-                else
-                    _HNC_IPT_WAIT_PROBED=1; _HNC_IPT_WAIT_ARGS=""
-                fi
-                printf '%s\n' ""
-                unset _hiw_bin _hiw_key _hiw_run _hiw_cf _hiw_cached
-                return 0
-                ;;
-        esac
-    fi
-    _hiw_res="-w 2"
-    _hiw_cache_ok=1
-    "$_hiw_bin" -w 2 -n -L OUTPUT >/dev/null 2>&1
-    _hiw_rc=$?
-    if [ "$_hiw_rc" -eq 0 ]; then
-        _hiw_res="-w 2"
-    elif [ "$_hiw_rc" -eq 2 ]; then
-        "$_hiw_bin" -w -n -L OUTPUT >/dev/null 2>&1
-        _hiw_rc=$?
-        if [ "$_hiw_rc" -eq 0 ]; then
-            _hiw_res="-w"
-        elif [ "$_hiw_rc" -eq 2 ]; then
-            if "$_hiw_bin" -n -L OUTPUT >/dev/null 2>&1; then
-                _hiw_res=""
+    case "$cached" in
+        "-w 2"|none) ;;
+        *)
+            if "$bin" -w 2 -n -L OUTPUT >/dev/null 2>&1; then
+                cached="-w 2"
+            elif [ "$?" = 2 ] && "$bin" -n -L OUTPUT >/dev/null 2>&1; then
+                cached=none
             else
-                _hiw_res="-w 2"
-                _hiw_cache_ok=0
+                # 锁忙、权限错误或旧写法读回失败均不能证明不支持等待参数。
+                printf '%s\n' "-w 2"
+                return 0
             fi
-        else
-            _hiw_res="-w"
-            _hiw_cache_ok=0
-        fi
+            if [ -d "$run" ] && [ -w "$run" ]; then
+                printf '%s\n' "$cached" > "$file.tmp.$$" 2>/dev/null &&
+                    mv -f "$file.tmp.$$" "$file" 2>/dev/null || rm -f "$file.tmp.$$" 2>/dev/null
+            fi ;;
+    esac
+    [ "$cached" = none ] || args=$cached
+    if [ "$key" = ip6t ]; then
+        _HNC_IP6T_WAIT_PROBED=1; _HNC_IP6T_WAIT_ARGS=$args
     else
-        # rc=4(短暂 xtables 锁竞争超时)或 rc=1 等非语法错误: 保持 -w 2 绝不清空或写死 none
-        _hiw_res="-w 2"
-        _hiw_cache_ok=0
+        _HNC_IPT_WAIT_PROBED=1; _HNC_IPT_WAIT_ARGS=$args
     fi
-    if [ "$_hiw_cache_ok" = "1" ]; then
-        if [ "$_hiw_key" = "ip6t" ]; then
-            _HNC_IP6T_WAIT_PROBED=1; _HNC_IP6T_WAIT_ARGS="$_hiw_res"
-        else
-            _HNC_IPT_WAIT_PROBED=1; _HNC_IPT_WAIT_ARGS="$_hiw_res"
-        fi
-        if [ -d "$_hiw_run" ] && [ -w "$_hiw_run" ]; then
-            if [ -n "$_hiw_res" ]; then
-                printf '%s\n' "$_hiw_res" > "$_hiw_cf.tmp.$$" 2>/dev/null \
-                    && mv -f "$_hiw_cf.tmp.$$" "$_hiw_cf" 2>/dev/null || rm -f "$_hiw_cf.tmp.$$" 2>/dev/null
-            else
-                printf 'none\n' > "$_hiw_cf.tmp.$$" 2>/dev/null \
-                    && mv -f "$_hiw_cf.tmp.$$" "$_hiw_cf" 2>/dev/null || rm -f "$_hiw_cf.tmp.$$" 2>/dev/null
-            fi
-        fi
-    fi
-    printf '%s\n' "$_hiw_res"
-    unset _hiw_bin _hiw_key _hiw_run _hiw_cf _hiw_res _hiw_rc _hiw_cache_ok
-    return 0
+    printf '%s\n' "$args"
 }
 
-# hnc_fwd_insert_pos <ipt_cmd> <target_chain>
-# 动态计算 filter/FORWARD 子链挂载位置, 严守链序锚点铁律:
-#   HNC_SCALPEL -> HNC_ISOLATE -> HNC_CTRL -> HNC_WHITELIST -> HNC_QUIC -> HNC_QUIC_APPLIM -> HNC_ENCDNS -> HNC_CONNBLK_DNS -> HNC_CONNBLK
-# 空链或无前驱链时恒返回 1。
-hnc_fwd_insert_pos() {
-    _hfip_cmd="$1"
-    _hfip_tgt="$2"
-    if [ -z "$_hfip_cmd" ] || [ -z "$_hfip_tgt" ]; then
-        echo 1
-        unset _hfip_cmd _hfip_tgt
-        return 0
-    fi
-    # shellcheck disable=SC2086
-    _hfip_pos=$($_hfip_cmd -t filter -S FORWARD 2>/dev/null | awk -v target="$_hfip_tgt" '
+# 同一份链序供挂接与读回核对。未知链也占位置，只认每条规则的首个 -j 或 -g。
+_HNC_FWD_ORDER="HNC_SCALPEL HNC_ISOLATE HNC_CTRL HNC_WHITELIST HNC_QUIC HNC_QUIC_APPLIM HNC_ENCDNS HNC_CONNBLK_DNS HNC_CONNBLK"
+hnc_fwd_query() {
+    local cmd=$1
+    [ -n "$cmd" ] && [ -n "$2" ] || { echo 1; return 0; }
+    $cmd -t filter -S FORWARD 2>/dev/null | awk -v target="$2" -v mode="$3" -v order="$_HNC_FWD_ORDER" '
         BEGIN {
-            ord["HNC_SCALPEL"] = 1
-            ord["HNC_ISOLATE"] = 2
-            ord["HNC_CTRL"] = 3
-            ord["HNC_WHITELIST"] = 4
-            ord["HNC_QUIC"] = 5
-            ord["HNC_QUIC_APPLIM"] = 6
-            ord["HNC_ENCDNS"] = 7
-            ord["HNC_CONNBLK_DNS"] = 8
-            ord["HNC_CONNBLK"] = 9
-            t_ord = ord[target] + 0
-            idx = 0
-            last_pred = 0
+            n=split(order,names," ")
+            for (i=1;i<=n;i++) rank[names[i]]=i
+            wanted=rank[target]+0
         }
-        $1 == "-A" && $2 == "FORWARD" {
+        $1=="-A" && $2=="FORWARD" {
             idx++
-            ch = ""
-            for (i = 3; i < NF; i++) {
-                if ($i == "-j" || $i == "-g") { ch = $(i+1); break }
-            }
-            if (ch != "" && (ch in ord) && ord[ch] < t_ord) {
-                last_pred = idx
+            for (i=3;i<NF;i++) if ($i=="-j" || $i=="-g") {
+                ch=$(i+1)
+                if (ch==target) {count++; at=idx}
+                else if (ch in rank) {
+                    if (rank[ch]<wanted) pred=idx
+                    else if (!succ) succ=idx
+                }
+                break
             }
         }
         END {
-            printf "%d\n", last_pred + 1
+            if (mode=="pos") printf "%d\n",pred+1
+            else if (!idx) print "probe_check"
+            else if (!count) print "missing"
+            else if (count>1 || at<pred || (succ && at>succ)) print "misordered"
+            else print "ok"
         }
-    ' 2>/dev/null)
-    case "$_hfip_pos" in ''|*[!0-9]*|0) _hfip_pos=1 ;; esac
-    printf '%s\n' "$_hfip_pos"
-    unset _hfip_cmd _hfip_tgt _hfip_pos
-    return 0
+    ' 2>/dev/null
+}
+
+# 保留旧版双参数入口。空链或无前驱时插在首位。
+hnc_fwd_insert_pos() {
+    local pos
+    pos=$(hnc_fwd_query "$1" "$2" pos)
+    case "$pos" in ''|*[!0-9]*|0) pos=1 ;; esac
+    printf '%s\n' "$pos"
 }
 
 # 兼容开机早期还没有 cmp applet 的系统，使用源工具自带的 cmp 校验副本。

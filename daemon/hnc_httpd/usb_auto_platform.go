@@ -234,6 +234,9 @@ func usbTetherState(dump string) (string, bool) {
 		// AOSP prints this at row indentation. Some ROMs use the section's
 		// indentation. Reject partial sections even when they look empty.
 		if left >= depth && (line == "Upstream wanted: true" || line == "Upstream wanted: false") {
+			if iface != "" && line == "Upstream wanted: false" {
+				return "", false
+			}
 			return iface, true
 		}
 		m := usbTetherRow.FindStringSubmatch(line)

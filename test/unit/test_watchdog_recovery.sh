@@ -14,6 +14,7 @@ wd_seed() {
     for f in iptables_manager whitelist_sync quic_block_sync connblock_sync encdns_sync webui_guard \
              hnc_offload_guard apply_app_limits apply_app_qos; do echo 'exit 0' > "$WD/bin/$f.sh"; done
     echo 'echo wlan2' > "$WD/bin/device_detect.sh"
+    echo 'case "$1" in targets) printf "wlan2 5\nap0 9\n" ;; *) echo wlan2 ;; esac' > "$WD/bin/hnc_iface.sh"
     echo 'echo "json_set $*" >> "$HNC_DIR/run/order"' > "$WD/bin/json_set.sh"
     echo 'echo "probe $HNC_PROBE_IFACE" >> "$HNC_DIR/run/order"' > "$WD/bin/capability_probe.sh"
     chmod +x "$WD/bin/capability_probe.sh"

@@ -200,8 +200,14 @@ async function verify(page, html, call) {
     await call('samples', files);
     const ui = await page.evaluate(() => statsFixture());
     const entries = await Promise.all(replies.splice(0));
-    assert.deepEqual(entries.map(x => x[0]).sort(), ['online', 'today', 'week']);
-    const results = Object.fromEntries(entries), summary = {};
+    assert.deepEqual(entries.map(x => x[0]).sort(), ['online', 'today'], '页面只需一个统计请求');
+    // 追加一次独立周查询作对照，校验嵌套窗口沿用全部字段和错误语义。
+    await page.evaluate(async () => { await (await rawFetch('/api/stats?source=legacy&range=week')).json(); });
+    const controls = await Promise.all(replies.splice(0));
+    assert.deepEqual(controls.map(x => x[0]), ['week']);
+    const results = Object.fromEntries([...entries, ...controls]), summary = {};
+    if (results.today.status === 200) assert.deepEqual(results.today.data.included.week, results.week.data);
+    else assert.equal(results.week.status, 503);
     for (const key of ['online', 'today', 'week']) {
       const { status, data } = results[key], [state, values] = expect[key];
       const available = state !== 'unavailable';
@@ -301,8 +307,8 @@ async function verify(page, html, call) {
   await checkMonth('本期零用量', row({ t: stamp, rx: 0, tx: 0 }), 'ok', 0, 0, /0 B/, /0 B/);
   await checkMonth('本期完整', month, 'ok', g, g / 2, /1\.50 GB.*150%/, /1\.50 GB.*100%/, 'var(--badge-red)');
   await checkMonth('本期部分', month + broken, 'partial', g, g / 2, /部分.*1\.50 GB/, /部分[\s\S]*1\.50 GB/);
-  await checkMonth('本期损坏', broken, 'unavailable', null, null, /不可用/, /不可用/);
+  await checkMonth('本期损坏', broken, 'unavailable', null, null, /不可用.*缺少有效计数/, /不可用.*缺少有效计数/);
   await checkMonth('本期恢复', row({ t: stamp, rx: g / 2, tx: g / 4 }), 'ok', g / 2, g / 4, /768\.0 MB.*75%/, /768\.0 MB.*100%/);
   assert.deepEqual(errors, []);
-  console.log('PASS 14 组真实统计读取，共 30 个 GET，无额外网络请求或页面异常');
+  console.log('PASS 14 组真实统计读取，页面 22 个 GET，另有 8 次独立周查询作对照，无额外请求或页面异常');
 }

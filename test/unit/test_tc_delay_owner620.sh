@@ -59,7 +59,7 @@ WRAP
     wait "$worker" || rc=$?
     [ "$rc" = 14 ] && tc_lock_verify && ! grep -Eq '^DELAY_(APPLY_MODE|ROLLBACK)=' "$HNC_DIR/old" &&
         grep -qx DELAY_APPLY_MODE=full "$HNC_DIR/new" &&
-        grep -qx 'wlan2 5 0 93 0 full' "$HNC_DIR/run/tc_delay_5" &&
+        grep -qx 'wlan2 5 0 93 0 full ifb0:6' "$HNC_DIR/run/tc_delay_5" &&
         grep -qx '5 0 93 0' "$HNC_DIR/run/tc_netem_wlan2.5" &&
         grep -qx '6 0 93 0' "$HNC_DIR/run/tc_netem_ifb0.5" &&
         grep -q 'delay 0ms 93ms' "$HNC_DIR/tc-ifb0.leaf" &&

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net"
 	"os"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -232,4 +233,56 @@ func TestM4StatsCycle650RetryPublish(t *testing.T) {
 		}
 		c.check(t, 2, 600)
 	})
+}
+
+func TestM4StatsCycleAfterInstall(t *testing.T) {
+	for _, step := range []string{"unmeasured", "ready", "readFailed"} {
+		t.Run(step, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c := newStatsCycle650(t, true)
+				c.view.Store(activity.Snapshot{OK: true, Hotspot: true, Clients: 1, Level: activity.LevelBackground, Quiet: true})
+				priorDir := natRunDir
+				natRunDir = filepath.Dir(m4DevicesFlat)
+				t.Cleanup(func() { natRunDir = priorDir })
+				if err := os.WriteFile(filepath.Join(natRunDir, "hnc_state"), []byte("ACTIVE:wlan2\n"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				installed := filepath.Join(natRunDir, "rules.ready")
+				iptablesMgrPath = filepath.Join(natRunDir, "install")
+				script := `[ "$1" = ensure_stats_online ] && [ "$2" = add_only ] && echo ok > "` + installed + `"`
+				if err := os.WriteFile(iptablesMgrPath, []byte(script), 0600); err != nil {
+					t.Fatal(err)
+				}
+				c.runner.statsFn = func() (map[string][2]int64, error) {
+					c.calls.Add(1)
+					if step != "ready" {
+						if _, err := os.Stat(installed); err != nil {
+							return map[string][2]int64{}, nil
+						}
+						if step == "readFailed" {
+							return nil, os.ErrPermission
+						}
+					}
+					return map[string][2]int64{c.entry.IP.String(): {48, 24}}, nil
+				}
+				c.start(t)
+				if _, err := os.Stat(installed); err != nil {
+					t.Fatal("首次补装未执行", err)
+				}
+				calls, rx := int32(2), int64(48)
+				if step == "ready" {
+					calls = 1
+				} else {
+					c.check(t, 1, -1)
+				}
+				if step == "readFailed" {
+					rx = -1
+				}
+				advanceStats650(m4IdleTickMS * time.Millisecond)
+				c.check(t, calls, rx)
+				advanceStats650(2 * m4StatsTTL)
+				c.check(t, calls, rx)
+			})
+		})
+	}
 }

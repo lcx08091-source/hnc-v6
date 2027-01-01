@@ -47,7 +47,7 @@
 // ── 时间线 ────────────────────────────────────────────────────────────────
 //   前台变化即开/关会话 {app_id, name, category, start, end, confidence(按轮平均)};
 //   同一应用间隔 ≤ 120 秒重新成为前台 → 并回上一段。会话结束时间 = 该应用最后活跃时间。
-//   run/fg_timeline.YYYYMMDD.json(本地日期, 跨 0 点切开), 每分钟随 app_usage 落盘,
+//   data/fg_timeline.YYYYMMDD.json(本地日期, 跨 0 点切开), 每分钟随 app_usage 落盘,
 //   保留今天 + 前 7 天; 每天最多 128 台设备 × 600 段(满了丢最短的已结束段)。
 //
 //   GET /api/fg_timeline?mac=<可选>&days=1..8
@@ -60,6 +60,8 @@ package main
 
 import (
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
+	"errors"
 	"math"
 	"net/http"
 	"os"
@@ -70,6 +72,7 @@ import (
 	"sync"
 	"time"
 
+	"hnc.io/dpid/runfs"
 	"hnc.io/dpid/tzlocal"
 )
 
@@ -246,20 +249,28 @@ type fgSession struct {
 }
 
 type fgDay struct {
-	Date    string                 `json:"date"`
-	Devices map[string][]fgSession `json:"devices"`
+	source     os.FileInfo // 上次成功读取或提交的快照
+	legacy     bool        // 来自只读的旧目录，迁出时主文件必须仍不存在
+	readErr    error       // 读取旧表失败后，新会话暂留内存，不能单独覆盖原件。
+	saveFailed bool
+	Date       string                 `json:"date"`
+	Devices    map[string][]fgSession `json:"devices"`
 }
 
 type fgModel struct {
-	mu    sync.Mutex
-	devs  map[string]*fgDev
-	conns map[string]*fgConn
-	last  time.Time
-	dt    float64
-	day   *fgDay
-	dirty bool
-	dir   string     // 落盘目录(load 设置; 为空 = 不落盘, 单测用)
-	cmp   *fgCompare // v5.27 T4: 经典 / HMM 对比统计(fg_hmm.go)
+	// 日切和刷新按同一顺序提交，防止较早的刷新快照覆盖刚补齐的午夜段。
+	// 写者先取 saveMu 再取 mu，查询只取 mu。
+	saveMu  sync.Mutex
+	pending map[string]*fgDay // 已结束但尚未写成的日期，最多保留前 fgKeepDays 天
+	mu      sync.Mutex
+	devs    map[string]*fgDev
+	conns   map[string]*fgConn
+	last    time.Time
+	dt      float64
+	day     *fgDay
+	dirty   bool
+	dir     string     // 落盘目录(load 设置; 为空 = 不落盘, 单测用)
+	cmp     *fgCompare // v5.27 T4: 经典 / HMM 对比统计(fg_hmm.go)
 	// engine v5.27 T4: 返回当前前台引擎; nil = 用 engineCur(load / flush / 切换动作时从
 	// data/dpi_experiment.json 刷新, 每轮 step 不做文件 I/O)
 	engine    func() string
@@ -507,6 +518,8 @@ func (m *fgModel) reset(at time.Time) {
 
 // step 一轮。level = 当前活动档(仅用于 view 的 tick/粗略标记; 打分只看实际间隔)。
 func (m *fgModel) step(now time.Time, obs []fgObs, level string) {
+	m.saveMu.Lock()
+	defer m.saveMu.Unlock()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	dt := 10.0
@@ -929,7 +942,7 @@ func (m *fgModel) decideLocked(mac string, d *fgDev, now time.Time, dt float64, 
 			if start.IsZero() || start.After(now) {
 				start = now
 			}
-			d.since = m.openSessionLocked(mac, d, a, start)
+			d.since = m.openSessionLocked(mac, d, fgSession{App: a.id, Name: fgDisplayName(a), Cat: a.cat, Start: start.Unix()})
 		} else {
 			d.since = time.Time{}
 		}
@@ -1299,10 +1312,24 @@ func fgMidnight(t time.Time) time.Time {
 	return localDayStart(t)
 }
 
+// 启动时的墙钟可能还没校正。首次采样和切回旧日期都应先恢复该日的历史。
+func (m *fgModel) useDayLocked(date string) {
+	m.day = m.pending[date]
+	delete(m.pending, date)
+	m.dirty = m.day != nil
+	var err error
+	if m.day == nil && m.dir != "" {
+		m.day, err = readFgDay(m.dir, date)
+	}
+	if m.day == nil {
+		m.day = &fgDay{Date: date, Devices: map[string][]fgSession{}, readErr: err}
+	}
+}
+
 func (m *fgModel) rollDayLocked(now time.Time) {
 	date := now.Format("20060102")
 	if m.day == nil {
-		m.day = &fgDay{Date: date, Devices: map[string][]fgSession{}}
+		m.useDayLocked(date)
 		return
 	}
 	if m.day.Date == date {
@@ -1326,43 +1353,56 @@ func (m *fgModel) rollDayLocked(now time.Time) {
 			}
 			if d.shown != "" && s.End >= mid.Unix()-int64(fgPauseHold/time.Second) {
 				l[n-1].End = mid.Unix() // 仍在用: 旧一天的段延到 0 点, 新一天从 0 点接上
-				re = append(re, reopen{mac, fgSession{App: s.App, Name: s.Name, Cat: s.Cat, Start: mid.Unix(), End: max(mid.Unix(), s.End), Conf: s.Conf, N: 1}})
+				re = append(re, reopen{mac, fgSession{App: s.App, Name: s.Name, Cat: s.Cat, Start: mid.Unix(), End: s.End, Conf: s.Conf, N: 1}})
+			}
+			if l[n-1].End != s.End {
+				m.dirty = true
 			}
 		}
 		d.open = false
 	}
 	if m.dirty && m.dir != "" {
-		_ = fgSaveDay(m.dir, m.day)
+		if _, err := fgSaveDay(m.dir, m.day); err != nil {
+			m.day.saveFailed = true
+			if m.pending == nil {
+				m.pending = make(map[string]*fgDay)
+			}
+			// 整张旧表移交给重试队列。新日使用独立对象，重试直接替换文件，不重复追加。
+			m.pending[m.day.Date] = m.day
+		}
 	}
-	m.day = &fgDay{Date: date, Devices: map[string][]fgSession{}}
-	m.dirty = len(re) > 0
+	m.useDayLocked(date)
+	if len(m.pending) > fgKeepDays {
+		oldest := ""
+		for date := range m.pending {
+			if oldest == "" || date < oldest {
+				oldest = date
+			}
+		}
+		delete(m.pending, oldest)
+	}
 	for _, r := range re {
-		m.day.Devices[r.mac] = []fgSession{r.s}
-		m.devs[r.mac].open = true
-		m.devs[r.mac].since = mid
+		d := m.devs[r.mac]
+		d.since = m.openSessionLocked(r.mac, d, r.s)
 	}
 }
 
 // openSessionLocked 开一段(或并回同应用的上一段), 返回该段开始时间
-func (m *fgModel) openSessionLocked(mac string, d *fgDev, a *fgApp, start time.Time) time.Time {
+func (m *fgModel) openSessionLocked(mac string, d *fgDev, s fgSession) time.Time {
 	if m.day == nil {
-		return start
+		return time.Unix(s.Start, 0)
 	}
 	l, ok := m.day.Devices[mac]
 	if !ok && len(m.day.Devices) >= fgMaxDevsPerDay {
-		return start
+		return time.Unix(s.Start, 0)
 	}
-	st := start.Unix()
-	if mid := fgMidnight(m.last).Unix(); st < mid {
-		st = mid // 跨 0 点: 今天的时间线从 0 点算起
-	}
+	s.Start = max(s.Start, fgMidnight(m.last).Unix()) // 跨日从今天的日首算起
 	if n := len(l); n > 0 {
 		last := &l[n-1]
-		if st < last.End {
-			st = last.End // 和上一段不重叠
-		}
-		if last.App == a.id && st-last.End <= int64(fgMergeGap/time.Second) {
-			last.Name, last.Cat = fgDisplayName(a), a.cat
+		s.Start = max(s.Start, last.End) // 和已记的上一段不重叠
+		if last.App == s.App && s.Start-last.End <= int64(fgMergeGap/time.Second) {
+			last.Name, last.Cat = s.Name, s.Cat
+			last.End = max(last.End, s.End)
 			d.open, m.dirty = true, true
 			return time.Unix(last.Start, 0)
 		}
@@ -1370,10 +1410,10 @@ func (m *fgModel) openSessionLocked(mac string, d *fgDev, a *fgApp, start time.T
 	if len(l) >= fgMaxSessPerDev {
 		l = fgDropShortest(l)
 	}
-	l = append(l, fgSession{App: a.id, Name: fgDisplayName(a), Cat: a.cat, Start: st, End: st})
-	m.day.Devices[mac] = l
+	s.End = max(s.Start, s.End)
+	m.day.Devices[mac] = append(l, s)
 	d.open, m.dirty = true, true
-	return time.Unix(st, 0)
+	return time.Unix(s.Start, 0)
 }
 
 func fgDropShortest(l []fgSession) []fgSession {
@@ -1434,39 +1474,134 @@ func fgDayPath(hncDir, date string) string {
 	return filepath.Join(hncDir, "data", "fg_timeline."+date+".json")
 }
 
-func fgSaveDay(hncDir string, d *fgDay) error {
+var errFgDay = errors.New("invalid foreground timeline")
+
+func fgSaveDay(hncDir string, d *fgDay) (os.FileInfo, error) {
+	if hncDir == "" || d == nil || !validAppDate(d.Date) || !d.validSessions() {
+		return nil, errFgDay
+	}
+	if d.readErr != nil {
+		return nil, d.readErr
+	}
+	path := fgDayPath(hncDir, d.Date)
+	if err := backupDirCheck(filepath.Dir(path), false); err != nil {
+		return nil, err
+	}
 	b, err := json.Marshal(d)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return discoverWriteAtomic(fgDayPath(hncDir, d.Date), b)
+	if len(b) > appDayMaxBytes {
+		return nil, errFgDay
+	}
+	// 首次发布主文件前，也不能遮住刚恢复或替换的旧目录文件。
+	previous := d.source
+	if d.legacy || previous == nil {
+		current, err := statusFileInfo(filepath.Join(hncDir, "run", filepath.Base(path)), appDayMaxBytes)
+		if err != nil && !os.IsNotExist(err) || !sameStatusFile(previous, current) {
+			return nil, errFgDay
+		}
+		previous = nil
+	}
+	// 单写者已持有 saveMu。提交前核对文件身份，无需每分钟重读整张日表。
+	return runfs.PublishSnapshot(path, b, 0644, previous)
+}
+
+func readFgDay(hncDir, date string) (*fgDay, error) {
+	if hncDir == "" || !validAppDate(date) {
+		return nil, errFgDay
+	}
+	path := fgDayPath(hncDir, date)
+	st, err := statusFileInfo(path, appDayMaxBytes)
+	legacy := os.IsNotExist(err)
+	if legacy {
+		path = filepath.Join(hncDir, "run", filepath.Base(path))
+		st, err = statusFileInfo(path, appDayMaxBytes)
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	b, err := runfs.ReadRegularTail(path, st, appDayMaxBytes)
+	if err != nil {
+		return nil, err
+	}
+	var d fgDay
+	if jsonv2.Unmarshal(b, &d, jsonv2.MatchCaseInsensitiveNames(true)) != nil ||
+		d.Date != "" && d.Date != date || !d.validSessions() {
+		return nil, errFgDay
+	}
+	d.Date, d.source, d.legacy = date, st, legacy
+	return &d, nil
+}
+
+func (d *fgDay) validSessions() bool {
+	if d.Devices == nil || len(d.Devices) > fgMaxDevsPerDay {
+		return false
+	}
+	for mac, sessions := range d.Devices {
+		if mac == "" || sessions == nil || len(sessions) > fgMaxSessPerDev {
+			return false
+		}
+		for i := range sessions {
+			s := &sessions[i]
+			if s.App == "" || s.Start <= 0 || s.End < s.Start {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func fgLoadDay(hncDir, date string) *fgDay {
-	b, err := os.ReadFile(fgDayPath(hncDir, date))
-	if err != nil {
-		b, err = os.ReadFile(filepath.Join(hncDir, "run", "fg_timeline."+date+".json"))
+	d, _ := readFgDay(hncDir, date)
+	return d
+}
+
+// 加载前已在内存中记录的会话接到旧表末尾。重叠或超出上限时保留两份，不猜测合并。
+func (d *fgDay) restore(old *fgDay, err error) {
+	d.readErr = err
+	if old == nil {
+		return
 	}
-	if err != nil {
-		return nil
-	}
-	var d fgDay
-	if json.Unmarshal(b, &d) != nil || d.Devices == nil {
-		return nil
-	}
-	d.Date = date
-	for mac, l := range d.Devices {
-		if len(l) > fgMaxSessPerDev {
-			d.Devices[mac] = l[len(l)-fgMaxSessPerDev:]
+	for mac, rows := range d.Devices {
+		prev := old.Devices[mac]
+		if len(prev)+len(rows) > fgMaxSessPerDev || len(prev) > 0 && len(rows) > 0 && prev[len(prev)-1].End > rows[0].Start {
+			d.readErr = errFgDay
+			return
 		}
+		old.Devices[mac] = append(prev, rows...)
 	}
-	return &d
+	if len(old.Devices) > fgMaxDevsPerDay {
+		d.readErr = errFgDay
+		return
+	}
+	d.Devices, d.source, d.legacy = old.Devices, old.source, old.legacy
+}
+
+// 仅旧表未读出时随分钟刷新重试。saveMu 保护写者，读盘时不占用查询锁。
+func (m *fgModel) retryDay(d *fgDay) {
+	if d == nil || d.readErr == nil {
+		return
+	}
+	old, err := readFgDay(m.dir, d.Date)
+	m.mu.Lock()
+	d.restore(old, err)
+	m.mu.Unlock()
 }
 
 // load 设置落盘目录并载入今天已有的时间线(AppUsageLoop 启动时调用)
 func (m *fgModel) load(hncDir string, now time.Time) {
+	m.saveMu.Lock()
+	defer m.saveMu.Unlock()
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.dir != "" && m.dir != hncDir {
+		m.resetLocked(m.last)
+		m.pending, m.day, m.dirty = nil, nil, false
+	}
 	m.dir = hncDir
 	if hncDir != "" {
 		_ = os.MkdirAll(filepath.Join(hncDir, "data"), 0o755)
@@ -1474,24 +1609,31 @@ func (m *fgModel) load(hncDir string, now time.Time) {
 	m.cmp.load(hncDir) // v5.27 T4: 对比统计
 	m.engineCur = fgEngineFor(hncDir)
 	date := now.Format("20060102")
-	if d := fgLoadDay(hncDir, date); d != nil {
-		if m.day != nil && m.day.Date == date {
-			for mac, l := range m.day.Devices { // 已经在内存里记了的接在后面
-				d.Devices[mac] = append(d.Devices[mac], l...)
-			}
+	if m.day != nil && m.day.Date == date {
+		if m.day.source == nil && hncDir != "" {
+			m.day.restore(readFgDay(hncDir, date))
 		}
+	} else if d := fgLoadDay(hncDir, date); d != nil {
 		m.day = d
 	}
 }
 
 // flush 有变化就落盘, 并清理 7 天前的文件(随 appUsageFlush 每分钟一次)
 func (m *fgModel) flush(now time.Time) {
+	m.saveMu.Lock()
+	defer m.saveMu.Unlock()
+	m.retryDay(m.day)
 	m.mu.Lock()
 	dir := m.dir
+	pending := m.pending
 	var cp *fgDay
 	if dir != "" && m.dirty && m.day != nil {
-		cp = m.day.copy()
-		m.dirty = false
+		if m.day.readErr != nil {
+			m.day.saveFailed = true
+		} else {
+			cp = m.day.copy()
+			m.dirty = false
+		}
 	}
 	var cmpB []byte // v5.27 T4: 对比统计随 fg 每分钟落盘
 	if dir != "" && m.cmp.dirty {
@@ -1511,16 +1653,36 @@ func (m *fgModel) flush(now time.Time) {
 		m.mu.Unlock()
 	}
 	if cp != nil {
-		if err := fgSaveDay(dir, cp); err != nil {
-			m.mu.Lock()
+		st, err := fgSaveDay(dir, cp)
+		m.mu.Lock()
+		m.day.saveFailed = err != nil
+		if err != nil {
 			m.dirty = true
-			m.mu.Unlock()
+		} else {
+			m.day.source, m.day.legacy = st, false
 		}
+		m.mu.Unlock()
 	}
-	if !clockSane(dir, now) {
+	cut := ""
+	if clockSane(dir, now) {
+		cut = tzlocal.CivilDate(now, -fgKeepDays).Format("20060102")
+	}
+	// saveMu 排除了写者并发改日；查询仍可读取未提交的完整旧表。
+	// 某一天仍不可写时，保留该天并继续重试其他日期。
+	for date, d := range pending {
+		if date >= cut {
+			m.retryDay(d)
+			if _, err := fgSaveDay(dir, d); err != nil {
+				continue
+			}
+		}
+		m.mu.Lock()
+		delete(m.pending, date)
+		m.mu.Unlock()
+	}
+	if cut == "" {
 		return
 	}
-	cut := tzlocal.CivilDate(now, -fgKeepDays).Format("20060102")
 	for _, sub := range []string{"data", "run"} {
 		ents, _ := os.ReadDir(filepath.Join(dir, sub))
 		for _, e := range ents {
@@ -1535,15 +1697,16 @@ func (m *fgModel) flush(now time.Time) {
 }
 
 func (d *fgDay) copy() *fgDay {
-	out := &fgDay{Date: d.Date, Devices: make(map[string][]fgSession, len(d.Devices))}
+	out := *d
+	out.Devices = make(map[string][]fgSession, len(d.Devices))
 	for k, l := range d.Devices {
-		out.Devices[k] = append([]fgSession(nil), l...)
+		out.Devices[k] = append([]fgSession{}, l...)
 	}
-	return out
+	return &out
 }
 
-// dayCopy 某天时间线(今天取内存副本, 其余读文件); openMAC = 今天仍打开着会话的设备
-func (m *fgModel) dayCopy(date string) (*fgDay, map[string]bool) {
+// dayCopy 某天时间线(今天和待重试日取内存副本, 其余读文件); openMAC = 今天仍打开着会话的设备
+func (m *fgModel) dayCopy(date string) (*fgDay, map[string]bool, error) {
 	m.mu.Lock()
 	if m.day != nil && m.day.Date == date {
 		cp := m.day.copy()
@@ -1554,14 +1717,20 @@ func (m *fgModel) dayCopy(date string) (*fgDay, map[string]bool) {
 			}
 		}
 		m.mu.Unlock()
-		return cp, open
+		return cp, open, cp.readErr
+	}
+	if d := m.pending[date]; d != nil {
+		cp := d.copy()
+		m.mu.Unlock()
+		return cp, nil, cp.readErr
 	}
 	dir := m.dir
 	m.mu.Unlock()
 	if dir == "" {
-		return nil, nil
+		return nil, nil, nil
 	}
-	return fgLoadDay(dir, date), nil
+	d, err := readFgDay(dir, date)
+	return d, nil, err
 }
 
 // ─── 发布给 /api/devices ─────────────────────────────────────────────
@@ -1624,11 +1793,12 @@ func (s *server) apiFgTimeline(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid mac"})
 		return
 	}
-	resolve := macAliasResolver(s.hncDir)
-	if mac != "" {
-		mac = resolve(mac)
+	now, pending := clockReportAt(s.hncDir, time.Now())
+	out := s.fgTimelinePayload(fgSt, mac, days, now)
+	if pending {
+		out["clock_pending"] = true
 	}
-	writeJSON(w, http.StatusOK, s.fgTimelinePayload(fgSt, mac, days, time.Now(), resolve))
+	writeJSON(w, http.StatusOK, out)
 }
 
 type fgOutSess struct {
@@ -1645,19 +1815,48 @@ type fgOutSess struct {
 }
 
 type fgOutApp struct {
-	AppID     string  `json:"app_id"`
-	Name      string  `json:"name"`
-	Category  string  `json:"category"`
-	FgSec     int64   `json:"fg_sec"`
-	FgMin     float64 `json:"fg_min"`
-	Sessions  int     `json:"sessions"`
-	ActiveSec uint64  `json:"active_sec"` // app_time.go 字节阈值口径(对照)
+	AppID          string  `json:"app_id"`
+	Name           string  `json:"name"`
+	Category       string  `json:"category"`
+	FgSec          int64   `json:"fg_sec"`
+	FgMin          float64 `json:"fg_min"`
+	Sessions       int     `json:"sessions"`
+	ActiveSec      uint64  `json:"active_sec"`                // app_time.go 字节阈值口径(对照)
+	ActiveRecorded bool    `json:"active_recorded,omitempty"` // 有对应样本，含确实记为零的时长
 }
 
-func (s *server) fgTimelinePayload(m *fgModel, mac string, days int, now time.Time, resolve func(string) string) map[string]interface{} {
-	if resolve == nil {
-		resolve = func(x string) string { return x }
+// 时间线和字节阈值时长各按选中设备计算覆盖。前台有记录不代表当天读到了对照时长。
+func fgHistoryDate(h *appHistoryStatus, date string, err error) *appDaySample {
+	if err != nil && h.reason == "" {
+		h.reason = "read_failed"
+		if errors.Is(err, errFgDay) || errors.Is(err, errAppDay) {
+			h.reason = "invalid_day"
+		}
 	}
+	h.samples = append(h.samples, appDaySample{date: date, failed: err != nil})
+	return &h.samples[len(h.samples)-1]
+}
+
+func fgHistoryReport(h appHistoryStatus, out map[string]any) {
+	missing := false
+	for i, day := range h.samples {
+		if h.byMAC && h.reason == "aliases_unavailable" {
+			h.samples[i].failed = true
+		}
+		h.found = h.found || day.found
+		missing = missing || !day.found
+	}
+	if h.found && missing && h.reason == "" && len(h.losses) == 0 {
+		h.reason = "missing_days"
+	}
+	h.report(out)
+}
+
+func (s *server) fgTimelinePayload(m *fgModel, mac string, days int, now time.Time) map[string]interface{} {
+	history := appHistoryStatus{byMAC: mac != ""}
+	resolve := history.resolver(s.hncDir)
+	mac = resolve(mac)
+	active := history
 	sample := s.usageObservation(now)
 	// 一个采样窗口内也可能已断开或换主。只为仍有归属的原始设备标记进行中，
 	// 合并后的历史时段不能借用另一台当前在线设备的地址。
@@ -1668,18 +1867,22 @@ func (s *server) fgTimelinePayload(m *fgModel, mac string, days int, now time.Ti
 	sessions := []fgOutSess{}
 	byApp := map[string]*fgOutApp{}
 	since := ""
+	var pendingDates []string
 	var total int64
 	var engMix [3]int64 // v5.28 B4: 各节拍段的时长(秒)汇总
 	for i := days - 1; i >= 0; i-- {
 		date := tzlocal.CivilDate(now, -i).Format("20060102")
-		d, open := m.dayCopy(date)
+		d, open, err := m.dayCopy(date)
+		fgSample := fgHistoryDate(&history, date, err)
 		if d != nil {
-			if since == "" {
-				since = date
+			if d.saveFailed {
+				pendingDates = append(pendingDates, date)
 			}
 			macs := make([]string, 0, len(d.Devices))
 			for k := range d.Devices {
-				macs = append(macs, k)
+				if !isSimMAC(strings.ToLower(k)) {
+					macs = append(macs, k)
+				}
 			}
 			sort.Strings(macs)
 			for _, raw := range macs {
@@ -1688,6 +1891,9 @@ func (s *server) fgTimelinePayload(m *fgModel, mac string, days int, now time.Ti
 					continue
 				}
 				l := d.Devices[raw]
+				if since == "" && len(l) != 0 {
+					since = date
+				}
 				for j, ss := range l {
 					sec := ss.End - ss.Start
 					if sec < 0 {
@@ -1699,6 +1905,7 @@ func (s *server) fgTimelinePayload(m *fgModel, mac string, days int, now time.Ti
 						engMix[i] += sec
 					}
 					sessions = append(sessions, o)
+					fgSample.add(sec > 0)
 					a := byApp[ss.App]
 					if a == nil {
 						a = &fgOutApp{AppID: ss.App, Name: ss.Name, Category: ss.Cat}
@@ -1711,7 +1918,20 @@ func (s *server) fgTimelinePayload(m *fgModel, mac string, days int, now time.Ti
 			}
 		}
 		// 对照: app_time 口径的活跃秒数
-		if ad := appUsageDayCopy(s.hncDir, date); ad != nil {
+		ad, err := copyAppUsageDay(s.hncDir, date)
+		activeSample := fgHistoryDate(&active, date, err)
+		if i == 0 && err == nil {
+			gap := s.appHistoryGap(now, ad)
+			activeSample.failed = gap != ""
+			if gap == "aliases_unavailable" {
+				// 重启后也可能由同日回执发现别名表丢失，两个口径依赖同一份归属。
+				history.reason, active.reason = gap, gap
+			} else if active.reason == "" {
+				active.reason = gap
+			}
+		}
+		if ad != nil {
+			active.losses = append(active.losses, ad.EventLoss...)
 			for _, cells := range ad.Active {
 				for mk, sec := range cells {
 					sep := strings.IndexByte(mk, '|')
@@ -1729,6 +1949,8 @@ func (s *server) fgTimelinePayload(m *fgModel, mac string, days int, now time.Ti
 						byApp[id] = a
 					}
 					a.ActiveSec += uint64(sec)
+					a.ActiveRecorded = true
+					activeSample.add(sec > 0)
 				}
 			}
 		}
@@ -1755,12 +1977,20 @@ func (s *server) fgTimelinePayload(m *fgModel, mac string, days int, now time.Ti
 	})
 	out := map[string]interface{}{
 		"ok": true, "mac": mac, "days": days, "since": since, "now": now.Unix(),
-		"sessions": sessions, "by_app": apps, "total_fg_sec": total,
+		"window_start": tzlocal.DayStart(now, 1-days).Unix(),
+		"sessions":     sessions, "by_app": apps, "total_fg_sec": total,
 		"merge_gap_sec": int(fgMergeGap / time.Second), "keep_days": fgKeepDays + 1,
 		// v5.28 B4: 前台时间线按节拍的时长占比(影子, 供人工判断合理性)
 		"engagement_mix": map[string]int64{
 			"interactive": engMix[0], "passive": engMix[1], "background": engMix[2],
 		},
+	}
+	fgHistoryReport(history, out)
+	comparison := map[string]any{}
+	fgHistoryReport(active, comparison)
+	out["active_history"] = comparison
+	if len(pendingDates) > 0 {
+		out["save_pending_dates"] = pendingDates
 	}
 	if mac != "" {
 		out["current"] = nil

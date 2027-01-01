@@ -61,10 +61,14 @@ func resolveTCQoSMode(dir string, root map[string]any, read func(string) ([]byte
 	return "compat"
 }
 
+func explicitQoSScale(root map[string]any) (int, bool) {
+	saved := strings.Trim(anyToRuleString(root["tc_qos_scale"]), " \t")
+	return parseQoSPercent(strings.TrimRight(strings.TrimSuffix(saved, "%"), " \t"))
+}
+
 func resolveTCQoS(dir string, root map[string]any, read func(string) ([]byte, error)) tcQoSConfig {
 	q := tcQoSConfig{mode: resolveTCQoSMode(dir, root, read)}
-	saved := strings.Trim(anyToRuleString(root["tc_qos_scale"]), " \t")
-	q.scale, q.explicit = parseQoSPercent(strings.TrimRight(strings.TrimSuffix(saved, "%"), " \t"))
+	q.scale, q.explicit = explicitQoSScale(root)
 	if !q.explicit {
 		// 旧运行缓存允许 50..120 以外的值，沿用脚本的截断规则。
 		v := strings.NewReplacer(" ", "", "\r", "", "%", "").Replace(qosMarker(dir, "tc_qos_scale", read))

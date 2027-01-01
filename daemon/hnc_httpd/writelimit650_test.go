@@ -110,7 +110,8 @@ func TestWriteCooldown650HTTP(t *testing.T) {
 		t.Helper()
 		checkWriteReply650(t, featureResponse630(h, r), status, retry)
 	}
-	ack := func() *http.Request { return browser("POST", "/api/rollback_ack", "{}") }
+	ackBody := seedRollbackAck(t, s)
+	ack := func() *http.Request { return browser("POST", "/api/rollback_ack", ackBody) }
 	action := func() *http.Request { return browser("POST", "/api/action", markRead650) }
 
 	for range 59 {
@@ -140,7 +141,7 @@ func TestWriteCooldown650HTTP(t *testing.T) {
 	if stream.Code != 200 || !stream.Flushed || !strings.HasPrefix(stream.Body.String(), "event: changed\n") {
 		t.Fatal("写冷却影响了已授权的推送", stream.Code, stream.Body)
 	}
-	check(notifReq621("POST", "/api/rollback_ack", "{}"), 200, 0)
+	check(notifReq621("POST", "/api/rollback_ack", ackBody), 200, 0)
 	for _, r := range []*http.Request{ack(), action()} {
 		r.Header.Del("X-HNC-CSRF")
 		check(r, 400, 0)
@@ -162,7 +163,7 @@ func TestWriteCooldown650Concurrent(t *testing.T) {
 			t.Fatal("本机写入配额不足")
 		}
 	}
-	reqs := []*http.Request{notifReq621("POST", "/api/action", markRead650), notifReq621("POST", "/api/rollback_ack", "{}")}
+	reqs := []*http.Request{notifReq621("POST", "/api/action", markRead650), notifReq621("POST", "/api/rollback_ack", seedRollbackAck(t, s))}
 	paths := []string{"run/alerts_seen.json", "data/rollback.ack"}
 	replies := make([]*httptest.ResponseRecorder, len(reqs))
 	var wg sync.WaitGroup

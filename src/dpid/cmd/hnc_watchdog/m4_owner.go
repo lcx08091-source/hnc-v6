@@ -25,9 +25,11 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"net"
 	"net/netip"
@@ -192,7 +194,8 @@ type m4GoRunner struct {
 	subscribeFn func() (m4NeighSource, error)
 	dumpIfFn    func(int) ([]neigh.Entry, error)
 	ifIndexFn   func(string) (int, error)
-	statsOwners devscan.StatsOwners // 仅写者使用，与 lastStatsMap 同时更新
+	statsParts  map[string]devscan.FamilyStats // 仅写者使用，成功后附到本次地址归属
+	statsOwners devscan.StatsOwners            // 仅写者使用，与 lastStatsMap 同时更新
 	statsCmdFn  func() (map[string][2]int64, error)
 	statsFn     func() (map[string][2]int64, error) // 单测可选覆写钩子别名
 	blacklistFn func() map[string]bool
@@ -202,16 +205,20 @@ type m4GoRunner struct {
 	lastArpFallback  string
 
 	// 新增字段一律置于结构体尾部(无 64 位原子字段, 严守 32 位 ARMv7 8 字节原子对齐铁律)
-	atomicIfIdx            atomic.Int32
-	clearOnStop            atomic.Bool
-	stopMu                 sync.Mutex
-	writeGen               uint64
-	resyncCh               chan struct{}
-	hadClients             bool         // 上一次成功落盘的在线状态，由 m4WriteMu 保护
-	jsonSource, flatSource os.FileInfo  // 两表均已提交的代次，由 m4WriteMu 保护
-	alertSyncIndex         atomic.Int32 // 最近完整同步的 ifindex，失败则暂停设备通知
-	statsV6Paired          atomic.Bool  // 本轮热点是否已读到成对发布的 IPv6 结转文件
-	nextStatsPoll          time.Time    // 仅写者使用，补采失败也要限频，不改上次成功采样时间
+	atomicIfIdx                            atomic.Int32
+	clearOnStop                            atomic.Bool
+	stopMu                                 sync.Mutex
+	writeGen                               uint64
+	resyncCh                               chan struct{}
+	hadClients                             bool         // 上一次成功落盘的在线状态，由 m4WriteMu 保护
+	jsonSource, flatSource, flatGeneration os.FileInfo  // 两表均已提交的代次，由 m4WriteMu 保护
+	alertSyncIndex                         atomic.Int32 // 最近完整同步的 ifindex，失败则暂停设备通知
+	statsV6Paired                          atomic.Bool  // 本轮热点是否已读到成对发布的 IPv6 结转文件
+	nextStatsPoll                          time.Time    // 仅写者使用，补采失败也要限频，不改上次成功采样时间
+
+	statsHint m4StatsHint
+	portCache *m4WiFiPorts                // 仅写者缓存已核实的 Wi-Fi 角色
+	ports     atomic.Pointer[m4WiFiPorts] // 已完成全量同步的接口快照
 }
 
 // 写盘和刷新回执分别退避，设备表成功时不重复采集来弥补回执故障。
@@ -271,13 +278,33 @@ func newM4GoRunner(iface string) *m4GoRunner {
 	return r
 }
 
+// 备注表经原子替换发布。相同大小、相同时间写入时也要辨认文件是否变化。
+func changedNamesFile(path string, old os.FileInfo) os.FileInfo {
+	st, err := os.Lstat(path)
+	if err != nil || !runfs.ValidRegular(st) {
+		return nil
+	}
+	if old != nil && os.SameFile(old, st) && old.Size() == st.Size() && old.ModTime().Equal(st.ModTime()) {
+		return nil
+	}
+	return st
+}
+
 // applyHooks 名字解析钩子注入(T2: devname 全链; 测试可整体替换)。
 func (r *m4GoRunner) applyHooks() {
 	fast, full := r.hooks.Fast, r.hooks.Full
 	if fast == nil && r.resolver != nil {
 		res := r.resolver
+		// Fast 只在设备表锁内调用。整轮共用一次解码，读失败时保留最后确认的备注。
+		var saved os.FileInfo
+		var names map[string]string
 		fast = func(mac string) (string, string) {
-			if hn, ok := devname.LookupManual(mac, res.NamesPath); ok {
+			if st := changedNamesFile(res.NamesPath, saved); st != nil {
+				if current, err := devname.ReadManualNames(res.NamesPath); err == nil {
+					names, saved = current, st
+				}
+			}
+			if hn := strings.TrimSpace(names[mac]); hn != "" {
 				return hn, "manual"
 			}
 			return devname.MACFallback(mac), "mac"
@@ -364,14 +391,39 @@ func (r *m4GoRunner) syncNeighbors(now time.Time) (int, bool, error) {
 	if idx == 0 {
 		return 0, false, errors.New("无法确认热点接口编号")
 	}
+	ports, err := r.wifiPorts(now, idx)
+	if err != nil {
+		return 0, false, err
+	}
 	es, err := r.dumpIfFn(idx)
 	if err != nil {
 		return 0, false, err
 	}
-	changed, current := r.table.FullSyncIf(idx, es, now)
+	var peers map[int]string
+	if ports != nil {
+		peers = ports.peers
+		for i, name := range peers {
+			if cur, e := r.ifIndexFn(name); e != nil || cur != i {
+				r.portCache = nil
+				return 0, false, errors.New("附加热点接口已重建")
+			}
+			more, e := r.dumpIfFn(i)
+			if e != nil {
+				return 0, false, e
+			}
+			es = append(es, more...)
+		}
+		// 任一口读失败或代次变化都不能把不完整结果当成撤址证据。
+		if !r.portsCurrent(ports) {
+			r.portCache = nil
+			return 0, false, errors.New("扫描期间热点接口已变化")
+		}
+	}
+	changed, current := r.table.FullSyncPorts(idx, peers, es, now)
 	if !current {
 		return 0, false, errors.New("读取邻居表期间热点接口已重建")
 	}
+	r.ports.Store(ports)
 	return idx, changed, nil
 }
 
@@ -443,36 +495,13 @@ func (m *m4WriterMgr) stopGoRunnerWithModeLocked(reason string, clearOnline bool
 	m.runner = nil
 }
 
-// run 主循环: 订阅事件 + 200ms tick(去抖 / 30s 全量 + 离线检查 /
-// 1s pending 派发)。退出前把 dirty 的内容补写一次(对齐 C 关机行为)。
-func (r *m4GoRunner) run() {
-	defer close(r.doneCh)
-	if r.stopCancel != nil {
-		defer r.stopCancel()
-	}
-	if r.atomicIfIdx.Load() == 0 && r.ifIdx > 0 {
-		r.atomicIfIdx.Store(int32(r.ifIdx))
-	}
-	bootAt := time.Now()
-	monoMs := func() int64 {
-		d := time.Since(bootAt).Milliseconds()
-		if d < 0 {
-			return 1
-		}
-		return 1 + d
-	}
-	events := make(chan []neigh.Entry, 64)
-	resyncCh := r.resyncCh
-	if resyncCh == nil {
-		resyncCh = make(chan struct{}, 1)
-	}
+// 首次订阅先于首轮补扫。退出时先中断阻塞的 Read，再等读协程交还订阅。
+func (r *m4GoRunner) startNeighborReader(events chan<- []neigh.Entry, resyncCh chan<- struct{}) func() {
 	var (
-		subMu        sync.Mutex
-		stopping     bool
-		closeSub     func()
-		readWG       sync.WaitGroup
-		needResync   bool
-		checkRemoval bool // 最后一个候选被回收，合并为一次复核，不单独加速空闲节拍
+		subMu    sync.Mutex
+		stopping bool
+		closeSub func()
+		readWG   sync.WaitGroup
 	)
 	bindSub := func(src m4NeighSource) (func(), bool) {
 		once := sync.OnceFunc(func() { _ = src.Close() })
@@ -495,6 +524,7 @@ func (r *m4GoRunner) run() {
 		if fn != nil {
 			fn()
 		}
+		readWG.Wait()
 	}
 	isStopping := func() bool {
 		subMu.Lock()
@@ -541,7 +571,7 @@ func (r *m4GoRunner) run() {
 		}
 		lastSubErrMsg := firstErrMsg
 		var lastEnobufsLog time.Time
-		var lastIdxProbe time.Time
+		var lastIdxProbe, lastPeerProbe time.Time
 		for {
 			select {
 			case <-r.stopCh:
@@ -629,10 +659,11 @@ func (r *m4GoRunner) run() {
 			}
 			backoff = m4ReconnectBaseBackoff
 			hotIdx := int(r.atomicIfIdx.Load())
+			ports := r.ports.Load()
 			needProbe := hotIdx <= 0
 			if !needProbe {
 				for _, e := range es {
-					if e.IfIndex > 0 && e.IfIndex != hotIdx {
+					if e.IfIndex > 0 && e.IfIndex != hotIdx && !ports.hasPeer(hotIdx, e.IfIndex) {
 						needProbe = true
 						break
 					}
@@ -647,7 +678,41 @@ func (r *m4GoRunner) run() {
 					}
 				}
 			}
-			es = filterHotspotNeighEvents(es, hotIdx)
+			// 陌生口上的新 IPv4 只触发角色复核，不能把移动网络或上游邻居直接放入表。
+			if needProbe && (lastPeerProbe.IsZero() || time.Since(lastPeerProbe) >= m4PortProbeDelay) {
+				for _, e := range es {
+					if e.IfIndex <= 0 || e.IfIndex == hotIdx || !e.Usable() || e.IP.To4() == nil {
+						continue
+					}
+					lastPeerProbe = time.Now()
+					markers, err := m4PortMarkers(filepath.Dir(m4DevicesFlat), r.iface)
+					if err == nil && len(markers) > 0 && (ports == nil || !maps.Equal(markers, ports.markers)) {
+						triggerResync()
+					}
+					break
+				}
+			}
+			if ports == nil || ports.primary != hotIdx || len(ports.peers) == 0 {
+				es = filterHotspotNeighEvents(es, hotIdx)
+			} else {
+				n := 0
+				for _, e := range es {
+					if e.IfIndex != hotIdx && !ports.hasPeer(hotIdx, e.IfIndex) {
+						continue
+					}
+					// 多口的 IPv4 转租与迁移需要合并同一轮完整观测，沿用一秒补扫上限。
+					if e.IP.To4() != nil {
+						triggerResync()
+						// 删除事件仍要立即停止该口旧地址的计费和解析。
+						if !e.Deleted && e.State&neigh.NUDFailed == 0 {
+							continue
+						}
+					}
+					es[n] = e
+					n++
+				}
+				es = es[:n]
+			}
 			if len(es) == 0 {
 				continue
 			}
@@ -659,109 +724,269 @@ func (r *m4GoRunner) run() {
 		}
 	}(initSrc, err, initSubErrMsg)
 
-	var (
-		dirty           bool
-		firstDirtyMs    int64 // 首次 dirty 的毫秒时刻(0 = 无)
-		lastEventMs     int64
-		lastWriteMs     int64
-		lastWritten     []byte
-		lastStatsAt     time.Time
-		lastStatsMap    = map[string][2]int64{}
-		lastSync        time.Time
-		lastSyncAttempt time.Time
-		syncRetryWait   = time.Second
-		lastDumpErrMsg  string
-		initialWritten  bool
-		lastPending     time.Time
-		inFlightMu      sync.Mutex
-		inFlight        = map[string]bool{}
-		resolved        = make(chan struct{}, 1)
-		resolveWG       sync.WaitGroup
-	)
-	markDirty := func() {
-		dirty = true
-		lastEventMs = monoMs()
-		if firstDirtyMs == 0 {
-			firstDirtyMs = lastEventMs
+	return stopSub
+}
+
+// 只有主循环能更新发布状态。单调时刻从 1 开始，0 分别表示无待写内容、尚未发布。
+type m4DeviceWrites struct {
+	bootAt       time.Time
+	firstDirtyMs int64
+	lastEventMs  int64
+	lastWriteMs  int64
+	retry        m4Retry
+
+	lastWritten  []byte
+	lastStatsAt  time.Time
+	lastStatsMap map[string][2]int64
+}
+
+func (w *m4DeviceWrites) monoMs() int64 {
+	return 1 + max(0, time.Since(w.bootAt).Milliseconds())
+}
+
+func (w *m4DeviceWrites) markDirty() {
+	w.lastEventMs = w.monoMs()
+	if w.firstDirtyMs == 0 {
+		w.firstDirtyMs = w.lastEventMs
+	}
+}
+
+func (w *m4DeviceWrites) publish(r *m4GoRunner, force bool) bool {
+	var err error
+	w.lastWritten, err = r.writeOutErr(w.lastWritten, &w.lastStatsAt, &w.lastStatsMap, force)
+	if err != nil {
+		w.retry.fail()
+		if force {
+			// 手动刷新可以在没有邻居事件时触发，失败后也要保留待写状态。
+			w.markDirty()
+		}
+		return false
+	}
+	w.retry = m4Retry{}
+	w.firstDirtyMs = 0
+	w.lastWriteMs = w.monoMs()
+	return true
+}
+
+// 正常事件与手动刷新优先。稳定邻居也需要第二份计数，复用原节拍、合并和去重路径。
+func (w *m4DeviceWrites) flushDue(r *m4GoRunner, now time.Time) {
+	if now.Before(w.retry.at) {
+		return
+	}
+	if w.firstDirtyMs == 0 {
+		if w.lastWriteMs == 0 || now.Before(r.nextStatsPoll) {
+			return
+		}
+		r.nextStatsPoll = now.Add(m4StatsTTL)
+		if r.table.Count() == 0 {
+			return
+		}
+		s := actSnapshotFn()
+		if !s.OK || !s.Hotspot || !s.WebUI || s.Clients <= 0 || len(r.table.SnapshotStatsOwners()) == 0 {
+			return
+		}
+		w.markDirty()
+	}
+	if m4ShouldWrite(w.firstDirtyMs, w.lastEventMs, w.lastWriteMs, w.monoMs()) {
+		w.publish(r, false)
+	}
+}
+
+// 手动请求、周期补扫和事件复核共用一次扫描及其退避。回执有独立的退避。
+type m4NeighborScans struct {
+	needResync     bool
+	checkRemoval   bool // 最后一个候选被回收，合并为一次复核，不单独加速空闲节拍
+	lastSync       time.Time
+	lastAttempt    time.Time
+	retryWait      time.Duration
+	lastDumpErrMsg string
+
+	requests             m4RefreshReader
+	confirmed, attempted m4RefreshRequest
+	ackRetry             m4Retry
+}
+
+func (s *m4NeighborScans) sendAck(r *m4GoRunner, writes *m4DeviceWrites, req m4RefreshRequest) {
+	s.ackRetry.at = time.Time{}
+	if req.nonce != "" {
+		err := r.ackRefresh(req)
+		if errors.Is(err, errM4SnapshotChanged) {
+			// 已发布的表丢失或换代，不可只补发凭据。让原请求重新采集并发布。
+			s.confirmed = m4RefreshRequest{}
+			writes.retry.fail()
+			logf("m4_owner: %v，%v 后恢复设备表", err, writes.retry.delay)
+			return
+		}
+		if err != nil {
+			s.ackRetry.fail()
+			logf("m4_owner: 写刷新回执失败，%v 后重试: %v", s.ackRetry.delay, err)
+			return
 		}
 	}
-	var writeRetry, ackRetry m4Retry
+	s.ackRetry = m4Retry{}
+}
+
+func (s *m4NeighborScans) scanDue(r *m4GoRunner, writes *m4DeviceWrites, now time.Time) {
+	var req m4RefreshRequest
+	if !now.Before(writes.retry.at) {
+		req = s.requests.read(now)
+	}
+	manual := req.info != nil && !req.same(s.confirmed)
+	if manual {
+		s.ackRetry = m4Retry{}
+	} else if req.info != nil && !s.ackRetry.at.IsZero() && !now.Before(s.ackRetry.at) {
+		s.sendAck(r, writes, req)
+	}
+	regular := s.lastSync.IsZero() || now.Sub(s.lastSync) >= m4FullSyncEvery ||
+		((s.needResync || s.checkRemoval) && now.Sub(s.lastSync) >= time.Second)
+	if !manual && !regular {
+		return
+	}
+	// 同一请求和补扫共用失败退避。新请求不必等旧请求的期限。
+	if now.Sub(s.lastAttempt) < s.retryWait && (!manual || req.same(s.attempted)) {
+		return
+	}
+	// 同一拍只扫描一次。复核失败时保留旧地址，等待下次补扫。
+	if manual {
+		s.attempted = req
+	}
+	s.checkRemoval = false
+	s.lastAttempt = now
+	curIdx, changed, dumpErr := r.syncNeighbors(now)
+	s.retryWait = time.Second
+	if dumpErr == nil {
+		s.needResync = false
+		s.lastSync = now
+		s.lastDumpErrMsg = ""
+		if !manual && (changed || writes.lastWriteMs == 0 || r.alertSyncIndex.Load() != int32(curIdx)) {
+			writes.markDirty()
+		}
+		r.alertSyncIndex.Store(int32(curIdx))
+	} else {
+		r.alertSyncIndex.Store(0)
+		if isNetlinkPermErr(dumpErr) {
+			s.retryWait = m4PermErrBackoff
+			if msg := dumpErr.Error(); msg != s.lastDumpErrMsg {
+				s.lastDumpErrMsg = msg
+				logf("m4_owner: 邻居表全量同步受限(退避 %v): %v", m4PermErrBackoff, dumpErr)
+			}
+		}
+	}
+	if r.table.EvictOffline(now) > 0 && writes.firstDirtyMs == 0 {
+		// 离线清理需要发布，但不延长已有邻居事件的合并窗口。
+		writes.firstDirtyMs = writes.monoMs()
+	}
+	if manual && dumpErr == nil && writes.publish(r, true) {
+		s.confirmed = req
+		s.sendAck(r, writes, req)
+	}
+}
+
+type m4NameLookups struct {
+	mu       sync.Mutex
+	inFlight map[string]bool
+	resolved chan struct{}
+	wg       sync.WaitGroup
+}
+
+func (l *m4NameLookups) busy() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return len(l.inFlight) > 0
+}
+
+func (l *m4NameLookups) dispatch(r *m4GoRunner, job devscan.Resolution) {
+	l.mu.Lock()
+	if l.inFlight[job.MAC] {
+		l.mu.Unlock()
+		return
+	}
+	l.inFlight[job.MAC] = true
+	l.mu.Unlock()
+
+	l.wg.Add(1)
+	go func() {
+		mac, ip := job.MAC, job.IP
+		defer l.wg.Done()
+		defer func() {
+			l.mu.Lock()
+			delete(l.inFlight, mac)
+			l.mu.Unlock()
+		}()
+		hn, src := r.table.Full(mac, ip)
+		if r.stopCtx != nil && r.stopCtx.Err() != nil && r.hooks.Full == nil {
+			return
+		}
+		// 慢查询期间用户可能刚保存了备注，不要用旧结果改回去或写入缓存。
+		if r.hooks.Full == nil && r.resolver != nil {
+			if name, ok := devname.LookupManual(mac, r.resolver.NamesPath); ok {
+				hn, src = name, "manual"
+			} else if src == "manual" {
+				return // 用户已清除，保留待办，下轮重新查询。
+			}
+		}
+		changed, accepted := r.table.CommitResolution(job, hn, src, time.Now())
+		if !accepted {
+			return
+		}
+		if changed {
+			select {
+			case l.resolved <- struct{}{}:
+			default:
+			}
+		}
+		if r.resolver != nil && r.hooks.Full == nil {
+			r.resolver.Remember(mac, hn, src)
+			if err := r.resolver.CacheSave(); err != nil {
+				logf("m4_owner: hostname_cache 落盘失败: %v", err)
+			}
+		}
+	}()
+}
+
+// run 主循环: 订阅事件 + 200ms tick(去抖 / 30s 全量 + 离线检查 /
+// 1s pending 派发)。退出前把 dirty 的内容补写一次(对齐 C 关机行为)。
+func (r *m4GoRunner) run() {
+	defer close(r.doneCh)
+	if r.stopCancel != nil {
+		defer r.stopCancel()
+	}
+	if r.atomicIfIdx.Load() == 0 && r.ifIdx > 0 {
+		r.atomicIfIdx.Store(int32(r.ifIdx))
+	}
+	writes := m4DeviceWrites{bootAt: time.Now(), lastStatsMap: map[string][2]int64{}}
+	events := make(chan []neigh.Entry, 64)
+	resyncCh := r.resyncCh
+	if resyncCh == nil {
+		resyncCh = make(chan struct{}, 1)
+	}
+	stopReader := r.startNeighborReader(events, resyncCh)
+
+	scans := m4NeighborScans{
+		retryWait: time.Second,
+		requests:  m4RefreshReader{path: m4RefreshFile, fd: -1},
+	}
+	var lastPending time.Time
+	var lastNames os.FileInfo
+	lookups := m4NameLookups{inFlight: map[string]bool{}, resolved: make(chan struct{}, 1)}
 	period := m4WriteHardRateMS * time.Millisecond
 	tick := time.NewTicker(period)
 	defer tick.Stop()
 	retune := func(onlyFaster bool) {
-		inFlightMu.Lock()
-		n := len(inFlight)
-		inFlightMu.Unlock()
-		want := m4NextTickMS((dirty && writeRetry.at.IsZero()) || needResync, r.table.HasPendingAt(time.Now()), n > 0)
+		resolving := lookups.busy()
+		resyncReady := scans.needResync && time.Since(scans.lastAttempt) >= scans.retryWait
+		writeReady := writes.firstDirtyMs != 0 && writes.retry.at.IsZero()
+		want := m4NextTickMS(writeReady || resyncReady, r.table.HasPendingAt(time.Now()), resolving)
 		if want == period || (onlyFaster && want > period) {
 			return
 		}
 		tick.Reset(want)
 		period = want
 	}
-	var (
-		lastRefreshNano     int64
-		lastRefreshNonce    string
-		hasInitRefresh      bool
-		lastRefreshTryAt    time.Time
-		lastRefreshTryNano  int64
-		lastRefreshTryNonce string
-	)
-	if fi, err := os.Lstat(m4RefreshFile); err == nil && runfs.ValidRegular(fi) {
-		reqNonce := readNonce(m4RefreshFile)
-		ackNonce := readNonce(m4RefreshAckFile)
-		// 仅当该请求已被回执(或无 nonce 的旧 touch 残留)才记为已消费,
-		// 防止写者刚启动时吞掉 UI/scan 已写入的首屏刷新请求。
-		if reqNonce == "" || reqNonce == ackNonce {
-			hasInitRefresh = true
-			lastRefreshNano = fi.ModTime().UnixNano()
-			lastRefreshNonce = reqNonce
-		}
-	}
-	sendAck := func(nonce string, modNano int64) {
-		ackRetry.at = time.Time{}
-		if nonce != "" {
-			if err := r.ackRefresh(nonce, modNano); err != nil {
-				if errors.Is(err, errM4SnapshotChanged) {
-					// 已发布的表丢失或换代，不可只补发凭据。让原请求重新采集并发布。
-					hasInitRefresh = false
-					writeRetry.fail()
-					logf("m4_owner: %v，%v 后恢复设备表", err, writeRetry.delay)
-					return
-				}
-				ackRetry.fail()
-				logf("m4_owner: 写刷新回执失败，%v 后重试: %v", ackRetry.delay, err)
-				return
-			}
-		}
-		ackRetry = m4Retry{}
-	}
-	refreshDue := func(now time.Time) (nonce string, modNano int64, due bool) {
-		if now.Before(writeRetry.at) {
-			return "", 0, false
-		}
-		fi, err := os.Lstat(m4RefreshFile)
-		if err != nil || !runfs.ValidRegular(fi) || fi.Size() > 128 {
-			return "", 0, false
-		}
-		modNano = fi.ModTime().UnixNano()
-		curNonce := readNonce(m4RefreshFile)
-		if hasInitRefresh && modNano == lastRefreshNano && curNonce == lastRefreshNonce {
-			if !ackRetry.at.IsZero() && !now.Before(ackRetry.at) {
-				sendAck(curNonce, modNano)
-			}
-			return "", 0, false
-		}
-		ackRetry = m4Retry{}
-		if modNano == lastRefreshTryNano && curNonce == lastRefreshTryNonce &&
-			!lastRefreshTryAt.IsZero() && now.Sub(lastRefreshTryAt) < time.Second {
-			return "", 0, false
-		}
-		lastRefreshTryAt = now
-		lastRefreshTryNano = modNano
-		lastRefreshTryNonce = curNonce
-		return curNonce, modNano, true
+	defer scans.requests.close()
+	if req := scans.requests.read(time.Now()); req.info != nil && (req.nonce == "" || req.nonce == readNonce(m4RefreshAckFile)) {
+		// 未确认的首屏请求必须保留，旧版无标识的 touch 残留不重复处理。
+		scans.confirmed = req
 	}
 
 	for {
@@ -771,22 +996,24 @@ func (r *m4GoRunner) run() {
 			if r.stopCancel != nil {
 				r.stopCancel()
 			}
-			stopSub()
-			readWG.Wait()
-			resolveWG.Wait()
+			stopReader()
+			if r.statsHint.done != nil {
+				<-r.statsHint.done
+			}
+			lookups.wg.Wait()
 			select {
-			case <-resolved:
-				dirty = true
+			case <-lookups.resolved:
+				writes.markDirty()
 			default:
 			}
-			if dirty && !r.clearOnStop.Load() {
-				lastWritten, _ = r.writeOutErr(lastWritten, &lastStatsAt, &lastStatsMap, false)
+			if writes.firstDirtyMs != 0 && !r.clearOnStop.Load() {
+				writes.publish(r, false)
 			}
 			return
 		case <-resyncCh:
-			needResync = true
-		case <-resolved:
-			markDirty()
+			scans.needResync = true
+		case <-lookups.resolved:
+			writes.markDirty()
 		case es := <-events:
 			curIdx := int(r.atomicIfIdx.Load())
 			if curIdx == 0 {
@@ -795,174 +1022,57 @@ func (r *m4GoRunner) run() {
 			if curIdx != 0 {
 				changed := false
 				for _, e := range es {
-					if e.IfIndex > 0 && e.IfIndex != curIdx {
+					if e.IfIndex > 0 && e.IfIndex != curIdx && !r.ports.Load().hasPeer(curIdx, e.IfIndex) {
 						if nextIdx, upd := r.syncIfaceIndex(); upd && nextIdx > 0 {
 							curIdx = nextIdx
 						}
 					}
+					r.statsHint.neighbor(e)
 					update, recheck := r.table.ApplyEvent(e, time.Now())
+					if recheck && e.Usable() {
+						scans.needResync = true
+						continue
+					}
 					if update || recheck {
 						// 复核前也要发布统计缺测，不能让旧字节留到下一次成功扫描。
 						changed = true
 					}
-					checkRemoval = checkRemoval || recheck
+					scans.checkRemoval = scans.checkRemoval || recheck
 				}
 				// 同批次或等待期间已经恢复的地址不再触发额外补扫。
-				checkRemoval = checkRemoval && r.table.NeedsIPv4Check()
+				scans.checkRemoval = scans.checkRemoval && r.table.NeedsIPv4Check()
 				if changed {
-					markDirty()
+					writes.markDirty()
 				}
 			}
 		case <-tick.C:
 			ticked = true
 			r.tickN.Add(1)
 			now := time.Now()
-			if nonce, modNano, due := refreshDue(now); due {
-				curIdx, _, dumpErr := r.syncNeighbors(now)
-				if dumpErr != nil {
-					r.alertSyncIndex.Store(0)
-				} else {
-					r.alertSyncIndex.Store(int32(curIdx))
-					r.table.EvictOffline(now)
-					var writeErr error
-					lastWritten, writeErr = r.writeOutErr(lastWritten, &lastStatsAt, &lastStatsMap, true)
-					needResync = false
-					checkRemoval = false
-					lastSync = now
-					lastSyncAttempt = now
-					if writeErr != nil {
-						writeRetry.fail()
-						markDirty()
-					} else {
-						writeRetry = m4Retry{}
-						dirty = false
-						firstDirtyMs = 0
-						lastWriteMs = monoMs()
-						initialWritten = true
-						hasInitRefresh = true
-						lastRefreshNano = modNano
-						lastRefreshNonce = nonce
-						sendAck(nonce, modNano)
-					}
-				}
-			}
-			syncDue := false
-			if lastSync.IsZero() {
-				syncDue = lastSyncAttempt.IsZero() || now.Sub(lastSyncAttempt) >= syncRetryWait
-			} else if now.Sub(lastSync) >= m4FullSyncEvery {
-				syncDue = now.Sub(lastSyncAttempt) >= syncRetryWait
-			} else if (needResync || checkRemoval) && now.Sub(lastSync) >= time.Second {
-				syncDue = now.Sub(lastSyncAttempt) >= syncRetryWait
-			}
-			if syncDue {
-				// 一次性复核失败时保留展示地址，等待常规补扫，避免持续快拍重试。
-				checkRemoval = false
-				lastSyncAttempt = now
-				var synced int32
-				curIdx, changed, dumpErr := r.syncNeighbors(now)
-				if dumpErr == nil {
-					needResync = false
-					lastSync = now
-					syncRetryWait = time.Second
-					lastDumpErrMsg = ""
-					synced = int32(curIdx)
-					if changed || !initialWritten || r.alertSyncIndex.Load() != synced {
-						markDirty()
-					}
-				} else if isNetlinkPermErr(dumpErr) {
-					syncRetryWait = m4PermErrBackoff
-					if msg := dumpErr.Error(); msg != lastDumpErrMsg {
-						lastDumpErrMsg = msg
-						logf("m4_owner: 邻居表全量同步受限(退避 %v): %v", m4PermErrBackoff, dumpErr)
-					}
-				} else {
-					syncRetryWait = time.Second
-				}
-				r.alertSyncIndex.Store(synced)
-				if r.table.EvictOffline(now) > 0 {
-					dirty = true
-					if firstDirtyMs == 0 {
-						firstDirtyMs = monoMs()
-					}
-				}
-			}
+			scans.scanDue(r, &writes, now)
 			if now.Sub(lastPending) >= time.Second {
 				lastPending = now
+				// 复用已有节拍，名称表经原子替换后立即撤销旧备注并派发自动识别。
+				if r.hooks.Fast == nil && r.resolver != nil && r.table.Count() > 0 {
+					if st := changedNamesFile(r.resolver.NamesPath, lastNames); st != nil {
+						lastNames = st
+						if r.table.RefreshManualNames(now) {
+							writes.markDirty()
+						}
+					}
+				}
 				if r.atomicIfIdx.Load() == 0 {
 					r.syncIfaceIndex()
 				}
 				if job, ok := r.table.PendingResolution(now); ok {
-					mac := job.MAC
-					inFlightMu.Lock()
-					busy := inFlight[mac]
-					if !busy {
-						inFlight[mac] = true
-					}
-					inFlightMu.Unlock()
-					if !busy {
-						resolveWG.Add(1)
-						go func(job devscan.Resolution) {
-							mac, ip := job.MAC, job.IP
-							defer resolveWG.Done()
-							defer func() {
-								inFlightMu.Lock()
-								delete(inFlight, mac)
-								inFlightMu.Unlock()
-							}()
-							hn, src := r.table.Full(mac, ip)
-							if r.stopCtx != nil && r.stopCtx.Err() != nil && r.hooks.Full == nil {
-								return
-							}
-							// 慢查询期间用户可能刚保存了备注，不要用旧结果改回去或写入缓存。
-							if r.hooks.Full == nil && r.resolver != nil && src != "manual" {
-								if name, ok := devname.LookupManual(mac, r.resolver.NamesPath); ok {
-									hn, src = name, "manual"
-								}
-							}
-							changed, accepted := r.table.CommitResolution(job, hn, src, time.Now())
-							if !accepted {
-								return
-							}
-							if changed {
-								select {
-								case resolved <- struct{}{}:
-								default:
-								}
-							}
-							if r.resolver != nil && r.hooks.Full == nil {
-								r.resolver.Remember(mac, hn, src)
-								if err := r.resolver.CacheSave(); err != nil {
-									logf("m4_owner: hostname_cache 落盘失败: %v", err)
-								}
-							}
-						}(job)
-					}
+					lookups.dispatch(r, job)
 				}
 			}
-			// 正常事件与手动刷新优先。稳定邻居也需要第二份计数，复用原节拍、合并和去重路径。
-			if initialWritten && !dirty && !now.Before(writeRetry.at) && !now.Before(r.nextStatsPoll) {
-				r.nextStatsPoll = now.Add(m4StatsTTL)
-				if r.table.Count() > 0 {
-					s := actSnapshotFn()
-					if s.OK && s.Hotspot && s.WebUI && s.Clients > 0 && len(r.table.SnapshotStatsOwners()) > 0 {
-						markDirty()
-					}
-				}
-			}
-			if dirty && !now.Before(writeRetry.at) {
-				if nowMs := monoMs(); m4ShouldWrite(firstDirtyMs, lastEventMs, lastWriteMs, nowMs) {
-					var writeErr error
-					lastWritten, writeErr = r.writeOutErr(lastWritten, &lastStatsAt, &lastStatsMap, false)
-					if writeErr != nil {
-						writeRetry.fail()
-					} else {
-						writeRetry = m4Retry{}
-						dirty = false
-						firstDirtyMs = 0
-						lastWriteMs = monoMs()
-						initialWritten = true
-					}
-				}
+			writes.flushDue(r, now)
+			// 名册先于规则发布。后台没有面板轮询，补装成功后只为缺测设备补读一次。
+			if writes.firstDirtyMs == 0 && r.statsHint.tick(r, now) &&
+				r.table.SnapshotStatsOwners().NeedsSample(r.statsOwners, writes.lastStatsMap) {
+				writes.publish(r, true)
 			}
 		}
 		retune(!ticked)
@@ -997,24 +1107,44 @@ func (r *m4GoRunner) writeOut(lastWritten []byte, lastStatsAt *time.Time, lastSt
 func (r *m4GoRunner) writeOutErr(lastWritten []byte, lastStatsAt *time.Time, lastStatsMap *map[string][2]int64, force bool) ([]byte, error) {
 	now := time.Now()
 	stopping := r.stopCtx != nil && r.stopCtx.Err() != nil
-	if !stopping && (force || now.Sub(*lastStatsAt) >= m4StatsTTL) {
+	reuse := !force && now.Sub(*lastStatsAt) < m4StatsTTL
+	if !stopping && !reuse {
 		statsFn := r.statsFn
 		if statsFn == nil {
 			statsFn = r.statsCmdFn
 		}
 		if statsFn != nil {
 			owners := r.table.SnapshotStatsOwners()
+			r.statsParts = nil
 			if s, err := statsFn(); err == nil {
+				owners.AttachStats(r.statsParts, s, r.statsOwners, *lastStatsMap)
 				*lastStatsMap, *lastStatsAt, r.statsOwners = s, now, owners
+			} else {
+				r.statsOwners.MarkCached(time.Time{})
 			}
 			r.nextStatsPoll = time.Now().Add(m4StatsTTL)
 		}
+	} else if stopping && !reuse {
+		r.statsOwners.MarkCached(time.Time{})
 	}
-	b := r.table.RenderObservedJSON(*lastStatsMap, r.blacklistFn(), r.statsOwners)
-	if err := r.publishDevices(b, !force && bytes.Equal(b, lastWritten)); err != nil {
+	r.table.SetAddressSession(runfs.HotspotSession(filepath.Dir(m4DevicesFlat)))
+	blacklist := r.blacklistFn()
+	b, flat := r.table.RenderObservedSnapshot(*lastStatsMap, blacklist, r.statsOwners)
+	// 仅在重发内容有变时带上原采样时间，避免为了时间字段重复写盘。
+	if reuse && !bytes.Equal(b, lastWritten) && r.statsOwners.MarkCached(*lastStatsAt) {
+		b, flat = r.table.RenderObservedSnapshot(*lastStatsMap, blacklist, r.statsOwners)
+	}
+	// 采样与读取规则都可能跨过换口。旧观测不得写成新接口的客户端清单。
+	if p := r.ports.Load(); p != nil && len(p.peers) > 0 && !r.portsCurrent(p) {
+		r.alertSyncIndex.Store(0)
+		r.triggerResync()
+		return nil, errM4SnapshotChanged
+	}
+	if err := r.publishSnapshot(b, flat, !force && bytes.Equal(b, lastWritten)); err != nil {
 		// 失败有可能发生在权威表提交后。不能用新旧任一份缓存跳过下一次恢复。
 		return nil, err
 	}
+	r.statsHint.published(r, flat)
 	return b, nil
 }
 
@@ -1024,11 +1154,20 @@ func (r *m4GoRunner) writeDevicesAtomic(b []byte) error {
 
 func (r *m4GoRunner) currentFilesLocked() bool {
 	return r != nil && runfs.StillSource(m4DevicesJSON, r.jsonSource) &&
-		(m4DevicesFlat == "" || runfs.StillSource(m4DevicesFlat, r.flatSource))
+		(m4DevicesFlat == "" || (runfs.StillSource(m4DevicesFlat, r.flatSource) &&
+			runfs.StillSource(m4DevicesFlat+".source", r.flatGeneration)))
 }
 
-// 代际写锁同时保护权威设备表和派生表。一份被替换、丢失或部分提交时都必须恢复。
 func (r *m4GoRunner) publishDevices(b []byte, unchanged bool) error {
+	var flat []byte
+	if m4DevicesFlat != "" && r != nil && r.table != nil {
+		flat = r.table.RenderFlat()
+	}
+	return r.publishSnapshot(b, flat, unchanged)
+}
+
+// 代际写锁同时保护权威表和派生表。任一文件被替换、丢失或部分提交时都必须恢复。
+func (r *m4GoRunner) publishSnapshot(b, flat []byte, unchanged bool) error {
 	m4WriteMu.Lock()
 	defer m4WriteMu.Unlock()
 	if r != nil && r.writeGen != 0 && r.writeGen < m4CurrentWriteGen {
@@ -1041,10 +1180,6 @@ func (r *m4GoRunner) publishDevices(b []byte, unchanged bool) error {
 			r.publishAlertsLocked(r.table.SnapshotLastSeen())
 		}
 		return nil
-	}
-	var flat []byte
-	if m4DevicesFlat != "" && r != nil && r.table != nil {
-		flat = r.table.RenderFlat()
 	}
 	var seen map[string]int64
 	track := r != nil && r.table != nil
@@ -1066,6 +1201,9 @@ func (r *m4GoRunner) publishDevices(b []byte, unchanged bool) error {
 		r.jsonSource, err = deviceFileInfo(m4DevicesJSON, len(b))
 		if err == nil && m4DevicesFlat != "" {
 			r.flatSource, err = deviceFileInfo(m4DevicesFlat, len(flat))
+			if err == nil {
+				r.flatGeneration, err = deviceFileInfo(m4DevicesFlat+".source", devicesGenerationSize)
+			}
 		}
 		if err != nil {
 			m4GoWriteFails.Add(1)
@@ -1160,15 +1298,26 @@ func writeDevicesPayloadLocked(b, flat []byte) error {
 	}
 	m4GoWrites.Add(1)
 	if m4DevicesFlat != "" {
-		return publishDevicesFlatLocked(flat)
+		return publishDevicesFlatLocked(b, flat)
 	}
 	return nil
 }
 
-func publishDevicesFlatLocked(flat []byte) error {
+// 三列设备表被多个旧入口读取，空表仍为零字节。最后提交两个文件的内容摘要，
+// 即使主表已换代、派生表提交失败，旧摘要也不能证明新一代的归属。
+const devicesGenerationSize = len("v1  \n") + 4*sha256.Size
+
+func publishDevicesFlatLocked(b, flat []byte) error {
 	err := checkDeviceTarget(m4DevicesFlat)
 	if err == nil {
 		err = wdWriteAtomic(m4DevicesFlat, flat, 0644)
+	}
+	if err == nil {
+		err = checkDeviceTarget(m4DevicesFlat + ".source")
+	}
+	if err == nil {
+		generation := fmt.Sprintf("v1 %x %x\n", sha256.Sum256(b), sha256.Sum256(flat))
+		err = wdWriteAtomic(m4DevicesFlat+".source", []byte(generation), 0644)
 	}
 	if err != nil {
 		m4GoWriteFails.Add(1)
@@ -1205,11 +1354,13 @@ func clearOnlineDevicesIfNonEmpty() {
 }
 
 func clearDeviceFilesLocked() error {
+	var empty []byte
 	if m4DevicesJSON != "" {
 		b, err := runfs.ReadRegular(m4DevicesJSON, m4DevicesLimit)
 		if err != nil && !os.IsNotExist(err) {
 			return err
 		}
+		empty = b
 		if err == nil && !isDevicesJSONAlreadyEmpty(b) {
 			m4Seen.paths(filepath.Dir(m4DevicesJSON), filepath.Dir(m4RefreshAckFile))
 			_ = m4Seen.update(time.Now().Unix(), seenBootSec(), nil, false)
@@ -1228,7 +1379,7 @@ func clearDeviceFilesLocked() error {
 			return errors.New("设备派生表类型异常")
 		}
 		if fi.Size() != 0 {
-			return publishDevicesFlatLocked(nil)
+			return publishDevicesFlatLocked(empty, nil)
 		}
 	}
 	return nil
@@ -1301,7 +1452,11 @@ func (r *m4GoRunner) defaultDumpIf(ifIdx int) ([]neigh.Entry, error) {
 		r.arpFallbackMu.Unlock()
 	}
 
-	es, arpErr := readProcNetARP(m4ProcNetARP, r.iface, ifIdx)
+	name := r.iface
+	if p := r.portCache; p != nil && p.peers[ifIdx] != "" {
+		name = p.peers[ifIdx]
+	}
+	es, arpErr := readProcNetARP(m4ProcNetARP, name, ifIdx)
 	if arpErr != nil {
 		if nlErr != nil {
 			return nil, fmt.Errorf("%w (arp fallback: %v)", nlErr, arpErr)
@@ -1511,12 +1666,8 @@ func runIptablesChainStats(ctx context.Context, name string) (string, error) {
 }
 
 func (r *m4GoRunner) collectStats() (map[string][2]int64, error) {
-	return collectStatsWithTable(r.stopCtx, r.table, &r.statsV6Paired)
-}
-
-// runStatsAll 保留旧调用方和离线测试入口。
-func runStatsAll() (map[string][2]int64, error) {
-	return collectStatsWithTable(context.Background(), nil, nil)
+	r.statsParts = make(map[string]devscan.FamilyStats)
+	return collectStatsWithTable(r.stopCtx, r.table, &r.statsV6Paired, r.statsParts)
 }
 
 // ./bin/iptables_manager.sh 在 stats_v6.lock 内原子替换两份结转表。
@@ -1543,7 +1694,7 @@ func m4StatsSources() ([2]os.FileInfo, error) {
 	return files, nil
 }
 
-func collectStatsWithTable(ctx context.Context, table *devscan.Table, paired *atomic.Bool) (map[string][2]int64, error) {
+func collectStatsWithTable(ctx context.Context, table *devscan.Table, paired *atomic.Bool, parts map[string]devscan.FamilyStats) (map[string][2]int64, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1560,12 +1711,25 @@ func collectStatsWithTable(ctx context.Context, table *devscan.Table, paired *at
 		return nil, errors.New("IPv6 结转表不完整")
 	}
 	fallback := func(cause error) (map[string][2]int64, error) {
-		if ctx.Err() == nil && iptablesMgrPath != "" {
-			if fi, err := os.Stat(iptablesMgrPath); err == nil && fi.Mode().IsRegular() {
-				return runStatsAllScript(ctx)
+		if ctx.Err() != nil || iptablesMgrPath == "" {
+			return nil, cause
+		}
+		if fi, err := os.Stat(iptablesMgrPath); err != nil || !fi.Mode().IsRegular() {
+			return nil, cause
+		}
+		// 脚本从磁盘名册归并 IPv6。换址后先发布新归属，下一轮再读，
+		// 防止把前一租户的字节当作新设备的首次读数和复位结转。
+		if table != nil {
+			flat, err := runfs.ReadRegular(m4DevicesFlat, m4DevicesLimit)
+			if os.IsNotExist(err) {
+				if _, err := os.Lstat(m4DevicesJSON); !os.IsNotExist(err) {
+					return nil, errM4SnapshotChanged
+				}
+			} else if err != nil || !bytes.Equal(flat, table.RenderFlat()) {
+				return nil, errM4SnapshotChanged
 			}
 		}
-		return nil, cause
+		return runStatsAllScript(ctx, parts)
 	}
 	v4Out, err := runIptablesChainStats(ctx, "iptables")
 	if err != nil {
@@ -1629,7 +1793,7 @@ func collectStatsWithTable(ctx context.Context, table *devscan.Table, paired *at
 			return nil, errors.New("IPv6 结转表已更换，稍后重采")
 		}
 	}
-	stats, err := aggregateDualStackStats(v4Out, v6Out, macIP, side[0], side[1])
+	stats, err := aggregateDualStackStats(v4Out, v6Out, macIP, side[0], side[1], parts)
 	if err == nil && paired != nil {
 		paired.Store(before[0] != nil && before[1] != nil)
 	}
@@ -1756,8 +1920,10 @@ func walkM4Chain(raw string, v6 bool, add func(string, int, int64)) error {
 	return nil
 }
 
-func aggregateDualStackStats(v4Out, v6Out string, macIP map[string]string, v6MapRaw, v6RetRaw []byte) (map[string][2]int64, error) {
+func aggregateDualStackStats(v4Out, v6Out string, macIP map[string]string, v6MapRaw, v6RetRaw []byte, parts map[string]devscan.FamilyStats) (map[string][2]int64, error) {
 	stats := map[string][2]int64{}
+	live := make(map[string][4]bool, len(macIP))
+	offset := 0
 	add := func(ip string, direction int, b int64) {
 		if ip == "" {
 			return
@@ -1765,10 +1931,20 @@ func aggregateDualStackStats(v4Out, v6Out string, macIP map[string]string, v6Map
 		current := stats[ip]
 		current[direction] = addSatInt64(current[direction], b)
 		stats[ip] = current
+		if parts != nil {
+			p := parts[ip]
+			i := offset + direction
+			seen := live[ip]
+			seen[i] = true
+			live[ip] = seen
+			p.Bytes[i] = addSatInt64(p.Bytes[i], b)
+			parts[ip] = p
+		}
 	}
 	if err := walkM4Chain(v4Out, false, add); err != nil {
 		return nil, err
 	}
+	offset = 2
 	owners := map[string]string{}
 	if err := walkM4Stats(string(v6MapRaw), func(f []string) bool {
 		if len(f) != 2 {
@@ -1796,7 +1972,16 @@ func aggregateDualStackStats(v4Out, v6Out string, macIP map[string]string, v6Map
 				if b > 0 && v6MapRaw == nil {
 					missingMap = true
 				}
-				owner = owners[owner]
+				addr := owner
+				owner = owners[addr]
+				if ip := macIP[owner]; parts != nil && ip != "" {
+					p := parts[ip]
+					if p.IPv6RX == nil {
+						p.IPv6RX = make(map[string]int64)
+					}
+					p.IPv6RX[addr] = addSatInt64(p.IPv6RX[addr], b)
+					parts[ip] = p
+				}
 			}
 			add(macIP[owner], dir, b)
 		})
@@ -1805,6 +1990,24 @@ func aggregateDualStackStats(v4Out, v6Out string, macIP map[string]string, v6Map
 		}
 		if missingMap {
 			return nil, errors.New("IPv6 下行缺少地址归属表")
+		}
+	}
+	// 安装脚本按 IPv4 成对补规则，双栈时再补 MAC 上行和名册里的每条 /128。
+	// 在加入退役字节之前核对，避免旧累计掩盖活动规则缺失。
+	if parts != nil {
+		for _, ip := range macIP {
+			seen, p := live[ip], parts[ip]
+			p.Incomplete = !seen[0] || !seen[1] || v6MapRaw != nil && !seen[3]
+			parts[ip] = p
+		}
+		for addr, mac := range owners {
+			if ip := macIP[mac]; ip != "" {
+				p := parts[ip]
+				if _, present := p.IPv6RX[addr]; !present {
+					p.Incomplete = true
+					parts[ip] = p
+				}
+			}
 		}
 	}
 	retired := map[string]bool{}
@@ -1822,7 +2025,13 @@ func aggregateDualStackStats(v4Out, v6Out string, macIP map[string]string, v6Map
 			if !ok {
 				return false
 			}
-			add(macIP[mac], dir, n)
+			ip := macIP[mac]
+			add(ip, dir, n)
+			if parts != nil && ip != "" {
+				p := parts[ip]
+				p.Retired[dir] = n
+				parts[ip] = p
+			}
 		}
 		return true
 	}); err != nil {
@@ -1848,23 +2057,28 @@ func runStatsAllOverrideCmd(parentCtx context.Context, cmdStr string) (map[strin
 	return parseStatsAllLines(string(b))
 }
 
-func runStatsAllScript(parentCtx context.Context) (map[string][2]int64, error) {
+func runStatsAllScript(parentCtx context.Context, parts map[string]devscan.FamilyStats) (map[string][2]int64, error) {
 	ctx, cancel := context.WithTimeout(parentCtx, m4StatsTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, resolveM4ShellPath(), iptablesMgrPath, "stats_all")
+	cmd := exec.CommandContext(ctx, resolveM4ShellPath(), iptablesMgrPath, "stats_all", "families")
 	cmd.Env = os.Environ()
 	safeexec.Harden(cmd, time.Second)
 	out, _, err := watchdogCapture(ctx, cmd, wdDumpLimit, false)
 	if err != nil {
 		return nil, err
 	}
-	return parseStatsAllLines(string(out))
+	return parseFamilyStatsLines(string(out), parts)
 }
 
 func parseStatsAllLines(raw string) (map[string][2]int64, error) {
+	return parseFamilyStatsLines(raw, nil)
+}
+
+// 老脚本只返回三列，仍可显示合计。新增六列依次为两栈收发、IPv6 退役结转收发。
+func parseFamilyStatsLines(raw string, parts map[string]devscan.FamilyStats) (map[string][2]int64, error) {
 	stats := map[string][2]int64{}
 	err := walkM4Stats(raw, func(f []string) bool {
-		if len(f) != 3 {
+		if len(f) != 3 && len(f) != 9 {
 			return false
 		}
 		addr, err := netip.ParseAddr(f[0])
@@ -1878,6 +2092,26 @@ func parseStatsAllLines(raw string) (map[string][2]int64, error) {
 		tx, ok2 := parseStatsCountInt64(f[2])
 		if !ok1 || !ok2 {
 			return false
+		}
+		if len(f) == 9 {
+			var p devscan.FamilyStats
+			for i, field := range f[3:] {
+				n, ok := parseStatsCountInt64(field)
+				if !ok {
+					return false
+				}
+				if i < 4 {
+					p.Bytes[i] = n
+				} else {
+					p.Retired[i-4] = n
+				}
+			}
+			if addSatInt64(p.Bytes[0], p.Bytes[2]) != rx || addSatInt64(p.Bytes[1], p.Bytes[3]) != tx || p.Retired[0] > p.Bytes[2] || p.Retired[1] > p.Bytes[3] {
+				return false
+			}
+			if parts != nil {
+				parts[f[0]] = p
+			}
 		}
 		stats[f[0]] = [2]int64{rx, tx}
 		return true
@@ -1915,21 +2149,15 @@ var (
 	rulesJSONPath   = dataDir + "/rules.json"
 )
 
-func appendLine(p, line string) error {
-	f, err := os.OpenFile(p, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	_, err = f.WriteString(line + "\n")
-	return err
-}
-
 func readNonce(p string) string {
 	b, err := runfs.ReadRegular(p, 128)
 	if err != nil {
 		return ""
 	}
+	return parseRefreshNonce(b)
+}
+
+func parseRefreshNonce(b []byte) string {
 	n := string(b)
 	if i := strings.IndexAny(n, "\r\n"); i >= 0 {
 		n = n[:i]
@@ -1941,14 +2169,15 @@ func readNonce(p string) string {
 	return n
 }
 
-func (r *m4GoRunner) ackRefresh(nonce string, modNano int64) error {
+func (r *m4GoRunner) ackRefresh(req m4RefreshRequest) error {
+	nonce := req.nonce
 	m4WriteMu.Lock()
 	defer m4WriteMu.Unlock()
 	if r.writeGen != 0 && r.writeGen < m4CurrentWriteGen {
 		return errM4StaleGen
 	}
 	info, err := os.Lstat(m4RefreshFile)
-	if err != nil || !runfs.ValidRegular(info) || info.ModTime().UnixNano() != modNano || readNonce(m4RefreshFile) != nonce {
+	if err != nil || !runfs.ValidRegular(info) || !req.matches(info) || readNonce(m4RefreshFile) != nonce {
 		return errors.New("刷新请求已换代")
 	}
 	if !r.currentFilesLocked() {

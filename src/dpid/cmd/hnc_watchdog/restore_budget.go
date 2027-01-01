@@ -120,10 +120,9 @@ func (r *auxiliaryRecovery) resume(job pendingRecovery) {
 	if cleanupRulesMarkerActive(natRunDir, now) || readPositiveIfIndex(job.iface) != job.idx {
 		return
 	}
-	res := runActionFn("restore_aux", job.iface, strconv.Itoa(job.idx))
+	res := runAction("restore_aux", job.iface, strconv.Itoa(job.idx))
 	touchMainLoopStep()
-	_, markerErr := os.Lstat(filepath.Join(natRunDir, "watchdog_restore_pending"))
-	if (res.exitCode == 0 || res.exitCode == 8) && res.err == nil && os.IsNotExist(markerErr) && activeGeneration(job.iface, job.idx) {
+	if res.verdict.completed() {
 		*r = auxiliaryRecovery{}
 		// HNC_WATCHDOG_GO=1 时，这两步分别交给原有循环处理。
 		if job.stage == "offload" || job.stage == "aux" {

@@ -104,3 +104,50 @@ func TestDowngrade620(t *testing.T) {
 		})
 	}
 }
+
+// 只开放已验证的预发布走廊。6.2.0 的旧底包可能已有升级前保留的通知。
+func TestPrepare620VersionCorridor(t *testing.T) {
+	old := versionCode
+	t.Cleanup(func() { versionCode = old })
+	for _, vc := range []string{"6029304", "6049302", "6020000", "6039301", "6050000"} {
+		t.Run(vc, func(t *testing.T) {
+			versionCode = vc
+			f := newRollbackSnapshot(t)
+			home := f.dir
+			prev := filepath.Join(home, ".prev")
+			for _, part := range []string{"bin", "daemon", "webroot"} {
+				if err := os.MkdirAll(filepath.Join(home, part), 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			b, err := json.Marshal(notify.Defaults())
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeFileT(t, filepath.Join(home, "data/notifications.json"), string(b))
+			writeFileT(t, filepath.Join(home, "module.prop"), "id=hotspot_net_ctl\nversionCode="+vc+"\n")
+			writeFileT(t, filepath.Join(home, "data/runtime_version"), vc+"\n")
+			writeFileT(t, filepath.Join(prev, "module.prop"), "id=hotspot_net_ctl\nversionCode=6020000\n")
+			writeFileT(t, filepath.Join(prev, ".hnc-snapshot"), "hnc-snapshot-v1\n")
+			writeFileT(t, filepath.Join(prev, "version"), "6020000\n")
+			writeFileT(t, filepath.Join(prev, "config.version"), "1\n")
+			files, err := rollbackSnapshotFiles(home)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.RemoveAll(filepath.Join(prev, "data_cfg")); err != nil {
+				t.Fatal(err)
+			}
+			if err := writeRollbackConfig(prev, files); err != nil {
+				t.Fatal(err)
+			}
+			err = prepareSnapshot620(home, guard620, exchange620)
+			if want := vc == "6029304" || vc == "6049302"; err == nil || errors.Is(err, errStage620) != want {
+				t.Fatalf("版本 %s 需要暂存=%t，返回 %v", vc, want, err)
+			}
+			if !exact620(filepath.Join(home, "data/notifications.json"), string(b)) {
+				t.Fatal("改写了通知原件")
+			}
+		})
+	}
+}

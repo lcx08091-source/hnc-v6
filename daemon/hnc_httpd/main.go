@@ -19,7 +19,6 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"hnc.io/dpid/tzlocal"
 	"log"
 	"net"
 	"net/http"
@@ -29,6 +28,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"hnc.io/dpid/tzlocal"
 )
 
 var (
@@ -41,21 +42,13 @@ var (
 	flagVersion      = flag.Bool("version", false, "print version and exit")
 	flagDPIRules     = flag.String("dpi-rules-update", "", "仅检查或更新 DPI 规则 (check | install)，执行后退出")
 
-	// rc11: when a remote listener is bound to 0.0.0.0 while rules.json still
-	// says auth_required=false, force remote cookie auth in-process instead of
-	// merely logging a warning. Loopback KSU requests without Origin/Referer keep
-	// their local bypass in middleware.
-	//
-	// rc30.12.30 (P0.3): forceRemoteAuth 删除. rc30.12.18 默认拒绝重构后没人读它,
-	// 启动时给它赋 true 的代码也一并删. 只保留 SECURITY log 提醒.
+	// 离线维护与常驻服务共用实例锁。
+	flagRescueRun      = flag.Bool("rescue-run", false, "verify and migrate legacy runtime snapshots, then exit")
+	flagCleanupTun0    = flag.Bool("cleanup-tun0", false, "release verified VPN coexistence rules and exit")
+	flagRecoverRadio   = flag.Bool("recover-radio", false, "reconcile a pending local radio trial and exit")
+	flagRecoverBackup  = flag.Bool("recover-backup", false, "recover interrupted backup and exit")
+	flagRollbackConfig = flag.String("rollback-config", "", "snapshot or restore upgrade configuration and exit")
 )
-
-// 升级快照和开机早恢复前使用同一套单实例锁与事务恢复逻辑，不启动服务。
-var flagRescueRun = flag.Bool("rescue-run", false, "verify and migrate legacy runtime snapshots, then exit")
-var flagCleanupTun0 = flag.Bool("cleanup-tun0", false, "release verified VPN coexistence rules and exit")
-var flagRecoverRadio = flag.Bool("recover-radio", false, "reconcile a pending local radio trial and exit")
-var flagRecoverBackup = flag.Bool("recover-backup", false, "recover interrupted backup and exit")
-var flagRollbackConfig = flag.String("rollback-config", "", "snapshot or restore upgrade configuration and exit")
 
 // rc5.1.1 修 X-G2: 之前硬编码 "v4.1.0-rc3.1.14", 每次发版都要手动改.
 // 改成 build 时 ldflags 注入(-X main.version=xxx). fallback 为 "dev".
@@ -86,34 +79,23 @@ func readModulePropField(hncDir, key string) string {
 	return ""
 }
 
-// ServerVersion 全控制面版本号统一入口: 编译期 ldflags 注入优先, 开发态依次回退读
-// <hncDir>/module.prop 与 moduleDir(hncDir)/module.prop。
-func ServerVersion(hncDir string) string {
-	if v := strings.TrimSpace(version); v != "" && v != "dev" {
+// 编译时注入优先，开发态依次读取运行目录、模块目录和默认值。
+func serverVersionField(dir, key, build, fallback string) string {
+	if v := strings.TrimSpace(build); v != "" && v != fallback {
 		return v
 	}
-	if v := readModulePropField(hncDir, "version"); v != "" {
+	if v := readModulePropField(dir, key); v != "" {
 		return v
 	}
-	if v := strings.TrimSpace(version); v != "" {
-		return v
-	}
-	return "dev"
+	return fallback
 }
 
-// ServerVersionCode 全控制面整数版本号统一入口: 编译期 ldflags 注入优先, 开发态依次回退读
-// <hncDir>/module.prop 与 moduleDir(hncDir)/module.prop。
+func ServerVersion(hncDir string) string {
+	return serverVersionField(hncDir, "version", version, "dev")
+}
+
 func ServerVersionCode(hncDir string) string {
-	if vc := strings.TrimSpace(versionCode); vc != "" && vc != "0" {
-		return vc
-	}
-	if vc := readModulePropField(hncDir, "versionCode"); vc != "" {
-		return vc
-	}
-	if vc := strings.TrimSpace(versionCode); vc != "" {
-		return vc
-	}
-	return "0"
+	return serverVersionField(hncDir, "versionCode", versionCode, "0")
 }
 
 func (s *server) serverVersion() string {
@@ -159,48 +141,25 @@ func (s *server) watchdogVersion() string {
 }
 
 func main() {
-	if len(os.Args) == 2 && os.Args[1] == modemWorkerArg {
-		os.Exit(radioControlWorker())
-	}
-	if len(os.Args) == 2 && (os.Args[1] == bandWorkerArg || os.Args[1] == radioCellWorkerArg) {
-		os.Exit(radioBandWorker(os.Args[1] == radioCellWorkerArg))
+	if len(os.Args) == 2 {
+		switch os.Args[1] {
+		case modemWorkerArg:
+			os.Exit(radioControlWorker())
+		case bandWorkerArg, radioCellWorkerArg:
+			os.Exit(radioBandWorker(os.Args[1] == radioCellWorkerArg))
+		}
 	}
 	flag.Parse()
-	// 降级准备只接受本机控制器这一种调用。包括重复参数在内，
-	// 不能让后出现的模式覆盖 prepare-620 再走另一条维护路径。
-	prepare620 := *flagRollbackConfig == "prepare-620"
-	for i, arg := range os.Args[1:] {
-		if strings.TrimLeft(arg, "-") == "rollback-config=prepare-620" ||
-			arg == "prepare-620" && strings.TrimLeft(os.Args[i], "-") == "rollback-config" {
-			if !prepare620 || len(os.Args) != 4 || os.Args[1] != "-hnc-dir" || os.Args[3] != "-rollback-config=prepare-620" {
-				log.Print("invalid downgrade preparation arguments")
-				os.Exit(65)
-			}
-		}
-	}
-	// 所有离线维护入口互斥，参数错误不得绕过实例锁进入其他动作。
-	maintenanceCount := 0
-	for _, enabled := range []bool{*flagRescueRun, *flagCleanupTun0, *flagRecoverRadio, *flagRecoverBackup, *flagRollbackConfig != ""} {
-		if enabled {
-			maintenanceCount++
-		}
-	}
-	maintenance := maintenanceCount > 0
-	if maintenance && (maintenanceCount != 1 || *flagDPIRules != "" || *flagVersion || flag.NArg() != 0) {
-		log.Print("conflicting maintenance modes")
-		os.Exit(65)
-	}
-	// v5.12: GOOS=android 时 Go 标准库不读系统时区, time.Local 恒为 UTC ——
-	// "今日"统计、本月流量、在线时长、导出时间窗的"本地零点"在东八区全都偏 8 小时。
-	// 进程启动即换成真实本地时区(tzlocal 读 persist.sys.timezone / APEX tzdata)。
+	mode := selectedStartupMode()
+	// Android 默认使用 UTC，先恢复统计、导出和维护操作共用的本地时区。
 	time.Local = tzlocal.Location()
-
+	dir := *flagHNCDir
 	if *flagVersion {
-		fmt.Println("hnc_httpd", ServerVersion(*flagHNCDir))
+		fmt.Println("hnc_httpd", ServerVersion(dir))
 		return
 	}
 	if *flagDPIRules != "" {
-		resp := actionDPIRulesUpdate(*flagHNCDir, map[string]string{"mode": *flagDPIRules})
+		resp := actionDPIRulesUpdate(dir, map[string]string{"mode": *flagDPIRules})
 		if !resp.OK {
 			fmt.Fprintln(os.Stderr, resp.Error, resp.Detail)
 			os.Exit(1)
@@ -209,101 +168,176 @@ func main() {
 		return
 	}
 
-	// v5.33: 远程端口只由 remote_enabled 决定(remote_listener.go), 启动参数只有一套。
-	//   -bind auto(默认)/ <私网 IP>: remote_enabled=true 时开远程端口
-	//   -bind none: 从不开远程端口
-	haveRemote := *flagBind != "none"
-	haveLocal := *flagLoopbackPort > 0
-	if *flagLoopbackPort < 0 || *flagLoopbackPort > 65535 ||
-		haveRemote && (*flagPort < 1 || *flagPort > 65535 || *flagHTTPPort < 0 || *flagHTTPPort > 65535) {
+	listeners := readListenerOptions()
+	if mode == modeServe {
+		setupLog(dir)
+		log.Printf("hnc_httpd %s starting, remote=%s(:%d, follows remote_enabled) loopback=%v(127.0.0.1:%d) tls=%v hnc_dir=%s",
+			ServerVersion(dir), listeners.bind, listeners.port, listeners.localPort > 0, listeners.localPort, !listeners.noTLS, dir)
+	} else {
+		mode.checkRecoveryDir(dir)
+	}
+
+	fd := acquireHTTPDLock(dir, mode)
+	if fd < 0 {
+		return
+	}
+	defer syscall.Close(fd)
+	mode.recover(dir)
+	if mode == modeServe {
+		listeners.serve(dir)
+	}
+}
+
+type startupMode uint8
+
+const (
+	modeServe startupMode = iota
+	modeRescue
+	modeCleanupTun
+	modeRecoverRadio
+	modeRecoverBackup
+	modeRollback
+	modeDowngrade
+)
+
+// 互斥判断只做一次。降级准备仅接受本机控制器的固定调用，
+// 即使后面重复传递的参数覆盖了原值，也不能改走另一条维护路径。
+func selectedStartupMode() startupMode {
+	rollback := *flagRollbackConfig
+	downgrade := rollback == "prepare-620" || rollback == "cancel-620"
+	for i, arg := range os.Args[1:] {
+		opt := strings.TrimLeft(arg, "-")
+		if opt == "rollback-config=prepare-620" || opt == "rollback-config=cancel-620" ||
+			(arg == "prepare-620" || arg == "cancel-620") && strings.TrimLeft(os.Args[i], "-") == "rollback-config" {
+			if !downgrade || len(os.Args) != 4 || os.Args[1] != "-hnc-dir" || os.Args[3] != "-rollback-config="+rollback {
+				log.Print("invalid downgrade preparation arguments")
+				os.Exit(65)
+			}
+		}
+	}
+	mode := modeServe
+	selectMode := func(enabled bool, next startupMode) {
+		if !enabled {
+			return
+		}
+		if mode != modeServe || *flagDPIRules != "" || *flagVersion || flag.NArg() != 0 {
+			log.Print("conflicting maintenance modes")
+			os.Exit(65)
+		}
+		mode = next
+	}
+	selectMode(*flagRescueRun, modeRescue)
+	selectMode(*flagCleanupTun0, modeCleanupTun)
+	selectMode(*flagRecoverRadio, modeRecoverRadio)
+	selectMode(*flagRecoverBackup, modeRecoverBackup)
+	selectMode(rollback != "" && !downgrade, modeRollback)
+	selectMode(downgrade, modeDowngrade)
+	return mode
+}
+
+type listenerOptions struct {
+	bind                      string
+	port, httpPort, localPort int
+	noTLS                     bool
+}
+
+func readListenerOptions() listenerOptions {
+	opts := listenerOptions{bind: *flagBind, port: *flagPort, httpPort: *flagHTTPPort, localPort: *flagLoopbackPort, noTLS: *flagNoTLS}
+	remote := opts.bind != "none"
+	if opts.localPort < 0 || opts.localPort > 65535 ||
+		remote && (opts.port < 1 || opts.port > 65535 || opts.httpPort < 0 || opts.httpPort > 65535) {
 		fmt.Fprintln(os.Stderr, "error: invalid HTTP port")
 		os.Exit(2)
 	}
-	if !haveRemote && !haveLocal {
+	if !remote && opts.localPort == 0 {
 		fmt.Fprintln(os.Stderr, "error: -bind none needs -loopback-port > 0")
 		os.Exit(2)
 	}
-	if haveRemote && *flagBind != "auto" && *flagBind != "" {
-		// 只允许私网 / loopback / 0.0.0.0, 绝不绑公网
-		if err := validateBindAddress(*flagBind); err != nil {
+	if remote && opts.bind != "auto" && opts.bind != "" {
+		if err := validateBindAddress(opts.bind); err != nil {
 			fmt.Fprintln(os.Stderr, "error: invalid bind address:", err)
 			os.Exit(2)
 		}
 	}
+	return opts
+}
 
-	if maintenance {
-		if *flagRollbackConfig != "" && *flagRollbackConfig != "snapshot" && *flagRollbackConfig != "restore" && !prepare620 {
-			log.Print("invalid rollback mode")
-			os.Exit(65)
-		}
-		if !filepath.IsAbs(*flagHNCDir) || filepath.Clean(*flagHNCDir) != *flagHNCDir {
-			log.Fatal("recovery requires an absolute hnc-dir")
-		}
-		for _, dir := range []string{*flagHNCDir, filepath.Join(*flagHNCDir, "data")} {
-			if err := backupDirCheck(dir, false); err != nil {
-				log.Fatal(err)
-			}
-		}
-	} else {
-		setupLog(*flagHNCDir)
-		log.Printf("hnc_httpd %s starting, remote=%s(:%d, follows remote_enabled) loopback=%v(127.0.0.1:%d) tls=%v hnc_dir=%s",
-			ServerVersion(*flagHNCDir), *flagBind, *flagPort, haveLocal, *flagLoopbackPort, !*flagNoTLS, *flagHNCDir)
+func (mode startupMode) checkRecoveryDir(dir string) {
+	if mode == modeRollback && *flagRollbackConfig != "snapshot" && *flagRollbackConfig != "restore" {
+		log.Print("invalid rollback mode")
+		os.Exit(65)
 	}
+	if !filepath.IsAbs(dir) || filepath.Clean(dir) != dir {
+		log.Fatal("recovery requires an absolute hnc-dir")
+	}
+	for _, path := range []string{dir, filepath.Join(dir, "data")} {
+		if err := backupDirCheck(path, false); err != nil {
+			log.Fatal(err)
+		}
+	}
+}
 
-	// v5.40.2: 进程级非阻塞排他锁防双实例并发抢占 :8443 / 误删存活实例 httpd.pid
-	if err := os.MkdirAll(*flagHNCDir+"/run", 0700); err != nil {
+// 常驻模式重复启动时直接退出，维护命令则向调用者报告锁冲突。
+// 调用者持有 fd，直到本实例的 PID 记录和信号订阅都已回收。
+func acquireHTTPDLock(dir string, mode startupMode) int {
+	run := dir + "/run"
+	if err := os.MkdirAll(run, 0700); err != nil {
 		log.Fatal(err)
 	}
-	if err := backupDirCheck(*flagHNCDir+"/run", false); err != nil {
+	if err := backupDirCheck(run, false); err != nil {
 		log.Fatal(err)
 	}
-	lockFile := *flagHNCDir + "/run/httpd.lock"
-	lockFd, lockErr := syscall.Open(lockFile, syscall.O_CREAT|syscall.O_RDWR|syscall.O_CLOEXEC|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0600)
-	if (!maintenance || *flagRescueRun) && errors.Is(lockErr, syscall.ENOSPC) {
+	path := run + "/httpd.lock"
+	const flags = syscall.O_CREAT | syscall.O_RDWR | syscall.O_CLOEXEC | syscall.O_NOFOLLOW | syscall.O_NONBLOCK
+	fd, err := syscall.Open(path, flags, 0600)
+	if (mode == modeServe || mode == modeRescue) && errors.Is(err, syscall.ENOSPC) {
 		// 只回收已过期的无主临时文件。跨目录迁移须等到成功取得实例锁。
-		if entries, e := os.ReadDir(*flagHNCDir + "/run"); e == nil {
+		if entries, e := os.ReadDir(run); e == nil {
 			cutoff := time.Now().Add(-orphanTmpMinAge)
 			for _, entry := range entries {
-				if expiredTemporary(*flagHNCDir+"/run", entry, cutoff) {
-					_ = os.Remove(filepath.Join(*flagHNCDir, "run", entry.Name()))
+				if expiredTemporary(run, entry, cutoff) {
+					_ = os.Remove(filepath.Join(dir, "run", entry.Name()))
 				}
 			}
 		}
-		lockFd, lockErr = syscall.Open(lockFile, syscall.O_CREAT|syscall.O_RDWR|syscall.O_CLOEXEC|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0600)
+		fd, err = syscall.Open(path, flags, 0600)
 	}
-	if lockErr != nil {
-		log.Fatalf("open httpd instance lock %s: %v", lockFile, lockErr)
+	if err != nil {
+		log.Fatalf("open httpd instance lock %s: %v", path, err)
 	}
-	var lockStat syscall.Stat_t
-	if err := syscall.Fstat(lockFd, &lockStat); err != nil || lockStat.Mode&syscall.S_IFMT != syscall.S_IFREG || lockStat.Nlink != 1 {
-		_ = syscall.Close(lockFd)
+	var stat syscall.Stat_t
+	if err := syscall.Fstat(fd, &stat); err != nil || stat.Mode&syscall.S_IFMT != syscall.S_IFREG || stat.Nlink != 1 {
+		_ = syscall.Close(fd)
 		log.Fatal("unsafe httpd instance lock")
 	}
-	if err := syscall.Flock(lockFd, syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		_ = syscall.Close(lockFd)
-		if errors.Is(err, syscall.EWOULDBLOCK) {
-			if maintenance {
-				log.Printf("cannot recover while another instance holds %s", lockFile)
-				os.Exit(75)
-			}
-			log.Printf("another hnc_httpd instance already holds %s", lockFile)
-			return
+	if err := syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = syscall.Close(fd)
+		if !errors.Is(err, syscall.EWOULDBLOCK) {
+			log.Fatalf("take httpd instance lock %s: %v", path, err)
 		}
-		log.Fatalf("take httpd instance lock %s: %v", lockFile, err)
+		if mode != modeServe {
+			log.Printf("cannot recover while another instance holds %s", path)
+			os.Exit(75)
+		}
+		log.Printf("another hnc_httpd instance already holds %s", path)
+		return -1
 	}
-	defer syscall.Close(lockFd)
-	// 停机已终止 HTTPD 时仍可接手未完成的试用。不开监听，不依赖规则文件可读。
-	if *flagRecoverRadio {
-		if err := recoverRadioOffline(*flagHNCDir); err != nil {
+	return fd
+}
+
+// 持锁后先处理不依赖配置的离线命令。常规启动、备份恢复和回滚
+// 都必须先恢复中断的事务，确认旧文件一致后才能读取业务配置。
+func (mode startupMode) recover(dir string) {
+	switch mode {
+	case modeRecoverRadio:
+		if err := recoverRadioOffline(dir); err != nil {
 			log.Print("蜂窝试用未确认恢复，请保留记录并核对手机设置")
 			os.Exit(74)
 		}
 		fmt.Println("HNC_RADIO=verified")
 		return
-	}
-	if prepare620 {
-		// 不能在核实前走常规启动恢复或迁移，尤其不能自动补写缺失规则。
-		if err := prepareDowngrade620(*flagHNCDir); err != nil {
+	case modeDowngrade:
+		if err := prepareDowngrade620(dir); err != nil {
 			if errors.Is(err, errStage620) {
 				os.Exit(10)
 			}
@@ -314,195 +348,186 @@ func main() {
 			os.Exit(74)
 		}
 		return
-	}
-	if *flagRescueRun {
-		if err := rescueOnce(*flagHNCDir); err != nil {
+	case modeRescue:
+		if err := rescueOnce(dir); err != nil {
 			log.Fatalf("runtime rescue incomplete: %v", err)
 		}
 		return
-	}
-	// 卸载和停机仅依赖本次启动的归属台账，不读取或改写损坏的业务配置。
-	if *flagCleanupTun0 {
-		if err := cleanupTun0(*flagHNCDir); err != nil {
+	case modeCleanupTun:
+		if err := cleanupTun0(dir); err != nil {
 			log.Fatalf("VPN 规则未能核验清理: %v", err)
 		}
 		fmt.Println("HNC_TUN0=verified")
 		return
 	}
-	// 持有单实例锁时优先恢复被中断的配置事务。在确认旧文件一致前不读取配置或启动后台写者。
-	if err := recoverInterruptedBackup(*flagHNCDir); err != nil {
-		if maintenance && errors.Is(err, errRulesLockTimeout) {
+	if err := recoverInterruptedBackup(dir); err != nil {
+		if mode != modeServe && errors.Is(err, errRulesLockTimeout) {
 			log.Printf("cannot recover while JSON lock is held: %v", err)
 			os.Exit(75)
 		}
 		log.Fatalf("启动暂停，配置恢复失败，已保留事务现场: %v", err)
 	}
-	// 回滚已有自己的已校验快照，不可在恢复它之前写入另一份历史规则。
+	if err := recoverInterruptedRulepack(dir); err != nil {
+		log.Printf("规则包恢复失败，保留事务现场: %v", err)
+	}
+	// 回滚已有自己的已校验快照，不能在恢复前写入另一份历史规则。
 	if *flagRollbackConfig != "restore" {
-		if err := rulesStore.recoverMissingAtStartup(*flagHNCDir); err != nil {
+		if err := rulesStore.recoverMissingAtStartup(dir); err != nil {
 			log.Printf("启动暂停，规则文件未能恢复: %v", err)
-			if maintenance && errors.Is(err, errRulesLockTimeout) {
+			if mode != modeServe && errors.Is(err, errRulesLockTimeout) {
 				os.Exit(75)
 			}
 			os.Exit(74)
 		}
 	}
-	if *flagRollbackConfig != "" {
-		if err := rollbackConfig(*flagHNCDir, *flagRollbackConfig); err != nil {
+	if mode == modeRollback {
+		if err := rollbackConfig(dir, *flagRollbackConfig); err != nil {
 			log.Printf("rollback configuration failed: %v", err)
 			if errors.Is(err, errRulesLockTimeout) {
 				os.Exit(75)
 			}
 			os.Exit(65)
 		}
-		return
 	}
-	if *flagRecoverBackup {
-		return
-	}
+}
 
-	// 先注册，再启动任何会 fork 子进程的服务。直到退出前持续接收重复
-	// SIGTERM，避免第二次信号绕过 DNS 撤销、持久化与等待子进程的过程。
+// 这些资源只活到本轮服务退出，不放入跨请求共享的 server 状态。
+type daemonRun struct {
+	srv         *server
+	stop        chan struct{}
+	hub         *CoreHub
+	local       *http.Server
+	cancelLocal context.CancelFunc
+}
+
+func (opts listenerOptions) serve(dir string) {
+	// 先注册信号，再启动任何可能拉起子进程的服务。持续接收重复信号直到清理完成。
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
 	defer signal.Stop(sigCh)
 
-	// 启动急救: 在写入 run/httpd.pid 之前执行 EXDEV 安全的 run/ 抢救迁移与孤儿 .tmp 清理
-	rescueRunTmpfs(*flagHNCDir)
-
-	// 修复 JSON 已发布而伴生文件尚未同步时的异常退出。仅对有效源操作。
-	if err := repairAppLimitFlat(*flagHNCDir); err != nil {
+	rescueRunTmpfs(dir)
+	if err := repairAppLimitFlat(dir); err != nil {
 		log.Printf("应用限速伴生文件或通知未恢复: %v", err)
-		if e := markLimitRepair(*flagHNCDir); e != nil {
+		if e := markLimitRepair(dir); e != nil {
 			log.Printf("无法登记应用限速待恢复状态: %v", e)
 		}
 	}
-
-	if release, err := publishHTTPPID(*flagHNCDir + "/run/httpd.pid"); err == nil {
+	if release, err := publishHTTPPID(dir + "/run/httpd.pid"); err == nil {
 		defer release()
 	} else {
 		log.Printf("WARN: cannot write pid file: %v", err)
 	}
 
-	srv := newServer(*flagHNCDir)
-
-	// v5.9.0: httpd 停机期间 CLI 写入的撤销请求(run/token_revoke.request)
-	// 在启动时补处理 —— httpd 不在时无人能用 token 鉴权,故不存在生效窗口。
+	srv := newServer(dir)
 	srv.consumeTokenRevokeRequests("startup")
-
-	// 远程端口(:8443 + :8080 跳转): 按 remote_enabled 开关, 见 remote_listener.go。
-	// rc3.1.14 的「0.0.0.0 + auth_required=false」SECURITY 提示随之搬到开端口时打。
-	if haveRemote {
-		srv.remote = newRemoteListener(*flagHNCDir, *flagBind, *flagPort, *flagHTTPPort, *flagNoTLS, srv.handler())
+	// 两个入口共用路由和鉴权链，远程监听仍按 remote_enabled 独立启停。
+	handler := srv.handler()
+	if opts.bind != "none" {
+		srv.remote = newRemoteListener(dir, opts.bind, opts.port, opts.httpPort, opts.noTLS, handler)
 	}
-
-	// 本机 KSU WebUI 由认证中间件校验管理员凭据，停机时同步终止长连接。
-	loopbackCtx, stopLocal := context.WithCancel(context.Background())
-	defer stopLocal()
-	// 不走 TLS(loopback 不需要加密), 共享同一 handler
-	// rc30.12.14: 补 Read/Write 超时. loopback 也是同一个 goroutine 模型.
-	var loopbackSrv *http.Server
-	if *flagLoopbackPort > 0 {
-		loopbackSrv = &http.Server{
-			Addr:              fmt.Sprintf("127.0.0.1:%d", *flagLoopbackPort),
-			BaseContext:       func(net.Listener) context.Context { return loopbackCtx },
-			Handler:           srv.handler(),
+	localCtx, cancelLocal := context.WithCancel(context.Background())
+	defer cancelLocal()
+	run := daemonRun{srv: srv, cancelLocal: cancelLocal}
+	if opts.localPort > 0 {
+		run.local = &http.Server{
+			Addr:              fmt.Sprintf("127.0.0.1:%d", opts.localPort),
+			BaseContext:       func(net.Listener) context.Context { return localCtx },
+			Handler:           handler,
 			ReadHeaderTimeout: 10 * time.Second,
 			ReadTimeout:       30 * time.Second,
 			WriteTimeout:      60 * time.Second,
 			IdleTimeout:       60 * time.Second,
 		}
 	}
-
-	// Track the workers that must finish writing persistent state on shutdown.
-	stopCh := make(chan struct{})
-	startLoop := func(name string, run func(<-chan struct{}), tracked bool) {
-		if tracked {
-			srv.shutdownWG.Add(1)
-		}
-		go func() {
-			if tracked {
-				defer srv.shutdownWG.Done()
-			}
-			srv.backgroundLoops.Run(name, stopCh, func() { run(stopCh) })
-		}()
-	}
-
-	startLoop("usb_auto", srv.usbAutoLoop, true)
-	startLoop("hotspot_perf", srv.hotspotPerfLoop, true)
-	startLoop("radio_trial", srv.radioTrialLoop, true)
-	startLoop("tokens", srv.tokens.SaveLoop, true)
-	startLoop("rate_limiter_gc", srv.limiter.GCLoop, false)
-	startLoop("prune", srv.pruneLoop, false)
-	startLoop("restore_finalize", srv.restoreFinalizeLoop, true)
-	startLoop("write_counter_gc", srv.writeCounter.GCLoop, false)
-	startLoop("offload", srv.OffloadLoop, false)
-	startLoop("app_usage", srv.AppUsageLoop, true)
-	startLoop("conntrack_destroy", srv.CtEventLoop, false)
-	startLoop("conntrack_new", srv.CtNewEventLoop, false)
-	startLoop("certificate_probe", srv.CertProbeLoop, false)
-	startLoop("limit_policy", srv.limitCtl.Loop, false)
-	startLoop("rate", srv.RateLoop, false)
-	startLoop("phone_usage", srv.PhoneUsageLoop, true)
-	startLoop("stats_calibration", srv.StatsCalibrationLoop, false)
-	startLoop("ipv6_neighbours", srv.V6NeighLoop, false)
-	startLoop("mac_merge", srv.MacMergeLoop, true)
-	startLoop("activity", srv.ActivityLoop, false)
-	startLoop("power_sampler", srv.PowerSamplerLoop, false)
-	startLoop("dns_takeover", srv.DNSTakeoverLoop, false)
-	startLoop("foreground_truth", srv.fgTruthLoop, false)
-	startLoop("self_resident", srv.SelfResidentLoop, false)
-	startLoop("autorate", srv.AutorateLoop, true)
-	hub := srv.CoreHub()
-	hub.Start(nil)
-	srv.backgroundLoops.Guard("v6_start", func() { srv.StartV6FeatureLoops(stopCh) })
-	startLoop("blackbox", srv.StartBlackboxFlightLoop, false)
-
-	if srv.remote != nil {
-		if *flagNoTLS {
-			log.Printf("WARN: TLS disabled (development only)")
-		}
-		startLoop("remote_listener", srv.remote.Loop, true)
-	}
-
-	if loopbackSrv != nil {
-		startLoop("loopback_http", func(stop <-chan struct{}) { serveLoopback(stop, loopbackSrv, net.Listen) }, true)
-	}
-
-	// 远程端口的监听失败由 remoteListener 自己重试(v5.33 前 8443 起不来会 log.Fatalf
-	// 让整个进程退出, 本机 8444 也跟着没了), 这里只等信号。
+	run.start()
 	sig := <-sigCh
 	log.Printf("received signal %v, shutting down", sig)
-	shutdownAt := time.Now()
-	ctx, cancel := context.WithDeadline(context.Background(), shutdownAt.Add(5*time.Second))
+	run.shutdown()
+}
+
+func (r *daemonRun) start() {
+	srv := r.srv
+	r.stop = make(chan struct{})
+	loop := func(name string, fn func(<-chan struct{})) {
+		srv.backgroundLoops.Run(name, r.stop, func() { fn(r.stop) })
+	}
+	// 需要排空的任务先登记再启动，其他任务收到停机通知后自行退出。
+	tracked := func(name string, fn func(<-chan struct{})) {
+		srv.shutdownWG.Go(func() { loop(name, fn) })
+	}
+
+	tracked("usb_auto", srv.usbAutoLoop)
+	tracked("hotspot_perf", srv.hotspotPerfLoop)
+	tracked("radio_trial", srv.radioTrialLoop)
+	tracked("tokens", srv.tokens.SaveLoop)
+	go loop("rate_limiter_gc", srv.limiter.GCLoop)
+	go loop("prune", srv.pruneLoop)
+	tracked("restore_finalize", srv.restoreFinalizeLoop)
+	go loop("write_counter_gc", srv.writeCounter.GCLoop)
+	go loop("offload", srv.OffloadLoop)
+	tracked("app_usage", srv.AppUsageLoop)
+	go loop("conntrack_destroy", srv.CtEventLoop)
+	go loop("conntrack_new", srv.CtNewEventLoop)
+	go loop("certificate_probe", srv.CertProbeLoop)
+	tracked("limit_policy", srv.limitCtl.Loop)
+	go loop("rate", srv.RateLoop)
+	tracked("phone_usage", srv.PhoneUsageLoop)
+	go loop("stats_calibration", srv.StatsCalibrationLoop)
+	go loop("ipv6_neighbours", srv.V6NeighLoop)
+	tracked("mac_merge", srv.MacMergeLoop)
+	go loop("activity", srv.ActivityLoop)
+	go loop("power_sampler", srv.PowerSamplerLoop)
+	go loop("dns_takeover", srv.DNSTakeoverLoop)
+	go loop("foreground_truth", srv.fgTruthLoop)
+	go loop("self_resident", srv.SelfResidentLoop)
+	tracked("autorate", srv.AutorateLoop)
+	r.hub = srv.CoreHub()
+	r.hub.Start(nil)
+	srv.backgroundLoops.Guard("v6_start", func() { srv.StartV6FeatureLoops(r.stop) })
+	go loop("blackbox", srv.StartBlackboxFlightLoop)
+	if srv.remote != nil {
+		if srv.remote.noTLS {
+			log.Printf("WARN: TLS disabled (development only)")
+		}
+		tracked("remote_listener", srv.remote.Loop)
+	}
+	if r.local != nil {
+		tracked("loopback_http", func(stop <-chan struct{}) { serveLoopback(stop, r.local, net.Listen) })
+	}
+}
+
+func (r *daemonRun) shutdown() {
+	deadline := time.Now().Add(5 * time.Second)
+	ctx, cancel := context.WithDeadline(context.Background(), deadline)
 	defer cancel()
+	srv := r.srv
 	srv.beginShutdown()
 	httpCommands.stop()
-	stopLocal()
-	close(stopCh) // 通知所有 goroutine 停止(SaveLoop/PhoneUsageLoop/AppUsageLoop 做最后一次 Flush; remoteListener 关远程端口)
-	// DPI v2: 同步撤掉 DNS 接管的 DNAT(不等 goroutine —— 进程马上退出, 规则留着会让热点设备解析失败)
+	r.cancelLocal()
+	close(r.stop)
+	// 同步撤掉 DNS 接管，防止进程先退出导致热点设备无法解析。
 	srv.dnsTakeoverShutdown()
 	if srv.remote != nil {
 		srv.remote.stop("httpd 退出")
 	}
-	if loopbackSrv != nil {
-		if err := loopbackSrv.Shutdown(ctx); err != nil {
+	if r.local != nil {
+		if err := r.local.Shutdown(ctx); err != nil {
 			log.Printf("local HTTP shutdown: %v", err)
-			_ = loopbackSrv.Close()
+			_ = r.local.Close()
 		}
 	}
 	if err := srv.signalCtl.Close(ctx); err != nil {
 		log.Printf("signal monitor shutdown: %v", err)
 	}
-	// HTTP draining always has its normal deadline. Only an outstanding
-	// recovery journal can justify waiting for a slower modem on graceful TERM.
+	// 只有未完成的蜂窝恢复记录可延长后台任务的期限，HTTP 不延长。
 	workers := ctx
 	if extra := srv.radioTrial.recoveryGrace(); extra > 0 {
 		var done context.CancelFunc
-		workers, done = context.WithDeadline(context.Background(), shutdownAt.Add(5*time.Second+extra))
+		workers, done = context.WithDeadline(context.Background(), deadline.Add(extra))
 		defer done()
 	}
-	if !srv.drainAndCloseCoreHub(workers, hub) {
+	if !srv.drainAndCloseCoreHub(workers, r.hub) {
 		log.Printf("WARN: timed out waiting for helpers, persistence or feature loops on shutdown")
 	}
 	srv.flushCriticalStateOnShutdown(time.Now())
@@ -547,15 +572,17 @@ func (s *server) flushCriticalStateOnShutdown(now time.Time) {
 	if s == nil {
 		return
 	}
+	s.limitCtl.flushUsage(now, false)
 	if s.tokens != nil {
 		if err := s.tokens.FlushIfDirty(); err != nil {
 			log.Printf("WARN: shutdown tokens flush failed: %v", err)
 		}
 	}
-	if pu := s.phoneUsage(); pu != nil {
+	// 只补存当前安装目录已启动的引擎，避免关停时创建新单例或刷新另一份账本。
+	if pu := activePhoneUsage(s.hncDir); pu != nil {
 		pu.flush(now)
 	}
-	s.appUsageFlush(now)
+	s.finishAppUsage(now)
 }
 
 // validateBindAddress 确保 bind 地址只可能是热点子网的 IP 或 0.0.0.0/loopback。

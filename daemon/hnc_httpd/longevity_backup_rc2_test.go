@@ -177,9 +177,9 @@ func TestLongevityBackupRC2_ExportBuildPropTimeoutAndQuotaPrune(t *testing.T) {
 	tTo := time.Date(2026, 10, 3, 12, 0, 0, 0, time.UTC)
 	yday := "20261002"
 	today := "20261003"
-	_ = os.WriteFile(filepath.Join(hncDir, "data", "dpi_history", "stats."+today+".jsonl"), []byte("{\"from\":\"data_dpi_history\"}\n"), 0o644)
-	_ = os.WriteFile(filepath.Join(hncDir, "run", "stats."+today+".jsonl"), []byte("{\"from\":\"stale_run\"}\n"), 0o644)
-	_ = os.WriteFile(filepath.Join(hncDir, "run", "stats."+yday+".jsonl"), []byte("{\"from\":\"legacy_run_yday\"}\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(hncDir, "data", "dpi_history", "stats."+today+".jsonl"), []byte(fmt.Sprintf("{\"t\":%d,\"from\":\"data_dpi_history\"}\n", tTo.Unix())), 0o644)
+	_ = os.WriteFile(filepath.Join(hncDir, "run", "stats."+today+".jsonl"), []byte(fmt.Sprintf("{\"t\":%d,\"from\":\"stale_run\"}\n", tTo.Unix())), 0o644)
+	_ = os.WriteFile(filepath.Join(hncDir, "run", "stats."+yday+".jsonl"), []byte(fmt.Sprintf("{\"t\":%d,\"from\":\"legacy_run_yday\"}\n", tFrom.Unix())), 0o644)
 
 	srv := newServer(hncDir)
 	rec := httptest.NewRecorder()

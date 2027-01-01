@@ -40,6 +40,8 @@ IFACE=$(active_iface)
 case "$IFACE" in ''|.|..|*[!a-zA-Z0-9_.:-]*) inactive ;; esac
 [ -z "$EXPLICIT" ] || [ "$EXPLICIT" = "$IFACE" ] || exit 1
 [ -x "$CTL" ] || inactive
+. "$HNC_DIR/bin/tc_ownership.sh" || exit 1
+IFACE_IDX=$(tc_ifindex "$IFACE") || IFACE_IDX=""
 _CHECK=$("$CTL" check "$IFACE" --hooks 2>/dev/null) || exit $?
 case "$_CHECK" in
     *'"check_available":false'*) exit 1 ;;
@@ -64,86 +66,82 @@ get_top devices '{}' && get_top blacklist '[]' || exit 1
 grep -q '^[[:space:]]*{' "$WORK/devices" || exit 1
 grep -q '^[[:space:]]*\[' "$WORK/blacklist" || exit 1
 
-# run/devices.flat 由 devscan 原子写出。零长度代表已经确认无人在线。
-if [ -f "$DEVICES_FLAT" ]; then
-    SOURCE=$DEVICES_FLAT
-    cat "$SOURCE" > "$WORK/source" || exit 1
-    awk -v iface="$IFACE" '
-        NF && $1 !~ /^#/ {
-            if ((NF != 2 && NF != 3) || length($1)!=17 || $1 !~ /^[0-9a-fA-F:]+$/ ||
-                split($2, octet, "[.]")!=4) exit 1
-            for (i=1;i<=4;i++) if (octet[i] !~ /^[0-9]+$/ || octet[i]+0>255) exit 1
-            if (NF == 2 || $3 == iface) print tolower($1), $2
-        }
-    ' "$WORK/source" > "$WORK/live" || exit 1
-elif [ -f "$DEVICES" ]; then
-    SOURCE=$DEVICES
-    cat "$SOURCE" > "$WORK/source" && sh "$JSON" validate "$WORK/source" || exit 1
-    grep -q '^[[:space:]]*{' "$WORK/source" || exit 1
-    awk -v iface="$IFACE" '
-        { s = s $0 " " }
-        END {
-            while (match(s, /"[0-9a-fA-F:]+"[[:space:]]*:[[:space:]]*\{[^{}]*\}/)) {
-                block=substr(s, RSTART, RLENGTH)
-                s=substr(s,RSTART+RLENGTH)
-                mac=tolower(substr(block,2,17))
-                if (substr(block,19,1)!="\"" || mac !~ /:/ ||
-                    block ~ /"online"[[:space:]]*:[[:space:]]*false/) continue
-                if (match(block,/"iface"[[:space:]]*:[[:space:]]*"[^"]+"/)) {
-                    name=substr(block,RSTART,RLENGTH)
-                    sub(/.*:[[:space:]]*"/,"",name); sub(/"$/,"",name)
-                    if (name!=iface) continue
-                }
-                ip=""
-                if (match(block,/"ip"[[:space:]]*:[[:space:]]*"[0-9.]+"/)) {
-                    ip=substr(block,RSTART,RLENGTH)
-                    sub(/.*:[[:space:]]*"/,"",ip); sub(/"$/,"",ip)
-                }
-                print mac,ip
-            }
-        }
-    ' "$WORK/source" > "$WORK/live" || exit 1
+# 保存主表和派生文件的同一批输入。三列 flat 不能表达 IPv6-only 客户端，
+# 只有在主表从未建立的旧安装上才可成为独立来源。
+snapshot() {
+    [ ! -L "$1" ] || return 1
+    [ -e "$1" ] || return 0
+    [ -f "$1" ] && head -c 4194305 "$1" > "$WORK/$2" &&
+        [ "$(stat -c %s "$WORK/$2")" -le 4194304 ]
+}
+unchanged() {
+    [ ! -L "$1" ] || return 1
+    if [ -f "$WORK/$2" ]; then
+        [ -f "$1" ] && cmp -s "$WORK/$2" "$1"
+    else
+        [ ! -e "$1" ]
+    fi
+}
+snapshot "$DEVICES" json && snapshot "$DEVICES_FLAT" flat &&
+    snapshot "$DEVICES_FLAT.source" generation && snapshot "$HNC_DIR/data/app_limits.json" apps &&
+    snapshot "$HNC_DIR/data/app_limits.flat" app_flat || exit 1
+# 即使配置已撤回，仍在用的应用子类也会让 --clsact-live 保留父类标记。
+APP_OWNERS="app_qos.state app_qos.pending app_limits.devs app_limits.tree"
+for file in $APP_OWNERS; do
+    tc_app_state_copy "$RUN/$file" "$WORK/$file" || exit 1
+done
+
+# 发布过程中任何一步失败都可能留下上一代 flat。若摘要不匹配或工具不可用，
+# 直接从主表重算，绝不能拿旧地址补全。无代次的旧版 flat 只能缩小结果。
+digest() {
+    local out
+    out=$(sha256sum < "$1" 2>/dev/null) || return 1
+    printf '%s' "${out%% *}"
+}
+constrain=0
+if [ -f "$WORK/generation" ]; then
+    [ -f "$WORK/json" ] || exit 12
+    if [ -f "$WORK/flat" ] && json_sum=$(digest "$WORK/json") && flat_sum=$(digest "$WORK/flat") &&
+            [ "$(cat "$WORK/generation")" = "v1 $json_sum $flat_sum" ]; then
+        constrain=1
+    fi
+elif [ -f "$WORK/json" ] && [ -f "$WORK/flat" ]; then
+    constrain=1
+fi
+
+: > "$WORK/clients" || exit 1
+if [ -f "$WORK/json" ] || [ -f "$WORK/flat" ]; then
+    sh "$HNC_DIR/bin/tc_restore_plan.sh" "$IFACE" --clsact-live > "$WORK/clients" || exit 1
 else
     # 冷启尚未写出在线表时，有设备策略就保留旧映射并等待下一轮。
     grep -q '"mark_id"' "$WORK/devices" && exit 1
-    SOURCE=""
-    : > "$WORK/live" || exit 1
 fi
 
-# 一次展开常见扁平设备规则。含子对象的规则逐项回退到同一 JSON 读取器。
-awk '
-    { s=s $0 " " }
-    END {
-        while (match(s, /"[0-9a-fA-F:]+"[[:space:]]*:[[:space:]]*\{[^{}]*\}/)) {
-            block=substr(s,RSTART,RLENGTH)
-            s=substr(s,RSTART+RLENGTH)
-            mac=tolower(substr(block,2,17))
-            if (substr(block,19,1)!="\"" || mac !~ /:/) continue
-            if (match(block,/"mark_id"[[:space:]]*:[[:space:]]*[0-9]+[[:space:]]*[,}]/)) {
-                mid=substr(block,RSTART,RLENGTH-1)
-                sub(/.*:[[:space:]]*/,"",mid)
-                print mac,mid+0
-            }
+: > "$WORK/owned" || exit 1
+if [ "$constrain" = 1 ]; then
+    awk -v iface="$IFACE" '
+        NF && $1 !~ /^#/ {
+            if ((NF != 2 && NF != 3) || split(tolower($1),mac,":")!=6 || split($2,octet,"[.]")!=4) exit 1
+            for (i=1;i<=6;i++) if (mac[i] !~ /^[0-9a-f][0-9a-f]$/) exit 1
+            for (i=1;i<=4;i++) if (octet[i] !~ /^[0-9]+$/ || octet[i]+0>255) exit 1
+            if (NF==2 || $3==iface) print tolower($1),$2
         }
-    }
-' "$WORK/devices" > "$WORK/mids" || exit 1
-while read -r mac _; do
-    [ -n "$mac" ] || continue
-    grep -qF "$mac " "$WORK/mids" && continue
-    grep -qiF "\"$mac\"" "$WORK/devices" || continue
-    mid=$(sh "$JSON" get-device "$WORK/rules" "$mac" mark_id 2>/dev/null) || {
-        [ "$?" = 3 ] && continue
-        exit 1
-    }
-    case "$mid" in ''|*[!0-9]*) exit 1 ;; esac
-    printf '%s %s\n' "$mac" "$mid" >> "$WORK/mids" || exit 1
-done < "$WORK/live"
-
-: > "$WORK/v6" || exit 1
-if [ -s "$WORK/mids" ] && [ -s "$WORK/live" ] && command -v ip >/dev/null 2>&1; then
-    # 只作可选的 IPv6 地址提示，真正的 IPv6 标记由 MAC 键执行。
-    ip -6 neigh show dev "$IFACE" > "$WORK/v6" 2>/dev/null || : > "$WORK/v6"
+    ' "$WORK/flat" > "$WORK/owned" || exit 1
 fi
+
+awk -v constrain="$constrain" '
+    FILENAME==ARGV[1] {
+        if (($1 in address) && address[$1]!=$2) exit 1
+        if (($2 in owner) && owner[$2]!=$1) conflict[$2]=1
+        owner[$2]=$1; address[$1]=$2; next
+    }
+    $1=="client" && $4==1 && $10==1 {
+        if ($3=="-") print $2
+        else if (!constrain || address[$2]==$3) print $2, (conflict[$3] ? "" : $3)
+    }
+' "$WORK/owned" "$WORK/clients" > "$WORK/live" || exit 1
+awk '$1=="client" && $11==1 {print $2,$5}' "$WORK/clients" > "$WORK/mids" || exit 1
+awk '$1=="v6" {print $2,$3}' "$WORK/clients" > "$WORK/v6" || exit 1
 
 # 旧 blocked_ip 可能已经转租。只有当前接口上的唯一在线 MAC 才能生成 IPv4 键。
 awk -v root="$WORK" '
@@ -177,9 +175,7 @@ awk -v root="$WORK" '
         next
     }
     FILENAME==root"/v6" {
-        ip=tolower($1)
-        if (ip !~ /:/ || ip ~ /^(fe80:|ff)/ || toupper($NF) ~ /^(FAILED|INCOMPLETE)$/) next
-        for (i=2;i<NF;i++) if (tolower($i)=="lladdr") v6[ip]=tolower($(i+1))
+        v6[$1]=$2
     }
     END {
         if (bad) exit 1
@@ -197,11 +193,15 @@ awk -v root="$WORK" '
 ' "$WORK/blacklist" "$WORK/mids" "$WORK/live" "$WORK/v6" > "$WORK/entries" || exit 1
 
 current_input() {
-    [ "$(active_iface)" = "$IFACE" ] && cmp -s "$RULES" "$WORK/rules" || return 1
-    if [ -n "$SOURCE" ]; then
-        cmp -s "$SOURCE" "$WORK/source" || return 1
-    fi
-    [ "$SOURCE" = "$DEVICES_FLAT" ] || [ ! -e "$DEVICES_FLAT" ]
+    local file
+    [ "$(active_iface)" = "$IFACE" ] && [ "$(tc_ifindex "$IFACE")" = "$IFACE_IDX" ] &&
+        cmp -s "$RULES" "$WORK/rules" || return 1
+    for file in $APP_OWNERS; do
+        tc_app_snapshot_current "$RUN/$file" "$WORK/$file" || return 1
+    done
+    unchanged "$DEVICES" json && unchanged "$DEVICES_FLAT" flat &&
+        unchanged "$DEVICES_FLAT.source" generation && unchanged "$HNC_DIR/data/app_limits.json" apps &&
+        unchanged "$HNC_DIR/data/app_limits.flat" app_flat
 }
 current_input || exit 12
 "$CTL" sync < "$WORK/entries"

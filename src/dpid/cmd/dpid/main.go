@@ -38,6 +38,7 @@ import (
 	"hnc.io/dpid/bytestats"
 	"hnc.io/dpid/capture"
 	"hnc.io/dpid/ifacehint"
+	"hnc.io/dpid/internal/engineversion"
 	"hnc.io/dpid/leakguard"
 	"hnc.io/dpid/output"
 	"hnc.io/dpid/probe"
@@ -53,71 +54,11 @@ const engineVersion = "0.5.4"
 var (
 	moduleVersion = "dev"
 	versionCode   = "0"
-	version       = engineVersion + "-" + moduleVersion
 )
 
-func readModuleProp(hncDir string) (modVer, verCode string) {
-	candidates := []string{
-		"/data/local/hnc/module.prop",
-		"/data/adb/modules/hotspot_net_ctl/module.prop",
-		"/data/adb/modules/hotspot_network_control/module.prop",
-	}
-	if cleanDir := strings.TrimSpace(hncDir); cleanDir != "" {
-		candidates = append([]string{filepath.Join(cleanDir, "module.prop")}, candidates...)
-	}
-	seen := make(map[string]struct{}, len(candidates))
-	for _, p := range candidates {
-		if _, dup := seen[p]; dup {
-			continue
-		}
-		seen[p] = struct{}{}
-		b, err := runfs.ReadRegular(p, 64<<10)
-		if err != nil {
-			continue
-		}
-		var fv, fc string
-		for _, raw := range strings.Split(string(b), "\n") {
-			line := strings.TrimSpace(raw)
-			if line == "" || strings.HasPrefix(line, "#") {
-				continue
-			}
-			if v, ok := strings.CutPrefix(line, "version="); ok && fv == "" {
-				fv = strings.TrimSpace(v)
-			} else if c, ok := strings.CutPrefix(line, "versionCode="); ok && fc == "" {
-				fc = strings.TrimSpace(c)
-			}
-		}
-		if fv != "" || fc != "" {
-			return fv, fc
-		}
-	}
-	return "", ""
-}
-
-func resolveDpidVersion(hncDir string) {
-	modVer := strings.TrimSpace(moduleVersion)
-	verCode := strings.TrimSpace(versionCode)
-	if modVer == "" || modVer == "dev" || verCode == "" || verCode == "0" {
-		fv, fc := readModuleProp(hncDir)
-		if (modVer == "" || modVer == "dev") && fv != "" {
-			modVer = fv
-		}
-		if (verCode == "" || verCode == "0") && fc != "" {
-			verCode = fc
-		}
-	}
-	if modVer == "" {
-		modVer = "dev"
-	}
-	if verCode == "" {
-		verCode = "0"
-	}
-	if trimmed, ok := strings.CutPrefix(modVer, engineVersion+"-"); ok && trimmed != "" {
-		modVer = trimmed
-	}
-	moduleVersion = modVer
-	versionCode = verCode
-	version = engineVersion + "-" + modVer
+func dpidVersion(dir string) (engineversion.Module, string) {
+	module := engineversion.Resolve(dir, moduleVersion, versionCode, runfs.ReadRegular)
+	return module.ForEngine(engineVersion + "-")
 }
 
 // v5.22 功耗: hnc_httpd 写的 run/activity.json(热点/在线设备/亮屏/界面)。
@@ -190,6 +131,7 @@ type shmRuntimeTracker struct {
 	conntrackHostFlows    atomic.Uint64
 	conntrackUpdatedUnix  atomic.Int64
 	sleeping              atomic.Bool
+	dataPending           atomic.Bool
 
 	// 两个发布协程只在 conntrackScanMu 内核对、更新本轮采样的代次与结束时间。
 	scanSession string
@@ -213,6 +155,11 @@ func (t *shmRuntimeTracker) notifyPoke() {
 	if t == nil {
 		return
 	}
+	t.dataPending.Store(true)
+	t.notifyStatus()
+}
+
+func (t *shmRuntimeTracker) notifyStatus() {
 	select {
 	case t.poke <- struct{}{}:
 	default:
@@ -472,8 +419,8 @@ func (t *shmRuntimeTracker) updateConntrackSplit(split output.ConntrackFlowSplit
 	t.mu.Unlock()
 }
 
-// SHM 用写入时刻核验代次。组帧到写入之间不能换代，否则上一代的地址
-// 会带上新时间。只覆盖有上限的设备快照和写入，慢速连接表扫描留在锁外。
+// 从组帧、读取精确会话号到写入之间不能换代，否则上一代地址会带上新会话。
+// 只覆盖有上限的设备快照和写入，慢速连接表扫描留在锁外。
 func (g *hotspotLease) publishFrame(t *shmRuntimeTracker, act activity.Snapshot, write func([]shm.DeviceSlot, uint32, uint32) error) error {
 	if g != nil {
 		g.mu.Lock()
@@ -591,7 +538,8 @@ type Config struct {
 	invalidConfig  bool
 	manual         *manualRebind
 	lease          *hotspotLease
-	sampleWake     <-chan struct{}
+	sampleWake     wakeSignal
+	selfHandles    *atomic.Int32
 	Iface          string `json:"iface,omitempty"`
 	Snaplen        int    `json:"snaplen,omitempty"`
 	RcvBufBytes    int    `json:"rcv_buf_bytes,omitempty"`
@@ -619,11 +567,13 @@ const (
 )
 
 func main() {
-	// P1 timezone pitfall guard: initialize Android local timezone before time.Now() usage.
+	// 在首个时间戳前初始化 Android 本地时区。
 	time.Local = tzlocal.Location()
 
 	cfgPath := flag.String("config", defaultConfigPath, "path to dpi_config.json")
 	showVer := flag.Bool("version", false, "print version and exit")
+	lockRules := flag.Bool("lock-rules", false, "为 Shell 继承的规则目录描述符 8 加锁后退出")
+	mergeBlocklist := flag.String("merge-blocklist", "", "合并出厂拒绝清单后退出")
 	checkRules := flag.String("check-rules", "", "仅校验规则文件并退出")
 	manualTarget := flag.String("manual-rebind", "", "请求当前采集器重绑，仅接受热点接口名或 auto")
 	requestID := flag.String("rebind-id", "", "手动重绑请求标识")
@@ -635,60 +585,69 @@ func main() {
 			manualCLI = true
 		}
 	})
-	if manualCLI {
+	var err error
+	switch {
+	case manualCLI:
 		result := requestManualRebind(*cfgPath, *manualTarget, *requestID)
 		fmt.Println("DPI_REBIND=" + result)
 		if result != rebind.Bound {
 			os.Exit(1)
 		}
-		return
-	}
-	if *checkRules != "" {
-		if err := output.CheckRuleFile(*checkRules); err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
-		}
-		return
-	}
-	if *showVer {
-		resolveDpidVersion(filepath.Dir(filepath.Dir(filepath.Clean(*cfgPath))))
+	case *lockRules:
+		err = syscall.Flock(8, syscall.LOCK_EX|syscall.LOCK_NB)
+	case *mergeBlocklist != "":
+		dst := filepath.Join(filepath.Dir(*cfgPath), "auto_expand_blocklist.json")
+		_, err = output.MergeAutoExpandBlocklist(dst, []string{*mergeBlocklist}, "")
+	case *checkRules != "":
+		err = output.CheckRuleFile(*checkRules)
+	case *showVer:
+		_, version := dpidVersion(filepath.Dir(filepath.Dir(filepath.Clean(*cfgPath))))
 		fmt.Println("hnc_dpid", version)
-		return
+	default:
+		runDaemon(*cfgPath)
 	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
 
-	cfg := loadConfig(*cfgPath)
+func runDaemon(cfgPath string) {
+	cfg := loadConfig(cfgPath)
 	if err := os.MkdirAll(cfg.RunDir, 0o750); err != nil {
 		log.Fatalf("mkdir run_dir %s: %v", cfg.RunDir, err)
 	}
 
-	// v5.29 T4: 流量录制(只录握手类事件包, 见 capture/recorder.go)。
-	// exports 根 = run_dir 的上两级(run/ 的父目录就是 HNC 根)。
-	_hncRoot := filepath.Dir(filepath.Clean(cfg.RunDir))
-	dataDir := filepath.Join(_hncRoot, "data")
-	resolveDpidVersion(_hncRoot)
-	capture.DefaultRecorder.Store(capture.NewRecorder(_hncRoot, cfg.RunDir))
+	root := filepath.Dir(filepath.Clean(cfg.RunDir))
+	dataDir := filepath.Join(root, "data")
+	module, version := dpidVersion(root)
 
 	lockPath := filepath.Join(cfg.RunDir, lockFileName)
 	lockFD, err := acquireLock(lockPath)
-	if err != nil && errors.Is(err, syscall.ENOSPC) {
+	if errors.Is(err, syscall.ENOSPC) {
 		rescueTmpfsRunDir(cfg.RunDir, dataDir)
 		lockFD, err = acquireLock(lockPath)
 	}
 	if err != nil {
 		log.Fatalf("lock: %v", err)
 	}
+	// 清理录制、PID 和实例锁期间继续接收信号，避免第二次终止请求中断收尾。
+	signals := make(chan os.Signal, 4)
+	defer func() {
+		signal.Stop(signals)
+		close(signals)
+	}()
 	defer releaseLock(lockFD)
 	cfg.lease = &hotspotLease{fd: lockFD, run: cfg.RunDir}
 	cfg.lease.begin()
 	defer cfg.lease.stop()
 
-	// v6.1.0-rc.4: Before writing run/dpid.pid, perform cross-filesystem (EXDEV-safe)
-	// emergency rescue of 32MB tmpfs run/ (migrate/cap legacy JSONL & caches to data/, purge stale .tmp).
+	// 先迁走旧版遗留在 tmpfs 的历史文件，为 PID 与状态快照留出空间。
 	rescueTmpfsRunDir(cfg.RunDir, dataDir)
 
 	log.Printf("hnc_dpid %s starting, pid=%d", version, os.Getpid())
 
-	// Write PID early so crash_loop, blind, disabled, and ok modes all have a pid file.
+	// 崩溃保护和禁用模式也要发布 PID。
 	if retire, err := publishDpidPID(filepath.Join(cfg.RunDir, pidFileName), os.Getpid()); err != nil {
 		log.Printf("WARN: write pid: %v", err)
 	} else {
@@ -697,7 +656,11 @@ func main() {
 
 	statePath := filepath.Join(cfg.RunDir, stateFileName)
 	sw := output.NewWriter(statePath, version)
-	sw.SetModuleVersion(moduleVersion, versionCode)
+	// 取得 dpid.lock 后才能接管上一次录制。所有退出路径都在释放锁前完成收尾。
+	recorder := cfg.newRecorder(sw)
+	capture.DefaultRecorder.Store(recorder)
+	defer recorder.Close()
+	sw.SetModuleVersion(module.Name, module.Code)
 	ipNames := output.NewIPNameTable()
 	ipNames.SetPath(filepath.Join(cfg.RunDir, ipNameFileName))
 	sw.SetIPNameTable(ipNames)
@@ -714,7 +677,21 @@ func main() {
 	}
 
 	actReader = activity.NewReader(cfg.RunDir)
+	pr, mode := startupProbe(cfg, sw)
+	// 接口重试和状态采样分别接收唤醒，避免彼此抢走通知。
+	cfg.sampleWake = newWakeSignal()
+	if !cfg.DisableCapture {
+		cfg.manual = newManualRebind(cfg.RunDir, cfgPath)
+	}
+	s := daemon{
+		root: root, cfg: cfg, sw: sw, ipNames: ipNames, tracker: newSHMRuntimeTracker(),
+		events: newSelfEvents(), history: newWakeSignal(), appMap: newWakeSignal(),
+		self: newWakeSignal(), labels: newWakeSignal(), capture: newWakeSignal(),
+	}
+	s.serve(recorder, signals, pr, mode)
+}
 
+func startupProbe(cfg Config, sw *output.Writer) (probe.Result, Mode) {
 	pr := probe.Run(probe.Options{IfaceOverride: cfg.Iface})
 	if fresh := resolveCurrentIface(cfg); fresh != "" && fresh != pr.APIface {
 		pr.APIface = fresh
@@ -729,8 +706,6 @@ func main() {
 	log.Printf("probe: af_packet=%v iface=%q src=%s offload_hint=%v conntrack=%v ipv6_capture=%v",
 		pr.AFPacketAvailable, pr.APIface, pr.APIfaceSource, pr.OffloadHint, pr.ConntrackReadable, pr.IPv6Capture)
 
-	// rc29 + RC2 fix: tell capture about the hotspot's own MAC and IP nets so
-	// assignClient can identify client vs server direction accurately.
 	if pr.APIface != "" {
 		nets := refreshHotspotContext(pr.APIface)
 		if len(nets) > 0 {
@@ -744,457 +719,102 @@ func main() {
 		}
 	}
 
-	mode, blindReason := decideMode(cfg, pr)
+	mode, reason := decideMode(cfg, pr)
+	published, detail := mode, reason
 	if mode == ModeOK {
-		sw.SetMode(string(ModeBlind), "opening capture", pr.APIface, pr.TLSReassembly, pr.OffloadHint, pr.IPv6Capture)
-	} else {
-		sw.SetMode(string(mode), blindReason, pr.APIface, pr.TLSReassembly, pr.OffloadHint, pr.IPv6Capture)
+		published, detail = ModeBlind, "opening capture"
 	}
+	sw.SetMode(string(published), detail, pr.APIface, pr.TLSReassembly, pr.OffloadHint, pr.IPv6Capture)
 	_ = sw.Flush()
-	if blindReason != "" {
-		log.Printf("startup mode: %s: %s", mode, blindReason)
+	if reason != "" {
+		log.Printf("startup mode: %s: %s", mode, reason)
 	} else {
 		log.Printf("startup mode: %s", mode)
 	}
+	return pr, mode
+}
 
+// 这些依赖在整个服务期内复用。手动重绑只替换当前 captureAttempt。
+type daemon struct {
+	workers sync.WaitGroup
+	root    string
+	cfg     Config
+	sw      *output.Writer
+	ipNames *output.IPNameTable
+	tracker *shmRuntimeTracker
+	leaks   *leakguard.Engine
+	events  *selfEvents
+
+	history, appMap, self, labels, capture wakeSignal
+}
+
+func (s *daemon) wakeSelf() {
+	s.self.notify()
+	s.labels.notify()
+}
+
+func (s *daemon) wakePeers() {
+	s.history.notify()
+	s.appMap.notify()
+	s.wakeSelf()
+	s.cfg.sampleWake.notify()
+	s.tracker.notifyStatus()
+}
+
+func (s *daemon) wakeAll() {
+	s.wakePeers()
+	s.capture.notify()
+}
+
+func (s *daemon) serve(recorder *capture.Recorder, signals chan os.Signal, pr probe.Result, mode Mode) {
+	cfg, sw := s.cfg, s.sw
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-
+	context.AfterFunc(ctx, recorder.Close)
 	output.SetCompiledFPPath(cfg.RunDir)
 
-	shmTracker := newSHMRuntimeTracker()
-
-	wakeHistCh := make(chan struct{}, 1)
-	wakeIPMapCh := make(chan struct{}, 1)
-	wakeSelfCh := make(chan struct{}, 1)
-	wakeCaptureCh := make(chan struct{}, 1)
-	// 与重新打开接口的通知分开，状态协程不能抢走重试唤醒。
-	wakeSampleCh := make(chan struct{}, 1)
-	cfg.sampleWake = wakeSampleCh
-	wakeAppMetaCh := make(chan struct{}, 1)
-	wakeCapturePeers := func() {
-		for _, ch := range []chan struct{}{wakeHistCh, wakeIPMapCh, wakeSelfCh, wakeAppMetaCh, wakeSampleCh} {
-			select {
-			case ch <- struct{}{}:
-			default:
-			}
-		}
-		shmTracker.notifyPoke()
-	}
-	wakeStandbyLoops := func() {
-		wakeCapturePeers()
-		select {
-		case wakeCaptureCh <- struct{}{}:
-		default:
-		}
-	}
-	wakeSelfAndAppMeta := func() {
-		for _, ch := range []chan struct{}{wakeSelfCh, wakeAppMetaCh} {
-			select {
-			case ch <- struct{}{}:
-			default:
-			}
-		}
-	}
-	var captureWorkers sync.WaitGroup
-	selfEvents := newSelfEvents()
-	if !cfg.DisableCapture {
-		cfg.manual = newManualRebind(cfg.RunDir, *cfgPath)
-	}
 	watcher := runDirWatch{
-		dir: cfg.RunDir, reader: actReader, onWake: wakeStandbyLoops, onShm: shmTracker.notifyPoke,
-		onSelf: wakeSelfAndAppMeta, selfEvents: selfEvents, manual: cfg.manual,
+		dir: cfg.RunDir, reader: actReader, onWake: s.wakeAll, onShm: s.tracker.notifyStatus,
+		onSelf: s.wakeSelf, selfEvents: s.events, manual: cfg.manual,
 	}
-	watcher.start(ctx, &captureWorkers)
+	watcher.start(ctx, &s.workers)
+	signal.Notify(signals, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
+	go s.handleSignals(signals, cancel)
+	bumpStartCount(cfg.RunDir)
 
-	sigCh := make(chan os.Signal, 4)
-	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
-	go func() {
-		for sig := range sigCh {
-			switch sig {
-			case syscall.SIGTERM, syscall.SIGINT:
-				log.Printf("received %v, shutting down", sig)
-				cancel()
-				return
-			case syscall.SIGHUP:
-				output.InvalidateRuleCache()
-				wakeStandbyLoops()
-				log.Printf("SIGHUP received: invalidated DPI rule & compiled FP caches")
-			}
-		}
-	}()
+	go flushEvery(ctx, 10*time.Second, "dpi_ipname", s.ipNames.Flush)
+	s.leaks = s.startLeakGuard(ctx)
+	defer s.leaks.Close()
+	s.workers.Go(func() { s.runSHM(ctx) })
 
-	bumpStartCount(cfg.RunDir) // rc42: 持久 lifetime 启动计数, 供 /api/sla
-
-	// v5.13: IP→域名反查表提前初始化, 供 SHM conntrack KeepAlive、本机自抓包 DNS/HTTP 与主抓包共用。
-	go flushEvery(ctx, 10*time.Second, "dpi_ipname", ipNames.Flush)
-
-	// v6.0.0 Vector: LeakGuard 明文隐私嗅探引擎 + 16KB 双槽 seqcount_latch 共享内存快照。
-	leakEngine := leakguard.NewEngine(cfg.RunDir)
-	seedKnownARPClients(leakEngine)
-	if initAP := resolveCurrentIface(cfg); initAP != "" && isHotspotActiveOrUnknown(cfg.RunDir) {
-		seedSHMTrackerFromARP(shmTracker, initAP, time.Now().Unix())
-	}
-	leakEngine.SetIdleCheck(func() bool {
-		s := actReader.Get()
-		return s.OK && (!s.Hotspot || (s.Clients <= 0 && !s.WebUI))
-	})
-	leakEngine.SetAlertHook(func(ev leakguard.LeakEvent) {
-		shmTracker.markLeak(ev.MAC)
-	})
-	leakEngine.Start(ctx)
-	defer func() { _ = leakEngine.Close() }()
-
-	captureWorkers.Add(1)
-	go func() {
-		defer captureWorkers.Done()
-		publisher := shmPublisher{runDir: cfg.RunDir}
-		defer func() {
-			if err := publisher.close(); err != nil {
-				log.Printf("WARN: shm close: %v", err)
-			}
-		}()
-		publishSHM := func() {
-			now := time.Now()
-			_, err := publisher.flush(now, func(w *shm.Writer) error {
-				act := actReader.Get()
-				if ctx.Err() == nil && !act.ShmShouldSleep() {
-					scanConntrackOrthogonal(cfg, sw, ipNames, shmTracker)
-				}
-				return cfg.lease.publishFrame(shmTracker, act, func(slots []shm.DeviceSlot, hotspotFlows, hostFlows uint32) error {
-					return w.WriteWithHostFlows(shm.MonotonicNs(), hotspotFlows, hostFlows, leakEngine.TotalLeaks(), 0, slots)
-				})
-			})
-			if err != nil {
-				log.Printf("WARN: shm publication deferred for %s: %v", publisher.cooldown, err)
-			}
-		}
-		initSnap := actReader.Get()
-		wasHotspotOff := initSnap.HotspotOff()
-		cur := activity.ShmFlushEvery(initSnap)
-		tk := time.NewTicker(cur)
-		defer tk.Stop()
-		sleeping := false
-		enterSleep := func(s activity.Snapshot) {
-			if sleeping {
-				return
-			}
-			// Final zeroed/clean flush before entering 0-wakeup standby.
-			shmTracker.resetIdle(!s.Hotspot)
-			publishSHM()
-			tk.Stop()
-			sleeping = true
-			shmTracker.sleeping.Store(true)
-		}
-		if initSnap.ShmShouldSleep() {
-			enterSleep(initSnap)
-		} else {
-			publishSHM()
-		}
-		syncPace := func(fromPoke bool) {
-			s := actReader.Get()
-			hotspotOff := s.HotspotOff()
-			if wasHotspotOff && !hotspotOff {
-				wakeStandbyLoops()
-			}
-			wasHotspotOff = hotspotOff
-			if s.ShmShouldSleep() {
-				if fromPoke && s.Hotspot {
-					// Packet/leak arrived while hotspot is active before activity.json updated Clients:
-					// keep one active tick before re-evaluating standby.
-					shmTracker.sleeping.Store(false)
-					cur = activity.ShmFlushEvery(s)
-					sleeping = false
-					tk.Reset(cur)
-					return
-				}
-				enterSleep(s)
-				return
-			}
-			shmTracker.sleeping.Store(false)
-			want := activity.ShmFlushEvery(s)
-			if sleeping || want != cur {
-				cur = want
-				sleeping = false
-				tk.Reset(cur)
-			}
-		}
-		for {
-			select {
-			case <-ctx.Done():
-				publishSHM()
-				return
-			case <-shmTracker.poke:
-				s := actReader.Get()
-				if !sleeping || !s.ShmShouldSleep() || s.Hotspot {
-					publishSHM()
-				}
-				syncPace(true)
-			case <-tk.C:
-				if actReader.Get().ShmShouldSleep() {
-					syncPace(false)
-					continue
-				}
-				publishSHM()
-				syncPace(false)
-			}
-		}
-	}()
-
+	// 首次采样同步建立历史基线。最后一次采样必须晚于最后一个采集回调。
 	initHistoryStorage(cfg.RunDir)
-	finishHistory := startHistorySampler(sw, wakeHistCh, &captureWorkers)
-
-	// rc30.6: IP→app reverse map flusher. Writes /run/ip_app_map.json
-	// every 30s (stretched to 120s when hotspot is off) for apply_app_limits.sh
-	// to consume. Holding the data only in memory and dumping on a clock tick
-	// keeps the file lock contention near zero.
-	if sw.IPAppMap != nil {
-		go func() {
-			cur := ipAppMapFlushEvery(actReader.Get())
-			tk := time.NewTicker(cur)
-			defer tk.Stop()
-			retime := func() {
-				if want := ipAppMapFlushEvery(actReader.Get()); want != cur {
-					cur = want
-					tk.Reset(cur)
-				}
-			}
-			for {
-				select {
-				case <-ctx.Done():
-					return
-				case <-wakeIPMapCh:
-					retime()
-				case <-tk.C:
-					if err := sw.IPAppMap.Flush(time.Now()); err != nil {
-						log.Printf("ip_app_map flush: %v", err)
-					}
-					retime()
-				}
-			}
-		}()
-	}
-
-	// v5.5 + v6.1.0-rc.4: self-attribution sampler persisted under <hnc>/data/self_studio.
-	selfAttribFlag := filepath.Join(cfg.RunDir, "self_capture.enabled")
-	selfAttribAltFlag := filepath.Join(cfg.RunDir, "self_attrib.enabled")
-	selfStudioDir := output.SelfStudioDir(_hncRoot)
-	if err := os.MkdirAll(selfStudioDir, 0o755); err != nil {
-		log.Printf("WARN: mkdir self_studio %s: %v", selfStudioDir, err)
-	}
-	selfAttrib := output.NewSelfAttribAggregator(selfStudioDir)
-
-	var explicitSelfCapture atomic.Bool
-	hasExplicitSelfCaptureFlag := func() bool {
-		return output.ControlFlagEnabled(selfAttribFlag) || output.ControlFlagEnabled(selfAttribAltFlag)
-	}
-	explicitSelfCapture.Store(hasExplicitSelfCaptureFlag())
-
-	appLabelsOverride := "/data/local/hnc/etc/app_labels.json"
-	appResolver := appmeta.NewResolver(appLabelsOverride)
-	dexPath := resolveAppLabelDex()
-	appResolver.EnableLiveLabels(dexPath, filepath.Join(dataDir, "app_labels_live.json"))
-	appResolver.SetIdleHook(func() bool {
-		return actReader.Get().HotspotOff() && !explicitSelfCapture.Load()
-	}, wakeAppMetaCh)
-	appResolver.StartLiveRefresh(ctx)
-	selfAttrib.SetAppMetaResolver(appResolver)
-	curated, overridden := appResolver.LabelCount()
-	log.Printf("appmeta: resolver ready (curated=%d, override=%d, dex=%s, from %s)",
-		curated, overridden, dexPath, appLabelsOverride)
-	var selfCaptureOn atomic.Bool
-	byteSwitch := make(chan struct{}, 1)
-	selfStatusCh := make(chan struct{}, 1)
-	captureWorkers.Add(2)
-	go func() {
-		defer captureWorkers.Done()
-		checkFlags := func() (captureEnabled, explicitEnabled, changed bool) {
-			captureEnabled = output.ControlFlagEnabled(selfAttribFlag)
-			explicitEnabled = captureEnabled || output.ControlFlagEnabled(selfAttribAltFlag)
-			changed = selfCaptureOn.Swap(captureEnabled) != captureEnabled
-			explicitSelfCapture.Store(explicitEnabled)
-			if captureEnabled {
-				selfAttrib.SetEnabled(true, "")
-			} else {
-				selfAttrib.SetEnabled(false, "self-capture flag file not present")
-			}
-			if changed {
-				select {
-				case byteSwitch <- struct{}{}:
-				default:
-				}
-			}
-			return captureEnabled, explicitEnabled, changed
-		}
-
-		// 归因快照与采样器一起启停。停采后的开关复查由目录监听和退避补查负责。
-		var (
-			samplerCancel context.CancelFunc
-			samplerDone   chan struct{}
-			sampled       <-chan struct{}
-			lastPublish   time.Time
-		)
-		canSample := func() bool {
-			if !selfCaptureOn.Load() {
-				return false
-			}
-			if output.ControlFlagEnabled(selfAttribFlag) {
-				return true
-			}
-			// 丢失停采通知时也先跳过本轮，再唤醒开关复核。
-			select {
-			case wakeSelfCh <- struct{}{}:
-			default:
-			}
-			return false
-		}
-		reconcileSampler := func(standby bool) {
-			if standby {
-				if samplerCancel != nil {
-					sampled = nil
-					lastPublish = time.Time{}
-					samplerCancel()
-					<-samplerDone
-					samplerCancel = nil
-					samplerDone = nil
-				}
-				return
-			}
-			if samplerCancel == nil {
-				// 每次启用都换通知通道，旧采样的完成信号不能跨代。
-				ready := make(chan struct{}, 1)
-				sampled = ready
-				sctx, scancel := context.WithCancel(ctx)
-				done := make(chan struct{})
-				samplerCancel = scancel
-				samplerDone = done
-				go func() {
-					defer close(done)
-					selfAttrib.RunSamplerNotify(sctx, canSample, ready)
-				}()
-			}
-		}
-		defer reconcileSampler(true)
-
-		wasOff := actReader.Get().HotspotOff()
-		wasExplicit := explicitSelfCapture.Load()
-		step := func(doSnapshot bool) {
-			captureOn, explicit, changed := checkFlags()
-			s := actReader.Get()
-			off := s.OK && !s.Hotspot
-			if wasOff && !off {
-				wakeStandbyLoops()
-			}
-			if !wasExplicit && explicit {
-				select {
-				case wakeAppMetaCh <- struct{}{}:
-				default:
-				}
-			}
-			wasOff = off
-			wasExplicit = explicit
-			reconcileSampler(!captureOn)
-			if doSnapshot || changed {
-				state := selfAttrib.Snapshot()
-				if ctx.Err() == nil {
-					sw.SetSelf(state)
-				}
-			}
-		}
-
-		step(true)
-		for ctx.Err() == nil {
-			select {
-			case <-ctx.Done():
-				return
-			case <-wakeSelfCh:
-				step(false)
-			case <-selfStatusCh:
-				step(true)
-				if ctx.Err() != nil {
-					return
-				}
-				if err := sw.Flush(); err != nil {
-					log.Printf("WARN: publish self capture change: %v", err)
-				}
-			case <-sampled:
-				// 等 UID 表提交完成再取快照，避免两个独立的同周期定时器总读到上一轮。
-				step(true)
-				now := time.Now()
-				if ctx.Err() != nil || !selfCaptureOn.Load() || !selfPublishDue(actReader.Get(), lastPublish, now) {
-					continue
-				}
-				lastPublish = now
-				if err := sw.FlushSelfIfIdle(now); err != nil {
-					log.Printf("WARN: publish self sample: %v", err)
-				}
-			}
-		}
-	}()
-
-	// v5.6.0-rc1 + v6.1.0: self-iface AF_PACKET capture supervisor (TLS SNI + HTTP LeakGuard + DNS ipNames).
-	go func() {
-		defer captureWorkers.Done()
-		runSelfCaptures(ctx, cfg, selfAttrib, ipNames, leakEngine, selfEvents, func() ([]capture.SelfIfaceCandidate, error) {
-			ap := resolveCurrentIface(cfg)
-			if ap == "" && (pr.APIface != "wlan0" || isWlan0AllowedAsAP(cfg.RunDir)) {
-				ap = pr.APIface
-			}
-			return capture.DiscoverSelfCandidates(ap)
-		}, func() {
-			select {
-			case selfStatusCh <- struct{}{}:
-			default:
+	finishHistory := startHistorySampler(sw, s.history, &s.workers)
+	if m := sw.IPAppMap; m != nil {
+		go runActivityTicker(ctx.Done(), s.appMap, ipAppMapFlushEvery, func(time.Time) {
+			if err := m.Flush(time.Now()); err != nil {
+				log.Printf("ip_app_map flush: %v", err)
 			}
 		})
-	}()
-
-	// v5.6.0-rc2: auto-expander goroutine.
-	go selfAttrib.RunAutoExpander(ctx, cfg.RunDir)
-
-	// v5.7.0-m1: per-uid byte sampler.
-	go runByteSampler(ctx, selfAttrib, selfCaptureOn.Load, byteSwitch, bytestats.Detect)
-
-	// v5.13: 被动设备识别器。
-	devID := output.NewDeviceIdentifier()
-	devID.SetPath(filepath.Join(cfg.RunDir, devIDFileName))
-	_ = devID.Load()
-	sw.SetDeviceIdentifier(devID)
-	go flushEvery(ctx, 15*time.Second, "dpi_devid", devID.Flush)
-	// v6.x DPI v2: 每连接 ClientHello 指纹(五元组 → JA4/ALPN/SNI 归类)
-	go flushEvery(ctx, 10*time.Second, "dpi_flows", func(t time.Time) error {
-		return cfg.lease.flush(sw, flowLog, t)
-	})
-
-	// v5.15: 未知应用发现器
-	disc := output.NewDiscoverer()
-	disc.SetPath(filepath.Join(cfg.RunDir, discoverFileName))
-	disc.SetFamilyPath(filepath.Join(cfg.RunDir, ja4FamilyFileName))
-	disc.SetSharedInfraPath(filepath.Join(filepath.Dir(cfg.RunDir), "etc", "dpi_rules.d", output.SharedInfraFileName))
-	if err := disc.Load(); err != nil {
-		log.Printf("WARN: discover load: %v", err)
 	}
-	sw.SetDiscoverer(disc)
-	go flushEvery(ctx, 30*time.Second, "dpi_discover", disc.Flush)
-
-	// v5.15 + v6.1.0-rc.4: 本机安装包域名扫描(持久层写 data/apk_domains.json)
-	apkScanner := apkscan.New(apkscan.Options{OutPath: filepath.Join(dataDir, apkDomainsFile), Label: appResolver.Display})
-	go apkscan.RunDaemon(ctx, apkScanner, apkscan.DaemonOptions{RequestFile: filepath.Join(cfg.RunDir, apkScanRequest)})
+	resolver := s.startSelf(ctx, pr.APIface)
+	devID, disc := s.startDiscovery(ctx, resolver)
 
 	if cfg.DisableCapture {
 		clearCrashFlag(cfg.RunDir)
 		log.Printf("no capture in %s mode; idling for state writes", mode)
-		idleWithFlush(ctx, sw, wakeStandbyLoops)
+		idleWithFlush(ctx, sw, s.wakeAll)
 	} else {
 		superviseCapture(ctx, cfg, pr, sw, 30*time.Second, probe.CheckAFPacket, func(current probe.Result) error {
-			return runCapture(ctx, cfg, current, sw, devID, ipNames, leakEngine, shmTracker, wakeCaptureCh, wakeCapturePeers)
+			return runCapture(ctx, cfg, current, sw, devID, s.ipNames, s.leaks, s.tracker, s.capture, s.wakePeers)
 		})
 	}
 
 	cancel()
+	recorder.Close()
 	finishHistory()
 	captureStopped := make(chan struct{})
-	go func() { captureWorkers.Wait(); close(captureStopped) }()
+	go func() { s.workers.Wait(); close(captureStopped) }()
 	select {
 	case <-captureStopped:
 	case <-time.After(1200 * time.Millisecond):
@@ -1206,11 +826,112 @@ func main() {
 	}
 	_ = sw.Flush()
 	_ = devID.Flush(time.Now())
-	_ = ipNames.Flush(time.Now())
+	_ = s.ipNames.Flush(time.Now())
 	_ = flowLog.Flush(time.Now())
 	_ = disc.Flush(time.Now())
 	clearCrashFlag(cfg.RunDir)
 	log.Printf("hnc_dpid exited cleanly")
+}
+
+func (s *daemon) handleSignals(signals <-chan os.Signal, cancel context.CancelFunc) {
+	for sig := range signals {
+		switch sig {
+		case syscall.SIGTERM, syscall.SIGINT:
+			log.Printf("received %v, shutting down", sig)
+			cancel()
+			return
+		case syscall.SIGHUP:
+			output.InvalidateRuleCache()
+			// 立即用同一快照重算反查与限速输入，无需等待新流量。
+			if err := s.ipNames.Flush(time.Now()); err != nil {
+				log.Printf("规则刷新后发布地址归属失败: %v", err)
+			}
+			s.wakeAll()
+			log.Printf("SIGHUP received: invalidated DPI rule & compiled FP caches")
+		}
+	}
+}
+
+func (s *daemon) startLeakGuard(ctx context.Context) *leakguard.Engine {
+	cfg := s.cfg
+	leakEngine := leakguard.NewEngine(cfg.RunDir)
+	seedKnownARPClients(leakEngine)
+	if initAP := resolveCurrentIface(cfg); initAP != "" && isHotspotActiveOrUnknown(cfg.RunDir) {
+		seedSHMTrackerFromARP(s.tracker, initAP, time.Now().Unix())
+	}
+	leakEngine.SetIdleCheck(func() bool {
+		act := actReader.Get()
+		return act.OK && (!act.Hotspot || (act.Clients <= 0 && !act.WebUI))
+	})
+	leakEngine.SetAlertHook(func(ev leakguard.LeakEvent) {
+		s.tracker.markLeak(ev.MAC)
+	})
+	leakEngine.Start(ctx)
+	return leakEngine
+}
+
+func (s *daemon) startDiscovery(ctx context.Context, resolver *appmeta.Resolver) (*output.DeviceIdentifier, *output.Discoverer) {
+	cfg, sw := s.cfg, s.sw
+	devID := output.NewDeviceIdentifier()
+	devID.SetPath(filepath.Join(cfg.RunDir, devIDFileName))
+	_ = devID.Load()
+	sw.SetDeviceIdentifier(devID)
+	go flushEvery(ctx, 15*time.Second, "dpi_devid", devID.Flush)
+	go flushEvery(ctx, 10*time.Second, "dpi_flows", func(t time.Time) error {
+		return cfg.lease.flush(sw, flowLog, t)
+	})
+
+	disc := output.NewDiscoverer()
+	disc.SetPath(filepath.Join(cfg.RunDir, discoverFileName))
+	disc.SetFamilyPath(filepath.Join(cfg.RunDir, ja4FamilyFileName))
+	disc.SetSharedInfraPath(filepath.Join(s.root, "etc", "dpi_rules.d", output.SharedInfraFileName))
+	if err := disc.Load(); err != nil {
+		log.Printf("WARN: discover load: %v", err)
+	}
+	sw.SetDiscoverer(disc)
+	go flushEvery(ctx, 30*time.Second, "dpi_discover", disc.Flush)
+
+	apkScanner := apkscan.New(apkscan.Options{OutPath: filepath.Join(s.root, "data", apkDomainsFile), Label: resolver.Display})
+	go apkscan.RunDaemon(ctx, apkScanner, apkscan.DaemonOptions{RequestFile: filepath.Join(cfg.RunDir, apkScanRequest)})
+	return devID, disc
+}
+
+func (s *daemon) runSHM(ctx context.Context) {
+	publisher := shmPublisher{runDir: s.cfg.RunDir}
+	defer func() {
+		if err := publisher.close(); err != nil {
+			log.Printf("WARN: shm close: %v", err)
+		}
+	}()
+	publishSHM := func() {
+		now := time.Now()
+		_, err := publisher.flush(now, func(w *shm.Writer) error {
+			act := actReader.Get()
+			if ctx.Err() == nil && !act.ShmShouldSleep() {
+				scanConntrackOrthogonal(s.cfg, s.sw, s.ipNames, s.tracker)
+			}
+			return s.cfg.lease.publishFrame(s.tracker, act, func(slots []shm.DeviceSlot, hotspotFlows, hostFlows uint32) error {
+				sessionNS, iface := s.sw.HotspotBinding()
+				return w.WriteSession(shm.MonotonicNs(), hotspotFlows, hostFlows, s.leaks.TotalLeaks(), 0, slots, sessionNS, iface)
+			})
+		})
+		if err != nil {
+			log.Printf("WARN: shm publication deferred for %s: %v", publisher.cooldown, err)
+		}
+	}
+	s.tracker.runPublisher(ctx, actReader, publishSHM, s.wakeAll)
+}
+
+// 每个消费者只需保留一次唤醒，醒来后重新读取当前状态。
+type wakeSignal chan struct{}
+
+func newWakeSignal() wakeSignal { return make(wakeSignal, 1) }
+
+func (w wakeSignal) notify() {
+	select {
+	case w <- struct{}{}:
+	default:
+	}
 }
 
 // seedKnownARPClients primes LeakGuard's known-MAC table from /proc/net/arp at startup.
@@ -1373,9 +1094,7 @@ func scanConntrackOrthogonal(
 	}
 }
 
-// flushEvery 以固定周期调用 flush(v5.13: dpi_devid / dpi_ipname 共用)。
-// flush 内部自带"无变化不写"判断, 这里只负责节拍和日志。
-func flushEvery(ctx context.Context, every time.Duration, name string, flush func(time.Time) error) {
+func runFixedTicker(ctx context.Context, every time.Duration, tick func()) {
 	tk := time.NewTicker(every)
 	defer tk.Stop()
 	for {
@@ -1383,11 +1102,17 @@ func flushEvery(ctx context.Context, every time.Duration, name string, flush fun
 		case <-ctx.Done():
 			return
 		case <-tk.C:
-			if err := flush(time.Now()); err != nil {
-				log.Printf("WARN: %s flush: %v", name, err)
-			}
+			tick()
 		}
 	}
+}
+
+func flushEvery(ctx context.Context, every time.Duration, name string, flush func(time.Time) error) {
+	runFixedTicker(ctx, every, func() {
+		if err := flush(time.Now()); err != nil {
+			log.Printf("WARN: %s flush: %v", name, err)
+		}
+	})
 }
 
 type captureRunner interface {
@@ -1480,57 +1205,34 @@ func runCapture(
 	wakeCaptureCh <-chan struct{},
 	wakeStandbyLoops func(),
 ) error {
-	iface := pr.APIface
-	if iface == "wlan0" && !isWlan0AllowedAsAP(cfg.RunDir) {
-		iface = ""
-	}
-	// superviseCapture already armed crashflag once when pr.APIface != ""; skip duplicate
-	// immediate arm on first open and on normal ErrRebound hot-swaps.
+	iface := sanitizeResolvedIface(cfg.RunDir, pr.APIface)
+	// 监督器在首次打开前已预记。驱逐与正常热切换也沿用上次的预记。
 	skipNextArmCrash := iface != ""
 	if cfg.manual != nil {
 		defer cfg.manual.discard()
 	}
-	attempt := 0
+	var attempt int
 	var rebindCount atomic.Int64
-	// v5.22 + RC2: 接口暂时不在(开机热点未开/热点关了)时重试间隔 2s 起翻倍,
-	// 同时监听 wakeCaptureCh 实现重开热点毫秒级秒醒, 每次唤醒均重新解析最新口名。
 	var retry time.Duration
-	for {
-		if ctx.Err() != nil {
-			return nil
+	waitForRetry := func(reason string) {
+		sw.SetMode(string(ModeBlind), reason, iface, pr.TLSReassembly, pr.OffloadHint, pr.IPv6Capture)
+		_ = sw.Flush()
+		clearCrashFlag(cfg.RunDir)
+		skipNextArmCrash = false
+		retry = activity.CaptureRetryBackoff(retry, actReader.Get())
+		if _, woken := sleepOrWake(ctx, retry, wakeCaptureCh); woken && isHotspotActiveOrUnknown(cfg.RunDir) {
+			retry = 0
 		}
+	}
+	for ctx.Err() == nil {
 		if cfg.manual != nil && !cfg.manual.prepare(ctx, cfg, sw) {
 			return nil
 		}
-		if cur := resolveCurrentIface(cfg); cur != "" {
-			iface = cur
-		} else if iface != "" && (!isIfaceAliveUp(iface) || (iface == "wlan0" && !isWlan0AllowedAsAP(cfg.RunDir))) {
-			iface = ""
-		}
-		if iface != "" && !isHotspotActiveOrUnknown(cfg.RunDir) {
-			iface = ""
-		}
-		if iface == "wlan0" && !isWlan0AllowedAsAP(cfg.RunDir) {
-			iface = ""
-		}
-
+		iface = cfg.captureIface(iface)
 		if iface == "" {
 			cfg.manual.finish(rebind.Idle, nil)
 			refreshHotspotContext("")
-			sw.SetMode(string(ModeBlind), "no hotspot iface detected", "", pr.TLSReassembly, pr.OffloadHint, pr.IPv6Capture)
-			_ = sw.Flush()
-			clearCrashFlag(cfg.RunDir)
-			skipNextArmCrash = false
-			retry = activity.CaptureRetryBackoff(retry, actReader.Get())
-			cont, woken := sleepOrWake(ctx, retry, wakeCaptureCh)
-			if !cont {
-				return nil
-			}
-			if woken {
-				if isHotspotActiveOrUnknown(cfg.RunDir) {
-					retry = 0
-				}
-			}
+			waitForRetry("no hotspot iface detected")
 			continue
 		}
 
@@ -1541,331 +1243,61 @@ func runCapture(
 		if h == nil {
 			h, err = openCaptureFn(capture.Options{Iface: iface, Snaplen: cfg.Snaplen, RcvBufBytes: cfg.RcvBufBytes})
 		}
-		if err != nil {
-			if isRecoverableCaptureError(err) {
-				reason := "interface down/rebind retry: " + err.Error()
-				log.Printf("WARN: %s", reason)
-				sw.SetMode(string(ModeBlind), reason, iface, pr.TLSReassembly, pr.OffloadHint, pr.IPv6Capture)
-				_ = sw.Flush()
-				clearCrashFlag(cfg.RunDir)
-				skipNextArmCrash = false
-				retry = activity.CaptureRetryBackoff(retry, actReader.Get())
-				cont, woken := sleepOrWake(ctx, retry, wakeCaptureCh)
-				if !cont {
-					return nil
-				}
-				if woken {
-					if isHotspotActiveOrUnknown(cfg.RunDir) {
-						retry = 0
-					}
-				}
+		opened := err == nil
+		if opened {
+			openedAt := time.Now()
+			if !skipNextArmCrash {
+				armCrashFlag(cfg.RunDir)
+			}
+			a := captureAttempt{
+				cfg: cfg, handle: h, sw: sw, devID: devID, ipNames: ipNames,
+				leaks: leakEngine, tracker: shmTracker,
+			}
+			var evicted bool
+			evicted, err = a.run(ctx, pr, iface, attempt, &rebindCount, wakeStandbyLoops)
+			if ctx.Err() != nil {
+				return nil
+			}
+			if time.Since(openedAt) >= 30*time.Second {
+				retry = 0
+			}
+			switch {
+			case err == nil && !evicted:
+				return errors.New("capture stopped unexpectedly")
+			case err == nil:
+				iface, skipNextArmCrash = "", true
+				continue
+			case errors.Is(err, capture.ErrRebound):
+				iface, skipNextArmCrash = h.Iface(), true
+				refreshHotspotContext(iface)
+				log.Printf("capture rebound to %s, retrying (attempt=%d)", iface, attempt+1)
+				sleepOrWake(ctx, 100*time.Millisecond, wakeCaptureCh)
 				continue
 			}
-			return fmt.Errorf("open capture: %w", err)
-		}
-		openedAt := time.Now()
-		if !skipNextArmCrash {
-			armCrashFlag(cfg.RunDir)
-		}
-		skipNextArmCrash = false
-		refreshHotspotContext(iface)
-		seedSHMTrackerFromARP(shmTracker, iface, time.Now().Unix())
-
-		attemptCtx, attemptCancel := context.WithCancel(ctx)
-		var attemptWG sync.WaitGroup
-		epoch := sw.SetMode(string(ModeOK), "", iface, pr.TLSReassembly, pr.OffloadHint, pr.IPv6Capture)
-		if err := sw.Flush(); err != nil {
-			cfg.manual.finish("state_failed", nil)
-		} else {
-			cfg.manual.finish(rebind.Bound, h)
 		}
 
-		// Launch rebind-check goroutine for this capture attempt.
-		// It monitors iface/ifindex/subnet changes, zero-packet conditions,
-		// and single-chip wlan0 STA eviction when hotspot turns off.
-		rebindCtx, rebindCancel := context.WithCancel(ctx)
-		var rebindWG sync.WaitGroup
-		rebindWG.Add(1)
-		go func() {
-			defer rebindWG.Done()
-			rebindCheckLoop(rebindCtx, h, cfg, pr, sw, &rebindCount, attemptCancel)
-		}()
-
-		log.Printf("capture started on %s (snaplen=%d, rcvbuf=%d, attempt=%d)", iface, cfg.Snaplen, cfg.RcvBufBytes, attempt)
-		if wakeStandbyLoops != nil {
-			wakeStandbyLoops()
+		if !isRecoverableCaptureError(err) {
+			if !opened {
+				return fmt.Errorf("open capture: %w", err)
+			}
+			return err
 		}
-
-		// rc40 (P2-20): once capture has run healthily for 5 min, clear the crash flag.
-		attemptWG.Add(1)
-		go func(ctxLocal context.Context) {
-			defer attemptWG.Done()
-			t := time.NewTimer(5 * time.Minute)
-			defer t.Stop()
-			select {
-			case <-ctxLocal.Done():
-			case <-t.C:
-				clearCrashFlag(cfg.RunDir)
-				log.Printf("capture healthy for 5m; crash protection reviewed")
-			}
-		}(attemptCtx)
-
-		debug := cfg.LogLevel == "debug"
-		var debugBudget atomic.Int64
-		if debug {
-			debugBudget.Store(int64(debugEventsPerSec))
-			attemptWG.Add(1)
-			go func() {
-				defer attemptWG.Done()
-				tk := time.NewTicker(time.Second)
-				defer tk.Stop()
-				for {
-					select {
-					case <-attemptCtx.Done():
-						return
-					case <-tk.C:
-						debugBudget.Store(int64(debugEventsPerSec))
-					}
-				}
-			}()
-		}
-
-		// 只在本次热点绑定的回调中累加。本机采集和热点共用进程，
-		// 不能用进程级的 QUIC 诊断计数推断热点握手数。
-		var quicHandshakes atomic.Uint64
-		attemptWG.Add(1)
-		go func(local captureRunner) {
-			defer attemptWG.Done()
-			for waitCaptureSample(attemptCtx, cfg.sampleWake, actReader.Get) {
-				// 回调前采集器已记录 TLS 总数。先取子集，避免跨样本时子集超过总数。
-				quic := quicHandshakes.Load()
-				s := local.Stats()
-				active := actReader.Get()
-				sw.ObserveCaptureStats(epoch, output.Stats{
-					Packets:        s.Packets,
-					KernelDrops:    s.KernelDrops,
-					DNSEvents:      s.DNSEvents,
-					TLSEvents:      s.TLSEvents,
-					QUICHandshakes: quic,
-					FlowEvents:     s.FlowEvents,
-					IgnoredPackets: s.IgnoredPackets,
-					ParseErrors:    s.ParseErrors,
-					IPAppMapSize:   sw.IPAppMapSize(),
-					HTTPEvents:     s.HTTPEvents,
-				}, active.OK && active.Hotspot && active.Clients > 0, time.Now())
-				if err := sw.Flush(); err != nil {
-					log.Printf("WARN: flush state: %v", err)
-				}
-			}
-		}(h)
-
-		attemptWG.Add(1)
-		go func(local captureRunner) {
-			defer attemptWG.Done()
-			tk := time.NewTicker(15 * time.Second)
-			defer tk.Stop()
-			var lastPkts, lastEv uint64
-			var lastLog time.Time
-			for {
-				select {
-				case <-attemptCtx.Done():
-					return
-				case <-tk.C:
-					s := local.Stats()
-					ev := s.DNSEvents + s.TLSEvents + s.FlowEvents + s.DevHintEvents + s.HTTPEvents
-					if s.Packets == lastPkts && ev == lastEv && time.Since(lastLog) < 5*time.Minute {
-						continue
-					}
-					lastPkts, lastEv, lastLog = s.Packets, ev, time.Now()
-					log.Printf("stats: pkts=%d drops=%d dns=%d tls=%d flow=%d devhint=%d ignored=%d perr=%d quic_init=%d quic_ok=%d quic_fail=%d quic_sni=%d gquic_sni=%d gquic_skip=%d http=%d leaks=%d lg_drop=%d tls_partial=%d tls_pending=%d tls_reasm=%d tls_giveup=%d ipnames=%d",
-						s.Packets, s.KernelDrops, s.DNSEvents, s.TLSEvents, s.FlowEvents, s.DevHintEvents, s.IgnoredPackets, s.ParseErrors,
-						s.QUICInitial, s.QUICDecryptOK, s.QUICDecryptFail, s.QUICSNI, s.GQUICSNI, s.GQUICSkipped,
-						s.HTTPEvents, leakEngine.TotalLeaks(), leakEngine.DroppedCount(),
-						s.TLSPartial, s.TLSPending, s.TLSReassembled, s.TLSGaveUp, ipNames.Len())
-				}
-			}
-		}(h)
-
-		// rc29 + v6.1.0: orthogonal conntrack telemetry (hotspotFlows vs hostFlows), refreshed every 15s.
-		attemptWG.Add(1)
-		go func() {
-			defer attemptWG.Done()
-			scanConntrackOrthogonal(cfg, sw, ipNames, shmTracker)
-			for {
-				t := time.NewTimer(activity.ConntrackEvery(actReader.Get()))
-				select {
-				case <-attemptCtx.Done():
-					t.Stop()
-					return
-				case <-t.C:
-					scanConntrackOrthogonal(cfg, sw, ipNames, shmTracker)
-				}
-			}
-		}()
-
-		err = h.Run(attemptCtx, func(ev capture.Event) {
-			clientMAC := ev.ClientMAC.String()
-			clientIP := ev.ClientIP.String()
-			remoteIP := ev.RemoteIP.String()
-			nowUnix := ev.Time.Unix()
-
-			if clientMAC != "" && ev.Kind != capture.EventDevHint {
-				leakEngine.RegisterKnownMAC(clientMAC)
-			}
-
-			switch ev.Kind {
-			case capture.EventDNS:
-				sw.RecordDNS(clientMAC, clientIP, remoteIP, ev.DNS.QName, ev.Time)
-				shmTracker.observePacket(clientMAC, clientIP, remoteIP, ev.IsUDP, 53, ev.Bytes, !ev.DNS.IsResponse, nowUnix)
-				if ev.DNS.IsResponse && len(ev.DNS.Records) > 0 {
-					ipNames.RecordDNSAnswers(ev.DNS.QName, ev.DNS.Records, ev.Time, output.CaptureClientKey(clientMAC, clientIP))
-					output.RecordDNSChainForInfra(ev.DNS.QName, ev.DNS.Records, nil, nowUnix)
-					sw.RecordDNSAnswersMeta(clientMAC, ev.DNS.QName, ev.DNS.Records, ev.Time)
-				}
-			case capture.EventTLSClientHello:
-				if ev.TLS.IsQUIC {
-					quicHandshakes.Add(1)
-				}
-				// DNS 关联仅作旁证，不得把推测的名称冒充为 TLS 明文 SNI。
-				sw.ObserveHandshakeSideChannel(clientMAC, clientIP, remoteIP, ev.TLS.SNI, ev.TLS.IsQUIC, ev.DSCP, ev.DstPort, ev.Time)
-				var firstALPN string
-				if len(ev.TLS.ALPN) > 0 && len(ev.TLS.ALPN[0]) <= 32 {
-					firstALPN = ev.TLS.ALPN[0]
-				}
-				sw.RecordTLS(clientMAC, clientIP, remoteIP, ev.TLS.SNI, ev.TLS.JA4, ev.Time, ev.TLS.QTP, firstALPN)
-				shmTracker.observePacket(clientMAC, clientIP, remoteIP, ev.IsUDP, ev.DstPort, ev.Bytes, true, nowUnix)
-				recordFlowFP(ev, clientMAC, clientIP, remoteIP) // v6.x DPI v2
-				if ev.TLS.SNI != "" && !output.IsECHOuterHost(ev.TLS.SNI) {
-					ipNames.RecordConnName(remoteIP, ev.TLS.SNI, output.IPNameSrcSNI, ev.Time, output.CaptureClientKey(clientMAC, clientIP))
-				}
-			case capture.EventHTTP:
-				// v5.18: 域名 Host 头同步归因与反查表; v6.0.0: 全量前 4096B 明文请求非阻塞投递 LeakGuard。
-				if ev.TLS.SNI != "" {
-					sw.RecordTLS(clientMAC, clientIP, remoteIP, ev.TLS.SNI, "", ev.Time)
-					ipNames.RecordConnName(remoteIP, ev.TLS.SNI, output.IPNameSrcHTTP, ev.Time, output.CaptureClientKey(clientMAC, clientIP))
-				}
-				shmTracker.observePacket(clientMAC, clientIP, remoteIP, false, ev.DstPort, ev.Bytes, true, nowUnix)
-				if ev.HTTP != nil {
-					dstHost := ev.HTTP.Host
-					if dstHost == "" {
-						if e, ok := ipNames.LookupForClient(remoteIP, output.CaptureClientKey(clientMAC, clientIP), ev.Time); ok && e.Name != "" {
-							dstHost = e.Name
-						}
-					}
-					if dstHost == "" {
-						dstHost = ev.HTTP.RawHost
-					}
-					if dstHost == "" {
-						dstHost = remoteIP
-					}
-					leakEngine.Submit(leakguard.PacketInput{
-						Time:       ev.Time,
-						ClientMAC:  clientMAC,
-						ClientIP:   clientIP,
-						DstIP:      remoteIP,
-						SrcPort:    ev.SrcPort,
-						DstPort:    ev.DstPort,
-						Method:     ev.HTTP.Method,
-						Path:       ev.HTTP.Path,
-						DstHost:    dstHost,
-						UserAgent:  ev.HTTP.UserAgent,
-						RawPayload: ev.HTTP.RawPayload,
-					})
-				}
-			case capture.EventDevHint:
-				if ev.Dev != nil {
-					leakEngine.RegisterKnownMAC(ev.Dev.MAC)
-					devID.ObserveHint(toDeviceHint(ev.Dev), ev.Time)
-				}
-			case capture.EventFlow:
-				port := ev.DstPort
-				txFromClient := ev.SrcIP.Equal(ev.ClientIP)
-				if !txFromClient {
-					port = ev.SrcPort
-				}
-				sw.RecordFlow(clientMAC, clientIP, remoteIP, ev.IsUDP, port, uint64(ev.Bytes), txFromClient, ev.Time)
-				sw.ObserveFlowSideChannel(clientMAC, clientIP, remoteIP, ev.IsUDP, ev.IsIPv6, ev.SrcPort, ev.DstPort, uint64(ev.Bytes), txFromClient, ev.DSCP, ev.TCPFlags, ev.UDPSig, ev.Time)
-				shmTracker.observePacket(clientMAC, clientIP, remoteIP, ev.IsUDP, port, ev.Bytes, txFromClient, nowUnix)
-			}
-
-			if !debug {
-				return
-			}
-			if debugBudget.Add(-1) < 0 {
-				return
-			}
-			switch ev.Kind {
-			case capture.EventDNS:
-				log.Printf("DNS client=%s/%s remote=%s qname=%q qtype=%d resp=%v ttl=%d answers=%d",
-					ev.ClientMAC, ev.ClientIP, ev.RemoteIP, ev.DNS.QName, ev.DNS.QType, ev.DNS.IsResponse, ev.DNS.TTL, len(ev.DNS.Answers))
-			case capture.EventTLSClientHello:
-				log.Printf("TLS-CH client=%s/%s remote=%s sni=%q alpn=%v ja4=%s quic=%v ech=%v partial=%v reasm=%v",
-					ev.ClientMAC, ev.ClientIP, ev.RemoteIP, ev.TLS.SNI, ev.TLS.ALPN, ev.TLS.JA4, ev.TLS.IsQUIC, ev.TLS.ECH, ev.TLS.Partial, ev.TLS.Reassembled)
-			case capture.EventHTTP:
-				log.Printf("HTTP client=%s/%s remote=%s:%d host=%q ua=%q",
-					ev.ClientMAC, ev.ClientIP, ev.RemoteIP, ev.DstPort, ev.TLS.SNI, ev.TLS.UserAgent)
-			case capture.EventDevHint:
-				if ev.Dev != nil {
-					log.Printf("DEVHINT mac=%s src=%s host=%q vc=%q fp=%q model=%q ua=%q svc=%v",
-						ev.Dev.MAC, ev.Dev.Source, ev.Dev.Hostname, ev.Dev.VendorClass, ev.Dev.ParamList, ev.Dev.Model, ev.Dev.UserAgent, ev.Dev.Services)
-				}
-			case capture.EventFlow:
-				log.Printf("FLOW client=%s/%s remote=%s udp=%v sport=%d dport=%d bytes=%d v6=%v",
-					ev.ClientMAC, ev.ClientIP, ev.RemoteIP, ev.IsUDP, ev.SrcPort, ev.DstPort, ev.Bytes, ev.IsIPv6)
-			}
-		})
-		evicted := attemptCtx.Err() != nil
-		attemptCancel()
-		rebindCancel()
-		rebindWG.Wait()
-		attemptWG.Wait()
-		h.Close()
-		cfg.lease.resetHotspotSession(sw, shmTracker)
-		if ctx.Err() != nil {
-			return nil
-		}
-		if time.Since(openedAt) >= 30*time.Second {
-			retry = 0
-		}
-		if err == nil {
-			if !evicted {
-				return errors.New("capture stopped unexpectedly")
-			}
-			iface = ""
-			skipNextArmCrash = true
-			continue
-		}
-		if errors.Is(err, capture.ErrRebound) {
-			skipNextArmCrash = true
-			iface = h.Iface()
-			refreshHotspotContext(iface)
-			log.Printf("capture rebound to %s, retrying (attempt=%d)", iface, attempt+1)
-			if cont, _ := sleepOrWake(ctx, 100*time.Millisecond, wakeCaptureCh); !cont {
-				return nil
-			}
-			continue
-		}
-		if isRecoverableCaptureError(err) {
-			reason := "interface down/rebind retry: " + err.Error()
-			log.Printf("WARN: %s", reason)
-			sw.SetMode(string(ModeBlind), reason, iface, pr.TLSReassembly, pr.OffloadHint, pr.IPv6Capture)
-			_ = sw.Flush()
-			clearCrashFlag(cfg.RunDir)
-			skipNextArmCrash = false
-			retry = activity.CaptureRetryBackoff(retry, actReader.Get())
-			cont, woken := sleepOrWake(ctx, retry, wakeCaptureCh)
-			if !cont {
-				return nil
-			}
-			if woken {
-				if isHotspotActiveOrUnknown(cfg.RunDir) {
-					retry = 0
-				}
-			}
-			continue
-		}
-		return err
+		reason := "interface down/rebind retry: " + err.Error()
+		log.Printf("WARN: %s", reason)
+		waitForRetry(reason)
 	}
+	return nil
+}
+
+func (cfg Config) captureIface(previous string) string {
+	iface := resolveCurrentIface(cfg)
+	if iface == "" && previous != "" && isIfaceAliveUp(previous) {
+		iface = sanitizeResolvedIface(cfg.RunDir, previous)
+	}
+	if iface != "" && !isHotspotActiveOrUnknown(cfg.RunDir) {
+		return ""
+	}
+	return sanitizeResolvedIface(cfg.RunDir, iface)
 }
 
 func isRecoverableCaptureError(err error) bool {
@@ -1884,11 +1316,6 @@ func isRecoverableCaptureError(err error) bool {
 		strings.Contains(msg, "no such device") ||
 		strings.Contains(msg, "network is down") ||
 		strings.Contains(msg, "network is unreachable")
-}
-
-func sleepOrDone(ctx context.Context, d time.Duration) bool {
-	cont, _ := sleepOrWake(ctx, d, nil)
-	return cont
 }
 
 func sleepOrWake(ctx context.Context, d time.Duration, wakeCh <-chan struct{}) (cont bool, woken bool) {
@@ -1935,23 +1362,18 @@ func historySampleEvery(s activity.Snapshot, base time.Duration) time.Duration {
 }
 
 func idleWithFlush(ctx context.Context, sw *output.Writer, wakeStandbyLoops func()) {
-	initSnap := actReader.Get()
-	wasOff := initSnap.OK && !initSnap.Hotspot
+	wasOff := actReader.Get().HotspotOff()
 	for {
 		s := actReader.Get()
-		off := s.OK && !s.Hotspot
+		off := s.HotspotOff()
 		if wasOff && !off && wakeStandbyLoops != nil {
 			wakeStandbyLoops()
 		}
 		wasOff = off
-		tk := time.NewTimer(activity.BlindFlushEvery(s))
-		select {
-		case <-ctx.Done():
-			tk.Stop()
+		if cont, _ := sleepOrWake(ctx, activity.BlindFlushEvery(s), nil); !cont {
 			return
-		case <-tk.C:
-			_ = sw.Flush()
 		}
+		_ = sw.Flush()
 	}
 }
 
@@ -2175,55 +1597,93 @@ func atomicWriteString(path, data string) error {
 	return atomicWriteBytes(path, []byte(data))
 }
 
-// 复用本机归因的开关通知。未开启时不探测后端（部分设备会执行 dumpsys），也不启动定时器。
-func runByteSampler(ctx context.Context, agg *output.SelfAttribAggregator, enabled func() bool, changed <-chan struct{}, detect func() bytestats.ByteSampler) {
-	var sampler bytestats.ByteSampler
-	closeSampler := func() {
-		if sampler != nil {
-			_ = sampler.Close()
-			sampler = nil
-		}
+// 两个开关循环各自持有一个任务。取消后等上一轮释放资源再重启。
+type samplerTask struct {
+	worker sync.WaitGroup // 含 64 位原子计数，置首使 32 位平台也不依赖隐式填充。
+	cancel context.CancelFunc
+}
+
+func (s *samplerTask) start(ctx context.Context, run func(context.Context)) {
+	ctx, s.cancel = context.WithCancel(ctx)
+	s.worker.Go(func() { run(ctx) })
+}
+
+func (s *samplerTask) stop() {
+	if s.cancel != nil {
+		s.cancel()
+		s.worker.Wait()
+		s.cancel = nil
 	}
-	defer closeSampler()
-	var tick <-chan time.Time
-	var timer *time.Timer
+}
+
+// 复用本机归因的开关通知。未开启时不探测后端（部分设备会执行 dumpsys），也不启动定时器。
+func runByteSampler(ctx context.Context, agg *output.SelfAttribAggregator, enabled func() bool, changed <-chan struct{}, detect func(context.Context) bytestats.ByteSampler) {
+	var sampler samplerTask
+	defer sampler.stop()
 	for {
 		select {
 		case <-ctx.Done():
-			if timer != nil {
-				timer.Stop()
-			}
 			return
-		case <-changed:
-			if timer != nil {
-				timer.Stop()
+		case _, ok := <-changed:
+			sampler.stop()
+			if !ok || ctx.Err() != nil {
+				return
 			}
-			tick = nil
-			closeSampler()
 			if !enabled() {
 				continue
 			}
-			sampler = detect()
+			// 独立处理本次开启，令关闭通知也能立即取消正在执行的 dumpsys。
+			sampler.start(ctx, func(ctx context.Context) {
+				sampleUIDBytes(ctx, agg, enabled, detect)
+			})
+		}
+	}
+}
+
+func sampleUIDBytes(ctx context.Context, agg *output.SelfAttribAggregator, enabled func() bool, detect func(context.Context) bytestats.ByteSampler) {
+	var sampler bytestats.ByteSampler
+	defer func() {
+		if sampler != nil {
+			_ = sampler.Close()
+		}
+	}()
+	var backoff time.Duration
+	for ctx.Err() == nil && enabled() {
+		if sampler == nil {
+			sampler = detect(ctx)
 			if sampler.Source() == "none" {
-				continue
+				_ = sampler.Close()
+				sampler = nil
+				backoff = min(time.Minute, max(5*time.Second, 2*backoff))
 			}
-		case <-tick:
 		}
 		if ctx.Err() != nil || !enabled() {
-			continue
+			return
 		}
-		raw, err := sampler.Sample()
-		if err != nil {
-			log.Printf("byteSampler: sample failed (source=%s): %v", sampler.Source(), err)
-		} else if ctx.Err() == nil && enabled() {
-			out := make(map[int]output.ByteSample, len(raw))
-			for uid, bc := range raw {
-				out[uid] = output.ByteSample{RxBytes: bc.RxBytes, TxBytes: bc.TxBytes}
+		next := backoff
+		if sampler != nil {
+			raw, err := sampler.Sample()
+			if ctx.Err() != nil || !enabled() {
+				return
 			}
-			agg.RecordBytes(out, sampler.Source(), time.Now().Unix())
+			if err != nil {
+				log.Printf("byteSampler: sample failed (source=%s): %v", sampler.Source(), err)
+			} else {
+				out := make(map[int]output.ByteSample, len(raw))
+				for uid, bc := range raw {
+					out[uid] = output.ByteSample{RxBytes: bc.RxBytes, TxBytes: bc.TxBytes}
+				}
+				agg.RecordBytes(out, sampler.Source(), time.Now().Unix())
+			}
+			next = activity.ByteSampleEvery(actReader.Get(), true)
 		}
-		timer = time.NewTimer(activity.ByteSampleEvery(actReader.Get(), true))
-		tick = timer.C
+		timer := time.NewTimer(next)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
 	}
 }
 
@@ -2292,29 +1752,17 @@ func resolveCurrentIface(cfg Config) string {
 			return s
 		}
 	}
-	// 3. Explicit cfg.Iface if alive, otherwise self-heal via live AP discovery.
-	if cfgIface != "" {
-		if isIfaceAliveUp(cfgIface) {
-			return cfgIface
-		}
-		if cands, _ := discoverAPFn(); len(cands) > 0 {
-			for _, c := range cands {
-				if s := sanitizeResolvedIface(cfg.RunDir, c.Name); s != "" {
-					return s
-				}
-			}
-		}
+	// 配置接口不在线时优先尝试可用候选，保留原配置供后续重试。
+	if cfgIface != "" && isIfaceAliveUp(cfgIface) {
 		return cfgIface
 	}
-	// 4. Auto-discovery fallback.
-	if cands, _ := discoverAPFn(); len(cands) > 0 {
-		for _, c := range cands {
-			if s := sanitizeResolvedIface(cfg.RunDir, c.Name); s != "" {
-				return s
-			}
+	cands, _ := discoverAPFn()
+	for _, c := range cands {
+		if s := sanitizeResolvedIface(cfg.RunDir, c.Name); s != "" {
+			return s
 		}
 	}
-	return ""
+	return cfgIface
 }
 
 func readIfaceRxBytes(iface string) uint64 {
@@ -2385,30 +1833,22 @@ func rebindCheckLoop(ctx context.Context, h captureRunner, cfg Config, pr probe.
 				continue
 			}
 
-			needRebind := false
-			reason := ""
-
-			if currentIface != handleIface {
-				needRebind = true
+			var reason string
+			switch {
+			case currentIface != handleIface:
 				reason = fmt.Sprintf("iface name changed: %s -> %s", handleIface, currentIface)
-			}
-
-			if !needRebind && ifc.Index != handleIfindex {
-				needRebind = true
+			case ifc.Index != handleIfindex:
 				reason = fmt.Sprintf("ifindex changed on %s: %d -> %d", currentIface, handleIfindex, ifc.Index)
-			}
-
-			if !needRebind {
+			default:
 				s := h.Stats()
 				rxBytes := readIfaceRxBytes(currentIface)
 				act := actReader.Get()
 				if progress.stalled(time.Now(), s.Packets, rxBytes, !act.OK || act.Clients > 0) {
-					needRebind = true
 					reason = fmt.Sprintf("DPI packet counter stuck at %d for 3m while %s rx_bytes grew", s.Packets, currentIface)
 				}
 			}
 
-			if needRebind {
+			if reason != "" {
 				log.Printf("REBIND: %s", reason)
 				if err := rebindHandleFn(h, currentIface); err != nil {
 					log.Printf("REBIND FAILED: %v", err)
@@ -2422,7 +1862,8 @@ func rebindCheckLoop(ctx context.Context, h captureRunner, cfg Config, pr probe.
 					if rebindCount != nil {
 						cnt = int(rebindCount.Add(1))
 					}
-					sw.SetMode(string(ModeBlind), "capture rebinding", currentIface, pr.TLSReassembly, pr.OffloadHint, pr.IPv6Capture)
+					// 旧回调尚未退出，设备和地址仍属于旧接口。新接口在清空旧会话并重新打开采集后发布。
+					sw.SetMode(string(ModeBlind), "capture rebinding", handleIface, pr.TLSReassembly, pr.OffloadHint, pr.IPv6Capture)
 					sw.SetRebindCount(cnt)
 					_ = sw.Flush()
 					log.Printf("REBIND OK: now on %s (ifindex=%d, rebind_count=%d)",

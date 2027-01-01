@@ -178,6 +178,90 @@ async function check(page,html) {
   assert.equal(await toggle.count(),0);assert.equal(await selectors('repair').count(),1);
   await page.evaluate(()=>reset({config_available:false,config_repairable:true,repair_sha256:'错误'}));
   assert.equal(await selectors('repair').count(),0);
+  // 新接口的归属依据是同一组全部当前端点，展示地址可能是首条 IPv6。
+  const state=await page.evaluate(()=>{
+    const a={...original.sessions[0],src_ip:'2001:db8:1::61',owner_verified:true,applied_verified:true};
+    const b={...original.sessions[1],applied_kbps:129,owner_verified:true,applied_verified:true};
+    reset({sessions:[a,b],applied_count:2,unapplied_count:0,dataplane_status:'applied',dataplane_error:''});
+    const read=()=>({count:v6ActiveLeashedCount(),badges:both.map(d=>v6IsDeviceLeashed(d)),
+      controls:Array.from(document.querySelectorAll('#v6-card-leash .v6-flow-item'),row=>row.querySelectorAll('button').length)});
+    const ipv6=read();
+    reset({sessions:[{...a,owner_verified:false,applied_verified:false,applied_kbps:0},b]});
+    return {ipv6,transferred:read()};
+  });
+  assert.deepEqual(state.ipv6,{count:2,badges:[true,true],controls:[2,2]});
+  assert.deepEqual(state.transferred,{count:1,badges:[false,true],controls:[0,2]});
+  for(const accounting of ['unavailable','partial','available']) {
+    const text=await page.evaluate(accounting=>{
+      const row={...original.sessions[0],state:'grace_fullspeed',applied_kbps:0,accounting,
+        down_bytes:accounting==='partial'?196*1048576:0,grace_remaining_bytes:4*1048576,down_bps:0,rate_available:false};
+      reset({sessions:[row],leashed_count:0,applied_count:0,unapplied_count:0,dataplane_error:'',dataplane_status:'idle'});
+      return document.querySelector('#v6-card-leash .v6-flow-main').textContent;
+    },accounting);
+    assert.doesNotMatch(text,/采样 0 Mbps/);
+    if(accounting==='available')assert.match(text,/累计 0 MiB/);
+    else{
+      assert.doesNotMatch(text,/余 4 MiB|累计 0 MiB|额度内/);
+      assert.match(text,accounting==='partial'?/至少 196 MiB/:/累计未知/);
+      assert.match(text,/余量未知/);
+    }
+  }
+  await page.evaluate(()=>{
+    const row={...original.sessions[0],state:'grace_fullspeed',applied_kbps:0,accounting:'available',
+      down_bytes:0,down_bps:0,grace_remaining_bytes:55*1048576,rate_available:true};
+    reset({sessions:[row],leashed_count:0,applied_count:0,unapplied_count:0,dataplane_status:'idle',dataplane_error:''});
+  });
+  assert.match(await card.locator('.v6-flow-main').textContent(),/余 55 MiB.*累计 0 MiB.*采样 0 Mbps/);
+  await page.evaluate(()=>{
+    const row={...original.sessions[0],state:'paused',paused:true,owner_verified:false,applied_verified:false,applied_kbps:0};
+    reset({sessions:[row],pause_available:false,pause_error:'连接封锁配置不可读'});
+  });
+  assert.match(await card.innerText(),/暂停状态未知/);
+  assert.equal(await card.locator('.v6-flow-item button').count(),0);
+  await page.evaluate(()=>{
+    const row={...original.sessions[0],covering_rules:[{owner:'update_leash',kind:'domain',value:'example'}]};
+    reset({sessions:[row],pause_available:true});
+  });
+  assert.match(await card.innerText(),/更新暂停 example/);
+  console.log('PASS 双栈会话使用逐行归属核验，单行转移不影响其他设备，缺测、混合和真实零值各自展示');
+  for(const mode of ['idle','mismatch','wrong-change','covered','unknown','failed']){
+    const reply=await page.evaluate(async mode=>{
+      const row={...original.sessions[0],state:'paused',paused:true,applied_kbps:0,owner_verified:false,applied_verified:false};
+      reset({sessions:[row],pause_available:true,leashed_count:0,applied_count:0,unapplied_count:0,dataplane_status:'idle',dataplane_error:''});
+      const before=structuredClone(snap), saved=req, oldUndo=undoToast, oldToast=toast;
+      const body={action:'resume_update',mac:row.mac,dst_host:row.dst_host,session_key:row.session_key};
+      const covered=mode==='covered'?[{value:'example',kind:'domain',mac:row.mac,owner:'update_leash'}]:[];
+      const responses=[],sent=[];
+      let restore;
+      window.undoToast=(text,fn,opt)=>{responses.push([text,opt.kind]);restore=fn};
+      window.toast=(text,tone)=>responses.push([text,tone]);
+      window.req=async function(method,url,data){
+        if(url!==V6_API.updateLeash)return saved(...arguments);
+        if(method==='GET') return structuredClone(snap);
+        sent.push(data);
+        snap={...before,sessions:data.action==='pause_update'?[row]:[]};
+        return {...snap,...body,action:data.action,mac:mode==='mismatch'?both[1].mac:row.mac,
+          paused:data.action==='pause_update',pause_changed:true,changed_targets:[mode==='wrong-change'?'other.example':row.dst_host],session_end_reason:'idle_expired',
+          coverage_known:mode!=='unknown',covering_rules:covered,status:'verified',
+          steps:{config:'verified',firewall:mode==='failed'?'failed':'verified'}};
+      };
+      try{
+        await v6PostLeash(body,null);
+        const undo=!!restore;
+        if(undo)await restore();
+        return {responses,sent,undo};
+      }finally{window.req=saved;window.toast=oldToast;window.undoToast=oldUndo;}
+    },mode);
+    assert.equal(reply.responses[0][1],mode==='idle'?'ok':'warn',JSON.stringify(reply));
+    assert.equal(reply.undo,mode==='idle',JSON.stringify(reply));
+    if(mode==='idle'){
+      assert.match(reply.responses[0][0],/会话已结束/);
+      assert.deepEqual(reply.sent,[reply.sent[0],{...reply.sent[0],action:'pause_update'}]);
+      assert.equal(reply.responses[1][1],'ok',JSON.stringify(reply));
+    }
+    if(mode==='covered')assert.match(reply.responses[0][0],/example/);
+  }
+  console.log('PASS 过期会话按已核验的目标解除并实际撤销，目标不符、上级仍覆盖、状态未知及执行失败均警示');
   assert.deepEqual(errors,[]);
   console.log('PASS 回执不符、读取失败和配置损坏如实提示，重读不会改写配置');
 }

@@ -62,7 +62,7 @@ func (s *server) apiMetrics(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *server) apiLive(w http.ResponseWriter, r *http.Request) {
-	status, payload := s.buildDevicesPayload()
+	status, payload, owners := s.buildDevicesWithOwners()
 	if status != http.StatusOK {
 		writeJSON(w, status, payload)
 		return
@@ -104,7 +104,8 @@ func (s *server) apiLive(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	hsFlows, hostFlows := s.liveFlowCountsWithSim(active, online)
+	directory := liveFlowDirectory{active: active, online: online, iface: iface, ip: ip, owners: owners}
+	hsFlows, hostFlows := s.liveFlowCountsWithSim(directory)
 	if !active || online == 0 {
 		hsFlows = 0
 	}
@@ -168,8 +169,14 @@ func (s *server) apiLive(w http.ResponseWriter, r *http.Request) {
 		resp["throttle_sources"] = sources
 		resp["active_limiter_reason"] = arbSnap.ActiveLimiterReason
 	}
-	if r.URL.Query().Get("devices") == "1" {
-		resp["devices"] = devices
+	// 旧签名只决定是否附带完整名册，每一轮的速率、接口和执行状态仍即时读取。
+	query := r.URL.Query()
+	prior := query.Get("devices_if_changed")
+	if query.Get("devices") == "1" || prior != "" && prior != resp["devices_sig"] {
+		// 同时带上清理版本、应用管控可用性等列表级字段。
+		for key, value := range payload {
+			resp[key] = value
+		}
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
@@ -270,6 +277,8 @@ func (s *server) savedHotspotIface() string {
 
 // ifaceDetect 是 run/iface_detect.json(bin/hnc_iface.sh 写)里 httpd 关心的字段
 type ifaceDetect struct {
+	Override      string   `json:"override"`
+	OverrideState string   `json:"override_state"`
 	Iface         string   `json:"iface"`
 	Method        string   `json:"method"`
 	Authoritative bool     `json:"authoritative"`
@@ -406,7 +415,7 @@ func liveDevicesSig(devices []map[string]interface{}, active bool, iface string)
 		if id, ok := d["ident"].(map[string]interface{}); ok {
 			idSig = fmt.Sprintf("%v/%v/%v/%v/%v", id["os"], id["os_ver"], id["brand"], id["type"], id["confidence"])
 		}
-		parts = append(parts, fmt.Sprintf("%s|hn=%s|sqm=%v|aq=%v|wl=%v|id=%s|ip=%s|on=%v|st=%s|lim=%v|del=%v|down=%v|up=%v|dms=%v|j=%v|loss=%v",
+		parts = append(parts, fmt.Sprintf("%s|hn=%s|sqm=%v|aq=%v|wl=%v|id=%s|ip=%s|on=%v|st=%s|lim=%v|del=%v|down=%v|up=%v|dms=%v|j=%v|loss=%v|gap=%s",
 			mac, asString(d["hostname"]), d["sqm_enabled"], d["app_qos"], d["whitelist"], idSig,
 			asString(d["ip"]),
 			d["online"],
@@ -418,6 +427,7 @@ func liveDevicesSig(devices []map[string]interface{}, active bool, iface string)
 			d["delay_ms"],
 			d["jitter_ms"],
 			d["loss_pct"],
+			asString(d["counter_gap"]),
 		))
 	}
 	sort.Strings(parts[1:])

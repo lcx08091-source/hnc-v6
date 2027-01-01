@@ -148,7 +148,7 @@ func TestQoSCalibration620ClearAndLegacyMinimum(t *testing.T) {
 }
 
 func TestQoSCalibration620ScriptReadback(t *testing.T) {
-	for _, mode := range []string{"warm", "after-restart", "wrong-ceil"} {
+	for _, mode := range []string{"warm", "after-restart", "wrong-ceil", "wrong-ceil-repaired"} {
 		t.Run(mode, func(t *testing.T) {
 			k, dir, minor := calibration620Env(t, "root_htb wlan2 11")
 			if r := actionQosSet(dir, map[string]string{"scale": "75", "mode": "precise"}); !r.OK {
@@ -156,9 +156,8 @@ func TestQoSCalibration620ScriptReadback(t *testing.T) {
 			}
 			// 只将写入交给真实 ./bin/apply_device_rule.sh 和 JSON 事务，
 			// 保持原生读回。TC 命令由本地夹具替代，模拟 12 Mbps 校准后的 9 Mbps。
-			installLimitScriptFixture(t, dir)
+			installLimitScriptFixture(t, dir, hnc08Down, hnc08Up)
 			run := filepath.Join(dir, "run")
-			writeFileT(t, filepath.Join(run, "net", "wlan2", "ifindex"), "11\n")
 			if err := os.Remove(filepath.Join(run, "native_dp.disabled")); err != nil {
 				t.Fatal(err)
 			}
@@ -172,8 +171,14 @@ func TestQoSCalibration620ScriptReadback(t *testing.T) {
 			}
 			nlEnsureFWBaseHooksFn = func() bool { return false }
 			k.put(hnc08Down, minor, hnc08Bps(t, "9"))
-			if mode == "wrong-ceil" {
+			badRate := mode == "wrong-ceil" || mode == "wrong-ceil-repaired"
+			if badRate {
 				k.put(hnc08Down, minor, hnc08Bps(t, "12"))
+			}
+			if mode == "wrong-ceil" {
+				// 读回不符后会先尝试一次同代补偿。模拟旧速率也写不回，
+				// 只有补偿仍未核实的分支才应保留恢复票据。
+				mockScriptExit(t, dir, "HNC_MOCK_RESTORE_RC", "14")
 			}
 			r := calibration620Apply(t, dir, "12mbit")
 			trace := hnc08ScriptCalls(filepath.Join(run, "script.trace"))
@@ -181,9 +186,22 @@ func TestQoSCalibration620ScriptReadback(t *testing.T) {
 				t.Fatalf("未走预期兼容路径 %+v %s", r, trace)
 			}
 			_, err := os.Lstat(limitRepairPath(dir, 9))
-			if mode == "wrong-ceil" {
-				if r.OK || r.Status != actionStatusPartial || err != nil {
-					t.Errorf("未保留核验失败记录 %+v %v", r, err)
+			if badRate {
+				if r.OK || r.Status != actionStatusPartial || r.Error != "verify failed" || !strings.Contains(r.Detail, "下行读回不一致") {
+					t.Fatalf("未拒绝未校准的速率 %+v", r)
+				}
+				if !strings.Contains(trace, "tc: repair_limit wlan2 9 "+hnc08MAC+" 11 12") || !strings.Contains(trace, "tc: set_limit wlan2 9 10 2 ") {
+					t.Fatalf("未在原双向接口上按旧配置尝试补偿 %s", trace)
+				}
+				_, pendingErr := os.Lstat(filepath.Join(run, "tc_restore_pending"))
+				if mode == "wrong-ceil" {
+					if err != nil || pendingErr != nil || r.Steps["repair"] != actionStepPending {
+						t.Errorf("未保留核验失败记录 %+v %v %v", r, err, pendingErr)
+					}
+					checkLimitScriptTicket(t, dir, true)
+				} else if !os.IsNotExist(err) || !os.IsNotExist(pendingErr) ||
+					r.Steps["repair"] != actionStepVerified || r.Steps["rollback"] != actionStepCompensated {
+					t.Errorf("收到已核验的补偿回执仍请求重放 %+v %v %v", r, err, pendingErr)
 				}
 				if dn, up := hnc08Cfg(t, dir); dn != "10" || up != "2" {
 					t.Errorf("未撤销错误提交 %s/%s", dn, up)

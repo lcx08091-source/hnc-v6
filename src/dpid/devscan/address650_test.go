@@ -182,3 +182,52 @@ func TestAddress650ResolveBudget(t *testing.T) {
 		t.Fatal("新地址没有获得新的重查额度")
 	}
 }
+
+func TestStaleNeighborExpiresAfterClockRollback(t *testing.T) {
+	for _, back := range []time.Duration{0, 89 * time.Second, 90 * time.Second, 91 * time.Second, time.Hour} {
+		tb := newTestTable()
+		e := ev(7, macA, "192.168.43.109", nudStale, false)
+		e.HasCacheInfo = true
+		e.ConfirmedAgo = time.Minute
+		if !tb.Apply(e, t0) {
+			t.Fatal("首次发现没有登记")
+		}
+		for i := 1; i <= 6; i++ {
+			age := time.Duration(i) * 30 * time.Second
+			e.UpdatedAgo = age
+			e.ConfirmedAgo = time.Minute + age
+			wall := t0.Add(age - back)
+			tb.FullSync([]neigh.Entry{e}, wall)
+			tb.EvictOffline(wall)
+			want := 0
+			if age <= OfflineThreshold {
+				want = 1
+			}
+			if tb.Count() != want || len(tb.SnapshotStatsMACIP()) != want || (len(tb.RenderFlat()) > 0) != (want == 1) {
+				t.Fatalf("回拨 %v，静默 %v 后仍有错误的归属 %q", back, age, tb.RenderFlat())
+			}
+		}
+		e.State = nudReachable
+		e.ConfirmedAgo = 0
+		if !tb.FullSync([]neigh.Entry{e}, t0.Add(181*time.Second-back)) || tb.Count() != 1 {
+			t.Fatal("新确认未恢复在线")
+		}
+	}
+}
+
+func TestWithdrawnAddressAgesAfterClockRollback(t *testing.T) {
+	tb := newTestTable()
+	e := ev(7, macA, "192.168.43.109", nudStale, false)
+	tb.Apply(e, t0)
+	wall := t0.Add(-time.Hour)
+	tb.FullSync(nil, wall)
+	if len(tb.RenderFlat()) != 0 || len(tb.SnapshotStatsMACIP()) != 0 {
+		t.Fatal("完整空表应立即取消地址归属")
+	}
+	if tb.EvictOffline(wall.Add(OfflineThreshold)) != 0 {
+		t.Fatal("离线边界不能提前驱逐")
+	}
+	if tb.EvictOffline(wall.Add(OfflineThreshold+time.Second)) != 1 || tb.Count() != 0 {
+		t.Fatal("没有地址的旧行也应随静默周期退表")
+	}
+}

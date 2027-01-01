@@ -5,8 +5,6 @@ import (
 	"fmt"
 	"math"
 	"net"
-	"os"
-	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
@@ -18,31 +16,7 @@ import (
 func readRestoreAppLimits(dir string) (AppLimitFile, error) {
 	appLimitMu.Lock()
 	defer appLimitMu.Unlock()
-	f, e := readAppLimits(dir)
-	if e != nil {
-		return f, e
-	}
-	_, sourceErr := os.Lstat(filepath.Join(dir, appLimitsJSONRelPath))
-	if sourceErr != nil && !os.IsNotExist(sourceErr) {
-		return f, sourceErr
-	}
-	flat, e := readStatusFile(filepath.Join(dir, appLimitsFlatRelPath), appLimitConfigMaxBytes)
-	if e != nil && !os.IsNotExist(e) {
-		return f, e
-	}
-	if sourceErr == nil {
-		if e == nil {
-			old, err := parseAppLimitFlat(flat)
-			if err != nil {
-				return f, err
-			}
-			if !sameActiveAppLimits(f, old) {
-				return f, errors.New("应用限速配置与脚本清单未同步")
-			}
-		}
-		return f, nil
-	}
-	return parseAppLimitFlat(flat)
+	return readAppLimitConfig(dir, true)
 }
 
 // 两边都已校验唯一性。只比较生效的应用与速率，重建顺序始终以 JSON 为准。
@@ -124,16 +98,14 @@ func readRestoreInputs(dir string) (map[string]any, AppLimitFile, map[string]boo
 	if err != nil {
 		return nil, af, nil, err
 	}
+	if err := checkAppLimitCapacity(af); err != nil {
+		return nil, af, nil, err
+	}
 	var names []string
 	owners := map[string]bool{}
-	active := 0
 	for _, it := range af.Items {
 		if it.DownMbps == 0 {
 			continue
-		}
-		active++
-		if active > v6AppLimitMaxSlots {
-			return nil, af, nil, errors.New("应用限速超过可用槽位")
 		}
 		if _, e := mbpsStrToBytesPerSec(strconv.FormatFloat(it.DownMbps, 'f', -1, 64)); e != nil {
 			return nil, af, nil, e
@@ -222,11 +194,19 @@ func (s *server) restoreActiveAppLimits(af AppLimitFile, mids map[string]int, v4
 	if len(plan) != required {
 		return nil, 0, errors.New("应用限速规划不完整")
 	}
+	// 与防火墙共用去重后的设备归属。没有同族下行地址时不能只按上行 MAC 占槽。
+	v4, v6 = exclusiveFirewallIPv4(v4), exclusiveFirewallIPv6(v6)
 	var active []V6AppLimitSlotAssignment
 	for _, a := range plan {
 		a.IPv4Targets = appFirewallIPs(a.IPv4Targets, false)
 		a.IPv6Targets = appFirewallIPs(a.IPv6Targets, true)
-		if (v4[a.MAC] == "" && len(v6[a.MAC]) == 0) || len(a.IPv4Targets)+len(a.IPv6Targets) == 0 {
+		if v4[a.MAC] == "" {
+			a.IPv4Targets = nil
+		}
+		if len(v6[a.MAC]) == 0 {
+			a.IPv6Targets = nil
+		}
+		if len(a.IPv4Targets)+len(a.IPv6Targets) == 0 {
 			continue
 		}
 		a.Slot = len(active) + 1

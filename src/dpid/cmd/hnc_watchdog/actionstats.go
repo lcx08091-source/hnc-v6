@@ -3,25 +3,10 @@
 // 背景: v5.26 真机上 `action tc_uplink_healthy` 一直 exit 127(脚本里调
 // 的命令不存在), Go 侧 `_ = runAction(...)` 丢掉返回码, 几个版本没人发现。
 //
-// 做法: runAction(= runActionFn 的默认实现)里对每次调用记账 —— 动作名 →
-// 累计 calls / fails / last_rc / last_fail_at / total_ms / max_ms, 按小时
-// 桶(键 = 该小时起点)保留 24 小时; 主循环 tick 每分钟原子写一次
-// run/watchdog_actions.json, httpd 的 /api/power 与自检转出(见 A2 其余部分)。
-//
-// 「失败」分类(actionFailed, 单独测试):
-//   - 任何动作: 126 / 127(找不到命令 / 函数)、-1(超时)、64(未知动作)→ 失败;
-//   - 0 → 成功;
-//   - 其余非零码按动作的「正常码表」(actionNormalRC)判断 —— 这些码是
-//     业务上的正常结果, 不算失败:
-//     is_doze        1        不在 Doze
-//     iface_detect   1        热点没开(hnc_iface.sh get 探测不到; 热点探测陈旧时才跑)
-//     其余动作(full_restore / full_init / migrate / cleanup_stale_rules /
-//     rotate_logs / capability_probe / tc_uplink_healthy / prune_dup_hotspotd /
-//     iface_detect)非零即失败。
-//     v5.33: probe_hotspot / check_health / httpd_drift / get_iface 四个 shell
-//     动作已删(检查只留 Go 一份, 见 native.go), 它们的正常码表随之删除。
-//
-// 并发: runAction 只在主循环串行调用; 记账结构仍带锁(flush 可被测试并发读)。
+// runAction 在恢复动作读回后把同一份核验结果交给调度与记账。
+// 直接运行的辅助命令由 record 记账，探测类动作允许表内的正常非零码。
+// 十分钟分桶保留一天，每分钟随主循环写入 run/watchdog_actions.json。
+// 主循环和辅助命令可能并发上报，统计和快照共用同一把锁。
 package main
 
 import (
@@ -72,30 +57,80 @@ const actionBucketSec = 600
 // hourKey at 所属记账桶的起点(Unix 秒, 10 分钟对齐; 名字沿用)。
 func hourKey(at time.Time) int64 { return at.Unix() / actionBucketSec * actionBucketSec }
 
+type actionReceipt struct {
+	at int64
+	rc int
+	actionVerdict
+}
+
 type actionHour struct {
-	calls   uint64
-	fails   uint64
-	totalMS float64
-	maxMS   float64
+	last, fail actionReceipt
+	degraded   uint64
+	calls      uint64
+	fails      uint64
+	totalMS    float64
+	maxMS      float64
 }
 
 type actionCounter struct {
-	buckets   map[int64]*actionHour // 小时起点 → 桶
-	lastRC    int
-	lastFail  time.Time
-	hasFail   bool
-	lifeCalls uint64
-	lifeFails uint64
+	buckets    map[int64]*actionHour // 十分钟起点 → 桶
+	last, fail actionReceipt
+	hasFail    bool
+	lifeCalls  uint64
+	lifeFails  uint64
 }
 
 type actionStats struct {
-	mu sync.Mutex
-	m  map[string]*actionCounter
+	mu       sync.Mutex
+	m        map[string]*actionCounter
+	clock    func() time.Time
+	observed int64
 }
 
-var wdActions = &actionStats{m: make(map[string]*actionCounter)}
+var wdActions = &actionStats{
+	m:     make(map[string]*actionCounter),
+	clock: func() time.Time { return nowFn() },
+}
 
-// bucket 返回(必要时创建)动作 name 在 at 所属小时的桶。
+// 生产环境在同一个锁内取时，避免把并发命令较早的启动时间误当作回拨。
+// 只要任一动作或快照发现回拨就同时清理所有动作，防止下次刷盘时已追平。
+func (s *actionStats) observeLocked(at time.Time) time.Time {
+	if s.clock != nil {
+		at = s.clock()
+	}
+	if at.Unix() < s.observed {
+		for _, c := range s.m {
+			c.discardFuture(at.Unix())
+		}
+	}
+	s.observed = at.Unix()
+	return at
+}
+
+// 校时回拨后删除整个未来桶，连同已混入未来记录的边界桶。
+// 只跳过它们会在墙钟追平后重复告警。重建最近回执时保留更早桶内的真失败。
+func (c *actionCounter) discardFuture(now int64) {
+	if c.last.at <= now {
+		return
+	}
+	c.last, c.fail = actionReceipt{}, actionReceipt{}
+	c.hasFail = false
+	for k, h := range c.buckets {
+		if k > now || h.last.at > now {
+			delete(c.buckets, k)
+			continue
+		}
+		if h.last.at > c.last.at {
+			c.last = h.last
+		}
+		if h.fails > 0 && (!c.hasFail || h.fail.at > c.fail.at) {
+			c.fail = h.fail
+			c.hasFail = true
+		}
+	}
+}
+
+// bucket 返回动作 name 在 at 所属的十分钟桶。
 func (s *actionStats) bucket(name string, at time.Time) *actionHour {
 	c := s.m[name]
 	if c == nil {
@@ -120,33 +155,50 @@ func (s *actionStats) bucket(name string, at time.Time) *actionHour {
 
 // record 记一次动作调用。at 用 nowFn()(测试可拨)。
 func (s *actionStats) record(name string, rc int, err error, ms float64, at time.Time) {
+	// 无恢复上下文的调用无法确认降级。
+	res := actionResult{exitCode: rc, err: err}
+	if rc == 0 && err == nil {
+		res.verdict = actionVerdict{result: "completed"}
+	} else {
+		res.verdict = classifyAction(name, nil, res)
+	}
+	s.recordResult(name, res, ms, at)
+}
+
+func (s *actionStats) recordResult(name string, res actionResult, ms float64, at time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	at = s.observeLocked(at)
 	h := s.bucket(name, at)
 	c := s.m[name]
 	h.calls++
 	h.totalMS += ms
-	if ms > h.maxMS {
-		h.maxMS = ms
-	}
-	c.lastRC = rc
+	h.maxMS = max(h.maxMS, ms)
+	c.last = actionReceipt{at.Unix(), res.exitCode, res.verdict}
+	h.last = c.last
 	c.lifeCalls++
-	if actionFailed(name, rc, err) {
+	if !res.verdict.completed() {
 		h.fails++
 		c.lifeFails++
-		c.lastFail = at
+		c.fail, h.fail = c.last, c.last
 		c.hasFail = true
+	} else if res.verdict.result == "degraded" {
+		h.degraded++
 	}
 }
 
 // wdActionOutItem run/watchdog_actions.json 里每个动作的条目。
 type wdActionOutItem struct {
-	Calls1H    uint64  `json:"calls_1h"`
-	Fails1H    uint64  `json:"fails_1h"`
-	LastRC     int     `json:"last_rc"`
-	LastFailAt int64   `json:"last_fail_at"` // Unix 秒, 0=从未失败
-	AvgMS      float64 `json:"avg_ms"`       // 1h 窗口内
-	MaxMS      float64 `json:"max_ms"`       // 1h 窗口内
+	Calls1H        uint64  `json:"calls_1h"`
+	Fails1H        uint64  `json:"fails_1h"`
+	Degraded1H     uint64  `json:"degraded_1h,omitempty"`
+	LastResult     string  `json:"last_result,omitempty"`
+	LastRC         int     `json:"last_rc"`
+	LastFailRC     *int    `json:"last_fail_rc,omitempty"`
+	LastFailReason string  `json:"last_fail_reason,omitempty"`
+	LastFailAt     int64   `json:"last_fail_at"` // Unix 秒, 0=从未失败
+	AvgMS          float64 `json:"avg_ms"`       // 1h 窗口内
+	MaxMS          float64 `json:"max_ms"`       // 1h 窗口内
 }
 
 type wdActionOut struct {
@@ -167,10 +219,11 @@ type wdActionOut struct {
 	M4GoWriteFails uint64 `json:"m4_go_write_fails,omitempty"`
 }
 
-// snapshot 生成输出结构(1h = 最近 60 分钟, 覆盖可能跨两个整点桶)。
+// snapshot 只合计与最近一小时相交的十分钟桶。
 func (s *actionStats) snapshot(now time.Time) wdActionOut {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	now = s.observeLocked(now)
 	out := wdActionOut{
 		Schema:      1,
 		Version:     currentWatchdogVersion(),
@@ -187,17 +240,24 @@ func (s *actionStats) snapshot(now time.Time) wdActionOut {
 	for name, c := range s.m {
 		var it wdActionOutItem
 		var total float64
-		it.LastRC = c.lastRC
+		it.LastRC, it.LastResult = c.last.rc, c.last.result
 		if c.hasFail {
-			it.LastFailAt = c.lastFail.Unix()
+			it.LastFailAt = c.fail.at
+			rc := c.fail.rc
+			it.LastFailRC, it.LastFailReason = &rc, c.fail.reason
 		}
 		cutoff := now.Add(-time.Hour).Unix()
 		for k, h := range c.buckets {
-			if k+actionBucketSec <= cutoff { // 桶整个在窗口之前
+			if k < now.Add(-24*time.Hour).Unix() {
+				delete(c.buckets, k)
+				continue
+			}
+			if k > now.Unix() || k+actionBucketSec <= cutoff {
 				continue
 			}
 			it.Calls1H += h.calls
 			it.Fails1H += h.fails
+			it.Degraded1H += h.degraded
 			total += h.totalMS
 			if h.maxMS > it.MaxMS {
 				it.MaxMS = h.maxMS

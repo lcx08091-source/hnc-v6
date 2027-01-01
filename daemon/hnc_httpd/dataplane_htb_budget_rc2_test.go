@@ -183,20 +183,43 @@ func TestHTBBudgetIncompleteRollbackRestoresDesiredSettingsOnly(t *testing.T) {
 
 func TestHTBBudgetReconnectPreservesReadbackState(t *testing.T) {
 	a := &DataplaneActor{nlFD: -1, reconcileMap: make(map[string]string)}
-	h := defaultDPTierHooks()
-	h.openSocket = func() (int, error) { return 123, nil }
-	h.closeSocket = func(int) {}
-	r := htbShaperRequest{profile: globalShaperProfile{dir: t.TempDir()}, iface: "wlan2", downIdx: 11, ifbIdx: 12, downKbps: 10000, upKbps: 1000}
+	dir := setupNativeTierTestEnv(t, hnc07Iface)
+	k := newHNC07Kernel()
+	r := htbShaperRequest{profile: globalShaperProfile{dir: dir}, iface: hnc07Iface, downIdx: hnc07Down, ifbIdx: hnc07Up, downKbps: 10000, upKbps: 1000}
+	// 真实的提交路径会核验写后的双向接口代次并保存活动凭据。只给本地
+	// actor 提供虚拟接口和套接字，意外进入批处理时也不能执行系统 tc。
+	h := dpTierHooks{ifaceIndex: k.resolve}
+	h.shaperTargets = func(string, string) []V6ManagedDownstream {
+		return []V6ManagedDownstream{{Name: hnc07Iface, Ifindex: hnc07Down, ShapeEnabled: true}}
+	}
+	h.ifbPathReady = func(down, up int) bool { return down == hnc07Down && up == hnc07Up }
+	h.resolveBin = func(string) string { return "/fixture/tc" }
+	h.runTier3Cmd = func(string, []string, []byte) error { return errors.New("重连不应触发 tc 批处理") }
+	opens, closes := 0, 0
+	h.openSocket = func() (int, error) { opens++; return 122 + opens, nil }
+	h.closeSocket = func(int) { closes++ }
 	reads, writes := 0, 0
-	h.reconcileShaper = func(_ htbShaperRequest, _ int, write func(bool) error) error {
+	h.reconcileShaper = func(_ htbShaperRequest, fd int, write func(bool) error) error {
 		reads++
 		if reads == 2 {
 			return errors.New("本轮快照中断")
 		}
+		if fd != 122+opens {
+			t.Fatalf("未使用当前套接字 %d，已打开 %d 次", fd, opens)
+		}
 		return write(reads > 1)
 	}
-	h.tuneShaperOnSock = func(globalShaperProfile, int, int, uint64, int, uint64) (int, error) { writes++; return 2, nil }
+	h.tuneShaperOnSock = func(_ globalShaperProfile, fd, down int, downBps uint64, up int, upBps uint64) (int, error) {
+		writes++
+		if fd != 123 || down != hnc07Down || up != hnc07Up || downBps != 1250000 || upBps != 125000 {
+			t.Fatalf("根类写入错误 fd=%d 下行 %d/%d 上行 %d/%d", fd, down, downBps, up, upBps)
+		}
+		return 2, nil
+	}
 	for i := 0; i < 2; i++ {
+		if err := r.bindPorts(h, r.downIdx); err != nil {
+			t.Fatal(err)
+		}
 		if err := a.commitGlobalShaper(h, r); err != nil {
 			t.Fatal(err)
 		}
@@ -204,5 +227,14 @@ func TestHTBBudgetReconnectPreservesReadbackState(t *testing.T) {
 	st := a.Status()
 	if reads != 3 || writes != 1 || st.DedupHits != 1 || st.GlobalDownKbps != r.downKbps || st.GlobalUpKbps != r.upKbps || st.ShaperBackend != "netlink_htb" {
 		t.Fatalf("重连后丢失有效状态，读 %d 写 %d %+v", reads, writes, st)
+	}
+	if opens != 2 || closes != 1 || st.Fallbacks != 0 || st.Tier3BatchCommits != 0 {
+		t.Fatalf("重连次数或后端异常，开 %d 关 %d %+v", opens, closes, st)
+	}
+	for name, want := range k.idx {
+		got, err := readShaperMarker(filepath.Join(dir, "run", "tc_shaper_active_"+name))
+		if err != nil || got != want {
+			t.Fatalf("重连后 %s 凭据 %d，期望 %d，错误 %v", name, got, want, err)
+		}
 	}
 }

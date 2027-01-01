@@ -14,7 +14,8 @@
 #
 # 调用方: hnc_httpd(conn_block_add/del、反查表变化); watchdog 在 iptables init /
 #        热点接口迁移后(与 whitelist_sync.sh 同一位置)。
-# v5.18 DNS 层: httpd 另写 run/conn_blocks.dns(每行 "<mac> <domain>")。独立链
+# DNS 层：httpd 写 run/conn_blocks.dns，普通后缀每行 "<mac> <domain>"。
+# 派生项可加 exact、except、except-exact 前缀，按更长的域名在前排序。独立链
 # HNC_CONNBLK_DNS 挂在 filter/INPUT 与 FORWARD 第 1 位(INPUT: 发给热点网关自身
 # dnsmasq 的查询; FORWARD: 设备写死的公共 DNS), 每个 (mac, domain):
 #   -m mac --mac-source <mac> -p udp|tcp --dport 53 \
@@ -41,56 +42,14 @@ if [ -f "$HNC_DIR/bin/hnc_env.sh" ]; then
 elif [ -f "${0%/*}/hnc_env.sh" ]; then
     . "${0%/*}/hnc_env.sh"
 fi
-command -v hnc_fwd_insert_pos >/dev/null 2>&1 || {
-    hnc_fwd_insert_pos() {
-        local _c="$1" _t="$2" _p
-        [ -n "$_c" ] && [ -n "$_t" ] || { echo 1; return 0; }
-        _p=$($_c -t filter -S FORWARD 2>/dev/null | awk -v target="$_t" '
-            BEGIN {
-                ord["HNC_SCALPEL"]=1; ord["HNC_ISOLATE"]=2; ord["HNC_CTRL"]=3
-                ord["HNC_WHITELIST"]=4; ord["HNC_QUIC"]=5; ord["HNC_QUIC_APPLIM"]=6
-                ord["HNC_ENCDNS"]=7; ord["HNC_CONNBLK_DNS"]=8; ord["HNC_CONNBLK"]=9
-                t_ord = ord[target] + 0; idx = 0; last_pred = 0
-            }
-            $1 == "-A" && $2 == "FORWARD" {
-                idx++; ch = ""
-                for (i = 3; i < NF; i++) if ($i == "-j" || $i == "-g") { ch = $(i+1); break }
-                if (ch != "" && (ch in ord) && ord[ch] < t_ord) last_pred = idx
-            }
-            END { printf "%d\n", last_pred + 1 }
-        ' 2>/dev/null)
-        case "$_p" in ''|*[!0-9]*|0) _p=1 ;; esac
-        printf '%s\n' "$_p"
-    }
-}
 FLAT="$HNC_DIR/run/conn_blocks.flat"
 DNSLIST="$HNC_DIR/run/conn_blocks.dns"
 CAPS="$HNC_DIR/run/connblock_caps.json"
 LOG="$HNC_DIR/logs/service.log"
 DRY=0
 [ "$1" = "--dry-run" ] && DRY=1
-_CB_CUSTOM_IPT=0
-if [ -n "${HNC_IPT:-}" ] || [ -n "${HNC_IP6T:-}" ] || [ -n "${HNC_TEST_MODE:-}" ]; then
-    _CB_CUSTOM_IPT=1
-fi
 IPT=${HNC_IPT:-"iptables -w 2"}
 IP6T=${HNC_IP6T:-"ip6tables -w 2"}
-if [ "$_CB_CUSTOM_IPT" = "0" ] && [ "$DRY" != "1" ]; then
-    if command -v iptables >/dev/null 2>&1; then
-        iptables -w 2 -t filter -L -n >/dev/null 2>&1
-        if [ $? -eq 2 ]; then
-            iptables -w -t filter -L -n >/dev/null 2>&1
-            [ $? -eq 2 ] && IPT="iptables" || IPT="iptables -w"
-        fi
-    fi
-    if command -v ip6tables >/dev/null 2>&1; then
-        ip6tables -w 2 -t filter -L -n >/dev/null 2>&1
-        if [ $? -eq 2 ]; then
-            ip6tables -w -t filter -L -n >/dev/null 2>&1
-            [ $? -eq 2 ] && IP6T="ip6tables" || IP6T="ip6tables -w"
-        fi
-    fi
-fi
 MAX_RULES=2000
 
 # C041: 解析当前热点接口供全零全局 MAC (00:00:00:00:00:00 -> -i $IFACE) 使用
@@ -124,6 +83,7 @@ case "$IFACE" in [-.]*|lo|ifb0|*[!a-zA-Z0-9_.-]*|????????????????*) IFACE="" ;; 
 log() { { echo "$(date '+%Y-%m-%d %H:%M:%S') [connblock] $*" >> "$LOG"; } 2>/dev/null; }
 umask 077
 . "$HNC_DIR/bin/hnc_filter_verify.sh" || exit 14
+[ -n "${HNC_IPT:-}${HNC_IP6T:-}" ] || hncf_probe_wait
 cb_fail() { echo "CONN_BLOCK=unverified rc=$1"; exit "$1"; }
 hncf_dns_start connblock || {
     rc=$?
@@ -190,6 +150,19 @@ awk -v f4="$_R4" -v f6="$_R6" -v v6="$v6" -v d4="$DNS4" -v d6="$DNS6" -v cap="$M
             }
             return out "|00|"
         }
+        function emit_dns(file, sel, hex, target) {
+            printf "-A HNC_CONNBLK_DNS %s -p udp --dport 53 -m string --algo bm --icase --hex-string %s -j %s\n", sel, hex, target >> file
+            printf "-A HNC_CONNBLK_DNS %s -p tcp --dport 53 -m string --algo bm --icase --hex-string %s -j %s\n", sel, hex, target >> file
+        }
+        function emit_match(file, sel, hex, target, exact) {
+            if (exact) {
+                # 单问题查询，问题区之前为 QDCOUNT=1、ANCOUNT=NSCOUNT=0。
+                # 分别支持无附加记录和带一条 OPT 的常见 EDNS 查询。
+                # 连同这八字节一起匹配，子域中的同名尾串不能命中。
+                emit_dns(file,sel,"|0001000000000000" substr(hex,2),target)
+                emit_dns(file,sel,"|0001000000000001" substr(hex,2),target)
+            } else emit_dns(file,sel,hex,target)
+        }
         BEGIN {
             n = 0; dn = 0
             print "*filter" > f4
@@ -218,22 +191,30 @@ awk -v f4="$_R4" -v f6="$_R6" -v v6="$v6" -v d4="$DNS4" -v d6="$DNS6" -v cap="$M
             next
         }
         FILENAME == ARGV[2] {
-            mac = tolower($1); dom = tolower($2)
-            if (!valid_mac(mac) || NF!=2) next
-            sel = sel_for(mac)
-            if (sel == "") next
-            hex = build_hex(dom)
-            if (hex == "" || (d4 != 1 && d6 != 1)) next
-            if (dn >= cap) {overflow=1;next}
-            if (d4 == 1) {
-                printf "-A HNC_CONNBLK_DNS %s -p udp --dport 53 -m string --algo bm --icase --hex-string %s -j DROP\n", sel, hex >> f4
-                printf "-A HNC_CONNBLK_DNS %s -p tcp --dport 53 -m string --algo bm --icase --hex-string %s -j DROP\n", sel, hex >> f4
+            mode = ""
+            if (NF==3 && $1~/^(exact|except|except-exact)$/) {
+                mode=$1; mac=tolower($2); dom=tolower($3)
+            } else if (NF==2 && $1!~/^except/) {
+                mac=tolower($1); dom=tolower($2)
+            } else {
+                if ($1~/^except/) overflow=1
+                next
             }
-            if (d6 == 1 && v6 == 1) {
-                printf "-A HNC_CONNBLK_DNS %s -p udp --dport 53 -m string --algo bm --icase --hex-string %s -j DROP\n", sel, hex >> f6
-                printf "-A HNC_CONNBLK_DNS %s -p tcp --dport 53 -m string --algo bm --icase --hex-string %s -j DROP\n", sel, hex >> f6
+            exact=(mode=="exact" || mode=="except-exact")
+            target=(mode~/^except/ ? "RETURN" : "DROP")
+            hex=build_hex(dom)
+            if (!valid_mac(mac) || hex=="") {
+                # 跳过一个例外会扩大父域封锁范围，保留旧表并上报失败。
+                if (target=="RETURN") overflow=1
+                next
             }
+            sel=sel_for(mac)
+            if (sel=="" || (d4!=1 && d6!=1)) next
+            if (dn>=cap) {overflow=1;next}
+            if (d4==1) emit_match(f4,sel,hex,target,exact)
+            if (d6==1 && v6==1) emit_match(f6,sel,hex,target,exact)
             dn++
+            if (target=="RETURN") next
             if (!(mac in dot_seen)) {
                 dot_seen[mac] = 1
                 if (d4 == 1) {

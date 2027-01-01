@@ -30,6 +30,8 @@ type WorkLaneHealth struct {
 	Rejected   uint64 `json:"rejected"`
 	InFlight   int64  `json:"in_flight"`
 	QueueDepth int    `json:"queue_depth"`
+	Running    int64  `json:"running"`
+	QueuePeak  int    `json:"queue_peak"`
 
 	LastSuccessUnix int64  `json:"last_success_unix,omitempty"`
 	LastFailureUnix int64  `json:"last_failure_unix,omitempty"`
@@ -41,23 +43,25 @@ type WorkLaneHealth struct {
 // 铁律: 所有 64 位原子字段严格置于结构体开头(offset 0, 8, 16 ...), 否则 32 位 ARMv7 上
 // 64 位原子访问会因未 8 字节对齐而触发 arm32 对齐门禁(见 arm32_align_gate_test.go)。
 type workLane struct {
-	submitted  atomic.Uint64 // offset 0
-	completed  atomic.Uint64 // offset 8
-	failed     atomic.Uint64 // offset 16
-	timeouts   atomic.Uint64 // offset 24
-	rejected   atomic.Uint64 // offset 32
-	inFlight   atomic.Int64  // offset 40
-	queueDepth atomic.Int64  // offset 48
+	submitted atomic.Uint64 // offset 0
+	completed atomic.Uint64 // offset 8
+	failed    atomic.Uint64 // offset 16
+	timeouts  atomic.Uint64 // offset 24
+	rejected  atomic.Uint64 // offset 32
+	inFlight  atomic.Int64  // offset 40
+	queuePeak atomic.Int64  // offset 48
 
 	lastSuccessUnix atomic.Int64 // offset 56
 	lastFailureUnix atomic.Int64 // offset 64
 	lastDurNs       atomic.Int64 // offset 72
+	running         atomic.Int64 // offset 80
 
 	enabled  atomic.Bool
 	name     string
 	coverage string
 
 	errMu      sync.Mutex
+	actors     map[*DataplaneActor]struct{} // 只在创建、关闭和读取快照时访问。
 	lastErr    string
 	lastResult string
 }
@@ -123,11 +127,13 @@ func (l *workLane) begin() func(error) {
 	}
 }
 
-func (l *workLane) setQueueDepth(depth int) {
-	if l == nil || depth < 0 {
-		return
+// 峰值保留成功入队后或快照读取时实际观测到的最大等待数。
+func (l *workLane) observeQueue(depth int) {
+	for peak := l.queuePeak.Load(); int64(depth) > peak; peak = l.queuePeak.Load() {
+		if l.queuePeak.CompareAndSwap(peak, int64(depth)) {
+			break
+		}
 	}
-	l.queueDepth.Store(int64(depth))
 }
 
 // markRejected 记录「任务没能进入隔离队列」(队列满 / 熔断), 不算业务失败但必须可见。
@@ -149,6 +155,18 @@ func (l *workLane) health() WorkLaneHealth {
 	}
 	l.errMu.Lock()
 	defer l.errMu.Unlock()
+	inFlight := l.inFlight.Load()
+	running, depth := inFlight, 0
+	if l == laneDataplaneActor {
+		// 在途包括提交后等待回执的请求，等待数只来自尚可执行的队列。
+		running = l.running.Load()
+		for a := range l.actors {
+			if a.closedFlag.Load() == 0 {
+				depth += len(a.reqCh)
+			}
+		}
+		l.observeQueue(depth)
+	}
 	return WorkLaneHealth{
 		Name:            l.name,
 		Coverage:        l.coverage,
@@ -158,8 +176,10 @@ func (l *workLane) health() WorkLaneHealth {
 		Failed:          l.failed.Load(),
 		Timeouts:        l.timeouts.Load(),
 		Rejected:        l.rejected.Load(),
-		InFlight:        l.inFlight.Load(),
-		QueueDepth:      int(l.queueDepth.Load()),
+		InFlight:        inFlight,
+		Running:         running,
+		QueueDepth:      depth,
+		QueuePeak:       int(l.queuePeak.Load()),
 		LastSuccessUnix: l.lastSuccessUnix.Load(),
 		LastFailureUnix: l.lastFailureUnix.Load(),
 		LastError:       l.lastErr,

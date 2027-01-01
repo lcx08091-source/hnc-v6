@@ -6,7 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"strings"
+	"time"
+
+	"hnc.io/dpid/tcpath"
 )
 
 // 写操作仅允许在经身份及拓扑核实的 HNC 根树进行。没有所有权的共享根交给
@@ -24,28 +28,48 @@ func limitRootLive(dir, iface string, idx int) bool {
 	return err == nil && idx > 0 && now == idx && nlLimitRootOwnedFn(dir, iface, idx)
 }
 
+func limitPortCurrent(dir, iface string, idx int) bool {
+	primary := readHotspotIfaceName(dir)
+	return primary == iface || idx > 0 && activeLimitPorts(dir, primary).index[iface] == idx
+}
+
+func (ports limitDevicePorts) client(dir, mac string) (limitLiveDevice, error) {
+	if len(ports.names) == 1 {
+		ip, online, err := currentLimitClient(dir, ports.names[0], mac)
+		return limitLiveDevice{IP: ip, Online: online}, err
+	}
+	devices, err := readLimitLiveDevicesForPorts(dir, ports.names, time.Now())
+	if err != nil && !os.IsNotExist(err) {
+		return limitLiveDevice{}, err
+	}
+	d, found := devices[mac]
+	if !ports.needsIPv6(d, found) {
+		return d, nil
+	}
+	n := ports.neighbors()[mac]
+	if n.iface == "" || d.Iface != "" && n.iface != d.Iface {
+		return limitLiveDevice{}, nil
+	}
+	return limitLiveDevice{Iface: n.iface, Online: true}, nil
+}
+
 func limitIFBRedirect(filters []tcIngressFilter, idx int, needV6 bool) bool {
-	v4, v6 := false, false
+	var coverage tcpath.Coverage
 	for _, f := range filters {
-		if idx <= 0 || f.redirect != idx || (f.kind != "matchall" && !(f.kind == "u32" && f.matchAny)) {
+		if idx <= 0 || f.redirect <= 0 {
 			continue
 		}
-		switch f.protocol {
-		case rtnlEthPAll:
-			if f.priority == 2 {
-				return true
-			}
-		case rtnlEthPIP:
-			if f.priority == 2 {
-				v4 = true
-			}
-		case rtnlEthPIPv6:
-			if f.priority == 3 {
-				v6 = true
-			}
+		onTarget := f.redirect == idx
+		if !onTarget || !f.police && !f.conditional && f.classID == 0 &&
+			(f.kind == "matchall" || f.kind == "u32" && f.matchAny) {
+			coverage.Add(f.priority, f.protocol, onTarget)
 		}
 	}
-	return v4 && (!needV6 || v6)
+	return coverage.Complete(needV6)
+}
+
+func nativeIFBPathReady(downIdx, ifbIdx int) bool {
+	return downIdx > 0 && ifbIdx > 0 && limitIFBReady(downIdx, ifbIdx, ipv6StackStateFn() != fwStackDisabled && tcpath.IPv6Required(downIdx)) == nil
 }
 
 func limitIFBReady(idx, ifb int, needV6 bool) error {
@@ -100,7 +124,7 @@ func limitClassReadback(idx int, minor uint16, want uint64, shared bool) error {
 	if shared {
 		return nlVerifyDeviceClass(idx, minor, true, DefaultHTBRootRateBps)
 	}
-	rate, present, err := nlReadDeviceClassRate(idx, minor)
+	rate, present, err := nlReadDeviceClassTerms(idx, minor, false, true)
 	if err != nil {
 		return err
 	}
@@ -114,18 +138,18 @@ var errLimitDownReadback = errors.New("下行读回不一致")
 
 // 下行和上行共用同一份判定。目标为零也需要读回，确认旧限速已消失。
 // IFB 与 police 不得同时约束一个设备，包括从 police 升级回 IFB 的情况。
-func checkLimitQueues(dir, iface, mac, ip string, mid, idx, ifb int, dn, up uint64, sharedDn, sharedUp bool) error {
+func checkLimitQueues(dir, iface, mac, ip string, mid, idx, ifb int, dn, up uint64, sharedDn, sharedUp, police bool) error {
 	minor, err := htbClassMinorForMid(mid)
 	if err != nil {
 		return err
 	}
-	if current, e := nlResolveIfaceIndexFn(iface); e != nil || current != idx || idx <= 0 || readHotspotIfaceName(dir) != iface {
+	if current, e := nlResolveIfaceIndexFn(iface); e != nil || current != idx || idx <= 0 || !limitPortCurrent(dir, iface, idx) {
 		return errors.New("热点接口已变化")
 	}
 	if err := limitClassReadback(idx, minor, dn, sharedDn); err != nil {
 		return fmt.Errorf("%w: %w", errLimitDownReadback, err)
 	}
-	if dn > 0 && (ifb <= 0 || up == 0 && !sharedUp) {
+	if dn > 0 {
 		if err := verifyLimitDownV6(dir, iface, mac, ip, idx, ifb, mid); err != nil {
 			return fmt.Errorf("%w: %w", errLimitDownReadback, err)
 		}
@@ -135,6 +159,15 @@ func checkLimitQueues(dir, iface, mac, ip string, mid, idx, ifb int, dn, up uint
 	}
 	policeRate := up
 	if ifb > 0 {
+		if police {
+			if up == 0 || sharedUp {
+				return errors.New("入口 police 限速与共享上传队列冲突")
+			}
+			// 兼容脚本会撤销旧的 IFB 设备上限，保留未参与本次限速的 IFB。
+			up = 0
+		} else {
+			policeRate = 0
+		}
 		if up > 0 || sharedUp {
 			if err := verifyLimitIFBSources(dir, iface, mac, ip, idx, ifb, mid); err != nil {
 				return fmt.Errorf("上行分类读回不一致: %w", err)
@@ -143,7 +176,6 @@ func checkLimitQueues(dir, iface, mac, ip string, mid, idx, ifb int, dn, up uint
 		if err := limitClassReadback(ifb, minor, up, sharedUp); err != nil {
 			return fmt.Errorf("上行读回不一致: %w", err)
 		}
-		policeRate = 0
 	}
 	if err := checkDevicePolice(dir, iface, mac, ip, mid, policeRate); err != nil {
 		return fmt.Errorf("入口过滤器读回不一致: %w", err)

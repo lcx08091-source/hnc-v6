@@ -98,6 +98,11 @@ def package(root, binary, history=None):
     write(root / "bin/hnc_pkg_abi", "arm64-v8a\n")
     for name in "hotspotd hnc_ipc hnc_tc_ingress mdns_resolve hnc_dpid hnc_watchdog hnc_launcher fork_probe hnc_clsact_ctl".split():
         write(root / "bin" / name, f"#!/bin/sh\n# {name} {version}\nexit 127\n")
+    if binary and history is None:
+        for name in ("hnc_applabel.dex", "hnc_clsact.o"):
+            if not (root / "bin" / name).exists():
+                write(root / "bin" / name, f"fixture {name} {version}\n")
+        subprocess.run([sys.executable, REPO / "tools/runtime_manifest.py", root], check=True)
     return version
 
 
@@ -399,9 +404,15 @@ exec /bin/mv "$@"
     verify_tree(home, baseline)
     assert_user()
     assert (etc / "dpi_rules.d/97-online-update.json").exists()
-    print("PASS 发布 module.prop 时故障，撤回已替换文件，旧版和设置完整")
+    # 发布撤回后，留在运行目录内的仍是旧版脚本。它也不能为未发布的新版累计失败。
+    for _ in range(6):
+        shell(home / "bin/hnc_rollback.sh", "observe", home)
+        assert (data / "rollback.failstreak").read_text().strip() == "0"
+    assert not (data / "rollback.pinned").exists() and not (data / "rollback.json").exists()
+    print("PASS 发布 module.prop 故障时撤回替换，旧版哨兵不累计新版失败，设置完整")
 
-    boot()
+    # 首次快照读不到单调时钟时，引导兜底应补齐它，并保留尚待发布的目标版本。
+    boot(HNC_RB_UPTIME_FILE="/dev/null", HNC_RB_BOOT_ID_FILE="/dev/null")
     version(new)
     prev = home / ".prev"
     verify_tree(prev, baseline)
@@ -414,7 +425,9 @@ exec /bin/mv "$@"
         for key in ("usb_enabled", "perf_enabled"):
             assert not (prev / "data_cfg" / key).exists(), "本机硬件授权不得进入配置备份"
     assert_user()
-    assert (data / "rollback.observing").exists()
+    observing = (data / "rollback.observing").read_text().split()
+    assert len(observing) == 4 and observing[0] == f"target={new}", observing
+    assert observing[1].isdigit() and observing[2].isdigit() and observing[3] != "-", observing
     print("PASS 重试升级，原生配置助手制作脱敏快照，实际目录和版本一致")
 
     write(data / "hnc.paused", "1\n")
@@ -458,6 +471,31 @@ exec /bin/mv "$@"
     assert "skip etc/ DPI rules sync" in (logs / "service.log").read_text()
     print(f"PASS 钉住后再次引导与服务重入仍运行 {OLD_TAG}，保留 Dev 和 DPI 开关")
 
+    # 两个启动入口均须在固定旧版期间检查必需文件。快照也缺件时不能
+    # 先复制模块目录的失败版；补回旧快照后重试才允许修复。
+    active, source, held = home / HTTPD, prev / HTTPD, tmp / "snapshot-httpd-held"
+    for entry in (boot, service):
+        inode = active.stat().st_ino
+        active.chmod(0o644)
+        entry()
+        assert active.stat().st_ino == inode and active.stat().st_mode & 0o111
+        active.unlink()
+        source.rename(held)
+        entry(74)
+        assert not active.exists() and (data / "rollback.pinned").read_text().strip() == new
+        assert_user()
+        held.rename(source)
+        entry()
+        version(OLD)
+        verify_tree(home, baseline)
+        assert (data / "rollback.pinned").read_text().strip() == new
+        assert_user()
+    shutil.rmtree(home / "webroot/js")
+    service()
+    verify_tree(home, baseline)
+    assert_user()
+    print("PASS 双启动入口修复固定版执行位，缺件时拒绝损坏快照，重试只恢复同版本，补全网页并保留用户配置")
+
     # 钉住时继续使用旧版，用户在此期间收紧设备和应用限速。
     rules["devices"][MAC]["down_mbps"] = 4.75
     apps["items"][0]["down_mbps"] = 0.75
@@ -475,6 +513,7 @@ exec /bin/mv "$@"
     prop = stage / "module.prop"
     write(prop, prop.read_text().replace(f"versionCode={new}\n", f"versionCode={int(new)+1}\n"), 0o644)
     new = str(int(new) + 1)
+    subprocess.run([sys.executable, REPO / "tools/runtime_manifest.py", stage], check=True)
     install(stage)
     live.rename(tmp / "bad")
     stage.rename(live)
@@ -483,19 +522,44 @@ exec /bin/mv "$@"
     rollback = live / "bin/hnc_rollback.sh"
     manifest = prev / "data_cfg/manifest.sha256"
     original = manifest.read_bytes()
-    for state in ("unpublished", "observing", "mismatched", "skipped", "mixed"):
+    assert (data / "rollback.restored").samefile(prev / ".hnc-snapshot")
+    for state in ("unpublished", "observing", "mismatched", "skipped", "absent", "mixed",
+                  "copied", "symlink", "stale", "no-pin", "no-receipt", "no-format", "mixed-unpinned", "observing-unpinned"):
         clone = tmp / state
         shutil.copytree(home, clone, symlinks=True)
         receipt = clone / "data/rollback.json"
-        if state == "unpublished":
-            (clone / "data/rollback.pinned").unlink()
+        pin = clone / "data/rollback.pinned"
+        proof = clone / "data/rollback.restored"
+        marker = clone / ".prev/.hnc-snapshot"
+        if state != "copied":
+            proof.unlink()
+            if state == "symlink":
+                proof.symlink_to(marker)
+            elif state != "unpublished":
+                proof.hardlink_to(marker)
+        if state in ("unpublished", "copied", "symlink", "stale", "no-format", "mixed-unpinned", "observing-unpinned"):
+            pin.unlink()
+            receipt.unlink()
+            if state == "stale":
+                marker.unlink()
+                write(marker, "hnc-snapshot-v1\n")
+            elif state == "no-format":
+                (clone / ".prev/config.version").unlink()
+            elif state == "mixed-unpinned":
+                write(clone / "bin/hnc_dpid", "unexpected")
+            elif state == "observing-unpinned":
+                write(clone / "data/rollback.observing", "100\n")
+        elif state == "no-pin":
+            pin.unlink()
+        elif state == "no-receipt":
             receipt.unlink()
         elif state == "observing":
             write(clone / "data/rollback.observing", "100\n")
         elif state == "mismatched":
             write(receipt, receipt.read_text().replace(f'"to":"{OLD}"', '"to":"6010000"'))
-        elif state == "skipped":
-            write(receipt, receipt.read_text().replace('restarts=0', 'restarts=0 config_restore=skipped'))
+        elif state in ("skipped", "absent"):
+            assert 'config_restore=restored' in receipt.read_text()
+            write(receipt, receipt.read_text().replace('config_restore=restored', 'config_restore=' + state))
         else:
             write(clone / "bin/hnc_watchdog", "unexpected")
         shell(rollback, "snapshot", live, clone, HNC_RB_DEFER_VERSION="1")
@@ -519,9 +583,20 @@ exec /bin/mv "$@"
     boot(74)
     prior_intact()
     (data / "app_limits.json").unlink()
+    # 旧版可能只留下可执行的 flat 清单。单独验证它能生成完整快照，且不重写原件。
+    clone = tmp / "flat-only"
+    shutil.copytree(home, clone, symlinks=True)
+    shell(rollback, "snapshot", live, clone, HNC_RB_DEFER_VERSION="1")
+    assert read(clone / ".prev/data_cfg/app_limits.json") == apps
+    assert not (clone / "data/app_limits.json").exists()
+    assert (clone / "data/app_limits.flat").read_text() == app_flat
+    shutil.rmtree(clone)
+    print("PASS 仅余有效的应用限速 flat 清单时，刷新保留 0.75 Mbps 且不改写原件")
+    (data / "app_limits.flat").unlink()
     service(74)
     prior_intact()
     put(data / "app_limits.json", apps)
+    write(data / "app_limits.flat", app_flat)
     write(shims / "mv", """#!/bin/sh
 if [ "$2" = "$HNC_DIR/.prev.tmp" ] && [ "$3" = "$HNC_DIR/.prev" ]; then
     touch "$HNC_DIR/failed-refresh"
@@ -534,7 +609,7 @@ exec /bin/mv "$@"
     (shims / "mv").unlink()
     prior_intact()
     assert_user()
-    print("PASS 当前配置损坏、原文件丢失或刷新换名失败均保留旧快照、配置及钉住回执")
+    print("PASS 当前配置损坏、两份应用限速文件都丢失或刷新换名失败均保留旧快照、配置及钉住回执")
 
     # 只中止隔离的换名子进程组，覆盖移走旧目录、恢复旧目录及发布新目录。
     sys.path.insert(0, str(REPO / "tools"))
@@ -566,6 +641,36 @@ exec /bin/mv "$@"
     observe_failure()
     assert_user()
     print("PASS 第二次回退保留上一轮用户修改，设备 4.75 Mbps，应用 0.75 Mbps")
+
+    # 管理器再装运行中的原版时，原版引导会解除钉住并清掉公开回执。
+    # 此后修改限速，再试同一候选且再次启动失败，不能退到第一次的旧值。
+    old = tmp / "old"
+    shell(old / "bin/hnc_rollback.sh", "snapshot", old, home, HNC_RB_DEFER_VERSION="1")
+    assert not (data / "rollback.pinned").exists() and not (data / "rollback.json").exists()
+    version(OLD)
+    rules["devices"][MAC]["down_mbps"] = 3.25
+    apps["items"][0]["down_mbps"] = 0.25
+    app_flat = f"{APP_MAC} video 0.25\n"
+    put(data / "rules.json", rules)
+    put(data / "app_limits.json", apps)
+    write(data / "app_limits.flat", app_flat)
+    boot()
+    version(new)
+    verify_tree(prev, baseline)
+    assert read(prev / "data_cfg/rules.json")["devices"][MAC]["down_mbps"] == 3.25
+    assert read(prev / "data_cfg/app_limits.json") == apps
+    assert not (data / "rollback.restored").exists()
+    put(data / "rules.json", dict(rules, devices={}))
+    put(data / "app_limits.json", {"version": 1, "items": []})
+    write(data / "app_limits.flat", "")
+    # 硬链接不可用仍须完成本次恢复，不能留下可用于下轮刷新的凭据。
+    write(shims / "ln", "#!/bin/sh\nexit 1\n", 0o755)
+    observe_failure()
+    (shims / "ln").unlink()
+    assert not (data / "rollback.restored").exists()
+    assert "cannot bind restore proof" in (logs / "rollback.log").read_text()
+    assert_user()
+    print("PASS 原版解钉后重试同包，回退保留设备 3.25 Mbps、应用 0.25 Mbps 和当前凭据")
     calls = set((home / "timeouts").read_text().splitlines())
     assert {"-rollback-config=snapshot", "-rollback-config=restore"} <= calls, calls
     print("PASS 原生助手由父进程持锁保护，超时器未继承运行锁")

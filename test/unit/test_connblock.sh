@@ -111,3 +111,43 @@ cstale
 : > "$HNC_TEST_DIR/run/conn_blocks.dns"
 out=$(crun)
 [ "$out" = "CONN_BLOCK=off" ] && grep -q -- "-X HNC_CONNBLK_DNS" "$HNC_TEST_DIR/ipt.log" && test_pass || test_fail "out=$out"
+
+test_start "连接封锁：双栈保留子域例外，精确域名限定在 DNS 问题区起点"
+cseed
+: > "$HNC_TEST_DIR/run/conn_blocks.flat"
+cat > "$HNC_TEST_DIR/run/conn_blocks.dns" <<'LIST'
+except-exact aa:bb:cc:00:00:01 one.parent.example
+except aa:bb:cc:00:00:01 api.parent.example
+exact aa:bb:cc:00:00:01 root.example
+aa:bb:cc:00:00:01 parent.example
+LIST
+out=$(crun)
+cb_check_domain_types() {
+    awk '
+        /-A HNC_CONNBLK_DNS/ && /--dport 53 / {
+            if ($0 ~ /--hex-string [|]04[|]root/) bad=1
+            if ($0 ~ /--hex-string [|]000100000000000[01]04[|]root[|]07[|]example[|]00[|] -j DROP/) exact++
+            if ($0 ~ /--hex-string [|]000100000000000[01]03[|]one[|]06[|]parent[|]07[|]example[|]00[|] -j RETURN/) exact_allow++
+            if ($0 ~ /--hex-string [|]03[|]api[|]06[|]parent[|]07[|]example[|]00[|] -j RETURN/) allow++
+            if ($0 ~ /--hex-string [|]06[|]parent[|]07[|]example[|]00[|] -j DROP/) {
+                if (allow!=2 || exact_allow!=4) bad=1
+                parent++
+            }
+        }
+        END {exit (bad || parent!=2 || allow!=2 || exact!=4 || exact_allow!=4)}
+    ' "$1"
+}
+[ "$out" = "CONN_BLOCK=on rules=0 dns=4 dns_layer=1" ] &&
+    cb_check_domain_types "$HNC_TEST_DIR/ipt.log" && cb_check_domain_types "$HNC_TEST_DIR/ip6t.log" &&
+    test_pass || test_fail "out=$out"
+
+test_start "连接封锁：例外缺失域名时保留旧表并反馈失败"
+cseed
+cstale
+: > "$HNC_TEST_DIR/run/conn_blocks.flat"
+printf 'except aa:bb:cc:00:00:01\naa:bb:cc:00:00:01 parent.example\n' > "$HNC_TEST_DIR/run/conn_blocks.dns"
+out=$(crun)
+[ "$out" = "CONN_BLOCK=unverified rc=14" ] &&
+    ! grep -q -- "-A HNC_CONNBLK_DNS" "$HNC_TEST_DIR/ipt.log" &&
+    ! grep -q -- "-A HNC_CONNBLK_DNS" "$HNC_TEST_DIR/ip6t.log" &&
+    test_pass || test_fail "out=$out"

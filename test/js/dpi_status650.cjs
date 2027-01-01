@@ -18,14 +18,20 @@ test('本机自评使用 QUIC 的共有样本数，启动天数、切换、可�
   });
   const quic = {samples: 4, fp_with_qtp: {coverage:.75, judged:2, accuracy:.5}, fp_ja4_only:{coverage:0, judged:0, accuracy:0}};
   const startup = {days:3, switches:0, switch_rate:0, events:4, events_judged:0, event_accuracy:0};
-  const paint = (s, q = quic) => {
-    S.eval = {enabled:true, samples:10, methods:{combined:{samples:10, coverage:.5, judged:2, accuracy:.5}}, quic:q, startup:s};
+  const paint = (s, q = quic, generated_at = 1800000000) => {
+    S.eval = {enabled:true, generated_at, samples:10, methods:{combined:{samples:10, coverage:.5, judged:2, accuracy:.5}}, quic:q, startup:s};
     ui.paintEval();
     return plain(body.innerHTML);
   };
   const first = paint(startup);
   assert.match(summary.textContent, /本机 10 条样本.*准确 50%/);
   assert.match(first, /可判 2 条.*不能推算热点/);
+  assert.match(first, /历史样本回算时间 /);
+  assert.ok(first.includes(new Date(1800000000 * 1000).toLocaleString().replace(/\s+/g, ' ')));
+  assert.match(first, /普通域名.*保留未知.*加密特征.*单独统计/);
+  for (const invalid of [0, -1, '1800000000', 8640000000001]) {
+    assert.doesNotMatch(paint(startup, quic, invalid), /回算时间|Invalid Date/);
+  }
   assert.match(first, /QUIC .*覆盖 75% · 准确 50%.*覆盖 0% · 准确 —.*共 4 条样本/);
   assert.match(first, /切换识别率 —.*事件准确率 —/);
   assert.match(paint({...startup, switches:2}), /切换识别率 0%.*事件准确率 —/);

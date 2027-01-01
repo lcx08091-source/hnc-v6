@@ -1,6 +1,6 @@
 # HNC 内部架构手册
 
-> HNC 6.5 的模块边界、状态流转和数据面约束。实测范围见 [RC2 验收报告](docs/v6.5/07-rc2-gate.md)、[早期 6.5 验收报告](docs/v6.5/04-v6.5-release-gate-report.md)、[6.2 开发记录](docs/WORK-v6.2.0.md)、[6.3 开发记录](docs/WORK-v6.3.0.md)与[兼容性矩阵](COMPATIBILITY.md)。
+> HNC 6.5 的模块边界、状态流转和数据面约束。本轮验证范围见 [RC3 说明](docs/v6.5/08-rc3.md)。历史记录见 [RC2 验收报告](docs/v6.5/07-rc2-gate.md)、[早期 6.5 验收报告](docs/v6.5/04-v6.5-release-gate-report.md)、[6.2 开发记录](docs/WORK-v6.2.0.md)、[6.3 开发记录](docs/WORK-v6.3.0.md)与[兼容性矩阵](COMPATIBILITY.md)。
 
 **版本**: {{VERSION}} <!-- ./bin/inject_version_to_docs.sh 打包阶段自动注入, 仓库内切勿手改实值 -->
 **最后更新**: {{DATE}}
@@ -9,18 +9,39 @@
 
 HNC 使用 Go 1.27 实现控制与分析，C 和 eBPF 负责部分内核交互及进程管理。源码面向 `arm64-v8a` 和 `armeabi-v7a`。能力由当前内核、ROM、管理器、接口和实际回读决定，设备型号只用于安排复测。
 
-### Dev RC2 的运行与核验
+### Dev RC3 的运行与核验
 
 | 路径 | 谁负责 | 如何确认 |
 |---|---|---|
 | 热点与设备 | `hotspotd` 发现网络，巡检服务汇总接口和客户端，HTTP 服务发布快照 | 当前接口名、接口索引和采样时间共同决定结果能否沿用。离线设备保留控制记录，停止累计实时速率 |
-| 能力 | `capability_probe.sh` 与 `qdisc_caps.sh` 写入配套记录，`hnc_httpd` 校验并提供自检 | 设置页读取当前热点的能力。主动复测要对照本轮标识，状态未知、部分完成和队列可用分开表达 |
+| 能力 | `./bin/capability_probe.sh` 与 `./bin/qdisc_caps.sh` 写入配套记录，`hnc_httpd` 校验并提供自检 | 设置页读取当前热点的能力。主动复测要对照本轮标识，状态未知、部分完成和队列可用分开表达 |
 | 策略 | 总带宽控制合并手动和自动目标。原生 Netlink 与兼容脚本按方向处理热点口和 IFB | 分开记录上限和是否启用总控。变更时校验受管整棵队列树的保底、上限、归属和接口代次，保留单台原有设置。无法确认归属时停止改写 |
 | 实际效果 | 内核队列执行规则，设备详情读取队列与字节增量 | 即使队列存在，硬件转发也可能影响观测。对同一时间窗的客户端实收按方向求和，再与全局目标对照 |
 | 采集与历史 | 独立 `hnc_dpid` 采集流量特征，HTTP 服务合并统计和配额 | 区分样本新鲜度、采集状态和识别结论。临时停采不等于网络无流量，应用标签也不证明所有连接都归类准确 |
-| 启动 | 管理器安装模块，`service.sh` 准备运行副本，看门狗与启动器维护进程 | 管理器安装版本、当前运行版本和可回退快照各自独立。先核对服务探活及回退记录，再判断升级结果 |
+| 启动 | 管理器安装模块，`./service.sh` 准备运行副本，看门狗与启动器维护进程 | 管理器安装版本、当前运行版本和可回退快照各自独立。先核对服务探活及回退记录，再判断升级结果 |
 
-真机操作和日志位置见 [RC2 检查清单](docs/v6.5/06-rc2-phone.md)。
+真机操作与旧包退回见 [RC3 检查清单](docs/v6.5/08-rc3.md)。保留同一版本的二进制、脚本和页面，尤其不要混用不同代的共享内存读写端。
+
+### 后台任务的生命周期
+
+- `hnc_dpid` 的 `runDaemon` 持有服务锁、PID 和退出清理。`daemon.serve` 协调监听、后台任务和关停。每轮 `captureAttempt` 持有本轮采集句柄与任务，先取消并等待退出，再关闭和清理。接口切换与可恢复失败分别执行换绑和退避。
+- 双卡报表按请求读取需要的历史日期，复用同一批日账做覆盖核对与汇总。当前未落盘的采样与历史快照分开处理，不跨请求保留读数。
+- 小时趋势只为每个 MAC 暂留相邻时刻的计数。发现更早的样本时，丢弃本轮小计，重读排序后再归并。查询前后都要核对文件代次。固定行格式可直接解码，扩展行仍交给完整 JSON 校验。
+
+### 再次升级时的回退快照
+
+`./bin/hnc_rollback.sh` 优先核对上次回退回执与固定版本。成功恢复配置后，还会尝试用 `data/rollback.restored` 硬链接绑定 `.prev/.hnc-snapshot`。旧版覆盖安装同时清除回执与固定状态时，只有快照身份、原生配置清单和运行文件等仍可核实时，才在下一次升级前用当前配置刷新快照。保留原程序文件。硬链接不可用或证据不足时，保留原有保护条件。备份和回退不承诺恢复未提交的计量数据。
+
+### 用量从采样到配额
+
+1. **设备计数**由 `hnc_watchdog` 合并。`data/devices.json` 只有一个运行期写者。`stats_families` 的四列依次是 IPv4 下载、上传及 IPv6 下载、上传。`stats_carry` 给出对应列已核实的结转。看门狗按 IPv6 地址追踪下行，地址退役和计数器清零分开处理。保留 `stats_at_ms`，仅缓存的读数不能刷新差分基线。兼容的三列设备表不变。
+2. **热点趋势**由 `./bin/stats_sample.sh` 采样，`./bin/stats_rollup.sh` 按原 MAC 封账。读者先分设备求差再合并别名。设备地址、接口和归属代次界定两次读数是否能比较。归档记录保留实际覆盖的起止时刻，`run/stats_last_date.start` 是可重建的日界提示。旧数据不具备的凭据不会被当成零。
+3. **应用历史**由 `hnc_dpid` 在采集写锁内按设备、应用、事件时刻归集。历史采样器在锁外先发布 `data/dpi_history/stats.pending`，再按 UTC 日追加并核实偏移和末尾字节。重启前已经同步的前缀不重复写。`stats.write_err` 表示写入异常，`stats.gaps` 单独保留无法完整补回的时段，读取上限 8 KiB。跨越容量时按整行分批，进程中断可能损失尚未持久化的尾部。流事件归属和应用活动时长是两种口径。
+4. **设备配额**由 `hnc_httpd` 结合账期、设备计数与应用历史下限决定。对同一段用量选合计较高的一整份上下行，禁止把两份读数相加。合并与拆分用历史文件的已确认前缀分段，同代缺测恢复后共用同一份实测累计。移交前缀无法核实时提示缺口。首次有效零值起点、已结算段和告警状态需要跨重启保留。 等待策略锁后再确定本轮时间，避免在日界前提前消费次日快照。改结算日时合并有明确起止时间且互不重叠的已结分段，不能精确切分的部分保留缺口。
+5. **本机双卡**按物理槽位核对在位订阅。首装基线、开机后重建、接口晚到、换槽和系统校准分别处理。无法唯一匹配卡槽的流量仍属于蜂窝合计。按可用窗口报告来源及覆盖情况。读取报表不能把上一个窗口的数据写回当前账期。 设备控制器通过短读锁提供上次生效的结算日来源。单次查询只读取一份套餐配置，遇到重复、大小写冲突或无法确认的继承来源时返回不可用。
+6. **应用限时**按可观测的流量增量估算活跃时长。连接表采样与新建、结束事件来自不同读取路径。通知的接收时刻不能单独证明端口复用。已计量的首帧要与后续读数及终值核对，缺报时无法还原完全不可见的流量。
+
+设备计数、应用识别和本机网卡分别观测不同对象。它们可以交叉核对，不能互相替代。具体可用性与取值约定见 [API 第 4 节](docs/API.md#4-统计)。
 
 ### 本机蜂窝信息的边界
 
@@ -54,7 +75,7 @@ HNC 使用 Go 1.27 实现控制与分析，C 和 eBPF 负责部分内核交互�
        ^                      ^                         ^                     |
        | 16KB 无锁 mmap       | 只读加载                 | 本地控制 / 协同      | 原生 Netlink /
        | run/shm_vector.bin   | data/devices.json       | run/hotspotd.sock   | 原子管道下发
-       | (v3 双域流正交拆分)  | (唯一写盘契约)           | + clsact 状态对账    v
+       | (v4 会话与双域流)  | (唯一写盘契约)           | + clsact 状态对账    v
 +------------------+  +----------------------+  +--------------------+  +-----------+
 | 2. hnc_dpid      |  | 3. hnc_watchdog      |  | 5. hotspotd        |  | 6. clsact |
 | (src/dpid/cmd/   |  | (src/dpid/cmd/       |  | (daemon/hotspotd,  |  | hnc_clsact|
@@ -92,7 +113,7 @@ HNC 使用 Go 1.27 实现控制与分析，C 和 eBPF 负责部分内核交互�
 | 序号 | 组件名称 | 源码目录 | 运行时产物路径 | 语言与依赖 | 核心职责边界 |
 |---|---|---|---|---|---|
 | 1 | `hnc_httpd` | `daemon/hnc_httpd` | `daemon/hnc_httpd/hnc_httpd` | Go 1.27 | 控制面 HTTP/WebUI 网关、`CoreHub` 四舱壁、`RootShaperArbiter`、主动战术舱、本机守护中心（流量/耗电/隐私审计/四档防火墙/本机手术刀）、长连接 RTNetlink 数据面下发、DNS 接管与双卡引擎 |
-| 2 | `hnc_dpid` | `src/dpid/cmd/dpid` | `bin/hnc_dpid` | Go 1.27 | 不解密深度包检测（SNI/JA4/QUIC/ECA-SPLT）、威布尔半马尔可夫前台识别、`LeakGuard` 与 L2 `self_capture` 明文深度审计（含 `CREDENTIAL` 与 ISO 7064 `ID_CARD`）、双域流拆分与 `shm_vector.bin` v3 写端 |
+| 2 | `hnc_dpid` | `src/dpid/cmd/dpid` | `bin/hnc_dpid` | Go 1.27 | 不解密深度包检测（SNI/JA4/QUIC/ECA-SPLT）、威布尔半马尔可夫前台识别、`LeakGuard` 与 L2 `self_capture` 明文深度审计（含 `CREDENTIAL` 与 ISO 7064 `ID_CARD`）、双域流拆分与 `shm_vector.bin` v4 写端 |
 | 3 | `hnc_watchdog` | `src/dpid/cmd/hnc_watchdog` | `bin/hnc_watchdog` | Go 1.27 | 进程健康巡检（`pidfd` + pidfile）、省电状态机、网卡迁移规则恢复、`m4_owner.go` 唯一合法写盘 `data/devices.json` |
 | 4 | `hnc_launcher` | `src/launcher` | `bin/hnc_launcher`、`bin/fork_probe` | C11 (Bionic) | 以无 `CLONE_VM` 的标准 `fork()+execv()` 绕过 ColorOS 16 / SukiSU `CLONE_VFORK EPERM` 限制，专职拉起并守护 `hnc_dpid` |
 | 5 | `hotspotd` | `daemon/hotspotd` | `bin/hotspotd`、`bin/hnc_ipc`、`bin/mdns_resolve` | C11 + `libbpf v1.4.7` | 热点链路事件监听、`run/hotspotd.sock` 本地 IPC 通道、高通 BPF 卸载表项驱逐与硬件加速探测压制 |
@@ -105,7 +126,7 @@ HNC 使用 Go 1.27 实现控制与分析，C 和 eBPF 负责部分内核交互�
    - 启动时对 `run/httpd.lock` 加非阻塞 `flock` 排他锁，杜绝双实例抢占 `:8443` / `:8444` 端口。
    - 采用 Go 1.27 标准库高吞吐 JSON 引擎，聚合热点态势、设备列表（内存合并 `data/devices.json`、`data/rules.json`、`data/device_names.json` 与实时速率）、DPI 分析、射频信号诊断（`RSRP`/`SINR` 与四维空口归因）、五大主动护航战术舱以及「本机守护」中心全套接口（`/api/local_apps/traffic`、`/api/local_apps/power`、`/api/local_apps/privacy_audit`、本机防火墙与本机连接手术刀）。
    - 执行外部 Android 命令时严守环境变量铁律：优先直读 `/proc`、`/sys`、`/sys/fs/bpf/netd_shared` 或调用原生 C++ Binder 服务（`dumpsys isub`、`dumpsys telephony.registry`、`dumpsys tethering`、`dumpsys netstats`、`dumpsys batterystats`）；确需调用 `content`、`settings`、`cmd`、`am` 等依赖 `app_process` 的包装命令时，完整保留宿主 `BOOTCLASSPATH`、`SYSTEMSERVERCLASSPATH` 与 `ANDROID_*` 环境变量，严禁以空环境拉起导致静默失败。
-2. **`hnc_dpid`（深度包检测与共享内存 v3 写端）**：
+2. **`hnc_dpid`（深度包检测与共享内存 v4 写端）**：
    - 基于 `AF_PACKET` 与纯 `epoll` 事件驱动捕获双栈流量，无需安装中间人根证书即可提取 DNS CNAME 链、TLS ClientHello SNI 与 JA4 指纹、抗后量子分片 QUIC Initial 与 QTP 传输参数、前 8 包方向与包长序列（SPLT），以及 120ms 门控时间因果突发传播。
    - 默认启用威布尔半马尔可夫「智能防抖」前台意图识别模型，支持长视频分段缓冲保持、语音/音乐伴随轨解耦与锁屏防后台推送篡位。
    - 内置 `LeakGuard` 与按需 L2 `self_capture` HTTP/DNS 明文深度载荷审计引擎，非阻塞检测未加密请求中的手机号、IMEI/OAID、精确经纬度、MAC（硬过滤 Android 占位假 MAC `02:00:00:00:00:00`）、高危鉴权凭据（`CREDENTIAL`，设短业务 `sid` 长度与熵值门槛防误报）及通过 ISO 7064 (MOD 11-2) 强校验的二代身份证号（`ID_CARD`）；自动旁路 `tun+`（如 `FlClash`）代理虚拟接口二次重抓消除三重重复告警。
@@ -113,6 +134,9 @@ HNC 使用 Go 1.27 实现控制与分析，C 和 eBPF 负责部分内核交互�
 3. **`hnc_watchdog`（生命周期巡检与单一设备写盘者）**：
    - 通过 Linux `pidfd` 与 `run/*.pid` 心跳时间戳巡检各守护进程存活状态；监听热点启停与上下行接口切换，驱动数据面规则重放与自愈。
    - 内嵌 `m4_owner.go`（调用 `src/dpid/devscan` 与 `src/dpid/devname`）订阅 `RTNLGRP_NEIGH` 内核邻居事件（配 `500ms` 读取超时、`512KiB` 缓冲、`ENOBUFS` `1 Hz` 限流全量重同步与 `1s..30s` 指数退避重连），作为全系统唯一合法写盘者原子更新 `/data/local/hnc/data/devices.json`。
+   - `m4_ports.go` 对照接口编号、队列归属和 Wi-Fi 共享角色，确认本次会话的额外下游。接口更换后重新核实。设备表可包含这些下游，抓包仍有自己的接口范围。应用标签只在采集证据对应当前地址时采用。
+   - `devices.json` 发布成功后，`m4_stats_hint.go` 合并新增归属和 IPv6 地址通知，异步调用 `iptables_manager.sh ensure_stats_online add_only`。该路径只补规则。普通采样保持 300 秒，无客户端时按活动证据放宽到 900 秒。退役地址结转、离线清理和重复项回收由完整维护处理。
+   - `src/dpid/devscan/stats.go` 的 `stats_binding` 区分地址绑定代次。`stats_families` 按 IPv4 下载、IPv4 上传、IPv6 下载、IPv6 上传保存累计字节，已包括退役地址结转。新旧绑定之间不能直接做差。复用读数要区分采样时间和发布时间。既有读数无法还原采样间隔内未被观察到的复位。
 4. **`hnc_launcher` + `fork_probe`（C 原生启动器）**：
    - 现有基准环境观察到 Go 的进程创建调用可能返回 `EPERM`。`./service.sh` 用 `hnc_launcher` 守护 `hnc_dpid`。C 启动器在 `run/dpid_guard.pid` 持有单实例锁，并登记 `run/dpid.child.pid`。只有取得 `run/dpid.lock` 的 dpid 实例发布 `run/dpid.pid`。停止时核验进程身份，等待子进程退出并回收。单独看到 PID 文件不足以证明服务存活。
 5. **`hotspotd` + `hnc_ipc` + `mdns_resolve`（硬件卸载控制与辅助解析）**：
@@ -125,18 +149,18 @@ HNC 使用 Go 1.27 实现控制与分析，C 和 eBPF 负责部分内核交互�
 
 ## 二、进程间契约与存储分层
 
-### 2.1 `CoreHub` 四舱壁防连坐隔离中枢
+### 2.1 `CoreHub` 任务队列与向量快照
 
-`daemon/hnc_httpd/core_hub_v6.go` 将控制面内部任务严格隔离在四个独立舱壁（Bulkhead）内，任一慢操作或外部异常绝不波及 WebUI 读取与其他子系统：
+`CoreHub` 创建四个有界队列。`GET /api/vector_sync` 返回的 `bulkheads` 用 `wired` 和 `coverage` 标明各队列是否接入生产任务及其覆盖范围。队列空闲只能说明当前没有积压。排查业务失败时还要看 `work_lanes` 中对应的执行记录。
 
-| 舱壁标识 | 内部组件 | 职责范围 | 超时与熔断护栏 |
-|---|---|---|---|
-| `dataplane` | `DataplaneBulkhead` | RTNetlink 队列调速、双栈防火墙规则批量提交、流控对账 | 单写者串行有界队列 + 单向固定锁序（严禁反向加锁死锁） + `recover()` 异常隔离 + 单调时钟心跳 |
-| `dpi_shm` | `DpiShmBulkhead` | 无锁读取 `run/shm_vector.bin` 共享内存与 `run/dpi_state.json` 回退缓存 | 页大小与头部强校验 + `SIGBUS` 保护 + 超期零报错回退 JSON |
-| `android_bridge` | `AndroidBridgeBulkhead` | 调用 `dumpsys`、`cmd` 等系统桥接查询 | `ExecIsolatedAndroidCmd` 强制 `Setpgid: true` 2s 硬超时向 `-pgid` 发送 `SIGKILL` 连根清理孙进程；连续 2 次超时触发 45s 半开熔断 |
-| `storage` | `StorageBulkhead` | 持久化配置读写、统计归档、备份导出与配置医生自检 | 互斥锁 + 同目录 `.tmp` `fsync + rename` 原子写 + 失败即删 `.tmp` + `/api/json_health` 完整缓冲输出防截断 |
+| 队列 | 工作范围 | 执行与回退 |
+|---|---|---|
+| `dataplane` | 异步提交 clsact 同步、IPv6 同步派发和应用限速脏标记等副作用 | 队列已满、熔断或没有匹配的活动实例时，由调用方同步执行。检查 `dataplane_side_effects` 的拒收和执行结果。原生写入和脚本调用另见 `dataplane_actor` 与 `shell_exec` |
+| `dpi_shm` | 读取 DPI 共享内存向量 | 校验共享帧。读取失败时检查 JSON 回退状态和原因 |
+| `android_bridge` | 已接入的 Android 桥接命令，如无线评估的 `dumpsys` 查询 | 默认超时 2 秒，调用者可指定超时。连续超时触发熔断后退避 45 秒 |
+| `storage` | 预留队列，`wired=false` | `rulesStore.Mutate` 先取进程内互斥锁，再取跨进程 JSON 锁，在锁内读取最新规则并写回。检查 `work_lanes.rules_store` 的 `submitted`、`completed`、`failed` 和 `last_result` 判断这条写入路径的状态 |
 
-前端主轮询端点 `GET /api/vector_sync` 直接通过 `atomic.Pointer[WorldSnapshot]` 无锁读取后台协程预编码的最新快照（耗时 `<50ns`），请求路径零互斥锁等待、零磁盘 I/O、零子进程派生。
+启动时先构建快照，再开放监听。`CoreHub.Snapshot()` 通过 `atomic.Pointer[WorldSnapshot]` 无锁读取指针。`GET /api/vector_sync` 的处理函数通常直接返回预编码的 JSON。刷新循环未运行或暂停且快照已过期时，请求可触发一次后台刷新。快照为空时才同步补建，预编码内容缺失时现场编码。完整请求还经过访问控制、鉴权和日志中间件。日志文件可用时会写入 `logs/httpd.log`，这不代表每次请求都会触发物理落盘。指针读取的成本不能代表完整请求的延迟。
 
 ### 2.2 `m4_owner.go` 单一写盘契约与内存合并层
 
@@ -145,17 +169,17 @@ HNC 使用 Go 1.27 实现控制与分析，C 和 eBPF 负责部分内核交互�
 有可信的活动记录、WebUI 活跃且有在线客户端时，看门狗在原循环内检查当前地址归属。邻居长时间不变也会按至少五秒的间隔补采两族计数。读错保留上次可信数据并等待下一次机会。相同内容不重写，补采不推进设备最后在线时间。HTTP 速率循环对有效样本做差，首个样本只建基线。前台两份新鲜设备表以发布时间差换算速率，消除两秒读取一次造成的四秒、六秒交替。时间无效、重复、回退或校时时改用单调时钟。手动刷新仍走原有回执路径。
 
 - **唯一写盘者**：`/data/local/hnc/data/devices.json` 在运行期仅允许由 `hnc_watchdog` 内的 `m4_owner.go` 写入（扁平小写 MAC 到包含 `ip`、`mac`、`hostname`、`hostname_src`、`iface`、`status`、`last_seen` 和可选计数的对象映射）。主动刷新通过写入 `run/devices.refresh` 随机凭据并等待 `run/devices.refresh.ack` 回执完成握手。
-- 设备计数按地址归属合并。取数失败、同一地址存在归属冲突或双栈只读到部分计数时，不能把缺口视为计数器归零。没有可信值时成对省略 `rx_bytes` 和 `tx_bytes`。展示速率与配额分别维护基线，前者跨接口或长时间中断后先重新采样，后者保留可信累计。
+- 设备计数按地址归属合并。取数失败、同一地址存在归属冲突或双栈只读到部分计数时，不能把缺口视为计数器归零。没有可信值时成对省略 `rx_bytes` 和 `tx_bytes`。五秒间隔内重发邻居信息时，复用的计数带有原采样时间 `stats_at_ms`（Unix 毫秒），配额按该时间确定所属周期，前台速率按实际采样间隔换算。看门狗读取失败后若仍有同一归属的完整累计值，会附带 `stats_cached: true`。HTTP 服务保留该值供展示，速率和配额等到下一次实测才更新差分基线。展示速率与配额分别维护基线，前者跨接口或长时间中断后先重新采样，后者保留可信累计。
 - **只读应急合并**：`hnc_httpd` 绝不回写 `data/devices.json`。当 `ACTIVE` 态下文件超期或刷新回执超时时，`hnc_httpd` 以 2 秒冷却周期从内核 Netlink 邻居表只读提取在线条目，在内存深拷贝中叠加 `data/rules.json`、`data/device_names.json` 与实时速率后返回前端。
 
-### 2.3 `run/shm_vector.bin` 16KB 双槽无锁共享内存契约（`SchemaVersion = 3`）
+### 2.3 `run/shm_vector.bin` 16KB 双槽无锁共享内存契约（`SchemaVersion = 4`）
 
 `src/dpid/shm` 与 `daemon/hnc_httpd` 通过 `/data/local/hnc/run/shm_vector.bin` 交换快照。写端检查路径与映射身份，读端核对帧格式、序列与新鲜度。失效后重新打开，缺少有效来源时报告不可用。
 
 1. **固定 16384B 页对齐双槽布局**：总大小严格锁定 `16384` 字节（匹配 Android 15/16 `16KB` 内存页），划分为 `[0..64)` 顶层控制头、`[64..8224)` Latch Slot 0 与 `[8224..16384)` Latch Slot 1，采用 `seqcount_latch` 奇偶序列号双缓冲机制。
-2. **头部强校验与双域流正交拆分（`SchemaVersion = 3`）**：顶层控制头包含固定魔数 `Magic=HNCVSHM1`、结构版本号 `SchemaVersion=3`、精确载荷尺寸 `PayloadSize`、`CLOCK_BOOTTIME` 跨休眠单调时钟戳以及序列号前后屏障（含 RMW 读屏障校验），彻底拦截半写帧与脏读。每个双槽 `64B` 槽头末尾偏移 `slot[60:64]` 新增 `uint32` `HostFlows` 字段，将热点下游终端转发流（`hotspot_flows`）与宿主手机本机流（`host_flows`）在物理采集与共享内存层彻底正交拆分，消除手机自身后台连接混入热点活跃连接数导致的虚高。
+2. **帧头和槽内会话**。读端核对 `Magic=HNCVSHM1`、`SchemaVersion=4`、字节序和尺寸，再校验槽序号与 `CLOCK_BOOTTIME` 新鲜度。槽内 `[60,64)` 为独立的本机连接数 `HostFlows`。设备区最多 126 行，每行 64 字节。原保留区 `[8128,8136)` 写小端热点会话号，`[8136,8152)` 写 16 字节接口名，最后 8 字节仍为槽尾序号。主槽和备用槽各自携带会话，无需根据墙钟时间推算归属。
 3. **32 位 ARMv7** 共享帧内的 64 位字段按 8 字节对齐。发布与读取使用原子操作和固定偏移，跨编译的测试包检查类型和布局。实际原子访问与 16 KiB 页兼容性仍须在对应设备上验证。
-4. **兼容读取** 新旧进程间头部、载荷尺寸或时间窗不一致时，不解释旧帧。支持 JSON 回退的接口核对 `run/dpi_state.json` 的可用性与时间戳。不能用过期速率充当实时数据。
+4. **兼容读取**。v1 至 v3 帧不能证明热点会话，v4 读端拒绝这些旧帧。写端按当前布局重新初始化。帧有效但热点已换代或接口已切换时，丢弃原热点设备和连接数，保留独立有效的本机连接数。支持 JSON 回退的接口还需验证 `run/dpi_state.json` 的会话、接口与新鲜度。来源不足时报告不可用。
 
 ### 2.4 HTTP 后台恢复与静态资源
 
@@ -309,12 +333,12 @@ JSON 文件经路径、类型、大小检查和限长读取后，按 SHA-256 摘
 6. 应用日表按本地日期保存，流量与活跃时长各自判断小时键。旧表的单个补零键仍可续记，同一表有多个指向同一小时的键时保留原件并报错。重启后读取已保存时长。若记录或别名不可确认，仅对同日、同一设备和应用已有执行证据的目标保留限制，界面继续显示待核实。跨日保存失败时仅暂存上一份未提交快照供重试。
 
 7. `tzlocal.CivilDate` 只用于生成日期标签，`DayStart` 和 `DateStart` 取得本地日期实际开始时刻。当地午夜可能被跳过或重复。历史按时间戳筛选，连续 24 小时与一个自然日分别计算。旧账总量高于可拆分的来源时，接口以 `split_unavailable` 说明方向缺失。
-8. `data/clock_hwm` 记录可信时间的高水位。墙钟允许范围为 1735689600 至 2145916800（UTC 秒），允许回拨 600 秒。看门狗只读，HTTP 服务与 `./bin/hnc_clock.sh` 使用同一数据目录的非阻塞独占锁。正常每 300 秒至多推进一次，写入后核对结果。脚本缺少锁工具时保留高水位，由 HTTP 负责推进。无法读取、链接、非普通文件或超过 64 字节的记录暂停依赖它的记账。
+8. `data/clock_hwm` 记录可信时间的高水位。墙钟允许范围为 1735689600 至 2145916800（UTC 秒），允许回拨 600 秒。看门狗只读，HTTP 服务与 `./bin/hnc_clock.sh` 使用同一数据目录的非阻塞独占锁。跨过本地日界后，首次确认时间可信即尝试写入高水位。同一日内按 300 秒间隔推进，写入后核对结果。脚本缺少锁工具时保留高水位，由 HTTP 负责推进。无法读取、链接、非普通文件或超过 64 字节的记录暂停依赖它的记账。
 9. 仅格式损坏的普通短文件或确实落后水位时，HTTP 服务在确认系统自动对时且开机已满 10 分钟后尝试重置。未能确认自动对时时，要在同一进程持续观察同一份异常水位满 6 小时。越界墙钟不得用于重置。读回成功才报告恢复。任务失败后保留证据，`run/clock_state.json` 分列可信状态、可读性和待写状态。
 10. 长期离线规则清理沿用六小时维护周期。主循环只在热点活动时启动一个可取消任务，不等待清理脚本，也不借用后台任务更新主循环心跳。脚本退出成功、热点状态未变且日期标记读回成功后，当天才停止重复执行。锁忙、暂时失败及超时按 5 分钟、30 分钟延后再试，仍失败则等下个维护周期。配置或依赖错误直接等下个维护周期。
 11. `/api/dpi_state`、聚合接口与自检共用采集证据判定。启动能力、当前采集和硬件转发风险分别显示。短期转发提示按启动标识、接口代次和剩余采样寿命判断，重新读取不会刷新采样时刻。详见 [统计与应用接口](docs/API.md#4-统计)。
 12. AF_PACKET 过滤器截短载荷时，解析边界以实际捕获长度为准，样本计量使用校验后的 IP 长度。推断事件可贡献次数和字节，高置信度至少需要 5 次已验证命中。DPI 仍受采集范围和卸载影响。
-13. DPI 写入连续失败时保留首个失败批次，按原采样时间追加后续增量。重试队列以 8192 行为界，首批超出时仍整批保留。按 UTC 文件依次提交，成功的前缀不再重写。缓存耗尽后不能精确分时，进程退出会丢失未提交的内存样本。缺少双向计数的历史行不能证明零用量，单向省略零值的旧记录仍可用。
+13. DPI 写入连续失败时保留首个失败批次，按原采样时间追加后续增量。重试队列以 8192 行为界，首批超出时仍整批保留。按 UTC 文件依次提交，成功的前缀不再重写。单份 `stats.pending` 上限 10 MiB，跨页时先处理已发布的整行。缓存耗尽后不能精确分时，进程退出会丢失尚未持久化的内存样本。缺少双向计数的历史行不能证明零用量，单向省略零值的旧记录仍可用。
 14. 计量时区以进程载入的本地时区为准。日和月同时记录日期标签与实际起点，换区后不能把旧窗口的全部累计当作新用量。跨日回拨先核对时钟高水位。已采用的结算配置损坏、历史记录缺失计数或设备时间异常时，不能据此清空原有账本或解除已确认的超额限制。
 
 ### 离线证据与清理边界
@@ -379,7 +403,7 @@ JSON 文件经路径、类型、大小检查和限长读取后，按 SHA-256 摘
 │   ├── stats/                          # 跨日/跨月 SIM 与设备流量账单 (硬上限轮转)
 │   └── self_studio/                    # 本机真值自训练样本与中间集 (硬上限轮转)
 ├── run/                                # 32MB tmpfs 瞬态内存盘 (重启清空, 禁放历史累积大文件)
-│   ├── shm_vector.bin                  # 16384B seqcount_latch 双槽共享内存 (v3, 含 HostFlows 双域流拆分)
+│   ├── shm_vector.bin                  # 16384B seqcount_latch 双槽共享内存 (v4, 含会话、接口及 HostFlows)
 │   ├── dpi_state.json                  # DPI 实时快照与共享内存回退源
 │   ├── httpd.pid / dpid.pid / dpid.child.pid / watchdog.pid / hotspotd.pid / dpid_guard.pid
 │   ├── hotspotd.sock                   # hotspotd 本地 UNIX 控制套接字 (0600)
@@ -392,8 +416,9 @@ JSON 文件经路径、类型、大小检查和限长读取后，按 SHA-256 摘
 
 每次代码、规则或文档变更进入 `.github/workflows/build.yml` 时，均须通过全套自动化门禁：
 
-1. **标签强一致、静态语法与老坑门禁**：Tag 推送或手动发版强制校验标签与 `module.prop` 的 `version` 完全一致；全仓 Shell 脚本 `sh -n`、前端独立脚本与 HTML 内联 `<script>` `node --check`、`sh ./bin/version_consistency_check.sh`、`sh ./bin/pitfall_lint.sh`、`sh ./bin/ci_preflight.sh`（含全仓零 Emoji Unicode 扫描与 `arm64` ELF `16KB` 页对齐校验）。
-2. **双架构编译与结构体/数组步长对齐测试**：`daemon/hnc_httpd` 与 `src/dpid` 的 `go vet ./...`、`go test ./...`、32 位 `GOOS=android GOARCH=arm GOARM=7` 编译与 64 位原子字段（含结构体切片/数组步长 `sizeof % 8 == 0`）对齐测试，以及 `sh ./test/run_all.sh` 全套单元测试。
+1. **版本与语法**。标签推送或手动发版时校验标签与 `module.prop` 的 `version` 一致。Shell 语法检查跳过 `.github` 和以 `third_party` 开头的目录。Android 脚本用 `sh -n` 检查，指定的宿主 Bash 脚本用 `bash -n` 检查。前端脚本和 HTML 内联脚本用 `node --check` 检查。另执行 `sh ./bin/version_consistency_check.sh`、`sh ./bin/pitfall_lint.sh` 和 `sh ./bin/ci_preflight.sh`，检查源码与文档中的 Emoji 和现有 ARM64 ELF 文件的 16 KiB 页对齐。
+2. **测试与交叉编译**。宿主运行 `daemon/hnc_httpd` 与 `src/dpid` 的 `go vet ./...` 和 `go test ./...`。在独立的网络和进程命名空间中运行 `sh ./test/run_all.sh`、Python 事务测试和 WebUI 与 Go 联动测试。页面动作和路径分别对照 Go 动作分派和实际路由表。
+   `bash ./tools/check_armv7_tests.sh` 对两个模块执行 Linux ARMv7 与 Android ARMv7 的 `go vet`。它在 Android 目标下枚举含测试的包，逐包交叉编译，核对 32 位 ARM ELF 和包名清单。宿主不执行这些目标程序。
 3. **双架构全组件现编与成品包纯净度核验**：每次 CI 从源码全新编译 `arm64-v8a` 与 `armeabi-v7a` 全套 6 大核心组件及全部辅助二进制/DEX，打包前执行 `sh ./bin/inject_version_to_docs.sh` 注入版本占位符并用 `HNC_RELEASE_CHECK=1 sh ./bin/version_consistency_check.sh` 复核，在打包前以默认 HTTP 首屏 700 KB 为门槛压缩经典脚本，最后对双架构刷机包分别运行 `sh ./bin/artifact_sanity_check.sh` 强制校验全套编译产物齐全、字节级路由标记、架构纯净度并拦截 `fake_api.js` / `tools/` 混入刷机包。
 
 源码另附[离线链路验收](tools/netns/README.md)。它在独立网络、用户、挂载和进程空间中启动 Linux 版实际进程，使用真实邻居与内核队列。运行记录与 Android 双架构构建、真机安装和无线性能分别判定。

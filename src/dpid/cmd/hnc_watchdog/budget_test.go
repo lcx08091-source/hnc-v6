@@ -179,7 +179,7 @@ func withNativeUnknown(t *testing.T) {
 	oldMirred, oldTargets := nlIngressMirredFn, iptTargetsPath
 	oldUnknown := nativeUnknownTotal
 	natRunDir, natDataDir = t.TempDir(), t.TempDir()
-	ifaceHintReadFn = func() (string, string, bool) { return "", "", false }
+	ifaceHintReadFn = func() (string, string, int, bool) { return "", "", 0, false }
 	netInterfaceByNameFn = func(string) (*net.Interface, error) { return nil, os.ErrNotExist }
 	netIfAddrsFn = func(*net.Interface) ([]net.Addr, error) { return nil, os.ErrNotExist }
 	nlQdiscListFn = func(int) ([]nlroute.Qdisc, error) { return nil, os.ErrNotExist }
@@ -210,7 +210,7 @@ func withNativeHealthy(t *testing.T) {
 	t.Cleanup(func() {
 		nlIngressMirredFn, iptTargetsPath = oldMirred, oldTargets
 	})
-	ifaceHintReadFn = func() (string, string, bool) { return "wlan2", "", true }
+	ifaceHintReadFn = func() (string, string, int, bool) { return "wlan2", "", 0, true }
 	netInterfaceByNameFn = func(name string) (*net.Interface, error) {
 		return &net.Interface{Name: name, Index: 5, Flags: net.FlagUp}, nil
 	}
@@ -223,7 +223,7 @@ func withNativeHealthy(t *testing.T) {
 	}
 	execCommandFn = func(name string, args ...string) (string, int, error) {
 		if len(args) > 1 && args[0] == "filter" {
-			return "filter parent ffff: protocol all action mirred egress redirect dev ifb0", 0, nil
+			return "filter parent ffff: protocol all pref 2 matchall action mirred egress redirect dev ifb0", 0, nil
 		}
 		return "-A HNC_RESTORE -j CONNMARK --restore-mark\n", 0, nil
 	}
@@ -429,11 +429,11 @@ const budgetNativeShTotal = 25 // capability_probe 1 + prune_dup 6 + iface_detec
 // natHintFresh 内读得到 iface, 之后过期。
 func withDetectFreshness(rec *actionRec, iface string) {
 	var last time.Time
-	ifaceHintReadFn = func() (string, string, bool) {
+	ifaceHintReadFn = func() (string, string, int, bool) {
 		if !last.IsZero() && nowFn().Sub(last) < natHintFresh {
-			return iface, "", true
+			return iface, "", 0, true
 		}
-		return "", "", false
+		return "", "", 0, false
 	}
 	ifaceDetectFn = func() bool {
 		rec.counts["iface_detect"]++

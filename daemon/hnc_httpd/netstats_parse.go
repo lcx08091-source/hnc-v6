@@ -29,10 +29,16 @@ package main
 
 import (
 	"bufio"
+	"cmp"
+	"fmt"
 	"io"
+	"math"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
+
+	"hnc.io/dpid/bytestats"
 )
 
 // nsIdent NetworkIdentity 的一个成员
@@ -44,15 +50,12 @@ type nsIdent struct {
 	Roaming    bool
 }
 
-type nsBucket struct {
-	St     int64 // 秒
-	Rx, Tx uint64
-}
+type nsBucket = bytestats.NetstatsBucket
 
 // nsKey 一条 ident+uid+set+tag 及其历史桶
 type nsKey struct {
 	Section   string // dev / xt / uid / uidtag
-	Full      bool   // 本段是 Complete history(否则 History since boot)
+	History   bytestats.NetstatsHistory
 	Idents    []nsIdent
 	UID       int
 	Set       string
@@ -61,18 +64,31 @@ type nsKey struct {
 	Buckets   []nsBucket
 }
 
-// Primary 第一个 ident(NetworkIdentitySet 实际上几乎总是单个)
+// NetworkIdentitySet 共用一份计数，只有成员一致的字段才能用于归属。
 func (k *nsKey) Primary() nsIdent {
 	if len(k.Idents) == 0 {
 		return nsIdent{SubID: -1, Metered: -1}
 	}
-	return k.Idents[0]
+	id := k.Idents[0]
+	for _, other := range k.Idents[1:] {
+		if id.Type != other.Type {
+			id.Type = ""
+		}
+		if id.SubID != other.SubID || id.Subscriber != other.Subscriber || id.Metered != other.Metered {
+			id.SubID, id.Subscriber = -1, ""
+		}
+		if id.Metered != other.Metered {
+			id.Metered = -1
+		}
+	}
+	return id
 }
 
 type nsDump struct {
 	Keys     []*nsKey
 	Sections map[string]bool // 出现过的段(dev/xt/uid/uidtag)
 	FullSec  map[string]bool // 段是 Complete history
+	BootSec  map[string]bool // 段出现过 History since boot
 	Lines    int
 }
 
@@ -82,17 +98,14 @@ const (
 )
 
 var (
-	nsKeyRE     = regexp.MustCompile(`^ident=\[(.*)\]\s+uid=(-?\d+)\s+set=(\S+)\s+tag=(\S+)`)
+	nsQuotedRE  = regexp.MustCompile(`"(?:[^"\\]|\\.)*(?:"|$)`)
 	nsIdentRE   = regexp.MustCompile(`\{[^{}]*\}`)
 	nsTypeRE    = regexp.MustCompile(`(?:^|\{|,\s*)type=([A-Za-z0-9_]+)`)
 	nsSubscrRE  = regexp.MustCompile(`subscriberId=([^,}\s]+)`)
-	nsSubIDRE   = regexp.MustCompile(`(?:^|\{|,\s*)subId=(-?\d+)`)
+	nsSubIDRE   = regexp.MustCompile(`(?:^|\{|,\s*)subId=([^,}\s]*)`)
 	nsMeteredRE = regexp.MustCompile(`(?:^|\{|,\s*)metered=(true|false)`)
 	nsRoamingRE = regexp.MustCompile(`(?:^|\{|,\s*)roaming=(true|false)`)
-	nsBucketRE  = regexp.MustCompile(`NetworkStatsHistory:\s*bucketDuration=(\d+)`)
-	nsRbRE      = regexp.MustCompile(`\brb=(\d+)`)
-	nsTbRE      = regexp.MustCompile(`\btb=(\d+)`)
-	nsStRE      = regexp.MustCompile(`^st=(\d+)`)
+	nsBucketRE  = regexp.MustCompile(`^NetworkStatsHistory:\s*bucketDuration=(\d+)(?:\s|$)`)
 )
 
 // nsTypeName 数字 type → 名字(ConnectivityManager.TYPE_*)
@@ -116,22 +129,8 @@ func nsTypeName(s string) string {
 	return u
 }
 
-func nsParseIdent(seg string) nsIdent {
+func nsParseIdent(clean string) nsIdent {
 	id := nsIdent{SubID: -1, Metered: -1}
-	// wifiNetworkKey="..." 里的内容可能伪造出 type=/subId=, 先去掉引号内文本
-	clean := seg
-	for {
-		i := strings.IndexByte(clean, '"')
-		if i < 0 {
-			break
-		}
-		j := strings.IndexByte(clean[i+1:], '"')
-		if j < 0 {
-			clean = clean[:i]
-			break
-		}
-		clean = clean[:i] + clean[i+1+j+1:]
-	}
 	if m := nsTypeRE.FindStringSubmatch(clean); m != nil {
 		id.Type = nsTypeName(m[1])
 	}
@@ -141,9 +140,12 @@ func nsParseIdent(seg string) nsIdent {
 			id.Subscriber = v
 		}
 	}
-	if m := nsSubIDRE.FindStringSubmatch(clean); m != nil {
-		if n, err := strconv.Atoi(m[1]); err == nil {
-			id.SubID = n
+	if fields := nsSubIDRE.FindAllStringSubmatch(clean, 2); len(fields) > 0 {
+		n, err := strconv.ParseInt(fields[0][1], 10, 32)
+		if len(fields) != 1 || err != nil || n < -1 || n == 0 || n == math.MaxInt32 {
+			id.Subscriber = ""
+		} else {
+			id.SubID = int(n)
 		}
 	}
 	if m := nsMeteredRE.FindStringSubmatch(clean); m != nil {
@@ -160,6 +162,10 @@ func nsParseIdent(seg string) nsIdent {
 }
 
 func nsParseIdentSet(s string) []nsIdent {
+	// SSID 可以含逗号、花括号和转义引号，须在切分身份集合前跳过引号内的文本。
+	if strings.Contains(s, `"`) {
+		s = nsQuotedRE.ReplaceAllString(s, "")
+	}
 	segs := nsIdentRE.FindAllString(s, -1)
 	if len(segs) == 0 && strings.TrimSpace(s) != "" {
 		segs = []string{s}
@@ -171,33 +177,21 @@ func nsParseIdentSet(s string) []nsIdent {
 	return out
 }
 
-// nsSectionOf 段标题 → 段名; ok=false 表示不是段标题
-func nsSectionOf(trimmed string) (string, bool) {
-	if !strings.HasSuffix(trimmed, ":") {
-		return "", false
-	}
-	h := strings.ToLower(strings.TrimSuffix(trimmed, ":"))
-	switch h {
-	case "dev stats":
-		return "dev", true
-	case "xt stats":
-		return "xt", true
-	case "uid stats":
-		return "uid", true
-	case "uid tag stats", "uidtag stats":
-		return "uidtag", true
-	}
-	return "", false
-}
-
 // parseNetstatsDump 流式解析。keep(section, uid) 返回 false 的 key 不保留桶(省内存)。
 func parseNetstatsDump(r io.Reader, keep func(section string, uid int) bool) (*nsDump, error) {
-	d := &nsDump{Sections: map[string]bool{}, FullSec: map[string]bool{}}
+	d := &nsDump{Sections: map[string]bool{}, FullSec: map[string]bool{}, BootSec: map[string]bool{}}
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
 	section := ""
-	full := false
+	var history bytestats.NetstatsHistory
 	var cur *nsKey
+	type historyKey struct {
+		section string
+		title   bytestats.NetstatsHistory
+		key     bytestats.NetstatsKey
+	}
+	seen := map[historyKey]*nsKey{}
+	sectionBytes := map[string]uint64{}
 	for sc.Scan() {
 		d.Lines++
 		raw := sc.Text()
@@ -205,69 +199,80 @@ func parseNetstatsDump(r io.Reader, keep func(section string, uid int) bool) (*n
 		if line == "" {
 			continue
 		}
-		if sec, ok := nsSectionOf(line); ok {
-			section, full, cur = sec, false, nil
-			d.Sections[sec] = true
-			continue
-		}
-		// 第 0 列的其他 "Xxx:" 标题(Active interfaces: / Stats Providers: ...)结束当前段
-		if raw[0] != ' ' && raw[0] != '\t' && strings.HasSuffix(line, ":") &&
-			line != "Complete history:" && line != "History since boot:" {
-			section, cur = "", nil
-			continue
+		if strings.HasSuffix(line, ":") {
+			sec, title := bytestats.ParseNetstatsHeader(line, false)
+			switch {
+			case sec != "":
+				section, history, cur = sec, bytestats.HistoryUnspecified, nil
+				d.Sections[sec] = true
+				continue
+			case title != bytestats.HistoryUnspecified && section != "":
+				history, cur = title, nil
+				if title == bytestats.HistoryComplete {
+					d.FullSec[section] = true
+				} else {
+					d.BootSec[section] = true
+				}
+				continue
+			case raw[0] != ' ' && raw[0] != '\t':
+				// 第 0 列的其他标题（Active interfaces、Stats Providers 等）结束当前段。
+				section, cur = "", nil
+				continue
+			}
 		}
 		if section == "" {
 			continue
 		}
 		switch {
-		case line == "Complete history:":
-			full = true
-			d.FullSec[section] = true
-			cur = nil
-		case line == "History since boot:":
-			full = false
-			cur = nil
 		case strings.HasPrefix(line, "ident="):
 			cur = nil
-			m := nsKeyRE.FindStringSubmatch(line)
-			if m == nil {
+			key, ok := bytestats.ParseNetstatsKey(line)
+			if !ok || keep != nil && !keep(section, key.UID) {
 				continue
 			}
-			uid, err := strconv.Atoi(m[2])
-			if err != nil {
+			hk := historyKey{section, history, key}
+			if cur = seen[hk]; cur != nil {
 				continue
 			}
-			if keep != nil && !keep(section, uid) {
-				continue
+			cur = &nsKey{Section: section, History: history, Idents: nsParseIdentSet(key.Ident),
+				UID: key.UID, Set: key.Set, Tag: key.Tag}
+			if key.UID == nsUIDAll && (section == "xt" || section == "dev") {
+				seen[hk] = cur
 			}
-			cur = &nsKey{Section: section, Full: full, Idents: nsParseIdentSet(m[1]),
-				UID: uid, Set: m[3], Tag: m[4]}
 			d.Keys = append(d.Keys, cur)
 		case cur != nil && strings.HasPrefix(line, "NetworkStatsHistory:"):
-			if m := nsBucketRE.FindStringSubmatch(line); m != nil {
-				cur.BucketSec, _ = strconv.ParseInt(m[1], 10, 64)
-			}
-		case cur != nil && strings.HasPrefix(line, "st="):
-			m := nsStRE.FindStringSubmatch(line)
+			m := nsBucketRE.FindStringSubmatch(line)
 			if m == nil {
-				continue
+				return nil, fmt.Errorf("系统统计第 %d 行的计数桶时长无效", d.Lines)
 			}
-			st, err := strconv.ParseInt(m[1], 10, 64)
-			if err != nil {
-				continue
+			dur, err := strconv.ParseInt(m[1], 10, 64)
+			if err != nil || dur <= 0 || cur.BucketSec > 0 && cur.BucketSec != dur {
+				return nil, fmt.Errorf("系统统计第 %d 行的计数桶时长无效", d.Lines)
 			}
-			// 个别旧版本 st 是毫秒
-			if st > 100000000000 {
-				st /= 1000
+			cur.BucketSec = dur
+		case cur != nil && strings.HasPrefix(line, "st="):
+			b, ok := bytestats.ParseNetstatsBucket(line)
+			if !ok || cur.BucketSec <= 0 || b.St > math.MaxInt64-cur.BucketSec {
+				return nil, fmt.Errorf("系统统计第 %d 行的计数桶不完整", d.Lines)
 			}
-			b := nsBucket{St: st}
-			if x := nsRbRE.FindStringSubmatch(line); x != nil {
-				b.Rx, _ = strconv.ParseUint(x[1], 10, 64)
-			}
-			if x := nsTbRE.FindStringSubmatch(line); x != nil {
-				b.Tx, _ = strconv.ParseUint(x[1], 10, 64)
+			// 两个合法 long 或多条合法记录相加，也可能让最终流量溢出。
+			if n := b.Rx + b.Tx; n > math.MaxInt64-sectionBytes[section] {
+				return nil, fmt.Errorf("系统统计第 %d 行的累计字节数溢出", d.Lines)
+			} else {
+				sectionBytes[section] += n
 			}
 			cur.Buckets = append(cur.Buckets, b)
+		}
+	}
+	// 保留完整的原始身份和段名，避免合并同一订阅的不同网络。时间相同但数值
+	// 不同的两份记录无法确定先后，此时不得以系统值覆盖本机。
+	for _, k := range seen {
+		slices.SortFunc(k.Buckets, func(a, b nsBucket) int { return cmp.Compare(a.St, b.St) })
+		k.Buckets = slices.Compact(k.Buckets)
+		for i := 1; i < len(k.Buckets); i++ {
+			if k.Buckets[i-1].St+k.BucketSec > k.Buckets[i].St {
+				return nil, fmt.Errorf("系统统计包含重叠的计数桶")
+			}
 		}
 	}
 	return d, sc.Err()
@@ -276,6 +281,9 @@ func parseNetstatsDump(r io.Reader, keep func(section string, uid int) bool) (*n
 // nsCountable 求总量时要的 key: tag=0x0(非 tag 细分), set 不是 DBG_VPN_IN/OUT(调试重复计数)
 func nsCountable(k *nsKey) bool {
 	if k.Tag != "0x0" && k.Tag != "0" {
+		return false
+	}
+	if n, err := strconv.Atoi(k.Set); err == nil && n >= 1000 {
 		return false
 	}
 	return !strings.HasPrefix(strings.ToUpper(k.Set), "DBG_VPN")
@@ -331,13 +339,28 @@ func nsEarliest(keys []*nsKey) int64 {
 	return e
 }
 
+// 时间窗口优先完整段。开机段是它的子集，旧 ROM 可能只有无段头记录。
+func (d *nsDump) windowHistory(section string) bytestats.NetstatsHistory {
+	if d.FullSec[section] {
+		return bytestats.HistoryComplete
+	}
+	if d.BootSec[section] {
+		return bytestats.HistorySinceBoot
+	}
+	return bytestats.HistoryUnspecified
+}
+
 // nsSelect 挑某段里满足条件的可计 key
 func (d *nsDump) nsSelect(section string, uid int, typ string) []*nsKey {
 	var out []*nsKey
 	if d == nil {
 		return nil
 	}
+	history := d.windowHistory(section)
 	for _, k := range d.Keys {
+		if history != bytestats.HistoryUnspecified && k.History != history {
+			continue
+		}
 		if k.Section != section || k.UID != uid || !nsCountable(k) {
 			continue
 		}

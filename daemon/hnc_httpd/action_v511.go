@@ -378,10 +378,6 @@ func dpiRulesValidateURL(rawURL string) error {
 	return nil
 }
 
-func dpiRulesURLAllowed(u string) bool {
-	return dpiRulesValidateURL(u) == nil
-}
-
 func dpiRulesVersionMatches(curVer, remoteVer string) bool {
 	if remoteVer == "" {
 		return false
@@ -746,8 +742,15 @@ func (m *dpiMergeBool) UnmarshalJSON(data []byte) error {
 func (s *server) apiDPIRules(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet {
 		rc, out := runBinUnlimited(s.hncDir, "dpi_rules_import.sh", "--export")
-		if rc != 0 || !json.Valid([]byte(out)) {
+		if rc != 0 || len(out) > dpiRulesMaxJSONBytes || !json.Valid([]byte(out)) {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "export failed"})
+			return
+		}
+		if r.URL.Query().Get("download") == "1" {
+			setNoStore(w)
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.Header().Set("Content-Disposition", `attachment; filename="hnc-user-domains.json"`)
+			_, _ = io.WriteString(w, out)
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "rules": out, "source": "dpi_rules_import.sh --export"})
@@ -819,7 +822,7 @@ func (s *server) apiDPIRules(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "detail": lastLine(out)})
-	}, 2<<20)(w, r)
+	}, 6*dpiRulesMaxJSONBytes+64*1024)(w, r)
 }
 
 // ── 只读: 规则导出 / 运行状态 / 进程健康 ─────────────────────
@@ -1024,11 +1027,27 @@ func readWatchdogState(hncDir string, now time.Time) watchdogState {
 
 // ── 小工具 ────────────────────────────────────────────────────
 
-func lastLine(s string) string {
+func lastOutputLine(s string) string {
 	s = strings.TrimSpace(s)
 	if i := strings.LastIndexByte(s, '\n'); i >= 0 {
 		s = s[i+1:]
 	}
+	return s
+}
+
+// 脚本最后一行是机器回执。整份输出限长，不能把截短的前缀当作完整回执。
+const scriptJSONLimit = 4 << 10
+
+func decodeScriptJSON(out string, dst any) (string, bool) {
+	if len(out) > scriptJSONLimit {
+		return "", false
+	}
+	line := strings.TrimSpace(lastOutputLine(out))
+	return line, json.Unmarshal([]byte(line), dst) == nil
+}
+
+func lastLine(s string) string {
+	s = lastOutputLine(s)
 	if len(s) > 300 {
 		s = s[:300]
 	}

@@ -75,7 +75,7 @@ func TestFilterScopeReassertManualPreventsRelease(t *testing.T) {
 		const host = "swcdn.apple.com"
 		var result actionResp
 		if owner == ownerLeash {
-			result = s.changeUpdatePause(filterMAC, "domain", host, true)
+			result, _ = s.changeUpdatePause(filterMAC, "domain", host, true)
 		} else {
 			var batch leakFilterBatch
 			result = batch.apply(s, "block", "domain", host, "", "owned-id", []string{filterMAC})
@@ -87,7 +87,7 @@ func TestFilterScopeReassertManualPreventsRelease(t *testing.T) {
 			t.Fatal(r)
 		}
 		if owner == ownerLeash {
-			result = s.changeUpdatePause(filterMAC, "domain", host, false)
+			result, _ = s.changeUpdatePause(filterMAC, "domain", host, false)
 		} else {
 			var batch leakFilterBatch
 			result = batch.apply(s, "undo", "domain", host, "", "owned-id", []string{filterMAC})

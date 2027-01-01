@@ -13,14 +13,22 @@ if ! command -v test_start >/dev/null 2>&1; then
 fi
 
 . "$HNC_REPO_ROOT/test/helpers/artifact_manifest.sh"
+. "$HNC_REPO_ROOT/test/fixtures/runtime_manifest.sh"
+_CPAG_NATIVE="bin/hnc_dpid bin/hnc_watchdog bin/hnc_launcher bin/fork_probe
+    bin/hotspotd bin/hnc_ipc bin/mdns_resolve bin/hnc_clsact_ctl bin/hnc_tc_ingress daemon/hnc_httpd/hnc_httpd"
 
 make_repo_fixture() {
     root="$1"
     mkdir -p "$root/bin" "$root/webroot" "$root/daemon/hnc_httpd" "$root/data" "$root/test/unit" 2>/dev/null
     cat > "$root/module.prop" <<'PROP'
+id=hotspot_net_ctl
 version=v5.1.0-rc1-hotfix20.9
 versionCode=509209
+updateJson=https://raw.githubusercontent.com/lcx08091-source/hnc-v6/main/update.json
 PROP
+    echo arm64-v8a > "$root/bin/hnc_pkg_abi"
+    echo '{"version":"v5.1.0-rc1-hotfix20.9","versionCode":509209}' > "$root/update-dev.json"
+    echo '{"version":"v5.0.0","versionCode":500000}' > "$root/update.json"
     : > "$root/daemon/hnc_httpd/hnc_httpd"
     chmod 755 "$root/daemon/hnc_httpd/hnc_httpd"
     for f in json_guard.sh json_set.sh json_doctor.sh json_diag_bundle.sh json_set_batch.sh tc_manager.sh watchdog.sh; do
@@ -32,20 +40,20 @@ PROP
     echo 'exit 0' >> "$root/bin/json_regression_test.sh"
     chmod 755 "$root/bin/json_regression_test.sh"
     cp "$HNC_REPO_ROOT/bin/ci_preflight.sh" "$root/bin/ci_preflight.sh"
+    cp "$HNC_REPO_ROOT/bin/pitfall_lint.allow" "$root/bin/"
     chmod 755 "$root/bin/ci_preflight.sh"
     # 其余 bin/*.sh 用仓库真文件，WebUI 由下方清单完整复制。
     for f in "$HNC_REPO_ROOT"/bin/*.sh; do
         [ -f "$root/bin/$(basename "$f")" ] || { cp "$f" "$root/bin/"; chmod 755 "$root/bin/$(basename "$f")"; }
     done
     # 源码树里没有 CI 现编的 ARM 二进制: 写一个最小 AArch64 ELF 头(e_machine=0xB7)占位
-    for elf in bin/hnc_dpid bin/hnc_watchdog bin/hnc_launcher bin/fork_probe \
-               bin/hotspotd bin/hnc_ipc bin/mdns_resolve bin/hnc_clsact_ctl \
-               bin/hnc_tc_ingress daemon/hnc_httpd/hnc_httpd; do
+    for elf in $_CPAG_NATIVE; do
         mkdir -p "$(dirname "$root/$elf")"
         # 末尾带上 gate 用 strings 检查的名称/版本标记(dpid 名 + fixture 的 module 版本)
         { printf '\177ELF\002\001\001'; dd if=/dev/zero bs=1 count=11 2>/dev/null; printf '\267\000'; printf '\n%s\n%s\n' "hnc_dpid" "$(sed -n 's/^version=//p' "$root/module.prop")"; } > "$root/$elf"
         chmod 755 "$root/$elf"
     done
+    printf '\177ELF\002\001\001\000\000\000\000\000\000\000\000\000\001\000\367\000' > "$root/bin/hnc_clsact.o"
     printf 'dex\n035\0Lio/hnc/applabel/AppLabel;\0Lio/hnc/applabel/UsbTether;\0Lio/hnc/applabel/RadioSurvey;\0Lio/hnc/applabel/RadioPolicy;\0Lio/hnc/applabel/RadioCards;\0Lio/hnc/applabel/RadioRanges;\0' > "$root/bin/hnc_applabel.dex"
     chmod 644 "$root/bin/hnc_applabel.dex"
     # rc30.12.34 (TASK-B2): 补 sanity 必需文件. 来自 baseline 仓库 cp, 缺则占位.
@@ -70,7 +78,7 @@ PROP
 _zip_ok_artifact() {
     repo="$1"; zipfile="$2"
     # shellcheck disable=SC2086  # $_REQ_FILES 故意 word splitting 成多个 arg
-    (cd "$repo" && zip -q "$zipfile" module.prop $_REQ_FILES)
+    fixture_runtime_manifest "$repo" && (cd "$repo" && zip -qr "$zipfile" module.prop bin $_REQ_FILES)
 }
 
 _run_cpag_tests() {
@@ -94,6 +102,41 @@ _run_cpag_tests() {
     assert_eq "0" "$rc" "preflight should pass matching artifact" \
         && assert_contains "$out" "artifact version matches source" \
         && test_pass
+
+    test_start "验包拒绝生成清单后改动的网页和缺失的运行清单"
+    repo="$HNC_TEST_DIR/repo_manifest"
+    make_repo_fixture "$repo"
+    file="$HNC_TEST_DIR/stale.zip"
+    _zip_ok_artifact "$repo" "$file" || { test_fail "生成运行清单失败"; return 0; }
+    echo 'changed' >> "$repo/webroot/index.html"
+    (cd "$repo" && zip -q "$file" webroot/index.html) || { test_fail "更新网页失败"; return 0; }
+    stale=$(sh "$repo/bin/artifact_sanity_check.sh" "$file" 2>&1)
+    stale_rc=$?
+    zip -qd "$file" bin/hnc_runtime.manifest || { test_fail "删除测试清单失败"; return 0; }
+    missing=$(sh "$repo/bin/artifact_sanity_check.sh" "$file" 2>&1)
+    missing_rc=$?
+    assert_eq 1 "$stale_rc" "已改动的网页须被拒绝" &&
+        assert_contains "$stale" 'hnc_runtime.manifest' &&
+        assert_eq 1 "$missing_rc" "缺清单须被拒绝" &&
+        assert_contains "$missing" 'hnc_runtime.manifest' && test_pass
+
+    test_start "通用包按覆盖后架构核对运行清单，不能把清单当成二进制"
+    repo="$HNC_TEST_DIR/repo_overlay"
+    make_repo_fixture "$repo"
+    file="$HNC_TEST_DIR/overlay.zip"
+    mkdir -p "$repo/bin/armeabi-v7a"
+    for elf in $_CPAG_NATIVE; do
+        printf '\177ELF\001\001\001\000\000\000\000\000\000\000\000\000\003\000\050\000' > "$repo/bin/armeabi-v7a/${elf##*/}"
+    done
+    _zip_ok_artifact "$repo" "$file" || { test_fail "生成通用包失败"; return 0; }
+    sh "$repo/bin/artifact_sanity_check.sh" "$file" >/dev/null 2>&1
+    complete_rc=$?
+    zip -qd "$file" bin/armeabi-v7a/hnc_runtime.manifest || { test_fail "删除覆盖层清单失败"; return 0; }
+    missing=$(sh "$repo/bin/artifact_sanity_check.sh" "$file" 2>&1)
+    missing_rc=$?
+    assert_eq 0 "$complete_rc" "完整覆盖层须通过" &&
+        assert_eq 1 "$missing_rc" "缺覆盖层清单须被拒绝" &&
+        assert_contains "$missing" 'hnc_runtime.manifest' && test_pass
 
     test_start "artifact_sanity_check rejects missing WebUI styles, scripts and optical library license"
     repo="$HNC_TEST_DIR/repo_web"

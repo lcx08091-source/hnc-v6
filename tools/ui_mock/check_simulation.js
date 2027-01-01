@@ -13,6 +13,98 @@ const pageUrl = 'http://preview.invalid/hnc.html';
 const html = fs.readFileSync(file, 'utf8');
 assert.match(html, /tools\/ui_mock\/fake_api\.js/);
 assert.doesNotMatch(html, /window\.ksu\.exec\s*\(/);
+
+// 只模拟部分旧 WebView CSS 能力，保留产品自己的层叠、回退声明和 @supports 分支。
+async function checkLegacyLayout(page) {
+  await page.setViewportSize({width: 360, height: 648});
+  await page.evaluate(() => {
+    HNCMock.pause();
+    for (const sheet of document.querySelectorAll('head style')) {
+      sheet.textContent = sheet.textContent
+        .replace(/(?<![\w-])(inset|(?:-webkit-)?backdrop-filter)\s*:/g, 'unsupported-$1:')
+        .replace(/:(is|has|where)\(/g, ':unsupported-$1(')
+        .replace(/(?<![\w-])(min|max|clamp)\(/g, 'unsupported-$1(');
+    }
+    setStyle('default');
+    go('devices');
+    document.documentElement.style.webkitTextSizeAdjust = '150%';
+  });
+  await page.waitForSelector('html:not([data-style]) #p-devices.on .net-feedback .v6-dev-banner-r');
+  const {violations, textWidth} = await page.evaluate(() => {
+    const text = document.querySelector('.net-feedback .v6-dev-banner-l .txt');
+    const action = document.querySelector('.net-feedback .v6-dev-banner-r').getBoundingClientRect();
+    const range = document.createRange();
+    range.selectNodeContents(text);
+    const lines = [...range.getClientRects()].filter(r => r.width > 0);
+    const box = text.getBoundingClientRect();
+    const failures = [];
+    if (!lines.length || lines.some(r => r.left < box.left - 1 || r.right > box.right + 1 ||
+        r.top < box.top - 1 || r.bottom > box.bottom + 1)) failures.push('设备页带宽提示被裁切，宽度 ' + box.width);
+    if (lines.some(r => r.left < action.right && r.right > action.left &&
+        r.top < action.bottom && r.bottom > action.top)) failures.push('设备页带宽提示与隐私入口交叠');
+    return {violations: failures, textWidth: box.width};
+  });
+
+  // 用黑白两种底色模拟页面内容从导航下方滚过。栏外作为对照，测各标签中心区域的实际透底量。
+  const readings = {};
+  for (const skin of ['default', 'liquid']) {
+    if (skin === 'liquid') {
+      await page.evaluate(() => {
+        document.documentElement.style.webkitTextSizeAdjust = '100%';
+        setStyle('liquid');
+        go('vector');
+      });
+      await page.waitForSelector('html[data-glass="liquid"] #p-vector.on');
+    }
+    const probe = await page.evaluateHandle(() => {
+      const bar = document.querySelector('#tabbar');
+      const layer = document.createElement('div');
+      layer.style.cssText = 'position:fixed;inset:0;pointer-events:none';
+      layer.style.zIndex = Number(getComputedStyle(bar).zIndex) - 1;
+      bar.before(layer);
+      return layer;
+    });
+    const frames = [];
+    for (const color of ['black', 'white']) {
+      await probe.evaluate((el, color) => { el.style.background = color; }, color);
+      frames.push((await page.screenshot({scale: 'css'})).toString('base64'));
+    }
+    await probe.evaluate(el => el.remove());
+    const delta = await page.evaluate(async frames => {
+      const [a, b] = await Promise.all(frames.map(async data => {
+        const image = new Image();
+        image.src = 'data:image/png;base64,' + data;
+        await image.decode();
+        const canvas = document.createElement('canvas');
+        canvas.width = innerWidth;
+        canvas.height = innerHeight;
+        const ctx = canvas.getContext('2d');
+        ctx.drawImage(image, 0, 0);
+        return ctx.getImageData(0, 0, innerWidth, innerHeight).data;
+      }));
+      const diff = (x, y) => Math.abs(a[4 * (y * innerWidth + x)] - b[4 * (y * innerWidth + x)]);
+      const tabs = [...document.querySelectorAll('#tabs [data-tab]')].map(tab => {
+        const box = tab.getBoundingClientRect();
+        let sum = 0, count = 0;
+        for (let y = Math.ceil(box.top + box.height * .15); y < box.bottom - box.height * .15; y++)
+          for (let x = Math.ceil(box.left + box.width * .25); x < box.right - box.width * .25; x++) {
+            sum += diff(x, y);
+            count++;
+          }
+        return Math.round(sum / count);
+      });
+      const top = document.querySelector('#tabbar').getBoundingClientRect().top;
+      return {control: diff(Math.floor(innerWidth / 2), Math.floor(top) - 12), tabs};
+    }, frames);
+    assert.ok(delta.control >= 240 && delta.tabs.length === 5, '底栏背景对照无效');
+    readings[skin] = delta;
+    // 失去模糊后，各标签下方至少隔掉八成底色反差。
+    if (!delta.tabs.every(v => v <= delta.control * .2)) violations.push(skin + ' 底栏透出下层内容 ' + delta.tabs);
+  }
+  assert.deepEqual(violations, []);
+  console.log('PASS 旧版 WebView 样式回退、放大文字和导航遮挡', JSON.stringify({textWidth, readings}));
+}
+
 async function run() {
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH || undefined });
   try {
@@ -195,6 +287,7 @@ async function run() {
     const frame = sandbox.frames()[1];
     await frame.waitForFunction(() => window.S?.booted && S.connected && S.devLoaded);
     assert.equal(await frame.evaluate(() => S.devices.length), report.total);
+    await checkLegacyLayout(page);
     assert.deepEqual(errors, []);
     console.log('PASS 离线隔离、暂停恢复、动态上下线、限速、弱网、配额、分类、总量一致与重置', JSON.stringify(report));
   } finally {

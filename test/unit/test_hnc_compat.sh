@@ -190,6 +190,26 @@ printf 'usage: svc wifi [enable|disable]\n       svc wifi hotspot [enable|disabl
 o2=$(crun softap-probe)
 assert_eq "" "$o1" && assert_eq "tethering_cmd svc_hotspot" "$o2" && test_pass
 
+test_start "热点探测、启停及自检使用同一个 Android svc，避免 BusyBox 同名命令抢占"
+cx_init
+printf 'svc wifi hotspot [enable|disable]\n' > "$CX/svc_help"
+# 目录有空格，前面还有一个同名 BusyBox 软链。
+mkdir -p "$CX/other bin"
+mkexe "$CX/other bin/busybox" "unexpected applet"
+ln -s busybox "$CX/other bin/svc"
+resolved=$(clib 'PATH="$CX/other bin:$PATH"; hnc_resolve_bin svc')
+missing=$(clib 'PATH="$CX/other bin"; hnc_resolve_bin svc || echo unavailable')
+chain=$(crun softap-probe)
+if clib 'hnc_softap_try svc_hotspot MyAP unused && _hc_radio svc wifi hotspot disable'; then
+    assert_eq "$CX/mock/svc" "$resolved" && assert_eq unavailable "$missing" &&
+        assert_eq svc_hotspot "$chain" &&
+        assert_eq "svc wifi
+svc wifi hotspot enable
+svc wifi hotspot disable" "$(grep '^svc ' "$CX/calls")" && test_pass
+else
+    test_fail "Android svc 请求没有送达"
+fi
+
 test_start "softap chain: AOSP cmd tethering without shell impl is not used"
 cx_init
 printf '%s\n' "$WIFI_HELP_A12" > "$CX/wifi_help"; printf 'tethering\nwifi\n' > "$CX/cmd_l"
@@ -298,3 +318,18 @@ M
 } > "$CX/mock/cmd"
 r=$(clib 'HNC_SOFTAP_SECS=wpa2; for item in err denied bad empty; do if hnc_softap_try softap "$item" testpass >/dev/null; then echo "unexpectedly accepted $item"; fi; done')
 assert_eq "" "$r" && test_pass
+
+# 与 Go 自检读取同一批版本和目录，包含两套管理器都留下痕迹的情况。
+while IFS='	' read -r version dirs label conf; do
+    test_start "compat root: $version + $dirs → $label ($conf)"
+    cx_init
+    mkexe "$CX/adb/ksud" "$version"
+    for dir in $dirs; do
+        case "$dir" in
+            data/*) mkdir -p "$CX/appdata/${dir#data/}" ;;
+            adb/*|user_de/*) mkdir -p "$CX/$dir" ;;
+        esac
+    done
+    result=$(clib 'hnc_root_detect; echo "$HNC_ROOT_FAMILY|$HNC_ROOT_LABEL|$HNC_ROOT_CONF|$HNC_ROOT_VER"')
+    assert_eq "kernelsu|$label|$conf|$version" "$result" && test_pass
+done < "$HNC_REPO_ROOT/test/fixtures/ksu_variants.tsv"

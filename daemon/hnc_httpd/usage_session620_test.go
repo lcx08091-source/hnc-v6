@@ -155,9 +155,14 @@ func usageFeed620(t *testing.T, dir string, s *server, now time.Time, lines stri
 
 func usageSessionFixture(t *testing.T) (string, *server, time.Time, func(string, string)) {
 	t.Helper()
+	return usageSessionFixtureAt(t, time.Now().Truncate(time.Hour))
+}
+
+// 只调整计量采样时间。会话租约和识别证据仍与进程时钟一致。
+func usageSessionFixtureAt(t *testing.T, clock time.Time) (string, *server, time.Time, func(string, string)) {
+	t.Helper()
 	dir, s := period620Setup(t)
 	n := time.Now()
-	clock := n.Truncate(time.Hour)
 	lease := holdUsageLease(t, dir)
 	identReset()
 	t.Cleanup(identReset)

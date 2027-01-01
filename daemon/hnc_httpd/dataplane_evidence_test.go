@@ -84,6 +84,7 @@ func newEvidenceFixture() *evidenceFixture {
 			return "", nil
 		},
 	}
+	dpUseSynchronousCounters(f.env)
 	return f
 }
 func (f *evidenceFixture) setBytes(d, u int) {

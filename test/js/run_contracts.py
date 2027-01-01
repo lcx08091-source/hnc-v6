@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """从可信 git archive 验收 WebUI 和 Go 处理函数，保留独立进程、临时数据和每组日志。
 
-./tools/netns/unit.sh python3 test/js/run_contracts.py --ref HEAD --out /tmp/hnc-contracts
+./tools/netns/unit.sh python3 test/js/run_contracts.py --ref HEAD --strict --out /tmp/hnc-contracts
 ./tools/netns/unit.sh python3 test/js/run_contracts.py --archive src.tar.gz --pages --out /tmp/hnc-pages
 
 需要含 tarfile.data_filter 的 Python 3.11+、Go（支持 -race）、Node、Playwright 和 Chromium。
@@ -14,6 +14,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import shlex
 import shutil
 import subprocess
@@ -23,6 +24,48 @@ import time
 
 
 REPO = Path(__file__).resolve().parents[2]
+
+
+# CI 按文件名、导出的 Go 声明、编译产物和实际结束的联动轮次逐项核对。
+# 旧版归档和独立页面保留原入口，不套用当前版本的用例表。
+CONTRACTS = {
+    "access_contract.cjs": "TestWebUIAccessContract",
+    "alert_contract.cjs": "TestWebUIAlertContract",
+    "bandwidth_contract.cjs": "TestWebUIBandwidthContract",
+    "billing_contract.cjs": "TestWebUIBillingContract",
+    "device_rename650_contract.cjs": "TestWebUIDeviceRename650Contract",
+    "device_verify650_contract.cjs": "TestWebUIDeviceVerify650Contract",
+    "dpi_quic650_contract.cjs": "TestWebUIDPIQUIC650Contract",
+    "filter_contract.cjs": "TestWebUIFilterContract",
+    "host_firewall_contract.cjs": "TestWebUIHostFirewallContract",
+    "host_identity_contract.cjs": "TestWebUIHostIdentityContract",
+    "hotspot_contract.cjs": "TestWebUIHotspotContract",
+    "hotspot_features_contract.cjs": "TestWebUIHotspotFeaturesContract",
+    "merge_contract.cjs": "TestWebUIMergeContract",
+    "netem_contract.cjs": "TestWebUINetemContract",
+    "notifications_contract.cjs": "TestWebUINotificationsContract",
+    "offline_cleanup_contract.cjs": "TestWebUIOfflineCleanupContract",
+    "radio_contract.cjs": "TestWebUIRadioContract",
+    "rmac_contract.cjs": "TestWebUIRmacContract",
+    "settings_lazy_contract.cjs": "TestWebUISettingsLazyContract",
+    "stats_contract.cjs": "TestWebUIStatsContract",
+    "workbench_contract.cjs": "TestWebUIWorkbenchContract",
+    "vector_contract.cjs": "TestWebUIVectorContract",
+}
+
+
+def check_contracts(cases):
+    if set(cases) != CONTRACTS.keys() or len(set(CONTRACTS.values())) != len(cases):
+        raise SystemExit(f"联动脚本清单不一致，缺少 {sorted(CONTRACTS.keys() - set(cases))}，"
+                         f"未登记 {sorted(set(cases) - CONTRACTS.keys())}")
+
+
+def check_results(case, path):
+    # 无线页用同一个测试分别验收手动和引导流程，两个进程都要正常结束。
+    expected = [CONTRACTS[case]] * (2 if case == "radio_contract.cjs" else 1)
+    actual = path.read_text().splitlines() if path.is_file() else []
+    if actual != expected:
+        raise ValueError(f"{case} 实际完成 {actual}，预期 {expected}")
 
 
 def run(args, work, out):
@@ -44,6 +87,8 @@ def run(args, work, out):
         raise SystemExit("归档应包含唯一的 test/js/ui_contract.cjs")
     root, js = roots[0], roots[0] / "test/js"
     cases = sorted(f.name for f in js.glob("*_contract.cjs") if f.name != "ui_contract.cjs")
+    if args.strict:
+        check_contracts(cases)
     if args.pages:
         helpers = {"extract_fns.js", "reports_http.cjs", "preview_idle.cjs"}
         cases = sorted(f.name for f in js.iterdir() if f.suffix in (".cjs", ".js")
@@ -73,16 +118,28 @@ def run(args, work, out):
         f"- Node {output('node', '-v')} · Playwright {playwright} · {output(browser, '--version')}",
         "", "| 阶段 | 结果 | 用时 | 日志 |", "|---|---|---:|---|", ""]), encoding="utf-8")
 
-    def step(name, cmd, cwd=root):
+    def step(name, cmd, cwd=root, case=None):
         start = time.monotonic()
         log = out / (name + ".log")
         with log.open("w", encoding="utf-8") as f:
             print("$", shlex.join(map(str, cmd)), file=f, flush=True)
-            rc = subprocess.run(cmd, cwd=cwd, env=env, stdout=f, stderr=subprocess.STDOUT).returncode
+            child_env = env.copy()
+            if args.strict and case:
+                receipt = out / (name + ".results")
+                child_env["HNC_CONTRACT_RESULT"] = str(receipt)
+            rc = subprocess.run(cmd, cwd=cwd, env=child_env, stdout=f, stderr=subprocess.STDOUT).returncode
+            if args.strict and case and rc == 0:
+                try:
+                    check_results(case, receipt)
+                except ValueError as err:
+                    print(err, file=f)
+                    rc = 1
         row = f"| {name} | {'通过' if rc == 0 else '失败'} | {time.monotonic()-start:.2f} s | [{log.name}]({log.name}) |"
         with index.open("a", encoding="utf-8") as report:
             print(row, file=report)
         print(row, flush=True)
+        if rc:
+            print("\n".join(log.read_text(errors="replace").splitlines()[-25:]), flush=True)
         return rc == 0
 
     # 不替换归档里的测试或网页。新版只编译一次，历史版本沿用各自的编译入口。
@@ -94,19 +151,30 @@ def run(args, work, out):
         for case in cases:
             name = "webui_" + Path(case).stem + "_test.go"
             fixture = work / name
-            fixture.write_text(output("node", js / case, "--emit-contract-go") + "\n", encoding="utf-8")
+            source = output("node", js / case, "--emit-contract-go")
+            if args.strict:
+                names = re.findall(r"^func\s+(Test\w+)\s*\(", source, re.MULTILINE)
+                if names != [CONTRACTS[case]] or (go / name).exists():
+                    raise SystemExit(f"{case} 联动声明错误或覆盖已有文件 {name}，实际声明 {names}")
+            fixture.write_text(source + "\n", encoding="utf-8")
             files[str(go / name)] = str(fixture)
         overlay.write_text(json.dumps({"Replace": files}), encoding="utf-8")
         if not step("build", ["go", "test", "-c", "-race", "-overlay=" + str(overlay), "-o", binary, "."], go):
             with index.open("a", encoding="utf-8") as report:
                 print("\n构建失败，未执行 " + "、".join(cases), file=report)
             return 1
+        if args.strict:
+            selected = output(binary, "-test.list=^TestWebUI.*Contract$").splitlines()
+            if sorted(selected) != sorted(CONTRACTS.values()):
+                raise SystemExit(f"编译产物联动测试清单不一致 {selected}")
         extra = ["--contract-bin", binary]
+    elif args.strict:
+        raise SystemExit("当前联动门禁需要归档支持 --emit-contract-go")
     results = []
     for case in cases:
         # 历史行为对照默认只记录观察结果。验收必须启用修复后的断言。
         args_for_case = [root, "fixed"] if case == "check-ui.cjs" else extra
-        results.append(step(Path(case).stem, ["node", js / case, *args_for_case]))
+        results.append(step(Path(case).stem, ["node", js / case, *args_for_case], case=case))
     with index.open("a", encoding="utf-8") as report:
         print(f"\n已执行归档内的 {len(results)} 组，{sum(results)} 组通过，{results.count(False)} 组失败。", file=report)
         print("\n结束时间 " + dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"), file=report)
@@ -119,7 +187,9 @@ if __name__ == "__main__":
     source.add_argument("--ref", help="本地 git 提交或分支")
     source.add_argument("--archive", type=Path, help="可信 git archive 生成的 tar 或 tar.gz 文件")
     parser.add_argument("--out", type=Path, required=True, help="新的或空的日志目录")
-    parser.add_argument("--pages", action="store_true", help="运行独立页面回归，包含设备能力和回退提示")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--strict", action="store_true", help="按当前构建要求核对全部联动脚本和实际运行结果")
+    mode.add_argument("--pages", action="store_true", help="运行独立页面回归，包含设备能力和回退提示")
     options = parser.parse_args()
     os.umask(0o077)
     logs = options.out.resolve()

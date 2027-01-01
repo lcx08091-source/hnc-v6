@@ -113,7 +113,9 @@
   display:grid; grid-template-columns:minmax(114px,37%) minmax(0,1fr); align-items:center;
   padding:0 var(--pr-gap); gap:10px 8px
 }
-:root:not([data-style]) .net-overview > :is(.net-head,#hero-spark-hud,.net-feedback) {
+:root:not([data-style]) .net-overview > .net-head,
+:root:not([data-style]) .net-overview > #hero-spark-hud,
+:root:not([data-style]) .net-overview > .net-feedback {
   grid-column:1/-1; margin:0
 }
 :root:not([data-style]) .net-head {
@@ -158,6 +160,10 @@
 :root:not([data-style]) .net-feedback .v6-dev-banner-r { color:var(--ink-brand); font-size:11.5px }
 :root:not([data-style]) .net-feedback .v6-dev-banner { min-height:38px }
 :root:not([data-style]) .net-feedback .v6-dev-banner button { min-height:38px }
+@supports not (padding:clamp(1px,2vw,3px)) {
+  :root:not([data-style]) { --page-pad:12px; --pr-gap:12px }
+  :root:not([data-style]) .net-feedback .v6-dev-banner-l .txt { word-break:normal }
+}
 @media (max-width:360px) {
   :root:not([data-style]) .net-head .net-online { gap:3px; font-size:11px }
   :root:not([data-style]) #fresh { font-size:10.5px }

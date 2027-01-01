@@ -655,8 +655,32 @@ func TestSecHeaderWriterFlushUnwrap(t *testing.T) {
 
 // pair_new 的 Detail(含明文 PIN)不进审计。
 func TestPairNewPINNotAudited(t *testing.T) {
-	src := secReadFile(t, "action.go")
-	if !strings.Contains(src, `if req.Action == "pair_new" {`) {
-		t.Fatal("pair_new audit redaction missing")
+	for _, tt := range []struct {
+		result string
+		exit   int
+		status int
+	}{
+		{"ok", 0, http.StatusOK}, {"error", 1, http.StatusInternalServerError},
+	} {
+		t.Run(tt.result, func(t *testing.T) {
+			dir := t.TempDir()
+			d := filepath.Join(dir, "bin")
+			if err := os.MkdirAll(d, 0700); err != nil {
+				t.Fatal(err)
+			}
+			// 只有合成的脚本回显，不生成任何实际配对数据。
+			script := fmt.Sprintf("#!/bin/sh\necho fixture-only\nexit %d\n", tt.exit)
+			if err := os.WriteFile(filepath.Join(d, "pair_gen.sh"), []byte(script), 0700); err != nil {
+				t.Fatal(err)
+			}
+			code, resp := hnc01PostAction(t, newServer(dir), "pair_new", nil)
+			if code != tt.status || resp.OK != (tt.exit == 0) || !strings.Contains(resp.Detail, "fixture-only") {
+				t.Fatalf("status=%d response=%+v", code, resp)
+			}
+			line := hnc01Audit(t, dir)
+			if strings.Count(line, "action=pair_new ") != 1 || !strings.Contains(line, "result="+tt.result) || strings.Contains(line, "fixture-only") {
+				t.Fatalf("unexpected audit %q", line)
+			}
+		})
 	}
 }

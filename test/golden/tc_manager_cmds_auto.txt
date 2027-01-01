@@ -1,4 +1,25 @@
 ip|link show wlan2
+ip|-4 -o addr show
+ip|-4 route show table all
+ip|route show table all
+ip|-6 route show table all
+ip|-4 route get 1.1.1.1
+ip|route get 1.1.1.1
+ip|-4 route get 223.5.5.5
+ip|route get 223.5.5.5
+ip|-4 route get 8.8.8.8
+ip|route get 8.8.8.8
+iptables|-t filter -L tetherctrl_FORWARD -n -v
+ip|-4 -o addr show
+ip|-4 route show table all
+ip|route show table all
+ip|-6 route show table all
+ip|-4 route get 1.1.1.1
+ip|route get 1.1.1.1
+ip|-4 route get 223.5.5.5
+ip|route get 223.5.5.5
+ip|-4 route get 8.8.8.8
+ip|route get 8.8.8.8
 tc|qdisc show dev wlan2
 tc|qdisc show dev wlan2
 tc|class show dev wlan2

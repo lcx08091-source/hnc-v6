@@ -8,12 +8,14 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
 	"unsafe"
 
+	"hnc.io/dpid/runfs"
 	"hnc.io/dpid/shm"
 )
 
@@ -55,8 +57,10 @@ func writeTestShmFrameWithHost(t *testing.T, runDir string, slots []shm.DeviceSl
 	}
 	defer func() { _ = w.Close() }()
 
-	if err := w.WriteWithHostFlows(shm.MonotonicNs(), hotspotFlows, hostFlows, totalLeaks, 0, slots); err != nil {
-		t.Fatalf("shm.Writer.WriteWithHostFlows failed: %v", err)
+	id, _ := strconv.ParseInt(runfs.HotspotSession(runDir), 10, 64)
+	iface := readLiveHotspotState(filepath.Dir(runDir)).iface
+	if err := w.WriteSession(shm.MonotonicNs(), hotspotFlows, hostFlows, totalLeaks, 0, slots, id, iface); err != nil {
+		t.Fatalf("shm.Writer.WriteSession failed: %v", err)
 	}
 }
 
@@ -64,8 +68,8 @@ func TestCoreHubDpiShmSeqlockReadAndStandbyFallback(t *testing.T) {
 	if runInFreshHubProcess(t) {
 		return
 	}
-	if shm.SchemaVersion != 3 {
-		t.Fatalf("expected shm.SchemaVersion == 3, got %d", shm.SchemaVersion)
+	if shm.SchemaVersion != 4 {
+		t.Fatalf("expected shm.SchemaVersion == 4, got %d", shm.SchemaVersion)
 	}
 	srv, _ := setupTestV6Server(t)
 	hub := srv.CoreHub()

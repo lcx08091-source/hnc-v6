@@ -18,13 +18,17 @@ async function check(browser) {
     const old = phase === 'old';
     if (old) {
       oldRequests.push(p);
-      if (oldRequests.length === 7) arrived();
+      if (oldRequests.length === 6) arrived();
       await gate;
     }
     if (p === '/api/phone_usage') return {json:{period:'cycle',config:{billing_day:old?7:23,warn_percent:80},
       totals:Object.fromEntries(['cellular','wifi','hotspot','local'].map(k=>[k,{total:0}]))}};
-    if (p === '/api/stats') return {json:{range:url.searchParams.get('range'),data_status:'ok',
-      buckets:[{label:'09',rx:old?300:888,tx:20}]}};
+    if (p === '/api/stats') {
+      assert.equal(url.searchParams.get('range'),'today');
+      assert.equal(url.searchParams.get('include'),'week');
+      const range = name => ({range:name,data_status:'ok',buckets:[{label:'09',rx:old?300:888,tx:20}]});
+      return {json:{...range('today'),included:{week:range('week')}}};
+    }
     if (p === '/api/app_usage') return {json:{total_down:old?400:999,by_app:[]}};
     if (p === '/api/discover') return {json:{ok:true,groups:[{id:old?'old':'fresh'}]}};
     if (p === '/api/alerts') return {json:{unread:old?4:2,alerts:[]}};
@@ -45,7 +49,7 @@ async function check(browser) {
       })]);
     } finally { clearTimeout(timer); }
     assert.deepEqual(oldRequests.sort(),['/api/alerts','/api/alerts','/api/app_usage','/api/discover',
-      '/api/phone_usage','/api/stats','/api/stats']);
+      '/api/phone_usage','/api/stats']);
     phase = 'offline';
     await page.evaluate(() => boot(true));
     assert.equal(await page.evaluate(() => S.connected),false);

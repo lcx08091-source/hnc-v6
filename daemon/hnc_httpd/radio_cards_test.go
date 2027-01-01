@@ -412,3 +412,115 @@ func TestRadioCardsFrames(t *testing.T) {
 		}
 	}
 }
+
+func TestRadioCardsExternalRebound(t *testing.T) {
+	for _, mode := range []string{"keep", "monitor", "timeout", "alias", "canceled-recovery"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				p := testPhone(t)
+				p.masks[0] &^= radioNR
+				s := p.server()
+				v := trialOp(t, s, "allow_nr", selectedTicket(t, s, 1), "trial")
+				target := p.masks
+				if mode == "alias" {
+					p.masks[0] = radioComparable(p.masks[0])
+					trialOp(t, s, "keep", v.Token, "kept")
+					return
+				}
+				p.masks[0] ^= 1
+				// 同一订阅给出明确的第三值。之后可能回到试用值，也可能读不到。
+				s.radioTrial.bridge = func(ctx context.Context, op string) string {
+					raw := p.run(ctx, op)
+					if op == "READ" || op == "CHECK" {
+						if p.masks == target && mode == "timeout" {
+							return "TIMEOUT"
+						}
+						p.masks = target
+					}
+					return raw
+				}
+				if mode == "canceled-recovery" {
+					c := s.radioTrial
+					ctx, cancel := context.WithCancel(t.Context())
+					read := c.bridge
+					c.bridge = func(ctx context.Context, op string) string {
+						raw := read(ctx, op)
+						cancel()
+						return raw
+					}
+					if st := c.reconcileCards(ctx, true, false); st.State != "conflict" {
+						t.Fatal("已经核实第三值，取消后仍可能重试恢复", st)
+					}
+				} else if mode == "monitor" {
+					stop := make(chan struct{})
+					go s.radioTrialLoop(stop)
+					synctest.Wait()
+					time.Sleep(6 * time.Second)
+					synctest.Wait()
+					close(stop)
+					synctest.Wait()
+				} else {
+					trialOp(t, s, "keep", v.Token, "conflict")
+				}
+				restarted := newRadioTrialController(s.hncDir)
+				restarted.bridge = p.run
+				if err := recoverCardOffline(restarted); err != nil || restarted.trial != nil || len(p.writes) != 1 || p.masks != target {
+					t.Fatal(err, p.masks, len(p.writes))
+				}
+			})
+		})
+	}
+}
+
+func TestRadioCardsRestoreBridgeConflict(t *testing.T) {
+	for _, reason := range []string{"MASK_REPLACED", "CHANGED"} {
+		t.Run(reason, func(t *testing.T) {
+			p := testPhone(t)
+			s := p.server()
+			before := p.masks
+			v := trialOp(t, s, "disable_nr", selectedTicket(t, s, 1), "trial")
+			target := p.masks
+			p.intercept = func(line string) string {
+				if !strings.HasPrefix(line, "RESTORE ") {
+					return ""
+				}
+				// 桥写前核对时看见了变化，下一次查询已回到原卡和试用值。
+				p.intercept = nil
+				return "NOT_SENT " + reason
+			}
+			out, err := s.radioPreference(t.Context(), "restore", v.Token)
+			if err != nil {
+				t.Fatal(err)
+			}
+			restart := newRadioTrialController(s.hncDir)
+			restart.bridge = p.run
+			if err := recoverCardOffline(restart); err != nil {
+				t.Fatal(err)
+			}
+			if reason == "MASK_REPLACED" {
+				if out.State != "conflict" || out.Known || out.CanRestore || len(p.writes) != 1 || p.masks != target {
+					t.Fatal("同卡第三值被恢复覆盖", out.State, len(p.writes), p.masks)
+				}
+			} else if out.State != "recovering" || len(p.writes) != 2 || p.masks != before {
+				t.Fatal("换卡后原卡恢复机会丢失", out.State, len(p.writes), p.masks)
+			}
+		})
+	}
+}
+
+func TestRadioCardsRejectedDoesNotClaimMatchingEdit(t *testing.T) {
+	p := testPhone(t)
+	s := p.server()
+	ticket := selectedTicket(t, s, 2)
+	p.intercept = func(line string) string {
+		if strings.HasPrefix(line, "SET ") {
+			p.masks[1] ^= radioNR
+			return "REJECTED"
+		}
+		return ""
+	}
+	v, err := s.radioPreference(t.Context(), "disable_nr", ticket)
+	if err != nil || v.State != "conflict" || v.CanRestore || s.radioTrial.trial != nil || len(p.writes) != 0 || p.masks[1]&radioNR != 0 {
+		t.Fatal("系统拒绝后仍对相同的外部编辑执行恢复", err, v.State, len(p.writes), p.masks)
+	}
+}

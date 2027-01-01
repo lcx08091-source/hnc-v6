@@ -72,6 +72,9 @@ func priorityFromString(s string) PriorityClass {
 // flexible (see externalRule below) but compile each rule once into this
 // stricter shape so classify hot-path doesn't re-parse strings.
 type l3Rule struct {
+	origin        *matcherOrigin
+	domainOrigins map[domainMatcherKey]*matcherOrigin // 挂靠后保留子规则各自的证据
+	rulesSeq      uint64                              // 命中时固定，不能在写表时重新取代次
 	ID            string
 	Name          string
 	Category      string
@@ -97,9 +100,10 @@ func (r l3Rule) appSignal() bool {
 // ipMatcher is a compiled CIDR + (proto, ports) tuple. Used for both IPv4
 // and IPv6 — for IPv6 we just store the v6 *net.IPNet.
 type ipMatcher struct {
-	Net   *net.IPNet
-	Proto matchProto
-	Ports []uint16
+	origin *matcherOrigin
+	Net    *net.IPNet
+	Proto  matchProto
+	Ports  []uint16
 	// PortsPattern is a coarse fallback when explicit ports aren't known
 	// (e.g. "dynamic_high"). Empty if not used.
 	PortsPattern string
@@ -194,6 +198,8 @@ type externalRuleFile struct {
 }
 
 type externalRule struct {
+	Confidence    any                    `json:"confidence"` // 旧规则也有数值信心，不作为本机确认
+	Ambiguous     bool                   `json:"requires_disambiguation"`
 	ID            string                 `json:"id"`
 	Name          string                 `json:"name"`
 	App           string                 `json:"app"`
@@ -211,14 +217,18 @@ type externalRule struct {
 	// v5.27 T1: 挂靠到另一条规则(规则 id = 应用 id)。自动扩展的子域名
 	// (_auto_expanded.json)、规则库扩充(<id>_v2fly)、导入的规则包(imp_*)
 	// 都用它把后缀并进已有应用, 而不是变成「名字相同、id 不同」的另一个应用。
-	ParentRuleID string `json:"_parent_rule_id"`
-	userCustom   bool
+	ParentRuleID   string `json:"_parent_rule_id"`
+	userCustom     bool
+	localConfirmed bool
 }
 
-type externalMatcher struct {
+// RuleDomainMatcher 是规则文件与分享包共用的域名匹配器。
+type RuleDomainMatcher struct {
 	Type  string `json:"type"`
 	Value string `json:"value"`
 }
+
+type externalMatcher = RuleDomainMatcher
 
 type externalIPMatcher struct {
 	CIDR         string `json:"cidr"`
@@ -399,6 +409,9 @@ type ruleManifest struct {
 // 即使原地等长改写且保留了 mtime，也能在下一次刷新发现。逐个读取以限制内存。
 func scanRuleDir(dir string, visit func(string, []byte, error) error) (ruleManifest, error) {
 	var m ruleManifest
+	if err := CheckRulepackReady(dir); err != nil {
+		return m, err
+	}
 	info, err := os.Lstat(dir)
 	if err != nil {
 		return m, err
@@ -459,7 +472,7 @@ func scanRuleDir(dir string, visit func(string, []byte, error) error) (ruleManif
 	if !os.SameFile(info, end) || !info.ModTime().Equal(end.ModTime()) {
 		return m, errors.New("读取期间规则目录发生变化")
 	}
-	return m, nil
+	return m, CheckRulepackReady(dir)
 }
 
 func (src *ruleSource) loadFromDir(next *ruleSnapshot) error {
@@ -474,34 +487,64 @@ func (src *ruleSource) loadFromDir(next *ruleSnapshot) error {
 }
 
 func (src *ruleSource) compileDir(before ruleManifest, next *ruleSnapshot) error {
+	return src.compileWithPreview(before, next, nil, "", nil)
+}
+
+func (src *ruleSource) compileWithPreview(before ruleManifest, next *ruleSnapshot, preview *RulePreview, replaceName string, replacement []byte) error {
 	active := make(map[string]bool, len(before.digests))
 	var versions []string
 	var compiled []l3Rule
-	after, err := scanRuleDir(src.dir, func(name string, raw []byte, err error) error {
+	visit := func(name string, raw []byte, err error) error {
 		var sub externalRuleFile
 		if err == nil {
-			err = json.Unmarshal(raw, &sub)
+			// 早期自定义库允许顶层规则数组。只兼容已安装的本机文件，
+			// 在线包和新增导入仍按原对象格式校验。
+			if name == "99-user-custom.json" && bytes.HasPrefix(bytes.TrimSpace(raw), []byte("[")) {
+				err = json.Unmarshal(raw, &sub.Rules)
+			} else {
+				err = json.Unmarshal(raw, &sub)
+			}
 		}
 		if err != nil {
-			if next.active[name] {
+			if next.active[name] || replaceName != "" {
 				return fmt.Errorf("%s: %w", name, err)
+			}
+			if preview != nil {
+				preview.Invalid[name] = err.Error()
+				return nil
 			}
 			log.Printf("WARN dpi_rules.d: 跳过未启用的分包 %s: %v", name, err)
 			return nil
 		}
 		if strings.HasPrefix(name, "99-") {
 			for i := range sub.Rules {
-				sub.Rules[i].userCustom = true
+				r := &sub.Rules[i]
+				r.userCustom = true
+				confidence, _ := r.Confidence.(string)
+				r.localConfirmed = name == "99-user-custom.json" && strings.EqualFold(strings.TrimSpace(confidence), "user")
 			}
 		}
 		n := len(compiled)
-		compiled = appendExternalRules(compiled, sub.Rules)
+		if preview == nil || preview.forCatalog {
+			compiled = appendExternalRules(compiled, sub.Rules)
+		} else {
+			compiled = appendExternalRulesBounded(compiled, sub.Rules, maxRawExternalRules+1)
+			if len(compiled) > maxRawExternalRules {
+				return errors.New("规则总数超过编译原始条目上限")
+			}
+		}
+		if preview != nil {
+			preview.noteMetadata(sub.Rules)
+			for _, rule := range compiled[n:] {
+				preview.SourceByID[rule.ID] = name
+			}
+		}
 		if len(compiled) > n {
 			active[name] = true
 		} else if next.active[name] {
-			// 发现页删除最后一条用户规则会写入明确的空数组。缺字段、
-			// null、无法编译及普通分包被写空都不是删除指令。
-			if name != "99-user-custom.json" || sub.Rules == nil || len(sub.Rules) != 0 {
+			// 删除最后一条用户规则或撤销最后一条晋级规则时，写入端都会明确保存空数组。
+			canClear := name == "99-user-custom.json" || name == autoPromotedOutFile
+			if !canClear || sub.Rules == nil || len(sub.Rules) != 0 {
 				return fmt.Errorf("%s: 更新后没有可用规则", name)
 			}
 		}
@@ -509,9 +552,29 @@ func (src *ruleSource) compileDir(before ruleManifest, next *ruleSnapshot) error
 			versions = append(versions, v)
 		}
 		return nil
+	}
+	// 候选分包必须出现在正式文件名对应的位置，尤其不能排在用户覆盖项之后。
+	pending := replaceName != ""
+	after, err := scanRuleDir(src.dir, func(name string, raw []byte, err error) error {
+		if pending && (ruleFileOrder(name) > ruleFileOrder(replaceName) ||
+			ruleFileOrder(name) == ruleFileOrder(replaceName) && name >= replaceName) {
+			if e := visit(replaceName, replacement, nil); e != nil {
+				return e
+			}
+			pending = false
+		}
+		if name == replaceName {
+			return nil
+		}
+		return visit(name, raw, err)
 	})
 	if err != nil {
 		return err
+	}
+	if pending {
+		if err := visit(replaceName, replacement, nil); err != nil {
+			return err
+		}
 	}
 	if !os.SameFile(before.dir, after.dir) || !maps.Equal(before.digests, after.digests) {
 		return errors.New("重载期间规则分包发生变化")
@@ -519,7 +582,7 @@ func (src *ruleSource) compileDir(before ruleManifest, next *ruleSnapshot) error
 
 	// 只在两次清单一致后替换整套规则、版本、索引及其来源。
 	next.digests, next.active = after.digests, active
-	compiled = mergeExternalRules(compiled)
+	compiled = mergeExternalRules(compiled, preview)
 	if len(compiled) == 0 {
 		next.loadedRules = fallbackRules
 		return nil
@@ -540,20 +603,28 @@ func (src *ruleSource) compileDir(before ruleManifest, next *ruleSnapshot) error
 		merged = append(merged, br)
 	}
 
-	next.loadedRules = indexedRules("external-d:"+strings.Join(versions, ","), merged)
+	if preview != nil {
+		next.rules = merged
+	} else {
+		next.loadedRules = indexedRules("external-d:"+strings.Join(versions, ","), merged)
+	}
 	return nil
 }
 
 // compileExternalRules turns the loose external schema into compiled l3Rule.
 // Invalid rules are silently dropped so a typo doesn't kill the whole load.
 func compileExternalRules(in []externalRule) []l3Rule {
-	return mergeExternalRules(appendExternalRules(nil, in))
+	return mergeExternalRules(appendExternalRules(nil, in), nil)
 }
 
 // 先逐包编译以识别失效的旧分包，再跨包去重、挂靠和限制总数。
 func appendExternalRules(out []l3Rule, in []externalRule) []l3Rule {
+	return appendExternalRulesBounded(out, in, maxRawExternalRules)
+}
+
+func appendExternalRulesBounded(out []l3Rule, in []externalRule, limit int) []l3Rule {
 	for _, r := range in {
-		if len(out) >= maxRawExternalRules {
+		if len(out) >= limit {
 			break
 		}
 		id := normalizeRuleID(r.ID)
@@ -574,20 +645,7 @@ func appendExternalRules(out []l3Rule, in []externalRule) []l3Rule {
 			name = id
 		}
 
-		// Suffixes: from .Suffixes, .Domains, and legacy .Matchers entries.
-		suffixes := normalizeSuffixList(r.Suffixes)
-		suffixes = append(suffixes, normalizeSuffixList(r.Domains)...)
-		var exact []string
-		for _, m := range r.Matchers {
-			switch strings.ToLower(strings.TrimSpace(m.Type)) {
-			case "exact_domain":
-				exact = append(exact, normalizeSuffixList([]string{m.Value})...)
-			case "domain_suffix", "sni_suffix", "suffix", "domain":
-				suffixes = append(suffixes, normalizeSuffixList([]string{m.Value})...)
-			}
-		}
-		suffixes = uniqueStrings(suffixes)
-
+		suffixes, exact := NormalizeRuleDomains(r.Suffixes, r.Domains, r.Matchers)
 		ipms := compileIPMatchers(r.IPMatchers, false)
 		ipv6ms := compileIPMatchers(r.IPv6Matchers, true)
 		subs := compileSubCategories(r.SubCategories)
@@ -597,13 +655,21 @@ func appendExternalRules(out []l3Rule, in []externalRule) []l3Rule {
 		}
 
 		verified := r.GroundTruth != nil && r.GroundTruth.Verified
+		origin := &matcherOrigin{id: id, verified: verified, ambiguous: r.Ambiguous, confirmed: r.localConfirmed}
+		for i := range ipms {
+			ipms[i].origin = origin
+		}
+		for i := range ipv6ms {
+			ipv6ms[i].origin = origin
+		}
 		rule := l3Rule{
+			origin:        origin,
 			ID:            id,
 			Name:          name,
 			Category:      cat,
 			Priority:      priorityFromString(r.Priority),
 			Suffixes:      suffixes,
-			ExactDomains:  uniqueStrings(exact),
+			ExactDomains:  exact,
 			IPMatchers:    ipms,
 			IPv6Matchers:  ipv6ms,
 			SubCategories: subs,
@@ -617,7 +683,7 @@ func appendExternalRules(out []l3Rule, in []externalRule) []l3Rule {
 	return out
 }
 
-func mergeExternalRules(out []l3Rule) []l3Rule {
+func mergeExternalRules(out []l3Rule, preview *RulePreview) []l3Rule {
 	// rc30.12.31 (TASK-a Stage 2): dedup by id, last-write-wins.
 	// Required by dpi_rules.d/ semantics so 99-user-custom.json can reliably
 	// override curated rules (nginx conf.d style). For the legacy single-file
@@ -637,9 +703,21 @@ func mergeExternalRules(out []l3Rule) []l3Rule {
 	}
 	// v5.27 T1: 挂靠必须在所有文件合并、按 id 去重之后做 —— 父规则可能被
 	// 后面的文件(99-user-custom 等)整条覆盖, 子规则要并进覆盖后的那条。
-	out = attachChildRules(out)
+	out = attachChildRules(out, preview)
 	if len(out) > maxCompiledRules {
+		all := out
 		out = capCompiledRules(out, maxCompiledRules)
+		if preview != nil {
+			kept := make(map[string]bool, len(out))
+			for _, r := range out {
+				kept[r.ID] = true
+			}
+			for _, r := range all {
+				if !kept[r.ID] {
+					preview.Excluded = append(preview.Excluded, r.ID)
+				}
+			}
+		}
 	}
 	return out
 }
@@ -701,7 +779,7 @@ const (
 //   - 后缀 / IPv4 / IPv6 匹配器追加到父规则(后缀去重), 名字、类别、优先级以父为准;
 //   - 父规则不存在、或挂靠链成环 / 过深 → 保持独立规则(与 v5.27 之前一样);
 //   - 不修改入参切片里父规则的 Suffixes 底层数组(复制后追加)。
-func attachChildRules(in []l3Rule) []l3Rule {
+func attachChildRules(in []l3Rule, preview *RulePreview) []l3Rule {
 	hasChild := false
 	for i := range in {
 		if in[i].parentID != "" && in[i].parentID != in[i].ID {
@@ -751,6 +829,7 @@ func attachChildRules(in []l3Rule) []l3Rule {
 	}
 	// 成环的链上每个节点都会返回 -1(环里任一节点出发都回到自己), 链尾挂到环上
 	// 的节点在跟到环时也会因过深返回 -1 —— 都保持独立。
+	origins := map[int]map[domainMatcherKey]*matcherOrigin{}
 	extraSuf := map[int][]string{}
 	extraExact := map[int][]string{}
 	extraIP := map[int][]ipMatcher{}
@@ -763,6 +842,14 @@ func attachChildRules(in []l3Rule) []l3Rule {
 			}
 			continue
 		}
+		if preview != nil {
+			preview.Attached[in[i].ID] = in[t].ID
+		}
+		if origins[t] == nil {
+			origins[t] = map[domainMatcherKey]*matcherOrigin{}
+			rememberDomainOrigins(origins[t], in[t])
+		}
+		rememberDomainOrigins(origins[t], in[i])
 		extraSuf[t] = append(extraSuf[t], in[i].Suffixes...)
 		extraExact[t] = append(extraExact[t], in[i].ExactDomains...)
 		extraIP[t] = append(extraIP[t], in[i].IPMatchers...)
@@ -775,6 +862,7 @@ func attachChildRules(in []l3Rule) []l3Rule {
 		}
 		r := in[i]
 		if add, ok := extraSuf[i]; ok {
+			r.domainOrigins = origins[i]
 			r.Suffixes = uniqueStrings(append(append(make([]string, 0, len(r.Suffixes)+len(add)), r.Suffixes...), add...))
 			if extra := extraExact[i]; len(extra) > 0 {
 				r.ExactDomains = uniqueStrings(append(append([]string(nil), r.ExactDomains...), extra...))
@@ -1030,6 +1118,21 @@ func normalizeCategory(s string) string {
 		return ""
 	}
 	return s
+}
+
+// NormalizeRuleDomains 汇总新旧域名写法。精确域不能在跨机迁移时扩大为后缀。
+func NormalizeRuleDomains(suffixes, domains []string, matchers []RuleDomainMatcher) ([]string, []string) {
+	out := append(normalizeSuffixList(legacyRuleSuffixes(suffixes)), normalizeSuffixList(domains)...)
+	var exact []string
+	for _, m := range matchers {
+		switch strings.ToLower(strings.TrimSpace(m.Type)) {
+		case "exact_domain":
+			exact = append(exact, normalizeSuffixList([]string{m.Value})...)
+		case "domain_suffix", "sni_suffix", "suffix", "domain":
+			out = append(out, normalizeSuffixList([]string{m.Value})...)
+		}
+	}
+	return uniqueStrings(out), uniqueStrings(exact)
 }
 
 func normalizeSuffixList(in []string) []string {

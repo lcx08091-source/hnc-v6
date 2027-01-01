@@ -70,11 +70,11 @@ sf_is_xt_string_unsupported() {
 sf_is_ipv6_unsupported() {
     _sf6_m=$(printf '%s' "$1" | tr 'A-Z' 'a-z')
     case "$_sf6_m" in
-        *ip6tables*not\ found*|*address\ family\ not\ supported*|*eafnosupport*|*can\'t\ initialize\ ip6tables\ table*|*table\ \'filter\'\ does\ not\ exist*|*table\ \`filter\'\ does\ not\ exist*|*ip6table_filter*)
+        *ip6tables\ not\ found*|*ip6tables-restore\ not\ found*|*address\ family\ not\ supported*|*eafnosupport*|*table\ does\ not\ exist*|*table\ \'filter\'\ does\ not\ exist*|*table\ \`filter\'\ does\ not\ exist*)
             unset _sf6_m
             return 0
             ;;
-        *ip6_tables*)
+        *ip6_tables*|*ip6table_filter*)
             case "$_sf6_m" in
                 *does\ not\ exist*|*no\ such\ file*|*not\ found*)
                     unset _sf6_m
@@ -92,22 +92,12 @@ IP6T=${HNC_IP6T:-"ip6tables -w 2"}
 IPT_RESTORE=${HNC_IPT_RESTORE:-"iptables-restore"}
 IP6T_RESTORE=${HNC_IP6T_RESTORE:-"ip6tables-restore"}
 
-if [ -z "${HNC_IPT:-}" ] && [ -z "${HNC_TEST_MODE:-}" ] && [ "$SF_DRY" != "1" ]; then
-    if command -v iptables >/dev/null 2>&1; then
-        iptables -w 2 -t filter -L -n >/dev/null 2>&1
-        if [ $? -eq 2 ]; then
-            iptables -w -t filter -L -n >/dev/null 2>&1
-            [ $? -eq 2 ] && IPT="iptables" || IPT="iptables -w"
-        fi
+if [ -z "${HNC_TEST_MODE:-}" ] && [ "$SF_DRY" != 1 ]; then
+    if [ -z "${HNC_IPT:-}" ] && command -v iptables >/dev/null 2>&1; then
+        iptables -w 2 -t filter -L -n >/dev/null 2>&1 || [ "$?" != 2 ] || IPT=iptables
     fi
-fi
-if [ -z "${HNC_IP6T:-}" ] && [ -z "${HNC_TEST_MODE:-}" ] && [ "$SF_DRY" != "1" ]; then
-    if command -v ip6tables >/dev/null 2>&1; then
-        ip6tables -w 2 -t filter -L -n >/dev/null 2>&1
-        if [ $? -eq 2 ]; then
-            ip6tables -w -t filter -L -n >/dev/null 2>&1
-            [ $? -eq 2 ] && IP6T="ip6tables" || IP6T="ip6tables -w"
-        fi
+    if [ -z "${HNC_IP6T:-}" ] && command -v ip6tables >/dev/null 2>&1; then
+        ip6tables -w 2 -t filter -L -n >/dev/null 2>&1 || [ "$?" != 2 ] || IP6T=ip6tables
     fi
 fi
 
@@ -243,13 +233,36 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 SF_LAST_ERR=""
+_SF_RC=0
 
 sf_run_ipt() {
     if [ "$SF_DRY" = "1" ]; then
         echo "DRY: $*"
         return 0
     fi
-    "$@" 2>/dev/null
+    SF_LAST_ERR=$("$@" 2>&1 >/dev/null)
+}
+
+# 与 Go 同步器一致。只有明确不存在才是幂等撤销，普通执行错误保留到最终回执。
+sf_absent() {
+    _sfa_msg=$(printf '%s' "$SF_LAST_ERR" | tr 'A-Z' 'a-z')
+    case "$_sfa_msg" in
+        *"no chain/target/match"*|*"chain does not exist"*|*"chain_delete failed (no such file or directory)"*) return 0 ;;
+        *"bad rule (does a matching rule exist"*|*"rule_delete failed (no such file or directory)"*|*"already detached"*) [ "$1" = -D ] && return 0 ;;
+    esac
+    return 1
+}
+
+sf_detach_error() {
+    if [ "$_sfd_family" = 6 ] && sf_is_ipv6_unsupported "$SF_LAST_ERR"; then return 0; fi
+    sf_log "ERROR: $_sfd_ipt $1 $_sfd_ch failed: $SF_LAST_ERR"
+    _SF_RC=1
+}
+
+sf_check_cleanup() {
+    [ "$_SF_RC" = 0 ] && return 0
+    echo "SELF_FIREWALL=error reason=cleanup"
+    exit "$_SF_RC"
 }
 
 _sf_restore_with_wait_fallback() {
@@ -264,22 +277,11 @@ _sf_restore_with_wait_fallback() {
     fi
     if [ "$_sfw_rc" -eq 2 ] || sf_is_wait_flag_err "$_sfw_err"; then
         # shellcheck disable=SC2086
-        _sfw_err2=$(printf '%s' "$_sfw_data" | $_sfw_bin -w --noflush 2>&1 >/dev/null)
+        _sfw_err2=$(printf '%s' "$_sfw_data" | $_sfw_bin --noflush 2>&1 >/dev/null)
         _sfw_rc2=$?
         if [ "$_sfw_rc2" -eq 0 ]; then
             SF_LAST_ERR=""
             return 0
-        fi
-        if [ "$_sfw_rc2" -eq 2 ] || sf_is_wait_flag_err "$_sfw_err2"; then
-            # shellcheck disable=SC2086
-            _sfw_err3=$(printf '%s' "$_sfw_data" | $_sfw_bin --noflush 2>&1 >/dev/null)
-            _sfw_rc3=$?
-            if [ "$_sfw_rc3" -eq 0 ]; then
-                SF_LAST_ERR=""
-                return 0
-            fi
-            SF_LAST_ERR="${_sfw_err3:-$_sfw_err}"
-            return "$_sfw_rc3"
         fi
         SF_LAST_ERR="${_sfw_err2:-$_sfw_err}"
         return "$_sfw_rc2"
@@ -320,18 +322,25 @@ sf_detach_chain_one() {
     [ "$SF_MODE" = flush ] || sf_still_current
     _sfd_ipt="$1"
     _sfd_ch="$2"
-    [ -n "$_sfd_ipt" ] || return 0
+    _sfd_family="$3"
     _sfd_i=0
-    # shellcheck disable=SC2086
-    while sf_run_ipt $_sfd_ipt -t filter -D OUTPUT -j "$_sfd_ch"; do
+    while [ "$_sfd_i" -lt 16 ]; do
+        # shellcheck disable=SC2086
+        if ! sf_run_ipt $_sfd_ipt -t filter -D OUTPUT -j "$_sfd_ch"; then
+            if ! sf_absent -D; then sf_detach_error -D; return 1; fi
+            break
+        fi
         _sfd_i=$((_sfd_i + 1))
-        [ "$_sfd_i" -ge 16 ] && break
         [ "$SF_DRY" = "1" ] && break
     done
-    # shellcheck disable=SC2086
-    sf_run_ipt $_sfd_ipt -t filter -F "$_sfd_ch" || true
-    # shellcheck disable=SC2086
-    sf_run_ipt $_sfd_ipt -t filter -X "$_sfd_ch" || true
+    for _sfd_op in -F -X; do
+        # shellcheck disable=SC2086
+        if ! sf_run_ipt $_sfd_ipt -t filter "$_sfd_op" "$_sfd_ch" && ! sf_absent "$_sfd_op"; then
+            sf_detach_error "$_sfd_op"
+            return 1
+        fi
+    done
+    return 0
 }
 
 sf_ensure_link_one() {
@@ -366,16 +375,17 @@ sf_ensure_link_one() {
 }
 
 sf_flush_all() {
-    sf_detach_chain_one "$IPT" HNC_SELF_UID
-    sf_detach_chain_one "$IPT" HNC_SELF_DNS
+    sf_detach_chain_one "$IPT" HNC_SELF_UID 4
+    sf_detach_chain_one "$IPT" HNC_SELF_DNS 4
     if [ "$SF_V6_OK" = "1" ]; then
-        sf_detach_chain_one "$IP6T" HNC_SELF_UID
-        sf_detach_chain_one "$IP6T" HNC_SELF_DNS
+        sf_detach_chain_one "$IP6T" HNC_SELF_UID 6
+        sf_detach_chain_one "$IP6T" HNC_SELF_DNS 6
     fi
 }
 
 if [ "$SF_MODE" = "flush" ]; then
     sf_flush_all
+    sf_check_cleanup
     sf_log "flushed HNC_SELF_UID and HNC_SELF_DNS"
     echo "SELF_FIREWALL=off"
     exit 0
@@ -607,7 +617,41 @@ _SF_PARSED=$(awk -v pkgs_file="$_SF_PKGS_IN" -v skip_packages="$_SF_SKIP_PACKAGE
         }
         exit 14
     }
-    function read_uid(start,    k,j,key,val,kind,m,pkg,uid,tgts,n,t,valid,app_id) {
+    function valid_pkg(p) {
+        return length(p)<=160 && p ~ /^[A-Za-z0-9_]+([.][A-Za-z0-9_]+)+$/
+    }
+    # 包名和共享集合均按原文比较，只有旧版无集合的小写记录可做唯一匹配。
+    function owner_ok(u, pkg, start, count,    host,id,sb,i,name) {
+        if (is_protected_pkg(pkg)) return 0
+        if (skip_packages) return 1
+        id=u%100000
+        host=((int(u/100000) in profile) ? u : id)
+        if (id>=20000 && id<=29999) host-=10000
+        if (host in prot_uid || !member_count[host] || !valid_pkg(pkg)) return 0
+        if (host%100000>=10000 && host%100000<=19999) {
+            sb=host+10000
+            if (sb in prot_uid) return 0
+            if (member_count[sb]) {
+                if (member_count[host]!=member_count[sb]) return 0
+                for (i=1; i<=member_count[sb]; i++) {
+                    name=member[sb,i]
+                    if (!((host,name) in by_uid)) return 0
+                }
+            }
+        }
+        if (!count) {
+            if (member_count[host]!=1) return 0
+            if (pkg==tolower(pkg)) return folded[pkg]==member[host,1]
+            return pkg==member[host,1]
+        }
+        if (count!=member_count[host] || !((host,pkg) in by_uid)) return 0
+        for (i=1; i<=count; i++) {
+            name=saved[start,i]
+            if (!((host,name) in by_uid)) return 0
+        }
+        return 1
+    }
+    function read_uid(start,    k,j,key,val,kind,m,pkg,uid,tgts,n,t,valid,app_id,count) {
         if (tok_type[start] != "{" || ++uid_items > 512) exit 14
         for (k=start+1; k<=nt && tok_type[k]!="}"; ) {
             key=tolower(tok_val[k])
@@ -619,7 +663,15 @@ _SF_PARSED=$(awk -v pkgs_file="$_SF_PKGS_IN" -v skip_packages="$_SF_SKIP_PACKAGE
             } else if (key=="mode" || key=="pkg") {
                 if (kind!="S" || escaped[j]) exit 14
                 if (key=="mode") m=tolower(val)
-                else pkg=tolower(val)
+                else pkg=val
+            } else if (key=="packages" && !(kind=="L" && val=="null")) {
+                if (kind!="[") exit 14
+                for (t=j+1; t<=nt && tok_type[t]!="]"; t++) {
+                    if (tok_type[t]==",") continue
+                    if (tok_type[t]!="S" || escaped[t] || !valid_pkg(tok_val[t]) || saved_seen[start,tok_val[t]]++) exit 14
+                    saved[start,++count]=tok_val[t]
+                }
+                if (!count) exit 14
             } else if (key=="block_targets" && !(kind=="L" && val=="null")) {
                 if (kind!="[") exit 14
                 for (t=j+1; t<=nt && tok_type[t]!="]"; t++) {
@@ -635,8 +687,9 @@ _SF_PARSED=$(awk -v pkgs_file="$_SF_PKGS_IN" -v skip_packages="$_SF_SKIP_PACKAGE
         valid=filter_valid_targets(tgts)
         if (n>0 && valid=="") exit 14
         app_id=uid%100000
-        if (app_id>=10000 && app_id<90000 && !(uid in prot_uid) && !(app_id in prot_appid) &&
-            !is_protected_pkg(pkg) && (m!="allow" || valid!="")) {
+        if (count && !pkg) exit 14
+        if (app_id>=10000 && app_id<90000 && (m!="allow" || valid!="")) {
+            if (!owner_ok(uid,pkg,start,count)) { reselect++; return k+1 }
             r_uid[++rcnt]=uid
             r_mode[rcnt]=m
             r_tgts[rcnt]=valid
@@ -690,17 +743,18 @@ _SF_PARSED=$(awk -v pkgs_file="$_SF_PKGS_IN" -v skip_packages="$_SF_SKIP_PACKAGE
     }
     FILENAME == pkgs_file {
         if (!NF || $1 ~ /^#/) next
-        if (NF >= 2 && $2 ~ /^[0-9]+$/ && $2+0<=99999999) {
+        if (NF >= 2 && $1 ~ /^[A-Za-z0-9_]+([.][A-Za-z0-9_]+)*$/ && $2 ~ /^[0-9]+$/ && $2+0<=99999999) {
             package_rows++
             u = $2 + 0
-            pa = u % 100000
-            if (is_protected_pkg($1)) {
-                prot_uid[u] = 1
-                if (pa >= 10000 && pa < 90000) {
-                    prot_appid[pa] = 1
-                    if (pa <= 19999) prot_appid[pa + 10000] = 1
-                }
+            profile[int(u/100000)]=1
+            if (!((u,$1) in by_uid)) {
+                by_uid[u,$1]=1
+                member[u,++member_count[u]]=$1
             }
+            low=tolower($1)
+            if ((low in folded) && folded[low]!=$1) folded[low]=""
+            else folded[low]=$1
+            if (is_protected_pkg($1)) prot_uid[u]=1
         } else bad_packages=1
         next
     }
@@ -769,7 +823,7 @@ _SF_PARSED=$(awk -v pkgs_file="$_SF_PKGS_IN" -v skip_packages="$_SF_SKIP_PACKAGE
                     sb_uid = r_uid[r] + 10000
                     # C064: 多用户/双开应用 appId 在 10000..19999 时自动配对 SDK Sandbox (uid + 10000)
                     if (app_id >= 10000 && app_id <= 19999 && sb_uid <= 99999999 && \
-                        !(sb_uid in seen_uid) && !(sb_uid in prot_uid) && !((sb_uid % 100000) in prot_appid)) {
+                        !(sb_uid in seen_uid)) {
                         ulist[++nu] = sb_uid
                     }
                     ntg = split(r_tgts[r], tarr, ",")
@@ -836,6 +890,7 @@ _SF_PARSED=$(awk -v pkgs_file="$_SF_PKGS_IN" -v skip_packages="$_SF_SKIP_PACKAGE
             }
             print "DNS COMMIT"
         }
+        if (reselect) print "RESELECT " reselect
         printf "DONE %d %d\n", rcnt, dcnt
     }
 ' "$_SF_PKGS_IN" "$SF_TMP/config" 2>/dev/null) || sf_invalid parse
@@ -843,6 +898,13 @@ _SF_PARSED=$(awk -v pkgs_file="$_SF_PKGS_IN" -v skip_packages="$_SF_SKIP_PACKAGE
 _SF_META=$(printf '%s\n' "$_SF_PARSED" | sed -n '1s/^META //p') || sf_invalid meta
 _SF_END=$(printf '%s\n' "$_SF_PARSED" | sed -n '$s/^DONE //p') || sf_invalid meta
 [ "$_SF_END" = "$_SF_META" ] || sf_invalid incomplete
+_SF_WARN=""
+_SF_RESELECT=$(printf '%s\n' "$_SF_PARSED" | sed -n 's/^RESELECT //p') || sf_invalid meta
+case "$_SF_RESELECT" in
+    "") ;;
+    *[!0-9]*) sf_invalid meta ;;
+    *) _SF_WARN=" reselect=$_SF_RESELECT"; sf_log "应用归属发生变化，$_SF_RESELECT 条旧规则已停用，请重新选择" ;;
+esac
 _SF_UCNT=${_SF_META%% *}
 _SF_DCNT=${_SF_META#* }
 case "$_SF_UCNT" in ''|*[!0-9]*) sf_invalid meta ;; esac
@@ -884,13 +946,13 @@ sf_still_current
 
 if [ "$_SF_UCNT" -eq 0 ] && [ "$_SF_DCNT" -eq 0 ]; then
     sf_flush_all
+    sf_check_cleanup
     sf_still_current
-    echo "SELF_FIREWALL=off"
+    echo "SELF_FIREWALL=off$_SF_WARN"
     exit 0
 fi
 
 # C065: 严格核验双栈 restore 与 OUTPUT 挂载退出码, 同时保留缺 xt_string 或无 IPv6 filter 表的内核降级容错
-_SF_RC=0
 
 if [ "$_SF_UCNT" -gt 0 ]; then
     if sf_pipe_restore "$IPT_RESTORE" "${_SF_UID4}
@@ -922,8 +984,8 @@ if [ "$_SF_UCNT" -gt 0 ]; then
         fi
     fi
 else
-    sf_detach_chain_one "$IPT" HNC_SELF_UID
-    [ "$SF_V6_OK" = "1" ] && sf_detach_chain_one "$IP6T" HNC_SELF_UID
+    sf_detach_chain_one "$IPT" HNC_SELF_UID 4
+    [ "$SF_V6_OK" = "1" ] && sf_detach_chain_one "$IP6T" HNC_SELF_UID 6
 fi
 
 if [ "$_SF_DCNT" -gt 0 ]; then
@@ -935,7 +997,7 @@ if [ "$_SF_DCNT" -gt 0 ]; then
         fi
     elif sf_is_xt_string_unsupported "$SF_LAST_ERR"; then
         sf_log "WARN: xt_string missing on ipv4 kernel, HNC_SELF_DNS degraded (UID rules kept)"
-        sf_detach_chain_one "$IPT" HNC_SELF_DNS
+        sf_detach_chain_one "$IPT" HNC_SELF_DNS 4
     else
         sf_log "ERROR: ipv4 restore HNC_SELF_DNS failed: $SF_LAST_ERR"
         _SF_RC=1
@@ -953,15 +1015,15 @@ if [ "$_SF_DCNT" -gt 0 ]; then
             fi
         elif sf_is_xt_string_unsupported "$SF_LAST_ERR" || sf_is_ipv6_unsupported "$SF_LAST_ERR"; then
             sf_log "WARN: xt_string or ipv6 filter unsupported on v6 kernel, HNC_SELF_DNS v6 degraded"
-            sf_detach_chain_one "$IP6T" HNC_SELF_DNS
+            sf_detach_chain_one "$IP6T" HNC_SELF_DNS 6
         else
             sf_log "ERROR: ipv6 restore HNC_SELF_DNS failed: $SF_LAST_ERR"
             _SF_RC=1
         fi
     fi
 else
-    sf_detach_chain_one "$IPT" HNC_SELF_DNS
-    [ "$SF_V6_OK" = "1" ] && sf_detach_chain_one "$IP6T" HNC_SELF_DNS
+    sf_detach_chain_one "$IPT" HNC_SELF_DNS 4
+    [ "$SF_V6_OK" = "1" ] && sf_detach_chain_one "$IP6T" HNC_SELF_DNS 6
 fi
 
 sf_still_current
@@ -970,5 +1032,5 @@ if [ "$_SF_RC" -ne 0 ]; then
     echo "SELF_FIREWALL=error uid_rules=$_SF_UCNT blocked_domains=$_SF_DCNT"
     exit "$_SF_RC"
 fi
-echo "SELF_FIREWALL=on uid_rules=$_SF_UCNT blocked_domains=$_SF_DCNT"
+echo "SELF_FIREWALL=on uid_rules=$_SF_UCNT blocked_domains=$_SF_DCNT$_SF_WARN"
 exit 0

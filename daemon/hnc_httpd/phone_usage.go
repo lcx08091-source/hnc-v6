@@ -34,8 +34,8 @@
 //   v5.20.1: 手机开 VPN 时 `ip route get` 是 tun0 —— 改为优先用 iface_detect.json 的
 //   tethering 上游(phone_usage_upstream.go); tun* 不计数, 本机经 VPN 的字节计在物理口上。
 //
-// 按卡归属: 每 5 分钟刷新一次"默认数据卡"(phone_usage_sim.go), 本分钟的蜂窝增量
-// 全部记给这张卡; 识别不到记 "0|蜂窝(未知卡)"。
+// 按卡归属: 默认卡最长缓存 5 分钟，双卡有新增蜂窝流量或路由变化时提前复核。
+// 无法确认归属的过渡段保留在原始未知桶，报表、告警和校准共用同一份归属证据。
 //
 // 存储(跨月历史账单迁出 32M tmpfs 至 data/, 兼容回退读旧 run/ 并平滑迁移):
 //   data/phone_usage.YYYYMMDD.json  一天一个, 保留 400 天(兼容回退读旧 run/phone_usage.YYYYMMDD.json)
@@ -56,13 +56,18 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"fmt"
 	"log"
+	"maps"
 	"math"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -72,11 +77,13 @@ import (
 
 	"hnc.io/dpid/alert"
 	"hnc.io/dpid/notify"
+	"hnc.io/dpid/runfs"
 	"hnc.io/dpid/tzlocal"
 )
 
 const (
 	puEvery        = 60 * time.Second
+	puCoverageGap  = 10 * time.Minute // 允许 power_sched 的 300 秒低频采样
 	puSimRefresh   = 5 * time.Minute
 	puKeepDays     = 400
 	puUnknownSIM   = "蜂窝(未知卡)"
@@ -131,6 +138,8 @@ func puNetDevSnapshot(b []byte) (map[string][2]uint64, bool) {
 	complete := true
 	out := map[string][2]uint64{}
 	sc := bufio.NewScanner(bytes.NewReader(b))
+	// 短读数无需每次都申请完整的 4 KiB 扫描缓冲，保留长行原有限制。
+	sc.Buffer(make([]byte, 0, min(len(b)+1, 4096)), bufio.MaxScanTokenSize)
 	for sc.Scan() {
 		line := sc.Text()
 		i := strings.IndexByte(line, ':')
@@ -166,9 +175,13 @@ func puNetDevSnapshot(b []byte) (map[string][2]uint64, bool) {
 
 // puCtr 一个接口上次看到的计数器
 type puCtr struct {
-	Ifindex int    `json:"ifindex,omitempty"`
-	Rx      uint64 `json:"rx"`
-	Tx      uint64 `json:"tx"`
+	MissingAt int64  `json:"missing_at,omitempty"`
+	Ifindex   int    `json:"ifindex,omitempty"`
+	Rx        uint64 `json:"rx"`
+	Tx        uint64 `json:"tx"`
+	CellAt    int64  `json:"cell_at,omitempty"`
+	CellSlot  int    `json:"cell_slot,omitempty"`
+	CellSubID int    `json:"cell_sub_id,omitempty"`
 }
 
 // puCounterDelta 计数器差分: 变小视为复位(重启/接口重建), 增量 = 当前值
@@ -190,17 +203,12 @@ func puStepCounters(prev map[string]puCtr, cur map[string]puCtr, baseline bool) 
 		if !baseline {
 			continue
 		}
-		p, ok := prev[name]
-		var d [2]uint64
-		switch {
-		case !ok:
-			d = [2]uint64{c.Rx, c.Tx}
-		case p.Ifindex != 0 && c.Ifindex != 0 && p.Ifindex != c.Ifindex:
-			d = [2]uint64{c.Rx, c.Tx} // 接口被删了又建(同名新 ifindex), 计数从 0 重来
-		default:
-			d = [2]uint64{puCounterDelta(p.Rx, c.Rx), puCounterDelta(p.Tx, c.Tx)}
+		p := prev[name] // 新出现的接口从零算起。
+		if p.Ifindex != 0 && c.Ifindex != 0 && p.Ifindex != c.Ifindex {
+			p = puCtr{} // 同名重建，两方向都从零算起。
 		}
-		if d[0] != 0 || d[1] != 0 {
+		d := [2]uint64{puCounterDelta(p.Rx, c.Rx), puCounterDelta(p.Tx, c.Tx)}
+		if d != ([2]uint64{}) {
 			deltas[name] = d
 		}
 	}
@@ -221,35 +229,37 @@ func puAdd2(a *[2]uint64, b [2]uint64) {
 	a[1] += b[1]
 }
 
-// puResolveUpstream 决定本分钟热点流量走的是哪条上游(cell / wifi / "")。
-// routeClass 是默认路由出口的分类; 用增量交叉校验: 真正的上游本分钟至少要承载
-// 约 80% 的热点字节。都不像时退回路由结果, 路由也未知则取增量大的一边。
+func puBytes(v [2]uint64) uint64 { return v[0] + v[1] }
+
+func puAddEntry(m map[string][2]uint64, k string, delta [2]uint64) {
+	v := m[k]
+	puAdd2(&v, delta)
+	m[k] = v
+}
+
+// 路由已知时，只有另一个上游独自满足热点流量的 80% 才纠正。
+// 路由未知时取增量大的一边，没发生热点流量或没有候选则不猜。
 func puResolveUpstream(routeClass string, cell, wifi, hs uint64) string {
-	if hs == 0 {
-		if routeClass == puClassCell || routeClass == puClassWifi {
-			return routeClass
-		}
-		return ""
-	}
 	enough := func(v uint64) bool { return v*10 >= hs*8 }
-	other := map[string]string{puClassCell: puClassWifi, puClassWifi: puClassCell}
-	val := map[string]uint64{puClassCell: cell, puClassWifi: wifi}
-	if routeClass == puClassCell || routeClass == puClassWifi {
-		if enough(val[routeClass]) {
-			return routeClass
+	switch routeClass {
+	case puClassCell:
+		if !enough(cell) && enough(wifi) {
+			return puClassWifi
 		}
-		if o := other[routeClass]; enough(val[o]) {
-			return o
+	case puClassWifi:
+		if !enough(wifi) && enough(cell) {
+			return puClassCell
 		}
-		return routeClass
+	default:
+		if hs == 0 || cell == 0 && wifi == 0 {
+			return ""
+		}
+		if cell >= wifi {
+			return puClassCell
+		}
+		return puClassWifi
 	}
-	if cell == 0 && wifi == 0 {
-		return ""
-	}
-	if cell >= wifi {
-		return puClassCell
-	}
-	return puClassWifi
+	return routeClass
 }
 
 // puSplitLocal 本机 = 上游总量 − 热点(客户端视角 [下载, 上传] 对应上游 [rx, tx]),
@@ -263,18 +273,72 @@ func puSplitLocal(total [2]uint64, hsClient [2]uint64, isUpstream bool) [2]uint6
 
 // ─── 按天存储 ─────────────────────────────────────────────────────
 
+// 同一小时内的未知蜂窝量保留覆盖区间，跨小时的差分不得缩短到最后一分钟。
+type puPendingCell struct {
+	From  int64  `json:"from"`
+	Until int64  `json:"until"`
+	Bytes uint64 `json:"bytes"`
+}
+
 type puHour struct {
-	Cell    [2]uint64 `json:"cell"`
-	Wifi    [2]uint64 `json:"wifi"`
-	Hotspot [2]uint64 `json:"hotspot"`
-	Local   [2]uint64 `json:"local"`
+	Pending   *puPendingCell `json:"pending_cell,omitempty"`
+	Cell      [2]uint64      `json:"cell"`
+	Wifi      [2]uint64      `json:"wifi"`
+	Hotspot   [2]uint64      `json:"hotspot"`
+	Local     [2]uint64      `json:"local"`
+	LocalCell [2]uint64      `json:"local_cell"`
+	LocalWifi [2]uint64      `json:"local_wifi"`
+}
+
+// 系统按订阅累计，本机按物理槽累计。只记发生过流量的槽号和订阅号，不保存卡号。
+type puCellBinding struct {
+	Slot  int `json:"slot"`
+	SubID int `json:"sub_id"`
+}
+
+func puSlotChanges(days []*puDay, present map[int]puSIM) map[int]bool {
+	bySlot, bySub := puSlotOwners{}, puSlotOwners{}
+	for _, d := range days {
+		for _, b := range d.CellBindings {
+			bySlot.claim(b.Slot, b.SubID)
+			bySub.claim(b.SubID, b.Slot)
+		}
+	}
+	for slot, sim := range present {
+		if sim.SubID > 0 {
+			bySlot.claim(slot, sim.SubID)
+			bySub.claim(sim.SubID, slot)
+		}
+	}
+	changed := map[int]bool{}
+	for slot, subID := range bySlot {
+		if subID == 0 || bySub[subID] == 0 {
+			changed[slot] = true
+		}
+	}
+	return changed
+}
+
+// 同轮其他接口可能已连续采样。只有迟到的这部分差分不能精确分期。
+type puCellGap struct {
+	From  int64     `json:"from"`
+	Until int64     `json:"until"`
+	Key   string    `json:"key"`
+	Bytes [2]uint64 `json:"bytes"`
 }
 
 // puDay 一天的累计。所有 [2]uint64 都是 [rx, tx](hotspot 是客户端视角 [下载, 上传])。
 type puDay struct {
-	Checkpoint int64 `json:"checkpoint,omitempty"` // 与当次已提交计数一致，防止重放更旧的恢复副本
-	// 当日把未知桶整体转入一张卡时，记录去向与累计转入量。
-	// 归属条件保证只可能转给同一张卡，不能把已经校准过的字节当作新增。
+	CellBindings      []puCellBinding      `json:"cell_bindings,omitempty"`
+	HistoryIncomplete bool                 `json:"history_incomplete,omitempty"`
+	DayStart          int64                `json:"day_start,omitempty"`
+	DayEnd            int64                `json:"day_end,omitempty"`
+	DateUncertain     bool                 `json:"date_uncertain,omitempty"`
+	CellGaps          []puCellGap          `json:"cell_gaps,omitempty"`
+	ConfirmedCell     map[string][2]uint64 `json:"confirmed_cell,omitempty"` // 同日可独立确认的增量
+	Version           int                  `json:"version,omitempty"`
+	Checkpoint        int64                `json:"checkpoint,omitempty"` // 与当次已提交计数一致，防止重放更旧的恢复副本
+	// 旧版曾把未知桶写入默认卡，保留当时的去向与转入量，用于还原校准基数。
 	MergedSlot  int                  `json:"merged_slot,omitempty"`
 	MergedBytes uint64               `json:"merged_bytes,omitempty"`
 	Date        string               `json:"date"`                  // YYYYMMDD 本地
@@ -289,7 +353,7 @@ type puDay struct {
 }
 
 func newPuDay(date string) *puDay {
-	return &puDay{Date: date, Cell: map[string][2]uint64{}, LocalSIM: map[string][2]uint64{},
+	return &puDay{Version: 1, Date: date, Cell: map[string][2]uint64{}, LocalSIM: map[string][2]uint64{},
 		HsVia: map[string][2]uint64{}, Hours: map[string]*puHour{}}
 }
 
@@ -310,11 +374,24 @@ func (d *puDay) normalize(date string) {
 }
 
 func (d *puDay) clone() *puDay {
-	b, _ := json.Marshal(d)
-	x := &puDay{}
-	_ = json.Unmarshal(b, x)
-	x.normalize(d.Date)
-	return x
+	x := *d
+	x.ConfirmedCell = maps.Clone(d.ConfirmedCell)
+	x.CellBindings = slices.Clone(d.CellBindings)
+	x.CellGaps = slices.Clone(d.CellGaps)
+	x.Cell, x.LocalSIM, x.HsVia = maps.Clone(d.Cell), maps.Clone(d.LocalSIM), maps.Clone(d.HsVia)
+	x.Hours = make(map[string]*puHour, len(d.Hours))
+	for k, h := range d.Hours {
+		if h != nil {
+			v := *h
+			// 查询与落盘释放 e.mu 后继续读快照，不能共享采样端正累加的待确认区间。
+			if h.Pending != nil {
+				window := *h.Pending
+				v.Pending = &window
+			}
+			x.Hours[k] = &v
+		}
+	}
+	return &x
 }
 
 func puDayPath(hncDir, date string) string {
@@ -327,7 +404,7 @@ func puLegacyDayPath(hncDir, date string) string {
 
 func puDecodeDay(b []byte, date string) *puDay {
 	var d *puDay
-	if json.Unmarshal(b, &d) != nil || d == nil || (d.Date != "" && d.Date != date) || (d.Date == "" && d.Cell == nil) {
+	if json.Unmarshal(b, &d) != nil || d == nil || (d.Date != "" && d.Date != date) {
 		return nil
 	}
 	d.normalize(date)
@@ -351,46 +428,15 @@ func puLoadDay(hncDir, date string) (*puDay, bool) {
 	return newPuDay(date), false
 }
 
-var puWriteSeq atomic.Uint64
-
-// puWriteAtomic 严格遵循死定律七: Write / Sync / Close / Rename 任一步失败(特别是 ENOSPC)时
-// 立即 os.Remove(tmp), 严禁遗留 0 字节 .tmp.* 孤儿文件。
+// 日账和待重试快照共用写入、同步及回收，只清理自己成功创建的临时文件。
 func puWriteAtomic(path string, b []byte) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
-	seq := puWriteSeq.Add(1)
-	tmp := fmt.Sprintf("%s.tmp.%d.%d", path, os.Getpid(), seq)
-	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL|os.O_TRUNC, 0o644)
-	if err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	if _, err := f.Write(b); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := f.Close(); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	return nil
+	return runfs.WriteAtomic(path, b, 0o644, false)
 }
 
 func puSaveDay(hncDir string, d *puDay) error {
-	if err := os.MkdirAll(filepath.Join(hncDir, "data"), 0o755); err != nil {
-		return err
-	}
 	b, err := json.Marshal(d)
 	if err != nil {
 		return err
@@ -489,6 +535,35 @@ func puDefaultConfig() puConfig {
 	return puConfig{BillingDay: 1, PlanGB: map[string]float64{"1": 0, "2": 0}, WarnPercent: puDefaultWarn}
 }
 
+// 与 encoding/json 的结构体匹配规则一致。旧版大小写变体不能在清除校准后
+// 作为扩展字段写回，否则下一次读取会再次加载已经清除的值。
+func phoneConfigField(key string) string {
+	for _, name := range [...]string{"billing_day", "plan_gb", "anchor_gb", "anchor_base", "anchor_ns_base", "anchor_at", "anchor_cut", "anchor_cycle", "warn_percent", "use_netstats"} {
+		if strings.EqualFold(key, name) {
+			return name
+		}
+	}
+	return ""
+}
+
+// RC2 在只改提醒时也会把原字段和规范字段一起写回。套餐有两个为零的
+// 默认槽位，校准则要区分缺失与显式零。字节基线不能经 float64 比较。
+func samePhoneField(name string, a, b json.RawMessage) bool {
+	if bytes.Equal(a, b) {
+		return true
+	}
+	if name == "plan_gb" || name == "anchor_gb" {
+		var x, y map[string]float64
+		if name == "plan_gb" {
+			x, y = puDefaultConfig().PlanGB, puDefaultConfig().PlanGB
+		}
+		return json.Unmarshal(a, &x) == nil && json.Unmarshal(b, &y) == nil && (x == nil) == (y == nil) && maps.Equal(x, y)
+	}
+	x, y := jsontext.Value(a).Clone(), jsontext.Value(b).Clone()
+	order := jsontext.ReorderRawObjects(true)
+	return x.Format(order) == nil && y.Format(order) == nil && bytes.Equal(x, y)
+}
+
 // 备份、读取和局部修改共用同一份定义，缺字段才使用默认值。
 // 字段损坏时返回错误，不能把一整份套餐和校准锚点都清空。
 func decodePhoneConfig(raw []byte) (puConfig, map[string]json.RawMessage, error) {
@@ -496,8 +571,22 @@ func decodePhoneConfig(raw []byte) (puConfig, map[string]json.RawMessage, error)
 	bad := func(key string) (puConfig, map[string]json.RawMessage, error) {
 		return puConfig{}, nil, fmt.Errorf("本机流量配置字段无效 %s", key)
 	}
-	if json.Unmarshal(raw, &fields) != nil || fields == nil {
+	if jsonv2.Unmarshal(raw, &fields) != nil || fields == nil || !validBillingDayKey(fields) {
 		return bad("root")
+	}
+	for key, value := range fields {
+		name := phoneConfigField(key)
+		if name == "" || name == key {
+			continue
+		}
+		if old, exists := fields[name]; exists {
+			if !samePhoneField(name, old, value) {
+				return bad(name)
+			}
+		} else {
+			fields[name] = value
+		}
+		delete(fields, key)
 	}
 	if day, exists := fields["billing_day"]; exists {
 		var v any
@@ -546,7 +635,26 @@ func decodePhoneConfig(raw []byte) (puConfig, map[string]json.RawMessage, error)
 	return c, fields, nil
 }
 
-func readPhoneConfig(hncDir string) (puConfig, map[string]json.RawMessage, error) {
+// 采样器运行时复用设备控制器已载入的来源。首拍之前只读持久记录，不创建控制器。
+func previousPhoneBillingSource(hncDir string) (string, error) {
+	if e := activePhoneUsage(hncDir); e != nil && e.env.billingSource != nil {
+		if source, loaded := e.env.billingSource(); loaded {
+			return source, nil
+		}
+	}
+	raw, _, err := readBackupRegular(filepath.Join(hncDir, "data", backupLocalCtlState), v6BackupMaxBodyBytes)
+	if os.IsNotExist(err) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	previous, err := decodePolicyState(raw)
+	return previous.BillingSource, err
+}
+
+// 明确设置新结算日时仍校验原套餐文件，但不依赖待替换的旧结算日来源。
+func readPhoneConfig(hncDir string, explicitDay bool) (puConfig, map[string]json.RawMessage, error) {
 	b, _, err := readBackupRegular(puConfigPath(hncDir), v6BackupMaxBodyBytes)
 	c := puDefaultConfig()
 	var fields map[string]json.RawMessage
@@ -556,10 +664,21 @@ func readPhoneConfig(hncDir string) (puConfig, map[string]json.RawMessage, error
 	if err != nil && !os.IsNotExist(err) {
 		return puConfig{}, nil, err
 	}
-	if fields["billing_day"] == nil {
+	if !explicitDay && fields["billing_day"] == nil {
+		previous, err := previousPhoneBillingSource(hncDir)
+		if err != nil {
+			return puConfig{}, nil, err
+		}
+		// 套餐与计费日必须来自同一份文件。已确认本次没有独立计费日，
+		// 只读继承来源，避免再次打开时读到下一份配置的计费日。
+		inherited, _ := inheritedBillingSnapshot(hncDir, nil, previous)
+		day := inherited.day
+		if day == 0 {
+			return puConfig{}, nil, fmt.Errorf("无法确认原计费日")
+		}
 		// 仅兼容手机套餐也允许的 1 至 28 日。历史设备配额的 29 至 31 日
 		// 仍按自身的月末规则执行，不能用手机套餐的缺省值覆盖。
-		if day := readBillingSnapshot(hncDir, nil, "").day; day > 0 && day <= 28 {
+		if day <= 28 {
 			c.BillingDay = day
 		}
 	}
@@ -581,19 +700,18 @@ func encodePhoneConfig(c puConfig, old map[string]json.RawMessage, explicitDay b
 		delete(fields, "billing_day")
 	}
 	for k, v := range old {
-		switch k {
-		case "billing_day", "plan_gb", "anchor_gb", "anchor_base", "anchor_ns_base", "anchor_at", "anchor_cut", "anchor_cycle", "warn_percent", "use_netstats":
-		default:
+		if phoneConfigField(k) == "" {
 			fields[k] = v
 		}
 	}
 	return json.MarshalIndent(fields, "", "  ")
 }
 
+// 不可读时 BillingDay 为 0，后台对账与告警均暂停。
 func puLoadConfig(hncDir string) puConfig {
-	c, _, err := readPhoneConfig(hncDir)
+	c, _, err := readPhoneConfig(hncDir, false)
 	if err != nil {
-		return puDefaultConfig()
+		return puConfig{}
 	}
 	return c
 }
@@ -616,9 +734,9 @@ func puCutForDay(d *puDay, slot int) (assigned, unknown uint64) {
 		s, _ := puSplitKey(key)
 		switch s {
 		case slot:
-			assigned += v[0] + v[1]
+			assigned += puBytes(v)
 		case 0:
-			unknown += v[0] + v[1]
+			unknown += puBytes(v)
 		}
 	}
 	return
@@ -647,139 +765,117 @@ func (c puConfig) alignAnchorBases(days []*puDay, target int) {
 		}
 		var base uint64
 		for _, d := range days {
+			// 跨过校准时刻的延迟差分只计入原始实测量。
+			for _, g := range d.CellGaps {
+				if g.From < cut.At && cut.At < g.Until {
+					s, _ := puSplitKey(g.Key)
+					if s == slot || s == 0 && target == slot {
+						base += puBytes(g.Bytes)
+					}
+				}
+			}
 			if d.Date > cut.Date {
 				continue
 			}
-			to := target
-			var assigned, unknown uint64
-			if d.Date == cut.Date {
-				assigned, unknown = cut.Assigned, cut.Unknown
-				if d.MergedBytes > cut.Merged {
-					// 录入时的未知桶已经整桶落到确定卡槽，之后切卡也不再跟随推断。
-					to = d.MergedSlot
-				}
-			} else {
+			assigned, unknown, merged := cut.Assigned, cut.Unknown, cut.Merged
+			if d.Date < cut.Date {
 				assigned, unknown = puCutForDay(d, slot)
+				merged = d.MergedBytes
+			}
+			// 旧账曾把未确认量写入默认卡。录入前的基数也按本次归属还原。
+			if d.MergedSlot == slot {
+				assigned = puSub(assigned, merged)
 			}
 			base += assigned
-			if to == slot {
-				base += unknown
+			if target == slot {
+				base += unknown + merged
 			}
 		}
 		c.AnchorBase[key] = base
 	}
 }
 
-// puSlotBytesForDays 计算给定日切片中某物理卡槽的 HNC 累计蜂窝流量(含单卡确定性归并)。
-func puSlotBytesForDays(hncDir string, days []*puDay, cycStart, now time.Time, slotNum int) uint64 {
-	if len(days) == 0 || slotNum <= 0 {
-		return 0
+// 录入两张卡或更改账期时，同一个日期区间只读取和归并一次。
+func puAnchorTotals(e *puEngine, days []*puDay, r *calResult) map[int]*puSimAgg {
+	if len(days) == 0 {
+		return map[int]*puSimAgg{}
 	}
-	agg := puAggSIM(days)
-	eng := activePhoneUsage(hncDir)
-	var calRes *calResult
-	if cal := calGet(hncDir); cal != nil {
-		if r := cal.result(); calUsable(r, cycStart, now) {
-			calRes = r
-		}
-	}
-	maxSlots, presentSlots, slotsKnown := 2, map[int]puSIM(nil), false
-	if eng != nil {
-		maxSlots, presentSlots, slotsKnown = eng.simTopologySnapshot()
-	}
-	targetSlot, carrierHint := puPickUniqueCellSlot(calRes, maxSlots, presentSlots, slotsKnown)
-	_ = puReconcileAndStripInvalidSlots(agg, maxSlots, targetSlot, carrierHint)
-	if a := agg[slotNum]; a != nil {
-		return a.Rx + a.Tx
-	}
-	return 0
+	p := e.simSnapshot()
+	snapshot, _ := p.filterSlots(r, days)
+	return p.slotTotals(days, snapshot).bySlot
 }
 
-// puSlotBytesBetweenDays 计算左闭右开整日窗口 [dStart, dEndExcl) 内某物理卡槽的 HNC 累计蜂窝字节数。
-func puSlotBytesBetweenDays(hncDir string, slotNum int, dStart, dEndExcl, cycStart, now time.Time) (uint64, error) {
-	if !dStart.Before(dEndExcl) || slotNum <= 0 {
-		return 0, nil
+func (c *puConfig) clearAnchor(slot string) {
+	delete(c.AnchorCut, slot)
+	delete(c.AnchorGB, slot)
+	delete(c.AnchorBase, slot)
+	delete(c.AnchorNsBase, slot)
+	delete(c.AnchorAt, slot)
+}
+
+// 旧配置可能只保存过部分锚点字段，各字段按需补齐。
+func puPutAnchor[T any](m *map[string]T, slot string, value T) {
+	if *m == nil {
+		*m = make(map[string]T)
 	}
-	startStr := dStart.Format("20060102")
-	endStr := dEndExcl.Format("20060102")
-	inclusiveEnd := dEndExcl.Add(-time.Second)
-	rawDays, err := puReadDays(hncDir, activePhoneUsage(hncDir), dStart, inclusiveEnd)
+	(*m)[slot] = value
+}
+
+// 两个账期起点之间取左闭右开的整日区间。缩短账期时，被移出的日期不能借用新账期的系统证据。
+func puMovedAnchorTotals(dir string, old, start time.Time, r *calResult) (map[int]*puSimAgg, error) {
+	from, to := start, old
+	if start.After(old) {
+		from, to, r = old, start, nil
+	}
+	e := activePhoneUsage(dir)
+	days, err := puReadDays(dir, e, from, to.Add(-time.Second))
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	filtered := make([]*puDay, 0, len(rawDays))
-	for _, d := range rawDays {
-		if d != nil && d.Date >= startStr && d.Date < endStr {
-			filtered = append(filtered, d)
-		}
-	}
-	return puSlotBytesForDays(hncDir, filtered, cycStart, now, slotNum), nil
+	return puAnchorTotals(e, days, r), nil
 }
 
-// puMigrateCycleAnchors 在计费日变更或账期推进时逐卡审视现有手动校准锚点:
-// 仅淘汰 AnchorAt < newCycStart 的过期锚点; 当前新账期内仍然有效的锚点保留 AnchorGB, 重算 AnchorBase 并同步更新 AnchorCycle。
+// 仅清理新账期之前的锚点，仍生效的锚点按同一分界调整录入基数。
 func puMigrateCycleAnchors(hncDir string, c *puConfig, prevCycleStr string, newCycStart, now time.Time) error {
 	newCycStr := newCycStart.Format("20060102")
 	if prevCycleStr == newCycStr {
 		return nil
 	}
-	newStartUnix := newCycStart.Unix()
-	oldCycStart, hasOldStart := calDayTime(prevCycleStr, now.Location())
-	for _, slot := range []string{"1", "2"} {
-		hasGB := false
-		if c.AnchorGB != nil {
-			_, hasGB = c.AnchorGB[slot]
-		}
-		anchorAt := int64(0)
-		if c.AnchorAt != nil {
-			anchorAt = c.AnchorAt[slot]
-		}
-		if !hasGB || anchorAt < newStartUnix {
-			delete(c.AnchorCut, slot)
-			if c.AnchorGB != nil {
-				delete(c.AnchorGB, slot)
-			}
-			if c.AnchorBase != nil {
-				delete(c.AnchorBase, slot)
-			}
-			if c.AnchorNsBase != nil {
-				delete(c.AnchorNsBase, slot)
-			}
-			if c.AnchorAt != nil {
-				delete(c.AnchorAt, slot)
-			}
+	old, known := calDayTime(prevCycleStr, now.Location())
+	cal := calSnapshot(hncDir).forUsage(*c, newCycStart, now)
+	var moved map[int]*puSimAgg
+	for i, slot := range []string{"1", "2"} {
+		at := c.AnchorAt[slot]
+		if _, ok := c.AnchorGB[slot]; !ok || at < newCycStart.Unix() {
+			c.clearAnchor(slot)
 			continue
 		}
-		slotNum, _ := strconv.Atoi(slot)
-		if c.AnchorBase == nil {
-			c.AnchorBase = map[string]uint64{}
-		}
-		oldBase := c.AnchorBase[slot]
-		if hasOldStart {
-			if newCycStart.After(oldCycStart) {
-				diff, err := puSlotBytesBetweenDays(hncDir, slotNum, oldCycStart, newCycStart, newCycStart, now)
-				if err != nil {
-					return err
-				}
-				c.AnchorBase[slot] = puSub(oldBase, diff)
-			} else if newCycStart.Before(oldCycStart) {
-				diff, err := puSlotBytesBetweenDays(hncDir, slotNum, newCycStart, oldCycStart, newCycStart, now)
-				if err != nil {
-					return err
-				}
-				c.AnchorBase[slot] = oldBase + diff
-			}
-		} else {
-			anchorTime := time.Unix(anchorAt, 0).In(now.Location())
-			days, err := puReadDays(hncDir, activePhoneUsage(hncDir), newCycStart, anchorTime)
+		base := c.AnchorBase[slot]
+		if !known {
+			// 旧版没有可用的原账期，须按每张卡自己的录入时刻截断。
+			e := activePhoneUsage(hncDir)
+			days, err := puReadDays(hncDir, e, newCycStart, time.Unix(at, 0).In(now.Location()))
 			if err != nil {
 				return err
 			}
-			c.AnchorBase[slot] = puSlotBytesForDays(hncDir, days, newCycStart, now, slotNum)
+			base = puAnchorTotals(e, days, cal)[i+1].billable()
+		} else if !newCycStart.Equal(old) {
+			if moved == nil {
+				var err error
+				moved, err = puMovedAnchorTotals(hncDir, old, newCycStart, cal)
+				if err != nil {
+					return err
+				}
+			}
+			diff := moved[i+1].billable()
+			if newCycStart.After(old) {
+				base = puSub(base, diff)
+			} else {
+				base += diff
+			}
 		}
-		if c.AnchorNsBase != nil {
-			delete(c.AnchorNsBase, slot)
-		}
+		puPutAnchor(&c.AnchorBase, slot, base)
+		delete(c.AnchorNsBase, slot)
 	}
 	if len(c.AnchorGB) > 0 || prevCycleStr != "" {
 		c.AnchorCycle = newCycStr
@@ -787,90 +883,137 @@ func puMigrateCycleAnchors(hncDir string, c *puConfig, prevCycleStr string, newC
 	return nil
 }
 
+type puConfigEdit struct {
+	changed, needAnchor bool
+	anchors             [2]struct {
+		present, clear bool
+		gb             float64
+	}
+}
+
+func puParseGB(s string) (float64, bool) {
+	v, err := strconv.ParseFloat(s, 64)
+	return v, err == nil && v >= 0 && v <= puMaxPlanGB
+}
+
+// 校验全部输入后才能补采或迁移。缺省锚点保持原值，显式空串表示清除。
+func (edit *puConfigEdit) parse(c *puConfig, p map[string]string) string {
+	if v := strings.TrimSpace(p["billing_day"]); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 || n > 28 {
+			return "billing_day must be 1-28"
+		}
+		c.BillingDay, edit.changed = n, true
+	}
+	for i, key := range []string{"plan_sim1_gb", "plan_sim2_gb"} {
+		if v := strings.TrimSpace(p[key]); v != "" {
+			n, ok := puParseGB(v)
+			if !ok {
+				return key + " must be 0-100000 (GB, 0 = no plan)"
+			}
+			c.PlanGB[strconv.Itoa(i+1)], edit.changed = n, true
+		}
+	}
+	if v := strings.TrimSpace(p["warn_percent"]); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 || n > 100 {
+			return "warn_percent must be 1-100"
+		}
+		c.WarnPercent, edit.changed = n, true
+	}
+	if v := strings.ToLower(strings.TrimSpace(p["use_netstats"])); v != "" {
+		switch v {
+		case "auto", "prefer", "off":
+			c.UseNetstats, edit.changed = v, true
+		default:
+			return "use_netstats must be auto|prefer|off"
+		}
+	}
+	for i, key := range []string{"anchor_sim1_gb", "anchor_sim2_gb"} {
+		v, ok := p[key]
+		if !ok {
+			continue
+		}
+		a := &edit.anchors[i]
+		a.present, edit.changed = true, true
+		v = strings.TrimSpace(v)
+		if v == "" || v == "-1" || strings.EqualFold(v, "clear") {
+			a.clear = true
+			continue
+		}
+		a.gb, ok = puParseGB(v)
+		if !ok {
+			return key + " must be 0-100000 or -1 to clear"
+		}
+		edit.needAnchor = true
+	}
+	return ""
+}
+
+func (edit puConfigEdit) applyAnchors(c *puConfig, days []*puDay, totals map[int]*puSimAgg, start, now time.Time) {
+	for i, a := range edit.anchors {
+		if !a.present {
+			continue
+		}
+		slot := strconv.Itoa(i + 1)
+		if a.clear {
+			c.clearAnchor(slot)
+			continue
+		}
+		c.AnchorCycle = start.Format("20060102")
+		puPutAnchor(&c.AnchorGB, slot, a.gb)
+		puPutAnchor(&c.AnchorBase, slot, totals[i+1].billable())
+		puPutAnchor(&c.AnchorAt, slot, now.Unix())
+		puPutAnchor(&c.AnchorCut, slot, puNewAnchorCut(days, i+1, now))
+		// 后台 CheckedAt 仅标记任务开始，不是录入时的系统基准。
+		// AnchorAt 后的系统窗口就绪前，使用刚记录的 HNC 同源差分。
+		delete(c.AnchorNsBase, slot)
+	}
+}
+
 func actionPhoneUsageSetAt(hncDir string, p map[string]string, now time.Time) actionResp {
 	if err := checkConfigWriteTarget(hncDir); err != nil {
 		return actionResp{OK: false, Error: "config_unavailable", Detail: err.Error()}
 	}
-	c, old, err := readPhoneConfig(hncDir)
-	if err != nil {
-		return actionResp{OK: false, Error: "config_unavailable", Detail: "本机流量配置损坏或不可读，已保留原件，请修复后重试"}
+	// 账期换算可能耗时。先记录原件，完成计算后再在配置锁内校验代次并发布。
+	source, err := os.Lstat(puConfigPath(hncDir))
+	if err != nil && !os.IsNotExist(err) {
+		return actionResp{Error: "config_unavailable", Detail: "本机流量配置不可读"}
 	}
 	explicitDay := strings.TrimSpace(p["billing_day"]) != ""
-	if old == nil && !explicitDay {
-		// 首次保存套餐可以不传结算日。之前使用过本机计费文件的设备若
-		// 暂时丢失该文件，禁止无关的预警修改把它重新建立为默认账期。
-		state, _, readErr := readBackupRegular(filepath.Join(hncDir, "data", backupLocalCtlState), v6BackupMaxBodyBytes)
-		var previous struct {
-			Source string `json:"billing_source"`
-		}
-		if !os.IsNotExist(readErr) && (readErr != nil || json.Unmarshal(state, &previous) != nil || previous.Source == billingPhone) {
-			return actionResp{OK: false, Error: "config_unavailable", Detail: "之前的计费配置不可读，请恢复原文件或明确设置新的结算日"}
-		}
+	c, old, err := readPhoneConfig(hncDir, explicitDay)
+	if err != nil {
+		return actionResp{Error: "config_unavailable", Detail: "套餐配置或计费日不可读，已保留原件，请恢复配置后重试"}
+	}
+	var edit puConfigEdit
+	if detail := edit.parse(&c, p); detail != "" {
+		return actionResp{Error: "bad params", Detail: detail}
 	}
 	prevCycleStr := c.AnchorCycle
-	changed := 0
-	if v, ok := p["billing_day"]; ok && strings.TrimSpace(v) != "" {
-		n, err := strconv.Atoi(strings.TrimSpace(v))
-		if err != nil || n < 1 || n > 28 {
-			return actionResp{OK: false, Error: "bad params", Detail: "billing_day must be 1-28"}
-		}
-		c.BillingDay = n
-		changed++
-	}
-	for slot, key := range map[string]string{"1": "plan_sim1_gb", "2": "plan_sim2_gb"} {
-		if v, ok := p[key]; ok && strings.TrimSpace(v) != "" {
-			f, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
-			if err != nil || math.IsNaN(f) || f < 0 || f > puMaxPlanGB {
-				return actionResp{OK: false, Error: "bad params", Detail: key + " must be 0-100000 (GB, 0 = no plan)"}
-			}
-			c.PlanGB[slot] = f
-			changed++
-		}
-	}
-	if v, ok := p["warn_percent"]; ok && strings.TrimSpace(v) != "" {
-		n, err := strconv.Atoi(strings.TrimSpace(v))
-		if err != nil || n < 1 || n > 100 {
-			return actionResp{OK: false, Error: "bad params", Detail: "warn_percent must be 1-100"}
-		}
-		c.WarnPercent = n
-		changed++
-	}
-	if v, ok := p["use_netstats"]; ok && strings.TrimSpace(v) != "" { // v5.21
-		switch v = strings.ToLower(strings.TrimSpace(v)); v {
-		case "auto", "prefer", "off":
-			c.UseNetstats = v
-			changed++
-		default:
-			return actionResp{OK: false, Error: "bad params", Detail: "use_netstats must be auto|prefer|off"}
-		}
-	}
-	needAnchor := false
-	// 先校验锚点参数合法性, 确保非法输入整体拒绝、不发生半截迁移
-	for _, key := range []string{"anchor_sim1_gb", "anchor_sim2_gb"} {
-		if v, ok := p[key]; ok {
-			sv := strings.TrimSpace(v)
-			if sv == "" || sv == "-1" || strings.EqualFold(sv, "clear") {
-				continue
-			}
-			f, err := strconv.ParseFloat(sv, 64)
-			if err != nil || math.IsNaN(f) || f < 0 || f > puMaxPlanGB {
-				return actionResp{OK: false, Error: "bad params", Detail: key + " must be 0-100000 or -1 to clear"}
-			}
-			needAnchor = true
-		}
-	}
 
+	eng := activePhoneUsage(hncDir)
+	if edit.needAnchor && eng != nil {
+		// 掌厅校准要补采最新计数。后台已在采样时，先报告忙碌，
+		// 不在配置锁内等待外部命令，也不用上一轮的时间窗口。
+		if !eng.sampleMu.TryLock() {
+			return actionResp{Error: "usage_busy", Detail: "正在采样流量，请稍后重试，未更改配置"}
+		}
+		defer eng.sampleMu.Unlock()
+	}
+	now, err = puBillingAt(hncDir, eng, now)
+	if err != nil && (edit.needAnchor || prevCycleStr != "") {
+		return actionResp{Error: "usage_unavailable", Detail: err.Error()}
+	}
+	now, pending := clockReportAt(hncDir, now)
+	if pending && edit.needAnchor {
+		return actionResp{Error: "usage_unavailable", Detail: "系统时间待确认，暂时无法校准"}
+	}
 	cycStart := puCycleStart(now, c.BillingDay)
-	cycStr := cycStart.Format("20060102")
+
 	var cycDays []*puDay
-	if needAnchor {
-		if eng := activePhoneUsage(hncDir); eng != nil {
-			// 本次掌厅读数已包含上轮采样之后的用量。只补采一次，
-			// 两卡共用一个时点。后台正在取样时不在配置锁内等待外部命令。
-			if !eng.sampleMu.TryLock() {
-				return actionResp{Error: "usage_busy", Detail: "正在采样流量，请稍后重试，未更改配置"}
-			}
-			defer eng.sampleMu.Unlock()
+	var calRes *calResult
+	if edit.needAnchor {
+		if eng != nil {
 			if eng.tickSample(now, true) == nil {
 				return actionResp{Error: "usage_unavailable", Detail: "未能读取最新流量，请稍后重试，未更改配置"}
 			}
@@ -878,7 +1021,8 @@ func actionPhoneUsageSetAt(hncDir string, p map[string]string, now time.Time) ac
 				return actionResp{Error: "usage_unavailable", Detail: "流量账单保存失败，未更改配置，请检查存储后重试"}
 			}
 		}
-		cycDays, err = puReadDays(hncDir, activePhoneUsage(hncDir), cycStart, now)
+		calRes = calSnapshot(hncDir).forUsage(c, cycStart, now)
+		cycDays, err = puReadDays(hncDir, eng, cycStart, now)
 		if err != nil {
 			return actionResp{Error: "usage_unavailable", Detail: err.Error()}
 		}
@@ -887,61 +1031,35 @@ func actionPhoneUsageSetAt(hncDir string, p map[string]string, now time.Time) ac
 		return actionResp{Error: "usage_unavailable", Detail: err.Error()}
 	}
 
-	for slot, key := range map[string]string{"1": "anchor_sim1_gb", "2": "anchor_sim2_gb"} {
-		if v, ok := p[key]; ok {
-			sv := strings.TrimSpace(v)
-			if sv == "" || sv == "-1" || strings.EqualFold(sv, "clear") {
-				delete(c.AnchorCut, slot)
-				if c.AnchorGB != nil {
-					delete(c.AnchorGB, slot)
-				}
-				if c.AnchorBase != nil {
-					delete(c.AnchorBase, slot)
-				}
-				if c.AnchorNsBase != nil {
-					delete(c.AnchorNsBase, slot)
-				}
-				if c.AnchorAt != nil {
-					delete(c.AnchorAt, slot)
-				}
-				changed++
-				continue
-			}
-			f, _ := strconv.ParseFloat(sv, 64)
-			c.AnchorCycle = cycStr
-			if c.AnchorGB == nil {
-				c.AnchorGB = map[string]float64{}
-			}
-			if c.AnchorBase == nil {
-				c.AnchorBase = map[string]uint64{}
-			}
-			if c.AnchorAt == nil {
-				c.AnchorAt = map[string]int64{}
-			}
-			slotNum, _ := strconv.Atoi(slot)
-			baseBytes := puSlotBytesForDays(hncDir, cycDays, cycStart, now, slotNum)
-			c.AnchorGB[slot] = f
-			c.AnchorBase[slot] = baseBytes
-			c.AnchorAt[slot] = now.Unix()
-			if c.AnchorCut == nil {
-				c.AnchorCut = map[string]puAnchorCut{}
-			}
-			c.AnchorCut[slot] = puNewAnchorCut(cycDays, slotNum, now)
-			// 系统总量是后台上次对账的缓存。CheckedAt 仅标记任务开始，
-			// 即便同秒也不是录入时的基准。沿用 AnchorAt 后的系统窗口；
-			// 该窗口就绪前使用上面刚记录的 HNC 同源差分。
-			delete(c.AnchorNsBase, slot)
-			changed++
-		}
+	var totals map[int]*puSimAgg
+	if edit.needAnchor {
+		totals = puAnchorTotals(eng, cycDays, calRes)
 	}
-	if changed == 0 {
+	edit.applyAnchors(&c, cycDays, totals, cycStart, now)
+	if !edit.changed {
 		return actionResp{OK: false, Error: "bad params", Detail: "nothing to set (billing_day / plan_sim1_gb / plan_sim2_gb / warn_percent / use_netstats)"}
 	}
+	return c.publish(hncDir, old, explicitDay, source)
+}
+
+// 耗时的采样和账期换算已结束，配置锁只覆盖版本复核与原子替换。
+func (c puConfig) publish(hncDir string, old map[string]json.RawMessage, explicitDay bool, source os.FileInfo) actionResp {
 	b, err := encodePhoneConfig(c, old, explicitDay)
 	if err != nil {
 		return actionResp{OK: false, Error: "write failed", Detail: err.Error()}
 	}
-	if err := writeFileAtomicWithPerm(puConfigPath(hncDir), b, 0600); err != nil {
+	release, err := acquireConfigWriteLock(hncDir)
+	if err != nil {
+		return actionResp{Error: "config_unavailable", Detail: err.Error()}
+	}
+	current, statErr := os.Lstat(puConfigPath(hncDir))
+	if statErr != nil && !os.IsNotExist(statErr) || !sameStatusFile(source, current) {
+		release()
+		return actionResp{Error: "config_unavailable", Detail: "本机流量配置已变化，请刷新后重试"}
+	}
+	err = writeFileAtomicWithPerm(puConfigPath(hncDir), b, 0600)
+	release()
+	if err != nil {
 		return actionResp{OK: false, Error: "write failed", Detail: err.Error()}
 	}
 	invalidateJSONCaches(puConfigPath(hncDir))
@@ -1006,9 +1124,13 @@ type puEnv struct {
 	// 模拟环境(sim_merge.go): 今天模拟设备的热点流量, 客户端视角 [下载, 上传] 按小时;
 	// ok=false 表示关闭。只在 report 里叠加到今天的副本上, 不进 e.day、不落盘、不参与告警。
 	simHotspot func(now time.Time) ([24][2]uint64, bool)
+	// 来源与是否已成功加载设备账。
+	billingSource func() (string, bool)
 }
 
 type puState struct {
+	Zone       *puBillingZone   `json:"billing_zone,omitempty"`
+	Coverage   puCoverage       `json:"coverage,omitzero"`
 	Checkpoint int64            `json:"checkpoint,omitempty"`
 	Days       []*puDay         `json:"pending_days,omitempty"`
 	BootID     string           `json:"boot_id"`
@@ -1023,22 +1145,19 @@ type puIfaceInfo struct {
 }
 
 // puEngine 整机与按卡流量统计引擎。
-// 死定律二: 64 位原子字段置于结构体 offset 0, 保证 32 位 armeabi-v7a 8 字节边界对齐。
 type puEngine struct {
-	simAtNs       atomic.Int64 // offset 0: 上次 SIM 探测 UnixNano
-	simCachedSlot atomic.Int32
-	loadedFlag    atomic.Bool
-
-	sampleMu     sync.Mutex // 后台采样与手动校准共用，查询不持此锁。
+	loaded       atomic.Bool // 首轮成功恢复后只置位一次，查询和采样共用。
+	sampleMu     sync.Mutex  // 后台采样与手动校准共用，查询不持此锁。
 	mu           sync.Mutex
 	hncDir       string
 	env          puEnv
 	day          *puDay
 	dirty        bool
 	pendingDays  map[string]*puDay // 跨零点尚未成功落盘的历史脏日快照(写失败保留重试)
+	zone         *puBillingZone
+	coverage     puCoverage
 	prev         map[string]puCtr
 	baseline     bool
-	loaded       bool
 	checkpoint   int64
 	bootRecorded bool // 冷启动标记与本轮告警均已持久化
 	bootID       string
@@ -1073,14 +1192,13 @@ func puStatePath(hncDir string) string {
 	return filepath.Join(hncDir, "run", "phone_usage_state.json")
 }
 
-// loadState 首轮: 读持久化计数器决定基线策略(见文件头)。调用方持锁。
-func (e *puEngine) loadState() {
-	var boot string
+// 首轮采样先在锁外读取恢复候选，取得 e.mu 后再核对是否已有其他调用完成恢复。
+func (e *puEngine) initialState() (boot string, st *puState, err error) {
 	if e.env.bootID != nil {
 		boot = e.env.bootID()
 	}
-	st, err := puReadState(e.hncDir)
-	e.applyLoadedStateLocked(boot, st, err)
+	st, err = puReadState(e.hncDir)
+	return
 }
 
 func (e *puEngine) applyLoadedStateLocked(boot string, st *puState, readErr error) {
@@ -1088,13 +1206,13 @@ func (e *puEngine) applyLoadedStateLocked(boot string, st *puState, readErr erro
 		e.lastErr = "无法读取流量采样状态，已保留原文件"
 		return
 	}
-	e.loaded = true
-	e.loadedFlag.Store(true)
+	e.loaded.Store(true)
 	e.bootID = boot
 	if st == nil {
 		return
 	}
 	e.checkpoint = st.Checkpoint
+	e.zone = st.Zone
 	for _, d := range st.Days {
 		e.pendingDays[d.Date] = d
 	}
@@ -1105,6 +1223,9 @@ func (e *puEngine) applyLoadedStateLocked(boot string, st *puState, readErr erro
 		e.prev = map[string]puCtr{} // 确认手机重启，计入开机到首次采样之间的流量
 	} else if st.Counters != nil {
 		e.prev = st.Counters // 同次开机或 boot_id 暂不可读，按接口复位规则续算
+		if e.bootID != "" && e.bootID == st.BootID {
+			e.coverage = st.Coverage
+		}
 	} else {
 		return // 只有冷启动标记且不能证明换了 boot，不重复收取整机累计
 	}
@@ -1156,8 +1277,6 @@ func (e *puEngine) applySIMProbeLocked(p puSIMProbe, now time.Time) {
 	}
 	e.simSlotsKnown = p.SlotsKnown || e.maxSlots == 1
 	e.simAt = now
-	e.simAtNs.Store(now.UnixNano())
-	e.simCachedSlot.Store(int32(e.sim.Slot))
 }
 
 func (e *puEngine) effMaxSlotsLocked() int {
@@ -1167,95 +1286,56 @@ func (e *puEngine) effMaxSlotsLocked() int {
 	return 2
 }
 
-func (e *puEngine) simTopologySnapshot() (maxSlots int, present map[int]puSIM, known bool) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	maxSlots = e.effMaxSlotsLocked()
+// 同一锁内复制活动卡及在位卡，供信号、报表、套餐告警和校准共用。
+func (e *puEngine) simSnapshotLocked() puSIMProbe {
+	n := e.effMaxSlotsLocked()
+	p := puSIMProbe{Active: e.sim, MaxSlots: n, SlotsKnown: e.simSlotsKnown || n == 1}
+	// applySIMProbeLocked 已按物理槽过滤。
 	if len(e.simSlots) > 0 {
-		present = make(map[int]puSIM, len(e.simSlots))
-		for k, v := range e.simSlots {
-			if k >= 1 && k <= maxSlots {
-				present[k] = v
-			}
-		}
+		p.Slots = maps.Clone(e.simSlots)
 	}
-	known = e.simSlotsKnown || maxSlots == 1
-	return maxSlots, present, known
+	return p
 }
 
-func puNetstatsOtherSlotActiveToday(cal *calResult, date string, curSlot, maxSlots int) bool {
-	if cal == nil || !cal.NetstatsOK || curSlot < 1 || curSlot > maxSlots {
-		return false
+func (e *puEngine) simSnapshot() puSIMProbe {
+	if e == nil {
+		return puSIMProbe{MaxSlots: 2}
 	}
-	if cal.TodayDate != "" && date != "" && cal.TodayDate != date {
-		return false
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.simSnapshotLocked()
+}
+
+func (e *puEngine) simTopologySnapshot() (int, map[int]puSIM, bool) {
+	p := e.simSnapshot()
+	return p.MaxSlots, p.Slots, p.SlotsKnown
+}
+
+// 同一蜂窝口也可能切换数据卡。时刻、卡槽和基线在同一锁内判断，外部探测仍在锁外。
+func (e *puEngine) needsSIMProbe(now time.Time, s *puSample, complete bool) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	at, last := now.UnixNano(), e.simAt.UnixNano()
+	// 探测成功后，即便没有在位卡也会留下非 nil 的卡槽表。
+	if e.simSlots == nil || last == 0 || at < last || at-last >= int64(puSimRefresh) {
+		return true
 	}
-	for _, c := range cal.NetstatsCellBySim {
-		if c.Slot != curSlot && c.TodayTotal > 0 {
+	if complete && s.up.routeIface() != e.lastUpIf.routeIface() {
+		return true
+	}
+	for name, c := range s.cur {
+		if puClassifyIface(name, s.hs) != puClassCell {
+			continue
+		}
+		if e.sim.Slot <= 0 && (c.Rx != 0 || c.Tx != 0) {
+			return true
+		}
+		p := e.prev[name]
+		if complete && (c.Rx != p.Rx || c.Tx != p.Tx || c.Ifindex != p.Ifindex) {
 			return true
 		}
 	}
 	return false
-}
-
-// puReconcileDayUnknownSIM 当日内确认了真实上网物理卡 curSIM(Slot >= 1) 时,
-// 若今日记录中存在 "0|蜂窝(未知卡)"(或任何 slot<=0 桶)且今日仅出现过 curSIM.Slot 这唯一一个有效物理卡槽,
-// 直接把今日 slot=0 字节归并进 curSIM.key() 并删除未知卡键。
-func puReconcileDayUnknownSIM(d *puDay, curSIM puSIM, maxSlots int) bool {
-	return puReconcileDayUnknownSIMWithCal(d, curSIM, maxSlots, nil)
-}
-
-func puReconcileDayUnknownSIMWithCal(d *puDay, curSIM puSIM, maxSlots int, cal *calResult) bool {
-	if d == nil || curSIM.Slot < 1 || curSIM.Slot > maxSlots {
-		return false
-	}
-	if puNetstatsOtherSlotActiveToday(cal, d.Date, curSIM.Slot, maxSlots) {
-		// 当日还有其他订阅流量，包括无法映射到在位卡的旧订阅，保留未知桶。
-		return false
-	}
-	var unkKeys []string
-	for k := range d.Cell {
-		slot, _ := puSplitKey(k)
-		if slot <= 0 {
-			unkKeys = append(unkKeys, k)
-		} else if slot != curSIM.Slot {
-			// 今日已出现另一张有效物理卡槽流量, 不做单日盲目归并
-			return false
-		}
-	}
-	for k := range d.LocalSIM {
-		slot, _ := puSplitKey(k)
-		if slot > 0 && slot != curSIM.Slot {
-			return false
-		}
-	}
-	if len(unkKeys) == 0 {
-		return false
-	}
-	sort.Strings(unkKeys)
-	dstKey := curSIM.key()
-	for _, uk := range unkKeys {
-		if uk == dstKey {
-			continue
-		}
-		if cv, ok := d.Cell[uk]; ok {
-			curV := d.Cell[dstKey]
-			puAdd2(&curV, cv)
-			d.Cell[dstKey] = curV
-			if cv != ([2]uint64{}) {
-				d.MergedSlot = curSIM.Slot
-				d.MergedBytes += cv[0] + cv[1]
-			}
-			delete(d.Cell, uk)
-		}
-		if lv, ok := d.LocalSIM[uk]; ok {
-			curLV := d.LocalSIM[dstKey]
-			puAdd2(&curLV, lv)
-			d.LocalSIM[dstKey] = curLV
-			delete(d.LocalSIM, uk)
-		}
-	}
-	return true
 }
 
 func (e *puEngine) snapshotPendingDaysLocked() []*puDay {
@@ -1282,251 +1362,326 @@ func (e *puEngine) tick(now time.Time) map[string][2]uint64 {
 	return e.tickSample(now, false)
 }
 
-// 手动校准只补读接口计数，沿用本采样窗口的上游和卡槽。不得在配置请求内调用 ip/dumpsys。
-func (e *puEngine) tickSample(now time.Time, manual bool) map[string][2]uint64 {
-	raw, err := e.env.readNetDev()
-	parsed, complete := puNetDevSnapshot(raw)
-	if err != nil {
-		e.mu.Lock()
-		e.lastTick = now
-		e.lastErr = err.Error()
-		e.mu.Unlock()
-		return nil
-	}
+type puSample struct {
+	cur    map[string]puCtr
+	hs     string
+	up     puUpInfo
+	probe  puSIMProbe
+	probed bool
+}
 
-	var ui puUpInfo
-	hs := ""
+func (e *puEngine) ifaceIndex(name string) int {
+	if e.env.ifindex != nil {
+		return e.env.ifindex(name)
+	}
+	return 0
+}
+
+// 所有外部命令都在 e.mu 外。手动校准只补读接口计数，沿用本窗口的上游和卡槽。
+func (e *puEngine) sampleInputs(now time.Time, manual bool, parsed map[string][2]uint64, complete bool) puSample {
+	s := puSample{cur: make(map[string]puCtr, len(parsed))}
 	if manual {
 		e.mu.Lock()
-		hs, ui = e.lastHS, e.lastUpIf
+		s.hs, s.up = e.lastHS, e.lastUpIf
 		e.mu.Unlock()
 	} else if e.env.hotspotIface != nil {
-		hs = e.env.hotspotIface()
+		s.hs = e.env.hotspotIface()
 	}
-	cur := make(map[string]puCtr, len(parsed))
-	hasCellIface := false
 	for name, v := range parsed {
-		idx := 0
-		if e.env.ifindex != nil {
-			idx = e.env.ifindex(name)
-		}
-		cur[name] = puCtr{Ifindex: idx, Rx: v[0], Tx: v[1]}
-		if !hasCellIface && puClassifyIface(name, hs) == puClassCell && (v[0] > 0 || v[1] > 0) {
-			hasCellIface = true
-		}
+		s.cur[name] = puCtr{Ifindex: e.ifaceIndex(name), Rx: v[0], Tx: v[1]}
 	}
+	if manual {
+		s.up = s.up.normalized()
+		return s
+	}
+	if e.env.upstreamInfo != nil {
+		s.up = e.env.upstreamInfo()
+	} else if e.env.upstream != nil {
+		s.up.Local = e.env.upstream()
+	}
+	s.up = s.up.normalized()
+	if e.needsSIMProbe(now, &s, complete) {
+		s.probe, s.probed = e.probeSIMOutsideLock()
+	}
+	return s
+}
 
-	// 锁外采集上游路由出口(可能调用 `ip route get 1.1.1.1` 子进程)
-	if !manual && e.env.upstreamInfo != nil {
-		ui = e.env.upstreamInfo()
-	} else if !manual && e.env.upstream != nil {
-		ui.Local = e.env.upstream()
+// SIM 拓扑可独立刷新。残帧和未确认时钟不消费计数，跳变只重建基线。
+func (e *puEngine) prepareSampleLocked(now time.Time, s *puSample, complete bool) bool {
+	if s.probed {
+		e.applySIMProbeLocked(s.probe, now)
 	}
-	ui = ui.normalized()
-
-	// 锁外按需刷新 SIM 物理卡槽状态(可能调用 `dumpsys isub` / `telephony.registry` / 回退 `content query`)
-	nowNs := now.UnixNano()
-	lastSimNs := e.simAtNs.Load()
-	needSim := lastSimNs == 0 ||
-		nowNs-lastSimNs >= int64(puSimRefresh) ||
-		nowNs < lastSimNs ||
-		(e.simCachedSlot.Load() <= 0 && hasCellIface)
-	var simProbeRes puSIMProbe
-	var didProbeSim bool
-	if needSim && !manual {
-		simProbeRes, didProbeSim = e.probeSIMOutsideLock()
-	}
-
-	var bootStr string
-	var saved *puState
-	var stateErr error
-	needInitLoad := !e.loadedFlag.Load()
-	if needInitLoad {
-		if e.env.bootID != nil {
-			bootStr = e.env.bootID()
-		}
-		saved, stateErr = puReadState(e.hncDir)
-	}
-
-	var calRes *calResult
-	if cal := calGet(e.hncDir); cal != nil {
-		calRes = cal.result()
-	}
-
-	e.mu.Lock()
-	e.lastTick = now
-	e.lastErr = ""
-	if !e.loaded {
-		if needInitLoad {
-			e.applyLoadedStateLocked(bootStr, saved, stateErr)
-		} else {
-			e.loadState()
-		}
-		if !e.loaded {
-			e.mu.Unlock()
-			return nil
-		}
-	}
-	if didProbeSim {
-		e.applySIMProbeLocked(simProbeRes, now)
-	}
-	// SIM 拓扑独立于流量计数，仍然用于展示和对账已保存的用量。
 	if !complete {
+		e.coverage.From = 0
 		e.lastErr = "网络接口计数不完整，已保留上次采样基线"
-		e.mu.Unlock()
-		return nil
+		return false
 	}
-
-	// v5.20: 时钟不可信 -> 不消费计数器(恢复后差分记到正确的天); 跳变或长时间
-	// 不可信后恢复 -> 重建基线, 不把跨跳变的一大坨字节记进一个小时/错的天。
 	e.guard.name = "phone_usage"
 	switch e.guard.step(e.hncDir, now) {
 	case clockInsane:
-		e.mu.Unlock()
-		return nil
+		e.lastErr = "系统时间待确认，已保留上次采样基线"
+		return false
 	case clockJump:
-		_, e.prev = puStepCounters(nil, cur, false)
-		e.baseline = true
+		e.prev, e.baseline = s.cur, true
+		e.coverage = puCoverage{}
+		e.lastErr = "系统时间发生跳变，已重建采样基线"
+		return false
+	}
+	if e.zone == nil {
+		e.zone = puFirstZone(now)
+		e.bootRecorded = false
+	}
+	return true
+}
+
+func (e *puEngine) tickSample(now time.Time, manual bool) map[string][2]uint64 {
+	raw, err := e.env.readNetDev()
+	if err != nil {
+		e.mu.Lock()
+		e.lastTick, e.coverage.From, e.lastErr = now, 0, err.Error()
 		e.mu.Unlock()
 		return nil
 	}
-	deltas, next := puStepCounters(e.prev, cur, e.baseline)
+	parsed, complete := puNetDevSnapshot(raw)
+	s := e.sampleInputs(now, manual, parsed, complete)
+	var boot string
+	var saved *puState
+	if !e.loaded.Load() {
+		boot, saved, err = e.initialState()
+	}
 
-	e.lastHS = hs
-	var ifs []puIfaceInfo
-	var cell, wifi, hsIf [2]uint64
-	for name := range cur {
-		cls := puClassifyIface(name, hs)
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.lastTick, e.lastErr = now, ""
+	if !e.loaded.Load() {
+		e.applyLoadedStateLocked(boot, saved, err)
+		if !e.loaded.Load() {
+			return nil
+		}
+	}
+	if e.zone != nil {
+		now = now.In(e.zone.loc)
+	}
+	if !e.prepareSampleLocked(now, &s, complete) {
+		return nil
+	}
+
+	midnight := puMidnight(now).Unix()
+	delta, next := e.sampleDeltaLocked(now, midnight, &s)
+	if delta.cell == ([2]uint64{}) && delta.wifi == ([2]uint64{}) && delta.hotspot == ([2]uint64{}) {
+		e.acceptCounters(now, next, nil, midnight, 0)
+	} else {
+		// 先确认日账可写入内存。坏账未修复时，下一轮仍能从原基线续算。
+		if !e.selectDayLocked(now.Format("20060102")) {
+			return nil
+		}
+		e.acceptCounters(now, next, e.day, midnight, delta.from)
+		e.day.record(now, &delta)
+		e.dirty = true
+	}
+	return map[string][2]uint64{"cell": delta.cell, "wifi": delta.wifi, "hotspot": delta.hotspot,
+		"local_cell": delta.localCell, "local_wifi": delta.localWifi}
+}
+
+// 同一次开机下保留缺行蜂窝口的最后读数。新接口接替时，仍需核对最近的卡槽和订阅。
+func (e *puEngine) retainMissingLocked(now int64, hs string, next map[string]puCtr) (recent puCtr) {
+	for name, prev := range e.prev {
+		if prev.CellAt > recent.CellAt {
+			recent = prev
+		}
+		if _, seen := next[name]; seen || puClassifyIface(name, e.lastHS) == "" && puClassifyIface(name, hs) == "" {
+			continue
+		}
+		idx := e.ifaceIndex(name)
+		prev.MissingAt = cmp.Or(prev.MissingAt, now)
+		fresh := now-prev.MissingAt <= int64(puCoverageGap/time.Second)
+		if idx > 0 && prev.Ifindex > 0 {
+			if idx != prev.Ifindex {
+				continue
+			}
+		} else if prev.CellAt == 0 && !fresh {
+			continue
+		}
+		next[name] = prev
+		if fresh {
+			e.lastErr = "网络接口统计缺行，已保留上次计数"
+		}
+	}
+	return recent
+}
+
+type puSampleDelta struct {
+	cell, confirmed, wifi, hotspot, localCell, localWifi [2]uint64
+	upstream                                             string
+	sim                                                  puSIM
+	from                                                 int64
+	gaps                                                 []puCellGap
+}
+
+// 缺行、跨日和换卡逐接口判断。两端订阅不同时，不把过渡段给任一端。
+func (d *puSampleDelta) addCell(prev puCtr, v [2]uint64, through, midnight, now int64) {
+	from := cmp.Or(prev.CellAt, through)
+	if d.from == 0 || from < d.from {
+		d.from = from
+	}
+	cross := puSpansDay(from, midnight, now)
+	if cross || prev.MissingAt > 0 {
+		d.gaps = append(d.gaps, puCellGap{From: from, Until: now, Bytes: v})
+	}
+	if !cross {
+		puAdd2(&d.confirmed, v)
+	}
+	if prev.CellSlot > 0 && prev.CellSlot != d.sim.Slot || prev.CellSubID > 0 && d.sim.SubID > 0 && prev.CellSubID != d.sim.SubID {
+		d.sim = puSIM{Carrier: puUnknownSIM}
+	}
+	puAdd2(&d.cell, v)
+}
+
+func (e *puEngine) sampleDeltaLocked(now time.Time, midnight int64, s *puSample) (puSampleDelta, map[string]puCtr) {
+	deltas, next := puStepCounters(e.prev, s.cur, e.baseline)
+	recent := e.retainMissingLocked(now.Unix(), s.hs, next)
+	d := puSampleDelta{sim: e.sim, from: recent.CellAt}
+	e.lastHS, e.lastUpIf = s.hs, s.up
+	e.lastIfs = e.lastIfs[:0]
+	for name, c := range s.cur {
+		cls := puClassifyIface(name, s.hs)
 		if cls == "" {
 			continue
 		}
-		ifs = append(ifs, puIfaceInfo{Name: name, Class: cls})
-		d := deltas[name]
+		e.lastIfs = append(e.lastIfs, puIfaceInfo{Name: name, Class: cls})
+		v := deltas[name]
 		switch cls {
 		case puClassCell:
-			puAdd2(&cell, d)
+			c.CellAt, c.CellSlot, c.CellSubID = now.Unix(), e.sim.Slot, e.sim.SubID
+			next[name] = c
+			if v == ([2]uint64{}) {
+				continue
+			}
+			prev := e.prev[name]
+			if prev.CellAt == 0 {
+				prev = recent
+			}
+			d.addCell(prev, v, e.coverage.Through, midnight, now.Unix())
 		case puClassWifi:
-			puAdd2(&wifi, d)
+			puAdd2(&d.wifi, v)
 		case puClassHotspot:
-			puAdd2(&hsIf, d)
+			puAdd2(&d.hotspot, [2]uint64{v[1], v[0]}) // 热点口 tx 是客户端下载
 		}
 	}
-	sort.Slice(ifs, func(i, j int) bool { return ifs[i].Name < ifs[j].Name })
-	e.lastIfs = ifs
-	hsClient := [2]uint64{hsIf[1], hsIf[0]} // 热点口 tx = 客户端下载
-
-	e.lastUpIf = ui
-	routeClass := puClassifyIface(strings.TrimPrefix(ui.routeIface(), "v4-"), hs) // clat 口归到底层 rmnet
-	upstream := puResolveUpstream(routeClass, cell[0]+cell[1], wifi[0]+wifi[1], hsClient[0]+hsClient[1])
-	if upstream != "" {
-		e.lastUp = upstream
+	slices.SortFunc(e.lastIfs, func(a, b puIfaceInfo) int { return strings.Compare(a.Name, b.Name) })
+	if d.cell == ([2]uint64{}) {
+		d.from = 0
 	}
-	localCell := puSplitLocal(cell, hsClient, upstream == puClassCell)
-	localWifi := puSplitLocal(wifi, hsClient, upstream == puClassWifi)
-
-	out := map[string][2]uint64{"cell": cell, "wifi": wifi, "hotspot": hsClient,
-		"local_cell": localCell, "local_wifi": localWifi}
-
-	maxSlots := e.effMaxSlotsLocked()
-	date := now.Format("20060102")
-	if cell == ([2]uint64{}) && wifi == ([2]uint64{}) && hsClient == ([2]uint64{}) {
-		e.prev, e.baseline = next, true
-		if e.day != nil && e.day.Date == date && e.sim.Slot >= 1 {
-			if puReconcileDayUnknownSIMWithCal(e.day, e.sim, maxSlots, calRes) {
-				e.dirty = true
-			}
-		}
-		e.mu.Unlock()
-		return out
+	if d.sim.Slot > e.effMaxSlotsLocked() {
+		d.sim = puSIM{Carrier: puUnknownSIM}
 	}
+	route := puClassifyIface(strings.TrimPrefix(s.up.routeIface(), "v4-"), s.hs)
+	d.upstream = puResolveUpstream(route, puBytes(d.cell), puBytes(d.wifi), puBytes(d.hotspot))
+	e.lastUp = cmp.Or(d.upstream, e.lastUp)
+	d.localCell = puSplitLocal(d.cell, d.hotspot, d.upstream == puClassCell)
+	d.localWifi = puSplitLocal(d.wifi, d.hotspot, d.upstream == puClassWifi)
+	return d, next
+}
 
-	if e.day == nil || e.day.Date != date {
-		pd := e.pendingDays[date]
-		var day *puDay
-		if pd != nil {
-			day = pd.clone()
-		} else {
-			day, _ = puLoadDay(e.hncDir, date)
-			if day == nil {
-				e.lastErr = date + " 流量账单不可读，已保留原文件和采样基线"
-				e.mu.Unlock()
-				return nil
-			}
+// 跨日先找可用的日账，再将旧脏账排入重试。落盘前不能丢弃昨天的快照。
+func (e *puEngine) selectDayLocked(date string) bool {
+	if e.day != nil && e.day.Date == date {
+		return true
+	}
+	var day *puDay
+	if pd := e.pendingDays[date]; pd != nil {
+		day = pd.clone()
+	} else {
+		var exists bool
+		day, exists = puLoadDay(e.hncDir, date)
+		if day == nil {
+			e.lastErr = date + " 流量账单不可读，已保留原文件和采样基线"
+			return false
 		}
-		if e.day != nil && e.dirty {
-			if e.pendingDays == nil {
-				e.pendingDays = map[string]*puDay{}
-			}
-			// 跨零点先把昨日脏账放入 pendingDays, 落盘成功前绝不丢弃
-			e.pendingDays[e.day.Date] = e.day.clone()
-			if len(e.pendingDays) > 32 {
-				oldest := ""
-				for k := range e.pendingDays {
-					if oldest == "" || k < oldest {
-						oldest = k
-					}
-				}
-				if oldest != "" && oldest != e.day.Date {
-					delete(e.pendingDays, oldest)
+		if !exists && e.coverage.Recorded[date] {
+			day.HistoryIncomplete = true
+		}
+	}
+	if e.day != nil && e.dirty {
+		if e.pendingDays == nil {
+			e.pendingDays = map[string]*puDay{}
+		}
+		e.pendingDays[e.day.Date] = e.day.clone()
+		if len(e.pendingDays) > 32 {
+			oldest := ""
+			for k := range e.pendingDays {
+				if oldest == "" || k < oldest {
+					oldest = k
 				}
 			}
+			if oldest != "" && oldest != e.day.Date {
+				delete(e.pendingDays, oldest)
+			}
 		}
-		e.day, e.dirty = day, pd != nil
 	}
-	e.prev, e.baseline = next, true
-	d := e.day
-	if cell != ([2]uint64{}) {
-		curSIM := e.sim
-		if curSIM.Slot > maxSlots {
-			curSIM = puSIM{Slot: 0, Carrier: puUnknownSIM}
-		}
-		key := curSIM.key()
-		v := d.Cell[key]
-		puAdd2(&v, cell)
-		d.Cell[key] = v
-		lv := d.LocalSIM[key]
-		puAdd2(&lv, localCell)
-		d.LocalSIM[key] = lv
-	}
-	if e.sim.Slot >= 1 && e.sim.Slot <= maxSlots {
-		_ = puReconcileDayUnknownSIMWithCal(d, e.sim, maxSlots, calRes)
-	}
-	puAdd2(&d.Wifi, wifi)
-	puAdd2(&d.Hotspot, hsClient)
-	puAdd2(&d.LocalCell, localCell)
-	puAdd2(&d.LocalWifi, localWifi)
-	if hsClient != ([2]uint64{}) {
-		via := upstream
-		if via == "" {
-			via = "unknown"
-		}
-		v := d.HsVia[via]
-		puAdd2(&v, hsClient)
-		d.HsVia[via] = v
-	}
-	hk := strconv.Itoa(now.Hour())
-	h := d.Hours[hk]
+	e.day = day
+	return true
+}
+
+func (d *puDay) record(now time.Time, x *puSampleDelta) {
+	k := strconv.Itoa(now.Hour())
+	h := d.Hours[k]
 	if h == nil {
 		h = &puHour{}
-		d.Hours[hk] = h
+		d.Hours[k] = h
 	}
-	puAdd2(&h.Cell, cell)
-	puAdd2(&h.Wifi, wifi)
-	puAdd2(&h.Hotspot, hsClient)
-	puAdd2(&h.Local, localCell)
-	puAdd2(&h.Local, localWifi)
-	e.dirty = true
-
-	e.mu.Unlock()
-	return out
+	if x.cell != ([2]uint64{}) {
+		if x.sim.Slot > 0 && x.sim.SubID > 0 {
+			binding := puCellBinding{Slot: x.sim.Slot, SubID: x.sim.SubID}
+			if !slices.Contains(d.CellBindings, binding) {
+				d.CellBindings = append(d.CellBindings, binding)
+			}
+		}
+		key := x.sim.key()
+		puAddEntry(d.Cell, key, x.cell)
+		puAddEntry(d.LocalSIM, key, x.localCell)
+		for _, g := range x.gaps {
+			g.Key = key
+			d.CellGaps = append(d.CellGaps, g)
+		}
+		if d.DateUncertain && x.confirmed != ([2]uint64{}) {
+			if d.ConfirmedCell == nil {
+				d.ConfirmedCell = map[string][2]uint64{}
+			}
+			puAddEntry(d.ConfirmedCell, key, x.confirmed)
+		}
+		if x.sim.Slot <= 0 {
+			if h.Pending == nil {
+				h.Pending = &puPendingCell{From: x.from}
+			}
+			h.Pending.From = min(h.Pending.From, x.from)
+			h.Pending.Until = max(h.Pending.Until, now.Unix())
+			h.Pending.Bytes += puBytes(x.cell)
+		}
+		puAdd2(&h.Cell, x.cell)
+	}
+	if x.hotspot != ([2]uint64{}) {
+		puAddEntry(d.HsVia, cmp.Or(x.upstream, "unknown"), x.hotspot)
+	}
+	puAdd2(&d.Wifi, x.wifi)
+	puAdd2(&d.Hotspot, x.hotspot)
+	puAdd2(&d.LocalCell, x.localCell)
+	puAdd2(&d.LocalWifi, x.localWifi)
+	puAdd2(&h.Wifi, x.wifi)
+	puAdd2(&h.Hotspot, x.hotspot)
+	puAdd2(&h.Local, x.localCell)
+	puAdd2(&h.Local, x.localWifi)
+	puAdd2(&h.LocalCell, x.localCell)
+	puAdd2(&h.LocalWifi, x.localWifi)
 }
 
 // flush 落盘待重试跨日账单 + 当天 + 状态, 平滑迁移旧 run/ 账单并清理 400 天前的文件
 func (e *puEngine) flush(now time.Time) {
-	if !clockSane(e.hncDir, now) {
+	now, err := puBillingAt(e.hncDir, e, now)
+	if err != nil || !clockSane(e.hncDir, now) {
 		return
 	}
-	if e.loadedFlag.Load() {
+	if e.loaded.Load() {
 		if err := e.persist(now); err != nil {
 			e.mu.Lock()
 			e.lastErr = "流量账单待重试，请检查存储"
@@ -1572,9 +1727,25 @@ func (e *puEngine) days(from, to time.Time) ([]*puDay, error) {
 
 func puReadDays(hncDir string, e *puEngine, from, to time.Time) ([]*puDay, error) {
 	var out []*puDay
-	for t := puMidnight(from); !t.After(to); t = tzlocal.DayStart(t, 1) {
-		date := t.Format("20060102")
-		var d *puDay
+	// 首拍之前也可能有校准或查询。恢复候选不可读时不得用旧日账代替。
+	var recovering map[string]*puDay
+	if e == nil || !e.loaded.Load() {
+		st, err := puReadState(hncDir)
+		if err != nil {
+			return nil, fmt.Errorf("流量采样状态不可读，已保留原件：%w", err)
+		}
+		if st != nil && len(st.Days) > 0 {
+			recovering = make(map[string]*puDay, len(st.Days))
+			for _, day := range st.Days {
+				recovering[day.Date] = day
+			}
+		}
+	}
+	for t := puMidnight(from); !t.After(to); {
+		dayStart := t
+		t = tzlocal.DayStart(t, 1)
+		date := dayStart.Format("20060102")
+		d := recovering[date]
 		if e != nil {
 			e.mu.Lock()
 			if e.day != nil && e.day.Date == date {
@@ -1594,71 +1765,63 @@ func puReadDays(hncDir string, e *puEngine, from, to time.Time) ([]*puDay, error
 				continue
 			}
 		}
+		if d.uncertainBounds(dayStart.Unix(), t.Unix()) {
+			d.DateUncertain = true
+			d.ConfirmedCell = nil
+		}
 		out = append(out, d)
 	}
 	return out, nil
 }
 
-// daysWithSim = days, 再把模拟热点流量叠加到今天那天(副本)上: 热点 += 模拟字节,
-// 上游按蜂窝算(蜂窝 += 同样字节, 记给当前默认数据卡, hotspot_via.cell += ), 本机不变。
-// 返回叠加的合计(客户端视角)与是否叠加过。
-func (e *puEngine) daysWithSim(from, to, now time.Time) ([]*puDay, [2]uint64, bool, error) {
-	days, err := e.days(from, to)
-	var tot [2]uint64
+// 展示区间和账期共用同一份原始日账。先读展示区间，保留坏账的报错顺序，
+// 仅在账期更长时补读前段，避免同一天前后两次查询恰好跨过一轮采样。
+type puReportWindow struct {
+	days, cycle  []*puDay
+	preview      [2]uint64
+	previewHours [24]uint64
+	simulated    bool
+}
+
+func (e *puEngine) reportWindow(period string, since, start, now time.Time) (puReportWindow, error) {
+	days, err := e.days(since, now)
 	if err != nil {
-		return nil, tot, false, err
+		return puReportWindow{}, err
 	}
-	if e.env.simHotspot == nil || now.Before(puMidnight(from)) || now.After(to) {
-		return days, tot, false, nil
-	}
-	hours, ok := e.env.simHotspot(now)
-	if !ok {
-		return days, tot, false, nil
-	}
-	date := now.Format("20060102")
-	var today *puDay
-	for _, d := range days {
-		if d.Date == date {
-			today = d
+	w := puReportWindow{days: days, cycle: days}
+	if e.env.simHotspot != nil && !now.Before(puMidnight(since)) {
+		if hours, ok := e.env.simHotspot(now); ok {
+			w.addPreview(now.Format("20060102"), hours)
 		}
 	}
-	if today == nil {
-		today = newPuDay(date)
-		days = append(days, today) // 今天是区间最后一天, 追加在末尾保持顺序
-	}
-	e.mu.Lock()
-	simCopy := e.sim
-	if simCopy.Slot <= 0 {
-		simCopy = puSIM{Slot: 1, Carrier: "中国移动"}
-	}
-	key := simCopy.key()
-	e.mu.Unlock()
-	for h := 0; h < 24; h++ {
-		v := hours[h]
-		if v == ([2]uint64{}) {
-			continue
+	switch {
+	case period == "cycle":
+		w.cycle = w.days
+	case since.After(start):
+		earlier, err := e.days(start, since.Add(-time.Second))
+		if err != nil {
+			return puReportWindow{}, err
 		}
-		puAdd2(&tot, v)
-		hk := strconv.Itoa(h)
-		x := today.Hours[hk]
-		if x == nil {
-			x = &puHour{}
-			today.Hours[hk] = x
+		w.cycle = append(earlier, days...)
+	case since.Before(start):
+		key := start.Format("20060102")
+		for len(w.cycle) > 0 && w.cycle[0].Date < key {
+			w.cycle = w.cycle[1:]
 		}
-		puAdd2(&x.Hotspot, v)
-		puAdd2(&x.Cell, v)
 	}
-	if tot == ([2]uint64{}) {
-		return days, tot, true, nil
+	return w, nil
+}
+
+// 模拟量只用于输出。日账和小时桶都保留实测值，避免混入归属、对账和校准。
+func (w *puReportWindow) addPreview(date string, hours [24][2]uint64) {
+	w.simulated = true
+	if len(w.days) == 0 || w.days[len(w.days)-1].Date != date {
+		w.days = append(w.days, newPuDay(date))
 	}
-	puAdd2(&today.Hotspot, tot)
-	c := today.Cell[key]
-	puAdd2(&c, tot)
-	today.Cell[key] = c
-	via := today.HsVia[puClassCell]
-	puAdd2(&via, tot)
-	today.HsVia[puClassCell] = via
-	return days, tot, true, nil
+	for h, v := range hours {
+		puAdd2(&w.preview, v)
+		w.previewHours[h] = puBytes(v)
+	}
 }
 
 // ─── 聚合与未知卡确定性归并 ────────────────────────────────────────
@@ -1673,28 +1836,49 @@ func puSplitKey(k string) (int, string) {
 	return n, k[i+1:]
 }
 
+type puPendingHour struct {
+	puPendingCell
+	observed uint64 // 该小时的全部实测量，包含已归属的部分
+}
+
 type puSimAgg struct {
+	// 旧账只记录了归并总量。保留原始收发方向，套餐另计转入、转出，不能猜测方向。
+	legacyIn, legacyOut      uint64
+	pending                  []puPendingHour
 	Rx, Tx, LocalRx, LocalTx uint64
 	Carrier                  string
 	Carriers                 map[string]bool
 }
 
+func (a *puSimAgg) billable() uint64 {
+	if a == nil {
+		return 0
+	}
+	return puSub(a.Rx+a.Tx, a.legacyOut) + a.legacyIn
+}
+
+func puSlotBucket(m map[int]*puSimAgg, slot int) *puSimAgg {
+	a := m[slot]
+	if a == nil {
+		a = &puSimAgg{Carriers: map[string]bool{}}
+		m[slot] = a
+	}
+	return a
+}
+
 // puAggSIM 按卡槽合计(同一卡槽换过卡/改过名的多条 key 合并, carrier 取最后出现的)
 func puAggSIM(days []*puDay) map[int]*puSimAgg {
 	out := map[int]*puSimAgg{}
+	keys := make([]string, 0, 2)
 	for _, d := range days {
-		keys := make([]string, 0, len(d.Cell))
+		keys = keys[:0]
 		for k := range d.Cell {
 			keys = append(keys, k)
 		}
 		sort.Strings(keys)
 		for _, k := range keys {
 			slot, carrier := puSplitKey(k)
-			a := out[slot]
-			if a == nil {
-				a = &puSimAgg{Carriers: map[string]bool{}}
-				out[slot] = a
-			}
+			a := puSlotBucket(out, slot)
 			v, lv := d.Cell[k], d.LocalSIM[k]
 			a.Rx += v[0]
 			a.Tx += v[1]
@@ -1703,99 +1887,115 @@ func puAggSIM(days []*puDay) map[int]*puSimAgg {
 			a.Carrier = carrier
 			a.Carriers[carrier] = true
 		}
+		if d.MergedBytes > 0 && d.MergedSlot > 0 {
+			if assigned, _ := puCutForDay(d, d.MergedSlot); assigned >= d.MergedBytes {
+				out[d.MergedSlot].legacyOut += d.MergedBytes
+				puSlotBucket(out, 0).legacyIn += d.MergedBytes
+			}
+		}
+		if unknown := out[0]; unknown != nil {
+			for _, h := range d.Hours {
+				if h != nil && h.Pending != nil {
+					unknown.pending = append(unknown.pending, puPendingHour{*h.Pending, puBytes(h.Cell)})
+				}
+			}
+		}
+	}
+	if unknown := out[0]; unknown != nil && len(unknown.pending) > 1 {
+		sort.Slice(unknown.pending, func(i, j int) bool {
+			return unknown.pending[i].From < unknown.pending[j].From
+		})
 	}
 	return out
 }
 
-const puSilentSimNoiseMaxBytes = 65536 // 64KB: 副卡待机驻网微小信令噪声阈值
-
-// puPickUniqueCellSlot 判断账期内是否可确定性锁定唯一耗流物理卡槽(1..maxSlots):
-//  1. 整机当前明确仅插有 1 张物理 SIM 卡(或单卡硬件 maxSlots == 1); 或
-//  2. 系统 NetworkStats 可用, 且账期内只有唯一 1 张物理卡槽有蜂窝流量(WindowTotal > 0, 另一卡槽 < 65536 字节)。
-func puPickUniqueCellSlot(cal *calResult, maxSlots int, present map[int]puSIM, slotsKnown bool) (int, string) {
-	if maxSlots <= 0 {
-		maxSlots = 2
-	}
-	// 单卡在位不能证明整月只用过这张卡。已退订或不在位的卡有记录时，
-	// 不能把同一周期的未归属流量分给剩下的卡。
-	if cal != nil && cal.NetstatsOK && !cal.Stale {
-		for _, c := range cal.NetstatsCellBySim {
-			_, here := present[c.Slot]
-			if (c.Slot < 1 || c.Slot > maxSlots || (slotsKnown && !here)) &&
-				(c.Total != 0 || c.WindowTotal != 0 || c.TodayTotal != 0) {
-				return 0, ""
-			}
+// 系统统计只用实际覆盖整个差分区间的非零桶作证。一个桶可覆盖多个采样段，
+// 但其字节不能重复使用。旧日账没有时刻，只能依赖覆盖完整账期的证据。
+func puUnknownCovered(unknown *puSimAgg, c *calCellSim, cal *calResult) bool {
+	remaining := unknown.billable()
+	consumed := map[int]uint64{}
+	for _, p := range unknown.pending {
+		if p.From < cal.CycleStart || p.From >= p.Until || p.Until > cal.CheckedAt || p.Bytes > remaining {
+			return false
 		}
-	}
-	if maxSlots == 1 {
-		return 1, present[1].Carrier
-	}
-	if slotsKnown && len(present) == 1 {
-		for s, info := range present {
-			if s >= 1 && s <= maxSlots {
-				return s, info.Carrier
+		covered, need := p.From, max(p.Bytes, p.observed)
+		for i, b := range c.buckets {
+			if b.From > covered || b.From >= p.Until {
+				break
 			}
-		}
-	}
-	if cal != nil && cal.NetstatsOK && !cal.Stale {
-		winBySlot := map[int]uint64{}
-		carrierBySlot := map[int]string{}
-		for _, c := range cal.NetstatsCellBySim {
-			if c.Slot < 1 || c.Slot > maxSlots {
+			if b.Until <= p.From {
 				continue
 			}
-			v := c.WindowTotal
-			if cal.WindowStart == 0 && v == 0 {
-				v = c.Total
-			}
-			winBySlot[c.Slot] += v
-			if carrierBySlot[c.Slot] == "" && c.Carrier != "" {
-				carrierBySlot[c.Slot] = c.Carrier
-			}
+			covered = max(covered, b.Until)
+			take := min(need, b.Bytes-consumed[i])
+			consumed[i] += take
+			need -= take
 		}
-		var majorSlots, nonZeroSlots []int
-		for s := 1; s <= maxSlots; s++ {
-			v := winBySlot[s]
-			if v >= puSilentSimNoiseMaxBytes {
-				majorSlots = append(majorSlots, s)
-			}
-			if v > 0 {
-				nonZeroSlots = append(nonZeroSlots, s)
-			}
+		if covered < p.Until || need != 0 {
+			return false
 		}
-		picked := 0
-		if len(majorSlots) == 1 {
-			picked = majorSlots[0]
-		} else if len(majorSlots) == 0 && len(nonZeroSlots) == 1 {
-			picked = nonZeroSlots[0]
+		remaining -= p.Bytes
+	}
+	return remaining == 0 || cal.WindowFull && cal.WindowStart == cal.CycleStart
+}
+
+// 归属必须看整个账期。局部窗口只有一张卡耗流，或现在只剩一张卡，
+// 都无法证明更早的未知量属于这张卡。
+func puPickUniqueCellSlot(cal *calResult, maxSlots int, present map[int]puSIM, slotsKnown bool, used map[int]*puSimAgg) (int, string) {
+	unknown := used[0]
+	if unknown == nil || cal == nil || !cal.NetstatsOK || cal.Stale {
+		return 0, ""
+	}
+	var selected *calCellSim
+	for i := range cal.NetstatsCellBySim {
+		c := &cal.NetstatsCellBySim[i]
+		if c.Total == 0 && c.WindowTotal == 0 && c.TodayTotal == 0 {
+			continue
 		}
-		if picked >= 1 && picked <= maxSlots {
-			hint := carrierBySlot[picked]
-			if hint == "" {
-				hint = present[picked].Carrier
-			}
-			return picked, hint
+		if _, here := present[c.Slot]; c.Slot < 1 || c.Slot > maxSlots || slotsKnown && !here {
+			return 0, ""
+		}
+		if selected == nil {
+			selected = c
+			continue
+		}
+		// 仅旧版整周期账沿用副卡驻网信令阈值，主卡总量还须和自采账完全吻合。
+		const noise = 65536
+		if len(unknown.pending) != 0 || !cal.WindowFull || (selected.Total < noise) == (c.Total < noise) {
+			return 0, ""
+		}
+		if c.Total > selected.Total {
+			selected = c
 		}
 	}
-	return 0, ""
+	if selected == nil || !puUnknownCovered(unknown, selected, cal) {
+		return 0, ""
+	}
+	need := unknown.billable()
+	for slot, a := range used {
+		if slot == selected.Slot {
+			need += a.billable()
+		} else if slot > 0 && a.billable() > 0 && len(unknown.pending) > 0 {
+			// 本机另有实测卡，系统仅一个订阅的记录不足以确定归属。
+			return 0, ""
+		}
+	}
+	if selected.Total < need || (len(unknown.pending) == 0 || unknown.legacyIn > 0) && selected.Total != need {
+		return 0, ""
+	}
+	return selected.Slot, cmp.Or(selected.Carrier, present[selected.Slot].Carrier)
 }
 
 // puReconcileAndStripInvalidSlots 执行确定性 slot=0 流量归并, 并剥离一切 slot <= 0 或 slot > maxSlots 的非法桶,
-// 返回无法唯一归属的残余蜂窝字节数(供顶层 unattributed_* 字段展示)。
-func puReconcileAndStripInvalidSlots(m map[int]*puSimAgg, maxSlots int, targetSlot int, carrierHint string) uint64 {
-	if m == nil {
-		return 0
-	}
+// 分别返回原始收发和套餐口径下无法归属的字节数。
+func puReconcileAndStripInvalidSlots(m map[int]*puSimAgg, maxSlots int, targetSlot int, carrierHint string) (raw, billing uint64) {
 	if maxSlots <= 0 {
 		maxSlots = 2
 	}
 	if targetSlot >= 1 && targetSlot <= maxSlots {
-		if unk := m[0]; unk != nil && (unk.Rx > 0 || unk.Tx > 0 || unk.LocalRx > 0 || unk.LocalTx > 0) {
-			dst := m[targetSlot]
-			if dst == nil {
-				dst = &puSimAgg{Carriers: map[string]bool{}}
-				m[targetSlot] = dst
-			}
+		if unk := m[0]; unk != nil && (unk.billable() > 0 || unk.LocalRx > 0 || unk.LocalTx > 0) {
+			dst := puSlotBucket(m, targetSlot)
+			dst.legacyIn += unk.legacyIn
 			dst.Rx += unk.Rx
 			dst.Tx += unk.Tx
 			dst.LocalRx += unk.LocalRx
@@ -1807,16 +2007,36 @@ func puReconcileAndStripInvalidSlots(m map[int]*puSimAgg, maxSlots int, targetSl
 			delete(m, 0)
 		}
 	}
-	var unattributed uint64
 	for s, a := range m {
 		if s < 1 || s > maxSlots {
 			if a != nil {
-				unattributed += a.Rx + a.Tx
+				raw += a.Rx + a.Tx
+				billing += a.billable()
 			}
 			delete(m, s)
 		}
 	}
-	return unattributed
+	return raw, billing
+}
+
+// 切卡或换槽的证据取自原始日账。可用于提醒的字节可能只是这些日账的子集。
+func (p puSIMProbe) filterSlots(r *calResult, days []*puDay) (*calResult, map[int]bool) {
+	changed := puSlotChanges(days, p.Slots)
+	return r.forSlots(p.MaxSlots, p.Slots, p.SlotsKnown, changed), changed
+}
+
+type puSlotTotals struct {
+	bySlot                    map[int]*puSimAgg
+	target                    int
+	carrier                   string
+	rawUnknown, billedUnknown uint64
+}
+
+func (p puSIMProbe) slotTotals(days []*puDay, r *calResult) puSlotTotals {
+	t := puSlotTotals{bySlot: puAggSIM(days)}
+	t.target, t.carrier = puPickUniqueCellSlot(r, p.MaxSlots, p.Slots, p.SlotsKnown, t.bySlot)
+	t.rawUnknown, t.billedUnknown = puReconcileAndStripInvalidSlots(t.bySlot, p.MaxSlots, t.target, t.carrier)
+	return t
 }
 
 type puAlertOut struct {
@@ -1838,7 +2058,7 @@ func puAlertDecision(cycleStart time.Time, used map[int]*puSimAgg, cfg puConfig,
 		if plan == 0 || a == nil {
 			continue
 		}
-		u := a.Rx + a.Tx
+		u := a.billable()
 		level := ""
 		if u >= plan {
 			level = "over"
@@ -1868,23 +2088,101 @@ func puFmtBytes(n uint64) string {
 	}
 }
 
+// 跨期差分可能几天后才到。只在确需剔除时复制受影响的日账，保留后续同账期跨日量。
+func puConfirmedDays(days []*puDay, start time.Time) ([]*puDay, bool) {
+	var certain []*puDay
+	for i, d := range days {
+		if !d.crossesCycleStart(start) {
+			continue
+		}
+		if certain == nil {
+			certain = slices.Clone(days)
+		}
+		day := *d
+		day.Cell = make(map[string][2]uint64, len(d.ConfirmedCell))
+		maps.Copy(day.Cell, d.ConfirmedCell)
+		for _, g := range d.CellGaps {
+			if g.From >= start.Unix() && puSpansDay(g.From, d.DayStart, g.Until) {
+				puAddEntry(day.Cell, g.Key, g.Bytes)
+			}
+		}
+		day.MergedSlot, day.MergedBytes = 0, 0
+		certain[i] = &day
+	}
+	if certain == nil {
+		return days, false
+	}
+	return certain, true
+}
+
+func (e *puEngine) alertUsage(days []*puDay, cfg puConfig, start, now time.Time) (map[int]*puSimAgg, map[int]puSIM) {
+	confirmed, clipped := puConfirmedDays(days, start)
+	p := e.simSnapshot()
+	snapshot, _ := p.filterSlots(calSnapshot(e.hncDir), days)
+	usable := snapshot.forUsage(cfg, start, now)
+	t := p.slotTotals(confirmed, usable)
+	cfg.alignAnchorBases(days, t.target)
+	cycle := start.Format("20060102")
+	if clipped && cfg.AnchorCycle == cycle && len(cfg.AnchorCut) > 0 {
+		// 锚点基数已包含录入前的跨期量。差分两端必须用同一份日账，否则会扣两次。
+		full := puAggSIM(days)
+		puReconcileAndStripInvalidSlots(full, p.MaxSlots, t.target, t.carrier)
+		for slot, a := range full {
+			key := strconv.Itoa(slot)
+			cut := cfg.AnchorCut[key]
+			if _, anchored := cfg.AnchorGB[key]; anchored && cut.At > 0 && cut.At == cfg.AnchorAt[key] && cut.Date >= cycle {
+				t.bySlot[slot] = a
+			}
+		}
+	}
+	return puCalPreferUsed(usable, cfg, start, now, t.bySlot), p.Slots
+}
+
+func (o puAlertOut) alert(present puSIM, warn int, start, now time.Time) alert.Alert {
+	carrier := cmp.Or(o.Carrier, present.Carrier)
+	if carrier == "" {
+		carrier = "SIM" + strconv.Itoa(o.Slot)
+	}
+	detail := fmt.Sprintf("卡%d（%s）本计费周期已用 %s，", o.Slot, carrier, puFmtBytes(o.Used))
+	switch {
+	case o.Used == o.Plan:
+		detail += "已达套餐上限"
+	case o.Used > o.Plan:
+		detail += "已超出套餐上限（" + puFmtBytes(o.Plan) + "）"
+	default:
+		detail += fmt.Sprintf("达到套餐 %s 的 %d%%", puFmtBytes(o.Plan), warn)
+	}
+	return alert.Alert{
+		ID:     fmt.Sprintf("%s_%s_sim%d_%s", puAlertKind, o.Level, o.Slot, start.Format("20060102")),
+		Ts:     now.Unix(),
+		Kind:   puAlertKind,
+		Detail: detail,
+		Extra: map[string]interface{}{
+			"slot": o.Slot, "carrier": carrier, "level": o.Level,
+			"used_bytes": o.Used, "plan_bytes": o.Plan,
+			"cycle_start": start.Unix(), "warn_percent": warn,
+		},
+	}
+}
+
 // checkAlerts 本周期套餐预警。
 func (e *puEngine) checkAlerts(now time.Time) int {
 	if e.env.alertsOn != nil && !e.env.alertsOn() {
 		return 0
 	}
-	if !clockSane(e.hncDir, now) { // v5.20: 周期/去重 key 依赖日期
+	now, err := puBillingAt(e.hncDir, e, now)
+	if err != nil || !clockSane(e.hncDir, now) { // 周期与去重键必须使用同一计费时区
 		return 0
 	}
 	cfg := puLoadConfig(e.hncDir)
-	if cfg.planBytes(1) == 0 && cfg.planBytes(2) == 0 {
+	if cfg.BillingDay == 0 || cfg.planBytes(1) == 0 && cfg.planBytes(2) == 0 {
 		return 0
 	}
 	e.mu.Lock()
-	if !e.loaded {
-		e.loadState()
+	if !e.loaded.Load() {
+		e.applyLoadedStateLocked(e.initialState())
 	}
-	loaded := e.loaded
+	loaded := e.loaded.Load()
 	e.mu.Unlock()
 	if !loaded {
 		return 0
@@ -1894,22 +2192,7 @@ func (e *puEngine) checkAlerts(now time.Time) int {
 	if err != nil {
 		return 0
 	}
-	used := puAggSIM(cycleDays)
-
-	maxSlots, presentSlots, slotsKnown := e.simTopologySnapshot()
-	var calRes *calResult
-	if cfg.netstatsMode() != "off" {
-		if cal := calGet(e.hncDir); cal != nil {
-			if r := cal.result(); calUsable(r, start, now) {
-				calRes = r
-			}
-		}
-	}
-	targetSlot, carrierHint := puPickUniqueCellSlot(calRes, maxSlots, presentSlots, slotsKnown)
-	_ = puReconcileAndStripInvalidSlots(used, maxSlots, targetSlot, carrierHint)
-
-	cfg.alignAnchorBases(cycleDays, targetSlot)
-	used = puCalPreferUsed(e.hncDir, cfg, start, now, used) // prefer / autoPromote / 手动校准锚点同源对齐
+	used, presentSlots := e.alertUsage(cycleDays, cfg, start, now)
 	e.mu.Lock()
 	if e.alerting || e.env.emitAlert == nil {
 		e.mu.Unlock()
@@ -1923,35 +2206,9 @@ func (e *puEngine) checkAlerts(now time.Time) int {
 	}
 
 	// 站内写入可能等待文件锁，不能阻塞采样或查询。
-	var written []puAlertOut
+	written := outs[:0]
 	for _, o := range outs {
-		carrier := o.Carrier
-		if carrier == "" {
-			carrier = presentSlots[o.Slot].Carrier
-		}
-		if carrier == "" {
-			carrier = "SIM" + strconv.Itoa(o.Slot)
-		}
-		detail := fmt.Sprintf("卡%d（%s）本计费周期已用 %s，", o.Slot, carrier, puFmtBytes(o.Used))
-		switch {
-		case o.Used == o.Plan:
-			detail += "已达套餐上限"
-		case o.Used > o.Plan:
-			detail += "已超出套餐上限（" + puFmtBytes(o.Plan) + "）"
-		default:
-			detail += fmt.Sprintf("达到套餐 %s 的 %d%%", puFmtBytes(o.Plan), cfg.WarnPercent)
-		}
-		a := alert.Alert{
-			ID:     fmt.Sprintf("%s_%s_sim%d_%s", puAlertKind, o.Level, o.Slot, start.Format("20060102")),
-			Ts:     now.Unix(),
-			Kind:   puAlertKind,
-			Detail: detail,
-			Extra: map[string]interface{}{
-				"slot": o.Slot, "carrier": carrier, "level": o.Level,
-				"used_bytes": o.Used, "plan_bytes": o.Plan,
-				"cycle_start": start.Unix(), "warn_percent": cfg.WarnPercent,
-			},
-		}
+		a := o.alert(presentSlots[o.Slot], cfg.WarnPercent, start, now)
 		if err := e.env.emitAlert(a); err != nil {
 			log.Printf("phone_usage: emit alert: %v", err)
 			continue
@@ -1994,298 +2251,294 @@ type puRxTx struct {
 	Total uint64 `json:"total"`
 }
 
-func mkRxTx(v [2]uint64) puRxTx { return puRxTx{Rx: v[0], Tx: v[1], Total: v[0] + v[1]} }
+func mkRxTx(v [2]uint64) puRxTx { return puRxTx{Rx: v[0], Tx: v[1], Total: puBytes(v)} }
 
-func (e *puEngine) report(period string, now time.Time) map[string]interface{} {
-	cfg, _, err := readPhoneConfig(e.hncDir)
-	if err != nil {
-		return map[string]any{"ok": false, "error": "config_unavailable", "detail": "本机流量配置损坏或不可读，请修复后重试"}
-	}
-	period, since := puPeriodStart(period, now, cfg.BillingDay)
-	days, simTot, simIncluded, err := e.daysWithSim(since, now, now)
-	if err != nil {
-		return map[string]any{"ok": false, "error": "usage_unavailable", "detail": err.Error()}
-	}
+type puDayRow struct {
+	Date      string `json:"date"`
+	Cell      uint64 `json:"cell"`
+	Wifi      uint64 `json:"wifi"`
+	Hotspot   uint64 `json:"hotspot"`
+	Local     uint64 `json:"local"`
+	LocalCell uint64 `json:"local_cell"`
+	LocalWifi uint64 `json:"local_wifi"`
+}
 
+func (v puRxTx) plus(delta [2]uint64) puRxTx {
+	return mkRxTx([2]uint64{v.Rx + delta[0], v.Tx + delta[1]})
+}
+
+func (w *puReportWindow) dayRows() (totals, via map[string]puRxTx, rows []puDayRow) {
 	var cell, wifi, hs, local [2]uint64
-	type dayRow struct {
-		Date    string `json:"date"`
-		Cell    uint64 `json:"cell"`
-		Wifi    uint64 `json:"wifi"`
-		Hotspot uint64 `json:"hotspot"`
-		Local   uint64 `json:"local"`
-	}
-	byDay := []dayRow{}
-	via := map[string]puRxTx{}
-	for _, d := range days {
+	rows = make([]puDayRow, 0, len(w.days))
+	via = map[string]puRxTx{}
+	for i, d := range w.days {
 		var dc [2]uint64
 		for _, v := range d.Cell {
 			puAdd2(&dc, v)
 		}
+		hotspot := d.Hotspot
+		if w.simulated && i == len(w.days)-1 {
+			puAdd2(&dc, w.preview)
+			puAdd2(&hotspot, w.preview)
+		}
+		dl := d.LocalCell
+		puAdd2(&dl, d.LocalWifi)
 		puAdd2(&cell, dc)
 		puAdd2(&wifi, d.Wifi)
-		puAdd2(&hs, d.Hotspot)
-		var dl [2]uint64
-		puAdd2(&dl, d.LocalCell)
-		puAdd2(&dl, d.LocalWifi)
+		puAdd2(&hs, hotspot)
 		puAdd2(&local, dl)
 		for k, v := range d.HsVia {
-			x := via[k]
-			x.Rx += v[0]
-			x.Tx += v[1]
-			x.Total += v[0] + v[1]
-			via[k] = x
+			via[k] = via[k].plus(v)
 		}
 		ds := d.Date
 		if len(ds) == 8 {
 			ds = ds[:4] + "-" + ds[4:6] + "-" + ds[6:]
 		}
-		byDay = append(byDay, dayRow{Date: ds, Cell: dc[0] + dc[1], Wifi: d.Wifi[0] + d.Wifi[1],
-			Hotspot: d.Hotspot[0] + d.Hotspot[1], Local: dl[0] + dl[1]})
+		rows = append(rows, puDayRow{Date: ds, Cell: puBytes(dc), Wifi: puBytes(d.Wifi), Hotspot: puBytes(hotspot),
+			Local: puBytes(dl), LocalCell: puBytes(d.LocalCell), LocalWifi: puBytes(d.LocalWifi)})
 	}
+	if w.preview != ([2]uint64{}) {
+		via[puClassCell] = via[puClassCell].plus(w.preview)
+	}
+	totals = map[string]puRxTx{"cellular": mkRxTx(cell), "wifi": mkRxTx(wifi), "hotspot": mkRxTx(hs), "local": mkRxTx(local)}
+	return
+}
 
-	// 按卡: 本 period 的量 + 本计费周期的量(套餐百分比永远按计费周期算)
-	cycleStart := puCycleStart(now, cfg.BillingDay)
-	agg := puAggSIM(days)
-	cycAgg, cycDays := agg, days
-	if period != "cycle" {
-		cycDays, _, _, err = e.daysWithSim(cycleStart, now, now)
-		if err != nil {
-			return map[string]any{"ok": false, "error": "usage_unavailable", "detail": err.Error()}
-		}
-		cycAgg = puAggSIM(cycDays)
+func (w *puReportWindow) hourRows() []map[string]any {
+	var hours map[string]*puHour
+	if len(w.days) > 0 {
+		hours = w.days[len(w.days)-1].Hours
 	}
+	rows := make([]map[string]any, 24)
+	for h := range rows {
+		x := hours[strconv.Itoa(h)]
+		if x == nil {
+			x = &puHour{}
+		}
+		row := map[string]any{"h": h, "cell": puBytes(x.Cell) + w.previewHours[h], "wifi": puBytes(x.Wifi),
+			"hotspot": puBytes(x.Hotspot) + w.previewHours[h], "local": puBytes(x.Local)}
+		// 旧小时只有本机合计。升级前后的分量未覆盖整小时，就只提供合计。
+		local := x.LocalCell
+		puAdd2(&local, x.LocalWifi)
+		if x.Local == local {
+			row["local_cell"], row["local_wifi"] = puBytes(x.LocalCell), puBytes(x.LocalWifi)
+		}
+		rows[h] = row
+	}
+	return rows
+}
 
-	e.mu.Lock()
-	curSIM := e.sim
-	simKnown := !e.simAt.IsZero()
-	maxSlots := e.effMaxSlotsLocked()
-	presentSlots := make(map[int]puSIM, len(e.simSlots))
-	for k, v := range e.simSlots {
-		if k >= 1 && k <= maxSlots {
-			presentSlots[k] = v
-		}
+func (c puConfig) anchorGB(slot, cycle string) any {
+	if v, ok := c.AnchorGB[slot]; ok && c.AnchorCycle == cycle && v >= 0 {
+		return v
 	}
-	slotsKnown := e.simSlotsKnown || maxSlots == 1
-	ifs := append([]puIfaceInfo(nil), e.lastIfs...)
-	lastUp, lastHS, lastErr, lastTick := e.lastUp, e.lastHS, e.lastErr, e.lastTick
-	lastUpIf := e.lastUpIf
-	e.mu.Unlock()
+	return nil
+}
 
-	var calRes *calResult
-	if cfg.netstatsMode() != "off" {
-		if cal := calGet(e.hncDir); cal != nil {
-			if r := cal.result(); calUsable(r, cycleStart, now) {
-				calRes = r
-			}
-		}
+func puUsedPct(used, plan uint64) any {
+	if plan == 0 {
+		return nil
 	}
-	cycTargetSlot, cycCarrierHint := puPickUniqueCellSlot(calRes, maxSlots, presentSlots, slotsKnown)
-	unattributedCycle := puReconcileAndStripInvalidSlots(cycAgg, maxSlots, cycTargetSlot, cycCarrierHint)
-	unattributedCell := unattributedCycle
-	if period != "cycle" {
-		periodCal := calRes
-		if since.Before(cycleStart) {
-			// 跨上个计费周期的窗口(如 30d)不套用本周期 netstats 唯一耗流推断, 仅允许单物理卡在位确定性归并
-			periodCal = nil
-		}
-		perTargetSlot, perCarrierHint := puPickUniqueCellSlot(periodCal, maxSlots, presentSlots, slotsKnown)
-		unattributedCell = puReconcileAndStripInvalidSlots(agg, maxSlots, perTargetSlot, perCarrierHint)
-	}
+	return math.Round(float64(used)*1000/float64(plan)) / 10
+}
 
-	slots := map[int]bool{}
-	for s := range agg {
-		if s >= 1 && s <= maxSlots {
-			slots[s] = true
+// 只遍历物理槽。查询窗口只继承整期归属结论，不能凭局部用量猜卡，不能溯及上一期。
+func (w *puReportWindow) simRows(p puSIMProbe, known bool, cfg puConfig, cycle puSlotTotals, since, start time.Time) (rows []map[string]any, unknown uint64, preview map[string]any) {
+	agg, unknown := cycle.bySlot, cycle.rawUnknown
+	if !since.Equal(start) {
+		target, hint := cycle.target, cycle.carrier
+		if since.Before(start) {
+			target, hint = 0, ""
+		}
+		agg = puAggSIM(w.days)
+		unknown, _ = puReconcileAndStripInvalidSlots(agg, p.MaxSlots, target, hint)
+	}
+	previewSlot := 0
+	if w.preview != ([2]uint64{}) {
+		previewSlot = p.Active.Slot
+		if previewSlot < 1 || previewSlot > p.MaxSlots {
+			previewSlot = 1
 		}
 	}
-	for s := range cycAgg {
-		if s >= 1 && s <= maxSlots {
-			slots[s] = true
-		}
-	}
-	for s := range presentSlots {
-		if s >= 1 && s <= maxSlots {
-			slots[s] = true
-		}
-	}
-	for s := 1; s <= maxSlots; s++ {
-		if cfg.planBytes(s) > 0 {
-			slots[s] = true
-		}
-	}
-	if simKnown && curSIM.Slot >= 1 && curSIM.Slot <= maxSlots {
-		slots[curSIM.Slot] = true
-	}
-
-	// 硬护栏: 严禁放入任何 slot <= 0 或 slot > maxSlots 的条目(双卡手机永远最多只有卡1、卡2)
-	slotList := make([]int, 0, maxSlots)
-	for s := range slots {
-		if s >= 1 && s <= maxSlots {
-			slotList = append(slotList, s)
-		}
-	}
-	sort.Ints(slotList)
-	bySim := []map[string]interface{}{}
-	for _, s := range slotList {
-		if s < 1 || s > maxSlots {
+	rows = make([]map[string]any, 0, p.MaxSlots)
+	for s := 1; s <= p.MaxSlots; s++ {
+		a, c := agg[s], cycle.bySlot[s]
+		present, here := p.Slots[s]
+		current := known && p.Active.Slot == s
+		plan := cfg.planBytes(s)
+		if a == nil && c == nil && !here && !current && plan == 0 && s != previewSlot {
 			continue
 		}
-		a := agg[s]
 		if a == nil {
-			a = &puSimAgg{Carriers: map[string]bool{}}
+			a = &puSimAgg{}
 		}
-		carrier := ""
-		if ps, ok := presentSlots[s]; ok && ps.Carrier != "" {
-			carrier = ps.Carrier
+		if c == nil {
+			c = &puSimAgg{}
 		}
-		if carrier == "" {
-			carrier = a.Carrier
+		var active puSIM
+		if current {
+			active = p.Active
 		}
-		if c := cycAgg[s]; carrier == "" && c != nil {
-			carrier = c.Carrier
-		}
-		if carrier == "" && simKnown && curSIM.Slot == s {
-			carrier = curSIM.Carrier
-		}
+		carrier := cmp.Or(present.Carrier, a.Carrier, c.Carrier, active.Carrier)
 		if carrier == "" {
 			carrier = "SIM" + strconv.Itoa(s)
 		}
-		customName := presentSlots[s].CustomName
-		if customName == "" && simKnown && curSIM.Slot == s {
-			customName = curSIM.CustomName
-		}
-		var cycUsed uint64
-		if c := cycAgg[s]; c != nil {
-			cycUsed = c.Rx + c.Tx
-		}
-		plan := cfg.planBytes(s)
-		var pct interface{}
-		if plan > 0 {
-			pct = math.Round(float64(cycUsed)*1000/float64(plan)) / 10
-		}
 		carriers := []string{}
-		for c := range a.Carriers {
-			if c != "" && c != puUnknownSIM {
-				carriers = append(carriers, c)
+		for name := range a.Carriers {
+			if name != "" && name != puUnknownSIM {
+				carriers = append(carriers, name)
 			}
 		}
 		sort.Strings(carriers)
-		row := map[string]interface{}{
+		used := c.billable()
+		row := map[string]any{
 			"slot": s, "carrier": carrier, "carriers": carriers,
 			"rx": a.Rx, "tx": a.Tx, "total": a.Rx + a.Tx,
 			"local_rx": a.LocalRx, "local_tx": a.LocalTx,
-			"hotspot_total":   puSub(a.Rx+a.Tx, a.LocalRx+a.LocalTx),
-			"cycle_used":      cycUsed,
-			"plan_bytes":      plan,
-			"used_pct":        pct,
-			"is_default_data": simKnown && curSIM.Slot == s && s > 0,
+			"hotspot_total": puSub(a.Rx+a.Tx, a.LocalRx+a.LocalTx),
+			"cycle_used":    used, "plan_bytes": plan, "used_pct": puUsedPct(used, plan), "is_default_data": current,
 		}
-		if customName != "" && customName != carrier {
-			row["custom_name"] = customName
+		if name := cmp.Or(present.CustomName, active.CustomName); name != "" && name != carrier {
+			row["custom_name"] = name
 		}
-		bySim = append(bySim, row)
+		if s == previewSlot {
+			preview = row
+		}
+		rows = append(rows, row)
 	}
+	return
+}
 
-	simDetect := "unknown"
-	if simKnown && curSIM.Slot >= 1 && curSIM.Slot <= maxSlots {
-		simDetect = "ok"
+// 只在对账完成后给展示行叠加一次。保留系统、自采和校准前的原值。
+func (w *puReportWindow) applyPreview(resp, row map[string]any) {
+	if w.simulated {
+		resp["sim_included"], resp["sim_hotspot"] = true, mkRxTx(w.preview)
 	}
-	src := map[string]interface{}{
-		"sim_detect":    simDetect,
-		"sim_source":    curSIM.Source,
-		"ifaces":        ifs,
-		"hotspot_iface": lastHS,
-		"upstream":      lastUp,
-		// v5.20.1
-		"tether_upstream": lastUpIf.Tether,
-		"local_upstream":  lastUpIf.Local,
-		"vpn_active":      lastUpIf.VPN,
-		"counters":        "/proc/net/dev",
+	if row == nil {
+		return
 	}
-	if !lastTick.IsZero() {
-		src["last_sample"] = lastTick.Unix()
+	row["rx"] = row["rx"].(uint64) + w.preview[0]
+	row["tx"] = row["tx"].(uint64) + w.preview[1]
+	extra := puBytes(w.preview)
+	row["total"] = row["total"].(uint64) + extra
+	row["hotspot_total"] = row["hotspot_total"].(uint64) + extra
+	used := row["cycle_used"].(uint64) + extra
+	row["cycle_used"], row["used_pct"] = used, puUsedPct(used, row["plan_bytes"].(uint64))
+}
+
+// 卡槽和诊断信息由同一拍采样提供。复制完成即释放锁，后续不持锁读账或校准。
+func (e *puEngine) reportSources() (p puSIMProbe, known bool, src map[string]any, current any) {
+	e.mu.Lock()
+	p, known = e.simSnapshotLocked(), !e.simAt.IsZero()
+	ifs := append([]puIfaceInfo(nil), e.lastIfs...)
+	up, hs, lastErr, tick, route := e.lastUp, e.lastHS, e.lastErr, e.lastTick, e.lastUpIf
+	e.mu.Unlock()
+
+	sim := p.Active
+	src = map[string]any{
+		"sim_detect": "unknown", "sim_source": sim.Source, "ifaces": ifs, "hotspot_iface": hs,
+		"upstream": up, "tether_upstream": route.Tether, "local_upstream": route.Local,
+		"vpn_active": route.VPN, "counters": "/proc/net/dev",
+	}
+	if !tick.IsZero() {
+		src["last_sample"] = tick.Unix()
 	}
 	if lastErr != "" {
 		src["error"] = lastErr
 	}
-	var cur interface{}
-	if simKnown && curSIM.Slot >= 1 && curSIM.Slot <= maxSlots {
-		cm := map[string]interface{}{"slot": curSIM.Slot, "carrier": curSIM.Carrier, "sub_id": curSIM.SubID}
-		if curSIM.CustomName != "" && curSIM.CustomName != curSIM.Carrier {
-			cm["custom_name"] = curSIM.CustomName
+	if !known {
+		return
+	}
+	if sim.Slot < 1 || sim.Slot > p.MaxSlots {
+		current = map[string]any{"slot": 0, "carrier": puUnknownSIM, "sub_id": sim.SubID}
+		return
+	}
+	src["sim_detect"] = "ok"
+	row := map[string]any{"slot": sim.Slot, "carrier": sim.Carrier, "sub_id": sim.SubID}
+	if sim.CustomName != "" && sim.CustomName != sim.Carrier {
+		row["custom_name"] = sim.CustomName
+	}
+	return p, known, src, row
+}
+
+func (w *puReportWindow) historyNotes(src map[string]any, incomplete bool, changed map[int]bool, calRes *calResult) {
+	var historyNote string
+	if incomplete {
+		historyNote = "本机采样未覆盖整个账期或有日账缺失。自采用量只含已记录的流量。"
+	}
+	if len(changed) > 0 {
+		historyNote += "本期有换卡或换槽，相关卡槽保留本机按槽累计，不用单个订阅的系统总量覆盖。"
+	} else if calRes != nil {
+		for _, c := range calRes.NetstatsCellBySim {
+			if c.Slot == 0 && c.Total > 0 {
+				historyNote += "部分系统用量无法核对到本期卡槽，未用于分卡校准。"
+				break
+			}
 		}
-		cur = cm
-	} else if simKnown {
-		cur = map[string]interface{}{"slot": 0, "carrier": puUnknownSIM, "sub_id": curSIM.SubID}
+	}
+	if historyNote != "" {
+		src["history_incomplete"], src["history_note"] = true, historyNote
+	}
+	if puUncertainDays(w.days) || puUncertainDays(w.cycle) {
+		src["date_uncertain"] = true
+		src["date_note"] = "部分旧账或跨日用量无法精确分日，无法确认属于本账期的本机用量未用于提醒。"
+	}
+}
+
+func (e *puEngine) report(period string, now time.Time) map[string]any {
+	cfg, _, err := readPhoneConfig(e.hncDir, false)
+	if err != nil {
+		return map[string]any{"ok": false, "error": "config_unavailable", "detail": "套餐配置或计费日不可读，请恢复配置后重试"}
+	}
+	now, err = puBillingAt(e.hncDir, e, now)
+	if err != nil {
+		return map[string]any{"ok": false, "error": "usage_unavailable", "detail": err.Error()}
+	}
+	now, clockPending := clockReportAt(e.hncDir, now)
+	period, since := puPeriodStart(period, now, cfg.BillingDay)
+	start := puCycleStart(now, cfg.BillingDay)
+	w, err := e.reportWindow(period, since, start, now)
+	if err != nil {
+		return map[string]any{"ok": false, "error": "usage_unavailable", "detail": err.Error()}
 	}
 
-	cycStr := cycleStart.Format("20060102")
-	var anchorSim1, anchorSim2 interface{}
-	if cfg.AnchorCycle == cycStr && len(cfg.AnchorGB) > 0 {
-		if v, ok := cfg.AnchorGB["1"]; ok && !math.IsNaN(v) && v >= 0 {
-			anchorSim1 = v
-		}
-		if v, ok := cfg.AnchorGB["2"]; ok && !math.IsNaN(v) && v >= 0 {
-			anchorSim2 = v
-		}
+	totals, via, byDay := w.dayRows()
+	p, known, src, current := e.reportSources()
+	snapshot, changed := p.filterSlots(calSnapshot(e.hncDir), w.cycle)
+	usable := snapshot.forUsage(cfg, start, now)
+	cycle := p.slotTotals(w.cycle, usable)
+	bySim, unknown, preview := w.simRows(p, known, cfg, cycle, since, start)
+	if clockPending {
+		src["clock_pending"] = true
 	}
+	w.historyNotes(src, e.sampleCoverage().incomplete(start, now, w.cycle), changed, usable)
 
-	resp := map[string]interface{}{
-		"period":      period,
-		"since":       since.Unix(),
-		"until":       now.Unix(),
-		"billing_day": cfg.BillingDay,
-		"cycle_start": cycleStart.Unix(),
-		"cycle_end":   puCycleEnd(cycleStart).Unix(),
-		"max_slots":   maxSlots,
-		"config": map[string]interface{}{
+	end, cycStr := puCycleEnd(start), start.Format("20060102")
+	_, offset := now.Zone()
+	resp := map[string]any{
+		"billing_timezone": now.Location().String(), "billing_offset_seconds": offset,
+		"cycle_start_date": start.Format("2006-01-02"), "cycle_end_inclusive": end.Add(-time.Second).Format("2006-01-02"),
+		"since_date": since.Format("2006-01-02"), "period": period, "since": since.Unix(), "until": now.Unix(),
+		"billing_day": cfg.BillingDay, "cycle_start": start.Unix(), "cycle_end": end.Unix(), "max_slots": p.MaxSlots,
+		"config": map[string]any{
 			"billing_day": cfg.BillingDay, "warn_percent": cfg.WarnPercent,
 			"plan_sim1_gb": cfg.PlanGB["1"], "plan_sim2_gb": cfg.PlanGB["2"],
-			"anchor_sim1_gb": anchorSim1, "anchor_sim2_gb": anchorSim2,
+			"anchor_sim1_gb": cfg.anchorGB("1", cycStr), "anchor_sim2_gb": cfg.anchorGB("2", cycStr),
 			"use_netstats": cfg.netstatsMode(),
 		},
-		"totals": map[string]puRxTx{
-			"cellular": mkRxTx(cell), "wifi": mkRxTx(wifi),
-			"hotspot": mkRxTx(hs), "local": mkRxTx(local),
-		},
-		"hotspot_via":              via,
-		"by_sim":                   bySim,
-		"unattributed_cell_bytes":  unattributedCell,
-		"unattributed_cycle_bytes": unattributedCycle,
-		"by_day":                   byDay,
-		"default_sim":              cur,
-		"hotspot_by_device": map[string]interface{}{
+		"totals": totals, "hotspot_via": via, "by_sim": bySim, "by_day": byDay,
+		"unattributed_cell_bytes": unknown, "unattributed_cycle_bytes": cycle.billedUnknown,
+		"default_sim": current, "sources": src,
+		"hotspot_by_device": map[string]any{
 			"endpoint": "/api/usage_month",
 			"note":     "每台热点设备的本月 rx/tx 见 /api/usage_month(v5.26 起为计费月口径, 与设备卡「本月」同源)",
 		},
-		"sources": src,
 	}
-	if simIncluded {
-		resp["sim_included"] = true
-		resp["sim_hotspot"] = mkRxTx(simTot)
-	}
-	cfg.alignAnchorBases(cycDays, cycTargetSlot)
-	puCalAttach(e.hncDir, cfg, cycleStart, now, resp, bySim) // v5.21: 系统 NetworkStats 对账(stats_calibration.go)
+	cfg.alignAnchorBases(w.cycle, cycle.target)
+	puCalAttach(snapshot, cfg, start, now, resp, bySim)
+	w.applyPreview(resp, preview)
 	if period == "today" {
-		hours := make([]map[string]interface{}, 0, 24)
-		var today *puDay
-		if len(days) > 0 {
-			today = days[len(days)-1]
-		}
-		for h := 0; h < 24; h++ {
-			row := map[string]interface{}{"h": h, "cell": uint64(0), "wifi": uint64(0), "hotspot": uint64(0), "local": uint64(0)}
-			if today != nil {
-				if x := today.Hours[strconv.Itoa(h)]; x != nil {
-					row["cell"] = x.Cell[0] + x.Cell[1]
-					row["wifi"] = x.Wifi[0] + x.Wifi[1]
-					row["hotspot"] = x.Hotspot[0] + x.Hotspot[1]
-					row["local"] = x.Local[0] + x.Local[1]
-				}
-			}
-			hours = append(hours, row)
-		}
-		resp["by_hour"] = hours
+		resp["by_hour"] = w.hourRows()
 	}
 	return resp
 }
@@ -2332,10 +2585,11 @@ func (s *server) phoneUsage() *puEngine {
 				b, _ := os.ReadFile("/proc/sys/kernel/random/boot_id")
 				return strings.TrimSpace(string(b))
 			},
-			emitNotify: notify.Emit,
-			emitAlert:  func(a alert.Alert) error { return alert.Append(acfg.AlertsJSONLPath, a) },
-			alertsOn:   func() bool { return alert.LoadConfig(acfg.AlertsConfigPath).Enabled },
-			simHotspot: s.simHotspotHours,
+			emitNotify:    notify.Emit,
+			emitAlert:     func(a alert.Alert) error { return alert.Append(acfg.AlertsJSONLPath, a) },
+			alertsOn:      func() bool { return alert.LoadConfig(acfg.AlertsConfigPath).Enabled },
+			simHotspot:    s.simHotspotHours,
+			billingSource: s.limitCtl.billingSource,
 		})
 		puEng.Store(eng)
 	})
@@ -2382,12 +2636,6 @@ func (s *server) apiPhoneUsage(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "period must be cycle|month|today|7d|30d"})
 		return
-	}
-	if s.limitCtl.billingSource() == billingPhone {
-		if _, err := os.Lstat(puConfigPath(s.hncDir)); err != nil {
-			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "config_unavailable", "detail": "之前的本机流量配置不可读，请恢复后重试"})
-			return
-		}
 	}
 	out := s.phoneUsage().report(period, time.Now())
 	if out["ok"] == false {

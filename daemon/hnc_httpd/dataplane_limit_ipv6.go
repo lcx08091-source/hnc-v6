@@ -13,8 +13,9 @@ import (
 // IFB 入口先于防火墙打标。设备类、fw 和 IPv4 分类器都存在，也不能证明
 // IPv6 上传会进入该类。双向限速同时核实 AP 的目的地址，不改周期同步快照。
 var (
-	limitRootFiltersFn = readDeviceRootFilters
-	limitSyncV6Fn      = syncLimitDeviceV6
+	errLimitV6BindingConflict = errors.New("设备 IPv6 归属跨口冲突，请待设备列表刷新后重试")
+	limitRootFiltersFn        = readDeviceRootFilters
+	limitSyncV6Fn             = syncLimitDeviceV6
 )
 
 // 先从完整邻居清单确定唯一归属和占用，再合入可验证的短期宽限地址。
@@ -40,6 +41,39 @@ func limitLiveV6(dir, iface, mac string, idx, ifb, mid int) ([]string, bool, err
 	}
 	live := make([]string, 0, len(all[mac]))
 	occupied := make(map[string]bool)
+	// 上传共用 IFB，另一口持有的地址也不能作为本设备的实时或宽限分类。
+	ports := activeLimitPorts(dir, readHotspotIfaceName(dir))
+	if len(ports.names) > 1 {
+		if ports.index[iface] != idx {
+			return nil, false, errors.New("IPv6 热点接口已变化")
+		}
+		others := make(map[int]bool)
+		for _, other := range ports.index {
+			if other != idx {
+				others[other] = true
+			}
+		}
+		remote, err := limitV6CandidatesFn(others)
+		if err != nil {
+			return nil, false, fmt.Errorf("核对其它热点 IPv6 归属失败: %w", err)
+		}
+		for name, expected := range ports.index {
+			if current, e := nlResolveIfaceIndexFn(name); e != nil || current != expected {
+				return nil, false, errors.New("IPv6 热点接口已变化")
+			}
+		}
+		if len(remote[mac]) > 0 {
+			return nil, false, errLimitV6BindingConflict
+		}
+		for _, entries := range remote {
+			for ip := range entries {
+				if _, claimed := all[mac][ip]; claimed {
+					return nil, false, errLimitV6BindingConflict
+				}
+				occupied[ip] = true
+			}
+		}
+	}
 	for owner, entries := range all {
 		if owner == mac {
 			continue
@@ -310,8 +344,9 @@ func limitAddressCurrent(dir, iface, mac, ipv4 string) error {
 	if ipv4 == "" {
 		return nil
 	}
-	ip, online, err := currentLimitClient(dir, iface, mac)
-	if err != nil || !online || ip != ipv4 {
+	ports := activeLimitPorts(dir, readHotspotIfaceName(dir))
+	client, err := ports.client(dir, mac)
+	if err != nil || !client.Online || client.IP != ipv4 || ports.devicePort(client) != iface {
 		return errors.New("设备 IPv4 地址归属已改变或无法读取")
 	}
 	return nil

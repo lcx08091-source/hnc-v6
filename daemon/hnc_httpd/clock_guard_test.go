@@ -13,9 +13,10 @@ import (
 func fakeMono(t *testing.T) *time.Duration {
 	t.Helper()
 	var m time.Duration = time.Hour
-	old := clockMono
+	old, oldBoot := clockMono, clockBootUp
 	clockMono = func() time.Duration { return m }
-	t.Cleanup(func() { clockMono = old })
+	clockBootUp = clockMono
+	t.Cleanup(func() { clockMono, clockBootUp = old, oldBoot })
 	return &m
 }
 

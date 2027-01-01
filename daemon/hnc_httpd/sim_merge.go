@@ -387,9 +387,9 @@ func (s *server) simActiveConnCount(now time.Time) uint32 {
 }
 
 // liveFlowCountsWithSim 在真实双域连接计数之上无重复合并模拟连接数; 关闭模拟时零额外开销。
-func (s *server) liveFlowCountsWithSim(active bool, online int) (uint32, uint32) {
-	hs, hf := scalpelLiveFlowCounts(s, active, online)
-	if s != nil && s.simActive() && active && online > 0 && hs == 0 {
+func (s *server) liveFlowCountsWithSim(directory liveFlowDirectory) (uint32, uint32) {
+	hs, hf, _ := scalpelLiveFlowObservation(s, directory)
+	if s != nil && s.simActive() && directory.active && directory.online > 0 && hs == 0 {
 		hs = s.simActiveConnCount(time.Now())
 	}
 	return hs, hf
@@ -398,38 +398,134 @@ func (s *server) liveFlowCountsWithSim(active bool, online int) (uint32, uint32)
 // ─── 统计类 ───────────────────────────────────────────────────────────
 
 // simMergeStats /api/stats(legacy): today → 按小时叠加; 其它 range → 今日那一格叠加今日合计
-func (s *server) simMergeStats(rangeParam, macFilter string, buckets []Bucket) []Bucket {
-	now := time.Now()
-	views, _ := s.simViews(now)
+func simMergeStats(views []simView, now time.Time, rangeParam, macFilter string, buckets []Bucket) error {
 	if len(views) == 0 {
-		return buckets
+		return nil
 	}
 	todayLabel := now.Format("01-02")
 	for i := range views {
 		v := &views[i]
-		if macFilter != "" && macFilter != v.D.MAC {
+		if macFilter != "" && macFilter != v.D.MAC || v.SampleAt == ([24]int64{}) {
 			continue
 		}
 		if rangeParam == "today" {
-			for h := 0; h < 24 && h < len(buckets); h++ {
-				if h <= now.Hour() || v.Hours[h][0] > 0 || v.Hours[h][1] > 0 {
-					buckets[h].Sampled = true
+			for h, stamp := range v.SampleAt {
+				if stamp != 0 && h < len(buckets) {
+					if err := buckets[h].add(int64(v.Hours[h][0]), int64(v.Hours[h][1])); err != nil {
+						return err
+					}
 				}
-				buckets[h].RX += int64(v.Hours[h][0])
-				buckets[h].TX += int64(v.Hours[h][1])
 			}
 			continue
 		}
 		for j := len(buckets) - 1; j >= 0; j-- {
 			if buckets[j].Label == todayLabel {
-				buckets[j].Sampled = true
-				buckets[j].RX += int64(v.Down)
-				buckets[j].TX += int64(v.Up)
+				if err := buckets[j].add(int64(v.Down), int64(v.Up)); err != nil {
+					return err
+				}
 				break
 			}
 		}
 	}
-	return buckets
+	return nil
+}
+
+// 旧版采样曾把尚无真实归属的连接归给同址模拟 MAC。日表只读副本先去掉
+// 这些行，再按当前开关叠加预览。不能修改磁盘和仍在采样的日表。
+func dropStoredSimRows[T any](cells map[string]T) {
+	for key := range cells {
+		mac, _, _ := strings.Cut(key, "|")
+		if isSimMAC(mac) {
+			delete(cells, key)
+		}
+	}
+}
+
+func dropStoredSimHours[T any](hours map[string]map[string]T) {
+	for hour, cells := range hours {
+		if len(cells) > 0 {
+			dropStoredSimRows(cells)
+			if len(cells) == 0 {
+				delete(hours, hour)
+			}
+		}
+	}
+}
+
+func (d *appUsageDay) dropStoredSimulation() {
+	d.dropStoredSimDestinations()
+	dropStoredSimHours(d.Hours)
+	dropStoredSimHours(d.Active)
+	dropStoredSimRows(d.Seen)
+	dropStoredSimRows(d.Inferred)
+	dropStoredSimRows(d.FP)
+	dropStoredSimRows(d.FPW)
+	dropStoredSimRows(d.User)
+}
+
+// 旧去向只留前八个 MAC。每个入列的 MAC 至少贡献一字节，满表且仍有余量时，
+// 只有当天的模拟未识别字节都能在别处核对，才能排除第九台是模拟设备。
+func (d *appUsageDay) dropStoredSimDestinations() {
+	var capped []string
+	var accounted, listed uint64
+	var mixed bool
+	for key, item := range d.Unknown {
+		full := len(item.M) >= appUnknownMaxMACs && item.B > uint64(len(item.M))
+		sim := countSimMACs(item.M)
+		if sim == 0 {
+			listed += item.B
+			if full {
+				capped = append(capped, key)
+			}
+			continue
+		}
+		delete(d.Unknown, key)
+		if !full && sim == len(item.M) {
+			accounted += item.B
+		} else {
+			accounted += uint64(sim) // 混合去向只认每台可确认的第一字节
+			mixed = true
+		}
+	}
+	if !mixed && len(capped) == 0 {
+		return
+	}
+	real, unresolved := d.unknownLedger(accounted)
+	if unresolved {
+		for _, key := range capped {
+			listed -= d.Unknown[key].B
+			delete(d.Unknown, key)
+			mixed = true
+		}
+	}
+	// 八台都是模拟设备时也可能有第九台真实设备。真实字节已全列出就没有缺口。
+	d.unknownGap = mixed && real > listed
+}
+
+func (d *appUsageDay) unknownLedger(accounted uint64) (real uint64, unresolved bool) {
+	var simulated, anonymous bool
+	for _, cells := range d.Hours {
+		for key, pair := range cells {
+			mac, app, _ := strings.Cut(key, "|")
+			if app != appUnknownID || pair == [2]uint64{} {
+				continue
+			}
+			if !isSimMAC(mac) {
+				real += pair[0] + pair[1]
+				anonymous = anonymous || mac == "" // 无 MAC 的字节也不在去向设备列表里
+				continue
+			}
+			simulated = true
+			for _, n := range pair {
+				if n > accounted {
+					unresolved = true
+					break
+				}
+				accounted -= n
+			}
+		}
+	}
+	return real, unresolved || simulated && anonymous
 }
 
 // simMergeAppUsageDay 今天那一天叠加模拟设备: 字节 (小时, mac|app)、使用时长 Active/Seen、
@@ -439,9 +535,9 @@ func (s *server) simMergeStats(rangeParam, macFilter string, buckets []Bucket) [
 //
 // 有主应用的模拟设备把 2%~5% 的字节记为「未识别」(和真机一样总有归不上的连接),
 // 无主应用的设备全部记为未识别; 这些字节再按两个目的(一个域名 + 一个裸 IP)聚合。
-func (s *server) simMergeAppUsageDay(d *appUsageDay, date string) *appUsageDay {
+func (s *server) simMergeAppUsageDay(d *appUsageDay, date, selected string) *appUsageDay {
 	now := time.Now()
-	if date != now.Format("20060102") {
+	if date != now.Format("20060102") || selected != "" && !isSimMAC(selected) {
 		return d
 	}
 	views, seed := s.simViews(now)
@@ -454,9 +550,7 @@ func (s *server) simMergeAppUsageDay(d *appUsageDay, date string) *appUsageDay {
 	if d.Hours == nil {
 		d.Hours = map[string]map[string][2]uint64{}
 	}
-	if d.Apps == nil {
-		d.Apps = map[string]appUsageMeta{}
-	}
+	d.simApps = map[string]appUsageMeta{}
 	add := func(hk, mk string, up, dn uint64) {
 		if up == 0 && dn == 0 {
 			return
@@ -472,8 +566,11 @@ func (s *server) simMergeAppUsageDay(d *appUsageDay, date string) *appUsageDay {
 	for i := range views {
 		v := &views[i]
 		mac := v.D.MAC
+		if selected != "" && selected != mac {
+			continue
+		}
 		id, name, cat := simAppIDName(&v.D)
-		d.Apps[id] = appUsageMeta{Name: name, Category: cat}
+		d.simApps[id] = appUsageMeta{Name: name, Category: cat}
 		share := simUnknownShare(v, seed)
 		var unk uint64
 		for h := 0; h < 24; h++ {
@@ -490,9 +587,7 @@ func (s *server) simMergeAppUsageDay(d *appUsageDay, date string) *appUsageDay {
 			unk += uu + ud
 		}
 		if unk > 0 {
-			if _, ok := d.Apps[appUnknownID]; !ok {
-				d.Apps[appUnknownID] = appUsageMeta{Name: "未识别"}
-			}
+			d.simApps[appUnknownID] = appUsageMeta{Name: "未识别"}
 			for _, u := range simUnknownDests(v, seed, unk) {
 				appUnknownAdd(d, u.ip, u.name, mac, u.bytes)
 			}
@@ -681,13 +776,12 @@ func simEstDayBytes(v *simView, seed int64, day time.Time) (rx, tx float64) {
 }
 
 // simHistRows /api/dpi_history: 每台模拟设备每小时一行(今天), 落在 [from, to] 内
-func (s *server) simHistRows(fromTs, toTs int64, macFilter string) []histRow {
-	now := time.Now()
+func (s *server) simHistRows(fromTs int64, now time.Time, macFilter string) []histRow {
+	toTs := now.Unix()
 	views, _ := s.simViews(now)
 	if len(views) == 0 {
 		return nil
 	}
-	midnight := localDayStart(now).Unix()
 	var rows []histRow
 	for i := range views {
 		v := &views[i]
@@ -702,11 +796,8 @@ func (s *server) simHistRows(fromTs, toTs int64, macFilter string) []histRow {
 			if v.Hours[h][0] == 0 && v.Hours[h][1] == 0 {
 				continue
 			}
-			ts := midnight + int64(h)*3600 + 1800
-			if ts > toTs {
-				ts = toTs
-			}
-			if ts < fromTs {
+			ts := v.SampleAt[h]
+			if ts < fromTs || ts > toTs {
 				continue
 			}
 			rows = append(rows, histRow{Ts: ts, MAC: v.D.MAC, App: name, AppID: id, Cat: cat,
@@ -743,10 +834,8 @@ func (s *server) simMergeUsageMonth(out map[string]interface{}, now, start time.
 	return cp
 }
 
-// simMergeOnlineMinutes /api/online_hours: 在线的模拟设备今天记 (当前小时+1)×60 分钟
-// (v5.30 T1a 起按分钟; hours 字段由分钟换算, 仍是 当前小时+1)
-func (s *server) simMergeOnlineMinutes(h map[string]map[string]int) map[string]map[string]int {
-	now := time.Now()
+// simMergeOnlineMinutes /api/online_hours: 模拟时长从本地日首按已经过的小时估算，包含当前小时。
+func (s *server) simMergeOnlineMinutes(h map[string]map[string]int, now time.Time) map[string]map[string]int {
 	views, _ := s.simViews(now)
 	day := now.Format("20060102")
 	for i := range views {
@@ -756,7 +845,7 @@ func (s *server) simMergeOnlineMinutes(h map[string]map[string]int) map[string]m
 		if h == nil {
 			h = map[string]map[string]int{}
 		}
-		h[views[i].D.MAC] = map[string]int{day: (now.Hour() + 1) * 60}
+		h[views[i].D.MAC] = map[string]int{day: min(onlineDayMaxMin, (int(now.Sub(localDayStart(now))/time.Hour)+1)*60)}
 	}
 	return h
 }
@@ -939,12 +1028,12 @@ func (s *server) simMergeDPIState(raw interface{}) interface{} {
 	return cpRoot
 }
 
-// simOnlyMACs 非空且全部是模拟 MAC
-func simOnlyMACs(macs []string) bool {
+func countSimMACs(macs []string) int {
+	var n int
 	for _, m := range macs {
-		if !isSimMAC(m) {
-			return false
+		if isSimMAC(m) {
+			n++
 		}
 	}
-	return len(macs) > 0
+	return n
 }

@@ -178,12 +178,16 @@ func TestActionStatsWindowAcrossHour(t *testing.T) {
 	s := &actionStats{m: make(map[string]*actionCounter)}
 	base := time.Date(2026, 10, 5, 10, 0, 0, 0, time.UTC)
 	for m := 6; m < 66; m++ { // 10:06 ~ 11:05 每分钟一次, 共 60 次
-		s.record("iface_detect", 0, nil, 10, base.Add(time.Duration(m)*time.Minute))
+		at := base.Add(time.Duration(m) * time.Minute)
+		s.record("iface_detect", 0, nil, 10, at)
+		// 在 10:20 注入原故障，避免从 11:05 回拨到 10:20。
+		if m == 20 {
+			s.record("tc_uplink_healthy", 127, nil, 5, at)
+		}
 	}
-	s.record("tc_uplink_healthy", 127, nil, 5, base.Add(20*time.Minute)) // 10:20 出过 127
-	got := s.snapshot(base.Add(65 * time.Minute))                        // 11:05 查看
-	if n := got.Actions["iface_detect"].Calls1H; n < 59 {
-		t.Fatalf("calls_1h = %d, want ≈60(跨整点不应丢掉 10:xx 的调用)", n)
+	got := s.snapshot(base.Add(65 * time.Minute)) // 11:05 查看
+	if n := got.Actions["iface_detect"].Calls1H; n != 60 {
+		t.Fatalf("calls_1h = %d, want 60(跨整点不应丢掉 10:xx 的调用)", n)
 	}
 	if got.Actions["tc_uplink_healthy"].Fails1H != 1 {
 		t.Fatalf("45 分钟前的 127 应计入 fails_1h")

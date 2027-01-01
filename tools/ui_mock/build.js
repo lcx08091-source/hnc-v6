@@ -249,7 +249,7 @@ if (!sawCore) throw new Error('index.html 里没找到 <script src="js/core.js">
 
 // 5) 头部加一行说明
 const policy = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; worker-src blob:; connect-src '" + (sealed ? 'none' : 'self') + "'; object-src 'none'; form-action 'none'; base-uri 'none'";
-html = html.replace(/<head>/, '<head>\n<meta http-equiv="Content-Security-Policy" content="' + policy + '">\n<!-- HNC 界面预览(' + variant + '): 由 tools/ui_mock/build.js 生成于 ' + meta.builtAt + ' · 所有数据都是虚构的演示数据, 不连接任何后端 -->');
+html = html.replace(/<head>/, '<head>\n<meta http-equiv="Content-Security-Policy" content="' + policy + '">\n<link rel="icon" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=">\n<!-- HNC 界面预览(' + variant + '): 由 tools/ui_mock/build.js 生成于 ' + meta.builtAt + ' · 所有数据都是虚构的演示数据, 不连接任何后端 -->');
 
 // 6) 自检: 强制校验 hyalite.js 已内联, 且不能再有引用文件的 <script src> / <link href> / <img src>
 const skeleton = html.replace(/<script>[\s\S]*?<\/script>/g, '<script></script>').replace(/<style>[\s\S]*?<\/style>/g, '<style></style>');

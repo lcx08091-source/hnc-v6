@@ -255,7 +255,7 @@ mock_teardown
 test_start "限速恢复：普通提交/撤销覆盖已登记的第二下游，不重建根"
 lr_env
 lr_second
-if lr_act limit 4.5 0 && [ "$lr_out" = "ok limit_verified=1 limit_mid=5" ] && lr_done &&
+if lr_act limit 4.5 0 && [ "$lr_out" = "ok limit_verified=1 limit_mid=5 limit_apply_mode=full limit_iface=wlan2 limit_ifindex=5 limit_ifb=6" ] && lr_done &&
     [ "$(cat "$HNC_DIR/tc-wlan3.rate")" = 4500kbit ] &&
     ! echo "$lr_out" | grep -q 'app_limits_pending' &&
     [ ! -e "$HNC_DIR/run/app_limit.dirty" ] &&
@@ -330,7 +330,7 @@ mock_teardown
 test_start "限速恢复：上行能力缺失时保留真实下行并标明降级，不能把全量重建当作升回双向"
 lr_env
 tc_state_caps false none true true
-if lr_act limit 6 1 && lr_done && [ "$lr_out" = "ok partial_tc_fail=uplink limit_verified=1 limit_mid=5" ] &&
+if lr_act limit 6 1 && lr_done && [ "$lr_out" = "ok partial_tc_fail=uplink limit_verified=1 limit_mid=5 limit_apply_mode=down_only limit_iface=wlan2 limit_ifindex=5 limit_ifb=6" ] &&
     [ "$(cat "$HNC_DIR/tc-wlan2.rate")" = 6000kbit ] && [ ! -e "$HNC_DIR/tc-ifb0.rate" ] &&
     [ "$(sh "$HNC_DIR/bin/hnc_json" get-device "$lr_rules" "$lr_mac" limit_target_up_mbps)" = 1 ]; then
     lr_ticket
@@ -615,4 +615,135 @@ if lr_act limit 5 2 && lr_done && lr_rates 5000kbit 2000kbit &&
     lr_done && lr_rates 5000kbit 2000kbit && cmp -s "$HNC_DIR/before.rules" "$lr_rules" &&
     [ "$(cat "$HNC_DIR/marked")" = "$lr_mac 5" ]; then test_pass
 else test_fail "短暂读取失败后没有核实旧速率、原配置和 MARK，$lr_out"; fi
+mock_teardown
+
+test_start "多口限速：附加口在线时在设备所在口与共享 IFB 下发，主口保持不变"
+lr_env
+lr_second
+echo 0x1003 > "$HNC_SYS_NET/wlan3/flags"
+echo '2 all matchall' > "$HNC_DIR/run/tc_mirred_wlan3.11"
+touch "$HNC_DIR/tc-wlan3.clsact"
+echo '{"aa:bb:cc:dd:ee:05":{"ip":"192.168.44.5","iface":"wlan3","online":true}}' > "$HNC_DIR/data/devices.json"
+if lr_act limit 4.5 2 && lr_done &&
+    [ "$lr_out" = "ok limit_verified=1 limit_mid=5 limit_apply_mode=full limit_iface=wlan3 limit_ifindex=11 limit_ifb=6" ] &&
+    [ ! -s "$HNC_DIR/tc-wlan2.rate" ] && grep -qx 4500kbit "$HNC_DIR/tc-wlan3.rate" &&
+    grep -qx 2000kbit "$HNC_DIR/tc-ifb0.rate" && grep -q "ipt|mark 192.168.44.5 $lr_mac 5" "$MOCK_LOG" &&
+    grep -q 'c0a82c05/ffffffff at 12' "$HNC_DIR/tc-ifb0.filters" &&
+    lr_act clear && lr_done && lr_removed && [ ! -s "$HNC_DIR/tc-wlan3.rate" ]; then test_pass
+else test_fail "附加口地址或队列没有生效 $lr_out"; fi
+mock_teardown
+
+test_start "多口限速：拒绝跨口地址冲突、无归属和次口换代，保留预设"
+lr_env
+lr_second
+echo 0x1003 > "$HNC_SYS_NET/wlan3/flags"
+lr_ok=1
+for lr_bad in duplicate missing-port expired offline new-link; do
+    case "$lr_bad" in
+        duplicate) lr_body='{"ip":"192.168.43.5","iface":"wlan2"},"aa:bb:cc:dd:ee:09":{"ip":"192.168.43.5","iface":"wlan3"}' ;;
+        missing-port) lr_body='{"ip":"192.168.43.5","online":true}' ;;
+        expired) lr_body='{"ip":"192.168.44.5","iface":"wlan3","last_seen":1}' ;;
+        offline) lr_body='{"ip":"192.168.44.5","iface":"wlan3","online":false}' ;;
+        new-link) lr_body='{"ip":"192.168.44.5","iface":"wlan3"}'; echo 12 > "$HNC_SYS_NET/wlan3/ifindex" ;;
+    esac
+    printf '{"%s":%s}\n' "$lr_mac" "$lr_body" > "$HNC_DIR/data/devices.json"
+    : > "$MOCK_LOG"
+    if lr_act limit 4.5 0 && lr_done && [ "$lr_out" = "ok limit_pending_sync=1 limit_mid=5" ] &&
+        ! grep -Eq '^ipt\||^tc\|[^ ]+ (change|add|del|replace)' "$MOCK_LOG"; then :
+    else echo "$lr_bad $lr_out"; lr_ok=0; fi
+done
+if [ "$lr_ok" = 1 ]; then test_pass; else test_fail "不确定的地址或代次进入了限速事务"; fi
+mock_teardown
+
+for lr_mode in address generation; do
+    test_start "多口限速：分配槽位后复核副口和地址归属 $lr_mode"
+    lr_env
+    lr_second
+    echo 0x1003 > "$HNC_SYS_NET/wlan3/flags"
+    echo '{"aa:bb:cc:dd:ee:05":{"ip":"192.168.44.5","iface":"wlan3","online":true}}' > "$HNC_DIR/data/devices.json"
+    echo "$lr_mode" > "$HNC_DIR/mode"
+    cat > "$HNC_DIR/bin/json_set.sh" <<'RACE'
+HNC_JSON="$HNC_DIR/bin/hnc_json" sh "$HNC_REPO_ROOT/bin/json_set.sh" "$@" || exit 1
+if [ "$(cat "$HNC_DIR/mode")" = address ]; then
+    echo '{"aa:bb:cc:dd:ee:05":{"ip":"192.168.44.5","iface":"wlan3","online":true},"aa:bb:cc:dd:ee:07":{"ip":"192.168.44.5","iface":"wlan2","online":true}}' > "$HNC_DIR/data/devices.json"
+else
+    echo 12 > "$HNC_SYS_NET/wlan3/ifindex"
+    echo 12 > "$HNC_DIR/run/tc_ifindex_wlan3"
+    echo 5 > "$HNC_DIR/run/tc_class_owned_wlan3.12.5"
+fi
+RACE
+    if ! lr_act limit 4.5 0 && lr_done && grep -qx 10Mbit "$HNC_DIR/tc-wlan3.rate" &&
+        ! grep -Eq '^ipt\||^tc\|[^ ]+ (change|add|del|replace)' "$MOCK_LOG"; then test_pass
+    else test_fail "预检后的换代或地址转租仍进入写入路径 $lr_out"; fi
+    mock_teardown
+done
+
+for lr_mode in unique duplicate same-mac; do
+    test_start "多口限速：仅 IPv6 时从当前邻居核实唯一归属 $lr_mode"
+    lr_env
+    lr_second
+    echo 0x1003 > "$HNC_SYS_NET/wlan3/flags"
+    echo "2001:db8:2::55 dev wlan3 lladdr $lr_mac REACHABLE" > "$HNC_DIR/tc-neigh6"
+    echo '{"aa:bb:cc:dd:ee:05":{"iface":"wlan3"}}' > "$HNC_DIR/data/devices.json"
+    case "$lr_mode" in
+        unique) echo '{}' > "$HNC_DIR/data/devices.json" ;;
+        duplicate) echo '2001:db8:2:0:0:0:0:55 dev wlan2 lladdr aa:bb:cc:dd:ee:06 REACHABLE' >> "$HNC_DIR/tc-neigh6" ;;
+        same-mac) echo "2001:db8:2::55 dev wlan2 lladdr $lr_mac REACHABLE" >> "$HNC_DIR/tc-neigh6" ;;
+    esac
+    if [ "$lr_mode" = unique ]; then
+        if lr_act limit 4.5 0 && lr_done && grep -qx 4500kbit "$HNC_DIR/tc-wlan3.rate" &&
+            [ ! -s "$HNC_DIR/tc-wlan2.rate" ]; then test_pass
+        else test_fail "无 IPv4 时不能在附加口核实唯一邻居 $lr_out"; fi
+    elif lr_act limit 4.5 0 && lr_done && [ "$lr_out" = "ok limit_pending_sync=1 limit_mid=5" ] &&
+        ! grep -Eq '^ipt\||^tc\|[^ ]+ (change|add|del|replace)' "$MOCK_LOG"; then test_pass
+    else test_fail "跨口邻居归属不明仍执行限速 $lr_out"; fi
+    mock_teardown
+done
+
+. "$HNC_REPO_ROOT/test/helpers/iptables_mock.sh"
+test_start "多口限速：双栈设备 IPv6 跨口冲突时保留原 IPv4，不写冲突 MARK 和新速率"
+lr_env
+lr_second
+echo 0x1003 > "$HNC_SYS_NET/wlan3/flags"
+echo '{"aa:bb:cc:dd:ee:05":{"ip":"192.168.44.5","iface":"wlan3","online":true}}' > "$HNC_DIR/data/devices.json"
+install_iptables_mock "$MOCK_BIN_DIR"
+cp "$HNC_REPO_ROOT/bin/iptables_manager.sh" "$HNC_DIR/bin/iptables_manager.sh"
+lr_v4="$HNC_DIR/run/iptables.mangle"
+lr_v6="$HNC_DIR/run/ip6tables.mangle"
+echo "2001:db8:2::55 dev wlan3 lladdr $lr_mac REACHABLE" > "$HNC_DIR/tc-neigh6"
+if sh "$HNC_DIR/bin/iptables_manager.sh" init >/dev/null 2>&1 && lr_act limit 4.5 0 && lr_done &&
+    grep -Fq -- '-A HNC_MARK -d 192.168.44.5 ' "$lr_v4" && grep -Fq -- '-A HNC_MARK -d 2001:db8:2::55/128 ' "$lr_v6"; then
+    echo "2001:db8:2::99 dev wlan3 lladdr $lr_mac REACHABLE" >> "$HNC_DIR/tc-neigh6"
+    echo '2001:db8:2:0:0:0:0:99 dev wlan2 lladdr aa:bb:cc:dd:ee:06 REACHABLE' >> "$HNC_DIR/tc-neigh6"
+    cp "$lr_rules" "$lr_rules.before"
+    if ! lr_act limit 9 0 && lr_done && cmp -s "$lr_rules.before" "$lr_rules" &&
+        grep -qx 4500kbit "$HNC_DIR/tc-wlan3.rate" && grep -Fq -- '-A HNC_MARK -d 192.168.44.5 ' "$lr_v4" &&
+        ! grep -Fq -- '-A HNC_MARK -d 2001:db8:2::99/128 ' "$lr_v6"; then test_pass
+    else grep -F -- '-A HNC_MARK -d' "$lr_v6"; test_fail "双栈绑定冲突时仍宣称成功或改写了旧配置 $lr_out"; fi
+else cat "$HNC_DIR/logs/iptables.log" 2>/dev/null; test_fail "双栈基线未建立 $lr_out"; fi
+mock_teardown
+
+test_start "多口限速：ARP 已有 IPv4 时等待设备清单，发布后按源地址补装 IFB"
+lr_env
+lr_second
+echo 0x1003 > "$HNC_SYS_NET/wlan3/flags"
+echo '2 all matchall' > "$HNC_DIR/run/tc_mirred_wlan3.11"
+touch "$HNC_DIR/tc-wlan3.clsact"
+echo '{}' > "$HNC_DIR/data/devices.json"
+echo "2408:1::6 dev wlan3 lladdr $lr_mac REACHABLE" > "$HNC_DIR/tc-neigh6"
+cp "$MOCK_BIN_DIR/ip" "$HNC_DIR/original-ip"
+{
+    echo "#!$HNC_TEST_SH"
+    cat <<'ADDR'
+case "$*" in
+    '-4 neigh show dev wlan3') echo '192.168.44.6 lladdr aa:bb:cc:dd:ee:05 DELAY' ;;
+    *) exec sh "$HNC_DIR/original-ip" "$@" ;;
+esac
+ADDR
+} > "$MOCK_BIN_DIR/ip"
+if lr_act limit 4 4 && lr_done && [ "$lr_out" = "ok limit_pending_sync=1 limit_mid=5" ] &&
+    ! grep -Eq '^ipt\||^tc\|[^ ]+ (change|add|del|replace)' "$MOCK_LOG" &&
+    printf '{"%s":{"ip":"192.168.44.6","iface":"wlan3"}}\n' "$lr_mac" > "$HNC_DIR/data/devices.json" &&
+    lr_act limit 4 4 && lr_done && grep -q 'c0a82c06/ffffffff at 12' "$HNC_DIR/tc-ifb0.filters"; then test_pass
+else test_fail "双栈入口未等待设备清单或没有补装源地址 $lr_out"; fi
 mock_teardown

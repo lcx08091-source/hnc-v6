@@ -22,6 +22,7 @@ case "$boot" in ''|*[!a-fA-F0-9-]*) exit 1 ;; esac
 [ ! -L "$state" ] && [ ! -L "$state/$boot" ] && mkdir -p "$state/$boot" || exit 1
 state="$state/$boot"
 # TC 优先，性能模式遇到占用即让出。缺少 flock 的旧机保留原 TC 功能。
+lock=
 if command -v flock >/dev/null 2>&1; then
     lock="$state/tuning.lock"
     [ ! -L "$lock" ] && { [ ! -e "$lock" ] || [ -f "$lock" ]; } || exit 1
@@ -38,7 +39,46 @@ fi
 failed=0
 
 save_original() {
-    printf '%s\n' "$2" > "$1.tmp.$$" && mv -f "$1.tmp.$$" "$1"
+    local tmp="$1.tmp.$$"
+    [ ! -e "$tmp" ] && [ ! -L "$tmp" ] || return 1
+    if ! printf '%s\n' "$2" > "$tmp" || ! mv -f "$tmp" "$1"; then
+        rm -f "$tmp"
+        return 1
+    fi
+}
+
+# 只在持有调优锁时回收中断的性能队列快照。未知后缀不能冒充临时文件。
+perf_cleanup_temps() {
+    local rec key queue pid
+    for rec in "$dir"/perf.rx-*; do
+        [ -e "$rec" ] || [ -L "$rec" ] || continue
+        [ -f "$rec" ] && [ ! -L "$rec" ] || return 1
+        key=${rec##*/perf.rx-}
+        case "$key" in
+            *.tmp.*)
+                queue=${key%%.tmp.*} pid=${key#*.tmp.}
+                case "$queue" in ''|*[!0-9]*) return 1 ;; esac
+                case "$pid" in ''|0*|*[!0-9]*) return 1 ;; esac
+                case "$iface" in *[!a-zA-Z0-9_]*) return 1 ;; esac
+                case "$idx" in 0*) return 1 ;; esac
+                [ -n "$lock" ] && [ "$(stat -c %h "$rec" 2>/dev/null)" = 1 ] &&
+                    rm -f "$rec" || return 1 ;;
+            ''|*[!0-9]*) return 1 ;;
+            *) [ "$mode" != perf-apply ] || return 1 ;;
+        esac
+    done
+    return 0
+}
+
+# 按快照所属接口留标记。先确认标记成功，才能移除第三方已接管的队列记录。
+perf_mark_changed() {
+    [ ! -L "$dir/perf.changed" ] && mkdir -p "$dir/perf.changed" || return 1
+    perf_changed=1
+    # 确认底层 TC 的零掩码也已被改写时，一并归还该队列的控制权。
+    if [ -n "${1:-}" ] && [ -f "$dir/$1" ] && [ ! -L "$dir/$1" ]; then
+        same_instance && rm -f "$dir/$1" || return 1
+    fi
+    return 0
 }
 
 # 旧 rx-N 保留 TC 的原值，perf.rx-N 临时叠在上面，先退性能模式再退 TC。
@@ -69,17 +109,49 @@ perf_allowed() {
         [ "$(cat "$HNC_DIR/run/hnc_state" 2>/dev/null)" = "ACTIVE:$iface" ]
 }
 
+# 温控暂停、暂时离线或切换热点会归还快照。按实例保留最初的底层掩码，
+# 只比较、不回写。这样重启后即使 TC 先接管也能识别暂停期间的外部调整。
+perf_check_base() {
+    local queue=$1 original=$2 first=0 base
+    set -- "$dir"/perf.base."$queue".*
+    if [ ! -e "$1" ] && [ ! -L "$1" ]; then
+        [ "$mode" = perf-apply ] || return 0
+        first=1
+    fi
+    if [ -f "$dir/$queue" ]; then
+        [ ! -L "$dir/$queue" ] && read -r original < "$dir/$queue" || return 1
+    fi
+    base=$(rps_mask "$original") || return 1
+    if [ "$first" = 1 ]; then
+        mkdir "$dir/perf.base.$queue.$base" || return 1
+    elif [ "$#" != 1 ] || [ ! -d "$1" ] || [ -L "$1" ]; then
+        return 1
+    elif [ "$1" != "$dir/perf.base.$queue.$base" ]; then
+        perf_mark_changed || return 1
+        return 12
+    fi
+    return 0
+}
+
 perf_write() {
     local queue=$1 node="$1/rps_cpus" record="$dir/perf.${1##*/}" now seen
     [ -d "$queue" ] && [ ! -L "$queue" ] && [ ! -L "$node" ] &&
         [ -w "$node" ] && [ -f "$node" ] && [ ! -e "$record" ] && [ ! -L "$record" ] || return 1
     now=$(cat "$node" 2>/dev/null) && seen=$(rps_mask "$now") || return 1
-    if [ -f "$dir/${queue##*/}" ] && [ "$seen" != 0 ]; then return 12; fi
+    if [ -f "$dir/${queue##*/}" ] && [ "$seen" != 0 ]; then
+        perf_mark_changed "${queue##*/}" || return 1
+        return 12
+    fi
+    perf_check_base "${queue##*/}" "$now" || return $?
     # 与已有目标相同也保留占位，防止随后的 TC apply 重置为零。
     save_original "$record" "$now $mask" || return 1
     [ "$seen" != "$mask" ] || return 0
-    perf_allowed || return 1
-    [ "$(cat "$node" 2>/dev/null)" = "$now" ] || return 12
+    perf_allowed || { rm -f "$record"; return 1; }
+    if [ "$(cat "$node" 2>/dev/null)" != "$now" ]; then
+        # 尚未写入，即便外部刚好改成目标掩码，也不能据此回写原值。
+        rm -f "$record" && perf_mark_changed || return 1
+        return 12
+    fi
     printf '%s\n' "$mask" 2>/dev/null > "$node" &&
         [ "$(rps_mask "$(cat "$node" 2>/dev/null)")" = "$mask" ] && same_instance
 }
@@ -103,7 +175,7 @@ perf_undo() {
                 [ "$(rps_mask "$(cat "$node" 2>/dev/null)")" = "$before" ] && same_instance || return 1
         fi
     elif [ "$seen" != "$before" ]; then
-        perf_changed=1
+        perf_mark_changed "$queue" || return 1
     fi
     rm -f "$record"
 }
@@ -132,6 +204,7 @@ undo_queue_records() {
         idx=${dir##*.}
         case "$iface" in ''|.|..|*[!a-zA-Z0-9_.-]*) failed=1; continue ;; esac
         case "$idx" in ''|0|*[!0-9]*) failed=1; continue ;; esac
+        perf_cleanup_temps || failed=1
         if [ "$mode" = perf-restore ]; then
             set -- "$dir"/perf.rx-*
         else
@@ -183,11 +256,13 @@ case "$mode" in
         iface=$2 idx=$3 mask=$4
         case "$iface" in wlan*|ap*|softap*|swlan*|wigig*) ;; *) exit 2 ;; esac
         case "$iface" in *[!a-zA-Z0-9_]*) exit 2 ;; esac
-        case "$idx" in ''|0|*[!0-9]*) exit 2 ;; esac
+        case "$idx" in ''|0*|*[!0-9]*) exit 2 ;; esac
         case "$mask" in ''|0*|*[!0-9a-f]*|?????????*) exit 2 ;; esac
         perf_allowed || exit 1
         dir="$state/if.$iface.$idx"
         [ ! -L "$dir" ] && mkdir -p "$dir" || exit 1
+        perf_cleanup_temps || exit 1
+        [ ! -e "$dir/perf.changed" ] && [ ! -L "$dir/perf.changed" ] || exit 12
         set -- "$net/$iface"/queues/rx-*
         [ -d "$1" ] && [ "$#" -le 64 ] || exit 1
         for q in "$@"; do
@@ -221,6 +296,9 @@ tune_node() {
     fi
     current=$(cat "$node" 2>/dev/null) || { [ "$mode" = restore ] && failed=1; return; }
     if [ "$mode" = apply ]; then
+        if [ "$kind" = rps ]; then
+            perf_check_base "${record##*/}" "$current" || { [ "$?" = 12 ] || failed=1; return; }
+        fi
         is_target "$kind" "$current" "$target" && return 0
         case "$kind" in
             bool) case "$current" in 0|1) ;; *) return 0 ;; esac ;;
@@ -238,6 +316,18 @@ tune_node() {
         case "$wanted" in ''|*[!0-9a-fA-F,]*) failed=1; return ;; esac
     fi
     case "$kind" in mtu|rps) same_instance || { failed=1; return; } ;; esac
+    if [ "$kind" = rps ]; then
+        after=$(cat "$node" 2>/dev/null) || {
+            [ "$mode" = apply ] && rm -f "$record"
+            failed=1
+            return
+        }
+        if [ "$after" != "$current" ] && { [ "$mode" = apply ] || ! is_target "$kind" "$after" "$target"; }; then
+            rm -f "$record" || { failed=1; return; }
+            perf_check_base "${record##*/}" "$after" || { [ "$?" = 12 ] || failed=1; }
+            return
+        fi
+    fi
     if [ "$kind" = mtu ]; then
         "${IP_BIN:-ip}" link set dev "$iface" mtu "$wanted" 2>/dev/null
     else
@@ -308,6 +398,9 @@ tune_iface() {
     same_instance || { failed=1; return; }
     for q in "$net/$iface"/queues/rx-*; do
         [ -d "$q" ] || continue
+        if [ "$mode" = apply ] && { [ -e "$dir/perf.changed" ] || [ -L "$dir/perf.changed" ]; }; then
+            continue
+        fi
         # 性能模式正常接管时不可重置，未恢复的失败记录也要保留。
         rec="$dir/perf.${q##*/}"
         if [ -e "$rec" ]; then

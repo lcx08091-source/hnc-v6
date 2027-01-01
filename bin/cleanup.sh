@@ -180,10 +180,10 @@ if [ -f "$_guard" ]; then
 else
     cleanup_error "missing offload guard"
 fi
-# 暂停或热重启时 IPC 归还失败，保留热点进程与 socket 供再次清理。
-# 禁自启标记保持原状，并向调用方报告尚未完成。
-if [ "$cleanup_rc" != 0 ] && [ -f "$RUN/offload_guard.ipc" ] &&
-   { [ "$MODE" = restart ] || [ -f "$HNC_DIR/data/hnc.paused" ]; } && [ "${HNC_UNINSTALL:-}" != 1 ]; then
+# 暂停、重启或卸载都要等 IPC 恢复完成才能关闭端点。其它重拉入口已停止，
+# 剩余配额或标记由 guard 在下一次清理时核销，不能随 socket 一并丢弃。
+if [ -e "$RUN/offload_guard.ipc" ] || [ -L "$RUN/offload_guard.ipc" ] ||
+   [ -e "$RUN/offload_quota.state" ] || [ -L "$RUN/offload_quota.state" ]; then
     log "cleanup incomplete: keep hotspotd for IPC retry"
     _recover_radio || log "radio trial recovery unconfirmed"
     exit 1
@@ -459,11 +459,16 @@ rm -f "$RUN"/app_limits.*.sig "$RUN/app_limits_ipstats.flat" "$RUN/app_limits_in
       "$RUN/stats_v6_map" "$RUN/stats_v6_retired" 2>/dev/null
 if [ "$cleanup_rc" = 0 ] && [ "$MODE" != rules ]; then
     # 当前所有 TC 归属均已回读消失。先检查整组路径，失败时保留恢复信息。
-    for _file in app_limits.devs app_limits.tree app_limits.targets app_limit.dirty.processing app_limit.dirty.applying app_limit.dirty; do
+    for _file in app_limits.devs app_limits.tree app_limits.targets app_qos.pending app_qos.bindings app_qos.profile app_limit.dirty.processing app_limit.dirty.applying app_limit.dirty; do
         tc_regular_or_missing "$RUN/$_file" || cleanup_error "invalid application cleanup state: $_file"
     done
+    for _file in "$RUN"/tc_app_hold_*; do
+        tc_regular_or_missing "$_file" || cleanup_error "invalid application handoff record"
+    done
     if [ "$cleanup_rc" = 0 ]; then
-        rm -f "$RUN/app_limits.devs" "$RUN/app_limits.tree" "$RUN/app_limits.targets" &&
+        rm -f "$RUN"/tc_app_hold_* &&
+            rm -f "$RUN/app_limits.devs" "$RUN/app_limits.tree" "$RUN/app_limits.targets" &&
+            rm -f "$RUN/app_qos.pending" "$RUN/app_qos.bindings" "$RUN/app_qos.profile" &&
             rm -f "$RUN/app_limit.dirty.processing" "$RUN/app_limit.dirty.applying" "$RUN/app_limit.dirty" ||
             cleanup_error "cannot retire application shaping state"
     fi

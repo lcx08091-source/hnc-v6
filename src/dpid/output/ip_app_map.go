@@ -1,4 +1,4 @@
-// Package output - ip_app_map.go: writes a (remote_ip → app_id) mapping
+// Package output - ip_app_map.go: writes a ((remote_ip, client) → app_id) mapping
 // derived from the live classifier hits, for downstream consumption by
 // the apply_app_limits.sh shell tool that maintains per-(mac, app)
 // iptables MARK + tc class rules.
@@ -49,6 +49,10 @@ const (
 )
 
 type IPAppObs struct {
+	// AppID 是挂靠后的归属，RuleID 记录实际命中的原始规则。
+	RuleID   string `json:"rule_id,omitempty"`
+	RuleSeq  uint64 `json:"rule_seq,omitempty"`
+	input    addressMatch
 	IP       string `json:"ip"`
 	AppID    string `json:"app_id"`
 	Name     string `json:"name,omitempty"`
@@ -65,6 +69,7 @@ type IPAppObs struct {
 }
 
 type ipAppMapFile struct {
+	RulesSeq    uint64     `json:"rules_seq,omitempty"`
 	GeneratedTs int64      `json:"generated_ts"`
 	Suppressed  int        `json:"suppressed,omitempty"`
 	Entries     []IPAppObs `json:"entries"`
@@ -73,12 +78,13 @@ type ipAppMapFile struct {
 // IPAppMap is a thread-safe in-memory store updated on the hot path
 // (every classified flow) and flushed periodically.
 type IPAppMap struct {
+	rulesSeq   uint64 // 上次成功发布的代次，受 flushMu 保护
 	names      *IPNameTable
 	flushMu    sync.Mutex
 	recent     list.List
 	wroteEmpty bool
 	mu         sync.Mutex
-	entries    map[string]*IPAppObs // ip → most recent observation
+	entries    map[ipAppAddress]*IPAppObs // 每个热点会话内，远端地址和客户端共同确定归属
 	path       string
 
 	published, flat sessionSnapshot
@@ -86,7 +92,7 @@ type IPAppMap struct {
 
 func NewIPAppMap() *IPAppMap {
 	return &IPAppMap{
-		entries: map[string]*IPAppObs{},
+		entries: map[ipAppAddress]*IPAppObs{},
 		path:    defaultIPAppMapPath,
 	}
 }
@@ -100,8 +106,17 @@ func (m *IPAppMap) SetPath(p string) {
 	m.mu.Unlock()
 }
 
+// 无归属的旧观察只供诊断。直接比较两个字段，避免每包拼接 IPv6 地址和客户端。
+type ipAppAddress struct {
+	ip, client string
+}
+
+func ipAppKey(ip, client string) ipAppAddress {
+	return ipAppAddress{ip, client}
+}
+
 func (m *IPAppMap) removeLocked(e *IPAppObs) {
-	delete(m.entries, e.IP)
+	delete(m.entries, ipAppKey(e.IP, e.Client))
 	if e.element != nil {
 		m.recent.Remove(e.element)
 	}
@@ -109,6 +124,14 @@ func (m *IPAppMap) removeLocked(e *IPAppObs) {
 
 // Record 只更新内存。有限的 LRU 在写入时就执行上限，不能等 30/120 秒落盘时再截断。
 func (m *IPAppMap) Record(ip, appID, name, category string, now int64, src string, client ...string) {
+	m.record(ip, appID, name, category, now, src, firstScope(client), nil, addressMatch{})
+}
+
+func (m *IPAppMap) recordMatched(ip string, r l3Rule, now int64, src, owner string, input addressMatch) {
+	m.record(ip, r.ID, r.Name, r.Category, now, src, owner, &r, input)
+}
+
+func (m *IPAppMap) record(ip, appID, name, category string, now int64, src, owner string, r *l3Rule, input addressMatch) {
 	addr := net.ParseIP(ip)
 	if addr == nil || !addr.IsGlobalUnicast() || addr.IsPrivate() || isFakeIP(addr) ||
 		appID == "" || len(appID) > 64 || strings.ContainsAny(appID, " \t\r\n") || now <= 0 {
@@ -117,19 +140,34 @@ func (m *IPAppMap) Record(ip, appID, name, category string, now int64, src strin
 	if strings.Contains(ip, ":") {
 		ip = addr.String()
 	}
-	inferred := src == "causal_burst" || src == "splt" || src == "udp_sig" || src == "ech_dns" || src == "fingerprint"
+	inferred := r != nil && !r.addressEligible() || src == "causal_burst" || src == "splt" || src == "udp_sig" || src == "ech_dns" || src == "fingerprint"
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	e := m.entries[ip]
+	key := ipAppKey(ip, owner)
+	e := m.entries[key]
+	if r != nil {
+		// 旧读者完成分类后，规则可能已换代。不能覆盖新观察或给旧归属续命。
+		if live := systemRules.current.Load(); live != nil {
+			if live.seq != r.rulesSeq {
+				return
+			}
+			// 换代后的第一条数据可能只是弱反查。先重算原候选，才能保留
+			// 仍然有效的握手及原来的观察时间。
+			if e != nil && !e.refreshRule(live.loadedRules) {
+				m.removeLocked(e)
+				e = nil
+			}
+		}
+	}
 	if e == nil {
 		if len(m.entries) >= ipAppMapMaxEntries {
 			if old := m.recent.Back(); old != nil {
 				m.removeLocked(old.Value.(*IPAppObs))
 			}
 		}
-		e = &IPAppObs{IP: ip}
+		e = &IPAppObs{IP: ip, Client: owner}
 		e.element = m.recent.PushFront(e)
-		m.entries[ip] = e
+		m.entries[key] = e
 	} else {
 		if e.LastSeen > now {
 			return
@@ -152,9 +190,9 @@ func (m *IPAppMap) Record(ip, appID, name, category string, now int64, src strin
 	}
 	e.AppID, e.Name, e.Category, e.LastSeen, e.Src = appID, name, category, now, src
 	e.Ambiguous, e.Inferred = now < e.ambiguousUntil, inferred
-	e.Client = ""
-	if len(client) > 0 {
-		e.Client = client[0]
+	e.RuleID, e.RuleSeq, e.input = "", 0, input
+	if r != nil {
+		e.setOrigin(*r)
 	}
 	m.wroteEmpty = false
 }
@@ -195,21 +233,31 @@ func AppTier(category string) int {
 // and a flat plain-text file (ip<tab>app_id<tab>mac, one per line) that shell
 // scripts can read without a JSON parser — Android base doesn't ship jq.
 func (m *IPAppMap) Flush(now time.Time) error {
+	m.mu.Lock()
+	names := m.names
+	m.mu.Unlock()
+	if names != nil {
+		return m.flushLinked(names, now, true)
+	}
 	m.flushMu.Lock()
 	defer m.flushMu.Unlock()
 	return m.flushLocked(now)
 }
 
 func (m *IPAppMap) flushLocked(now time.Time) error {
+	return m.flushForRules(now, loadL3Rules())
+}
+
+func (m *IPAppMap) flushForRules(now time.Time, rules loadedRules) error {
 	m.mu.Lock()
-	if len(m.entries) == 0 && m.wroteEmpty {
+	if len(m.entries) == 0 && m.wroteEmpty && m.rulesSeq == rules.seq {
 		m.mu.Unlock()
 		return nil
 	}
 	n := now.Unix()
 	out := make([]IPAppObs, 0, len(m.entries))
 	for _, e := range m.entries {
-		if e.LastSeen < n-ipAppMapMaxAgeSec || e.LastSeen > n+5 {
+		if e.LastSeen < n-ipAppMapMaxAgeSec || e.LastSeen > n+5 || !e.refreshRule(rules) {
 			m.removeLocked(e)
 			continue
 		}
@@ -241,12 +289,16 @@ func (m *IPAppMap) flushLocked(now time.Time) error {
 	out = trusted
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].LastSeen == out[j].LastSeen {
+			if out[i].IP == out[j].IP {
+				return out[i].Client < out[j].Client
+			}
 			return out[i].IP < out[j].IP
 		}
 		return out[i].LastSeen > out[j].LastSeen
 	})
 
 	f := ipAppMapFile{
+		RulesSeq:    rules.seq,
 		GeneratedTs: now.Unix(),
 		Suppressed:  snapshotSize - len(out),
 		Entries:     out,
@@ -281,6 +333,7 @@ func (m *IPAppMap) flushLocked(now time.Time) error {
 	if err := m.flat.publish(appFlatPath(path), flat, len(flat) != 0); err != nil {
 		return fmt.Errorf("写入应用限速地址失败: %w", err)
 	}
+	m.rulesSeq = rules.seq
 	if snapshotSize == 0 {
 		m.mu.Lock()
 		m.wroteEmpty = len(m.entries) == 0 && m.path == path

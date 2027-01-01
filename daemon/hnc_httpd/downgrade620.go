@@ -35,9 +35,10 @@ func guard620(home string) error {
 	}
 	data := filepath.Join(home, "data")
 	control := filepath.Join(data, "hnc_control.lock")
-	if backupDirCheck(control, true) != nil || !exact620(filepath.Join(control, "pid"), strconv.Itoa(os.Getppid())+"\n") ||
-		!exact620(control+".action", "prepare-620\n") || !exact620(filepath.Join(data, "hnc.paused"), "paused\n") {
-		return errors.New("请先在本机确认暂停，再用 hnc_control.sh prepare-620")
+	if (*flagRollbackConfig != "prepare-620" && *flagRollbackConfig != "cancel-620") ||
+		backupDirCheck(control, true) != nil || !exact620(filepath.Join(control, "pid"), strconv.Itoa(os.Getppid())+"\n") ||
+		!exact620(control+".action", *flagRollbackConfig+"\n") || !exact620(filepath.Join(data, "hnc.paused"), "paused\n") {
+		return errors.New("请先在本机确认暂停，再用 ./bin/hnc_control.sh 准备或撤销降级")
 	}
 	var fd syscall.Stat_t
 	guard, err := os.Lstat(filepath.Join(home, "run", ".rollback-guard.fd"))
@@ -79,7 +80,8 @@ func guard620(home string) error {
 			if path == dir && os.IsNotExist(err) {
 				return nil
 			}
-			if err == nil && (d.IsDir() || path == filepath.Join(dir, "tuning.lock") && d.Type().IsRegular()) {
+			if err == nil && (d.IsDir() && !isPerfRecord(d.Name()) ||
+				path == filepath.Join(dir, "tuning.lock") && d.Type().IsRegular() || removePerfTemp(dir, path)) {
 				return nil
 			}
 			return errors.New("限速或性能调优尚未确认恢复")
@@ -131,6 +133,9 @@ func prepareDowngrade620(home string) error {
 		return err
 	}
 	defer unlock()
+	if *flagRollbackConfig == "cancel-620" {
+		return cancelSnapshot620(home)
+	}
 	return prepareSnapshot620(home, guard620, exchange620)
 }
 
@@ -138,20 +143,119 @@ func version620(root, record string) (string, error) {
 	b, err := runfs.ReadRegular(filepath.Join(root, "module.prop"), 256<<10)
 	vc := propLine(string(b), "versionCode")
 	n, parseErr := strconv.Atoi(vc)
-	if err != nil || parseErr != nil || strconv.Itoa(n) != vc || n < 1 || n > 6029999 ||
+	if err != nil || parseErr != nil || strconv.Itoa(n) != vc || n < 1 || n > 6049999 ||
 		propLine(string(b), "id") != "hotspot_net_ctl" || !exact620(filepath.Join(root, record), vc+"\n") {
 		return "", errors.New("快照或运行版本无法核实")
 	}
 	return vc, nil
 }
 
-// 旧包先用自带助手。它不可执行时会借用运行树内的 6.3 助手，
+// 只允许已验证过的 6.3 和 6.5 预发布走廊，且助手必须与运行树同版。
+func current620(home string) (string, error) {
+	vc, err := version620(home, "data/runtime_version")
+	if err != nil || len(vc) != 7 || ServerVersionCode(home) != vc ||
+		!(vc >= "6029101" && vc <= "6029999" || vc >= "6049101" && vc <= "6049999") {
+		return "", errors.New("请使用当前运行的 6.3.0 或 6.5.0 预发布版准备降级")
+	}
+	return vc, nil
+}
+
+// 冻结 6.2.0 的配置文件集合。后续版本扩充备份项不能改变旧包的读取能力。
+func compatible620(files map[string][]byte) bool {
+	for name := range files {
+		switch name {
+		case "rules.json", "device_names.json", "templates.json", "conn_blocks.json", "app_limits.json",
+			"limit_policies.json", "autorate.json", "alerts_config.json", "app_controls.json", "dns_takeover.json",
+			"encdns.json", "mac_aliases.json", "dpi_user_rules.json", "phone_usage_config.json", "dpi_experiment.json",
+			"leakguard_config.json", "device_ident_override.json", "startup_fp.json", "dpi_fp_prototypes.json",
+			"self_policy.json", "rmac_policy.json", "webui_access.json", "vector_express.json", "update_leash.json",
+			"thermo_cruise.json", "self_firewall.json", "fp_prototypes.json", "dpi_self_config.json":
+		default:
+			if !v6DynamicConfigNameRE.MatchString(name) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+const (
+	undoFile620   = ".hnc-downgrade-620"
+	undoFormat620 = "hnc-620-v1 %d %s %s %s\n"
+)
+
+func snapshotID620(info os.FileInfo) string {
+	if info == nil {
+		return "-"
+	}
+	st := info.Sys().(*syscall.Stat_t)
+	return fmt.Sprintf("%d:%d", st.Dev, st.Ino)
+}
+
+// 在交换前记录两棵树的身份。取消只适用于本次切换，绝不按时间或目录名
+// 猜测原快照。中断时根据 inode 判断是否已交换，不删除任一副本。
+func cancelSnapshot620(home string) error {
+	vc, err := current620(home)
+	if err != nil {
+		return err
+	}
+	b, err := runfs.ReadRegular(filepath.Join(home, undoFile620), 256)
+	if os.IsNotExist(err) {
+		return nil // 无需制作兼容副本
+	}
+	var pid int
+	var version, original, prepared string
+	if _, scanErr := fmt.Sscanf(string(b), undoFormat620, &pid, &version, &original, &prepared); err != nil ||
+		scanErr != nil || pid <= 1 || version != vc || original == prepared ||
+		string(b) != fmt.Sprintf(undoFormat620, pid, version, original, prepared) {
+		return errors.New("降级准备记录与当前版本不符")
+	}
+	stage := ".hnc-preserved-620." + strconv.Itoa(pid)
+	prev, archive := filepath.Join(home, ".prev"), filepath.Join(home, stage)
+	check := func(dir string) (string, error) {
+		st, err := os.Lstat(dir)
+		if os.IsNotExist(err) {
+			return "-", nil
+		}
+		if err != nil || backupDirCheck(dir, true) != nil || !exact620(filepath.Join(dir, ".hnc-snapshot"), "hnc-snapshot-v1\n") ||
+			!exact620(filepath.Join(dir, "config.version"), "1\n") {
+			return "", errors.New("无法确认原件或兼容快照身份")
+		}
+		if _, err := version620(dir, "version"); err != nil {
+			return "", err
+		}
+		if _, err := readRollbackConfig(home, filepath.Join(dir, "data_cfg")); err != nil {
+			return "", err
+		}
+		return snapshotID620(st), nil
+	}
+	now, err := check(prev)
+	if err != nil || now == original {
+		return err
+	}
+	held, err := check(archive)
+	if err != nil || held != original || now != prepared || !exact620(filepath.Join(prev, "version"), vc+"\n") {
+		return errors.New("原件或兼容快照已变化，未执行撤销")
+	}
+	if err := guard620(home); err != nil {
+		return err
+	}
+	if original == "-" {
+		if err := os.Rename(prev, archive); err != nil {
+			return err
+		}
+		return syncBackupDir(home)
+	}
+	return exchange620(home, stage)
+}
+
+// 旧包先用自带助手。它不可执行时会借用运行树内的新版助手，
 // 即便原来没有 .prev，也会因为再次写入 notifications.json 而拒绝下次启动。
 // 预先制作与当前运行版本一致的快照，旧包就能沿用 rb_keep_snapshot。
 func prepareSnapshot620(home string, guard func(string) error, exchange func(string, string) error) error {
-	vc, err := version620(home, "data/runtime_version")
-	if err != nil || len(vc) != 7 || vc < "6029101" || ServerVersionCode(home) != vc {
-		return errors.New("请使用当前运行的 6.3.0 预发布版准备降级")
+	vc, err := current620(home)
+	if err != nil {
+		return err
 	}
 	files, err := rollbackSnapshotFiles(home)
 	if err != nil {
@@ -177,11 +281,11 @@ func prepareSnapshot620(home string, guard func(string) error, exchange func(str
 		}
 		n, _ := strconv.Atoi(oldVC)
 		// 旧包始终保留稳定底包及同代预发布快照，绝不主动重采这些设置。
-		if older["notifications.json"] == nil && (files["notifications.json"] == nil ||
+		if compatible620(older) && (compatible620(files) ||
 			oldVC == vc || n < 6000000 || n%10000 < 9100) {
 			return nil
 		}
-	} else if files["notifications.json"] == nil {
+	} else if compatible620(files) {
 		return nil
 	}
 
@@ -208,6 +312,9 @@ func prepareSnapshot620(home string, guard func(string) error, exchange func(str
 		return errors.New("暂存运行版本有变")
 	}
 	delete(files, "notifications.json") // 仅独立副本，原件和用户设置不动。
+	if !compatible620(files) {
+		return errors.New("快照中仍有 6.2.0 无法识别的配置")
+	}
 	if err := writeRollbackConfig(dir, files); err != nil {
 		return err
 	}
@@ -220,7 +327,7 @@ func prepareSnapshot620(home string, guard func(string) error, exchange func(str
 	}
 	got, _ := computeBackupManifestSHA256(check)
 	want, _ := computeBackupManifestSHA256(files)
-	if got != want {
+	if got != want || !compatible620(check) {
 		return errors.New("兼容快照读回不一致")
 	}
 	if err := syncBackupDir(dir); err != nil {
@@ -231,6 +338,17 @@ func prepareSnapshot620(home string, guard func(string) error, exchange func(str
 	}
 	if current, err := os.Lstat(dir); err != nil || !os.SameFile(current, staged) {
 		return errors.New("暂存运行目录已变化")
+	}
+	record := fmt.Sprintf(undoFormat620, os.Getppid(), vc, snapshotID620(original), snapshotID620(staged))
+	path := filepath.Join(home, undoFile620)
+	if st, err := os.Lstat(path); !os.IsNotExist(err) && (err != nil || !runfs.ValidRegular(st)) {
+		return errors.New("撤销记录路径异常")
+	}
+	if err := runfs.WriteAtomic(path, []byte(record), 0600, true); err != nil {
+		return err
+	}
+	if err := syncBackupDir(home); err != nil {
+		return err
 	}
 	if original != nil {
 		if now, err := os.Lstat(prev); err != nil || !os.SameFile(original, now) {

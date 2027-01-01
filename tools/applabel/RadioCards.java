@@ -544,6 +544,11 @@ public final class RadioCards {
             return row.toString();
         }
         Slot selected = second[target];
+        // 两次稳定读数已核对订阅。将第三值与换卡、原值分别报告给恢复控制器。
+        if (request.recovery && selected.issue == null && request.binding.equals(selected.binding)
+                && canonical(selected.mask) != canonical(request.expected)
+                && canonical(selected.mask) != canonical(request.target))
+            throw new Stop("MASK_REPLACED");
         selected.check(request.binding, request.expected);
         if (peer) second[1 - target].check(request.peer, request.peerMask);
         guard(request);

@@ -11,7 +11,7 @@ import (
 
 // 单设备操作也会刷新两条整链。仅在归属可确认时使用 IPv6 清单，
 // 读取失败时保留旧 IPv6 表，独立提交 IPv4。
-func liveDeviceIPv6(dir, iface string, marked, blocked []fwDevSnapshot) (map[string][]string, error) {
+func liveDeviceIPv6(dir string, ifaces []string, marked, blocked []fwDevSnapshot) (map[string][]string, error) {
 	if len(marked)+len(blocked) == 0 {
 		return nil, nil
 	}
@@ -20,25 +20,37 @@ func liveDeviceIPv6(dir, iface string, marked, blocked []fwDevSnapshot) (map[str
 		for _, list := range [][]fwDevSnapshot{marked, blocked} {
 			for _, d := range list {
 				if _, ok := ipv6[d.mac]; !ok {
-					ipv6[d.mac] = nativeCollectDevIPv6Fn(dir, iface, d.mac)
+					for _, iface := range ifaces {
+						ipv6[d.mac] = append(ipv6[d.mac], nativeCollectDevIPv6Fn(dir, iface, d.mac)...)
+					}
 				}
 			}
 		}
 		return exclusiveFirewallIPv6(ipv6), nil
 	}
-	if nativeDumpIPv6NeighFn == nil || v6ResolveIfaceIndexFn == nil || !isValidHotspotIfaceName(iface) {
+	if nativeDumpIPv6NeighFn == nil || v6ResolveIfaceIndexFn == nil || len(ifaces) == 0 {
 		return nil, errors.New("IPv6 邻居探测不可用")
 	}
-	idx, e := v6ResolveIfaceIndexFn(iface)
-	if e != nil || idx <= 0 {
-		return nil, fmt.Errorf("无法确认 %s 接口索引", iface)
+	allowed := make(map[int]bool, len(ifaces))
+	indexes := make([]int, len(ifaces))
+	for i, iface := range ifaces {
+		if !isValidHotspotIfaceName(iface) {
+			return nil, errors.New("IPv6 邻居接口无效")
+		}
+		idx, e := v6ResolveIfaceIndexFn(iface)
+		if e != nil || idx <= 0 || allowed[idx] {
+			return nil, fmt.Errorf("无法确认 %s 接口索引", iface)
+		}
+		indexes[i], allowed[idx] = idx, true
 	}
-	neigh, e := nativeDumpIPv6NeighFn(map[int]bool{idx: true})
+	neigh, e := nativeDumpIPv6NeighFn(allowed)
 	if e != nil {
 		return nil, fmt.Errorf("读取 IPv6 邻居失败: %w", e)
 	}
-	if next, e := v6ResolveIfaceIndexFn(iface); e != nil || next != idx {
-		return nil, fmt.Errorf("%s 接口已变化", iface)
+	for i, iface := range ifaces {
+		if next, e := v6ResolveIfaceIndexFn(iface); e != nil || next != indexes[i] {
+			return nil, fmt.Errorf("%s 接口已变化", iface)
+		}
 	}
 	return firewallIPv6FromNeighbors(neigh), nil
 }

@@ -29,7 +29,7 @@ func clsactReportText(m map[string]any) string {
 	return string(b)
 }
 func TestClsactDataplaneRequiresCurrentController(t *testing.T) {
-	const filters = "filter parent ffff: protocol all pref 1 bpf chain 0 handle 0x1 hnc_clsact direct-action\nfilter parent ffff: protocol all pref 2 u32 chain 0 action mirred (Egress Redirect to device ifb0)\n"
+	const filters = "filter parent ffff: protocol all pref 1 bpf chain 0 handle 0x1 hnc_clsact direct-action\nfilter parent ffff: protocol all pref 2 matchall chain 0 action mirred (Egress Redirect to device ifb0)\n"
 	dir := t.TempDir()
 	state := filepath.Join(dir, "run", "hnc_state")
 	writeFileT(t, state, "ACTIVE:wlan2")

@@ -45,22 +45,51 @@ func actionHotspotScheduleSet(hncDir string, p map[string]string) actionResp {
 			}
 		}
 	}
-	result := saveHotspotFields(hncDir, fields)
-	if !result.OK {
+	var changed bool
+	result := saveHotspotFieldsChecked(hncDir, fields, func(root map[string]any) {
+		changed = hotspotScheduleChanged(root, fields)
+	})
+	if result.Steps["config"] != actionStepVerified {
 		return result
 	}
-	// 只重置边沿状态。下一轮 watchdog 才会记录新规则，不立刻开关热点。
-	if !resetHotspotScheduleEdge(hncDir) {
-		return actionResp{
-			Error: "schedule reset failed", Detail: "定时配置已保存，上次判定记录未重置，请检查运行目录",
-			Status: actionStatusPartial,
-		}.withStep("config", actionStepVerified).withStep("schedule", actionStepFailed)
+	// 同一计划必须保留上次判定和待重试状态，否则下次跨过边界只会记状态。
+	// 计划改变时才清空记录，由看门狗按新配置安排首次检查。
+	if !syncHotspotScheduleEdge(hncDir, changed) {
+		if result.OK {
+			result.OK, result.Status, result.Error = false, actionStatusPartial, "schedule reset failed"
+			result.Detail = "定时配置已保存"
+		}
+		result.Detail += "，上次判定记录未重置，请检查运行目录"
+		return result.withStep("schedule", actionStepFailed)
 	}
 	return result.withStep("schedule", actionStepVerified)
 }
 
+// 与看门狗一致，旧配置可使用 "true" 和一位小时。充电模式不依赖未启用的时段。
+func hotspotScheduleChanged(root, fields map[string]any) bool {
+	for key, value := range fields {
+		switch key {
+		case "hotspot_time_enable", "hotspot_charging_only":
+			if (root[key] == true || root[key] == "true") != value {
+				return true
+			}
+		case "hotspot_time_start", "hotspot_time_end":
+			if root["hotspot_time_enable"] == true || root["hotspot_time_enable"] == "true" {
+				prev, _ := root[key].(string)
+				if len(prev) == 4 {
+					prev = "0" + prev
+				}
+				if prev != value {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 // 固定本次打开的目录，避免路径切换或不规则文件导致误删其他资源。
-func resetHotspotScheduleEdge(dir string) bool {
+func syncHotspotScheduleEdge(dir string, changed bool) bool {
 	path := filepath.Join(dir, "run")
 	root, err := os.OpenRoot(path)
 	if err != nil {
@@ -77,6 +106,9 @@ func resetHotspotScheduleEdge(dir string) bool {
 	}
 	if err != nil || !st.Mode().IsRegular() {
 		return false
+	}
+	if !changed {
+		return sameV6LockDir(root, path)
 	}
 	if err := root.Remove(name); err != nil && !os.IsNotExist(err) {
 		return false
@@ -130,7 +162,7 @@ func invalidateUsageCache() {
 // 结果缓存 60 秒; 一旦计费日(billing_day)或周期起点变化立即清空缓存重算。
 func (s *server) apiUsageMonth(w http.ResponseWriter, r *http.Request) {
 	s.limitCtl.NoteUsageMonthRequest() // 5 分钟内 tick 会算 DPI 下限
-	now := time.Now()
+	now, pending := clockReportAt(s.hncDir, time.Now())
 	var billingDay int
 	if s.limitCtl != nil {
 		billingDay = s.limitCtl.readBillingDay()
@@ -144,6 +176,11 @@ func (s *server) apiUsageMonth(w http.ResponseWriter, r *http.Request) {
 	start := billingPeriodStart(now, billingDay)
 
 	out := s.usageMonthSnapshot(r.Context(), now, start, billingDay)
+	if pending {
+		out = maps.Clone(out) // 不把临时时钟状态写进共享缓存
+		out["clock_pending"] = true
+		setNoStore(w)
+	}
 	if out["available"] != true {
 		setNoStore(w)
 		writeJSON(w, http.StatusServiceUnavailable, out)
@@ -164,11 +201,13 @@ func (s *server) usageMonthSnapshot(ctx context.Context, now, start time.Time, b
 		invalidateJSONCaches(puConfigPath(s.hncDir))
 		c.Poke()
 	}
-	monKey := usageMonthKey{start.Format(time.DateOnly), start.Unix()}
+	monKey := newUsageMonthKey(start, billingDay)
 	aliases, present, err := cachedMACAliases(s.hncDir)
 	aliasFailed := err != nil
+	ownership := quotaOwnership{legacy: aliases}
 	var devices map[string]rxTxPair
 	var missingSplit []string
+	var gap string
 	var oldest int64
 	var issue string
 	var revision uint64
@@ -182,8 +221,11 @@ func (s *server) usageMonthSnapshot(ctx context.Context, now, start time.Time, b
 				c.mu.Unlock()
 				return usageCache.out
 			}
-			devices, missingSplit = c.monthUsageSplitLocked(monKey, c.histMonSplit)
+			devices, missingSplit, gap = c.monthUsageSplitLocked(monKey, c.histMonSplit, c.histCredits)
 			oldest, issue = c.histOldest, c.histIssue
+		}
+		if devices == nil {
+			ownership = c.st.ownership(aliases, aliasFailed)
 		}
 		c.mu.Unlock()
 	}
@@ -194,35 +236,39 @@ func (s *server) usageMonthSnapshot(ctx context.Context, now, start time.Time, b
 		if aliasFailed {
 			h.note("aliases_unavailable", true)
 		} else {
-			h = readPolicyHistory(ctx, s.hncDir, start, localDayStart(now), now.Add(time.Second), aliases)
+			h = readOwnedHistory(ctx, s.hncDir, start, localDayStart(now), now.Add(time.Second), ownership)
 		}
 		oldest, issue = h.oldest, h.issue
 		devices = h.month
 		if c != nil {
-			tags := historySources(aliases)
+			credits := ownership.credits(h, localDayStart(now), monKey, nil)
+			tags := historySources(ownership.legacy)
 			c.mu.Lock()
 			for mac, st := range c.st.Devices {
 				u := st.Usage
-				if u.MonthKey != monKey.label || !aliasFailed && (u.HistSources != tags[mac] || resolveMACAlias(aliases, mac) != mac) {
+				u.repriceMonth(monKey, c.st.BillingDay)
+				if u.MonthKey != monKey.label || !aliasFailed && (u.HistSources != tags[mac] || resolveMACAlias(ownership.legacy, mac) != mac) {
 					continue
 				}
 				p, seen := devices[mac]
-				if u.monthCounterOutside(monKey.start) && !seen && issue == "" {
+				if u.monthCounterUnverified(monKey.start) && !seen && issue == "" {
 					issue = unverifiedPeriod
 				}
 				if u.monthFloorOutside(start.Unix()) {
 					if !seen && issue == "" {
 						issue = unverifiedPeriod
 					}
-					continue
 				}
-				if u.HistMonthRx+u.HistMonthTx > p.RX+p.TX {
-					devices[mac] = rxTxPair{u.HistMonthRx, u.HistMonthTx}
+				if floor := u.historyAt(start.Unix(), 0); floor.RX+floor.TX > p.RX+p.TX {
+					devices[mac] = floor
 				}
 			}
-			devices, missingSplit = c.monthUsageSplitLocked(monKey, devices)
+			devices, missingSplit, gap = c.monthUsageSplitLocked(monKey, devices, credits)
 			c.mu.Unlock()
 		}
+	}
+	if issue == "" {
+		issue = gap
 	}
 	sampled := len(devices) > 0
 	if issue != "" && oldest == 0 {

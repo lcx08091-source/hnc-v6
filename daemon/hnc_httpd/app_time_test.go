@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -100,7 +101,8 @@ func TestAppUsageRecordActiveAndUnknown(t *testing.T) {
 	if added != 21700 {
 		t.Fatal(added)
 	}
-	if d.Hours["9"][m+"|douyin"] != [2]uint64{1000, 20000} || d.Active["9"][m+"|douyin"] != 10 {
+	// 字节仍按观测时刻记入 9 点，活跃区间 [08:59:50,09:00:00) 全属前一小时。
+	if d.Hours["9"][m+"|douyin"] != [2]uint64{1000, 20000} || d.Active["8"][m+"|douyin"] != 10 || d.Active["9"][m+"|douyin"] != 0 {
 		t.Fatalf("bytes/active: %v %v", d.Hours, d.Active)
 	}
 	if u := d.Unknown["example.com.cn"]; u == nil || u.B != 100 || u.S != "edge-7.cdn.example.com.cn" || u.IP || len(u.M) != 1 {
@@ -149,7 +151,8 @@ func TestAppUsageOldDayFileCompat(t *testing.T) {
 	dir := t.TempDir()
 	_ = os.MkdirAll(filepath.Join(dir, "run"), 0o755)
 	_ = os.MkdirAll(filepath.Join(dir, "data"), 0o755)
-	date := time.Now().AddDate(0, 0, -1).Format("20060102")
+	yesterday := time.Now().AddDate(0, 0, -1)
+	date := yesterday.Format("20060102")
 	old := `{"date":"` + date + `","hours":{"10":{"aa:bb:cc:00:00:01|douyin":[100,900]}},"apps":{"douyin":{"name":"抖音","category":"video"}}}`
 	if err := os.WriteFile(appUsageLegacyPath(dir, date), []byte(old), 0o644); err != nil {
 		t.Fatal(err)
@@ -159,7 +162,7 @@ func TestAppUsageOldDayFileCompat(t *testing.T) {
 		t.Fatalf("old load: %+v", d)
 	}
 	appTimeStep(d, map[string]uint64{"aa:bb:cc:00:00:01|douyin": 1 << 20}, map[string]string{"douyin": "video"},
-		time.Now(), 10)
+		time.Date(yesterday.Year(), yesterday.Month(), yesterday.Day(), 10, 0, 10, 0, time.Local), 10)
 	if err := saveAppUsageDay(dir, d); err != nil {
 		t.Fatal(err)
 	}
@@ -376,7 +379,12 @@ func TestCategoryBlockExpansion(t *testing.T) {
 	}
 	ctl := s.appControlsByMAC(time.Now())
 	cbs := ctl[mac]["category_blocks"].([]map[string]interface{})
-	if len(cbs) != 1 || cbs[0]["app_count"] != 2 || cbs[0]["enforced"] != true {
+	// 两个有效分包应用和两个未被外部覆盖的内置视频应用均应计入。
+	wantIDs := []string{"bilibili", "douyin", "kuaishou", "youtube"}
+	if got := loadAppCatalog(dir).byCat["video"]; !slices.Equal(got, wantIDs) {
+		t.Fatalf("视频类别实际应用 %v，期望 %v", got, wantIDs)
+	}
+	if len(cbs) != 1 || cbs[0]["app_count"] != len(wantIDs) || cbs[0]["enforced"] != true {
 		t.Fatalf("controls: %v", ctl[mac])
 	}
 	if ctl[fake]["category_blocks"].([]map[string]interface{})[0]["enforced"] != false {

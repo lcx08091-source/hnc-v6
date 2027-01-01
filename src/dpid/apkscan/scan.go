@@ -6,7 +6,7 @@
 //   - 只读 /data/app 下的用户 App(base.apk + split_*.apk), 系统 App 不扫;
 //   - 每个 APK 只看 classes*.dex / resources.arsc / assets 下的小文本,
 //     全程流式(固定大小缓冲按块读), 不把 dex 整个读进内存;
-//   - 按 APK 路径 + 大小 + mtime 增量缓存, 没变的 APK 不重扫;
+//   - 按 APK 路径 + 大小 + mtime 增量缓存, 只复用扫描成功的 APK;
 //   - 单 goroutine, APK 之间可配置 sleep, 整轮可被 context 取消。
 package apkscan
 
@@ -89,7 +89,7 @@ type CacheEntry struct {
 	Pkg      string   `json:"pkg"`
 	Suffixes []string `json:"suffixes"`
 	Counts   []int    `json:"counts,omitempty"`
-	Err      string   `json:"err,omitempty"` // 打不开/损坏: 记下来, 文件不变就不再重试
+	Err      string   `json:"err,omitempty"` // 留作诊断。读取权限恢复时文件大小和修改时间可能都没变，下次扫描重试
 }
 
 // Stats 是本轮扫描计数(诊断用)。
@@ -175,9 +175,19 @@ func (s *Scanner) Scan(ctx context.Context) (*Output, error) {
 		s.buf = make([]byte, s.opt.ChunkSize)
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	start := s.opt.Now()
+	apks, err := enumerate(s.opt.Roots)
+	if err != nil {
+		// 扫描失败不替换原索引。独立标记让重启后的调度器也能提前重试。
+		if !NeedsRetry(s.opt.OutPath) {
+			err = errors.Join(err, writeAtomic(s.opt.OutPath+".retry", true))
+		}
+		return nil, fmt.Errorf("apkscan: incomplete enumeration: %w", err)
+	}
 	prev := loadCache(s.opt.OutPath)
-	apks := enumerate(s.opt.Roots)
 
 	out = &Output{
 		Schema:      Schema,
@@ -232,10 +242,22 @@ func (s *Scanner) Scan(ctx context.Context) (*Output, error) {
 	end := s.opt.Now()
 	out.GeneratedAt = end.Unix()
 	out.ScanMS = end.Sub(start).Milliseconds()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if err := writeAtomic(s.opt.OutPath, out); err != nil {
 		return out, err
 	}
+	if err := os.Remove(s.opt.OutPath + ".retry"); err != nil && !os.IsNotExist(err) {
+		return out, err
+	}
 	return out, nil
+}
+
+// NeedsRetry 表示上次目录枚举不完整，索引时间不能用来推迟下一轮。
+func NeedsRetry(path string) bool {
+	_, err := os.Stat(path + ".retry")
+	return !os.IsNotExist(err)
 }
 
 // aggregate 把各 APK 的缓存合并成 App 维度, 做文档频率过滤并建反查索引。
@@ -344,12 +366,12 @@ func topN(counts map[string]int, n int) ([]string, []int) {
 //
 //	Android 11+: <root>/~~随机/包名-随机/{base.apk,split_*.apk}
 //	老布局:      <root>/包名-N/{base.apk,split_*.apk}
-func enumerate(roots []string) []apkFile {
+func enumerate(roots []string) ([]apkFile, error) {
 	var out []apkFile
 	for _, root := range roots {
 		ents, err := os.ReadDir(root)
 		if err != nil {
-			continue
+			return nil, err
 		}
 		for _, e := range ents {
 			if !e.IsDir() {
@@ -359,30 +381,36 @@ func enumerate(roots []string) []apkFile {
 			if strings.HasPrefix(e.Name(), "~~") {
 				sub, err := os.ReadDir(p)
 				if err != nil {
-					continue
+					return nil, err
 				}
 				for _, se := range sub {
 					if se.IsDir() {
-						out = appendPkgDir(out, filepath.Join(p, se.Name()), se.Name())
+						out, err = appendPkgDir(out, filepath.Join(p, se.Name()), se.Name())
+						if err != nil {
+							return nil, err
+						}
 					}
 				}
 				continue
 			}
-			out = appendPkgDir(out, p, e.Name())
+			out, err = appendPkgDir(out, p, e.Name())
+			if err != nil {
+				return nil, err
+			}
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].path < out[j].path })
-	return out
+	return out, nil
 }
 
-func appendPkgDir(out []apkFile, dir, name string) []apkFile {
+func appendPkgDir(out []apkFile, dir, name string) ([]apkFile, error) {
 	pkg := pkgFromDir(name)
 	if pkg == "" {
-		return out
+		return out, nil
 	}
 	ents, err := os.ReadDir(dir)
 	if err != nil {
-		return out
+		return nil, err
 	}
 	for _, e := range ents {
 		n := e.Name()
@@ -397,7 +425,7 @@ func appendPkgDir(out []apkFile, dir, name string) []apkFile {
 		}
 		st, err := e.Info()
 		if err != nil {
-			continue
+			return nil, err
 		}
 		out = append(out, apkFile{
 			path:  filepath.Join(dir, n),
@@ -406,7 +434,7 @@ func appendPkgDir(out []apkFile, dir, name string) []apkFile {
 			mtime: st.ModTime().Unix(),
 		})
 	}
-	return out
+	return out, nil
 }
 
 // pkgFromDir 从 "com.foo.bar-AbC_x==" / "com.foo.bar-1" 取出包名。
@@ -590,7 +618,7 @@ func loadCache(path string) map[string]*CacheEntry {
 		return nil
 	}
 	for k, v := range o.Cache {
-		if v == nil {
+		if v == nil || v.Err != "" {
 			delete(o.Cache, k)
 		}
 	}

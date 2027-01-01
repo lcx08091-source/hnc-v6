@@ -6,6 +6,7 @@ app_batch_seed() {
     mock_setup
     tc_app_bind "$HNC_TEST_DIR" 5 5Mbit
     tc_app_parent "$HNC_TEST_DIR" 6 6Mbit
+    if [ "$drift" = u32 ]; then echo 'filter add .* matchall ' > "$HNC_DIR/app-tc.reject"; fi
     echo ACTIVE:wlan2 > "$HNC_DIR/run/hnc_state"
     echo '{"devices":{"aa:bb:cc:dd:ee:05":{"mark_id":5,"limit_enabled":true,"down_mbps":5},"aa:bb:cc:dd:ee:06":{"mark_id":6,"limit_enabled":true,"down_mbps":6}}}' > "$HNC_DIR/data/rules.json"
     echo '{"aa:bb:cc:dd:ee:05":{"ip":"192.168.43.55","online":true},"aa:bb:cc:dd:ee:06":{"ip":"192.168.43.66","online":true}}' > "$HNC_DIR/data/devices.json"
@@ -16,13 +17,14 @@ app_batch_seed() {
         grep -q '^class htb 1:9002 parent 1:6 ' "$HNC_DIR/app-tc.classes"
 }
 
-for drift in none rate leaf fw u32 generation; do
+for drift in none rate leaf fw matchall u32 generation; do
     test_start "应用限速双设备同一轮回读：$drift"
     if ! app_batch_seed; then test_fail "预置失败"; mock_teardown; continue; fi
     case "$drift" in
         rate) sed -i '/^class htb 1:9002 /s/ceil 3000kbit/ceil 1234kbit/' "$HNC_DIR/app-tc.classes" ;;
         leaf) sed -i '/ parent 1:9e06$/d' "$HNC_DIR/app-tc.leaves" ;;
         fw) sed -i 's/0xfc000000/0x0f000000/' "$HNC_DIR/app-tc.filters.1:6" ;;
+        matchall) sed -i 's/flowid 1:9e06/flowid 1:9e05/' "$HNC_DIR/app-tc.filters.1:6" ;;
         u32) sed -i 's@00000000/00000000@00000001/ffffffff@' "$HNC_DIR/app-tc.filters.1:6" ;;
         generation)
             mv "$MOCK_BIN_DIR/tc" "$HNC_DIR/tc-original"
@@ -54,7 +56,7 @@ MOCK
                 grep -q ' parent 1:9e06$' "$HNC_DIR/app-tc.leaves" &&
                 grep -q '^tc|class add .*classid 1:9002 ' "$MOCK_LOG"; then test_pass
             else test_fail "未检测出第二个设备受损的速率、叶子或未修复"; fi ;;
-        fw|u32)
+        fw|matchall|u32)
             assert_ne 0 "$batch_rc" &&
             assert_file_not_exists "$HNC_DIR/run/app_limits.full_state.sig" &&
             assert_mock_not_called 'filter del dev wlan2 parent 1:6 ' &&

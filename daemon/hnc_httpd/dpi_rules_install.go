@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+
+	"hnc.io/dpid/output"
 )
 
 const onlineRuleFile = "97-online-update.json"
@@ -71,6 +73,11 @@ func installDPIRules(ctx context.Context, hncDir string, data []byte, version st
 	defer unlock()
 	etc := filepath.Join(hncDir, "etc")
 	dstDir := filepath.Join(etc, "dpi_rules.d")
+	release, err := output.LockRuleDirectory(dstDir)
+	if err != nil {
+		return err
+	}
+	defer release()
 	if err := os.MkdirAll(dstDir, 0755); err != nil {
 		return err
 	}

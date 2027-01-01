@@ -1141,19 +1141,18 @@
     function hidePage() {
       readEpoch++;
       if (cancelRead) cancelRead();
+      if (!limitBox.hidden && !preference) pref.textContent = '请点「刷新偏好」查看试用和恢复状态。';
       limits.reset(); cancelSurvey();
+      caps.textContent = ''; cellsAction.hidden = true;
+      scanPrompt.textContent = '';
+      pending = ''; choice = null; prompt.textContent = '';
+      // 后台期间试用可能已提前恢复，返回后只能从新读数取得操作入口。
+      if (preference && (preference.cards || preference.per_card)) {
+        clear(); pref.textContent = '返回后请刷新偏好，再核对卡槽与试用状态。';
+      }
     }
     function visibility() {
-      if (document.hidden) {
-        if (!limitBox.hidden && !preference) pref.textContent = '请点「刷新偏好」查看试用和恢复状态。';
-        hidePage();
-        caps.textContent = ''; cellsAction.hidden = true;
-        scanPrompt.textContent = '';
-        pending = ''; choice = null; prompt.textContent = '';
-        if (preference && preference.cards) {
-          clear(); pref.textContent = '返回后请刷新偏好，再选择卡槽。';
-        }
-      }
+      if (document.hidden) hidePage();
     }
     document.addEventListener('visibilitychange', visibility);
     window.addEventListener('pagehide', hidePage);
@@ -1364,7 +1363,9 @@
           cellsAction.hidden = !(bands && bands.clients && bands.clients.some(function (v) { return v.binding === 'observed'; }));
         }
         else {
-          if (r.preference && (r.preference.cards || r.preference.lock) && (document.hidden || epoch !== readEpoch)) {
+          if ((document.hidden || epoch !== readEpoch) &&
+              (r.preference && (r.preference.cards || r.preference.per_card || r.preference.lock) ||
+               previous && (previous.cards || previous.per_card))) {
             status.textContent = '已离开页面，请刷新核对卡槽。'; return;
           }
           showPreference(r.preference, refused ? 'state' : op);

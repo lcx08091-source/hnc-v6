@@ -321,19 +321,18 @@ func (s *server) encdnsCounters(req context.Context) (map[string]interface{}, st
 				encdnsCnt.mu.Unlock()
 			}()
 			rc, out := runBinContext(ctx, s.hncDir, "encdns_sync.sh", "--counters")
-			line := lastLine(strings.TrimSpace(out))
 			if rc != 0 {
 				if ctx.Err() != nil {
 					errStr = "加密 DNS 计数请求已取消或超时"
 					return
 				}
-				errStr = line
+				errStr = lastLine(out)
 				if errStr == "" {
 					errStr = "读取加密 DNS 计数失败"
 				}
 				return
 			}
-			if err := json.Unmarshal([]byte(line), &m); err != nil || !validEncdnsCounters(m) {
+			if _, ok := decodeScriptJSON(out, &m); !ok || !validEncdnsCounters(m) {
 				m = nil
 				errStr = "bad counters output"
 			}

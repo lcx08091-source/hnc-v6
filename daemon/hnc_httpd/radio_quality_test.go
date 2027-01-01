@@ -273,3 +273,40 @@ func TestRadioQualityHostDisabled(t *testing.T) {
 		t.Fatalf("host probe was not blocked %v %v", r, err)
 	}
 }
+
+func TestRadioQualityCanceledAfterSwitch(t *testing.T) {
+	for _, mode := range []string{"connect", "gap", "same-slot"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				p, h := qualityFixture(t)
+				if first, err := p.sample(t.Context(), h); err != nil || !first.Available || first.P50MS != 55 {
+					t.Fatal(first, err)
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				other := p
+				other.card = func(ctx context.Context) (qualityCard, bool) {
+					card, ok := p.card(ctx)
+					card.sub++
+					if mode != "same-slot" {
+						card.slot = 1
+					}
+					return card, ok
+				}
+				if mode == "gap" {
+					other.gap = 150 * time.Millisecond
+					time.AfterFunc(100*time.Millisecond, cancel)
+				} else {
+					other.connect = func(context.Context, qualityLink) (time.Duration, error) { cancel(); return 0, context.Canceled }
+				}
+				if r, err := other.sample(ctx, h); !errors.Is(err, context.Canceled) || r.Available {
+					t.Fatal(r, err)
+				}
+				again, err := p.sample(t.Context(), h)
+				if err != nil || !again.Available || strings.Contains(again.Comparison, "上次 P50") {
+					t.Fatal(again, err)
+				}
+			})
+		})
+	}
+}

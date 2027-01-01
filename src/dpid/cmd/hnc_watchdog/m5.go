@@ -44,6 +44,7 @@ import (
 	"syscall"
 	"time"
 
+	"hnc.io/dpid/procfind"
 	"hnc.io/dpid/runfs"
 )
 
@@ -138,7 +139,7 @@ func cmdlineHas(raw []byte, name string) bool {
 	arg0, args, _ := bytes.Cut(raw, []byte{0})
 	base := filepath.Base(string(arg0))
 	if base == name {
-		return true
+		return procfind.DaemonArgs(base, string(args))
 	}
 	if !strings.HasSuffix(name, ".sh") || !isShellInterpreterBase(base) {
 		return false

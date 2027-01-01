@@ -14,6 +14,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -27,6 +28,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -38,6 +40,7 @@ import (
 
 	"hnc.io/dpid/appmeta"
 	"hnc.io/dpid/bytestats"
+	"hnc.io/dpid/shm"
 )
 
 const (
@@ -156,13 +159,23 @@ type guardianUIDSplitBytes struct {
 	fgTx uint64
 }
 
+type guardianHistorySpan struct {
+	start, through int64
+}
+
 type guardianNetstatsCacheEntry struct {
+	owners        *appPackageCatalog // 归档读取时的只读包表，与本轮展示的包名一致
 	fetchedMonoNs int64
+	fetchedAt     int64
 	dump          *nsDump
-	lastABTotal   uint64
+	abEpoch       uint64
+	full          bool
+	coverage      map[string]guardianHistorySpan
+	bootFrom      int64
 }
 
 type guardianPowerCacheEntry struct {
+	owners        *appPackageCatalog
 	fetchedMonoNs int64
 	generatedAt   int64
 	parsed        *guardianParsedBatteryStats
@@ -180,6 +193,8 @@ type guardianHostEngine struct {
 	totalRxBpsSnap     atomic.Int64  // offset 56
 	totalTxBpsSnap     atomic.Int64  // offset 64
 	lastPrivacyRisky   atomic.Int64  // offset 72
+	lastBPFSampleNs    atomic.Int64  // offset 80
+	rateEpoch          atomic.Uint64 // offset 88，停采、重建基准和采样失败都撤销旧摘要
 
 	leaseRunning      atomic.Bool
 	rateWarmingUp     atomic.Bool
@@ -194,12 +209,11 @@ type guardianHostEngine struct {
 	bpfSampler    guardianBPFSampler
 	latestBPFSnap *bytestats.NetdDetailSnapshot
 	prevBPFSnap   *bytestats.NetdDetailSnapshot
-	prevBPFMonoNs int64
+	abEpoch       uint64 // 仅在 trafficMu 内更新，0 表示无 A/B 源
 	liveRates     map[int]guardianUIDRate
 	lastBPFErr    error
 	stopLeaseCh   chan struct{}
 	leaseDoneCh   chan struct{}
-	bootHighWater map[string]map[int]guardianUIDSplitBytes // netFilter -> uid -> monotonic floor
 
 	// netstats 按需缓存与并发合并
 	netstatsMu sync.Mutex
@@ -213,18 +227,15 @@ type guardianHostEngine struct {
 	powerSF    guardianSingleFlight
 
 	// 应用包名与中文名零 app_process 解析缓存
-	pkgMu            sync.RWMutex
-	pkgLoadedMonoNs  int64
-	pkgListMtimeUnix int64
-	pkgListSize      int64
-	uidToPkg         map[int]string
-	pkgToUID         map[string]int
-	sysUIDs          map[int]bool
-	labelResolver    *appmeta.Resolver
-	liveLabelCache   map[string]string
-	liveLabelMtime   int64
-	liveLabelPath    string
-	vpnExcludeUser   map[string]bool
+	pkgMu           sync.RWMutex
+	pkgLoadedMonoNs int64
+	pkgCatalog      *appPackageCatalog
+	bootHighWater   map[string]map[int]guardianUIDSplitBytes // 与包归属共用 pkgMu，按完整 UID 和网络分别保存
+	labelResolver   *appmeta.Resolver
+	liveLabelCache  map[string]string
+	liveLabelMtime  int64
+	liveLabelPath   string
+	vpnExcludeUser  map[string]bool
 
 	// DPI 广告/追踪 SDK 规则缓存
 	ruleMu          sync.RWMutex
@@ -243,6 +254,7 @@ type guardianHostEngine struct {
 	fgUIDsFallbackFn     func() (map[int]bool, bool)
 	vpnActiveFn          func() bool
 	nowFn                func() time.Time
+	bootTimeNsFn         func() (int64, bool)
 }
 
 // 编译期 32 位 / 64 位对齐断言
@@ -263,9 +275,6 @@ func newGuardianHostEngine(s *server) *guardianHostEngine {
 		srv:           s,
 		liveRates:     make(map[int]guardianUIDRate),
 		bootHighWater: make(map[string]map[int]guardianUIDSplitBytes),
-		uidToPkg:      make(map[int]string),
-		pkgToUID:      make(map[string]int),
-		sysUIDs:       make(map[int]bool),
 		labelResolver: appmeta.NewResolver(overridePath),
 	}
 }
@@ -307,6 +316,7 @@ func guardianVectorSyncSummary(s *server) any {
 	if e == nil {
 		return map[string]any{
 			"lease_active":         false,
+			"rate_source":          "unavailable",
 			"rate_warming_up":      false,
 			"tracked_apps":         0,
 			"total_rx_bps":         int64(0),
@@ -317,17 +327,26 @@ func guardianVectorSyncSummary(s *server) any {
 			"self_capture_enabled": scEnabled,
 		}
 	}
-	leaseActive := e.leaseRunning.Load() && monoNowNs() <= e.leaseUntilMonoNs.Load()
-	rxBps := int64(0)
-	txBps := int64(0)
-	if leaseActive {
-		rxBps = e.totalRxBpsSnap.Load()
-		txBps = e.totalTxBpsSnap.Load()
+	now, _ := e.trafficTime()
+	leaseActive := e.leaseActiveAt(now)
+	var rxBps, txBps int64
+	var tracked int32
+	warming := false
+	source := "unavailable"
+	at := e.lastBPFSampleNs.Load()
+	if e.frameLifetime(now, at) > 0 {
+		rx, tx := e.totalRxBpsSnap.Load(), e.totalTxBpsSnap.Load()
+		n, warm := e.trackedAppsSnap.Load(), e.rateWarmingUp.Load()
+		if e.lastBPFSampleNs.Load() == at {
+			source = "ebpf_uid_map"
+			rxBps, txBps, tracked, warming = rx, tx, n, warm
+		}
 	}
 	return map[string]any{
 		"lease_active":         leaseActive,
-		"rate_warming_up":      leaseActive && e.rateWarmingUp.Load(),
-		"tracked_apps":         int(e.trackedAppsSnap.Load()),
+		"rate_source":          source,
+		"rate_warming_up":      warming,
+		"tracked_apps":         int(tracked),
 		"total_rx_bps":         rxBps,
 		"total_tx_bps":         txBps,
 		"power_cached":         e.powerCachedFlag.Load(),
@@ -386,6 +405,7 @@ func (e *guardianHostEngine) openBPFSampler() (guardianBPFSampler, error) {
 // ─── 零 app_process 应用元数据解析 (/data/system/packages.list + appmeta) ───
 
 type guardianAppMeta struct {
+	Packages []string
 	Package  string
 	AppName  string
 	IsSystem bool
@@ -432,101 +452,21 @@ func guardianIsSystemAppID(uid int) bool {
 	return appID < 10000 || appID >= 90000
 }
 
-var guardianBuiltinVPNConduitPkgs = map[string]bool{
-	"com.follow.clash":                     true,
-	"com.github.kr328.clash":               true,
-	"com.github.metacubex.clash.meta":      true,
-	"com.v2ray.ang":                        true,
-	"com.v2ray.actinium":                   true,
-	"io.nekohasekai.sfa":                   true,
-	"io.nekohasekai.sagernet":              true,
-	"moe.nb4a":                             true,
-	"moe.matsuri.lite":                     true,
-	"com.github.shadowsocks":               true,
-	"io.github.trojan_gfw.igniter":         true,
-	"com.getsurfboard":                     true,
-	"com.hiddify.hiddify":                  true,
-	"app.hiddify.com":                      true,
-	"com.wireguard.android":                true,
-	"net.openvpn.openvpn":                  true,
-	"de.blinkt.openvpn":                    true,
-	"org.torproject.android":               true,
-	"com.tailscale.ipn":                    true,
-	"net.mullvad.mullvadvpn":               true,
-	"org.outline.android.client":           true,
-	"ch.protonvpn.android":                 true,
-	"com.nordvpn.android":                  true,
-	"com.expressvpn.vpn":                   true,
-	"com.windscribe.vpn":                   true,
-	"com.surfshark.vpnclient.android":      true,
-	"com.cloudflare.onedotonedotonedotone": true,
-	"eu.faircode.netguard":                 true,
-	"com.celzero.bravedns":                 true,
-	"com.adguard.android":                  true,
-}
-
-func guardianParsePackagesListBytes(data []byte) (map[int]string, map[string]int, map[int]bool) {
-	uidToPkg := make(map[int]string, 512)
-	pkgToUID := make(map[string]int, 512)
-	sysUIDs := make(map[int]bool, 256)
-	sc := bufio.NewScanner(bytes.NewReader(data))
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" || line[0] == '#' {
-			continue
-		}
-		fields := strings.Fields(line)
-		if len(fields) < 2 {
-			continue
-		}
-		pkg := fields[0]
-		uid, err := strconv.Atoi(fields[1])
-		if err != nil || pkg == "" {
-			continue
-		}
-		if prev, exists := uidToPkg[uid]; !exists || len(pkg) < len(prev) {
-			uidToPkg[uid] = pkg
-		}
-		if prevU, exists := pkgToUID[pkg]; !exists || uid < prevU {
-			pkgToUID[pkg] = uid
-		}
-		isSys := guardianIsSystemAppID(uid)
-		if !isSys && len(fields) >= 5 {
-			seinfo := strings.ToLower(fields[4])
-			if strings.Contains(seinfo, "platform") || strings.Contains(seinfo, "privapp") {
-				isSys = true
-			}
-		}
-		if !isSys && len(fields) >= 4 {
-			dataPath := fields[3]
-			for _, sysPfx := range []string{"/system/", "/system_ext/", "/product/", "/vendor/", "/odm/", "/oem/", "/apex/", "/data/user_de/"} {
-				if strings.HasPrefix(dataPath, sysPfx) {
-					isSys = true
-					break
-				}
-			}
-		}
-		if isSys {
-			sysUIDs[uid] = true
-		}
-	}
-	return uidToPkg, pkgToUID, sysUIDs
-}
-
 func (e *guardianHostEngine) refreshPkgCatalogIfNeeded() {
 	nowMono := monoNowNs()
 	e.pkgMu.RLock()
 	fresh := e.pkgLoadedMonoNs > 0 && nowMono-e.pkgLoadedMonoNs < int64(15*time.Second)
+	previous := e.pkgCatalog
 	e.pkgMu.RUnlock()
 	if fresh {
 		return
 	}
 
 	pPath := e.effectivePackagesListPath()
-	var stMtime, stSize int64
-	if st, err := os.Stat(pPath); err == nil {
-		stMtime = st.ModTime().UnixNano()
-		stSize = st.Size()
+	// 包表可能以同尺寸、同时间戳原子替换；只有完整读取才能确认成员变化。
+	var catalog *appPackageCatalog
+	if st, err := statusFileInfo(pPath, selfFirewallFileMaxBytes); err == nil && (previous == nil || !sameStatusFile(st, previous.source)) {
+		catalog, _ = readSelfFirewallPackages(pPath, "")
 	}
 
 	var liveLabelsPath string
@@ -560,17 +500,16 @@ func (e *guardianHostEngine) refreshPkgCatalogIfNeeded() {
 	e.pkgLoadedMonoNs = nowMono
 	e.vpnExcludeUser = userExclude
 
-	if stSize > 0 && stSize <= 16<<20 && (stMtime != e.pkgListMtimeUnix || stSize != e.pkgListSize || len(e.uidToPkg) == 0) {
-		if raw, err := os.ReadFile(pPath); err == nil {
-			uMap, pMap, sMap := guardianParsePackagesListBytes(raw)
-			if len(uMap) > 0 {
-				e.uidToPkg = uMap
-				e.pkgToUID = pMap
-				e.sysUIDs = sMap
-				e.pkgListMtimeUnix = stMtime
-				e.pkgListSize = stSize
+	if catalog != nil {
+		for _, hw := range e.bootHighWater {
+			for uid := range hw {
+				if !e.pkgCatalog.sameUIDMembers(uid, catalog) {
+					delete(hw, uid)
+				}
 			}
 		}
+		e.rebaseChangedTrafficLocked(catalog)
+		e.pkgCatalog = catalog
 	}
 
 	if liveLabelsPath != "" && (liveLabelsPath != e.liveLabelPath || liveMtime != e.liveLabelMtime) {
@@ -594,32 +533,16 @@ func (e *guardianHostEngine) isVPNConduitUID(uid int) bool {
 	}
 	e.refreshPkgCatalogIfNeeded()
 
-	userProfile := uid / 100000
-	baseUID := uid % 100000
 	e.pkgMu.RLock()
-	pkg := e.uidToPkg[uid]
-	if pkg == "" && userProfile > 0 {
-		pkg = e.uidToPkg[baseUID]
-	}
-	if pkg == "" && baseUID >= 20000 && baseUID <= 29999 {
-		hostBase := baseUID - 10000
-		if userProfile > 0 {
-			pkg = e.uidToPkg[userProfile*100000+hostBase]
-		}
-		if pkg == "" {
-			pkg = e.uidToPkg[hostBase]
-		}
-	}
+	members := e.pkgCatalog.byUID(uid)
 	userEx := e.vpnExcludeUser
 	e.pkgMu.RUnlock()
-
-	if pkg == "" {
-		return false
+	for _, pkg := range members {
+		if builtinVPNConduitPkgs[pkg] || userEx[pkg] {
+			return true
+		}
 	}
-	if guardianBuiltinVPNConduitPkgs[pkg] {
-		return true
-	}
-	return userEx != nil && userEx[pkg]
+	return false
 }
 
 func (e *guardianHostEngine) isHostVPNActive() bool {
@@ -657,9 +580,18 @@ func (e *guardianHostEngine) isHostVPNActive() bool {
 	return false
 }
 
-func (e *guardianHostEngine) resolveAppMeta(uid int) guardianAppMeta {
+func (e *guardianHostEngine) currentPkgCatalog() *appPackageCatalog {
 	e.refreshPkgCatalogIfNeeded()
+	e.pkgMu.RLock()
+	defer e.pkgMu.RUnlock()
+	return e.pkgCatalog
+}
 
+func (e *guardianHostEngine) resolveAppMeta(uid int) guardianAppMeta {
+	return e.resolveAppMetaFrom(uid, e.currentPkgCatalog())
+}
+
+func (e *guardianHostEngine) resolveAppMetaFrom(uid int, catalog *appPackageCatalog) guardianAppMeta {
 	userProfile := 0
 	baseUID := uid
 	if uid >= 100000 {
@@ -693,32 +625,10 @@ func (e *guardianHostEngine) resolveAppMeta(uid int) guardianAppMeta {
 		}
 	}
 
+	members := catalog.byUID(uid)
+	pkg := representativePackage(members)
+	isSys := catalog != nil && catalog.system[catalog.key(selfHostUID(uid))]
 	e.pkgMu.RLock()
-	pkg := e.uidToPkg[uid]
-	isSys := e.sysUIDs[uid]
-	if pkg == "" && userProfile > 0 {
-		pkg = e.uidToPkg[baseUID]
-		if e.sysUIDs[baseUID] {
-			isSys = true
-		}
-	}
-	// Android 13+ SDK 沙盒 (appId 20000..29999) 减 10000 反查同用户或主用户宿主应用包名
-	if pkg == "" && baseUID >= 20000 && baseUID <= 29999 {
-		hostBaseUID := baseUID - 10000
-		if userProfile > 0 {
-			hostUserUID := userProfile*100000 + hostBaseUID
-			pkg = e.uidToPkg[hostUserUID]
-			if e.sysUIDs[hostUserUID] {
-				isSys = true
-			}
-		}
-		if pkg == "" {
-			pkg = e.uidToPkg[hostBaseUID]
-			if e.sysUIDs[hostBaseUID] {
-				isSys = true
-			}
-		}
-	}
 	var liveName string
 	if pkg != "" && e.liveLabelCache != nil {
 		liveName = e.liveLabelCache[pkg]
@@ -756,6 +666,7 @@ func (e *guardianHostEngine) resolveAppMeta(uid int) guardianAppMeta {
 		pkg = fmt.Sprintf("uid:%d", uid)
 	}
 	return guardianAppMeta{
+		Packages: members,
 		Package:  pkg,
 		AppName:  appName,
 		IsSystem: isSys,
@@ -1165,173 +1076,250 @@ func (e *guardianHostEngine) stopTrafficLeaseNow() {
 	}
 }
 
-func (e *guardianHostEngine) touchAndSampleTrafficLease() (*bytestats.NetdDetailSnapshot, map[int]guardianUIDRate, bool, error) {
-	leaseTTL := e.effectiveLeaseTTL()
+// 用含挂起时间的设备时钟计算租约和帧龄。只有已核验的设备时钟才能裁剪开机历史。
+func (e *guardianHostEngine) trafficTime() (int64, bool) {
+	if e.bootTimeNsFn != nil {
+		return e.bootTimeNsFn()
+	}
+	if now, ok := shm.BoottimeNs(); ok {
+		return now, true
+	}
+	return monoNowNs(), false
+}
 
+func (e *guardianHostEngine) leaseActiveAt(now int64) bool {
+	remaining := e.leaseUntilMonoNs.Load() - now
+	return e.leaseRunning.Load() && remaining > 0 && remaining <= int64(e.effectiveLeaseTTL())
+}
+
+// 即便页面持续续租，错过两个采样周期也要撤下旧帧。旧租约不可覆盖新请求。
+func (e *guardianHostEngine) frameLifetime(now, at int64) time.Duration {
+	if at <= 0 || now < at || !e.leaseActiveAt(now) {
+		return 0
+	}
+	return min(e.effectiveTickInterval()*2-time.Duration(now-at), time.Duration(e.leaseUntilMonoNs.Load()-now))
+}
+
+type guardianTrafficFrame struct {
+	owners   *appPackageCatalog
+	snap     *bytestats.NetdDetailSnapshot
+	rates    map[int]guardianUIDRate
+	abEpoch  uint64
+	validFor time.Duration
+	warming  bool
+	err      error
+}
+
+// 发布后的计数和速率表只读。历史查询与实时采样可以共享同一帧，无需持锁读归档。
+func (e *guardianHostEngine) trafficFrame() guardianTrafficFrame {
+	e.refreshPkgCatalogIfNeeded()
+	e.pkgMu.RLock()
+	defer e.pkgMu.RUnlock()
+	e.trafficMu.Lock()
+	defer e.trafficMu.Unlock()
+	now, _ := e.trafficTime()
+	life := e.frameLifetime(now, e.lastBPFSampleNs.Load())
+	if life <= 0 || e.latestBPFSnap == nil {
+		err := e.lastBPFErr
+		if err == nil {
+			err = errors.New("实时速率已过期")
+		}
+		return guardianTrafficFrame{owners: e.pkgCatalog, err: err}
+	}
+	f := guardianTrafficFrame{owners: e.pkgCatalog, snap: e.latestBPFSnap, rates: e.liveRates, validFor: life, warming: e.rateWarmingUp.Load()}
+	if f.snap.HasStatsAB {
+		f.abEpoch = e.abEpoch
+	}
+	return f
+}
+
+func (e *guardianHostEngine) clearTrafficLocked(err error) {
+	e.lastBPFSampleNs.Store(0)
+	e.rateEpoch.Add(1)
+	e.latestBPFSnap = nil
+	e.prevBPFSnap = nil
+	e.liveRates = nil
+	e.lastBPFErr = err
+	e.rateWarmingUp.Store(false)
+	e.totalRxBpsSnap.Store(0)
+	e.totalTxBpsSnap.Store(0)
+	e.trackedAppsSnap.Store(0)
+}
+
+func (e *guardianHostEngine) publishRatesLocked(snap *bytestats.NetdDetailSnapshot, at int64, rates map[int]guardianUIDRate, rx, tx int64) {
+	e.lastBPFSampleNs.Store(0)
+	e.prevBPFSnap = snap
+	e.liveRates = rates
+	e.lastBPFErr = nil
+	e.rateWarmingUp.Store(rates == nil)
+	e.totalRxBpsSnap.Store(rx)
+	e.totalTxBpsSnap.Store(tx)
+	e.trackedAppsSnap.Store(int32(len(snap.ByUID)))
+	e.lastBPFSampleNs.Store(at)
+}
+
+// 采样器复用内核读取缓冲。初次采样、定时采样和归档后的复核串行访问。
+// 复核只更新归档增量，不推进实时差分的时间与计数基准。
+func (e *guardianHostEngine) sampleBPFLocked() (*bytestats.NetdDetailSnapshot, error) {
+	snap, err := e.bpfSampler.SampleDetail()
+	if err == nil && snap == nil {
+		err = errors.New("未收到实时采样帧")
+	}
+	if err != nil {
+		e.clearTrafficLocked(err)
+		return nil, err
+	}
+	if snap.HasStatsAB && guardianABRotated(e.latestBPFSnap, snap) {
+		e.abEpoch++
+	}
+	e.latestBPFSnap = snap
+	return snap, nil
+}
+
+// pkgMu 已锁定。在发布新包表前撤销旧差分。已有活跃租约立即重采基准，
+// 让同一轮归档重试使用新成员的 A/B 计数，不延长租约。
+func (e *guardianHostEngine) rebaseChangedTrafficLocked(catalog *appPackageCatalog) {
+	e.trafficMu.Lock()
+	defer e.trafficMu.Unlock()
+	for _, snap := range [...]*bytestats.NetdDetailSnapshot{e.latestBPFSnap, e.prevBPFSnap} {
+		if snap == nil {
+			continue
+		}
+		for uid := range snap.ByUID {
+			if e.pkgCatalog.sameUIDMembers(uid, catalog) {
+				continue
+			}
+			e.clearTrafficLocked(nil)
+			now, _ := e.trafficTime()
+			if e.leaseActiveAt(now) {
+				if fresh, err := e.sampleBPFLocked(); err == nil {
+					at, _ := e.trafficTime()
+					e.publishRatesLocked(fresh, at, nil, 0, 0)
+				}
+			}
+			return
+		}
+	}
+}
+
+func (e *guardianHostEngine) touchAndSampleTrafficLease() (*bytestats.NetdDetailSnapshot, map[int]guardianUIDRate, bool, error) {
+	e.refreshPkgCatalogIfNeeded()
 	e.trafficMu.Lock()
 	defer e.trafficMu.Unlock()
 
-	nowMono := monoNowNs()
-	newDeadline := nowMono + int64(leaseTTL)
-	if prev := e.leaseUntilMonoNs.Load(); newDeadline > prev {
-		e.leaseUntilMonoNs.Store(newDeadline)
+	now, _ := e.trafficTime()
+	ttl := int64(e.effectiveLeaseTTL())
+	running := e.bpfSampler != nil && e.leaseRunning.Load()
+	if running && e.leaseActiveAt(now) && (e.lastBPFErr != nil || e.frameLifetime(now, e.lastBPFSampleNs.Load()) > 0) {
+		// 已失败的读数继续按正常周期重试，续租不能使旧速率重新生效。
+		e.leaseUntilMonoNs.Store(now + ttl)
+		return e.latestBPFSnap, e.liveRates, e.rateWarmingUp.Load(), e.lastBPFErr
 	}
 
-	if e.bpfSampler != nil && e.leaseRunning.Load() {
-		ratesCopy := make(map[int]guardianUIDRate, len(e.liveRates))
-		for k, v := range e.liveRates {
-			ratesCopy[k] = v
+	e.clearTrafficLocked(nil)
+	if !running {
+		sampler, err := e.openBPFSampler()
+		if err != nil {
+			e.lastBPFErr = err
+			return nil, nil, false, err
 		}
-		return e.latestBPFSnap, ratesCopy, e.rateWarmingUp.Load(), nil
+		e.bpfSampler = sampler
 	}
-
-	// 首次进入(或上次 8s 租约已到期关闭): 打开只读 BPF 采样器采集第 0 帧基线
-	sampler, err := e.openBPFSampler()
+	snap, err := e.sampleBPFLocked()
 	if err != nil {
-		e.lastBPFErr = err
+		if !running {
+			_ = e.bpfSampler.Close()
+			e.bpfSampler = nil
+		}
 		return nil, nil, false, err
 	}
-	snap0, err := sampler.SampleDetail()
-	if err != nil {
-		_ = sampler.Close()
-		e.lastBPFErr = err
-		return nil, nil, false, err
+	at, _ := e.trafficTime()
+	e.leaseUntilMonoNs.Store(at + ttl)
+	e.publishRatesLocked(snap, at, nil, 0, 0)
+	if !running {
+		e.leaseRunning.Store(true)
+		e.leaseStarts.Add(1)
+		stopCh, doneCh := make(chan struct{}), make(chan struct{})
+		e.stopLeaseCh, e.leaseDoneCh = stopCh, doneCh
+		go e.runTrafficLeaseLoop(stopCh, doneCh, e.bpfSampler, e.effectiveTickInterval())
 	}
-
-	sampleMono := monoNowNs()
-	if postDeadline := sampleMono + int64(leaseTTL); postDeadline > e.leaseUntilMonoNs.Load() {
-		e.leaseUntilMonoNs.Store(postDeadline)
-	}
-	e.bpfSampler = sampler
-	e.latestBPFSnap = snap0
-	e.prevBPFSnap = snap0
-	e.prevBPFMonoNs = sampleMono
-	e.liveRates = make(map[int]guardianUIDRate)
-	e.lastBPFErr = nil
-	e.rateWarmingUp.Store(true)
-	e.leaseRunning.Store(true)
-	e.totalRxBpsSnap.Store(0)
-	e.totalTxBpsSnap.Store(0)
-	e.trackedAppsSnap.Store(int32(len(snap0.ByUID)))
-	e.leaseStarts.Add(1)
-
-	stopCh := make(chan struct{})
-	doneCh := make(chan struct{})
-	e.stopLeaseCh = stopCh
-	e.leaseDoneCh = doneCh
-
-	tickDur := e.effectiveTickInterval()
-	go e.runTrafficLeaseLoop(stopCh, doneCh, sampler, tickDur)
-
-	return snap0, map[int]guardianUIDRate{}, true, nil
+	return snap, nil, true, nil
 }
 
 func (e *guardianHostEngine) runTrafficLeaseLoop(stopCh <-chan struct{}, doneCh chan<- struct{}, mySampler guardianBPFSampler, tickDur time.Duration) {
 	defer close(doneCh)
 	tk := time.NewTicker(tickDur)
 	defer tk.Stop()
-
-	shutdown := func(forced bool) bool {
-		e.trafficMu.Lock()
-		defer e.trafficMu.Unlock()
-		if !forced && monoNowNs() <= e.leaseUntilMonoNs.Load() && e.bpfSampler == mySampler && mySampler != nil {
-			// 持 trafficMu 二次复核发现租约刚被续期，绝不关闭采样器!
-			return false
-		}
-		if e.bpfSampler != mySampler {
-			if mySampler != nil {
-				_ = mySampler.Close()
-			}
-			return true
-		}
-		if e.bpfSampler != nil {
-			_ = e.bpfSampler.Close()
-			e.bpfSampler = nil
-		}
-		e.liveRates = make(map[int]guardianUIDRate)
-		e.stopLeaseCh = nil
-		e.leaseRunning.Store(false)
-		e.rateWarmingUp.Store(false)
-		e.totalRxBpsSnap.Store(0)
-		e.totalTxBpsSnap.Store(0)
-		e.leaseStops.Add(1)
-		return true
-	}
-
 	for {
+		forced := false
 		select {
 		case <-stopCh:
-			shutdown(true)
-			return
+			forced = true
 		case <-tk.C:
-			if monoNowNs() > e.leaseUntilMonoNs.Load() {
-				if shutdown(false) {
-					return
-				}
-			}
-
-			e.trafficMu.Lock()
-			sampler := e.bpfSampler
-			prevSnap := e.prevBPFSnap
-			prevMono := e.prevBPFMonoNs
+		}
+		// 在同一把锁内复核截止时间与关闭句柄，避免续租和回收交错。
+		e.trafficMu.Lock()
+		now, _ := e.trafficTime()
+		if e.bpfSampler != mySampler {
 			e.trafficMu.Unlock()
+			_ = mySampler.Close()
+			return
+		}
+		if forced || !e.leaseActiveAt(now) {
+			e.clearTrafficLocked(nil)
+			e.leaseRunning.Store(false)
+			e.leaseStops.Add(1)
+			e.stopLeaseCh = nil
+			e.bpfSampler = nil
+			_ = mySampler.Close()
+			e.trafficMu.Unlock()
+			return
+		}
+		prev, prevAt := e.prevBPFSnap, e.lastBPFSampleNs.Load()
+		snap, err := e.sampleBPFLocked()
+		at, _ := e.trafficTime()
+		if err != nil {
+			e.trafficMu.Unlock()
+			continue
+		}
+		if prev == nil || e.frameLifetime(at, prevAt) <= 0 || at-prevAt < int64(5*time.Millisecond) {
+			e.publishRatesLocked(snap, at, nil, 0, 0)
+			e.trafficMu.Unlock()
+			continue
+		}
+		e.trafficMu.Unlock()
 
-			if sampler == nil || sampler != mySampler {
-				shutdown(true)
-				return
-			}
-
-			curSnap, err := sampler.SampleDetail()
-			sampleMono := monoNowNs()
-			if err != nil {
-				e.trafficMu.Lock()
-				if e.bpfSampler == mySampler {
-					e.lastBPFErr = err
-				}
-				e.trafficMu.Unlock()
+		// VPN 判定会读取应用信息，必须在采样锁外执行。
+		dt := float64(at-prevAt) / float64(time.Second)
+		rates := make(map[int]guardianUIDRate, len(snap.ByUID))
+		var sumRx, sumTx int64
+		vpnActive := e.isHostVPNActive()
+		for uid, cur := range snap.ByUID {
+			old, ok := prev.ByUID[uid]
+			if !ok {
 				continue
 			}
-
-			dtSec := float64(sampleMono-prevMono) / float64(time.Second)
-			newRates := make(map[int]guardianUIDRate, len(curSnap.ByUID))
-			var sumRxBps, sumTxBps int64
-			if prevSnap != nil && dtSec >= 0.005 {
-				vpnActive := e.isHostVPNActive()
-				for uid, curDet := range curSnap.ByUID {
-					prevDet, ok := prevSnap.ByUID[uid]
-					if !ok {
-						continue
-					}
-					var rxBps, txBps int64
-					if curDet.Total.RxBytes >= prevDet.Total.RxBytes {
-						rxBps = int64(float64(curDet.Total.RxBytes-prevDet.Total.RxBytes) / dtSec)
-					}
-					if curDet.Total.TxBytes >= prevDet.Total.TxBytes {
-						txBps = int64(float64(curDet.Total.TxBytes-prevDet.Total.TxBytes) / dtSec)
-					}
-					if rxBps > 0 || txBps > 0 {
-						newRates[uid] = guardianUIDRate{rxBps: rxBps, txBps: txBps}
-						if !(vpnActive && e.isVPNConduitUID(uid)) {
-							sumRxBps += rxBps
-							sumTxBps += txBps
-						}
-					}
+			var rx, tx int64
+			if cur.Total.RxBytes >= old.Total.RxBytes {
+				rx = int64(float64(cur.Total.RxBytes-old.Total.RxBytes) / dt)
+			}
+			if cur.Total.TxBytes >= old.Total.TxBytes {
+				tx = int64(float64(cur.Total.TxBytes-old.Total.TxBytes) / dt)
+			}
+			if rx > 0 || tx > 0 {
+				rates[uid] = guardianUIDRate{rxBps: rx, txBps: tx}
+				if !(vpnActive && e.isVPNConduitUID(uid)) {
+					sumRx += rx
+					sumTx += tx
 				}
 			}
-
-			e.trafficMu.Lock()
-			if e.bpfSampler == mySampler && e.bpfSampler != nil {
-				e.latestBPFSnap = curSnap
-				e.prevBPFSnap = curSnap
-				e.prevBPFMonoNs = sampleMono
-				e.liveRates = newRates
-				e.rateWarmingUp.Store(false)
-				e.totalRxBpsSnap.Store(sumRxBps)
-				e.totalTxBpsSnap.Store(sumTxBps)
-				e.trackedAppsSnap.Store(int32(len(curSnap.ByUID)))
-			}
-			e.trafficMu.Unlock()
 		}
+
+		e.trafficMu.Lock()
+		if e.bpfSampler == mySampler && e.prevBPFSnap == prev && e.lastBPFSampleNs.Load() == prevAt {
+			e.publishRatesLocked(snap, at, rates, sumRx, sumTx)
+		}
+		e.trafficMu.Unlock()
 	}
 }
 
@@ -1341,6 +1329,8 @@ func (e *guardianHostEngine) execDumpsysStream(parentCtx context.Context, timeou
 		hub = e.srv.CoreHub()
 	}
 	runTask := func(ctx context.Context) error {
+		ctx, cancel := context.WithCancel(ctx)
+		defer cancel()
 		cmd := hardenCmd(exec.CommandContext(ctx, "dumpsys", args...))
 		cmd.Env = hubSanitizedAndroidEnv()
 		stdout, err := cmd.StdoutPipe()
@@ -1352,10 +1342,12 @@ func (e *guardianHostEngine) execDumpsysStream(parentCtx context.Context, timeou
 		if err := cmd.Start(); err != nil {
 			return err
 		}
-		limited := io.LimitReader(stdout, guardianMaxStreamBytes)
-		parseErr := parseFn(limited)
-		// Drain residual output lightly so child does not block on pipe close before Wait.
-		_, _ = io.Copy(io.Discard, io.LimitReader(stdout, 1<<20))
+		stop := context.AfterFunc(ctx, func() { _ = stdout.Close() })
+		defer stop()
+		parseErr := guardianReadBounded(stdout, parseFn)
+		if parseErr != nil {
+			cancel()
+		}
 		waitErr := cmd.Wait()
 		if parseErr != nil {
 			return parseErr
@@ -1378,112 +1370,262 @@ func (e *guardianHostEngine) execDumpsysStream(parentCtx context.Context, timeou
 	return runTask(ctx)
 }
 
-func (e *guardianHostEngine) fetchNetstatsDumpCached(parentCtx context.Context, full bool, curBPF *bytestats.NetdDetailSnapshot, forceOnRotate bool) (*guardianNetstatsCacheEntry, error) {
-	ttl := guardianNetstatsBootTTL
-	sfKey := "boot"
-	if full {
-		ttl = guardianNetstatsFullTTL
-		sfKey = "full"
-	}
+var (
+	errGuardianOversize       = errors.New("系统统计超过 32 MiB，未能完整读取")
+	errGuardianBootUnknown    = errors.New("无法核验设备的开机时间")
+	errGuardianHistoryUnknown = errors.New("系统未返回可识别的 UID 历史段")
+	errGuardianABUncertain    = errors.New("系统统计正在归档，无法确认实时增量，请稍后重试")
+	errGuardianOwnerChanged   = errors.New("读取系统统计时应用归属已变化，请稍后重试")
+)
 
-	nowMono := monoNowNs()
+// 多读一字节才能区分恰好达到上限与截断。解析器提前完成时也必须检查尾部。
+func guardianReadBounded(r io.Reader, parse func(io.Reader) error) error {
+	input := &io.LimitedReader{R: r, N: guardianMaxStreamBytes + 1}
+	err := parse(input)
+	if err == nil {
+		_, err = io.Copy(io.Discard, input)
+	}
+	if input.N == 0 {
+		return errGuardianOversize
+	}
+	return err
+}
+
+func guardianABRotated(old, cur *bytestats.NetdDetailSnapshot) bool {
+	if old == nil || !old.HasStatsAB || cur.StatsABTotalBytes < old.StatsABTotalBytes ||
+		cur.StatsABytes < old.StatsABytes || cur.StatsBBytes < old.StatsBBytes {
+		return true
+	}
+	// 另一个 UID 的新增量可能盖住本次归档，收发和前后台也要分别比较。
+	dropped := func(a, b bytestats.ByteCounts) bool { return b.RxBytes < a.RxBytes || b.TxBytes < a.TxBytes }
+	for uid, a := range old.ByUID {
+		b := cur.ByUID[uid]
+		if dropped(a.BgAll, b.BgAll) || dropped(a.FgAll, b.FgAll) ||
+			dropped(a.BgMobile, b.BgMobile) || dropped(a.FgMobile, b.FgMobile) ||
+			dropped(a.BgWiFi, b.BgWiFi) || dropped(a.FgWiFi, b.FgWiFi) {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *guardianHostEngine) confirmArchiveEpoch(epoch uint64) bool {
+	e.trafficMu.Lock()
+	defer e.trafficMu.Unlock()
+	now, _ := e.trafficTime()
+	if e.frameLifetime(now, e.lastBPFSampleNs.Load()) <= 0 || e.latestBPFSnap == nil || !e.latestBPFSnap.HasStatsAB {
+		return epoch == 0
+	}
+	if epoch == 0 || epoch != e.abEpoch {
+		return false
+	}
+	after, err := e.sampleBPFLocked()
+	return err == nil && after.HasStatsAB && e.abEpoch == epoch
+}
+
+// 包表和归档的缓存时间不同。只要归档涉及的任一 UID 换了成员，就不能
+// 再将这份归档算给新包。无关安装和成员换序可沿用原始数据，不重读系统。
+func (c *guardianNetstatsCacheEntry) forOwners(owners *appPackageCatalog) *guardianNetstatsCacheEntry {
+	if c.owners == owners {
+		return c
+	}
+	for _, k := range c.dump.Keys {
+		if !c.owners.sameUIDMembers(k.UID, owners) {
+			return nil
+		}
+	}
+	next := *c
+	next.owners = owners
+	return &next
+}
+
+func (e *guardianHostEngine) cachedHistory(full bool, epoch uint64, owners *appPackageCatalog) *guardianNetstatsCacheEntry {
+	now, _ := e.trafficTime()
 	e.netstatsMu.Lock()
-	var cached *guardianNetstatsCacheEntry
+	defer e.netstatsMu.Unlock()
+	slot, ttl := &e.bootCache, guardianNetstatsBootTTL
 	if full {
-		cached = e.fullCache
-	} else {
-		cached = e.bootCache
-	}
-	if cached != nil && nowMono-cached.fetchedMonoNs < int64(ttl) {
-		rotated := false
-		if forceOnRotate && curBPF != nil && curBPF.HasStatsAB {
-			if curBPF.StatsABTotalBytes+1024 < cached.lastABTotal {
-				rotated = true
-			} else if curBPF.StatsABTotalBytes > cached.lastABTotal {
-				cached.lastABTotal = curBPF.StatsABTotalBytes
-			}
-		}
-		if !rotated {
-			e.netstatsMu.Unlock()
-			return cached, nil
+		slot = &e.fullCache
+		if *slot != nil && (*slot).full {
+			ttl = guardianNetstatsFullTTL
 		}
 	}
-	e.netstatsMu.Unlock()
+	cached := *slot
+	if cached == nil || cached.abEpoch != epoch || now < cached.fetchedMonoNs || now-cached.fetchedMonoNs >= int64(ttl) {
+		return nil
+	}
+	*slot = cached.forOwners(owners)
+	return *slot
+}
 
-	val, err := e.netstatsSF.DoCtx(parentCtx, sfKey, guardianNetstatsCmdTimeout, func(sfCtx context.Context) (any, error) {
-		var dump *nsDump
-		keepUIDOnly := func(section string, uid int) bool {
-			return section == "uid" && uid >= 0 && uid <= 100_000_000
-		}
-		if e.netstatsStreamFn != nil {
-			rc, err := e.netstatsStreamFn(sfCtx, full)
+func (e *guardianHostEngine) fetchNetstatsDumpCached(ctx context.Context, full bool) (*guardianNetstatsCacheEntry, guardianTrafficFrame, error) {
+	frame := e.trafficFrame()
+	if cached := e.cachedHistory(full, frame.abEpoch, frame.owners); cached != nil {
+		return cached, frame, nil
+	}
+	key := "boot"
+	if full {
+		key = "full"
+	}
+	val, err := e.netstatsSF.DoCtx(ctx, key, guardianNetstatsCmdTimeout, func(sfCtx context.Context) (any, error) {
+		retryErr := errGuardianABUncertain
+		for range 2 {
+			current := e.trafficFrame()
+			owners, epoch := current.owners, current.abEpoch
+			// 进入合并请求前，另一个读取者可能已经完成了同一轮刷新。
+			if cached := e.cachedHistory(full, epoch, owners); cached != nil {
+				return cached, nil
+			}
+			entry, err := e.readGuardianHistory(sfCtx, full)
 			if err != nil {
 				return nil, err
 			}
-			defer rc.Close()
-			d, perr := parseNetstatsDump(io.LimitReader(rc, guardianMaxStreamBytes), keepUIDOnly)
-			if perr != nil {
-				return nil, perr
+			// 两种变化可能同时发生。先取归档后的 A/B 帧，第二次读取
+			// 才能同时使用最新计数和归属，不会分别消耗一次重试。
+			confirmed := e.confirmArchiveEpoch(epoch)
+			entry.owners = owners
+			entry = entry.forOwners(e.currentPkgCatalog())
+			if entry == nil {
+				retryErr = errGuardianOwnerChanged
+				continue
 			}
-			dump = d
-		} else {
-			args := []string{"netstats", "--uid"}
+			if !confirmed {
+				retryErr = errGuardianABUncertain
+				continue
+			}
+			if err := sfCtx.Err(); err != nil {
+				return nil, err
+			}
+			entry.abEpoch = epoch
+			e.netstatsMu.Lock()
 			if full {
-				args = []string{"netstats", "--uid", "--full"}
+				e.fullCache = entry
+			} else {
+				e.bootCache = entry
 			}
-			err := e.execDumpsysStream(sfCtx, guardianNetstatsCmdTimeout, func(r io.Reader) error {
-				var headPeek bytes.Buffer
-				tr := io.TeeReader(io.LimitReader(r, 512), &headPeek)
-				rest := io.MultiReader(tr, r)
-				d, perr := parseNetstatsDump(rest, keepUIDOnly)
-				if perr != nil {
-					return perr
-				}
-				if !d.Sections["uid"] {
-					headStr := headPeek.String()
-					if strings.Contains(headStr, "Permission Denial") || strings.Contains(headStr, "SecurityException") {
-						return errors.New("permission_denied: dumpsys netstats denied")
-					}
-				}
-				dump = d
-				return nil
-			}, args...)
-			if err != nil {
-				return nil, err
-			}
+			e.netstatsMu.Unlock()
+			return entry, nil
 		}
-		if dump == nil || !dump.Sections["uid"] {
-			return nil, errors.New("netstats_uid_section_missing")
-		}
-
-		var initABTotal uint64
-		e.trafficMu.Lock()
-		if e.latestBPFSnap != nil && e.latestBPFSnap.HasStatsAB {
-			initABTotal = e.latestBPFSnap.StatsABTotalBytes
-		}
-		e.trafficMu.Unlock()
-		if initABTotal == 0 && curBPF != nil && curBPF.HasStatsAB {
-			initABTotal = curBPF.StatsABTotalBytes
-		}
-
-		entry := &guardianNetstatsCacheEntry{
-			fetchedMonoNs: monoNowNs(),
-			dump:          dump,
-			lastABTotal:   initABTotal,
-		}
-		e.netstatsMu.Lock()
-		if full {
-			e.fullCache = entry
-		} else {
-			e.bootCache = entry
-		}
-		e.netstatsMu.Unlock()
-		return entry, nil
+		return nil, retryErr
 	})
+	// dumpsys 期间可能跨过定时采样、停采或归档，不能再用发起请求时的旧帧。
 	if err != nil {
-		return nil, err
+		return nil, e.trafficFrame(), err
 	}
-	return val.(*guardianNetstatsCacheEntry), nil
+	frame = e.trafficFrame()
+	entry := val.(*guardianNetstatsCacheEntry).forOwners(frame.owners)
+	if entry == nil {
+		return nil, frame, errGuardianOwnerChanged
+	}
+	if entry.abEpoch != frame.abEpoch {
+		return nil, frame, errGuardianABUncertain
+	}
+	return entry, frame, nil
+}
+
+func (e *guardianHostEngine) readGuardianHistory(ctx context.Context, full bool) (*guardianNetstatsCacheEntry, error) {
+	var dump *nsDump
+	parse := func(r io.Reader) error {
+		var head bytes.Buffer
+		stream := io.MultiReader(io.TeeReader(io.LimitReader(r, 512), &head), r)
+		d, err := parseNetstatsDump(stream, func(section string, uid int) bool {
+			return section == "uid" && uid >= 0 && uid <= 100_000_000
+		})
+		if err != nil {
+			return err
+		}
+		if !d.Sections["uid"] && (strings.Contains(head.String(), "Permission Denial") || strings.Contains(head.String(), "SecurityException")) {
+			return errors.New("permission_denied: dumpsys netstats denied")
+		}
+		dump = d
+		return nil
+	}
+	if e.netstatsStreamFn != nil {
+		rc, err := e.netstatsStreamFn(ctx, full)
+		if err != nil {
+			return nil, err
+		}
+		defer rc.Close()
+		if err := guardianReadBounded(rc, parse); err != nil {
+			return nil, err
+		}
+	} else {
+		args := []string{"netstats", "--uid"}
+		if full {
+			args = append(args, "--full")
+		}
+		if err := e.execDumpsysStream(ctx, guardianNetstatsCmdTimeout, parse, args...); err != nil {
+			return nil, err
+		}
+	}
+	// 开机查询优先开机段，仅有完整段时按开机时间切窗。守护页不采用无段头记录。
+	history := dump.windowHistory("uid")
+	if !full && dump.BootSec["uid"] {
+		history = bytestats.HistorySinceBoot
+	}
+	if history == bytestats.HistoryUnspecified {
+		return nil, errGuardianHistoryUnknown
+	}
+	keys := dump.Keys[:0]
+	for _, k := range dump.Keys {
+		if k.History != history {
+			continue
+		}
+		if _, ok := guardianNetstatsUIDSet(k); ok {
+			keys = append(keys, k)
+		}
+	}
+	clear(dump.Keys[len(keys):])
+	dump.Keys = keys
+	at, verified := e.trafficTime()
+	now := e.now()
+	entry := &guardianNetstatsCacheEntry{
+		dump: dump, full: history == bytestats.HistoryComplete, fetchedAt: now.Unix(), fetchedMonoNs: at,
+		coverage: guardianHistorySpans(keys, now.Unix()),
+	}
+	if !full && entry.full {
+		if !verified || at <= 0 || at > now.UnixNano() {
+			return nil, errGuardianBootUnknown
+		}
+		entry.bootFrom = now.Add(-time.Duration(at)).Unix()
+	}
+	return entry, nil
+}
+
+// 以实际可见的历史桶为界。其他网络的旧记录不能延长本网络的覆盖范围。
+func guardianHistorySpans(keys []*nsKey, now int64) map[string]guardianHistorySpan {
+	spans := make(map[string]guardianHistorySpan, 3)
+	for _, k := range keys {
+		dur := k.BucketSec
+		if dur <= 0 {
+			dur = 3600
+		}
+		var from, through int64
+		for _, b := range k.Buckets {
+			if b.St <= 0 || b.St > now {
+				continue
+			}
+			if from == 0 || b.St < from {
+				from = b.St
+			}
+			through = max(through, b.St+min(now-b.St, dur))
+		}
+		if from == 0 {
+			continue
+		}
+		for _, network := range [...]string{"all", "mobile", "wifi"} {
+			if !guardianMatchNetType(k.Primary(), network) {
+				continue
+			}
+			c := spans[network]
+			if c.start == 0 || from < c.start {
+				c.start = from
+			}
+			c.through = max(c.through, through)
+			spans[network] = c
+		}
+	}
+	return spans
 }
 
 func guardianSelectBPFCountsByNet(det bytestats.NetdUIDDetail, netFilter string) (bg, fg bytestats.ByteCounts) {
@@ -1527,6 +1669,26 @@ func guardianMatchNetType(id nsIdent, netFilter string) bool {
 	}
 }
 
+func guardianNetstatsUIDSet(k *nsKey) (bool, bool) {
+	if k.Section != "uid" || k.UID < 0 || !nsCountable(k) || guardianHasVPNIdent(k) {
+		return false, false
+	}
+	return bytestats.UIDCounterSet(k.Set)
+}
+
+func guardianWindowStart(period string, now time.Time) int64 {
+	switch period {
+	case "today":
+		return localDayStart(now).Unix()
+	case "7d":
+		return now.Unix() - 7*86400
+	case "30d":
+		return now.Unix() - 30*86400
+	default:
+		return 0
+	}
+}
+
 func guardianAggregateNetstatsSplits(
 	entry *guardianNetstatsCacheEntry,
 	curBPF *bytestats.NetdDetailSnapshot,
@@ -1539,57 +1701,27 @@ func guardianAggregateNetstatsSplits(
 		return out
 	}
 	nowUnix := now.Unix()
-	var winFrom int64
-	useWindow := false
-	switch period {
-	case "today":
-		winFrom = localDayStart(now).Unix()
-		useWindow = true
-	case "7d":
-		winFrom = nowUnix - 7*86400
-		useWindow = true
-	case "30d":
-		winFrom = nowUnix - 30*86400
-		useWindow = true
+	winFrom := guardianWindowStart(period, now)
+	if period == "boot" {
+		winFrom = entry.bootFrom
 	}
-
 	for _, k := range entry.dump.Keys {
-		if k.Section != "uid" || k.UID < 0 || !nsCountable(k) || guardianHasVPNIdent(k) {
-			continue
-		}
-		if !guardianMatchNetType(k.Primary(), netFilter) {
-			continue
-		}
-		setUpper := strings.ToUpper(k.Set)
-		isFg := setUpper == "FOREGROUND" || setUpper == "1"
-		isBg := setUpper == "DEFAULT" || setUpper == "0"
-		if !isFg && !isBg {
+		isFg, valid := guardianNetstatsUIDSet(k)
+		if !valid || !guardianMatchNetType(k.Primary(), netFilter) {
 			continue
 		}
 
 		var rx, tx uint64
-		if !useWindow {
-			// period=boot: 优先累加 History since boot (!k.Full); 若仅有 Complete history 则按开机窗口切
-			if k.Full && entry.dump.FullSec["uid"] {
-				bootFrom := nowUnix - coreUptimeSeconds()
-				if bootFrom < 0 {
-					bootFrom = 0
-				}
-				wrx, wtx := nsWindowBytes(k, bootFrom, nowUnix+1, nowUnix)
-				rx = uint64(math.Round(wrx))
-				tx = uint64(math.Round(wtx))
-			} else if !k.Full {
-				for _, b := range k.Buckets {
-					rx += b.Rx
-					tx += b.Tx
-				}
+		if period == "boot" && k.History != bytestats.HistoryComplete {
+			for _, b := range k.Buckets {
+				rx += b.Rx
+				tx += b.Tx
 			}
 		} else {
 			wrx, wtx := nsWindowBytes(k, winFrom, nowUnix+1, nowUnix)
 			rx = uint64(math.Round(wrx))
 			tx = uint64(math.Round(wtx))
 		}
-
 		if rx == 0 && tx == 0 {
 			continue
 		}
@@ -1623,8 +1755,44 @@ func guardianAggregateNetstatsSplits(
 	return out
 }
 
+func (sp guardianUIDSplitBytes) withFloor(prev guardianUIDSplitBytes) guardianUIDSplitBytes {
+	sp.bgRx = max(prev.bgRx, sp.bgRx)
+	sp.bgTx = max(prev.bgTx, sp.bgTx)
+	sp.fgRx = max(prev.fgRx, sp.fgRx)
+	sp.fgTx = max(prev.fgTx, sp.fgTx)
+	return sp
+}
+
+// 仅同一用户、同一成员集合沿用归档下限。并发换包时不把旧请求写入新包的基准。
+func (e *guardianHostEngine) applyBootFloor(net string, uid int, members []string, sp guardianUIDSplitBytes, bpf *bytestats.NetdDetailSnapshot) guardianUIDSplitBytes {
+	e.pkgMu.Lock()
+	defer e.pkgMu.Unlock()
+	if !slices.Equal(members, e.pkgCatalog.byUID(uid)) {
+		return sp
+	}
+	hw := e.bootHighWater[net]
+	if hw == nil {
+		hw = make(map[int]guardianUIDSplitBytes)
+		e.bootHighWater[net] = hw
+	}
+	// 尚未识别的接口可能是隧道副本。本次展示原读数，只有已确认的部分能抬高下限。
+	stable := sp
+	if net == "all" && bpf != nil && bpf.HasStatsAB {
+		d := bpf.ByUID[uid]
+		stable.bgRx -= d.UnresolvedBg.RxBytes
+		stable.bgTx -= d.UnresolvedBg.TxBytes
+		stable.fgRx -= d.UnresolvedFg.RxBytes
+		stable.fgTx -= d.UnresolvedFg.TxBytes
+	}
+	prev := hw[uid]
+	hw[uid] = stable.withFloor(prev)
+	return sp.withFloor(prev)
+}
+
 // LocalAppTrafficRow 表示单个本机应用的实时网速、前后台累计字节与连接态势。
 type LocalAppTrafficRow struct {
+	Packages       []string `json:"packages,omitempty"`
+	SharedUID      bool     `json:"shared_uid"`
 	UID            int      `json:"uid"`
 	Package        string   `json:"package"`
 	AppName        string   `json:"app_name"`
@@ -1746,6 +1914,22 @@ func guardianClassifyReasonCode(err error, fallback string) string {
 	}
 	msg := strings.ToLower(err.Error())
 	switch {
+	case errors.Is(err, errGuardianOversize):
+		if fallback == "batterystats_unavailable" {
+			return "batterystats_too_large"
+		}
+		return "netstats_too_large"
+	case errors.Is(err, errGuardianBootUnknown):
+		return "netstats_boot_boundary_unknown"
+	case errors.Is(err, errGuardianHistoryUnknown):
+		return "netstats_history_missing"
+	case errors.Is(err, errGuardianABUncertain):
+		return "netstats_rotation_uncertain"
+	case errors.Is(err, errGuardianOwnerChanged):
+		if fallback == "batterystats_unavailable" {
+			return "batterystats_owner_changed"
+		}
+		return "netstats_owner_changed"
 	case strings.Contains(msg, "permission") || strings.Contains(msg, "eacces") || strings.Contains(msg, "eperm") ||
 		errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.EPERM):
 		return "permission_denied"
@@ -1760,6 +1944,245 @@ func guardianClassifyReasonCode(err error, fallback string) string {
 	}
 }
 
+// 归档和当次速率帧经过同一轮归属与轮转校验。只有开机归档可沿用下限，
+// 只有开机全网查询可参考 app_uid_stats_map 的累计值。
+type guardianTrafficWindow struct {
+	frame        guardianTrafficFrame
+	owners       *appPackageCatalog
+	splits       map[int]guardianUIDSplitBytes // nil 表示没有拆分能力。空表表示有能力但本窗口无记录。
+	source       string
+	span         guardianHistorySpan
+	limited      bool
+	bootFloorNet string
+	bootTotals   map[int]bytestats.NetdUIDDetail
+}
+
+func guardianTrafficWindowFor(entry *guardianNetstatsCacheEntry, frame guardianTrafficFrame, period, network string, now time.Time) (guardianTrafficWindow, bool) {
+	w := guardianTrafficWindow{frame: frame}
+	snap := frame.snap
+	if period == "boot" && network == "all" && snap != nil {
+		w.bootTotals = snap.ByUID
+	}
+	if entry == nil {
+		// 无归档时，开机全网总量不能代替指定时段或指定网络的用量。
+		if snap == nil || period != "boot" {
+			return w, false
+		}
+		w.owners = frame.owners
+		if !snap.HasStatsAB {
+			if network != "all" {
+				return w, false
+			}
+			w.source = "ebpf_boot_total_only"
+			return w, true
+		}
+		w.source = "ebpf_unarchived_only"
+		w.limited = true
+		w.splits = make(map[int]guardianUIDSplitBytes, len(snap.ByUID))
+		for uid, det := range snap.ByUID {
+			bg, fg := guardianSelectBPFCountsByNet(det, network)
+			w.splits[uid] = guardianUIDSplitBytes{
+				bgRx: bg.RxBytes, bgTx: bg.TxBytes,
+				fgRx: fg.RxBytes, fgTx: fg.TxBytes,
+			}
+		}
+		return w, true
+	}
+
+	w.owners = entry.owners
+	w.splits = guardianAggregateNetstatsSplits(entry, snap, period, network, now)
+	w.span = entry.coverage[network]
+	if period == "boot" {
+		w.bootFloorNet = network
+	}
+	switch {
+	case entry.full:
+		start := entry.bootFrom
+		w.source = "netstats_full_boot_window"
+		if period != "boot" {
+			start = guardianWindowStart(period, now)
+			w.source = "netstats_full"
+		}
+		w.limited = w.span.start == 0 || w.span.start > start || w.span.through < entry.fetchedAt
+	case period != "boot":
+		w.source = "netstats_boot_limited"
+		w.limited = true
+	case snap != nil && snap.HasStatsAB:
+		w.source = "netstats_ebpf_hybrid"
+	default:
+		w.source = "netstats_boot"
+	}
+	return w, true
+}
+
+func (f guardianTrafficFrame) trafficRow(uid int, meta guardianAppMeta, sp guardianUIDSplitBytes, minTotal uint64, conn *guardianUIDConnEnrich) LocalAppTrafficRow {
+	rate := f.rates[uid]
+	row := LocalAppTrafficRow{
+		UID:            uid,
+		Package:        meta.Package,
+		Packages:       meta.Packages,
+		SharedUID:      len(meta.Packages) > 1,
+		AppName:        meta.AppName,
+		IsSystem:       meta.IsSystem,
+		CurrentState:   "unknown",
+		RxBps:          rate.rxBps,
+		TxBps:          rate.txBps,
+		TotalBps:       rate.rxBps + rate.txBps,
+		BgRxBytes:      sp.bgRx,
+		BgTxBytes:      sp.bgTx,
+		BgTotalBytes:   sp.bgRx + sp.bgTx,
+		FgRxBytes:      sp.fgRx,
+		FgTxBytes:      sp.fgTx,
+		FgTotalBytes:   sp.fgRx + sp.fgTx,
+		TopDomains:     []string{},
+		CleartextFlags: []string{},
+	}
+	// 未归档差额只补总数，不能据此推算前后台拆分。
+	row.TotalBytes = max(minTotal, row.BgTotalBytes+row.FgTotalBytes)
+	if row.TotalBytes > 0 && row.BgTotalBytes > 0 {
+		row.BgRatioPct = min(100, guardianRound1(float64(row.BgTotalBytes)*100/float64(row.TotalBytes)))
+	}
+	if f.snap != nil && f.snap.HasCounterSetMap {
+		row.CurrentState = "background"
+		if f.snap.ForegroundUIDs[uid] {
+			row.CurrentState = "foreground"
+		}
+	}
+	if conn != nil {
+		row.ActiveConns = conn.activeConns
+		if len(conn.domains) > 0 {
+			row.TopDomains = conn.domains
+		}
+		if len(conn.flags) > 0 {
+			row.CleartextFlags = conn.flags
+		}
+	}
+	return row
+}
+
+type guardianTrafficSummary struct {
+	ActiveConnApps int     `json:"active_conn_apps"`
+	AppCount       int     `json:"app_count"`
+	BgRatioPct     float64 `json:"bg_ratio_pct"`
+	BgTotalBytes   uint64  `json:"bg_total_bytes"`
+	FgTotalBytes   uint64  `json:"fg_total_bytes"`
+	TotalBps       int64   `json:"total_bps"`
+	TotalBytes     uint64  `json:"total_bytes"`
+	TotalRxBps     int64   `json:"total_rx_bps"`
+	TotalTxBps     int64   `json:"total_tx_bps"`
+}
+
+func (e *guardianHostEngine) localTrafficRows(window *guardianTrafficWindow, includeSystem bool) ([]LocalAppTrafficRow, guardianTrafficSummary) {
+	frame := window.frame
+	connEnrich := e.collectUIDConnEnrichment()
+	uidSet := make(map[int]struct{}, 256)
+	for uid := range window.splits {
+		uidSet[uid] = struct{}{}
+	}
+	if frame.snap != nil {
+		for uid, det := range frame.snap.ByUID {
+			if det.Total.RxBytes == 0 && det.Total.TxBytes == 0 {
+				continue
+			}
+			rate := frame.rates[uid]
+			if window.bootTotals != nil || rate.rxBps > 0 || rate.txBps > 0 {
+				uidSet[uid] = struct{}{}
+			}
+		}
+	}
+	for uid, ce := range connEnrich {
+		if ce.activeConns > 0 {
+			uidSet[uid] = struct{}{}
+		}
+	}
+
+	rows := make([]LocalAppTrafficRow, 0, len(uidSet))
+	var sum guardianTrafficSummary
+	vpnActive := e.isHostVPNActive()
+	for uid := range uidSet {
+		if uid < 0 || uid > 100_000_000 {
+			continue
+		}
+		meta := e.resolveAppMetaFrom(uid, window.owners)
+		if !includeSystem && meta.IsSystem {
+			continue
+		}
+
+		sp, hasSplit := window.splits[uid]
+		if window.bootFloorNet != "" && hasSplit {
+			sp = e.applyBootFloor(window.bootFloorNet, uid, meta.Packages, sp, frame.snap)
+		}
+		conduit := e.isVPNConduitUID(uid)
+		var minTotal uint64
+		if det, ok := window.bootTotals[uid]; ok {
+			// 无拆分时总量直接取自内核。有归档但无 A/B 时，仅对无隧道重复风险的 UID 补差。
+			if window.splits == nil || (!frame.snap.HasStatsAB && !vpnActive && !conduit) {
+				minTotal = det.Total.RxBytes + det.Total.TxBytes
+			}
+		}
+		row := frame.trafficRow(uid, meta, sp, minTotal, connEnrich[uid])
+		if row.TotalBytes == 0 && row.RxBps == 0 && row.TxBps == 0 && row.ActiveConns == 0 {
+			continue
+		}
+		rows = append(rows, row)
+		if row.ActiveConns > 0 {
+			sum.ActiveConnApps++
+		}
+
+		// 导管仍在列表和连接数中。VPN 活跃时排除重复速率和字节，
+		// 只有开机总量可用时，即使 VPN 当前已停也要排除导管累计值。
+		if conduit && vpnActive {
+			continue
+		}
+		sum.TotalRxBps += row.RxBps
+		sum.TotalTxBps += row.TxBps
+		if conduit && window.splits == nil {
+			continue
+		}
+		sum.TotalBytes += row.TotalBytes
+		sum.BgTotalBytes += row.BgTotalBytes
+		sum.FgTotalBytes += row.FgTotalBytes
+	}
+	sum.AppCount = len(rows)
+	sum.TotalBps = sum.TotalRxBps + sum.TotalTxBps
+	if window.splits != nil && sum.TotalBytes > 0 {
+		sum.BgRatioPct = guardianRound1(float64(sum.BgTotalBytes) * 100 / float64(sum.TotalBytes))
+	}
+	return rows, sum
+}
+
+func rankGuardianTrafficRows(rows []LocalAppTrafficRow, sortBy string, limit int) []LocalAppTrafficRow {
+	sort.Slice(rows, func(i, j int) bool {
+		a, b := &rows[i], &rows[j]
+		switch sortBy {
+		case "bg_bytes":
+			if a.BgTotalBytes != b.BgTotalBytes {
+				return a.BgTotalBytes > b.BgTotalBytes
+			}
+			if a.TotalBytes != b.TotalBytes {
+				return a.TotalBytes > b.TotalBytes
+			}
+		case "total_bytes":
+			if a.TotalBytes != b.TotalBytes {
+				return a.TotalBytes > b.TotalBytes
+			}
+			if a.TotalBps != b.TotalBps {
+				return a.TotalBps > b.TotalBps
+			}
+		default: // "rate"
+			if a.TotalBps != b.TotalBps {
+				return a.TotalBps > b.TotalBps
+			}
+			if a.TotalBytes != b.TotalBytes {
+				return a.TotalBytes > b.TotalBytes
+			}
+		}
+		return a.UID < b.UID
+	})
+
+	return rows[:min(limit, len(rows))]
+}
+
 func (s *server) apiLocalAppsTraffic(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		w.Header().Set("Allow", "GET")
@@ -1769,7 +2192,6 @@ func (s *server) apiLocalAppsTraffic(w http.ResponseWriter, r *http.Request) {
 
 	e := s.guardianEngine()
 	e.trafficHits.Add(1)
-	now := e.now()
 
 	q := r.URL.Query()
 	period := strings.ToLower(strings.TrimSpace(q.Get("period")))
@@ -1813,340 +2235,90 @@ func (s *server) apiLocalAppsTraffic(w http.ResponseWriter, r *http.Request) {
 
 	includeSystem := q.Get("include_system") == "1" || strings.EqualFold(q.Get("include_system"), "true")
 	limit := 100
-	if rawLim := q.Get("limit"); rawLim != "" {
-		if n, err := strconv.Atoi(rawLim); err == nil && n > 0 {
-			if n > 500 {
-				n = 500
-			}
-			limit = n
+	if raw := q.Get("limit"); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			limit = min(n, 500)
 		}
 	}
 
-	// 1. 续租 8s 短租约并读取当前 eBPF 实时帧与差分网速
-	bpfSnap, liveRates, warmingUp, bpfErr := e.touchAndSampleTrafficLease()
-
-	// 2. 拉取周期前后台累计字节(boot 走 15s 缓存 + stats_map_A/B 增量; today/7d/30d 走 60s --full 切片)
+	// 先续租，读取历史后再取同一轮 A/B 增量和仍有效的实时速率。
+	e.touchAndSampleTrafficLease()
 	needFull := period != "boot"
-	nsEntry, nsErr := e.fetchNetstatsDumpCached(r.Context(), needFull, bpfSnap, period == "boot")
+	nsEntry, frame, nsErr := e.fetchNetstatsDumpCached(r.Context(), needFull)
+	now := e.now()
+	rateReason, historyReason := "", ""
+	if frame.err != nil {
+		rateReason = guardianClassifyReasonCode(frame.err, "ebpf_sample_unavailable")
+	}
+	if nsErr != nil {
+		historyReason = guardianClassifyReasonCode(nsErr, "netstats_unavailable")
+	}
 
-	// 无权限 / 双源皆不可读时诚实返回 available=false, 绝不伪造数据
-	if bpfSnap == nil && nsEntry == nil {
-		reasonErr := bpfErr
-		if reasonErr == nil {
-			reasonErr = nsErr
-		}
-		writeJSON(w, http.StatusOK, map[string]any{
+	window, available := guardianTrafficWindowFor(nsEntry, frame, period, netFilter, now)
+	if !available {
+		resp := map[string]any{
 			"ok":             true,
 			"available":      false,
-			"reason_code":    guardianClassifyReasonCode(reasonErr, "ebpf_and_netstats_unavailable"),
-			"reason":         fmt.Sprintf("bpf=%v; netstats=%v", bpfErr, nsErr),
 			"generated_at":   now.Unix(),
 			"period":         period,
 			"net":            netFilter,
 			"sort":           sortBy,
 			"include_system": includeSystem,
 			"apps":           []LocalAppTrafficRow{},
-		})
+		}
+		switch {
+		case frame.snap == nil:
+			reasonErr := frame.err
+			if reasonErr == nil || needFull || errors.Is(nsErr, errGuardianBootUnknown) || errors.Is(nsErr, errGuardianOversize) ||
+				errors.Is(nsErr, errGuardianABUncertain) || errors.Is(nsErr, errGuardianOwnerChanged) {
+				reasonErr = nsErr
+			}
+			resp["reason_code"] = guardianClassifyReasonCode(reasonErr, "ebpf_and_netstats_unavailable")
+			resp["reason"] = fmt.Sprintf("bpf=%v; netstats=%v", frame.err, nsErr)
+			resp["rate_source"] = "unavailable"
+			resp["rate_reason_code"] = rateReason
+			resp["history_source"] = "none"
+			resp["history_reason_code"] = historyReason
+		case needFull:
+			resp["reason_code"] = guardianClassifyReasonCode(nsErr, "netstats_full_unavailable")
+			resp["reason"] = nsErr.Error()
+			resp["history_source"] = "none"
+			resp["history_reason_code"] = historyReason
+			resp["rate_warming_up"] = frame.warming
+		default:
+			resp["reason_code"] = guardianClassifyReasonCode(nsErr, "netstats_unavailable_for_iface_filter")
+			resp["reason"] = fmt.Sprintf("net=%s requires netstats or stats_map_A/B: %v", netFilter, nsErr)
+		}
+		writeJSON(w, http.StatusOK, resp)
 		return
 	}
 
-	// 非 boot 周期(today/7d/30d)若 netstats --full 不可用, 绝不拿开机总流量冒充历史窗口
-	if needFull && nsEntry == nil {
-		writeJSON(w, http.StatusOK, map[string]any{
-			"ok":              true,
-			"available":       false,
-			"reason_code":     guardianClassifyReasonCode(nsErr, "netstats_full_unavailable"),
-			"reason":          nsErr.Error(),
-			"generated_at":    now.Unix(),
-			"period":          period,
-			"net":             netFilter,
-			"sort":            sortBy,
-			"include_system":  includeSystem,
-			"rate_warming_up": warmingUp,
-			"apps":            []LocalAppTrafficRow{},
-		})
-		return
-	}
-
-	var splitByUID map[int]guardianUIDSplitBytes
-	bgSplitAvail := false
-	historySource := "none"
-
-	if nsEntry != nil {
-		splitByUID = guardianAggregateNetstatsSplits(nsEntry, bpfSnap, period, netFilter, now)
-		bgSplitAvail = true
-		if needFull {
-			historySource = "netstats_full"
-		} else if bpfSnap != nil && bpfSnap.HasStatsAB {
-			historySource = "netstats_ebpf_hybrid"
-		} else {
-			historySource = "netstats_boot"
-		}
-		// boot 口径下维护单调高水位, 确保 stats_map_A/B 翻转瞬间绝不发生数值倒退
-		if period == "boot" {
-			e.trafficMu.Lock()
-			hw := e.bootHighWater[netFilter]
-			if hw == nil {
-				hw = make(map[int]guardianUIDSplitBytes, len(splitByUID))
-				e.bootHighWater[netFilter] = hw
-			}
-			for uid, sp := range splitByUID {
-				prev := hw[uid]
-				if sp.bgRx < prev.bgRx {
-					sp.bgRx = prev.bgRx
-				}
-				if sp.bgTx < prev.bgTx {
-					sp.bgTx = prev.bgTx
-				}
-				if sp.fgRx < prev.fgRx {
-					sp.fgRx = prev.fgRx
-				}
-				if sp.fgTx < prev.fgTx {
-					sp.fgTx = prev.fgTx
-				}
-				hw[uid] = sp
-				splitByUID[uid] = sp
-			}
-			e.trafficMu.Unlock()
-		}
-	} else if bpfSnap != nil && period == "boot" {
-		// netstats 不可用但 BPF 可读时的诚实降级:
-		// 若 stats_map_A/B 存在可提供未归档前后台计数; 若仅有 app_uid_stats_map 且 net=all 则只填真实总字节并标明 bg_split_available=false
-		splitByUID = make(map[int]guardianUIDSplitBytes, len(bpfSnap.ByUID))
-		if bpfSnap.HasStatsAB {
-			historySource = "ebpf_unarchived_only"
-			bgSplitAvail = true
-			for uid, det := range bpfSnap.ByUID {
-				bg, fg := guardianSelectBPFCountsByNet(det, netFilter)
-				splitByUID[uid] = guardianUIDSplitBytes{
-					bgRx: bg.RxBytes,
-					bgTx: bg.TxBytes,
-					fgRx: fg.RxBytes,
-					fgTx: fg.TxBytes,
-				}
-			}
-		} else if netFilter == "all" {
-			historySource = "ebpf_boot_total_only"
-			bgSplitAvail = false
-		} else {
-			writeJSON(w, http.StatusOK, map[string]any{
-				"ok":             true,
-				"available":      false,
-				"reason_code":    guardianClassifyReasonCode(nsErr, "netstats_unavailable_for_iface_filter"),
-				"reason":         fmt.Sprintf("net=%s requires netstats or stats_map_A/B: %v", netFilter, nsErr),
-				"generated_at":   now.Unix(),
-				"period":         period,
-				"net":            netFilter,
-				"sort":           sortBy,
-				"include_system": includeSystem,
-				"apps":           []LocalAppTrafficRow{},
-			})
-			return
-		}
-	}
-
-	connEnrich := e.collectUIDConnEnrichment()
-
-	// 收集候选 UID 集合
-	uidSet := make(map[int]struct{}, 256)
-	for uid := range splitByUID {
-		uidSet[uid] = struct{}{}
-	}
-	if bpfSnap != nil {
-		for uid, det := range bpfSnap.ByUID {
-			if det.Total.RxBytes > 0 || det.Total.TxBytes > 0 {
-				if period == "boot" && netFilter == "all" {
-					uidSet[uid] = struct{}{}
-				} else if r, ok := liveRates[uid]; ok && (r.rxBps > 0 || r.txBps > 0) {
-					uidSet[uid] = struct{}{}
-				}
-			}
-		}
-	}
-	for uid, ce := range connEnrich {
-		if ce.activeConns > 0 {
-			uidSet[uid] = struct{}{}
-		}
-	}
-
-	rows := make([]LocalAppTrafficRow, 0, len(uidSet))
-	var sumRxBps, sumTxBps int64
-	var sumTotalBytes, sumBgBytes, sumFgBytes uint64
-	activeConnApps := 0
-	vpnActive := e.isHostVPNActive()
-
-	for uid := range uidSet {
-		if uid < 0 || uid > 100_000_000 {
-			continue
-		}
-		meta := e.resolveAppMeta(uid)
-		if !includeSystem && meta.IsSystem {
-			continue
-		}
-
-		rate := liveRates[uid]
-		sp := splitByUID[uid]
-		bgTotal := sp.bgRx + sp.bgTx
-		fgTotal := sp.fgRx + sp.fgTx
-		totBytes := bgTotal + fgTotal
-
-		isConduit := e.isVPNConduitUID(uid)
-
-		// period=boot & net=all 时, map_netd_app_uid_stats_map 是自开机单调递增总真值:
-		// 若 bgSplitAvail 为 false, 直接采用真实 BPF 总字节且不伪造前后台拆分(汇总累加时剔除 isVPNConduitUID 防双计)。
-		if period == "boot" && netFilter == "all" && bpfSnap != nil {
-			if det, ok := bpfSnap.ByUID[uid]; ok {
-				bpfTot := det.Total.RxBytes + det.Total.TxBytes
-				if !bgSplitAvail {
-					totBytes = bpfTot
-				} else if bpfTot > totBytes && !bpfSnap.HasStatsAB && !vpnActive && !isConduit {
-					// 当内核无 stats_map_A/B 导致未归档差额未知时, 总量对齐单调 BPF 真值
-					totBytes = bpfTot
-				}
-			}
-		}
-
-		ce := connEnrich[uid]
-		activeConns := 0
-		domains := []string{}
-		flags := []string{}
-		if ce != nil {
-			activeConns = ce.activeConns
-			if len(ce.domains) > 0 {
-				domains = ce.domains
-			}
-			if len(ce.flags) > 0 {
-				flags = ce.flags
-			}
-		}
-
-		if totBytes == 0 && rate.rxBps == 0 && rate.txBps == 0 && activeConns == 0 {
-			continue
-		}
-
-		curState := "unknown"
-		if bpfSnap != nil {
-			if bpfSnap.HasCounterSetMap {
-				if bpfSnap.ForegroundUIDs[uid] {
-					curState = "foreground"
-				} else {
-					curState = "background"
-				}
-			}
-		}
-
-		var bgPct float64
-		if bgSplitAvail && totBytes > 0 {
-			bgPct = guardianRound1(float64(bgTotal) * 100 / float64(totBytes))
-			if bgPct > 100 {
-				bgPct = 100
-			}
-		}
-
-		row := LocalAppTrafficRow{
-			UID:            uid,
-			Package:        meta.Package,
-			AppName:        meta.AppName,
-			IsSystem:       meta.IsSystem,
-			CurrentState:   curState,
-			RxBps:          rate.rxBps,
-			TxBps:          rate.txBps,
-			TotalBps:       rate.rxBps + rate.txBps,
-			BgRxBytes:      sp.bgRx,
-			BgTxBytes:      sp.bgTx,
-			BgTotalBytes:   bgTotal,
-			FgRxBytes:      sp.fgRx,
-			FgTxBytes:      sp.fgTx,
-			FgTotalBytes:   fgTotal,
-			TotalBytes:     totBytes,
-			BgRatioPct:     bgPct,
-			ActiveConns:    activeConns,
-			TopDomains:     domains,
-			CleartextFlags: flags,
-		}
-		rows = append(rows, row)
-
-		if !(vpnActive && isConduit) {
-			sumRxBps += row.RxBps
-			sumTxBps += row.TxBps
-		}
-		if !((vpnActive || !bgSplitAvail) && isConduit) {
-			sumTotalBytes += row.TotalBytes
-			sumBgBytes += row.BgTotalBytes
-			sumFgBytes += row.FgTotalBytes
-		}
-		if row.ActiveConns > 0 {
-			activeConnApps++
-		}
-	}
-
-	sort.Slice(rows, func(i, j int) bool {
-		a, b := rows[i], rows[j]
-		switch sortBy {
-		case "bg_bytes":
-			if a.BgTotalBytes != b.BgTotalBytes {
-				return a.BgTotalBytes > b.BgTotalBytes
-			}
-			if a.TotalBytes != b.TotalBytes {
-				return a.TotalBytes > b.TotalBytes
-			}
-		case "total_bytes":
-			if a.TotalBytes != b.TotalBytes {
-				return a.TotalBytes > b.TotalBytes
-			}
-			if a.TotalBps != b.TotalBps {
-				return a.TotalBps > b.TotalBps
-			}
-		default: // "rate"
-			if a.TotalBps != b.TotalBps {
-				return a.TotalBps > b.TotalBps
-			}
-			if a.TotalBytes != b.TotalBytes {
-				return a.TotalBytes > b.TotalBytes
-			}
-		}
-		return a.UID < b.UID
-	})
-
-	totalAppsMatched := len(rows)
-	if len(rows) > limit {
-		rows = rows[:limit]
-	}
-
+	rows, summary := e.localTrafficRows(&window, includeSystem)
 	rateSource := "unavailable"
-	if bpfSnap != nil {
+	if frame.snap != nil {
 		rateSource = "ebpf_uid_map"
 	}
-	var overallBgPct float64
-	if bgSplitAvail && sumTotalBytes > 0 {
-		overallBgPct = guardianRound1(float64(sumBgBytes) * 100 / float64(sumTotalBytes))
-	}
-
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":                 true,
-		"available":          true,
-		"generated_at":       now.Unix(),
-		"period":             period,
-		"net":                netFilter,
-		"sort":               sortBy,
-		"include_system":     includeSystem,
-		"rate_source":        rateSource,
-		"history_source":     historySource,
-		"rate_warming_up":    warmingUp,
-		"bg_split_available": bgSplitAvail,
-		"lease_ttl_ms":       e.effectiveLeaseTTL().Milliseconds(),
-		"summary": map[string]any{
-			"total_rx_bps":     sumRxBps,
-			"total_tx_bps":     sumTxBps,
-			"total_bps":        sumRxBps + sumTxBps,
-			"total_bytes":      sumTotalBytes,
-			"bg_total_bytes":   sumBgBytes,
-			"fg_total_bytes":   sumFgBytes,
-			"bg_ratio_pct":     overallBgPct,
-			"app_count":        totalAppsMatched,
-			"active_conn_apps": activeConnApps,
-		},
-		"apps": rows,
+		"ok":                  true,
+		"available":           true,
+		"generated_at":        now.Unix(),
+		"period":              period,
+		"net":                 netFilter,
+		"sort":                sortBy,
+		"include_system":      includeSystem,
+		"rate_source":         rateSource,
+		"rate_reason_code":    rateReason,
+		"rate_valid_for_ms":   frame.validFor.Milliseconds(),
+		"history_source":      window.source,
+		"history_reason_code": historyReason,
+		"history_limited":     window.limited,
+		"history_start":       window.span.start,
+		"history_through":     window.span.through,
+		"rate_warming_up":     frame.warming,
+		"bg_split_available":  window.splits != nil,
+		"lease_ttl_ms":        e.effectiveLeaseTTL().Milliseconds(),
+		"summary":             summary,
+		"apps":                rankGuardianTrafficRows(rows, sortBy, limit),
 	})
 }
 
@@ -2173,6 +2345,8 @@ type LocalAppDevicePowerSummary struct {
 }
 
 type LocalAppPowerRow struct {
+	Packages               []string               `json:"packages,omitempty"`
+	SharedUID              bool                   `json:"shared_uid"`
 	UID                    int                    `json:"uid"`
 	Package                string                 `json:"package"`
 	AppName                string                 `json:"app_name"`
@@ -2188,6 +2362,7 @@ type LocalAppPowerRow struct {
 	BgComponentsMah        map[string]float64     `json:"bg_components_mah,omitempty"`
 	WakelockPartialMs      int64                  `json:"wakelock_partial_ms"`
 	WakelockBgMs           int64                  `json:"wakelock_bg_ms"`
+	WakelockBgAvailable    bool                   `json:"wakelock_bg_available"`
 	WakelockCount          int                    `json:"wakelock_count"`
 	TopWakelocks           []LocalAppWakelockItem `json:"top_wakelocks"`
 	MobileRadioActiveMs    int64                  `json:"mobile_radio_active_ms"`
@@ -2220,6 +2395,7 @@ type guardianUIDPowerAccum struct {
 	sumWakelockMs   int64
 	totalWakeLineMs int64
 	wakelockBgMs    int64
+	hasWakelockBg   bool
 	wakelockCount   int
 	topWakelocks    []LocalAppWakelockItem
 
@@ -2374,7 +2550,14 @@ func guardianParseBatteryUID(tok string) (int, bool) {
 // guardianParseBatteryDurationMs parses AOSP formatTimeMs strings such as
 // "2d 5h 14m 32s 410ms", "12m 3s 0ms", or "450ms" into milliseconds.
 func guardianParseBatteryDurationMs(s string) int64 {
+	ms, _ := guardianBatteryDuration(s)
+	return ms
+}
+
+// 解析出显式 0 秒也算有效，缺失和无法解析的字段必须在列表中标明。
+func guardianBatteryDuration(s string) (int64, bool) {
 	var totalMs int64
+	found := false
 	n := len(s)
 	i := 0
 	for i < n {
@@ -2414,9 +2597,12 @@ func guardianParseBatteryDurationMs(s string) int64 {
 			totalMs += int64(math.Round(val * 1000))
 		case "ms":
 			totalMs += int64(math.Round(val))
+		default:
+			continue
 		}
+		found = true
 	}
-	return totalMs
+	return totalMs, found
 }
 
 func guardianParseLeadingFloat(s string) (float64, bool) {
@@ -2454,6 +2640,13 @@ func guardianRound2(v float64) float64 {
 	return math.Round(v*100) / 100
 }
 
+// 只有新名称入榜时按次级条件打破并列。同名累计只按主指标重排。
+func guardianInsertTopThree[T any](list []T, item T, compare func(a, b T) int) []T {
+	list = append(list, item)
+	slices.SortFunc(list, compare)
+	return list[:min(3, len(list))]
+}
+
 func guardianPushTopWakelock(list []LocalAppWakelockItem, item LocalAppWakelockItem) []LocalAppWakelockItem {
 	if item.Name == "" || item.DurationMs <= 0 {
 		return list
@@ -2462,21 +2655,13 @@ func guardianPushTopWakelock(list []LocalAppWakelockItem, item LocalAppWakelockI
 		if list[i].Name == item.Name {
 			list[i].DurationMs += item.DurationMs
 			list[i].Count += item.Count
-			sort.Slice(list, func(a, b int) bool { return list[a].DurationMs > list[b].DurationMs })
+			slices.SortFunc(list, func(a, b LocalAppWakelockItem) int { return cmp.Compare(b.DurationMs, a.DurationMs) })
 			return list
 		}
 	}
-	list = append(list, item)
-	sort.Slice(list, func(a, b int) bool {
-		if list[a].DurationMs != list[b].DurationMs {
-			return list[a].DurationMs > list[b].DurationMs
-		}
-		return list[a].Count > list[b].Count
+	return guardianInsertTopThree(list, item, func(a, b LocalAppWakelockItem) int {
+		return cmp.Or(cmp.Compare(b.DurationMs, a.DurationMs), cmp.Compare(b.Count, a.Count))
 	})
-	if len(list) > 3 {
-		list = list[:3]
-	}
-	return list
 }
 
 func guardianPushTopAlarm(list []LocalAppAlarmItem, item LocalAppAlarmItem) []LocalAppAlarmItem {
@@ -2486,21 +2671,13 @@ func guardianPushTopAlarm(list []LocalAppAlarmItem, item LocalAppAlarmItem) []Lo
 	for i := range list {
 		if list[i].Name == item.Name {
 			list[i].Count += item.Count
-			sort.Slice(list, func(a, b int) bool { return list[a].Count > list[b].Count })
+			slices.SortFunc(list, func(a, b LocalAppAlarmItem) int { return cmp.Compare(b.Count, a.Count) })
 			return list
 		}
 	}
-	list = append(list, item)
-	sort.Slice(list, func(a, b int) bool {
-		if list[a].Count != list[b].Count {
-			return list[a].Count > list[b].Count
-		}
-		return list[a].Name < list[b].Name
+	return guardianInsertTopThree(list, item, func(a, b LocalAppAlarmItem) int {
+		return cmp.Or(cmp.Compare(b.Count, a.Count), cmp.Compare(a.Name, b.Name))
 	})
-	if len(list) > 3 {
-		list = list[:3]
-	}
-	return list
 }
 
 func guardianExtractParensCount(s string) int {
@@ -2758,17 +2935,22 @@ func guardianParseUIDDetailLine(acc *guardianUIDPowerAccum, indent int, trimmed 
 		})
 		if bgIdx := strings.Index(afterPartial, "background:"); bgIdx >= 0 {
 			bgRest := strings.TrimSpace(afterPartial[bgIdx+len("background:"):])
-			acc.wakelockBgMs += guardianParseBatteryDurationMs(bgRest)
+			if ms, ok := guardianBatteryDuration(bgRest); ok {
+				acc.hasWakelockBg = true
+				acc.wakelockBgMs += ms
+			}
 		}
 
 	case strings.HasPrefix(trimmed, "TOTAL wake:") || strings.HasPrefix(trimmed, "Total wake:"):
 		if strings.Contains(trimmed, "partial") {
 			_, after, _ := strings.Cut(trimmed, ":")
-			if ms := guardianParseBatteryDurationMs(after); ms > 0 {
+			duration, _, _ := strings.Cut(after, " partial")
+			if ms := guardianParseBatteryDurationMs(duration); ms > 0 {
 				acc.totalWakeLineMs += ms
 			}
 			if bgIdx := strings.Index(after, "background:"); bgIdx >= 0 {
-				bgMs := guardianParseBatteryDurationMs(strings.TrimSpace(after[bgIdx+len("background:"):]))
+				bgMs, ok := guardianBatteryDuration(strings.TrimSpace(after[bgIdx+len("background:"):]))
+				acc.hasWakelockBg = acc.hasWakelockBg || ok
 				if bgMs > acc.wakelockBgMs {
 					acc.wakelockBgMs = bgMs
 				}
@@ -2904,22 +3086,14 @@ func guardianParseUIDDetailLine(acc *guardianUIDPowerAccum, indent int, trimmed 
 }
 
 func guardianExtractAlarmCount(s string) int {
-	// Matches "25 wakeups", "(25 wakeups)", or "25 times"
+	// 同一行有多种次数时优先使用 wakeups，找不到才使用 times。
 	fields := strings.Fields(s)
-	for i := 0; i+1 < len(fields); i++ {
-		numStr := strings.Trim(fields[i], "(),:")
-		next := strings.Trim(fields[i+1], "(),:")
-		if strings.HasPrefix(next, "wakeup") {
-			if n, err := strconv.Atoi(numStr); err == nil && n >= 0 {
-				return n
+	for _, unit := range [...]string{"wakeup", "time"} {
+		for i := 0; i+1 < len(fields); i++ {
+			if !strings.HasPrefix(strings.Trim(fields[i+1], "(),:"), unit) {
+				continue
 			}
-		}
-	}
-	for i := 0; i+1 < len(fields); i++ {
-		numStr := strings.Trim(fields[i], "(),:")
-		next := strings.Trim(fields[i+1], "(),:")
-		if strings.HasPrefix(next, "time") {
-			if n, err := strconv.Atoi(numStr); err == nil && n >= 0 {
+			if n, err := strconv.Atoi(strings.Trim(fields[i], "(),:")); err == nil && n >= 0 {
 				return n
 			}
 		}
@@ -2939,23 +3113,6 @@ func guardianCountLeadingSpaces(b []byte) int {
 		}
 	}
 	return n
-}
-
-func guardianBytesHasPrefixTrimmed(b []byte, prefix string) bool {
-	i := 0
-	for i < len(b) && (b[i] == ' ' || b[i] == '\t') {
-		i++
-	}
-	rem := b[i:]
-	if len(rem) < len(prefix) {
-		return false
-	}
-	for j := 0; j < len(prefix); j++ {
-		if rem[j] != prefix[j] {
-			return false
-		}
-	}
-	return true
 }
 
 // parseBatterystatsChargedStream streams `dumpsys batterystats --charged` with O(UIDs)
@@ -3010,57 +3167,28 @@ func parseBatterystatsChargedStream(r io.Reader) (*guardianParsedBatteryStats, e
 			}
 		}
 
-		// Fast path: while in topSkip (e.g. multi-megabyte Battery History / History: / Per-PID Stats),
-		// check only zero-indent section headers using raw byte comparisons (0 heap allocations!).
-		if topState == topSkip {
-			if indent == 0 {
-				if guardianBytesHasPrefixTrimmed(raw, "Statistics since last charge:") {
-					topState = topSinceCharge
-					subState = subNone
-					curUIDAcc = nil
-					parsed.SawSinceChargeSection = true
-					continue
+		// 只有顶层标题可以切换统计区段。历史区的缩进行不转成字符串。
+		if indent == 0 {
+			subState = subNone
+			curUIDAcc = nil
+			switch {
+			case bytes.HasPrefix(raw, []byte("Statistics since last charge:")):
+				topState = topSinceCharge
+				parsed.SawSinceChargeSection = true
+			case bytes.HasPrefix(raw, []byte("Estimated power use (mAh)")):
+				topState = topStandalonePower
+				hdrLower := strings.ToLower(string(raw))
+				subState = subPowerAll
+				if strings.Contains(hdrLower, "screen off") || strings.Contains(hdrLower, "doze") {
+					subState = subPowerScreenOff
 				}
-				if guardianBytesHasPrefixTrimmed(raw, "Estimated power use (mAh)") {
-					topState = topStandalonePower
-					hdrLower := strings.ToLower(string(raw))
-					if strings.Contains(hdrLower, "screen off") || strings.Contains(hdrLower, "doze") {
-						subState = subPowerScreenOff
-					} else {
-						subState = subPowerAll
-					}
-					parsed.SawEstimatedPowerSec = true
-					continue
-				}
+				parsed.SawEstimatedPowerSec = true
+			default:
+				topState = topSkip
 			}
 			continue
 		}
-
-		// Check top-level transitions at indent == 0
-		if indent == 0 {
-			if guardianBytesHasPrefixTrimmed(raw, "Statistics since last charge:") {
-				topState = topSinceCharge
-				subState = subNone
-				curUIDAcc = nil
-				parsed.SawSinceChargeSection = true
-				continue
-			}
-			if guardianBytesHasPrefixTrimmed(raw, "Estimated power use (mAh)") {
-				topState = topStandalonePower
-				hdrLower := strings.ToLower(string(raw))
-				if strings.Contains(hdrLower, "screen off") || strings.Contains(hdrLower, "doze") {
-					subState = subPowerScreenOff
-				} else {
-					subState = subPowerAll
-				}
-				curUIDAcc = nil
-				parsed.SawEstimatedPowerSec = true
-				continue
-			}
-			// Any other indent-0 header (History:, Battery History, Statistics since last unplugged:, etc.) -> skip!
-			topState = topSkip
-			subState = subNone
-			curUIDAcc = nil
+		if topState == topSkip {
 			continue
 		}
 
@@ -3069,17 +3197,8 @@ func parseBatterystatsChargedStream(r io.Reader) (*guardianParsedBatteryStats, e
 			continue
 		}
 
-		if topState == topStandalonePower {
-			if strings.HasPrefix(trimmed, "Capacity:") {
-				guardianParsePowerCapacityLine(trimmed, &parsed.Summary, subState == subPowerScreenOff)
-			} else if strings.HasPrefix(trimmed, "UID ") || strings.HasPrefix(trimmed, "Uid ") {
-				guardianParsePowerUIDLine(trimmed, subState == subPowerScreenOff, parsed)
-			}
-			continue
-		}
-
-		// Inside `Statistics since last charge:`
-		if indent == 2 {
+		// 独立的耗电表允许两格缩进的 UID 行。充电统计内的两格缩进则是段标题。
+		if topState == topSinceCharge && indent == 2 {
 			curUIDAcc = nil
 			if strings.HasPrefix(trimmed, "Estimated power use (mAh)") ||
 				strings.HasPrefix(trimmed, "Screen-off estimated power use (mAh)") {
@@ -3144,12 +3263,15 @@ func parseBatterystatsChargedStream(r io.Reader) (*guardianParsedBatteryStats, e
 			continue
 		}
 
-		// indent >= 4 inside active sub-section
+		// 独立耗电表和充电统计内的耗电表共用容量与 UID 行解析。
 		switch subState {
 		case subPowerAll, subPowerScreenOff:
-			if indent == 4 && (strings.Contains(strings.ToLower(trimmed), "screen off") || strings.Contains(strings.ToLower(trimmed), "doze")) && strings.HasSuffix(trimmed, ":") {
-				subState = subPowerScreenOff
-				continue
+			if topState == topSinceCharge && indent == 4 && strings.HasSuffix(trimmed, ":") {
+				header := strings.ToLower(trimmed)
+				if strings.Contains(header, "screen off") || strings.Contains(header, "doze") {
+					subState = subPowerScreenOff
+					continue
+				}
 			}
 			if strings.HasPrefix(trimmed, "Capacity:") {
 				guardianParsePowerCapacityLine(trimmed, &parsed.Summary, subState == subPowerScreenOff)
@@ -3181,81 +3303,105 @@ func parseBatterystatsChargedStream(r io.Reader) (*guardianParsedBatteryStats, e
 	return parsed, nil
 }
 
-func (e *guardianHostEngine) fetchPowerStatsCached(parentCtx context.Context, wantRefresh bool) (*guardianPowerCacheEntry, bool, bool, error) {
-	nowMono := monoNowNs()
+// 耗电按 UID 缓存。隔离进程另按进程名归并，宿主改号或共享成员变化也须重读。
+func (c *guardianPowerCacheEntry) sameOwners(owners *appPackageCatalog) bool {
+	if c.owners == owners {
+		return true
+	}
+	for uid, acc := range c.parsed.ByUID {
+		if uid%100000 >= 90000 && acc.procHostPkg != "" {
+			old, wasMapped := c.owners.lookupPkgUID(acc.procHostPkg, uid/100000)
+			next, mapped := owners.lookupPkgUID(acc.procHostPkg, uid/100000)
+			if old != next || wasMapped != mapped {
+				return false
+			}
+			if !mapped {
+				continue
+			}
+			uid = next
+		}
+		if !c.owners.sameUIDMembers(uid, owners) {
+			return false
+		}
+	}
+	return true
+}
 
+func (e *guardianHostEngine) cachedPower(owners *appPackageCatalog, refresh bool) *guardianPowerCacheEntry {
 	e.powerMu.RLock()
 	cached := e.powerCache
 	e.powerMu.RUnlock()
-
-	if cached != nil {
-		ageNs := nowMono - cached.fetchedMonoNs
-		if !wantRefresh && ageNs < int64(guardianPowerCacheTTL) {
-			return cached, true, false, nil
-		}
-		if wantRefresh && ageNs < int64(guardianPowerRefreshMinCool) {
-			return cached, true, true, nil
-		}
+	ttl := guardianPowerCacheTTL
+	if refresh {
+		ttl = guardianPowerRefreshMinCool
 	}
+	if cached == nil || monoNowNs()-cached.fetchedMonoNs >= int64(ttl) || !cached.sameOwners(owners) {
+		return nil
+	}
+	return cached
+}
 
+func (e *guardianHostEngine) fetchPowerStatsCached(parentCtx context.Context, wantRefresh bool) (*guardianPowerCacheEntry, bool, bool, error) {
+	if cached := e.cachedPower(e.currentPkgCatalog(), wantRefresh); cached != nil {
+		return cached, true, wantRefresh, nil
+	}
 	val, err := e.powerSF.DoCtx(parentCtx, "batterystats", guardianSingleFlightTimeout, func(sfCtx context.Context) (any, error) {
-		curMono := monoNowNs()
-		e.powerMu.RLock()
-		innerCached := e.powerCache
-		e.powerMu.RUnlock()
-		if innerCached != nil {
-			ageNs := curMono - innerCached.fetchedMonoNs
-			if !wantRefresh && ageNs < int64(guardianPowerCacheTTL) {
-				return innerCached, nil
+		for range 2 {
+			owners := e.currentPkgCatalog()
+			if cached := e.cachedPower(owners, wantRefresh); cached != nil {
+				return cached, nil
 			}
-			if wantRefresh && ageNs < int64(guardianPowerRefreshMinCool) {
-				return innerCached, nil
-			}
-		}
-
-		var parsed *guardianParsedBatteryStats
-		if e.batterystatsStreamFn != nil {
-			rc, err := e.batterystatsStreamFn(sfCtx)
+			parsed, err := e.readGuardianPower(sfCtx)
 			if err != nil {
 				return nil, err
 			}
-			defer rc.Close()
-			p, perr := parseBatterystatsChargedStream(io.LimitReader(rc, guardianMaxStreamBytes))
-			if perr != nil {
-				return nil, perr
+			entry := &guardianPowerCacheEntry{
+				owners: owners, fetchedMonoNs: monoNowNs(), generatedAt: e.now().Unix(), parsed: parsed,
 			}
-			parsed = p
-		} else {
-			err := e.execDumpsysStream(sfCtx, guardianPowerCmdTimeout, func(r io.Reader) error {
-				p, perr := parseBatterystatsChargedStream(r)
-				if perr != nil {
-					return perr
-				}
-				parsed = p
-				return nil
-			}, "batterystats", "--charged")
-			if err != nil {
-				return nil, err
+			if !entry.sameOwners(e.currentPkgCatalog()) {
+				continue
 			}
+			e.powerMu.Lock()
+			e.powerCache = entry
+			e.powerMu.Unlock()
+			e.lastPowerFetchMono.Store(entry.fetchedMonoNs)
+			e.powerCachedFlag.Store(true)
+			return entry, nil
 		}
-
-		doneMono := monoNowNs()
-		entry := &guardianPowerCacheEntry{
-			fetchedMonoNs: doneMono,
-			generatedAt:   e.now().Unix(),
-			parsed:        parsed,
-		}
-		e.powerMu.Lock()
-		e.powerCache = entry
-		e.powerMu.Unlock()
-		e.lastPowerFetchMono.Store(doneMono)
-		e.powerCachedFlag.Store(true)
-		return entry, nil
+		return nil, errGuardianOwnerChanged
 	})
 	if err != nil {
 		return nil, false, false, err
 	}
-	return val.(*guardianPowerCacheEntry), false, false, nil
+	entry := val.(*guardianPowerCacheEntry)
+	if !entry.sameOwners(e.currentPkgCatalog()) {
+		return nil, false, false, errGuardianOwnerChanged
+	}
+	return entry, false, false, nil
+}
+
+func (e *guardianHostEngine) readGuardianPower(ctx context.Context) (*guardianParsedBatteryStats, error) {
+	var parsed *guardianParsedBatteryStats
+	parse := func(r io.Reader) error {
+		var err error
+		parsed, err = parseBatterystatsChargedStream(r)
+		return err
+	}
+	var err error
+	if e.batterystatsStreamFn != nil {
+		rc, openErr := e.batterystatsStreamFn(ctx)
+		if openErr != nil {
+			return nil, openErr
+		}
+		defer rc.Close()
+		err = guardianReadBounded(rc, parse)
+	} else {
+		err = e.execDumpsysStream(ctx, guardianPowerCmdTimeout, parse, "batterystats", "--charged")
+	}
+	if err != nil {
+		return nil, err
+	}
+	return parsed, nil
 }
 
 func (s *server) apiLocalAppsPower(w http.ResponseWriter, r *http.Request) {
@@ -3324,7 +3470,7 @@ func (s *server) apiLocalAppsPower(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	rows := e.buildConsolidatedPowerRows(parsed, includeSystem, globalBgMahAvail, globalBgMahReason)
+	rows := e.buildConsolidatedPowerRows(entry, includeSystem, globalBgMahAvail, globalBgMahReason)
 
 	sort.Slice(rows, func(i, j int) bool {
 		a, b := rows[i], rows[j]
@@ -3351,8 +3497,11 @@ func (s *server) apiLocalAppsPower(w http.ResponseWriter, r *http.Request) {
 				return a.TotalMah > b.TotalMah
 			}
 		case "wakelock_ms":
-			if a.WakelockPartialMs != b.WakelockPartialMs {
-				return a.WakelockPartialMs > b.WakelockPartialMs
+			if a.WakelockBgAvailable != b.WakelockBgAvailable {
+				return a.WakelockBgAvailable
+			}
+			if a.WakelockBgMs != b.WakelockBgMs {
+				return a.WakelockBgMs > b.WakelockBgMs
 			}
 		case "radio_ms":
 			if a.MobileRadioActiveMs != b.MobileRadioActiveMs {
@@ -3434,6 +3583,17 @@ func guardianEffectiveCPUTotalMs(a *guardianUIDPowerAccum) int64 {
 	return a.procCPUTotalMs
 }
 
+// 仅有总时长时无法归因到前后台。明确的前台零值也属于有效读数。
+func guardianEffectiveCPUFgMs(a *guardianUIDPowerAccum) (int64, bool) {
+	if a.hasUIDCPUFg {
+		return a.uidCPUFgMs, true
+	}
+	if a.hasProcCPUFg {
+		return a.procCPUFgMs, true
+	}
+	return 0, false
+}
+
 func guardianMergePowerAccum(dst, src *guardianUIDPowerAccum) {
 	if dst == nil || src == nil {
 		return
@@ -3460,6 +3620,7 @@ func guardianMergePowerAccum(dst, src *guardianUIDPowerAccum) {
 	}
 	dst.sumWakelockMs += src.sumWakelockMs
 	dst.wakelockBgMs += src.wakelockBgMs
+	dst.hasWakelockBg = dst.hasWakelockBg || src.hasWakelockBg
 	dst.wakelockCount += src.wakelockCount
 	for _, wl := range src.topWakelocks {
 		dst.topWakelocks = guardianPushTopWakelock(dst.topWakelocks, wl)
@@ -3475,17 +3636,8 @@ func guardianMergePowerAccum(dst, src *guardianUIDPowerAccum) {
 	}
 	dst.procCPUTotalMs += src.procCPUTotalMs
 	if dst.hasUIDCPUFg || src.hasUIDCPUFg {
-		var dfg, sfg int64
-		if dst.hasUIDCPUFg {
-			dfg = dst.uidCPUFgMs
-		} else if dst.hasProcCPUFg {
-			dfg = dst.procCPUFgMs
-		}
-		if src.hasUIDCPUFg {
-			sfg = src.uidCPUFgMs
-		} else if src.hasProcCPUFg {
-			sfg = src.procCPUFgMs
-		}
+		dfg, _ := guardianEffectiveCPUFgMs(dst)
+		sfg, _ := guardianEffectiveCPUFgMs(src)
 		dst.uidCPUFgMs = dfg + sfg
 		dst.hasUIDCPUFg = true
 	} else if src.hasProcCPUFg {
@@ -3502,21 +3654,22 @@ func guardianMergePowerAccum(dst, src *guardianUIDPowerAccum) {
 	dst.bgJobsCount += src.bgJobsCount
 }
 
-func (e *guardianHostEngine) lookupPkgUID(pkg string, userProfile int) (int, bool) {
+func (p *appPackageCatalog) lookupPkgUID(pkg string, userProfile int) (int, bool) {
 	if pkg == "" {
 		return 0, false
 	}
-	e.refreshPkgCatalogIfNeeded()
-	e.pkgMu.RLock()
-	baseU, ok := e.pkgToUID[pkg]
-	e.pkgMu.RUnlock()
+	if p == nil {
+		return 0, false
+	}
+	profile := userProfile
+	if !p.profiles[profile] {
+		profile = 0
+	}
+	u, ok := p.byName[appPackageKey{profile, pkg}]
 	if !ok {
 		return 0, false
 	}
-	if userProfile > 0 && baseU < 100000 {
-		return userProfile*100000 + baseU, true
-	}
-	return baseU, true
+	return userProfile*100000 + u%100000, true
 }
 
 func (e *guardianHostEngine) resolveMetaForExplicitPkg(pkg string, userProfile int) guardianAppMeta {
@@ -3561,37 +3714,15 @@ func (e *guardianHostEngine) resolveMetaForExplicitPkg(pkg string, userProfile i
 }
 
 func guardianBuildPowerRowFromAccum(uid int, meta guardianAppMeta, acc *guardianUIDPowerAccum, globalBgMahAvail bool, globalBgMahReason string) (LocalAppPowerRow, bool) {
-	wlMs := acc.sumWakelockMs
-	if acc.totalWakeLineMs > 0 {
-		wlMs = acc.totalWakeLineMs
+	wlMs := guardianEffectiveWakeMs(acc)
+	wlBgMs := min(acc.wakelockBgMs, wlMs)
+	cpuTotal := guardianEffectiveCPUTotalMs(acc)
+	cpuFg, hasFg := guardianEffectiveCPUFgMs(acc)
+	var cpuBg int64
+	if hasFg && cpuTotal >= cpuFg {
+		cpuBg = cpuTotal - cpuFg
 	}
-	wlBgMs := acc.wakelockBgMs
-	if wlBgMs > wlMs {
-		wlBgMs = wlMs
-	}
-
-	cpuTotal := acc.uidCPUTotalMs
-	if cpuTotal <= 0 {
-		cpuTotal = acc.procCPUTotalMs
-	}
-	var cpuFg, cpuBg int64
-	if acc.hasUIDCPUFg {
-		cpuFg = acc.uidCPUFgMs
-		if cpuTotal >= cpuFg {
-			cpuBg = cpuTotal - cpuFg
-		}
-	} else if acc.hasProcCPUFg {
-		cpuFg = acc.procCPUFgMs
-		if cpuTotal >= cpuFg {
-			cpuBg = cpuTotal - cpuFg
-		}
-	}
-
-	alarmsCnt := acc.apkWakeupsSum
-	if acc.alarmItemsSum > alarmsCnt {
-		alarmsCnt = acc.alarmItemsSum
-	}
-
+	alarmsCnt := max(acc.apkWakeupsSum, acc.alarmItemsSum)
 	if acc.totalMah <= 0 && acc.screenOffMah <= 0 && wlMs <= 0 &&
 		acc.radioActiveMs <= 0 && cpuTotal <= 0 && alarmsCnt <= 0 && acc.bgJobsMs <= 0 {
 		return LocalAppPowerRow{}, false
@@ -3622,6 +3753,8 @@ func guardianBuildPowerRowFromAccum(uid int, meta guardianAppMeta, acc *guardian
 	return LocalAppPowerRow{
 		UID:                    uid,
 		Package:                meta.Package,
+		Packages:               meta.Packages,
+		SharedUID:              len(meta.Packages) > 1,
 		AppName:                meta.AppName,
 		IsSystem:               meta.IsSystem,
 		TotalMah:               acc.totalMah,
@@ -3635,6 +3768,7 @@ func guardianBuildPowerRowFromAccum(uid int, meta guardianAppMeta, acc *guardian
 		BgComponentsMah:        acc.bgComponents,
 		WakelockPartialMs:      wlMs,
 		WakelockBgMs:           wlBgMs,
+		WakelockBgAvailable:    acc.hasWakelockBg,
 		WakelockCount:          acc.wakelockCount,
 		TopWakelocks:           topWL,
 		MobileRadioActiveMs:    acc.radioActiveMs,
@@ -3652,11 +3786,12 @@ func guardianBuildPowerRowFromAccum(uid int, meta guardianAppMeta, acc *guardian
 }
 
 func (e *guardianHostEngine) buildConsolidatedPowerRows(
-	parsed *guardianParsedBatteryStats,
+	entry *guardianPowerCacheEntry,
 	includeSystem bool,
 	globalBgMahAvail bool,
 	globalBgMahReason string,
 ) []LocalAppPowerRow {
+	parsed := entry.parsed
 	if parsed == nil || len(parsed.ByUID) == 0 {
 		return []LocalAppPowerRow{}
 	}
@@ -3699,7 +3834,7 @@ func (e *guardianHostEngine) buildConsolidatedPowerRows(
 		}
 		if appID >= 90000 {
 			if acc.procHostPkg != "" {
-				if hostUID, ok := e.lookupPkgUID(acc.procHostPkg, userProfile); ok {
+				if hostUID, ok := entry.owners.lookupPkgUID(acc.procHostPkg, userProfile); ok {
 					addToUID(hostUID, acc)
 				} else {
 					pk := pkgProfileKey{pkg: acc.procHostPkg, profile: userProfile}
@@ -3723,33 +3858,26 @@ func (e *guardianHostEngine) buildConsolidatedPowerRows(
 	}
 
 	rows := make([]LocalAppPowerRow, 0, len(mergedByUID)+len(unmappedPkgAcc)+1)
-	for uid, acc := range mergedByUID {
-		meta := e.resolveAppMeta(uid)
+	appendRow := func(uid int, meta guardianAppMeta, acc *guardianUIDPowerAccum) {
 		if !includeSystem && meta.IsSystem {
-			continue
+			return
 		}
 		if row, ok := guardianBuildPowerRowFromAccum(uid, meta, acc, globalBgMahAvail, globalBgMahReason); ok {
 			rows = append(rows, row)
 		}
 	}
+	for uid, acc := range mergedByUID {
+		appendRow(uid, e.resolveAppMetaFrom(uid, entry.owners), acc)
+	}
 	for pk, acc := range unmappedPkgAcc {
-		meta := e.resolveMetaForExplicitPkg(pk.pkg, pk.profile)
-		if !includeSystem && meta.IsSystem {
-			continue
-		}
-		if row, ok := guardianBuildPowerRowFromAccum(unmappedPkgUID[pk], meta, acc, globalBgMahAvail, globalBgMahReason); ok {
-			rows = append(rows, row)
-		}
+		appendRow(unmappedPkgUID[pk], e.resolveMetaForExplicitPkg(pk.pkg, pk.profile), acc)
 	}
 	if includeSystem && orphanIsolatedAcc != nil {
-		isoMeta := guardianAppMeta{
+		appendRow(99000, guardianAppMeta{
 			Package:  "isolated:summary",
 			AppName:  "系统隔离沙盒汇总",
 			IsSystem: true,
-		}
-		if row, ok := guardianBuildPowerRowFromAccum(99000, isoMeta, orphanIsolatedAcc, globalBgMahAvail, globalBgMahReason); ok {
-			rows = append(rows, row)
-		}
+		}, orphanIsolatedAcc)
 	}
 	return rows
 }
@@ -3765,23 +3893,25 @@ type LocalAppPrivacySummary struct {
 }
 
 type LocalAppPrivacyFinding struct {
-	RiskType   string `json:"risk_type"`
-	Severity   string `json:"severity"`
-	UID        int    `json:"uid"`
-	Package    string `json:"package"`
-	AppName    string `json:"app_name"`
-	IsSystem   bool   `json:"is_system"`
-	AppState   string `json:"app_state"`
-	Proto      string `json:"proto"`
-	RemoteIP   string `json:"remote_ip"`
-	RemotePort int    `json:"remote_port"`
-	Domain     string `json:"domain,omitempty"`
-	OwnerOrg   string `json:"owner_org,omitempty"`
-	SDKName    string `json:"sdk_name,omitempty"`
-	UpBytes    uint64 `json:"up_bytes,omitempty"`
-	DownBytes  uint64 `json:"down_bytes,omitempty"`
-	UpBps      int64  `json:"up_bps,omitempty"`
-	Detail     string `json:"detail"`
+	Packages   []string `json:"packages,omitempty"`
+	SharedUID  bool     `json:"shared_uid"`
+	RiskType   string   `json:"risk_type"`
+	Severity   string   `json:"severity"`
+	UID        int      `json:"uid"`
+	Package    string   `json:"package"`
+	AppName    string   `json:"app_name"`
+	IsSystem   bool     `json:"is_system"`
+	AppState   string   `json:"app_state"`
+	Proto      string   `json:"proto"`
+	RemoteIP   string   `json:"remote_ip"`
+	RemotePort int      `json:"remote_port"`
+	Domain     string   `json:"domain,omitempty"`
+	OwnerOrg   string   `json:"owner_org,omitempty"`
+	SDKName    string   `json:"sdk_name,omitempty"`
+	UpBytes    uint64   `json:"up_bytes,omitempty"`
+	DownBytes  uint64   `json:"down_bytes,omitempty"`
+	UpBps      int64    `json:"up_bps,omitempty"`
+	Detail     string   `json:"detail"`
 }
 
 // 护航页开关反映用户选择。亮屏模式熄屏时会暂时撤下运行标记，不能据此显示已关闭。
@@ -3831,22 +3961,10 @@ func (s *server) guardianReadSelfCaptureStatus() (enabled bool, mode string) {
 	return false, "off"
 }
 
-func (e *guardianHostEngine) snapshotForegroundUIDsReadonly() (fgUIDs map[int]bool, liveRates map[int]guardianUIDRate, known bool) {
-	e.trafficMu.Lock()
-	if e.bpfSampler != nil && e.latestBPFSnap != nil && e.latestBPFSnap.HasCounterSetMap {
-		fgCopy := make(map[int]bool, len(e.latestBPFSnap.ForegroundUIDs))
-		for k, v := range e.latestBPFSnap.ForegroundUIDs {
-			fgCopy[k] = v
-		}
-		rCopy := make(map[int]guardianUIDRate, len(e.liveRates))
-		for k, v := range e.liveRates {
-			rCopy[k] = v
-		}
-		e.trafficMu.Unlock()
-		return fgCopy, rCopy, true
+func (e *guardianHostEngine) snapshotForegroundUIDsReadonly(frame guardianTrafficFrame) (fgUIDs map[int]bool, liveRates map[int]guardianUIDRate, known bool) {
+	if frame.snap != nil && frame.snap.HasCounterSetMap {
+		return frame.snap.ForegroundUIDs, frame.rates, true
 	}
-	e.trafficMu.Unlock()
-
 	if e.fgUIDsFallbackFn != nil {
 		fg, ok := e.fgUIDsFallbackFn()
 		return fg, nil, ok
@@ -3855,36 +3973,46 @@ func (e *guardianHostEngine) snapshotForegroundUIDsReadonly() (fgUIDs map[int]bo
 	return fg, nil, ok
 }
 
-func (s *server) apiLocalAppsPrivacyAudit(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		w.Header().Set("Allow", "GET")
-		http.Error(w, "GET only", http.StatusMethodNotAllowed)
+// 同一应用的同类记录按远端去重。保留首次出现的数据，不合并不同本地端口的字节数。
+type guardianFindingKey struct {
+	kind, proto, ip string
+	uid, port       int
+}
+
+type guardianPrivacyReport struct {
+	summary   LocalAppPrivacySummary
+	findings  []LocalAppPrivacyFinding
+	seen      map[guardianFindingKey]bool
+	riskyUIDs map[int]bool
+}
+
+func (r *guardianPrivacyReport) add(f LocalAppPrivacyFinding, kind, detail string) {
+	key := guardianFindingKey{kind, f.Proto, f.RemoteIP, f.UID, f.RemotePort}
+	if r.seen[key] {
 		return
 	}
-
-	e := s.guardianEngine()
-	e.privacyHits.Add(1)
-	now := e.now()
-	includeSystem := r.URL.Query().Get("include_system") == "1" ||
-		strings.EqualFold(r.URL.Query().Get("include_system"), "true")
-
-	selfEnabled, selfMode := s.guardianReadSelfCaptureStatus()
-
-	sockets, readable := guardianScanProcSocketsDir(e.effectiveProcNetDir())
-	if !readable {
-		writeJSON(w, http.StatusOK, map[string]any{
-			"ok":                   true,
-			"available":            false,
-			"reason_code":          "proc_net_unreadable",
-			"generated_at":         now.Unix(),
-			"self_capture_enabled": selfEnabled,
-			"self_capture_mode":    selfMode,
-			"summary":              LocalAppPrivacySummary{},
-			"findings":             []LocalAppPrivacyFinding{},
-		})
-		return
+	r.seen[key] = true
+	r.riskyUIDs[f.UID] = true
+	f.RiskType, f.Detail = kind, detail
+	switch kind {
+	case "http_cleartext":
+		f.Severity = "high"
+		r.summary.CleartextHTTPConns++
+	case "dns_direct":
+		f.Severity = "high"
+		r.summary.DirectDNSConns++
+	case "tracker_sdk":
+		f.Severity = "medium"
+		r.summary.TrackerSDKConns++
+	case "bg_silent_uplink":
+		f.Severity = "medium"
+		r.summary.BgActiveConns++
 	}
+	r.findings = append(r.findings, f)
+}
 
+// 同一连接可出现多种记录。只有追踪项显示 SDK 名称，只有后台项可用 UID 速率补值。
+func (s *server) guardianPrivacyFindings(e *guardianHostEngine, sockets []guardianSocketEntry, includeSystem bool) (LocalAppPrivacySummary, []LocalAppPrivacyFinding) {
 	ctSnap := conntrackSnapshot()
 	type ctFlowStat struct {
 		upBytes   uint64
@@ -3912,225 +4040,142 @@ func (s *server) apiLocalAppsPrivacyAudit(w http.ResponseWriter, r *http.Request
 
 	names := s.loadIPNames()
 	apps := s.loadIPApps()
-	fgUIDs, liveRates, fgKnown := e.snapshotForegroundUIDsReadonly()
+	frame := e.trafficFrame()
+	fgUIDs, liveRates, fgKnown := e.snapshotForegroundUIDsReadonly(frame)
 
-	var summary LocalAppPrivacySummary
-	findings := make([]LocalAppPrivacyFinding, 0, 32)
-	riskyUIDs := make(map[int]bool, 16)
-	dedupFinding := make(map[string]bool, 64)
-
-	emitFinding := func(f LocalAppPrivacyFinding) {
-		dk := f.RiskType + "|" + strconv.Itoa(f.UID) + "|" + f.Proto + "|" + f.RemoteIP + ":" + strconv.Itoa(f.RemotePort)
-		if dedupFinding[dk] {
-			return
-		}
-		dedupFinding[dk] = true
-		findings = append(findings, f)
-		riskyUIDs[f.UID] = true
-		switch f.RiskType {
-		case "http_cleartext":
-			summary.CleartextHTTPConns++
-		case "dns_direct":
-			summary.DirectDNSConns++
-		case "tracker_sdk":
-			summary.TrackerSDKConns++
-		case "bg_silent_uplink":
-			summary.BgActiveConns++
-		}
+	report := guardianPrivacyReport{
+		findings:  make([]LocalAppPrivacyFinding, 0, 32),
+		riskyUIDs: make(map[int]bool, 16),
+		seen:      make(map[guardianFindingKey]bool, 64),
 	}
-
 	for _, sk := range sockets {
 		if !guardianIsNonLoopbackExternalIP(sk.RemoteIP) {
 			continue
 		}
-		meta := e.resolveAppMeta(sk.UID)
-
-		var domain, ipCat, ipAppLabel string
+		meta := e.resolveAppMetaFrom(sk.UID, frame.owners)
 		apps, names := dpiFlowEvidence(selfDPIClient, "", sk.RemoteIP, apps, names)
-		if n, ok := names[sk.RemoteIP]; ok {
-			domain = n.Name
-			ipCat = n.Category
-			ipAppLabel = n.AppName
-		}
-		if a, ok := apps[sk.RemoteIP]; ok {
-			if ipCat == "" {
-				ipCat = a.Category
-			}
-			if ipAppLabel == "" {
-				ipAppLabel = a.Name
-			}
-		}
+		name, app := names[sk.RemoteIP], apps[sk.RemoteIP]
+		domain := name.Name
 		var ownerName string
 		if org, ok := ipOwnerLookup(sk.RemoteIP); ok {
 			ownerName = org.Name
 		}
-
-		appState := "unknown"
-		if fgKnown {
-			if fgUIDs[sk.UID] {
-				appState = "foreground"
-			} else {
-				appState = "background"
-			}
-		}
-
 		flowSt, hasCT := ctBy5Tuple[sk.ctKey()]
 		if !hasCT {
 			peerKey := sk.Proto + "|" + strconv.Itoa(sk.LocalPort) + "|" + sk.RemoteIP + "|" + strconv.Itoa(sk.RemotePort)
-			flowSt, hasCT = ctByPeer[peerKey]
+			flowSt = ctByPeer[peerKey]
+		}
+		base := LocalAppPrivacyFinding{
+			UID: sk.UID, Package: meta.Package, Packages: meta.Packages,
+			SharedUID: len(meta.Packages) > 1, AppName: meta.AppName, IsSystem: meta.IsSystem,
+			AppState: "unknown", Proto: sk.Proto, RemoteIP: sk.RemoteIP, RemotePort: sk.RemotePort,
+			Domain: domain, OwnerOrg: ownerName,
+			UpBytes: flowSt.upBytes, DownBytes: flowSt.downBytes, UpBps: flowSt.upBps,
+		}
+		if fgKnown {
+			base.AppState = "background"
+			if fgUIDs[sk.UID] {
+				base.AppState = "foreground"
+			}
 		}
 
-		// 风险 1: http_cleartext — 明文 :80/:8080/:8000 公网 TCP 传输(豁免系统连通性探测)
+		showApp := includeSystem || !meta.IsSystem
 		if sk.Proto == "tcp" && (sk.RemotePort == 80 || sk.RemotePort == 8080 || sk.RemotePort == 8000) &&
-			guardianIsPublicRoutableIP(sk.RemoteIP) {
-			if !guardianIsSystemCaptivePortalProbe(sk.UID, domain) && (includeSystem || !meta.IsSystem) {
-				targetDesc := sk.RemoteIP
-				if domain != "" {
-					targetDesc = domain + " (" + sk.RemoteIP + ")"
-				}
-				emitFinding(LocalAppPrivacyFinding{
-					RiskType:   "http_cleartext",
-					Severity:   "high",
-					UID:        sk.UID,
-					Package:    meta.Package,
-					AppName:    meta.AppName,
-					IsSystem:   meta.IsSystem,
-					AppState:   appState,
-					Proto:      sk.Proto,
-					RemoteIP:   sk.RemoteIP,
-					RemotePort: sk.RemotePort,
-					Domain:     domain,
-					OwnerOrg:   ownerName,
-					UpBytes:    flowSt.upBytes,
-					DownBytes:  flowSt.downBytes,
-					UpBps:      flowSt.upBps,
-					Detail:     fmt.Sprintf("明文 HTTP 未加密传输至 %s:%d", targetDesc, sk.RemotePort),
-				})
+			guardianIsPublicRoutableIP(sk.RemoteIP) && !guardianIsSystemCaptivePortalProbe(sk.UID, domain) && showApp {
+			target := sk.RemoteIP
+			if domain != "" {
+				target = domain + " (" + sk.RemoteIP + ")"
 			}
+			report.add(base, "http_cleartext", fmt.Sprintf("明文 HTTP 未加密传输至 %s:%d", target, sk.RemotePort))
 		}
 
-		// 风险 2: dns_direct — 第三方应用(uid >= 10000)绕过系统 netd 直连外部 :53 明文 DNS (豁免代理 Fake-IP 虚拟 DNS)
+		// 直连 DNS 单独按系统 UID 和代理虚拟地址排除，不沿用系统应用显示选项。
 		if sk.RemotePort == 53 && !guardianIsSystemAppID(sk.UID) && !isBenchmarkOrFakeIP(sk.RemoteIP) {
-			emitFinding(LocalAppPrivacyFinding{
-				RiskType:   "dns_direct",
-				Severity:   "high",
-				UID:        sk.UID,
-				Package:    meta.Package,
-				AppName:    meta.AppName,
-				IsSystem:   meta.IsSystem,
-				AppState:   appState,
-				Proto:      sk.Proto,
-				RemoteIP:   sk.RemoteIP,
-				RemotePort: sk.RemotePort,
-				Domain:     domain,
-				OwnerOrg:   ownerName,
-				UpBytes:    flowSt.upBytes,
-				DownBytes:  flowSt.downBytes,
-				UpBps:      flowSt.upBps,
-				Detail:     fmt.Sprintf("绕过系统 netd DNS 代理直连外部明文 DNS %s:53", sk.RemoteIP),
-			})
+			report.add(base, "dns_direct", fmt.Sprintf("绕过系统 netd DNS 代理直连外部明文 DNS %s:53", sk.RemoteIP))
+		}
+		if !showApp {
+			continue
 		}
 
-		// 风险 3: tracker_sdk — 连接已知广告 / 行为分析 / 第三方遥测 SDK 域名
-		if includeSystem || !meta.IsSystem {
-			var sdkName string
-			if tr, matched := e.matchTrackerDomain(domain); matched {
-				sdkName = tr.SDKName
-			} else if guardianIsTrackerCategory(ipCat) && ipAppLabel != "" {
-				sdkName = ipAppLabel
-			}
-			if sdkName != "" {
-				emitFinding(LocalAppPrivacyFinding{
-					RiskType:   "tracker_sdk",
-					Severity:   "medium",
-					UID:        sk.UID,
-					Package:    meta.Package,
-					AppName:    meta.AppName,
-					IsSystem:   meta.IsSystem,
-					AppState:   appState,
-					Proto:      sk.Proto,
-					RemoteIP:   sk.RemoteIP,
-					RemotePort: sk.RemotePort,
-					Domain:     domain,
-					OwnerOrg:   ownerName,
-					SDKName:    sdkName,
-					UpBytes:    flowSt.upBytes,
-					DownBytes:  flowSt.downBytes,
-					UpBps:      flowSt.upBps,
-					Detail:     fmt.Sprintf("连接第三方追踪/广告 SDK [%s] (%s)", sdkName, domain),
-				})
-			}
+		var sdkName string
+		if tr, matched := e.matchTrackerDomain(domain); matched {
+			sdkName = tr.SDKName
+		} else if guardianIsTrackerCategory(cmp.Or(name.Category, app.Category)) {
+			sdkName = cmp.Or(name.AppName, app.Name)
+		}
+		if sdkName != "" {
+			tracker := base
+			tracker.SDKName = sdkName
+			report.add(tracker, "tracker_sdk", fmt.Sprintf("连接第三方追踪/广告 SDK [%s] (%s)", sdkName, domain))
 		}
 
-		// 风险 4: bg_silent_uplink — 当前处于后台态且持续活跃外发数据的公网连接
-		if appState == "background" && guardianIsPublicRoutableIP(sk.RemoteIP) && (includeSystem || !meta.IsSystem) {
-			uidRate := liveRates[sk.UID]
-			activeUplink := flowSt.upBps > 0 || flowSt.upBytes >= 4096 || sk.TxQueue > 0 || uidRate.txBps >= 512
-			if activeUplink {
-				effUpBps := flowSt.upBps
-				if effUpBps <= 0 && uidRate.txBps > 0 {
-					effUpBps = uidRate.txBps
-				}
-				target := sk.RemoteIP
-				if domain != "" {
-					target = domain
-				} else if ownerName != "" {
-					target = sk.RemoteIP + " [" + ownerName + "]"
-				}
-				emitFinding(LocalAppPrivacyFinding{
-					RiskType:   "bg_silent_uplink",
-					Severity:   "medium",
-					UID:        sk.UID,
-					Package:    meta.Package,
-					AppName:    meta.AppName,
-					IsSystem:   meta.IsSystem,
-					AppState:   appState,
-					Proto:      sk.Proto,
-					RemoteIP:   sk.RemoteIP,
-					RemotePort: sk.RemotePort,
-					Domain:     domain,
-					OwnerOrg:   ownerName,
-					UpBytes:    flowSt.upBytes,
-					DownBytes:  flowSt.downBytes,
-					UpBps:      effUpBps,
-					Detail:     fmt.Sprintf("应用处于后台静默状态持续向 %s:%d 外发数据", target, sk.RemotePort),
-				})
+		if base.AppState != "background" || !guardianIsPublicRoutableIP(sk.RemoteIP) {
+			continue
+		}
+		uidRate := liveRates[sk.UID]
+		if flowSt.upBps > 0 || flowSt.upBytes >= 4096 || sk.TxQueue > 0 || uidRate.txBps >= 512 {
+			uplink := base
+			if uplink.UpBps <= 0 && uidRate.txBps > 0 {
+				uplink.UpBps = uidRate.txBps
 			}
+			target := sk.RemoteIP
+			if domain != "" {
+				target = domain
+			} else if ownerName != "" {
+				target = sk.RemoteIP + " [" + ownerName + "]"
+			}
+			report.add(uplink, "bg_silent_uplink", fmt.Sprintf("应用处于后台静默状态持续向 %s:%d 外发数据", target, sk.RemotePort))
 		}
 	}
 
-	severityRank := func(s string) int {
-		switch s {
-		case "high":
-			return 3
-		case "medium":
-			return 2
-		default:
-			return 1
+	// 报表只有 high 和 medium 两档。相同严重度按上行字节降序，再按 UID 升序。
+	sort.Slice(report.findings, func(i, j int) bool {
+		a, b := &report.findings[i], &report.findings[j]
+		if a.Severity != b.Severity {
+			return a.Severity == "high"
 		}
-	}
-	sort.Slice(findings, func(i, j int) bool {
-		ri, rj := severityRank(findings[i].Severity), severityRank(findings[j].Severity)
-		if ri != rj {
-			return ri > rj
+		if a.UpBytes != b.UpBytes {
+			return a.UpBytes > b.UpBytes
 		}
-		if findings[i].UpBytes != findings[j].UpBytes {
-			return findings[i].UpBytes > findings[j].UpBytes
-		}
-		return findings[i].UID < findings[j].UID
+		return a.UID < b.UID
 	})
+	report.summary.RiskyAppsCount = len(report.riskyUIDs)
+	return report.summary, report.findings
+}
 
-	summary.RiskyAppsCount = len(riskyUIDs)
-	e.lastPrivacyRisky.Store(int64(summary.RiskyAppsCount))
-	e.privacyCachedFlag.Store(true)
+func (s *server) apiLocalAppsPrivacyAudit(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET")
+		http.Error(w, "GET only", http.StatusMethodNotAllowed)
+		return
+	}
 
-	writeJSON(w, http.StatusOK, map[string]any{
+	e := s.guardianEngine()
+	e.privacyHits.Add(1)
+	now := e.now()
+	include := r.URL.Query().Get("include_system")
+	includeSystem := include == "1" || strings.EqualFold(include, "true")
+	selfEnabled, selfMode := s.guardianReadSelfCaptureStatus()
+
+	sockets, readable := guardianScanProcSocketsDir(e.effectiveProcNetDir())
+	var summary LocalAppPrivacySummary
+	findings := []LocalAppPrivacyFinding{}
+	if readable {
+		summary, findings = s.guardianPrivacyFindings(e, sockets, includeSystem)
+		e.lastPrivacyRisky.Store(int64(summary.RiskyAppsCount))
+		e.privacyCachedFlag.Store(true)
+	}
+	resp := map[string]any{
 		"ok":                   true,
-		"available":            true,
+		"available":            readable,
 		"generated_at":         now.Unix(),
 		"self_capture_enabled": selfEnabled,
 		"self_capture_mode":    selfMode,
 		"summary":              summary,
 		"findings":             findings,
-	})
+	}
+	if !readable {
+		resp["reason_code"] = "proc_net_unreadable"
+	}
+	writeJSON(w, http.StatusOK, resp)
 }

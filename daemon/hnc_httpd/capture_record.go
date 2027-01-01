@@ -1,100 +1,116 @@
-// capture_record.go — v5.29 T4: 流量录制的 httpd 侧(写开关文件 + 状态转出)。
-//
-// dpid 的录制循环(capture/recorder.go)只认文件:
-//
-//	run/capture_record.request  内容 = 分钟数(1~30)→ 开始录
-//	run/capture_record.stop     存在 → 停止并搬运到 exports/
-//	run/capture_rec/status.json 录制中状态(前端显示「录制中/剩余/大小」)
-//
-// action:
-//
-//	capture_record {minutes}  → 写 request(参数校验), 返回状态
-//	capture_record_stop       → 写 stop, 返回状态
-//
-// /api/health 的 capture_rec 段 = status.json 转出(录制结束自动消失)。
+// capture_record.go 只发布命令。录制资格、起止和最终保存结果由持锁的 dpid 确认。
 package main
 
 import (
 	"encoding/json"
-	"fmt"
+	"errors"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
+
+	"hnc.io/dpid/recordctl"
+	"hnc.io/dpid/runfs"
 )
 
-// scCaptureRecordItem 状态文件的内存形态(缺字段 = 没在录)。
-func captureRecordStatus(hncDir string) map[string]interface{} {
-	b, err := os.ReadFile(filepath.Join(hncDir, "run", "capture_rec", "status.json"))
+func captureRecordStatus(hncDir string) map[string]any {
+	c, err := recordctl.Lock(filepath.Join(hncDir, "run"))
 	if err != nil {
 		return nil
 	}
-	var m map[string]interface{}
-	if json.Unmarshal(b, &m) != nil {
+	defer c.Close()
+	st, err := c.View()
+	if err != nil {
 		return nil
 	}
-	return m
+	return st
 }
 
-// actionCaptureRecord POST /api/action capture_record {minutes}。
+func captureReply(st map[string]any, err error) actionResp {
+	if err != nil {
+		return actionResp{Error: "录制命令未确认", Detail: err.Error()}
+	}
+	b, _ := json.Marshal(st)
+	return actionResp{OK: true, Detail: string(b)}
+}
+
 func actionCaptureRecord(s *server, p map[string]string) actionResp {
 	if s == nil || strings.TrimSpace(s.hncDir) == "" {
-		return actionResp{OK: false, Error: "server uninitialized", Detail: "missing hncDir"}
+		return actionResp{Error: "server uninitialized", Detail: "missing hncDir"}
 	}
-	minutes := 10
-	if v, ok := p["minutes"]; ok && v != "" {
+	minutes := recordctl.DefaultMinutes
+	if v := p["minutes"]; v != "" {
 		n, err := strconv.Atoi(v)
-		if err != nil || n < 1 || n > 30 {
-			return actionResp{OK: false, Error: "bad params", Detail: "minutes 需为 1~30"}
+		if err != nil || n < 1 || n > recordctl.MaxMinutes {
+			return actionResp{Error: "bad params", Detail: "minutes 需为 1~30"}
 		}
 		minutes = n
 	}
-	stop := filepath.Join(s.hncDir, "run", "capture_record.stop")
-	_ = os.Remove(stop)
-	req := filepath.Join(s.hncDir, "run", "capture_record.request")
-	if err := os.WriteFile(req, []byte(fmt.Sprintf("%d\n", minutes)), 0o644); err != nil {
-		return actionResp{OK: false, Error: "write failed", Detail: err.Error()}
+	c, err := recordctl.Lock(filepath.Join(s.hncDir, "run"))
+	if err != nil {
+		return captureReply(nil, err)
 	}
-	s.markBlackboxCaptureMinutes(minutes)
-	st := captureRecordStatus(s.hncDir)
-	if st == nil {
-		st = map[string]interface{}{"requested": true, "minutes": minutes}
+	defer c.Close()
+	st, err := c.View()
+	if err != nil {
+		return captureReply(nil, err)
+	}
+	// 重复提交返回原会话的时长和进度，不能改写请求或撤销已有停止命令。
+	if st["recording"] != true && st["requested"] != true && st["stopping"] != true {
+		// 新请求写成后才移除撤销标记，避免提交失败时重新显示上次的保存结果。
+		if err := runfs.WriteAtomic(c.Request, []byte(strconv.Itoa(minutes)+"\n"), 0600, false); err != nil {
+			return captureReply(nil, err)
+		}
+		if err := recordctl.Remove(c.Stop); err != nil {
+			return captureReply(nil, errors.Join(err, recordctl.Remove(c.Request)))
+		}
+		s.markBlackboxCaptureMinutes(minutes)
+		st = map[string]any{"recording": false, "state": "queued", "minutes": minutes}
 	}
 	st["requested"] = true
-	st["minutes"] = minutes
-	st["privacy"] = "录制内容包含连接设备访问的域名, 只存本机、请勿随意分享"
-	b, _ := json.Marshal(st)
-	return actionResp{OK: true, Detail: string(b)}
+	st["privacy"] = "录制可能包含热点设备和已开启本机采集的手机访问的域名，只存本机，请勿随意分享"
+	return captureReply(st, nil)
 }
 
-// actionCaptureRecordStop POST /api/action capture_record_stop。
 func actionCaptureRecordStop(s *server) actionResp {
 	if s == nil || strings.TrimSpace(s.hncDir) == "" {
-		return actionResp{OK: false, Error: "server uninitialized", Detail: "missing hncDir"}
+		return actionResp{Error: "server uninitialized", Detail: "missing hncDir"}
+	}
+	c, err := recordctl.Lock(filepath.Join(s.hncDir, "run"))
+	if err != nil {
+		return captureReply(nil, err)
+	}
+	defer c.Close()
+	st, err := c.ReadStatus()
+	// 回执暂时不可读时也要请求停止，不能擅自宣称已取消。先通知活动会话，再撤回队列。
+	if err != nil || st["recording"] == true || recordctl.Present(c.Claimed) {
+		if err := runfs.WriteAtomic(c.Stop, []byte("1\n"), 0600, false); err != nil {
+			return captureReply(nil, err)
+		}
+		if err := recordctl.Remove(c.Request); err != nil {
+			return captureReply(nil, err)
+		}
+		if st["recording"] != true {
+			st = map[string]any{"recording": false}
+		}
+		st["stopping"], st["state"] = true, "stopping"
+	} else {
+		// 与 dpid 的原子领取互斥。重复撤销与健康查询都不能读到上一次保存回执。
+		if recordctl.Present(c.Request) {
+			if err := os.Rename(c.Request, c.Stop); err != nil {
+				return captureReply(nil, err)
+			}
+		}
+		if recordctl.Present(c.Stop) {
+			st = map[string]any{"recording": false, "state": "cancelled", "cancelled": true}
+		} else if st == nil {
+			st = map[string]any{"recording": false, "state": "idle"}
+		}
 	}
 	s.clearBlackboxCapture()
-	// 请求还没被 dpid 取走 → 直接撤回请求; 否则写 stop(dpid 空闲时会清掉
-	// 没人认领的 stop, 免得它把下一次录制直接取消)
-	req := filepath.Join(s.hncDir, "run", "capture_record.request")
-	if err := os.Remove(req); err == nil {
-		b, _ := json.Marshal(map[string]interface{}{"recording": false, "cancelled": true})
-		return actionResp{OK: true, Detail: string(b)}
-	}
-	stop := filepath.Join(s.hncDir, "run", "capture_record.stop")
-	if err := os.WriteFile(stop, []byte("1\n"), 0o644); err != nil {
-		return actionResp{OK: false, Error: "write failed", Detail: err.Error()}
-	}
-	st := captureRecordStatus(s.hncDir)
-	if st == nil {
-		st = map[string]interface{}{}
-	}
-	st["stopping"] = true
-	b, _ := json.Marshal(st)
-	return actionResp{OK: true, Detail: string(b)}
+	return captureReply(st, nil)
 }
 
-// actionCaptureRecordDispatch 两个录制 action 的分发(dispatchSelfcheckAction 调)。
 func actionCaptureRecordDispatch(s *server, action string, p map[string]string) (actionResp, bool) {
 	switch action {
 	case "capture_record":
@@ -105,8 +121,4 @@ func actionCaptureRecordDispatch(s *server, action string, p map[string]string) 
 	return actionResp{}, false
 }
 
-// isCaptureRecPcap v5.29 T4: 录制文件名(rec-YYYYMMDD-HHMMSS.pcap)。
-func isCaptureRecPcap(n string) bool {
-	ok, _ := regexp.MatchString(`^rec-\d{8}-\d{6}\.pcap$`, n)
-	return ok
-}
+func isCaptureRecPcap(n string) bool { return recordctl.IsPcap(n) }

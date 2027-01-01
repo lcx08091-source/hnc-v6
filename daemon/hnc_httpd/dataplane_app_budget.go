@@ -85,7 +85,7 @@ func planHTBAppBudget(dir string, fd, idx int, classes map[string]HTBClassStat, 
 	return plan, nil
 }
 
-func appGroupChanges(idx, mid int, p HTBClassStat, group []HTBClassStat, limited bool, tick float64) ([]htbBudgetUpdate, error) {
+func appGroupChanges(idx, mid int, p HTBClassStat, group []HTBClassStat, limited bool, tick float64, ratios ...QoSDynamicRatios) ([]htbBudgetUpdate, error) {
 	var ceilings []uint64
 	var tiers [3]uint64
 	var def bool
@@ -113,13 +113,15 @@ func appGroupChanges(idx, mid int, p HTBClassStat, group []HTBClassStat, limited
 	if err != nil {
 		return nil, err
 	}
-	// 预算未变时保留动态优先级，避免重复调速覆盖正在执行的比例。
-	if !def && (tiers[0]+tiers[1]+tiers[2] != rest || min(tiers[0], tiers[1], tiers[2]) < appTierMinimum) {
-		// 按当前权重同比例缩放，保留动态优先级。共享时的极小权重已经
-		// 被字节舍入，无法反推原比例，恢复独立预算时以平稳档起步。
-		if total := tiers[0] + tiers[1] + tiers[2]; total >= 1000 {
+	// 原生恢复以本代目标直接分配剩余预算，避免先按总额取整后再缩放带来的偏差。
+	// 仅重调父级限速且没有目标配比时，保留已核实的动态权重。
+	if !def && (len(ratios) > 0 || tiers[0]+tiers[1]+tiers[2] != rest || min(tiers[0], tiers[1], tiers[2]) < appTierMinimum) {
+		switch total := tiers[0] + tiers[1] + tiers[2]; {
+		case len(ratios) > 0:
+			tiers, err = appTierBudget(rest, ratios[0])
+		case total >= 1000:
 			tiers, err = appTierShares(rest, tiers[0], tiers[1], total)
-		} else {
+		default:
 			tiers, err = appTierBudget(rest, QoSDynamicRatios{})
 		}
 		if err != nil {
@@ -155,7 +157,7 @@ func appGroupChanges(idx, mid int, p HTBClassStat, group []HTBClassStat, limited
 
 // 根据内核实际设备保底计算子类的令牌桶。恢复批次中父类只作为提示，
 // 因为设备创建和上限核验已在相同 TC 锁下完成。
-func appRestoreBudget(idx, mid int, parent uint32, classes map[string]HTBClassStat, batch [][]byte) (map[uint32]HTBClassStat, error) {
+func appRestoreBudget(idx, mid int, parent uint32, classes map[string]HTBClassStat, batch [][]byte, ratios ...QoSDynamicRatios) (map[uint32]HTBClassStat, error) {
 	p := classes[formatTCHandle(parent)]
 	if p.HandleRaw != parent || p.ParentRaw != rtnlHtbRootCls {
 		return nil, errors.New("未找到应用父类")
@@ -194,7 +196,7 @@ func appRestoreBudget(idx, mid int, parent uint32, classes map[string]HTBClassSt
 		group = append(group, c)
 	}
 	tick := readPschedTickInUsec()
-	changes, err := appGroupChanges(idx, mid, p, group, limited, tick)
+	changes, err := appGroupChanges(idx, mid, p, group, limited, tick, ratios...)
 	if err != nil {
 		return nil, err
 	}

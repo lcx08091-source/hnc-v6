@@ -27,6 +27,8 @@ type DeviceEvent struct {
 	Joined   map[string]bool
 	Left     bool
 	Baseline bool
+	// 启动快照中尚未完成登记的设备。由看门狗维护，扫描成功后移除。
+	Startup map[string]bool
 }
 
 // ScanDevices records unknown clients and emits at most once per category.
@@ -42,8 +44,15 @@ func ScanDevices(cfg Config, change DeviceEvent) (int, error) {
 
 func (event DeviceEvent) scan(cfg Config, uc AlertConfig) (int, error) {
 	recorded, err := recordUnknown(cfg, uc, event.Devices)
+	count := len(recorded)
+	for mac := range event.Startup {
+		delete(recorded, mac)
+		if d, ok := event.Devices[mac]; ok && err == nil && uc.Enabled && uc.UnknownDevice.Enabled && d.Status != "blocked" {
+			delete(event.Startup, mac)
+		}
+	}
 	if event.Baseline {
-		return len(recorded), err
+		return count, err
 	}
 
 	// Preserve the existing quiet hours for unknown-device alerts. If every
@@ -63,7 +72,7 @@ func (event DeviceEvent) scan(cfg Config, uc AlertConfig) (int, error) {
 	if event.Left {
 		cfg.emit("offline")
 	}
-	return len(recorded), err
+	return count, err
 }
 
 func (event DeviceEvent) onlyUnknown(recorded map[string]bool) bool {

@@ -12,6 +12,12 @@
 #   1 = some failed
 #   2 = test framework error
 
+# 宿主上的构建工具可能只在 CI 的原始 PATH 可见。仅给 WebUI 检查留出绝对路径。
+if [ ! -x /system/bin/sh ]; then
+    _hnc_go=$(command -v go 2>/dev/null)
+    _hnc_node=$(command -v node 2>/dev/null)
+fi
+
 # 强制干净 PATH(防止 user app 干扰; 保留 Android 沙箱 $PREFIX/bin 在 /system/bin 之前)
 export PATH="${PREFIX:+$PREFIX/bin:}/system/bin:/system/xbin:/vendor/bin:/usr/local/bin:/usr/bin:/bin"
 
@@ -62,6 +68,11 @@ else
     exit 2
 fi
 
+if [ -z "$TEST_FILES" ]; then
+    echo "ERROR: filter '$FILTER' matches no test scripts" >&2
+    exit 2
+fi
+
 # 独立 PID 空间可能分到相同进程号，且仍共享临时文件系统。
 # 复用 ./test/lib.sh 选好的可写父目录，计数和用例文件一并按运行隔离。
 _hnc_suite_dir=$(mktemp -d "${HNC_TEST_DIR%/*}/hnc.XXXXXX") || {
@@ -79,45 +90,59 @@ for test_file in $TEST_FILES; do
     # 在 subshell 里跑,避免测试文件污染主 shell
     # 但 TEST_PASS / TEST_FAIL 等计数需要持久化 → 用临时文件传递
     counter_file="$_hnc_suite_dir/counters"
-    rm -f "$counter_file"
+    rm -f "$counter_file" "$counter_file.failed"
     (
         . "$HNC_REPO_ROOT/test/lib.sh"
         # rc30.12.14: 给测试一个可靠的当前测试文件路径.
         # 老逻辑下测试用 "$(dirname $0)/../.." 推 ROOT, 但 source 上下文 $0 是 runner,
         # 导致推出 /tmp/.. 这种错误根. 现在 export HNC_TEST_FILE 让测试优先用它.
         export HNC_TEST_FILE="$test_file"
+        _hnc_save_counts() {
+            # 频繁截断文件很慢。追加计数快照，失败原因只在发生时写一次。
+            printf '%s %s %s %s\n' "$TEST_TOTAL" "$TEST_PASS" "$TEST_FAIL" "$TEST_SKIP" >> "$counter_file" || exit 2
+            if [ "$#" -gt 0 ]; then
+                printf '%s' "$1" >> "$counter_file.failed" || exit 2
+            fi
+        }
+        # 点命令放在最后，保留脚本的退出码和 set -e 行为。
         . "$test_file"
-        # 写出计数到临时文件
-        echo "$TEST_TOTAL $TEST_PASS $TEST_FAIL $TEST_SKIP" > "$counter_file"
-        echo "$TEST_FAILED_NAMES" >> "$counter_file"
     )
     file_rc=$?
-    # v5.12: 独立风格的测试(不用 test_start, 失败时直接 exit 1)会在写计数文件前
-    # 退出子 shell —— 此前它们的成败都不计入总数, 失败了也显示 ALL PASS。
-    # 没有计数文件时按"整个文件 = 1 个用例"记账, 以退出码判定。
-    if [ ! -f "$counter_file" ]; then
-        TEST_TOTAL=$((TEST_TOTAL + 1))
-        if [ "$file_rc" -eq 0 ]; then
-            TEST_PASS=$((TEST_PASS + 1))
-        else
-            TEST_FAIL=$((TEST_FAIL + 1))
-            TEST_FAILED_NAMES="$TEST_FAILED_NAMES
-  - $rel_path: 独立测试退出码 $file_rc"
-        fi
-    fi
+    ftotal=0 fpass=0 ffail=0 fskip=0
     if [ -f "$counter_file" ]; then
-        read -r ftotal fpass ffail fskip < "$counter_file"
-        TEST_TOTAL=$((TEST_TOTAL + ftotal))
-        TEST_PASS=$((TEST_PASS + fpass))
-        TEST_FAIL=$((TEST_FAIL + ffail))
-        TEST_SKIP=$((TEST_SKIP + fskip))
-        # 失败名字(从第二行起)
-        failed=$(tail -n +2 "$counter_file")
-        if [ -n "$failed" ]; then
+        while read -r _total _passed _failed _skipped; do
+            ftotal=$_total fpass=$_passed ffail=$_failed fskip=$_skipped
+        done < "$counter_file" || exit 2
+        if [ "$ffail" -gt 0 ]; then
+            failed=$(cat "$counter_file.failed") || exit 2
             TEST_FAILED_NAMES="$TEST_FAILED_NAMES$failed"
         fi
-        rm -f "$counter_file"
+        rm -f "$counter_file" "$counter_file.failed"
     fi
+    # 已开始的用例没有结果时不能打印 ALL PASS，也不能把它当作独立脚本。
+    completed=$((fpass + ffail + fskip))
+    if [ "$completed" -lt "$ftotal" ]; then
+        unfinished=$((ftotal - completed))
+        ffail=$((ffail + unfinished))
+        TEST_FAILED_NAMES="$TEST_FAILED_NAMES
+  - $rel_path: $unfinished 项没有结束，脚本退出码 $file_rc"
+    else
+        ftotal=$completed
+    fi
+    # 独立脚本可能直接 exit，也可能正常返回而没有登记用例。两者都按文件计一例。
+    # 已记成功或跳过后又返回错误，补记一次失败。已有失败则保留原用例和原因。
+    if [ "$file_rc" -ne 0 ] && [ "$ffail" -eq 0 ]; then
+        ftotal=$((ftotal + 1))
+        ffail=1
+        TEST_FAILED_NAMES="$TEST_FAILED_NAMES
+  - $rel_path: 测试脚本退出码 $file_rc"
+    elif [ "$ftotal" -eq 0 ] && [ "$ffail" -eq 0 ]; then
+        ftotal=1 fpass=1
+    fi
+    TEST_TOTAL=$((TEST_TOTAL + ftotal))
+    TEST_PASS=$((TEST_PASS + fpass))
+    TEST_FAIL=$((TEST_FAIL + ffail))
+    TEST_SKIP=$((TEST_SKIP + fskip))
 done
 
 print_test_summary

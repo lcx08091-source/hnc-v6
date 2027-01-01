@@ -646,7 +646,7 @@ func (st *identState) prune(now time.Time) {
 }
 
 // hold 本轮这条差分是否暂缓(它的连接还在等共现窗口合上)
-func (cx *identCtx) hold(dl appUsageDelta) bool {
+func (cx *identCtx) hold(dl appUsageDelta, origin *usageOrigin) bool {
 	if cx == nil || dl.Key == "" {
 		return false
 	}
@@ -654,7 +654,7 @@ func (cx *identCtx) hold(dl appUsageDelta) bool {
 	if p == nil || p.mac != cx.owner[dl.Src] {
 		return false
 	}
-	dl.heldOwner = p.mac
+	dl.heldOwner, dl.origin = p.mac, origin
 	p.held = append(p.held, dl)
 	return true
 }

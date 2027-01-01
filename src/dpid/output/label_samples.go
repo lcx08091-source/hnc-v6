@@ -228,13 +228,13 @@ func (w *LabelSamplesWriter) Run(ctx context.Context) {
 	now := w.now()
 	w.started = now.Unix()
 	w.sweepExpired(now)
-	w.swept[w.dayOf(now)] = true
 	tk := time.NewTicker(labelSamplesStatsEvery)
 	defer tk.Stop()
 	for ctx.Err() == nil {
 		select {
 		case <-ctx.Done():
 		case <-tk.C:
+			w.sweepExpired(w.now())
 			w.reopenIfRemoved()
 			w.writeStats()
 		case ack := <-w.flushCh:
@@ -369,19 +369,21 @@ func (w *LabelSamplesWriter) handle(s LabelSample) bool {
 		w.closeFile()
 		w.capped = false
 		w.bump(func(st *LabelSamplesStats) { st.Capped = false })
-		if !w.swept[day] {
-			w.sweepExpired(time.Unix(s.Ts, 0))
-			w.swept[day] = true
-		}
+		w.sweepExpired(time.Unix(s.Ts, 0))
 	}
 	if w.capped {
 		return false
 	}
 
 	key := s.Pkg + "|" + s.SNI + "|" + s.JA4
-	if last, ok := w.dedup[key]; ok && s.Ts-last < int64(w.dedupWin.Seconds()) {
-		w.bump(func(st *LabelSamplesStats) { st.Deduped++ })
-		return false
+	if last, ok := w.dedup[key]; ok {
+		// 同批 UID 核验的握手可能乱序，允许采集端接受的最大延迟和一秒时差。
+		// 旧时间戳领先超过该范围表示时钟已回拨，本条写成后再重建此键的基准。
+		delta := time.Unix(s.Ts, 0).Sub(time.Unix(last, 0))
+		if delta >= -selfOwnerMaxAge-time.Second && delta < w.dedupWin {
+			w.bump(func(st *LabelSamplesStats) { st.Deduped++ })
+			return false
+		}
 	}
 	if len(w.dedup) >= labelSamplesDedupMax {
 		// 表太大(长期跑 + 域名极多)就整体清空: 最坏后果是短时间内重复记几条样本,
@@ -536,22 +538,25 @@ func (w *LabelSamplesWriter) path(day, ext string) string {
 // sweepExpired 删除 retention 天前的样本文件(jsonl 与配套 capped)。
 // 目录读不到 / 删除失败只记日志, 不影响采集。
 func (w *LabelSamplesWriter) sweepExpired(now time.Time) {
-	if !w.directoryOK() {
-		return
-	}
 	loc := w.loc
 	if loc == nil {
 		loc = tzlocal.Location()
+	}
+	now = now.In(loc)
+	today := now.Format(labelSamplesDateLayout)
+	if w.swept[today] || !w.directoryOK() || !dailyRetentionClockOK(w.dir, now) {
+		return
 	}
 	retDays := w.retainDays
 	if retDays <= 0 {
 		retDays = labelSamplesRetentionDay
 	}
-	cutoff := now.In(loc).AddDate(0, 0, -retDays).Format(labelSamplesDateLayout)
+	cutoff := now.AddDate(0, 0, -retDays).Format(labelSamplesDateLayout)
 	entries, err := os.ReadDir(w.dir)
 	if err != nil {
 		return
 	}
+	w.swept[today] = true
 	for _, e := range entries {
 		name := e.Name()
 		if e.IsDir() || !strings.HasPrefix(name, labelSamplesPrefix) {

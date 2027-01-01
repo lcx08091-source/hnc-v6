@@ -445,7 +445,7 @@ func TestRulepackRoundTrip(t *testing.T) {
 	for _, x := range m.apps {
 		ids[x.id] = true
 	}
-	if !ids["douyin"] || !ids["myapp"] {
+	if !ids["douyin"] || !ids["imp_myapp"] || ids["myapp"] {
 		t.Fatalf("imported startup not in model: %v", ids)
 	}
 }

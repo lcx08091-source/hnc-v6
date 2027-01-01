@@ -4,7 +4,7 @@
 //  1. WorldSnapshot 无锁原子快照环:
 //     - 内部以 atomic.Pointer[WorldSnapshot] 持有最新不可变全栈态势快照(含预编码 JSON 字节);
 //     - 后台协程每 1.5s 异步刷新并原子替换指针;
-//     - GET /api/vector_sync 仅执行一次原子 Load()(< 50ns), 零互斥锁等待、零子进程、零磁盘阻塞!
+//     - GET /api/vector_sync 原子读取快照并校验本机速率帧龄，零互斥锁等待、零子进程、零磁盘阻塞!
 //  2. 四大防连坐隔离舱壁 (DataplaneBulkhead / DpiShmBulkhead / AndroidBridgeBulkhead / StorageBulkhead):
 //     - 有界非阻塞任务队列 + recover() 异常隔离罩 + 连续超时半开熔断器(Circuit Breaker:
 //     如 AndroidBridgeBulkhead 连续 2 次超时自动熔断退避 45s) + 基于单调时钟的 actorBeatMonoNs 心跳槽;
@@ -918,6 +918,7 @@ func (b *Bulkhead) Health() BulkheadHealth {
 // ─── WorldSnapshot 无锁 RCU 原子快照与 CoreHub 中枢 ──────────────────
 
 type VectorLiveSummary struct {
+	shmSession            string         // 仅校验后续请求复用的热点流，不向前端公开纳秒代次。
 	DevicesAvailable      bool           `json:"devices_available"`
 	RulesAvailable        bool           `json:"rules_available"`
 	HotspotActive         bool           `json:"hotspot_active"`
@@ -948,6 +949,7 @@ type VectorLiveSummary struct {
 type VectorDevice struct {
 	MAC          string  `json:"mac"`
 	IP           string  `json:"ip"`
+	CounterGap   string  `json:"counter_gap,omitempty"`
 	Hostname     string  `json:"hostname,omitempty"`
 	Online       bool    `json:"online"`
 	Status       string  `json:"status,omitempty"`
@@ -982,7 +984,57 @@ type WorldSnapshot struct {
 	Modules    map[string]any            `json:"modules"`
 
 	// rawJSON 后台刷快照时预先用 JSONv2 编码好的不可变字节切片, 使 HTTP 读取彻底零序列化。
-	rawJSON []byte
+	rawJSON  []byte
+	guardian guardianVectorCache
+}
+
+// 快照刷新可能暂停。两份预编码的失效响应分别保留仍在重试和已停采的租约状态。
+type guardianVectorCache struct {
+	engine               *guardianHostEngine
+	at                   int64
+	epoch                uint64
+	unavailable, stopped []byte
+}
+
+func (snap *WorldSnapshot) encodeVector() {
+	snap.rawJSON, _ = MarshalJSONv2(snap)
+	hg, ok := snap.Extensions["host_guardian"].(map[string]any)
+	if !ok || hg["lease_active"] != true {
+		snap.guardian = guardianVectorCache{}
+		return
+	}
+	// 两个兼容字段指向同一组模块。只在发布前的副本上替换守护摘要。
+	alt := *snap
+	alt.Extensions = maps.Clone(snap.Extensions)
+	alt.Modules = alt.Extensions
+	expired := maps.Clone(hg)
+	alt.Extensions["host_guardian"] = expired
+	expired["rate_source"] = "unavailable"
+	expired["rate_warming_up"] = false
+	expired["tracked_apps"] = 0
+	expired["total_rx_bps"], expired["total_tx_bps"] = int64(0), int64(0)
+	if hg["rate_source"] == "unavailable" {
+		snap.guardian.unavailable = snap.rawJSON
+	} else {
+		snap.guardian.unavailable, _ = MarshalJSONv2(&alt)
+	}
+	expired["lease_active"] = false
+	snap.guardian.stopped, _ = MarshalJSONv2(&alt)
+}
+
+func (snap *WorldSnapshot) vectorJSON() []byte {
+	g := &snap.guardian
+	if g.engine == nil {
+		return snap.rawJSON
+	}
+	now, _ := g.engine.trafficTime()
+	if !g.engine.leaseActiveAt(now) {
+		return g.stopped
+	}
+	if g.engine.frameLifetime(now, g.at) <= 0 || g.epoch != g.engine.rateEpoch.Load() {
+		return g.unavailable
+	}
+	return snap.rawJSON
 }
 
 // CoreHub 四舱壁防连坐核心中枢。
@@ -1319,7 +1371,17 @@ func (h *CoreHub) RefreshSnapshotNow() *WorldSnapshot {
 	refreshIntervalMs := coreHubRefreshInterval(act).Milliseconds()
 	live := buildVectorLiveSummaryInternal(h.srv, now, shmRes, allowAsyncSignal)
 	calibrateCoreHubFlowCounts(h.srv, &live, &shmRes)
+	// 先记本次收集能看到的最早帧，防止并发采样给旧摘要续命。
+	guardian := guardianVectorCache{engine: guardianPeekEngine(h.srv)}
+	if e := guardian.engine; e != nil {
+		guardian.epoch = e.rateEpoch.Load()
+		guardian.at = e.lastBPFSampleNs.Load()
+	}
 	exts := collectVectorSyncProviders(h.srv)
+	if guardian.engine == nil {
+		// 收集期间首次启动的引擎没有可核对的原帧，等下一次快照再发布速率。
+		guardian.engine = guardianPeekEngine(h.srv)
+	}
 	if exts == nil {
 		exts = make(map[string]any, 2)
 	}
@@ -1347,10 +1409,9 @@ func (h *CoreHub) RefreshSnapshotNow() *WorldSnapshot {
 		Live:              live,
 		Extensions:        exts,
 		Modules:           exts,
+		guardian:          guardian,
 	}
-	if encoded, err := MarshalJSONv2(snap); err == nil {
-		snap.rawJSON = encoded
-	}
+	snap.encodeVector()
 	for {
 		cur := h.world.Load()
 		if cur != nil && cur.Seq >= snap.Seq {
@@ -1388,24 +1449,27 @@ type dpiShmDeviceLive struct {
 }
 
 type dpiShmReadResult struct {
-	Valid          bool
-	Attached       bool
-	Mmapped        bool
-	Stale          bool
-	simMerged      bool
-	Seq            uint64
-	UpdatedMonoNs  int64
-	UpdatedUnixNs  int64
-	AgeMs          int64
-	DeviceCount    uint32
-	ActiveFlows    uint32
-	HotspotFlows   uint32
-	HostFlows      uint32
-	TotalLeaks     uint64
-	HeaderFlags    uint32
-	Source         string
-	FallbackReason string
-	ByMAC          map[string]dpiShmDeviceLive
+	Valid            bool
+	Attached         bool
+	Mmapped          bool
+	Stale            bool
+	simMerged        bool
+	hostOnly         bool
+	Seq              uint64
+	UpdatedMonoNs    int64
+	UpdatedUnixNs    int64
+	HotspotSessionNS int64
+	Interface        string
+	AgeMs            int64
+	DeviceCount      uint32
+	ActiveFlows      uint32
+	HotspotFlows     uint32
+	HostFlows        uint32
+	TotalLeaks       uint64
+	HeaderFlags      uint32
+	Source           string
+	FallbackReason   string
+	ByMAC            map[string]dpiShmDeviceLive
 }
 
 func calibrateCoreHubFlowCounts(s *server, live *VectorLiveSummary, shmRes *dpiShmReadResult) {
@@ -1414,6 +1478,7 @@ func calibrateCoreHubFlowCounts(s *server, live *VectorLiveSummary, shmRes *dpiS
 	}
 	var hsFlows, hostFlows uint32
 	if shmRes.Valid {
+		live.shmSession = shmRes.hotspotSession()
 		hsFlows = shmRes.HotspotFlows
 		if hsFlows == 0 && shmRes.ActiveFlows > 0 {
 			hsFlows = shmRes.ActiveFlows
@@ -1429,6 +1494,9 @@ func calibrateCoreHubFlowCounts(s *server, live *VectorLiveSummary, shmRes *dpiS
 		}
 	} else if s != nil && s.hncDir != "" {
 		hsFlows, hostFlows = scalpelCountSplitFlowsCached(s, live.HotspotActive, live.Online)
+		if shmRes.hostOnly && shmRes.HostFlows > 0 {
+			hostFlows = shmRes.HostFlows
+		}
 	}
 	// 当热点关闭或在线热点客户端数为 0 时，强制校准 HotspotFlows = 0，绝不把本机连接混入热点连接
 	if !live.HotspotActive || live.Online == 0 {
@@ -1593,10 +1661,7 @@ func cleanShmIP(raw string) string {
 }
 
 func (h *CoreHub) pollDpiShmVector(now time.Time) dpiShmReadResult {
-	fallback := dpiShmReadResult{
-		Source:         "json_fallback",
-		FallbackReason: "unconfigured",
-	}
+	fallback := shmFallback("unconfigured")
 	if h == nil || h.closed.Load() || h.srv == nil || h.srv.hncDir == "" {
 		if h != nil {
 			h.shmFallbackCount.Add(1)
@@ -1662,10 +1727,7 @@ func (h *CoreHub) pollDpiShmVector(now time.Time) dpiShmReadResult {
 				case prev := <-resCh:
 					out = prev
 				default:
-					out = dpiShmReadResult{
-						Source:         "json_fallback",
-						FallbackReason: "bulkhead_error",
-					}
+					out = shmFallback("bulkhead_error")
 				}
 			}
 		}
@@ -1692,58 +1754,68 @@ func (h *CoreHub) pollDpiShmVector(now time.Time) dpiShmReadResult {
 	return out
 }
 
-func (h *CoreHub) openVerifiedShmReaderLocked(runDir, shmPath string, preInfo os.FileInfo) (*shm.Reader, os.FileInfo, dpiShmReadResult, bool, error) {
-	curPre := preInfo
-	for attempt := 0; attempt < 2; attempt++ {
-		if curPre == nil {
-			fi, sErr := os.Lstat(shmPath)
-			if sErr != nil {
-				if errors.Is(sErr, os.ErrNotExist) {
-					return nil, nil, dpiShmReadResult{
-						Source:         "json_fallback",
-						FallbackReason: "standby_absent",
-					}, true, nil
-				}
-				return nil, nil, dpiShmReadResult{
-					Source:         "json_fallback",
-					FallbackReason: "stat_error",
-				}, true, sErr
-			}
-			curPre = fi
-		}
-		r, openErr := shm.OpenReader(runDir)
-		if openErr != nil {
-			if reason, benign, recordDiag := classifyBenignShmFallback(openErr); benign {
-				if recordDiag && h.DpiShmBulkhead != nil {
-					h.DpiShmBulkhead.setLastErr(openErr.Error())
-				}
-				return nil, nil, dpiShmReadResult{
-					Source:         "json_fallback",
-					FallbackReason: reason,
-				}, true, nil
-			}
-			return nil, nil, dpiShmReadResult{
-				Source:         "json_fallback",
-				FallbackReason: "open_corrupt",
-			}, true, openErr
-		}
-		postInfo, postErr := os.Lstat(shmPath)
-		handleInfo, handleErr := r.FileInfo()
-		if postErr != nil || handleErr != nil || !runfs.ValidRegular(postInfo) || !runfs.ValidRegular(handleInfo) ||
-			!os.SameFile(curPre, postInfo) || !os.SameFile(handleInfo, postInfo) || postInfo.Size() != shm.FileSize {
-			_ = r.Close()
-			curPre = nil
-			if postErr == nil && postInfo.Size() == shm.FileSize {
-				curPre = postInfo
-			}
-			continue
-		}
-		return r, postInfo, dpiShmReadResult{}, false, nil
+func shmFallback(reason string) dpiShmReadResult {
+	return dpiShmReadResult{Source: "json_fallback", FallbackReason: reason}
+}
+
+func shmStatFailure(err error) (dpiShmReadResult, error) {
+	if errors.Is(err, os.ErrNotExist) {
+		return shmFallback("standby_absent"), nil
 	}
-	return nil, nil, dpiShmReadResult{
-		Source:         "json_fallback",
-		FallbackReason: "standby_uninitialized",
-	}, true, nil
+	return shmFallback("stat_error"), err
+}
+
+// 热升级、待命和未初始化不触发熔断。版本与格式不匹配仍保留诊断。
+func (h *CoreHub) shmFailure(err error, corrupt string) (dpiShmReadResult, error) {
+	var reason string
+	switch {
+	case errors.Is(err, os.ErrNotExist) || errors.Is(err, shm.ErrUninitialized):
+		return shmFallback("standby_uninitialized"), nil
+	case errors.Is(err, shm.ErrClosed):
+		return shmFallback("reader_closed"), nil
+	case errors.Is(err, shm.ErrShortRegion):
+		reason = "short_region"
+	case errors.Is(err, shm.ErrSchemaMismatch):
+		reason = "schema_mismatch"
+	case errors.Is(err, shm.ErrBadMagic):
+		reason = "bad_magic"
+	default:
+		return shmFallback(corrupt), err
+	}
+	if h.DpiShmBulkhead != nil {
+		h.DpiShmBulkhead.setLastErr(err.Error())
+	}
+	return shmFallback(reason), nil
+}
+
+// 只在路径、文件句柄和打开前的记录一致时接管 reader。失败时不持有新句柄。
+func (h *CoreHub) attachShmReaderLocked(runDir, shmPath string, before os.FileInfo) (dpiShmReadResult, error) {
+	for range 2 {
+		if before == nil {
+			fi, err := os.Lstat(shmPath)
+			if err != nil {
+				return shmStatFailure(err)
+			}
+			before = fi
+		}
+		r, err := shm.OpenReader(runDir)
+		if err != nil {
+			return h.shmFailure(err, "open_corrupt")
+		}
+		after, statErr := os.Lstat(shmPath)
+		handle, handleErr := r.FileInfo()
+		if statErr == nil && handleErr == nil && runfs.ValidRegular(after) && runfs.ValidRegular(handle) &&
+			os.SameFile(before, after) && os.SameFile(handle, after) && after.Size() == shm.FileSize {
+			h.shmReader, h.shmInfo, h.shmRunDir = r, after, runDir
+			return dpiShmReadResult{}, nil
+		}
+		_ = r.Close()
+		before = nil
+		if statErr == nil && after.Size() == shm.FileSize {
+			before = after
+		}
+	}
+	return shmFallback("standby_uninitialized"), nil
 }
 
 func (h *CoreHub) readAndDecodeShmLocked(runDir, shmPath string, now time.Time, skipStat bool) (dpiShmReadResult, bool, error) {
@@ -1755,13 +1827,8 @@ func (h *CoreHub) readAndDecodeShmCtx(ctx context.Context, runDir, shmPath strin
 		if !h.tryLockShm() {
 			return dpiShmReadResult{}, true, nil
 		}
-	} else {
-		if err := h.lockShmCtx(ctx); err != nil {
-			return dpiShmReadResult{
-				Source:         "json_fallback",
-				FallbackReason: "bulkhead_error",
-			}, false, err
-		}
+	} else if err := h.lockShmCtx(ctx); err != nil {
+		return shmFallback("bulkhead_error"), false, err
 	}
 	defer func() {
 		if h.closed.Load() {
@@ -1775,247 +1842,142 @@ func (h *CoreHub) readAndDecodeShmCtx(ctx context.Context, runDir, shmPath strin
 	}()
 	if h.closed.Load() {
 		h.closeShmReaderLocked()
-		return dpiShmReadResult{
-			Source:         "json_fallback",
-			FallbackReason: "closed",
-		}, false, ErrBulkheadClosed
+		return shmFallback("closed"), false, ErrBulkheadClosed
 	}
-
-	freshlyOpened := false
-	if !skipStat {
-		curInfo, statErr := os.Lstat(shmPath)
-		if statErr != nil {
-			h.closeShmReaderLocked()
-			if errors.Is(statErr, os.ErrNotExist) {
-				return dpiShmReadResult{
-					Source:         "json_fallback",
-					FallbackReason: "standby_absent",
-				}, false, nil
-			}
-			return dpiShmReadResult{
-				Source:         "json_fallback",
-				FallbackReason: "stat_error",
-			}, false, statErr
-		}
-
-		if !runfs.ValidRegular(curInfo) {
-			h.closeShmReaderLocked()
-			return dpiShmReadResult{Source: "json_fallback", FallbackReason: "unsafe_snapshot"}, false, shm.ErrSnapshotChanged
-		}
-		if h.shmReader != nil && (h.shmRunDir != runDir || h.shmInfo == nil || !os.SameFile(h.shmInfo, curInfo) || curInfo.Size() != shm.FileSize) {
-			h.closeShmReaderLocked()
-		}
-
+	if skipStat {
 		if h.shmReader == nil {
-			r, verifiedInfo, fbRes, handled, oErr := h.openVerifiedShmReaderLocked(runDir, shmPath, curInfo)
-			if handled {
-				return fbRes, false, oErr
-			}
-			h.shmReader = r
-			h.shmInfo = verifiedInfo
-			h.shmRunDir = runDir
-			freshlyOpened = true
+			return dpiShmReadResult{}, true, nil
 		}
-		h.shmLastStatMono = monoNowNs()
-	} else if h.shmReader == nil {
-		return dpiShmReadResult{}, true, nil
+		return h.readShmFrameLocked(now, true)
 	}
 
-	for staleRetry := 0; staleRetry < 2; staleRetry++ {
-		attached := true
-		mmapped := h.shmReader.IsMmapped()
-		readErr := h.shmReader.ReadInto(&h.shmSnapBuf)
-		if readErr != nil {
-			if skipStat {
-				h.shmLastStatMono = 0
-				return dpiShmReadResult{}, true, nil
-			}
-			if errors.Is(readErr, shm.ErrUninitialized) {
-				return dpiShmReadResult{
-					Attached:       attached,
-					Mmapped:        mmapped,
-					Source:         "json_fallback",
-					FallbackReason: "uninitialized",
-				}, false, nil
-			}
+	info, err := os.Lstat(shmPath)
+	if err != nil {
+		h.closeShmReaderLocked()
+		fallback, err := shmStatFailure(err)
+		return fallback, false, err
+	}
+	if !runfs.ValidRegular(info) {
+		h.closeShmReaderLocked()
+		return shmFallback("unsafe_snapshot"), false, shm.ErrSnapshotChanged
+	}
+	if h.shmReader != nil {
+		if h.shmRunDir != runDir || h.shmInfo == nil || !os.SameFile(h.shmInfo, info) || info.Size() != shm.FileSize {
 			h.closeShmReaderLocked()
-			if reason, benign, recordDiag := classifyBenignShmFallback(readErr); benign {
-				if recordDiag && h.DpiShmBulkhead != nil {
-					h.DpiShmBulkhead.setLastErr(readErr.Error())
-				}
-				return dpiShmReadResult{
-					Source:         "json_fallback",
-					FallbackReason: reason,
-				}, false, nil
-			}
-			return dpiShmReadResult{
-				Source:         "json_fallback",
-				FallbackReason: "read_corrupt",
-			}, false, readErr
-		}
-
-		hdr := h.shmSnapBuf.Header
-		if hdr.Seq == 0 || (hdr.UpdatedMonoNs <= 0 && hdr.UpdatedUnixNs <= 0) {
-			return dpiShmReadResult{
-				Attached:       attached,
-				Mmapped:        mmapped,
-				Seq:            hdr.Seq,
-				UpdatedMonoNs:  hdr.UpdatedMonoNs,
-				UpdatedUnixNs:  hdr.UpdatedUnixNs,
-				DeviceCount:    hdr.DeviceCount,
-				ActiveFlows:    hdr.ActiveFlows,
-				HotspotFlows:   hdr.ActiveFlows,
-				HostFlows:      hdr.HostFlows,
-				TotalLeaks:     hdr.TotalLeaks,
-				HeaderFlags:    hdr.Flags,
-				Source:         "json_fallback",
-				FallbackReason: "uninitialized",
-			}, false, nil
-		}
-
-		wallNow := time.Now()
-		checkNow := now
-		if checkNow.IsZero() {
-			checkNow = wallNow
-		}
-		wallSkew := checkNow.Sub(wallNow)
-		if wallSkew < 0 {
-			wallSkew = -wallSkew
-		}
-		var age time.Duration
-		if hdr.UpdatedMonoNs > 0 && wallSkew <= dpiShmFakeClockTolerance {
-			age = time.Duration(shm.MonotonicNs() - hdr.UpdatedMonoNs)
 		} else {
-			if hdr.UpdatedUnixNs <= 0 {
-				return dpiShmReadResult{
-					Attached:       attached,
-					Mmapped:        mmapped,
-					Seq:            hdr.Seq,
-					UpdatedMonoNs:  hdr.UpdatedMonoNs,
-					UpdatedUnixNs:  hdr.UpdatedUnixNs,
-					DeviceCount:    hdr.DeviceCount,
-					ActiveFlows:    hdr.ActiveFlows,
-					HotspotFlows:   hdr.ActiveFlows,
-					HostFlows:      hdr.HostFlows,
-					TotalLeaks:     hdr.TotalLeaks,
-					HeaderFlags:    hdr.Flags,
-					Source:         "json_fallback",
-					FallbackReason: "uninitialized",
-				}, false, nil
+			frame, retry, err := h.readShmFrameLocked(now, false)
+			if !frame.Stale {
+				return frame, retry, err
 			}
-			age = checkNow.Sub(time.Unix(0, hdr.UpdatedUnixNs))
+			// 旧 reader 已因过期关闭，只允许重新核实路径并打开一次。
+			info = nil
 		}
-		ageMs := age.Milliseconds()
-		if ageMs < 0 {
-			ageMs = 0
-		}
-		if age > dpiShmMaxStaleAge || age < -dpiShmMaxFutureSkew {
-			if skipStat {
-				h.shmLastStatMono = 0
-				return dpiShmReadResult{}, true, nil
-			}
-			// 陈旧超限时立即关闭旧 reader, 若刚才用的是旧 reader 则重开一次新路径尝试恢复
-			h.closeShmReaderLocked()
-			if !freshlyOpened && staleRetry == 0 {
-				r, verifiedInfo, fbRes, handled, oErr := h.openVerifiedShmReaderLocked(runDir, shmPath, nil)
-				if handled {
-					return fbRes, false, oErr
-				}
-				h.shmReader = r
-				h.shmInfo = verifiedInfo
-				h.shmRunDir = runDir
-				h.shmLastStatMono = monoNowNs()
-				freshlyOpened = true
-				continue
-			}
-			return dpiShmReadResult{
-				Attached:       attached,
-				Mmapped:        mmapped,
-				Stale:          true,
-				Seq:            hdr.Seq,
-				UpdatedMonoNs:  hdr.UpdatedMonoNs,
-				UpdatedUnixNs:  hdr.UpdatedUnixNs,
-				AgeMs:          ageMs,
-				DeviceCount:    hdr.DeviceCount,
-				ActiveFlows:    hdr.ActiveFlows,
-				HotspotFlows:   hdr.ActiveFlows,
-				HostFlows:      hdr.HostFlows,
-				TotalLeaks:     hdr.TotalLeaks,
-				HeaderFlags:    hdr.Flags,
-				Source:         "json_fallback",
-				FallbackReason: "stale_snapshot",
-			}, false, nil
-		}
-
-		limit := int(hdr.DeviceCount)
-		if limit > len(h.shmSnapBuf.Devices) {
-			limit = len(h.shmSnapBuf.Devices)
-		}
-		var byMAC map[string]dpiShmDeviceLive
-		if limit > 0 {
-			byMAC = make(map[string]dpiShmDeviceLive, limit)
-			for i := 0; i < limit; i++ {
-				slot := &h.shmSnapBuf.Devices[i]
-				mac := normalizeShmMAC(slot.MACString())
-				if mac == "" {
-					continue
-				}
-				byMAC[mac] = dpiShmDeviceLive{
-					MAC:         mac,
-					IPv4:        cleanShmIP(slot.IPv4String()),
-					IPv6:        cleanShmIP(slot.IPv6String()),
-					RxBytes:     slot.RxBytes,
-					TxBytes:     slot.TxBytes,
-					ActiveFlows: slot.ActiveFlows,
-					Flags:       slot.Flags,
-				}
-			}
-		}
-		if h.DpiShmBulkhead != nil && strings.HasPrefix(h.DpiShmBulkhead.getLastErr(), "shm:") {
-			h.DpiShmBulkhead.setLastErr("")
-		}
-
-		return dpiShmReadResult{
-			Valid:         true,
-			Attached:      attached,
-			Mmapped:       mmapped,
-			Seq:           hdr.Seq,
-			UpdatedMonoNs: hdr.UpdatedMonoNs,
-			UpdatedUnixNs: hdr.UpdatedUnixNs,
-			AgeMs:         ageMs,
-			DeviceCount:   hdr.DeviceCount,
-			ActiveFlows:   hdr.ActiveFlows,
-			HotspotFlows:  hdr.ActiveFlows,
-			HostFlows:     hdr.HostFlows,
-			TotalLeaks:    hdr.TotalLeaks,
-			HeaderFlags:   hdr.Flags,
-			Source:        "shm_seqlock",
-			ByMAC:         byMAC,
-		}, false, nil
 	}
-	return dpiShmReadResult{
-		Source:         "json_fallback",
-		FallbackReason: "stale_snapshot",
-	}, false, nil
+	if fallback, err := h.attachShmReaderLocked(runDir, shmPath, info); h.shmReader == nil {
+		return fallback, false, err
+	}
+	return h.readShmFrameLocked(now, false)
 }
 
-// classifyBenignShmFallback 判定热升级/未就绪阶段的共享内存预期回退错误:
-// 命中时无感静默降级至 json_fallback, 不计入舱壁 totalErrors 亦不触发熔断器。
-func classifyBenignShmFallback(err error) (reason string, benign bool, recordDiag bool) {
-	switch {
-	case errors.Is(err, os.ErrNotExist) || errors.Is(err, shm.ErrUninitialized):
-		return "standby_uninitialized", true, false
-	case errors.Is(err, shm.ErrClosed):
-		return "reader_closed", true, false
-	case errors.Is(err, shm.ErrShortRegion):
-		return "short_region", true, true
-	case errors.Is(err, shm.ErrSchemaMismatch):
-		return "schema_mismatch", true, true
-	case errors.Is(err, shm.ErrBadMagic):
-		return "bad_magic", true, true
-	default:
-		return "", false, false
+func (h *CoreHub) readShmFrameLocked(now time.Time, skipStat bool) (dpiShmReadResult, bool, error) {
+	if !skipStat {
+		h.shmLastStatMono = monoNowNs()
 	}
+	mmapped := h.shmReader.IsMmapped()
+	if err := h.shmReader.ReadInto(&h.shmSnapBuf); err != nil {
+		if skipStat {
+			h.shmLastStatMono = 0
+			return dpiShmReadResult{}, true, nil
+		}
+		if errors.Is(err, shm.ErrUninitialized) {
+			frame := shmFallback("uninitialized")
+			frame.Attached, frame.Mmapped = true, mmapped
+			return frame, false, nil
+		}
+		h.closeShmReaderLocked()
+		fallback, err := h.shmFailure(err, "read_corrupt")
+		return fallback, false, err
+	}
+
+	// 即使槽位仍然新鲜，发布器也可能已经替换了文件。
+	if !h.shmReader.Current() {
+		h.closeShmReaderLocked()
+		if skipStat {
+			return dpiShmReadResult{}, true, nil
+		}
+		return shmFallback("snapshot_changed"), false, nil
+	}
+	frame := decodeDPIFrame(&h.shmSnapBuf, mmapped, now)
+	if frame.Stale {
+		if skipStat {
+			h.shmLastStatMono = 0
+			return dpiShmReadResult{}, true, nil
+		}
+		h.closeShmReaderLocked()
+	}
+	if frame.Valid && h.DpiShmBulkhead != nil && strings.HasPrefix(h.DpiShmBulkhead.getLastErr(), "shm:") {
+		h.DpiShmBulkhead.setLastErr("")
+	}
+	return frame, false, nil
+}
+
+// 两种读者都先核实文件身份，再由同一条路径选择时钟和解码槽位。
+// 失效帧保留诊断所需的头信息，只有有效帧才能发布热点会话和设备。
+func decodeDPIFrame(snap *shm.Snapshot, mmapped bool, now time.Time) dpiShmReadResult {
+	hdr := &snap.Header
+	frame := dpiShmReadResult{
+		Attached: true, Mmapped: mmapped,
+		Seq: hdr.Seq, UpdatedMonoNs: hdr.UpdatedMonoNs, UpdatedUnixNs: hdr.UpdatedUnixNs,
+		DeviceCount: hdr.DeviceCount, ActiveFlows: hdr.ActiveFlows, HotspotFlows: hdr.ActiveFlows,
+		HostFlows: hdr.HostFlows, TotalLeaks: hdr.TotalLeaks, HeaderFlags: hdr.Flags,
+		Source: "json_fallback", FallbackReason: "uninitialized",
+	}
+	if hdr.Seq == 0 || (hdr.UpdatedMonoNs <= 0 && hdr.UpdatedUnixNs <= 0) {
+		return frame
+	}
+	wallNow := time.Now()
+	if now.IsZero() {
+		now = wallNow
+	}
+	skew := now.Sub(wallNow)
+	if skew < 0 {
+		skew = -skew
+	}
+	var age time.Duration
+	switch {
+	case hdr.UpdatedMonoNs > 0 && skew <= dpiShmFakeClockTolerance:
+		age = time.Duration(shm.MonotonicNs() - hdr.UpdatedMonoNs)
+	case hdr.UpdatedUnixNs > 0:
+		age = now.Sub(time.Unix(0, hdr.UpdatedUnixNs))
+	default:
+		return frame
+	}
+	frame.AgeMs = max(age.Milliseconds(), 0)
+	if age > dpiShmMaxStaleAge || age < -dpiShmMaxFutureSkew {
+		frame.Stale, frame.FallbackReason = true, "stale_snapshot"
+		return frame
+	}
+
+	frame.Valid, frame.Source, frame.FallbackReason = true, "shm_seqlock", ""
+	frame.HotspotSessionNS, frame.Interface = hdr.HotspotSessionNS, hdr.InterfaceName()
+	limit := min(int(hdr.DeviceCount), len(snap.Devices))
+	if limit <= 0 {
+		return frame
+	}
+	frame.ByMAC = make(map[string]dpiShmDeviceLive, limit)
+	for i := range limit {
+		slot := &snap.Devices[i]
+		mac := normalizeShmMAC(slot.MACString())
+		if mac == "" {
+			continue
+		}
+		frame.ByMAC[mac] = dpiShmDeviceLive{
+			MAC: mac, IPv4: cleanShmIP(slot.IPv4String()), IPv6: cleanShmIP(slot.IPv6String()),
+			RxBytes: slot.RxBytes, TxBytes: slot.TxBytes,
+			ActiveFlows: slot.ActiveFlows, Flags: slot.Flags,
+		}
+	}
+	return frame
 }
 
 type liveDeviceAddress struct {
@@ -2079,7 +2041,7 @@ func mergeLiveDeviceAddresses(devMap map[string]any, live map[string]liveDeviceA
 
 // mergeDpiStateFallbackDevices 在 shm_vector.bin 处于 json_fallback 阶段时,
 // 纯内存融合 devices.json 与 run/dpi_state.json["clients"] 活跃客户端观测信息(零磁盘写入)。
-func mergeDpiStateFallbackDevices(devMap map[string]any, dpiRaw any, nowUnix int64) map[string]any {
+func mergeDpiStateFallbackDevices(devMap map[string]any, dpiRaw any, nowUnix int64, secondary map[string]bool) map[string]any {
 	root, ok := dpiRaw.(map[string]any)
 	if !ok || root == nil {
 		return devMap
@@ -2096,7 +2058,7 @@ func mergeDpiStateFallbackDevices(devMap map[string]any, dpiRaw any, nowUnix int
 			continue
 		}
 		mac := normalizeShmMAC(asString(cm["client_mac"]))
-		if mac == "" {
+		if mac == "" || secondary[mac] {
 			continue
 		}
 		bestIP := cleanShmIP(asString(cm["client_ip"]))
@@ -2125,7 +2087,7 @@ func mergeDpiStateFallbackDevices(devMap map[string]any, dpiRaw any, nowUnix int
 
 // readDpiShmSnapshotReadonly 无副作用只读获取当前 DPI SHM 活跃快照(若 CoreHub 已就绪则复用其 mmap 通道; 否则按需瞬时读取后立即释放 fd, 零驻留、零写盘)。
 func (s *server) readDpiShmSnapshotReadonly(now time.Time) dpiShmReadResult {
-	fallback := dpiShmReadResult{Source: "json_fallback", FallbackReason: "unconfigured"}
+	fallback := shmFallback("unconfigured")
 	if s == nil || s.hncDir == "" {
 		return fallback
 	}
@@ -2157,88 +2119,36 @@ func (s *server) readDpiShmSnapshotReadonly(now time.Time) dpiShmReadResult {
 		fallback.FallbackReason = "read_error"
 		return fallback
 	}
-	hdr := snap.Header
-	if hdr.Seq == 0 || (hdr.UpdatedMonoNs <= 0 && hdr.UpdatedUnixNs <= 0) {
-		fallback.FallbackReason = "uninitialized"
+	if !r.Current() {
+		fallback.FallbackReason = "snapshot_changed"
 		return fallback
 	}
-	wallNow := time.Now()
-	checkNow := now
-	if checkNow.IsZero() {
-		checkNow = wallNow
-	}
-	wallSkew := checkNow.Sub(wallNow)
-	if wallSkew < 0 {
-		wallSkew = -wallSkew
-	}
-	var age time.Duration
-	if hdr.UpdatedMonoNs > 0 && wallSkew <= dpiShmFakeClockTolerance {
-		age = time.Duration(shm.MonotonicNs() - hdr.UpdatedMonoNs)
-	} else if hdr.UpdatedUnixNs > 0 {
-		age = checkNow.Sub(time.Unix(0, hdr.UpdatedUnixNs))
-	} else {
-		fallback.FallbackReason = "uninitialized"
+	frame := decodeDPIFrame(&snap, r.IsMmapped(), now)
+	if !frame.Valid {
+		fallback.Stale, fallback.FallbackReason = frame.Stale, frame.FallbackReason
 		return fallback
 	}
-	if age > dpiShmMaxStaleAge || age < -dpiShmMaxFutureSkew {
-		fallback.Stale = true
-		fallback.FallbackReason = "stale_snapshot"
-		return fallback
-	}
-	limit := int(hdr.DeviceCount)
-	if limit > len(snap.Devices) {
-		limit = len(snap.Devices)
-	}
-	var byMAC map[string]dpiShmDeviceLive
-	if limit > 0 {
-		byMAC = make(map[string]dpiShmDeviceLive, limit)
-		for i := 0; i < limit; i++ {
-			slot := &snap.Devices[i]
-			mac := normalizeShmMAC(slot.MACString())
-			if mac == "" {
-				continue
-			}
-			byMAC[mac] = dpiShmDeviceLive{
-				MAC:         mac,
-				IPv4:        cleanShmIP(slot.IPv4String()),
-				IPv6:        cleanShmIP(slot.IPv6String()),
-				RxBytes:     slot.RxBytes,
-				TxBytes:     slot.TxBytes,
-				ActiveFlows: slot.ActiveFlows,
-				Flags:       slot.Flags,
-			}
-		}
-	}
-	return s.currentDPIFrame(dpiShmReadResult{
-		Valid:         true,
-		Attached:      true,
-		Mmapped:       r.IsMmapped(),
-		Seq:           hdr.Seq,
-		UpdatedMonoNs: hdr.UpdatedMonoNs,
-		UpdatedUnixNs: hdr.UpdatedUnixNs,
-		DeviceCount:   hdr.DeviceCount,
-		ActiveFlows:   hdr.ActiveFlows,
-		HotspotFlows:  hdr.ActiveFlows,
-		HostFlows:     hdr.HostFlows,
-		TotalLeaks:    hdr.TotalLeaks,
-		HeaderFlags:   hdr.Flags,
-		Source:        "shm_seqlock",
-		ByMAC:         byMAC,
-	})
+	// 临时读只提供当轮证据，帧龄诊断由常驻 CoreHub 发布。
+	frame.AgeMs = 0
+	return s.currentDPIFrame(frame)
 }
 
 // mergeLiveObservationsReadonly 纯内存只读叠加 SHM 活跃槽位(或回退 dpi_state.json), 绝不写 data/devices.json(严守 m4_owner 唯一写者铁律)。
-func (s *server) mergeLiveObservationsReadonly(devMap map[string]any, shmRes dpiShmReadResult, now time.Time) (map[string]any, map[string]bool) {
+func (s *server) mergeLiveObservationsReadonly(devMap map[string]any, shmRes dpiShmReadResult, now time.Time, state liveHotspotState) (map[string]any, map[string]bool, deviceAddressBook) {
+	scope := deviceListingScope{state: state}
 	shmOnline := make(map[string]bool)
-	if shmRes.Valid {
-		if len(shmRes.ByMAC) == 0 {
-			return devMap, shmOnline
-		}
+	if s == nil || s.jsonCache == nil || s.hncDir == "" {
+		return scope.currentDeviceListing(devMap, now.Unix()), shmOnline, deviceAddressBook{}
+	}
+	scope.dir = s.hncDir
+	devMap = scope.currentDeviceListing(devMap, now.Unix())
+	book, root, shared := s.resolveDeviceAddresses(now, devMap, shmRes, scope)
+	if shared {
 		live := make(map[string]liveDeviceAddress, len(shmRes.ByMAC))
 		nowSec := now.Unix()
 		for mac, obs := range shmRes.ByMAC {
 			macKey := strings.ToLower(strings.TrimSpace(mac))
-			if macKey == "" {
+			if macKey == "" || book.secondary[macKey] {
 				continue
 			}
 			bestIP := obs.IPv4
@@ -2254,18 +2164,11 @@ func (s *server) mergeLiveObservationsReadonly(devMap map[string]any, shmRes dpi
 			}
 			live[macKey] = liveDeviceAddress{bestIP, nowSec}
 		}
-		return mergeLiveDeviceAddresses(devMap, live, nowSec, true), shmOnline
+		devMap = mergeLiveDeviceAddresses(devMap, live, nowSec, true)
+	} else if root != nil {
+		devMap = mergeDpiStateFallbackDevices(devMap, root, now.Unix(), book.secondary)
 	}
-	if s != nil && s.jsonCache != nil && s.hncDir != "" {
-		path := filepath.Join(s.hncDir, "run", "dpi_state.json")
-		if dpiRaw, err := s.jsonCache.read(path); err == nil {
-			root, _ := dpiRaw.(map[string]any)
-			if currentDPIClientSource(root, path, now.Unix()) {
-				devMap = mergeDpiStateFallbackDevices(devMap, root, now.Unix())
-			}
-		}
-	}
-	return devMap, shmOnline
+	return book.filterDisplay(devMap), shmOnline, book
 }
 
 // isDeviceEntryOnline 统一 /api/devices、/api/live、/api/vector_sync 与手术刀热点在线判定:
@@ -2306,38 +2209,20 @@ func buildVectorLiveSummaryInternal(s *server, now time.Time, shmRes dpiShmReadR
 	ip, idx := ifaceIPv4AndIndex(iface)
 	simLive := s.simActive()
 
-	// 复制内存速率表(极短锁, 纯内存 map 拷贝, 零 I/O)
-	s.rateMu.Lock()
-	ratesSnap := make(map[string]rateOut, len(s.rates))
-	for k, v := range s.rates {
-		ratesSnap[k] = v
-	}
-	s.rateMu.Unlock()
+	ratesSnap := s.snapshotRates()
 
 	devicesPath := filepath.Join(s.hncDir, "data", "devices.json")
 	var devMap map[string]any
 	if s.jsonCache != nil {
 		devMap, sum.DevicesAvailable, _ = s.jsonCache.readDeviceListing(devicesPath, now.Unix())
 	}
-	devMap, shmOnline := s.mergeLiveObservationsReadonly(devMap, shmRes, now)
+	devMap, shmOnline, book := s.mergeLiveObservationsReadonly(devMap, shmRes, now, state)
 	devMap = s.mergeReadonlyNeighFallback(devicesPath, devMap, now.Unix())
-	var ruleDevs map[string]any
-	var blSet map[string]bool
+	ipv6Only := book.ipv6OnlyClients(state.iface, now.Unix())
+	var rules listingRules
 	if s.jsonCache != nil {
-		if raw, err := s.jsonCache.read(filepath.Join(s.hncDir, "data", "rules.json")); err == nil {
-			if rm, ok := raw.(map[string]any); ok {
-				sum.RulesAvailable = ruleSnapshotAvailable(rm)
-				ruleDevs, _ = rm["devices"].(map[string]any)
-				if bl, ok := rm["blacklist"].([]any); ok && len(bl) > 0 {
-					blSet = make(map[string]bool, len(bl))
-					for _, item := range bl {
-						if ms, ok := item.(string); ok {
-							blSet[strings.ToLower(strings.TrimSpace(ms))] = true
-						}
-					}
-				}
-			}
-		}
+		rules = s.readListingRules(true)
+		sum.RulesAvailable = rules.ready
 	}
 
 	nowUnix := now.Unix()
@@ -2354,12 +2239,8 @@ func buildVectorLiveSummaryInternal(s *server, now time.Time, shmRes dpiShmReadR
 	var totalRx, totalTx int64
 
 	for _, mac := range macs {
-		dm, _ := devMap[mac].(map[string]any)
+		macKey, dm := listedDevice(mac, devMap[mac], simOn)
 		if dm == nil {
-			continue
-		}
-		macKey := strings.ToLower(strings.TrimSpace(mac))
-		if !simOn && (strings.HasPrefix(macKey, simMACPrefix) || dm["sim"] == true) {
 			continue
 		}
 		seenMAC[macKey] = true
@@ -2378,7 +2259,7 @@ func buildVectorLiveSummaryInternal(s *server, now time.Time, shmRes dpiShmReadR
 		}
 
 		status := asString(dm["status"])
-		if blSet[macKey] {
+		if rules.blocked[macKey] {
 			status = "blocked"
 		} else if status == "" {
 			status = "allowed"
@@ -2392,18 +2273,18 @@ func buildVectorLiveSummaryInternal(s *server, now time.Time, shmRes dpiShmReadR
 			RxBps:    rt.rxBps,
 			TxBps:    rt.txBps,
 		}
-		if ruleDevs != nil {
-			rRaw, ok := ruleDevs[mac]
-			if !ok {
-				rRaw = ruleDevs[macKey]
-			}
-			if rm, ok := rRaw.(map[string]any); ok {
-				if en, _ := rm["limit_enabled"].(bool); en {
-					vd.LimitEnabled = true
-					vd.DownMbps = numOf(rm["down_mbps"])
-					vd.UpMbps = numOf(rm["up_mbps"])
-				}
-			}
+		if isOnline && sum.DevicesAvailable {
+			vd.CounterGap = ipv6Only.counterGap(macKey, dm)
+		}
+		// 简表优先查原始键，只在键不存在时回退到规范键。
+		raw, found := rules.devices[mac]
+		if !found {
+			raw = rules.devices[macKey]
+		}
+		if rule, _ := raw.(map[string]any); rule["limit_enabled"] == true {
+			vd.LimitEnabled = true
+			vd.DownMbps = numOf(rule["down_mbps"])
+			vd.UpMbps = numOf(rule["up_mbps"])
 		}
 		devices = append(devices, vd)
 	}
@@ -2531,11 +2412,14 @@ func (s *server) apiVectorSync(w http.ResponseWriter, r *http.Request) {
 	if snap == nil {
 		snap = hub.RefreshSnapshotNow()
 	}
-	if len(snap.rawJSON) > 0 {
-		WritePrebuiltJSONv2(w, http.StatusOK, snap.rawJSON)
-		return
+	if snap != nil {
+		if raw := snap.vectorJSON(); len(raw) > 0 {
+			WritePrebuiltJSONv2(w, http.StatusOK, raw)
+			return
+		}
 	}
-	WriteJSONv2(w, http.StatusOK, snap)
+	// 预编码失败时也不能在读取侧重新编码已失效的原快照。
+	WritePrebuiltJSONv2(w, http.StatusInternalServerError, []byte(`{"ok":false,"error":"json encode failed"}`))
 }
 
 // RegisterCoreHubRoutes 供总装在 server.go handler() 中一键挂载 v6 核心聚合与排障端点。

@@ -165,6 +165,7 @@ function focusHotspotRank(r, apps, history, total, max) {
       }
       if (a.t >= 60) sub.push('使用 ' + fmtDur(a.t));
     }
+    if (a.preview) sub.push(esc(a.preview));
     if (a.inf > 0) sub.push('含推测 ' + bytes(a.inf));
     var pct = a.v / total * 100;
     return '<li data-mkey="aub:' + esc(a.id || name) + '">' + appGlyph(name, '') +
@@ -186,7 +187,7 @@ function focusHotspotRank(r, apps, history, total, max) {
 function focusHotspotApps(usage) {
   var entry = S.appUsage && S.appUsage[1];
   var status = dpiObservation();
-  var head = '<header class="fd-title"><h2>今日热点用量</h2>' +
+  var head = '<header class="fd-title"><h2>' + (usage && usage.clock_pending ? '热点用量记录' : '今日热点用量') + '</h2>' +
     '<span class="fd-status"><span class="fd-led' + (status.active ? ' ok' : '') + '"></span>DPI ' + esc(status.label) + '</span></header>';
   var list = usage ? appUsageBars(usage, 6, 'hotspot') : '';
   if (!list) list = '<div class="empty">' +
@@ -215,17 +216,18 @@ function appsOverview() {
   var pend = rulesPendingCount();
   var attr = selfAttribution();
   if (!attr.complete) active = '—';
-  return { active: active, total: rows.length, hsAppCnt: hsAppCnt, pend: pend, attr: attr };
+  var hsLabel = au && au.clock_pending ? '热点应用记录' : '热点今日应用';
+  return { active: active, total: rows.length, hsAppCnt: hsAppCnt, hsLabel: hsLabel, pend: pend, attr: attr };
 }
 
-// 融合布局中，概览数值同时是分段控件的标题。刷新只写数值，保留拖动中的透镜。
+// 融合布局中，概览数值同时是分段控件的标题。刷新只更新文字，保留拖动中的透镜。
 function appSwitchValues() {
   var summary = appsOverview();
-  return { active: summary.hsAppCnt, local: summary.active, rules: summary.pend };
+  return { active: summary.hsAppCnt, local: summary.active, rules: summary.pend, hsLabel: summary.hsLabel };
 }
 function appOverviewSwitch(current) {
   var values = appSwitchValues();
-  var tabs = [['active', '热点今日应用'], ['local', '本机活跃应用'], ['rules', '待确认规则']].map(function (tab) {
+  var tabs = [['active', values.hsLabel], ['local', '本机活跃应用'], ['rules', '待确认规则']].map(function (tab) {
     return [tab[0], '<span class="num">' + values[tab[0]] + '</span><span>' + tab[1] + '</span>'];
   });
   return '<div class="fd-hero fd-tabs">' + seg('apps-sub', tabs, current, 'small') + '</div>';
@@ -239,7 +241,7 @@ function appsHeroHtml() {
   var foot = '热点 DPI · ' + obs.label + ' · 自训工作台位于「分析 → DPI 与自训」';
 
   return '<div class="glass ahero"><div class="stats">' +
-      '<div><div class="l">热点今日应用</div><div class="v num">' + hsAppCnt + '</div></div><div class="hero-div"></div>' +
+      '<div><div class="l">' + summary.hsLabel + '</div><div class="v num">' + hsAppCnt + '</div></div><div class="hero-div"></div>' +
       '<div class="press" data-apps-host-jump="live" role="button" tabindex="0" title="点击打开本机守护实时管控" style="cursor:pointer"><div class="l">本机活跃应用</div><div class="v num">' + active + (summary.total > active ? '<small style="font-size:12px;color:var(--text-3)"> / ' + summary.total + '</small>' : '') + '</div></div><div class="hero-div"></div>' +
       '<div><div class="l">待确认新规则</div><div class="v num" style="color:' + (pend ? 'var(--orange)' : 'var(--text-1)') + '">' + pend + '</div></div><div class="hero-div"></div>' +
       '<div class="press" data-apps-host-jump="live" role="button" tabindex="0" title="实时网速 · 后台耗电耗流 · 本机防火墙" style="cursor:pointer"><div class="l">本机归因</div><div class="v" style="color:' + st[1] + '">' + st[0] + '</div></div></div>' +
@@ -256,6 +258,7 @@ function paintAppsObservation() {
     var values = appSwitchValues();
     $$('.fd-tabs button[data-v]', page).forEach(function (button) {
       setReading($('.num', button), String(values[button.dataset.v]));
+      if (button.dataset.v === 'active') setReading(button.lastElementChild, values.hsLabel);
     });
   } else if (focusLayout()) {
     var label = $('#p-apps [data-seg="apps-sub"] [data-v="rules"]');
@@ -385,8 +388,8 @@ function appsContent(focused) {
   if (S.appsSub !== 'rules') {
     var au = S.appUsage && S.appUsage[1] && S.appUsage[1].d;
     if (focused && S.appsScope !== 'local') return focusHotspotApps(au);
-    var hsHtml = (!focused && au && typeof appUsageBars === 'function' && (num(au.total_up) + num(au.total_down) > 0 || (au.history_status && au.history_status !== 'available')))
-      ? '<div class="sec" data-mkey="apps-hs-sec"><span>热点客户端活跃应用 <small>今日连接表可见字节</small></span><button class="linkish" data-act="go-dpi-studio">自训与覆盖率 ›</button></div>' +
+    var hsHtml = (!focused && au && typeof appUsageBars === 'function' && (au.clock_pending || num(au.total_up) + num(au.total_down) > 0 || (au.history_status && au.history_status !== 'available')))
+      ? '<div class="sec" data-mkey="apps-hs-sec"><span>热点客户端活跃应用 <small>' + (au.clock_pending ? '' : '今日') + '连接表可见字节</small></span><button class="linkish" data-act="go-dpi-studio">自训与覆盖率 ›</button></div>' +
         '<div class="glass" data-mkey="apps-hs-bars" style="padding:12px 14px">' + appUsageBars(au, 6) + '</div>'
       : '';
 
@@ -451,7 +454,7 @@ function appsContent(focused) {
         return '<div class="sni-row' + (inf && inf.shared ? ' is-shared-infra' : '') + '"><span class="dw" style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;width:100%"><span class="d mono">' + esc(s) + '</span>' + (inf ? infraBadgeHtml(inf) : '') + '</span></div>';
       }).join('') + '</div>' : '';
   var unknown = '<div class="glass sni" id="dpi-unknown"></div>';
-  var tools = '<div class="glass rows">' +
+  var tools = '<div class="glass rows" data-mkey="apps-rule-tools">' +
       (typeof fpFold === 'function' ? fpFold() : '') +
       (typeof rulepackFold === 'function' ? rulepackFold() : '') +
     '</div>';
@@ -537,6 +540,7 @@ function exportDiagBoxHtml() {
       '<div class="field">快速选择时间范围<div class="chips">' + [[15, '最近 15 分'], [60, '最近 1 小时'], [180, '最近 3 小时'], [360, '最近 6 小时']].map(function (x) {
         return '<button class="chip press' + (x[0] === (S.expMin || 60) ? ' on' : '') + '" data-exp-min="' + x[0] + '">' + x[1] + '</button>'; }).join('') + '</div></div>' +
       '<div class="grid2"><label class="field">起始<span class="box"><input type="datetime-local" id="exp-from" value="' + dtLocal(Date.now() - (S.expMin || 60) * 60000) + '"></span></label><label class="field">结束<span class="box"><input type="datetime-local" id="exp-to" value="' + dtLocal(Date.now()) + '"></span></label></div>' +
+      '<div class="note">统计与本机归因只导出所选时段内的记录，含起止时刻。另附导出时的设备信息、DPI 状态、IP 归属和规则快照。</div>' +
       '<label class="field">备注（可选）<span class="box ta"><textarea id="exp-notes" maxlength="2000" placeholder="例如：某游戏 UDP 未命中，附上时间段分析"></textarea></span></label>' +
       '<button class="btn pri wide press" data-act="export-build"' + (S.exporting ? ' disabled' : '') + '>' + ico('down') + (S.exporting ? '正在打包…' : '打包导出样本') + '</button><div id="exp-result" data-keep></div>' +
       '<div class="sec" style="margin-top:6px"><span>最近的导出</span><button class="linkish" data-act="export-list">刷新</button></div><div class="rows" id="exp-list" data-keep><div class="note">点「刷新」加载列表</div></div>' +
@@ -560,9 +564,10 @@ function buildExport(btn) {
   api.post('/api/export', { from: Math.floor(f / 1000), to: Math.floor(t / 1000), notes: notes ? [notes] : [] }, { timeout: 90000, maxTime: 85 }).then(function (r) {
     if (r.status !== 'ok') throw new Error(r.error || '打包失败');
     var tr = (r.manifest && r.manifest.tracks) || {};
+    var skipped = Object.keys(tr).reduce(function (n, k) { return n + (Number(tr[k].skipped_rows) || 0); }, 0);
     var result = $('#exp-result');
-    if (result) result.innerHTML = '<div class="note" style="margin-top:4px">' + uiSvg('check') + ' ' + esc(r.name) + ' · ' + bytes(r.size_bytes) + '<br>' + Object.keys(tr).map(function (k) { return esc(k) + (tr[k].included ? ' ' + tr[k].file_count + ' 个文件' : ' 无'); }).join(' · ') + '</div>';
-    toast('导出完成 · ' + bytes(r.size_bytes));
+    if (result) result.innerHTML = '<div class="note" style="margin-top:4px">' + uiSvg('check') + ' ' + esc(r.name) + ' · ' + bytes(r.size_bytes) + '<br>' + Object.keys(tr).map(function (k) { return esc(k) + (tr[k].included ? ' ' + esc(tr[k].file_count) + ' 个文件' : ' 无') + (tr[k].skipped_rows ? '，跳过 ' + esc(tr[k].skipped_rows) + ' 行无效记录' : ''); }).join(' · ') + '</div>';
+    toast('导出完成 · ' + bytes(r.size_bytes) + (skipped ? ' · 跳过 ' + skipped + ' 行无效记录' : ''), skipped ? 'warn' : 'ok');
     if (result && !document.hidden && S.page === 'stats' && S.aseg === 'dpi') loadExports();
   }).catch(function (e) { toast(errText(e), 'err'); }).then(function () {
     S.exporting = false;
@@ -577,19 +582,7 @@ function selfToggle(el, path) {
   api.post('/api/self/' + path, { enabled: on }).then(function (r) {
     var feedback = studioWriteFeedback(r, on, lbl);
     if (S.selfCfg && path !== 'toggle') S.selfCfg[path.split('/')[0] + '_enabled'] = on;
-    undoToast(feedback.text, function () {
-      var rev = !on;
-      return api.post('/api/self/' + path, { enabled: rev }).then(function (r2) {
-        var undo = studioWriteFeedback(r2, rev, lbl);
-        if (S.selfCfg && path !== 'toggle') S.selfCfg[path.split('/')[0] + '_enabled'] = rev;
-        if (el && el.isConnected) el.setAttribute('aria-checked', String(rev));
-        toast('已撤销 · ' + undo.text, undo.tone);
-        return loadApps();
-      }).then(function () {
-        if (S.page === 'apps') renderApps(false);
-        if (S.page === 'stats' && S.aseg === 'dpi') paintDpi();
-      });
-    }, { kind: feedback.tone });
+    presentStudioChange(r, feedback, lbl);
     setTimeout(function () { loadApps().then(function () { if (S.page === 'apps') renderApps(false); if (S.page === 'stats' && S.aseg === 'dpi') paintDpi(); }); }, 800);
   }).catch(function (e) { el.setAttribute('aria-checked', String(!on)); toast(errText(e), 'err'); }).then(function () { pend(el, false); });
 }

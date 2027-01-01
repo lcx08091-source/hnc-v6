@@ -3,9 +3,9 @@
 #
 # 正交契约 (T2 第 1 & 8 项):
 #   - [25:24] 0x03000000: Tier 1 实时档 0x01000000/0x03000000 (prio 0, 50% rate)
-#                         Tier 2 交互默认档 0x00000000/0x03000000 (prio 1, 35% rate, prio 9 u32 兜底)
+#                         Tier 2 交互默认档 0x00000000/0x03000000 (prio 1, 35% rate, 逐父类默认分类器)
 #                         Tier 3 后台大流档 0x03000000/0x03000000 (prio 2, 15% rate)
-#   - parent 1:<cid> 二级 fw 过滤器挂于 prio 2, 让同设备的单应用限速 app_limits (prio 1, 0xfc000000) 优先匹配;
+#   - parent 1:<cid> 二级 fw 过滤器挂于 prio 5/6, 让同设备的单应用限速 app_limits (prio 1/3, 0xfc000000) 优先匹配;
 #   - iptables 打标前判 -m mark --mark 0x0/0xfc000000, 跳过已被单应用限速打标的包;
 #   - 拆除/更新时若该设备仍有 app_limits 活跃 (run/app_limits.devs), 绝不盲删 prio 1, 并在拆除 app_qos 后自动补回 1:9eXX 默认兜底子类!
 #   - 五锁统一协议: 修改内核 tc 队列树期间协调获取 run/tc_action.lock (兼容 HNC_TC_LOCK_HELD 父子重入与超时防死锁)。
@@ -26,6 +26,8 @@ PLAN="$RUN/app_qos.plan"
 STATE="$RUN/app_qos.state"
 PENDING="$RUN/app_qos.pending"
 SIG="$RUN/app_qos.sig"
+BINDINGS="$RUN/app_qos.bindings"
+PROFILE="$RUN/app_qos.profile"
 LOG="$HNC_DIR/logs/app_qos.log"
 TCM="$HNC_DIR/bin/tc_manager.sh"
 
@@ -68,10 +70,8 @@ TIER_BG="${HNC_QOS_TIER3:-0x03000000}"
 APPLIM_MASK="${HNC_APPLIM_MASK:-0xfc000000}"
 ROOT_PREF=50
 ROOT_PREF_V6=51
-INNER_PREF_FW=2
-INNER_PREF_FW_V6=4
-INNER_PREF_ALL=9
-INNER_PREF_ALL_V6=10
+INNER_PREF_FW=5
+INNER_PREF_FW_V6=6
 
 [ ! -L "$RUN" ] && [ ! -L "$HNC_DIR/data" ] || exit 14
 mkdir -p "$HNC_DIR/logs" "$RUN" 2>/dev/null || exit 14
@@ -100,16 +100,16 @@ class_rate_ceil() {
 }
 
 
-# 当关闭某台设备的 app_qos 但该设备仍有 app_limits 时, 自动恢复 1:9eXX 兜底子类 + prio 9 过滤器, 严防逃逸至 1:9999!
+# 当关闭某台设备的 app_qos 但该设备仍有 app_limits 时, 自动恢复 1:9eXX 兜底子类及其过滤器, 严防逃逸至 1:9999!
 # 一个新子类必须在同一把动作锁内完成建类、挂叶子、绑定和读回；
 # 允许某个在建类尚无过滤器的例外只对本次确认新建的那个类生效。
 aq_bound() {
-    printf '%s\n' "$1" | awk -v c="$2" '$1=="F" && $2==c {
+    printf '%s\n' "$1" | awk -v c="$2" -v v6="${IPV6_OK:-1}" '$1=="F" && $2==c {
         if ($4=="all") a++; else if ($4=="ip") i++; else if ($4=="ipv6") v++
     } END {
-        if (a==1 && !i && !v) print "all"
-        else if (!a && i<=1 && v<=1) print (i?"4":"") (v?"6":"")
-        else exit 1
+        if (a>1 || i>1 || v>1 || (a && (i || v))) exit 1
+        if (a || (i && (v || !v6))) print "ready"
+        else print (i?"4":"") (v?"6":"")
     }'
 }
 
@@ -122,13 +122,7 @@ aq_filter_add() {
             bits=$TIER_RT; [ "$tier" != 3 ] || bits=$TIER_BG
             tc filter add dev "$dev" parent "1:$cid" protocol "$proto" prio "$pref" \
                 handle "$bits/$TIER_MASK" fw flowid "1:$child" 2>/dev/null ;;
-        2|default)
-            pref=$INNER_PREF_ALL
-            [ "$proto" != ipv6 ] || pref=$INNER_PREF_ALL_V6
-            tc filter add dev "$dev" parent "1:$cid" protocol "$proto" prio "$pref" u32 \
-                match u32 0 0 flowid "1:$child" 2>/dev/null ||
-                tc filter add dev "$dev" parent "1:$cid" protocol "$proto" prio "$pref" \
-                    matchall flowid "1:$child" 2>/dev/null ;;
+        2|default) tc_app_default_add "$dev" "$cid" "$child" "$proto" ;;
         *) return 1 ;;
     esac
 }
@@ -136,18 +130,19 @@ aq_filter_add() {
 aq_bind() {
     local dev=$1 cid=$2 child=$3 tier=$4 bound=$5 after
     case "$bound" in
-        all|46) return 0 ;;
+        ready) return 0 ;;
         4) aq_filter_add "$dev" "$cid" "$child" "$tier" ipv6 || return 1 ;;
         6) aq_filter_add "$dev" "$cid" "$child" "$tier" ip || return 1 ;;
         '')
             if ! aq_filter_add "$dev" "$cid" "$child" "$tier" all; then
-                aq_filter_add "$dev" "$cid" "$child" "$tier" ip &&
-                    aq_filter_add "$dev" "$cid" "$child" "$tier" ipv6 || return 1
+                aq_filter_add "$dev" "$cid" "$child" "$tier" ip || return 1
+                [ "$IPV6_OK" = 0 ] || aq_filter_add "$dev" "$cid" "$child" "$tier" ipv6 || return 1
             fi ;;
         *) return 1 ;;
     esac
     after=$(tc_app_tree_snapshot "$dev" "$cid") || return 1
-    case "$(aq_bound "$after" "$child")" in all|46) return 0 ;; *) return 1 ;; esac
+    case "$tier" in 1|3) after=$(printf '%s\n' "$after" | awk '$3==5||$3==6') || return 1 ;; esac
+    [ "$(aq_bound "$after" "$child")" = ready ]
 }
 
 aq_ensure_leaf() {
@@ -196,12 +191,31 @@ aq_recover_child() {
     rm -f "$marker"
 }
 
+aq_upgrade_tier() {
+    local dev=$1 cid=$2 child=$3 tier=$4 idx=$5 rows=$6 old type target pref proto kind handle current
+    old=$(printf '%s\n' "$rows" | awk -v c="$child" '$1=="F" && $2==c && ($3==2||$3==4)') || return 1
+    [ -n "$old" ] || { printf '%s\n' "$rows"; return 0; }
+    current=$(printf '%s\n' "$rows" | awk '$3==5||$3==6') || return 1
+    aq_bind "$dev" "$cid" "$child" "$tier" "$(aq_bound "$current" "$child")" || return 1
+    while read -r type target pref proto kind handle; do
+        [ "$idx" = "$(tc_ifindex "$dev")" ] && tc_lock_verify &&
+            tc filter del dev "$dev" parent "1:$cid" protocol "$proto" pref "$pref" handle "$handle" fw 2>/dev/null || return 1
+    done <<AQ_OLD_TIER
+$old
+AQ_OLD_TIER
+    tc_app_tree_snapshot "$dev" "$cid"
+}
+
 aq_child() {
     local dev=$1 cid=$2 child=$3 major=$4 tier=$5 rate=$6 ceil=$7 prio=$8
     local snap bound created=0 idx marker line mode=add sizes
     idx=$(tc_ifindex "$dev") || return 1
     marker="$RUN/tc_aq_new_$dev.$idx.$cid"
     snap=$(tc_app_tree_snapshot "$dev" "$cid") || return 1
+    # 旧 2/4 仍可按完整签名回收。先补新分类器，再逐条撤旧，切换失败可重试。
+    if [ "$tier" = 1 ] || [ "$tier" = 3 ]; then
+        snap=$(aq_upgrade_tier "$dev" "$cid" "$child" "$tier" "$idx" "$snap") || return 1
+    fi
     bound=$(aq_bound "$snap" "$child") || return 1
     if printf '%s\n' "$snap" | grep -Fxq "C $child"; then
         mode=change
@@ -326,17 +340,17 @@ aq_root_enable() {
     local dev=$1 mid=$2 cid=$3 rows current mask
     mask="$(dev_mark "$mid")/$DEV_MASK"
     rows=$(aq_root_rows "$dev" "$mid" "$cid") && current=$(aq_bound "$rows" "$cid") || return 1
-    case "$current" in all|46) return 0 ;; esac
+    [ "$current" != ready ] || return 0
     if [ -z "$current" ] && tc filter add dev "$dev" parent 1: protocol all pref "$ROOT_PREF" \
         handle "$mask" fw flowid "1:$cid" 2>/dev/null; then :
     else
         [ "$current" = 4 ] || tc filter add dev "$dev" parent 1: protocol ip pref "$ROOT_PREF" \
             handle "$mask" fw flowid "1:$cid" 2>/dev/null || return 1
-        [ "$current" = 6 ] || tc filter add dev "$dev" parent 1: protocol ipv6 pref "$ROOT_PREF_V6" \
+        [ "$current" = 6 ] || [ "$IPV6_OK" = 0 ] || tc filter add dev "$dev" parent 1: protocol ipv6 pref "$ROOT_PREF_V6" \
             handle "$mask" fw flowid "1:$cid" 2>/dev/null || return 1
     fi
     rows=$(aq_root_rows "$dev" "$mid" "$cid") || return 1
-    case "$(aq_bound "$rows" "$cid")" in all|46) return 0 ;; *) return 1 ;; esac
+    [ "$(aq_bound "$rows" "$cid")" = ready ]
 }
 
 aq_root_remove() {
@@ -369,14 +383,15 @@ teardown_dev() {
     tc_device_class_owned "$dev" "$cid" &&
         aq_recover_child "$dev" "$cid" "$RUN/tc_aq_new_$dev.$idx.$cid" "$idx" &&
         tc_app_tree_owned "$dev" "$cid" && aq_root_rows "$dev" "$mid" "$cid" >/dev/null || return 1
-    for tier in 1 3 2; do
+    for tier in 1 3; do
         tc_remove_inner_child "$dev" "$cid" "$(child_minor "$mid" "$tier")" || return 1
     done
-    aq_root_remove "$dev" "$mid" "$cid" "$idx" || return 1
     snapshot=$(tc_app_tree_snapshot "$dev" "$cid") || return 1
     if printf '%s\n' "$snapshot" | grep -Eq '^C 90[0-3][0-9a-f]$'; then
         restore_applim_default_child "$dev" "$mid" || return 1
     fi
+    tc_app_drop_default "$dev" "$cid" "$(child_minor "$mid" 2)" "$idx" &&
+        aq_root_remove "$dev" "$mid" "$cid" "$idx" || return 1
     [ "$idx" = "$(tc_ifindex "$dev")" ]
 }
 
@@ -414,7 +429,8 @@ children_ok() {
     [ -n "$all" ] || return 1
     tc_budget_shared "$iface" "$all" || rc=$?
     case "$rc" in 0) ;; 1) shared=0 ;; *) return 1 ;; esac
-    printf '%s\n' "$all" | awk -v mids="$*" -v shared="$shared" "$TC_RATE_AWK$TC_APP_BUDGET_AWK"'
+    printf '%s\n' "$all" | awk -v aq_one="$AQ_ONE" -v aq_two="$AQ_TWO" \
+        -v mids="$*" -v shared="$shared" "$TC_RATE_AWK$TC_APP_BUDGET_AWK"'
         $1=="class" && $2=="htb" && $4=="parent" {
             ab_read()
             count[$3]++; parent[$3]=$5; prio[$3]=ap
@@ -442,11 +458,12 @@ children_ok() {
 aq_ready() {
     local dev=$1 mid=$2 cid=$3 snap leaf rows t child main alt
     snap=$(tc_app_tree_snapshot "$dev" "$cid") || return 1
+    if printf '%s\n' "$snap" | awk '$1=="G" || $1=="H" || ($1=="F"&&($3==2||$3==4)){found=1}END{exit !found}'; then return 1; fi
     rows=$(aq_root_rows "$dev" "$mid" "$cid") || return 1
-    case "$(aq_bound "$rows" "$cid")" in all|46) ;; *) return 1 ;; esac
+    [ "$(aq_bound "$rows" "$cid")" = ready ] || return 1
     for t in 1 2 3; do
         child=$(child_minor "$mid" "$t")
-        case "$(aq_bound "$snap" "$child")" in all|46) ;; *) return 1 ;; esac
+        [ "$(aq_bound "$snap" "$child")" = ready ] || return 1
         leaf=$(tc_leaf "$dev" "$child") || return 1
         main=$(leaf_major "$mid" "$t")
         alt=$(printf '%x' "$((0x$main+0x3000))")
@@ -478,20 +495,27 @@ build_dev() {
         AQ_NEW="$dev $mid"
     fi
     aq_parent_leaf "$dev" "$cid" "$idx" remove || return 1
-    if printf '%s\n' "$snapshot" | grep -Fxq "C $(applim_def_minor "$mid")"; then
-        tc_remove_inner_child "$dev" "$cid" "$(applim_def_minor "$mid")" || return 1
-    fi
     # 先建立兜底队列；如分类器安装失败，未分类流量仍有去处。
     for t in 2 1 3; do
         case "$t" in 1) p=0; r=$3 ;; 2) p=1; r=$4 ;; 3) p=2; r=$5 ;; esac
         child=$(child_minor "$mid" "$t")
-        aq_child "$dev" "$cid" "$child" "$(leaf_major "$mid" "$t")" "$t" "$r" "$ceil" "$p" || return 1
+        if [ "$t" = 2 ] && ! tc_app_guard_ready "$snapshot" F; then
+            tc_app_guard_begin "$dev" "$cid" "$idx" || return 1
+        fi
+        if ! aq_child "$dev" "$cid" "$child" "$(leaf_major "$mid" "$t")" "$t" "$r" "$ceil" "$p"; then
+            tc_app_guard_end "$dev" "$cid" "$idx" || log_error "pending default path on $dev 1:$cid"
+            return 1
+        fi
+        if [ "$t" = 2 ]; then
+            tc_app_guard_end "$dev" "$cid" "$idx" &&
+                tc_app_drop_default "$dev" "$cid" "$(applim_def_minor "$mid")" "$idx" || return 1
+        fi
     done
     aq_root_enable "$dev" "$mid" "$cid" &&
         aq_ready "$dev" "$mid" "$cid" && children_ok "$dev" "$mid" &&
         [ "$idx" = "$(tc_ifindex "$dev")" ] || return 1
     AQ_NEW=""
-    log "verified $dev mid=$mid class=1:$cid rate=$rate ceil=$ceil (50/35/15)"
+    log "verified $dev mid=$mid class=1:$cid rate=$rate ceil=$ceil ($AQ_ONE/$AQ_TWO/$AQ_THREE)"
 }
 
 IPT=${HNC_IPT:-"iptables -w 2"}
@@ -500,81 +524,29 @@ IPV6_OK=""
 IPT_RESTORE_BIN=""
 IP6T_RESTORE_BIN=""
 
-resolve_restore_bin() {
-    local base_cmd=$1 restore_name=$2 env_override=$3 custom_ipt=$4 _bin _dir
-    if [ -n "$env_override" ]; then
-        command -v "${env_override%% *}" >/dev/null 2>&1 && { printf '%s' "$env_override"; return 0; }
-        return 1
-    fi
-    [ -n "$custom_ipt" ] && return 1
-    _bin=$(command -v "${base_cmd%% *}" 2>/dev/null) || return 1
-    case "$_bin" in
-        */*)
-            _dir=${_bin%/*}
-            if [ -x "$_dir/$restore_name" ]; then
-                printf '%s' "$_dir/$restore_name"
-                return 0
-            fi
-            [ -n "$HNC_TEST_MODE" ] && return 1
-            ;;
-    esac
-    [ -n "$HNC_TEST_MODE" ] && return 1
-    command -v "$restore_name" 2>/dev/null || return 1
-}
-
-_aq_probe_wait_bin() {
-    local _b="$1" _rc
-    "$_b" -w 2 -t filter -L -n >/dev/null 2>&1
-    _rc=$?
-    if [ "$_rc" -eq 2 ]; then
-        "$_b" -w -t filter -L -n >/dev/null 2>&1
-        _rc=$?
-        if [ "$_rc" -eq 2 ]; then
-            printf '%s\n' "$_b"
-        else
-            printf '%s -w\n' "$_b"
-        fi
-    else
-        # rc=0 或 rc=4(短暂 xtables 锁竞争超时)等非语法错误: 保持 -w 2 绝不误剥!
-        printf '%s -w 2\n' "$_b"
-    fi
-}
-
 probe_ipv6() {
     local rc=0
     tc_lock_verify || return 1
     if [ -z "${HNC_IPT:-}" ] && [ -z "${HNC_TEST_MODE:-}" ] && command -v iptables >/dev/null 2>&1; then
-        IPT=$(_aq_probe_wait_bin iptables)
+        IPT=$(tc_probe_ipt_wait iptables)
     fi
     if [ -z "${HNC_IP6T:-}" ] && [ -z "${HNC_TEST_MODE:-}" ] && command -v ip6tables >/dev/null 2>&1; then
-        IP6T=$(_aq_probe_wait_bin ip6tables)
+        IP6T=$(tc_probe_ipt_wait ip6tables)
     fi
-    IPT_RESTORE_BIN=$(resolve_restore_bin "$IPT" "iptables-restore" "${HNC_IPT_RESTORE:-}" "${HNC_IPT:-}")
+    IPT_RESTORE_BIN=$(tc_app_restore_bin "$IPT" "iptables-restore" "${HNC_IPT_RESTORE:-}" "${HNC_IPT:-}")
     tc_app_ipv6_probe "$IP6T" "$AQ_TMP" "$RUN/app_qos.ip6" mangle || rc=$?
     case "$rc" in
         0)
             IPV6_OK=1
-            IP6T_RESTORE_BIN=$(resolve_restore_bin "$IP6T" "ip6tables-restore" "${HNC_IP6T_RESTORE:-}" "${HNC_IP6T:-}") ;;
+            IP6T_RESTORE_BIN=$(tc_app_restore_bin "$IP6T" "ip6tables-restore" "${HNC_IP6T_RESTORE:-}" "${HNC_IP6T:-}") ;;
         8) IPV6_OK=0 ;;
         *) log_error "IPv6 mangle state unavailable; preserving previous queues"; return 1 ;;
     esac
     return 0
 }
 
-run_restore_noflush() {
-    local rbin=$1 batch=$2 _rc
-    [ -n "$rbin" ] && [ -s "$batch" ] || return 1
-    # 仅参数错误允许换写法。等待 xtables 期间锁和热点代次都可能改变。
-    tc_lock_verify && aq_session_current || return 1
-    $rbin -w 2 --noflush < "$batch" 2>/dev/null
-    _rc=$?
-    [ "$_rc" = 2 ] || return "$_rc"
-    tc_lock_verify && aq_session_current || return 1
-    $rbin -w --noflush < "$batch" 2>/dev/null
-    _rc=$?
-    [ "$_rc" = 2 ] || return "$_rc"
-    tc_lock_verify && aq_session_current || return 1
-    $rbin --noflush < "$batch" 2>/dev/null
+aq_restore_ready() {
+    tc_lock_verify && aq_session_current
 }
 
 replay_qos_batch_fallback() {
@@ -748,45 +720,51 @@ aq_reconcile_hooks() {
 
 ipt_build() {
     [ -n "$IPV6_OK" ] || return 1
-    local v4_batch="$AQ_TMP/v4" v6_batch="$AQ_TMP/v6" v6_neigh="" _n6_raw="" T batch rbin rows
-    # 纯槽位计划不重建历史邻居地址，保留两族 MAC 与队列归属。
+    local v4_batch="$AQ_TMP/v4" v6_batch="$AQ_TMP/v6" dev idx T batch rbin rows multi=0
+    # 逐出口取邻居，未归属的地址不跨出口展开。避免多口邻居总表超过 exec 参数上限。
+    : > "$AQ_TMP/neighbors" || return 1
     if [ "$IPV6_OK" = 1 ] && [ -z "$AQ_SLOT_GEN" ]; then
-        _n6_raw=$(ip -6 neigh show dev "$IFACE" 2>/dev/null) ||
-            _n6_raw=$(ip neigh show dev "$IFACE" 2>/dev/null) || return 1
-        v6_neigh=$(printf '%s\n' "$_n6_raw" | awk "$TC_IPV6_AWK"'
-            $1 ~ /:/ && $NF != "FAILED" && $NF != "INCOMPLETE" {
-                k=v6key($1)
-                if(!k)next
-                for(i=2;i<NF;i++) if($i=="lladdr") {
-                    m=tolower($(i+1))
-                    if(owner[k] && owner[k]!=m)ambiguous[k]=1
-                    owner[k]=m;addr[k]=tolower($1)
-                }
-            }
-            END{for(k in owner) if(!ambiguous[k]) print owner[k],addr[k]}' | sort | tr "\n" ";")
-    fi
-
-    awk -v iface="$IFACE" -v cm="$CHAIN_MARK" -v ch="$CHAIN" -v ci="$CHAIN_IP" \
-        -v dmask="$DEV_MASK" -v amask="$APPLIM_MASK" -v rt="$TIER_RT" -v bg="$TIER_BG" -v tmask="$TIER_MASK" \
-        -v v4f="$v4_batch" -v v6f="$v6_batch" -v has6="$IPV6_OK" -v neigh="$v6_neigh" '
-        BEGIN {
-            if (has6 == 1 && neigh != "") {
-                nn = split(neigh, arr, ";")
-                for (k = 1; k <= nn; k++) {
-                    if (split(arr[k], kv, " ") == 2 && mac6_cnt[kv[1]] < 8) {
-                        mac6_cnt[kv[1]]++
-                        mac6[kv[1], mac6_cnt[kv[1]]] = kv[2]
+        while read -r dev idx; do
+            ip -6 neigh show dev "$dev" > "$AQ_TMP/neigh" 2>/dev/null ||
+                ip neigh show dev "$dev" > "$AQ_TMP/neigh" 2>/dev/null || return 1
+            awk -v dev="$dev" "$TC_IPV6_AWK"'
+                $1 ~ /:/ && $NF != "FAILED" && $NF != "INCOMPLETE" {
+                    k=v6key($1)
+                    if(!k)next
+                    for(i=2;i<NF;i++) if($i=="lladdr") {
+                        m=tolower($(i+1))
+                        if(owner[k] && owner[k]!=m)ambiguous[k]=1
+                        owner[k]=m;addr[k]=tolower($1)
                     }
                 }
-            }
+                END{for(k in owner)if(!ambiguous[k])print dev,owner[k],addr[k]}' "$AQ_TMP/neigh" >> "$AQ_TMP/neighbors" || return 1
+        done <<EOF
+$AQ_TARGETS
+EOF
+    fi
+    LC_ALL=C sort "$AQ_TMP/neighbors" > "$AQ_TMP/sorted" || return 1
+    [ "$AQ_TARGETS" = "$IFACE $AQ_IDX" ] || multi=1
+    awk -v multi="$multi" -v iface="$IFACE" -v cm="$CHAIN_MARK" -v ch="$CHAIN" -v ci="$CHAIN_IP" \
+        -v dmask="$DEV_MASK" -v amask="$APPLIM_MASK" -v rt="$TIER_RT" -v bg="$TIER_BG" -v tmask="$TIER_MASK" \
+        -v v4f="$v4_batch" -v v6f="$v6_batch" -v has6="$IPV6_OK" '
+        BEGIN {
             print "*mangle" > v4f
             printf ":%s - [0:0]\n:%s - [0:0]\n:%s - [0:0]\n", cm, ch, ci > v4f
-            printf "-A %s ! -o %s -j RETURN\n", ch, iface > v4f
+            if(!multi)printf "-A %s ! -o %s -j RETURN\n", ch, iface > v4f
             if (has6 == 1) {
                 print "*mangle" > v6f
                 printf ":%s - [0:0]\n:%s - [0:0]\n:%s - [0:0]\n", cm, ch, ci > v6f
-                printf "-A %s ! -o %s -j RETURN\n", ch, iface > v6f
+                if(!multi)printf "-A %s ! -o %s -j RETURN\n", ch, iface > v6f
             }
+        }
+        FILENAME==ARGV[1] {
+            if(mac6_cnt[$1,$2]<8)mac6[$1,$2,++mac6_cnt[$1,$2]]=$3
+            next
+        }
+        $1 == "iface" {
+            iface=$2
+            output=multi?" -o " iface:""
+            next
         }
         $1 == "dev" {
             mid = $2 + 0; mac = tolower($3); ip = $4
@@ -796,13 +774,13 @@ ipt_build() {
                 if (has6 == 1)
                     printf "-A %s -i %s -m mac --mac-source %s -m mark --mark 0x0/%s -j MARK --set-xmark %s/%s\n", cm, iface, mac, dmask, dmark, dmask > v6f
             }
-            printf "-A %s -m mark --mark %s/%s -g %s\n", ch, dmark, dmask, ci > v4f
+            printf "-A %s%s -m mark --mark %s/%s -g %s\n", ch, output, dmark, dmask, ci > v4f
             if (ip != "")
-                printf "-A %s -d %s -m mark --mark 0x0/%s -g %s\n", ch, ip, amask, ci > v4f
+                printf "-A %s%s -d %s -m mark --mark 0x0/%s -g %s\n", ch, output, ip, amask, ci > v4f
             if (has6 == 1) {
-                printf "-A %s -m mark --mark %s/%s -g %s\n", ch, dmark, dmask, ci > v6f
-                for (j = 1; j <= mac6_cnt[mac]; j++)
-                    printf "-A %s -d %s -m mark --mark 0x0/%s -g %s\n", ch, mac6[mac, j], amask, ci > v6f
+                printf "-A %s%s -m mark --mark %s/%s -g %s\n", ch, output, dmark, dmask, ci > v6f
+                for (j = 1; j <= mac6_cnt[iface,mac]; j++)
+                    printf "-A %s%s -d %s -m mark --mark 0x0/%s -g %s\n", ch, output, mac6[iface,mac,j], amask, ci > v6f
             }
         }
         $1 == "ip" {
@@ -823,7 +801,7 @@ ipt_build() {
                 close(v6f)
             }
         }
-    ' "$PLAN" || return 1
+    ' "$AQ_TMP/sorted" "$PLAN" || return 1
     for T in "$IPT" "$([ "$IPV6_OK" = 1 ] && echo "$IP6T")"; do
         [ -n "$T" ] || continue
         if [ "$T" = "$IPT" ]; then batch=$v4_batch; rbin=$IPT_RESTORE_BIN
@@ -834,8 +812,9 @@ ipt_build() {
         fi
         # 若仅入口重复或顺序漂移，复用已逐条核验的分类链。
         if ! aq_family_matches "$batch" "$rows" 1; then
-            run_restore_noflush "$rbin" "$batch" ||
-                replay_qos_batch_fallback "$T" "$batch" || return 1
+            tc_app_restore "$rbin" "$batch" aq_restore_ready || {
+                [ "$?" != 14 ] && replay_qos_batch_fallback "$T" "$batch" || return 1
+            }
             rows=$(aq_family_rows "$T") || return 1
         fi
         aq_session_current && aq_reconcile_hooks "$T" "$rows" || return 1
@@ -870,13 +849,24 @@ aq_validate_plan() {
         }
         !NF {next}
         $1=="iface" {
-            if(++ifaces!=1||NF!=2||$2!~/^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$/||length($2)>15||$2=="ifb0"||$2=="lo")exit 1
+            if(++ifaces>64 || ratios || epoch || addresses || (NF!=2&&NF!=3) || names[$2]++ ||
+               $2!~/^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$/ || length($2)>15 || $2~/[.][.]/ || $2=="ifb0" || $2=="lo")exit 1
+            if(NF==2)legacy=1
+            if((legacy && ifaces>1) || (NF==3 && ($3!~/^[1-9][0-9]*$/ || $3+0>2147483647 || indexes[$3]++)))exit 1
             next
         }
         $1=="dev" {
-            if(!ifaces || (NF!=3 && NF!=4) || $2!~/^[1-9][0-9]?$/ || !mac($3) ||
-                mids[$2]++ || macs[tolower($3)]++ || (NF==4 && (!ipv4($4)||ips[$4]++)))exit 1
-            devices++; next
+            if(!ifaces || ratios || epoch || addresses || (NF!=3 && NF!=4) || $2!~/^[1-9][0-9]?$/ || !mac($3) ||
+                mids[ifaces,$2]++ || macs[ifaces,tolower($3)]++ || (NF==4 && (!ipv4($4)||ips[ifaces,$4]++)))exit 1
+            if(ifaces==1)owner[$2]=tolower($3)
+            if(owner[$2]!=tolower($3))exit 1
+            devices++;ndevs[ifaces]++;next
+        }
+        $1=="ratios" {
+            if(!devices || ratios++ || epoch || addresses || NF!=4 || $2!~/^[0-9][0-9]$/ ||
+               $3!~/^[0-9][0-9]$/ || $4!~/^[0-9][0-9]$/ || $2<50 || $2>70 || $3<20 ||
+               $3>35 || $4<10 || $4>15 || $2+$3+$4!=100)exit 1
+            next
         }
         $1=="epoch" {
             if(!devices || epoch!="" || addresses || $0!~/^epoch [1-9][0-9]*$/ ||
@@ -892,6 +882,7 @@ aq_validate_plan() {
         {exit 1}
         END{
             if(epoch!="" && !addresses)exit 1
+            for(i=1;i<=ifaces;i++)if(!ndevs[i] || ndevs[i]!=ndevs[1])exit 1
             if(addresses)print (epoch!=""?epoch:"-")
         }' "$PLAN"
 }
@@ -906,8 +897,56 @@ aq_slot_generation() {
         [ "$AQ_IDX" = "$(tc_marker_value "$RUN/tc_ifindex_$IFACE")" ] &&
         stat -c '%d:%i:%s:%Y' "$RUN/hnc_state" "$rules" 2>/dev/null
 }
+# 计划和实际清单都只作候选，写入前后再次确认每个 ifindex 及主口。
+aq_targets_current() {
+    local dev idx targets=$AQ_TARGETS
+    [ -n "$targets" ] || return 0
+    # 逐设备只复核当前口，在写批次前后再核实全表，避免多口遍历的平方开销。
+    if [ "$#" = 2 ]; then targets="$1 $2"; fi
+    if [ "$AQ_STAMPED" = 1 ]; then
+        [ "$(tc_marker_value "$RUN/hnc_state")" = "ACTIVE:$IFACE" ] || return 1
+    fi
+    while read -r dev idx; do
+        tc_ifindex "$dev" "$idx" &&
+            [ "$idx" = "$(tc_marker_value "$RUN/tc_ifindex_$dev")" ] || return 1
+    done <<EOF
+$targets
+EOF
+}
 aq_slot_current() {
-    [ -z "$AQ_SLOT_GEN" ] || [ "$AQ_SLOT_GEN" = "$(aq_slot_generation)" ]
+    aq_targets_current "$@" && { [ -z "$AQ_SLOT_GEN" ] || [ "$AQ_SLOT_GEN" = "$(aq_slot_generation)" ]; }
+}
+
+aq_read_targets() {
+    local dev idx ratios
+    IFACE=$(awk '$1=="iface"{print $2;exit}' "$PLAN") || return 1
+    [ -n "$IFACE" ] || return 0
+    tc_valid_iface "$IFACE" && AQ_IDX=$(tc_ifindex "$IFACE") || return 1
+    AQ_TARGETS=$(awk -v idx="$AQ_IDX" '$1=="iface"{print $2,($3!=""?$3:idx)}' "$PLAN") || return 1
+    if awk '$1=="iface"&&NF==3{stamped=1} END{exit !stamped}' "$PLAN"; then AQ_STAMPED=1; fi
+    ratios=$(awk '$1=="ratios"{print $2,$3,$4}' "$PLAN") || return 1
+    if [ -n "$ratios" ]; then
+        set -- $ratios
+        AQ_ONE=$1; AQ_TWO=$2; AQ_THREE=$3
+    fi
+    if [ -e "$AQ_TMP/profile" ]; then
+        awk '$1=="iface"||$1=="ratios"' "$PLAN" > "$AQ_TMP/selection" &&
+            cmp -s "$AQ_TMP/profile" "$AQ_TMP/selection" || return 1
+    elif [ "$AQ_STAMPED" = 1 ]; then
+        [ -z "$ratios" ] || return 1
+        # 升级过渡期只有应用限速清单。忽略 retire，按名称比对，不要求主口排在字典序第一。
+        [ -f "$AQ_TMP/targets" ] && printf '%s\n' "$AQ_TARGETS" | awk '
+            FILENAME==ARGV[1]{if($3=="active"){a[$1]=$2;n++};next}
+            {if(a[$1]!=$2)exit 1;n--} END{if(n)exit 1}' "$AQ_TMP/targets" - || return 1
+    elif [ -f "$AQ_TMP/targets" ]; then
+        awk -v primary="$IFACE" -v idx="$AQ_IDX" '$3=="active"&&($1!=primary||$2!=idx){exit 1}' "$AQ_TMP/targets" || return 1
+    fi
+    aq_targets_current || return 1
+    while read -r dev idx; do
+        tc_htb_owned "$dev" || return 1
+    done <<EOF
+$AQ_TARGETS
+EOF
 }
 
 # 仅带动态地址的计划需要核对会话。无代次的旧地址只供无锁、无 PID 的旧档使用。
@@ -927,12 +966,21 @@ aq_drop_ips() {
 # 计划由调度器生成，安装前后重新核对持久化开关、槽号与在线表。
 # 避免排队期间撤销的应用策略、DHCP 换主或转给弱网的父类被旧计划抢回。
 aq_check_clients() {
-    local clients="$AQ_TMP/clients" rc=0 slots=0
-    sh "$HNC_DIR/bin/tc_restore_plan.sh" "$IFACE" --clients > "$clients" || rc=$?
+    local dev idx
+    while read -r dev idx; do
+        [ -n "$dev" ] || continue
+        aq_check_target "$dev" || return 1
+    done <<EOF
+$AQ_TARGETS
+EOF
+}
+aq_check_target() {
+    local target=$1 clients="$AQ_TMP/clients" rc=0 slots=0
+    sh "$HNC_DIR/bin/tc_restore_plan.sh" "$target" --clients > "$clients" || rc=$?
     if [ "$rc" = 3 ] && [ ! -s "$clients" ]; then
         # 只接受调度器明确生成的纯槽位计划。会话失效之后临时移除地址
         # 的副本不能绕过原本对本地 IP、远端分类和 epoch 的归属检查。
-        awk '!NF || ($1=="iface" && NF==2){next}
+        awk '!NF || $1=="iface" || $1=="ratios"{next}
             $1=="dev" && NF==3 {n++;next}
             {bad=1} END{exit (bad || !n)}' "$AQ_RAW_PLAN" || return 1
         if [ -z "$AQ_SLOT_GEN" ]; then
@@ -944,7 +992,7 @@ aq_check_clients() {
     else
         [ "$rc" = 0 ] && [ -z "$AQ_SLOT_GEN" ] || return 1
     fi
-    awk -v slots="$slots" '
+    awk -v slots="$slots" -v target="$target" '
         FILENAME==ARGV[1] {
             if($1!="client" || NF!=10)exit 1
             m=$2
@@ -954,7 +1002,8 @@ aq_check_clients() {
             }
             next
         }
-        $1=="dev"{
+        $1=="iface"{here=$2; next}
+        here==target && $1=="dev"{
             m=tolower($3)
             if(!(m in owner) || owner[m]!=$2 || (NF==4 && addr[m]!=$4))exit 1
             delete owner[m]
@@ -989,6 +1038,9 @@ aq_inputs_current() {
         tc_app_snapshot_current "$HNC_DIR/data/app_limits.flat" "$AQ_TMP/app_limits.flat" &&
         tc_app_snapshot_current "$RUN/app_limits.devs" "$AQ_TMP/app_limits.devs" &&
         tc_app_snapshot_current "$RUN/app_limits.tree" "$AQ_TMP/app_limits.tree" &&
+        tc_app_snapshot_current "$PROFILE" "$AQ_TMP/profile" &&
+        tc_app_snapshot_current "$RUN/app_limits.targets" "$AQ_TMP/targets" &&
+        tc_app_snapshot_current "$BINDINGS" "$AQ_TMP/bindings" &&
         tc_app_snapshot_current "$STATE" "$AQ_TMP/app_qos.state" &&
         tc_app_snapshot_current "$PENDING" "$AQ_TMP/app_qos.pending"
 }
@@ -999,6 +1051,23 @@ aq_save_rows() {
     else
         rm -f "$1"
     fi
+}
+
+# 保留旧的两列 state/pending 文件供其它管理入口使用。按接口、父类记录
+# 本次实际接管的接口代次，防止退役凭据在同名接口重建后删除新队列。
+aq_read_bindings() {
+    [ -f "$AQ_TMP/bindings" ] || return 0
+    LC_ALL=C awk '
+        NF!=3 || $1!~/^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$/ || length($1)>15 ||
+        $2!~/^([1-9][0-9]?|100)$/ || $3!~/^[1-9][0-9]*$/ || $3+0>2147483647 || seen[$1,$2]++ {exit 1}
+        {print $1,$2,$3}' "$AQ_TMP/bindings"
+}
+aq_save_bindings() {
+    [ "$AQ_BINDINGS" != "$1" ] || return 0
+    aq_save_rows "$BINDINGS" "$1" || return 1
+    AQ_BINDINGS=$1
+    rm -f "$AQ_TMP/bindings" &&
+        tc_app_state_copy "$BINDINGS" "$AQ_TMP/bindings" && [ "$AQ_BINDINGS" = "$(aq_read_bindings)" ]
 }
 
 # 退役及直接叶子恢复都成功后再清理凭据。其它设备仅留 pending 时仍需保留入口。
@@ -1017,14 +1086,20 @@ aq_teardown() {
     if [ "$rest" = "$AQ_SAVED" ] && [ "$pending" = "$AQ_PENDING" ]; then return 0; fi
     if [ -z "$rest$pending" ]; then ipt_remove || return 1; fi
     aq_inputs_current && aq_save_rows "$STATE" "$rest" && aq_save_rows "$PENDING" "$pending" &&
+        aq_save_bindings "$(printf '%s\n' "$AQ_BINDINGS" | awk -v d="$dev" -v c="$cid" 'NF&&($1!=d||$2!=c)')" &&
         rm -f "$SIG"
 }
 
 aq_retire() {
-    local dev=$1 mid=$2 cid line snap
+    local dev=$1 mid=$2 cid line snap bound live
     tc_valid_iface "$dev" && [ "$dev" != ifb0 ] && [ "$dev" != lo ] || return 1
     case "$mid" in [1-9]|[1-9][0-9]) ;; *) return 1 ;; esac
     cid=$(class_for_mid "$mid")
+    bound=$(printf '%s\n' "$AQ_BINDINGS" | awk -v d="$dev" -v c="$cid" '$1==d&&$2==c{print $3}') || return 1
+    if [ -n "$bound" ]; then
+        if ! live=$(tc_ifindex "$dev"); then tc_missing_dev "$dev"; return $?; fi
+        [ "$live" = "$bound" ] || return 0
+    fi
     teardown_dev "$dev" "$mid" || return 1
     [ "${HNC_SKIP_ENSURE_CLASS:-0}" != 1 ] || return 0
     line=$(tc_class_line "$dev" "$cid") || return 1
@@ -1037,12 +1112,15 @@ aq_retire() {
 }
 
 aq_sync() {
-    local old desired combined oldsig sig rows dev cid mid ip mac rc=0 key
+    local old desired combined oldsig sig rows dev cid mid ip mac rc=0 key idx bindings held
     old="$AQ_SAVED
 $AQ_PENDING"
     desired=$(awk '$1=="iface"{d=$2}$1=="dev"{print d,($2==1?100:$2)}' "$PLAN") || return 1
     combined=$(printf '%s\n%s\n' "$old" "$desired" | awk 'NF && !seen[$0]++') || return 1
-    rows=$(awk '$1=="dev"{print $2,tolower($3),$4}' "$PLAN") || return 1
+    rows=$(awk -v idx="${AQ_IDX:-0}" '$1=="iface"{d=$2;i=($3!=""?$3:idx)}
+        $1=="dev"{print d,i,$2,tolower($3),$4}' "$PLAN") || return 1
+    bindings=$(printf '%s\n' "$rows" | awk 'NF{print $1,($3==1?100:$3),$2}') || return 1
+    held=$(printf '%s\n%s\n' "$bindings" "$AQ_BINDINGS" | awk 'NF && !seen[$1,$2]++') || return 1
     sig=$(_aq_hash_stream < "$PLAN") || return 1
     key=$(printf '%s\n' "$desired" | _aq_hash_stream) || return 1
     [ -n "$key" ] && [ -n "$sig" ] || return 1
@@ -1056,6 +1134,7 @@ $AQ_PENDING"
             exit 14
         }
     fi
+    aq_save_bindings "$held" && aq_inputs_current || return 1
     if [ -n "$combined" ] && { [ "$AQ_SAVED" != "$desired" ] || [ -n "$AQ_PENDING" ]; }; then
         aq_save_rows "$PENDING" "$combined" &&
             printf '%s\n' "$combined" > "$AQ_TMP/app_qos.pending" && aq_inputs_current || return 1
@@ -1069,30 +1148,34 @@ $AQ_PENDING"
 $combined
 EOF
     if [ -z "$desired" ]; then
-        aq_inputs_current && ipt_remove && aq_inputs_current && rm -f "$STATE" "$SIG" "$PENDING"
+        aq_inputs_current && ipt_remove && aq_inputs_current && rm -f "$STATE" "$SIG" "$PENDING" "$BINDINGS"
         return $?
     fi
-    while read -r mid mac ip; do
+    while read -r dev idx mid mac ip; do
         [ -n "$mid" ] || continue
-        tc_lock_verify && aq_slot_current && [ "$AQ_IDX" = "$(tc_ifindex "$IFACE")" ] || return 1
+        tc_lock_verify && aq_slot_current "$dev" "$idx" || return 1
         cid=$(class_for_mid "$mid")
-        if children_ok "$IFACE" "$mid" && aq_ready "$IFACE" "$mid" "$cid"; then continue; fi
+        if children_ok "$dev" "$mid" && aq_ready "$dev" "$mid" "$cid"; then continue; fi
         AQ_NEW=""
-        if ! build_dev "$IFACE" "$mid" "$ip"; then
-            log_error "build or readback failed on $IFACE mid=$mid"
-            if [ "$AQ_NEW" = "$IFACE $mid" ]; then
-                aq_retire "$IFACE" "$mid" || log_error "rollback pending on $IFACE mid=$mid"
+        if ! build_dev "$dev" "$mid" "$ip"; then
+            log_error "build or readback failed on $dev mid=$mid"
+            if [ "$AQ_NEW" = "$dev $mid" ]; then
+                aq_retire "$dev" "$mid" || log_error "rollback pending on $dev mid=$mid"
             fi
             rc=1
         fi
     done <<EOF
 $rows
 EOF
-    if tc_budget_shared "$IFACE"; then
-        tc_lock_verify && sh "$TCM" verify_budget "$IFACE" "$AQ_IDX" >>"$LOG" 2>&1 || return 1
-    else
-        [ "$?" = 1 ] || return 1
-    fi
+    while read -r dev idx; do
+        if tc_budget_shared "$dev"; then
+            tc_lock_verify && sh "$TCM" verify_budget "$dev" "$idx" >>"$LOG" 2>&1 || return 1
+        else
+            [ "$?" = 1 ] || return 1
+        fi
+    done <<EOF
+$AQ_TARGETS
+EOF
     [ "$rc" = 0 ] && aq_check_clients && aq_inputs_current && ipt_build && aq_inputs_current &&
         [ "$AQ_IDX" = "$(tc_ifindex "$IFACE")" ] || return 1
     if [ "$AQ_SAVED" != "$desired" ] || [ ! -f "$STATE" ]; then
@@ -1101,7 +1184,7 @@ EOF
     sig="$key
 $sig"
     if [ "$oldsig" != "$sig" ]; then tc_save_marker "$SIG" "$sig" || return 1; fi
-    rm -f "$PENDING"
+    aq_save_bindings "$bindings" && rm -f "$PENDING"
 }
 
 case "${1:-}" in
@@ -1109,7 +1192,8 @@ case "${1:-}" in
     "")
         tc_regular_or_missing "$PLAN" || exit 14
         [ -s "$PLAN" ] || [ -e "$STATE" ] || [ -L "$STATE" ] || [ -e "$PENDING" ] ||
-            [ -L "$PENDING" ] || [ -e "$SIG" ] || [ -L "$SIG" ] ||
+            [ -L "$PENDING" ] || [ -e "$BINDINGS" ] || [ -L "$BINDINGS" ] ||
+            [ -e "$SIG" ] || [ -L "$SIG" ] ||
             [ -e "$RUN/app_qos.ip6" ] || [ -L "$RUN/app_qos.ip6" ] || exit 0 ;;
     *) exit 1 ;;
 esac
@@ -1125,6 +1209,9 @@ AQ_TMP=$(mktemp -d "$RUN/.al_input.XXXXXX") || exit 14
 SOURCE=""
 AQ_SESSION=""
 AQ_SLOT_GEN=""
+AQ_TARGETS=""
+AQ_STAMPED=0
+AQ_ONE=50; AQ_TWO=35; AQ_THREE=15
 if ! tc_app_prepare_inputs "$AQ_TMP"; then
     log_error "application state unavailable or inconsistent; preserving previous queues"
     if [ ! -e "$RUN/app_limit.dirty" ] && [ ! -L "$RUN/app_limit.dirty" ]; then
@@ -1133,6 +1220,10 @@ if ! tc_app_prepare_inputs "$AQ_TMP"; then
     exit 14
 fi
 tc_app_state_copy "$SIG" "$AQ_TMP/sig" &&
+    tc_app_state_copy "$PROFILE" "$AQ_TMP/profile" &&
+    tc_app_state_copy "$RUN/app_limits.targets" "$AQ_TMP/targets" &&
+    tc_app_state_copy "$BINDINGS" "$AQ_TMP/bindings" &&
+    AQ_BINDINGS=$(aq_read_bindings) &&
     AQ_SAVED=$(aq_saved_rows "$AQ_TMP/app_qos.state") &&
     AQ_PENDING=$(aq_saved_rows "$AQ_TMP/app_qos.pending") || exit 14
 if [ "$1" = teardown ]; then
@@ -1148,10 +1239,7 @@ tc_app_state_copy "$SOURCE" "$PLAN" || exit 14
     log_error "invalid or missing plan"
     exit 1
 }
-IFACE=$(awk '$1=="iface"{print $2;exit}' "$PLAN")
-if [ -n "$IFACE" ]; then
-    tc_valid_iface "$IFACE" && AQ_IDX=$(tc_ifindex "$IFACE") || exit 14
-fi
+aq_read_targets || { log_error "changed or unavailable QoS target"; exit 14; }
 # 仅在持锁、计划有效时探测一次。结果不明时保留原签名、队列和待恢复记录。
 probe_ipv6 || exit 14
 aq_session_current || aq_drop_ips || exit 14

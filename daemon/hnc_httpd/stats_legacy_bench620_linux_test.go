@@ -33,7 +33,7 @@ func BenchmarkStatsLegacy620Raw(b *testing.B) {
 	defer statsCPU620(b)()
 	for b.Loop() {
 		var row legacyStatsRow
-		if !row.decode(line) || row.TS == nil || *row.TS != 1790000000 {
+		if !row.decode(line) || row.TS != 1790000000 {
 			b.Fatal("没有读出有效的原始点")
 		}
 	}

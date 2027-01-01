@@ -95,6 +95,18 @@ func evidenceInteger(v any) (int64, bool) {
 func decodeCachedJSON(path string, data []byte) (any, error) {
 	name := filepath.Base(path)
 	dir := filepath.Base(filepath.Dir(path))
+	if name == "device_names.json" && dir == "data" {
+		// 查询与改名使用同一套键规范，坏表不能作为已清空备注的依据。
+		names, err := decodeDeviceNames(data)
+		if err != nil {
+			return nil, err
+		}
+		out := make(map[string]any, len(names))
+		for mac, label := range names {
+			out[mac] = label
+		}
+		return out, nil
+	}
 	if ((name == "dpi_state.json" || name == "dpid.probe.json") && dir == "run") ||
 		((name == "devices.json" || name == billingRules) && dir == "data") {
 		// 设备、规则、采集和探测的嵌套字段也不能重复。展示与写入对同一文件应有相同结论。

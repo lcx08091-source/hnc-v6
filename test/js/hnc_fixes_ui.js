@@ -249,7 +249,7 @@ cases['hnc03-04-strict'] = async function () {
   const core = load(js('core'), ['cap', 'htbOk', 'upOk', 'fmtRate', 'num', 'trim0', 'mbpsToMBs','rateIssue','delayIssue','controlOutcome','controlText'], { S });
   const calls = [], messages = [];
   const noop = () => {};
-  const d = load(js('devices'), ['limitParams', 'limitIssue', 'delayControlIssue', 'doLimit', 'applyTemplate', 'policyState','effLine', 'effWhat', 'quotaFold', 'policyBadges'], {
+  const d = load(js('devices'), ['limitParams', 'limitIssue', 'delayControlIssue', 'doLimit', 'applyTemplate', 'policyState','manualDeviceBlock', 'deviceBlockSources', 'effLine', 'effWhat', 'quotaFold', 'policyBadges'], {
     ...core, S,
     api: { action: async (op, args) => { calls.push([op, args]); return { ok: true }; } },
     _tplApplying: false,
@@ -543,12 +543,12 @@ cases['offline-evidence'] = function () {
   });
   const tag = { textContent: '' };
   const card = {getAttribute: key => key === 'data-dev' ? 'a' : '', setAttribute() {}};
-  const view = loadSafe([js('devices'), js('fx')], ['offlineDeviceText', 'patchRates', 'deviceTint', 'setReading'], {
+  const view = loadSafe([js('devices'), js('fx')], ['manualDeviceBlock', 'deviceBlockSources', 'offlineDeviceText', 'patchRates', 'deviceTint', 'setReading'], {
     ...h, S, $$: () => [card], $: name => name === '[data-offline-seen]' ? tag : null
   });
   const ts = Math.floor(Date.now() / 1000);
-  function render(last, source, status) {
-    const d = h.mapDevice({mac:'a', last_seen:last, last_seen_source:source, status:status, online:false});
+  function render(last, source, status, effective) {
+    const d = h.mapDevice({mac:'a', last_seen:last, last_seen_source:source, status:status, effective:effective, online:false});
     S.devices = [d];
     view.patchRates();
     assert(tag.textContent === view.offlineDeviceText(d), '局部刷新也必须更新先前显示的时间');
@@ -559,7 +559,9 @@ cases['offline-evidence'] = function () {
   for (const t of [0, -1, true, ts + 10000, ts + 'x', ts - 0.25, [ts - 20], {ts}]) {
     assert(render(t, 'observed') === '上次在线时间未知', '无效时间不能显示刚刚在线 ' + t);
   }
-  assert(render(ts-20, 'observed', 'blocked') === '列入黑名单', '保留黑名单提示');
+  assert(render(ts-20, 'observed', 'blocked', {manual_blocked:true}) === '手动黑名单', '保留手动黑名单提示');
+  assert(render(ts-20, 'observed', 'blocked', {manual_blocked:false,schedule_blocked:true}) === '时段断网', '临时断网应单列来源');
+  assert(render(ts-20, 'observed', 'blocked') === '封锁来源待核对', '旧快照不能推断手动来源');
 };
 
 cases['policy-observation'] = function () {
@@ -568,7 +570,7 @@ cases['policy-observation'] = function () {
     S, devName: (d, m) => m, isMac: () => false, isRandomMac: () => false,
     identText: () => '', devIcon: () => '', appQosOf: () => false
   });
-  const c = loadSafe(js('devices'), ['policyState', 'effWhat', 'effLine', 'policyBadges', 'modeSuffix', 'shapeOf', 'queueConflict'], {
+  const c = loadSafe(js('devices'), ['policyState', 'effWhat', 'manualDeviceBlock', 'deviceBlockSources', 'effLine', 'policyBadges', 'modeSuffix', 'shapeOf', 'queueConflict'], {
     ...h, S, EFF_SRC: { quota: '配额' }, esc: String
   });
   const old = h.mapDevice({ mac: 'a', online: true, limit_enabled: false, down_mbps: 2,
@@ -619,7 +621,7 @@ cases['restore-warnings'] = async function () {
     loadSettingsData: async () => { gets++; }, confirmSheet: async () => true, toast: (msg, tone) => rec.push([msg, tone]),
     SET_VAULT: vault, S, num: Number, esc: String, errText: e => e.message
   });
-  const restore = () => h.setVaultConfirmAndRestore({ files: {}, file_count: 3, sha256: 'abcd' }, '快照');
+  const restore = () => h.setVaultConfirmAndRestore({ preview: { files: {}, file_count: 3, sha256: 'abcd' }, raw: '{"files":{},"file_count":3,"sha256":"abcd"}' }, '快照');
   assert(await restore() && rec[0][1] === 'warn', '配置已保存但规则未同步必须告警');
   assert(['原手动速度', '重载未确认', '部分未同步'].every(t => vault.lastWarning.includes(t)), '恢复问题在设置页持久可见');
   result = { ok: true };
@@ -1182,10 +1184,10 @@ cases['app-history-state'] = function () {
   const els={}, plain=s=>s.replace(/<[^>]*>/g,'');
   const env={S,num:x=>Number(x)||0,esc:String,fmtDur:n=>n+'秒',bytes:n=>n+'B',clamp:(v,l,h)=>Math.min(h,Math.max(l,v)),
     dFold:(_k,_v,_t,label,body)=>label+' '+body,fgNowHtml:()=>'',atNeed:()=>{},sum:(arr,get)=>arr.reduce((s,x)=>s+get(x),0),
-    $:s=>s,morph:(key,html)=>{els[key]=plain(html);},activeHistColors:()=>Array(8).fill('blue'),appNmH:(_id,n)=>n,TUNNEL_ID:'tunnel'};
-  const stats=loadSafe([js('observations'),js('stats')],['appHistoryReading','appUsageBars','dpiHistoryReading','paintDpiHist','paintUnkTraffic'],env);
+    $:s=>s.startsWith('#')?s:null,morph:(key,html)=>{els[key]=plain(html);},activeHistColors:()=>Array(8).fill('blue'),appNmH:(_id,n)=>n,TUNNEL_ID:'tunnel'};
+  const stats=loadSafe([js('devices'),js('observations'),js('stats'),js('fx')],['setReading','appClockWarning','appHistoryReading','appUsageBars','dpiHistoryReading','timeTicks','miniHourChart','paintDpiHist','paintUnkTraffic'],env);
   env.appHistoryReading=stats.appHistoryReading;
-  const dev=loadSafe(js('devices'),['appUsageKnown','appTimeInner','appTimeFold','policyBadges','appControlsMissing','appControlsWaiting','shapeOf'],env);
+  const dev=loadSafe(js('devices'),['appUsageKnown','appClockWarning','appTimeInner','appTimeFold','policyBadges','appControlsMissing','appControlsWaiting','shapeOf'],env);
   const html=()=>dev.appTimeFold(d)+dev.policyBadges(d);
   const known=s=>/73秒|已用完|时长用完|class="pbar|今天共 0秒/.test(s);
   const unavailable=html();
@@ -1229,8 +1231,24 @@ cases['app-history-state'] = function () {
   row.history_status='partial';row.history_reason='read_failed';
   const part=both();
   assert(part.every(x=>/部分记录/.test(x))&&/15B/.test(part[0])&&/40B/.test(part[1])&&!/100%/.test(part[0]),'历史部分可用应保留已知数值，不能按完整比例展示');
+  row.history_reason='unknown_destinations_incomplete';
+  const omitted=both()[1];
+  assert(/部分记录.*去向.*模拟流量.*省略/.test(omitted)&&/40B/.test(omitted)&&!/包含模拟预览/.test(omitted),
+    '旧记录中无法排除模拟流量的去向须说明省略原因，保留真实总量');
   row.history_status='available';row.history_reason='';
   assert(/当前.*连接表/.test(both()[0])&&/15B/.test(both()[0]),'连接表暂不可读不应丢失已存历史');
+  // 拿同一批有样本的四天对比零值、缺失与损坏，检查流量和时长两个实际渲染入口。
+  const coverage={total_days:5,covered_days:4,missing_dates:['20260703'],zero_dates:[],error_dates:[]};
+  data.coverage=row.coverage=coverage;
+  data.history_status='available';
+  const views=()=>[both()[0],html()];
+  assert(views().every(v=>/样本覆盖 4\/5 天.*无样本 1 天/.test(v)&&!/部分记录/.test(v)),'缺一天须披露覆盖，不能断言当天损坏');
+  Object.assign(coverage,{covered_days:5,zero_dates:coverage.missing_dates,missing_dates:[]});
+  assert(views().every(v=>/样本覆盖 5\/5 天.*零值 1 天/.test(v)),'显式零值应计入覆盖');
+  data.history_status=row.history_status='partial';
+  Object.assign(coverage,{covered_days:4,error_dates:coverage.zero_dates,zero_dates:[]});
+  assert(views().every(v=>/部分记录.*样本覆盖 4\/5 天.*读取异常 1 天/.test(v)),'读取失败不能归为无样本');
+  delete row.coverage; delete data.coverage;
   delete row.history_status; row.readable=true;
   assert(/15B.*100%/.test(both()[0]),'旧版统计页兼容');
 };
@@ -1498,6 +1516,82 @@ cases['app-limits-snapshot'] = async function () {
   assert(!S.appLimitsStale && S.appLimits.length === 0, '可信空快照可以清空');
 };
 
+cases['panel-device-reads'] = async function () {
+  const mac = '02:00:00:00:00:aa';
+  const S = { booted: true, connected: true, page: 'devices', refreshMode: 'balanced',
+    devices: [], devLoaded: true, hotspot: {}, spark: [], sparkTx: [], cfg: {}, vectorSyncState: 'unsupported' };
+  const requests = [], messages = [];
+  let limitsReads = 0, limitsOK = true;
+  let sig = 'a'.repeat(40), iface = 'ap0', limit = 5, legacy = false, rowsOnly = false, broken = false;
+  const api = { writeGen: 0, writeInFlight: 0, get: async (path, query) => {
+    requests.push([path, query]);
+    const summary = { devices_sig: sig, hotspot_active: true, hotspot_iface: iface, rx_bps: 100, tx_bps: 0, online: 1 };
+    const list = { ...summary, devices_available: true, rules_available: !broken, app_controls_available: false,
+      devices: [{ mac, online: true, down_mbps: limit, status: 'allowed' }] };
+    if (rowsOnly && path === '/api/live') delete list.app_controls_available;
+    return path === '/api/devices' || (!legacy && query && (query.devices || query.devices_if_changed && query.devices_if_changed !== sig))
+      ? list : summary;
+  } };
+  api.getSafe = async path => {
+    assert(path === '/api/app_limits', '仅额外读取应用限速表');
+    limitsReads++;
+    return limitsOK ? { items: [] } : null;
+  };
+  const noop = function () {};
+  const h = loadSafe([js('core'), js('devices'), js('main')], [
+    'statusReader', 'clearDeviceActivity', 'resetConnectionReads', 'hotspotChanged', 'deviceSnapshotError', 'num', 'isMac',
+    'applyDevices', 'loadDevices', 'applyLive', 'loadLive', 'loadLiveAndDevices', 'loadAppLimits', 'readDeviceBlocks', 'globalRefresh', 'pollOnce'
+  ], { S, api, statusReadSeq: 0, deviceRead: null, cleanVer: x => x || '', mapDevice: d => ({ ...d, name: '手机' }),
+    renderDevList: noop, resetCleanDevInputs: noop, paintHero: noop, drawSpark: noop, paintFresh: noop,
+    toast: msg => messages.push(msg), document: { hidden: false }, shapeOf: () => 'row', tickN: 0, pollBusy: false,
+    patchRates: noop, schedulePoll: noop, reportsReady: false, loadConnCounts: noop });
+  const tick = async () => {
+    h.tickN = 0;
+    h.pollOnce(); await new Promise(resolve => setImmediate(resolve));
+    assert(!h.pollBusy, '轮询未完成');
+  };
+  const once = () => {
+    const read = requests.shift();
+    assert(!requests.length && read && read[0] === '/api/live', '本次刷新应仅请求一次实时接口');
+    return read[1] || {};
+  };
+  assert(await h.globalRefresh('已刷新'), '手动刷新失败');
+  assert(limitsReads === 1 && !S.appLimitsStale, '刷新应单独同步应用限速表一次');
+  assert(once().devices === 1 && S.devices[0].down_mbps === 5, '手动刷新应同步设备和摘要');
+  await tick();
+  assert(once().devices_if_changed === sig, '无需整表时保留按签名查询');
+  limit = 11; sig = 'b'.repeat(40); iface = 'ap1';
+  await tick();
+  once();
+  assert(S.devices[0].down_mbps === 11 && S.hotspot.iface === 'ap1' && !S.devicesStale, '切网时采纳同一帧的设备与规则');
+  S.devRefreshPending = 0; S.fullDevicesAt = Date.now() - 30000; limit = 13;
+  await tick();
+  assert(once().devices === 1 && S.devices[0].down_mbps === 13, '同签名也必须按期读完整规则');
+  let confirmed;
+  await h.globalRefresh(null, null, result => { confirmed = result; return { text: '核对' }; });
+  assert(once().devices === 1 && confirmed.rows[mac].status === 'allowed', '批量操作只可使用实际采纳的完整回读');
+  legacy = true; sig = 'c'.repeat(40); limit = 17;
+  await tick();
+  assert(requests.length === 2 && requests[1][0] === '/api/devices' && S.devices[0].down_mbps === 17,
+    '旧接口忽略按签名查询时补读完整列表');
+  requests.length = 0; legacy = false; rowsOnly = true;
+  await h.globalRefresh('已刷新');
+  assert(requests.length === 2 && requests[1][0] === '/api/devices' && S.devices[0].appControlsUnknown,
+    '只附带设备行的旧后端须补读名单级的管控状态');
+  requests.length = 0; broken = true; rowsOnly = false;
+  assert(!(await h.globalRefresh('已刷新')) && S.rulesStale && messages.at(-1).includes('失败'), '规则不可用时不得宣称已刷新');
+  once();
+  broken = false;
+  limitsOK = false;
+  assert(!(await h.globalRefresh('已刷新')) && S.appLimitsStale && messages.at(-1).includes('失败'), '应用限速列表不可用时不能报告刷新成功');
+  once();
+  limitsOK = true;
+  const stale = h.globalRefresh(null, null, result => { confirmed = result; return { text: '核对' }; });
+  api.writeGen++;
+  await stale;
+  assert(once().devices === 1 && !confirmed, '跨写入代次的回执不得用于核对批量操作');
+};
+
 cases['snapshot-read-order'] = async function () {
   const S = { devices: [], devLoaded: false, hotspot: {}, spark: [], sparkTx: [], cfg: {} };
   const requests = [];
@@ -1659,8 +1753,8 @@ cases['quota-history-state'] = function () {
   const GB = 1073741824;
   const q = { state: 'warn', action: 'block', daily_gb: 1, monthly_gb: 2, used_today: GB * .9, used_month: GB };
   const d = { mac: 'aa', quota: q, atl: [], cblocks: [], eff: { reason: 'quota', blocked: true, apply_state: 'verified', applied: true, verified: true } };
-  const helpers = load(js('core'), ['num', 'clamp', 'bytes', 'trim0', 'mbpsToMBs']);
-  const h = loadSafe(js('devices'), ['policyState', 'effWhat', 'effLine', 'policyBadges', 'quotaPct', 'qBar', 'quotaFold', 'shapeOf'], {
+  const helpers = load(js('core'), ['num', 'clamp', 'bytes', 'trim0', 'mbpsToMBs', 'quotaReading', 'counterNotice']);
+  const h = loadSafe(js('devices'), ['policyState', 'effWhat', 'manualDeviceBlock', 'deviceBlockSources', 'effLine', 'policyBadges', 'quotaPct', 'qBar', 'quotaFold', 'shapeOf'], {
     ...helpers, GB, S: { devices: [d] }, EFF_SRC: { quota: '配额' }, esc: String, seg: () => '', dFold: (k, c, t, s, body) => s + ' ' + body
   });
   const badge = () => plain(h.policyBadges(d)), fold = () => h.quotaFold(d);
@@ -1694,12 +1788,12 @@ cases['quota-history-state'] = function () {
 cases['usage-month-contract'] = async function () {
   const S = { devices: [{ mac: 'aa' }, { mac: 'bb' }], alertCfg: { monthly_quota: { enabled: true, limit_bytes: 100, warn_at_pct: 80 } } };
   const slots = { 'mu-aa': { style: {} }, 'mu-bb': { style: {} } }, queue = [], el = slots['mu-aa'];
-  const api = { writeGen: 3, getSafe: path => new Promise(resolve => {
+  const api = { writeGen: 3, get: path => new Promise(resolve => {
     assert(path === '/api/usage_month', '设备卡月用量须使用本计费周期端点');
     queue.push(resolve);
   }) };
   const bytes = n => n + ' B';
-  const h = loadSafe(js('core'), ['statusReader', 'num', 'loadUsage', 'usageOf', 'paintUsage'], {
+  const h = loadSafe(js('core'), ['statusReader', 'num', 'loadUsage', 'usageOf', 'paintUsage', 'quotaReading', 'counterNotice'], {
     S, api, statusReadSeq: 0, bytes, document: { getElementById: k => slots[k] }
   });
   const stats = loadSafe(js('stats'), ['hsMonthRankHtml'], {
@@ -1789,8 +1883,8 @@ cases['usage-period-unavailable'] = async function () {
   const S = { devices: [{ mac: 'a' }], usage: { devices: { a: { rx: 100 } } } };
   const el = { style: {} };
   let result = null;
-  const api = { getSafe: async () => result, writeGen: 3 };
-  const h = loadSafe(js('core'), ['statusReader', 'num', 'loadUsage', 'usageOf', 'paintUsage'], {
+  const api = { get: async () => result, writeGen: 3 };
+  const h = loadSafe(js('core'), ['statusReader', 'num', 'loadUsage', 'usageOf', 'paintUsage', 'quotaReading', 'counterNotice'], {
     S, api, statusReadSeq: 0, bytes: String, document: { getElementById: () => el }
   });
   const stats = loadSafe(js('stats'), ['hsMonthRankHtml'], { S });
@@ -2047,12 +2141,12 @@ cases['quick-health-feedback'] = async function () {
   const S = {}, calls = [], messages = [];
   let response = { ok: true }, health = { cards: [{ id: 'system' }], subline: '状态明细' }, shown;
   const api = {
-    action: async name => { calls.push(name); if (name === 'self_attrib_purge') throw new Error('清理失败'); return response; },
+    action: async name => { calls.push(name); if (name === 'self_attrib_purge') throw new Error('清理失败'); if(response instanceof Error) throw response; return response; },
     get: async () => { if (health instanceof Error) throw health; return health; }
   };
   const q = loadSafe(js('sheets'), ['execQuickHealthFix', 'qhParseActionSpec', 'qhPickCards', 'qhAppPending'], {
     S, api, ...load(js('core'), ['isDataplaneRepair']), QH_FIX_LABELS: { clsact_mode_set: '始终', cache_clear: '清理', self_attrib_purge: '清理归属',
-      dataplane_verify_run: '下发', restart_service: '重启' },
+      dataplane_verify_run: '下发', restart_service: '重启', json_doctor_repair:'修复配置' },
     $: () => ({ classList: { contains: () => true }, dataset: { kind: 'quick-health' } }),
     changeGuardMode: async mode => ({ ok: false, text: mode + ' 已保存 · 待同步', tone: 'warn' }),
     errText: e => e.message, setTimeout: fn => fn(), toast: (...args) => messages.push(args),
@@ -2075,6 +2169,14 @@ cases['quick-health-feedback'] = async function () {
     '规则修复后仍有应用待同步不能报完成');
   health = { cards: [{ id: 'system' }] };
   assert(await q.execQuickHealthFix('dataplane_verify_run') && shown.subline.includes('已核验'), '有确认并复测时才报告完成');
+  response = {ok:true,status:'verified',json_repair:{repaired_count:1,remaining_files:[]}};
+  assert(await q.execQuickHealthFix('json_doctor_repair') && shown.subline.includes('已修复 1 项'), '配置修复成功展示实际修复数');
+  for(const status of ['partial','failed','unsupported']) {
+    const n=status==='partial'?1:0;
+    response = Object.assign(new Error('请求失败'),{body:{ok:false,status,detail:'详情'.repeat(100),json_repair:{repaired_count:n,remaining_files:['devices.json']}}});
+    assert(!await q.execQuickHealthFix('json_doctor_repair') && shown.subline.includes('已修复 '+n+' 项') &&
+      shown.subline.includes('devices.json') && messages.at(-1)[1]!=='ok','体检修复必须展示剩余异常 '+status);
+  }
 };
 
 cases['network-sample-truth'] = async function () {
@@ -2240,7 +2342,7 @@ cases['studio-write-and-privacy-sync'] = async function () {
 cases['billing-usage-recovery'] = async function () {
   const S = { pu: {}, puPeriod: 'cycle', puCfg: { billing_day: 12 } };
   const req = [];
-  const h = loadSafe(js('stats'), ['loadPhoneUsage', 'puSetSummary'], {
+  const h = loadSafe(js('stats'), ['phoneClockPending', 'loadPhoneUsage', 'puSetSummary'], {
     S, api: { get: () => new Promise((resolve, reject) => req.push({ resolve, reject })) },
     $: () => null, errText: e => e.message, puRead: null, num: x => Number(x) || 0
   });
@@ -2338,9 +2440,9 @@ cases['online-hours-recovery'] = async function () {
 
 cases['stats-availability'] = async function () {
   const S = { page: 'stats', aseg: 'stats', stats: {}, statsRange: 'today' }, elements = {}, req = [];
-  const api = { writeGen: 0, get: (path, q) => new Promise((resolve, reject) => req.push({ resolve, reject, range: q.range })) };
+  const api = { writeGen: 0, get: (path, q) => new Promise((resolve, reject) => req.push({ resolve, reject, range: q.range, include: q.include })) };
   const rect = () => ({ left: 0, width: 250 }), col = { getAttribute: () => '0', getBoundingClientRect: rect, classList: { add() {} } };
-  const h = loadSafe(js('stats'), ['loadStats', 'paintDay', 'renderBars', 'niceTop', 'refreshStats', 'barTip'], {
+  const h = loadSafe([js('observations'),js('stats')], ['loadStats', 'paintDay', 'timeTicks', 'renderBars', 'niceTop', 'refreshStats', 'barTip'], {
     document: { createElement: () => ({ style: {} }) },
     S, statsReads: {}, statsErrors: {}, statsRefreshSeq: 0, api, today: () => '2026-10-07', errText: e => e.message,
     $: k => elements[k] || (elements[k] = { style: {} }), tween: (el, v) => { el.textContent = String(v); },
@@ -2385,21 +2487,58 @@ cases['stats-availability'] = async function () {
   assert(text('day-rx') === '5' && text('day-rx-tr').includes('部分') && text('chart-title').includes('部分') &&
     !text('day-rx-tr').includes('%'), '当日记录有缺失只展示已知部分且暂停昨日对比');
   const first = h.refreshStats(), again = h.refreshStats();
-  assert(req.length === 2 && text('day-rx') === '—' && /读取中|加载中/.test(text('bars')), '刷新中隐藏上次数据，重复请求共用');
+  assert(req.length === 1 && req[0].range === 'today' && req[0].include === 'week' &&
+    text('day-rx') === '—' && /读取中|加载中/.test(text('bars')), '今日和周共用一次刷新，等待中隐藏旧数据');
   const old = req.splice(0);
   api.writeGen++; S.statsRange = 'week';
   const second = h.refreshStats();
-  assert(req.length === 2, '写入后的读取须使用新请求');
-  req.shift().resolve(good); req.shift().resolve({ ...good, data_status: 'partial', buckets: [{ rx: 2, tx: 1 }, ...good.buckets] });
+  assert(req.length === 1 && req[0].include === 'week', '写入后的读取须使用新请求');
+  const weekOK = { ...good, range: 'week', buckets: [{ rx: 2, tx: 1 }, ...good.buckets] };
+  req.shift().resolve({ ...good, range: 'today', included: { week: { ...weekOK, data_status: 'partial' } } });
   await second;
-  old[1].resolve(zero); old[0].reject(new Error('过期')); await Promise.all([first, again]);
+  old[0].reject(new Error('过期')); await Promise.all([first, again]);
   h.paintDay(); h.renderBars();
   assert(text('day-rx') === '5' && text('day-rx-tr').includes('部分') && !text('day-rx-tr').includes('%') &&
     text('chart-title').includes('近 7 天') && text('chart-title').includes('部分'), '旧接口乱序不能污染新结果，昨日不完整也不比较');
   const final = h.refreshStats();
-  req.shift().resolve(good); req.shift().resolve({ ...good, buckets: [{ rx: 2, tx: 1 }, ...good.buckets] });
+  req.shift().resolve({ ...good, range: 'today' });
+  await new Promise(resolve => setImmediate(resolve));
+  assert(req.length === 1 && req[0].range === 'week' && !req[0].include, '旧后端仅需补读缺少的窗口');
+  req.shift().resolve(weekOK);
   await final;
   assert(text('day-rx-tr').includes('150%') && !text('chart-title').includes('部分'), '完整样本恢复后正常比较');
+  S.statsRange = 'month';
+  const month = h.refreshStats();
+  assert(req.length === 1 && req[0].include === 'week,month', '月视图三个时间窗只查一次');
+  req.shift().resolve({ ...good, range: 'today', included: {
+    week: { available: false, data_status: 'unavailable' }, month: { ...good, range: 'month', data_status: 'empty' }
+  } });
+  await month;
+  assert(S.stats.today[0].rx === 5 && S.stats.week === null && S.statsStatus.week === 'unavailable' &&
+    !S.stats.month.length && S.statsStatus.month === 'empty', '一个窗口失败不应污染可用窗口和空样本');
+  const invalid = h.refreshStats();
+  req.shift().resolve({ ...good, range: 'today', included: { week: weekOK, month: weekOK } });
+  await invalid;
+  assert(S.statsStatus.week === 'ok' && S.statsStatus.month === 'unavailable' && !req.length, '错窗响应不可冒充当前读数');
+  S.statsRange = 'week';
+  const weekPending = h.refreshStats();
+  S.statsRange = 'month';
+  const extend = h.refreshStats();
+  assert(req.length === 2 && req[0].include === 'week' && req[1].range === 'month' && !req[1].include,
+    '周视图在途时切换近三十天只补月窗');
+  req[1].resolve({ ...good, range: 'month', data_status: 'partial' });
+  req[0].resolve({ ...good, range: 'today', included: { week: weekOK } });
+  await Promise.all([weekPending, extend]);
+  assert(S.statsStatus.week === 'ok' && S.statsStatus.month === 'partial' && req.length === 2, '切页时分别处理窗口回执');
+  req.length = 0;
+  S.statsRange = 'today';
+  const bare = h.refreshStats();
+  req.shift().resolve(good);
+  await new Promise(resolve => setImmediate(resolve));
+  assert(req.length === 1 && req[0].range === 'week', '只回桶的旧服务仍要补读周窗');
+  req.shift().resolve(good);
+  await bare;
+  assert(S.statsStatus.today === 'ok' && S.statsStatus.week === 'ok', '旧服务没有窗口字段时分别按请求归类');
 };
 
 cases['day-stats-no-sample'] = async function () {
@@ -2729,7 +2868,7 @@ cases['settings-read-recovery'] = async function () {
   let active, accepted = 0;
   const btn = { hasAttribute:()=>true, setAttribute:(_,v)=>{active=v;}, closest:()=>null };
   const ctl = load(js('core'), ['errText','trim0','controlOutcome','controlText','fieldNumber','fmtRate','rateIssue']);
-  const bw = load(js('settings'), ['bandwidthParams','applyBandwidth','bandwidthConfirmed','rateToMbps','readAfterSettingChange'], {
+  const bw = loadSafe([js('settings'), js('settings_panel')], ['bandwidthParams','applyBandwidth','bandwidthConfirmed','rateToMbps','readAfterSettingChange'], {
     S, api, ...ctl, bandwidthBusy:false, $:id=>({value:String(values[id])}), htbOk:()=>true, cap:()=>true,
     toast:(m,t)=>events.push([m,t]), busyWhile:(_,promise)=>promise, acknowledgeInputs:()=>()=>{accepted++;},
     repairConflict:()=>new Error('限速修复中'), loadConfig:async()=>{
@@ -2761,6 +2900,28 @@ cases['settings-read-recovery'] = async function () {
   await bw.applyBandwidth(btn,false,false);
   assert(active==='true' && writes.length===5 && S.shaper.backend==='tc_shell' && events.at(-1)[1]==='warn', '修复期间应立即拒绝并保留上次整形记录');
 
+};
+
+cases['dns-health-rates'] = function () {
+  const body = {setAttribute() {}}, S = {};
+  const page = loadSafe(js('settings'), ['dnsObservation', 'paintDNS'], {
+    S, $: id => id === '#dns-body' ? body : null, DNS_ST: {}, esc: String, num: Number,
+    seg: () => '', toggle: () => '', placeSegs: () => {}
+  });
+  function render(stats, state = 'active') {
+    S.dns = {enabled: true, config_valid: true, rules_verified: true, cleanup_pending: false,
+      active: state === 'active', healthy: state === 'active', state, stats};
+    page.paintDNS();
+    return plain(body.innerHTML);
+  }
+  for (const state of ['active', 'failopen']) {
+    const text = render({upstream: 10, upstream_success_rate: 0, selftests: 21, selftest_success_rate: 1}, state);
+    assert(/设备转发成功率 0\.0%（10 次）/.test(text) && /自检成功率 100\.0%（21 次）/.test(text),
+      '设备转发与自检必须分开，回退后仍能查看两种成功率 ' + text);
+  }
+  const idle = render({upstream: 0, upstream_success_rate: null, selftests: 2, selftest_success_rate: 0.5});
+  assert(idle.includes('设备转发成功率 暂无样本') && idle.includes('自检成功率 50.0%'), '无样本不应显示设备转发失败');
+  assert(!render({}).includes('成功率'), '旧版未报告成功率时不能猜测');
 };
 
 cases['dns-read-status'] = async function () {
@@ -2795,11 +2956,38 @@ cases['dns-read-status'] = async function () {
   assert(h.dnsSumTxt().includes('未确认'), '空正文不能当成停用');
 };
 
+cases['dns-config-readback'] = function () {
+  const S = {}, body = {setAttribute:()=>{}}, sum = {}, slot = {};
+  const elements = {'#dns-body':body, '#dns-sum':sum, '#dns-toggle':slot};
+  const page = loadSafe([js('settings'), js('settings_panel')], ['dnsObservation','dnsSumTxt','dnsToggleHtml','dnsTakeoverFold','paintDNS','val'], {
+    S, ...load(js('core'),['toggle','num']), $:id=>elements[id], DNS_ST:{}, esc:String,
+    sFold:(_id,_gi,_title,summary,_body,toggle)=>summary + toggle, seg:()=>'', placeSegs:()=>{}
+  });
+  const active = {ok:true, config_valid:true, enabled:true, state:'active', active:true, healthy:true, rules_verified:true, cleanup_pending:false};
+  S.dns = active;
+  page.paintDNS();
+  assert(/运行中/.test(sum.textContent) && /aria-checked="true"/.test(slot.innerHTML), '正常接管应显示已开启');
+  for (const running of [true, false]) {
+    S.dns = {...active, config_valid:false, enabled:false, state:'error', active:running, healthy:false};
+    page.paintDNS();
+    for (const view of [page.dnsTakeoverFold(), sum.textContent + slot.innerHTML]) {
+      assert(/配置未确认/.test(view) && /重新读取/.test(view) && !/关闭|role="switch"/.test(view), '读错时不能把默认值显示为关闭 ' + view);
+    }
+    assert(body.innerHTML.includes('data-act="dns-read"') && !/data-set=/.test(body.innerHTML), '读错后保留重读入口，隐藏依赖配置的控制项');
+  }
+  S.dns = active;
+  page.paintDNS();
+  assert(/运行中/.test(sum.textContent) && /aria-checked="true"/.test(slot.innerHTML), '重读成功后恢复已开启的开关');
+  S.dns = {...active, enabled:false, active:false, healthy:false, state:'off'};
+  page.paintDNS();
+  assert(/已关闭.*撤销已核验/.test(sum.textContent) && /aria-checked="false"/.test(slot.innerHTML), '明确停用应显示关闭和撤销核验结果');
+};
+
 cases['alert-readback-precision'] = function () {
   const S = { alertCfg: { enabled:true, monthly_quota:{enabled:false,limit_bytes:0},
     unknown_device:{enabled:true,min_interval_sec:1800}, anomaly_traffic:{enabled:false,min_bytes:0} } };
   const values = { 'aq-gb':'0.01', 'aq-pct':'99', 'ud-qs':'23', 'ud-qe':'7', 'ud-iv':'30', 'aa-ratio':'0.05', 'aa-mb':'0' };
-  const h = loadSafe(js('settings'), ['alertQuotaGB','alertParams','alertValuesConfirmed'], {
+  const h = loadSafe([js('settings'), js('settings_panel')], ['alertQuotaGB','alertParams','alertValuesConfirmed'], {
     ...load(js('core'), ['fieldNumber']), S, $:id=>({value:values[id.slice(1)]})
   });
   for (const [bytes,text] of [[10737418,'0.01'],[96636764,'0.09'],[1342177280,'1.25'],[10995116277760,'10240']]) {
@@ -2839,7 +3027,7 @@ cases['alert-readback-precision'] = function () {
 
 cases['module-update-version-source'] = async function () {
   const elements={}, calls=[], storage={};
-  let close;
+  let close, health;
   function el(id) {
     return elements[id] || (elements[id]={setAttribute(k,v){this[k]=v;},appendChild(n){this.button=n;}});
   }
@@ -2847,14 +3035,14 @@ cases['module-update-version-source'] = async function () {
     HNC_UI_VER:'v6.2.0-rc.1', S:{live:{}}, managerChannelWrite:null, $:el, esc:s=>s, localControlAvailable:()=>false,
     sheet:(html,opt)=>{close=opt.onClose;el('#upd-source').textContent=html;},
     LS:{get:(k,d)=>storage[k]||d,set:(k,v)=>{storage[k]=v;}},
-    api:{get:(path,q)=>new Promise(resolve=>calls.push({path,channel:q.channel,resolve}))},
+    api:{get:(path,q)=>path==='/api/health' ? Promise.resolve(health) : new Promise(resolve=>calls.push({path,channel:q.channel,resolve}))},
     document:{createElement:()=>({})},errText:e=>e.message
   });
   const title=()=>el('#upd-source').textContent;
   const result=()=>el('#upd-result').textContent;
   const choose=k=>el('#upd-'+k).onclick();
   const check=()=>{el('#upd-result').button=null;el('#upd-check').onclick();return calls[calls.length-1];};
-  const answer=async(req,response)=>{req.resolve(response);await new Promise(resolve=>setImmediate(resolve));};
+  const answer=async(req,response)=>{req.resolve(health ? response : {rollback:null,...response});await new Promise(resolve=>setImmediate(resolve));};
   const stable={channel:'stable',version:'v6.1.1',version_code:6010001,current:'v6.2.0-rc.1',current_code:6019301};
   const dev={channel:'dev',version:'v6.2.0-rc.1',version_code:6019301,current:'v6.1.1',current_code:6010001,preview:true};
   page.showModuleUpdate();
@@ -2963,6 +3151,31 @@ cases['module-update-version-source'] = async function () {
     await answer(check(),{...final,current:final.version,current_code:final.version_code});
     assert(/已是最新版本/.test(result())&&!el('#upd-result').button,'已安装正式版时不可重复提示升级');
   }
+  choose('dev');
+  const failed={...rc2,download_url:repo+'download/v6.2.0-rc.2/HNC-v6_2_0-rc_2-arm64.zip'};
+  const rollback={record_id:'a',rolled:true,action:'rolled_back',pinned:true,from:'6019302',to:'6019301'};
+  for(const acknowledged of [false,true]){
+    const rb={...rollback,acknowledged};
+    for(const abi of ['arm64','armv7']){
+      const update={...failed,download_url:failed.download_url.replace('-arm64','-'+abi)};
+      await answer(check(),{...update,rollback:rb});
+      assert(/回退/.test(result()) && !/发现新版本/.test(result()) && !el('#upd-result').button,'确认前后均不推荐已触发回退的失败包');
+      health={version_code:rc2.current_code,rollback:rb};
+      await answer(check(),update);
+      assert(/回退/.test(result()) && !el('#upd-result').button,'退回旧服务时从同一后端的探活核对钉住版本');
+      health={version_code:rc3.current_code,rollback:rb};
+      await answer(check(),update);
+      assert(!el('#upd-result').button && /重新检查/.test(result()),'跨版本探活不得用于推荐');
+      health=null;
+    }
+  }
+  for(const rb of [{...rollback,pinned:false},{...rollback,to:'6010001'},{...rollback,action:'recorded_only'}]){
+    await answer(check(),{...failed,rollback:rb});
+    assert(/发现新版本/.test(result()) && el('#upd-result').button,'不完整的回退证据不阻止更新');
+  }
+  await answer(check(),{...rc3,current:rc2.current,current_code:rc2.current_code,rollback,release_url:repo+'tag/'+rc3.version});
+  assert(/发现新版本/.test(result()) && el('#upd-result').button,'新的更高版本仍可安装');
+  choose('stable');
   const closed=check();
   close(); page.showModuleUpdate();
   const reopened=title();
@@ -2980,7 +3193,7 @@ cases['stale-cleanup-setting'] = async function () {
     current=mode==='compete'?18:Number(params.days);
     return {ok:true};
   }};
-  const page=loadSafe(js('settings'),['saveStaleTTL','saveHotspotConfig','readAfterSettingChange'],{
+  const page=loadSafe([js('settings'), js('settings_panel')],['saveStaleTTL','saveHotspotConfig','readAfterSettingChange'],{
     S,api,hotspotSettingsBusy:false,$:id=>id==='#ttl-days'?input:null,backgroundReadsAllowed:()=>true,
     configSnapshotValid:()=>true,renderSettings:()=>{},toast:t=>{note=t;},clearDirtyInputs:()=>{},errText:e=>e.message,
     loadConfig:async()=>{ reads++;return S.cfg={stale_rule_ttl_days:current}; }
@@ -3019,7 +3232,7 @@ cases['hotspot-autostart-isolation'] = async function () {
       if('autostart' in params)live.hotspot_autostart=params.autostart==='true';
       return {ok:true,status:'saved'};
     }};
-    const config=loadSafe(js('settings'),['hsSave','saveHotspotConfig','hotspotBytes','setToggleCfg','saveSetting','readAfterSettingChange'],{
+    const config=loadSafe([js('settings'), js('settings_panel')],['hsSave','saveHotspotConfig','hotspotBytes','setToggleCfg','saveSetting','readAfterSettingChange'],{
       S,api,hotspotSettingsBusy:false,$:id=>data[id],backgroundReadsAllowed:()=>true,configSnapshotValid:()=>true,
       renderSettings:()=>{},toast:()=>{},clearDirtyInputs:()=>{},loadConfig:async()=>S.cfg={...live},busyWhile:(_,p)=>p
     });

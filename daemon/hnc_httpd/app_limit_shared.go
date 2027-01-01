@@ -267,11 +267,7 @@ func loadIPAppFlat(hncDir string) map[string][]string {
 	return out
 }
 
-// ipNameAppMap 把反查表压成 ip → app(与 apply_app_limits.sh 同步过滤 shared_infra.txt、多租户后缀及异源支付根域)。
-func ipNameAppMap(names map[string]ipName) map[string]string {
-	return ipNameAppMapForDir("", names)
-}
-
+// ipNameAppMapForDir 把反查表压成 ip → app(与 apply_app_limits.sh 同步过滤 shared_infra.txt、多租户后缀及异源支付根域)。
 func ipNameAppMapForDir(hncDir string, names map[string]ipName) map[string]string {
 	out := make(map[string]string, len(names))
 	for ip, n := range names {

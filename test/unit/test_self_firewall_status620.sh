@@ -64,13 +64,25 @@ case "$0" in
     */ip) exit 99 ;;
     *-restore)
         cat >> "$MOCK_LOG"
+        case "${SF_FAULT:-}:$*" in
+            old:"-w 2 --noflush") exit 2 ;;
+            old:"-w --noflush") exec sleep 15 ;;
+        esac
         if [ "${SF_FAULT:-}" = during ]; then
             printf '%s\n' '{"uid_rules":[],"blocked_domains":["now.test.example"]}' > "$HNC_DIR/data/next"
             mv "$HNC_DIR/data/next" "$HNC_DIR/data/self_firewall.json"
         fi
         exit 0 ;;
 esac
-case "$*" in *"-D OUTPUT"*) exit 1 ;; esac
+case "${SF_FAULT:-}:${0##*/}:$*" in
+    permission6:ip6tables:*"-D OUTPUT -j HNC_SELF_UID"*) echo "ip6tables: ip6table_filter: Permission denied" >&2; exit 1 ;;
+    missing6:ip6tables:*"-D OUTPUT"*) echo "ip6tables: Module ip6table_filter not found" >&2; exit 1 ;;
+    busy6:ip6tables:*"-D OUTPUT -j HNC_SELF_UID"*) echo "xtables lock busy" >&2; exit 4 ;;
+    busy4:iptables:*"-F HNC_SELF_DNS"*) echo "operation not permitted" >&2; exit 1 ;;
+    busy:iptables:*"-X HNC_SELF_UID"*|busy:ip6tables:*"-X HNC_SELF_UID"*) echo "chain is busy" >&2; exit 1 ;;
+    absent:*:*"-F "*|absent:*:*"-X "*) echo "No chain/target/match by that name." >&2; exit 1 ;;
+    *:*:*"-D OUTPUT"*) echo "Bad rule (does a matching rule exist in that chain?)." >&2; exit 1 ;;
+esac
 exit 0
 NET
 chmod 700 "$work/mock/awk" "$work/mock/net"
@@ -112,6 +124,12 @@ if [ "$rc" = 0 ] && grep -q 'SELF_FIREWALL=on uid_rules=1 blocked_domains=1' "$w
 else
     fail valid
 fi
+SF_FAULT=old
+run apply
+if [ "$rc" = 0 ] && grep -qx 'iptables-restore -w 2 --noflush' "$MOCK_LOG" &&
+    grep -qx 'ip6tables-restore --noflush' "$MOCK_LOG" && ! grep -q 'restore -w --noflush' "$MOCK_LOG" &&
+    [ ! -e "$work/run/self_firewall.lock" ]; then echo "PASS legacy restore"; else fail legacy_restore; fi
+SF_FAULT=""
 for bad in '' '{' 'null' '{}' '{"uid_rules":[]} trailing' '{"uid_rules":[{}]}' \
     '{"uid_rules":[],"uid_rules":[]}' '{"blocked_domains":[{}]}' '{"metadata":{"uid_rules":[]}}' \
     '{"uid_rules":[{"uid":10123,"mode":"wrong"}]}' '{"uid_rules":[],"blocked_domains":{}}'; do
@@ -137,6 +155,8 @@ rm "$apps"
 reject missing_packages
 printf 'test.alpha 10123\ninvalid\n' > "$apps"
 reject partial_packages
+printf 'test.broken! 10123 0\n' > "$apps"
+reject malformed_package
 mv "$apps" "$work/old_apps"
 ln -s "$work/old_apps" "$apps"
 reject linked_packages
@@ -160,6 +180,52 @@ if [ "$rc" = 0 ] && grep -q '^SELF_FIREWALL=off' "$work/output" &&
 else
     fail empty
 fi
+# 按栈回报删除故障，明确不存在是幂等成功；单链撤销也不能被另一条链的成功掩盖。
+for SF_FAULT in busy6 busy4 busy permission6; do
+    for mode in apply flush; do
+        run "$mode"
+        if [ "$rc" -ne 0 ] && grep -q '^SELF_FIREWALL=error' "$work/output" &&
+            grep -q '^iptables .*HNC_SELF_UID' "$MOCK_LOG" && grep -q '^ip6tables .*HNC_SELF_DNS' "$MOCK_LOG"; then
+            echo "PASS $mode reports $SF_FAULT"
+        else
+            fail "$mode $SF_FAULT"
+        fi
+    done
+done
+SF_FAULT=missing6
+run apply
+if [ "$rc" = 0 ] && grep -q '^SELF_FIREWALL=off' "$work/output"; then echo "PASS missing IPv6 filter"; else fail missing6; fi
+SF_FAULT=absent
+run apply
+if [ "$rc" = 0 ] && grep -q '^SELF_FIREWALL=off' "$work/output"; then echo "PASS absent"; else fail absent; fi
+SF_FAULT=busy6
+printf '%s\n' '{"uid_rules":[],"blocked_domains":["tracker.test.example"]}' > "$cfg"
+run apply
+if [ "$rc" -ne 0 ] && grep -q '^SELF_FIREWALL=error' "$work/output" &&
+    grep -q '^ip6tables-restore ' "$MOCK_LOG"; then echo "PASS partial cleanup"; else fail partial_cleanup; fi
+SF_FAULT=""
+# 旧版小写记录仅允许唯一匹配。共享成员增减和原包换号都要求重新选择。
+valid
+printf '%s\n' 'test.Capital 10123 0' 'test.other 110123 0' > "$apps"
+printf '%s\n' '{"uid_rules":[{"uid":10123,"pkg":"test.capital","mode":"block_all"},{"uid":110123,"pkg":"test.Capital","mode":"block_all"}]}' > "$cfg"
+run apply
+if [ "$rc" = 0 ] && grep -q 'uid-owner 20123 ' "$MOCK_LOG" && ! grep -q 'uid-owner 110123 ' "$MOCK_LOG"; then
+    echo "PASS legacy case and profile"
+else fail legacy_case; fi
+printf '%s\n' '{"uid_rules":[{"uid":10123,"pkg":"test.ab","packages":["test.ab","test.sibling"],"mode":"block_all"}]}' > "$cfg"
+printf '%s\n' "test.sibling 10123 0" "test.ab 10123 0" > "$apps"
+run apply
+if [ "$rc" = 0 ] && grep -q 'uid-owner 10123 ' "$MOCK_LOG" && grep -q 'uid-owner 20123 ' "$MOCK_LOG"; then
+    echo "PASS shared reordered"
+else fail shared; fi
+for owners in "test.ab 10123" "test.other 10123\ntest.ab 10199" "test.ab 10123\ntest.sibling 10123\ntest.more 10123"; do
+    printf '%b\n' "$owners" > "$apps"
+    run apply
+    if [ "$rc" = 0 ] && grep -q '^SELF_FIREWALL=off' "$work/output" &&
+        grep -q 'reselect' "$work/output" && ! grep -q 'uid-owner ' "$MOCK_LOG"; then
+        echo "PASS changed members"
+    else fail members; fi
+done
 printf '{' > "$cfg"
 run flush
 if [ "$rc" = 0 ] && grep -q -- '-F HNC_SELF_UID' "$MOCK_LOG"; then
@@ -182,7 +248,7 @@ for kind in link fifo; do
     fi
     rm -f "$work/run/hnc_state"
 done
-printf '%s\n' '{"uid_rules":[{"uid":10123,"mode":"block_all"}],"blocked_domains":[]}' > "$cfg"
+printf '%s\n' '{"uid_rules":[{"uid":10123,"pkg":"test.alpha","mode":"block_all"}],"blocked_domains":[]}' > "$cfg"
 SF_FAULT=during
 run apply
 if [ "$rc" = 14 ] && grep -q 'uid-owner 10123 ' "$MOCK_LOG" && ! grep -q -- '-F HNC_SELF_DNS' "$MOCK_LOG"; then

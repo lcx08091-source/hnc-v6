@@ -53,6 +53,7 @@ func TestHTBBudgetIsolatedKernel(t *testing.T) {
 		return link.Index
 	}
 	down, up := setup(iface), setup("ifb0")
+	run("ip", "addr add 192.168.43.1/24 dev wlan2")
 	writeFileT(t, filepath.Join(dir, "run", "tc_root_owned_wlan2"), iface)
 	writeFileT(t, filepath.Join(dir, "run", "tc_ifindex_wlan2"), strconv.Itoa(down))
 	writeFileT(t, filepath.Join(dir, "run", "tc_ifb_root_ifb0"), strconv.Itoa(up))

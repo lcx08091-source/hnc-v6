@@ -16,14 +16,14 @@
 #                   的 `<iface> - TetheredState`(优先)或 `LocalHotspotState`,
 #                   只取 Wi-Fi 类接口(USB/BT/以太/p2p 另行上报)
 #   2* tetherctrl   iptables tetherctrl_FORWARD 的 `-i <iface>` ACCEPT 规则(netd 维护,
-#                   与 v3.4.1 起的旧实现同款; 不要求 IPv4, 与旧行为一致)。跳过
+#                   规则只作角色线索，还须核实当前接口代次、UP 和私网地址)。跳过
 #                   RELATED,ESTABLISHED 回程规则(其 -i 是上游, Wi-Fi 上游时就是 wlan0)
 #                   以及当前上游 / 带 default route 的接口
 #   3* wifi_softap  `dumpsys wifi` 的 SoftApManager `mApInterfaceName: <iface>`
 #   4  scan         名字像 AP(ap0 / ap_br_* / swlan0 / softap0; 次选 wlan1+ / wigig0)
 #                   且 UP、有 RFC1918 IPv4、没有任何路由表里的 default route(= 不是
 #                   STA/上游)、不是当前上游; 有 ARP 邻居的优先
-#   都失败 → 空, exit 1(绝不兜底 wlan0 —— 见 device_detect.sh v4.0.0-patch1.4 事故)
+#   已确认关闭返回 1，观测失败或采样期间换口返回 75，保留上一轮提示。
 # 成本控制: 步骤 1/3 的 dumpsys 只在「存在带私网 IPv4、无 default route、非蜂窝」
 #   的候选接口时才跑(热点关着时整轮只有一次 ip addr + 一次 ip route, 无 dumpsys);
 #   dumpsys 带 timeout(有 timeout 命令时)。
@@ -31,7 +31,7 @@
 # ── 输出契约(给 watchdog / 自检 / httpd / WebUI)────────────────────────────────
 #   run/iface_detect.json   每次探测覆盖写(原子 mv):
 #     {"schema":1,"ts":<unix>,"iface":"wlan2"|"","method":"override|tethering|
-#      tetherctrl|wifi_softap|scan|none","authoritative":true|false,"ipv4":"10.x.x.1",
+#      tetherctrl|wifi_softap|scan|none","authoritative":true|false,"ifindex":<编号>,"ipv4":"10.x.x.1",
 #      "wlan0_ap":bool,"override":"<pref>","override_state":"none|ok|invalid",
 #      "tethered":[..所有 TetheredState 接口..],"local_only":[..LocalHotspotState..],
 #      "wifi_tether":[..],"usb_tether":[..],"bt_tether":[..],"eth_tether":[..],
@@ -52,6 +52,7 @@
 #
 # ── 用法 ───────────────────────────────────────────────────────────────────────
 #   hnc_iface.sh detect        强制重新探测, stdout 输出接口名(已确认关闭 exit 1，暂不可观测 exit 75)
+#   hnc_iface.sh targets       只读，每个三层 Wi-Fi 热点输出一行「接口名 ifindex」，主口在前
 #   hnc_iface.sh get           读缓存(TTL + 候选签名未变 + 接口仍有 IPv4), 否则重新探测
 #   hnc_iface.sh info          get 后输出 run/iface_detect.json
 #   hnc_iface.sh invalidate    删除缓存(热点开关/切换后调用)
@@ -74,6 +75,15 @@ if [ "$_he_loaded" = "0" ] && [ -z "${HNC_SKIP_PATH_HARDENING:-}" ] && [ -z "${H
 fi
 unset _he _he_loaded
 
+# standalone ash 会优先调用内建 ip。与 TC 使用同一工具，读取失败时只换参数。
+_HI_IP=${IP_BIN:-ip}
+if [ -z "${IP_BIN:-}${HNC_TEST_MODE:-}${HNC_SKIP_PATH_HARDENING:-}" ]; then
+    for _hi_bin in "$HNC_DIR/bin/hnc_ip" "$HNC_DIR/bin/ip" /system/bin/ip /vendor/bin/ip /system/xbin/ip; do
+        if [ -f "$_hi_bin" ] && [ -x "$_hi_bin" ]; then _HI_IP=$_hi_bin; break; fi
+    done
+    unset _hi_bin
+fi
+
 _HI_RUN="$HNC_DIR/run"
 _HI_JSON="$_HI_RUN/iface_detect.json"
 _HI_SYS_NET=${HNC_SYS_NET:-/sys/class/net}
@@ -91,7 +101,7 @@ HNC_AP_IFACE_ERE='^(ap[0-9]*|ap_br_[a-z0-9_]+|softap[0-9]+|swlan[0-9]+)$'
 # 可能是 AP 也可能是副 STA(STA+STA 双 Wi-Fi)的名字: 需要额外证据(无 default route)
 HNC_AP_MAYBE_IFACE_ERE='^(wlan[1-9][0-9]*|wigig[0-9]+)$'
 HNC_USB_TETHER_ERE='^(rndis[0-9]+|usb[0-9]+|ncm[0-9]+)$'
-HNC_BT_TETHER_ERE='^bt-pan[0-9]*$'
+HNC_BT_TETHER_ERE='^(bt-pan|bnep)[0-9]*$'
 HNC_ETH_IFACE_ERE='^eth[0-9]+$'
 HNC_P2P_IFACE_ERE='^p2p'
 # v5.20.1+: VPN 虚拟口(含 Tailscale / Clash Meta / sing-box / utun; 永不是热点上游或 AP 口)
@@ -200,6 +210,9 @@ _hi_dump() {
         fi
     } | LC_ALL=C awk -v kind="$kind" '
         { last=$0 }
+        # 必须先在原文中识别边界，不能丢掉 Log: 后再拼接状态。
+        /^[[:space:]]*([Ll]og(s)?|[Hh]istory|[Tt]ethering [Ll]og(s)?)[[:space:]]*:/ { history=1 }
+        history { next }
         kind=="wifi" {
             if (!ap && /mApInterfaceName[:=]/) {
                 v=$0; sub(/.*mApInterfaceName[:=][[:space:]]*/, "", v); sub(/[[:space:],].*/, "", v)
@@ -207,14 +220,31 @@ _hi_dump() {
             }
             next
         }
-        /Tether state|State - lastError|Current upstream interface|^[[:space:]]*[A-Za-z0-9_.:@-]+ - [A-Za-z]+State/ {
+        /^[[:space:]]*Tether state[[:space:]]*:/ {
+            if (header) { history=1; next }
+            header=1; current=1; n=0
+            next
+        }
+        /^[[:space:]]*[A-Za-z0-9_.:@-]+ - [A-Za-z]+State/ {
+            # 旧服务有时只返回状态行，没有标题。
+            if (header && !current) next
+        }
+        header && !/Tether state|^[[:space:]]*[A-Za-z0-9_.:@-]+ - [A-Za-z]+State|^[[:space:]]*$/ { current=0 }
+        /^[[:space:]]*Current upstream interface/ {
+            size+=length($0)+1
+            if (size<=65536) upstream[++u]=$0
+            next
+        }
+        /^[[:space:]]*[A-Za-z0-9_.:@-]+ - [A-Za-z]+State/ {
             size+=length($0)+1
             if (size<=65536) lines[++n]=$0
         }
         END {
             if (last!="HNC_DUMP_OK" || size>65536) exit 1
             if (kind=="wifi") { if (ap!="") print ap; exit }
+            if (header) print "Tether state:"
             for(i=1;i<=n;i++) print lines[i]
+            for(i=1;i<=u;i++) print upstream[i]
         }'
 }
 
@@ -230,40 +260,63 @@ _hi_is_private() {
 _hi_exists() { [ -n "$1" ] && [ -e "$_HI_SYS_NET/$1" ]; }
 
 _hi_is_up() {
-    local f
-    f=$(cat "$_HI_SYS_NET/$1/flags" 2>/dev/null) || return 1
-    case "$f" in 0x*[!0-9a-fA-Fx]*|0x) return 1 ;; 0x*) ;; *[!0-9]*|'') return 1 ;; esac
+    local f state=""
+    if [ -f "$_HI_SYS_NET/$1/operstate" ]; then
+        IFS= read -r state < "$_HI_SYS_NET/$1/operstate" || :
+        case "$state" in down|lowerlayerdown|notpresent) return 1 ;; esac
+    fi
+    if ! f=$(cat "$_HI_SYS_NET/$1/flags" 2>/dev/null); then
+        f=$("$_HI_IP" link show dev "$1" 2>/dev/null) || return 1
+        printf '%s\n' "$f" | awk -F '[<>]' 'NR==1 && !/state DOWN/ && ("," $2 ",") ~ /,UP,/ {ok=1} END{exit !ok}'
+        return $?
+    fi
+    case "$f" in 0x*) case "${f#0x}" in ''|*[!0-9a-fA-F]*) return 1 ;; esac ;;
+        *[!0-9]*|'') return 1 ;; esac
     [ $(( f & 1 )) -eq 1 ] 2>/dev/null
 }
 
-# ─── 一次性采集(每次 detect 只 fork 一次 ip addr / ip route)──────────────────
-# _HI_ADDR4: 每行 "<iface> <ipv4>"
+# ─── 采集同一轮地址和路由，慢查询结束后复核候选 ───────────────────────────────
+# _HI_ADDR4: 每行 "<iface> <ipv4> <ifindex>"
 _hi_collect() {
     # 保存命令本身的退出码。Android 老版 ip 可能没有 -o 或不接受
     # "-4 route ... table all"。两种格式均失败时，不能借空输出宣告热点已关。
-    local addr routes route4=0
-    addr=$(ip -4 -o addr show 2>/dev/null) ||
-        addr=$(ip -4 addr show 2>/dev/null) || return 75
+    local addr routes alternate routes6 route4=0
+    addr=$("$_HI_IP" -4 -o addr show 2>/dev/null) ||
+        addr=$("$_HI_IP" -4 addr show 2>/dev/null) || return 75
     _HI_ADDR4=$(printf '%s\n' "$addr" | awk '
-        $1 ~ /^[0-9]+:$/ { n=$2; sub(/:$/, "", n); sub(/@.*/, "", n) }
+        function valid4(ip,    j,o) {
+            if(split(ip,o,"[.]")!=4) return 0
+            for(j=1;j<=4;j++) if(o[j]!~/^(0|[1-9][0-9]?[0-9]?)$/ || o[j]+0>255) return 0
+            return 1
+        }
+        $1 ~ /^[0-9]+:$/ { idx=$1; sub(/:$/, "", idx); n=$2; sub(/:$/, "", n); sub(/@.*/, "", n) }
         { for(i=1;i<NF;i++) if($i=="inet" && n!="") {
-              a=$(i+1); sub(/\/.*/, "", a); print n, a; break } }') || return 75
-    if routes=$(ip -4 route show table all 2>/dev/null); then route4=1; else routes=""; fi
+              a=$(i+1); sub(/\/.*/, "", a); if (valid4(a) && n ~ /^[A-Za-z0-9_][A-Za-z0-9_.:-]*$/ && length(n)<=32) print n, a, idx; break } }') || return 75
+    if routes=$("$_HI_IP" -4 route show table all 2>/dev/null); then route4=1; else routes=""; fi
     case "$routes" in
         *default*) ;;
-        *) if ! routes=$(ip route show table all 2>/dev/null); then
+        *) if alternate=$("$_HI_IP" route show table all 2>/dev/null); then
+               routes="$routes
+$alternate"
+           else
                [ "$route4" = 1 ] || return 75
-               routes=""
            fi ;;
     esac
-    _HI_DEFRT=$(printf '%s\n' "$routes" | awk '
-        $1=="default" && $0 !~ / via [^ ]*:/ {for(i=1;i<NF;i++)if($i=="dev") print $(i+1)}' | sort -u | tr '\n' ' ')
+    routes6=$("$_HI_IP" -6 route show table all 2>/dev/null) || routes6=""
+    _HI_DEFRT=$(printf '%s\n' "$routes" "$routes6" | awk '
+        $1=="default" || $1=="0.0.0.0/0" || $1=="::/0" {
+            for(i=1;i<NF;i++) if($i=="dev" && $(i+1)~/^[a-zA-Z0-9_][a-zA-Z0-9_.:-]*$/) {
+                n=$(i+1); sub(/^v4-/, "", n); if(n!="") print n
+            }
+        }' | sort -u | tr '\n' ' ')
     _HI_UPSTREAM=""
-    local t r
+    local t r mode
     for t in 1.1.1.1 223.5.5.5 8.8.8.8; do
-        r=$(ip -4 route get "$t" 2>/dev/null | awk '{ for (i = 1; i < NF; i++) if ($i == "dev") { print $(i+1); exit } }')
-        [ -n "$r" ] || r=$(ip route get "$t" 2>/dev/null | awk '{ for (i = 1; i < NF; i++) if ($i == "dev") { print $(i+1); exit } }')
-        [ -n "$r" ] && { _HI_UPSTREAM="$r"; break; }
+        for mode in -4 ""; do
+            r=$("$_HI_IP" $mode route get "$t" 2>/dev/null) || continue
+            r=$(printf '%s\n' "$r" | awk '{ for(i=1;i<NF;i++) if($i=="dev" && $(i+1)~/^[a-zA-Z0-9_][a-zA-Z0-9_.:-]*$/) {print $(i+1);exit} }')
+            [ -n "$r" ] && { _HI_UPSTREAM="$r"; break 2; }
+        done
     done
     return 0
 }
@@ -278,7 +331,32 @@ _hi_private_ipv4_of() {
     done
     return 1
 }
-_hi_has_defrt() { case " $_HI_DEFRT " in *" $1 "*) return 0 ;; esac; return 1; }
+_hi_upstream() {
+    case " $_HI_DEFRT ${_HI_UPSTREAM#v4-} ${_HI_TETHER_UPS:-} " in *" $1 "*) return 0 ;; esac
+    return 1
+}
+# 读取地址时就固定接口编号，避免网卡在 dumpsys 期间消失并同名重建。
+_hi_index() {
+    local got idx
+    idx=$(printf '%s\n' "$_HI_ADDR4" | awk -v n="$1" '$1 == n { print $3; exit }')
+    case "$idx" in ''|0*|*[!0-9]*) return 1 ;; esac
+    if got=$(cat "$_HI_SYS_NET/$1/ifindex" 2>/dev/null); then
+        [ "$idx" = "$got" ] || return 1
+    fi
+    printf '%s\n' "$idx"
+}
+# 所有来源都必须通过同一份三层身份校验。桥成员只在主桥处整形。
+_hi_ready() {
+    case "$1" in ''|-*|.*|*..*|*[!a-zA-Z0-9_.:-]*) return 1 ;; esac
+    [ "${#1}" -le 32 ] && _hi_exists "$1" && ! _hi_upstream "$1" &&
+        [ ! -L "$_HI_SYS_NET/$1/master" ] && _hi_is_up "$1" &&
+        _hi_private_ipv4_of "$1" >/dev/null || return 1
+    _hi_index "$1" >/dev/null || return 75
+}
+_hi_ap_ready() {
+    case " $_HI_INACTIVE " in *" $1 "*) return 1 ;; esac
+    _hi_wifiish "$1" && _hi_ready "$1"
+}
 
 _hi_neigh_count() {
     awk -v n="$1" 'NR > 1 && $6 == n && $3 != "0x0" && $4 != "00:00:00:00:00:00" { c++ } END { print c + 0 }' "$_HI_ARP" 2>/dev/null || echo 0
@@ -291,8 +369,7 @@ _hi_candidates() {
         _hi_is_vpn "$n" && continue
         c=$(hnc_iface_class "$n")
         case "$c" in ignore|cell) continue ;; esac
-        _hi_has_defrt "$n" && continue
-        _hi_private_ipv4_of "$n" >/dev/null || continue
+        _hi_ready "$n" || { [ "$?" != 75 ] || return 75; continue; }
         out="$out $n"
     done
     echo "${out# }"
@@ -304,19 +381,22 @@ _hi_candidates() {
 # 赋值, 父 shell 永远拿不到 → _hi_tether_upstream 恒空 → upstream 一直退回
 # `ip route get` 的本机出口(开 VPN 时就是 tun0)。
 _hi_tether_raw() {
-    local out
-    out=$(_hi_dump tether 5 tethering) || out=""
+    local out legacy failed=0
+    out=$(_hi_dump tether 5 tethering) || failed=1
     case "$out" in
         *"State - lastError"*|*"Tether state"*) ;;
-        *) out=$(_hi_dump tether 5 connectivity tethering) || out="" ;;
+        *) legacy=$(_hi_dump tether 5 connectivity tethering) || failed=1
+           out="$out
+$legacy" ;;
     esac
     printf '%s\n' "$out"
+    [ "$failed" = 0 ]
 }
 # 输出 "<iface> <State>" 行(解析 _HI_TETHER_RAW)
 _hi_tether_states() {
     printf '%s\n' "$_HI_TETHER_RAW" | awk '
         /^[[:space:]]*[A-Za-z0-9_.:@-]+ - [A-Za-z]+State/ {
-            sub(/^[[:space:]]+/, ""); split($0, a, " - "); print a[1], a[2] }'
+            sub(/^[[:space:]]+/, ""); split($0, a, " - "); print a[1], ($0~/lastError[[:space:]]*=[[:space:]]*[1-9]/ ? "Error" : a[2]) }'
 }
 
 _hi_tether_upstream() {
@@ -324,7 +404,10 @@ _hi_tether_upstream() {
         /Current upstream interface/ {
             s = $0; sub(/.*:[[:space:]]*/, "", s); gsub(/[][,]/, " ", s)
             n = split(s, a, " ")
-            for (i = 1; i <= n; i++) if (a[i] != "" && a[i] != "null" && a[i] !~ /^v4-/) { print a[i]; exit } }'
+            for (i = 1; i <= n; i++) {
+                sub(/^v4-/, "", a[i])
+                if (a[i] ~ /^[a-zA-Z0-9_][a-zA-Z0-9_.:-]*$/ && a[i]!="null" && !seen[a[i]]++) print a[i]
+            } }'
 }
 
 _hi_tetherctrl_ifaces() {
@@ -350,7 +433,7 @@ _hi_tetherctrl_ifaces() {
 }
 
 _hi_softap_iface() {
-    _hi_dump wifi 8 wifi || :
+    _hi_dump wifi 8 wifi
 }
 
 _hi_read_override() {
@@ -379,8 +462,11 @@ _hi_jlist() {
 
 # 候选签名: 热点开/关/换口都会改变它(get 用来判断缓存是否过期)
 _hi_sig() {
-    local n s=""
-    for n in $1; do s="$s$n=$(_hi_ipv4_of "$n");"; done
+    local n ip idx s=""
+    for n in $1; do
+        ip=$(_hi_private_ipv4_of "$n") && idx=$(_hi_index "$n") || return 75
+        s="$s$n=$ip@$idx;"
+    done
     echo "${s}ov=$2"
 }
 
@@ -404,26 +490,19 @@ hnc_iface_detect() {
     HI_IFACE=""; HI_METHOD=none; HI_AUTH=false
     local ov ov_state=none cands states="" tethered="" local_only="" wifi_t="" usb_t="" bt_t="" eth_t=""
     local n st c ip up upc best bestscore score
-    _HI_TETHER_RAW=""
+    _HI_TETHER_RAW="" _HI_TETHER_UPS="" _HI_INACTIVE=""
     _hi_collect || return 75
-    cands=$(_hi_candidates)
-
-    # 0. 用户偏好(防误绑带默认路由或当前上游的 wlan0 STA / VPN 口)
+    cands=$(_hi_candidates) || return 75
     ov=$(_hi_read_override)
-    if [ -n "$ov" ]; then
-        if _hi_exists "$ov" && [ -n "$(_hi_ipv4_of "$ov")" ] \
-           && ! _hi_has_defrt "$ov" && [ "$ov" != "$_HI_UPSTREAM" ] \
-           && ! _hi_is_vpn "$ov"; then
-            ov_state=ok; HI_IFACE="$ov"; HI_METHOD=override; HI_AUTH=true
-        else
-            ov_state=invalid
-        fi
-    fi
+    [ -z "$ov" ] || ov_state=invalid
+    local softap="" idx=0 tether_failed=0 wifi_failed=0 sig
+    sig=$(_hi_sig "$cands" "$ov") || return 75
 
     # 1. Tethering 服务(有候选才跑 dumpsys; 顺便收集 USB/BT/以太共享)
     if [ -n "$cands" ]; then
         _hi_timeout_init
-        _HI_TETHER_RAW=$(_hi_tether_raw)
+        _HI_TETHER_RAW=$(_hi_tether_raw) || tether_failed=1
+        _HI_TETHER_UPS=$(_hi_tether_upstream | tr '\n' ' ')
         states=$(_hi_tether_states)
         while read -r n st; do
             [ -n "$n" ] || continue
@@ -440,6 +519,7 @@ hnc_iface_detect() {
                     esac ;;
                 LocalHotspotState)
                     local_only="$local_only $n" ;;
+                *) _HI_INACTIVE="$_HI_INACTIVE $n" ;;
             esac
         done <<EOF
 $states
@@ -452,32 +532,39 @@ EOF
                 bt)  case " $bt_t " in *" $n "*) ;; *) bt_t="$bt_t $n" ;; esac ;;
             esac
         done
+        # 用户偏好不能改变接口角色。单口 STA 与特殊命名还需要服务端的 AP 证据。
+        if [ -n "$ov" ] && _hi_ap_ready "$ov"; then
+            case "$(hnc_iface_class "$ov")" in
+                ap|ap_maybe) ov_state=ok ;;
+                *) case " $wifi_t $local_only " in
+                    *" $ov "*) ov_state=ok ;;
+                    *) softap=$(_hi_softap_iface) || wifi_failed=1; [ "$softap" != "$ov" ] || ov_state=ok ;;
+                esac ;;
+            esac
+            if [ "$ov_state" = ok ]; then HI_IFACE="$ov"; HI_METHOD=override; HI_AUTH=true; fi
+        fi
         if [ -z "$HI_IFACE" ]; then
             for n in $wifi_t $local_only; do
-                _hi_wifiish "$n" || continue
-                _hi_exists "$n" || continue
-                [ -n "$(_hi_ipv4_of "$n")" ] || continue
+                _hi_ap_ready "$n" || continue
                 HI_IFACE="$n"; HI_METHOD=tethering; HI_AUTH=true; break
             done
         fi
     fi
 
-    # 2. netd tetherctrl_FORWARD(旧实现同款, 不看 IPv4)
-    if [ -z "$HI_IFACE" ]; then
+    # 2. 转发表可能残留旧的 wlan0，单卡或未知命名必须由当前服务确认。
+    if [ -z "$HI_IFACE" ] && [ -n "$cands" ]; then
         for n in $(_hi_tetherctrl_ifaces); do
-            _hi_wifiish "$n" || continue
-            [ "$n" = "$_HI_UPSTREAM" ] && continue
-            _hi_has_defrt "$n" && continue
+            case "$(hnc_iface_class "$n")" in ap|ap_maybe) ;; *) continue ;; esac
+            _hi_ap_ready "$n" || continue
             HI_IFACE="$n"; HI_METHOD=tetherctrl; HI_AUTH=true; break
         done
     fi
 
     # 3. WifiService SoftApManager
     if [ -z "$HI_IFACE" ] && [ -n "$cands" ]; then
-        n=$(_hi_softap_iface)
-        if [ -n "$n" ] && _hi_wifiish "$n" && _hi_exists "$n" && [ -n "$(_hi_ipv4_of "$n")" ] \
-           && ! _hi_has_defrt "$n"; then
-            HI_IFACE="$n"; HI_METHOD=wifi_softap; HI_AUTH=true
+        [ -n "$softap" ] || [ "$wifi_failed" = 1 ] || softap=$(_hi_softap_iface) || wifi_failed=1
+        if [ -n "$softap" ] && _hi_ap_ready "$softap"; then
+            HI_IFACE="$softap"; HI_METHOD=wifi_softap; HI_AUTH=true
         fi
     fi
 
@@ -485,7 +572,7 @@ EOF
     if [ -z "$HI_IFACE" ] && [ -n "$cands" ]; then
         best=""; bestscore=0
         for n in $cands; do
-            [ "$n" = "$_HI_UPSTREAM" ] && continue
+            _hi_ap_ready "$n" || continue
             c=$(hnc_iface_class "$n")
             case "$c" in
                 ap) score=30 ;;
@@ -493,7 +580,6 @@ EOF
                 other) score=0 ;;
                 *) continue ;;
             esac
-            _hi_is_up "$n" || continue
             [ "$(_hi_neigh_count "$n")" -gt 0 ] 2>/dev/null && score=$((score + 10))
             # 名字不认识的接口必须有邻居才算(旧 ARP 法的兜底语义)
             [ "$score" -ge 10 ] || continue
@@ -502,18 +588,56 @@ EOF
         [ -n "$best" ] && { HI_IFACE="$best"; HI_METHOD=scan; HI_AUTH=false; }
     fi
 
+    # dumpsys 期间，旧地址可能已分给新接口，原 AP 也可能已切回默认上游。
+    # 复核与首轮相同的内核候选，服务上游只参与角色判断。
+    if [ -n "$cands" ]; then
+        local current ups="$_HI_TETHER_UPS"
+        _HI_TETHER_UPS=""
+        _hi_collect || return 75
+        current=$(_hi_candidates) || return 75
+        [ "$sig" = "$(_hi_sig "$current" "$ov")" ] || return 75
+        _HI_TETHER_UPS="$ups"
+        # 查询中断不能作为停机证据，明确报告失活或已转上游的口除外。
+        if [ -z "$HI_IFACE" ] && { [ "$tether_failed" = 1 ] || [ "$wifi_failed" = 1 ]; }; then
+            for n in $cands; do
+                _hi_ap_ready "$n" && return 75
+            done
+        fi
+    fi
+
     # 非权威来源绝不返回 wlan0
     if [ "$HI_IFACE" = wlan0 ] && [ "$HI_AUTH" != true ]; then
         HI_IFACE=""; HI_METHOD=none
     fi
 
-    ip=""; [ -n "$HI_IFACE" ] && ip=$(_hi_private_ipv4_of "$HI_IFACE" || _hi_ipv4_of "$HI_IFACE")
+    ip=""
+    if [ -n "$HI_IFACE" ]; then
+        _hi_ap_ready "$HI_IFACE" && ip=$(_hi_private_ipv4_of "$HI_IFACE") &&
+            idx=$(_hi_index "$HI_IFACE") || return 75
+    fi
+    if [ "${1:-}" = targets ]; then
+        [ -n "$HI_IFACE" ] || return 1
+        printf '%s %s\n' "$HI_IFACE" "$idx"
+        local seen="$idx"
+        for n in $cands; do
+            [ "$n" != "$HI_IFACE" ] && _hi_ap_ready "$n" || continue
+            case "$(hnc_iface_class "$n")" in
+                ap|ap_maybe) ;;
+                *) case " $wifi_t $local_only $softap " in *" $n "*) ;; *) continue ;; esac ;;
+            esac
+            idx=$(_hi_index "$n") || return 75
+            case " $seen " in *" $idx "*) continue ;; esac
+            seen="$seen $idx"
+            printf '%s %s\n' "$n" "$idx"
+        done
+        return 0
+    fi
     # v5.20.1: 区分热点上游(tethering)与本机出口(可能是 VPN tun0)
     local tup lup lupc vpn=false upsrc=""
     lup="$_HI_UPSTREAM"
     lupc=$(_hi_upclass "$lup")
     _hi_is_vpn "$lup" && vpn=true
-    tup=$(_hi_tether_upstream)
+    tup=${_HI_TETHER_UPS%% *}
     up=""
     if [ -n "$tup" ]; then
         up="$tup"; upsrc=tethering
@@ -531,10 +655,10 @@ EOF
         _hi_regular_or_missing "$_HI_RUN/iface.cache" || return 75
     stamp=$(date +%s) || return 75
     tmp=$(umask 077; mktemp "$_HI_JSON.XXXXXX") || return 75
-    printf '{"schema":1,"ts":%s,"iface":"%s","method":"%s","authoritative":%s,"ipv4":"%s","wlan0_ap":%s,"override":"%s","override_state":"%s","tethered":%s,"local_only":%s,"wifi_tether":%s,"usb_tether":%s,"bt_tether":%s,"eth_tether":%s,"upstream":"%s","upstream_class":"%s","upstream_source":"%s","tether_upstream":"%s","local_upstream":"%s","local_upstream_class":"%s","vpn_active":%s,"default_route_ifaces":%s,"candidates":%s,"sig":"%s","scope_note":"limits apply to the Wi-Fi hotspot iface only; USB/BT/Ethernet tethering clients are reported but not managed"}\n' \
-        "$stamp" "$HI_IFACE" "$HI_METHOD" "$HI_AUTH" "$ip" "$wl0" "$ov" "$ov_state" \
+    printf '{"schema":1,"ts":%s,"iface":"%s","method":"%s","authoritative":%s,"ifindex":%s,"ipv4":"%s","wlan0_ap":%s,"override":"%s","override_state":"%s","tethered":%s,"local_only":%s,"wifi_tether":%s,"usb_tether":%s,"bt_tether":%s,"eth_tether":%s,"upstream":"%s","upstream_class":"%s","upstream_source":"%s","tether_upstream":"%s","tether_upstreams":%s,"inactive_ifaces":%s,"local_upstream":"%s","local_upstream_class":"%s","vpn_active":%s,"default_route_ifaces":%s,"candidates":%s,"sig":"%s","scope_note":"limits apply to the Wi-Fi hotspot iface only; USB/BT/Ethernet tethering clients are reported but not managed"}\n' \
+        "$stamp" "$HI_IFACE" "$HI_METHOD" "$HI_AUTH" "$idx" "$ip" "$wl0" "$ov" "$ov_state" \
         "$(_hi_jlist "$tethered")" "$(_hi_jlist "$local_only")" "$(_hi_jlist "$wifi_t")" "$(_hi_jlist "$usb_t")" \
-        "$(_hi_jlist "$bt_t")" "$(_hi_jlist "$eth_t")" "$up" "$upc" "$upsrc" "$tup" "$lup" "$lupc" "$vpn" "$(_hi_jlist "$_HI_DEFRT")" "$(_hi_jlist "$cands")" "$(_hi_sig "$cands" "$ov")" \
+        "$(_hi_jlist "$bt_t")" "$(_hi_jlist "$eth_t")" "$up" "$upc" "$upsrc" "$tup" "$(_hi_jlist "$_HI_TETHER_UPS")" "$(_hi_jlist "$_HI_INACTIVE")" "$lup" "$lupc" "$vpn" "$(_hi_jlist "$_HI_DEFRT")" "$(_hi_jlist "$cands")" "$sig" \
         > "$tmp" 2>/dev/null && mv -f "$tmp" "$_HI_JSON" 2>/dev/null ||
         { rm -f "$tmp"; return 75; }
 
@@ -561,9 +685,10 @@ _hi_json_field() {
     sed -n "s/.*\"$1\":\"\\([^\"]*\\)\".*/\\1/p" "$_HI_JSON" 2>/dev/null | head -n1
 }
 
-# 带缓存的读取: TTL 内、候选签名未变、接口无默认路由且仍有 IPv4(或为 tetherctrl 结果)→ 直接用
+# 带缓存的读取: TTL 内、候选代次及角色仍有效，单卡 wlan0 必须重新查共享角色→ 直接用
 hnc_iface_get() {
-    local ts now iface sig method cands up rest size
+    local ts now iface sig cands up rest size
+    _HI_TETHER_UPS="" _HI_INACTIVE=""
     _hi_regular_or_missing "$_HI_JSON" || return 75
     if [ -f "$_HI_JSON" ] && size=$(stat -c %s "$_HI_JSON" 2>/dev/null) && [ "$size" -le 65536 ]; then
         ts=$(sed -n 's/.*"ts":\([0-9]*\).*/\1/p' "$_HI_JSON" 2>/dev/null | head -n1)
@@ -572,15 +697,16 @@ hnc_iface_get() {
         { IFS=. read -r up rest < /proc/uptime; } 2>/dev/null || up=0
         if [ -n "$ts" ] && [ $((now - ts)) -ge 0 ] && [ $((now - ts)) -le $((up+1)) ] && [ $((now - ts)) -lt "$_HI_TTL" ]; then
             iface=$(_hi_json_field iface)
+            if [ "$iface" = wlan0 ]; then hnc_iface_detect && echo "$HI_IFACE"; return $?; fi
             sig=$(_hi_json_field sig)
-            method=$(_hi_json_field method)
             _hi_collect || return 75
-            cands=$(_hi_candidates)
+            cands=$(_hi_candidates) || return 75
+            case " $cands " in *" wlan0 "*) hnc_iface_detect && echo "$HI_IFACE"; return $? ;; esac
             if [ "$sig" = "$(_hi_sig "$cands" "$(_hi_read_override)")" ]; then
                 if [ -z "$iface" ]; then
                     return 1
                 fi
-                if ! _hi_has_defrt "$iface" && { [ -n "$(_hi_ipv4_of "$iface")" ] || [ "$method" = tetherctrl ]; }; then
+                if _hi_ap_ready "$iface"; then
                     echo "$iface"
                     return 0
                 fi
@@ -595,6 +721,7 @@ hnc_iface_invalidate() { rm -f "$_HI_JSON" 2>/dev/null; return 0; }
 if [ "${HNC_IFACE_LIB:-0}" != 1 ]; then
     case "${1:-get}" in
         detect) hnc_iface_detect && echo "$HI_IFACE" ;;
+        targets) hnc_iface_detect targets ;;
         get) hnc_iface_get ;;
         info) hnc_iface_get >/dev/null; case $? in 0|1) cat "$_HI_JSON" 2>/dev/null ;; *) exit 75 ;; esac ;;
         invalidate) hnc_iface_invalidate ;;
@@ -606,6 +733,6 @@ if [ "${HNC_IFACE_LIB:-0}" != 1 ]; then
         patterns)
             echo "cell=$HNC_CELL_IFACE_ERE"; echo "ap=$HNC_AP_IFACE_ERE"; echo "ap_maybe=$HNC_AP_MAYBE_IFACE_ERE"
             echo "usb=$HNC_USB_TETHER_ERE"; echo "bt=$HNC_BT_TETHER_ERE"; echo "vpn=$HNC_VPN_IFACE_ERE"; echo "ignore=$HNC_IGNORE_IFACE_ERE" ;;
-        *) echo "usage: $0 detect|get|info|invalidate|upstream|classify <iface>|patterns" >&2; exit 2 ;;
+        *) echo "usage: $0 detect|targets|get|info|invalidate|upstream|classify <iface>|patterns" >&2; exit 2 ;;
     esac
 fi

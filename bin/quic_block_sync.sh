@@ -13,46 +13,11 @@ if [ -f "$HNC_DIR/bin/hnc_env.sh" ]; then
 elif [ -f "${0%/*}/hnc_env.sh" ]; then
     . "${0%/*}/hnc_env.sh"
 fi
-command -v hnc_fwd_insert_pos >/dev/null 2>&1 || {
-    hnc_fwd_insert_pos() {
-        local _c="$1" _t="$2" _p
-        [ -n "$_c" ] && [ -n "$_t" ] || { echo 1; return 0; }
-        _p=$($_c -t filter -S FORWARD 2>/dev/null | awk -v target="$_t" '
-            BEGIN {
-                ord["HNC_SCALPEL"]=1; ord["HNC_ISOLATE"]=2; ord["HNC_CTRL"]=3
-                ord["HNC_WHITELIST"]=4; ord["HNC_QUIC"]=5; ord["HNC_QUIC_APPLIM"]=6
-                ord["HNC_ENCDNS"]=7; ord["HNC_CONNBLK_DNS"]=8; ord["HNC_CONNBLK"]=9
-                t_ord = ord[target] + 0; idx = 0; last_pred = 0
-            }
-            $1 == "-A" && $2 == "FORWARD" {
-                idx++; ch = ""
-                for (i = 3; i < NF; i++) if ($i == "-j" || $i == "-g") { ch = $(i+1); break }
-                if (ch != "" && (ch in ord) && ord[ch] < t_ord) last_pred = idx
-            }
-            END { printf "%d\n", last_pred + 1 }
-        ' 2>/dev/null)
-        case "$_p" in ''|*[!0-9]*|0) _p=1 ;; esac
-        printf '%s\n' "$_p"
-    }
-}
 IPT=${HNC_IPT:-"iptables -w 2"}
 IP6T=${HNC_IP6T:-"ip6tables -w 2"}
-if [ -z "${HNC_IPT:-}" ] && [ -z "${HNC_TEST_MODE:-}" ] && command -v iptables >/dev/null 2>&1; then
-    iptables -w 2 -t filter -L -n >/dev/null 2>&1
-    if [ $? -eq 2 ]; then
-        iptables -w -t filter -L -n >/dev/null 2>&1
-        [ $? -eq 2 ] && IPT="iptables" || IPT="iptables -w"
-    fi
-fi
-if [ -z "${HNC_IP6T:-}" ] && [ -z "${HNC_TEST_MODE:-}" ] && command -v ip6tables >/dev/null 2>&1; then
-    ip6tables -w 2 -t filter -L -n >/dev/null 2>&1
-    if [ $? -eq 2 ]; then
-        ip6tables -w -t filter -L -n >/dev/null 2>&1
-        [ $? -eq 2 ] && IP6T="ip6tables" || IP6T="ip6tables -w"
-    fi
-fi
 
 . "$HNC_DIR/bin/hnc_filter_verify.sh" || exit 14
+hncf_probe_wait
 mode=$(hncf_enabled quic_block) || { echo "QUIC_BLOCK=invalid_config"; exit 14; }
 iface=${HNC_WL_IFACE:-}
 if [ -z "$iface" ]; then

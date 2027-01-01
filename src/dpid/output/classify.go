@@ -36,8 +36,9 @@ func (lr loadedRules) classifyHost(host string) (l3Rule, bool) {
 		return l3Rule{}, false
 	}
 	idx := hostIndexFor(lr)
-	if i, ok := idx.lookup(host); ok {
-		return lr.rules[i], true
+	if i, key, ok := idx.matchDomain(host, true); ok {
+		r := lr.rules[i]
+		return r.forMatcher(r.domainOrigins[key], lr.seq), true
 	}
 	return l3Rule{}, false
 }
@@ -122,7 +123,7 @@ func buildHostIndex(rules []l3Rule, seq uint64) *hostIndex {
 		}
 		for pri, i := range exact {
 			if i >= 0 && suf[pri] >= 0 && rules[suf[pri]].userCustom && !rules[i].userCustom {
-				exact[pri] = suf[pri]
+				exact[pri] = -1 // 继续走同名用户后缀，保留它的实际来源
 			}
 		}
 		idx.byExact[name] = exact
@@ -132,23 +133,26 @@ func buildHostIndex(rules []l3Rule, seq uint64) *hostIndex {
 
 // lookup 返回命中规则下标。先在 Specific 桶里找最长后缀, 找不到再找 Fallback。
 func (idx *hostIndex) lookup(host string) (int, bool) {
+	i, _, ok := idx.matchDomain(host, true)
+	return i, ok
+}
+
+// 构造子域的归属时忽略同名精确项，其余优先级与实时分类完全一致。
+func (idx *hostIndex) matchDomain(host string, allowExact bool) (int, domainMatcherKey, bool) {
 	for pri := 0; pri < 2; pri++ {
-		if slot, ok := idx.byExact[host]; ok && slot[pri] >= 0 {
-			return int(slot[pri]), true
+		if allowExact {
+			if slot, ok := idx.byExact[host]; ok && slot[pri] >= 0 {
+				return int(slot[pri]), domainMatcherKey{domain: host, exact: true}, true
+			}
 		}
-		tail := host
-		for {
+		for tail := host; tail != ""; {
 			if slot, ok := idx.bySuffix[tail]; ok && slot[pri] >= 0 {
-				return int(slot[pri]), true
+				return int(slot[pri]), domainMatcherKey{domain: tail}, true
 			}
-			dot := strings.IndexByte(tail, '.')
-			if dot < 0 {
-				break
-			}
-			tail = tail[dot+1:]
+			_, tail, _ = strings.Cut(tail, ".")
 		}
 	}
-	return -1, false
+	return -1, domainMatcherKey{}, false
 }
 
 // classifyFlowIP looks up an IPv4 endpoint against rule ip_matchers.
@@ -190,7 +194,7 @@ func (lr loadedRules) classifyIP(addr net.IP, proto matchProto, port uint16, v6 
 		}
 		for j := range matchers {
 			if matchers[j].matches(addr, proto, port) {
-				return *r, true
+				return r.forMatcher(matchers[j].origin, lr.seq), true
 			}
 		}
 	}

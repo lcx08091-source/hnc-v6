@@ -95,7 +95,7 @@ func TestRollback650Status(t *testing.T) {
 	if it := scRollbackItem(ctx); it.Status != scWarn || strings.Contains(it.Value, "已自动退回") || !strings.Contains(it.Detail, "不一致") {
 		t.Errorf("运行版本不符合回退记录 %+v", it)
 	}
-	write("rollback.ack", "")
+	write("rollback.ack", probe().RecordID+"\n")
 	if it := scRollbackItem(ctx); it.Status != scWarn || !strings.Contains(it.Detail, "不一致") {
 		t.Errorf("已读不能消除版本不一致警告 %+v", it)
 	}
@@ -107,4 +107,65 @@ func TestRollback650Status(t *testing.T) {
 	if got := probe(); got != nil {
 		t.Fatalf("新的运行版本必须忽略旧记录 %+v", got)
 	}
+}
+
+// 同一秒内同一失败版本也可能留下两份不同回执。以横幅看到的标识为准。
+func TestRollbackAckBoundToReceipt(t *testing.T) {
+	s := notifServer621(t)
+	data := filepath.Join(s.hncDir, "data")
+	ctx := &scCtx{env: realSelfcheckEnv(s.hncDir)}
+	record := func(id string) {
+		writeFileT(t, filepath.Join(data, "rollback.json"), `{"from":"6049302","to":"6049301","at":100,"action":"rolled_back","record_id":"`+id+`"}`)
+	}
+	post := func(body string, status int) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		s.apiRollbackAck(w, httptest.NewRequest(http.MethodPost, "/api/rollback_ack", strings.NewReader(body)))
+		if w.Code != status || status == 409 && !strings.Contains(w.Body.String(), "刷新") {
+			t.Fatalf("确认结果 %d %s，期望 %d", w.Code, w.Body.String(), status)
+		}
+	}
+	check := func(ack bool) {
+		t.Helper()
+		got, item := s.rollbackStatus(), scRollbackItem(ctx)
+		if got == nil || got.Acknowledged != ack || !got.Pinned || (item.Status == scOK) != ack {
+			t.Fatalf("已读应为 %v，实际 %+v %+v", ack, got, item)
+		}
+	}
+	writeFileT(t, filepath.Join(data, "runtime_version"), "6049301")
+	writeFileT(t, filepath.Join(data, "rollback.pinned"), "6049302")
+	record("one")
+	check(false)
+	late := `{"record_id":"one"}`
+	record("two")
+	post(late, 409)
+	post(`{}`, 409)
+	post(`{"record_id":"one","record_id":"two"}`, 400)
+	post(strings.Repeat(" ", 1025)+`{"record_id":"two"}`, 400)
+	ack := filepath.Join(data, "rollback.ack")
+	if _, err := os.Stat(ack); !os.IsNotExist(err) {
+		t.Fatal("迟到确认写入了标记")
+	}
+	for _, old := range []string{"", "one\n", "two\nextra"} {
+		writeFileT(t, ack, old)
+		check(false)
+	}
+	post(`{"record_id":"two"}`, 200)
+	check(true)
+	post(`{"record_id":"two"}`, 200)
+	post(late, 409)
+	check(true)
+	if b, err := os.ReadFile(ack); err != nil || strings.TrimSpace(string(b)) != "two" {
+		t.Fatalf("标识 %q %v", b, err)
+	}
+	if st, err := os.Stat(ack); err != nil || st.Mode().Perm() != 0600 {
+		t.Fatalf("确认权限 %v %v", st, err)
+	}
+	record("three")
+	check(false)
+	post(`{"record_id":"two"}`, 409)
+	if err := os.Remove(filepath.Join(data, "rollback.json")); err != nil {
+		t.Fatal(err)
+	}
+	post(`{"record_id":"three"}`, 409)
 }

@@ -3,7 +3,6 @@
 package main
 
 import (
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"net"
@@ -209,15 +208,6 @@ func (t *rootDeviceTarget) inspectFilters(filters []deviceRootFilter) error {
 		}
 	}
 	return nil
-}
-
-// 只接受以太网、零额外开销和零最小包长。内核可清零旧速率表的
-// cell_log 和 cell_align，也可保留原生编码（MTU 1600 对应 3 和 -1）。
-func deviceRateSpecMatches(spec []byte) bool {
-	align := binary.LittleEndian.Uint16(spec[4:])
-	return spec[1] == rtnlLinkLayerEth && binary.LittleEndian.Uint16(spec[2:]) == 0 &&
-		binary.LittleEndian.Uint16(spec[6:]) == 0 &&
-		(spec[0] == 0 && align == 0 || spec[0] == 3 && align == 0xffff)
 }
 
 func (t rootDeviceTarget) matchesClass(st HTBClassStat, rate, ceil uint64, burst, cburst, quantum uint32, tick float64) bool {

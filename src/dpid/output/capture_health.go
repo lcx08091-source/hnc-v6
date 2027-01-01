@@ -86,3 +86,10 @@ func (w *Writer) ObserveCaptureStats(epoch uint64, stats Stats, clientsActive bo
 		s.StallSeconds = stall
 	}
 }
+
+// CaptureMode 录制资格取决于当前采集句柄，不要求已经收到可解析事件。
+func (w *Writer) CaptureMode() (mode, reason string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.state.Mode, w.state.BlindReason
+}

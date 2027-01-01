@@ -4,6 +4,8 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"maps"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -176,5 +178,40 @@ func TestCompatReportUsesBuildVersion(t *testing.T) {
 	rep := buildCompatReport(t.TempDir(), c) // 空目录, 没有 module.prop
 	if rep.Module.Version != "v5.29.0-rc1" || rep.Module.VersionCode != "5290001" {
 		t.Fatalf("module = %+v", rep.Module)
+	}
+}
+
+func TestCompatReportOffloadDownload(t *testing.T) {
+	f, dir := newCompatFixture(t)
+	old := selfcheckEnvFactory
+	selfcheckEnvFactory = func(string) *scEnv { return f.scEnv() }
+	t.Cleanup(func() { selfcheckEnvFactory = old })
+	s := &server{hncDir: dir}
+	for _, tc := range []struct {
+		raw  string
+		want map[string]any
+	}{
+		{`{"mode":"auto","offload_state":"CAPABLE","fallback_active":true,"detail":"hidden"}`, map[string]any{"mode": "auto", "state": "CAPABLE", "fallback": true}},
+		{`{"offload_state":"NOMAP","fallback_active":false}`, map[string]any{"state": "NOMAP", "fallback": false}},
+		{`{"offload_state":"UNKNOWN","state":"IDLE","fallback_active":false,"fallback":true}`, map[string]any{"state": "UNKNOWN", "fallback": false}},
+		{`{"state":"IDLE","fallback":0}`, map[string]any{"state": "IDLE", "fallback": float64(0)}},
+		{`{"offload_state":"IDLE","fallback":true}`, map[string]any{"state": "IDLE", "fallback": true}},
+		{`{"mode":"auto","detail":"hidden"}`, map[string]any{"mode": "auto"}},
+		{`{"offload_state":{"token":"secret"},"state":"IDLE","fallback_active":[],"fallback":true}`, nil},
+	} {
+		if err := os.WriteFile(f.h("run/offload_guard.json"), []byte(tc.raw), 0600); err != nil {
+			t.Fatal(err)
+		}
+		resp := actionCompatReport(s)
+		var file struct{ Name string }
+		if !resp.OK || json.Unmarshal([]byte(resp.Detail), &file) != nil {
+			t.Fatal(resp)
+		}
+		rec := httptest.NewRecorder()
+		s.apiExportFile(rec, httptest.NewRequest("GET", "/api/exports/"+file.Name, nil))
+		var rep compatReport
+		if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &rep) != nil || !maps.Equal(rep.Offload, tc.want) {
+			t.Errorf("%s 下载返回 %d，得到 %v，期望 %v", tc.raw, rec.Code, rep.Offload, tc.want)
+		}
 	}
 }

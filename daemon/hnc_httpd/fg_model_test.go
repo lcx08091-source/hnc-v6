@@ -469,8 +469,7 @@ func TestFgSessionBounds(t *testing.T) {
 		if i%2 == 1 {
 			id = "b"
 		}
-		a := &fgApp{id: id, name: id}
-		m.openSessionLocked(fgMAC, d, a, time.Unix(base+int64(i)*1000, 0))
+		m.openSessionLocked(fgMAC, d, fgSession{App: id, Name: id, Start: base + int64(i)*1000})
 		m.extendSessionLocked(fgMAC, time.Unix(base+int64(i)*1000+int64(i%7+1)*10, 0), 50, "passive")
 		m.closeSessionLocked(fgMAC, d, time.Unix(base+int64(i)*1000+int64(i%7+1)*10, 0))
 	}
@@ -479,11 +478,12 @@ func TestFgSessionBounds(t *testing.T) {
 	}
 	// 合并: 同应用间隔 ≤ 120 秒
 	m.day.Devices[fgMAC] = nil
-	a := &fgApp{id: "a", name: "A"}
-	m.openSessionLocked(fgMAC, d, a, time.Unix(base, 0))
+	a := fgSession{App: "a", Name: "A", Start: base}
+	m.openSessionLocked(fgMAC, d, a)
 	m.extendSessionLocked(fgMAC, time.Unix(base+300, 0), 80, "passive")
 	m.closeSessionLocked(fgMAC, d, time.Unix(base+300, 0))
-	if s := m.openSessionLocked(fgMAC, d, a, time.Unix(base+400, 0)); s.Unix() != base {
+	a.Start = base + 400
+	if s := m.openSessionLocked(fgMAC, d, a); s.Unix() != base {
 		t.Fatalf("merge start: %v", s)
 	}
 	m.extendSessionLocked(fgMAC, time.Unix(base+500, 0), 60, "passive")
@@ -625,7 +625,7 @@ func TestFgAPIShapes(t *testing.T) {
 	} {
 		writeFileT(t, path, records)
 		for _, mac := range []string{fgMAC, ""} {
-			view := s.fgTimelinePayload(fgSt, mac, 1, now, nil)
+			view := s.fgTimelinePayload(fgSt, mac, 1, now)
 			rows := view["sessions"].([]fgOutSess)
 			if view["current"] != nil || len(rows) != 1 || rows[0].Open || float64(rows[0].Sec) != resp.Total {
 				t.Errorf("设备离线后历史秒数必须保留，实时标记应撤下，mac=%s current=%v sessions=%v", mac, view["current"] != nil, rows)
@@ -633,7 +633,7 @@ func TestFgAPIShapes(t *testing.T) {
 		}
 	}
 	writeFileT(t, path, string(live))
-	if s.fgTimelinePayload(fgSt, fgMAC, 1, now, nil)["current"] == nil {
+	if s.fgTimelinePayload(fgSt, fgMAC, 1, now)["current"] == nil {
 		t.Fatal("恢复测试的在线地址后，当前采样应仍有效")
 	}
 	for _, stale := range []*usageObservation{
@@ -643,7 +643,7 @@ func TestFgAPIShapes(t *testing.T) {
 		nil,
 	} {
 		publishedUsage.Store(stale)
-		view := s.fgTimelinePayload(fgSt, fgMAC, 1, now, nil)
+		view := s.fgTimelinePayload(fgSt, fgMAC, 1, now)
 		rows := view["sessions"].([]fgOutSess)
 		if view["current"] != nil || len(rows) != 1 || rows[0].Open || float64(rows[0].Sec) != resp.Total {
 			t.Errorf("旧采样仅保留历史，不能显示仍在前台，采样=%+v，结果=%+v", stale, view)

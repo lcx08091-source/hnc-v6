@@ -40,12 +40,20 @@ var (
 	studioMu           sync.Mutex
 	studioDistillRunMu sync.Mutex
 	studioLoadedDir    string
-	studioPolicy       selfStudioPolicy
-	studioLeaseGen     uint64
-	studioStopTimer    *time.Timer
-	studioQuietTimer   *time.Timer
-	studioDistilling   bool
-	lastStudioDistill  *studioDistillSummary
+	studioSource       struct {
+		dir  string
+		info os.FileInfo
+	}
+	studioPolicy selfStudioPolicy
+	studioUndo   struct {
+		version       undoVersion
+		before, after selfStudioPolicy
+	}
+	studioLeaseGen    uint64
+	studioStopTimer   *time.Timer
+	studioQuietTimer  *time.Timer
+	studioDistilling  bool
+	lastStudioDistill *studioDistillSummary
 )
 
 type studioDistillSummary struct {
@@ -84,12 +92,30 @@ func notifySelfCaptureWake(s *server) {
 	activityNotifySubscribers()
 }
 
+func studioSourceCurrentLocked(dir string) bool {
+	if studioSource.dir != dir {
+		return true
+	}
+	current, err := os.Lstat(selfPolicyPath(dir))
+	return (err == nil || os.IsNotExist(err)) && sameStatusFile(studioSource.info, current)
+}
+
+func rememberStudioSourceLocked(dir string) {
+	studioSource.dir = dir
+	studioSource.info, _ = os.Lstat(selfPolicyPath(dir))
+}
+
 func ensureStudioPolicyLocked(s *server) {
-	if studioLoadedDir == s.hncDir && studioPolicy.Mode != "" {
+	cached := studioLoadedDir == s.hncDir && studioPolicy.Mode != ""
+	if cached && studioSourceCurrentLocked(s.hncDir) {
 		return
 	}
 	studioLoadedDir = s.hncDir
+	rememberStudioSourceLocked(s.hncDir)
 	studioPolicy = loadStudioPolicy(s.hncDir)
+	if cached && studioStopTimer != nil {
+		armStudioLeaseLocked(s)
+	}
 }
 
 // run/ 下的开关仅表示上次是否在采集。旧版甚至会默认创建，不能用作持久授权。
@@ -166,17 +192,21 @@ func studioPolicyBytes(hncDir string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	return b, validateStudioPolicy(b)
+}
+
+func validateStudioPolicy(b []byte) error {
 	var policy selfStudioPolicy
 	var raw map[string]json.RawMessage
 	if json.Unmarshal(b, &policy) != nil || json.Unmarshal(b, &raw) != nil || raw == nil {
-		return nil, errors.New("本机采集策略已损坏，保留原文件")
+		return errors.New("本机采集策略已损坏，保留原文件")
 	}
 	switch policy.Mode {
 	case "off", "smart_screen", "lease_15m", "always", "":
 	default:
-		return nil, errors.New("无法识别本机采集策略版本，保留原文件")
+		return errors.New("无法识别本机采集策略版本，保留原文件")
 	}
-	return b, nil
+	return nil
 }
 
 func writeStudioPolicy(hncDir string, p selfStudioPolicy) error {
@@ -189,7 +219,7 @@ func writeStudioPolicy(hncDir string, p selfStudioPolicy) error {
 
 // 调用者持有 studioMu；跨进程 JSON 锁只覆盖文件操作，不在其中等待 dpid。
 func saveStudioPolicyLocked(hncDir string) error {
-	release, err := acquireCrossProcJSONLock(hncDir)
+	release, err := acquireConfigWriteLock(hncDir)
 	if err != nil {
 		return err
 	}
@@ -197,7 +227,13 @@ func saveStudioPolicyLocked(hncDir string) error {
 	if _, err = studioPolicyBytes(hncDir); err != nil {
 		return err
 	}
-	return writeStudioPolicy(hncDir, studioPolicy)
+	if !studioSourceCurrentLocked(hncDir) {
+		return errors.New("本机采集策略已变化，跳过旧会话保存")
+	}
+	if err = writeStudioPolicy(hncDir, studioPolicy); err == nil {
+		rememberStudioSourceLocked(hncDir)
+	}
+	return err
 }
 
 func screenCurrentlyOn() bool {
@@ -333,6 +369,12 @@ func armStudioLeaseLocked(s *server) {
 			return
 		}
 		studioStopTimer = nil
+		if !studioSourceCurrentLocked(s.hncDir) {
+			reconcileStudioFlagsLocked(s, time.Now())
+			armStudioLeaseLocked(s)
+			studioMu.Unlock()
+			return
+		}
 		// 先撤销快训，再做可能耗时的本地模型更新。查询接口可能已经处理过到期。
 		if studioPolicy.Mode == "lease_15m" {
 			finishStudioLease(&studioPolicy)
@@ -768,6 +810,7 @@ func dispatchStudioAction(s *server, action string, p map[string]string) (action
 }
 
 type studioChange struct {
+	undoToken          string
 	Mode               string `json:"mode"`
 	Status             string `json:"status"`
 	Enabled            bool   `json:"enabled"`
@@ -778,9 +821,9 @@ type studioChange struct {
 	Synced             bool   `json:"dpid_synced"`
 }
 
-func changeStudioPolicy(s *server, revoke bool, change func(*selfStudioPolicy, time.Time)) (studioChange, error) {
+func changeStudioPolicy(s *server, revoke bool, undoToken string, change func(*selfStudioPolicy, time.Time)) (studioChange, error) {
 	studioMu.Lock()
-	out, err := commitStudioChangeLocked(s, revoke, change)
+	out, err := commitStudioChangeLocked(s, revoke, undoToken, change)
 	studioMu.Unlock()
 	if err != nil {
 		return out, err
@@ -793,12 +836,12 @@ func changeStudioPolicy(s *server, revoke bool, change func(*selfStudioPolicy, t
 	return out, nil
 }
 
-func commitStudioChangeLocked(s *server, revoke bool, change func(*selfStudioPolicy, time.Time)) (studioChange, error) {
-	ensureStudioPolicyLocked(s)
-	release, err := acquireCrossProcJSONLock(s.hncDir)
+func commitStudioChangeLocked(s *server, revoke bool, undoToken string, change func(*selfStudioPolicy, time.Time)) (studioChange, error) {
+	release, err := acquireConfigWriteLock(s.hncDir)
 	if err == nil {
 		defer release()
 	}
+	ensureStudioPolicyLocked(s)
 	var raw []byte
 	if err == nil {
 		raw, err = studioPolicyBytes(s.hncDir)
@@ -809,10 +852,28 @@ func commitStudioChangeLocked(s *server, revoke bool, change func(*selfStudioPol
 		finishStudioLease(&before)
 	}
 	next := before
-	change(&next, now)
+	if undoToken != "" {
+		if err != nil {
+			return studioChange{}, err
+		}
+		if before != studioUndo.after || !studioUndo.version.matches(selfPolicyPath(s.hncDir), undoToken) {
+			return studioChange{}, errStudioUndoConflict
+		}
+		// 恢复原截止时间和原常驻偏好，跨过截止点只允许恢复原长期模式。
+		next = studioUndo.before
+		if studioLeaseExpired(next, now.Unix()) {
+			finishStudioLease(&next)
+		}
+		revoke = next.Mode == "off"
+	} else {
+		change(&next, now)
+	}
 	next.UpdatedUnix = now.Unix()
 	if err == nil {
 		err = writeStudioPolicy(s.hncDir, next)
+		if err == nil {
+			rememberStudioSourceLocked(s.hncDir)
+		}
 	}
 	if err != nil && !revoke {
 		return studioChange{}, err
@@ -833,6 +894,9 @@ func commitStudioChangeLocked(s *server, revoke bool, change func(*selfStudioPol
 		} else {
 			restorePolicy = discoverWriteAtomic(selfPolicyPath(s.hncDir), raw)
 		}
+		if restorePolicy == nil {
+			rememberStudioSourceLocked(s.hncDir)
+		}
 		if restoreFlags != nil || restorePolicy != nil {
 			return studioChange{}, fmt.Errorf("同步失败，恢复未完全确认: %w", errors.Join(applyErr, restoreFlags, restorePolicy))
 		}
@@ -846,11 +910,32 @@ func commitStudioChangeLocked(s *server, revoke bool, change func(*selfStudioPol
 	if err != nil || applyErr != nil {
 		return studioChange{}, errors.Join(err, applyErr)
 	}
-	return studioChange{Mode: next.Mode, Enabled: next.Mode != "off", SelfCaptureEnabled: actual, CaptureRequested: studioCaptureRequested(next, screen), LeaseRemaining: rem}, nil
+	studioUndo.version = undoVersion{}
+	if undoToken == "" {
+		studioUndo.version = rememberUndoVersion(selfPolicyPath(s.hncDir))
+		studioUndo.before, studioUndo.after = before, next
+	}
+	return studioChange{undoToken: studioUndo.version.token, Mode: next.Mode, Enabled: next.Mode != "off", SelfCaptureEnabled: actual, CaptureRequested: studioCaptureRequested(next, screen), LeaseRemaining: rem}, nil
 }
+
+var errStudioUndoConflict = errors.New("采集策略已变化，不能撤销")
 
 func actionSelfStudioStart(s *server, p map[string]string) actionResp {
 	rawMode := strings.TrimSpace(p["mode"])
+	if token, supplied := p["undo_token"]; supplied || rawMode == "undo" {
+		if rawMode != "undo" || token == "" || len(p) != 2 {
+			return actionResp{Error: "bad params", Detail: "撤销采集策略仅需 mode=undo 和 undo_token"}
+		}
+		out, err := changeStudioPolicy(s, false, token, nil)
+		if errors.Is(err, errStudioUndoConflict) {
+			return undoConflict()
+		}
+		if err != nil {
+			return actionResp{Error: "本机采集策略未完全应用", Detail: err.Error()}
+		}
+		b, _ := json.Marshal(out)
+		return actionResp{OK: true, Status: out.Status, Detail: string(b)}
+	}
 	if rawMode == "" {
 		rawMode = "smart_screen"
 	}
@@ -883,7 +968,7 @@ func actionSelfStudioStart(s *server, p map[string]string) actionResp {
 		autoMin = m
 	}
 
-	out, err := changeStudioPolicy(s, mode == "off", func(next *selfStudioPolicy, now time.Time) {
+	out, err := changeStudioPolicy(s, mode == "off", "", func(next *selfStudioPolicy, now time.Time) {
 		if b, ok := opts["auto_expand"]; ok {
 			next.AutoExpand = b
 		}
@@ -918,7 +1003,7 @@ func actionSelfStudioStart(s *server, p map[string]string) actionResp {
 		out.Mode = rawMode
 	}
 	b, _ := json.Marshal(out)
-	return actionResp{OK: true, Status: out.Status, Detail: string(b)}
+	return actionResp{OK: true, Status: out.Status, Detail: string(b), UndoToken: out.undoToken}
 }
 
 // detectDynamicVPNConduitUIDsAndPkgs 汇总动态检测到的 VPN/代理导管 UID 与包名:

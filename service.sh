@@ -993,78 +993,60 @@ else
         fi
 
         DPID_BLOCKLIST="$HNC_DIR/etc/auto_expand_blocklist.json"
-        if [ ! -f "$DPID_BLOCKLIST" ] && [ -f "$MODDIR/data/auto_expand_blocklist.json" ]; then
-            cp -f "$MODDIR/data/auto_expand_blocklist.json" "$DPID_BLOCKLIST" 2>/dev/null
-            chmod 644 "$DPID_BLOCKLIST" 2>/dev/null
-            log "dpid: installed default auto_expand_blocklist.json to $DPID_BLOCKLIST"
-        elif [ -f "$DPID_BLOCKLIST" ] && [ -f "$MODDIR/data/auto_expand_blocklist.json" ]; then
-            _BLK_TMP=$(mktemp "$DPID_BLOCKLIST.merge.$$.XXXXXX" 2>/dev/null)
-            if [ -n "$_BLK_TMP" ] && awk '
-                FNR == NR {
-                    if (match($0, /"[A-Za-z0-9._-]+\.[A-Za-z0-9._-]+"/)) {
-                        d = substr($0, RSTART + 1, RLENGTH - 2)
-                        if (d !~ / /) seen[tolower(d)] = 1
-                    }
-                    lines[++n] = $0
-                    next
-                }
-                {
-                    if (match($0, /"[A-Za-z0-9._-]+\.[A-Za-z0-9._-]+"/)) {
-                        d = substr($0, RSTART + 1, RLENGTH - 2)
-                        dl = tolower(d)
-                        if (d !~ / / && !(dl in seen)) {
-                            seen[dl] = 1
-                            add[++m] = dl
-                        }
-                    }
-                }
-                END {
-                    if (m == 0) exit 2
-                    ins = 0
-                    for (i = n; i >= 1; i--) {
-                        if (lines[i] ~ /\]/) { ins = i; break }
-                    }
-                    if (ins == 0) exit 1
-                    prev = ins - 1
-                    while (prev >= 1 && lines[prev] ~ /^[[:space:]]*$/) prev--
-                    if (prev >= 1 && lines[prev] !~ /\[[[:space:]]*$/ && lines[prev] !~ /,[[:space:]]*$/) {
-                        sub(/[[:space:]]*$/, ",", lines[prev])
-                    }
-                    for (i = 1; i <= n; i++) {
-                        if (i == ins) {
-                            for (j = 1; j <= m; j++) {
-                                sep = (j < m) ? "," : ""
-                                print "    \"" add[j] "\"" sep
-                            }
-                        }
-                        print lines[i]
-                    }
-                }
-            ' "$DPID_BLOCKLIST" "$MODDIR/data/auto_expand_blocklist.json" > "$_BLK_TMP" 2>/dev/null && [ -s "$_BLK_TMP" ]; then
-                chmod 644 "$_BLK_TMP" 2>/dev/null || true
-                mv -f "$_BLK_TMP" "$DPID_BLOCKLIST" 2>/dev/null && log "dpid: merged newly shipped shared-infra apexes into $DPID_BLOCKLIST"
+        if [ -f "$MODDIR/data/auto_expand_blocklist.json" ]; then
+            if "$DPID_BIN" -config "$DPID_CONFIG" -merge-blocklist "$MODDIR/data/auto_expand_blocklist.json" >> "$LOG" 2>&1; then
+                log "dpid: checked shared-infra apexes in $DPID_BLOCKLIST"
             else
-                rm -f "$_BLK_TMP" 2>/dev/null || true
+                log "dpid: WARN blocklist merge failed; keeping existing $DPID_BLOCKLIST"
             fi
         fi
 
         DPID_ENTITY="$HNC_DIR/etc/entity_db.json"
         MOD_ENTITY="$MODDIR/data/entity_db.json"
-        if [ ! -f "$DPID_ENTITY" ] && [ -f "$MOD_ENTITY" ]; then
-            cp -f "$MOD_ENTITY" "$DPID_ENTITY" 2>/dev/null
-            chmod 644 "$DPID_ENTITY" 2>/dev/null
-            log "dpid: installed default entity_db.json to $DPID_ENTITY"
-        elif [ -f "$DPID_ENTITY" ] && [ -f "$MOD_ENTITY" ]; then
-            MOD_EV=$(grep -m1 '"version"' "$MOD_ENTITY" 2>/dev/null | sed 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/')
-            ETC_EV=$(grep -m1 '"version"' "$DPID_ENTITY" 2>/dev/null | sed 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/')
-            if [ -n "$MOD_EV" ] && [ "$MOD_EV" != "$ETC_EV" ]; then
-                BAK="$DPID_ENTITY.bak-$(date +%s 2>/dev/null || echo prev)"
-                mv "$DPID_ENTITY" "$BAK" 2>/dev/null
-                cp -f "$MOD_ENTITY" "$DPID_ENTITY" 2>/dev/null
-                chmod 644 "$DPID_ENTITY" 2>/dev/null
-                log "dpid: upgraded entity_db.json: was [$ETC_EV] -> now [$MOD_EV]; user backup at $BAK"
+        # 校验整个 JSON 后才取版本。同版本允许用户补充实体，损坏的旧表仍要重建。
+        _sync_entity_db() (
+            _entity_json="$MODDIR/bin/hnc_json"
+            [ -f "$MODDIR/bin/json_guard.sh" ] && [ ! -L "$MOD_ENTITY" ] && [ -f "$MOD_ENTITY" ] &&
+                [ ! -L "$DPID_ENTITY" ] || exit 1
+            _entity_valid() {
+                _entities=$(sh "$_entity_json" get-top "$1" entities 2>/dev/null) || return 1
+                case "$_entities" in \{*\}) return 0 ;; *) return 1 ;; esac
+            }
+            MOD_EV=$(sh "$_entity_json" get-top "$MOD_ENTITY" version 2>/dev/null) || exit 1
+            case "$MOD_EV" in \"?*\") ;; *) exit 1 ;; esac
+            if [ -e "$DPID_ENTITY" ]; then
+                [ -f "$DPID_ENTITY" ] || exit 1
+                if ETC_EV=$(sh "$_entity_json" get-top "$DPID_ENTITY" version 2>/dev/null) &&
+                    [ "$ETC_EV" = "$MOD_EV" ] && _entity_valid "$DPID_ENTITY"; then
+                    _entity_valid "$MOD_ENTITY"
+                    exit $?
+                fi
             fi
-        fi
+            _entity_tmp=$(mktemp "$DPID_ENTITY.tmp.XXXXXX") || exit 1
+            _entity_bak=
+            # 换名后收到信号时，候选已不存在，必须保留备份。
+            trap 'if [ -f "$_entity_tmp" ]; then
+                rm -f "$_entity_tmp"
+                [ -z "$_entity_bak" ] || rm -f "$_entity_bak"
+            fi' EXIT
+            trap 'exit 1' HUP INT TERM
+            cp -f "$MOD_ENTITY" "$_entity_tmp" && cmp -s "$MOD_ENTITY" "$_entity_tmp" &&
+                _entity_valid "$_entity_tmp" && chmod 644 "$_entity_tmp" &&
+                _entity_id=$(stat -c '%d:%i' "$_entity_tmp") || exit 1
+            if [ -f "$DPID_ENTITY" ]; then
+                _entity_bak=$(mktemp "$DPID_ENTITY.bak-XXXXXX") &&
+                    cp -p "$DPID_ENTITY" "$_entity_bak" && cmp -s "$DPID_ENTITY" "$_entity_bak" || exit 1
+            fi
+            # 旧表一直留在原位，只有候选和备份均读回一致才替换。
+            mv -f "$_entity_tmp" "$DPID_ENTITY" && [ ! -e "$_entity_tmp" ] &&
+                [ "$_entity_id" = "$(stat -c '%d:%i' "$DPID_ENTITY")" ] || exit 1
+            if [ -n "$_entity_bak" ]; then
+                log "dpid: upgraded entity_db.json to [$MOD_EV], backup at $_entity_bak"
+            else
+                log "dpid: installed default entity_db.json to $DPID_ENTITY"
+            fi
+        )
+        _sync_entity_db || log "dpid: WARN entity_db.json sync failed, previous file retained if present"
 
         DPID_JA4="$HNC_DIR/etc/dpi_ja4_fingerprints.json"
         MOD_JA4="$MODDIR/data/dpi_ja4_fingerprints.json"

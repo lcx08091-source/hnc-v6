@@ -1,13 +1,5 @@
-// Package capture - ja4.go: extract JA4 inputs from a TLS ClientHello.
-//
-// parse.go's parseTLSClientHello returns just SNI/ALPN. JA4 needs the full
-// list of cipher suites, extensions, signature algorithms, and the
-// negotiated TLS version (derived from supported_versions extension when
-// present, otherwise legacy_version).
-//
-// We parse the same ClientHello a second time here rather than make
-// parseTLSClientHello return more — the second parse is cheap (the bytes
-// are still in the same buffer) and keeps the rc20.1 hot path stable.
+// Package capture 提取 TLS ClientHello 中的 JA4 输入。
+// 在同一缓冲区上独立读取密码套件、扩展、签名算法和 TLS 版本。
 
 package capture
 

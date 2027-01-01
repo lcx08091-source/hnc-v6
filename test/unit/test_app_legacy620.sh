@@ -138,3 +138,35 @@ AL_LEGACY6
     legacy_apply && legacy_check; then test_pass
 else test_fail "分族迁移后待办或恢复错误 rc=$legacy_rc"; fi
 mock_teardown
+
+legacy_restore_timeout() {
+    legacy_seed || return 1
+    {
+        echo "#!$HNC_TEST_SH"
+        cat <<'RESTORE'
+echo "late-restore|$*" >> "$MOCK_LOG"
+cat >/dev/null
+case "$AL_WAIT_STEP:$*" in
+    1:"-w 2 --noflush"|2:"-w --noflush"|3:"--noflush") exit 124 ;;
+esac
+exit 2
+RESTORE
+    } > "$MOCK_BIN_DIR/iptables-restore" && chmod +x "$MOCK_BIN_DIR/iptables-restore" || return 1
+    export AL_WAIT_STEP=$1
+    ! legacy_apply && [ "$legacy_rc" = 14 ] && [ -e "$HNC_DIR/run/app_limit.dirty" ] &&
+        [ ! -e "$HNC_DIR/run/tc_action.lock" ] &&
+        grep -qx 'late-restore|-w 2 --noflush' "$MOCK_LOG" &&
+        { [ "$1" = 1 ] || grep -qx 'late-restore|-w --noflush' "$MOCK_LOG"; } &&
+        { [ "$1" != 3 ] || grep -qx 'late-restore|--noflush' "$MOCK_LOG"; } &&
+        awk -v expected="$1" '/^late-restore\|/ {n++}
+            n && /tables\|.* -[AIFDXN] / {bad=1}
+            END {exit n!=expected || bad}' "$MOCK_LOG" &&
+        rm "$MOCK_BIN_DIR/iptables-restore" && legacy_apply && legacy_check
+}
+for legacy_step in 1 2 3; do
+    test_start "单应用限速：第 $legacy_step 次 restore 超时后不再写入，保留待办并能恢复"
+    if legacy_restore_timeout "$legacy_step"; then test_pass
+    else test_fail "批次超时后的退出或恢复失败 rc=$legacy_rc"; fi
+    unset AL_WAIT_STEP
+    mock_teardown
+done

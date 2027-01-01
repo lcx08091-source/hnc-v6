@@ -9,6 +9,7 @@
 #     清空单向弱网时额外核实 IFB 叶子。仍逐行比对所有命令，并要求每步成功。
 #     v6.3 核对上下行接口代次与 ingress 去向，合并同一处重复的叶子读取。
 #     两种模式的写命令、参数和顺序均保留，新增的接口回读也必须逐条匹配。
+#     初始化先读取 Wi-Fi 热点地址、双栈路由和共享链，确认目标后才访问队列。
 #     golden 只在 UPDATE_TESTDATA=1 时从工作树重新生成, 平时只读;
 #     并有底线断言(必须含建 class / netem / filter 等关键命令), 防止把空输出锁进去。
 #  2. apply_app_qos.sh: 关闭时零命令; 开启时 3 个子 class(rate 50/35/15、ceil =
@@ -29,21 +30,28 @@ AQ_TD="${HNC_TEST_DIR}-aq"
 # 设备 class / netem / SQM 这些路径)。设备 class 本身不在输出里 → 走新建。
 AQ_TREE="$(printf 'qdisc htb 1: root refcnt 2 r2q 10 default 0x9999 direct_packets_stat 0\nclass htb 1:1 root rate 1000Mbit ceil 1000Mbit burst 200Kb cburst 200Kb')"
 
+# 沿用测试框架的完整运行目录，包含初始化读取总控配置所需的无扩展名 hnc_json。
+aq_env() {
+    HNC_TEST_DIR="$AQ_TD" setup_test_env || return 1
+    rm -f "$AQ_TD/bin/tc_state_snapshot.sh"   # 后台快照会让记录顺序不确定
+}
+
 # 场景: $1 = 要跑的 tc_manager.sh; 输出 mock 记录(tc / ip / iptables 调用)
 aq_tc_scenario() {
-    rm -rf "$AQ_TD"; mkdir -p "$AQ_TD/bin" "$AQ_TD/run" "$AQ_TD/data" "$AQ_TD/logs"
-    cp "$HNC_REPO_ROOT"/bin/*.sh "$AQ_TD/bin/" 2>/dev/null
-    rm -f "$AQ_TD/bin/tc_state_snapshot.sh"   # 后台快照会让记录顺序不确定
-    cp "$1" "$AQ_TD/bin/tc_manager.sh"
+    aq_env || return 1
+    cp "$1" "$AQ_TD/bin/tc_manager.sh" || return 1
     # 使用有记忆的队列：启用弱网后要先关闭，才能让 SQM 接管叶子。
-    tc_state_bind "$AQ_TD"
+    tc_state_bind "$AQ_TD" || return 1
+    # 固定无系统服务回执的回退场景，避免 Android 上读取实际热点状态。
+    printf '#!%s\nexit 1\n' "$HNC_TEST_SH" > "$MOCK_BIN_DIR/dumpsys" || return 1
+    chmod +x "$MOCK_BIN_DIR/dumpsys" || return 1
     if [ "$2" = off ]; then echo off > "$AQ_TD/run/tc_leaf_aqm"; fi
     rm -f "$AQ_TD"/tc-*.rate "$AQ_TD"/tc-*.leaf
     for _c in "init wlan2" "set_limit wlan2 5 10 2 192.168.43.5" "set_delay wlan2 5 50 10 1 192.168.43.5" \
               "set_delay wlan2 5 0 0 0 192.168.43.5" "set_sqm wlan2 5 on 192.168.43.5" "set_limit wlan2 1 3 0 192.168.43.6" \
               "set_delay wlan2 1 0 0 0 192.168.43.6" "remove wlan2 5"; do
         # shellcheck disable=SC2086
-        HNC_DIR="$AQ_TD" sh "$AQ_TD/bin/tc_manager.sh" $_c >/dev/null 2>&1 || {
+        HNC_PROC_NET_ARP=/dev/null HNC_DIR="$AQ_TD" sh "$AQ_TD/bin/tc_manager.sh" $_c >/dev/null 2>&1 || {
             printf 'tc_manager: rc=%s step=%s\n' "$?" "$_c" >&2
             return 1
         }
@@ -76,6 +84,9 @@ fi
 test_start "app_qos: golden(设备规则命令序列)不是空壳"
 aq_check_sequence() {
     [ -f "$1" ] && [ "$(wc -l < "$1")" -ge 100 ] \
+   && grep -qxF 'ip|-4 -o addr show' "$1" \
+   && grep -qxF 'ip|-6 route show table all' "$1" \
+   && grep -qxF 'iptables|-t filter -L tetherctrl_FORWARD -n -v' "$1" \
    && ! grep -q '^tc|qdisc show dev .* parent ' "$1" \
    && grep -q '^tc|class add dev wlan2 parent 1:1 classid 1:5 htb' "$1" \
    && grep -q '^tc|class change dev wlan2 parent 1:1 classid 1:5 htb rate 10000kbit' "$1" \
@@ -123,11 +134,6 @@ test_start "app_qos: 禁用默认 AQM 时保留 netem 兼容序列和另一设�
 aq_compare_sequence off "$AQ_GOLDEN"
 
 # ── apply_app_qos.sh ───────────────────────────────────────────────────
-aq_env() {
-    rm -rf "$AQ_TD"; mkdir -p "$AQ_TD/bin" "$AQ_TD/run" "$AQ_TD/data" "$AQ_TD/logs"
-    cp "$HNC_REPO_ROOT"/bin/*.sh "$AQ_TD/bin/" 2>/dev/null
-    rm -f "$AQ_TD/bin/tc_state_snapshot.sh"
-}
 aq_apply() { HNC_DIR="$AQ_TD" sh "$AQ_TD/bin/apply_app_qos.sh" "$@" >/dev/null 2>&1; }
 # 使用带状态的子类/过滤器及两族防火墙，成功断言必须经过写后读回。
 aq_bind_parent() {
@@ -161,9 +167,9 @@ assert_mock_called "tc|class add dev wlan2 parent 1:5 classid 1:a015 htb rate 10
 assert_mock_called "tc|class add dev wlan2 parent 1:5 classid 1:a016 htb rate 7000kbit ceil 20Mbit prio 1" && \
 assert_mock_called "tc|class add dev wlan2 parent 1:5 classid 1:a017 htb rate 3000kbit ceil 20Mbit prio 2" && \
 assert_mock_called "tc|qdisc replace dev wlan2 parent 1:a015 handle b015: fq_codel" && \
-assert_mock_called "tc|filter add dev wlan2 parent 1:5 protocol all prio 2 handle 0x01000000/0x03000000 fw flowid 1:a015" && \
-assert_mock_called "tc|filter add dev wlan2 parent 1:5 protocol all prio 2 handle 0x03000000/0x03000000 fw flowid 1:a017" && \
-assert_mock_called "tc|filter add dev wlan2 parent 1:5 protocol all prio 9 u32 match u32 0 0 flowid 1:a016" && \
+assert_mock_called "tc|filter add dev wlan2 parent 1:5 protocol all prio 5 handle 0x01000000/0x03000000 fw flowid 1:a015" && \
+assert_mock_called "tc|filter add dev wlan2 parent 1:5 protocol all prio 5 handle 0x03000000/0x03000000 fw flowid 1:a017" && \
+assert_mock_called "tc|filter add dev wlan2 parent 1:5 protocol all prio 1022 matchall flowid 1:a016" && \
 assert_mock_called "tc|filter add dev wlan2 parent 1: protocol all pref 50 handle 0x00850000/0x00ff0000 fw flowid 1:5" && \
 assert_mock_called "mangle -A HNC_APP_QOS -d 192.168.43.5 -m mark --mark 0x0/0xfc000000 -g HNC_APP_QOS_IP" && \
 assert_mock_called "mangle -A HNC_APP_QOS_IP -s 1.1.1.1 -m mark --mark 0x0/0xfc000000 -j MARK --set-xmark 0x01000000/0x03000000" && \

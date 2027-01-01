@@ -111,7 +111,7 @@ func TestScoreMacPairAnonymousRotatingResonance(t *testing.T) {
 		t.Fatalf("anonymous iOS rotating MAC reconnect should reach >=85 via multimodal resonance, got ok=%v score=%d reasons=%v", ok, sc, why)
 	}
 
-	// 同家庭出现两台几乎一模一样的离线 iPhone 时, Top-2 分差保护应将首选压回 <85 提示人工确认
+	// 同家庭出现两台几乎一模一样的离线 iPhone 时, 保留真实评分并要求人工确认
 	twinIPhone := *oldIPhone
 	twinIPhone.LastSeen = base - 240
 	f := &macMergeFile{
@@ -123,8 +123,8 @@ func TestScoreMacPairAnonymousRotatingResonance(t *testing.T) {
 		Dismissed: map[string]int64{},
 	}
 	cands := macMergeCandidates(f, "da:a1:19:00:00:99", nil, base+30)
-	if len(cands) < 2 || cands[0].Score >= 85 {
-		t.Fatalf("expected twin-device ambiguity guard to cap score <85, got %+v", cands)
+	if len(cands) != 2 || cands[0].Score != sc || cands[1].Score != sc || !cands[0].ManualReview || !cands[1].ManualReview {
+		t.Fatalf("expected twin-device guard to preserve both raw scores and require review, got %+v", cands)
 	}
 }
 
@@ -311,7 +311,7 @@ func (f *fakeMergeOps) persistOfflineRule(mac string, r ruleState) error {
 func (f *fakeMergeOps) syncConnBlocks() error { f.connSyncs++; return nil }
 func (f *fakeMergeOps) syncAppLimits() error  { f.appSyncs++; return nil }
 
-// mmFixture 一台"旧 MAC 上配了一切"的设备 + 刚连上的新随机 MAC + 一台无关设备。
+// mmFixture 旧 MAC 持有应用子树，另有刚连上的新随机 MAC 和一台无关设备。
 func mmFixture(t *testing.T) (string, *server, *fakeMergeOps) {
 	t.Helper()
 	dir := t.TempDir()
@@ -322,8 +322,7 @@ func mmFixture(t *testing.T) (string, *server, *fakeMergeOps) {
 		"devices": map[string]interface{}{
 			// 配额节流中: rules.json 里是 1/0.5 Mbps, 手动基线(控制器 state)是 5/2 Mbps
 			mmOld: map[string]interface{}{"mark_id": 7, "ip": "192.168.43.20", "down_mbps": 1, "up_mbps": 0.5,
-				"limit_enabled": true, "delay_enabled": true, "delay_ms": 80, "jitter_ms": 10, "loss_pct": 0.5,
-				"sqm_enabled": true, "whitelist": true, "last_seen_persist": now - 200},
+				"limit_enabled": true, "whitelist": true, "last_seen_persist": now - 200},
 			other: map[string]interface{}{"mark_id": 9, "down_mbps": 3, "up_mbps": 0, "limit_enabled": true},
 		},
 		"blacklist": []interface{}{mmOld},
@@ -364,6 +363,38 @@ func mmFixture(t *testing.T) (string, *server, *fakeMergeOps) {
 	return dir, s, ops
 }
 
+// 弱网和 SQM 与单应用限速不能在同一台设备上启用。拆为两套合法夹具，
+// 分别核对独占队列、应用子树的迁移及拆分恢复。
+func mmExclusiveFixture(t *testing.T) (string, *server, *fakeMergeOps) {
+	t.Helper()
+	dir, s, ops := mmFixture(t)
+	mustOK(t, actionAppLimitClear(dir, map[string]string{"mac": mmOld}), "移除应用限速")
+	mmSetDev(t, dir, mmOld, map[string]interface{}{"delay_enabled": true, "delay_ms": 80, "jitter_ms": 10, "loss_pct": 0.5, "sqm_enabled": true})
+	return dir, s, ops
+}
+
+func TestDeviceMergeMigratesExclusiveQueues(t *testing.T) {
+	dir, s, ops := mmExclusiveFixture(t)
+	mustOK(t, merge620(s), "迁移独占队列")
+	check := func(mac string) {
+		t.Helper()
+		devs := mmRead(t, dir, "data/rules.json")["devices"].(map[string]interface{})
+		d := devs[mac].(map[string]interface{})
+		if d["delay_ms"] != 80.0 || d["jitter_ms"] != 10.0 || d["loss_pct"] != 0.5 || d["delay_enabled"] != true || d["sqm_enabled"] != true || d["whitelist"] != true {
+			t.Fatalf("独占队列未迁移或恢复到 %s: %v", mac, d)
+		}
+	}
+	check(mmNew)
+	joined := strings.Join(ops.calls, ",")
+	for _, want := range []string{"delay_set " + mmNew, "rule_sqm " + mmNew, "delay_clear " + mmOld, "rule_sqm " + mmOld} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("缺少动作 %s: %v", want, ops.calls)
+		}
+	}
+	mustOK(t, unmerge620(s, mmNew), "恢复独占队列")
+	check(mmOld)
+}
+
 // ─── 合并: 全部存储迁移 ────────────────────────────────────────────────
 
 func TestDeviceMergeMigratesAllStores(t *testing.T) {
@@ -382,7 +413,7 @@ func TestDeviceMergeMigratesAllStores(t *testing.T) {
 	if !r.OK {
 		t.Fatalf("merge failed: %+v (calls=%v)", r, ops.calls)
 	}
-	// rules.json: 新 MAC 拿到手动基线 5/2 Mbps(不是节流中的 1/0.5)、延迟、低延迟、白名单、黑名单
+	// rules.json: 新 MAC 拿到手动基线 5/2 Mbps(不是节流中的 1/0.5)、单应用限速、白名单、黑名单
 	rules := mmRead(t, dir, "data/rules.json")
 	devs := rules["devices"].(map[string]interface{})
 	nd, _ := devs[mmNew].(map[string]interface{})
@@ -392,11 +423,8 @@ func TestDeviceMergeMigratesAllStores(t *testing.T) {
 	if nd["down_mbps"] != 5.0 || nd["up_mbps"] != 2.0 || nd["limit_enabled"] != true {
 		t.Errorf("limit not migrated from ctl base: %v", nd)
 	}
-	if nd["delay_ms"] != 80.0 || nd["jitter_ms"] != 10.0 || nd["loss_pct"] != 0.5 || nd["delay_enabled"] != true {
-		t.Errorf("delay not migrated: %v", nd)
-	}
-	if nd["sqm_enabled"] != true || nd["whitelist"] != true {
-		t.Errorf("sqm/whitelist not migrated: %v", nd)
+	if truthy(nd["delay_enabled"]) || truthy(nd["sqm_enabled"]) || nd["whitelist"] != true {
+		t.Errorf("应用限速迁移后独占队列或白名单错误: %v", nd)
 	}
 	if _, still := devs[mmOld]; still {
 		t.Errorf("old rules entry not removed")
@@ -406,8 +434,8 @@ func TestDeviceMergeMigratesAllStores(t *testing.T) {
 	}
 	// 正常动作路径: 新 MAC 先写(bl_add 在限速前), 旧 MAC 后拆
 	joined := strings.Join(ops.calls, ",")
-	for _, want := range []string{"bl_add " + mmNew, "rule_set " + mmNew, "delay_set " + mmNew, "rule_sqm " + mmNew,
-		"device_whitelist_set " + mmNew, "bl_del " + mmOld, "rule_clear " + mmOld, "delay_clear " + mmOld,
+	for _, want := range []string{"bl_add " + mmNew, "rule_set " + mmNew,
+		"device_whitelist_set " + mmNew, "bl_del " + mmOld, "rule_clear " + mmOld,
 		"rules_device_remove " + mmOld} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("missing op %q in %v", want, ops.calls)
@@ -560,7 +588,7 @@ func TestDeviceMergeRollbackOnInjectedFailure(t *testing.T) {
 }
 
 func TestDeviceMergeRollbackOnRuleFailure(t *testing.T) {
-	dir, s, ops := mmFixture(t)
+	dir, s, ops := mmExclusiveFixture(t)
 	rulesBefore := mmRead(t, dir, "data/rules.json")
 	ops.failOn["delay_set "+mmNew] = true // bl_add、rule_set 已成功, delay_set 失败
 	r := dispatchAction(s, "device_merge", map[string]string{"from_mac": mmOld, "to_mac": mmNew}, false)
@@ -757,6 +785,7 @@ func TestCollectMacObs(t *testing.T) {
 	day := &appUsageDay{Hours: map[string]map[string][2]uint64{"9": {mmNew + "|douyin": {1, 2}, mmNew + "|_unknown": {1, 1}}},
 		Apps: map[string]appUsageMeta{"douyin": {Name: "抖音", Category: "video"}}}
 	obs := collectMacObs(dir, day)
+	applyMacIdentOverrides(dir, obs)
 	o := obs[mmNew]
 	if o == nil || obs[mmSim] != nil {
 		t.Fatalf("obs = %+v", obs)
@@ -889,9 +918,6 @@ func TestDeviceMergeMigratesAppQos(t *testing.T) {
 		t.Fatal("fixture: old device entry missing")
 	}
 	od["app_qos"] = true
-	// 审查修复: 按应用分优先级与延迟模拟互斥(两个真动作都拒绝另一项开着时开启),
-	// fixture 的旧设备开着延迟 —— 「两项都开」是真机上到不了的状态, 这里关掉延迟。
-	od["delay_enabled"], od["delay_ms"], od["jitter_ms"], od["loss_pct"] = false, 0, 0, 0
 	mmWrite(t, dir, "data/rules.json", root)
 
 	r := dispatchAction(s, "device_merge", map[string]string{"from_mac": mmOld, "to_mac": mmNew}, false)
@@ -973,7 +999,7 @@ func TestDeviceMergeAppQosVsDelay(t *testing.T) {
 		}
 	})
 	t.Run("旧 延迟 / 新 app_qos", func(t *testing.T) {
-		dir, s, _ := mmFixture(t)
+		dir, s, _ := mmExclusiveFixture(t)
 		mmSetDev(t, dir, mmNew, map[string]interface{}{"app_qos": true})
 		r := dispatchAction(s, "device_merge", map[string]string{"from_mac": mmOld, "to_mac": mmNew}, false)
 		if r.OK || r.Error != "conflict" || !strings.Contains(r.Detail, "按应用分优先级") {
@@ -1007,7 +1033,8 @@ func TestDeviceMergeAppQosVsDelay(t *testing.T) {
 
 func TestMutexApartTwinConcurrentTrafficAndFullChainBlock(t *testing.T) {
 	dir, s, _ := mmFixture(t)
-	now := time.Unix(1_791_000_000, 0)
+	// API 按当前时间检查 90 天有效期。把最后一次设备上报对齐到当前时间。
+	now := time.Now().Truncate(time.Second).Add(-11 * time.Minute)
 	twinOld := "da:a1:19:00:11:01"
 	twinNew := "da:a1:19:00:22:02"
 
@@ -1151,7 +1178,7 @@ func TestMutexApartStaleLeaseZeroTrafficNotLocked(t *testing.T) {
 func TestMutexApartAndLongRunCapacityPruning(t *testing.T) {
 	dir := t.TempDir()
 	s := newServer(dir)
-	nowU := int64(1_792_000_000)
+	nowU := time.Now().Unix() // loadMACAliases 重新读盘时也按当前时刻裁剪。
 
 	// 1) MutexApart: 512 上限 + 90 天 TTL
 	mf := loadMacMergeFile(dir)
@@ -1340,7 +1367,7 @@ func TestDeviceUnmergeOnlineAndOfflineRestoresAllStores(t *testing.T) {
 		devs := rules["devices"].(map[string]interface{})
 		od := devs[mmOld].(map[string]interface{})
 		nd := devs[mmNew].(map[string]interface{})
-		if od["down_mbps"] != 5.0 || od["up_mbps"] != 2.0 || od["delay_ms"] != 80.0 || od["sqm_enabled"] != true || od["whitelist"] != true {
+		if od["down_mbps"] != 5.0 || od["up_mbps"] != 2.0 || truthy(od["delay_enabled"]) || truthy(od["sqm_enabled"]) || od["whitelist"] != true {
 			t.Errorf("mmOld rules not restored: %+v", od)
 		}
 		if nd["down_mbps"] != 12.0 || nd["up_mbps"] != 4.0 || truthy(nd["delay_enabled"]) || truthy(nd["sqm_enabled"]) {
@@ -1444,7 +1471,7 @@ func TestDeviceUnmergeOnlineAndOfflineRestoresAllStores(t *testing.T) {
 	})
 
 	t.Run("online_old_mac_uses_live_rule_ops", func(t *testing.T) {
-		dir, s, ops := mmFixture(t)
+		dir, s, ops := mmExclusiveFixture(t)
 		rMerge := dispatchAction(s, "device_merge", map[string]string{"from_mac": mmOld, "to_mac": mmNew}, false)
 		if !rMerge.OK {
 			t.Fatalf("merge failed: %+v", rMerge)

@@ -11,7 +11,8 @@ async function verify(dir) {
   const ctx = vm.createContext({window:{},setTimeout,clearTimeout,matchMedia:()=>({})});
   const src = process.argv[2] || path.join(__dirname,'../../webroot/js/core.js');
   vm.runInContext(fs.readFileSync(src,'utf8'), ctx);
-  const socket = path.join(dir,'radio.sock');
+  // Linux Unix 套接字名有长度上限。即使临时目录很深，也与 curl 共用同一相对路径。
+  const socket = 'radio.sock', previous = process.cwd();
   const seen = [];
   const server = http.createServer((req,res)=>{
     let data='';
@@ -22,7 +23,10 @@ async function verify(dir) {
       res.end('{"ok":true}');
     });
   });
-  await new Promise((resolve,reject)=>server.once('error',reject).listen(socket,resolve));
+  process.chdir(dir);
+  try {
+    await new Promise((resolve,reject)=>server.once('error',reject).listen(socket,resolve));
+  } finally { process.chdir(previous); }
   const secret='01'.repeat(32), token='83'.repeat(16);
   try {
     for (const [endpoint,body] of [
@@ -59,5 +63,5 @@ async function verify(dir) {
     console.log('PASS 本机蜂窝桥接，真实 curl 与独立 Unix 套接字，参数未进入 curl 命令行，无落盘、重发或额外请求');
   } finally { await new Promise(resolve=>server.close(resolve)); }
 }
-const dir=fs.mkdtempSync(path.join(os.tmpdir(),'hnc-radio-bridge-'));
+const dir=fs.mkdtempSync(path.resolve(os.tmpdir(),'hnc-radio-bridge-'));
 verify(dir).catch(e=>{console.error(e);process.exitCode=1;}).finally(()=>fs.rmSync(dir,{recursive:true,force:true}));

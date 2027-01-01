@@ -259,6 +259,15 @@ func TestWebUIRadioContract(t *testing.T) {
 			phone=rig.phone
 			phone.masks[0] &^= radioNR
 			mux=start()
+		case "earlyCardRestore":
+			c:=owner.radioTrial
+			if c.trial==nil || !c.trial.Bridge {t.Fatal("缺少按卡试用")}
+			// 验证试用期间第一次核对超时。控制器已提前恢复，页面的写入回执仍可能在路上。
+			phone.intercept=func(op string) string {
+				if op=="CHECK" {phone.intercept=nil; return "TIMEOUT"}
+				return ""
+			}
+			if c.inspectCards(context.Background(),false).State!="restored" {t.Fatal("未提前恢复")}
 		case "expireLock":
 			c:=owner.radioTrial
 			if c.trial==nil||c.trial.Modem==nil {t.Fatal("no modem trial")}
@@ -374,7 +383,10 @@ async function verify(page, html, call, guided) {
     const event={...data,method,path,input:JSON.parse(body)};
     event.op=event.input.op || path.slice(prefix.length);
     events.push(event);
-    if (hold && event.op===hold.op) await hold.until;
+    if (hold && event.op===hold.op) {
+      if (hold.arrived) hold.arrived();
+      await hold.until;
+    }
     if (externalFields && event.op==='state' && data.status===200) {
       const response=JSON.parse(data.body);
       Object.assign(response.preference.lock,externalFields);
@@ -1199,6 +1211,47 @@ async function verify(page, html, call, guided) {
   assert.equal(latest().writes,3);
   console.log('PASS 双卡角色分离、按卡允许与暂停 5G、取消、恢复、保留、拒绝复用票据，真实 Go 恢复记录，替身电话服务');
   mode='';
+  for (const scenario of ['late','visible','pagehide','close']) {
+    await call('cards');
+    await tap('state');
+    const start=events.length;
+    await button('try-2').tap();
+    try {
+      if (scenario==='visible' || scenario==='pagehide') {
+        await tap('confirm');
+        assert(await button('keep').isVisible());
+      } else {
+        let arrived;
+        const pending=new Promise(r=>{arrived=r;});
+        hold={op:'allow_nr',until:new Promise(r=>{release=r;}),arrived};
+        await button('confirm').tap();
+        await pending;
+      }
+      const restored=await call('earlyCardRestore');
+      assert.equal(restored.writes,2);
+      assert.deepEqual(restored.allowed,[true,false]);
+      await page.evaluate(kind=>{
+        if (kind==='close') { closeSheet(0); return; }
+        if (kind==='pagehide') { window.dispatchEvent(new Event('pagehide')); return; }
+        Object.defineProperty(document,'hidden',{configurable:true,value:true});
+        document.dispatchEvent(new Event('visibilitychange'));
+        delete document.hidden;
+        document.dispatchEvent(new Event('visibilitychange'));
+      },scenario);
+    } finally {
+      if (hold) { release(); hold=null; }
+    }
+    await page.waitForFunction(()=>!api.writeInFlight);
+    if (scenario!=='close') await idle();
+    assert(await unavailable('keep') && await unavailable('restore'),scenario);
+    assert.deepEqual(ops(start),['allow_nr']);
+    if (scenario==='close') await open(true);
+    else await tap('state');
+    assert(await unavailable('keep') && await unavailable('restore'));
+    assert.deepEqual(ops(start),['allow_nr','state']);
+    assert.equal(latest().writes,2);
+  }
+  console.log('PASS 按卡试用提前恢复，离开后清除保留入口、忽略迟到回执，返回时只读重查');
   await call('modemRig');
   await tap('state');
   assert(await limits.isVisible(),await pref.textContent());

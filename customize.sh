@@ -36,6 +36,12 @@ if ! hnc_arch_select "$MODPATH"; then
     abort "! HNC 安装中止(CPU 架构不匹配)"
 fi
 
+# 覆盖层选定后核对最终文件，再继承通道或改动其他安装状态。
+if ! { [ -f "$MODPATH/bin/hnc_manifest.sh" ] && [ ! -L "$MODPATH/bin/hnc_manifest.sh" ] &&
+        . "$MODPATH/bin/hnc_manifest.sh" && hnc_manifest_verify "$MODPATH"; }; then
+    abort "! HNC 运行组件缺失或校验失败，请重新下载并完整解压同架构安装包"
+fi
+
 # 管理器在 modules_update 暂存新包时，沿用已安装模块显式选择的官方更新通道。
 if [ -f "$MODPATH/bin/hnc_update_channel.sh" ]; then
     (
@@ -61,7 +67,7 @@ else
     unset _s
 fi
 # 数据文件不需要 +x(bin/ 下的 .o / .dex / 标记文件)
-for _f in "$MODPATH/bin/hnc_clsact.o" "$MODPATH/bin/hnc_applabel.dex" "$MODPATH/bin/hnc_pkg_abi"; do
+for _f in "$MODPATH/bin/hnc_clsact.o" "$MODPATH/bin/hnc_applabel.dex" "$MODPATH/bin/hnc_pkg_abi" "$MODPATH/bin/hnc_runtime.manifest"; do
     [ -f "$_f" ] && chmod 644 "$_f" 2>/dev/null
 done
 unset _f

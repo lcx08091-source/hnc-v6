@@ -183,7 +183,7 @@ async function recordTest() {
   const hint = {};
   const document = {hidden: false, getElementById: () => hint,
     addEventListener: (type, fn) => { listener = fn; }, removeEventListener: () => { listener = null; }};
-  const ctx = load(file('settings_panel'), ['recStart', 'recPoll', 'syncRecPolling', 'stopRecPolling'], {
+  const ctx = load(file('settings_panel'), ['recStart', 'recAction', 'recPoll', 'syncRecPolling', 'stopRecPolling'], {
     S: {page: 'settings'}, REC: {}, document, toast: () => {}, hncControlBlocked: () => blocked,
     setInterval: fn => (timer = fn), clearInterval: () => { timer = null; },
     api: {action: async () => {}, getSafe: async () => { calls++; return {capture_rec: {recording: true, minutes: 10}}; }}
@@ -290,7 +290,7 @@ async function expressWatchTest() {
 async function hotspotWaitTest() {
   const timers = [], reads = [], messages = [];
   let requests = 0, open = true, refreshed = 0, now = 0;
-  const ctx = load(file('settings'), ['hsStart'], {
+  const ctx = load(file('settings_panel'), ['hsStart'], {
     hotspotStarting: false, backgroundReadsAllowed: () => open, Date: { now: () => now },
     setTimeout: fn => timers.push(fn), loadLive: (_,strict) => { assert.equal(strict,true); return new Promise(resolve => reads.push(resolve)); },
     api: { action: async () => requests++ }, globalRefresh: () => refreshed++, toast: msg => messages.push(msg)
@@ -321,6 +321,10 @@ async function hotspotWaitTest() {
   reads.shift()({}); await settle();
   assert.equal(timers.length,1,'缺字段不代表已停止');
   timers.shift()();
+  reads.shift()({hotspot_active:false,hotspot_state_available:false}); await settle();
+  assert.equal(timers.length,1,'读取失败不能确认关闭');
+  assert.equal(refreshed,1);
+  timers.shift()();
   reads.shift()({hotspot_active:false}); await settle();
   assert.equal(refreshed,2);
   assert.match(messages.at(-1),/已确认热点关闭/);
@@ -331,6 +335,11 @@ async function hotspotWaitTest() {
   reads.shift()({hotspot_active:true});await lost;
   assert.equal(requests,prior+1,'丢失回执只读，不重新启动热点');
   assert.match(messages.at(-1),/未确认.*接口当前开启/);
+  const unconfirmed=ctx.hsStart(true);
+  await settle();
+  reads.shift()({hotspot_active:false,hotspot_state_available:false});await unconfirmed;
+  assert.match(messages.at(-1),/待确认/);
+  assert.doesNotMatch(messages.at(-1),/当前关闭/);
   const stale=load(file('core'),['loadLive'],{
     api:{get:async()=>({hotspot_active:false})},S:{live:{hotspot_active:true}},statusReader:()=>()=>false
   });

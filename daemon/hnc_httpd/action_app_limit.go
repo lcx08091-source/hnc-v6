@@ -59,6 +59,26 @@ type AppLimitFile struct {
 }
 
 var appLimitMu sync.Mutex
+var lastAppLimitChange appLimitChange // 由 appLimitMu 保护，模拟设备另存
+
+type appLimitChange struct {
+	version       undoVersion
+	mac, app      string
+	before, after float64
+}
+
+func (c appLimitChange) matches(path, token, mac, app string, current float64) bool {
+	return c.mac == mac && c.app == app && c.after == current && c.version.matches(path, token)
+}
+
+func (c *appLimitChange) record(r *actionResp, path, mac, app string, before, after float64, undo bool) {
+	// 批量清除、撤销本身及未成功的回执都不再提供撤销。
+	*c = appLimitChange{}
+	if r.OK && !undo && app != "" && before != after {
+		*c = appLimitChange{version: rememberUndoVersion(path), mac: mac, app: app, before: before, after: after}
+		r.UndoToken = c.version.token
+	}
+}
 
 // actionAppLimitSet adds or replaces a (mac, app_id) → down_mbps entry.
 //
@@ -74,51 +94,76 @@ func actionAppLimitSet(hncDir string, p map[string]string) actionResp {
 	if !validAppID(appID) {
 		return actionResp{OK: false, Error: "bad params", Detail: "app_id must be 1-64 chars [A-Za-z0-9_.-] or user:[A-Za-z0-9_.-]{1,59}"}
 	}
-	rateStr := strings.TrimSpace(p["down_mbps"])
-	rate, err := strconv.ParseFloat(rateStr, 64)
-	// v5.11: ParseFloat 接受 "NaN", 而 NaN 与任何数比较都为 false, 会绕过范围
-	// 检查, 直到 json.Marshal 才失败 → 返回 500 "write failed" 而非 400。
-	if err != nil || math.IsNaN(rate) || rate < 0 || rate > 10000 {
-		return actionResp{OK: false, Error: "bad params", Detail: "down_mbps must be 0..10000"}
+	var rate float64
+	token, undo := p["undo_token"]
+	if undo {
+		if token == "" || len(p) != 3 {
+			return actionResp{Error: "bad params", Detail: "撤销限速仅需 mac、app_id 和 undo_token"}
+		}
+	} else {
+		var err error
+		rate, err = strconv.ParseFloat(strings.TrimSpace(p["down_mbps"]), 64)
+		// ParseFloat 也接受 NaN，必须显式检查。
+		if err != nil || math.IsNaN(rate) || rate < 0 || rate > 10000 {
+			return actionResp{OK: false, Error: "bad params", Detail: "down_mbps must be 0..10000"}
+		}
 	}
 
-	// 同设备的弱网 netem 和单应用限速子类不能共占下行队列，清除操作始终放行。
-	if rate > 0 {
+	// 先读设备队列，避免持有配置写锁时反向取 rulesStore.mu。撤销也要检查队列冲突，
+	// 但清除操作始终放行。
+	var guard actionResp
+	if rate > 0 || undo {
 		dm, _, err := rulesStore.GetDeviceMap(hncDir, mac)
 		if err != nil {
-			return actionResp{Error: "rules.json read failed", Detail: err.Error()}
-		}
-		if r := appSubtreeGuard(dm); !r.OK {
-			return r
+			guard = actionResp{Error: "rules.json read failed", Detail: err.Error()}
+		} else {
+			guard = appSubtreeGuard(dm)
 		}
 	}
 
 	appLimitMu.Lock()
 	defer appLimitMu.Unlock()
 
+	release, lockErr := acquireConfigWriteLock(hncDir)
+	if lockErr != nil {
+		return actionResp{Error: "config unavailable", Status: actionStatusFailed, Detail: lockErr.Error()}
+	}
+	defer release()
 	file, err := readAppLimits(hncDir)
 	if err != nil {
 		return actionResp{OK: false, Status: actionStatusFailed, Error: "read failed", Detail: err.Error()}
 	}
-	// Replace if exists, else append.
-	found := false
-	for i := range file.Items {
-		if file.Items[i].MAC == mac && file.Items[i].AppID == appID {
-			file.Items[i].DownMbps = rate
-			found = true
+	path := filepath.Join(hncDir, appLimitsJSONRelPath)
+	index, before := -1, 0.0
+	for i, item := range file.Items {
+		if item.MAC == mac && item.AppID == appID {
+			index, before = i, item.DownMbps
 			break
 		}
 	}
-	if !found {
+	if undo {
+		if !lastAppLimitChange.matches(path, token, mac, appID, before) {
+			return undoConflict()
+		}
+		rate = lastAppLimitChange.before
+	}
+	if rate > 0 && !guard.OK {
+		return guard
+	}
+	if index >= 0 {
+		file.Items[index].DownMbps = rate
+	} else {
 		if rate == 0 {
 			// Nothing to clear and nothing to set.
 			return actionResp{OK: true, Detail: "no-op (rate=0 and no existing entry)"}
 		}
-		// 应用标记仅占 [31:26]，0 表示未分类。仍允许编辑、清除或缩减旧版超额配置。
-		if len(file.Items) >= v6AppLimitMaxSlots {
-			return actionResp{Error: "conflict", Status: actionStatusFailed, Detail: "应用限速最多同时保存 63 条规则。请先移除不再使用的规则。"}
-		}
 		file.Items = append(file.Items, AppLimitItem{MAC: mac, AppID: appID, DownMbps: rate})
+	}
+	// 新增和重新启用零速率项都要占槽。旧版超额时仍允许编辑已启用项或清除。
+	if rate > 0 && before == 0 {
+		if err := checkAppLimitCapacity(file); err != nil {
+			return actionResp{Error: "conflict", Status: actionStatusFailed, Detail: err.Error()}
+		}
 	}
 	// Rate=0 means: clear this entry.
 	if rate == 0 {
@@ -130,13 +175,16 @@ func actionAppLimitSet(hncDir string, p map[string]string) actionResp {
 		}
 		file.Items = filtered
 	}
-	if err := saveAppLimits(hncDir, file); err != nil {
+	if err := saveAppLimitsLocked(hncDir, file); err != nil {
 		return appLimitSaveFailure(err)
 	}
+	detail := fmt.Sprintf("set %s/%s = %g Mbps", mac, appID, rate)
 	if rate == 0 {
-		return appLimitPending(hncDir, fmt.Sprintf("cleared %s/%s", mac, appID))
+		detail = fmt.Sprintf("cleared %s/%s", mac, appID)
 	}
-	return appLimitPending(hncDir, fmt.Sprintf("set %s/%s = %.2f Mbps", mac, appID, rate))
+	r := appLimitPending(hncDir, detail)
+	lastAppLimitChange.record(&r, path, mac, appID, before, rate, undo)
+	return r
 }
 
 // actionAppLimitClear removes one or all app limits for a MAC.
@@ -144,6 +192,9 @@ func actionAppLimitSet(hncDir string, p map[string]string) actionResp {
 //	mac:     required
 //	app_id:  optional. Empty = clear all entries for this MAC.
 func actionAppLimitClear(hncDir string, p map[string]string) actionResp {
+	if _, undo := p["undo_token"]; undo {
+		return actionResp{Error: "bad params", Detail: "撤销请使用 app_limit_set"}
+	}
 	mac := canonMAC(p["mac"])
 	if mac == "" {
 		return actionResp{OK: false, Error: "bad params", Detail: "invalid mac"}
@@ -156,11 +207,17 @@ func actionAppLimitClear(hncDir string, p map[string]string) actionResp {
 	appLimitMu.Lock()
 	defer appLimitMu.Unlock()
 
+	release, lockErr := acquireConfigWriteLock(hncDir)
+	if lockErr != nil {
+		return actionResp{Error: "config unavailable", Status: actionStatusFailed, Detail: lockErr.Error()}
+	}
+	defer release()
 	file, err := readAppLimits(hncDir)
 	if err != nil {
 		return actionResp{OK: false, Status: actionStatusFailed, Error: "read failed", Detail: err.Error()}
 	}
 	before := len(file.Items)
+	var previous float64
 	filtered := file.Items[:0]
 	for _, it := range file.Items {
 		if it.MAC != mac {
@@ -169,14 +226,21 @@ func actionAppLimitClear(hncDir string, p map[string]string) actionResp {
 		}
 		if appID != "" && it.AppID != appID {
 			filtered = append(filtered, it)
+		} else {
+			previous = it.DownMbps
 		}
 	}
+	if len(filtered) == before {
+		return actionResp{OK: true, Detail: "cleared 0 entry(s)"}
+	}
 	file.Items = filtered
-	if err := saveAppLimits(hncDir, file); err != nil {
+	if err := saveAppLimitsLocked(hncDir, file); err != nil {
 		return appLimitSaveFailure(err)
 	}
 	removed := before - len(file.Items)
-	return appLimitPending(hncDir, fmt.Sprintf("cleared %d entry(s)", removed))
+	r := appLimitPending(hncDir, fmt.Sprintf("cleared %d entry(s)", removed))
+	lastAppLimitChange.record(&r, filepath.Join(hncDir, appLimitsJSONRelPath), mac, appID, previous, 0, false)
+	return r
 }
 
 // 旧版只读调用方在损坏时不执行任何应用限速。修改入口须使用 readAppLimits，
@@ -191,21 +255,82 @@ func loadAppLimits(hncDir string) AppLimitFile {
 
 const appLimitConfigMaxBytes = 1 << 20
 
+// 同一个旧版来源供首次编辑、只读查询、队列预检和备份导出使用。
+// 保留不存在与空文件的区别，避免在全新环境导出虚构的配置。
+func readLegacyAppLimits(hncDir string) (AppLimitFile, error) {
+	flat, err := readStatusFile(filepath.Join(hncDir, appLimitsFlatRelPath), appLimitConfigMaxBytes)
+	if err != nil {
+		return AppLimitFile{}, err
+	}
+	return parseAppLimitFlat(flat)
+}
+
 func readAppLimits(hncDir string) (AppLimitFile, error) {
+	return readAppLimitConfig(hncDir, false)
+}
+
+// JSON 始终优先。仅在重建数据面时额外核对伴生快照，普通编辑仍可修复失步。
+func readAppLimitConfig(hncDir string, verifyFlat bool) (AppLimitFile, error) {
 	b, err := readStatusFile(filepath.Join(hncDir, appLimitsJSONRelPath), appLimitConfigMaxBytes)
 	if os.IsNotExist(err) {
-		return AppLimitFile{Version: 1, Items: []AppLimitItem{}}, nil
+		legacy, e := readLegacyAppLimits(hncDir)
+		if os.IsNotExist(e) {
+			return AppLimitFile{Version: 1, Items: []AppLimitItem{}}, nil
+		}
+		return legacy, e
 	}
 	if err != nil {
 		return AppLimitFile{}, err
 	}
 	f, err := decodeAppLimits(b)
-	if err == nil {
-		for i := range f.Items {
-			f.Items[i].MAC = canonMAC(f.Items[i].MAC)
+	if err != nil {
+		return f, err
+	}
+	for i := range f.Items {
+		f.Items[i].MAC = canonMAC(f.Items[i].MAC)
+	}
+	if verifyFlat {
+		flat, err := readLegacyAppLimits(hncDir)
+		if err != nil && !os.IsNotExist(err) {
+			return f, err
+		}
+		if err == nil && !sameActiveAppLimits(f, flat) {
+			return f, errors.New("应用限速配置与脚本清单未同步")
 		}
 	}
-	return f, err
+	return f, nil
+}
+
+// 标记高六位的零值保留给未分类流量。即使目标地址尚未出现，也要为每条
+// 正速率规则预留容量。只在准备新增或应用时检查，旧表超额仍须可读、可清。
+func (f AppLimitFile) activeCount() int {
+	active := 0
+	for _, it := range f.Items {
+		if it.DownMbps > 0 {
+			active++
+		}
+	}
+	return active
+}
+
+func checkAppLimitCapacity(f AppLimitFile) error {
+	if active := f.activeCount(); active > v6AppLimitMaxSlots {
+		return fmt.Errorf("应用限速有 %d 条正速率规则，最多允许 %d 条。请先移除不再使用的规则。", active, v6AppLimitMaxSlots)
+	}
+	return nil
+}
+
+// 合并、拆分和部分导入都必须先检查最终清单，再写任何一份配置。
+func checkAppLimitPlan(f AppLimitFile, exclusive map[string]bool) error {
+	if err := checkAppLimitCapacity(f); err != nil {
+		return err
+	}
+	for _, it := range f.Items {
+		if it.DownMbps > 0 && exclusive[canonMAC(it.MAC)] {
+			return fmt.Errorf("%s 的应用限速与弱网或 SQM 冲突，请先关闭其中一项", it.MAC)
+		}
+	}
+	return nil
 }
 
 // 缺省的旧字段允许沿用零值，显式 null 不能被当成关闭限速或版本 0。
@@ -276,6 +401,11 @@ func appLimitFlatBytes(file AppLimitFile) []byte {
 func repairAppLimitFlat(hncDir string) error {
 	appLimitMu.Lock()
 	defer appLimitMu.Unlock()
+	release, err := acquireConfigWriteLock(hncDir)
+	if err != nil {
+		return err
+	}
+	defer release()
 	if _, err := os.Lstat(filepath.Join(hncDir, appLimitsJSONRelPath)); err != nil {
 		if os.IsNotExist(err) {
 			return nil
@@ -301,8 +431,18 @@ func repairAppLimitFlat(hncDir string) error {
 	return triggerAppLimitApply(hncDir)
 }
 
-// 先同步两个临时文件，再依次发布。第二次发布失败时恢复先前的 JSON。
+// 设备合并等调用者也需要与整机恢复互斥。
 func saveAppLimits(hncDir string, file AppLimitFile) error {
+	release, err := acquireConfigWriteLock(hncDir)
+	if err != nil {
+		return err
+	}
+	defer release()
+	return saveAppLimitsLocked(hncDir, file)
+}
+
+// 调用者已持有配置锁。先同步两个临时文件，再依次发布。第二次发布失败时恢复先前的 JSON。
+func saveAppLimitsLocked(hncDir string, file AppLimitFile) error {
 	if err := os.MkdirAll(filepath.Join(hncDir, "data"), 0o755); err != nil {
 		return err
 	}

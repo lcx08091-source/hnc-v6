@@ -125,6 +125,7 @@ type simAcc struct {
 	last       int64 // 已积分到的时刻
 	backfillTo int64 // 早于此刻的部分是首次回填(按作息曲线加权)
 	hours      [24][2]uint64
+	sampleAt   [24]int64 // 每个当地钟点实际积分到的末秒，0 表示缺样。
 	// 使用时长(与 app_time.go 同口径): 主应用属「真应用」档且本步字节过活跃阈值 → 记活跃秒数。
 	// 回填段按作息曲线概率决定这 10 分钟是否在用(否则整夜都算在用), 之后的实时段按速率判定。
 	active            [24]uint32
@@ -132,6 +133,7 @@ type simAcc struct {
 }
 
 type simStore struct {
+	limitUndo appLimitChange
 	hncDir    string
 	once      sync.Once
 	mu        sync.Mutex
@@ -391,20 +393,18 @@ func (st *simStore) advanceLocked(now time.Time) {
 		for t := a.last; t < n; {
 			dt := int64(simLiveDT)
 			w := 1.0
-			hour := (t - midnight) / 3600
-			if hour < 0 {
-				hour = 0
-			}
-			if hour > 23 {
-				hour = 23
-			}
+			wall := time.Unix(t, 0).In(now.Location())
+			hour := wall.Hour()
 			if t < a.backfillTo {
 				dt = simBackfillDT
 				w = simDiurnal[hour]
 			}
-			if t+dt > n {
-				dt = n - t
+			// 按当地钟点切分，跳过的小时不造样本，重复的小时落在同一格。
+			dt = min(dt, n-t, int64(3600-wall.Minute()*60-wall.Second()))
+			if _, end := wall.ZoneBounds(); !end.IsZero() {
+				dt = min(dt, end.Unix()-t)
 			}
+			a.sampleAt[hour] = t + dt - 1
 			rx, tx := simRate(d, st.f.Seed, float64(t))
 			a.hours[hour][0] += uint64(float64(rx) * w * float64(dt))
 			a.hours[hour][1] += uint64(float64(tx) * w * float64(dt))
@@ -437,6 +437,7 @@ type simView struct {
 	D                 simDevice
 	Rx, Tx            int64 // 当前速率 字节/秒
 	Hours             [24][2]uint64
+	SampleAt          [24]int64
 	Down, Up          uint64 // 今日累计
 	Active            [24]uint32
 	ActFirst, ActLast int64
@@ -467,7 +468,7 @@ func (st *simStore) snapshot(now time.Time) ([]simView, int64) {
 		v := simView{D: simCloneDevice(d)}
 		v.Rx, v.Tx = simRate(&d, st.f.Seed, float64(now.Unix()))
 		if a := st.acc[d.MAC]; a != nil {
-			v.Hours = a.hours
+			v.Hours, v.SampleAt = a.hours, a.sampleAt
 			v.Active, v.ActFirst, v.ActLast = a.active, a.actFirst, a.actLast
 			for h := 0; h < 24; h++ {
 				v.Down += a.hours[h][0]
@@ -1526,6 +1527,17 @@ func simInterceptAction(s *server, action string, p map[string]string) (actionRe
 		st.mu.Unlock()
 		return actionResp{}, false
 	}
+	limit := action == "app_limit_set" || action == "app_limit_clear"
+	app := strings.TrimSpace(p["app_id"])
+	before := d.AppLimits[app]
+	token, undo := p["undo_token"]
+	if limit && undo {
+		if action != "app_limit_set" || token == "" || len(p) != 3 || !st.limitUndo.matches(simPath(st.hncDir), token, mac, app, before) {
+			st.mu.Unlock()
+			return undoConflict(), true
+		}
+		p = map[string]string{"mac": mac, "app_id": app, "down_mbps": strconv.FormatFloat(st.limitUndo.before, 'g', -1, 64)}
+	}
 	n := simCloneDevice(*d)
 	r := simDeviceAction(&n, action, p)
 	if !r.OK || r.Detail == simNoChange {
@@ -1536,6 +1548,9 @@ func simInterceptAction(s *server, action string, p map[string]string) (actionRe
 		return r, true
 	}
 	saveErr := st.commitDeviceLocked(mac, n)
+	if saveErr == nil && limit {
+		st.limitUndo.record(&r, simPath(st.hncDir), mac, app, before, n.AppLimits[app], undo)
+	}
 	enabled := st.f.Enabled
 	st.mu.Unlock()
 	if saveErr != nil {

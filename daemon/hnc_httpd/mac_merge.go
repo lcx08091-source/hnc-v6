@@ -19,7 +19,8 @@
 //	{"version":1, "bootstrapped":true,
 //	 "profiles":   {"<mac>": {first_seen,last_seen,dhcp_name,mdns_name,dhcp_fp,vendor_class,
 //	                          type,brand,model,os,ja4[],apps[],new}},
-//	 "suggestions":{"<new_mac>": [{old_mac,score,reasons[],ts}, ...最多 3 个]},
+//	 "observed":   {"<mac>": {...合并目标在合并后独立获得的信号}},
+//	 "suggestions":{"<new_mac>": [{old_mac,score,reasons[],manual_review,ts}, ...最多 3 个]},
 //	 "dismissed":  {"<new_mac>|<old_mac>": ts},
 //	 "alerted":    {"<new_mac>": ts}}
 //
@@ -31,7 +32,8 @@
 // 一次), 走现有 run/alerts.jsonl(/api/alerts)。
 //
 //	GET /api/mac_merge → {suggestions:[{new_mac,old_mac,score,reasons[],new_name,old_name,
-//	                      old_last_seen,new_first_seen,new_online,randomized:true}], aliases:{old:new}}
+//	                      old_last_seen,new_first_seen,new_online,manual_review,history_only,randomized:true}],
+//	                      aliases:{old:new}, merged_list:[{from_mac,to_mac,has_archive,unmerge_after,...}]}
 //	/api/devices 每行: randomized_mac(bool); 有建议时 merge_suggestion(最佳候选);
 //	                   已被合并走的旧 MAC 再出现时 merged_into。
 package main
@@ -54,6 +56,7 @@ import (
 const (
 	macMergeRelPath       = "data/mac_merge_suggestions.json"
 	macMergeEvery         = 30 * time.Second
+	macMergeReviewMargin  = 12
 	macMergeMinScore      = 40         // 低于此分不作为建议
 	macMergeAlertScore    = 60         // 首次达到此分发告警
 	macMergeNewWindow     = 24 * 3600  // 新 MAC 出现后多久内持续重算建议
@@ -90,10 +93,11 @@ type macProfile struct {
 }
 
 type macMergeCand struct {
-	OldMAC  string   `json:"old_mac"`
-	Score   int      `json:"score"`
-	Reasons []string `json:"reasons"`
-	Ts      int64    `json:"ts"`
+	ManualReview bool     `json:"manual_review,omitempty"`
+	OldMAC       string   `json:"old_mac"`
+	Score        int      `json:"score"`
+	Reasons      []string `json:"reasons"`
+	Ts           int64    `json:"ts"`
 }
 
 type macMergeFile struct {
@@ -101,6 +105,7 @@ type macMergeFile struct {
 	Version      int                       `json:"version"`
 	Bootstrapped bool                      `json:"bootstrapped"`
 	Profiles     map[string]*macProfile    `json:"profiles"`
+	Observed     map[string]*macProfile    `json:"observed,omitempty"`
 	Suggestions  map[string][]macMergeCand `json:"suggestions"`
 	Dismissed    map[string]int64          `json:"dismissed"`
 	Alerted      map[string]int64          `json:"alerted"`
@@ -134,6 +139,9 @@ func loadMacMergeFile(hncDir string) *macMergeFile {
 	f.Version = 1
 	if f.Profiles == nil {
 		f.Profiles = map[string]*macProfile{}
+	}
+	if f.Observed == nil {
+		f.Observed = map[string]*macProfile{}
 	}
 	if f.Suggestions == nil {
 		f.Suggestions = map[string][]macMergeCand{}
@@ -336,7 +344,7 @@ func readJSONMap(path string) map[string]interface{} {
 	return m
 }
 
-// collectMacObs 汇总 devices.json / dpi_devid.json / 手动识别纠正 / dpi_state.json /
+// collectMacObs 汇总 devices.json / dpi_devid.json / dpi_state.json /
 // 今日应用用量(appDay, 可为 nil)。模拟设备跳过。
 func collectMacObs(hncDir string, appDay *appUsageDay) map[string]*macObs {
 	out := map[string]*macObs{}
@@ -396,22 +404,7 @@ func collectMacObs(hncDir string, appDay *appUsageDay) map[string]*macObs {
 			}
 		}
 	}
-	// 3) 用户手动纠正的识别结果(把握 100%)
-	for mac, ov := range readIdentOverrides(hncDir) {
-		o := get(mac)
-		if o == nil {
-			continue
-		}
-		for k, dst := range map[string]*string{"type": &o.typ, "brand": &o.brand, "model": &o.model, "os": &o.os} {
-			if v, set := ov[k]; set {
-				*dst = asString(v)
-			}
-		}
-		if o.typ == "unknown" {
-			o.typ = ""
-		}
-	}
-	// 4) dpid 客户端画像: JA4 集合 + 识别到的应用
+	// 3) dpid 客户端画像: JA4 集合 + 识别到的应用
 	if root := readJSONMap(filepath.Join(hncDir, "run", "dpi_state.json")); root != nil {
 		clients, _ := root["clients"].(map[string]interface{})
 		for _, raw := range clients {
@@ -444,7 +437,7 @@ func collectMacObs(hncDir string, appDay *appUsageDay) map[string]*macObs {
 			}
 		}
 	}
-	// 5) 今日按应用真实流量(只算「真应用」档)
+	// 4) 今日按应用真实流量(只算「真应用」档)
 	if appDay != nil {
 		for _, cells := range appDay.Hours {
 			for mk := range cells {
@@ -470,6 +463,30 @@ func collectMacObs(hncDir string, appDay *appUsageDay) map[string]*macObs {
 		sort.Strings(o.apps)
 	}
 	return out
+}
+
+// 识别纠正随合并、拆分一起移交。在观测入账时读取，避免采样期间
+// 完成拆分后，把已经归还来源的手动设置重新记到目标画像。
+func applyMacIdentOverrides(dir string, obs map[string]*macObs) {
+	for mac, ov := range readIdentOverrides(dir) {
+		mac = strings.ToLower(strings.TrimSpace(mac))
+		if !validMAC(mac) || isSimMACPrefix(mac) {
+			continue
+		}
+		o := obs[mac]
+		if o == nil {
+			o = &macObs{}
+			obs[mac] = o
+		}
+		for k, dst := range map[string]*string{"type": &o.typ, "brand": &o.brand, "model": &o.model, "os": &o.os} {
+			if v, set := ov[k]; set {
+				*dst = asString(v)
+			}
+		}
+		if o.typ == "unknown" {
+			o.typ = ""
+		}
+	}
 }
 
 func appendUniq(s []string, v string) []string {
@@ -782,14 +799,57 @@ func macMergeCandidates(f *macMergeFile, newMAC string, aliases map[string]strin
 	if len(out) > macMergeTopN {
 		out = out[:macMergeTopN]
 	}
-	// 同品牌家庭多设备防误并守卫: 若第 1 候选与第 2 候选分差 < 12 分, 强制压回人工确认区间 (<85) 并标注原因
-	if len(out) >= 2 && out[0].Score-out[1].Score < 12 {
-		if out[0].Score >= 83 {
-			out[0].Score = 82
+	// 分数用于排序，是否允许自动继承单独判定。提示放在首条，设备卡只展示前几条理由。
+	if len(out) >= 2 && out[0].Score-out[1].Score < macMergeReviewMargin {
+		for i := range out {
+			if out[0].Score-out[i].Score >= macMergeReviewMargin {
+				break
+			}
+			out[i].ManualReview = true
+			out[i].Reasons = append([]string{"有多个特征相近的旧设备，建议人工确认"}, out[i].Reasons...)
 		}
-		out[0].Reasons = append(out[0].Reasons, "存在特征相近的同品牌离线设备，建议人工确认")
 	}
 	return out
+}
+
+// 已经过了重算窗口的建议仅供查看和手动确认。
+func currentMergeWindow(firstSeen, now int64) bool {
+	return firstSeen > 0 && now >= firstSeen && now-firstSeen <= macMergeNewWindow
+}
+
+// 同一来源同时匹配多个在线目标时，不能按地址遍历顺序决定谁继承设置。
+func (f *macMergeFile) competingTarget(mac string, best macMergeCand, aliases map[string]string, rows map[string]any, now int64) bool {
+	for other, cs := range f.Suggestions {
+		if other == mac || len(cs) == 0 || cs[0].OldMAC != best.OldMAC || aliases[other] != "" || !isRandomizedMAC(other) {
+			continue
+		}
+		p := f.Profiles[other]
+		if p == nil || !p.New || !currentMergeWindow(p.FirstSeen, now) || rmacLiveIP(rows[other], now) == "" {
+			continue
+		}
+		if _, ignored := f.Dismissed[macMergeDismissKey(other, best.OldMAC)]; ignored || isMacMutexApart(f, other, best.OldMAC, now) {
+			continue
+		}
+		score, _, ok := scoreMacPair(p, f.Profiles[best.OldMAC])
+		if ok && score >= macMergeMinScore && best.Score-score < macMergeReviewMargin {
+			return true
+		}
+	}
+	return false
+}
+
+// 动作锁外选中的建议只能作为线索。锁内用完整候选集重新核对时序、排名和歧义。
+func (f *macMergeFile) confirmedAutoCandidate(mac string, best macMergeCand, aliases map[string]string, rows map[string]any, now int64) bool {
+	p := f.Profiles[mac]
+	saved := f.Suggestions[mac]
+	if f.readErr != nil || p == nil || !p.New || !currentMergeWindow(p.FirstSeen, now) ||
+		aliases[mac] != "" || len(saved) == 0 || saved[0].ManualReview || saved[0].OldMAC != best.OldMAC ||
+		saved[0].Score != best.Score || saved[0].Ts < p.FirstSeen || saved[0].Ts > now {
+		return false
+	}
+	fresh := macMergeCandidates(f, mac, aliases, now)
+	return len(fresh) != 0 && !fresh[0].ManualReview && fresh[0].OldMAC == best.OldMAC && fresh[0].Score == best.Score &&
+		!f.competingTarget(mac, best, aliases, rows, now)
 }
 
 var ubiquitousMergeApps = map[string]struct{}{
@@ -1013,12 +1073,16 @@ func (s *server) macMergeTick(now time.Time) {
 func (s *server) macMergeStep(now time.Time, obs map[string]*macObs) {
 	nowU := now.Unix()
 	pruneMACAliases(s.hncDir, nowU)
-	aliases := loadMACAliases(s.hncDir)
 	activePairs := sampleConcurrentTrafficPairs(s.hncDir, nowU, obs)
 
+	// 拆分在解除别名后才回填画像。先等正在提交的动作结束，拿到画像锁后
+	// 立即放开动作锁，让无关操作继续。读取失败也不能凭空表裁掉独立观测。
+	s.actionMu.Lock()
 	macMergeMu.Lock()
+	s.actionMu.Unlock()
+	aliases, present, aliasErr := cachedMACAliases(s.hncDir)
 	f := loadMacMergeFile(s.hncDir)
-	if f.readErr != nil {
+	if s.draining.Load() || aliasErr != nil || !present && len(f.Observed) > 0 || f.readErr != nil {
 		macMergeMu.Unlock()
 		return
 	}
@@ -1029,6 +1093,17 @@ func (s *server) macMergeStep(now time.Time, obs map[string]*macObs) {
 			f.MutexApart[k] = nowU
 		}
 	}
+
+	// 独立记录合并目标本身上报的信号。即使与旧设备同名，也能在拆分后保留。
+	for mac, direct := range f.Observed {
+		if o := obs[mac]; direct != nil && o != nil {
+			direct.applyObs(o)
+		}
+	}
+	if obs == nil {
+		obs = make(map[string]*macObs)
+	}
+	applyMacIdentOverrides(s.hncDir, obs)
 
 	if !f.Bootstrapped {
 		// 首轮: 现有设备全部登记为已知, 不产生建议
@@ -1079,13 +1154,22 @@ func (s *server) macMergeStep(now time.Time, obs map[string]*macObs) {
 			delete(f.Suggestions, mac)
 			continue
 		}
-		if nowU-p.FirstSeen > macMergeNewWindow {
+		if !currentMergeWindow(p.FirstSeen, nowU) {
 			continue // 窗口已过: 保留已有建议, 不再重算
 		}
 		if c := macMergeCandidates(f, mac, aliases, nowU); len(c) > 0 {
 			f.Suggestions[mac] = c
 		} else {
 			delete(f.Suggestions, mac)
+		}
+	}
+	if len(f.Suggestions) > 1 {
+		rows := s.rmacRows(nowU)
+		for mac, cs := range f.Suggestions {
+			if len(cs) != 0 && !cs[0].ManualReview && rmacLiveIP(rows[mac], nowU) != "" && f.competingTarget(mac, cs[0], aliases, rows, nowU) {
+				cs[0].ManualReview = true
+				cs[0].Reasons = append([]string{"同一旧设备匹配多个在线新地址，建议人工确认"}, cs[0].Reasons...)
+			}
 		}
 	}
 	// 告警: 每个新 MAC 一次
@@ -1144,6 +1228,17 @@ func (s *server) macMergeStep(now time.Time, obs map[string]*macObs) {
 
 // macMergePruneLocked 淘汰过期画像/建议/忽略/互斥锁记录, 画像数与互斥锁数封顶。
 func (s *server) macMergePruneLocked(f *macMergeFile, now int64, aliases map[string]string) {
+	if len(f.Observed) > 0 {
+		bound := make(map[string]bool, len(aliases))
+		for old, target := range aliases {
+			bound[old], bound[target] = true, true
+		}
+		for mac := range f.Observed {
+			if !bound[mac] {
+				delete(f.Observed, mac)
+			}
+		}
+	}
 	pruneMutexApartMap(f.MutexApart, now)
 	for mac, p := range f.Profiles {
 		if p.LastSeen > 0 && now-p.LastSeen > macMergeProfileTTL {
@@ -1301,7 +1396,9 @@ func (s *server) apiMacMerge(w http.ResponseWriter, r *http.Request) {
 			if isMacMutexApart(f, nm, c.OldMAC, nowU) {
 				continue
 			}
+			historical := np == nil || !np.New || !currentMergeWindow(np.FirstSeen, nowU)
 			it := map[string]interface{}{
+				"manual_review": c.ManualReview || historical, "history_only": historical,
 				"new_mac": nm, "old_mac": c.OldMAC, "score": c.Score, "reasons": c.Reasons,
 				"new_name": macDisplayName(names, f, nm), "old_name": macDisplayName(names, f, c.OldMAC),
 				"old_last_seen": int64(0), "new_first_seen": int64(0),
@@ -1326,6 +1423,7 @@ func (s *server) apiMacMerge(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	latest := archFile.latestSources(aliases)
 	mergedList := make([]map[string]interface{}, 0, len(aliases))
 	oldKeys := make([]string, 0, len(aliases))
 	for oldMAC := range aliases {
@@ -1334,7 +1432,14 @@ func (s *server) apiMacMerge(w http.ResponseWriter, r *http.Request) {
 	sort.Strings(oldKeys)
 	for _, oldMAC := range oldKeys {
 		toMAC := resolveMACAlias(aliases, aliases[oldMAC])
-		arch := findArchiveInSlice(archFile.Archives, oldMAC, toMAC)
+		arch := findArchiveInSlice(archFile.Archives, oldMAC, "")
+		if arch != nil && resolveMACAlias(aliases, arch.ToMAC) != toMAC {
+			arch = nil
+		}
+		first := latest[toMAC]
+		if first == oldMAC {
+			first = ""
+		}
 		fromName := ""
 		toName := macDisplayName(names, f, toMAC)
 		var mergedAt int64
@@ -1378,6 +1483,7 @@ func (s *server) apiMacMerge(w http.ResponseWriter, r *http.Request) {
 			"merged_at":     mergedAt,
 			"ts":            mergedAt,
 			"has_archive":   arch != nil,
+			"unmerge_after": first,
 			"manual_review": arch != nil && (arch.ManualReview || arch.AutoTarget == ""),
 			"auto_inherit":  isAuto,
 			"auto":          isAuto,
@@ -1415,12 +1521,13 @@ func (s *server) annotateMacMerge(rows []map[string]interface{}, names map[strin
 	aliases := loadMACAliases(s.hncDir)
 	var sugg map[string]interface{}
 	var profiles map[string]interface{}
-	var mutexApart map[string]interface{}
+	var mutexApart, dismissed map[string]interface{}
 	if raw, err := s.jsonCache.read(macMergePath(s.hncDir)); err == nil {
 		if root, ok := raw.(map[string]interface{}); ok {
 			sugg, _ = root["suggestions"].(map[string]interface{})
 			profiles, _ = root["profiles"].(map[string]interface{})
 			mutexApart, _ = root["mutex_apart"].(map[string]interface{})
+			dismissed, _ = root["dismissed"].(map[string]interface{})
 		}
 	}
 	nameOf := func(mac string) string {
@@ -1448,6 +1555,7 @@ func (s *server) annotateMacMerge(rows []map[string]interface{}, names map[strin
 			fromName string
 			ts       int64
 		}
+		latest := map[string]string{}
 		archByPair := map[string]archLite{}
 		archByFrom := map[string]archLite{}
 		if rawArch, err := s.jsonCache.read(macMergeArchivesPath(s.hncDir)); err == nil {
@@ -1468,6 +1576,9 @@ func (s *server) annotateMacMerge(rows []map[string]interface{}, names map[strin
 						}
 						ts, _ := toInt64(am["merged_at"])
 						if fm != "" {
+							if tm != "" && aliases[fm] == tm && aliases[tm] == "" {
+								latest[tm] = fm
+							}
 							archByFrom[fm] = archLite{fromName: fn, ts: ts}
 							if tm != "" {
 								archByPair[fm+"|"+tm] = archLite{fromName: fn, ts: ts}
@@ -1485,6 +1596,9 @@ func (s *server) annotateMacMerge(rows []map[string]interface{}, names map[strin
 		}
 		for oldMAC, rawTo := range aliases {
 			toMAC := resolveMACAlias(aliases, rawTo)
+			if latest[toMAC] != "" && latest[toMAC] != oldMAC {
+				continue
+			}
 			var fn string
 			var ts int64
 			if al, ok := archByPair[oldMAC+"|"+toMAC]; ok {
@@ -1530,6 +1644,8 @@ func (s *server) annotateMacMerge(rows []map[string]interface{}, names map[strin
 			}
 		}
 		cs, _ := sugg[mac].([]interface{})
+		var best map[string]interface{}
+		var bestScore int64
 		for _, c := range cs {
 			cm, _ := c.(map[string]interface{})
 			if cm == nil {
@@ -1539,17 +1655,28 @@ func (s *server) annotateMacMerge(rows []map[string]interface{}, names map[strin
 			if _, gone := aliases[old]; gone || old == "" {
 				continue
 			}
-			if mutexApartRawHas(mutexApart, mac, old, nowU) {
+			if _, ignored := dismissed[macMergeDismissKey(mac, old)]; ignored || mutexApartRawHas(mutexApart, mac, old, nowU) {
 				continue
 			}
-			best := map[string]interface{}{
+			// 旧版建议曾把第一项压分，沿用建议接口的稳定降序。
+			score, ok := toInt64(cm["score"])
+			if !ok || best != nil && bestScore >= score {
+				continue
+			}
+			bestScore = score
+			np, _ := profiles[mac].(map[string]any)
+			firstSeen, _ := toInt64(np["first_seen"])
+			historical := np["new"] != true || !currentMergeWindow(firstSeen, nowU)
+			best = map[string]interface{}{
+				"manual_review": cm["manual_review"] == true || historical, "history_only": historical,
 				"old_mac": old, "score": cm["score"], "reasons": cm["reasons"], "old_name": nameOf(old),
 			}
 			if p, ok := profiles[old].(map[string]interface{}); ok {
 				best["old_last_seen"] = p["last_seen"]
 			}
+		}
+		if best != nil {
 			d["merge_suggestion"] = best
-			break
 		}
 	}
 	s.annotateRMACGuard(rows)

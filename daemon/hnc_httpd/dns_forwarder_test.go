@@ -569,28 +569,29 @@ func TestDNSForwarderAtomicAlignment(t *testing.T) {
 	}
 	base := uintptr(unsafe.Pointer(&f))
 	fields := map[string]uintptr{
-		"queries":    uintptr(unsafe.Pointer(&f.st.queries)) - base,
-		"cached":     uintptr(unsafe.Pointer(&f.st.cached)) - base,
-		"blocked":    uintptr(unsafe.Pointer(&f.st.blocked)) - base,
-		"errors":     uintptr(unsafe.Pointer(&f.st.errors)) - base,
-		"limited":    uintptr(unsafe.Pointer(&f.st.limited)) - base,
-		"dropped":    uintptr(unsafe.Pointer(&f.st.dropped)) - base,
-		"upstream":   uintptr(unsafe.Pointer(&f.st.upstream)) - base,
-		"upErrs":     uintptr(unsafe.Pointer(&f.st.upErrs)) - base,
-		"upTCP":      uintptr(unsafe.Pointer(&f.st.upTCP)) - base,
-		"servfail":   uintptr(unsafe.Pointer(&f.st.servfail)) - base,
-		"stale":      uintptr(unsafe.Pointer(&f.st.stale)) - base,
-		"staleFlush": uintptr(unsafe.Pointer(&f.st.staleFlush)) - base,
-		"netCheckNs": uintptr(unsafe.Pointer(&f.st.netCheckNs)) - base,
-		"wg":         unsafe.Offsetof(f.wg),
+		"queries":     uintptr(unsafe.Pointer(&f.st.queries)) - base,
+		"cached":      uintptr(unsafe.Pointer(&f.st.cached)) - base,
+		"blocked":     uintptr(unsafe.Pointer(&f.st.blocked)) - base,
+		"errors":      uintptr(unsafe.Pointer(&f.st.errors)) - base,
+		"limited":     uintptr(unsafe.Pointer(&f.st.limited)) - base,
+		"dropped":     uintptr(unsafe.Pointer(&f.st.dropped)) - base,
+		"upstream":    uintptr(unsafe.Pointer(&f.st.upstream)) - base,
+		"upErrs":      uintptr(unsafe.Pointer(&f.st.upErrs)) - base,
+		"upTCP":       uintptr(unsafe.Pointer(&f.st.upTCP)) - base,
+		"servfail":    uintptr(unsafe.Pointer(&f.st.servfail)) - base,
+		"stale":       uintptr(unsafe.Pointer(&f.st.stale)) - base,
+		"staleFlush":  uintptr(unsafe.Pointer(&f.st.staleFlush)) - base,
+		"netCheckNs":  uintptr(unsafe.Pointer(&f.st.netCheckNs)) - base,
+		"wg":          unsafe.Offsetof(f.wg),
+		"healthEpoch": unsafe.Offsetof(f.healthEpoch),
 	}
 	for name, off := range fields {
 		if off%8 != 0 {
 			t.Fatalf("atomic64/WaitGroup field %s offset = %d (not 8-byte aligned)", name, off)
 		}
 	}
-	if unsafe.Offsetof(f.wg) != 104 {
-		t.Fatalf("dnsForwarder.wg offset = %d, want 104 (immediately after 13*8-byte st)", unsafe.Offsetof(f.wg))
+	if unsafe.Offsetof(f.healthEpoch) != 104 || unsafe.Offsetof(f.wg) != 112 {
+		t.Fatalf("dnsForwarder.healthEpoch, wg offsets = %d, %d, want 104, 112 (13 counters and epoch)", unsafe.Offsetof(f.healthEpoch), unsafe.Offsetof(f.wg))
 	}
 }
 

@@ -38,6 +38,14 @@ func withMockDPTierHooks(t *testing.T, custom func(h *dpTierHooks)) {
 	orig := activeDPHooks
 	mock := defaultDPTierHooks()
 	mock.expressTargets = nil
+	// 默认虚拟接口不出现在空的单测网络中。显式注入拓扑时保留真实的角色筛选。
+	mock.shaperTargets = func(dir, primary string) []V6ManagedDownstream {
+		if ports := v6WiFiTargets(dir, primary); len(ports) > 0 {
+			return ports
+		}
+		idx, _ := mock.ifaceIndex(primary)
+		return []V6ManagedDownstream{{Name: primary, Ifindex: idx, ShapeEnabled: true}}
+	}
 	// 该调度单测的 fd 和 ifindex 是虚拟的，不得用它们操作主机。真实树在 netns 复核。
 	mock.reconcileShaper = func(r htbShaperRequest, fd int, writeRoots func(bool) error) error {
 		if r.profile.dir == "" || (r.downIdx <= 0 && r.ifbIdx <= 0) || fd < -1 {
@@ -479,15 +487,22 @@ func TestVectorExpressAsymmetric5GUplinkScalingAndZeroUpGuard(t *testing.T) {
 		t.Fatalf("static 300/30mbit * 85%% mismatch: down=%d (want 255000), up=%d (want 25500)", downGot, upGot)
 	}
 
-	// 写入 run/autorate.json (cur_down_mbps=240, cur_up_mbps=20) -> 优先采用 Autorate 实时带宽
+	// 控制器明确关闭时以静态基准为准。无实时控制器的旧版入口仍可读运行文件。
 	_ = os.WriteFile(filepath.Join(dir, "run", "autorate.json"), []byte(`{
 		"enabled": true,
 		"cur_down_mbps": 240,
 		"cur_up_mbps": 20
 	}`), 0o600)
+	if d, u := exp.computeBgCeilKbps(80), exp.computeUpBgCeilKbps(80); d != 240000 || u != 24000 {
+		t.Fatalf("disabled controller revived old rates: %d/%d", d, u)
+	}
+	live := s.autorate
+	s.autorate = nil
 	if downGot, upGot := exp.computeBgCeilKbps(80), exp.computeUpBgCeilKbps(80); downGot != 192000 || upGot != 16000 {
 		t.Fatalf("autorate 240/20mbit * 80%% mismatch: down=%d (want 192000), up=%d (want 16000)", downGot, upGot)
 	}
+
+	s.autorate = live
 
 	// 2. 验证 Tier 2 Netlink 在 5G 非对称带宽下独立收紧 ifb0 1:9999 至 25500kbit, 且在 upKbps==0 时强制保持 1000mbit 不乱锁上行!
 	_ = os.Remove(filepath.Join(dir, "run", "autorate.json"))

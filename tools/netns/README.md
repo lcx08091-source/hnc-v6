@@ -12,18 +12,20 @@
 export NODE_PATH="$PWD/node_modules"
 export PLAYWRIGHT_BROWSERS_PATH="$HOME/.cache/ms-playwright"
 ./tools/netns/run.sh /tmp/hnc-quick smoke
+./tools/netns/run.sh /tmp/hnc-two-ports multiport
 ./tools/netns/run.sh /tmp/hnc-stacked stacked
 python3 tools/netns/verify.py /tmp/hnc-stacked stacked
 ./tools/netns/run.sh /tmp/hnc-accept full
 python3 tools/netns/verify.py /tmp/hnc-accept
 ```
 
-脚本最后一个参数也可以指定单组。单组只出该组结果。full 包含控制面、测速、界面、稳态和恢复。layout、drain、renew 分别单独运行。只有 renew 把实验进程的 HNC_V6_GRACE 从默认 300 秒缩短到 12 秒。
+脚本最后一个参数也可以指定单组。单组只出该组结果。full 包含控制面、测速、界面、稳态和恢复。layout、drain、renew、multiport 分别单独运行。只有 renew 把实验进程的 HNC_V6_GRACE 从默认 300 秒缩短到 12 秒。
 
 只需比较两个版本在相同页面操作下的开销时，可以各运行一次 `steady`，每次使用新目录。例如 `./tools/netns/run.sh /tmp/hnc-compare-a steady`，再用 `python3 tools/netns/verify.py /tmp/hnc-compare-a steady` 离线复算。先确认两版都完成 12 次传输、相同的 15 次切页和 540 次独立轮询，再分别比较浏览器 API 响应次数、计时器延误和各进程逐分钟 RSS。浏览器请求与独立轮询分开统计。
 
 | 组 | 内容 |
 |---|---|
+| multiport | 热点启动后新接入第二个独立下游。验证两个接口的设备归属、统计规则建立时机、次口限速回执和实收、按地址族分别入账及清除回执。入口直接断言并保留原始接收报告，独立于 full。 |
 | smoke | 真实内核能力、设备发现、20 Mbit/s 双向下发、HTTPS 采集和一次 12 秒 TCP 下行 |
 | control | 兼容、精确、兼容三次同速应用，复位，重复设限的双向计数，按管理 API 导入和删除本地 HTTPS 域名规则。再切换本次沙盒的采集配置，核对重绑 202 和 200、暂停期间的正常 HTTPS 以及恢复后两次采样 |
 | rates | IPv4、IPv6 各 1、20、100 Mbit/s，每档双向 TCP 与 UDP，共 24 组。对照直通、轻载、20 Mbit/s TCP 满载和恢复 |

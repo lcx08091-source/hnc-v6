@@ -89,6 +89,8 @@ const cases = {
   // T4: app_qos 回读(布尔 / 字符串; 旧后端没有 → 关)
   app_qos_of() {
     const c = load(core, ['appQosOf']);
+    for (const flag of ['yes', ' YES ', 'on', '1', 1]) eq(c.appQosOf({ app_qos: flag }), true, String(flag));
+    for (const flag of ['no', 'off', '0', 0, null, ['yes'], 2]) eq(c.appQosOf({ app_qos: flag }), false, String(flag));
     eq([c.appQosOf({ app_qos: true }), c.appQosOf({ app_qos: 'true' }), c.appQosOf({}), c.appQosOf({ app_qos: false })], [true, true, false, false], 'appQosOf');
   },
   // UI: 玻璃浓度 0–100 → --gx-up / --gx-dn(50 = 标准 = 两个都 0)

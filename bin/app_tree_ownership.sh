@@ -1,5 +1,67 @@
 #!/system/bin/sh
-# 由已持有 tc_action.lock 的调用方加载，依赖 tc_ownership.sh。
+# 依赖 ./bin/tc_ownership.sh。调用方修改队列或规则前须持有 tc_action.lock。
+
+# 先按显式配置选择 restore。自定义 iptables 不自动配对，测试环境仅查同目录。
+tc_app_restore_bin() {
+    local base_cmd=$1 restore_name=$2 env_override=$3 custom_ipt=$4 _bin _dir
+    if [ -n "$env_override" ]; then
+        # 部分 sh 对存在但不可执行的绝对路径也会返回 command -v 成功。
+        _bin=${env_override%% *}
+        case "$_bin" in
+            */*) [ -f "$_bin" ] && [ -x "$_bin" ] || return 1 ;;
+            *) command -v "$_bin" >/dev/null 2>&1 || return 1 ;;
+        esac
+        printf '%s' "$env_override"
+        return 0
+    fi
+    [ -n "$custom_ipt" ] && return 1
+    _bin=$(command -v "${base_cmd%% *}" 2>/dev/null) || return 1
+    case "$_bin" in
+        */*)
+            _dir=${_bin%/*}
+            if [ -f "$_dir/$restore_name" ] && [ -x "$_dir/$restore_name" ]; then
+                printf '%s' "$_dir/$restore_name"
+                return 0
+            fi
+            ;;
+    esac
+    [ -n "$HNC_TEST_MODE" ] && return 1
+    command -v "$restore_name" 2>/dev/null || return 1
+}
+
+tc_app_xt_timeout() {
+    _HC_TIMEOUT=$(command -v timeout 2>/dev/null) || _HC_TIMEOUT=""
+    if [ -f "$HNC_DIR/bin/hnc_xt_timeout.sh" ] && [ ! -L "$HNC_DIR/bin/hnc_xt_timeout.sh" ]; then
+        . "$HNC_DIR/bin/hnc_xt_timeout.sh" || return 1
+    fi
+}
+
+# 仅参数错误允许换写法。每次提交前重新核验原锁及热点代次。
+# 旧版裸 -w 仅在有外部限时时使用。回执不明返回 14，不能再改写或逐条补发。
+tc_app_restore() {
+    local rbin=$1 batch=$2 ready=$3 waitargs rc
+    local _HC_TIMEOUT="" _HC_TOYBOX_TIMEOUT=""
+    [ -n "$rbin" ] && [ -s "$batch" ] || return 1
+    for waitargs in '-w 2' '-w' ''; do
+        set -- $rbin $waitargs --noflush
+        if [ "$waitargs" = -w ]; then
+            tc_app_xt_timeout || return 14
+            [ -n "$_HC_TIMEOUT" ] || continue
+            set -- "$_HC_TIMEOUT" -k 1 2 "$@"
+        fi
+        "$ready" || return 1
+        "$@" < "$batch" 2>/dev/null && return 0
+        rc=$?
+        # 超时、包装命令异常退出或被信号终止都可能发生在提交之后。
+        if [ "$rc" -ge 124 ]; then
+            log_error "restore unverified rc=$rc"
+            return 14
+        fi
+        [ "$rc" = 2 ] || return "$rc"
+    done
+    return 2
+}
+
 # 同一次开机内，已发往 IPv6 的应用规则可能仍在。此标记只要求复核，
 # 不提供链、设备或队列的写权限。原生和脚本两条路径均持有 tc_action.lock。
 tc_app_ipv6_record_safe() {
@@ -37,10 +99,7 @@ tc_app_ipv6_probe() {
         [ ! -e "$marker" ] || return 1
         return 8
     fi
-    _HC_TIMEOUT=$(command -v timeout 2>/dev/null) || _HC_TIMEOUT=""
-    if [ -f "$HNC_DIR/bin/hnc_xt_timeout.sh" ] && [ ! -L "$HNC_DIR/bin/hnc_xt_timeout.sh" ]; then
-        . "$HNC_DIR/bin/hnc_xt_timeout.sh" || return 1
-    fi
+    tc_app_xt_timeout || return 1
     for table in $tabs; do
         rc=0
         (
@@ -66,6 +125,122 @@ tc_app_ipv6_probe() {
     return 0
 }
 
+# 旧内核的 u32 哈希表由同一个 qdisc 下的同优先级分类器共用。
+# 默认类与三档各自预留一对优先级，允许先挂替代路径再拆旧规则。
+tc_app_default_add() {
+    local dev=$1 cid=$2 child=$3 proto=$4 mid=$2 pref
+    [ "$mid" != 100 ] || mid=1
+    case "$child" in
+        9e*) pref=$((1000+mid*4)) ;;
+        a*) pref=$((1002+mid*4)) ;;
+        9f*) pref=$((2000+mid*2)) ;;
+        *) return 1 ;;
+    esac
+    [ "$proto" != ipv6 ] || pref=$((pref+1))
+    tc filter add dev "$dev" parent "1:$cid" protocol "$proto" prio "$pref" matchall flowid "1:$child" 2>/dev/null ||
+        tc filter add dev "$dev" parent "1:$cid" protocol "$proto" prio "$pref" u32 match u32 0 0 flowid "1:$child" 2>/dev/null
+}
+
+tc_app_default_bind() {
+    tc_app_default_add "$1" "$2" "$3" all && return 0
+    tc_app_default_add "$1" "$2" "$3" ip || return 1
+    [ "${IPV6_OK:-1}" = 0 ] || tc_app_default_add "$1" "$2" "$3" ipv6
+}
+
+# HTB 不能删除仍被分类器引用的最后一个子类。首次分叉和最终合并时，
+# 临时用同速的 1:9fXX 接住默认流量。正常重放保留 9eXX，完全不走这条路径。
+# 凭据只对当前接口代次有效，必须同时核实父类、临时叶子与完整分类器签名。
+tc_app_guard_ready() {
+    printf '%s\n' "$1" | awk -v type="$2" -v v6="${IPV6_OK:-1}" '
+        $1==type && ($5=="matchall" || $5=="u32") {
+            if($4=="all" || $4=="ip")four=1
+            if($4=="all" || $4=="ipv6")six=1
+        }
+        END{exit !(four && (!v6 || six))}'
+}
+
+tc_app_guard_end() {
+    local dev=$1 cid=$2 idx=$3 file="$HNC_DIR/run/tc_app_hold_$1.$3.$2" snap type child pref proto kind handle line
+    [ -e "$file" ] || return 0
+    tc_lock_verify && [ "$idx" = "$(tc_ifindex "$dev")" ] || return 1
+    snap=$(tc_app_tree_snapshot "$dev" "$cid") || return 1
+    if printf '%s\n' "$snap" | grep -q '^C '; then
+        tc_app_guard_ready "$snap" F || return 1
+    fi
+    while read -r type child pref proto kind handle; do
+        [ "$type" = G ] || continue
+        [ "$idx" = "$(tc_ifindex "$dev")" ] &&
+            tc filter del dev "$dev" parent "1:$cid" protocol "$proto" pref "$pref" handle "$handle" "$kind" 2>/dev/null || return 1
+    done <<APP_GUARD
+$snap
+APP_GUARD
+    snap=$(tc_app_tree_snapshot "$dev" "$cid") || return 1
+    if printf '%s\n' "$snap" | grep -q '^G '; then return 1; fi
+    child=$(printf '%s\n' "$snap" | awk '$1=="H"{print $2}')
+    if [ -n "$child" ]; then
+        tc_lock_verify && [ "$idx" = "$(tc_ifindex "$dev")" ] &&
+            tc class del dev "$dev" parent 1:1 classid "1:$child" 2>/dev/null &&
+            line=$(tc_class_line "$dev" "$child") && [ -z "$line" ] || return 1
+    fi
+    [ "$idx" = "$(tc_ifindex "$dev")" ] && rm -f "$file"
+}
+
+# 进程在交接完成和删除临时叶子之间退出时，旧状态中未必还有应用子类。
+# 仅回收有本代凭据且已经具备默认路径的临时叶子。
+tc_app_recover_guards() {
+    local dev=$1 idx=$2 mode=$3 file cid snap
+    for file in "$HNC_DIR/run/tc_app_hold_$dev.$idx."*; do
+        [ -e "$file" ] || [ -L "$file" ] || continue
+        cid=${file##*.}
+        case "$cid" in [2-9]|[1-9][0-9]|100) ;; *) return 1 ;; esac
+        snap=$(tc_app_tree_snapshot "$dev" "$cid") || return 1
+        if [ "$mode" != check ] && { ! printf '%s\n' "$snap" | grep -q '^C ' || tc_app_guard_ready "$snap" F; }; then
+            tc_app_guard_end "$dev" "$cid" "$idx" || return 1
+        fi
+    done
+}
+
+tc_app_guard_begin() {
+    local dev=$1 cid=$2 idx=$3 file="$HNC_DIR/run/tc_app_hold_$1.$3.$2" mid=$2 child line terms snap sizes
+    [ "$mid" != 100 ] || mid=1
+    child=$(printf '9f%02x' "$mid") || return 1
+    tc_regular_or_missing "$file" && tc_lock_verify && [ "$idx" = "$(tc_ifindex "$dev")" ] || return 1
+    if [ -e "$file" ]; then
+        snap=$(tc_app_tree_snapshot "$dev" "$cid") || return 1
+        if tc_app_guard_ready "$snap" G; then return 0; fi
+        tc_app_guard_end "$dev" "$cid" "$idx" || return 1
+    fi
+    line=$(tc_class_line "$dev" "$child") && [ -z "$line" ] || return 1
+    line=$(tc_class_line "$dev" "$cid") || return 1
+    terms=$(printf '%s\n' "$line" | awk "$TC_RATE_AWK$TC_APP_BUDGET_AWK"'
+        {ab_read(); if(ab_b(ar)<=0 || ab_b(ar)>ab_b(ac))exit 1; print ar,ac}') || return 1
+    set -- $terms
+    [ "$#" = 2 ] && sizes=$(tc_app_term_size "$1" "$2") || return 1
+    set -- $terms $sizes
+    [ "$idx" = "$(tc_ifindex "$dev")" ] && tc_lock_verify &&
+        tc class add dev "$dev" parent 1:1 classid "1:$child" htb rate "$1" ceil "$2" prio 7 \
+            burst "$3" cburst "$4" quantum "$5" 2>/dev/null || return 1
+    if ! tc_save_marker "$file" "$child $terms"; then
+        [ "$idx" = "$(tc_ifindex "$dev")" ] && tc class del dev "$dev" parent 1:1 classid "1:$child" 2>/dev/null
+        return 1
+    fi
+    if [ "$idx" = "$(tc_ifindex "$dev")" ] && tc_app_default_bind "$dev" "$cid" "$child" &&
+        snap=$(tc_app_tree_snapshot "$dev" "$cid") && tc_app_guard_ready "$snap" G; then return 0; fi
+    tc_app_guard_end "$dev" "$cid" "$idx" || return 1
+    return 1
+}
+
+tc_app_drop_default() {
+    local dev=$1 cid=$2 child=$3 idx=$4 snap other rc=0
+    snap=$(tc_app_tree_snapshot "$dev" "$cid") || return 1
+    if printf '%s\n' "$snap" | grep -Fxq "C $child"; then
+        other=$(printf '%s\n' "$snap" | awk -v c="$child" '$2!=c')
+        tc_app_guard_ready "$other" F || tc_app_guard_begin "$dev" "$cid" "$idx" || return 1
+        tc_remove_inner_child "$dev" "$cid" "$child" || rc=$?
+    fi
+    tc_app_guard_end "$dev" "$cid" "$idx" && [ "$rc" = 0 ]
+}
+
 # 参数 cid、child 都不带 1:。设备 1 使用 cid=100，其余与 mark_id 一致。
 # 输出 C <child> 和 F <child> <pref> <protocol> <kind> <handle>。
 # 分类器全称含掩码、父类、目标类、协议和优先级，仅保留 HNC 应用子树的确证。
@@ -79,11 +254,14 @@ tc_app_tree_snapshot() {
 
 # 设备归属和子树须依据同一轮 class/qdisc；过滤器按对应父类单独回读。
 tc_app_tree_snapshot_from_dump() {
-    local dev=$1 cid=$2 allow_empty=$3 idx=$4 classes=$5 leaves=$6 filters
+    local dev=$1 cid=$2 allow_empty=$3 idx=$4 classes=$5 leaves=$6 filters guard="" file="$HNC_DIR/run/tc_app_hold_$1.$4.$2"
+    if [ -e "$file" ] || [ -L "$file" ]; then
+        guard=$(tc_marker_value "$file") && [ -n "$guard" ] || return 1
+    fi
     tc_device_class_owned_from_dump "$dev" "$cid" "$idx" "$classes" "$leaves" || return 1
     filters=$(tc filter show dev "$dev" parent "1:$cid" 2>/dev/null) || return 1
     [ "$idx" = "$(tc_ifindex "$dev")" ] || return 1
-    printf '%s\n' "$classes" "$leaves" "$filters" | awk -v cid="$cid" -v allow="$allow_empty" '
+    printf '%s\n' "$classes" "$leaves" "$filters" | awk -v cid="$cid" -v allow="$allow_empty" -v guard="$guard" '
     function hex(s,  n,i,c) {
         s=tolower(s);sub(/^0x/,"",s)
         if(s=="" || length(s)>8)return -1
@@ -101,15 +279,24 @@ tc_app_tree_snapshot_from_dump() {
     function finish(   a,slot,tier,good) {
         if(!entry)return
         entry=0
-        if(!children[child] || chain!=0 || !h){bad=1;return}
+        if(chain!=0 || !h){bad=1;return}
+        if(guard!="" && child==hold){
+            if(!held || !family(2000+mid*2,2001+mid*2) ||
+               !((kind=="u32" && h~/^[[:xdigit:]]+::[[:xdigit:]]+$/ && matches==1 && zero) ||
+                 (kind=="matchall" && h~/^(0x)?[[:xdigit:]]+$/))){bad=1;return}
+            print "G",child,p,proto,kind,h
+            return
+        }
+        if(!children[child]){bad=1;return}
         slot=hex(child)-36864
         tier=hex(child)-40960-mid*4
         good=0
         if(kind=="fw"){
             if(split(h,a,"/")!=2 || h !~ /^0x[[:xdigit:]]+\/0x[[:xdigit:]]+$/){bad=1;return}
             if(slot>=1 && slot<=63 && family(1,3) && hex(a[1])==slot*67108864 && hex(a[2])==4227858432)good=1
-            if((tier==1||tier==3) && family(2,4) && hex(a[1])==tier*16777216 && hex(a[2])==50331648)good=1
-        } else if((hex(child)==40448+mid || tier==2) && family(9,10)) {
+            if((tier==1||tier==3) && (family(5,6)||family(2,4)) && hex(a[1])==tier*16777216 && hex(a[2])==50331648)good=1
+        } else if((hex(child)==40448+mid && (family(9,10)||family(base,base+1))) ||
+                  (tier==2 && (family(9,10)||family(base+2,base+3)))) {
             if(kind=="u32" && h~/^[[:xdigit:]]+::[[:xdigit:]]+$/ && matches==1 && zero)good=1
             if(kind=="matchall" && h~/^(0x)?[[:xdigit:]]+$/)good=1
         }
@@ -117,9 +304,26 @@ tc_app_tree_snapshot_from_dump() {
         bound[child]++
         print "F",child,p,proto,kind,h
     }
-    BEGIN {mid=cid==100?1:cid+0}
+    BEGIN {
+        mid=cid==100?1:cid+0; base=1000+mid*4
+        if(guard!=""){
+            hold=sprintf("9f%02x",mid)
+            if(split(guard,g," ")!=3 || g[1]!=hold)bad=1
+        }
+    }
     $1=="class" {
         if($2=="htb" && $3=="1:"cid && $4=="parent" && $5=="1:1")parent=1
+        if(guard!="" && $3=="1:"hold){
+            if($2!="htb" || $4!="parent" || $5!="1:1" || held++)bad=1
+            for(i=6;i<NF;i++){
+                if($i=="rate")gr=$(i+1)
+                if($i=="ceil")gc=$(i+1)
+                if($i=="prio")gp=$(i+1)
+            }
+            if(gr!=g[2] || gc!=g[3] || gp!=7)bad=1
+            print "H",hold
+        }
+        if(guard!="" && $4=="parent" && $5=="1:"hold)bad=1
         if($4=="parent" && $5=="1:"cid) {
             if($2!="htb" || $3!~/^1:[[:xdigit:]]+$/){bad=1;next}
             c=tolower(substr($3,3));children[c]=1
@@ -131,6 +335,7 @@ tc_app_tree_snapshot_from_dump() {
     $1=="qdisc" {
         if($4!="parent" || $5!~/^1:/)next
         c=tolower(substr($5,3))
+        if(guard!="" && c==hold && $3!="0:")bad=1
         if(!(c in children) || $3=="0:")next
         k=hex(c);leaf=hex(substr($3,1,length($3)-1));t=k-40960-mid*4
         if($2!~/^(fq_codel|fq|sfq|pfifo|pfifo_fast|bfifo)$/)bad=1
@@ -335,7 +540,7 @@ function ab_rest(r,c,shared,used, v) {
 }
 function ab_tiers(v,out,w1,w2,total) {
     if(v<24)return 0
-    if(total<1000){w1=50;w2=35;total=100}
+    if(total<1000){w1=(aq_one?aq_one:50);w2=(aq_two?aq_two:35);total=100}
     out[1]=ab_quant(ab_min(v-16,ab_max(8,int(v*w1/total))))
     out[2]=ab_quant(ab_min(v-out[1]-8,ab_max(8,int(v*w2/total))))
     out[3]=ab_quant(v-out[1]-out[2])
@@ -378,7 +583,8 @@ tc_app_available() {
     classes=$(tc_dump_dev class "$dev") || return 1
     tc_budget_shared "$dev" "$classes" || rc=$?
     case "$rc" in 0) ;; 1) shared=0 ;; *) return 1 ;; esac
-    printf '%s\n' "$classes" | awk -v p="1:$cid" -v shared="$shared" "$TC_RATE_AWK$TC_APP_BUDGET_AWK"'
+    printf '%s\n' "$classes" | awk -v aq_one="${AQ_ONE:-50}" -v aq_two="${AQ_TWO:-35}" \
+        -v p="1:$cid" -v shared="$shared" "$TC_RATE_AWK$TC_APP_BUDGET_AWK"'
         $1=="class" && $2=="htb" && $4=="parent" {
             if($3==p && $5=="1:1"){ ab_read(); nr++; r=ab_b(ar); c=ab_b(ac); ceil=ac }
             if($5==p && $3~/^1:90(0[1-9a-f]|[1-3][0-9a-f])$/){

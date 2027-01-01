@@ -123,7 +123,7 @@ func TestListing620ReassignmentNeedsUniqueEvidence(t *testing.T) {
 			if tc.ambiguous {
 				clients[c] = map[string]any{"client_mac": c, "client_ip": oldIP, "last_seen": now}
 			}
-			got := mergeDpiStateFallbackDevices(rows, map[string]any{"clients": clients}, now)
+			got := mergeDpiStateFallbackDevices(rows, map[string]any{"clients": clients}, now, nil)
 			if got[a].(map[string]any)["ip"] != oldIP || row["last_seen"] != float64(now-1) {
 				t.Fatalf("unexpected address change or source mutation %+v %v", got, row)
 			}

@@ -28,10 +28,12 @@ import (
 // rateSample — RateLoop 私有的"上一帧"快照: 字节计数器变化时才前移, ts 记录
 // 上次读到变化的时刻。跨过看门狗刷新间隔时保留原样本。
 type rateSample struct {
+	binding   string
+	parts     counterParts
 	rxBytes   int64
 	txBytes   int64
 	ts        time.Time // 单调时钟, 上次字节有变化的时刻(防 NTP 回拨冻速率)
-	published time.Time // 观察到字节变化的那份设备表的文件时间
+	published time.Time // 字节变化时的设备表时间，重发计数使用原采样时间
 	iface, ip string    // 由看门狗当轮发布的热点接口和主 IPv4 地址
 }
 
@@ -85,8 +87,10 @@ type server struct {
 	// version; external writers (hotspotd/watchdog) never shared this lock
 	// anyway, so the old RLock never provided real read consistency — it only
 	// let one slow action (up to 60s: cleanup.sh) freeze every read endpoint.
+	rollbackAckMu   sync.Mutex // 串行核对与落盘，防止旧请求覆盖本进程已确认的新记录。
 	dpVerifyMu      sync.Mutex
 	actionMu        sync.Mutex
+	connUndo        connBlockChange // 由 connBlockMu 保护
 	hubInit         sync.Mutex
 	finalHub        atomic.Pointer[CoreHub]
 	rmacAsync       rmacAsyncRunner
@@ -154,7 +158,7 @@ func (s *server) checkWriteRate(w http.ResponseWriter, r *http.Request) bool {
 	return allowed
 }
 
-func (s *server) handler() http.Handler {
+func (s *server) routes() *http.ServeMux {
 	mux := http.NewServeMux()
 
 	// 静态页(/ = dashboard,走 authMiddleware 保护)
@@ -294,7 +298,11 @@ func (s *server) handler() http.Handler {
 	s.RegisterCoreHubRoutes(mux)
 	s.registerV6FeatureRoutes(mux)
 	s.registerV6ScreenshotPackRoutes(mux)
+	return mux
+}
 
+func (s *server) handler() http.Handler {
+	mux := s.routes()
 	// 中间件链: securityHeaders → accessLog → authMiddleware → mux
 	// securityHeaders 在最外层, auth 失败的 401 响应也带头。
 	// v5.22: webuiAccessGuard(白名单纵深防御, 防火墙之后的第二层)在鉴权之前,
@@ -556,11 +564,15 @@ func ruleSnapshotAvailable(root map[string]any) bool {
 // 在线与离线设备共享目标字段。方向由匹配当前代次和目标的执行收据决定，
 // 不再复制上次启动留下的成功标志，也不在高频读取路径执行任何外部命令。
 func mergeDeviceRule(hncDir, mac string, row, rule map[string]any, inactive bool) {
-	for _, k := range []string{"mark_id", "down_mbps", "up_mbps", "delay_ms", "jitter_ms", "loss_pct", "limit_enabled", "sqm_enabled", "whitelist", "app_qos", "apply_error"} {
+	for _, k := range []string{"mark_id", "down_mbps", "up_mbps", "delay_ms", "jitter_ms", "loss_pct", "limit_enabled", "sqm_enabled", "whitelist", "apply_error"} {
 		delete(row, k)
 		if v, ok := rule[k]; ok {
 			row[k] = v
 		}
+	}
+	delete(row, "app_qos")
+	if v, exists := rule["app_qos"]; exists {
+		row["app_qos"] = anyToRuleBool(v)
 	}
 	row["limit_pending_sync"] = anyToRuleBool(rule["limit_pending_sync"])
 	delete(row, "limit_target_up_mbps")
@@ -598,358 +610,104 @@ func displayedRuleTime(v any, now int64) int64 {
 }
 
 func (s *server) buildDevicesPayload() (int, map[string]interface{}) {
-	// v5.9.0: lock-free read path (was hotfix5's stateMu.RLock). Each JSON
-	// below is atomically published by its writer (tmp+rename), so this
-	// snapshot is per-file consistent without any lock; cross-file skew was
-	// always possible (hotspotd/watchdog write without httpd's lock) and is
-	// tolerated by the UI. Action writes stay serialized via s.actionMu, and
-	// a slow remote reader no longer queues behind a 30-60s shell action.
+	status, payload, _ := s.buildDevicesWithOwners()
+	return status, payload
+}
+
+func (s *server) buildDevicesWithOwners() (int, map[string]any, map[string]string) {
+	// 各文件由各自的写者原子发布。只读接口不等 actionMu，所有叠加只改响应副本。
 	devicesPath := filepath.Join(s.hncDir, "data", "devices.json")
-	rulesPath := filepath.Join(s.hncDir, "data", "rules.json")
-	namesPath := filepath.Join(s.hncDir, "data", "device_names.json")
-
 	now := time.Now()
-	nowUnix := now.Unix()
-	devicesMap, devicesReady, err := s.jsonCache.readDeviceListing(devicesPath, nowUnix)
-	if err != nil {
-		// hotfix5: devices.json can be temporarily missing while hotspotd starts or
-		// when the hotspot is off. Still return persistent rules/blacklist entries
-		// so the remote and on-device UI can show and clear configured state.
-		log.Printf("apiDevices: read devices.json failed, using empty device snapshot: %v", err)
-		devicesMap = map[string]interface{}{}
-	} else if devicesMap == nil {
-		log.Printf("apiDevices: devices.json root is not an object, using empty device snapshot")
-		devicesMap = map[string]interface{}{}
-	}
-
-	var cleanupRevision string
-	rulesRaw, _, rulesErr := s.jsonCache.readSnapshotVersion(rulesPath, false, &cleanupRevision)
-	rulesMap, _ := rulesRaw.(map[string]interface{})
-	rulesReady := rulesErr == nil && ruleSnapshotAvailable(rulesMap)
-	if rulesMap == nil {
-		rulesMap = map[string]interface{}{}
-	}
-
-	namesRaw, _ := s.jsonCache.read(namesPath)
-	namesMap, _ := namesRaw.(map[string]interface{})
-	if namesMap == nil {
-		namesMap = map[string]interface{}{}
-	}
-
-	// v5.7.0-rc5 (阶段5): per-client app identification. dpid already classifies
-	// client SNIs into apps and writes them under dpi_state.json "clients" keyed
-	// by client-key, each with client_mac + top_apps. Join them onto devices by
-	// MAC so the 设备 tab can show "what app is this device using".
-	dpiApps := s.dpiAppsByMAC()
-	// v5.13: dpid 被动设备识别(DHCP/mDNS/域名指纹) → 设备卡的系统/品牌/类型
-	dpiIdent := s.dpiIdentByMAC()
-	// v5.14: 「正在用」—— conntrack 实时速率按应用平滑后的结果
-	liveApps, liveCalls := s.liveAppsAndCallsByMAC()
-	// 同一采样窗口的流形态、前台和 VPN 推断，失效时仍保留设备与历史用量。
-	trafficTypes, fgViews, vpnVerdicts := s.currentUsageViews(time.Now())
-
-	deviceRules, _ := rulesMap["devices"].(map[string]interface{})
-	blacklist, _ := rulesMap["blacklist"].([]interface{})
-	blSet := make(map[string]bool)
-	for _, m := range blacklist {
-		if s, ok := m.(string); ok {
-			blSet[strings.ToLower(s)] = true
+	l := deviceListing{dir: s.hncDir, now: now.Unix()}
+	rows, ready, err := s.jsonCache.readDeviceListing(devicesPath, l.now)
+	if rows == nil {
+		if err != nil {
+			log.Printf("apiDevices: read devices.json failed, using empty device snapshot: %v", err)
+		} else {
+			log.Printf("apiDevices: devices.json root is not an object, using empty device snapshot")
 		}
+		rows = map[string]any{}
 	}
+
+	l.rules = s.readListingRules(false)
+	namesRaw, _ := s.jsonCache.read(filepath.Join(s.hncDir, "data", "device_names.json"))
+	l.names, _ = namesRaw.(map[string]any)
+	usage := deviceUsageView{dpiApps: s.dpiAppsByMAC()}
+	l.ident = s.dpiIdentByMAC()
+	usage.traffic, usage.foreground, usage.vpn = s.currentUsageViews(time.Now())
 
 	state := readLiveHotspotState(s.hncDir)
-	hsIface := s.hotspotIfaceFrom(state)
-	hsIP, hsIndex := ifaceIPv4AndIndex(hsIface)
+	iface := s.hotspotIfaceFrom(state)
+	ip, index := ifaceIPv4AndIndex(iface)
 	simLive := s.simActive()
-	explicitInactive := state.off != "" && !simLive
+	l.inactive = (state.invalid || state.off != "") && !simLive
 	simOn := s.simOn()
+	usage.rates = s.snapshotRates()
 
-	// 速率: 读后台 RateLoop 发布的快照 (只读, 不在请求里计算). 拷一份避免持锁遍历.
-	s.rateMu.Lock()
-	ratesSnap := make(map[string]rateOut, len(s.rates))
-	for k, v := range s.rates {
-		ratesSnap[k] = v
-	}
-	s.rateMu.Unlock()
-
-	// 只读叠加 SHM 活跃槽位(与 CoreHub /api/vector_sync 完全同源, 绝不写 data/devices.json 严守 m4_owner 唯一写者铁律),
-	// 再以 2s 冷却只读合并内核邻居表兜底。
+	// 先裁决同代 SHM 或 DPI 地址归属，再只读叠加内核邻居表。邻居表不参与应用归属。
 	var shmOnline map[string]bool
-	if !explicitInactive {
-		shmRes := s.readDpiShmSnapshotReadonly(now)
-		devicesMap, shmOnline = s.mergeLiveObservationsReadonly(devicesMap, shmRes, now)
+	var book deviceAddressBook
+	if !l.inactive {
+		rows, shmOnline, book = s.mergeLiveObservationsReadonly(rows, s.readDpiShmSnapshotReadonly(now), now, state)
 	}
-	devicesMap = s.mergeReadonlyNeighFallback(devicesPath, devicesMap, nowUnix)
-
-	// 残留的离线行与补行共用一次读取。在线热路径不读派生表。
-	var observations map[string]int64
-	loadedObservations := false
-	setOfflineTime := func(mac string, row, rule map[string]any) {
-		last := displayedRuleTime(row["last_seen"], nowUnix)
-		if rule != nil {
-			if !loadedObservations {
-				loadedObservations = true
-				if sample, err := ruleseen.Load(filepath.Join(s.hncDir, "data")); err == nil && sample.Written <= nowUnix {
-					observations = sample.Last
-				}
-			}
-			last = max(last, observations[mac])
-		}
-		if last != 0 {
-			row["last_seen_source"] = "observed"
-		} else if last = displayedRuleTime(rule["last_seen_persist"], nowUnix); last != 0 {
-			row["last_seen_source"] = "rule"
-		}
-		row["last_seen"] = last
+	var owners map[string]string
+	if book.portsChecked {
+		owners = liveAddressOwners(s.deviceIPsFromBook(book, now))
 	}
+	usage.liveApps, usage.liveCalls = s.liveAppsForOwners(owners)
+	usage.secondary = book.secondary
+	rows = s.mergeReadonlyNeighFallback(devicesPath, rows, l.now)
+	ipv6Only := book.ipv6OnlyClients(state.iface, l.now)
 
-	// 合并
-	out := make([]map[string]interface{}, 0, len(devicesMap))
-	seen := make(map[string]bool, len(devicesMap))
-	for mac, devRaw := range devicesMap {
-		dev, _ := devRaw.(map[string]interface{})
+	out := make([]map[string]any, 0, len(rows))
+	seen := make(map[string]bool, len(rows))
+	for mac, raw := range rows {
+		key, dev := listedDevice(mac, raw, simOn)
 		if dev == nil {
 			continue
 		}
-		macKey := strings.ToLower(strings.TrimSpace(mac))
-		if !simOn && (strings.HasPrefix(macKey, simMACPrefix) || dev["sim"] == true) {
-			continue
-		}
-		seen[macKey] = true
-		merged := map[string]interface{}{
-			"mac": mac,
-		}
-		// 实时推断须由本轮采集提供，旧设备文件不能恢复已经撤下的标签。
+		seen[key] = true
+		row := map[string]any{"mac": mac}
 		for k, v := range dev {
 			switch k {
-			case "live_apps", "live_call", "dpi_apps", "fg":
+			case "live_apps", "live_call", "dpi_apps", "fg", "counter_gap", "last_seen_source":
 				continue
 			}
-			merged[k] = v
+			row[k] = v
 		}
-		// v5.30 T1b: 存量 devices.json 里的 "null" 之类垃圾名当作没有名字
-		// (下面还能退到 dpid 抓到的名字 / 厂商 / MAC); 手动命名不动。
-		dropJunkHostname(merged)
-		// 规则与执行状态只由规则表和本代内核读回记录提供。
-		rule := dpLookupCaseInsensitiveObj(deviceRules, macKey)
-		mergeDeviceRule(s.hncDir, macKey, merged, rule, explicitInactive)
-		// v5.13: 设备识别结果; hotspotd 没拿到主机名时用 dpid 抓到的(DHCP/mDNS)
-		if id := dpiIdent[macKey]; id != nil {
-			merged["ident"] = id
-			if hn := asString(id["hostname"]); hn != "" && asString(merged["hostname"]) == "" {
-				merged["hostname"] = hn
-				merged["hostname_src"] = asString(id["hostname_src"])
+		online := !l.inactive && isDeviceEntryOnline(row, strings.TrimSpace(asString(row["ip"])), l.now, shmOnline[key])
+		row["online"] = online
+		l.merge(key, row, dpLookupCaseInsensitiveObj(l.rules.devices, key), true)
+		if online && ready {
+			if gap := ipv6Only.counterGap(key, row); gap != "" {
+				row["counter_gap"] = gap
 			}
 		}
-		// manual name 覆盖(最高优先级). hotfix5: tolerate case differences
-		// between hotspotd's devices.json key and rules/names JSON keys.
-		nmRaw, ok := namesMap[mac]
-		if !ok {
-			nmRaw = namesMap[macKey]
-		}
-		if nm, ok := nmRaw.(string); ok && nm != "" {
-			merged["hostname"] = nm
-			merged["hostname_src"] = "manual"
-		}
-		// 黑名单状态
-		if blSet[macKey] {
-			merged["status"] = "blocked"
-		} else if rulesReady {
-			merged["status"] = "allowed"
-		} else {
-			merged["status"] = "unknown"
-		}
-		// online 判断(与 CoreHub /api/vector_sync 完全同源: isDeviceEntryOnline)
-		devIP := strings.TrimSpace(asString(merged["ip"]))
-		online := !explicitInactive && isDeviceEntryOnline(merged, devIP, nowUnix, shmOnline[macKey])
-		merged["online"] = online
-		delete(merged, "last_seen_source")
-		if !online {
-			setOfflineTime(macKey, merged, rule)
-		}
-
-		// v5.7.0-rc5: attach per-device identified apps (by MAC) from dpid.
-		if apps := dpiApps[macKey]; len(apps) > 0 {
-			merged["dpi_apps"] = apps
-		}
-		if la := liveApps[macKey]; online && len(la) > 0 {
-			merged["live_apps"] = la
-		}
-		if lc := liveCalls[macKey]; online && lc != nil {
-			merged["live_call"] = lc
-		}
-		if fv, ok := fgViews[macKey]; online && ok {
-			merged["fg"] = fv
-		}
-		if v, ok := vpnVerdicts[macKey]; online && ok {
-			merged["vpn"] = v
-		} else {
-			merged["vpn"] = vpnVerdict{Level: "none", WindowSec: int(identVPNWindow / time.Second)}
-		}
-		if tt, ok := trafficTypes[macKey]; online && ok {
-			merged["traffic_type"] = tt
-		} else {
-			merged["traffic_type"] = trafficType{Type: ttUnknown, Label: trafficTypeLabels[ttUnknown]}
-		}
-
-		// 设备可能在两次采样之间离线。仅清除瞬时速率，历史累计仍要入账。
-		var r rateOut
-		if online {
-			r = ratesSnap[macKey]
-		}
-		merged["rx_bps"] = r.rxBps
-		merged["tx_bps"] = r.txBps
-
-		out = append(out, merged)
+		usage.annotate(key, row, online)
+		out = append(out, row)
 	}
 
-	// UI sync hotfix: devices.json only contains currently discovered clients.
-	// A device with persistent rules/blacklist can disappear from devices.json after
-	// disconnect, making the remote UI look out of sync with rules.json. Append
-	// rule-only / blacklist-only entries as offline rows so the UI still shows the
-	// configured state and can clear it.
-	appendRuleOnly := func(mac string, rule map[string]interface{}) {
-		mac = strings.ToLower(strings.TrimSpace(mac))
-		if mac == "" || seen[mac] {
-			return
-		}
-		seen[mac] = true
-		merged := map[string]interface{}{
-			"mac":    mac,
-			"ip":     "-",
-			"online": false,
-			"rx_bps": int64(0),
-			"tx_bps": int64(0),
-		}
-		if ip, ok := rule["ip"]; ok {
-			merged["ip"] = ip
-		}
-		// 仅有备注或黑名单的离线行也要提供明确的空规则，供清除模板读回。
-		mergeDeviceRule(s.hncDir, mac, merged, rule, explicitInactive)
-		setOfflineTime(mac, merged, rule)
-		nmRaw, ok := namesMap[mac]
-		if !ok {
-			nmRaw = namesMap[strings.ToUpper(mac)]
-		}
-		if nm, ok := nmRaw.(string); ok && nm != "" {
-			merged["hostname"] = nm
-			merged["hostname_src"] = "manual"
-		}
-		if id := dpiIdent[mac]; id != nil {
-			merged["ident"] = id
-			if _, named := merged["hostname"]; !named {
-				if hn := asString(id["hostname"]); hn != "" {
-					merged["hostname"] = hn
-					merged["hostname_src"] = asString(id["hostname_src"])
-				}
-			}
-		}
-		if blSet[mac] {
-			merged["status"] = "blocked"
-		} else {
-			merged["status"] = "allowed"
-		}
-		out = append(out, merged)
+	out, controlsAvailable, controlsPending := s.appendConfiguredDevices(out, seen, &l, now)
+	onlineCount := s.finalizeDeviceListing(out, &l)
+	active := simLive || state.active(iface, ip, onlineCount)
+	if !active {
+		index = 0
 	}
-	if deviceRules != nil {
-		for mac, ruleRaw := range deviceRules {
-			rule, _ := ruleRaw.(map[string]interface{})
-			appendRuleOnly(mac, rule)
-		}
-	}
-	for mac := range blSet {
-		appendRuleOnly(mac, nil)
-	}
-	// v5.9.1: 手动命名过、但没有任何限速/黑名单规则的设备,断开 90s 后被
-	// hotspotd 从 devices.json 剔除 → 既无真行也无虚行 → 从 /api/devices
-	// 彻底消失,UI 只能回落 MAC 兜底(用户报告的"改的名字没了")。names.json
-	// 里有条目本身就是"用户关心这台设备"的证据,同样值得一行离线记录。
-	for mac := range namesMap {
-		appendRuleOnly(mac, nil)
-	}
-	// 配额、时段和应用控制独立持久化，尚未触发时可能没有普通规则。
-	for _, mac := range s.limitCtl.policyDeviceMACs() {
-		appendRuleOnly(mac, nil)
-	}
-	ctl, controlsAvailable, controlsPending := s.appControlsView(now)
-	for mac := range ctl {
-		if !limitSkipMAC(mac) {
-			appendRuleOnly(mac, nil)
-		}
-	}
-	// 模拟设备仅由模拟环境加入。关闭后保留其配置，不再生成离线占位行。
-	out = s.simAppendDevices(out, seen)
-	if len(ctl) > 0 {
-		for _, d := range out {
-			if c := ctl[strings.ToLower(asString(d["mac"]))]; c != nil {
-				d["app_time_limits"] = c["app_time_limits"]
-				d["category_blocks"] = c["category_blocks"]
-				d["app_controls_available"], d["app_controls_sync_pending"] = controlsAvailable, controlsPending
-			}
-		}
-	}
-
-	// 按 ip 排序稳定前端显示 · rc3 N-9: 数值序 (避免 .10 < .2 字符串序)
-	ipSortKey := func(s string) [4]int {
-		var k [4]int
-		parts := strings.Split(s, ".")
-		if len(parts) == 4 {
-			for i := 0; i < 4; i++ {
-				n, _ := strconv.Atoi(parts[i])
-				k[i] = n
-			}
-		}
-		return k
-	}
-	sort.Slice(out, func(i, j int) bool {
-		ki, kj := ipSortKey(asString(out[i]["ip"])), ipSortKey(asString(out[j]["ip"]))
-		for x := 0; x < 4; x++ {
-			if ki[x] != kj[x] {
-				return ki[x] < kj[x]
-			}
-		}
-		return false
-	})
-
-	s.limitCtl.annotateDevices(out, rulesReady)
-	for _, row := range out {
-		if eff, ok := row["effective"].(map[string]any); ok {
-			if err := asString(eff["apply_error"]); err != "" {
-				row["apply_error"] = err
-			}
-		}
-	}
-	s.annotateMacMerge(out, namesMap) // v5.21: randomized_mac / merge_suggestion / merged_into
-	entries := make(map[string]bool, len(deviceRules))
-	for mac := range deviceRules {
-		entries[strings.ToLower(mac)] = true
-	}
-	onlineCount := 0
-	for _, d := range out {
-		d["cleanup_has_entry"] = entries[strings.ToLower(asString(d["mac"]))]
-		if b, _ := d["online"].(bool); b {
-			onlineCount++
-		}
-	}
-	hsActive := simLive || state.active(hsIface, hsIP, onlineCount)
-	if !hsActive {
-		hsIndex = 0
-	}
-	return http.StatusOK, map[string]interface{}{
+	return http.StatusOK, map[string]any{
 		"devices":                   out,
-		"cleanup_revision":          cleanupRevision,
-		"rules_available":           rulesReady,
+		"cleanup_revision":          l.rules.revision,
+		"rules_available":           l.rules.ready,
 		"app_controls_available":    controlsAvailable,
 		"app_controls_sync_pending": controlsPending,
-		"devices_available":         devicesReady,
-		"hotspot_active":            hsActive,
+		"devices_available":         ready,
+		"hotspot_active":            active,
 		"hotspot_state_available":   state.available(),
-		"hotspot_iface":             hsIface,
-		"hotspot_ip":                hsIP,
-		"hotspot_ifindex":           hsIndex,
-		"whitelist_mode":            rulesMap["whitelist_mode"],
-		"remote_enabled":            rulesMap["remote_enabled"],
-	}
+		"hotspot_iface":             iface,
+		"hotspot_ip":                ip,
+		"hotspot_ifindex":           index,
+		"whitelist_mode":            l.rules.root["whitelist_mode"],
+		"remote_enabled":            l.rules.root["remote_enabled"],
+	}, owners
 }
 
 // 看门狗五秒内可复用上次计数。跨过一个刷新间隔不掉零，连续十秒无增长归零。
@@ -990,10 +748,9 @@ func (s *server) sampleRatesOnce() {
 		return
 	}
 	// 前台两秒一次读取，文件迟于一次轮询太久、时间超前时，不用其时间做差。
-	var published time.Time
-	if age := now.Sub(info.ModTime()); age >= 0 && age <= 2500*time.Millisecond {
-		published = info.ModTime()
-	}
+	fileTime := info.ModTime()
+	age := now.Sub(fileTime)
+	fresh := age >= 0 && age <= 2500*time.Millisecond
 	next := make(map[string]rateSample, len(devices))
 	rates := make(map[string]rateOut, len(devices))
 	for mac, row := range devices {
@@ -1002,22 +759,29 @@ func (s *server) sampleRatesOnce() {
 		rx, rxOK := toInt64(dev["rx_bytes"])
 		tx, txOK := toInt64(dev["tx_bytes"])
 		prev, seen := s.lastSamples[key]
-		if !rxOK || !txOK || rx < 0 || tx < 0 {
+		parts, partsOK := readCounterParts(dev, rx, tx)
+		stamp, stampOK := counterSampleTime(dev, fileTime, now)
+		if !rxOK || !txOK || rx < 0 || tx < 0 || !partsOK || !stampOK {
 			if seen {
 				next[key], rates[key] = prev, previousRate(key, prev)
 			}
 			continue
 		}
-		sample := rateSample{rxBytes: rx, txBytes: tx, ts: now, published: published,
+		// 仅信任同一五秒采样间隔内的重发，过期或校时仍走单调时钟。
+		var published time.Time
+		if delay := fileTime.Sub(stamp); fresh && delay >= 0 && delay <= 5*time.Second {
+			published = stamp
+		}
+		sample := rateSample{binding: asString(dev["stats_binding"]), parts: parts, rxBytes: rx, txBytes: tx, ts: now, published: published,
 			iface: asString(dev["iface"]), ip: asString(dev["ip"])}
 		next[key], rates[key] = sample, rateOut{}
 		// HNC_STATS 的 IPv4 计数按地址累计，IPv6 再按 MAC 归到该地址。
 		// 已确认换口或换地址时，两份混合累计不再可比，只重建实时速率基线。
-		if !seen || prev.iface != "" && sample.iface != "" && prev.iface != sample.iface ||
+		if !seen || prev.binding != sample.binding || prev.iface != "" && sample.iface != "" && prev.iface != sample.iface ||
 			prev.ip != "" && sample.ip != "" && prev.ip != sample.ip {
 			continue
 		}
-		if rx == prev.rxBytes && tx == prev.txBytes {
+		if rx == prev.rxBytes && tx == prev.txBytes && parts == prev.parts {
 			next[key], rates[key] = prev, previousRate(key, prev)
 			continue
 		}
@@ -1044,7 +808,8 @@ func (s *server) sampleRatesOnce() {
 			}
 			return int64(float64(delta) / elapsed.Seconds())
 		}
-		rates[key] = rateOut{rxBps: rate(rx - prev.rxBytes), txBps: rate(tx - prev.txBytes)}
+		drx, dtx, _ := parts.delta(prev.parts, rx-prev.rxBytes, tx-prev.txBytes)
+		rates[key] = rateOut{rxBps: rate(drx), txBps: rate(dtx)}
 	}
 	s.lastSamples, s.rates = next, rates
 }
@@ -1156,12 +921,13 @@ func (s *server) dpiAppsByMAC() map[string][]map[string]interface{} {
 // 聚合逻辑跟 WebUI v3.9.1 的 aggregateStats 等价,在后端算,前端只画图
 
 func (s *server) apiStats(w http.ResponseWriter, r *http.Request) {
-	rangeParam := r.URL.Query().Get("range")
+	query := r.URL.Query()
+	rangeParam := query.Get("range")
 	if rangeParam == "" {
 		rangeParam = "today"
 	}
-	macFilter := strings.ToLower(r.URL.Query().Get("mac"))
-	sourceParam := strings.ToLower(r.URL.Query().Get("source"))
+	macFilter := strings.ToLower(query.Get("mac"))
+	sourceParam := strings.ToLower(query.Get("source"))
 	// 只有一个统计源(iptables 采样)。v5.2 的 shadow、v5.10–v5.32 的 dpi(v5.33 删)
 	// 与空值一律按 legacy 处理(老客户端不报 400)。
 	if sourceParam == "" || sourceParam == "shadow" || sourceParam == "dpi" {
@@ -1181,26 +947,60 @@ func (s *server) apiStats(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	buckets, partial, err := readLegacyStats(r.Context(), s.hncDir, rangeParam, macFilter, time.Now())
+	// 附加窗口复用本次采集，不改变任何单窗的回包格式。旧后端会忽略 include。
+	include := query.Get("include")
+	if len(query["range"]) > 1 || len(query["mac"]) > 1 || len(query["source"]) > 1 || len(query["include"]) > 1 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "duplicate stats parameter"})
+		return
+	}
+	if include != "" && (rangeParam != "today" ||
+		include != "week" && include != "month" && include != "week,month" && include != "month,week") {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid include"})
+		return
+	}
+	// 先记录同时刻的模拟设备，避免大表扫描跨过午夜后再推进前一天的累计。
+	now, pending := clockReportAt(s.hncDir, time.Now())
+	views, _ := s.simViews(now)
+	snap, err := readLegacySnapshot(r.Context(), s.hncDir, macFilter, now, rangeParam != "today" || include != "")
 	if err != nil {
 		statsUnavailable(w)
 		return
 	}
-	buckets = s.simMergeStats(rangeParam, macFilter, buckets)
-	sampled := false
-	for _, b := range buckets {
-		if b.Sampled {
-			sampled = true
-			break
+	window := func(span string) (int, map[string]any) {
+		buckets, partial, err := snap.window(span)
+		if err != nil {
+			return http.StatusServiceUnavailable, statsUnavailableBody()
 		}
+		if err := simMergeStats(views, now, span, macFilter, buckets); err != nil {
+			return http.StatusServiceUnavailable, statsUnavailableBody()
+		}
+		sampled, unverified := false, false
+		for _, b := range buckets {
+			sampled = sampled || b.Sampled
+			unverified = unverified || b.counterUnverified
+		}
+		body := map[string]any{
+			"ok": true, "available": true, "data_status": statsDataStatus(partial, sampled),
+			"range": span, "mac": macFilter, "source": sourceParam, "buckets": buckets,
+			"window_end": now.Format(time.DateOnly),
+		}
+		if pending {
+			body["clock_pending"] = true
+		}
+		if unverified {
+			body[unverifiedCounter] = true
+		}
+		return http.StatusOK, body
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"ok": true, "available": true, "data_status": statsDataStatus(partial, sampled),
-		"range":   rangeParam,
-		"mac":     macFilter,
-		"source":  sourceParam,
-		"buckets": buckets,
-	})
+	status, body := window(rangeParam)
+	if include != "" {
+		included := make(map[string]any)
+		for span := range strings.SplitSeq(include, ",") {
+			_, included[span] = window(span)
+		}
+		body["included"] = included
+	}
+	writeJSON(w, status, body)
 }
 
 // ═══ API: templates(只读) ══════════════════════════════════════
@@ -1295,26 +1095,8 @@ func validStatsSource(source string) bool {
 	return false
 }
 
-// validMAC 严格匹配 xx:xx:xx:xx:xx:xx 小写
-// 注意: 这是只读 API 的校验,作用是防 query param 被拿来做路径穿越
-// 虽然我们不会把 mac 拼到 shell,但保持风格统一和防御性
-func validMAC(m string) bool {
-	if len(m) != 17 {
-		return false
-	}
-	for i, c := range m {
-		if i%3 == 2 {
-			if c != ':' {
-				return false
-			}
-			continue
-		}
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
-			return false
-		}
-	}
-	return true
-}
+// 只校验持久化格式，严格要求小写十六进制和冒号分隔，不转换用户输入。
+func validMAC(mac string) bool { return ruleseen.ValidMAC(mac) }
 
 func twoDigit(n int) string {
 	if n < 10 {
@@ -1492,19 +1274,21 @@ func (s *server) pruneLoop(stop <-chan struct{}) {
 
 const runBinUnlimitedMaxBytes = 512 * 1024
 
-// runBinUnlimited 与 runBin 具有相同的 argv/env/超时防护, 但输出上限放宽至 512KB,
+// runBinUnlimited 与 runBin 具有相同的 argv/env/超时防护，普通面板上限 512 KiB，规则导出与其上传上限一致。
 // 专供 json_health_panel.sh 与 dpi_rules_import.sh --export 等大 JSON 只读输出使用。
 func runBinUnlimited(hncDir, script string, args ...string) (int, string) {
+	maxBytes := runBinUnlimitedMaxBytes
 	timeoutSec := execTimeoutSec
 	switch script {
 	case "dpi_rules_import.sh":
+		maxBytes = dpiRulesMaxJSONBytes + 1
 		timeoutSec = 30
 	case "json_health_panel.sh":
 		timeoutSec = 25
 	}
 	parent, done := httpCommands.acquire()
 	defer done()
-	return execHelper(parent, hncDir, script, args, true, timeoutSec, runBinUnlimitedMaxBytes)
+	return execHelper(parent, hncDir, script, args, true, timeoutSec, maxBytes)
 }
 
 // apiJSONHealth v5.36.0: 为远程浏览器访问 /json-health.html 提供只读 HTTP 诊断摘要
@@ -1515,50 +1299,55 @@ func (s *server) apiJSONHealth(w http.ResponseWriter, r *http.Request) {
 	}
 	rc, out := runBinUnlimited(s.hncDir, "json_health_panel.sh")
 	trimmed := strings.TrimSpace(out)
-	if idx := strings.Index(trimmed, "{"); idx >= 0 {
-		var payload map[string]interface{}
-		if json.Unmarshal([]byte(trimmed[idx:]), &payload) == nil {
-			writeJSON(w, http.StatusOK, payload)
-			return
+	var payload map[string]any
+	if idx := strings.Index(trimmed, "{"); rc != 0 || idx < 0 || json.Unmarshal([]byte(trimmed[idx:]), &payload) != nil || payload["ok"] != true {
+		_, hasTC := os.Stat(filepath.Join(s.hncDir, "run", "tc_state.json"))
+		_, hasCap := os.Stat(filepath.Join(s.hncDir, "run", "capabilities.json"))
+		payload = map[string]any{
+			"ok":                  true,
+			"timestamp":           time.Now().Unix(),
+			"overall":             "warn",
+			"json_doctor_rc":      strconv.Itoa(rc),
+			"json_doctor_message": "健康面板脚本不可用，仅核对核心文件和滚动备份。" + trimmed,
+			"has_tc_state":        hasTC == nil,
+			"has_capabilities":    hasCap == nil,
+		}
+		backups, err := quickBackupEntries(filepath.Join(s.hncDir, "data", ".json_backups"))
+		latest := ""
+		var last time.Time
+		for _, e := range backups {
+			var info os.FileInfo
+			info, err = e.Info()
+			if err != nil {
+				break
+			}
+			if latest == "" || info.ModTime().After(last) {
+				latest, last = e.Name(), info.ModTime()
+			}
+		}
+		if err != nil && !(len(backups) == 0 && os.IsNotExist(err)) {
+			payload["backup_count"], payload["latest_backup"] = nil, "无法读取备份目录"
+		} else {
+			payload["backup_count"], payload["latest_backup"] = len(backups), latest
 		}
 	}
 	files := map[string]string{}
-	overall := "ok"
 	for _, name := range []string{"rules.json", "device_names.json", "templates.json", "remote_tokens.json", "devices.json"} {
 		file := filepath.Join(s.hncDir, "data", name)
 		b, err := readStatusFile(file, statusJSONLimit(file))
-		if err != nil && !os.IsNotExist(err) {
-			files[name] = "bad"
-			overall = "fail"
-			continue
-		}
-		if err != nil {
+		switch {
+		case os.IsNotExist(err):
 			files[name] = "missing"
-			if name == "rules.json" {
-				overall = "warn"
+			if name == "rules.json" && payload["overall"] == "ok" {
+				payload["overall"] = "warn"
 			}
-			continue
-		}
-		var tmp interface{}
-		if json.Unmarshal(b, &tmp) == nil {
-			files[name] = "ok"
-		} else {
+		case err != nil || !quickJSONReadable(name, b):
 			files[name] = "bad"
-			overall = "fail"
+			payload["overall"] = "fail"
+		default:
+			files[name] = "ok"
 		}
 	}
-	_, hasTC := os.Stat(filepath.Join(s.hncDir, "run", "tc_state.json"))
-	_, hasCap := os.Stat(filepath.Join(s.hncDir, "run", "capabilities.json"))
-	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"ok":                  true,
-		"timestamp":           time.Now().Unix(),
-		"overall":             overall,
-		"json_doctor_rc":      strconv.Itoa(rc),
-		"json_doctor_message": trimmed,
-		"files":               files,
-		"backup_count":        0,
-		"latest_backup":       "",
-		"has_tc_state":        hasTC == nil,
-		"has_capabilities":    hasCap == nil,
-	})
+	payload["files"] = files
+	writeJSON(w, http.StatusOK, payload)
 }

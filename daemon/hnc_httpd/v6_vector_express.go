@@ -17,25 +17,13 @@ import (
 	"math"
 	"net"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 )
-
-type v6EngineLoopMode int32
-
-const (
-	v6EngineModeSleeping     v6EngineLoopMode = 0 // HotspotOff 或 NoClients 无待释放限速: 0 唤醒停表
-	v6EngineModeReleaseTimer v6EngineLoopMode = 1 // NoClients 挂一次性到期 Timer 等待解限后转休眠
-	v6EngineModeActive       v6EngineLoopMode = 2 // 活跃周期巡检 (含手机熄屏有客户端 lvlBackground)
-)
-
-// isV6EngineActive 判定三大 v6 引擎是否应保持原周期巡检（手机熄屏揣兜开热点有客户端 lvlBackground 严禁停表）。
-func isV6EngineActive(act Activity, simOn bool) bool {
-	return !act.Known || simOn || (act.HotspotActive && (act.ClientsOnline > 0 || act.WebUIActive))
-}
 
 const (
 	expressStateIdle     = "idle_fullspeed"
@@ -123,10 +111,8 @@ type vectorExpressEngine struct {
 
 	// 非 64 位原子字段、通道、锁与钩子严格放在全部 64 位原子字段之后
 	loopMode atomic.Int32
-	wakeOnce sync.Once
-	wakeCh   chan struct{}
+	v6EngineSignals
 
-	srv            *server
 	mu             sync.Mutex
 	cfg            VectorExpressConfig
 	state          string
@@ -161,21 +147,18 @@ type vectorExpressEngine struct {
 	fallbackCmdFn      func(hncDir, script string, args ...string) (int, string)
 	pollInterval       time.Duration
 	holdDurOverride    time.Duration
-	activityHook       func() (<-chan struct{}, Activity)
-	simActiveHook      func() bool
 	signalHook         func(now time.Time) []VectorExpressDeviceSignal
 }
 
 func newVectorExpressEngine(s *server) *vectorExpressEngine {
 	eng := &vectorExpressEngine{
-		wakeCh:   make(chan struct{}, 1),
 		dpStatus: "idle", dpMode: "off",
-		srv:           s,
-		cfg:           defaultVectorExpressConfig(),
-		state:         expressStateIdle,
-		escortedMACs:  []string{},
-		escortReasons: make(map[string]string),
-		p2pExcluded:   []string{},
+		v6EngineSignals: v6EngineSignals{srv: s},
+		cfg:             defaultVectorExpressConfig(),
+		state:           expressStateIdle,
+		escortedMACs:    []string{},
+		escortReasons:   make(map[string]string),
+		p2pExcluded:     []string{},
 		lastApplied: VectorExpressDataplaneSpec{
 			Active:          false,
 			ClassID:         expressClassID,
@@ -443,6 +426,17 @@ func (e *vectorExpressEngine) Step(now time.Time, signals []VectorExpressDeviceS
 	}
 	sort.Strings(escorted)
 
+	// 冷却只延续仍有依据的旧选择。主动移出手选名单要立即生效；
+	// 同一台仍命中实时信号时，已在上面改由自动识别选中。
+	if len(escorted) == 0 {
+		e.escortedMACs = slices.DeleteFunc(e.escortedMACs, func(mac string) bool {
+			if e.escortReasons[mac] != "manual_forced" || forcedSet[mac] {
+				return false
+			}
+			delete(e.escortReasons, mac)
+			return true
+		})
+	}
 	holdDur := e.effectiveHoldDuration(cfg)
 	if len(escorted) > 0 {
 		if e.state == expressStateIdle {
@@ -453,7 +447,7 @@ func (e *vectorExpressEngine) Step(now time.Time, signals []VectorExpressDeviceS
 		e.escortedMACs = escorted
 		e.escortReasons = escortMap
 		e.activeFlag.Store(1)
-	} else if (e.state == expressStateActive || e.state == expressStateCooldown) &&
+	} else if len(e.escortedMACs) > 0 && (e.state == expressStateActive || e.state == expressStateCooldown) &&
 		!e.lastRealtimeAt.IsZero() && now.Sub(e.lastRealtimeAt) < holdDur {
 		// 对局/会议刚结束: 保持 60s 缓冲期防止选英雄/换局间隙频繁切队列
 		e.state = expressStateCooldown
@@ -513,27 +507,10 @@ func (e *vectorExpressEngine) effectiveHoldDuration(cfg VectorExpressConfig) tim
 	return time.Duration(cfg.HoldAfterEndSec) * time.Second
 }
 
-func (e *vectorExpressEngine) ensureWakeCh() chan struct{} {
-	if e == nil {
-		return nil
-	}
-	e.wakeOnce.Do(func() {
-		if e.wakeCh == nil {
-			e.wakeCh = make(chan struct{}, 1)
-		}
-	})
-	return e.wakeCh
-}
-
 // Wake 非阻塞唤醒护航协程（配置修改或外部事件触发时即时重算）。
 func (e *vectorExpressEngine) Wake() {
-	ch := e.ensureWakeCh()
-	if ch == nil {
-		return
-	}
-	select {
-	case ch <- struct{}{}:
-	default:
+	if e != nil {
+		e.wake()
 	}
 }
 
@@ -613,39 +590,37 @@ func readStaticShaperDiskBps(hncDir string) (downBps, upBps int64) {
 	return extractStaticShaperFromRulesMap(m)
 }
 
-func resolveConfiguredUpShaperKbpsWithServer(srv *server, hncDir string, actorUpKbps int) int {
+// 服务内由仲裁器合并温控、人工和自适应控制。只有离线恢复和不持有
+// server 的队列操作才读取旧版文件。未设上限的方向保留 0。
+func expressRootRates(srv *server, hncDir string, actorDown, actorUp int) (int, int) {
 	if srv != nil {
-		if _, arbUp := srv.shaperArbiter().EffectiveRateKbps(); arbUp > 0 {
-			return arbUp
-		}
+		return srv.shaperArbiter().EffectiveRateKbps()
 	}
-	if actorUpKbps > 0 {
+	if hncDir == "" || actorDown > 0 && actorUp > 0 {
+		return actorDown, actorUp
+	}
+	diskDown, diskUp := readAutorateDiskCurMbps(hncDir)
+	staticDown, staticUp := readStaticShaperDiskBps(hncDir)
+	rate := func(actor int, auto float64, static int64) int {
+		if actor > 0 {
+			return actor
+		}
+		dynamic := int(math.Round(auto * 1000))
+		fixed := int(static * 8 / 1000)
+		if fixed > 0 && (dynamic <= 0 || fixed < dynamic) {
+			return fixed
+		}
+		return dynamic
+	}
+	return rate(actorDown, diskDown, staticDown), rate(actorUp, diskUp, staticUp)
+}
+
+func resolveConfiguredUpShaperKbpsWithServer(srv *server, hncDir string, actorUpKbps int) int {
+	if srv == nil && actorUpKbps > 0 {
 		return actorUpKbps
 	}
-	if hncDir == "" && srv != nil {
-		hncDir = srv.hncDir
-	}
-	_, diskUpMbps := readAutorateDiskCurMbps(hncDir)
-	if srv != nil && srv.autorate != nil {
-		ar := srv.autorate.Snapshot()
-		if ar.Enabled && ar.CurUpMbps > 0 && (diskUpMbps <= 0 || (ar.State != "sleeping" && ar.State != "disabled")) {
-			return int(math.Round(ar.CurUpMbps * 1000.0))
-		}
-	}
-	if diskUpMbps > 0 {
-		return int(math.Round(diskUpMbps * 1000.0))
-	}
-	var upBps int64
-	if srv != nil && srv.jsonCache != nil {
-		_, upBps = srv.readStaticGlobalShaperBps()
-	}
-	if upBps <= 0 && hncDir != "" {
-		_, upBps = readStaticShaperDiskBps(hncDir)
-	}
-	if upBps > 0 {
-		return int((upBps * 8) / 1000)
-	}
-	return 0
+	_, up := expressRootRates(srv, hncDir, 0, actorUpKbps)
+	return up
 }
 
 func expressBackgroundKbps(rootKbps, pct int) int {
@@ -666,39 +641,7 @@ func (e *vectorExpressEngine) computeBgCeilKbps(ceilPct int) int {
 	if ceilPct <= 0 || ceilPct >= 100 {
 		return 0
 	}
-	hncDir := ""
-	if e.srv != nil {
-		hncDir = e.srv.hncDir
-	}
-	rootKbps := 0
-	if e.srv != nil {
-		if arbDown, _ := e.srv.shaperArbiter().EffectiveRateKbps(); arbDown > 0 {
-			rootKbps = arbDown
-		}
-	}
-	if rootKbps <= 0 {
-		diskDownMbps, _ := readAutorateDiskCurMbps(hncDir)
-		if e.srv != nil && e.srv.autorate != nil {
-			if ar := e.srv.autorate.Snapshot(); ar.Enabled && ar.CurDownMbps > 0 && (diskDownMbps <= 0 || (ar.State != "sleeping" && ar.State != "disabled")) {
-				rootKbps = int(math.Round(ar.CurDownMbps * 1000.0))
-			}
-		}
-		if rootKbps <= 0 && diskDownMbps > 0 {
-			rootKbps = int(math.Round(diskDownMbps * 1000.0))
-		}
-	}
-	if rootKbps <= 0 {
-		var downBps int64
-		if e.srv != nil && e.srv.jsonCache != nil {
-			downBps, _ = e.srv.readStaticGlobalShaperBps()
-		}
-		if downBps <= 0 && hncDir != "" {
-			downBps, _ = readStaticShaperDiskBps(hncDir)
-		}
-		if downBps > 0 {
-			rootKbps = int((downBps * 8) / 1000)
-		}
-	}
+	rootKbps, _ := expressRootRates(e.srv, "", 0, 0)
 	if rootKbps <= 0 {
 		rootKbps = dpDefaultRootRateKbp
 	}
@@ -1183,28 +1126,6 @@ func (e *vectorExpressEngine) summary() map[string]any {
 	}
 }
 
-func (e *vectorExpressEngine) readActivity() (<-chan struct{}, Activity, bool) {
-	if e.activityHook != nil {
-		ch, act := e.activityHook()
-		sim := false
-		if e.simActiveHook != nil {
-			sim = e.simActiveHook()
-		} else if e.srv != nil && e.srv.hncDir != "" {
-			sim = e.srv.simActive()
-		}
-		return ch, act, sim
-	}
-	ch := activityChanged()
-	act := activityNow()
-	sim := false
-	if e.simActiveHook != nil {
-		sim = e.simActiveHook()
-	} else if e.srv != nil && e.srv.hncDir != "" {
-		sim = e.srv.simActive()
-	}
-	return ch, act, sim
-}
-
 func (e *vectorExpressEngine) evalNoClientsRelease(now time.Time, syncedOnce *bool) (time.Duration, bool) {
 	if syncedOnce != nil && *syncedOnce {
 		// 自动重试耗尽后，下一次真实活动变化仍允许到期的归还继续。
@@ -1246,51 +1167,9 @@ func (e *vectorExpressEngine) runLoop(stop <-chan struct{}) {
 	}
 	wakeCh := e.ensureWakeCh()
 
-	var (
-		tk              *time.Ticker
-		tkCh            <-chan time.Time
-		relTimer        *time.Timer
-		relTimerCh      <-chan time.Time
-		wasActive       bool
-		resetDone       bool
-		noClientsSynced bool
-	)
-	stopTicker := func() {
-		if tk != nil {
-			tk.Stop()
-			tk = nil
-			tkCh = nil
-		}
-	}
-	ensureTicker := func(d time.Duration) {
-		if tk == nil {
-			tk = time.NewTicker(d)
-			tkCh = tk.C
-		}
-	}
-	stopRelTimer := func() {
-		if relTimer != nil {
-			if !relTimer.Stop() {
-				select {
-				case <-relTimer.C:
-				default:
-				}
-			}
-			relTimer = nil
-			relTimerCh = nil
-		}
-	}
-	armRelTimer := func(d time.Duration) {
-		stopRelTimer()
-		if d <= 0 {
-			d = time.Millisecond
-		}
-		relTimer = time.NewTimer(d)
-		relTimerCh = relTimer.C
-	}
+	var timers v6PatrolTimers
 	defer func() {
-		stopTicker()
-		stopRelTimer()
+		timers.stop()
 		e.loopMode.Store(int32(v6EngineModeSleeping))
 	}()
 
@@ -1298,52 +1177,39 @@ func (e *vectorExpressEngine) runLoop(stop <-chan struct{}) {
 		e.Step(now, e.sampleSignals(now))
 	}
 
+	var resetDone, noClientsSynced bool
 	for {
-		select {
-		case <-stop:
+		if powerStopping(stop) {
 			return
-		default:
 		}
 		actCh, act, simOn := e.readActivity()
 		now := time.Now()
 
-		if isV6EngineActive(act, simOn) {
+		switch {
+		case isV6EngineActive(act, simOn):
 			resetDone = false
 			noClientsSynced = false
-			stopRelTimer()
-			if !wasActive {
+			timers.stopRelease()
+			if timers.ticker == nil {
 				patrolOnce(now)
-				wasActive = true
 			}
-			ensureTicker(e.effectivePollInterval())
-			e.loopMode.Store(int32(v6EngineModeActive))
-		} else if !act.HotspotActive {
-			wasActive = false
+			timers.ensureTicker(e.effectivePollInterval())
+		case !act.HotspotActive:
 			noClientsSynced = false
-			stopTicker()
-			stopRelTimer()
-			if !resetDone || e.activeFlag.Load() != 0 || e.needsHotspotOffCleanup() {
+			timers.stop()
+			if !resetDone || e.needsHotspotOffCleanup() {
 				e.resetForHotspotOff(now)
 				resetDone = true
 			}
 			if at, ok := e.releaseRetry(); ok {
-				armRelTimer(time.Until(at))
-				e.loopMode.Store(int32(v6EngineModeReleaseTimer))
-			} else {
-				e.loopMode.Store(int32(v6EngineModeSleeping))
+				timers.release = newV6Timer(time.Until(at))
 			}
-		} else {
-			wasActive = false
+		default:
 			resetDone = false
-			stopTicker()
-			if rem, pending := e.evalNoClientsRelease(now, &noClientsSynced); pending {
-				armRelTimer(rem)
-				e.loopMode.Store(int32(v6EngineModeReleaseTimer))
-			} else {
-				stopRelTimer()
-				e.loopMode.Store(int32(v6EngineModeSleeping))
-			}
+			timers.stopTicker()
+			timers.setRelease(e.evalNoClientsRelease(now, &noClientsSynced))
 		}
+		e.loopMode.Store(int32(timers.mode()))
 
 		select {
 		case <-stop:
@@ -1351,14 +1217,13 @@ func (e *vectorExpressEngine) runLoop(stop <-chan struct{}) {
 		case <-actCh:
 		case <-wakeCh:
 			noClientsSynced = false
-			if wasActive {
+			if timers.ticker != nil {
 				patrolOnce(time.Now())
 			}
-		case tickNow := <-tkCh:
+		case tickNow := <-timers.ticks():
 			patrolOnce(tickNow)
-		case <-relTimerCh:
-			relTimer = nil
-			relTimerCh = nil
+		case <-v6TimerChannel(timers.release):
+			timers.release = nil
 			// 先重读活动状态，避免关热点后的重试按旧信号激活。
 			noClientsSynced = false
 		}

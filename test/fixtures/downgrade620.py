@@ -2,7 +2,8 @@
 
 Linux 临时目录，两个参数均为对应 Go 源码构建的宿主助手。用未改动的
 6.2.0 快照和同步脚本复现通知清单冲突，其余 Android 程序使用占位文件。
-不启动服务、不执行网络操作。需要 Git 中可读取 6.2.0 和 alpha.3。
+不启动服务、不执行网络操作。需要 Git 中可读取 6.2.0、6.2.1 和 alpha.3。
+6.2.1 对照只运行原 Shell 脚本，HTTPD 使用不可执行占位。
 """
 from hashlib import sha256
 from pathlib import Path
@@ -14,6 +15,7 @@ import subprocess
 
 from upgrade620 import APP_MAC, HTTPD, MAC, STABLE620, package, put, read, snapshot, write
 
+STABLE621 = ("7c95d96f626a40f0cccc9aaf6a13021019e4e62d", "6020001", "v6.2.1")
 ALPHA = ("889920e33fa477695872153947e89736c09d2d01", "6029103", "v6.3.0-alpha.3")
 
 
@@ -21,7 +23,7 @@ def digest(path):
     return {p.relative_to(path): sha256(p.read_bytes()).hexdigest() for p in path.rglob("*") if p.is_file()}
 
 
-def scenario(tmp, current, stable, shell):
+def scenario(tmp, current, stable, shell, starting=ALPHA, notice="before"):
     home, new, old, shims = [tmp / name for name in ("home", "new", "stable", "shims")]
     data, run, proc, prev = [home / name for name in ("data", "run", "proc", ".prev")]
     for folder in (data, run, proc, new, old, shims):
@@ -53,21 +55,111 @@ def scenario(tmp, current, stable, shell):
         if not expect:
             assert result["state"] == "prepared_620" and result["paused"], result
 
-    assert package(home, None, ALPHA) == ALPHA[1]
+    assert package(home, None, starting) == starting[1]
     code = package(new, current)
-    assert package(old, stable, STABLE620) == "6020000"
-    write(data / "runtime_version", ALPHA[1] + "\n")
+    target = STABLE621 if starting == STABLE621 else STABLE620
+    assert package(old, stable if target == STABLE620 else None, target) == target[1]
+    write(data / "runtime_version", starting[1] + "\n")
     rules = {"auth_required": True, "remote_enabled": False, "devices": {
         MAC: {"down_mbps": 11.25, "up_mbps": 1.5, "mark_id": 3, "limit_enabled": True},
         APP_MAC: {"limit_enabled": False, "mark_id": 4}}}
     put(data / "rules.json", rules)
     put(data / "app_limits.json", {"version": 1, "items": [{"mac": APP_MAC, "app_id": "video", "down_mbps": 1.75}]})
-    put(data / "notifications.json", dict(enabled=True, mode="shell", unknown=True, anomaly=True, quota=True,
-                                          online=False, offline=False, network=True, security=True, quiet_start=23, quiet_end=7))
+    notifications = dict(enabled=True, mode="shell", unknown=True, anomaly=True, quota=True,
+                         online=False, offline=False, network=True, security=True, quiet_start=23, quiet_end=7)
+    if notice == "before":
+        put(data / "notifications.json", notifications)
     snap(new)
     sync(new)
     assert (data / "runtime_version").read_text().strip() == code
     cfg = prev / "data_cfg"
+    if starting != ALPHA:
+        if notice == "after":
+            put(data / "notifications.json", notifications)
+        original_notice = (data / "notifications.json").read_bytes() if notice != "none" else None
+        assert (cfg / "notifications.json").exists() == (notice == "before")
+        saved = digest(prev)
+        write(data / "hnc.paused", "paused\n")
+        (data / "rollback.observing").unlink()
+        if starting == STABLE620:
+            if notice == "before":
+                snap(old, expect=74)
+            prepare()
+            prepare()
+            if notice == "before":
+                # 交换后可在原版仍未刷入时撤销，归档保留而且撤销可以重复。
+                archived, = home.glob(".hnc-preserved-620.*")
+                assert digest(archived) == saved
+                manifest = archived / "data_cfg/manifest.sha256"
+                original = manifest.read_text()
+                write(manifest, "0" * 64 + "\n")
+                prepared = digest(prev)
+                call(*shell, new / "bin/hnc_control.sh", "cancel-620", expect=1)
+                assert digest(prev) == prepared
+                write(manifest, original)
+                # 不接受原件身份不符、撤销记录残缺或仅助手返回零的假成功。
+                record = home / ".hnc-downgrade-620"
+                recorded = record.read_bytes()
+                record.write_bytes(recorded + b"partial")
+                call(*shell, new / "bin/hnc_control.sh", "cancel-620", expect=1)
+                assert digest(prev) == prepared
+                record.write_bytes(recorded)
+                active, held = home / HTTPD, tmp / "helper-held"
+                active.rename(held)
+                write(active, "#!/bin/sh\nexit 0\n", 0o755)
+                call(*shell, new / "bin/hnc_control.sh", "cancel-620", expect=1)
+                assert digest(prev) == prepared
+                held.replace(active)
+                for _ in range(2):
+                    reply = json.loads(call(*shell, new / "bin/hnc_control.sh", "cancel-620"))
+                    assert reply["state"] == "cancelled_620" and reply["paused"]
+                    assert digest(prev) == saved
+                snap(old, expect=74)
+                prepare()
+                assert any(digest(slot) == saved for slot in home.glob(".hnc-preserved-620.*"))
+            else:
+                assert digest(prev) == saved and not list(home.glob(".hnc-preserved-620.*"))
+            if notice == "after":
+                # 原来没有快照，且运行树内已有新通知，撤销后也应回到没有快照的状态。
+                original_prev = tmp / "prev-held"
+                prev.rename(original_prev)
+                prepare()
+                assert prev.is_dir() and not (cfg / "notifications.json").exists()
+                for _ in range(2):
+                    reply = json.loads(call(*shell, new / "bin/hnc_control.sh", "cancel-620"))
+                    assert reply["state"] == "cancelled_620" and reply["paused"] and not prev.exists()
+                original_prev.rename(prev)
+                assert digest(prev) == saved
+            assert not (cfg / "notifications.json").exists()
+        # 两轮都执行对应原版 snapshot + sync，不能只比较第一道关卡的返回码。
+        for _ in range(2):
+            snap(old)
+            sync(old)
+            assert (data / "runtime_version").read_text().strip() == starting[1]
+            assert f"versionCode={starting[1]}\n" in (home / "module.prop").read_text()
+            assert (home / HTTPD).read_bytes() == (old / HTTPD).read_bytes()
+            assert (data / "notifications.json").exists() == (original_notice is not None)
+            if original_notice is not None:
+                assert (data / "notifications.json").read_bytes() == original_notice
+            assert read(data / "rules.json") == rules
+        print(f"PASS {starting[2]} 通知={notice}，原版两次同步后实际版本={starting[1]}，用户数据未变")
+        if starting == STABLE620 and notice == "before":
+            # 旧包只覆盖随包文件，运行目录仍可能留着上次新版的清单。
+            # 旧版再次被新版制成回退快照时，该清单不能当作旧组件的摘要。
+            (data / "rollback.observing").unlink(missing_ok=True)
+            snap(new)
+            assert (prev / "version").read_text().strip() == starting[1]
+            assert (prev / "bin/hnc_runtime.manifest").read_bytes() == (new / "bin/hnc_runtime.manifest").read_bytes()
+            (data / "rollback.observing").unlink(missing_ok=True)
+            write(data / "rollback.pinned", code + "\n")
+            (home / HTTPD).unlink()
+            snap(new, expect=3)
+            call("sh", new / "bin/hnc_runtime_sync.sh", "perms", new, home)
+            assert (home / HTTPD).read_bytes() == (old / HTTPD).read_bytes()
+            assert (data / "runtime_version").read_text().strip() == starting[1]
+            assert (data / "notifications.json").read_bytes() == original_notice
+            print("PASS 退回旧版后再次钉住，忽略原版同步留下的异版清单，只补本版文件")
+        return
     assert read(cfg / "notifications.json")["enabled"]
     saved, ino = digest(prev), prev.stat().st_ino
     prepare(expect=1)
@@ -185,6 +277,8 @@ if __name__ == "__main__":
     shells.add_argument("--shell", type=Path, help="本机控制器使用的 Shell 路径，默认 /bin/sh")
     shells.add_argument("--busybox", type=Path, help="使用 Linux BusyBox ash 调用本机控制器")
     args = parser.parse_args()
-    with TemporaryDirectory() as temp:
-        shell = [args.busybox.resolve(strict=True), "ash"] if args.busybox else [args.shell or "/bin/sh"]
-        scenario(Path(temp), args.current.resolve(strict=True), args.stable.resolve(strict=True), shell)
+    shell = [args.busybox.resolve(strict=True), "ash"] if args.busybox else [args.shell or "/bin/sh"]
+    for start, timing in ((STABLE620, "before"), (STABLE620, "none"), (STABLE620, "after"),
+                          (STABLE621, "before"), (ALPHA, "before")):
+        with TemporaryDirectory() as temp:
+            scenario(Path(temp), args.current.resolve(strict=True), args.stable.resolve(strict=True), shell, start, timing)

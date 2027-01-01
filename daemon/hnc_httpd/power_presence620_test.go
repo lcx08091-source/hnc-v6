@@ -21,7 +21,7 @@ func TestActivityPresence620(t *testing.T) {
 		{"旧版离线", map[string]any{"online": "false", "last_seen": now}, false},
 	} {
 		mac := "aa:bb:cc:dd:ee:01"
-		n := countOnlineClients(map[string]any{mac: tt.row}, now, activityOnlineWindow)
+		n := countOnlineClients(map[string]any{mac: tt.row}, now, activityOnlineWindow, true, deviceListingScope{})
 		screen := isDeviceEntryOnline(tt.row, "192.0.2.1", int64(now), false)
 		if (n == 1) != tt.active || screen != tt.active {
 			t.Errorf("%s 后台=%d 设备页=%v 期望=%v", tt.label, n, screen, tt.active)

@@ -10,7 +10,7 @@ import (
 // 使用独立数据目录，apply 替身只改临时 rules.json。系统网络与真实时间都不参与。
 func policyNight(t *testing.T, online bool) *ctlFixture {
 	t.Helper()
-	f := newFixture(t)
+	f := scheduledFixture(t)
 	f.rules[tMAC] = limitRule{DownKbit: 10000, UpKbit: 5000}
 	f.writeRules()
 	if online {
@@ -35,9 +35,9 @@ func TestPolicyManualFieldsSurviveTemporaryOverrides(t *testing.T) {
 		r.Blocked = true
 		f.rules[tMAC] = r
 		f.writeRules()
-		f.c.tick(at(28, 22, 1))
+		f.tickAt(at(28, 22, 1))
 		f.newCtl()
-		f.c.tick(at(29, 7, 0))
+		f.tickAt(at(29, 7, 0))
 		if !f.rules[tMAC].Blocked {
 			t.Fatal("手动拉黑必须跨越时段结束")
 		}
@@ -45,13 +45,13 @@ func TestPolicyManualFieldsSurviveTemporaryOverrides(t *testing.T) {
 		r.Blocked = false
 		f.rules[tMAC] = r
 		f.writeRules()
-		f.c.tick(at(29, 7, 1))
+		f.tickAt(at(29, 7, 1))
 		if got := f.rules[tMAC]; got != (limitRule{DownKbit: 10000, UpKbit: 5000}) {
 			t.Fatalf("解除手动封锁后应恢复原速率，实际 %+v", got)
 		}
 	})
 	t.Run("超额断网期间只改速率", func(t *testing.T) {
-		f := newFixture(t)
+		f := scheduledFixture(t)
 		f.rules[tMAC] = limitRule{DownKbit: 10000, UpKbit: 5000}
 		f.writeRules()
 		f.writeDevices(map[string][2]int64{tMAC: {0, 0}})
@@ -67,7 +67,7 @@ func TestPolicyManualFieldsSurviveTemporaryOverrides(t *testing.T) {
 		f.writeRules()
 		f.tickExpect(at(28, 22, 1), 0, "只调整速率，保持临时封锁")
 		f.newCtl()
-		f.c.tick(at(29, 0, 0))
+		f.tickAt(at(29, 0, 0))
 		eff, q := hnc04View(t, f.c, tMAC)
 		if q["state"] != "ok" || eff["blocked"] != false || f.rules[tMAC] != (limitRule{DownKbit: 6700, UpKbit: 5000}) {
 			t.Fatalf("日配额恢复后必须解除临时封锁且保留手动速率，实际 %+v，视图 %+v", f.rules[tMAC], eff)
@@ -82,6 +82,7 @@ func TestPolicyExplicitSameValueIsManualIntent(t *testing.T) {
 	if r := s.limitCtl.actionScheduleSet(map[string]string{"mac": hnc08MAC, "windows": `[{"start":"22:00","end":"07:00","down_mbps":2,"up_mbps":1}]`}); !r.OK {
 		t.Fatal(r)
 	}
+	mono := fakeMono(t)
 	s.limitCtl.tick(at(28, 22, 0))
 	if down, up := hnc08Cfg(t, dir); down != "2" || up != "1" {
 		t.Fatalf("进入窗口失败 %s/%s", down, up)
@@ -94,6 +95,7 @@ func TestPolicyExplicitSameValueIsManualIntent(t *testing.T) {
 	}
 	// 操作成功即重启，不给下一轮 tick 依靠值变化猜测的机会。
 	s = newServer(dir)
+	*mono += at(29, 7, 0).Sub(at(28, 22, 0))
 	s.limitCtl.tick(at(29, 7, 0))
 	if down, up := hnc08Cfg(t, dir); down != "2" || up != "1" {
 		t.Fatalf("与时段相同的手动设置也应保留，实际 %s/%s", down, up)
@@ -144,7 +146,7 @@ func TestPolicyRestartAfterPartialWrite(t *testing.T) {
 		f.writeRules()
 		return applyResult{Status: actionStatusPartial, Steps: map[string]string{"down": actionStepApplied, "up": actionStepUnsupported}}
 	}
-	f.c.tick(at(28, 22, 0))
+	f.tickAt(at(28, 22, 0))
 	if len(image) == 0 {
 		t.Fatal("未在执行前保存恢复点")
 	}
@@ -152,7 +154,7 @@ func TestPolicyRestartAfterPartialWrite(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.newCtl()
-	f.c.tick(at(29, 7, 1))
+	f.tickAt(at(29, 7, 1))
 	if got := f.rules[tMAC]; got != (limitRule{DownKbit: 10000, UpKbit: 5000}) {
 		t.Fatalf("进程中断后的部分写入不能被当作手动基线，实际 %+v", got)
 	}
@@ -195,15 +197,15 @@ func TestPolicyRuleReadbackMismatchNeverSucceeds(t *testing.T) {
 				}
 				return applyResult{Status: actionStatusVerified}
 			}
-			f.c.tick(at(28, 22, 0))
+			f.tickAt(at(28, 22, 0))
 			eff, _ := hnc04View(t, f.c, tMAC)
 			if eff["applied"] != false || eff["verified"] != false || eff["apply_error"] == nil {
 				t.Fatalf("无有效读回仍宣称已核验 %+v", eff)
 			}
 			f.writeRules()
 			f.c.apply = save
-			f.c.tick(at(28, 22, 1))
-			f.c.tick(at(29, 7, 1))
+			f.tickAt(at(28, 22, 1))
+			f.tickAt(at(29, 7, 1))
 			if got := f.rules[tMAC]; got != (limitRule{DownKbit: 10000, UpKbit: 5000}) {
 				t.Fatalf("读回异常后手动基线丢失 %+v", got)
 			}

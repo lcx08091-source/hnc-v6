@@ -199,3 +199,37 @@ func TestHNC01RuleModifyFailureIsAuditedAndRolledBack(t *testing.T) {
 		t.Fatalf("审计必须记录失败的 rule_set: %s", audit)
 	}
 }
+
+// 锁内、锁外和独立串行入口均应按实际结果写一条审计。详细回执仍返回调用方。
+func TestActionAuditCompletion(t *testing.T) {
+	for _, tt := range []struct {
+		action  string
+		params  map[string]string
+		code    int
+		logged  string
+		omitted string
+	}{
+		{"dpi_rules_update", map[string]string{"mode": "invalid", "note": "fixture-only"}, 400, "mode=invalid result=error detail=bad params", "fixture-only"},
+		{"capture_record", map[string]string{"minutes": "0"}, 400, "minutes=0 result=error detail=bad params", "需为"},
+		{"flow_cls_retrain", nil, 200, "result=ok", "detail="},
+		{"debug_bundle", nil, 409, "result=error detail=conflict诊断包", "fixture-only"},
+		{"fixture_unsupported", map[string]string{"arg": "check"}, 400, "arg=check result=error detail=unknown action", "fixture-only"},
+	} {
+		t.Run(tt.action, func(t *testing.T) {
+			dir := t.TempDir()
+			if tt.action == "debug_bundle" {
+				debugBundleMu.Lock()
+				defer debugBundleMu.Unlock()
+			}
+			code, resp := hnc01PostAction(t, newServer(dir), tt.action, tt.params)
+			line := hnc01Audit(t, dir)
+			if code != tt.code || resp.OK != (tt.code == 200) || strings.Count(line, "action="+tt.action+" ") != 1 || !strings.Contains(line, tt.logged) || strings.Contains(line, tt.omitted) {
+				t.Fatalf("status=%d response=%+v log=%q", code, resp, line)
+			}
+			if tt.action != "fixture_unsupported" && resp.Detail == "" {
+				t.Fatal("response detail lost")
+			}
+			t.Logf("observation %s %d ok=%t %s", tt.action, code, resp.OK, line[strings.Index(line, "action="):])
+		})
+	}
+}

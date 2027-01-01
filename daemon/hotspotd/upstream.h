@@ -8,7 +8,8 @@
  *
  * 各层均排除已知下游、VPN 和隧道接口。探测顺序与 upstream_detect_primary 一致。
  *   Tier 3 从 BPF upstream4_map 读取转发流量的出口。
- *   Tier 4 从 BPF limit_map 反查上游接口。
+ *   Tier 4 从 BPF limit_map 反查上游接口。多候选或仅有零配额时，
+ *          先核对当前共享出口，明确分流时等待重查，无读数再查物理路由。
  *   Tier 1 依次尝试 Netlink、UDP connect 和 ip route get。
  *   Tier 2 扫描 /proc/net/route 中处于 UP 状态的默认路由。
  *          仅当最低 metric 对应唯一候选接口时才采用该接口。
@@ -33,6 +34,9 @@ int upstream_detect_primary(int *ifindex_out,
                              char *ifname_out,
                              size_t ifname_size);
 
+/* 写入前复核接口编号、物理角色及可选的名称绑定。 */
+int upstream_is_current(int idx, const char *expected);
+
 /* 内部 tier 测试 hook, 仅单元测试用
  * 生产代码请直接调 upstream_detect_primary */
 int upstream_detect_via_ip_route(int *ifindex_out,
@@ -47,5 +51,7 @@ int upstream_detect_via_proc_route(int *ifindex_out,
 int upstream_detect_via_bpf(int *ifindex_out,
                              char *ifname_out,
                              size_t ifname_size);
+
+int upstream_detect_via_limit_map(int *index, char *name, size_t size);
 
 #endif /* HNC_UPSTREAM_H */

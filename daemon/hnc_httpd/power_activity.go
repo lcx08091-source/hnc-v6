@@ -286,15 +286,6 @@ func parseBacklightLevel(s string) (int64, bool) {
 	return n, true
 }
 
-// parseBacklight 背光亮度文本 → (亮, 是否有效)
-func parseBacklight(s string) (bool, bool) {
-	n, ok := parseBacklightLevel(s)
-	if !ok {
-		return false, false
-	}
-	return n > 0, true
-}
-
 type screenProber struct {
 	readFile func(string) ([]byte, error)
 	glob     func(string) ([]string, error)
@@ -521,11 +512,11 @@ func (d ifaceDetect) matchesActivity(iface, ip string) bool {
 
 // activityHotspot 热点口: 先认 HNC 记录的口(hnc_state/iface_detect/iface.cache/rules)且已启用、有私网 IPv4,
 // 再扫系统接口里名字明确是 AP 的口(ap0/swlan0/softap0…)。wlanN 这种可能是 STA 的口不扫, 防误判。
-func (s *server) activityHotspot() (bool, string) {
+func (s *server) activityHotspot(state liveHotspotState) (bool, string) {
 	if s.simHasOnline() {
 		return true, "sim"
 	}
-	if ifc := s.currentHotspotIface(); ifc != "" && readIfaceDetect(s.hncDir).matchesActivity(ifc, ifaceIPv4(ifc)) {
+	if ifc := s.hotspotIfaceFrom(state); ifc != "" && readIfaceDetect(s.hncDir).matchesActivity(ifc, ifaceIPv4(ifc)) {
 		return true, ifc
 	}
 	ifs, err := net.Interfaces()
@@ -544,25 +535,26 @@ func (s *server) activityHotspot() (bool, string) {
 }
 
 // 仅计数时直接遍历缓存，不复制展示行。无文件元数据的内存数据沿用旧版判定。
-func countOnlineClients(devs map[string]any, nowSec, window float64, legacyFresh ...bool) int {
-	allowLegacy := len(legacyFresh) == 0 || legacyFresh[0]
+func countOnlineClients(devs map[string]any, nowSec, window int64, allowLegacy bool, scope deviceListingScope) int {
 	n := 0
 	for mac, raw := range devs {
 		d, _ := raw.(map[string]any)
 		if _, stamped := d["last_seen"]; !stamped && !allowLegacy {
 			continue
 		}
-		if on, _ := activity.ClientPresence(d, int64(nowSec), int64(window)); on && !simulatedListingRow(mac, d) {
+		if on, _ := activity.ClientPresence(d, nowSec, window); on &&
+			!simulatedListingRow(mac, d) && scope.accepts(mac, d, nowSec) {
 			n++
 		}
 	}
 	return n
 }
 
-func (s *server) activityClients(now time.Time) int {
+func (s *server) activityClients(now time.Time, state liveHotspotState) int {
 	raw, st, _ := s.jsonCache.readSnapshot(filepath.Join(s.hncDir, "data", "devices.json"), false)
 	rows, _ := raw.(map[string]any)
-	n := countOnlineClients(rows, float64(now.Unix()), activityOnlineWindow, freshDeviceListing(st, now.Unix()))
+	scope := deviceListingScope{state: state, dir: s.hncDir}
+	n := countOnlineClients(rows, now.Unix(), activityOnlineWindow, freshDeviceListing(st, now.Unix()), scope)
 	if n == 0 && s.simHasOnline() {
 		n = 1
 	}
@@ -580,9 +572,14 @@ func ctPreciseActive() bool {
 func (s *server) probeActivity(sp *screenProber, now time.Time) Activity {
 	a := Activity{Ts: now.Unix(), Known: true}
 	a.ScreenOn, a.ScreenKnown, a.ScreenSource = sp.probe()
-	a.HotspotActive, a.HotspotIface = s.activityHotspot()
+	state := readLiveHotspotState(s.hncDir)
+	a.HotspotActive, a.HotspotIface = s.activityHotspot(state)
 	if a.HotspotActive {
-		a.ClientsOnline = s.activityClients(now)
+		// 计数沿用本轮探测到的口。过渡或无效状态不能让旧名册维持活跃。
+		if a.HotspotIface != "sim" {
+			state.iface = a.HotspotIface
+		}
+		a.ClientsOnline = s.activityClients(now, state)
 	}
 	a.WebUIActive, a.LastAPIAgoS, a.SSEClients = webuiState(now)
 	a.CtPrecise = ctPreciseActive()

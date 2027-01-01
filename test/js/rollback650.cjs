@@ -6,9 +6,10 @@ const {chromium} = require('playwright');
 const panel = require('./reports_http.cjs');
 
 async function exercise(browser) {
-  let mode='fast', nextHealth, block, restart=false, acknowledged=false;
+  let mode='fast', nextHealth, block, restart=false, acknowledged=false, conflict=false;
+  const confirmations=[];
   const receipt = {
-    rolled:true,from_name:'6.5.0-rc.2',from:'6049302',to_name:'6.2.1',to:'6020001',
+    record_id:'first',rolled:true,from_name:'6.5.0-rc.2',from:'6049302',to_name:'6.2.1',to:'6020001',
     reason:'failstreak=6 restarts=0 config_restore=skipped',pinned:true,action:'rolled_back'
   };
   const health = rollback => ({status:'ok',version:'v6.2.1',version_code:'6020001',rollback});
@@ -49,7 +50,12 @@ async function exercise(browser) {
       }
       return response;
     }
-    if (path==='/api/rollback_ack') return {json:{acknowledged}};
+    if (path==='/api/rollback_ack') {
+      const body=req.postDataJSON();
+      confirmations.push(body);
+      if (conflict) return {status:409,json:{error:'回退记录已变化，请刷新后确认'}};
+      return {json:{acknowledged,record_id:body.record_id}};
+    }
     if (path==='/api/action' && req.postDataJSON().action==='restart_service') {
       restart=true;
       mode='down';
@@ -101,9 +107,16 @@ async function exercise(browser) {
     await banner.locator('button').last().click();
     await page.waitForFunction(()=>$('#toast-t').textContent.includes('未收到回滚确认'));
     assert.ok(await banner.isVisible(),'缺失确认回执时不能撤下横幅');
-    acknowledged=true;
+    assert.deepEqual(confirmations,[{record_id:'first'}]);
+    conflict=true;
+    nextHealth={json:health({...receipt,record_id:'second',from_name:'6.5.0-rc.3',from:'6049303'})};
+    await banner.locator('button').last().click();
+    await page.waitForFunction(()=>$('#rollback-banner').textContent.includes('6.5.0-rc.3'));
+    assert.deepEqual(confirmations.at(-1),{record_id:'first'});
+    conflict=false; acknowledged=true;
     await banner.locator('button').last().click();
     await banner.waitFor({state:'detached'});
+    assert.deepEqual(confirmations.at(-1),{record_id:'second'});
     // 延迟的旧回执不能在重连后覆盖新记录。
     nextHealth={json:health(receipt)};
     const stale=hold();
@@ -149,6 +162,15 @@ async function exercise(browser) {
     assert.equal(count(),before+1,'旧版启动已读过健康检查，不重复读取');
     await banner.locator('button').last().click();
     await banner.waitFor({state:'detached'});
+
+    // 旧后端没有独立编号，只在当前页面收起，避免发出不带标识的确认。
+    const countBefore=confirmations.length;
+    nextHealth={json:health({...receipt,record_id:undefined})};
+    await boot();
+    await banner.waitFor();
+    await banner.getByText('本次隐藏').click();
+    await banner.waitFor({state:'detached'});
+    assert.equal(confirmations.length,countBefore);
 
     await page.locator('#set-q').waitFor();
     const fold=page.locator('#p-settings [data-act="set-fold-toggle"]');

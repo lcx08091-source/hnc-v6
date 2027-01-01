@@ -127,7 +127,7 @@ func (s *server) studioToggle(w http.ResponseWriter, r *http.Request, kind strin
 	if !ok {
 		return
 	}
-	result, err := changeStudioPolicy(s, !enabled, func(next *selfStudioPolicy, now time.Time) {
+	result, err := changeStudioPolicy(s, !enabled, "", func(next *selfStudioPolicy, now time.Time) {
 		switch kind {
 		case "expand":
 			next.AutoExpand = enabled
@@ -151,7 +151,7 @@ func (s *server) studioToggle(w http.ResponseWriter, r *http.Request, kind strin
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok": true, "status": result.Status, "enabled": enabled, "mode": result.Mode,
+		"ok": true, "status": result.Status, "enabled": enabled, "mode": result.Mode, "undo_token": result.undoToken,
 		"self_capture_enabled": result.SelfCaptureEnabled, "capture_requested": result.CaptureRequested, "dpid_synced": result.Synced,
 	})
 }

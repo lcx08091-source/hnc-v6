@@ -61,6 +61,8 @@ type V6IfaceProbeInput struct {
 	MTU          int      `json:"mtu,omitempty"`
 	IPv4CIDRs    []string `json:"ipv4_cidrs,omitempty"`
 	IPv6Global   []string `json:"ipv6_global,omitempty"`
+	ConfirmedAP  bool     `json:"confirmed_ap,omitempty"`
+	APInactive   bool     `json:"ap_inactive,omitempty"`
 	IsDefaultWAN bool     `json:"is_default_wan,omitempty"` // 若持有默认网关(如 wlan0 STA 上游), 严禁误判为热点下游口
 }
 
@@ -72,7 +74,7 @@ type V6ManagedDownstream struct {
 	SubnetsV4    []string `json:"subnets_v4"`
 	GatewayIPv4  string   `json:"gateway_ipv4,omitempty"`
 	MemberLinks  []string `json:"member_links,omitempty"` // ap_br_* 或 MLO 组下的成员口
-	ShapeEnabled bool     `json:"shape_enabled"`          // 被桥接从属口为 false(在主桥统一整形), 独立三层口全部为 true
+	ShapeEnabled bool     `json:"shape_enabled"`          // 只允许三层 Wi-Fi 热点，桥成员和 USB/蓝牙口仅供观察
 }
 
 // V6Tun0GuardPlan 描述本机 tun0/wg0 VPN 与多口热点共存时的防环路与免篡改策略方案。
@@ -97,6 +99,7 @@ type V6MultiIfaceSnapshot struct {
 	UpdatedAt          int64                 `json:"updated_at"`
 	PrimaryDownstream  string                `json:"primary_downstream"`
 	ManagedDownstreams []V6ManagedDownstream `json:"managed_downstreams"`
+	Warnings           []string              `json:"warnings,omitempty"`
 	ShapeTargets       []string              `json:"shape_targets"`
 	DualBandOrMLO      bool                  `json:"dual_band_or_mlo"`
 	USBTetherActive    bool                  `json:"usb_tether_active"`
@@ -310,6 +313,9 @@ func v6ReadDefaultWANIfacesFromProcRoute(content string) map[string]bool {
 // default_route_ifaces 是逗号或空格分隔的字符串。
 type liveRouteHints struct {
 	ifaceDetect
+	Ifindex            int      `json:"ifindex"`
+	TetherUpstreams    []string `json:"tether_upstreams"`
+	InactiveIfaces     []string `json:"inactive_ifaces"`
 	DefaultRouteIfaces []string
 	observedAt         time.Time
 }
@@ -326,13 +332,14 @@ func readRouteHints(hncDir string, now time.Time, maxAge time.Duration) (liveRou
 		return liveRouteHints{}, false
 	}
 	var raw *struct {
-		ifaceDetect
+		liveRouteHints
 		Routes json.RawMessage `json:"default_route_ifaces"`
 	}
 	if !jsontext.Value(b).IsValid() || json.Unmarshal(b, &raw) != nil || raw == nil || raw.Ts < 0 || raw.Iface != "" && !isValidHotspotIfaceName(raw.Iface) {
 		return liveRouteHints{}, false
 	}
-	d := liveRouteHints{ifaceDetect: raw.ifaceDetect, observedAt: before.ModTime()}
+	d := raw.liveRouteHints
+	d.observedAt = before.ModTime()
 	if d.Ts > 0 {
 		d.observedAt = time.Unix(d.Ts, 0)
 	}
@@ -365,7 +372,13 @@ func v6ReadIfaceDetectDefaultWANs(hncDir string) (map[string]bool, string) {
 	if !ok {
 		return out, ""
 	}
-	for _, name := range append([]string{d.Upstream, d.TetherUpstream, d.LocalUpstream}, d.DefaultRouteIfaces...) {
+	return d.roles(hncDir)
+}
+
+func (d liveRouteHints) roles(hncDir string) (map[string]bool, string) {
+	out := make(map[string]bool)
+	names := append([]string{d.Upstream, d.TetherUpstream, d.LocalUpstream}, d.TetherUpstreams...)
+	for _, name := range append(names, d.DefaultRouteIfaces...) {
 		name = strings.TrimSpace(name)
 		if !isValidHotspotIfaceName(name) || isVPNIface(name) {
 			continue
@@ -376,7 +389,7 @@ func v6ReadIfaceDetectDefaultWANs(hncDir string) (map[string]bool, string) {
 		}
 	}
 	state := readLiveHotspotState(hncDir)
-	if d.Authoritative && !out[d.Iface] && !state.invalid && state.off == "" && (state.iface == "" || state.iface == d.Iface) {
+	if d.Authoritative && isPossibleWiFiHotspotIface(d.Iface) && !out[d.Iface] && !state.invalid && state.off == "" && (state.iface == "" || state.iface == d.Iface) {
 		return out, d.Iface
 	}
 	return out, ""
@@ -387,19 +400,11 @@ var (
 	v6LiveInterfacesFn            = net.Interfaces
 )
 
-// CollectLiveIfaceProbeInputs 从本机 sysfs + net.Interfaces() + /proc/net/route + RTM_GETROUTE 全表 + iface_detect.json 采集实时接口状态。
-func CollectLiveIfaceProbeInputs(hncDir string) []V6IfaceProbeInput {
+// 采集内核快照后统一与共享服务交叉验证。
+func collectKernelIfaceInputs(_ string) []V6IfaceProbeInput {
 	defaultWAN := map[string]bool{}
 	if b, err := os.ReadFile("/proc/net/route"); err == nil {
 		defaultWAN = v6ReadDefaultWANIfacesFromProcRoute(string(b))
-	}
-	authHotspotIface := ""
-	if hncDir != "" {
-		detWANs, authIfc := v6ReadIfaceDetectDefaultWANs(hncDir)
-		authHotspotIface = authIfc
-		for k := range detWANs {
-			defaultWAN[k] = true
-		}
 	}
 	var nlDefIfindexes map[int]bool
 	if v6DumpDefaultRouteIfindexesFn != nil {
@@ -422,13 +427,9 @@ func CollectLiveIfaceProbeInputs(hncDir string) []V6IfaceProbeInput {
 			continue
 		}
 		if nlDefIfindexes[ifi.Index] {
-			if !(authHotspotIface != "" && name == authHotspotIface) {
-				defaultWAN[name] = true
-			}
-			if phys := strings.TrimPrefix(name, "v4-"); phys != "" && phys != name && !isVPNIface(phys) {
-				if !(authHotspotIface != "" && phys == authHotspotIface) {
-					defaultWAN[phys] = true
-				}
+			defaultWAN[name] = true
+			if phys := strings.TrimPrefix(name, "v4-"); phys != "" && !isVPNIface(phys) {
+				defaultWAN[phys] = true
 			}
 		}
 	}
@@ -556,13 +557,16 @@ func analyzeMultiInputs(seq uint64, inputs []V6IfaceProbeInput, preferredPrimary
 		}
 
 		// 2. 识别蜂窝或 STA 默认上游口 (rmnet_data* / ccmni* / 持默认路由的主 STA wlan0 及 Dual-STA 副 STA wlan1)
-		if isCellIface(name) || (in.IsDefaultWAN && !isAPIfaceName(name)) {
+		if isCellIface(name) || in.IsDefaultWAN {
 			if len(in.IPv4CIDRs) > 0 || len(in.IPv6Global) > 0 || in.IsDefaultWAN {
 				physUpstreams = append(physUpstreams, name)
 			}
 			continue
 		}
 
+		if in.APInactive {
+			continue
+		}
 		// 3. 解析下游私有 IPv4 子网
 		var subnets []string
 		var gwIP string
@@ -586,7 +590,7 @@ func analyzeMultiInputs(seq uint64, inputs []V6IfaceProbeInput, preferredPrimary
 		switch {
 		case strings.HasPrefix(name, "ap_br_") && isAPIfaceName(name):
 			role = DownstreamRoleBridge
-		case isAPIfaceName(name):
+		case isAPIfaceName(name) || in.ConfirmedAP && isPossibleWiFiHotspotIface(name):
 			role = DownstreamRoleWiFiAP
 		case hncAPMaybeIfaceRE.MatchString(name):
 			// wlan1 / wlan2 / wigig0: 排除默认 WAN(含 Dual-STA 副 STA)后, 只要持有私网地址或已挂入 AP 桥即确认为并发 AP 口
@@ -613,7 +617,8 @@ func analyzeMultiInputs(seq uint64, inputs []V6IfaceProbeInput, preferredPrimary
 			continue
 		}
 
-		if role == DownstreamRoleWiFiAP || role == DownstreamRoleBridge {
+		shape := !enslaved && len(subnets) > 0 && (role == DownstreamRoleWiFiAP || role == DownstreamRoleBridge)
+		if shape {
 			wifiAPCount++
 		}
 		members := append([]string(nil), bridgeMembers[name]...)
@@ -628,7 +633,7 @@ func analyzeMultiInputs(seq uint64, inputs []V6IfaceProbeInput, preferredPrimary
 			SubnetsV4:    subnets,
 			GatewayIPv4:  gwIP,
 			MemberLinks:  members,
-			ShapeEnabled: !enslaved,
+			ShapeEnabled: shape,
 		})
 	}
 
@@ -1024,7 +1029,7 @@ const (
 )
 
 var (
-	v6CollectProbeInputsFn = CollectLiveIfaceProbeInputs
+	v6CollectProbeInputsFn = collectKernelIfaceInputs
 	v6ExecTun0IPCmdFn      = execTun0IPCmdOS
 	v6ExecTun0IptRestoreFn = execTun0IptRestoreOS
 	v6ExecTun0IptCmdFn     = execTun0IptCmdOS
@@ -1088,7 +1093,7 @@ func (s *server) reconcileMultiDownstreamV6(locked bool) (V6MultiIfaceSnapshot, 
 		}
 		defer unlock()
 	}
-	inputs := v6CollectProbeInputsFn(hncDir)
+	inputs := CollectLiveIfaceProbeInputs(hncDir)
 	snap, liveRules := analyzeMultiInterfacesWithLiveRulesDetail(inputs, preferred)
 	changed := false
 	defer func() { publishV6Snapshot(snap, changed) }()
@@ -1113,6 +1118,9 @@ func (s *server) reconcileMultiDownstreamV6(locked bool) (V6MultiIfaceSnapshot, 
 		}
 		// 此入口由用户显式全量重放或恢复备份触发。自动恢复冷却由自动调用方检查。
 		snap, liveRules = analyzeMultiInterfacesWithLiveRulesDetail(inputs, preferred)
+	}
+	if native {
+		snap.selectOwnedWiFi(hncDir, preferred)
 	}
 	if native && snap.PrimaryDownstream != "" {
 		RefreshDataplaneTierIfNeeded(hncDir, snap.PrimaryDownstream)
@@ -1181,7 +1189,7 @@ func (s *server) apiV6MultiIface(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	preferred := s.currentHotspotIface()
-	snap, lines := analyzeMultiInterfacesWithLiveRulesDetail(v6CollectProbeInputsFn(s.hncDir), preferred)
+	snap, lines := analyzeMultiInterfacesWithLiveRulesDetail(CollectLiveIfaceProbeInputs(s.hncDir), preferred)
 	verifyTun0Snapshot(s.hncDir, &snap.Tun0Guard, lines)
 	publishV6Snapshot(snap, false)
 	writeJSON(w, http.StatusOK, map[string]any{

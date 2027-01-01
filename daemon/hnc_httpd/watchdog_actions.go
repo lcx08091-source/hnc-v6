@@ -70,6 +70,45 @@ func readWatchdogActionsRaw(hncDir string, now time.Time) map[string]interface{}
 	return m
 }
 
+// 最后一次调用可能已经成功。只有新快照的失败回执可以说明当时的原因，
+// 旧版只显示能确定的事实，不从后来的成功或业务返回码推断超时。
+func watchdogFailureDetail(a map[string]any) string {
+	rc, ok := toInt64(a["last_fail_rc"])
+	if !ok {
+		if last, has := toInt64(a["last_rc"]); has && last != 0 {
+			return fmt.Sprintf("未记录失败原因，最近一次调用返回码 %d", last)
+		}
+		return "未记录失败原因"
+	}
+	reason, _ := a["last_fail_reason"].(string)
+	var detail string
+	switch reason {
+	case "timeout":
+		detail = "执行超时"
+	case "canceled":
+		detail = "执行已取消"
+	case "execution":
+		detail = "执行异常"
+	case "pending":
+		detail = "待办仍在或无法确认已清除"
+	case "generation":
+		detail = "接口代次或活动状态未确认"
+	case "activation":
+		detail = "未收到激活确认"
+	case "exit":
+		switch rc {
+		case 126:
+			detail = "命令无法执行"
+		case 127:
+			detail = "未找到命令"
+		}
+	}
+	if detail != "" {
+		return fmt.Sprintf("%s，返回码 %d", detail, rc)
+	}
+	return fmt.Sprintf("返回码 %d", rc)
+}
+
 // scWatchdogActionsItem 自检「进程与资源 → 看门狗动作」(v5.28 A2)。
 func scWatchdogActionsItem(c *scCtx) scItem {
 	it := scItem{ID: "watchdog_actions", Label: "看门狗动作"}
@@ -101,7 +140,7 @@ func scWatchdogActionsItem(c *scCtx) scItem {
 		mmNote += fmt.Sprintf("; 设备发现(Go 看门狗): 写 %d 次 / 失败 %d 次", int(w), int(f))
 	}
 
-	var totalCalls, totalFails float64
+	var totalCalls, totalFails, totalDegraded float64
 	var weightedMS float64
 	var failedNames []string
 	names := make([]string, 0, len(acts))
@@ -116,9 +155,12 @@ func scWatchdogActionsItem(c *scCtx) scItem {
 		avg, _ := a["avg_ms"].(float64)
 		totalCalls += calls
 		totalFails += fails
+		if n, ok := a["degraded_1h"].(float64); ok && n > 0 {
+			totalDegraded += n
+		}
 		weightedMS += avg * calls
 		if fails > 0 {
-			failedNames = append(failedNames, name)
+			failedNames = append(failedNames, name+"（"+watchdogFailureDetail(a)+"）")
 		}
 	}
 	sort.Strings(failedNames)
@@ -127,8 +169,8 @@ func scWatchdogActionsItem(c *scCtx) scItem {
 	case len(failedNames) > 0:
 		it.Status = scWarn
 		it.Value = fmt.Sprintf("%d 个动作失败", len(failedNames))
-		it.Detail = "1 小时内失败: " + strings.Join(failedNames, " / ") + "(返回码 126/127 或超时)"
-		it.Fix = "查看 watchdog.log 与 bin/watchdog.sh 对应动作; 127 = 脚本内命令不存在"
+		it.Detail = "近一小时失败的动作及最近一次失败记录为 " + strings.Join(failedNames, " / ")
+		it.Fix = "查看 logs/watchdog.log 中对应动作的恢复步骤和返回码"
 	case totalCalls > scWatchdogActionsMaxCalls1H:
 		it.Status = scWarn
 		it.Value = fmt.Sprintf("%.0f 次 / 小时", totalCalls)
@@ -146,6 +188,9 @@ func scWatchdogActionsItem(c *scCtx) scItem {
 			it.Fix = "规则健康检查一直判不了: 把 logs/watchdog.log 发给维护者(本机 netlink 或 iptables 跑不起来)"
 		}
 		it.Detail = fmt.Sprintf("%d 个动作, 失败 %d 次%s", len(names), int64(totalFails), mmNote)
+	}
+	if totalDegraded > 0 {
+		it.Detail += fmt.Sprintf("，已完成降级 %.0f 次", totalDegraded)
 	}
 	return it
 }

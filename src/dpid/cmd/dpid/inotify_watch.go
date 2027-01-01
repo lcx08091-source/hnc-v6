@@ -193,8 +193,8 @@ func (w runDirWatch) wait(ctx context.Context, delay time.Duration, prior *selfF
 }
 
 func (w runDirWatch) snapshot() activity.Snapshot {
-	w.reader.Invalidate()
-	return w.reader.Get()
+	s, _ := w.reader.Refresh()
+	return s
 }
 
 func (w runDirWatch) activityChanged(s activity.Snapshot) {
@@ -286,14 +286,16 @@ func (w runDirWatch) dispatch(data []byte) error {
 		}
 	}
 	w.selfEvents.signal(changes)
+	var snap activity.Snapshot
+	var changed bool
+	if seenActivity {
+		snap, changed = w.reader.Refresh()
+	}
 	if wake {
-		if seenActivity {
-			w.reader.Invalidate()
-		}
 		w.onWake()
 	} else {
-		if seenActivity {
-			w.activityChanged(w.snapshot())
+		if changed {
+			w.activityChanged(snap)
 		}
 		if self && w.onSelf != nil {
 			w.onSelf()

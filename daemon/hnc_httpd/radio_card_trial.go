@@ -65,6 +65,9 @@ func (c *radioTrialController) startCard(ctx context.Context, token string, enab
 	if cardNotSent(result) {
 		return c.finish("conflict", cardReason(result)+" 未发起写入。", radioReading{}), nil
 	}
+	if result == "REJECTED" {
+		return c.finish("conflict", cardReason(result)+" 未执行恢复，请核对原卡偏好。", radioReading{slot: p.Slot}), nil
+	}
 	if result == "ACK" {
 		// A successful Binder call does not guarantee that USER has changed.
 		if ctx.Err() == nil {
@@ -117,6 +120,16 @@ func (c *radioTrialController) cardTrialStatus(f cardFrame) radioPreferenceStatu
 	return v
 }
 
+const cardReplacedDetail = "原卡偏好已由系统或其他工具改动，未覆盖当前值。"
+
+// 桥已核对同一订阅和完整掩码。出现第三值即放弃恢复权，
+// 不能在重新读取时又把恰好相同的试用值当成本次写入。
+func (p *radioPending) cardExternallyChanged(f cardFrame) bool {
+	s := f.slots[p.Slot-1]
+	return s.binding == p.ID && radioComparable(s.mask) != radioComparable(p.Target) &&
+		radioComparable(s.mask) != radioComparable(p.Before)
+}
+
 func (c *radioTrialController) inspectCards(ctx context.Context, keep bool) radioPreferenceStatus {
 	p := c.trial
 	if p == nil || !p.Bridge || c.loadFailed || !c.ownsRecord() {
@@ -132,6 +145,9 @@ func (c *radioTrialController) inspectCards(ctx context.Context, keep bool) radi
 	}
 	f, ok := parseCardFrame(c.bridge(ctx, op))
 	s := f.slots[p.Slot-1]
+	if ok && p.cardExternallyChanged(f) {
+		return c.finish("conflict", cardReplacedDetail, f.reading(p.Slot))
+	}
 	if !ok || ctx.Err() != nil || s.binding != p.ID || radioComparable(s.mask) != radioComparable(p.Target) ||
 		!f.peerOK(p) || f.guard != "OK" || radioRemaining(c.deadline) <= 0 {
 		return c.recover()
@@ -179,7 +195,8 @@ func (c *radioTrialController) reconcileCards(ctx context.Context, write, manual
 	read := func() (cardFrame, radioReading, string) {
 		raw := c.bridge(ctx, "CHECK")
 		f, ok := parseCardFrame(raw)
-		if !ok || ctx.Err() != nil {
+		// 读取成功后请求恰好取消也要记住冲突。其余取消不允许继续恢复。
+		if !ok || ctx.Err() != nil && !p.cardExternallyChanged(f) {
 			return f, radioReading{}, cardReason(raw)
 		}
 		r := f.reading(p.Slot)
@@ -206,7 +223,10 @@ func (c *radioTrialController) reconcileCards(ctx context.Context, write, manual
 			return c.cardStatus("恢复记录未能核对，请在系统设置检查。", r)
 		}
 		c.uncertainUntil = time.Time{}
-		c.bridge(ctx, fmt.Sprintf("RESTORE %d %s %d %d", p.Slot, p.ID, p.Target, p.Before))
+		result := c.bridge(ctx, fmt.Sprintf("RESTORE %d %s %d %d", p.Slot, p.ID, p.Target, p.Before))
+		if result == "NOT_SENT MASK_REPLACED" {
+			return c.finish("conflict", cardReplacedDetail, radioReading{slot: p.Slot})
+		}
 		f, r, reason = read()
 		if reason != "" {
 			return c.cardStatus(reason, r)
@@ -220,7 +240,7 @@ func (c *radioTrialController) reconcileCards(ctx context.Context, write, manual
 			return c.cardStatus("暂时读到原值，正在核对可能迟到的系统变更。", r)
 		}
 	default:
-		return c.finish("conflict", "原卡偏好已由系统或其他工具改动，未覆盖当前值。", r)
+		return c.finish("conflict", cardReplacedDetail, r)
 	}
 	// The bridge reads the mask twice and checks subscription continuity.
 	if !f.peerOK(p) {

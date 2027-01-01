@@ -41,7 +41,7 @@ func finishRetirement(r *restoreThrottle) bool {
 			logf("retire_iface: invalid pending interface, dropping corrupt request")
 			return os.Remove(path) == nil
 		}
-		res := runActionFn("retire_iface", string(old))
+		res := runAction("retire_iface", string(old))
 		touchMainLoopStep()
 		if res.err == nil && res.exitCode == 0 {
 			// 脚本执行期间可能收到新的清理请求。
@@ -129,7 +129,7 @@ func (r *restoreThrottle) activate(source, iface, ip string) time.Duration {
 		name = "migrate"
 		args = append([]string{source}, args...)
 	}
-	res := runActionFn(name, args...)
+	res := runAction(name, args...)
 	touchMainLoopStep()
 	if !activated(res, iface) || !activeGeneration(iface, idx) {
 		key.last = nowFn()
@@ -160,7 +160,7 @@ func (r *restoreThrottle) afterActivation(iface string, idx int, res actionResul
 	r.refreshAt = time.Time{}
 	r.refreshDelay = 0
 	r.recordHealthyIface(iface, idx)
-	if res.exitCode != 0 && res.exitCode != 8 {
+	if !res.verdict.completed() {
 		return intervalRecovery
 	}
 	if r.activeIfIndex <= 0 {

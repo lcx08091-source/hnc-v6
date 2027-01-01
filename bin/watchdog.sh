@@ -405,12 +405,12 @@ wd_has_apps() {
     [ -s "$HNC_DIR/data/app_limits.flat" ] && return 0
     for item in app_limit.dirty app_limit.dirty.processing app_limit.dirty.applying app_limits.devs app_limits.tree app_limits.targets \
             app_limits.applied.sig app_limits.full_state.sig app_limits_inactive.marker app_limits.ip6 \
-            app_qos.state app_qos.pending app_qos.sig app_qos.ip6; do
+            app_qos.state app_qos.pending app_qos.bindings app_qos.sig app_qos.ip6; do
         [ ! -e "$RUN/$item" ] || return 0
     done
     [ -f "$HNC_DIR/data/rules.json" ] && [ ! -L "$HNC_DIR/data/rules.json" ] &&
         tr -d '\r\n' < "$HNC_DIR/data/rules.json" |
-        grep -Eq '"app_qos"[[:space:]]*:[[:space:]]*(true|1|"true"|"1")'
+        grep -Eiq '"app_qos"[[:space:]]*:[[:space:]]*(true|1|"[[:space:]]*(true|1|on|yes)[[:space:]]*")'
 }
 wd_apps() {
     local dirty="$RUN/app_limit.dirty" rc=0 first=0 script
@@ -440,10 +440,15 @@ wd_offload() {
     [ "${HNC_WATCHDOG_GO:-}" = 1 ] || wd_run offload hnc_offload_guard.sh apply "$WD_IF"
 }
 
-wd_restore_aux() {
-    local stage
+wd_resume() {
     wd_bind "$1" "$2" || return $?
     [ "$WD_STATE" = "ACTIVE:$1" ] || return 75
+    wd_confirm_ap
+}
+
+wd_restore_aux() {
+    local stage
+    wd_resume "$1" "$2" || return $?
     WD_STAMP=$(tc_marker_value "$WD_PENDING") || return 75
     stage=${WD_STAMP##* }
     [ "$WD_STAMP" = "$WD_IF $WD_IDX $stage" ] || return 75
@@ -499,8 +504,7 @@ wd_restore_tc() {
 
 wd_restore_rules() {
     local prior
-    wd_bind "$1" "$2" || return $?
-    [ "$WD_STATE" = "ACTIVE:$1" ] || return 75
+    wd_resume "$1" "$2" || return $?
     # DHCP 刷新或上行修复不得提前消费此前未完成的全量或辅助恢复。
     prior=$(tc_marker_value "$WD_PENDING" 2>/dev/null)
     case "$prior" in
@@ -522,12 +526,21 @@ wd_hotspot_nat() {
         { log_error "manual hotspot sharing $1 incomplete"; return 1; }
 }
 
+# 仅凭旧提示或 ifindex 不能区分同址重用的 AP 和 STA。
+wd_confirm_ap() {
+    local targets
+    targets=$(HNC_IFACE_LIB=0 sh "$HNC_DIR/bin/hnc_iface.sh" targets 2>> "$LOG") &&
+        printf '%s\n' "$targets" | grep -Fxq -- "$WD_IF $WD_IDX" && wd_current || return 75
+}
+
 wd_full() {
     local activate=$1 rc=0
+    wd_confirm_ap || return 75
     wd_mark core && wd_tc_pending || return $?
     wd_current && wd_hotspot_nat check "$WD_IF" "$WD_IDX" || return $?
     if [ "$activate" = 1 ]; then
         run_capability_probe_active "$WD_IF" || log "init: capability unavailable, retry deferred"
+        wd_confirm_ap || return 75
     fi
     wd_current || return $?
     HNC_IPT_IFACE="$WD_IF" sh "$HNC_DIR/bin/iptables_manager.sh" init >> "$LOG" 2>&1 || rc=$?
@@ -538,7 +551,7 @@ wd_full() {
     fi
     wd_security && wd_isolation && wd_restore_tc 1 || return $?
     if [ "$activate" = 1 ]; then
-        wd_current && wd_set_state "ACTIVE:$WD_IF" && wd_offload || return $?
+        wd_confirm_ap && wd_set_state "ACTIVE:$WD_IF" && wd_offload || return $?
     fi
     case "$WD_RETRY" in core|tc_init) ;; *) wd_apps || return $? ;; esac
     wd_finish
@@ -577,6 +590,7 @@ do_migrate() {
     wd_valid_iface "$new" && [ "$new" != "$old" ] || return 64
     wd_bind "$new" "$4" || return $?
     [ "$WD_STATE" = "ACTIVE:$old" ] || return 75
+    wd_confirm_ap || return 75
     log "STATE ACTIVE:$old -> ACTIVE:$new (ip=$new_ip index=$WD_IDX), migrating"
     wd_mark core && wd_hotspot_nat cleanup "$old" || return $?
     sh "$HNC_DIR/bin/tc_manager.sh" cleanup "$old" >> "$LOG" 2>&1 || return $?
@@ -602,14 +616,15 @@ ensure_tc_uplink_healthy() {
     local retry="$RUN/ensure_tc_uplink.last_retry" fails="$RUN/uplink_fail_count" marker="$RUN/uplink_unsupported"
     [ -n "$iface" ] || iface=$(get_iface)
     wd_active "$iface" "$2" || return $?
-    if watchdog_cap_false uplink_supported "$iface" "${2:-$(wd_ifindex "$iface")}"; then
+    idx=${2:-$(wd_ifindex "$iface")}
+    [ "$idx" != 0 ] || return 75
+    if watchdog_cap_false uplink_supported "$iface" "$idx"; then
+        wd_active "$iface" "$idx" || return $?
         watchdog_mark_uplink_unsupported_once
         return 8
     fi
     now=$(date +%s) || return 1
-    idx=$(wd_ifindex "$iface")
     cnt=0
-    [ "$idx" != 0 ] || return 75
     local line up rest
     tc_regular_or_missing "$retry" && tc_regular_or_missing "$fails" && tc_regular_or_missing "$marker" || return 1
     if line=$(tc_marker_value "$retry"); then
@@ -626,6 +641,7 @@ EOF_RETRY
             if [ $((now-last)) -lt 60 ]; then return 75; fi
         fi
     fi
+    wd_resume "$iface" "$idx" || return $?
     # 旧代的运行期故障不能阻塞新代。能力门禁已在上面单独检查。
     rm -f "$marker" "$RUN/uplink_unsupported_logged"
     tc_save_marker "$retry" "$now $iface $idx" || return 1

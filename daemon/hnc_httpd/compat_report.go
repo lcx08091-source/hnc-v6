@@ -9,7 +9,7 @@
 //   - 内核版本(/proc/version 第一行)
 //   - root 方案(scCtx.detectRoot 的 Impls / Label, 识别方式与自检同一套)
 //   - run/capabilities.json、run/qdisc_caps.json(能力布尔, 整段转出)
-//   - offload 兜底状态(run/offload_guard.json 的 mode/state/fallback 三键)
+//   - offload 兜底状态(报告统一输出 mode/state/fallback 三键)
 //   - dpid 守护选择(run/dpid_launcher.choice)
 //   - 自检各段汇总: 只有 {段 ID, 项目 ID, 状态} 与 ok/warn/fail/info 计数
 //     —— 不含任何具体值(自检 value/detail 里可能有 SSID 等)
@@ -133,8 +133,8 @@ func scrubSensitive(v interface{}) bool {
 	return false
 }
 
-// readCompatKV 从 JSON 文件取白名单键。
-func readCompatKV(path string, keys ...string) map[string]interface{} {
+// 保留原有报告字段。当前键存在时不回退到旧键，尤其要保留明确的 false。
+func readCompatOffload(path string) map[string]interface{} {
 	b, err := readStatusFile(path, statusCapsMaxBytes)
 	if err != nil {
 		return nil
@@ -143,14 +143,26 @@ func readCompatKV(path string, keys ...string) map[string]interface{} {
 	if json.Unmarshal(b, &m) != nil {
 		return nil
 	}
-	out := make(map[string]interface{}, len(keys))
-	for _, k := range keys {
-		if v, ok := m[k]; ok {
-			switch v.(type) {
-			case string, float64, bool, nil:
-				out[k] = v
-			}
-		}
+	out := make(map[string]interface{}, 3)
+	if mode, ok := m["mode"].(string); ok {
+		out["mode"] = mode
+	}
+	state, present := m["offload_state"]
+	if !present {
+		state = m["state"]
+	}
+	if text, ok := state.(string); ok {
+		out["state"] = text
+	}
+	fallback, present := m["fallback_active"]
+	if !present {
+		fallback = m["fallback"]
+	}
+	if value, ok := fallback.(bool); ok {
+		out["fallback"] = value
+	} else if !present && (fallback == float64(0) || fallback == float64(1)) {
+		// 旧报告允许 0/1，保留原来读者看到的数值类型。
+		out["fallback"] = fallback
 	}
 	if len(out) == 0 {
 		return nil
@@ -193,7 +205,7 @@ func buildCompatReport(hncDir string, c *scCtx) *compatReport {
 	rep.Caps = readCompatRawJSON(filepath.Join(hncDir, "run", "capabilities.json"))
 	rep.QdiscCaps = readCompatRawJSON(filepath.Join(hncDir, "run", "qdisc_caps.json"))
 	// offload 兜底: 只取三键(state 文本可能带 iface 名, 属于通用网卡名)
-	rep.Offload = readCompatKV(filepath.Join(hncDir, "run", "offload_guard.json"), "mode", "state", "fallback")
+	rep.Offload = readCompatOffload(filepath.Join(hncDir, "run", "offload_guard.json"))
 	if b, err := readStatusFile(filepath.Join(hncDir, "run", "dpid_launcher.choice"), 4096); err == nil {
 		if v := compatClean(strings.TrimSpace(string(b))); v != "" {
 			rep.DpidChoice = v

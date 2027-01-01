@@ -117,12 +117,15 @@ type actionReq struct {
 }
 
 type actionResp struct {
-	OK     bool   `json:"ok"`
-	Error  string `json:"error,omitempty"`
-	Detail string `json:"detail,omitempty"`
+	OK         bool              `json:"ok"`
+	Error      string            `json:"error,omitempty"`
+	Detail     string            `json:"detail,omitempty"`
+	JSONRepair *jsonRepairReport `json:"json_repair,omitempty"`
 	// v6.1.1 (HNC-01/03/04/08): 结构化结果, 旧客户端只读上面三个字段。
-	Status string            `json:"status,omitempty"`
-	Steps  map[string]string `json:"steps,omitempty"`
+	Status     string            `json:"status,omitempty"`
+	Steps      map[string]string `json:"steps,omitempty"`
+	UndoToken  string            `json:"undo_token,omitempty"`
+	ObservedAt int64             `json:"observed_at,omitempty"`
 }
 
 // handleAction POST /api/action
@@ -214,6 +217,31 @@ func (s *server) handleAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	s.runHTTPAction(w, r, tid, req)
+}
+
+// 只接收通过校验的动作。各入口自行选择锁和状态码，统一在操作结束后
+// 写审计和 HTTP 回执。额外明细默认不记录，仅诊断包和常规写入显式传入。
+func (s *server) runHTTPAction(w http.ResponseWriter, r *http.Request, tid string, req actionReq) {
+	finish := func(resp actionResp, status int, detail string) {
+		result := "ok"
+		if !resp.OK {
+			result = "error"
+		}
+		params := req.Params
+		switch req.Action {
+		case "dpi_rules_update":
+			// 下载诊断可能含临时 URL，只记模式和错误类别。
+			params = map[string]string{"mode": params["mode"]}
+			detail = ""
+		case "pair_new":
+			// 脚本详情仅返回给调用者。
+			detail = ""
+		}
+		auditLog(s.hncDir, tid, req.Action, redactSensitive(params), result, resp.Error+detail)
+		writeActionResp(w, status, resp)
+	}
+
 	// 从设置 HTTP 响应截止点之前起算，排队和脚本共用同一个时钟。
 	responseStart := time.Now()
 	if !prepareControlResponse(w, req.Action) {
@@ -225,22 +253,14 @@ func (s *server) handleAction(w http.ResponseWriter, r *http.Request) {
 		if !handled {
 			resp = actionDPIRulesUpdateContext(r.Context(), s.hncDir, req.Params)
 		}
-		outcome := "ok"
-		if !resp.OK {
-			outcome = "error"
-		}
-		// CDN 错误可能包含临时签名 URL，审计中只记录操作模式和错误类别。
-		auditLog(s.hncDir, tid, req.Action, map[string]string{"mode": req.Params["mode"]}, outcome, resp.Error)
-		writeActionResp(w, actionHTTPStatus(resp), resp)
+		finish(resp, actionHTTPStatus(resp), "")
 		return
 	}
 
 	// v5.20: 自检(selfcheck_run / selfcheck_export)是只读诊断, 最长 ~20s, 不进
 	// actionMu —— 否则自检期间所有写操作都要排队。自身串行化见 selfcheck_api.go。
 	if resp, ok := dispatchSelfcheckAction(s, req.Action, req.Params); ok {
-		auditLog(s.hncDir, tid, req.Action, redactSensitive(req.Params),
-			map[bool]string{true: "ok", false: "error"}[resp.OK], resp.Error)
-		writeActionResp(w, selfcheckActionStatus(resp), resp)
+		finish(resp, selfcheckActionStatus(resp), "")
 		return
 	}
 
@@ -248,9 +268,7 @@ func (s *server) handleAction(w http.ResponseWriter, r *http.Request) {
 	manualRepair := req.Action == "dataplane_verify_run" && wantsDPRepair(req.Params)
 	if req.Action == "dataplane_verify_run" && !manualRepair {
 		if resp, ok := dispatchDPVerifyContext(r.Context(), s, req.Action, req.Params); ok {
-			auditLog(s.hncDir, tid, req.Action, redactSensitive(req.Params),
-				map[bool]string{true: "ok", false: "error"}[resp.OK], resp.Error)
-			writeActionResp(w, actionHTTPStatus(resp), resp)
+			finish(resp, actionHTTPStatus(resp), "")
 			return
 		}
 	}
@@ -258,17 +276,7 @@ func (s *server) handleAction(w http.ResponseWriter, r *http.Request) {
 	// v5.36.0: 本机自训练工作台动作(含最长 1.2s pokeDPIDStudio 等待)在全局 actionMu 外执行,
 	// 避免阻塞局域网设备限速/拉黑并发写操作; 内部由 studioMu / fpStore.mu / sfp.mu 各自保护。
 	if resp, ok := dispatchStudioAction(s, req.Action, req.Params); ok {
-		st := http.StatusOK
-		if !resp.OK {
-			if resp.Error == "bad params" || isBadParamErr(resp.Error) {
-				st = http.StatusBadRequest
-			} else {
-				st = http.StatusInternalServerError
-			}
-		}
-		auditLog(s.hncDir, tid, req.Action, redactSensitive(req.Params),
-			map[bool]string{true: "ok", false: "error"}[resp.OK], resp.Error)
-		writeActionResp(w, st, resp)
+		finish(resp, actionHTTPStatus(resp), "")
 		return
 	}
 
@@ -276,10 +284,7 @@ func (s *server) handleAction(w http.ResponseWriter, r *http.Request) {
 	// 避免阻塞后台 autorate 与其他实时设备控制按钮长达 90 秒。
 	if req.Action == "debug_bundle" {
 		resp := runDebugBundleIsolated(s.hncDir)
-		st := actionHTTPStatus(resp)
-		auditLog(s.hncDir, tid, req.Action, redactSensitive(req.Params),
-			map[bool]string{true: "ok", false: "error"}[resp.OK], resp.Error+resp.Detail)
-		writeActionResp(w, st, resp)
+		finish(resp, actionHTTPStatus(resp), resp.Detail)
 		return
 	}
 
@@ -312,21 +317,7 @@ func (s *server) handleAction(w http.ResponseWriter, r *http.Request) {
 		// 手动规则/策略变更后让配额/时段控制器尽快重算(外部修改会被采纳为新基线)
 		s.limitCtl.Poke()
 	}
-	result := "ok"
-	if !resp.OK {
-		result = "error"
-	}
-	// rc3 修 N-5: 敏感字段(password/secret/token/pin)脱敏后再记 audit
-	// 避免 WiFi 密码明文落盘, 减少 MDLP / 云备份泄漏风险
-	auditParams := redactSensitive(req.Params)
-	// v5.22: pair_new 的 Detail 是 pair_gen.sh 的 JSON, 含明文 PIN —— 不落审计
-	auditDetail := resp.Error + resp.Detail
-	if req.Action == "pair_new" {
-		auditDetail = resp.Error
-	}
-	auditLog(s.hncDir, tid, req.Action, auditParams, result, auditDetail)
-
-	writeActionResp(w, actionHTTPStatus(resp), resp)
+	finish(resp, actionHTTPStatus(resp), resp.Detail)
 }
 
 // dispatchAction 按 action 白名单分发(已通过 auth + rate limit + CSRF)
@@ -352,6 +343,19 @@ func dispatchActionAt(s *server, action string, p map[string]string, isLoopback 
 		return r
 	}
 
+	// 兼容入口保留小写 MAC 要求。显式双零走清除，其余由标准限速入口
+	// 校验；两条路径都要记录手动选择，即使某个方向与时段规则恰好相同。
+	if action == "template_apply" {
+		if !macRE.MatchString(p["mac"]) {
+			return actionResp{Error: "bad params", Detail: "invalid mac"}
+		}
+		down, up := p["rate_down"], p["rate_up"]
+		action = "rule_set"
+		if (down != "" || up != "") && (down == "" || isZeroRateStr(down)) && (up == "" || isZeroRateStr(up)) {
+			action = "rule_clear"
+		}
+	}
+
 	switch action {
 	case "sim_set": // 模拟环境(sim.go)
 		return actionSimSet(s, p)
@@ -369,10 +373,8 @@ func dispatchActionAt(s *server, action string, p map[string]string, isLoopback 
 		return s.limitCtl.manualResult(action, p, actionRuleSet(hncDir, p))
 	case "rule_clear":
 		return s.limitCtl.manualResult(action, p, actionRuleClear(hncDir, p))
-	case "bl_add":
-		return s.limitCtl.manualResult(action, p, actionBLAdd(hncDir, p))
-	case "bl_del":
-		return s.limitCtl.manualResult(action, p, actionBLDel(hncDir, p))
+	case "bl_add", "bl_del":
+		return s.manualBlacklist(action, p)
 	// v5.0 新增 action (B 路线 · 取代前端 kexec shell 的 13 个 backend)
 	case "delay_set":
 		return window.setDelay(hncDir, p)
@@ -392,8 +394,6 @@ func dispatchActionAt(s *server, action string, p map[string]string, isLoopback 
 		return actionClientIsolationSet(s, p)
 	case "flywheel_exclude_set": // rc35: manage VPN/proxy flywheel exclusion list
 		return actionFlywheelExcludeSet(hncDir, p)
-	case "template_apply":
-		return actionTemplateApply(hncDir, p)
 	case "hotspot_start":
 		return actionHotspotStart(hncDir)
 	case "hotspot_stop":
@@ -610,20 +610,6 @@ func isZeroRateStr(r string) bool {
 func numberStringPositive(s string) bool {
 	v, err := strconv.ParseFloat(strings.TrimSpace(s), 64)
 	return err == nil && v > 0
-}
-
-func rateStringPositive(r string) bool {
-	r = strings.TrimSpace(strings.ToLower(r))
-	if r == "" || isZeroRateStr(r) {
-		return false
-	}
-	for _, suf := range []string{"kbit", "mbit", "gbit"} {
-		if strings.HasSuffix(r, suf) {
-			n, err := strconv.Atoi(strings.TrimSuffix(r, suf))
-			return err == nil && n > 0
-		}
-	}
-	return numberStringPositive(r)
 }
 
 // blProcNetRoutePath 默认路由表路径(单测可替换为临时路由表 fixture)。
@@ -1359,10 +1345,17 @@ func scriptExecutionLimits(script string, args ...string) (int, int) {
 		timeoutSec = 30
 	case "encdns_sync.sh", "connblock_sync.sh": // 按规则和协议栈同步，旧设备逐条调用
 		timeoutSec = 60
+		if script == "encdns_sync.sh" && len(args) > 0 && args[0] == "--counters" {
+			limit = scriptJSONLimit
+		}
+	case "dns_takeover.sh":
+		if len(args) > 0 && args[0] == "counters" {
+			limit = scriptJSONLimit
+		}
 	case "hnc_offload_guard.sh": // v5.18: apply 含 check_offload 5s 采样 + hotspotd IPC
 		timeoutSec = 25
 		if len(args) > 0 && args[0] == "apply" {
-			limit = 4096
+			limit = scriptJSONLimit
 		}
 	case "json_doctor.sh":
 		timeoutSec = 20
@@ -1475,23 +1468,26 @@ func actionClsactModeSet(hncDir string, p map[string]string) actionResp {
 	}
 
 	rc, out := runBin(hncDir, "hnc_offload_guard.sh", "apply")
-	st := strings.TrimSpace(lastLine(strings.TrimSpace(out)))
 	var guard struct {
 		Mode   string `json:"mode"`
 		State  string `json:"offload_state"`
 		Reason string `json:"reason_code"`
 		Clsact string `json:"clsact"`
-		Active bool   `json:"fallback_active"`
+		Active *bool  `json:"fallback_active"`
+		HWNAT  string `json:"hwnat"`
 	}
-	if rc != 0 || json.Unmarshal([]byte(st), &guard) != nil || guard.Mode != mode || guard.State == "" || guard.Clsact == "" {
+	st, ok := decodeScriptJSON(out, &guard)
+	if rc != 0 || !ok || guard.Mode != mode || guard.State == "" || guard.Clsact == "" || guard.Active == nil {
 		return actionResp{OK: false, Error: "mode pending sync", Status: actionStatusPendingSync, Detail: "模式已保存，运行状态尚未核验"}.withStep("config", actionStepVerified).withStep("runtime", actionStepPending)
 	}
 	status := actionStatusApplied
 	step := actionStepApplied
+	needGuard := mode == "on" || mode == "auto" && guard.Clsact != "off"
 	if guard.Reason == "restore_failed" || guard.Reason == "tether_setting_failed" ||
-		(mode == "on" && (!guard.Active || guard.Clsact != "installed")) ||
-		(mode == "off" && (guard.Active || guard.Clsact != "off")) ||
-		(mode == "auto" && (guard.Clsact == "failed" || guard.Clsact == "degraded")) {
+		guard.HWNAT == "failed" || guard.HWNAT == "detected_no_knob" ||
+		(needGuard && (!*guard.Active || guard.Clsact != "installed")) ||
+		(mode == "off" && (*guard.Active || guard.Clsact != "off")) ||
+		(mode == "auto" && guard.State == "UNKNOWN") {
 		status = actionStatusPartial
 		step = actionStepPartial
 	}
@@ -1517,7 +1513,7 @@ func isBadParamErr(msg string) bool {
 // key 比较大小写不敏感.
 var sensitiveKeys = map[string]bool{
 	"password": true, "pass": true,
-	"secret": true, "token": true,
+	"secret": true, "token": true, "undo_token": true,
 	"pin": true,
 }
 

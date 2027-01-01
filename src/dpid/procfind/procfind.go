@@ -12,6 +12,7 @@ package procfind
 
 import (
 	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -136,10 +137,29 @@ func (fs FS) Table() map[int]Row {
 
 // Def 「找一个 HNC 进程」的定义。
 type Def struct {
+	daemon   string   // 同一程序也有一次性入口时，完整核验程序名和常驻参数。
 	Self     bool     // 是自己(httpd) → 直接返回 SelfPID
 	PIDFiles []string // 相对 <hncDir>/run/ 的 pid 文件, 按序尝试
 	Key      string   // pidfile 校验: cmdline 必含(cmdline 为空时回退校验 stat comm)
 	ScanKey  string   // pidfile 全失效时扫 /proc: cmdline 必含(空则不扫)
+}
+
+func (fs FS) matches(d Def, pid int, key, comm string) bool {
+	if d.daemon != "" {
+		if raw, err := fs.ReadFile("/proc/" + strconv.Itoa(pid) + "/cmdline"); err == nil && len(raw) != 0 {
+			program, args, _ := strings.Cut(string(raw), "\x00")
+			return filepath.Base(program) == d.daemon && DaemonArgs(d.daemon, args)
+		}
+		return comm == d.daemon
+	}
+	if cl := fs.Cmdline(pid); cl != "" {
+		return strings.Contains(cl, key)
+	}
+	// 只有 PID 文件路径且 stat 短名匹配时才允许空 cmdline。
+	if len(key) > 15 {
+		key = key[:15]
+	}
+	return comm != "" && strings.Contains(comm, key)
 }
 
 // FindPID 统一查找: Self → pidfile(存活非僵尸 + cmdline 或 stat comm 含 Key)
@@ -187,22 +207,7 @@ func (fs FS) FindPID(d Def, hncDir string, tab map[int]Row) int {
 			}
 			comm = c
 		}
-		if d.Key == "" {
-			return pid
-		}
-		cl := fs.Cmdline(pid)
-		if cl != "" {
-			if strings.Contains(cl, d.Key) {
-				return pid
-			}
-			continue
-		}
-		// cmdline 为空时严禁无条件放行, 仅当 stat comm 匹配 Key 时回退放行。
-		key := d.Key
-		if len(key) > 15 {
-			key = key[:15]
-		}
-		if comm != "" && strings.Contains(comm, key) {
+		if d.Key == "" || fs.matches(d, pid, d.Key, comm) {
 			return pid
 		}
 	}
@@ -221,7 +226,7 @@ func (fs FS) FindPID(d Def, hncDir string, tab map[int]Row) int {
 		if pid == fs.SelfPID || isDeadState(tab[pid].State) {
 			continue
 		}
-		if strings.Contains(fs.Cmdline(pid), d.ScanKey) {
+		if fs.matches(d, pid, d.ScanKey, "") {
 			return pid
 		}
 	}
@@ -234,12 +239,12 @@ func (fs FS) FindPID(d Def, hncDir string, tab map[int]Row) int {
 // hnc_dpid_supervisor 误认成 dpid(dpid 已死却报「在跑」)。
 var specs = map[string]Def{
 	"hnc_httpd": {Self: true, Key: "httpd"},
-	"hotspotd":  {PIDFiles: []string{"hotspotd.pid"}, Key: "hotspotd", ScanKey: "bin/hotspotd"},
-	"hnc_dpid":  {PIDFiles: []string{"dpid.child.pid", "dpid.pid"}, Key: "dpid", ScanKey: "bin/hnc_dpid -config"},
+	"hotspotd":  {daemon: "hotspotd", PIDFiles: []string{"hotspotd.pid"}, Key: "hotspotd", ScanKey: "bin/hotspotd"},
+	"hnc_dpid":  {daemon: "hnc_dpid", PIDFiles: []string{"dpid.child.pid", "dpid.pid"}, Key: "dpid", ScanKey: "bin/hnc_dpid -config"},
 	// dpid 守护 = C hnc_launcher(v5.33 起唯一一种; 由它持锁写 dpid_guard.pid,
 	// 看门狗拉起时写 launcher.pid)。原来按 shell guard 的名字认, C launcher 一直认不出。
-	"dpid_guard": {PIDFiles: []string{"dpid_guard.pid", "launcher.pid"}, Key: "hnc_launcher", ScanKey: "bin/hnc_launcher"},
-	"watchdog":   {PIDFiles: []string{"watchdog.pid"}, Key: "watchdog", ScanKey: "hnc_watchdog"},
+	"dpid_guard": {daemon: "hnc_launcher", PIDFiles: []string{"dpid_guard.pid", "launcher.pid"}, Key: "hnc_launcher", ScanKey: "bin/hnc_launcher"},
+	"watchdog":   {daemon: "hnc_watchdog", PIDFiles: []string{"watchdog.pid"}, Key: "watchdog", ScanKey: "hnc_watchdog"},
 	// v5.33: offload_guard / clsact_wd 两个 shell 常驻循环已删(Go 看门狗调度)。
 }
 

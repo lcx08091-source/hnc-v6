@@ -6,13 +6,14 @@ import (
 )
 
 func TestDelayStatus630(t *testing.T) {
-	// 旧版没有接口状态文件或 IFB 保护记录时仍能识别六字段回执。
+	// 旧版六字段回执仍需有对应的 IFB 记录，缺失时必须等待重新核验。
 	// 明确停用、换代或有新写入尚未完成时，旧回执不能证明已经生效。
 	for _, tc := range []struct {
 		name, state, ifb, mode string
 	}{
-		{"legacy", "", "", "full"},
-		{"legacy_empty", "\n", "", "full"},
+		{"legacy", "", "6 10 0 1", "full"},
+		{"missing_ifb", "ACTIVE:wlan2", "", "none"},
+		{"legacy_empty", "\n", "6 10 0 1", "full"},
 		{"active", "ACTIVE:wlan2", "6 10 0 1", "full"},
 		{"down_pending", "ACTIVE:wlan2", "6 10 0 1", "none"},
 		{"down_stale", "ACTIVE:wlan2", "6 10 0 1", "none"},
@@ -122,6 +123,8 @@ func TestDelayStatusMulti630(t *testing.T) {
 			t.Setenv("HNC_SYS_NET", root)
 			writeFileT(t, filepath.Join(root, "wlan2", "ifindex"), "5\n")
 			writeFileT(t, filepath.Join(root, "wlan3", "ifindex"), "4\n")
+			writeFileT(t, filepath.Join(root, "ifb0", "ifindex"), "6\n")
+			writeFileT(t, filepath.Join(dir, "run", "tc_netem_ifb0.5"), "6 10 2 1\n")
 			writeFileT(t, filepath.Join(dir, "run", "hnc_state"), "ACTIVE:wlan3\n")
 			writeFileT(t, filepath.Join(dir, "run", "tc_delay_5"), "wlan2 5 21 2 1 "+tc.receipt+"\n")
 			if tc.primary != "" {

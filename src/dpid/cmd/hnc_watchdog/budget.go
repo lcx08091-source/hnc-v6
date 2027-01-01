@@ -33,7 +33,7 @@ import (
 // ── 可替换的外部调用点(测试用, 默认 = 生产行为) ──────────────────────────
 var (
 	// runActionFn 执行 watchdog.sh action <name>。
-	runActionFn = runAction
+	runActionFn = executeAction
 	// runV6SyncFn fork bin/v6_sync.sh。
 	runV6SyncFn = runV6Sync
 	// runStatsSampleFn fork bin/stats_sample.sh。
@@ -50,7 +50,7 @@ var (
 	actSnapshotFn = actReader.Get
 	// nowFn 当前时间(budget_test 用假时钟推进; restoreThrottle 窗口滚动也用它)。
 	nowFn = time.Now
-	// runStatsFn runAction 的记账回调(默认写 wdActions, 测试可替换)。
+	// runStatsFn 为直接执行的辅助命令记账，恢复调度另带核验结果。
 	runStatsFn = wdActions.record
 	// wdActionsFlushFn 动作记账落盘(默认写 run/watchdog_actions.json, 测试可替换)。
 	wdActionsFlushFn = wdActions.flush
@@ -165,7 +165,7 @@ func (ls *loopState) tick(state wdState) time.Duration {
 			logf("清理过期快照: %v", err)
 		}
 		rotateLogIfBig()
-		_ = runActionFn("rotate_logs")
+		_ = runAction("rotate_logs")
 		ls.lastLogRotate = now
 	}
 
@@ -183,12 +183,14 @@ func (ls *loopState) tick(state wdState) time.Duration {
 
 	// rc17 hotspotd dedupe —— v5.25: 纯防御性清理, 每 10 分钟一次即可(原来每轮 fork 一次 watchdog.sh)
 	if now.Sub(ls.lastPrune) >= pruneDupEvery {
-		_ = runActionFn("prune_dup_hotspotd")
+		_ = runAction("prune_dup_hotspotd")
 		ls.lastPrune = now
 	}
 
 	// v5.28 A2: 每分钟原子写一次动作记账(随现有落盘节奏, 不新开循环)。
-	if now.Sub(ls.lastActFlush) >= actionsFlushEvery {
+	// 状态机可能执行持续几十秒的恢复动作。必须以动作结束后的时间划定窗口。
+	now = nowFn()
+	if now.Sub(ls.lastActFlush) >= actionsFlushEvery || now.Unix() < ls.lastActFlush.Unix() {
 		if err := wdActionsFlushFn(actionsFile, now); err != nil {
 			logf("action stats flush: %v", err)
 		}

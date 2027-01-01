@@ -375,13 +375,12 @@
 
   // Paint the default scene at source resolution. One scene for the
   // viewport, independent of the number, positions or shapes of glass panels.
-  function background() {
+  function paintBackground() {
     const dark = root.dataset.theme==='dark';
     if (!scene || root.dataset.glass!=='liquid' || root.dataset.wpReady) return;
     const w=innerWidth, h=innerHeight;
     const key=[dark,w,h].join('/');
-    if (scene.dataset.scene===key) return;
-    scene.dataset.scene=key;
+    if (scene.dataset.scene===key && scene.firstElementChild) return;
     const node=document.createElement('canvas'), ctx=node.getContext('2d');
     const resolution=Math.min(2,Math.max(1,devicePixelRatio),1900/Math.max(w,h));
     node.className='current';
@@ -418,7 +417,17 @@
     paint(ridge,[[0,hue('#ba8c79','#fff0d8')],[.5,hue('#814f4085','#f6d4c5a9')],[1,hue('#76432400','#ffe8d100')]],-.38,423,322,350,246);
     const low='M-31 481C128 462 241 653 425 481V880H-31Z';
     paint(low,[[0,hue('#0d0e15','#d1ddf3')],[.52,hue('#171e27','#c0cfee')],[.91,hue('#42455b','#c8c7e3')],[1,hue('#a49297','#ffede1')]],.27,126,805,409,282);
-    scene.replaceChildren(node);
+    if (typeof scene.replaceChildren==='function') scene.replaceChildren(node);
+    else {
+      scene.textContent='';
+      scene.appendChild(node);
+    }
+    scene.dataset.scene=key;
+  }
+  // 装饰画布不可用时仍要注册触控与图表。仅在绘制成功后缓存尺寸，允许重试。
+  function background() {
+    try { paintBackground(); }
+    catch (e) { console.warn('液态背景绘制失败', e); }
   }
   let resizeFrame;
   window.addEventListener('resize',()=>{

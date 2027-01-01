@@ -157,7 +157,7 @@ func (v filterSync) matchesSource(dir string, x connSources) bool {
 	return v.State == actionStepVerified && v.Source == x.digest() && v.Iface == readHotspotIfaceName(dir)
 }
 
-func (s *server) effectiveBlocks(x connSources, now time.Time) connBlockFile {
+func (s *server) effectiveBlocks(x connSources, now time.Time) (connBlockFile, error) {
 	f := connBlockFile{Items: make([]connBlock, 0, len(x.blocks.Items))}
 	for _, it := range x.blocks.Items {
 		if !dpiCtlSkipMAC(it.MAC) {
@@ -165,13 +165,17 @@ func (s *server) effectiveBlocks(x connSources, now time.Time) connBlockFile {
 		}
 	}
 	if len(x.apps.TimeLimits) > 0 || len(x.apps.CategoryBlocks) > 0 {
-		for _, it := range s.connBlockDerivedFrom(x, now) {
+		derived, err := s.connBlockDerivedFrom(x, now)
+		if err != nil {
+			return connBlockFile{}, err
+		}
+		for _, it := range derived {
 			if !dpiCtlSkipMAC(it.MAC) {
 				f.Items = append(f.Items, it)
 			}
 		}
 	}
-	return f
+	return f, nil
 }
 
 func (s *server) blocksForAPI(mac string, now time.Time) ([]connBlock, bool, bool) {
@@ -181,7 +185,10 @@ func (s *server) blocksForAPI(mac string, now time.Time) ([]connBlock, bool, boo
 		return nil, false, true
 	}
 	var out []connBlock
-	all := s.effectiveBlocks(x, now)
+	all, err := s.effectiveBlocks(x, now)
+	if err != nil {
+		return nil, false, true
+	}
 	for _, it := range all.Items {
 		if it.MAC == mac {
 			out = append(out, it)

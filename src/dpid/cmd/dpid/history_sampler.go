@@ -4,6 +4,7 @@ import (
 	"sync"
 	"time"
 
+	"hnc.io/dpid/activity"
 	"hnc.io/dpid/output"
 )
 
@@ -13,26 +14,31 @@ func startHistorySampler(sw *output.Writer, wake <-chan struct{}, workers *sync.
 	sampler := output.NewHistorySampler(sw)
 	sampler.Tick(time.Now())
 	finish := make(chan struct{})
-	workers.Add(1)
-	go func() {
-		defer workers.Done()
-		cur := historySampleEvery(actReader.Get(), output.HistorySampleEvery)
-		tk := time.NewTicker(cur)
-		defer tk.Stop()
-		for {
-			select {
-			case <-finish:
-				sampler.Tick(time.Now())
-				return
-			case <-wake:
-			case at := <-tk.C:
-				sampler.Tick(at)
-			}
-			if want := historySampleEvery(actReader.Get(), output.HistorySampleEvery); want != cur {
-				cur = want
-				tk.Reset(cur)
-			}
-		}
-	}()
+	workers.Go(func() {
+		runActivityTicker(finish, wake, func(s activity.Snapshot) time.Duration {
+			return historySampleEvery(s, output.HistorySampleEvery)
+		}, sampler.Tick)
+		sampler.Tick(time.Now())
+	})
 	return sync.OnceFunc(func() { close(finish) })
+}
+
+// 唤醒只调整采样周期，不立即刷盘。相同档位的连续通知不能推迟下次采样。
+func runActivityTicker(done, wake <-chan struct{}, every func(activity.Snapshot) time.Duration, tick func(time.Time)) {
+	cur := every(actReader.Get())
+	tk := time.NewTicker(cur)
+	defer tk.Stop()
+	for {
+		select {
+		case <-done:
+			return
+		case <-wake:
+		case at := <-tk.C:
+			tick(at)
+		}
+		if want := every(actReader.Get()); want != cur {
+			cur = want
+			tk.Reset(cur)
+		}
+	}
 }

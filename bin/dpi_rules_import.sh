@@ -22,7 +22,6 @@ LOG_DIR="$HNC_DIR/logs"
 DST="$ETC/dpi_rules.d/99-user-custom.json"
 LOG="$LOG_DIR/dpi_rules_import.log"
 
-mkdir -p "$ETC" "$ETC/dpi_rules.d" "$RUN" "$LOG_DIR" 2>/dev/null || true
 log(){ echo "[$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null)] [DPI-RULES] $*" >> "$LOG" 2>/dev/null || true; }
 TMP=""
 IN_TMP=""
@@ -167,7 +166,8 @@ merge_rules_json(){
           re = val_end(s, ve, p)
           raw = substr(s, p, re - p)
           gsub(/^[ \t\r\n]+|[ \t\r\n]+$/, "", raw)
-          rid = extract_rule_id(s, p, re)
+          rid = tolower(extract_rule_id(s, p, re))
+          gsub(/^[ \t\r\n]+|[ \t\r\n]+$/, "", rid)
           if (tag == "old") {
             old_n++
             old_raw[old_n] = raw
@@ -210,10 +210,7 @@ merge_rules_json(){
         out_n++
         out_raw[out_n] = new_raw[new_idx[rid]]
       } else {
-        if (rid != "") {
-          if (emitted[rid]) continue
-          emitted[rid] = 1
-        }
+        # 未被替换的旧项保持原序，采集器按最后一条有效记录判定归属。
         out_n++
         out_raw[out_n] = old_raw[i]
       }
@@ -236,6 +233,8 @@ merge_rules_json(){
 
 # HTTP 接口转发末行。现有通道只确认写入重载通知，无法确认进程已采用本次规则。
 report_rules_change(){
+  # 重载通知不参与目录交换，释放锁后再调用下游脚本。
+  exec 8<&-
   if [ "${HNC_DPI_RULES_NO_REBIND:-0}" = "1" ]; then
     _notification=skipped
   elif sh "$HNC_DIR/bin/dpi_rebind.sh" --rules-reload >/dev/null; then
@@ -249,15 +248,51 @@ report_rules_change(){
   echo "ok: $_result"
 }
 
+# 和启动同步、httpd、dpid 一起锁住不会被换走的 etc 目录。
+# 只读导出不创建任何目录。中断后也可以直接从原目录取回自定义规则。
+empty_export(){ echo '{"schema_version":"1.0","rules_version":"empty","rules":[]}'; }
+if [ "${1:-}" = --export ]; then
+  if [ ! -e "$ETC" ] && [ ! -L "$ETC" ]; then empty_export; exit 0; fi
+else
+  mkdir -p "$ETC" "$RUN" "$LOG_DIR" 2>/dev/null || fail "cannot create rules directories"
+fi
+[ -d "$ETC" ] && [ ! -L "$ETC" ] || fail "invalid etc directory"
+exec 8< "$ETC" || exit 1
+if command -v flock >/dev/null 2>&1; then
+  flock -x -n 8 8<&8 || fail "DPI 规则正在更新，请稍后重试"
+else
+  "$HNC_DIR/bin/hnc_dpid" -lock-rules 8<&8 || fail "无法取得 DPI 规则锁"
+fi
+RT="$ETC/dpi_rules.d"
+[ ! -L "$RT" ] || fail "invalid rules directory"
+if [ ! -d "$RT" ]; then
+  [ ! -e "$RT" ] || fail "invalid rules directory"
+  _previous=""
+  for d in "$ETC"/.dpi_rules_sync.old.*; do
+    [ -e "$d" ] || [ -L "$d" ] || continue
+    [ -d "$d" ] && [ ! -L "$d" ] && [ -z "$_previous" ] || fail "interrupted rules sync requires recovery"
+    _previous="$d"
+  done
+  if [ -n "$_previous" ]; then
+    if [ "${1:-}" = --export ]; then
+      DST="$_previous/99-user-custom.json"
+    else
+      mv "$_previous" "$RT" || fail "cannot restore interrupted rules sync"
+    fi
+  fi
+fi
+if [ "${1:-}" = --export ]; then
+  [ ! -L "$DST" ] || fail "invalid custom rules"
+  if [ -f "$DST" ]; then cat "$DST" || exit 1
+  elif [ ! -e "$DST" ]; then empty_export
+  else fail "cannot export custom rules"; fi
+  exit 0
+fi
+mkdir -p "$RT" || fail "cannot create rules directory"
+[ ! -L "$DST" ] && { [ ! -e "$DST" ] || [ -f "$DST" ]; } || fail "invalid custom rules"
+
 MERGE_MODE=0
 case "${1:-}" in
-  --export)
-    # 导出用户导入的规则(99-user-custom)。策展集不导出(那属于模块本体,
-    # 由 data/dpi_rules.d/ 版本化维护)。
-    if [ -f "$DST" ]; then cat "$DST"
-    else echo '{"schema_version":"1.0","rules_version":"empty","rules":[]}'; fi
-    exit 0
-    ;;
   --reset)
     rm -f "$DST" 2>/dev/null || fail "cannot remove custom rules"
     log "reset custom rules"

@@ -46,7 +46,7 @@ INJECT
                 grep -q 'delay 10ms loss 1%' "$HNC_DIR/tc-ifb0.leaf" && [ ! -e "$HNC_DIR/run/tc_delay_5" ] ;;
         *)
             [ "$rc" = 0 ] && grep -qx DELAY_VERIFY=verified "$HNC_DIR/out" &&
-                grep -Fxq "wlan2 5 40 0 $loss full" "$HNC_DIR/run/tc_delay_5" &&
+                grep -Fxq "wlan2 5 40 0 $loss full ifb0:6" "$HNC_DIR/run/tc_delay_5" &&
                 grep -Fq "delay 20ms loss $loss%" "$HNC_DIR/tc-wlan2.leaf" &&
                 grep -Fq "delay 20ms loss $loss%" "$HNC_DIR/tc-ifb0.leaf" ;;
     esac); then test_pass

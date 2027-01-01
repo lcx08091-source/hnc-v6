@@ -1,79 +1,55 @@
-// recorder.go — v5.29 T4: 流量录制(只录已被解析成事件的握手类原始包)。
-//
-// 开关: run/capture_record.request(内容 = 录制分钟数, 1~30, 默认 10)。
-// dpid 看到后开始把 DNS / TLS ClientHello(含 QUIC Initial)/ HTTP 请求头
-// 事件对应的原始包写成标准 pcap(LINKTYPE_RAW=101, 以太网帧剥掉 14 字节
-// 头只留 IP 包):
-//
-//	run/capture_rec/rec-YYYYMMDD-HHMMSS.pcap
-//
-// 停止条件: 到时(分钟数)、单文件 20 MB、run/capture_record.stop 出现。
-// 到时/到量即停并删除请求文件; 结束后整个文件移到 <hnc>/exports/(名字
-// 保持 rec-*.pcap, /api/exports 需认这个名字)。
-//
-// 写盘在后台 goroutine; 抓包回调里只做非阻塞入队(select default 丢弃,
-// 照 label_samples.go 的做法)。没在录时 Offer 只是一次原子读(不持锁)。
-//
-// 除了已产出事件的包, 还录「正在重组的握手首段」(Event.asmPending: TCP
-// ClientHello 首段挂进重组表 / QUIC Initial 还没凑齐 CRYPTO 流)——
-// Chrome 带 X25519MLKEM768 的 ClientHello 必然拆两段, 只录产出事件的末段
-// 的话, 回放拼不出来。状态写 run/capture_rec/status.json
-// {recording, started_at, minutes, bytes, path}(前端显示用)。
-//
-// 隐私边界(硬约束): 只录这四类事件的包, 不录完整流量; 界面提示
-// 「录制内容包含连接设备访问的域名, 只存本机、请勿随意分享」。
+// recorder.go 仅录已解析的 DNS、TLS、HTTP 握手事件与重组首段。
+// 请求与回执协议见 recordctl。文件从 exports/.staging 完整写入后再发布。
+// 录制包含连接设备访问的域名，只存本机，请勿随意分享。
 package capture
 
 import (
 	"encoding/binary"
 	"encoding/json"
-	"fmt"
-	"io"
+	"errors"
+	"log"
+	"maps"
 	"os"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"hnc.io/dpid/recordctl"
+	"hnc.io/dpid/runfs"
 )
 
 const (
 	recLinkTypeRAW   = 101
 	recQueueLen      = 1024
 	recMaxFileBytes  = 20 << 20
+	recHeaderBytes   = 24
 	recStatusEvery   = 2 * time.Second
 	recPollEvery     = 2 * time.Second
 	recIdlePollEvery = 10 * time.Second
-	recDefaultMin    = 10
-	recMaxMinutes    = 30
 	recEthernetBytes = 14
 )
 
-// ethertype v4/v6(剥以太网头时校验)。
 var ethTypes = map[uint16]bool{0x0800: true, 0x86dd: true}
 
-// DefaultRecorder dpid main 里 NewRecorder 后存进来(rawsocket 的热路径
-// 只做一次原子 Load, 不持锁)。
+// DefaultRecorder 由持有 dpid.lock 的主进程安装，抓包回调只做原子读。
 var DefaultRecorder atomic.Value
 
-// Recorder 全进程一个(dpid main 创建并启动)。
 type Recorder struct {
-	hncDir string // exports/ 的根
-	runDir string // run/
+	hncDir, runDir string
+	source         func() (mode, reason string)
+	closing        atomic.Bool
+	quit, closed   chan struct{}
 
-	mu   sync.Mutex
-	sess atomic.Pointer[recSession] // 热路径只做 Load; 起停在 mu 内
-
-	startedAt time.Time
-	minutes   int
-}
-
-type recSession struct {
-	bytes    atomic.Int64
-	path     string
-	f        *os.File
-	queue    chan recItem
-	done     chan struct{} // 关 = 停止
-	finished chan struct{} // writeLoop 收尾(落盘 + 搬运)完成后关
+	// pollLoop 独占请求领取和等待时限，写入器独占文件和最终保存回执。
+	waitingSince  time.Time
+	needsRecovery bool
+	sess          atomic.Pointer[recSession]
+	mu            sync.Mutex
+	startedAt     time.Time
+	minutes       int
+	last          map[string]any
+	retry         bool
 }
 
 type recItem struct {
@@ -81,11 +57,20 @@ type recItem struct {
 	ts   time.Time
 }
 
-// NewRecorder 创建并启动轮询循环(请求文件 / 到时 / stop)。
-func NewRecorder(hncDir, runDir string) *Recorder {
-	r := &Recorder{hncDir: hncDir, runDir: runDir}
+// NewRecorder 仅在进程已取得独占锁后调用。source 每次读取当下的采集模式。
+func NewRecorder(hncDir, runDir string, source func() (string, string)) *Recorder {
+	r := &Recorder{hncDir: hncDir, runDir: runDir, source: source, quit: make(chan struct{}), closed: make(chan struct{})}
+	r.recoverPrevious()
 	go r.pollLoop()
 	return r
+}
+
+// Close 先禁止领取新请求，再等待最后一批事件和文件收尾完成。可与退出信号并发调用。
+func (r *Recorder) Close() {
+	if r.closing.CompareAndSwap(false, true) {
+		close(r.quit)
+	}
+	<-r.closed
 }
 
 // Offer 抓包回调里调用(非阻塞, 判不了/满了就丢)。ethernet = 链路是以太网
@@ -93,7 +78,7 @@ func NewRecorder(hncDir, runDir string) *Recorder {
 // 只录握手类事件。
 func (r *Recorder) Offer(ethernet bool, frame []byte, ev Event) {
 	s := r.sess.Load()
-	if s == nil {
+	if s == nil || s.closing.Load() {
 		return
 	}
 	switch ev.Kind {
@@ -123,24 +108,23 @@ func (r *Recorder) Offer(ethernet bool, frame []byte, ev Event) {
 	}
 }
 
-// Status 当前录制状态(前端显示)。
-func (r *Recorder) Status() map[string]interface{} {
+// Status 返回独立快照。收尾中的会话仍归本写入器所有，不能被新请求替换。
+func (r *Recorder) Status() map[string]any {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	s := r.sess.Load()
-	st := map[string]interface{}{"recording": false}
-	if s != nil {
-		st["recording"] = true
-		st["started_at"] = r.startedAt.Unix()
-		st["minutes"] = r.minutes
-		st["bytes"] = s.bytes.Load()
-		st["path"] = s.path
+	if s := r.sess.Load(); s != nil {
+		if s.closing.Load() {
+			return map[string]any{"recording": false, "state": "stopping", "stopping": true}
+		}
+		return map[string]any{"recording": true, "state": "recording", "started_at": r.startedAt.Unix(), "minutes": r.minutes, "bytes": s.bytes.Load(), "path": s.path}
 	}
-	return st
+	if r.last != nil {
+		return maps.Clone(r.last)
+	}
+	return map[string]any{"recording": false, "state": "idle"}
 }
 
-func (r *Recorder) statusFile() string { return filepath.Join(r.runDir, "capture_rec", "status.json") }
-func (r *Recorder) recDir() string     { return filepath.Join(r.runDir, "capture_rec") }
+func (r *Recorder) recDir() string { return filepath.Join(r.runDir, "capture_rec") }
 func (r *Recorder) stagingDir() string {
 	if r.hncDir != "" {
 		return filepath.Join(r.hncDir, "exports", ".staging")
@@ -149,303 +133,232 @@ func (r *Recorder) stagingDir() string {
 }
 
 func (r *Recorder) pollLoop() {
+	defer close(r.closed)
+	timer := time.NewTimer(recIdlePollEvery)
+	defer timer.Stop()
 	for {
-		// 录制中 2 秒查一次停止条件; 空闲 10 秒看一次请求文件(dpid 常驻,
-		// 不为一个很少用的功能每 2 秒醒一次)
-		if r.sess.Load() != nil {
-			time.Sleep(recPollEvery)
-		} else {
-			time.Sleep(recIdlePollEvery)
+		select {
+		case <-r.quit:
+			r.finishLocked()
+			c, err := recordctl.Lock(r.runDir)
+			if err != nil {
+				log.Printf("录制器退出时无法核对请求 %v", err)
+				return
+			}
+			defer c.Close()
+			if !r.retryFinal(c) && (recordctl.Present(c.Claimed) || recordctl.Present(c.Request) || recordctl.Present(c.Stop)) {
+				r.complete(c, cancelled())
+			}
+			return
+		case <-timer.C:
+			r.pollTick()
+			delay := recIdlePollEvery
+			if r.sess.Load() != nil || !r.waitingSince.IsZero() {
+				delay = recPollEvery
+			}
+			timer.Reset(delay)
 		}
-		r.pollTick()
 	}
 }
 
-// pollTick 一轮: 在录 → 查停止条件; 没在录 → 看请求文件(测试直接驱动)。
+// 先原子改名领取，再读时长并核对来源。检查期间允许 httpd 发停止命令，
+// 真正开录前持锁复查，确保收到取消回执的请求永远不会重新启动。
 func (r *Recorder) pollTick() {
 	if r.sess.Load() != nil {
 		r.pollOnce()
 		return
 	}
-	req := filepath.Join(r.runDir, "capture_record.request")
-	stop := filepath.Join(r.runDir, "capture_record.stop")
-	if _, err := os.Stat(req); err != nil {
-		_ = os.Remove(stop) // 没在录也没请求: 残留的 stop 不能留给下一次录制
+	if r.closing.Load() {
 		return
 	}
-	// 先读分钟数再删(rc1 先删后读, 分钟数恒为默认 10)
-	minutes := r.parseRequest()
-	if _, err := os.Stat(stop); err == nil {
-		_ = os.Remove(stop) // stop 与 request 同时在 → 直接取消
-		return
+	if r.needsRecovery {
+		r.recoverPrevious()
+		if r.needsRecovery {
+			return
+		}
 	}
-	r.start(minutes)
-}
-
-// parseRequest 读 request 文件并删之, 返回分钟数(1~30; 坏值/空 = 默认 10)。
-func (r *Recorder) parseRequest() int {
-	req := filepath.Join(r.runDir, "capture_record.request")
-	b, err := os.ReadFile(req)
-	_ = os.Remove(req)
+	c, err := recordctl.Lock(r.runDir)
 	if err != nil {
-		return recDefaultMin
+		log.Printf("无法检查录制请求 %v", err)
+		return
 	}
-	var v int
-	if n, _ := fmt.Sscanf(string(b), "%d", &v); n == 1 && v >= 1 && v <= recMaxMinutes {
-		return v
+	if r.retryFinal(c) {
+		c.Close()
+		return
 	}
-	return recDefaultMin
+	if recordctl.Present(c.Stop) {
+		r.waitingSince = time.Time{}
+		r.complete(c, cancelled())
+		c.Close()
+		return
+	}
+	// 等待来源期间必须继续核对原领取文件，消失即结束，不能改领另一份。
+	if r.waitingSince.IsZero() && !recordctl.Present(c.Claimed) {
+		if err := os.Rename(c.Request, c.Claimed); err != nil {
+			if !os.IsNotExist(err) {
+				log.Printf("无法领取录制请求 %v", err)
+			}
+			c.Close()
+			return
+		}
+	}
+	c.Close()
+
+	minutes, readErr := recordctl.Minutes(c.Claimed)
+	var mode, reason string
+	if readErr == nil {
+		mode, reason = r.mode()
+	}
+	c, err = recordctl.Lock(r.runDir)
+	if err != nil {
+		log.Printf("无法确认录制请求 %v", err)
+		return
+	}
+	defer c.Close()
+	// 改名保留请求的修改时间。首次领取时计入进程停运期间的排队时间，此后用单调时钟。
+	claim, statErr := os.Lstat(c.Claimed)
+	since := r.waitingSince
+	first := since.IsZero()
+	if first && statErr == nil {
+		now := time.Now()
+		since = now.Add(-max(0, now.Sub(claim.ModTime())))
+	}
+	r.waitingSince = time.Time{}
+	switch {
+	case r.closing.Load() || recordctl.Present(c.Stop):
+		r.complete(c, cancelled())
+	case readErr != nil || statErr != nil:
+		r.complete(c, recError("failed", "request_unreadable", "无法读取录制请求"))
+	case mode == "disabled":
+		r.complete(c, recError("rejected", "capture_disabled", "热点采集已禁用，无法录制"))
+	case mode == "crash_loop" || reason == "invalid_config" || reason == "invalid capture configuration":
+		r.complete(c, recError("rejected", "capture_unavailable", "采集配置异常或进程正在恢复，无法录制"))
+	case time.Since(since) >= time.Duration(minutes)*time.Minute:
+		r.complete(c, recError("rejected", "source_timeout", "等待采集来源超时，请重新请求录制"))
+	case mode != "ok":
+		// 暂无来源时不创建空文件。等待最多一个请求时长，避免旧请求在数小时后意外生效。
+		if first {
+			st := map[string]any{"recording": false, "state": "waiting", "requested": true, "minutes": minutes}
+			r.mu.Lock()
+			r.last = st
+			r.mu.Unlock()
+			if err := writeRecStatus(c, st); err != nil {
+				r.complete(c, recError("failed", "status_failed", "无法写入录制状态"))
+				return
+			}
+		}
+		r.waitingSince = since
+	default:
+		r.start(c, minutes)
+	}
 }
 
-// pollOnce 一轮检查(停止文件 / 到时 / 到量); 测试直接驱动。
+func (r *Recorder) mode() (string, string) {
+	if r.source == nil {
+		return "blind", ""
+	}
+	return r.source()
+}
+
 func (r *Recorder) pollOnce() {
 	s := r.sess.Load()
 	if s == nil {
 		return
 	}
-	stop := filepath.Join(r.runDir, "capture_record.stop")
-	if _, err := os.Stat(stop); err == nil {
-		_ = os.Remove(stop)
-		r.finishLocked()
-		return
-	}
 	r.mu.Lock()
 	expired := time.Since(r.startedAt) >= time.Duration(r.minutes)*time.Minute
 	r.mu.Unlock()
-	if s.bytes.Load() >= recMaxFileBytes || expired {
+	mode, _ := r.mode()
+	if mode != "ok" || recordctl.Present(filepath.Join(r.runDir, "capture_record.stop")) || expired || s.bytes.Load()+recHeaderBytes >= recMaxFileBytes {
 		r.finishLocked()
 	}
 }
 
-// start 开一个录制会话(生产走 pollTick; 测试直接调)。已在录时不重开。
-func (r *Recorder) start(minutes int) *recSession {
-	if r.sess.Load() != nil {
-		return nil
-	}
-	stageDir := r.stagingDir()
-	if err := os.MkdirAll(stageDir, 0o700); err != nil {
-		return nil
-	}
-	name := "rec-" + time.Now().Format("20060102-150405") + ".pcap"
-	path := filepath.Join(stageDir, name)
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
-	if err != nil {
-		return nil
-	}
-	// pcap 全局头: magic a1b2c3d4, v2.4, snaplen 65536, LINKTYPE_RAW
-	var hdr [24]byte
-	binary.LittleEndian.PutUint32(hdr[0:4], 0xa1b2c3d4)
-	binary.LittleEndian.PutUint16(hdr[4:6], 2)
-	binary.LittleEndian.PutUint16(hdr[6:8], 4)
-	binary.LittleEndian.PutUint32(hdr[16:20], 65536)
-	binary.LittleEndian.PutUint32(hdr[20:24], recLinkTypeRAW)
-	if _, err := f.Write(hdr[:]); err != nil {
-		f.Close()
-		_ = os.Remove(path)
-		if r.hncDir != "" {
-			_ = os.Remove(stageDir)
-		}
-		return nil
-	}
-	s := &recSession{path: path, f: f, queue: make(chan recItem, recQueueLen),
-		done: make(chan struct{}), finished: make(chan struct{})}
-	r.mu.Lock()
-	r.minutes = minutes
-	r.startedAt = time.Now()
-	r.sess.Store(s)
-	r.mu.Unlock()
-	go s.writeLoop(r)
-	r.writeStatus()
-	return s
-}
+// Stop 等待当前会话完成写入、同步和发布。
+func (r *Recorder) Stop() { r.finishLocked() }
 
-// Stop 手工停止(测试与 stop 文件共用)。
-func (r *Recorder) Stop() {
-	_ = os.Remove(filepath.Join(r.runDir, "capture_record.stop"))
-	r.finishLocked()
-}
-
-// finishLocked 结束当前会话并等 writeLoop 收尾(落盘 + 搬到 exports/)完成。
-// 名字沿用 rc1; 不要求调用方持锁。
 func (r *Recorder) finishLocked() {
-	r.mu.Lock()
-	s := r.sess.Swap(nil)
-	r.mu.Unlock()
-	if s == nil {
-		return
-	}
-	close(s.done)
-	<-s.finished
-}
-
-func (s *recSession) writeLoop(r *Recorder) {
-	defer close(s.finished)
-	flushStatus := time.NewTicker(recStatusEvery)
-	defer flushStatus.Stop()
-	broken := false // 写盘出错后不再写(会话照常等停止条件收尾)
-	write := func(it recItem) {
-		if broken {
-			return
-		}
-		// 20 MB 上限在这里硬卡(pollOnce 2 秒一查只负责收尾, 不能指望它不超)
-		if s.bytes.Load()+int64(16+len(it.data)) > recMaxFileBytes {
-			s.bytes.Store(recMaxFileBytes)
-			return
-		}
-		var rh [16]byte
-		binary.LittleEndian.PutUint32(rh[0:4], uint32(it.ts.Unix()))
-		binary.LittleEndian.PutUint32(rh[4:8], uint32(it.ts.Nanosecond()/1000))
-		binary.LittleEndian.PutUint32(rh[8:12], uint32(len(it.data)))
-		binary.LittleEndian.PutUint32(rh[12:16], uint32(len(it.data)))
-		if _, err := s.f.Write(rh[:]); err != nil {
-			broken = true
-			return
-		}
-		if _, err := s.f.Write(it.data); err != nil {
-			broken = true
-			return
-		}
-		s.bytes.Add(int64(16 + len(it.data)))
-	}
-	for {
-		select {
-		case <-s.done:
-			// 停止前已入队的包写完再收尾
-			for {
-				select {
-				case it := <-s.queue:
-					write(it)
-					continue
-				default:
-				}
-				break
-			}
-			s.finish()
-			r.moveOut(s)
-			r.writeStatus()
-			return
-		case it := <-s.queue:
-			write(it)
-		case <-flushStatus.C:
-			r.writeStatus()
-		}
+	if s := r.sess.Load(); s != nil {
+		s.stop()
+		<-s.finished
 	}
 }
 
-func (s *recSession) finish() {
-	if s.f != nil {
-		s.f.Sync()
-		s.f.Close()
-		s.f = nil
-	}
+func cancelled() map[string]any {
+	return map[string]any{"recording": false, "state": "cancelled", "cancelled": true}
 }
 
-// moveOut 录完把文件原子移到 exports/；若跨文件系统(EXDEV)则回退拷贝+原子替换+删源。
-func (r *Recorder) moveOut(s *recSession) {
-	if s.path == "" {
-		return
-	}
-	dst := filepath.Join(r.hncDir, "exports", filepath.Base(s.path))
-	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
-		return
-	}
-	if err := os.Rename(s.path, dst); err != nil {
-		if copyErr := copyFileAtomic(s.path, dst); copyErr != nil {
-			return
-		}
-		_ = os.Remove(s.path)
-	}
-	if r.hncDir != "" && filepath.Dir(s.path) == r.stagingDir() {
-		// 仅删除空 .staging 目录, 避免在 exports/ 下遗留子目录干扰枚举。
-		_ = os.Remove(r.stagingDir())
-	}
+func recError(state, code, msg string) map[string]any {
+	return map[string]any{"recording": false, "state": state, "reason_code": code, "error": msg}
 }
 
-var recAtomicSeq atomic.Uint64
-
-func copyFileAtomic(src, dst string) error {
-	in, err := os.Open(src)
-	if err != nil {
-		return err
-	}
-	defer in.Close()
-
-	tmp := fmt.Sprintf("%s.tmp.%d.%d", dst, os.Getpid(), recAtomicSeq.Add(1))
-	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
-	if err != nil {
-		return err
-	}
-	if _, err := io.Copy(out, in); err != nil {
-		_ = out.Close()
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := out.Sync(); err != nil {
-		_ = out.Close()
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := out.Close(); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := os.Rename(tmp, dst); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	return nil
-}
-
-func writeBytesAtomic(path string, b []byte, mode os.FileMode) error {
-	tmp := fmt.Sprintf("%s.tmp.%d.%d", path, os.Getpid(), recAtomicSeq.Add(1))
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
-	if err != nil {
-		return err
-	}
-	if _, err := f.Write(b); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := f.Close(); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	return nil
-}
-
-func (r *Recorder) writeStatus() {
-	st := r.Status()
+func writeRecStatus(c *recordctl.Control, st map[string]any) error {
 	b, err := json.Marshal(st)
 	if err != nil {
-		return
+		return err
 	}
-	if err := os.MkdirAll(r.recDir(), 0o700); err != nil {
-		return
-	}
-	_ = writeBytesAtomic(r.statusFile(), b, 0o644)
+	return runfs.WriteAtomic(c.Status, b, 0600, false)
 }
 
-// isRecPcapName 录制文件名(rec-YYYYMMDD-HHMMSS.pcap; httpd 导出白名单
-// 同款判定)。
-func isRecPcapName(n string) bool {
-	// rec-YYYYMMDD-HHMMSS.pcap(总长 24)
-	if len(n) != 24 || n[:4] != "rec-" || n[12] != '-' || n[19] != '.' || n[20:] != "pcap" {
-		return false
+// 终态落盘与释放领取标记不可被下一次开始穿插。临时写错时保留待补发回执，
+// 并移除旧的“录制中”快照，不让下一轮误将旧命令重新领取。
+func (r *Recorder) complete(c *recordctl.Control, st map[string]any) {
+	err := writeRecStatus(c, st)
+	if err == nil {
+		err = errors.Join(recordctl.Remove(c.Request), recordctl.Remove(c.Claimed), recordctl.Remove(c.Stop))
+	} else if old, readErr := c.ReadStatus(); readErr == nil && old["recording"] == true {
+		err = errors.Join(err, recordctl.Remove(c.Status))
 	}
-	for _, c := range n[4:12] + n[13:19] {
-		if c < '0' || c > '9' {
-			return false
+	retry := err != nil
+	if retry {
+		log.Printf("录制回执待补发 %v", err)
+		// 未领取的撤销由 stop 本身重试。若下一次开始已替换它，旧回执不能删除新请求。
+		if st["cancelled"] == true && !recordctl.Present(c.Claimed) && recordctl.Present(c.Stop) {
+			retry = false
 		}
 	}
-	return true
+	r.mu.Lock()
+	r.last = st
+	r.retry = retry
+	r.sess.Store(nil)
+	r.mu.Unlock()
+}
+
+func (r *Recorder) retryFinal(c *recordctl.Control) bool {
+	r.mu.Lock()
+	retry, last := r.retry, r.last
+	r.mu.Unlock()
+	if retry {
+		r.complete(c, last)
+	}
+	return retry
+}
+
+// 新进程已取得独占锁。未完成的暂存文件不一定含完整记录，不能作为成功录制导出。
+func (r *Recorder) recoverPrevious() {
+	leftovers := r.isolateStaged()
+	c, err := recordctl.Lock(r.runDir)
+	if err != nil {
+		r.needsRecovery = true
+		log.Printf("录制器无法核销旧状态 %v", err)
+		return
+	}
+	r.needsRecovery = false
+	defer c.Close()
+	st, err := c.ReadStatus()
+	// 暂存文件可能比运行目录更旧。没有上次活动命令时，隔离文件不能撤销新排队的请求。
+	unfinished := err != nil || recordctl.Present(c.Claimed) || st["recording"] == true || st["requested"] == true || st["stopping"] == true
+	if unfinished || (leftovers && !recordctl.Present(c.Request)) {
+		r.complete(c, recError("interrupted", "previous_exit", "上次录制意外中断，未确认保存"))
+	} else if recordctl.Present(c.Stop) {
+		r.complete(c, cancelled())
+	} else if st == nil {
+		if err := writeRecStatus(c, r.Status()); err != nil {
+			log.Printf("无法初始化录制状态 %v", err)
+		}
+	} else {
+		r.mu.Lock()
+		r.last = st
+		r.mu.Unlock()
+	}
 }

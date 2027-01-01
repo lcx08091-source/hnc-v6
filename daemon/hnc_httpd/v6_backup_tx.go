@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -28,6 +29,20 @@ type backupTxnItem struct {
 	Name   string
 	Before string // 空表示原文件不存在
 	After  string
+}
+
+// 普通配置写者须在读取原件前取锁，并在锁内核实是否有待回滚的日志。
+// 先取业务锁（如有），之后不能反向获取 rulesStore.mu，也不在锁内调用脚本。
+func acquireConfigWriteLock(hncDir string) (func(), error) {
+	release, err := acquireCrossProcJSONLock(hncDir)
+	if err != nil {
+		return nil, err
+	}
+	if err = checkConfigWriteTarget(hncDir); err != nil {
+		release()
+		return nil, err
+	}
+	return release, nil
 }
 
 // 配置恢复会先替换部分文件。未撤销事务的 pending 标记还在时，不能
@@ -286,7 +301,7 @@ func finishBackupTransaction(dataDir string) error {
 	return nil
 }
 
-// 恢复时同时检查前后摘要。断电后若发现第三种内容，保留现场，不覆盖外部改动。
+// 每次写入前复核版本。合法的外部改动先另存，独立配置保留在线。
 // 每次回滚都以当前内容判定，回滚过程再次中断也可继续。
 func rollbackBackupLocked(dataDir string) error {
 	dir := filepath.Join(dataDir, backupTxnDir)
@@ -304,37 +319,24 @@ func rollbackBackupLocked(dataDir string) error {
 		return err
 	}
 	var items []backupTxnItem
-	if err = json.Unmarshal(raw, &items); err != nil || len(items) == 0 || len(items) > 66 {
+	if err = jsonv2.Unmarshal(raw, &items, jsonv2.RejectUnknownMembers(true)); err != nil || len(items) == 0 || len(items) > 66 {
 		return errors.New("invalid restore journal")
 	}
-	undo := make([]backupTxnItem, 0, len(items))
-	last := ""
-	for _, it := range items {
-		if !allowedRestoreTarget(it.Name) || it.Name <= last || len(it.After) != 64 || it.Before != "" && len(it.Before) != 64 {
-			return fmt.Errorf("invalid restore item %q", it.Name)
+	plan, err := planBackupUndo(dataDir, items)
+	if err != nil {
+		return err
+	}
+	for i := len(items) - 1; i >= 0; i-- {
+		it := items[i]
+		path := filepath.Join(dataDir, it.Name)
+		current, err := backupCurrent(path)
+		if err != nil || current != plan.current[it.Name] {
+			return fmt.Errorf("restore target changed during rollback: %s", it.Name)
 		}
-		last = it.Name
-		current, err := backupCurrent(filepath.Join(dataDir, it.Name))
-		if err != nil {
-			return err
-		}
-		if current == it.Before {
+		if plan.keep[it.Name] || current == it.Before {
+			invalidateJSONCaches(path)
 			continue
 		}
-		if current != it.After {
-			return fmt.Errorf("restore conflict on %s: preserved changed file", it.Name)
-		}
-		if it.Before != "" {
-			old, err := backupCurrent(filepath.Join(dir, "old."+it.Name))
-			if err != nil || old != it.Before {
-				return fmt.Errorf("invalid restore preimage for %s", it.Name)
-			}
-		}
-		undo = append(undo, it)
-	}
-	for i := len(undo) - 1; i >= 0; i-- {
-		it := undo[i]
-		path := filepath.Join(dataDir, it.Name)
 		if it.Before == "" {
 			err = os.Remove(path)
 		} else {
@@ -343,7 +345,7 @@ func rollbackBackupLocked(dataDir string) error {
 		if err != nil {
 			return err
 		}
-		current, err := backupCurrent(path)
+		current, err = backupCurrent(path)
 		if err != nil || current != it.Before {
 			return fmt.Errorf("rollback verification failed for %s", it.Name)
 		}
@@ -351,7 +353,15 @@ func rollbackBackupLocked(dataDir string) error {
 	}
 	rulesStore.cachedSnapshot = nil
 	rulesStore.cachedPath = ""
-	return finishBackupTransaction(dataDir)
+	if err := finishBackupTransaction(dataDir); err != nil {
+		return err
+	}
+	if len(plan.conflicts) > 0 {
+		notice := backupConflictNotice(fmt.Sprintf("已撤销中断的恢复。检测到外部改动 %s，原件已另存至 data/%s，请核对后再导入", strings.Join(plan.conflicts, "、"), backupConflictDir))
+		log.Print(notice)
+		return notice
+	}
+	return nil
 }
 
 // 调用者已持 rulesStore.mu 与跨进程 JSON 锁。
@@ -360,7 +370,12 @@ func commitBackupLocked(dataDir string, items []backupTxnItem) (err error) {
 	defer func() {
 		if err != nil {
 			if undoErr := rollbackBackupLocked(dataDir); undoErr != nil {
-				err = errors.Join(err, fmt.Errorf("restore rollback: %w", undoErr))
+				var notice backupConflictNotice
+				if errors.As(undoErr, &notice) {
+					err = errors.Join(err, notice)
+				} else {
+					err = errors.Join(err, fmt.Errorf("restore rollback: %w", undoErr))
+				}
 			}
 		}
 	}()
@@ -384,6 +399,13 @@ func commitBackupLocked(dataDir string, items []backupTxnItem) (err error) {
 		after, err := backupCurrent(path)
 		if err != nil || after != it.After {
 			return fmt.Errorf("restore verification failed for %s", it.Name)
+		}
+	}
+	// 期间先前已替换的文件也可能被旧版本写者改动。最后再统一核对一次。
+	for _, it := range items {
+		current, err := backupCurrent(filepath.Join(dataDir, it.Name))
+		if err != nil || current != it.After {
+			return fmt.Errorf("restore target changed: %s", it.Name)
 		}
 	}
 	return finishBackupTransaction(dataDir)
@@ -410,5 +432,10 @@ func recoverInterruptedBackup(hncDir string) error {
 		return err
 	}
 	defer release()
-	return rollbackBackupLocked(dataDir)
+	err = rollbackBackupLocked(dataDir)
+	var notice backupConflictNotice
+	if errors.As(err, &notice) {
+		return nil
+	}
+	return err
 }

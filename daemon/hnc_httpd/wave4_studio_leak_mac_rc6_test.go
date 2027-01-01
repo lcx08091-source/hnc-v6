@@ -114,8 +114,8 @@ func TestWave4RC6_LeakGuardHostCaptureAwakeWhenHotspotOff(t *testing.T) {
 }
 
 // TestWave4RC6_LeakGuardBothScopeRollbackAndProtectedMACFilter 验证 C042 & C068:
-//  1) C042: scope="global" 扫描历史事件 MAC 时必须跳过本机受保护 AP MAC;
-//  2) C068: target_scope="both" 在本机防火墙 HNC_SELF_DNS 同步失败时必须回滚前半程已写入的热点 conn_blocks 与 DNS 接管表。
+//  1. C042: scope="global" 扫描历史事件 MAC 时必须跳过本机受保护 AP MAC;
+//  2. C068: target_scope="both" 在本机防火墙 HNC_SELF_DNS 同步失败时必须回滚前半程已写入的热点 conn_blocks 与 DNS 接管表。
 func TestWave4RC6_LeakGuardBothScopeRollbackAndProtectedMACFilter(t *testing.T) {
 	s, mux, dir := newV6TestMux(t)
 	filterStubConn(t, dir)
@@ -200,8 +200,8 @@ func TestWave4RC6_LeakGuardBothScopeRollbackAndProtectedMACFilter(t *testing.T) 
 }
 
 // TestWave4RC6_CandidateBlocklistAdditiveAndSharedInfraGuard 验证 C071 & C073:
-//  1) C071: 拒绝单条候选生成 etc/auto_expand_blocklist.json 后, data/auto_expand_blocklist.json 出厂 CDN 黑名单绝不被遮蔽清零;
-//  2) C073: 候选转正、手动连接纠偏、新应用确认三条路径统一拦截 shared_infra 与共享 CDN 黑名单域名。
+//  1. C071: 拒绝单条候选生成 etc/auto_expand_blocklist.json 后, data/auto_expand_blocklist.json 出厂 CDN 黑名单绝不被遮蔽清零;
+//  2. C073: 候选转正、手动连接纠偏、新应用确认三条路径统一拦截 shared_infra 与共享 CDN 黑名单域名。
 func TestWave4RC6_CandidateBlocklistAdditiveAndSharedInfraGuard(t *testing.T) {
 	dir := t.TempDir()
 	s := newServer(dir)
@@ -277,8 +277,8 @@ func TestWave4RC6_CandidateBlocklistAdditiveAndSharedInfraGuard(t *testing.T) {
 }
 
 // TestWave4RC6_SelfStudioModePreservesFlagsStopsQuietTimerAndOptIn 验证 C072:
-//  1) 切换 smart_screen / lease_15m 保留用户设定的 auto_expand / auto_promote, 不重置覆盖;
-//  2) 开启模式写 data/self_capture.optin 持久化意向, 切回 off 立即停掉 studioQuietTimer 并清理 optin。
+//  1. 切换 smart_screen / lease_15m 保留用户设定的 auto_expand / auto_promote, 不重置覆盖;
+//  2. 开启模式写 data/self_capture.optin 持久化意向, 切回 off 立即停掉 studioQuietTimer 并清理 optin。
 func TestWave4RC6_SelfStudioModePreservesFlagsStopsQuietTimerAndOptIn(t *testing.T) {
 	dir := t.TempDir()
 	s := newServer(dir)
@@ -355,8 +355,8 @@ func TestWave4RC6_SelfStudioModePreservesFlagsStopsQuietTimerAndOptIn(t *testing
 }
 
 // TestWave4RC6_MACAliasConcurrentRMWAndDuplicateMergeGuard 验证 C016 & 重复合并快照保护:
-//  1) 在 s.actionMu 内拦截对已合并 from_mac 的重复合并(含 force=true), 绝不用空 FromSnap 覆盖原归档快照;
-//  2) 多协程并发执行 commitMACAliasStep / removeMACAliasFrom / loadMACAliasesWithTsSnapshot 零丢写零竞态。
+//  1. 在 s.actionMu 内拦截对已合并 from_mac 的重复合并(含 force=true), 绝不用空 FromSnap 覆盖原归档快照;
+//  2. 多协程并发执行 commitMACAliasStep / removeMACAliasFrom / loadMACAliasesWithTsSnapshot 零丢写零竞态。
 func TestWave4RC6_MACAliasConcurrentRMWAndDuplicateMergeGuard(t *testing.T) {
 	dir, s, _ := mmFixture(t)
 
@@ -433,9 +433,9 @@ func TestWave4RC6_MACAliasConcurrentRMWAndDuplicateMergeGuard(t *testing.T) {
 }
 
 // TestWave4RC6_RMACPolicyClientIsolationErrorAndSerialAsyncWake 验证 C011, C017 & C083:
-//  1) C011: client_isolation 走 rulesStore.SetTop 并校验脚本/写盘错误, 严禁吞错;
-//  2) C017: 持 s.actionMu 调 rmac_policy_set 经单缓冲 channel 非阻塞唤醒(不反拿 rmacReconcileMu), AutoInherited 在 s.actionMu 内原子写入;
-//  3) C083: restoreKnownDevicesAfterUnmerge 严格遵守 data/.known_devices.lock 跨进程/跨协程 flock。
+//  1. C011: client_isolation 走 rulesStore.SetTop 并校验脚本/写盘错误, 严禁吞错;
+//  2. C017: 持 s.actionMu 调 rmac_policy_set 经单缓冲 channel 非阻塞唤醒(不反拿 rmacReconcileMu), AutoInherited 在 s.actionMu 内原子写入;
+//  3. C083: restoreKnownDevicesAfterUnmerge 严格遵守 data/.known_devices.lock 跨进程/跨协程 flock。
 func TestWave4RC6_RMACPolicyClientIsolationErrorAndSerialAsyncWake(t *testing.T) {
 	// 1) C011: 正常写入 rulesStore + 脚本失败错误透传
 	t.Run("client_isolation_rulesStore_and_error_check", func(t *testing.T) {
@@ -473,14 +473,7 @@ func TestWave4RC6_RMACPolicyClientIsolationErrorAndSerialAsyncWake(t *testing.T)
 		mmWrite(t, dir, "data/devices.json", map[string]any{
 			mmNew: map[string]any{"ip": "192.168.43.31", "mac": mmNew, "last_seen": now.Unix()},
 		})
-		macMergeMu.Lock()
-		mf := loadMacMergeFile(dir)
-		mf.Bootstrapped = true
-		mf.Profiles[mmOld] = &macProfile{FirstSeen: now.Unix() - 600, LastSeen: now.Unix() - 180, DHCPName: "Xiaoming-Mi-10"}
-		mf.Profiles[mmNew] = &macProfile{FirstSeen: now.Unix() - 10, LastSeen: now.Unix(), DHCPName: "Xiaoming-Mi-10", New: true}
-		mf.Suggestions[mmNew] = []macMergeCand{{OldMAC: mmOld, Score: 93, Reasons: []string{"DHCP 主机名相同"}, Ts: now.Unix()}}
-		_ = saveMacMergeFile(dir, mf)
-		macMergeMu.Unlock()
+		seedAuto620(t, dir, now)
 
 		// 人为持住 rmacReconcileMu, 同时经 dispatchAction(持 s.actionMu) 调用 rmac_policy_set:
 		// 若内部反拿 rmacReconcileMu 必死锁超时; 单缓冲 channel 非阻塞投递则微秒级立即返回!
@@ -693,4 +686,3 @@ func TestRC7StudioLeaseScreenOffConduitPurgeAndBackupMACAliasFlush(t *testing.T)
 		t.Fatalf("RestoreBackupBundle must invalidate macAliasCache and reload ee:01, got %q", got)
 	}
 }
-

@@ -453,13 +453,6 @@ func ipInNets(ip net.IP, nets []*net.IPNet) bool {
 	return false
 }
 
-// ipInHotspot reports whether ip is in any configured hotspot net.
-// Returns false if hotspotNets is nil (rc20.1 fallback, accept whatever
-// the caller decided).
-func ipInHotspot(ip net.IP) bool {
-	return ipInNets(ip, getHotspotNets())
-}
-
 // assignClient fills client/remote direction fields.
 //
 // rc29 priority order:
@@ -740,7 +733,7 @@ func dnsReadName(b []byte, off int) (string, int, bool) {
 	return "", 0, false
 }
 
-// parseTLSClientHelloFull extracts SNI + ALPN + JA4 (+ ECH 标记) in one pass.
+// parseTLSClientHelloFull 读取 SNI、ALPN 和 ECH 标记，再独立提取 JA4 输入。
 // b 必须以 TLS record 头开始且包含完整 ClientHello。
 func parseTLSClientHelloFull(b []byte) (TLSInfo, bool) {
 	ch, ok := parseClientHello(b, false)
@@ -752,15 +745,6 @@ func parseTLSClientHelloFull(b []byte) (TLSInfo, bool) {
 		info.JA4 = output.ComputeJA4(in)
 	}
 	return info, true
-}
-
-// parseTLSClientHello (rc20.1 接口, 保留给只要 SNI/ALPN 的调用方)。
-func parseTLSClientHello(b []byte) (string, []string, bool) {
-	ch, ok := parseClientHello(b, false)
-	if !ok || (ch.sni == "" && len(ch.alpn) == 0) {
-		return "", nil, false
-	}
-	return ch.sni, ch.alpn, true
 }
 
 // clientHello 是 ClientHello 中我们关心的字段。

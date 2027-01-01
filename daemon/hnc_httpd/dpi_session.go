@@ -36,7 +36,10 @@ func (s *server) observeDPI(raw any, now time.Time) map[string]any {
 // 热点已切换而采集器尚未完成重绑时，旧快照即使仍在时效窗口内也不能当成当前接口。
 // 兼容没有接口名的旧状态，只有运行态明确关闭、无效或接口冲突时才排除。
 func dpiInterfaceMatches(state liveHotspotState, snapshot map[string]any) bool {
-	iface := asString(snapshot["interface"])
+	return state.acceptsHotspotIface(asString(snapshot["interface"]))
+}
+
+func (state liveHotspotState) acceptsHotspotIface(iface string) bool {
 	return !state.invalid && state.off == "" && (state.iface == "" || iface == "" || state.iface == iface)
 }
 
@@ -92,11 +95,52 @@ func checkQUICObservation(out map[string]any, bound bool) {
 	}
 }
 
-// SHM 结构保持不变。用生产者已有的纳秒时间排除换代前发布但仍在短时有效窗口的旧帧。
-func (s *server) currentDPIFrame(r dpiShmReadResult) dpiShmReadResult {
-	if r.Valid && !sessionCovers(dpiSession(s.hncDir), r.UpdatedUnixNs) {
-		return dpiShmReadResult{Source: "json_fallback", FallbackReason: "hotspot_session_changed"}
+// 换代可由校时回拨触发，不能再用帧发布时间与会话起点的先后来判断归属。
+// 主槽和备用槽各自携带精确代次。仅离线目录允许未绑定会话的帧。
+func (r dpiShmReadResult) hotspotSession() string {
+	if r.HotspotSessionNS == 0 {
+		return runfs.LegacySession
 	}
+	return strconv.FormatInt(r.HotspotSessionNS, 10)
+}
+
+// 帧和由它派生的实时摘要共用此校验。先核对同代接口，再确认锁仍属于该代。
+func (s *server) frameFallbackReason(session, iface string) string {
+	state := readLiveHotspotState(s.hncDir)
+	if !state.acceptsHotspotIface(iface) {
+		return "hotspot_interface_changed"
+	}
+	// 同代 JSON 明确来自另一接口时不得采信；上一代未刷新的 JSON 不挡新帧。
+	if s.jsonCache != nil && (state.iface != "" || iface != "") {
+		raw, _ := s.jsonCache.read(filepath.Join(s.hncDir, "run", "dpi_state.json"))
+		root, _ := raw.(map[string]any)
+		recorded := asString(root["interface"])
+		if sessionMatches(session, root["hotspot_session_ns"]) && (!state.acceptsHotspotIface(recorded) ||
+			recorded != "" && iface != "" && recorded != iface) {
+			return "hotspot_interface_changed"
+		}
+	}
+	if session != dpiSession(s.hncDir) {
+		return "hotspot_session_changed"
+	}
+	return ""
+}
+
+func (s *server) currentDPIFrame(r dpiShmReadResult) dpiShmReadResult {
+	if r.Valid {
+		if reason := s.frameFallbackReason(r.hotspotSession(), r.Interface); reason != "" {
+			return r.withoutHotspot(reason)
+		}
+	}
+	return r
+}
+
+// 仅对已通过文件身份、槽序号和新鲜度校验的帧保留独立本机连接统计。
+func (r dpiShmReadResult) withoutHotspot(reason string) dpiShmReadResult {
+	r.Valid, r.hostOnly = false, true
+	r.ByMAC = nil
+	r.DeviceCount, r.ActiveFlows, r.HotspotFlows = 0, 0, 0
+	r.Source, r.FallbackReason = "json_fallback", reason
 	return r
 }
 

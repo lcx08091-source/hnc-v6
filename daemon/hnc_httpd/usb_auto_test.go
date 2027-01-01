@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -631,6 +632,153 @@ func TestUSBAutoRevokedWhileArmed(t *testing.T) {
 				advanceUSB(usbSampleInterval + time.Second)
 				if st := s.usbAutoStatus(); !st.Active || f.counts().attempts != 1 {
 					t.Fatalf("no recovery on new cable: %+v, %+v", st, f.counts())
+				}
+			})
+		})
+	}
+}
+
+// 共享框架与 USB 网卡可以独立变化。仍在线的相同接口不能无限续期。
+func TestUSBAutoRecheck(t *testing.T) {
+	for _, loss := range []string{"off", "unknown", "other", "slow", "disable-inflight", "inconsistent", "unplug-inflight"} {
+		t.Run(loss, func(t *testing.T) {
+			dir := t.TempDir()
+			synctest.Test(t, func(t *testing.T) {
+				f := &usbFixture{cable: usbDetached, idle: true, link: 7, probe: "READY", result: "REQUESTED"}
+				s := usbFake(t, dir, f)
+				u := s.usbAuto
+				read := u.hw.tether
+				var changed atomic.Bool
+				var rechecks atomic.Int32
+				release := make(chan struct{})
+				u.hw.tether = func(ctx context.Context) (string, bool) {
+					if !changed.Load() {
+						return read(ctx)
+					}
+					rechecks.Add(1)
+					switch loss {
+					case "off":
+						return "", true
+					case "other":
+						return "ncm0", true
+					case "inconsistent":
+						return usbTetherState("Tether state:\n  rndis0 - TetheredState - lastError = 0\nUpstream wanted: false")
+					case "slow", "disable-inflight", "unplug-inflight":
+						select {
+						case <-release:
+							return read(ctx)
+						case <-ctx.Done():
+						}
+					}
+					return "", false
+				}
+				if err := s.setUSBAutoContext(t.Context(), true); err != nil {
+					t.Fatal(err)
+				}
+				defer runFakeUSB(s)()
+				advanceUSB(usbSampleInterval)
+				f.plug(usbConnected)
+				advanceUSB(usbSampleInterval + time.Second)
+				if !readHotspotFeatureView(t, s).USB.Active {
+					t.Fatal("未确认初次共享")
+				}
+				changed.Store(true)
+				advanceUSB(2*usbFlagInterval + usbSampleInterval)
+				if loss == "disable-inflight" {
+					if err := s.setUSBAutoContext(t.Context(), false); err != nil {
+						t.Fatal(err)
+					}
+					close(release)
+					synctest.Wait()
+					before := f.counts()
+					advanceUSB(3 * time.Minute)
+					if st := s.usbAutoStatus(); st.Enabled || st.Active || rechecks.Load() != 1 || before.attempts != 1 || f.counts() != before {
+						t.Fatal("禁用后迟到的共享回执仍然生效", st, f.counts())
+					}
+					return
+				}
+				if loss == "slow" {
+					advanceUSB(2 * usbSampleInterval)
+				}
+				if loss == "unplug-inflight" {
+					f.plug(usbDetached)
+					if readHotspotFeatureView(t, s).USB.Active {
+						t.Fatal("已拔线仍显示共享")
+					}
+					f.plug(usbConnected)
+					close(release)
+					synctest.Wait()
+				}
+				n := rechecks.Load()
+				st := readHotspotFeatureView(t, s).USB
+				if st.Active || st.State != "unconfirmed" || n != 1 || rechecks.Load() != n || f.counts().attempts != 1 {
+					t.Fatal(st, n, rechecks.Load(), f.counts())
+				}
+				changed.Store(false)
+				if loss != "unplug-inflight" {
+					close(release)
+				}
+				advanceUSB(2*usbFlagInterval + usbSampleInterval)
+				if !s.usbAutoStatus().Active || f.counts().attempts != 1 {
+					t.Fatal("只读复核未恢复，或重复启动", s.usbAutoStatus(), f.counts())
+				}
+				f.plug(usbDetached)
+				before := f.counts()
+				advanceUSB(3 * time.Minute)
+				if s.usbAutoStatus().State != "armed" || f.counts().reads != before.reads {
+					t.Fatal("拔线后继续查询", f.counts())
+				}
+				if err := s.setUSBAutoContext(t.Context(), false); err != nil {
+					t.Fatal(err)
+				}
+				synctest.Wait()
+				before = f.counts()
+				advanceUSB(3 * time.Minute)
+				if s.usbAutoStatus().Enabled || f.counts() != before {
+					t.Fatal("禁用后继续轮询", f.counts())
+				}
+			})
+		})
+	}
+}
+
+func TestUSBAutoRefreshLosesEvidence(t *testing.T) {
+	for _, event := range []string{"unplug", "ifindex", "no-change"} {
+		t.Run(event, func(t *testing.T) {
+			dir := t.TempDir()
+			synctest.Test(t, func(t *testing.T) {
+				f := &usbFixture{cable: usbDetached, idle: true, probe: "READY", link: 5, result: "REQUESTED"}
+				s := usbFake(t, dir, f)
+				if err := s.setUSBAutoContext(t.Context(), true); err != nil {
+					t.Fatal(err)
+				}
+				defer runFakeUSB(s)()
+				advanceUSB(usbSampleInterval)
+				f.plug(usbConnected)
+				advanceUSB(usbSampleInterval + time.Second)
+				before := readHotspotFeatureView(t, s)
+				if !before.USB.Active {
+					t.Fatal(before.USB)
+				}
+				switch event {
+				case "unplug":
+					f.plug(usbDetached)
+				case "ifindex":
+					f.mode(0, "REQUESTED")
+				}
+				counts := f.counts()
+				if st := readHotspotFeatureView(t, s).USB; st.Active != (event == "no-change") {
+					t.Fatal(st)
+				}
+				f.plug(usbConnected)
+				f.mode(5, "REQUESTED")
+				after := readHotspotFeatureView(t, s)
+				if after.USB.Active != (event == "no-change") || after.Revision != before.Revision || f.counts().reads != counts.reads {
+					t.Fatal("未重新查询共享服务，连接恢复后不应复用过期状态", after.USB)
+				}
+				advanceUSB(usbReviewInterval + usbSampleInterval)
+				if !readHotspotFeatureView(t, s).USB.Active || f.counts().attempts != 1 || f.counts().reads != counts.reads+1 {
+					t.Fatal("只读复查未恢复或重复请求", f.counts())
 				}
 			})
 		})

@@ -295,7 +295,7 @@ type fpStore struct {
 	seed            map[string]fpSeedEntry
 	seedKey         string
 	imp             map[string]rulepackFP // v5.27 T6: 导入的指纹(data/fp_imported.json), key = fpKeyQ
-	impKey          string
+	impFile         rpPartState
 	stats           fpStats
 	dirty           bool
 	lastSave        time.Time
@@ -451,29 +451,35 @@ func (st *fpStore) seedLocked() map[string]fpSeedEntry {
 	return st.seed
 }
 
-// importedLocked v5.27 T6: 导入的指纹(规则包), 按 mtime 缓存; 广告类 / 不合法的条目不用
+// importedLocked 不使用广告类和不合法的条目。
 func (st *fpStore) importedLocked() map[string]rulepackFP {
-	p := fpImportedPath(st.hncDir)
-	key := "-"
-	if fi, err := os.Stat(p); err == nil {
-		key = strconv.FormatInt(fi.ModTime().UnixNano(), 10) + ":" + strconv.FormatInt(fi.Size(), 10)
-	}
-	if key == st.impKey {
+	var f rpImportedFPFile
+	if !st.impFile.reload(st.hncDir, fpImportedPath(st.hncDir), rpFPMaxBytes, &f) {
 		return st.imp
 	}
-	st.impKey, st.imp = key, nil
-	list := rpReadImportedFP(st.hncDir)
-	if len(list) == 0 {
-		return nil
-	}
-	st.imp = make(map[string]rulepackFP, len(list))
-	for _, e := range list {
+	st.imp = make(map[string]rulepackFP, len(f.Entries))
+	for _, e := range f.Entries {
 		if dpiJA4RE.MatchString(e.JA4) && e.AppID != "" && appTier(e.Category) != tierHidden &&
 			(e.QTP == "" || fpQTPRE.MatchString(e.QTP)) {
-			st.imp[fpKeyQ(e.JA4, e.ALPN, e.Port, e.QTP)] = e
+			if e.MatchScope == "ja4" && e.Port == "" && e.ALPN == "" && e.QTP == "" || e.MatchScope == "" && e.Port != "" {
+				st.imp[rpFPKey(e)] = e
+			}
 		}
 	}
 	return st.imp
+}
+
+// 导入的学习指纹保留 ALPN、端口类和 QTP。仅显式标明的手工纠正能回落到 JA4。
+func (st *fpStore) importedForKeysLocked(ja4, qKey, fpKey string, now int64) (rulepackFP, bool) {
+	imp := st.importedLocked()
+	if e, ok := imp[qKey]; ok && qKey != "" {
+		return e, true
+	}
+	if e, ok := imp[fpKey]; ok {
+		return e, true
+	}
+	e, ok := imp[ja4]
+	return e, ok && !st.ja4GenericLocked(ja4, e.AppID, now)
 }
 
 // evictEntriesLocked 超上限时按最近出现淘汰到 90%
@@ -759,7 +765,7 @@ func (st *fpStore) attribute(key string, apps map[string]ipApp, names map[string
 	if !ok {
 		return flowAttr{}, false
 	}
-	if a, ok := dpiUserMatchIP(dst, dport, now); ok {
+	if a, ok := dpiUserMatchIP(dst, dport, now, client...); ok {
 		return flowAttr{App: a, Src: "user", Conf: 1}, true
 	}
 	if a, ipSrc, ok := appForIPSrc(dst, apps, names); ok {
@@ -777,6 +783,12 @@ func (st *fpStore) attribute(key string, apps map[string]ipApp, names map[string
 	return st.fpAttrLocked(key, proto, src, dst, dport, names, now.Unix(), client)
 }
 
+// 在线归属与历史综合回算共用。普通域名没有命中规则时保留未知，
+// 只有缺少可用名称或只有 ECH 公共外层名时，才继续尝试指纹。
+func allowFingerprintFallback(name string, echOuter bool) bool {
+	return name == "" || echOuter
+}
+
 func (st *fpStore) fpAttrLocked(key, proto, src, dst string, dport int, names map[string]ipName, now int64, client []string) (flowAttr, bool) {
 	b := st.binds[key]
 	if b == nil {
@@ -789,7 +801,7 @@ func (st *fpStore) fpAttrLocked(key, proto, src, dst string, dport int, names ma
 	}
 	b.seen = now
 	fa := flowAttr{JA4: b.ja4}
-	if names[dst].Name != "" && !b.ech {
+	if !allowFingerprintFallback(names[dst].Name, b.ech) {
 		return fa, false // 有域名(规则库认不出)的连接不靠指纹猜
 	}
 	v, byQTP, qGeneric := st.verdictForBindLocked(b, now)
@@ -821,23 +833,17 @@ func (st *fpStore) fpAttrLocked(key, proto, src, dst string, dport int, names ma
 	}
 	// v5.27 T6: 导入的指纹 —— 学习表之后、种子表之前(学习表判为通用的已在上面挡掉);
 	// 同样先带 qtp 的 key 再回落旧 key
-	if imp := st.importedLocked(); imp != nil {
-		ie, ok := imp[b.qKey]
-		if !ok || b.qKey == "" {
-			ie, ok = imp[b.fpKey]
+	if ie, ok := st.importedForKeysLocked(b.ja4, b.qKey, b.fpKey, now); ok {
+		n := ie.App
+		if n == "" {
+			n = ie.AppID
 		}
-		if ok {
-			n := ie.App
-			if n == "" {
-				n = ie.AppID
-			}
-			fa.App, fa.Src, fa.Conf = ipApp{ID: ie.AppID, Name: n, Category: ie.Category}, "imported", fpSeedConf
-			if !b.counted {
-				b.counted = true
-				st.stats.FlowsAttributed++
-			}
-			return fa, true
+		fa.App, fa.Src, fa.Conf = ipApp{ID: ie.AppID, Name: n, Category: ie.Category}, "imported", fpSeedConf
+		if !b.counted {
+			b.counted = true
+			st.stats.FlowsAttributed++
 		}
+		return fa, true
 	}
 	if se, ok := st.seedLocked()[b.ja4]; ok {
 		n := se.Name
@@ -914,23 +920,39 @@ func (st *fpStore) ja4Generic(ja4, appID string, now time.Time) (bool, string) {
 	return st.ja4GenericInfoLocked(ja4, appID, now.Unix())
 }
 
-// findJA4 纠正动作没带 ja4 时: 按 (设备, 目的 IP, 目的端口) 找最近的 ClientHello
-func (st *fpStore) findJA4(mac, dstIP string, port int, now time.Time) string {
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	var best *fpBind
-	for _, b := range st.binds {
-		if b.dip != dstIP || (port > 0 && b.dport != port) || (mac != "" && b.mac != "" && b.mac != mac) {
-			continue
-		}
-		if best == nil || b.ts > best.ts {
-			best = b
-		}
-	}
-	if best == nil {
+// 纠正会永久落盘，只接受当前采集会话的有效握手，不能用四元组兜底。
+// 兼容没传源端口的旧客户端，但同一设备、同一端点必须仅有一个候选。
+func (st *fpStore) correctionJA4(session, key, mac, dstIP string, port int, now time.Time) string {
+	if session == "" || mac == "" || port <= 0 {
 		return ""
 	}
-	return best.ja4
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	ts := now.Unix()
+	if !sessionMatches(session, strconv.FormatInt(st.session, 10)) ||
+		(session != runfs.LegacySession && !validFlowSample(st.snapshotAt, ts)) {
+		return ""
+	}
+	matches := func(b *fpBind) bool {
+		return b != nil && b.mac == mac && b.dip == dstIP && b.dport == port &&
+			validFlowSample(b.ts, ts) && validFlowSample(b.seen, ts) && dpiJA4RE.MatchString(b.ja4)
+	}
+	if key != "" {
+		if b := st.binds[key]; matches(b) {
+			return b.ja4
+		}
+		return ""
+	}
+	var found string
+	for _, b := range st.binds {
+		if matches(b) {
+			if found != "" {
+				return ""
+			}
+			found = b.ja4
+		}
+	}
+	return found
 }
 
 // fpClassify app_usage 记账用: 只返回 用户规则 / 指纹 / 种子 的归属; 规则库与域名归类的
@@ -1029,14 +1051,19 @@ func (s *server) apiDPIFP(w http.ResponseWriter, r *http.Request) {
 		}
 		list = append(list, rw.m)
 	}
-	writeJSON(w, http.StatusOK, map[string]interface{}{
+	userRules, err := dpiUserRulesView(s.hncDir, now)
+	out := map[string]interface{}{
 		"ok": true, "learned": list, "stats": stats,
 		"thresholds": map[string]interface{}{
 			"min_support": fpMinSupport, "min_support_multi_device": fpMinSupportMulti, "min_devices": fpMinDevices,
 			"min_purity": fpMinPurity, "half_life_days": fpHalfLifeSec / 86400, "user_ip_ttl_days": int(dpiUserIPTTL / (24 * time.Hour)),
 		},
-		"user_rules": dpiUserRulesView(s.hncDir, now),
-	})
+		"user_rules": userRules,
+	}
+	if err != nil {
+		out["user_rules_error"] = err.Error()
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 // ─── app_usage 来源计数 ───────────────────────────────────────────────

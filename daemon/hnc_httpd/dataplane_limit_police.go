@@ -81,7 +81,7 @@ func (s policeScope) filters() ([]tcIngressFilter, error) {
 // HNC 的 police 只丢弃超速包，不导流或指定目标类。只看同一优先级、
 // 源地址或 fw 标记会把已换主的分类器也一并移除。
 func devicePoliceAction(f tcIngressFilter) bool {
-	return f.police && f.drop && f.rate != 0 && f.redirect == 0 && f.classID == 0
+	return f.police && !f.conditional && f.drop && f.rate != 0 && f.redirect == 0 && f.classID == 0
 }
 
 func policeRedirected(filters []tcIngressFilter) bool {
@@ -367,7 +367,7 @@ func policeSources(dir, iface, mac, ip string) ([]string, error) {
 	}
 	// 诊断用的地址列表在查询失败时返回空切片。限速替换不能因此撤掉
 	// 原 IPv6 规则。只有已确认关闭 IPv6 时可以忽略查询失败。
-	live, err := liveDeviceIPv6(dir, iface, []fwDevSnapshot{{mac: mac}}, nil)
+	live, err := liveDeviceIPv6(dir, []string{iface}, []fwDevSnapshot{{mac: mac}}, nil)
 	if err != nil && ipv6StackStateFn() != fwStackDisabled {
 		return nil, err
 	}

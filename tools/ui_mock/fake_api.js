@@ -17,7 +17,7 @@
   }
 
   var META = window.__HNC_MOCK_META || {};
-  var VER = (META.version && !/^(dev|unknown)$/i.test(String(META.version).trim())) ? META.version : 'v6.5.0-rc.2', VCODE = String(META.versionCode || '6049302');
+  var VER = (META.version && !/^(dev|unknown)$/i.test(String(META.version).trim())) ? META.version : 'v6.5.0-rc.3', VCODE = String(META.versionCode || '6049303');
   var GB = 1073741824, MB = 1048576, KB = 1024;
   var IFACE = 'wlan2', GW = '192.168.43.1', MOCK_HS_ACTIVE = true;
 
@@ -288,11 +288,15 @@
         share: (x.rx + x.tx) / total, system: /^system|cloud/.test(c) };
     }).filter(function (a) { return a.bps > 0; }).sort(function (a, b) { return b.bps - a.bps; });
   }
+  function visibleForeground(d, apps) {
+    return d.fg && apps.some(function (a) { return a.id === d.fg.app_id; }) ? d.fg : null;
+  }
   function devRow(d) {
     var e = effective(d), t = now(), isOn = isDevActive(d);
     var hasDelay = d.delay_ms > 0 || d.jitter_ms > 0 || d.loss_pct > 0;
     var hasLimit = d.limit_enabled !== false && (d.down_mbps > 0 || d.up_mbps > 0);
     e.manual_limit = { down_mbps: d.down_mbps, up_mbps: d.up_mbps };
+    e.manual_blocked = d.status === 'blocked';
     e.sim = true;
     var r = {
       mac: d.mac, ip: d.ip, hostname: d.hostname, hostname_src: d.hostname_src, vendor: d.vendor, iface: d.sim ? 'sim' : IFACE,
@@ -311,7 +315,7 @@
       live_apps: liveApps(d)
     };
     if (d.sim_type) r.sim_type = d.sim_type;
-    if (isOn && d.fg && r.live_apps.some(function (a) { return a.id === d.fg.app_id; })) {
+    if (visibleForeground(d, r.live_apps)) {
       r.fg = clone(d.fg);
       if (r.fg.dual_stack) {
         r.fg.dual_stack.actual_mbps = +(r.rx_bps / 125000).toFixed(2);
@@ -604,12 +608,26 @@
     MOCK_WIFI_MLO_SIGNAL.updated_at = nextTs;
     _recalcMockSignalMeta();
   }
-  var PU_CFG = { billing_day: 1, warn_percent: 80, plan_sim1_gb: 30, plan_sim2_gb: 500, anchor_sim1_gb: 0, anchor_sim2_gb: 0, use_netstats: 'auto' };
+  var PU_CFG = { billing_day: 1, warn_percent: 80, plan_sim1_gb: 30, plan_sim2_gb: 500, use_netstats: 'auto' };
+  var phoneAnchors = {};
   var SELF_ON = { toggle: true, auto_expand: true, auto_promote: false }, evalCleared = false;
   var DNS = { enabled: false, block_mode: 'nxdomain', log_queries: false, log_redact: true };
   var FG_ENGINE = 'hmm';
   var SIM = { enabled: false, devices: [] };
-  var REC_STATE = { recording: false, minutes: 10, started_at: 0 };
+  var REC_STATE = { recording: false, state: 'idle' }, recSequence = 0;
+  function mockRecordStatus(stop) {
+    if (!REC_STATE.recording) return REC_STATE;
+    var elapsed = lim(now() - REC_STATE.started_at, 0, REC_STATE.minutes * 60);
+    var bytes = Math.min(20 * MB - 24, elapsed * 42 * KB);
+    if (!stop && elapsed < REC_STATE.minutes * 60 && bytes < 20 * MB - 24) {
+      return Object.assign({ bytes: bytes }, REC_STATE);
+    }
+    var t = new Date(REC_STATE.started_at * 1000);
+    var name = 'rec-' + ymd(t) + '-' + p2(t.getHours()) + p2(t.getMinutes()) + p2(t.getSeconds()) + '-' + (++recSequence) + '.pcap';
+    pushExport(name, bytes + 24);
+    REC_STATE = { recording: false, state: 'saved', name: name, bytes: bytes };
+    return REC_STATE;
+  }
   var ALIASES = { 'ce:41:7a:09:3b:62': '0a:7f:3c:41:9e:21' };
   var MERGE_ARCHIVES = {
     'ce:41:7a:09:3b:62': {
@@ -734,20 +752,45 @@
     if (t.getDate() < bd) m -= 1;
     return new Date(y, m, bd);
   }
+  // 与分日明细共用同一份模拟采样。录入校准时只记当天基数，改计费日不会把此前整日用量加回。
+  function phoneSimDay(s) {
+    var spare = round(s.lc * .06);
+    return { day: +s.d, 1: spare, 2: s.hs + s.lc - spare };
+  }
+  function phoneSimBill(row, cycle, report) {
+    var slot = row.slot, cfg = report.config, a = phoneAnchors[slot];
+    var hnc = 0, since = 0;
+    cycle.forEach(function (d) {
+      hnc += d[slot];
+      if (a && d.day >= a.day) since += d[slot];
+    });
+    row.cycle_used = hnc;
+    if (cfg.use_netstats !== 'off') row.netstats_cycle_used = round(hnc * (slot === 1 ? 1.018 : 1.013));
+    if (cfg.use_netstats === 'prefer') {
+      row.hnc_cycle_used = hnc;
+      row.cycle_used = row.netstats_cycle_used;
+      row.cycle_used_source = 'netstats';
+    }
+    var active = a && a.day >= report.cycle_start * 1000 && a.day <= +dayAt(0);
+    cfg['anchor_sim' + slot + '_gb'] = active ? a.gb : null;
+    if (active) {
+      // 演示数据没有校准后的系统采样窗口，按后端的同源回退逻辑只叠加自采增量。
+      row.raw_cycle_used = row.cycle_used;
+      row.cycle_used = round(a.gb * GB) + Math.max(0, since - a.base);
+      row.cycle_used_source = 'carrier_anchor';
+    }
+    row.plan_bytes = round(cfg['plan_sim' + slot + '_gb'] * GB);
+    row.used_pct = row.plan_bytes ? round(row.cycle_used * 1000 / row.plan_bytes) / 10 : null;
+  }
   function phoneUsage(period) {
     var cs = cycleStart(), ce = new Date(cs.getFullYear(), cs.getMonth() + 1, cs.getDate()), today0 = dayAt(0);
     var cycDays = Math.round((today0 - cs) / 86400000) + 1;
     var n = period === 'today' ? 1 : period === '7d' ? 7 : period === '30d' ? 30 : cycDays;
-    var days = [], i, tot = { hs: 0, lc: 0, lw: 0, rx: 0, tx: 0 }, cyc = 0;
+    var days = [], i, tot = { hs: 0, lc: 0, lw: 0, rx: 0, tx: 0 }, cycle = [];
     for (i = n - 1; i >= 0; i--) { var s = dayStat(i); days.push(s); tot.rx += s.rx; tot.tx += s.tx; tot.hs += s.hs; tot.lc += s.lc; tot.lw += s.lw; }
-    var sim1c = 0, sim1t = 0;
-    // 备用 SIM 承担少量本机流量，热点走主卡。逐日拆分，使双卡合计可与图表核对。
-    var secondary = function (s) { return round(s.lc * .06); };
-    days.forEach(function (s) { sim1t += secondary(s); });
-    for (i = 0; i < cycDays; i++) {
-      var s2 = dayStat(i);
-      sim1c += secondary(s2); cyc += s2.hs + s2.lc - secondary(s2);
-    }
+    var sim1t = 0;
+    days.forEach(function (s) { sim1t += phoneSimDay(s)[1]; });
+    for (i = 0; i < cycDays; i++) cycle.push(phoneSimDay(i < n ? days[n - 1 - i] : dayStat(i)));
     var local = function (v, tx) { return { rx: v - tx, tx: tx, total: v }; };
     var h = traffic.localHistory(n, 0, HOST_TRAFFIC), txCell = 0, txWifi = 0;
     Object.keys(h).forEach(function (uid) {
@@ -755,7 +798,6 @@
     });
     var l1 = local(sim1t, tot.lc ? round(txCell * sim1t / tot.lc) : 0);
     var l2 = local(tot.lc - sim1t, txCell - l1.tx), w = local(tot.lw, txWifi), cell = tot.hs + l2.total;
-    var plan1 = PU_CFG.plan_sim1_gb * GB, plan2 = PU_CFG.plan_sim2_gb * GB;
     var unattrBytes = 0;
     var r = {
       period: period, since: Math.floor((period === 'cycle' || period === 'month' ? cs : dayAt(n - 1)).getTime() / 1000), until: now(),
@@ -770,18 +812,19 @@
       hotspot_via: { cell: { rx: tot.rx, tx: tot.tx, total: tot.hs }, wifi: local(0,0), unknown: local(0,0) },
       by_sim: [
         { slot: 1, sub_id: 1, carrier: '中国联通', carriers: ['中国联通'], rat: '5G SA', display_rat: '5G SA', band: 'n78', total: sim1t, rx: l1.rx, tx: l1.tx, local_rx: l1.rx, local_tx: l1.tx,
-          hotspot_total: 0, cycle_used: round(sim1c), netstats_cycle_used: round(sim1c * 1.018), plan_bytes: plan1, used_pct: plan1 ? sim1c / plan1 * 100 : null, is_default_data: false },
+          hotspot_total: 0, is_default_data: false },
         { slot: 2, sub_id: 2, carrier: '中国移动', custom_name: '中国移动', carriers: ['中国移动'], rat: '5G SA', display_rat: '5G-A', is_5ga: true, band: 'n41+n28', total: round(cell), rx: tot.rx+l2.rx, tx: tot.tx+l2.tx, local_rx: l2.rx, local_tx: l2.tx,
-          hotspot_total: round(tot.hs), cycle_used: round(cyc), netstats_cycle_used: round(cyc * 1.013), plan_bytes: plan2, used_pct: plan2 ? cyc / plan2 * 100 : null, is_default_data: true }
+          hotspot_total: round(tot.hs), is_default_data: true }
       ],
-      by_day: days.map(function (s) { return { date: ymdDash(s.d), cell: round(s.hs + s.lc), wifi: round(s.lw), hotspot: round(s.hs), local: round(s.lc + s.lw) }; }),
+      by_day: days.map(function (s) { return { date: ymdDash(s.d), cell: round(s.hs + s.lc), wifi: round(s.lw), hotspot: round(s.hs), local: round(s.lc) + round(s.lw), local_cell: round(s.lc), local_wifi: round(s.lw) }; }),
       default_sim: { slot: 2, carrier: '中国移动', custom_name: '中国移动', sub_id: 2, rat: '5G SA', display_rat: '5G-A', is_5ga: true },
       sources: { sim_detect: 'ok', sim_source: 'isub', max_slots: 2, hotspot_iface: IFACE, upstream: 'cell', counters: '/proc/net/dev', last_sample: now() - 37 },
       primary_source: PU_CFG.use_netstats === 'prefer' ? 'netstats' : 'hnc',
       calibration: PU_CFG.use_netstats === 'off' ? { status: 'unavailable', reason: 'disabled' } :
         { status: 'ok', hnc_vs_netstats_pct: -1.3, checked_at: now() - 1500, netstats_cell_by_sim: [{ slot: 1, hnc_vs_netstats_pct: -1.8 }, { slot: 2, hnc_vs_netstats_pct: -1.3 }], text_cn: [] }
     };
-    if (period === 'today') r.by_hour = dayStat(0).h.map(function (x, h) { return { h: h, cell: round(x.hs + x.lc), wifi: round(x.lw), hotspot: round(x.hs), local: round(x.lc + x.lw) }; });
+    r.by_sim.forEach(function (row) { phoneSimBill(row, cycle, r); });
+    if (period === 'today') r.by_hour = dayStat(0).h.map(function (x, h) { return { h: h, cell: round(x.hs + x.lc), wifi: round(x.lw), hotspot: round(x.hs), local: round(x.lc) + round(x.lw), local_cell: round(x.lc), local_wifi: round(x.lw) }; });
     return r;
   }
 
@@ -918,19 +961,19 @@
     var current = traffic.totals(1), unknown = current.apps._unknown || { rx: 0, tx: 0 };
     var unknownBytes = unknown.rx + unknown.tx, totalBytes = current.rx + current.tx;
     var MOCK_L3_SUBS = [
-      'hnc-curated-v6.5.0-rc.2-dedup#00-core-meta',
-      'hnc-curated-v6.5.0-rc.2#01-short-video', 'hnc-curated-v6.5.0-rc.2#02-video-live', 'hnc-curated-v6.5.0-rc.2#03-social-im',
-      'hnc-curated-v6.5.0-rc.2#04-games-cn', 'hnc-curated-v6.5.0-rc.2#05-games-global', 'hnc-curated-v6.5.0-rc.2#06-shopping-life',
-      'hnc-curated-v6.5.0-rc.2#07-music-audio', 'hnc-curated-v6.5.0-rc.2#08-reading-news', 'hnc-curated-v6.5.0-rc.2#09-office-edu',
-      'hnc-curated-v6.5.0-rc.2#10-cloud-drive', 'hnc-curated-v6.5.0-rc.2#11-finance-bank', 'hnc-curated-v6.5.0-rc.2#12-travel-map',
-      'hnc-curated-v6.5.0-rc.2#13-ai-tools', 'hnc-curated-v6.5.0-rc.2#14-dev-tech', 'hnc-curated-v6.5.0-rc.2#15-app-stores',
-      'hnc-curated-v6.5.0-rc.2#16-oem-vendors', 'hnc-curated-v6.5.0-rc.2#17-iot-smart', 'hnc-curated-v6.5.0-rc.2#18-tv-ott',
-      'hnc-curated-v6.5.0-rc.2#19-carrier-isp', 'hnc-curated-v6.5.0-rc.2#20-gov-public', 'hnc-curated-v6.5.0-rc.2#21-auto-ev',
-      'hnc-curated-v6.5.0-rc.2#22-health-sport', 'hnc-curated-v6.5.0-rc.2#23-food-retail', 'hnc-curated-v6.5.0-rc.2#24-social-global',
-      'hnc-curated-v6.5.0-rc.2#25-stream-global', 'hnc-curated-v6.5.0-rc.2#26-browser-search', 'hnc-curated-v6.5.0-rc.2#27-mail-collab',
-      'hnc-curated-v6.5.0-rc.2#28-security-dns', 'hnc-curated-v6.5.0-rc.2#29-ad-telemetry', 'hnc-curated-v6.5.0-rc.2#30-cdn-infra',
-      'v2fly-2c892a618f4e#46-v2fly-a', 'hnc-curated-v6.5.0-rc.2#47-v2fly-b',
-      'hnc-curated-v6.5.0-rc.2#95-system-updates', 'hnc-curated-v6.5.0-rc.2#96-system-updates-v6'
+      'hnc-curated-v6.5.0-rc.3-dedup#00-core-meta',
+      'hnc-curated-v6.5.0-rc.3#01-short-video', 'hnc-curated-v6.5.0-rc.3#02-video-live', 'hnc-curated-v6.5.0-rc.3#03-social-im',
+      'hnc-curated-v6.5.0-rc.3#04-games-cn', 'hnc-curated-v6.5.0-rc.3#05-games-global', 'hnc-curated-v6.5.0-rc.3#06-shopping-life',
+      'hnc-curated-v6.5.0-rc.3#07-music-audio', 'hnc-curated-v6.5.0-rc.3#08-reading-news', 'hnc-curated-v6.5.0-rc.3#09-office-edu',
+      'hnc-curated-v6.5.0-rc.3#10-cloud-drive', 'hnc-curated-v6.5.0-rc.3#11-finance-bank', 'hnc-curated-v6.5.0-rc.3#12-travel-map',
+      'hnc-curated-v6.5.0-rc.3#13-ai-tools', 'hnc-curated-v6.5.0-rc.3#14-dev-tech', 'hnc-curated-v6.5.0-rc.3#15-app-stores',
+      'hnc-curated-v6.5.0-rc.3#16-oem-vendors', 'hnc-curated-v6.5.0-rc.3#17-iot-smart', 'hnc-curated-v6.5.0-rc.3#18-tv-ott',
+      'hnc-curated-v6.5.0-rc.3#19-carrier-isp', 'hnc-curated-v6.5.0-rc.3#20-gov-public', 'hnc-curated-v6.5.0-rc.3#21-auto-ev',
+      'hnc-curated-v6.5.0-rc.3#22-health-sport', 'hnc-curated-v6.5.0-rc.3#23-food-retail', 'hnc-curated-v6.5.0-rc.3#24-social-global',
+      'hnc-curated-v6.5.0-rc.3#25-stream-global', 'hnc-curated-v6.5.0-rc.3#26-browser-search', 'hnc-curated-v6.5.0-rc.3#27-mail-collab',
+      'hnc-curated-v6.5.0-rc.3#28-security-dns', 'hnc-curated-v6.5.0-rc.3#29-ad-telemetry', 'hnc-curated-v6.5.0-rc.3#30-cdn-infra',
+      'v2fly-2c892a618f4e#46-v2fly-a', 'hnc-curated-v6.5.0-rc.3#47-v2fly-b',
+      'hnc-curated-v6.5.0-rc.3#95-system-updates', 'hnc-curated-v6.5.0-rc.3#96-system-updates-v6'
     ];
     return {
       available: true,
@@ -939,7 +982,7 @@
         stats_sampled_at: t - 2, last_capture_event_at: t - 2, alive: true,
         schema_version: '2.0', generated_at: t - 2, version: VER, mode: 'af_packet', interface: MOCK_HS_ACTIVE ? IFACE : ((SIM && SIM.enabled) ? 'sim' : ''), tls_reassembly: true, ipv6_capture: true, offload_hint: false,
         uptime_s: round(up), stats: stats, clients: clients, client_count: Object.keys(clients).length, health: 'ok', rebind_count: 1,
-        unique_hostnames: 2610 + round(up / 300), unique_sni: 1843 + round(up / 400), unique_ja4: 96, l3_enabled: true, l3_rule_version: 'external-d:' + MOCK_L3_SUBS.join(','), dfp_enabled: true, dfp_rule_version: 'hnc-dfp-v6.5.0-rc.2',
+        unique_hostnames: 2610 + round(up / 300), unique_sni: 1843 + round(up / 400), unique_ja4: 96, l3_enabled: true, l3_rule_version: 'external-d:' + MOCK_L3_SUBS.join(','), dfp_enabled: true, dfp_rule_version: 'hnc-dfp-v6.5.0-rc.3',
         conntrack_available: true, conntrack_readable: true, conntrack_path: '/proc/net/nf_conntrack', conntrack_flows: 412,
         unidentified_ratio: { total_bytes: totalBytes, identified_bytes: totalBytes - unknownBytes, ratio: unknownBytes / Math.max(1, totalBytes) },
         evidence_summary: { total: 48211 + round(up / 10), by_source: { sni: 31022, dns: 12840, ja4: 2210, ip_owner: 2139 } },
@@ -977,18 +1020,37 @@
     return out;
   }
   function fgTimeline(mac, days) {
-    var d = needDev(mac), t = now(), t0 = days === 1 ? midnight() : t - days * 86400, r = srand('fg' + mac + days + ymd(dayAt(0))), isOn = isDevActive(d);
-    var ids = d.hist.filter(function (id) { return id.charAt(0) !== '_'; }).slice(0, 4), sessions = [], by = {};
-    if (!ids.length || !isOn && !d.last_seen) return { ok: true, sessions: [], by_app: [], current: null };
-    var x = t0 + 7.5 * 3600 * (days === 1 ? 1 : 0.3), end = isOn ? t : d.last_seen;
-    while (x < end - 300) {
-      var id = ids[Math.floor(Math.pow(r(), 1.6) * ids.length)], len = 300 + r() * 2400, gap = 120 + r() * (days === 1 ? 2400 : 9000);
-      var s = { app_id: id, name: appName(id), start: round(x), end: round(Math.min(end, x + len)) };
-      sessions.push(s); by[id] = by[id] || { app_id: id, name: appName(id), fg_sec: 0, active_sec: 0 }; by[id].fg_sec += s.end - s.start; by[id].active_sec += round((s.end - s.start) * (1.05 + r() * 0.3));
-      x += len + gap;
+    var d = needDev(mac), t = now(), isOn = isDevActive(d);
+    var current = visibleForeground(d, liveApps(d));
+    var ids = d.hist.filter(function (id) { return id.charAt(0) !== '_'; }).slice(0, 4);
+    var sessions = [], by = {}, total = 0, since = dayAt(days - 1);
+    var stop = isOn ? t : Math.min(t, d.last_seen || 0);
+    function add(id, name, start, end, open) {
+      if (end <= start) return;
+      var sec = end - start;
+      sessions.push({ mac: mac, app_id: id, name: name, start: start, end: end, sec: sec, open: open });
+      var a = by[id] || (by[id] = { app_id: id, name: name, sessions: 0, fg_sec: 0, active_sec: 0, active_recorded: true });
+      a.sessions++; a.fg_sec += sec; total += sec;
+      a.active_sec += round(sec * 1.1);
     }
-    if (isOn && d.fg && d.fg.app_id) { var last = sessions[sessions.length - 1]; if (last) { last.app_id = d.fg.app_id; last.name = d.fg.name; last.end = 0; } }
-    return { ok: true, mac: mac, days: days, engine: FG_ENGINE, sessions: sessions, by_app: Object.keys(by).map(function (k) { return by[k]; }).sort(function (a, b) { return b.fg_sec - a.fg_sec; }), current: d.fg || null };
+    // 各日期独立生成，切换日数时保留已有会话。先给当前会话留出位置，再统一计入合计。
+    for (var i = days - 1; i >= 0; i--) {
+      var date = dayAt(i), start = date.getTime() / 1000;
+      var end = i ? Math.min(stop, dayAt(i - 1).getTime() / 1000) : stop;
+      var limit = !i && current ? Math.max(start, t - 240) : end;
+      var r = srand('fg' + mac + ymd(date)), x = start + 27000;
+      while (ids.length && x < limit - 300) {
+        var id = ids[Math.floor(Math.pow(r(), 1.6) * ids.length)];
+        var next = Math.min(limit, x + 300 + round(r() * 2400));
+        add(id, appName(id), x, next, false);
+        x = next + 120 + round(r() * 2400);
+      }
+      if (!i && current) add(current.app_id, current.name, limit, t, true);
+    }
+    var apps = Object.keys(by).map(function (k) { return by[k]; }).sort(function (a, b) { return b.fg_sec - a.fg_sec; });
+    var state = sessions.length ? 'available' : 'empty';
+    return { ok: true, mac: mac, days: days, engine: FG_ENGINE, now: t, since: ymd(since), window_start: since.getTime() / 1000,
+      sessions: sessions, by_app: apps, current: current, total_fg_sec: total, history_status: state, active_history: { history_status: state } };
   }
 
   /* ═════════════ 自检报告 ═════════════ */
@@ -1269,13 +1331,7 @@
   }
   var GET = {
     '/api/health': function () {
-      var h = { status: 'ok', version: VER, watchdog_passive: false };
-      if (REC_STATE.recording) {
-        var elapsed = Math.max(1, now() - REC_STATE.started_at);
-        if (elapsed >= REC_STATE.minutes * 60) REC_STATE.recording = false;
-        else h.capture_rec = { recording: true, minutes: REC_STATE.minutes, started_at: REC_STATE.started_at, bytes: elapsed * 42 * KB };
-      }
-      return h;
+      return { status: 'ok', version: VER, watchdog_passive: false, capture_rec: mockRecordStatus() };
     },
     '/api/health_check': function () { return quickHealthCheckPayload(); },
     '/api/json_health': function () {
@@ -1325,7 +1381,7 @@
         l.active_limiter_reason = arb.active_limiter_reason;
         l.throttle_sources = arb.sources;
       }
-      if (q.devices) { var p = devicesPayload(l.devices_sig); l.devices = p.devices; l.whitelist_mode = p.whitelist_mode; l.remote_enabled = p.remote_enabled; }
+      if (q.devices || (q.devices_if_changed && q.devices_if_changed !== l.devices_sig)) Object.assign(l, devicesPayload(l.devices_sig));
       return l;
     },
     '/api/devices': function () { return devicesPayload(); },
@@ -1368,7 +1424,18 @@
         dpid: dpiState().state.encdns, tradeoff: '把「私人 DNS」设成指定主机名的设备在拦截后会整体无法解析（断网），遇到这种设备请在它的设备卡里单独选「关闭」。', updated_at: T - 86400 };
     },
     '/api/connections': function (q) { if (q.mac) { var d = needDev(q.mac); return devConns(d); } return connCounts(); },
-    '/api/stats': function (q) { var rg = q.range || 'today'; if (['today', 'week', 'month', 'all'].indexOf(rg) < 0) throw err('invalid range'); return { range: rg, mac: '', source: q.source || 'legacy', buckets: statsRange(rg) }; },
+    '/api/stats': function (q) {
+      function read(rg) {
+        if (['today', 'week', 'month', 'all'].indexOf(rg) < 0) throw err('invalid range');
+        return { range: rg, mac: '', source: q.source || 'legacy', buckets: statsRange(rg) };
+      }
+      var result = read(q.range || 'today');
+      if (q.include) {
+        result.included = {};
+        q.include.split(',').forEach(function (name) { result.included[name] = read(name); });
+      }
+      return result;
+    },
     '/api/dpi_state': function () { seedDpiSpark(); return dpiState(); },
     '/api/dpi_probe': function () { return { available: true, probe: { af_packet_available: true, ap_iface: MOCK_HS_ACTIVE ? IFACE : ((SIM && SIM.enabled) ? 'sim' : ''), ap_iface_source: 'tethering', conntrack_readable: true, conntrack_path: '/proc/net/nf_conntrack', offload_hint: false, offload_evidence: 'eBPF 二层加速与慢路径整形已协同生效' } }; },
     '/api/dpi_history': function (q) { return dpiHistory(lim(+q.days || 1, 1, 7), q.mac); },
@@ -1391,7 +1458,7 @@
         ['android', 1000, 'time.android.com', ''], ['com.example.proxyclient', 10420, '', '']];
       return { file: 'self_attrib.' + ymd(dayAt(0)) + '.jsonl', t: t - 4, conns: C.map(function (c, i) { return { pkg: c[0], uid: c[1], name: c[2], remote: fakeIp(c[2] + i) + ':443', app: c[3], proto: i === 7 ? 'udp' : 'tcp', state: i === 7 ? '' : 'ESTABLISHED' }; }) };
     },
-    '/api/exports': function () { return { exports: EXPORTS.map(function (x) { return Object.assign({ download_url: '/api/exports/' + x.name }, x); }) }; },
+    '/api/exports': function () { mockRecordStatus(); return { exports: EXPORTS.map(function (x) { return Object.assign({ download_url: '/api/exports/' + x.name }, x); }) }; },
     '/api/sla': function () { return { generated_at: now(), dpid_restart_count: 3, dpid_crash_recent: 0, dpid_guard_heartbeat_age_s: 2, watchdog_full_restore_count: 1, tc_repair_fail_count: 0, uplink_fail_count: 0, qos_fallback_active: false, uplink_unsupported: false }; },
     '/api/metrics': function () { return { instrumented: false, mode: 'live-read', backend_version: VER, compat: 'hotfix16.8-live-api' }; },
     '/api/autorate': function () { AUTORATE.updated_at = now(); return AUTORATE; },
@@ -1527,8 +1594,7 @@
     '/api/rules_export': function () { return { ok: true, rules: rulesJson() }; },
     '/api/dpi_rules': function () { return { ok: true, source: 'custom', rules: JSON.stringify({ schema_version: '1.0', rules_version: 'user-' + ymdDash(dayAt(2)), rules: [{ id: 'user_kuaikan', app: '快看漫画', category: 'reading', confidence: 'user', suffixes: ['kkmh.com', 'kuaikanmanhua.com'] }] }, null, 2) }; },
     '/api/self/studio': function () {
-      var rem = STUDIO_LEASE.active ? Math.max(0, STUDIO_LEASE.until - now()) : 0;
-      if (STUDIO_LEASE.active && rem <= 0) STUDIO_LEASE.active = false;
+      var rem = studioRemaining();
       return {
         ok: true,
         generated_at: now(),
@@ -1564,6 +1630,51 @@
   };
   var STUDIO_MODE = 'smart_screen';
   var STUDIO_LEASE = { active: false, until: 0, saved: null };
+  // 离线预览也只允许撤销每类最近一次写入，并保留原快训期限。
+  var undoSequence = 0, limitUndo = null, studioUndo = null;
+  function studioRemaining() {
+    if (!STUDIO_LEASE.active) return 0;
+    var rem = Math.max(0, STUDIO_LEASE.until - now());
+    if (!rem) {
+      STUDIO_MODE = STUDIO_LEASE.saved || 'off';
+      SELF_ON.toggle = STUDIO_MODE !== 'off';
+      STUDIO_LEASE.active = false;
+      studioUndo = null;
+    }
+    return rem;
+  }
+  function studioBefore() {
+    studioRemaining();
+    studioUndo = { token: 'studio-' + (++undoSequence), mode: STUDIO_MODE, prefs: clone(SELF_ON), lease: clone(STUDIO_LEASE) };
+    return studioUndo.token;
+  }
+  function studioToggle(key, b) {
+    var token = studioBefore(), enabled = !!(b && b.enabled);
+    if (key === 'toggle' && !(enabled && STUDIO_LEASE.active)) {
+      STUDIO_LEASE.active = false;
+      STUDIO_MODE = enabled ? 'smart_screen' : 'off';
+    }
+    SELF_ON[key] = enabled;
+    return { status: 'ok', enabled: enabled, mode: STUDIO_MODE, undo_token: token, dpid_synced: true };
+  }
+  function limitAction(name, p, fn) {
+    var key = String(p.mac).toLowerCase() + '/' + p.app_id, before = J(APP_LIMITS), detail, token;
+    if (p.undo_token != null) {
+      if (name !== 'app_limit_set' || !limitUndo || limitUndo.token !== p.undo_token || key !== limitUndo.key || before !== limitUndo.after) throw err('conflict', 409);
+      APP_LIMITS = JSON.parse(limitUndo.before);
+      detail = '已撤销应用限速修改';
+      limitUndo = null;
+    } else {
+      detail = fn(p);
+      var after = J(APP_LIMITS);
+      limitUndo = null;
+      if (p.app_id && before !== after) {
+        token = 'limit-' + (++undoSequence);
+        limitUndo = { token: token, key: key, before: before, after: after };
+      }
+    }
+    return { ok: true, status: 'verified', detail: detail, undo_token: token, steps: { config: 'verified', readback: 'verified' } };
+  }
   var STUDIO_LAST_DISTILL = { ts: T - 420, duration_ms: 42, samples_read: 386, exclusive_fps: 14, startup_usable: 7, nb_trained_samples: 264, nb_classes: 6, dpi_synced: true };
   var STUDIO_STATS = { samples: 418, apps: 15, learned_fp: 21, usable_fp: 14, usable_startup: 7 };
   var AUTORATE = { enabled: true, down_min_mbps: 24, down_max_mbps: 320, up_min_mbps: 8, up_max_mbps: 80, rtt_delta_ms: 25, state: 'active', hotspot_iface: IFACE, upstream_iface: 'rmnet_data2', cur_down_mbps: 186, cur_up_mbps: 52, actual_down_mbps: 31.4, actual_up_mbps: 4.8, load_down: 0.17, load_up: 0.09, base_rtt_ms: 24.5, rtt_ms: 31.2, delta_rtt_ms: 6.7, scale_events_up: 18, scale_events_down: 4, updated_at: T };
@@ -1888,15 +1999,39 @@
       a.firewall = 'applied mode=' + p.mode + ' entries=' + a.macs.length + ' v6=1';
     },
     phone_usage_set: function (p) {
-      ['billing_day', 'warn_percent', 'plan_sim1_gb', 'plan_sim2_gb'].forEach(function (k) { if (p[k] != null && p[k] !== '') PU_CFG[k] = +p[k]; });
-      if (p.use_netstats) PU_CFG.use_netstats = p.use_netstats;
+      var next = clone(PU_CFG), anchors = clone(phoneAnchors);
+      ['billing_day', 'warn_percent', 'plan_sim1_gb', 'plan_sim2_gb'].forEach(function (k) {
+        if (p[k] == null || p[k] === '') return;
+        var v = +p[k], limit = k === 'billing_day' ? 28 : k === 'warn_percent' ? 100 : 0;
+        if (limit ? !Number.isInteger(v) || v < 1 || v > limit : !Number.isFinite(v) || v < 0 || v > 100000) throw err('bad params');
+        next[k] = v;
+      });
+      if (p.use_netstats) {
+        if (['auto', 'prefer', 'off'].indexOf(p.use_netstats) < 0) throw err('bad params');
+        next.use_netstats = p.use_netstats;
+      }
+      [1, 2].forEach(function (slot) {
+        var key = 'anchor_sim' + slot + '_gb';
+        if (p[key] == null) return;
+        var raw = String(p[key]).trim();
+        if (!raw || raw === '-1' || raw.toLowerCase() === 'clear') { delete anchors[slot]; return; }
+        var gb = Number(raw);
+        if (!Number.isFinite(gb) || gb < 0 || gb > 100000) throw err('bad params');
+        var today = phoneSimDay(dayStat(0));
+        anchors[slot] = { day: today.day, gb: gb, base: today[slot] };
+      });
+      PU_CFG = next;
+      phoneAnchors = anchors;
       return 'billing_day=' + PU_CFG.billing_day + ' sim1=' + PU_CFG.plan_sim1_gb + 'GB sim2=' + PU_CFG.plan_sim2_gb + 'GB warn=' + PU_CFG.warn_percent + '%';
     },
     dns_takeover_set: function (p) { if (p.enabled != null) DNS.enabled = bool(p.enabled); if (p.block_mode) DNS.block_mode = p.block_mode; if (p.log_queries != null) DNS.log_queries = bool(p.log_queries); if (p.log_redact != null) DNS.log_redact = bool(p.log_redact); return ''; },
     auth_required_set: function (p) { var v = bool(p.enabled); CFG.auth_required = v; CFG.remote_auth_required = v; return ''; },
     clsact_repair: function () { return J({ ok: true, clsact: true, bpf_filter: true, map: true, watchdog: true, iface: IFACE }); },
-    capture_record: function (p) { var m = lim(+p.minutes || 10, 1, 30); REC_STATE = { recording: true, minutes: m, started_at: now() }; return J({ requested: true, recording: true, minutes: m }); },
-    capture_record_stop: function () { REC_STATE.recording = false; var nm = 'rec-' + ymd(dayAt(0)) + '-120000.pcap'; pushExport(nm, 612480); return J({ recording: false, stopping: true, name: nm }); },
+    capture_record: function (p) {
+      if (!mockRecordStatus().recording) REC_STATE = { recording: true, state: 'recording', minutes: lim(+p.minutes || 10, 1, 30), started_at: now() };
+      return J(Object.assign({ requested: true }, REC_STATE));
+    },
+    capture_record_stop: function () { return J(mockRecordStatus(true)); },
     dpi_eval_clear: function () { evalCleared = true; },
     dpi_rulepack_clear: function () { return 'cleared imported rulepack'; },
     sim_clear: function () { SIM.enabled = false; CFG.sim_enabled = false; SIM.devices = []; syncSimToDevs(); return 'cleared sim devices'; },
@@ -2035,22 +2170,34 @@
       return 'client isolation ' + (RMAC_POL.client_isolation ? 'on' : 'off');
     },
     self_studio_start: function (p) {
-      var md = (p && p.mode) || 'smart_screen';
-      if (md === 'stop' || md === 'off') {
-        STUDIO_MODE = 'off'; STUDIO_LEASE.active = false; STUDIO_LEASE.until = 0; SELF_ON.toggle = false;
-        return J({ mode: 'off', auto_stop_min: 0, lease_rem_sec: 0, dpid_synced: true });
+      var md = p.mode || 'smart_screen', token;
+      if (md === 'undo') {
+        studioRemaining();
+        if (!studioUndo || studioUndo.token !== p.undo_token) throw err('conflict', 409);
+        STUDIO_MODE = studioUndo.mode;
+        STUDIO_LEASE = studioUndo.lease;
+        SELF_ON = studioUndo.prefs;
+        studioUndo = null;
+      } else {
+        token = studioBefore();
+        if (md === 'smart_screen' || md === 'stop' || md === 'off') {
+          STUDIO_MODE = md === 'smart_screen' ? md : 'off';
+          STUDIO_LEASE.active = false;
+        } else {
+          if (!STUDIO_LEASE.active) STUDIO_LEASE.saved = STUDIO_MODE;
+          STUDIO_MODE = 'lease_15m';
+          STUDIO_LEASE.active = true;
+          STUDIO_LEASE.until = now() + Math.max(1, +p.auto_stop_min || +p.minutes || 15) * 60;
+          STUDIO_STATS.samples += 24;
+        }
+        SELF_ON.toggle = STUDIO_MODE !== 'off';
+        ['auto_expand', 'auto_promote'].forEach(function (key) {
+          if (md === 'observe') SELF_ON[key] = false;
+          else if (p[key] != null) SELF_ON[key] = bool(p[key]);
+        });
       }
-      if (md === 'smart_screen') {
-        STUDIO_MODE = 'smart_screen'; STUDIO_LEASE.active = false; STUDIO_LEASE.until = 0;
-        SELF_ON.toggle = true; SELF_ON.auto_expand = true; SELF_ON.auto_promote = true;
-        return J({ mode: 'smart_screen', auto_stop_min: 0, lease_rem_sec: 0, dpid_synced: true });
-      }
-      STUDIO_MODE = 'lease_15m';
-      SELF_ON.toggle = true; SELF_ON.auto_expand = md !== 'observe'; SELF_ON.auto_promote = md !== 'observe';
-      var m = Math.max(1, +p.auto_stop_min || +p.minutes || 15), sec = m * 60;
-      STUDIO_LEASE.active = true; STUDIO_LEASE.until = now() + sec;
-      STUDIO_STATS.samples += 24;
-      return J({ mode: 'lease_15m', auto_stop_min: m, lease_rem_sec: sec, dpid_synced: true });
+      var rem = studioRemaining();
+      return { ok: true, status: 'ok', undo_token: token, detail: J({ mode: STUDIO_MODE, auto_stop_min: Math.ceil(rem / 60), lease_rem_sec: rem, dpid_synced: true }) };
     },
     self_studio_distill: function () {
       STUDIO_STATS.learned_fp += 2; STUDIO_STATS.usable_fp += 2; STUDIO_STATS.usable_startup += 1;
@@ -2077,29 +2224,49 @@
     self_dns_block: function (p) { return J(v6ApplySelfFirewallMutation(Object.assign({ action: 'self_dns_block' }, p || {}))); },
     self_dns_unblock: function (p) { return J(v6ApplySelfFirewallMutation(Object.assign({ action: 'self_dns_unblock' }, p || {}))); }
   };
+  var blockSequence = 0, blockReceipts = {};
+  function previewBlockAction(name, p, fn) {
+    var d = needDev(p.mac), conn = name.startsWith('conn_'), field = conn ? 'blocks' : 'status';
+    var key = [p.mac, p.kind, p.value].join('|'), before = JSON.stringify(d[field]), previous = blockReceipts[field];
+    var token, detail;
+    if (p.undo_token != null) {
+      if (!previous || !p.undo_token || previous.token !== p.undo_token || previous.key !== key ||
+          previous.action === name || previous.after !== before) throw err('conflict', 409);
+      d[field] = JSON.parse(previous.before);
+      detail = '已撤销';
+      delete blockReceipts[field];
+    } else {
+      detail = fn(p);
+      var after = JSON.stringify(d[field]);
+      delete blockReceipts[field];
+      if (before !== after && !d.sim) {
+        token = 'preview-block-' + (++blockSequence);
+        blockReceipts[field] = { token:token, action:name, key:key, before:before, after:after };
+      }
+    }
+    if (d.sim) {
+      if (!conn) SIM.devices.forEach(function (sd) { if (sd.mac === d.mac) sd.blocked = d.status === 'blocked'; });
+      return { ok: true, detail: detail + ' (sim)' };
+    }
+    return { ok:true, status:'verified', detail:'离线模拟 · ' + detail, undo_token:token, steps:conn ?
+      { config:'verified', firewall:'verified' } : { script:'verified', rules:'verified', v4_block:'verified', v6_block:'verified' } };
+  }
   function doAction(body) {
     var name = body && body.action, p = (body && body.params) || {}, fn = name ? ACT[name] : null;
     if (!fn) throw err('unknown action', 400, { detail: String(name || '') });
+    if (name === 'app_limit_set' || name === 'app_limit_clear') return limitAction(name, p, fn);
+    if (name === 'self_studio_start') return fn(p);
+    if (/^(bl_add|bl_del|conn_block_add|conn_block_del)$/.test(name)) return previewBlockAction(name, p, fn);
     var det = fn(p);
     if (/^(rule_set|rule_clear|template_apply|delay_set|delay_clear|rule_sqm)$/.test(name)) {
       return { ok: true, status: 'verified', detail: det, steps: { config: 'verified', down: 'verified', up: 'verified', readback: 'verified' } };
     }
-    if (name === 'bl_add' || name === 'bl_del') {
-      var target = needDev(p.mac);
-      if (target.sim) {
-        // 模拟设备只更新内存名单。与 simDeviceAction 一样，不返回防火墙核验步骤。
-        SIM.devices.forEach(function (sd) { if (sd.mac === target.mac) sd.blocked = target.status === 'blocked'; });
-        return { ok: true, detail: det + ' (sim)' };
-      }
-      return { ok: true, status: 'verified', detail: '离线模拟 · ' + det,
-        steps: { script: 'verified', rules: 'verified', v4_block: 'verified', v6_block: 'verified' } };
-    }
-    if (/^(cleanup_rules|app_qos_set|app_limit_set|app_limit_clear|quota_set|quota_clear|schedule_set|schedule_clear)$/.test(name)) {
+    if (/^(cleanup_rules|app_qos_set|quota_set|quota_clear|schedule_set|schedule_clear)$/.test(name)) {
       return { ok: true, status: 'verified', detail: det, steps: { config: 'verified', readback: 'verified' } };
     }
     if (name === 'cleanup_offline_confirmed') return { ok: true, status: 'verified', steps: { cleanup: 'verified' }, detail: det };
     if (name === 'dpi_eval_clear') return { ok: true, status: 'verified', steps: { data: 'verified', run: 'verified', cache: 'verified' } };
-    if (/^(whitelist_set|device_whitelist_set|quic_block_set|encdns_set|conn_block_add|conn_block_del|category_block_set|app_time_limit_set|app_time_limit_del)$/.test(name)) {
+    if (/^(whitelist_set|device_whitelist_set|quic_block_set|encdns_set|category_block_set|app_time_limit_set|app_time_limit_del)$/.test(name)) {
       var waitForHotspot = !MOCK_HS_ACTIVE && (name === 'whitelist_set' || name === 'quic_block_set') && bool(p.enabled);
       return { ok: true, status: waitForHotspot ? 'pending_sync' : 'verified', detail: det || '',
         steps: { config: 'verified', firewall: waitForHotspot ? 'pending' : 'verified' } };
@@ -2173,9 +2340,9 @@
       var tr = { dpi_state: { included: true, file_count: 1 }, self_attrib: { included: true, file_count: 1 }, stats: { included: true, file_count: 2 }, ip_app_map: { included: true, file_count: 1 }, dpi_rules: { included: true, file_count: 3 } };
       return { status: 'ok', name: name, size_bytes: size, download_url: '/api/exports/' + name, manifest: { schema_version: '3', generated_at: now(), hnc_version: VER, tracks: tr, notes: (b && b.notes) || [] } };
     },
-    '/api/self/toggle': function (b) { SELF_ON.toggle = !!(b && b.enabled); return { status: 'ok', enabled: SELF_ON.toggle }; },
-    '/api/self/auto_expand/toggle': function (b) { SELF_ON.auto_expand = !!(b && b.enabled); return { status: 'ok', enabled: SELF_ON.auto_expand }; },
-    '/api/self/auto_promote/toggle': function (b) { SELF_ON.auto_promote = !!(b && b.enabled); return { status: 'ok', enabled: SELF_ON.auto_promote }; },
+    '/api/self/toggle': function (b) { return studioToggle('toggle', b); },
+    '/api/self/auto_expand/toggle': function (b) { return studioToggle('auto_expand', b); },
+    '/api/self/auto_promote/toggle': function (b) { return studioToggle('auto_promote', b); },
     '/api/dpi_rules': function () { return { ok: true, detail: '已导入（演示：不会真的改规则库）' }; },
     '/api/dpi_rulepack': function () { return { ok: true, added: { suffixes: 4, domain_rules: 2, fingerprints: 1, startup: 0 }, merged: {}, unchanged: {}, skipped: {} }; },
     '/api/logout': function () { return { ok: true }; },
@@ -2183,7 +2350,7 @@
   };
 
 
-  /* ═════════════ HNC v6.5.0-rc.2 · 本机+热点双栈守护、防火墙与 LeakGuard 仿真层 ═════════════ */
+  /* ═════════════ HNC v6.5.0-rc.3 · 本机+热点双栈守护、防火墙与 LeakGuard 仿真层 ═════════════ */
   function v6MockInfraGuard(host) {
     var h = String(host || '').trim().toLowerCase();
     if (!h) return null;
@@ -2758,6 +2925,7 @@
         },
         wakelock_partial_ms: pw.wl_ms,
         wakelock_bg_ms: pw.wl_bg_ms,
+        wakelock_bg_available: pw.wl_bg_ms != null,
         wakelock_count: pw.wl_cnt,
         top_wakelocks: clone(pw.top_wl),
         mobile_radio_active_ms: pw.radio_ms,
@@ -2777,7 +2945,10 @@
     rows.sort(function (a, b) {
       if (sortBy === 'screen_off_mah') return (b.screen_off_mah - a.screen_off_mah) || (b.total_mah - a.total_mah);
       if (sortBy === 'total_mah') return (b.total_mah - a.total_mah) || (b.bg_mah - a.bg_mah);
-      if (sortBy === 'wakelock_ms') return (b.wakelock_bg_ms - a.wakelock_bg_ms) || (b.wakelock_partial_ms - a.wakelock_partial_ms);
+      if (sortBy === 'wakelock_ms') {
+        if (a.wakelock_bg_available !== b.wakelock_bg_available) return a.wakelock_bg_available ? -1 : 1;
+        return (b.wakelock_bg_ms - a.wakelock_bg_ms) || (a.uid - b.uid);
+      }
       if (sortBy === 'radio_ms') return (b.mobile_radio_active_ms - a.mobile_radio_active_ms) || (b.bg_mah - a.bg_mah);
       if (sortBy === 'cpu_bg_ms') return (b.cpu_bg_ms - a.cpu_bg_ms) || (b.cpu_total_ms - a.cpu_total_ms);
       if (sortBy === 'alarms') return (b.wakeup_alarms_count - a.wakeup_alarms_count) || (b.bg_mah - a.bg_mah);
@@ -4966,12 +5137,16 @@
       return result;
     } finally { sampledAt = 0; }
   }
-  window.req = function (method, path, body) {
+  window.req = function (method, path, body, opt) {
     var wait = 40 + Math.random() * 110;
     if (body && body.action === 'selfcheck_run') wait = 1600;   // 真机自检要 ~20 秒, 演示里稍微等一下, 看得到进度条
     return new Promise(function (resolve, reject) {
       setTimeout(function () {
-        try { resolve(clone(route(method, path, body))); }
+        try {
+          if (path === '/api/backup' && method === 'POST' && typeof body === 'string') body = JSON.parse(body);
+          var result = route(method, path, body);
+          resolve(method === 'GET' && opt && opt.rawJSON ? JSON.stringify(result) : clone(result));
+        }
         catch (e) {
           if (e && e.status != null) { reject(e); return; }
           if (window.console) console.error('[演示数据] ' + method + ' ' + path + ' 出错：', e);

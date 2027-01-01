@@ -15,6 +15,7 @@ if ! command -v test_start >/dev/null 2>&1; then
 fi
 
 . "$HNC_REPO_ROOT/test/helpers/artifact_manifest.sh"
+. "$HNC_REPO_ROOT/test/fixtures/runtime_manifest.sh"
 
 _rc5_detect_httpd_ver() {
     local bin="$1" cur_ver="$2" v=""
@@ -53,6 +54,9 @@ make_minimal_module_zip_rc5() {
     fi
     if [ "$_httpd_m" = "28 00" ]; then
         echo "armeabi-v7a" > "$d/bin/hnc_pkg_abi"
+        sed -i '/^updateJson=/d' "$d/module.prop"
+    else
+        echo "arm64-v8a" > "$d/bin/hnc_pkg_abi"
     fi
     # rc30.12.34 (TASK-B2): 把当前 sanity 必需的全部文件都拷过来.
     # 如果 baseline 仓库里缺某个文件 (例如 CI 现编的二进制还没产出), 单测会用
@@ -74,6 +78,9 @@ make_minimal_module_zip_rc5() {
                     fi
                     chmod 755 "$dst"
                     ;;
+                bin/hnc_clsact.o)
+                    printf '\177ELF\002\001\001\000\000\000\000\000\000\000\000\000\001\000\367\000' > "$dst"
+                    ;;
                 bin/hnc_applabel.dex)
                     printf 'dex\n035\0Lio/hnc/applabel/AppLabel;\0Lio/hnc/applabel/UsbTether;\0Lio/hnc/applabel/RadioSurvey;\0Lio/hnc/applabel/RadioPolicy;\0Lio/hnc/applabel/RadioCards;\0Lio/hnc/applabel/RadioRanges;\0' > "$dst"
                     chmod 644 "$dst"
@@ -84,7 +91,7 @@ make_minimal_module_zip_rc5() {
             esac
         fi
     done
-    (cd "$d" && zip -q -r "$out" .)
+    fixture_runtime_manifest "$d" && (cd "$d" && zip -q -r "$out" .)
 }
 
 _rc5_check_prereq() {
@@ -129,7 +136,9 @@ _rc5_test_outer() {
     outer="$HNC_TEST_DIR/actions-download-rc5.zip"
     outdir="$HNC_TEST_DIR/picked_outer"
     make_minimal_module_zip_rc5 "$inner"
-    (cd "$HNC_TEST_DIR" && zip -q "$outer" "$(basename "$inner")")
+    # 构建记录只随 Actions 外层工件保存，不影响刷机包选择。
+    printf '{}\n' > "$inner.build.json"
+    (cd "$HNC_TEST_DIR" && zip -q "$outer" "$(basename "$inner")" "$(basename "$inner").build.json")
     out=$(sh "$HNC_REPO_ROOT/bin/artifact_pick_flashable.sh" "$outer" "$outdir" 2>&1); rc=$?
     assert_eq "0" "$rc" "outer wrapper should be accepted after extracting inner module zip" || return 0
     assert_contains "$out" 'outer wrapper' "picker should identify Actions outer wrapper" || return 0

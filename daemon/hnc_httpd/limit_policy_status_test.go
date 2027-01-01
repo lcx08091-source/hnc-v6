@@ -65,7 +65,7 @@ func TestPolicyReleaseRequiresBothDirections(t *testing.T) {
 			case "stale":
 				writeFileT(t, filepath.Join(f.dir, "data", "devices.json"), `{"`+tMAC+`":{"ip":"192.168.43.10","last_seen":1}}`)
 			}
-			f.c.tick(at(29, 7, 0))
+			f.tickAt(at(29, 7, 0))
 			eff, _ := hnc04View(t, f.c, tMAC)
 			if !f.rules[tMAC].Blocked || strings.Contains(strings.Join(ops, ","), "release") {
 				t.Fatalf("未完成限速就提前放行 %v %+v", ops, eff)
@@ -86,7 +86,7 @@ func TestPolicyReleaseRequiresBothDirections(t *testing.T) {
 			}
 			if mode == "pending" {
 				// 首轮已保存预设，再过 1 分钟仍未补挂，不得把配置值相等当成可解封。
-				f.c.tick(at(29, 7, 1))
+				f.tickAt(at(29, 7, 1))
 				if !f.rules[tMAC].Blocked {
 					t.Fatal("预设未补挂就解封")
 				}
@@ -95,7 +95,7 @@ func TestPolicyReleaseRequiresBothDirections(t *testing.T) {
 			ready = true
 			f.writeDevices(map[string][2]int64{tMAC: {0, 0}})
 			writeFileT(t, filepath.Join(f.dir, "run", "hnc_state"), "ACTIVE:wlan2\n")
-			f.c.tick(at(29, 7, 2))
+			f.tickAt(at(29, 7, 2))
 			eff, _ = hnc04View(t, f.c, tMAC)
 			if f.rules[tMAC] != (limitRule{DownKbit: 2000, UpKbit: 1000}) || eff["blocked_pending_release"] == true || eff["applied"] != true {
 				t.Fatalf("恢复能力后应正确放行 %+v %+v %v", f.rules[tMAC], eff, ops)
@@ -211,6 +211,7 @@ func TestPolicyLaterAPIRuleOverridesAndFaults(t *testing.T) {
 	if r := s.limitCtl.actionScheduleSet(map[string]string{"mac": hnc08MAC, "windows": `[{"start":"22:00","end":"07:00","down_mbps":2,"up_mbps":1}]`}); !r.OK {
 		t.Fatal(r)
 	}
+	mono := fakeMono(t)
 	s.limitCtl.tick(at(28, 22, 0))
 	path := s.limitCtl.statePath()
 	if err := os.Rename(path, path+".save"); err != nil {
@@ -237,6 +238,7 @@ func TestPolicyLaterAPIRuleOverridesAndFaults(t *testing.T) {
 	}
 	s.limitCtl.tick(at(28, 22, 2))
 	s = newServer(dir)
+	*mono += at(29, 7, 1).Sub(at(28, 22, 0))
 	s.limitCtl.tick(at(29, 7, 1))
 	if dn, up := hnc08Cfg(t, dir); dn != "4.2" || up != "2.1" {
 		t.Fatalf("保存恢复后丢失用户意图 %s/%s", dn, up)
@@ -253,7 +255,7 @@ func TestPolicyCannotReleaseBasedOnAckAlone(t *testing.T) {
 		return actionResp{}
 	}
 	f.c.apply = f.c.applyViaActions
-	f.c.tick(at(29, 7, 0))
+	f.tickAt(at(29, 7, 0))
 	eff, _ := hnc04View(t, f.c, tMAC)
 	if eff["blocked_pending_release"] != true || eff["apply_state"] != actionStatusPartial || eff["applied"] != false {
 		t.Fatalf("未明确提示仍封锁 %+v", eff)

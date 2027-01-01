@@ -77,32 +77,20 @@ dns_error() {
     exit 1
 }
 
-_IPT_RESOLVED=0
-_ipt_probe_wait_bin() {
-    local _b="$1" _rc
-    "$_b" -w 2 -t filter -L -n >/dev/null 2>&1
-    _rc=$?
-    if [ "$_rc" -eq 2 ]; then
-        # 不支持 -w 秒数时立即失败并由下一轮重试，避免无界等待。
-        printf '%s\n' "$_b"
-    else
-        # rc=0 或 rc=4(短暂 xtables 锁竞争超时)等非语法错误: 保持 -w 2 绝不误剥!
-        printf '%s -w 2\n' "$_b"
+# 每个入口仅在参数有效、取得锁后探测一次；读回与回滚沿用相同命令。
+dns_begin() {
+    dns_lock || dns_error lock_busy
+    [ -z "${HNC_TEST_MODE:-}" ] || return 0
+    # 旧版只支持裸 -w 时不等锁。锁竞争和权限错误仍保留 -w 2。
+    if [ -z "${HNC_IPT:-}" ] && command -v iptables >/dev/null 2>&1; then
+        iptables -w 2 -t filter -L -n >/dev/null 2>&1 || [ "$?" != 2 ] || IPT=iptables
     fi
-}
-_ipt_resolve() {
-    [ "$_IPT_RESOLVED" = "1" ] && return 0
-    _IPT_RESOLVED=1
-    if [ -z "${HNC_IPT:-}" ] && [ -z "${HNC_TEST_MODE:-}" ] && command -v iptables >/dev/null 2>&1; then
-        IPT=$(_ipt_probe_wait_bin iptables)
-    fi
-    if [ -z "${HNC_IP6T:-}" ] && [ -z "${HNC_TEST_MODE:-}" ] && command -v ip6tables >/dev/null 2>&1; then
-        IP6T=$(_ipt_probe_wait_bin ip6tables)
+    if [ -z "${HNC_IP6T:-}" ] && command -v ip6tables >/dev/null 2>&1; then
+        ip6tables -w 2 -t filter -L -n >/dev/null 2>&1 || [ "$?" != 2 ] || IP6T=ip6tables
     fi
 }
 
 has_v6() {
-    _ipt_resolve
     if [ -n "${HNC_IP6T:-}" ]; then
         $IP6T -t filter -L -n >/dev/null 2>&1
         return
@@ -211,7 +199,6 @@ teardown_family() {
 
 teardown_all() {
     local failed=0
-    _ipt_resolve
     teardown_family "$IPT" 4 || failed=1
     if has_v6; then
         teardown_family "$IP6T" 6 || failed=1
@@ -270,7 +257,6 @@ _check_tproxy_table() {
 }
 
 has_tproxy_dns() {
-    _ipt_resolve
     _check_tproxy_table "$IPT" nat && return 0
     _check_tproxy_table "$IPT" mangle && return 0
     if has_v6; then
@@ -313,7 +299,7 @@ counters_family() {
 
 case "$1" in
     remove)
-        dns_lock || dns_error lock_busy
+        dns_begin
         teardown_all || dns_error remove_unverified
         log "removed"
         echo "DNSTK=off"
@@ -334,8 +320,7 @@ case "$1" in
                 d6="$d6 $a"
             done
         fi
-        dns_lock || dns_error lock_busy
-        _ipt_resolve
+        dns_begin
         pair=$(counters_family "$IPT" 4 "$d4") || dns_error counters_unavailable
         set -- $pair
         p4=$1; k4=$2
@@ -387,7 +372,7 @@ for a in $(echo "$dst6" | tr ',' ' '); do
 done
 
 # 先整体拆(幂等), 再检测透明代理礼让或重建
-dns_lock || dns_error lock_busy
+dns_begin
 teardown_all || dns_error remove_unverified
 
 if [ "$FORCE" != "1" ] && has_tproxy_dns; then

@@ -20,7 +20,7 @@
 //     · 被封锁时限速字段保持 base 值(进/出封锁只动 iptables, 不动 tc)
 //   - 用量: 每 60s 对 devices.json 的 rx_bytes/tx_bytes(HNC_STATS iptables 累计
 //     计数器, 与 /api/stats legacy、RateLoop 同源)做差分累加。已确认换址或
-//     换口时重建基线，同一归属内计数器回退仍按“复位后新增 = cur”计。
+//     换口时重建基线，同一归属内按协议族与方向分别结转复位前已见流量。
 //     另每 15 分钟用 run/stats.YYYYMMDD.jsonl(DPI 15min 增量, /api/usage_month
 //     同源)求同窗口合计作为下限: used = max(自有累加, DPI 合计),
 //     补上 httpd 停机期间漏掉的量, 两者取 max 不会重复计。
@@ -30,6 +30,7 @@
 package main
 
 import (
+	"crypto/rand"
 	"encoding/json"
 	jsonv2 "encoding/json/v2"
 	"fmt"
@@ -37,6 +38,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -89,6 +91,7 @@ type schedWindow struct {
 }
 
 type quotaPolicy struct {
+	Revision         string  `json:"revision,omitempty"`
 	DailyGB          float64 `json:"daily_gb"`
 	MonthlyGB        float64 `json:"monthly_gb"`
 	Action           string  `json:"action"` // throttle | block
@@ -115,9 +118,10 @@ type quotaVerdict struct {
 }
 
 type effectiveResult struct {
-	Rule        limitRule
-	Reason      string // manual | schedule | quota | block
-	WindowIndex int    // 当前命中的时段下标, -1 = 无
+	Rule                          limitRule
+	Reason                        string // manual | schedule | quota | block
+	WindowIndex                   int    // 当前命中的时段下标, -1 = 无
+	ScheduleBlocked, QuotaBlocked bool
 }
 
 // ── 纯函数 ────────────────────────────────────────────────────
@@ -235,27 +239,40 @@ func effectiveRule(base limitRule, q quotaVerdict, ws []schedWindow, now time.Ti
 		// 封锁期间限速字段保持 base: 进/出封锁只动 iptables 黑名单, 不碰 tc。
 		r = limitRule{DownKbit: base.DownKbit, UpKbit: base.UpKbit, Blocked: true}
 	}
-	return effectiveResult{Rule: r, Reason: reason, WindowIndex: idx}
+	return effectiveResult{Rule: r, Reason: reason, WindowIndex: idx, ScheduleBlocked: schedBlock, QuotaBlocked: quotaBlock}
 }
 
-// evalQuota 返回 state(ok|warn|exceeded)、是否超限、超限周期(daily|monthly)。
-func evalQuota(q *quotaPolicy, usedDay, usedMonth uint64) (string, bool, string) {
+// 视图只显示一个超额周期，告警和凭据则需要分别知道日、月是否达限。
+// 保留上次确认的限制不等于本轮实测超额，不能据此重复发告警。
+type quotaDecision struct {
+	usedDay, usedMonth           uint64
+	overDay, overMonth           bool
+	keepDay, keepMonth           bool
+	state, period                string
+	historyStatus, historyReason string
+}
+
+func (d *quotaDecision) preserved() bool {
+	return !d.overDay && !d.overMonth && (d.keepDay || d.keepMonth)
+}
+
+func evalQuota(q *quotaPolicy, usedDay, usedMonth uint64) quotaDecision {
+	d := quotaDecision{usedDay: usedDay, usedMonth: usedMonth, state: "ok", historyStatus: "ok"}
 	if q == nil {
-		return "ok", false, ""
+		return d
 	}
-	dayLim := uint64(q.DailyGB * bytesPerGB)
-	monLim := uint64(q.MonthlyGB * bytesPerGB)
-	if dayLim > 0 && usedDay >= dayLim {
-		return "exceeded", true, "daily"
+	day, month := uint64(q.DailyGB*bytesPerGB), uint64(q.MonthlyGB*bytesPerGB)
+	d.overDay = day > 0 && usedDay >= day
+	d.overMonth = month > 0 && usedMonth >= month
+	switch {
+	case d.overDay:
+		d.state, d.period = "exceeded", "daily"
+	case d.overMonth:
+		d.state, d.period = "exceeded", "monthly"
+	case day > 0 && usedDay*100 >= day*quotaWarnPct, month > 0 && usedMonth*100 >= month*quotaWarnPct:
+		d.state = "warn"
 	}
-	if monLim > 0 && usedMonth >= monLim {
-		return "exceeded", true, "monthly"
-	}
-	if (dayLim > 0 && usedDay*100 >= dayLim*quotaWarnPct) ||
-		(monLim > 0 && usedMonth*100 >= monLim*quotaWarnPct) {
-		return "warn", false, ""
-	}
-	return "ok", false, ""
+	return d
 }
 
 func quotaVerdictOf(q *quotaPolicy, exceeded bool) quotaVerdict {
@@ -283,29 +300,31 @@ func billingPeriodStart(now time.Time, billingDay int) time.Time {
 	if billingDay < 1 || billingDay > 31 {
 		billingDay = 1
 	}
-	loc := now.Location()
-	y, m := now.Year(), now.Month()
-	d := billingDay
-	if n := daysIn(y, m); d > n {
-		d = n
+	y, m, _ := now.Date()
+	// DateStart 与 daysIn 都由 time.Date 规范化月份。一月的上月自然回到上一年。
+	start := func(month time.Month) time.Time {
+		return tzlocal.DateStart(y, month, min(billingDay, daysIn(y, month)), now.Location())
 	}
-	start := tzlocal.DateStart(y, m, d, loc)
-	if now.Before(start) {
-		py, pm := y, m-1
-		if pm < time.January {
-			py, pm = y-1, time.December
-		}
-		d = billingDay
-		if n := daysIn(py, pm); d > n {
-			d = n
-		}
-		start = tzlocal.DateStart(py, pm, d, loc)
+	current := start(m)
+	if now.Before(current) {
+		return start(m - 1)
 	}
-	return start
+	return current
 }
 
 func dayStart(now time.Time) time.Time {
 	return localDayStart(now)
+}
+
+// 旧账只保存本地日期。跳过午夜或重复午夜时，按新建账期相同的规则找日首。
+func policyDateStart(label string, loc *time.Location) (time.Time, bool) {
+	civil, err := time.Parse(time.DateOnly, label)
+	if err != nil {
+		return time.Time{}, false
+	}
+	y, m, d := civil.Date()
+	start := tzlocal.DateStart(y, m, d, loc)
+	return start, start.Format(time.DateOnly) == label
 }
 
 func limitSkipMAC(mac string) bool { return strings.HasPrefix(strings.ToLower(mac), limitSimPrefix) }
@@ -313,17 +332,23 @@ func limitSkipMAC(mac string) bool { return strings.HasPrefix(strings.ToLower(ma
 // ── 用量累加(计数器差分, 处理复位) ──────────────────────────
 
 type usageAcc struct {
-	HavePrev      bool   `json:"have_prev"`
-	PrevSampleNS  int64  `json:"prev_sample_ns,omitempty"`
-	PrevIP        string `json:"prev_ip,omitempty"`
-	PrevIface     string `json:"prev_iface,omitempty"`
-	MonthMeasured bool   `json:"month_measured,omitempty"`
-	PrevRx        int64  `json:"prev_rx"`
-	PrevTx        int64  `json:"prev_tx"`
-	DayKey        string `json:"day_key"`
-	DayBytes      uint64 `json:"day_bytes"`
-	MonthKey      string `json:"month_key"`
-	MonthBytes    uint64 `json:"month_bytes"`
+	HavePrev      bool         `json:"have_prev"`
+	PrevSampleNS  int64        `json:"prev_sample_ns,omitempty"`
+	PrevChecked   int64        `json:"prev_checked,omitempty"`
+	PrevDayEnd    int64        `json:"prev_day_end,omitempty"`
+	PrevBinding   string       `json:"prev_binding,omitempty"`
+	PrevParts     counterParts `json:"prev_parts,omitzero"`
+	DayGap        string       `json:"day_gap,omitempty"`
+	MonthGap      string       `json:"month_gap,omitempty"`
+	PrevIP        string       `json:"prev_ip,omitempty"`
+	PrevIface     string       `json:"prev_iface,omitempty"`
+	MonthMeasured bool         `json:"month_measured,omitempty"`
+	PrevRx        int64        `json:"prev_rx"`
+	PrevTx        int64        `json:"prev_tx"`
+	DayKey        string       `json:"day_key"`
+	DayBytes      uint64       `json:"day_bytes"`
+	MonthKey      string       `json:"month_key"`
+	MonthBytes    uint64       `json:"month_bytes"`
 	// v5.26 T4: 月度 rx/tx 拆分, /api/usage_month 用。加字段不改旧字段:
 	// 旧状态文件没有这两项时为 0(过渡月拆分缺失, MonthUsageSplit 会把
 	// 合计记到 rx 上); MonthBytes 仍是配额判定的唯一口径。
@@ -335,18 +360,26 @@ type usageAcc struct {
 	HistMonthTx uint64 `json:"hist_month_tx,omitempty"`
 	HistSources string `json:"hist_sources,omitempty"`
 	// 防火墙累计与 DPI 历史的实际时间范围分别核对。
-	DayWindow      counterWindow `json:"day_window,omitzero"`
-	MonthWindow    counterWindow `json:"month_window,omitzero"`
-	HistDayStart   int64         `json:"hist_day_start,omitempty"`
-	HistMonthStart int64         `json:"hist_month_start,omitempty"`
+	DayWindow      counterWindow  `json:"day_window,omitzero"`
+	Evidence       *monthEvidence `json:"month_evidence,omitempty"`
+	ImportedMonth  *monthEvidence `json:"imported_month,omitempty"`
+	MonthWindow    counterWindow  `json:"month_window,omitzero"`
+	HistDayStart   int64          `json:"hist_day_start,omitempty"`
+	HistMonthStart int64          `json:"hist_month_start,omitempty"`
+	HistMonthLast  int64          `json:"hist_month_last,omitempty"`
+	HistEarlier    *monthEvidence `json:"hist_earlier,omitempty"`
+	// 计数器缺失或不连续后，不能用旧分段证明新账期的数据完整。
+	CounterSince int64          `json:"counter_since,omitempty"`
+	ClosedMonth  *monthEvidence `json:"closed_month,omitempty"`
 }
 
 func (u usageAcc) hasBytes() bool {
-	return u.DayBytes > 0 || u.MonthBytes > 0 || u.HistDay > 0 || u.HistMonthRx > 0 || u.HistMonthTx > 0
+	return u.DayBytes > 0 || u.MonthBytes > 0 || u.HistDay > 0 || u.HistMonthRx > 0 || u.HistMonthTx > 0 || u.HistEarlier != nil || u.ClosedMonth != nil
 }
 
 // rollover 进入新周期时清零对应累加。
-func (u *usageAcc) rollover(dayKey, monthKey string, day, month int64) {
+func (u *usageAcc) rollover(dayKey, monthKey string, ds time.Time, month int64) {
+	day := ds.Unix()
 	// 只有跨期遗留的基线需要预先绑定新起点。初次建账而尚无增量时
 	// 不写窗口凭据，否则旧版只有月总量的记录可能被误判为窗外。
 	initial := func(start int64) counterWindow {
@@ -356,27 +389,52 @@ func (u *usageAcc) rollover(dayKey, monthKey string, day, month int64) {
 		return counterWindow{}
 	}
 	if u.DayKey != dayKey {
-		u.DayKey, u.DayBytes, u.HistDay, u.HistDayStart = dayKey, 0, 0, 0
-		u.DayWindow = initial(day)
+		// 换区可改变日期标签，但此前的增量仍全在新日内。按来源分别核实。
+		u.DayKey = dayKey
+		inside := func(at int64) bool {
+			return day > 0 && at >= day && at < tzlocal.DayStart(ds, 1).Unix()
+		}
+		// 合并后的两端可能分属新日界前后，仍需让 dayAt 选取分界后的部分。
+		if !inside(u.DayWindow.First) && !inside(u.DayWindow.Since) {
+			u.DayBytes, u.DayWindow = 0, initial(day)
+		}
+		if !inside(u.HistDayStart) {
+			u.HistDay, u.HistDayStart = 0, 0
+		}
+		if u.DayBytes == 0 && u.HistDay == 0 {
+			u.DayGap = ""
+		}
 	}
 	if u.MonthKey != monthKey {
+		if u.MonthKey != "" {
+			u.closeMonth(ds, month)
+		}
+		u.HistMonthLast = 0
 		u.MonthKey, u.MonthBytes, u.MonthRx, u.MonthTx = monthKey, 0, 0, 0
 		u.HistMonthRx, u.HistMonthTx, u.HistMonthStart = 0, 0, 0
 		u.MonthMeasured = false
 		u.MonthWindow = initial(month)
+		u.Evidence, u.ImportedMonth = nil, nil
+		u.MonthGap = ""
 	}
 }
 
 // add 喂入一次累计计数器读数。首次只建基线; 计数器回退视为复位, 复位后
 // 新增 = 当前值。
 func (u *usageAcc) add(rx, tx int64, dayKey, monthKey string) {
-	u.addObserved(devObs{rx: rx, tx: tx}, dayKey, monthKey, 0, 0, 0)
+	u.addObserved(devObs{rx: rx, tx: tx, parts: counterParts{Split: true, Values: [4]int64{rx, tx}}}, dayKey, monthKey, time.Unix(0, 0), 0, 0)
+}
+
+func (u *usageAcc) sameCounter(o devObs) bool {
+	return u.PrevBinding == o.binding && (u.PrevIP == "" || o.ip == "" || u.PrevIP == o.ip) &&
+		(u.PrevIface == "" || o.iface == "" || u.PrevIface == o.iface)
 }
 
 // 应用发生在零点前、读取发生在零点后时，旧快照只更新基线。
 // 正常跨日的首次新样本仍按原口径结算；跨日但未跨月时不丢本月增量。
-func (u *usageAcc) addObserved(o devObs, dayKey, monthKey string, day, month, now int64) {
-	u.rollover(dayKey, monthKey, day, month)
+func (u *usageAcc) addObserved(o devObs, dayKey, monthKey string, ds time.Time, month, now int64) {
+	u.rollover(dayKey, monthKey, ds, month)
+	day := ds.Unix()
 	rx, tx, stamp := o.rx, o.tx, o.fileStamp
 	if rx < 0 || tx < 0 || o.observed < 0 {
 		return
@@ -387,25 +445,69 @@ func (u *usageAcc) addObserved(o devObs, dayKey, monthKey string, day, month, no
 	if prev > now+5 {
 		prev = 0
 	}
-	if u.HavePrev && o.observed > 0 && o.observed < prev && stamp < u.PrevSampleNS {
+	// observed 只精确到秒。同一秒内仍要核对原采样时间的先后。
+	if u.HavePrev && o.observed > 0 && o.observed <= prev && stamp < u.PrevSampleNS {
 		return
 	}
 	// IPv4 计数按地址，IPv6 计数会随同一 MAC 转到新地址。换址后合计
 	// 回退不能证明整份计数归零，增大也可能来自新地址之前的累计。
 	// 旧快照没有归属字段时沿用原差分逻辑，不冲掉已知的地址或接口。
-	changed := u.PrevIP != "" && o.ip != "" && u.PrevIP != o.ip ||
-		u.PrevIface != "" && o.iface != "" && u.PrevIface != o.iface
+	changed := !u.sameCounter(o)
 	if o.ip != "" || !u.HavePrev {
 		u.PrevIP = o.ip
 	}
 	if o.iface != "" || !u.HavePrev {
 		u.PrevIface = o.iface
 	}
-	if u.HavePrev && !changed && stamp != 0 && stamp == u.PrevSampleNS && rx == u.PrevRx && tx == u.PrevTx {
+	if u.HavePrev && !changed && stamp != 0 && stamp == u.PrevSampleNS && rx == u.PrevRx && tx == u.PrevTx && o.parts == u.PrevParts {
 		return
 	}
-	u.PrevSampleNS = stamp
+	if u.DayGap == pendingCounter {
+		u.DayGap = ""
+	}
+	if u.MonthGap == pendingCounter {
+		u.MonthGap = ""
+	}
+	// 采样与计费并不同步。日界前最后一次调度已核实的读数可能比该轮早几秒。
+	// 只记录新鲜样本的核实时刻，重复读旧文件不能人为缩短跨日缺口。
+	checked := u.PrevChecked
+	if checked > now+5 {
+		checked = 0
+	}
+	// 记录当时所在时区的真实次日日首。换区后恰好落在新日界附近的旧样本，
+	// 不能据此认定原计量也已经到达日界。
+	lastEnd := u.PrevDayEnd
+	u.PrevChecked, u.PrevDayEnd = 0, 0
+	if o.observed >= day && o.observed > 0 && o.observed <= now+5 && now-o.observed <= 60 {
+		u.PrevChecked = now
+		end := tzlocal.DayStart(ds, 1).Unix()
+		// 停采多日后恰在午夜前恢复的孤立读数，只能证明本次基线。
+		if u.HavePrev && !changed && prev >= day && (prev < o.observed || lastEnd == end) &&
+			o.observed < end && max(now, o.observed) >= end-60 {
+			u.PrevDayEnd = end
+		}
+	} else if !changed && lastEnd == day && o.observed >= day-60 && o.observed < day {
+		// 过零点后补到一份仍属于旧日的新鲜快照。
+		u.PrevDayEnd = lastEnd
+	}
+	previousParts := u.PrevParts
+	u.PrevSampleNS, u.PrevBinding, u.PrevParts = stamp, o.binding, o.parts
 	if !u.HavePrev || changed {
+		u.CounterSince = o.observed
+		if rx > 0 || tx > 0 || o.parts.Carry != [4]int64{} {
+			u.CounterSince++
+		}
+		if u.HavePrev && changed {
+			u.DayGap, u.MonthGap = unverifiedCounter, unverifiedCounter
+		} else if rx > 0 || tx > 0 || o.parts.Carry != [4]int64{} {
+			// 首个读数已有存量，无法分给当前周期。只提示受影响的周期，旧值不参与扣量。
+			if o.observed == 0 || o.observed >= day {
+				u.DayGap = unverifiedCounter
+			}
+			if o.observed == 0 || o.observed >= month {
+				u.MonthGap = unverifiedCounter
+			}
+		}
 		u.HavePrev, u.PrevRx, u.PrevTx = true, rx, tx
 		// 重启后第一份可信读数也可能来自前一周期。
 		if o.observed > 0 && o.observed < day && u.DayBytes == 0 {
@@ -416,30 +518,98 @@ func (u *usageAcc) addObserved(o devObs, dayKey, monthKey string, day, month, no
 		}
 		return
 	}
-	d := func(cur, prev int64) uint64 {
-		if cur >= prev {
-			return uint64(cur - prev)
-		}
-		return uint64(cur) // 复位
+	rxDelta, txDelta, gap := o.parts.delta(previousParts, rx-u.PrevRx, tx-u.PrevTx)
+	if gap {
+		u.DayGap, u.MonthGap = unverifiedCounter, unverifiedCounter
 	}
-	drx, dtx := d(rx, u.PrevRx), d(tx, u.PrevTx)
+	drx, dtx := uint64(rxDelta), uint64(txDelta)
 	u.PrevRx, u.PrevTx = rx, tx
 	delta := drx + dtx
-	if (o.observed == 0 || o.observed >= day) && delta <= math.MaxUint64-u.DayBytes {
+	// 日界之前连最后一轮计量都缺失时，跨日长间隔没有可信的分割点。
+	// 新日只用有时间戳的历史来补齐，未换期的月账仍可完整结算。
+	missing := func(start int64) bool {
+		return delta > 0 && start > 0 && o.observed >= start && prev > 0 && max(prev, checked) < start-int64(time.Minute/time.Second)
+	}
+	if missing(day) {
+		u.DayGap = unverifiedPeriod
+	} else if (o.observed == 0 || o.observed >= day) && delta <= math.MaxUint64-u.DayBytes {
 		if delta != 0 {
 			u.DayWindow.record(day, prev, u.DayBytes == 0, u.DayBytes, 0)
 		}
 		u.DayBytes += delta
 	}
-	if (o.observed == 0 || o.observed >= month) && delta <= math.MaxUint64-u.MonthBytes && drx <= math.MaxUint64-u.MonthRx && dtx <= math.MaxUint64-u.MonthTx {
+	// 已按原口径计入新日的首笔，日后把这一天设为月首时应得到相同结果。
+	// 只给前后各一轮内、同一来源且日界未变的实测建立分段凭据。
+	onBoundary := day > 0 && lastEnd == day && prev > 0 && prev < day && max(prev, checked) >= day-60 &&
+		o.observed >= day && o.observed <= day+60 && u.PrevChecked > 0 && !gap && u.DayGap == "" && u.DayWindow.First == day
+	monthMissing := missing(month)
+	if o.observed == 0 {
+		u.CounterSince = 0
+	} else if gap || monthMissing || prev == 0 {
+		u.CounterSince = o.observed + 1
+	}
+	if monthMissing {
+		u.MonthGap = unverifiedPeriod
+	} else if (o.observed == 0 || o.observed >= month) && delta <= math.MaxUint64-u.MonthBytes && drx <= math.MaxUint64-u.MonthRx && dtx <= math.MaxUint64-u.MonthTx {
 		if delta != 0 {
-			u.MonthWindow.record(month, prev, u.MonthBytes == 0, u.MonthRx, u.MonthTx)
+			// 保留旧月凭据时，新日首笔已核实的跨界增量仍按正常换月计入。
+			base := prev
+			if day == month && prev > 0 && prev < month && o.observed >= month && u.DayWindow.First >= day {
+				base = month
+			}
+			u.MonthWindow.record(month, base, u.MonthBytes == 0, u.MonthRx, u.MonthTx)
+			if onBoundary {
+				base = day
+			}
+			u.recordMonthSegment(day, base, o.observed, o.loc, drx, dtx)
+		} else if day > 0 && (o.observed == day || onBoundary) && prev > 0 && (u.MonthBytes > 0 || u.ClosedMonth != nil) {
+			// 日首实测零也是分界。首笔流量晚到时仍能核实从该日开始的账期。
+			u.recordMonthSegment(day, day, o.observed, o.loc, 0, 0)
 		}
 		u.MonthMeasured = true
 		u.MonthBytes += delta
 		u.MonthRx += drx
 		u.MonthTx += dtx
 	}
+	if u.MonthGap == unverifiedPeriod && u.counterCovers(month) && !u.monthFloorOutside(month) {
+		u.MonthGap = ""
+	}
+}
+
+// 两次定期落盘之间，连续累计可在重启后补差。跨日补到的旧读数、
+// 换址或任一方向复位后就不能从旧基线重算，须把本次基线和已用量一起保存。
+func (u *usageAcc) needsCheckpoint(before usageAcc, day int64) bool {
+	if before.DayGap != unverifiedCounter && u.DayGap == unverifiedCounter || before.MonthGap != unverifiedCounter && u.MonthGap == unverifiedCounter {
+		return true
+	}
+	if !u.HavePrev {
+		return false
+	}
+	// 无设备级策略的零用量基线不会入盘。首笔实际增量需单独保存。
+	if !before.hasBytes() && u.hasBytes() {
+		return true
+	}
+	if before.PrevDayEnd == day && day > 0 && u.PrevSampleNS/int64(time.Second) >= day {
+		return true
+	}
+	// 已结分段仍在时，本月的首笔不能等同于设备的首笔。
+	if u.MonthBytes > 0 && (before.MonthBytes == 0 || before.MonthKey != u.MonthKey || u.MonthWindow.Since != before.MonthWindow.Since) {
+		return true
+	}
+	if !before.HavePrev {
+		return before.PrevSampleNS > 0 || before.hasBytes()
+	}
+	if u.PrevSampleNS != before.PrevSampleNS && u.PrevSampleNS/int64(time.Second) < day ||
+		u.PrevBinding != before.PrevBinding || u.PrevIP != before.PrevIP || u.PrevIface != before.PrevIface ||
+		u.PrevRx < before.PrevRx || u.PrevTx < before.PrevTx || u.PrevParts.Carry != before.PrevParts.Carry {
+		return true
+	}
+	for i, value := range u.PrevParts.Values {
+		if value < before.PrevParts.Values[i] {
+			return true
+		}
+	}
+	return false
 }
 
 // ── 控制器 ────────────────────────────────────────────────────
@@ -450,13 +620,15 @@ type ctlDevState struct {
 	LastDesired  limitRule `json:"last_desired"`
 	LastObserved limitRule `json:"last_observed"`
 	// 仅在执行中或执行后未能读回时保留，重启后仍可识别半写入的临时规则。
-	Applying         *limitRule `json:"applying,omitempty"`
-	LastTargetUpKbit int        `json:"last_target_up_kbit,omitempty"`
-	Usage            usageAcc   `json:"usage"`
-	LastSeen         int64      `json:"last_seen,omitempty"`
-	AlertedDay       string     `json:"alerted_day,omitempty"`
-	AlertedMonth     string     `json:"alerted_month,omitempty"`
-	LastErr          string     `json:"last_err,omitempty"`
+	Applying         *limitRule   `json:"applying,omitempty"`
+	LastTargetUpKbit int          `json:"last_target_up_kbit,omitempty"`
+	Usage            usageAcc     `json:"usage"`
+	MergeBaseline    bool         `json:"merge_baseline,omitempty"`
+	LastSeen         int64        `json:"last_seen,omitempty"`
+	Receipt          quotaReceipt `json:"quota_receipt,omitzero"`
+	AlertedDay       string       `json:"alerted_day,omitempty"`
+	AlertedMonth     string       `json:"alerted_month,omitempty"`
+	LastErr          string       `json:"last_err,omitempty"`
 	// HNC-04: 触发 ≠ 目标 ≠ 下发 ≠ 核验。记录最近一次落地的结构化结论, 供视图区分
 	// 「已下发 / 已核验 / 部分生效 / 待同步 / 失败」, 并驱动有上限的退避重试。
 	LastApplyStatus string            `json:"last_apply_status,omitempty"`
@@ -467,7 +639,9 @@ type ctlDevState struct {
 }
 
 type ctlStateFile struct {
+	Handoffs map[string]usageHandoff `json:"quota_handoffs,omitempty"`
 	// 保留最近一次明确的计费来源。旧版没有该字段，默认允许首次安装缺省。
+	BillingDay    int                     `json:"billing_day,omitempty"`
 	BillingSource string                  `json:"billing_source,omitempty"`
 	Version       int                     `json:"version"`
 	Devices       map[string]*ctlDevState `json:"devices"`
@@ -479,21 +653,25 @@ type ctlStateFile struct {
 
 // limitView 发布给 /api/devices 的每设备视图。
 type limitView struct {
-	goal        limitRule
-	observation limitObservation
-	manual      *limitRule             // 本次调度保存的手动值，独立于临时策略和内核读回
-	Quota       map[string]interface{} `json:"quota,omitempty"`
-	Schedule    map[string]interface{} `json:"schedule,omitempty"`
-	Effective   map[string]interface{} `json:"effective"`
+	revisions     policyRevisions
+	policyPending bool
+	goal          limitRule
+	observation   limitObservation
+	manual        *limitRule             // 本次调度保存的手动值，独立于临时策略和内核读回
+	Quota         map[string]interface{} `json:"quota,omitempty"`
+	Schedule      map[string]interface{} `json:"schedule,omitempty"`
+	Effective     map[string]interface{} `json:"effective"`
 }
 
 type devObs struct {
-	ip, iface string
-	fileStamp int64
-	observed  int64 // 秒。0 为旧表无时间，负值为时间损坏，计数可读但不能入账。
-	online    bool
-	rx, tx    int64
-	hasCnt    bool
+	ip, iface, binding string
+	parts              counterParts
+	fileStamp          int64
+	loc                *time.Location
+	observed           int64 // 秒。0 为旧表无时间，负值为时间损坏，计数可读但不能入账。
+	online             bool
+	rx, tx             int64
+	hasCnt             bool
 }
 
 type limitCtl struct {
@@ -510,6 +688,7 @@ type limitCtl struct {
 	histOldest   int64               // v5.26 T4: 本计费月 DPI 数据最老一行(oldest_data)
 	histMonKey   string              // 已计算 DPI 下限的计费月 key(空=没算过, usage_month 走回退)
 	histAliases  map[string]string
+	histCredits  map[string]quotaCredit
 	histIssue    string
 	histDayIssue bool
 	histRevision uint64
@@ -523,12 +702,14 @@ type limitCtl struct {
 	usageDirty   bool
 	savedAt      time.Time
 	logged       map[string]string
+	quotaIssue   string
 	stateLoaded  bool
 	fileIssue    string
 
 	viewMu    sync.RWMutex
 	viewIssue string
 	view      map[string]limitView
+	blockUndo manualBlockChange
 
 	poke chan struct{}
 	// apply 把 obs → to 的差异落到系统; 测试注入。
@@ -566,6 +747,7 @@ func (c *limitCtl) ReloadPoliciesFromDisk(replaceRules bool) {
 	if replaceRules {
 		forgetPolicyOverrides(&c.st)
 		c.viewMu.Lock()
+		c.blockUndo = manualBlockChange{}
 		c.view = map[string]limitView{}
 		c.viewMu.Unlock()
 	}
@@ -581,30 +763,30 @@ func (c *limitCtl) isZeroPasserbyDevLocked(mac string, s *ctlDevState) bool {
 	if c.policies[mac] != nil || s.Adopted {
 		return false
 	}
-	return !s.Usage.hasBytes()
+	// 移交或归还后可能只剩差分基线。仍按每日离线清理和设备数上限回收。
+	if s.Usage.HavePrev && s.Usage.PrevBinding != "" && (s.MergeBaseline || len(c.st.Handoffs[mac].Parts) != 0) {
+		return false
+	}
+	// 缺少起点不能等同于到访但用量为零。即使没有单独策略，月账仍须保留缺口。
+	return !s.Usage.hasBytes() && s.Usage.DayGap == "" && s.Usage.MonthGap == ""
 }
 
 func (c *limitCtl) isEvictableDevLocked(mac string, s *ctlDevState) bool {
 	if s == nil {
 		return true
 	}
-	if c.policies[mac] != nil {
-		return false
-	}
-	if s.Adopted && (s.Base != (limitRule{}) || s.LastDesired != (limitRule{})) {
-		return false
-	}
-	return true
+	managed := s.Adopted && (s.Base != (limitRule{}) || s.LastDesired != (limitRule{}))
+	return c.policies[mac] == nil && !managed
 }
 
-func (c *limitCtl) pruneDailyRolloverLocked(now, ds time.Time, dayKey, monKey string, devs map[string]devObs, devsOK bool) {
-	if c.lastRollDay == dayKey {
+func (c *limitCtl) pruneDailyRolloverLocked(p *policyPeriod, devs map[string]devObs) {
+	if c.lastRollDay == p.dayKey {
 		return
 	}
 	if c.lastRollDay != "" {
 		c.logged = map[string]string{}
 	}
-	c.lastRollDay = dayKey
+	c.lastRollDay = p.dayKey
 
 	for mac, s := range c.st.Devices {
 		if s == nil {
@@ -613,39 +795,52 @@ func (c *limitCtl) pruneDailyRolloverLocked(now, ds time.Time, dayKey, monKey st
 			c.dirty = true
 			continue
 		}
-		if !c.isEvictableDevLocked(mac, s) || (devsOK && devs[mac].online) {
+		if !c.isEvictableDevLocked(mac, s) || devs[mac].online {
 			continue
 		}
 		stale := false
 		if s.LastSeen > 0 {
-			stale = now.Sub(time.Unix(s.LastSeen, 0)) > limitDeadDevPruneAge
+			stale = p.now.Sub(time.Unix(s.LastSeen, 0)) > limitDeadDevPruneAge
 		} else if s.Usage.DayKey != "" {
-			if t, err := time.ParseInLocation("2006-01-02", s.Usage.DayKey, now.Location()); err == nil {
-				stale = ds.Sub(t) > limitDeadDevPruneAge
+			if t, ok := policyDateStart(s.Usage.DayKey, p.now.Location()); ok {
+				stale = p.day.Sub(t) > limitDeadDevPruneAge
 			}
 		}
-		if stale {
-			delete(c.st.Devices, mac)
-			delete(c.logged, mac)
-			c.dirty = true
+		// 离线清理只针对设备状态。按实际结算日换期后才释放仍有本期用量的账目。
+		currentMonth := s.Usage.MonthKey == p.monthKey && (s.Usage.MonthBytes > 0 || s.Usage.HistMonthRx > 0 || s.Usage.HistMonthTx > 0)
+		if !stale {
+			continue
 		}
-	}
-	for mac, mk := range c.st.GlobalAlertWarn {
-		if mk != monKey {
-			delete(c.st.GlobalAlertWarn, mac)
-			c.dirty = true
+		if currentMonth {
+			// 已经离线一个月的旧地址即使再次出现也不能继续作差。
+			// 只保留本期账本和通知去重，设备重新出现后重新采纳其规则。
+			if !s.pendingOverride() && (s.Usage.HavePrev || s.Adopted) {
+				u := s.Usage
+				u.HavePrev, u.PrevRx, u.PrevTx, u.PrevSampleNS, u.PrevChecked = false, 0, 0, 0, 0
+				u.PrevDayEnd, u.CounterSince = 0, 0
+				u.PrevIP, u.PrevIface, u.PrevBinding, u.PrevParts = "", "", "", counterParts{}
+				*s = ctlDevState{Usage: u, LastSeen: s.LastSeen, AlertedDay: s.AlertedDay, AlertedMonth: s.AlertedMonth}
+				delete(c.logged, mac)
+				c.dirty = true
+			}
+			continue
 		}
+		delete(c.st.Devices, mac)
+		delete(c.logged, mac)
+		c.dirty = true
 	}
-	for mac, mk := range c.st.GlobalAlertOver {
-		if mk != monKey {
-			delete(c.st.GlobalAlertOver, mac)
-			c.dirty = true
+	for _, alerts := range []map[string]string{c.st.GlobalAlertWarn, c.st.GlobalAlertOver} {
+		for mac, key := range alerts {
+			if key != p.monthKey {
+				delete(alerts, mac)
+				c.dirty = true
+			}
 		}
 	}
 }
 
-func (c *limitCtl) enforceDeviceCapLocked(devs map[string]devObs, devsOK bool) {
-	if devsOK {
+func (c *limitCtl) enforceDeviceCapLocked(devs map[string]devObs) {
+	if devs != nil {
 		for mac, s := range c.st.Devices {
 			if c.isZeroPasserbyDevLocked(mac, s) && !devs[mac].online {
 				delete(c.st.Devices, mac)
@@ -684,7 +879,7 @@ func (c *limitCtl) enforceDeviceCapLocked(devs map[string]devObs, devsOK bool) {
 		}
 		cands = append(cands, evictCand{
 			mac:      mac,
-			online:   devsOK && devs[mac].online,
+			online:   devs[mac].online,
 			hasBytes: hasBytes,
 			lastSeen: ls,
 		})
@@ -713,6 +908,11 @@ func (c *limitCtl) savePoliciesLocked() error {
 	if c.fileIssue != "" {
 		return fmt.Errorf("%s", c.fileIssue)
 	}
+	release, err := acquireConfigWriteLock(c.hncDir)
+	if err != nil {
+		return err
+	}
+	defer release()
 	if err := c.checkPolicyWrite(c.policyPath()); err != nil {
 		return err
 	}
@@ -723,35 +923,64 @@ func (c *limitCtl) saveStateLocked(now time.Time, force bool) error {
 	if c.fileIssue != "" {
 		return fmt.Errorf("%s", c.fileIssue)
 	}
-	if !force && !c.dirty && !(c.usageDirty && now.Sub(c.savedAt) >= limitStatePersist) {
+	// 只在本地日界前最后一个落盘周期内随有效采样补存，不新增定时唤醒。
+	if !force && !c.dirty && (!c.usageDirty || now.Sub(c.savedAt) < limitStatePersist && tzlocal.DayStart(now, 1).Sub(now) > limitStatePersist) {
 		return nil
 	}
+	release, err := acquireConfigWriteLock(c.hncDir)
+	if err != nil {
+		return err
+	}
+	defer release()
 	if err := c.checkPolicyWrite(c.statePath()); err != nil {
 		return err
 	}
+	// 启用全局月度配额时，已见的零起点也是计费凭据。按原有容量上限随账本保存。
+	globalOn := c.globalQuotaOnCached(true)
 	persistedDevs := make(map[string]*ctlDevState, len(c.st.Devices))
 	for mac, s := range c.st.Devices {
-		if c.isZeroPasserbyDevLocked(mac, s) {
+		if c.isZeroPasserbyDevLocked(mac, s) && !(globalOn && s != nil && s.Usage.HavePrev) {
 			continue
 		}
 		persistedDevs[mac] = s
 	}
-	snap := ctlStateFile{
-		BillingSource:   c.st.BillingSource,
-		Version:         c.st.Version,
-		Devices:         persistedDevs,
-		GlobalAlertWarn: c.st.GlobalAlertWarn,
-		GlobalAlertOver: c.st.GlobalAlertOver,
-	}
+	snap := c.st
+	snap.Devices = persistedDevs
 	if snap.Version == 0 {
 		snap.Version = 1
 	}
-	if err := writeJSONAtomic(c.statePath(), snap); err != nil {
+	// 计量状态是周期写入的内部文件，省去重复缩进，保留原子替换。
+	raw, err := json.Marshal(snap)
+	if err == nil {
+		err = writeFileAtomic(c.statePath(), raw)
+	}
+	if err != nil {
 		log.Printf("limitctl: save state: %v", err)
 		return err
 	}
 	c.dirty, c.usageDirty, c.savedAt = false, false, now
 	return nil
+}
+
+// 定时循环和服务收尾均可调用。仅补存已核实的账本，不在停止时重新结算或触发策略。
+func (c *limitCtl) flushUsage(now time.Time, wait bool) {
+	if c == nil {
+		return
+	}
+	// 循环已纳入服务的限时等待，允许在当前操作结束后补存。若整个等待期
+	// 已用尽，服务收尾只做一次非阻塞兜底，不延长关停期限。
+	if wait {
+		c.mu.Lock()
+	} else if !c.mu.TryLock() {
+		log.Printf("limitctl: 关停时仍在调度，无法确认用量补存")
+		return
+	}
+	defer c.mu.Unlock()
+	if c.usageDirty || c.dirty {
+		if err := c.saveStateLocked(now, true); err != nil {
+			log.Printf("limitctl: 关停用量补存失败 %v", err)
+		}
+	}
 }
 
 // Poke 让控制器尽快跑一轮(非阻塞)。nil 安全。
@@ -767,14 +996,18 @@ func (c *limitCtl) Poke() {
 
 // Loop 启动即跑一轮(重启后按持久状态重算), 之后对齐到每分钟 +1s。
 func (c *limitCtl) Loop(stop <-chan struct{}) {
-	if c == nil || limitSyncStopped(stop) {
+	if c == nil {
+		return
+	}
+	defer func() { c.flushUsage(time.Now(), true) }()
+	if limitSyncStopped(stop) {
 		return
 	}
 	// 复用策略时钟，补挂不依赖 WebUI 请求，不另起后台协程或高频轮询。
 	var pending pendingLimitQueue
 	var vpn tun0CleanupQueue
 	defer vpn.finish()
-	c.tick(time.Now())
+	c.runTick(time.Now)
 	c.syncPendingLimits(stop, &pending, time.Now())
 	vpn.poll(c.hncDir, stop, time.Now())
 	for {
@@ -799,7 +1032,7 @@ func (c *limitCtl) Loop(stop <-chan struct{}) {
 		if limitSyncStopped(stop) {
 			return
 		}
-		c.tick(time.Now())
+		c.runTick(time.Now)
 		c.syncPendingLimits(stop, &pending, time.Now())
 		vpn.poll(c.hncDir, stop, time.Now())
 		powerRecord("limit_policy", time.Minute, "执法: 每分钟对齐, 不随状态变化", time.Now())
@@ -826,19 +1059,28 @@ func (c *limitCtl) policyDeviceMACs() []string {
 // 设备是否在线与设备页使用相同的活动窗口。热点关闭、明确离线或
 // 过期的地址均不能触发限速补挂。历史计数器仍可用于增量结算。
 func (c *limitCtl) readDevices(useCache bool, now time.Time) (map[string]devObs, bool) {
-	path := filepath.Join(c.hncDir, "data", "devices.json")
 	var cache *jsonFileCache
 	if useCache {
 		cache = c.jsonCache
 	}
-	raw, st, err := cache.readSnapshot(path, true)
-	if err != nil {
-		return nil, false
-	}
-	root, _ := raw.(map[string]any)
+	root, st := policyDeviceSnapshot(c.hncDir, cache)
 	if root == nil {
 		return nil, false
 	}
+	return c.deviceObservations(root, st, now), true
+}
+
+// 合并时也用这份不可变快照记录重连水位，避免前后两次读到不同的设备表。
+func policyDeviceSnapshot(dir string, cache *jsonFileCache) (map[string]any, os.FileInfo) {
+	raw, st, err := cache.readSnapshot(filepath.Join(dir, "data", "devices.json"), true)
+	if err != nil {
+		return nil, nil
+	}
+	root, _ := raw.(map[string]any)
+	return root, st
+}
+
+func (c *limitCtl) deviceObservations(root map[string]any, st os.FileInfo, now time.Time) map[string]devObs {
 	inactive := hotspotExplicitlyInactive(c.hncDir)
 	// 文件时间与实际读取时刻比较；策略周期的 now 可能早于等待动作锁后的读取。
 	legacyFresh := freshDeviceListing(st, time.Now().Unix())
@@ -860,29 +1102,47 @@ func (c *limitCtl) readDevices(useCache bool, now time.Time) (map[string]devObs,
 		ip := strings.TrimSpace(asString(d["ip"]))
 		_, stamped := d["last_seen"]
 		o := devObs{online: !inactive && (stamped || legacyFresh) && isDeviceEntryOnline(d, ip, now.Unix(), false)}
+		if validLimitDeviceIPv4(ip) {
+			o.ip = ip
+		}
+		if iface := strings.TrimSpace(asString(d["iface"])); isValidHotspotIfaceName(iface) {
+			o.iface = iface
+		}
+		if binding, exists := d["stats_binding"]; exists {
+			o.binding, _ = binding.(string)
+			if !validStatsBinding(o.binding) {
+				continue
+			}
+		}
 		rx, ok1 := toInt64(d["rx_bytes"])
 		tx, ok2 := toInt64(d["tx_bytes"])
 		if ok1 && ok2 && rx >= 0 && tx >= 0 {
-			o.rx, o.tx, o.hasCnt = rx, tx, true
-			if validLimitDeviceIPv4(ip) {
-				o.ip = ip
-			}
-			if iface := strings.TrimSpace(asString(d["iface"])); isValidHotspotIfaceName(iface) {
-				o.iface = iface
-			}
-			stamp := st.ModTime()
-			o.fileStamp = stamp.UnixNano()
+			o.rx, o.tx = rx, tx
+			o.parts, o.hasCnt = readCounterParts(d, rx, tx)
+			stamp, stampOK := counterSampleTime(d, st.ModTime(), now)
+			o.fileStamp, o.loc = stamp.UnixNano(), now.Location()
 			// 旧版没有 last_seen 时沿用原口径。只有两个证据均早于周期
 			// 才判为旧记录，不能单凭设备曾经离线就忽略实际新增计数。
-			if seen, ok := toInt64(d["last_seen"]); stamped && (!ok || seen < 0 || seen > now.Unix()+5) {
+			if seen, ok := toInt64(d["last_seen"]); !stampOK || stamped && (!ok || seen < 0 || seen > now.Unix()+5) {
 				o.observed = -1
+			} else if _, reused := d["stats_at_ms"]; reused {
+				o.observed = stamp.Unix()
 			} else if seen > 0 && stamp.Unix() > 0 {
 				o.observed = max(seen, stamp.Unix())
+			}
+			// 看门狗可在本轮取时后发布下一天的表。五秒容差只在当天有效，
+			// 跨日样本留给下一轮，不能提前推进本轮的差分基线。
+			at := o.observed
+			if at == 0 {
+				at = stamp.Unix()
+			}
+			if at > now.Unix() && at <= now.Unix()+5 && dayStart(time.Unix(at, 0).In(now.Location())).After(now) {
+				o.observed = -1
 			}
 		}
 		out[mac] = o
 	}
-	return out, true
+	return out
 }
 
 func numOf(v interface{}) float64 {
@@ -920,57 +1180,74 @@ func checkedBillingDay(v any, max int) int {
 	return 0
 }
 
-// 首装和没有计费选项的旧配置默认 1 日。曾经明确指定计费日的来源
-// 若整个文件暂时消失，则保留旧用量，不能默认为切换账期。新配置显式
-// 设置为 1 日仍然有效。规则中的旧版结算日支持 29 至 31 日按月末截断。
-func readBillingSnapshot(hncDir string, cache *jsonFileCache, previous string) billingSnapshot {
-	readObject := func(path string) (map[string]any, bool) {
-		// 本机套餐文件也要拒绝重名字段，避免冲突的结算日切换账期。
-		raw, _, err := cache.readSnapshot(path, filepath.Base(path) == billingPhone)
-		if os.IsNotExist(err) {
-			return nil, true
+// 结构体解码会把大小写不同的名字认作同一字段，规则表则按原名取值。
+// 计费日只接受约定的字段名，防止设备和手机在同一配置下采用不同账期。
+func validBillingDayKey[T any](fields map[string]T) bool {
+	for k := range fields {
+		if k != "billing_day" && strings.EqualFold(k, "billing_day") {
+			return false
 		}
-		m, ok := raw.(map[string]any)
-		return m, err == nil && ok && m != nil
 	}
-	rules, ok := readObject(rulesFilePath(hncDir))
+	return true
+}
+
+func readBillingObject(path string, cache *jsonFileCache) (map[string]any, bool) {
+	raw, _, err := cache.readSnapshot(path, filepath.Base(path) == billingPhone)
+	if os.IsNotExist(err) {
+		return nil, true
+	}
+	m, ok := raw.(map[string]any)
+	return m, err == nil && ok && m != nil && validBillingDayKey(m)
+}
+
+// 首装和没有计费选项的旧配置默认 1 日。曾经指定计费日的来源暂时消失时，
+// 不得切换账期。返回值中的 bool 仅标明设备规则是否可读。
+func inheritedBillingSnapshot(hncDir string, cache *jsonFileCache, previous string) (billingSnapshot, bool) {
+	rules, ok := readBillingObject(rulesFilePath(hncDir), cache)
 	if !ok || rules != nil && !validRuleContainers(rules) {
-		return billingSnapshot{}
+		return billingSnapshot{}, false
 	}
 	b := billingSnapshot{rules: rules}
-	phone, ok := readObject(puConfigPath(hncDir))
-	if !ok {
-		return b
-	}
-	if value, has := phone["billing_day"]; has {
-		b.day, b.source = checkedBillingDay(value, 28), billingPhone
-		return b
-	}
 	if previous == billingPhone {
-		return b
+		return b, true
 	}
 	if value, has := rules["billing_day"]; has {
 		b.day, b.source = checkedBillingDay(value, 31), billingRules
+	} else if previous != billingRules {
+		b.day = 1
+	}
+	return b, true
+}
+
+func readBillingSnapshot(hncDir string, cache *jsonFileCache, previous string) billingSnapshot {
+	b, ok := inheritedBillingSnapshot(hncDir, cache, previous)
+	if !ok {
 		return b
 	}
-	if previous == billingRules {
-		return b
+	phone, ok := readBillingObject(puConfigPath(hncDir), cache)
+	if !ok {
+		return billingSnapshot{rules: b.rules}
 	}
-	b.day = 1
+	if value, has := phone["billing_day"]; has {
+		b.day, b.source = checkedBillingDay(value, 28), billingPhone
+	}
 	return b
 }
 
-func (c *limitCtl) billingSource() string {
+// 首次加载和结算时在 mu → viewMu 下同步发布来源与加载状态。
+// 只读请求取完这两个值即释放 viewMu，无需等待 mu 内的设备操作。
+func (c *limitCtl) billingSource() (string, bool) {
 	if c == nil {
-		return ""
+		return "", false
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.st.BillingSource
+	c.viewMu.RLock()
+	defer c.viewMu.RUnlock()
+	return c.st.BillingSource, c.stateLoaded
 }
 
 func (c *limitCtl) readBillingDay() int {
-	return readBillingSnapshot(c.hncDir, c.jsonCache, c.billingSource()).day
+	source, _ := c.billingSource()
+	return readBillingSnapshot(c.hncDir, c.jsonCache, source).day
 }
 
 // 即使策略已经删除，控制器仍可能正在将暂时代替的配置还原为原始手动值。
@@ -1006,15 +1283,20 @@ func readObserved(hncDir string) (map[string]limitRule, int, bool) {
 
 // readPolicyRules 一次读取速率、待同步标记和黑名单，不混用两次读取的快照。
 func readPolicyRules(hncDir string) (map[string]limitObservation, int, bool) {
-	snapshot := readBillingSnapshot(hncDir, nil, "")
+	obs, day := readBillingSnapshot(hncDir, nil, "").policyRules()
+	return obs, day, obs != nil
+}
+
+// 无规则文件时仍可按已知结算日计量。规则内容损坏时本轮账期也不可信。
+func (snapshot billingSnapshot) policyRules() (map[string]limitObservation, int) {
 	if snapshot.rules == nil {
-		return nil, snapshot.day, false
+		return nil, snapshot.day
 	}
 	out, ok := policyObservations(snapshot.rules)
 	if !ok {
-		return nil, 0, false
+		return nil, 0
 	}
-	return out, snapshot.day, ok
+	return out, snapshot.day
 }
 
 func policyObservations(root map[string]any) (map[string]limitObservation, bool) {
@@ -1028,17 +1310,12 @@ func policyObservations(root map[string]any) (map[string]limitObservation, bool)
 	}
 	for mac, raw := range devs {
 		d, _ := raw.(map[string]interface{})
-		_, duplicate := out[strings.ToLower(mac)]
+		mac = strings.ToLower(mac)
+		_, duplicate := out[mac]
 		if d == nil || duplicate {
 			return nil, false
 		}
-		o := limitObservation{Pending: truthy(d["limit_pending_sync"])}
-		if truthy(d["limit_enabled"]) || legacyDeviceLimit(d) {
-			o.Rule.DownKbit = mbpsToKbit(numOf(d["down_mbps"]))
-			o.Rule.UpKbit = mbpsToKbit(numOf(d["up_mbps"]))
-			o.TargetUpKbit = mbpsToKbit(numOf(d["limit_target_up_mbps"]))
-		}
-		out[strings.ToLower(mac)] = o
+		out[mac] = observedLimit(d, truthy(d["limit_enabled"]) || legacyDeviceLimit(d))
 	}
 	bl, isArray := root["blacklist"].([]interface{})
 	if _, has := root["blacklist"]; has && !isArray {
@@ -1074,26 +1351,44 @@ func (c *limitCtl) logOnce(mac, msg string) {
 	}
 }
 
-// tick 一轮: 用量累加 → 配额判定 → 期望规则 → 必要时 apply → 发布视图 → 锁外异步通知。
-func (c *limitCtl) tick(now time.Time) {
-	actionLocked := false
+// 本轮的日期标签和实际起点必须成对使用。换区后同名的日期可能覆盖不同的时段。
+type policyPeriod struct {
+	now, day, month  time.Time
+	dayKey, monthKey string
+	quotaAlerts      alert.QuotaBatch
+}
+
+// 动作锁和账本锁都可能等待到下个账期。拿到锁后取一次时间，设备和全局共用。
+func (c *limitCtl) runTick(clock func() time.Time) {
+	p, cached, deviceNotify := c.tickDevices(clock)
+	if p.monthKey == "" { // 时钟或配置不可用，本轮没有可结算的账期。
+		return
+	}
+	// 设备规则已落地并发布。全局告警无需占用动作锁，通知须等两把锁都释放。
+	c.mu.Lock()
+	globalNotify := c.checkGlobalQuotaCachedLocked(&p, cached)
+	c.saveStateLocked(p.now, false)
+	issue := p.quotaAlerts.Issue()
+	report := issue != "" && issue != c.quotaIssue
+	c.quotaIssue = issue
+	c.mu.Unlock()
+
+	if report {
+		log.Printf("limitctl: %s", issue)
+	}
+
+	if (deviceNotify || globalNotify) && c.emitNotify != nil {
+		c.emitNotify(c.hncDir, "quota")
+	}
+}
+
+func (c *limitCtl) tickDevices(clock func() time.Time) (p policyPeriod, cached, notify bool) {
 	if c.actionMu != nil {
 		c.actionMu.Lock()
-		actionLocked = true
+		defer c.actionMu.Unlock()
 	}
 	c.mu.Lock()
-	muLocked := true
-	unlockAll := func() {
-		if muLocked {
-			c.mu.Unlock()
-			muLocked = false
-		}
-		if actionLocked {
-			c.actionMu.Unlock()
-			actionLocked = false
-		}
-	}
-	defer unlockAll()
+	defer c.mu.Unlock()
 	if c.fileIssue != "" {
 		c.load()
 		if c.fileIssue != "" {
@@ -1101,50 +1396,44 @@ func (c *limitCtl) tick(now time.Time) {
 		}
 	}
 
-	// v5.20: 时钟不可信(开机未对时 1970/2000、RTC 过期落后高水位)→ 整轮跳过:
-	// dayKey/monthKey 会错 → rollover 把当日/当月配额用量清零并落盘; 分时段窗口
-	// 也会按错的时间下发。保持上一轮已下发的规则与视图不动。
+	// 时钟不可信时保留上轮规则和视图。允许的小幅回拨也不能重开已结算的昨日。
+	now := clock()
 	c.guard.name = "limit_policy"
 	verdict := c.guard.step(c.hncDir, now)
 	if verdict == clockInsane {
 		return
 	}
-
-	ds := dayStart(now)
-	dayKey := ds.Format("2006-01-02")
-	// 允许小幅回拨不代表可以把已结算的新日重新切回昨日。只在实际
-	// 跨过日界时核对高水位，按当前时区比较，正常换区和重复午夜不受影响。
-	sameDay := c.lastRollDay != "" && c.lastRollDay == dayKey
+	p.now, p.day = now, dayStart(now)
+	p.dayKey = p.day.Format(time.DateOnly)
+	sameDay := c.lastRollDay == p.dayKey
 	if !sameDay {
-		if high := clockHighWater(c.hncDir); high > now.Unix() && time.Unix(high, 0).In(now.Location()).Format(time.DateOnly) != dayKey {
+		if high := clockHighWater(c.hncDir); high > now.Unix() && time.Unix(high, 0).In(now.Location()).Format(time.DateOnly) != p.dayKey {
 			return
 		}
 	}
-	hasPol := c.hasActivePolicyOrOverrideLocked()
-	globalOn := c.globalQuotaOnCached(sameDay && !hasPol)
-	useIdleCache := sameDay && !hasPol && !globalOn
-
-	var (
-		devs       map[string]devObs
-		devsOK     bool
-		obs        map[string]limitObservation
-		billingDay int
-		rulesOK    bool
-	)
-	devs, devsOK = c.readDevices(useIdleCache, now)
+	idle := sameDay && !c.hasActivePolicyOrOverrideLocked()
+	globalOn := c.globalQuotaOnCached(idle)
+	cached = idle && !globalOn
+	devs, _ := c.readDevices(cached, now) // 不可读时为 nil，有效空表为非 nil。
 	var cache *jsonFileCache
-	if useIdleCache {
+	if cached {
 		cache = c.jsonCache
 	}
 	billing := readBillingSnapshot(c.hncDir, cache, c.st.BillingSource)
-	billingDay, rulesOK = billing.day, billing.rules != nil
-	if !useIdleCache && rulesOK {
-		obs, rulesOK = policyObservations(billing.rules)
-		if !rulesOK {
-			billingDay = 0
+	var obs map[string]limitObservation
+	if !cached {
+		obs, billing.day = billing.policyRules()
+	}
+	// 跳时只报告一次，结算日暂时不可读时也须作废基线并保存，避免重启后补收。
+	if verdict == clockJump {
+		for _, s := range c.st.Devices {
+			c.invalidateBaselineLocked(&s.Usage)
 		}
 	}
-	if billingDay == 0 {
+	if billing.day == 0 {
+		if c.dirty {
+			c.saveStateLocked(now, false)
+		}
 		c.viewMu.Lock()
 		if c.viewIssue == "" {
 			c.viewIssue = "规则或结算日配置不可读，已暂停自动策略并保留上次用量"
@@ -1153,254 +1442,277 @@ func (c *limitCtl) tick(now time.Time) {
 		c.viewMu.Unlock()
 		return
 	}
-	if c.st.BillingSource != billing.source {
-		c.st.BillingSource = billing.source
-		c.dirty = true
-	}
-	ms := billingPeriodStart(now, billingDay)
-	monKey := ms.Format("2006-01-02")
 
-	// v5.20: 墙钟跳变 → 各设备计数器重建基线(本轮读数只当新基线), 跨跳变的
-	// 增量不记进任何一天; 之后按新时间正常 rollover / 判定分时段。
-	if verdict == clockJump {
-		for _, s := range c.st.Devices {
-			s.Usage.HavePrev = false
-		}
+	p.month = billingPeriodStart(now, billing.day)
+	p.monthKey = p.month.Format(time.DateOnly)
+	c.settleUsageLocked(&p, billing, devs, globalOn)
+	view := make(map[string]limitView, len(c.policies))
+	// 锁内计量不会新增策略或手动覆盖。空闲时无需再次遍历整张设备表。
+	if !idle {
+		notify = c.applyPoliciesLocked(&p, devs, obs, view)
+	}
+	c.saveStateLocked(now, false)
+	c.viewMu.Lock()
+	c.viewIssue, c.view = "", view
+	c.viewMu.Unlock()
+	return
+}
+
+func (c *limitCtl) invalidateBaselineLocked(u *usageAcc) {
+	if u.HavePrev {
+		u.HavePrev = false
+		u.DayGap, u.MonthGap = unverifiedCounter, unverifiedCounter
 		c.dirty = true
 	}
-	// 1) 用量(所有非模拟在线设备都累加, 之后才设配额也有当日/当月数据; 纯离线无策略过客不入表)
-	if devsOK {
-		for mac, o := range devs {
-			if limitSkipMAC(mac) || !o.hasCnt {
-				continue
-			}
-			if !o.online && c.policies[mac] == nil && c.st.Devices[mac] == nil {
-				continue
-			}
-			dsRec := c.devState(mac)
-			if o.online {
-				dsRec.LastSeen = now.Unix()
-			}
-			before := dsRec.Usage
-			dsRec.Usage.addObserved(o, dayKey, monKey, ds.Unix(), ms.Unix(), now.Unix())
-			if dsRec.Usage != before {
-				// 换区时设备表可能暂缺，旧区间的首笔增量晚于历史刷新。
-				if c.histIssue == "" && c.historyMonthCurrent(monKey, ms) && dsRec.Usage.monthCounterOutside(ms.Unix()) {
-					if _, seen := c.histMonSplit[mac]; !seen {
-						c.histIssue = unverifiedPeriod
-					}
-				}
-				c.histRevision++
-				c.usageDirty = true
+}
+
+// 旧设备表没有绑定代次，只有明确换了归属的 IP 才能作废。
+func (c *limitCtl) invalidateMovedIPsLocked(devs map[string]devObs) {
+	owners := make(map[string]string, len(devs))
+	for mac, o := range devs {
+		if o.ip == "" || limitSkipMAC(mac) || o.observed < 0 {
+			continue
+		}
+		if _, seen := owners[o.ip]; seen {
+			owners[o.ip] = ""
+		} else {
+			owners[o.ip] = mac
+		}
+	}
+	for mac, s := range c.st.Devices {
+		u := &s.Usage
+		if owner := owners[u.PrevIP]; u.PrevBinding == "" && owner != "" && owner != mac {
+			c.invalidateBaselineLocked(u)
+		}
+	}
+}
+
+// 先结转旧账，再计入本轮实测。设备表不可读时 devs 为 nil，仍推进日月边界，跳过零用量过客回收。
+func (c *limitCtl) settleUsageLocked(p *policyPeriod, billing billingSnapshot, devs map[string]devObs, globalOn bool) {
+	day, month := p.day.Unix(), p.month.Unix()
+	reprice := c.st.BillingDay != billing.day || c.histMonStart != month
+	if reprice || c.histDayStart != day {
+		key := newUsageMonthKey(p.month, billing.day)
+		c.advanceHandoffs(p.day, key)
+		if reprice {
+			for _, s := range c.st.Devices {
+				s.Usage.repriceMonth(key, c.st.BillingDay)
 			}
 		}
+	}
+	if c.st.BillingDay != billing.day || c.st.BillingSource != billing.source {
+		c.viewMu.Lock()
+		c.st.BillingDay, c.st.BillingSource = billing.day, billing.source
+		c.viewMu.Unlock()
+		c.dirty = true
+	}
+	// 换主的计数缺口比账期变动更具体，须在重算月账之后记录。
+	if devs != nil {
+		c.invalidateMovedIPsLocked(devs)
+	}
+	for mac, o := range devs {
+		missing := !o.hasCnt || o.observed < 0
+		if limitSkipMAC(mac) || missing && (!o.online || o.binding == "") {
+			continue
+		}
+		if !o.online && c.policies[mac] == nil && c.st.Devices[mac] == nil {
+			continue
+		}
+		s := c.devState(mac)
+		if o.online {
+			s.LastSeen = p.now.Unix()
+		}
+		u := &s.Usage
+		before := *u
+		if missing {
+			u.rollover(p.dayKey, p.monthKey, p.day, month)
+			u.waitForCounter(o)
+		} else {
+			// 重启后可能仍是校时前的旧快照。已作废的基线只能由新实测重建。
+			if !before.HavePrev && before.PrevSampleNS > 0 && o.observed > 0 && p.now.Unix()-o.observed > 60 {
+				continue
+			}
+			u.addObserved(o, p.dayKey, p.monthKey, p.day, month, p.now.Unix())
+		}
+		if *u == before {
+			continue
+		}
+		// 首轮零读数是差分的唯一起点。仅在首次建立时提交，不缩短常规写入间隔。
+		first := !before.HavePrev && u.HavePrev && (globalOn || c.policies[mac] != nil)
+		if first || u.needsCheckpoint(before, day) {
+			c.dirty = true
+		}
+		// 换区时设备表可能暂缺，旧区间的首笔增量晚于历史刷新。
+		if c.histIssue == "" && c.historyMonthCurrent(p.monthKey, p.month) && u.monthCounterUnverified(month) {
+			if _, seen := c.histMonSplit[mac]; !seen {
+				c.histIssue = unverifiedPeriod
+			}
+		}
+		c.histRevision++
+		c.usageDirty = true
 	}
 	for _, s := range c.st.Devices {
 		before := s.Usage
-		s.Usage.rollover(dayKey, monKey, ds.Unix(), ms.Unix())
-		s.Usage.bindHistoryStarts(ds.Unix(), ms.Unix())
+		s.Usage.rollover(p.dayKey, p.monthKey, p.day, month)
+		s.Usage.bindHistoryStarts(day, month)
 		if s.Usage != before {
 			c.usageDirty = true
 		}
 	}
-	c.pruneDailyRolloverLocked(now, ds, dayKey, monKey, devs, devsOK)
-	c.enforceDeviceCapLocked(devs, devsOK)
-	// 2) 历史下限(DPI 增量文件), 15 分钟 / 周期切换时刷新
-	c.refreshHistoryLocked(now, ds, ms, dayKey, monKey, len(c.policies) > 0 || globalOn || now.Sub(c.usageMonthAt) < limitUsageMonthKeep)
+	c.pruneDailyRolloverLocked(p, devs)
+	c.enforceDeviceCapLocked(devs)
+	want := len(c.policies) > 0 || globalOn || p.now.Sub(c.usageMonthAt) < limitUsageMonthKeep
+	c.refreshHistoryLocked(p, want)
+}
 
-	// 3) 需要 reconcile 的 MAC: 有策略的 + 仍有未恢复覆盖的
-	macs := map[string]bool{}
-	for m := range c.policies {
-		macs[m] = true
+// 调用前已对全表结转，存在策略时 refreshHistoryLocked 保证历史属于本轮账期。
+// 此处只读同一账期的快照，未启用配额的设备无需再访问月账。
+func (c *limitCtl) decideQuotaLocked(p *policyPeriod, mac string, s *ctlDevState, pol *devicePolicy, sim bool) quotaDecision {
+	q := pol.Quota
+	if q == nil {
+		return quotaDecision{}
 	}
-	for m, s := range c.st.Devices {
-		if s.pendingOverride() {
-			macs[m] = true
+	day, month := p.day.Unix(), p.month.Unix()
+	u, credit := &s.Usage, c.histCredits[mac]
+	history := quotaAmount{day: c.histDay[mac], month: c.histMon[mac]}
+	used := credit.combined(u.quotaAt(p.day, month), history)
+	d := evalQuota(q, used.day, used.month)
+	if sim {
+		return d
+	}
+
+	_, knownDay := c.histDay[mac]
+	_, knownMonth := c.histMonSplit[mac]
+	monthFailed := c.histIssue != "" && c.histIssue != unverifiedPeriod
+	dayShift := credit.dayMissing || u.dayFloorOutside(day) || u.dayCounterOutside(day) && (!knownDay || c.histDayIssue)
+	monthShift := credit.monthMissing || u.monthFloorOutside(month) || u.monthCounterUnverified(month) && (!knownMonth || monthFailed)
+	dayIssue := q.DailyGB > 0 && (c.histDayIssue || dayShift || u.DayGap != "")
+	monthIssue := q.MonthlyGB > 0 && (monthFailed || monthShift || u.MonthGap != "")
+	if !dayIssue && !monthIssue {
+		return d
+	}
+
+	d.historyStatus, d.historyReason = "unavailable", c.histIssue
+	if d.historyReason == "" && q.DailyGB > 0 {
+		d.historyReason = u.DayGap
+	}
+	if d.historyReason == "" && q.MonthlyGB > 0 {
+		d.historyReason = u.MonthGap
+	}
+	if d.historyReason == "" {
+		d.historyReason = unverifiedPeriod
+	}
+	if q.DailyGB > 0 && used.day > 0 || q.MonthlyGB > 0 && used.month > 0 {
+		d.historyStatus = "partial"
+	}
+	d.keepDay, d.keepMonth = s.keepConfirmedQuota(p, pol,
+		dayShift || c.histDayIssue && u.HistDay == 0,
+		monthShift || monthFailed && u.HistMonthRx == 0 && u.HistMonthTx == 0)
+	if d.preserved() || d.state == "ok" {
+		d.state = "unknown"
+	}
+	return d
+}
+
+func (c *limitCtl) applyPoliciesLocked(p *policyPeriod, devs map[string]devObs, obs map[string]limitObservation, view map[string]limitView) bool {
+	// 删除策略后尚未还原的设备也须参与本轮。
+	keys := make([]string, 0, len(c.policies))
+	for mac := range c.policies {
+		keys = append(keys, mac)
+	}
+	for mac, s := range c.st.Devices {
+		if !s.pendingOverride() {
+			continue
 		}
-	}
-	keys := make([]string, 0, len(macs))
-	for m := range macs {
-		keys = append(keys, m)
+		if _, has := c.policies[mac]; !has {
+			keys = append(keys, mac)
+		}
 	}
 	sort.Strings(keys)
-
-	// 模拟设备(sim.go): 有针对它的策略时才取快照; 模拟环境关闭 → nil
 	var simInfo map[string]simLimitInfo
-	for _, m := range keys {
-		if limitSkipMAC(m) {
-			simInfo = simLimitInfos(c.hncDir, now, ms)
-			break
-		}
+	if slices.ContainsFunc(keys, limitSkipMAC) {
+		simInfo = simLimitInfos(c.hncDir, p.now, p.month)
 	}
 
-	var deviceNotify bool
+	var notify bool
 	suppressed := len(keys) > 0 && cleanupRulesSuppressed(c.hncDir)
-	view := map[string]limitView{}
 	for _, mac := range keys {
 		pol := c.policies[mac]
-		sim := limitSkipMAC(mac)
+		if pol == nil {
+			pol = &devicePolicy{}
+		}
+		sim, online := limitSkipMAC(mac), devs[mac].online
+		o := obs[mac]
 		var s *ctlDevState
 		if sim {
-			// 模拟设备: 只算视图, 不落状态、不 apply。基线 = 模拟设备自己的限速/拉黑状态,
-			// 用量 = 模拟积分(今日) + 估算(本周期此前), 这样界面能看到 warn/exceeded。
-			s = &ctlDevState{}
-			if si, ok := simInfo[mac]; ok {
-				s.Adopted, s.Base = true, si.Base
-				s.Usage = usageAcc{DayKey: dayKey, DayBytes: si.Day, MonthKey: monKey, MonthBytes: si.Month}
-			}
+			// 模拟设备只用临时快照预览，不落状态、不执行、不通知。
+			si := simInfo[mac]
+			s = &ctlDevState{Base: si.Base, Usage: usageAcc{DayBytes: si.Day, MonthBytes: si.Month}}
 		} else {
 			s = c.devState(mac)
-		}
-		o := obs[mac]
-		if rulesOK && !sim && s.observeRule(o, "") {
-			c.dirty = true
-		}
-		var q *quotaPolicy
-		var ws []schedWindow
-		if pol != nil {
-			q, ws = pol.Quota, pol.Schedule
-		}
-		var histDayBytes, histMonBytes uint64
-		if c.histDayStart == ds.Unix() {
-			histDayBytes = c.histDay[mac]
-		}
-		if c.historyMonthCurrent(monKey, ms) {
-			histMonBytes = c.histMon[mac]
-		}
-		ownMonth, _, _ := s.Usage.monthAt(ms.Unix())
-		usedDay := max(s.Usage.dayAt(ds.Unix()), histDayBytes)
-		usedMon := max(ownMonth, histMonBytes)
-		if s.Usage.DayKey != dayKey {
-			usedDay = histDayBytes
-		}
-		if s.Usage.MonthKey != monKey {
-			usedMon = histMonBytes
-		}
-		qState, exceeded, period := evalQuota(q, usedDay, usedMon)
-		historyStatus, historyReason := "ok", ""
-		preserved := false
-		_, knownDay := c.histDay[mac]
-		_, knownMonth := c.histMonSplit[mac]
-		dayShift := s.Usage.dayFloorOutside(ds.Unix()) || s.Usage.dayCounterOutside(ds.Unix()) && (!knownDay || c.histDayIssue)
-		monthShift := s.Usage.monthFloorOutside(ms.Unix()) || s.Usage.monthCounterOutside(ms.Unix()) && (!knownMonth || c.histIssue != "" && c.histIssue != unverifiedPeriod)
-		dayIssue := c.histDayIssue || dayShift
-		monthIssue := monthShift || c.histIssue != "" && c.histIssue != unverifiedPeriod
-		if q != nil && !sim && (q.DailyGB > 0 && dayIssue || q.MonthlyGB > 0 && monthIssue) {
-			historyStatus, historyReason = "unavailable", c.histIssue
-			if historyReason == "" {
-				historyReason = unverifiedPeriod
+			if obs != nil && s.observeRule(o, "") {
+				c.dirty = true
 			}
-			if q.DailyGB > 0 && usedDay > 0 || q.MonthlyGB > 0 && usedMon > 0 {
-				historyStatus = "partial"
+		}
+
+		d := c.decideQuotaLocked(p, mac, s, pol, sim)
+		exceeded, preserved := d.overDay || d.overMonth, d.preserved()
+		verdict := quotaVerdictOf(pol.Quota, exceeded || preserved)
+		eff := effectiveRule(s.Base, verdict, pol.Schedule, p.now)
+		if !sim {
+			// 站内告警先于执行。规则暂缺仍可记账、告警，但不能采纳手动值或确认执行。
+			if d.overDay && c.maybeAlert(mac, s, pol.Quota, p, &d, "daily") {
+				notify = true
 			}
-			if !exceeded {
-				preserved = keepConfirmedQuota(s, q, dayKey, monKey,
-					dayIssue && (dayShift || s.Usage.HistDay == 0),
-					monthIssue && (monthShift || s.Usage.HistMonthRx == 0 && s.Usage.HistMonthTx == 0), now)
-				if preserved || qState == "ok" {
-					qState = "unknown"
+			if d.overMonth && c.maybeAlert(mac, s, pol.Quota, p, &d, "monthly") {
+				notify = true
+			}
+			if obs != nil {
+				o = c.applyGoalLocked(mac, s, eff.Rule, o, online, suppressed, p.now)
+				if s.updateQuotaReceipt(pol.Quota, eff, p, &d, o) {
+					c.dirty = true
 				}
 			}
 		}
-		eff := effectiveRule(s.Base, quotaVerdictOf(q, exceeded || preserved), ws, now)
-
-		if exceeded && !sim && c.maybeAlert(mac, s, q, period, dayKey, monKey, usedDay, usedMon, now) {
-			deviceNotify = true
-		}
-
-		if !sim && rulesOK && s.Adopted {
-			if eff.Rule == s.LastDesired && eff.Rule == s.LastObserved && s.LastTried != eff.Rule && s.LastApplyStatus != "" {
-				// 还没执行的临时策略到期，原配置未变，不再等待或重试旧目标。
-				s.resetAttempt()
-				c.dirty = true
-			}
-			// 上行降级时，同一手动目标由统一补挂逻辑负责。若时段要求刚好与
-			// 现有下行规则相同，仍需撤掉旧上行目标，避免后续补挂覆盖时段。
-			needsAction := eff.Rule != s.LastDesired || eff.Rule != s.LastObserved
-			if o.TargetUpKbit > 0 {
-				needsAction = eff.Rule != o.manualRule()
-			}
-			if needsAction && !suppressed && c.retryAllowed(s, eff.Rule, now) {
-				o = c.reconcile(mac, s, eff.Rule, o, devs[mac].online, now)
-			}
-		}
-
 		v := limitView{goal: eff.Rule, Effective: effView(eff)}
-		if !sim && rulesOK && s.Adopted && s.Applying == nil {
-			base := s.Base
-			v.manual = &base
+		v.setDefinition(pol)
+		if q := v.Quota; q != nil {
+			q["history_status"], q["history_reason"], q["preserved"] = d.historyStatus, d.historyReason, preserved
+			q["used_today"], q["used_month"] = d.usedDay, d.usedMonth
+			q["state"], q["exceeded_period"], q["triggered"] = d.state, d.period, exceeded && eff.Reason == "quota"
+			q["billing_day"], q["month_start"] = c.st.BillingDay, p.month.Unix()
 		}
-		triggered := exceeded && eff.Reason == "quota"
-		if q != nil {
-			v.Quota = map[string]interface{}{
-				"daily_gb":         q.DailyGB,
-				"monthly_gb":       q.MonthlyGB,
-				"action":           q.Action,
-				"throttle_mbps":    q.ThrottleDownMbps,
-				"throttle_up_mbps": q.ThrottleUpMbps,
-				"history_status":   historyStatus, "history_reason": historyReason, "preserved": preserved,
-				"used_today":      usedDay,
-				"used_month":      usedMon,
-				"state":           qState,
-				"exceeded_period": period,
-				"triggered":       triggered,
-				"billing_day":     billingDay,
-				"month_start":     ms.Unix(),
-			}
+		if v.Schedule != nil {
+			v.Schedule["active_window_index"] = eff.WindowIndex
 		}
-		if len(ws) > 0 {
-			v.Schedule = map[string]interface{}{
-				"windows":             ws,
-				"active_window_index": eff.WindowIndex,
-			}
-		}
-		if !sim {
-			st := s.LastApplyStatus
-			if st == "" && s.LastErr != "" {
-				st = actionStatusFailed
-			}
-			if appliedStatus(st) && s.LastDesired != eff.Rule {
-				st = limitStateSaved
-			}
-			v.outcome(o, rulesOK && s.Applying == nil, devs[mac].online, st, s.LastErr, s.LastApplySteps)
+		if sim {
+			v.simulatedOutcome()
 		} else {
-			// applied/reason 表示「真机上会怎样」; enforced=false 表示实际什么都没下发
-			v.Effective["sim"], v.Effective["enforced"] = true, false
-			v.Effective["apply_state"] = applyStateSimulated
-			v.Effective["applied"], v.Effective["verified"], v.Effective["pending_sync"] = false, false, false
-			delete(v.Effective, "observed")
-			if v.Quota != nil {
-				v.Quota["sim"], v.Quota["enforced"] = true, false
-				// 模拟设备: applied 保留「真机上会怎样」的预览语义, 前端必须按预览展示, 不能声称真机已断网。
-				v.Quota["applied"], v.Quota["apply_state"] = triggered, applyStateSimulated
-				v.Quota["verified"], v.Quota["pending_sync"] = false, false
-			}
-			if v.Schedule != nil {
-				v.Schedule["sim"] = true
-			}
+			v.policyOutcome(s, o, obs != nil, online)
 		}
 		view[mac] = v
 	}
+	return notify
+}
 
-	c.saveStateLocked(now, false)
-
-	c.viewMu.Lock()
-	c.viewIssue = ""
-	c.view = view
-	c.viewMu.Unlock()
-
-	// v6.0/v6.1 锁解耦: 规则落地已完成, 立即释放 s.actionMu!
-	// 全局配额检查仅持 c.mu 写持久化告警状态, 统一在 c.mu 锁外异步投递。
-	unlockAll()
-
-	c.mu.Lock()
-	globalNotify := c.checkGlobalQuotaCachedLocked(monKey, ms, now, useIdleCache)
-	c.saveStateLocked(now, false)
-	c.mu.Unlock()
-
-	if (deviceNotify || globalNotify) && c.emitNotify != nil {
-		c.emitNotify(c.hncDir, "quota")
+// 先取消已过期的失败重试，再区分真正需要下发的差异和等待补挂的手动上行目标。
+func (c *limitCtl) applyGoalLocked(mac string, s *ctlDevState, goal limitRule, o limitObservation, online, suppressed bool, now time.Time) limitObservation {
+	if !s.Adopted {
+		return o
 	}
+	changed := goal != s.LastDesired || goal != s.LastObserved
+	if !changed && s.LastTried != goal && s.LastApplyStatus != "" {
+		s.resetAttempt()
+		c.dirty = true
+	}
+	if o.TargetUpKbit > 0 {
+		// 时段若仅需保留下行，也要撤掉旧上行目标，避免补挂覆盖时段。
+		changed = goal != o.manualRule()
+	}
+	if changed && !suppressed && c.retryAllowed(s, goal, now) {
+		return c.reconcile(mac, s, goal, o, online, now)
+	}
+	return o
 }
 
 func kbitToMbps(k int) float64 { return float64(k) / 1000 }
@@ -1409,10 +1721,12 @@ func kbitToMbps(k int) float64 { return float64(k) / 1000 }
 // HNC-04: 是否真的生效由调用方追加的 apply_state / applied / verified / pending_sync / observed 表达。
 func effView(e effectiveResult) map[string]interface{} {
 	return map[string]interface{}{
-		"down_mbps": kbitToMbps(e.Rule.DownKbit),
-		"up_mbps":   kbitToMbps(e.Rule.UpKbit),
-		"blocked":   e.Rule.Blocked,
-		"reason":    e.Reason,
+		"down_mbps":        kbitToMbps(e.Rule.DownKbit),
+		"up_mbps":          kbitToMbps(e.Rule.UpKbit),
+		"blocked":          e.Rule.Blocked,
+		"reason":           e.Reason,
+		"schedule_blocked": e.ScheduleBlocked,
+		"quota_blocked":    e.QuotaBlocked,
 	}
 }
 
@@ -1760,13 +2074,10 @@ func (c *limitCtl) applyViaActions(mac string, from, to limitRule) applyResult {
 }
 
 // maybeAlert 写入站内告警，成功时才请求锁外系统通知。详情不传给系统通知器。
-func (c *limitCtl) maybeAlert(mac string, s *ctlDevState, q *quotaPolicy, period, dayKey, monKey string, usedDay, usedMon uint64, now time.Time) bool {
-	key := dayKey
-	alerted := &s.AlertedDay
-	used, limGB := usedDay, q.DailyGB
-	label := "今日"
+func (c *limitCtl) maybeAlert(mac string, s *ctlDevState, q *quotaPolicy, p *policyPeriod, d *quotaDecision, period string) bool {
+	key, alerted, used, limGB, label := p.dayKey, &s.AlertedDay, d.usedDay, q.DailyGB, "今日"
 	if period == "monthly" {
-		key, alerted, used, limGB, label = monKey, &s.AlertedMonth, usedMon, q.MonthlyGB, "本计费月"
+		key, alerted, used, limGB, label = p.monthKey, &s.AlertedMonth, d.usedMonth, q.MonthlyGB, "本计费月"
 	}
 	if *alerted == key {
 		return false
@@ -1782,7 +2093,7 @@ func (c *limitCtl) maybeAlert(mac string, s *ctlDevState, q *quotaPolicy, period
 	}
 	a := alert.Alert{
 		ID:     fmt.Sprintf("device_quota_%s_%s_%s", strings.ReplaceAll(mac, ":", ""), period, strings.ReplaceAll(key, "-", "")),
-		Ts:     now.Unix(),
+		Ts:     p.now.Unix(),
 		Kind:   "device_quota",
 		MAC:    mac,
 		Detail: fmt.Sprintf("%s %s流量 %.2f GB 已超出配额 %.2f GB，策略目标为%s，执行结果见设备详情", mac, label, float64(used)/bytesPerGB, limGB, act),
@@ -1794,13 +2105,13 @@ func (c *limitCtl) maybeAlert(mac string, s *ctlDevState, q *quotaPolicy, period
 			"action":      q.Action,
 		},
 	}
-	if err := alert.Append(acfg.AlertsJSONLPath, a); err != nil { // v5.26 T7: 唯一权威(带 flock)
-		log.Printf("limitctl: alert append: %v", err)
+	added, err := alert.AppendQuota(acfg, &p.quotaAlerts, a)
+	if err != nil {
 		return false
 	}
 	*alerted = key
 	c.dirty = true
-	return true
+	return added
 }
 
 // ── actions ──────────────────────────────────────────────────
@@ -1881,36 +2192,22 @@ func (c *limitCtl) actionQuotaSet(p map[string]string) actionResp {
 		// 的二进制浮点值把 500.5 kbit/s 错误舍为 500。
 		tup = kbitToMbps(max((mbpsToKbit(tdn)+1)/2, minRateKbit))
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	pol := c.policies[mac]
-	if pol == nil {
-		pol = &devicePolicy{}
+	q := &quotaPolicy{
+		DailyGB: daily, MonthlyGB: monthly, Action: act,
+		ThrottleDownMbps: kbitToMbps(mbpsToKbit(tdn)), ThrottleUpMbps: kbitToMbps(mbpsToKbit(tup)),
 	}
-	nq := &quotaPolicy{DailyGB: daily, MonthlyGB: monthly, Action: act, ThrottleDownMbps: kbitToMbps(mbpsToKbit(tdn)), ThrottleUpMbps: kbitToMbps(mbpsToKbit(tup))}
-	old := pol.Quota
-	pol.Quota = nq
-	c.policies[mac] = pol
-	if err := c.savePoliciesLocked(); err != nil {
-		pol.Quota = old
-		if old == nil && len(pol.Schedule) == 0 {
-			delete(c.policies, mac)
-		}
-		return actionResp{OK: false, Error: "write failed", Detail: err.Error()}
-	}
-	c.Poke()
-	return actionResp{OK: true, Detail: "quota saved"}
+	return c.editPolicy(mac, p, true, devicePolicy{Quota: q})
 }
 
 func (c *limitCtl) actionQuotaClear(p map[string]string) actionResp {
-	return c.clearPolicy(p, func(d *devicePolicy) { d.Quota = nil })
+	return c.clearPolicy(p, true)
 }
 
 func (c *limitCtl) actionScheduleClear(p map[string]string) actionResp {
-	return c.clearPolicy(p, func(d *devicePolicy) { d.Schedule = nil })
+	return c.clearPolicy(p, false)
 }
 
-func (c *limitCtl) clearPolicy(p map[string]string, f func(*devicePolicy)) actionResp {
+func (c *limitCtl) clearPolicy(p map[string]string, quota bool) actionResp {
 	if c == nil {
 		return actionResp{OK: false, Error: "unavailable"}
 	}
@@ -1918,27 +2215,79 @@ func (c *limitCtl) clearPolicy(p map[string]string, f func(*devicePolicy)) actio
 	if !macRE.MatchString(mac) {
 		return actionResp{OK: false, Error: "bad params", Detail: "invalid mac"}
 	}
+	return c.editPolicy(mac, p, quota, devicePolicy{})
+}
+
+// 每次仅编辑配额或时段，传入空定义表示清除所选项。检查版本、保存、回滚和发布均在同一把锁下。
+func (c *limitCtl) editPolicy(mac string, p map[string]string, quota bool, edit devicePolicy) actionResp {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.fileIssue != "" {
-		return actionResp{OK: false, Error: "unavailable", Detail: c.fileIssue}
+	clear := edit.Quota == nil && edit.Schedule == nil
+	if clear && c.fileIssue != "" {
+		return actionResp{Error: "unavailable", Detail: c.fileIssue}
 	}
 	pol := c.policies[mac]
+	versions := revisionsOf(pol)
+	rev := versions.schedule
+	if quota {
+		rev = versions.quota
+	}
+	if bad := checkPolicyRevision(p, rev); bad != nil {
+		return *bad
+	}
 	if pol == nil {
-		return actionResp{OK: true, Detail: "nothing to clear"}
+		if clear {
+			return actionResp{OK: true, Detail: "nothing to clear"}
+		}
+		pol = &devicePolicy{}
 	}
 	saved := *pol
-	f(pol)
+	if quota {
+		pol.Quota = edit.Quota
+	} else {
+		pol.Schedule = edit.Schedule
+	}
 	if pol.Quota == nil && len(pol.Schedule) == 0 {
 		delete(c.policies, mac)
-	}
-	if err := c.savePoliciesLocked(); err != nil {
-		*pol = saved
+	} else {
 		c.policies[mac] = pol
-		return actionResp{OK: false, Error: "write failed", Detail: err.Error()}
 	}
-	c.Poke() // 下一轮恢复手动基线
-	return actionResp{OK: true, Detail: "cleared"}
+
+	var err error
+	detail := "cleared"
+	dropOnFailure := false
+	if q := edit.Quota; q != nil {
+		detail = "quota saved"
+		dropOnFailure = saved.Quota == nil && len(saved.Schedule) == 0
+		// 相同配置重存保持代次。删除后重建或改动限额、处置不得复用旧回执。
+		if saved.Quota != nil {
+			q.Revision = saved.Quota.Revision
+		}
+		if saved.Quota == nil || *saved.Quota != *q {
+			q.Revision = rand.Text()
+		}
+		// 首次启用前的零读数可能只在内存中。带上待保存的策略才能保留这条基线。
+		if s := c.st.Devices[mac]; saved.Quota == nil && s != nil && s.Usage.HavePrev && !s.Usage.hasBytes() {
+			err = c.saveStateLocked(time.Now(), true)
+		}
+	} else if edit.Schedule != nil {
+		detail = "schedule saved"
+		dropOnFailure = saved.Schedule == nil && saved.Quota == nil
+	}
+	if err == nil {
+		err = c.savePoliciesLocked()
+	}
+	if err != nil {
+		*pol = saved
+		if dropOnFailure {
+			delete(c.policies, mac)
+		} else {
+			c.policies[mac] = pol
+		}
+		return actionResp{Error: "write failed", Detail: err.Error()}
+	}
+	c.policySavedLocked(mac)
+	return actionResp{OK: true, Detail: detail}
 }
 
 // parseWindows 校验 schedule_set 的 windows JSON。
@@ -2003,22 +2352,5 @@ func (c *limitCtl) actionScheduleSet(p map[string]string) actionResp {
 	if err != nil {
 		return actionResp{OK: false, Error: "bad params", Detail: err.Error()}
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	pol := c.policies[mac]
-	if pol == nil {
-		pol = &devicePolicy{}
-	}
-	old := pol.Schedule
-	pol.Schedule = ws
-	c.policies[mac] = pol
-	if err := c.savePoliciesLocked(); err != nil {
-		pol.Schedule = old
-		if old == nil && pol.Quota == nil {
-			delete(c.policies, mac)
-		}
-		return actionResp{OK: false, Error: "write failed", Detail: err.Error()}
-	}
-	c.Poke()
-	return actionResp{OK: true, Detail: "schedule saved"}
+	return c.editPolicy(mac, p, false, devicePolicy{Schedule: ws})
 }

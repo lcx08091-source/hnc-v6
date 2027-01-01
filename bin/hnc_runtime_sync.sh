@@ -1,7 +1,7 @@
 #!/system/bin/sh
 # 模块目录 → 运行目录。sync 先校验整批差异与旧文件备份，再逐个原子替换，
 # 最后用 committed 确认整批生效。recover 只处理本模块未完成的批次。
-# 钉住旧版时 perms 只修执行权限和 SELinux 标签，不同步文件或版本。
+# 钉住旧版时 perms 只从同版快照补件并修权限，不发布失败包或改写版本。
 MODE=$1
 MODDIR=$2
 HNC_DIR=$3
@@ -9,8 +9,11 @@ RUN="$HNC_DIR/run"
 STAGE="$HNC_DIR/.hnc-sync-v1"
 NATIVE_BINS="hotspotd hnc_ipc hnc_tc_ingress mdns_resolve hnc_dpid hnc_watchdog hnc_launcher fork_probe hnc_clsact_ctl"
 COUNT=0
+# 声明本版需要清单。旧包可能覆盖同步脚本却留下较新版本的额外文件。
+SYNC_MANIFEST=bin/hnc_runtime.manifest
+_manifest_digest=
 
-case "$MODE" in sync|perms|recover|boot-check) ;; *) echo "usage: $0 sync|perms|recover|boot-check <MODDIR> <HNC_DIR>" >&2; exit 2 ;; esac
+case "$MODE" in sync|perms|recover|finish-empty|boot-check) ;; *) echo "usage: $0 sync|perms|recover|finish-empty|boot-check <MODDIR> <HNC_DIR>" >&2; exit 2 ;; esac
 case "$MODDIR:$HNC_DIR" in /*:/*) ;; *) exit 2 ;; esac
 [ "$MODDIR" != / ] && [ "$HNC_DIR" != / ] && [ "$MODDIR" != "$HNC_DIR" ] || exit 2
 
@@ -57,12 +60,22 @@ _sync_lock() {
         unset _hnc_import_guard
         rb_take_runtime_lock "$HNC_DIR"
     elif command -v flock >/dev/null 2>&1; then
+        # 仅有旧版独立脚本时不猜测残留目录的归属。与完整协议一样，
+        # 文件锁建立前后都必须排除正在使用的目录锁。
+        _absent "$_guard" || return 1
         _regular "$_guard.fd" || _absent "$_guard.fd" || return 1
         exec 8>>"$_guard.fd"
-        flock -n -x 8 8>&8
+        flock -n -x 8 8>&8 && _absent "$_guard" && _regular "$_guard.fd" &&
+            _sync_fd=$(stat -Lc '%d:%i:%h' "/proc/$$/fd/8") &&
+            [ "$_sync_fd" = "$(stat -c '%d:%i' "$_guard.fd"):1" ]
     else
-        mkdir "$_guard" && : > "$_guard/pid.$$" || return 1
-        trap 'rm -f "$_guard/pid.$$"; rmdir "$_guard" 2>/dev/null || true' EXIT
+        _absent "$_guard.fd" && mkdir "$_guard" || return 1
+        _sync_id=$(stat -c '%d:%i' "$_guard") || return 1
+        (set -C; : > "$_guard/pid.$$") || return 1
+        trap 'if _dir "$_guard" && [ "$(stat -c "%d:%i" "$_guard")" = "$_sync_id" ]; then
+            rm "$_guard/pid.$$" && rmdir "$_guard" 2>/dev/null || true
+        fi' EXIT
+        _absent "$_guard.fd" && _dir "$_guard" && [ "$(stat -c '%d:%i' "$_guard")" = "$_sync_id" ]
     fi
 }
 
@@ -88,6 +101,7 @@ _fix_existing() {
 }
 fix_perms() {
     for _fp_root in "$MODDIR" "$HNC_DIR"; do
+        if [ "$MODE" = perms ] && [ "$_fp_root" != "$HNC_DIR" ]; then continue; fi
         _dir "$_fp_root/bin" || return 1
         for _fp_b in $NATIVE_BINS .hnc_mc hnc_json; do
             _fix_existing "$_fp_root/bin/$_fp_b" || return 1
@@ -211,6 +225,9 @@ _stage_tree() {
         _absent "$_st_item" && continue
         _st_bn=${_st_item##*/}
         case "$_st_bn" in *.tmp.*|*.new.*) continue ;; *[!a-zA-Z0-9_.@+-]*) return 1 ;; esac
+        # 已校验的旧快照可含启动时生成的 applet 链接，它们由引导单独提供。
+        if [ "$MODE" = perms ] && [ "$1" = bin ] && [ -L "$_st_item" ] &&
+            [ "$(readlink "$_st_item")" = .hnc_mc ]; then continue; fi
         [ ! -L "$_st_item" ] || return 1
         if [ -d "$_st_item" ]; then
             _stage_tree "$1/$_st_bn" "$2" || return 1
@@ -341,6 +358,25 @@ _walk_plan() {
 
 _recover() {
     _absent "$STAGE" && return 0
+    # mkdir 后或删除 owner 后均可能中断。仅在运行锁内回收本用户创建的
+    # 私有空目录，实际空目录检查交给原子的 rmdir，未知内容一律保留。
+    if _regular "$STAGE/owner" && [ ! -s "$STAGE/owner" ]; then
+        command -v rb_clear_unstarted >/dev/null 2>&1 && rb_clear_unstarted "$STAGE" owner
+        return $?
+    fi
+    if [ "$MODE" = finish-empty ] || _absent "$STAGE/owner"; then
+        _dir "$STAGE" && [ "$(stat -c '%u:%a' "$STAGE")" = "$(id -u):700" ] || return 1
+        # 卸载只接手最后的空目录或单个归属标记，任何事务清单都交给启动恢复。
+        if ! _absent "$STAGE/owner"; then
+            _known_stage || return 1
+            for _entry in "$STAGE"/* "$STAGE"/.[!.]* "$STAGE"/..?*; do
+                _absent "$_entry" || [ "$_entry" = "$STAGE/owner" ] || return 1
+            done
+            rm -f "$STAGE/owner" || return 1
+        fi
+        rmdir "$STAGE"
+        return $?
+    fi
     _known_stage || return 1
     if [ -f "$STAGE/committed" ]; then
         [ ! -e "$STAGE/pending" ] && _walk_plan committed "$STAGE/committed" && _retire_previous || return 1
@@ -352,11 +388,107 @@ _recover() {
     _clear_stage
 }
 
+# 重新读回已发布的受管文件。安装器可切换 updateJson，其他元数据和
+# 文件必须与本轮开始时的成品一致，不能只比较两个可能同时变化的副本。
+_manifest_start() {
+    _regular "$MODDIR/bin/hnc_manifest.sh" && . "$MODDIR/bin/hnc_manifest.sh" &&
+        _regular "$1/$SYNC_MANIFEST" &&
+        _manifest_digest=$(hnc_manifest_sha256 < "$1/$SYNC_MANIFEST") &&
+        hnc_manifest_verify "$1"
+}
+_verify_release() {
+    [ -z "$_manifest_digest" ] || {
+        _regular "$HNC_DIR/$SYNC_MANIFEST" &&
+            [ "$_manifest_digest" = "$(hnc_manifest_sha256 < "$HNC_DIR/$SYNC_MANIFEST")" ] &&
+            hnc_manifest_verify "$HNC_DIR"
+    }
+}
+_publish() {
+    if [ "$COUNT" = 0 ]; then fix_perms && _verify_release; return $?; fi
+    printf '%s\n' "$COUNT" > "$STAGE/count" && mv "$STAGE/list" "$STAGE/pending" &&
+        _walk_plan apply "$STAGE/pending" && _walk_plan verify "$STAGE/pending" &&
+        fix_perms && _verify_release && mv "$STAGE/pending" "$STAGE/committed" &&
+        _absent "$STAGE/pending" && _regular "$STAGE/committed"
+}
+
+# 历史裸快照没有文件摘要，仍须检查那一版的运行必需项和版本元数据。
+_pin_required() {
+    for _pr_path in $_pin_paths; do
+        _regular "$1/$_pr_path" && [ -s "$1/$_pr_path" ] || return 1
+    done
+}
+# 按父目录顺序补齐丢失的路径。每一层都要先排除链接。
+_pin_ensure_dir() {
+    case "$1" in */*) _pin_ensure_dir "${1%/*}" || return 1 ;; esac
+    _ensure_dir "$HNC_DIR/$1" 755
+}
+_pinned() {
+    command -v rb_known_snapshot >/dev/null 2>&1 && rb_safe_home "$HNC_DIR" || return 1
+    _pin_bad=$(cat "$HNC_DIR/data/rollback.pinned") &&
+        _pin_good=$(cat "$HNC_DIR/data/runtime_version") &&
+        rb_norm_vc "$_pin_bad" && [ "$_rb_vc" -gt 0 ] && [ "$_rb_vc" = "$_pin_bad" ] &&
+        rb_norm_vc "$_pin_good" && [ "$_rb_vc" -gt 0 ] && [ "$_rb_vc" = "$_pin_good" ] &&
+        [ "$_pin_good" != "$_pin_bad" ] || return 1
+    _pin_prev="$HNC_DIR/.prev"
+    _pin_paths=$(rb_required_paths "$_pin_good" "$HNC_DIR" "$_pin_prev") || return 1
+    if ! _absent "$HNC_DIR/module.prop"; then
+        _regular "$HNC_DIR/module.prop" && [ "$(rb_mod_vc "$HNC_DIR")" = "$_pin_good" ] || return 1
+    fi
+    if rb_runtime_ok "$HNC_DIR" && _pin_required "$HNC_DIR" && rb_matches_abi "$HNC_DIR" &&
+        { _regular "$HNC_DIR/module.prop" || _absent "$_pin_prev/module.prop"; }; then
+        if rb_legacy_release "$HNC_DIR" "$_pin_good" "$_pin_prev" &&
+            rb_legacy_release "$_pin_prev" "$_pin_good" "$HNC_DIR"; then
+            fix_perms
+            return $?
+        fi
+        if _manifest_start "$HNC_DIR" 2>/dev/null; then
+            fix_perms
+            return $?
+        fi
+    fi
+
+    # 缺件只允许来自同版已核验的 .prev，禁止从当前失败包或旧配置目录补。
+    # 复用同步事务的预写、身份核验和中断恢复，版本与钉住标记不进入计划。
+    rb_known_snapshot "$_pin_prev" && [ "$(cat "$_pin_prev/version")" = "$_pin_good" ] &&
+        [ "$(rb_mod_vc "$_pin_prev")" = "$_pin_good" ] && _pin_required "$_pin_prev" &&
+        rb_matches_abi "$_pin_prev" || return 1
+    _manifest_digest=
+    if ! rb_legacy_release "$_pin_prev" "$_pin_good" "$HNC_DIR"; then
+        _manifest_start "$_pin_prev" || return 1
+        _pin_paths=$(sed -n '2,$s/^[^ ]* [^ ]* //p' "$_pin_prev/$SYNC_MANIFEST") || return 1
+        _pin_paths="$_pin_paths $SYNC_MANIFEST"
+    elif ! rb_legacy_release "$HNC_DIR" "$_pin_good" "$_pin_prev"; then
+        return 1
+    fi
+    MODDIR=$_pin_prev
+    if [ -z "$_manifest_digest" ]; then
+        # 旧包没有文件清单。目录整体丢失时，只补核心程序会缺控制脚本和网页依赖。
+        _stage_tree bin 755 && _stage_tree webroot 644 &&
+            _pin_ensure_dir daemon/hnc_httpd && _stage_file daemon/hnc_httpd/hnc_httpd 755 || return 1
+    else
+        for _pin_path in $_pin_paths; do
+            _pin_ensure_dir "${_pin_path%/*}" || return 1
+            _pin_mode=755
+            case "$_pin_path" in webroot/*) _pin_mode=644 ;; esac
+            _stage_file "$_pin_path" "$_pin_mode" || return 1
+        done
+    fi
+    if _absent "$HNC_DIR/module.prop"; then _stage_file module.prop 644 || return 1; fi
+    _publish && rb_runtime_ok "$HNC_DIR" && _pin_required "$HNC_DIR" || return 1
+    echo "runtime sync: repaired pinned version $_pin_good from .prev"
+}
+
 _sync() {
+    echo "runtime sync: $MODDIR -> $HNC_DIR"
     _mod_bn=${MODDIR##*/}
     if [ -e "$MODDIR/update" ] && [ -n "$_mod_bn" ] && [ -d "${HNC_MODULES_UPDATE_ROOT:-/data/adb/modules_update}/$_mod_bn" ]; then
         echo "runtime sync: live update staged, defer publication until reboot"
         return 0
+    fi
+    # 设备上的发布一律要求清单，独立使用的历史裸目录不带包标记。
+    if [ "$HNC_DIR" = /data/local/hnc ] || ! _absent "$MODDIR/bin/hnc_pkg_abi" ||
+        ! _absent "$MODDIR/$SYNC_MANIFEST" || ! _absent "$MODDIR/bin/hnc_manifest.sh"; then
+        _manifest_start "$MODDIR" || { echo "runtime sync: module manifest verification failed"; return 1; }
     fi
     _dir "$MODDIR/daemon" && _dir "$MODDIR/daemon/hnc_httpd" &&
         _regular "$MODDIR/daemon/hnc_httpd/hnc_httpd" && [ -s "$MODDIR/daemon/hnc_httpd/hnc_httpd" ] || return 1
@@ -373,20 +505,20 @@ _sync() {
     _stage_file daemon/hnc_httpd/hnc_httpd 755 || return 1
     if ! _absent "$MODDIR/module.prop"; then _stage_file module.prop 644 || return 1; fi
     if [ "${HNC_RB_DEFER_VERSION:-}" = 1 ]; then _stage_file data/runtime_version 600 || return 1; fi
-    if [ "$COUNT" = 0 ]; then fix_perms; return $?; fi
-    printf '%s\n' "$COUNT" > "$STAGE/count" && mv "$STAGE/list" "$STAGE/pending" &&
-        _walk_plan apply "$STAGE/pending" && _walk_plan verify "$STAGE/pending" &&
-        fix_perms && mv "$STAGE/pending" "$STAGE/committed" &&
-        _absent "$STAGE/pending" && _regular "$STAGE/committed"
+    _publish
 }
 
 _sync_lock || { echo "runtime sync: upgrade lock busy"; exit 75; }
 _absent "$HNC_DIR/.rollback-runtime" || { echo "runtime sync: rollback in progress"; exit 74; }
 _recover || { echo "runtime sync: previous transaction unresolved, preserving files"; exit 74; }
-[ "$MODE" != recover ] || exit 0
-if [ "$MODE" = perms ]; then fix_perms || exit 74; exit 0; fi
-echo "runtime sync: $MODDIR -> $HNC_DIR"
-if ! _sync; then
+case "$MODE" in recover|finish-empty) exit 0 ;; esac
+if [ "$MODE" = perms ]; then
+    if ! _pinned; then
+        echo "runtime sync: pinned runtime incomplete, no verified matching repair"
+        _recover || echo "runtime sync: repair rollback incomplete, preserving journal"
+        exit 74
+    fi
+elif ! _sync; then
     echo "runtime sync: failed, deferring startup"
     _recover || echo "runtime sync: previous files could not be restored, preserving journal"
     exit 74

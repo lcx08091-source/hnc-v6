@@ -34,6 +34,7 @@ var openHotspotPanel = (function () {
       label = '已关闭';
       badge = 'b-gray';
     } else if (v.state === 'thermal' || v.state === 'changed') label = usb ? '状态已变' : '已暂停';
+    else if (usb && v.state === 'unconfirmed') label = '待确认';
     else if (v.state === 'armed') label = '等待插线';
     else if (v.state === 'skipped') label = '本次跳过';
     return '<section class="tool-block">' +
@@ -443,13 +444,16 @@ function setVaultRowsHtml() {
   var vRes = SET_VAULT.lastRestored || (window.V6 && V6.vault && V6.vault.last_restored) || 0;
   var expSub = '一键打包设备备注、限速规则、本机防火墙与护航配置 JSON（自动剔除登录凭据）' +
     (vSha ? (' · 摘要 ' + esc(String(vSha).slice(0, 12)) + '…' + (vCnt ? ' (' + vCnt + ' 项)' : '')) : '');
-  var impSub = '选择备份 JSON 快照或粘贴内容，校验 SHA256 后原子恢复整机配置' +
+  var impSub = '选择备份 JSON 或粘贴内容，校验 SHA256 后恢复快照中的配置' +
     (vRes ? (' · 最近已恢复 ' + vRes + ' 项') : '');
-  return '<button type="button" class="row" data-set-vault="export">' + gi('blue', 'box') +
-      '<span class="tx"><div class="t">配置保险箱 · 导出全量快照</div><div class="s">' + expSub + '</div></span><span class="hint-a">导出</span></button>' +
+  return '<div class="note">配置快照不含自定义域名规则（含发现页确认项）和已导入的规则包。自定义域名请单独导出和恢复，分享包请在「我的规则包」管理。</div>' +
+    '<button type="button" class="row" data-set-vault="export">' + gi('blue', 'box') +
+      '<span class="tx"><div class="t">配置保险箱 · 导出配置快照</div><div class="s">' + expSub + '</div></span><span class="hint-a">导出</span></button>' +
     '<button type="button" class="row" data-set-vault="import">' + gi('green', 'refresh') +
-      '<span class="tx"><div class="t">配置保险箱 · 恢复整机配置</div><div class="s">' + impSub + '</div></span><span class="hint-a">恢复</span></button>' +
+      '<span class="tx"><div class="t">配置保险箱 · 恢复配置快照</div><div class="s">' + impSub + '</div></span><span class="hint-a">恢复</span></button>' +
     (SET_VAULT.lastWarning ? '<div class="note warn">' + esc(SET_VAULT.lastWarning) + '</div>' : '') +
+    '<div class="btns" style="flex-wrap:wrap"><button type="button" class="btn sec press" data-set-vault="domains-export">单独导出自定义域名</button><button type="button" class="btn sec press" data-set-vault="domains-import">恢复自定义域名</button></div>' +
+    '<input id="set-vault-domains" type="file" accept=".json,application/json" hidden>' +
     '<input id="set-vault-file" type="file" accept=".json,application/json" hidden>';
 }
 
@@ -517,7 +521,7 @@ function renderSettingsPanel(anim1) {
   var scR = scRep(), scS = scR && scR.summary || {};
   var scW = scR ? (num(scS.fail) ? 'fail' : num(scS.warn) ? 'warn' : num(scS.ok) ? 'ok' : 'info') : '';
   groups.push(['诊断', sBtn([scW === 'fail' ? 'red' : scW === 'warn' ? 'orange' : 'green', 'check'], '自检报告', SC.running ? '正在自检…' : scR ? scAgo(scR.generated_at) + '生成 · ' + scSumTxt(scR.summary) : '一键检查限速能力、防火墙、热点、IPv6、时间等，约 20 秒', 'sc-open', scR ? '查看' : '一键自检') + sFold('logs', ['gray', 'doc'], '运行日志', 'service · hotspotd · dpid · iptables/tc 等',
-    '<div style="display:flex;gap:8px"><select class="selbox" id="log-file" style="flex:1">' + LOG_FILES.map(function (f) { return '<option' + (f === S.logFile ? ' selected' : '') + '>' + f + '</option>'; }).join('') + '</select><button class="btn sec press" data-act="log-refresh">' + ico('refresh') + '刷新</button><button class="btn sec press" data-act="log-copy">' + ico('copy') + '</button></div>' +
+    '<div style="display:flex;gap:8px"><select class="selbox" id="log-file" style="flex:1">' + LOG_FILES.map(function (f) { return '<option' + (f === S.logFile ? ' selected' : '') + '>' + f + '</option>'; }).join('') + '</select><button class="btn sec press" data-act="log-refresh">' + ico('refresh') + '刷新</button><button class="btn sec press" data-act="log-copy" aria-label="复制当前日志">' + ico('copy') + '</button></div>' +
     '<div class="logv" id="logv"><div class="t">展开后自动加载</div></div>')]);
   groups.push(['热点', sFold('hs', ['blue', 'wifi'], '开机自动开热点', '部分 ColorOS 机型可能限制自动开启',
       '<div class="grid2"><label class="field">SSID<span class="box"><input id="hs-ssid" maxlength="32" placeholder="留空 = 不改" value="' + esc(c.hotspot_ssid || '') + '" style="font-family:var(--font)"></span></label>' +
@@ -532,7 +536,7 @@ function renderSettingsPanel(anim1) {
       '<div class="note">仅在时段或充电状态切换时执行。时段外仍可手动开启，开机自启也遵守这些规则。</div>' +
       '<button class="btn pri press" data-act="sched-save">保存</button>') +
     sItem(['blue', 'wifi'], '热点接口', '当前热点使用的接口（实时）' + (lv.iface_method ? ' · 识别方式：' + esc(IFM_T[lv.iface_method] || lv.iface_method) : ''), val(hsUnknown ? '待确认' : esc(S.hotspot.iface || '—') + (hsIdle ? ' · 未开启' : ''))) + tetherNote(lv) +
-    sFold('iface', ['cyan', 'wifi'], '热点接口偏好', '默认自动识别；ColorOS 常见 wlan2', '<div style="display:flex;gap:8px">' + inp('iface-pref', c.hotspot_iface || 'auto', '', 'maxlength="15" placeholder="auto" style="font-family:var(--mono)"') + '<button class="btn pri press" data-act="iface-save">保存</button></div><div class="note">填 auto 让 HNC 自动识别；手动填接口名（如 wlan2 / ap0）用于识别不准的机型。</div>', val(esc(c.hotspot_iface || 'auto'))) +
+    sFold('iface', ['cyan', 'wifi'], '热点接口偏好', c.hotspot_iface_invalid ? '已保存的接口偏好当前无效，请核对 Wi-Fi 热点口或填 auto' : '默认自动识别，ColorOS 常见 wlan2', '<div style="display:flex;gap:8px">' + inp('iface-pref', c.hotspot_iface || 'auto', '', 'maxlength="15" placeholder="auto" style="font-family:var(--mono)"') + '<button class="btn pri press" data-act="iface-save">保存</button></div><div class="note">填 auto 自动识别，也可指定 Wi-Fi 热点口（如 wlan2、ap0）。USB、蓝牙、以太网和当前上游不参与整形。</div>', val(esc(c.hotspot_iface || 'auto'))) +
     sItem(['orange', 'rocket'], '硬件 offload', '热点转发路径采样', val(esc(guardView.label), guardView.warning ? 'warn' : '')) +
     sItem(['red', 'shield'], '网站封锁 · DNS 层', '封锁域名时同步拦截该设备的 DNS 查询', val({ available: '可用', unavailable: '内核不支持（只按 IP 拦）', unknown: '首次封锁时检测' }[c.conn_block_dns_layer] || '—', c.conn_block_dns_layer === 'unavailable' ? 'warn' : 'ok'))]);
   groups.push(['设备', rmacPolicyHtml(c) + mergeSettingsHtml()]);   // 随机 MAC 无感继承 + 防绕过护栏 + 合并建议
@@ -564,7 +568,7 @@ function renderSettingsPanel(anim1) {
   groups.push(['全局带宽整形', autorateFoldHtml(c) + sFold('gs', ['purple', 'layers'], '固定总带宽整形（静态上限）', '点「应用」更新静态上限并停用 5G 自适应',
     '<div class="grid2"><label class="field">下行上限' + inp('gs-down', rateToMbps(c.global_shaper_down), 'Mbps', 'type="number" min="0" max="10485.76" step="0.001"') + '</label><label class="field">上行上限' + inp('gs-up', rateToMbps(c.global_shaper_up), 'Mbps', 'type="number" min="0" max="10485.76" step="0.001"') + '</label></div>' +
     '<div class="note" id="gs-observation">' + esc(shaperObservationText(S.shaper)) + '</div>' +
-    '<div class="note">留空或 0 表示该方向不限。目标与规则状态不代表实测吞吐。' + (htbOk() ? esc(uploadCapability().detail) + '。' : '<b>内核不支持 HTB，无法启用</b>') + '</div><button class="btn pri press" data-act="gs-apply"' + (htbOk() ? '' : ' disabled') + '>应用</button>',
+    '<div class="note">留空或 0 表示该方向不限。多个独立 Wi-Fi 热点平分下行总额，上行共用总额。桥接热点只计一次。目标与规则状态不代表实测吞吐。' + (htbOk() ? esc(uploadCapability().detail) + '。' : '<b>内核不支持 HTB，无法启用</b>') + '</div><button class="btn pri press" data-act="gs-apply"' + (htbOk() ? '' : ' disabled') + '>应用</button>',
     toggle(gsOn, 'data-set="gs" aria-label="全局带宽整形"' + (gsOn || htbOk() ? '' : ' disabled'))) + aqmRowHtml(c) + qosCalibrationHtml(c)]);
   var fx = c.flywheel_exclude_user || [];
   groups.push(['飞轮排除名单', sFold('fw', ['cyan', 'shield'], '不参与规则学习的应用', 'VPN / 代理会代理别的应用流量，排除后不污染规则 · ' + fx.length + ' 个',
@@ -857,6 +861,12 @@ function resetSelfcheck() {
   clearInterval(SC.timer); clearInterval(SC.waitT);
   SC.timer = SC.waitT = SC.seenAt = 0;
   SC.running = SC.probing = false; S.sc = SC.capNotice = null;
+  var sh = $('#sheet');
+  REC.action = null;
+  if (sh && sh.dataset.kind === 'selfcheck') {
+    stopRecPolling();
+    REC.hint = '录制状态未知，等待重新连接。'; REC.confirmed = ''; REC.failures = 0;
+  }
   paintSc();
   // 断线使旧会话的诊断及排队中的回读全部失效。
   DPV_STATE.seq++;
@@ -868,12 +878,12 @@ function resetSelfcheck() {
   S.quickHealth = null;
   var entry = $('#p-settings [data-act="quick-health"]');
   if (entry && entry.parentNode) morphOuter(entry.parentNode, quickHealthSettingsCard());
-  var sh = $('#sheet');
   if (sh && sh.classList.contains('show') && sh.dataset.kind === 'quick-health') {
     renderQuickHealthSheet({ _err: '连接已断开，请重新连接后再体检' }, true);
   }
 }
 function loadSelfcheck() {
+  if (S.connected && !REC.timer && !REC.confirmed && $('#sheet').dataset.kind === 'selfcheck') syncRecPolling();
   if (SC.running) return Promise.resolve(S.sc);
   var run = SC.runId, accept = statusReader(null, { duringWrite: true });
   return api.getSafe('/api/selfcheck', null, null).then(function (r) {
@@ -912,7 +922,8 @@ function scBody() {
   } else if (SC.probing) h += '<div role="status" class="note">正在重新探测设备能力，已有报告仅供参考。</div>';
   var extraTools = '<div class="btns" style="margin-top:6px"><button class="btn sec press" data-act="compat-report" style="flex:1">' + ico('down') + '导出兼容性报告(脱敏)</button></div>' +
     '<div class="btns" style="margin-top:6px"><button class="btn sec press" data-act="rec-start" style="flex:2.2">' + ico('flask') + '录制握手流量 10 分钟</button><button class="btn sec press" data-act="rec-stop" style="flex:1">停止</button></div>' +
-    '<div id="rec-hint" style="margin-top:4px;font-size:12px;opacity:.7">录制内容包含连接设备访问的域名,只存本机、请勿随意分享。录完自动出现在「导出」列表。</div>';
+    '<div id="rec-hint" role="status" class="note">正在读取录制状态…</div>' +
+    '<div class="note">录制可能包含热点设备访问的域名。开启本机采集后，还会包含本机的握手记录。文件只存本机，请勿随意分享。</div>';
   if (!r) {
     if (!SC.running && S.sc && S.sc.invalid) return h + '<div class="note err">自检报告不完整，请重新自检</div>' + extraTools;
     return h + '<div class="note" style="text-align:center;margin:14px 0 10px">' + (SC.running ? '' : '还没有自检记录。自检会检查机型与系统、限速能力、防火墙、硬件加速、热点、IPv6、时间、进程和识别引擎，只读不改任何设置。') + '</div>' + extraTools;
@@ -940,10 +951,13 @@ function scBody() {
 function paintSc() {
   var b = $('#sc-body'); if (!b || $('#sheet').dataset.kind !== 'selfcheck') return;
   b.innerHTML = scBody(); bindCapActions(b); placeSegs(b);
+  if (REC.hint) $('#rec-hint', b).textContent = REC.hint;
 }
 function scSheet(probe) {
   sheet('<h3>自检报告</h3><div class="sub">检查系统与服务。限速效果请用设备流量和队列核验确认。</div><div id="sc-body">' + scBody() + '</div>', { tall: true, kind: 'selfcheck', onClose: function () { stopRecPolling(); if (S.page === 'settings') renderSettings(false); } });
   bindCapActions($('#sc-body'));
+  REC.hint = ''; REC.confirmed = ''; REC.failures = 0;
+  syncRecPolling();
   if (probe === true) scRun(true);
   else if (!SC.running) loadSelfcheck();
 }
@@ -1151,17 +1165,36 @@ function showModuleUpdate() {
     });
   };
   check.onclick = function () {
-    var id = ++generation;
+    var id = ++generation, session = S.dpiSession;
     touched = true; check.disabled = true;
     result.textContent = '正在检查…';
     api.get('/api/module_update', {channel: chosen}, {timeout: 12000, maxTime: 10}).then(function (r) {
       if (closed || id !== generation) return;
+      if (session !== S.dpiSession) throw Error('后端已切换，请重新检查');
+      // 回退后的旧后端可能没有随更新清单返回记录。补读同一连接的运行状态，
+      // 不沿用打开面板时的缓存。已读标记不影响固定版本是否可更新。
+      if (Object.prototype.hasOwnProperty.call(r, 'rollback') || !r.current_code) return r;
+      return api.get('/api/health', null, {timeout: 6000}).then(function (h) {
+        if (!h || String(h.version_code) !== String(r.current_code)) throw Error('运行版本已变化，请重新检查');
+        return Object.assign({}, r, {rollback:h.rollback});
+      });
+    }).then(function (r) {
+      if (closed || id !== generation) return;
+      if (session !== S.dpiSession) throw Error('后端已切换，请重新检查');
       var release = moduleUpdateBuild(r.version, r.version_code);
       if (r.channel !== chosen || !release.known || (chosen === 'stable' && release.preview) ||
           (typeof r.preview === 'boolean' && r.preview !== release.preview) ||
           (typeof r.prerelease === 'boolean' && r.prerelease !== release.preview)) throw Error('更新信息不完整或与通道不符');
       var current = moduleUpdateBuild(r.current || r.current_version, r.current_code);
       source.textContent = moduleUpdateCaption(current);
+      var rb = r.rollback;
+      if (rb && rb.rolled === true && rb.action === 'rolled_back' && rb.pinned === true &&
+          current.code && release.code !== current.code && String(rb.from) === String(release.code) &&
+          String(rb.to) === String(current.code)) {
+        result.textContent = release.version + ' 曾启动失败，已回退并固定运行 ' +
+          (current.known ? current.version : '版本码 ' + current.code) + '。请等待其它版本，重复安装此包不会解除固定。';
+        return;
+      }
       var delta = release.code - current.code;
       var msg = !current.code ? '通道版本' : delta > 0 ? '发现新版本' : delta < 0 ? '当前版本较新，通道版本' : '已是最新版本';
       result.textContent = msg + ' ' + release.version + (release.preview ? '（预发布）' : '（正式版）');
@@ -1242,56 +1275,108 @@ function compatExport(btn) {
   .then(function () { btn.disabled = false; });
 }
 
-/* v5.29 T4: 流量录制(DPI 回归): capture_record / capture_record_stop + 状态轮询 */
-// dpid 空闲时 10 秒才看一次请求文件: 点了开始后的 25 秒内「还没在录」算
-// 正在启动, 继续轮询(rc1 点完立刻查一次, 查到没在录就停轮询并显示「未在录制」)
-var REC = { timer: 0, pendingUntil: 0, busy: false };
-// 仅在自检弹层可见时刷新录制状态。退到后台只停前端轮询，不影响手机上的录制任务。
+/* 录制面板依据采集进程的回执显示状态。操作和关闭弹层会使在途的旧查询失效。 */
+var REC = { timer: 0, epoch: 0, busy: false, action: null, active: false, failures: 0, hint: '', confirmed: '' };
 function stopRecPolling() {
   clearInterval(REC.timer); REC.timer = 0;
+  REC.epoch = (REC.epoch || 0) + 1;
+  REC.busy = false; REC.active = false;
   document.removeEventListener('visibilitychange', syncRecPolling);
 }
 function syncRecPolling() {
   clearInterval(REC.timer); REC.timer = 0;
-  if (document.hidden) return;
   if (!document.getElementById('rec-hint')) { stopRecPolling(); return; }
+  document.addEventListener('visibilitychange', syncRecPolling);
+  if (document.hidden) {
+    if (REC.busy) { REC.epoch++; REC.busy = false; }
+    return;
+  }
   REC.timer = setInterval(recPoll, 5000);
   recPoll();
 }
 function recStart(btn) {
-  api.action('capture_record', { minutes: '10' }, { timeout: 12000 }).then(function () {
-    toast('已请求录制(最长 10 分钟)'); REC.pendingUntil = Date.now() + 25000;
-    document.addEventListener('visibilitychange', syncRecPolling);
+  if (!REC.active && !REC.action) recAction('capture_record', { minutes: '10' });
+}
+function recStop() {
+  if (!REC.action || REC.action.name !== 'capture_record_stop') recAction('capture_record_stop', {});
+}
+function recAction(name, params) {
+  var stop = name === 'capture_record_stop';
+  var epoch = REC.epoch = (REC.epoch || 0) + 1;
+  var pending = REC.action = { name: name };
+  REC.busy = false;
+  function finish() {
+    if (REC.action !== pending) return false;
+    REC.action = null;
+    if (epoch === REC.epoch) return true;
+    // 重开面板后只读当前状态，不在已关闭的窗口恢复监听或显示旧提示。
+    if (REC.timer) recPoll();
+    return false;
+  }
+  api.action(name, params, { timeout: 12000 }).then(function (reply) {
+    if (!finish()) return;
+    var st = reply && reply.detail && detailJSON(reply);
+    if (stop && st && st.cancelled === true && st.recording === false) {
+      REC.hint = '录制请求已取消。';
+      var hint = document.getElementById('rec-hint');
+      if (hint) hint.textContent = REC.hint;
+      stopRecPolling();
+      return;
+    }
+    REC.active = true;
+    toast(stop || (st && st.stopping) ? '正在确认停止和保存结果' : '已提交录制请求，等待采集进程确认');
     syncRecPolling();
-  }).catch(function (e) { toast(errText(e), 'err'); });
+  }).catch(function (e) {
+    if (!finish()) return;
+    toast(errText(e), 'err');
+    // 超时不能证明请求未送达，继续核对服务端状态。
+    syncRecPolling();
+  });
 }
 function recPoll() {
-  if (document.hidden || REC.busy) return;
+  if (document.hidden || REC.busy || REC.action) return;
   if (!document.getElementById('rec-hint') || (typeof hncControlBlocked === 'function' && hncControlBlocked())) {
     stopRecPolling(); return;
   }
   REC.busy = true;
-  api.getSafe('/api/health', null, {}).then(function (h) {
+  var epoch = REC.epoch;
+  api.getSafe('/api/health', null, null).then(function (h) {
+    if (epoch !== REC.epoch) return;
     REC.busy = false;
-    var r = h && h.capture_rec;
     var hint = document.getElementById('rec-hint');
-    if (!r || !r.recording) {
-      if (Date.now() < REC.pendingUntil) { if (hint) hint.textContent = '等待抓包进程开始录制…'; return; }
-      stopRecPolling();
-      if (hint) hint.textContent = '未在录制。录制内容包含连接设备访问的域名,只存本机、请勿随意分享。';
-      return;
+    if (!hint || S.page !== 'settings' || (typeof hncControlBlocked === 'function' && hncControlBlocked())) {
+      stopRecPolling(); return;
     }
-    REC.pendingUntil = 0;
-    var left = Math.max(0, Math.round((r.minutes * 60 - (Date.now() / 1000 - (r.started_at || 0))) / 60));
-    var mb = (r.bytes || 0) / 1048576;
-    if (hint) hint.textContent = '录制中 · 剩余约 ' + left + ' 分钟 · 已 ' + mb.toFixed(1) + ' MB(上限 20 MB)';
-    if (S.page !== 'settings') stopRecPolling();
+    if (document.hidden) return;
+    var r = h && h.capture_rec, text = '', done = false;
+    if (r && typeof r.recording === 'boolean') {
+      if (r.stopping === true || r.state === 'stopping') text = '正在停止录制，等待保存结果…';
+      else if (r.recording) {
+        var left = r.started_at && r.minutes ? Math.min(r.minutes, Math.max(0, Math.ceil(r.minutes - (Date.now() / 1000 - r.started_at) / 60))) : null;
+        text = '录制中' + (left === null ? '' : ' · 剩余约 ' + left + ' 分钟') + ' · 已 ' + ((r.bytes || 0) / 1048576).toFixed(1) + ' MB（上限 20 MB）';
+      } else if (r.state === 'waiting') text = '等待可用的热点或已授权的本机采集来源，可点停止取消。';
+      else if (r.requested === true || r.state === 'queued' || r.state === 'starting') text = '等待采集进程开始录制…';
+      else {
+        if (r.state === 'saved' && r.name) text = '录制已保存到「导出」 · ' + r.name;
+        else if (r.state === 'cancelled') text = '录制请求已取消。';
+        else if (r.state === 'rejected' || r.state === 'failed' || r.state === 'interrupted') text = r.error || '录制未完成，请检查采集设置和存储空间。';
+        else if (!r.state || r.state === 'idle') text = '未在录制。';
+        done = !!text;
+      }
+    }
+    if (text) {
+      REC.confirmed = new Date().toLocaleTimeString();
+      REC.active = !done;
+      REC.failures = 0;
+    } else {
+      REC.failures = Math.min((REC.failures || 0) + 1, 4);
+      text = '录制状态未知，正在重试' + (REC.confirmed ? ' · 上次确认 ' + REC.confirmed : '');
+    }
+    REC.hint = hint.textContent = text;
+    if (done) { stopRecPolling(); return; }
+    clearInterval(REC.timer);
+    REC.timer = setInterval(recPoll, Math.min(30000, 5000 * Math.pow(2, Math.max(0, REC.failures - 1))));
   });
-}
-function recStop() {
-  REC.pendingUntil = 0;
-  api.action('capture_record_stop', {}, { timeout: 12000 }).then(function () { toast('停止中,文件稍后出现在「导出」列表'); recPoll(); })
-    .catch(function (e) { toast(errText(e), 'err'); });
 }
 
 /* ═════════════════════ 限速队列核验面板 & 后台服务卡死自检（协程泄漏扫描） ═════════════════════
@@ -2904,7 +2989,7 @@ if (typeof window !== 'undefined') {
   };
 }
 
-/* ═══ 配置保险箱 · 导出全量快照与原子恢复 (/api/backup) ═══ */
+/* ═══ 配置保险箱 · 导出配置快照与原子恢复 (/api/backup) ═══ */
 var SET_VAULT_BOUND = false;
 function setVaultSyncMeta(sha, cnt, restored) {
   if (sha != null) SET_VAULT.lastSha = String(sha || '');
@@ -2916,69 +3001,99 @@ function setVaultSyncMeta(sha, cnt, restored) {
     if (restored != null) window.V6.vault.last_restored = SET_VAULT.lastRestored;
   }
 }
-function setVaultExport(btn) {
-  var p = api.get('/api/backup', null, { timeout: 10000 }).then(function (res) {
-    if (!res || typeof res !== 'object' || res.ok === false || !res.files) {
-      throw new Error((res && res.error) || '备份导出载荷无效');
+var vaultMaxBytes = 12 * 1024 * 1024; // 普通配置和清单 4 MiB，两个学习模型各 4 MiB。
+function setVaultName(version) {
+  return 'hnc-backup-' + String(version || HNC_UI_VER).replace(/[^a-zA-Z0-9._-]+/g, '-') + '-' + Date.now() + '.json';
+}
+function setVaultSaved(label, sha, cnt) {
+  setVaultSyncMeta(sha, cnt, null);
+  if (S.page === 'settings') renderSettings(false);
+  toast(label + ' · ' + cnt + ' 项 · SHA256 ' + sha.slice(0, 8) + '…');
+}
+// 管理器直接保存响应体，桥接只需返回同一份响应的头，避免再取一次配置。
+// 临时文件与成品同目录，传输失败不留下半份 JSON。
+function setVaultManagerSave(fn, refresh) {
+  var dst = '/sdcard/Download/' + fn;
+  return loadSecret(refresh).then(function (sec) {
+    if (typeof hncControlBlocked === 'function' && hncControlBlocked()) throw new Error('HNC 服务正在切换或已暂停');
+    var cmd = 'umask 077; mkdir -p /sdcard/Download && _f=' + sq('/sdcard/Download/.' + fn + '.tmp') +
+      ' && (set -C; : > "$_f") || exit 1\n' +
+      'trap \'rm -f "$_f"\' EXIT\n' +
+      "_rc=0; _headers=$(curl -q --noproxy '*' -g -fsS --connect-timeout 2 --max-time 15 -D - -w '\\n__HNC_HTTP__%{http_code}'" +
+      (sec ? ' -H ' + sq('X-HNC-Local-Admin: ' + sec) : '') +
+      ' -H ' + sq('Cache-Control: no-cache') + ' ' + sq(API_BASE + '/api/backup?download=1') +
+      ' -o "$_f") || _rc=$?\n' +
+      'printf \'%s\' "$_headers"; [ "$_rc" = 0 ] || exit "$_rc"\n' +
+      'case "$_headers" in *__HNC_HTTP__200) ;; *) exit 1 ;; esac\n' +
+      '[ -s "$_f" ] && [ ! -e ' + sq(dst) + ' ] && mv "$_f" ' + sq(dst);
+    return execRaw(cmd, 18000);
+  }).then(function (r) {
+    var headers = String(r.out || '');
+    if (r.code !== 0) {
+      if (!refresh && /__HNC_HTTP__401\s*$/.test(headers)) return setVaultManagerSave(fn, true);
+      throw new Error('无法写入手机下载目录');
     }
-    var verTag = String(res.module_version || HNC_UI_VER).replace(/[^a-zA-Z0-9._-]+/g, '-');
-    var tsTag = Math.floor(Date.now() / 1000);
-    var fn = 'hnc-backup-' + verTag + '-' + tsTag + '.json';
-    var raw = JSON.stringify(res, null, 2);
-    var sha = String(res.sha256 || '');
-    var cnt = num(res.file_count, Object.keys(res.files || {}).length);
-    setVaultSyncMeta(sha, cnt, null);
-    if (S.page === 'settings') renderSettings(false);
-    if (KSU && !window.__HNC_MOCK_META) {
-      var base = (typeof API_BASE === 'string' && API_BASE) ? API_BASE : 'http://127.0.0.1:8444';
-      var runSave = function (forceSec) {
-        return loadSecret(!!forceSec).then(function (sec) {
-          var authHdr = sec ? (' -H ' + sq('X-HNC-Local-Admin: ' + sec)) : '';
-          return shell('mkdir -p /sdcard/Download && curl -g -fsSL' + authHdr + ' -H ' + sq('Cache-Control: no-cache') + ' ' + sq(base + '/api/backup?download=1') + ' -o ' + sq('/sdcard/Download/' + fn) + ' && echo ok');
-        });
-      };
-      return runSave(false).catch(function () {
-        return runSave(true);
-      }).then(function () {
-        toast('配置快照已存到 /sdcard/Download/' + fn + (sha ? ' · SHA256 ' + sha.slice(0, 8) + '…' : ''));
-      }, function () {
-        sheet('<h3>配置保险箱快照</h3><div class="sub">' + esc(fn) + (sha ? ' · SHA256 ' + esc(sha.slice(0, 12)) + '…' : '') + '</div>' +
+    var sha = /^X-HNC-Backup-SHA256:[ \t]*([a-f0-9]{64})[ \t]*\r?$/im.exec(headers);
+    var cnt = /^X-HNC-Backup-Count:[ \t]*(\d+)[ \t]*\r?$/im.exec(headers);
+    if (!sha || !cnt) {
+      setVaultSyncMeta('', 0, null);
+      if (S.page === 'settings') renderSettings(false);
+      toast('已存到 ' + dst + '，未收到对应的快照摘要，请核对文件', 'warn');
+      return;
+    }
+    setVaultSaved('配置快照已存到 ' + dst, sha[1], Number(cnt[1]));
+  });
+}
+function setVaultExport(btn) {
+  var manager = KSU && !window.__HNC_MOCK_META;
+  function exportText() {
+    return api.get('/api/backup', null, { timeout: 18000, maxTime: 15, rawJSON: true }).then(function (raw) {
+      var res = setVaultParseBundle(raw).preview;
+      var fn = setVaultName(res.module_version), sha = res.sha256;
+      var cnt = num(res.file_count, Object.keys(res.files).length);
+      if (manager) {
+        sheet('<h3>配置保险箱快照</h3><div class="sub">未能存到下载目录，可复制以下快照。' + esc(fn) +
+          ' · SHA256 ' + esc(sha.slice(0, 12)) + '…</div>' +
           '<textarea class="textarea" readonly id="sv-exp-txt">' + esc(raw) + '</textarea>' +
           '<div class="btns" style="margin-top:12px"><button class="btn sec press" data-close>关闭</button><button class="btn pri press" id="sv-exp-copy">复制 JSON</button></div>', { tall: true });
         var cpBtn = $('#sv-exp-copy');
-        if (cpBtn) cpBtn.onclick = function () { copyText(raw).then(function (ok) { toast(ok ? '已复制整机备份 JSON' : '复制失败', ok ? 'ok' : 'err'); }); };
-      });
-    }
-    var downloaded = false;
-    try {
-      var blob = new Blob([raw], { type: 'application/json;charset=utf-8' });
-      var u = URL.createObjectURL(blob);
-      var a = document.createElement('a');
-      a.href = u;
-      a.download = fn;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      setTimeout(function () { URL.revokeObjectURL(u); }, 3000);
-      downloaded = true;
-    } catch (_) {}
-    if (downloaded) {
-      toast('配置快照已导出 · ' + fn + (sha ? ' · SHA256 ' + sha.slice(0, 8) + '…' : ''));
-    } else {
-      copyText(raw).then(function (ok) {
-        toast(ok ? '已复制备份快照到剪贴板 · ' + cnt + ' 项配置' : '浏览器不支持直接下载，请检查权限', ok ? 'ok' : 'warn');
-      });
-    }
-  }).catch(function (e) {
+        if (cpBtn) cpBtn.onclick = function () {
+          copyText(raw).then(function (ok) {
+            if (ok) setVaultSaved('已复制整机备份 JSON', sha, cnt);
+            else toast('复制失败', 'err');
+          });
+        };
+        return;
+      }
+      try {
+        var blob = new Blob([raw], { type: 'application/json;charset=utf-8' });
+        var u = URL.createObjectURL(blob);
+        var a = document.createElement('a');
+        a.href = u;
+        a.download = fn;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(function () { URL.revokeObjectURL(u); }, 3000);
+      } catch (_) {
+        return copyText(raw).then(function (ok) {
+          if (ok) setVaultSaved('已复制备份快照到剪贴板', sha, cnt);
+          else toast('浏览器不支持直接下载，请检查权限', 'warn');
+        });
+      }
+      setVaultSaved('配置快照已导出 · ' + fn, sha, cnt);
+    });
+  }
+  var p = (manager ? setVaultManagerSave(setVaultName(), false).catch(exportText) : exportText()).catch(function (e) {
     toast('导出配置快照失败：' + errText(e), 'err');
   });
   return btn ? busyWhile(btn, p) : p;
 }
 function setVaultParseBundle(txt) {
-  var s = String(txt || '').trim();
-  if (!s) throw new Error('请先选择备份 JSON 文件或粘贴快照内容');
-  if (s.length > 4 * 1024 * 1024 || (typeof Blob !== 'undefined' && new Blob([s]).size > 4 * 1024 * 1024)) {
-    throw new Error('备份文件超过 4 MiB 上限');
+  var s = String(txt || '');
+  if (!s.trim()) throw new Error('请先选择备份 JSON 文件或粘贴快照内容');
+  if (s.length > vaultMaxBytes || (typeof Blob !== 'undefined' && new Blob([s]).size > vaultMaxBytes)) {
+    throw new Error('备份文件超过 12 MiB 上限');
   }
   var parsed;
   try { parsed = JSON.parse(s); } catch (e) { throw new Error('备份 JSON 语法错误：' + e.message); }
@@ -2988,7 +3103,8 @@ function setVaultParseBundle(txt) {
   if (!parsed.sha256 || typeof parsed.sha256 !== 'string') {
     throw new Error('备份快照缺少 SHA256 完整性摘要');
   }
-  return parsed;
+  // JSON.parse 会改变小数尾零及超出安全整数范围的值。仅用解析结果预览，确认后原文回传。
+  return { raw: s, preview: parsed };
 }
 function backupWarnings(res) {
   var notes = [];
@@ -3011,21 +3127,23 @@ function setVaultRefresh() {
     return results.indexOf(false) < 0 && !S.cfgError && !S.alertCfgError;
   });
 }
-function setVaultConfirmAndRestore(parsed, srcLabel) {
+function setVaultConfirmAndRestore(bundle, srcLabel) {
+  var parsed = bundle.preview;
   var cnt = num(parsed.file_count, Object.keys(parsed.files || {}).length);
   var sha = String(parsed.sha256 || '');
   var ver = String(parsed.module_version || '未知版本');
   return confirmSheet(
-    '原子恢复整机配置？',
+    '恢复配置快照？',
     '即将校验并恢复备份快照' + (srcLabel ? '（<b>' + esc(srcLabel) + '</b>）' : '') + '：<br>' +
     '· 来源版本：<b>' + esc(ver) + '</b> · 共 <b>' + cnt + '</b> 项配置<br>' +
     '· SHA256：<span class="mono">' + esc(sha.slice(0, 16)) + '…</span><br><br>' +
+    '本次不恢复自定义域名（含发现页确认项）或已导入规则包，请单独迁移。<br>' +
     '后端将在完整校验单文件与总表 SHA256 及业务护栏后原子替换配置（当前远程登录会话与热点密码不会被清空）。',
     '校验并恢复',
     { safe: false }
   ).then(function (ok) {
     if (!ok) return false;
-    return api.post('/api/backup', parsed).then(function (res) {
+    return api.post('/api/backup', bundle.raw).then(function (res) {
       if (!res || res.ok !== true || !Number.isInteger(res.restored_count) || res.restored_count < 0) {
         throw new Error(res && res.error || '未收到完整的恢复结果，请核对配置');
       }
@@ -3058,7 +3176,7 @@ function setVaultConfirmAndRestore(parsed, srcLabel) {
 function setVaultOpenImportSheet() {
   sheet(
     '<h3>恢复整机配置</h3>' +
-    '<div class="sub">选择之前导出的 <code>hnc-backup-*.json</code> 快照文件，或直接将备份 JSON 粘贴到下方。恢复前会自动校验 SHA256 完整性。</div>' +
+    '<div class="sub">自定义域名（含发现页确认项）和已导入的规则包需单独迁移。选择之前导出的 <code>hnc-backup-*.json</code> 快照文件，或直接将备份 JSON 粘贴到下方。恢复前会自动校验 SHA256 完整性。</div>' +
     '<button type="button" class="btn sec wide press" id="sv-pick-btn" style="margin-bottom:10px">' + ico('doc') + '选择本地备份 JSON 文件</button>' +
     '<textarea class="textarea" id="sv-paste-txt" rows="6" placeholder="或直接在此粘贴整机备份 JSON 内容…"></textarea>' +
     '<div class="btns" style="margin-top:12px"><button type="button" class="btn sec press" data-close>取消</button><button type="button" class="btn pri press" id="sv-apply-btn">校验并恢复</button></div>',
@@ -3081,6 +3199,37 @@ function setVaultOpenImportSheet() {
     };
   }
 }
+var domainImportID = 0;
+function setVaultImportDomains(file) {
+  var id = ++domainImportID, session = S.dpiSession, page = S.page;
+  function current() { return id === domainImportID && session === S.dpiSession && page === S.page; }
+  if (file.size > 1048576) { toast('自定义规则文件超过 1 MiB', 'err'); return; }
+  var reader = new FileReader();
+  reader.onerror = function () { if (current()) toast('无法读取自定义域名文件', 'err'); };
+  reader.onload = function () {
+    if (!current()) return;
+    var raw = String(reader.result || ''), doc;
+    try { doc = JSON.parse(raw); } catch (_) { toast('自定义规则文件格式无效', 'err'); return; }
+    if (!doc || !Array.isArray(doc.rules) || !doc.rules.length) { toast('文件中没有自定义域名规则', 'warn'); return; }
+    // HTTP 首次从设置页导入时分析页可能尚未装载。与切页共用同一次加载及重试。
+    var stats = reportAssets.find(function (item) { return item.name === 'stats'; });
+    var ready = stats ? loadReportAsset(stats) : Promise.resolve();
+    ready.then(function () {
+      if (!current()) return;
+      if (typeof findInvalidOrSharedRuleDomain !== 'function') throw new Error('域名校验资源不完整，请刷新页面后重试');
+      var invalid = findInvalidOrSharedRuleDomain(doc.rules);
+      if (invalid) { toast(invalid.host + ' · ' + invalid.reason, 'err'); return; }
+      return confirmSheet('恢复自定义域名？', '用文件中的 ' + doc.rules.length + ' 条规则替换当前自定义域名规则，包括发现页确认项。内置规则与分享包不变。', '替换并请求重载');
+    }).then(function (ok) {
+      if (!ok || !current()) return;
+      return api.post('/api/dpi_rules', { rules: raw, merge: false }, { timeout: 30000, maxTime: 28 }).then(function (res) {
+        if (!res || res.ok !== true) throw new Error('没有收到自定义域名保存回执');
+        toast('自定义域名已保存，实际重载待确认');
+      });
+    }).catch(function (e) { if (current()) toast(errText(e), 'err'); });
+  };
+  reader.readAsText(file);
+}
 function setVaultBindGlobalDelegate() {
   if (SET_VAULT_BOUND || typeof document === 'undefined') return;
   SET_VAULT_BOUND = true;
@@ -3091,14 +3240,28 @@ function setVaultBindGlobalDelegate() {
     var act = t.getAttribute('data-set-vault');
     if (act === 'export') setVaultExport(t);
     else if (act === 'import') setVaultOpenImportSheet();
+    else if (act === 'domains-export') downloadRuleFile(t, 'custom');
+    else if (act === 'domains-import') {
+      var input = $('#set-vault-domains');
+      if (!input) {
+        input = document.createElement('input'); input.type = 'file'; input.id = 'set-vault-domains';
+        input.accept = '.json,application/json'; input.hidden = true; document.body.appendChild(input);
+      }
+      input.value = ''; input.click();
+    }
   });
   document.addEventListener('change', function (ev) {
     var fi = ev.target;
+    if (fi && fi.id === 'set-vault-domains') {
+      if (fi.files && fi.files[0]) setVaultImportDomains(fi.files[0]);
+      fi.value = '';
+      return;
+    }
     if (!fi || (fi.id !== 'set-vault-file' && fi.id !== 'v6-backup-file')) return;
     var file = fi.files && fi.files[0];
     if (!file) return;
-    if (file.size > 4 * 1024 * 1024) {
-      toast('备份文件超过 4 MiB 上限', 'err');
+    if (file.size > vaultMaxBytes) {
+      toast('备份文件超过 12 MiB 上限', 'err');
       fi.value = '';
       return;
     }
@@ -3120,12 +3283,714 @@ function setVaultBindGlobalDelegate() {
 }
 setVaultBindGlobalDelegate();
 
+// 仅由设置页和其快捷面板生成的控件调用。取消或重复装载在文件入口统一处理。
+// 只有当前接口确实使用根 HTB 的配置回读才允许校准。旧能力探测和浏览器偏好均不能代替它。
+function qosConfigKey(c) {
+  if (!c || c.qos_fallback !== true || (c.tc_qos_mode !== 'compat' && c.tc_qos_mode !== 'precise') ||
+      !Number.isInteger(c.tc_qos_scale) || c.tc_qos_scale < 50 || c.tc_qos_scale > 120 ||
+      typeof c.tc_qos_scale_explicit !== 'boolean') return '';
+  return [c.tc_qos_mode, c.tc_qos_scale, c.tc_qos_scale_explicit].join(':');
+}
+function setQos(kind, v, el) {
+  if (qosSaving) return;
+  var group = el.closest('[data-qos-current]'), mode = kind === 'mode';
+  if (!group || (mode ? !/^(compat|precise)$/.test(v) : kind !== 'scale' || !/^(100|85|75)$/.test(v))) return;
+  if (api.repairBusy || api.syncBusy || api.writeInFlight || api.queuedActions) {
+    toast('正在处理其他设置，本次未提交', 'warn'); return;
+  }
+  var before = group.getAttribute('data-qos-current'), gen = api.writeGen, submitted = false, result, failed;
+  var pending = function (on) { qosSaving = on; $$('.seg', group).forEach(function (s) { pend(s, on); }); };
+  pending(true);
+  $('[role="status"]', group).textContent = '正在核对下行校准…';
+  var task = loadConfig().then(function (c) {
+    if (!c || before !== qosConfigKey(c) || gen !== api.writeGen || !el.isConnected ||
+        !backgroundReadsAllowed() || S.page !== 'settings') {
+      toast('校准配置或页面状态已变化，请核对后再设置', 'warn'); return;
+    }
+    submitted = true;
+    // 只写本次选择的字段。将默认比例一并提交会把它错误地固定为手动比例。
+    return api.action('qos_set', mode ? { mode: v } : { scale: v })
+      .then(function (r) { result = r; }, function (e) { failed = e; })
+      .then(function () { return readAfterSettingChange(loadConfig); })
+      .then(function (now) {
+        if (!qosConfigKey(now)) { toast('下行校准状态未确认，请重新读取', 'warn'); return; }
+        var r = result || (failed && failed.body) || {}, steps = r.steps || {};
+        if (steps.config === 'failed') { toast('下行校准保存失败，请检查存储后重试', 'err'); return; }
+        var same = mode ? now.tc_qos_mode === v && now.tc_qos_scale_explicit === c.tc_qos_scale_explicit &&
+          (!c.tc_qos_scale_explicit || now.tc_qos_scale === c.tc_qos_scale) :
+          now.tc_qos_scale_explicit && now.tc_qos_scale === +v && now.tc_qos_mode === c.tc_qos_mode;
+        if (!same && (!failed || steps.config === 'verified')) {
+          toast('下行校准回读与请求不一致，请核对设置', 'warn'); return;
+        }
+        if (steps.config === 'verified' && steps.cache === 'failed') {
+          toast('下行校准已保存，兼容缓存更新失败，请核对配置', 'warn'); return;
+        }
+        if (failed || !result || (r.status && !/^(saved|applied|verified|pending_sync)$/.test(r.status)) ||
+            (r.status === 'pending_sync' && steps.config !== 'verified')) {
+          toast('下行校准提交未确认，已重新读取配置' + (failed ? ' · ' + errText(failed) : ''), 'warn'); return;
+        }
+        toast(mode ? '已保存' + (v === 'precise' ? '精确' : '兼容') + '档 · 下次应用设备限速或全局整形时生效' :
+          '下行校准已保存为 ' + now.tc_qos_scale + '% · 下次应用设备限速时生效', 'ok');
+      });
+  });
+  return task.catch(function () {
+    toast(submitted ? '下行校准回读失败，请重新读取' : '配置读取失败，本次未提交', 'warn');
+  }).then(function () { pending(false); if (S.page === 'settings') renderSettings(false); });
+}
+/* 默认队列是下次设限的偏好。探测结果不代表当前设备已挂载的叶子。 */
+function aqmModeText(mode) { return mode === 'on' ? '开' : mode === 'off' ? '关' : mode === 'auto' ? '自动' : '未确认'; }
+function setLeafAqm(v, el) {
+  if (aqmSaving) return;
+  aqmSaving = true;
+  pend(el, true);
+  var failed;
+  return api.action('tc_leaf_aqm_set', { mode: v }).catch(function (e) { failed = e; })
+    .then(function () { return readAfterSettingChange(loadConfig); })
+    .then(function (c) {
+      if (!c) { toast('默认队列配置未确认，请重新读取', 'warn'); return; }
+      if (failed) { toast('默认队列提交未确认，已重新读取配置 · ' + errText(failed), 'warn'); return; }
+      if (c.tc_leaf_aqm !== v) { toast('默认队列回读与请求不一致，请核对设置', 'warn'); return; }
+      if (c.tc_leaf_aqm_override && c.tc_leaf_aqm_override !== v) {
+        toast('默认队列已保存，运行时覆盖仍为' + aqmModeText(c.tc_leaf_aqm_override), 'warn'); return;
+      }
+      toast('默认队列已保存为' + aqmModeText(v) + ' · 下次应用设备限速时生效', 'ok');
+    }).catch(function () { toast('默认队列回读失败，请重新读取', 'warn'); })
+    .then(function () { aqmSaving = false; pend(el, false); if (S.page === 'settings') renderSettings(false); });
+}
+
+function rmacPolicyValue(c) {
+  var p = c && c.rmac_policy;
+  if (!p || c.rmac_policy_available === false || typeof p.auto_inherit !== 'boolean' ||
+      !Number.isInteger(p.auto_inherit_score) || p.auto_inherit_score < 65 || p.auto_inherit_score > 100 ||
+      !Number.isInteger(p.ephemeral_gc_minutes) || p.ephemeral_gc_minutes < 5 || p.ephemeral_gc_minutes > 1440) return null;
+  return p;
+}
+function isolationConfig(c) {
+  if (!c || c.client_isolation_available === false || c.client_isolation_status === 'unavailable') return null;
+  var saved = c.client_isolation_enabled, mirror = c.rmac_policy && c.rmac_policy.client_isolation;
+  if (typeof saved === 'boolean' && typeof mirror === 'boolean' && saved !== mirror) return null;
+  if (typeof saved === 'boolean') return saved;
+  return c.client_isolation_available == null && typeof mirror === 'boolean' ? mirror : null;
+}
+function isolationRow(c, editable) {
+  var state = isolationConfig(c), label = '热点客户端互访隔离';
+  if (state === null) return sBtn(['orange', 'isolate'], label, '隔离配置不可读或不一致', 'cfg-retry', '重读');
+  var note = { verified: '上次规则已核验', pending: '防火墙待同步', partial: '防火墙仅部分生效',
+    failed: '防火墙同步失败' }[c.client_isolation_status] || '防火墙未核验';
+  var desc = '热点内设备之间的转发规则 · ' + note;
+  if (!editable) desc += '。请先恢复随机 MAC 策略';
+  return sItem(['indigo', 'isolate'], label, desc, editable ?
+    toggle(state, 'data-set="client-iso" aria-label="热点客户端互访隔离"') :
+    val(state ? '配置开启' : '配置关闭', 'warn'));
+}
+// 继承策略与隔离开关共享持久化，互斥直到读回。只提交发生变化的值。
+var rmacSaving = false;
+function saveRMACChange(el, isolate) {
+  var iso = typeof isolate === 'boolean', rp = rmacPolicyValue(S.cfg);
+  var before = isolationConfig(S.cfg);
+  if (iso) el.setAttribute('aria-checked', before === null ? 'mixed' : String(before));
+  if (rmacSaving || api.syncBusy || api.repairBusy || api.writeInFlight || api.queuedActions) {
+    toast('其他设置正在执行，本次未提交', 'warn'); return Promise.resolve(false);
+  }
+  if (S.cfgError || !rp || iso && before === null) { toast('配置不可读，请重新核对', 'warn'); return Promise.resolve(false); }
+  var auto = $('#rmac-auto'), score = $('#rmac-score'), minutes = $('#rmac-gc');
+  var draft = S.rmacAutoDraft, values = {}, baseline = {};
+  var scoreDraft = score && score.value, timeDraft = minutes && minutes.value;
+  if (iso) values.enabled = isolate;
+  else {
+    var n = fieldNumber(score), m = fieldNumber(minutes);
+    if (!auto || !Number.isInteger(n) || n < 65 || n > 100 || !Number.isInteger(m) || m < 5 || m > 1440) {
+      toast('匹配阈值应为 65–100，回收时间为 5–1440 分钟，均填整数', 'warn'); return Promise.resolve(false);
+    }
+    baseline = { auto_inherit: draft ? draft.base : rp.auto_inherit,
+      auto_inherit_score: Number(score.defaultValue), ephemeral_gc_minutes: Number(minutes.defaultValue) };
+    if (draft && draft.value !== draft.base) values.auto_inherit = draft.value;
+    if (n !== baseline.auto_inherit_score) values.auto_inherit_score = n;
+    if (m !== baseline.ephemeral_gc_minutes) values.ephemeral_gc_minutes = m;
+  }
+  var keys = Object.keys(values), gen = api.writeGen, posted = false, result, failure;
+  if (!keys.length) { toast('没有需要保存的修改', 'warn'); return Promise.resolve(false); }
+  var sync = function (current, accepted) {
+    if (iso || !current) return;
+    if ('auto_inherit_score' in values) syncNumberDraft(score, scoreDraft, current.auto_inherit_score, accepted);
+    if ('ephemeral_gc_minutes' in values) syncNumberDraft(minutes, timeDraft, current.ephemeral_gc_minutes, accepted);
+    if (auto && auto.isConnected) {
+      var latest = auto.getAttribute('aria-checked') === 'true';
+      if (draft || draft !== S.rmacAutoDraft) S.rmacAutoDraft = latest !== current.auto_inherit ? { value: latest, base: current.auto_inherit } : null;
+    }
+  };
+  rmacSaving = true;
+  var task = loadConfig().then(function (snap) {
+    var live = rmacPolicyValue(snap);
+    if (!live || gen !== api.writeGen || api.writeInFlight || S.page !== 'settings' || !backgroundReadsAllowed() ||
+        !el.isConnected || !iso && (score.value !== scoreDraft || minutes.value !== timeDraft || draft !== S.rmacAutoDraft)) {
+      toast('页面、输入或配置状态已变化，本次未提交', 'warn'); return false;
+    }
+    if (iso ? isolationConfig(snap) !== before : keys.some(function (k) { return live[k] !== baseline[k]; })) {
+      sync(live, false);
+      toast('配置已变化，已重读，本次未覆盖', 'warn'); return false;
+    }
+    posted = true;
+    return api.action(iso ? 'client_isolation_set' : 'rmac_policy_set', values)
+      .then(function (r) { result = r; }, function (e) { failure = e; })
+      .then(function () { return readAfterSettingChange(loadConfig); }).then(function (c) {
+        if (!c) { S.cfgError = '其他配置正在修改，请重新读取'; toast('提交后读回未确认，请重新读取配置', 'warn'); return false; }
+        var current = rmacPolicyValue(c);
+        if (iso) {
+          var checked = isolationConfig(c);
+          var f = filterFeedback('客户端隔离', result, failure, checked === null ? null : checked === isolate);
+          if (f.tone === 'ok' && (!current || c.client_isolation_status !== 'verified')) {
+            f.text = '客户端隔离已保存，当前规则待重新核验'; f.tone = 'warn';
+          }
+          toast(f.text, f.tone);
+          return f.tone === 'ok';
+        }
+        var same = current && keys.every(function (k) { return current[k] === values[k]; });
+        sync(current, same);
+        var ack = result || failure && failure.body || {}, steps = ack.steps || {};
+        if (failure) {
+          if (steps.config === 'failed') toast('随机 MAC 策略未保存 · ' + errText(failure), 'err');
+          else toast('随机 MAC 策略回执未确认，已重读配置 · ' + errText(failure), 'warn');
+        } else if (!same) toast('随机 MAC 策略回读不一致，请核对当前值', 'warn');
+        else if (ack.status === 'verified' && steps.config === 'verified') toast('随机 MAC 策略配置已核验，迁移结果请查看设备列表', 'ok');
+        else toast('随机 MAC 策略已读回，保存回执未核验', 'warn');
+        return Promise.all([loadMacMerge(), loadDevices().catch(function () { return null; })]).then(function () { return !!same; });
+      });
+  }).catch(function (e) {
+    toast((posted ? '提交后状态未确认，请重读配置' : '配置读取失败，未提交') + ' · ' + errText(e), 'warn');
+    return false;
+  });
+  return busyWhile(el, task).then(function (ok) {
+    rmacSaving = false;
+    if (S.page === 'settings') renderSettings(false);
+    return ok;
+  });
+}
+
+// 后端以 int64(GB * 2^30) 落盘。选取能还原同一字节数的最短小数，保留旧配置的精度。
+function alertQuotaGB(bytes) {
+  if (!bytes) return '10';
+  var unit = 1073741824, exact = bytes / unit;
+  for (var scale = 1; scale <= 1e9; scale *= 10) {
+    var candidate = Math.ceil(exact * scale) / scale;
+    if (Math.floor(candidate * unit) === bytes) return String(candidate);
+  }
+  return String(exact);
+}
+function alertParams(kind, on, toggleOnly) {
+  var p = { section: { aq: 'monthly_quota', aa: 'anomaly_traffic', ud: 'unknown_device' }[kind], enabled: String(on) };
+  var current = S.alertCfg && S.alertCfg[p.section];
+  if (S.alertCfgError || !current) throw Error('请先重新读取告警设置');
+  // 开关不提交阈值或未保存的草稿。仅初次启用且未设置配额时须一起提供限额。
+  if (toggleOnly && !(on && kind === 'aq' && !current.limit_bytes)) return p;
+  var number = function (id) {
+    var el = $('#' + id);
+    return el && el.value.trim() ? fieldNumber(el) : NaN;
+  };
+  var integer = function (n, min, max) { return n >= min && n <= max && Math.floor(n) === n; };
+  if (kind === 'aq') {
+    var limit = number('aq-gb'), warn = number('aq-pct');
+    if (!(limit >= 0.01 && limit <= 10240)) throw Error('月度配额应为 0.01 到 10240 GB');
+    if (!integer(warn, 1, 99)) throw Error('预警百分比应为 1 到 99 的整数');
+    p.limit_gb = String(limit); p.warn_pct = String(warn);
+  } else if (kind === 'aa') {
+    var ratio = number('aa-ratio'), mb = number('aa-mb');
+    if (!(ratio > 0 && ratio <= 1000)) throw Error('异常流量倍数应大于 0，且不超过 1000');
+    if (!integer(mb, 0, 8796093022207)) throw Error('最低流量应为非负整数 MB，且不超过 8796093022207');
+    p.ratio = String(ratio); p.min_mb = String(mb);
+  } else {
+    var start = number('ud-qs'), end = number('ud-qe'), sec = number('ud-iv') * 60;
+    if (!integer(start, 0, 23) || !integer(end, 0, 23)) throw Error('免打扰时间应为 0 到 23 的整点');
+    if (!integer(Math.round(sec), 1, 9007199254740991) || Math.abs(sec - Math.round(sec)) > 1e-7) throw Error('提醒间隔应为整秒，且至少 1 秒');
+    p.quiet_start = String(start); p.quiet_end = String(end); p.min_interval_sec = String(Math.round(sec));
+  }
+  return p;
+}
+function alertValuesConfirmed(c, p) {
+  var v = c[p.section];
+  if (p.limit_gb != null) return v.limit_bytes === Math.floor(Number(p.limit_gb) * 1073741824) && v.warn_at_pct === Number(p.warn_pct);
+  if (p.ratio != null) return v.ratio_threshold === Number(p.ratio) && v.min_bytes === Number(p.min_mb) * 1048576;
+  if (p.quiet_start != null) return v.quiet_hour_start === Number(p.quiet_start) && v.quiet_hour_end === Number(p.quiet_end) && v.min_interval_sec === Number(p.min_interval_sec);
+  return true;
+}
+function saveAlertSetting(el, kind, on) {
+  var p, toggleOnly = el.hasAttribute('aria-checked');
+  try { p = alertParams(kind, on, toggleOnly); } catch (e) {
+    if (toggleOnly) el.setAttribute('aria-checked', String(!on));
+    toast(errText(e), 'err');
+    return;
+  }
+  return saveSetting(el, 'alert_config_set', p, { aq: '月度配额', aa: '异常检测', ud: '新设备提醒' }[kind]);
+}
+
+var webAccessModes = { all: '全部', allowlist: '白名单', local_only: '仅本机' };
+function webAccessKnown(a) {
+  return !!a && Object.prototype.hasOwnProperty.call(webAccessModes, a.mode) && Array.isArray(a.macs);
+}
+// 仅用于比较回读值。有效性和自锁校验由后端执行，原始输入不在浏览器里改写为其他地址。
+function webAccessEntries(entries) {
+  var seen = Object.create(null);
+  entries.forEach(function (item) {
+    var key = String(item).toLowerCase().trim().replace(/-/g, ':');
+    if (!key) return;
+    if (/^[a-f0-9:.]+$/.test(key) && key.indexOf(':') !== -1 && !/^(?:[0-9a-f]{2}:){5}[0-9a-f]{2}$/.test(key)) {
+      try {
+        key = new URL('http://[' + key + ']/').hostname.slice(1, -1);
+        var m = /^::ffff:([a-f0-9]+):([a-f0-9]+)$/.exec(key);
+        if (m) {
+          var hi = parseInt(m[1], 16), lo = parseInt(m[2], 16);
+          key = [hi >> 8, hi & 255, lo >> 8, lo & 255].join('.');
+        }
+      } catch (_) {} // 较旧 WebView 不支持 URL 时仅按文本比较。
+    }
+    seen[key] = true;
+  });
+  return Object.keys(seen).sort().join(',');
+}
+function saveWebUIAccess(btn) {
+  if (api.repairBusy || api.syncBusy) { toast(errText(repairConflict()), 'warn'); return; }
+  if (webAccessBusy) { toast('访问控制正在提交', 'warn'); return; }
+  var a = S.cfg && S.cfg.webui_access, input = $('#webacc-macs');
+  if (S.cfgError || !webAccessKnown(a) || !input) { toast('请重新读取访问配置', 'warn'); return; }
+  var rebuild = a.config_valid === false;
+  if (rebuild && !IS_LOCAL) { toast('请在本机重建名单', 'warn'); return; }
+  var draft = S.webaccMode, mode = draft || (rebuild ? 'local_only' : a.mode), raw = input.value;
+  var entries = raw.split(/[\s,，;；]+/).filter(Boolean), params = { mode: mode, macs: entries.join(',') };
+  var submit = function () {
+    if (api.repairBusy || api.syncBusy) { toast(errText(repairConflict()), 'warn'); return; }
+    if (webAccessBusy || S.cfgError || S.webaccMode !== draft || input.value !== raw ||
+        $('#webacc-macs') !== input || !webAccessKnown(S.cfg.webui_access) || rebuild !== (S.cfg.webui_access.config_valid === false)) {
+      toast('访问配置已有变化，请重新核对', 'warn'); return;
+    }
+    webAccessBusy = true;
+    var result, error, observed;
+    // webui_guard.sh 最多运行 30 秒。断线后只回读，不重放写入。
+    var task = api.action('webui_access_set', params)
+      .then(function (r) { result = r; }, function (e) { error = e; })
+      .then(function () { return readAfterSettingChange(loadConfig); })
+      .then(function (c) { if (c) observed = c.webui_access; else S.cfgError = '其他设置正在变更'; }, function (e) { S.cfgError = errText(e); });
+    return busyWhile(btn, task).then(function () {
+      webAccessBusy = false;
+      var steps = result && result.steps || {}, code = error && error.body && error.body.error;
+      var known = webAccessKnown(observed) && observed.config_valid !== false;
+      var same = known && observed.mode === mode && webAccessEntries(observed.macs) === webAccessEntries(entries);
+      var msg, tone = 'warn';
+      if (error && error.status === 409 && code === 'self_lockout') {
+        msg = '这样设置会把当前设备锁在外面，请将它加入名单或在本机修改'; tone = 'err';
+      } else if (error && error.status === 409 && code === 'repair_busy') {
+        msg = '限速修复进行中，访问设置未提交';
+      } else if (error) {
+        msg = '访问设置提交未确认 · ' + errText(error);
+      } else if (known && !same) {
+        msg = '访问配置回读与请求不一致，请核对模式和名单';
+      } else if (steps.http === 'verified' && (steps.firewall === 'failed' || steps.firewall === 'partial')) {
+        msg = result.detail || ('HTTP 已核验，防火墙' + (steps.firewall === 'partial' ? '仅部分生效' : '未完整核验'));
+      } else if (same && result.status === 'verified' && steps.http === 'verified' && steps.firewall === 'verified') {
+        msg = '访问控制 · ' + webAccessModes[mode] + ' · HTTP 与防火墙已核验'; tone = 'ok';
+      } else {
+        msg = same ? '访问配置已读回，防火墙未核验' : '访问设置已提交';
+      }
+      if (!known) msg += ' · 当前状态未确认，请重新读取';
+      else if (error) msg += ' · 回读模式为' + webAccessModes[observed.mode];
+      if (same && !error && input.value === raw) clearDirtyInputs(input);
+      if ((same || !known) && S.webaccMode === draft) S.webaccMode = null;
+      S.webaccNotice = tone === 'ok' ? '' : msg;
+      if (S.page === 'settings') renderSettings(false);
+      toast(msg, tone);
+    });
+  };
+  if (!rebuild) return submit();
+  return confirmSheet('确认重建 WebUI 白名单？', '原访问配置不可读。将使用当前输入重建名单并切换为「' +
+    webAccessModes[mode] + '」。原有条目会被覆盖。', '重建名单').then(function (ok) { if (ok) return submit(); });
+}
+// 开关写入回执与配置回读是独立结果。网络故障可能发生在落盘之后，禁止重放写入或直接回拨开关。
+function saveSetting(el, action, params, label) {
+  if (api.repairBusy || api.syncBusy) {
+    if (el.hasAttribute('aria-checked')) el.setAttribute('aria-checked', String(el.getAttribute('aria-checked') !== 'true'));
+    toast(errText(repairConflict()), 'warn');
+    return;
+  }
+  var alerts = action === 'alert_config_set', load = alerts ? loadAlertConfig : loadConfig;
+  var wanted = (action === 'hotspot_save' ? params.autostart : params.enabled) === 'true';
+  var error, result, observed, readError, sameValues = true;
+  var task = api.action(action, params).then(function (r) { result = r; }, function (e) { error = e; })
+    .then(function () { return readAfterSettingChange(load); }).then(function (c) {
+      if (!c) { readError = '有其他设置正在变更'; return; }
+      if (alerts) {
+        observed = params.section === 'master' ? c.enabled : c[params.section].enabled;
+        sameValues = alertValuesConfirmed(c, params);
+      } else observed = c[{
+        hotspot_save: 'hotspot_autostart', remote_enabled_set: 'remote_enabled',
+        discover_cert_probe_set: 'discover_cert_probe', quic_block_set: 'quic_block'
+      }[action]];
+      if (typeof observed !== 'boolean') readError = '缺少对应开关状态';
+    }, function (e) { readError = errText(e); });
+  return busyWhile(el, task).then(function () {
+    if (readError) S[alerts ? 'alertCfgError' : 'cfgError'] = readError;
+    if (el.hasAttribute('aria-checked')) el.setAttribute('aria-checked', readError ? 'mixed' : String(observed));
+    if (alerts) paintUsage();
+    if (S.page === 'settings') renderSettings(false);
+    if (action === 'quic_block_set') {
+      return presentFilterChange(filterFeedback(label + (wanted ? '开启' : '关闭'), result, error, readError ? null : observed === wanted));
+    }
+    if (readError) {
+      toast(label + (error ? '提交未确认' : '配置已保存') + ' · 当前状态未确认，请重新读取', 'warn');
+    } else if (error) {
+      toast(label + '提交异常，已重新读取配置 · ' + errText(error), 'err');
+    } else if (observed !== wanted || !sameValues) {
+      toast(label + '回读与请求不一致，请核对当前设置', 'warn');
+    } else {
+      var pending = result.status === 'pending_sync' || result.status === 'partial' || /pending/.test(result.detail || '');
+      var note = pending ? ' · 运行状态待同步' : action === 'remote_enabled_set' ? ' · 监听状态以服务实际运行为准' : '';
+      toast(label + '配置已保存 · ' + (observed ? '已启用' : '已停用') + note, pending ? 'warn' : 'ok');
+    }
+  });
+}
+function setToggleCfg(kind, el) {
+  var on = el.getAttribute('aria-checked') === 'true', rollback = function (e) { el.setAttribute('aria-checked', String(!on)); toast(errText(e), 'err'); };
+  // 提交期间开关保持 .pending: 不接受再次点击(防重复提交), 后台重绘也不会把它改回旧状态; 失败只回滚一次
+  var run = function (p) { return busyWhile(el, p.catch(rollback)); };
+  if (kind.indexOf('fx-') === 0) { FX[kind.slice(3)] = on; saveFx(); fxRefresh(); return; }
+  switch (kind) {
+    case 'motion': S.motion = on; LS.set('hnc6.motion', on ? '1' : '0'); fxRefresh(); return;
+    case 'hs-auto': saveSetting(el, 'hotspot_save', { autostart: String(on) }, '热点自启');
+      var w = el.closest('[data-foldkey]'); if (on && w && !w.classList.contains('open')) foldToggle(w, 'hs'); return;
+    case 'amaster': return saveSetting(el, 'alert_config_set', { section: 'master', enabled: String(on) }, '告警');
+    case 'ud': return saveAlertSetting(el, kind, on);
+    case 'aq': return saveAlertSetting(el, kind, on);
+    case 'aa': return saveAlertSetting(el, kind, on);
+    case 'autorate': applyBandwidth(el, true, on); return;
+    case 'client-iso': return saveRMACChange(el, on);
+    case 'gs':
+      if (on) { var gw = el.closest('[data-foldkey]'); if (gw && !gw.classList.contains('open')) foldToggle(gw, 'gs'); el.setAttribute('aria-checked', 'false'); toast('填好上限后点「应用」启用'); return; }
+      applyBandwidth(el, false, false); return;
+    case 'remote': return saveSetting(el, 'remote_enabled_set', { enabled: String(on) }, '远程访问');
+    case 'appshared':
+      run(api.action('app_limit_shared_ips_set', { enabled: String(on) }).then(function (r) {
+        S.appLimitShared = on;
+        var msg = (on ? '已保存包含共享 IP 的配置，可能影响共用服务器的其他应用' : '已保存跳过共享 IP 的配置');
+        var pending = r.status !== 'applied' && r.status !== 'verified';
+        toast(msg + (pending ? ' · 待同步' : ''), pending ? 'warn' : 'ok');
+        return loadAppLimits();
+      })); return;
+    case 'certprobe': return saveSetting(el, 'discover_cert_probe_set', { enabled: String(on) }, '证书探测');
+    case 'sim': run(simSet(on)); return;
+    case 'dnst':
+      if (!on) return saveDNS(el, { enabled: 'false' }, 'DNS 接管');
+      el.setAttribute('aria-checked', 'false');
+      confirmSheet('开启 DNS 解析接管？', '热点设备的普通域名查询将由本机代答，便于识别应用和封锁域名。<br>若本机解析服务异常，系统会尝试撤销接管，请留意规则核验状态。', '开启', { safe: true }).then(function (ok) {
+        if (!ok) return;
+        el.setAttribute('aria-checked', 'true');
+        return saveDNS(el, { enabled: 'true' }, 'DNS 接管');
+      }); return;
+    case 'dnslog': return saveDNS(el, { log_queries: String(on) }, '查询日志');
+    case 'dnsredact': return saveDNS(el, { log_redact: String(on) }, '日志脱敏');
+    case 'authreq': toast('远程访问必须配对登录', 'warn'); return;
+    case 'quic': return saveSetting(el, 'quic_block_set', { enabled: String(on) }, '强制 QUIC 回落');
+  }
+}
+
+var hotspotStarting = false;
+function hsStart(stop) {
+  // 命令仅代表已发送。只接受本次 /api/live 的明确状态，不能使用较早读到的开关。
+  var want = stop !== true, name = want ? '开启' : '关闭';
+  function confirmed(l) {
+    // 有活动接口可以确认开启。缺失或损坏的状态文件不能单凭 false 推断关闭。
+    if (l && l.hotspot_active === true) return true;
+    if (l && l.hotspot_active === false && (l.hotspot_state_available === true || l.hotspot_state_available === undefined)) return false;
+    return null;
+  }
+  if (hotspotStarting) { toast('正在等待热点响应，请稍后核对', 'warn'); return Promise.resolve(); }
+  hotspotStarting = true;
+  return api.action(want ? 'hotspot_start' : 'hotspot_stop').then(function () {
+    toast('已提交热点' + name + '请求，等待系统确认', 'warn');
+    var deadline = Date.now() + 24000;
+    var next = function () {
+      if (!backgroundReadsAllowed()) { hotspotStarting = false; return; }
+      if (Date.now() >= deadline) {
+        hotspotStarting = false;
+        toast('尚未确认热点' + name + '，请检查系统设置或 hotspot.log', 'warn');
+        return;
+      }
+      setTimeout(check, 2000);
+    };
+    var check = function () {
+      if (!backgroundReadsAllowed()) { hotspotStarting = false; return; }
+      loadLive(undefined, true).then(function (l) {
+        if (!backgroundReadsAllowed()) { hotspotStarting = false; return; }
+        if (confirmed(l) !== want) { next(); return; }
+        hotspotStarting = false;
+        toast(want ? '热点接口已开启 · ' + (l.hotspot_iface || '请核对接入设备的联网状态') : '已确认热点关闭');
+        globalRefresh();
+      }, next);
+    };
+    next();
+  }).catch(function (e) {
+    hotspotStarting = false;
+    if (!e || e.status !== 0 || !backgroundReadsAllowed()) { toast(errText(e), 'err'); return; }
+    var msg = '请求未确认';
+    return loadLive(undefined, true).then(function (l) {
+      var state = confirmed(l), current = state === null ? '热点状态待确认，请刷新核对' : state ? '接口当前开启' : '接口当前关闭';
+      toast(msg + ' · ' + current, 'warn');
+    }, function () { toast(msg + ' · 状态读取失败', 'warn'); });
+  });
+}
+function hotspotBytes(s) {
+  if (/[\x00-\x1f\x7f-\x9f]/.test(s)) return -1;
+  try { return encodeURIComponent(s).replace(/%[0-9a-f]{2}/gi, '_').length; } catch (_) { return -1; }
+}
+function saveHotspotConfig(action, params, wanted, inputs, label) {
+  if (hotspotSettingsBusy || api.repairBusy || api.syncBusy || api.writeInFlight || api.queuedActions) {
+    toast('正在处理其他设置，本次未提交', 'warn'); return Promise.resolve(false);
+  }
+  if (S.cfgError || !configSnapshotValid(S.cfg)) { toast('配置尚未读到，请重新读取', 'warn'); return Promise.resolve(false); }
+  if (!Object.keys(params).length) { toast('没有需要保存的修改', 'warn'); return Promise.resolve(false); }
+  var previous = S.cfg, gen = api.writeGen, submitted = false, result, failed;
+  var fieldKeys = Object.keys(wanted), guarded = fieldKeys.slice();
+  if (params.password && !params.ssid) guarded.push('hotspot_ssid');
+  var value = function (c, k) { return k === 'hotspot_ssid' || k === 'hotspot_iface' ? c[k] || '' : c[k]; };
+  var inputValue = function (el) { return el.hasAttribute('aria-checked') ? el.getAttribute('aria-checked') : el.value; };
+  var draft = inputs.map(inputValue);
+  hotspotSettingsBusy = true;
+  var finish = function (ok) {
+    if (ok) inputs.forEach(function (el, i) { if (inputValue(el) === draft[i]) clearDirtyInputs(el); });
+    hotspotSettingsBusy = false;
+    if (S.page === 'settings') renderSettings(false);
+    return ok;
+  };
+  var task = loadConfig().then(function (c) {
+    if (!c || api.writeGen !== gen || api.writeInFlight || S.page !== 'settings' || !backgroundReadsAllowed() ||
+        inputs.some(function (el, i) { return !el.isConnected || inputValue(el) !== draft[i]; })) {
+      toast('页面状态或输入已变化，本次未提交', 'warn'); return false;
+    }
+    if (guarded.some(function (k) { return value(previous, k) !== value(c, k); })) {
+      toast(label + '已有其他修改，请核对后再保存', 'warn'); return false;
+    }
+    submitted = true;
+    return api.action(action, params).then(function (r) { result = r; }, function (e) { failed = e; }).then(function () {
+      // 仅清除本次已保存的密码。输入框新的内容不能被较早的回执清掉。
+      var pwd = $('#hs-pass');
+      if (params.password && result && pwd && inputs.indexOf(pwd) >= 0 && pwd.value === params.password) {
+        pwd.value = ''; clearDirtyInputs(pwd);
+      }
+      return readAfterSettingChange(loadConfig);
+    }).then(function (current) {
+      var body = result || (failed && failed.body) || {};
+      var durability = body.steps && body.steps.durability;
+      var same = current && fieldKeys.every(function (k) { return value(current, k) === wanted[k]; });
+      if (body.status === 'partial' && durability === 'unknown') {
+        var verified = same && body.steps.config === 'verified';
+        toast(label + '已替换，' + (verified ? '当前值已核对' : '请重新读取并核对') + '，目录同步失败，持久化未确认', 'warn');
+        return false;
+      }
+      if (body.status === 'failed' && durability === 'skipped') {
+        toast(label + '未写入，' + (current ? '已重新读取当前配置' : '请重新读取当前配置'), 'warn');
+        return false;
+      }
+      if (!current) { toast(label + '保存后状态未确认，请重新读取', 'warn'); return false; }
+      if (body.status === 'partial' && body.steps && body.steps.config === 'verified' && same) {
+        toast(body.detail || label + '已保存，运行状态待确认', 'warn'); return false;
+      }
+      if (failed || (body.status && !/^(saved|applied|verified)$/.test(body.status))) {
+        // 密码可能包含特殊字符，旧版错误响应也可能包含原始参数。只显示通用提示。
+        toast(label + '提交未确认，已重新读取当前配置' + (params.password ? ' · 密码不回传' : failed ? ' · ' + errText(failed) : ''), 'warn');
+        return false;
+      }
+      if (!same) { toast(label + '回读与请求不一致，请核对设置', 'warn'); return false; }
+      var legacy = !!params.password && !result.status;
+      toast(label + (legacy ? '请求已接收，旧版无法核对密码' : '已保存' + (params.password ? ' · 密码不回传' : '')), legacy ? 'warn' : 'ok');
+      return true;
+    });
+  });
+  return task.then(finish, function () {
+    toast(label + (submitted ? '回读失败，请重新读取' : '读取失败，本次未提交'), 'warn');
+    return finish(false);
+  });
+}
+function saveStaleTTL() {
+  var input = $('#ttl-days'), raw = input && input.value.trim();
+  if (!input || (input.validity && input.validity.badInput) || !/^\d+$/.test(raw) || Number(raw) > 3650) {
+    toast('请填写 0～3650 的整数天数', 'err'); return;
+  }
+  var days = Number(raw);
+  return saveHotspotConfig('stale_ttl_set', { days: String(days) }, { stale_rule_ttl_days: days },
+    [input], days ? '离线清理期限（' + days + ' 天）' : '关闭离线自动清理的设置');
+}
+function hsSave() {
+  var name = $('#hs-ssid'), pwd = $('#hs-pass'), delay = $('#hs-delay');
+  var ssid = name.value, pass = pwd.value, seconds = delay.value.trim(), params = {}, wanted = {};
+  if (ssid && ssid !== name.getAttribute('value')) {
+    var n = hotspotBytes(ssid);
+    if (n < 1 || n > 32) { toast('SSID 需为 1~32 个 UTF-8 字节，不能含控制字符', 'err'); return; }
+    params.ssid = wanted.hotspot_ssid = ssid;
+  }
+  if (pass) {
+    var size = hotspotBytes(pass);
+    if (size < 8 || size > 63) { toast('密码需为 8~63 个 UTF-8 字节，不能含控制字符', 'err'); return; }
+    params.password = pass;
+  }
+  if ((delay.validity && delay.validity.badInput) || (seconds && (!/^\d+$/.test(seconds) || Number(seconds) > 3600))) {
+    toast('延迟需为 0~3600 的整数秒', 'err'); return;
+  }
+  if (seconds && seconds !== delay.getAttribute('value')) {
+    wanted.hotspot_delay_sec = Number(seconds); params.delay_sec = String(wanted.hotspot_delay_sec);
+  }
+  // 自启由单独开关负责，此处禁止夹带表单上次读取的开关值。
+  return saveHotspotConfig('hotspot_save', params, wanted, [name, pwd, delay], '热点配置');
+}
+function hsSaveIface() {
+  var input = $('#iface-pref'), iface = input.value.trim();
+  if (iface === 'auto') iface = '';
+  if (iface && (!/^[A-Za-z0-9_][A-Za-z0-9_.-]{0,14}$/.test(iface) || iface.indexOf('..') >= 0)) {
+    toast('接口名不合法', 'err'); return;
+  }
+  if (/^(?:rndis\d*|ncm\d*|usb\d*|bt-pan\d*|bnep\d*|eth\d*|ifb\d*|tun\d*|rmnet.*|ccmni.*|lo)$/.test(iface)) {
+    toast('只能指定 Wi-Fi 热点接口，也可填 auto 自动识别', 'err'); return;
+  }
+  return saveHotspotConfig('hotspot_iface_set', { iface: iface }, { hotspot_iface: iface }, [input], '热点接口偏好');
+}
+function hsSaveSchedule() {
+  var time = $('[data-local="sched-time"]'), charge = $('[data-local="sched-charge"]');
+  var start = $('#hs-t-start'), end = $('#hs-t-end'), pattern = /^([01]\d|2[0-3]):[0-5]\d$/;
+  var on = time.getAttribute('aria-checked') === 'true', plugged = charge.getAttribute('aria-checked') === 'true';
+  if (on && !(pattern.test(start.value) && pattern.test(end.value))) {
+    toast('请填好开始和结束时间', 'err'); return;
+  }
+  var params = { time_enable: String(on), charging_only: String(plugged) };
+  var wanted = { hotspot_time_enable: on, hotspot_charging_only: plugged };
+  if (pattern.test(start.value) && (on || start.value !== start.getAttribute('value'))) params.start = wanted.hotspot_time_start = start.value;
+  if (pattern.test(end.value) && (on || end.value !== end.getAttribute('value'))) params.end = wanted.hotspot_time_end = end.value;
+  return saveHotspotConfig('hotspot_schedule_set', params, wanted, [time, charge, start, end], '定时和充电配置');
+}
+function bandwidthParams(auto, enabled) {
+  if (!enabled) return auto ? { autorate_enabled: 'false' } : { enabled: 'false' };
+  if (!htbOk()) throw new Error('当前内核不支持 HTB，无法开启整形');
+  var down, up, issue;
+  if (!auto) {
+    down = fieldNumber($('#gs-down')); up = fieldNumber($('#gs-up'));
+    issue = rateIssue(down, up, 'global');
+    if (issue) throw new Error(issue);
+    if (!down && !up) throw new Error('至少填一个方向的上限');
+    if (!down && up && cap('uplink_supported') === false) throw new Error('当前设备不支持仅上行全局整形');
+    var p = { enabled: 'true', autorate_enabled: 'false' };
+    if (down > 0) p.rate_down = fmtRate(down);
+    if (up > 0) p.rate_up = fmtRate(up);
+    return p;
+  }
+  down = fieldNumber($('#ar-dmin')); up = fieldNumber($('#ar-umin'));
+  var dMax = fieldNumber($('#ar-dmax')), uMax = fieldNumber($('#ar-umax')), delta = fieldNumber($('#ar-delta'));
+  if (![down, up, dMax, uMax].every(function (v) { return v >= 1 && v <= 10000; })) throw new Error('自适应带宽应为 1 到 10000 Mbps');
+  issue = rateIssue(down, up, 'global') || rateIssue(dMax, uMax, 'global');
+  if (issue) throw new Error(issue);
+  if (dMax < 5 || uMax < 2) throw new Error('自适应下行峰值不能低于 5 Mbps，上行峰值不能低于 2 Mbps');
+  if (dMax < down || uMax < up) throw new Error('峰值带宽不能低于保底带宽');
+  if (!(delta >= 5 && delta <= 250)) throw new Error('RTT 阈值应为 5 到 250 ms');
+  // 自适应是仲裁器输入。保存与开关共用一条写请求，避免先关掉用户静态基准。
+  return { autorate_enabled: 'true', down_min_mbps: down, down_max_mbps: dMax, up_min_mbps: up, up_max_mbps: uMax, rtt_delta_ms: delta };
+}
+function bandwidthConfirmed(c, auto, enabled, p) {
+  var ar = c.autorate || {};
+  if (auto) {
+    if (ar.enabled !== enabled) return false;
+    return !enabled || ['down_min_mbps', 'down_max_mbps', 'up_min_mbps', 'up_max_mbps', 'rtt_delta_ms'].every(function (k) {
+      return ar[k] === p[k];
+    });
+  }
+  if (c.global_shaper_enabled !== enabled) return false;
+  return !enabled || (ar.enabled !== true && rateToMbps(c.global_shaper_down) === rateToMbps(p.rate_down) &&
+    rateToMbps(c.global_shaper_up) === rateToMbps(p.rate_up));
+}
+function applyBandwidth(btn, auto, enabled) {
+  var syncSwitch = function () {
+    if (!btn.hasAttribute('aria-checked')) return;
+    var c = S.cfg || {}, active = auto ? c.autorate && c.autorate.enabled : c.global_shaper_enabled;
+    btn.setAttribute('aria-checked', !S.cfgError && typeof active === 'boolean' ? String(active) : 'mixed');
+  };
+  if (api.repairBusy || api.syncBusy) { syncSwitch(); toast(errText(repairConflict()), 'warn'); return; }
+  if (bandwidthBusy) { syncSwitch(); toast('带宽设置正在提交', 'warn'); return; }
+  var p;
+  try { p = bandwidthParams(auto, enabled); } catch (e) { syncSwitch(); toast(errText(e), 'err'); return; }
+  var label = auto ? '自适应整形' : '静态整形';
+  var acknowledge = enabled ? acknowledgeInputs(btn.closest('[data-foldkey]')) : null;
+  var msg, tone, outcome;
+  bandwidthBusy = true;
+  var pending = api.action(auto ? 'autorate_set' : 'global_shaper_set', p).then(function (r) {
+    outcome = controlOutcome(r, !!(enabled && (auto || p.rate_down)), !!(enabled && (auto || p.rate_up)), cap('uplink_supported') !== false);
+    msg = controlText(outcome, label);
+    if (!auto && typeof r.detail === 'string' && (r.status === 'partial' || r.detail.includes('按独立热点分配'))) {
+      msg = label + ' · ' + r.detail;
+    }
+    tone = outcome.tone;
+    S.shaper = { tier: S.shaper && S.shaper.tier, probe: S.shaper && S.shaper.probe, status: r.status || '' };
+  }).catch(function (e) {
+    var partial = e.body && e.body.status === 'partial';
+    msg = label + (partial ? '未完整执行' : '提交失败') + ' · ' + errText(e);
+    tone = 'err';
+    S.shaper = { tier: S.shaper && S.shaper.tier, probe: S.shaper && S.shaper.probe, status: partial ? 'partial' : '' };
+  }).then(function () {
+    // 部分成功甚至返回错误时也可能已写入配置。读取真实值，不靠切回开关推测状态。
+    var unconfirmed = function () {
+      if (!tone) tone = 'warn';
+      msg = (outcome && outcome.complete ? label + '已提交' : msg) + ' · 配置状态未确认，请重新读取';
+    };
+    return readAfterSettingChange(loadConfig).then(function (c) {
+      if (!c || (auto && (!c.autorate || typeof c.autorate.enabled !== 'boolean'))) {
+        S.cfgError = c ? '未返回自适应配置' : '其他设置正在变更';
+        return unconfirmed();
+      }
+      if (!outcome) return;
+      if (!bandwidthConfirmed(c, auto, enabled, p)) {
+        tone = 'warn';
+        msg = (outcome.complete ? label : msg) + ' · 配置回读与请求不一致，请核对当前设置';
+      } else if (acknowledge) acknowledge(outcome);
+    }, unconfirmed);
+  });
+  return busyWhile(btn, pending).then(function () {
+    bandwidthBusy = false;
+    syncSwitch();
+    if (S.page === 'settings') renderSettings(false);
+    toast(msg, tone || undefined);
+  }, function (e) {
+    bandwidthBusy = false;
+    syncSwitch(); toast(errText(e), 'err');
+  });
+}
+function gsApply(btn) { return applyBandwidth(btn, false, true); }
+function exportRulesJson() {
+  return api.get('/api/rules_export', null, { timeout: 10000 }).then(function (r) {
+    var txt = JSON.stringify(r.rules || r, null, 2);
+    sheet('<h3>导出规则</h3><div class="sub">rules.json · ' + (txt.length / 1024).toFixed(1) + ' KB</div><textarea class="textarea" readonly id="rj">' + esc(txt) + '</textarea>' +
+      '<div class="btns" style="margin-top:12px"><button class="btn sec press" data-close>关闭</button>' + (KSU ? '<button class="btn sec press" id="rj-save">存到下载</button>' : '<button class="btn sec press" id="rj-dl">下载</button>') + '<button class="btn pri press" id="rj-copy">复制</button></div>', { tall: true });
+    $('#rj-copy').onclick = function () { copyText(txt).then(function (ok) { toast(ok ? '已复制 rules.json' : '复制失败', ok ? 'ok' : 'err'); }); };
+    var fn = 'hnc-rules-' + today() + '.json';
+    if ($('#rj-dl')) $('#rj-dl').onclick = function () { var u = URL.createObjectURL(new Blob([txt], { type: 'application/json' })), a = document.createElement('a'); a.href = u; a.download = fn; document.body.appendChild(a); a.click(); a.remove(); setTimeout(function () { URL.revokeObjectURL(u); }, 3000); };
+    if ($('#rj-save')) $('#rj-save').onclick = function () {
+      var srcFile = sq(HNC_DIR + '/data/rules.json');
+      var dstFile = sq('/sdcard/Download/' + fn);
+      var tmpFile = sq('/sdcard/Download/.' + fn + '.tmp');
+      var sedExpr = sq('s/("([Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Pp][Aa][Ss][Ss]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Tt][Oo][Kk][Ee][Nn]|[Pp][Ii][Nn]|[Pp][Ss][Kk]|hotspot_pass)"[[:space:]]*:[[:space:]]*)"([^"\\\\]|\\\\.)*"/\\1"<redacted>"/g');
+      shell('mkdir -p /sdcard/Download && sed -E ' + sedExpr + ' < ' + srcFile + ' > ' + tmpFile + ' && [ -s ' + tmpFile + ' ] && mv -f ' + tmpFile + ' ' + dstFile + ' && echo ok').then(function () {
+        toast('已脱敏存到 /sdcard/Download/' + fn);
+      }, function (e) {
+        shell('rm -f ' + tmpFile).catch(function () {});
+        toast(errText(e), 'err');
+      });
+    };
+  }).catch(function (e) { toast(errText(e), 'err'); });
+}
+
 // 分析页与修复面板只在诊断功能可用时读取这两项。
 window.DPV_STATE = DPV_STATE;
 window.dpvLoadSilent = dpvLoadSilent;
-window.HNCSettingsPanel = {
+window.HNCSettingsPanel = Object.assign({
+  setQos: setQos, setLeafAqm: setLeafAqm, saveRMACChange: saveRMACChange,
+  saveAlertSetting: saveAlertSetting, saveWebUIAccess: saveWebUIAccess,
+  setToggleCfg: setToggleCfg, hsStart: hsStart, saveStaleTTL: saveStaleTTL,
+  hsSave: hsSave, hsSaveIface: hsSaveIface, hsSaveSchedule: hsSaveSchedule,
+  applyBandwidth: applyBandwidth, gsApply: gsApply, exportRulesJson: exportRulesJson,
+  exportBackup: setVaultExport,
   vectorRows: vectorSettingsRows, openHotspot: openHotspotPanel, render: renderSettingsPanel, loadSelfcheck: loadSelfcheck,
   scSheet: scSheet, scRun: scRun, resetSelfcheck: resetSelfcheck, scExport: scExport, compatExport: compatExport,
   recStart: recStart, recStop: recStop, showModuleUpdate: showModuleUpdate, showChangelog: showChangelog
-};
+}, window.HNCSettingsActions);
 })();

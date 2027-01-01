@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -543,11 +544,11 @@ func TestDataplaneRC2LegacyKernelEthPAllDualStackAndLeafFallback(t *testing.T) {
 	if _, err := sendNetlinkBatchBestEffort(77, qosBatch); err != nil {
 		t.Fatalf("sendNetlinkBatchBestEffort failed: %v", err)
 	}
-	joinedSub := strings.Join(seenFilterProtos, ",")
-	for _, want := range []string{"1:@ip/p1", "1:@ipv6/p3", "1:5@ip/p2", "1:5@ipv6/p4", "1:5@ip/p9", "1:5@ipv6/p10"} {
-		if !strings.Contains(joinedSub, want) {
-			t.Fatalf("missing dual-stack subtree filter %q in %s", want, joinedSub)
-		}
+	// 两条 fw 规则共用协议优先级，保留应用 1/3 在前。mid=5 的三档
+	// 默认类占用 1000+4*5+2 和相邻的 IPv6 优先级。
+	wantSub := []string{"1:@ip/p1", "1:@ipv6/p3", "1:5@ip/p5", "1:5@ipv6/p6", "1:5@ip/p5", "1:5@ipv6/p6", "1:5@ip/p1022", "1:5@ipv6/p1023"}
+	if !slices.Equal(seenFilterProtos, wantSub) {
+		t.Fatalf("dual-stack subtree filters = %v, want %v", seenFilterProtos, wantSub)
 	}
 	if !strings.Contains(strings.Join(seenQdiscKinds, ","), "pfifo") {
 		t.Fatalf("expected fallback to scaled pfifo on ultra-trimmed kernel, got %v", seenQdiscKinds)

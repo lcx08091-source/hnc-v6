@@ -180,6 +180,22 @@ func (lc *liveCap) hasTUNSelfIP(ip net.IP) bool {
 	return false
 }
 
+// 热点和本机句柄都向同一录制器提交握手。只有用户明确授权且确实有打开的
+// 本机句柄才能补足暂缺的热点来源。保留禁用、配置无效及崩溃保护的原判定。
+func (cfg *Config) newRecorder(sw *output.Writer) *capture.Recorder {
+	handles := new(atomic.Int32)
+	cfg.selfHandles = handles
+	flag := filepath.Join(cfg.RunDir, "self_capture.enabled")
+	return capture.NewRecorder(filepath.Dir(filepath.Clean(cfg.RunDir)), cfg.RunDir, func() (string, string) {
+		mode, reason := sw.CaptureMode()
+		if mode == string(ModeBlind) && reason != "invalid_config" && reason != "invalid capture configuration" &&
+			handles.Load() > 0 && output.ControlFlagEnabled(flag) {
+			return string(ModeOK), ""
+		}
+		return mode, reason
+	})
+}
+
 func (lc *liveCap) setOpen(open bool) {
 	lc.opened.Store(open)
 	select {
@@ -488,6 +504,10 @@ func runOneSelfCapture(
 		return
 	}
 	lc.setErr("") // clear stale error on successful open
+	if cfg.selfHandles != nil {
+		cfg.selfHandles.Add(1)
+		defer cfg.selfHandles.Add(-1)
+	}
 	lc.setOpen(true)
 	lc.tunSelfIPs = detectSelfTUNIPv4s(lc.iface)
 

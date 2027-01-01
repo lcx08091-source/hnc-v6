@@ -74,10 +74,13 @@ func statsDataStatus(partial, sampled bool) string {
 	}
 }
 
-func statsUnavailable(w http.ResponseWriter) {
-	setNoStore(w)
-	writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+func statsUnavailableBody() map[string]any {
+	return map[string]any{
 		"ok": false, "available": false, "data_status": "unavailable",
 		"error": "统计记录暂时不可用，请检查数据文件或稍后重试。",
-	})
+	}
+}
+
+func statsUnavailable(w http.ResponseWriter) {
+	writeJSON(w, http.StatusServiceUnavailable, statsUnavailableBody())
 }

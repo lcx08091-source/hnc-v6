@@ -58,7 +58,7 @@ func NewPcapReader(r io.Reader) (*PcapReader, error) {
 	return &PcapReader{r: r, Ethernet: network == 1, Snaplen: binary.LittleEndian.Uint32(g[16:20]), hdrRead: true}, nil
 }
 
-// Next 读下一个包; io.EOF = 结束。
+// Next 只有在下一条记录头之前结束才能返回 io.EOF。
 func (p *PcapReader) Next() ([]byte, time.Time, error) {
 	if _, err := io.ReadFull(p.r, p.hdr[:]); err != nil {
 		if err == io.EOF {
@@ -74,6 +74,10 @@ func (p *PcapReader) Next() ([]byte, time.Time, error) {
 	}
 	buf := make([]byte, incl)
 	if _, err := io.ReadFull(p.r, buf); err != nil {
+		// 已经读到了记录头，声明非空载荷后一个字节都没有也是截断。
+		if err == io.EOF {
+			err = io.ErrUnexpectedEOF
+		}
 		return nil, time.Time{}, err
 	}
 	p.packets++

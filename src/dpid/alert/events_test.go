@@ -248,3 +248,31 @@ func TestAlertEventsRetryAfterLogFailure(t *testing.T) {
 		t.Fatalf("duplicate n=%d err=%v keys=%v", n, err, *keys)
 	}
 }
+
+// 启动扫描写入失败后，重试时既可能仅剩补写，也可能同时有真正的新设备。
+func TestStartupDiscoveryRetry(t *testing.T) {
+	for _, mix := range []bool{false, true} {
+		cfg, keys := eventFixture(t)
+		event := arrivals()
+		initial := DeviceEvent{Baseline: true, Devices: map[string]Device{firstMAC: event.Devices[firstMAC]}, Startup: map[string]bool{firstMAC: true}}
+		alertsAppendMu.Lock()
+		n, err := ScanDevices(cfg, initial)
+		alertsAppendMu.Unlock()
+		if n != 0 || err == nil || !initial.Startup[firstMAC] || len(*keys) != 0 {
+			t.Fatalf("首次扫描 n=%d err=%v 通知 %v", n, err, *keys)
+		}
+		initial.Baseline = false
+		want := 1
+		var categories []string
+		if mix {
+			initial.Devices = event.Devices
+			initial.Joined = map[string]bool{secondMAC: true}
+			want = 2
+			categories = []string{"unknown_online"}
+		}
+		n, err = ScanDevices(cfg, initial)
+		if err != nil || n != want || len(initial.Startup) != 0 || !slices.Equal(*keys, categories) {
+			t.Fatalf("启动补写 n=%d err=%v 通知 %v，预期 %v", n, err, *keys, categories)
+		}
+	}
+}

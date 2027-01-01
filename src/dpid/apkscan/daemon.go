@@ -36,6 +36,7 @@ func RunDaemon(ctx context.Context, s *Scanner, d DaemonOptions) {
 	now := s.opt.Now
 	nextDue := now().Add(d.InitialDelay)
 
+	retry := false
 	run := func(why string) {
 		out, err := s.Scan(ctx)
 		switch {
@@ -47,6 +48,12 @@ func RunDaemon(ctx context.Context, s *Scanner, d DaemonOptions) {
 		default:
 			log.Printf("WARN: apkscan(%s): %v", why, err)
 		}
+		retry = err != nil
+		delay := d.Interval
+		if retry {
+			delay = min(delay, 10*time.Minute)
+		}
+		nextDue = now().Add(delay)
 		if d.OnDone != nil {
 			d.OnDone(out, err)
 		}
@@ -61,10 +68,8 @@ func RunDaemon(ctx context.Context, s *Scanner, d DaemonOptions) {
 		case <-tk.C:
 		}
 		if d.RequestFile != "" {
-			if _, err := os.Stat(d.RequestFile); err == nil {
-				_ = os.Remove(d.RequestFile)
+			if err := os.Remove(d.RequestFile); err == nil {
 				run("request")
-				nextDue = now().Add(d.Interval)
 				continue
 			}
 		}
@@ -72,14 +77,14 @@ func RunDaemon(ctx context.Context, s *Scanner, d DaemonOptions) {
 		if t.Before(nextDue) {
 			continue
 		}
-		if gen := ReadGeneratedAt(s.opt.OutPath); gen > 0 {
+		if !retry && !NeedsRetry(s.opt.OutPath) {
+			gen := ReadGeneratedAt(s.opt.OutPath)
 			fresh := time.Unix(gen, 0).Add(d.Interval)
-			if t.Before(fresh) {
+			if gen > 0 && gen <= t.Unix() && t.Before(fresh) {
 				nextDue = fresh
 				continue
 			}
 		}
 		run("schedule")
-		nextDue = now().Add(d.Interval)
 	}
 }

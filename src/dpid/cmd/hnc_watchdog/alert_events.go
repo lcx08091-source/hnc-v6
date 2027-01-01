@@ -26,6 +26,7 @@ type alertPublication struct {
 	source os.FileInfo
 	owner  *m4GoRunner // nil only after successful hotspot cleanup
 	index  int32
+	ports  *m4WiFiPorts
 }
 
 var (
@@ -45,7 +46,7 @@ func (p alertPublication) currentLocked() bool {
 }
 
 func (r *m4GoRunner) publishAlertsLocked(seen map[string]int64) {
-	p := alertPublication{gen: r.writeGen, seen: seen, source: r.jsonSource, owner: r, index: r.alertSyncIndex.Load()}
+	p := alertPublication{gen: r.writeGen, seen: seen, source: r.jsonSource, owner: r, index: r.alertSyncIndex.Load(), ports: r.ports.Load()}
 	if p.currentLocked() {
 		publishAlertsLocked(p)
 	}
@@ -105,8 +106,12 @@ func readAlertDevices(now time.Time) map[string]alert.Device {
 	if err != nil || json.Unmarshal(b, &clients) != nil || clients == nil || len(clients) != len(p.seen) {
 		return nil
 	}
+	ports := p.owner.ports.Load()
+	if ports != nil && len(ports.peers) > 0 && !p.owner.portsCurrent(ports) {
+		return nil
+	}
 	for mac, d := range clients {
-		if !isValidClientMAC(mac) || d.MAC != mac || d.Iface != p.owner.iface || p.seen[mac] != d.LastSeen || d.LastSeen <= 0 || d.LastSeen > now.Unix()+5 {
+		if !isValidClientMAC(mac) || d.MAC != mac || d.Iface != p.owner.iface && !p.ports.samePeer(d.Iface, ports) || p.seen[mac] != d.LastSeen || d.LastSeen <= 0 || d.LastSeen > now.Unix()+5 {
 			return nil
 		}
 		if !wdRealClient(mac) || d.Sim || (d.Online != nil && !*d.Online) {
@@ -120,7 +125,7 @@ func readAlertDevices(now time.Time) map[string]alert.Device {
 		}
 	}
 	m4WriteMu.Lock()
-	current = p.currentLocked() && seenFileEqual(alertLatest.source, p.source)
+	current = p.currentLocked() && p.owner.ports.Load() == ports && seenFileEqual(alertLatest.source, p.source)
 	m4WriteMu.Unlock()
 	if !current || !wdTableCurrent(m4DevicesJSON, p.source) {
 		return nil
@@ -128,43 +133,51 @@ func readAlertDevices(now time.Time) map[string]alert.Device {
 	return clients
 }
 
-// Map value is zero while present, otherwise the earliest time at which
-// a second valid snapshot can confirm that this client has left.
-type alertPresence map[string]time.Time
+type alertPresence struct {
+	// 零值代表仍在线，非零表示第二份可信快照可确认离线的最早时刻。
+	departure map[string]time.Time
+	// 启动时已有设备的静默资格随 MAC 保留，直到登记成功或确认离线。
+	startup map[string]bool
+}
 
 func (a *alertPresence) observe(now time.Time, clients map[string]alert.Device) (alert.DeviceEvent, time.Time) {
-	e := alert.DeviceEvent{Devices: clients, Baseline: *a == nil}
+	e := alert.DeviceEvent{Devices: clients, Baseline: a.departure == nil}
 	var next time.Time
 	if clients == nil {
 		// Invalid snapshots break continuity. Never confirm an old departure
 		// through a read failure, nor schedule a retry loop on a broken file.
-		for mac := range *a {
-			(*a)[mac] = time.Time{}
+		for mac := range a.departure {
+			a.departure[mac] = time.Time{}
 		}
 		return e, next
 	}
 	if e.Baseline {
-		*a = make(alertPresence)
+		a.departure = make(map[string]time.Time)
+		a.startup = make(map[string]bool, len(clients))
 	}
+	e.Startup = a.startup
 	for mac := range clients {
-		if _, exists := (*a)[mac]; !exists && !e.Baseline {
+		if e.Baseline {
+			a.startup[mac] = true
+		} else if _, exists := a.departure[mac]; !exists {
 			if e.Joined == nil {
 				e.Joined = make(map[string]bool)
 			}
 			e.Joined[mac] = true
 		}
-		(*a)[mac] = time.Time{}
+		a.departure[mac] = time.Time{}
 	}
-	for mac, deadline := range *a {
+	for mac, deadline := range a.departure {
 		if _, ok := clients[mac]; ok {
 			continue
 		}
 		if deadline.IsZero() {
 			deadline = now.Add(alertLeaveGrace)
-			(*a)[mac] = deadline
+			a.departure[mac] = deadline
 		}
 		if !now.Before(deadline) {
-			delete(*a, mac)
+			delete(a.departure, mac)
+			delete(a.startup, mac)
 			e.Left = true
 		} else if next.IsZero() || next.After(deadline) {
 			next = deadline
@@ -195,8 +208,8 @@ func runAlertLoop(cfg alert.Config, wake <-chan bool, read func(time.Time) map[s
 		case <-cfg.Done:
 			return
 		case empty := <-wake:
-			if empty && presence == nil {
-				presence = make(alertPresence)
+			if empty && presence.departure == nil {
+				presence.departure = make(map[string]time.Time)
 			}
 			retrying = false
 			// A bounded coalescing window cannot starve on an event storm.

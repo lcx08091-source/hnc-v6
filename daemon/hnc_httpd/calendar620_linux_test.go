@@ -228,7 +228,10 @@ func TestCalendar620AppExpiration(t *testing.T) {
 		}
 		limit := appTimeLimit{MAC: period620Dev, AppID: "douyin", Minutes: 1, Ts: before.Add(-time.Hour).Unix()}
 		x := connSources{apps: appControlsFile{TimeLimits: []appTimeLimit{limit}}}
-		items := s.connBlockDerivedFrom(x, before)
+		items, err := s.connBlockDerivedFrom(x, before)
+		if err != nil {
+			t.Fatal(err)
+		}
 		if len(items) == 0 {
 			t.Fatal("前置时长未达限")
 		}
@@ -239,7 +242,11 @@ func TestCalendar620AppExpiration(t *testing.T) {
 		if err := prev.store(dir, connSyncFile); err != nil {
 			t.Fatal(err)
 		}
-		if got := s.connBlockDerivedFrom(x, first.Add(time.Minute)); len(got) > 0 {
+		got, err := s.connBlockDerivedFrom(x, first.Add(time.Minute))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) > 0 {
 			t.Errorf("跨日后仍为昨天时长派生 %d 条限制", len(got))
 		}
 	})
@@ -298,17 +305,17 @@ func TestCalendar620Calibration(t *testing.T) {
 		if got, ok := calDayTime(d.Date, first.Location()); !ok || !got.Equal(first) {
 			t.Errorf("校准日期 %s 还原为 %v，预期 %v", d.Date, got, first)
 		}
-		ws, full, why := calWindowStart(first, []*puDay{d}, d.Date, now)
+		ws, full, why := calWindowStart(first, []*puDay{d}, d.Date, now, puCoverage{From: first.Unix(), Through: now.Unix()})
 		if !full || why != "" || !ws.Equal(first) {
 			t.Errorf("完整账期起点 %v 完整=%t 原因=%q，预期 %v", ws, full, why, first)
 		}
 		d.Hours = map[string]*puHour{"3": {}}
-		ws, full, why = calWindowStart(first.Add(-24*time.Hour), []*puDay{d}, d.Date, now)
+		ws, full, why = calWindowStart(first.Add(-24*time.Hour), []*puDay{d}, d.Date, now, puCoverage{})
 		expected := time.Date(first.Year(), first.Month(), first.Day(), 4, 0, 0, 0, first.Location())
 		if full || why != "" || !ws.Equal(expected) {
 			t.Errorf("首个不完整时段为 03 点，校准窗口为 %v 完整=%t 原因=%q，预期当地 %v", ws, full, why, expected)
 		}
-		ws, full, why = calWindowStart(first.Add(-24*time.Hour), []*puDay{d}, d.Date, end.Add(12*time.Hour))
+		ws, full, why = calWindowStart(first.Add(-24*time.Hour), []*puDay{d}, d.Date, end.Add(12*time.Hour), puCoverage{})
 		if full || why != "" || !ws.Equal(end) {
 			t.Errorf("已有 24h 后，校准窗口为 %v 完整=%t 原因=%q，预期下一日首 %v", ws, full, why, end)
 		}

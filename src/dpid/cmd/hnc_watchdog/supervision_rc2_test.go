@@ -119,3 +119,59 @@ func TestDaemonReapWakesOnlyCurrentInstance(t *testing.T) {
 		})
 	}
 }
+
+// 补拉前按真实参数识别常驻职责。伪进程表同时覆盖 PID 核验和无登记扫描。
+func TestWatchdogSkipsMaintenanceProcesses(t *testing.T) {
+	dir := isolatedWatchdogRuntime(t)
+	w := withM5World(t)
+	w.write("dpid_launcher.choice", "direct")
+	d := httpdDaemon()
+	d.binPath = filepath.Join(dir, "hnc_httpd")
+	d.pidFile = filepath.Join(dir, "run/httpd.pid")
+	if err := os.WriteFile(d.binPath, nil, 0700); err != nil {
+		t.Fatal(err)
+	}
+	oldProc, oldDNS, oldSpawn := wdProcRoot, dnsTakeoverRemoveFn, spawnDaemonFn
+	oldProbe, oldProtect := httpdHealthProbeEnabled, protectDaemonProcessFn
+	oldPIDs, oldRestart := protectedPIDs, lastRestart
+	t.Cleanup(func() {
+		wdProcRoot, dnsTakeoverRemoveFn, spawnDaemonFn = oldProc, oldDNS, oldSpawn
+		httpdHealthProbeEnabled, protectDaemonProcessFn = oldProbe, oldProtect
+		protectedPIDs, lastRestart = oldPIDs, oldRestart
+	})
+	wdProcRoot, httpdHealthProbeEnabled = w.proc, false
+	protectedPIDs, lastRestart = map[int]struct{}{}, map[string]time.Time{}
+	dns, starts, protected := 0, 0, 0
+	dnsTakeoverRemoveFn = func() { dns++ }
+	protectDaemonProcessFn = func(pid int) { protected = pid }
+	spawnDaemonFn = func(string, []string, string, string) error { starts++; return nil }
+
+	me := os.Getpid()
+	w.proc1(me, d.binPath, "--dpi-rules-update=check")
+	if err := os.WriteFile(d.pidFile, []byte(strconv.Itoa(me)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	w.proc1(810001, d.binPath, "-hnc-dir", dir, "-dpi-rules-update", "check")
+	w.proc1(810002, m5NameDpid, "-check-rules=config.json")
+	w.proc1(810003, m5NameDpid, "-check-rules", "config.json")
+	w.proc1(810004, m5NameDpid, "-config", "cfg", "-manual-rebind", "auto")
+	w.proc1(810005, m5NameDpid, "-lock-rules")
+	w.proc1(810006, m5NameDpid, "-merge-blocklist=cfg")
+	w.write("dpid.pid", "810002")
+	ensureDaemonRunning(d)
+	superviseDpid()
+	if dns != 1 || starts != 1 || protected != 0 || len(w.spawns) != 1 {
+		t.Errorf("只有临时命令时，DNS 恢复=%d，HTTP 补拉=%d，保护 PID=%d，dpid 补拉=%v", dns, starts, protected, w.spawns)
+	}
+
+	w.proc1(820001, d.binPath, "--hnc-dir="+dir, "-no-tls", "-port", "8443")
+	w.proc1(820002, m5NameDpid, "-config", "/path with spaces/-check-rules")
+	ensureDaemonRunning(d)
+	superviseDpid()
+	if p, err := os.ReadFile(d.pidFile); err != nil || string(p) != "820001" || protected != 820001 {
+		t.Errorf("未认领常驻 HTTP，登记=%q 保护 PID=%d，错误=%v", p, protected, err)
+	}
+	if pid := m5Alive(m5NameDpid, m5Pid("dpid.pid")); pid != 820002 || dns != 1 || starts != 1 || len(w.spawns) != 1 {
+		t.Errorf("常驻进程已就绪，dpid=%d，DNS 恢复=%d，补拉 HTTP=%d dpid=%v", pid, dns, starts, w.spawns)
+	}
+}

@@ -259,7 +259,7 @@ func fixtureColorOSQualcomm(hnc string) *fakeSys {
 	f.files["/proc/4242/status"] = "Name:\thnc_httpd\nVmRSS:\t   23456 kB\n"
 	f.files[f.h("run", "dpid.child.pid")] = "5151\n"
 	f.seq["/proc/5151/stat"] = []string{procStat(5151, "hnc_dpid", 1000, 200), procStat(5151, "hnc_dpid", 1020, 210)}
-	f.files["/proc/5151/cmdline"] = "/data/local/hnc/bin/hnc_dpid\x00-i\x00wlan2\x00"
+	f.files["/proc/5151/cmdline"] = "/data/local/hnc/bin/hnc_dpid\x00-config\x00/data/local/hnc/data/dpi_config.json\x00"
 	f.files["/proc/5151/status"] = "VmRSS:\t   45678 kB\n"
 	f.files[f.h("run", "hotspotd.pid")] = "3131"
 	f.files["/proc/3131/stat"] = procStat(3131, "hotspotd", 10, 5)
@@ -1178,5 +1178,37 @@ func TestSelfcheckOrthogonalMarkV540(t *testing.T) {
 	}
 	if !foundGL {
 		t.Fatal("expected proc_goroutineleak item when run/diag_goroutineleak.enabled exists")
+	}
+}
+
+func TestSelfcheckKSUVariantMatrix(t *testing.T) {
+	matrix, err := os.ReadFile("../../test/fixtures/ksu_variants.tsv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range strings.Split(strings.TrimSpace(string(matrix)), "\n") {
+		v := strings.Split(row, "\t")
+		if len(v) != 4 {
+			t.Fatalf("无效样本 %q", row)
+		}
+		t.Run(v[0]+" "+v[1], func(t *testing.T) {
+			f := newFakeSys(t.TempDir())
+			f.exists["/data/adb/ksud"] = true
+			f.cmds["/data/adb/ksud -V"] = v[0]
+			for _, dir := range strings.Fields(v[1]) {
+				if dir != "-" {
+					f.exists["/data/"+dir] = true
+				}
+			}
+			ctx := scCtx{ctx: context.Background(), env: f.scEnv()}
+			got := ctx.detectRoot()
+			if got.Label != v[2] || !strings.Contains(got.Version, v[0]) {
+				t.Fatalf("期望 %s，实际 %+v", v[2], got)
+			}
+			root := findItem(t, runSelfcheck(f.scEnv(), scOptions{}), "system", "root")
+			if root.Value != v[2] || !strings.Contains(root.Detail, "分支置信度 "+v[3]) {
+				t.Fatalf("期望 %s %s，实际 %+v", v[2], v[3], root)
+			}
+		})
 	}
 }

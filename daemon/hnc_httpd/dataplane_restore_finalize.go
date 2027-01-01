@@ -83,6 +83,8 @@ func finalizeDataplaneRestore(s *server, hncDir, iface string, restoreIfindex in
 			res.addErr("root shaper readback: %v", mm)
 		case unavail:
 			res.RootVerifyUnavailable = true
+		case snap.rootScope.incomplete():
+			res.RootVerified = false
 		default:
 			res.RootVerified = true
 		}
@@ -135,6 +137,13 @@ func finalizeDataplaneRestore(s *server, hncDir, iface string, restoreIfindex in
 	}
 	// 5) 汇总: 只有全部已下发且已核验才算「已核验」; 读不回来时只算「已下发」。
 	switch {
+	case len(res.Errors) == 0 && snap.rootScope.incomplete():
+		res.OK = true
+		res.Status = actionStatusPartial
+		res.Detail = snap.rootScope.detail()
+		if snap.upDeferred {
+			res.Detail += "。上行等待 IFB 能力恢复"
+		}
 	case len(res.Errors) == 0 && snap.upDeferred:
 		res.OK = true
 		res.Status = actionStatusPartial
@@ -177,7 +186,7 @@ func verifyRootShaperReadbackInDir(dir, iface string, ifidx int, snap ArbiterSna
 	if !scope.recorded {
 		scope = captureShaperScope(dir, iface, ifidx, snap.EffectiveDownKbps, snap.EffectiveUpKbps)
 	}
-	if scope.down.idx == 0 && scope.up.idx == 0 && snap.EffectiveDownKbps <= 0 && snap.EffectiveUpKbps <= 0 {
+	if !scope.hasDownRoot() && scope.up.idx == 0 && snap.EffectiveDownKbps <= 0 && snap.EffectiveUpKbps <= 0 {
 		return nil, true
 	}
 	changed := false
@@ -238,13 +247,47 @@ func verifyRootShaperReadbackInDir(dir, iface string, ifidx int, snap ArbiterSna
 			errs = append(errs, fmt.Sprintf("%s 1:1 突发量不匹配，buffer=%d cbuffer=%d 刻度，目标 %d 字节", name, st.Buffer, st.CBuffer, profile.burst(want)))
 		}
 	}
-	check(iface, iface+" 下行", scope.down, ifidx, snap.EffectiveDownKbps)
+	h := getDPTierHooks()
+	if !scope.matchesTopology(h, dir, iface) {
+		return errors.Join(errHTBIncompleteRollback, errors.New("读回时 Wi-Fi 下游拓扑已改变")), false
+	}
+	if len(scope.ports) == 0 {
+		check(iface, iface+" 下行", scope.down, ifidx, snap.EffectiveDownKbps)
+	} else {
+		for _, p := range scope.ports {
+			if p.down.idx <= 0 {
+				continue
+			}
+			idx, e := h.ifaceIndex(p.name)
+			if e != nil {
+				idx = 0
+			}
+			check(p.name, p.name+" 下行", p.down, idx, p.kbps)
+		}
+	}
 	if !snap.upDeferred && (scope.up.idx != 0 || snap.EffectiveUpKbps > 0) {
 		idx, err := resolveIfaceIndexForRestore("ifb0")
 		if err != nil {
 			idx = 0
 		}
 		check("ifb0", "ifb0 上行", scope.up, idx, snap.EffectiveUpKbps)
+		if snap.EffectiveUpKbps > 0 && idx > 0 {
+			ports := scope.ports
+			if len(ports) == 0 {
+				ports = []shaperPort{{name: iface, idx: ifidx}}
+			}
+			for _, p := range ports {
+				if p.missingUp {
+					continue
+				}
+				if cur, e := h.ifaceIndex(p.name); e != nil || cur != p.idx {
+					changed = true
+					errs = append(errs, p.name+" 上传入口代次已变化")
+				} else if !h.ifbPathReady(p.idx, idx) {
+					errs = append(errs, p.name+" 上行未覆盖到当前 ifb0 的全部协议和来源")
+				}
+			}
+		}
 	}
 	if len(errs) > 0 {
 		err := errors.New(strings.Join(errs, "; "))

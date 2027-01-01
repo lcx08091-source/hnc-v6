@@ -316,6 +316,7 @@ func calTestInput(t *testing.T, xtFile string, factor float64) calInput {
 		Xt:   loadFixture(t, xtFile, keepCell),
 		Uid:  loadFixture(t, "android13_uid.txt", keepTether),
 		Subs: calParseSiminfo(calSiminfo), Days: hncCycleDays(factor),
+		Coverage: puCoverage{From: calCycle.Unix(), Through: calNow.Unix()},
 		Earliest: "20260815", BootTime: calBoot}
 }
 
@@ -374,6 +375,7 @@ func TestCalComputeDrift(t *testing.T) {
 	// 流量太小 → ok + low_volume
 	in := calTestInput(t, "android14_full.txt", 0.5)
 	in.Now = time.Date(2026, 9, 1, 12, 0, 0, 0, calTZ)
+	in.Coverage.Through = in.Now.Unix()
 	in.Days = in.Days[:1]
 	r = calCompute(in)
 	if r.Status != "ok" || !r.LowVolume {
@@ -392,7 +394,7 @@ func TestCalComputeUnavailable(t *testing.T) {
 	}
 	// HNC 没数据: 系统数值照给, 状态 unavailable
 	in := calTestInput(t, "android12_full.txt", 1)
-	in.Earliest, in.Days = "", nil
+	in.Earliest, in.Days, in.Coverage = "", nil, puCoverage{}
 	r = calCompute(in)
 	if r.Status != "unavailable" || r.Reason != "hnc_no_data" || !r.NetstatsOK || r.NetstatsCellTotal != calSlot1Cyc+calSlot2Cyc {
 		t.Fatalf("%+v", r)
@@ -407,29 +409,29 @@ func TestCalWindowStart(t *testing.T) {
 		}
 		return d
 	}
-	// 周期当天 0 点就有数据 → 全周期
-	ws, full, why := calWindowStart(calCycle, []*puDay{day("20260901", 0, 5)}, "20260901", calNow)
+	// 周期当天 0 点已建立基线且持续采样 → 全周期
+	ws, full, why := calWindowStart(calCycle, []*puDay{day("20260901", 0, 5)}, "20260901", calNow, puCoverage{From: calCycle.Unix(), Through: calNow.Unix()})
 	if !full || !ws.Equal(calCycle) || why != "" {
 		t.Errorf("full: %v %v %q", ws, full, why)
 	}
 	// 周期中途装机, 已过一天以上 → 次日零点
-	ws, full, _ = calWindowStart(calCycle, []*puDay{day("20260920", 14, 15)}, "20260920", calNow)
+	ws, full, _ = calWindowStart(calCycle, []*puDay{day("20260920", 14, 15)}, "20260920", calNow, puCoverage{})
 	if full || !ws.Equal(time.Date(2026, 9, 21, 0, 0, 0, 0, calTZ)) {
 		t.Errorf("partial: %v %v", ws, full)
 	}
 	// 今天刚装: 第一个有数据的小时的下一个整点
-	ws, _, why = calWindowStart(calCycle, []*puDay{day("20260930", 9)}, "20260930", calNow)
+	ws, _, why = calWindowStart(calCycle, []*puDay{day("20260930", 9)}, "20260930", calNow, puCoverage{})
 	if !ws.Equal(time.Date(2026, 9, 30, 10, 0, 0, 0, calTZ)) || why != "" {
 		t.Errorf("today: %v %q", ws, why)
 	}
 	// 不满 1 小时
-	_, _, why = calWindowStart(calCycle, []*puDay{day("20260930", 11)}, "20260930", calNow)
+	_, _, why = calWindowStart(calCycle, []*puDay{day("20260930", 11)}, "20260930", calNow, puCoverage{})
 	if why != "hnc_history_too_short" {
 		t.Errorf("short: %q", why)
 	}
 	// 非零点窗口: 只比总量, 每卡 pct 不给
 	in := calTestInput(t, "android14_full.txt", 1)
-	in.Earliest = "20260930"
+	in.Earliest, in.Coverage = "20260930", puCoverage{}
 	in.Days = []*puDay{mkPuDay("20260930", map[string][2]uint64{"1|中国移动": {5 * mib, 1 * mib}}, map[int]uint64{8: mib})}
 	in.Days[0].Hours["8"].Cell = [2]uint64{}
 	r := calCompute(in)
@@ -563,11 +565,12 @@ func TestCalibratorCheckAndAttach(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// 周期前一天的文件 → 全周期覆盖
+	// 已从周期前一天持续采样
 	if err := puSaveDay(dir, newPuDay("20260831")); err != nil {
 		t.Fatal(err)
 	}
 	pu := newPuEngine(dir, puEnv{})
+	pu.coverage = puCoverage{From: calCycle.AddDate(0, 0, -1).Unix(), Through: calNow.Unix()}
 	c := calInstall(dir, fakeCalEnv(t, "android14_full.txt"))
 	defer func() { calReg.mu.Lock(); delete(calReg.m, dir); calReg.mu.Unlock() }()
 	c.check(calNow, pu)
@@ -589,7 +592,7 @@ func TestCalibratorCheckAndAttach(t *testing.T) {
 	// auto: 只加 netstats_cycle_used
 	resp := map[string]interface{}{}
 	rows := row()
-	puCalAttach(dir, cfg, calCycle, calNow, resp, rows)
+	puCalAttach(calSnapshot(dir), cfg, calCycle, calNow, resp, rows)
 	if resp["primary_source"] != "hnc" || rows[0]["netstats_cycle_used"] != uint64(calSlot1Cyc) || rows[0]["cycle_used"] != uint64(123) {
 		t.Fatalf("auto %v %v", resp["primary_source"], rows[0])
 	}
@@ -599,7 +602,7 @@ func TestCalibratorCheckAndAttach(t *testing.T) {
 	}
 	cfg = puLoadConfig(dir)
 	resp, rows = map[string]interface{}{}, row()
-	puCalAttach(dir, cfg, calCycle, calNow, resp, rows)
+	puCalAttach(calSnapshot(dir), cfg, calCycle, calNow, resp, rows)
 	if resp["primary_source"] != "netstats" || rows[0]["cycle_used"] != uint64(calSlot1Cyc) || rows[0]["hnc_cycle_used"] != uint64(123) ||
 		rows[0]["cycle_used_source"] != "netstats" || rows[1]["cycle_used"] != uint64(calSlot2Cyc) {
 		t.Fatalf("prefer %v", rows)
@@ -612,19 +615,19 @@ func TestCalibratorCheckAndAttach(t *testing.T) {
 		t.Errorf("%+v", cal)
 	}
 	// prefer 的告警用量
-	used := puCalPreferUsed(dir, cfg, calCycle, calNow, map[int]*puSimAgg{1: {Rx: 1, Tx: 1, Carrier: "中国移动"}})
+	used := puCalPreferUsed(calSnapshot(dir), cfg, calCycle, calNow, map[int]*puSimAgg{1: {Rx: 1, Tx: 1, Carrier: "中国移动"}})
 	if used[1].Rx+used[1].Tx != calSlot1Cyc || used[1].Carrier != "中国移动" || used[2].Rx+used[2].Tx != calSlot2Cyc {
 		t.Errorf("prefer used %+v %+v", used[1], used[2])
 	}
 	// 结果过期 → 不替换
 	resp, rows = map[string]interface{}{}, row()
-	puCalAttach(dir, cfg, calCycle, calNow.Add(3*time.Hour), resp, rows)
+	puCalAttach(calSnapshot(dir), cfg, calCycle, calNow.Add(3*time.Hour), resp, rows)
 	if resp["primary_source"] != "hnc" || rows[0]["cycle_used"] != uint64(123) || !resp["calibration"].(*calResult).Stale {
 		t.Errorf("stale %v", rows[0])
 	}
 	// 计费日改了 → 周期不一致, 不替换
 	resp, rows = map[string]interface{}{}, row()
-	puCalAttach(dir, cfg, calCycle.AddDate(0, 0, 4), calNow, resp, rows)
+	puCalAttach(calSnapshot(dir), cfg, calCycle.AddDate(0, 0, 4), calNow, resp, rows)
 	if resp["primary_source"] != "hnc" || resp["calibration"].(*calResult).Reason != "cycle_changed" {
 		t.Errorf("cycle changed %v", resp["calibration"])
 	}
@@ -647,7 +650,7 @@ func TestCalibratorCheckAndAttach(t *testing.T) {
 		t.Errorf("off mode ran=%v %+v", ran, c.result())
 	}
 	resp = map[string]interface{}{}
-	puCalAttach(dir, puLoadConfig(dir), calCycle, calNow, resp, row())
+	puCalAttach(calSnapshot(dir), puLoadConfig(dir), calCycle, calNow, resp, row())
 	if resp["calibration"].(*calResult).Reason != "disabled" {
 		t.Errorf("%+v", resp["calibration"])
 	}
@@ -885,7 +888,7 @@ func TestCalibrationCarrierAnchorNoDoubleCountAndAutoPromoteAlert(t *testing.T) 
 	rows := []map[string]interface{}{
 		{"slot": 1, "cycle_used": uint64(350 * mib), "plan_bytes": uint64(4 * puGiB), "used_pct": 0.0},
 	}
-	puCalAttach(dir, cfg, calCycle, calNow, resp, rows)
+	puCalAttach(calSnapshot(dir), cfg, calCycle, calNow, resp, rows)
 
 	// 期望值: 3.5 GiB + 150 MiB, 绝不能把 autoPromote 的 3150MB 减去 HNC AnchorBase 200MB 重复累加出 6.38 GiB!
 	wantCalibrated := uint64(math.Round(3.5*puGiB)) + uint64(150*mib)
@@ -903,7 +906,7 @@ func TestCalibrationCarrierAnchorNoDoubleCountAndAutoPromoteAlert(t *testing.T) 
 	rows2 := []map[string]interface{}{
 		{"slot": 1, "cycle_used": uint64(350 * mib), "plan_bytes": uint64(4 * puGiB), "used_pct": 0.0},
 	}
-	puCalAttach(dir, cfgNoNsBase, calCycle, calNow, map[string]interface{}{}, rows2)
+	puCalAttach(calSnapshot(dir), cfgNoNsBase, calCycle, calNow, map[string]interface{}{}, rows2)
 	wantPostAnchor := uint64(math.Round(3.5*puGiB)) + uint64(160*mib)
 	if rows2[0]["cycle_used"] != wantPostAnchor {
 		t.Fatalf("PostAnchorTotal fallback mismatch: got %v, want %d", rows2[0]["cycle_used"], wantPostAnchor)

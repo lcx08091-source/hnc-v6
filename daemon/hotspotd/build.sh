@@ -49,8 +49,8 @@ if [ -n "${ANDROID_NDK:-}" ]; then
 fi
 # v5.22: 优先用 NDK llvm-strip —— host 的 GNU strip 不认 ARM/AArch64 ELF,
 # 原来的 `strip ... || true` 实际静默失败, 产物从未被 strip。
-STRIP=strip
-[ -n "${TOOLCHAIN:-}" ] && [ -x "$TOOLCHAIN/bin/llvm-strip" ] && STRIP="$TOOLCHAIN/bin/llvm-strip"
+STRIP=${STRIP:-strip}
+[ -n "${TOOLCHAIN:-}" ] && STRIP="$TOOLCHAIN/bin/llvm-strip"
 
 # ── v5.0.0-beta.4 hotfix6: 编 third_party libs (zlib, libelf, libbpf) ──
 # v5.22: 按 arch 分目录(与 build_libs.sh 同一规则), 防止 arm 链接到 arm64 的 libbpf.a
@@ -89,7 +89,7 @@ $CC $CFLAGS \
 # 包装(bpf.c),不调 bpf_object__*/ring_buffer__*,故链接器不会拉入需要 libelf/libz
 # 的 libbpf.c/elf.c/btf.c 目标 → 无需这两个库(且我们只有 glibc 版,链了反而炸)。
 
-"$STRIP" "$OUT" 2>/dev/null || true
+"$STRIP" "$OUT"
 echo "[build] OK: $(ls -lh "$OUT" | awk '{print $5}')  $OUT"
 
 # 复制到 bin/(v5.22: arm64 仍是 bin/ 原路径; arm → bin/armeabi-v7a/,
@@ -123,7 +123,7 @@ if [ -f mdns_resolve.c ]; then
         -DHNC_VERSION="\"${HNC_VER}\"" \
         -o "$BINDIR/mdns_resolve" mdns_resolve.c \
         $LDFLAGS
-    "$STRIP" "$BINDIR/mdns_resolve" 2>/dev/null || true
+    "$STRIP" "$BINDIR/mdns_resolve"
     chmod 755 "$BINDIR/mdns_resolve"
     echo "[build] OK: $(ls -lh "$BINDIR/mdns_resolve" | awk '{print $5}')  $BINDIR/mdns_resolve"
 fi

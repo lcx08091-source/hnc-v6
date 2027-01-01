@@ -52,7 +52,10 @@ hn_rules() {
 ap=$(cat "$HNC_DIR/active")
 [ -n "$ap" ] || exit 1
 vpn=false; [ ! -f "$HNC_DIR/vpn" ] || vpn=true
-echo "{\"iface\":\"$ap\",\"local_upstream\":\"rmnet0\",\"vpn_active\":$vpn,\"wifi_tether\":[],\"default_route_ifaces\":[\"rmnet0\"],\"method\":\"wifi_softap\",\"authoritative\":true}" > "$HNC_DIR/run/iface_detect.json"
+upstream=rmnet0
+[ ! -e "$HNC_DIR/blank-route" ] || upstream=""
+[ ! -e "$HNC_DIR/changed-route" ] || upstream=rmnet1
+echo "{\"iface\":\"$ap\",\"local_upstream\":\"$upstream\",\"vpn_active\":$vpn,\"wifi_tether\":[],\"default_route_ifaces\":[\"rmnet0\"],\"method\":\"wifi_softap\",\"authoritative\":true}" > "$HNC_DIR/run/iface_detect.json"
 echo "$ap"
 STUB
     {
@@ -103,15 +106,19 @@ STUB
     hn_owner="$HNC_DIR/run/hotspot_nat.owner"
 }
 hn_own() { cat "$HNC_DIR"/rules.* | grep -c 'hnc-hs-'; }
-# 独立模式的 BusyBox ash 优先使用内置 ip，忽略 PATH 中的测试接口。
-# 只在本用例的子 shell 中绑定已有夹具，仍执行原脚本及完整参数。
 hn_nat() {
-    PATH="$HNC_DIR/stub:$PATH" sh -c '
-        ip() { "$HNC_DIR/stub/ip" "$@"; }
-        . "$0"
-    ' "$HNC_DIR/bin/hnc_hotspot_nat.sh" "$@"
+    IP_BIN="$HNC_DIR/stub/ip" PATH="$HNC_DIR/stub:$PATH" sh "$HNC_DIR/bin/hnc_hotspot_nat.sh" "$@"
 }
 hn_count() { grep -c " $1 " "$HNC_DIR/ipt.calls" 2>/dev/null; }
+
+test_start "热点转发核对地址时绑定已选 ip，不用其他工具的网段撤销同代规则"
+hn_rules
+hn_nat apply ap0 rmnet0; initial=$?
+printf '#!%s\nexit 1\n' "$HNC_TEST_SH" > "$HNC_DIR/ip-unavailable"
+chmod +x "$HNC_DIR/ip-unavailable"
+sed -i 's,43.159/25,44.159/25,' "$HNC_DIR/stub/ip"
+IP_BIN="$HNC_DIR/ip-unavailable" PATH="$HNC_DIR/stub:$PATH" sh "$HNC_DIR/bin/hnc_hotspot_nat.sh" check ap0 7; unreadable=$?
+assert_eq "0 75 3" "$initial $unreadable $(hn_own)" && assert_file_exists "$hn_owner" && test_pass
 
 test_start "hotspot NAT: source prefix, repeated apply, migration and foreign rule preservation"
 hn_rules
@@ -306,3 +313,33 @@ rm "$HNC_DIR/unknown"
 hn_nat cleanup; cleared=$?
 assert_eq "0 0 0" "$rc $deferred $cleared" && assert_eq "$before" "$after" &&
     assert_eq 0 "$(hn_own)" && assert_contains "$(cat "$HNC_DIR/logs/hotspot.log")" "handoff deferred" && test_pass
+test_start "手工共享出口为空时拒绝新装，保留已登记绑定供恢复或交接重试"
+hn_rules
+touch "$HNC_DIR/blank-route"
+hn_nat apply ap0 rmnet0; initial=$?
+empty=$(hn_own)
+rm "$HNC_DIR/blank-route"
+hn_nat apply ap0 rmnet0; added=$?
+saved=$(cat "$hn_owner")
+touch "$HNC_DIR/blank-route"
+hn_nat check ap0 7; deferred=$?
+hn_nat handoff; warm=$?
+held=$(cat "$hn_owner")
+left=$(hn_own)
+rm "$HNC_DIR/blank-route"
+hn_nat check ap0 7; recovered=$?
+restored=$(hn_own)
+touch "$HNC_DIR/changed-route"
+hn_nat check ap0 7; changed=$?
+assert_ne 0 "$initial" && assert_eq 0 "$empty" &&
+    assert_eq "0 75 0 3" "$added $deferred $warm $left" && assert_eq "$saved" "$held" &&
+    assert_eq "0 3 0 0" "$recovered $restored $changed $(hn_own)" &&
+    assert_eq 3 "$(hn_count -A)" && test_pass
+
+test_start "出口不可读且接口已经换代时清理旧手工绑定"
+hn_rules
+hn_nat apply ap0 rmnet0; added=$?
+touch "$HNC_DIR/blank-route"
+echo 20 > "$HNC_SYS_NET/rmnet0/ifindex"
+hn_nat handoff; cleaned=$?
+assert_eq "0 0 0" "$added $cleaned $(hn_own)" && test_pass

@@ -330,7 +330,16 @@ func (c *radioTrialController) canFinishExternal() bool {
 		radioRemaining(c.uncertainUntil) <= 0 && (c.modem.rechecks >= modemRecheckLimit || p.Attempts >= cardAutoRestores)
 }
 
-func (c *radioTrialController) offerExternalReview() radioLockStatus {
+// 仅回执试用开始于当前活动卡。停止恢复需要两次确认它仍在用，默认卡可为另一张。
+// 这里额外检查角色连续性，普通恢复仍按原订阅和基带路由执行。
+func (p *radioPending) externalCardsMatch(first, next cardMap) bool {
+	return sameCards(first, next) && first.frame.active == p.Slot && next.frame.active == p.Slot &&
+		first.frame.preferred == next.frame.preferred && next.frame.peerOK(p) &&
+		radioComparable(next.frame.slots[p.Slot-1].mask) == radioComparable(p.Before)
+}
+
+func (c *radioTrialController) offerExternalReview(m cardMap) radioLockStatus {
+	c.modem.externalDefault = m.frame.preferred
 	c.modem.externalReview = radioChallenge()
 	c.modem.detail = "自动核对已结束。基带仍仅有回执，未能证实解除。请先通过独立的厂商工具核对。 已保留恢复记录。"
 	return c.lockStatus()
@@ -343,12 +352,13 @@ func (c *radioTrialController) reviewExternal(ctx context.Context, finish bool) 
 	c.modem.externalReview = ""
 	p := c.trial
 	interrupted := func() radioLockStatus {
-		c.modem.detail = "未能再次核实原卡与策略，保留恢复记录。请在本机核对后再试。"
+		c.modem.detail = "未能连续核实原卡、上网卡与策略，保留恢复记录。请在本机核对后再试。"
 		return c.lockStatus()
 	}
 	if !c.canFinishExternal() || !c.ownsRecord() {
 		return interrupted()
 	}
+	var first cardMap
 	for i := 0; i < 2; i++ {
 		if i > 0 && !waitLockReadback(ctx) {
 			return interrupted()
@@ -362,9 +372,14 @@ func (c *radioTrialController) reviewExternal(ctx context.Context, finish bool) 
 			!v.original || v.emptyNR || ctx.Err() != nil {
 			return interrupted()
 		}
+		if i == 0 {
+			first = m
+		} else if !p.externalCardsMatch(first, m) || finish && m.frame.preferred != c.modem.externalDefault {
+			return interrupted()
+		}
 	}
 	if !finish {
-		return c.offerExternalReview()
+		return c.offerExternalReview(first)
 	}
 	return c.finishLock("ended_external", "已按你的核对结果停止本次恢复。未下发指令，HNC 无法确认已解锁。")
 }
@@ -475,10 +490,9 @@ func (c *radioTrialController) restoreLock(manual bool) radioLockStatus {
 	}
 	if q := p.Modem.QMI; q != nil && q.AckTrial71 && !v.emptyNR {
 		if !p.Modem.ClearAck {
-			if c.canFinishExternal() && sameCards(m, again) && again.frame.peerOK(p) &&
-				radioComparable(again.frame.slots[p.Slot-1].mask) == radioComparable(p.Before) &&
+			if c.canFinishExternal() && p.externalCardsMatch(m, again) &&
 				q.Base.Same(*v.snapshot) && q.Base.Same(*w.snapshot) {
-				return c.offerExternalReview()
+				return c.offerExternalReview(again)
 			}
 			return pause("5G 查询仅有回执，未核实本次目标和撤销回执。不会盲目解锁，请核对网络及原有设置。")
 		}

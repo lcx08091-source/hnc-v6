@@ -1,0 +1,15 @@
+KernelSU-Next 1.0.0	-	KernelSU-Next	high
+KernelSU-Next 1.0.0	data/com.sukisu.ultra	KernelSU-Next	medium
+KernelSU-Next 1.0.0	adb/kpm	KernelSU-Next	medium
+KernelSU-Next 1.0.0	adb/modules/susfs4ksu	KernelSU-Next	high
+KernelSU-Next 1.0.0	data/com.sukisu.ultra data/com.rifsxd.ksunext	KernelSU-Next	medium
+SukiSU Ultra 4.0.0	-	SukiSU	high
+SukiSU Ultra 4.0.0	data/com.rifsxd.ksunext	SukiSU	medium
+KernelSU ksud 1.0.0	data/com.rifsxd.ksunext	KernelSU-Next	high
+KernelSU ksud 1.0.0	adb/kpm	SukiSU	medium
+KernelSU ksud 1.0.0	data/com.sukisu.ultra data/com.rifsxd.ksunext	KernelSU 系(分支线索冲突)	low
+KernelSU ksud 4.2.0	adb/modules/susfs4ksu	KernelSU 系(可能为 SukiSU)	low
+KernelSU-Next 1.0.0	user_de/0/com.sukisu.ultra	KernelSU-Next	medium
+SukiSU Ultra 4.0.0	user_de/0/com.rifsxd.ksunext	SukiSU	medium
+KernelSU ksud 1.0.0	user_de/0/com.sukisu.ultra	SukiSU	high
+KernelSU-Next SukiSU 1.0.0	-	KernelSU 系(分支线索冲突)	low

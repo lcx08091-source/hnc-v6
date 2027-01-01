@@ -83,32 +83,34 @@ func (c *limitCtl) syncPendingLimits(stop <-chan struct{}, queue *pendingLimitQu
 		return 0
 	}
 	// 调度退避可由测试时钟推进。文件年龄始终使用实际观测时间。
-	devices, err := readLimitLiveDevices(c.hncDir, iface, time.Now())
+	ports := activeLimitPorts(c.hncDir, iface)
+	devices, err := readLimitLiveDevicesForPorts(c.hncDir, ports.names, time.Now())
 	if err != nil && !os.IsNotExist(err) {
 		return 0
 	}
 	supported, known := readUplinkCapability(c.hncDir)
 	var macs []string
-	var v6 map[string]string
-	scanV6 := queue.ipv6Iface != iface || !now.Before(queue.nextIPv6Scan)
+	var neighbors map[string]pendingLimitNeighbor
+	scanKey := strings.Join(ports.names, " ")
+	scanV6 := queue.ipv6Iface != scanKey || !now.Before(queue.nextIPv6Scan)
 	for mac, dm := range candidates {
 		if !anyToRuleBool(dm["limit_pending_sync"]) && (!known || !supported) {
 			continue
 		}
-		if d, ok := devices[mac]; ok {
+		if d, ok := devices[mac]; !ports.needsIPv6(d, ok) {
 			if d.Online {
 				macs = append(macs, mac)
 			}
 			continue
 		}
-		// 缺少一条记录与明确离线是两种状态。只在前者查询 IPv6，所有候选共享快照。
+		// 缺行或仅缺 IPv4 时查询当前 IPv6，所有候选共享快照。
 		if scanV6 {
 			scanV6 = false
-			queue.ipv6Iface = iface
+			queue.ipv6Iface = scanKey
 			queue.nextIPv6Scan = now.Add(30 * time.Second)
-			v6 = pendingLimitIPv6(iface)
+			neighbors = ports.neighbors()
 		}
-		if v6[mac] != "" {
+		if n := neighbors[mac]; n.key != "" && (devices[mac].Iface == "" || devices[mac].Iface == n.iface) {
 			macs = append(macs, mac)
 		}
 	}
@@ -141,7 +143,13 @@ func (c *limitCtl) syncPendingLimits(stop <-chan struct{}, queue *pendingLimitQu
 		if up != "0" && down == "0" && known && !supported {
 			continue
 		}
-		key := iface + "|" + devices[mac].IP + "|" + v6[mac] + "|" + down + "|" + up + "|" + strconv.FormatBool(known && supported)
+		port := ports.devicePort(devices[mac])
+		var neighbor pendingLimitNeighbor
+		if d, present := devices[mac]; ports.needsIPv6(d, present) {
+			neighbor = neighbors[mac]
+			port = neighbor.iface
+		}
+		key := port + "|" + strconv.Itoa(ports.index[port]) + "|" + devices[mac].IP + "|" + neighbor.key + "|" + down + "|" + up + "|" + strconv.FormatBool(known && supported)
 		retry := queue.retries[mac]
 		if retry.key == key && now.Before(retry.after) {
 			continue
@@ -159,12 +167,14 @@ func (c *limitCtl) syncPendingLimits(stop <-chan struct{}, queue *pendingLimitQu
 		unchanged := err == nil && found && (limitWrite{expected: dm}).matches(current) &&
 			readHotspotIfaceName(c.hncDir) == iface && !cleanupRulesSuppressed(c.hncDir)
 		if unchanged {
-			latest, e := readLimitLiveDevices(c.hncDir, iface, time.Now())
-			if key := v6[mac]; key != "" {
-				_, present := latest[mac]
-				unchanged = (e == nil || os.IsNotExist(e)) && !present && pendingLimitIPv6(iface)[mac] == key
+			currentPorts := activeLimitPorts(c.hncDir, iface)
+			latest, e := readLimitLiveDevicesForPorts(c.hncDir, currentPorts.names, time.Now())
+			unchanged = currentPorts.index[port] == ports.index[port] && currentPorts.index[iface] == ports.index[iface] && latest[mac] == devices[mac]
+			if neighbor.key != "" {
+				d, present := latest[mac]
+				unchanged = unchanged && (e == nil || os.IsNotExist(e)) && currentPorts.needsIPv6(d, present) && currentPorts.neighbors()[mac] == neighbor
 			} else {
-				unchanged = e == nil && latest[mac] == devices[mac]
+				unchanged = unchanged && e == nil
 			}
 		}
 		var result actionResp

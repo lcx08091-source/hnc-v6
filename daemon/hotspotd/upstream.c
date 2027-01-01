@@ -106,40 +106,44 @@ done:
     }
 }
 
-static int is_vpn_or_tunnel_iface(const char *name)
+/* 与 ./bin/hnc_iface.sh 的蜂窝、以太口及 Wi-Fi STA 分类保持一致。
+ * 所有来源使用同一许可表，隧道、聚合口、CLAT 和 USB 等下游不能据此拿到配额。 */
+static int physical_upstream(const char *name, const char *hs_iface)
 {
-    if (!name || name[0] == '\0') return 0;
-    return strncmp(name, "tun",   3) == 0 ||
-           strncmp(name, "tap",   3) == 0 ||
-           strncmp(name, "ppp",   3) == 0 ||
-           strncmp(name, "wg",    2) == 0 ||
-           strncmp(name, "gre",   3) == 0 ||
-           strncmp(name, "ipsec", 5) == 0;
+    if (!name || !*name || (hs_iface && !strcmp(name, hs_iface))) return 0;
+    if (!strcmp(name, "wlan0")) return 1;
+    static const char *const prefixes[] = {
+        "rmnet_data", "rmnet", "ccmni", "sipa_eth", "gti", "wwan", "eth", "seth_"
+    };
+    for (size_t i = 0; i < sizeof(prefixes)/sizeof(*prefixes); i++) {
+        size_t len = strlen(prefixes[i]);
+        if (strncmp(name, prefixes[i], len)) continue;
+        const char *suffix = name + len;
+        if (!strcmp(prefixes[i], "seth_")) {
+            size_t n = strspn(suffix, "abcdefghijklmnopqrstuvwxyz");
+            if (!n) return 0;
+            suffix += n;
+        }
+        return *suffix && !suffix[strspn(suffix, "0123456789")];
+    }
+    return 0;
 }
 
-static int is_excluded_downstream_iface(const char *name, const char *hs_iface)
+static int looks_like_uplink_iface(const char *name)
 {
-    if (!name || name[0] == '\0') return 1;
-    if (hs_iface && hs_iface[0] != '\0' && strcmp(name, hs_iface) == 0)
-        return 1;
-    if (strcmp(name, "lo") == 0) return 1;
-    if (strncmp(name, "dummy",   5) == 0) return 1;
-    if (strncmp(name, "ifb",     3) == 0) return 1;
-    if (strncmp(name, "r_rmnet", 7) == 0) return 1;
-    if (strncmp(name, "wlan1",   5) == 0) return 1;
-    if (strncmp(name, "wlan2",   5) == 0) return 1;
-    if (strncmp(name, "wlan3",   5) == 0) return 1;
-    if (strncmp(name, "softap",  6) == 0) return 1;
-    if (strncmp(name, "ap_br_",  6) == 0) return 1;
-    if (strncmp(name, "ap",      2) == 0) return 1;
-    if (strncmp(name, "swlan",   5) == 0) return 1;
-    if (strncmp(name, "wigig",   5) == 0) return 1;
-    if (strncmp(name, "rndis",   5) == 0) return 1;
-    if (strncmp(name, "ncm",     3) == 0) return 1;
-    if (strncmp(name, "usb",     3) == 0) return 1;
-    if (strncmp(name, "bt-pan",  6) == 0) return 1;
-    if (strncmp(name, "p2p",     3) == 0) return 1;
-    return 0;
+    char hs_iface[IFNAMSIZ];
+    get_known_hs_iface(hs_iface);
+    return physical_upstream(name, hs_iface);
+}
+
+int upstream_is_current(int idx, const char *expected)
+{
+    char name[IFNAMSIZ];
+    if (idx <= 0 || !if_indextoname((unsigned)idx, name) ||
+        (expected && strcmp(name, expected))) return 0;
+    /* 同一 wlan0 也可能在探测与写入之间从 STA 切换为热点。 */
+    if (!strcmp(name, "wlan0")) refresh_known_hs_iface();
+    return looks_like_uplink_iface(name) && if_nametoindex(name) == (unsigned)idx;
 }
 
 /* ══════════════════════════════════════════════════════════
@@ -248,8 +252,7 @@ static int detect_via_netlink_getroute(const char *hs_iface,
                         if (oif > 0U && oif <= 65535U) {
                             char iface[IFNAMSIZ] = {0};
                             if (if_indextoname(oif, iface) != NULL) {
-                                if (is_vpn_or_tunnel_iface(iface) ||
-                                    is_excluded_downstream_iface(iface, hs_iface)) {
+                                if (!physical_upstream(iface, hs_iface)) {
                                     fprintf(stderr, "[upstream] Tier1(nl): skipping iface '%s'\n", iface);
                                     if (saw_excluded_out) *saw_excluded_out = 1;
                                     return -1;
@@ -329,8 +332,7 @@ static int detect_via_udp_connect(const char *hs_iface,
 
         char iface[IFNAMSIZ];
         snprintf(iface, sizeof(iface), "%.*s", IFNAMSIZ - 1, ifr_buf[i].ifr_name);
-        if (is_vpn_or_tunnel_iface(iface) ||
-            is_excluded_downstream_iface(iface, hs_iface)) {
+        if (!physical_upstream(iface, hs_iface)) {
             fprintf(stderr, "[upstream] Tier1(udp): skipping iface '%s'\n", iface);
             if (saw_excluded_out) *saw_excluded_out = 1;
             return -1;
@@ -387,10 +389,9 @@ int upstream_detect_via_ip_route(int *ifindex_out,
             iface[i] = dev[i];
             i++;
         }
-        if (i == 0) continue;
+        if (i == 0 || (dev[i] && !isspace((unsigned char)dev[i]))) continue;
 
-        if (is_vpn_or_tunnel_iface(iface) ||
-            is_excluded_downstream_iface(iface, hs_iface)) {
+        if (!physical_upstream(iface, hs_iface)) {
             fprintf(stderr, "[upstream] Tier1(ip): skipping iface '%s'\n", iface);
             continue;
         }
@@ -409,25 +410,6 @@ int upstream_detect_via_ip_route(int *ifindex_out,
 /* ══════════════════════════════════════════════════════════
  * Tier 2: /proc/net/route 唯一最低 metric 默认路由兜底
  * ══════════════════════════════════════════════════════════ */
-
-static int looks_like_uplink_iface(const char *name)
-{
-    if (!name || is_vpn_or_tunnel_iface(name)) return 0;
-    char hs_iface[IFNAMSIZ];
-    get_known_hs_iface(hs_iface);
-    if (is_excluded_downstream_iface(name, hs_iface))
-        return 0;
-
-    if (strncmp(name, "rmnet",    5) == 0) return 1;
-    if (strncmp(name, "ccmni",    5) == 0) return 1;
-    if (strncmp(name, "sipa_eth", 8) == 0) return 1;
-    if (strncmp(name, "seth_",    5) == 0) return 1;
-    if (strncmp(name, "gti",      3) == 0) return 1;
-    if (strncmp(name, "wwan",     4) == 0) return 1;
-    if (strncmp(name, "eth",      3) == 0) return 1;
-    if (strcmp(name,  "wlan0")       == 0) return 1;
-    return 0;
-}
 
 static int upstream_detect_via_proc_route_file(FILE *f, int *ifindex_out,
                                                 char *ifname_out, size_t ifname_size)
@@ -481,39 +463,8 @@ int upstream_detect_via_proc_route(int *ifindex_out,
     return rc;
 }
 
-/* ══════════════════════════════════════════════════════════
- * Tier 3: BPF upstream4_map 反查 (alpha.4 P0-C)
- *
- * 原理:
- *   ColorOS 有 BPF tethering. 当有流量经过 HNC, upstream4_map 已被 Android
- *   framework 填满 (flow → upstream info). 每条 value[0] 就是真实物理上游
- *   ifindex.
- *
- * 为什么 Tier 3 要先行 (优先于 Tier 1/2):
- *   1. 最准确: BPF map 里就是 framework 认定的物理上游, 跟 HTB offload 用的是
- *      同一个 ifindex, 写 limit 必然命中
- *   2. 最可靠: hotspotd 本身已经打开 BPF (adapter_bpf), 同一 SELinux 上下文下
- *      读另一个 map 不会被挡; 而 popen("ip ...") 在 daemon domain 下
- *      可能被阻挡
- *   3. 免 VPN 干扰: tun0/wg0 不会出现在 tethering BPF map 里 (framework 只
- *      给 physical upstream 建 entry)
- *
- * 实现:
- *   - 打开 /sys/fs/bpf/tethering/map_offload_tether_upstream4_map
- *   - 用 BPF_MAP_GET_NEXT_KEY 枚举 (key=NULL → first)
- *   - 读 value, value[0] = upstream ifindex (AOSP TetherUpstream4Value struct)
- *   - if_indextoname 转 ifname
- *
- * Value 结构 (AOSP packages/modules/Connectivity/Tethering/bpf_progs/offload.h):
- *   struct TetherUpstream4Value {
- *       __u32 oif;           ← value[0], 本函数要的
- *       struct ethhdr macHeader;
- *       __u16 pmtu;
- *       ...
- *   };
- *   只要前 4 字节 u32, 不需完整 struct 对齐
- * ══════════════════════════════════════════════════════════ */
-
+/* 共享流的 oif 比配额键更能反映当前出口。两张表都可能同时出现多个上游，
+ * 表中顺序没有优先级，HNC 之前归零的配额也不能证明仍有活动流。 */
 #define BPF_UPSTREAM4_MAP  "/sys/fs/bpf/tethering/map_offload_tether_upstream4_map"
 
 #ifndef BPF_F_RDONLY
@@ -539,313 +490,205 @@ static long open_bpf_map_rdonly_prefer(const char *pathname)
     return _sys_bpf(BPF_OBJ_GET, &oattr, sizeof(oattr));
 }
 
-int upstream_detect_via_bpf(int *ifindex_out,
-                             char *ifname_out,
-                             size_t ifname_size)
+#define BPF_LIMIT_MAP_PATH "/sys/fs/bpf/tethering/map_offload_tether_limit_map"
+#define UPLINK_CANDIDATES 16
+#define UPLINK_SCAN_MAX 128
+
+struct uplinks {
+    unsigned idx[UPLINK_CANDIDATES];
+    size_t count;
+    int incomplete;
+    int zero_only;
+};
+
+static int contains_uplink(const struct uplinks *set, unsigned idx)
 {
-    if (!ifindex_out || !ifname_out || ifname_size < 2) return -1;
-
-    /* 打开 upstream4_map (纯只读采样: 优先 BPF_F_RDONLY, 失败回退 0) */
-    long fd = open_bpf_map_rdonly_prefer(BPF_UPSTREAM4_MAP);
-    if (fd < 0) {
-        /* map 不存在 (ROM 没 tethering BPF) 或无权限 */
-        fprintf(stderr, "[upstream] Tier3: open %s failed: %s\n",
-                BPF_UPSTREAM4_MAP, strerror(errno));
-        return -1;
-    }
-
-    /* key/value 尺寸不确定 (不同 ROM struct 略有差异), 用充足 buffer
-     * 真实 TetherUpstream4Key ≈ 40 bytes, Value ≈ 24 bytes, 预留到 128 */
-    unsigned char key[128];
-    unsigned char next_key[128];
-    unsigned char value[128];
-
-    /* 校验 map schema: 防止 ROM 扩大 struct 或使用 PERCPU map 写爆栈缓冲 */
-    struct bpf_map_info minfo;
-    memset(&minfo, 0, sizeof(minfo));
-    union bpf_attr iattr;
-    memset(&iattr, 0, sizeof(iattr));
-    iattr.info.bpf_fd   = (uint32_t)fd;
-    iattr.info.info_len = (uint32_t)sizeof(minfo);
-    iattr.info.info     = (uint64_t)(uintptr_t)&minfo;
-    if (_sys_bpf(BPF_OBJ_GET_INFO_BY_FD, &iattr, sizeof(iattr)) < 0) {
-        fprintf(stderr, "[upstream] Tier3: get_info failed: %s\n", strerror(errno));
-        close((int)fd);
-        return -1;
-    }
-    if (minfo.key_size == 0 || minfo.key_size > sizeof(key) ||
-        minfo.value_size < sizeof(uint32_t) || minfo.value_size > sizeof(value) ||
-        minfo.type == (uint32_t)BPF_MAP_TYPE_PERCPU_HASH ||
-        minfo.type == (uint32_t)BPF_MAP_TYPE_PERCPU_ARRAY ||
-        minfo.type == (uint32_t)BPF_MAP_TYPE_LRU_PERCPU_HASH ||
-        minfo.type == 21U /* BPF_MAP_TYPE_PERCPU_CGROUP_STORAGE */) {
-        fprintf(stderr,
-                "[upstream] Tier3: incompatible map schema (type=%u key=%u val=%u)\n",
-                minfo.type, minfo.key_size, minfo.value_size);
-        close((int)fd);
-        return -1;
-    }
-
-    memset(key, 0, sizeof(key));
-    memset(next_key, 0, sizeof(next_key));
-    memset(value, 0, sizeof(value));
-
-    /* 枚举第一个 key
-     * beta.2 修: Linux 5.x+ 内核下 attr.key = NULL 可能被当作
-     * "key 在 map 末尾" 返回 ENOENT (即使 map 非空). 6.6.102 实测真机命中.
-     * 改用全零 key 作为种子: kernel 找第一个 > key 的, 如果 map 里没有全零
-     * key (正常情况, 因为真实 key 是 flow 5-tuple), 就返回第一条.
-     *
-     * 某些 kernel 版本还要求 attr.key != 0 才有效, 我们直接传 key buffer 的
-     * 指针, kernel 读到全零 key 会正常处理. */
-    union bpf_attr nattr;
-    memset(&nattr, 0, sizeof(nattr));
-    nattr.map_fd   = (uint32_t)fd;
-    nattr.key      = (uint64_t)(uintptr_t)key;       /* 全零种子, 不是 NULL */
-    nattr.next_key = (uint64_t)(uintptr_t)next_key;
-    int rc = (int)_sys_bpf(BPF_MAP_GET_NEXT_KEY, &nattr, sizeof(nattr));
-    if (rc < 0) {
-        /* 两种失败都合法: kernel 真空 (ENOENT) / 全零 key 恰好命中 map 末尾 */
-        if (errno != ENOENT) {
-            fprintf(stderr, "[upstream] Tier3: get_next_key failed: %s\n",
-                    strerror(errno));
-            close(fd);
-            return -1;
-        }
-        /* ENOENT: 可能 map 真空, 也可能全零 key 恰好 >= 所有真实 key.
-         * 退一步: 再试 attr.key = NULL (老语义) */
-        memset(&nattr, 0, sizeof(nattr));
-        nattr.map_fd   = (uint32_t)fd;
-        nattr.key      = 0;                           /* NULL = 老语义 */
-        nattr.next_key = (uint64_t)(uintptr_t)next_key;
-        rc = (int)_sys_bpf(BPF_MAP_GET_NEXT_KEY, &nattr, sizeof(nattr));
-        if (rc < 0) {
-            fprintf(stderr, "[upstream] Tier3: upstream4_map empty or unreachable (errno=%s)\n",
-                    strerror(errno));
-            close(fd);
-            return -1;
-        }
-    }
-
-    /* 用 next_key lookup value */
-    union bpf_attr lattr;
-    memset(&lattr, 0, sizeof(lattr));
-    lattr.map_fd = (uint32_t)fd;
-    lattr.key    = (uint64_t)(uintptr_t)next_key;    /* beta.2: 用 next_key */
-    lattr.value  = (uint64_t)(uintptr_t)value;
-    rc = (int)_sys_bpf(BPF_MAP_LOOKUP_ELEM, &lattr, sizeof(lattr));
-    close(fd);
-    if (rc < 0) {
-        fprintf(stderr, "[upstream] Tier3: lookup_elem failed: %s\n",
-                strerror(errno));
-        return -1;
-    }
-
-    /* value[0..3] = oif (upstream ifindex), little-endian */
-    uint32_t oif = (uint32_t)value[0]
-                 | ((uint32_t)value[1] << 8)
-                 | ((uint32_t)value[2] << 16)
-                 | ((uint32_t)value[3] << 24);
-    if (oif == 0 || oif > 65535) {
-        fprintf(stderr, "[upstream] Tier3: bogus oif=%u, skip\n", oif);
-        return -1;
-    }
-
-    char name[IFNAMSIZ] = {0};
-    if (if_indextoname(oif, name) == NULL) {
-        fprintf(stderr, "[upstream] Tier3: if_indextoname(%u) failed\n", oif);
-        return -1;
-    }
-
-    char hs_iface[IFNAMSIZ];
-    get_known_hs_iface(hs_iface);
-    if (is_vpn_or_tunnel_iface(name) ||
-        is_excluded_downstream_iface(name, hs_iface)) {
-        fprintf(stderr, "[upstream] Tier3: skipping excluded iface %s (oif=%u)\n", name, oif);
-        return -1;
-    }
-
-    *ifindex_out = (int)oif;
-    snprintf(ifname_out, ifname_size, "%s", name);
-    fprintf(stderr, "[upstream] Tier3: found %s (ifindex=%d) via BPF upstream4_map\n",
-            name, (int)oif);
+    for (size_t i = 0; i < set->count; ++i)
+        if (set->idx[i] == idx) return 1;
     return 0;
 }
 
-/* ══════════════════════════════════════════════════════════
- * Tier 4: BPF limit_map 反查 (beta.2 新增, 兜底 Tier 3)
- *
- * 原理:
- *   Android tethering framework 主动在 limit_map 里给每个 active upstream
- *   ifindex 写 U64_MAX 分配无限额度. 这是个 { u32 ifindex → u64 limit } 的
- *   简单 map, struct 不会变.
- *
- *   遍历 limit_map 所有 key (ifindex), 跳过已知 downstream (wlan2 ifindex
- *   一般是 31/32, 通过 hotspot iface 名反查), 第一个非 downstream ifindex
- *   就是 upstream.
- *
- * 为什么放 Tier 3 之后做兜底 (而不是直接取代 Tier 3):
- *   - limit_map 也可能包含已关闭的上游 (value=0, framework 暂未清理)
- *   - Tier 3 直接查 upstream4_map 更精确 (只含 active flow)
- *   - Tier 4 兜底适合 Tier 3 get_next_key 在新 kernel 下语义不兼容时
- *
- * 性能: 遍历少数几个 entry, 纯 BPF syscall, <1ms
- * ══════════════════════════════════════════════════════════ */
-
-#define BPF_LIMIT_MAP_PATH  "/sys/fs/bpf/tethering/map_offload_tether_limit_map"
-
-int upstream_detect_via_limit_map(int *ifindex_out,
-                                   char *ifname_out,
-                                   size_t ifname_size)
+static void read_uplinks(int flow, struct uplinks *set)
 {
-    if (!ifindex_out || !ifname_out || ifname_size < 2) return -1;
-
-    long fd = open_bpf_map_rdonly_prefer(BPF_LIMIT_MAP_PATH);
-    if (fd < 0) {
-        fprintf(stderr, "[upstream] Tier4: open %s failed: %s\n",
-                BPF_LIMIT_MAP_PATH, strerror(errno));
-        return -1;
+    int fd = (int)open_bpf_map_rdonly_prefer(flow ? BPF_UPSTREAM4_MAP : BPF_LIMIT_MAP_PATH);
+    if (fd < 0) return;
+    unsigned char key[128] = {0}, next[128] = {0}, value[128] = {0};
+    struct bpf_map_info info = {0};
+    union bpf_attr attr = {0};
+    attr.info.bpf_fd = (uint32_t)fd;
+    attr.info.info_len = sizeof(info);
+    attr.info.info = (uint64_t)(uintptr_t)&info;
+    if (_sys_bpf(BPF_OBJ_GET_INFO_BY_FD, &attr, sizeof(attr)) < 0 ||
+        (info.type != BPF_MAP_TYPE_HASH && info.type != BPF_MAP_TYPE_LRU_HASH) ||
+        !info.key_size || info.key_size > sizeof(key) ||
+        info.value_size < sizeof(uint32_t) || info.value_size > sizeof(value) ||
+        (!flow && (info.key_size != sizeof(uint32_t) || info.value_size != sizeof(uint64_t)))) {
+        close(fd);
+        return;
     }
-
-    /* 校验 limit_map key_size == 4, 防止魔改 ROM key_size > 4 导致栈溢出 */
-    struct bpf_map_info minfo;
-    memset(&minfo, 0, sizeof(minfo));
-    union bpf_attr iattr;
-    memset(&iattr, 0, sizeof(iattr));
-    iattr.info.bpf_fd   = (uint32_t)fd;
-    iattr.info.info_len = (uint32_t)sizeof(minfo);
-    iattr.info.info     = (uint64_t)(uintptr_t)&minfo;
-    if (_sys_bpf(BPF_OBJ_GET_INFO_BY_FD, &iattr, sizeof(iattr)) < 0) {
-        fprintf(stderr, "[upstream] Tier4: get_info failed: %s\n", strerror(errno));
-        close((int)fd);
-        return -1;
-    }
-    if (minfo.key_size != 4U) {
-        fprintf(stderr,
-                "[upstream] Tier4: incompatible limit_map key_size=%u (expected 4)\n",
-                minfo.key_size);
-        close((int)fd);
-        return -1;
-    }
-
-    /* 遍历 limit_map, 收集所有 ifindex
-     * limit_map key 是 u32 ifindex, value 是 u64 limit
-     * 最多 16 个上游 (够覆盖 rmnet_data0..5, wlan0/1/2, eth0, tun0 等) */
-    uint32_t ifindexes[16];
-    int count = 0;
-
-    uint32_t prev_key = 0;
-    uint32_t next_key = 0;
-    uint32_t zero = 0;
-    int first = 1;
-
-    while (count < 16) {
-        union bpf_attr nattr;
-        memset(&nattr, 0, sizeof(nattr));
-        nattr.map_fd   = (uint32_t)fd;
-        nattr.next_key = (uint64_t)(uintptr_t)&next_key;
-        if (first) {
-            /* 首次用全零 key (不是 NULL), 兼容新老 kernel 语义 */
-            nattr.key = (uint64_t)(uintptr_t)&zero;
-        } else {
-            nattr.key = (uint64_t)(uintptr_t)&prev_key;
+    /* 遍历限长，表变化造成的循环或读取中断不能被误认成唯一出口。
+     * 首键兼容只支持全零种子或 NULL 的不同内核。 */
+    set->incomplete = 1;
+    for (unsigned i = 0; i <= UPLINK_SCAN_MAX; ++i) {
+        union bpf_attr step = {0};
+        step.map_fd = (uint32_t)fd;
+        step.key = (uint64_t)(uintptr_t)key;
+        step.next_key = (uint64_t)(uintptr_t)next;
+        long rc = _sys_bpf(BPF_MAP_GET_NEXT_KEY, &step, sizeof(step));
+        if (rc < 0 && !i && errno == ENOENT) {
+            step.key = 0;
+            rc = _sys_bpf(BPF_MAP_GET_NEXT_KEY, &step, sizeof(step));
         }
-
-        int rc = (int)_sys_bpf(BPF_MAP_GET_NEXT_KEY, &nattr, sizeof(nattr));
         if (rc < 0) {
-            if (first && errno == ENOENT) {
-                /* 全零 key 失败, 试 NULL (老 kernel 语义) */
-                memset(&nattr, 0, sizeof(nattr));
-                nattr.map_fd   = (uint32_t)fd;
-                nattr.key      = 0;
-                nattr.next_key = (uint64_t)(uintptr_t)&next_key;
-                rc = (int)_sys_bpf(BPF_MAP_GET_NEXT_KEY, &nattr, sizeof(nattr));
-            }
-            if (rc < 0) break;   /* 真的没了 */
+            set->incomplete = errno != ENOENT;
+            break;
         }
-
-        ifindexes[count++] = next_key;
-        prev_key = next_key;
-        first = 0;
+        if (i == UPLINK_SCAN_MAX || (i && !memcmp(key, next, info.key_size))) break;
+        memcpy(key, next, info.key_size);
+        union bpf_attr lookup = {0};
+        lookup.map_fd = (uint32_t)fd;
+        lookup.key = (uint64_t)(uintptr_t)key;
+        lookup.value = (uint64_t)(uintptr_t)value;
+        if (_sys_bpf(BPF_MAP_LOOKUP_ELEM, &lookup, sizeof(lookup)) < 0) break;
+        uint32_t idx;
+        memcpy(&idx, flow ? value : key, sizeof(idx));
+        if (!idx || idx > INT32_MAX || contains_uplink(set, idx) ||
+            !upstream_is_current((int)idx, NULL)) continue;
+        if (set->count == UPLINK_CANDIDATES) break;
+        set->idx[set->count++] = idx;
+        if (!flow && set->count == 1) {
+            uint64_t quota;
+            memcpy(&quota, value, sizeof(quota));
+            set->zero_only = quota == 0;
+        }
     }
-    close((int)fd);
-
-    if (count == 0) {
-        fprintf(stderr, "[upstream] Tier4: limit_map empty\n");
-        return -1;
-    }
-
-    /* 拿到 hotspot downstream ifindex (要跳过它) */
-    unsigned wlan1_idx  = if_nametoindex("wlan1");
-    unsigned wlan2_idx  = if_nametoindex("wlan2");
-    unsigned wlan3_idx  = if_nametoindex("wlan3");
-    unsigned ap0_idx    = if_nametoindex("ap0");
-    unsigned swlan0_idx = if_nametoindex("swlan0");
-    /* BUG-004: 也跳过已知热点接口的 ifindex */
-    char hs_iface[IFNAMSIZ];
-    get_known_hs_iface(hs_iface);
-    unsigned hs_idx = hs_iface[0] ? if_nametoindex(hs_iface) : 0;
-
-    /* 找第一个非 downstream / 非 VPN 的 ifindex */
-    for (int i = 0; i < count; i++) {
-        uint32_t idx = ifindexes[i];
-        if (idx == 0) continue;
-        if (wlan1_idx && idx == wlan1_idx) continue;
-        if (wlan2_idx && idx == wlan2_idx) continue;
-        if (wlan3_idx && idx == wlan3_idx) continue;
-        if (ap0_idx && idx == ap0_idx) continue;
-        if (swlan0_idx && idx == swlan0_idx) continue;
-        if (hs_idx && idx == hs_idx) continue;
-
-        char name[IFNAMSIZ] = {0};
-        if (if_indextoname(idx, name) == NULL) continue;
-
-        if (is_vpn_or_tunnel_iface(name) ||
-            is_excluded_downstream_iface(name, hs_iface))
-            continue;
-
-        *ifindex_out = (int)idx;
-        snprintf(ifname_out, ifname_size, "%s", name);
-        fprintf(stderr, "[upstream] Tier4: found %s (ifindex=%u) via BPF limit_map\n",
-                name, idx);
-        return 0;
-    }
-
-    fprintf(stderr, "[upstream] Tier4: limit_map scanned %d entries, no viable upstream\n",
-            count);
-    return -1;
+    close(fd);
 }
 
-/* ══════════════════════════════════════════════════════════
- * 入口: 优先级 Tier 3 > Tier 4 > Tier 1 > Tier 2 (beta.2)
- *
- * beta.2 真机 RMX5010 6.6.102 发现 Tier 3 的 BPF_MAP_GET_NEXT_KEY 在新
- * kernel 上对 NULL key 语义不兼容, 总返回 ENOENT (即使 map 非空). 加
- * Tier 4 作为 BPF 层兜底, 从 limit_map (schema 稳定的 u32→u64 map) 反推.
- * ══════════════════════════════════════════════════════════ */
-
-int upstream_detect_primary(int *ifindex_out,
-                             char *ifname_out,
-                             size_t ifname_size)
+static int publish_uplink(unsigned idx, int *index, char *name, size_t size)
 {
-    /* BUG-004: 探测前刷新已知热点接口,让 looks_like_uplink_iface 排除它 */
-    refresh_known_hs_iface();
+    char live[IFNAMSIZ];
+    if (!index || !name || !if_indextoname(idx, live) ||
+        strlen(live) >= size || !upstream_is_current((int)idx, live)) return -1;
+    *index = (int)idx;
+    snprintf(name, size, "%s", live);
+    return 0;
+}
 
-    /* Tier 3: BPF upstream4_map 反查 (最准) */
-    if (upstream_detect_via_bpf(ifindex_out, ifname_out, ifname_size) == 0) {
-        return 0;
+static int unique_uplink(const struct uplinks *set, int *index, char *name, size_t size)
+{
+    if (set->count != 1 || set->incomplete || set->zero_only) return -1;
+    return publish_uplink(set->idx[0], index, name, size);
+}
+
+int upstream_detect_via_bpf(int *index, char *name, size_t size)
+{
+    struct uplinks flows = {0};
+    read_uplinks(1, &flows);
+    return unique_uplink(&flows, index, name, size);
+}
+
+int upstream_detect_via_limit_map(int *index, char *name, size_t size)
+{
+    struct uplinks limits = {0};
+    read_uplinks(0, &limits);
+    return unique_uplink(&limits, index, name, size);
+}
+
+#ifndef HNC_UPSTREAM_DUMP
+#define HNC_UPSTREAM_DUMP "/system/bin/dumpsys"
+#endif
+
+/* 仅在有歧义时读取当前共享段。0 表示没有读数，可再查路由。
+ * 明确没有上游、多口分流和无法辨明的接口返回 -1，等待下一轮。 */
+static int tether_uplink(void)
+{
+    if (access(HNC_UPSTREAM_DUMP, X_OK) != 0) return 0;
+    char *const args[] = {HNC_UPSTREAM_DUMP, "tethering", NULL};
+    const size_t cap = 65536;
+    char *dump = malloc(cap);
+    if (!dump) return -1;
+    int n = hnc_run_cmd_timeout(args, dump, cap, 800);
+    int result = 0, in_state = 0, wanted = 0;
+    size_t depth = 0;
+    if (n <= 0) goto done;
+    if ((size_t)n >= cap - 1) { result = -1; goto done; }
+    char *save = NULL;
+    for (char *raw = strtok_r(dump, "\r\n", &save); raw; raw = strtok_r(NULL, "\r\n", &save)) {
+        size_t left = strspn(raw, " \t");
+        char *line = raw + left;
+        if (!*line) continue;
+        size_t end = strlen(line);
+        while (end && isspace((unsigned char)line[end-1])) line[--end] = '\0';
+        if (!strcasecmp(line, "Log:") || !strcasecmp(line, "Logs:") ||
+            !strcasecmp(line, "Hardware offload:") || !strcasecmp(line, "History:") ||
+            !strcasecmp(line, "Tethering log:") || !strcasecmp(line, "Tethering logs:")) break;
+        if (!in_state) {
+            if (!strcmp(line, "Tether state:")) { in_state = 1; depth = left; }
+            continue;
+        }
+        /* 部分系统把这两个字段与标题对齐，其余同级字段仍结束当前段。 */
+        if (left < depth) break;
+        if (!strncmp(line, "Upstream wanted:", 16)) {
+            if (wanted || strcmp(line, "Upstream wanted: true")) { result = -1; goto done; }
+            wanted = 1;
+            continue;
+        }
+        const char heading[] = "Current upstream interface(s):";
+        const char single[] = "Current upstream interface:";
+        int plural = !strncmp(line, heading, sizeof(heading)-1);
+        if (!plural && strncmp(line, single, sizeof(single)-1)) {
+            if (left == depth) break;
+            continue;
+        }
+        if (result) { result = -1; goto done; }
+        char *list = line + (plural ? sizeof(heading)-1 : sizeof(single)-1);
+        list += strspn(list, " \t");
+        if (plural) {
+            size_t len = strlen(list);
+            if (len < 3 || *list != '[' || list[len-1] != ']') { result = -1; goto done; }
+            list[len-1] = '\0';
+            list++;
+        }
+        char *tail = NULL;
+        for (char *item = strtok_r(list, ", \t", &tail); item; item = strtok_r(NULL, ", \t", &tail)) {
+            if (!strncmp(item, "v4-", 3)) item += 3;
+            unsigned idx = looks_like_uplink_iface(item) ? if_nametoindex(item) : 0;
+            if (!idx || idx > INT32_MAX || (result && result != (int)idx)) { result = -1; goto done; }
+            result = (int)idx;
+        }
+        if (!result) { result = -1; goto done; }
     }
-    /* Tier 4: BPF limit_map 反查 (schema 稳定, 兼容性最好) */
-    if (upstream_detect_via_limit_map(ifindex_out, ifname_out, ifname_size) == 0) {
-        return 0;
+    if (result && !wanted) result = -1;
+done:
+    free(dump);
+    return result;
+}
+
+int upstream_detect_primary(int *index, char *name, size_t size)
+{
+    if (!index || !name || size < 2) return -1;
+    refresh_known_hs_iface();
+    struct uplinks candidates = {0};
+    read_uplinks(1, &candidates);
+    if (!candidates.count && !candidates.incomplete)
+        read_uplinks(0, &candidates);
+    if (unique_uplink(&candidates, index, name, size) == 0) return 0;
+
+    /* 热点与本机可分走不同物理出口，当前共享状态优先。若只有本机路由，
+     * 多个候选时它必须命中其中之一。旧的零配额不能单独决定上游。 */
+    if (candidates.count || candidates.incomplete) {
+        int shared = tether_uplink();
+        if (shared < 0) return -1;
+        if (shared > 0) return publish_uplink((unsigned)shared, index, name, size);
+        /* 只读到部分键时，连候选范围都无法确认，不能按其顺序筛本机路由。 */
+        if (candidates.incomplete) return -1;
     }
-    /* Tier 1: ip route get (已过滤 VPN) */
-    if (upstream_detect_via_ip_route(ifindex_out, ifname_out, ifname_size) == 0) {
-        return 0;
-    }
-    /* Tier 2: /proc/net/route 启发式 (上面都失败才走) */
-    if (upstream_detect_via_proc_route(ifindex_out, ifname_out, ifname_size) == 0) {
-        return 0;
-    }
-    return -1;
+    int idx = 0;
+    char route[IFNAMSIZ];
+    if (upstream_detect_via_ip_route(&idx, route, sizeof(route)) != 0 &&
+        upstream_detect_via_proc_route(&idx, route, sizeof(route)) != 0) return -1;
+    if (candidates.count > 1 && !contains_uplink(&candidates, (unsigned)idx)) return -1;
+    if (!upstream_is_current(idx, route)) return -1;
+    return publish_uplink((unsigned)idx, index, name, size);
 }

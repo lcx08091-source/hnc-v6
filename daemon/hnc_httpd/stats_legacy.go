@@ -1,16 +1,13 @@
 package main
 
 import (
-	"bytes"
+	"cmp"
 	"context"
-	"encoding/json/jsontext"
-	"encoding/json/v2"
 	"math"
 	"os"
 	"path/filepath"
-	"sort"
-	"strconv"
-	"strings"
+	"slices"
+	"sync/atomic"
 	"time"
 
 	"hnc.io/dpid/output"
@@ -19,10 +16,11 @@ import (
 
 // Bucket 保留旧版图表的时间槽。没有可用区间与测得零增量用 sampled 区分。
 type Bucket struct {
-	Label   string `json:"label"`
-	RX      int64  `json:"rx"`
-	TX      int64  `json:"tx"`
-	Sampled bool   `json:"sampled"`
+	Label             string `json:"label"`
+	RX                int64  `json:"rx"`
+	TX                int64  `json:"tx"`
+	Sampled           bool   `json:"sampled"`
+	counterUnverified bool
 }
 
 func (b *Bucket) add(rx, tx int64) error {
@@ -35,406 +33,427 @@ func (b *Bucket) add(rx, tx int64) error {
 	return nil
 }
 
-type legacyStatsRow struct {
-	MAC     string `json:"mac"`
-	TS      *int64 `json:"ts"`
-	Date    string `json:"date"`
-	RX      *int64 `json:"rx"`
-	TX      *int64 `json:"tx"`
-	Sampled *bool  `json:"sampled"`
-	Partial bool   `json:"partial"`
+type statsPoint struct {
+	ts, rx, tx int64
+	source     string
+	parts      counterParts
 }
 
-func (r *legacyStatsRow) decode(line []byte) bool {
-	if r.decodeSample(line) {
-		return true
+// 多地址只剩一部分时，复位后的存量可能已入账。两端都有结转记录才加结转差额，
+// 不能核实的列不参与本次汇总。没有分族列的旧记录按方向求差。
+func (p statsPoint) delta(prev statsPoint) (int64, int64, bool, error) {
+	if !p.parts.CarryKnown || !prev.parts.CarryKnown {
+		p.parts.Carry, prev.parts.Carry = [4]int64{}, [4]int64{}
 	}
-	// 把通用解码的临时对象留在本分支，避免每条固定格式样本都在堆上分配整行。
-	var row legacyStatsRow
-	if json.Unmarshal(line, &row) != nil {
-		return false
+	rx, tx, gap, overflow := p.parts.checkedDelta(prev.parts, p.rx-prev.rx, p.tx-prev.tx, false)
+	if overflow {
+		return 0, 0, false, errStatsInput
 	}
-	*r = row
-	return true
+	return rx, tx, gap, nil
 }
 
-// ./bin/stats_sample.sh 的固定行占绝大多数。只接受四个字段的精确字面布局，
-// 四个值必须各自完整通过与通用路径相同的校验。空格、其他顺序、扩展
-// 及任何未匹配内容均交还完整 JSON 解码，不能在任意位置抽取计数。
-func (r *legacyStatsRow) decodeSample(line []byte) bool {
-	body, ok := bytes.CutPrefix(line, []byte(`{"ts":`))
-	if !ok || len(body) == 0 || body[len(body)-1] != '}' {
-		return false
-	}
-	tsText, body, ok := bytes.Cut(body[:len(body)-1], []byte(`,"mac":"`))
-	if !ok {
-		return false
-	}
-	macText, body, ok := bytes.Cut(body, []byte(`","rx":`))
-	if !ok || len(macText) != 17 {
-		return false
-	}
-	rxText, txText, ok := bytes.Cut(body, []byte(`,"tx":`))
-	if !ok {
-		return false
-	}
-	ts, tsOK := statsUint(tsText)
-	rx, rxOK := statsUint(rxText)
-	tx, txOK := statsUint(txText)
-	mac := strings.ToLower(string(macText))
-	if !tsOK || ts == 0 || !rxOK || !txOK || !validMAC(mac) {
-		return false
-	}
-	*r = legacyStatsRow{MAC: mac, TS: &ts, RX: &rx, TX: &tx}
-	return true
+// 原始表和写锁影响全部窗口，日表只影响按天统计。两份文件均在扫描前后核对代次。
+type legacySourceState struct {
+	raw, daily os.FileInfo
+	dailyErr   error
 }
 
-func statsUint(v []byte) (int64, bool) {
-	if len(v) == 0 || len(v) > 19 || len(v) > 1 && v[0] == '0' {
-		return 0, false
-	}
-	n, err := strconv.ParseUint(string(v), 10, 63)
-	return int64(n), err == nil
-}
-
-// 与归档脚本共用同一行约定。json/v2 检查完整语法、UTF-8 和重名键；
-// 直接读取顶层原文，额外拒绝转义键、大小写别名和被解成零值的 null。
-// 扩展字段可带对象和数组，但内部字段绝不作为本行的计数或时间。
-func (r *legacyStatsRow) UnmarshalJSONFrom(d *jsontext.Decoder) error {
-	if start, err := d.ReadToken(); err != nil || start.Kind() != '{' {
-		return errStatsInput
-	}
-	*r = legacyStatsRow{}
-	var counters [3]int64
-	var extra map[string]bool
-	for d.PeekKind() == '"' {
-		name, err := d.ReadValue()
-		if err != nil || bytes.IndexByte(name, '\\') >= 0 {
-			return errStatsInput
-		}
-		key := string(name[1 : len(name)-1])
-		switch key {
-		case "mac":
-			v, err := d.ReadValue()
-			if err != nil || v.Kind() != '"' || len(v) != 19 {
-				return errStatsInput
-			}
-			r.MAC = strings.ToLower(string(v[1:18]))
-			if !validMAC(r.MAC) {
-				return errStatsInput
-			}
-		case "date":
-			v, err := d.ReadValue()
-			if err != nil || v.Kind() != '"' || len(v) != 12 {
-				return errStatsInput
-			}
-			r.Date = string(v[1:11])
-			if _, err := time.Parse(time.DateOnly, r.Date); err != nil || r.Date < "1970-01-01" {
-				return errStatsInput
-			}
-		case "ts", "rx", "tx":
-			v, err := d.ReadValue()
-			if err != nil || v.Kind() != '0' {
-				return errStatsInput
-			}
-			n, ok := statsUint(v)
-			if !ok {
-				return errStatsInput
-			}
-			switch key {
-			case "ts":
-				if n == 0 {
-					return errStatsInput
-				}
-				counters[0], r.TS = n, &counters[0]
-			case "rx":
-				counters[1], r.RX = n, &counters[1]
-			case "tx":
-				counters[2], r.TX = n, &counters[2]
-			}
-		case "name":
-			if d.PeekKind() != '"' || d.SkipValue() != nil {
-				return errStatsInput
-			}
-		case "partial", "sampled":
-			v, err := d.ReadValue()
-			if err != nil || v.Kind() != 'f' && v.Kind() != 't' {
-				return errStatsInput
-			}
-			value := v.Kind() == 't'
-			if key == "sampled" {
-				r.Sampled = &value
-			} else {
-				r.Partial = value
-			}
-		default:
-			fold := strings.ToLower(string(name[1 : len(name)-1]))
-			switch fold {
-			case "mac", "date", "ts", "rx", "tx", "name", "partial", "sampled":
-				return errStatsInput
-			}
-			if extra == nil {
-				extra = make(map[string]bool)
-			}
-			if extra[fold] || !skipStatsExtension(d) {
-				return errStatsInput
-			}
-			extra[fold] = true
-		}
-	}
-	if end, err := d.ReadToken(); err != nil || end.Kind() != '}' {
-		return errStatsInput
-	}
-	if r.MAC == "" || r.RX == nil || r.TX == nil || (r.TS == nil) == (r.Date == "") {
-		return errStatsInput
-	}
-	// 仅日表允许“没有可用区间”，且不得同时带有非零用量。
-	if r.Sampled != nil && !*r.Sampled && (r.TS != nil || *r.RX != 0 || *r.TX != 0) {
-		return errStatsInput
-	}
-	return nil
-}
-
-// 扩展对象连同最外层记录最多嵌套 32 层，和 ./bin/stats_rollup.sh 保持一致。
-func skipStatsExtension(d *jsontext.Decoder) bool {
-	for {
-		if _, err := d.ReadToken(); err != nil || d.StackDepth() > 32 {
-			return false
-		}
-		if d.StackDepth() == 1 {
-			return true
-		}
-	}
-}
-
-type statsPoint struct{ ts, rx, tx int64 }
-type statsSeries struct {
-	base         statsPoint
-	baseConflict bool
-	basePartial  bool
-	points       []statsPoint
-}
-
-// 采样和归档脚本持有目录锁，旧系统可没有 flock。打开前和结束后
-// 同时核对锁和两份文件的代次，防止短写、轮转或跨代拼接。
-func legacySources(dir, span string) ([2]os.FileInfo, error) {
-	var files [2]os.FileInfo
-	for i, name := range []string{"stats_raw.jsonl", "stats_daily.jsonl"} {
-		if i == 1 && span == "today" {
-			break
-		}
+func legacySources(dir string) (legacySourceState, error) {
+	info := func(name string) (os.FileInfo, error) {
 		st, err := output.HistoryFileInfo(filepath.Join(dir, "data", name))
-		if err == nil {
-			files[i] = st
-		} else if !os.IsNotExist(err) {
-			return files, err
+		if os.IsNotExist(err) {
+			return nil, nil
 		}
+		return st, err
 	}
+	var files legacySourceState
+	var err error
+	files.raw, err = info("stats_raw.jsonl")
+	if err != nil {
+		return files, err
+	}
+	files.daily, files.dailyErr = info("stats_daily.jsonl")
 	if _, err := os.Lstat(filepath.Join(dir, "run", "stats_raw.lock.d")); !os.IsNotExist(err) {
 		return files, errStatsInput
 	}
 	return files, nil
 }
 
-func readLegacyStats(ctx context.Context, dir, span, mac string, now time.Time) ([]Bucket, bool, error) {
-	before, err := legacySources(dir, span)
-	if err != nil {
-		return nil, false, err
-	}
-	data, partial, err := aggregateLegacyStats(ctx, dir, span, mac, now)
-	if err != nil {
-		return nil, false, err
-	}
-	after, err := legacySources(dir, span)
-	if err != nil || !sameStatusFile(before[0], after[0]) || !sameStatusFile(before[1], after[1]) {
-		return nil, false, errStatsInput
-	}
-	return data, partial, nil
+// 每个日期单独记录缺测与合计错误。例如 8 天前的缺测不能污染近 7 天。
+type legacyStatsDay struct {
+	Bucket
+	partial bool
+	err     error
 }
 
-func aggregateLegacyStats(ctx context.Context, dir, span, mac string, now time.Time) ([]Bucket, bool, error) {
+// 向西换区可使已结算的日期重新成为今天。日表按原始 MAC 的封账点
+// 续算，小时图仍按当前时区展示本地今日内的实际差分。
+type reopenedStatsDay struct {
+	legacyStatsDay
+	ends map[string]int64
+}
+
+type legacyStatsSnapshot struct {
+	now           time.Time
+	hourly        []Bucket
+	hourlyPartial bool
+	days          map[string]*legacyStatsDay
+	reopened      *reopenedStatsDay
+	earliest      string
+	dailyPartial  bool
+	dailyErr      error
+}
+
+func readLegacyStats(ctx context.Context, dir, span, mac string, now time.Time) ([]Bucket, bool, error) {
+	snap, err := readLegacySnapshot(ctx, dir, mac, now, span != "today")
+	if err != nil {
+		return nil, false, err
+	}
+	return snap.window(span)
+}
+
+// 今日单窗只需要各原始 MAC 的旧日封账时间。日表或本地日期改变时再重建。
+type statsArchiveEnds struct {
+	dir, today string
+	file       os.FileInfo
+	ends       map[string]int64
+}
+
+var lastStatsArchive atomic.Pointer[statsArchiveEnds]
+
+func readLegacySnapshot(ctx context.Context, dir, mac string, now time.Time, withDaily bool) (*legacyStatsSnapshot, error) {
+	before, err := legacySources(dir)
+	if err != nil {
+		return nil, err
+	}
 	// 别名只用于选取记录。同一设备更换地址后，两个计数器仍需分别求差。
 	var aliases map[string]string
 	if mac != "" {
-		var err error
 		aliases, _, err = cachedMACAliases(dir)
 		if err != nil {
-			return nil, false, err
+			return nil, err
 		}
 		mac = resolveMACAlias(aliases, mac)
 	}
 	match := func(m string) bool { return mac == "" || resolveMACAlias(aliases, m) == mac }
-	hourly, partial, err := readHourlyStats(ctx, filepath.Join(dir, "data", "stats_raw.jsonl"), match, now)
-	if err != nil || span == "today" {
-		return hourly, partial, err
+	snap := &legacyStatsSnapshot{now: now, dailyErr: before.dailyErr}
+	var archive *statsArchiveEnds
+	var ends map[string]int64
+	if snap.dailyErr == nil && (withDaily || before.daily != nil && before.raw != nil) {
+		today := now.Format(time.DateOnly)
+		if c := lastStatsArchive.Load(); !withDaily && c != nil && c.dir == dir && c.today == today && sameStatusFile(c.file, before.daily) {
+			ends = c.ends
+		} else {
+			ends = make(map[string]int64)
+			snap.dailyErr = snap.readDaily(ctx, filepath.Join(dir, "data", "stats_daily.jsonl"), match, ends)
+			if snap.dailyErr != nil {
+				ends = nil
+			} else if before.daily != nil && now.Sub(before.daily.ModTime()) >= 2*time.Second {
+				// 同一时间戳精度内可能连续等长改写。刚写过或日期异常的文件不缓存。
+				archive = &statsArchiveEnds{dir, today, before.daily, ends}
+			}
+		}
 	}
-	const layout = "2006-01-02"
-	today := now.Format(layout)
-	earliest := today
-	lower := tzlocal.CivilDate(now, -89).Format(layout)
-	weekStart := tzlocal.CivilDate(now, -6).Format(layout)
-	monthStart := tzlocal.CivilDate(now, -29).Format(layout)
-	counts := map[string]*Bucket{}
-	var sumErr error
-	bad, err := scanStatsRows(ctx, filepath.Join(dir, "data", "stats_daily.jsonl"), maxDailyStatsBytes, 64<<10, func(line []byte) bool {
+	snap.hourly, snap.hourlyPartial, err = readHourlyStats(ctx, filepath.Join(dir, "data", "stats_raw.jsonl"), match, now, ends, snap.reopened)
+	if err != nil {
+		return nil, err
+	}
+	if withDaily && snap.dailyErr == nil {
+		snap.dailyErr = snap.addToday()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	after, err := legacySources(dir)
+	if err != nil || !sameStatusFile(before.raw, after.raw) {
+		return nil, errStatsInput
+	}
+	if after.dailyErr != nil || !sameStatusFile(before.daily, after.daily) {
+		snap.dailyErr = errStatsInput
+	} else if archive != nil {
+		lastStatsArchive.Store(archive)
+	}
+	return snap, nil
+}
+
+func (s *legacyStatsSnapshot) readDaily(ctx context.Context, path string, match func(string) bool, ends map[string]int64) error {
+	today := s.now.Format(time.DateOnly)
+	s.earliest = today
+	lower := tzlocal.CivilDate(s.now, -89).Format(time.DateOnly)
+	s.days = make(map[string]*legacyStatsDay)
+	day := func(date string) *legacyStatsDay {
+		if s.days[date] == nil {
+			s.days[date] = &legacyStatsDay{}
+		}
+		return s.days[date]
+	}
+	bad, err := scanStatsRows(ctx, path, maxDailyStatsBytes, 64<<10, func(line []byte) bool {
 		var row legacyStatsRow
-		if !row.decode(line) {
+		if !row.decode(line) || row.Date == "" || row.Date > today {
 			return false
 		}
-		if row.Date == "" || row.Date > today {
-			return false
+		// 按采集时 MAC 记录封账点，不能让某个别名的历史截断另一条计数链。
+		covered := row.RawStart > 0 && row.RawStart <= row.RawEnd && row.RawPoints > 0
+		if row.Date >= lower && row.Date < today && covered {
+			ends[row.MAC] = max(ends[row.MAC], row.RawEnd)
 		}
 		if !match(row.MAC) {
 			return true
 		}
-		earliest = min(earliest, max(lower, row.Date))
-		if row.Date < lower || span == "week" && row.Date < weekStart || span == "month" && row.Date < monthStart {
+		s.earliest = min(s.earliest, max(lower, row.Date))
+		if row.Date < lower {
 			return true
 		}
-		if row.Partial {
-			partial = true
+		d := day(row.Date)
+		d.partial = d.partial || row.Partial
+		d.counterUnverified = d.counterUnverified || row.CounterUnverified
+		if d.err == nil && row.Sampled {
+			d.err = d.add(row.RX, row.TX)
 		}
-		if row.Sampled != nil && !*row.Sampled {
-			return true
-		}
-		b := counts[row.Date]
-		if b == nil {
-			b = &Bucket{}
-			counts[row.Date] = b
-		}
-		if sumErr == nil {
-			sumErr = b.add(*row.RX, *row.TX)
+		if row.Date == today && covered && row.RawEnd <= s.now.Unix()+5 {
+			if s.reopened == nil {
+				s.reopened = &reopenedStatsDay{ends: make(map[string]int64)}
+			}
+			r := s.reopened
+			r.ends[row.MAC] = max(r.ends[row.MAC], row.RawEnd)
+			if r.err == nil && row.Sampled {
+				r.err = r.add(row.RX, row.TX)
+			}
 		}
 		return true
 	})
 	if err != nil {
-		return nil, false, err
+		return err
 	}
-	if sumErr != nil {
-		return nil, false, sumErr
+	s.dailyPartial = bad
+	return nil
+}
+
+func (s *legacyStatsSnapshot) addToday() error {
+	today := s.now.Format(time.DateOnly)
+	if s.days[today] == nil {
+		s.days[today] = &legacyStatsDay{}
 	}
 	var total Bucket
-	for _, b := range hourly {
+	for _, b := range s.hourly {
+		total.counterUnverified = total.counterUnverified || b.counterUnverified
 		if b.Sampled {
 			if err := total.add(b.RX, b.TX); err != nil {
-				return nil, false, err
+				return err
 			}
 		}
 	}
+	d := s.days[today]
+	if r := s.reopened; r != nil {
+		if r.err != nil {
+			return r.err
+		}
+		// 旧时区的原始点可能已经不在今天，不能把截短的本地日当作完整账期。
+		d.partial = d.partial || r.partial || total.Sampled != r.Sampled || total.RX != r.RX || total.TX != r.TX
+		r.counterUnverified = d.counterUnverified || total.counterUnverified
+		if total.Sampled {
+			total = r.Bucket
+		}
+	}
 	if total.Sampled {
-		counts[today] = &total
+		d.Bucket = total
+	} else if total.counterUnverified {
+		d.counterUnverified = true
+	}
+	return nil
+}
+
+func (s *legacyStatsSnapshot) window(span string) ([]Bucket, bool, error) {
+	if span == "today" {
+		return s.hourly, s.hourlyPartial, nil
+	}
+	if s.dailyErr != nil {
+		return nil, false, s.dailyErr
 	}
 	var dates []string
 	switch span {
 	case "week":
-		dates = lastNDates(now, 7)
+		dates = lastNDates(s.now, 7)
 	case "month":
-		dates = lastNDates(now, 30)
+		dates = lastNDates(s.now, 30)
 	case "all":
-		dates = datesFromTo(earliest, today)
+		dates = datesFromTo(s.earliest, s.now.Format(time.DateOnly))
 	default:
 		return nil, false, errStatsInput
 	}
+	partial := s.hourlyPartial || s.dailyPartial
 	out := make([]Bucket, len(dates))
 	for i, date := range dates {
-		if b := counts[date]; b != nil {
-			out[i] = *b
+		if d := s.days[date]; d != nil {
+			if d.err != nil {
+				return nil, false, d.err
+			}
+			partial = partial || d.partial
+			out[i] = d.Bucket
 		}
 		out[i].Label = date[5:]
 	}
-	return out, partial || bad, nil
+	return out, partial, nil
 }
 
-// 只保留每个原始地址午夜前的最后基线和本地今日的样本。按本地钟点
-// 展示，夏令时回拨日重复的小时相加，23 点仍然可见。
-func readHourlyStats(ctx context.Context, path string, match func(string) bool, now time.Time) ([]Bucket, bool, error) {
+// 同一台设备同一秒的镜像样本只记一笔。互相矛盾的记录不能建立基线。
+type statsGroup struct {
+	statsPoint
+	conflict, partial bool
+}
+
+func (g *statsGroup) include(p statsPoint, partial bool) {
+	if p.ts > g.ts {
+		*g = statsGroup{statsPoint: p, partial: partial}
+	} else if p.ts == g.ts {
+		g.conflict = g.conflict || p != g.statsPoint
+		g.partial = g.partial || partial
+	}
+}
+
+type statsSeries struct {
+	prev, current statsGroup
+	started       bool
+	end           int64
+	late          []statsPoint
+}
+
+type hourLedger struct {
+	out      []Bucket
+	first    int64
+	loc      *time.Location
+	partial  bool
+	reopened *reopenedStatsDay
+	err      error
+}
+
+// 下一秒到来后才结算前一秒，避免先入账再撤销冲突行。未对齐的旧档只作缺测提示。
+func (h *hourLedger) settle(mac string, s *statsSeries) {
+	g := s.current
+	if g.ts == 0 || h.err != nil {
+		return
+	}
+	prev, first := s.prev, !s.started
+	s.prev, s.current, s.started = g, statsGroup{}, true
+	h.partial = h.partial || prev.partial
+	if g.conflict || prev.conflict || first && prev.ts < s.end && (prev.ts != 0 || s.end >= h.first) {
+		h.partial = true
+		return
+	}
+	hour := time.Unix(g.ts, 0).In(h.loc).Hour()
+	if prev.ts == 0 {
+		// 首份累计可能含采样前的存量，保留下限但不能断言全天完整。
+		if first && s.end < h.first && (g.rx != 0 || g.tx != 0) {
+			h.out[hour].counterUnverified = true
+		}
+		return
+	}
+	if prev.source != g.source {
+		h.partial = true
+		return
+	}
+	rx, tx, gap, err := g.delta(prev.statsPoint)
+	h.partial = h.partial || gap
+	if err != nil || gap && rx == 0 && tx == 0 {
+		h.err = err
+		return
+	}
+	h.err = h.out[hour].add(rx, tx)
+	if r := h.reopened; r != nil && r.err == nil && h.err == nil {
+		if end := r.ends[mac]; prev.ts >= end {
+			r.err = r.add(rx, tx)
+		} else if g.ts > end {
+			r.partial = true
+		}
+	}
+}
+
+func (h *hourLedger) accept(mac string, s *statsSeries, p statsPoint) {
+	if p.ts > s.current.ts {
+		h.settle(mac, s)
+	}
+	s.current.include(p, false)
+}
+
+// 正常写入顺序下只保留各 MAC 的基线及尚未结束的一秒。旧版乱序文件才需要排序。
+// 重新读取只允许一次，沿用查询开始、结束时的整份文件身份检查。
+func readHourlyStats(ctx context.Context, path string, match func(string) bool, now time.Time, ends map[string]int64, reopened *reopenedStatsDay) ([]Bucket, bool, error) {
 	first, last := localDayStart(now).Unix(), tzlocal.DayStart(now, 1).Unix()
 	cutoff := now.Unix() + 5
-	series := make(map[string]*statsSeries)
-	var marked bool
-	partial, err := scanStatsRows(ctx, path, maxRawStatsBytes, 64<<10, func(line []byte) bool {
-		var row legacyStatsRow
-		if !row.decode(line) || row.TS == nil || *row.TS > cutoff || *row.TS >= last {
-			return false
+	labels := make(statsLabels)
+	for buffered := false; ; buffered = true {
+		series := make(map[string]*statsSeries)
+		h := hourLedger{out: make([]Bucket, 24), first: first, loc: now.Location()}
+		if reopened != nil {
+			copyDay := *reopened
+			h.reopened = &copyDay
 		}
-		if !match(row.MAC) {
-			return true
-		}
-		s := series[row.MAC]
-		if s == nil {
-			s = &statsSeries{}
-			series[row.MAC] = s
-		}
-		p := statsPoint{*row.TS, *row.RX, *row.TX}
-		if p.ts < first {
-			switch {
-			case p.ts > s.base.ts:
-				s.base = p
-				s.baseConflict = false
-				s.basePartial = row.Partial
-			case p.ts == s.base.ts:
-				s.baseConflict = s.baseConflict || p != s.base
-				s.basePartial = s.basePartial || row.Partial
+		retry := false
+		partial, err := scanStatsRows(ctx, path, maxRawStatsBytes, 64<<10, func(line []byte) bool {
+			if retry {
+				return true
 			}
-		} else {
-			marked = marked || row.Partial
-			s.points = append(s.points, p)
-		}
-		return true
-	})
-	if err != nil {
-		return nil, false, err
-	}
-	partial = partial || marked
-	out := make([]Bucket, 24)
-	for i := range out {
-		out[i].Label = twoDigit(i) + ":00"
-	}
-	for _, s := range series {
-		if err := ctx.Err(); err != nil {
+			var row legacyStatsRow
+			if !row.decodeUsing(line, labels) || row.TS == 0 || row.TS > cutoff || row.TS >= last {
+				return false
+			}
+			if !match(row.MAC) {
+				return true
+			}
+			s := series[row.MAC]
+			if s == nil {
+				s = &statsSeries{end: ends[row.MAC]}
+				if s.end > cutoff {
+					s.end = 0
+				}
+				series[row.MAC] = s
+			}
+			p := statsPoint{row.TS, row.RX, row.TX, row.Source, row.Parts}
+			if !buffered && p.ts < s.current.ts {
+				retry = true
+			} else if p.ts < first || p.ts <= s.end {
+				// 向东换区后封账点可能落入本地日内，仍然只能作为下一段的起点。
+				s.prev.include(p, row.Partial)
+			} else {
+				h.partial = h.partial || row.Partial
+				if row.CounterUnverified {
+					h.out[time.Unix(p.ts, 0).In(h.loc).Hour()].counterUnverified = true
+				}
+				if buffered {
+					s.late = append(s.late, p)
+				} else {
+					h.accept(row.MAC, s, p)
+				}
+			}
+			return true
+		})
+		if err != nil {
 			return nil, false, err
 		}
-		points := s.points
-		sort.Slice(points, func(i, j int) bool { return points[i].ts < points[j].ts })
-		prev := s.base
-		// 只有实际参与今日差分的午夜前最后一条基线才能传递不完整标志。
-		if len(points) > 0 && s.basePartial {
-			partial = true
+		if retry {
+			continue
 		}
-		if len(points) > 0 && s.baseConflict {
-			prev = statsPoint{}
-			partial = true
-		}
-		for i := 0; i < len(points); {
-			p := points[i]
-			i++
-			// 相同秒的镜像行只计一次。数值互相矛盾时，不猜测先后或跨过它求差。
-			conflict := false
-			for i < len(points) && points[i].ts == p.ts {
-				if points[i] != p {
-					conflict = true
-				}
-				i++
+		for mac, s := range series {
+			if err := ctx.Err(); err != nil {
+				return nil, false, err
 			}
-			if conflict {
-				partial = true
-				prev = statsPoint{}
-				continue
-			}
-			if prev.ts != 0 {
-				rx, tx := p.rx-prev.rx, p.tx-prev.tx
-				if rx < 0 || tx < 0 {
-					partial = true
-				}
-				if rx >= 0 && tx >= 0 || rx > 0 || tx > 0 {
-					hour := time.Unix(p.ts, 0).In(now.Location()).Hour()
-					if err := out[hour].add(max(rx, 0), max(tx, 0)); err != nil {
-						return nil, false, err
-					}
+			if buffered {
+				slices.SortFunc(s.late, func(a, b statsPoint) int { return cmp.Compare(a.ts, b.ts) })
+				for _, p := range s.late {
+					h.accept(mac, s, p)
 				}
 			}
-			prev = p
+			h.settle(mac, s)
 		}
+		if h.err != nil {
+			return nil, false, h.err
+		}
+		if reopened != nil {
+			*reopened = *h.reopened
+		}
+		for i := range h.out {
+			h.out[i].Label = twoDigit(i) + ":00"
+		}
+		return h.out, partial || h.partial, nil
 	}
-	return out, partial, nil
 }

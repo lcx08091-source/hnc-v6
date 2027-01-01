@@ -110,6 +110,25 @@ assert_json_valid "$HNC_TEST_DIR/run/capabilities.json" &&
     assert_contains "$(cap_json)" 'iproute2-ss171113' && test_pass
 unset MOCK_DMESG_FILE
 
+# 仅提供可读标记。探针一旦执行这个未知版本的程序，就会留下痕迹。
+cap_dpid_version() {
+    test_start "capability_probe: $1"
+    cap_mock_setup
+    printf '#!%s\n: > "$HNC/run/dpid_executed"\n# %s\n' "$HNC_TEST_SH" "$2" > "$HNC_TEST_DIR/bin/hnc_dpid"
+    chmod +x "$HNC_TEST_DIR/bin/hnc_dpid"
+    cap_run
+    assert_eq no "$([ -e "$HNC_TEST_DIR/run/dpid_executed" ] && echo yes || echo no)" "不能执行待探测程序" &&
+        assert_json_valid "$HNC_TEST_DIR/run/capabilities.json" &&
+        assert_contains "$(cap_json)" "\"dpid_version\": \"$3\"" &&
+        assert_contains "$(cap_json)" "\"dpid_has_iface_retry\": $4" && test_pass
+    unset MOCK_DMESG_FILE
+}
+cap_dpid_version "Go 字符串池相邻文本不能充当版本后缀" "matchrune 0.5.4-config.jsonlopen: Sunday" "0.5.4" false
+cap_dpid_version "空后缀只报告引擎版本" "0.5.4-" "0.5.4" false
+cap_dpid_version "保留旧版完整标记和接口重试证据" "0.5.3-rc30.12.3-iface-retry" "0.5.3-rc30.12.3-iface-retry" true
+cap_dpid_version "其他数字的子串不能证明版本" "10.5.4.7" unknown false
+cap_dpid_version "不同引擎版本同时出现时保留未知" "0.5.1 0.5.4-" unknown false
+
 test_start "capability_probe: qdisc_caps 卡住 → 先写基础能力(pending), 总超时后补写 timeout 并记标记"
 cap_mock_setup
 cap_fake_qdisc

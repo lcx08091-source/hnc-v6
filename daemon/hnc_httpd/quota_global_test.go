@@ -113,6 +113,7 @@ func TestGlobalQuotaSkipsDeviceWithQuota(t *testing.T) {
 }
 
 func TestGlobalQuotaNewMonthResets(t *testing.T) {
+	mono := fakeMono(t)
 	f := gqSetup(t, 1000, 80)
 	m1 := time.Date(2026, 9, 15, 12, 0, 0, 0, time.Local)
 	gqFeed(f, tMAC, 0, 850, m1)
@@ -121,6 +122,7 @@ func TestGlobalQuotaNewMonthResets(t *testing.T) {
 	}
 	// 下个计费月(自然月 10 月): 新 monKey → warn 重新可发
 	m2 := time.Date(2026, 10, 15, 12, 0, 0, 0, time.Local)
+	*mono += m2.Sub(m1)
 	gqFeed(f, tMAC, 0, 900, m2)
 	a := gqAlerts(f)
 	if len(a) != 2 {

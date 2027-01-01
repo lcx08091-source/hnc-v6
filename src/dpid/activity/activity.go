@@ -2,7 +2,7 @@
 // 循环一个「现在要不要勤快」的信号。间隔数值与 daemon/hnc_httpd/power_sched.go 的
 // dpid_* 镜像条目一致(那边有测试对表)。
 //
-// 文件缺失 / 解析失败 / 过期(>120s, httpd 挂了)→ OK=false → 一律按基准间隔(旧行为)。
+// 文件缺失 / 解析失败 / 过期(>=120s, httpd 挂了)→ OK=false → 一律按基准间隔(旧行为)。
 package activity
 
 import (
@@ -35,6 +35,7 @@ type file struct {
 	Known         json.RawMessage `json:"known"`
 	ScreenOn      *bool           `json:"screen_on"`
 	ScreenKnown   bool            `json:"screen_known"`
+	HotspotIface  string          `json:"hotspot_iface"`
 	HotspotActive *bool           `json:"hotspot_active"`
 	ClientsOnline *int            `json:"clients_online"`
 	WebUIActive   bool            `json:"webui_active"`
@@ -42,33 +43,38 @@ type file struct {
 
 // Snapshot 一次读取的结果
 type Snapshot struct {
-	OK      bool // 文件新鲜可信
-	Level   string
-	Quiet   bool // 熄屏且没有界面在看
-	WebUI   bool // 界面正在活跃访问
-	Hotspot bool
-	Clients int
+	OK           bool // 文件新鲜可信
+	Level        string
+	Quiet        bool // 熄屏且没有界面在看
+	WebUI        bool // 界面正在活跃访问
+	Hotspot      bool
+	HotspotIface string
+	Clients      int
 }
 
-// Parse 纯函数: 文件内容 + 当前时间 → Snapshot
 func unknown() Snapshot {
 	return Snapshot{Level: LevelUnknown, Hotspot: true, Clients: 1}
 }
 
+// 文件按整秒记录。与 ./bin/hnc_activity.sh 同用 [0, 120s)，整秒边界不延长有效期。
+func fresh(ts int64, now time.Time) bool {
+	age := now.Sub(time.Unix(ts, 0))
+	return ts > 0 && age >= 0 && age < MaxAge
+}
+
 func Parse(b []byte, now time.Time) Snapshot {
-	var f file
+	return parseFile(b, now, &file{})
+}
+
+func parseFile(b []byte, now time.Time, f *file) Snapshot {
 	// 旧格式未写 known，但会明确写热点与客户端数。缺字段不能解释为已关闭。
-	if json.Unmarshal(b, &f) != nil || f.Ts <= 0 || f.HotspotActive == nil || f.ClientsOnline == nil ||
+	if json.Unmarshal(b, f) != nil || !fresh(f.Ts, now) || f.HotspotActive == nil || f.ClientsOnline == nil ||
 		f.Known != nil && string(f.Known) != "true" || *f.ClientsOnline < 0 {
-		return unknown()
-	}
-	age := now.Sub(time.Unix(f.Ts, 0))
-	if age < 0 || age > MaxAge {
 		return unknown()
 	}
 	s := Snapshot{
 		Level: f.Level, Quiet: f.ScreenKnown && f.ScreenOn != nil && !*f.ScreenOn && !f.WebUIActive,
-		WebUI: f.WebUIActive, Hotspot: *f.HotspotActive, Clients: *f.ClientsOnline,
+		WebUI: f.WebUIActive, Hotspot: *f.HotspotActive, HotspotIface: f.HotspotIface, Clients: *f.ClientsOnline,
 	}
 	// 与 HTTPD Activity.computeLevel 保持一致。冲突时按未知状态和基准间隔处理。
 	switch f.Level {
@@ -105,9 +111,11 @@ type Reader struct {
 	now  func() time.Time
 	read func(string) ([]byte, error)
 
-	mu   sync.Mutex
-	at   time.Time
-	last Snapshot
+	mu      sync.Mutex
+	at      time.Time
+	ts      int64
+	last    Snapshot
+	changed bool // 其它循环可能先读到新档位，只有目录通知方消费变化
 }
 
 func NewReader(runDir string) *Reader {
@@ -118,20 +126,42 @@ func (r *Reader) Get() Snapshot {
 	if r == nil {
 		return unknown()
 	}
-	now := r.now()
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if !r.at.IsZero() && now.Sub(r.at) < cacheTTL && !now.Before(r.at) {
+	now := r.now()
+	// 读取缓存不能延长快照有效期。即使单调时钟未回拨，也须按墙钟再次核对时间戳。
+	if !r.at.IsZero() && now.Sub(r.at) < cacheTTL && !now.Before(r.at) && (!r.last.OK || fresh(r.ts, now)) {
 		return r.last
 	}
-	b, err := r.read(r.path)
-	if err != nil {
-		r.last = unknown()
-	} else {
-		r.last = Parse(b, now)
-	}
-	r.at = now
+	r.readLocked(now)
 	return r.last
+}
+
+func (r *Reader) readLocked(now time.Time) {
+	next := unknown()
+	if b, err := r.read(r.path); err == nil {
+		var f file
+		next = parseFile(b, now, &f)
+		r.ts = f.Ts
+	}
+	if r.last.Level != "" && r.last != next {
+		r.changed = true
+	}
+	r.at, r.last = now, next
+}
+
+// Refresh 立即更新缓存。单独刷新时间戳不改变调度，首次通知或状态不可信时保守唤醒。
+func (r *Reader) Refresh() (Snapshot, bool) {
+	if r == nil {
+		return unknown(), true
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	first := r.last.Level == ""
+	r.readLocked(r.now())
+	changed := first || r.changed || !r.last.OK
+	r.changed = false
+	return r.last, changed
 }
 
 // Invalidate 清空 5 秒读取缓存, 供 inotify 监听到 activity.json 变更时立即刷新状态。

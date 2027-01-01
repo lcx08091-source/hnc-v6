@@ -77,14 +77,14 @@ func rollbackSnapshotFiles(hncDir string) (map[string][]byte, error) {
 		if bundle.Files[old] != nil || bundle.Files[current] != nil {
 			continue
 		}
-		raw, _, err := readBackupRegular(filepath.Join(hncDir, "data", old), v6BackupMaxSingleFile)
+		raw, _, err := readBackupRegular(filepath.Join(hncDir, "data", old), backupFileLimit(old))
 		if os.IsNotExist(err) {
 			continue
 		}
 		if err != nil {
 			return nil, err
 		}
-		b, err := canonicalCompactJSON(raw)
+		b, err := canonicalBackupFile(old, raw)
 		if err != nil {
 			return nil, err
 		}
@@ -94,7 +94,7 @@ func rollbackSnapshotFiles(hncDir string) (map[string][]byte, error) {
 	var size int64
 	for name, raw := range bundle.Files {
 		size += int64(len(raw))
-		if size > v6BackupMaxBodyBytes {
+		if size > v6BackupMaxBundleBytes {
 			return nil, errors.New("rollback data too large")
 		}
 		files[name] = raw
@@ -141,12 +141,12 @@ func readRollbackConfig(hncDir, dir string) (map[string][]byte, error) {
 		if !isAllowedBackupConfigName(name) {
 			return nil, fmt.Errorf("invalid rollback config %q", name)
 		}
-		raw, _, err := readBackupRegular(filepath.Join(dir, name), v6BackupMaxSingleFile)
+		raw, _, err := readBackupRegular(filepath.Join(dir, name), backupFileLimit(name))
 		if err != nil {
 			return nil, err
 		}
 		size += int64(len(raw))
-		if size > v6BackupMaxBodyBytes {
+		if size > v6BackupMaxBundleBytes {
 			return nil, errors.New("rollback data too large")
 		}
 		bundle.Files[name] = raw

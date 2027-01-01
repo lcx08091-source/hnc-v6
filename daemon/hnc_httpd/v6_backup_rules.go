@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"hnc.io/dpid/dataplan"
 )
 
 func backupLimitRate(d map[string]any, name string) (float64, error) {
@@ -50,7 +52,10 @@ func validateBackupDevice(hncDir, mac string, d map[string]any) error {
 		return err
 	}
 	ownsQueue := t.active() || anyToRuleBool(d["sqm_enabled"])
-	app := anyToRuleBool(d["app_qos"])
+	app, valid := dataplan.AppQoSFlag(d["app_qos"])
+	if _, exists := d["app_qos"]; exists && !valid {
+		return errors.New("invalid app_qos")
+	}
 	if ownsQueue && app {
 		return errors.New("app QoS conflicts with delay/SQM")
 	}
@@ -66,51 +71,42 @@ func validateRestoredQueues(dataDir string, files map[string][]byte) error {
 	if files["rules.json"] == nil && files["app_limits.json"] == nil {
 		return nil
 	}
-	load := func(name string, dst any) error {
-		raw, ok := files[name]
-		if !ok {
-			var err error
-			raw, _, err = readBackupRegular(filepath.Join(dataDir, name), v6BackupMaxBodyBytes)
-			if os.IsNotExist(err) {
-				return nil
-			}
-			if err != nil {
-				return err
-			}
-		}
-		if err := json.Unmarshal(raw, dst); err != nil {
-			return fmt.Errorf("%s: %w", name, err)
-		}
-		return nil
-	}
 	var apps AppLimitFile
-	if err := load("app_limits.json", &apps); err != nil {
-		return err
+	var err error
+	if raw, ok := files["app_limits.json"]; ok {
+		apps, err = decodeAppLimits(raw)
+	} else {
+		apps, err = readAppLimits(filepath.Dir(dataDir))
 	}
-	appMAC := map[string]bool{}
-	for _, a := range apps.Items {
-		if a.DownMbps > 0 {
-			appMAC[canonMAC(a.MAC)] = true
-		}
+	if err != nil {
+		return fmt.Errorf("应用限速清单读取失败: %w", err)
 	}
-	if len(appMAC) == 0 {
+	if len(apps.Items) == 0 {
 		return nil
+	}
+	raw, ok := files["rules.json"]
+	if !ok {
+		raw, _, err = readBackupRegular(filepath.Join(dataDir, "rules.json"), v6BackupMaxBodyBytes)
+		if os.IsNotExist(err) {
+			return checkAppLimitCapacity(apps)
+		}
+		if err != nil {
+			return err
+		}
 	}
 	var rules struct{ Devices map[string]map[string]any }
-	if err := load("rules.json", &rules); err != nil {
-		return err
+	if err := json.Unmarshal(raw, &rules); err != nil {
+		return fmt.Errorf("rules.json: %w", err)
 	}
+	exclusive := make(map[string]bool)
 	for mac, d := range rules.Devices {
-		if !appMAC[canonMAC(mac)] {
-			continue
-		}
 		target, err := savedDelayTarget(d)
 		if err != nil {
 			return fmt.Errorf("rules.json %s: %w", mac, err)
 		}
 		if target.active() || anyToRuleBool(d["sqm_enabled"]) {
-			return fmt.Errorf("%s 的应用限速与弱网或 SQM 冲突，请先关闭其中一项", mac)
+			exclusive[canonMAC(mac)] = true
 		}
 	}
-	return nil
+	return checkAppLimitPlan(apps, exclusive)
 }

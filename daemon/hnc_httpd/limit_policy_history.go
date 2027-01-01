@@ -2,11 +2,17 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"fmt"
 	"os"
 	"sort"
 	"strings"
 	"time"
+
+	"hnc.io/dpid/output"
 )
+
+const policyHistoryBudget = int64(128 << 20)
 
 // 防火墙和 DPI 必须按整份来源选取上下行。冷启动和控制器路径复用相同的 JSON 字段。
 type rxTxPair struct {
@@ -17,15 +23,29 @@ type rxTxPair struct {
 // 日/月历史共用同一次快照读取，避免两个周期看见不一致的半批提交。
 // 异常文件只影响它覆盖的周期，已核实的其他记录仍是可信下限。
 type policyHistory struct {
+	before   map[int]*policyHistory // 按同一设备的移交顺序分段，各段仍按 MAC 分账
 	day      map[string]uint64
 	month    map[string]rxTxPair
+	first    map[string]int64 // 该设备月下限中首笔非零增量的实际时间
+	last     map[string]int64 // 末笔非零增量的实际时间
 	oldest   int64
 	issue    string
 	dayIssue bool
 }
 
 func newPolicyHistory() policyHistory {
-	return policyHistory{day: make(map[string]uint64), month: make(map[string]rxTxPair)}
+	return policyHistory{day: make(map[string]uint64), month: make(map[string]rxTxPair), first: make(map[string]int64), last: make(map[string]int64)}
+}
+
+func (h *policyHistory) period(i int) *policyHistory {
+	if h.before == nil {
+		h.before = make(map[int]*policyHistory)
+	}
+	if h.before[i] == nil {
+		part := newPolicyHistory()
+		h.before[i] = &part
+	}
+	return h.before[i]
 }
 
 func (h *policyHistory) note(reason string, today bool) {
@@ -39,14 +59,18 @@ func (h *policyHistory) note(reason string, today bool) {
 }
 
 func readPolicyHistory(ctx context.Context, dir string, from, day, to time.Time, aliases map[string]string) policyHistory {
+	return readOwnedHistory(ctx, dir, from, day, to, quotaOwnership{legacy: aliases})
+}
+func readOwnedHistory(ctx context.Context, dir string, from, day, to time.Time, q quotaOwnership) policyHistory {
 	h := newPolicyHistory()
 	if !to.After(from) {
 		return h
 	}
 	end := to.Add(-time.Nanosecond)
-	if reason := historyWriterStatus(dir, from.Unix(), end.Unix()); reason != "" {
-		h.note(reason, historyWriterStatus(dir, day.Unix(), end.Unix()) != "")
+	if q.unconfirmed > 0 && q.unconfirmed >= from.Unix() {
+		h.note("handoff_unverified", q.unconfirmed >= day.Unix())
 	}
+	h.note(historyWriterIssues(dir, from.Unix(), day.Unix(), end.Unix()))
 	today := make(map[string]bool)
 	for _, dk := range dayFileKeys(day, end) {
 		today[dk] = true
@@ -54,7 +78,7 @@ func readPolicyHistory(ctx context.Context, dir string, from, day, to time.Time,
 	keys := dayFileKeys(from, end)
 	// 默认 32 天约 13 MiB。预算按整个计费周期计算，从最近一天读起，
 	// 保留较忙的单日；超限只承认完整行，并返回可重试的部分状态。
-	budget := int64(128 << 20)
+	budget := policyHistoryBudget
 	for i := len(keys) - 1; i >= 0; i-- {
 		dk := keys[i]
 		if ctx.Err() != nil {
@@ -63,6 +87,9 @@ func readPolicyHistory(ctx context.Context, dir string, from, day, to time.Time,
 		}
 		path, err := statsHistoryPath(dir, dk)
 		if os.IsNotExist(err) {
+			if _, capture := q.capture[dk]; capture {
+				q.capture[dk] = historyPrefix{Hash: fmt.Sprintf("%x", sha256.Sum256(nil))}
+			}
 			continue
 		}
 		if err != nil {
@@ -73,7 +100,13 @@ func readPolicyHistory(ctx context.Context, dir string, from, day, to time.Time,
 			h.note("truncated", today[dk])
 			continue
 		}
-		reason := walkHistoryBudget(path, &budget, 1<<20, func(row histRow) bool {
+		f, size, err := output.OpenHistorySnapshot(path)
+		if err != nil {
+			h.note("read_failed", today[dk])
+			continue
+		}
+		handoffs := q.indexHandoffs(dk, q.checkPrefixes(f, dk, size, budget))
+		reason := walkHistorySnapshot(f, size, &budget, 1<<20, func(row histRow, offset int64) bool {
 			if ctx.Err() != nil {
 				return false
 			}
@@ -85,6 +118,10 @@ func readPolicyHistory(ctx context.Context, dir string, from, day, to time.Time,
 				return true
 			}
 			inDay := row.Ts >= day.Unix()
+			if row.TimeUncertain {
+				h.note("writer_failed", inDay)
+				return true
+			}
 			mac := strings.ToLower(row.MAC)
 			if !macRE.MatchString(mac) {
 				h.note("invalid_row", inDay)
@@ -93,12 +130,34 @@ func readPolicyHistory(ctx context.Context, dir string, from, day, to time.Time,
 			if limitSkipMAC(mac) {
 				return true
 			}
-			mac = resolveMACAlias(aliases, mac)
+			mac = resolveMACAlias(q.legacy, mac)
+			batch := &h
+			if record, ok := handoffs[mac]; ok {
+				i, certain := record.historyPart(offset, row.Ts)
+				if !certain {
+					h.note("handoff_unverified", inDay)
+					return true
+				}
+				if i < len(record.parts) {
+					batch = h.period(i)
+				}
+				// 同一秒的实测零可核对时区变更后旧段是否仍在窗口内。
+				// 不覆盖此前的非零增量，也不转移重连会话的任何字节。
+				if i > 0 && record.parts[i-1].Until == row.Ts && row.RX == 0 && row.TX == 0 {
+					prior := h.period(i - 1)
+					if _, seen := prior.month[mac]; !seen {
+						prior.month[mac] = rxTxPair{}
+					}
+					if _, seen := prior.day[mac]; inDay && !seen {
+						prior.day[mac] = 0
+					}
+				}
+			}
 			if limitSkipMAC(mac) {
 				return true
 			}
-			p, ok := h.month[mac]
-			if !ok && len(h.month) >= 32768 {
+			p, ok := batch.month[mac]
+			if !ok && len(batch.month) >= 32768 {
 				h.note("truncated", inDay)
 				return true
 			}
@@ -110,12 +169,19 @@ func readPolicyHistory(ctx context.Context, dir string, from, day, to time.Time,
 			if h.oldest == 0 || row.Ts < h.oldest {
 				h.oldest = row.Ts
 			}
-			if inDay {
-				h.day[mac] += row.RX + row.TX
+			if row.RX != 0 || row.TX != 0 {
+				if batch.first[mac] == 0 || row.Ts < batch.first[mac] {
+					batch.first[mac] = row.Ts
+				}
+				batch.last[mac] = max(batch.last[mac], row.Ts)
 			}
-			h.month[mac] = rxTxPair{p.RX + row.RX, p.TX + row.TX}
+			if inDay {
+				batch.day[mac] += row.RX + row.TX
+			}
+			batch.month[mac] = rxTxPair{p.RX + row.RX, p.TX + row.TX}
 			return true
 		})
+		f.Close()
 		h.note(reason, today[dk])
 	}
 	return h
@@ -129,11 +195,16 @@ func sumStatsHistory(dir string, from, to time.Time) map[string]uint64 {
 // 配额下限按设备的实际来源集合保存。合法空表表示主动解绑，不能与
 // 有绑定记录时突然丢失的文件混淆。调用者持有控制器锁。
 func (c *limitCtl) needsAliasTableLocked() bool {
+	for _, record := range c.st.Handoffs {
+		if record.To != "" {
+			return true
+		}
+	}
 	if len(c.histAliases) != 0 {
 		return true
 	}
 	for _, s := range c.st.Devices {
-		if s.Usage.HistSources != "" && (s.Usage.HistDay > 0 || s.Usage.HistMonthRx > 0 || s.Usage.HistMonthTx > 0) {
+		if s.Usage.HistSources != "" && (s.Usage.HistDay > 0 || s.Usage.HistMonthRx > 0 || s.Usage.HistMonthTx > 0 || s.Usage.HistEarlier != nil) {
 			return true
 		}
 	}
@@ -154,18 +225,48 @@ func historySources(aliases map[string]string) map[string]string {
 	return tags
 }
 
-// 老版本可能没有持久化历史下限，切换时区后也可能暂时无法核实同名日期的用量。仅在同周期有超额回执、当前规则仍与
-// 那次配额目标完全相同，且有历史读取故障时，暂保留已执行的约束。
-// 不由坏行新建封锁，不重发告警，不影响清除、跨期和明确的手动变更。
-func keepConfirmedQuota(s *ctlDevState, q *quotaPolicy, dayKey, monthKey string, dayMissing, monthMissing bool, now time.Time) bool {
-	if !s.Adopted || s.Applying != nil || s.LastDesired != s.LastObserved || s.LastObserved == s.Base {
-		return false
+// 告警去重记录不参与执行决策。只有已经按配额目标下发、读回匹配的规则
+// 才能在同一策略、同一周期暂时缺证时继续保持。日月可同时超额。
+type quotaReceipt struct {
+	Policy quotaPolicy `json:"policy"`
+	Rule   limitRule   `json:"rule"`
+	Reason string      `json:"reason"`
+	Day    string      `json:"day,omitempty"`
+	Month  string      `json:"month,omitempty"`
+}
+
+func (s *ctlDevState) updateQuotaReceipt(q *quotaPolicy, eff effectiveResult, p *policyPeriod, d *quotaDecision, o limitObservation) bool {
+	var next quotaReceipt
+	prior := s.Receipt
+	applied := appliedStatus(s.LastApplyStatus) || s.LastApplyStatus == "" && prior.Reason == "quota" && prior.Rule == eff.Rule
+	if q != nil && eff.Reason == "quota" && applied && s.Adopted && s.Applying == nil && !o.Pending && o.TargetUpKbit == 0 &&
+		s.LastObserved == eff.Rule && s.LastDesired == eff.Rule && eff.Rule != s.Base {
+		// 两个周期独立核对，避免一项实测超额时丢弃另一项仍待核实的同策略凭据。
+		next = quotaReceipt{Policy: *q, Rule: eff.Rule, Reason: eff.Reason}
+		if d.overDay || d.keepDay {
+			next.Day = p.dayKey
+		}
+		if d.overMonth || d.keepMonth {
+			next.Month = p.monthKey
+		}
 	}
-	daily := dayMissing && q.DailyGB > 0 && s.AlertedDay == dayKey
-	monthly := monthMissing && q.MonthlyGB > 0 && s.AlertedMonth == monthKey
+	s.Receipt = next
+	return prior != next
+}
+
+func (s *ctlDevState) keepConfirmedQuota(p *policyPeriod, pol *devicePolicy, dayMissing, monthMissing bool) (bool, bool) {
+	prior, q := s.Receipt, pol.Quota
+	if !s.Adopted || s.Applying != nil || prior.Reason != "quota" || prior.Policy != *q || s.LastDesired != s.LastObserved || prior.Rule != s.LastObserved || s.LastObserved == s.Base {
+		return false, false
+	}
+	daily := dayMissing && q.DailyGB > 0 && prior.Day == p.dayKey
+	monthly := monthMissing && q.MonthlyGB > 0 && prior.Month == p.monthKey
 	if !daily && !monthly {
-		return false
+		return false, false
 	}
-	previous := effectiveRule(s.Base, quotaVerdictOf(q, true), nil, now)
-	return previous.Reason == "quota" && previous.Rule == s.LastObserved
+	previous := effectiveRule(s.Base, quotaVerdictOf(q, true), pol.Schedule, p.now)
+	if previous.Reason != "quota" || previous.Rule != prior.Rule {
+		return false, false
+	}
+	return daily, monthly
 }

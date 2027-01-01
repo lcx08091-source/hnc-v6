@@ -212,13 +212,19 @@ func TestWave4RC6SharedInfraMultiTenantAndAlipayGuard(t *testing.T) {
 	}
 
 	// 验证显式限制 alipay 自身时允许封锁 alipay.com, 但仍排除 shared_infra.txt 中的 mdap.alipay.com
-	setTodayActive(now, mac+"|alipay", 3600)
+	// 追加第二个应用，保留已确认达限的淘宝日表。覆盖整日会触发旧回执保护。
+	appUsage.mu.Lock()
+	appUsage.day.Active["8"][mac+"|alipay"] = 3600
+	appUsage.mu.Unlock()
 	if r := actionAppTimeLimitSet(s, map[string]string{"mac": mac, "app_id": "alipay", "minutes": "30"}); !r.OK {
 		t.Fatalf("set alipay time limit failed: %+v", r)
 	}
 	derived := s.connBlockDerived(now)
-	sawAlipayRoot, sawMdap := false, false
+	sawAlipayRoot, sawMdap, sawTaobao := false, false, false
 	for _, it := range derived {
+		if it.Ref == "taobao" && it.Kind == "domain" && it.Value == "taobao.com" {
+			sawTaobao = true
+		}
 		if it.Ref == "alipay" && it.Kind == "domain" {
 			if it.Value == "alipay.com" {
 				sawAlipayRoot = true
@@ -227,6 +233,9 @@ func TestWave4RC6SharedInfraMultiTenantAndAlipayGuard(t *testing.T) {
 				sawMdap = true
 			}
 		}
+	}
+	if !sawTaobao {
+		t.Fatal("追加限制后遗失先前已达限的应用")
 	}
 	if !sawAlipayRoot || sawMdap {
 		t.Fatalf("explicit alipay limit: want alipay.com=true mdap.alipay.com=false, got root=%v mdap=%v", sawAlipayRoot, sawMdap)
@@ -269,8 +278,8 @@ func TestWave4RC6SharedInfraMultiTenantAndAlipayGuard(t *testing.T) {
 func TestWave4RC6EncdnsImmediateSyncAndDNSFailOpen(t *testing.T) {
 	// 0. 保护 arm32 8 字节原子对齐
 	var fAlign dnsForwarder
-	if unsafe.Offsetof(fAlign.st) != 0 || unsafe.Offsetof(fAlign.wg) != 104 || unsafe.Offsetof(fAlign.wg)%8 != 0 {
-		t.Fatalf("dnsForwarder arm32 atomic alignment broken: st=%d wg=%d", unsafe.Offsetof(fAlign.st), unsafe.Offsetof(fAlign.wg))
+	if unsafe.Offsetof(fAlign.st) != 0 || unsafe.Offsetof(fAlign.healthEpoch) != 104 || unsafe.Offsetof(fAlign.wg) != 112 || unsafe.Offsetof(fAlign.wg)%8 != 0 {
+		t.Fatalf("dnsForwarder arm32 atomic alignment broken: st=%d epoch=%d wg=%d", unsafe.Offsetof(fAlign.st), unsafe.Offsetof(fAlign.healthEpoch), unsafe.Offsetof(fAlign.wg))
 	}
 
 	// 1. C042: actionEncdnsSet 改策略后立即同步 s.dnsTK() 内存拦截表(无需等 10s tick)
@@ -433,10 +442,10 @@ func TestRC7DualSimBillingDayMigrationDNSKeepaliveAndUserAppRules(t *testing.T) 
 	loc := time.FixedZone("CST", 8*3600)
 	// 写入 10 月 12 日(2 GiB)与 10 月 18 日(3 GiB)的卡1蜂窝日计费记录
 	writeSim1Day := func(date string, gib uint64) {
-		day := &puDay{
-			Date: date,
-			Cell: map[string][2]uint64{"1|CMCC": {gib * puGiB, 0}},
-		}
+		// 模拟旧版实际落盘格式。空的本机分卡表是 {}，null 表示账本损坏。
+		day := newPuDay(date)
+		day.Version = 0
+		day.Cell["1|CMCC"] = [2]uint64{gib * puGiB, 0}
 		b, _ := json.Marshal(day)
 		if err := os.WriteFile(puDayPath(dir, date), b, 0o644); err != nil {
 			t.Fatal(err)

@@ -186,72 +186,6 @@ const (
 
 var alertsAppendMu sync.Mutex
 
-func rotateAndAppendAlertsLocked(path string, curSize int64, line []byte) error {
-	keep := int64(alertsKeepBytes)
-	if maxKeep := int64(alertsMaxFileBytes) - int64(len(line)); keep > maxKeep {
-		keep = maxKeep
-	}
-	var kept []byte
-	if keep > 0 && curSize > 0 {
-		if keep > curSize {
-			keep = curSize
-		}
-		if rf, err := os.Open(path); err == nil {
-			offset := curSize - keep
-			buf := make([]byte, keep)
-			n, rerr := rf.ReadAt(buf, offset)
-			_ = rf.Close()
-			if rerr == nil || n > 0 {
-				buf = buf[:n]
-				if offset > 0 {
-					nl := -1
-					for i, c := range buf {
-						if c == '\n' {
-							nl = i
-							break
-						}
-					}
-					if nl >= 0 && nl+1 < len(buf) {
-						kept = buf[nl+1:]
-					}
-				} else {
-					kept = buf
-				}
-			}
-		}
-	}
-	merged := make([]byte, 0, len(kept)+len(line))
-	if len(kept) > 0 {
-		merged = append(merged, kept...)
-		if merged[len(merged)-1] != '\n' {
-			merged = append(merged, '\n')
-		}
-	}
-	merged = append(merged, line...)
-	return writeFileAtomic(path, merged)
-}
-
-func appendAlertUnderLock(path string, line []byte) error {
-	if st, err := os.Lstat(path); err == nil {
-		if !runfs.ValidRegular(st) {
-			return errors.New("告警记录类型无效")
-		}
-		if st.Size()+int64(len(line)) > alertsMaxFileBytes {
-			return rotateAndAppendAlertsLocked(path, st.Size(), line)
-		}
-	}
-	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0o644)
-	if err != nil {
-		return err
-	}
-	_, werr := f.Write(line)
-	cerr := f.Close()
-	if werr != nil {
-		return werr
-	}
-	return cerr
-}
-
 // Append v5.26 T7 + C083: 往 run/alerts.jsonl 追加一条告警的唯一权威实现。
 // 使用稳定旁路锁文件 path+".lock" 进行跨进程 flock(LOCK_EX), 超过 2MB 上限时通过
 // 临时文件 fsync + Rename 原子替换替代原地 Truncate(0), 防止无锁读者读到空文件或半截行。
@@ -351,7 +285,7 @@ func recordUnknown(cfg Config, uc AlertConfig, devs map[string]Device) (map[stri
 			return err
 		}
 		dirty := false
-		var recent map[string]struct{}
+		var recent map[string]bool
 		for m, d := range devs {
 			mac := normalizeMAC(m)
 			if mac == "" || d.Status == "blocked" || d.Sim || (d.Online != nil && !*d.Online) {
@@ -365,9 +299,12 @@ func recordUnknown(cfg Config, uc AlertConfig, devs map[string]Device) (map[stri
 				continue
 			}
 			if recent == nil {
-				recent = loadRecentAlerts(cfg.AlertsJSONLPath, now-cooldown)
+				recent, err = recentMACs(cfg.AlertsJSONLPath, "unknown_device", now-cooldown)
+				if err != nil {
+					return err
+				}
 			}
-			if _, alerted := recent["unknown_device:"+mac]; !alerted {
+			if !recent[mac] {
 				if err := appendRecord(cfg.AlertsJSONLPath, unknownAlert(mac, d, now), false); err != nil {
 					appendErr = err
 					continue
@@ -382,10 +319,8 @@ func recordUnknown(cfg Config, uc AlertConfig, devs map[string]Device) (map[stri
 		}
 		return nil
 	})
-	if err != nil {
-		return nil, err
-	}
-	return emitted, appendErr
+	// 站内记录写入成功就有通知资格。账本失败仍需报错，以便后续按日志补登记。
+	return emitted, errors.Join(err, appendErr)
 }
 
 func unknownAlert(mac string, d Device, now int64) Alert {
@@ -402,78 +337,6 @@ func unknownAlert(mac string, d Device, now int64) Alert {
 		Detail: hostname,
 		Extra:  map[string]interface{}{"hostname_src": d.HostSrc},
 	}
-}
-
-// loadRecentAlerts streams the last ~50 KB of the alerts file and returns
-// a set of (kind:mac) keys that were alerted on after `since`. Used for
-// per-MAC cooldown. We read from the tail so the cost is bounded regardless
-// of how large the alerts file has grown.
-func loadRecentAlerts(path string, since int64) map[string]struct{} {
-	out := map[string]struct{}{}
-	st, err := os.Lstat(path)
-	if err != nil || !runfs.ValidRegular(st) {
-		return out
-	}
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
-	if err != nil {
-		return out
-	}
-	defer f.Close()
-	const tailWindow = 50 * 1024
-	offset := int64(0)
-	if st.Size() > tailWindow {
-		offset = st.Size() - tailWindow
-	}
-	if _, err := f.Seek(offset, 0); err != nil {
-		return out
-	}
-	buf := make([]byte, st.Size()-offset)
-	if _, err := f.Read(buf); err != nil {
-		return out
-	}
-	// We may have started mid-line if offset > 0. Skip until the first newline.
-	start := 0
-	if offset > 0 {
-		for start < len(buf) && buf[start] != '\n' {
-			start++
-		}
-		if start < len(buf) {
-			start++
-		}
-	}
-	for start < len(buf) {
-		nl := -1
-		for j := start; j < len(buf); j++ {
-			if buf[j] == '\n' {
-				nl = j
-				break
-			}
-		}
-		if nl < 0 {
-			nl = len(buf)
-		}
-		line := buf[start:nl]
-		start = nl + 1
-		if len(line) == 0 {
-			continue
-		}
-		var a Alert
-		if err := json.Unmarshal(line, &a); err != nil {
-			continue
-		}
-		if a.Ts < since {
-			continue
-		}
-		out[a.Kind+":"+a.MAC] = struct{}{}
-		// v5.9.93: monthly_quota 有 warn/over 两档独立去重 —— dedup 键需带档位,
-		// 否则 quota.go 按四段键查不到这里的两段键, 每 5min tick 重复告警(雪崩)。
-		if a.Kind == "monthly_quota" {
-			if wl, ok := a.Extra["warn_level"].(string); ok && wl != "" {
-				out["monthly_quota:"+wl+":"+a.MAC] = struct{}{}
-			}
-		}
-	}
-	return out
 }
 
 func inQuietHours(now time.Time, u UnknownDevice) bool {
@@ -582,72 +445,126 @@ func ListRecent(cfg Config, limit int) ([]Alert, error) {
 	return out, nil
 }
 
-// SeenSet returns the set of alert IDs the user has marked read.
+// SeenFile 按最近确认的批次优先排列。旧版同样保存 ids 数组，但历史部分顺序不确定。
 type SeenFile struct {
 	IDs []string `json:"ids"`
 }
 
-func LoadSeen(cfg Config) map[string]struct{} {
-	path := filepath.Join(cfg.HNCDir, "run", "alerts_seen.json")
-	out := map[string]struct{}{}
-	b, err := os.ReadFile(path)
+// 只有初次使用时文件不存在，才允许从空集开始。读取错误不能被当作用户清空。
+func readSeenIDs(cfg Config) ([]string, error) {
+	b, err := os.ReadFile(seenPathFromCfg(cfg))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
 	if err != nil {
-		return out
+		return nil, err
 	}
 	var f SeenFile
-	if err := json.Unmarshal(b, &f); err != nil {
-		return out
+	if err = json.Unmarshal(b, &f); err != nil {
+		return nil, err
 	}
-	for _, id := range f.IDs {
+	if f.IDs == nil {
+		return nil, errors.New("告警已读文件缺少 ids 数组")
+	}
+	return f.IDs, nil
+}
+
+var ErrSeenUnavailable = errors.New("告警已读记录暂不可读")
+
+// ReadRecentWithSeen 在同一次读取中核对日志与已读，避免跨越清空提交拼出两代数据。
+func ReadRecentWithSeen(cfg Config, limit int) ([]Alert, map[string]struct{}, error) {
+	seenMu.Lock()
+	defer seenMu.Unlock()
+	list, err := ListRecent(cfg, limit)
+	if err != nil {
+		return nil, nil, err
+	}
+	seen, err := readSeenLocked(cfg)
+	if err != nil {
+		return nil, nil, errors.Join(ErrSeenUnavailable, err)
+	}
+	return list, seen, nil
+}
+
+func ReadSeen(cfg Config) (map[string]struct{}, error) {
+	seenMu.Lock()
+	defer seenMu.Unlock()
+	return readSeenLocked(cfg)
+}
+
+func readSeenLocked(cfg Config) (map[string]struct{}, error) {
+	if err := recoverAlertClear(cfg); err != nil {
+		return nil, err
+	}
+	ids, err := readSeenIDs(cfg)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
 		out[id] = struct{}{}
 	}
-	return out
+	return out, nil
+}
+
+// LoadSeen 保留旧调用方式。需要展示未读数或更新记录时须处理读取错误。
+func LoadSeen(cfg Config) map[string]struct{} {
+	seen, _ := ReadSeen(cfg)
+	return seen
 }
 
 var seenMu sync.Mutex
 
 func MarkSeen(cfg Config, ids []string) error {
-	path := filepath.Join(cfg.HNCDir, "run", "alerts_seen.json")
-	// v5.12: 读-改-写全程持锁。httpd 对每个 HTTP 请求开 goroutine, 两个并发
-	// 的 "标记已读" 各自 LoadSeen 后先后写回, 后写者覆盖前者 → 先标的变回未读。
 	seenMu.Lock()
 	defer seenMu.Unlock()
-	seen := LoadSeen(cfg)
-	for _, id := range ids {
-		seen[id] = struct{}{}
+	return withAlertWriteLocked(cfg, func() error { return markSeenLocked(cfg, ids) })
+}
+
+func markSeenLocked(cfg Config, ids []string) error {
+	path := seenPathFromCfg(cfg)
+	old, err := readSeenIDs(cfg)
+	if err != nil {
+		return err
 	}
-	// rc39 (P2-25): cap at 1000, but NEVER drop the ids just marked this call.
-	// Old code built `list` from random map-iteration order and kept the LAST
-	// 1000 → the id the user just marked could be truncated away → the alert
-	// flips back to unread on next refresh. (sort.Strings wouldn't help: the ID
-	// is kind_mac_bucket, timestamp is the trailing field.) Put the just-marked
-	// ids first, then the rest, and keep the LEADING 1000 so recent
-	// acknowledgements always persist.
-	inIds := make(map[string]struct{}, len(ids))
-	list := make([]string, 0, len(seen))
+	const limit = 1000
+	list := make([]string, 0, min(limit, len(ids)+len(old)))
+	inList := make(map[string]bool)
+	add := func(id string) {
+		if !inList[id] && len(list) < limit {
+			list = append(list, id)
+			inList[id] = true
+		}
+	}
 	for _, id := range ids {
-		if _, ok := seen[id]; ok {
-			if _, dup := inIds[id]; !dup {
-				inIds[id] = struct{}{}
-				list = append(list, id)
+		add(id)
+	}
+	// 兼容历史已读文件。超出容量才查当前列表，优先保住仍可见且确实已确认的记录。
+	if len(list) < limit && len(list)+len(old) > limit {
+		rows, err := ListRecent(cfg, 100)
+		if err != nil {
+			return err
+		}
+		visible := make(map[string]bool, len(rows))
+		for _, row := range rows {
+			visible[row.ID] = true
+		}
+		for _, id := range old {
+			if visible[id] {
+				add(id)
 			}
 		}
 	}
-	for id := range seen {
-		if _, ok := inIds[id]; !ok {
-			list = append(list, id)
-		}
+	for _, id := range old {
+		add(id)
 	}
-	if len(list) > 1000 {
-		list = list[:1000]
-	}
-	b, _ := json.Marshal(SeenFile{IDs: list})
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	b, err := json.Marshal(SeenFile{IDs: list})
+	if err != nil {
 		return err
 	}
-	// v5.12: tmp + rename 原子替换。旧代码直接 os.WriteFile(O_TRUNC 后写),
-	// 写到一半崩溃/断电/ENOSPC 会留下空或截断的 alerts_seen.json, LoadSeen
-	// 解析失败即返回空集 → 所有告警一起变回未读。
+	if err = os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
 	return writeFileAtomic(path, b)
 }
 
@@ -672,53 +589,30 @@ func seenPathFromCfg(cfg Config) string {
 }
 
 func withAlertsFileFlockLocked(alertsPath string, fn func() error) error {
-	if alertsPath == "" {
-		return fn()
-	}
 	if err := os.MkdirAll(filepath.Dir(alertsPath), 0o755); err != nil {
 		return err
 	}
 	lockPath := alertsPath + ".lock"
-	lf, lerr := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o644)
-	if lerr != nil {
-		return fn()
+	lf, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0o644)
+	if err != nil {
+		return err
 	}
 	defer lf.Close()
-	if ferr := syscall.Flock(int(lf.Fd()), syscall.LOCK_EX); ferr != nil {
-		return fn()
+	st, err := lf.Stat()
+	if err != nil {
+		return err
+	}
+	if !runfs.ValidRegular(st) {
+		return errors.New("告警锁文件无效")
+	}
+	if err := syscall.Flock(int(lf.Fd()), syscall.LOCK_EX); err != nil {
+		return err
 	}
 	defer syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
+	if !runfs.StillSource(lockPath, st) {
+		return errors.New("告警锁文件已变化")
+	}
 	return fn()
-}
-
-// Clear atomically truncates run/alerts.jsonl and resets run/alerts_seen.json
-// under alertsAppendMu + seenMu + cross-process flock(LOCK_EX).
-func Clear(cfg Config) error {
-	alertsPath := alertsPathFromCfg(cfg)
-	seenPath := seenPathFromCfg(cfg)
-
-	alertsAppendMu.Lock()
-	defer alertsAppendMu.Unlock()
-	seenMu.Lock()
-	defer seenMu.Unlock()
-
-	return withAlertsFileFlockLocked(alertsPath, func() error {
-		if alertsPath != "" {
-			if err := writeFileAtomic(alertsPath, []byte{}); err != nil {
-				return err
-			}
-		}
-		if seenPath != "" {
-			if err := os.MkdirAll(filepath.Dir(seenPath), 0o755); err != nil {
-				return err
-			}
-			b, _ := json.Marshal(SeenFile{IDs: []string{}})
-			if err := writeFileAtomic(seenPath, b); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
 }
 
 // PurgeLeakGuard rewrites run/alerts.jsonl under alertsAppendMu + seenMu + flock(LOCK_EX),
@@ -729,14 +623,12 @@ func PurgeLeakGuard(cfg Config, keepFn func(Alert) bool) error {
 	if alertsPath == "" {
 		return nil
 	}
-	seenPath := seenPathFromCfg(cfg)
-
 	alertsAppendMu.Lock()
 	defer alertsAppendMu.Unlock()
 	seenMu.Lock()
 	defer seenMu.Unlock()
 
-	return withAlertsFileFlockLocked(alertsPath, func() error {
+	return withAlertWriteLocked(cfg, func() error {
 		raw, err := os.ReadFile(alertsPath)
 		if err != nil {
 			if os.IsNotExist(err) {
@@ -793,30 +685,22 @@ func PurgeLeakGuard(cfg Config, keepFn func(Alert) bool) error {
 		if !mutated {
 			return nil
 		}
-		if err := writeFileAtomic(alertsPath, kept); err != nil {
-			return err
-		}
-		if len(removedIDs) > 0 && seenPath != "" {
-			if sb, serr := os.ReadFile(seenPath); serr == nil && len(sb) > 0 {
-				var sf SeenFile
-				if json.Unmarshal(sb, &sf) == nil && len(sf.IDs) > 0 {
-					nextIDs := make([]string, 0, len(sf.IDs))
-					seenChanged := false
-					for _, id := range sf.IDs {
-						if _, dropped := removedIDs[id]; dropped {
-							seenChanged = true
-							continue
-						}
-						nextIDs = append(nextIDs, id)
-					}
-					if seenChanged {
-						outBytes, _ := json.Marshal(SeenFile{IDs: nextIDs})
-						_ = writeFileAtomic(seenPath, outBytes)
-					}
+		if len(removedIDs) > 0 {
+			ids, err := readSeenIDs(cfg)
+			if err != nil {
+				return err
+			}
+			next := make([]string, 0, len(ids))
+			for _, id := range ids {
+				if _, removed := removedIDs[id]; !removed {
+					next = append(next, id)
 				}
 			}
+			if len(next) != len(ids) {
+				return alertFiles(cfg).replaceLocked(kept, next)
+			}
 		}
-		return nil
+		return writeFileAtomic(alertsPath, kept)
 	})
 }
 

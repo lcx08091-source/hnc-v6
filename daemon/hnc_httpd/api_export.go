@@ -23,7 +23,9 @@ import (
 	"archive/zip"
 	"bufio"
 	"context"
+	"crypto/rand"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -38,6 +40,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"hnc.io/dpid/output"
 )
 
 const (
@@ -57,7 +61,9 @@ var (
 	exportStaticPropsOnce sync.Once
 	exportStaticProps     map[string]string
 	exportGetpropExec     = defaultExportGetpropExec
-	exportCreateZipFile   = func(path string) (io.WriteCloser, error) { return os.Create(path) }
+	exportCreateZipFile   = func(path string) (io.WriteCloser, error) {
+		return os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	}
 )
 
 func parseBuildPropFiles(paths []string) map[string]string {
@@ -115,11 +121,6 @@ func getStaticBuildProp(key string) string {
 	return exportStaticProps[key]
 }
 
-func resetExportStaticPropsForTest() {
-	exportStaticPropsOnce = sync.Once{}
-	exportStaticProps = nil
-}
-
 func defaultExportGetpropExec(key string) (string, error) {
 	binPath := ""
 	for _, cand := range []string{"/system/bin/getprop", "/system/xbin/getprop", "/vendor/bin/getprop"} {
@@ -161,13 +162,12 @@ func isExportTmpFile(name string) bool {
 	return strings.HasSuffix(name, ".tmp") || strings.Contains(name, ".tmp.")
 }
 
-// pruneExportsDir 按修改时间清理 exports/ 目录:
-//  1. 删除超过 1 小时的残留 .tmp 临时文件;
-//  2. 正式导出文件按修改时间从新到旧最多保留 10 个且累计总大小不超过 128MB。
-func pruneExportsDir(exportsDir string, now time.Time, protectName string) {
+// 先为本次发布保留配额，再按修改时间保留旧件。墙钟回拨或时间相同
+// 都不能把成功回执指向的文件当作过期导出。过期的临时文件另行回收。
+func pruneExportsDir(exportsDir string, now time.Time, protectName string) error {
 	entries, err := os.ReadDir(exportsDir)
 	if err != nil {
-		return
+		return err
 	}
 	type exportFileMeta struct {
 		name    string
@@ -181,8 +181,11 @@ func pruneExportsDir(exportsDir string, now time.Time, protectName string) {
 		}
 		n := e.Name()
 		info, err := e.Info()
-		if err != nil {
+		if os.IsNotExist(err) {
 			continue
+		}
+		if err != nil {
+			return err
 		}
 		if isExportTmpFile(n) {
 			if !now.Before(info.ModTime()) && now.Sub(info.ModTime()) > exportTmpMaxAge {
@@ -197,6 +200,9 @@ func pruneExportsDir(exportsDir string, now time.Time, protectName string) {
 		})
 	}
 	sort.Slice(files, func(i, j int) bool {
+		if files[i].name == protectName || files[j].name == protectName {
+			return files[i].name == protectName && files[j].name != protectName
+		}
 		if !files[i].modTime.Equal(files[j].modTime) {
 			return files[i].modTime.After(files[j].modTime)
 		}
@@ -206,18 +212,59 @@ func pruneExportsDir(exportsDir string, now time.Time, protectName string) {
 	keptCount := 0
 	var keptBytes int64
 	for _, f := range files {
-		if protectName != "" && f.name == protectName && keptCount == 0 {
+		if keptCount < exportMaxKeepFiles && f.size <= exportMaxKeepBytes-keptBytes {
 			keptCount++
 			keptBytes += f.size
 			continue
 		}
-		if keptCount < exportMaxKeepFiles && keptBytes+f.size <= exportMaxKeepBytes {
-			keptCount++
-			keptBytes += f.size
-			continue
+		if f.name == protectName {
+			return errors.New("导出文件超过存储配额")
 		}
-		_ = os.Remove(filepath.Join(exportsDir, f.name))
+		if err := os.Remove(filepath.Join(exportsDir, f.name)); err != nil && !os.IsNotExist(err) {
+			return err
+		}
 	}
+	return nil
+}
+
+// 临时文件与成品同目录。硬链接只会发布完整文件，重名时拒绝覆盖旧链接。
+// 配额清理后按下载入口的规则重新打开，核对文件身份、长度和 ZIP 目录。
+func publishExport(tmp, full string) (int64, error) {
+	defer os.Remove(tmp)
+	staged, err := os.Lstat(tmp)
+	if err != nil {
+		return 0, err
+	}
+	if !staged.Mode().IsRegular() || staged.Size() <= 0 || staged.Size() > exportMaxKeepBytes {
+		return 0, errors.New("导出文件无效或超过存储配额")
+	}
+	if err := os.Link(tmp, full); err != nil {
+		return 0, err
+	}
+	published := false
+	defer func() {
+		if !published {
+			if st, err := os.Lstat(full); err == nil && os.SameFile(staged, st) {
+				_ = os.Remove(full)
+			}
+		}
+	}()
+	if err := pruneExportsDir(filepath.Dir(full), time.Now(), filepath.Base(full)); err != nil {
+		return 0, err
+	}
+	f, info, err := openRegularNoFollow(full)
+	if err != nil {
+		return 0, err
+	}
+	defer f.Close()
+	if !os.SameFile(staged, info) || info.Size() != staged.Size() {
+		return 0, errors.New("清理后导出文件已变化")
+	}
+	if _, err = zip.NewReader(f, info.Size()); err != nil {
+		return 0, err
+	}
+	published = true
+	return info.Size(), nil
 }
 
 type exportRequest struct {
@@ -246,19 +293,19 @@ type exportManifest struct {
 }
 
 type trackInfo struct {
-	Included   bool     `json:"included"`
-	FileCount  int      `json:"file_count"`
-	BytesTotal int64    `json:"bytes_total"`
-	Files      []string `json:"files,omitempty"`
+	Scope       string   `json:"scope,omitempty"`
+	SkippedRows int      `json:"skipped_rows,omitempty"`
+	Included    bool     `json:"included"`
+	FileCount   int      `json:"file_count"`
+	BytesTotal  int64    `json:"bytes_total"`
+	Files       []string `json:"files,omitempty"`
 }
 
 func (s *server) exportsDir() string {
 	return filepath.Join(s.hncDir, "exports")
 }
 
-// exportMu v5.11: 导出串行化。包名精确到秒, 同一秒内两个并发导出会写同一个
-// <name>.zip.tmp → 两个 zip.Writer 交错写同一文件 → 包损坏; 且每次导出都要
-// 读几十 MB 的 JSONL, 并发只会放大 IO。忙时直接 409, 不排队。
+// 导出需要读取多份历史，串行打包限制峰值 IO。忙时直接返回 409。
 var exportMu sync.Mutex
 
 func (s *server) apiExport(w http.ResponseWriter, r *http.Request) {
@@ -273,7 +320,10 @@ func (s *server) apiExport(w http.ResponseWriter, r *http.Request) {
 	}
 	defer exportMu.Unlock()
 	var req exportRequest
-	_ = json.NewDecoder(r.Body).Decode(&req)
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid export parameters"})
+		return
+	}
 	now := time.Now()
 	if req.To == 0 {
 		req.To = now.Unix()
@@ -303,9 +353,12 @@ func (s *server) apiExport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// 生成新包前先清理超时残留 .tmp 与超配额旧包, 提前释放磁盘余量防 ENOSPC
-	pruneExportsDir(s.exportsDir(), now, "")
+	if err := pruneExportsDir(s.exportsDir(), now, ""); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
 
-	name := fmt.Sprintf("hnc-export-%s.zip", now.Format("20060102-150405"))
+	name := fmt.Sprintf("hnc-export-%s-%s.zip", now.Format("20060102-150405"), rand.Text())
 	full := filepath.Join(s.exportsDir(), name)
 	tmp := full + ".tmp"
 
@@ -327,7 +380,6 @@ func (s *server) apiExport(w http.ResponseWriter, r *http.Request) {
 
 	zf, err := exportCreateZipFile(tmp)
 	if err != nil {
-		_ = os.Remove(tmp)
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
@@ -405,18 +457,10 @@ func (s *server) apiExport(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	if err := os.Rename(tmp, full); err != nil {
-		_ = os.Remove(tmp)
+	size, err := publishExport(tmp, full)
+	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
-	}
-	// 新包落定后再次执行 10 个文件 / 128MB 硬上限配额修剪
-	pruneExportsDir(s.exportsDir(), time.Now(), name)
-
-	info, _ := os.Stat(full)
-	var size int64
-	if info != nil {
-		size = info.Size()
 	}
 	mb, _ := json.Marshal(manifest)
 	var mGeneric map[string]interface{}
@@ -500,6 +544,7 @@ func addSingleFileToZip(zw *zip.Writer, src, archivePath string) (trackInfo, err
 		return trackInfo{Included: false}, err
 	}
 	return trackInfo{
+		Scope:      "snapshot",
 		Included:   true,
 		FileCount:  1,
 		BytesTotal: info.Size(),
@@ -507,62 +552,87 @@ func addSingleFileToZip(zw *zip.Writer, src, archivePath string) (trackInfo, err
 	}, nil
 }
 
-// addDailyJSONLToZip copies all *YYYYMMDD.jsonl files matching prefix whose day overlaps [from, to].
-// Priority: data/dpi_history/ -> data/ -> run/ (deduplicated by filename, preferring newer persistent directory).
+// 文件名只定位候选日。stats 按 UTC 命名，self_attrib 按本地日命名，
+// 都按行内采样秒筛选。沿用持久化目录优先，旧目录只补缺失的文件。
 func (s *server) addDailyJSONLToZip(zw *zip.Writer, prefix, archiveDir string, from, to int64) (trackInfo, error) {
-	keys := dayFileKeys(time.Unix(from, 0), time.Unix(to, 0))
-	fromDay, toDay := keys[0], keys[len(keys)-1]
-
-	scanDirs := []string{
-		selfStudioDir(s.hncDir),
-		filepath.Join(s.hncDir, "data", "dpi_history"),
-		filepath.Join(s.hncDir, "data"),
-		filepath.Join(s.hncDir, "run"),
+	dirs := []string{filepath.Join(s.hncDir, "data", "dpi_history"), filepath.Join(s.hncDir, "data"), filepath.Join(s.hncDir, "run")}
+	first, last := time.Unix(from, 0), time.Unix(to, 0)
+	if prefix == "self_attrib." {
+		dirs = append([]string{selfStudioDir(s.hncDir)}, dirs...)
+		// 采集后可能换过时区。只扩大候选日期至 UTC-12 至 UTC+14，
+		// 行内时间仍以请求的 Unix 秒为准。
+		first, last = first.UTC().Add(-12*time.Hour), last.UTC().Add(14*time.Hour)
 	}
-	chosenPath := make(map[string]string)
-	for _, dir := range scanDirs {
-		entries, err := os.ReadDir(dir)
-		if err != nil {
-			continue
-		}
-		for _, e := range entries {
-			if e.IsDir() || e.Type()&os.ModeSymlink != 0 {
+	t := trackInfo{Scope: "timestamp"}
+	for _, day := range dayFileKeys(first, last) {
+		name := prefix + day + ".jsonl"
+		for _, dir := range dirs {
+			in, size, err := output.OpenHistorySnapshot(filepath.Join(dir, name))
+			if os.IsNotExist(err) {
 				continue
 			}
-			n := e.Name()
-			if !strings.HasPrefix(n, prefix) || !strings.HasSuffix(n, ".jsonl") {
-				continue
+			if err != nil {
+				return trackInfo{}, err
 			}
-			day := strings.TrimSuffix(strings.TrimPrefix(n, prefix), ".jsonl")
-			if day < fromDay || day > toDay {
-				continue
+			n, skipped, err := addWindowRows(zw, archiveDir+name, in, size, from, to)
+			_ = in.Close()
+			if err != nil {
+				return trackInfo{}, fmt.Errorf("%s: %w", name, err)
 			}
-			if _, seen := chosenPath[n]; !seen {
-				chosenPath[n] = filepath.Join(dir, n)
+			t.SkippedRows += skipped
+			if n > 0 {
+				t.Files = append(t.Files, name)
+				t.BytesTotal += n
 			}
+			break
 		}
 	}
-	names := make([]string, 0, len(chosenPath))
-	for n := range chosenPath {
-		names = append(names, n)
-	}
-	sort.Strings(names)
-
-	t := trackInfo{}
-	for _, n := range names {
-		sub, err := addSingleFileToZip(zw, chosenPath[n], archiveDir+n)
-		if err != nil {
-			return trackInfo{Included: false}, err
-		}
-		if !sub.Included {
-			continue
-		}
-		t.Files = append(t.Files, n)
-		t.BytesTotal += sub.BytesTotal
-		t.FileCount++
-	}
+	t.FileCount = len(t.Files)
 	t.Included = t.FileCount > 0
 	return t, nil
+}
+
+// 不重编码样本，避免大整数或原始字段发生变化。无有效时间的坏行计入清单，
+// 没有命中记录的日期不产生空条目。读写错误则取消整个包。
+func addWindowRows(zw *zip.Writer, name string, in io.Reader, size, from, to int64) (int64, int, error) {
+	snapshot := &io.LimitedReader{R: in, N: size}
+	sc := bufio.NewScanner(snapshot)
+	sc.Buffer(make([]byte, 32<<10), output.SelfAttribMaxDailyBytes+1)
+	var out io.Writer
+	var written int64
+	var skipped int
+	for sc.Scan() {
+		line := sc.Bytes()
+		var row struct {
+			T *int64 `json:"t"`
+		}
+		if jsonv2.Unmarshal(line, &row) != nil || row.T == nil {
+			skipped++
+			continue
+		}
+		if *row.T < from || *row.T > to {
+			continue
+		}
+		if out == nil {
+			var err error
+			out, err = zw.Create(name)
+			if err != nil {
+				return 0, 0, err
+			}
+		}
+		n, err := out.Write(append(line, '\n'))
+		if err != nil {
+			return 0, 0, err
+		}
+		written += int64(n)
+	}
+	if err := sc.Err(); err != nil {
+		return 0, 0, err
+	}
+	if snapshot.N != 0 {
+		return 0, 0, io.ErrUnexpectedEOF
+	}
+	return written, skipped, nil
 }
 
 // addDPIRulesToZip copies data/dpi_rules.d/*.json into the zip.
@@ -571,7 +641,7 @@ func (s *server) addDPIRulesToZip(zw *zip.Writer) (trackInfo, error) {
 	if len(files) == 0 {
 		return trackInfo{Included: false}, nil
 	}
-	t := trackInfo{}
+	t := trackInfo{Scope: "snapshot"}
 	for _, fullPath := range files {
 		n := filepath.Base(fullPath)
 		sub, err := addSingleFileToZip(zw, fullPath, "dpi_rules.d/"+n)
@@ -660,11 +730,12 @@ func (s *server) runGetprop(key string) string {
 
 func (s *server) apiExportList(w http.ResponseWriter, r *http.Request) {
 	entries, err := os.ReadDir(s.exportsDir())
-	if err != nil {
-		writeJSON(w, http.StatusOK, map[string]interface{}{"exports": []interface{}{}})
+	if err != nil && !os.IsNotExist(err) {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "无法读取导出目录"})
 		return
 	}
 	type item struct {
+		mtime       time.Time
 		Name        string `json:"name"`
 		Size        int64  `json:"size"`
 		Modified    string `json:"modified"`
@@ -678,17 +749,27 @@ func (s *server) apiExportList(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		info, err := os.Lstat(filepath.Join(s.exportsDir(), safeName))
-		if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		if err != nil && !os.IsNotExist(err) {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "无法读取导出文件信息"})
+			return
+		}
+		if err != nil || !info.Mode().IsRegular() {
 			continue
 		}
 		out = append(out, item{
+			mtime:       info.ModTime(),
 			Name:        safeName,
 			Size:        info.Size(),
 			Modified:    info.ModTime().Format(time.RFC3339),
 			DownloadURL: "/api/exports/" + safeName,
 		})
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Name > out[j].Name })
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].mtime.Equal(out[j].mtime) {
+			return out[i].mtime.After(out[j].mtime)
+		}
+		return out[i].Name > out[j].Name
+	})
 	writeJSON(w, http.StatusOK, map[string]interface{}{"exports": out})
 }
 

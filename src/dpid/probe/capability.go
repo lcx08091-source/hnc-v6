@@ -279,28 +279,6 @@ func atomicWrite(path string, data []byte, mode os.FileMode) error {
 	return runfs.WriteAtomic(path, data, mode, true)
 }
 
-func itoaInt(v int) string {
-	if v == 0 {
-		return "0"
-	}
-	neg := v < 0
-	if neg {
-		v = -v
-	}
-	var buf [24]byte
-	i := len(buf)
-	for v > 0 {
-		i--
-		buf[i] = byte('0' + v%10)
-		v /= 10
-	}
-	if neg {
-		i--
-		buf[i] = '-'
-	}
-	return string(buf[i:])
-}
-
 func readableConntrackPath(paths []string) string {
 	for _, p := range paths {
 		f, err := os.Open(p)

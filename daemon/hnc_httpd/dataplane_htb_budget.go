@@ -502,10 +502,7 @@ func reconcileHTBBudget(r htbShaperRequest, fd int, writeRoots func(current bool
 	tick := readPschedTickInUsec()
 	current := true
 	var sides []htbBudgetSide
-	for _, target := range []struct {
-		idx, kbps int
-		iface     string
-	}{{r.downIdx, r.downKbps, r.iface}, {r.ifbIdx, r.upKbps, "ifb0"}} {
+	for _, target := range r.roots() {
 		if target.idx <= 0 {
 			continue
 		}

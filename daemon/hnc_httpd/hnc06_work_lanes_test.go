@@ -287,3 +287,80 @@ func TestHNC06UnwiredIdleAndOverloadAreDistinguishable(t *testing.T) {
 		t.Fatalf("舱壁拒绝计数必须可见: %+v", snap2.Bulkheads["dataplane"])
 	}
 }
+
+// 每次从向量接口连取两份新快照，区分等待、执行和在途（含等待）。
+func TestActorLaneQueueTracksCurrentBacklog(t *testing.T) {
+	s := listingServer620(t, "{}", time.Now())
+	writeFileT(t, filepath.Join(s.hncDir, "run", "native_dp.disabled"), "1")
+	hub := s.CoreHub()
+	defer s.closeCoreHub(hub)
+	defer simStores.Delete(s.hncDir)
+	sample := func(phase string, waiting, running, peak int) {
+		t.Helper()
+		for range 2 {
+			hub.RefreshSnapshotNow()
+			lane := hnc06Lane(t, hnc06VectorSync(t, s), "dataplane_actor")
+			if depth := hnc06Num(t, lane, "queue_depth"); depth != float64(waiting) {
+				t.Errorf("%s 等待=%v，应为 %d", phase, depth, waiting)
+			}
+			if got, ok := lane["running"].(float64); !ok || got != float64(running) {
+				t.Errorf("%s 执行中=%v，应为 %d", phase, lane["running"], running)
+			}
+			if got, ok := lane["queue_peak"].(float64); !ok || got < float64(peak) {
+				t.Errorf("%s 观测峰值=%v，应至少为 %d", phase, lane["queue_peak"], peak)
+			}
+			if got := hnc06Num(t, lane, "in_flight"); got != float64(waiting+running) {
+				t.Errorf("%s 在途=%v，应为 %d", phase, got, waiting+running)
+			}
+		}
+	}
+	a := NewDataplaneActor()
+	defer a.Close()
+	a.InvalidateReconcile("wlan2")
+	sample("单项完成", 0, 0, 0)
+	started, release := make(chan struct{}), make(chan struct{})
+	resume := sync.OnceFunc(func() { close(release) })
+	defer resume()
+	done := make(chan error, 4)
+	go func() {
+		done <- a.Do("running", func(*DataplaneActor) error {
+			close(started)
+			<-release
+			return nil
+		})
+	}()
+	<-started
+	for range 3 {
+		go func() {
+			done <- a.Do("canceled", func(*DataplaneActor) error { return context.Canceled })
+		}()
+	}
+	until := time.Now().Add(5 * time.Second)
+	for len(a.reqCh) < 3 {
+		if time.Now().After(until) {
+			t.Fatal("未形成预期积压")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	sample("一项执行三项等待", 3, 1, 3)
+	resume()
+	canceled := 0
+	for range 4 {
+		if errors.Is(<-done, context.Canceled) {
+			canceled++
+		}
+	}
+	if canceled != 3 {
+		t.Fatalf("取消数=%d", canceled)
+	}
+	sample("取消并排空", 0, 0, 3)
+	a.Close()
+	if err := a.Do("closed", nil); err == nil {
+		t.Fatal("关闭后仍接受请求")
+	}
+	sample("已关闭", 0, 0, 3)
+	next := NewDataplaneActor()
+	defer next.Close()
+	next.InvalidateReconcile("wlan2")
+	sample("重建后", 0, 0, 3)
+}

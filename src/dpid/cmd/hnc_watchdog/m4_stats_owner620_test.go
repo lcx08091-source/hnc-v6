@@ -109,3 +109,61 @@ func TestM4Stats620NoStaleDiskFallback(t *testing.T) {
 		t.Fatalf("磁盘旧设备的 IPv6 流量混入当前设备 %v", got)
 	}
 }
+
+func TestM4StatsFallbackLeaseChange(t *testing.T) {
+	const a, b, ip = "02:5a:00:00:00:01", "02:5a:00:00:00:02", "192.168.43.101"
+	for _, source := range []string{"flat", "json"} {
+		t.Run(source, func(t *testing.T) {
+			dir := m4TestEnv(t)
+			t.Setenv("STATS_ALL_CMD", "")
+			r := newStubM4Runner("wlan2")
+			r.statsCmdFn = r.collectStats
+			var w m4DeviceWrites
+			apply := func(mac string, at time.Time) {
+				r.table.Apply(neigh.Entry{IfIndex: 7, MAC: mac, IP: net.ParseIP(ip), State: neigh.NUDReachable}, at)
+			}
+			now := time.Now()
+			apply(a, now)
+			if !w.publish(r, true) {
+				t.Fatal("未发布旧归属")
+			}
+			if source == "json" {
+				if err := os.Remove(m4DevicesFlat); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// 与管理脚本相同，按已落盘的名册把 MAC 对应的 IPv6 字节归到 IPv4。
+			iptablesMgrPath = dir + "/fallback"
+			script := `file="` + m4DevicesFlat + `"
+[ -s "$file" ] || file="` + m4DevicesJSON + `"
+if grep -q "` + a + `" "$file"; then
+  echo "` + ip + ` 810 920 10 20 800 900 0 0"
+else
+  echo "` + ip + ` 13 24 10 20 3 4 0 0"
+fi
+`
+			if err := os.WriteFile(iptablesMgrPath, []byte(script), 0600); err != nil {
+				t.Fatal(err)
+			}
+			apply(b, now.Add(time.Second))
+			for i := range 2 {
+				if !w.publish(r, true) {
+					t.Fatal("未发布新归属")
+				}
+				var rows map[string]struct {
+					IP    string `json:"ip"`
+					RX    *int   `json:"rx_bytes"`
+					TX    *int   `json:"tx_bytes"`
+					Carry [4]int `json:"stats_carry"`
+				}
+				if err := json.Unmarshal(w.lastWritten, &rows); err != nil {
+					t.Fatal(err)
+				}
+				d := rows[b]
+				if d.IP != ip || i == 0 && (d.RX != nil || d.TX != nil) || i == 1 && (d.RX == nil || *d.RX != 13 || d.TX == nil || *d.TX != 24 || d.Carry != [4]int{}) {
+					t.Errorf("换主后第 %d 次读数归属错误 %s", i+1, w.lastWritten)
+				}
+			}
+		})
+	}
+}

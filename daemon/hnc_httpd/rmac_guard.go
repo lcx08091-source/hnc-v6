@@ -132,11 +132,6 @@ func checkedRMACPolicy(hncDir string) (rmacPolicy, error) {
 	return p, err
 }
 
-func loadRMACPolicy(hncDir string) rmacPolicy {
-	p, _ := checkedRMACPolicy(hncDir)
-	return p
-}
-
 func saveRMACPolicy(hncDir string, p rmacPolicy) error {
 	p = normalizeRMACPolicy(p)
 	b, err := json.MarshalIndent(p, "", "  ")
@@ -464,7 +459,7 @@ func (s *server) rmacReconcile(now time.Time) {
 				continue
 			}
 			best := cands[0]
-			if best.Score < pol.AutoInheritScore || best.Score > 100 || !rmacSourceOffline(devsRaw, best.OldMAC, nowU) || !st0.canAutoMigrate(newMAC, best.OldMAC) {
+			if best.ManualReview || best.Score < pol.AutoInheritScore || best.Score > 100 || !rmacSourceOffline(devsRaw, best.OldMAC, nowU) || !st0.canAutoMigrate(newMAC, best.OldMAC) {
 				continue
 			}
 			if _, gone := aliases[newMAC]; gone {
@@ -497,24 +492,19 @@ func (s *server) rmacReconcile(now time.Time) {
 			rmacMu.Unlock()
 			macMergeMu.Lock()
 			mfLatest := loadMacMergeFile(s.hncDir)
-			_, disNow := mfLatest.Dismissed[macMergeDismissKey(newMAC, best.OldMAC)]
-			apartNow := isMacMutexApart(mfLatest, newMAC, best.OldMAC, nowU)
 			npLatest := mfLatest.Profiles[newMAC]
 			opLatest := mfLatest.Profiles[best.OldMAC]
 			macMergeMu.Unlock()
-			alLatest := loadMACAliases(s.hncDir)
-			_, newGone := alLatest[newMAC]
-			_, oldGone := alLatest[best.OldMAC]
+			alLatest, _, aliasErr := checkedAliases(s.hncDir, nowU)
 			blBlocked := blLatest[strings.ToLower(best.OldMAC)] &&
 				!rmacHasMatchedRealHostname(npLatest, opLatest, devLatest[newMAC], devLatest[best.OldMAC])
 
-			latest := mfLatest.Suggestions[newMAC]
-			stale := s.draining.Load() || !stLatest.canAutoMigrate(newMAC, best.OldMAC) ||
+			stale := aliasErr != nil || s.draining.Load() || !stLatest.canAutoMigrate(newMAC, best.OldMAC) ||
 				(rulesErr != nil && !os.IsNotExist(rulesErr)) || rmacLiveIP(devLatest[newMAC], nowU) == "" || !rmacSourceOffline(devLatest, best.OldMAC, nowU) ||
-				len(latest) == 0 || latest[0].OldMAC != best.OldMAC || latest[0].Score != best.Score
+				!mfLatest.confirmedAutoCandidate(newMAC, best, alLatest, devLatest, nowU)
 			var err error
 			partial := false
-			if stale || !polLatest.AutoInherit || best.Score < polLatest.AutoInheritScore || disNow || apartNow || newGone || oldGone || blBlocked {
+			if stale || !polLatest.AutoInherit || best.Score < polLatest.AutoInheritScore || blBlocked {
 				err = errors.New("stale auto-inherit candidate")
 			} else {
 				var res *mergeResult

@@ -68,15 +68,30 @@ count_devices_from_json() {
 
 # ── scan: 让 Go 写者立刻全量扫一次 ───────────────────────────
 do_scan() {
-    local nonce ack i cnt
-    nonce="$$-$(date +%s)"
-    mkdir -p "$HNC_DIR/run" 2>/dev/null
-    printf '%s\n' "$nonce" > "$REFRESH_FILE.tmp.$$" 2>/dev/null \
-        && mv -f "$REFRESH_FILE.tmp.$$" "$REFRESH_FILE" 2>/dev/null
+    local nonce ack i cnt state
+    if [ "${1:-}" = "--request" ]; then
+        nonce=$2
+        case "$nonce" in ""|*[!A-Za-z0-9_-]*) return 1 ;; esac
+        [ "${#nonce}" -le 64 ] || return 1
+    else
+        nonce="$$-$(date +%s)"
+    fi
+    if ! mkdir -p "$HNC_DIR/run" 2>/dev/null ||
+       [ -d "$REFRESH_FILE" ] || [ -L "$REFRESH_FILE" ] ||
+       ! printf '%s\n' "$nonce" > "$REFRESH_FILE.tmp.$$" 2>/dev/null ||
+       ! mv -f "$REFRESH_FILE.tmp.$$" "$REFRESH_FILE" 2>/dev/null; then
+        rm -f "$REFRESH_FILE.tmp.$$" 2>/dev/null
+        log "scan: 写入刷新请求失败"
+        echo "写入设备刷新请求失败" >&2
+        return 1
+    fi
     i=0 ack=""
-    while [ $i -lt 20 ]; do
-        ack=$(cat "$REFRESH_ACK" 2>/dev/null)
-        [ "$ack" = "$nonce" ] && break
+    while :; do
+        if [ -f "$REFRESH_ACK" ] && [ ! -L "$REFRESH_ACK" ]; then
+            ack=$(head -c 129 "$REFRESH_ACK" 2>/dev/null)
+            [ "$ack" = "$nonce" ] && break
+        fi
+        [ "$i" -lt 20 ] || break
         if sleep 0.1 2>/dev/null; then
             i=$((i + 1))
         else
@@ -86,11 +101,19 @@ do_scan() {
     done
     cnt=$(count_devices_from_json "$DEVICES_FILE")
     if [ "$ack" = "$nonce" ]; then
+        state=verified
         log "scan: ${cnt} device(s)"
     else
+        state=pending
         log "scan: Go 写者 2 秒内没回执(热点没开或看门狗没在跑), 按现有 devices.json 计 ${cnt} 台"
     fi
-    echo "$cnt"
+    if [ "${1:-}" = "--request" ]; then
+        echo "$state $cnt"
+    else
+        # 旧命令仍从标准输出读取数量，未确认单独告知。
+        [ "$state" = verified ] || echo "等待设备扫描回执，数量来自已有名单" >&2
+        echo "$cnt"
+    fi
 }
 
 # ── daemon: 开机拉起 hotspotd ─────────────────────────────────
@@ -131,30 +154,13 @@ daemon_mode() {
 # ── 命令分发 ────────────────────────────────────────────────
 case "${1:-scan}" in
     scan)
-        do_scan
+        do_scan "${2:-}" "${3:-}"
         ;;
     daemon)
         daemon_mode
         ;;
     iface)
-        IFACE_CACHE="$HNC_DIR/run/iface.cache"
-        if [ -f "$IFACE_CACHE" ] && [ ! -L "$IFACE_CACHE" ]; then
-            cache_ts=$(stat -c %Y "$IFACE_CACHE" 2>/dev/null || echo 0)
-            now_ts=$(date +%s)
-            { IFS=. read -r up rest < /proc/uptime; } 2>/dev/null || up=0
-            if [ -n "$cache_ts" ] && [ "$now_ts" -ge "$cache_ts" ] &&
-                    [ $((now_ts - cache_ts)) -le $((up+1)) ] && [ $((now_ts - cache_ts)) -lt 300 ]; then
-                cached=$(head -c 32 "$IFACE_CACHE" 2>/dev/null)
-                case "$cached" in ''|wlan0|lo|ifb0|-*|*[!a-zA-Z0-9_.:-]*|????????????????*) cached= ;; esac
-                if [ -n "$cached" ] && addresses=$(ip addr show "$cached" 2>/dev/null) &&
-                        printf '%s\n' "$addresses" | grep -q 'inet ' &&
-                        routes=$(ip -4 route show table all 2>/dev/null) &&
-                        printf '%s\n' "$routes" | awk -v n="$cached" '$1=="default"{for(i=1;i<NF;i++) if($i=="dev" && $(i+1)==n) exit 1}'; then
-                    echo "$cached"
-                    exit 0
-                fi
-            fi
-        fi
+        # iface.cache 仅供旧调用方展示。候选签名、链路和上游角色统一由探测器复核。
         mkdir -p "$HNC_DIR/run" 2>/dev/null
         detected=$(get_hotspot_iface) || exit $?
         if [ -n "$detected" ] && { [ "$detected" != "wlan0" ] || is_authoritative_wlan0_ap; }; then

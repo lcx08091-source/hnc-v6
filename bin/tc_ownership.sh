@@ -26,6 +26,15 @@ tc_bind_iproute() {
     ip() { command "$IP_BIN" "$@"; }
 }
 
+# 应用限速、QoS 和 IPv6 同步探测 filter，不读写公共 OUTPUT 缓存。
+# 仅参数错误可去掉等待。旧版裸 -w 会无限等锁，锁忙则仍用 -w 2。
+tc_probe_ipt_wait() {
+    local rc=0
+    "$1" -w 2 -t filter -L -n >/dev/null 2>&1 || rc=$?
+    if [ "$rc" = 2 ]; then printf '%s\n' "$1"
+    else printf '%s -w 2\n' "$1"; fi
+}
+
 tc_valid_iface() {
     case "$1" in ''|[-.]*|*..*|*[!a-zA-Z0-9_.-]*) return 1 ;; esac
     [ "${#1}" -le 32 ]
@@ -352,7 +361,7 @@ tc_app_recorded_parent() {
         tc_app_state_safe "$path" || return 2
         [ ! -s "$path" ] || set -- "$@" "$path"
     done
-    if [ "$#" = 0 ]; then [ -z "$dev$cid" ]; return $?; fi
+    if [ "$#" = 0 ]; then [ -z "$dev$cid" ] || [ "$cid" = --mids ]; return $?; fi
     local status
     status=$(awk -v d="$dev" -v c="$cid" '
         function valid(f,i) {
@@ -363,12 +372,19 @@ tc_app_recorded_parent() {
         FILENAME~/\/app_limits[.]tree$/ {
             if ($1=="DEV" && NF==5 && valid($2,$3) && $4~/^[+]?[0-9]+$/ && $4+0==($3==100 ? 1 : $3+0)) next
             if (NF!=4 || ($1!="APP" && $1!="DEF") || $3!~/^1:/ || !valid($2,substr($3,3))) exit 2
+            held[substr($3,3)]=1
             if ((d=="" || $2==d) && $3=="1:" c) found=1
             next
         }
         NF!=2 || !valid($1,$2) {exit 2}
+        {held[$2]=1}
         (d=="" || $1==d) && $2==c {found=1}
-        END {print found+0}' "$@") || return 2
+        END {
+            if (c=="--mids") {
+                for (i in held) printf "%d ", (i==100 ? 1 : i)
+            } else print found+0
+        }' "$@") || return 2
+    if [ "$cid" = --mids ]; then printf '%s\n' "$status"; return; fi
     [ -z "$dev$cid" ] || [ "$status" = 1 ]
 }
 
@@ -444,6 +460,53 @@ tc_htb_header() {
     printf '%s\n' "$1" | awk -v kind="${2:-}" "$TC_HTB_AWK"'
         $1=="qdisc" && $2=="htb" && $3=="1:" {n++; valid=htb_header(kind)}
         END{exit !(n==1 && valid)}'
+}
+
+# 与自动选择共用当前三层 Wi-Fi 证据。显式主口排在首位，其余按名称排列，
+# 与原生目标保持同序，逐口绑定代次。查询失败、空列表和旧偏好均不允许建树。
+tc_wifi_targets() {
+    local rows
+    rows=$(sh "$HNC_DIR/bin/hnc_iface.sh" targets) || return 1
+    printf '%s\n' "$rows" | LC_ALL=C awk -v ap="$1" -v idx="$2" '
+        NF!=2 || $1!~/^[a-zA-Z0-9_.:-]+$/ || $2!~/^[1-9][0-9]*$/ || names[$1]++ || ids[$2]++ { bad=1;next }
+        $1==ap && $2==idx { primary=$1 " " $2; next }
+        { n++; for (i=n;i>1 && keys[i-1]>$1;i--) { keys[i]=keys[i-1]; lines[i]=lines[i-1] }
+          keys[i]=$1; lines[i]=$1 " " $2 }
+        END { if (bad || !primary) exit 1; print primary; for (i=1;i<=n;i++) print lines[i] }'
+}
+
+# 旧版和单口仍按原清单处理。只在另有建树记录时读取三层热点拓扑。
+tc_limit_ports() {
+    local file rows name idx
+    LIMIT_PRIMARY=$1
+    LIMIT_OTHER=0
+    LIMIT_PORTS=""
+    LIMIT_LINKS=""
+    [ -n "$LIMIT_PRIMARY" ] && [ "$(tc_marker_value "$HNC_DIR/run/hnc_state")" = "ACTIVE:$LIMIT_PRIMARY" ] || return 0
+    for file in "$HNC_DIR/run/tc_ifindex_"*; do
+        [ -f "$file" ] && [ "${file##*/tc_ifindex_}" != "$LIMIT_PRIMARY" ] || continue
+        LIMIT_OTHER=1
+        LIMIT_PRIMARY_IDX=$(tc_ifindex "$LIMIT_PRIMARY") && rows=$(tc_wifi_targets "$LIMIT_PRIMARY" "$LIMIT_PRIMARY_IDX") || return 0
+        tc_bind_iproute "$HNC_DIR" || return 1
+        LIMIT_LINKS="$LIMIT_PRIMARY/$LIMIT_PRIMARY_IDX"
+        while read -r name idx; do
+            [ "$name" != "$LIMIT_PRIMARY" ] && tc_ifindex "$name" "$idx" && tc_htb_owned "$name" || continue
+            LIMIT_PORTS="${LIMIT_PORTS:-$LIMIT_PRIMARY} $name"
+            LIMIT_LINKS="$LIMIT_LINKS $name/$idx"
+        done <<EOF
+$rows
+EOF
+        [ -n "$LIMIT_PORTS" ] || LIMIT_LINKS=""
+        break
+    done
+}
+
+# ACTIVE 记录只标识主口。附加口必须同时属于当前 Wi-Fi 拓扑和同代 HNC 根。
+tc_limit_link() {
+    local rows
+    tc_ifindex "$1" "$2" && tc_ifindex "$3" "$4" && tc_htb_owned "$3" &&
+        rows=$(tc_wifi_targets "$1" "$2") &&
+        printf '%s\n' "$rows" | grep -Fxq "$3 $4"
 }
 
 # 根队列可以由 ROM 预先安装。只允许同一代网卡上有创建记录的 HNC 根被重调或删除。
@@ -522,13 +585,22 @@ tc_forget_generation() {
     if [ "$(tc_marker_value "$run/tc_ifindex_$dev")" = "$idx" ]; then
         rm -f "$run/tc_root_owned_$dev" "$run/tc_mq_child_$dev" "$run/tc_ifindex_$dev" || return 1
     fi
-    for f in "$run/tc_ifb_root_$dev" "$run/tc_ifb_owned_$dev" "$run/tc_ifb_up_$dev" "$run/tc_netem_$dev."*; do
+    for f in "$run/tc_shaper_active_$dev" "$run/tc_ifb_root_$dev" "$run/tc_ifb_owned_$dev" "$run/tc_ifb_up_$dev" "$run/tc_netem_$dev."*; do
         [ -f "$f" ] || continue
         if [ "$(awk 'NR==1 {print $1;exit}' "$f")" = "$idx" ]; then rm -f "$f" || return 1; fi
     done
     for f in "$run"/tc_delay_[0-9]*; do
         [ -f "$f" ] || continue
-        if [ "$(awk 'NR==1 {print $1,$2;exit}' "$f")" = "$dev $idx" ]; then rm -f "$f" || return 1; fi
+        [ ! -L "$f" ] || return 1
+        if awk -v dev="$dev" -v idx="$idx" -v ifb="$IFB_IFACE" '
+            NR==1 {
+                if ($1==dev && $2==idx) stale=1
+                if (dev==ifb && $6=="full" && ($7==ifb ":" idx ||
+                    (NF==6 && ($3>=2 || $4>0 || $5>0)))) stale=1
+            }
+            END {exit !stale}' "$f"; then
+            rm -f "$f" || return 1
+        fi
     done
     rm -f "$run/tc_class_before_$dev.$idx" "$run/tc_class_owned_$dev.$idx."* \
         "$run/tc_ingress_$dev.$idx" "$run/tc_mirred_$dev.$idx" \
@@ -642,32 +714,41 @@ tc_ensure_root() {
 # 按完整协议和优先级分类。返回 1 表示空，2 表示冲突或无法唯一识别。
 # 兼容 iproute2 的分类器头行、u32 哈希表头和多行 action。
 tc_read_mirred() {
-    printf '%s\n' "$1" | awk -v pref="$2" -v ifb="$IFB_IFACE" '
+    # 仅路径核验传入协议族，早于目标的异向转发会截流，但不改变清理时的归属。
+    printf '%s\n' "$1" | awk -v pref="$2" -v ifb="$IFB_IFACE" -v family="${3:-}" '
+        BEGIN {
+            redirect="mirred[ (]+egress +redirect +(to +)?dev(ice)? +"
+            target=redirect ifb "([[:space:])]|$)"
+        }
         $1=="filter"{
-            p="";pr="";k="";entry=0
+            p="";pr="";k="";entry=0;chain=0
             for(i=2;i<=NF;i++){
                 if($i=="pref"||$i=="prio") p=$(i+1)
                 if($i=="protocol") pr=$(i+1)
                 if($i=="matchall"||$i=="u32") k=$i
                 if($i=="handle"||($i=="fh"&&$(i+1)~/::/))entry=1
+                if($i=="chain")chain=$(i+1)
             }
-            selected=(p==pref)
+            relevant=(chain==0 && (pr=="all" || pr==family || (family=="all" && (pr=="ip" || pr=="ipv6"))))
+            prior=(family!="" && relevant && p~/^[0-9]+$/ && p+0<pref+0)
+            selected=(p==pref && (family=="" || relevant))
             if(selected){
-                if(!k || (seen && (k!=kind || pr!=proto)))bad=1
+                if(chain!=0 || !k || (seen && (k!=kind || pr!=proto)))bad=1
                 kind=k;proto=pr;seen=1;entries+=entry
-                if(/(flowid|classid) 1:/)bad=1
+                if(/(flowid|classid) [[:xdigit:]]*:/)bad=1
             }
         }
+        prior && tolower($0) ~ redirect && tolower($0) !~ target {bad=1}
         selected{
-            if(tolower($0) ~ ("mirred.*redirect.*[[:space:]]" ifb "([[:space:])]|$)"))hit++
+            if(tolower($0) ~ target)hit++
             else if(/action order|police|mirred/)bad=1
-            if($1=="match" && $2!~/^0+\/0+$/)bad=1
+            if($1=="match"){keys++;if($2!~/^0+\/0+$/ || ($3=="at" && $4!="0"))bad=1}
+            if(/(^|[[:space:]])(mark|link|indev|skip_sw|gact|drop|goto|pipe|pass|shot|continue)([[:space:]]|$)/)bad=1
         }
         END {
             if(!seen)exit 1
-            if(!bad && hit==1 && entries<=1 &&
-               ((kind=="matchall" && proto=="all") ||
-                (kind=="u32" && (proto=="ip" || proto=="ipv6"))))print proto,kind
+            if(!bad && hit==1 && entries<=1 && (proto=="all" || proto=="ip" || proto=="ipv6") &&
+               ((kind=="matchall" && keys==0) || (kind=="u32" && keys==1)))print proto,kind
             else exit 2
         }'
 }
@@ -778,11 +859,8 @@ install_ingress_mirred() {
         return 1
     fi
     if [ "$legacy" = 'all matchall' ]; then
-        # 不因为 pref=1 就认定可删；旧版无确切归属时只复用原来的路径。
-        if ! grep -Fxq '1 all matchall' "$marker" 2>/dev/null; then
-            [ ! -x "$HNC_DIR/bin/hnc_clsact_ctl" ] && return 0
-            return 1
-        fi
+        # 只迁移已登记的旧入口。pref=1 保留给 clsact，不能用它代替规范入口。
+        grep -Fxq '1 all matchall' "$marker" 2>/dev/null || return 1
     fi
     if [ "$rc" = 1 ]; then
         if tc_mirred_add "$iface" "$idx" 2 all matchall; then
@@ -794,7 +872,7 @@ install_ingress_mirred() {
             current='ip u32'
         fi
     fi
-    if [ "$current" = 'ip u32' ] && [ "$(tc_read_mirred "$dump" 3)" != 'ipv6 u32' ]; then
+    if [ "${current%% *}" = ip ] && tc_needs_v6_redirect "$iface" && ! tc_has_ifb_redirect "$iface"; then
         if ! tc_mirred_add "$iface" "$idx" 3 ipv6 u32; then
             if [ "$new4" = 1 ]; then tc_mirred_remove "$iface" "$idx" '2 ip u32' || log_error "mirred rollback failed on $iface"; fi
             return 1

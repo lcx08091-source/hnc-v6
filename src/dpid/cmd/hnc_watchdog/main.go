@@ -41,6 +41,7 @@ import (
 
 	"hnc.io/dpid/activity"
 	"hnc.io/dpid/alert"
+	"hnc.io/dpid/internal/engineversion"
 	"hnc.io/dpid/tzlocal"
 
 	"hnc.io/dpid/safeexec"
@@ -88,73 +89,9 @@ const (
 var (
 	moduleVersion = "dev"
 	versionCode   = "0"
-	version       = engineVersion + "-" + moduleVersion
 )
 
-func readWatchdogModuleProp(baseDir string) (modVer, verCode string) {
-	candidates := []string{
-		hncDir + "/module.prop",
-		"/data/adb/modules/hotspot_net_ctl/module.prop",
-		"/data/adb/modules/hotspot_network_control/module.prop",
-	}
-	if cleanDir := strings.TrimSpace(baseDir); cleanDir != "" {
-		candidates = append([]string{filepath.Join(cleanDir, "module.prop")}, candidates...)
-	}
-	seen := make(map[string]struct{}, len(candidates))
-	for _, p := range candidates {
-		if _, dup := seen[p]; dup {
-			continue
-		}
-		seen[p] = struct{}{}
-		b, err := readWDFile(p, 64<<10)
-		if err != nil {
-			continue
-		}
-		var fv, fc string
-		for _, raw := range strings.Split(string(b), "\n") {
-			line := strings.TrimSpace(raw)
-			if line == "" || strings.HasPrefix(line, "#") {
-				continue
-			}
-			if v, ok := strings.CutPrefix(line, "version="); ok && fv == "" {
-				fv = strings.TrimSpace(v)
-			} else if c, ok := strings.CutPrefix(line, "versionCode="); ok && fc == "" {
-				fc = strings.TrimSpace(c)
-			}
-		}
-		if fv != "" || fc != "" {
-			return fv, fc
-		}
-	}
-	return "", ""
-}
-
-func resolveWatchdogVersion(baseDir string) {
-	modVer := strings.TrimSpace(moduleVersion)
-	verCode := strings.TrimSpace(versionCode)
-	if modVer == "" || modVer == "dev" || verCode == "" || verCode == "0" {
-		fv, fc := readWatchdogModuleProp(baseDir)
-		if (modVer == "" || modVer == "dev") && fv != "" {
-			modVer = fv
-		}
-		if (verCode == "" || verCode == "0") && fc != "" {
-			verCode = fc
-		}
-	}
-	if modVer == "" {
-		modVer = "dev"
-	}
-	if verCode == "" {
-		verCode = "0"
-	}
-	if trimmed, ok := strings.CutPrefix(modVer, engineVersion+"-"); ok && trimmed != "" {
-		modVer = trimmed
-	}
-	moduleVersion = modVer
-	versionCode = verCode
-	version = engineVersion + "-" + modVer
-}
-
+// watchdog_actions.json 兼容带引擎前缀的旧值，已有前缀时不再追加。
 func currentWatchdogVersion() string {
 	modVer := strings.TrimSpace(moduleVersion)
 	if modVer == "" {
@@ -231,8 +168,9 @@ func beginMainLoopSleep(d time.Duration) {
 }
 
 func endMainLoopSleep() {
+	// 心跳先读休眠截止时间。先发布新进度，避免它在唤醒交接时读到入睡前的进度。
+	touchMainLoopStep()
 	mainLoopSleepEndMonoNs.Store(0)
-	lastMainLoopStepMonoNs.Store(wdMonoNowFn())
 }
 
 func currentMainLoopStallAge(nowMono int64) time.Duration {
@@ -270,57 +208,6 @@ func logf(format string, args ...interface{}) {
 }
 
 var wdLogPath = wdLog
-
-// rotateLogIfBig 采用 copytruncate 原地轮转日志(复制副本至 .1 后原地 Truncate(0)),
-// 保持原文件 inode 不变, 避免长驻句柄继续写向被重命名的旧 inode。
-func rotateLogIfBig() {
-	st, err := os.Lstat(wdLogPath)
-	if err != nil || !st.Mode().IsRegular() || st.Size() < logMaxBytes {
-		return
-	}
-	logMu.Lock()
-	copied := copyLogBackup(wdLogPath, wdLogPath+".1")
-	if copied || st.Size() >= 4*logMaxBytes {
-		if f, err := openWDLog(wdLogPath, os.O_WRONLY); err == nil {
-			if current, err := f.Stat(); err == nil && os.SameFile(st, current) {
-				_ = f.Truncate(0)
-			}
-			_ = f.Close()
-		}
-		if logFile != nil && wdLogPath == wdLog {
-			_ = logFile.Truncate(0)
-		}
-	}
-	logMu.Unlock()
-	if copied {
-		logf("log rotated via copytruncate (>%d bytes)", logMaxBytes)
-	}
-}
-
-func copyLogBackup(srcPath, dstPath string) bool {
-	src, err := openWDLog(srcPath, os.O_RDONLY)
-	if err != nil {
-		return false
-	}
-	defer src.Close()
-	dst, err := openWDLog(dstPath, os.O_WRONLY|os.O_CREATE)
-	if err != nil {
-		return false
-	}
-	if err := dst.Truncate(0); err != nil {
-		_ = dst.Close()
-		return false
-	}
-	if st, err := src.Stat(); err == nil && st.Size() > 4*logMaxBytes {
-		if _, err = src.Seek(-4*logMaxBytes, io.SeekEnd); err != nil {
-			_ = dst.Close()
-			return false
-		}
-	}
-	_, copyErr := io.Copy(dst, io.LimitReader(src, 4*logMaxBytes))
-	closeErr := dst.Close()
-	return copyErr == nil && closeErr == nil
-}
 
 func heartbeatLoop() {
 	t := time.NewTicker(heartbeatTick)
@@ -439,6 +326,7 @@ func isZombie(pid int) bool {
 // ─── action invocation (sh watchdog.sh action <name> [args...]) ─────────
 
 type actionResult struct {
+	verdict  actionVerdict
 	exitCode int
 	stdout   string
 	err      error
@@ -459,23 +347,28 @@ func shellPath() string {
 	return "/system/bin/sh"
 }
 
-// runAction forks watchdog.sh with the action subcommand. Returns the
-// subcommand's exit code, captured stdout, and any spawn-level error.
+// 调度只使用已核验的动作回执。脚本执行和状态检查都在记账锁外。
 func runAction(name string, args ...string) actionResult {
 	if watchdogShouldStop() {
 		return actionResult{exitCode: -1, err: context.Canceled}
 	}
-	start := nowFn() // v5.28 A2: 耗时统计
-	ctx, cancel := context.WithTimeout(watchdogCtx, watchdogActionTimeout(name))
-	defer cancel()
+	start := nowFn()
 	touchMainLoopStep()
-	res := invokeAction(ctx, hncDir, wdShell, name, args...)
+	res := runActionFn(name, args...)
 	touchMainLoopStep()
-	runStatsFn(name, res.exitCode, res.err, nowFn().Sub(start).Seconds()*1000, nowFn())
-	if res.err == nil && (res.exitCode == 0 || res.exitCode == 8) && (name == "full_restore" || name == "restore_rules") {
+	res.verdict = classifyAction(name, args, res)
+	end := nowFn()
+	wdActions.recordResult(name, res, end.Sub(start).Seconds()*1000, end)
+	if res.verdict.completed() && (name == "full_restore" || name == "restore_rules") {
 		wakeAppLimitLoop()
 	}
 	return res
+}
+
+func executeAction(name string, args ...string) actionResult {
+	ctx, cancel := context.WithTimeout(watchdogCtx, watchdogActionTimeout(name))
+	defer cancel()
+	return invokeAction(ctx, hncDir, wdShell, name, args...)
 }
 
 // runBoundedShellScript 以独立进程组 + 硬超时(15s)执行辅助脚本, 超时瞬间连根 SIGKILL 整个进程组。
@@ -1009,16 +902,17 @@ func findLiveByName(name string) int {
 		if err != nil || pid <= 0 || pid == mypid {
 			continue
 		}
-		if data, err := os.ReadFile(filepath.Join(wdProcRoot, e.Name(), "comm")); err == nil {
-			if strings.TrimSpace(string(data)) == name && !isZombie(pid) {
+		// 有参数时必须核实常驻职责。只有读不到参数时才退回短名。
+		raw, err := os.ReadFile(filepath.Join(wdProcRoot, e.Name(), "cmdline"))
+		if err == nil && len(bytes.TrimRight(raw, "\x00 \t\r\n")) > 0 {
+			if cmdlineHas(raw, name) && !isZombie(pid) {
 				return pid
 			}
+			continue
 		}
-		if data, err := os.ReadFile(filepath.Join(wdProcRoot, e.Name(), "cmdline")); err == nil {
-			argv0 := strings.SplitN(string(data), "\x00", 2)[0]
-			if filepath.Base(argv0) == name && !isZombie(pid) {
-				return pid
-			}
+		if comm, err := os.ReadFile(filepath.Join(wdProcRoot, e.Name(), "comm")); err == nil &&
+			strings.TrimSpace(string(comm)) == name && !isZombie(pid) {
+			return pid
 		}
 	}
 	return 0
@@ -1394,7 +1288,7 @@ func handleActive(activeIface string, throttle *restoreThrottle, aux *activeAux)
 	// 补查已被清除的快照，同时遵守失败后的退避时间。
 	proof, valid := activeCapabilities(natRunDir, newIface, idx, now)
 	if aux.cap.due(newIface, now) || !valid && aux.cap.retry == 0 {
-		res := runActionFn("capability_probe", newIface)
+		res := runAction("capability_probe", newIface)
 		touchMainLoopStep()
 		if readPositiveIfIndex(newIface) != idx {
 			return intervalRecovery
@@ -1434,12 +1328,12 @@ func handleActive(activeIface string, throttle *restoreThrottle, aux *activeAux)
 		}
 		refreshed := throttle.refreshDue(newIface, idx, nowFn())
 		if refreshed {
-			res := runActionFn("restore_rules", newIface, strconv.Itoa(idx))
+			res := runAction("restore_rules", newIface, strconv.Itoa(idx))
 			touchMainLoopStep()
 			if readPositiveIfIndex(newIface) != idx {
 				return intervalRecovery
 			}
-			if res.err != nil || res.exitCode != 0 && res.exitCode != 8 {
+			if !res.verdict.completed() {
 				throttle.deferRefresh(newIface, idx)
 				return intervalRecovery
 			}
@@ -1458,7 +1352,7 @@ func handleActive(activeIface string, throttle *restoreThrottle, aux *activeAux)
 			if (!valid || proof.uplink) && !uplinkCooling(newIface, now) {
 				if ok, unknown := scan.nativeUplinkOK(newIface); !ok || unknown {
 					touchMainLoopStep()
-					_ = runActionFn("tc_uplink_healthy", newIface, strconv.Itoa(idx))
+					_ = runAction("tc_uplink_healthy", newIface, strconv.Itoa(idx))
 				}
 			}
 			touchMainLoopStep()
@@ -1508,7 +1402,7 @@ func handleActive(activeIface string, throttle *restoreThrottle, aux *activeAux)
 		if prevIdx, exempt := throttle.tryExemptBandSwitch(newIface, curIdx); exempt {
 			logf("iface %s ifindex jumped %d -> %d (band switch), restoring without throttle penalty",
 				newIface, prevIdx, curIdx)
-			res := runActionFn("full_restore",
+			res := runAction("full_restore",
 				fmt.Sprintf("band_switch_ifindex (%s %d->%d)", newIface, prevIdx, curIdx), newIface, strconv.Itoa(curIdx))
 			touchMainLoopStep()
 			if res.exitCode != 0 {
@@ -1529,12 +1423,12 @@ func handleActive(activeIface string, throttle *restoreThrottle, aux *activeAux)
 		if action == "full_restore" {
 			args = append(args, newIface)
 		}
-		res := runActionFn(action, append(args, strconv.Itoa(curIdx))...)
+		res := runAction(action, append(args, strconv.Itoa(curIdx))...)
 		touchMainLoopStep()
 		if res.exitCode != 0 {
 			logf("%s rc=%d", action, res.exitCode)
 		}
-		if scan.track && res.err == nil && (res.exitCode == 0 || res.exitCode == 8) && readPositiveIfIndex(newIface) == idx {
+		if scan.track && res.verdict.completed() && readPositiveIfIndex(newIface) == idx {
 			throttle.recordHealthyIface(newIface, idx)
 			throttle.limits = scan.current
 		}
@@ -1592,7 +1486,9 @@ var _ = readFirstLine
 func main() {
 	showVer := flag.Bool("version", false, "print version and exit")
 	flag.Parse()
-	resolveWatchdogVersion(hncDir)
+	module := engineversion.Resolve(hncDir, moduleVersion, versionCode, readWDFile)
+	module, version := module.ForEngine(engineVersion + "-")
+	moduleVersion, versionCode = module.Name, module.Code
 	if *showVer {
 		fmt.Println("hnc_watchdog", version)
 		return

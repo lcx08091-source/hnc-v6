@@ -54,25 +54,64 @@ OLD="$ETC/.dpi_rules_sync.old.$$"
 
 mkdir -p "$ETC" 2>/dev/null || { log "FAIL: mkdir $ETC"; exit 1; }
 
-# ── 收拾上次中断留下的半成品 ─────────────────────────────────────────
-# 换目录的两次 mv 之间被打断时, 运行目录可能不存在而旧目录在 .old.* 里 → 挪回去。
-for d in "$ETC"/.dpi_rules_sync.old.*; do
-    [ -d "$d" ] || continue
-    if [ ! -d "$RT" ]; then
-        mv "$d" "$RT" 2>/dev/null && log "recovered interrupted sync: $d -> $RT"
+# 共用父目录锁。无系统 flock 的机型由一次性校验工具为继承的描述符加锁。
+[ ! -L "$ETC" ] && [ ! -L "$RT" ] || { log "FAIL: invalid rules directory"; exit 1; }
+exec 8< "$ETC" || exit 1
+rules_lock(){
+    if command -v flock >/dev/null 2>&1; then
+        flock -x -n 8 8<&8
     else
-        rm -rf "$d" 2>/dev/null
+        "$HNC_DIR/bin/hnc_dpid" -lock-rules 8<&8
     fi
+}
+_attempt=0
+while ! rules_lock; do
+    _attempt=$((_attempt + 1))
+    [ "$_attempt" -lt 4 ] || { log "FAIL: rules busy"; exit 1; }
+    sleep 1
 done
+[ ! -e "$ETC/.dpi_rulepack_v1/pending" ] || { log "FAIL: unfinished rulepack transaction"; exit 1; }
+
+# 换目录中途退出，先恢复唯一的旧版本。多个候选不得凭名称猜测。
+_previous=""
+for d in "$ETC"/.dpi_rules_sync.old.*; do
+    [ -e "$d" ] || [ -L "$d" ] || continue
+    [ -d "$d" ] && [ ! -L "$d" ] && [ -z "$_previous" ] || { log "FAIL: ambiguous previous rules"; exit 1; }
+    _previous="$d"
+done
+if [ -n "$_previous" ]; then
+    if [ ! -d "$RT" ]; then
+        [ ! -e "$RT" ] && mv "$_previous" "$RT" || { log "FAIL: cannot restore previous rules"; exit 1; }
+        log "recovered interrupted sync: $_previous -> $RT"
+    else
+        rm -rf "$_previous" || { log "FAIL: previous stage cleanup"; exit 1; }
+    fi
+fi
 for d in "$ETC"/.dpi_rules_sync.new.*; do
     [ -d "$d" ] && rm -rf "$d" 2>/dev/null
 done
 
 # ── 模块版本: 决定 97 是否保留 ───────────────────────────────────────
-MODVER=$(sed -n '/^versionCode=/{s/^versionCode=//p;q;}' "$PROP" 2>/dev/null | tr -d ' \t\r\n')
-OLDVER=$(sed -n '1p' "$VER_FILE" 2>/dev/null | tr -d ' \t\r\n')
+# 目录不可枚举时，_*.json 会被当作没有匹配项，不能继续换目录。
+if [ -d "$RT" ]; then
+    [ -r "$RT" ] && [ -x "$RT" ] || { log "FAIL: cannot list runtime rules"; exit 1; }
+fi
+read_module_version(){
+    sed -n '/^versionCode=/{s/^versionCode=//;s/^[[:space:]]*//;s/[[:space:]]*$//;p;q;}' "$PROP" 2>/dev/null
+}
+MODVER=$(read_module_version)
+OLDVER=$(sed -n '1{s/^[[:space:]]*//;s/[[:space:]]*$//;p;q;}' "$VER_FILE" 2>/dev/null)
+# 版本暂时读不到时无法判断升级，先保留可用的在线分包。
+case "$MODVER" in
+    ''|*[!0-9]*) log "FAIL: invalid module version"; exit 1 ;;
+esac
+if [ -e "$VER_FILE" ] && [ -e "$RT/97-online-update.json" ]; then
+    case "$OLDVER" in
+        ''|*[!0-9]*) log "FAIL: invalid previous module version"; exit 1 ;;
+    esac
+fi
 KEEP97=0
-if [ -n "$MODVER" ] && [ "$MODVER" = "$OLDVER" ]; then
+if [ "$MODVER" = "$OLDVER" ]; then
     KEEP97=1
 fi
 
@@ -91,7 +130,8 @@ cp -r "$MOD" "$STAGE" 2>/dev/null || fail "cp $MOD -> $STAGE"
 KEPT=""
 if [ -d "$RT" ]; then
     for f in "$RT"/99-user-custom.json "$RT"/_*.json "$RT"/97-online-update.json; do
-        [ -f "$f" ] || continue
+        [ -e "$f" ] || [ -L "$f" ] || continue
+        [ -f "$f" ] && [ ! -L "$f" ] || fail "invalid retained file $f"
         b=$(basename "$f")
         if [ "$b" = "97-online-update.json" ] && [ "$KEEP97" != "1" ]; then
             continue
@@ -101,10 +141,22 @@ if [ -d "$RT" ]; then
     done
 fi
 
+# 即将交换前，核对版本及每个保留件，复制期间出现的不一致必须让同步失败。
+_CHECKVER=$(read_module_version)
+[ "$MODVER" = "$_CHECKVER" ] || fail "module changed while copying"
+for f in "$STAGE"/99-user-custom.json "$STAGE"/_*.json "$STAGE"/97-online-update.json \
+         "$RT"/99-user-custom.json "$RT"/_*.json "$RT"/97-online-update.json; do
+    [ -f "$f" ] || continue
+    b=${f##*/}
+    if [ "$b" = 97-online-update.json ] && [ "$KEEP97" != 1 ]; then continue; fi
+    cmp -s "$RT/$b" "$STAGE/$b" || fail "retained file changed: $b"
+done
+
 # ── 3) 换目录 ───────────────────────────────────────────────────────
 if [ -d "$RT" ]; then
     mv "$RT" "$OLD" 2>/dev/null || fail "mv $RT -> $OLD"
 fi
+[ ! -e "$RT" ] && [ ! -L "$RT" ] || fail "runtime directory reappeared, old rules kept at $OLD"
 if ! mv "$STAGE" "$RT" 2>/dev/null; then
     [ -d "$OLD" ] && mv "$OLD" "$RT" 2>/dev/null
     fail "mv $STAGE -> $RT"

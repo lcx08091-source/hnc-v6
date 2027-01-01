@@ -76,10 +76,10 @@ func (x *connSources) acceptFilterEdit(prev filterSync, key string, r actionResp
 // 接受整批内存修改后只提交一次。读改写均在同一把跨进程锁内，执行脚本前释放。
 // 失败后重试同一添加/删除仍会重新应用，不能只凭 JSON 中已有/已无目标就提示成功。
 func (s *server) editConnBlocks(edit connEdit) actionResp {
-	return s.editConnBlocksKey("", edit)
+	return s.editConnBlocksKey("", nil, edit)
 }
 
-func (s *server) editConnBlocksKey(key string, edit connEdit) actionResp {
+func (s *server) editConnBlocksKey(key string, change *connBlockChange, edit connEdit) actionResp {
 	connBlockMu.Lock()
 	defer connBlockMu.Unlock()
 	dir := s.hncDir
@@ -91,6 +91,7 @@ func (s *server) editConnBlocksKey(key string, edit connEdit) actionResp {
 	x, err := s.readConnSources(prev)
 	if err != nil {
 		unlock()
+		s.syncUpdateLeashBlocks(connBlockFile{}, err)
 		return filterRejected("read failed", err.Error())
 	}
 	before := slices.Clone(x.blocks.Items)
@@ -112,10 +113,21 @@ func (s *server) editConnBlocksKey(key string, edit connEdit) actionResp {
 		x.blockData = b
 		s.filterSeen.Or(seenConnBlocks)
 	}
+	// 提交后在同一把锁内记录文件身份。重复手动声明也使旧撤销失效。
+	if changed || change != nil {
+		s.connUndo = connBlockChange{}
+	}
+	if changed && change != nil && change.item.MAC != "" {
+		change.version = rememberUndoVersion(connBlocksPath(dir))
+		s.connUndo = *change
+	}
 	unlock()
 	force := changed || prev.State != "" && prev.State != actionStepVerified
 	r := s.syncConnFilters(x, prev, force)
 	if r.stepState("config") == actionStepVerified {
+		if r.OK && changed && change != nil {
+			r.UndoToken = change.version.token
+		}
 		s.refreshDNSTKBlocklist(time.Now())
 	}
 	if r.OK && r.Detail == "" && !changed {
@@ -129,7 +141,14 @@ func actionConnBlockAdd(s *server, p map[string]string) actionResp {
 	if !r.OK {
 		return r
 	}
-	return s.editConnBlocks(func(f *connBlockFile) actionResp {
+	if token, undo := p["undo_token"]; undo {
+		return s.undoConnBlock(it, true, token, len(p))
+	}
+	var change connBlockChange
+	return s.editConnBlocksKey("", &change, func(f *connBlockFile) actionResp {
+		if p["expected_absent"] == "true" && slices.ContainsFunc(f.Items, it.sameTarget) {
+			return undoConflict()
+		}
 		// 用户重新声明同一封锁后，不再允许自动撤销通过旧来源或旧撤销 ID 解封。
 		for i, cur := range f.Items {
 			if it.sameTarget(cur) && (cur.Owner == ownerLeash || cur.Owner == ownerLeak) {
@@ -137,7 +156,10 @@ func actionConnBlockAdd(s *server, p map[string]string) actionResp {
 				return actionResp{OK: true}
 			}
 		}
-		_, result := f.add(it)
+		added, result := f.add(it)
+		if added {
+			change.item, change.index = it, len(f.Items)-1
+		}
 		return result
 	})
 }
@@ -147,13 +169,29 @@ func actionConnBlockDel(s *server, p map[string]string) actionResp {
 	if !r.OK {
 		return r
 	}
+	if token, undo := p["undo_token"]; undo {
+		return s.undoConnBlock(it, false, token, len(p))
+	}
 	key := filterDigest([]byte(it.MAC), []byte(it.Kind), []byte(it.Value))
-	return s.editConnBlocksKey(key, func(f *connBlockFile) actionResp {
-		before := len(f.Items)
-		f.Items = slices.DeleteFunc(f.Items, it.sameTarget)
-		if len(f.Items) == before {
+	owner, guarded := p["expected_owner"]
+	if guarded {
+		key = filterDigest([]byte(key), []byte(owner), []byte(p["expected_owner_id"]))
+	}
+	var change connBlockChange
+	return s.editConnBlocksKey(key, &change, func(f *connBlockFile) actionResp {
+		for i, cur := range f.Items {
+			if !it.sameTarget(cur) {
+				continue
+			}
+			if change.removed || guarded && (cur.Owner != owner || cur.OwnerID != p["expected_owner_id"]) {
+				return undoConflict()
+			}
+			change.item, change.index, change.removed = cur, i, true
+		}
+		if !change.removed {
 			return filterRejected("not found", "")
 		}
+		f.Items = slices.Delete(f.Items, change.index, change.index+1)
 		return actionResp{OK: true}
 	})
 }

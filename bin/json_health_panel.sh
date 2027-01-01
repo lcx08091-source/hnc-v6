@@ -15,22 +15,22 @@ json_escape() {
   printf '%s' "$1" | tr '\r\n\t' '   ' | sed 's/\\/\\\\/g; s/"/\\"/g; s/	/ /g'
 }
 
+# 只使用本轮医生报告，二次读取可能碰到换代文件，也会漏掉顶层结构异常。
 file_ok() {
-  f="$1"
-  [ -f "$f" ] || { echo missing; return; }
-  if [ -x "$BIN/json_guard.sh" ]; then
-    sh "$BIN/json_guard.sh" "$f" >/dev/null 2>&1 && echo ok || echo bad
-  else
-    echo unknown
-  fi
+  status=$(printf '%s\n' "$DOC_OUT" | awk -v name="${1##*/}" '$1==name && $2~/^status=/ { print substr($2,8); exit }')
+  case "$status" in
+    ok|missing) echo "$status" ;;
+    invalid|empty|unreadable) echo bad ;;
+    *) echo unknown ;;
+  esac
 }
 
 DOC_RC=127
 DOC_MSG="json_doctor.sh missing"
-if [ -x "$BIN/json_doctor.sh" ]; then
+if [ -f "$BIN/json_doctor.sh" ] && [ -r "$BIN/json_doctor.sh" ]; then
   DOC_OUT="$(sh "$BIN/json_doctor.sh" status 2>&1)"
   DOC_RC=$?
-  DOC_MSG="$DOC_OUT"
+  DOC_MSG="脚本检查文件可读性、JSON 语法和顶层对象。$DOC_OUT"
 fi
 
 OVERALL="ok"
@@ -44,13 +44,26 @@ DEV_STATUS="$(file_ok "$DATA/devices.json")"
 
 for s in "$RULES_STATUS" "$NAMES_STATUS" "$TPL_STATUS" "$TOK_STATUS" "$DEV_STATUS"; do
   [ "$s" = bad ] && OVERALL="fail"
+  [ "$s" = unknown ] && [ "$OVERALL" = ok ] && OVERALL="warn"
 done
 [ "$RULES_STATUS" = missing ] && [ "$OVERALL" = ok ] && OVERALL="warn"
 
 BACKUP_COUNT=0
-[ -d "$BACKUP_DIR" ] && BACKUP_COUNT="$(ls "$BACKUP_DIR" 2>/dev/null | wc -l | tr -d ' ')"
 LATEST_BACKUP=""
-[ -d "$BACKUP_DIR" ] && LATEST_BACKUP="$(ls -t "$BACKUP_DIR" 2>/dev/null | head -1)"
+if [ -L "$BACKUP_DIR" ] || { [ -e "$BACKUP_DIR" ] && { [ ! -d "$BACKUP_DIR" ] || [ ! -r "$BACKUP_DIR" ] || [ ! -x "$BACKUP_DIR" ]; }; }; then
+  BACKUP_COUNT=null
+  LATEST_BACKUP="无法读取备份目录"
+  [ "$OVERALL" = ok ] && OVERALL=warn
+elif [ -d "$BACKUP_DIR" ]; then
+  for file in "$BACKUP_DIR"/*.bak; do
+    [ -f "$file" ] && [ ! -L "$file" ] || continue
+    case "$file" in *.bad.bak) continue ;; esac
+    BACKUP_COUNT=$((BACKUP_COUNT+1))
+    if [ -z "$LATEST_BACKUP" ] || [ "$file" -nt "$BACKUP_DIR/$LATEST_BACKUP" ]; then
+      LATEST_BACKUP=${file##*/}
+    fi
+  done
+fi
 
 LAST_BUNDLE="$(ls -t /sdcard/Download/hnc-json-debug-*.tar.gz 2>/dev/null | head -1)"
 HAS_TC_STATE=false

@@ -7,6 +7,7 @@
 #include <fcntl.h>
 #include <errno.h>
 #include <linux/bpf.h>
+#include <net/if.h>
 #include <stdint.h>
 #include <unistd.h>
 #include <stdio.h>
@@ -22,6 +23,8 @@ static uint32_t map_id = 77;
 static int stats_fd, have_stats, stats_bad_lookup, stats_iter_error, stats_reject;
 static uint32_t stats_id = 80;
 static uint64_t sample = 500;
+
+static int needs_zero_seed;
 
 static long fake_bpf(int cmd, union bpf_attr *attr)
 {
@@ -53,6 +56,10 @@ static long fake_bpf(int cmd, union bpf_attr *attr)
         info->value_size = stats ? (stats_reject ? 512U : 48U) : sizeof(uint64_t);
         info->max_entries = 16;
         return 0;
+    }
+    if (needs_zero_seed && cmd == BPF_MAP_GET_NEXT_KEY && !attr->key) {
+        errno = ENOENT;
+        return -1;
     }
     uint32_t key = attr->key ? *(uint32_t *)(uintptr_t)attr->key : 0;
     uint64_t *value = (uint64_t *)(uintptr_t)attr->value;
@@ -100,8 +107,17 @@ static long fake_bpf(int cmd, union bpf_attr *attr)
     return 0;
 }
 
+static char *mock_ifname(unsigned idx, char iface[IFNAMSIZ])
+{
+    if (!idx || idx >= 8) return NULL;
+    snprintf(iface, IFNAMSIZ, "mock%u", idx);
+    return iface;
+}
+
 #define syscall(n,cmd,attr,size) fake_bpf(cmd,attr)
+#define if_indextoname mock_ifname
 #include "../offload/adapter_bpf.c"
+#undef if_indextoname
 #undef syscall
 #define HNC_SCHED_SYS_NET "sysnet"
 #define RULES_JSON_PATH "data/rules.json"
@@ -109,6 +125,12 @@ static long fake_bpf(int cmd, union bpf_attr *attr)
 #include "../scheduler.c"
 
 int platform_probe(void) { return 0; }
+/* 本夹具的 1..7 都是已确认的模拟物理出口。真实识别另由上游联测覆盖。 */
+int upstream_is_current(int idx, const char *expected)
+{
+    char iface[IFNAMSIZ];
+    return mock_ifname((unsigned)idx, iface) && (!expected || !strcmp(expected, iface));
+}
 int upstream_detect_primary(int *idx, char *name, size_t size)
 {
     probes++;
@@ -137,6 +159,10 @@ static void test_quota(void)
     assert(s.disabled_upstream_count == 1 && access("run/offload_guard.ipc", F_OK) == 0);
     fail_write = 0;
     assert(bpf_disable_global() == OFFLOAD_OK);
+    /* 与上游识别相同，部分系统的空指针首查无法取得首键。 */
+    needs_zero_seed = 1;
+    assert(bpf_disable_global() == OFFLOAD_OK && s.globally_disabled);
+    needs_zero_seed = 0;
     /* 外部系统的 flow 表不能无条件清空，任何打开尝试都应失败测试。 */
     assert(s.disabled_upstream_count == 2 && writes == 2 && flow_opens == 0);
     int previous = flow_opens;
@@ -278,6 +304,9 @@ static void test_sample_recovery(void)
     stats_reject = 0;
     sample = 10000000;
     assert(bpf_refresh_active() == OFFLOAD_OK && s.cached_active == 1);
+    needs_zero_seed = 1;
+    assert(bpf_refresh_active() == OFFLOAD_OK && s.cached_active == 1);
+    needs_zero_seed = 0;
     for (sample_fault = 1; sample_fault <= 6; ++sample_fault) {
         sample = 10000000;
         assert(bpf_refresh_active() != OFFLOAD_OK);

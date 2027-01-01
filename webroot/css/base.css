@@ -103,10 +103,14 @@ body{background:transparent}
 #bell-n:not([hidden])+#bell-update{display:none}
 .hbadge{position:absolute;right:-2px;top:-3px;min-width:17px;height:17px;padding:0 4px;border-radius:12px;color:white;background:var(--red);font:700 10px/17px var(--font);text-align:center}
 .pages{position:relative;flex:1;min-height:0;--dock-cover:74px}
-.page{position:absolute;inset:0;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;scrollbar-width:none;
+/* 旧版 WebView 不支持 inset 和 max()，裁切前先限定页内滚动高度并留出底栏。 */
+.page{position:absolute;top:0;right:0;bottom:0;left:0;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;scrollbar-width:none;
  --page-room:calc(var(--dock-cover) + var(--hnc-safe-bottom) + 12px);
- padding:10px max(var(--page-pad),env(safe-area-inset-right)) var(--page-room) max(var(--page-pad),env(safe-area-inset-left));
+ padding:10px 12px var(--page-room);
  scroll-padding-block:16px var(--page-room)}
+@supports (padding:max(0px,1px)){
+ .page{padding:10px max(var(--page-pad),env(safe-area-inset-right)) var(--page-room) max(var(--page-pad),env(safe-area-inset-left))}
+}
 .page::-webkit-scrollbar,.quick-pills::-webkit-scrollbar{display:none}
 .page:not(.on){pointer-events:none}
 .page:not(.on):not([data-glide]){visibility:hidden}
@@ -301,7 +305,7 @@ input[type=range]{accent-color:var(--ink-brand);width:100%;min-height:32px}
 .evi{display:flex;flex-direction:column;gap:3px;margin-top:4px}
 .evi span{font-size:11.5px;color:var(--text-2);display:flex;gap:6px;min-width:0}
 .evi em{font-style:normal;font:700 10px var(--mono);padding:1px 6px;border-radius:4px;background:var(--input);color:var(--text-3);flex:none;align-self:flex-start;margin-top:1px}
-.cn{display:grid;grid-template-columns:auto 1fr auto;gap:10px;align-items:center;padding:8px 0}
+.cn{display:grid;width:100%;grid-template-columns:auto minmax(0,1fr) auto;gap:10px;align-items:center;padding:8px 0}
 .cn+.cn{border-top:1px solid var(--divider)}
 .cn .p{font:800 9.5px var(--mono);width:34px;text-align:center;padding:3px 0;border-radius:5px;background:var(--badge-acc-bg);color:var(--badge-acc)}
 .cn .p.u{background:var(--badge-pur-bg);color:var(--badge-pur)}
@@ -401,18 +405,24 @@ input[type=range]{accent-color:var(--ink-brand);width:100%;min-height:32px}
 .chart{padding:18px 16px 14px}
 .chart-h{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:14px}
 .chart-h h3{margin:0;font-size:15px;font-weight:800}
-.bars{position:relative;display:flex;align-items:flex-end;gap:3px;height:150px;padding-left:30px}
-.gridl{position:absolute;left:30px;right:0;border-top:1px dashed var(--stroke-2);pointer-events:none}
+/* 柱和刻度各占一行等宽列。旧版 WebView 的 flex 不支持 gap。 */
+.bars,.axis,.mini-bars,.mini-axis,.stk,.stk-ax{display:grid;grid-auto-flow:column;grid-auto-columns:minmax(0,1fr);column-gap:2px}
+.axis span,.mini-axis span,.stk-ax span,.fd-axis span{justify-self:center;white-space:nowrap}
+@media(max-width:399px){
+  .axis .axis-extra,.stk-ax .axis-extra,.fd-axis .axis-extra{display:none}
+}
+.bars,.axis{column-gap:3px;padding-left:30px;padding-right:12px}
+.bars{position:relative;align-items:end;height:150px}
+.gridl{position:absolute;left:30px;right:12px;border-top:1px dashed var(--stroke-2);pointer-events:none}
 .gridt{position:absolute;left:0;font:600 10.5px var(--mono);color:var(--text-2)}
-.bcol{flex:1;height:100%;display:flex;flex-direction:column;justify-content:flex-end;gap:2px;cursor:pointer;position:relative;z-index:1;transition:opacity .2s}
+.bcol{height:100%;display:flex;flex-direction:column;justify-content:flex-end;gap:2px;cursor:pointer;position:relative;z-index:1;transition:opacity .2s}
 .bars.picking .bcol{opacity:.4}
 .bars.picking .bcol.pk{opacity:1}
 .bar{border-radius:3px 3px 1px 1px;transform-origin:bottom;animation:barRise .8s var(--q) both;animation-delay:calc(var(--i) * 18ms)}
-.bar.rx{background:var(--rx);background:linear-gradient(180deg,var(--rx),color-mix(in srgb,var(--rx) 45%,transparent))}
-.bar.tx{background:var(--tx);background:linear-gradient(180deg,var(--tx),color-mix(in srgb,var(--tx) 45%,transparent))}
+.bar.rx,.mini-bars i{background:var(--rx)}
+.bar.tx{background:var(--tx)}
 @keyframes barRise{from{transform:scaleY(0)}to{transform:none}}
-.axis{display:flex;gap:3px;padding-left:30px;margin-top:6px;font:600 10.5px var(--mono);color:var(--text-2)}
-.axis span{flex:1;text-align:left;white-space:nowrap;overflow:visible;width:0}
+.axis{margin-top:6px;font:600 10.5px var(--mono);color:var(--text-2)}
 .legend{display:flex;gap:14px;margin-top:12px;font-size:12px;font-weight:600;color:var(--text-2)}
 .legend i{display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:5px;vertical-align:-1px}
 .btip{position:absolute;top:0;z-index:5;padding:7px 10px;border-radius:12px;background:var(--card-solid);border:1px solid var(--stroke-2);box-shadow:var(--shadow-3);
@@ -426,7 +436,7 @@ td{text-align:right;padding:6px;border-bottom:1px solid var(--stroke);color:var(
 th:first-child,td:first-child{text-align:left}
 td.lb{font-family:var(--mono);font-weight:700;color:var(--text-1)}
 .pct{position:relative;min-width:66px}
-.pct i{position:absolute;left:0;top:50%;height:12px;transform:translateY(-50%);border-radius:3px;background:rgba(0,102,224,.22);background:linear-gradient(90deg,color-mix(in srgb,var(--rx) 45%,transparent),color-mix(in srgb,var(--tx) 35%,transparent))}
+.pct i{position:absolute;left:0;top:50%;height:12px;transform:translateY(-50%);border-radius:3px;background:rgba(0,102,224,.22)}
 .pct span{position:relative;padding-left:4px}
 .tcref{margin:0;padding:14px 16px;font:11.5px/1.75 var(--mono);white-space:pre-wrap;overflow-x:auto}
 .tcref .c{color:var(--text-3);font-style:italic} .tcref .k{color:var(--purple);font-weight:700} .tcref .h{color:var(--orange);font-weight:600} .tcref .v{color:var(--green);font-weight:600}
@@ -507,9 +517,10 @@ button[disabled],.btn[disabled]{opacity:.45;pointer-events:none}
 .skel{position:relative;overflow:hidden;border-radius:var(--r-lg);background:var(--card);border:1px solid var(--stroke);height:86px}
 .skel::after{content:"";position:absolute;top:0;right:0;bottom:0;left:0;inset:0;transform:translateX(-100%);background:linear-gradient(90deg,transparent,rgba(255,255,255,.35),transparent);animation:skel 1.4s infinite}
 @keyframes skel{to{transform:translateX(100%)}}
-.mini-bars{display:flex;align-items:flex-end;gap:2px;height:64px;margin-top:6px}
-.mini-bars i{flex:1;background:var(--rx);background:linear-gradient(180deg,var(--rx),color-mix(in srgb,var(--rx) 40%,transparent));border-radius:2px 2px 0 0;min-height:1px;transform-origin:bottom;animation:barRise .7s var(--q) both}
-.mini-axis{display:flex;justify-content:space-between;font:600 10.5px var(--mono);color:var(--text-2);margin-top:3px}
+[data-trend] .mini-bars,[data-trend] .mini-axis{margin-left:16px;margin-right:8px}
+.mini-bars{align-items:end;height:64px;margin-top:6px}
+.mini-bars i{border-radius:2px 2px 0 0;transform-origin:bottom;animation:barRise .7s var(--q) both}
+.mini-axis,.stk-ax{font:600 10.5px var(--mono);color:var(--text-2);margin-top:3px}
 .hbar{display:grid;grid-template-columns:minmax(70px,120px) 1fr auto;gap:10px;align-items:center;padding:7px 0;font-size:13px}
 .hbar+.hbar{border-top:1px solid var(--divider)}
 .hbar .n{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-weight:600}
@@ -530,7 +541,7 @@ button[disabled],.btn[disabled]{opacity:.45;pointer-events:none}
 .update-note strong{font-weight:650;font-size:15px}
 .update-note .s{line-height:1.55;margin-top:5px}
 .alrow.update-note .acts{align-items:center;gap:0 18px}
-#sheet #al-update .linkish{min-height:44px}
+#sheet #al-update .linkish,#sheet #al-retry,#sheet #al-body [data-al-group]{min-height:44px}
 .alrow.seen{opacity:.6}
 .alrow .acts{display:flex;gap:12px;margin-top:6px;flex-wrap:wrap}
 .cl-body{font-size:13px;line-height:1.6}
@@ -585,7 +596,15 @@ button[disabled],.btn[disabled]{opacity:.45;pointer-events:none}
 .eff{display:flex;flex-wrap:wrap;gap:4px 6px;align-items:baseline;font-size:12.5px;color:var(--text-3)}
 .eff b{color:var(--text-1);font-weight:700}
 .eff .src{color:var(--text-2);font-weight:600}
-.pbar{height:6px;border-radius:3px;background:var(--input);background:color-mix(in srgb,var(--text-3) 20%,transparent);overflow:hidden}
+.pbar{height:6px;border-radius:3px;background:var(--input);overflow:hidden}
+/* 带 var() 的背景会在计算值阶段才失败，旧 WebView 无法回退到前一条纯色声明。 */
+@supports (color:color-mix(in srgb,red,blue)){
+  .bar.rx{background:linear-gradient(180deg,var(--rx),color-mix(in srgb,var(--rx) 45%,transparent))}
+  .bar.tx{background:linear-gradient(180deg,var(--tx),color-mix(in srgb,var(--tx) 45%,transparent))}
+  .mini-bars i{background:linear-gradient(180deg,var(--rx),color-mix(in srgb,var(--rx) 40%,transparent))}
+  .pct i{background:linear-gradient(90deg,color-mix(in srgb,var(--rx) 45%,transparent),color-mix(in srgb,var(--tx) 35%,transparent))}
+  .pbar{background:color-mix(in srgb,var(--text-3) 20%,transparent)}
+}
 .pbar>i{display:block;height:100%;border-radius:3px;background:var(--green);transform-origin:left;animation:growX .8s var(--q) both}
 .pbar.warn>i{background:var(--orange)} .pbar.over>i{background:var(--red)}
 .qrow{display:grid;gap:5px}
@@ -632,13 +651,15 @@ button[disabled],.btn[disabled]{opacity:.45;pointer-events:none}
 .split-l{display:flex;justify-content:space-between;gap:8px;font-size:12px;color:var(--text-2);margin-top:5px;flex-wrap:wrap}
 .split-l span{display:inline-flex;align-items:center;gap:5px}
 .split-l i{width:8px;height:8px;border-radius:2px}
-.stk{display:flex;align-items:flex-end;gap:2px;height:84px}
-.stk .c{flex:1;min-width:0;height:100%;display:flex;flex-direction:column-reverse}
+.stk,.stk-ax{margin-left:12px;margin-right:12px}
+.stk{height:84px}
+.stk .c{min-width:0;height:100%;display:flex;flex-direction:column-reverse}
 .stk .c i{display:block;width:100%;min-height:0}
 .stk .c i:last-child{border-radius:2px 2px 0 0}
-.stk-ax{display:flex;justify-content:space-between;font:600 10.5px var(--mono);color:var(--text-2);margin-top:3px}
 .pu-set{border-top:1px solid var(--divider);padding-top:4px}
 .pu-set .dfold-h{min-height:38px}
+.pu-set .dfs{white-space:normal;text-align:right}
+#pu-set .seg button{flex:1 1 auto;padding:0 4px}
 .unk2 .top .nm{font-family:var(--mono);font-size:13px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .simdev{display:flex;align-items:center;gap:10px;padding:8px 0}
 .simdev+.simdev{border-top:1px solid var(--divider)}

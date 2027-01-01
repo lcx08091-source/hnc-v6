@@ -76,7 +76,7 @@ HIF_TEST
 link() {
     mkdir -p "$FX/sys/$1"
     if [ "$2" = up ]; then echo 0x1003 > "$FX/sys/$1/flags"; else echo 0x1002 > "$FX/sys/$1/flags"; fi
-    [ -n "$3" ] && echo "7: $1    inet $3/24 brd 0.0.0.0 scope global $1\\       valid_lft forever preferred_lft forever" >> "$FX/ip_addr"
+    [ -n "$3" ] && echo "${4:-7}: $1    inet $3/24 brd 0.0.0.0 scope global $1\\       valid_lft forever preferred_lft forever" >> "$FX/ip_addr"
     return 0
 }
 defroute() { echo "default via 1.2.3.4 dev $1 table $1 proto static" >> "$FX/ip_route"; }
@@ -251,10 +251,10 @@ test_start "hnc_iface classify: cross-SoC upstream + AP names"
 fx_init
 r=""
 for n in rmnet_data0 rmnet1 ccmni2 seth_lte0 sipa_eth0 gti0 wwan0 v4-rmnet_data0 r_rmnet_data0 rmnet_ipa0 \
-         ap0 ap_br_wlan2 swlan0 softap0 wlan1 wigig0 wlan0 rndis0 usb0 ncm0 bt-pan eth0 p2p-wlan0-0 ifb0 dummy0; do
+         ap0 ap_br_wlan2 swlan0 softap0 wlan1 wigig0 wlan0 rndis0 usb0 ncm0 bt-pan bnep0 eth0 p2p-wlan0-0 ifb0 dummy0; do
     r="$r $n=$(irun classify "$n")"
 done
-exp=" rmnet_data0=cell rmnet1=cell ccmni2=cell seth_lte0=cell sipa_eth0=cell gti0=cell wwan0=cell v4-rmnet_data0=ignore r_rmnet_data0=ignore rmnet_ipa0=ignore ap0=ap ap_br_wlan2=ap swlan0=ap softap0=ap wlan1=ap_maybe wigig0=ap_maybe wlan0=wifi_sta rndis0=usb usb0=usb ncm0=usb bt-pan=bt eth0=eth p2p-wlan0-0=p2p ifb0=ignore dummy0=ignore"
+exp=" rmnet_data0=cell rmnet1=cell ccmni2=cell seth_lte0=cell sipa_eth0=cell gti0=cell wwan0=cell v4-rmnet_data0=ignore r_rmnet_data0=ignore rmnet_ipa0=ignore ap0=ap ap_br_wlan2=ap swlan0=ap softap0=ap wlan1=ap_maybe wigig0=ap_maybe wlan0=wifi_sta rndis0=usb usb0=usb ncm0=usb bt-pan=bt bnep0=bt eth0=eth p2p-wlan0-0=p2p ifb0=ignore dummy0=ignore"
 assert_eq "$exp" "$r" && test_pass
 
 # ─── device_detect.sh 走新探测器 ─────────────────────────────────────────────
@@ -452,6 +452,141 @@ M
     else
         assert_eq "$want" "$out/$(jf method)" "损坏或不完整响应不能当成成功" && test_pass
     fi
+done
+
+
+for scenario in sta_first sta_last history clat tether_only upstream_first wifi_history; do
+    test_start "hnc_iface: 上游、当前段与历史共享分离 $scenario"
+    fx_init
+    link wlan0 up 192.168.43.1 8; link ap0 up 192.168.46.1 9
+    echo 8 > "$FX/sys/wlan0/ifindex"; echo 9 > "$FX/sys/ap0/ifindex"
+    case "$scenario" in
+        sta_first) upstream wlan0; tether_state wlan0 TetheredState; tether_state ap0 TetheredState ;;
+        sta_last) upstream wlan0; tether_state ap0 TetheredState; tether_state wlan0 TetheredState ;;
+        history)
+            upstream rmnet0; tether_state rndis0 TetheredState
+            printf 'Log:\nTether state:\n  wlan0 - TetheredState - lastError = 0\n' >> "$FX/dumpsys_tethering" ;;
+        clat) upstream v4-wlan0; tether_state wlan0 TetheredState ;;
+        upstream_first)
+            upstream rmnet0
+            printf 'Current upstream interface(s): [v4-wlan0]\nTether state:\n' > "$FX/dumpsys_tethering"
+            tether_state wlan0 TetheredState ;;
+        wifi_history)
+            upstream rmnet0
+            printf 'Log:\n  mApInterfaceName: wlan0\n' > "$FX/dumpsys_wifi" ;;
+        tether_only)
+            upstream rmnet0; tether_state wlan0 TetheredState
+            echo 'Current upstream interface(s): [rmnet0, v4-wlan0]' >> "$FX/dumpsys_tethering" ;;
+    esac
+    out=$(irun detect); targets=$(irun targets)
+    assert_eq 'ap0' "$out" && assert_eq 9 "$(jf ifindex)" && assert_eq 'ap0 9' "$targets" && test_pass
+done
+
+test_start "hnc_iface: 同址同名同代的 wlan0 从 AP 切至 STA 必须重新查角色"
+fx_init
+link wlan0 up 192.168.43.1 8; echo 8 > "$FX/sys/wlan0/ifindex"; upstream rmnet0
+tether_state wlan0 TetheredState
+before=$(irun get)
+sed 's/TetheredState/AvailableState/g' "$FX/dumpsys_tethering" > "$FX/next"
+mv "$FX/next" "$FX/dumpsys_tethering"
+after=$(irun get); rc=$?
+assert_eq 'wlan0' "$before" && assert_eq '' "$after" && assert_eq 1 "$rc" && test_pass
+
+for role_change in timeout empty_legacy wifi_timeout renumbered upstream address stopped; do
+    test_start "hnc_iface: wlan0 探测途中 $role_change，只有明确停止才可清除旧快照"
+    fx_init
+    link wlan0 up 192.168.43.1 8
+    echo 8 > "$FX/sys/wlan0/ifindex"
+    upstream rmnet0
+    tether_state wlan0 TetheredState
+    before=$(irun get)
+    cp "$HNC_TEST_DIR/run/iface_detect.json" "$FX/before"
+    cp "$FX/ip_addr" "$FX/before_addr"
+    cp "$FX/ip_route" "$FX/before_route"
+    echo "$role_change" > "$FX/change"
+    {
+        printf '#!%s\n' "$HNC_TEST_SH"
+        cat <<'MOCK'
+case "$(cat "$FX/change")" in
+    timeout) cat "$FX/dumpsys_tethering"; exit 124 ;;
+    empty_legacy) [ "$1" = connectivity ] && exit 0; exit 124 ;;
+    wifi_timeout) [ "$1" = wifi ] && exit 124; exit 0 ;;
+    renumbered) echo 9 > "$FX/sys/wlan0/ifindex" ;;
+    upstream) echo 'default via 192.168.43.2 dev wlan0 table wlan0' >> "$FX/ip_route" ;;
+    address) echo '8: wlan0 inet 192.168.5.4/24 scope global wlan0' > "$FX/ip_addr" ;;
+    stopped) [ "$1" != wifi ] || exit 124; echo '    wlan0 - AvailableState - lastError = 0'; exit 0 ;;
+esac
+cat "$FX/dumpsys_tethering"
+MOCK
+    } > "$FX/mock/dumpsys"
+    pending=$(irun get); rc=$?
+    same=0; cmp -s "$FX/before" "$HNC_TEST_DIR/run/iface_detect.json" && same=1
+    hint=$(cat "$HNC_TEST_DIR/run/hotspot_iface" 2>/dev/null)
+    echo 8 > "$FX/sys/wlan0/ifindex"
+    cp "$FX/before_addr" "$FX/ip_addr"
+    cp "$FX/before_route" "$FX/ip_route"
+    targets=$(irun targets); trc=$?
+    expected="75/75/1/wlan0"
+    [ "$role_change" != stopped ] || expected="1/1/0/"
+    assert_eq wlan0 "$before" &&
+        assert_eq "$expected" "$rc/$trc/$same/$hint" &&
+        assert_eq '' "$pending$targets" && test_pass
+done
+
+for selected in working failed; do
+    test_start "hnc_iface: 已绑定的 ip 优先于同名内建命令，状态 $selected"
+    fx_init
+    link wlan2 up 192.168.43.1 5
+    upstream rmnet0
+    tether_state wlan2 TetheredState
+    cp "$FX/mock/ip" "$FX/chosen-ip"
+    if [ "$selected" = working ]; then
+        printf '#!%s\nexit 2\n' "$HNC_TEST_SH" > "$FX/mock/ip"
+        expected="0/wlan2 5"
+    else
+        printf '#!%s\nexit 2\n' "$HNC_TEST_SH" > "$FX/chosen-ip"
+        expected="75/"
+    fi
+    out=$(IP_BIN="$FX/chosen-ip" irun targets); rc=$?
+    assert_eq "$expected" "$rc/$out" && test_pass
+done
+
+test_start "hnc_iface: 带点的热点口由当前共享服务明确确认"
+fx_init
+link ap0.7 up 192.168.43.1 5
+upstream rmnet0
+tether_state ap0.7 TetheredState
+main=$(irun detect)
+assert_eq ap0.7 "$main" && assert_eq true "$(jf authoritative)" &&
+assert_eq 'ap0.7 5' "$(irun targets)" && test_pass
+
+test_start "hnc_iface: 仅三层 Wi-Fi 参与整形，桥成员与 USB 偏好均排除"
+fx_init
+link wlan2 up 192.168.43.1 8; link ap_br_wlan2 up 192.168.43.1 9
+link wlan3 up 192.168.48.1 10; link usb2 up 192.168.42.1 11
+for pair in wlan2:8 ap_br_wlan2:9 wlan3:10 usb2:11; do echo "${pair#*:}" > "$FX/sys/${pair%:*}/ifindex"; done
+ln -s ../ap_br_wlan2 "$FX/sys/wlan2/master"
+echo '{"devices":{},"hotspot_iface":"usb2"}' > "$HNC_TEST_DIR/data/rules.json"
+upstream rmnet0
+tether_state wlan2 TetheredState; tether_state ap_br_wlan2 TetheredState
+main=$(irun detect); targets=$(irun targets)
+assert_eq ap_br_wlan2 "$main" && assert_eq '"invalid"' "$(jf override_state)" &&
+assert_eq 'ap_br_wlan2 9
+wlan3 10' "$targets" && test_pass
+
+for role in missing down no_addr oper_down bad_addr; do
+    test_start "hnc_iface: 残留的共享规则不能将 $role 接口记作已启动"
+    fx_init
+    case "$role" in
+        down) link ap0 down 192.168.43.1 ;;
+        no_addr) link ap0 up ;;
+        oper_down) link ap0 up 192.168.43.1; echo down > "$FX/sys/ap0/operstate" ;;
+        bad_addr) link ap0 up 192.168.43.999 ;;
+    esac
+    tether_state ap0 LocalHotspotState
+    echo '3 45 ACCEPT all -- ap0 rmnet0 0.0.0.0/0 0.0.0.0/0' > "$FX/tetherctrl"
+    main=$(irun detect); rc=$?
+    assert_eq 1 "$rc" && assert_eq '' "$main" && assert_eq '"none"' "$(jf method)" && test_pass
 done
 
 if [ "$_HNC_IFACE_STANDALONE" = 1 ]; then

@@ -9,6 +9,8 @@ import (
 	"net"
 	"strings"
 	"syscall"
+
+	"hnc.io/dpid/tcpath"
 )
 
 // tc filter 的 TCA_OPTIONS 内按分类器分别编号。只沿 UAPI 指定的层级解码；
@@ -61,6 +63,7 @@ type tcIngressFilter struct {
 	selector                  string // u32 固定偏移键，含掩码、值和偏移，用于批次归属与回读。
 	hasActions                bool
 	hash, matchAny            bool
+	conditional               bool // 额外选择器、混合动作或跳过软件分类，不能保证全入口覆盖。
 }
 
 func (f *tcIngressFilter) parsePolice(data []byte) bool {
@@ -88,6 +91,9 @@ func (f *tcIngressFilter) parseActions(data []byte) bool {
 	if !ok {
 		return false
 	}
+	if len(list) != 1 {
+		f.conditional = true
+	}
 	// 按执行顺序解析，防止同一个报文因 map 遍历顺序不同而得出不同结论。
 	for i := 1; i <= len(list); i++ {
 		entry, exists := list[uint16(i)]
@@ -106,7 +112,7 @@ func (f *tcIngressFilter) parseActions(data []byte) bool {
 			}
 			// TCA_MIRRED_PARMS(struct tc_mirred)：tc_gen 后依次为 eaction 和 ifindex。
 			parms := opts[2]
-			if binary.LittleEndian.Uint32(parms[20:]) == 1 { // TCA_EGRESS_REDIR；镜像不构成重定向
+			if binary.LittleEndian.Uint32(parms[8:]) == 4 && binary.LittleEndian.Uint32(parms[20:]) == 1 { // TCA_EGRESS_REDIR；镜像不构成重定向
 				f.redirect = int(int32(binary.LittleEndian.Uint32(parms[24:])))
 			}
 		case "police":
@@ -191,7 +197,8 @@ func (f *tcIngressFilter) parseOptions(data []byte) bool {
 		f.hash = a.u32(4) > 0 && a[rtnlTcaU32Sel] == nil
 		sel := a[rtnlTcaU32Sel]
 		f.selector = fixedU32Selector(sel)
-		f.matchAny = len(f.selector) == rtnlU32KeySize && binary.LittleEndian.Uint32(sel[rtnlU32SelHdrSize:]) == 0
+		f.matchAny = tcpath.U32Any(sel)
+		f.conditional = a[3] != nil || a[8] != nil || a[10] != nil || a.u32(11)&2 != 0
 		f.source = ingressSource(sel, f.protocol)
 		f.destination = u32ExactAddress(sel, f.protocol, false)
 		f.classID = a.u32(rtnlTcaU32ClassID)
@@ -200,6 +207,7 @@ func (f *tcIngressFilter) parseOptions(data []byte) bool {
 	case "matchall":
 		f.classID = a.u32(1)
 		f.matchAny = true
+		f.conditional = a.u32(3)&2 != 0
 		f.hasActions = a[act] != nil
 	case "fw":
 		f.markMask = a.u32(rtnlTcaFwMask)
@@ -216,8 +224,10 @@ func (f *tcIngressFilter) parseOptions(data []byte) bool {
 }
 
 func (f tcIngressFilter) summary(ifb int) string {
-	proto := "all"
+	proto := fmt.Sprintf("0x%04x", f.protocol)
 	switch f.protocol {
+	case rtnlEthPAll:
+		proto = "all"
 	case rtnlEthPIP:
 		proto = "ip"
 	case rtnlEthPIPv6:
@@ -227,8 +237,16 @@ func (f tcIngressFilter) summary(ifb int) string {
 	if f.hncBPF {
 		s += " hnc_clsact direct-action"
 	}
+	if f.kind == "u32" && f.matchAny {
+		s += " match 00000000/00000000 at 0"
+	}
+	if f.conditional || f.classID != 0 {
+		s += " conditional"
+	}
 	if f.redirect > 0 && f.redirect == ifb {
 		s += " action mirred (Egress Redirect to device ifb0)"
+	} else if f.redirect > 0 {
+		s += fmt.Sprintf(" action mirred (Egress Redirect to ifindex %d)", f.redirect)
 	}
 	if f.police {
 		s += fmt.Sprintf(" police rate %dkbit", f.rate/125)
@@ -278,7 +296,7 @@ func parseTCFilterChunk(b []byte, seq uint32, ifidx int, wantParent uint32, filt
 		info := binary.LittleEndian.Uint32(msg[32:])
 		root := parent == rtnlHtbRootMaj
 		a, ok := decodeTCFilterAttrs(msg[rtnlMsgHdrLen+rtnlTcMsgLen:], root)
-		if !ok || root && a[11] != nil && len(a[11]) != 4 {
+		if !ok || a[11] != nil && len(a[11]) != 4 {
 			return false, errors.New("tc filter: malformed attributes")
 		}
 		if a.u32(11) != 0 {

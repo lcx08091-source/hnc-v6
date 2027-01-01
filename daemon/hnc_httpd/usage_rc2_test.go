@@ -32,7 +32,9 @@ func TestUsageAddressRC2(t *testing.T) {
 				at := now.Add(time.Duration(minute) * time.Minute)
 				counters := ""
 				if rx >= 0 {
-					counters = fmt.Sprintf(`,"rx_bytes":%d,"tx_bytes":%d`, rx, tx)
+					// 换址前后保留一部分 IPv6 计数，最后一帧两栈均确实复位。
+					v6 := min(gib/2, rx)
+					counters = fmt.Sprintf(`,"rx_bytes":%d,"tx_bytes":%d,"stats_families":[%d,%d,%d,0]`, rx, tx, rx-v6, tx, v6)
 				}
 				writeFileT(t, path, fmt.Sprintf(`{"%s":{"ip":"%s","iface":"%s","last_seen":%d%s}}`, tMAC, ip, iface, at.Unix(), counters))
 				if err := os.Chtimes(path, at, at); err != nil {

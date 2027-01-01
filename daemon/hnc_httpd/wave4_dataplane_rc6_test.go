@@ -269,7 +269,7 @@ func TestWave4ExpressAndLeashFixes(t *testing.T) {
 	}
 
 	// (e) UpdateLeash: ReloadFromDisk 与恢复后的 conn_blocks.json 双向对齐 pausedSet
-	_ = os.WriteFile(connBlocksPath(dir), []byte(`{"items":[{"mac":"aa:bb:cc:dd:ee:06","kind":"domain","value":"windowsupdate.microsoft.com","label":"UpdateLeash 暂停更新","ts":1800000000}]}`), 0o600)
+	_ = os.WriteFile(connBlocksPath(dir), []byte(`{"items":[{"mac":"aa:bb:cc:dd:ee:06","kind":"domain","value":"windowsupdate.microsoft.com","owner":"update_leash","label":"UpdateLeash 暂停更新","ts":1800000000}]}`), 0o600)
 	leash.ReloadFromDisk()
 	leash.mu.Lock()
 	hasPaused6 := leash.pausedSet["aa:bb:cc:dd:ee:06|windowsupdate.microsoft.com"]

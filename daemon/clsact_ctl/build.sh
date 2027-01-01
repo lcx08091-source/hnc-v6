@@ -3,7 +3,7 @@
 #
 # 两件事:
 #   1. clang -target bpf 编 ../../src/dpid/bpf/hnc_clsact.bpf.c → ../../bin/hnc_clsact.o
-#      (形态对齐 daemon/hotspotd/build.sh 的 LSM guard BPF 编译; ubuntu CI 自带 clang)
+#      正式构建使用同一 NDK 下的 clang 和 llvm-strip。
 #   2. NDK 编 main.c → ../../bin/hnc_clsact_ctl (形态对齐 daemon/tc_netlink/build.sh)
 #
 # Usage:
@@ -29,10 +29,19 @@ case "$ARCH" in
     *)   OUTBIN="$BINDIR" ;;
 esac
 mkdir -p "$BINDIR"
+ANDROID_NDK="${ANDROID_NDK:-${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}}"
+HOST_TAG="$(uname -s | tr '[:upper:]' '[:lower:]')-$(uname -m)"
+TOOLCHAIN="$ANDROID_NDK/toolchains/llvm/prebuilt/$HOST_TAG"
 
 # ── 1. BPF object (little-endian bpfel + strict -std=c11 -Wall -Wextra -Wcast-align -Werror) ──
 if [ "${HNC_SKIP_BPF_BUILD:-0}" != "1" ]; then
-    BPFCC="${BPFCC:-clang}"
+    if [ -n "$ANDROID_NDK" ]; then
+        BPFCC="${BPFCC:-$TOOLCHAIN/bin/clang}"
+        BPF_STRIP="${BPF_STRIP:-$TOOLCHAIN/bin/llvm-strip}"
+    else
+        BPFCC="${BPFCC:-clang}"
+        BPF_STRIP="${BPF_STRIP:-llvm-strip}"
+    fi
     if ! command -v "$BPFCC" >/dev/null 2>&1; then
         if [ "$ARCH" = "host" ]; then
             echo "[build] WARN: $BPFCC not found on host, skip BPF object build"
@@ -41,23 +50,26 @@ if [ "${HNC_SKIP_BPF_BUILD:-0}" != "1" ]; then
             exit 1
         fi
     else
-        # llvm-strip -g 会保留 BTF 行号。以仓库为根固定相对路径，避免记录构建机目录。
+        # 在同一目录暂存。编译或剥离失败时保留原件，不能把新调试对象带进安装包。
         (
             case "$BPFCC" in /*) ;; */*) BPFCC="$PWD/$BPFCC" ;; esac
+            case "$BPF_STRIP" in /*) ;; */*) BPF_STRIP="$PWD/$BPF_STRIP" ;; esac
             cd ../..
-            "$BPFCC" -O2 -g -fdebug-compilation-dir=. -target bpfel -mcpu=v2 -std=c11 \
-                -Wall -Wextra -Wcast-align -Werror -D__TARGET_ARCH_arm64 \
-                -c src/dpid/bpf/hnc_clsact.bpf.c -o bin/hnc_clsact.o
-        )
-        if [ -f "$BINDIR/hnc_clsact.o" ]; then
-            llvm-strip -g "$BINDIR/hnc_clsact.o" 2>/dev/null \
-              || strip -g "$BINDIR/hnc_clsact.o" 2>/dev/null || true
-            chmod 644 "$BINDIR/hnc_clsact.o"
-            echo "[build] BPF object: $BINDIR/hnc_clsact.o"
-            if command -v file >/dev/null 2>&1; then
-                file "$BINDIR/hnc_clsact.o"
+            tmp=$(mktemp bin/.hnc_clsact.o.XXXXXX)
+            trap 'rm -f "$tmp"' EXIT
+            args=(-O2 -g -fdebug-compilation-dir=. -target bpfel -mcpu=v2 -std=c11
+                  -Wall -Wextra -Wcast-align -Werror -D__TARGET_ARCH_arm64)
+            echo "[build] BPF: $BPFCC ${args[*]}"
+            "$BPFCC" "${args[@]}" -c src/dpid/bpf/hnc_clsact.bpf.c -o "$tmp"
+            "$BPF_STRIP" -g "$tmp" || { echo "[build] ERROR: BPF strip failed: $BPF_STRIP" >&2; exit 1; }
+            test -s "$tmp"
+            if [ -n "${HNC_BPF_ARGS:-}" ]; then
+                printf '%s\n' "${args[@]}" > "$HNC_BPF_ARGS"
             fi
-        fi
+            chmod 644 "$tmp"
+            mv -f "$tmp" bin/hnc_clsact.o
+            echo "[build] BPF strip OK: $BPF_STRIP -g bin/hnc_clsact.o"
+        )
     fi
 fi
 
@@ -78,16 +90,11 @@ case "$ARCH" in
     *) echo "[build] ERROR: only arm64 / arm supported" >&2; exit 1 ;;
 esac
 
-if [ -z "${ANDROID_NDK:-}" ]; then
-    ANDROID_NDK="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}"
-fi
 if [ -z "${ANDROID_NDK:-}" ] || [ ! -d "$ANDROID_NDK" ]; then
     echo "[build] ERROR: set ANDROID_NDK" >&2
     exit 1
 fi
 
-HOST_TAG="$(uname -s | tr '[:upper:]' '[:lower:]')-$(uname -m)"
-TOOLCHAIN="$ANDROID_NDK/toolchains/llvm/prebuilt/$HOST_TAG"
 CC="$TOOLCHAIN/bin/${TARGET}${API}-clang"
 STRIP="$TOOLCHAIN/bin/llvm-strip"
 
@@ -102,9 +109,7 @@ mkdir -p "$OUTBIN"
 # shellcheck disable=SC2086
 $CC $CFLAGS -DHNC_VERSION="\"${HNC_VER}\"" -o "$OUTBIN/hnc_clsact_ctl" main.c $LDFLAGS
 
-if [ -x "$STRIP" ]; then
-    $STRIP "$OUTBIN/hnc_clsact_ctl"
-fi
+"$STRIP" "$OUTBIN/hnc_clsact_ctl"
 chmod 755 "$OUTBIN/hnc_clsact_ctl"
 ls -lh "$OUTBIN/hnc_clsact_ctl"
 echo "[build] OK: $OUTBIN/hnc_clsact_ctl"

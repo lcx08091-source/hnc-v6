@@ -174,7 +174,7 @@ func TestLeashConfigDisabledRetainsFailedCleanup(t *testing.T) {
 	}
 	e.flowsHook = func() []UpdateFlowInput { t.Fatal("disabled sampler queried conntrack"); return nil }
 	for _, offset := range []time.Duration{time.Minute, 2 * time.Minute} {
-		e.ObserveFlows(now.Add(offset), e.sampleLiveFlows())
+		e.observeSample(now.Add(offset), e.sampleLiveFlows())
 	}
 	marker, _ = os.ReadFile(path)
 	if n != 2 || e.summary()["dataplane_status"] != "idle" || !strings.Contains(string(marker), `"pending_cleanup": false`) {

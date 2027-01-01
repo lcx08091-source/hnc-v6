@@ -36,7 +36,12 @@ func hnc03Env(t *testing.T, caps string) (dir, scriptLog string) {
 		}
 	}
 	scriptLog = filepath.Join(dir, "run", "apply_calls.log")
-	installLimitScriptFixture(t, dir)
+	ifb := 0
+	if caps == "" {
+		// 未探测能力时，实际可用的 IFB 仍须走完整上行。
+		ifb = 6
+	}
+	installLimitScriptFixture(t, dir, 5, ifb)
 	if err := os.WriteFile(filepath.Join(dir, "data", "devices.json"), []byte("{\""+hnc03MAC+"\":{\"ip\":\"192.168.43.55\",\"online\":true}}"), 0600); err != nil {
 		t.Fatal(err)
 	}

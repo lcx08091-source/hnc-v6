@@ -40,7 +40,9 @@ func runReplayFile(path string) (string, error) {
 	if err := replayPcap(rd, json.NewEncoder(bw)); err != nil {
 		return "", err
 	}
-	bw.Flush()
+	if err := bw.Flush(); err != nil {
+		return "", err
+	}
 	return sb.String(), nil
 }
 

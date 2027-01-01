@@ -1,6 +1,8 @@
 #!/system/bin/sh
 # test/unit/test_stats.sh — stats_sample.sh + stats_rollup.sh 单元测试
 
+# 每个用例立即清理目录，异步日志打包会和清理并发。日志轮换由 ./test/unit/test_stats_storage620.sh 单独覆盖。
+export BACKUP_RETAIN_DAYS=0
 SAMPLE="$HNC_REPO_ROOT/bin/stats_sample.sh"
 ROLLUP="$HNC_REPO_ROOT/bin/stats_rollup.sh"
 

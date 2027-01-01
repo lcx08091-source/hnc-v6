@@ -141,9 +141,9 @@ var distillBrowserWebViewPkgs = map[string]bool{
 	"mark.via":                     true,
 }
 
-// distillBuiltinConduitPkgs VPN / 代理导管包(与 dpid builtinFlywheelExcludePkgs 对齐):
-// 导管会代发全机所有 App 的连接, 绝不能参与指纹归属。
-var distillBuiltinConduitPkgs = map[string]bool{
+// builtinVPNConduitPkgs 与 dpid 的 builtinFlywheelExcludePkgs 对齐。
+// VPN 和代理会代发其他应用的流量，守护页汇总时去重，指纹蒸馏时排除。
+var builtinVPNConduitPkgs = map[string]bool{
 	"com.follow.clash":                     true,
 	"com.github.kr328.clash":               true,
 	"com.github.metacubex.clash.meta":      true,
@@ -571,8 +571,8 @@ type resolvedPkgApp struct {
 }
 
 func buildConduitPkgSet(hncDir string) map[string]bool {
-	out := make(map[string]bool, len(distillBuiltinConduitPkgs)+8)
-	for k := range distillBuiltinConduitPkgs {
+	out := make(map[string]bool, len(builtinVPNConduitPkgs)+8)
+	for k := range builtinVPNConduitPkgs {
 		out[k] = true
 	}
 	for _, p := range loadFlywheelExcludeUser(hncDir) {

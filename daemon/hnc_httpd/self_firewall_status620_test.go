@@ -75,7 +75,7 @@ func firewallFixture620(t *testing.T) (*selfFirewallEngine, *int) {
 		iptExec: func(_ bool, args ...string) (string, error) {
 			calls++
 			if strings.Contains(strings.Join(args, " "), "-D OUTPUT") {
-				return "", errors.New("deleted")
+				return "Bad rule (does a matching rule exist in that chain?).", errors.New("exit status 1")
 			}
 			return "", nil
 		},
@@ -172,6 +172,11 @@ func TestSelfFirewallStatus620SaveFailure(t *testing.T) {
 		t.Run(action, func(t *testing.T) {
 			e, calls := firewallFixture620(t)
 			before := e.snapshotPayload()
+			// 旧版配置首次成功恢复已补齐成员，用故障注入前的真实文件校验整份内容。
+			beforeDisk, readErr := os.ReadFile(e.persistPath())
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
 			tmp := fmt.Sprintf("%s.tmp.%d.%d", e.persistPath(), os.Getpid(), selfFirewallWriteSeq.Load()+1)
 			if err := os.Mkdir(tmp, 0700); err != nil {
 				t.Fatal(err)
@@ -199,7 +204,7 @@ func TestSelfFirewallStatus620SaveFailure(t *testing.T) {
 			if got := e.snapshotPayload(); fmt.Sprint(before) != fmt.Sprint(got) || *calls != 0 {
 				t.Errorf("落盘失败却改动了内存或下发 %v", got)
 			}
-			if b, err := os.ReadFile(e.persistPath()); err != nil || string(b) != firewallSeed620 {
+			if b, err := os.ReadFile(e.persistPath()); err != nil || string(b) != string(beforeDisk) {
 				t.Fatalf("落盘失败污染原文件 %v", err)
 			}
 		})

@@ -97,7 +97,7 @@ func TestLimitNotify620ManualBaseline(t *testing.T) {
 				t.Fatal("不能改变部分失败回执", ret)
 			}
 			f.newCtl()
-			f.c.tick(at(29, 7, 5))
+			f.tickAt(at(29, 7, 5))
 			if f.rules[tMAC] != want {
 				t.Fatalf("重启且临时规则到期后 %+v，期望 %+v", f.rules[tMAC], want)
 			}

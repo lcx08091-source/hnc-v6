@@ -87,16 +87,19 @@ func (e *updateLeashEngine) bypassedLeashEndpoints() map[leashDeviceEndpoint]boo
 	return bypassed
 }
 
-func (e *updateLeashEngine) leashCandidates(want []UpdateLeashSession) ([]UpdateLeashSession, map[string]bool, string) {
-	ready := make(map[string]bool, len(want))
-	var endpoints []UpdateLeashSession
-	var live map[string][]string
-	if len(want) > 0 && e.mangleApplyFn == nil {
-		live = e.srv.deviceIPsByMAC()
-		if live == nil {
-			live = map[string][]string{}
+func (s *UpdateLeashSession) ownsAllEndpoints(live map[string][]string) bool {
+	for _, raw := range s.endpoints {
+		pair, valid := canonicalLeashEndpoint(raw)
+		if !valid || live != nil && !slices.Contains(live[s.MAC], pair.src) {
+			return false
 		}
 	}
+	return len(s.endpoints) > 0
+}
+
+func (e *updateLeashEngine) leashCandidates(want []UpdateLeashSession, live map[string][]string) ([]UpdateLeashSession, map[string]bool, string) {
+	ready := make(map[string]bool, len(want))
+	var endpoints []UpdateLeashSession
 	blocked := map[string]string{}
 	bypassed := e.bypassedLeashEndpoints()
 	ambiguous := 0
@@ -185,7 +188,7 @@ func (e *updateLeashEngine) applyLeashMarks(v4, v6 string, active bool) error {
 	return errors.Join(err4, err6)
 }
 
-func (e *updateLeashEngine) syncLeashTargets(now time.Time, want []UpdateLeashSession, kbps int, wasActive, reload, off bool) (map[string]bool, string) {
+func (e *updateLeashEngine) syncLeashTargets(now time.Time, want []UpdateLeashSession, kbps int, wasActive, reload, off bool, live map[string][]string) (map[string]bool, string) {
 	r := &e.dp
 	if e.srv == nil || e.srv.hncDir == "" {
 		return nil, "缺少 HNC 工作目录"
@@ -205,7 +208,7 @@ func (e *updateLeashEngine) syncLeashTargets(now time.Time, want []UpdateLeashSe
 	if e.srv.simActive() && e.applyDataplaneFn == nil && e.mangleApplyFn == nil {
 		return nil, "模拟环境未执行真实限速"
 	}
-	targets, verified, reason := e.leashCandidates(want)
+	targets, verified, reason := e.leashCandidates(want, live)
 	v4, v6 := BuildUpdateLeashManglePayloads(targets, nil)
 	gen := currentLeashGeneration(dir)
 	active := len(targets) > 0
@@ -288,6 +291,7 @@ func (e *updateLeashEngine) leashSnapshot(off, summary bool) map[string]any {
 	e.mu.Lock()
 	cfg, status, detail, configErr := e.cfg, e.dpStatus, e.dpError, e.configError
 	sessions := e.sortedSessionsLocked()
+	sampleError, pauseError := e.sampleError, e.pauseError
 	cnt := e.leashedCount.Load()
 	e.mu.Unlock()
 	if status == "" {
@@ -303,12 +307,22 @@ func (e *updateLeashEngine) leashSnapshot(off, summary bool) map[string]any {
 	for i := range sessions {
 		if off {
 			sessions[i].AppliedKbps = 0
+			sessions[i].AppliedVerified = false
+			sessions[i].OwnerVerified = false
+			sessions[i].RateAvailable = false
 		}
 		if sessions[i].AppliedKbps > 0 && sessions[i].State == leashStateLeashed {
 			applied++
 		}
 	}
 	out := map[string]any{"enabled": cfg.Enabled, "grace_mb": cfg.GraceMB, "leash_kbps": cfg.LeashKbps, "leashed_count": cnt, "sessions": sessions, "applied_count": applied, "unapplied_count": max(0, int(cnt)-applied), "dataplane_status": status}
+	out["pause_available"] = pauseError == ""
+	if pauseError != "" {
+		out["pause_error"] = pauseError
+	}
+	if sampleError != "" {
+		out["sample_error"] = sampleError
+	}
 	out["config_available"] = configErr == ""
 	if configErr != "" {
 		out["config_error"] = configErr

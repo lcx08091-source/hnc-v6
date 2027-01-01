@@ -6,6 +6,24 @@ var ORDER = ['devices', 'apps', 'vector', 'stats', 'settings'];
 var vectorPlaceholder = document.querySelector('script[data-hnc-src^="js/vector_v6.js?"]');
 var vectorLoad = null, vectorAttempts = 0, vectorError = '', vectorReady = !vectorPlaceholder, vectorWarmT = 0;
 var refreshVectorSettings;
+// 设备页先于护航脚本可用。只兑现仍停留在同一设备入口的最后一次点击。
+var pendingScalpel = 0;
+function requestScalpel(entry) {
+  var request = ++pendingScalpel, view = S.cleanupView, session = S.dpiSession;
+  var mac = entry.getAttribute('data-mac'), ip = entry.getAttribute('data-ip') || '';
+  toast('正在加载连接管理…');
+  ensureVectorScript().then(function () {
+    if (request !== pendingScalpel || view !== S.cleanupView || session !== S.dpiSession ||
+        !entry.isConnected || !entry.getClientRects().length || !backgroundReadsAllowed()) return;
+    if (!vectorReady) { toast(vectorError || '连接管理加载失败，请重试', 'err'); return; }
+    var device = devBy(mac);
+    if (!device || S.devicesStale || !device.online || (device.ip || '') !== ip || entry.getAttribute('data-mac') !== mac) {
+      toast('设备状态已变化，请刷新后重试', 'warn');
+      return;
+    }
+    window.HNCVectorV6.openScalpelDrawer(mac, ip, device.name || '', entry.getAttribute('data-scope') || '');
+  });
+}
 function warmVector() {
   if (!vectorPlaceholder || vectorReady || vectorLoad || vectorWarmT || vectorError || S.page === 'vector') return;
   vectorWarmT = setTimeout(function () {
@@ -146,7 +164,14 @@ function onEnter(name) {
     scheduleWpSceneSync();
   };
   if (name === 'devices') { paintHero(true); loadOnlineHours(); loadUsage(); if (typeof v6RefreshSummarySilent === 'function') v6RefreshSummarySilent(); syncOpticsPage(); }
-  if (name === 'apps') loadApps().then(function () { if (active()) { renderApps(false); syncOpticsPage(); } });
+  if (name === 'apps') loadApps().then(function () {
+    if (!active()) return;
+    renderApps(false);
+    syncOpticsPage();
+    var tile = S.hostTileFocus >= 0 && $$('.ahero [data-apps-host-jump]')[S.hostTileFocus];
+    S.hostTileFocus = -1;
+    if (tile && (document.activeElement === document.body || tabsEl.contains(document.activeElement))) tile.focus({ preventScroll: true });
+  });
   if (name === 'vector') {
     if (typeof onEnterVectorPage === 'function') onEnterVectorPage();
     syncOpticsPage();
@@ -165,6 +190,14 @@ function onEnter(name) {
 }
 var enterT = 0, statsEntryPending = false;
 // 跨页由 go 在过渡后按最终子页读取。同页跳转不会再触发 go 的进入回调。
+function clearSyncedFPWarnings(distill) {
+  if (distill.tone !== 'ok') return;
+  S.fpWarning = '';
+  if (S.rpackRep && S.rpackRep.warning) {
+    if (S.rpackRep.added) delete S.rpackRep.warning;
+    else S.rpackRep = null;
+  }
+}
 function goDpiStudio() {
   var here = S.page === 'stats';
   S.aseg = 'dpi';
@@ -214,6 +247,7 @@ function go(name) {
     last.style.containIntrinsicBlockSize = Math.ceil(last.offsetHeight) + 'px';
   }
   S.pendingEntry = '';
+  if (name !== 'apps' && name !== 'vector') S.hostTileFocus = -1;
   S.page = name; closeDD();
   if (typeof v6SyncHostPollTimer === 'function') v6SyncHostPollTimer();
   if (typeof syncFocusSearch === 'function') syncFocusSearch();
@@ -2173,6 +2207,10 @@ function runBatch(act) {
 document.addEventListener('click', function (e) {
   var t = evEl(e), q;
   if (!t || !t.closest) return;
+  if (!vectorReady && !window.HNCVectorV6 && (q = t.closest('[data-v6-act="open-scalpel"][data-mac]'))) {
+    requestScalpel(q);
+    return;
+  }
   if (!t.closest('.dd')) closeDD();
   if (t.closest('[data-focus-command],.focus-action-list') && handleFocusCommand(t)) return;
   if ((q = t.closest('.seg button'))) {
@@ -2180,8 +2218,8 @@ document.addEventListener('click', function (e) {
     if (q.classList.contains('on') && k !== 'delay-pre') return;
     if (sg.classList.contains('pending')) return;   // 上一次切换还在提交
     // 设备下行校准按提交后的配置回读选中，失败时不能先点亮新值。
-    if (k === 'qos-mode' || k === 'qos-scale') { setQos(k === 'qos-mode' ? 'mode' : 'scale', v, q); return; }
-    if (k === 'aqm-mode') { setLeafAqm(v, q); return; }
+    if (k === 'qos-mode' || k === 'qos-scale') { window.HNCSettingsPanel.setQos(k === 'qos-mode' ? 'mode' : 'scale', v, q); return; }
+    if (k === 'aqm-mode') { window.HNCSettingsPanel.setLeafAqm(v, q); return; }
     if (k === 'pu-ns') { puSave(q, null, v); return; }
     var sgd = ctxDev(q).d; if (sgd && S.busy[sgd.mac] && k !== 'delay-pre' && k !== 'q-act') { toast('这台设备还有操作在进行', 'warn'); return; }
     $$('button', sg).forEach(function (b) { b.classList.toggle('on', b === q); });
@@ -2218,23 +2256,8 @@ document.addEventListener('click', function (e) {
       }
     }
     else if (k === 'studio-mode') {
-      var prevStudioMode = typeof studioCurMode === 'function' ? studioCurMode() : 'off';
       busyWhile(sg, api.action('self_studio_start', { mode: v, auto_stop_min: '15' }, { timeout: 22000, maxTime: 20 })).then(function (r) {
-        var feedback = studioWriteFeedback(r, v);
-        if (prevStudioMode && prevStudioMode !== v) {
-          undoToast(feedback.text, function () {
-            return api.action('self_studio_start', { mode: prevStudioMode, auto_stop_min: '15' }, { timeout: 22000, maxTime: 20 }).then(function (r2) {
-              var undo = studioWriteFeedback(r2, prevStudioMode);
-              toast('已撤销 · ' + undo.text, undo.tone);
-              return loadApps();
-            }).then(function () {
-              if (reportsReady && S.page === 'apps') renderApps(false);
-              if (reportsReady && S.page === 'stats' && S.aseg === 'dpi') paintDpi();
-            });
-          }, { kind: feedback.tone });
-        } else {
-          toast(feedback.text, feedback.tone);
-        }
+        presentStudioChange(r, studioWriteFeedback(r, v));
         return loadApps();
       }).then(function () { if (reportsReady && S.page === 'apps') renderApps(false); if (reportsReady && S.page === 'stats' && S.aseg === 'dpi') paintDpi(); }).catch(function (e2) { toast(errText(e2), 'err'); if (reportsReady && S.page === 'apps') renderApps(false); if (reportsReady && S.page === 'stats' && S.aseg === 'dpi') paintDpi(); });
     }
@@ -2290,7 +2313,7 @@ document.addEventListener('click', function (e) {
       if (window.HNCOptics) HNCOptics.rebind(true);
       return;
     }
-    if (q.hasAttribute('data-set')) { setToggleCfg(q.getAttribute('data-set'), q); return; }
+    if (q.hasAttribute('data-set')) { window.HNCSettingsPanel.setToggleCfg(q.getAttribute('data-set'), q); return; }
     if (q.hasAttribute('data-selftog')) { selfToggle(q, q.getAttribute('data-selftog')); return; }
     if (q.getAttribute('data-local') === 'rmac-auto') {
       var wasAuto = q.getAttribute('data-rmac-base') === 'true';
@@ -2401,7 +2424,12 @@ document.addEventListener('click', function (e) {
     }).then(function () { if (S.page === 'settings') renderSettings(false); if (reportsReady && S.page === 'apps') renderApps(false); }).catch(function (e2) { toast(errText(e2), 'err'); });
     return;
   }
-  if ((q = t.closest('[data-fpdel]'))) { var fid = q.getAttribute('data-fpdel'), fall = fid === '__all'; confirmSheet(fall ? '撤销全部识别纠正？' : '撤销这条识别纠正？', '之后这类连接重新按规则库和自动学习来识别。', '撤销').then(function (ok) { if (ok) busyWhile(q, api.action('dpi_correct_del', fall ? { all: 'true' } : { id: fid })).then(function () { toast('已撤销'); return loadFP(); }).catch(function (e2) { toast(errText(e2), 'err'); }); }); return; }
+  if ((q = t.closest('[data-fpdel]'))) { var fid = q.getAttribute('data-fpdel'), fall = fid === '__all'; confirmSheet(fall ? '撤销全部识别纠正？' : '撤销这条识别纠正？', '之后这类连接重新按规则库和自动学习来识别。', '撤销').then(function (ok) { if (ok) busyWhile(q, api.action('dpi_correct_del', fall ? { all: 'true' } : { id: fid })).then(function (r) {
+    S.fpWarning = r.status === 'partial' ? r.detail : '';
+    if (S.fpWarning) toast(S.fpWarning, 'warn');
+    else toast('已撤销');
+    return loadFP();
+  }).catch(function (e2) { toast(errText(e2), 'err'); }); }); return; }
   if ((q = t.closest('[data-revoke]'))) { var tid = q.getAttribute('data-revoke'); confirmSheet('撤销「' + q.getAttribute('data-label') + '」的授权？', '这台设备需要重新配对才能远程访问。', '撤销').then(function (ok) { if (ok) api.action('pair_revoke', { token: tid }).then(function () { toast('已撤销'); loadTokens(); }).catch(function (e2) { toast(errText(e2), 'err'); }); }); return; }
   if ((q = t.closest('[data-pu-pre]'))) { var sl = q.getAttribute('data-slot'), gv = q.getAttribute('data-pu-pre'), inpEl = $('#pu-in-plan-' + sl); if (inpEl) { if (typeof markDirtyInput === 'function') markDirtyInput(inpEl); inpEl.value = gv === '0' ? '0' : gv; } $$('[data-pu-pre][data-slot="' + sl + '"]').forEach(function (b) { b.classList.toggle('on', b === q); }); return; }
   var a = t.closest('[data-act]'); if (!a || a.disabled) return;
@@ -2515,41 +2543,45 @@ document.addEventListener('click', function (e) {
     case 'rename': if (!d || !box) break; renameSheet(d.mac, d.manual || d.name !== d.mac ? d.name : ''); break;
     case 'copy-mac': if (!d || !box) break; copyText(d.mac).then(function (ok) { toast(ok ? '已复制 ' + d.mac : '复制失败', ok ? 'ok' : 'err'); }); break;
     case 'trend': if (!d || !box) break; busyWhile(a, loadTrend(d, box)); break;
+    case 'applim-reload':
+      if (d) { clearDirtyInputs(a.closest('[data-app]')); refreshCard(d.mac); }
+      break;
     case 'applim-save': case 'applim-clear':
       if (!d || !box) break;
       var row2 = a.closest('[data-app]'); if (!row2) break;
       (function () {
-        var app = row2.getAttribute('data-app'), lim = act === 'applim-clear' ? 0 : mbsToMbps(fieldNumber($('input', row2)));
+        var app = row2.getAttribute('data-app'), input = $('input', row2);
+        var current = appLimitRate(d.mac, app), edited = input.hasAttribute('data-dirty');
+        if (Number(input.dataset.limitMbps) !== current) {
+          refreshCard(d.mac);
+          toast('该应用限速已变化，请核对最新配置', 'warn');
+          return;
+        }
+        if (act === 'applim-save' && !edited && input.value === input.defaultValue) {
+          toast(S.appLimitsStale ? '应用限速尚未读到，请刷新核对' : '应用限速没有变化', 'warn');
+          return;
+        }
+        var lim = act === 'applim-clear' ? 0 : mbsToMbps(fieldNumber(input));
         var issue = rateIssue(lim, 0, 'app') || (lim > 0 && queueConflict(d, 'app'));
         if (issue) { toast(issue, 'err'); return; }
-        var aMac = d.mac, appAck = acknowledgeInputs(row2);
-        var prevIt = (S.appLimits || []).filter(function (x) { return String(x.mac || '').toLowerCase() === aMac && x.app_id === app; })[0];
-        var prevAppLim = prevIt ? num(prevIt.down_mbps) : 0;
-        var catItem = (typeof APP_CATALOG !== 'undefined' && APP_CATALOG && APP_CATALOG[app]);
-        var nm = (catItem && catItem.name) || app;
-        // 应用限速表先刷新再重绘卡片: 此前卡片先按旧表画一遍, 再按新表画一遍(两次整卡重绘, 保存的值闪回旧值)
-        devAct(aMac, function () {
-          return (lim > 0 ? api.action('app_limit_set', { mac: aMac, app_id: app, down_mbps: trim0(lim.toFixed(3)) }) : api.action('app_limit_clear', { mac: aMac, app_id: app })).then(function (r) {
-            if (r.status !== 'partial') appAck({ complete: true });
-            return loadAppLimits().then(function () { return r; });
-          });
-        }, lim > 0 ? '已保存 ' + nm + ' 限速配置，待下发' : '已删除 ' + nm + ' 限速配置，待同步', a, (lim !== prevAppLim) ? {
-          undo: function () {
-            return devAct(aMac, function () {
-              return (prevAppLim > 0
-                ? api.action('app_limit_set', { mac: aMac, app_id: app, down_mbps: trim0(prevAppLim.toFixed(3)) })
-                : api.action('app_limit_clear', { mac: aMac, app_id: app })
-              ).then(function (r) {
-                return loadAppLimits().then(function () { return r; });
-              });
-            }, prevAppLim > 0 ? '已恢复 ' + nm + ' 原限速配置，待下发' : '已撤销 ' + nm + ' 限速配置，待同步');
-          }
-        } : null);
+        saveAppLimit(d.mac, app, lim, a, row2);
       })();
       break;
     case 'refresh':
-      busyWhile(a, api.action('refresh', {}, { timeout: 15000, maxTime: 13 }).then(function () {
-        return globalRefresh(function () { return '已刷新 · ' + S.devices.filter(function (x) { return x.online; }).length + ' 台在线'; });
+      busyWhile(a, api.action('refresh', {}, { timeout: 15000, maxTime: 13 }).catch(function (e) {
+        if (e.body && e.body.steps && e.body.steps.scan) return e.body;
+        throw e;
+      }).then(function (r) {
+        var steps = r.steps || {};
+        if (r.ok === true && r.status === 'verified' && steps.scan === 'verified') {
+          return globalRefresh(function () { return '已刷新 · ' + S.devices.filter(function (x) { return x.online; }).length + ' 台在线'; });
+        }
+        var observed = Number.isFinite(r.observed_at) && r.observed_at > 0 ? ' · 原名单最近观测 ' + ago(r.observed_at) : '';
+        if (steps.scan === 'failed' || r.status === 'failed') return globalRefresh('设备扫描请求失败，请重试' + observed, 'err');
+        var msg = steps.scan === 'pending' ? '等待设备扫描回执' : '设备扫描未确认';
+        if (steps.fallback === 'verified') msg = '已读取备用邻居表，' + msg;
+        else if (steps.fallback === 'failed') msg = '备用邻居表读取失败，' + msg;
+        return globalRefresh(msg + observed, 'warn');
       })).catch(function (e2) { toast('刷新失败 · ' + errText(e2), 'err'); });
       break;
     case 'clear-all':
@@ -2578,6 +2610,14 @@ document.addEventListener('click', function (e) {
         if (expanded.length === 1) tg = expanded;
       }
       tplSheet(tg, true); break;
+    case 'quota-reload':
+      if (!d || !box || S.busy[d.mac]) break;
+      var qGroup = a.closest('[data-foldkey]');
+      if (!qGroup || S.devicesStale || S.rulesStale || !d.quotaRevision) { toast('请先刷新设备和配额', 'warn'); break; }
+      if (qGroup.contains(document.activeElement)) document.activeElement.blur();
+      clearDirtyInputs(qGroup);
+      placeSegs(morphOuter(qGroup, quotaFold(d, false, true)));
+      break;
     case 'quota-save':
       if (!d || !box) break;
       var qd = readNum(box, 'q-daily'), qm = readNum(box, 'q-month'), qt = mbsToMbps(readNum(box, 'q-thr')), qu = mbsToMbps(readNum(box, 'q-thr-up')), qab = $('[data-seg="q-act"] button.on', box), qa = qab ? qab.getAttribute('data-v') : 'throttle';
@@ -2589,19 +2629,19 @@ document.addEventListener('click', function (e) {
       var qi = rateIssue(qt, qu, 'policy');
       if (qi) { toast(qi, 'err'); break; }
       var qScopeS = a.closest('[data-foldkey]') || box;
-      var qAck = acknowledgeInputs(qScopeS);
+      var qAck = acknowledgeInputs(qScopeS), qRevision = quotaFormRevision(qScopeS, d);
       devAct(d.mac, function () {
         var qp = { mac: d.mac, daily_gb: String(qd), monthly_gb: String(qm), action: qa };
         if (qt > 0) qp.throttle_mbps = trim0(qt.toFixed(3));
         if (qu > 0) qp.throttle_up_mbps = trim0(qu.toFixed(3));
-        return api.action('quota_set', qp).then(function (res) {
+        return api.action('quota_set', policyParams(qp, qRevision)).then(function (res) {
           if (res.status !== 'partial') qAck({ complete: true });
           return res;
         });
       }, '已保存 ' + d.name + ' 的流量配额', a); break;
-    case 'quota-clear': if (!d || !box) break; (function () { var qScopeC = a.closest('[data-foldkey]') || box; devAct(d.mac, function () { return api.action('quota_clear', { mac: d.mac }).then(function (res) { if (typeof clearDirtyInputs === 'function') clearDirtyInputs(qScopeC); return res; }); }, '已删除流量配额', a); })(); break;
+    case 'quota-clear': if (!d || !box) break; (function () { var qScopeC = a.closest('[data-foldkey]') || box; devAct(d.mac, function () { return api.action('quota_clear', policyParams({ mac: d.mac }, quotaFormRevision(qScopeC, d))).then(function (res) { if (typeof clearDirtyInputs === 'function') clearDirtyInputs(qScopeC); return res; }); }, '已删除流量配额', a); })(); break;
     case 'sched-edit': if (!d || !box) break; schedSheet(d); break;
-    case 'sched-clear': if (!d || !box) break; confirmSheet('清除分时段？', '删除 ' + esc(d.name) + ' 的全部时段，恢复手动限速。', '清除').then(function (ok) { if (ok) devAct(d.mac, function () { return api.action('schedule_clear', { mac: d.mac }); }, '已删除时段配置'); }); break;
+    case 'sched-clear': if (!d || !box) break; confirmSheet('清除分时段？', '删除 ' + esc(d.name) + ' 的全部时段，恢复手动限速。', '清除').then(function (ok) { if (ok) devAct(d.mac, function () { return api.action('schedule_clear', policyParams({ mac: d.mac }, d.scheduleRevision)); }, '已删除时段配置'); }); break;
     case 'pu-reload': busyWhile(a, refreshPU(true)); break;
     case 'pu-save': puSave(a); break;
     case 'sim-off': simSet(false).catch(function (e2) { toast(errText(e2), 'err'); }); break;
@@ -2627,19 +2667,22 @@ document.addEventListener('click', function (e) {
     case 'rules-export': case 'rules-import': case 'rules-reset': case 'rules-update': rulesAct(act); break;
     // 设置页
     case 'log-refresh': S.logFile = $('#log-file').value; loadLog(); break;
-    case 'log-copy': copyText(S.logText || '').then(function (ok) { toast(ok ? '日志已复制' : '复制失败', ok ? 'ok' : 'err'); }); break;
-    case 'hs-save': busyWhile(a, hsSave()); break;
-    case 'hs-start': busyWhile(a, hsStart()); break;
-    case 'hs-stop': confirmSheet('关闭热点？', '已连接的设备会立即断开。', '关闭').then(function (ok) { if (ok) busyWhile(a, hsStart(true)); }); break;
-    case 'iface-save': busyWhile(a, hsSaveIface()); break;
+    case 'log-copy':
+      if (!S.logText) { toast('当前没有可复制的日志', 'warn'); break; }
+      copyText(S.logText).then(function (ok) { toast(ok ? '日志已复制' : '复制失败', ok ? 'ok' : 'err'); });
+      break;
+    case 'hs-save': busyWhile(a, window.HNCSettingsPanel.hsSave()); break;
+    case 'hs-start': busyWhile(a, window.HNCSettingsPanel.hsStart()); break;
+    case 'hs-stop': confirmSheet('关闭热点？', '已连接的设备会立即断开。', '关闭').then(function (ok) { if (ok) busyWhile(a, window.HNCSettingsPanel.hsStart(true)); }); break;
+    case 'iface-save': busyWhile(a, window.HNCSettingsPanel.hsSaveIface()); break;
     case 'settings-vector-retry': ensureVectorScript(); break;
-    case 'cfg-retry': retrySettingsRead(a, false); break;
-    case 'alert-retry': retrySettingsRead(a, true); break;
+    case 'cfg-retry': window.HNCSettingsActions.retrySettingsRead(a, false); break;
+    case 'alert-retry': window.HNCSettingsActions.retrySettingsRead(a, true); break;
     case 'ud-save':
       var udSw = $('[data-set="ud"]'), udOn = udSw ? udSw.getAttribute('aria-checked') === 'true' : !(S.alertCfg && S.alertCfg.unknown_device && S.alertCfg.unknown_device.enabled === false);
-      saveAlertSetting(a, 'ud', udOn); break;
-    case 'aq-save': saveAlertSetting(a, 'aq', true); break;
-    case 'ar-save': applyBandwidth(a, true, true); break;
+      window.HNCSettingsPanel.saveAlertSetting(a, 'ud', udOn); break;
+    case 'aq-save': window.HNCSettingsPanel.saveAlertSetting(a, 'aq', true); break;
+    case 'ar-save': window.HNCSettingsPanel.applyBandwidth(a, true, true); break;
     case 'pu-sim-edit':
       var targetSlot = Math.round(num(a.getAttribute('data-slot'), 0));
       S.puEditSlot = (S.puEditSlot === targetSlot) ? 0 : targetSlot;
@@ -2649,11 +2692,11 @@ document.addEventListener('click', function (e) {
       S.appsSub = 'rules'; closeSheet(); go('apps'); RENDER.apps(false); break;
     case 'go-dpi-studio':
       closeSheet(); goDpiStudio(); break;
-    case 'rmac-save': saveRMACChange(a); break;
-    case 'aa-save': saveAlertSetting(a, 'aa', true); break;
-    case 'gs-apply': gsApply(a); break;
-    case 'sched-save': busyWhile(a, hsSaveSchedule()); break;
-    case 'ttl-save': busyWhile(a, saveStaleTTL()); break;
+    case 'rmac-save': window.HNCSettingsPanel.saveRMACChange(a); break;
+    case 'aa-save': window.HNCSettingsPanel.saveAlertSetting(a, 'aa', true); break;
+    case 'gs-apply': window.HNCSettingsPanel.gsApply(a); break;
+    case 'sched-save': busyWhile(a, window.HNCSettingsPanel.hsSaveSchedule()); break;
+    case 'ttl-save': busyWhile(a, window.HNCSettingsPanel.saveStaleTTL()); break;
     case 'fw-add': var fwScope = a.closest('.set-body, .fold-in, .rows') || document, fwEl = $('input[data-fw-inp], #fw-pkg', fwScope), pkg = (fwEl ? fwEl.value : '').trim(); if (!/^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$/.test(pkg)) { toast('包名格式不对', 'err'); break; }
       busyWhile(a, api.action('flywheel_exclude_set', { op: 'add', pkg: pkg })).then(function () {
         if (fwEl) fwEl.value = '';
@@ -2670,7 +2713,7 @@ document.addEventListener('click', function (e) {
       }).then(function () { if (S.page === 'settings') renderSettings(false); if (reportsReady && S.page === 'apps') renderApps(false); }).catch(function (e2) { toast(errText(e2), 'err'); }); break;
     case 'mm-retry': busyWhile(a, loadMacMerge()).then(function () { if (S.page === 'settings') renderSettings(false); }); break;
     case 'encdns-retry': busyWhile(a, loadEncdns()).then(function () { if (S.page === 'settings') renderSettings(false); }); break;
-    case 'webacc-save': saveWebUIAccess(a); break;
+    case 'webacc-save': window.HNCSettingsPanel.saveWebUIAccess(a); break;
     case 'url-copy': copyText(remoteUrl()).then(function (ok) { toast(ok ? '已复制访问地址' : '复制失败', ok ? 'ok' : 'err'); }); break;
     case 'url-share': if (navigator.share) navigator.share({ title: 'HNC', url: remoteUrl() }).catch(function () {}); else copyText(remoteUrl()).then(function () { toast('已复制访问地址'); }); break;
     case 'pair-new': busyWhile(a, pairNew()); break;
@@ -2696,6 +2739,7 @@ document.addEventListener('click', function (e) {
         var feedback = studioWriteFeedback(r, 'stop');
         return api.action('self_studio_distill', {}, { timeout: 25000, maxTime: 22 }).then(function (r2) {
           var distill = studioDistillFeedback(r2);
+          clearSyncedFPWarnings(distill);
           toast(feedback.text + ' · ' + distill.text, feedback.ok ? distill.tone : 'warn');
         }, function (e) { toast(feedback.text + ' · 蒸馏失败 · ' + errText(e), 'warn'); });
       })).then(loadApps).then(function () { if (reportsReady && S.page === 'apps') renderApps(false); }).catch(function (e2) { toast(errText(e2), 'err'); }); break;
@@ -2703,6 +2747,7 @@ document.addEventListener('click', function (e) {
     case 'dpi-distill-now':
       busyWhile(a, api.action('self_studio_distill', {}, { timeout: 25000, maxTime: 22 })).then(function (r3) {
         var distill = studioDistillFeedback(r3);
+        clearSyncedFPWarnings(distill);
         toast(distill.text, distill.tone);
         return Promise.all([loadApps(), S.page === 'settings' ? Promise.all([loadFP(), loadEval(S.evalDays, true), loadRulepack()]) : null]);
       }).then(function () {
@@ -2711,13 +2756,19 @@ document.addEventListener('click', function (e) {
       }).catch(function (e2) { toast(errText(e2), 'err'); }); break;
     case 'studio-export': busyWhile(a, api.action('self_studio_export', { note: '本机真值自训练规则包' }, { timeout: 25000, maxTime: 22 })).then(function (r3) { var dj = detailJSON(r3), nm = String(dj.name || ''); if (nm && /^[A-Za-z0-9._-]+$/.test(nm)) { if (KSU) return shell('mkdir -p /sdcard/Download && cp ' + sq(HNC_DIR + '/exports/' + nm) + ' /sdcard/Download/ && echo ok').then(function () { toast('已蒸馏并存到 /sdcard/Download/' + nm); }); downloadExport(nm, '/api/exports/' + encodeURIComponent(nm)); toast('已蒸馏并导出 ' + nm); } else toast('规则包已生成'); }).catch(function (e2) { toast(errText(e2), 'err'); }); break;
     case 'startup-list': busyWhile(a, toggleStartupList()); break;
+    case 'rpack-recover': downloadRuleFile(a, a.getAttribute('data-part')); break;
     case 'rpack-export': rulepackExport(a); break;
     case 'rpack-import': rulepackImport(a); break;
-    case 'rpack-clear': confirmSheet('清除已导入的规则包？', '删除从别人那里导入的全部域名规则、指纹和启动指纹。这台手机自己学到的和你自己加的不受影响。', '清除').then(function (ok) { if (ok) busyWhile(a, api.action('dpi_rulepack_clear')).then(function () { toast('已清除导入的规则'); S.rpackRep = null; return loadRulepack(); }).catch(function (e2) { toast(errText(e2), 'err'); }); }); break;
+    case 'rpack-clear': confirmSheet('清除已导入的规则包？', '删除从别人那里导入的全部域名规则、指纹和启动指纹，含无法读取的分包。请先保留需要的原件。这台手机自己学到的和你自己加的不受影响。', '清除').then(function (ok) { if (ok) busyWhile(a, api.action('dpi_rulepack_clear')).then(function (r) {
+      S.rpackRep = r.status === 'partial' ? { warning: r.detail } : null;
+      if (S.rpackRep) toast(r.detail, 'warn');
+      else toast('已清除导入的规则');
+      return loadRulepack();
+    }).catch(function (e2) { toast(errText(e2), 'err'); }); }); break;
     case 'eval-clear': clearEvalSamples(a); break;
-    case 'rules-json': busyWhile(a, exportRulesJson()); break;
+    case 'rules-json': busyWhile(a, window.HNCSettingsPanel.exportRulesJson()); break;
     case 'json-health': location.href = 'json-health.html'; break;
-    case 'debug-bundle': debugBundle(a); break;
+    case 'debug-bundle': window.HNCSettingsActions.debugBundle(a); break;
     case 'sc-open': window.HNCSettingsPanel.scSheet(); break;
     case 'sc-run': window.HNCSettingsPanel.scRun(); break;
     case 'sc-export': window.HNCSettingsPanel.scExport(a); break;
@@ -2728,7 +2779,7 @@ document.addEventListener('click', function (e) {
     case 'clsact-repair': busyWhile(a, repairClsact()); break;
     case 'module-update': window.HNCSettingsPanel.showModuleUpdate(); break;
     case 'changelog': window.HNCSettingsPanel.showChangelog(); break;
-    case 'pwr-refresh': loadPower(true).then(function () { toast('已刷新守护进程功耗采样'); }); break;
+    case 'pwr-refresh': busyWhile(a, loadPower(true)); break;
     case 'dns-read': busyWhile(a, loadDNS()); break;
     case 'dns-log-open':
       api.get('/api/dns/log', { limit: 60 }).then(function (r) {
@@ -2752,6 +2803,7 @@ document.addEventListener('change', function (e) {
 });
 document.addEventListener('input', function (e) {
   if (e.target.id === 'q') { S.q = e.target.value; renderDevList(false); }
+  if (e.target.id === 'rules-text') invalidateRulesRead(e.target);
 });
 // Only visual values are continuously adjustable. Numeric control rules use
 // their original input, validation and explicit confirmation paths.
@@ -3069,14 +3121,24 @@ function pollOnce() {
   var pollGen = api.writeGen || 0;
   var prevSig = S.sig, prevShape = S.renderedDeviceShape || shapeOf(true), wasOk = S.connected;
   var hasAnyOn = num((S.live || {}).online) > 0 || S.devices.some(function (x) { return x.online; });
-  // 设备页有在线设备时每轮都要刷新单台速率 → 直接用合并请求; 否则只拿汇总, 签名变了再补拉列表
+  // 单台速率、变更事件和定期回读都能提前确定是否需要完整名册。
   var wantDev = !S.devLoaded || (S.page === 'devices' && hasAnyOn && (S.refreshMode === 'realtime' || tickN % 2 === 0));
   var syncedDevs = false, fullAttempted = false;
   var needsRefresh = S.devRefreshPending;
+  function dueForList() {
+    var interval = S.refreshMode === 'powersave' ? 60000 : 20000;
+    return S.devicesStale || S.rulesStale || !S.devLoaded ||
+      (S.page === 'devices' && S.fullDevicesAt && Date.now() - S.fullDevicesAt >= interval);
+  }
   var legacyLive = function () {
-    if (!wantDev && !needsRefresh) return loadLive(pollGen);
-    fullAttempted = true;
-    return loadLiveAndDevices(pollGen, stopped).then(function (l0) { syncedDevs = true; return l0; });
+    var due = !(S.devRetryAt > Date.now()) && dueForList();
+    var full = wantDev || needsRefresh || due;
+    // 向量签名可能含完整行，只向实时接口回传它自己签发的短指纹。
+    if (!full && (S.devRetryAt > Date.now() || !/^[0-9a-f]{40}$/.test(prevSig))) return loadLive(pollGen);
+    return loadLiveAndDevices(pollGen, stopped, full ? { checkControls: due } : { ifChanged: prevSig }).then(function (l0) {
+      fullAttempted = syncedDevs = !!full || !!(l0 && Array.isArray(l0.devices));
+      return l0;
+    });
   };
   var useVector = S.vectorSyncState === 'supported' && typeof loadVectorSync === 'function' && !(S.vectorRetryAt > Date.now());
   var syncOrLive = useVector
@@ -3097,11 +3159,8 @@ function pollOnce() {
     if (stopped() || pollGen !== api.writeGen || api.writeInFlight > 0 || !l) return;
     var sigChanged = l.devices_sig && l.devices_sig !== prevSig;
     // 简版列表不含策略、弱网、DPI 和队列状态。即使设备签名未变也要定期读取完整配置。
-    var missing = S.devicesStale || S.rulesStale || !S.devLoaded;
-    var interval = S.refreshMode === 'powersave' ? 60000 : 20000;
-    var due = S.page === 'devices' && S.fullDevicesAt && Date.now() - S.fullDevicesAt >= interval;
     var mustFetchFullDevs = !fullAttempted && !(S.devRetryAt > Date.now()) &&
-      (missing || due || needsRefresh || sigChanged || (wantDev && !syncedDevs));
+      (dueForList() || needsRefresh || sigChanged || (wantDev && !syncedDevs));
     return (mustFetchFullDevs ? loadDevices(pollGen) : Promise.resolve()).then(function () {
       if (stopped() || pollGen !== api.writeGen || api.writeInFlight > 0) return;
       // 完整名册返回后才消费本轮事件。慢读取期间新到的事件留给下一轮。
@@ -3158,6 +3217,8 @@ function pollOnce() {
 }
 // 断连时废弃全部实时读取。已经发出的旧请求即使在重连之后返回，也不再持有当前读取槽。
 function invalidateDpiSession(reason) {
+  // 同一帧在断线重试时仍可能从缓存返回，只有新快照才能恢复健康判定。
+  if (S.coreSnap && !S.connected) S.coreSnap.offline = true;
   if (typeof paintUpdateNotice === 'function') paintUpdateNotice();
   S.dpiSession = (S.dpiSession || 0) + 1;
   S.spark.length = S.sparkTx.length = 0;
@@ -3195,6 +3256,7 @@ function observationKey() {
   return [obs.status, obs.usable, obs.hasStats, obs.reason, attr.status, report.v, report.cls].join('|');
 }
 function refreshObservationAge() {
+  if (!document.hidden && S.page === 'vector' && typeof v6RefreshHealthAge === 'function') v6RefreshHealthAge();
   if (!reportsReady || document.hidden) return;
   if (S.page === 'stats' && S.aseg === 'dpi') {
     if (S.dpiPainted !== observationKey()) paintDpi(true);
@@ -3243,7 +3305,7 @@ function startSlowPolls() {
     setInterval(function () { if (!document.hidden) loadOffload(); }, 60000),
     setInterval(function () { if (!document.hidden && S.page !== 'apps' && S.page !== 'stats') loadDpiState().then(paintAppsDot); }, 25000),
     setInterval(function () { if (!document.hidden && S.page === 'devices') { loadOnlineHours(); loadUsage(); } }, 600000),
-    setInterval(function () { if (reportsReady && !document.hidden && S.page === 'stats' && S.aseg === 'stats') { refreshStats(); refreshPU(true); } }, 300000)];
+    setInterval(function () { if (reportsReady && !document.hidden && S.page === 'stats' && S.aseg === 'stats') { refreshBilling(true); } }, 300000)];
 }
 document.addEventListener('visibilitychange', function () {
   if (hncControlBlocked()) return;
@@ -3259,7 +3321,10 @@ document.addEventListener('visibilitychange', function () {
       // 后台收到的响应可能先更新了内存，TTL 也可能已过。按上次实际绘制的行核对。
       if (S.page === 'devices' && S.renderedDeviceShape && S.renderedDeviceShape !== shapeOf(true)) renderDevList(false, { entering: true });
       if (S.pendingEntry === S.page || (S.page === 'stats' && statsEntryPending)) onEnter(S.page);
-      else refreshObservationAge();
+      else {
+        if (reportsReady && S.page === 'stats' && S.aseg === 'stats' && billingNeedsRead()) refreshBilling(true);
+        refreshObservationAge();
+      }
       startSlowPolls();
       if (S.dpiReadAt && Date.now() - S.dpiReadAt >= 5000) refreshActiveDpi();
       schedulePoll(0); loadAlerts(); startSSE();
@@ -3418,12 +3483,15 @@ function boot(retry) {
     if (S.page === 'devices') renderDevices(false);
     if (KSU) { secret = ''; secretAt = 0; }
   }
-  var bootDevices = function () {
-    if (stopped()) return;
-    return loadDevices().catch(function (e) {
+  var bootDevices = function (gen) {
+    if (stopped()) return Promise.resolve();
+    return loadDevices(gen).catch(function (e) {
       if (e && (e.status === 401 || e.status === 403)) throw e;
       return S.devices;
     });
+  };
+  var bootLiveDevices = function () {
+    return loadLiveAndDevices(undefined, stopped, { fallback: bootDevices });
   };
   var legacyBootChain = function () {
     if (stopped()) return Promise.resolve();
@@ -3431,9 +3499,7 @@ function boot(retry) {
       if (stopped()) return;
       if (h && typeof h === 'object') S.lastHealth = h;
       bootHealth = h || {};
-      return Promise.all([loadLive(), loadConfig().catch(function () {}), loadCaps(), loadTemplates(), loadAppLimits()]);
-    }).then(function () {
-      return bootDevices();
+      return Promise.all([bootLiveDevices(), loadConfig().catch(function () {}), loadCaps(), loadTemplates(), loadAppLimits()]);
     });
   };
   var fastBootChain = function () {
@@ -3445,13 +3511,13 @@ function boot(retry) {
       if (raw.health && Object.prototype.hasOwnProperty.call(raw.health, 'rollback')) bootHealth = raw.health;
       else if (Object.prototype.hasOwnProperty.call(raw, 'rollback')) bootHealth = raw;
       var rest = [];
-      if (!g.live) rest.push(loadLive());
+      if (!g.live) rest.push(g.fullDevices ? loadLive() : bootLiveDevices());
       if (!g.cfg) rest.push(loadConfig().catch(function () {}));
       if (!g.caps) rest.push(loadCaps());
       if (!g.templates) rest.push(loadTemplates());
       if (!g.appLimits) rest.push(loadAppLimits());
       return Promise.all(rest).then(function () {
-        return g.fullDevices ? S.devices : bootDevices();
+        return g.fullDevices || !g.live ? S.devices : bootDevices();
       });
     }, function (err) {
       if (err && (err.status === 0 || err.status === 401 || err.status === 403)) throw err;
@@ -3604,19 +3670,24 @@ function showRollbackBanner(rb, runtimeCode) {
   diagBtn.setAttribute('data-act', 'debug-bundle');   // 走全局点击分发(settings.js debugBundle)
   diagBtn.style.cssText = btnCss;
   var okBtn = document.createElement('button');
-  okBtn.textContent = '知道了';
+  // 旧服务无法绑定具体回执，只允许在当前页面隐藏，避免误确认后来的回退。
+  var recordID = typeof rb.record_id === 'string' ? rb.record_id : '';
+  okBtn.textContent = recordID ? '知道了' : '本次隐藏';
   okBtn.style.cssText = btnCss;
   okBtn.onclick = function () {
-    if (okBtn.disabled) return;
+    if (okBtn.disabled || bar !== document.getElementById('rollback-banner')) return;
+    if (!recordID) { bar.remove(); return; }
     okBtn.disabled = true;
-    api.post('/api/rollback_ack', {}).then(function (reply) {
-      if (!reply || reply.acknowledged !== true) throw new Error('未收到回滚确认，请重试');
+    api.post('/api/rollback_ack', {record_id:recordID}).then(function (reply) {
+      if (!reply || reply.acknowledged !== true || reply.record_id !== recordID) throw new Error('未收到回滚确认，请重试');
       if (bar !== document.getElementById('rollback-banner')) return;
       rollbackReadSeq++;
       bar.remove();
     }).catch(function (e) {
       okBtn.disabled = false;
-      if (bar === document.getElementById('rollback-banner')) toast(errText(e), 'err');
+      if (bar !== document.getElementById('rollback-banner')) return;
+      toast(errText(e), 'err');
+      if (e && e.status === 409) checkBootRollback(null, ++rollbackReadSeq);
     });
   };
   bar.appendChild(txt); bar.appendChild(diagBtn); bar.appendChild(okBtn);

@@ -72,7 +72,7 @@ func TestCalibrationIncompleteRead630(t *testing.T) {
 			initial := pu.checkAlerts(calNow)
 			rows := []map[string]any{{"slot": 1, "cycle_used": uint64(123)}}
 			resp := map[string]any{}
-			puCalAttach(dir, puLoadConfig(dir), calCycle, calNow, resp, rows)
+			puCalAttach(calSnapshot(dir), puLoadConfig(dir), calCycle, calNow, resp, rows)
 			if initial != 0 || sent != 0 {
 				t.Errorf("false plan alert after %s: initial=%d sent=%d", fault, initial, sent)
 			}
@@ -87,7 +87,7 @@ func TestCalibrationIncompleteRead630(t *testing.T) {
 			c.env.run = original
 			c.check(calNow, pu)
 			resp = map[string]any{}
-			puCalAttach(dir, puLoadConfig(dir), calCycle, calNow, resp, rows)
+			puCalAttach(calSnapshot(dir), puLoadConfig(dir), calCycle, calNow, resp, rows)
 			if resp["primary_source"] != "netstats" || rows[0]["cycle_used"] != uint64(calSlot1Cyc) || c.result().NetstatsTetherTotal == nil {
 				t.Errorf("next complete reading did not recover: source=%v used=%v", resp["primary_source"], rows[0]["cycle_used"])
 			}

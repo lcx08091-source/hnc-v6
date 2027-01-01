@@ -13,7 +13,7 @@ import (
 )
 
 func TestRestoreHandoff(t *testing.T) {
-	for _, tc := range []string{"interrupted", "suppressed", "changed", "malformed", "newer", "retry-newer", "working-symlink", "rate-close"} {
+	for _, tc := range []string{"interrupted", "linked", "linked-retry", "separate", "linked-newer", "suppressed", "changed", "malformed", "newer", "retry-newer", "working-symlink", "rate-close"} {
 		t.Run(tc, func(t *testing.T) {
 			dir := hnc07Env(t, true, "100mbit", "50mbit")
 			s := newServer(dir)
@@ -27,18 +27,28 @@ func TestRestoreHandoff(t *testing.T) {
 			if err := writeRestoreDoneMarker(dir, hnc07Iface, hnc07Down, 0); err != nil {
 				t.Fatal(err)
 			}
+			// 重排已创建 done，但进程还没来得及删除 working。
+			if strings.HasPrefix(tc, "linked") {
+				if err := os.Link(pending, working); err != nil {
+					t.Fatal(err)
+				}
+			}
 			switch tc {
 			case "interrupted":
 				if err := os.Rename(pending, working); err != nil {
 					t.Fatal(err)
 				}
+			case "separate":
+				writeFileT(t, working, "iface=ap9 ifindex=49 attempt=1")
+			case "linked-retry":
+				k.resolveErr[hnc07Iface] = errors.New("transient")
 			case "suppressed":
 				writeFileT(t, restoreMarkerPath(dir, "cleanup_rules.marker"), fmt.Sprint(time.Now().Unix()))
 			case "changed":
 				writeFileT(t, restoreMarkerPath(dir, "hnc_state"), "ACTIVE:ap0\n")
 			case "malformed":
 				writeFileT(t, pending, "iface=wlan2 ifindex=bad attempt=-5")
-			case "newer", "retry-newer":
+			case "newer", "retry-newer", "linked-newer":
 				old := getDPTierHooks().ifaceIndex
 				once := false
 				withMockDPTierHooks(t, func(h *dpTierHooks) {
@@ -71,7 +81,13 @@ func TestRestoreHandoff(t *testing.T) {
 			}
 			s.consumeRestoreDoneOnce()
 			switch tc {
-			case "interrupted":
+			case "linked-retry":
+				raw, err := os.ReadFile(pending)
+				iface, idx, attempt := parseRestoreMarker(raw)
+				if err != nil || iface != hnc07Iface || idx != hnc07Down || attempt != 1 {
+					t.Fatalf("重试次数没有推进 %q %v", raw, err)
+				}
+			case "interrupted", "linked", "separate":
 				if k.writeCount() <= before || k.rate(hnc07Down, 1) != kbpsToBytesPerSec(100000) {
 					t.Fatalf("interrupted restore lost, rate=%d writes=%d", k.rate(hnc07Down, 1), k.writeCount()-before)
 				}
@@ -83,7 +99,7 @@ func TestRestoreHandoff(t *testing.T) {
 				if after != k.writeCount() {
 					t.Fatal("duplicate restore")
 				}
-			case "newer", "retry-newer":
+			case "newer", "retry-newer", "linked-newer":
 				raw, err := os.ReadFile(pending)
 				if err != nil || !strings.HasPrefix(string(raw), "iface=ap9 ifindex=49 attempt=0 ") {
 					t.Fatalf("newer marker replaced %q %v", raw, err)

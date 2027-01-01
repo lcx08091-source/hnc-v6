@@ -50,28 +50,11 @@ IP6T=${HNC_IP6T:-"ip6tables -w 2"}
 _V6_IP6T_PROBED=0
 _V6_IP6T_OK=0
 _V6_IP6T_ERROR=0
-_v6_probe_wait_bin() {
-    local _b="$1" _rc
-    "$_b" -w 2 -t filter -L -n >/dev/null 2>&1
-    _rc=$?
-    if [ "$_rc" -eq 2 ]; then
-        "$_b" -w -t filter -L -n >/dev/null 2>&1
-        _rc=$?
-        if [ "$_rc" -eq 2 ]; then
-            printf '%s\n' "$_b"
-        else
-            printf '%s -w\n' "$_b"
-        fi
-    else
-        # rc=0 或 rc=4(短暂 xtables 锁竞争超时)等非语法错误: 保持 -w 2 绝不误剥!
-        printf '%s -w 2\n' "$_b"
-    fi
-}
 v6_ip6t_mangle_ok() {
     if [ "$_V6_IP6T_PROBED" = "0" ]; then
         _V6_IP6T_PROBED=1
         if [ -z "${HNC_IP6T:-}" ] && [ -z "${HNC_TEST_MODE:-}" ] && command -v ip6tables >/dev/null 2>&1; then
-            IP6T=$(_v6_probe_wait_bin ip6tables)
+            IP6T=$(tc_probe_ipt_wait ip6tables)
         fi
         if command -v "${IP6T%% *}" >/dev/null 2>&1; then
             local msg rc=0
@@ -300,27 +283,15 @@ _parse_hnc_mark_raw() {
 }
 
 list_marked_devices() {
-    local raw _rc parsed raw6 parsed6
+    local raw parsed raw6 parsed6
     if [ -n "${HNC_IPT:-}" ]; then
         raw=$($HNC_IPT -t mangle -L HNC_MARK -n 2>/dev/null) || return 1
     else
-        raw=$(iptables -w 2 -t mangle -L HNC_MARK -n 2>/dev/null)
-        _rc=$?
-        if [ "$_rc" -ne 0 ]; then
-            # 仅当退出码为 2(非法参数, 真不支持 -w)时才降级尝试 -w / 无 -w;
-            # 退出码 4(xtables.lock 锁竞争超时)绝不剥离 -w 2!
-            if [ "$_rc" -eq 2 ] && [ -z "${HNC_TEST_MODE:-}" ]; then
-                raw=$(iptables -w -t mangle -L HNC_MARK -n 2>/dev/null)
-                _rc=$?
-                if [ "$_rc" -eq 2 ]; then
-                    raw=$(iptables -t mangle -L HNC_MARK -n 2>/dev/null) || return 1
-                elif [ "$_rc" -ne 0 ]; then
-                    return 1
-                fi
-            else
-                return 1
-            fi
-        fi
+        raw=$(iptables -w 2 -t mangle -L HNC_MARK -n 2>/dev/null) || {
+            # 仅旧版参数错误可改成不等锁；锁忙或读取失败必须保留旧快照。
+            [ "$?" = 2 ] && [ -z "${HNC_TEST_MODE:-}" ] || return 1
+            raw=$(iptables -t mangle -L HNC_MARK -n 2>/dev/null) || return 1
+        }
     fi
     parsed=$(_parse_hnc_mark_raw "$raw") || return 1
     if [ -z "$parsed" ] && v6_ip6t_mangle_ok; then
@@ -379,9 +350,84 @@ EOF
     return 1
 }
 
+# 设备事件和周期同步只给出主口。持锁后逐口各读一份邻居，用完整集合判重，
+# 不允许主口的空表覆盖附加口刚装好的共享 IFB 分类器。
+v6_batch_ports() {
+    local dev raw rows
+    tc_limit_ports "$1" || return 1
+    [ -n "$LIMIT_PORTS" ] || return 0
+    V6_ALL_NEIGH=""
+    for dev in $LIMIT_PORTS; do
+        raw=$(tc_read_neighbours6 "$dev") || return 1
+        rows=$(printf '%s\n' "$raw" | awk -v dev="$dev" '
+            $1~/:/ && toupper($NF)~/^(REACHABLE|STALE|DELAY|PROBE|PERMANENT)$/ {
+                mac=""
+                for(i=2;i<NF;i++) {
+                    if($i=="dev" && $(i+1)!=dev) next
+                    if($i=="lladdr") mac=tolower($(i+1))
+                }
+                if(mac!="") print $1,"dev",dev,"lladdr",mac,$NF
+            }') || return 1
+        V6_ALL_NEIGH="$V6_ALL_NEIGH
+$rows"
+    done
+    v6_batch_current
+}
+
+v6_batch_current() {
+    local link
+    [ -n "${LIMIT_PORTS:-}" ] || return 0
+    [ "$(tc_marker_value "$HNC_DIR/run/hnc_state")" = "ACTIVE:$LIMIT_PRIMARY" ] || return 1
+    for link in $LIMIT_LINKS; do
+        tc_ifindex "${link%/*}" "${link##*/}" || return 1
+    done
+}
+
+# 实时邻居优先。邻居暂时消失时，只在原代次延续隐私地址宽限。
+v6_device_port() {
+    local mac=$1 cid=$2 primary=$3 mid=$4 current link name idx owner="" run="$HNC_DIR/run"
+    if [ -z "$LIMIT_PORTS" ]; then
+        if [ "$LIMIT_OTHER" = 1 ]; then
+            # 附加口换代或探测失败时，不能把没有下行类的共享上传槽猜成主口设备。
+            idx=$(tc_ifindex "$primary") || return 1
+            [ -f "$run/tc_class_owned_$primary.$idx.$cid" ] || [ -f "$run/tc_police_$primary.$idx.$cid" ] ||
+                { [ "$prev_iface" = "$primary" ] && [ "$prev_mark" = "$mid" ] &&
+                  { [ "$prev_idx" = "$idx" ] || [ "$prev_ap" = "$idx" ]; }; } || return 1
+        fi
+        echo "$primary"
+        return 0
+    fi
+    current=$(printf '%s\n' "$V6_ALL_NEIGH" | awk -v m="$mac" "$TC_IPV6_AWK"'
+        $5==m && v6key($1)!="" {
+            if (found && found!=$3) exit 1
+            found=$3
+        }
+        END {print found}') || return 1
+    if [ -n "$current" ]; then echo "$current"; return 0; fi
+    for link in $LIMIT_LINKS; do
+        name=${link%/*}; idx=${link##*/}
+        if [ "$prev_iface" = "$name" ] && [ "$prev_mark" = "$mid" ] &&
+            { [ "$prev_idx" = "$idx" ] || [ "$prev_ap" = "$idx" ]; }; then
+            echo "$name"
+            return 0
+        fi
+        if [ -f "$run/tc_class_owned_$name.$idx.$cid" ] || [ -f "$run/tc_police_$name.$idx.$cid" ]; then
+            if [ -n "$owner" ]; then owner=ambiguous; else owner=$name; fi
+        fi
+    done
+    [ -n "$owner" ] && [ "$owner" != ambiguous ] || return 1
+    echo "$owner"
+}
+
 v6_read_neighbors() {
     local iface=$1
     tc_valid_iface "$iface" || return 1
+    if [ -n "${LIMIT_PORTS:-}" ]; then
+        v6_batch_current || return 1
+        V6_NEIGH_INDEX=$(tc_ifindex "$iface") || return 1
+        V6_NEIGH=$V6_ALL_NEIGH
+        return 0
+    fi
     if [ "${V6_NEIGH_IFACE:-}" != "$iface" ]; then
         # 邻居与接口代次绑定。缓存跨设备复用时也要重新核对，不能在
         # 热点重建后将上一代的邻居表当成新接口的实时数据。
@@ -642,7 +688,7 @@ sync_one() {
     if [ -n "$review" ]; then
         [ -n "$mid" ] && [ -f "$snap" ] && [ ! -L "$snap" ] &&
             IFS= read -r saved < "$snap" && [ "$saved" = "$review" ] &&
-            v6_recheck_current "$iface" || return 1
+            v6_recheck_current "$LIMIT_PRIMARY" || return 1
     fi
     if [ -z "$mid" ]; then
         [ -f "$snap" ] || return 0
@@ -650,6 +696,15 @@ sync_one() {
         return $?
     fi
     cid=$mid; [ "$mid" != 1 ] || cid=100
+    if [ "$_cmd" != sync_target ]; then
+        v6_read_snapshot "$snap" || return 1
+        if [ -n "$review" ] && [ -n "$LIMIT_PORTS" ]; then v6_batch_ports "$iface" || return 1; fi
+        iface=$(v6_device_port "$mac" "$cid" "$iface" "$mid") || return 1
+        if [ "${V6_POLICE_IFACE:-}" != "$iface" ]; then
+            unset V6_POLICE_DUMP V6_POLICE_ELIGIBLE
+            V6_POLICE_IFACE=$iface
+        fi
+    fi
     [ -n "$review" ] || v6_read_neighbors "$iface" || return 1
     idx=$(v6_class_index "$iface" "$cid") || return 1
     ifb=$(v6_class_index "$IFB_IFACE" "$cid") || return 1
@@ -658,7 +713,7 @@ sync_one() {
             v6_native_leaf "$mac" "$iface" "$mid" "$cid" "$idx" "$ifb" "$require"
             return $? ;;
     esac
-    v6_read_snapshot "$snap" || return 1
+    [ "$_cmd" != sync_target ] || v6_read_snapshot "$snap" || return 1
     [ "$ifb" = 0 ] || ing=1
     if [ -n "$review" ]; then
         # 其他设备执行过同步时，之前缓存的邻居可能已经回来。
@@ -717,7 +772,8 @@ sync_one() {
             fi ;;
     esac
     [ "$apidx" = 0 ] || tc_ifindex "$iface" "$apidx" || return 1
-    [ -z "$review" ] || v6_recheck_current "$iface" || return 1
+    [ -z "$review" ] || v6_recheck_current "$LIMIT_PRIMARY" || return 1
+    v6_batch_current || return 1
     if [ -n "$prev_mark" ] && [ "$prev_mark" != "$mid" ]; then
         v6_retire "$mac" "${prev_iface:-$iface}" "$prev_mark" "$prev_idx" "$prev_ifb" || return 1
     elif [ -n "$prev_iface" ] && [ "$prev_iface" != "$iface" ]; then
@@ -731,8 +787,8 @@ sync_one() {
         v6_commit_marks "$mid" "$targets" && tc_lock_verify || return 1
     [ "$apidx" = 0 ] || tc_ifindex "$iface" "$apidx" || return 1
     [ "$ifb" = 0 ] || tc_ifindex "$IFB_IFACE" "$ifb" || return 1
-    [ -z "$review" ] || v6_recheck_current "$iface" || return 1
-    v6_save_snapshot "$snap" "$header" "$merged"
+    [ -z "$review" ] || v6_recheck_current "$LIMIT_PRIMARY" || return 1
+    v6_batch_current && v6_save_snapshot "$snap" "$header" "$merged"
 }
 
 sync_macs() {
@@ -865,6 +921,7 @@ show_status() {
 
 # ─── 命令分发 ────────────────────────────────────────────────
 _cmd=${1:-sync}
+LIMIT_PORTS=""
 case "$_cmd" in
     status) show_status; exit $? ;;
     sync|sync_all|sync_one|sync_macs|sync_target|clear) ;;
@@ -894,6 +951,7 @@ if [ "$_cmd" = sync_target ]; then
     exit $?
 fi
 active_iface=$(sh "$HNC_DIR/bin/device_detect.sh" iface 2>/dev/null)
+if [ "$_cmd" != clear ]; then v6_batch_ports "$active_iface" || exit 1; fi
 case "$_cmd" in
     sync|sync_all)
         if [ "${2:-}" = restore ]; then

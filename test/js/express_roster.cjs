@@ -148,3 +148,25 @@ test('策略快照过期或断开后不冒用旧的选中结果，名单独立�
   assert.equal(ui.v6OnlineClientCount(), null);
   assert.doesNotMatch(ui.v6RenderScalpelCardHtml(), /自动目标A/);
 });
+
+test('普通摘要不抹去常驻名单和确认时间，显式空名单清空，明细失败撤销确认', () => {
+  const {ui, V6, snapshot} = fixture();
+  const summary = {...snapshot};
+  delete summary.forced_macs;
+  const start = V6.express.directAt;
+  ui.Date = {now: () => start + 15000};
+  ui.v6ApplyExpressData(summary, false, true);
+  assert.equal(V6.express.macsAt, start);
+  assert.match(text(ui.v6RenderExpressCardHtml()), /常驻目标B · 离线常驻/);
+  assert.equal(V6._committed.express.forced_macs.join(), pin);
+  ui.v6ApplyExpressData({...summary,forced_macs:[]}, false, true);
+  assert.equal(V6.express.macsKnown, true);
+  assert.equal(V6.express.macsAt, start + 15000);
+  assert.doesNotMatch(text(ui.v6RenderExpressCardHtml()), /离线常驻/);
+  ui.v6ApplyExpressData(snapshot,true);
+  ui.v6ApplyExpressData(null,true);
+  ui.Date = {now: () => start + 30000};
+  ui.v6ApplyExpressData(summary, false, true);
+  assert.equal(V6.express.macsKnown,false);
+  assert.match(text(ui.v6RenderExpressCardHtml()), /名单未读到/);
+});

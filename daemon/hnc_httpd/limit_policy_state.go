@@ -84,6 +84,7 @@ func (s *ctlDevState) observeRule(o limitObservation, action string) bool {
 		s.LastDesired.Blocked = o.Rule.Blocked
 	}
 	s.Adopted = true
+	s.Receipt = quotaReceipt{}
 	s.LastObserved = o.Rule
 	s.LastTargetUpKbit = o.TargetUpKbit
 	s.resetAttempt()
@@ -144,6 +145,15 @@ func (c *limitCtl) manualResult(action string, p map[string]string, r actionResp
 		if v, exists := c.view[mac]; exists {
 			base := s.Base
 			v.manual = &base
+			if o := obs[mac]; o != v.observation {
+				// 只发布本次规则读回。撤销可能早于下一轮调度，旧核验结果也要失效。
+				v.observation = o
+				if v.Effective != nil {
+					v.Effective = maps.Clone(v.Effective)
+					v.Quota = maps.Clone(v.Quota)
+					v.outcome(o, true, false, "", "", nil)
+				}
+			}
 			c.view[mac] = v
 		}
 		c.viewMu.Unlock()
@@ -159,10 +169,10 @@ const (
 	limitStateUnavailable = "unavailable"
 )
 
-func limitObservationFromRow(row map[string]any) limitObservation {
+// 规则文件还兼容旧版速率字段，设备行只认显式开关。两者按同一方式换算目标。
+func observedLimit(row map[string]any, enabled bool) limitObservation {
 	o := limitObservation{Pending: truthy(row["limit_pending_sync"])}
-	o.Rule.Blocked = asString(row["status"]) == "blocked"
-	if truthy(row["limit_enabled"]) {
+	if enabled {
 		o.Rule.DownKbit = mbpsToKbit(numOf(row["down_mbps"]))
 		o.Rule.UpKbit = mbpsToKbit(numOf(row["up_mbps"]))
 		o.TargetUpKbit = mbpsToKbit(numOf(row["limit_target_up_mbps"]))
@@ -172,6 +182,40 @@ func limitObservationFromRow(row map[string]any) limitObservation {
 
 func appliedStatus(st string) bool {
 	return st == actionStatusApplied || st == actionStatusVerified
+}
+
+// 手动基线只随可信读回发布。上次成功的目标与当前期望不同，不能复用成功结论。
+func (v *limitView) policyOutcome(s *ctlDevState, o limitObservation, rulesOK, online bool) {
+	available := rulesOK && s.Applying == nil
+	if available && s.Adopted {
+		base := s.Base
+		v.manual = &base
+	}
+	st := s.LastApplyStatus
+	if st == "" && s.LastErr != "" {
+		st = actionStatusFailed
+	}
+	if appliedStatus(st) && s.LastDesired != v.goal {
+		st = limitStateSaved
+	}
+	v.outcome(o, available, online, st, s.LastErr, s.LastApplySteps)
+}
+
+// 模拟配额的 applied 表示按规则会触发，绝不能标作真机已执行或已核验。
+func (v *limitView) simulatedOutcome() {
+	for _, m := range []map[string]any{v.Effective, v.Quota} {
+		if m != nil {
+			m["sim"], m["enforced"], m["apply_state"] = true, false, applyStateSimulated
+			m["verified"], m["pending_sync"] = false, false
+		}
+	}
+	v.Effective["applied"] = false
+	if v.Quota != nil {
+		v.Quota["applied"] = v.Quota["triggered"] == true
+	}
+	if v.Schedule != nil {
+		v.Schedule["sim"] = true
+	}
 }
 
 // outcome 统一手动、离线及自动策略视图。observed 仅为规则读回，内核核验
@@ -251,9 +295,12 @@ func (c *limitCtl) annotateDevices(rows []map[string]interface{}, rulesOK ...boo
 	for _, row := range rows {
 		mac := strings.ToLower(asString(row["mac"]))
 		online, hasOnline := row["online"].(bool)
-		o := limitObservationFromRow(row)
+		o := observedLimit(row, truthy(row["limit_enabled"]))
+		o.Rule.Blocked = asString(row["status"]) == "blocked"
 		v, exists := c.view[mac]
 		if !exists || v.Effective == nil {
+			// 立即发布的定义可能由多个读请求共享。outcome 只改本行的副本。
+			v.Quota = maps.Clone(v.Quota)
 			reason := "manual"
 			if o.Rule.Blocked {
 				reason = "block"
@@ -293,6 +340,11 @@ func (c *limitCtl) annotateDevices(rows []map[string]interface{}, rulesOK ...boo
 			v.Quota = maps.Clone(v.Quota)
 			v.outcome(o, false, online, "", issue, nil)
 		}
+		if v.policyPending {
+			v.Effective["policy_pending"] = true
+		}
+		row["quota_revision"] = editorRevision(v.revisions.quota)
+		row["schedule_revision"] = editorRevision(v.revisions.schedule)
 		row["quota"], row["schedule"] = nil, nil
 		if v.Quota != nil {
 			row["quota"] = v.Quota
@@ -302,11 +354,21 @@ func (c *limitCtl) annotateDevices(rows []map[string]interface{}, rulesOK ...boo
 		}
 		// 编辑和撤销需要原手动设置。只随同一轮可信规则发送，
 		// 保留顶层实际规则和 effective 的临时目标。
-		if v.manual != nil && available && issue == "" && row["sim"] != true {
-			v.Effective = maps.Clone(v.Effective)
-			v.Effective["manual_limit"] = map[string]any{
-				"down_mbps": kbitToMbps(v.manual.DownKbit),
-				"up_mbps":   kbitToMbps(v.manual.UpKbit),
+		if available && issue == "" && row["sim"] != true {
+			manual, known := c.manualBlockLocked(mac, o.Rule.Blocked)
+			status := asString(row["status"])
+			known = known && (status == "blocked" || status == "allowed")
+			if exists && (v.manual != nil || known) {
+				v.Effective = maps.Clone(v.Effective)
+			}
+			if v.manual != nil {
+				v.Effective["manual_limit"] = map[string]any{
+					"down_mbps": kbitToMbps(v.manual.DownKbit),
+					"up_mbps":   kbitToMbps(v.manual.UpKbit),
+				}
+			}
+			if known {
+				v.Effective["manual_blocked"] = manual
 			}
 		}
 		row["effective"] = v.Effective

@@ -31,7 +31,7 @@ func installLimitIPv6Probe(t *testing.T, dump func() map[string][]net.IP) {
 }
 
 func TestLimitPendingIPv6OnlyAttachment(t *testing.T) {
-	for _, mode := range []string{"missing", "empty", "retired IPv4", "offline", "malformed", "conflicting", "link-local", "changed while locking"} {
+	for _, mode := range []string{"missing", "empty", "retired IPv4", "known without IPv4", "different interface", "offline", "malformed", "conflicting", "link-local", "changed while locking"} {
 		t.Run(mode, func(t *testing.T) {
 			k, dir, _ := hnc08Env(t)
 			if e := rulesStore.SetDeviceField(dir, hnc08MAC, "limit_pending_sync", true); e != nil {
@@ -46,6 +46,10 @@ func TestLimitPendingIPv6OnlyAttachment(t *testing.T) {
 				}
 			case "retired IPv4":
 				limitTestDevices(t, dir, fmt.Sprintf("{%q:{%q:%q,%q:true}}", alt, "ip", hnc08IP, "online"))
+			case "known without IPv4":
+				limitTestDevices(t, dir, fmt.Sprintf(`{%q:{"iface":%q,"ip":"","last_seen":%d}}`, hnc08MAC, hnc08Iface, time.Now().Unix()))
+			case "different interface":
+				limitTestDevices(t, dir, fmt.Sprintf(`{%q:{"iface":"wlan77","ip":"","last_seen":%d}}`, hnc08MAC, time.Now().Unix()))
 			case "offline":
 				limitTestDevices(t, dir, fmt.Sprintf("{%q:{%q:false}}", hnc08MAC, "online"))
 			case "malformed":
@@ -74,11 +78,11 @@ func TestLimitPendingIPv6OnlyAttachment(t *testing.T) {
 				return nil
 			}
 			n := syncPendingOnlineDeviceLimits(dir)
-			want := mode == "empty" || mode == "missing" || mode == "retired IPv4"
+			want := mode == "empty" || mode == "missing" || mode == "retired IPv4" || mode == "known without IPv4"
 			if want && (n != 1 || k.countUpserts(0) == 0 || probes < 2) || !want && (n != 0 || k.countUpserts(0)+k.countDeletes(0) != 0) {
 				t.Fatalf("attached=%d probes=%d writes=%d", n, probes, k.countUpserts(0))
 			}
-			if (mode == "offline" || mode == "malformed") && probes != 0 {
+			if (mode == "offline" || mode == "malformed" || mode == "different interface") && probes != 0 {
 				t.Fatalf("ignored explicit offline/broken source: probes=%d", probes)
 			}
 			checkSchedule(t, dir, !want, "")

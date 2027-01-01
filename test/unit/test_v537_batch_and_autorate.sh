@@ -41,10 +41,17 @@ cat > "$HNC_DIR/run/ip_app_map.flat" <<'EOF'
 203.0.113.11 bilibili aa:bb:cc:dd:ee:01
 2408:8000::10 bilibili aa:bb:cc:dd:ee:01
 EOF
+# 远端应用地址和客户端的 IPv6 邻居是两份独立证据。另一台设备不能进入目标子链。
+mock_set_stdout ip '2001:db8:43::10 dev wlan2 lladdr aa:bb:cc:dd:ee:01 REACHABLE
+2001:db8:43::11 dev wlan2 lladdr aa:bb:cc:dd:ee:02 REACHABLE'
 sh "$HNC_DIR/bin/apply_app_limits.sh"
+assert_exit_zero "$?" "双栈限速批次读回成功" &&
+assert_mock_called "ip|-6 neigh show dev wlan2" "核对热点接口的 IPv6 邻居" &&
 assert_eq "1" "$(grep -c '^iptables-restore|.*--noflush' "$MOCK_LOG")" "single v4 --noflush commit" &&
 assert_eq "1" "$(grep -c '^ip6tables-restore|.*--noflush' "$MOCK_LOG")" "single v6 --noflush commit" &&
 assert_contains "$(cat "$MOCK_LOG.v4batch")" "-A HNC_AL_C1 -s 203.0.113.10 -j MARK --set-xmark 0x04000000/0xfc000000" "v4 rule in batch" &&
+assert_contains "$(cat "$MOCK_LOG.v6batch")" "-A HNC_APP_LIMIT_DOWN -d 2001:db8:43::10 -g HNC_AL_C1" "客户端 IPv6 进入对应子链" &&
+assert_not_contains "$(cat "$MOCK_LOG.v6batch")" "2001:db8:43::11" "不得匹配其他设备的 IPv6" &&
 assert_contains "$(cat "$MOCK_LOG.v6batch")" "-A HNC_AL_C1 -s 2408:8000::10 -j MARK --set-xmark 0x04000000/0xfc000000" "v6 rule in batch" &&
 test_pass
 mock_teardown

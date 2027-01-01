@@ -9,6 +9,11 @@ import (
 	"time"
 )
 
+// 固定时钟用例与服务循环共用同一条调度路径。
+func (c *limitCtl) tick(now time.Time) {
+	c.runTick(func() time.Time { return now })
+}
+
 var tzCST = time.FixedZone("CST", 8*3600)
 
 // 2026-09-28 是周一。
@@ -139,12 +144,16 @@ func TestEvalQuota(t *testing.T) {
 		{0, 8 * g, "warn", false, ""},
 	}
 	for _, c := range cases {
-		s, e, p := evalQuota(q, c.d, c.m)
+		got := evalQuota(q, c.d, c.m)
+		s, e, p := got.state, got.overDay || got.overMonth, got.period
 		if s != c.state || e != c.exc || p != c.period {
 			t.Errorf("%d/%d: %s %v %s", c.d, c.m, s, e, p)
 		}
 	}
-	if s, e, _ := evalQuota(&quotaPolicy{MonthlyGB: 1}, 100*g, 0); e || s != "ok" {
+	if got := evalQuota(q, g, 10*g); !got.overDay || !got.overMonth || got.period != "daily" || got.state != "exceeded" {
+		t.Errorf("日月同时达限时应分别记录，视图优先展示日配额，实际 %+v", got)
+	}
+	if got := evalQuota(&quotaPolicy{MonthlyGB: 1}, 100*g, 0); got.overDay || got.overMonth || got.state != "ok" {
 		t.Errorf("daily 0 = no daily limit")
 	}
 }
@@ -186,11 +195,12 @@ func TestParseWindows(t *testing.T) {
 // ── 控制器集成(假 apply 模拟 apply_device_rule.sh 对 rules.json 的写入) ──
 
 type ctlFixture struct {
-	t     *testing.T
-	dir   string
-	rules map[string]limitRule
-	calls []string
-	c     *limitCtl
+	t       *testing.T
+	dir     string
+	rules   map[string]limitRule
+	calls   []string
+	c       *limitCtl
+	advance func(time.Time)
 }
 
 func newFixture(t *testing.T) *ctlFixture {
@@ -231,16 +241,39 @@ func (f *ctlFixture) writeRules() {
 func (f *ctlFixture) writeDevices(counters map[string][2]int64) {
 	m := map[string]interface{}{}
 	for mac, c := range counters {
-		m[mac] = map[string]interface{}{"ip": "192.168.43.10", "rx_bytes": c[0], "tx_bytes": c[1]}
+		// 该夹具的计数仅来自 IPv4，复位时有分族凭据。纯合计的旧表另有回归。
+		m[mac] = map[string]interface{}{"ip": "192.168.43.10", "rx_bytes": c[0], "tx_bytes": c[1], "stats_families": [4]int64{c[0], c[1]}}
 	}
 	b, _ := json.Marshal(m)
 	os.WriteFile(filepath.Join(f.dir, "data", "devices.json"), b, 0o644)
 }
 
+// 这些排程用例跨过真实日界，开机时间和墙钟必须一起推进。
+// 改钟、休眠等分别控制两个时间源的用例继续使用原夹具。
+func scheduledFixture(t *testing.T) *ctlFixture {
+	f := newFixture(t)
+	mono := fakeMono(t)
+	var start time.Time
+	f.advance = func(now time.Time) {
+		if start.IsZero() {
+			start = now
+		}
+		*mono = time.Hour + now.Sub(start)
+	}
+	return f
+}
+
+func (f *ctlFixture) tickAt(now time.Time) {
+	if f.advance != nil {
+		f.advance(now)
+	}
+	f.c.tick(now)
+}
+
 func (f *ctlFixture) tickExpect(now time.Time, wantCalls int, why string) {
 	f.t.Helper()
 	f.calls = nil
-	f.c.tick(now)
+	f.tickAt(now)
 	if len(f.calls) != wantCalls {
 		f.t.Fatalf("%s: apply called %d times (%v), want %d", why, len(f.calls), f.calls, wantCalls)
 	}
@@ -254,7 +287,7 @@ func (f *ctlFixture) alerts() int {
 const tMAC = "aa:bb:cc:dd:ee:01"
 
 func TestLimitCtlScheduleIdempotent(t *testing.T) {
-	f := newFixture(t)
+	f := scheduledFixture(t)
 	f.rules[tMAC] = limitRule{DownKbit: 10000, UpKbit: 5000}
 	f.writeRules()
 	f.writeDevices(map[string][2]int64{tMAC: {0, 0}})
@@ -293,7 +326,7 @@ func TestLimitCtlScheduleIdempotent(t *testing.T) {
 }
 
 func TestLimitCtlQuotaRolloverRestoresManual(t *testing.T) {
-	f := newFixture(t)
+	f := scheduledFixture(t)
 	g := int64(bytesPerGB)
 	f.rules[tMAC] = limitRule{DownKbit: 10000}
 	f.writeRules()
@@ -342,7 +375,7 @@ func TestLimitCtlQuotaRolloverRestoresManual(t *testing.T) {
 }
 
 func TestLimitCtlQuotaBlockMonthly(t *testing.T) {
-	f := newFixture(t)
+	f := scheduledFixture(t)
 	g := int64(bytesPerGB)
 	f.writeDevices(map[string][2]int64{tMAC: {0, 0}})
 	f.c.actionQuotaSet(map[string]string{"mac": tMAC, "monthly_gb": "2", "action": "block"})
@@ -377,7 +410,7 @@ func TestLimitCtlSimMACNeverApplied(t *testing.T) {
 }
 
 func TestLimitCtlUnreadableRulesSkips(t *testing.T) {
-	f := newFixture(t)
+	f := scheduledFixture(t)
 	f.rules[tMAC] = limitRule{DownKbit: 10000}
 	f.writeRules()
 	f.writeDevices(map[string][2]int64{tMAC: {0, 0}})
@@ -443,7 +476,7 @@ func rc2Hex2(b int) string {
 }
 
 func TestLimitPolicyRC2PasserbyCapAndRollover(t *testing.T) {
-	f := newFixture(t)
+	f := scheduledFixture(t)
 	t0 := at(1, 10, 0)
 
 	// 1. Offline passerby random MACs + online 0-byte passerby random MAC must not pollute persisted state
@@ -453,7 +486,7 @@ func TestLimitPolicyRC2PasserbyCapAndRollover(t *testing.T) {
 	}
 	rawDevs, _ := json.Marshal(devsMap)
 	_ = os.WriteFile(filepath.Join(f.dir, "data", "devices.json"), rawDevs, 0o644)
-	f.c.tick(t0)
+	f.tickAt(t0)
 	if _, ok := f.c.st.Devices["da:00:00:00:00:01"]; ok {
 		t.Fatal("offline zero-byte policy-less passerby MAC must not enter c.st.Devices")
 	}
@@ -466,7 +499,7 @@ func TestLimitPolicyRC2PasserbyCapAndRollover(t *testing.T) {
 	devsMap["da:00:00:00:00:02"] = map[string]interface{}{"ip": "", "rx_bytes": 0, "tx_bytes": 0}
 	rawDevs, _ = json.Marshal(devsMap)
 	_ = os.WriteFile(filepath.Join(f.dir, "data", "devices.json"), rawDevs, 0o644)
-	f.c.tick(t0.Add(time.Minute))
+	f.tickAt(t0.Add(time.Minute))
 	if _, ok := f.c.st.Devices["da:00:00:00:00:02"]; ok {
 		t.Fatal("zero-byte passerby MAC must be evicted once offline")
 	}
@@ -484,14 +517,14 @@ func TestLimitPolicyRC2PasserbyCapAndRollover(t *testing.T) {
 	}
 	rawMany, _ := json.Marshal(many)
 	_ = os.WriteFile(filepath.Join(f.dir, "data", "devices.json"), rawMany, 0o644)
-	f.c.tick(t0.Add(2 * time.Minute))
+	f.tickAt(t0.Add(2 * time.Minute))
 	for i := 0; i < 600; i++ {
 		mac := "06:aa:bb:cc:" + rc2Hex2(i/256) + ":" + rc2Hex2(i%256)
 		many[mac] = map[string]interface{}{"ip": "", "rx_bytes": 500, "tx_bytes": 200}
 	}
 	rawMany, _ = json.Marshal(many)
 	_ = os.WriteFile(filepath.Join(f.dir, "data", "devices.json"), rawMany, 0o644)
-	f.c.tick(t0.Add(3 * time.Minute))
+	f.tickAt(t0.Add(3 * time.Minute))
 	if len(f.c.st.Devices) > limitMaxTrackedDevices {
 		t.Fatalf("tracked devices=%d exceeds cap %d", len(f.c.st.Devices), limitMaxTrackedDevices)
 	}
@@ -503,7 +536,7 @@ func TestLimitPolicyRC2PasserbyCapAndRollover(t *testing.T) {
 	f.c.logged["06:aa:bb:cc:00:01"] = "old error"
 	_ = os.WriteFile(filepath.Join(f.dir, "data", "devices.json"), []byte(`{}`), 0o644)
 	tFuture := t0.Add(32 * 24 * time.Hour)
-	f.c.tick(tFuture)
+	f.tickAt(tFuture)
 	if len(f.c.logged) != 0 {
 		t.Fatalf("expected c.logged cleared on day rollover, got %v", f.c.logged)
 	}
@@ -523,3 +556,66 @@ func TestLimitPolicyRC2PasserbyCapAndRollover(t *testing.T) {
 	}
 }
 
+// 失败的编辑既不能立即改变已发布的版本，也不能在下轮调度偷偷生效。
+func TestPolicyEditWriteRollback(t *testing.T) {
+	f := policyNight(t, true)
+	if r := f.c.actionQuotaSet(map[string]string{"mac": tMAC, "daily_gb": "1", "action": "block"}); !r.OK {
+		t.Fatal(r)
+	}
+	f.tickAt(at(28, 21, 59))
+	before := policyEditorRow(f.c)
+	path := f.c.policyPath()
+	if err := os.Rename(path, path+".bak"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		edit func(map[string]string) actionResp
+	}{
+		{"quota_set", f.c.actionQuotaSet},
+		{"quota_clear", f.c.actionQuotaClear},
+		{"schedule_set", f.c.actionScheduleSet},
+		{"schedule_clear", f.c.actionScheduleClear},
+	} {
+		r := tc.edit(map[string]string{"mac": tMAC, "daily_gb": "2", "windows": `[{"start":"00:00","end":"00:00","block":true}]`})
+		if r.OK || r.Error != "write failed" {
+			t.Fatalf("%s 写入失败却返回 %+v", tc.name, r)
+		}
+		check := func() {
+			row := policyEditorRow(f.c)
+			if row["quota_revision"] != before["quota_revision"] || row["schedule_revision"] != before["schedule_revision"] || row["effective"].(map[string]any)["policy_pending"] == true {
+				t.Fatalf("%s 污染原策略 %+v", tc.name, row)
+			}
+		}
+		check()
+		f.tickExpect(at(28, 21, 59), 0, tc.name)
+		check()
+	}
+}
+
+func TestPolicyFirstQuotaNeedsZeroCheckpoint(t *testing.T) {
+	f := newFixture(t)
+	f.writeDevices(map[string][2]int64{tMAC: {0, 0}})
+	f.tickAt(at(28, 21, 10))
+	path := f.c.statePath()
+	if err := os.Rename(path, path+".bak"); err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if r := f.c.actionQuotaSet(map[string]string{"mac": tMAC, "daily_gb": "1", "action": "block"}); r.OK || r.Error != "write failed" {
+		t.Fatal(r)
+	}
+	if _, err := os.Stat(f.c.policyPath()); !os.IsNotExist(err) {
+		t.Fatalf("零基线保存失败后不应写策略 %v", err)
+	}
+	f.writeDevices(map[string][2]int64{tMAC: {2 * bytesPerGB, 0}})
+	f.tickExpect(at(28, 21, 11), 0, "零基线落盘失败")
+	if policyEditorRow(f.c)["quota"] != nil || f.alerts() != 0 {
+		t.Fatal("未提交的配额不应显示或告警")
+	}
+}

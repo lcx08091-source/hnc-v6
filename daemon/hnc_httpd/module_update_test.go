@@ -277,3 +277,59 @@ func TestModuleUpdateReadback(t *testing.T) {
 		}
 	}
 }
+
+func TestModuleUpdatePinnedFailure(t *testing.T) {
+	s := notifServer621(t)
+	oldTransport, oldVersion, oldCode := http.DefaultTransport, version, versionCode
+	t.Cleanup(func() { http.DefaultTransport, version, versionCode = oldTransport, oldVersion, oldCode })
+	version, versionCode = "v6.5.0-rc.1", "6049301"
+	manifest := moduleManifest{Version: "v6.5.0-rc.2", Code: 6049302}
+	http.DefaultTransport = moduleUpdateTransport(func(*http.Request) (*http.Response, error) {
+		manifest.Zip = manifest.packageURL("arm64")
+		manifest.Changelog = hncUpdateRaw + manifest.Version + "/CHANGELOG.md"
+		raw, err := json.Marshal(manifest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(string(raw)))}, nil
+	})
+	write := func(file, body string) { writeFileT(t, s.hncDir+"/data/"+file, body) }
+	write("runtime_version", "6049301")
+	write("rollback.json", `{"record_id":"current","action":"rolled_back","from":"6049302","to":"6049301","at":1}`)
+	check := func(blocked bool) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		s.apiModuleUpdate(w, httptest.NewRequest("GET", "/api/module_update?channel=dev", nil))
+		var out struct {
+			Rollback *rollbackOut
+			Download string `json:"download_url"`
+			Release  string `json:"release_url"`
+		}
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &out) != nil {
+			t.Fatal(w.Body.String())
+		}
+		if blocked {
+			if out.Rollback == nil || !out.Rollback.Pinned || out.Release != "" || out.Download != "" {
+				t.Fatalf("仍在推荐钉住的失败包 %s", w.Body.String())
+			}
+		} else if out.Release != hncReleases+"tag/"+manifest.Version || out.Download != manifest.packageURL(runtime.GOARCH) {
+			t.Fatalf("误伤可用包 %s", w.Body.String())
+		}
+	}
+	check(false)
+	write("rollback.pinned", "6049302")
+	check(true)
+	write("rollback.ack", "current\n")
+	check(true)
+	manifest.Version, manifest.Code = "v6.5.0-rc.3", 6049303
+	check(false)
+	manifest.Version, manifest.Code = "v6.5.0-rc.2", 6049302
+	write("runtime_version", "6049302")
+	check(false)
+	write("runtime_version", "6049301")
+	version, versionCode = "v6.4.0", "6040000"
+	check(false)
+	version, versionCode = "v6.5.0-rc.1", "6049301"
+	write("rollback.pinned", "6049303")
+	check(false)
+}

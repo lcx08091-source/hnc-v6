@@ -97,7 +97,11 @@ func TestRMAC620ReconnectBetweenCandidates(t *testing.T) {
 	start := time.Now().Add(-6 * time.Second)
 	seedAuto620(t, dir, start)
 	f := loadMacMergeFile(dir)
-	f.Profiles[firstOld], f.Profiles[firstNew] = f.Profiles[mmOld], f.Profiles[mmNew]
+	// 两对地址各自有独立证据，避免同分歧义先于重连检查拦住本用例。
+	f.Profiles[firstOld], f.Profiles[firstNew] = cloneMacProfile(f.Profiles[mmOld]), cloneMacProfile(f.Profiles[mmNew])
+	for _, mac := range []string{firstOld, firstNew} {
+		f.Profiles[mac].DHCPName, f.Profiles[mac].MDNSName = "Living-Room-Tablet", "Tablet-Living-Room"
+	}
 	f.Suggestions[firstNew] = []macMergeCand{{OldMAC: firstOld, Score: 93, Ts: start.Unix()}}
 	if err := saveMacMergeFile(dir, f); err != nil {
 		t.Fatal(err)

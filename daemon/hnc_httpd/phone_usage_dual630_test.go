@@ -2,6 +2,7 @@ package main
 
 import (
 	"hnc.io/dpid/alert"
+	"hnc.io/dpid/bytestats"
 	"os"
 	"path/filepath"
 	"strings"
@@ -42,12 +43,13 @@ func usageDual630(t *testing.T) (string, *puEngine, *calibrator, *[]alert.Alert)
 }
 
 func usageNetstat630(id int, rx uint64, hoursAgo int64) *nsKey {
-	return &nsKey{Section: "xt", Full: true, Idents: []nsIdent{{Type: "MOBILE", SubID: id, Metered: 1}}, UID: nsUIDAll, Set: "ALL", Tag: "0x0", BucketSec: 3600, Buckets: []nsBucket{{St: calNow.Unix() - 3600*hoursAgo, Rx: rx}}}
+	return &nsKey{Section: "xt", History: bytestats.HistoryComplete, Idents: []nsIdent{{Type: "MOBILE", SubID: id, Metered: 1}}, UID: nsUIDAll, Set: "ALL", Tag: "0x0", BucketSec: 3600, Buckets: []nsBucket{{St: calNow.Unix() - 3600*hoursAgo, Rx: rx}}}
 }
 func usageCal630(day *puDay, keys ...*nsKey) *calResult {
 	r := calCompute(calInput{Now: calNow, CycleStart: calCycle, Days: []*puDay{day}, Earliest: "20260831",
-		Subs: []calSub{{SubID: 2, SlotIndex: 0, Name: "A"}, {SubID: 3, SlotIndex: 1, Name: "B"}},
-		Xt:   &nsDump{Keys: keys, Sections: map[string]bool{"xt": true}, FullSec: map[string]bool{"xt": true}},
+		Coverage: puCoverage{From: calCycle.Unix(), Through: calNow.Unix()},
+		Subs:     []calSub{{SubID: 2, SlotIndex: 0, Name: "A"}, {SubID: 3, SlotIndex: 1, Name: "B"}},
+		Xt:       &nsDump{Keys: keys, Sections: map[string]bool{"xt": true}, FullSec: map[string]bool{"xt": true}},
 	})
 	return &r
 }
@@ -129,7 +131,7 @@ func TestUsage630ClearAndRenew(t *testing.T) {
 	check := func(s1, s2 uint64) {
 		t.Helper()
 		r := e.report("cycle", calNow)["by_sim"].([]map[string]interface{})
-		u := puCalPreferUsed(dir, puLoadConfig(dir), calCycle, calNow, puAggSIM([]*puDay{d}))
+		u := puCalPreferUsed(calSnapshot(dir), puLoadConfig(dir), calCycle, calNow, puAggSIM([]*puDay{d}))
 		if r[0]["cycle_used"] != s1 || r[1]["cycle_used"] != s2 || u[1].Rx+u[1].Tx != s1 || u[2].Rx+u[2].Tx != s2 {
 			t.Fatalf("panel=%v alerts=%v", r, u)
 		}
@@ -152,21 +154,24 @@ func TestUsage630UnmappedSubscription(t *testing.T) {
 	active := puSIM{Slot: 2, Carrier: "B"}
 	present := map[int]puSIM{2: active}
 	for _, slot := range []int{0, 1, 3} {
-		r := &calResult{NetstatsOK: true, TodayDate: today, NetstatsCellBySim: []calCellSim{
-			{Slot: 2, Total: 10 * mib, TodayTotal: 10 * mib},
+		r := &calResult{NetstatsOK: true, WindowFull: true, TodayDate: today, NetstatsCellBySim: []calCellSim{
+			{Slot: 2, Total: puGiB + mib, TodayTotal: puGiB + mib},
 			{Slot: slot, Total: puGiB, TodayTotal: puGiB},
 		}}
-		if s, _ := puPickUniqueCellSlot(r, 2, present, true); s != 0 {
-			t.Errorf("other slot %d: selected %d", slot, s)
-		}
 		d := newPuDay(today)
 		key := "0|" + puUnknownSIM
 		d.Cell[key] = [2]uint64{puGiB, mib}
-		if puReconcileDayUnknownSIMWithCal(d, active, 2, r) || d.Cell[key] != [2]uint64{puGiB, mib} {
-			t.Errorf("other slot %d: altered unresolved bytes: %+v", slot, d.Cell)
+		// 归属只影响本次展示，不能在原日账上删除未知桶。
+		agg := puAggSIM([]*puDay{d})
+		s, carrier := puPickUniqueCellSlot(r, 2, present, true, agg)
+		if raw, n := puReconcileAndStripInvalidSlots(agg, 2, s, carrier); raw != puGiB+mib || n != raw || agg[2] != nil {
+			t.Errorf("other slot %d: altered unresolved bytes: %+v", slot, agg)
 		}
 		r.NetstatsCellBySim[1] = calCellSim{Slot: slot}
-		if s, _ := puPickUniqueCellSlot(r, 2, present, true); s != 2 || !puReconcileDayUnknownSIMWithCal(d, active, 2, r) {
+		agg = puAggSIM([]*puDay{d})
+		s, carrier = puPickUniqueCellSlot(r, 2, present, true, agg)
+		if raw, n := puReconcileAndStripInvalidSlots(agg, 2, s, carrier); raw != 0 || n != 0 || agg[2] == nil ||
+			agg[2].Rx != puGiB || agg[2].Tx != mib || d.Cell[key] != [2]uint64{puGiB, mib} {
 			t.Errorf("empty subscription %d blocked unambiguous assignment", slot)
 		}
 	}

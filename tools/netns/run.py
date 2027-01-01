@@ -44,7 +44,7 @@ def ui_transfer(lab):
 
 
 def run(mode):
-    require(mode in ("smoke", "layout", "renew", "rates", "steady", "ui", "control", "recovery", "drain", "stacked", "full"), "未知测试组")
+    require(mode in ("smoke", "layout", "renew", "rates", "steady", "ui", "control", "recovery", "drain", "stacked", "multiport", "full"), "未知测试组")
     lab = Sandbox()
     result = {"started_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
               "suite": mode, "environment": lab.info, "completed": False}
@@ -60,10 +60,13 @@ def run(mode):
         if mode == "renew":
             os.environ["HNC_V6_GRACE"] = "12"
         lab.boot()
-        if mode != "stacked":
+        if mode not in ("stacked", "multiport"):
             lab.limit(20)
         lab.start_tls()
         write("info.json", lab.info)
+        if mode == "multiport":
+            from multiport import multiport
+            multiport(lab, result)
         if mode == "stacked":
             from shaping import stacked
             stacked(lab, result)

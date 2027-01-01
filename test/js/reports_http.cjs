@@ -29,17 +29,17 @@ function fixture(url) {
   return {};
 }
 
-module.exports = async function panel(browser, saved, intercept) {
+module.exports = async function panel(browser, saved, intercept, layout='fusion') {
   const page = await browser.newPage({viewport:{width:390,height:844}, locale:'zh-CN',
     isMobile:true, hasTouch:true, reducedMotion:'reduce', serviceWorkers:'block',offline:true});
   const errors = [], calls = [];
   page.setDefaultTimeout(10000);
   page.on('pageerror',error => errors.push(error.message));
-  await page.addInitScript(first => {
+  await page.addInitScript(({first,layout}) => {
     localStorage.setItem('hnc6.style','liquid');
-    localStorage.setItem('hnc6.lg_layout','fusion');
+    localStorage.setItem('hnc6.lg_layout',layout);
     localStorage.setItem('hnc6.page',first);
-  }, saved);
+  }, {first:saved, layout});
   await page.route('**/*',async route => {
     const req = route.request(), url = new URL(req.url()), p = url.pathname;
     if (url.origin === origin) {

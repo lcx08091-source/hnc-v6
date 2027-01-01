@@ -10,6 +10,12 @@ repair_setup() {
     echo '{"devices":{},"client_isolation_enabled":true}' > "$HNC_DIR/data/rules.json"
     echo '{"tc_htb":true,"uplink_supported":true}' > "$HNC_DIR/run/capabilities.json"
     echo 'echo wlan2' > "$HNC_DIR/bin/device_detect.sh"
+    cat > "$HNC_DIR/bin/hnc_iface.sh" <<'STUB'
+case "$1" in
+    targets) echo 'wlan2 5'; echo 'ap0 9' ;;
+    *) echo wlan2 ;;
+esac
+STUB
     : > "$HNC_DIR/run/actions"
     for f in iptables_manager tc_manager capability_probe whitelist_sync quic_block_sync connblock_sync \
             encdns_sync webui_guard hnc_offload_guard apply_app_limits apply_app_qos; do
@@ -308,3 +314,55 @@ assert_contains "$(cat "$rr/actions")" 'apply_app_qos' &&
 assert_eq 'iface ap0
 dev 5 aa:bb:cc:dd:ee:05' "$(cat "$rr/app_qos.plan")" && test_pass
 mock_teardown
+
+test_start "watchdog：绑定后角色变为上游时，拒绝初始化，不修改防火墙或根队列"
+repair_setup
+echo PENDING > "$rr/hnc_state"
+echo "exit 1" > "$HNC_DIR/bin/hnc_iface.sh"
+repair_action full_init wlan2 192.168.43.1 5
+assert_eq 75 "$repair_rc" &&
+assert_eq '' "$(cat "$rr/actions")" &&
+assert_eq PENDING "$(cat "$rr/hnc_state")" && test_pass
+mock_teardown
+
+for phase in restore_aux restore_rules tc_uplink_healthy; do
+    test_start "watchdog $phase：旧活动口已转为上游，保留待办且不再补挂"
+    repair_setup
+    echo 'wlan2 5 security' > "$rpc"
+    echo 'echo "ap0 9"' > "$HNC_DIR/bin/hnc_iface.sh"
+    repair_action "$phase" wlan2 5
+    assert_eq 75 "$repair_rc" "$(cat "$rr/actions")" &&
+    assert_eq '' "$(cat "$rr/actions")" &&
+    assert_eq 'wlan2 5 security' "$(repair_stage)" &&
+    assert_file_not_exists "$rr/ensure_tc_uplink.last_retry" &&
+    assert_file_not_exists "$rr/tc_restore_pending" && test_pass
+    mock_teardown
+done
+
+test_start "watchdog：能力探测后旧口已转为上游，不得下发防火墙和 TC 规则"
+repair_setup
+echo PENDING > "$rr/hnc_state"
+echo 'echo "exit 1" > "$HNC_DIR/bin/hnc_iface.sh"' > "$HNC_DIR/bin/capability_probe.sh"
+repair_action full_init wlan2 192.168.43.1 5
+assert_eq 75 "$repair_rc" &&
+assert_eq '' "$(cat "$rr/actions")" &&
+assert_eq PENDING "$(cat "$rr/hnc_state")" && test_pass
+mock_teardown
+
+for supported in true false; do
+    test_start "watchdog 上行能力 $supported：读取期间接口同名重建，不继承旧代修复或降级"
+    repair_setup
+    cat > "$HNC_DIR/bin/hnc_capability_read.sh" <<STUB
+hnc_cap_read() {
+    echo 15 > "$HNC_SYS_NET/wlan2/ifindex"
+    echo "$supported"
+}
+STUB
+    echo "echo 'wlan2 15'" > "$HNC_DIR/bin/hnc_iface.sh"
+    repair_action tc_uplink_healthy wlan2 5
+    assert_eq 75 "$repair_rc" "$(cat "$rr/actions")" &&
+    assert_eq '' "$(cat "$rr/actions")" &&
+    assert_file_not_exists "$rr/ensure_tc_uplink.last_retry" &&
+    assert_file_not_exists "$rr/uplink_unsupported" && test_pass
+    mock_teardown
+done

@@ -14,6 +14,7 @@
 # getprop 用 PATH 前置的假脚本(读 FAKE_ABI / FAKE_ABILIST)。
 
 ROOT="$HNC_REPO_ROOT"
+. "$ROOT/test/fixtures/runtime_manifest.sh"
 NATIVE="hotspotd hnc_ipc mdns_resolve hnc_tc_ingress hnc_clsact_ctl hnc_launcher fork_probe hnc_dpid hnc_watchdog"
 
 # $1 = 路径, $2 = arm64|arm
@@ -43,6 +44,7 @@ mk_module() {
         case "$ov" in armeabi-v7a) ova=arm ;; *) ova=arm64 ;; esac
         for b in $NATIVE hnc_httpd; do mk_elf "$m/bin/$ov/$b" "$ova"; done
     fi
+    fixture_runtime_manifest "$m"
 }
 
 # 假 getprop
@@ -65,7 +67,7 @@ EOF
 run_customize() {
     local m="$1"
     ( PATH="$HNC_TEST_DIR/fakebin:$PATH"; export PATH FAKE_ABI FAKE_ABILIST
-      MODPATH="$m" sh "$m/customize.sh" ) > "$HNC_TEST_DIR/out" 2>&1
+      HNC_TEST_MODE=1 MODPATH="$m" sh "$m/customize.sh" ) > "$HNC_TEST_DIR/out" 2>&1
 }
 
 elf_abi() { ( . "$ROOT/bin/hnc_arch.sh"; hnc_arch_elf_abi "$1" ); }

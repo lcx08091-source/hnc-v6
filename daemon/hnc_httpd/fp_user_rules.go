@@ -3,7 +3,7 @@
 // 存储 data/dpi_user_rules.json:
 //
 //	{"schema":1,"rules":[{"id","kind":"domain|ip|ja4","value","port","app_id","app_name",
-//	  "category","mac","created","expires"}]}
+//	  "category","mac","scope","created","expires"}]}
 //
 // 三种规则:
 //   - domain: 后缀匹配连接目的 IP 的反查域名(dpi_ipname)。永久。
@@ -22,13 +22,14 @@
 //
 // 动作(/api/action):
 //
-//	dpi_correct      {mac?, dst_ip?, dst_port?, name?, ja4?, app_id, app_name?, category?, kinds?}
+//	dpi_correct      {mac?, src_ip?, src_port?, proto?, dst_ip?, dst_port?, hotspot_session_ns?, name?, ja4?, app_id?, app_name?, category?, kinds?, scope?}
 //	dpi_correct_list {}            → detail = JSON 数组(同 /api/dpi_fp 的 user_rules)
 //	dpi_correct_del  {id} | {all:"true"}
 package main
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -47,6 +48,7 @@ import (
 const (
 	dpiUserIPTTL     = 7 * 24 * time.Hour
 	dpiUserMaxRules  = 512
+	dpiUserMaxBytes  = 1 << 20
 	dpiUserMaxPerApp = 64
 )
 
@@ -58,7 +60,8 @@ type dpiUserRule struct {
 	AppID    string `json:"app_id"`
 	AppName  string `json:"app_name,omitempty"`
 	Category string `json:"category,omitempty"`
-	MAC      string `json:"mac,omitempty"` // 纠正时所在的设备(仅记录, 规则对所有设备生效)
+	MAC      string `json:"mac,omitempty"`   // 旧规则只记录来源设备
+	Scope    string `json:"scope,omitempty"` // device 限定该 MAC 的 IP+端口规则
 	Created  int64  `json:"created"`
 	Expires  int64  `json:"expires,omitempty"`
 }
@@ -88,24 +91,53 @@ type dpiUserRuleSet struct {
 var dpiUserRulesCur atomic.Pointer[dpiUserRuleSet]
 
 var dpiUserRulesCache struct {
-	mu  sync.Mutex
-	key string
+	mu   sync.Mutex
+	path string
+	file os.FileInfo
 }
 
 func dpiUserRulesPath(hncDir string) string {
 	return filepath.Join(hncDir, "data", "dpi_user_rules.json")
 }
 
-func readDPIUserRules(hncDir string) []dpiUserRule {
-	b, err := os.ReadFile(dpiUserRulesPath(hncDir))
-	if err != nil || len(b) > 1<<20 {
-		return nil
+// 读取失败不能当作空表继续写，否则会覆盖用户已有的全部纠正。
+func loadDPIUserRules(hncDir string) ([]dpiUserRule, error) {
+	b, err := readDPIRulesFile(dpiUserRulesPath(hncDir), dpiUserMaxBytes)
+	if os.IsNotExist(err) {
+		return nil, nil
 	}
+	if err != nil {
+		return nil, fmt.Errorf("无法读取识别纠正记录，原件已保留: %w", err)
+	}
+	return decodeDPIUserRules(b)
+}
+
+func decodeDPIUserRules(b []byte) ([]dpiUserRule, error) {
 	var f dpiUserRuleFile
-	if json.Unmarshal(b, &f) != nil {
-		return nil
+	if json.Unmarshal(b, &f) != nil || f.Rules == nil || (f.Schema != 0 && f.Schema != 1) {
+		return nil, fmt.Errorf("dpi_user_rules.json 格式或版本异常，原件已保留")
 	}
-	return f.Rules
+	for i := range f.Rules {
+		r := &f.Rules[i]
+		switch r.Scope {
+		case "", "all":
+			r.Scope = ""
+		case "device":
+			r.MAC = strings.ToLower(r.MAC)
+			if r.Kind != "ip" || !validMAC(r.MAC) || r.Port <= 0 || r.Port > 65535 || net.ParseIP(r.Value) == nil {
+				return nil, fmt.Errorf("dpi_user_rules.json 第 %d 条设备规则缺少有效的地址、端口或设备，原件已保留", i+1)
+			}
+		default:
+			return nil, fmt.Errorf("dpi_user_rules.json 第 %d 条规则的作用范围不受支持，原件已保留", i+1)
+		}
+	}
+	return f.Rules, nil
+}
+
+// 仅供只读的限速与封锁推导。读取失败时本轮不添加额外目标。
+func readDPIUserRules(hncDir string) []dpiUserRule {
+	rules, _ := loadDPIUserRules(hncDir)
+	return rules
 }
 
 func buildDPIUserRuleSet(rules []dpiUserRule) *dpiUserRuleSet {
@@ -130,53 +162,68 @@ func buildDPIUserRuleSet(rules []dpiUserRule) *dpiUserRuleSet {
 	return set
 }
 
-// dpiUserRulesRefresh 按 mtime/size 重载并发布到全局(无变化不重建)。
+// 按文件身份、时间和大小重载。临时读错时保留同目录的有效快照，下轮继续尝试。
 func dpiUserRulesRefresh(hncDir string) {
 	p := dpiUserRulesPath(hncDir)
-	key := p + ":-"
-	if st, err := os.Stat(p); err == nil {
-		key = p + ":" + strconv.FormatInt(st.ModTime().UnixNano(), 10) + ":" + strconv.FormatInt(st.Size(), 10)
-	}
 	dpiUserRulesCache.mu.Lock()
 	defer dpiUserRulesCache.mu.Unlock()
-	if key == dpiUserRulesCache.key && dpiUserRulesCur.Load() != nil {
+	st, err := os.Lstat(p)
+	if err != nil && !os.IsNotExist(err) {
 		return
 	}
-	dpiUserRulesCache.key = key
-	set := buildDPIUserRuleSet(readDPIUserRules(hncDir))
-	if set.n == 0 {
-		dpiUserRulesCur.Store(&dpiUserRuleSet{})
+	if p == dpiUserRulesCache.path && sameStatusFile(st, dpiUserRulesCache.file) && dpiUserRulesCur.Load() != nil {
 		return
 	}
-	dpiUserRulesCur.Store(set)
+	rules, err := loadDPIUserRules(hncDir)
+	if err != nil {
+		if p != dpiUserRulesCache.path {
+			dpiUserRulesCur.Store(nil)
+		}
+		return
+	}
+	dpiUserRulesCache.path, dpiUserRulesCache.file = p, st
+	dpiUserRulesCur.Store(buildDPIUserRuleSet(rules))
 }
 
 // dpiUserRulesReset 测试用: 清掉全局规则集
 func dpiUserRulesReset() {
 	dpiUserRulesCache.mu.Lock()
-	dpiUserRulesCache.key = ""
-	dpiUserRulesCache.mu.Unlock()
+	defer dpiUserRulesCache.mu.Unlock()
+	dpiUserRulesCache.path, dpiUserRulesCache.file = "", nil
 	dpiUserRulesCur.Store(nil)
 }
 
+// 在线查询每次用最新快照，历史评估可固定同一份规则集完成整批匹配。
 // dpiUserMatchIP: port > 0 时端口专属规则与任意端口规则都算; port == 0 只看任意端口规则。
-func dpiUserMatchIP(ip string, port int, now time.Time) (ipApp, bool) {
-	set := dpiUserRulesCur.Load()
+func dpiUserMatchIP(ip string, port int, now time.Time, client ...string) (ipApp, bool) {
+	return dpiUserRulesCur.Load().matchIP(ip, port, now, client...)
+}
+
+func (set *dpiUserRuleSet) matchIP(ip string, port int, now time.Time, client ...string) (ipApp, bool) {
 	if set == nil || set.n == 0 || len(set.ip) == 0 {
 		return ipApp{}, false
 	}
 	ts := now.Unix()
-	var any *dpiUserRule
+	var any, exact *dpiUserRule
 	for _, r := range set.ip[ip] {
 		if !r.live(ts) {
 			continue
 		}
+		if r.Scope != "" {
+			if r.Scope == "device" && len(client) > 0 && r.MAC != "" && r.MAC == client[0] && r.Port != 0 && r.Port == port {
+				return r.app(), true
+			}
+			continue
+		}
 		if r.Port != 0 && r.Port == port {
-			return r.app(), true // 端口专属更具体
+			exact = r
 		}
 		if r.Port == 0 && any == nil {
 			any = r
 		}
+	}
+	if exact != nil {
+		return exact.app(), true
 	}
 	if any != nil {
 		return any.app(), true
@@ -186,7 +233,10 @@ func dpiUserMatchIP(ip string, port int, now time.Time) (ipApp, bool) {
 
 // dpiUserMatchName 后缀匹配(最长者胜)
 func dpiUserMatchName(name string) (ipApp, bool) {
-	set := dpiUserRulesCur.Load()
+	return dpiUserRulesCur.Load().matchName(name)
+}
+
+func (set *dpiUserRuleSet) matchName(name string) (ipApp, bool) {
 	if set == nil || len(set.domain) == 0 || name == "" {
 		return ipApp{}, false
 	}
@@ -204,7 +254,10 @@ func dpiUserMatchName(name string) (ipApp, bool) {
 }
 
 func dpiUserMatchJA4(ja4 string) (*dpiUserRule, bool) {
-	set := dpiUserRulesCur.Load()
+	return dpiUserRulesCur.Load().matchJA4(ja4)
+}
+
+func (set *dpiUserRuleSet) matchJA4(ja4 string) (*dpiUserRule, bool) {
 	if set == nil || len(set.ja4) == 0 || ja4 == "" {
 		return nil, false
 	}
@@ -248,7 +301,10 @@ func writeDPIUserRules(hncDir string, rules []dpiUserRule) error {
 	if rules == nil {
 		rules = []dpiUserRule{}
 	}
-	b, _ := json.MarshalIndent(dpiUserRuleFile{Schema: 1, Rules: rules}, "", "  ")
+	b, err := rpMarshalBounded(dpiUserRuleFile{Schema: 1, Rules: rules}, dpiUserMaxBytes, true)
+	if err != nil {
+		return err
+	}
 	if err := discoverWriteAtomic(dpiUserRulesPath(hncDir), b); err != nil {
 		return err
 	}
@@ -257,6 +313,37 @@ func writeDPIUserRules(hncDir string, rules []dpiUserRule) error {
 }
 
 var dpiUserRulesWriteMu sync.Mutex
+
+// 用完整名称复用已有手填应用。旧前端可能传入相同短 ID，不能据此合并不同名称。
+func manualCorrectionID(requested, name string, rules []dpiUserRule) string {
+	used := make(map[string]string)
+	for _, r := range rules {
+		if !strings.HasPrefix(r.AppID, "user:") {
+			continue
+		}
+		if prev, ok := used[r.AppID]; ok && prev != r.AppName {
+			used[r.AppID] = "" // 历史碰撞无法凭名称唯一反推归属
+		} else {
+			used[r.AppID] = r.AppName
+		}
+	}
+	for _, r := range rules {
+		if used[r.AppID] == name {
+			return r.AppID
+		}
+	}
+	if _, taken := used[requested]; requested != "" && !taken {
+		return requested
+	}
+	sum := sha256.Sum256([]byte(name))
+	base := "user:" + hex.EncodeToString(sum[:20])
+	for id, n := base, 2; ; n++ {
+		if _, taken := used[id]; !taken {
+			return id
+		}
+		id = base + "_" + strconv.Itoa(n)
+	}
+}
 
 func actionDPICorrect(s *server, p map[string]string) actionResp {
 	now := time.Now()
@@ -270,7 +357,7 @@ func actionDPICorrect(s *server, p map[string]string) actionResp {
 		}
 	}
 	appID := strings.TrimSpace(p["app_id"])
-	if !dpiAppIDRE.MatchString(appID) || strings.HasPrefix(appID, "_") {
+	if appID != "" && (!dpiAppIDRE.MatchString(appID) || strings.HasPrefix(appID, "_")) {
 		return actionResp{OK: false, Error: "bad params", Detail: "invalid app_id"}
 	}
 	appName := strings.TrimSpace(p["app_name"])
@@ -314,6 +401,16 @@ func actionDPICorrect(s *server, p map[string]string) actionResp {
 		}
 		port = n
 	}
+	scope := strings.TrimSpace(p["scope"])
+	if scope != "" && scope != "all" && scope != "device" {
+		return actionResp{Error: "bad params", Detail: "invalid scope"}
+	}
+	if scope == "device" {
+		if mac == "" || port == 0 || dstIP == "" || !kinds["ip"] {
+			return actionResp{Error: "bad params", Detail: "仅当前设备须指定设备、目标 IP 和端口"}
+		}
+		kinds = map[string]bool{"ip": true}
+	}
 	name := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(p["name"])), ".")
 	if name != "" && (!dpiDomainRE.MatchString(name) || len(name) > 253) {
 		return actionResp{OK: false, Error: "bad params", Detail: "invalid name"}
@@ -322,13 +419,36 @@ func actionDPICorrect(s *server, p map[string]string) actionResp {
 	if ja4 != "" && !dpiJA4RE.MatchString(ja4) {
 		return actionResp{OK: false, Error: "bad params", Detail: "invalid ja4"}
 	}
-	st := fpFor(s.hncDir)
-	if ja4 == "" && dstIP != "" && kinds["ja4"] {
-		ja4 = st.findJA4(mac, dstIP, port, now)
-	}
-
-	var add []dpiUserRule
 	var notes []string
+	var key, session string
+	if p["proto"] != "" || p["src_ip"] != "" || p["src_port"] != "" {
+		proto := strings.ToLower(strings.TrimSpace(p["proto"]))
+		src := net.ParseIP(strings.TrimSpace(p["src_ip"]))
+		sport, err := strconv.Atoi(p["src_port"])
+		if (proto != "tcp" && proto != "udp") || src == nil || err != nil || sport < 1 || sport > 65535 || dstIP == "" || port == 0 {
+			return actionResp{Error: "bad params", Detail: "连接地址、端口或协议无效"}
+		}
+		key = (&ctEntry{Proto: proto, Src: src.String(), Sport: sport, Dst: dstIP, Dport: port}).key()
+	}
+	st := fpFor(s.hncDir)
+	pageSession, fromPage := p["hotspot_session_ns"]
+	if kinds["ja4"] && dstIP != "" && (ja4 == "" || key != "" || fromPage) {
+		session = dpiSession(s.hncDir)
+		bound := st.correctionJA4(session, key, mac, dstIP, port, now)
+		if fromPage && pageSession != session || bound == "" || ja4 != "" && bound != ja4 {
+			ja4 = ""
+			notes = append(notes, "会话已变化或未找到唯一有效握手，未保存指纹规则")
+		} else {
+			ja4 = bound
+		}
+	}
+	manual := appID == "" || strings.HasPrefix(appID, "user:")
+	requested := appID
+	if manual && ja4 != "" && kinds["ja4"] {
+		// 指纹判定会取学习表锁，必须在配置写锁外完成。提交时重新核对应用标识。
+		appID = manualCorrectionID(requested, appName, readDPIUserRules(s.hncDir))
+	}
+	var add []dpiUserRule
 	base := dpiUserRule{AppID: appID, AppName: appName, Category: cat, MAC: mac, Created: now.Unix()}
 	if name != "" && kinds["domain"] {
 		_, sharedInfra := isSharedOrBlockedRuleDomain(s.hncDir, name)
@@ -351,6 +471,9 @@ func actionDPICorrect(s *server, p map[string]string) actionResp {
 		} else {
 			r := base
 			r.Kind, r.Value, r.Port = "ip", dstIP, port
+			if scope == "device" {
+				r.Scope = scope
+			}
 			r.Expires = now.Add(dpiUserIPTTL).Unix()
 			add = append(add, r)
 		}
@@ -374,7 +497,37 @@ func actionDPICorrect(s *server, p map[string]string) actionResp {
 
 	dpiUserRulesWriteMu.Lock()
 	defer dpiUserRulesWriteMu.Unlock()
-	cur := readDPIUserRules(s.hncDir)
+	release, lockErr := acquireConfigWriteLock(s.hncDir)
+	if lockErr != nil {
+		return actionResp{Error: "config unavailable", Status: actionStatusFailed, Detail: lockErr.Error()}
+	}
+	defer release()
+	cur, err := loadDPIUserRules(s.hncDir)
+	if err != nil {
+		return actionResp{Error: "read failed", Detail: err.Error()}
+	}
+	if manual {
+		resolved := manualCorrectionID(requested, appName, cur)
+		for i := range add {
+			if add[i].Kind == "ja4" && resolved != appID {
+				return actionResp{Error: "app changed", Detail: "手填应用标识已变化，请重新确认"}
+			}
+			add[i].AppID = resolved
+		}
+		appID = resolved
+	}
+	if session != "" && ja4 != "" && session != dpiSession(s.hncDir) {
+		for i, r := range add {
+			if r.Kind == "ja4" {
+				add = append(add[:i], add[i+1:]...)
+				notes = append(notes, "采集会话已变化，未保存指纹规则")
+				break
+			}
+		}
+		if len(add) == 0 {
+			return actionResp{Error: "nothing to save", Detail: strings.Join(notes, "; ")}
+		}
+	}
 	kept := make([]dpiUserRule, 0, len(cur)+len(add))
 	ts := now.Unix()
 	for _, r := range cur {
@@ -383,7 +536,7 @@ func actionDPICorrect(s *server, p map[string]string) actionResp {
 		}
 		dup := false
 		for _, a := range add {
-			if r.Kind == a.Kind && r.Value == a.Value && r.Port == a.Port {
+			if r.Kind == a.Kind && r.Value == a.Value && r.Port == a.Port && r.Scope == a.Scope && (r.Scope != "device" || r.MAC == a.MAC) {
 				dup = true // 同一对象重新纠正: 新的覆盖旧的
 				break
 			}
@@ -401,10 +554,24 @@ func actionDPICorrect(s *server, p map[string]string) actionResp {
 	if perApp+len(add) > dpiUserMaxPerApp {
 		return actionResp{OK: false, Error: "too many rules", Detail: fmt.Sprintf("该应用已有 %d 条纠正规则", perApp)}
 	}
+	// 旧记录可能来自校时前，时间戳比本次提交更晚。仅在旧记录中淘汰，保留整笔新增项。
+	if room := dpiUserMaxRules - len(add); len(kept) > room {
+		sort.SliceStable(kept, func(i, j int) bool { return kept[i].Created > kept[j].Created })
+		notes = append(notes, fmt.Sprintf("达到上限，已替换 %d 条旧规则", len(kept)-room))
+		kept = kept[:room]
+	}
+	for i := range add {
+		add[i].ID = newDPIUserRuleID()
+	}
+	next := append(kept, add...)
+	if err := writeDPIUserRules(s.hncDir, next); err != nil {
+		return actionResp{OK: false, Error: "write failed", Detail: err.Error()}
+	}
+	// 指纹学习先锁内存再拿配置锁，刷新时不能反向持锁。
+	release()
+	note := refreshCorrectedFP(s.hncDir, cur, next)
 	var saved []string
 	for _, a := range add {
-		a.ID = newDPIUserRuleID()
-		kept = append(kept, a)
 		switch a.Kind {
 		case "domain":
 			saved = append(saved, "域名 "+a.Value)
@@ -413,29 +580,28 @@ func actionDPICorrect(s *server, p map[string]string) actionResp {
 			if a.Port > 0 {
 				v += ":" + strconv.Itoa(a.Port)
 			}
-			saved = append(saved, v+"(7 天)")
+			if a.Scope == "device" {
+				saved = append(saved, v+"(7 天，仅 "+a.MAC+")")
+			} else {
+				saved = append(saved, v+"(7 天，所有设备)")
+			}
 		case "ja4":
 			saved = append(saved, "指纹 "+a.Value)
 		}
-	}
-	if len(kept) > dpiUserMaxRules {
-		// 超上限: 丢最旧的
-		sort.SliceStable(kept, func(i, j int) bool { return kept[i].Created > kept[j].Created })
-		kept = kept[:dpiUserMaxRules]
-	}
-	if err := writeDPIUserRules(s.hncDir, kept); err != nil {
-		return actionResp{OK: false, Error: "write failed", Detail: err.Error()}
 	}
 	d := "已保存: " + strings.Join(saved, ", ")
 	if len(notes) > 0 {
 		d += "; " + strings.Join(notes, "; ")
 	}
-	return actionResp{OK: true, Detail: d}
+	return savedFPChange(d, note)
 }
 
 // dpiUserRulesView 给 UI 的列表(按创建时间倒序, 已过期不列)
-func dpiUserRulesView(hncDir string, now time.Time) []map[string]interface{} {
-	rules := readDPIUserRules(hncDir)
+func dpiUserRulesView(hncDir string, now time.Time) ([]map[string]interface{}, error) {
+	rules, err := loadDPIUserRules(hncDir)
+	if err != nil {
+		return nil, err
+	}
 	sort.SliceStable(rules, func(i, j int) bool { return rules[i].Created > rules[j].Created })
 	out := make([]map[string]interface{}, 0, len(rules))
 	for _, r := range rules {
@@ -453,13 +619,20 @@ func dpiUserRulesView(hncDir string, now time.Time) []map[string]interface{} {
 		if r.MAC != "" {
 			m["mac"] = r.MAC
 		}
+		if r.Scope != "" {
+			m["scope"] = r.Scope
+		}
 		out = append(out, m)
 	}
-	return out
+	return out, nil
 }
 
 func actionDPICorrectList(s *server) actionResp {
-	b, _ := json.Marshal(dpiUserRulesView(s.hncDir, time.Now()))
+	rules, err := dpiUserRulesView(s.hncDir, time.Now())
+	if err != nil {
+		return actionResp{Error: "read failed", Detail: err.Error()}
+	}
+	b, _ := json.Marshal(rules)
 	return actionResp{OK: true, Detail: string(b)}
 }
 
@@ -471,7 +644,15 @@ func actionDPICorrectDel(s *server, p map[string]string) actionResp {
 	}
 	dpiUserRulesWriteMu.Lock()
 	defer dpiUserRulesWriteMu.Unlock()
-	cur := readDPIUserRules(s.hncDir)
+	release, lockErr := acquireConfigWriteLock(s.hncDir)
+	if lockErr != nil {
+		return actionResp{Error: "config unavailable", Status: actionStatusFailed, Detail: lockErr.Error()}
+	}
+	defer release()
+	cur, err := loadDPIUserRules(s.hncDir)
+	if err != nil {
+		return actionResp{Error: "read failed", Detail: err.Error()}
+	}
 	kept := make([]dpiUserRule, 0, len(cur))
 	found := false
 	for _, r := range cur {
@@ -487,5 +668,6 @@ func actionDPICorrectDel(s *server, p map[string]string) actionResp {
 	if err := writeDPIUserRules(s.hncDir, kept); err != nil {
 		return actionResp{OK: false, Error: "write failed", Detail: err.Error()}
 	}
-	return actionResp{OK: true}
+	release()
+	return savedFPChange("", refreshCorrectedFP(s.hncDir, cur, kept))
 }

@@ -60,6 +60,14 @@ func (w *Writer) BindFlowSession(l *FlowLog) string {
 	return id
 }
 
+// HotspotBinding 供持有换代锁的共享帧发布器读取，与同代 JSON 使用同一组身份。
+func (w *Writer) HotspotBinding() (int64, string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	id, _ := strconv.ParseInt(w.state.HotspotSessionNS, 10, 64)
+	return id, w.state.Interface
+}
+
 // RetryHotspotEvidence 补交前次失败的发布。不能再次 reset，否则重试期间的新样本会丢失。
 func (w *Writer) RetryHotspotEvidence(now time.Time) error {
 	var err error

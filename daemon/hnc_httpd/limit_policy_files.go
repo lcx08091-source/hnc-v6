@@ -86,14 +86,23 @@ func decodePolicyState(raw []byte) (ctlStateFile, error) {
 	if sf.Version < 0 || sf.Version > 1 || sf.Devices == nil {
 		return sf, errors.New("unsupported version or missing devices")
 	}
+	if sf.BillingDay < 0 || sf.BillingDay > 31 {
+		return sf, errors.New("invalid billing day")
+	}
 	if sf.BillingSource != "" && sf.BillingSource != billingPhone && sf.BillingSource != billingRules {
 		return sf, errors.New("unknown billing source")
+	}
+	if !sf.validHandoffs() {
+		return sf, errors.New("invalid quota handoff")
 	}
 	for mac, s := range sf.Devices {
 		if s == nil || !macRE.MatchString(mac) {
 			return sf, fmt.Errorf("invalid device state %q", mac)
 		}
-		if s.Usage.PrevRx < 0 || s.Usage.PrevTx < 0 || s.Usage.HistMonthTx > ^uint64(0)-s.Usage.HistMonthRx {
+		if !s.Usage.validEvidence() {
+			return sf, fmt.Errorf("invalid month evidence for %s", mac)
+		}
+		if !s.Usage.PrevParts.valid(s.Usage.PrevRx, s.Usage.PrevTx) || s.Usage.PrevBinding != "" && !validStatsBinding(s.Usage.PrevBinding) || s.Usage.PrevRx < 0 || s.Usage.PrevTx < 0 || s.Usage.HistMonthTx > ^uint64(0)-s.Usage.HistMonthRx {
 			return sf, fmt.Errorf("invalid counter state for %s", mac)
 		}
 		valid := func(k int) bool { return k == 0 || k >= minRateKbit && k <= maxRateKbit }
@@ -120,6 +129,7 @@ func (c *limitCtl) setFileIssueLocked(issue string) {
 }
 
 func (c *limitCtl) load() {
+	reloading := c.stateLoaded
 	policies := map[string]*devicePolicy{}
 	b, err := readCurrentConfig(c.policyPath(), nil)
 	if err == nil {
@@ -131,9 +141,9 @@ func (c *limitCtl) load() {
 	}
 	// 热重载只更新策略定义，本机计数器和通知去重必须保留。
 	if !c.stateLoaded {
+		st := c.st
 		raw, err := readCurrentConfig(c.statePath(), nil)
 		if err == nil {
-			var st ctlStateFile
 			st, err = decodePolicyState(raw)
 			if err == nil {
 				for _, s := range st.Devices {
@@ -142,19 +152,20 @@ func (c *limitCtl) load() {
 						s.resetAttempt()
 					}
 					if s.LastSeen == 0 && s.Usage.DayKey != "" {
-						if t, parseErr := time.ParseInLocation("2006-01-02", s.Usage.DayKey, time.Local); parseErr == nil {
+						if t, ok := policyDateStart(s.Usage.DayKey, time.Local); ok {
 							s.LastSeen = t.Unix()
 						}
 					}
 				}
-				c.st = st
 			}
 		}
 		if err != nil && !os.IsNotExist(err) {
 			c.setFileIssueLocked("limit_ctl_state.json 读取失败，已暂停自动策略：" + err.Error())
 			return
 		}
-		c.stateLoaded = true
+		c.viewMu.Lock()
+		c.st, c.stateLoaded = st, true
+		c.viewMu.Unlock()
 	}
 	c.policies = policies
 	c.histAt = time.Time{}
@@ -165,13 +176,29 @@ func (c *limitCtl) load() {
 	c.viewMu.Lock()
 	if len(c.view) == 0 {
 		for mac, s := range c.st.Devices {
-			if !s.Adopted || s.Applying != nil || limitSkipMAC(mac) {
+			if !s.Adopted || limitSkipMAC(mac) {
+				continue
+			}
+			if s.Applying != nil {
+				// 中断的自动操作尚未核对，不能把盘上名单当成纯手动来源。
+				c.view[mac] = limitView{}
 				continue
 			}
 			base := s.Base
 			c.view[mac] = limitView{manual: &base, observation: limitObservation{
 				Rule: s.LastObserved, TargetUpKbit: s.LastTargetUpKbit,
 			}}
+		}
+	}
+	// 冷启动首轮校时前不展示未核对周期的配额。热恢复则立即撤换上轮编辑视图。
+	if reloading {
+		for mac := range c.view {
+			if c.policies[mac] == nil {
+				c.publishDefinitionLocked(mac)
+			}
+		}
+		for mac := range c.policies {
+			c.publishDefinitionLocked(mac)
 		}
 	}
 	c.viewMu.Unlock()

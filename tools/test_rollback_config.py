@@ -18,6 +18,11 @@ import sys
 import tempfile
 import time
 
+if __package__:
+    from .ci_runtime import LinuxHTTPD
+else:
+    from ci_runtime import LinuxHTTPD
+
 MAC = "aa:bb:cc:dd:ee:01"
 ROOT = Path.cwd()
 SCRIPT = ROOT / "bin/hnc_rollback.sh"
@@ -144,6 +149,9 @@ def scenario(binary, mode):
         shutil.copy2(SCRIPT, mod / "bin/hnc_rollback.sh")
         (mod / "module.prop").write_text("versionCode=6019301\n")
         (data / "runtime_version").write_text("6010001\n")
+        verify_next = mode in ("normal", "config-absent", "both-unavailable", "commit-cut")
+        if verify_next:
+            (home / "module.prop").write_text("versionCode=6010001\n")
         watchdog = home / "bin/hnc_watchdog"
         watchdog.write_text("old-watchdog\n")
         (home / "bin/.hnc_mc").write_text("fixture\n")
@@ -294,6 +302,9 @@ exec "$REAL_MV" "$@"
         if mode == "legacy-unmarked":
             (home / ".prev/.hnc-snapshot").unlink()
             assert command("snapshot", mod, home) == 0
+        if mode == "config-absent":
+            (home / ".prev/config.version").unlink()
+            shutil.rmtree(cfg)
         if mode == "legacy-cut":
             # 无摘要的历史快照只含两个可恢复文件，不包含规则、口令或计费信息。
             (home / ".prev/.hnc-snapshot").unlink()
@@ -449,7 +460,11 @@ exec "$REAL_MV" "$@"
         assert read(rules)["hotspot_pass"] == "live-secret"
         assert read(state)["devices"][MAC]["usage"]["month_bytes"] == 99112233
         assert read(data / "remote_tokens.json") == {"token": "local-session"}
-        if mode == "legacy-cut":
+        record = read(data / "rollback.json")
+        expected = {"config-absent": "absent", "both-unavailable": "skipped"}.get(mode, "restored")
+        assert record["reason"].split()[-1] == "config_restore=" + expected, record
+        assert record.get("record_id"), record
+        if mode in ("legacy-cut", "config-absent"):
             assert before == (rules.read_bytes(), state.read_bytes())
         elif mode == "both-unavailable":
             assert before == (rules.read_bytes(), state.read_bytes())
@@ -462,6 +477,44 @@ exec "$REAL_MV" "$@"
             assert not (run / private).exists(), private
         assert not (data / ".hnc-restore-v1").exists()
         assert not (home / ".rollback-runtime").exists()
+        if verify_next:
+            proof = data / "rollback.restored"
+            if expected == "restored":
+                # 正常路径和恢复中断重放都必须绑定同一代，跳过或没有配置则不能发布凭据。
+                assert proof.samefile(home / ".prev/.hnc-snapshot")
+            else:
+                assert not proof.exists()
+            # 换一版再升级。仅已恢复的配置可用当前用户值刷新，跳过或缺失时保留原快照。
+            (mod / "module.prop").write_text("versionCode=6019302\n")
+            put(rules, dict(read(rules), hotspot_auto=True))
+
+            def next_upgrade(target, result):
+                snapshot = target / ".prev/data_cfg/rules.json"
+                before = snapshot.read_bytes() if snapshot.exists() else None
+                assert command("snapshot", mod, target) == 0, log.read_text()
+                assert not (target / "data/rollback.pinned").exists()
+                if result == "restored":
+                    assert read(snapshot).get("hotspot_auto") is True, log.read_text()
+                elif result == "absent":
+                    assert not snapshot.parent.exists(), log.read_text()
+                else:
+                    assert before and snapshot.read_bytes() == before, log.read_text()
+
+            if mode == "normal":
+                # 旧版普通回执无独立 ID，也不记录 restored / absent。
+                legacy = dict(record)
+                del legacy["record_id"]
+                legacy["reason"] = legacy["reason"].split(" config_restore=")[0]
+                for result in ("restored", "absent"):
+                    target = Path(root) / ("legacy-" + result)
+                    shutil.copytree(home, target, symlinks=True)
+                    (target / "data/rollback.json").write_text(json.dumps(legacy, separators=(",", ":")) + "\n")
+                    if result == "absent":
+                        (target / ".prev/config.version").unlink()
+                        shutil.rmtree(target / ".prev/data_cfg")
+                    next_upgrade(target, result)
+            next_upgrade(home, expected)
+            print("PASS next-upgrade", mode, expected)
         print("PASS", mode)
 
 
@@ -912,6 +965,33 @@ def startup_source_scenario(binary):
         print("PASS boot-daily-ownership")
 
 
+ROLLBACK_CASES = (
+    "first-install", "busy-snapshot", "busy-json", "normal", "busy", "tampered",
+    "fallback-httpd", "both-unavailable", "config-absent", "interrupted-swap", "interrupted-publish",
+    "config-cut", "commit-cut", "resume-twice", "resume-guard", "foreign-dirs",
+    "legacy-unmarked", "before-config", "interrupted-missing-bin", "legacy-cut", "snapshot-publication",
+    "lost-pin", "lost-original",
+)
+
+
+class TestRollback(LinuxHTTPD):
+    def test_fixture_program(self):
+        fixture_program_scenario()
+
+    def test_fallback(self):
+        fallback_scenario()
+
+    def test_retire(self):
+        retire_scenario()
+
+    def test_startup_source(self):
+        startup_source_scenario(self.httpd)
+
+
+TestRollback.register(ROLLBACK_CASES, scenario)
+TestRollback.register(SYNC_CASES, lambda binary, case: runtime_scenario(case))
+
+
 def main():
     if not __debug__ or len(sys.argv) != 2 or not SCRIPT.is_file():
         raise SystemExit("Run from the repository root with a Linux hnc_httpd binary and assertions enabled")
@@ -919,13 +999,7 @@ def main():
     start = time.monotonic()
     print("linux binary SHA256", hashlib.sha256(binary.read_bytes()).hexdigest())
     fixture_program_scenario()
-    for case in (
-        "first-install", "busy-snapshot", "busy-json", "normal", "busy", "tampered",
-        "fallback-httpd", "both-unavailable", "interrupted-swap", "interrupted-publish",
-        "config-cut", "commit-cut", "resume-twice", "resume-guard", "foreign-dirs",
-        "legacy-unmarked", "before-config", "interrupted-missing-bin", "legacy-cut", "snapshot-publication",
-        "lost-pin", "lost-original",
-    ):
+    for case in ROLLBACK_CASES:
         scenario(binary, case)
     for case in SYNC_CASES:
         runtime_scenario(case)

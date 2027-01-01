@@ -32,6 +32,9 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"hnc.io/dpid/apkscan"
+	"hnc.io/dpid/output"
 )
 
 // ─── 证书探测 ─────────────────────────────────────────────────────────
@@ -407,6 +410,11 @@ func actionUserRuleDel(s *server, p map[string]string) actionResp {
 	if id == "" {
 		return actionResp{OK: false, Error: "bad params", Detail: "id required"}
 	}
+	release, err := output.LockRuleDirectory(rpRulesDir(s.hncDir))
+	if err != nil {
+		return actionResp{OK: false, Error: err.Error()}
+	}
+	defer release()
 	path := userRulesPath(s.hncDir)
 	b, err := os.ReadFile(path)
 	if err != nil {
@@ -432,7 +440,10 @@ func actionUserRuleDel(s *server, p map[string]string) actionResp {
 	}
 	doc["rules"] = kept
 	doc["rules_version"] = "user-" + time.Now().Format("20060102")
-	nb, _ := json.MarshalIndent(doc, "", "  ")
+	nb, err := rpMarshalBounded(doc, output.RuleSubsetMaxBytes, true)
+	if err != nil {
+		return actionResp{OK: false, Error: "用户规则无法保存", Detail: err.Error()}
+	}
 	if err := discoverWriteAtomic(path, nb); err != nil {
 		return actionResp{OK: false, Error: "write failed", Detail: err.Error()}
 	}
@@ -648,11 +659,15 @@ func (s *server) apiDiscover(w http.ResponseWriter, r *http.Request) {
 	}
 	_, statErr := os.Stat(filepath.Join(s.hncDir, "run", "dpi_discover.json"))
 	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"ok":          true,
-		"version":     s.serverVersion(),
-		"available":   statErr == nil,
-		"groups":      list,
-		"apk_scan":    map[string]interface{}{"generated_at": ix.at, "app_count": ix.apps, "requested": fileExists(filepath.Join(s.hncDir, "run", "apk_scan.request"))},
+		"ok":        true,
+		"version":   s.serverVersion(),
+		"available": statErr == nil,
+		"groups":    list,
+		"apk_scan": map[string]interface{}{
+			"generated_at": ix.at, "app_count": ix.apps,
+			"requested": fileExists(filepath.Join(s.hncDir, "run", "apk_scan.request")),
+			"stale":     apkscan.NeedsRetry(apkDomainsPath(s.hncDir)),
+		},
 		"cert_probe":  certProbeEnabled(s.hncDir),
 		"ignored_n":   len(readIDList(filepath.Join(s.hncDir, "run", "discover_ignored.json"))),
 		"confirmed_n": len(readIDList(filepath.Join(s.hncDir, "run", "discover_confirmed.json"))),
@@ -752,6 +767,30 @@ func userRulesPath(hncDir string) string {
 	return filepath.Join(hncDir, "etc", "dpi_rules.d", "99-user-custom.json")
 }
 
+var discoveryIDSeparator = regexp.MustCompile(`[^a-z0-9]+`)
+
+// 短 ID 只是便于阅读的候选名。归属按完整首域判定，旧的同域规则继续用原 ID。
+func discoveryRuleID(primary string, rules []any) string {
+	base := "user_" + strings.Trim(discoveryIDSeparator.ReplaceAllString(primary, "_"), "_")
+	base = base[:min(len(base), 48)]
+	used := make(map[string]bool, len(rules))
+	for _, raw := range rules {
+		r, _ := raw.(map[string]any)
+		id := asString(r["id"])
+		used[strings.ToLower(strings.TrimSpace(id))] = true
+		if id == base || strings.HasPrefix(id, base+"_") {
+			if have := strList(r["suffixes"]); len(have) != 0 && rpNormHost(have[0]) == primary {
+				return id
+			}
+		}
+	}
+	id := base
+	for n := 2; used[id]; n++ {
+		id = fmt.Sprintf("%s_%d", base, n)
+	}
+	return id
+}
+
 func actionDiscoverConfirm(s *server, p map[string]string) actionResp {
 	id := strings.TrimSpace(p["id"])
 	name := strings.TrimSpace(p["name"])
@@ -768,7 +807,7 @@ func actionDiscoverConfirm(s *server, p map[string]string) actionResp {
 	var sufs []string
 	var skippedShared []string
 	for _, x := range strings.Split(p["suffixes"], ",") {
-		x = strings.ToLower(strings.TrimSpace(x))
+		x = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(x)), ".")
 		if x == "" {
 			continue
 		}
@@ -784,7 +823,7 @@ func actionDiscoverConfirm(s *server, p map[string]string) actionResp {
 	if len(sufs) == 0 && len(skippedShared) == 0 {
 		if g := s.findGroup(id); g != nil {
 			for _, x := range strList(g["suffixes"]) {
-				x = strings.ToLower(strings.TrimSpace(x))
+				x = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(x)), ".")
 				if x == "" || !suffixRe.MatchString(x) || len(x) > 253 {
 					continue
 				}
@@ -802,12 +841,22 @@ func actionDiscoverConfirm(s *server, p map[string]string) actionResp {
 	if len(sufs) == 0 || len(sufs) > 30 {
 		return actionResp{OK: false, Error: "bad params", Detail: "1-30 suffixes required"}
 	}
+	release, err := output.LockRuleDirectory(rpRulesDir(s.hncDir))
+	if err != nil {
+		return actionResp{OK: false, Error: err.Error()}
+	}
+	defer release()
 	path := userRulesPath(s.hncDir)
 	doc := map[string]interface{}{}
-	if b, err := os.ReadFile(path); err == nil {
-		if json.Unmarshal(b, &doc) != nil {
-			return actionResp{OK: false, Error: "user rules corrupt", Detail: "99-user-custom.json 不是合法 JSON, 先在规则库里修复或恢复内置"}
+	if b, err := readDPIRulesFile(path, output.RuleSubsetMaxBytes); err == nil {
+		if json.Unmarshal(b, &doc) != nil || doc == nil {
+			return actionResp{Error: "user rules corrupt", Detail: "99-user-custom.json 不是有效规则文档，原件已保留"}
 		}
+		if _, ok := doc["rules"].([]any); !ok {
+			return actionResp{Error: "user rules corrupt", Detail: "99-user-custom.json 缺少规则列表，原件已保留"}
+		}
+	} else if !os.IsNotExist(err) {
+		return actionResp{Error: "read failed", Detail: "无法读取原有自定义规则，原件已保留: " + err.Error()}
 	}
 	if _, ok := doc["schema_version"]; !ok {
 		doc["schema_version"] = "2.0"
@@ -815,11 +864,11 @@ func actionDiscoverConfirm(s *server, p map[string]string) actionResp {
 	doc["subset"] = "99-user-custom"
 	doc["rules_version"] = "user-" + time.Now().Format("20060102")
 	rules, _ := doc["rules"].([]interface{})
-	ruleID := "user_" + strings.Trim(regexp.MustCompile(`[^a-z0-9]+`).ReplaceAllString(strings.ToLower(sufs[0]), "_"), "_")
-	if len(ruleID) > 48 {
-		ruleID = ruleID[:48]
-	}
-	// 同 id 已存在 → 合并后缀、更新名字
+	ruleID := discoveryRuleID(sufs[0], rules)
+	// 先算差集。超限时不修改旧项，也不把待确认组从页面移除。
+	inputCount := len(sufs)
+	sufs = uniqStrings(sufs, len(sufs))
+	added := len(sufs)
 	merged := false
 	for _, rr := range rules {
 		m, _ := rr.(map[string]interface{})
@@ -827,7 +876,21 @@ func actionDiscoverConfirm(s *server, p map[string]string) actionResp {
 			continue
 		}
 		have := strList(m["suffixes"])
-		m["suffixes"] = uniqStrings(append(have, sufs...), 60)
+		seen := make(map[string]bool, len(have))
+		for _, suffix := range have {
+			seen[rpNormHost(suffix)] = true
+		}
+		added = 0
+		for _, suffix := range sufs {
+			if !seen[suffix] {
+				have = append(have, suffix)
+				added++
+			}
+		}
+		if len(have) > 60 {
+			return actionResp{OK: false, Error: "单个应用最多保存 60 个域名", Detail: fmt.Sprintf("新增 0 · 重复 %d · 未保存 %d，原规则和待确认组已保留", inputCount-added, added+len(skippedShared))}
+		}
+		m["suffixes"] = have
 		m["app"] = name
 		m["category"] = cat
 		merged = true
@@ -839,15 +902,28 @@ func actionDiscoverConfirm(s *server, p map[string]string) actionResp {
 		})
 	}
 	doc["rules"] = rules
-	b, _ := json.MarshalIndent(doc, "", "  ")
-	if len(b) > 512*1024 {
-		return actionResp{OK: false, Error: "too large", Detail: "用户规则超过 512 KB"}
+	b, err := rpMarshalBounded(doc, 512*1024, true)
+	if err != nil {
+		return actionResp{OK: false, Error: "用户规则超过 512 KiB", Detail: fmt.Sprintf("新增 0 · 重复 %d · 未保存 %d", inputCount-added, added+len(skippedShared))}
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		return actionResp{OK: false, Error: "write failed", Detail: err.Error()}
+	}
+	plan, err := output.PreviewRuleDir(filepath.Dir(path), filepath.Base(path), b)
+	if err != nil {
+		return actionResp{OK: false, Error: "用户规则无法编译", Detail: err.Error()}
+	}
+	if contains(plan.Excluded, ruleID) {
+		return actionResp{OK: false, Error: "独立应用已满", Detail: "新规则不会生效，原规则和待确认组已保留"}
 	}
 	if err := discoverWriteAtomic(path, b); err != nil {
 		return actionResp{OK: false, Error: "write failed", Detail: err.Error()}
 	}
-	_ = addIDList(filepath.Join(s.hncDir, "run", "discover_confirmed.json"), id)
-	return actionResp{OK: true, Detail: fmt.Sprintf("已加入规则库: %s (%s) · %d 个域名 · dpid 自动重载", name, ruleID, len(sufs))}
+	detail := fmt.Sprintf("已保存 %s · 新增 %d · 重复 %d · 未保存 %d", name, added, inputCount-added, len(skippedShared))
+	if err := addIDList(filepath.Join(s.hncDir, "run", "discover_confirmed.json"), id); err != nil {
+		return actionResp{OK: false, Error: "确认记录写入失败", Detail: detail + "，可重试"}
+	}
+	return actionResp{OK: true, Detail: detail + " · 等待自动重载"}
 }
 
 func actionDiscoverIgnore(s *server, p map[string]string) actionResp {

@@ -121,7 +121,7 @@ func TestCapabilityRefreshNetNS(t *testing.T) {
 	}
 	refresh := func() scItem {
 		t.Helper()
-		result := actionSelfcheckRun(d, map[string]string{"reprobe": "1"})
+		result := actionSelfcheckRun(s, map[string]string{"reprobe": "1"})
 		var r scReport
 		if !result.OK || json.Unmarshal([]byte(result.Detail), &r) != nil {
 			t.Fatalf("reprobe action failed %+v", result)

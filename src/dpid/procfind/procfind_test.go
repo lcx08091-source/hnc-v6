@@ -189,3 +189,55 @@ func TestSpecTable(t *testing.T) {
 		t.Error("unknown spec should be zero")
 	}
 }
+
+func TestDpidSpecSkipsOneShotCommands(t *testing.T) {
+	f := newFake()
+	f.files["/proc/30/stat"] = statLine(30, 1, "hnc_dpid", 1, 1, 0, 0, 1)
+	f.files["/hnc/run/dpid.pid"] = "30\n"
+	fs := f.fs(1)
+	for _, cmd := range []string{"-check-rules cfg", "--manual-rebind=auto", "-merge-blocklist=cfg", "-lock-rules"} {
+		f.setCmdline(30, "/hnc/bin/hnc_dpid -config cfg "+cmd)
+		if got := fs.FindPID(Spec("hnc_dpid"), "/hnc", nil); got != 0 {
+			t.Errorf("将临时命令 %q 认作常驻实例 %d", cmd, got)
+		}
+	}
+	f.setCmdline(30, "/hnc/bin/hnc_dpid -config=cfg")
+	if got := fs.FindPID(Spec("hnc_dpid"), "/hnc", nil); got != 30 {
+		t.Errorf("未认领常驻实例，返回 %d", got)
+	}
+}
+
+func TestServiceSpecsRequireResidentProgram(t *testing.T) {
+	for _, tc := range []struct{ spec, binary, args string }{
+		{"watchdog", "hnc_watchdog", ""},
+		{"dpid_guard", "hnc_launcher", ""},
+		{"hotspotd", "hotspotd", " -d -l /tmp/hotspotd.log"},
+		{"hnc_dpid", "hnc_dpid", " -config cfg"},
+	} {
+		t.Run(tc.spec, func(t *testing.T) {
+			f := newFake()
+			fs := f.fs(1)
+			def := Spec(tc.spec)
+			bin := "/hnc/bin/" + tc.binary
+			f.files["/proc/20/stat"] = statLine(20, 1, tc.binary, 1, 1, 0, 0, 1)
+			f.setCmdline(20, bin+" --version")
+			f.files["/proc/21/stat"] = statLine(21, 1, "cat", 1, 1, 0, 0, 2)
+			f.setCmdline(21, "cat "+bin)
+			f.files["/proc/22/stat"] = strings.Replace(statLine(22, 1, tc.binary, 1, 1, 0, 0, 3), ") S ", ") Z ", 1)
+			f.setCmdline(22, bin+tc.args)
+			f.files["/proc/23/stat"] = statLine(23, 1, "sh", 1, 1, 0, 0, 4)
+			f.setCmdline(23, "sh /hnc/bin/watchdog.sh action full_restore")
+			for _, pid := range []string{"20", "21", "22", "23", "999"} {
+				f.files["/hnc/run/"+def.PIDFiles[0]] = pid
+				if got := fs.FindPID(def, "/hnc", nil); got != 0 {
+					t.Errorf("登记 %s 时把临时命令当成常驻进程 %d", pid, got)
+				}
+			}
+			f.files["/proc/30/stat"] = statLine(30, 1, tc.binary, 1, 1, 0, 0, 3)
+			f.setCmdline(30, bin+tc.args)
+			if got := fs.FindPID(def, "/hnc", fs.Table()); got != 30 {
+				t.Errorf("较小 PID 上的临时命令干扰常驻进程识别，找到 %d", got)
+			}
+		})
+	}
+}

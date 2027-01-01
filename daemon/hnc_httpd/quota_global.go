@@ -63,25 +63,43 @@ func (c *limitCtl) NoteUsageMonthRequest() {
 	c.mu.Unlock()
 }
 
-// monthUsageLocked 本计费月每设备 rx+tx 合计 = max(自有累加, DPI 合计)。
+// monthUsageLocked 返回本计费月每设备总量。独立来源先在各自分段内择高，再逐设备汇总。
 // 自有累加的 MonthKey 不是本计费月时视为 0, 且仅当计费月标签和起点都匹配时合并
 // DPI 历史下限, 防止跨月首轮混入上月值。调用方持 mu。
 func (c *limitCtl) monthUsageLocked(ms time.Time) map[string]uint64 {
-	monKey := ms.Format("2006-01-02")
+	return c.monthTotalsLocked(ms, c.st.BillingDay)
+}
+
+func (c *limitCtl) monthTotalsLocked(ms time.Time, billingDay int) map[string]uint64 {
+	key := newUsageMonthKey(ms, billingDay)
+	monKey := key.label
 	useHist := c.historyMonthCurrent(monKey, ms)
+	credits := c.histCredits
+	if !useHist && len(c.st.Handoffs) > 0 {
+		credits = c.st.ownership(nil, true).credits(newPolicyHistory(), ms, key, nil)
+	}
 	out := map[string]uint64{}
 	for mac, s := range c.st.Devices {
-		var own uint64
-		if s.Usage.MonthKey == monKey {
-			own, _, _ = s.Usage.monthAt(ms.Unix())
-			if !s.Usage.monthFloorOutside(ms.Unix()) {
-				own = max(own, s.Usage.HistMonthRx+s.Usage.HistMonthTx)
-			}
+		var own, history quotaAmount
+		u := s.Usage
+		u.repriceMonth(key, c.st.BillingDay)
+		if u.MonthKey == monKey {
+			own.month, own.split, _ = u.monthAt(ms.Unix())
+			floor := u.historyAt(ms.Unix(), 0)
+			history.month = floor.RX + floor.TX
 		}
 		if useHist {
-			out[mac] = max(own, c.histMon[mac])
-		} else {
-			out[mac] = own
+			history.month = max(history.month, c.histMon[mac])
+		}
+		out[mac] = credits[mac].combined(own, history).month
+	}
+	for mac, credit := range credits {
+		if _, ok := out[mac]; !ok && (credit.selected.month > 0 || credit.continued.month > 0) {
+			var h quotaAmount
+			if useHist {
+				h.month = c.histMon[mac]
+			}
+			out[mac] = credit.combined(quotaAmount{}, h).month
 		}
 	}
 	if useHist {
@@ -105,13 +123,14 @@ func (c *limitCtl) MonthUsage() map[string]uint64 {
 	if billingDay == 0 {
 		return nil
 	}
+	now, _ := clockReportAt(c.hncDir, time.Now())
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.monthUsageLocked(billingPeriodStart(time.Now(), billingDay))
+	return c.monthTotalsLocked(billingPeriodStart(now, billingDay), billingDay)
 }
 
 // MonthUsageSplit 与 MonthUsage 同源, 但保留所选权威来源的 rx/tx 拆分:
-// 每台设备按合计整体二选一(自有累加 或 DPI 合计), 拆分来自同一来源,
+// 每段按合计整体二选一(自有累加 或 DPI 合计), 拆分来自同一来源,
 // 保证 rx+tx 恰等于 MonthUsage 的合计(配额进度条与设备卡数字一致)。
 // ok=false 表示本计费月的 DPI 下限还没算过(刚安装/刚开启, tick 未跑),
 // 调用方应回退到直接扫 DPI 文件的旧路径。
@@ -123,51 +142,64 @@ func (c *limitCtl) MonthUsageSplit() (devices map[string]rxTxPair, periodStart t
 	if billingDay == 0 {
 		return nil, time.Time{}, 0, false
 	}
-	now := time.Now()
+	now, _ := clockReportAt(c.hncDir, time.Now())
 	ms := billingPeriodStart(now, billingDay)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	monKey := usageMonthKey{ms.Format(time.DateOnly), ms.Unix()}
+	monKey := newUsageMonthKey(ms, billingDay)
 	if !c.historyMonthCurrent(monKey.label, ms) {
 		return nil, ms, 0, false
 	}
-	devices, _ = c.monthUsageSplitLocked(monKey, c.histMonSplit)
+	devices, _, _ = c.monthUsageSplitLocked(monKey, c.histMonSplit, c.histCredits)
 	return devices, ms, c.histOldest, true
 }
 
 // 日期标签在换区前后可能相同，计费月还需要实际起点。
 type usageMonthKey struct {
-	label string
-	start int64
+	label      string
+	start      int64
+	billingDay int
+	loc        *time.Location
 }
 
 // 调用方持有 c.mu。冷启动和定时刷新采用相同的整份来源比较。
-func (c *limitCtl) monthUsageSplitLocked(monKey usageMonthKey, history map[string]rxTxPair) (map[string]rxTxPair, []string) {
+func (c *limitCtl) monthUsageSplitLocked(monKey usageMonthKey, history map[string]rxTxPair, credits map[string]quotaCredit) (map[string]rxTxPair, []string, string) {
+	var gap string
 	out := map[string]rxTxPair{}
 	var unknown []string
+	put := func(mac string, best quotaAmount) {
+		if !best.hasSplit() {
+			// 旧协议按两个方向相加，缺拆分时仍须保留总量并显式提示。
+			unknown = append(unknown, mac)
+			best.split = rxTxPair{best.month, 0}
+		}
+		out[mac] = best.split
+	}
 	for mac, s := range c.st.Devices {
 		var own rxTxPair
 		var ownSum uint64
-		complete, measured := true, false
-		if s.Usage.MonthKey == monKey.label {
-			ownSum, own, measured = s.Usage.monthAt(monKey.start)
-			if own.RX > ownSum || ownSum-own.RX != own.TX {
-				// 升级过渡只兼容旧客户端按两字段相加的读法，必须另报方向缺失。
-				complete = false
-				own = rxTxPair{ownSum, 0}
+		measured := false
+		u := s.Usage
+		u.repriceMonth(monKey, c.st.BillingDay)
+		if u.MonthKey == monKey.label {
+			ownSum, own, measured = u.monthAt(monKey.start)
+			if u.MonthGap != "" && (gap == "" || u.MonthGap == unverifiedPeriod) {
+				gap = u.MonthGap
 			}
 		}
 		hs, hasHistory := history[mac]
-		if !hasHistory && ownSum == 0 && !measured {
+		best := credits[mac].combined(quotaAmount{month: ownSum, split: own}, historyAmount(0, hs))
+		if !hasHistory && best.month == 0 && !measured {
 			continue
 		}
-		if total := hs.RX + hs.TX; ownSum > total || ownSum == total && complete {
-			if !complete {
-				unknown = append(unknown, mac)
-			}
-			out[mac] = own
-		} else {
-			out[mac] = hs
+		put(mac, best)
+	}
+	for mac, credit := range credits {
+		if credit.monthMissing {
+			gap = unverifiedPeriod
+		}
+		if _, ok := out[mac]; !ok && (credit.selected.month != 0 || credit.continued.month != 0) {
+			put(mac, credit.combined(quotaAmount{}, historyAmount(0, history[mac])))
 		}
 	}
 	for mac, hs := range history {
@@ -176,7 +208,7 @@ func (c *limitCtl) monthUsageSplitLocked(monKey usageMonthKey, history map[strin
 		}
 	}
 	slices.Sort(unknown)
-	return out, unknown
+	return out, unknown, gap
 }
 
 // checkGlobalQuotaLocked 全局告警月度配额(从 dpid alert 包的
@@ -186,10 +218,11 @@ func (c *limitCtl) monthUsageSplitLocked(monKey usageMonthKey, history map[strin
 // GlobalAlertWarn/GlobalAlertOver(存计费月 key, 跨月自动重置)。
 // 返回本轮是否需要系统通知。所有站内记录独立保存，系统通知在释放 c.mu 后合并发出。
 func (c *limitCtl) checkGlobalQuotaLocked(monKey string, ms time.Time, now time.Time) bool {
-	return c.checkGlobalQuotaCachedLocked(monKey, ms, now, false)
+	return c.checkGlobalQuotaCachedLocked(&policyPeriod{monthKey: monKey, month: ms, now: now}, false)
 }
 
-func (c *limitCtl) checkGlobalQuotaCachedLocked(monKey string, ms time.Time, now time.Time, useCache bool) bool {
+func (c *limitCtl) checkGlobalQuotaCachedLocked(p *policyPeriod, useCache bool) bool {
+	monKey, ms, now := p.monthKey, p.month, p.now
 	if useCache && !c.globalQuotaOnCached(true) {
 		return false
 	}
@@ -201,7 +234,8 @@ func (c *limitCtl) checkGlobalQuotaCachedLocked(monKey string, ms time.Time, now
 	}
 	used := c.monthUsageLocked(ms)
 	limit := uint64(q.LimitBytes)
-	warnBytes := limit * uint64(q.WarnAtPct) / 100
+	// 向上取整到首个达标字节，配置上限 10 TiB，乘百分数不会溢出。
+	warnBytes := (limit*uint64(q.WarnAtPct) + 99) / 100
 	monthLabel := ms.Format("2006-01")
 	var pending bool
 	for mac, u := range used {
@@ -213,15 +247,12 @@ func (c *limitCtl) checkGlobalQuotaCachedLocked(monKey string, ms time.Time, now
 		if pol := c.policies[mac]; pol != nil && pol.Quota != nil && pol.Quota.MonthlyGB > 0 {
 			continue
 		}
-		kind := "warn"
+		// 选择档位时确定对应的计费月去重表。先去重再查主机名，写入成功后再更新同一张表。
+		kind, alerted := "warn", &c.st.GlobalAlertWarn
 		if u >= limit {
-			kind = "over"
+			kind, alerted = "over", &c.st.GlobalAlertOver
 		}
-		// 先去重再查主机名: 已发过的设备每轮(60s)都会走到这里, 不必每次读 devices.json
-		if kind == "warn" && c.st.GlobalAlertWarn[mac] == monKey {
-			continue
-		}
-		if kind == "over" && c.st.GlobalAlertOver[mac] == monKey {
+		if (*alerted)[mac] == monKey {
 			continue
 		}
 		hostname := alert.LookupHostname(acfg.DevicesJSON, mac)
@@ -235,8 +266,8 @@ func (c *limitCtl) checkGlobalQuotaCachedLocked(monKey string, ms time.Time, now
 			detail = fmt.Sprintf("%s 本月已用 %s, 达到配额 %s 的 %d%%", hostname, alert.FormatBytes(u), alert.FormatBytes(limit), q.WarnAtPct)
 		}
 		a := alert.Alert{
-			// 档位入 ID: warn/over 同小时跨档时同一 ID 会让读回侧一条双标已读
-			ID:     alert.MakeAlertID("monthly_quota"+kind, mac, now.Unix()),
+			// 重启可能跨小时，编号与账本共用完整结算起始日，预警和超额各算一次。
+			ID:     fmt.Sprintf("monthly_quota%s_%s_%s", kind, strings.ReplaceAll(mac, ":", ""), strings.ReplaceAll(monKey, "-", "")),
 			Ts:     now.Unix(),
 			Kind:   "monthly_quota",
 			MAC:    mac,
@@ -249,23 +280,17 @@ func (c *limitCtl) checkGlobalQuotaCachedLocked(monKey string, ms time.Time, now
 				"warn_level":  kind,
 			},
 		}
-		if err := alert.Append(acfg.AlertsJSONLPath, a); err != nil { // v5.26 T7: 唯一权威(带 flock)
+		added, err := alert.AppendQuota(acfg, &p.quotaAlerts, a)
+		if err != nil {
 			continue
 		}
-		if kind == "warn" {
-			if c.st.GlobalAlertWarn == nil {
-				c.st.GlobalAlertWarn = map[string]string{}
-			}
-			c.st.GlobalAlertWarn[mac] = monKey
-		} else {
-			if c.st.GlobalAlertOver == nil {
-				c.st.GlobalAlertOver = map[string]string{}
-			}
-			c.st.GlobalAlertOver[mac] = monKey
+		if *alerted == nil {
+			*alerted = map[string]string{}
 		}
+		(*alerted)[mac] = monKey
 		c.dirty = true
 		// 保留原有月度预警的免打扰检查。所有档位还须服从系统通知统一开关与静默时段。
-		if kind == "over" || !alert.InQuietHours(now, uc.UnknownDevice) {
+		if added && (kind == "over" || !alert.InQuietHours(now, uc.UnknownDevice)) {
 			pending = true
 		}
 	}

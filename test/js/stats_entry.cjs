@@ -21,8 +21,8 @@ function preview(dir) {
     (function (send) {
       window.req = function (method, path) {
         const u = new URL(path, location);
-        const key = u.pathname === '/api/stats' ? u.searchParams.get('range') : u.pathname.slice(5);
-        if (!['today', 'week', 'month', 'phone_usage', 'usage_month', 'dpi_history', 'dpi_eval', 'discover', 'app_usage', 'exports'].includes(key))
+        const key = u.pathname === '/api/stats' ? [u.searchParams.get('range'), u.searchParams.get('include')].filter(Boolean).join(',') : u.pathname.slice(5);
+        if (u.pathname !== '/api/stats' && !['phone_usage', 'usage_month', 'dpi_history', 'dpi_eval', 'discover', 'app_usage', 'exports'].includes(key))
           return send.apply(this, arguments);
         statsCalls.push([key, S.page, S.aseg, document.hidden]);
         statsPending++;
@@ -50,7 +50,12 @@ async function scenario(browser, html, saved) {
     await page.waitForFunction(() => !statsPending);
     const events = await page.evaluate(() => statsCalls.splice(0));
     for (const [k,v] of Object.entries(expected)) {
-      assert.equal(events.filter(e=>e[0]===k).length, v, label+' '+k+' '+JSON.stringify(events));
+      assert.equal(events.filter(e=>e[0].split(',').includes(k)).length, v, label+' '+k+' '+JSON.stringify(events));
+    }
+    const stats = events.filter(e=>/^(today|week|month)/.test(e[0])).map(e=>e[0]);
+    if (expected.today != null) {
+      const ranges = expected.month ? 'today,week,month' : 'today,week';
+      assert.deepEqual(stats, expected.today ? [ranges] : [], label+' 只允许一个统计请求');
     }
     assert.deepEqual(errors, []);
     console.log('PASS',label,JSON.stringify(events));

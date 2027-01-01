@@ -142,3 +142,27 @@ func TestReaderCache(t *testing.T) {
 		t.Error("nil reader")
 	}
 }
+
+func TestCachedActivityCannotOutliveSnapshot(t *testing.T) {
+	now := time.Unix(1_800_000_000, 950_000_000)
+	ts := now.Unix() - 119
+	r := &Reader{path: "activity.json", now: func() time.Time { return now }, read: func(string) ([]byte, error) {
+		return line(ts, LevelNoClients, false, true, true, 0, false), nil
+	}}
+	if !r.Get().OK {
+		t.Fatal("临界前快照未被接受")
+	}
+	now = now.Add(50 * time.Millisecond)
+	if r.Get().OK {
+		t.Fatal("读取缓存延长了快照有效期")
+	}
+	ts = now.Unix()
+	r.Invalidate()
+	if !r.Get().OK {
+		t.Fatal("新的活动记录未生效")
+	}
+	now = now.Add(-time.Second)
+	if r.Get().OK {
+		t.Fatal("时钟回拨后仍然采纳未来快照")
+	}
+}

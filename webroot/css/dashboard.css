@@ -107,6 +107,7 @@
 @media(max-width:340px) {
   .net-feedback .v6-dev-banner {flex-wrap:wrap}
   .quick-pills {gap:4px}
+  .stat {padding-left:8px;padding-right:8px}
 }
 .ahero .stats {align-items:stretch}
 .v6-lat-top,
@@ -136,6 +137,12 @@
 .pu-tile .v {
   white-space: normal;
 }
+/* 先让 GB 换行，两个数字仍放不下时再拆行。旧 WebView 的 flex 不支持 gap。 */
+#aseg-body > .pu ~ .grid2, .fd-history > .grid2 { display: flex; flex-wrap: wrap; }
+#aseg-body > .pu ~ .grid2 { gap: 0; margin: -5px; }
+#aseg-body > .grid2 > .stat { margin: 5px; }
+.stat { flex: 1; min-width: min-content; }
+.stat .v.num { display: flex; align-items: baseline; flex-wrap: wrap; }
 @media (max-width: 480px) {
   .cc-txt b,
   .cc-txt small,
@@ -143,6 +150,9 @@
   .ahero .foot2 > span:last-child {
     text-wrap: balance;
   }
+  /* 单卡编辑和统一设置都要为小数套餐及单位留出整行。 */
+  .pu-sim-editor > .grid2,
+  #pu-set > .grid2 + .grid2 { grid-template-columns: minmax(0,1fr); }
   .pu-sim .h { gap: 5px; }
   .pu-sim .h .n { flex: 0 0 100%; }
   .pu-sim-act { margin-left: auto; min-height: 32px; }

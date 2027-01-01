@@ -3,9 +3,9 @@
 //
 // Design invariants:
 //   - Fixed 16384-byte binary layout (matches Android 16 16KB page alignment):
-//     [0..64)       Top-level latch header (Magic "HNCVSHM1", Version=3, layout tags, active seq)
-//     [64..8224)    Latch Slot 0 (64B slot header + 126*64B devices + 24B pad + 8B EndSeq)
-//     [8224..16384) Latch Slot 1 (64B slot header + 126*64B devices + 24B pad + 8B EndSeq)
+//     [0..64)       Top-level latch header (Magic "HNCVSHM1", Version=4, layout tags, active seq)
+//     [64..8224)    Latch Slot 0 (64B slot header + 126*64B devices + 8B session + 16B interface + 8B EndSeq)
+//     [8224..16384) Latch Slot 1 (64B slot header + 126*64B devices + 8B session + 16B interface + 8B EndSeq)
 //   - Linux/Android uses syscall.Mmap(MAP_SHARED); non-Linux or mmap-unsupported
 //     filesystems gracefully fall back to atomic pread/pwrite (os.File.ReadAt/WriteAt).
 //   - All 64-bit fields reside strictly at offset % 8 == 0 boundaries for 32-bit ARMv7 safety,
@@ -34,7 +34,7 @@ const (
 	Magic         = "HNCVSHM1"
 	legacyMagicV1 = "HNCV6SHM"
 
-	SchemaVersion uint32 = 3
+	SchemaVersion uint32 = 4
 	Version       uint32 = SchemaVersion
 	EndianTag     uint32 = 0x01020304
 
@@ -46,6 +46,8 @@ const (
 	SlotHeaderSize = 64
 	DeviceSlotSize = 64
 	MaxDevices     = 126
+	slotSessionOff = SlotHeaderSize + MaxDevices*DeviceSlotSize
+	slotIfaceOff   = slotSessionOff + 8
 	slotEndSeqOff  = SlotSize - 8 // 8152 (8152 % 8 == 0)
 
 	DefaultRunDir   = "/data/local/hnc/run"
@@ -162,22 +164,29 @@ func FilePath(runDir string) string {
 // Header represents the top-level metadata of a Vector shared memory snapshot.
 // All 64-bit fields sit at offset % 8 == 0 on both 64-bit and 32-bit architectures.
 type Header struct {
-	Magic          [8]byte
-	Seq            uint64
-	UpdatedMonoNs  int64
-	UpdatedUnixNs  int64
-	TotalLeaks     uint64
-	Version        uint32
-	SlotSize       uint32
-	EndianTag      uint32
-	ActiveSlot     uint32
-	ActiveFlows    uint32
-	HostFlows      uint32
-	DeviceCount    uint32
-	Flags          uint32
-	HeaderSize     uint16
-	DeviceSlotSize uint16
-	_pad           uint32
+	Magic            [8]byte
+	Seq              uint64
+	UpdatedMonoNs    int64
+	UpdatedUnixNs    int64
+	HotspotSessionNS int64
+	TotalLeaks       uint64
+	Version          uint32
+	SlotSize         uint32
+	EndianTag        uint32
+	ActiveSlot       uint32
+	ActiveFlows      uint32
+	HostFlows        uint32
+	DeviceCount      uint32
+	Flags            uint32
+	HeaderSize       uint16
+	DeviceSlotSize   uint16
+	Interface        [slotEndSeqOff - slotIfaceOff]byte
+	_pad             uint32
+}
+
+// InterfaceName 是该槽内热点观测所属的接口，名称按 Linux IFNAMSIZ 补零。
+func (h *Header) InterfaceName() string {
+	return strings.TrimRight(string(h.Interface[:]), "\x00")
 }
 
 // DeviceSlot is one fixed-layout downstream client record in the snapshot body.
@@ -368,7 +377,7 @@ func OpenWriterPath(path string, forceFallback bool) (*Writer, error) {
 	}
 
 	// Preserve monotonic continuity only if existing file already had exact size
-	// and a valid SchemaVersion=3 header; otherwise zero-fill all physical blocks first.
+	// and a valid SchemaVersion=4 header; otherwise zero-fill all physical blocks first.
 	if !reinit {
 		var existingHdr [HeaderSize]byte
 		if _, err := f.ReadAt(existingHdr[:], 0); err == nil && validateFileHeader(existingHdr[:], false) == nil {
@@ -393,7 +402,7 @@ func OpenWriterPath(path string, forceFallback bool) (*Writer, error) {
 		}
 	}
 
-	// Ensure schema v3 header is immediately valid even before first traffic tick.
+	// Ensure schema v4 header is immediately valid even before first traffic tick.
 	if w.seq == 0 {
 		if err := w.Write(MonotonicNs(), 0, 0, nil); err != nil {
 			_ = w.Close()
@@ -478,6 +487,15 @@ func (w *Writer) WriteWithFlags(updatedMonoNs int64, activeFlows uint32, totalLe
 // WriteWithHostFlows publishes orthogonal downstream hotspotFlows (ActiveFlows)
 // and local phone hostFlows (HostFlows) into the inactive 16KB latch slot.
 func (w *Writer) WriteWithHostFlows(updatedMonoNs int64, hotspotFlows uint32, hostFlows uint32, totalLeaks uint64, flags uint32, devices []DeviceSlot) error {
+	return w.WriteSession(updatedMonoNs, hotspotFlows, hostFlows, totalLeaks, flags, devices, 0, "")
+}
+
+// WriteSession 将热点会话与接口写入每个槽原有的 24 字节空位。只在该槽的
+// 奇偶序号保护下发布，主槽写入中途回退时不会给备用槽套用新会话。
+func (w *Writer) WriteSession(updatedMonoNs int64, hotspotFlows, hostFlows uint32, totalLeaks uint64, flags uint32, devices []DeviceSlot, sessionNS int64, iface string) error {
+	if len(iface) >= slotEndSeqOff-slotIfaceOff || strings.IndexByte(iface, 0) >= 0 {
+		return errors.New("shm: invalid interface name")
+	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.closed || w.file == nil {
@@ -518,6 +536,8 @@ func (w *Writer) WriteWithHostFlows(updatedMonoNs int64, hotspotFlows uint32, ho
 	binary.LittleEndian.PutUint32(w.slotBuf[52:56], SlotSize)
 	binary.LittleEndian.PutUint32(w.slotBuf[56:60], EndianTag)
 	binary.LittleEndian.PutUint32(w.slotBuf[60:64], hostFlows)
+	binary.LittleEndian.PutUint64(w.slotBuf[slotSessionOff:slotIfaceOff], uint64(sessionNS))
+	copy(w.slotBuf[slotIfaceOff:slotEndSeqOff], iface)
 
 	for i := 0; i < devCount; i++ {
 		d := devices[i]
@@ -642,6 +662,7 @@ type Reader struct {
 	closed  atomic.Uint32
 
 	mu            sync.RWMutex
+	owner         os.FileInfo
 	path          string
 	file          *os.File
 	mmap          []byte
@@ -682,6 +703,7 @@ func OpenReaderPath(path string, forceFallback bool) (*Reader, error) {
 	}
 
 	r := &Reader{
+		owner:         info,
 		path:          path,
 		file:          f,
 		forceFallback: forceFallback,
@@ -727,6 +749,12 @@ func (r *Reader) IsMmapped() bool {
 
 // Path returns the backing file path.
 func (r *Reader) Path() string { return r.path }
+
+// Current 在使用刚读到的快照前校验路径仍指向打开时的普通文件。
+// 文件被移走后，旧 mmap 仍可成功解码且时间戳可能很新。
+func (r *Reader) Current() bool {
+	return r != nil && r.closed.Load() == 0 && r.owner != nil && snapshotCurrent(r.path, r.owner, FileSize)
+}
 
 // FileInfo returns os.FileInfo for the underlying open file descriptor.
 func (r *Reader) FileInfo() (os.FileInfo, error) {
@@ -899,6 +927,8 @@ func (r *Reader) tryDecodeSlot(buf []byte, slotIdx int, dst *Snapshot, useAtomic
 	tmp.Header.UpdatedUnixNs = int64(binary.LittleEndian.Uint64(slot[16:24]))
 	tmp.Header.ActiveFlows = binary.LittleEndian.Uint32(slot[24:28])
 	tmp.Header.HostFlows = loadU32(slot, 60, useAtomic)
+	tmp.Header.HotspotSessionNS = int64(loadU64(slot, slotSessionOff, useAtomic))
+	copy(tmp.Header.Interface[:], slot[slotIfaceOff:slotEndSeqOff])
 	tmp.Header.DeviceCount = devCount
 	tmp.Header.TotalLeaks = binary.LittleEndian.Uint64(slot[32:40])
 	tmp.Header.Flags = binary.LittleEndian.Uint32(slot[40:44])

@@ -177,6 +177,10 @@ func (c *radioTrialController) androidCards(parent context.Context, line string)
 			return "UNCONFIRMED"
 		}
 		switch reason {
+		case "MASK_REPLACED":
+			if refused && strings.HasPrefix(line, "RESTORE ") {
+				return out
+			}
 		case "RANGE_REPLACED":
 			if refused && strings.HasPrefix(line, "RANGE_RESTORE ") {
 				return out

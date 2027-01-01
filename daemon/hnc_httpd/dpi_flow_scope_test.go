@@ -73,7 +73,7 @@ func TestDPIEvidenceFlowScope(t *testing.T) {
 
 func TestDPIDelayedAttributionPreservesOriginalOwner(t *testing.T) {
 	const a, b, src, remote = "aa:bb:cc:dd:ee:01", "aa:bb:cc:dd:ee:02", "192.168.43.21", "203.0.113.222"
-	now := time.Now()
+	now := time.Date(2026, 1, 1, 11, 59, 58, 0, time.UTC)
 	key := "tcp|" + src + "|50001|" + remote + "|443"
 	d := loadAppUsageDay(t.TempDir(), "20260101")
 	st := newIdentState()
@@ -90,8 +90,8 @@ func TestDPIDelayedAttributionPreservesOriginalOwner(t *testing.T) {
 	if got := appUsageRecordIdent(d, nil, owners, apps, nil, at, 2, ix); got != 1234 {
 		t.Errorf("lost held bytes, got %d", got)
 	}
-	h := d.Hours[strconv.Itoa(at.Hour())]
-	if h[a+"|"+appUnknownID][0] != 1234 || h[b+"|new"][0] != 0 {
+	h := d.Hours[strconv.Itoa(now.Hour())]
+	if h[a+"|"+appUnknownID][0] != 1234 || h[b+"|new"][0] != 0 || len(d.Hours[strconv.Itoa(at.Hour())]) != 0 {
 		t.Fatalf("DHCP transfer changed ownership of held bytes: %+v", h)
 	}
 }

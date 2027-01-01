@@ -80,7 +80,7 @@ case "${1:-}" in
         fi
         running && reply running
         reply stopped ;;
-    prepare-620)
+    prepare-620|cancel-620)
         [ "$#" = 1 ] || reply error '降级准备不接受其他参数'
         if [ "${HNC_TEST_MODE:-}" = 1 ]; then
             [ "$HNC_PROC_ROOT" = "$HNC_DIR/proc" ] && [ "$HNC_DIR" != /data/local/hnc ] ||
@@ -101,7 +101,7 @@ case "${1:-}" in
             reply error '请先在本机暂停并确认已完全停服'
         ;;
     pause|resume) ;;
-    *) reply error '用法：hnc_control.sh pause|resume|status|prepare-620' ;;
+    *) reply error '用法：hnc_control.sh pause|resume|status|prepare-620|cancel-620' ;;
 esac
 
 [ -d "$DATA_DIR" ] || reply error '未找到 HNC 数据目录'
@@ -111,16 +111,33 @@ esac
 if ! mkdir "$LOCK" 2>/dev/null; then
     _try_reclaim_stale "$LOCK" && mkdir "$LOCK" 2>/dev/null || reply error '有其他启停操作正在进行，请稍后重试'
 fi
-trap 'rm -f "$LOCK/pid" "$LOCK.action" "$PAUSE_FILE.tmp.$$"; rmdir "$LOCK" 2>/dev/null' EXIT
+resume_pending=0
+restore_pause() {
+    [ "$resume_pending" = 1 ] || return 0
+    # 退出和正常失败共用撤销逻辑。停服过程中收到第二个信号也须完成清理。
+    trap '' HUP INT TERM
+    resume_pending=0
+    perform_pause
+}
+control_exit() {
+    trap '' HUP INT TERM
+    # perform_pause 的失败回执会退出，隔离它以确保最后仍能解锁。
+    if [ "$resume_pending" = 1 ]; then
+        ( restore_pause ) >/dev/null || echo '恢复中断，暂停清理未完成，请重试暂停' >&2
+    fi
+    rm -f "$LOCK/pid" "$LOCK.action" "$PAUSE_FILE.tmp.$$"
+    rmdir "$LOCK" 2>/dev/null
+}
+trap control_exit EXIT
 trap 'exit 1' HUP INT TERM
-if [ "$1" = prepare-620 ]; then
+if [ "$1" = prepare-620 ] || [ "$1" = cancel-620 ]; then
     trap 'if [ ! -L "$LOCK" ] && [ ! -L "$LOCK/pid" ] && [ "$(cat "$LOCK/pid" 2>/dev/null)" = "$$" ]; then
         rm -f "$LOCK/pid" "$LOCK.action"; rmdir "$LOCK" 2>/dev/null
     fi' EXIT
 fi
 echo "$$" > "$LOCK/pid" && echo "$1" > "$LOCK.action" || reply error '无法记录启停操作'
 
-if [ "$1" = prepare-620 ]; then
+if [ "$1" = prepare-620 ] || [ "$1" = cancel-620 ]; then
     # 锁次序为本机启停、运行树、httpd 单实例、配置。只把 8 借给单次
     # 离线助手；没有 flock 的机型不尝试跨版本切换。
     command -v flock >/dev/null 2>&1 && rb_take_runtime_lock "$HNC_DIR" ||
@@ -130,9 +147,35 @@ if [ "$1" = prepare-620 ]; then
     if [ -e "$HNC_DIR/.prev" ]; then
         rb_known_snapshot "$HNC_DIR/.prev" || reply error '历史快照不完整，请保留现场'
     fi
+    helper="$HNC_DIR/daemon/hnc_httpd/hnc_httpd"
+    if [ "$1" = cancel-620 ]; then
+        record="$HNC_DIR/.hnc-downgrade-620"
+        rb_regular_or_absent "$record" || reply error '撤销记录类型异常'
+        original_id=
+        if [ -f "$record" ]; then
+            read -r kind pid version original_id prepared_id extra < "$record" &&
+                [ "$kind" = hnc-620-v1 ] && [ -n "$original_id" ] && [ -n "$prepared_id" ] &&
+                [ "$version" = "$(cat "$DATA_DIR/runtime_version")" ] && [ -z "$extra" ] ||
+                reply error '撤销记录不可读'
+            case "$pid" in ''|0*|*[!0-9]*) reply error '撤销记录无效' ;; esac
+            archive="$HNC_DIR/.hnc-preserved-620.$pid"
+            [ ! -L "$archive" ] && { [ ! -e "$archive" ] || rb_known_snapshot "$archive"; } ||
+                reply error '保留的快照不完整，未执行撤销'
+        fi
+        "$helper" -hnc-dir "$HNC_DIR" -rollback-config=cancel-620 8>&8 &&
+            { [ ! -e "$HNC_DIR/.prev" ] || rb_known_snapshot "$HNC_DIR/.prev"; } ||
+            reply error '未确认撤销完成，请保留快照和暂停状态'
+        case "$original_id" in
+            '') ;; # 原快照本来就兼容，无需交换
+            -) [ ! -e "$HNC_DIR/.prev" ] && [ ! -L "$HNC_DIR/.prev" ] ||
+                reply error '兼容副本仍在使用，未确认撤销' ;;
+            *) [ "$original_id" = "$(stat -c '%d:%i' "$HNC_DIR/.prev" 2>/dev/null)" ] ||
+                reply error '快照身份回读不符，未确认撤销' ;;
+        esac
+        reply cancelled_620
+    fi
     stage="$HNC_DIR/.hnc-preserved-620.$$"
     [ ! -e "$stage" ] && [ ! -L "$stage" ] || reply error '保留槽已存在，请重试'
-    helper="$HNC_DIR/daemon/hnc_httpd/hnc_httpd"
     "$helper" -hnc-dir "$HNC_DIR" -rollback-config=prepare-620 8>&8
     rc=$?
     staged_id=
@@ -164,8 +207,8 @@ if [ "$1" = prepare-620 ]; then
 fi
 
 perform_pause() {
-    [ -r "$BIN_DIR/cleanup.sh" ] || reply error '缺少暂停清理工具'
     write_pause pausing
+    [ -r "$BIN_DIR/cleanup.sh" ] || reply error '缺少暂停清理工具'
     # 升级观察期内，显式停机不能算作守护进程异常退出。
     rm -f "$DATA_DIR/rollback.lastpid_httpd" "$DATA_DIR/rollback.lastpid_watchdog"
     HNC_DIR="$HNC_DIR" HNC_ALLOW_FULL_STOP=1 sh "$BIN_DIR/cleanup.sh" all >/dev/null 2>&1 ||
@@ -201,10 +244,11 @@ else
 fi
 resume_failed() {
     # 仅在原本暂停时回滚，避免意外停止用户此前已运行的服务。
-    [ "$was_paused" != 1 ] || perform_pause
+    restore_pause
     reply error "$1"
 }
 mkdir -p "$HNC_DIR/logs" || reply error '无法创建日志目录'
+resume_pending=$was_paused
 rm -f "$PAUSE_FILE" || reply error '无法解除暂停'
 HNC_RESUME=1 nohup sh "$MODDIR/service.sh" </dev/null >>"$HNC_DIR/logs/service.log" 2>&1 &
 starter=$!
@@ -219,7 +263,10 @@ wait "$starter" || resume_failed '服务启动失败，请查看 service.log'
 # 慢机上 httpd 可能刚开始监听，留出短暂的就绪窗口。
 i=0
 while [ "$i" -lt 3 ]; do
-    ready && reply running
+    if ready; then
+        resume_pending=0
+        reply running
+    fi
     i=$((i + 1))
     [ "$i" -ge 3 ] || sleep 1
 done

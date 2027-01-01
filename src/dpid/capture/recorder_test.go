@@ -4,7 +4,9 @@ package capture
 import (
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -23,12 +25,19 @@ func fakeEthIP4(payloadLen int) []byte {
 // fakeDNSEvent 只测过滤, 内容无关。
 func fakeDNSEvent() Event { return Event{Kind: EventDNS} }
 
+func testRecordingSource() (string, string) { return "ok", "" }
+
 func startSessionForTest(t *testing.T, r *Recorder, minutes int) *recSession {
 	t.Helper()
+	r.source = testRecordingSource
 	if err := os.MkdirAll(r.recDir(), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	s := r.start(minutes)
+	if err := os.WriteFile(filepath.Join(r.runDir, "capture_record.request"), []byte(strconv.Itoa(minutes)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	r.pollTick()
+	s := r.sess.Load()
 	if s == nil {
 		t.Fatalf("start 失败")
 	}
@@ -158,7 +167,7 @@ func TestRecorderSizeCapInWriter(t *testing.T) {
 // TestRecorderRequestMinutesHonored 请求文件里的分钟数要生效(rc1 先删文件
 // 再读, 恒为默认 10 分钟)。
 func TestRecorderRequestMinutesHonored(t *testing.T) {
-	r := &Recorder{hncDir: t.TempDir(), runDir: t.TempDir()}
+	r := &Recorder{hncDir: t.TempDir(), runDir: t.TempDir(), source: testRecordingSource}
 	t.Cleanup(r.finishLocked)
 	if err := os.WriteFile(filepath.Join(r.runDir, "capture_record.request"), []byte("3\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -176,7 +185,7 @@ func TestRecorderRequestMinutesHonored(t *testing.T) {
 }
 
 func TestRecorderRequestWithStopCancels(t *testing.T) {
-	r := &Recorder{hncDir: t.TempDir(), runDir: t.TempDir()}
+	r := &Recorder{hncDir: t.TempDir(), runDir: t.TempDir(), source: testRecordingSource}
 	os.WriteFile(filepath.Join(r.runDir, "capture_record.request"), []byte("5"), 0o644)
 	os.WriteFile(filepath.Join(r.runDir, "capture_record.stop"), []byte("1"), 0o644)
 	r.pollTick()
@@ -238,23 +247,24 @@ func TestRecorderSizeLimit(t *testing.T) {
 
 func TestRecorderRequestFileValidation(t *testing.T) {
 	// 分钟数 1~30, 坏值默认 10; request 文件读到即删。
-	r := &Recorder{hncDir: t.TempDir(), runDir: t.TempDir()}
+	r := &Recorder{hncDir: t.TempDir(), runDir: t.TempDir(), source: testRecordingSource}
 	req := filepath.Join(r.runDir, "capture_record.request")
 	for _, c := range []struct {
 		content string
 		want    int
 	}{
 		{"5\n", 5},
-		{"99\n", recDefaultMin},
-		{"abc\n", recDefaultMin},
-		{"0\n", recDefaultMin},
-		{"", recDefaultMin},
+		{"99\n", 10},
+		{"abc\n", 10},
+		{"0\n", 10},
+		{"", 10},
 	} {
 		os.WriteFile(req, []byte(c.content), 0o644)
-		min := r.parseRequest()
-		if min != c.want {
-			t.Errorf("parseRequest(%q) = %d, want %d", c.content, min, c.want)
+		r.pollTick()
+		if min := r.Status()["minutes"]; min != c.want {
+			t.Errorf("请求(%q) 时长 = %v, want %d", c.content, min, c.want)
 		}
+		r.Stop()
 		if _, err := os.Stat(req); !os.IsNotExist(err) {
 			t.Errorf("request 文件没删: %q", c.content)
 		}
@@ -310,7 +320,7 @@ func TestRecorderSplitClientHelloReplayable(t *testing.T) {
 // TestRecorderStaleStopCleared 没在录时点了「停止」留下的 stop 文件, 不能
 // 把之后的录制请求直接取消。
 func TestRecorderStaleStopCleared(t *testing.T) {
-	r := &Recorder{hncDir: t.TempDir(), runDir: t.TempDir()}
+	r := &Recorder{hncDir: t.TempDir(), runDir: t.TempDir(), source: testRecordingSource}
 	t.Cleanup(r.finishLocked)
 	os.WriteFile(filepath.Join(r.runDir, "capture_record.stop"), []byte("1"), 0o644)
 	r.pollTick() // 空闲: 清掉残留 stop
@@ -319,4 +329,34 @@ func TestRecorderStaleStopCleared(t *testing.T) {
 	if r.sess.Load() == nil {
 		t.Fatal("残留 stop 不该取消新的录制请求")
 	}
+}
+
+func TestRecorderFullFileIncludesHeader(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := &Recorder{hncDir: t.TempDir(), runDir: t.TempDir()}
+		startSessionForTest(t, r, 1)
+		// 保留一条 256 字节的记录。PCAP 全局头 24 字节，每条记录头 16 字节。
+		frame := make([]byte, 65536-16)
+		for left := recMaxFileBytes - 24 - 256; left > 0; {
+			n := min(left, len(frame)+16)
+			r.Offer(false, frame[:n-16], fakeDNSEvent())
+			left -= n
+			synctest.Wait()
+		}
+		r.pollOnce()
+		if st := r.Status(); st["recording"] != true || st["bytes"] != int64(recMaxFileBytes-24-256) {
+			t.Fatalf("仍有 256 字节空间时录制应继续 %v", st)
+		}
+		r.Offer(false, frame[:256-16], fakeDNSEvent())
+		synctest.Wait()
+		r.pollOnce()
+		st := persistedRecording(t, r.runDir)
+		if st["state"] != "saved" {
+			t.Fatalf("文件已满却未收尾 %v", st)
+		}
+		info, err := os.Stat(filepath.Join(r.hncDir, "exports", st["name"].(string)))
+		if err != nil || info.Size() != 20<<20 {
+			t.Fatal(info, err)
+		}
+	})
 }

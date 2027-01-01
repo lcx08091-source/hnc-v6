@@ -17,7 +17,13 @@ _clsact_build_pair() (
             exit 1
         fi
     done
-    cmp "$HNC_TEST_DIR/a/bin/hnc_clsact.o" "$HNC_TEST_DIR/second checkout/bin/hnc_clsact.o"
+    cmp "$HNC_TEST_DIR/a/bin/hnc_clsact.o" "$HNC_TEST_DIR/second checkout/bin/hnc_clsact.o" || exit 1
+    # 注入剥离失败，禁止把带有调试段的新文件当作成品。
+    if (cd "$root" && CC=cc BPF_STRIP=false HNC_SKIP_BPF_BUILD=0 HNC_HOST_OUT="$root/ctl" bash ./daemon/clsact_ctl/build.sh host); then
+        echo "剥离失败却返回成功"
+        exit 1
+    fi
+    cmp "$HNC_TEST_DIR/a/bin/hnc_clsact.o" "$root/bin/hnc_clsact.o"
 )
 
 if ! command -v cc >/dev/null 2>&1 || ! command -v bash >/dev/null 2>&1 ||

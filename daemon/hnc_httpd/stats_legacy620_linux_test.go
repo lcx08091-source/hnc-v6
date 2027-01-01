@@ -208,6 +208,9 @@ func TestStatsLegacy620SampleParity(t *testing.T) {
 		rawStats620(1, 0, 0),
 		rawStats620(statsClock620().Unix(), 120, 11),
 		rawStats620(math.MaxInt64, math.MaxInt64, math.MaxInt64),
+		`{"ts":1790000000,"counter_source":"192.0.2.1@wlan2@B1","mac":"AA:BB:CC:DD:EE:FF","rx":0,"tx":7}`,
+		`{"ts":1,"counter_source":"192.0.2.1@wlan2@V4!192.0.2.2@usb0@V6","stats_families":[1,2,3,4],"mac":"AA:BB:CC:DD:EE:FF","rx":4,"tx":6}`,
+		`{"ts":1790000000,"counter_source":"192.0.2.1@wlan2@G1","stats_families":[9007199254740993,0,1,2],"stats_carry":[23,0,0,9223372036854775807],"mac":"aa:bb:cc:dd:ee:05","rx":9007199254740994,"tx":2}`,
 	} {
 		check := func(line string) {
 			var got, reference legacyStatsRow
@@ -220,10 +223,53 @@ func TestStatsLegacy620SampleParity(t *testing.T) {
 		check(seed)
 		for i := range len(seed) {
 			check(seed[:i] + seed[i+1:])
-			for _, c := range []byte(" 09Aez:+-.{},\"\\\t\x00\xff") {
+			for _, c := range []byte(" 09Aez:+-.{}[]@!,\"\\\t\x00\xff") {
 				check(seed[:i] + string([]byte{c}) + seed[i+1:])
 				check(seed[:i] + string([]byte{c}) + seed[i:])
 			}
+		}
+	}
+}
+
+// 末尾才出现的同秒冲突会推翻此前已看到的两段增量。
+// 回到按时间排序时，已封日的后续累计也必须从原值重算。
+func TestStatsReorderedDuplicateAtClose(t *testing.T) {
+	now := statsClock620()
+	day := localDayStart(now).Unix()
+	file := filepath.Join(t.TempDir(), "stats_raw.jsonl")
+	sample := func(sec, n int64) string { return rawStats620(day+sec, n, n*2) }
+	ordinary := []string{sample(-1, 100), sample(5, 110), sample(10, 120), sample(15, 140), sample(20, 160)}
+	for _, tc := range []struct {
+		name            string
+		extra           string
+		partial         bool
+		total, reopened int64
+	}{
+		{"mirror", sample(10, 120), false, 60, 50},
+		{"conflict", sample(10, 121), true, 30, 20},
+		{"late_base", sample(-2, 98), false, 60, 50},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rows := append(ordinary, tc.extra)
+			writeFileT(t, file, strings.Join(rows, "\n")+"\n")
+			closed := &reopenedStatsDay{ends: map[string]int64{statsMAC620: day + 5}}
+			hours, partial, err := readHourlyStats(t.Context(), file, func(string) bool { return true }, now, nil, closed)
+			if err != nil || partial != tc.partial || len(hours) != 24 || !hours[0].Sampled || hours[0].RX != tc.total || hours[0].TX != tc.total*2 || closed.err != nil || closed.partial || closed.RX != tc.reopened || closed.TX != tc.reopened*2 {
+				t.Fatalf("乱序入账异常 %v partial=%v hours=%+v 封账后=%+v", err, partial, hours, closed)
+			}
+		})
+	}
+}
+
+func TestStatsIntegerRange(t *testing.T) {
+	for _, n := range []int64{0, 1, 57, 1024, 1 << 32, 1<<53 + 1, 1 << 62, math.MaxInt64} {
+		if got, ok := statsUint([]byte(fmt.Sprint(n))); !ok || got != n {
+			t.Fatalf("数值 %d 读成 %d/%t", n, got, ok)
+		}
+	}
+	for _, s := range []string{"", "00", "03", "-0", "+1", "1e3", " 2", "7\n", "9223372036854775808", "9999999999999999999", "18446744073709551616", "0.0", "0xF"} {
+		if _, ok := statsUint([]byte(s)); ok {
+			t.Fatalf("非法读数被接受 %q", s)
 		}
 	}
 }

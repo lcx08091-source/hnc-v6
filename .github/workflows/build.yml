@@ -38,6 +38,8 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
+    env:
+      GOTOOLCHAIN: local
     permissions:
       contents: write  # for creating releases on tags
 
@@ -62,7 +64,7 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.27.x'
+          go-version: '1.27.5'
           cache-dependency-path: daemon/hnc_httpd/go.sum
 
       - name: Setup Java 17 (for javac -source 8 -bootclasspath)
@@ -91,24 +93,22 @@ jobs:
         run: |
           set -e
           NDK_PATH="$SETUP_NDK_PATH"
-          if [ -z "$NDK_PATH" ] \
-             || [ ! -x "$NDK_PATH/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android28-clang" ] \
-             || [ ! -x "$NDK_PATH/toolchains/llvm/prebuilt/linux-x86_64/bin/armv7a-linux-androideabi28-clang" ]; then
+          check_ndk() {
+            [ -n "$NDK_PATH" ] &&
+            grep -Eq '^Pkg\.Revision[[:space:]]*=[[:space:]]*30\.0\.16248370$' "$NDK_PATH/source.properties" &&
+            [ -x "$NDK_PATH/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android28-clang" ] &&
+            [ -x "$NDK_PATH/toolchains/llvm/prebuilt/linux-x86_64/bin/armv7a-linux-androideabi28-clang" ] &&
+            [ -x "$NDK_PATH/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" ] &&
+            [ -x "$NDK_PATH/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" ]
+          }
+          if ! check_ndk; then
             echo "setup-ndk r30 unavailable or incomplete ('$NDK_PATH'); installing ndk;30.0.16248370 via sdkmanager..."
             (yes || true) | sdkmanager --install "ndk;30.0.16248370"
-            SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
-            if [ -n "$SDK_ROOT" ] && [ -d "$SDK_ROOT/ndk/30.0.16248370" ]; then
-              NDK_PATH="$SDK_ROOT/ndk/30.0.16248370"
-            else
-              NDK_PATH=$(ls -d "$SDK_ROOT"/ndk/30.* 2>/dev/null | sort -V | tail -1 || true)
-            fi
+            NDK_PATH="${ANDROID_HOME:-$ANDROID_SDK_ROOT}/ndk/30.0.16248370"
           fi
-          if [ -z "$NDK_PATH" ] \
-             || [ ! -x "$NDK_PATH/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android28-clang" ] \
-             || [ ! -x "$NDK_PATH/toolchains/llvm/prebuilt/linux-x86_64/bin/armv7a-linux-androideabi28-clang" ]; then
-            echo "ERROR: Android NDK r30 API 28 clang compilers not found (NDK_PATH='$NDK_PATH')" >&2
-            exit 1
-          fi
+          check_ndk || { echo "ERROR: Android NDK 30.0.16248370 incomplete: $NDK_PATH" >&2; exit 1; }
+          echo "BPFCC=$NDK_PATH/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" >> "$GITHUB_ENV"
+          echo "BPF_STRIP=$NDK_PATH/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" >> "$GITHUB_ENV"
           echo "Resolved Android NDK path: $NDK_PATH"
           echo "path=$NDK_PATH" >> "$GITHUB_OUTPUT"
           echo "ANDROID_NDK=$NDK_PATH" >> "$GITHUB_ENV"
@@ -203,7 +203,7 @@ jobs:
             shell=sh
             # These host helpers use Bash arrays and process substitution.
             # Android scripts (including the phone-side probes) still use sh.
-            if [[ "$f" == ./tools/* && "$(head -n 1 "$f")" == '#!/usr/bin/env bash' ]]; then
+            if [[ ( "$f" == ./tools/* || "$f" == ./daemon/*/build.sh ) && "$(head -n 1 "$f")" == '#!/usr/bin/env bash' ]]; then
               shell=bash
             fi
             if ! "$shell" -n "$f" 2>&1; then
@@ -279,6 +279,11 @@ jobs:
           ./tools/netns/unit.sh sh ./test/run_all.sh unit/test_hnc_json_lock_backup
           ./tools/netns/unit.sh sh ./test/run_all.sh unit/test_v533_json_single
 
+      - name: Prepare WebUI checks
+        run: |
+          npm ci --prefix tools/webui --ignore-scripts --no-audit --no-fund
+          ./tools/netns/unit.sh node --test tools/webui/check-globals.test.cjs tools/webui/check-api.test.cjs
+
       # v5.9.0: Go 静态检查与单元测试(含 64 位原子字段 8 字节对齐断言与 shm 测试)。host GOOS 跑。
       - name: Go vet + test (hnc_httpd + dpid)
         run: |
@@ -293,31 +298,7 @@ jobs:
         env:
           ANDROID_NDK: ${{ steps.ndk.outputs.path }}
           ANDROID_NDK_HOME: ${{ steps.ndk.outputs.path }}
-        run: |
-          set -e
-          (cd daemon/hnc_httpd && CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go vet ./...)
-          (cd src/dpid && CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go vet ./...)
-
-          CC7="$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/armv7a-linux-androideabi28-clang"
-          test -x "$CC7" || { echo "ERROR: NDK armv7a clang missing: $CC7"; exit 1; }
-          ARM7_TMP="$RUNNER_TEMP/go_armv7_gate"
-          rm -rf "$ARM7_TMP"; mkdir -p "$ARM7_TMP"
-
-          (cd daemon/hnc_httpd
-           GOFLAGS="-mod=mod" CC="$CC7" CGO_ENABLED=1 GOOS=android GOARCH=arm GOARM=7 go vet ./...
-           GOFLAGS="-mod=mod" CC="$CC7" CGO_ENABLED=1 GOOS=android GOARCH=arm GOARM=7 go test -c -o "$ARM7_TMP/hnc_httpd_armv7.test" .
-           file "$ARM7_TMP/hnc_httpd_armv7.test" | grep -q "ELF 32-bit LSB .*ARM, EABI5")
-
-          (cd src/dpid
-           GOFLAGS="-mod=mod" CC="$CC7" CGO_ENABLED=1 GOOS=android GOARCH=arm GOARM=7 go vet ./...
-           for pkg in $(GOFLAGS="-mod=mod" go list -f '{{if or .TestGoFiles .XTestGoFiles}}{{.ImportPath}}{{end}}' ./...); do
-             out="$ARM7_TMP/$(printf '%s' "$pkg" | tr '/.' '__').test"
-             GOFLAGS="-mod=mod" CC="$CC7" CGO_ENABLED=1 GOOS=android GOARCH=arm GOARM=7 go test -c -o "$out" "$pkg"
-             file "$out" | grep -q "ELF 32-bit LSB .*ARM, EABI5"
-           done)
-
-          rm -rf "$ARM7_TMP"
-          echo "OK: GOOS=android GOARCH=arm GOARM=7 vet & test binary compilation passed"
+        run: bash ./tools/check_armv7_tests.sh
 
       # ─── Build Go components ──────────────────────────────
       - name: Build hnc_httpd (Go)
@@ -345,7 +326,7 @@ jobs:
             GOFLAGS="-mod=mod" CC="$CC64" CGO_ENABLED=1 GOOS=android GOARCH=arm64 \
               go build -buildvcs=false -trimpath -ldflags="-s -w -X main.moduleVersion=${{ steps.version.outputs.version }} -X main.versionCode=${{ steps.version.outputs.version_code }} -extldflags=-Wl,-z,max-page-size=16384" \
               -o ../../bin/hnc_dpid ./cmd/dpid
-            [ -x "$STRIP64" ] && "$STRIP64" ../../bin/hnc_dpid || true
+            "$STRIP64" ../../bin/hnc_dpid
           fi
           ls -lh ../../bin/hnc_dpid
           file ../../bin/hnc_dpid | grep -q "ARM aarch64" || exit 1
@@ -369,7 +350,7 @@ jobs:
             GOFLAGS="-mod=mod" CC="$CC64" CGO_ENABLED=1 GOOS=android GOARCH=arm64 \
               go build -buildvcs=false -trimpath -ldflags="-s -w -X main.moduleVersion=${{ steps.version.outputs.version }} -X main.versionCode=${{ steps.version.outputs.version_code }} -extldflags=-Wl,-z,max-page-size=16384" \
               -o ../../bin/hnc_watchdog ./cmd/hnc_watchdog
-            [ -x "$STRIP64" ] && "$STRIP64" ../../bin/hnc_watchdog || true
+            "$STRIP64" ../../bin/hnc_watchdog
           fi
           ls -lh ../../bin/hnc_watchdog
           file ../../bin/hnc_watchdog | grep -q "ARM aarch64" || exit 1
@@ -383,21 +364,7 @@ jobs:
       - name: Build app-label dex helper
         run: |
           set -e
-          ANDROID_JAR=$(ls "$ANDROID_HOME"/platforms/*/android.jar | sort -V | tail -1)
-          D8=$(ls "$ANDROID_HOME"/build-tools/*/d8 | sort -V | tail -1)
-          echo "android.jar = $ANDROID_JAR"
-          echo "d8          = $D8"
-          WORK="$RUNNER_TEMP/applabel"
-          rm -rf "$WORK"; mkdir -p "$WORK/classes"
-          javac -source 8 -target 8 -encoding UTF-8 \
-            -bootclasspath "$ANDROID_JAR" \
-            -d "$WORK/classes" tools/applabel/*.java
-          "$D8" --release --min-api 21 --lib "$ANDROID_JAR" \
-            --output "$WORK" \
-            $(find "$WORK/classes" -name '*.class')
-          test -s "$WORK/classes.dex" || (echo "ERROR: d8 produced no classes.dex"; exit 1)
-          cp "$WORK/classes.dex" bin/hnc_applabel.dex
-          chmod 644 bin/hnc_applabel.dex
+          python3 -B ./tools/release_artifact.py dex bin/hnc_applabel.dex
           ls -lh bin/hnc_applabel.dex
           # Sanity: the dex must reference our helper class.
           grep -a -q "io/hnc/applabel/AppLabel" bin/hnc_applabel.dex \
@@ -430,7 +397,7 @@ jobs:
           file ../../bin/hnc_tc_ingress | grep -q "ARM aarch64" || exit 1
 
       # ─── Build hnc_clsact_ctl + hnc_clsact.o (C + eBPF, v5.9.7) ──
-      # BPF object 由 ubuntu runner 自带的 clang 编(-target bpf, 无需 NDK);
+      # BPF 与加载器共用已核对版本的 NDK clang 和 llvm-strip。
       # hnc_clsact_ctl 是裸 syscall 的迷你加载器(netlink 挂载 + map 写入),
       # 不链接 libbpf/libelf。与分叉版不同: .o 不再预提交进 git, 每次 CI
       # 现编, 杜绝陈旧产物(与 PKG-1 的历史教训一致)。
@@ -440,7 +407,7 @@ jobs:
           ANDROID_NDK_HOME: ${{ steps.ndk.outputs.path }}
         run: |
           cd daemon/clsact_ctl
-          bash build.sh arm64
+          HNC_BPF_ARGS="$RUNNER_TEMP/hnc-bpf.args" bash build.sh arm64
           cd ../..
           file bin/hnc_clsact_ctl | grep -q "ARM aarch64" || exit 1
           file bin/hnc_clsact.o | grep -qi "eBPF" || exit 1
@@ -497,7 +464,7 @@ jobs:
              src=${pair%%:*}; out=${pair#*:}
              GOFLAGS="-mod=mod" CC="$CC7" CGO_ENABLED=1 GOOS=android GOARCH=arm GOARM=7 \
                go build -buildvcs=false -trimpath -ldflags="-s -w -X main.moduleVersion=${{ steps.version.outputs.version }} -X main.versionCode=${{ steps.version.outputs.version_code }} -extldflags=-Wl,-z,max-page-size=16384" -o "../../bin/armeabi-v7a/$out" "./cmd/$src"
-             [ -x "$STRIP7" ] && "$STRIP7" "../../bin/armeabi-v7a/$out" || true
+             "$STRIP7" "../../bin/armeabi-v7a/$out"
            done)
           (cd src/launcher && bash build.sh install arm)
           (cd daemon/tc_netlink && bash build.sh arm)
@@ -547,8 +514,20 @@ jobs:
       # ─── Shell & integration unit test suite ──────────────
       - name: Run shell unit test suite (test/run_all.sh)
         run: |
-          ./tools/netns/unit.sh env PREFIX="$(dirname "$(dirname "$(command -v node)")")" sh ./test/run_all.sh
-          ./tools/netns/unit.sh python3 -m unittest discover -s tools -p 'test_*.py'
+          ./tools/netns/unit.sh env PREFIX="$(dirname "$(dirname "$(command -v node)")")" \
+            BPFCC="$BPFCC" BPF_STRIP="$BPF_STRIP" sh ./test/run_all.sh
+          ./tools/netns/unit.sh python3 -B -m unittest discover -v -s tools -p 'test_*.py'
+
+      # 用当前提交的未压缩源码一次构建全部 -race 联动测试。浏览器只接触隔离页面。
+      - name: WebUI and Go contract tests
+        run: |
+          deps="$RUNNER_TEMP/hnc-contract-deps"
+          mkdir -p "$deps"
+          cp test/js/package.json test/js/package-lock.json "$deps/"
+          npm ci --prefix "$deps" --ignore-scripts --no-audit --no-fund
+          "$deps/node_modules/.bin/playwright" install --with-deps chromium
+          ./tools/netns/unit.sh env NODE_PATH="$deps/node_modules" \
+            python3 -B test/js/run_contracts.py --strict --ref HEAD --out "$RUNNER_TEMP/hnc-contracts"
 
       # ─── v5.9.3 · BUG-015 B: 文档版本占位符注入 ────────────
       # bin/inject_version_to_docs.sh 从 rc30.12.34 就写好了, 但从来没被任何
@@ -573,7 +552,6 @@ jobs:
 
       - name: Minify classic WebUI scripts
         run: |
-          npm ci --prefix tools/webui --ignore-scripts --no-audit --no-fund
           node tools/webui/minify.cjs webroot
           ./tools/netns/unit.sh node test/js/ksu_bridge.js webroot/js/core.js
           ./tools/netns/unit.sh node test/js/ksu_radio.cjs webroot/js/core.js
@@ -688,6 +666,9 @@ jobs:
           echo armeabi-v7a > "$STAGE/bin/hnc_pkg_abi"
           (cd "$STAGE" && zip -9rqX "$GITHUB_WORKSPACE/$OUT7" .)
           rm -rf "$STAGE"
+          # 必须在 armv7 覆盖、网页压缩与通道改写之后按各包实际内容生成。
+          python3 tools/runtime_manifest.py "$OUT" "$OUT7"
+          python3 tools/runtime_manifest.py --check "$OUT" "$OUT7"
           echo "OUT_ZIP_ARMV7=$OUT7" >> $GITHUB_ENV
           ls -lh "$OUT7"
           
@@ -758,6 +739,12 @@ jobs:
           HNC_EXPECT_ABI=arm64-v8a sh ./bin/artifact_sanity_check.sh "${{ env.OUT_ZIP }}"
           HNC_EXPECT_ABI=armeabi-v7a sh ./bin/artifact_sanity_check.sh "${{ env.OUT_ZIP_ARMV7 }}"
 
+      - name: Record final package inputs and section hashes
+        run: |
+          export HNC_BPF_ARGS="$RUNNER_TEMP/hnc-bpf.args"
+          python3 -B ./tools/release_artifact.py record arm64-v8a "${{ env.OUT_ZIP }}"
+          python3 -B ./tools/release_artifact.py record armeabi-v7a "${{ env.OUT_ZIP_ARMV7 }}"
+
       - name: Compute SHA256 of zips
         run: |
           sha256sum "${{ env.OUT_ZIP }}" | tee "${{ env.OUT_ZIP }}.sha256"
@@ -771,6 +758,7 @@ jobs:
           path: |
             ${{ env.OUT_ZIP }}
             ${{ env.OUT_ZIP }}.sha256
+            ${{ env.OUT_ZIP }}.build.json
             dpi-rules.zip
             dpi-rules.zip.sha256
           retention-days: 30
@@ -782,6 +770,7 @@ jobs:
           path: |
             ${{ env.OUT_ZIP_ARMV7 }}
             ${{ env.OUT_ZIP_ARMV7 }}.sha256
+            ${{ env.OUT_ZIP_ARMV7 }}.build.json
           retention-days: 30
 
       # ─── Auto-release: tag push 或 workflow_dispatch 一键发版 ───────

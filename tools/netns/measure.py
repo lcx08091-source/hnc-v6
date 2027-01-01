@@ -45,12 +45,13 @@ def receiver_summary(report, duration, streams, proto):
     return value
 
 
-def transfer(lab, family, direction, proto, rate, streams, label, loaded=False, seconds=12):
+def transfer(lab, family, direction, proto, rate, streams, label, loaded=False, seconds=12, *, peer=None):
     # 两个方向均用普通客户端正向发送，iperf3 -s 始终是接收者。
+    client, addresses = peer if peer is not None else (lab.client, CLIENT)
     if direction == "up":
-        tx, rx, dst = lab.client, lab.server, SERVER[family]
+        tx, rx, dst = client, lab.server, SERVER[family]
     else:
-        tx, rx, dst = lab.server, lab.client, CLIENT[family]
+        tx, rx, dst = lab.server, client, addresses[family]
     opt = ["-l", "4K"] if proto == "TCP" else [
         "-u", "-b", str(int(rate * 1_050_000)), "-l", "1200"]
     receive = [*rx, "iperf3", "-s", "-1", "-J", "-B", dst]
@@ -84,7 +85,7 @@ def transfer(lab, family, direction, proto, rate, streams, label, loaded=False, 
     # 只保留本次实验的两端地址，不带端口、系统信息和其他连接标识。
     peers = [{k: peer[k] for k in ("local_host", "remote_host")}
              for peer in raw["start"]["connected"]]
-    src = CLIENT[family] if direction == "up" else SERVER[family]
+    src = addresses[family] if direction == "up" else SERVER[family]
     require(len(peers) == streams and all(p["local_host"] == dst and p["remote_host"] == src
                                           for p in peers), "接收端报告的地址不符合本次方向")
     raw["start"] = {k: raw["start"][k] for k in ("version", "test_start")}

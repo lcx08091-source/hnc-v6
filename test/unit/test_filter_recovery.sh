@@ -159,3 +159,34 @@ assert_eq 'WHITELIST=pending' "$first" && assert_eq 0 "$writes" && assert_eq 0 "
 assert_contains "$(cat "$HNC_DIR/run/ip6tables.filter")" '-A HNC_WHITELIST -i ap2 -j DROP' &&
 assert_not_contains "$(cat "$HNC_DIR/run/iptables.filter")" '192.0.2.250' && test_pass
 mock_teardown
+
+# 单独复制这三个入口及必需的库。先挂后继链，再挂前驱链，检查双栈最终顺序。
+policy_without_env() (
+    export HNC_DIR="$HNC_TEST_DIR/minimal"
+    mkdir -p "$HNC_DIR/bin" && cp -R "$HNC_TEST_DIR/data" "$HNC_TEST_DIR/run" "$HNC_DIR/" || return 1
+    for file in hnc_json hnc_filter_verify.sh connblock_sync.sh encdns_sync.sh quic_block_sync.sh; do
+        cp "$HNC_TEST_DIR/bin/$file" "$HNC_DIR/bin/" || return 1
+    done
+    echo '{"policy":"dot"}' > "$HNC_DIR/data/encdns.json"
+    echo 'aa:bb:cc:00:00:01 example.org' > "$HNC_DIR/run/conn_blocks.dns"
+    printf 'aa:bb:cc:00:00:01 192.0.2.10\naa:bb:cc:00:00:01 2001:db8::10\n' > "$HNC_DIR/run/conn_blocks.flat"
+    for script in connblock_sync encdns_sync quic_block_sync; do
+        policy_run "$script"
+        [ "$policy_rc" = 0 ] || return 1
+    done
+    for cmd in iptables ip6tables; do
+        order=$(awk '$1=="-A" && $2=="FORWARD"{print $NF}' "$HNC_DIR/run/$cmd.filter") || return 1
+        [ "$order" = 'HNC_WHITELIST
+HNC_QUIC
+HNC_ENCDNS
+HNC_CONNBLK_DNS
+HNC_CONNBLK
+HNC_OTHER' ] || return 1
+    done
+)
+
+test_start "缺少公共环境脚本时，连接封锁、加密 DNS 和 QUIC 仍按双栈链序挂接"
+policy_seed
+if policy_without_env; then test_pass
+else test_fail "独立部署时同步失败或 FORWARD 顺序错误"; fi
+mock_teardown

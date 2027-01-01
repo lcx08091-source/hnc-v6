@@ -17,7 +17,8 @@ case "$1" in
     put|delete)
         [ -f "$HNC_DIR/reject" ] && exit 1
         [ -f "$HNC_DIR/no_change" ] && exit 0
-        echo "${4:-null}" > "$HNC_DIR/setting" ;;
+        echo "${4:-null}" > "$HNC_DIR/setting" || exit 1
+        [ ! -f "$HNC_DIR/ack_failed" ] ;;
 esac
 STUB
     } > "$D/bin/settings"
@@ -78,6 +79,29 @@ assert_contains "$r" '"fallback_active":false' &&
     assert_contains "$r2" '"tether_offload_disabled":false' &&
     assert_contains "$r2" '"reason_code":"tether_setting_failed"' && test_pass
 
+test_start "开关已变而写入命令报错时，不沿用写入前的系统状态，仍可归还"
+og_seed
+touch "$D/ack_failed"
+r=$(og_run apply)
+[ "$(cat "$D/setting")" = 1 ] &&
+    echo "$r" | grep -q '"reason_code":"tether_setting_failed"' &&
+    echo "$r" | grep -q '"tether_setting_known":false' &&
+    mv "$D/ack_failed" "$D/accepted" && og_run restore_stop &&
+    [ "$(cat "$D/setting")" = 0 ] &&
+    test_pass || test_fail "写入未获确认却报告旧值，或无法恢复"
+
+test_start "归还开关命令报错时不沿用归还前的状态，下一轮可按已有变更收尾"
+og_seed
+og_run apply >/dev/null
+touch "$D/ack_failed"
+og_run restore_stop
+rc=$?
+[ "$rc" != 0 ] && [ "$(cat "$D/setting")" = 0 ] &&
+    grep -q '"reason_code":"restore_failed"' "$D/run/offload_guard.json" &&
+    grep -q '"tether_setting_known":false' "$D/run/offload_guard.json" &&
+    og_run restore_stop && [ ! -f "$D/data/orig_tether_offload_disabled" ] &&
+    test_pass || test_fail "归还未获确认却报告旧值，或未能重试收尾"
+
 test_start "规则已删除时探测失败也能撤回旧的压制"
 og_seed
 og_run apply >/dev/null
@@ -99,6 +123,54 @@ rc=$?
     mv "$D/no_change" "$D/accepted" && og_run restore_stop &&
     [ "$(cat "$D/setting")" = 0 ] && [ ! -f "$D/data/orig_tether_offload_disabled" ] &&
     test_pass || test_fail "失败后备份丢失或无法重试"
+
+# 外部变更可能发生在两轮维护之间。恢复时按最后一次实测的外部值归还。
+og_external_setting() {
+    og_seed
+    echo "$1" > "$D/setting"
+    og_run apply >/dev/null && [ "$(cat "$D/setting")" = 1 ] || return 1
+    echo "$2" > "$D/setting"
+    for _round in 1 2; do
+        og_run plan >/dev/null && [ "$(cat "$D/setting")" = 1 ] || return 1
+    done
+    touch "$D/data/hnc.paused"
+    for _round in 1 2; do
+        og_run restore_stop && [ "$(cat "$D/setting")" = "$2" ] || return 1
+    done
+}
+for _values in 0:null null:0 1:0 1:null 1:1; do
+    test_start "共享加速开关 ${_values%:*} 经外部改为 ${_values#*:} 后，重复维护和停止均保留外部值"
+    og_external_setting "${_values%:*}" "${_values#*:}" && test_pass || test_fail "停止后读到 $(cat "$D/setting")"
+done
+
+test_start "共享开关的新恢复值无法持久化时不重写系统，恢复存储后仍能维护并归还"
+og_seed
+og_run apply >/dev/null
+_orig="$D/data/orig_tether_offload_disabled"
+echo null > "$D/setting"
+mv "$_orig" "$_orig.saved"
+mkdir "$_orig"
+r=$(og_run apply)
+[ "$(cat "$D/setting")" = null ] && echo "$r" | grep -q '"reason_code":"tether_setting_failed"' &&
+    rmdir "$_orig" && mv "$_orig.saved" "$_orig" &&
+    og_run plan >/dev/null && [ "$(cat "$D/setting")" = 1 ] &&
+    [ "$(cat "$_orig")" = null ] && [ "$(cat "$D/run/orig_tether_offload_disabled")" = null ] &&
+    og_run restore_stop && [ "$(cat "$D/setting")" = null ] &&
+    test_pass || test_fail "外部设置未获可靠备份，或备份恢复失败"
+
+test_start "持久备份已更新而镜像仍旧，下一轮补齐镜像，镜像丢失后也能归还最后一次修改"
+og_seed
+og_run apply >/dev/null
+_orig="$D/data/orig_tether_offload_disabled"
+_mirror="$D/run/orig_tether_offload_disabled"
+echo null > "$D/setting"
+echo null > "$_orig"
+[ "$(cat "$_mirror")" = 0 ] && og_run plan >/dev/null &&
+    [ "$(cat "$D/setting")" = 1 ] && [ "$(cat "$_mirror")" = null ] &&
+    echo 0 > "$D/setting" && og_run plan >/dev/null &&
+    [ "$(cat "$D/setting")" = 1 ] && [ "$(cat "$_orig")" = 0 ] && [ "$(cat "$_mirror")" = 0 ] &&
+    mv "$_mirror" "$D/old_mirror" && og_run restore_stop && [ "$(cat "$D/setting")" = 0 ] &&
+    test_pass || test_fail "备份和镜像未同步，或第二次外部修改丢失"
 
 test_start "MTK 两个开关部分恢复时只保留失败项，节点恢复后重试"
 og_seed

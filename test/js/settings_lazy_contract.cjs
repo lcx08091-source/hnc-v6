@@ -486,7 +486,12 @@ const verify = async (page, _html, call, newMobilePage, finishGo) => {
       assert(!registered.includes('/js/' + name + '.js'), '设备页预渲染不应请求 ' + name);
     }
     assert.equal(count,0);
-    assert.equal(await page.evaluate(() => !!window.HNCSettingsPanel), false);
+    const actions = ['setQos','setLeafAqm','saveRMACChange','saveAlertSetting','retrySettingsRead',
+      'saveWebUIAccess','setToggleCfg','hsStart','saveStaleTTL','hsSave','hsSaveIface','hsSaveSchedule',
+      'applyBandwidth','gsApply','exportRulesJson','debugBundle'];
+    const unloaded = () => page.evaluate(keys => !window.HNCSettingsPanel &&
+      keys.every(k => typeof window[k] === 'undefined'), actions);
+    assert.equal(await unloaded(), true);
     assert.equal(calls.includes('/api/selfcheck'), false);
     const expected = Array.from(index.matchAll(/<script src="([^"?]+\.js)\?v=[a-f0-9]{64}"/g), m => '/'+m[1]);
     assert(expected.includes('/js/core.js') && expected.includes('/js/settings.js'));
@@ -512,10 +517,12 @@ const verify = async (page, _html, call, newMobilePage, finishGo) => {
     await retry.waitFor({timeout:17000});
     assert.match(await page.locator('#p-settings').innerText(),/加载超时/);
     assert.equal(count,2, '切换及连点时只能保留一个在途请求');
+    assert.equal(await unloaded(), true);
     assert.equal(calls.includes('/api/selfcheck'),false);
     // 第三次先完成。旧回包不应重复安装监听器或覆盖状态。
     await retry.click();
     await page.locator(selector).waitFor();
+    assert.deepEqual(await page.evaluate(keys => keys.filter(k => typeof window.HNCSettingsPanel[k] !== 'function'), actions), []);
     await page.evaluate(() => { window.savedPanel = window.HNCSettingsPanel; });
     late();
     await page.waitForFunction(() => window.savedPanel && window.HNCDataPlaneVerify && typeof window.dpvLoadSilent === 'function');

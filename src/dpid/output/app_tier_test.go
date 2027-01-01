@@ -27,15 +27,15 @@ func TestIPAppMapKeepsRealApp(t *testing.T) {
 	m := NewIPAppMap()
 	m.Record("1.2.3.4", "douyin", "抖音", "video", 1000, "tls")
 	m.Record("1.2.3.4", "umeng", "友盟", "third_party_telemetry", 1050, "tls")
-	if e := m.entries["1.2.3.4"]; e.AppID != "douyin" {
+	if e := m.entries[ipAppKey("1.2.3.4", "")]; e.AppID != "douyin" {
 		t.Fatalf("SDK overwrote real app: %+v", e)
 	}
 	m.Record("1.2.3.4", "bilibili", "哔哩哔哩", "video", 1060, "tls")
-	if e := m.entries["1.2.3.4"]; e.AppID != "bilibili" {
+	if e := m.entries[ipAppKey("1.2.3.4", "")]; e.AppID != "bilibili" {
 		t.Fatalf("real app should overwrite: %+v", e)
 	}
 	m.Record("1.2.3.4", "umeng", "友盟", "third_party_telemetry", 1060+ipAppKeepRealSec+1, "tls")
-	if e := m.entries["1.2.3.4"]; e.AppID != "umeng" || e.Category != "third_party_telemetry" {
+	if e := m.entries[ipAppKey("1.2.3.4", "")]; e.AppID != "umeng" || e.Category != "third_party_telemetry" {
 		t.Fatalf("stale real app should yield: %+v", e)
 	}
 }

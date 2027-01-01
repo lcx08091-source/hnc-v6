@@ -11,8 +11,9 @@
 package main
 
 import (
-	"bytes"
 	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"fmt"
 	"math"
 	"net/http"
@@ -253,9 +254,11 @@ func (s *server) evalHotspotForwardCard(hncDir string, now time.Time, env quickH
 		rows, available, _ := s.jsonCache.readDeviceListing(filepath.Join(hncDir, "data", "devices.json"), now.Unix())
 		devicesAvailable = available
 		if available && hotspotActive {
+			scope := deviceListingScope{state: state, dir: hncDir}
 			for mac, raw := range rows {
 				d, _ := raw.(map[string]any)
-				if !simulatedListingRow(mac, d) && isDeviceEntryOnline(d, strings.TrimSpace(asString(d["ip"])), now.Unix(), false) {
+				if !simulatedListingRow(mac, d) && scope.accepts(mac, d, now.Unix()) &&
+					isDeviceEntryOnline(d, strings.TrimSpace(asString(d["ip"])), now.Unix(), false) {
 					onlineCount++
 				}
 			}
@@ -608,20 +611,12 @@ func (s *server) evalShapingOffloadCardAt(hncDir string, hotspotActive bool, now
 				}
 			}
 		}
-		if raw, err := s.readCachedJSON(filepath.Join(hncDir, "data", "app_limits.json")); err == nil {
-			m, ok := raw.(map[string]any)
-			items, list := m["items"].([]any)
-			appsReady = ok && (list || m["items"] == nil)
-			for _, entry := range items {
-				row, ok := entry.(map[string]any)
-				if !ok || !numFieldGT0(row["down_mbps"]) {
-					appsReady = false
-					continue
-				}
-				appLimitsCount++
-			}
-		} else if !os.IsNotExist(err) {
-			appsReady = false
+		// 和应用设置页共用同一份兼容清单，避免仅存 flat 时漏报。
+		apps, err := readAppLimits(hncDir)
+		appsReady = err == nil
+		if appsReady {
+			appLimitsCount = apps.activeCount()
+			appsReady = appLimitsCount <= v6AppLimitMaxSlots
 		}
 	}
 
@@ -830,17 +825,140 @@ func (s *server) evalShapingOffloadCardAt(hncDir string, hotspotActive bool, now
 
 // ─── 卡片 4: 32M 内存盘 syscall.Statfs 与核心 JSON 健康度 ──────────────
 
+// repair 对应 ./bin/json_doctor.sh 的 RESTORE_FILES。只读体检不能把
+// 看门狗维护的设备快照或需要同步其他状态的限速策略交给通用脚本覆盖。
 var quickManagedJSONFiles = []struct {
-	name     string
-	required bool
+	name             string
+	required, repair bool
 }{
-	{"rules.json", true},
-	{"device_names.json", false},
-	{"templates.json", false},
-	{"remote_tokens.json", false},
-	{"devices.json", false},
-	{"limit_policies.json", false},
-	{"app_limits.json", false},
+	{"rules.json", true, true},
+	{"device_names.json", false, true},
+	{"templates.json", false, true},
+	{"remote_tokens.json", false, true},
+	{"devices.json", false, false},
+	{"limit_policies.json", false, false},
+	{"app_limits.json", false, false},
+}
+
+type quickJSONHealth struct {
+	checked, backupCount int
+	backupUnavailable    bool
+	bad, repairable      []string
+	selected             map[string]quickJSONBackup
+}
+
+type quickJSONBackup struct {
+	file, currentDigest, sourceDigest string
+}
+
+// 仅凭扩展名或语法不能确认配置可读。优先选取最新且能按目标类型读取的备份，
+// 让脚本按确定的源件恢复，避免它另选一份更新但不可用的快照。
+func quickJSONReadable(name string, raw []byte) bool {
+	switch name {
+	case "rules.json":
+		_, err := decodeControlRules(raw)
+		return err == nil
+	case "devices.json":
+		var rows map[string]any
+		return jsonv2.Unmarshal(raw, &rows) == nil && deviceSnapshotAvailable(rows)
+	case "limit_policies.json":
+		_, err := decodePolicyFile(raw)
+		return err == nil
+	case "app_limits.json":
+		_, err := decodeAppLimits(raw)
+		return err == nil
+	case "device_names.json":
+		_, err := decodeDeviceNames(raw)
+		return err == nil
+	case "templates.json":
+		var templates map[string]json.RawMessage
+		if !jsontext.Value(raw).IsValid() || json.Unmarshal(raw, &templates) != nil || templates == nil {
+			return false
+		}
+		for _, value := range templates {
+			if len(value) == 0 || value[0] != '{' {
+				return false
+			}
+		}
+		return true
+	case "remote_tokens.json":
+		var doc tokensFile
+		return jsontext.Value(raw).IsValid() && json.Unmarshal(raw, &doc) == nil && doc.Tokens != nil
+	}
+	return false
+}
+
+func quickBackupEntries(backupDir string) ([]os.DirEntry, error) {
+	if err := backupDirCheck(filepath.Dir(backupDir), false); err != nil {
+		return nil, err
+	}
+	if err := backupDirCheck(backupDir, false); err != nil {
+		return nil, err
+	}
+	entries, err := os.ReadDir(backupDir)
+	if err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(entries, func(e os.DirEntry) bool {
+		return !e.Type().IsRegular() || !strings.HasSuffix(e.Name(), ".bak") || strings.HasSuffix(e.Name(), ".bad.bak")
+	}), nil
+}
+
+func inspectQuickJSON(hncDir string) quickJSONHealth {
+	h := quickJSONHealth{bad: []string{}, repairable: []string{}, selected: make(map[string]quickJSONBackup)}
+	if hncDir == "" {
+		return h
+	}
+	data := filepath.Join(hncDir, "data")
+	backupDir := filepath.Join(data, ".json_backups")
+	backups, backupErr := quickBackupEntries(backupDir)
+	h.backupUnavailable = backupErr != nil && !os.IsNotExist(backupErr)
+	h.backupCount = len(backups)
+	for _, mf := range quickManagedJSONFiles {
+		path := filepath.Join(data, mf.name)
+		limit := statusJSONLimit(path)
+		if mf.name == "app_limits.json" {
+			limit = appLimitConfigMaxBytes
+		}
+		b, err := readStatusFile(path, limit)
+		if os.IsNotExist(err) && !mf.required {
+			continue
+		}
+		h.checked++
+		if err == nil && quickJSONReadable(mf.name, b) {
+			continue
+		}
+		h.bad = append(h.bad, mf.name)
+		if !mf.repair || err != nil && !os.IsNotExist(err) {
+			continue
+		}
+		current := "missing"
+		if err == nil {
+			current = backupDigest(b)
+		}
+		var candidates []os.FileInfo
+		for _, entry := range backups {
+			suffix, ok := strings.CutPrefix(entry.Name(), mf.name+".")
+			if !ok || !strings.HasSuffix(suffix, ".bak") {
+				continue
+			}
+			if info, err := entry.Info(); err == nil && info.Mode().IsRegular() && info.Size() <= limit {
+				candidates = append(candidates, info)
+			}
+		}
+		slices.SortStableFunc(candidates, func(a, b os.FileInfo) int {
+			return b.ModTime().Compare(a.ModTime())
+		})
+		for _, candidate := range candidates {
+			raw, err := readStatusFile(filepath.Join(backupDir, candidate.Name()), limit)
+			if err == nil && quickJSONReadable(mf.name, raw) {
+				h.repairable = append(h.repairable, mf.name)
+				h.selected[mf.name] = quickJSONBackup{candidate.Name(), current, backupDigest(raw)}
+				break
+			}
+		}
+	}
+	return h
 }
 
 func (s *server) evalTmpfsConfigCard(hncDir string, env quickHealthEnv) QuickHealthCheckItem {
@@ -875,39 +993,8 @@ func (s *server) evalTmpfsConfigCard(hncDir string, env quickHealthEnv) QuickHea
 		freePct = float64(st.FreeBytes) * 100.0 / float64(st.TotalBytes)
 	}
 
-	checkedFiles := 0
-	badFiles := make([]string, 0)
-	if hncDir != "" {
-		dataDir := filepath.Join(hncDir, "data")
-		for _, mf := range quickManagedJSONFiles {
-			full := filepath.Join(dataDir, mf.name)
-			b, err := os.ReadFile(full)
-			if err != nil {
-				if os.IsNotExist(err) && !mf.required {
-					continue
-				}
-				checkedFiles++
-				badFiles = append(badFiles, mf.name)
-				continue
-			}
-			checkedFiles++
-			trimmed := bytes.TrimSpace(b)
-			if len(trimmed) == 0 || !json.Valid(trimmed) {
-				badFiles = append(badFiles, mf.name)
-			}
-		}
-	}
-
-	backupCount := 0
-	if hncDir != "" {
-		if ents, err := os.ReadDir(filepath.Join(hncDir, "data", ".json_backups")); err == nil {
-			for _, e := range ents {
-				if !e.IsDir() && strings.HasSuffix(e.Name(), ".bak") {
-					backupCount++
-				}
-			}
-		}
-	}
+	health := inspectQuickJSON(hncDir)
+	checkedFiles, badFiles := health.checked, health.bad
 
 	tmpfsUnavailable := false
 	if hncDir != "" {
@@ -929,9 +1016,13 @@ func (s *server) evalTmpfsConfigCard(hncDir string, env quickHealthEnv) QuickHea
 		"json_checked":                checkedFiles,
 		"json_bad_count":              len(badFiles),
 		"json_bad_files":              badFiles,
-		"backup_count":                backupCount,
+		"backup_count":                health.backupCount,
+		"json_repairable_files":       health.repairable,
 		"misblocked_public_dns":       misblockedDNS,
 		"misblocked_public_dns_count": len(misblockedDNS),
+	}
+	if health.backupUnavailable {
+		item.Metrics["backup_count"] = nil
 	}
 	if statfsValid {
 		item.Metrics["run_total_bytes"] = st.TotalBytes
@@ -955,14 +1046,19 @@ func (s *server) evalTmpfsConfigCard(hncDir string, env quickHealthEnv) QuickHea
 		item.ReasonCode = "json_config_corrupt"
 		item.Badge = "配置损坏"
 		item.Verdict = fmt.Sprintf("检测到 %d 个核心配置文件异常（%s），可能导致规则丢失", len(badFiles), strings.Join(badFiles, "、"))
-		if backupCount > 0 {
-			item.Detail = fmt.Sprintf("系统保留了 %d 份历史完好备份，点击下方按钮即可自动恢复损坏的 JSON 文件", backupCount)
+		if len(health.repairable) > 0 {
+			item.Detail = "可从同名备份恢复：" + strings.Join(health.repairable, "、") + "。"
+			if len(health.repairable) < len(badFiles) {
+				item.Detail += "其余异常需单独处理。"
+			}
+			item.FixKind = qhFixAction
+			item.FixLabel = fmt.Sprintf("从备份修复 %d 项", len(health.repairable))
+			item.FixAction = "json_doctor_repair"
+		} else if health.backupUnavailable {
+			item.Detail = "无法读取滚动备份目录，暂时无法确认哪些配置可以恢复。"
 		} else {
-			item.Detail = "点击一键修复可调用配置医生校验并尝试恢复损坏的核心配置文件"
+			item.Detail = "这些文件不支持自动修复或缺少有效的同名备份，请核对配置及文件来源。"
 		}
-		item.FixKind = qhFixAction
-		item.FixLabel = "一键修复配置"
-		item.FixAction = "json_doctor_repair"
 	case spaceFail:
 		item.Status = qhStatusFail
 		item.ReasonCode = "run_space_critical"
@@ -1021,6 +1117,12 @@ func (s *server) evalTmpfsConfigCard(hncDir string, env quickHealthEnv) QuickHea
 		item.FixKind = qhFixAction
 		item.FixLabel = "重启服务挂载"
 		item.FixAction = "restart_service"
+	case health.backupUnavailable:
+		item.Status = qhStatusWarn
+		item.ReasonCode = "json_backup_unavailable"
+		item.Badge = "备份不可用"
+		item.Verdict = "无法读取滚动备份目录，暂时无法确认备份数量"
+		item.Detail = "请检查 data/.json_backups 是否为可读目录。"
 	default:
 		item.Status = qhStatusOK
 		if tmpfsUnavailable && !st.IsTmpfs {
@@ -1117,7 +1219,7 @@ func (s *server) invalidateServerJSONCaches() {
 
 	fgEngineCache.mu.Lock()
 	fgEngineCache.path = ""
-	fgEngineCache.key = ""
+	fgEngineCache.info = nil
 	fgEngineCache.mu.Unlock()
 
 	// 本机采集策略同时管理运行标志和到期定时器，不能只清空内存。
@@ -1154,22 +1256,66 @@ func (s *server) invalidateServerJSONCaches() {
 	}
 }
 
-// actionJSONDoctorRepair 调用 ./bin/json_doctor.sh repair 从最近有效备份修复损坏 JSON 并刷新内存缓存。
+type jsonRepairReport struct {
+	RepairedCount  int      `json:"repaired_count"`
+	RemainingFiles []string `json:"remaining_files"`
+}
+
+// 脚本退出码只表示执行结果。按同一份体检清单重新读盘，避免把零修复
+// 或部分恢复报告为全部成功。过期的按钮也必须重新核对可修复目标。
 func actionJSONDoctorRepair(s *server) actionResp {
 	if s == nil || s.hncDir == "" {
-		return actionResp{OK: false, Error: "server unavailable"}
+		return actionResp{Error: "server unavailable"}
 	}
-	rc, out := runBin(s.hncDir, "json_doctor.sh", "repair")
-	s.invalidateServerJSONCaches()
-	detail := strings.TrimSpace(out)
-	if rc != 0 {
-		if detail == "" {
-			detail = fmt.Sprintf("json_doctor.sh repair exited with rc=%d", rc)
+	before := inspectQuickJSON(s.hncDir)
+	after := before
+	var rc int
+	var output string
+	if len(before.repairable) > 0 {
+		args := []string{"repair", "--checked"}
+		for _, name := range before.repairable {
+			b := before.selected[name]
+			args = append(args, name+"="+b.file, b.currentDigest, b.sourceDigest)
 		}
-		return actionResp{OK: false, Error: "repair failed", Detail: detail}
+		rc, output = runBin(s.hncDir, "json_doctor.sh", args...)
+		s.invalidateServerJSONCaches()
+		after = inspectQuickJSON(s.hncDir)
 	}
-	if detail == "" {
-		detail = "repair complete"
+	report := &jsonRepairReport{}
+	for _, name := range before.repairable {
+		if slices.Contains(after.bad, name) {
+			continue
+		}
+		// 可选配置在常规体检时允许缺失，修复后则必须确实存在且读得回来。
+		path := filepath.Join(s.hncDir, "data", name)
+		raw, err := readStatusFile(path, statusJSONLimit(path))
+		if err != nil || !quickJSONReadable(name, raw) || backupDigest(raw) != before.selected[name].sourceDigest {
+			after.bad = append(after.bad, name)
+			continue
+		}
+		report.RepairedCount++
 	}
-	return actionResp{OK: true, Detail: detail}
+	report.RemainingFiles = after.bad
+	resp := actionResp{JSONRepair: report, Detail: fmt.Sprintf("已修复 %d 项，剩余异常 %d 项", report.RepairedCount, len(after.bad))}
+	if len(after.bad) > 0 {
+		resp.Detail += "（" + strings.Join(after.bad, "、") + "）"
+	}
+	switch {
+	case rc == 0 && len(after.bad) == 0:
+		resp.OK, resp.Status = true, actionStatusVerified
+	case len(before.repairable) == 0:
+		resp.Error, resp.Status = "unsupported", actionStatusUnsupported
+		resp.Detail += "。无可自动恢复的同名备份"
+	case report.RepairedCount > 0:
+		resp.Error, resp.Status = "配置修复未全部完成", actionStatusPartial
+	default:
+		resp.Error, resp.Status = "配置修复失败", actionStatusFailed
+	}
+	if rc != 0 {
+		resp.Detail += fmt.Sprintf("。修复脚本退出码 %d", rc)
+		if msg := strings.TrimSpace(output); msg != "" {
+			resp.Detail += " · " + msg
+		}
+	}
+	return resp
 }

@@ -91,15 +91,20 @@ type autorateStatus struct {
 }
 
 type autorateCtl struct {
-	hncDir            string
-	srv               *server
-	mu                sync.RWMutex
-	cfg               autorateConfig
-	revision          uint64
-	st                autorateStatus
-	wakeCh            chan struct{}
-	prevDev           map[string][2]uint64
-	prevSampleAt      time.Time
+	hncDir       string
+	srv          *server
+	mu           sync.RWMutex
+	cfg          autorateConfig
+	revision     uint64
+	st           autorateStatus
+	wakeCh       chan struct{}
+	prevDev      map[string][2]uint64
+	prevSampleAt time.Time
+	autorateTuning
+}
+
+// 接管失败要保留退避滤波和最后下发的基准。字节计数样本始终重新建立。
+type autorateTuning struct {
 	fastRTT           float64
 	lastBackoffAt     time.Time
 	appliedIface      string
@@ -226,6 +231,11 @@ func (c *autorateCtl) saveConfigToDisk(cfg autorateConfig) error {
 	if err != nil {
 		return err
 	}
+	release, err := acquireConfigWriteLock(c.hncDir)
+	if err != nil {
+		return err
+	}
+	defer release()
 	return discoverWriteAtomic(c.configPath(), append(b, '\n'))
 }
 
@@ -267,10 +277,7 @@ func (c *autorateCtl) Config() autorateConfig {
 }
 
 func (c *autorateCtl) resetDisabledStateLocked(sleepReason string) {
-	c.appliedIface = ""
-	c.appliedDown = 0
-	c.appliedUp = 0
-	c.calmMidTicks = 0
+	c.autorateTuning = autorateTuning{}
 	c.st.State = "disabled"
 	c.st.SleepReason = sleepReason
 	c.st.ActualDownMbps = 0
@@ -282,20 +289,35 @@ func (c *autorateCtl) resetDisabledStateLocked(sleepReason string) {
 	c.st.RTTMs = 0
 	c.st.DeltaRTTMs = 0
 	c.st.DiagnosisCode = ""
-	c.fastRTT = 0
-	c.lastBackoffAt = time.Time{}
+	c.st.rttSampledAtMs, c.st.LastRTTMs = 0, 0
+	c.st.SignalRAT, c.st.SignalQuality = "", ""
+	c.st.SignalDbm, c.st.RFCeilingFactor = 0, 0
 	c.prevSampleAt = time.Time{}
 	c.prevDev = nil
-	c.lastSignalRAT = ""
-	c.lastUpstreamIface = ""
 }
 
-// 仅还原控制器的原配置，不唤醒采样或重新提交网络操作。
-func (c *autorateCtl) restoreAutorateConfig(cfg autorateConfig, prior autorateStatus) error {
-	err := c.saveConfigToDisk(cfg)
+type autorateCheckpoint struct {
+	cfg    autorateConfig
+	st     autorateStatus
+	tuning autorateTuning
+}
+
+func (c *autorateCtl) checkpoint() autorateCheckpoint {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return autorateCheckpoint{cfg: c.cfg, st: c.st, tuning: c.autorateTuning}
+}
+
+// 只还原原有动态状态，不按启用流程重算初值。首次下发失败也要拒绝交错的旧探测。
+func (c *autorateCtl) restoreAutorateConfig(prior autorateCheckpoint) error {
+	var err error
+	if c.Config().Enabled != prior.cfg.Enabled {
+		err = c.saveConfigToDisk(prior.cfg)
+	}
 	c.mu.Lock()
 	c.revision++
-	c.cfg, c.st = cfg, prior
+	c.cfg, c.st, c.autorateTuning = prior.cfg, prior.st, prior.tuning
+	c.prevSampleAt, c.prevDev = time.Time{}, nil
 	c.mu.Unlock()
 	if err != nil {
 		return fmt.Errorf("恢复自适应配置文件失败: %w", err)
@@ -308,7 +330,6 @@ func (c *autorateCtl) DisableFromStaticShaper() error {
 	if !cfg.Enabled {
 		return nil
 	}
-	prior := c.Snapshot()
 	cfg.Enabled = false
 	if err := c.saveConfigToDisk(cfg); err != nil {
 		return err
@@ -325,16 +346,10 @@ func (c *autorateCtl) DisableFromStaticShaper() error {
 		if iface := globalShaperIface(srv.hncDir); iface != "" {
 			arb := srv.shaperArbiter()
 			_, err := arb.UpdateAutorate(time.Now(), iface, false, 0, 0, true)
-			if errors.Is(err, errHTBIncompleteRollback) {
-				// 静态切换先保存了关闭开关。数据面无法确认时，原样归还动态配置，
-				// 不用 ApplyConfig 或 Poke 再触发一轮下发。
-				cfg.Enabled = true
-				saveErr := c.restoreAutorateConfig(cfg, prior)
-				arb.restoreAutorateIntent(iface, prior)
-				return errors.Join(err, saveErr)
+			if err != nil {
+				// 由外层静态事务一并回滚，不能在失败和补偿之间唤醒采样。
+				return err
 			}
-			c.Poke()
-			return err
 		}
 	}
 	c.Poke()
@@ -413,6 +428,16 @@ func (c *autorateCtl) ApplyConfig(next autorateConfig, hotspotIface string) acti
 		return actionResp{Status: actionStatusFailed, Error: "autorate write failed", Detail: err.Error()}
 	}
 
+	c.publishConfig(next, hotspotIface, initDown, initUp, true)
+	if hotspotIface == "" {
+		arb.ResetForHotspotOff(time.Now())
+	}
+	c.Poke()
+	return result
+}
+
+// 动作与整机恢复都在同一动作队列内发布新一代配置，不能沿用旧计数或 RTT。
+func (c *autorateCtl) publishConfig(next autorateConfig, hotspotIface string, initDown, initUp float64, applied bool) {
 	c.mu.Lock()
 	c.revision++
 	c.cfg = next
@@ -423,20 +448,15 @@ func (c *autorateCtl) ApplyConfig(next autorateConfig, hotspotIface string) acti
 	c.st.ApplyError = ""
 	if next.Enabled {
 		c.st.State = "sleeping"
-		if hotspotIface != "" {
+		if hotspotIface != "" && applied {
 			c.appliedIface = hotspotIface
 			c.appliedDown, c.appliedUp = initDown, initUp
-		} else {
+		} else if hotspotIface == "" {
 			c.st.SleepReason = "hotspot_off"
 		}
 	}
 	c.st.UpdatedAt = time.Now().Unix()
 	c.mu.Unlock()
-	if hotspotIface == "" {
-		arb.ResetForHotspotOff(time.Now())
-	}
-	c.Poke()
-	return result
 }
 
 func (a *RootShaperArbiter) restoreAutorateIntent(iface string, prior autorateStatus) {
@@ -910,6 +930,48 @@ func (s *server) AutorateLoop(stopCh <-chan struct{}) {
 	}
 }
 
+type autorateTraffic struct {
+	downBytes, upBytes uint64
+	downKbps, upKbps   int
+}
+
+// 流量和上限必须来自同一批接口。下行逐口分配，上行共用一个 IFB。
+func (a ArbiterSnapshot) autorateTraffic(primary string, prev, cur map[string][2]uint64) (t autorateTraffic, ok bool) {
+	add := func(name string, kbps int, down, up bool) {
+		before, seen := prev[name]
+		after, present := cur[name]
+		if !seen || !present {
+			return
+		}
+		if down && after[1] >= before[1] {
+			t.downBytes += after[1] - before[1]
+			t.downKbps += kbps
+		}
+		if up && after[0] >= before[0] {
+			t.upBytes += after[0] - before[0]
+		}
+		ok = true
+	}
+	scope := a.rootScope
+	if a.HotspotIface == primary && len(scope.ports) > 1 {
+		for _, p := range scope.ports {
+			if idx, err := resolveIfaceIndexForRestore(p.name); err == nil && idx == p.idx {
+				add(p.name, p.kbps, p.down.idx > 0, !p.missingUp)
+			}
+		}
+	} else if a.HotspotIface == primary && scope.down.current(primary) {
+		add(primary, a.EffectiveDownKbps, true, true)
+	} else {
+		// 尚无当前接口的回执时保留单口测量，由控制器使用内部目标。
+		add(primary, 0, true, true)
+		return t, ok
+	}
+	if a.EffectiveUpKbps > 0 && !a.upDeferred && scope.up.current("ifb0") {
+		t.upKbps = a.EffectiveUpKbps
+	}
+	return t, ok
+}
+
 func (s *server) autorateStep(cfg autorateConfig) {
 	ctl := s.autorate
 	ctl.bindServer(s)
@@ -939,37 +1001,33 @@ func (s *server) autorateStep(cfg autorateConfig) {
 		return
 	}
 	dt := now.Sub(ctl.prevSampleAt).Seconds()
-	hsPrev, hsOK := ctl.prevDev[hotspotIface]
-	hsCur, hsCurOK := curDev[hotspotIface]
+	prevDev := ctl.prevDev
 	ctl.prevDev = curDev
 	ctl.prevSampleAt = now
 	fastRTT, lastBackoffAt, refCursor := ctl.fastRTT, ctl.lastBackoffAt, ctl.refCursor
-	ctl.mu.Unlock()
-	if !hsOK || !hsCurOK || dt <= 0 {
-		return
-	}
-
-	var downBytes, upBytes uint64
-	if hsCur[1] >= hsPrev[1] {
-		downBytes = hsCur[1] - hsPrev[1]
-	}
-	if hsCur[0] >= hsPrev[0] {
-		upBytes = hsCur[0] - hsPrev[0]
-	}
-	actualDownMbps := (float64(downBytes) * 8.0) / (dt * 1e6)
-	actualUpMbps := (float64(upBytes) * 8.0) / (dt * 1e6)
-
-	ctl.mu.RLock()
 	curDown := ctl.st.CurDownMbps
 	curUp := ctl.st.CurUpMbps
 	baseRTT := ctl.st.BaseRTTMs
 	calmTicks := ctl.calmMidTicks
 	prevRAT := ctl.lastSignalRAT
 	prevUpstream := ctl.lastUpstreamIface
-	ctl.mu.RUnlock()
+	ctl.mu.Unlock()
 
-	loadDown := actualDownMbps / math.Max(1.0, curDown)
-	loadUp := actualUpMbps / math.Max(1.0, curUp)
+	traffic, ok := s.shaperArbiter().appliedSnapshot().autorateTraffic(hotspotIface, prevDev, curDev)
+	if !ok {
+		return
+	}
+	actualDownMbps := float64(traffic.downBytes) * 8 / (dt * 1e6)
+	actualUpMbps := float64(traffic.upBytes) * 8 / (dt * 1e6)
+	limitDown, limitUp := math.Max(1, curDown), math.Max(1, curUp)
+	if traffic.downKbps > 0 {
+		limitDown = float64(traffic.downKbps) / 1000
+	}
+	if traffic.upKbps > 0 {
+		limitUp = float64(traffic.upKbps) / 1000
+	}
+	loadDown := actualDownMbps / limitDown
+	loadUp := actualUpMbps / limitUp
 	maxLoad := math.Max(loadDown, loadUp)
 
 	var sig hostSignalStatus

@@ -21,9 +21,18 @@ function bridge(dir, name, source) {
     fs.writeFileSync(overlay, JSON.stringify({Replace:{[path.join(serverDir,'webui_'+name.toLowerCase()+'_contract_test.go')]:extra}}));
     execFileSync('go',['test','-c','-race','-overlay='+overlay,'-o',bin,'.'],{cwd:serverDir,stdio:'inherit'});
   }
-  const proc = spawn(bin,['-test.run=^TestWebUI'+name+'Contract$', '-test.timeout=90s'],{cwd:dir,stdio:['pipe','pipe','inherit']});
-  const done = new Promise((resolve,reject) => {proc.once('error',reject);proc.once('exit',resolve);});
-  const lines = readline.createInterface({input:proc.stdout})[Symbol.asyncIterator]();
+  const testName = 'TestWebUI'+name+'Contract';
+  const proc = spawn(bin,['-test.run=^'+testName+'$', '-test.timeout=90s', '-test.v'],{cwd:dir,stdio:['pipe','pipe','inherit']});
+  const done = new Promise((resolve,reject) => {proc.once('error',reject);proc.once('close',resolve);});
+  const output = readline.createInterface({input:proc.stdout});
+  const lines = output[Symbol.asyncIterator]();
+  const events = [];
+  let replies = 0;
+  // 只看这个 Go 子进程的运行事件。选择器匹配零项、跳过和仅打印页面日志都不能通过。
+  output.on('line', line => {
+    if (line === '=== RUN   '+testName) events.push('run');
+    if (line.startsWith('--- PASS: '+testName+' (')) events.push('pass');
+  });
   let queue = Promise.resolve();
   const call = (op,fields={}) => {
     const task = queue.then(async()=>{
@@ -34,13 +43,20 @@ function bridge(dir, name, source) {
         if (!value.startsWith('{')) { console.error(value); continue; }
         const data = JSON.parse(value);
         assert(data.contract);
+        replies++;
         return data;
       }
     });
     queue = task.catch(()=>{});
     return task;
   };
-  return {call, async close() { proc.stdin.end(); assert.equal(await done,0); }};
+  return {call, async close() {
+    proc.stdin.end();
+    assert.equal(await done,0);
+    assert.deepEqual(events,['run','pass'],testName);
+    assert(replies > 0,'联动未收到 Go 回执 '+testName);
+    return testName;
+  }};
 }
 
 module.exports = async function runContract(name,source,verify) {
@@ -50,12 +66,12 @@ module.exports = async function runContract(name,source,verify) {
   }
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'hnc-'+name.toLowerCase()+'-contract-'));
   const html=path.join(dir,'preview.html');
-  let worker,browser;
+  let worker,browser,completed;
   const finishGo = async () => {
     if (!worker) return;
     const current = worker;
     worker = null;
-    await current.close();
+    completed = await current.close();
   };
   try {
     execFileSync(process.execPath,[path.join(root,'tools/ui_mock/build.js'),html]);
@@ -71,5 +87,8 @@ module.exports = async function runContract(name,source,verify) {
       try { await finishGo(); }
       finally { fs.rmSync(dir,{recursive:true,force:true}); }
     }
+  }
+  if (process.env.HNC_CONTRACT_RESULT) {
+    fs.appendFileSync(process.env.HNC_CONTRACT_RESULT, completed+'\n');
   }
 };

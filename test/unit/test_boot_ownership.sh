@@ -13,7 +13,7 @@ echo 2f94567d-329d-4293-ab5b-000000000001 > "$HNC_DIR/data/hnc.boot_id"
 touch "$HNC_DIR/data/hnc.paused" "$HNC_DIR/run/tc_qos_scale" "$HNC_DIR/run/httpd.lock" "$HNC_DIR/run/other.lock"
 touch "$HNC_DIR/run/tc_limit_repair_01" "$HNC_DIR/run/tc_limit_repair_100"
 touch "$HNC_DIR/data/rule_seen.v1" "$HNC_DIR/run/rule_seen.pending"
-stale="rule_seen.clock tc_restore_pending.working tc_limit_repair_1 tc_limit_repair_99 app_limits.targets app_limits.tree app_limits.applied.sig app_limits.full_state.sig vector_express_state.json tc_ifindex_wlan2 tc_mirred_wlan2.5 tc_ifb_user_wlan2.5 tc_ifb_up_ifb0 tc_netem_wlan2.13 tc_police_wlan2.5.13 tc_ingress_wlan2.5 tc_delay_13 tc_u32_wlan2.5.13 tc_restore_done tc_restore_done.working tc_restore_partial tc_cleanup_pending offload_quota.state offload_quota.state.tmp tc_class_owned_wlan2.5.13"
+stale="rule_seen.clock tc_restore_pending.working tc_limit_repair_1 tc_limit_repair_99 app_limits.targets app_limits.tree app_limits.applied.sig app_limits.full_state.sig vector_express_state.json tc_ifindex_wlan2 tc_shaper_active_wlan2 tc_shaper_active_ifb0 tc_mirred_wlan2.5 tc_ifb_user_wlan2.5 tc_ifb_up_ifb0 tc_netem_wlan2.13 tc_police_wlan2.5.13 tc_ingress_wlan2.5 tc_delay_13 tc_u32_wlan2.5.13 tc_restore_done tc_restore_done.working tc_restore_partial tc_cleanup_pending offload_quota.state offload_quota.state.tmp tc_class_owned_wlan2.5.13"
 for entry in $stale; do touch "$HNC_DIR/run/$entry"; done
 mkdir -p "$HNC_DIR/run/json.lock" "$HNC_DIR/run/tc_action.lock"
 if test_boot_block && cmp "$HNC_DIR/data/hnc.boot_id" "$HNC_DIR/boot_id" &&

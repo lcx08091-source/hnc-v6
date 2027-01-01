@@ -93,15 +93,21 @@ func rawClockGettimeLegacyBoottime(ts *syscall.Timespec) syscall.Errno {
 	return errno
 }
 
+// BoottimeNs 只返回内核可核验的开机纳秒。历史裁剪不能借用进程运行时间。
+func BoottimeNs() (int64, bool) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "android" {
+		return 0, false
+	}
+	return queryBoottimeNsWith(is32BitArch, rawClockGettime64Boottime, rawClockGettimeLegacyBoottime)
+}
+
 // MonotonicNs 返回单调不减的纳秒时间戳。
 // 在 Linux/Android 上直接读取 CLOCK_BOOTTIME 保证跨进程与 Doze 休眠一致性;
 // 在 32 位架构 (^uint(0)>>63 == 0) 上优先调用 SYS_CLOCK_GETTIME64 (403) 防止 Y2038 溢出,
 // 仅当旧内核返回 ENOSYS 时回退 SYS_CLOCK_GETTIME。
 func MonotonicNs() int64 {
-	if runtime.GOOS == "linux" || runtime.GOOS == "android" {
-		if ns, ok := queryBoottimeNsWith(is32BitArch, rawClockGettime64Boottime, rawClockGettimeLegacyBoottime); ok {
-			return ns
-		}
+	if ns, ok := BoottimeNs(); ok {
+		return ns
 	}
 	d := time.Since(monoStart).Nanoseconds()
 	if d < 0 {

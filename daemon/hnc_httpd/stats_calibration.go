@@ -65,20 +65,13 @@ const (
 
 // calSub siminfo / isub 一行(比 puSubInfo 多 MCC/MNC/IMSI, 用于 netstats subscriberId 映射)
 type calSub struct {
-	SubID     int
-	SlotIndex int // 0-based, -1 未插
-	Name      string
-	Carrier   string
-	MCC, MNC  string
-	IMSI      string
-}
-
-func calIntStr(s string) string {
-	s = strings.TrimSpace(s)
-	if s == "NULL" || s == "null" {
-		return ""
-	}
-	return s
+	excludedIMSI []string
+	SubID        int
+	SlotIndex    int // 0-based, -1 未插
+	Name         string
+	Carrier      string
+	MCC, MNC     string
+	IMSI         string
 }
 
 // calSubsFromIsub 将原生 `dumpsys isub` 解析出的在位物理卡映射为 []calSub。
@@ -107,53 +100,35 @@ func calQuerySubs(run func(time.Duration, string, ...string) (string, error)) []
 	if run == nil {
 		return nil
 	}
+	snap := puIsubSnapshot{MaxSlots: 2}
 	if out, err := run(5*time.Second, "dumpsys", "isub"); err == nil && strings.TrimSpace(out) != "" {
-		if subs := calSubsFromIsub(puParseIsubDump(out)); len(subs) > 0 {
-			return subs
+		snap = puParseIsubDump(out)
+	}
+	subs := calSubsFromIsub(snap)
+	if len(subs) == 0 {
+		if out, err := run(10*time.Second, "content", "query", "--uri", "content://telephony/siminfo"); err == nil && strings.TrimSpace(out) != "" {
+			subs = calSubsFromSiminfo(puCurrentSiminfo(out, snap.MaxSlots, snap), snap.MaxSlots)
 		}
 	}
-	if out, err := run(10*time.Second, "content", "query", "--uri", "content://telephony/siminfo"); err == nil && strings.TrimSpace(out) != "" {
-		return calParseSiminfo(out)
+	for i := range subs {
+		subs[i].excludedIMSI = snap.excludedIMSI
 	}
-	return nil
+	return subs
 }
 
 // calParseSiminfo `content query --uri content://telephony/siminfo`(不带 projection,
 // 各版本列不同: mcc_string/mnc_string A10+, imsi A11+; 旧版只有 int mcc/mnc)
 func calParseSiminfo(out string) []calSub {
+	return calSubsFromSiminfo(puParseSiminfo(out), 2)
+}
+
+func calSubsFromSiminfo(rows []puSubInfo, maxSlots int) []calSub {
 	var subs []calSub
-	for _, line := range strings.Split(out, "\n") {
-		kv := puParseContentRow(line)
-		if kv == nil {
-			continue
-		}
-		id, err := strconv.Atoi(strings.TrimSpace(kv["_id"]))
-		if err != nil {
-			continue
-		}
-		s := calSub{SubID: id, SlotIndex: -1}
-		if v, err := strconv.Atoi(strings.TrimSpace(kv["sim_id"])); err == nil {
-			s.SlotIndex = v
-		}
-		s.Name = calIntStr(kv["display_name"])
-		s.Carrier = calIntStr(kv["carrier_name"])
-		s.MCC = calIntStr(kv["mcc_string"])
-		s.MNC = calIntStr(kv["mnc_string"])
-		if s.MCC == "" {
-			if v := calIntStr(kv["mcc"]); v != "" && v != "0" {
-				s.MCC = v
-			}
-		}
-		if s.MNC == "" {
-			if v := calIntStr(kv["mnc"]); v != "" && s.MCC != "" {
-				if len(v) == 1 {
-					v = "0" + v // int 列丢了前导 0
-				}
-				s.MNC = v
-			}
-		}
-		s.IMSI = puCleanIMSI(kv["imsi"])
-		subs = append(subs, s)
+	for _, s := range rows {
+		subs = append(subs, calSub{
+			SubID: s.SubID, SlotIndex: s.physicalIndex(maxSlots),
+			Name: s.DisplayName, Carrier: s.CarrierName, MCC: s.MCC, MNC: s.MNC, IMSI: s.IMSI,
+		})
 	}
 	return subs
 }
@@ -198,16 +173,50 @@ func (s calSub) label() string {
 	return s.Carrier
 }
 
+func calSamePrefix(a, b string) bool {
+	return strings.HasPrefix(a, b) || strings.HasPrefix(b, a)
+}
+
+// 候选是在位卡，历史桶还须排除订阅号复用和旧卡的相同前缀。
+func (s calSub) acceptsHistory(id nsIdent) bool {
+	if id.Subscriber == "" {
+		return true
+	}
+	if s.IMSI != "" && !calSamePrefix(s.IMSI, id.Subscriber) {
+		return false
+	}
+	if id.SubID <= 0 {
+		for _, excluded := range s.excludedIMSI {
+			if calSamePrefix(excluded, id.Subscriber) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // calMapSlot netstats ident → 卡槽(1/2, 0=未知)。依次: subId(A14+) → IMSI 前缀 →
 // MCC+MNC → 运营商家族(名字)。多卡同时命中视为无法区分。
 func calMapSlot(id nsIdent, subs []calSub) (int, string, string) {
+	p := id.Subscriber
+	if id.SubID <= 0 && (p == "" || puCleanIMSI(p) != p) {
+		return 0, "none", ""
+	}
 	active := []calSub{}
 	for _, s := range subs {
+		if id.SubID <= 0 && s.IMSI != "" {
+			if !calSamePrefix(s.IMSI, p) {
+				continue
+			}
+			if s.SlotIndex < 0 {
+				return 0, "none", ""
+			}
+		}
 		if s.SlotIndex >= 0 {
 			active = append(active, s)
 		}
 	}
-	uniq := func(match func(calSub) bool) (calSub, bool) {
+	matches := func(match func(calSub) bool) (calSub, int) {
 		var hit calSub
 		n := 0
 		for _, s := range active {
@@ -216,32 +225,32 @@ func calMapSlot(id nsIdent, subs []calSub) (int, string, string) {
 				n++
 			}
 		}
-		return hit, n == 1
+		return hit, n
 	}
 	// 有明确的订阅号时，同运营商、甚至相同的脱敏前缀都不能证明
 	// 已拔出的历史卡属于新卡。旧格式没有订阅号才退回原来的匹配顺序。
 	if id.SubID > 0 {
-		if s, ok := uniq(func(s calSub) bool { return s.SubID == id.SubID }); ok {
+		if s, n := matches(func(s calSub) bool { return s.SubID == id.SubID }); n == 1 {
 			return s.SlotIndex + 1, "sub_id", s.label()
 		}
 		return 0, "none", ""
 	}
-	p := id.Subscriber
-	if p == "" {
+	if s, n := matches(func(s calSub) bool { return len(s.IMSI) >= len(p) && strings.HasPrefix(s.IMSI, p) }); n == 1 {
+		return s.SlotIndex + 1, "imsi", s.label()
+	} else if n > 1 {
 		return 0, "none", ""
 	}
-	if s, ok := uniq(func(s calSub) bool { return len(s.IMSI) >= len(p) && strings.HasPrefix(s.IMSI, p) }); ok {
-		return s.SlotIndex + 1, "imsi", s.label()
-	}
-	if s, ok := uniq(func(s calSub) bool {
+	if s, n := matches(func(s calSub) bool {
 		return s.MCC != "" && s.MNC != "" && strings.HasPrefix(p, s.MCC+s.MNC)
-	}); ok {
+	}); n == 1 {
 		return s.SlotIndex + 1, "plmn", s.label()
+	} else if n > 1 {
+		return 0, "none", ""
 	}
 	if fam := calPLMNFamily(p); fam != "" {
-		if s, ok := uniq(func(s calSub) bool {
+		if s, n := matches(func(s calSub) bool {
 			return calNameFamily(s.Name) == fam || calNameFamily(s.Carrier) == fam
-		}); ok {
+		}); n == 1 {
 			return s.SlotIndex + 1, "carrier_name", s.label()
 		}
 	}
@@ -251,20 +260,22 @@ func calMapSlot(id nsIdent, subs []calSub) (int, string, string) {
 // ─── 结果结构(API 契约) ──────────────────────────────────────────
 
 type calCellSim struct {
-	Slot            int      `json:"slot"`
-	Carrier         string   `json:"carrier,omitempty"`
-	SubID           int      `json:"sub_id,omitempty"`
-	Subscriber      string   `json:"subscriber,omitempty"` // scrub 后前缀(460001)
-	MapVia          string   `json:"map_via"`              // sub_id|imsi|plmn|carrier_name|none
-	Rx              uint64   `json:"rx"`                   // 本计费周期(系统统计)
-	Tx              uint64   `json:"tx"`
-	Total           uint64   `json:"total"`
-	TodayTotal      uint64   `json:"today_total,omitempty"`       // 当日本地零点以来系统计费蜂窝字节
-	WindowTotal     uint64   `json:"window_total"`                // 对账窗口内(系统)
-	AnchorAt        int64    `json:"anchor_at,omitempty"`         // 手动校准锚点设置时间戳(秒)
-	PostAnchorTotal uint64   `json:"post_anchor_total,omitempty"` // AnchorAt 之后的系统增量字节
-	HNCWindowTotal  *uint64  `json:"hnc_window_total,omitempty"`  // 对账窗口内(HNC), 窗口非整天时缺省
-	Pct             *float64 `json:"hnc_vs_netstats_pct"`
+	mappedSubID     int
+	buckets         []puPendingCell // 只供本地归属核验，不进入 API
+	Slot            int             `json:"slot"`
+	Carrier         string          `json:"carrier,omitempty"`
+	SubID           int             `json:"sub_id,omitempty"`
+	Subscriber      string          `json:"subscriber,omitempty"` // scrub 后前缀(460001)
+	MapVia          string          `json:"map_via"`              // sub_id|imsi|plmn|carrier_name|none
+	Rx              uint64          `json:"rx"`                   // 本计费周期(系统统计)
+	Tx              uint64          `json:"tx"`
+	Total           uint64          `json:"total"`
+	TodayTotal      uint64          `json:"today_total,omitempty"`       // 当日本地零点以来系统计费蜂窝字节
+	WindowTotal     uint64          `json:"window_total"`                // 对账窗口内(系统)
+	AnchorAt        int64           `json:"anchor_at,omitempty"`         // 手动校准锚点设置时间戳(秒)
+	PostAnchorTotal uint64          `json:"post_anchor_total,omitempty"` // AnchorAt 之后的系统增量字节
+	HNCWindowTotal  *uint64         `json:"hnc_window_total,omitempty"`  // 对账窗口内(HNC), 窗口非整天时缺省
+	Pct             *float64        `json:"hnc_vs_netstats_pct"`
 }
 
 type calHotspotCmp struct {
@@ -345,18 +356,53 @@ func calDayTime(date string, loc *time.Location) (time.Time, bool) {
 	return start, start.Format("20060102") == date
 }
 
-// calWindowStart 对账窗口起点。HNC 覆盖了整个周期 → 周期起点; 否则从最早那天第一个
-// 有数据的小时的下一个整点开始(该小时不完整), 满一天后改到次日零点(每卡可比)。
-func calWindowStart(cycleStart time.Time, days []*puDay, earliest string, now time.Time) (time.Time, bool, string) {
-	if earliest == "" {
-		return time.Time{}, false, "hnc_no_data"
+// 只有连续的采样基线才能证明覆盖全期。孤立的旧文件或零点后的第一笔
+// 增量只能帮助缩小对账窗口，均不能证明账期首分钟已开始采样。
+func calWindowStart(cycleStart time.Time, days []*puDay, earliest string, now time.Time, c puCoverage) (time.Time, bool, string) {
+	if c.From > 0 {
+		if c.Through < c.From || c.Through > now.Unix() || now.Unix()-c.Through > int64(puCoverageGap/time.Second) {
+			return time.Time{}, false, "hnc_history_too_short"
+		}
+		from := time.Unix(c.From, int64(c.FromNsec)).In(cycleStart.Location())
+		// 缺少应有的非空日时，只能比较缺口以后的数据。无增量的日子
+		// 无日账文件，不因此中断。跨期字节无法精确分日时同样缩窗。
+		startKey := cycleStart.Format("20060102")
+		seen := make(map[string]bool, len(days))
+		for _, d := range days {
+			if !d.HistoryIncomplete {
+				seen[d.Date] = true
+			}
+			if d.crossesCycleStart(cycleStart) {
+				if day, ok := calDayTime(d.Date, cycleStart.Location()); ok {
+					from = calLaterTime(from, tzlocal.DayStart(day, 1))
+				}
+			}
+		}
+		for date := range c.Recorded {
+			if date >= startKey && !seen[date] {
+				if lost, ok := calDayTime(date, cycleStart.Location()); ok {
+					from = calLaterTime(from, tzlocal.DayStart(lost, 1))
+				}
+			}
+		}
+		if !from.After(cycleStart) {
+			return cycleStart, true, ""
+		}
+		ws := calCeilHour(from)
+		if now.Sub(ws) >= 24*time.Hour && !ws.Equal(puMidnight(ws)) {
+			ws = tzlocal.DayStart(from, 1)
+		}
+		if now.Sub(ws) < time.Hour {
+			return ws, false, "hnc_history_too_short"
+		}
+		return ws, false, ""
+	}
+	if earliest < cycleStart.Format("20060102") && len(days) > 0 {
+		earliest = days[0].Date
 	}
 	et, ok := calDayTime(earliest, cycleStart.Location())
-	if !ok {
+	if !ok || et.Before(cycleStart) {
 		return time.Time{}, false, "hnc_no_data"
-	}
-	if et.Before(cycleStart) {
-		return cycleStart, true, ""
 	}
 	var first *puDay
 	for _, d := range days {
@@ -372,9 +418,6 @@ func calWindowStart(cycleStart time.Time, days []*puDay, earliest string, now ti
 			}
 		}
 	}
-	if et.Equal(cycleStart) && h0 == et.Hour() {
-		return cycleStart, true, ""
-	}
 	if h0 < 0 {
 		h0 = et.Hour()
 	}
@@ -386,6 +429,13 @@ func calWindowStart(cycleStart time.Time, days []*puDay, earliest string, now ti
 		return ws, false, "hnc_history_too_short"
 	}
 	return ws, false, ""
+}
+
+func calLaterTime(a, b time.Time) time.Time {
+	if a.Before(b) {
+		return b
+	}
+	return a
 }
 
 // calHNCWindow HNC 在 [ws, 现在] 的蜂窝/热点合计; ws 是零点时还给出每卡合计。
@@ -431,7 +481,8 @@ type calInput struct {
 	Uid        *nsDump // dumpsys netstats --uid(UID 段开机以来)
 	Subs       []calSub
 	Days       []*puDay // HNC cycleStart..now
-	Earliest   string   // HNC 最早的日文件(YYYYMMDD)
+	Earliest   string   // 旧版无连续基线时的最早日文件
+	Coverage   puCoverage
 	BootTime   int64
 	AnchorAt   map[int]int64 // slot -> 手动校准锚点设置时刻 Unix 秒(可选)
 }
@@ -487,7 +538,7 @@ func calCompute(in calInput) calResult {
 	todayStart := localDayStart(in.Now).Unix()
 
 	cs := in.CycleStart.Unix()
-	ws, full, why := calWindowStart(in.CycleStart, in.Days, in.Earliest, in.Now)
+	ws, full, why := calWindowStart(in.CycleStart, in.Days, in.Earliest, in.Now, in.Coverage)
 	res.WindowFull = full
 	winOK := why == "" && !ws.IsZero()
 	if !ws.IsZero() {
@@ -497,12 +548,41 @@ func calCompute(in calInput) calResult {
 	// 每卡(按卡槽合并; 未识别的按 subscriber 前缀分开)
 	type agg struct {
 		calCellSim
+		splitCycle                     bool
 		rx, tx, today, win, postAnchor float64
 	}
 	groups := map[string]*agg{}
 	order := []string{}
+	// 未归属段存在时才保留用于核验的系统计数桶。
+	hasPending := false
+	for _, d := range in.Days {
+		for _, h := range d.Hours {
+			if h != nil && h.Pending != nil {
+				hasPending = true
+				break
+			}
+		}
+	}
+	subsBySlot := map[int]calSub{}
+	for _, s := range in.Subs {
+		if s.SlotIndex >= 0 {
+			subsBySlot[s.SlotIndex+1] = s
+		}
+	}
 	var nsCellWin float64
 	for _, k := range mobile {
+		// 空历史或仅有其他账期的桶不能把本期实测清零。跨期非空桶只可用于对比。
+		inCycle, split := false, false
+		for _, b := range k.Buckets {
+			if b.St >= cs && b.St <= now {
+				inCycle = true
+			} else if b.St < cs && b.St+k.BucketSec > cs && (b.Rx > 0 || b.Tx > 0) {
+				split = true
+			}
+		}
+		if !inCycle && !split {
+			continue
+		}
 		id := k.Primary()
 		rx, tx := nsWindowBytes(k, cs, now+1, now)
 		if id.Metered == 0 {
@@ -510,13 +590,19 @@ func calCompute(in calInput) calResult {
 			continue
 		}
 		slot, via, label := calMapSlot(id, in.Subs)
+		s := subsBySlot[slot]
+		if slot > 0 && !s.acceptsHistory(id) {
+			slot, via, label = 0, "none", ""
+		}
 		gk := "s" + strconv.Itoa(slot)
 		if slot == 0 {
 			gk = "p" + id.Subscriber
 		}
 		g := groups[gk]
 		if g == nil {
-			g = &agg{calCellSim: calCellSim{Slot: slot, Carrier: label, Subscriber: id.Subscriber, MapVia: via}}
+			// 个别系统没有脱敏。完整标识只用于内存中的一致性核对。
+			prefix := puCleanIMSI(id.Subscriber)
+			g = &agg{calCellSim: calCellSim{Slot: slot, Carrier: label, Subscriber: prefix[:min(len(prefix), 6)], MapVia: via, mappedSubID: s.SubID}}
 			if id.SubID > 0 {
 				g.SubID = id.SubID
 			}
@@ -525,6 +611,15 @@ func calCompute(in calInput) calResult {
 			}
 			groups[gk] = g
 			order = append(order, gk)
+		}
+		g.splitCycle = g.splitCycle || split
+		if hasPending && slot > 0 && k.BucketSec > 0 {
+			for _, b := range k.Buckets {
+				if b.St < cs || b.St >= now || b.Rx == 0 && b.Tx == 0 {
+					continue
+				}
+				g.buckets = append(g.buckets, puPendingCell{From: b.St, Until: min(now, b.St+k.BucketSec), Bytes: b.Rx + b.Tx})
+			}
 		}
 		g.rx += rx
 		g.tx += tx
@@ -538,8 +633,17 @@ func calCompute(in calInput) calResult {
 			nsCellWin += wrx + wtx
 		}
 		if g.AnchorAt > 0 && g.AnchorAt <= now {
-			arx, atx := nsWindowBytes(k, g.AnchorAt, now+1, now)
-			g.postAnchor += arx + atx
+			for _, b := range k.Buckets {
+				if b.St < g.AnchorAt && g.AnchorAt < min(b.St+k.BucketSec, now) && (b.Rx > 0 || b.Tx > 0) {
+					// 桶内无法区分录入前后的用量。该卡改用录入时实采的本机差分。
+					g.AnchorAt = 0
+					break
+				}
+			}
+			if g.AnchorAt > 0 {
+				arx, atx := nsWindowBytes(k, g.AnchorAt, now+1, now)
+				g.postAnchor += arx + atx
+			}
 		}
 	}
 	for _, k := range wifi {
@@ -564,11 +668,20 @@ func calCompute(in calInput) calResult {
 	for _, gk := range order {
 		g := groups[gk]
 		c := g.calCellSim
+		if g.splitCycle {
+			c.Slot, c.Carrier, c.MapVia, c.AnchorAt = 0, "", "none", 0
+		}
+		if len(c.buckets) > 1 {
+			sort.Slice(c.buckets, func(i, j int) bool {
+				a, b := c.buckets[i], c.buckets[j]
+				return a.From < b.From || a.From == b.From && a.Until < b.Until
+			})
+		}
 		c.Rx, c.Tx = uint64(g.rx), uint64(g.tx)
 		c.Total = c.Rx + c.Tx
 		c.TodayTotal = uint64(g.today)
 		c.WindowTotal = uint64(g.win)
-		if g.AnchorAt > 0 {
+		if c.AnchorAt > 0 {
 			c.PostAnchorTotal = uint64(g.postAnchor)
 		}
 		res.NetstatsCellTotal += c.Total
@@ -650,16 +763,17 @@ func calFmtPct(v float64) string {
 // ─── 实时分流窗口(快照) ──────────────────────────────────────────
 
 type calSnap struct {
-	T         int64
-	HsIface   string
-	HsIfindex int
-	HsBytes   uint64
-	HsOK      bool
-	HsMissing bool // 已探测到无可信接口，区别于单次读取计数器失败。
-	FwdV4     uint64
-	FwdV4OK   bool
-	FwdV6     uint64
-	FwdV6OK   bool
+	T           int64
+	HsIface     string
+	HsIfindex   int
+	HsBytes     uint64
+	HsOK        bool
+	HsMissing   bool // 已探测到无可信接口，区别于单次读取计数器失败。
+	FwdV4       uint64
+	FwdV4OK     bool
+	FwdV6       uint64
+	FwdV6OK     bool
+	FwdV6Policy bool // FORWARD 默认策略与 HNC_STATS 跳转是两个不同的计数器
 }
 
 // calLiveWindow 在 12 小时范围内取至少 1 小时的连续热点窗口。
@@ -715,22 +829,35 @@ func calLiveWindow(snaps []calSnap, cur calSnap, uid *nsDump) *calOffloadWin {
 			w.HotspotGapPct = calPct(nt-float64(d), nt)
 		}
 	}
-	var fwd uint64
-	v4Valid := base.FwdV4OK && cur.FwdV4OK && cur.FwdV4 >= base.FwdV4
-	v6Valid := base.FwdV6OK && cur.FwdV6OK && cur.FwdV6 >= base.FwdV6
-	v4RolledBack := base.FwdV4OK && cur.FwdV4OK && cur.FwdV4 < base.FwdV4
-	v6RolledBack := base.FwdV6OK && cur.FwdV6OK && cur.FwdV6 < base.FwdV6
-	if v4Valid {
+	// 可比窗口内每一拍都必须看到同一组协议族和计数器。短时缺读、
+	// 归零后又追上首值都不能据此推断分流。始终只有一个协议族仍可比较。
+	next := &cur
+	for i := len(snaps) - 1; i >= 0; i-- {
+		s := &snaps[i]
+		if s.T >= cur.T {
+			continue
+		}
+		if s.FwdV4OK != next.FwdV4OK || s.FwdV6OK != next.FwdV6OK ||
+			s.FwdV4OK && s.FwdV4 > next.FwdV4 ||
+			s.FwdV6OK && (s.FwdV6 > next.FwdV6 || s.FwdV6Policy != next.FwdV6Policy) {
+			return w
+		}
+		if s == base {
+			break
+		}
+		next = s
+	}
+	var fwd float64
+	if cur.FwdV4OK {
 		w.FwdV4Bytes = u64p(cur.FwdV4 - base.FwdV4)
-		fwd += cur.FwdV4 - base.FwdV4
+		fwd += float64(*w.FwdV4Bytes)
 	}
-	if v6Valid {
+	if cur.FwdV6OK {
 		w.FwdV6Bytes = u64p(cur.FwdV6 - base.FwdV6)
-		fwd += cur.FwdV6 - base.FwdV6
+		fwd += float64(*w.FwdV6Bytes)
 	}
-	fwdOK := (v4Valid || v6Valid) && !v4RolledBack && !v6RolledBack
-	if fwdOK && enough {
-		w.FwdGapPct = calPct(nt-float64(fwd), nt)
+	if enough && (cur.FwdV4OK || cur.FwdV6OK) {
+		w.FwdGapPct = calPct(nt-fwd, nt)
 	}
 	return w
 }
@@ -982,7 +1109,7 @@ func (c *calibrator) takeSnap(now time.Time) calSnap {
 			if jOK {
 				s.FwdV6, s.FwdV6OK = j, true
 			} else {
-				s.FwdV6, s.FwdV6OK = p, ok
+				s.FwdV6, s.FwdV6OK, s.FwdV6Policy = p, ok, ok
 			}
 		}
 	}
@@ -1032,11 +1159,19 @@ func (c *calibrator) check(now time.Time, pu *puEngine) {
 	}
 	cfg := puLoadConfig(c.hncDir)
 	mode := cfg.netstatsMode()
-	cycleStart := puCycleStart(now, cfg.BillingDay)
+	now, zoneErr := puBillingAt(c.hncDir, pu, now)
+	var cycleStart time.Time
+	if cfg.BillingDay > 0 {
+		cycleStart = puCycleStart(now, cfg.BillingDay)
+	}
 	var days []*puDay
 	reason := ""
-	if mode == "off" {
+	if cfg.BillingDay == 0 {
+		reason, mode = "config_unavailable", ""
+	} else if mode == "off" {
 		reason = "disabled"
+	} else if zoneErr != nil {
+		reason = "local_ledger_unavailable"
 	} else if pu != nil {
 		var err error
 		days, err = pu.days(cycleStart, now)
@@ -1050,9 +1185,11 @@ func (c *calibrator) check(now time.Time, pu *puEngine) {
 			Status:            "unavailable",
 			Reason:            reason,
 			CheckedAt:         now.Unix(),
-			CycleStart:        cycleStart.Unix(),
 			NetstatsCellBySim: []calCellSim{},
 			UseNetstats:       mode,
+		}
+		if !cycleStart.IsZero() {
+			res.CycleStart = cycleStart.Unix()
 		}
 		c.mu.Lock()
 		c.last = &res
@@ -1068,6 +1205,9 @@ func (c *calibrator) check(now time.Time, pu *puEngine) {
 	c.mu.Unlock()
 
 	in := calInput{Now: now, CycleStart: cycleStart}
+	if pu != nil {
+		in.Coverage = pu.sampleCoverage()
+	}
 	if cfg.AnchorCycle == cycleStart.Format("20060102") && len(cfg.AnchorAt) > 0 {
 		in.AnchorAt = map[int]int64{}
 		for k, ts := range cfg.AnchorAt {
@@ -1090,7 +1230,9 @@ func (c *calibrator) check(now time.Time, pu *puEngine) {
 		in.BootTime = c.env.bootTime()
 	}
 	in.Days = days
-	in.Earliest = calEarliestDay(c.hncDir)
+	if in.Coverage.From == 0 {
+		in.Earliest = calEarliestDay(c.hncDir)
+	}
 	res := calCompute(in)
 	if res.NetstatsOK {
 		calMergeOffload(&res, calLiveWindow(prevSnaps, snap, in.Uid))
@@ -1154,6 +1296,52 @@ func (c puConfig) netstatsMode() string {
 	return "auto"
 }
 
+// 单次报表或告警只取一次快照。后台刷新不能让未知归属与套餐选源使用两次不同的系统统计。
+func calSnapshot(hncDir string) *calResult {
+	if c := calGet(hncDir); c != nil {
+		return c.result()
+	}
+	return nil
+}
+
+// 对账和采样各自刷新。卡槽已换订阅时，只撤销冲突行的归属，保留系统总量和另一张卡。
+func (r *calResult) forSlots(maxSlots int, present map[int]puSIM, known bool, changed map[int]bool) *calResult {
+	if r == nil {
+		return nil
+	}
+	out := *r
+	cloned := false
+	for i, c := range r.NetstatsCellBySim {
+		if c.Slot <= 0 {
+			continue
+		}
+		s, here := present[c.Slot]
+		subID := c.mappedSubID
+		if subID == 0 {
+			subID = c.SubID
+		}
+		stale := known && !here || subID > 0 && s.SubID > 0 && subID != s.SubID
+		if !stale && !changed[c.Slot] && c.Slot <= maxSlots {
+			continue
+		}
+		if !cloned {
+			out.NetstatsCellBySim = append([]calCellSim(nil), r.NetstatsCellBySim...)
+			cloned = true
+		}
+		c.Slot, c.Carrier, c.MapVia = 0, "", "none"
+		c.AnchorAt, c.PostAnchorTotal, c.HNCWindowTotal, c.Pct = 0, 0, nil, nil
+		out.NetstatsCellBySim[i] = c
+	}
+	return &out
+}
+
+func (r *calResult) forUsage(cfg puConfig, cycleStart, now time.Time) *calResult {
+	if cfg.netstatsMode() == "off" || !calUsable(r, cycleStart, now) {
+		return nil
+	}
+	return r
+}
+
 // calUsable 结果是否可用: 系统统计解析成功、未过期、周期一致
 func calUsable(r *calResult, cycleStart time.Time, now time.Time) bool {
 	return r != nil && r.NetstatsOK && r.CycleStart == cycleStart.Unix() &&
@@ -1211,13 +1399,59 @@ func calApplyCarrierAnchor(cfg puConfig, cycleStart time.Time, slot int, hncUsed
 	return anchorBytes + delta, true
 }
 
-// puCalAttach 把对账结果挂到 report 上; prefer / autoPromote / 手动校准锚点统一同口径计算
-func puCalAttach(hncDir string, cfg puConfig, cycleStart, now time.Time, resp map[string]interface{}, bySim []map[string]interface{}) {
-	mode := cfg.netstatsMode()
-	var r *calResult
-	if c := calGet(hncDir); c != nil {
-		r = c.result()
+// 月账和提醒共用选源与校准。输入为各自已核实的自采用量，
+// 跨期量在报表中可见但未核实时不会用它触发告警。
+type calSlotBill struct {
+	raw, total uint64
+	system     string
+	anchored   bool
+}
+
+func (r *calResult) billSlot(cfg puConfig, start time.Time, slot int, hnc uint64, cell *calCellSim) calSlotBill {
+	b := calSlotBill{raw: hnc}
+	if cell != nil {
+		mode := cfg.netstatsMode()
+		switch {
+		case mode == "prefer":
+			b.system = "netstats"
+		case calShouldAutoPromote(mode, r, *cell, hnc):
+			b.system = "netstats_auto"
+		}
+		if b.system != "" {
+			b.raw = cell.Total
+		}
 	}
+	b.total, b.anchored = calApplyCarrierAnchor(cfg, start, slot, hnc, b.system != "", cell)
+	if !b.anchored {
+		b.total = b.raw
+	}
+	return b
+}
+
+// 两个调用方都只用本轮同一个可用快照。没有系统行的卡槽也可以保留手工校准。
+func (r *calResult) billingCells(cfg puConfig, start, now time.Time) map[int]*calCellSim {
+	cells := make(map[int]*calCellSim, 2)
+	// 先为两张卡的手工锚点占位。没有系统统计时也能按本机差分提醒。
+	if len(cfg.AnchorGB) > 0 && cfg.AnchorCycle == start.Format("20060102") {
+		for i, key := range []string{"1", "2"} {
+			if _, ok := cfg.AnchorGB[key]; ok {
+				cells[i+1] = nil
+			}
+		}
+	}
+	if r = r.forUsage(cfg, start, now); r != nil {
+		for i := range r.NetstatsCellBySim {
+			s := &r.NetstatsCellBySim[i]
+			if s.Slot > 0 {
+				cells[s.Slot] = s
+			}
+		}
+	}
+	return cells
+}
+
+func puCalAttach(r *calResult, cfg puConfig, cycleStart, now time.Time, resp map[string]interface{}, bySim []map[string]interface{}) {
+	mode := cfg.netstatsMode()
 	switch {
 	case mode == "off":
 		r = &calResult{Source: "netstats", Status: "unavailable", Reason: "disabled", NetstatsCellBySim: []calCellSim{}}
@@ -1232,72 +1466,29 @@ func puCalAttach(hncDir string, cfg puConfig, cycleStart, now time.Time, resp ma
 	r.UseNetstats = mode
 	r.Primary = "hnc"
 
-	hncUsedBySlot := make(map[int]uint64, len(bySim))
+	cells := r.billingCells(cfg, cycleStart, now)
 	for _, row := range bySim {
-		if slot, ok := row["slot"].(int); ok && slot > 0 {
-			u, _ := row["cycle_used"].(uint64)
-			hncUsedBySlot[slot] = u
+		slot, _ := row["slot"].(int)
+		if slot <= 0 {
+			continue
 		}
-	}
-
-	nsBySlot := map[int]calCellSim{}
-	usedNSBySlot := map[int]bool{}
-	usable := mode != "off" && calUsable(r, cycleStart, now)
-	if usable {
-		for _, c := range r.NetstatsCellBySim {
-			if c.Slot > 0 {
-				nsBySlot[c.Slot] = c
-			}
+		hnc, _ := row["cycle_used"].(uint64)
+		cell := cells[slot]
+		if cell != nil {
+			row["netstats_cycle_used"] = cell.Total
 		}
-		for _, row := range bySim {
-			slot, _ := row["slot"].(int)
-			c, ok := nsBySlot[slot]
-			if !ok {
-				continue
-			}
-			row["netstats_cycle_used"] = c.Total
-			hncUsed := hncUsedBySlot[slot]
-			autoPromote := calShouldAutoPromote(mode, r, c, hncUsed)
-			if mode != "prefer" && !autoPromote {
-				continue
-			}
-			usedNSBySlot[slot] = true
-			row["hnc_cycle_used"] = hncUsed
-			row["cycle_used"] = c.Total
-			if autoPromote {
-				row["cycle_used_source"] = "netstats_auto"
-			} else {
-				row["cycle_used_source"] = "netstats"
-			}
-			if plan, _ := row["plan_bytes"].(uint64); plan > 0 {
-				row["used_pct"] = math.Round(float64(c.Total)*1000/float64(plan)) / 10
-			}
+		b := r.billSlot(cfg, cycleStart, slot, hnc, cell)
+		if b.system != "" {
+			row["hnc_cycle_used"], row["cycle_used_source"] = hnc, b.system
 			r.Primary = "netstats"
 		}
-	}
-
-	// 运营商手动账单锚点校准(严格按同源口径或 AnchorAt 后增量累加, 防止与 autoPromote/prefer 重复加计)
-	if cfg.AnchorCycle == cycleStart.Format("20060102") && len(cfg.AnchorGB) > 0 {
-		for _, row := range bySim {
-			slot, _ := row["slot"].(int)
-			if slot <= 0 {
-				continue
-			}
-			var nsPtr *calCellSim
-			if nsVal, ok := nsBySlot[slot]; ok {
-				nsCopy := nsVal
-				nsPtr = &nsCopy
-			}
-			calibrated, ok := calApplyCarrierAnchor(cfg, cycleStart, slot, hncUsedBySlot[slot], usedNSBySlot[slot], nsPtr)
-			if !ok {
-				continue
-			}
-			curUsed, _ := row["cycle_used"].(uint64)
-			row["raw_cycle_used"] = curUsed
-			row["cycle_used"] = calibrated
-			row["cycle_used_source"] = "carrier_anchor"
+		if b.anchored {
+			row["raw_cycle_used"], row["cycle_used_source"] = b.raw, "carrier_anchor"
+		}
+		if b.system != "" || b.anchored {
+			row["cycle_used"] = b.total
 			if plan, _ := row["plan_bytes"].(uint64); plan > 0 {
-				row["used_pct"] = math.Round(float64(calibrated)*1000/float64(plan)) / 10
+				row["used_pct"] = puUsedPct(b.total, plan)
 			}
 		}
 	}
@@ -1305,77 +1496,33 @@ func puCalAttach(hncDir string, cfg puConfig, cycleStart, now time.Time, resp ma
 	resp["calibration"] = r
 }
 
-// puCalPreferUsed 套餐告警计算每卡周期用量: 统一衔接 prefer、autoPromote 与手动校准锚点, 消除面板显示与告警判定断层。
-func puCalPreferUsed(hncDir string, cfg puConfig, cycleStart, now time.Time, used map[int]*puSimAgg) map[int]*puSimAgg {
-	mode := cfg.netstatsMode()
-	var r *calResult
-	if mode != "off" {
-		if c := calGet(hncDir); c != nil {
-			if cand := c.result(); calUsable(cand, cycleStart, now) {
-				r = cand
-			}
-		}
-	}
-	hasAnchor := cfg.AnchorCycle == cycleStart.Format("20060102") && len(cfg.AnchorGB) > 0
-	if r == nil && !hasAnchor {
+func puCalPreferUsed(r *calResult, cfg puConfig, cycleStart, now time.Time, used map[int]*puSimAgg) map[int]*puSimAgg {
+	cells := r.billingCells(cfg, cycleStart, now)
+	if len(cells) == 0 {
 		return used
 	}
-
-	out := map[int]*puSimAgg{}
-	hncUsedBySlot := map[int]uint64{}
-	for k, v := range used {
+	out := make(map[int]*puSimAgg, len(used))
+	for slot, v := range used {
 		if v != nil {
-			cp := *v
-			out[k] = &cp
-			hncUsedBySlot[k] = v.Rx + v.Tx
+			a := *v
+			out[slot] = &a
 		}
 	}
-
-	nsBySlot := map[int]calCellSim{}
-	usedNSBySlot := map[int]bool{}
-	if r != nil {
-		for _, s := range r.NetstatsCellBySim {
-			if s.Slot <= 0 {
-				continue
-			}
-			nsBySlot[s.Slot] = s
-			hncUsed := hncUsedBySlot[s.Slot]
-			if mode != "prefer" && !calShouldAutoPromote(mode, r, s, hncUsed) {
-				continue
-			}
-			usedNSBySlot[s.Slot] = true
-			a := &puSimAgg{Carriers: map[string]bool{}}
-			if old := out[s.Slot]; old != nil {
-				x := *old
-				a = &x
-			}
-			a.Rx, a.Tx = s.Rx, s.Tx
-			if a.Carrier == "" {
-				a.Carrier = s.Carrier
-			}
-			out[s.Slot] = a
+	for slot, cell := range cells {
+		b := r.billSlot(cfg, cycleStart, slot, used[slot].billable(), cell)
+		if !b.anchored && b.system == "" {
+			continue
 		}
-	}
-
-	if hasAnchor {
-		for _, slot := range []int{1, 2} {
-			var nsPtr *calCellSim
-			if nsVal, ok := nsBySlot[slot]; ok {
-				nsCopy := nsVal
-				nsPtr = &nsCopy
-			}
-			calibrated, ok := calApplyCarrierAnchor(cfg, cycleStart, slot, hncUsedBySlot[slot], usedNSBySlot[slot], nsPtr)
-			if !ok {
-				continue
-			}
-			a := &puSimAgg{Carriers: map[string]bool{}}
-			if old := out[slot]; old != nil {
-				x := *old
-				a = &x
-			}
-			a.Rx, a.Tx = calibrated, 0
-			out[slot] = a
+		a := puSlotBucket(out, slot)
+		if b.system != "" && a.Carrier == "" {
+			a.Carrier = cell.Carrier
 		}
+		if b.anchored {
+			a.Rx, a.Tx = b.total, 0
+		} else {
+			a.Rx, a.Tx = cell.Rx, cell.Tx
+		}
+		a.legacyIn, a.legacyOut = 0, 0
 	}
 	return out
 }

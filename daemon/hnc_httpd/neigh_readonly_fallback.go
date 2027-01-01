@@ -130,37 +130,36 @@ func getNeighFallbackDirState(hncDir string) *neighFallbackDirState {
 	return st
 }
 
-func observeRefreshAckForNeighFallback(hncDir string) bool {
-	if !canUseNeighReadonlyFallback(hncDir) {
-		return false
-	}
-	reqPath := filepath.Join(hncDir, "run", "devices.refresh")
-	reqBytes, err := readStatusFile(reqPath, 128)
+func readRefreshToken(hncDir, name string) string {
+	b, err := readStatusFile(filepath.Join(hncDir, "run", name), 128)
 	if err != nil {
-		return false
+		return ""
 	}
-	reqToken := strings.TrimSpace(string(reqBytes))
-	if reqToken == "" {
-		return false
-	}
+	return strings.TrimSpace(string(b))
+}
 
-	ackPath := filepath.Join(hncDir, "run", "devices.refresh.ack")
-	ackBytes, ackErr := readStatusFile(ackPath, 128)
-	ackToken := ""
-	if ackErr == nil {
-		ackToken = strings.TrimSpace(string(ackBytes))
-	}
+func observeRefreshAckForNeighFallback(hncDir string) bool {
+	_, _, armed := refreshAckState(hncDir)
+	return armed
+}
 
+// 回执确认与是否启用只读后备相互独立。复用同一对标识，避免重复读取时跨代。
+func refreshAckState(hncDir string) (reqToken, ackToken string, armed bool) {
+	reqToken = readRefreshToken(hncDir, "devices.refresh")
+	ackToken = readRefreshToken(hncDir, "devices.refresh.ack")
+	if reqToken == "" || !canUseNeighReadonlyFallback(hncDir) {
+		return reqToken, ackToken, false
+	}
 	st := getNeighFallbackDirState(hncDir)
 	now := neighNowFn()
 	st.mtx.Lock()
 	defer st.mtx.Unlock()
-	if ackErr != nil || ackToken != reqToken {
+	if ackToken != reqToken {
 		st.armedUntil = now.Add(neighRefreshFallbackWindow)
-		return true
+		return reqToken, ackToken, true
 	}
 	st.armedUntil = time.Time{}
-	return false
+	return reqToken, ackToken, false
 }
 
 func readActiveHotspotIfaceFromState(hncDir string) (string, bool) {
@@ -213,7 +212,8 @@ func mergeNeighReadonlyFallback(hncDir, devicesPath string, devicesMap map[strin
 			currentIP := stringFieldValue(existingMap["ip"])
 			last, hasLast := neighLastSeenSec(existingMap["last_seen"])
 			// 地址只比较自己的确认时刻，不能借用同一 MAC 下更新的 IPv6 旁证。
-			if currentIP == "" || (cand.best.rank > 1 && (!hasLast || cand.best.at.Unix() > last) &&
+			// 切口占位符没有当前地址，保留的旧口时间也不代表当前口已确认。
+			if currentIP == "" || currentIP == "-" || (cand.best.rank > 1 && (!hasLast || cand.best.at.Unix() > last) &&
 				(cand.best.confirmed || !isDeviceEntryOnline(existingMap, currentIP, nowSec, false))) {
 				existingMap["ip"] = cand.bestIP
 			}
@@ -223,7 +223,7 @@ func mergeNeighReadonlyFallback(hncDir, devicesPath string, devicesMap map[strin
 			if _, hasFirst := existingMap["first_seen"]; !hasFirst {
 				existingMap["first_seen"] = float64(cand.seenSec)
 			}
-			if !hasLast || cand.seenSec > last {
+			if currentIP == "-" || !hasLast || cand.seenSec > last {
 				existingMap["last_seen"] = float64(cand.seenSec)
 			}
 			cloned[existingKey] = existingMap

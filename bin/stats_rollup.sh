@@ -10,13 +10,14 @@
 #
 # 算法:
 # 1. 按小写 MAC 和时间排序，同秒同值去重，同秒冲突丢弃该点并断开基线。
-# 2. 对每个 MAC: 当天 delta = max(0, cur - prev) 的累加
+# 2. 按 MAC 和方向累计相邻差值。分族时按 IPv4 收发、IPv6 收发分别求差，
+#    两端都带同源结转才加上结转差值。旧版只有合计时仍以合计求差。
 #    其中 prev:
 #      - 第一个采样点: 有跨日基线就计算差值，无基线时仅记为起点
 #      - 之后的采样点: prev = 上一条的 cur
 #      - 跳变(cur < prev): delta = 0,prev 更新为 cur(从新累计起点继续)
 # 3. 每 MAC 输出一行 {"date":"YYYY-MM-DD","mac":"..","rx":N,"tx":N,"name":".."} 到 daily
-#    缺少可用差分时另标 sampled:false，回卷或日累计达到饱和时标 partial:true。
+#    缺少可用差分时标 sampled:false，无基线且起点非零标 counter_unverified:true，回卷或饱和标 partial:true。
 # 4. 清理 raw: 保留 < 48 小时内的采样点,删掉更早的(给下次 rollup 留安全边界)
 # 5. 清理 daily: 保留最近 90 天
 
@@ -38,7 +39,7 @@ _stats_load_clock() {
     local helper="$HNC_DIR/bin/hnc_clock.sh" fn
     [ ! -L "$HNC_DIR/bin" ] && _stats_file "$helper" && [ -s "$helper" ] || return 1
     . "$helper" || return 1
-    for fn in hnc_clock_now hnc_clock_sane hnc_clock_hwm hnc_clock_jump hnc_clock_note; do
+    for fn in hnc_clock_now hnc_clock_sane hnc_clock_hwm hnc_clock_jump hnc_clock_note _hnc_clock_day; do
         command -v "$fn" >/dev/null 2>&1 || return 1
     done
 }
@@ -57,7 +58,22 @@ _stats_prepare() {
     _stats_daily_limit=16777216
     # 与 stats_all 一致，最多接收 20 位十进制字节数并按 int64 饱和。
     # 两数各不超过 15 位时加减仍可用 double 精确表示。减法回卷返回 -1。
-    _stats_counts='
+    # 旧 Android awk 不识别正则区间。采样、设备映射和归档使用相同的完整地址校验。
+    _stats_keys='
+    function row_mac(v) {
+        return length(v)==17 && v~/^([0-9a-f][0-9a-f]:)+[0-9a-f][0-9a-f]$/
+    }
+    function row_ip(v,    octet,j) {
+        if (split(v,octet,"[.]")!=4) return 0
+        for (j=1;j<=4;j++)
+            if (length(octet[j])>3 || octet[j]!~/^[0-9]+$/ || octet[j]+0>255) return 0
+        return 1
+    }
+    '
+    _stats_counts="$_stats_keys"'
+    function row_uint(v) {
+        return v~/^(0|[1-9][0-9]*)$/ && (length(v)<19 || (length(v)==19 && ("x" v)<="x9223372036854775807"))
+    }
     function count_text(s) {
         if (length(s)>20 || s!~/^[0-9]+$/) exit 1
         sub(/^0+/, "", s)
@@ -85,10 +101,22 @@ _stats_prepare() {
         if (q>0) k=q k
         return count_text(k)
     }
+    # 统一检查分族和结转四列。去掉合法空白后，同秒记录按数值判重。
+    function count_four(s,x,y,    f,i,spaced) {
+        if (substr(s,1,1)!="[" || substr(s,length(s))!="]" || split(substr(s,2,length(s)-2),f,",")!=4) exit 1
+        spaced=s~/[ \t\r\n]/
+        for (i=1;i<=4;i++) {
+            if (spaced) { sub(/^[ \t\r\n]+/,"",f[i]); sub(/[ \t\r\n]+$/,"",f[i]) }
+            if (!row_uint(f[i])) exit 1
+        }
+        if (length(x) && (("x" count_calc(f[1],f[3],1))!=("x" x) ||
+                          ("x" count_calc(f[2],f[4],1))!=("x" y))) exit 1
+        return f[1] "," f[2] "," f[3] "," f[4]
+    }
     '
     # 已落盘的 JSONL 必须能被读取端精确读取，不能把损坏的大数当作饱和计数。
-    # 常规采样行只拆四个字段；其余行按 JSON 结构走，绝不从子对象里找计数。
-    _stats_rows='
+    # 采样器固定格式只拆列，扩展或带空白的行走完整 JSON 解析。
+    _stats_rows="$_stats_counts"'
     function row_space() {
         while (substr(doc,pos,1) ~ /[ \t\r]/) pos++
     }
@@ -102,10 +130,10 @@ _stats_prepare() {
                 c=substr(doc,pos++,1)
                 if (c=="u") {
                     h=tolower(substr(doc,pos,4))
-                    if (h!~/^[a-f0-9]{4}$/ || h~/^d[c-f]/) exit 1
+                    if (length(h)!=4 || h!~/^[a-f0-9]+$/ || h~/^d[c-f]/) exit 1
                     pos+=4
                     if (h~/^d[89ab]/) {
-                        if (substr(doc,pos,6)!~/^\\u[dD][c-fC-F][0-9a-fA-F]{2}$/) exit 1
+                        if (substr(doc,pos,6)!~/^\\u[dD][c-fC-F][0-9a-fA-F][0-9a-fA-F]$/) exit 1
                         pos+=6
                     }
                 } else if (!index("\"\\/bfnrt",c)) exit 1
@@ -141,7 +169,7 @@ _stats_prepare() {
             if (depth==1) {
                 key=tolower(k)
                 if (key in fld) exit 1
-                if (k!=key && key~/^(ts|date|mac|rx|tx|sampled|partial|name)$/) exit 1
+                if (k!=key && key~/^(ts|date|mac|rx|tx|sampled|partial|counter_unverified|name|counter_source|stats_families|stats_carry)$/) exit 1
                 fld[key]=substr(doc,start,pos-start)
             }
             row_space()
@@ -152,33 +180,57 @@ _stats_prepare() {
         }
     }
     function row_date_ok(d,    y,m,n,days) {
-        if (d!~/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/) return 0
+        if (d!~/^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]$/) return 0
         y=substr(d,1,4)+0; m=substr(d,6,2)+0; n=substr(d,9,2)+0
         days=(m==2 ? 28+(y%4==0 && (y%100!=0 || y%400==0)) : (m==4 || m==6 || m==9 || m==11 ? 30 : 31))
         return y>=1970 && m>=1 && m<=12 && n>=1 && n<=days
     }
-    function row_uint(v) {
-        return v~/^(0|[1-9][0-9]*)$/ && (length(v)<19 || (length(v)==19 && ("x" v)<="x9223372036854775807"))
+    function valid_source(value,    sources,fields,i,n) {
+        if (length(value)>32768) return 0
+        n=split(value,sources,"!")
+        for (i=1;i<=n;i++) {
+            if (split(sources[i],fields,"@")!=3 || !row_ip(fields[1])) return 0
+            if(fields[2]!~/^[a-zA-Z0-9_.:-]+$/ || fields[3]!~/^[a-zA-Z0-9_-]+$/ || length(fields[3])>64) return 0
+        }
+        return n>0
     }
-    function read_row(daily,    k,part) {
+    function read_row(daily,    k,part,n) {
         if (length($0)>=65536) exit 1
         doc=$0
-        clipped=0
-        if (!daily && doc~/^[{]"ts":[0-9]+,"mac":"[a-fA-F0-9:]+","rx":[0-9]+,"tx":[0-9]+[}][ \t\r]*$/) {
-            split(doc,part,",")
-            ts=substr(part[1],7); mac=tolower(substr(part[2],8,length(part[2])-8))
-            rx=substr(part[3],6); tx=substr(part[4],6,index(part[4],"}")-6)
+        clipped=unverified=0
+        source=family=carry="-"
+        if (!daily && doc~/^[{]"ts":[0-9]+,("counter_source":"[a-zA-Z0-9_.@!:-]+",("stats_families":\[[0-9]+,[0-9]+,[0-9]+,[0-9]+\],("stats_carry":\[[0-9]+,[0-9]+,[0-9]+,[0-9]+\],)?)?)?"mac":"[a-fA-F0-9:]+","rx":[0-9]+,"tx":[0-9]+[}][ \t\r]*$/) {
+            n=split(doc,part,",")
+            if (n>=5) {
+                source=substr(part[2],19,length(part[2])-19)
+                if (!valid_source(source)) exit 1
+            }
+            ts=substr(part[1],7); mac=tolower(substr(part[n-2],8,length(part[n-2])-8))
+            rx=substr(part[n-1],6); tx=substr(part[n],6,index(part[n],"}")-6)
+            if (n>=9) family=count_four(substr(part[3],18) "," part[4] "," part[5] "," part[6],rx,tx)
+            if (n==13) carry=count_four(substr(part[7],15) "," part[8] "," part[9] "," part[10])
         } else {
             if (doc!~/^[ \t\r]*[{]/ || doc!~/[}][ \t\r]*$/) return 0
             for (k in fld) delete fld[k]
             for (k in nested) delete nested[k]
             pos=1; row_space(); row_value(1); row_space()
             if (pos!=length(doc)+1) exit 1
+            if ("counter_source" in fld) {
+                source=substr(fld["counter_source"],2,length(fld["counter_source"])-2)
+                if (substr(fld["counter_source"],1,1)!="\"" || !valid_source(source)) exit 1
+            }
             if ("name" in fld && substr(fld["name"],1,1)!="\"") exit 1
             if ("sampled" in fld && fld["sampled"]!~/^(true|false)$/) exit 1
             if ("partial" in fld && fld["partial"]!~/^(true|false)$/) exit 1
             if (fld["sampled"]=="false" && (!daily || fld["rx"]!="0" || fld["tx"]!="0")) exit 1
+            if ("counter_unverified" in fld && fld["counter_unverified"]!~/^(true|false)$/) exit 1
+            unverified=(fld["counter_unverified"]=="true")
             clipped=(fld["partial"]=="true")
+            if ("stats_families" in fld || "stats_carry" in fld) {
+                if (daily || !("stats_families" in fld)) exit 1
+                family=count_four(fld["stats_families"],fld["rx"],fld["tx"])
+                if ("stats_carry" in fld) carry=count_four(fld["stats_carry"])
+            }
             if (daily) {
                 day=substr(fld["date"],2,length(fld["date"])-2)
                 if ("ts" in fld || substr(fld["date"],1,1)!="\"" || !row_date_ok(day)) exit 1
@@ -190,7 +242,7 @@ _stats_prepare() {
             mac=tolower(substr(fld["mac"],2,length(fld["mac"])-2))
             rx=fld["rx"]; tx=fld["tx"]
         }
-        if (mac!~/^([0-9a-f]{2}:){5}[0-9a-f]{2}$/ || !row_uint(rx) || !row_uint(tx)) exit 1
+        if (!row_mac(mac) || !row_uint(rx) || !row_uint(tx)) exit 1
         if (!daily && (!row_uint(ts) || ts+0<=0)) exit 1
         return 1
     }
@@ -250,7 +302,8 @@ _stats_lock() {
 
 # 采样归属与归档名称共用已有的对象扫描器，只提取顶层 MAC 对象的直接字段。
 _stats_devices() {
-    LC_ALL=C awk -v lookup="$1" -v existing="${3:-}" -v now="${4:-0}" '
+    LC_ALL=C awk -v lookup="$1" -v existing="${3:-}" -v now="${4:-0}" \
+        -v oldest="${5:-0}" -v stamp="${6:-0}" "$_stats_counts"'
     function ch(i){ return substr(s, i, 1) }
     function skip_ws(i){ while (i <= n && ch(i) ~ /[ \t\r\n]/) i++; return i }
     function parse_string(i,   j, c, out, esc) {
@@ -288,7 +341,7 @@ _stats_devices() {
         for (j = i; j <= n; j++) { c = ch(j); if (c == "," || c == "}" || c == "]" || c ~ /[ \t\r\n]/) return j }
         return n + 1
     }
-    function device(os, oe, mac,    p, c, ni, key, v, ip, iface, name, active) {
+    function device(os, oe, mac,    p, c, ni, key, v, ip, iface, name, active, binding, obs, at, fam, carry) {
         active = 1
         p = skip_ws(os + 1)
         while (p < oe-1) {
@@ -298,12 +351,17 @@ _stats_devices() {
             p = skip_ws(p + 1)
             ni = skip_val(p)
             if (ni <= p || ni >= oe) exit 1
-            if (lookup == "map" && key ~ /^(ip|mac|iface|online|last_seen)$/) {
+            if (lookup == "map" && key ~ /^(ip|mac|iface|online|last_seen|stats_binding|rx_bytes|tx_bytes|stats_at_ms|stats_cached|stats_families|stats_carry)$/) {
                 if (seen[mac, key]++) exit 1
+                obs[key] = substr(s,p,ni-p)
                 v = (ch(p)=="\"" ? str_val : substr(s, p, ni-p))
                 if (key=="mac" && v != "" && tolower(v) != mac) exit 1
                 if (key=="ip") ip = v
                 if (key=="iface") iface = v
+                if (key=="stats_binding") {
+                    if (ch(p)!="\"" || v!~/^[a-zA-Z0-9_-]+$/ || length(v)>64) exit 1
+                    binding=v
+                }
                 if (key=="online" && v !~ /^(1|true)$/) active = 0
                 if (key=="last_seen" && (v !~ /^[0-9]+$/ || v+0<now-90 || v+0>now+5)) active = 0
             }
@@ -315,8 +373,22 @@ _stats_devices() {
         if (lookup != "map") {
             if (name != "" && !(mac in have)) print mac "\t" name
         } else if (active && ip != "" && ip != "-" && ip !~ /:/) {
-            if (ip !~ /^([0-9]{1,3}\.){3}[0-9]{1,3}$/ || iface ~ /[^a-zA-Z0-9_.:-]/) exit 1
-            print "json",ip,mac,(iface=="" ? "-" : iface)
+            if (!row_ip(ip) || iface ~ /[^a-zA-Z0-9_.:-]/) exit 1
+            if (iface=="") iface="-"
+            # 只有看门狗同一归属的整组实测值才带复位结转。重发用实际观测秒，
+            # 直接写出的快照用文件时间，不得把缓存值算到新一天。
+            at=stamp
+            if ("stats_at_ms" in obs) {
+                at=(length(obs["stats_at_ms"])==13 && obs["stats_at_ms"]~/^[1-9][0-9]+$/) ? int(obs["stats_at_ms"]/1000) : 0
+            }
+            if (binding!="" && binding!="-" && ("stats_families" in obs) &&
+                (!("stats_cached" in obs) || obs["stats_cached"]=="false") &&
+                at>=oldest && at<=now && stamp>=oldest && stamp<=now) {
+                if (!row_uint(obs["rx_bytes"]) || !row_uint(obs["tx_bytes"])) exit 1
+                fam=count_four(obs["stats_families"],obs["rx_bytes"],obs["tx_bytes"])
+                carry=("stats_carry" in obs ? count_four(obs["stats_carry"]) : "0,0,0,0")
+                printf "json %s %s %s %s %.0f %s %s %s %s\n", ip,mac,iface,binding,at,obs["rx_bytes"],obs["tx_bytes"],fam,carry
+            } else print "json",ip,mac,iface,(binding=="" ? "-" : binding)
         }
     }
     BEGIN {
@@ -342,7 +414,7 @@ _stats_devices() {
             if (ch(i) != ":") exit 1
             i = skip_ws(i + 1)
             ve = skip_val(i)
-            if (k ~ /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/) {
+            if (row_mac(k)) {
                 if (lookup=="manual") {
                     if (ch(i)=="\"" && str_val!="") print k "\t" str_val
                 } else {
@@ -405,20 +477,12 @@ _stats_day_guess() {
     }'
 }
 
-# 以本地时区读回日历和原始秒数，防止 date 不识参数时静默返回当前时间。
-# 旧版 Toybox / BusyBox 可改用 -D。仅在明确使用 UTC 时才允许纯公历换算。
+# 采样和时钟保护共用本地日界。仅在明确使用 UTC 时允许纯公历换算。
 _stats_date_key() {
-    local stamp
-    stamp=$(date -d "@$1" '+%Y%m%d:%s' 2>/dev/null) ||
-        stamp=$(date -D '%s' -d "$1" '+%Y%m%d:%s' 2>/dev/null) || stamp=
-    case "$stamp" in
-        [1-9][0-9][0-9][0-9][01][0-9][0-3][0-9]:"$1")
-            echo "${stamp%:*}" ;;
-        *)
-            case "${TZ:-}" in
-                UTC|UTC0|GMT|GMT0|Etc/UTC|Etc/GMT) _stats_utc_key "$1" ;;
-                *) return 1 ;;
-            esac ;;
+    _hnc_clock_day "$1" && return 0
+    case "${TZ:-}" in
+        UTC|UTC0|GMT|GMT0|Etc/UTC|Etc/GMT) _stats_utc_key "$1" ;;
+        *) return 1 ;;
     esac
 }
 
@@ -536,7 +600,7 @@ fi
 WORK=""
 _rollup_cleanup() {
     if [ -n "$WORK" ] && [ -d "$WORK" ] && [ ! -L "$WORK" ]; then
-        rm -f "$WORK/names" "$WORK/agg" "$WORK/raw" "$WORK/daily" "$WORK/count" "$WORK/ranges" "$WORK/periods" "$WORK/points" "$WORK/ordered"
+        rm -f "$WORK/names" "$WORK/agg" "$WORK/raw" "$WORK/daily" "$WORK/count" "$WORK/ranges" "$WORK/periods" "$WORK/points" "$WORK/ordered" "$WORK/extended" "$WORK/retained"
         rmdir "$WORK"
     fi
     _stats_unlock
@@ -563,6 +627,11 @@ DATE_START=$(_stats_day_edge "$TARGET_DATE" start) &&
     log "ERROR: 无法验证 $TARGET_DATE 的本地日界，请检查 date 和时区设置，原件已保留"
     exit 1
 }
+# 未结束的日期不能写进已提交日表，否则采样器会跳过当天余下的计数。
+if [ "$NOW_TS" -lt "$DATE_NEXT" ]; then
+    log "ERROR: $TARGET_DATE 尚未结束，保留全部样本"
+    exit 1
+fi
 # 手工归档仍只重算指定日。采样器在长时间休眠、重启或日期标记提交失败后，
 # 要先补齐有原始记录的所有已结束日期，才能把标记推进到今天。
 AUTO_END=
@@ -626,8 +695,8 @@ CUTOFF_DATE=$(_stats_local_date "$DAILY_CUTOFF_TS") || {
 }
 : > "$WORK/raw" && : > "$WORK/daily" && : > "$WORK/ranges" || exit 1
 set -- "$RAW_FILE"
-if [ -n "$AUTO_END" ] && [ -f "$DAILY_FILE" ]; then set -- "$DAILY_FILE" "$RAW_FILE"; fi
-LC_ALL=C awk -v de="$DATE_END" -v after="$DATE_NEXT" -v report="$WORK/count" \
+if [ -f "$DAILY_FILE" ]; then set -- "$DAILY_FILE" "$RAW_FILE"; fi
+LC_ALL=C awk -v de="$DATE_END" -v now="$NOW_TS" -v after="$DATE_NEXT" -v report="$WORK/count" \
     -v keep="$WORK/raw" -v cutoff="$CUTOFF" -v ranges="$WORK/ranges" \
     -v daily="$DAILY_FILE" -v dest="$WORK/daily" -v from="$TARGET_DATE" \
     -v until="$AUTO_END" -v since="$CUTOFF_DATE" "$_stats_rows"'
@@ -636,11 +705,28 @@ length($0)>=65536 { exit 1 }
 FILENAME==daily {
     if (!read_row(1)) exit 1
     if (day>=since) {
+        covered=row_uint(fld["raw_start"]) && row_uint(fld["raw_end"]) && row_uint(fld["raw_points"]) &&
+            fld["raw_start"]+0>0 && fld["raw_start"]+0<=fld["raw_end"]+0 && fld["raw_points"]+0>0
+        # 切换时区会让前一天已计区间落入当前日期。每台设备只带入最后的归档秒。
+        if (day<from && covered && fld["raw_end"]+0>prior[mac]+0) prior[mac]=fld["raw_end"]
+        # 向西换区后，后一日已入账的区间可能落回待补的旧日期。
+        # 即使后一日已重新成为今天，重启补账或手动重算也不能再次计入。
+        if (day>from && covered && fld["raw_start"]+0<de+0 && fld["raw_end"]+0<=now+5) {
+            printf "%s %19d + %s %s %s 0 - -\n", mac, 0, day, fld["raw_start"], fld["raw_end"]
+            rows++
+        }
+        if (until=="") next
         print > dest
         old_bytes+=length($0)+1
-        # 时间戳零只在临时排序流中表示该设备当天已提交，排在所有正时间戳前。
+        stored++
+        # 时间戳零排在同设备的原始点之前。已提交日通常原样保留，
+        # 有完整区间记录时，才允许从已提交末点继续累计。
         if (day>=from && day<until) {
-            printf "%s %19d %s 0 0\n", mac, 0, day
+            info="-"
+            if (covered) {
+                info=stored ":" fld["raw_start"] ":" fld["raw_end"] ":" fld["raw_points"] ":" (fld["sampled"]!="false") ":" clipped ":" unverified
+            }
+            printf "%s %19d %s %s %s %s 0 - -\n", mac, 0, day, rx, tx, info
             rows++
         }
     }
@@ -660,11 +746,15 @@ FILENAME==daily {
         if (!first || slot<first) first=slot
         if (slot>last) last=slot
     }
-    printf "%s %19.0f %s %s %d\n", mac, ts, rx, tx, clipped
+    printf "%s %19.0f %s %s %d %s %d %s %s\n", mac, ts, rx, tx, clipped, source, unverified, family, carry
     rows++
 }
 END {
     if (bad && !valid) exit 1
+    for (m in prior) {
+        printf "%s %19d - %s 0 - 0 - -\n", m, 0, prior[m]
+        rows++
+    }
     for (i=first; i<=last; i++) {
         if (i in low) printf "%.0f %.0f\n", low[i], high[i] > ranges
     }
@@ -683,7 +773,7 @@ exec 5<&- 6>&-
 # 整个归档只保留当前设备的上一点和同秒待确认点。冲突秒不能
 # 参与相邻任一段求差，午夜前也只能用最后一秒的无冲突基线。
 LC_ALL=C awk -v ds="$DATE_START" -v calendar="$WORK/periods" -v expected="$expected" \
-    -v damaged="$damaged" -v namesfile="$MAC_NAMES_TMP" "$_stats_counts"'
+    -v extended="$WORK/extended" -v damaged="$damaged" -v namesfile="$MAC_NAMES_TMP" "$_stats_counts"'
 BEGIN {
     ds = ds + 0
     while ((r = getline line < calendar) > 0) {
@@ -709,65 +799,138 @@ function json_name(value,    i,c,out) {
     }
     return out
 }
-function point(    dx,dy,base_bad) {
+# 先在前值上抵扣同一计数器的结转量，避免两个大数先相加时提前饱和。
+# 只有一端带结转时不能把旧存量补成新流量，退回逐族差分。
+function increment(cur,old,carried,prior,    change,left) {
+    if (!length(carried) || ("x" carried)==("x" prior)) return count_calc(cur,old,-1)
+    change=count_calc(carried,prior,-1)
+    if (change=="-1") return "-1"
+    left=count_calc(old,change,-1)
+    if (left=="-1") return count_calc(cur,count_calc(change,old,-1),1)
+    return count_calc(cur,left,-1)
+}
+function point(    base_bad,day,info,cur,old,carried,prior,width,i,d,ok) {
     base_bad=conflict || clipped
-    if (ts < ds) {
-        partial = conflict || clipped
+    while (ts>=stop[period]) {
+        publish()
+        day=dates[period]
+        if (committed[day]==mac && old_end[day]>through) through=old_end[day]
+        if (++period>n) exit 1
+        seen=sampled=extend=unknown_start=0
+        sum_rx=sum_tx="0"
+        partial=prev_bad
+    }
+    # 仅排除后一个已封日期内的差分。其起点仍可作为前一日的最后读数。
+    while (upcoming<=reserved && (reserved_day[upcoming]<=dates[period] || reserved_end[upcoming]<ts)) upcoming++
+    if (ts < ds || ts <= through || (upcoming<=reserved && ts>reserved_start[upcoming])) {
+        if (!seen) partial = base_bad
     } else {
-        while (ts>=stop[period]) {
-            publish()
-            if (++period>n) exit 1
-            seen=sampled=0
-            sum_rx=sum_tx="0"
-            partial=prev_bad
+        # 已归档的末点晚于残存的原始点，跨日再用旧值求差会把已计部分重复计入。
+        if (prev_ts<through && (prev_ts || through>=(period==1 ? ds : stop[period-1]))) {
+            have_prev=0
+            prev_bad=partial=1
         }
+        day=dates[period]
+        # 向西换区可让已归档日期再过一次午夜。旧区间不能重算或累加两遍，
+        # 有末点就从末点续算，只有更晚的样本时留出缺口，再按后续实测差分累计。
+        if (!extend && committed[day]==mac && old_end[day]>0 && ts>=old_end[day]) {
+            if (split(old_info[day],info,":")!=7) exit 1
+            extend=info[1]
+            raw_start=info[2]
+            raw_points=info[4]-(ts==old_end[day])
+            sampled=info[5]+0
+            partial=info[6]+0 || ts>old_end[day]
+            unknown_start=info[7]+0
+            sum_rx=old_rx[day]
+            sum_tx=old_tx[day]
+            have_prev=0
+        }
+        if (!seen && !extend) {
+            # 无前置基线时不能把初始存量当作用量。同秒冲突另由 partial 说明。
+            if (!have_prev && !prev_bad && !conflict && (rx!="0" || tx!="0")) unknown_start=1
+            raw_start = have_prev ? prev_ts : ts
+            raw_points = 0
+        }
+        if (unverified) unknown_start=1
+        raw_end = ts
+        raw_points++
         seen = 1
-        if (conflict) partial = 1
+        if (conflict || (have_prev && source!=prev_source)) partial = 1
         else if (have_prev) {
-            dx = count_calc(rx, prev_rx, -1)
-            dy = count_calc(tx, prev_tx, -1)
-            if (dx=="-1" || dy=="-1") {
-                partial=1
-                if (dx=="-1") dx="0"
-                if (dy=="-1") dy="0"
-            } else sampled=1
-            if (dx!="0" || dy!="0") sampled=1
-            sum_rx = count_calc(sum_rx, dx, 1)
-            sum_tx = count_calc(sum_tx, dy, 1)
+            if (family!="-" && prev_family!="-") {
+                width=4
+                split(family,cur,","); split(prev_family,old,",")
+                if (carry!="-" && prev_carry!="-") {
+                    split(carry,carried,","); split(prev_carry,prior,",")
+                }
+            } else {
+                width=2
+                cur[1]=rx; cur[2]=tx; old[1]=prev_rx; old[2]=prev_tx
+            }
+            ok=1
+            for (i=1;i<=width;i++) {
+                d=increment(cur[i],old[i],carried[i],prior[i])
+                if (d=="-1") { partial=1; ok=0; continue }
+                if (d!="0") sampled=1
+                if (i%2) sum_rx=count_calc(sum_rx,d,1)
+                else sum_tx=count_calc(sum_tx,d,1)
+            }
+            if (ok) sampled=1
         }
         if (clipped) partial=1
     }
+    prev_ts=ts
     prev_bad=base_bad
     have_prev = !conflict
+    prev_source = source
+    prev_family = family
+    prev_carry = carry
     prev_rx = rx
     prev_tx = tx
 }
 function publish(    name,flags) {
-    if (!seen || committed[dates[period]]==mac) return
+    if (!seen) return
+    if (committed[dates[period]]==mac) {
+        if (!extend || raw_end<=old_end[dates[period]]) return
+        print extend > extended
+    }
     name = (mac in names) ? json_name(names[mac]) : ""
     flags = sampled ? "" : ",\"sampled\":false"
     if (partial || damaged) flags = flags ",\"partial\":true"
-    printf "{\"date\":\"%s\",\"mac\":\"%s\",\"rx\":%s,\"tx\":%s,\"name\":\"%s\"%s}\n", \
-        dates[period], mac, sum_rx, sum_tx, name, flags
+    printf "{\"raw_start\":%.0f,\"raw_end\":%.0f,\"raw_points\":%d%s,\"date\":\"%s\",\"mac\":\"%s\",\"rx\":%s,\"tx\":%s,\"name\":\"%s\"%s}\n", \
+        raw_start, raw_end, raw_points, (unknown_start ? ",\"counter_unverified\":true" : ""), dates[period], mac, sum_rx, sum_tx, name, flags
 }
 {
-    if (NF!=5 || $1<mac || ($1==mac && $2+0<ts)) exit 1
+    if (NF!=9 || $1<mac || ($1==mac && $2+0<ts)) exit 1
     if ($1!=mac) {
         if (pending) { point(); publish() }
         mac=$1
-        seen=have_prev=sampled=partial=prev_bad=pending=ts=0
-        period=1
+        seen=have_prev=sampled=partial=prev_bad=pending=ts=extend=unknown_start=prev_ts=through=0
+        period=upcoming=1
+        reserved=0
         sum_rx=sum_tx="0"
     }
     if ($2=="0") {
         if (pending || committed[$3]==mac) exit 1
+        if ($3=="+") {
+            reserved_day[++reserved]=$4
+            reserved_start[reserved]=$5+0
+            reserved_end[reserved]=$6+0
+            next
+        }
+        if ($3=="-") { through=$4+0; next }
         committed[$3]=mac
+        old_info[$3]=$6
+        old_rx[$3]=$4
+        old_tx[$3]=$5
+        old_end[$3]=split($6,meta,":")==7 ? meta[3]+0 : 0
         next
     }
     if (pending && $2+0==ts) {
         # 加前缀强制精确字符串比较，避免 2^53 以上的相邻值被视作同一计数。
-        if (("x" $3)!=("x" rx) || ("x" $4)!=("x" tx)) conflict=1
+        if (("x" $3)!=("x" rx) || ("x" $4)!=("x" tx) || $6!=source || $8!=family || $9!=carry) conflict=1
         if ($5) clipped=1
+        if ($7) unverified=1
         next
     }
     if (pending) point()
@@ -776,6 +939,10 @@ function publish(    name,flags) {
     rx=$3
     tx=$4
     clipped=$5+0
+    source=$6
+    unverified=$7+0
+    family=$8
+    carry=$9
     conflict=0
 }
 END {
@@ -784,6 +951,15 @@ END {
 }' <&7 > "$AGG_TMP" || { log "ERROR: 统计排序不完整或聚合失败，原件已保留"; exit 1; }
 exec 7<&-
 
+if [ -s "$WORK/extended" ]; then
+    # 每条续算结果只替换对应的旧行，其他设备及无新增量的日期保留原文。
+    LC_ALL=C awk '
+        NR==FNR { if ($1 in skip) exit 1; skip[$1]=1; left++; next }
+        FNR in skip { left--; next }
+        { print }
+        END { if (left) exit 1 }' "$WORK/extended" "$WORK/daily" > "$WORK/retained" &&
+        mv -f "$WORK/retained" "$WORK/daily" || exit 1
+fi
 agg_count=$(wc -l < "$AGG_TMP" 2>/dev/null | tr -d ' ')
 log "aggregated $agg_count device-days for $TARGET_DATE"
 
@@ -795,15 +971,42 @@ if [ -f "$DAILY_FILE" ] || [ -s "$AGG_TMP" ]; then
     replace=""
     if [ -z "$AUTO_END" ]; then
         [ ! -f "$DAILY_FILE" ] || set -- "$DAILY_FILE" "$AGG_TMP"
-        [ ! -s "$AGG_TMP" ] || replace=$TARGET_DATE
+        replace=$TARGET_DATE
     fi
-    LC_ALL=C awk -v cutoff="$CUTOFF_DATE" -v target="$replace" -v fresh="$AGG_TMP" "$_stats_rows"'
+    # 手动重算必须覆盖旧日表的设备、首个差分基线和原始采样区间。
+    # 旧版无覆盖记录，保留期外的结果或不能说明原有用量的重算都不能替换。
+    LC_ALL=C awk -v cutoff="$CUTOFF_DATE" -v target="$replace" -v fresh="$AGG_TMP" \
+        -v earliest="$CUTOFF" -v ds="$DATE_START" "$_stats_rows"'
+        function less(a,b) { return length(a)!=length(b) ? length(a)<length(b) : ("x" a)<("x" b) }
         length($0)>=65536 { exit 1 }
         !/^[ \t\r]*$/ {
             if (!read_row(1)) exit 1
-            if (day >= cutoff && (day != target || FILENAME == fresh)) print
-        }' "$@" >> "$WORK/daily" && _stats_file "$WORK/daily" "$_stats_daily_limit" || {
-        log "ERROR: 请检查 stats_daily.jsonl 的 16 MiB 文件上限、64 KiB 行上限和 data 可用空间，原件已保留"
+            if (day==target && FILENAME!=fresh) {
+                if (mac in old_rx) exit 1
+                old_rx[mac]=rx
+                old_tx[mac]=tx
+                complete[mac]=(fld["partial"]!="true" && fld["sampled"]!="false")
+                if ("raw_points" in fld || "raw_start" in fld || "raw_end" in fld) {
+                    if (!row_uint(fld["raw_points"]) || !row_uint(fld["raw_start"]) || !row_uint(fld["raw_end"])) exit 1
+                    points[mac]=fld["raw_points"]+0
+                    first[mac]=fld["raw_start"]+0
+                    last[mac]=fld["raw_end"]+0
+                }
+                remaining++
+                next
+            }
+            if (day==target && mac in old_rx) {
+                if (mac in points) {
+                    if (fld["raw_points"]+0<points[mac] || fld["raw_start"]+0>first[mac] || fld["raw_end"]+0<last[mac]) exit 1
+                } else if (earliest+0>ds+0 || less(rx,old_rx[mac]) || less(tx,old_tx[mac])) exit 1
+                if (complete[mac] && (fld["partial"]=="true" || fld["sampled"]=="false")) exit 1
+                delete old_rx[mac]
+                remaining--
+            }
+            if (day >= cutoff) print
+        }
+        END { if (remaining) exit 1 }' "$@" >> "$WORK/daily" && _stats_file "$WORK/daily" "$_stats_daily_limit" || {
+        log "ERROR: 请检查原始样本覆盖、日表 16 MiB 上限、64 KiB 行上限和 data 可用空间，原件已保留"
         exit 1
     }
     publish_daily=1
@@ -840,7 +1043,7 @@ _stats_archive_owned() {
 
 _stats_archive() {
     local base="$HNC_DIR/data/.hnc-stats-logs" today uid item size total=0 day ident help
-    today=$(date +%Y%m%d) && uid=$(id -u) || return 1
+    _stats_rollup_clock_ok && today=$(_stats_date_key "$NOW_TS") && uid=$(id -u) || return 1
     case "$today" in [0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]) ;; *) return 1 ;; esac
     [ ! -L "$HNC_DIR/logs" ] && [ ! -L "$HNC_DIR/data" ] && [ ! -L "$base" ] &&
         { [ -d "$base" ] || mkdir "$base"; } &&

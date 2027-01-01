@@ -464,3 +464,36 @@ else
     test_fail "未区分禁用、待安装或未就绪"
 fi
 mock_teardown
+
+test_start "卸载两次恢复失败保留 IPC，故障解除后同一端点完成清理和备份"
+control_env
+cp "$HNC_REPO_ROOT/bin/hnc_offload_guard.sh" "$HNC_DIR/bin/"
+printf '#!%s\nexit 0\n' "$HNC_TEST_SH" > "$MOCK_BIN_DIR/sleep"
+chmod +x "$MOCK_BIN_DIR/sleep"
+printf '#!%s\n' "$HNC_TEST_SH" > "$HNC_DIR/bin/hnc_ipc"
+cat >> "$HNC_DIR/bin/hnc_ipc" <<'EOF_IPC'
+[ "$1" = OFFLOAD_RESTORE_GLOBAL ] || exit 1
+echo restore >> "$HNC_DIR/ipc.log"
+[ -f "$HNC_DIR/run/hotspotd.sock" ] || exit 1
+if [ -e "$HNC_DIR/fail" ]; then echo ERR:EPERM; else echo OK:OK; fi
+EOF_IPC
+chmod +x "$HNC_DIR/bin/hnc_ipc"
+touch "$HNC_DIR/fail" "$HNC_DIR/run/offload_guard.ipc" "$HNC_DIR/run/hotspotd.sock"
+echo '1 0 0:1 / / rw - ext4 /dev/fake rw' > "$HNC_DIR/mountinfo"
+sed 's|/proc/self/mountinfo|"$HNC_DIR/mountinfo"|g;s|/proc/mounts|"$HNC_DIR/mountinfo"|g' \
+    "$HNC_REPO_ROOT/uninstall.sh" > "$HNC_DIR/uninstall.sh"
+ipc_uninstall() {
+    HNC_BACKUP_DIR="$HNC_DIR/backup" HNC_TEST_MODE=1 sh "$HNC_DIR/uninstall.sh" > "$HNC_DIR/result" 2>&1
+}
+if ! ipc_uninstall && [ "$(wc -l < "$HNC_DIR/ipc.log")" -eq 2 ] &&
+    [ -f "$HNC_DIR/run/hotspotd.sock" ] && [ -f "$HNC_DIR/run/offload_guard.ipc" ] &&
+    [ -f "$HNC_DIR/data/hnc.paused" ] && [ ! -e "$HNC_DIR/backup/rules.json.last" ] &&
+    rm "$HNC_DIR/fail" && ipc_uninstall && [ "$(wc -l < "$HNC_DIR/ipc.log")" -eq 3 ] &&
+    [ ! -e "$HNC_DIR/run/hotspotd.sock" ] && [ ! -e "$HNC_DIR/run/offload_guard.ipc" ] &&
+    [ ! -e "$HNC_DIR/data/hnc.paused" ] && cmp -s "$HNC_DIR/data/rules.json" "$HNC_DIR/backup/rules.json.last"; then
+    test_pass
+else
+    cat "$HNC_DIR/result" "$HNC_DIR/logs/uninstall.log" "$HNC_DIR/logs/service.log" 2>/dev/null
+    test_fail "IPC 未能原地重试或未完成卸载备份"
+fi
+mock_teardown

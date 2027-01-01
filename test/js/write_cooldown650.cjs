@@ -52,7 +52,7 @@ async function browserCheck(browser) {
     await page.goto(origin+'/');
     await page.waitForFunction(() => S.booted && S.connected && !booting);
     // 横幅的失败处理只给通用文案。仍需显示冷却提示，原操作保持可见。
-    await page.evaluate(() => showRollbackBanner({rolled:true,from_name:'6.5.0',to_name:'6.3.0-rc.4'}));
+    await page.evaluate(() => showRollbackBanner({record_id:'first',rolled:true,from_name:'6.5.0',to_name:'6.3.0-rc.4'}));
     const button = page.locator('#rollback-banner button').last();
     await button.click();
     await page.waitForFunction(() => $('#toast.show') && $('#toast-t').textContent.includes('17 秒后手动重试'));
@@ -77,7 +77,7 @@ async function browserCheck(browser) {
     assert.deepEqual(await action(),[429,'busy','busy · 正在试发，请等待回执']);
     await page.clock.fastForward(65000);
     assert.deepEqual(writes,['/api/rollback_ack','/api/action','/api/action','/api/action']);
-    reply = {status:200,json:{acknowledged:true}};
+    reply = {status:200,json:{acknowledged:true,record_id:'first'}};
     await button.click();
     await button.waitFor({state:'detached'});
     assert.equal(writes.length,5);

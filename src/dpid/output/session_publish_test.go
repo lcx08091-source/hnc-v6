@@ -13,7 +13,7 @@ import (
 	"time"
 )
 
-// 先在本测试目录下不存在的子目录探测临时名，再独占后面几个写入槽。
+// 仅在本测试目录下探测进程内序号。一次刷新含三份快照，每份独占创建最多尝试两次。
 // 这样只拒绝指定目标的新写入，原文件保持普通、可读、可撤销。
 func blockSnapshotWrite(t *testing.T, path string) {
 	t.Helper()
@@ -26,7 +26,7 @@ func blockSnapshotWrite(t *testing.T, path string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for i := uint64(1); i <= 3; i++ {
+	for i := uint64(1); i <= 3*2; i++ {
 		tmp := fmt.Sprintf("%s.tmp.%d.%d", path, os.Getpid(), seq+i)
 		if err := os.WriteFile(tmp, []byte("reserved"), 0600); err != nil {
 			t.Fatal(err)

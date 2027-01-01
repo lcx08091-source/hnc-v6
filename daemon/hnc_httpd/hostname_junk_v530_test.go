@@ -34,7 +34,7 @@ func TestAPIDevicesDropsJunkHostname(t *testing.T) {
  "aa:00:00:00:00:05":{"ip":"192.168.43.15","hostname":"Mi-10","hostname_src":"dhcp","last_seen":`+ls()+`},
  "aa:00:00:00:00:06":{"ip":"192.168.43.16","last_seen":`+ls()+`}
 }`)
-	writeFileT(t, filepath.Join(dir, "data", "device_names.json"), `{"aa:00:00:00:00:04":"unknown"}`)
+	writeFileT(t, filepath.Join(dir, "data", "device_names.json"), `{"aa:00:00:00:00:03":"null","aa:00:00:00:00:04":"unknown"}`)
 	writeFileT(t, filepath.Join(dir, "data", "rules.json"), `{"devices":{"aa:00:00:00:00:04":{"down_mbps":1}}}`)
 	writeFileT(t, filepath.Join(dir, "run", "dpi_devid.json"), `{"devices":{
  "aa:00:00:00:00:02":{"hostname":"Pixel-7","hostname_src":"mdns","os":"android"},

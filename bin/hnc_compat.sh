@@ -51,6 +51,7 @@ HNC_DIR=${HNC_DIR:-/data/local/hnc}
 _HC_RUN="$HNC_DIR/run"
 _HC_ADB=${HNC_ADB_DIR:-/data/adb}
 _HC_APPDATA=${HNC_APP_DATA_DIR:-/data/data}
+_HC_APPDATA_DE="${_HC_APPDATA%/*}/user_de/0"
 HNC_WEBUI_PORT=${HNC_WEBUI_PORT:-8444}
 
 _hc_getprop() { getprop "$1" 2>/dev/null | tr -d '\r'; }
@@ -76,35 +77,38 @@ hnc_root_detect() {
     HNC_ROOT=$HNC_ROOT_FAMILY
     HNC_ROOT_CONF=""; HNC_ROOT_EVIDENCE=""; HNC_ROOT_LABEL=""
     if [ "$HNC_ROOT_FAMILY" = kernelsu ]; then
-        # v5.20.1: KernelSU 分支识别(best-effort, 按证据强弱):
-        #   强: ksud -V 含 "suki" / SukiSU-Ultra 管理器数据目录 com.sukisu.ultra
-        #   中: ksud --help 有 kpm 子命令 / /data/adb/kpm(KPM 内核补丁模块是 SukiSU 独有于 KSU 系)
-        #   弱: SuSFS(SukiSU 常见但官方 KSU / KSU-Next 也能装)、ksud 主版本 ≥3(官方/Next 仍是 1.x–2.x)
-        #   只有弱证据 → root=kernelsu, root_hint=maybe_sukisu, 显示 "KernelSU 系(可能为 SukiSU)"。
-        #   真机 RMX5010: `ksud -V` = "KernelSU ksud 4.2.0-rc1 (uapi: 2)"(不含 suki)。
-        local kv="" kh="" b strong=0 medium=0 weak=0 maj
+        # 优先使用当前 ksud 的明确分支名。换过管理器后目录可能同时存在。
+        local kv="" kh="" b strong=0 medium=0 weak=0 maj suki_ver=0 next_ver=0 next_app=0 suki_hint=0
         for b in "$_HC_ADB/ksud" "$_HC_ADB/ksu/bin/ksud"; do
             [ -x "$b" ] || continue
             kv=$("$b" -V 2>/dev/null | head -n1)
             kh=$("$b" --help 2>/dev/null | head -n 80)
             break
         done
-        [ -z "$HNC_ROOT_VER" ] && HNC_ROOT_VER="$kv"
+        [ -z "$kv" ] || HNC_ROOT_VER="$kv"
         _hc_ev() { HNC_ROOT_EVIDENCE="$HNC_ROOT_EVIDENCE $1"; }
-        if printf '%s %s' "$kv" "$HNC_ROOT_VER" | grep -qi suki; then strong=1; _hc_ev ksud_version_sukisu; fi
-        if [ -d "$_HC_APPDATA/com.sukisu.ultra" ]; then strong=1; _hc_ev manager_com.sukisu.ultra; fi
+        if printf '%s' "$HNC_ROOT_VER" | grep -qi suki; then suki_ver=1; _hc_ev ksud_version_sukisu; fi
+        if printf '%s' "$HNC_ROOT_VER" | grep -qi next; then next_ver=1; _hc_ev ksud_version_next; fi
+        if [ -d "$_HC_APPDATA/com.rifsxd.ksunext" ] || [ -d "$_HC_APPDATA_DE/com.rifsxd.ksunext" ]; then next_app=1; _hc_ev manager_com.rifsxd.ksunext; fi
+        if [ -d "$_HC_APPDATA/com.sukisu.ultra" ] || [ -d "$_HC_APPDATA_DE/com.sukisu.ultra" ]; then strong=1; _hc_ev manager_com.sukisu.ultra; fi
         if printf '%s\n' "$kh" | grep -qiE '^[[:space:]]+kpm([[:space:]]|$)'; then medium=1; _hc_ev ksud_kpm_cmd; fi
         if [ -d "$_HC_ADB/kpm" ]; then medium=1; _hc_ev adb_kpm_dir; fi
         if [ -e "$_HC_ADB/ksu/bin/ksu_susfs" ] || [ -d "$_HC_ADB/modules/susfs4ksu" ] || [ -e "$_HC_ADB/ksu/susfs4ksu" ]; then
             weak=1; _hc_ev susfs
         fi
-        maj=$(printf '%s %s' "$kv" "$HNC_ROOT_VER" | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' | head -n1 | cut -d. -f1)
+        maj=$(printf '%s' "$HNC_ROOT_VER" | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' | head -n1 | cut -d. -f1)
         case "$maj" in ''|*[!0-9]*) ;; *) [ "$maj" -ge 3 ] && { weak=1; _hc_ev ksud_major_ge3; } ;; esac
-        if [ "$strong" = 1 ] || [ "$medium" = 1 ]; then
-            HNC_ROOT=sukisu; HNC_ROOT_LABEL=SukiSU
-            [ "$strong" = 1 ] && HNC_ROOT_CONF=high || HNC_ROOT_CONF=medium
-        elif [ -d "$_HC_APPDATA/com.rifsxd.ksunext" ] || printf '%s %s' "$kv" "$HNC_ROOT_VER" | grep -qi next; then
+        if [ "$strong" = 1 ] || [ "$medium" = 1 ]; then suki_hint=1; fi
+        if { [ "$next_ver" = 1 ] && [ "$suki_ver" = 1 ]; } ||
+           { [ "$next_ver" = 0 ] && [ "$suki_ver" = 0 ] && [ "$next_app" = 1 ] && [ "$suki_hint" = 1 ]; }; then
+            HNC_ROOT_CONF=low; HNC_ROOT_LABEL="KernelSU 系(分支线索冲突)"; _hc_ev variant_conflict
+        elif [ "$next_ver" = 1 ] || { [ "$next_app" = 1 ] && [ "$suki_ver" = 0 ]; }; then
             HNC_ROOT=ksu_next; HNC_ROOT_LABEL=KernelSU-Next; HNC_ROOT_CONF=high
+            if [ "$suki_hint" = 1 ]; then HNC_ROOT_CONF=medium; _hc_ev variant_conflict; fi
+        elif [ "$suki_ver" = 1 ] || [ "$suki_hint" = 1 ]; then
+            HNC_ROOT=sukisu; HNC_ROOT_LABEL=SukiSU; HNC_ROOT_CONF=high
+            if [ "$next_app" = 1 ]; then HNC_ROOT_CONF=medium; _hc_ev variant_conflict
+            elif [ "$suki_ver" = 0 ] && [ "$strong" = 0 ]; then HNC_ROOT_CONF=medium; fi
         elif [ "$weak" = 1 ]; then
             HNC_ROOT_CONF=low; HNC_ROOT_LABEL="KernelSU 系(可能为 SukiSU)"
         else
@@ -150,6 +154,23 @@ hnc_busybox() {
 # hnc_resolve_bin <cmd>: PATH → 常见目录 → /data/local/hnc/bin → busybox applet
 hnc_resolve_bin() {
     local n="$1" d bb p
+    # BusyBox 的 ash 和 timeout 可能优先执行同名的 runsv 管理命令。
+    # 自检和热点启停都只认 PATH 中的独立 svc，传绝对路径绕开内建命令。
+    if [ "$n" = svc ]; then
+        p="${PATH:-}:"
+        while [ -n "$p" ]; do
+            d=${p%%:*}
+            p=${p#*:}
+            case "$d" in /*) ;; *) continue ;; esac
+            [ -f "$d/svc" ] && [ -x "$d/svc" ] || continue
+            if [ -L "$d/svc" ]; then
+                case "$(readlink -f "$d/svc" 2>/dev/null)" in ''|*/busybox|*/.hnc_mc) continue ;; esac
+            fi
+            printf '%s\n' "$d/svc"
+            return 0
+        done
+        return 1
+    fi
     p=$(command -v "$n" 2>/dev/null) && [ -n "$p" ] && { echo "$p"; return 0; }
     for d in /system/bin /system/xbin /vendor/bin /apex/com.android.runtime/bin /apex/com.android.tethering/bin \
              "$HNC_DIR/bin"; do
@@ -233,7 +254,7 @@ hnc_write_root_env() {
 $(hnc_path_audit)
 EOF
     mkdir -p "$_HC_RUN" 2>/dev/null
-    local hint=""; [ "$HNC_ROOT" = kernelsu ] && [ "$HNC_ROOT_CONF" = low ] && hint=maybe_sukisu
+    local hint=""; [ "$HNC_ROOT_LABEL" = "KernelSU 系(可能为 SukiSU)" ] && hint=maybe_sukisu
     printf '{"schema":1,"ts":%s,"root":"%s","root_family":"%s","root_version":"%s","root_label":"%s","root_confidence":"%s","root_hint":"%s","root_evidence":%s,"busybox":"%s","module_webui":%s,"webui_url":"%s","sdk":%s,"release":"%s","soc":"%s","kernel":"%s","path_missing":%s,"path_dynamic_only":%s}\n' \
         "$(date +%s 2>/dev/null || echo 0)" "$HNC_ROOT" "$HNC_ROOT_FAMILY" "$HNC_ROOT_VER" "$HNC_ROOT_LABEL" "$HNC_ROOT_CONF" "$hint" "$(_hc_jlist "$HNC_ROOT_EVIDENCE")" "$bb" "$webui" "$url" \
         "$sdk" "$rel" "$soc" "$kern" "$(_hc_jlist "$missing")" "$(_hc_jlist "$dynmiss")" \
@@ -300,7 +321,13 @@ hnc_hotspot_current() {
     }
 }
 _hc_radio() {
+    local svc_path
     hnc_hotspot_current || return 75
+    if [ "$1" = svc ]; then
+        svc_path=$(hnc_resolve_bin svc) || return 127
+        shift
+        set -- "$svc_path" "$@"
+    fi
     if command -v timeout >/dev/null 2>&1; then timeout -k 1 4 "$@"
     else command "$@"; fi
 }
@@ -319,9 +346,10 @@ $(_hc_radio cmd wifi -h 2>&1)" ;; esac
         # "start-softap <ssid> (open|wpa2|wpa3|...) <passphrase>" → 支持的加密类型
         HNC_SOFTAP_SECS=$(printf '%s\n' "$help" | grep 'start-softap <' | head -n1 | sed -n 's/.*(\([a-z0-9_|]*\)).*/\1/p' | tr '|' ' ')
     fi
-    tl=$(_hc_radio cmd -l 2>/dev/null)
-    if printf '%s\n' "$tl" | grep -qx tethering; then
-        case "$(_hc_radio cmd tethering help 2>&1)" in
+    if tl=$(_hc_radio cmd -l 2>/dev/null) &&
+        printf '%s\n' "$tl" | grep -qE '^[[:space:]]*tethering[[:space:]]*$' &&
+        tl=$(_hc_radio cmd tethering help 2>&1); then
+        case "$tl" in
             *"No shell command implementation"*|*"Unknown command"*|*"Can't find service"*) ;;
             *[Tt]ether*) _HC_P_TETHER=true ;;
         esac
@@ -366,6 +394,22 @@ hnc_softap_record() {
     _hc_softap_write "$1" "$ok" "$(date +%s 2>/dev/null || echo 0)" "$3"
 }
 
+# 超时和信号中断都可能发生在系统已经受理之后。仅在明确拒绝且
+# 已核实没有热点时，才允许切换安全类型或再次发出开启请求。
+_hc_start_result() {
+    local code=$1 reply=$2
+    case "$code" in 75|124|125) return 75 ;; esac
+    [ "$code" -lt 128 ] || return 75
+    if printf '%s\n' "$reply" | grep -qiE 'error|fail|invalid|denied|unknown|not[[:space:]]|false|usage|no shell|unsuccess'; then
+        if command -v detect_ap_iface >/dev/null 2>&1; then
+            detect_ap_iface "" >/dev/null
+            [ "$?" = 1 ] || return 75
+        fi
+        return 1
+    fi
+    [ "$code" = 0 ] || return 75
+}
+
 # hnc_softap_try <method> <ssid> <pass>: 返回命令是否受理，不代表热点或共享已就绪。
 # 不输出原始响应：部分 ROM 会回显整个命令及密码。
 hnc_softap_try() {
@@ -381,9 +425,8 @@ hnc_softap_try() {
                 else
                     r=$(_hc_radio cmd wifi start-softap "$ssid" "$sec" "$pass" 2>&1)
                 fi
-                rc=$?
-                [ "$rc" = 0 ] || continue
-                printf '%s\n' "$r" | grep -qiE 'failed|error|invalid|denied|not[[:space:]]|false|unknown|unsuccess|usage:' && continue
+                _hc_start_result "$?" "$r"
+                case "$?" in 1) continue ;; 75) return 75 ;; esac
                 if printf '%s\n' "$r" | grep -qiE '(^|[[:space:]])(started|success(fully)?)([[:space:].!]|$)'; then
                     HNC_SOFTAP_SEC_USED="$sec"
                     return 0
@@ -396,9 +439,7 @@ hnc_softap_try() {
         svc_hotspot) r=$(_hc_radio svc wifi hotspot enable 2>&1); rc=$? ;;
         *) return 1 ;;
     esac
-    [ "$rc" = 0 ] || return 1
-    printf '%s\n' "$r" | grep -qiE 'error|fail|invalid|denied|unknown|not[[:space:]]|false|usage|no shell' && return 1
-    return 0
+    _hc_start_result "$rc" "$r"
 }
 
 if [ "${HNC_COMPAT_LIB:-0}" != 1 ]; then

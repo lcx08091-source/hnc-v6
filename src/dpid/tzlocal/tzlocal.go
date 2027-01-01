@@ -67,21 +67,8 @@ func resolve(goos string, prop func(string) string, readFile func(string) ([]byt
 	if name == "" && prop != nil {
 		name = strings.TrimSpace(prop(timezonePropKey))
 	}
-	if name != "" {
-		if l, err := time.LoadLocation(name); err == nil {
-			return l
-		}
-		for _, p := range tzdataPaths {
-			b, err := readFile(p)
-			if err != nil {
-				continue
-			}
-			if tzif, err := extractTZif(b, name); err == nil {
-				if l, err := time.LoadLocationFromTZData(name, tzif); err == nil {
-					return l
-				}
-			}
-		}
+	if l, err := loadNamed(name, readFile); err == nil {
+		return l
 	}
 	if offset != nil {
 		if off, ok := offset(); ok {
@@ -92,6 +79,34 @@ func resolve(goos string, prop func(string) string, readFile func(string) ([]byt
 		}
 	}
 	return time.Local
+}
+
+// LoadNamed 读取已保存的计费时区。即使当前设备切换了时区，仍需用原来的
+// 夏令时规则解释账单，不能把当前设备偏移当作旧时区的规则。
+func LoadNamed(name string) (*time.Location, error) {
+	return loadNamed(name, os.ReadFile)
+}
+
+func loadNamed(name string, readFile func(string) ([]byte, error)) (*time.Location, error) {
+	if !isValidTimezoneName(name) || name == "Local" {
+		return nil, errors.New("无效的时区名")
+	}
+	loc, loadErr := time.LoadLocation(name)
+	if loadErr == nil || readFile == nil {
+		return loc, loadErr
+	}
+	for _, p := range tzdataPaths {
+		b, err := readFile(p)
+		if err != nil {
+			continue
+		}
+		if tzif, err := extractTZif(b, name); err == nil {
+			if l, err := time.LoadLocationFromTZData(name, tzif); err == nil {
+				return l, nil
+			}
+		}
+	}
+	return nil, loadErr
 }
 
 // readTimezoneFromFiles 优先纯 Go 读取 /data/property/persistent_properties 与

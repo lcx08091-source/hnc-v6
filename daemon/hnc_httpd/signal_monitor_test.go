@@ -1123,3 +1123,41 @@ func TestSignalHistoryAcrossReadFailure(t *testing.T) {
 		})
 	}
 }
+
+func TestSignalInterferenceWeightsAndFreshSnapshot(t *testing.T) {
+	st := hostSignalStatus{Available: true, Mode: "cellular", SINRdB: 6, RSRQdB: -15, JitterdB: 11}
+	computeInterference4D(&st, autorateStatus{Enabled: true, DeltaRTTMs: 20})
+	previous := st.InterferenceSources
+	if len(previous) != 4 || st.InterferencePct != 65 || st.InterferenceLevel != "moderate" {
+		t.Fatalf("四项分值按峰值加权后应为 65%%，得到 %+v", st)
+	}
+
+	// 第二次刷新时探测已开但未收到 RTT，应排除排队项并保留上一份快照。
+	computeInterference4D(&st, autorateStatus{Enabled: true})
+	if len(st.InterferenceSources) != 4 || st.InterferencePct != 61 || st.InterferenceSources[3].ReasonCode != "metric_unavailable" {
+		t.Fatalf("待采样不参与加权，得到 %+v", st)
+	}
+	for i, id := range []string{"co_channel", "cell_load", "multipath_fading", "bufferbloat"} {
+		src := previous[i]
+		if src.ID != id || !src.Available || src.Pct != [4]int{45, 46, 52, 52}[i] {
+			t.Errorf("上一次的 %s 读数有误，得到 %+v", id, src)
+		}
+	}
+}
+
+func TestSignalWifiSingleLinkFallback(t *testing.T) {
+	raw := "RSSI=-60 Link speed=240Mbps channelWidth=3 AP MLD Address=42:11:22:33:44:55 " +
+		"Affiliated links: [{state=ACTIVE band=5GHz channel=36 rssi=-127}, {state=IDLE band=6GHz rssi=-50}]"
+	st := sampleWifiSTASignal("", "ap0", 123, func() (string, error) { return raw, nil }, func() (string, error) {
+		return "ap0: 00 50. -42. -80.\nwlan1: 00 50. 188. 196.", nil
+	})
+	if !st.Available || st.UpstreamIface != "wlan1" || st.WifiRSSIdBm != -60 || st.WifiNoiseDbm != -60 || !st.HasSINR || st.SINRdB != 0 {
+		t.Fatalf("无线驱动只补齐底噪和接口，应保留命令的 RSSI 和真实 0 dB，得到 %+v", st)
+	}
+	if st.DisplayRAT != "Wi-Fi 7" || st.WifiLinkMbps != 240 || st.TotalBWMHz != 160 || st.BWMHz != 160 || len(st.Carriers) != 1 {
+		t.Fatalf("唯一活跃链路应继承顶层速率和带宽，得到 %+v", st)
+	}
+	if c := st.Carriers[0]; !c.IsPrimary || c.NetType != "MLO" || c.BWMHz != 0 || c.LinkMbps != 0 || c.RSSIdBm != -60 {
+		t.Fatalf("链路明细只继承 RSSI，得到 %+v", c)
+	}
+}

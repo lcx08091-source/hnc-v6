@@ -145,3 +145,86 @@ func TestRadioExternalReviewSurvivesWake(t *testing.T) {
 		}
 	})
 }
+
+func TestRadioExternalRequiresStableDataRole(t *testing.T) {
+	for _, mode := range []string{"missing-at-offer", "missing-at-finish", "missing-active-only", "changed-in-pair", "changed-since-offer", "dds-lost", "dds-conflict", "stable", "stable-no-dds"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				r := receiptRig(t)
+				if strings.HasPrefix(mode, "missing") || mode == "stable-no-dds" || mode == "changed-since-offer" {
+					r.stock.DDS, r.now.DDS = 0, 0
+				}
+				s, trial := guidedTrial(t, r, "nr_channel")
+				h, c := http.HandlerFunc(s.apiRadioLock), s.radioTrial
+				r.dropAck = true
+				lockPost(t, h, lockAction(trial, "restore"), 409)
+				r.dropAck = false
+				if mode == "missing-at-offer" {
+					r.phone.role = "0 0"
+				}
+				for i := 0; i <= modemRecheckLimit; i++ {
+					delay := c.monitorLock()
+					if delay == 0 {
+						break
+					}
+					time.Sleep(delay)
+				}
+				status := lockPost(t, h, `{"op":"state"}`, 200)
+				if status.State != "recovering" || !c.ownsRecord() || len(r.writes) != 2 {
+					t.Fatal(status, r.writes)
+				}
+				review := func(ticket string) string { return lockAction(radioLockStatus{Token: ticket}, "finish_external") }
+				switch mode {
+				case "missing-at-offer":
+					if status.ExternalReview != "" || !status.CanRecheckExternal {
+						t.Fatal("证据缺失时不应签发确认凭据", status)
+					}
+					status = lockPost(t, h, lockAction(status, "recheck_external"), 409)
+				case "missing-at-finish":
+					r.phone.role = "0 0"
+				case "missing-active-only":
+					r.phone.role = "0 1"
+				case "changed-in-pair":
+					n := 0
+					c.bridge = func(ctx context.Context, op string) string {
+						if op == "MAP" {
+							n++
+							if n == 2 {
+								r.phone.role = "1 1"
+								r.phone.links = [2]string{"UP", "DOWN"}
+							}
+						}
+						return r.bridge(ctx, op)
+					}
+				case "changed-since-offer":
+					r.phone.role = "2 2"
+				case "dds-lost":
+					r.now.DDS = 0
+				case "dds-conflict":
+					r.phone.role = "2 2"
+				}
+				if !strings.HasPrefix(mode, "stable") {
+					if mode != "missing-at-offer" {
+						if status.ExternalReview == "" {
+							t.Fatal("缺少确认凭据")
+						}
+						status = lockPost(t, h, review(status.ExternalReview), 409)
+					}
+					if status.State != "recovering" || status.ExternalReview != "" || !status.CanRecheckExternal || !c.ownsRecord() {
+						t.Fatal("未保留待恢复记录", status)
+					}
+					r.now.DDS = r.stock.DDS
+					r.phone.role = "2 1"
+					r.phone.links = [2]string{"DOWN", "UP"}
+					c.bridge = r.bridge
+					status = lockPost(t, h, lockAction(status, "recheck_external"), 200)
+				}
+				before := r.probes
+				end := lockPost(t, h, review(status.ExternalReview), 200)
+				if end.State != "ended_external" || r.probes-before != 2 || c.trial != nil || len(r.writes) != 2 || len(r.phone.writes) != 0 {
+					t.Fatal(end, r.writes)
+				}
+			})
+		})
+	}
+}

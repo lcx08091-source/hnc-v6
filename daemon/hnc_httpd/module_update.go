@@ -143,9 +143,15 @@ func (s *server) apiModuleUpdate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cur, _ := strconv.Atoi(s.serverVersionCode())
+	rb := s.rollbackStatus()
+	release, download := hncReleases+"tag/"+m.Version, m.packageURL(runtime.GOARCH)
+	// 已读只影响横幅。固定期间即使重复安装同一失败码，启动脚本也不会解除固定。
+	if rb != nil && rb.Pinned && rb.To == strconv.Itoa(cur) && rb.From == strconv.Itoa(m.Code) {
+		release, download = "", ""
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"channel": channel, "current": s.serverVersion(), "current_code": cur,
-		"version": m.Version, "version_code": m.Code, "release_url": hncReleases + "tag/" + m.Version,
-		"download_url": m.packageURL(runtime.GOARCH), "preview": m.Code%10000 >= 9101,
+		"version": m.Version, "version_code": m.Code, "release_url": release, "rollback": rb,
+		"download_url": download, "preview": m.Code%10000 >= 9101,
 	})
 }

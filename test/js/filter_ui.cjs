@@ -27,7 +27,7 @@ async function check(page,html) {
         if(mode==='rejected') throw HttpError('写入拒绝',400,{ok:false,status:'failed',steps:{config:'failed'}});
         const response=await fake(...arguments);
         if(mode==='partial') throw HttpError('部署失败',500,{ok:false,status:'partial',steps:{config:'verified',firewall:'partial'}});
-        if(mode==='pending') return {ok:true,status:'pending_sync',steps:{config:'verified',firewall:'pending'}};
+        if(mode==='pending') return {...response,ok:true,status:'pending_sync',steps:{config:'verified',firewall:'pending'}};
         if(mode==='drop') throw HttpError('断开',0);
         return response;
       }
@@ -92,7 +92,8 @@ async function check(page,html) {
   await action('pending',page.locator('#ca-ip'),/防火墙待同步/,'warn','conn_block_add');
   await page.locator('#cn-body').getByText(/防火墙待同步/).waitFor();
   assert.match(await page.locator('#cn-body').innerText(),/防火墙待同步/);
-  await action('verified',page.locator('#undo-btn'),/规则已核验/,'ok','conn_block_del');
+  const removed = await action('verified',page.locator('#undo-btn'),/规则已核验/,'ok','conn_block_del');
+  assert(removed.undo_token && !removed.label,'连接撤销需要回传变更凭据');
   await page.evaluate(async key=>{
     stopConnTimer();scenario='unavailable';
     const r=await loadConns(targetMac);

@@ -173,8 +173,25 @@ async function check(browser) {
       checkResult(exempt.includes('本次免于二阶温控，其他限速仍生效') && !/充电中|护航中/.test(exempt),'按当次豁免回执说明范围');
       checkResult(!text({stage2_exempt:true}).includes('本次免于'),'缺原始二阶状态不沿用旧豁免');
       checkResult(!text({raw_thermal_stage:2,effective_stage:2,stage2_exempt:true}).includes('本次免于'),'相互矛盾的回执不显示豁免');
+      const pending=text({enabled:false,effective_stage:0,thermo_apply_pending:true,thermo_release_pending:true});
+      checkResult(/解除.*重试/.test(pending) && !pending.includes('已关闭'),'关闭已保存而根类未解除时明确提示重试');
+      checkResult(text({thermo_suppressed:true}).includes('撤销期间'),'规则撤销期应说明暂停温控限速');
+      checkResult(!/重试|撤销期间/.test(text({})),'恢复后撤下过期的重试与暂停说明');
     });
     console.log('PASS 二阶温控豁免范围与充电、护航状态分别显示');
+    const thermal='**/api/v6/thermo';
+    await page.route(thermal,route=>{
+      const post=route.request().method()==='POST';
+      return route.fulfill({status:post?503:200,json:{ok:!post,status:'partial',config_saved:true,
+        enabled:false,thermo_apply_pending:true,thermo_release_pending:true,effective_stage:0,temp_c:48}});
+    });
+    await page.evaluate(async()=>{
+      await v6PostThermo({enabled:false},null,'已关闭');
+      checkResult(/配置已保存.*解除.*重试/.test($('#toast-t').textContent) && !V6._committed.thermo.enabled,
+        '关闭配置已保存而解除失败时，提示部分生效并保留最新配置');
+    });
+    await page.unroute(thermal);
+    console.log('PASS 温控保存与队列解除分别显示，撤销和重试状态可更新');
     await page.evaluate(()=>{
       V6.subtab='host';V6.host.mode='traffic';
       v6RefreshActiveSubviewDom();

@@ -19,6 +19,7 @@ import (
 
 func TestWebUIHotspotContract(t *testing.T) {
  dir:=t.TempDir()
+ defer os.Chmod(filepath.Join(dir,"data"),0700)
  for _,name:=range []string{"bin","etc","data","logs","run"}{
   if err:=os.Mkdir(filepath.Join(dir,name),0700);err!=nil{t.Fatal(err)}
  }
@@ -44,6 +45,13 @@ func TestWebUIHotspotContract(t *testing.T) {
   out:=map[string]any{"contract":true}
   switch in.Op{
   case "restart":mux=restart()
+  case "write-only","read-only","normal":
+   mode:=map[string]os.FileMode{"write-only":0300,"read-only":0500,"normal":0700}[in.Op]
+   data:=filepath.Join(dir,"data")
+   if e:=os.Chmod(data,mode);e!=nil{t.Fatal(e)}
+   if in.Op=="write-only"{
+    if f,e:=os.Open(data);e==nil{f.Close();out["privileged"]=true}
+   }
   case "external":
    if e:=rulesStore.Mutate(dir,func(m map[string]any)error{m["hotspot_auto"]=false;return nil});e!=nil{t.Fatal(e)}
   case "broken-marker":
@@ -165,7 +173,24 @@ async function verify(page,html,call) {
   assert.equal(await page.evaluate(()=>S.cfg.hotspot_delay_sec),22);
   console.log('PASS 在途回执不抹掉新草稿，模拟保存后断开只回读，不会再次写入');
 
+  if (!(await call('write-only')).privileged) {
+    await delay.fill('177');
+    result=await submit('hs-save',/已替换.*持久化未确认/,'warn');
+    assert.equal(result.status,'partial');
+    assert.equal(await page.evaluate(()=>S.cfg.hotspot_delay_sec),177);
+    await call('read-only');
+    await delay.fill('178');
+    result=await submit('hs-save',/未写入.*已重新读取/,'warn');
+    assert.equal(result.status,'failed');
+    assert.equal(await page.evaluate(()=>S.cfg.hotspot_delay_sec),177);
+    assert.equal(await delay.inputValue(),'178');
+    console.log('PASS 目录同步失败会展示已替换且持久性未知，发布前失败保留旧值和待提交草稿');
+  }
+  await call('normal');
   await iface.fill('-ap0');await submit('iface-save',/不合法/,'err',0);
+  for (const nic of ['rndis0','ncm0','bt-pan','bnep0','eth0']) {
+    await iface.fill(nic); await submit('iface-save',/Wi-Fi 热点接口/,'err',0);
+  }
   await iface.fill('ap_br_wlan2');result=await submit('iface-save',/已保存/);
   assert.equal(result.action,'hotspot_iface_set');assert.equal(await page.evaluate(()=>S.cfg.hotspot_iface),'ap_br_wlan2');
   await iface.fill('auto');await submit('iface-save',/已保存/);

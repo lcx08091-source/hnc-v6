@@ -1,21 +1,22 @@
 // 以 UTC 日期分文件，按采样时刻、设备 MAC 与应用 ID 记录上下行增量。
 // 默认每 15 分钟采样，停机时补记最后一段。32 天保留期覆盖完整计费月。
-// 历史文件保持原 JSONL 字段 t、mac、app、app_id、cat、tx、rx。
+// 保留旧 JSONL 字段。event_time 区分真实流事件和旧采样结束时刻，time_uncertain 表示不能计入分时账单。
 
 package output
 
 import (
-	"bufio"
-	"encoding/json"
 	"errors"
 	"log"
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"hnc.io/dpid/clockhwm"
 	"hnc.io/dpid/runfs"
 )
 
@@ -43,35 +44,101 @@ var (
 // historySample matches what we serialize to JSONL. Field tags are short to
 // keep file size small; we serialize a lot of these.
 type historySample struct {
-	Ts    int64  `json:"t"`
-	MAC   string `json:"mac"`
-	App   string `json:"app,omitempty"`
-	AppID string `json:"app_id,omitempty"`
-	Cat   string `json:"cat,omitempty"`
-	TX    uint64 `json:"tx,omitempty"`
-	RX    uint64 `json:"rx,omitempty"`
+	Ts            int64  `json:"t"`
+	MAC           string `json:"mac"`
+	App           string `json:"app,omitempty"`
+	AppID         string `json:"app_id,omitempty"`
+	Cat           string `json:"cat,omitempty"`
+	TX            uint64 `json:"tx,omitempty"`
+	RX            uint64 `json:"rx,omitempty"`
+	EventTime     bool   `json:"event_time,omitempty"`
+	TimeUncertain bool   `json:"time_uncertain,omitempty"`
 }
 
-// 计数对象的生存期就是一次归属。设备淘汰后即使 MAC 和应用 ID 相同，
-// 新对象仍从零累计。
-type historyCounters struct{ tx, rx uint64 }
+// 只在 Writer.mu 下修改。每个应用对象有自己的未采字节，DNS 和握手
+// 不推进时间。跨小时、跨 UTC 文件或驱逐设备时先收好上一段。
+type historyDelta struct {
+	at        int64
+	tx, rx    uint64
+	uncertain bool
+}
 
-// 每个样本约 88 字节（64 位），追加重试缓存不随故障时长无限增长。
-// 单个失败批次即使超过上限也整体保留，避免部分提交。
+type historyCapture struct {
+	loc       *time.Location
+	watermark int64
+	sealed    []historySample
+	gapAt     time.Time
+}
+
+func (c *historyCapture) record(mac string, app *labelStat, now int64, bytes uint64, tx bool) {
+	d := &app.history
+	if bytes > ^uint64(0)-d.tx-d.rx {
+		// 单个方向或总和将回卷时，保留两笔原始增量，交给读者检查累计上限。
+		c.seal(mac, app)
+	} else if (d.tx != 0 || d.rx != 0) && d.at != now && mac != "" {
+		_, a := time.Unix(d.at, 0).In(c.loc).Zone()
+		_, b := time.Unix(now, 0).In(c.loc).Zone()
+		// 同一小时也可能先回拨再恢复。合并前保留跨过可信下界的两段。
+		if d.at-now > clockhwm.BackTolerance || d.at/86400 != now/86400 ||
+			(d.at+int64(a))/3600 != (now+int64(b))/3600 ||
+			clockhwm.Sane(d.at, c.watermark) != clockhwm.Sane(now, c.watermark) {
+			c.seal(mac, app)
+		}
+	}
+	d.at = now
+	if tx {
+		d.tx += bytes
+	} else {
+		d.rx += bytes
+	}
+}
+
+func (c *historyCapture) seal(mac string, app *labelStat) {
+	if app == nil || app.history.tx == 0 && app.history.rx == 0 {
+		return
+	}
+	if mac = normalizeHistMAC(mac); mac == "" {
+		return
+	}
+	if len(c.sealed) >= historyRetryRows {
+		app.history.uncertain = true
+		if c.gapAt.IsZero() {
+			c.gapAt = time.Unix(app.history.at, 0).In(c.loc)
+		}
+		return
+	}
+	c.sealed = append(c.sealed, app.takeHistory(mac))
+}
+
+func (app *labelStat) takeHistory(mac string) historySample {
+	d := app.history
+	app.history = historyDelta{}
+	return historySample{Ts: d.at, MAC: mac, AppID: app.ID, App: app.Name, Cat: app.Category, TX: d.tx, RX: d.rx, EventTime: true, TimeUncertain: d.uncertain}
+}
+
+// 追加重试缓存不随故障时长无限增长。
+// 单个失败批次在内存中整体保留，磁盘按完整记录分页提交。
 const historyRetryRows = 8192
 
 type HistorySampler struct {
 	w         *Writer
+	dir       string
 	mu        sync.Mutex
 	enabled   bool
-	last      map[*labelStat]historyCounters
+	startedAt time.Time
+	loaded    bool
+	lastGood  int64
 	pending   []historySample
 	pendingAt time.Time
+	position  *historyPosition
+	saved     os.FileInfo
+	journaled int // pending 开头已由当前待补文件保存的行数
+	dirty     bool
 	gapAt     time.Time
 }
 
 func NewHistorySampler(w *Writer) *HistorySampler {
-	return &HistorySampler{w: w, enabled: true}
+	return &HistorySampler{w: w, dir: HistoryDir, enabled: true}
 }
 
 func (h *HistorySampler) SetEnabled(v bool) {
@@ -88,81 +155,157 @@ func (h *HistorySampler) Tick(now time.Time) {
 	if !h.enabled {
 		return
 	}
-	if len(h.pending) > 0 {
-		if err := h.retry(); err != nil {
-			old := h.last
-			more := h.collect(now)
-			if len(more) > 0 {
-				if h.gapAt.IsZero() && len(h.pending)+len(more) <= historyRetryRows {
-					h.pending = append(h.pending, more...)
-				} else {
-					// 超限后保留累计游标，恢复时仍能补回存活对象的总量。
-					h.last = old
-					if h.gapAt.IsZero() {
-						h.gapAt = now
-					}
-				}
+	tick := h.sampleClock(now)
+	if h.startedAt.IsZero() {
+		h.startedAt = now
+		h.w.mu.Lock()
+		h.w.history.loc = now.Location()
+		h.w.history.watermark = tick.watermark
+		h.w.mu.Unlock()
+	}
+	if !h.loaded {
+		if err := h.loadPending(now.Location()); err != nil {
+			h.warn(h.startedAt, now, err)
+			return
+		}
+		if err := h.preserveInterrupted(); err != nil {
+			// 在缺口持久化之前保留原提示，下次再试。
+			log.Printf("DPI 历史中断提示未转存：%v", err)
+			return
+		}
+		h.loaded = true
+	}
+	approximate := false
+	if len(h.pending) > 0 || h.saved != nil {
+		if err := h.retry(now); err != nil {
+			if len(h.pending) == 0 {
+				h.warn(h.pendingAt, h.pendingAt, err)
+				return
 			}
-			h.warn(h.pendingAt, err)
+			if more := h.collect(tick, true, false); len(more) > 0 {
+				h.pending = append(h.pending, more...)
+				h.dirty = true
+			}
+			h.warn(h.pendingAt, h.pendingAt, errors.Join(err, h.savePending(h.pendingSize())))
 			return
 		}
 		if !h.gapAt.IsZero() {
-			h.warn(h.gapAt, errors.New("重试缓存已满，后续增量无法精确分时"))
+			h.warn(h.gapAt, now, errors.New("重试缓存已满，后续增量无法精确分时"))
 			h.gapAt = time.Time{}
-		} else {
-			marker := filepath.Join(HistoryDir, "stats.write_err")
-			if _, err := HistoryFileInfo(marker); err == nil {
-				if err := os.Remove(marker); err != nil && !os.IsNotExist(err) {
-					log.Printf("DPI 历史恢复后移除提示失败：%v", err)
-				}
-			}
+			approximate = true
 		}
 	}
-	baseline := h.last == nil
-	samples := h.collect(now)
-	if baseline {
-		return
-	}
-	if len(samples) > 0 {
-		if err := h.append(samples, now); err != nil {
-			h.pending = samples
-			h.pendingAt = now
-			h.warn(now, err)
+	if rows := h.collect(tick, false, approximate); len(rows) > 0 {
+		if err := h.append(rows, time.Unix(rows[0].Ts, 0).In(now.Location())); err != nil {
+			if h.position == nil {
+				err = errors.Join(err, h.savePending(h.pendingSize()))
+			}
+			h.warn(h.pendingAt, h.pendingAt, err)
 		}
 	}
 	h.trimOldFiles(now)
 }
 
+func (h *HistorySampler) commitNextDay() (int, error) {
+	day := h.pendingAt.UTC().Truncate(24 * time.Hour)
+	end := day.Add(24 * time.Hour).Unix()
+	n := 1
+	for n < len(h.pending) && h.pending[n].Ts >= day.Unix() && h.pending[n].Ts < end {
+		n++
+	}
+	page := h.pendingSize()
+	if h.position != nil {
+		if h.position.Count > n {
+			return 0, os.ErrInvalid
+		}
+		n = h.position.Count
+	} else {
+		n = min(n, page)
+	}
+	return n, h.commitDay(n, page)
+}
+
 // 同一 UTC 日的连续样本合并写一次，行内保留原时间。每次成功后
 // 立即移出已提交的部分，避免后一个文件写失败导致前一天重复记账。
-func (h *HistorySampler) retry() error {
+func (h *HistorySampler) retry(recoveredAt time.Time) error {
 	for len(h.pending) > 0 {
-		day := h.pendingAt.UTC().Truncate(24 * time.Hour)
-		end := day.Add(24 * time.Hour).Unix()
-		n := 1
-		for n < len(h.pending) && h.pending[n].Ts >= day.Unix() && h.pending[n].Ts < end {
-			n++
-		}
-		if err := h.append(h.pending[:n], h.pendingAt); err != nil {
+		n, err := h.commitNextDay()
+		if err != nil {
 			return err
 		}
+		h.position = nil
+		h.dirty = true
 		clear(h.pending[:n])
 		h.pending = h.pending[n:]
+		h.journaled = max(0, h.journaled-n)
 		if len(h.pending) > 0 {
 			h.pendingAt = time.Unix(h.pending[0].Ts, 0).In(h.pendingAt.Location())
 		}
 	}
 	h.pending = nil
-	return nil
+	// 先清原故障提示，最后才撤掉可校验的补写证据。清理中断后，下一次
+	// 启动仍能核对已提交字节并继续清理，不会把旧错误永久留在账单上。
+	if !recoveredAt.IsZero() && !h.gapAt.IsZero() {
+		if err := h.saveGap(h.gapAt.Unix(), recoveredAt.Unix()); err != nil {
+			return err
+		}
+	} else if !recoveredAt.IsZero() {
+		marker := filepath.Join(h.dir, "stats.write_err")
+		if _, err := HistoryFileInfo(marker); err == nil {
+			if err := os.Remove(marker); err != nil && !os.IsNotExist(err) {
+				return err
+			}
+		} else if !os.IsNotExist(err) {
+			return err
+		}
+	}
+	return h.clearPending()
 }
 
-func (h *HistorySampler) warn(now time.Time, err error) {
+// 待补文件和错误提示共用首行。满盘时即使错误提示没写成，读者也能
+// 通过这一行判断受影响的窗口，无需打开整个批次。
+func historyHeader(from, through time.Time, rows []historySample) string {
+	if through.Before(from) {
+		from, through = through, from
+	}
+	for _, row := range rows {
+		if row.Ts < from.Unix() {
+			from = time.Unix(row.Ts, 0).In(from.Location())
+		}
+		if row.Ts > through.Unix() {
+			through = time.Unix(row.Ts, 0).In(through.Location())
+		}
+	}
+	return from.Format(time.RFC3339) + ": through=" + through.Format(time.RFC3339) + "\n"
+}
+
+func (h *HistorySampler) warn(from, through time.Time, err error) {
 	log.Printf("DPI 历史待补写：%v", err)
-	path := filepath.Join(HistoryDir, "stats.write_err")
-	if _, e := HistoryFileInfo(path); e != nil && !os.IsNotExist(e) {
+	path := filepath.Join(h.dir, "stats.write_err")
+	st, e := HistoryFileInfo(path)
+	if e != nil && !os.IsNotExist(e) {
 		return
 	}
-	if e := runfs.WriteAtomic(path, []byte(now.Format(time.RFC3339)+": "+err.Error()+"\n"), 0600, false); e != nil {
+	if !h.loaded && st != nil {
+		// 读待补文件失败时，重启前留下的中断证据尚未核对。
+		return
+	}
+	rows := h.pending
+	var suffix string
+	if h.saved != nil && h.dirty && h.journaled < len(rows) {
+		// 待补文件仍覆盖旧前缀。只标记本次未能发布的增量，并绑定旧文件。
+		rows = rows[h.journaled:]
+		from = time.Unix(rows[0].Ts, 0).In(from.Location())
+		through = from
+		suffix = "unstaged_after=" + strconv.FormatUint(h.savedInode(), 10) + "\n"
+	}
+	text := historyHeader(from, through, rows) + suffix + err.Error() + "\n"
+	if st != nil && st.Size() == int64(len(text)) {
+		if b, readErr := runfs.ReadRegularTail(path, st, st.Size()); readErr == nil && string(b) == text {
+			return
+		}
+	}
+	if e := runfs.WriteAtomic(path, []byte(text), 0600, true); e != nil {
 		log.Printf("DPI 历史写入提示失败：%v", e)
 	}
 }
@@ -181,64 +324,122 @@ func isLocallyAdministeredHistMAC(mac string) bool {
 	}
 }
 
-func (h *HistorySampler) collect(now time.Time) []historySample {
-	ts := now.Unix()
-	next := make(map[*labelStat]historyCounters, len(h.last))
-	var out []historySample
-	h.w.mu.Lock()
-	for clientKey, c := range h.w.clients {
-		if c == nil {
+type historyTick struct {
+	at        time.Time
+	trusted   bool
+	watermark int64
+}
+
+// 本批与磁盘、进程两份水位中的较大值比较，避免叠加回拨容差。
+// 只有可信采样才推进进程水位，磁盘水位允许由时钟服务修正。
+func (h *HistorySampler) sampleClock(now time.Time) historyTick {
+	st, err := clockhwm.Load(filepath.Join(filepath.Dir(h.dir), "clock_hwm"))
+	trusted := err == nil && dailyRetentionClockOK(h.dir, now) &&
+		validHistoryTime(now.Unix(), max(h.lastGood, st.Unix), now.Location())
+	if trusted {
+		h.lastGood = max(h.lastGood, now.Unix())
+	}
+	return historyTick{at: now, trusted: trusted, watermark: max(h.lastGood, st.Unix)}
+}
+
+func (h *HistorySampler) collect(tick historyTick, limited, approximate bool) []historySample {
+	now := tick.at
+	w := h.w
+	w.mu.Lock()
+	c := &w.history
+	c.loc = now.Location()
+	previous := c.watermark
+	if limited && (!h.gapAt.IsZero() || len(h.pending)+len(c.sealed) > historyRetryRows) {
+		if h.gapAt.IsZero() {
+			h.gapAt = now
+			h.dirty = true
+		}
+		w.mu.Unlock()
+		return nil
+	}
+	out := c.sealed
+	c.sealed = nil
+	gap := c.gapAt
+	c.gapAt = time.Time{}
+	for key, client := range w.clients {
+		if client == nil {
 			continue
 		}
-		mac := normalizeHistMAC(c.ClientMAC)
+		mac := normalizeHistMAC(client.ClientMAC)
 		if mac == "" {
 			continue
 		}
-		if isLocallyAdministeredHistMAC(mac) && c.LastSeen > 0 && ts-c.LastSeen > histStaleRandMACAgeSec {
-			h.w.removeClientLocked(clientKey)
-			continue
-		}
-		for appID, ls := range c.Apps {
-			if ls == nil {
+		for _, app := range client.Apps {
+			if app == nil || app.history.tx == 0 && app.history.rx == 0 {
 				continue
 			}
-			old := h.last[ls]
-			next[ls] = historyCounters{ls.TxBytes, ls.RxBytes}
-			tx, rx := ls.TxBytes, ls.RxBytes
-			if tx >= old.tx {
-				tx -= old.tx
+			if limited && len(h.pending)+len(out) >= historyRetryRows {
+				h.gapAt = now
+				h.dirty = true
+				break
 			}
-			if rx >= old.rx {
-				rx -= old.rx
+			row := app.takeHistory(mac)
+			if approximate {
+				row.Ts = now.Unix()
+				row.EventTime = false
+				row.TimeUncertain = true
 			}
-			if tx != 0 || rx != 0 {
-				out = append(out, historySample{Ts: ts, MAC: mac, AppID: appID, App: ls.Name, Cat: ls.Category, TX: tx, RX: rx})
-			}
+			out = append(out, row)
+		}
+		if isLocallyAdministeredHistMAC(mac) && client.LastSeen > 0 && now.Unix()-client.LastSeen > histStaleRandMACAgeSec {
+			w.removeClientLocked(key)
 		}
 	}
-	h.w.mu.Unlock()
-	h.last = next
+	c.watermark = tick.watermark
+	w.mu.Unlock()
+	if !gap.IsZero() {
+		err := h.saveGap(gap.Unix(), now.Unix())
+		if err != nil {
+			w.mu.Lock()
+			if c.gapAt.IsZero() || gap.Before(c.gapAt) {
+				c.gapAt = gap
+			}
+			w.mu.Unlock()
+		}
+		h.warn(gap, now, errors.Join(errors.New("历史缓存已满，部分时段或已淘汰设备的用量不完整"), err))
+	}
+	// 前次可信采样、事件、本次采样之间的回拨容差只适用于同一天。
+	// 事件曾短暂跳到明天、本次采样前已校正时，也不能预扣明天的用量。
+	for i := range out {
+		if !tick.trusted || !validHistoryTime(out[i].Ts, previous, now.Location()) || !validHistoryTime(now.Unix(), out[i].Ts, now.Location()) {
+			out[i].TimeUncertain = true
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].Ts < out[j].Ts })
 	return out
+}
+
+// 已确认过午夜后，即使回拨仍在校时容差内，也不能重新扣到昨天。
+func validHistoryTime(ts, lastGood int64, loc *time.Location) bool {
+	if !clockhwm.Sane(ts, lastGood) {
+		return false
+	}
+	return ts >= lastGood || time.Unix(ts, 0).In(loc).YearDay() == time.Unix(lastGood, 0).In(loc).YearDay()
 }
 
 func (h *HistorySampler) append(samples []historySample, now time.Time) error {
 	if len(samples) == 0 {
 		return nil
 	}
-	return appendHistoryRows(h.pathFor(now), func(dst *bufio.Writer) error {
-		enc := json.NewEncoder(dst)
-		for _, s := range samples {
-			if err := enc.Encode(s); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
+	h.pending = samples
+	h.pendingAt = now
+	h.dirty = true
+	return h.retry(time.Time{})
 }
 
 func (h *HistorySampler) pathFor(t time.Time) string {
 	day := t.UTC().Format("20060102")
-	return filepath.Join(HistoryDir, HistoryFilePrefix+day+HistoryFileSuffix)
+	return filepath.Join(h.dir, HistoryFilePrefix+day+HistoryFileSuffix)
+}
+
+// dpi_history 与 self_studio 共用父目录 data 的时钟记录。未核实的日期不能触发删除。
+func dailyRetentionClockOK(dir string, now time.Time) bool {
+	return clockhwm.FileSane(filepath.Join(filepath.Dir(filepath.Clean(dir)), "clock_hwm"), now.Unix())
 }
 
 // trimDailyFiles deletes <prefix>*.jsonl files in dir that are older than
@@ -254,9 +455,11 @@ func (h *HistorySampler) pathFor(t time.Time) string {
 //     保留窗口边界的文件会被提前 8 小时误删。改为按 YYYYMMDD 日期字符串
 //     比较(字典序即时间序), 且 cutoff 取本地/UTC 两个基的较小者, 混合命名
 //     基(history 用 UTC、self_attrib 用本地)都只晚删不早删。
-func trimDailyFiles(dir, prefix string, retainDays int, now time.Time) {
-	if ensureHistoryDir(dir, false) != nil {
-		return
+//
+// 返回值表示已扫描。时钟未核实时，调用方不能将当天标为已处理。
+func trimDailyFiles(dir, prefix string, retainDays int, now time.Time) bool {
+	if ensureHistoryDir(dir, false) != nil || !dailyRetentionClockOK(dir, now) {
+		return false
 	}
 	cutoffLocal := now.AddDate(0, 0, -retainDays).Format("20060102")
 	cutoffUTC := now.UTC().AddDate(0, 0, -retainDays).Format("20060102")
@@ -265,7 +468,10 @@ func trimDailyFiles(dir, prefix string, retainDays int, now time.Time) {
 		cutoff = cutoffUTC
 	}
 	hardCap := now.AddDate(0, 0, -30) // 30 天硬上限(名字不标准时的 mtime 兜底)
-	files, _ := filepath.Glob(filepath.Join(dir, prefix+"*.jsonl"))
+	files, err := filepath.Glob(filepath.Join(dir, prefix+"*.jsonl"))
+	if err != nil {
+		return false
+	}
 	for _, f := range files {
 		fi, err := os.Lstat(f)
 		if err != nil || !regularHistoryFile(fi) {
@@ -284,6 +490,7 @@ func trimDailyFiles(dir, prefix string, retainDays int, now time.Time) {
 			_ = os.Remove(f)
 		}
 	}
+	return true
 }
 
 func isDigits(s string) bool {
@@ -298,7 +505,7 @@ func isDigits(s string) bool {
 // trimOldFiles deletes JSONL files older than HistoryRetainDays. Thin wrapper
 // over trimDailyFiles with the history sampler's UTC naming base.
 func (h *HistorySampler) trimOldFiles(now time.Time) {
-	trimDailyFiles(HistoryDir, HistoryFilePrefix, HistoryRetainDays, now)
+	trimDailyFiles(h.dir, HistoryFilePrefix, HistoryRetainDays, now)
 }
 
 var histMacRe = regexp.MustCompile(`^([0-9a-f]{2}:){5}[0-9a-f]{2}$`)

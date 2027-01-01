@@ -335,9 +335,9 @@ func TestFiltersInterruptedDumpNeverConfirmsHealth(t *testing.T) {
 }
 
 func TestUplinkMirredNeedsBothFamiliesOnTarget(t *testing.T) {
-	redir := TFilter{Parent: TC_H_CLSACT_INGRESS, MirredIfIndex: 7, MirredEAction: 1, Proto: 0x0800}
+	redir := TFilter{Kind: "matchall", Prio: 2, Parent: TC_H_CLSACT_INGRESS, MirredIfIndex: 7, MirredEAction: 1, Proto: 0x0800}
 	redir6 := redir
-	redir6.Proto = 0x86dd
+	redir6.Proto, redir6.Prio = 0x86dd, 3
 	if ingressRedirectReady([]TFilter{redir}, 7) || !ingressRedirectReady([]TFilter{redir, redir6}, 7) {
 		t.Fatal("one protocol mistaken for complete redirect")
 	}

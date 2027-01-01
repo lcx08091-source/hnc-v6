@@ -58,7 +58,8 @@ type configResp struct {
 	// 模拟环境(sim.go)是否开启
 	SimEnabled bool `json:"sim_enabled"`
 	// v5.11: 旧前端一直在读但后端从没返回的字段(刷新后总显示 auto / 默认值)。
-	HotspotIface string `json:"hotspot_iface"`
+	HotspotIface        string `json:"hotspot_iface"`
+	HotspotIfaceInvalid bool   `json:"hotspot_iface_invalid,omitempty"`
 	// v5.22: WebUI 访问白名单 {mode, macs, port, firewall}(webui_access.go)
 	WebUIAccess        webuiAccessView `json:"webui_access"`
 	TcQosMode          string          `json:"tc_qos_mode"`
@@ -131,6 +132,7 @@ func (s *server) apiConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	if v, ok := m["hotspot_iface"].(string); ok {
 		resp.HotspotIface = v
+		resp.HotspotIfaceInvalid = hotspotPreferenceInvalid(s.hncDir, v)
 	}
 	qos := resolveTCQoS(s.hncDir, m, nil)
 	resp.TcQosMode, resp.TcQosScale, resp.TcQosScaleExplicit = qos.mode, qos.scale, qos.explicit

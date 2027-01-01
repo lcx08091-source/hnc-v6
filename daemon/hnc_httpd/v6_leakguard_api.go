@@ -13,6 +13,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"crypto/sha1"
 	"encoding/hex"
 	"encoding/json"
@@ -24,6 +25,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -237,6 +239,7 @@ type LeakEvent struct {
 	HitCount   int64  `json:"hit_count,omitempty"`
 	IsBlocked  bool   `json:"is_blocked"`
 	fieldKey   string `json:"-"`
+	changedAt  uint64 // 在该版本最后一次写入。只用于流订阅追赶，不落盘。
 }
 
 // LeakBlockUndoEntry 最近 10 条封禁一键撤销栈记录（支持热点/本机/双域回滚）。
@@ -287,11 +290,11 @@ type leakGuardEngine struct {
 	srv               *server
 	mu                sync.Mutex
 	cfg               LeakGuardConfig
+	diskDigest        string // 最近一次载入或已提交的持久版本，受 mu 保护
+	reloadErr         error
 	clearedAt         int64
 	maxSeenTs         int64
-	hasEventsStat     bool
-	lastEventsMtimeNs int64
-	lastEventsSize    int64
+	eventsStat        os.FileInfo
 	events            []LeakEvent // 按时间升序存储, 容量受 cfg.Capacity 约束
 	seenIDs           map[string]int64
 	mergedAliasIDs    map[string]string
@@ -302,7 +305,10 @@ type leakGuardEngine struct {
 	tombstoneAt       map[string]int64
 	ignoreRules       []dpidlg.IgnoreRule
 	undoStack         []LeakBlockUndoEntry
-	subs              map[chan LeakEvent]struct{}
+	eventsEpoch       string
+	eventsRevision    uint64
+	lastResetRevision uint64 // 最近一次发生窗口中间删行、改 ID 等无法只靠新增行追赶的版本
+	subs              map[chan struct{}]struct{}
 	emitNotify        func(hncDir, category string)
 	sseHeartbeat      time.Duration
 	pollInterval      time.Duration
@@ -352,7 +358,8 @@ func newLeakGuardEngine(s *server) *leakGuardEngine {
 		blockedTargets: make(map[string]bool),
 		tombstones:     make(map[string]bool),
 		tombstoneAt:    make(map[string]int64),
-		subs:           make(map[chan LeakEvent]struct{}),
+		eventsEpoch:    strconv.FormatInt(time.Now().UnixNano(), 10),
+		subs:           make(map[chan struct{}]struct{}),
 		emitNotify:     notify.Emit,
 		sseHeartbeat:   leakSSEHeartbeatDefault,
 		pollInterval:   leakDefaultPollInterval,
@@ -489,18 +496,64 @@ func (e *leakGuardEngine) dpidEventsPath() string {
 	return filepath.Join(e.srv.hncDir, "run", "leakguard_events.json")
 }
 
+func decodeLeakGuardState(b []byte) (leakGuardPersistFile, error) {
+	var pf leakGuardPersistFile
+	wire := struct {
+		*leakGuardPersistFile
+		Rules []json.RawMessage `json:"ignore_rules"`
+	}{leakGuardPersistFile: &pf}
+	if err := json.Unmarshal(b, &wire); err != nil {
+		return pf, err
+	}
+	for _, raw := range wire.Rules {
+		var rule dpidlg.IgnoreRule
+		if err := json.Unmarshal(raw, &rule); err != nil {
+			// 旧版在 ignore_rules 中直接保存域名。
+			if json.Unmarshal(raw, &rule.DstHost) != nil {
+				return pf, err
+			}
+		}
+		pf.IgnoreRules = append(pf.IgnoreRules, rule)
+	}
+	return pf, nil
+}
+
+func validateLeakGuardState(b []byte, root map[string]any) error {
+	pf, err := decodeLeakGuardState(b)
+	if err != nil {
+		return err
+	}
+	if _, configured := root["config"]; configured {
+		if pf.Config.Capacity < leakMinCapacity || pf.Config.Capacity > leakMaxCapacity ||
+			pf.Config.CooldownSec < leakMinCooldownSec || pf.Config.CooldownSec > leakMaxCooldownSec {
+			return errors.New("记录容量或冷却时间超出范围")
+		}
+	}
+	if len(pf.IgnoreRules) > dpidlg.MaxIgnoreRules {
+		return errors.New("忽略规则超出容量")
+	}
+	for _, rule := range pf.IgnoreRules {
+		if _, err := dpidlg.NormalizeIgnoreRule(rule); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (e *leakGuardEngine) loadPersistedLocked() {
 	if e.srv == nil || e.srv.hncDir == "" {
 		return
 	}
-	b, err := os.ReadFile(e.persistPath())
+	e.diskDigest = ""
+	b, _, err := readBackupRegular(e.persistPath(), v6BackupMaxBodyBytes)
 	if err != nil {
 		return
 	}
-	var pf leakGuardPersistFile
-	if json.Unmarshal(b, &pf) != nil {
+	pf, err := decodeLeakGuardState(b)
+	if err != nil {
 		return
 	}
+	e.diskDigest = backupDigest(b)
 	if pf.Config.Capacity >= leakMinCapacity && pf.Config.Capacity <= leakMaxCapacity {
 		e.cfg = pf.Config
 	}
@@ -590,12 +643,7 @@ func (e *leakGuardEngine) writeCtrlFileLocked(now int64) error {
 	return writeLeakGuardAtomic0600(e.ctrlPath(), cb)
 }
 
-func (e *leakGuardEngine) saveStateLocked() error {
-	if e.srv == nil || e.srv.hncDir == "" {
-		return nil
-	}
-	now := time.Now().Unix()
-	e.pruneTombstonesLocked(now)
+func (e *leakGuardEngine) persistedStateLocked() leakGuardPersistFile {
 	activeBlocked := make(map[string]bool, len(e.blockedTargets))
 	for k, v := range e.blockedTargets {
 		if v && k != "" {
@@ -603,7 +651,7 @@ func (e *leakGuardEngine) saveStateLocked() error {
 		}
 	}
 
-	pf := leakGuardPersistFile{
+	return leakGuardPersistFile{
 		Config:         e.cfg,
 		BlockedTargets: activeBlocked,
 		IgnoreRules:    e.ignoreRules,
@@ -611,12 +659,50 @@ func (e *leakGuardEngine) saveStateLocked() error {
 		ClearSeq:       e.clearSeq.Load(),
 		ClearedAt:      e.clearedAt,
 	}
-	if pb, err := json.MarshalIndent(pf, "", "  "); err == nil {
-		if werr := writeLeakGuardAtomic0600(e.persistPath(), pb); werr != nil {
-			return werr
-		}
+}
+
+// 配置、忽略规则和清空请求先保存候选值。待回滚或写入失败时，
+// 不应提前裁剪事件、通知订阅者，或让下一次保存带上失败的修改。
+func (e *leakGuardEngine) persistStateLocked(pf leakGuardPersistFile) error {
+	if e.srv == nil || e.srv.hncDir == "" {
+		return nil
 	}
-	return e.writeCtrlFileLocked(now)
+	pb, err := json.MarshalIndent(pf, "", "  ")
+	if err != nil {
+		return err
+	}
+	return e.commitLeakGuardConfigLocked(pb)
+}
+
+func (e *leakGuardEngine) saveStateLocked() error {
+	if err := e.persistStateLocked(e.persistedStateLocked()); err != nil {
+		return err
+	}
+	return e.writeCtrlFileLocked(time.Now().Unix())
+}
+
+// 后台事件也可能保存状态。在文件已替换、引擎尚未热重载的间隙，
+// 不能用旧内存重新覆盖刚恢复的配置。运行控制文件在释放配置锁后单独同步。
+func (e *leakGuardEngine) commitLeakGuardConfigLocked(raw []byte) error {
+	release, err := acquireConfigWriteLock(e.srv.hncDir)
+	if err != nil {
+		return err
+	}
+	defer release()
+	path := e.persistPath()
+	current, err := backupCurrent(path)
+	if err != nil || current != e.diskDigest {
+		return fmt.Errorf("防泄露配置已变更或不可读，请重新载入后再保存")
+	}
+	if err := writeLeakGuardAtomic0600(path, raw); err != nil {
+		return err
+	}
+	current, err = backupCurrent(path)
+	if err != nil || current != backupDigest(raw) {
+		return fmt.Errorf("防泄露配置读回不一致，请重新读取核对")
+	}
+	e.diskDigest = current
+	return nil
 }
 
 // ReloadFromDisk 在整机备份恢复后从磁盘重新加载 LeakGuard 配置并同步 run/leakguard_ctrl.json。
@@ -634,18 +720,29 @@ func (e *leakGuardEngine) ReloadFromDisk() {
 	e.undoStack = nil
 	e.mergedAliasIDs = make(map[string]string)
 	e.ignoredSeenIDs = make(map[string]int64)
-	e.hasEventsStat = false
+	e.eventsStat = nil
+	oldClear := e.clearSeq.Load()
 	e.loadPersistedLocked()
-	if len(e.events) > e.cfg.Capacity {
+	trimmed := len(e.events) > e.cfg.Capacity
+	if trimmed {
 		e.events = append([]LeakEvent(nil), e.events[len(e.events)-e.cfg.Capacity:]...)
+	}
+	if trimmed || oldClear != e.clearSeq.Load() {
+		e.eventsChangedLocked(true)
 	}
 	_, purgedIDs := e.purgeIgnoredEventsWithIDsLocked()
 	rulesSnap := make([]dpidlg.IgnoreRule, len(e.ignoreRules))
 	copy(rulesSnap, e.ignoreRules)
 	e.recomputeEventsBlockedLocked(cbNow)
-	_ = e.writeCtrlFileLocked(time.Now().Unix())
+	digest := e.diskDigest
+	ctrlErr := e.writeCtrlFileLocked(time.Now().Unix())
 	e.mu.Unlock()
-	e.purgeAlertsMatching(purgedIDs, rulesSnap, true)
+	purgeErr := e.purgeAlertsMatching(purgedIDs, rulesSnap, true)
+	e.mu.Lock()
+	if digest == e.diskDigest {
+		e.reloadErr = errors.Join(ctrlErr, purgeErr)
+	}
+	e.mu.Unlock()
 	e.notifySSEChanged()
 }
 
@@ -1173,18 +1270,18 @@ func isDirtyLeakGuardAlert(a alert.Alert) bool {
 	return false
 }
 
-func (e *leakGuardEngine) purgeAlertsMatching(dropIDs map[string]bool, rules []dpidlg.IgnoreRule, dropDirty bool) {
+func (e *leakGuardEngine) purgeAlertsMatching(dropIDs map[string]bool, rules []dpidlg.IgnoreRule, dropDirty bool) error {
 	if e == nil || e.srv == nil || e.srv.hncDir == "" {
-		return
+		return nil
 	}
 	if len(dropIDs) == 0 && len(rules) == 0 && !dropDirty {
-		return
+		return nil
 	}
 	acfg := alert.NewConfig(e.srv.hncDir)
-	if st, err := os.Stat(acfg.AlertsJSONLPath); err != nil || st.IsDir() {
-		return
+	if _, err := os.Stat(acfg.AlertsJSONLPath); os.IsNotExist(err) {
+		return nil
 	}
-	_ = alert.PurgeLeakGuard(acfg, func(a alert.Alert) bool {
+	return alert.PurgeLeakGuard(acfg, func(a alert.Alert) bool {
 		if len(dropIDs) > 0 && dropIDs[a.ID] {
 			return false
 		}
@@ -1224,6 +1321,8 @@ func (s *server) buildDeviceDirectory() (nameByMAC map[string]string, macByIP ma
 		}
 	}
 
+	names, _ := s.jsonCache.read(filepath.Join(s.hncDir, deviceNamesRelPath))
+	manual, _ := names.(map[string]any)
 	// 名称可来自历史快照，地址仅来自上面的当前归属判定。缓存对象只读。
 	if raw, err := s.jsonCache.read(filepath.Join(s.hncDir, "data", "devices.json")); err == nil {
 		dm, _ := raw.(map[string]any)
@@ -1233,18 +1332,17 @@ func (s *server) buildDeviceDirectory() (nameByMAC map[string]string, macByIP ma
 			if m == "" || d == nil {
 				continue
 			}
+			if d["hostname_src"] == "manual" && manual != nil {
+				continue // 当前备注由下方名称表统一覆盖。
+			}
 			if hn := strings.TrimSpace(asString(d["hostname"])); hn != "" && (d["hostname_src"] == "manual" || !isJunkHostname(hn)) {
 				nameByMAC[m] = hn
 			}
 		}
 	}
-	if raw, err := s.jsonCache.read(filepath.Join(s.hncDir, "data", "device_names.json")); err == nil {
-		nm, _ := raw.(map[string]any)
-		for mac, label := range nm {
-			m := canonMAC(mac)
-			if text, ok := label.(string); ok && m != "" && strings.TrimSpace(text) != "" {
-				nameByMAC[m] = strings.TrimSpace(text)
-			}
+	for mac, label := range manual {
+		if text := strings.TrimSpace(asString(label)); text != "" {
+			nameByMAC[mac] = text
 		}
 	}
 	return nameByMAC, macByIP
@@ -1462,6 +1560,7 @@ func (e *leakGuardEngine) purgeIgnoredEventsWithIDsLocked() (int, map[string]boo
 	}
 	if purged > 0 {
 		e.events = kept
+		e.eventsChangedLocked(true)
 		cur := e.totalHits.Load()
 		next := cur - removedHits
 		if next < int64(len(kept)) {
@@ -1487,20 +1586,31 @@ func (e *leakGuardEngine) purgeIgnoredEventsWithIDsLocked() (int, map[string]boo
 	return purged, purgedIDs
 }
 
+// 调用方先规范化来源。摄入、重算和快照各自使用本次读取的规则。
+func (ev *LeakEvent) blockedBy(sf *selfFirewallEngine, cb connBlockFile, targets map[string]bool) bool {
+	if ev.Origin == leakOriginHost {
+		return sf != nil && sf.IsHostEventBlocked(ev.UID, ev.DstHost, ev.DstIP, ev.DstPort, ev.Proto)
+	}
+	return matchBlockedHost(ev.DstHost, ev.MAC, cb, targets) ||
+		(ev.DstIP != "" && matchBlockedHost(ev.DstIP, ev.MAC, cb, targets))
+}
+
 func (e *leakGuardEngine) recomputeEventsBlockedLocked(cb connBlockFile) {
 	sf := e.peerSelfFirewall()
+	changed := false
 	for i := range e.events {
 		ev := &e.events[i]
+		previous := ev.Origin
 		ev.Origin = normalizeLeakOrigin(ev.Origin)
-		if ev.Origin == leakOriginHost {
-			ev.IsBlocked = sf != nil && sf.IsHostEventBlocked(ev.UID, ev.DstHost, ev.DstIP, ev.DstPort, ev.Proto)
-			continue
+		blocked := ev.blockedBy(sf, cb, e.blockedTargets)
+		if ev.IsBlocked != blocked || previous != ev.Origin {
+			ev.IsBlocked = blocked
+			ev.changedAt = e.eventsRevision + 1
+			changed = true
 		}
-		blocked := matchBlockedHost(ev.DstHost, ev.MAC, cb, e.blockedTargets)
-		if !blocked && ev.DstIP != "" {
-			blocked = matchBlockedHost(ev.DstIP, ev.MAC, cb, e.blockedTargets)
-		}
-		ev.IsBlocked = blocked
+	}
+	if changed {
+		e.eventsChangedLocked(false)
 	}
 }
 
@@ -1647,11 +1757,10 @@ func (e *leakGuardEngine) syncFromDisk() []LeakEvent {
 	if err != nil || st.IsDir() || st.Size() <= 0 {
 		return nil
 	}
-	mtimeNs := st.ModTime().UnixNano()
-	sz := st.Size()
-
 	e.mu.Lock()
-	unchanged := e.hasEventsStat && e.lastEventsMtimeNs == mtimeNs && e.lastEventsSize == sz
+	// dpid 以新文件替换原文件。相同长度且修改时间精度不足时，仍要识别同一 ID 的增次。
+	prev := e.eventsStat
+	unchanged := prev != nil && prev.Size() == st.Size() && prev.ModTime().Equal(st.ModTime()) && os.SameFile(prev, st)
 	e.mu.Unlock()
 	if unchanged {
 		return nil
@@ -1664,9 +1773,7 @@ func (e *leakGuardEngine) syncFromDisk() []LeakEvent {
 	e.diskReadCount.Add(1)
 
 	e.mu.Lock()
-	e.hasEventsStat = true
-	e.lastEventsMtimeNs = mtimeNs
-	e.lastEventsSize = sz
+	e.eventsStat = st
 	rulesSnap := make([]dpidlg.IgnoreRule, len(e.ignoreRules))
 	copy(rulesSnap, e.ignoreRules)
 	e.mu.Unlock()
@@ -1693,9 +1800,7 @@ func (e *leakGuardEngine) syncFromDisk() []LeakEvent {
 			if writeLeakGuardAtomic0600(epath, cleanDoc) == nil {
 				if stAfter, serr := os.Stat(epath); serr == nil {
 					e.mu.Lock()
-					e.hasEventsStat = true
-					e.lastEventsMtimeNs = stAfter.ModTime().UnixNano()
-					e.lastEventsSize = stAfter.Size()
+					e.eventsStat = stAfter
 					e.mu.Unlock()
 				}
 			}
@@ -1798,7 +1903,240 @@ func loadFastVPNConduitSets(hncDir string) (map[string]bool, map[int]bool) {
 	return pkgs, uids
 }
 
-// IngestEvents 线程安全地摄入一批 LeakEvent（支持单测直接喂入或从 run/leakguard_events.json 合并）。
+// 新增列表与待告警列表持有各自的事件快照。跨网卡合并时两处必须指向同一归属。
+type leakIngestBatch struct {
+	added, toNotify []LeakEvent
+	staleAlertIDs   map[string]bool
+	changed, reset  bool
+}
+
+func (b *leakIngestBatch) replaceHost(previousID string, current *LeakEvent, promoted bool) {
+	replaced := false
+	for _, list := range [][]LeakEvent{b.added, b.toNotify} {
+		for i := range list {
+			if list[i].ID == previousID {
+				list[i] = *current
+				replaced = true
+			}
+		}
+	}
+	if !promoted {
+		return
+	}
+	b.reset = true
+	if !replaced {
+		// 旧归属已在上批发出，需要撤下历史告警并补发新归属。
+		if b.staleAlertIDs == nil {
+			b.staleAlertIDs = make(map[string]bool)
+		}
+		b.staleAlertIDs[previousID] = true
+		b.toNotify = append(b.toNotify, *current)
+	}
+}
+
+func (ev *LeakEvent) fillSource(nameByMAC, macByIP map[string]string) {
+	if ev.Origin == leakOriginHost {
+		ev.Pkg = strings.ToLower(strings.TrimSpace(ev.Pkg))
+		ev.AppName = strings.TrimSpace(ev.AppName)
+		ev.DeviceName = cmp.Or(ev.DeviceName, ev.AppName, ev.Pkg)
+		if ev.DeviceName == "" {
+			ev.DeviceName = "本机应用"
+			if ev.UID > 0 {
+				ev.DeviceName = fmt.Sprintf("UID:%d", ev.UID)
+			}
+		}
+		return
+	}
+	if ev.MAC == "" && ev.SrcIP != "" {
+		ev.MAC = macByIP[ev.SrcIP]
+	}
+	ev.MAC = strings.ToLower(strings.TrimSpace(ev.MAC))
+	if ev.MAC != "" {
+		ev.DeviceName = cmp.Or(nameByMAC[ev.MAC], ev.DeviceName, ev.MAC)
+	}
+	ev.DeviceName = cmp.Or(ev.DeviceName, ev.SrcIP)
+}
+
+func (ev *LeakEvent) cooldownKey() string {
+	host, kind := strings.ToLower(ev.DstHost), strings.ToLower(ev.LeakType)
+	if normalizeLeakOrigin(ev.Origin) == leakOriginHost {
+		return fmt.Sprintf("host:%d:%s|%s|%s", ev.UID, ev.Pkg, host, kind)
+	}
+	return cmp.Or(ev.MAC, ev.SrcIP) + "|" + host + "|" + kind
+}
+
+func (e *leakGuardEngine) addHitsLocked(origin string, delta int64) {
+	e.totalHits.Add(delta)
+	if origin == leakOriginHost {
+		e.hostHits.Add(delta)
+	} else {
+		e.hotspotHits.Add(delta)
+	}
+}
+
+// 同 ID 的命中数是累积值。窗口外仍在去重表内的 ID 不会重新入窗。
+func (e *leakGuardEngine) updateSeenLocked(ev *LeakEvent) bool {
+	for i := len(e.events) - 1; i >= 0; i-- {
+		cur := &e.events[i]
+		if cur.ID != ev.ID {
+			continue
+		}
+		fillPort := cur.SrcPort == 0 && ev.SrcPort != 0
+		if !fillPort && ev.HitCount <= cur.HitCount {
+			return false
+		}
+		cur.SrcPort = cmp.Or(cur.SrcPort, ev.SrcPort)
+		if ev.HitCount > cur.HitCount {
+			delta := ev.HitCount - cur.HitCount
+			cur.HitCount, cur.Ts, cur.IsBlocked = ev.HitCount, ev.Ts, ev.IsBlocked
+			e.addHitsLocked(ev.Origin, delta)
+		}
+		cur.changedAt = e.eventsRevision + 1
+		return true
+	}
+	return false
+}
+
+// 只有更高质量的归属才能替换主 ID、增加命中数并接管既有别名。
+func (e *leakGuardEngine) promoteHostLocked(cur, ev *LeakEvent) {
+	oldID := cur.ID
+	cur.ID, cur.UID, cur.Pkg = ev.ID, ev.UID, ev.Pkg
+	cur.AppName, cur.DeviceName, cur.IsBlocked = ev.AppName, ev.DeviceName, ev.IsBlocked
+	cur.SrcIP = cmp.Or(ev.SrcIP, cur.SrcIP)
+	cur.SrcPort = cmp.Or(ev.SrcPort, cur.SrcPort)
+	if ev.HitCount > cur.HitCount {
+		delta := ev.HitCount - cur.HitCount
+		cur.HitCount = ev.HitCount
+		e.addHitsLocked(leakOriginHost, delta)
+	}
+	e.seenIDs[ev.ID] = cur.Ts
+	e.mergedAliasIDs[oldID] = cur.ID
+	for id, canonical := range e.mergedAliasIDs {
+		if canonical == oldID {
+			e.mergedAliasIDs[id] = cur.ID
+		}
+	}
+	e.cooldownLedger[cur.cooldownKey()] = cur.Ts
+}
+
+// B005: 本机物理口与导管口在 5 秒内捕获同一请求时，保留一份事件。
+func (e *leakGuardEngine) mergeHostLocked(ev *LeakEvent, batch *leakIngestBatch, conduitPkgs map[string]bool, conduitUIDs map[int]bool) bool {
+	evRank := hostEventAttributionRank(*ev, conduitPkgs, conduitUIDs)
+	for idx := len(e.events) - 1; idx >= 0; idx-- {
+		cur := &e.events[idx]
+		if normalizeLeakOrigin(cur.Origin) != leakOriginHost || cur.MAC != "" {
+			continue
+		}
+		dt := ev.Ts - cur.Ts
+		if dt <= -5 || dt >= 5 || !sameLeakTargetAndSecret(*cur, *ev) {
+			continue
+		}
+		curRank := hostEventAttributionRank(*cur, conduitPkgs, conduitUIDs)
+		sameSubj := cur.UID == ev.UID && cur.Pkg == ev.Pkg
+		shouldMerge := (!sameSubj && (curRank < 2 || evRank < 2)) ||
+			(sameSubj && curRank < 2 && cur.SrcIP != "" && ev.SrcIP != "" && cur.SrcIP != ev.SrcIP)
+		if !shouldMerge {
+			continue
+		}
+
+		before := *cur
+		cur.Ts = max(cur.Ts, ev.Ts)
+		promoted := evRank > curRank
+		if promoted {
+			if ev.DstIP != "" && (cur.DstIP == "" || !isLeakFakeIPStr(ev.DstIP)) {
+				cur.DstIP = ev.DstIP
+			}
+			e.promoteHostLocked(cur, ev)
+		} else {
+			if evRank == curRank {
+				if cur.UID <= 0 && ev.UID > 0 {
+					cur.UID = ev.UID
+				}
+				cur.Pkg = cmp.Or(cur.Pkg, ev.Pkg)
+				if cur.AppName == "" && ev.AppName != "" {
+					cur.AppName, cur.DeviceName = ev.AppName, ev.DeviceName
+				}
+			}
+			cur.SrcPort = cmp.Or(cur.SrcPort, ev.SrcPort)
+			if ev.DstIP != "" && (cur.DstIP == "" || (isLeakFakeIPStr(cur.DstIP) && !isLeakFakeIPStr(ev.DstIP))) {
+				cur.DstIP = ev.DstIP
+			}
+			cur.IsBlocked = cur.IsBlocked || ev.IsBlocked
+			e.seenIDs[ev.ID] = ev.Ts
+			e.mergedAliasIDs[ev.ID] = cur.ID
+		}
+		batch.replaceHost(before.ID, cur, promoted)
+		if *cur != before {
+			cur.changedAt = e.eventsRevision + 1
+			batch.changed = true
+		}
+		return true
+	}
+	return false
+}
+
+func (e *leakGuardEngine) trimEventsLocked() {
+	capacity := e.cfg.Capacity
+	if drop := len(e.events) - capacity; drop > 0 {
+		e.events = append([]LeakEvent(nil), e.events[drop:]...)
+	}
+	seenLimit := max(capacity*4, 2048)
+	if len(e.seenIDs) > seenLimit || len(e.mergedAliasIDs) > seenLimit {
+		live := make(map[string]int64, len(e.events))
+		for _, it := range e.events {
+			live[it.ID] = it.Ts
+		}
+		if len(e.seenIDs) > seenLimit {
+			e.seenIDs = live
+		}
+		if len(e.mergedAliasIDs) > seenLimit {
+			next := make(map[string]string)
+			for alias, id := range e.mergedAliasIDs {
+				if _, ok := live[id]; ok {
+					next[alias] = id
+				}
+			}
+			e.mergedAliasIDs = next
+		}
+	}
+	if len(e.ignoredSeenIDs) > seenLimit {
+		e.ignoredSeenIDs = make(map[string]int64)
+	}
+	now := e.maxSeenTs
+	if now <= 0 {
+		now = time.Now().Unix()
+	}
+	e.pruneCooldownLedgerLocked(now)
+	e.pruneTombstonesLocked(now)
+}
+
+func (ev *LeakEvent) asAlert() alert.Alert {
+	a := alert.Alert{
+		ID:     ev.ID,
+		Ts:     ev.Ts,
+		Kind:   "leakguard",
+		MAC:    ev.MAC,
+		IP:     ev.SrcIP,
+		Detail: fmt.Sprintf("%s 向 %s 明文传输 %s", ev.DeviceName, ev.DstHost, ev.LeakLabel),
+		Extra:  map[string]any{"origin": ev.Origin, "dst_host": ev.DstHost, "leak_type": ev.LeakType},
+	}
+	if ev.Origin == leakOriginHost {
+		a.MAC, a.IP = "", ""
+		a.Extra["uid"] = ev.UID
+		if ev.Pkg != "" {
+			a.Extra["pkg"] = ev.Pkg
+		}
+		if ev.AppName != "" {
+			a.Extra["app_name"] = ev.AppName
+		}
+		if ev.SrcIP != "" {
+			a.Extra["src_ip"] = ev.SrcIP
+		}
+	}
+	return a
+}
+
+// IngestEvents 线程安全地摄入一批 LeakEvent。设备和本机应用元数据在锁外读取。
 func (e *leakGuardEngine) IngestEvents(incoming []LeakEvent) []LeakEvent {
 	if len(incoming) == 0 {
 		return nil
@@ -1806,403 +2144,105 @@ func (e *leakGuardEngine) IngestEvents(incoming []LeakEvent) []LeakEvent {
 	nameByMAC, macByIP := e.srv.buildDeviceDirectory()
 	cb := readConnBlocks(e.srvHncDirSafe())
 	sf := e.peerSelfFirewall()
-
-	// 先在锁外补齐本机应用包名与显示名元数据及 VPN/代理导管名单（避免锁内文件 IO）
-	prepared := make([]LeakEvent, len(incoming))
-	copy(prepared, incoming)
-	hasAnyHost := false
+	prepared := slices.Clone(incoming)
+	hasHost := false
 	for i := range prepared {
-		prepared[i].Origin = normalizeLeakOrigin(prepared[i].Origin)
-		if prepared[i].Origin == leakOriginHost {
-			hasAnyHost = true
-			if sf != nil && prepared[i].UID >= selfFirewallMinAppUID &&
-				(prepared[i].Pkg == "" || prepared[i].AppName == "") {
-				pkg, appName, _ := sf.resolveLocalAppMetadata(prepared[i].UID, prepared[i].Pkg, prepared[i].AppName)
-				if prepared[i].Pkg == "" {
-					prepared[i].Pkg = pkg
-				}
-				if prepared[i].AppName == "" {
-					prepared[i].AppName = appName
-				}
-			}
+		ev := &prepared[i]
+		ev.Origin = normalizeLeakOrigin(ev.Origin)
+		if ev.Origin != leakOriginHost {
+			continue
+		}
+		hasHost = true
+		if sf != nil && ev.UID >= selfFirewallMinAppUID && (ev.Pkg == "" || ev.AppName == "") {
+			pkg, appName, _ := sf.resolveLocalAppMetadata(ev.UID, ev.Pkg, ev.AppName)
+			ev.Pkg, ev.AppName = cmp.Or(ev.Pkg, pkg), cmp.Or(ev.AppName, appName)
 		}
 	}
 	var conduitPkgs map[string]bool
 	var conduitUIDs map[int]bool
-	if hasAnyHost {
+	if hasHost {
 		conduitPkgs, conduitUIDs = loadFastVPNConduitSets(e.srvHncDirSafe())
 	}
 
+	var batch leakIngestBatch
 	e.mu.Lock()
 	cfg := e.cfg
-	clearedAt := e.clearedAt
 	if e.ignoredSeenIDs == nil {
 		e.ignoredSeenIDs = make(map[string]int64)
 	}
 	if e.mergedAliasIDs == nil {
 		e.mergedAliasIDs = make(map[string]string)
 	}
-	var added []LeakEvent
-	var toNotify []LeakEvent
-	var staleAlertIDs map[string]bool
-
-	for _, ev := range prepared {
+	for i := range prepared {
+		ev := &prepared[i]
 		if ev.Ts <= 0 {
 			ev.Ts = time.Now().Unix()
 		}
-		if clearedAt > 0 && ev.Ts < clearedAt {
+		if e.clearedAt > 0 && ev.Ts < e.clearedAt {
 			continue
 		}
-		if ev.Ts > e.maxSeenTs {
-			e.maxSeenTs = ev.Ts
-		}
-		ev.Origin = normalizeLeakOrigin(ev.Origin)
-		isHost := ev.Origin == leakOriginHost
-		if isHost {
-			ev.Pkg = strings.ToLower(strings.TrimSpace(ev.Pkg))
-			ev.AppName = strings.TrimSpace(ev.AppName)
-			if ev.DeviceName == "" {
-				switch {
-				case ev.AppName != "":
-					ev.DeviceName = ev.AppName
-				case ev.Pkg != "":
-					ev.DeviceName = ev.Pkg
-				case ev.UID > 0:
-					ev.DeviceName = fmt.Sprintf("UID:%d", ev.UID)
-				default:
-					ev.DeviceName = "本机应用"
-				}
-			}
-		} else {
-			if ev.MAC == "" && ev.SrcIP != "" {
-				if m := macByIP[ev.SrcIP]; m != "" {
-					ev.MAC = m
-				}
-			}
-			ev.MAC = strings.ToLower(strings.TrimSpace(ev.MAC))
-			if ev.MAC != "" {
-				if nm := nameByMAC[ev.MAC]; nm != "" {
-					ev.DeviceName = nm
-				}
-			}
-			if ev.DeviceName == "" {
-				if ev.MAC != "" {
-					ev.DeviceName = ev.MAC
-				} else {
-					ev.DeviceName = ev.SrcIP
-				}
-			}
-		}
-
+		e.maxSeenTs = max(ev.Ts, e.maxSeenTs)
+		ev.fillSource(nameByMAC, macByIP)
 		if ev.LeakLabel == "" {
 			ev.LeakLabel = leakTypeDisplayName(ev.LeakType)
 		}
-		if ev.HitCount <= 0 {
-			ev.HitCount = 1
-		}
-		ev.ID = computeLeakEventID(ev)
-
-		if e.matchesIgnoreRuleLocked(ev) {
-			prev := e.ignoredSeenIDs[ev.ID]
-			if ev.HitCount > prev {
+		ev.HitCount = max(ev.HitCount, 1)
+		ev.ID = computeLeakEventID(*ev)
+		if e.matchesIgnoreRuleLocked(*ev) {
+			if prev := e.ignoredSeenIDs[ev.ID]; ev.HitCount > prev {
 				e.ignoredHits.Add(ev.HitCount - prev)
 				e.ignoredSeenIDs[ev.ID] = ev.HitCount
 			}
 			continue
 		}
 
-		if isHost {
-			ev.IsBlocked = sf != nil && sf.IsHostEventBlocked(ev.UID, ev.DstHost, ev.DstIP, ev.DstPort, ev.Proto)
-		} else {
-			blocked := matchBlockedHost(ev.DstHost, ev.MAC, cb, e.blockedTargets)
-			if !blocked && ev.DstIP != "" {
-				blocked = matchBlockedHost(ev.DstIP, ev.MAC, cb, e.blockedTargets)
-			}
-			ev.IsBlocked = blocked
-		}
-
-		if canonID, aliased := e.mergedAliasIDs[ev.ID]; aliased && canonID != "" {
+		ev.IsBlocked = ev.blockedBy(sf, cb, e.blockedTargets)
+		if e.mergedAliasIDs[ev.ID] != "" {
 			continue
 		}
-
 		if _, dup := e.seenIDs[ev.ID]; dup {
-			for idx := len(e.events) - 1; idx >= 0; idx-- {
-				if e.events[idx].ID == ev.ID {
-					if e.events[idx].SrcPort == 0 && ev.SrcPort != 0 {
-						e.events[idx].SrcPort = ev.SrcPort
-					}
-					if ev.HitCount > e.events[idx].HitCount {
-						delta := ev.HitCount - e.events[idx].HitCount
-						e.events[idx].HitCount = ev.HitCount
-						e.events[idx].Ts = ev.Ts
-						e.events[idx].IsBlocked = ev.IsBlocked
-						e.totalHits.Add(delta)
-						if isHost {
-							e.hostHits.Add(delta)
-						} else {
-							e.hotspotHits.Add(delta)
-						}
-					}
-					break
-				}
+			if e.updateSeenLocked(ev) {
+				batch.changed = true
 			}
 			continue
 		}
-
-		// B005: 本机跨网卡 <5s 双抓包去重合并（物理口 wlan/rmnet + TUN/Meta 导管口同时捕获同一请求）
-		if isHost && ev.MAC == "" {
-			mergedCrossIface := false
-			evRank := hostEventAttributionRank(ev, conduitPkgs, conduitUIDs)
-			for idx := len(e.events) - 1; idx >= 0; idx-- {
-				cur := &e.events[idx]
-				if normalizeLeakOrigin(cur.Origin) != leakOriginHost || cur.MAC != "" {
-					continue
-				}
-				dt := ev.Ts - cur.Ts
-				if dt <= -5 || dt >= 5 {
-					continue
-				}
-				if !sameLeakTargetAndSecret(*cur, ev) {
-					continue
-				}
-				curRank := hostEventAttributionRank(*cur, conduitPkgs, conduitUIDs)
-				sameSubj := cur.UID == ev.UID && cur.Pkg == ev.Pkg
-				shouldMerge := (!sameSubj && (curRank < 2 || evRank < 2)) ||
-					(sameSubj && curRank < 2 && cur.SrcIP != "" && ev.SrcIP != "" && cur.SrcIP != ev.SrcIP)
-				if !shouldMerge {
-					continue
-				}
-
-				if evRank <= curRank {
-					if evRank == curRank {
-						if cur.UID <= 0 && ev.UID > 0 {
-							cur.UID = ev.UID
-						}
-						if cur.Pkg == "" && ev.Pkg != "" {
-							cur.Pkg = ev.Pkg
-						}
-						if cur.AppName == "" && ev.AppName != "" {
-							cur.AppName = ev.AppName
-							cur.DeviceName = ev.DeviceName
-						}
-					}
-					if cur.SrcPort == 0 && ev.SrcPort != 0 {
-						cur.SrcPort = ev.SrcPort
-					}
-					if ev.DstIP != "" && (cur.DstIP == "" || (isLeakFakeIPStr(cur.DstIP) && !isLeakFakeIPStr(ev.DstIP))) {
-						cur.DstIP = ev.DstIP
-					}
-					if ev.Ts > cur.Ts {
-						cur.Ts = ev.Ts
-					}
-					if ev.IsBlocked {
-						cur.IsBlocked = true
-					}
-					e.seenIDs[ev.ID] = ev.Ts
-					e.mergedAliasIDs[ev.ID] = cur.ID
-					for ai := range added {
-						if added[ai].ID == cur.ID {
-							added[ai] = *cur
-						}
-					}
-					for ni := range toNotify {
-						if toNotify[ni].ID == cur.ID {
-							toNotify[ni] = *cur
-						}
-					}
-				} else {
-					oldID := cur.ID
-					oldHit := cur.HitCount
-					cur.ID = ev.ID
-					cur.UID = ev.UID
-					cur.Pkg = ev.Pkg
-					cur.AppName = ev.AppName
-					cur.DeviceName = ev.DeviceName
-					cur.IsBlocked = ev.IsBlocked
-					if ev.SrcIP != "" {
-						cur.SrcIP = ev.SrcIP
-					}
-					if ev.SrcPort != 0 {
-						cur.SrcPort = ev.SrcPort
-					}
-					if ev.DstIP != "" && (cur.DstIP == "" || !isLeakFakeIPStr(ev.DstIP)) {
-						cur.DstIP = ev.DstIP
-					}
-					if ev.Ts > cur.Ts {
-						cur.Ts = ev.Ts
-					}
-					if ev.HitCount > oldHit {
-						delta := ev.HitCount - oldHit
-						cur.HitCount = ev.HitCount
-						e.totalHits.Add(delta)
-						e.hostHits.Add(delta)
-					}
-					e.seenIDs[ev.ID] = cur.Ts
-					e.mergedAliasIDs[oldID] = cur.ID
-					for k, v := range e.mergedAliasIDs {
-						if v == oldID {
-							e.mergedAliasIDs[k] = cur.ID
-						}
-					}
-					newCdKey := fmt.Sprintf("host:%d:%s|%s|%s", cur.UID, cur.Pkg, strings.ToLower(cur.DstHost), strings.ToLower(cur.LeakType))
-					e.cooldownLedger[newCdKey] = cur.Ts
-
-					replacedInBatch := false
-					for ai := range added {
-						if added[ai].ID == oldID {
-							added[ai] = *cur
-							replacedInBatch = true
-						}
-					}
-					for ni := range toNotify {
-						if toNotify[ni].ID == oldID {
-							toNotify[ni] = *cur
-							replacedInBatch = true
-						}
-					}
-					if !replacedInBatch {
-						if staleAlertIDs == nil {
-							staleAlertIDs = make(map[string]bool)
-						}
-						staleAlertIDs[oldID] = true
-						toNotify = append(toNotify, *cur)
-					}
-				}
-				mergedCrossIface = true
-				break
-			}
-			if mergedCrossIface {
-				continue
-			}
+		if ev.Origin == leakOriginHost && ev.MAC == "" && e.mergeHostLocked(ev, &batch, conduitPkgs, conduitUIDs) {
+			continue
 		}
 
 		e.seenIDs[ev.ID] = ev.Ts
-		e.events = append(e.events, ev)
-		e.totalHits.Add(ev.HitCount)
-		if isHost {
-			e.hostHits.Add(ev.HitCount)
-		} else {
-			e.hotspotHits.Add(ev.HitCount)
-		}
-		added = append(added, ev)
+		ev.changedAt = e.eventsRevision + 1
+		e.events = append(e.events, *ev)
+		e.addHitsLocked(ev.Origin, ev.HitCount)
+		batch.added = append(batch.added, *ev)
 
-		var cdKey string
-		if isHost {
-			cdKey = fmt.Sprintf("host:%d:%s|%s|%s", ev.UID, ev.Pkg, strings.ToLower(ev.DstHost), strings.ToLower(ev.LeakType))
-		} else {
-			devKey := ev.MAC
-			if devKey == "" {
-				devKey = ev.SrcIP
-			}
-			cdKey = devKey + "|" + strings.ToLower(ev.DstHost) + "|" + strings.ToLower(ev.LeakType)
+		key := ev.cooldownKey()
+		if last, had := e.cooldownLedger[key]; had && cfg.CooldownSec > 0 && ev.Ts-last < int64(cfg.CooldownSec) {
+			continue
 		}
-		lastTs, had := e.cooldownLedger[cdKey]
-		inCooldown := had && cfg.CooldownSec > 0 && (ev.Ts-lastTs) < int64(cfg.CooldownSec)
-		if !inCooldown {
-			e.cooldownLedger[cdKey] = ev.Ts
-			toNotify = append(toNotify, ev)
-		}
+		e.cooldownLedger[key] = ev.Ts
+		batch.toNotify = append(batch.toNotify, *ev)
 	}
-
-	if len(e.events) > cfg.Capacity {
-		drop := len(e.events) - cfg.Capacity
-		e.events = append([]LeakEvent(nil), e.events[drop:]...)
-	}
-	seenLimit := cfg.Capacity * 4
-	if seenLimit < 2048 {
-		seenLimit = 2048
-	}
-	if len(e.seenIDs) > seenLimit {
-		keep := make(map[string]int64, len(e.events))
-		for _, it := range e.events {
-			keep[it.ID] = it.Ts
-		}
-		e.seenIDs = keep
-	}
-	if len(e.mergedAliasIDs) > seenLimit {
-		live := make(map[string]bool, len(e.events))
-		for _, it := range e.events {
-			live[it.ID] = true
-		}
-		nextAliases := make(map[string]string)
-		for k, v := range e.mergedAliasIDs {
-			if live[v] {
-				nextAliases[k] = v
-			}
-		}
-		e.mergedAliasIDs = nextAliases
-	}
-	if len(e.ignoredSeenIDs) > seenLimit {
-		e.ignoredSeenIDs = make(map[string]int64)
-	}
-	pruneNow := e.maxSeenTs
-	if pruneNow <= 0 {
-		pruneNow = time.Now().Unix()
-	}
-	e.pruneCooldownLedgerLocked(pruneNow)
-	e.pruneTombstonesLocked(pruneNow)
-
-	var subs []chan LeakEvent
-	if len(added) > 0 && len(e.subs) > 0 {
-		subs = make([]chan LeakEvent, 0, len(e.subs))
-		for ch := range e.subs {
-			subs = append(subs, ch)
-		}
+	e.trimEventsLocked()
+	if batch.changed || len(batch.added) != 0 {
+		e.eventsChangedLocked(batch.reset)
 	}
 	e.mu.Unlock()
 
-	if len(staleAlertIDs) > 0 {
-		e.purgeAlertsMatching(staleAlertIDs, nil, false)
+	if len(batch.staleAlertIDs) > 0 {
+		e.purgeAlertsMatching(batch.staleAlertIDs, nil, false)
 	}
-
-	for _, ev := range added {
-		for _, ch := range subs {
-			select {
-			case ch <- ev:
-			default:
-			}
+	if dir := e.srvHncDirSafe(); dir != "" && len(batch.toNotify) > 0 {
+		path := alert.NewConfig(dir).AlertsJSONLPath
+		for i := range batch.toNotify {
+			_ = alert.Append(path, batch.toNotify[i].asAlert())
+		}
+		// 状态栏只收批次信号，不接收任何事件字段。
+		if cfg.NotifyEnabled && e.emitNotify != nil {
+			e.emitNotify(dir, "security")
 		}
 	}
-	for _, ev := range toNotify {
-		if e.srv != nil && e.srv.hncDir != "" {
-			acfg := alert.NewConfig(e.srv.hncDir)
-			extra := map[string]interface{}{
-				"origin":    ev.Origin,
-				"dst_host":  ev.DstHost,
-				"leak_type": ev.LeakType,
-			}
-			alertMAC := ev.MAC
-			alertIP := ev.SrcIP
-			if ev.Origin == leakOriginHost {
-				alertMAC = ""
-				alertIP = ""
-				extra["uid"] = ev.UID
-				if ev.Pkg != "" {
-					extra["pkg"] = ev.Pkg
-				}
-				if ev.AppName != "" {
-					extra["app_name"] = ev.AppName
-				}
-				if ev.SrcIP != "" {
-					extra["src_ip"] = ev.SrcIP
-				}
-			}
-			_ = alert.Append(acfg.AlertsJSONLPath, alert.Alert{
-				ID:     ev.ID,
-				Ts:     ev.Ts,
-				Kind:   "leakguard",
-				MAC:    alertMAC,
-				IP:     alertIP,
-				Detail: fmt.Sprintf("%s 向 %s 明文传输 %s", ev.DeviceName, ev.DstHost, ev.LeakLabel),
-				Extra:  extra,
-			})
-		}
-	}
-	// 按批次合并，沿用事件冷却与模块开关。状态栏不接收任何事件字段。
-	if dir := e.srvHncDirSafe(); dir != "" && len(toNotify) > 0 && cfg.NotifyEnabled && e.emitNotify != nil {
-		e.emitNotify(dir, "security")
-	}
-	return added
+	return batch.added
 }
 
 func (e *leakGuardEngine) srvHncDirSafe() string {
@@ -2223,6 +2263,31 @@ func hostAppIdentityKey(ev LeakEvent) string {
 		return "app:" + an
 	}
 	return ""
+}
+
+// 版本仅在同一引擎内比较。清空代次另行持久化，重启不影响前端按事件 ID 保存的已读进度。
+type leakEventsVersion struct {
+	Epoch    string `json:"events_epoch"`
+	Revision uint64 `json:"events_revision"`
+	ClearSeq int64  `json:"clear_seq"`
+}
+
+func (e *leakGuardEngine) eventsVersionLocked() leakEventsVersion {
+	return leakEventsVersion{e.eventsEpoch, e.eventsRevision, e.clearSeq.Load()}
+}
+
+// 只合并唤醒信号。事件仍由有界窗口持有，订阅者从上次已交付的版本追赶，锁内不等慢读者。
+func (e *leakGuardEngine) eventsChangedLocked(reset bool) {
+	e.eventsRevision++
+	if reset {
+		e.lastResetRevision = e.eventsRevision
+	}
+	for ch := range e.subs {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
 }
 
 func (e *leakGuardEngine) snapshotPayload() map[string]any {
@@ -2255,6 +2320,10 @@ func (e *leakGuardEngine) snapshotPayloadFiltered(scopeFilter string) map[string
 	copy(undoStack, e.undoStack)
 	list := make([]LeakEvent, len(e.events))
 	copy(list, e.events)
+	version := e.eventsVersionLocked()
+	totalHits := max(e.totalHits.Load(), int64(len(list)))
+	hostHits, hotspotHits := e.hostHits.Load(), e.hotspotHits.Load()
+	ignoredHits, guardBlocks := e.ignoredHits.Load(), e.guardBlocks.Load()
 	e.mu.Unlock()
 
 	devSet := make(map[string]bool)
@@ -2281,7 +2350,6 @@ func (e *leakGuardEngine) snapshotPayloadFiltered(scopeFilter string) map[string
 			if ak := hostAppIdentityKey(ev); ak != "" {
 				appSet[ak] = true
 			}
-			ev.IsBlocked = sf != nil && sf.IsHostEventBlocked(ev.UID, ev.DstHost, ev.DstIP, ev.DstPort, ev.Proto)
 		} else {
 			if ev.MAC == "" && ev.SrcIP != "" {
 				if m := macByIP[ev.SrcIP]; m != "" {
@@ -2296,14 +2364,10 @@ func (e *leakGuardEngine) snapshotPayloadFiltered(scopeFilter string) map[string
 			} else if ev.SrcIP != "" {
 				devSet[ev.SrcIP] = true
 			}
-			blocked := matchBlockedHost(ev.DstHost, ev.MAC, cb, lgBlocked)
-			if !blocked && ev.DstIP != "" {
-				blocked = matchBlockedHost(ev.DstIP, ev.MAC, cb, lgBlocked)
-			}
-			ev.IsBlocked = blocked
-			if blocked && ev.DstHost != "" {
-				blockedHostSet[strings.ToLower(ev.DstHost)] = true
-			}
+		}
+		ev.IsBlocked = ev.blockedBy(sf, cb, lgBlocked)
+		if ev.Origin != leakOriginHost && ev.IsBlocked && ev.DstHost != "" {
+			blockedHostSet[strings.ToLower(ev.DstHost)] = true
 		}
 
 		hc := ev.HitCount
@@ -2320,14 +2384,6 @@ func (e *leakGuardEngine) snapshotPayloadFiltered(scopeFilter string) map[string
 		out = append(out, ev)
 	}
 
-	totalHits := e.totalHits.Load()
-	if int64(len(list)) > totalHits {
-		totalHits = int64(len(list))
-	}
-	hostHits := e.hostHits.Load()
-	hotspotHits := e.hotspotHits.Load()
-	ignoredHits := e.ignoredHits.Load()
-	guardBlocks := e.guardBlocks.Load()
 	affectedDevs := len(devSet)
 	affectedApps := len(appSet)
 	blockedDomains := len(blockedHostSet)
@@ -2340,6 +2396,9 @@ func (e *leakGuardEngine) snapshotPayloadFiltered(scopeFilter string) map[string
 		"ok":                   true,
 		"scope":                scopeFilter,
 		"events":               out,
+		"events_epoch":         version.Epoch,
+		"events_revision":      version.Revision,
+		"clear_seq":            version.ClearSeq,
 		"window_hits":          windowHits,
 		"total_hits":           totalHits,
 		"host_hits":            hostHits,
@@ -2398,6 +2457,10 @@ func (e *leakGuardEngine) summary() map[string]any {
 	undoCnt := len(e.undoStack)
 	list := make([]LeakEvent, len(e.events))
 	copy(list, e.events)
+	version := e.eventsVersionLocked()
+	totalHits := max(e.totalHits.Load(), int64(len(list)))
+	hostHits, hotspotHits := e.hostHits.Load(), e.hotspotHits.Load()
+	ignoredHits, guardBlocks := e.ignoredHits.Load(), e.guardBlocks.Load()
 	e.mu.Unlock()
 
 	var windowHits int64
@@ -2447,18 +2510,16 @@ func (e *leakGuardEngine) summary() map[string]any {
 		selfBlockedCnt = sf.BlockedDomainCount()
 	}
 
-	totalHits := e.totalHits.Load()
-	if int64(cnt) > totalHits {
-		totalHits = int64(cnt)
-	}
-
 	return map[string]any{
+		"events_epoch":         version.Epoch,
+		"events_revision":      version.Revision,
+		"clear_seq":            version.ClearSeq,
 		"window_hits":          windowHits,
 		"total_hits":           totalHits,
-		"host_hits":            e.hostHits.Load(),
-		"hotspot_hits":         e.hotspotHits.Load(),
-		"ignored_hits":         e.ignoredHits.Load(),
-		"guard_blocks":         e.guardBlocks.Load(),
+		"host_hits":            hostHits,
+		"hotspot_hits":         hotspotHits,
+		"ignored_hits":         ignoredHits,
+		"guard_blocks":         guardBlocks,
 		"buffered_events":      cnt,
 		"affected_devices":     len(devSet),
 		"affected_apps":        len(appSet),
@@ -2678,9 +2739,19 @@ func (s *server) apiLeakGuardStream(w http.ResponseWriter, r *http.Request) {
 		return true
 	}
 
-	subCh := make(chan LeakEvent, 64)
+	writeData := func(kind string, data any) bool {
+		b, err := json.Marshal(data)
+		prefix := ""
+		if kind == "ready" {
+			prefix = ": leakguard-stream-ready\n"
+		}
+		return err == nil && writeFrame(prefix+"event: "+kind+"\ndata: "+string(b)+"\n\n")
+	}
+
+	subCh := make(chan struct{}, 1)
 	eng.mu.Lock()
 	eng.subs[subCh] = struct{}{}
+	delivered := eng.eventsVersionLocked()
 	hbDur := eng.sseHeartbeat
 	eng.mu.Unlock()
 	defer func() {
@@ -2689,7 +2760,10 @@ func (s *server) apiLeakGuardStream(w http.ResponseWriter, r *http.Request) {
 		eng.mu.Unlock()
 	}()
 
-	if !writeFrame(": leakguard-stream-ready\nevent: ready\ndata: {\"ok\":true}\n\n") {
+	if !writeData("ready", struct {
+		leakEventsVersion
+		OK bool `json:"ok"`
+	}{delivered, true}) {
 		return
 	}
 
@@ -2706,21 +2780,49 @@ func (s *server) apiLeakGuardStream(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-ctx.Done():
 			return
-		case ev := <-subCh:
-			ev.Origin = normalizeLeakOrigin(ev.Origin)
-			if streamScope == leakScopeHotspot && ev.Origin != leakOriginHotspot {
+		case <-subCh:
+			eng.mu.Lock()
+			version := eng.eventsVersionLocked()
+			if version == delivered {
+				eng.mu.Unlock()
 				continue
 			}
-			if streamScope == leakScopeHost && ev.Origin != leakOriginHost {
-				continue
+			var batch []LeakEvent
+			for _, ev := range eng.events {
+				if ev.changedAt <= delivered.Revision {
+					continue
+				}
+				ev.Origin = normalizeLeakOrigin(ev.Origin)
+				if streamScope == leakScopeAll || ev.Origin == streamScope {
+					batch = append(batch, ev)
+				}
 			}
-			b, err := json.Marshal(ev)
-			if err != nil {
-				continue
+			count, hits := len(eng.events), eng.windowHitsLocked()
+			total := eng.totalHits.Load()
+			reset := eng.lastResetRevision > delivered.Revision
+			eng.mu.Unlock()
+
+			for _, ev := range batch {
+				if ctx.Err() != nil || !writeData("leak", struct {
+					LeakEvent
+					leakEventsVersion
+				}{ev, version}) {
+					return
+				}
 			}
-			if !writeFrame("event: leak\ndata: " + string(b) + "\n\n") {
+			// 不在按来源订阅的流里附带其他来源的计数。
+			if streamScope == leakScopeAll && !writeData("revision", struct {
+				leakEventsVersion
+				Previous   uint64 `json:"previous_revision"`
+				Updates    int    `json:"updates"`
+				Count      int    `json:"buffered_events"`
+				WindowHits int64  `json:"window_hits"`
+				TotalHits  int64  `json:"total_hits"`
+				Reset      bool   `json:"reset,omitempty"`
+			}{version, delivered.Revision, len(batch), count, hits, total, reset}) {
 				return
 			}
+			delivered = version
 		case <-pollTicker.C:
 			eng.syncFromDisk()
 		case <-hbTicker.C:
@@ -2729,6 +2831,13 @@ func (s *server) apiLeakGuardStream(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+}
+
+func writeLeakGuardPartial(w http.ResponseWriter, err error) {
+	writeJSON(w, http.StatusInternalServerError, map[string]any{
+		"ok": false, "status": actionStatusPartial, "error": "sync failed",
+		"detail": "设置已保存，运行状态或告警记录同步失败，请重试。" + err.Error(),
+	})
 }
 
 // apiLeakGuardClear POST /api/leakguard/clear
@@ -2741,38 +2850,48 @@ func (s *server) apiLeakGuardClear(w http.ResponseWriter, r *http.Request) {
 	if eng.maxSeenTs >= clrTs {
 		clrTs = eng.maxSeenTs + 1
 	}
+	next := eng.persistedStateLocked()
+	next.ClearedAt = clrTs
+	next.ClearSeq++
+	if err := eng.persistStateLocked(next); err != nil {
+		eng.mu.Unlock()
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "write state failed", "detail": err.Error()})
+		return
+	}
 	eng.events = nil
 	eng.seenIDs = make(map[string]int64)
 	eng.mergedAliasIDs = make(map[string]string)
 	eng.ignoredSeenIDs = make(map[string]int64)
 	eng.cooldownLedger = make(map[string]int64)
-	eng.hasEventsStat = false
+	eng.eventsStat = nil
 	eng.clearedAt = clrTs
 	eng.maxSeenTs = clrTs
-	seq := eng.clearSeq.Add(1)
+	eng.clearSeq.Store(next.ClearSeq)
+	eng.eventsChangedLocked(true)
+	version := eng.eventsVersionLocked()
 	eng.totalHits.Store(0)
 	eng.hostHits.Store(0)
 	eng.hotspotHits.Store(0)
+	var err error
 	if s.hncDir != "" {
-		_ = writeLeakGuardAtomic0600(eng.dpidEventsPath(), []byte("{\"events\":[]}\n"))
+		err = writeLeakGuardAtomic0600(eng.dpidEventsPath(), []byte("{\"events\":[]}\n"))
 	}
-	err := eng.saveStateLocked()
+	err = errors.Join(err, eng.writeCtrlFileLocked(now))
 	eng.mu.Unlock()
+	eng.notifySSEChanged()
+	if err == nil && s.hncDir != "" {
+		err = alert.PurgeLeakGuard(alert.NewConfig(s.hncDir), nil)
+	}
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "write ctrl failed", "detail": err.Error()})
+		writeLeakGuardPartial(w, err)
 		return
 	}
-	if s.hncDir != "" {
-		acfg := alert.NewConfig(s.hncDir)
-		if st, serr := os.Stat(acfg.AlertsJSONLPath); serr == nil && !st.IsDir() {
-			_ = alert.PurgeLeakGuard(acfg, nil)
-		}
-	}
-	eng.notifySSEChanged()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":         true,
-		"clear_seq":  seq,
-		"cleared_at": now,
+		"ok":              true,
+		"clear_seq":       version.ClearSeq,
+		"events_epoch":    version.Epoch,
+		"events_revision": version.Revision,
+		"cleared_at":      now,
 	})
 }
 
@@ -2818,18 +2937,25 @@ func (s *server) apiLeakGuardConfig(w http.ResponseWriter, r *http.Request) {
 		next.LockscreenMask = *req.LockscreenMask
 	}
 
+	state := eng.persistedStateLocked()
+	state.Config = next
+	if err := eng.persistStateLocked(state); err != nil {
+		eng.mu.Unlock()
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "write state failed", "detail": err.Error()})
+		return
+	}
 	eng.cfg = next
 	if len(eng.events) > next.Capacity {
 		eng.events = append([]LeakEvent(nil), eng.events[len(eng.events)-next.Capacity:]...)
+		eng.eventsChangedLocked(true)
 	}
-	err := eng.saveStateLocked()
+	err := eng.writeCtrlFileLocked(time.Now().Unix())
 	eng.mu.Unlock()
-
+	eng.notifySSEChanged()
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "write ctrl failed", "detail": err.Error()})
+		writeLeakGuardPartial(w, err)
 		return
 	}
-	eng.notifySSEChanged()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":     true,
 		"config": next,
@@ -2851,6 +2977,16 @@ func sanitizeLeakAppIdentityParams(uid int, pkg string) (int, string) {
 		return uid, ""
 	}
 	return uid, p
+}
+
+func (e *leakGuardEngine) persistIgnoreRulesLocked(rules []dpidlg.IgnoreRule) error {
+	next := e.persistedStateLocked()
+	next.IgnoreRules = rules
+	if err := e.persistStateLocked(next); err != nil {
+		return err
+	}
+	e.ignoreRules = rules
+	return nil
 }
 
 // apiLeakGuardWhitelist POST /api/leakguard/whitelist
@@ -2899,10 +3035,11 @@ func (s *server) apiLeakGuardWhitelist(w http.ResponseWriter, r *http.Request) {
 		}
 
 		eng.mu.Lock()
+		rulesOut := slices.Clone(eng.ignoreRules)
 		uk := rule.UniqueKey()
 		existsIdx := -1
-		for i := range eng.ignoreRules {
-			if eng.ignoreRules[i].UniqueKey() == uk {
+		for i := range rulesOut {
+			if rulesOut[i].UniqueKey() == uk {
 				existsIdx = i
 				break
 			}
@@ -2917,25 +3054,30 @@ func (s *server) apiLeakGuardWhitelist(w http.ResponseWriter, r *http.Request) {
 				})
 				return
 			}
-			eng.ignoreRules = append(eng.ignoreRules, rule)
+			rulesOut = append(rulesOut, rule)
 		} else {
 			if rule.Note != "" {
-				eng.ignoreRules[existsIdx].Note = rule.Note
+				rulesOut[existsIdx].Note = rule.Note
 			}
-			rule = eng.ignoreRules[existsIdx]
+			rule = rulesOut[existsIdx]
+		}
+		if err := eng.persistIgnoreRulesLocked(rulesOut); err != nil {
+			eng.mu.Unlock()
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "write whitelist failed", "detail": err.Error()})
+			return
 		}
 		purged, purgedIDs := eng.purgeIgnoredEventsWithIDsLocked()
 		winHits := eng.windowHitsLocked()
-		rulesOut := make([]dpidlg.IgnoreRule, len(eng.ignoreRules))
-		copy(rulesOut, eng.ignoreRules)
-		saveErr := eng.saveStateLocked()
+		saveErr := eng.writeCtrlFileLocked(time.Now().Unix())
 		eng.mu.Unlock()
+		eng.notifySSEChanged()
+		if saveErr == nil {
+			saveErr = eng.purgeAlertsMatching(purgedIDs, rulesOut, false)
+		}
 		if saveErr != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "write whitelist failed", "detail": saveErr.Error()})
+			writeLeakGuardPartial(w, saveErr)
 			return
 		}
-		eng.purgeAlertsMatching(purgedIDs, rulesOut, false)
-		eng.notifySSEChanged()
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":            true,
 			"action":        "add",
@@ -2945,10 +3087,10 @@ func (s *server) apiLeakGuardWhitelist(w http.ResponseWriter, r *http.Request) {
 			"ignore_rules":  rulesOut,
 		})
 
-	case "remove":
+	case "remove", "clear":
 		targetID := strings.TrimSpace(req.ID)
 		var targetKey string
-		if targetID == "" {
+		if act == "remove" && targetID == "" {
 			if strings.TrimSpace(req.DstHost) == "" {
 				writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "bad params", "detail": "id or dst_host is required for remove"})
 				return
@@ -2972,24 +3114,27 @@ func (s *server) apiLeakGuardWhitelist(w http.ResponseWriter, r *http.Request) {
 		kept := make([]dpidlg.IgnoreRule, 0, len(eng.ignoreRules))
 		removed := 0
 		for _, cur := range eng.ignoreRules {
-			if (targetID != "" && cur.ID == targetID) || (targetKey != "" && cur.UniqueKey() == targetKey) {
+			if act == "clear" || (targetID != "" && cur.ID == targetID) || (targetKey != "" && cur.UniqueKey() == targetKey) {
 				removed++
 				continue
 			}
 			kept = append(kept, cur)
 		}
-		eng.ignoreRules = kept
-		if removed > 0 {
+		if err := eng.persistIgnoreRulesLocked(kept); err != nil {
+			eng.mu.Unlock()
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "write whitelist failed", "detail": err.Error()})
+			return
+		}
+		if removed > 0 || act == "clear" {
 			eng.ignoredSeenIDs = make(map[string]int64)
-			eng.hasEventsStat = false
+			eng.eventsStat = nil
 		}
 		winHits := eng.windowHitsLocked()
-		rulesOut := make([]dpidlg.IgnoreRule, len(eng.ignoreRules))
-		copy(rulesOut, eng.ignoreRules)
-		saveErr := eng.saveStateLocked()
+		saveErr := eng.writeCtrlFileLocked(time.Now().Unix())
 		eng.mu.Unlock()
 		if saveErr != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "write whitelist failed", "detail": saveErr.Error()})
+			eng.notifySSEChanged()
+			writeLeakGuardPartial(w, saveErr)
 			return
 		}
 		if removed > 0 {
@@ -3001,38 +3146,10 @@ func (s *server) apiLeakGuardWhitelist(w http.ResponseWriter, r *http.Request) {
 		eng.notifySSEChanged()
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":           true,
-			"action":       "remove",
+			"action":       act,
 			"removed":      removed,
 			"window_hits":  winHits,
-			"ignore_rules": rulesOut,
-		})
-
-	case "clear":
-		eng.mu.Lock()
-		removed := len(eng.ignoreRules)
-		eng.ignoreRules = nil
-		eng.ignoredSeenIDs = make(map[string]int64)
-		eng.hasEventsStat = false
-		winHits := eng.windowHitsLocked()
-		saveErr := eng.saveStateLocked()
-		eng.mu.Unlock()
-		if saveErr != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "write whitelist failed", "detail": saveErr.Error()})
-			return
-		}
-		if removed > 0 {
-			eng.syncFromDisk()
-			eng.mu.Lock()
-			winHits = eng.windowHitsLocked()
-			eng.mu.Unlock()
-		}
-		eng.notifySSEChanged()
-		writeJSON(w, http.StatusOK, map[string]any{
-			"ok":           true,
-			"action":       "clear",
-			"removed":      removed,
-			"window_hits":  winHits,
-			"ignore_rules": []dpidlg.IgnoreRule{},
+			"ignore_rules": kept,
 		})
 
 	default:
@@ -3040,477 +3157,538 @@ func (s *server) apiLeakGuardWhitelist(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// apiLeakGuardBlockDomain POST /api/leakguard/block-domain
-// 支持 action: "block" | "unblock", target_scope: "hotspot" | "host" | "both",
-// 集成三级共享基础设施防误杀守卫、空 MAC 爆炸半径防呆、also_ip 共享 IP 剥离、本机 HNC_SELF_DNS / 按应用 UID 公网 IP 封禁联动与 10 条撤销栈。
-func (s *server) apiLeakGuardBlockDomain(w http.ResponseWriter, r *http.Request) {
+// 同一份目标用于执行、撤销与回读。用户选择的应用信息只参与本次操作。
+type leakBlockApp struct {
+	pkg, name string
+	packages  []string
+}
+
+type leakBlockRequest struct {
+	action, mac, alsoIP string
+	force, allDevices   bool
+	target              LeakBlockUndoEntry
+	app                 leakBlockApp
+}
+
+func (entry LeakBlockUndoEntry) includesHotspot() bool {
+	return entry.TargetScope == leakTargetScopeHotspot || entry.TargetScope == leakTargetScopeBoth
+}
+
+func (entry LeakBlockUndoEntry) includesHost() bool {
+	return entry.TargetScope == leakTargetScopeHost || entry.TargetScope == leakTargetScopeBoth
+}
+
+func rejectLeakRequest(w http.ResponseWriter, code, detail string) {
+	writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": code, "detail": detail})
+}
+
+func readLeakBlockRequest(w http.ResponseWriter, r *http.Request) *leakBlockRequest {
 	var req struct {
-		Action      string `json:"action"`
-		Scope       string `json:"scope"`
-		TargetScope string `json:"target_scope"`
-		DstHost     string `json:"dst_host"`
-		MAC         string `json:"mac"`
-		UID         int    `json:"uid"`
-		Pkg         string `json:"pkg"`
-		AppName     string `json:"app_name"`
-		Force       bool   `json:"force"`
-		AlsoIP      string `json:"also_ip"`
+		Action      string   `json:"action"`
+		Scope       string   `json:"scope"`
+		TargetScope string   `json:"target_scope"`
+		DstHost     string   `json:"dst_host"`
+		MAC         string   `json:"mac"`
+		UID         int      `json:"uid"`
+		Pkg         string   `json:"pkg"`
+		Packages    []string `json:"packages"`
+		AppName     string   `json:"app_name"`
+		Force       bool     `json:"force"`
+		AlsoIP      string   `json:"also_ip"`
 	}
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "bad json", "detail": err.Error()})
-		return
+		rejectLeakRequest(w, "bad json", err.Error())
+		return nil
 	}
-	act := strings.ToLower(strings.TrimSpace(req.Action))
-	if act == "" {
-		act = "block"
-	}
+	act := cmp.Or(strings.ToLower(strings.TrimSpace(req.Action)), "block")
 	if act != "block" && act != "unblock" {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "bad params", "detail": "action must be block|unblock"})
-		return
+		rejectLeakRequest(w, "bad params", "action must be block|unblock")
+		return nil
 	}
-	targetScope, tsOK := parseLeakTargetScope(req.TargetScope)
-	if !tsOK {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "bad params", "detail": "target_scope must be hotspot|host|both"})
-		return
-	}
-	doHotspot := targetScope == leakTargetScopeHotspot || targetScope == leakTargetScopeBoth
-	doHost := targetScope == leakTargetScopeHost || targetScope == leakTargetScopeBoth
-
-	reqScope := strings.ToLower(strings.TrimSpace(req.Scope))
-	if reqScope != "" && reqScope != "device" && reqScope != "global" {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "bad params", "detail": "scope must be device|global"})
-		return
-	}
-	reqMAC := strings.ToLower(strings.TrimSpace(req.MAC))
-	reqUID, reqPkg := sanitizeLeakAppIdentityParams(req.UID, req.Pkg)
-
-	if targetScope == leakTargetScopeHotspot {
-		// 空 MAC 爆炸半径防呆: 纯热点非显式全局封禁(scope != "global")时严禁因空 MAC 退化为全热点所有设备集体封禁!
-		if reqScope != "global" {
-			if reqMAC == "" {
-				writeJSON(w, http.StatusBadRequest, map[string]any{
-					"ok":          false,
-					"error":       "bad params",
-					"reason_code": "missing_mac",
-					"detail":      "非全局封禁必须指定有效的目标设备 mac（如需全热点封禁请显式传 scope:\"global\"，或仅封本机传 target_scope:\"host\"）",
-				})
-				return
-			}
-			if !validMAC(reqMAC) {
-				writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "bad params", "detail": "invalid mac"})
-				return
-			}
-		} else if reqMAC != "" && reqMAC != "all" && reqMAC != "*" && !validMAC(reqMAC) {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "bad params", "detail": "invalid mac"})
-			return
-		}
-	} else if targetScope == leakTargetScopeBoth {
-		if reqMAC != "" && reqMAC != "all" && reqMAC != "*" && !validMAC(reqMAC) {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "bad params", "detail": "invalid mac"})
-			return
-		}
-		if reqMAC == "" && reqScope == "" {
-			reqScope = "global"
-		}
-	} else if reqMAC != "" && reqMAC != "all" && reqMAC != "*" && !validMAC(reqMAC) {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "bad params", "detail": "invalid mac"})
-		return
-	}
-
-	kind, normVal, ok := normalizeBlockTarget(req.DstHost)
+	targetScope, ok := parseLeakTargetScope(req.TargetScope)
 	if !ok {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "bad params", "detail": "invalid dst_host (domain or public IP required)"})
-		return
+		rejectLeakRequest(w, "bad params", "target_scope must be hotspot|host|both")
+		return nil
 	}
-	if doHost && kind == "domain" {
-		if nd, derr := normalizeSelfDNSBlockDomain(normVal); derr != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "bad params", "detail": derr.Error()})
-			return
-		} else {
-			normVal = nd
+	scope := strings.ToLower(strings.TrimSpace(req.Scope))
+	if scope != "" && scope != "device" && scope != "global" {
+		rejectLeakRequest(w, "bad params", "scope must be device|global")
+		return nil
+	}
+	mac := strings.ToLower(strings.TrimSpace(req.MAC))
+	uid, pkg := sanitizeLeakAppIdentityParams(req.UID, req.Pkg)
+	// 仅热点且未显式指定全局时，不能把缺失设备当作全热点。
+	requireDevice := targetScope == leakTargetScopeHotspot && scope != "global"
+	if requireDevice && mac == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"ok":          false,
+			"error":       "bad params",
+			"reason_code": "missing_mac",
+			"detail":      "非全局封禁必须指定有效的目标设备 mac（如需全热点封禁请显式传 scope:\"global\"，或仅封本机传 target_scope:\"host\"）",
+		})
+		return nil
+	}
+	wildcard := mac == "" || mac == "all" || mac == "*"
+	if (requireDevice || !wildcard) && !validMAC(mac) {
+		rejectLeakRequest(w, "bad params", "invalid mac")
+		return nil
+	}
+	if targetScope == leakTargetScopeBoth && mac == "" && scope == "" {
+		scope = "global"
+	}
+	kind, value, ok := normalizeBlockTarget(req.DstHost)
+	if !ok {
+		rejectLeakRequest(w, "bad params", "invalid dst_host (domain or public IP required)")
+		return nil
+	}
+	target := LeakBlockUndoEntry{Kind: kind, DstHost: value, TargetScope: targetScope, UID: uid}
+	if target.includesHost() && kind == "domain" {
+		domain, err := normalizeSelfDNSBlockDomain(value)
+		if err != nil {
+			rejectLeakRequest(w, "bad params", err.Error())
+			return nil
 		}
+		target.DstHost = domain
 	}
-	if doHost && kind == "ip" {
-		if targetScope == leakTargetScopeHost && reqUID <= 0 {
+	if target.includesHost() && kind == "ip" {
+		if targetScope == leakTargetScopeHost && uid <= 0 {
 			writeJSON(w, http.StatusBadRequest, map[string]any{
 				"ok":          false,
 				"error":       "bad params",
 				"reason_code": "missing_uid",
 				"detail":      "本机公网 IP 封禁必须指定有效的目标应用 uid",
 			})
-			return
+			return nil
 		}
-		if reqUID > 0 && (isProtectedSelfFirewallSystemUID(reqUID) || reqUID > selfFirewallMaxAppUID) {
-			writeJSON(w, http.StatusBadRequest, map[string]any{
-				"ok":     false,
-				"error":  "protected_uid",
-				"detail": fmt.Sprintf("禁止对系统/隔离进程 UID=%d 执行本机公网 IP 封禁", reqUID),
-			})
-			return
+		if uid > 0 && (isProtectedSelfFirewallSystemUID(uid) || uid > selfFirewallMaxAppUID) {
+			rejectLeakRequest(w, "protected_uid", fmt.Sprintf("禁止对系统/隔离进程 UID=%d 执行本机公网 IP 封禁", uid))
+			return nil
 		}
 	}
+	return &leakBlockRequest{
+		action: act, mac: mac, alsoIP: req.AlsoIP, force: req.Force,
+		allDevices: scope == "global" && wildcard,
+		target:     target, app: leakBlockApp{pkg: pkg, name: req.AppName, packages: req.Packages},
+	}
+}
 
-	st := s.v6State()
-	eng := st.leakGuard
-	sf := st.selfFirewall
-
-	var guardDecision leakBlockGuardDecision
-	if act == "block" {
-		guardDecision = evaluateScopedLeakBlockGuard(s, kind, normVal, targetScope)
-		if targetScope == leakTargetScopeBoth && kind == "ip" && reqUID > 0 && guardDecision.Level != leakGuardLevelHardBlock {
-			if hostGuard := evaluateScopedLeakBlockGuard(s, "ip", normVal, leakTargetScopeHost); hostGuard.Level == leakGuardLevelHardBlock {
-				guardDecision = hostGuard
+func (s *server) checkLeakBlock(w http.ResponseWriter, eng *leakGuardEngine, req *leakBlockRequest) (leakBlockGuardDecision, bool) {
+	var guard leakBlockGuardDecision
+	target := req.target
+	if req.action == "block" {
+		guard = evaluateScopedLeakBlockGuard(s, target.Kind, target.DstHost, target.TargetScope)
+		if target.TargetScope == leakTargetScopeBoth && target.Kind == "ip" && target.UID > 0 && guard.Level != leakGuardLevelHardBlock {
+			if host := evaluateScopedLeakBlockGuard(s, "ip", target.DstHost, leakTargetScopeHost); host.Level == leakGuardLevelHardBlock {
+				guard = host
 			}
 		}
-		if guardDecision.Level == leakGuardLevelHardBlock {
+		if guard.Level == leakGuardLevelHardBlock || (guard.Level == leakGuardLevelWarnConfirm && !req.force) {
 			eng.guardBlocks.Add(1)
-			writeJSON(w, http.StatusConflict, map[string]any{
+			resp := map[string]any{
 				"ok":           false,
 				"error":        "guard_hard_block",
-				"guard_level":  leakGuardLevelHardBlock,
-				"target_scope": targetScope,
-				"vendor":       guardDecision.Vendor,
-				"category":     guardDecision.Category,
-				"dst_host":     normVal,
-				"detail":       guardDecision.Detail,
-			})
-			return
-		}
-		if guardDecision.Level == leakGuardLevelWarnConfirm && !req.Force {
-			eng.guardBlocks.Add(1)
-			writeJSON(w, http.StatusConflict, map[string]any{
-				"ok":               false,
-				"error":            "guard_warn_confirm",
-				"guard_level":      leakGuardLevelWarnConfirm,
-				"requires_confirm": true,
-				"target_scope":     targetScope,
-				"vendor":           guardDecision.Vendor,
-				"category":         guardDecision.Category,
-				"dst_host":         normVal,
-				"detail":           guardDecision.Detail,
-			})
-			return
+				"guard_level":  guard.Level,
+				"target_scope": target.TargetScope,
+				"vendor":       guard.Vendor,
+				"category":     guard.Category,
+				"dst_host":     target.DstHost,
+				"detail":       guard.Detail,
+			}
+			if guard.Level == leakGuardLevelWarnConfirm {
+				resp["error"], resp["requires_confirm"] = "guard_warn_confirm", true
+			}
+			writeJSON(w, http.StatusConflict, resp)
+			return guard, false
 		}
 	}
-	if doHost && kind == "ip" && reqUID > 0 {
-		if _, perr := parseAndValidateSelfBlockTarget(normVal); perr != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]any{
-				"ok":     false,
-				"error":  "bad params",
-				"detail": perr.Error(),
-			})
-			return
+	if target.includesHost() && target.Kind == "ip" && target.UID > 0 {
+		if _, err := parseAndValidateSelfBlockTarget(target.DstHost); err != nil {
+			rejectLeakRequest(w, "bad params", err.Error())
+			return guard, false
 		}
 	}
+	return guard, true
+}
 
-	if !s.lockFilterWrite(w, r, targetScope == leakTargetScopeBoth) {
+// 全局操作只在引擎锁内收集事件中的候选设备。检查保护名单和读取其他文件时已解锁。
+func (s *server) leakBlockMACs(eng *leakGuardEngine, req *leakBlockRequest) []string {
+	if !req.allDevices {
+		return []string{req.mac}
+	}
+	value := req.target.DstHost
+	var candidates []string
+	eng.mu.Lock()
+	for _, ev := range eng.events {
+		if !validMAC(ev.MAC) {
+			continue
+		}
+		_, host, ok := normalizeBlockTarget(ev.DstHost)
+		if !ok {
+			host = strings.ToLower(ev.DstHost)
+		}
+		if host == value || strings.HasSuffix(host, "."+value) || ev.DstIP == value {
+			candidates = append(candidates, ev.MAC)
+		}
+	}
+	eng.mu.Unlock()
+	macs := make(map[string]bool)
+	for _, mac := range candidates {
+		if !isProtectedMAC(s.hncDir, mac) {
+			macs[mac] = true
+		}
+	}
+	for mac := range s.deviceIPsByMAC() {
+		if validMAC(mac) && !isProtectedMAC(s.hncDir, mac) {
+			macs[mac] = true
+		}
+	}
+	if req.action == "block" {
+		macs["00:00:00:00:00:00"] = true
+	} else {
+		for _, item := range readConnBlocks(s.hncDir).Items {
+			if item.Kind == req.target.Kind && strings.EqualFold(item.Value, value) && validMAC(item.MAC) {
+				macs[item.MAC] = true
+			}
+		}
+	}
+	var targets []string
+	for mac := range macs {
+		targets = append(targets, mac)
+	}
+	sort.Strings(targets)
+	return targets
+}
+
+func (s *server) leakAdditionalIP(req *leakBlockRequest) (add, skipped, vendor string) {
+	if req.action != "block" || req.target.Kind != "domain" || strings.TrimSpace(req.alsoIP) == "" {
+		return "", "", ""
+	}
+	kind, ip, ok := normalizeBlockTarget(req.alsoIP)
+	if !ok || kind != "ip" {
+		return "", "", ""
+	}
+	if shared, vendor := detectSharedInfraTarget(s, req.target.DstHost, ip); shared {
+		return "", ip, vendor
+	}
+	return ip, "", ""
+}
+
+// 热点按实际变更条数计数，本机成功执行一次加一。只有新增的本机 IP 操作需要保存 UID。
+type leakBlockResult struct {
+	applied int
+	detail  string
+	hostUID int
+}
+
+func (r *leakBlockResult) applyHost(sf *selfFirewallEngine, target LeakBlockUndoEntry, action string, app leakBlockApp) (string, error) {
+	if !target.includesHost() || sf == nil {
+		return "", nil
+	}
+	var detail string
+	switch {
+	case target.Kind == "domain" && action == "block":
+		// 上游已完成共享基础设施确认。
+		if _, _, _, err := sf.BlockDomain(target.DstHost, true); err != nil {
+			return "self_dns_block_failed", err
+		}
+		detail = "self dns blocked: " + target.DstHost
+	case target.Kind == "domain":
+		if _, _, err := sf.UnblockDomain(target.DstHost); err != nil {
+			return "self_dns_unblock_failed", err
+		}
+		detail = "self dns unblocked: " + target.DstHost
+	case target.Kind == "ip" && target.UID > 0 && action == "block":
+		if _, _, err := sf.AddUIDBlockTarget(target.UID, target.DstHost, app.pkg, app.name, app.packages...); err != nil {
+			return "self_uid_block_failed", err
+		}
+		r.hostUID = target.UID
+		detail = fmt.Sprintf("self uid(%d) ip blocked: %s", target.UID, target.DstHost)
+	case target.Kind == "ip" && target.UID > 0:
+		// 普通解封可以携带本次选择的应用包，撤销只使用已保存的 UID。
+		if app.pkg != "" || app.packages != nil {
+			if _, _, err := sf.confirmUIDSelection(target.UID, app.pkg, app.packages, true); err != nil {
+				return "self_uid_unblock_failed", err
+			}
+		}
+		if _, err := sf.RemoveUIDBlockTarget(target.UID, target.DstHost); err != nil {
+			return "self_uid_unblock_failed", err
+		}
+		detail = fmt.Sprintf("self uid(%d) ip unblocked: %s", target.UID, target.DstHost)
+	default:
+		return "", nil
+	}
+	r.applied++
+	if r.detail != "" {
+		detail = r.detail + "; " + detail
+	}
+	r.detail = detail
+	return "", nil
+}
+
+func (entry LeakBlockUndoEntry) selfBlocked(sf *selfFirewallEngine) bool {
+	if sf == nil {
+		return false
+	}
+	if entry.Kind == "domain" {
+		return sf.IsDomainBlocked(entry.DstHost)
+	}
+	return entry.Kind == "ip" && entry.UID > 0 && sf.IsHostEventBlocked(entry.UID, "", entry.DstHost, 80, "tcp")
+}
+
+func writeLeakHostFailure(w http.ResponseWriter, err error, code string) {
+	if errors.Is(err, errSelfFirewallCommitted) {
+		writeActionResp(w, http.StatusInternalServerError, selfFirewallWriteFailure(err))
+		return
+	}
+	var validation *selfFirewallValidationError
+	if errors.As(err, &validation) {
+		code = validation.Code
+	}
+	status := http.StatusBadRequest
+	if code == "conflict" {
+		status = http.StatusConflict
+	}
+	writeJSON(w, status, map[string]any{"ok": false, "error": code, "detail": err.Error()})
+}
+
+// 调用方持有 actionMu。规则读取与 DNS、SSE 刷新在引擎锁外进行。
+// 撤销在执行前已取走记录，保存失败要恢复原栈。普通操作保留已生效的状态并报告部分失败。
+func (s *server) finishLeakBlock(eng *leakGuardEngine, action string, entry LeakBlockUndoEntry, previous []LeakBlockUndoEntry) (int, error) {
+	cb := readConnBlocks(s.hncDir)
+	now := time.Now().Unix()
+	eng.mu.Lock()
+	if entry.includesHotspot() {
+		for _, value := range []string{entry.DstHost, entry.AlsoIP} {
+			if value == "" {
+				continue
+			}
+			if action == "block" {
+				eng.blockedTargets[value] = true
+				eng.deleteTombstoneLocked(value)
+			} else if !hasAnyDeviceConnBlock(cb, value) {
+				delete(eng.blockedTargets, value)
+				eng.setTombstoneLocked(value, now)
+			}
+		}
+	}
+	switch action {
+	case "block":
+		if entry.ID != "" {
+			entry.CreatedAt = now
+			entry.MACs = slices.Clone(entry.MACs)
+			eng.pushUndoLocked(entry)
+		}
+	case "unblock":
+		eng.pruneUndoOnUnblockLocked(entry.Kind, entry.DstHost, entry.MACs, entry.TargetScope, entry.UID)
+	}
+	eng.recomputeEventsBlockedLocked(cb)
+	err := eng.saveStateLocked()
+	if err != nil && previous != nil {
+		eng.undoStack = previous
+	}
+	count := len(eng.undoStack)
+	eng.mu.Unlock()
+	if entry.includesHotspot() {
+		s.refreshDNSTKBlocklist(time.Now())
+	}
+	eng.notifySSEChanged()
+	return count, err
+}
+
+// apiLeakGuardBlockDomain POST /api/leakguard/block-domain
+func (s *server) apiLeakGuardBlockDomain(w http.ResponseWriter, r *http.Request) {
+	req := readLeakBlockRequest(w, r)
+	if req == nil {
+		return
+	}
+	st := s.v6State()
+	eng, sf := st.leakGuard, st.selfFirewall
+	guard, ok := s.checkLeakBlock(w, eng, req)
+	if !ok {
+		return
+	}
+	target := req.target
+	if !s.lockFilterWrite(w, r, target.TargetScope == leakTargetScopeBoth) {
 		return
 	}
 	defer s.actionMu.Unlock()
-	var (
-		targetMACs                                 []string
-		applied                                    int
-		lastDetail                                 string
-		skippedSharedIP                            bool
-		skippedIPVendor, blockedAlsoIP, normAlsoIP string
-		unblockedIPs                               []string
-		batch                                      leakFilterBatch
-		undoID                                     string
-	)
-	if act == "block" {
-		sum := sha1.Sum([]byte(fmt.Sprintf("%d|%s|%s|%s|%d|%s", time.Now().UnixNano(), targetScope, kind, normVal, reqUID, reqMAC)))
-		undoID = "ub_" + hex.EncodeToString(sum[:6])
+	if req.action == "block" {
+		sum := sha1.Sum([]byte(fmt.Sprintf("%d|%s|%s|%s|%d|%s", time.Now().UnixNano(), target.TargetScope, target.Kind, target.DstHost, target.UID, req.mac)))
+		target.ID = "ub_" + hex.EncodeToString(sum[:6])
 	}
-
-	if doHotspot {
-		if reqScope != "global" {
-			targetMACs = []string{reqMAC}
-		} else if reqMAC != "" && reqMAC != "all" && reqMAC != "*" {
-			targetMACs = []string{reqMAC}
-		} else {
-			macSet := make(map[string]bool)
-			var evCandMACs []string
-			eng.mu.Lock()
-			for _, ev := range eng.events {
-				if validMAC(ev.MAC) {
-					_, evHost, hok := normalizeBlockTarget(ev.DstHost)
-					if !hok {
-						evHost = strings.ToLower(ev.DstHost)
-					}
-					if evHost == normVal || strings.HasSuffix(evHost, "."+normVal) || ev.DstIP == normVal {
-						evCandMACs = append(evCandMACs, ev.MAC)
-					}
-				}
-			}
-			eng.mu.Unlock()
-			for _, em := range evCandMACs {
-				if !isProtectedMAC(s.hncDir, em) {
-					macSet[em] = true
-				}
-			}
-			for mac := range s.deviceIPsByMAC() {
-				if validMAC(mac) && !isProtectedMAC(s.hncDir, mac) {
-					macSet[mac] = true
-				}
-			}
-			if act == "block" {
-				macSet["00:00:00:00:00:00"] = true
-			}
-			if act == "unblock" {
-				for _, it := range readConnBlocks(s.hncDir).Items {
-					if it.Kind == kind && strings.EqualFold(it.Value, normVal) && validMAC(it.MAC) {
-						macSet[it.MAC] = true
-					}
-				}
-			}
-			for m := range macSet {
-				targetMACs = append(targetMACs, m)
-			}
-			sort.Strings(targetMACs)
-		}
-
-		addIP := ""
-		if raw := strings.TrimSpace(req.AlsoIP); raw != "" && kind == "domain" {
-			if k, ip, ok := normalizeBlockTarget(raw); ok && k == "ip" {
-				normAlsoIP = ip
-				if act == "block" {
-					if shared, vendor := detectSharedInfraTarget(s, normVal, ip); shared {
-						skippedSharedIP, skippedIPVendor = true, vendor
-					} else {
-						addIP = ip
-					}
-				}
-			}
-		}
-		result := batch.apply(s, act, kind, normVal, addIP, undoID, targetMACs)
+	var batch leakFilterBatch
+	var skippedIP, skippedVendor string
+	if target.includesHotspot() {
+		target.MACs = s.leakBlockMACs(eng, req)
+		var addIP string
+		addIP, skippedIP, skippedVendor = s.leakAdditionalIP(req)
+		result := batch.apply(s, req.action, target.Kind, target.DstHost, addIP, target.ID, target.MACs)
 		if !result.OK && result.stepState("config") != actionStepVerified {
 			writeActionResp(w, actionHTTPStatus(result), result)
 			return
 		}
-		// 落盘成功但未完全同步时同样保留撤销凭据，避免故障后的条目无人认领。
-		applied, lastDetail = batch.count, result.Detail
-		if act == "block" {
-			blockedAlsoIP = batch.also
-		} else if batch.also != "" {
-			unblockedIPs = append(unblockedIPs, batch.also)
-		}
-		if act == "block" && !doHost && batch.count == 0 && batch.also == "" {
-			undoID = ""
+		// 落盘后即使同步未完成，也保留本次实际新增规则的撤销凭据。
+		target.AlsoIP = batch.also
+		if !target.includesHost() && batch.count == 0 && batch.also == "" {
+			target.ID = ""
 		}
 	}
-
-	if doHost && kind == "domain" && sf != nil {
-		if act == "block" {
-			// 上方已完成三级基础设施守卫确认, 此处传 force=true 直接落盘并同步 HNC_SELF_DNS
-			if _, _, _, herr := sf.BlockDomain(normVal, true); herr != nil {
-				if doHotspot && !batch.rollback(s, w) {
-					return
-				}
-				writeJSON(w, http.StatusBadRequest, map[string]any{
-					"ok":     false,
-					"error":  "self_dns_block_failed",
-					"detail": herr.Error(),
-				})
-				return
-			}
-			applied++
-			if lastDetail == "" {
-				lastDetail = "self dns blocked: " + normVal
-			} else {
-				lastDetail = lastDetail + "; self dns blocked: " + normVal
-			}
-		} else {
-			if _, _, herr := sf.UnblockDomain(normVal); herr != nil {
-				if doHotspot && !batch.rollback(s, w) {
-					return
-				}
-				writeJSON(w, http.StatusBadRequest, map[string]any{
-					"ok":     false,
-					"error":  "self_dns_unblock_failed",
-					"detail": herr.Error(),
-				})
-				return
-			}
-			applied++
-			if lastDetail == "" {
-				lastDetail = "self dns unblocked: " + normVal
-			} else {
-				lastDetail = lastDetail + "; self dns unblocked: " + normVal
-			}
+	changes := leakBlockResult{applied: batch.count, detail: batch.result.Detail}
+	if code, err := changes.applyHost(sf, target, req.action, req.app); err != nil {
+		if !target.includesHotspot() || batch.rollback(s, w) {
+			writeLeakHostFailure(w, err, code)
 		}
+		return
 	}
 
-	hostUndoUID := 0
-	if doHost && kind == "ip" && reqUID > 0 && sf != nil {
-		if act == "block" {
-			if _, _, herr := sf.AddUIDBlockTarget(reqUID, normVal, reqPkg, req.AppName); herr != nil {
-				if doHotspot && !batch.rollback(s, w) {
-					return
-				}
-				errCode := "self_uid_block_failed"
-				errDetail := herr.Error()
-				var verr *selfFirewallValidationError
-				if errors.As(herr, &verr) && verr != nil {
-					errCode = verr.Code
-					errDetail = verr.Detail
-				}
-				writeJSON(w, http.StatusBadRequest, map[string]any{
-					"ok":     false,
-					"error":  errCode,
-					"detail": errDetail,
-				})
-				return
-			}
-			hostUndoUID = reqUID
-			applied++
-			if lastDetail == "" {
-				lastDetail = fmt.Sprintf("self uid(%d) ip blocked: %s", reqUID, normVal)
-			} else {
-				lastDetail = fmt.Sprintf("%s; self uid(%d) ip blocked: %s", lastDetail, reqUID, normVal)
-			}
-		} else {
-			if _, herr := sf.RemoveUIDBlockTarget(reqUID, normVal); herr != nil {
-				if doHotspot && !batch.rollback(s, w) {
-					return
-				}
-				errCode := "self_uid_unblock_failed"
-				errDetail := herr.Error()
-				var verr *selfFirewallValidationError
-				if errors.As(herr, &verr) && verr != nil {
-					errCode = verr.Code
-					errDetail = verr.Detail
-				}
-				writeJSON(w, http.StatusBadRequest, map[string]any{
-					"ok":     false,
-					"error":  errCode,
-					"detail": errDetail,
-				})
-				return
-			}
-			applied++
-			if lastDetail == "" {
-				lastDetail = fmt.Sprintf("self uid(%d) ip unblocked: %s", reqUID, normVal)
-			} else {
-				lastDetail = fmt.Sprintf("%s; self uid(%d) ip unblocked: %s", lastDetail, reqUID, normVal)
-			}
+	// UI 回显请求目标，撤销栈只记录本次实际操作的范围和 UID。
+	receipt := target
+	if req.action == "block" {
+		receipt.UID = changes.hostUID
+		if target.TargetScope == leakTargetScopeBoth && target.Kind != "domain" && receipt.UID == 0 {
+			receipt.TargetScope = leakTargetScopeHotspot
 		}
 	}
-
-	cbNow := readConnBlocks(s.hncDir)
-	now := time.Now().Unix()
-
-	eng.mu.Lock()
-	if act == "block" {
-		if doHotspot {
-			eng.blockedTargets[normVal] = true
-			eng.deleteTombstoneLocked(normVal)
-			if blockedAlsoIP != "" {
-				eng.blockedTargets[blockedAlsoIP] = true
-				eng.deleteTombstoneLocked(blockedAlsoIP)
-			}
-		}
-		effectiveUndoScope := targetScope
-		if targetScope == leakTargetScopeBoth && kind != "domain" && hostUndoUID == 0 {
-			effectiveUndoScope = leakTargetScopeHotspot
-		}
-		if undoID != "" {
-			eng.pushUndoLocked(LeakBlockUndoEntry{
-				ID:          undoID,
-				DstHost:     normVal,
-				Kind:        kind,
-				TargetScope: effectiveUndoScope,
-				UID:         hostUndoUID,
-				AlsoIP:      blockedAlsoIP,
-				MACs:        append([]string(nil), targetMACs...),
-				CreatedAt:   now,
-			})
-		}
-	} else {
-		if doHotspot {
-			if !hasAnyDeviceConnBlock(cbNow, normVal) {
-				delete(eng.blockedTargets, normVal)
-				eng.setTombstoneLocked(normVal, now)
-			}
-			for _, uip := range unblockedIPs {
-				if !hasAnyDeviceConnBlock(cbNow, uip) {
-					delete(eng.blockedTargets, uip)
-					eng.setTombstoneLocked(uip, now)
-				}
-			}
-		}
-		eng.pruneUndoOnUnblockLocked(kind, normVal, targetMACs, targetScope, reqUID)
-	}
-	eng.recomputeEventsBlockedLocked(cbNow)
-	undoCnt := len(eng.undoStack)
-	saveErr := eng.saveStateLocked()
-	eng.mu.Unlock()
-
-	if doHotspot {
-		s.refreshDNSTKBlocklist(time.Now())
-	}
-	eng.notifySSEChanged()
-
-	selfBlockedNow := false
-	if sf != nil {
-		if kind == "domain" {
-			selfBlockedNow = sf.IsDomainBlocked(normVal)
-		} else if kind == "ip" && reqUID > 0 {
-			selfBlockedNow = sf.IsHostEventBlocked(reqUID, "", normVal, 80, "tcp")
-		}
-	}
-	respBody := map[string]any{
+	undoCount, saveErr := s.finishLeakBlock(eng, req.action, receipt, nil)
+	resp := map[string]any{
 		"ok":                true,
-		"action":            act,
-		"target_scope":      targetScope,
-		"kind":              kind,
-		"dst_host":          normVal,
-		"is_blocked":        act == "block",
-		"self_blocked":      selfBlockedNow,
-		"macs":              targetMACs,
-		"applied_cnt":       applied,
-		"skipped_shared_ip": skippedSharedIP,
-		"undo_count":        undoCnt,
-		"detail":            lastDetail,
+		"action":            req.action,
+		"target_scope":      target.TargetScope,
+		"kind":              target.Kind,
+		"dst_host":          target.DstHost,
+		"is_blocked":        req.action == "block",
+		"self_blocked":      target.selfBlocked(sf),
+		"macs":              target.MACs,
+		"applied_cnt":       changes.applied,
+		"skipped_shared_ip": skippedIP != "",
+		"undo_count":        undoCount,
+		"detail":            changes.detail,
 	}
-	if reqUID > 0 {
-		respBody["uid"] = reqUID
+	if target.UID > 0 {
+		resp["uid"] = target.UID
 	}
-	if undoID != "" {
-		respBody["undo_id"] = undoID
+	if target.ID != "" {
+		resp["undo_id"] = target.ID
 	}
-	if skippedSharedIP {
-		respBody["skipped_ip"] = normAlsoIP
-		respBody["skipped_ip_vendor"] = skippedIPVendor
+	if skippedIP != "" {
+		resp["skipped_ip"], resp["skipped_ip_vendor"] = skippedIP, skippedVendor
 	}
-	if blockedAlsoIP != "" {
-		respBody["blocked_also_ip"] = blockedAlsoIP
+	if req.action == "block" && target.AlsoIP != "" {
+		resp["blocked_also_ip"] = target.AlsoIP
 	}
-	if act == "block" && guardDecision.Level == leakGuardLevelWarnConfirm && req.Force {
-		respBody["guard_forced"] = true
-		respBody["vendor"] = guardDecision.Vendor
+	if guard.Level == leakGuardLevelWarnConfirm && req.force {
+		resp["guard_forced"], resp["vendor"] = true, guard.Vendor
 	}
-	if doHotspot {
-		respBody["status"], respBody["steps"] = batch.result.Status, batch.result.Steps
+	if target.includesHotspot() {
+		resp["status"], resp["steps"] = batch.result.Status, batch.result.Steps
 		if !batch.result.OK {
-			respBody["ok"], respBody["error"] = false, batch.result.Error
-			writeJSON(w, actionHTTPStatus(batch.result), respBody)
+			resp["ok"], resp["error"] = false, batch.result.Error
+			writeJSON(w, actionHTTPStatus(batch.result), resp)
 			return
 		}
 	}
 	if saveErr != nil {
-		respBody["ok"], respBody["error"], respBody["status"] = false, "write state failed", actionStatusPartial
-		respBody["detail"] = "策略已修改，撤销记录保存失败"
-		writeJSON(w, http.StatusInternalServerError, respBody)
+		resp["ok"], resp["error"], resp["status"] = false, "write state failed", actionStatusPartial
+		resp["detail"] = "策略已修改，撤销记录保存失败"
+		writeJSON(w, http.StatusInternalServerError, resp)
 		return
 	}
-	writeJSON(w, http.StatusOK, respBody)
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// 一次撤销记录实际执行的范围，同时保留失败时可原样恢复的栈。
+type leakBlockUndo struct {
+	entry    LeakBlockUndoEntry
+	previous []LeakBlockUndoEntry
+	keepHost bool
+}
+
+func (eng *leakGuardEngine) takeUndo(id, scope string) (leakBlockUndo, *actionResp) {
+	eng.mu.Lock()
+	defer eng.mu.Unlock()
+	if len(eng.undoStack) == 0 {
+		return leakBlockUndo{}, &actionResp{Error: "empty_undo_stack", Detail: "当前没有可撤销的封禁记录"}
+	}
+	singleScope := scope == leakTargetScopeHost || scope == leakTargetScopeHotspot
+	for i := len(eng.undoStack) - 1; i >= 0; i-- {
+		entry := eng.undoStack[i]
+		if id != "" && id != entry.ID {
+			continue
+		}
+		entry.TargetScope = effectiveUndoTargetScope(entry.TargetScope)
+		if singleScope && entry.TargetScope != leakTargetScopeBoth && entry.TargetScope != scope {
+			continue
+		}
+		prev := slices.Clone(eng.undoStack)
+		if singleScope && entry.TargetScope == leakTargetScopeBoth {
+			entry.TargetScope = scope
+			rest := &eng.undoStack[i]
+			if scope == leakTargetScopeHost {
+				rest.TargetScope, rest.UID = leakTargetScopeHotspot, 0
+			} else {
+				rest.TargetScope, rest.MACs, rest.AlsoIP = leakTargetScopeHost, nil, ""
+			}
+		} else {
+			eng.undoStack = slices.Delete(eng.undoStack, i, i+1)
+		}
+		keepHost := (entry.Kind == "domain" && eng.hasHostDomainInUndoLocked(entry.DstHost)) ||
+			(entry.Kind == "ip" && eng.hasHostIPInUndoLocked(entry.UID, entry.DstHost))
+		return leakBlockUndo{entry: entry, previous: prev, keepHost: keepHost}, nil
+	}
+	return leakBlockUndo{}, &actionResp{Error: "undo_not_found", Detail: "指定的封禁撤销记录不存在"}
+}
+
+func (u *leakBlockUndo) apply(s *server, sf *selfFirewallEngine) (leakBlockResult, *actionResp) {
+	entry := u.entry
+	var batch leakFilterBatch
+	if entry.includesHotspot() {
+		if len(entry.MACs) == 0 || entry.ID == "" {
+			result := filterRejected("conflict", "旧撤销记录缺少明确的设备或来源，保留原规则")
+			return leakBlockResult{}, &result
+		}
+		result := batch.apply(s, "undo", entry.Kind, entry.DstHost, entry.AlsoIP, entry.ID, entry.MACs)
+		if !result.OK || result.Status == actionStatusPendingSync {
+			result.OK = false
+			result.Error = cmp.Or(result.Error, "sync pending")
+			return leakBlockResult{}, &result
+		}
+	}
+	changes := leakBlockResult{applied: batch.count, detail: batch.result.Detail}
+	if !u.keepHost {
+		if code, err := changes.applyHost(sf, entry, "unblock", leakBlockApp{}); err != nil {
+			return leakBlockResult{}, &actionResp{Error: code, Detail: err.Error()}
+		}
+	}
+	return changes, nil
+}
+
+func (u *leakBlockUndo) restore(s *server, eng *leakGuardEngine, w http.ResponseWriter, failure *actionResp) {
+	eng.mu.Lock()
+	eng.undoStack = u.previous
+	remaining := len(eng.undoStack)
+	stateErr := eng.saveStateLocked()
+	eng.mu.Unlock()
+	if u.entry.includesHotspot() {
+		s.refreshDNSTKBlocklist(time.Now())
+	}
+	if stateErr != nil {
+		failure.Detail += "；撤销栈重存失败"
+	}
+	writeJSON(w, actionHTTPStatus(*failure), map[string]any{
+		"ok":             false,
+		"error":          failure.Error,
+		"steps":          failure.Steps,
+		"status":         failure.Status,
+		"detail":         failure.Detail,
+		"undo_id":        u.entry.ID,
+		"remaining_undo": remaining,
+	})
 }
 
 // apiLeakGuardUndoBlock POST /api/leakguard/undo-block
-// 一键弹出最近 1 条（或按 id / target_scope 指定）封禁记录执行热点/本机/双域 100% 干净回滚解封;
-// 若底层解封失败则将撤销栈完整恢复, 严禁吞错丢记录。
+// 省略范围或传 both 时撤销最近匹配的完整记录。单一范围只撤销该部分。
 func (s *server) apiLeakGuardUndoBlock(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		ID          string `json:"id"`
@@ -3519,261 +3697,69 @@ func (s *server) apiLeakGuardUndoBlock(w http.ResponseWriter, r *http.Request) {
 	if r.Body != nil {
 		raw, err := io.ReadAll(r.Body)
 		if err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "bad body", "detail": err.Error()})
+			rejectLeakRequest(w, "bad body", err.Error())
 			return
 		}
-		trimmed := bytes.TrimSpace(raw)
-		if len(trimmed) > 0 {
-			dec := json.NewDecoder(bytes.NewReader(trimmed))
+		if raw := bytes.TrimSpace(raw); len(raw) > 0 {
+			dec := json.NewDecoder(bytes.NewReader(raw))
 			dec.DisallowUnknownFields()
 			if err := dec.Decode(&req); err != nil {
-				writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "bad json", "detail": err.Error()})
+				rejectLeakRequest(w, "bad json", err.Error())
 				return
 			}
 		}
 	}
-
-	reqTargetScopeRaw := strings.ToLower(strings.TrimSpace(req.TargetScope))
-	if reqTargetScopeRaw != "" {
-		if _, ok := parseLeakTargetScope(reqTargetScopeRaw); !ok {
-			writeJSON(w, http.StatusBadRequest, map[string]any{
-				"ok":     false,
-				"error":  "bad params",
-				"detail": "target_scope must be hotspot|host|both",
-			})
-			return
-		}
+	scope := strings.ToLower(strings.TrimSpace(req.TargetScope))
+	if _, ok := parseLeakTargetScope(scope); !ok {
+		rejectLeakRequest(w, "bad params", "target_scope must be hotspot|host|both")
+		return
 	}
-
-	if !s.lockFilterWrite(w, r, reqTargetScopeRaw == "" || reqTargetScopeRaw == leakTargetScopeBoth) {
+	if !s.lockFilterWrite(w, r, scope == "" || scope == leakTargetScopeBoth) {
 		return
 	}
 	defer s.actionMu.Unlock()
 	st := s.v6State()
-	eng := st.leakGuard
-	sf := st.selfFirewall
-	targetID := strings.TrimSpace(req.ID)
-
-	eng.mu.Lock()
-	if len(eng.undoStack) == 0 {
-		eng.mu.Unlock()
-		writeJSON(w, http.StatusBadRequest, map[string]any{
-			"ok":     false,
-			"error":  "empty_undo_stack",
-			"detail": "当前没有可撤销的封禁记录",
-		})
+	eng, sf := st.leakGuard, st.selfFirewall
+	undo, rejected := eng.takeUndo(strings.TrimSpace(req.ID), scope)
+	if rejected != nil {
+		rejectLeakRequest(w, rejected.Error, rejected.Detail)
 		return
 	}
-
-	matchesScopeFilter := func(entryScope string) bool {
-		switch reqTargetScopeRaw {
-		case "", leakTargetScopeBoth:
-			return true
-		case leakTargetScopeHost:
-			return entryScope == leakTargetScopeHost || entryScope == leakTargetScopeBoth
-		case leakTargetScopeHotspot:
-			return entryScope == leakTargetScopeHotspot || entryScope == leakTargetScopeBoth
-		default:
-			return false
-		}
-	}
-
-	pickIdx := -1
-	for i := len(eng.undoStack) - 1; i >= 0; i-- {
-		cur := eng.undoStack[i]
-		if targetID != "" && cur.ID != targetID {
-			continue
-		}
-		if matchesScopeFilter(effectiveUndoTargetScope(cur.TargetScope)) {
-			pickIdx = i
-			break
-		}
-	}
-	if pickIdx < 0 {
-		eng.mu.Unlock()
-		writeJSON(w, http.StatusBadRequest, map[string]any{
-			"ok":     false,
-			"error":  "undo_not_found",
-			"detail": "指定的封禁撤销记录不存在",
-		})
+	changes, failure := undo.apply(s, sf)
+	if failure != nil {
+		undo.restore(s, eng, w, failure)
 		return
 	}
-
-	prevStackSnapshot := make([]LeakBlockUndoEntry, len(eng.undoStack))
-	copy(prevStackSnapshot, eng.undoStack)
-
-	entry := eng.undoStack[pickIdx]
-	origScope := effectiveUndoTargetScope(entry.TargetScope)
-	entry.TargetScope = origScope
-
-	undoHotspot := origScope == leakTargetScopeHotspot || origScope == leakTargetScopeBoth
-	undoHost := origScope == leakTargetScopeHost || origScope == leakTargetScopeBoth
-	executedScope := origScope
-
-	if reqTargetScopeRaw == leakTargetScopeHost && origScope == leakTargetScopeBoth {
-		undoHotspot = false
-		undoHost = true
-		executedScope = leakTargetScopeHost
-		eng.undoStack[pickIdx].TargetScope = leakTargetScopeHotspot
-		eng.undoStack[pickIdx].UID = 0
-	} else if reqTargetScopeRaw == leakTargetScopeHotspot && origScope == leakTargetScopeBoth {
-		undoHotspot = true
-		undoHost = false
-		executedScope = leakTargetScopeHotspot
-		eng.undoStack[pickIdx].TargetScope = leakTargetScopeHost
-		eng.undoStack[pickIdx].MACs = nil
-		eng.undoStack[pickIdx].AlsoIP = ""
-	} else {
-		eng.undoStack = append(eng.undoStack[:pickIdx], eng.undoStack[pickIdx+1:]...)
-	}
-	stillHasHostRef := eng.hasHostDomainInUndoLocked(entry.DstHost)
-	stillHasHostIPRef := eng.hasHostIPInUndoLocked(entry.UID, entry.DstHost)
-	eng.mu.Unlock()
-
-	var (
-		macsToUnblock []string
-		applied       int
-		lastDetail    string
-		errResp       *actionResp
-	)
-
-	var batch leakFilterBatch
-	if undoHotspot {
-		macsToUnblock = append([]string(nil), entry.MACs...)
-		if len(macsToUnblock) == 0 || entry.ID == "" {
-			result := filterRejected("conflict", "旧撤销记录缺少明确的设备或来源，保留原规则")
-			errResp = &result
-		} else {
-			result := batch.apply(s, "undo", entry.Kind, entry.DstHost, entry.AlsoIP, entry.ID, macsToUnblock)
-			applied, lastDetail = batch.count, result.Detail
-			if !result.OK || result.Status == actionStatusPendingSync {
-				result.OK = false
-				if result.Error == "" {
-					result.Error = "sync pending"
-				}
-				errResp = &result
-			}
-		}
-	}
-
-	if errResp == nil && undoHost && entry.Kind == "domain" && sf != nil && !stillHasHostRef {
-		if _, _, herr := sf.UnblockDomain(entry.DstHost); herr != nil {
-			errResp = &actionResp{OK: false, Error: "self_dns_unblock_failed", Detail: herr.Error()}
-		} else {
-			applied++
-			if lastDetail == "" {
-				lastDetail = "self dns unblocked: " + entry.DstHost
-			} else {
-				lastDetail = lastDetail + "; self dns unblocked: " + entry.DstHost
-			}
-		}
-	}
-
-	if errResp == nil && undoHost && entry.Kind == "ip" && entry.UID > 0 && sf != nil && !stillHasHostIPRef {
-		if _, herr := sf.RemoveUIDBlockTarget(entry.UID, entry.DstHost); herr != nil {
-			errResp = &actionResp{OK: false, Error: "self_uid_unblock_failed", Detail: herr.Error()}
-		} else {
-			applied++
-			if lastDetail == "" {
-				lastDetail = fmt.Sprintf("self uid(%d) ip unblocked: %s", entry.UID, entry.DstHost)
-			} else {
-				lastDetail = fmt.Sprintf("%s; self uid(%d) ip unblocked: %s", lastDetail, entry.UID, entry.DstHost)
-			}
-		}
-	}
-
-	if errResp != nil {
-		// 底层解封失败: 完整恢复撤销栈快照并持久化, 绝不吞错丢记录!
-		eng.mu.Lock()
-		eng.undoStack = prevStackSnapshot
-		remUndo := len(eng.undoStack)
-		stateErr := eng.saveStateLocked()
-		eng.mu.Unlock()
-		if undoHotspot {
-			s.refreshDNSTKBlocklist(time.Now())
-		}
-		status := actionHTTPStatus(*errResp)
-		if stateErr != nil {
-			errResp.Detail += "；撤销栈重存失败"
-		}
-
-		if errResp.Error == "bad params" {
-			status = http.StatusBadRequest
-		}
-		writeJSON(w, status, map[string]any{
-			"ok":    false,
-			"error": errResp.Error,
-			"steps": errResp.Steps, "status": errResp.Status,
-			"detail":         errResp.Detail,
-			"undo_id":        entry.ID,
-			"remaining_undo": remUndo,
-		})
-		return
-	}
-
-	cbNow := readConnBlocks(s.hncDir)
-	undoNow := time.Now().Unix()
-
-	eng.mu.Lock()
-	if undoHotspot {
-		if !hasAnyDeviceConnBlock(cbNow, entry.DstHost) {
-			delete(eng.blockedTargets, entry.DstHost)
-			eng.setTombstoneLocked(entry.DstHost, undoNow)
-		}
-		if entry.AlsoIP != "" && !hasAnyDeviceConnBlock(cbNow, entry.AlsoIP) {
-			delete(eng.blockedTargets, entry.AlsoIP)
-			eng.setTombstoneLocked(entry.AlsoIP, undoNow)
-		}
-	}
-	eng.recomputeEventsBlockedLocked(cbNow)
-	remUndo := len(eng.undoStack)
-	saveErr := eng.saveStateLocked()
-	if saveErr != nil {
-		eng.undoStack = prevStackSnapshot
-		remUndo = len(eng.undoStack)
-	}
-	eng.mu.Unlock()
-
-	if undoHotspot {
-		s.refreshDNSTKBlocklist(time.Now())
-	}
-	eng.notifySSEChanged()
-
-	if saveErr != nil {
+	entry := undo.entry
+	remaining, err := s.finishLeakBlock(eng, "undo", entry, undo.previous)
+	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{
 			"ok":             false,
 			"error":          "write state failed",
-			"detail":         saveErr.Error(),
+			"detail":         err.Error(),
 			"undo_id":        entry.ID,
-			"remaining_undo": remUndo,
+			"remaining_undo": remaining,
 		})
 		return
 	}
-
-	undoneOut := entry
-	undoneOut.TargetScope = executedScope
-	selfBlockedNow := false
-	if sf != nil {
-		if entry.Kind == "domain" {
-			selfBlockedNow = sf.IsDomainBlocked(entry.DstHost)
-		} else if entry.Kind == "ip" && entry.UID > 0 {
-			selfBlockedNow = sf.IsHostEventBlocked(entry.UID, "", entry.DstHost, 80, "tcp")
-		}
+	// 部分撤销时 undone 保留原记录内容，外层 macs 只列本次实际操作的设备。
+	var macs []string
+	if entry.includesHotspot() {
+		macs = entry.MACs
 	}
-
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":             true,
 		"undo_id":        entry.ID,
-		"target_scope":   executedScope,
-		"self_blocked":   selfBlockedNow,
-		"undone":         undoneOut,
+		"target_scope":   entry.TargetScope,
+		"self_blocked":   entry.selfBlocked(sf),
+		"undone":         entry,
 		"dst_host":       entry.DstHost,
 		"kind":           entry.Kind,
 		"uid":            entry.UID,
 		"also_ip":        entry.AlsoIP,
-		"macs":           macsToUnblock,
-		"applied_cnt":    applied,
-		"remaining_undo": remUndo,
-		"detail":         lastDetail,
+		"macs":           macs,
+		"applied_cnt":    changes.applied,
+		"remaining_undo": remaining,
+		"detail":         changes.detail,
 	})
 }

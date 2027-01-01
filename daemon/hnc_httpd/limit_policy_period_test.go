@@ -14,7 +14,7 @@ import (
 func TestPolicyMissingHistoryDoesNotReopenQuota(t *testing.T) {
 	for _, period := range []string{"daily", "monthly"} {
 		t.Run(period, func(t *testing.T) {
-			f := newFixture(t)
+			f := scheduledFixture(t)
 			if r := f.c.actionQuotaSet(map[string]string{"mac": tMAC, period + "_gb": "1", "action": "block"}); !r.OK {
 				t.Fatal(r)
 			}

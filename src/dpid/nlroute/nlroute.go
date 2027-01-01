@@ -20,6 +20,8 @@ import (
 	"os"
 	"path/filepath"
 	"syscall"
+
+	"hnc.io/dpid/tcpath"
 )
 
 // ─── netlink 常量(不引 golang.org/x/net) ─────────────────────────────
@@ -92,17 +94,18 @@ type Qdisc struct {
 
 // TFilter 一条 tc 过滤器的只读摘要。
 type TFilter struct {
-	IfIndex       int    // tcmsg.tcm_ifindex
-	Parent        uint32 // tcmsg.tcm_parent
-	Handle        uint32 // tcmsg.tcm_handle
-	Chain         uint32 // TCA_CHAIN
-	Prio          uint16 // tcm_info >> 16
-	Proto         uint16 // ntohs(tcm_info & 0xFFFF)
-	Kind          string // TCA_KIND, 如 "matchall" / "u32" / "flower" / "bpf"
-	BPFDirect     bool   // TCA_BPF_FLAG_ACT_DIRECT
-	BPFName       string // TCA_BPF_NAME(当 Kind=="bpf" 时可选)
-	MirredIfIndex int    // 若挂有 mirred 动作则为目标网卡 ifindex(>0), 否则 0
-	MirredEAction int    // struct tc_mirred.eaction(如 TCA_EGRESS_REDIR=1)
+	IfIndex               int    // tcmsg.tcm_ifindex
+	Parent                uint32 // tcmsg.tcm_parent
+	Handle                uint32 // tcmsg.tcm_handle
+	Chain                 uint32 // TCA_CHAIN
+	Prio                  uint16 // tcm_info >> 16
+	Proto                 uint16 // ntohs(tcm_info & 0xFFFF)
+	Kind                  string // TCA_KIND, 如 "matchall" / "u32" / "flower" / "bpf"
+	BPFDirect             bool   // TCA_BPF_FLAG_ACT_DIRECT
+	BPFName               string // TCA_BPF_NAME(当 Kind=="bpf" 时可选)
+	matchAny, conditional bool
+	MirredIfIndex         int // 若挂有 mirred 动作则为目标网卡 ifindex(>0), 否则 0
+	MirredEAction         int // struct tc_mirred.eaction(如 TCA_EGRESS_REDIR=1)
 }
 
 // ClsactStatus clsact eBPF 过滤器与 pinned map 的只读探活结果。
@@ -346,29 +349,24 @@ func FilterList(ifindex int, parent uint32) ([]TFilter, error) {
 
 // 必须是 EGRESS_REDIR 到指定 IFB。镜像动作、不同目标和单协议重定向均不是完整上行。
 func ingressRedirectReady(fs []TFilter, target int) bool {
-	if target <= 0 {
-		return false
-	}
-	var ip, ip6 bool
+	return redirectCoverage(fs, target).Complete(true)
+}
+
+func redirectCoverage(fs []TFilter, target int) tcpath.Coverage {
+	var c tcpath.Coverage
 	for _, f := range fs {
-		if f.Chain != 0 || f.MirredIfIndex != target || f.MirredEAction != 1 {
+		if target <= 0 || f.Chain != 0 || f.MirredIfIndex <= 0 || f.MirredEAction != 1 {
 			continue
 		}
 		switch f.Parent {
 		case TC_H_CLSACT_INGRESS, TC_H_INGRESS, TC_H_INGRESS_MAJ:
-		default:
-			continue
-		}
-		switch f.Proto {
-		case 0x0003:
-			return true // ETH_P_ALL
-		case 0x0800:
-			ip = true
-		case 0x86dd:
-			ip6 = true
+			onTarget := f.MirredIfIndex == target
+			if !onTarget || !f.conditional && (f.Kind == "matchall" || f.Kind == "u32" && f.matchAny) {
+				c.Add(f.Prio, f.Proto, onTarget)
+			}
 		}
 	}
-	return ip && ip6
+	return c
 }
 
 // HasIngressMirred 检查接口 ifindex 的 ingress/clsact 挂载点(0xfffffff2 / 0xfffffff1 / 0xffff0000)
@@ -391,7 +389,7 @@ func HasIngressMirred(ifindex, targetIfbIndex int) (bool, error) {
 	for i, parent := range parents {
 		fs, derr := dumpTFiltersOnFD(fd, uint32(i+1), ifindex, parent, buf)
 		if derr == nil {
-			if ingressRedirectReady(fs, targetIfbIndex) {
+			if redirectCoverage(fs, targetIfbIndex).Complete(tcpath.IPv6Required(ifindex)) {
 				return true, nil
 			}
 			continue
@@ -723,6 +721,19 @@ func parseFilterOptions(kind string, opts []byte, tf *TFilter) error {
 			return fmt.Errorf("nlroute: bad tca_options len %d (rest %d)", attrLen, aremain)
 		}
 		val := opts[aoff+4 : aoff+attrLen]
+		if kind == "u32" {
+			switch attrType {
+			case 5:
+				tf.matchAny = tcpath.U32Any(val)
+			case 1, 3, 6, 8, 10:
+				tf.conditional = true // CLASSID、LINK、POLICE、INDEV、MARK。
+			case 11:
+				tf.conditional = tf.conditional || len(val) != 4 || native.Uint32(val)&2 != 0
+			}
+		}
+		if kind == "matchall" && (attrType == 1 || attrType == 3 && (len(val) != 4 || native.Uint32(val)&2 != 0)) {
+			tf.conditional = true
+		}
 		if kind == "bpf" && attrType == tcaBPFName {
 			tf.BPFName = cString(val)
 		}
@@ -752,6 +763,9 @@ func parseActTab(tab []byte, tf *TFilter) error {
 		attrLen := int(native.Uint16(tab[aoff : aoff+2]))
 		if attrLen < 4 || attrLen > aremain {
 			return fmt.Errorf("nlroute: bad act_tab len %d (rest %d)", attrLen, aremain)
+		}
+		if aoff != 0 || native.Uint16(tab[aoff+2:])&nlaTypeMask != 1 {
+			tf.conditional = true
 		}
 		slot := tab[aoff+4 : aoff+attrLen]
 		if err := parseOneAction(slot, tf); err != nil {
@@ -803,6 +817,9 @@ func parseOneAction(slot []byte, tf *TFilter) error {
 			if len(val) < sizeofTcMirred {
 				return fmt.Errorf("nlroute: truncated tc_mirred (%d < %d)", len(val), sizeofTcMirred)
 			}
+			if native.Uint32(val[8:]) != 4 {
+				tf.conditional = true
+			} // TC_ACT_STOLEN
 			eaction := int(int32(native.Uint32(val[20:24])))
 			targetIdx := int(int32(native.Uint32(val[24:28])))
 			if targetIdx > 0 {

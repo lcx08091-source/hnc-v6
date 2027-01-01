@@ -323,3 +323,49 @@ func TestSQMClearWithNoIFB620(t *testing.T) {
 		t.Errorf("无 IFB 时误写上行或删除 SQM %+v", res)
 	}
 }
+
+func TestLimitLiveDevicesUnboundOnMultiplePorts(t *testing.T) {
+	dir := t.TempDir()
+	mmWrite(t, dir, "data/devices.json", `{
+        "02:11:22:33:44:01":{"online":true},
+        "02:11:22:33:44:02":{"online":true,"ip":"2001:db8::5"},
+        "02:11:22:33:44:03":{"online":true,"ip":"192.168.43.5"},
+        "02:11:22:33:44:04":{"online":false},
+        "02:11:22:33:44:05":{"online":true,"iface":"wlan2"}
+    }`)
+	devices, err := readLimitLiveDevicesForPorts(dir, []string{"wlan1", "wlan2"}, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, mac := range []string{"02:11:22:33:44:01", "02:11:22:33:44:02", "02:11:22:33:44:03"} {
+		if d := devices[mac]; d.Online || d.IP != "" || d.Iface != "" || !d.CheckIPv6 {
+			t.Errorf("%s 无接口时必须等候独立的邻居证据，实际 %+v", mac, d)
+		}
+	}
+	if d, ok := devices["02:11:22:33:44:04"]; !ok || d.Online || d.CheckIPv6 {
+		t.Errorf("不能把明确离线当成缺少记录 %+v", d)
+	}
+	if d := devices["02:11:22:33:44:05"]; !d.Online || d.Iface != "wlan2" {
+		t.Errorf("丢失经确认的 IPv6-only 设备 %+v", d)
+	}
+}
+
+func TestLimitLiveDevicesDuplicateClientCannotHideAddressConflict(t *testing.T) {
+	const mac = "02:11:22:33:44:01"
+	const other = "02:11:22:33:44:02"
+	for _, ifaces := range [][]string{{"wlan1"}, {"wlan1", "wlan2"}} {
+		t.Run(strings.Join(ifaces, "+"), func(t *testing.T) {
+			dir := t.TempDir()
+			mmWrite(t, dir, "run/devices.flat", other+" 192.168.44.30 wlan2\n"+other+" 192.168.43.21 wlan1\n"+mac+" 192.168.43.21 wlan1\n")
+			devices, err := readLimitLiveDevicesForPorts(dir, ifaces, time.Now())
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, key := range []string{mac, other} {
+				if d, found := devices[key]; !found || d.Online || d.CheckIPv6 || d.IP != "" {
+					t.Errorf("%s 重复 MAC 的第二行与另一设备同址，不能采信 %+v", key, d)
+				}
+			}
+		})
+	}
+}

@@ -158,16 +158,22 @@ func (s *server) apiOnlineHours(w http.ResponseWriter, r *http.Request) {
 		days = 30
 	}
 	// v5.30 T1a: online_min = 按天在线分钟(新); hours = 分钟 / 60 向下取整(兼容旧前端)。
-	mins, partial, err := readOnlineMinutes(r.Context(), s.hncDir, days, onlineNowFn())
+	now, pending := clockReportAt(s.hncDir, onlineNowFn())
+	mins, partial, err := readOnlineMinutes(r.Context(), s.hncDir, days, now)
 	if err != nil {
 		statsUnavailable(w)
 		return
 	}
-	mins = s.simMergeOnlineMinutes(mins)
-	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"ok": true, "available": true, "data_status": statsDataStatus(partial, len(mins) > 0),
+	mins = s.simMergeOnlineMinutes(mins, now)
+	body := map[string]any{
+		"window_end": now.Format(time.DateOnly),
+		"ok":         true, "available": true, "data_status": statsDataStatus(partial, len(mins) > 0),
 		"days":       days,
 		"hours":      onlineHoursFromMinutes(mins),
 		"online_min": mins,
-	})
+	}
+	if pending {
+		body["clock_pending"] = true
+	}
+	writeJSON(w, http.StatusOK, body)
 }

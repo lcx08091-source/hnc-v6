@@ -77,7 +77,7 @@ func (e *updateLeashEngine) resumeIdleLeashOnce(now time.Time) {
 	if !e.dp.dirty {
 		return
 	}
-	_, detail := e.syncLeashTargets(now, nil, 0, false, false, false)
+	_, detail := e.syncLeashTargets(now, nil, 0, false, false, false, nil)
 	e.mu.Lock()
 	e.finishLeashStatusLocked(false, detail)
 	e.mu.Unlock()
