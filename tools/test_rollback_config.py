@@ -11,6 +11,7 @@ import fcntl
 import hashlib
 import json
 import os
+import select
 from pathlib import Path
 import shutil
 import subprocess
@@ -58,8 +59,17 @@ def fixture_program_scenario():
         shutil.copy2(cat, current)
         with subprocess.Popen([current], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
             try:
+                # poll 只能判断是否退出。等 cat 完成启动时的路径检查并实际回显，再替换文件。
+                child.stdin.write(b"\n")
+                child.stdin.flush()
+                ready = select.poll()
+                ready.register(child.stdout, select.POLLIN)
+                if not ready.poll(5000) or child.stdout.read(1) != b"\n":
+                    raise AssertionError("old cat did not echo the startup byte")
                 assert child.poll() is None
+                previous_inode = current.stat().st_ino
                 replace_fixture_program(current, "#!/bin/sh\nprintf 'new'\n")
+                assert current.stat().st_ino != previous_inode
                 assert subprocess.check_output([current], timeout=5) == b"new"
                 previous, _ = child.communicate(b"old", timeout=5)
                 assert child.returncode == 0 and previous == b"old"
