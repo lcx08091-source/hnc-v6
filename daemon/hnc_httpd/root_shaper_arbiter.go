@@ -19,6 +19,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -54,6 +55,10 @@ type rootShaperScope struct {
 	ports          []shaperPort
 	recorded       bool
 	scriptVerified bool
+	withdrawn      bool
+	rollbackFailed bool
+	portUnverified bool           // 接口换代或读回不符
+	confirmed      map[string]int // 记录核验时的 ifindex。只有正值有效，nil 表示仅收到下发回执。
 	down, up       rootShaperSide
 }
 
@@ -83,10 +88,11 @@ func captureShaperScope(dir, iface string, downIdx, down, up int) rootShaperScop
 // ArbiterSnapshot 暴露给 /api/live 与 /api/vector_sync extensions.arbiter 的实时仲裁快照。
 type ArbiterSnapshot struct {
 	rootScope           rootShaperScope
-	upDeferred          bool     // 仅用于本轮核验。未下发的上行保留原目标，等待 IFB 恢复。
+	upDeferred          bool     // 未下发的上行保留原目标，等待 IFB 恢复。
 	rootPrecise         bool     // 仅供此次下发后的根类核验，避免换档时拿新设置核对旧命令。
 	HotspotActive       bool     `json:"hotspot_active"`
 	HotspotIface        string   `json:"hotspot_iface,omitempty"`
+	ShaperStatus        string   `json:"shaper_status,omitempty"`
 	StaticEnabled       bool     `json:"static_enabled"`
 	StaticDownMbps      float64  `json:"static_down_mbps"`
 	StaticUpMbps        float64  `json:"static_up_mbps"`
@@ -183,7 +189,7 @@ func init() {
 				ThrottleSources: []string{},
 			}
 		}
-		return s.shaperArbiter().Snapshot()
+		return s.shaperArbiter().liveSnapshot()
 	})
 }
 
@@ -198,6 +204,9 @@ func newRootShaperArbiter(s *server) *RootShaperArbiter {
 		},
 	}
 	arb.mu.Lock()
+	if s != nil && cleanupRulesSuppressed(s.hncDir) {
+		arb.appliedScope = rootShaperScope{recorded: true, withdrawn: true}
+	}
 	arb.reloadStaticFromDiskLocked()
 	arb.recomputeLocked(time.Now(), "")
 	arb.mu.Unlock()
@@ -232,11 +241,7 @@ func fmtArbiterMbps(v float64) string {
 	if v <= 0 {
 		return "0"
 	}
-	rounded := math.Round(v)
-	if math.Abs(v-rounded) < 0.05 {
-		return fmt.Sprintf("%.0f", rounded)
-	}
-	return fmt.Sprintf("%.1f", v)
+	return strconv.FormatFloat(round3(v), 'f', -1, 64)
 }
 
 func (a *RootShaperArbiter) reloadStaticFromDiskLocked() {
@@ -523,9 +528,14 @@ func buildArbiterLimiterReason(
 	if winner == "" || (effDown <= 0 && effUp <= 0) {
 		return ""
 	}
-	capText := fmt.Sprintf("当前总上限 %s Mbps", fmtArbiterMbps(effDown))
-	if effDown <= 0 && effUp > 0 {
+	var capText string
+	switch {
+	case effDown <= 0:
 		capText = fmt.Sprintf("当前上行上限 %s Mbps", fmtArbiterMbps(effUp))
+	case effUp <= 0:
+		capText = fmt.Sprintf("当前下行上限 %s Mbps", fmtArbiterMbps(effDown))
+	default:
+		capText = fmt.Sprintf("下行上限 %s Mbps，上行上限 %s Mbps", fmtArbiterMbps(effDown), fmtArbiterMbps(effUp))
 	}
 
 	switch winner {
@@ -819,6 +829,13 @@ func (a *RootShaperArbiter) ResetForHotspotOff(now time.Time) {
 	a.autorateActive = false
 	a.autorateDown = 0
 	a.autorateUp = 0
+	a.clearAppliedLocked()
+	a.reloadStaticFromDiskLocked()
+	a.recomputeLocked(now, "")
+	a.mu.Unlock()
+}
+
+func (a *RootShaperArbiter) clearAppliedLocked() {
 	a.appliedActive = false
 	a.appliedPrecise = false
 	a.appliedScope = rootShaperScope{}
@@ -826,9 +843,22 @@ func (a *RootShaperArbiter) ResetForHotspotOff(now time.Time) {
 	a.appliedIface = ""
 	a.appliedDownKbps = 0
 	a.appliedUpKbps = 0
-	a.reloadStaticFromDiskLocked()
-	a.recomputeLocked(now, "")
-	a.mu.Unlock()
+}
+
+// 清理后的空回执保留到下一次下发。抑制期内用户仍可手动重配。
+func invalidateShaperAfterCleanup(dir string, verified bool) {
+	rootShaperArbiterRegistry.Range(func(key, value any) bool {
+		if key.(*server).hncDir == dir {
+			a := value.(*RootShaperArbiter)
+			release := a.beginUpdate()
+			a.mu.Lock()
+			a.clearAppliedLocked()
+			a.appliedScope = rootShaperScope{recorded: true, withdrawn: verified}
+			a.mu.Unlock()
+			release()
+		}
+		return true
+	})
 }
 
 // Snapshot 返回最新仲裁状态快照 (同步被动配置变更, 零子进程阻塞)。
@@ -843,14 +873,103 @@ func (a *RootShaperArbiter) Snapshot() ArbiterSnapshot {
 	a.mu.Lock()
 	a.syncPassiveInputsLocked()
 	snap := a.recomputeLocked(time.Now(), "")
-	cp := snap
-	cp.rootScope = a.appliedScope
-	cp.ThrottleSources = append([]string(nil), snap.ThrottleSources...)
-	if cp.ThrottleSources == nil {
-		cp.ThrottleSources = []string{}
-	}
+	snap.rootScope, snap.upDeferred = a.appliedScope, a.upDeferred
+	down, up, iface := a.appliedDownKbps, a.appliedUpKbps, a.appliedIface
 	a.mu.Unlock()
-	return cp
+	snap.ThrottleSources = append([]string{}, snap.ThrottleSources...)
+	if snap.rootScope.recorded {
+		if iface != snap.HotspotIface {
+			down, up = 0, 0
+		}
+		snap.rootScope.checkPortIdentity(iface, down, up)
+		snap.setRootRates(down, up)
+	}
+	return snap
+}
+
+func (s *ArbiterSnapshot) setRootRates(down, up int) {
+	s.EffectiveDownKbps, s.EffectiveUpKbps = down, up
+	s.EffectiveDownMbps, s.EffectiveUpMbps = float64(down)/1000, float64(up)/1000
+	if s.ShaperStatus == actionStatusApplied {
+		s.ActiveLimiterReason = "全局限速已下发"
+		if s.ThermoStage2Active || s.ThermoRecovering {
+			s.ActiveLimiterReason = "温控限速已下发"
+		}
+	} else if down == 0 && up == 0 {
+		s.WinningSource, s.ThrottleSources, s.ActiveLimiterReason = "", []string{}, ""
+		return
+	} else if s.rootScope.incomplete() {
+		s.ActiveLimiterReason = s.rootScope.detail()
+	} else {
+		s.ActiveLimiterReason = buildArbiterLimiterReason(s.WinningSource, s.ThermoStage2Active || s.ThermoRecovering,
+			s.ThermoStage2Active, s.ThermoRecovering, s.ThermoTempC, s.AutorateActive, s.StaticEnabled, s.EffectiveDownMbps, s.EffectiveUpMbps)
+	}
+	if s.upDeferred {
+		s.ActiveLimiterReason += "。上行目标已保留，等待恢复"
+	}
+}
+
+// 旧版护航启动时可用配置估算。实时页仅展示已核实的方向，缺口保留在说明中。
+func (a *RootShaperArbiter) liveSnapshot() ArbiterSnapshot {
+	s := a.Snapshot()
+	scope := s.rootScope
+	if !scope.recorded || !s.HotspotActive {
+		s.setRootRates(0, 0)
+		return s
+	}
+	if scope.withdrawn {
+		s.ShaperStatus = "withdrawn"
+		return s
+	}
+	if scope.rollbackFailed {
+		s.ShaperStatus = actionStatusPartial
+		s.ActiveLimiterReason = "全局限速回滚未完成，实际速率待核验"
+		return s
+	}
+	down, up := s.EffectiveDownKbps, s.EffectiveUpKbps
+	if down == 0 && up == 0 {
+		return s
+	}
+	var pending []string
+	if up > 0 && scope.confirmed["ifb0"] <= 0 {
+		up = 0
+		pending = append(pending, "上行")
+	}
+	if len(scope.ports) == 0 {
+		if down > 0 && scope.confirmed[s.HotspotIface] <= 0 {
+			down = 0
+			pending = append(pending, "下行")
+		}
+	} else {
+		down = 0
+		for _, p := range scope.ports {
+			if p.down.idx > 0 && p.kbps > 0 {
+				if scope.confirmed[p.name] > 0 {
+					down += p.kbps
+				} else {
+					pending = append(pending, p.name+" 下行")
+				}
+			}
+		}
+	}
+	switch {
+	case scope.portUnverified:
+		s.ShaperStatus = actionStatusPartial
+	case down == 0 && up == 0:
+		s.ShaperStatus = actionStatusApplied
+	case len(pending) > 0 || scope.incomplete() || s.upDeferred:
+		s.ShaperStatus = actionStatusPartial
+	default:
+		s.ShaperStatus = actionStatusVerified
+	}
+	s.setRootRates(down, up)
+	if len(pending) > 0 {
+		if s.ActiveLimiterReason != "" {
+			s.ActiveLimiterReason += "。"
+		}
+		s.ActiveLimiterReason += strings.Join(pending, "、") + "待核验"
+	}
+	return s
 }
 
 // EffectiveRateKbps 返回主口和 IFB 实际分得的根类 1:1 上限 (kbps, 0 表示该方向未限速)。
@@ -859,7 +978,17 @@ func (a *RootShaperArbiter) EffectiveRateKbps() (downKbps, upKbps int) {
 		return 0, 0
 	}
 	snap := a.Snapshot()
-	return snap.rootScope.primaryRate(snap.EffectiveDownKbps), snap.EffectiveUpKbps
+	downKbps = snap.rootScope.primaryRate(snap.EffectiveDownKbps)
+	upKbps = snap.EffectiveUpKbps
+	if checked := snap.rootScope.confirmed; checked != nil {
+		if checked[snap.HotspotIface] <= 0 {
+			downKbps = 0
+		}
+		if checked["ifb0"] <= 0 {
+			upKbps = 0
+		}
+	}
+	return downKbps, upKbps
 }
 
 // IsThermoRecovering 纯内存零 IO 查询当前仲裁器是否处于温控降温爬坡恢复期。
@@ -892,7 +1021,7 @@ func (a *RootShaperArbiter) ReplayAfterRestoreErr(now time.Time, iface string) (
 	if a.thermoStage2Active {
 		a.thermoCurDown, a.thermoCurUp = a.computeThermoStage2TargetLocked()
 	}
-	prevActive := a.appliedActive
+	prevActive := a.appliedActive || a.appliedScope.rollbackFailed
 	snap := a.recomputeLocked(now, iface)
 	a.mu.Unlock()
 
@@ -902,6 +1031,7 @@ func (a *RootShaperArbiter) ReplayAfterRestoreErr(now time.Time, iface string) (
 			return snap, err
 		}
 		a.mu.Lock()
+		snap.ApplyTotal = a.applyTotal.Load()
 		snap.rootPrecise = a.appliedPrecise
 		snap.rootScope = a.appliedScope
 		snap.upDeferred = a.upDeferred
@@ -1006,14 +1136,19 @@ func (a *RootShaperArbiter) applyArbitratedState(snap ArbiterSnapshot, force boo
 	}
 
 	if applyErr != nil {
+		if errors.Is(applyErr, errHTBIncompleteRollback) {
+			// 整组补偿失败后，旧回执不能证明任何方向仍按原速率执行。
+			a.mu.Lock()
+			a.clearAppliedLocked()
+			a.appliedScope = rootShaperScope{recorded: true, rollbackFailed: true}
+			a.mu.Unlock()
+		}
 		return applyErr
 	}
 
-	nowUnix := time.Now().Unix()
-	a.applyTotal.Add(1)
-	a.lastApplyUnix.Store(nowUnix)
-
 	a.mu.Lock()
+	a.applyTotal.Add(1)
+	a.lastApplyUnix.Store(time.Now().Unix())
 	a.appliedActive = wantActive
 	a.appliedPrecise = snap.rootPrecise
 	a.appliedScope = scope
@@ -1082,6 +1217,9 @@ func executeRootShaperDataplane(hncDir, iface string, active bool, downKbps, upK
 			err = tuneGlobalShaperOnActor(DefaultDataplaneActor(), hncDir, downKbps, upKbps, receipt...)
 		}
 		if err == nil {
+			if len(receipt) > 0 && receipt[0] != nil {
+				receipt[0].confirmCoveredRoots(iface)
+			}
 			return nil
 		}
 		if errors.Is(err, errHTBIncompleteRollback) {
@@ -1138,6 +1276,13 @@ func executeRootShaperDataplane(hncDir, iface string, active bool, downKbps, upK
 	if rc != 0 && hasReceipt("GLOBAL_SHAPER=rollback_failed") {
 		return errors.Join(errHTBIncompleteRollback, fmt.Errorf("%s rc=%d: %s", args[0], rc, strings.TrimSpace(out)))
 	}
+	// 首次建树即使只覆盖部分热点，也要绑定新建的 IFB。已有代次保留给读回比对。
+	if (rc == 0 || rc == 8) && len(receipt) > 0 && receipt[0] != nil && upKbps > 0 && receipt[0].up.idx < 0 {
+		h := getDPTierHooks()
+		if idx, err := h.ifaceIndex("ifb0"); err == nil && idx > 0 {
+			receipt[0].up = rootShaperSide{idx: idx, owned: h.ownedRoot(hncDir, "ifb0", idx)}
+		}
+	}
 	if rc == 8 && hasReceipt("GLOBAL_SHAPER=partial") && len(scope.ports) > 1 {
 		for i := 0; i < len(scope.ports); i++ {
 			p := &scope.ports[i]
@@ -1150,6 +1295,7 @@ func executeRootShaperDataplane(hncDir, iface string, active bool, downKbps, upK
 			}
 		}
 		if scope.incomplete() {
+			receipt[0].confirmCoveredRoots(iface)
 			noteShaperState(hncDir, iface, "tc_shell", actionStatusPartial, downKbps, upKbps)
 			if hasReceipt("GLOBAL_SHAPER=down_only") {
 				return errRootUploadDeferred
@@ -1158,6 +1304,9 @@ func executeRootShaperDataplane(hncDir, iface string, active bool, downKbps, upK
 		}
 	}
 	if rc == 8 && downKbps > 0 && upKbps > 0 && hasReceipt("GLOBAL_SHAPER=down_only") {
+		if len(receipt) > 0 && receipt[0] != nil {
+			receipt[0].confirmCoveredRoots(iface)
+		}
 		noteShaperState(hncDir, iface, "tc_shell", actionStatusPartial, downKbps, 0)
 		return errRootUploadDeferred
 	}
@@ -1170,12 +1319,8 @@ func executeRootShaperDataplane(hncDir, iface string, active bool, downKbps, upK
 			want = "GLOBAL_SHAPER=on down=" + down + " up=" + up
 		}
 		receipt[0].scriptVerified = hasReceipt(want)
-		// 首次全量设置可由脚本创建 IFB。只补记原先不存在的编号，保留已有代次供读回比对。
-		if upKbps > 0 && receipt[0].up.idx < 0 {
-			h := getDPTierHooks()
-			if idx, err := h.ifaceIndex("ifb0"); err == nil && idx > 0 {
-				receipt[0].up = rootShaperSide{idx: idx, owned: h.ownedRoot(hncDir, "ifb0", idx)}
-			}
+		if receipt[0].scriptVerified {
+			receipt[0].confirmCoveredRoots(iface)
 		}
 	}
 	noteShaperState(hncDir, iface, "tc_shell", actionStatusApplied, downKbps, upKbps)
@@ -1216,7 +1361,11 @@ func (s *server) retryDeferredRoot(now time.Time) {
 		h := getDPTierHooks()
 		if iface == prior && !scope.incomplete() && (!pending || !systemSupportsIFB(s.hncDir)) && scope.matchesTopology(h, s.hncDir, iface) {
 			// 热点口不变时，IFB 换代或任一上行入口丢失也需要重放。
-			if !upload || checkShaperIngress(h, scope.ports, scope.up.idx) == nil {
+			ifbIdx := scope.up.idx
+			if ifbIdx < 0 {
+				ifbIdx = scope.confirmed["ifb0"]
+			}
+			if !upload || checkShaperIngress(h, scope.ports, ifbIdx) == nil {
 				return
 			}
 		}

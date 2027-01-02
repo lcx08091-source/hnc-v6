@@ -13,7 +13,7 @@ async function main() {
   try {
     const page = await browser.newPage({ viewport: {width: 390, height: 844}, hasTouch: true, isMobile: true, reducedMotion: 'reduce' });
     const errors = [];
-    let healthCode = 6049303;
+    let healthCode = 6049304;
     page.setDefaultTimeout(10000);
     page.on('pageerror', err => errors.push(err.message));
     await page.route('**/*', route => {
@@ -22,8 +22,8 @@ async function main() {
       if (url.origin === origin && file.startsWith(root + path.sep) && fs.existsSync(file)) return route.fulfill({path: file});
       if (url.origin === origin && url.pathname === '/api/module_update') {
         // 旧服务没有随手动检查返回回退记录，页面应再读一次运行版。
-        return route.fulfill({json: {channel:url.searchParams.get('channel'), version:'v6.5.0-rc.3',
-          version_code:6049303, current:'v6.5.0-rc.3', current_code:6049303, preview:true}});
+        return route.fulfill({json: {channel:url.searchParams.get('channel'), version:'v6.5.0-rc.4',
+          version_code:6049304, current:'v6.5.0-rc.4', current_code:6049304, preview:true}});
       }
       if (url.origin === origin && url.pathname === '/api/health') {
         return route.fulfill({json:{version_code:healthCode, rollback:null}});
@@ -68,9 +68,9 @@ async function main() {
           out = JSON.stringify({ok:true, available:true, channel:localStorage.managerChannel || 'stable'});
         } else if (cmd.includes('/api/module_update')) {
           const dev = cmd.includes('channel=dev');
-          const tag = dev ? 'v6.5.0-rc.3' : 'v6.2.1';
+          const tag = dev ? 'v6.5.0-rc.4' : 'v6.2.1';
           out = JSON.stringify({channel:dev?'dev':'stable', version:tag,
-            version_code:dev?6049303:6020001, current:'v6.5.0-rc.2', current_code:6049302,
+            version_code:dev?6049304:6020001, current:'v6.5.0-rc.3', current_code:6049303,
             preview:dev, rollback:null,
             download_url:'https://github.com/lcx08091-source/hnc-v6/releases/download/'+tag+'/HNC-'+tag.replace(/\./g,'_')+'-arm64.zip'}) + '\n__HNC_HTTP__200';
         } else if (cmd.startsWith('cat ')) out = 'a'.repeat(64);
@@ -164,11 +164,11 @@ async function main() {
     await page.click('#upd-dev');
     await page.click('#upd-check');
     await page.locator('#upd-result').filter({hasText:/已是最新版本.*v6\.5\.0-rc\.3/}).waitFor();
-    healthCode = 6049302;
+    healthCode = 6049303;
     await page.click('#upd-check');
     await page.locator('#upd-result').filter({hasText:'运行版本已变化'}).waitFor();
     assert.equal(await page.locator('#upd-result button').count(),0);
-    healthCode = 6049303;
+    healthCode = 6049304;
     await page.click('#upd-check');
     await page.locator('#upd-result').filter({hasText:'已是最新版本'}).waitFor();
     assert.equal(await page.locator('#upd-apply').isVisible(),false);

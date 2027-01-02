@@ -523,6 +523,31 @@ exec /bin/mv "$@"
     manifest = prev / "data_cfg/manifest.sha256"
     original = manifest.read_bytes()
     assert (data / "rollback.restored").samefile(prev / ".hnc-snapshot")
+    for state in ("channel-only", "unknown-url", "duplicate-url", "changed-author"):
+        clone = tmp / state / "hotspot_net_ctl"
+        shutil.copytree(home, clone, symlinks=True)
+        (clone / "data/rollback.pinned").unlink()
+        (clone / "data/rollback.json").unlink()
+        proof = clone / "data/rollback.restored"
+        proof.unlink()
+        proof.hardlink_to(clone / ".prev/.hnc-snapshot")
+        result = shell(live / "bin/hnc_update_channel.sh", "stable", HNC_MODULES_DIR=str(clone.parent))
+        assert json.loads(result)["channel"] == "stable"
+        prop = clone / "module.prop"
+        if state == "unknown-url":
+            write(prop, prop.read_text().replace("https://raw.githubusercontent.com/", "https://invalid.example/"))
+        elif state == "duplicate-url":
+            write(prop, prop.read_text() + f"updateJson={DEV}\n")
+        elif state == "changed-author":
+            write(prop, prop.read_text().replace("author=", "author=other-"))
+        shell(rollback, "snapshot", live, clone, HNC_RB_DEFER_VERSION="1")
+        verify_tree(clone / ".prev", baseline)
+        cfg = clone / ".prev/data_cfg"
+        rates = (read(cfg / "rules.json")["devices"][MAC]["down_mbps"],
+                 read(cfg / "app_limits.json")["items"][0]["down_mbps"])
+        assert rates == ((4.75, 0.75) if state == "channel-only" else (11.25, 1.75)), (state, rates)
+        shutil.rmtree(clone)
+    print("PASS 同版重装只允许官方订阅变更刷新快照，拒绝未知地址、重复键和作者变更")
     for state in ("unpublished", "observing", "mismatched", "skipped", "absent", "mixed",
                   "copied", "symlink", "stale", "no-pin", "no-receipt", "no-format", "mixed-unpinned", "observing-unpinned"):
         clone = tmp / state

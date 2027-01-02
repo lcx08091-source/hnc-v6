@@ -37,6 +37,17 @@ class TestShellRunner(unittest.TestCase):
             (["trap : EXIT\n" + good + "\nexit 7"], 1, mixed),
             (["trap : EXIT\nexit 0"], 0, "ALL PASS: 1/1"),
             ([good + "\nexit 7"], 1, mixed),
+            (["(\n" + failed + "\n)\n" + good], 1, mixed),
+            ([failed + '\n. "$HNC_REPO_ROOT/test/lib.sh"\n' + good], 1, mixed),
+            (["(test_start unfinished)\n" + good], 1, mixed),
+            (["test_start parent\n(test_pass)"], 0, "ALL PASS: 1/1"),
+            (["test_start parent\n(test_skip)"], 0, "ALL PASS: 0/1 (1 skipped)"),
+            (["(test_start unfinished)\n" + good + "\ntest_pass"], 1, mixed),
+            (["test_start unfinished\ntest_start next\n(test_pass)\ntest_skip"], 1, mixed),
+            (['test_start outer\necho parent > "$HNC_TEST_DIR/fixture"\n'
+              '(test_start inner; test_pass)\n'
+              'assert_eq parent "$(cat "$HNC_TEST_DIR/fixture")" && test_pass'], 0, "ALL PASS: 2/2"),
+            (["(test_start sample; test_skip)\n" + good], 0, "ALL PASS: 1/2 (1 skipped)"),
             ([good + "\nreturn 7"], 1, mixed),
             ([good, "return 9"], 1, mixed),
         ]:
@@ -53,6 +64,51 @@ class TestShellRunner(unittest.TestCase):
                                         text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
                 self.assertEqual(result.returncode, code, result.stdout)
                 self.assertIn(summary, result.stdout)
+
+    def test_results_survive_cd_and_tmpdir_cleanup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp)
+            unit = dest / "test/unit"
+            unit.mkdir(parents=True)
+            (dest / "bin").mkdir()
+            (dest / "scratch").mkdir()
+            for rel in ("test/run_all.sh", "test/lib.sh", "module.prop"):
+                shutil.copyfile(ROOT / rel, dest / rel)
+            for failed in ('(cd test && test_start lost; test_fail expected)',
+                           'test_start lost; test_fail expected; rm -f "${TMPDIR:?}"/*'):
+                with self.subTest(failed=failed):
+                    (unit / "test_one.sh").write_text(failed + "\ntest_start next; test_pass\n")
+                    result = subprocess.run(["sh", "./test/run_all.sh"], cwd=dest, timeout=10,
+                                            env=dict(os.environ, TMPDIR="scratch"),
+                                            text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                    self.assertEqual(result.returncode, 1, result.stdout)
+                    self.assertIn("FAIL: 1 failed, 1 passed, 2 total", result.stdout)
+                    self.assertIn("Failed tests:\n  - lost: expected", result.stdout)
+
+    def test_repository_with_spaces_and_glob_chars(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "HNC dev [1]"
+            unit = dest / "test/unit"
+            unit.mkdir(parents=True)
+            (dest / "bin").mkdir()
+            for rel in ("test/run_all.sh", "test/lib.sh", "module.prop"):
+                shutil.copyfile(ROOT / rel, dest / rel)
+            (unit / "test_one space.sh").write_text("echo first-fixture\n")
+            (unit / "test_two.sh").write_text("echo second-fixture\n")
+            for args, count in [([], 2), (["unit/test_one space"], 1)]:
+                result = subprocess.run(["sh", "./test/run_all.sh", *args], cwd=dest, timeout=10,
+                                        text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                self.assertEqual(result.returncode, 0, result.stdout)
+                self.assertEqual(result.stdout.count("first-fixture"), 1)
+                self.assertEqual(result.stdout.count("second-fixture"), count - 1)
+                self.assertIn(f"ALL PASS: {count}/{count}", result.stdout)
+
+            # 部分目录无法读取时 find 会同时提供路径和非零退出码。
+            partial = 'find() { echo "$1/test_two.sh"; return 1; }; . "$0"'
+            result = subprocess.run(["sh", "-c", partial, "./test/run_all.sh"], cwd=dest, timeout=10,
+                                    text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            self.assertEqual(result.returncode, 2, result.stdout)
+            self.assertNotIn("ALL PASS", result.stdout)
 
 
 class TestRuntimeCoverage(unittest.TestCase):

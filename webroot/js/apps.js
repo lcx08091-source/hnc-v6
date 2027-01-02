@@ -361,7 +361,12 @@ function appsSearchBarHtml(ph) {
 function appsSub() {
   var focused = focusLayout(), rules = S.appsSub === 'rules';
   var local = !rules && (!focused || S.appsScope === 'local');
-  return appsContent(focused) + appsProxyEditor(local) + appsRulesEditor(rules);
+  var tools = rules || $('#apps-sub [data-mkey="apps-rule-tools"]') ?
+    '<div class="glass rows" data-mkey="apps-rule-tools"' + (rules ? '' : ' hidden') + '>' +
+      (typeof fpFold === 'function' ? fpFold() : '') +
+      (typeof rulepackFold === 'function' ? rulepackFold() : '') +
+    '</div>' : '';
+  return appsContent(focused) + tools + appsProxyEditor(local) + appsRulesEditor(rules);
 }
 
 function appsProxyEditor(shown) {
@@ -454,10 +459,6 @@ function appsContent(focused) {
         return '<div class="sni-row' + (inf && inf.shared ? ' is-shared-infra' : '') + '"><span class="dw" style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;width:100%"><span class="d mono">' + esc(s) + '</span>' + (inf ? infraBadgeHtml(inf) : '') + '</span></div>';
       }).join('') + '</div>' : '';
   var unknown = '<div class="glass sni" id="dpi-unknown"></div>';
-  var tools = '<div class="glass rows" data-mkey="apps-rule-tools">' +
-      (typeof fpFold === 'function' ? fpFold() : '') +
-      (typeof rulepackFold === 'function' ? rulepackFold() : '') +
-    '</div>';
 
   if (focused) {
     return '<header class="fd-title"><h2>规则中心</h2><button type="button" class="linkish press" data-act="disc-scan">扫描安装包</button></header>' +
@@ -465,7 +466,7 @@ function appsContent(focused) {
       (unmatched ? focusDataFold('fd-sni', '本机未匹配域名', num(self.unmatched_snis_pending, unm.length) + ' 条', unmatched) : '') +
       focusDataFold('fd-unknown', '热点未识别域名', '生成规则',
         '<div class="note" id="dpi-unknown-t">自动识别公共 CDN / SDK</div>' + unknown) +
-      '<h3 class="fd-subtitle">管理规则库</h3>' + tools;
+      '<h3 class="fd-subtitle">管理规则库</h3>';
   }
 
   return (
@@ -473,7 +474,7 @@ function appsContent(focused) {
     '<div class="sec"><span>2. 本机应用转换候选规则 <small>单应用独占主域名飞轮</small></span><span class="r">' + cs.length + '</span></div>' + candidates +
     (unmatched ? '<div class="sec"><span>本机未匹配 SNI 实时观察 <small>自动标注公共 CDN / SDK</small></span><span class="r">' + num(self.unmatched_snis_pending, unm.length) + '</span></div>' + unmatched : '') +
     '<div class="sec"><span>3. 热点未识别域名补库 <small id="dpi-unknown-t">自动过滤公共 CDN / SDK · 一键生成规则</small></span></div>' + unknown +
-    '<div class="sec"><span>4. 人工纠正、群智规则包与自定义 JSON 库</span></div>' + tools);
+    '<div class="sec"><span>4. 人工纠正、群智规则包与自定义 JSON 库</span></div>');
 }
 
 // Prefer an application-family pictogram over an ambiguous first letter. The

@@ -27,6 +27,7 @@ import (
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
+	"log"
 	"maps"
 	"net/http"
 	"os"
@@ -52,9 +53,10 @@ const (
 
 // 一天的累计: hour(0-23) → "mac|app" → [up, down]
 type appUsageDay struct {
-	EventLoss  []usageLoss             `json:"event_loss,omitempty"`
-	simApps    map[string]appUsageMeta // 只在查询副本上存在，按来源选择标签
-	unknownGap bool                    // 查询副本省略了无法区分真实与模拟字节的旧去向
+	WriteGapAfter *int64                  `json:"write_gap_after,omitempty"`
+	EventLoss     []usageLoss             `json:"event_loss,omitempty"`
+	simApps       map[string]appUsageMeta // 只在查询副本上存在，按来源选择标签
+	unknownGap    bool                    // 查询副本省略了无法区分真实与模拟字节的旧去向
 
 	dir   string                          // 只用于进程内区分本机实例，不进 JSON
 	blank bool                            // 本次启动时没有日表，不能据此推翻已有同日封锁证据
@@ -182,7 +184,7 @@ func sumAppActive(d *appUsageDay, out map[string]int) bool {
 }
 
 func validAppCells(d *appUsageDay) bool {
-	if !sumAppActive(d, nil) || !validUsageLosses(d.EventLoss) {
+	if !sumAppActive(d, nil) || !validUsageLosses(d.EventLoss) || d.WriteGapAfter != nil && *d.WriteGapAfter < 0 {
 		return false
 	}
 	for _, cells := range d.Hours {
@@ -251,6 +253,10 @@ func loadAppUsageDay(dir, date string) *appUsageDay {
 	d, err := readAppUsageDay(dir, date)
 	if d == nil && err == nil {
 		d = &appUsageDay{dir: dir, blank: true, Date: date, Hours: map[string]map[string][2]uint64{}, Apps: map[string]appUsageMeta{}}
+	}
+	// 重启后失去了上次未提交的增量。新样本只能补在旧表上，不能清除旧缺口。
+	if d != nil && d.WriteGapAfter == nil {
+		d.WriteGapAfter = readAppWriteGap(dir, date)
 	}
 	return d
 }
@@ -423,7 +429,7 @@ func (s *server) appUsageTick(now time.Time) uint64 {
 	date := now.Format("20060102")
 	defer func() {
 		// 新日表读失败时，即使前日已保存，也要等本轮跨日计时完成再释放。
-		if flushPendingAppDayLocked(s.hncDir) && appUsage.day != nil && len(identSt.pending) == 0 && !appUsage.tails.needsDay(appUsage.pending, now) {
+		if flushPendingAppDayLocked(s.hncDir) == nil && appUsage.day != nil && len(identSt.pending) == 0 && !appUsage.tails.needsDay(appUsage.pending, now) {
 			appUsage.pending = nil
 		}
 	}()
@@ -434,7 +440,7 @@ func (s *server) appUsageTick(now time.Time) uint64 {
 			appUsage.dirty, appUsage.pendingDirty = appUsage.pendingDirty, appUsage.dirty
 		} else {
 			if appUsage.day != nil {
-				if !flushPendingAppDayLocked(s.hncDir) {
+				if flushPendingAppDayLocked(s.hncDir) != nil {
 					return carried // 不用下一份日表覆盖仍未提交的旧日
 				}
 				// 即使前一轮刚刚保存成功，跨午夜采样也可能为旧日新增活跃秒数。
@@ -481,7 +487,7 @@ func (s *server) appUsageTick(now time.Time) uint64 {
 		}
 	}
 	batch := usageBatch{
-		snapshot: sn, baseline: prevKeys, starts: newStarts, extra: extra,
+		snapshot: sn, baseline: prevKeys, starts: newStarts, extra: extra, claimed: oldEv,
 		priorOwner: appUsage.owners, currentOwner: owner,
 	}
 	events, late, invalid := appUsage.tails.take(now, events, &batch)
@@ -492,22 +498,6 @@ func (s *server) appUsageTick(now time.Time) uint64 {
 		losses["invalid_event"] += invalid
 	}
 	recordUsageLossLocked(now, losses)
-	for _, ev := range events {
-		if _, ok := prevKeys[ev.Key]; ok && !oldEv[ev.Key] {
-			oldEv[ev.Key] = true
-			continue
-		}
-		// 已去重并扣除旧尾段。没有旧基线可结算的终值代表一条独立短流，
-		// 先抵掉一条 NEW，剩下的才能与同一元组的首帧配对。
-		if _, visible := sn.counters[ev.Key]; visible {
-			if batch.extra == nil {
-				batch.extra = make(map[string]ctNewExtra)
-			}
-			e := batch.extra[ev.Key]
-			e.count--
-			batch.extra[ev.Key] = e
-		}
-	}
 	appUsage.unbound.observe(now, sn, book, prevKeys, newStarts)
 	deltas := appUsageAcctStep(&appUsage.prev, &appUsage.init, sn.entries, sn.at, events, keep)
 	appUsage.owners = retainUsageBaselines(sn.entries, prevKeys, appUsage.prev, batch.priorOwner, owner, oldEv)
@@ -616,6 +606,11 @@ func (origin *usageOrigin) record(deltas []appUsageDelta, owner map[string]strin
 	d, now := origin.day, origin.at
 	origin.hour, origin.tick = appHourKey(d.Hours, now.Hour()), map[string]uint64{}
 	cats := map[string]string{}
+	type window struct {
+		origin   *usageOrigin
+		mac, key string
+	}
+	var uncertain map[window]uint64
 	var fobs []fgObs // DPI v2 前台模型(fg_model.go)的输入: 已定归属的差分
 	if ix != nil && len(ix.released) > 0 {
 		deltas = append(append([]appUsageDelta(nil), ix.released...), deltas...)
@@ -696,13 +691,36 @@ func (origin *usageOrigin) record(deltas []appUsageDelta, owner map[string]strin
 			d.Apps[id] = meta
 		}
 		added += dl.Up + dl.Dn
+		active := dl.Up + dl.Dn
+		o := dl.origin
+		if o == nil {
+			o = origin
+		}
+		if dl.bucketGap {
+			o.noteUnsettled()
+		}
+		if bounds := dl.timing; bounds != nil && !moved {
+			active = bounds.low
+			if bounds.high > active {
+				if uncertain == nil {
+					uncertain = make(map[window]uint64)
+				}
+				uncertain[window{o, mac, mk}] += bounds.high - active
+			}
+		}
 		if dl.origin != nil {
 			if !moved {
-				dl.origin.addActive(mk, id, meta.Category, dl.Up+dl.Dn)
+				dl.origin.addActive(mk, id, meta.Category, active)
 			}
 		} else {
-			origin.tick[mk] += dl.Up + dl.Dn
+			origin.tick[mk] += active
 			cats[id] = meta.Category
+			if !dl.Closing && origin == appUsage.tails.origin {
+				if state, ok := appUsage.tails.awaitNew[dl.Key]; ok && state.app != id {
+					state.app = id
+					appUsage.tails.awaitNew[dl.Key] = state
+				}
+			}
 		}
 		if id == appUnknownID && dl.Dst != "" {
 			appUnknownAdd(d, dl.Dst, names[dl.Dst].Name, mac, dl.Up+dl.Dn)
@@ -720,6 +738,12 @@ func (origin *usageOrigin) record(deltas []appUsageDelta, owner map[string]strin
 		}
 	}
 	appTimeStep(d, origin.tick, cats, now, origin.seconds)
+	for item, possible := range uncertain {
+		o := item.origin
+		if n := o.tick[item.key]; !appTimeActive(n, o.seconds) && appTimeActive(n+possible, o.seconds) {
+			o.noteTimeLoss(item.mac)
+		}
+	}
 	if ix != nil { // 只在真实采样路径(appUsageTick)上推进前台模型
 		fgSt.step(now, fobs, "")
 	}
@@ -728,8 +752,10 @@ func (origin *usageOrigin) record(deltas []appUsageDelta, owner map[string]strin
 
 // appUsageDelta 一条连接本轮新增的字节
 type appUsageDelta struct {
+	timing    *usageTimeRange
 	heldOwner string // 共现暂缓前的设备归属
 	origin    *usageOrigin
+	bucketGap bool // 终值合计已知，但不能证明分时段的数额
 	fresh     bool // 仅上次完整快照中没有的独立连接
 	Src, Dst  string
 	Up, Dn    uint64
@@ -838,10 +864,7 @@ func saveAppUsageDay(dir string, d *appUsageDay) error {
 		return errAppDay
 	}
 	b, err := marshalAppDay(d)
-	if err != nil {
-		return err
-	}
-	return writeAppDay(dir, d.Date, b)
+	return commitAppDay(dir, d.Date, b, err)
 }
 
 func writeAppDay(dir, date string, b []byte) error {
@@ -876,10 +899,17 @@ func migrateAndPruneAppUsageFiles(dir, cutDate string) {
 		}
 		for _, entry := range entries {
 			name := entry.Name()
-			if !strings.HasPrefix(name, "app_usage.") || !strings.HasSuffix(name, ".json") {
+			if !strings.HasPrefix(name, "app_usage.") {
 				continue
 			}
-			date := strings.TrimSuffix(strings.TrimPrefix(name, "app_usage."), ".json")
+			base := strings.TrimPrefix(name, "app_usage.")
+			date, marker := strings.CutSuffix(base, appWriteErrorSuffix)
+			if !marker {
+				if !strings.HasSuffix(base, ".json") {
+					continue
+				}
+				date = strings.TrimSuffix(base, ".json")
+			}
 			if !validAppDate(date) {
 				continue
 			}
@@ -895,6 +925,10 @@ func migrateAndPruneAppUsageFiles(dir, cutDate string) {
 				continue
 			}
 			if root == dataDir {
+				continue
+			}
+			if marker {
+				migrateAppWriteGap(src, filepath.Join(dataDir, name), st)
 				continue
 			}
 			if _, err := readAppDay(src, date); err != nil {
@@ -920,14 +954,14 @@ func migrateAndPruneAppUsageFiles(dir, cutDate string) {
 }
 
 // 持 appUsage.mu。前日可能还要接收本轮释放的暂缓字节，不能在锁外读取可变日表。
-func flushPendingAppDayLocked(dir string) bool {
+func flushPendingAppDayLocked(dir string) error {
 	if appUsage.pending.belongsTo(dir) && appUsage.pendingDirty {
-		if saveAppUsageDay(dir, appUsage.pending) != nil {
-			return false
+		if err := saveAppUsageDay(dir, appUsage.pending); err != nil {
+			return err
 		}
 		appUsage.pendingDirty = false
 	}
-	return true
+	return nil
 }
 
 // date 为空表示周期刷新，否则只在新达限回执前提交对应日期。
@@ -935,36 +969,35 @@ func flushAppUsageDays(dir, date string) error {
 	appUsage.saveMu.Lock()
 	defer appUsage.saveMu.Unlock()
 	appUsage.mu.Lock()
+	var previous error
 	if date == "" {
-		flushPendingAppDayLocked(dir)
+		previous = flushPendingAppDayLocked(dir)
 	}
 	current := appUsage.day
 	if !appUsage.dirty || !current.belongsTo(dir) || date != "" && current.Date != date {
 		appUsage.mu.Unlock()
-		return nil
+		return previous
 	}
 	snapshot, err := marshalAppDay(current)
 	if err == nil {
 		appUsage.dirty = false
 	}
 	appUsage.mu.Unlock()
-	if err != nil {
-		return err
-	}
-	if err = writeAppDay(dir, current.Date, snapshot); err != nil {
+	if err = commitAppDay(dir, current.Date, snapshot, err); err != nil {
 		appUsage.mu.Lock()
 		appUsage.dirty = true
 		appUsage.mu.Unlock()
 	}
-	return err
+	return errors.Join(previous, err)
 }
 
-func (s *server) appUsageFlush(now time.Time) {
-	_ = flushAppUsageDays(s.hncDir, "")
+func (s *server) appUsageFlush(now time.Time) error {
+	err := flushAppUsageDays(s.hncDir, "")
 	fgSt.flush(now)
 	if clockSane(s.hncDir, now) {
 		migrateAndPruneAppUsageFiles(s.hncDir, tzlocal.CivilDate(now, -appUsageKeepDays).Format("20060102"))
 	}
+	return err
 }
 
 // AppUsageLoop 后台采样(基准 10s, v5.22 按活动状态自适应, 见 power_sched.go)与落盘(60s)
@@ -979,7 +1012,9 @@ func (s *server) AppUsageLoop(stop <-chan struct{}) {
 	window := newAppUsageWindow()
 	for {
 		if !powerWaitObserved(stop, "app_usage", last, s.appUsageFlags, window.observe) {
-			s.finishAppUsage(time.Now())
+			if err := s.finishAppUsage(time.Now()); err != nil {
+				log.Printf("应用用量停止时未提交：%v", err)
+			}
 			return
 		}
 		now := time.Now()
@@ -990,7 +1025,9 @@ func (s *server) AppUsageLoop(stop <-chan struct{}) {
 		s.appTimeEnforce(now) // v6.x: 应用时长上限 → 告警(封锁由下一行的派生封锁项落地)
 		s.connBlockRefresh()  // v5.16: 域名封锁跟随反查表更新 IP
 		if now.Sub(lastFlush) >= appUsageFlush {
-			s.appUsageFlush(now)
+			if err := s.appUsageFlush(now); err != nil {
+				log.Printf("应用用量未提交，等待重试：%v", err)
+			}
 			lastFlush = now
 		}
 	}
@@ -1001,6 +1038,8 @@ func (s *server) AppUsageLoop(stop <-chan struct{}) {
 // readable/acct 只描述当前连接表。历史查询另行报告日表与设备归属是否完整，
 // 即使实时采集不可用，也可查看已可靠保存的历史。
 type appHistoryStatus struct {
+	timeMAC      func(string) string // 只在查询活跃时长时解析计时缺口的设备别名
+	lastCommit   map[string]int64
 	losses       []usageLoss
 	selected     string
 	reason       string
@@ -1065,8 +1104,13 @@ func (h *appHistoryStatus) day(s *server, date string, now time.Time) (*appUsage
 			h.reason = "invalid_day"
 		}
 	}
-	if d != nil && !isSimMAC(h.selected) {
-		h.losses = append(h.losses, d.EventLoss...)
+	if !isSimMAC(h.selected) {
+		if d != nil {
+			h.addLosses(d)
+		}
+		if h.recordWriteGap(s.hncDir, date, d) {
+			failed = true
+		}
 	}
 	d = s.simMergeAppUsageDay(d, date, h.selected)
 	if h.samples == nil {
@@ -1088,6 +1132,12 @@ func (h appHistoryStatus) report(out map[string]interface{}) {
 		}
 	}
 	status := "available"
+	if len(h.lastCommit) > 0 {
+		out["history_last_commit"] = h.lastCommit
+		if h.reason == "" {
+			h.reason = "writer_failed"
+		}
+	}
 	out["events_lost"] = len(h.losses) > 0
 	if len(h.losses) > 0 {
 		out["event_loss"] = h.losses

@@ -144,6 +144,177 @@ async function verify(page, html, receipts) {
   assert.equal(pending.latest, pending.after);
   assert.equal(pending.draft, rules('third'));
   assert.match(pending.label, /已删除.*生效待确认.*当前草稿未提交/);
+  const drafts = await page.evaluate(async () => {
+    const field = $('#rules-text');
+    const a = {id:'user_cloud_backup_test', suffixes:['cloud-backup.test'], app:'甲', category:'video'};
+    const existing = {rules:[a]};
+    field.value = '';
+    field.blur();
+    api.getSafe = async () => ({rules:JSON.stringify(existing)});
+    ruleTemplate('cloud--backup.test');
+    await Promise.resolve();
+    const first = JSON.parse(field.value).rules;
+    ruleTemplate('cloud---backup.test');
+    ruleTemplate('cloud--backup.test');
+    const second = JSON.parse(field.value).rules;
+    field.value = '';
+    api.getSafe = async () => null;
+    ruleTemplate('cloud--backup.test');
+    await Promise.resolve();
+    const draft = JSON.parse(field.value);
+    draft.rules[0].app = '乙';
+    field.value = JSON.stringify(draft);
+    let submitted;
+    api.post = async (_, body) => { submitted = JSON.parse(body.rules).rules; return {ok:true}; };
+    await rulesAct('rules-import');
+    if (submitted || field.value !== JSON.stringify(draft)) throw Error('未能读取旧库时应保留草稿并停止提交');
+    const prior = {id:'user_cloud_backup_test', app:'人工确认', suffixes:['cloud--backup.test']};
+    api.getSafe = async () => ({rules:{rules:[prior]}});
+    await rulesAct('rules-import');
+    if (submitted || !$('#rules-out').textContent.includes('核对') || field.value !== JSON.stringify(draft)) {
+      throw Error('首次保存前发现已有同域人工规则，应提示核对并保留草稿');
+    }
+    api.getSafe = async () => ({rules:JSON.stringify(existing)});
+    let start, finish, resubmitted;
+    const sent = new Promise(resolve => { start = resolve; });
+    api.post = (_, body) => new Promise(resolve => {
+      submitted = JSON.parse(body.rules).rules;
+      finish = resolve;
+      start();
+    });
+    const saving = rulesAct('rules-import');
+    await sent;
+    draft.rules[0].app = '丙';
+    field.value = JSON.stringify(draft);
+    finish({ok:true});
+    await saving;
+    if (field.value !== JSON.stringify(draft)) throw Error('回执覆盖未提交的修改');
+    const current = JSON.parse(JSON.stringify(submitted));
+    current[1].suffixes.push('alias.example');
+    api.getSafe = async () => ({rules:JSON.stringify({rules:current})});
+    api.post = async (_, body) => { resubmitted = JSON.parse(body.rules).rules; return {ok:true}; };
+    await rulesAct('rules-import');
+    return {first,second,submitted,resubmitted};
+  });
+  for (const [key, draft] of Object.entries(drafts)) {
+    assert.deepEqual(draft.map(r=>r.suffixes[0]), key === 'second'
+      ? ['cloud-backup.test','cloud--backup.test','cloud---backup.test'] : ['cloud-backup.test','cloud--backup.test']);
+    assert.equal(new Set(draft.map(r=>r.id)).size,draft.length);
+    assert.equal(draft[0].app, '甲');
+  }
+  assert.equal(drafts.submitted[1].app,'乙');
+  assert.equal(drafts.resubmitted[1].id,drafts.submitted[1].id);
+  assert.equal(drafts.resubmitted[1].app,'丙');
+  assert.deepEqual(drafts.resubmitted[1].suffixes,['cloud--backup.test','alias.example']);
+  console.log('PASS 模板首域冲突、重复添加、读取失败后重试和保存中继续编辑');
+
+  const discovery = await page.evaluate(async () => {
+    const text = $('#rules-text'), disk = JSON.parse(text.value);
+    const confirmed = {id:'user_shelf_example', app:'书架', suffixes:['shelf.example']};
+    S.disc = {groups:[{id:'shelf', suffixes:confirmed.suffixes}], user_rules:[confirmed]};
+    loadDisc = async () => {};
+    api.action = async name => {
+      if (name === 'discover_confirm') disk.rules.push(confirmed);
+      if (name === 'user_rule_del') disk.rules.pop();
+      return {ok:true};
+    };
+    api.get = api.getSafe = async () => ({rules:JSON.stringify(disk)});
+    discSheet();
+    discOpenDetail('shelf');
+    $('#dc-name').value = confirmed.app;
+    await discAct('disc-confirm');
+    const afterAdd = JSON.parse(text.value).rules.map(r => r.app);
+    discAct('disc-manage');
+    $('[data-urdel]').click();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    const afterDelete = JSON.parse(text.value).rules.map(r => r.app);
+    closeSheet();
+    return {afterAdd,afterDelete};
+  });
+  assert.deepEqual(discovery.afterAdd, ['甲','丙','书架']);
+  assert.deepEqual(discovery.afterDelete, ['甲','丙']);
+  console.log('PASS 已保存的编辑器跟随发现页确认和删除同步');
+
+  await page.evaluate(() => { S.open['scard-maint'] = true; go('settings'); renderSettings(false); });
+  await pausePreview(page);
+  for (const mode of ['object','legacy','draft','pending']) {
+    const legacy = mode === 'legacy';
+    const doc = JSON.parse(rules('reader-'+mode));
+    if (mode === 'draft' || mode === 'pending') await field.evaluate((el, raw) => { el.value = raw; }, rules('unsaved'));
+    if (mode === 'pending') await page.evaluate(async () => {
+      confirmSheet = async () => true;
+      const sent = new Promise(resolve => {
+        api.post = () => new Promise(ack => { window.ackSave = ack; resolve(); });
+      });
+      window.saving = rulesAct('rules-import');
+      await sent;
+    });
+    await page.evaluate(() => {
+      window.restoreResult = null;
+      let confirmed = false;
+      confirmSheet = async () => { confirmed = true; return true; };
+      toast = message => { if (!restoreResult) window.restoreResult = {message}; };
+      api.post = async (url, body) => { window.restoreResult = {confirmed,url,body}; return {ok:true}; };
+    });
+    const dialog = page.waitForEvent('filechooser');
+    await page.locator('[data-set-vault=domains-import]:visible').first().tap();
+    await (await dialog).setFiles({name:'domains.json', mimeType:'application/json',
+      buffer:Buffer.from(JSON.stringify(legacy ? doc.rules : doc))});
+    await page.waitForFunction(() => window.restoreResult);
+    const restored = await page.evaluate(() => window.restoreResult);
+    assert.equal(restored.confirmed, true, restored.message);
+    assert.equal(restored.url,'/api/dpi_rules');
+    assert.equal(restored.body.merge,false);
+    assert.deepEqual(JSON.parse(restored.body.rules).rules,doc.rules);
+    if (mode === 'pending') await page.evaluate(async () => {
+      ackSave({ok:true});
+      await saving;
+    });
+    if (mode === 'draft' || mode === 'pending') {
+      assert.equal(await field.inputValue(), rules('unsaved'));
+      assert.match(await out.textContent(), /草稿/);
+      const message = await page.evaluate(async () => {
+        let description;
+        confirmSheet = async (_, text) => { description = text; return false; };
+        await rulesAct('rules-import');
+        return description;
+      });
+      assert.match(message, /设置页已恢复.*覆盖最新内容/);
+      assert.deepEqual(await page.evaluate(() => restoreResult), restored);
+      assert.equal(await field.inputValue(), rules('unsaved'));
+    } else {
+      assert.deepEqual(JSON.parse(await field.inputValue()).rules, doc.rules);
+    }
+  }
+  console.log('PASS 设置页恢复后保留未提交草稿，迟到的保存回执不清除覆盖提示');
+  const roundTrip = await page.evaluate(async raw => {
+    api.get = async () => ({rules:raw});
+    confirmSheet = async () => true;
+    let sent;
+    api.post = async (_, body) => { sent = body; return {ok:true}; };
+    await rulesAct('rules-export');
+    await rulesAct('rules-import');
+    return sent;
+  }, JSON.stringify(JSON.parse(rules('legacy')).rules));
+  assert.ok(roundTrip, '编辑器未提交刚导出的旧数组');
+  assert.deepEqual(JSON.parse(roundTrip.rules).rules, JSON.parse(rules('legacy')).rules);
+  assert.equal(roundTrip.merge, false);
+  console.log('PASS 编辑器导出的旧数组可直接保存');
+  for (const act of ['rules-import','rules-append','rules-reset']) {
+    const writes = await page.evaluate(async ({act, fresh}) => {
+      let decide, writes = 0;
+      confirmSheet = () => new Promise(resolve => { decide = resolve; });
+      api.post = api.action = async () => { writes++; return {ok:true}; };
+      const pending = rulesAct(act);
+      rulesChangedElsewhere(fresh);
+      decide(true);
+      await pending;
+      return writes;
+    }, {act, fresh:rules('restored-'+act)});
+    assert.equal(writes, 0, act + ' 不应覆盖确认期间刚刚恢复的规则');
+    assert.equal(await field.inputValue(), rules('restored-'+act));
+  }
+  console.log('PASS 确认期间设置页完成恢复时，过期的保存、追加及删除均不提交');
   assert.deepEqual(errors, []);
 }
 

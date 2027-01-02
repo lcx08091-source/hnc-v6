@@ -605,7 +605,8 @@ tc_app_available() {
 # 输出为 parent child oldRate newRate ceil oldBurst newBurst cburst prio quantum。
 tc_app_budget_plan() {
     local classes=$1 limited=$2 selected=${3:-} detail=${4:-}
-    printf '%s\n' "$detail" --classes-- "$classes" | awk -v shared="$limited" -v only="$selected" "$TC_RATE_AWK$TC_APP_BUDGET_AWK"'
+    printf '%s\n' "$detail" --classes-- "$classes" | awk -v shared="$limited" -v only="$selected" \
+        -v aq_one="${AQ_ONE:-}" -v aq_two="${AQ_TWO:-}" "$TC_RATE_AWK$TC_APP_BUDGET_AWK"'
         $1=="--classes--"{main=1;next}
         $1=="class" && $2=="htb" && $4=="parent" {
             id=substr($3,3); p=substr($5,3)
@@ -648,8 +649,8 @@ tc_app_budget_plan() {
                 if(rest<16)exit 1
                 if(p in def)want[def[p]]=ab_min(rest,ab_b(ceil[def[p]]))
                 else {
-                    if(!ab_tiers(rest,tiers,ab_b(rate[tier[p,1]]),ab_b(rate[tier[p,2]]),ts[p]))exit 1
-                    keep=(ts[p]==rest)
+                    if(!ab_tiers(rest,tiers,ab_b(rate[tier[p,1]]),ab_b(rate[tier[p,2]]),aq_one?0:ts[p]))exit 1
+                    keep=(!aq_one && ts[p]==rest)
                     for(t=1;t<=3;t++)if(ab_b(rate[tier[p,t]])<8)keep=0
                     for(t=1;t<=3;t++){
                         id=tier[p,t]
@@ -704,11 +705,38 @@ APP_REVERSE
     return "$rc"
 }
 
+# 与 dataplan.ReadAppQoSProfile 一致。只有主口未切换、当前出口同名同代时才沿用发布的权重。
+tc_app_budget_ratios() {
+    local file="$HNC_DIR/run/app_qos.profile" state size
+    [ -f "$file" ] && [ ! -L "$file" ] && size=$(stat -c %s "$file") && [ "$size" -le 4096 ] &&
+        state=$(tc_marker_value "$HNC_DIR/run/hnc_state") || return 1
+    awk -v state="$state" -v dev="$1" -v idx="$2" -v size="$size" '
+        {bytes+=length($0)+1}
+        $1=="iface" && !weights && NR<=64 && $0==("iface " $2 " " $3) && NF==3 &&
+        $2~/^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$/ && length($2)<=15 && !index($2,"..") && $2!="lo" && $2!="ifb0" &&
+        $3~/^[1-9][0-9]*$/ && $3<=2147483647 && !names[$2]++ && !indexes[$3]++ {
+            if(NR==1 && state!=("ACTIVE:" $2))bad=1
+            if($2==dev && $3==idx)found=1
+            next
+        }
+        $0~/^ratios [0-9][0-9] [0-9][0-9] [0-9][0-9]$/ && !weights &&
+        $2>=50 && $2<=70 && $3>=20 && $3<=35 && $4>=10 && $4<=15 && $2+$3+$4==100 {
+            weights=$2 " " $3;next
+        }
+        {bad=1}
+        END{if(bad || !found || !weights || bytes!=size)exit 1;print weights}' "$file"
+}
+
 # 在同一把 tc_action.lock 内应用计划。跨方向失败由外层恢复 GS_APP_ROLLBACK。
 tc_sync_app_budget() {
     local dev=$1 idx=$2 classes=$3 limited=$4 selected=${5:-} detail plan leaves parents
     local p child old new ceil ob nb cb pr q reverse="" rc=0
     case "$classes" in *"class htb 1:90"*|*"class htb 1:9e"*|*"class htb 1:a"*) ;; *) return 0 ;; esac
+    local ratios AQ_ONE="" AQ_TWO=""
+    if ratios=$(tc_app_budget_ratios "$dev" "$idx"); then
+        AQ_ONE=${ratios% *}
+        AQ_TWO=${ratios#* }
+    fi
     detail=$(tc -d class show dev "$dev" 2>/dev/null) || detail=""
     plan=$(tc_app_budget_plan "$classes" "$limited" "$selected" "$detail") || return 1
     [ -n "$plan" ] || return 0

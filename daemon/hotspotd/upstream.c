@@ -11,6 +11,7 @@
 #endif
 
 #include "upstream.h"
+#include "runtime_files.h"
 #include "hnc_helpers.h"   /* v5.9.0: hnc_run_cmd_timeout (Tier1 超时执行) */
 
 #include <stdio.h>
@@ -106,12 +107,99 @@ done:
     }
 }
 
+struct downstreams {
+    struct stat file;
+    size_t count;
+    char names[64][IFNAMSIZ];
+};
+
+/* hnc_iface.sh 原子发布的 schema 1。接口名不含转义。候选、默认路由与
+ * 上游字段也可能含有同名接口，只采纳明确列出的下游。 */
+static int parse_downstreams(const char *json, struct downstreams *set)
+{
+    static const char *const fields[] = {
+        "\"iface\"", "\"tethered\"", "\"local_only\"", "\"wifi_tether\"",
+        "\"eth_tether\"", "\"usb_tether\"", "\"bt_tether\""
+    };
+    const char *space = " \t\r\n";
+    const char *end = json + strlen(json);
+    while (end > json && isspace((unsigned char)end[-1])) --end;
+    if (end == json || end[-1] != '}' || json[strspn(json, space)] != '{') return 0;
+    for (size_t i = 0; i < sizeof(fields)/sizeof(*fields); ++i) {
+        const char *p = strstr(json, fields[i]);
+        if (!p) {
+            if (i < 3) return 0;
+            continue;
+        }
+        p += strlen(fields[i]);
+        p += strspn(p, space);
+        if (*p++ != ':') return 0;
+        p += strspn(p, space);
+        if (i && *p++ != '[') return 0;
+        p += strspn(p, space);
+        if (i && *p == ']') continue;
+        for (;;) {
+            if (*p++ != '"') return 0;
+            size_t len = strcspn(p, "\"\\");
+            if (p[len] != '"' || len >= IFNAMSIZ || (i && !len)) return 0;
+            if (len) {
+                if (set->count == sizeof(set->names)/sizeof(*set->names)) return 0;
+                memcpy(set->names[set->count++], p, len);
+            }
+            if (!i) break;
+            p += len + 1;
+            p += strspn(p, space);
+            if (*p == ']') break;
+            if (*p++ != ',') return 0;
+            p += strspn(p, space);
+        }
+    }
+    return 1;
+}
+
+/* 这份名单只排除下游，不凭时间推断角色互换。每次写前复核文件代次，
+ * 扫描同一批配额时只解析一次。探测文件损坏时暂缓双角色接口。 */
+static int report_allows_uplink(const char *name)
+{
+    static struct downstreams cached;
+    char path[512];
+    int n = snprintf(path, sizeof(path), "%s/run/iface_detect.json", runtime_root());
+    int allowed = strcmp(name, "wlan0") && strncmp(name, "eth", 3);
+    if (n <= 0 || (size_t)n >= sizeof(path)) return allowed;
+
+    pthread_mutex_lock(&g_hs_iface_lock);
+    struct stat st;
+    if (lstat(path, &st)) {
+        if (errno == ENOENT) allowed = 1;
+    } else if (same_file(&st, &cached.file)) {
+        allowed = 1;
+    } else if (S_ISREG(st.st_mode) && st.st_size > 0 && st.st_size <= 65536) {
+        struct downstreams next = {.file = st};
+        size_t cap = (size_t)st.st_size + 1;
+        char *json = malloc(cap);
+        if (json && control_text(path, json, cap) && parse_downstreams(json, &next) &&
+            !lstat(path, &st) && same_file(&st, &next.file)) {
+            cached = next;
+            allowed = 1;
+        }
+        free(json);
+    }
+    for (size_t i = 0; i < cached.count; ++i) {
+        if (!strcmp(cached.names[i], name)) {
+            allowed = 0;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_hs_iface_lock);
+    return allowed;
+}
+
 /* 与 ./bin/hnc_iface.sh 的蜂窝、以太口及 Wi-Fi STA 分类保持一致。
  * 所有来源使用同一许可表，隧道、聚合口、CLAT 和 USB 等下游不能据此拿到配额。 */
 static int physical_upstream(const char *name, const char *hs_iface)
 {
     if (!name || !*name || (hs_iface && !strcmp(name, hs_iface))) return 0;
-    if (!strcmp(name, "wlan0")) return 1;
+    if (!strcmp(name, "wlan0")) return report_allows_uplink(name);
     static const char *const prefixes[] = {
         "rmnet_data", "rmnet", "ccmni", "sipa_eth", "gti", "wwan", "eth", "seth_"
     };
@@ -124,7 +212,7 @@ static int physical_upstream(const char *name, const char *hs_iface)
             if (!n) return 0;
             suffix += n;
         }
-        return *suffix && !suffix[strspn(suffix, "0123456789")];
+        return *suffix && !suffix[strspn(suffix, "0123456789")] && report_allows_uplink(name);
     }
     return 0;
 }
@@ -141,8 +229,7 @@ int upstream_is_current(int idx, const char *expected)
     char name[IFNAMSIZ];
     if (idx <= 0 || !if_indextoname((unsigned)idx, name) ||
         (expected && strcmp(name, expected))) return 0;
-    /* 同一 wlan0 也可能在探测与写入之间从 STA 切换为热点。 */
-    if (!strcmp(name, "wlan0")) refresh_known_hs_iface();
+    if (!strcmp(name, "wlan0") || !strncmp(name, "eth", 3)) refresh_known_hs_iface();
     return looks_like_uplink_iface(name) && if_nametoindex(name) == (unsigned)idx;
 }
 
@@ -497,6 +584,7 @@ static long open_bpf_map_rdonly_prefer(const char *pathname)
 struct uplinks {
     unsigned idx[UPLINK_CANDIDATES];
     size_t count;
+    int observed;
     int incomplete;
     int zero_only;
 };
@@ -552,8 +640,9 @@ static void read_uplinks(int flow, struct uplinks *set)
         if (_sys_bpf(BPF_MAP_LOOKUP_ELEM, &lookup, sizeof(lookup)) < 0) break;
         uint32_t idx;
         memcpy(&idx, flow ? value : key, sizeof(idx));
-        if (!idx || idx > INT32_MAX || contains_uplink(set, idx) ||
-            !upstream_is_current((int)idx, NULL)) continue;
+        if (!idx || idx > INT32_MAX) continue;
+        set->observed = 1;
+        if (contains_uplink(set, idx) || !upstream_is_current((int)idx, NULL)) continue;
         if (set->count == UPLINK_CANDIDATES) break;
         set->idx[set->count++] = idx;
         if (!flow && set->count == 1) {
@@ -676,8 +765,8 @@ int upstream_detect_primary(int *index, char *name, size_t size)
     if (unique_uplink(&candidates, index, name, size) == 0) return 0;
 
     /* 热点与本机可分走不同物理出口，当前共享状态优先。若只有本机路由，
-     * 多个候选时它必须命中其中之一。旧的零配额不能单独决定上游。 */
-    if (candidates.count || candidates.incomplete) {
+     * 多个候选时它必须命中其中之一。仅剩被排除的旧键时也要先核对共享出口。 */
+    if (candidates.observed || candidates.incomplete) {
         int shared = tether_uplink();
         if (shared < 0) return -1;
         if (shared > 0) return publish_uplink((unsigned)shared, index, name, size);

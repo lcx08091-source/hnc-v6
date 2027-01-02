@@ -68,9 +68,16 @@ func nlIfaceIndexByName(iface string) (int, error) {
 	if iface == "" || !ifaceNameRE.MatchString(iface) {
 		return 0, fmt.Errorf("invalid interface name %q", iface)
 	}
-	if b, err := os.ReadFile("/sys/class/net/" + iface + "/ifindex"); err == nil {
-		if idx, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil && idx > 0 {
-			return idx, nil
+	// sysfs 的 ifindex 只有十进制正整数和换行。固定读一行，避免
+	// 每次核验活动接口都按 sysfs 的整页文件大小预分配。
+	if f, err := os.Open("/sys/class/net/" + iface + "/ifindex"); err == nil {
+		var buf [16]byte
+		n, _ := f.Read(buf[:])
+		_ = f.Close()
+		if n > 1 && buf[n-1] == '\n' {
+			if idx, err := strconv.Atoi(string(buf[:n-1])); err == nil && idx > 0 {
+				return idx, nil
+			}
 		}
 	}
 	ifi, err := net.InterfaceByName(iface)

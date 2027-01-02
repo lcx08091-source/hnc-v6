@@ -27,27 +27,14 @@ func settleHeldUsageLocked(dir string) uint64 {
 		return 0
 	}
 	var added uint64
-	// 未取得旧终值时，新流本身的已知总量仍然可靠。只补回此前暂扣的部分。
 	for key, head := range appUsage.tails.missing {
 		for t := &head; t != nil; t = t.older {
-			if o := t.origin; (t.deferred != nil || t.balance != nil) && o != nil {
-				// 无独立终值，连续读数只能保留已付差分。重复刷新不重复报缺口。
-				o.day.noteLoss(o.at, o.at, "invalid_event", 1)
-				if o.day == appUsage.pending {
-					appUsage.pendingDirty = true
-				} else {
-					appUsage.dirty = true
-				}
-				t.deferred, t.balance = nil, nil
-				appUsage.tails.missing[key] = head
-			}
-			if dl := t.overlap; dl != nil && dl.origin != nil {
+			for _, dl := range t.unsettled(nil) {
 				o := dl.origin
-				o.day.noteLoss(o.at, o.at, "invalid_event", 1)
-				added += appUsageRecord(o.day, []appUsageDelta{*dl}, nil, nil, nil, o.at, 0)
-				dl.origin = nil
+				added += appUsageRecord(o.day, []appUsageDelta{dl}, nil, nil, nil, o.at, 0)
 			}
 		}
+		appUsage.tails.missing[key] = head
 	}
 	for k, p := range identSt.pending {
 		for _, dl := range p.held {
@@ -59,7 +46,7 @@ func settleHeldUsageLocked(dir string) uint64 {
 	return added
 }
 
-func (s *server) finishAppUsage(now time.Time) {
+func (s *server) finishAppUsage(now time.Time) error {
 	appUsage.mu.Lock()
 	settleHeldUsageLocked(s.hncDir)
 	if appUsage.sessionDir == s.hncDir {
@@ -70,5 +57,5 @@ func (s *server) finishAppUsage(now time.Time) {
 		recordUsageLossLocked(now, losses)
 	}
 	appUsage.mu.Unlock()
-	s.appUsageFlush(now)
+	return s.appUsageFlush(now)
 }

@@ -19,6 +19,17 @@
     <symbol id="cl-dataplane" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3L4.5 6.2v5.4c0 5.05 3.2 9.55 7.5 10.9 4.3-1.35 7.5-5.85 7.5-10.9V6.2L12 3z" fill="currentColor" fill-opacity=".16"/><path d="M12 3L4.5 6.2v5.4c0 5.05 3.2 9.55 7.5 10.9 4.3-1.35 7.5-5.85 7.5-10.9V6.2L12 3z"/><path d="M7.5 12.2h2.4l1.6-3.2 2.2 6 1.6-2.8h1.9"/></symbol>
   </defs>
 </svg>
+<div class="cl-section" id="release-v6-5-0-rc-4" data-version="v6.5.0-rc.4" data-version-code="6049304">
+  <div class="cl-title">v6.5.0-rc.4 · Dev 候选版</div>
+  <ul>
+    <li>修正校时、跨日、换卡和应用连接分批结束时的用量与配额判断。遇到缺测会保留原因。</li>
+    <li>修正应用优先级切换后的队列份额。换网或撤销限速失败后重新核实生效状态。</li>
+    <li>旧备份与当前设备绑定冲突时会在写入前停止。请先核对合并、拆分和用量移交记录。</li>
+    <li>修正保存后继续填写时可能丢失新值的问题。导入或清空规则包后可重新核对数量。</li>
+    <li>修正一台设备的用量写入失败后另一台设备的限时判断，以及部分识别规则导出后无法保存的问题。</li>
+    <li>尚未在 Android Root 真机验收。请先在备用机测试，升级前导出配置，保留同架构原包。</li>
+  </ul>
+</div>
 <div class="cl-section" id="release-v6-5-0-rc-3" data-version="v6.5.0-rc.3" data-version-code="6049303">
   <div class="cl-title">v6.5.0-rc.3 · Dev 候选版</div>
   <ul>

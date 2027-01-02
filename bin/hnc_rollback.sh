@@ -740,6 +740,22 @@ rb_write_observing() {
     rb_move "$_wo_d/rollback.observing.tmp" "$_wo_d/rollback.observing"
 }
 
+# 回退后的运行助手可能仍接受新版拒绝的损坏规则。按当前模块清单核对解码器。
+rb_recovery_helper_matches() (
+    _manifest="$1/bin/hnc_runtime.manifest"
+    _lib="$1/bin/hnc_manifest.sh"
+    rb_readable_dir "$1" && rb_readable_dir "$1/bin" &&
+        rb_regular_or_absent "$_manifest" && rb_regular_or_absent "$_lib" || exit 1
+    if [ ! -f "$_manifest" ]; then
+        [ ! -e "$_lib" ] && [ ! -e "$1/bin/hnc_pkg_abi" ]
+        exit $?
+    fi
+    [ -f "$_lib" ] && . "$_lib" &&
+        _expected=$(awk '$3 == "daemon/hnc_httpd/hnc_httpd" { print $2 }' "$_manifest") &&
+        _actual=$(hnc_manifest_sha256 < "$2") &&
+        [ -n "$_expected" ] && [ "${_actual%% *}" = "$_expected" ]
+)
+
 # ── 快照 ─────────────────────────────────────────────────────────────
 # 返回: 0 = 正常(继续 sync); 3 = pinned 且模块版本没变(跳过 sync);
 #       74 = 恢复或版本发布未完成；75 = 正在使用，保留现场并延后迁移。
@@ -762,10 +778,11 @@ rb_recover_pending() {
     elif [ "$_br_missing" = 0 ]; then
         return 0
     fi
-    for _br_root in "$_br_mod" "$_br_home"; do
+    for _br_root in "$_br_mod" "${3:-$_br_home}"; do
         _br_bin="$_br_root/daemon/hnc_httpd/hnc_httpd"
         [ ! -L "$_br_root" ] && [ ! -L "$_br_root/daemon" ] && [ ! -L "$_br_root/daemon/hnc_httpd" ] || continue
         [ -f "$_br_bin" ] && [ -x "$_br_bin" ] && [ ! -L "$_br_bin" ] || continue
+        rb_recovery_helper_matches "$_br_mod" "$_br_bin" || continue
         rb_run_helper "$_br_bin" -hnc-dir "$_br_home" -recover-backup
         _br_rc=$?
         if [ "$_br_rc" = 0 ] && [ ! -e "$_br_dir" ] && [ ! -L "$_br_dir" ] &&
@@ -773,7 +790,11 @@ rb_recover_pending() {
             rb_log "recovery: previous configuration transaction resolved"
             return 0
         fi
-        [ "$_br_rc" = 75 ] && { rb_log "recovery: instance busy, defer startup"; return 75; }
+        case "$_br_rc" in
+            75) rb_log "recovery: instance busy, defer startup"; return 75 ;;
+            2|126|127) [ "$_br_missing" = 0 ] || [ ! -e "$_br_rules" ] || break ;;
+            *) break ;;
+        esac
     done
     rb_log "recovery: transaction unresolved, preserving files and stopping initialization"
     return 1
@@ -794,6 +815,23 @@ rb_keep_snapshot() (
         [ "$(rb_mod_vc "$_prev")" = "$_prev_ver" ]
 )
 
+# 只有识别已完成的回退时，允许管理器切换官方订阅。复制和发布仍逐字节核对。
+rb_same_release_prop() (
+    cmp -s "$1/module.prop" "$2/module.prop" && exit 0
+    [ "${3:-}" = restored ] && [ -f "$1/bin/hnc_pkg_abi" ] &&
+        [ "$(cat "$1/bin/hnc_pkg_abi")" = arm64-v8a ] && cmp -s "$1/bin/hnc_pkg_abi" "$2/bin/hnc_pkg_abi" &&
+        [ -f "$RB_SELF_DIR/hnc_update_channel.sh" ] && [ ! -L "$RB_SELF_DIR/hnc_update_channel.sh" ] &&
+        . "$RB_SELF_DIR/hnc_update_channel.sh" || exit 1
+    _before=$(_hnc_channel_read "$1/module.prop") && _after=$(_hnc_channel_read "$2/module.prop") || exit 1
+    case "$_before:$_after" in
+        stable:dev) _url=$_UC_DEV ;;
+        dev:stable) _url=$_UC_STABLE ;;
+        *) exit 1 ;;
+    esac
+    _cr=$(printf '\r')
+    sed "s|^updateJson=[^$_cr]*|updateJson=$_url|" "$1/module.prop" | cmp -s - "$2/module.prop"
+)
+
 # 只有明确完成回退之后才能更新该底包的用户配置。单凭版本号相同
 # 不能区分回退、普通重启和上次同步中断。核对上次回执、钉住版本及核心
 # 文件。仅恢复过配置才刷新。旧版正常回执没有配置结果，需有原配置目录
@@ -803,9 +841,11 @@ rb_confirmed_rollback() (
         [ ! -e "$_d/rollback.observing" ] && [ -d "$_prev/data_cfg" ] && [ ! -L "$_prev/data_cfg" ] || return 1
     # 不绕过残缺或冲突的公开回执。原版已解钉时还须核对整版必需文件和架构。
     if [ ! -e "$_d/rollback.pinned" ] && [ ! -e "$_d/rollback.json" ]; then
-        [ ! -e "$_d/rollback.ack" ] && rb_restore_proof "$_hnc" check &&
-            [ -f "$_prev/module.prop" ] && rb_runtime_ok "$_hnc" && rb_check_release "$_hnc" "$_old" "$_prev"
-        return $?
+        [ ! -e "$_d/rollback.ack" ] && rb_restore_proof "$_hnc" check || return 1
+        [ -f "$_prev/module.prop" ] && rb_runtime_ok "$_hnc" &&
+            rb_check_release "$_hnc" "$_old" "$_prev" restored && return 0
+        rb_log "snapshot WARN: cannot verify reinstalled v$_old, previous configuration snapshot not refreshed"
+        return 1
     fi
     rb_norm_vc "$_pin" && [ "$_rb_vc" -gt 0 ] &&
         [ "$_rb_vc" != "$_old_norm" ] && [ "$_rb_vc" != "$_new_norm" ] || return 1
@@ -818,9 +858,10 @@ rb_confirmed_rollback() (
         END { exit !(ok && NR == 1) }
     ' "$_d/rollback.json" 2>/dev/null || return 1
     rb_runtime_ok "$_hnc" && [ "$(rb_mod_vc "$_hnc")" = "$_old" ] || return 1
-    for _rs_file in bin/hnc_watchdog daemon/hnc_httpd/hnc_httpd webroot/index.html module.prop; do
+    for _rs_file in bin/hnc_watchdog daemon/hnc_httpd/hnc_httpd webroot/index.html; do
         cmp -s "$_hnc/$_rs_file" "$_prev/$_rs_file" || return 1
     done
+    rb_same_release_prop "$_prev" "$_hnc" restored
 )
 
 rb_snapshot() {
@@ -1162,6 +1203,33 @@ rb_required_paths() {
     done
 }
 
+# 各旧版加载的脚本、样式不同，按该版入口逐个核对。只接收随包发布的相对路径。
+rb_legacy_page() (
+    # 从 5.22 起 ABI 包的首页都有核心和启动脚本。截断的入口不能充当完整依赖清单。
+    _packaged=0
+    [ ! -f "$1/bin/hnc_pkg_abi" ] || _packaged=1
+    _assets=$(awk -F'"' -v packaged="$_packaged" '
+        /^[[:space:]]*<script (defer )?src="/ {
+            path=$2
+            if (path == "js/core.js") core=1
+            if (path == "js/main.js") main=1
+        }
+        /^[[:space:]]*<\/html>[[:space:]]*$/ { closed=1 }
+        /^[[:space:]]*<link rel="stylesheet" href="/ { path=$4 }
+        path != "" {
+            if (path !~ /^(js\/|css\/)?[a-zA-Z0-9_][a-zA-Z0-9_.-]*\.(js|css)$/) exit 1
+            print path
+            path=""
+        }
+        END { if (packaged && !(core && main && closed)) exit 1 }
+    ' "$1/webroot/index.html") || exit 1
+    for _asset in index.html $_assets; do
+        _file="$1/webroot/$_asset"
+        [ ! -L "$_file" ] && [ -f "$_file" ] && [ -s "$_file" ] || exit 1
+        [ -z "${2:-}" ] || cmp -s "$_file" "$2/webroot/$_asset" || exit 1
+    done
+)
+
 # 6.2.0 覆盖运行目录时可能留下新版清单。此时要求同步脚本确实早于
 # 清单协议，且两个目录中的高版清单相同。新版缺少清单和校验脚本时同样拒绝。
 rb_legacy_release() (
@@ -1188,9 +1256,11 @@ rb_legacy_release() (
 rb_check_release() (
     rb_matches_abi "$1" || exit 1
     if [ -f "$3/module.prop" ] || [ -f "$3/bin/hnc_pkg_abi" ]; then
-        [ -f "$1/module.prop" ] && [ "$(rb_mod_vc "$1")" = "$2" ] && cmp -s "$3/module.prop" "$1/module.prop" || exit 1
+        [ -f "$1/module.prop" ] && [ "$(rb_mod_vc "$1")" = "$2" ] &&
+            rb_same_release_prop "$3" "$1" "${4:-}" || exit 1
     fi
     if rb_legacy_release "$3" "$2" "$1"; then
+        rb_legacy_page "$3" "$1" || exit 1
         for _rel in $(rb_required_paths "$2" "$1" "$3"); do
             [ ! -L "$1/$_rel" ] && [ -f "$1/$_rel" ] && [ -s "$1/$_rel" ] &&
                 cmp -s "$3/$_rel" "$1/$_rel" || exit 1
@@ -1415,10 +1485,13 @@ if [ "${_hnc_import_guard:-}" = 1 ]; then
 fi
 
 case "${1:-}" in
-    recover-pending) [ "$#" -eq 3 ] || exit 4; rb_recover_pending "$2" "$3"; exit $? ;;
+    recover-pending)
+        case $# in 3|4) ;; *) exit 4 ;; esac
+        shift
+        rb_recover_pending "$@"; exit $? ;;
     snapshot) [ "$#" -eq 3 ] && [ -n "$2" ] && [ -n "$3" ] || exit 4; rb_snapshot "$2" "$3"; exit $? ;;
     observe)  [ "$#" -eq 2 ] && [ -n "$2" ] || exit 4; rb_observe "$2"; exit $? ;;
     *)
-        echo "usage: $0 recover-pending <moddir> <hncdir> | snapshot <moddir> <hncdir> | observe <hncdir>" >&2
+        echo "usage: $0 recover-pending <moddir> <hncdir> [helper-root] | snapshot <moddir> <hncdir> | observe <hncdir>" >&2
         exit 4 ;;
 esac

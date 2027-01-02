@@ -548,3 +548,44 @@ func TestSelfAppIPv6CleanupPermission(t *testing.T) {
 		t.Fatalf("恢复权限后未补偿 %v %v", applied, err)
 	}
 }
+
+func TestSelfAppBackgroundWakeAOSP(t *testing.T) {
+	h := selfGuardianFixture(t, "test.short 10123 0\ntest.long 10124 0\ntest.zero 10125 0\ntest.missing 10126 0\ntest.unknown 10127 0\n")
+	h.batterystatsStreamFn = func(context.Context) (io.ReadCloser, error) {
+		return io.NopCloser(strings.NewReader(`Statistics since last charge:
+  u0a123:
+    Wake lock Short: 5s 0ms partial (1 times) max=5000, 2s 0ms background partial (1 times) max=2000 realtime
+  u0a124:
+    Wake lock Long: 30s 0ms partial (2 times) max=25000, 28s 0ms background partial (2 times) realtime
+    Wake lock Other: 15s 0ms partial (1 times), 15s 0ms background partial (1 times) realtime
+    TOTAL wake: 45s 0ms blamed partial, 40s 0ms actual partial, 35s 0ms actual background partial realtime
+  u0a125:
+    Wake lock Zero: 20s 0ms partial (1 times), 0ms background partial (0 times) realtime
+  u0a126:
+    Wake lock Missing: 3s partial (1 times) realtime
+  u0a127:
+    Wake lock Unknown: 4m 0s partial (1 times), unknown background partial (0 times) realtime
+`)), nil
+	}
+	var doc struct{ Apps []LocalAppPowerRow }
+	raw := getBody(t, h.srv.apiLocalAppsPower, "/api/local_apps/power?sort=wakelock_ms")
+	if err := json.Unmarshal([]byte(raw), &doc); err != nil || len(doc.Apps) != 5 {
+		t.Fatal(err, raw)
+	}
+	for i, want := range []struct {
+		uid       int
+		total, bg int64
+		known     bool
+	}{
+		{10124, 40000, 35000, true},
+		{10123, 5000, 2000, true},
+		{10125, 20000, 0, true},
+		{10127, 240000, 0, false},
+		{10126, 3000, 0, false},
+	} {
+		app := doc.Apps[i]
+		if app.UID != want.uid || app.WakelockPartialMs != want.total || app.WakelockBgMs != want.bg || app.WakelockBgAvailable != want.known {
+			t.Errorf("第 %d 位 UID=%d 总持锁=%d 后台=%d 可用=%v，期望 %+v", i+1, app.UID, app.WakelockPartialMs, app.WakelockBgMs, app.WakelockBgAvailable, want)
+		}
+	}
+}

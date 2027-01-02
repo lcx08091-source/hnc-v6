@@ -1,7 +1,7 @@
 id=hotspot_net_ctl
 name=Hotspot Network Control (HNC)
-version=v6.5.0-rc.3
-versionCode=6049303
+version=v6.5.0-rc.4
+versionCode=6049304
 author=HNC Team
-description=HNC v6.5.0-rc.3 · Dev 候选版。修正双栈计量、跨日账单、设备合并和配额判断。缺测时显示可核实的用量。升级前请备份配置并保留同架构原包。
+description=HNC v6.5.0-rc.4 · Dev 候选版。修正跨日、双卡与应用用量，核对限速回执，防止旧备份覆盖变更后的绑定。升级前请备份配置并保留同架构原包。
 updateJson=https://raw.githubusercontent.com/lcx08091-source/hnc-v6/main/update.json

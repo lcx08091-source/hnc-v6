@@ -1,4 +1,4 @@
-/* HNC WebUI · vector_v6.js —— HNC v6.5.0-rc.3 · 智能护航、本机守护、隐私安检与连接排障中心
+/* HNC WebUI · vector_v6.js —— HNC v6.5.0-rc.4 · 智能护航、本机守护、隐私安检与连接排障中心
  * 设计准则:
  *   1. 全站原语彻底收口: 统一复用 .hero.v6-hero、.cc-bento-row/.cc-tile、seg() 弹簧胶囊与 .sgrp.scard.glass.open 标准卡片，零孤岛私有大卡。
  *   2. 诚实三态与正交双连接: 严格区分热点待机/热点就绪无设备/热点活跃三态；热点连接数与本机连接数正交独立展示与检索。
@@ -1710,6 +1710,8 @@ function v6ArbiterSrcZh(s) {
 
 function v6ApplyArbiterData(arb, liveObj) {
   var lv = liveObj || (typeof S !== 'undefined' && S.live) || {};
+  // 单独刷新的实时读回可能晚于上次聚合包。来源、说明和速率须取同一帧。
+  if (lv.effective_down_kbps != null && lv.effective_up_kbps != null) arb = lv;
   var srcArr = [];
   var rawList = (arb && Array.isArray(arb.sources) ? arb.sources : null) ||
     (arb && Array.isArray(arb.throttle_sources) ? arb.throttle_sources : null) ||
@@ -1786,6 +1788,7 @@ function v6ApplyArbiterData(arb, liveObj) {
 }
 
 function v6ActiveLimiterInfo() {
+  if (typeof S !== 'undefined' && (S.connected === false || S.ratesStale)) return null;
   var lv = (typeof S !== 'undefined' && S.live) || {};
   if (!V6._rawSyncArbiter || lv.active_limiter_reason != null || Array.isArray(lv.throttle_sources) || lv.arbiter) {
     v6ApplyArbiterData(V6._rawSyncArbiter || lv.arbiter || null, lv);
@@ -1951,13 +1954,15 @@ function v6IngestVectorSync(r, hotspotRev) {
   if (hgSrc) v6ApplyHostSyncSummary(hgSrc);
   v6ApplyHostFirewallSummary(sfSrc);
 
-  V6._rawSyncArbiter = arbSrc;
-  v6ApplyArbiterData(arbSrc, r.live || S.live);
-  if (arbSrc) V6.arbiter._fromSync = true;
+  if (currentHotspot) {
+    V6._rawSyncArbiter = arbSrc;
+    v6ApplyArbiterData(arbSrc, r.live || S.live);
+    if (arbSrc) V6.arbiter._fromSync = true;
+  }
 
   var pk = (ext.v6_pack && typeof ext.v6_pack === 'object') ? ext.v6_pack : ((r.v6_pack && typeof r.v6_pack === 'object') ? r.v6_pack : null);
   if (pk) v6ApplyScreenshotPackSummary(pk);
-  v6RecordTier([r.extensions && r.extensions.dataplane_tier, ext && ext.dataplane_tier,
+  if (currentHotspot) v6RecordTier([r.extensions && r.extensions.dataplane_tier, ext && ext.dataplane_tier,
     r.dataplane, r.dataplane_tier, r.bulkheads && r.bulkheads.dataplane]);
 
   V6.loaded = true;
@@ -2623,8 +2628,8 @@ function v6RenderArbiterBarHtml() {
   var arb = v6ActiveLimiterInfo();
   if (!arb || !arb.active) return '';
   var ceilParts = [];
-  if (arb.down_mbps > 0) ceilParts.push('下行上限 ' + trim0(arb.down_mbps.toFixed(1)) + ' Mbps');
-  if (arb.up_mbps > 0) ceilParts.push('上行上限 ' + trim0(arb.up_mbps.toFixed(1)) + ' Mbps');
+  if (arb.down_mbps > 0) ceilParts.push('下行上限 ' + trim0(arb.down_mbps.toFixed(3)) + ' Mbps');
+  if (arb.up_mbps > 0) ceilParts.push('上行上限 ' + trim0(arb.up_mbps.toFixed(3)) + ' Mbps');
   var srcExtra = (arb.sources && arb.sources.length > 1)
     ? (' · 参与仲裁：' + arb.sources.map(function (s) { return s.label; }).filter(Boolean).join(' / '))
     : '';
@@ -2634,7 +2639,7 @@ function v6RenderArbiterBarHtml() {
         '<span class="v6-dot warn"></span>' +
         '<b>总带宽策略 · ' + escapeHtml(arb.sourceLabel) + '</b>' +
       '</div>' +
-      (ceilParts.length ? '<span class="v6-mono-badge b-warn">' + escapeHtml(ceilParts.join(' · ')) + '</span>' : '<span class="v6-mono-badge b-warn">自动控速生效中</span>') +
+      '<span class="v6-mono-badge b-warn">' + escapeHtml(ceilParts.join(' · ') || '上限待核验') + '</span>' +
     '</div>' +
     '<div class="note" style="margin:4px 0 0;color:var(--text-2)">' + escapeHtml(arb.reason + srcExtra) + '</div>' +
   '</div>';

@@ -23,6 +23,29 @@ if handoff_rates '50 35 15' '10000kbit 7000kbit 3000kbit' &&
 else test_fail "配比回读或二次重放失败 $(handoff_tiers "$classes")"; fi
 mock_teardown
 
+handoff_shaper_toggle() (
+    . "$HNC_DIR/bin/tc_ownership.sh"
+    . "$HNC_DIR/bin/app_tree_ownership.sh"
+    tc_lock_enter global_shaper || exit 1
+    trap 'tc_lock_release' EXIT
+    sed -i '/^class htb 1:5 /s/rate 20Mbit/rate 512bit/' "$classes" &&
+        tc_sync_app_budget wlan2 5 "$(cat "$classes")" 1 &&
+        [ "$(handoff_tiers "$classes")" = '352bit 96bit 64bit' ] &&
+        sed -i '/^class htb 1:5 /s/rate 512bit/rate 20Mbit/' "$classes" &&
+        tc_sync_app_budget wlan2 5 "$(cat "$classes")" 0
+)
+
+test_start '关闭总限速后立即沿用同代三档配比，下一轮无需修正'
+handoff_seed
+if handoff_rates '70 20 10' '14000kbit 4000kbit 2000kbit' &&
+    handoff_shaper_toggle && [ "$(handoff_tiers "$classes")" = '14000kbit 4000kbit 2000kbit' ] &&
+    : > "$MOCK_LOG" && handoff_apply qos &&
+    ! grep -Eq '^tc\|(class|filter|qdisc) (del|change|add|replace)' "$MOCK_LOG" &&
+    sed -i 's/iface wlan2 5/iface wlan2 15/' "$profile" &&
+    handoff_shaper_toggle && [ "$(handoff_tiers "$classes")" = '10000kbit 7000kbit 3000kbit' ]; then test_pass
+else test_fail "总限速切换后三档配比错误 $(handoff_tiers "$classes")"; fi
+mock_teardown
+
 handoff_secondary() {
     local p
     sed -i 's/wlan2/wlan3/' "$HNC_DIR/data/devices.json"

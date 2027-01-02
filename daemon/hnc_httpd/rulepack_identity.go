@@ -4,7 +4,10 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 
 	"hnc.io/dpid/output"
@@ -15,8 +18,7 @@ func rpExportableApp(id string) bool {
 	return rulepackIDRE.MatchString(id) || dpiAppIDRE.MatchString(id) && !strings.HasPrefix(id, "_")
 }
 
-func rpMapExportIDs(p *rulepack) {
-	aliases := map[string]string{}
+func (p *rulepack) indexIDs(aliases map[string]string) {
 	for _, d := range p.DomainRules {
 		aliases[d.ID], aliases[d.AttachTo] = d.ID, d.AttachTo
 	}
@@ -26,31 +28,79 @@ func rpMapExportIDs(p *rulepack) {
 	for _, s := range p.Startup {
 		aliases[s.AppID] = s.AppID
 	}
+}
+
+func rpExportID(seed string, n int) string {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%d", seed, n)))
+	return fmt.Sprintf("user_%x", sum[:20])
+}
+
+func rpExportAlias(seed string, used map[string]string) string {
+	for n := 0; ; n++ {
+		alias := rpExportID(seed, n)
+		if _, taken := used[alias]; !taken {
+			used[alias] = alias
+			return alias
+		}
+	}
+}
+
+// 保留导入项的原始 ID，以便再次导入和循环转发。仅给本机同 ID 的独立应用分配别名。
+func (p *rulepack) restoreRelayIDs(src rpSources) {
+	aliases := src.impOrigins
+	if len(src.relayConflicts) != 0 {
+		aliases = maps.Clone(aliases)
+		used := map[string]string{}
+		p.indexIDs(used)
+		incoming := rulepack{DomainRules: src.impDomain, Fingerprints: src.impFP, Startup: src.impStartup}
+		incoming.indexIDs(used)
+		for _, id := range slices.Sorted(maps.Keys(src.relayConflicts)) {
+			seed := id + "\x00" + src.relayConflicts[id]
+			// 循环回传的域名或特征已经挂回此应用，应复用上次发出的别名。
+			if prior := rpExportID(seed, 0); src.impTargets[prior] == id {
+				aliases[id] = prior
+			} else {
+				aliases[id] = rpExportAlias(seed, used)
+			}
+		}
+	}
+	p.remapIDs(aliases)
+}
+
+func rpMapExportIDs(p *rulepack) {
+	aliases := map[string]string{}
+	p.indexIDs(aliases)
 	var remap []string
 	for id := range aliases {
 		if id != "" && !rulepackIDRE.MatchString(id) {
 			remap = append(remap, id)
 		}
 	}
+	if len(remap) == 0 {
+		return
+	}
 	sort.Strings(remap)
 	for _, id := range remap {
-		for n := 0; ; n++ {
-			sum := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%d", id, n)))
-			alias := fmt.Sprintf("user_%x", sum[:20])
-			if _, taken := aliases[alias]; !taken {
-				aliases[id], aliases[alias] = alias, alias
-				break
-			}
+		aliases[id] = rpExportAlias(id, aliases)
+	}
+	p.remapIDs(aliases)
+}
+
+func (p *rulepack) remapIDs(aliases map[string]string) {
+	remap := func(id string) string {
+		if a, ok := aliases[id]; ok {
+			return a
 		}
+		return id
 	}
 	for i, d := range p.DomainRules {
-		p.DomainRules[i].ID, p.DomainRules[i].AttachTo = aliases[d.ID], aliases[d.AttachTo]
+		p.DomainRules[i].ID, p.DomainRules[i].AttachTo = remap(d.ID), remap(d.AttachTo)
 	}
 	for i, f := range p.Fingerprints {
-		p.Fingerprints[i].AppID = aliases[f.AppID]
+		p.Fingerprints[i].AppID = remap(f.AppID)
 	}
 	for i, s := range p.Startup {
-		p.Startup[i].AppID = aliases[s.AppID]
+		p.Startup[i].AppID = remap(s.AppID)
 	}
 }
 
@@ -103,8 +153,52 @@ func (apps rpImportApps) resolve(id string) (target, origin string) {
 	return target, origin
 }
 
+// 转发后纠正与普通域名已在同一行，不能只查 source。旧声明与新包中最具体的匹配项核对，
+// 只报告会继续命中其他应用的旧后缀或精确域，保留原件。
+func (l *rpLocal) priorDomainOwners(rows []rulepackDomain, old []impRule) map[string][]string {
+	if len(old) == 0 {
+		return nil
+	}
+	claims := appDomainOwners{suffix: map[string]string{}, exact: map[string]string{}}
+	for _, d := range rows {
+		if l.normalizeDomain(&d) != "" {
+			continue
+		}
+		suffixes, exact := output.NormalizeRuleDomains(d.Suffixes, nil, d.Matchers)
+		for _, h := range suffixes {
+			claims.suffix[h] = h
+		}
+		for _, h := range exact {
+			claims.exact[h] = "=" + h
+		}
+	}
+	owners := map[string][]string{}
+	direct := map[string][]string{}
+	for _, r := range old {
+		target := l.importTarget(r.ID, r.Parent)
+		suffixes, exact := output.NormalizeRuleDomains(r.Suffixes, nil, r.Matchers)
+		for _, h := range suffixes {
+			if claim, ok := closestDomain(claims.suffix, h); ok {
+				if claim == h {
+					direct[claim] = append(direct[claim], target)
+				} else {
+					owners[claim] = append(owners[claim], target)
+				}
+			}
+		}
+		for _, h := range exact {
+			if claim, ok := claims.owner(h); ok {
+				owners[claim] = append(owners[claim], target)
+			}
+		}
+	}
+	// 重传已有的同一后缀不会改变更具体的子域。
+	maps.Copy(owners, direct)
+	return owners
+}
+
 // 冲突判定和计数都按匹配器逐项处理。精确域既不覆盖子域，也不能改写为后缀。
-func (l *rpLocal) importedDomains(d rulepackDomain, target string, rep *rulepackReport) (suffixes []string, exact []output.RuleDomainMatcher) {
+func (l *rpLocal) importedDomains(d rulepackDomain, target string, prior map[string][]string, rep *rulepackReport) (suffixes []string, exact []output.RuleDomainMatcher) {
 	seen := map[output.RuleDomainMatcher]bool{}
 	keep := func(raw string, isExact bool) {
 		h := rpNormHost(raw)
@@ -133,6 +227,17 @@ func (l *rpLocal) importedDomains(d rulepackDomain, target string, rep *rulepack
 				if len(rep.Conflicts) < 20 {
 					rep.Conflicts = append(rep.Conflicts, h+" → 已归 "+o)
 				}
+			}
+			return
+		}
+		key := h
+		if isExact {
+			key = "=" + h
+		}
+		if old := rpOtherOwner(prior[key], target); old != "" {
+			rep.skip("conflict", 1)
+			if len(rep.Conflicts) < 20 {
+				rep.Conflicts = append(rep.Conflicts, h+" → 已导入的同域或子域归 "+old)
 			}
 			return
 		}
@@ -228,6 +333,85 @@ func (l *rpLocal) normalizeDomain(d *rulepackDomain) string {
 	return ""
 }
 
+func rpDiscoveryIDMatches(id, host string) bool {
+	base := discoveryRuleID(host, nil)
+	if id == base {
+		return true
+	}
+	suffix, ok := strings.CutPrefix(id, base+"_")
+	n, err := strconv.Atoi(suffix)
+	return ok && err == nil && n >= 2 && strconv.Itoa(n) == suffix
+}
+
+// 回到原机时，只有首域和生成的 ID 同时吻合才挂回本机应用。纠正行可能先于首域行。
+func (l *rpLocal) returningApps(rows []rulepackDomain) map[string]string {
+	parents := map[string]string{}
+	for _, d := range rows {
+		if l.normalizeDomain(&d) != "" || d.NoApp || d.NoUserApp || d.AttachTo != "" && d.AttachTo != d.ID {
+			continue
+		}
+		for _, raw := range d.Suffixes {
+			host := rpNormHost(raw)
+			id := l.owner[host]
+			r, ok := l.byID[id]
+			if !ok || r.NoApp || r.NoUserApp || len(r.Suffixes) == 0 ||
+				rpNormHost(r.Suffixes[0]) != host || !rpDiscoveryIDMatches(id, host) {
+				continue
+			}
+			_, occupied := l.byID[d.ID]
+			if d.ID == id || !occupied && d.ID == rpExportID(id+"\x00"+host, 0) {
+				parents[d.ID] = id
+			}
+		}
+	}
+	return parents
+}
+
+// 接收端可能先拿到本机单独分享的旧包，后来才收到含同 ID 来源的完整转发。
+// 只有旧件、完整首域、新别名三者都能对应，才更新来源标记。本机已经引用的存储 ID 不动。
+func (p *rpImportFiles) splitRelayOrigins(rows []rulepackDomain, byOrigin map[string]string) map[string]string {
+	if len(byOrigin) == 0 {
+		return nil
+	}
+	type claim struct{ id, host string }
+	ids := map[string]bool{}
+	aliases := map[claim]bool{}
+	for _, d := range rows {
+		ids[d.ID] = true
+		if d.NoApp || d.NoUserApp || byOrigin[d.ID] != "" || !strings.HasPrefix(d.ID, "user_") {
+			continue
+		}
+		for _, raw := range d.Suffixes {
+			aliases[claim{d.ID, rpNormHost(raw)}] = true
+		}
+	}
+	if len(aliases) == 0 {
+		return nil
+	}
+	moved := map[string]string{}
+	for i, old := range p.domains.Rules {
+		base := rpOriginalID(old.ID, old.OriginID)
+		if !ids[base] || old.Parent != "" || old.NoApp || old.NoUserApp {
+			continue
+		}
+		for _, host := range old.Suffixes {
+			if !rpDiscoveryIDMatches(base, host) {
+				continue
+			}
+			alias := rpExportID(base+"\x00"+host, 0)
+			if !aliases[claim{alias, host}] {
+				continue
+			}
+			delete(byOrigin, base)
+			byOrigin[alias] = old.ID
+			p.domains.Rules[i].OriginID = alias
+			moved[old.ID] = base
+			break
+		}
+	}
+	return moved
+}
+
 func (p *rpImportFiles) mergeDomains(rows []rulepackDomain, l *rpLocal, rep *rulepackReport) (rpImportApps, error) {
 	// 外部原始 ID 与本机实际 ID 分开索引，避免长 ID 被截成同一个应用。
 	existing := p.domains.Rules
@@ -241,6 +425,9 @@ func (p *rpImportFiles) mergeDomains(rows []rulepackDomain, l *rpLocal, rep *rul
 		exIdx[r.ID] = i
 		originToID[original] = r.ID
 	}
+	moved := p.splitRelayOrigins(rows, originToID)
+	returning := l.returningApps(rows)
+	prior := l.priorDomainOwners(rows, existing)
 	merges := make(map[int]*rpDomainMerge)
 	accepted := make(map[string]bool, len(rows))
 	for _, d := range rows {
@@ -266,9 +453,11 @@ func (p *rpImportFiles) mergeDomains(rows []rulepackDomain, l *rpLocal, rep *rul
 		i, merging := exIdx[impID]
 		if merging {
 			d.AttachTo = existing[i].Parent
+		} else if parent := returning[d.ID]; parent != "" && !d.NoApp && !d.NoUserApp && (d.AttachTo == "" || d.AttachTo == d.ID) {
+			d.AttachTo = parent
 		}
 		target := l.importTarget(impID, d.AttachTo)
-		d.Suffixes, d.Matchers = l.importedDomains(d, target, rep)
+		d.Suffixes, d.Matchers = l.importedDomains(d, target, prior, rep)
 		n := d.count()
 		if n == 0 {
 			continue
@@ -314,8 +503,33 @@ func (p *rpImportFiles) mergeDomains(rows []rulepackDomain, l *rpLocal, rep *rul
 		}
 	}
 	p.domains.Rules = existing
+	for stored, original := range moved {
+		alias := existing[exIdx[stored]].OriginID
+		if !accepted[original] || !accepted[alias] {
+			return rpImportApps{}, errors.New("转发应用的归属无法核对，已保留原件")
+		}
+	}
+	if len(moved) > 0 {
+		for i, f := range p.fp.Entries {
+			if moved[f.AppID] != "" {
+				p.fp.Entries[i].OriginID = existing[exIdx[f.AppID]].OriginID
+				p.fpChanged = true
+			}
+		}
+		for i, s := range p.startup.Startup {
+			if moved[s.AppID] != "" {
+				p.startup.Startup[i].OriginID = existing[exIdx[s.AppID]].OriginID
+				p.startupChanged = true
+			}
+		}
+	}
 
 	targets := l.importedTargets(existing)
+	for original, local := range returning {
+		if _, ok := targets[original]; !ok {
+			targets[original] = local
+		}
+	}
 	// 分批导入时，先到的指纹可能还使用来源 ID。仅改本次已接受且不与本机或已导入应用重名的旧项。
 	for id := range accepted {
 		_, local := l.byID[id]

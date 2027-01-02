@@ -112,6 +112,33 @@ type dnsTKConf struct {
 
 func dnsTKPath(hncDir string) string { return filepath.Join(hncDir, "data", "dns_takeover.json") }
 
+var dnsTKFields = []string{"enabled", "block_mode", "log_queries", "log_redact", "upstream", "force_takeover", "ts"}
+
+func isPolicyField(key string, fields []string) bool {
+	for _, field := range fields {
+		if strings.EqualFold(key, field) {
+			return true
+		}
+	}
+	return false
+}
+
+// 写入规范字段前去掉旧拼法，保留扩展字段。
+func replacePolicyFields(raw map[string]json.RawMessage, fields []string, policy any) error {
+	known, err := json.Marshal(policy)
+	if err != nil {
+		return err
+	}
+	for key := range raw {
+		if isPolicyField(key, fields) {
+			delete(raw, key)
+		}
+	}
+	return json.Unmarshal(known, &raw)
+}
+
+func defaultDNSTKConf() dnsTKConf { return dnsTKConf{BlockMode: "nxdomain"} }
+
 func loadDNSTKConf(hncDir string) dnsTKConf {
 	cfg, _, _ := readDNSTKConf(hncDir)
 	return cfg
@@ -120,30 +147,35 @@ func loadDNSTKConf(hncDir string) dnsTKConf {
 // 配置不存在时保留首次安装默认值。损坏、异常路径或类型错误时停用并保留原件，
 // 禁止一次只改日志开关的请求把已有的上游和接管策略覆盖成默认值。
 func readDNSTKConf(hncDir string) (dnsTKConf, map[string]json.RawMessage, error) {
-	fallback := dnsTKConf{BlockMode: "nxdomain"}
-	raw := map[string]json.RawMessage{}
+	fallback := defaultDNSTKConf()
 	path := dnsTKPath(hncDir)
 	if err := backupDirCheck(filepath.Dir(path), false); err != nil && !os.IsNotExist(err) {
 		return fallback, nil, err
 	}
 	b, _, err := readBackupRegular(path, 1<<20)
 	if os.IsNotExist(err) {
-		return fallback, raw, nil
+		return fallback, map[string]json.RawMessage{}, nil
 	}
 	if err != nil {
 		return fallback, nil, err
 	}
+	return decodeDNSTKConf(b)
+}
+
+func decodeDNSTKConf(b []byte) (dnsTKConf, map[string]json.RawMessage, error) {
+	var raw map[string]json.RawMessage
+	fallback := defaultDNSTKConf()
 	cfg := fallback
 	if json.Unmarshal(b, &raw) != nil || raw == nil || json.Unmarshal(b, &cfg) != nil {
 		return fallback, nil, errors.New("DNS config invalid")
 	}
-	for _, field := range []string{"enabled", "block_mode", "log_queries", "log_redact", "upstream", "force_takeover", "ts"} {
-		if string(raw[field]) == "null" {
+	for field, value := range raw {
+		if string(value) == "null" && isPolicyField(field, dnsTKFields) {
 			return fallback, nil, errors.New("DNS config invalid: " + field)
 		}
 	}
 	if cfg.BlockMode == "" {
-		cfg.BlockMode = "nxdomain"
+		cfg.BlockMode = fallback.BlockMode
 	}
 	if cfg.BlockMode != "nxdomain" && cfg.BlockMode != "zero" {
 		return fallback, nil, errors.New("DNS block_mode invalid")
@@ -2757,9 +2789,7 @@ func (t *dnsTakeover) saveDNSTKConfLocked(p map[string]string, written *dnsTKCon
 		return actionResp{OK: false, Error: "bad params", Detail: "nothing to set (enabled|block_mode|log_queries|log_redact|upstream|force_takeover)"}
 	}
 	c.Ts = time.Now().Unix()
-	known, err := json.Marshal(c)
-	delete(raw, "upstream")
-	if err != nil || json.Unmarshal(known, &raw) != nil {
+	if err := replacePolicyFields(raw, dnsTKFields, c); err != nil {
 		return actionResp{Error: "encode failed", Status: actionStatusFailed}
 	}
 	b, err := json.Marshal(raw)

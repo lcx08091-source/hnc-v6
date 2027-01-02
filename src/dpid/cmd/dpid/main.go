@@ -133,11 +133,13 @@ type shmRuntimeTracker struct {
 	sleeping              atomic.Bool
 	dataPending           atomic.Bool
 
-	// 两个发布协程只在 conntrackScanMu 内核对、更新本轮采样的代次与结束时间。
+	// 两个发布协程仅在 conntrackScanMu 内更新采样代次、时间和连续出现的 ARP。
 	scanSession string
 	scanEnded   time.Time
+	scanARP     map[arpNeighbor]arpLifetime
 
 	mu            sync.Mutex
+	hotspotOff    <-chan struct{}
 	devs          map[[6]byte]*shmDevEntry
 	ctClientFlows map[[6]byte]uint32
 	poke          chan struct{}
@@ -166,8 +168,23 @@ func (t *shmRuntimeTracker) notifyStatus() {
 	}
 }
 
+func (t *shmRuntimeTracker) bindCapture(off <-chan struct{}) {
+	t.mu.Lock()
+	// 无采集句柄时，旧的 ARP 记录也可能跨过一次关停。
+	if t.hotspotOff != nil && t.hotspotOff != off {
+		t.resetIdleLocked(true)
+	}
+	t.hotspotOff = off
+	t.mu.Unlock()
+}
+
 func (t *shmRuntimeTracker) resetIdle(clearDevs bool) {
 	t.mu.Lock()
+	t.resetIdleLocked(clearDevs)
+	t.mu.Unlock()
+}
+
+func (t *shmRuntimeTracker) resetIdleLocked(clearDevs bool) {
 	t.conntrackHotspotFlows.Store(0)
 	clear(t.ctClientFlows)
 	if clearDevs {
@@ -177,7 +194,6 @@ func (t *shmRuntimeTracker) resetIdle(clearDevs bool) {
 			clear(d.flows)
 		}
 	}
-	t.mu.Unlock()
 }
 
 func isGatewayMgmtPacket(remoteIP string, port uint16) bool {
@@ -316,10 +332,11 @@ func (t *shmRuntimeTracker) seedARPClient(macRaw, clientIP string, nowUnix int64
 }
 
 func seedSHMTrackerFromARP(t *shmRuntimeTracker, iface string, nowUnix int64) {
-	if t == nil || iface == "" {
+	// ARP 表没有会话时间。即使已有其他客户端在线，后续重绑也不能复用上次热点的地址。
+	if t == nil || iface == "" || actReader.SawHotspotOff() {
 		return
 	}
-	b, err := os.ReadFile("/proc/net/arp")
+	b, err := readARPFn()
 	if err != nil {
 		return
 	}
@@ -345,12 +362,22 @@ func (t *shmRuntimeTracker) markLeak(macRaw string) {
 	t.notifyPoke()
 }
 
+func hotspotStopped(off <-chan struct{}) bool {
+	select {
+	case <-off:
+		return true
+	default:
+		return false
+	}
+}
+
 func (t *shmRuntimeTracker) conntrackClients(nowUnix int64) (online []output.ConntrackClient, inactiveIPs []string) {
 	if t == nil {
 		return nil, nil
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	stopped := hotspotStopped(t.hotspotOff)
 	for _, d := range t.devs {
 		ips := make([]string, 0, 1+len(d.ipv6s))
 		seen := make(map[string]struct{}, 1+len(d.ipv6s))
@@ -389,7 +416,7 @@ func (t *shmRuntimeTracker) conntrackClients(nowUnix int64) (online []output.Con
 		if len(ips) == 0 {
 			continue
 		}
-		if nowUnix-d.lastSeen <= shmOnlineWindowSec {
+		if !stopped && nowUnix-d.lastSeen <= shmOnlineWindowSec {
 			slot := shm.DeviceSlot{MAC: d.mac}
 			online = append(online, output.ConntrackClient{
 				MAC: slot.MACString(),
@@ -443,6 +470,11 @@ func (t *shmRuntimeTracker) snapshot(nowUnix int64, act activity.Snapshot) (slot
 		ctHotspot = uint32(t.conntrackHotspotFlows.Load())
 		hostFlows = uint32(t.conntrackHostFlows.Load())
 		clientFlows = t.ctClientFlows
+	}
+	// 即使页面仍在刷新且已重新开热点，旧采集回调退出前也不能发布其地址。
+	if hotspotStopped(t.hotspotOff) {
+		t.mu.Unlock()
+		return nil, 0, hostFlows
 	}
 	slots = make([]shm.DeviceSlot, 0, len(t.devs))
 	var sumFlows uint32
@@ -539,6 +571,7 @@ type Config struct {
 	manual         *manualRebind
 	lease          *hotspotLease
 	sampleWake     wakeSignal
+	hotspotOff     <-chan struct{}
 	selfHandles    *atomic.Int32
 	Iface          string `json:"iface,omitempty"`
 	Snaplen        int    `json:"snaplen,omitempty"`
@@ -575,6 +608,7 @@ func main() {
 	lockRules := flag.Bool("lock-rules", false, "为 Shell 继承的规则目录描述符 8 加锁后退出")
 	mergeBlocklist := flag.String("merge-blocklist", "", "合并出厂拒绝清单后退出")
 	checkRules := flag.String("check-rules", "", "仅校验规则文件并退出")
+	mergeBase := flag.Bool("merge-base", false, "校验追加前的已有规则库，允许空 rules 数组")
 	manualTarget := flag.String("manual-rebind", "", "请求当前采集器重绑，仅接受热点接口名或 auto")
 	requestID := flag.String("rebind-id", "", "手动重绑请求标识")
 	flag.Parse()
@@ -598,6 +632,8 @@ func main() {
 	case *mergeBlocklist != "":
 		dst := filepath.Join(filepath.Dir(*cfgPath), "auto_expand_blocklist.json")
 		_, err = output.MergeAutoExpandBlocklist(dst, []string{*mergeBlocklist}, "")
+	case *mergeBase:
+		err = output.CheckRuleMergeBase(*checkRules)
 	case *checkRules != "":
 		err = output.CheckRuleFile(*checkRules)
 	case *showVer:
@@ -856,6 +892,8 @@ func (s *daemon) startLeakGuard(ctx context.Context) *leakguard.Engine {
 	cfg := s.cfg
 	leakEngine := leakguard.NewEngine(cfg.RunDir)
 	seedKnownARPClients(leakEngine)
+	// 即使采集不可用，启动时导入的 ARP 也受关停通知约束。
+	s.tracker.bindCapture(actReader.NextHotspotOff())
 	if initAP := resolveCurrentIface(cfg); initAP != "" && isHotspotActiveOrUnknown(cfg.RunDir) {
 		seedSHMTrackerFromARP(s.tracker, initAP, time.Now().Unix())
 	}
@@ -939,7 +977,7 @@ func seedKnownARPClients(eng *leakguard.Engine) {
 	if eng == nil {
 		return
 	}
-	b, err := os.ReadFile("/proc/net/arp")
+	b, err := readARPFn()
 	if err != nil {
 		return
 	}
@@ -984,20 +1022,30 @@ func localInterfaceIPs(iface string) []string {
 	return out
 }
 
-func appendARPClientsForIface(iface string, existing []output.ConntrackClient) []output.ConntrackClient {
-	if iface == "" {
-		return existing
-	}
-	b, err := os.ReadFile("/proc/net/arp")
+type arpNeighbor struct {
+	iface, ip string
+	mac       [6]byte
+}
+
+type arpLifetime struct {
+	firstSeen, rejected <-chan struct{}
+}
+
+func (t *shmRuntimeTracker) appendARPClientsForIface(iface string, act activity.Snapshot, opts *output.ConntrackFlowOptions) {
+	off := actReader.NextHotspotOff()
+	b, err := readARPFn()
 	if err != nil {
-		return existing
+		return
 	}
-	seenIP := make(map[string]string, len(existing)*2)
-	for _, c := range existing {
+	observed := make(map[string]string, len(opts.Clients))
+	for _, c := range opts.Clients {
 		for _, ip := range c.IPs {
-			seenIP[ip] = c.MAC
+			observed[ip] = c.MAC
 		}
 	}
+	complete := act.OK && act.Hotspot && act.Clients > 0 && act.Clients == len(opts.Clients) &&
+		(act.HotspotIface == "" || act.HotspotIface == iface)
+	current := make(map[arpNeighbor]arpLifetime)
 	lines := strings.Split(string(b), "\n")
 	for i := 1; i < len(lines); i++ {
 		fields := strings.Fields(lines[i])
@@ -1009,18 +1057,34 @@ func appendARPClientsForIface(iface string, existing []output.ConntrackClient) [
 		if !ok || !macOwnedByClient(macBytes) || net.ParseIP(ipStr) == nil {
 			continue
 		}
-		slot := shm.DeviceSlot{MAC: macBytes}
-		if strings.EqualFold(seenIP[ipStr], slot.MACString()) {
+		key := arpNeighbor{iface, ipStr, macBytes}
+		if _, duplicate := current[key]; duplicate {
 			continue
 		}
-		// 重复地址但 MAC 不同交给分类器降级为匿名；禁止让首条记录静默抢占。
-		seenIP[ipStr] = slot.MACString()
-		existing = append(existing, output.ConntrackClient{
-			MAC: slot.MACString(),
-			IPs: []string{ipStr},
-		})
+		slot := shm.DeviceSlot{MAC: macBytes}
+		mac := slot.MACString()
+		current[key] = arpLifetime{firstSeen: off}
+		if observed[ipStr] == mac {
+			continue
+		}
+		// 仅当新包已覆盖可信在线数时，排除跨关停未变的旧项。
+		// 同一热点重绑不撤销判断。新包确认或表项消失后重新采信。
+		if t != nil && hotspotStopped(t.scanARP[key].firstSeen) {
+			prior := t.scanARP[key]
+			if complete {
+				prior.rejected = off
+			}
+			current[key] = prior
+			if prior.rejected == off {
+				opts.InactiveClientIPs = append(opts.InactiveClientIPs, ipStr)
+				continue
+			}
+		}
+		opts.Clients = append(opts.Clients, output.ConntrackClient{MAC: mac, IPs: []string{ipStr}})
 	}
-	return existing
+	if t != nil {
+		t.scanARP = current
+	}
 }
 
 func scanConntrackOrthogonal(
@@ -1064,27 +1128,14 @@ func scanConntrackOrthogonal(
 		apIface = ""
 	}
 
-	var onlineClients []output.ConntrackClient
-	var inactiveIPs []string
-	if shmTracker != nil {
-		onlineClients, inactiveIPs = shmTracker.conntrackClients(nowUnix)
-	}
-	var gatewayIPs []string
-	var hotspotNets []*net.IPNet
+	opts := output.ConntrackFlowOptions{HotspotActive: apIface != "" && (!act.OK || act.Hotspot && act.Clients > 0)}
+	opts.Clients, opts.InactiveClientIPs = shmTracker.conntrackClients(nowUnix)
 	if apIface != "" {
-		gatewayIPs = localInterfaceIPs(apIface)
-		hotspotNets = ifaceNetsFn(apIface)
-		onlineClients = appendARPClientsForIface(apIface, onlineClients)
+		opts.GatewayIPs = localInterfaceIPs(apIface)
+		opts.HotspotNets = ifaceNetsFn(apIface)
+		shmTracker.appendARPClientsForIface(apIface, act, &opts)
 	}
-
-	hotspotActive := apIface != "" && (!act.OK || (act.Hotspot && act.Clients > 0))
-	split := sw.ObserveConntrack(output.ConntrackFlowOptions{
-		HotspotActive:     hotspotActive,
-		Clients:           onlineClients,
-		InactiveClientIPs: inactiveIPs,
-		GatewayIPs:        gatewayIPs,
-		HotspotNets:       hotspotNets,
-	}, ipNames, now)
+	split := sw.ObserveConntrack(opts, ipNames, now)
 	// 即使读取失败也记录本轮结束时间并撤销过期连接数。SHM 的秒级刷新
 	// 不能绕开连接表扫描的间隔，独立抓包的流量和连接证据仍然保留。
 	if shmTracker != nil {
@@ -1126,6 +1177,7 @@ type captureRunner interface {
 
 // Runtime hooks (overridable in unit tests for deterministic self-healing verification).
 var (
+	readARPFn            = func() ([]byte, error) { return os.ReadFile("/proc/net/arp") }
 	openCaptureFn        = func(opts capture.Options) (captureRunner, error) { return capture.Open(opts) }
 	ifaceNetsFn          = capture.InterfaceNets
 	ifaceByNameFn        = net.InterfaceByName
@@ -1225,6 +1277,7 @@ func runCapture(
 		}
 	}
 	for ctx.Err() == nil {
+		cfg.hotspotOff = actReader.NextHotspotOff()
 		if cfg.manual != nil && !cfg.manual.prepare(ctx, cfg, sw) {
 			return nil
 		}
@@ -1798,6 +1851,9 @@ func rebindCheckLoop(ctx context.Context, h captureRunner, cfg Config, pr probe.
 	for {
 		select {
 		case <-ctx.Done():
+			return
+		case <-cfg.hotspotOff:
+			evict("hotspot inactive")
 			return
 		case <-cfg.manual.events():
 			if cfg.manual.begin(cfg) {

@@ -807,7 +807,7 @@ _stats_ports6() {
     done
 }
 
-# 清单刚发布时只增补缺失项；离线清理、重复规则裁剪和退役结转留给周期维护。
+# 清单刚发布时只增补缺失项并切分在线设备之间的已知换主，离线清理和裁剪留给周期维护。
 _stats_maintain() {
     local mode=$1
     _ipt_resolve
@@ -923,23 +923,28 @@ _stats_maintain() {
                 }
                 if (mac in on) {
                     ca = canon_ip6(a)
-                    if (!seen[ca]++) print ca, mac, a
+                    if (ca in seen && seen[ca] != mac) exit 1
+                    if (!(ca in seen)) print ca, mac, a
+                    seen[ca] = mac
                 }
-            }' > "$neigh_tmp"
+            }' > "$neigh_tmp" || return 1
         fi
 
         # 上轮已结转但删除失败的 /128 会留在内核，不能交给本轮的新主人。
         # 尚无归属和结转文件的老版本，只允许完整维护按实时邻居接续原有规则。
-        local legacy=0
+        local legacy=0 probe6
         [ -e "$v6_map" ] || [ -e "$v6_ret" ] || legacy=1
         while read -r ca m raw_a; do
             [ -z "$ca" ] && continue
-            if ! $IP6T -t mangle -C HNC_STATS -d "$raw_a/128" -j RETURN 2>/dev/null \
-               && ! $IP6T -t mangle -C HNC_STATS -d "$ca/128" -j RETURN 2>/dev/null; then
-                $IP6T -t mangle -A HNC_STATS -d "$raw_a/128" -j RETURN 2>/dev/null
-            else
-                printf '%s\n' "$ca" >&3 || return 1
-            fi
+            for probe6 in "$raw_a" "$ca"; do
+                if $IP6T -t mangle -C HNC_STATS -d "$probe6/128" -j RETURN 2>/dev/null; then
+                    printf '%s\n' "$ca" >&3 || return 1
+                    continue 2
+                elif [ "$?" != 1 ]; then
+                    return 1
+                fi
+            done
+            $IP6T -t mangle -A HNC_STATS -d "$raw_a/128" -j RETURN 2>/dev/null || return 1
         done < "$neigh_tmp" 3>"$act_d6_tmp" || return 1
 
         # 3) 读取当前内核 IPv6 HNC_STATS 计数: 对已不在活跃邻居表中的 /128 规则执行结转或离线淘汰
@@ -973,6 +978,7 @@ _stats_maintain() {
                 if (!n) continue
                 if (!valid_ret(n,a[1],a[2],a[3])) exit 1
                 m = tolower(a[1])
+                if (mode=="add_only") saved[m] = ln
                 if (m in on) {
                     ret_rx[m] = add_count("",a[2])
                     ret_tx[m] = add_count("",a[3])
@@ -987,12 +993,15 @@ _stats_maintain() {
                 if (a[1] != "DST") continue
                 ca = a[2]; b = a[3]; raw_d = (a[4] != "" ? a[4] : a[2])
                 down[ca]=1
-                if (mode=="add_only") {
-                    if ((ca in prior) && !(ca in owner)) delete active[ca]
-                    continue
-                }
+                if (mode=="add_only" && !(ca in active)) continue
                 if (ca in active) {
-                    if (!(ca in prior) || legacy || owner[ca]==active[ca]) continue
+                    # 新建规则没有旧字节。存量规则只在双方在线且归属已知时快速切分。
+                    if (!(ca in prior)) { delete owner[ca]; continue }
+                    if (mode=="add_only") {
+                        if (!(ca in owner)) { delete active[ca]; continue }
+                        if (!(owner[ca] in on)) continue
+                    }
+                    if (legacy || owner[ca]==active[ca]) continue
                     # 地址换主时，先按旧归属走原有的退役和删除流程。
                     print ca,active[ca],raw_d > rebind
                     delete active[ca]
@@ -1000,6 +1009,7 @@ _stats_maintain() {
                 own = owner[ca]
                 if (own != "" && (own in on) && b > 0) {
                     ret_rx[own] = add_count(ret_rx[own],b)
+                    delete saved[own]
                 }
                 print raw_d > out_del
                 if (raw_d != ca) print ca > out_del
@@ -1014,15 +1024,16 @@ _stats_maintain() {
             for (ca in active) {
                 printf "%s %s\n", ca, active[ca] > out_map
             }
+            for (m in saved) print saved[m] > out_ret
             for (m in ret_rx) {
-                if ((m in on) && (ret_rx[m] > 0 || ret_tx[m] > 0)) {
+                if (!(m in saved) && (ret_rx[m] > 0 || ret_tx[m] > 0)) {
                     printf "%s %s %s\n", m, ret_rx[m], add_count("",ret_tx[m]) > out_ret
                 }
             }
         }' || return 1
         _stats_owned && _stats_ports_current && _stats_file "$v6_map" && _stats_file "$v6_ret" || return 1
-        # 增补只需更新地址归属，原始结转表（含旧版两列格式）保持不变。
-        if [ "$mode" = add_only ]; then
+        # 未发生换主的增补只需更新地址归属，原始结转表（含旧版两列格式）保持不变。
+        if [ "$mode" = add_only ] && [ ! -s "$_ST_WORK/rebind" ]; then
             # 首次遇到没有归属的旧规则，跳过认领，留给完整维护确认。
             if [ "$legacy" = 1 ] && [ -s "$act_d6_tmp" ] && [ ! -s "$_ST_WORK/map" ]; then return 0; fi
             if [ -f "$v6_ret" ]; then
@@ -1037,32 +1048,32 @@ _stats_maintain() {
             mv -f "$_ST_WORK/map" "$v6_map" &&
             mv -f "$_ST_WORK/ret" "$v6_ret" || return 1
 
-        [ "$mode" != add_only ] || return 0
-
-        # 4) 从内核链彻底删除已结转/已离线的 -d <ip6>/128 规则(含任何孤立 -d 规则)
+        # 4) 从内核链删除已结转/已离线的 -d <ip6>/128 规则；快速增补只会列出已换主的地址。
         if [ -s "$del_d6_tmp" ]; then
             sort -u "$del_d6_tmp" | while IFS= read -r old6; do
                 [ -z "$old6" ] && continue
                 ipt_del_all "$IP6T" -t mangle -D HNC_STATS -d "$old6/128" -j RETURN
             done
         fi
-        # 兜底清理 byte=0 或未命中 dump 的残留 -d 规则, 并裁除活跃 /128 的重复副本
-        awk '{print $1}' "$neigh_tmp" > "$act_d6_tmp"
-        $IP6T -t mangle -S HNC_STATS 2>/dev/null \
-            | awk "$_IPT_IP6_CANON_AWK"'/-d / && /-j RETURN/{for(i=1;i<NF;i++) if($i=="-d"){raw=$(i+1); sub(/\/128$/,"",raw); print canon_ip6(raw), raw}}' \
-            | awk '{cnt[$1]++; raw[$1]=$2} END{for(c in cnt) print c, cnt[c], raw[c]}' \
-            | while read -r ca cnt raw6; do
-            [ -z "$ca" ] && continue
-            if ! grep -qxF "$ca" "$act_d6_tmp" 2>/dev/null; then
-                ipt_del_all "$IP6T" -t mangle -D HNC_STATS -d "$raw6/128" -j RETURN
-            elif [ "${cnt:-0}" -gt 1 ]; then
-                _extra=$((cnt - 1))
-                while [ "$_extra" -gt 0 ]; do
-                    $IP6T -t mangle -D HNC_STATS -d "$raw6/128" -j RETURN 2>/dev/null || break
-                    _extra=$((_extra - 1))
-                done
-            fi
-        done
+        if [ "$mode" != add_only ]; then
+            # 兜底清理 byte=0 或未命中 dump 的残留 -d 规则, 并裁除活跃 /128 的重复副本
+            awk '{print $1}' "$neigh_tmp" > "$act_d6_tmp"
+            $IP6T -t mangle -S HNC_STATS 2>/dev/null \
+                | awk "$_IPT_IP6_CANON_AWK"'/-d / && /-j RETURN/{for(i=1;i<NF;i++) if($i=="-d"){raw=$(i+1); sub(/\/128$/,"",raw); print canon_ip6(raw), raw}}' \
+                | awk '{cnt[$1]++; raw[$1]=$2} END{for(c in cnt) print c, cnt[c], raw[c]}' \
+                | while read -r ca cnt raw6; do
+                [ -z "$ca" ] && continue
+                if ! grep -qxF "$ca" "$act_d6_tmp" 2>/dev/null; then
+                    ipt_del_all "$IP6T" -t mangle -D HNC_STATS -d "$raw6/128" -j RETURN
+                elif [ "${cnt:-0}" -gt 1 ]; then
+                    _extra=$((cnt - 1))
+                    while [ "$_extra" -gt 0 ]; do
+                        $IP6T -t mangle -D HNC_STATS -d "$raw6/128" -j RETURN 2>/dev/null || break
+                        _extra=$((_extra - 1))
+                    done
+                fi
+            done
+        fi
         if [ -s "$_ST_WORK/rebind" ]; then
             # 旧计数已经结转。只有确认旧规则消失且新规则就绪，才公布换主后的映射。
             _stats_owned && _stats_ports_current && cp "$v6_map" "$_ST_WORK/map" || return 1

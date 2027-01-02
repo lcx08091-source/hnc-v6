@@ -92,10 +92,10 @@ func (h *HistorySampler) preserveInterrupted() error {
 	if err != nil {
 		return err
 	}
-	if m == (historyMarker{}) || h.saved != nil && m.priorInode != h.savedInode() {
+	if m == (historyMarker{}) || !m.legacy && h.saved != nil && m.priorInode != h.savedInode() {
 		return nil
 	}
-	return h.saveGap(m.from, m.through)
+	return h.saveInterrupted(m)
 }
 
 // 写入中断后，积压的多次采样需要按整行补记。

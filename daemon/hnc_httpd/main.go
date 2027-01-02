@@ -367,8 +367,9 @@ func (mode startupMode) recover(dir string) {
 		}
 		log.Fatalf("启动暂停，配置恢复失败，已保留事务现场: %v", err)
 	}
-	if err := recoverInterruptedRulepack(dir); err != nil {
-		log.Printf("规则包恢复失败，保留事务现场: %v", err)
+	rulepackErr := recoverInterruptedRulepack(dir)
+	if rulepackErr != nil {
+		log.Printf("规则包恢复失败，保留事务现场: %v", rulepackErr)
 	}
 	// 回滚已有自己的已校验快照，不能在恢复前写入另一份历史规则。
 	if *flagRollbackConfig != "restore" {
@@ -378,6 +379,11 @@ func (mode startupMode) recover(dir string) {
 				os.Exit(75)
 			}
 			os.Exit(74)
+		}
+	}
+	if mode == modeServe && rulepackErr == nil {
+		if err := publishCompiledFP(dir, time.Now(), fpAtStartup); err != nil {
+			log.Printf("启动未能刷新采集器指纹，保留原件: %v", err)
 		}
 	}
 	if mode == modeRollback {
@@ -582,7 +588,9 @@ func (s *server) flushCriticalStateOnShutdown(now time.Time) {
 	if pu := activePhoneUsage(s.hncDir); pu != nil {
 		pu.flush(now)
 	}
-	s.finishAppUsage(now)
+	if err := s.finishAppUsage(now); err != nil {
+		log.Printf("WARN: shutdown app usage flush failed: %v", err)
+	}
 }
 
 // validateBindAddress 确保 bind 地址只可能是热点子网的 IP 或 0.0.0.0/loopback。

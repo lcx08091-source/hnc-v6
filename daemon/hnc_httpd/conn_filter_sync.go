@@ -82,7 +82,7 @@ func connFileFail(err error) actionResp {
 func (s *server) syncConnFilters(x connSources, prev filterSync, force bool) actionResp {
 	dir := s.hncDir
 	now := time.Now()
-	f, err := s.effectiveBlocks(x, now)
+	f, controlAt, err := s.connTargetsAt(x, now)
 	s.syncUpdateLeashBlocks(f, err)
 	if err != nil {
 		return connFileFail(err)
@@ -115,7 +115,7 @@ func (s *server) syncConnFilters(x connSources, prev filterSync, force bool) act
 		target = filterDigest(flat, dnsFlat, []byte(iface), []byte("pending-client"))
 	}
 	rec := filterSync{ActiveApps: derivedEvidence(f), Iface: iface, HadConfig: x.blockData != nil, HadApps: x.appData != nil, Source: x.digest(), Target: target, State: actionStepUnknown, Attempts: 1}
-	rec.recordAppTime(dir, x, prev, now)
+	held := rec.recordAppTime(dir, x, prev, controlAt)
 	rec.RetryDelete = x.retryDelete
 	if rec.RetryDelete == "" && prev.Source == rec.Source {
 		rec.RetryDelete = prev.RetryDelete
@@ -144,6 +144,9 @@ func (s *server) syncConnFilters(x connSources, prev filterSync, force bool) act
 		s.syncUpdateLeashBlocks(connBlockFile{}, errors.New("封锁策略已变化，请重读"))
 		return filterReadbackFailed("封锁策略已变化，请重读", false)
 	}
+	// 发布前只留下同日、同规则、同归属的旧证据。脚本成功读回后再确认新绑定。
+	requested := rec.TimeBindings
+	rec.TimeBindings, rec.TimeHeld = held, len(held) > 0
 	if err := rec.store(dir, connSyncFile); err != nil {
 		return connFileFail(err)
 	}
@@ -187,6 +190,9 @@ func (s *server) syncConnFilters(x connSources, prev filterSync, force bool) act
 	}
 	if valid && (rc == 0 || rc == 8) {
 		triggerOffloadGuardApplyAsync(dir)
+	}
+	if state := r.stepState("firewall"); state == actionStepVerified || state == actionStepPartial {
+		rec.TimeBindings, rec.TimeHeld = requested, false
 	}
 	return rec.finish(dir, connSyncFile, r)
 }

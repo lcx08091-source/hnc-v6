@@ -463,6 +463,13 @@ func releaseMergedAlias(dir, from, to string, arch *macMergeArchive, now int64) 
 		return err
 	}
 	pruneMACAliasesMap(m, ts, now)
+	if err := unmergeAlias(m, from, to, arch); err != nil {
+		return err
+	}
+	return saveMACAliasesAtLocked(dir, m, now, ts)
+}
+
+func unmergeAlias(m map[string]string, from, to string, arch *macMergeArchive) error {
 	if resolveMACAlias(m, from) != to {
 		return errors.New("设备绑定已发生变化")
 	}
@@ -474,5 +481,5 @@ func releaseMergedAlias(dir, from, to string, arch *macMergeArchive, now int64) 
 			}
 		}
 	}
-	return saveMACAliasesAtLocked(dir, m, now, ts)
+	return nil
 }

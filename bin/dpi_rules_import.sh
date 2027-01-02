@@ -58,7 +58,8 @@ validate_rules(){
   [ "${sz:-0}" -le 1048576 ] || fail "rules file too large: $sz bytes"
   # 使用常驻进程同一份规则编译器。仅缺少二进制时走旧版 JSON 保护。
   if [ -x "$HNC_DIR/bin/hnc_dpid" ]; then
-    "$HNC_DIR/bin/hnc_dpid" -check-rules "$f" || fail "rules have no valid matchers"
+    shift
+    "$HNC_DIR/bin/hnc_dpid" -check-rules "$f" "$@" || fail "rules have no valid matchers"
     return 0
   fi
   grep -q '"rules"[[:space:]]*:' "$f" 2>/dev/null || fail "missing top-level rules array"
@@ -138,7 +139,7 @@ merge_rules_json(){
     }
     return out
   }
-  function parse_doc(s, tag,   n, i, c, ni, k, ve, p, re, rid, raw) {
+  function parse_doc(s, tag,   n, i, c, ni, k, ve, p, re, rid, raw, found) {
     n = length(s); i = skip_ws(s, n, 1)
     if (ch(s, i) != "{") return 0
     i++
@@ -157,6 +158,7 @@ merge_rules_json(){
       } else if (k == "rules_version" && ch(s, i) == "\"") {
         if (parse_str(s, n, i) && p_val != "") meta_rv[tag] = p_val
       } else if (k == "rules" && ch(s, i) == "[") {
+        found = 1
         p = skip_ws(s, ve, i + 1)
         while (p < ve) {
           p = skip_ws(s, ve, p); c = ch(s, p)
@@ -187,7 +189,7 @@ merge_rules_json(){
       }
       i = ve
     }
-    return 1
+    return found && (tag == "old" || new_n > 0)
   }
   BEGIN {
     old_f = ARGV[1]; new_f = ARGV[2]; ARGV[1] = ""; ARGV[2] = ""
@@ -344,7 +346,7 @@ if [ "$MERGE_MODE" = "1" ]; then
   validate_rules "$IN_TMP"
   TMP="$DST.tmp.$$"
   if [ -f "$DST" ]; then
-    validate_rules "$DST"
+    validate_rules "$DST" -merge-base
     merge_rules_json "$DST" "$IN_TMP" > "$TMP" || fail "merge rules failed"
   else
     cp -f "$IN_TMP" "$TMP" || fail "stage rules failed"

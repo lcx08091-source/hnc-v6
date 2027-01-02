@@ -422,6 +422,11 @@ _pin_ensure_dir() {
     case "$1" in */*) _pin_ensure_dir "${1%/*}" || return 1 ;; esac
     _ensure_dir "$HNC_DIR/$1" 755
 }
+_pin_snapshot() {
+    rb_known_snapshot "$_pin_prev" && [ "$(cat "$_pin_prev/version")" = "$_pin_good" ] &&
+        [ "$(rb_mod_vc "$_pin_prev")" = "$_pin_good" ] && _pin_required "$_pin_prev" &&
+        rb_matches_abi "$_pin_prev"
+}
 _pinned() {
     command -v rb_known_snapshot >/dev/null 2>&1 && rb_safe_home "$HNC_DIR" || return 1
     _pin_bad=$(cat "$HNC_DIR/data/rollback.pinned") &&
@@ -438,8 +443,12 @@ _pinned() {
         { _regular "$HNC_DIR/module.prop" || _absent "$_pin_prev/module.prop"; }; then
         if rb_legacy_release "$HNC_DIR" "$_pin_good" "$_pin_prev" &&
             rb_legacy_release "$_pin_prev" "$_pin_good" "$HNC_DIR"; then
-            fix_perms
-            return $?
+            _pin_ref=
+            if _pin_snapshot && rb_legacy_page "$_pin_prev"; then _pin_ref=$_pin_prev; fi
+            if rb_legacy_page "$HNC_DIR" "$_pin_ref"; then
+                fix_perms
+                return $?
+            fi
         fi
         if _manifest_start "$HNC_DIR" 2>/dev/null; then
             fix_perms
@@ -449,15 +458,13 @@ _pinned() {
 
     # 缺件只允许来自同版已核验的 .prev，禁止从当前失败包或旧配置目录补。
     # 复用同步事务的预写、身份核验和中断恢复，版本与钉住标记不进入计划。
-    rb_known_snapshot "$_pin_prev" && [ "$(cat "$_pin_prev/version")" = "$_pin_good" ] &&
-        [ "$(rb_mod_vc "$_pin_prev")" = "$_pin_good" ] && _pin_required "$_pin_prev" &&
-        rb_matches_abi "$_pin_prev" || return 1
+    _pin_snapshot || return 1
     _manifest_digest=
     if ! rb_legacy_release "$_pin_prev" "$_pin_good" "$HNC_DIR"; then
         _manifest_start "$_pin_prev" || return 1
         _pin_paths=$(sed -n '2,$s/^[^ ]* [^ ]* //p' "$_pin_prev/$SYNC_MANIFEST") || return 1
         _pin_paths="$_pin_paths $SYNC_MANIFEST"
-    elif ! rb_legacy_release "$HNC_DIR" "$_pin_good" "$_pin_prev"; then
+    elif ! rb_legacy_release "$HNC_DIR" "$_pin_good" "$_pin_prev" || ! rb_legacy_page "$_pin_prev"; then
         return 1
     fi
     MODDIR=$_pin_prev

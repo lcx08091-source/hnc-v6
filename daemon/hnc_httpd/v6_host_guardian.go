@@ -161,6 +161,7 @@ type guardianUIDSplitBytes struct {
 
 type guardianHistorySpan struct {
 	start, through int64
+	latestBucket   int64 // 尚未结束的桶不能证明在窗口内已发生归档
 }
 
 type guardianNetstatsCacheEntry struct {
@@ -210,6 +211,7 @@ type guardianHostEngine struct {
 	latestBPFSnap *bytestats.NetdDetailSnapshot
 	prevBPFSnap   *bytestats.NetdDetailSnapshot
 	abEpoch       uint64 // 仅在 trafficMu 内更新，0 表示无 A/B 源
+	abBounds      guardianABBounds
 	liveRates     map[int]guardianUIDRate
 	lastBPFErr    error
 	stopLeaseCh   chan struct{}
@@ -1100,7 +1102,15 @@ func (e *guardianHostEngine) frameLifetime(now, at int64) time.Duration {
 	return min(e.effectiveTickInterval()*2-time.Duration(now-at), time.Duration(e.leaseUntilMonoNs.Load()-now))
 }
 
+// 同一轮 A/B 的只读快照。首次接入和跨日时，已有字节可能早于查询窗口。
+type guardianABBounds struct {
+	day             int64
+	first, midnight *bytestats.NetdDetailSnapshot
+}
+
 type guardianTrafficFrame struct {
+	abBounds guardianABBounds
+	bootFrom int64
 	owners   *appPackageCatalog
 	snap     *bytestats.NetdDetailSnapshot
 	rates    map[int]guardianUIDRate
@@ -1117,7 +1127,7 @@ func (e *guardianHostEngine) trafficFrame() guardianTrafficFrame {
 	defer e.pkgMu.RUnlock()
 	e.trafficMu.Lock()
 	defer e.trafficMu.Unlock()
-	now, _ := e.trafficTime()
+	now, verified := e.trafficTime()
 	life := e.frameLifetime(now, e.lastBPFSampleNs.Load())
 	if life <= 0 || e.latestBPFSnap == nil {
 		err := e.lastBPFErr
@@ -1129,6 +1139,10 @@ func (e *guardianHostEngine) trafficFrame() guardianTrafficFrame {
 	f := guardianTrafficFrame{owners: e.pkgCatalog, snap: e.latestBPFSnap, rates: e.liveRates, validFor: life, warming: e.rateWarmingUp.Load()}
 	if f.snap.HasStatsAB {
 		f.abEpoch = e.abEpoch
+		f.abBounds = e.abBounds
+		if verified && now > 0 {
+			f.bootFrom = e.now().Add(-time.Duration(now)).Unix()
+		}
 	}
 	return f
 }
@@ -1136,6 +1150,7 @@ func (e *guardianHostEngine) trafficFrame() guardianTrafficFrame {
 func (e *guardianHostEngine) clearTrafficLocked(err error) {
 	e.lastBPFSampleNs.Store(0)
 	e.rateEpoch.Add(1)
+	// 速率过期不影响当日已确认的待归档边界。再次采样时仍需复核轮换。
 	e.latestBPFSnap = nil
 	e.prevBPFSnap = nil
 	e.liveRates = nil
@@ -1169,8 +1184,24 @@ func (e *guardianHostEngine) sampleBPFLocked() (*bytestats.NetdDetailSnapshot, e
 		e.clearTrafficLocked(err)
 		return nil, err
 	}
-	if snap.HasStatsAB && guardianABRotated(e.latestBPFSnap, snap) {
-		e.abEpoch++
+	if snap.HasStatsAB {
+		day := localDayStart(e.now()).Unix()
+		switch {
+		case guardianABRotated(e.latestBPFSnap, snap):
+			e.abEpoch++
+			if day == e.abBounds.day {
+				e.abBounds.first = guardianCarryBoundary(e.abBounds.first, e.latestBPFSnap, snap)
+				e.abBounds.midnight = guardianCarryBoundary(e.abBounds.midnight, e.latestBPFSnap, snap)
+			} else {
+				e.abBounds = guardianABBounds{day: day, first: snap}
+			}
+		case day != e.abBounds.day:
+			// 两次采样间的跨日流量无法精确切开，只计新日首帧之后的增量。
+			e.abBounds.day = day
+			e.abBounds.midnight = snap
+		}
+	} else {
+		e.abBounds = guardianABBounds{}
 	}
 	e.latestBPFSnap = snap
 	return snap, nil
@@ -1181,7 +1212,7 @@ func (e *guardianHostEngine) sampleBPFLocked() (*bytestats.NetdDetailSnapshot, e
 func (e *guardianHostEngine) rebaseChangedTrafficLocked(catalog *appPackageCatalog) {
 	e.trafficMu.Lock()
 	defer e.trafficMu.Unlock()
-	for _, snap := range [...]*bytestats.NetdDetailSnapshot{e.latestBPFSnap, e.prevBPFSnap} {
+	for _, snap := range [...]*bytestats.NetdDetailSnapshot{e.latestBPFSnap, e.prevBPFSnap, e.abBounds.first, e.abBounds.midnight} {
 		if snap == nil {
 			continue
 		}
@@ -1190,6 +1221,7 @@ func (e *guardianHostEngine) rebaseChangedTrafficLocked(catalog *appPackageCatal
 				continue
 			}
 			e.clearTrafficLocked(nil)
+			e.abBounds = guardianABBounds{}
 			now, _ := e.trafficTime()
 			if e.leaseActiveAt(now) {
 				if fresh, err := e.sampleBPFLocked(); err == nil {
@@ -1409,6 +1441,52 @@ func guardianABRotated(old, cur *bytestats.NetdDetailSnapshot) bool {
 	return false
 }
 
+// 租约中断时先用原边界核对。若只有一张表归档，另一张表可能仍含昨日用量。
+// 每个方向只扣除确实下降的部分，不能在旧快照上原地修改。
+func guardianCarryBoundary(base, prev, cur *bytestats.NetdDetailSnapshot) *bytestats.NetdDetailSnapshot {
+	if base == nil {
+		return nil
+	}
+	if prev == nil {
+		if !guardianABRotated(base, cur) {
+			return base
+		}
+		prev = base
+	}
+	next := &bytestats.NetdDetailSnapshot{HasStatsAB: true}
+	if cur.StatsABytes >= prev.StatsABytes {
+		next.StatsABytes = base.StatsABytes
+	}
+	if cur.StatsBBytes >= prev.StatsBBytes {
+		next.StatsBBytes = base.StatsBBytes
+	}
+	if next.StatsABytes == 0 && next.StatsBBytes == 0 {
+		return nil
+	}
+	keep := func(b, p, c uint64) uint64 {
+		if c >= p {
+			return b
+		}
+		return b - min(b, p-c)
+	}
+	counts := func(b, p, c bytestats.ByteCounts) bytestats.ByteCounts {
+		return bytestats.ByteCounts{RxBytes: keep(b.RxBytes, p.RxBytes, c.RxBytes), TxBytes: keep(b.TxBytes, p.TxBytes, c.TxBytes)}
+	}
+	next.ByUID = make(map[int]bytestats.NetdUIDDetail)
+	for uid, b := range base.ByUID {
+		p, c := prev.ByUID[uid], cur.ByUID[uid]
+		d := bytestats.NetdUIDDetail{
+			BgAll: counts(b.BgAll, p.BgAll, c.BgAll), FgAll: counts(b.FgAll, p.FgAll, c.FgAll),
+			BgMobile: counts(b.BgMobile, p.BgMobile, c.BgMobile), FgMobile: counts(b.FgMobile, p.FgMobile, c.FgMobile),
+			BgWiFi: counts(b.BgWiFi, p.BgWiFi, c.BgWiFi), FgWiFi: counts(b.FgWiFi, p.FgWiFi, c.FgWiFi),
+		}
+		if d != (bytestats.NetdUIDDetail{}) {
+			next.ByUID[uid] = d
+		}
+	}
+	return next
+}
+
 func (e *guardianHostEngine) confirmArchiveEpoch(epoch uint64) bool {
 	e.trafficMu.Lock()
 	defer e.trafficMu.Unlock()
@@ -1600,7 +1678,7 @@ func guardianHistorySpans(keys []*nsKey, now int64) map[string]guardianHistorySp
 		if dur <= 0 {
 			dur = 3600
 		}
-		var from, through int64
+		var from, through, latest int64
 		for _, b := range k.Buckets {
 			if b.St <= 0 || b.St > now {
 				continue
@@ -1608,6 +1686,7 @@ func guardianHistorySpans(keys []*nsKey, now int64) map[string]guardianHistorySp
 			if from == 0 || b.St < from {
 				from = b.St
 			}
+			latest = max(latest, b.St)
 			through = max(through, b.St+min(now-b.St, dur))
 		}
 		if from == 0 {
@@ -1622,6 +1701,7 @@ func guardianHistorySpans(keys []*nsKey, now int64) map[string]guardianHistorySp
 				c.start = from
 			}
 			c.through = max(c.through, through)
+			c.latestBucket = max(c.latestBucket, latest)
 			spans[network] = c
 		}
 	}
@@ -1691,7 +1771,7 @@ func guardianWindowStart(period string, now time.Time) int64 {
 
 func guardianAggregateNetstatsSplits(
 	entry *guardianNetstatsCacheEntry,
-	curBPF *bytestats.NetdDetailSnapshot,
+	frame *guardianTrafficFrame,
 	period string,
 	netFilter string,
 	now time.Time,
@@ -1701,6 +1781,10 @@ func guardianAggregateNetstatsSplits(
 		return out
 	}
 	nowUnix := now.Unix()
+	if entry.fetchedAt > 0 {
+		// 缓存中尚未结束的历史桶只能分摊到实际读取时刻。
+		nowUnix = min(nowUnix, entry.fetchedAt)
+	}
 	winFrom := guardianWindowStart(period, now)
 	if period == "boot" {
 		winFrom = entry.bootFrom
@@ -1736,10 +1820,28 @@ func guardianAggregateNetstatsSplits(
 		out[k.UID] = cur
 	}
 
-	// 叠加 BPF stats_map_A + stats_map_B 中尚未被 NetworkStatsService poll 归档的实时字节
-	if curBPF != nil && curBPF.HasStatsAB {
-		for uid, curDet := range curBPF.ByUID {
+	if frame != nil && frame.snap != nil && frame.snap.HasStatsAB {
+		var base *bytestats.NetdDetailSnapshot
+		switch {
+		case period == "boot" || frame.bootFrom >= winFrom:
+			// 查询窗口覆盖本次开机，整张待归档表都在窗口内。
+		case period == "today" && frame.abBounds.day != winFrom:
+			return out // 新日首帧尚未到达
+		case period == "today" && frame.abBounds.midnight != nil:
+			base = frame.abBounds.midnight
+		case entry.coverage[netFilter].latestBucket < winFrom:
+			base = frame.abBounds.first
+		}
+		for uid, curDet := range frame.snap.ByUID {
 			curBg, curFg := guardianSelectBPFCountsByNet(curDet, netFilter)
+			if base != nil {
+				// 同代计数不会倒退，轮换已在 guardianABRotated 中按方向检查。
+				bg, fg := guardianSelectBPFCountsByNet(base.ByUID[uid], netFilter)
+				curBg.RxBytes -= bg.RxBytes
+				curBg.TxBytes -= bg.TxBytes
+				curFg.RxBytes -= fg.RxBytes
+				curFg.TxBytes -= fg.TxBytes
+			}
 			if curBg.RxBytes == 0 && curBg.TxBytes == 0 && curFg.RxBytes == 0 && curFg.TxBytes == 0 {
 				continue
 			}
@@ -1990,7 +2092,7 @@ func guardianTrafficWindowFor(entry *guardianNetstatsCacheEntry, frame guardianT
 	}
 
 	w.owners = entry.owners
-	w.splits = guardianAggregateNetstatsSplits(entry, snap, period, network, now)
+	w.splits = guardianAggregateNetstatsSplits(entry, &frame, period, network, now)
 	w.span = entry.coverage[network]
 	if period == "boot" {
 		w.bootFloorNet = network
@@ -2004,6 +2106,9 @@ func guardianTrafficWindowFor(entry *guardianNetstatsCacheEntry, frame guardianT
 			w.source = "netstats_full"
 		}
 		w.limited = w.span.start == 0 || w.span.start > start || w.span.through < entry.fetchedAt
+		if period != "boot" && w.span.latestBucket < start || period == "today" && frame.abBounds.midnight != nil {
+			w.limited = true
+		}
 	case period != "boot":
 		w.source = "netstats_boot_limited"
 		w.limited = true
@@ -2396,6 +2501,7 @@ type guardianUIDPowerAccum struct {
 	totalWakeLineMs int64
 	wakelockBgMs    int64
 	hasWakelockBg   bool
+	hasTotalWakeBg  bool
 	wakelockCount   int
 	topWakelocks    []LocalAppWakelockItem
 
@@ -2873,6 +2979,34 @@ func guardianExtractProcHostPkg(trimmed string) string {
 	return cand
 }
 
+// AOSP 在每段时长后标明类型，部分系统把后台时长放在 background: 后。
+// 实际持锁时间优先于分摊值，显式零值也表示系统提供了后台计时。
+func guardianPartialWakeTimes(text string) (total, bg int64, hasBg bool) {
+	if _, value, ok := strings.Cut(text, "background:"); ok {
+		bg, hasBg = guardianBatteryDuration(value)
+	}
+	actual := false
+	for field := range strings.SplitSeq(text, ",") {
+		before, _, ok := strings.Cut(field, " partial")
+		if !ok {
+			continue
+		}
+		ms, ok := guardianBatteryDuration(before)
+		if !ok {
+			continue
+		}
+		switch {
+		case strings.HasSuffix(before, " background"):
+			bg, hasBg = ms, true
+		case strings.HasSuffix(before, " actual"):
+			total, actual = ms, true
+		case !actual:
+			total = ms
+		}
+	}
+	return total, bg, hasBg
+}
+
 func guardianParseUIDDetailLine(acc *guardianUIDPowerAccum, indent int, trimmed string) {
 	// Handle 2-line pending Alarm / Job continuations first
 	if acc.pendingAlarmName != "" {
@@ -2909,22 +3043,18 @@ func guardianParseUIDDetailLine(acc *guardianUIDPowerAccum, indent int, trimmed 
 		}
 
 	case strings.HasPrefix(trimmed, "Wake lock "):
-		// Example:
-		// Wake lock *alarm*: 3m 12s 400ms partial (45 times) max=12000 actual=192400 background: 3m 00s 100ms (42 times) realtime
-		// Lock name itself may contain colons (e.g. *job*/com.foo/.Bar). Locate " partial" and split at the last ": " before it.
-		pIdx := strings.Index(trimmed, " partial")
-		if pIdx < 0 {
-			return // ignore full/window/draw locks or "(nothing executed)"
+		details := strings.TrimPrefix(trimmed, "Wake lock ")
+		prefix, afterPartial, ok := strings.Cut(details, " partial")
+		if !ok {
+			return
 		}
-		prefix := trimmed[len("Wake lock "):pIdx]
+		// 锁名本身可含冒号。
 		colonIdx := strings.LastIndex(prefix, ": ")
 		if colonIdx < 0 {
 			return
 		}
 		lockName := strings.TrimSpace(prefix[:colonIdx])
-		durStr := prefix[colonIdx+2:]
-		durMs := guardianParseBatteryDurationMs(durStr)
-		afterPartial := trimmed[pIdx+len(" partial"):]
+		durMs, bg, hasBg := guardianPartialWakeTimes(details[colonIdx+2:])
 		cnt := guardianExtractParensCount(afterPartial)
 		acc.sumWakelockMs += durMs
 		acc.wakelockCount += cnt
@@ -2933,28 +3063,20 @@ func guardianParseUIDDetailLine(acc *guardianUIDPowerAccum, indent int, trimmed 
 			DurationMs: durMs,
 			Count:      cnt,
 		})
-		if bgIdx := strings.Index(afterPartial, "background:"); bgIdx >= 0 {
-			bgRest := strings.TrimSpace(afterPartial[bgIdx+len("background:"):])
-			if ms, ok := guardianBatteryDuration(bgRest); ok {
-				acc.hasWakelockBg = true
-				acc.wakelockBgMs += ms
-			}
+		if hasBg && !acc.hasTotalWakeBg {
+			acc.hasWakelockBg = true
+			acc.wakelockBgMs += bg
 		}
 
 	case strings.HasPrefix(trimmed, "TOTAL wake:") || strings.HasPrefix(trimmed, "Total wake:"):
-		if strings.Contains(trimmed, "partial") {
-			_, after, _ := strings.Cut(trimmed, ":")
-			duration, _, _ := strings.Cut(after, " partial")
-			if ms := guardianParseBatteryDurationMs(duration); ms > 0 {
-				acc.totalWakeLineMs += ms
-			}
-			if bgIdx := strings.Index(after, "background:"); bgIdx >= 0 {
-				bgMs, ok := guardianBatteryDuration(strings.TrimSpace(after[bgIdx+len("background:"):]))
-				acc.hasWakelockBg = acc.hasWakelockBg || ok
-				if bgMs > acc.wakelockBgMs {
-					acc.wakelockBgMs = bgMs
-				}
-			}
+		_, after, _ := strings.Cut(trimmed, ":")
+		total, bg, hasBg := guardianPartialWakeTimes(after)
+		acc.totalWakeLineMs += total
+		if hasBg {
+			// 多把锁的持有区间可以重叠，UID 汇总替代明细之和。
+			acc.hasTotalWakeBg = true
+			acc.hasWakelockBg = true
+			acc.wakelockBgMs = bg
 		}
 
 	case strings.Contains(trimmed, "Mobile radio active:"):
@@ -3502,6 +3624,9 @@ func (s *server) apiLocalAppsPower(w http.ResponseWriter, r *http.Request) {
 			}
 			if a.WakelockBgMs != b.WakelockBgMs {
 				return a.WakelockBgMs > b.WakelockBgMs
+			}
+			if a.WakelockPartialMs != b.WakelockPartialMs {
+				return a.WakelockPartialMs > b.WakelockPartialMs
 			}
 		case "radio_ms":
 			if a.MobileRadioActiveMs != b.MobileRadioActiveMs {

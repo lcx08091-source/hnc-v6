@@ -62,7 +62,8 @@ TEST_FILES=""
 if [ -f "$HNC_REPO_ROOT/test/$FILTER.sh" ]; then
     TEST_FILES="$HNC_REPO_ROOT/test/$FILTER.sh"
 elif [ -d "$HNC_REPO_ROOT/test/$FILTER" ]; then
-    TEST_FILES=$(find "$HNC_REPO_ROOT/test/$FILTER" -name "test_*.sh" -type f | sort)
+    TEST_FILES=$(find "$HNC_REPO_ROOT/test/$FILTER" -name "test_*.sh" -type f) || exit 2
+    TEST_FILES=$(printf '%s\n' "$TEST_FILES" | sort) || exit 2
 else
     echo "ERROR: filter '$FILTER' matches no files"
     exit 2
@@ -79,45 +80,71 @@ _hnc_suite_dir=$(mktemp -d "${HNC_TEST_DIR%/*}/hnc.XXXXXX") || {
     echo "无法创建独立的测试临时目录" >&2
     exit 2
 }
+case "$_hnc_suite_dir" in
+    /*) ;;
+    *) _hnc_suite_dir="$PWD/$_hnc_suite_dir" ;;
+esac
 readonly _hnc_suite_dir
 trap 'rm -rf "$_hnc_suite_dir"' 0
-export TMPDIR="$_hnc_suite_dir"
+# 用例可能切换目录或清空自己的临时文件，计数保留在上层绝对路径。
+export TMPDIR="$_hnc_suite_dir/tmp"
+mkdir "$TMPDIR" || exit 2
 
-# 跑每个测试文件
-for test_file in $TEST_FILES; do
-    rel_path=${test_file#$HNC_REPO_ROOT/}
+# 单独读取清单，路径里的空格和通配符保持原样，测试仍可使用标准输入。
+while IFS= read -r test_file <&3; do
+    rel_path=${test_file#"$HNC_REPO_ROOT"/}
     echo "── $rel_path ──"
     # 在 subshell 里跑,避免测试文件污染主 shell
     # 但 TEST_PASS / TEST_FAIL 等计数需要持久化 → 用临时文件传递
-    counter_file="$_hnc_suite_dir/counters"
-    rm -f "$counter_file" "$counter_file.failed"
+    _hnc_events="$_hnc_suite_dir/events"
+    : > "$_hnc_events" || exit 2
+    : > "$_hnc_events.failed" || exit 2
     (
         . "$HNC_REPO_ROOT/test/lib.sh"
         # rc30.12.14: 给测试一个可靠的当前测试文件路径.
         # 老逻辑下测试用 "$(dirname $0)/../.." 推 ROOT, 但 source 上下文 $0 是 runner,
         # 导致推出 /tmp/.. 这种错误根. 现在 export HNC_TEST_FILE 让测试优先用它.
         export HNC_TEST_FILE="$test_file"
-        _hnc_save_counts() {
-            # 频繁截断文件很慢。追加计数快照，失败原因只在发生时写一次。
-            printf '%s %s %s %s\n' "$TEST_TOTAL" "$TEST_PASS" "$TEST_FAIL" "$TEST_SKIP" >> "$counter_file" || exit 2
-            if [ "$#" -gt 0 ]; then
-                printf '%s' "$1" >> "$counter_file.failed" || exit 2
+        _hnc_pending=
+        IFS=' ' read -r _hnc_owner _hnc_stat 2>/dev/null < /proc/self/stat || _hnc_owner=
+        _hnc_record_test() {
+            if [ "$1" = start ]; then
+                # 子 Shell 继承 $$。只有它自己开始新用例时才换夹具和未结束标记。
+                if [ -n "$_hnc_owner" ] && [ ! /proc/self -ef "/proc/$_hnc_owner" ]; then
+                    IFS=' ' read -r _hnc_owner _hnc_stat < /proc/self/stat || exit 2
+                    HNC_TEST_DIR="$_hnc_suite_dir/tmp/hnc_test_$_hnc_owner"
+                fi
+                _hnc_pending="$_hnc_suite_dir/pending.$_hnc_owner"
+                printf . >| "$_hnc_pending" || exit 2
+            elif [ -s "$_hnc_pending" ]; then
+                : >| "$_hnc_pending" || exit 2
+            elif [ -n "$_hnc_pending" ] && [ "$1" != fail ]; then
+                # 重复的通过或跳过不能抵消另一个未完成的用例。
+                return 0
+            fi
+            # 子 Shell 的计数互不可见，重新加载测试库也会清零。只追加本次事件。
+            printf '%s\n' "$1" >> "$_hnc_events" || exit 2
+            if [ "$1" = fail ]; then
+                printf '%s' "$2" >> "$_hnc_events.failed" || exit 2
             fi
         }
         # 点命令放在最后，保留脚本的退出码和 set -e 行为。
         . "$test_file"
-    )
+    ) 3<&-
     file_rc=$?
     ftotal=0 fpass=0 ffail=0 fskip=0
-    if [ -f "$counter_file" ]; then
-        while read -r _total _passed _failed _skipped; do
-            ftotal=$_total fpass=$_passed ffail=$_failed fskip=$_skipped
-        done < "$counter_file" || exit 2
-        if [ "$ffail" -gt 0 ]; then
-            failed=$(cat "$counter_file.failed") || exit 2
-            TEST_FAILED_NAMES="$TEST_FAILED_NAMES$failed"
-        fi
-        rm -f "$counter_file" "$counter_file.failed"
+    while IFS= read -r event; do
+        case "$event" in
+            start) ftotal=$((ftotal + 1)) ;;
+            pass) fpass=$((fpass + 1)) ;;
+            fail) ffail=$((ffail + 1)) ;;
+            skip) fskip=$((fskip + 1)) ;;
+            *) echo "无效的测试记录 $rel_path" >&2; exit 2 ;;
+        esac
+    done < "$_hnc_events" || exit 2
+    if [ "$ffail" -gt 0 ]; then
+        failed=$(cat "$_hnc_events.failed") || exit 2
+        TEST_FAILED_NAMES="$TEST_FAILED_NAMES$failed"
     fi
     # 已开始的用例没有结果时不能打印 ALL PASS，也不能把它当作独立脚本。
     completed=$((fpass + ffail + fskip))
@@ -143,6 +170,8 @@ for test_file in $TEST_FILES; do
     TEST_PASS=$((TEST_PASS + fpass))
     TEST_FAIL=$((TEST_FAIL + ffail))
     TEST_SKIP=$((TEST_SKIP + fskip))
-done
+done 3<<HNC_TEST_LIST
+$TEST_FILES
+HNC_TEST_LIST
 
 print_test_summary

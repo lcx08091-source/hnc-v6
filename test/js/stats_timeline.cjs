@@ -9,13 +9,13 @@ async function verify(browser) {
   const mac = '02:00:00:00:19:21', g = 2**30;
   const day = '2026-10-07', stamp = {window_end:day};
   const device = {mac,hostname:'测试设备',ip:'192.0.2.2',online:true};
-  let stats = {}, usage = {}, phone = {}, online = {}, dpi = {}, status = 200;
+  let stats = {}, sample = {}, usage = {}, phone = {}, online = {}, dpi = {}, status = 200;
   const {page,origin,errors} = await panel(browser,'stats',async (url) => {
     const range = url.searchParams.get('range');
     if (url.pathname === '/api/stats') {
-      const bucket = {label:'00:00',sampled:true,rx:g,tx:0};
+      const bucket = {label:'00:00',sampled:true,rx:g,tx:0,...sample};
       const result = key => ({ok:true,range:key,data_status:'ok',...stamp,...stats,
-        buckets:key==='today' ? [bucket] : [{...bucket,label:'10-06',rx:g/2},{...bucket,label:'10-07'}]});
+        buckets:key==='today' ? [bucket] : [{label:'10-06',sampled:true,rx:g/2,tx:0},{...bucket,label:'10-07'}]});
       return {json:{...result(range),included:{week:result('week'),month:result('month')}}};
     }
     if (url.pathname === '/api/usage_month') return {status,json:{ok:true,data_status:'ok',devices:{[mac]:{rx:g,tx:0}},...usage}};
@@ -52,10 +52,47 @@ async function verify(browser) {
     stats={clock_pending:true};
     await refresh('today');
     check('日期待确认',await text('#chart-title')+await text('#day-rx-tr'),/时间待确认/,/今日|昨日|%/);
+    check('待确认时保留统计日期',await text('#chart-title'),/10-07/);
     stats={};
     await refresh('today');
     check('正常恢复',await text('#tbl')+await text('#day-rx-tr'),/占比.*100%.*较前一日/,/待确认/);
     check('异地分时',await text('#chart-title'),/10-07.*分时/,/今日/);
+    for (const [rx,unit] of [[1,'B'],[1024,'KB'],[2**20,'MB'],[g,'GB']]) {
+      sample={rx};
+      await refresh('today');
+      const ticks=await page.locator('#bars .gridt').allTextContents();
+      const amount=await text('#day-rx')+await text('#day-rx + .u');
+      console.log('刻度',rx,ticks,amount);
+      if (ticks.length!==3 || parseFloat(ticks[1])<=0 || parseFloat(ticks[2])<=parseFloat(ticks[1]) ||
+          !ticks[2].endsWith(unit[0]) || parseFloat(amount)!==1 || !amount.endsWith(unit)) failures.push('刻度 '+rx);
+    }
+    sample={rx:1023};
+    await refresh('today');
+    const zoom=await page.addStyleTag({content:'.chart,.chart *{-webkit-text-size-adjust:150%!important}'});
+    const clipped=await page.evaluate(()=>{
+      const left=$('.chart').getBoundingClientRect().left, right=$('#bars .bcol').getBoundingClientRect().left;
+      return $$('#bars .gridt').filter(el=>{
+        const text=document.createRange();
+        text.selectNodeContents(el);
+        const box=text.getBoundingClientRect();
+        return text.getClientRects().length!==1 || box.left<left || box.right>right;
+      }).map(el=>el.textContent);
+    });
+    await zoom.evaluate(el=>el.remove());
+    if (clipped.length) failures.push('纵轴刻度与柱重叠或换行 '+clipped);
+    stats={sim_included:true,sim_rx:g/4,sim_tx:0};
+    sample={...stats,rx:g};
+    for (const range of ['today','week','month']) {
+      await refresh(range);
+      check('模拟量 '+range,await text('#chart-source'),/模拟.*256\.0 MB.*0 B/,/按可见的内核计数/);
+      check('明细来源 '+range,await text('#tbl'),/模拟/);
+      await page.locator('#bars .bcol').last().tap();
+      check('柱子来源 '+range,await text('#bars .btip'),/含模拟/);
+      if (range!=='today') check('实测日 '+range,await text('#tbl tbody tr:first-child'),/10-06/,/模拟/);
+    }
+    stats={};sample={};
+    await refresh('today');
+    check('恢复实测',await text('.fd-history'),/分时/,/模拟/);
     phone={history_incomplete:true,history_note:'上期计数起点缺失'};
     await page.evaluate(()=>refreshPU(true));
     check('本机缺口',await text('#pu-body'),/上期计数起点缺失/);

@@ -61,9 +61,15 @@ func readHistoryMarker(path string) (historyMarker, error) {
 
 // HistoryCoverage 供同一次读账或告警扫描的多个窗口共用，不重复打开待补文件。
 type HistoryCoverage struct {
-	gaps    [][2]int64
-	legacy  []int64
-	invalid bool
+	gaps, legacy [][2]int64
+	invalid      bool
+}
+
+func (g historyGapLog) coverage() HistoryCoverage {
+	if g.Blocked != nil {
+		g.Events = append(g.Events, *g.Blocked)
+	}
+	return HistoryCoverage{gaps: g.Events, legacy: g.Ends}
 }
 
 // ReadHistoryCoverage 先读临时提示，最后读永久缺口。写者先转存缺口再撤提示。
@@ -71,7 +77,8 @@ func ReadHistoryCoverage(dir string) (HistoryCoverage, error) {
 	var c HistoryCoverage
 	for _, name := range []string{"stats.write_err", "stats.pending"} {
 		m, err := readHistoryMarker(filepath.Join(dir, name))
-		if errors.Is(err, errInvalidHistoryMarker) {
+		// 只有旧版写入提示使用单个时间点。待补缺少终点时不能推断影响范围。
+		if errors.Is(err, errInvalidHistoryMarker) || name == "stats.pending" && m.legacy {
 			c.invalid = true
 			continue
 		}
@@ -79,7 +86,7 @@ func ReadHistoryCoverage(dir string) (HistoryCoverage, error) {
 			return HistoryCoverage{}, err
 		}
 		if m.legacy {
-			c.legacy = append(c.legacy, m.from)
+			c.legacy = append(c.legacy, [2]int64{m.from, m.through})
 		} else if m != (historyMarker{}) {
 			c.gaps = append(c.gaps, [2]int64{m.from, m.through})
 		}
@@ -88,7 +95,9 @@ func ReadHistoryCoverage(dir string) (HistoryCoverage, error) {
 	if err != nil {
 		return HistoryCoverage{}, err
 	}
-	c.gaps = append(gaps, c.gaps...)
+	saved := gaps.coverage()
+	c.gaps = append(saved.gaps, c.gaps...)
+	c.legacy = append(saved.legacy, c.legacy...)
 	return c, nil
 }
 
@@ -98,8 +107,8 @@ func (c HistoryCoverage) Missing(from, through int64, hourly bool) bool {
 	if c.invalid {
 		return true
 	}
-	for _, at := range c.legacy {
-		if at >= from && at <= through {
+	for _, g := range c.legacy {
+		if g[0] <= through && g[1] >= from {
 			return true
 		}
 	}

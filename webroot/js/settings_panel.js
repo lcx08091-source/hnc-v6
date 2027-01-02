@@ -507,6 +507,8 @@ function quickHealthSettingsCard() {
     gi(color, 'shield') + '<span class="tx"><b>省电体检</b><small>' + esc(text) + '</small></span>' +
     badge + ico('right', 'chev') + '</button></div>';
 }
+// 读取失败时移除可提交的控件，仅在本页暂存已编辑的非密码字段。
+var retryDrafts = new Map();
 function renderSettingsPanel(anim1) {
   var c = S.cfg || {}, ac = S.alertCfg || {}, mq = ac.monthly_quota || {}, an = ac.anomaly_traffic || {}, ud = ac.unknown_device || {}, sla = S.sla || {}, rs = S.runStatus || {};
   var guardView = offloadPresentation();
@@ -802,6 +804,14 @@ function renderSettingsPanel(anim1) {
     lvSec('diag', '诊断与维护', diagCards) + '</div>' +
     '<div class="foot hnc-build-wm" id="hnc-build-wm">' + (/-alpha/i.test(bVer) ? '<span class="wm-chan">[ALPHA]</span>' : /-beta/i.test(bVer) ? '<span class="wm-chan">[BETA]</span>' : /-rc/i.test(bVer) ? '<span class="wm-chan">[RC]</span>' : '') + '<span>HNC · ' + (backend.known ? '' : '页面 ') + esc(bVer) + ' · VC ' + esc(bVc) + (bVer !== HNC_UI_VER ? ' · 页面 ' + esc(HNC_UI_VER) : '') + '</span></div></div>';
   var p = $('#p-settings');
+  if (alertIssue || cfgIssue) {
+    $$('[data-dirty="1"]', p).forEach(function (el) {
+      if (!(alertIssue && el.closest('[data-foldkey="scard-alert"]')) &&
+          !(cfgIssue && el.closest('[data-foldkey="scard-hs"]'))) return;
+      if (el.id && el.type !== 'password') retryDrafts.set('#' + el.id, el.value);
+      if (el.dataset.local) retryDrafts.set('[data-local="' + el.dataset.local + '"]', el.getAttribute('aria-checked'));
+    });
+  }
   if (!anim1 && p.firstElementChild) {
     // A rotation can move a card from the single stack into a column.
     // Keep the original edited card by key, then reconcile its fields
@@ -822,6 +832,19 @@ function renderSettingsPanel(anim1) {
       });
     }
   } else p.innerHTML = h;
+  retryDrafts.forEach(function (value, selector) {
+    var el = $(selector, p);
+    if (!el) return;
+    retryDrafts.delete(selector);
+    if (el.hasAttribute('aria-checked')) {
+      if (el.getAttribute('aria-checked') === value) return;
+      el.setAttribute('aria-checked', value);
+      el.setAttribute('data-dirty', '1');
+    } else if (el.value !== value) {
+      el.value = value;
+      markDirtyInput(el);
+    }
+  });
   bindCapActions(p);
   syncSetFoldLabel();
   placeSegs(p);
@@ -3210,6 +3233,7 @@ function setVaultImportDomains(file) {
     if (!current()) return;
     var raw = String(reader.result || ''), doc;
     try { doc = JSON.parse(raw); } catch (_) { toast('自定义规则文件格式无效', 'err'); return; }
+    if (Array.isArray(doc)) { doc = { rules: doc }; raw = '{"rules":' + raw + '}'; }
     if (!doc || !Array.isArray(doc.rules) || !doc.rules.length) { toast('文件中没有自定义域名规则', 'warn'); return; }
     // HTTP 首次从设置页导入时分析页可能尚未装载。与切页共用同一次加载及重试。
     var stats = reportAssets.find(function (item) { return item.name === 'stats'; });
@@ -3224,6 +3248,7 @@ function setVaultImportDomains(file) {
       if (!ok || !current()) return;
       return api.post('/api/dpi_rules', { rules: raw, merge: false }, { timeout: 30000, maxTime: 28 }).then(function (res) {
         if (!res || res.ok !== true) throw new Error('没有收到自定义域名保存回执');
+        rulesChangedElsewhere(raw);
         toast('自定义域名已保存，实际重载待确认');
       });
     }).catch(function (e) { if (current()) toast(errText(e), 'err'); });
@@ -3611,6 +3636,10 @@ function saveSetting(el, action, params, label) {
     return;
   }
   var alerts = action === 'alert_config_set', load = alerts ? loadAlertConfig : loadConfig;
+  var thresholds = alerts && (params.limit_gb != null || params.ratio != null || params.quiet_start != null);
+  var draft = thresholds ? $$('input', el.closest('[data-foldkey]')).map(function (field) {
+    return { el: field, value: field.value };
+  }) : [];
   var wanted = (action === 'hotspot_save' ? params.autostart : params.enabled) === 'true';
   var error, result, observed, readError, sameValues = true;
   var task = api.action(action, params).then(function (r) { result = r; }, function (e) { error = e; })
@@ -3619,6 +3648,11 @@ function saveSetting(el, action, params, label) {
       if (alerts) {
         observed = params.section === 'master' ? c.enabled : c[params.section].enabled;
         sameValues = alertValuesConfirmed(c, params);
+        if (sameValues) draft.forEach(function (field) {
+          var saved = field.el.id === 'aq-gb' ? alertQuotaGB(c.monthly_quota.limit_bytes) :
+            field.el.id === 'ud-iv' ? c.unknown_device.min_interval_sec / 60 : field.value;
+          syncNumberDraft(field.el, field.value, Number(saved), true);
+        });
       } else observed = c[{
         hotspot_save: 'hotspot_autostart', remote_enabled_set: 'remote_enabled',
         discover_cert_probe_set: 'discover_cert_probe', quic_block_set: 'quic_block'
@@ -3778,6 +3812,14 @@ function saveHotspotConfig(action, params, wanted, inputs, label) {
       var body = result || (failed && failed.body) || {};
       var durability = body.steps && body.steps.durability;
       var same = current && fieldKeys.every(function (k) { return value(current, k) === wanted[k]; });
+      // 即使写入回执丢失，核对过的回读值仍是新草稿的比较基准。
+      if (same) {
+        var saved = { 'hs-ssid': params.ssid, 'hs-delay': params.delay_sec, 'hs-t-start': params.start, 'hs-t-end': params.end };
+        inputs.forEach(function (el, i) {
+          if (el.hasAttribute('aria-checked') && inputValue(el) === draft[i]) clearDirtyInputs(el);
+          if (saved[el.id] != null && inputValue(el) !== draft[i]) syncInputDraft(el, draft[i], saved[el.id], true);
+        });
+      }
       if (body.status === 'partial' && durability === 'unknown') {
         var verified = same && body.steps.config === 'verified';
         toast(label + '已替换，' + (verified ? '当前值已核对' : '请重新读取并核对') + '，目录同步失败，持久化未确认', 'warn');

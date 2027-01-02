@@ -14,7 +14,8 @@ const live={hotspot_active:true,hotspot_state_available:true,hotspot_iface:'ap0'
 const conn={app_id:'video',app:'播放器',proto:'tcp',dst:'192.0.2.12',name:'movie.test',dport:443,sport:9876,down_bps:1000};
 async function verify(p,html,call,newMobilePage,finishGo) {
   const errors=[],posts=[];
-  let failRead=false, delay=null;
+  let failRead=false, delay=null, checkQuota=false, afterQuota, dropQuota;
+  const quota=async()=>(await call('quota')).row;
   p.on('pageerror',e=>errors.push(e.message));
   p.setDefaultTimeout(7500);
   const seed=rate=>call('seed',{rate:String(rate)});
@@ -37,7 +38,16 @@ async function verify(p,html,call,newMobilePage,finishGo) {
       }
       const r=await call('request',{method:req.method(),path:f,body:req.postData()||'',csrf:headers['x-hnc-csrf'],contentType:headers['content-type']});
       if(f==='/api/action' && delay) await delay();
+      if(f==='/api/action' && dropQuota) {
+        dropQuota=false;
+        return route.fulfill({status:503,json:{error:'写回执中断'}});
+      }
       return route.fulfill({status:r.status,json:JSON.parse(r.body)});
+    }
+    if(checkQuota && f==='/api/devices') {
+      const state=await quota();
+      if(afterQuota) await afterQuota();
+      return route.fulfill({json:{...live,devices:[{...device,...state}]}});
     }
     const mock={
       '/api/live':live,'/api/vector_sync':{ok:true,live},'/api/devices':{...live,devices:[device]},
@@ -78,6 +88,99 @@ async function verify(p,html,call,newMobilePage,finishGo) {
     if(await p.evaluate(()=>S.page!=='devices')) await tab('devices');
   };
   const row='[data-app=video]',field=row+' input',save=row+' [data-act=applim-save]';
+  checkQuota=true;
+  await reset(390,false);
+  await pane('quota');
+  if(!await p.locator('[data-foldkey^="q-"].open').count())await hit('[data-key^="q-"]');
+  const daily=p.locator('[data-f=q-daily]'), reload=p.locator('[data-act=quota-reload]');
+  for(const value of [1,2]){
+    await daily.fill(String(value));
+    await daily.press('Enter');await idle();
+    assert.equal((await quota()).quota.daily_gb,value);
+    assert.equal(await reload.count(),0,'连续按回车不应和自己冲突');
+  }
+  delay=async()=>{
+    delay=null;
+    await daily.fill('2');
+    await p.locator('[data-f=q-month]').focus();
+  };
+  await daily.fill('10');await daily.press('Enter');await idle();
+  assert.equal((await quota()).quota.daily_gb,10);
+  assert.equal(await daily.inputValue(),'2','保存期间改回原值再移焦仍是新草稿');
+  assert.equal(await reload.count(),0);
+  const peerSave=async revision=>{
+    const peer=await call('request',{method:'POST',path:'/api/action',csrf:'1',contentType:'application/json',
+      body:JSON.stringify({action:'quota_set',params:{mac,daily_gb:'7',revision}})});
+    assert.equal(peer.status,200);
+  };
+  let own;
+  delay=async()=>{
+    delay=null;
+    own=await quota();
+    await daily.fill('4');
+    await peerSave(own.quota_revision);
+  };
+  await daily.fill('3');await daily.press('Enter');await idle();
+  assert.equal(own.quota.daily_gb,3);
+  assert.equal(await daily.inputValue(),'4');
+  assert(await reload.isVisible());
+  const conflict=p.waitForResponse(r=>new URL(r.url()).pathname==='/api/action');
+  await daily.press('Enter');await idle();
+  assert.equal((await conflict).status(),409);
+  assert.equal(posts.length,5);
+  assert.equal(posts.at(-1).params.revision,own.quota_revision);
+  assert.equal((await quota()).quota.daily_gb,7);
+  console.log('PASS 配额连续按回车保存，回执前的本地新草稿与其他端写入仍会冲突');
+  await reload.click();
+  assert.equal(await daily.inputValue(),'7');
+  const remove=p.locator('[data-act=quota-clear]'), monthly=p.locator('[data-f=q-month]');
+  for(const {value,blur,block,peer} of [{value:'2'},{value:'4',blur:true,block:true},{value:'6',blur:true,peer:true}]){
+    await monthly.fill('12');
+    delay=async()=>{
+      delay=null;
+      assert.equal((await quota()).quota_revision,'none');
+      await daily.fill(value);
+      if(blur)await monthly.focus();
+      if(block)await hit('[data-seg=q-act] [data-v=block]');
+      if(peer)await peerSave('none');
+    };
+    await remove.click();await idle();
+    assert.equal(await daily.inputValue(),value,'删除回执不能清除在途输入');
+    assert.equal(await monthly.inputValue(),'','删除前的旧草稿需要清空');
+    assert.equal(await reload.count(),peer?1:0);
+    const reply=p.waitForResponse(r=>new URL(r.url()).pathname==='/api/action');
+    await daily.press('Enter');await idle();
+    assert.equal((await reply).status(),peer?409:200);
+    assert.equal(posts.at(-1).params.revision,'none');
+    assert.equal(posts.at(-1).params.action,block?'block':'throttle');
+    assert.equal((await quota()).quota.daily_gb,peer?7:Number(value));
+  }
+  await reload.click();
+  for(const lost of [false,true]) {
+    const before=await daily.inputValue();
+    const value=lost?'9':'8';
+    const revert=async()=>{
+      delay=afterQuota=null;
+      await daily.fill(before);
+      await monthly.focus();
+    };
+    delay=async()=>{
+      delay=null;
+      if(lost){dropQuota=true;await revert();}
+      else afterQuota=revert;
+    };
+    await daily.fill(value);await daily.press('Enter');await idle();
+    assert.equal((await quota()).quota.daily_gb,Number(value));
+    assert.equal(await daily.inputValue(),before,'回读期间改回原值后移焦也应保留');
+    assert.equal(await reload.count(),lost?1:0);
+    const reply=p.waitForResponse(r=>new URL(r.url()).pathname==='/api/action');
+    await daily.press('Enter');await idle();
+    assert.equal((await reply).status(),lost?409:200);
+    assert.equal((await quota()).quota.daily_gb,Number(lost?value:before));
+  }
+  console.log('PASS 配额回读时保留还原草稿，写回执丢失仍需核对版本');
+  checkQuota=false;
+  console.log('PASS 删除期间的新配额草稿在移焦后仍可按回车保存，其他端已重建配额时仍返回冲突');
   for(const connection of [false,true]) {
     await reset(390,true);
     assert.equal(await p.evaluate(()=>S.appLimitsStale),true);

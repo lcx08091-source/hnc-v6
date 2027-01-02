@@ -189,11 +189,12 @@ func TestHistoryGapBounds(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	gaps, st, err := historyGaps(path)
+	saved, st, err := historyGaps(path)
+	gaps := saved.Events
 	if err != nil || len(gaps) != maxHistoryGaps || st.Size() > 8192 || gaps[0] != [2]int64{base, base + 102} || gaps[1] != [2]int64{base + 200, base + 205} {
 		t.Fatalf("缺口表 %v %v", gaps, err)
 	}
-	for _, bad := range []string{"[]", "[null]", "[[0,1]]", "[[1,2,3]]", "[[11,10]]", "[[1,4],[3,5]]"} {
+	for _, bad := range []string{"[]", "[null]", "[[0,1]]", "[[1,2,3]]", "[[11,10]]", "[[1,4],[3,5]]", `{"blocked":[9,4]}`, `{"ends":[[1,4],[3,5]]}`, `{"events":[[9,12]],"bogus":1}`} {
 		if err := os.WriteFile(path, []byte(bad), 0600); err != nil {
 			t.Fatal(err)
 		}

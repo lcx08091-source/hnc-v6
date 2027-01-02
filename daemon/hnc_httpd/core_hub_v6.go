@@ -55,6 +55,7 @@ var (
 
 // coreBootEpoch 进程启动单调时钟锚点: time.Since(coreBootEpoch) 纯走单调时钟, 免受 NTP 墙钟跳变干扰。
 var coreBootEpoch = time.Now()
+var coreInstance = coreBootEpoch.UTC().Format(time.RFC3339Nano)
 
 func monoNowNs() int64 { return max(0, int64(time.Since(coreBootEpoch))) }
 
@@ -940,6 +941,10 @@ type VectorLiveSummary struct {
 	Sim                   bool           `json:"sim,omitempty"`
 	Signal                any            `json:"signal,omitempty"`
 	Autorate              any            `json:"autorate,omitempty"`
+	ShaperStatus          string         `json:"shaper_status,omitempty"`
+	EffectiveDownKbps     int            `json:"effective_down_kbps"`
+	EffectiveUpKbps       int            `json:"effective_up_kbps"`
+	WinningSource         string         `json:"winning_source,omitempty"`
 	ThrottleSources       []string       `json:"throttle_sources"`
 	ActiveLimiterReason   string         `json:"active_limiter_reason"`
 	ActivityLevel         string         `json:"activity_level,omitempty"`
@@ -968,6 +973,7 @@ type WorldSnapshot struct {
 	Seq             uint64 `json:"seq"`
 	GeneratedAt     int64  `json:"generated_at"`
 	GeneratedMonoNs int64  `json:"generated_mono_ns"`
+	CoreInstance    string `json:"core_instance"`
 	Version         string `json:"version"`
 	VersionCode     string `json:"version_code"`
 	DPIDVersion     string `json:"dpid_version,omitempty"`
@@ -1397,6 +1403,7 @@ func (h *CoreHub) RefreshSnapshotNow() *WorldSnapshot {
 		Seq:               seq,
 		GeneratedAt:       now.Unix(),
 		GeneratedMonoNs:   nowMono,
+		CoreInstance:      coreInstance,
 		Version:           ServerVersion(hncDir),
 		VersionCode:       ServerVersionCode(hncDir),
 		DPIDVersion:       h.srv.dpidVersion(),
@@ -2366,11 +2373,14 @@ func buildVectorLiveSummaryInternal(s *server, now time.Time, shmRes dpiShmReadR
 		sum.ThrottleSources = []string{}
 		sum.ActiveLimiterReason = ""
 	} else {
-		arbSnap := s.shaperArbiter().Snapshot()
+		arbSnap := s.shaperArbiter().liveSnapshot()
 		sources := arbSnap.ThrottleSources
 		if sources == nil {
 			sources = []string{}
 		}
+		sum.ShaperStatus = arbSnap.ShaperStatus
+		sum.EffectiveDownKbps, sum.EffectiveUpKbps = arbSnap.EffectiveDownKbps, arbSnap.EffectiveUpKbps
+		sum.WinningSource = arbSnap.WinningSource
 		sum.ThrottleSources = sources
 		sum.ActiveLimiterReason = arbSnap.ActiveLimiterReason
 	}

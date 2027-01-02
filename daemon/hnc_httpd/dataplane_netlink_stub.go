@@ -112,7 +112,7 @@ func finalizeDataplaneRestore(_ *server, _, _ string, _ int) restoreFinalizeResu
 	}
 }
 
-func verifyRootShaperReadbackInDir(_, _ string, _ int, _ ArbiterSnapshot) (error, bool) {
+func verifyRootShaperReadbackInDir(_, _ string, _ int, _ ArbiterSnapshot, _ ...map[string]int) (error, bool) {
 	return nil, true
 }
 

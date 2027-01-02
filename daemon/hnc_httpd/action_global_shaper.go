@@ -152,6 +152,7 @@ func (a *RootShaperArbiter) appliedSnapshot() ArbiterSnapshot {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return ArbiterSnapshot{
+		ApplyTotal:   a.applyTotal.Load(),
 		HotspotIface: a.appliedIface, EffectiveDownKbps: a.appliedDownKbps, EffectiveUpKbps: a.appliedUpKbps,
 		rootPrecise: a.appliedPrecise, upDeferred: a.upDeferred, rootScope: a.appliedScope,
 		ThermoStage2Active: a.thermoStage2Active, ThermoRecovering: a.thermoRecovering,
@@ -184,6 +185,22 @@ func (scope rootShaperScope) canRestore(dir, iface string) bool {
 	return true
 }
 
+// 网络读回不占用状态锁，迟到的旧回执不能确认刚刚换代的队列。
+func (a *RootShaperArbiter) verifyApplied(iface string, idx int, snap ArbiterSnapshot) (error, bool) {
+	confirmed := make(map[string]int)
+	err, unavailable := verifyRootShaperReadbackInDir(a.srv.hncDir, iface, idx, snap, confirmed)
+	a.mu.Lock()
+	if a.applyTotal.Load() == snap.ApplyTotal && iface == a.appliedIface {
+		if err != nil {
+			clear(confirmed)
+		}
+		a.appliedScope.portUnverified = err != nil
+		a.appliedScope.confirmed = confirmed
+	}
+	a.mu.Unlock()
+	return err, unavailable
+}
+
 // 读回时使用仲裁后的目标，核对根带宽和子树保底，不把它当作真实吞吐量。
 func (a *RootShaperArbiter) inspectApplied(iface string) (actionResp, error) {
 	snap := a.appliedSnapshot()
@@ -202,7 +219,7 @@ func (a *RootShaperArbiter) inspectApplied(iface string) (actionResp, error) {
 		r.Steps["up"] = actionStepSkipped
 	}
 	if e == nil && idx > 0 {
-		mismatch, unavailable := verifyRootShaperReadbackInDir(a.srv.hncDir, iface, idx, snap)
+		mismatch, unavailable := a.verifyApplied(iface, idx, snap)
 		if mismatch != nil {
 			return r, mismatch
 		}

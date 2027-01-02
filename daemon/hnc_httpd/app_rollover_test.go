@@ -74,13 +74,14 @@ func TestAppTimeLocalBoundary(t *testing.T) {
 				return d.Active[h][key]
 			}
 			left, right := readHour(oldDay), readHour(edge)
-			used, ok, err := appTimeUsedToday(dir, end)
+			reading, ok, err := appTimeUsedToday(dir, end)
+			used := reading.seconds
 			wantToday := int(tc.right)
 			if tc.hour != 0 {
 				wantToday += int(tc.left)
 			}
 			t.Logf("字节=%d，上一小时=%d 秒，本小时=%d 秒，今日=%d 秒", tc.bytes, left, right, used[key])
-			if left != tc.left || right != tc.right || !ok || err != nil || used[key] != wantToday {
+			if left != tc.left || right != tc.right || !ok || err != nil || !reading.complete(period620Dev) || used[key] != wantToday {
 				t.Fatalf("日表与限时应为 %d/%d/%d，实际 %d/%d/%d，读取成功=%v，错误=%v", tc.left, tc.right, wantToday, left, right, used[key], ok, err)
 			}
 		})

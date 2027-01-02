@@ -1846,7 +1846,7 @@ func fgHistoryReport(h appHistoryStatus, out map[string]any) {
 		h.found = h.found || day.found
 		missing = missing || !day.found
 	}
-	if h.found && missing && h.reason == "" && len(h.losses) == 0 {
+	if h.found && missing && h.reason == "" && len(h.losses) == 0 && len(h.lastCommit) == 0 {
 		h.reason = "missing_days"
 	}
 	h.report(out)
@@ -1857,6 +1857,7 @@ func (s *server) fgTimelinePayload(m *fgModel, mac string, days int, now time.Ti
 	resolve := history.resolver(s.hncDir)
 	mac = resolve(mac)
 	active := history
+	active.selected, active.timeMAC = mac, resolve
 	sample := s.usageObservation(now)
 	// 一个采样窗口内也可能已断开或换主。只为仍有归属的原始设备标记进行中，
 	// 合并后的历史时段不能借用另一台当前在线设备的地址。
@@ -1930,8 +1931,11 @@ func (s *server) fgTimelinePayload(m *fgModel, mac string, days int, now time.Ti
 				active.reason = gap
 			}
 		}
+		if !isSimMAC(mac) && active.recordWriteGap(s.hncDir, date, ad) {
+			activeSample.failed = true
+		}
 		if ad != nil {
-			active.losses = append(active.losses, ad.EventLoss...)
+			active.addLosses(ad)
 			for _, cells := range ad.Active {
 				for mk, sec := range cells {
 					sep := strings.IndexByte(mk, '|')

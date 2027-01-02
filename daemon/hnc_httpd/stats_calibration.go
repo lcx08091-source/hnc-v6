@@ -66,12 +66,18 @@ const (
 // calSub siminfo / isub 一行(比 puSubInfo 多 MCC/MNC/IMSI, 用于 netstats subscriberId 映射)
 type calSub struct {
 	excludedIMSI []string
+	displayOnly  bool
 	SubID        int
 	SlotIndex    int // 0-based, -1 未插
 	Name         string
 	Carrier      string
 	MCC, MNC     string
 	IMSI         string
+}
+
+// 用户输入或来源未知的显示名只用于面板，不证明所属网络。
+func calDisplayOnly(src string) bool {
+	return src == "" || src == "0" || strings.HasSuffix(strings.ToUpper(src), "_UNKNOWN") || puIsUserDisplayNameSource(src)
 }
 
 // calSubsFromIsub 将原生 `dumpsys isub` 解析出的在位物理卡映射为 []calSub。
@@ -82,13 +88,14 @@ func calSubsFromIsub(snap puIsubSnapshot) []calSub {
 	out := make([]calSub, 0, len(snap.Subs))
 	for _, e := range snap.Subs {
 		out = append(out, calSub{
-			SubID:     e.SubID,
-			SlotIndex: e.SlotIndex,
-			Name:      e.Carrier,
-			Carrier:   e.Carrier,
-			MCC:       e.MCC,
-			MNC:       e.MNC,
-			IMSI:      e.IMSI,
+			SubID:       e.SubID,
+			SlotIndex:   e.SlotIndex,
+			Name:        e.Carrier,
+			Carrier:     e.RawCarrierName,
+			displayOnly: calDisplayOnly(e.DisplayNameSource),
+			MCC:         e.MCC,
+			MNC:         e.MNC,
+			IMSI:        e.IMSI,
 		})
 	}
 	return out
@@ -128,6 +135,7 @@ func calSubsFromSiminfo(rows []puSubInfo, maxSlots int) []calSub {
 		subs = append(subs, calSub{
 			SubID: s.SubID, SlotIndex: s.physicalIndex(maxSlots),
 			Name: s.DisplayName, Carrier: s.CarrierName, MCC: s.MCC, MNC: s.MNC, IMSI: s.IMSI,
+			displayOnly: calDisplayOnly(s.NameSource),
 		})
 	}
 	return subs
@@ -195,6 +203,32 @@ func (s calSub) acceptsHistory(id nsIdent) bool {
 	return true
 }
 
+func (s calSub) operatorFamily() string {
+	if family := calNameFamily(s.Carrier); family != "" || s.displayOnly {
+		return family
+	}
+	return calNameFamily(s.Name)
+}
+
+func (s calSub) mayShareSubscriber(prefix string, hit calSub) bool {
+	if s.IMSI != "" {
+		return calSamePrefix(prefix, s.IMSI)
+	}
+	if s.MCC != "" && s.MNC != "" {
+		return calSamePrefix(prefix, s.MCC+s.MNC)
+	}
+	if family := calPLMNFamily(prefix); family != "" {
+		if carrier := s.operatorFamily(); carrier != "" {
+			return family == carrier
+		}
+		if hit.operatorFamily() != "" {
+			return true
+		}
+	}
+	// 兼容没有运营商家族映射的原始网络名。自定义名称和槽位占位名不能排除另一张卡。
+	return s.Carrier == "" || strings.HasPrefix(strings.ToUpper(s.Carrier), "SIM") || strings.EqualFold(s.Carrier, hit.Carrier)
+}
+
 // calMapSlot netstats ident → 卡槽(1/2, 0=未知)。依次: subId(A14+) → IMSI 前缀 →
 // MCC+MNC → 运营商家族(名字)。多卡同时命中视为无法区分。
 func calMapSlot(id nsIdent, subs []calSub) (int, string, string) {
@@ -235,23 +269,32 @@ func calMapSlot(id nsIdent, subs []calSub) (int, string, string) {
 		}
 		return 0, "none", ""
 	}
+	// 只有一张卡可读到完整前缀时，另一张在位卡仍可能属于同一网络。
+	prefixMatch := func(hit calSub, via string) (int, string, string) {
+		for _, other := range active {
+			if other.SlotIndex != hit.SlotIndex && other.mayShareSubscriber(p, hit) {
+				return 0, "none", ""
+			}
+		}
+		return hit.SlotIndex + 1, via, hit.label()
+	}
 	if s, n := matches(func(s calSub) bool { return len(s.IMSI) >= len(p) && strings.HasPrefix(s.IMSI, p) }); n == 1 {
-		return s.SlotIndex + 1, "imsi", s.label()
+		return prefixMatch(s, "imsi")
 	} else if n > 1 {
 		return 0, "none", ""
 	}
 	if s, n := matches(func(s calSub) bool {
 		return s.MCC != "" && s.MNC != "" && strings.HasPrefix(p, s.MCC+s.MNC)
 	}); n == 1 {
-		return s.SlotIndex + 1, "plmn", s.label()
+		return prefixMatch(s, "plmn")
 	} else if n > 1 {
 		return 0, "none", ""
 	}
 	if fam := calPLMNFamily(p); fam != "" {
 		if s, n := matches(func(s calSub) bool {
-			return calNameFamily(s.Name) == fam || calNameFamily(s.Carrier) == fam
+			return s.operatorFamily() == fam
 		}); n == 1 {
-			return s.SlotIndex + 1, "carrier_name", s.label()
+			return prefixMatch(s, "carrier_name")
 		}
 	}
 	return 0, "none", ""

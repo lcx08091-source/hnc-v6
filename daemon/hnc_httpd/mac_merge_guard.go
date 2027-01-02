@@ -113,7 +113,7 @@ func checkArchivedDevice(mac string, snap macDeviceSnap) error {
 	return nil
 }
 
-func checkedArchiveFileUnlocked(dir string, now int64) (*macMergeArchiveFile, error) {
+func readMergeArchivesUnlocked(dir string) (*macMergeArchiveFile, error) {
 	f := &macMergeArchiveFile{Version: 1}
 	b, _, err := readBackupRegular(macMergeArchivesPath(dir), mergeSnapshotMax)
 	if os.IsNotExist(err) {
@@ -152,6 +152,14 @@ func checkedArchiveFileUnlocked(dir string, now int64) (*macMergeArchiveFile, er
 		if err := checkArchivedDevice(a.ToMAC, a.ToBefore); err != nil {
 			return nil, err
 		}
+	}
+	return f, nil
+}
+
+func checkedArchiveFileUnlocked(dir string, now int64) (*macMergeArchiveFile, error) {
+	f, err := readMergeArchivesUnlocked(dir)
+	if err != nil {
+		return nil, err
 	}
 	aliases, _, err := checkedAliases(dir, now)
 	if err != nil {

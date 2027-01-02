@@ -319,7 +319,7 @@ function policyBadges(d) {
   if (d.counterGap) b += '<span class="badge b-warn">IPv6 暂未计量</span>';
   if (e && e.reason === 'schedule') b += '<span class="badge b-acc">时段 · ' + policyState(d) + '</span>';
   if (e && e.blocked_pending_release) b += '<span class="badge b-warn">仍保持断网</span>';
-  var ex = d.atl.filter(function (x) { return x.exhausted && appUsageKnown(x, S.appTime[d.mac]); }).length;
+  var ex = d.atl.filter(function (x) { return x.exhausted && appUsageKnown(x, S.appTime[d.mac], true); }).length;
   if (d.atl.some(function (x) { return !appUsageKnown(x, S.appTime[d.mac]); })) b += '<span class="badge b-warn">应用时长待核实</span>';
   if (ex) b += '<span class="badge b-warn">' + ex + ' 个应用时长用完</span>';
   if (d.appControlsUnknown) b += '<span class="badge b-warn">应用配置不可读</span>';
@@ -354,9 +354,28 @@ function policyParams(params, revision) {
   if (revision) params.revision = revision;
   return params;
 }
-function quotaFormRevision(scope, d) {
+function changeQuota(d, box, button, params) {
+  var scope = button.closest('[data-foldkey]') || box, before = inputSnapshot(scope);
   var marker = $('[data-q-revision]', scope);
-  return marker ? marker.getAttribute('data-q-revision') : d.quotaRevision;
+  var revision = marker ? marker.getAttribute('data-q-revision') : d.quotaRevision;
+  var choice = $('[data-seg="q-act"] button.on', scope);
+  if (params) params.action = choice ? choice.getAttribute('data-v') : 'throttle';
+  return devAct(d.mac, function () {
+    return api.action(params ? 'quota_set' : 'quota_clear', policyParams(params || { mac: d.mac }, revision)).then(function (res) {
+      if (res.status === 'partial') return res;
+      before.forEach(function (it) {
+        syncNumberDraft(it.el, it.value, params ? Number(it.value) : 0, true, 0);
+      });
+      // 设备列表可能已包含另一端的修改。新草稿只接续本次保存或删除的回执版本。
+      if (marker && res.quota_revision) {
+        marker.setAttribute('data-q-revision', res.quota_revision);
+        // 删除后恢复默认超额动作，除非用户在等待回执时重新选择了动作。
+        if (params) marker.setAttribute('data-q-saved', params.action);
+        else if (choice && !choice.classList.contains('on')) marker.setAttribute('data-q-saved', 'unset');
+      }
+      return res;
+    });
+  }, params ? '已保存 ' + d.name + ' 的流量配额' : '已删除流量配额', button);
 }
 function quotaFold(d, progressOnly, discardDraft) {
   var q = d.quota, key = 'q-' + d.mac, act = q && q.action === 'block' ? 'block' : 'throttle';
@@ -525,14 +544,23 @@ function atNeed(d) {
     setTimeout(function () { loadAppTime(d.mac); }, 0);
   }
 }
-function appUsageKnown(x, c) {
+function appUsageKnown(x, c, allowMinimum) {
   // 详情与列表任一处报告不可用时，不让另一处的旧值恢复“已用完”。
   var r = c && c.r;
-  if (x.usage_available === false || (c && c.day && c.day !== new Date().toDateString()) ||
+  if ((c && c.day && c.day !== new Date().toDateString()) ||
       (r && (r.clock_pending || r.ok === false || (r.history_status && !/^(available|partial|empty)$/.test(r.history_status))))) return false;
+  function minimum(l) { return l.usage_lower_bound === true && num(l.used_sec) > 0; }
+  var partial = allowMinimum && x.usage_available === false && minimum(x);
+  if (x.usage_available === false && !partial) return false;
   return !(r && Array.isArray(r.app_time_limits) && r.app_time_limits.some(function (l) {
-    return l.app_id === x.app_id && l.usage_available === false;
+    return l.app_id === x.app_id && l.usage_available === false && !(partial && minimum(l));
   }));
+}
+function appUsageLabel(x, c) {
+  if (appUsageKnown(x, c)) return fmtDur(x.used_sec);
+  if (!appUsageKnown(x, c, true)) return '时长待核实';
+  var sec = num(x.used_sec);
+  return '至少 ' + (sec < 60 ? sec + ' 秒' : fmtDur(sec)) + ' · 时长待核实';
 }
 function appClockWarning(r) {
   return r.clock_pending ? '<div class="note warn">系统时间待确认，按上次可信日期显示记录。</div>' : '';
@@ -544,9 +572,9 @@ function appTimeInner(d) {
   d.atl.forEach(function (x) {
     var known = appUsageKnown(x, c);
     var p = known && num(x.minutes) ? num(x.used_sec) / (num(x.minutes) * 60) * 100 : 0;
-    h += '<div class="atr"><span class="n">' + esc(x.name || x.app_id) + '<small>' + (known ? fmtDur(x.used_sec) : '时长待核实') + ' / ' + fmtDur(num(x.minutes) * 60) + '</small></span><button class="linkish" data-atl="' + esc(x.app_id) + '" data-name="' + esc(x.name || x.app_id) + '">修改</button>' +
+    h += '<div class="atr"><span class="n">' + esc(x.name || x.app_id) + '<small>' + appUsageLabel(x, c) + ' / ' + fmtDur(num(x.minutes) * 60) + '</small></span><button class="linkish" data-atl="' + esc(x.app_id) + '" data-name="' + esc(x.name || x.app_id) + '">修改</button>' +
       (known ? '<div class="pbar' + (x.exhausted ? ' over' : p >= 80 ? ' warn' : '') + '"><i style="width:' + clamp(p, 0, 100).toFixed(1) + '%"></i></div>' : '') +
-      (known && x.exhausted ? '<div class="note err">已用完 · 次日 0 点重新计时' + (x.enforced === false ? (d.sim ? '（模拟设备未实际拦截）' : '（拦截待核验）') : '') + '</div>' : '') + '</div>';
+      (x.exhausted && appUsageKnown(x, c, true) ? '<div class="note err">已用完 · 次日 0 点重新计时' + (x.enforced === false ? (d.sim ? '（模拟设备未实际拦截）' : '（拦截待核验）') : '') + '</div>' : '') + '</div>';
   });
   if (!c || (c.day && c.day !== new Date().toDateString())) h += '<div class="note">加载中…</div>';
   else if (c.err) h += '<div class="note err">' + esc(c.err) + '</div>';
@@ -568,7 +596,7 @@ function appTimeInner(d) {
 }
 function appTimeFold(d) {
   var c = S.appTime[d.mac], history = c && (!c.day || c.day === new Date().toDateString()) && c.r && appHistoryReading(c.r);
-  var ex = d.atl.filter(function (x) { return x.exhausted && appUsageKnown(x, c); }).length;
+  var ex = d.atl.filter(function (x) { return x.exhausted && appUsageKnown(x, c, true); }).length;
   var sum2 = appControlsMissing(d, c) ? '配置未确认' : appControlsWaiting(d, c) ? '防火墙待同步' :
     history && c.r.clock_pending ? '系统时间待确认' :
     d.atl.some(function (x) { return !appUsageKnown(x, c); }) ? '时长待核实' :
@@ -698,7 +726,7 @@ function appTimeSheet(d, id, name) {
   sheet('<h3>限时 · ' + esc(name) + '</h3><div class="sub">' + esc(d.name) + ' · 每天可用多久，用完当天封锁，次日 0 点自动恢复</div>' +
     '<div class="dchips" id="atm-pre">' + [15, 30, 60, 90, 120, 180].map(function (m) { return '<button class="dchip cat' + (cur && num(cur.minutes) === m ? ' on' : '') + '" data-atm="' + m + '">' + fmtDur(m * 60) + '</button>'; }).join('') + '</div>' +
     '<label class="field" style="margin-top:12px">每天可用<span class="box"><input id="atm" type="number" inputmode="numeric" min="1" max="1440" placeholder="分钟" value="' + (cur ? num(cur.minutes) : '') + '"><span class="u">分钟</span></span></label>' +
-    (cur ? '<div class="note" style="margin-top:8px">' + (appUsageKnown(cur, S.appTime[d.mac]) ? '今天已用 ' + fmtDur(cur.used_sec) + (cur.exhausted ? ' · 已用完' : '') : '今日时长待核实') + '</div>' : '') +
+    (cur ? '<div class="note" style="margin-top:8px">' + (appUsageKnown(cur, S.appTime[d.mac]) ? '今天已用 ' : '今日') + appUsageLabel(cur, S.appTime[d.mac]) + (cur.exhausted && appUsageKnown(cur, S.appTime[d.mac], true) ? ' · 已用完' : '') + '</div>' : '') +
     '<div class="btns" style="margin-top:12px">' + (cur ? '<button class="btn dan press" id="atm-del">取消限时</button>' : '<button class="btn sec press" data-close>取消</button>') + '<button class="btn pri press" id="atm-ok">保存</button></div>');
   $('#atm-pre').onclick = function (e) { var t0 = evEl(e); var b = t0 && t0.closest ? t0.closest('[data-atm]') : null; if (!b) return; $('#atm').value = b.getAttribute('data-atm'); $$('#atm-pre [data-atm]').forEach(function (x) { x.classList.toggle('on', x === b); }); };
   $('#atm-ok').onclick = function () {
@@ -1619,6 +1647,7 @@ function simSet(on) {
   });
 }
 function activeLimiterBarHtml() {
+  if (!S.connected || S.ratesStale || S.hotspot.active === false) return '';
   var l = S.live || {};
   var r = String(l.active_limiter_reason || (l.arbiter && l.arbiter.active ? (l.arbiter.active_limiter_reason || l.arbiter.active_reason || '') : '') || '').trim();
   if (!r) return '';
@@ -2140,7 +2169,7 @@ function shapeOf(layoutOnly) {
     layoutOnly ? '' : d.quota.used_today, layoutOnly ? '' : d.quota.used_month, d.quota.billing_day, d.quota.month_start, d.quota.exceeded_period, d.quota.apply_error,
     d.quota.history_status, d.quota.history_reason, d.quota.preserved].join(',') : '',
   d.quotaRevision, limits[d.mac] ? JSON.stringify(limits[d.mac]) : '', d.sched ? JSON.stringify(d.sched.windows) + ',' + d.sched.active_window_index : '', d.appControlsUnknown, d.appControlsPending,
-  d.atl.map(function (x) { return [x.app_id, x.minutes, x.usage_available, layoutOnly ? '' : x.used_sec, layoutOnly ? '' : x.used_min, x.exhausted, x.enforced].join('/'); }).join(','), d.cblocks.map(function (x) { return x.category; }).join(','), typeof v6DeviceShapeSig === 'function' ? v6DeviceShapeSig(d) : ''].join(':'); }).join('|'); }
+  d.atl.map(function (x) { return [x.app_id, x.minutes, x.usage_available, x.usage_lower_bound, layoutOnly ? '' : x.used_sec, layoutOnly ? '' : x.used_min, x.exhausted, x.enforced].join('/'); }).join(','), d.cblocks.map(function (x) { return x.category; }).join(','), typeof v6DeviceShapeSig === 'function' ? v6DeviceShapeSig(d) : ''].join(':'); }).join('|'); }
 function refreshCard(mac) {
   var d = devBy(mac); if (!d) return;
   var root = $('#p-devices'), hasDraft = root && $('[data-applim] input[data-dirty]', root);
@@ -2281,9 +2310,12 @@ function doDelay(d, delay, jitter, loss) {
     return controlOutcome(r, on, on, d.sim || cap('uplink_supported') !== false, d.sim);
   }, function (e) { throw queueWriteError(e, '弱网'); });
 }
+function inputSnapshot(scope) {
+  return $$('input', scope).map(function (el) { return { el: el, value: el.value }; });
+}
 // 提交期间允许继续输入。只清掉后端接受的、提交后没有再次编辑的字段。
 function acknowledgeInputs(scope) {
-  var before = $$('input', scope).map(function (el) { return { el: el, value: el.value }; });
+  var before = inputSnapshot(scope);
   return function (r) {
     if (r.complete || r.mode === 'pending') before.forEach(function (it) {
       if (it.el.value === it.value) clearDirtyInputs(it.el);

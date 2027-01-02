@@ -59,6 +59,10 @@ func (d *appUsageDay) querySnapshot() *appUsageDay {
 		FPW:      cloneUsageIndex(d.FPW),
 		User:     cloneUsageIndex(d.User),
 	}
+	if d.WriteGapAfter != nil {
+		at := *d.WriteGapAfter
+		c.WriteGapAfter = &at
+	}
 	if len(d.EventLoss) != 0 {
 		c.EventLoss = slices.Clone(d.EventLoss)
 	}

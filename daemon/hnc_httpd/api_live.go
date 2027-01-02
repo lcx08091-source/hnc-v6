@@ -62,6 +62,7 @@ func (s *server) apiMetrics(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *server) apiLive(w http.ResponseWriter, r *http.Request) {
+	started := monoNowNs()
 	status, payload, owners := s.buildDevicesWithOwners()
 	if status != http.StatusOK {
 		writeJSON(w, status, payload)
@@ -111,6 +112,8 @@ func (s *server) apiLive(w http.ResponseWriter, r *http.Request) {
 	}
 
 	resp := map[string]interface{}{
+		"core_instance":           coreInstance,
+		"generated_mono_ns":       started,
 		"hotspot_active":          active,
 		"hotspot_state_available": known,
 		"hotspot_ifindex":         payload["hotspot_ifindex"],
@@ -161,11 +164,16 @@ func (s *server) apiLive(w http.ResponseWriter, r *http.Request) {
 		resp["throttle_sources"] = []string{}
 		resp["active_limiter_reason"] = ""
 	} else {
-		arbSnap := s.shaperArbiter().Snapshot()
+		arbSnap := s.shaperArbiter().liveSnapshot()
 		sources := arbSnap.ThrottleSources
 		if sources == nil {
 			sources = []string{}
 		}
+		if arbSnap.ShaperStatus != "" {
+			resp["shaper_status"] = arbSnap.ShaperStatus
+		}
+		resp["effective_down_kbps"], resp["effective_up_kbps"] = arbSnap.EffectiveDownKbps, arbSnap.EffectiveUpKbps
+		resp["winning_source"] = arbSnap.WinningSource
 		resp["throttle_sources"] = sources
 		resp["active_limiter_reason"] = arbSnap.ActiveLimiterReason
 	}

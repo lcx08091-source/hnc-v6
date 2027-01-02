@@ -142,6 +142,7 @@ func (st *ctlStateFile) nextHandoffs(a *macMergeArchive, reverse bool, part usag
 		return records
 	}
 	owners, _ := handoffOwners(records)
+	inherited := make(map[string]bool)
 	for mac, record := range records {
 		if record.To != "" && a.activeAliases != nil && resolveMACAlias(a.activeAliases, mac) != owners[mac] {
 			// 另一台设备的操作不能删除已结算、仍在等待别名发布的来源。
@@ -158,12 +159,18 @@ func (st *ctlStateFile) nextHandoffs(a *macMergeArchive, reverse bool, part usag
 			delete(records, mac)
 		} else {
 			records[mac] = record
+			// 压平别名时，旧版来源仍归首次接收它的移交段，后续沿原账链结算。
+			if owners[mac] == from {
+				for _, old := range record.Legacy {
+					inherited[old] = true
+				}
+			}
 		}
 	}
 	record := records[from]
 	record.To = to
 	for _, mac := range a.RedirectedAliases {
-		if records[mac].To == "" {
+		if records[mac].To == "" && !inherited[mac] {
 			record.Legacy = append(record.Legacy, mac)
 		}
 	}

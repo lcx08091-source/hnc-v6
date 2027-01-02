@@ -397,6 +397,19 @@ func (s *server) liveFlowCountsWithSim(directory liveFlowDirectory) (uint32, uin
 
 // ─── 统计类 ───────────────────────────────────────────────────────────
 
+func (b *Bucket) addSimulation(rx, tx int64) error {
+	sampled := b.Sampled
+	if err := b.add(rx, tx); err != nil {
+		return err
+	}
+	if b.StatsPreview == nil {
+		b.StatsPreview = &StatsPreview{SimIncluded: true, Sim: !sampled}
+	}
+	b.SimRX += rx
+	b.SimTX += tx
+	return nil
+}
+
 // simMergeStats /api/stats(legacy): today → 按小时叠加; 其它 range → 今日那一格叠加今日合计
 func simMergeStats(views []simView, now time.Time, rangeParam, macFilter string, buckets []Bucket) error {
 	if len(views) == 0 {
@@ -411,7 +424,7 @@ func simMergeStats(views []simView, now time.Time, rangeParam, macFilter string,
 		if rangeParam == "today" {
 			for h, stamp := range v.SampleAt {
 				if stamp != 0 && h < len(buckets) {
-					if err := buckets[h].add(int64(v.Hours[h][0]), int64(v.Hours[h][1])); err != nil {
+					if err := buckets[h].addSimulation(int64(v.Hours[h][0]), int64(v.Hours[h][1])); err != nil {
 						return err
 					}
 				}
@@ -420,7 +433,7 @@ func simMergeStats(views []simView, now time.Time, rangeParam, macFilter string,
 		}
 		for j := len(buckets) - 1; j >= 0; j-- {
 			if buckets[j].Label == todayLabel {
-				if err := buckets[j].add(int64(v.Down), int64(v.Up)); err != nil {
+				if err := buckets[j].addSimulation(int64(v.Down), int64(v.Up)); err != nil {
 					return err
 				}
 				break

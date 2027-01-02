@@ -610,3 +610,135 @@ func TestGuardianUsageOwnerChangeDuringRead(t *testing.T) {
 		})
 	}
 }
+
+func TestGuardianUsagePendingAcrossMidnight(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newGuardianUsageFixture(t)
+		start := time.Now()
+		midnight := time.Date(2026, 12, 22, 0, 0, 0, 0, time.Local)
+		h.e.nowFn = func() time.Time { return midnight.Add(time.Since(start) - 2*time.Second) }
+		raw := "UID stats:\n  Complete history:\n" + guardianTestBucket(10123, midnight.Unix()-86400, 8192) + guardianTestBucket(10123, midnight.Unix()-600, 1024)
+		h.e.netstatsStreamFn = func(context.Context, bool) (io.ReadCloser, error) { return io.NopCloser(strings.NewReader(raw)), nil }
+		h.frame(15360, 0, 6144, true)
+		if r := h.get(t, "today"); !r.Available || r.Summary.Total != 15360 {
+			t.Fatal(r)
+		}
+		synctest.Sleep(2500 * time.Millisecond)
+		for _, net := range []string{"all", "mobile", "wifi"} {
+			if r := h.get(t, "today&net="+net); !r.Available || r.Summary.Total != 0 || !r.Limited {
+				t.Errorf("午夜后没有新增量 %s %+v", net, r)
+			}
+		}
+		if r := h.get(t, "7d"); r.Summary.Total != 15360 {
+			t.Errorf("跨日后周累计错误 %+v", r)
+		}
+
+		h.b.setSnap(&bytestats.NetdDetailSnapshot{HasStatsAB: true, StatsABTotalBytes: 6256, ByUID: map[int]bytestats.NetdUIDDetail{10123: {
+			Total: bytestats.ByteCounts{RxBytes: 15464, TxBytes: 8},
+			BgAll: bytestats.ByteCounts{RxBytes: 6184, TxBytes: 8}, BgMobile: bytestats.ByteCounts{RxBytes: 6184, TxBytes: 8},
+			FgAll: bytestats.ByteCounts{RxBytes: 64}, FgWiFi: bytestats.ByteCounts{RxBytes: 64},
+		}}})
+		synctest.Sleep(2 * time.Second)
+		for period, want := range map[string]uint64{"today": 112, "today&net=mobile": 48, "today&net=wifi": 64, "7d": 15472, "30d": 15472} {
+			if r := h.get(t, period); r.Summary.Total != want {
+				t.Errorf("按窗口和网络取增量 %s 得到 %d，期望 %d", period, r.Summary.Total, want)
+			}
+		}
+
+		raw = "UID stats:\n  Complete history:\n" + guardianTestBucket(10123, midnight.Unix()-600, 15360) + guardianTestBucket(10123, midnight.Unix(), 112)
+		h.frame(15504, 0, 32, true)
+		synctest.Sleep(2 * time.Second)
+		if day, week := h.get(t, "today"), h.get(t, "7d"); day.Summary.Total != 144 || week.Summary.Total != 15504 {
+			t.Fatalf("归档轮换后仍在扣减上轮计数，今日 %d，近 7 日 %d", day.Summary.Total, week.Summary.Total)
+		}
+	})
+}
+
+func TestGuardianUsageMissingMidnightFrame(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		bucketAge int64
+		bootAge   time.Duration
+		want      uint64
+	}{
+		{"yesterday", 600, time.Hour, 0},
+		{"spanning", 300, time.Hour, 100}, // 600 字节的可见桶中，60/360 属于今日。
+		{"reboot", 600, 30 * time.Second, 6144},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := newGuardianUsageFixture(t)
+				start := time.Now()
+				midnight := time.Date(2026, 12, 22, 0, 0, 0, 0, time.Local)
+				h.e.nowFn = func() time.Time { return midnight.Add(time.Since(start) + time.Minute) }
+				h.e.bootTimeNsFn = func() (int64, bool) { return int64(tc.bootAge + time.Since(start)), true }
+				raw := "UID stats:\n  Complete history:\n" + guardianTestBucket(10123, midnight.Unix()-tc.bucketAge, 600)
+				h.e.netstatsStreamFn = func(context.Context, bool) (io.ReadCloser, error) { return io.NopCloser(strings.NewReader(raw)), nil }
+				h.frame(6744, 0, 6144, true)
+				if r := h.get(t, "today"); !r.Available || !r.Limited || r.Summary.Total != tc.want {
+					t.Errorf("午夜边界未核实，今日 %d，期望 %d，受限 %v", r.Summary.Total, tc.want, r.Limited)
+				}
+				h.frame(6872, 0, 6272, true)
+				synctest.Sleep(2500 * time.Millisecond)
+				if day, week := h.get(t, "today"), h.get(t, "7d"); day.Summary.Total != tc.want+128 || !day.Limited || week.Summary.Total != 6872 {
+					t.Fatalf("边界缺失时的增量错误，今日 %d，近 7 日 %d", day.Summary.Total, week.Summary.Total)
+				}
+			})
+		})
+	}
+}
+
+func TestGuardianUsageMidnightRetainsBoundary(t *testing.T) {
+	for _, mode := range []string{"continuous", "lease_expired", "other_map_archived"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := newGuardianUsageFixture(t)
+				start := time.Now()
+				midnight := time.Date(2026, 12, 22, 0, 0, 0, 0, time.Local)
+				h.e.nowFn = func() time.Time { return midnight.Add(time.Since(start) - 2*time.Second) }
+				raw := "UID stats:\n  Complete history:\n" + guardianTestBucket(10123, midnight.Unix()-600, 9216)
+				h.e.netstatsStreamFn = func(context.Context, bool) (io.ReadCloser, error) {
+					return io.NopCloser(strings.NewReader(raw)), nil
+				}
+				frame := func(a, b uint64) {
+					h.frame(9216+b, 0, b, true)
+					h.b.mu.Lock()
+					defer h.b.mu.Unlock()
+					s := h.b.snap
+					s.StatsABytes, s.StatsBBytes, s.StatsABTotalBytes = a, b, a+b
+					other := bytestats.ByteCounts{RxBytes: a}
+					s.ByUID[10124] = bytestats.NetdUIDDetail{
+						Total: bytestats.ByteCounts{RxBytes: 512}, BgMobile: other, BgAll: other,
+					}
+				}
+				frame(512, 6144)
+				if day := h.get(t, "today"); day.Summary.Total != 15872 {
+					t.Fatal(day)
+				}
+				synctest.Sleep(2500 * time.Millisecond)
+				if day := h.get(t, "today"); day.Summary.Total != 0 || !day.Limited {
+					t.Fatal(day)
+				}
+				frame(512, 6272)
+				synctest.Sleep(2 * time.Second)
+				if day := h.get(t, "today"); day.Summary.Total != 128 {
+					t.Fatal(day)
+				}
+				switch mode {
+				case "lease_expired":
+					synctest.Sleep(11 * time.Second)
+				case "other_map_archived":
+					raw += guardianTestBucket(10124, midnight.Unix()-600, 512)
+					frame(0, 6272)
+					synctest.Sleep(2 * time.Second)
+				}
+				for p, want := range map[string]uint64{"today": 128, "today&net=mobile": 128, "7d": 16000} {
+					r := h.get(t, p)
+					if !r.Available || r.Summary.Total != want {
+						t.Errorf("无新流量 %s 得到 %d，期望 %d", p, r.Summary.Total, want)
+					}
+				}
+			})
+		})
+	}
+}

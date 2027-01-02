@@ -40,19 +40,32 @@ func isolationFlag(root map[string]any) (bool, bool) {
 // 未安装时使用老默认值。损坏或本次运行中丢失时禁止无感继承。
 func readRMACFile(dir string, known bool) (rmacPolicy, []byte, error) {
 	raw, err := filterConfigBytes(dir, rmacPolicyPath(dir), known)
-	def := defaultRMACPolicy()
 	if raw == nil && err == nil {
-		return def, nil, nil
+		return defaultRMACPolicy(), nil, nil
 	}
-	var p *rmacPolicy
+	var p rmacPolicy
 	if err == nil {
-		err = json.Unmarshal(raw, &p)
+		p, err = decodeRMACPolicy(raw)
 	}
-	if err != nil || p == nil || p.AutoInherit && p.AutoInheritScore != 0 && (p.AutoInheritScore < 65 || p.AutoInheritScore > 100) {
+	if err != nil {
+		def := defaultRMACPolicy()
 		def.AutoInherit = false
 		return def, nil, errors.New("随机 MAC 策略读取失败，已暂停自动继承")
 	}
-	return normalizeRMACPolicy(*p), raw, nil
+	return p, raw, nil
+}
+
+var rmacPolicyFields = []string{"auto_inherit", "auto_inherit_score", "client_isolation", "ephemeral_gc_minutes"}
+
+func decodeRMACPolicy(raw []byte) (rmacPolicy, error) {
+	var p *rmacPolicy
+	if json.Unmarshal(raw, &p) != nil || p == nil {
+		return rmacPolicy{}, errors.New("随机 MAC 策略无效")
+	}
+	if p.AutoInherit && p.AutoInheritScore != 0 && (p.AutoInheritScore < 65 || p.AutoInheritScore > 100) {
+		return rmacPolicy{}, errors.New("自动继承分值 auto_inherit_score 无效")
+	}
+	return normalizeRMACPolicy(*p), nil
 }
 
 func (s *server) readRMACLocked() (rmacPolicy, []byte, error) {
@@ -85,8 +98,8 @@ func encodeRMACPolicy(before []byte, p rmacPolicy) ([]byte, error) {
 			return nil, errors.New("随机 MAC 设置损坏")
 		}
 	}
-	for k, v := range map[string]any{"auto_inherit": p.AutoInherit, "auto_inherit_score": p.AutoInheritScore, "client_isolation": p.ClientIsolation, "ephemeral_gc_minutes": p.EphemeralGCMinutes} {
-		m[k], _ = json.Marshal(v)
+	if err := replacePolicyFields(m, rmacPolicyFields, p); err != nil {
+		return nil, errors.New("随机 MAC 策略编码失败")
 	}
 	b, err := json.MarshalIndent(m, "", "  ")
 	if len(b) >= v6BackupMaxSingleFile {

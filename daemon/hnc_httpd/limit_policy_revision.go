@@ -77,9 +77,11 @@ func (c *limitCtl) publishDefinitionLocked(mac string) {
 	}
 }
 
-func (c *limitCtl) policySavedLocked(mac string) {
+func (c *limitCtl) policySavedLocked(mac string) policyRevisions {
 	c.viewMu.Lock()
 	c.publishDefinitionLocked(mac)
+	saved := c.view[mac].revisions
 	c.viewMu.Unlock()
 	c.Poke()
+	return saved
 }

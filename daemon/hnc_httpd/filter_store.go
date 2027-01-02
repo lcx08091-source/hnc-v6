@@ -19,6 +19,7 @@ type filterSync struct {
 	Iface        string            `json:"iface,omitempty"`
 	ActiveApps   map[string]bool   `json:"active_apps,omitempty"`
 	TimeBindings map[string]string `json:"time_bindings,omitempty"` // 当日时长规则摘要 → 设备归属摘要
+	TimeHeld     bool              `json:"time_held,omitempty"`     // 本轮尚未核实，TimeBindings 仅保留此前已确认的限时
 	Target       string            `json:"target"`
 	Source       string            `json:"source"`
 	State        string            `json:"state"`

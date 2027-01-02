@@ -1,6 +1,6 @@
 # HNC hnc_httpd HTTP API 参考
 
-> v6.5.0-rc.3 的读数有效期、管理写入退避和核验接口见下表。计量边界和验证范围见 [RC3 说明](v6.5/08-rc3.md)。旧版见 [RC2 验收记录](v6.5/07-rc2-gate.md)。[早期 v6.5 验收](v6.5/04-v6.5-release-gate-report.md)使用不同的本地构建。
+> v6.5.0-rc.4 的读数有效期、管理写入退避和核验接口见下表。计量边界和验证范围见 [RC4 说明](v6.5/09-rc4.md)。旧版见 [RC3 说明](v6.5/08-rc3.md)和 [RC2 验收记录](v6.5/07-rc2-gate.md)。[早期 v6.5 验收](v6.5/04-v6.5-release-gate-report.md)使用不同的本地构建。
 >
 > v6.3.0-rc.4 的本机蜂窝、通知、USB 与热点性能接口见[本机功能](#本机功能-v630-rc4)。本机账单存储、校准和套餐的更新见第 18.2 节。
 >
@@ -12,7 +12,7 @@
 
 ---
 
-## v6.5.0-rc.3 接口变化与读数口径
+## v6.5.0-rc.4 接口变化与读数口径
 
 设备列表、实时设备与 Vector 同步的设备行可返回 `counter_gap="ipv6_without_ipv4"`。此时仅确认 IPv6 活动，缺少本轮设备计数的 IPv4 归属，不能把设备速率或用量当作实测零。它是在线行的展示标志，不能据此建账或改变设备绑定。旧端可忽略该字段。
 
@@ -320,6 +320,9 @@ RC3 对上述三个操作保留 120 秒 HTTP 写入时限。取得操作锁后�
 
 - 需鉴权。默认只返回实时摘要。传 `devices=1` 时同一响应还包含 `/api/devices` 的全部字段，包括设备、规则和应用管控可用性、清理版本与列表。
 - 也可传 `devices_if_changed=<上次 devices_sig>`。签名不同时附带完整名册，相同时仍更新实时摘要。与 `devices=1` 同时指定时始终附带名册。
+- `/api/live` 和 `/api/vector_sync` 的顶层字段 `core_instance` 标识本次 HTTP 服务进程，`generated_mono_ns` 是该进程启动至开始采集这帧数据的纳秒数。仅在 `core_instance` 相同时比较采样顺序。聚合响应会复用缓存，收到较早的帧时应保留更新的实时回读。切换进程后重新判断序号和采样时间。
+- `/api/live` 和 `/api/vector_sync` 的 `live` 中，`effective_down_kbps` 与 `effective_up_kbps` 只计入已核实的方向和接口，单位为 kbit/s。多热点下行按已核实端口的份额求和。0 或缺失均不能说明用户取消了配置，也不能据此推断客户端吞吐量。
+- `shaper_status` 可选。`verified` 表示执行回读通过，`partial` 表示仅部分覆盖，`applied` 表示已下发但尚未确认限速值，`withdrawn` 表示已临时撤销。展示时从同一帧读取 `winning_source`、`active_limiter_reason` 及速率。缺乏回执时不能拿上次的数值补齐。同名热点口或 IFB 的内核接口索引变化后，原端口回执不能确认新端口。同组其他已确认下行仍按各自份额返回。
 
 ```json
 {
@@ -334,8 +337,8 @@ RC3 对上述三个操作保留 120 秒 HTTP 写入时限。取得操作锁后�
   "rx_bps": 1048576,                   // number,在线设备下载速率之和,Byte/s
   "tx_bps": 65536,                     // number,在线设备上传速率之和,Byte/s
   "devices_sig": "3f0c…(40 位 hex)",   // string,设备关键字段的 SHA-1 指纹;变了才需要重拉 /api/devices
-  "backend_version": "v6.5.0-rc.3",    // string,实际运行版本
-  "backend_version_code": "6049303"    // string,实际运行版本码
+  "backend_version": "v6.5.0-rc.4",    // string,实际运行版本
+  "backend_version_code": "6049304"    // string,实际运行版本码
 }
 ```
 
@@ -385,6 +388,7 @@ RC3 对上述三个操作保留 120 秒 HTTP 写入时限。取得操作锁后�
 - `mac` 可选。合法 MAC 统一为小写，按别名合并。省略取所有设备合计。
 - `source` 实际只有 `legacy`。为兼容旧客户端，空值、`shadow` 和 `dpi` 也返回 `source="legacy"`。非法范围、地址或来源返回 HTTP 400。
 - 顶层还有 `range`、`mac`、`source`、`buckets`。每个时间桶包含 `label`、`rx`、`tx` 和 `sampled`。今天固定 24 个小时标签 `00:00` 至 `23:00`，其余用 `MM-DD`。重复小时合并，缺失的小时不造样本。`sampled=false` 表示没有可计算的区间，数值占位不能解读成实测零流量。
+- 合并模拟采样的窗口和时间桶返回 `sim_included=true`。其中 `sim_rx` 和 `sim_tx` 是已包含在 `rx` 和 `tx` 中的模拟字节数。仅含模拟采样时另有 `sim=true`。没有模拟采样时省略这些字段。附加窗口分别标记。
 
 `./bin/stats_sample.sh` 从设备计数器采样，常规 300 秒一次，热点无客户端时降频至 900 秒。`data/stats_raw.jsonl` 保留约 48 小时，`data/stats_daily.jsonl` 保留约 90 天。先按采集时的 MAC 和时间戳排序差分，跨日使用最近基线，增量归入后一个样本所在时段，再合并别名。只有起点时无法断言零。重复同秒同值仅算一次，冲突会截断差分，回卷与可疑区间标明不完整。今天有实测区间时优先使用原始差分。原始文件与日表的读取上限分别为 32 和 16 MiB。
 
@@ -466,6 +470,10 @@ GET 响应包含 `ok`、`items`、`include_shared_ips`。缺失配置可返回�
 `app_id` 为 1 至 64 位字母、数字、下划线、点或连字符，也可为 `user:` 加 1 至 59 位相同字符。保存后 `status=pending_sync` 表示仍需守护进程同步。通知失败返回 `ok=false`、`status=partial`，可从 `steps.config` 与 `steps.watchdog` 判明保存和通知分别到哪一步。无变化的清除请求可立即完成。
 
 `/api/app_usage`、`/api/app_time`、`/api/dpi_unknown` 的 `days` 为 1 至 31。历史按本地自然日读取，使用与 `/api/dpi_history` 一致的 `history_status` 和 `history_reason` 分类，损坏或同小时重复计量的日表报告 `invalid_day`。时长用量另查 `usage_available`，控制状态另查 `app_controls_available` 与 `app_controls_sync_pending`，不要把采样缺失解读为限制已解除。
+
+若关停前日表未能写入，且仍能读到失败标记，`history_last_commit` 按 `YYYYMMDD` 列出故障前日文件的修改时间，单位为 Unix 秒。值为 0 表示没有可核实的旧提交。仍有样本时返回 `partial`，没有可用样本时返回 `unavailable`。没有更早的读取错误时，原因为 `writer_failed`。读取和写入同时出错时，`history_reason` 可为 `read_failed`，仍应根据 `history_last_commit` 提示写入缺口。同一天的多种错误只计一天。此后写入新样本无法证明缺失区间已补齐。
+
+应用限时条目的 `usage_available=false` 表示当日时长无法完整核实。如同时有 `usage_lower_bound=true`，`used_sec`、`used_min` 仅表示至少已用的时间。没有可靠下界时应显示待核实。设备别名按当前归属处理。连接更替的证据只影响时长时，相关设备的 `/api/app_time` 报告缺口，`/api/app_usage` 的已确认字节及其他设备不受影响。单台设备的时间歧义不能单独判定整个防火墙尚未同步。
 
 **DPI 自评与样本清理**
 
@@ -581,18 +589,20 @@ GET 响应包含 `ok`、`items`、`include_shared_ips`。缺失配置可返回�
 | `alert_mark_known` | `mac`(`aa:bb…`/`aa-bb…`,大小写均可;由 alert 包校验,非法 → `500 write failed / invalid mac`) | 写入 `data/known_devices.json`,此后不再对该 MAC 报 unknown_device。detail `"marked <mac> as known"` |
 | `alert_dismiss_all` | — | 把最近 1000 条全部标记已读。detail `"dismissed N alerts"` / `"nothing to dismiss"` |
 | `alert_clear` | 省略 `kind` 或填 `all`，也可填 `leakguard` | 清空全部或仅清理隐私明文告警，并同步删除相应已读标记。日志与已读文件都准备完毕后才开始替换，日志最后提交。中断后按日志提交状态恢复。若仍无法收尾，返回 HTTP 500、`ok=false`、`status=partial`。面板在清空成功和失败后都会回读。 |
-| `alert_config_set` | `section` + `enabled`(`"true"`/`"false"`,必填)+ 各 section 参数 | 读改写 `data/alerts_config.json`(tmp+rename;原文件损坏时当作空对象覆盖)。dpid 下一 tick 生效 |
+| `alert_config_set` | 必填 `section` 与 `enabled`（`"true"` 或 `"false"`），其余参数见下表 | 原子更新 `data/alerts_config.json`。原配置不可读或格式异常时保留原文件，返回 `ok=false`。检测器在下次检查时读取新配置。 |
+
+启用 `monthly_quota` 或 `master` 后，若已有的月度计量起点未能落盘，`alert_config_set` 返回 HTTP 200、`ok=true`、`status=partial`、`steps.config=applied`、`steps.quota_baseline=pending`。下轮检查会重试，界面应提示仍有待完成的写入。
 
 `alert_config_set` 各 section:
 
 | section | 额外参数 | 写入内容 |
 |---|---|---|
-| `master` | — | 顶层 `enabled`;若文件里没有 `monthly_quota` 会顺手补一个 `{enabled:false, limit_bytes:1073741824, warn_at_pct:80}` 哨兵 |
-| `monthly_quota` | `limit_gb`:浮点 (0, 10240],**GiB**(×1073741824 存 `limit_bytes`);`warn_pct`:整数 1–99,缺省/非数字 = 80 | `{enabled, limit_bytes, warn_at_pct}` |
+| `master` | — | 更新顶层 `enabled`，保留月度配额设置。 |
+| `monthly_quota` | 单独切换开关会保留原额度与百分比。启用时必须已有额度或同时设置 `limit_gb`（0.01 至 10240 GiB）。设置额度时，`warn_pct` 取整数 1 至 99，缺省为 80，非法值拒绝保存。 | `{enabled, limit_bytes, warn_at_pct}` |
 | `anomaly_traffic` | 仅切换开关时保留原阈值。设置阈值时 `ratio` 取 (0, 1000]，`min_mb` 为非负整数，缺省 52 MiB，非法值拒绝保存 | `{enabled, ratio_threshold, min_bytes}` |
 | `unknown_device` | `quiet_start`/`quiet_end`:0–23(缺省 23/7);`min_interval_sec`:>0(缺省 1800) | `{enabled, quiet_hour_start, quiet_hour_end, min_interval_sec}` |
 
-成功 detail:`"<section> → <enabled> · dpid 下一 tick 生效"`。未知 section → `400 bad params / unknown section: …`。
+请按 `ok`、`status` 和 `steps` 判断保存结果。`detail` 用于说明。未知分区返回 HTTP 400 和 `error=bad params`。
 
 ### 6.4 隐私安检的记录与推送
 
@@ -674,7 +684,7 @@ Query:
 |---|---|---|---|
 | `whitelist_set` | `enabled`=`true`\|`false` | `json_set.sh top whitelist_mode <v>` | 见 §2.3 |
 | `auth_required_set` | `enabled`=`true`\|`false` | `json_set.sh top auth_required <v>` | **仅本机 loopback**;远程调用 → `500 {"ok":false,"error":"forbidden","detail":"this action is loopback-only (use the on-device KSU WebUI)"}` |
-| `global_shaper_set` | `enabled`(宽松布尔,同 `rule_sqm`);开启时 `rate_down`/`rate_up`(`"0"` 或 `<n>kbit`/`<n>mbit`,≥64kbit,至少一个非 0) | 关:`device_detect.sh iface` → 有接口则 `tc_manager.sh global_shaper <iface> off 0 0` → `json_set.sh top global_shaper_enabled false`。开:`tc_htb=false` → `unsupported`;无热点接口 → `no hotspot iface`;`tc_manager.sh global_shaper <iface> on <down> <up>` → 依次写 `global_shaper_down`、`global_shaper_up`、`global_shaper_enabled=true`(任一失败回写 enabled=false) | detail `"global shaper on down=… up=…"` / `"global shaper off"` |
+| `global_shaper_set` | `enabled` 同 `rule_sqm`。开启时 `rate_down`、`rate_up` 可填 `"0"`、`<n>kbit` 或 `<n>mbit`，至少一项非零，每个非零值均须达到 64 kbit/s。 | 按静态基准、自动调速和温控约束执行。开启时缺少热点接口或已知不支持 HTB 会失败。关闭时无可用接口则保存设置并返回 `pending_sync`，待热点开启后同步。 | `status=verified` 表示回读通过，`applied` 表示已下发但回读未完成。结合 `steps.down`、`steps.up` 查看各方向结果。实时已核实速率见 §3.2。 |
 | `flywheel_exclude_set` | 见 §5.4 | | |
 | `clsact_mode_set` | `mode`=`auto`\|`on`\|`off` | 见 §11.3 | v5.18 |
 | `alert_config_set` | 见 §6.3 | | |
@@ -907,9 +917,12 @@ CLI 撤销队列未能确认时，其他远程会话也可能暂收 503。不会
 
 ### 11.7 GET / POST `/api/backup` — 配置保险箱
 
+- 在线恢复告警或设备策略配置时，若本机有尚未落盘的计量起点，将其随配置一并提交。无法保存起点时本次事务不提交。`limit_ctl_state.json` 是本机账本，禁止随备份迁移，回执的导入文件清单也不会列出它。
+
 - GET 返回受管配置的 JSON 快照。清单含 `files`、`file_count`、`file_sha256` 和 `sha256`。使用 `?download=1` 时，同一响应还在 `X-HNC-Backup-Count` 和 `X-HNC-Backup-SHA256` 中返回这份快照的文件数和摘要。清单摘要按文件名排序计算，覆盖文件名和各自规范化后的 JSON 内容。
 - 导出先检查最终文件的内容和包内的队列冲突。配置无效时，GET 返回 HTTP 500 和错误信息，不附带下载文件。恢复仍会针对目标设备上的现有设置和热点状态重新检查。
 - POST 恢复仅限本机，也可使用 `/api/restore`。发送原始快照正文并带上 JSON 类型及 CSRF 请求头。客户端可另行解析预览，但必须保留数字的原始拼法，例如 `8.50`。摘要不匹配时返回 400，保留原配置。
+- 如果备份中的 `mac_aliases.json` 与本机设备合并归档或用量移交账本冲突，恢复在覆盖配置前返回 HTTP 409。已拆分的绑定需要使用拆分后的备份。别名本身无法还原旧用量和策略。导出和恢复也会按运行时规则校验 `dns_takeover.json` 与 `rmac_policy.json`。
 - 普通配置和清单共用 4 MiB 预算，普通单文件默认限 512 KiB。应用限速文件限 1 MiB，WebUI 名单限 16 KiB，智能护航与后台更新限幅文件各限 128 KiB。`startup_fp.json` 和 `dpi_fp_prototypes.json` 各自另有 4 MiB，整包最多 12 MiB、64 个文件。恢复先检查实际落盘大小。学习模型按紧凑 JSON 保存，其他文件在缩进后超限时保留紧凑格式。
 
 ### 11.8 GET `/api/health_check` — 配置体检与修复
@@ -923,7 +936,7 @@ CLI 撤销队列未能确认时，其他远程会话也可能暂收 503。不会
 ### 12.1 GET `/api/health` — 探活(公开)
 
 ```json
-{ "status": "ok", "version": "v6.5.0-rc.3", "version_code": "6049303", "watchdog_passive": false, "rollback": null }
+{ "status": "ok", "version": "v6.5.0-rc.4", "version_code": "6049304", "watchdog_passive": false, "rollback": null }
 ```
 
 - 公开;本机即使没有 secret 也可访问(watchdog 靠它判活)。`watchdog_passive` = `run/watchdog_passive.marker` 存在(watchdog 连续自检失败进入被动模式)。
@@ -1980,6 +1993,8 @@ GET `/api/sim`(仅 GET,其他方法 405):
 
 录入校准时，如采样器已启动，两卡共用一次接口读取。后台采样繁忙时可返回 `usage_busy`，计数读取或保存失败时可返回 `usage_unavailable`。这两种情况都不会更新套餐配置。保存后重新读取 `config` 和 `by_sim`。以 `cycle_used` 和 `plan_bytes` 的字节数判定预警或超额，`used_pct` 仅供显示。
 
+校准时新补读的蜂窝流量先计入 `totals.cellular`。未核实卡槽的部分计入 `unattributed_cell_bytes` 或对应账期的 `unattributed_cycle_bytes`。后台采样确认归属后，单卡的 `raw_cycle_used` 包含这笔补采，但不会将录入前的流量再次加到校准值上。只修改套餐上限时，省略未编辑的校准字段。
+
 录入后只累加分界之后的流量。若系统统计桶横跨校准时刻，按重叠时长估算该桶的占比。换卡或退订后无法唯一归属的用量保留为 `unattributed_cycle_bytes`。旧校准缺少录入日分界数据时继续使用原有基准。
 
 ### 18.3 设备流量配额 / 分时段限速:`quota_set` `quota_clear` `schedule_set` `schedule_clear` + `/api/devices` 字段
@@ -1998,6 +2013,8 @@ GET `/api/sim`(仅 GET,其他方法 405):
 | `schedule_clear` | `mac` | 同 `quota_clear` |
 
 编辑时分别保存设备行的 `quota_revision` 与 `schedule_revision`。新增、更新和清除都把对应的值原样传入 `params.revision`。没有配置时版本为 `none`。旧客户端可以省略该参数。提交过期版本返回 HTTP 409 和 `error=conflict`，需要重读后重新编辑。
+
+设备配额写入成功后，动作响应的 `quota_revision` 对应该次写入。继续编辑同一设备时，使用这份回执作为下一次提交的版本。其他窗口又做过修改时，服务端仍会拒绝旧版本。
 
 保存配置后如果 `effective.policy_pending=true`，控制器仍需同步。要确认当前控制状态，应检查最新的 `effective`、对应方向的队列或防火墙回读，并在客户端分别测量实际效果。
 
@@ -2042,6 +2059,8 @@ GET `/api/sim`(仅 GET,其他方法 405):
 由现有 conn_blocks 机制(IP 层 + DNS 层)落地,过 0 点自动解封。
 
 首次展开达限目标时，服务先尝试提交对应的日表。回执按本地日期、单条时长规则和该设备的合并归属校验。写盘失败后会重试。若服务重载时日表缺失、损坏或仍低于已确认的上限，`usage_available=false`、`app_controls_sync_pending=true`，仅沿用同日仍匹配的已确认时长目标。主动调整上限、删除或拆分设备后重新判断，旧凭据不会延至次日。
+
+应用识别纠正或撤销后，已展开的地址、域名或策略来源可能变化。服务按当前接口、策略来源和实际目标核对回执。尚未匹配时，设备和时长页面显示 `app_controls_sync_pending=true`，不使用旧回执确认新目标已执行。
 
 | action | params | 说明 |
 |---|---|---|

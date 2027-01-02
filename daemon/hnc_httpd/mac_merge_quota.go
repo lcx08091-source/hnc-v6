@@ -141,6 +141,7 @@ func (g quotaCredit) combined(own, history quotaAmount) quotaAmount {
 // 不能把旧组里同一笔 DPI 同时算进新目标和旧组的已确认下限。
 type quotaOwnership struct {
 	legacy      map[string]string
+	sources     map[string]string
 	handoffs    map[string]usageHandoff
 	owners      map[string]string
 	capture     map[string]historyPrefix
@@ -171,6 +172,9 @@ func (st *ctlStateFile) ownership(aliases map[string]string, failed bool) quotaO
 				q.legacy[old] = mac
 			}
 		}
+	}
+	if !failed {
+		q.sources = historySources(q.legacy)
 	}
 	return q
 }
@@ -223,7 +227,7 @@ func (q quotaOwnership) credits(h policyHistory, ds time.Time, key usageMonthKey
 			u := part.Usage
 			u.repriceMonth(key, 0)
 			u.rollover(day, key.label, ds, key.start)
-			u.mergePeriodHistory(*b, mac, ds, key.start)
+			u.mergePeriodHistory(*b, mac, q.sources, ds, key.start)
 			_, seenDay := b.day[mac]
 			_, seenMonth := b.month[mac]
 			g.dayMissing = g.dayMissing || u.dayFloorOutside(ds.Unix()) || u.dayCounterOutside(ds.Unix()) && !seenDay || u.DayGap != ""

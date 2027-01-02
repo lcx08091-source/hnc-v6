@@ -486,3 +486,311 @@ func TestRulepackImportedParentCollision(t *testing.T) {
 		})
 	}
 }
+
+func TestRulepackCorrectedDomainOwners(t *testing.T) {
+	from, to := correctionServer(t), correctionServer(t)
+	rpWrite(t, userRulesPath(from.hncDir), `{"rules":[
+		{"id":"gallery","app":"相册","category":"video","suffixes":["aaa.example","img.aaa.example","keep.example"],
+		 "matchers":[{"type":"exact_domain","value":"api.aaa.example"},{"type":"exact_domain","value":"exact.example"}]},
+		{"id":"reader","app":"阅读","category":"video","suffixes":["zzz.example"]}
+	]}`)
+	correctForTest(t, from, map[string]string{"app_id": "reader", "name": "aaa.example", "kinds": "domain"})
+	p := transferCorrections(t, from, to, false)
+	if got := rulepackSummary(from.hncDir, time.Now())["exportable"]; got != p.Counts {
+		t.Errorf("摘要与实际可转发范围不符 %+v %+v", got, p.Counts)
+	}
+	owners := loadAppCatalog(to.hncDir).domains
+	for host, want := range map[string]string{"aaa.example": "imp_reader", "img.aaa.example": "imp_reader", "api.aaa.example": "imp_reader",
+		"zzz.example": "imp_reader", "keep.example": "imp_gallery", "exact.example": "imp_gallery", "other.exact.example": ""} {
+		if got, _ := owners.owner(host); got != want {
+			t.Errorf("接收端 %s 归属 %q，期待 %q", host, got, want)
+		}
+	}
+}
+
+func TestRulepackConflictingCorrections(t *testing.T) {
+	s := correctionServer(t)
+	rpWrite(t, dpiUserRulesPath(s.hncDir), `{"schema":1,"rules":[
+		{"kind":"domain","value":"dup.example","app_id":"reader"},
+		{"kind":"domain","value":"dup.example","app_id":"gallery"}
+	]}`)
+	if r := actionDPIRulepackExport(s, nil); r.OK || !strings.Contains(r.Error, "dup.example") {
+		t.Errorf("同一后缀有两条互斥纠正，导出应说明冲突域名 %+v", r)
+	}
+}
+
+func TestRulepackRelayCorrectionIdentity(t *testing.T) {
+	for _, id := range []string{"reader", strings.Repeat("r", 64)} {
+		t.Run(id, func(t *testing.T) {
+			a, b, c := correctionServer(t), correctionServer(t), correctionServer(t)
+			rpWrite(t, userRulesPath(a.hncDir), fmt.Sprintf(`{"rules":[
+				{"id":%q,"app":"阅读","category":"video","suffixes":["books.example"]},
+				{"id":"imp_reader","app":"阅读","category":"video","suffixes":["other.example"]}
+			]}`, id))
+			transferCorrections(t, a, b, false)
+			bookID, _ := loadAppCatalog(b.hncDir).domains.owner("books.example")
+			correctForTest(t, b, map[string]string{"app_id": bookID, "name": "stories.example", "ja4": rpJA4User, "kinds": "domain,ja4"})
+			transferCorrections(t, b, c, true)
+			owners := loadAppCatalog(c.hncDir).domains
+			books, _ := owners.owner("books.example")
+			stories, _ := owners.owner("stories.example")
+			other, _ := owners.owner("other.example")
+			fp, _ := fpPredict(c.hncDir, rpJA4User, "h2", 443, "", time.Now())
+			if books == "" || books != stories || books != fp || other == "" || other == books {
+				t.Fatalf("同一来源应共用 ID，独立同名应用应保留 books=%q stories=%q fingerprint=%q other=%q", books, stories, fp, other)
+			}
+		})
+	}
+}
+
+func TestRulepackLearningSourceErrors(t *testing.T) {
+	for _, name := range []string{"fp_learned.json", "startup_fp.json"} {
+		t.Run(name, func(t *testing.T) {
+			s := correctionServer(t)
+			path := filepath.Join(s.hncDir, "data", name)
+			const broken = `{"schema":1,`
+			rpWrite(t, path, broken)
+			sum := rulepackSummary(s.hncDir, time.Now())
+			r := actionDPIRulepackExport(s, nil)
+			if !strings.Contains(sum["source_error"].(string), name) || r.OK || !strings.Contains(r.Error, name) {
+				t.Errorf("损坏来源未报告给摘要或导出 %+v %+v", sum, r)
+			}
+			if files, err := os.ReadDir(filepath.Join(s.hncDir, "exports")); err != nil || len(files) != 0 || string(packRead(t, path)) != broken {
+				t.Errorf("写出了不完整规则包或覆盖了原件 %v %v", files, err)
+			}
+			rpWrite(t, path, `{"schema":1,"entries":[],"apps":[]}`)
+			if r := actionDPIRulepackExport(s, nil); !r.OK {
+				t.Errorf("修复后的空集合与缺失来源应允许导出 %+v", r)
+			}
+		})
+	}
+}
+
+func TestRulepackIndependentRelay(t *testing.T) {
+	for _, name := range []string{"Gallery", "Reader"} {
+		t.Run(name, func(t *testing.T) {
+			a, b, c := correctionServer(t), correctionServer(t), correctionServer(t)
+			const first, second = "cloud-backup.test", "cloud--backup.test"
+			confirm := func(s *server, host, app string) string {
+				t.Helper()
+				if r := actionDiscoverConfirm(s, map[string]string{"id": "group", "suffixes": host, "name": app, "category": "video"}); !r.OK {
+					t.Fatal(r)
+				}
+				id, _ := loadAppCatalog(s.hncDir).domains.owner(host)
+				starts := startupFor(s.hncDir)
+				starts.mu.Lock()
+				defer starts.mu.Unlock()
+				starts.loaded = true
+				starts.table = newStartupTable()
+				for range 4 {
+					starts.table.addStart(id, app, []string{"open." + host, "read." + host}, time.Now().Unix(), false)
+				}
+				return id
+			}
+			id := confirm(a, first, "Reader")
+			if id == "" || confirm(b, second, name) != id {
+				t.Fatal("两个来源应独立生成相同的短 ID")
+			}
+			correctForTest(t, a, map[string]string{"app_id": id, "ja4": rpJA4Good, "kinds": "ja4"})
+			correctForTest(t, b, map[string]string{"app_id": id, "name": "pictures.example", "ja4": rpJA4Gen, "kinds": "domain,ja4"})
+			prior := correctionServer(t)
+			transferCorrections(t, b, prior, false)
+			priorGallery, _ := loadAppCatalog(prior.hncDir).domains.owner(second)
+			transferCorrections(t, a, b, false)
+			reader, _ := loadAppCatalog(b.hncDir).domains.owner(first)
+			correctForTest(t, b, map[string]string{"app_id": reader, "name": "books.example", "ja4": rpJA4User, "kinds": "domain,ja4"})
+			p := transferCorrections(t, b, c, true)
+			check := func(s *server) {
+				t.Helper()
+				cat := loadAppCatalog(s.hncDir)
+				book, _ := cat.domains.owner(first)
+				gallery, _ := cat.domains.owner(second)
+				if book == "" || gallery == "" || book == gallery || cat.apps[book] == nil || cat.apps[gallery] == nil ||
+					cat.apps[book].Name != "Reader" || cat.apps[gallery].Name != name {
+					t.Fatalf("独立首域的归属错误 %s=%s %s=%s %+v", first, book, second, gallery, p.DomainRules)
+				}
+				for host, want := range map[string]string{"books.example": book, "pictures.example": gallery} {
+					if got, _ := cat.domains.owner(host); got != want {
+						t.Errorf("%s 应归 %s，得到 %s", host, want, got)
+					}
+				}
+				starts := rpReadImportedStartup(s.hncDir)
+				if len(starts) != 2 {
+					t.Fatalf("独立启动记录丢失 %+v", starts)
+				}
+				for _, start := range starts {
+					host := first
+					if start.AppID == gallery {
+						host = second
+					}
+					if start.AppID != gallery && start.AppID != book || len(start.Tokens) == 0 || !strings.HasSuffix(start.Tokens[0].T, "."+host) {
+						t.Errorf("启动记录未跟随对应应用 %+v", start)
+					}
+				}
+				for key, want := range map[string]string{rpJA4Good: book, rpJA4User: book, rpJA4Gen: gallery} {
+					if got, _ := fpPredict(s.hncDir, key, "h2", 443, "", time.Now()); got != want {
+						t.Errorf("指纹 %s 应归 %s，得到 %s", key, want, got)
+					}
+				}
+			}
+			check(c)
+			put := func(s *server, pack rulepack) {
+				t.Helper()
+				if code, r := packPost(t, s.hncDir, pack); code != 200 || !r.OK {
+					t.Fatalf("接收转发失败 HTTP=%d %+v", code, r)
+				}
+				check(s)
+			}
+			put(prior, p)
+			if got, _ := loadAppCatalog(prior.hncDir).domains.owner(second); got != priorGallery {
+				t.Fatalf("本机旧引用变化 %s -> %s", priorGallery, got)
+			}
+			unchanged := func(pack rulepack) {
+				t.Helper()
+				before := map[string][]byte{}
+				for _, path := range packPaths(c.hncDir) {
+					before[path] = packRead(t, path)
+				}
+				code, r := packPost(t, c.hncDir, pack)
+				if code != 200 || !r.OK || r.Added != (rulepackCounts{}) || r.Merged != (rulepackCounts{}) || len(r.Skipped) > 0 {
+					t.Fatalf("重复或循环转发改变了分包 %+v", r)
+				}
+				for path, raw := range before {
+					if !bytes.Equal(raw, packRead(t, path)) {
+						t.Errorf("重复或循环转发改写了 %s", path)
+					}
+				}
+				check(c)
+			}
+			unchanged(buildRulepack(b.hncDir, "重导", true, "", time.Now()))
+			d := correctionServer(t)
+			transferCorrections(t, c, d, true)
+			check(d)
+			unchanged(buildRulepack(d.hncDir, "回传", true, "", time.Now()))
+			unchanged(buildRulepack(prior.hncDir, "已有旧包", true, "", time.Now()))
+			put(a, buildRulepack(c.hncDir, "回到来源", true, "", time.Now()))
+			put(b, buildRulepack(a.hncDir, "再次中继", true, "", time.Now()))
+			unchanged(buildRulepack(b.hncDir, "循环", true, "", time.Now()))
+		})
+	}
+}
+
+func TestRulepackRelaySelection(t *testing.T) {
+	for _, firstFull := range []bool{false, true} {
+		t.Run(fmt.Sprint(firstFull), func(t *testing.T) {
+			a, b, c := correctionServer(t), correctionServer(t), correctionServer(t)
+			rpWrite(t, userRulesPath(a.hncDir), `{"rules":[{"id":"reader","app":"阅读","category":"video","suffixes":["books.example"]}]}`)
+			transferCorrections(t, a, b, false)
+			correctForTest(t, b, map[string]string{"app_id": "imp_reader", "name": "stories.example", "ja4": rpJA4User, "kinds": "domain,ja4"})
+			first := transferCorrections(t, b, c, firstFull)
+			second := buildRulepack(b.hncDir, "", !firstFull, "", time.Now())
+			local := first
+			if firstFull {
+				local = second
+			}
+			if len(local.DomainRules) != 1 || !slices.Equal(local.DomainRules[0].Suffixes, []string{"stories.example"}) {
+				t.Fatalf("默认导出应只含本机纠正 %+v", local.DomainRules)
+			}
+			if code, r := packPost(t, c.hncDir, second); code != 200 || !r.OK || len(r.Skipped) > 0 || r.Merged.Fingerprints != 0 {
+				t.Errorf("切换分享范围不应触发冲突或指纹改挂 HTTP=%d %+v", code, r)
+			}
+			cat := loadAppCatalog(c.hncDir)
+			books, _ := cat.domains.owner("books.example")
+			stories, _ := cat.domains.owner("stories.example")
+			fp, _ := fpPredict(c.hncDir, rpJA4User, "h2", 443, "", time.Now())
+			if books == "" || books != stories || books != fp {
+				t.Errorf("两次分享拆分了同一应用 books=%s stories=%s 指纹=%s", books, stories, fp)
+			}
+		})
+	}
+}
+
+func TestRulepackPriorDomainConflict(t *testing.T) {
+	from, to := correctionServer(t), correctionServer(t)
+	rpWrite(t, userRulesPath(from.hncDir), `{"rules":[
+		{"id":"gallery","app":"相册","category":"video","suffixes":["aaa.example"],"matchers":[{"type":"exact_domain","value":"img.bbb.example"}]},
+		{"id":"reader","app":"阅读","category":"video","suffixes":["zzz.example"]}
+	]}`)
+	transferCorrections(t, from, to, false)
+	before := packRead(t, packPaths(to.hncDir)[0])
+	for _, host := range []string{"aaa.example", "bbb.example"} {
+		correctForTest(t, from, map[string]string{"app_id": "reader", "name": host, "kinds": "domain"})
+	}
+	relay := correctionServer(t)
+	direct := transferCorrections(t, from, relay, false)
+	for _, p := range []rulepack{direct, buildRulepack(relay.hncDir, "", true, "", time.Now())} {
+		code, r := packPost(t, to.hncDir, p)
+		if code != 200 || !r.OK || r.Skipped["conflict"] != 2 || len(r.Conflicts) != 2 || r.Merged.Suffixes != 0 {
+			t.Errorf("已有其他应用的后缀和精确子域，导入应提示冲突 HTTP=%d %+v", code, r)
+		}
+		if !bytes.Equal(before, packRead(t, packPaths(to.hncDir)[0])) {
+			t.Error("冲突不应改写已有域名归属")
+		}
+	}
+}
+
+func TestRulepackReturnNumberedCorrection(t *testing.T) {
+	a, b := correctionServer(t), correctionServer(t)
+	for _, host := range []string{"cloud-backup.test", "cloud--backup.test"} {
+		if r := actionDiscoverConfirm(a, map[string]string{"id": "group", "name": host, "suffixes": host, "category": "video"}); !r.OK {
+			t.Fatal(r)
+		}
+	}
+	transferCorrections(t, a, b, false)
+	id, _ := loadAppCatalog(b.hncDir).domains.owner("cloud--backup.test")
+	correctForTest(t, b, map[string]string{"app_id": id, "name": "stories.example", "kinds": "domain,ja4", "ja4": rpJA4User})
+	code, r := packPost(t, a.hncDir, buildRulepack(b.hncDir, "", true, "", time.Now()))
+	owners := loadAppCatalog(a.hncDir).domains
+	first, _ := owners.owner("cloud-backup.test")
+	second, _ := owners.owner("cloud--backup.test")
+	stories, _ := owners.owner("stories.example")
+	fp, _ := fpPredict(a.hncDir, rpJA4User, "h2", 443, "", time.Now())
+	if code != 200 || !r.OK || len(r.Conflicts) > 0 || first == second || second == "" || stories != second || fp != second {
+		t.Errorf("回传纠正未回到原首域 HTTP=%d %+v 首项=%s 次项=%s 纠正=%s 指纹=%s", code, r, first, second, stories, fp)
+	}
+}
+
+func TestRulepackNumberedRelayWithPrior(t *testing.T) {
+	a, b, c := correctionServer(t), correctionServer(t), correctionServer(t)
+	hosts := []string{"cloud-backup.test", "cloud--backup.test", "cloud---backup.test", "cloud----backup.test"}
+	for i, host := range hosts {
+		s := a
+		if i >= 2 {
+			s = b
+		}
+		if r := actionDiscoverConfirm(s, map[string]string{"id": "group", "name": host, "suffixes": host, "category": "video"}); !r.OK {
+			t.Fatal(r)
+		}
+	}
+	transferCorrections(t, b, c, false)
+	transferCorrections(t, a, b, false)
+	p := buildRulepack(b.hncDir, "", true, "", time.Now())
+	for range 2 {
+		if code, r := packPost(t, c.hncDir, p); code != 200 || !r.OK || len(r.Skipped) != 0 {
+			t.Fatalf("含序号的来源转发失败 HTTP=%d %+v", code, r)
+		}
+		cat := loadAppCatalog(c.hncDir)
+		for _, host := range hosts {
+			id, _ := cat.domains.owner(host)
+			if app := cat.apps[id]; app == nil || app.Name != host {
+				t.Errorf("%s 的原始应用被其他来源合并 %+v", host, app)
+			}
+		}
+	}
+}
+
+func TestRulepackPriorParentDuplicate(t *testing.T) {
+	s := correctionServer(t)
+	p := rpBase()
+	p.DomainRules = []rulepackDomain{
+		{ID: "book", App: "阅读", Category: "video", Suffixes: []string{"books.test"}},
+		{ID: "video", App: "视频", Category: "video", Suffixes: []string{"media.books.test"}},
+	}
+	if code, r := packPost(t, s.hncDir, p); code != 200 || r.Added.Suffixes != 2 {
+		t.Fatal(code, r)
+	}
+	p.DomainRules = p.DomainRules[:1]
+	if code, r := packPost(t, s.hncDir, p); code != 200 || r.Unchanged.Suffixes != 1 || len(r.Skipped) != 0 {
+		t.Fatalf("父域未变化，独立子域不应阻止重复导入 HTTP=%d %+v", code, r)
+	}
+}

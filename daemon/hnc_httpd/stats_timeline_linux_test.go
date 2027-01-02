@@ -224,6 +224,57 @@ func TestStatsTimelineSimulation(t *testing.T) {
 	})
 }
 
+func TestStatsTimelinePreviewSource(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		synctest.Sleep(time.Until(time.Date(2026, 10, 6, 0, 1, 0, 0, time.Local)))
+		s := timelineSim(t)
+		now := time.Now().Unix()
+		writeFileT(t, filepath.Join(s.hncDir, "data", "stats_raw.jsonl"), rawStats620(now-1, 0, 0)+"\n"+rawStats620(now, 23, 7))
+		const endpoint = "/api/stats?include=week,month"
+		// 首分钟只有这一台模拟设备，速率 1000 B/s，零点回填系数 0.35。
+		const preview = 21000.0
+		for _, mac := range []string{"", "02:5e:00:00:00:01", statsMAC620} {
+			body := panelRead(t, s.apiStats, endpoint+"&mac="+mac, 200)
+			windows := body["included"].(map[string]any)
+			delete(body, "included")
+			windows["today"] = body
+			for span, data := range windows {
+				window := data.(map[string]any)
+				buckets := window["buckets"].([]any)
+				i := len(buckets) - 1
+				if span == "today" {
+					i = 0
+				}
+				for j, row := range buckets {
+					b := row.(map[string]any)
+					if j == i {
+						continue
+					}
+					if b["sim_included"] != nil || b["sim"] != nil || b["sim_rx"] != nil || b["sim_tx"] != nil {
+						t.Errorf("%s 无模拟采样却标记了来源 %v", span, b)
+					}
+				}
+				b := buckets[i].(map[string]any)
+				if mac == statsMAC620 {
+					if b["rx"] != 23.0 || b["tx"] != 7.0 || b["sim_included"] != nil || window["sim_included"] != nil {
+						t.Errorf("%s 真实设备被计入模拟量 %v", span, b)
+					}
+					continue
+				}
+				pure := mac != ""
+				for _, row := range []map[string]any{window, b} {
+					if row["sim_included"] != true || (row["sim"] == true) != pure || row["sim_rx"] != preview || row["sim_tx"] != 0.0 {
+						t.Errorf("%s mac=%s 模拟来源不符 sim=%v included=%v rx=%v tx=%v", span, mac, row["sim"], row["sim_included"], row["sim_rx"], row["sim_tx"])
+					}
+				}
+				if pure && (b["rx"] != preview || b["tx"] != 0.0) || !pure && (b["rx"] != preview+23 || b["tx"] != 7.0) {
+					t.Errorf("%s mac=%s 合计不符 %v", span, mac, b)
+				}
+			}
+		}
+	})
+}
+
 func TestStatsTimelineOverflow(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		synctest.Sleep(time.Until(time.Date(2026, 10, 6, 12, 30, 0, 0, time.Local)))

@@ -62,7 +62,8 @@ case "$*" in
         [ "${0##*/}" = ip6tables ] || exit 0
         op=$3; shift 4
         case "$op" in
-            -C) grep -Fxq -- "$*" "$rules" ;;
+            -C) if [ "$1" = -d ] && [ -f "$HNC_DIR/check-busy" ]; then exit 4; fi
+                grep -Fxq -- "$*" "$rules" ;;
             -A) [ ! -e "$HNC_DIR/reject" ] || exit 4
                 echo "$*" >> "$rules" ;;
             -D) [ ! -e "$HNC_DIR/keep-old" ] && grep -Fxq -- "$*" "$rules" || exit 1
@@ -255,5 +256,68 @@ for mode in transfer unowned legacy no-neighbors bad-map; do
     esac
     if [ "$result" = 0 ] && ! grep -q '^tc|' "$MOCK_LOG"; then test_pass
     else secondary_stats_fail "旧字节误归属、丢失或读取失败后误清理"; fi
+    secondary_stats_finish
+done
+
+# 两台设备保持在线。模拟规则初值和重装后的增量各为 512，需分给两位持有者。
+for mode in single multi blocked busy ambiguous; do
+    test_start "快速增补 $mode 已知换主及时切分下行，只碰目标地址"
+    secondary_stats_setup
+    a6=2001:db8:1::5
+    c6=2001:db8:1:0:0:0:0:5
+    old=aa:bb:cc:dd:ee:07
+    target="$HNC_DIR/neigh.wlan2"
+    ip2=192.168.43.6
+    if [ "$mode" = multi ]; then
+        ip2=192.168.44.6
+        target="$sn"
+        : > "$target"
+    else
+        rm "$sr/tc_ifindex_wlan3" "$sr/tc_root_owned_wlan3"
+        printf '%s\t192.168.43.5\twlan2\n%s\t%s\twlan2\n' "$sp" "$sm" "$ip2" > "$sr/devices.flat"
+    fi
+    result=1
+    if secondary_stats_ensure && grep -Fxq "$c6 $sp" "$smap"; then
+        echo "$old 813" >> "$sret"
+        echo '-d 2001:db8:1::7/128 -j RETURN' >> "$HNC_DIR/entries"
+        echo "2001:db8:1:0:0:0:0:7 $old" >> "$smap"
+        : > "$HNC_DIR/neigh.wlan2"
+        echo "$a6 lladdr $sm REACHABLE" > "$target"
+        : > "$MOCK_LOG"
+        case "$mode" in
+            single|multi)
+                secondary_stats_ensure add_only &&
+                    grep -Fxq "$c6 $sm" "$smap" && grep -Fxq "$sp 512 0" "$sret" &&
+                    grep -Fxq "$old 813" "$sret" && ! grep -Fq ' -D HNC_STATS -d 2001:db8:1::7/' "$MOCK_LOG" &&
+                    grep -Fq " -D HNC_STATS -d $a6/128 " "$MOCK_LOG" &&
+                    grep -Fq " -A HNC_STATS -d $a6/128 " "$MOCK_LOG" &&
+                    secondary_stats_ensure add_only && secondary_stats_rows > "$sr/after" &&
+                    grep -Fxq '192.168.43.5 512 1024 0 0 512 1024 512 0' "$sr/after" &&
+                    grep -Fxq "$ip2 512 1024 0 0 512 1024 0 0" "$sr/after" &&
+                    secondary_stats_ensure && secondary_stats_rows > "$sr/next" &&
+                    cmp -s "$sr/after" "$sr/next" && result=0 ;;
+            blocked)
+                touch "$HNC_DIR/keep-old"
+                ! secondary_stats_ensure add_only && grep -Fxq "$sp 512 0" "$sret" &&
+                    ! grep -Fq "$c6 " "$smap" && rm "$HNC_DIR/keep-old" &&
+                    secondary_stats_ensure add_only && ! grep -Fq "$c6 " "$smap" &&
+                    secondary_stats_ensure && grep -Fxq "$c6 $sm" "$smap" &&
+                    [ "$(cat "$sret")" = "$sp 512 0" ] && result=0 ;;
+            busy)
+                touch "$HNC_DIR/check-busy"
+                ! secondary_stats_ensure add_only && grep -Fxq "$c6 $sp" "$smap" &&
+                    [ "$(cat "$sret")" = "$old 813" ] &&
+                    ! grep -Eq ' -[AD] HNC_STATS -d ' "$MOCK_LOG" &&
+                    rm "$HNC_DIR/check-busy" && secondary_stats_ensure add_only &&
+                    grep -Fxq "$c6 $sm" "$smap" && grep -Fxq "$sp 512 0" "$sret" && result=0 ;;
+            ambiguous)
+                echo "$c6 lladdr $sp REACHABLE" >> "$target"
+                ! secondary_stats_ensure add_only && grep -Fxq "$c6 $sp" "$smap" &&
+                    [ "$(cat "$sret")" = "$old 813" ] &&
+                    ! grep -Fq ' -D HNC_STATS -d ' "$MOCK_LOG" && result=0 ;;
+        esac
+    fi
+    if [ "$result" = 0 ]; then test_pass
+    else secondary_stats_fail "换主结转时间、隔离或二次维护有误"; fi
     secondary_stats_finish
 done

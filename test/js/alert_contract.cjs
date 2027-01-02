@@ -112,7 +112,7 @@ func TestWebUIAlertContract(t *testing.T) {
 
 async function verify(page, html, call) {
   const base = 'http://localhost', errors=[], writes=[];
-  let reads = 0;
+  let reads = 0, duringSave, dropRead;
   page.setDefaultTimeout(10000);
   page.on('pageerror',e=>errors.push(String(e)));
   await page.route('**/*', async route => {
@@ -127,10 +127,19 @@ async function verify(page, html, call) {
       csrf:headers['x-hnc-csrf'],contentType:headers['content-type']});
     if (method==='GET') {
       reads++;
+      if (dropRead) {
+        dropRead=false;
+        return route.fulfill({status:503,json:{error:'回读中断'}});
+      }
       if (data.status===200) assert.deepEqual(JSON.parse(data.body),data.detector);
     } else {
       assert.equal(headers['x-hnc-csrf'],'1');
       writes.push({params:req.postDataJSON().params,status:data.status});
+      if (duringSave) {
+        const edit=duringSave;
+        duringSave=null;
+        if (await edit()==='drop') return route.fulfill({status:503,json:{error:'写回执中断'}});
+      }
     }
     return route.fulfill({status:data.status,body:data.body,contentType:'application/json'});
   });
@@ -164,13 +173,13 @@ async function verify(page, html, call) {
     return card;
   };
   const refresh=()=>page.evaluate(async()=>{await loadAlertConfig().catch(()=>{});renderSettings(false);});
-  const submit=async button=>{
+  const submit=async (button,count=1)=>{
     const before=writes.length;
     const completed=page.waitForResponse(r=>r.url()===base+'/api/action');
     await button.tap();
     await completed;
     await page.waitForFunction(()=>!document.querySelector('[data-foldkey="scard-alert"] [aria-busy="true"]'));
-    assert.equal(writes.length,before+1);
+    assert.equal(writes.length,before+count);
     const disk=await call('read');
     assert.equal(disk.mode,0o600);
     return {disk, ...writes.at(-1)};
@@ -191,6 +200,40 @@ async function verify(page, html, call) {
     assert.equal(await aqOn.getAttribute('aria-checked'),'true');
   }
   console.log('PASS 真实告警写入、0600 文件、检测器和重建服务后额度一致');
+  const saveQuota=aq.locator('[data-act="aq-save"]');
+  await gb.fill('12'); await pct.fill('77');
+  duringSave=async()=>{await gb.fill('15'); await pct.fill('82');};
+  const first=await submit(saveQuota);
+  duringSave=null;
+  assert.equal(first.disk.detector.monthly_quota.limit_bytes,12*1073741824);
+  assert.equal(first.disk.detector.monthly_quota.warn_at_pct,77);
+  assert.deepEqual([await gb.inputValue(),await pct.inputValue()],['15','82']);
+  const next=await submit(saveQuota);
+  assert.deepEqual(next.params,{section:'monthly_quota',enabled:'true',limit_gb:'15',warn_pct:'82'});
+  assert.equal(next.disk.detector.monthly_quota.limit_bytes,15*1073741824);
+  assert.equal(next.disk.detector.monthly_quota.warn_at_pct,82);
+  console.log('PASS 告警保存时修改容量再移焦修改百分比，两项新输入都能保存');
+  for (const mode of ['drop','retry','toggle']) {
+    await gb.fill('13'); await pct.fill('76');
+    duringSave=async()=>{
+      await gb.fill('33'); await pct.fill('89');
+      if (mode==='retry') dropRead=true;
+      if (mode==='toggle') await aqOn.tap();
+      return mode;
+    };
+    await submit(saveQuota,mode==='toggle'?2:1);
+    if (mode==='retry') {
+      await alarm.locator('[data-act="alert-retry"]').tap();
+      await gb.waitFor();
+    }
+    const saved=(await call('read')).detector.monthly_quota;
+    assert.equal(saved.limit_bytes,13*1073741824);
+    assert.equal(saved.enabled,mode!=='toggle');
+    assert.deepEqual([await gb.inputValue(),await pct.inputValue()],['33','89'],mode);
+    const again=await submit(saveQuota);
+    assert.deepEqual(again.params,{section:'monthly_quota',enabled:'true',limit_gb:'33',warn_pct:'89'});
+  }
+  console.log('PASS 写回执丢失、回读失败后重试及关闭告警均保留新阈值');
   const an=await open('aa');
   assert.equal(await an.locator('#aa-mb').inputValue(),'52');
   await an.locator('#aa-mb').fill('0');

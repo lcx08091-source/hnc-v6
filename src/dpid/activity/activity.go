@@ -111,11 +111,13 @@ type Reader struct {
 	now  func() time.Time
 	read func(string) ([]byte, error)
 
-	mu      sync.Mutex
-	at      time.Time
-	ts      int64
-	last    Snapshot
-	changed bool // 其它循环可能先读到新档位，只有目录通知方消费变化
+	mu         sync.Mutex
+	at         time.Time
+	ts         int64
+	last       Snapshot
+	changed    bool // 其它循环可能先读到新档位，只有目录通知方消费变化
+	hotspotOff chan struct{}
+	sawOff     bool
 }
 
 func NewReader(runDir string) *Reader {
@@ -137,12 +139,43 @@ func (r *Reader) Get() Snapshot {
 	return r.last
 }
 
+// NextHotspotOff 在下次读到可信的热点关停时关闭。即使重开通知与关停
+// 通知合并，仍能让旧采集句柄退出，不必唤醒待机中的采集器。
+func (r *Reader) NextHotspotOff() <-chan struct{} {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.hotspotOff == nil {
+		r.hotspotOff = make(chan struct{})
+	}
+	return r.hotspotOff
+}
+
+// SawHotspotOff 记录本次运行中是否读到过可信的热点关停。
+func (r *Reader) SawHotspotOff() bool {
+	if r == nil {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.sawOff
+}
+
 func (r *Reader) readLocked(now time.Time) {
 	next := unknown()
 	if b, err := r.read(r.path); err == nil {
 		var f file
 		next = parseFile(b, now, &f)
 		r.ts = f.Ts
+	}
+	if next.HotspotOff() {
+		r.sawOff = true
+		if r.hotspotOff != nil {
+			close(r.hotspotOff)
+			r.hotspotOff = nil
+		}
 	}
 	if r.last.Level != "" && r.last != next {
 		r.changed = true

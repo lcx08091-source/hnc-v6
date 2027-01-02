@@ -170,3 +170,26 @@ test('普通摘要不抹去常驻名单和确认时间，显式空名单清空�
   assert.equal(V6.express.macsKnown,false);
   assert.match(text(ui.v6RenderExpressCardHtml()), /名单未读到/);
 });
+
+test('实时读回取代缓存的总带宽上限，未核实的方向不再显示', () => {
+  const {S, V6, ui} = fixture();
+  ui.V6_ARBITER_SRC_ZH = {static_shaper: '全局静态限速'};
+  ui.trim0 = s => String(Number(s));
+  new vm.Script(['v6ArbiterSrcZh', 'v6ApplyArbiterData', 'v6ActiveLimiterInfo', 'v6RenderArbiterBarHtml']
+    .map(name => extract(source, name)).join('\n')).runInContext(ui);
+  const render = () => text(ui.v6RenderArbiterBarHtml());
+  S.live = {throttle_sources: ['static_shaper']};
+  V6._rawSyncArbiter = {throttle_sources: ['static_shaper'], active_limiter_reason: '已核实',
+    effective_down_kbps: 12000, effective_up_kbps: 2000};
+  assert.match(render(), /下行上限 12 Mbps · 上行上限 2 Mbps/);
+  S.live = {shaper_status: 'withdrawn', throttle_sources: [], active_limiter_reason: '',
+    effective_down_kbps: 0, effective_up_kbps: 0};
+  assert.equal(render(), '');
+  S.live = {shaper_status: 'partial', throttle_sources: ['static_shaper'], active_limiter_reason: '上行目标已保留',
+    effective_down_kbps: 20000, effective_up_kbps: 0};
+  assert.match(render(), /下行上限 20 Mbps.*上行目标已保留/);
+  assert.doesNotMatch(render(), /上行上限/);
+  S.live = {...S.live, shaper_status: 'applied', effective_down_kbps: 0, active_limiter_reason: '已下发'};
+  assert.match(render(), /上限待核验/);
+  assert.doesNotMatch(render(), /生效中|Mbps/);
+});

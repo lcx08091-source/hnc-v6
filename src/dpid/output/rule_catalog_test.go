@@ -115,3 +115,27 @@ func TestRuleCatalogRuntimeLimit(t *testing.T) {
 		t.Fatalf("恰好达到上限时应通过预演，得到 %v，来源 %v", err, atLimit.SourceByID)
 	}
 }
+
+func TestRuleMergeBase(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "99-user-custom.json")
+	for _, tc := range []struct {
+		raw string
+		ok  bool
+	}{
+		{`{"rules":[]}`, true},
+		{`{"rules":null}`, false},
+		{`{"nested":{"rules":[]}}`, false},
+		{`{"rules":[{"id":"inert"}]}`, false},
+		{`{"rules":[]`, false},
+	} {
+		if err := os.WriteFile(path, []byte(tc.raw), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := CheckRuleMergeBase(path); (err == nil) != tc.ok {
+			t.Errorf("已有目标 %s，校验错误 %v", tc.raw, err)
+		}
+		if CheckRuleFile(path) == nil || ValidateRuleSubset([]byte(tc.raw)) == nil {
+			t.Errorf("仍须拒绝没有匹配器的新上传 %s", tc.raw)
+		}
+	}
+}

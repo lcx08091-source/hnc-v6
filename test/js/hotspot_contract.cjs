@@ -80,7 +80,7 @@ func TestWebUIHotspotContract(t *testing.T) {
 
 async function verify(page,html,call) {
   const base='http://localhost', errors=[], writes=[];
-  let reads=0, drop=false, pause;
+  let reads=0, drop=false, duringSave;
   page.setDefaultTimeout(10000);
   page.on('pageerror',e=>errors.push(String(e)));
   await page.route('**/*',async route=>{
@@ -94,8 +94,8 @@ async function verify(page,html,call) {
     else {
       const body=req.postDataJSON();
       writes.push({action:body.action,keys:Object.keys(body.params).sort(),status:JSON.parse(answer.body).status,credential:answer.credential_match});
+      if(duringSave){const edit=duringSave;duringSave=null;await edit();}
       if(drop){drop=false;return route.abort();}
-      if(pause){const p=pause;pause=null;p.start();await p.wait;}
     }
     return route.fulfill({status:answer.status,body:answer.body,contentType:'application/json'});
   });
@@ -160,15 +160,19 @@ async function verify(page,html,call) {
   assert.equal(await name.inputValue(),' 保留空格 ');assert.equal(await delay.inputValue(),'0');
   console.log('PASS 12 字节中文密码与带首尾空格的 SSID 可保存，服务重建后保持，密码未出现在响应或页面');
 
-  await delay.fill('21');
-  let start,resume;
-  const started=new Promise(resolve=>{start=resolve;});
-  pause={start,wait:new Promise(resolve=>{resume=resolve;})};
-  const pending=submit('hs-save',/已保存/);
-  await started;await delay.fill('22');resume();await pending;
+  await delay.fill('21');await name.fill('临时热点');
+  duringSave=async()=>{
+    await name.fill(' 保留空格 ');await delay.fill('22');
+    await page.evaluate(()=>renderSettings(false));
+  };
+  await submit('hs-save',/已保存/);
   assert.equal(await delay.inputValue(),'22');
+  assert.equal(await name.inputValue(),' 保留空格 ');
+  assert.equal(await page.evaluate(()=>S.cfg.hotspot_ssid),'临时热点');
   drop=true;
   result=await submit('hs-save',/未确认.*重新读取/,'warn');
+  assert.deepEqual(result.keys,['delay_sec','ssid']);
+  assert.equal(await page.evaluate(()=>S.cfg.hotspot_ssid),' 保留空格 ');
   assert.equal(result.credential,true);
   assert.equal(await page.evaluate(()=>S.cfg.hotspot_delay_sec),22);
   console.log('PASS 在途回执不抹掉新草稿，模拟保存后断开只回读，不会再次写入');
@@ -195,12 +199,59 @@ async function verify(page,html,call) {
   assert.equal(result.action,'hotspot_iface_set');assert.equal(await page.evaluate(()=>S.cfg.hotspot_iface),'ap_br_wlan2');
   await iface.fill('auto');await submit('iface-save',/已保存/);
   assert.equal(await page.evaluate(()=>S.cfg.hotspot_iface),'');
-  await tap(page.locator('[data-local="sched-time"]'));
-  await page.locator('#hs-t-start').fill('23:30');await page.locator('#hs-t-end').fill('06:15');
+  const time=page.locator('[data-local="sched-time"]'),charge=page.locator('[data-local="sched-charge"]');
+  const start=page.locator('#hs-t-start'),end=page.locator('#hs-t-end');
+  const schedule=()=>page.evaluate(()=>[S.cfg.hotspot_time_enable,S.cfg.hotspot_charging_only,S.cfg.hotspot_time_start,S.cfg.hotspot_time_end]);
+  for(const [enable,disconnect] of [[true,false],[false,true]]) {
+    assert.deepEqual(await schedule(),[false,false,'08:00','23:00']);
+    if(enable){await tap(time);await tap(charge);}
+    await start.fill('09:30');await end.fill('22:15');
+    duringSave=async()=>{
+      if(enable){await tap(time);await tap(charge);}
+      await start.fill('08:00');await end.fill('23:00');
+      if(disconnect)await page.evaluate(()=>renderSettings(false));
+    };
+    drop=disconnect;
+    await submit('sched-save',disconnect ? /未确认.*重新读取/ : /已保存/,disconnect ? 'warn' : 'ok');
+    assert.deepEqual(await schedule(),[enable,enable,'09:30','22:15']);
+    assert.deepEqual([await time.getAttribute('aria-checked'),await charge.getAttribute('aria-checked'),
+      await start.inputValue(),await end.inputValue()],['false','false','08:00','23:00']);
+    result=await submit('sched-save',/已保存/);
+    assert.deepEqual(result.keys,['charging_only','end','start','time_enable']);
+    assert.deepEqual(await schedule(),[false,false,'08:00','23:00']);
+  }
+  result=await submit('sched-save',/已保存/);
+  assert.deepEqual(result.keys,['charging_only','time_enable']);
+  console.log('PASS 保存时改回起止时间，正常回执及断线后回读均保留还原值，保存后不再重复提交时间');
+  const peerSchedule=async active=>{
+    const response=await call('request',{method:'POST',path:'/api/action',csrf:'1',contentType:'application/json',
+      body:JSON.stringify({action:'hotspot_schedule_set',params:{time_enable:String(active),charging_only:String(active),start:'08:00',end:'23:00'}})});
+    assert.equal(response.status,200);
+    await page.evaluate(async()=>{await loadConfig();renderSettings(false);});
+    assert.deepEqual([await time.getAttribute('aria-checked'),await charge.getAttribute('aria-checked')],
+      [String(active),String(active)]);
+  };
+  await tap(time);await tap(time);
+  await peerSchedule(true);
+  await tap(time);await tap(charge);
+  drop=true;
+  await submit('sched-save',/未确认.*重新读取/,'warn');
+  assert.deepEqual(await schedule(),[false,false,'08:00','23:00']);
+  await peerSchedule(true);
+  await peerSchedule(false);
+  console.log('PASS 定时开关撤回编辑或写回执丢失但读回一致后，显示另一端的新配置');
+  await tap(time);await tap(charge);await start.fill('09:30');
+  await tap(page.locator('[data-set="hs-auto"]'));
+  await page.waitForFunction(()=>S.cfg.hotspot_autostart && !document.querySelector('[data-set="hs-auto"][aria-busy]'));
+  await submit('sched-save',/已保存/);
+  assert.deepEqual(await page.evaluate(()=>[S.cfg.hotspot_time_enable,S.cfg.hotspot_charging_only,S.cfg.hotspot_time_start]),[true,true,'09:30']);
+  console.log('PASS 保存自启开关后，定时、充电及时间草稿均能提交');
+  await tap(charge);
+  await start.fill('23:30');await end.fill('06:15');
   result=await submit('sched-save',/已保存/);
   assert.equal(result.action,'hotspot_schedule_set');assert.equal(result.status,'saved');
   await call('broken-marker');
-  await tap(page.locator('[data-local="sched-charge"]'));
+  await tap(charge);
   result=await submit('sched-save',/已保存.*未重置/,'warn');assert.equal(result.status,'partial');
   await call('restart');
   assert.deepEqual(await page.evaluate(async()=>{

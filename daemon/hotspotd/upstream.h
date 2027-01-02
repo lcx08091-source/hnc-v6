@@ -8,7 +8,7 @@
  *
  * 各层均排除已知下游、VPN 和隧道接口。探测顺序与 upstream_detect_primary 一致。
  *   Tier 3 从 BPF upstream4_map 读取转发流量的出口。
- *   Tier 4 从 BPF limit_map 反查上游接口。多候选或仅有零配额时，
+ *   Tier 4 从 BPF limit_map 反查上游接口。多候选、仅有零配额或只剩已排除的接口时，
  *          先核对当前共享出口，明确分流时等待重查，无读数再查物理路由。
  *   Tier 1 依次尝试 Netlink、UDP connect 和 ip route get。
  *   Tier 2 扫描 /proc/net/route 中处于 UP 状态的默认路由。

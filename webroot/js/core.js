@@ -484,10 +484,10 @@ function markDirtyInput(el) {
     el.setAttribute('data-dirty', '1');
   }
 }
-// 保存过程中又编辑了数值时，只推进服务器基准。下一次提交仍需比较新草稿与最新读回。
-function syncNumberDraft(el, submitted, observed, accepted, blank) {
-  if (!el || !el.isConnected || !Number.isFinite(observed)) return;
-  var value = observed === blank ? '' : String(observed), current = el.value;
+// 保存过程中又编辑时，只更新服务器基准。中途刷新可能已清除改回原值的编辑标记。
+function syncInputDraft(el, submitted, value, accepted) {
+  if (!el || !el.isConnected) return;
+  var current = el.value;
   var keep = current !== value && (current !== submitted || !accepted && el.getAttribute('data-dirty') === '1');
   el.defaultValue = value;
   if (keep) {
@@ -498,6 +498,9 @@ function syncNumberDraft(el, submitted, observed, accepted, blank) {
     if (el.value !== value) el.value = value;
     clearDirtyInputs(el);
   }
+}
+function syncNumberDraft(el, submitted, observed, accepted, blank) {
+  if (Number.isFinite(observed)) syncInputDraft(el, submitted, observed === blank ? '' : String(observed), accepted);
 }
 function clearDirtyInputs(root) {
   if (arguments.length > 0 && !root) return;
@@ -546,6 +549,9 @@ function morphAttrs(a, b) {
     var control = a.closest && a.closest('.bw-ctrl, [data-applim], [data-foldkey^="dly-"], [data-foldkey^="q-"], [data-foldkey="gs"], [data-foldkey="autorate"], [data-foldkey="hs"], [data-foldkey="hsched"], [data-foldkey="iface"], [data-foldkey="rmacpol"], #v6-card-leash, #webacc-macs');
     // 编辑后又改回原值时，未聚焦的数字框应接受其他终端更新，避免用旧值覆盖新配置。
     var unchangedNumber = a !== activeEl && a.type === 'number' && baseVal !== '' && a.value === baseVal;
+    // 配额版本冲突时，改回原值也可能是在途的新编辑。由用户明确决定是否放弃。
+    var quota = unchangedNumber && b.closest && b.closest('[data-foldkey^="q-"]');
+    if (quota && quota.querySelector('[data-act="quota-reload"]')) unchangedNumber = false;
     if (bVal === a.value || unchangedNumber || (!control && bVal !== baseVal)) {
       keepDirty = false;
       a.removeAttribute('data-dirty');
@@ -562,6 +568,7 @@ function morphAttrs(a, b) {
   }
   for (i = 0; i < b.attributes.length; i++) {
     at = b.attributes[i];
+    if (keepDirty && at.name === 'aria-checked') continue;
     if (isTextInp && keepDirty && (at.name === 'value' || at.name === 'data-limit-mbps')) continue;
     var cur = a.getAttribute(at.name); if (cur === at.value) continue;
     if (at.name === 'class') {
@@ -1477,7 +1484,7 @@ function resetConnectionReads(mac, switched) {
   }
 }
 // 热点可能在两帧之间重开并复用名称和网关地址。汇总和完整列表共用最后一次确认的接口索引。
-function hotspotChanged(active, iface, ip, ifindex) {
+function hotspotChanged(active, iface, ip, ifindex, checkOnly) {
   var hs = S.hotspot;
   var index = hs.active === true && Number.isSafeInteger(ifindex) && ifindex > 0 ? ifindex : 0;
   var prior = hs.ifindex || (S.caps && S.caps.probe_iface === iface && S.caps.probe_ifindex);
@@ -1485,7 +1492,7 @@ function hotspotChanged(active, iface, ip, ifindex) {
     (iface && hs.iface && iface !== hs.iface) || (ip && hs.ip && ip !== hs.ip) ||
     (index > 0 && prior > 0 && index !== prior);
   // 旧版后端可能只有一个接口带索引，缺字段本身不表示切网。
-  if (index || changed || hs.active === false) hs.ifindex = index;
+  if (!checkOnly && (index || changed || hs.active === false)) hs.ifindex = index;
   return changed;
 }
 function mapDevice(d) {
@@ -1671,7 +1678,7 @@ function applyLive(l, snapshot) {
   }
   // 快轮询可能多次命中同一聚合帧。仅曲线去重，旧实时接口每次仍是独立采样。
   var frame = snapshot && Number.isSafeInteger(snapshot.seq) && snapshot.seq > 0 ?
-    [S.dpiSession || 0, S.hotspotRev || 0, snapshot.seq, snapshot.generated_mono_ns || snapshot.generated_at || ''].join('/') : '';
+    [S.dpiSession || 0, S.hotspotRev || 0, snapshot.core_instance || '', snapshot.seq, snapshot.generated_mono_ns || snapshot.generated_at || ''].join('/') : '';
   if (l.devices_available === false || !Number.isFinite(l.rx_bps) || l.rx_bps < 0) {
     S.spark.length = S.sparkTx.length = 0;
   } else if (!frame || frame !== S.sparkFrame || !S.spark.length) {
@@ -1682,6 +1689,11 @@ function applyLive(l, snapshot) {
     } else S.sparkTx.length = 0;
   }
   if (typeof renderOffloadBanner === 'function') renderOffloadBanner();
+  if (!snapshot) {
+    if (S.coreSnap) S.coreSnap.liveSuperseded = true;
+    if (S.page === 'vector' && typeof v6RefreshHeroDom === 'function') v6RefreshHeroDom();
+    if (S.page === 'devices' && typeof v6RefreshDevicesBannerDom === 'function') v6RefreshDevicesBannerDom();
+  }
 }
 function loadLive(guardGen, requireFresh) {
   var accept = statusReader(guardGen);
@@ -1788,6 +1800,7 @@ function applyDevices(r, rowsOnly) {
   // 后端有没有限速策略引擎(配额 / 分时段) —— 旧后端的设备行里没有 effective 字段, 此时不显示这两块
   S.polSupport = r.devices.some(function (x) { return x && typeof x.effective === 'object' && x.effective; });
   S.sig = r.devices_sig || (S.live && S.live.devices_sig) || '';
+  if (S.page === 'devices' && typeof v6RefreshDevicesBannerDom === 'function') v6RefreshDevicesBannerDom();
   if (typeof renderOffloadBanner === 'function') renderOffloadBanner();
   return S.devices;
 }
@@ -2332,6 +2345,8 @@ function noteCoreSnap(r, nowMs) {
   var hasBulk = !!(r.bulkheads && typeof r.bulkheads === 'object' && !Array.isArray(r.bulkheads));
   if (!hasBulk && typeof r.healthy !== 'boolean') return; // 没有健康数据就不建立观测
   var prev = (S.coreSnap && typeof S.coreSnap === 'object') ? S.coreSnap : null;
+  var instance = typeof r.core_instance === 'string' ? r.core_instance : '';
+  if (prev && (prev.instance || '') !== instance) prev = null;
   var seq = (typeof r.seq === 'number' && isFinite(r.seq)) ? r.seq : null;
   var genAt = (r.generated_at != null && isFinite(num(r.generated_at, 0))) ? num(r.generated_at, 0) : null;
   var upSec = (r.core_uptime_sec != null) ? num(r.core_uptime_sec, 0) : null;
@@ -2360,7 +2375,7 @@ function noteCoreSnap(r, nowMs) {
     S.bulkheads = hasBulk ? r.bulkheads : null;
     S.workLanes = r.work_lanes && typeof r.work_lanes === 'object' ? r.work_lanes : null;
     S.coreSnap = {
-      seq: seq, genAt: genAt, upSec: upSec, sig: sig,
+      instance: instance, seq: seq, genAt: genAt, upSec: upSec, sig: sig,
       observedAt: nowMs, lastSeenAt: nowMs, ttlMs: ttlMs,
       hasBulkheads: hasBulk, source: seq != null ? 'seq' : 'signature'
     };
@@ -2399,7 +2414,19 @@ function applyVectorSyncPayload(r, accept) {
     got.health = true;
   }
   var lvObj = (r.live && typeof r.live === 'object') ? r.live : ((r.rx_bps !== undefined || r.hotspot_active !== undefined) ? r : null);
-  var rawDevArr = Array.isArray(r.devices) ? r.devices
+  // 聚合请求可能首次就命中直接回读前的缓存。单调时间只在同一进程内可比。
+  var keepLive = lvObj && frame && S.live && (frame.liveSuperseded ||
+    (frame.instance && frame.instance === S.live.core_instance && Number.isFinite(r.generated_mono_ns) &&
+     Number.isFinite(S.live.generated_mono_ns) && r.generated_mono_ns <= S.live.generated_mono_ns));
+  var otherHotspot = false;
+  if (keepLive) {
+    if (!S.connected || S.ratesStale) { got.stale = true; return got; }
+    otherHotspot = hotspotChanged(lvObj.hotspot_active, lvObj.hotspot_iface || lvObj.iface, lvObj.hotspot_ip, lvObj.hotspot_ifindex, true);
+    got.live = true;
+    lvObj = null;
+    r = Object.assign({}, r, {live: S.live});
+  }
+  var rawDevArr = keepLive ? null : Array.isArray(r.devices) ? r.devices
     : (r.devices && typeof r.devices === 'object' && Array.isArray(r.devices.devices) ? r.devices.devices
     : (lvObj && Array.isArray(lvObj.devices) ? lvObj.devices : null));
 
@@ -2421,7 +2448,7 @@ function applyVectorSyncPayload(r, accept) {
     if (frame) frame.hotspotRev = S.hotspotRev || 0;
     got.live = true;
   }
-  if (!complete) {
+  if (!keepLive && !complete) {
     if (!accept || accept('devicesReadSeq')) {
       deviceSnapshotError(flags, true);
       got.devicesUnavailable = true;
@@ -2446,7 +2473,7 @@ function applyVectorSyncPayload(r, accept) {
     }
   }
   // 汇总包通过实时读序列校验，且切换到同一帧的热点接口后，才能展示探测结果。
-  if (r.extensions && r.extensions.dataplane_tier) applyShaperObservation(r.extensions.dataplane_tier);
+  if (!keepLive && r.extensions && r.extensions.dataplane_tier) applyShaperObservation(r.extensions.dataplane_tier);
   var cfgObj = r.config || r.cfg;
   if (cfgObj && configSnapshotValid(cfgObj) && (!accept || accept('cfgReadSeq'))) {
     S.cfgError = '';
@@ -2459,7 +2486,7 @@ function applyVectorSyncPayload(r, accept) {
   // 聚合包内分项单独缓存。旧接口的分项不能抹掉已经从明细接口读回的新证据。
   var capObj = r.capabilities || r.caps, index = S.hotspot && S.hotspot.ifindex;
   var probeIndex = capObj && (capObj.capabilities || capObj).probe_ifindex;
-  if (capObj && typeof capObj === 'object' && !(index > 0 && probeIndex > 0 && probeIndex !== index) &&
+  if (!otherHotspot && capObj && typeof capObj === 'object' && !(index > 0 && probeIndex > 0 && probeIndex !== index) &&
       (!accept || accept('capsReadSeq'))) {
     applyCapabilitySnapshot(capObj, r.qdisc_caps);
     got.caps = true;
@@ -2473,7 +2500,7 @@ function applyVectorSyncPayload(r, accept) {
   }
   var offObj = r.offload_status || r.offload;
   var guardIndex = offObj && (offObj.offload_guard || offObj.guard || {}).ifindex;
-  if (offObj && typeof offObj === 'object' && !(index > 0 && guardIndex > 0 && guardIndex !== index) &&
+  if (!otherHotspot && offObj && typeof offObj === 'object' && !(index > 0 && guardIndex > 0 && guardIndex !== index) &&
       (!accept || accept('offloadReadSeq'))) {
     applyOffloadStatus(offObj);
     if (typeof renderOffloadBanner === 'function') renderOffloadBanner();
@@ -2494,11 +2521,12 @@ function applyVectorSyncPayload(r, accept) {
     applyTemplates(r.templates);
     got.templates = true;
   }
+  var syncRev = otherHotspot ? -1 : S.hotspotRev || 0;
   if (typeof v6IngestVectorSync === 'function') {
-    try { v6IngestVectorSync(r); } catch (_) {}
+    try { v6IngestVectorSync(r, syncRev); } catch (_) {}
   } else {
     S.pendingVectorSync = r;
-    S.pendingVectorHotspotRev = S.hotspotRev || 0;
+    S.pendingVectorHotspotRev = syncRev;
   }
   return got;
 }

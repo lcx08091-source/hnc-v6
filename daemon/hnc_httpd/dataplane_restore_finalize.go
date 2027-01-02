@@ -76,7 +76,7 @@ func finalizeDataplaneRestore(s *server, hncDir, iface string, restoreIfindex in
 	// 3) 读回核验根类 1:1: 读回不一致是错误; 读不回来只标记「未核验」, 不等于失败。
 	verifyRoot := func() {
 		res.RootVerified, res.RootVerifyUnavailable = false, false
-		mm, unavail := verifyRootShaperReadbackInDir(hncDir, res.Iface, curIdx, snap)
+		mm, unavail := s.shaperArbiter().verifyApplied(res.Iface, curIdx, snap)
 		switch {
 		case mm != nil:
 			res.RootErr = mm.Error()
@@ -178,7 +178,7 @@ func verifyRootShaperReadback(iface string, ifidx int, snap ArbiterSnapshot) (er
 	return verifyRootShaperReadbackInDir(*flagHNCDir, iface, ifidx, snap)
 }
 
-func verifyRootShaperReadbackInDir(dir, iface string, ifidx int, snap ArbiterSnapshot) (error, bool) {
+func verifyRootShaperReadbackInDir(dir, iface string, ifidx int, snap ArbiterSnapshot, confirmed ...map[string]int) (error, bool) {
 	var errs []string
 	unavailable := false
 	profile := globalShaperProfile{precise: snap.rootPrecise}
@@ -245,6 +245,8 @@ func verifyRootShaperReadbackInDir(dir, iface string, ifidx int, snap ArbiterSna
 			unavailable = true
 		} else if !profile.matchesBurst(st, want) {
 			errs = append(errs, fmt.Sprintf("%s 1:1 突发量不匹配，buffer=%d cbuffer=%d 刻度，目标 %d 字节", name, st.Buffer, st.CBuffer, profile.burst(want)))
+		} else if len(confirmed) > 0 {
+			confirmed[0][dev] = idx
 		}
 	}
 	h := getDPTierHooks()
@@ -285,6 +287,9 @@ func verifyRootShaperReadbackInDir(dir, iface string, ifidx int, snap ArbiterSna
 					errs = append(errs, p.name+" 上传入口代次已变化")
 				} else if !h.ifbPathReady(p.idx, idx) {
 					errs = append(errs, p.name+" 上行未覆盖到当前 ifb0 的全部协议和来源")
+				} else if len(confirmed) > 0 && len(scope.ports) == 0 && snap.EffectiveDownKbps == 0 {
+					// 仅限上传且提交前未能解析主口时，也要记住核验过的上传入口。
+					confirmed[0][p.name] = p.idx
 				}
 			}
 		}

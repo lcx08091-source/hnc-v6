@@ -74,6 +74,135 @@ async function thresholds(browser) {
   }
 }
 
+async function billingWindows(browser) {
+  const g = 2**30, start = Date.parse('2026-09-30T15:59:35Z'), boundary = (start+25000)/1000;
+  const config = {billing_day:1,warn_percent:80,plan_sim1_gb:10,anchor_sim1_gb:null};
+  let end = boundary, cycleUnknown = 0, calibration;
+  const writes = [];
+  const {page,origin,errors} = await panel(browser,'stats',async (url,req) => {
+    if (url.pathname === '/api/phone_usage') {
+      const period = url.searchParams.get('period');
+      return {json:{period,config,calibration,cycle_end:end,billing_timezone:'UTC+08:00',
+        unattributed_cell_bytes:period==='7d' ? 16*2**20 : 0,unattributed_cycle_bytes:cycleUnknown,
+        by_sim:[{slot:1,cycle_used:Math.round((config.anchor_sim1_gb || 0)*g),plan_bytes:Math.round(config.plan_sim1_gb*g),
+          cycle_used_source:config.anchor_sim1_gb == null ? undefined : 'carrier_anchor'}],
+        totals:Object.fromEntries(['cellular','wifi','hotspot','local'].map(k => [k,{total:0}]))}};
+    }
+    if (url.pathname === '/api/action') {
+      const {params} = req.postDataJSON();
+      writes.push(params);
+      for (const [k,v] of Object.entries(params)) config[k] = v==='-1' ? null : Number(v);
+      return {json:{ok:true}};
+    }
+  },'standard');
+  const at = ms => page.clock.setFixedTime(new Date(start+ms));
+  const open = () => page.locator('[data-act="pu-sim-edit"][data-slot="1"]').tap();
+  const save = async () => {
+    await page.locator('[data-act="pu-inline-save"]').tap();
+    await page.waitForFunction(()=>!puSaving && !puRead);
+  };
+  const view = async key => {
+    await page.locator('[data-seg="pu-period"] [data-v="'+key+'"]').tap();
+    await page.waitForFunction(key=>S.puPeriod===key && !puRead && S.pu[key]?.r,key);
+  };
+  const refresh = () => page.evaluate(()=>refreshPU(true));
+  const plan = page.locator('#pu-in-plan-1'), anchor = page.locator('#pu-in-anc-1');
+  try {
+    await at(0);
+    await page.goto(origin+'/');
+    await page.waitForFunction(()=>S.booted && !enterT && !puRead && S.pu.cycle?.r);
+    for (const age of [59999,60000]) {
+      for (const rollover of [false,true]) {
+        await at(0);
+        end = rollover ? boundary : boundary+31*86400;
+        config.plan_sim1_gb = 10;
+        config.anchor_sim1_gb = rollover ? 4.5 : null;
+        await refresh();
+        await at(30000);
+        end = boundary+31*86400;
+        config.anchor_sim1_gb = rollover ? null : 4.5;
+        await view('7d');
+        const note = await page.locator('#pu-body').innerText();
+        await at(age);
+        await view('cycle');
+        await open();
+        const shown = await anchor.inputValue();
+        await plan.fill('20');
+        await save();
+        console.log('套餐单项提交',age,rollover,shown,writes.at(-1));
+        assert.deepEqual(writes.at(-1),{plan_sim1_gb:'20'});
+        assert.equal(shown,rollover ? '' : '4.5');
+        assert.match(note,/所选时段.*未归属.*16\.0 MB/);
+        assert.doesNotMatch(note,/已计入总账期/);
+      }
+    }
+    await view('7d');
+    for (const amount of [2**20,undefined]) {
+      cycleUnknown=amount;
+      await refresh();
+      const note = await page.locator('#pu-body').innerText();
+      assert.match(note,/所选时段.*未归属.*16\.0 MB/);
+      if (amount) assert.match(note,/本账期.*未归属.*1\.0 MB/);
+      else assert.doesNotMatch(note,/本账期.*未归属/);
+    }
+    await open();
+    for (const p of [0,1/g,0.0037,29.999,30,30+1/g]) {
+      config.plan_sim1_gb=p;
+      await refresh();
+      assert.deepEqual(await page.locator('.pu-pre-chips .on').allTextContents(),
+        p===0 ? ['不设套餐'] : p===30 ? ['30 GB'] : [],'套餐 '+p);
+    }
+    await at(0);
+    end = boundary;
+    await refresh();
+    await page.locator('[data-pu-pre="30"]').tap();
+    await plan.fill('29.999');
+    assert.equal(await page.locator('.pu-pre-chips .on').count(),0);
+    calibration = {status:'ok'};
+    config.anchor_sim1_gb = 4.5;
+    await refresh();
+    assert.equal(await anchor.inputValue(),'4.5');
+    assert.equal(await plan.inputValue(),'29.999','其他面板校准时保留本地套餐草稿');
+    await plan.fill('50');
+    assert.deepEqual(await page.locator('.pu-pre-chips .on').allTextContents(),['50 GB']);
+    await anchor.fill('6.7');
+    await at(30000);
+    end = boundary+31*86400;
+    config.anchor_sim1_gb = null;
+    await save();
+    assert.equal(writes.length,4,'跨期校准应先核对新账期');
+    assert.match(await page.locator('#toast-t').textContent(),/计费周期已变化/);
+    assert.equal(await anchor.inputValue(),'');
+    assert.equal(await plan.inputValue(),'50');
+    await save();
+    assert.deepEqual(writes.slice(4),[{plan_sim1_gb:'50'}]);
+
+    // 数字输入未完成时 value 也是空串，重建表单不能把它当作用户清空校准。
+    config.anchor_sim1_gb = 4.5;
+    await refresh();
+    await open();
+    await anchor.fill('');
+    await anchor.pressSequentially('5e');
+    assert.equal(await anchor.evaluate(el => el.validity.badInput),true);
+    await page.locator('.pu-sim .h .v').first().tap();
+    for (const target of ['#tabs [data-tab=settings]','#p-settings [data-tool=look]',
+      '#sheet [data-layout-pick=fusion]','#sheet .look-title [data-close]','#tabs [data-tab=stats]']) {
+      await page.locator(target).tap();
+    }
+    await page.waitForFunction(()=>S.page==='stats' && !enterT && !puRead);
+    await plan.fill('60');
+    await save();
+    assert.equal(writes.length,5,'未完成的数字不能清空已保存的校准');
+    assert.match(await page.locator('#toast-t').textContent(),/校准值输入无效/);
+    await anchor.fill('');
+    await save();
+    assert.deepEqual(writes.at(-1),{plan_sim1_gb:'60',anchor_sim1_gb:'-1'});
+    assert.deepEqual(errors,[]);
+  } finally {
+    await page.context().close();
+  }
+}
+
 async function billing(browser) {
   const config = {billing_day:5,warn_percent:80,plan_sim1_gb:10,plan_sim2_gb:20,
     anchor_sim1_gb:0.125,anchor_sim2_gb:null,use_netstats:'auto'};
@@ -81,9 +210,11 @@ async function billing(browser) {
   const writes = [];
   const {page,origin,errors,calls} = await panel(browser,'stats',async (url,req) => {
     if (url.pathname === '/api/phone_usage') {
-      if (mode === 'unreadable') return {status:503,json:{error:'流量读取失败'}};
       if (mode === 'verifying') await pause;
-      return {json:{period:url.searchParams.get('period'),config:{...config},by_sim:[{slot:1},{slot:2}],
+      if (mode === 'unreadable') return {status:503,json:{error:'流量读取失败'}};
+      return {json:{period:url.searchParams.get('period'),config:{...config},
+        cycle_start_date:'2026-09-'+String(config.billing_day).padStart(2,'0'),
+        by_sim:[{slot:1,cycle_used_source:config.anchor_sim1_gb == null ? undefined : 'carrier_anchor'},{slot:2}],
         totals:Object.fromEntries(['cellular','wifi','hotspot','local'].map(k => [k,{total:0}]))}};
     }
     if (url.pathname !== '/api/action') return;
@@ -95,12 +226,13 @@ async function billing(browser) {
     if (mode !== 'unchanged') for (const [key,value] of Object.entries(params)) {
       config[key] = key === 'use_netstats' ? value : value === '-1' ? null : Number(value);
     }
+    if (mode === 'committed') await pause;
     return {json:{ok:true}};
   });
   const locate = selector => page.locator(selector);
   const send = async (next,selector) => {
     mode = next;
-    if (next === 'pending' || next === 'verifying') pause = new Promise(done => { resume = done; });
+    if (['pending','verifying','committed'].includes(next)) pause = new Promise(done => { resume = done; });
     const sent = page.waitForRequest(req => new URL(req.url()).pathname === '/api/action');
     await locate(selector).tap();
     await sent;
@@ -209,6 +341,99 @@ async function billing(browser) {
     assert.equal(await locate('.pu-sim-editor').count(),0);
     assert.deepEqual(writes.slice(3),[{billing_day:'11'},{billing_day:'11'},{billing_day:'17'},
       {plan_sim1_gb:'0.0037'},{plan_sim1_gb:'30.25',anchor_sim1_gb:'-1'},{plan_sim2_gb:'31'}]);
+
+    // 写入期间改回原值也是新草稿。校准说明的出现和消失不能重建编辑器。
+    const edit = locate('[data-act="pu-sim-edit"][data-slot="1"]');
+    const plan = locate('#pu-in-plan-1'), anchor = locate('#pu-in-anc-1');
+    await edit.tap();
+    await anchor.fill('4.5');
+    await send('pending',inline);
+    await anchor.fill('');
+    await plan.fill('20');
+    resume();
+    await feedback(/已保存卡1.*后续修改待保存/);
+    assert.equal(await plan.inputValue(),'20');
+    assert.equal(await anchor.inputValue(),'');
+    assert.equal(await anchor.evaluate(el => el.defaultValue),'4.5');
+    await send('accepted',inline);
+    await feedback(/已保存卡1/);
+    assert.deepEqual(writes.slice(-2),[{anchor_sim1_gb:'4.5'},{plan_sim1_gb:'20',anchor_sim1_gb:'-1'}]);
+
+    // 回读时账期已变化。只丢弃旧账期的校准，提示必须与剩下的草稿一致。
+    await edit.tap();
+    for (const [day,nextPlan] of [['26',null],['27','40']]) {
+      await locate('#pu-in-bd-1').fill(day);
+      await plan.fill('30');
+      await send('pending',inline);
+      await anchor.fill('4.5');
+      if (nextPlan) await plan.fill(nextPlan);
+      resume();
+      await feedback(/已保存卡1.*计费周期已变化.*校准/);
+      assert.equal((await locate('#toast-t').textContent()).includes('待保存'),!!nextPlan);
+      assert.equal(await anchor.inputValue(),'');
+      assert.equal(await plan.inputValue(),nextPlan || '30');
+    }
+    await send('accepted',inline);
+    await feedback(/已保存卡1/);
+    assert.deepEqual(writes.slice(-3),[{billing_day:'26',plan_sim1_gb:'30'},{billing_day:'27'},{plan_sim1_gb:'40'}]);
+
+    // 另一时段可能先读到已写入的值，再收到保存回执。
+    await edit.tap();
+    await plan.fill('45');
+    await send('committed',inline);
+    await plan.fill('40');
+    await locate('[data-seg="pu-period"] [data-v="7d"]').tap();
+    await page.waitForFunction(() => S.pu['7d']?.r && !puRead);
+    assert.equal(await plan.inputValue(),'40','刷新后保留改回原值的套餐');
+    resume();
+    await feedback(/已保存卡1.*后续修改待保存/);
+    await locate('#pu-in-bd-1').fill('28');
+    await send('committed',inline);
+    await locate('[data-seg="pu-period"] [data-v="cycle"]').tap();
+    await page.waitForFunction(() => S.pu.cycle?.r && !puRead);
+    await anchor.fill('4.5');
+    resume();
+    await feedback(/已保存卡1.*后续修改待保存/);
+    assert.doesNotMatch(await locate('#toast-t').textContent(),/周期已变化/);
+    assert.equal(await anchor.inputValue(),'4.5','保留在新账期填入的校准');
+    await send('accepted',inline);
+    await feedback(/已保存卡1/);
+    assert.deepEqual(writes.slice(-3),[{plan_sim1_gb:'45'},{billing_day:'28',plan_sim1_gb:'40'},{anchor_sim1_gb:'4.5'}]);
+    // 写入已完成，切换时段先读到新配置，原来的回读最后才到。
+    await edit.tap();
+    await anchor.fill('5.5');
+    const read = () => page.waitForRequest(req => new URL(req.url()).pathname === '/api/phone_usage');
+    const cycle = read();
+    await send('verifying',inline);
+    await cycle;
+    await anchor.fill('6.7');
+    mode = 'retry';
+    await locate('[data-seg="pu-period"] [data-v="7d"]').tap();
+    await page.waitForFunction(()=>S.pu['7d']?.r && !puRead);
+    resume();
+    await feedback(/已保存卡1.*后续修改待保存/);
+    assert.equal(await anchor.inputValue(),'6.7');
+    await send('accepted',inline);
+    await feedback(/已保存卡1/);
+    assert.deepEqual(writes.slice(-2),[{anchor_sim1_gb:'5.5'},{anchor_sim1_gb:'6.7'}]);
+
+    // 回读失败时仍能重试，原表单中正在输入的下一次修改应保留。
+    await locate('#pu-warn').fill('77');
+    const failed = read();
+    await send('verifying',save);
+    await failed;
+    await locate('#pu-warn').fill('76');
+    mode = 'unreadable';
+    resume();
+    await feedback(/未能核对/);
+    mode = 'retry';
+    assert.equal(await locate('#pu-set [data-act="pu-reload"]').count(),1);
+    await locate('#pu-set [data-act="pu-reload"]').tap();
+    await locate('#pu-warn').waitFor();
+    assert.equal(await locate('#pu-warn').inputValue(),'76');
+    await send('accepted',save);
+    await feedback(/已保存套餐设置/);
+    assert.deepEqual(writes.slice(-2),[{warn_percent:'77'},{warn_percent:'76'}]);
     // 提交后转到后台，分别挂起写入和回读。可见性恢复时应重新核对或重画最新结果。
     const count = () => calls.filter(p => p === '/api/phone_usage').length;
     const hide = hidden => page.evaluate(value => {
@@ -216,6 +441,21 @@ async function billing(browser) {
       else delete document.hidden;
       document.dispatchEvent(new Event('visibilitychange'));
     },hidden);
+    await edit.tap();
+    await plan.fill('41');
+    const beforeHide = count();
+    await send('pending',inline);
+    await plan.fill('42');
+    await hide(true);
+    resume();
+    await feedback(/未能核对/);
+    assert.equal(count(),beforeHide);
+    await hide(false);
+    await page.waitForFunction(()=>S.pu[S.puPeriod]?.r && !puRead);
+    assert.equal(await plan.inputValue(),'42','回到前台仍保留提交后的编辑');
+    await send('accepted',inline);
+    await feedback(/已保存卡1/);
+    assert.deepEqual(writes.slice(-2),[{plan_sim1_gb:'41'},{plan_sim1_gb:'42'}]);
     for (const [pending,v] of [['pending','prefer'],['verifying','auto']]) {
       const before = count();
       const read = pending === 'verifying' && page.waitForRequest(req => new URL(req.url()).pathname === '/api/phone_usage');
@@ -238,5 +478,5 @@ async function billing(browser) {
 
 (async () => {
   const browser = await chromium.launch({executablePath:process.env.CHROMIUM_PATH});
-  try { await thresholds(browser); await billing(browser); } finally { await browser.close(); }
+  try { await thresholds(browser); await billing(browser); await billingWindows(browser); } finally { await browser.close(); }
 })().catch(e => {console.error(e);process.exitCode=1;});

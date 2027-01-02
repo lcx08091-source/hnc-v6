@@ -92,6 +92,12 @@ func (m *mergeUsage) continueSource(a *macMergeArchive, live *ctlDevState) *ctlD
 	return old
 }
 
+func (record usageHandoff) matchesArchive(a *macMergeArchive, to string) bool {
+	last := record.Parts[len(record.Parts)-1]
+	return a != nil && a.ToMAC == to && (record.To == "" || record.To == to) &&
+		(len(last.History) == 0 || last.Until == a.MergedAt)
+}
+
 // 账本落盘后、别名发布前可能中断。重试须对应同一份归档，已完成的移交或归还
 // 只补发别名，不能把重连后的用量再次移走。只有旧版无账本的记录能按纯别名解绑。
 func (s *server) mergeLedgerApplied(a *macMergeArchive, from, to string, reverse bool, now int64) (bool, error) {
@@ -109,7 +115,7 @@ func (s *server) mergeLedgerApplied(a *macMergeArchive, from, to string, reverse
 	if !reverse && (record.To == "" || now-last.Until > macAliasesTTL) {
 		return false, nil
 	}
-	if a == nil || a.ToMAC != to || record.To != "" && record.To != to || len(last.History) != 0 && last.Until != a.MergedAt {
+	if !record.matchesArchive(a, to) {
 		return false, &mergeErr{"conflict", "设备移交账本与归档不一致，已保留绑定和用量"}
 	}
 	return !reverse || record.To == "", nil
@@ -149,7 +155,7 @@ func (s *server) commitMergeLedger(a *macMergeArchive, now time.Time, reverse bo
 		return finish()
 	}
 	previousHandoffs := c.st.Handoffs
-	oldDirty, oldUsage, oldSaved := c.dirty, c.usageDirty, c.savedAt
+	oldDirty, oldUsage, oldZero, oldSaved := c.dirty, c.usageDirty, c.pendingZero, c.savedAt
 	var policyFile, stateFile fileSnap
 	var err error
 	if updatePolicies {
@@ -299,7 +305,7 @@ func (s *server) commitMergeLedger(a *macMergeArchive, now time.Time, reverse bo
 	c.st.Handoffs = previousHandoffs
 	replaceMergeEntry(c.st.Devices, from, beforeFrom)
 	replaceMergeEntry(c.st.Devices, to, beforeTo)
-	c.dirty, c.usageDirty, c.savedAt = oldDirty, oldUsage, oldSaved
+	c.dirty, c.usageDirty, c.pendingZero, c.savedAt = oldDirty, oldUsage, oldZero, oldSaved
 	var rollback error
 	if stateSaved {
 		rollback = stateFile.restore()

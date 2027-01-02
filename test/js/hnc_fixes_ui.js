@@ -1187,12 +1187,33 @@ cases['app-history-state'] = function () {
     $:s=>s.startsWith('#')?s:null,morph:(key,html)=>{els[key]=plain(html);},activeHistColors:()=>Array(8).fill('blue'),appNmH:(_id,n)=>n,TUNNEL_ID:'tunnel'};
   const stats=loadSafe([js('devices'),js('observations'),js('stats'),js('fx')],['setReading','appClockWarning','appHistoryReading','appUsageBars','dpiHistoryReading','timeTicks','miniHourChart','paintDpiHist','paintUnkTraffic'],env);
   env.appHistoryReading=stats.appHistoryReading;
-  const dev=loadSafe(js('devices'),['appUsageKnown','appClockWarning','appTimeInner','appTimeFold','policyBadges','appControlsMissing','appControlsWaiting','shapeOf'],env);
+  const dev=loadSafe(js('devices'),['appUsageKnown','appUsageLabel','appClockWarning','appTimeInner','appTimeFold','policyBadges','appControlsMissing','appControlsWaiting','shapeOf'],env);
   const html=()=>dev.appTimeFold(d)+dev.policyBadges(d);
   const known=s=>/73秒|已用完|时长用完|class="pbar|今天共 0秒/.test(s);
   const unavailable=html();
   assert(!known(unavailable),'不可核验的时长仍显示已用或已耗尽');
   assert(/时长待核实/.test(unavailable)&&/设备归属不可用/.test(unavailable)&&/防火墙待同步/.test(unavailable)&&/data-atl="test"/.test(unavailable),'账本不可读时仍须可改旧配置');
+  const gap={...limit,used_sec:0,exhausted:false,enforced:false};
+  const real=loadSafe(js('devices'),['fmtDur','appUsageKnown','appUsageLabel','appClockWarning','appTimeInner','appTimeSheet','appControlsMissing','appControlsWaiting'],
+    {...env,$:()=>({}),sheet:h=>{els.sheet=plain(h);}});
+  const interrupted=()=>{
+    real.appTimeSheet(d,gap.app_id,gap.name);
+    return [real.appTimeInner(d),els.sheet];
+  };
+  d.atl=[gap];data.app_time_limits=[gap];data.history_reason='writer_failed';
+  assert(interrupted().every(s=>/时长待核实/.test(s)&&!/(^|[^0-9])0 分|已用完|class="pbar/.test(s)),'首次写入失败，不能声称零用量');
+  Object.assign(data,{history_status:'partial',total_active_sec:10});
+  Object.assign(gap,{usage_lower_bound:true,used_sec:10});
+  assert(interrupted().every(s=>/至少 10 秒/.test(s)&&!/已用完|class="pbar/.test(s)),'保留已核实下界，不能按完整用量画进度');
+  assert(/时长待核实/.test(html())&&!/时长用完/.test(html()),'下界未达限不能声称用完');
+  Object.assign(gap,{used_sec:60,exhausted:true,enforced:true});
+  assert(interrupted().every(s=>/至少 1 分/.test(s)&&/已用完/.test(s)&&!/class="pbar/.test(s))&&/时长用完/.test(html()),'已核实下界达限应保留用完状态');
+  S.appTime.aa.day='previous';
+  assert(interrupted().every(s=>!/至少|已用完/.test(s)),'跨日不得继续使用下界');
+  delete S.appTime.aa.day;
+  data.app_time_limits=[{...limit}];
+  assert(interrupted().every(s=>!/至少|已用完/.test(s)),'详情失去证据时不能沿用列表下界');
+  d.atl=[limit];data.total_active_sec=0;
   const shape=dev.shapeOf();
   data.history_status='available';data.history_reason='';
   data.app_time_limits=[{...limit,usage_available:true}];
@@ -1248,7 +1269,23 @@ cases['app-history-state'] = function () {
   data.history_status=row.history_status='partial';
   Object.assign(coverage,{covered_days:4,error_dates:coverage.zero_dates,zero_dates:[]});
   assert(views().every(v=>/部分记录.*样本覆盖 4\/5 天.*读取异常 1 天/.test(v)),'读取失败不能归为无样本');
+  data.history_reason=row.history_reason='writer_failed';
+  const saved=new Date(2026,6,3,10,15,30);
+  data.history_last_commit=row.history_last_commit={'20260703':saved.getTime()/1000};
+  assert(views().every(v=>/部分记录.*写入失败/.test(v)&&v.includes(saved.toLocaleString())&&/写入异常 1 天/.test(v)&&!/读取异常/.test(v)), '应用流量和时长应显示写入失败及上次保存时间');
+  data.history_last_commit=row.history_last_commit={'20260703':0};
+  assert(views().every(v=>/写入失败/.test(v)&&!/1970/.test(v)), '没有成功提交的日表不能显示 1970 年');
+  data.history_reason=row.history_reason='read_failed';
+  assert(views().every(v=>/历史读取失败/.test(v)), '不得掩盖真实的历史读取错误');
+  delete data.history_last_commit; delete row.history_last_commit;
   delete row.coverage; delete data.coverage;
+  data.history_reason='events_lost';
+  data.event_loss=[{reason:'invalid_event',time_mac:'aa:bb:cc:00:00:01'},{reason:'invalid_event',time_mac:'*'}];
+  assert(/时长.*可能少计/.test(html())&&!/流量和时长|丢失连接事件/.test(html()), '仅活跃时长有缺口，不能误报字节或连接事件丢失');
+  data.event_loss.push({reason:'queue_full'});
+  assert(/丢失连接事件.*流量和时长可能少计/.test(html()), '混合缺口不能抹去采集事件丢失');
+  delete data.event_loss;
+  assert(/丢失连接事件.*流量和时长可能少计/.test(html()), '旧事件缺口仍显示原有提示');
   delete row.history_status; row.readable=true;
   assert(/15B.*100%/.test(both()[0]),'旧版统计页兼容');
 };
@@ -2342,7 +2379,7 @@ cases['studio-write-and-privacy-sync'] = async function () {
 cases['billing-usage-recovery'] = async function () {
   const S = { pu: {}, puPeriod: 'cycle', puCfg: { billing_day: 12 } };
   const req = [];
-  const h = loadSafe(js('stats'), ['phoneClockPending', 'loadPhoneUsage', 'puSetSummary'], {
+  const h = loadSafe(js('stats'), ['phoneClockPending', 'phoneCycleEnded', 'loadPhoneUsage', 'puSetSummary'], {
     S, api: { get: () => new Promise((resolve, reject) => req.push({ resolve, reject })) },
     $: () => null, errText: e => e.message, puRead: null, num: x => Number(x) || 0
   });
@@ -2371,11 +2408,22 @@ cases['billing-usage-recovery'] = async function () {
 cases['billing-save-precision'] = function () {
   const S = { puCfg: { billing_day: 12, warn_percent: 85, plan_sim1_gb: 0.0037, plan_sim2_gb: 3.75, anchor_sim1_gb: 1.0125 } };
   const vals = { 'pu-bd': 12, 'pu-warn': 85, 'pu-p1': 0.0037, 'pu-p2': 3.75, 'pu-in-bd-1': 12, 'pu-in-plan-1': 0.0037, 'pu-in-anc-1': 1.0125 };
-  const h = loadSafe(js('stats'), ['puFormParams', 'puSetHtml'], { S, $: k => ({ value: String(vals[k.slice(1)]) }) });
+  const initial = { ...vals };
+  const h = loadSafe(js('stats'), ['puFormParams', 'puSetHtml'], { S, $: selector => {
+    const id = selector.slice(1);
+    return { value: String(vals[id]), defaultValue: String(initial[id]), dataset: { dirty: initial[id] === vals[id] ? undefined : '1' } };
+  } });
   vals['pu-p2'] = 0.001;
   assert(JSON.stringify(h.puFormParams()) === '{"plan_sim2_gb":"0.001"}', '改卡二套餐不覆盖其他字段及小数精度');
   vals['pu-in-bd-1'] = 14;
   assert(JSON.stringify(h.puFormParams(1)) === '{"billing_day":"14"}', '更改计费日不可重置运营商校准基点');
+  S.puCfg.anchor_sim1_gb = null;
+  assert(JSON.stringify(h.puFormParams(1)) === '{"billing_day":"14"}', '全局配置已换期时，不提交旧表单上未编辑的校准');
+  vals['pu-in-anc-1'] = '1.012500';
+  assert(!('anchor_sim1_gb' in h.puFormParams(1)), '仅改变小数位数不重设校准');
+  S.puCfg.anchor_sim1_gb = 1.0125;
+  vals['pu-in-anc-1'] = 0;
+  assert(h.puFormParams(1).anchor_sim1_gb === '0', '显式输入零是校准而非清除');
   vals['pu-in-anc-1'] = '';
   assert(h.puFormParams(1).anchor_sim1_gb === '-1', '仅显式清空才取消已有校准');
   const rejects = function (slot) { try { h.puFormParams(slot); return false; } catch (_) { return true; } };
@@ -2442,7 +2490,7 @@ cases['stats-availability'] = async function () {
   const S = { page: 'stats', aseg: 'stats', stats: {}, statsRange: 'today' }, elements = {}, req = [];
   const api = { writeGen: 0, get: (path, q) => new Promise((resolve, reject) => req.push({ resolve, reject, range: q.range, include: q.include })) };
   const rect = () => ({ left: 0, width: 250 }), col = { getAttribute: () => '0', getBoundingClientRect: rect, classList: { add() {} } };
-  const h = loadSafe([js('observations'),js('stats')], ['loadStats', 'paintDay', 'timeTicks', 'renderBars', 'niceTop', 'refreshStats', 'barTip'], {
+  const h = loadSafe([js('observations'),js('stats')], ['loadStats', 'statsPreview', 'statsScale', 'paintDay', 'timeTicks', 'renderBars', 'niceTop', 'refreshStats', 'barTip'], {
     document: { createElement: () => ({ style: {} }) },
     S, statsReads: {}, statsErrors: {}, statsRefreshSeq: 0, api, today: () => '2026-10-07', errText: e => e.message,
     $: k => elements[k] || (elements[k] = { style: {} }), tween: (el, v) => { el.textContent = String(v); },
@@ -2544,7 +2592,7 @@ cases['stats-availability'] = async function () {
 cases['day-stats-no-sample'] = async function () {
   const S = { stats: {} }, statsErrors = {}, elements = {};
   let reply = { range: 'today', buckets: [] }, reads = 0, writes = 0;
-  const h = loadSafe(js('stats'), ['loadStats', 'paintDay'], {
+  const h = loadSafe(js('stats'), ['loadStats', 'statsPreview', 'statsScale', 'paintDay'], {
     S, statsReads: {}, statsErrors, today: () => '2026-10-07', api: { get: async () => { reads++; return reply; } },
     $: k => elements[k] || (elements[k] = { style: {} }), errText: e => e.message,
     tween: (el, v) => { writes++; el.textContent = String(v); }, sum: (a, f) => a.reduce((v, x) => v + f(x), 0), gb: n => n, num: Number

@@ -99,9 +99,7 @@ func (m *mergeUsage) retainHistory(mac string, u *usageAcc) {
 		return
 	}
 	u.rollover(day, month, m.day, m.month.Unix())
-	if u.HistSources == m.sources[mac] {
-		u.mergePeriodHistory(m.history, mac, m.day, m.month.Unix())
-	}
+	u.mergePeriodHistory(m.history, mac, m.sources, m.day, m.month.Unix())
 }
 
 // 拆分前换过归属时，新计数只建基线。相同代次才可接续累计。
@@ -116,7 +114,6 @@ func (m *mergeUsage) settle(mac string, st *ctlDevState) *ctlDevState {
 			return nil
 		}
 		st = &ctlDevState{}
-		st.Usage.HistSources = m.sources[mac]
 	}
 	u := &st.Usage
 	m.retainHistory(mac, u)

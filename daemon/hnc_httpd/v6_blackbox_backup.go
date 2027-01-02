@@ -32,6 +32,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"sort"
 	"strconv"
@@ -1793,6 +1794,27 @@ func validateBackupFileSemantics(name string, canon []byte) error {
 	return validateBackupFileSemanticsWithDir("", name, canon)
 }
 
+// JSON 规范化会重排键。结构体解码忽略字段名大小写，冲突时不能让排序决定策略。
+func checkBackupPolicyFields(root map[string]any, fields []string) error {
+	for _, field := range fields {
+		var prior any
+		seen := false
+		for key, v := range root {
+			if !strings.EqualFold(key, field) {
+				continue
+			}
+			if v == nil {
+				return fmt.Errorf("%s 字段不能为空值", field)
+			}
+			if seen && !reflect.DeepEqual(prior, v) {
+				return fmt.Errorf("%s 字段的大小写变体冲突", field)
+			}
+			prior, seen = v, true
+		}
+	}
+	return nil
+}
+
 func validateBackupFileSemanticsWithDir(hncDir, name string, canon []byte) error {
 	if mapped, ok := v6BackupLegacyKeyMap[name]; ok {
 		name = mapped
@@ -1858,7 +1880,7 @@ func validateBackupFileSemanticsWithDir(hncDir, name string, canon []byte) error
 		_, _, err := alert.DecodeConfig(canon)
 		return err
 	case "mac_aliases.json":
-		_, _, err := decodeAliasTable(canon)
+		_, _, err := decodeBackupAliases(hncDir, canon, time.Now().Unix())
 		return err
 	case "dpi_user_rules.json":
 		_, err := decodeDPIUserRules(canon)
@@ -1885,6 +1907,16 @@ func validateBackupFileSemanticsWithDir(hncDir, name string, canon []byte) error
 		_, decodeErr = decodeConnBlocks(canon)
 	case "app_controls.json":
 		_, decodeErr = decodeAppControls(canon)
+	case "dns_takeover.json":
+		_, _, decodeErr = decodeDNSTKConf(canon)
+		if decodeErr == nil {
+			decodeErr = checkBackupPolicyFields(rootObj, dnsTKFields)
+		}
+	case "rmac_policy.json":
+		_, decodeErr = decodeRMACPolicy(canon)
+		if decodeErr == nil {
+			decodeErr = checkBackupPolicyFields(rootObj, rmacPolicyFields)
+		}
 	case "encdns.json":
 		_, decodeErr = decodeEncdns(canon)
 	case "webui_access.json":
@@ -2291,13 +2323,24 @@ func restoreBackupFiles(hncDir string, canonMap map[string][]byte, reload bool, 
 		return nil, err
 	}
 	_, replaceRules := effectiveMap["rules.json"]
-	if replaceRules {
-		raw, err := restoredLocalPolicyState(hncDir, optSrv)
+	aliases := effectiveMap["mac_aliases.json"]
+	var handoffs map[string]usageHandoff
+	meterConfig := len(optSrv) > 0 && (effectiveMap["alerts_config.json"] != nil || effectiveMap["limit_policies.json"] != nil)
+	if replaceRules || aliases != nil || meterConfig {
+		state, pending, err := backupPolicyState(hncDir, optSrv)
 		if err != nil {
 			return nil, err
 		}
-		if raw != nil {
-			effectiveMap[backupLocalCtlState] = raw
+		handoffs = state.Handoffs
+		// 导入规则代表新的手动配置，事务同步清除旧覆盖基线。
+		reset := replaceRules && forgetPolicyOverrides(&state)
+		// 恢复配置可能立即开启设备或全局配额。将本机未落盘的计量起点
+		// 纳入同一事务，避免下轮采样前重启漏计。备份仍不能传入账本。
+		if reset || meterConfig && pending {
+			effectiveMap[backupLocalCtlState], err = json.Marshal(state)
+			if err != nil {
+				return nil, err
+			}
 		}
 	}
 
@@ -2335,6 +2378,11 @@ func restoreBackupFiles(hncDir string, canonMap map[string][]byte, reload bool, 
 	}
 	if err := backupDirCheck(filepath.Join(dataDir, ".json_backups"), false); err != nil && !os.IsNotExist(err) {
 		return nil, err
+	}
+	if aliases != nil {
+		if err := validateRestoredAliases(hncDir, aliases, handoffs); err != nil {
+			return nil, err
+		}
 	}
 	if err := validateRestoredQueues(dataDir, effectiveMap); err != nil {
 		return nil, err
@@ -2719,7 +2767,11 @@ func (s *server) apiBackupPost(w http.ResponseWriter, r *http.Request) {
 	restored, rErr := restoreValidatedBackupBundle(s.hncDir, canonMap, s)
 	if rErr != nil && !restoreCommitted(rErr) {
 		s.actionMu.Unlock()
-		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": rErr.Error()})
+		status := http.StatusBadRequest
+		if errors.Is(rErr, errBackupAliasConflict) {
+			status = http.StatusConflict
+		}
+		writeJSON(w, status, map[string]any{"ok": false, "error": rErr.Error()})
 		return
 	}
 	InvalidateDataplaneReconcileNative(s.hncDir, "")

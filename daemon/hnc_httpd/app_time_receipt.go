@@ -28,7 +28,8 @@ func appTimeOwnerKey(mac string, aliases map[string]string) string {
 	return filterDigest([]byte(resolveMACAlias(aliases, mac)), []byte(strings.Join(members, ",")))[:32]
 }
 
-func (v *filterSync) recordAppTime(dir string, x connSources, prev filterSync, now time.Time) {
+// 返回仍有效的旧凭据，供本轮同步未确认时使用。
+func (v *filterSync) recordAppTime(dir string, x connSources, prev filterSync, now time.Time) (held map[string]string) {
 	if len(v.ActiveApps) == 0 || len(x.apps.TimeLimits) == 0 {
 		return
 	}
@@ -48,6 +49,12 @@ func (v *filterSync) recordAppTime(dir string, x connSources, prev filterSync, n
 			v.TimeBindings = make(map[string]string)
 		}
 		v.TimeBindings[key] = owner
+		if confirmedAppTime(prev, l, now, aliases, present) {
+			if held == nil {
+				held = make(map[string]string)
+			}
+			held[key] = owner
+		}
 		if prev.TimeBindings[key] != owner {
 			commit = true
 		}
@@ -59,12 +66,16 @@ func (v *filterSync) recordAppTime(dir string, x connSources, prev filterSync, n
 			log.Printf("应用达限日表暂未提交，等待刷新重试: %v", err)
 		}
 	}
+	return held
 }
 
 // 部分支持的设备也可能已执行 IPv4 规则。旧版回执没有绑定信息，
 // 仍按原有同日及修改时间检查；新回执在有效别名表发生变化时立即失效。
 func confirmedAppTime(prev filterSync, l appTimeLimit, now time.Time, aliases map[string]string, present bool) bool {
-	if (prev.State != actionStepVerified && prev.State != actionStepPartial) || !prev.HadApps || !prev.ActiveApps[appEvidenceKey(l.MAC, connBlockSrcAppTime, l.AppID)] {
+	if !prev.HadApps || !prev.ActiveApps[appEvidenceKey(l.MAC, connBlockSrcAppTime, l.AppID)] {
+		return false
+	}
+	if prev.State != actionStepVerified && prev.State != actionStepPartial && !(prev.TimeHeld && len(prev.TimeBindings) > 0) {
 		return false
 	}
 	if prev.TimeBindings == nil {

@@ -22,7 +22,11 @@ async function verify(page, html) {
     window.summary = {storage_errors:{domains:'旧件超过 1 MiB', fingerprints:'旧件无法解析', startup:'文件不可读'}};
     downloadExport = (name, link) => downloads.push(link);
     const get = api.get;
-    api.get = async (url, ...args) => url === '/api/dpi_rulepack' ? summary : get.call(api, url, ...args);
+    api.get = async (url, ...args) => {
+      if (url !== '/api/dpi_rulepack') return get.call(api, url, ...args);
+      if (window.failSummary) throw Error('规则摘要暂不可用');
+      return summary;
+    };
     api.action = async () => ({ok:false, error:'域名后缀超过 5000 条'});
     api.post = async (url, body) => {
       requests.push({url, body});
@@ -60,9 +64,25 @@ async function verify(page, html) {
   await body.locator('#rpack-file').setInputFiles({name:'sample.json', mimeType:'application/json', buffer:Buffer.from(raw)});
   await body.locator('#rpack-note').fill('个人备注');
   await body.locator('#rpack-text').fill('保留这份草稿');
+  const checkDraft = async () => {
+    assert.equal(await body.locator('#rpack-file').evaluate(x => x.files[0]?.name), 'sample.json');
+    assert.equal(await body.locator('#rpack-note').inputValue(), '个人备注');
+    assert.equal(await body.locator('#rpack-text').inputValue(), '保留这份草稿');
+  };
   await page.evaluate(async () => { RENDER.apps(false); await loadRulepack(); });
-  assert.equal(await body.locator('#rpack-file').evaluate(x => x.files[0]?.name), 'sample.json');
-  assert.equal(await body.locator('#rpack-note').inputValue(), '个人备注');
+  await checkDraft();
+  await page.locator('[data-seg=apps-sub] [data-v=active]').tap();
+  assert(await body.isHidden());
+  await page.locator('[data-seg=apps-sub] [data-v=rules]').tap();
+  await body.locator('#rpack-text').waitFor();
+  await checkDraft();
+  await page.evaluate(() => { window.failSummary = true; return loadRulepack(); });
+  assert.match(await body.innerText(), /规则摘要暂不可用/);
+  await page.evaluate(() => { window.failSummary = false; });
+  await body.locator('[data-act=rpack-retry]').tap();
+  await body.locator('#rpack-file').waitFor();
+  await checkDraft();
+  console.log('PASS 切换子页、摘要失败再重读后保留备注、粘贴草稿及可提交的原文件');
   await body.locator('[data-act=rpack-import]').tap();
   await page.waitForFunction(() => $('#rpack-rep').textContent.includes('新增 1000'));
   assert.equal(await body.locator('#rpack-file').evaluate(x => x.files.length), 0);
@@ -170,6 +190,101 @@ async function verify(page, html) {
   assert.deepEqual(notices, expected);
   assert.deepEqual(errors, []);
   console.log('PASS 导入、清除和撤销遇采集器刷新失败均提示恢复方式，正常回执不留误报');
+  await page.evaluate(() => {
+    api.post = () => new Promise((resolve, reject) => {
+      window.ackImport = fail => fail ? reject(Error('导入失败')) : resolve({ok:true,added:{domain_rules:1,suffixes:1}});
+    });
+    api.action = async name => {
+      if (name !== 'dpi_rulepack_clear') throw Error(name);
+      summary = {imported:{}};
+      return {ok:true};
+    };
+  });
+  for (const fail of [false,true]) {
+    await page.evaluate(() => {
+      window.ackImport = null;
+      summary = {imported:{domain_rules:1}};
+      return loadRulepack();
+    });
+    await body.locator('#rpack-text').fill(raw);
+    await body.locator('[data-act=rpack-import]').tap();
+    await page.waitForFunction(() => !!window.ackImport);
+    await page.evaluate(() => loadRulepack());
+    assert(await body.locator('[data-act=rpack-import]').isDisabled());
+    await body.locator('[data-act=rpack-clear]').tap();
+    await page.locator('#cf-ok').tap();
+    await body.locator('[data-act=rpack-clear]').waitFor({state:'detached'});
+    await page.evaluate(fail => ackImport(fail),fail);
+    await page.waitForFunction(() => !document.querySelector('[data-act=rpack-import]').disabled);
+    assert.equal(await body.locator('#rpack-rep').innerText(),'');
+    assert.equal(await page.locator('#toast-t').innerText(),'已清除导入的规则');
+    assert.equal(await body.locator('#rpack-text').inputValue(),raw);
+  }
+  console.log('PASS 迟到的导入回执不覆盖清除结果，不清空草稿');
+
+  const write=async clear=>{
+    await body.locator('[data-act=rpack-'+(clear?'clear':'import')+']').tap();
+    if (clear) await page.locator('#cf-ok').tap();
+  };
+  for (const clearFirst of [false,true]) {
+    await page.evaluate(() => {
+      summary={imported:{domain_rules:1,suffixes:1}};
+      window.packWrites=[];
+      window.resumePack=null;
+      const commit=async clear=>{
+        packWrites.push(clear);
+        if (packWrites.length===1) await new Promise(resolve=>{window.resumePack=resolve;});
+        const count=clear?0:summary.imported.domain_rules+1;
+        summary={imported:{domain_rules:count,suffixes:count}};
+        return clear?{ok:true}:{ok:true,added:{domain_rules:1,suffixes:1}};
+      };
+      api.post=()=>commit(false);
+      api.action=()=>commit(true);
+      return loadRulepack();
+    });
+    await body.locator('#rpack-text').fill(raw);
+    await write(clearFirst);
+    await page.waitForFunction(()=>!!window.resumePack);
+    await write(!clearFirst);
+    await page.waitForFunction(clear=>S.rpack.imported.domain_rules===(clear?2:0),clearFirst);
+    await page.evaluate(()=>resumePack());
+    await page.waitForFunction(()=>!document.querySelector('#rpack-body [aria-busy=true]'));
+    assert.deepEqual(await page.evaluate(()=>packWrites),[clearFirst,!clearFirst]);
+    assert.match(await body.locator('#rpack-rep').innerText(),/冲突/);
+    assert.match(await page.locator('#toast-t').innerText(),/冲突/);
+    assert.equal(await body.locator('[data-act=rpack-clear]').isVisible(),!clearFirst);
+    assert.equal(await body.locator('#rpack-text').inputValue(),raw);
+    assert.match(await body.innerText(),clearFirst?/已导入 0 个域名/:/已导入 1 个域名/);
+  }
+  console.log('PASS 服务端反序执行导入和清除时，按最新摘要提示冲突，保留草稿且不重放');
+
+  await page.evaluate(()=>{
+    api.post=async()=>{
+      summary={imported:{domain_rules:1,suffixes:1}};
+      window.failSummary=true;
+      return {ok:true,added:summary.imported};
+    };
+  });
+  await write(false);
+  await body.locator('[data-act=rpack-retry]').waitFor();
+  assert.match(await page.locator('#toast-t').innerText(),/未确认/);
+  await page.evaluate(()=>{window.failSummary=false;});
+  await body.locator('[data-act=rpack-retry]').tap();
+  await body.locator('[data-act=rpack-clear]').waitFor();
+  assert.equal(await body.locator('#rpack-text').inputValue(),raw);
+  await page.evaluate(()=>{
+    api.action=async()=>{
+      summary={imported:{domain_rules:0,suffixes:0}};
+      throw Error('清除回执中断');
+    };
+  });
+  await write(true);
+  await page.waitForFunction(()=>!document.querySelector('#rpack-body [aria-busy=true]'));
+  assert.match(await body.locator('#rpack-rep').innerText(),/清除回执中断/);
+  assert.equal(await body.locator('[data-act=rpack-clear]').count(),0);
+  assert.equal(await body.locator('#rpack-text').inputValue(),raw);
+  console.log('PASS 写回执中断后按摘要显示存量，读回失败可原地重试，保留草稿');
+  assert.deepEqual(errors, []);
 }
 
 (async () => {

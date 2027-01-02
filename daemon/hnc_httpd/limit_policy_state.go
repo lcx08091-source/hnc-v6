@@ -30,6 +30,7 @@ func (s *ctlDevState) resetAttempt() {
 	s.LastApplyStatus = ""
 	s.LastApplySteps = nil
 	s.LastApplyAt = 0
+	s.lastApplyMono, s.lastApplyBoot = 0, 0
 	s.LastTried = limitRule{}
 	s.RetryCount = 0
 }

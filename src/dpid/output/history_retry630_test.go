@@ -100,14 +100,25 @@ func TestHistoryRetryLimit630(t *testing.T) {
 	second := zero.Add(2 * time.Minute)
 	feedHistory620(t, w, second, 120, 12)
 	h.Tick(second)
+	if c, err := ReadHistoryCoverage(h.dir); err != nil || !c.Missing(first.Unix(), first.Unix(), false) {
+		t.Fatalf("未标记最早受阻时间 %+v %v", c, err)
+	}
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
 	after := zero.Add(30 * time.Minute)
 	h.Tick(after)
-	expectHistory620(t, h, after, 1020, 93)
-	b, err := os.ReadFile(filepath.Join(HistoryDir, "stats.write_err"))
-	if err != nil || !bytes.HasPrefix(b, []byte(first.Format(time.RFC3339)+": ")) {
-		t.Fatalf("缺少分时误差提示 %q %v", b, err)
+	NewHistorySampler(NewWriter("", "test")).Tick(after.Add(time.Minute))
+	rows := archivedHistory(t)
+	if len(rows) != historyRetryRows+1 {
+		t.Fatalf("丢失或重复入账 %d 行", len(rows))
+	}
+	// 同一小时的增量仍有可信事件时间，不能改写为恢复后的次日。
+	last := rows[len(rows)-1]
+	if last.Ts != second.Unix() || last.TX != 1020 || last.RX != 93 || !last.EventTime || last.TimeUncertain {
+		t.Fatalf("满队列恢复后的事件 %+v", last)
+	}
+	if c, err := ReadHistoryCoverage(h.dir); err != nil || c.Missing(first.Unix(), after.Unix(), false) {
+		t.Fatalf("可恢复的增量不应留下缺口 %+v %v", c, err)
 	}
 }

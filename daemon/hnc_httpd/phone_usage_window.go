@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"maps"
+	"slices"
 	"time"
 
 	"hnc.io/dpid/tzlocal"
@@ -67,16 +68,18 @@ func puBillingAt(dir string, e *puEngine, now time.Time) (time.Time, error) {
 // 与接口计数器同时提交，只证明本次连续采样区间。零流量日无须写空日账，
 // Recorded 列出本账期可能需要的非空日，防止日账丢失也被当成零流量。
 type puCoverage struct {
-	From     int64           `json:"from"`
-	FromNsec int             `json:"from_nsec,omitempty"`
-	Through  int64           `json:"through"`
-	Recorded map[string]bool `json:"recorded,omitempty"`
+	ManualDays []int64         `json:"manual_days,omitempty"` // 同次开机尚未核验补采的计费日零点
+	From       int64           `json:"from"`
+	FromNsec   int             `json:"from_nsec,omitempty"`
+	Through    int64           `json:"through"`
+	Recorded   map[string]bool `json:"recorded,omitempty"`
 }
 
 func (e *puEngine) sampleCoverage() puCoverage {
 	e.mu.Lock()
 	c, loaded := e.coverage, e.loaded.Load()
 	c.Recorded = maps.Clone(c.Recorded)
+	c.ManualDays = slices.Clone(c.ManualDays)
 	e.mu.Unlock()
 	if !loaded && c.Through == 0 {
 		if saved, err := puReadState(e.hncDir); err == nil && saved != nil {
@@ -111,7 +114,7 @@ func (e *puEngine) acceptCounters(now time.Time, next map[string]puCtr, d *puDay
 		}
 	}
 	if !continuous {
-		e.coverage = puCoverage{From: now.Unix(), FromNsec: now.Nanosecond(), Recorded: e.coverage.Recorded}
+		e.coverage.From, e.coverage.FromNsec = now.Unix(), now.Nanosecond()
 	}
 	e.prev, e.baseline = next, true
 	e.coverage.Through = now.Unix()
@@ -153,12 +156,17 @@ func (e *puEngine) acceptCounters(now time.Time, next map[string]puCtr, d *puDay
 	}
 }
 
+func (g puCellGap) crosses(boundary int64) bool {
+	return g.From < boundary && boundary <= g.Until
+}
+
 func (d *puDay) crossesCycleStart(start time.Time) bool {
-	if d.DateUncertain && d.Date == start.Format("20060102") {
-		return true
-	}
+	return d.DateUncertain && d.Date == start.Format("20060102") || d.hasGapAt(start.Unix())
+}
+
+func (d *puDay) hasGapAt(boundary int64) bool {
 	for _, g := range d.CellGaps {
-		if g.From < start.Unix() && start.Unix() <= g.Until {
+		if g.crosses(boundary) {
 			return true
 		}
 	}
@@ -175,7 +183,7 @@ func (c puCoverage) incomplete(start, now time.Time, days []*puDay) bool {
 
 func puUncertainDays(days []*puDay) bool {
 	for _, d := range days {
-		if d.DateUncertain {
+		if d.DateUncertain || d.hasGapAt(d.DayStart) {
 			return true
 		}
 	}

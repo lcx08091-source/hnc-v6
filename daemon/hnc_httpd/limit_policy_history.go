@@ -192,6 +192,10 @@ func sumStatsHistory(dir string, from, to time.Time) map[string]uint64 {
 	return h.day
 }
 
+func (u *usageAcc) hasAliasHistory() bool {
+	return u.HistSources != "" && (u.HistDay > 0 || u.HistMonthRx > 0 || u.HistMonthTx > 0 || u.HistEarlier != nil)
+}
+
 // 配额下限按设备的实际来源集合保存。合法空表表示主动解绑，不能与
 // 有绑定记录时突然丢失的文件混淆。调用者持有控制器锁。
 func (c *limitCtl) needsAliasTableLocked() bool {
@@ -199,12 +203,17 @@ func (c *limitCtl) needsAliasTableLocked() bool {
 		if record.To != "" {
 			return true
 		}
+		for i := range record.Parts {
+			if record.Parts[i].Usage.hasAliasHistory() {
+				return true
+			}
+		}
 	}
 	if len(c.histAliases) != 0 {
 		return true
 	}
 	for _, s := range c.st.Devices {
-		if s.Usage.HistSources != "" && (s.Usage.HistDay > 0 || s.Usage.HistMonthRx > 0 || s.Usage.HistMonthTx > 0 || s.Usage.HistEarlier != nil) {
+		if s.Usage.hasAliasHistory() {
 			return true
 		}
 	}
@@ -223,6 +232,23 @@ func historySources(aliases map[string]string) map[string]string {
 		tags[mac] = strings.Join(old, ",")
 	}
 	return tags
+}
+
+// 只增加别名时，原有用量仍是新组的下限。移除或替换任一旧来源后须重新核实。
+func (u *usageAcc) historySourcesWithin(tag string) bool {
+	if u.HistSources == "" || u.HistSources == tag {
+		return true
+	}
+	if len(u.HistSources) >= len(tag) {
+		return false
+	}
+	current := strings.Split(tag, ",")
+	for old := range strings.SplitSeq(u.HistSources, ",") {
+		if i := sort.SearchStrings(current, old); i == len(current) || current[i] != old {
+			return false
+		}
+	}
+	return true
 }
 
 // 告警去重记录不参与执行决策。只有已经按配额目标下发、读回匹配的规则

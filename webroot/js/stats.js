@@ -35,6 +35,9 @@ function calSimLine(r, sm) {
 
 /* ═════════════════════ 分析页 · 流量统计(原版统计页) ═════════════════════ */
 var RANGE_T = { today: '今日分时', week: '近 7 天', month: '近 30 天' };
+function statsPreview(row) {
+  return row.sim === true ? '模拟' : row.sim_included === true ? '含模拟' : '';
+}
 /* 统计基于可见的 iptables 计数器。应用用量读取 /api/app_usage 的连接表字节。 */
 function loadStats(range, batch) {
   var current = statsReads[range], day = today();
@@ -71,8 +74,12 @@ function loadStats(range, batch) {
       total += b.rx + b.tx;
       return Number.isSafeInteger(total);
     })) throw new Error('热点流量统计不完整');
-    info[range] = { pending: r.clock_pending === true, gap: r.counter_unverified === true,
+    info[range] = { pending: r.clock_pending === true, gap: r.counter_unverified === true, preview: statsPreview(r),
       end: typeof r.window_end === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(r.window_end) ? r.window_end : '' };
+    if (info[range].preview && Number.isSafeInteger(r.sim_rx) && r.sim_rx >= 0 &&
+        Number.isSafeInteger(r.sim_tx) && r.sim_tx >= 0 && r.sim_rx + r.sim_tx <= total) {
+      info[range].previewBytes = '模拟流量 · 下行 ' + bytes(r.sim_rx) + ' · 上行 ' + bytes(r.sim_tx);
+    }
     status[range] = r.data_status || 'ok';
     // 无采样的时段保留横轴位置，不能贡献总量或参与昨日比较。旧后端没有 sampled。
     S.stats[range] = r.data_status === 'empty' ? [] : r.buckets.map(function (b) {
@@ -89,20 +96,38 @@ function loadStats(range, batch) {
   });
   return current.promise;
 }
-// 版式变化或换日重读会重建卡片。只有原卡槽、原配置未变时才接回尚未保存的套餐值。
-function restorePlanDraft(draft) {
-  draft.forEach(function (input) {
-    var next = document.getElementById(input.id);
-    if (next && next !== input && next.defaultValue === input.defaultValue && !next.hasAttribute('data-dirty')) {
-      next.value = input.value;
-      markDirtyInput(next);
-    }
+// 套餐草稿可跨期保留，校准草稿只属于原账期。
+function rememberPlanDraft(root) {
+  var draft = [];
+  $$('.pu-sim-editor input, #pu-set input', root).forEach(function (el) {
+    var sent = puSaving && puSaving.fields.find(function (f) { return f.el === el; });
+    if (!el.hasAttribute('data-dirty') && !(sent && el.value !== sent.draft)) return;
+    // 未完成的数字和主动清空的 value 都是空串，保留原输入框才能区分。
+    draft.push({ el: el, key: el.closest('label').dataset.mkey, submitted: sent && sent.submitted });
   });
+  if (draft.length) root._planDraft = draft;
+}
+function restorePlanDraft(root) {
+  var c = S.pu[S.puPeriod];
+  if (!root._planDraft || !c || !c.r) return;
+  root._planDraft.forEach(function (input) {
+    var el = input.el, next = document.getElementById(el.id);
+    if (!next || next === el || next.hasAttribute('data-dirty') || next.closest('label').dataset.mkey !== input.key) return;
+    // 只接回基准未变或刚刚由本次提交更新的字段。
+    if (next.defaultValue !== el.defaultValue) {
+      if (next.defaultValue !== input.submitted || el.validity.badInput) return;
+      el.defaultValue = next.defaultValue;
+      el.dataset.dirtyBase = next.defaultValue;
+    }
+    markDirtyInput(el);
+    next.replaceWith(el);
+  });
+  root._planDraft = null;
 }
 function renderStats(anim1) {
   var old = $('#aseg-body');
   var switching = old && old.classList.contains('focus-data') !== focusLayout();
-  var draft = switching ? $$('.pu-sim-editor input[data-dirty="1"]', old) : [];
+  if (switching) rememberPlanDraft(old);
   // 诊断表单在三种版式中分属不同的父节点，保留手填时间、备注及正在加载的结果。
   var changingLayout = old && (switching || old.classList.contains('fd-stack') !== fusionLayout());
   var exportFold = changingLayout && S.aseg === 'dpi' && $('[data-foldkey="dpiexp"]', old);
@@ -116,7 +141,7 @@ function renderStats(anim1) {
     if (slot && slot !== exportFold) slot.replaceWith(exportFold);
   }
   placeSegs(p);
-  restorePlanDraft(draft);
+  if (switching) restorePlanDraft($('#aseg-body'));
   if (anim1) stagger($('.wrap', p));
   // 启动预绘、主题和屏幕尺寸变化都可能走到这里。只重画已有结果，
   // 数据读取由进入分析页或切换子页的入口负责。
@@ -131,14 +156,21 @@ var PU_C = { cell: 'var(--blue)', wifi: 'var(--cyan)', hotspot: 'var(--orange)',
 function phoneClockPending(c) {
   return !!(c && c.r && c.r.sources && c.r.sources.clock_pending);
 }
+function phoneCycleKey(r) {
+  return r.cycle_start || r.cycle_start_date || r.cycle_end || '';
+}
+function phoneCycleEnded(c) {
+  var end = c && c.r && num(c.r.cycle_end) * 1000;
+  return !!(end && c.at < end && Date.now() >= end);
+}
 function loadPhoneUsage(period, force) {
   var cache = S.pu, c = cache[period], dk = new Date().toDateString();
   if (puRead && puRead.cache === cache && puRead.period === period && puRead.dk === dk) return puRead.promise;
-  if (c && !c.err && !force && !phoneClockPending(c) && c.dk === dk && Date.now() >= c.at && Date.now() - c.at < 60000) {
+  if (c && !c.err && !force && !phoneClockPending(c) && !phoneCycleEnded(c) && c.dk === dk && Date.now() >= c.at && Date.now() - c.at < 60000) {
     puRead = null;
     return Promise.resolve(c);
   }
-  var slot = puRead = { cache: cache, period: period, dk: dk };
+  var slot = puRead = { cache: cache, period: period, dk: dk, at: Date.now() };
   slot.promise = api.get('/api/phone_usage', { period: period }, { timeout: 10000 }).then(function (r) {
     if (puRead !== slot || S.pu !== cache || dk !== new Date().toDateString()) return;
     var cfg = r && r.config;
@@ -148,8 +180,12 @@ function loadPhoneUsage(period, force) {
         !r.totals || !['cellular', 'wifi', 'hotspot', 'local'].every(function (k) {
           var t = r.totals[k]; return t && Number.isFinite(t.total) && t.total >= 0;
         })) throw new Error('套餐配置或流量统计不完整，请重新读取');
+    var snapshot = JSON.stringify([r.cycle_start, r.cycle_start_date, r.cycle_end, cfg, r.sources && r.sources.clock_pending, r.sim_included]);
+    Object.keys(cache).forEach(function (key) {
+      if (cache[key].snapshot !== snapshot) delete cache[key];
+    });
     S.puCfg = cfg;
-    cache[period] = { at: Date.now(), dk: dk, r: r };
+    cache[period] = { at: slot.at, dk: dk, r: r, snapshot: snapshot };
   }).catch(function (e) {
     if (puRead !== slot || S.pu !== cache || dk !== new Date().toDateString()) return;
     S.puCfg = null;
@@ -308,9 +344,10 @@ function puBodyParts() {
     var slotN = num(sm && sm.slot);
     return slotN >= 1 && slotN <= (maxSlots || 2);
   });
-  var unattrBytes = num(r.unattributed_cycle_bytes) || num(r.unattributed_cell_bytes);
+  var cycleUnknown = puByteCount(r.unattributed_cycle_bytes), windowUnknown = puByteCount(r.unattributed_cell_bytes);
   var plans = sims.map(function (sm) { return puPlanProgress(sm, warn); });
-  var simCardsHtml = sims.length ? '<div>' + sims.map(function (sm, i) {
+  // 对账提示和校准说明会增减。按卡槽保留编辑器，只有校准输入随账期更换。
+  var simCardsHtml = sims.length ? '<div data-mkey="pu-sims">' + sims.map(function (sm, i) {
     var slotN = num(sm.slot);
     var carrierStr = String(sm.carrier || '').trim();
     var customStr = String(sm.custom_name || '').trim();
@@ -319,22 +356,22 @@ function puBodyParts() {
     else if (carrierStr || customStr) lab += ' · ' + (carrierStr || customStr);
     var p = plans[i], plan = p.plan, used = p.used;
     var configured = cfg['plan_sim' + slotN + '_gb'];
-    var planGB = num(configured, plan ? gb(plan) : 0);
+    var planGB = plan != null && Math.round(configured * 1073741824) !== plan ? gb(plan) : num(configured);
     var canEdit = slotN === 1 || slotN === 2;
     var editing = canEdit && S.puEditSlot === slotN;
     var ancVal = slotN === 1 ? cfg.anchor_sim1_gb : cfg.anchor_sim2_gb;
     var editBtn = canEdit ? '<button type="button" class="pu-sim-act press" data-act="pu-sim-edit" data-slot="' + slotN + '">' + (editing ? '收起' : (plan ? '改套餐 · 校准' : '+ 设套餐')) + '</button>' : '';
     var editorHtml = editing ? (
-      '<div class="pu-sim-editor" data-sim-box="' + slotN + '">' +
+      '<div class="pu-sim-editor" data-sim-box="' + slotN + '" data-mkey="pu-editor-' + slotN + '">' +
         '<div class="note" style="font-weight:600;color:var(--text-1)">快捷设定卡' + slotN + ' 月套餐容量（0 = 不设上限）</div>' +
         '<div class="pu-pre-chips">' + [0, 30, 50, 100, 200, 300].map(function (g0) {
-          return '<button type="button" class="press' + (Math.abs(planGB - g0) < 0.01 ? ' on' : '') + '" data-pu-pre="' + g0 + '" data-slot="' + slotN + '">' + (g0 ? g0 + ' GB' : '不设套餐') + '</button>';
+          return '<button type="button" class="press" data-pu-pre="' + g0 + '" data-slot="' + slotN + '">' + (g0 ? g0 + ' GB' : '不设套餐') + '</button>';
         }).join('') + '</div>' +
         '<div class="grid2">' +
           '<label class="field">卡' + slotN + ' 套餐上限<span class="box"><input type="number" min="0" max="100000" step="any" inputmode="decimal" id="pu-in-plan-' + slotN + '" value="' + (planGB || '') + '" placeholder="填 0 为不限"><span class="u">GB</span></span></label>' +
           '<label class="field">每月计费日<span class="box"><input type="number" min="1" max="28" inputmode="numeric" id="pu-in-bd-' + slotN + '" value="' + num(cfg.billing_day, 1) + '"><span class="u">号</span></span></label>' +
         '</div>' +
-        '<label class="field">运营商掌厅当前已用校准（可选，解决免流包或半途装机误差）<span class="box"><input type="number" min="0" max="100000" step="any" inputmode="decimal" id="pu-in-anc-' + slotN + '" value="' + (ancVal != null && isFinite(Number(ancVal)) && Number(ancVal) >= 0 ? String(num(ancVal)) : '') + '" placeholder="留空自动统计"><span class="u">GB</span></span></label>' +
+        '<label class="field" data-mkey="anchor:' + esc(phoneCycleKey(r)) + '">运营商掌厅当前已用校准（可选，解决免流包或半途装机误差）<span class="box"><input type="number" min="0" max="100000" step="any" inputmode="decimal" id="pu-in-anc-' + slotN + '" value="' + (ancVal != null && isFinite(Number(ancVal)) && Number(ancVal) >= 0 ? String(num(ancVal)) : '') + '" placeholder="留空自动统计"><span class="u">GB</span></span></label>' +
         '<div class="btns"><button type="button" class="btn sec press" data-act="pu-sim-edit" data-slot="0">取消</button><button type="button" class="btn pri press" data-act="pu-inline-save" data-slot="' + slotN + '">保存卡' + slotN + ' 设置</button></div>' +
       '</div>'
     ) : '';
@@ -353,12 +390,14 @@ function puBodyParts() {
       usage + calSimLine(r, sm) +
       '<div class="note">' + (S.puPeriod === 'cycle' ? '' : '所选时段 ' + puCardBytes(sm.total) + ' · ') + '其中热点分摊 ' + puCardBytes(sm.hotspot_total) + '</div>' + editorHtml + '</div>';
   }).join('') + '</div>' : '<div class="note">这段时间还没有蜂窝流量记录</div>';
-  var extra = '';
-  if (unattrBytes > 0) {
-    var unattrMB = Math.max(0.01, unattrBytes / 1048576);
-    var unattrMbTxt = trim0((unattrMB >= 10 ? unattrMB.toFixed(1) : unattrMB.toFixed(2)));
-    extra = '<div class="note" style="margin-top:-4px">另含开机瞬态未归属卡槽蜂窝流量 ' + unattrMbTxt + ' MB（已计入总账期，不单独拆卡）</div>';
+  var unknown = [];
+  if (windowUnknown > 0 && (S.puPeriod !== 'cycle' || cycleUnknown == null)) {
+    unknown.push('所选时段原始记录中未归属卡槽的蜂窝流量 ' + bytes(windowUnknown) + '，对账后可能已分配到卡。');
   }
+  if (cycleUnknown > 0 || (cycleUnknown === 0 && unknown.length)) {
+    unknown.push('本账期未归属卡槽的蜂窝流量 ' + bytes(cycleUnknown) + '。');
+  }
+  var extra = unknown.length ? '<div class="note" style="margin-top:-4px">' + unknown.join('<br>') + '</div>' : '';
   var overview = '<div class="pu-tiles">' + [['蜂窝', g('cellular'), PU_C.cell], ['Wi-Fi', g('wifi'), PU_C.wifi], ['热点', g('hotspot'), PU_C.hotspot]].map(function (x) {
     return '<div class="pu-tile"><div class="l"><i style="background:' + x[2] + '"></i>' + x[0] + '</div><div class="v num">' + bytes(x[1]) + '</div></div>'; }).join('') + '</div>';
   var lo = g('local'), hs = g('hotspot'), tot = lo + hs;
@@ -407,7 +446,7 @@ function puBodyParts() {
       (showLocal ? '<span><i style="background:' + PU_C.local + '"></i>本机合计</span>' : '') +
       '<span><i style="background:' + PU_C.hotspot + '"></i>热点</span></div></div>';
   }
-  var note = '<div class="note">本机 = 上游（蜂窝 + Wi-Fi）− 热点设备，是近似值；套餐百分比永远按计费周期算。' + (src.sim_detect && src.sim_detect !== 'ok' ? '当前暂未识别上网卡槽，瞬态蜂窝流量已计入总账期。' : '') + (src.error ? ' 采样出错：' + esc(src.error) : '') + '</div>';
+  var note = '<div class="note">本机 = 上游（蜂窝 + Wi-Fi）− 热点设备，是近似值；套餐百分比永远按计费周期算。' + (src.sim_detect && src.sim_detect !== 'ok' ? '当前暂未识别上网卡槽。' : '') + (src.error ? ' 采样出错：' + esc(src.error) : '') + '</div>';
   if (src.history_incomplete || src.history_note) note += '<div class="note warn">' + esc(src.history_note || '本机用量记录不完整，仅列已记录的部分。') + '</div>';
   if (src.date_note) note += '<div class="note warn">' + esc(src.date_note) + '</div>';
   if (src.clock_pending) note += '<div class="note warn">系统时间待确认，暂时显示上次可信日期的用量。</div>';
@@ -434,20 +473,24 @@ function puSetHtml() {
     (c.use_netstats != null ? '<div class="note" style="margin:6px 0 -2px;font-weight:600;color:var(--text-2)">数据来源</div>' + seg('pu-ns', [['auto', '自动'], ['prefer', '以系统为准'], ['off', '仅 HNC']], ['auto', 'prefer', 'off'].indexOf(c.use_netstats) >= 0 ? c.use_netstats : 'auto', 'small') +
       '<div class="note">自动模式优先用 HNC，必要时按卡切换到系统统计。选择「以系统为准」后，本期用量和提醒优先用系统统计，缺少有效数据时用 HNC。「仅 HNC」关闭系统对账。</div>' : '');
 }
+function paintPlanPreset() {
+  var value = this.validity && this.validity.badInput ? NaN : Number(this.value), plan = Math.round(value * 1073741824);
+  $$('[data-pu-pre]', this.closest('.pu-sim-editor')).forEach(function (button) {
+    var preset = Number(button.dataset.puPre);
+    button.classList.toggle('on', preset ? plan === preset * 1073741824 : value === 0);
+  });
+}
 function paintPU() {
+  // 切换时段可能先于保存回执读到新值，先更新已提交字段的基准，保留之后的输入。
+  syncPuDrafts(puSaving, S.puCfg, false);
   // 切换时段时新数据还没回来 → 保留旧内容(变淡)而不是先换成「加载中…」再撑开, 避免整页上下跳; 回来后就地 morph
-  var b = $('#pu-body'), folds = $('#pu-folds');
+  var b = $('#pu-body'), folds = $('#pu-folds'), st = $('#pu-set');
   if (b) {
     var waiting = b._puCache === S.pu && !S.pu[S.puPeriod] && (folds || b).querySelector('.pu-tiles, .pu-sim-editor');
     b.style.opacity = waiting ? '.55' : '';
     if (folds) folds.style.opacity = b.style.opacity;
     if (!waiting) {
-      if (b._puCache !== S.pu && !S.pu[S.puPeriod]) {
-        var draft = $$('.pu-sim-editor input[data-dirty="1"]', folds || b);
-        if (draft.length) b._planDraft = draft.map(function (el) {
-          return { id: el.id, value: el.value, defaultValue: el.defaultValue };
-        });
-      }
+      if (b._puCache !== S.pu && (!S.pu[S.puPeriod] || S.pu[S.puPeriod].err)) rememberPlanDraft($('#aseg-body'));
       b._puCache = S.pu;
       var pending = phoneClockPending(S.pu[S.puPeriod]);
       setReading($('[data-seg="pu-period"] [data-v="today"]'), pending ? '1 天' : '今天');
@@ -455,17 +498,18 @@ function paintPU() {
       var parts = puBodyParts();
       morph(b, parts.summary);
       if (folds) morph(folds, parts.folds || '');
-      if (b._planDraft && S.pu[S.puPeriod] && S.pu[S.puPeriod].r) {
-        restorePlanDraft(b._planDraft);
-        b._planDraft = null;
+      if (st && !st._filled) {
+        morph(st, puSetHtml()); st._filled = true; placeSegs(st);
+      }
+      restorePlanDraft($('#aseg-body'));
+      var input = S.puEditSlot && $('#pu-in-plan-' + S.puEditSlot);
+      if (input) {
+        input.oninput = paintPlanPreset;
+        paintPlanPreset.call(input);
       }
     }
   }
   var ss = $('#pu-set-s'); if (ss) ss.textContent = puSetSummary();
-  var st = $('#pu-set');
-  if (st && !st._filled && (S.puCfg || !st.querySelector('input:focus'))) {
-    morph(st, puSetHtml()); st._filled = true; placeSegs(st);
-  }
 }
 function refreshPU(force) { var seq = ++puRefreshSeq; paintPU(); return loadPhoneUsage(S.puPeriod, force).then(function () { if (seq === puRefreshSeq && S.page === 'stats' && S.aseg === 'stats') paintPU(); }); }
 // 后端只修改请求中包含的字段。尤其不能在仅改套餐时重置运营商校准基点。
@@ -484,9 +528,9 @@ function puFormParams(slot, fields) {
     if (blank != null && raw !== '' && (!Number.isFinite(val) || val < 0 || val > max)) {
       throw new Error(label + '请输入 0 到 ' + max + ' GB');
     }
-    var prev = S.puCfg[key];
-    if (fields) fields.push({ key: key, el: el, draft: raw, blank: blank });
-    if ((prev == null ? blank : Number(prev)) !== val) p[key] = String(val);
+    if (fields) fields.push({ key: key, el: el, draft: raw, blank: blank, submitted: val === blank ? '' : String(val) });
+    var prev = el.defaultValue === '' ? blank : Number(el.defaultValue);
+    if (el.dataset.dirty === '1' && prev !== val) p[key] = String(val);
   };
   if (slot == null) {
     field('pu-bd', 'billing_day', '计费日', 28);
@@ -502,7 +546,15 @@ function puFormParams(slot, fields) {
 }
 
 // 数据来源、套餐和单卡编辑共享同一份配置。回读之前不改变选项或关闭编辑器。
-var puSaving = false;
+var puSaving = null;
+function syncPuDrafts(save, cfg, accepted) {
+  if (!save || save.session !== S.dpiSession || !cfg) return;
+  save.fields.forEach(function (f) {
+    if (f.el.validity.badInput) return;
+    var n = cfg[f.key];
+    syncNumberDraft(f.el, f.draft, n === null ? f.blank : n, accepted, f.blank);
+  });
+}
 function puSave(btn, slot, source) {
   var p, fields = [], session = S.dpiSession, failure;
   function active() {
@@ -516,18 +568,22 @@ function puSave(btn, slot, source) {
   catch (e) { toast(errText(e), 'err'); return; }
   var keys = Object.keys(p);
   if (!keys.length) { toast('套餐设置没有变化'); return; }
-  puSaving = true;
+  if (slot && p['anchor_sim' + slot + '_gb'] != null && phoneCycleEnded(S.pu[S.puPeriod])) {
+    toast('计费周期已变化，请核对本期校准后再保存', 'warn');
+    return refreshPU(true);
+  }
+  var cycle = phoneCycleKey(S.pu[S.puPeriod].r);
+  var save = puSaving = { session: session, fields: fields.filter(function (f) { return f.key in p; }) };
   var task = api.action('phone_usage_set', p).catch(function (e) {
     failure = e;
   }).then(function () {
     if (session !== S.dpiSession) return;
     // 丢弃写入前各周期的快照和在途读取。离开账单后由下次进入负责重读。
     S.pu = {}; puRead = null; puRefreshSeq++;
-    if (active()) return loadPhoneUsage(S.puPeriod, true);
+    if (active()) return loadPhoneUsage(S.puPeriod, true).then(function () { return S.pu[S.puPeriod]; });
   });
   return busyWhile(btn, task).then(function (data) {
-    puSaving = false;
-    if (session !== S.dpiSession) return;
+    if (session !== S.dpiSession) { puSaving = null; return; }
     var cfg = data && data.r && data.r.config;
     var accepted = !failure && cfg && keys.every(function (k) {
       if (k === 'use_netstats') return cfg[k] === p[k];
@@ -535,15 +591,13 @@ function puSave(btn, slot, source) {
       return cfg[k] === Number(p[k]);
     });
     // 用户可能已继续输入，甚至切到另一张卡。只推进原表单中已提交字段的基准。
-    var editing = fields.some(function (f) { return !f.el.isConnected || f.el.value !== f.draft; });
-    if (cfg) fields.forEach(function (f) {
-      if (!(f.key in p)) return;
-      var n = cfg[f.key];
-      syncNumberDraft(f.el, f.draft, n === null ? f.blank : n, accepted, f.blank);
-    });
-    if (accepted && slot && S.puEditSlot === slot && !editing) S.puEditSlot = 0;
+    var edits = fields.filter(function (f) { return !f.el.isConnected || f.el.value !== f.draft; });
+    syncPuDrafts(save, cfg, accepted);
+    if (accepted && slot && S.puEditSlot === slot && !edits.length) S.puEditSlot = 0;
     if (document.hidden && S.page === 'stats') S.pendingEntry = 'stats';
-    if (active()) {
+    // 后台不发起回读。先撤下未核对的表单，趁提交记录还在保存后续输入。
+    if (active() || (!cfg && edits.length)) {
+      if (!cfg && !puRead) S.puCfg = null;
       var st = $('#pu-set');
       if (st) st._filled = false;
       paintPU();
@@ -552,18 +606,28 @@ function puSave(btn, slot, source) {
         if (rk && active()) morph(rk, hsMonthRankHtml());
       });
     }
+    puSaving = null;
     if (failure) toast(errText(failure), 'err');
     else if (!cfg) toast('已提交，未能核对最新套餐配置，请重新读取', 'warn');
     else if (!accepted) toast('读回的套餐设置与提交值不一致，请核对', 'warn');
     else if (source) toast('流量数据来源：' + btn.textContent);
-    else toast((slot ? '已保存卡' + slot + ' 设置' : '已保存套餐设置') +
-      (editing && btn.isConnected ? '，后续修改待保存' : ''));
-  }).catch(function (e) { puSaving = false; toast(errText(e), 'err'); });
+    else {
+      var expired = false, pending = false;
+      if (edits.length && (slot ? $('#pu-in-plan-' + slot) : btn.isConnected)) {
+        // 同一编辑器内，跨期会换掉校准框。按重画后的表单判断还有哪些改动待保存。
+        expired = cycle !== phoneCycleKey(data.r) && edits.some(function (f) {
+          return f.key.indexOf('anchor_') === 0 && !f.el.isConnected && f.el.value !== f.draft;
+        });
+        try { pending = Object.keys(puFormParams(slot)).length > 0; }
+        catch (_) { pending = true; } // 还没输入完整的草稿
+      }
+      toast((slot ? '已保存卡' + slot + ' 设置' : '已保存套餐设置') +
+        (expired ? '，计费周期已变化，请重新核对校准' : '') + (pending ? '，后续修改待保存' : ''), expired ? 'warn' : '');
+    }
+  }).catch(function (e) { puSaving = null; toast(errText(e), 'err'); });
 }
 function billingPeriodChanged() {
-  if (S.billingDate !== today()) return true;
-  var c = S.pu[S.puPeriod], end = c && c.r && num(c.r.cycle_end) * 1000;
-  return !!(end && c.at < end && Date.now() >= end);
+  return S.billingDate !== today() || phoneCycleEnded(S.pu[S.puPeriod]);
 }
 
 function billingNeedsRead() {
@@ -616,11 +680,11 @@ function statsBody() {
         '<div class="fold"><div><div class="fold-in dfold-in" id="pu-set">' + puSetHtml() + '</div></div></div>' +
       '</div>' + (reports || '') + '</div>';
   }
-  var source = '<div class="note" style="margin:2px 4px 10px">热点用量按可见的内核计数增量汇总，包含未识别应用。硬件分流或采样中断时可能漏计。</div>';
+  var source = '<div class="note" id="chart-source" style="margin:2px 4px 10px"></div>';
   var chart = '<div class="grid2"><div class="glass stat"><div class="l" id="day-rx-label">今日下行</div><div class="v num"><span id="day-rx">—</span><span class="u">GB</span></div><div class="tr" id="day-rx-tr">&nbsp;</div></div>' +
       '<div class="glass stat"><div class="l" id="day-tx-label">今日上行</div><div class="v num"><span id="day-tx">—</span><span class="u">GB</span></div><div class="tr" id="day-tx-tr">&nbsp;</div></div></div>' +
     '<div class="glass chart"><div class="chart-h"><h3 id="chart-title">' + RANGE_T[S.statsRange] + '</h3>' + seg('range', [['today', '分时'], ['week', '7d'], ['month', '30d']], S.statsRange, 'small') + '</div>' +
-      '<div class="bars" id="bars"></div><div class="axis" id="axis"></div>' +
+      '<div class="chart-plot"><div class="bars" id="bars"></div><div class="axis" id="axis"></div></div>' +
       '<div class="legend"><span><i style="background:var(--rx)"></i>下行</span><span><i style="background:var(--tx)"></i>上行</span><span style="margin-left:auto;color:var(--text-3)">点柱子看数值</span></div></div>';
   var breakdown = '<div class="sec"><span>按应用 <small id="st-apps-t">' + RANGE_T[S.statsRange] + ' · 可见流量</small></span></div><div class="glass" id="st-apps"' + (focused ? '' : ' style="padding:12px 14px"') + '><div class="note">加载中…</div></div>';
   var detail = '<div class="glass' + (S.open.detail ? ' open' : '') + '" id="detail"><button class="card-h" data-act="fold" data-key="detail"><span class="tx"><div class="t">流量明细</div><div class="s">只列有流量的时段 · 点开查看</div></span>' + ico('chev', 'chev') + '</button>' +
@@ -698,18 +762,25 @@ function refreshStats() {
     })
     .catch(function (e) { if (seq !== statsRefreshSeq) return; var b = $('#bars'); if (b) morph(b, '<div class="empty" style="position:absolute;inset:0;display:grid;place-items:center">' + esc(errText(e)) + '</div>'); });
 }
+function statsScale(n) {
+  var units = ['B', 'KB', 'MB', 'GB', 'TB', 'PB'], i = 0, size = 1;
+  while (n >= size * 1024 && i < units.length - 1) { size *= 1024; i++; }
+  return { size: size, unit: units[i] };
+}
 function paintDay() {
   var t = S.stats.today || [], w = S.stats.week || [], status = S.statsStatus || {};
   var info = S.statsInfo || {}, day = info.today || {}, week = info.week || {};
   var remote = day.end && day.end !== today(), prior = remote ? '前一日' : '昨日';
-  var label = day.pending ? '上次记录' : remote ? day.end.slice(5) : '今日';
+  var label = day.end && (day.pending || remote) ? day.end.slice(5) : day.pending ? '上次记录' : '今日';
   var warning = day.pending ? '系统时间待确认' : day.gap ? '计数起点不完整' : '';
   var down = $('#day-rx-label'), up = $('#day-tx-label');
-  if (down) down.textContent = label + '下行';
-  if (up) up.textContent = label + '上行';
+  var preview = day.preview ? ' · ' + day.preview : '';
+  if (down) down.textContent = label + '下行' + preview;
+  if (up) up.textContent = label + '上行' + preview;
   if (!t.some(function (b) { return b.sampled !== false; })) {
     ['rx', 'tx'].forEach(function (dir) {
       var value = $('#day-' + dir), trend = $('#day-' + dir + '-tr');
+      var unit = $('#day-' + dir + ' + .u'); if (unit) unit.textContent = 'GB';
       if (value) {
         if (value._twRaf) { cancelAnimationFrame(value._twRaf); value._twRaf = 0; }
         value.textContent = '—';
@@ -723,11 +794,22 @@ function paintDay() {
     return;
   }
   var rx = sum(t, function (b) { return num(b.rx); }), tx = sum(t, function (b) { return num(b.tx); });
-  tween($('#day-rx'), gb(rx), 2); tween($('#day-tx'), gb(tx), 2);
+  function amount(dir, n) {
+    var value = gb(n), unit = 'GB', decimals = 2;
+    var reference = n === 0 ? Math.max(rx, tx) : n;
+    if (reference > 0 && gb(reference) < 0.01) {
+      var scale = statsScale(reference);
+      value = n / scale.size; unit = scale.unit; decimals = unit === 'MB' ? 1 : 0;
+    }
+    var u = $('#day-' + dir + ' + .u'); if (u) u.textContent = unit;
+    tween($('#day-' + dir), value, decimals);
+  }
+  amount('rx', rx); amount('tx', tx);
   var y = w.length >= 2 && w[w.length - 2].sampled !== false ? w[w.length - 2] : null;
   var partial = warning || (status.today === 'partial' ? label + '仅含部分记录' :
     week.pending || (week.end && day.end && week.end !== day.end) ? '统计日期待核实' :
-    week.gap ? '近 7 天计数起点不完整' : status.week === 'partial' ? '近 7 天仅含部分记录' : '');
+    week.gap ? '近 7 天计数起点不完整' : status.week === 'partial' ? '近 7 天仅含部分记录' :
+    day.preview || (y && statsPreview(y)) ? '预览期间暂停比较' : '');
   [['#day-rx-tr', rx, y && num(y.rx)], ['#day-tx-tr', tx, y && num(y.tx)]].forEach(function (x) {
     var el = $(x[0]); if (!el) return;
     if (partial || !x[2]) {
@@ -745,19 +827,26 @@ function renderBars() {
   var info = (S.statsInfo || {})[S.statsRange] || {};
   var partial = status === 'partial' || info.gap || info.pending;
   var title = S.statsRange === 'today' && info.end && info.end !== today() ? info.end.slice(5) + ' 分时' : RANGE_T[S.statsRange];
-  $('#chart-title').textContent = info.pending ? '系统时间待确认' :
-    title + (info.gap ? ' · 起点不完整' : status === 'partial' ? ' · 部分记录' : '');
+  if (info.pending) {
+    var date = info.end ? (S.statsRange === 'today' ? '' : '截至 ') + info.end.slice(5) : '';
+    title = (date ? date + ' · ' : '') + '系统时间待确认';
+  } else title += info.gap ? ' · 起点不完整' : status === 'partial' ? ' · 部分记录' : '';
+  $('#chart-title').textContent = title + (info.preview ? ' · ' + info.preview : '');
+  var source = $('#chart-source');
+  if (source) source.textContent = info.preview ?
+    (info.previewBytes || '所选时段含模拟流量') + '。模拟部分不计入真实账单。' :
+    '热点用量按可见的内核计数增量汇总，包含未识别应用。硬件分流或采样中断时可能漏计。';
   var tots = data.map(function (b) { return num(b.rx) + num(b.tx); }), mx = Math.max.apply(null, tots.concat([0]));
   if (!data.length || !mx) {
     var sampled = data.some(function (b) { return b.sampled !== false; });
     var note = esc(statsErrors[S.statsRange] || (status === 'loading' ? '读取中…' : sampled ? '该时段未记录到流量增量' : '暂无采样数据'));
-    morph(bars, '<div class="empty" style="position:absolute;inset:0;display:grid;place-items:center;padding-left:30px">' + note + '</div>');
+    morph(bars, '<div class="empty" style="position:absolute;inset:0;display:grid;place-items:center">' + note + '</div>');
     morph($('#axis'), ''); var tb0 = $('#tbl'); if (tb0) morph(tb0, '<div class="empty">' + note + '</div>'); return;
   }
-  var top = niceTop(gb(mx)), grid = '';
-  [0, .5, 1].forEach(function (k) { grid += '<div class="gridl" style="bottom:' + (k * 100) + '%"></div><div class="gridt" style="bottom:calc(' + (k * 100) + '% - 6px)">' + trim0((top * k).toFixed(2)) + (k === 1 ? 'G' : '') + '</div>'; });
+  var scale = statsScale(mx), top = niceTop(mx / scale.size), grid = '';
+  [0, .5, 1].forEach(function (k) { grid += '<div class="gridl" style="bottom:' + (k * 100) + '%"></div><div class="gridt" style="bottom:calc(' + (k * 100) + '% - 6px)">' + trim0((top * k).toFixed(2)) + (k === 1 ? scale.unit[0] : '') + '</div>'; });
   morph(bars, grid + data.map(function (b, i) {
-    var r = gb(b.rx) / top * 100, t = gb(b.tx) / top * 100;
+    var r = b.rx / scale.size / top * 100, t = b.tx / scale.size / top * 100;
     return '<div class="bcol" data-i="' + i + '" data-mkey="bc:' + i + '"><div class="bar tx" style="--i:' + i + ';height:' + (b.tx > 0 ? Math.max(t, .8) : 0).toFixed(2) + '%"></div><div class="bar rx" style="--i:' + i + ';height:' + (b.rx > 0 ? Math.max(r, .8) : 0).toFixed(2) + '%"></div></div>';
   }).join(''));
   morph($('#axis'), timeTicks(data.length, function (i) {
@@ -769,15 +858,17 @@ function renderBars() {
     (partial ? '' : '<th>占比</th>') + '</tr></thead><tbody>' + data.map(function (b, i) {
       var s = tots[i]; if (!s) return '';
       var share = partial ? '' : '<td class="pct"><i style="width:' + (s / mx * 100).toFixed(0) + '%"></i><span>' + (s / tot * 100).toFixed(1) + '%</span></td>';
-      return '<tr><td class="lb">' + esc(b.label) + '</td><td>' + bytes(b.rx) + '</td><td>' + bytes(b.tx) + '</td><td>' + bytes(s) + '</td>' + share + '</tr>';
+      var preview = statsPreview(b);
+      return '<tr><td class="lb">' + esc(b.label) + (preview ? ' · ' + preview : '') + '</td><td>' + bytes(b.rx) + '</td><td>' + bytes(b.tx) + '</td><td>' + bytes(s) + '</td>' + share + '</tr>';
     }).join('') + '</tbody></table>');
 }
 function barTip(col) {
   var bars = $('#bars'), b = (S.stats[S.statsRange] || [])[+col.getAttribute('data-i')]; if (!b) return;
   bars.classList.add('picking'); col.classList.add('pk');
   var tip = document.createElement('div'); tip.className = 'btip';
+  var preview = statsPreview(b);
   tip.innerHTML = b.sampled === false ? esc(b.label) + '<br>暂无采样' :
-    esc(b.label) + '<br><i style="background:var(--rx)"></i>下行 ' + bytes(b.rx) + '<br><i style="background:var(--tx)"></i>上行 ' + bytes(b.tx) + '<br>合计 ' + bytes(num(b.rx) + num(b.tx));
+    esc(b.label) + (preview ? ' · ' + preview : '') + '<br><i style="background:var(--rx)"></i>下行 ' + bytes(b.rx) + '<br><i style="background:var(--tx)"></i>上行 ' + bytes(b.tx) + '<br>合计 ' + bytes(num(b.rx) + num(b.tx));
   var br = bars.getBoundingClientRect(), cr = col.getBoundingClientRect();
   tip.style.left = Math.min(Math.max(cr.left - br.left + cr.width / 2, 70), br.width - 70) + 'px';
   bars.appendChild(tip);
@@ -1502,6 +1593,7 @@ function discAct(act) {
     if (!name) { toast('先填应用名称', 'warn'); $('#dc-name').focus(); return; }
     if (!sufs.length) { toast('至少保留一个域名', 'warn'); return; }
     return api.action('discover_confirm', { id: id, name: name, category: f.cat, suffixes: sufs.join(',') }).then(function (r) {
+      rulesChangedElsewhere();
       finishGroup(r.detail || ('「' + name + '」已加入规则库'));
     }).catch(function (e) { toast(errText(e), 'err'); });
   }
@@ -1561,14 +1653,35 @@ function paintUnknown() {
       (isSh ? '<span class="badge b-gray">已豁免</span>' : '<button class="btn sec press" data-rule-tpl="' + esc(u.n) + '">生成规则</button>') + '</div>';
   }).join('') : '<div class="empty">过滤公共 CDN/SDK 后暂无剩余未知专属域名</div>'));
 }
-function mergeCustomDpiRules(existingRaw, incomingObj) {
+// 生成模板时跳过已有域名。重提草稿时需同时匹配完整首域和上次确认的 ID。
+function dpiTemplateID(rules, suffix, template) {
+  var base = ('user_' + suffix.replace(/[^a-z0-9]+/g, '_')).replace(/_+$/, '').slice(0, 48);
+  var used = new Set();
+  for (var i = 0; i < rules.length; i++) {
+    var r = rules[i]; if (!r) continue;
+    used.add(String(r.id || '').trim().toLowerCase());
+    if (!Array.isArray(r.suffixes)) continue;
+    var match = r.suffixes.findIndex(function (v) {
+      return String(v).trim().toLowerCase().replace(/^\*?\.|\.$/g, '') === suffix;
+    });
+    if (match < 0) continue;
+    if (!template) return '';
+    if (match === 0 && r.id && template.savedID === r.id) return r.id;
+    throw new Error('域名「' + suffix + '」已有其他规则，请先核对当前规则库');
+  }
+  var id = base;
+  for (var n = 2; used.has(id); n++) id = base + '_' + n;
+  return id;
+}
+function mergeCustomDpiRules(existingRaw, incomingObj, templates, assigned) {
   var exObj = existingRaw;
   if (typeof exObj === 'string') {
     try { exObj = exObj.trim() ? JSON.parse(exObj) : null; } catch (_) { exObj = null; }
   }
-  var exRules = Array.isArray(exObj) ? exObj : (exObj && Array.isArray(exObj.rules) ? exObj.rules : []);
+  var exRules = Array.isArray(exObj) ? exObj : (exObj && Array.isArray(exObj.rules) ? exObj.rules : null);
+  if (!exRules) return null;
   var inRules = incomingObj && Array.isArray(incomingObj.rules) ? incomingObj.rules : [];
-  if (!exRules.length) return incomingObj;
+  if (!exRules.length && !templates) return incomingObj;
   var byId = {}, merged = [];
   exRules.forEach(function (r) {
     if (!r || typeof r !== 'object') return;
@@ -1579,6 +1692,18 @@ function mergeCustomDpiRules(existingRaw, incomingObj) {
   inRules.forEach(function (r) {
     if (!r || typeof r !== 'object') return;
     var rid = String(r.id || '');
+    var template = templates && templates.get(rid);
+    if (template && r.suffixes && template.suffix === r.suffixes[0]) {
+      rid = dpiTemplateID(merged, template.suffix, assigned && template);
+      if (!rid) return;
+      if (assigned) assigned.set(template, rid);
+      var old = merged[byId[rid]];
+      if (old) {
+        r = Object.assign({}, old, r);
+        r.suffixes = Array.from(new Set(r.suffixes.concat(old.suffixes.slice(1))));
+      }
+      r.id = rid;
+    }
     if (rid && Object.prototype.hasOwnProperty.call(byId, rid)) merged[byId[rid]] = r;
     else { if (rid) byId[rid] = merged.length; merged.push(r); }
   });
@@ -1629,15 +1754,19 @@ function ruleTemplate(host) {
     toast('「' + suf + '」属于公共共享基础设施（' + (inf0.label || 'CDN/SDK') + '），不可绑定单一应用', 'warn');
     return;
   }
-  var rule = { id: ('user_' + suf.replace(/[^a-z0-9]+/g, '_')).replace(/_+$/, '').slice(0, 48), app: '待确认应用', category: 'unknown', confidence: 'user', suffixes: [suf] };
   invalidateRulesRead(ta);
   var wasEmpty = !ta.value.trim();
   var obj = null; try { obj = !wasEmpty ? JSON.parse(ta.value) : null; } catch (_) { obj = null; }
-  if (obj && Array.isArray(obj.rules)) {
-    if (!obj.rules.some(function (r) { return r && (r.id === rule.id || (r.suffixes || []).indexOf(suf) >= 0); })) obj.rules.push(rule);
-  } else {
-    obj = { schema_version: '1.0', rules_version: 'user-' + today(), rules: [rule] };
+  if (Array.isArray(obj)) obj = { rules: obj };
+  if (!obj || !Array.isArray(obj.rules)) {
+    obj = { schema_version: '1.0', rules_version: 'user-' + today(), rules: [] };
     ta.dataset.needsMerge = '1';
+    ta._ruleTemplates = new Map();
+  }
+  var id = dpiTemplateID(obj.rules, suf);
+  if (id) {
+    obj.rules.push({ id: id, app: '待确认应用', category: 'unknown', confidence: 'user', suffixes: [suf] });
+    if (ta._ruleTemplates) ta._ruleTemplates.set(id, { suffix: suf });
   }
   ta.value = JSON.stringify(obj, null, 2);
   S.open.rules = true; var rb = $('#rules'); if (rb) rb.classList.add('open');
@@ -1648,15 +1777,41 @@ function ruleTemplate(host) {
       if (document.activeElement === ta) return;
       var cur = null; try { cur = ta.value.trim() ? JSON.parse(ta.value) : null; } catch (_) { cur = null; }
       if (!cur || !Array.isArray(cur.rules)) return;
-      var merged = mergeCustomDpiRules(r.rules, cur);
+      var merged = mergeCustomDpiRules(r.rules, cur, ta._ruleTemplates);
+      if (!merged) return;
       ta.value = JSON.stringify(merged, null, 2);
       ta.dataset.exported = '1';
-      delete ta.dataset.needsMerge;
+      delete ta.dataset.needsMerge; delete ta._ruleTemplates;
     });
   }
   toast('已加入规则模板（' + suf + '），改好 app / category 后点「保存并请求重载」');
 }
 function rulesOut(t, cls) { var o = $('#rules-out'); if (!o) return; o.hidden = false; o.textContent = t; o.style.color = cls === 'err' ? 'var(--badge-red)' : ''; }
+function setRulesDocument(ta, raw) {
+  if (ta.value !== raw) ta.value = raw;
+  ta._rulesSaved = ta.value;
+  if (raw) ta.dataset.exported = '1';
+  else delete ta.dataset.exported;
+  delete ta.dataset.needsMerge; delete ta._ruleTemplates;
+  delete ta.dataset.mergeImport; delete ta._rulesChange;
+}
+// 切页会保留编辑器。其他入口写入成功后，同步干净副本，保留未提交的编辑。
+function rulesChangedElsewhere(raw) {
+  var ta = $('#rules-text'); if (!ta) return;
+  invalidateRulesRead(ta);
+  var change = raw ? '设置页已恢复自定义域名' : '发现页已更新自定义规则';
+  if (ta._rulesEdit || ta.value !== (ta._rulesSaved || '')) {
+    delete ta._rulesEdit;
+    ta._rulesSaved = raw || '';
+    ta._rulesChange = change;
+    rulesOut(change + ' · 已保留当前草稿，请核对后再保存', 'err');
+    return;
+  }
+  var refresh = !raw && ta.value;
+  setRulesDocument(ta, raw || '');
+  if (refresh) rulesAct('rules-export');
+  else rulesOut(change + ' · 生效待确认');
+}
 // 导入脚本只确认文件与通知。旧脚本缺少通知状态，不能从导出内容或规则版本推断已生效。
 function rulesWriteResult(ta, edit, r, error) {
   if (!ta.isConnected || ta._rulesEdit !== edit) return;
@@ -1672,12 +1827,11 @@ function rulesWriteResult(ta, edit, r, error) {
   }
   // 回执只对应提交时的草稿，不能清掉等待期间新输入的内容。
   var changed = ta.value !== edit.draft;
-  if (!changed) {
-    if (edit.reset) { ta.value = ''; delete ta.dataset.exported; }
-    else { if (edit.merged) ta.value = edit.merged; ta.dataset.exported = '1'; }
-    delete ta.dataset.needsMerge;
-    delete ta.dataset.mergeImport;
-  }
+  var saved = edit.reset ? '' : edit.merged || edit.draft;
+  if (changed) {
+    ta._rulesSaved = saved;
+    if (edit.assigned) edit.assigned.forEach(function (id, template) { template.savedID = id; });
+  } else setRulesDocument(ta, saved);
   var notice = state === 'sent' ? '重载通知已发出' : state === 'failed' ? '重载通知失败' :
     state === 'skipped' ? '未发送重载通知' : '重载通知待确认';
   var msg = (edit.reset ? '自定义规则已删除' : '自定义规则已保存') + ' · ' + notice + ' · 生效待确认';
@@ -1694,10 +1848,8 @@ function rulesAct(act) {
     rulesOut('读取中…');
     return api.get('/api/dpi_rules', null, { timeout: 15000, maxTime: 13 }).then(function (r) {
       if (!accept()) return;
-      ta.value = typeof r.rules === 'string' ? r.rules : JSON.stringify(r.rules || r, null, 2);
-      ta.dataset.exported = '1';
-      delete ta.dataset.needsMerge;
-      delete ta.dataset.mergeImport;
+      var raw = typeof r.rules === 'string' ? r.rules : JSON.stringify(r.rules || r, null, 2);
+      setRulesDocument(ta, /^\s*\[/.test(raw) ? '{"rules":' + raw + '}' : raw);
       rulesOut('已读取 · 来源 ' + (r.source || '—') + ' · ' + (ta.value.length / 1024).toFixed(1) + ' KB');
     }, function (e) { if (accept()) rulesOut(errText(e), 'err'); });
   }
@@ -1716,23 +1868,29 @@ function rulesAct(act) {
     }
     var explicitAppend = act === 'rules-append' || ta.dataset.mergeImport === '1';
     var pendingTplMerge = !explicitAppend && ta.dataset.needsMerge === '1';
+    var templates = pendingTplMerge && ta._ruleTemplates && new Map(ta._ruleTemplates);
     var desc = explicitAppend || pendingTplMerge
       ? '按 id 合并自定义规则，保留已有的其他条目。保存后将请求识别服务重载。'
       : '用编辑器内容替换自定义规则，内置规则不受影响。保存后将请求识别服务重载。';
+    if (ta._rulesChange) desc = ta._rulesChange + '，当前草稿较早，保存可能覆盖最新内容。' + desc;
+    var savePrompt = ta._rulesRead = {};
     return confirmSheet('保存自定义规则库？', desc, '保存', { safe: true }).then(function (ok) {
-      if (!ok) return;
+      if (ta._rulesRead !== savePrompt) return;
       invalidateRulesRead(ta);
+      if (!ok) return;
       var edit = ta._rulesEdit = { draft: draft };
       rulesOut('保存中…');
       var prep = pendingTplMerge
         ? api.getSafe('/api/dpi_rules', null, null).then(function (r0) {
-            if (r0 && r0.rules) {
-              var finObj = mergeCustomDpiRules(r0.rules, parsed);
+            edit.assigned = new Map();
+            var finObj = r0 && mergeCustomDpiRules(r0.rules, parsed, templates, edit.assigned);
+            if (finObj) {
               var finTxt = JSON.stringify(finObj, null, 2);
               if (finTxt.length > 512 * 1024) throw new Error('合并后超过 512 KB');
               edit.merged = finTxt;
               return { txt: finTxt, merge: false };
             }
+            if (templates) throw new Error('无法核对已有规则的域名和 ID，请稍后重试');
             return { txt: txt, merge: true };
           })
         : Promise.resolve({ txt: txt, merge: explicitAppend });
@@ -1744,9 +1902,11 @@ function rulesAct(act) {
     });
   }
   if (act === 'rules-reset') {
+    var resetPrompt = ta._rulesRead = {};
     return confirmSheet('恢复内置规则库？', '删除自定义规则后，将请求识别服务重载。', '恢复').then(function (ok) {
-      if (!ok) return;
+      if (ta._rulesRead !== resetPrompt) return;
       invalidateRulesRead(ta);
+      if (!ok) return;
       var edit = ta._rulesEdit = { draft: ta.value, reset: true };
       rulesOut('删除中…');
       return api.action('dpi_rules_reset', {}, { timeout: 30000, maxTime: 28 })

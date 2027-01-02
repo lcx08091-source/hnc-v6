@@ -160,6 +160,24 @@ func TestRulepackPriorityLearned(t *testing.T) {
 			if !ok || owner.App.ID != "douyin" {
 				t.Fatalf("发送端命中错误 %+v", owner)
 			}
+			if err := exportCompiledFPForDPID(from.hncDir, now); err != nil {
+				t.Fatal(err)
+			}
+			output.SetCompiledFPPath(filepath.Join(from.hncDir, "run"))
+			for _, q := range []string{"", qtp} {
+				app, matched := output.MatchCompiledEncrypted(rpJA4Good, "h2", q, "", nil, "", 0)
+				if !matched || app.AppID != owner.App.ID {
+					t.Errorf("QTP=%q，连接归属 %q，采集器命中 %q", q, owner.App.ID, app.AppID)
+				}
+			}
+			if tc.mode == "learned" {
+				if app, ok := output.MatchCompiledEncrypted(rpJA4Good, "h3", qtp, "", nil, "", 0); !ok || app.AppID != "wechat" {
+					t.Errorf("不同 ALPN 的导入项应独立命中，得到 %+v", app)
+				}
+				if app, ok := output.MatchCompiledEncrypted(rpJA4Good, "h3", "", "", nil, "", 0); ok {
+					t.Errorf("缺少 QTP 的 h3 观测应保留未知，得到 %+v", app)
+				}
+			}
 			summary := rulepackSummary(from.hncDir, now)
 			if summary["exportable"].(rulepackCounts).Fingerprints != 1 || summary["imported"].(rulepackCounts).Fingerprints != 2 {
 				t.Errorf("摘要应列出一条本机有效指纹和两条原始导入记录 %+v", summary)
@@ -187,5 +205,117 @@ func TestRulepackPriorityLearned(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestRulepackPriorityPortAndQTP(t *testing.T) {
+	for _, mode := range []string{"local-port", "local-qtp", "imported-port", "generic"} {
+		t.Run(mode, func(t *testing.T) {
+			from := correctionServer(t)
+			p := rpBase()
+			p.Fingerprints = []rulepackFP{{JA4: fpqJA4, ALPN: "h3", Port: "443", QTP: fpqQTPA, AppID: "wechat", App: "微信", Category: "social"}}
+			if mode == "imported-port" {
+				p.Fingerprints[0].QTP = ""
+			}
+			if code, r := packPost(t, from.hncDir, p); code != 200 || r.Added.Fingerprints != 1 {
+				t.Fatal(code, r)
+			}
+			now := time.Now()
+			var rows []fpFlowRec
+			for i := 0; i < 80; i++ {
+				row := fpFlowRec{Proto: "udp", Sport: 31000 + i, JA4: fpqJA4, ALPN: "h3", App: "douyin", AppName: "抖音", SNI: "v.douyin.com", Category: "video"}
+				if mode == "imported-port" {
+					row.Dport = 8443
+				}
+				rows = append(rows, row)
+				if mode == "imported-port" {
+					continue
+				}
+				row.Sport, row.App, row.AppName, row.SNI = 33000+i, "wechat", "微信", "weixin.qq.com"
+				switch mode {
+				case "local-port":
+					row.Dport = 8443
+				case "local-qtp":
+					row.QTP = fpqQTPB
+				}
+				rows = append(rows, row)
+			}
+			want, qtp := "douyin", fpqQTPA
+			switch mode {
+			case "generic":
+				want = ""
+			case "imported-port":
+				want, qtp = "wechat", ""
+			}
+			rows = append(rows, fpFlowRec{Proto: "udp", Sport: 32000, JA4: fpqJA4, ALPN: "h3", QTP: qtp})
+			st := correctionBindings(t, from, now, 0, rows...)
+			fa, _ := st.attribute("udp|"+correctionClient+"|32000|"+correctionIP+"|443", nil, nil, now, fptMAC1)
+			predicted, _ := fpPredict(from.hncDir, fpqJA4, "h3", 443, qtp, now)
+			if err := exportCompiledFPForDPID(from.hncDir, now); err != nil {
+				t.Fatal(err)
+			}
+			output.SetCompiledFPPath(filepath.Join(from.hncDir, "run"))
+			compiled, _ := output.MatchCompiledEncrypted(fpqJA4, "h3", qtp, "", nil, "", 0)
+			if fa.App.ID != want || predicted != want || compiled.AppID != want {
+				t.Errorf("期望 %q，连接 %q，自评 %q，采集器 %q", want, fa.App.ID, predicted, compiled.AppID)
+			}
+		})
+	}
+}
+
+func TestRulepackGenericQTPFallback(t *testing.T) {
+	s := correctionServer(t)
+	p := rpBase()
+	p.Fingerprints = []rulepackFP{{JA4: fpqJA4, ALPN: "h3", Port: "443", AppID: "wechat", App: "微信", Category: "social"}}
+	if code, r := packPost(t, s.hncDir, p); code != 200 || r.Added.Fingerprints != 1 {
+		t.Fatal(code, r)
+	}
+	now := time.Now()
+	if err := exportCompiledFPForDPID(s.hncDir, now); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(s.hncDir, "run", "dpi_fp_compiled.json")
+	output.SetCompiledFPPath(filepath.Dir(path))
+	if before, _ := output.MatchCompiledEncrypted(fpqJA4, "h3", fpqQTPA, "", nil, "", 0); before.AppID != "wechat" {
+		t.Fatal("旧表未命中", before)
+	}
+	f := &fptFlows{boot: 1}
+	for i := 0; i < 80; i++ {
+		app, sni := "wechat", "weixin.qq.com"
+		if i < 16 {
+			app, sni = "douyin", "v.douyin.com"
+		}
+		f.addQUIC(correctionClient, 31000+i, correctionIP, sni, app, fpqQTPA, now.Unix())
+	}
+	queries := []string{fpqQTPA, fpqQTPB, ""}
+	for i, q := range queries {
+		f.addQUIC(correctionClient, 32000+i, correctionIP, "", "", q, now.Unix())
+	}
+	f.write(t, s.hncDir)
+	st := fpFor(s.hncDir)
+	st.tick(now, nil)
+	clearSampleStores(s.hncDir)
+	modeServe.recover(s.hncDir)
+	output.BumpCompiledFPGen()
+	for i, q := range queries {
+		want := "wechat"
+		if q == fpqQTPA {
+			want = ""
+		}
+		fa, _ := st.attribute(fmt.Sprintf("udp|%s|%d|%s|443", correctionClient, 32000+i, correctionIP), nil, nil, now)
+		predicted, _ := fpPredict(s.hncDir, fpqJA4, "h3", 443, q, now)
+		compiled, _ := output.MatchCompiledEncrypted(fpqJA4, "h3", q, "", nil, "", 0)
+		if fa.App.ID != want || predicted != want || compiled.AppID != want {
+			t.Errorf("QTP=%q 期望 %q，连接 %q，自评 %q，采集器 %q", q, want, fa.App.ID, predicted, compiled.AppID)
+		}
+	}
+	first, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clearSampleStores(s.hncDir)
+	modeServe.recover(s.hncDir)
+	if next, err := os.Stat(path); err != nil || !os.SameFile(first, next) {
+		t.Errorf("启动不应重写相同指纹表 %v", err)
 	}
 }

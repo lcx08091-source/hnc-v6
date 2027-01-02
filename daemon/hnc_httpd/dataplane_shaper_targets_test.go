@@ -129,7 +129,7 @@ func TestShaperMarkerTransaction(t *testing.T) {
 
 func TestShaperMultiWiFiBudgetAndRecovery(t *testing.T) {
 	for _, tc := range []string{
-		"both", "missing-down", "missing-up", "primary-missing-down", "primary-missing-up",
+		"both", "secondary-renewed", "missing-down", "missing-up", "primary-missing-down", "primary-missing-up",
 		"ingress-lost-after-write", "switch-stable", "switch-generation", "switch-removed",
 		"switch-owner", "restart-off", "ingress-replaced",
 	} {
@@ -213,9 +213,26 @@ func TestShaperMultiWiFiBudgetAndRecovery(t *testing.T) {
 					return nil
 				}
 			})
+			notified := -1
+			s.shaperArbiter().expressNotifyFn = func(down, up int) { notified = down }
 			rr := actionGlobalShaperSet(s, map[string]string{"enabled": "true", "rate_down": "13001kbit", "rate_up": "7mbit"})
 			t.Logf("receipt=%+v bytes/s=%d + %d / %d", rr, k.rate(hnc07Down, 1), k.rate(15, 1), k.rate(hnc07Up, 1))
 			switch problem {
+			case "secondary-renewed":
+				if rr.Status != actionStatusVerified || !rr.OK {
+					t.Fatal(rr)
+				}
+				a := s.shaperArbiter()
+				before := a.liveSnapshot()
+				k.mu.Lock()
+				k.idx["wlan3"] = hnc07NewIdx
+				k.mu.Unlock()
+				now := a.liveSnapshot()
+				d, u := a.EffectiveRateKbps()
+				if before.EffectiveDownKbps != 13001 || before.rootScope.confirmed["wlan3"] != 15 || now.ShaperStatus != actionStatusPartial || now.EffectiveDownKbps != 6501 || d != 6501 || now.EffectiveUpKbps != 0 || u != 0 {
+					t.Fatalf("副口换代后应只保留主口下行，实际 %d/%d，调度 %d/%d，状态 %s", now.EffectiveDownKbps, now.EffectiveUpKbps, d, u, now.ShaperStatus)
+				}
+				return
 			case "switch-stable", "switch-generation", "switch-removed", "switch-owner":
 				if rr.Status != actionStatusVerified || !rr.OK {
 					t.Fatal(rr)
@@ -278,6 +295,20 @@ func TestShaperMultiWiFiBudgetAndRecovery(t *testing.T) {
 			case "missing-down", "missing-up":
 				if rr.Status != actionStatusPartial || rr.Steps[strings.TrimPrefix(problem, "missing-")] != actionStepPartial || !strings.Contains(rr.Detail, missing) {
 					t.Fatal("缺口未明确")
+				}
+				want := 6501
+				if tc == "primary-missing-down" {
+					want = 0
+				}
+				a := s.shaperArbiter()
+				if d, _ := a.EffectiveRateKbps(); d != want || notified != want || !strings.Contains(a.Snapshot().ActiveLimiterReason, missing) {
+					t.Errorf("缺口未传到护航或实时页，主口 %d，通知 %d，说明 %q", d, notified, a.Snapshot().ActiveLimiterReason)
+				}
+				problem = ""
+				k.put(missingIdx, 1, DefaultHTBRootRateBps)
+				s.retryDeferredRoot(time.Now())
+				if d, u := a.EffectiveRateKbps(); d != 6501 || u != 7000 || notified != 6501 || strings.Contains(a.Snapshot().ActiveLimiterReason, "未覆盖") {
+					t.Errorf("补齐后未恢复 %d/%d，通知 %d", d, u, notified)
 				}
 				return
 			}
@@ -438,5 +469,96 @@ func TestShaperScriptCreatesIFB(t *testing.T) {
 	s.retryDeferredRoot(now.Add(time.Minute))
 	if data, err := os.ReadFile(log); err != nil || string(data) != "applied\napplied\n" {
 		t.Fatalf("首次由脚本建树后更换 IFB，遗漏重放 %q %v", data, err)
+	}
+}
+
+func TestShaperPartialScriptBindsNewIFB(t *testing.T) {
+	for _, delayed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("delayed_%t", delayed), func(t *testing.T) {
+			s, k := shaperFixture(t, true)
+			a := s.shaperArbiter()
+			a.applyHook = nil
+			dir := s.hncDir
+			writeFileT(t, filepath.Join(dir, "run", "native_dp.disabled"), "1")
+			created := filepath.Join(dir, "run", "created")
+			k.idx["wlan3"] = 15
+			k.put(15, 1, 5500*125)
+			k.put(hnc07Down, 1, 5500*125)
+			k.put(hnc07Up, 1, 3000*125)
+			withMockDPTierHooks(t, func(h *dpTierHooks) {
+				h.ifaceIndex = func(name string) (int, error) {
+					if name == "ifb0" {
+						if _, err := os.Stat(created); err != nil {
+							return 0, err
+						}
+						if delayed {
+							delayed = false
+							return 0, errors.New("首次读取 IFB 编号暂时失败")
+						}
+					}
+					return k.resolve(name)
+				}
+				h.shaperTargets = func(string, string) []V6ManagedDownstream {
+					return []V6ManagedDownstream{{Name: "wlan2", Ifindex: hnc07Down, ShapeEnabled: true}, {Name: "wlan3", Ifindex: 15, ShapeEnabled: true}}
+				}
+				h.ifbPathReady = func(d, u int) bool { return u == hnc07Up && d == hnc07Down }
+			})
+			writeStub(t, dir, "tc_manager.sh", "touch \"$HNC_DIR/run/created\"\necho GLOBAL_SHAPER_MISSING=up wlan3 15\necho GLOBAL_SHAPER=partial\nexit 8\n")
+			r := actionGlobalShaperSet(s, map[string]string{"enabled": "true", "rate_down": "11mbit", "rate_up": "3mbit"})
+			if !r.OK || r.Status != actionStatusPartial || a.liveSnapshot().EffectiveUpKbps != 3000 {
+				t.Fatal("主口应已接入新建的 IFB", r)
+			}
+			k.idx["ifb0"] = hnc07NewIdx
+			k.put(hnc07NewIdx, 1, DefaultHTBRootRateBps)
+			snap := a.liveSnapshot()
+			d, u := a.EffectiveRateKbps()
+			if snap.EffectiveDownKbps != 11000 || snap.EffectiveUpKbps != 0 || d != 5500 || u != 0 {
+				t.Fatalf("IFB 换代后应仅保留下行，实时 %d/%d，护航 %d/%d", snap.EffectiveDownKbps, snap.EffectiveUpKbps, d, u)
+			}
+		})
+	}
+}
+
+func TestShaperUploadOnlyBindsDelayedPort(t *testing.T) {
+	for _, name := range []string{hnc07Iface, "ifb0"} {
+		t.Run(name, func(t *testing.T) {
+			s, k := shaperFixture(t, true)
+			a := s.shaperArbiter()
+			a.applyHook = nil
+			dir := s.hncDir
+			writeFileT(t, filepath.Join(dir, "run", "native_dp.disabled"), "1")
+			k.put(hnc07Down, 1, DefaultHTBRootRateBps)
+			k.put(hnc07Up, 1, 3000*125)
+			log := filepath.Join(dir, "run", "apply-count")
+			withMockDPTierHooks(t, func(h *dpTierHooks) {
+				delayIFB := name == "ifb0"
+				h.ifaceIndex = func(dev string) (int, error) {
+					if dev == name {
+						if _, err := os.Stat(log); err != nil {
+							return 0, err
+						}
+						if delayIFB {
+							delayIFB = false
+							return 0, errors.New("IFB 编号暂不可读")
+						}
+					}
+					return k.resolve(dev)
+				}
+			})
+			writeStub(t, dir, "tc_manager.sh", "echo applied >> \"$HNC_DIR/run/apply-count\"\necho GLOBAL_SHAPER=on down=0 up=3mbit\n")
+			r := actionGlobalShaperSet(s, map[string]string{"enabled": "true", "rate_up": "3mbit"})
+			if !r.OK || r.Status != actionStatusVerified || a.liveSnapshot().EffectiveUpKbps != 3000 {
+				t.Fatalf("上传入口应在读回时得到核验 %+v", r)
+			}
+			s.retryDeferredRoot(time.Now())
+			if data, err := os.ReadFile(log); err != nil || string(data) != "applied\n" {
+				t.Errorf("已核验的上行无需重复提交 %q %v", data, err)
+			}
+			k.idx[name] = hnc07NewIdx
+			snap := a.liveSnapshot()
+			if _, up := a.EffectiveRateKbps(); snap.ShaperStatus != actionStatusPartial || snap.EffectiveUpKbps != 0 || up != 0 {
+				t.Errorf("上传入口换代后仍保留旧回执，实时 %d，护航 %d", snap.EffectiveUpKbps, up)
+			}
+		})
 	}
 }

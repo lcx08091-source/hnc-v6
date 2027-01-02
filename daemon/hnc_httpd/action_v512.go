@@ -247,7 +247,7 @@ func (s *server) usageMonthSnapshot(ctx context.Context, now, start time.Time, b
 			for mac, st := range c.st.Devices {
 				u := st.Usage
 				u.repriceMonth(monKey, c.st.BillingDay)
-				if u.MonthKey != monKey.label || !aliasFailed && (u.HistSources != tags[mac] || resolveMACAlias(ownership.legacy, mac) != mac) {
+				if u.MonthKey != monKey.label || !aliasFailed && (!u.historySourcesWithin(tags[mac]) || resolveMACAlias(ownership.legacy, mac) != mac) {
 					continue
 				}
 				p, seen := devices[mac]

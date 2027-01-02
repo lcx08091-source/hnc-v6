@@ -29,6 +29,9 @@ type captureAttempt struct {
 }
 
 func (a *captureAttempt) run(parent context.Context, pr probe.Result, iface string, attempt int, rebindCount *atomic.Int64, wakePeers func()) (bool, error) {
+	if a.tracker != nil {
+		a.tracker.bindCapture(a.cfg.hotspotOff)
+	}
 	refreshHotspotContext(iface)
 	seedSHMTrackerFromARP(a.tracker, iface, time.Now().Unix())
 

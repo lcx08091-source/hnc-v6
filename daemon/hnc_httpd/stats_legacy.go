@@ -16,11 +16,20 @@ import (
 
 // Bucket 保留旧版图表的时间槽。没有可用区间与测得零增量用 sampled 区分。
 type Bucket struct {
-	Label             string `json:"label"`
-	RX                int64  `json:"rx"`
-	TX                int64  `json:"tx"`
-	Sampled           bool   `json:"sampled"`
+	Label   string `json:"label"`
+	RX      int64  `json:"rx"`
+	TX      int64  `json:"tx"`
+	Sampled bool   `json:"sampled"`
+	*StatsPreview
 	counterUnverified bool
+}
+
+// 仅合并了模拟采样的桶携带这组字段。模拟速率为零时也保留两个方向。
+type StatsPreview struct {
+	SimIncluded bool  `json:"sim_included"`
+	Sim         bool  `json:"sim,omitempty"`
+	SimRX       int64 `json:"sim_rx"`
+	SimTX       int64 `json:"sim_tx"`
 }
 
 func (b *Bucket) add(rx, tx int64) error {

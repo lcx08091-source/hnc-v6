@@ -192,12 +192,12 @@ for _marker in tun0_owned.json tun0_cleanup.pending tc_cleanup_pending offload_g
 done
 
 # 已有历史快照时不能把缺失的规则当作干净首装导出。
+_recovery="$MODDIR/bin/hnc_rollback.sh"
+regular "$_recovery" || _recovery="$HNC/bin/hnc_rollback.sh"
 if [ ! -e "$DATA/rules.json" ]; then
     safe_dir "$DATA/.json_backups" || stop 74 "unsafe rules backup directory"
     for _bak in "$DATA"/.json_backups/rules.json.*.bak; do
         [ -e "$_bak" ] || [ -L "$_bak" ] || continue
-        _recovery="$MODDIR/bin/hnc_rollback.sh"
-        regular "$_recovery" || _recovery="$HNC/bin/hnc_rollback.sh"
         regular "$_recovery" && HNC_RB_LOG="$LOG" sh "$_recovery" recover-pending "$MODDIR" "$HNC" &&
             regular "$DATA/rules.json" && [ -s "$DATA/rules.json" ] || stop 1 "missing rules could not be recovered"
         break
@@ -234,6 +234,17 @@ finish_backup() {
     rm -rf "$_stage"
 }
 
+# 在私有目录中只放这一份候选，实际恢复一次。不能让现有规则或另一份
+# 历史记录掩盖坏文件，也不把恢复时补全的默认字段写回原件。
+verify_rules_backup() (
+    _check="$_stage/check"
+    _candidate="$_check/data/.json_backups/rules.json.uninstall.bak"
+    mkdir -p "${_candidate%/*}" && cp "$1" "$_candidate" && cmp -s "$1" "$_candidate" || exit 1
+    regular "$_recovery" && HNC_DIR="$_check" HNC_RB_LOG="$LOG" \
+        sh "$_recovery" recover-pending "$MODDIR" "$_check" "$HNC" &&
+        regular "$_check/data/rules.json" && [ -s "$_check/data/rules.json" ]
+)
+
 # 先复制并核对整批候选，再按原 .last 约定逐个原子发布。
 # 不跟随源或目标链接；复制失败时上一批备份不动，始终保留原 data/。
 backup_config() (
@@ -258,7 +269,11 @@ backup_config() (
         case "$_name" in *[!A-Za-z0-9_.-]*) exit 1 ;; esac
         _target="$_stage/$_name.last"
         safe_file "$BACKUP/$_name.last" && cp "$_src" "$_target" && chmod 600 "$_target" &&
-            cmp -s "$_src" "$_target" || exit 1
+            cmp -s "$_src" "$_target" || { note "cannot stage backup of $_name"; exit 1; }
+        if [ "$_name" = rules.json ] && ! verify_rules_backup "$_target"; then
+            note "cannot verify rules.json recovery, previous backups retained"
+            exit 1
+        fi
         if [ -f "$BACKUP/$_name.last" ]; then
             cp "$BACKUP/$_name.last" "$_stage/old/$_name.last" &&
                 cmp -s "$BACKUP/$_name.last" "$_stage/old/$_name.last" || exit 1

@@ -7,7 +7,28 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"path/filepath"
+
+	"hnc.io/dpid/dataplan"
 )
+
+// 共享保底只有 64 B/s，取整后无法推回原比例。只使用当前出口同代发布的权重。
+func appBudgetRatios(dir string, idx int) []QoSDynamicRatios {
+	profile, err := dataplan.ReadAppQoSProfile(filepath.Join(dir, "run"), readHotspotIfaceName(dir))
+	if err != nil || profile.Ratios == [3]int{} {
+		return nil
+	}
+	for _, target := range profile.Targets {
+		if target.Index != idx {
+			continue
+		}
+		if name, err := nlOwnedIfaceName(idx); err == nil && name == target.Iface {
+			r := profile.Ratios
+			return []QoSDynamicRatios{{Tier1Pct: r[0], Tier2Pct: r[1], Tier3Pct: r[2]}}
+		}
+	}
+	return nil
+}
 
 // 只规划现有应用子类的保底变更。父类由总控调用方统一核实。先有完整的
 // 父子层级和分流证据，随后才参与总控原位提交、读回与跨方向补偿。
@@ -21,6 +42,10 @@ func planHTBAppBudget(dir string, fd, idx int, classes map[string]HTBClassStat, 
 			groups[c.ParentRaw] = append(groups[c.ParentRaw], c)
 		}
 	}
+	if len(groups) == 0 {
+		return nil, nil
+	}
+	ratios := appBudgetRatios(dir, idx)
 	var plan []htbBudgetUpdate
 	var ev staleHTBEvidence
 	for id, group := range groups {
@@ -33,7 +58,7 @@ func planHTBAppBudget(dir string, fd, idx int, classes map[string]HTBClassStat, 
 			continue
 		}
 		mid, _ := midFromHTBClassMinor(uint16(id))
-		changes, err := appGroupChanges(idx, mid, p, group, limited, tick)
+		changes, err := appGroupChanges(idx, mid, p, group, limited, tick, ratios...)
 		if err != nil {
 			return nil, fmt.Errorf("tc: %s: %w", formatTCHandle(id), err)
 		}
@@ -41,7 +66,7 @@ func planHTBAppBudget(dir string, fd, idx int, classes map[string]HTBClassStat, 
 			continue
 		}
 		if ev.leaves == nil {
-			qs, err := rtnlDumpQdiscsOnSocket(fd, idx)
+			qs, err := nlBatchDumpQdiscsFn(fd, idx)
 			if err != nil {
 				return nil, err
 			}
@@ -60,7 +85,7 @@ func planHTBAppBudget(dir string, fd, idx int, classes map[string]HTBClassStat, 
 				ev.leaves[q.parent] = q
 			}
 		}
-		fs, err := nlReadTCFilters(fd, idx, id)
+		fs, err := nlBatchDumpFiltersFn(fd, idx, id)
 		if err != nil {
 			return nil, err
 		}

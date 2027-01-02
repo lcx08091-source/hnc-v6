@@ -1040,6 +1040,10 @@ func (st *startupStore) learnedView(now time.Time) ([]startupAppOut, int) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	st.loadLocked()
+	return st.learnedViewLocked(now)
+}
+
+func (st *startupStore) learnedViewLocked(now time.Time) ([]startupAppOut, int) {
 	ts := now.Unix()
 	feats := startupFeatSet(buildStartupModel(st.table, nil, ts, true))
 	ids := make([]string, 0, len(st.table.apps))

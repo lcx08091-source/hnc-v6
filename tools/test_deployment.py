@@ -217,7 +217,9 @@ exec /bin/mv "$@"
                      "mdns_resolve", "hnc_tc_ingress", "hnc_clsact_ctl", "hnc_applabel.dex", "hnc_clsact.o"):
             put(root / "bin" / name, f"{abi} {name} {vc}\n")
         put(root / HTTPD, f"#!/bin/sh\n# {vc}\nexit 127\n", 0o755)
-        put(root / "webroot/index.html", f"page {vc}")
+        put(root / "webroot/index.html",
+            f'<html><body>page {vc}\n<script src="js/core.js"></script>\n'
+            '<script src="js/main.js"></script>\n</body>\n</html>\n')
         put(root / "webroot/js/core.js", f"script {vc}")
         put(root / "webroot/js/main.js", f"main {vc}")
         put(root / "webroot/css/page.css", f"page {vc}")
@@ -515,6 +517,57 @@ exec /bin/mv "$@"
                         self.sync("perms")
                         self.sync("perms")
                         self.assertEqual(self.managed(), before)
+
+    def test_legacy_pin_rejects_truncated_index(self):
+        self.package(self.mod)
+        self.previous()
+        prev = self.rollback_snapshot(manifest=False)
+        put(self.home / "data/rollback.pinned", "6049302\n")
+        active, saved = (root / "webroot/index.html" for root in (self.home, prev))
+        original = active.read_text()
+        short = original.split("<script")[0]
+        put(saved, short)
+        self.sync("perms")
+        self.assertEqual(active.read_text(), original)
+        put(active, short)
+        self.sync("perms", 74)
+        put(saved, original)
+        self.sync("perms")
+        self.assertEqual(active.read_text(), original)
+        self.assertEqual((self.home / "data/rollback.pinned").read_text(), "6049302\n")
+        self.assertEqual((self.home / "data/runtime_version").read_text(), "6049301\n")
+
+    def test_legacy_pin_checks_each_page_dependency(self):
+        self.package(self.mod)
+        self.previous()
+        prev = self.rollback_snapshot(manifest=False)
+        put(self.home / "data/rollback.pinned", "6049302\n")
+        webroot = ROOT / "webroot"
+        index = (webroot / "index.html").read_text()
+        assets = sorted(path.relative_to(ROOT) for path in webroot.rglob("*")
+                        if path.suffix in (".js", ".css") and f'"{path.relative_to(webroot)}"' in index)
+        device = Path("webroot/js/devices.js")
+        self.assertIn(device, assets)
+        for root in (self.home, prev):
+            put(root / "webroot/index.html", index)
+            for asset in assets:
+                put(root / asset, f"old {asset}")
+        for asset in assets:
+            with self.subTest(asset=asset):
+                active = self.home / asset
+                active.unlink()
+                self.sync("perms")
+                self.assertTrue(active.is_file())
+                self.assertEqual(active.read_bytes(), (prev / asset).read_bytes())
+        put(self.home / device, "new script")
+        self.sync("perms")
+        self.assertEqual((self.home / device).read_bytes(), (prev / device).read_bytes())
+        (self.home / device).unlink()
+        (prev / device).unlink()
+        self.sync("perms", 74)
+        self.assertFalse((self.home / device).exists())
+        self.assertEqual((self.home / "data/rollback.pinned").read_text(), "6049302\n")
+        self.assertEqual((self.home / "data/runtime_version").read_text(), "6049301\n")
 
     def test_pinned_repairs_only_from_matching_snapshot(self):
         self.package(self.mod)

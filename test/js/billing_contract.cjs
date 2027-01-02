@@ -55,7 +55,7 @@ async function verify(page, html, call) {
     assert.deepEqual([r.method, r.status], [method, status]);
     return r.data;
   };
-  async function check(used, label, detail, alarm, raw) {
+  async function check(used, label, detail, alarm, raw, pending = 0) {
     const data = response('GET', 200), row = data.by_sim[0];
     assert.deepEqual([data.config.warn_percent, row.slot, row.plan_bytes, row.cycle_used], [80, 1, plan, used]);
     // 夹具在账期中途才开始采样，卡片和告警区必须同时说明计量起点。
@@ -69,7 +69,12 @@ async function verify(page, html, call) {
     const expected = alarm ? ['卡1 ' + label + ' ' + alarm] : [];
     assert.deepEqual(alarms, [...expected, data.sources.history_note]);
     if (raw !== undefined) {
-      assert.deepEqual([row.raw_cycle_used, row.cycle_used_source], [raw, 'carrier_anchor']);
+      // 补采立即进入蜂窝总账，下一次后台采样确认卡槽后才归入该卡。
+      assert.equal(data.totals.cellular.total, raw);
+      assert.equal(data.unattributed_cell_bytes, pending);
+      assert.equal(data.unattributed_cycle_bytes, pending);
+      assert.deepEqual([row.raw_cycle_used, row.total, row.cycle_used_source], [raw - pending, raw - pending, 'carrier_anchor']);
+      assert.equal(row.total + data.unattributed_cell_bytes, raw);
       assert.match(card, /已按掌厅账单校准/);
     }
     console.log('PASS', used, 'B', 'API', row.used_pct + '%', '页面', label, detail, alarm, row.cycle_used_source || '');
@@ -101,7 +106,7 @@ async function verify(page, html, call) {
   assert.equal(response('POST', 200).ok, true);
   assert.match(await page.locator('#toast-t').innerText(), /已保存卡1/);
   const atAnchor = plan + 1 + g / 8;
-  await check(3.5 * g, '70%', '按现有记录剩余 1.50 GB', '', atAnchor);
+  await check(3.5 * g, '70%', '按现有记录剩余 1.50 GB', '', atAnchor, g / 8);
   await call('sample', { bytes: g / 2 });
   await refresh();
   const calibrated = () => check(4 * g, '80%', '按现有记录剩余 1.00 GB', near, atAnchor + g / 2);

@@ -122,6 +122,31 @@ func TestHTBBudgetIsolatedKernel(t *testing.T) {
 	}
 	install(down, 5)
 	install(up, 5)
+
+	// 60 ms 抖动对应 70/20/10。用真实应用叶队列跨过共享保底的取整边界。
+	ratios := ComputeDynamicQoSRatios(60, 0)
+	mark, mask := readDeviceMarkSpec(dir, 5)
+	batch, err := BuildAppQoSSubtreeNetlinkBatch(down, 5, deviceCeil, deviceCeil, mark, mask, ratios, readPschedTickInUsec())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := restoreOwnedSubtree(dir, iface, fd, down, 5, true, batch, ratios); err != nil {
+		t.Fatal(err)
+	}
+	profile := V6NativeRestoreReport{DownstreamIfaces: []string{iface}, QoSRatios: ratios}
+	if err := publishAppQoSProfile(dir, profile, []int{down}); err != nil {
+		t.Fatal(err)
+	}
+	checkTiers := func(want [3]uint64) {
+		t.Helper()
+		cs := read(down)
+		got := [3]uint64{cs["1:a015"].RateBps, cs["1:a016"].RateBps, cs["1:a017"].RateBps}
+		if got != want {
+			t.Fatalf("设备 1:5 的内核应用保底为 %v B/s，期望 %v B/s", got, want)
+		}
+	}
+	unshared := [3]uint64{1750000, 500000, 250000}
+	checkTiers(unshared)
 	if err := ensureLANFastlaneLocked(dir, down, []string{"192.168.43.1/24"}); err != nil {
 		t.Fatal(err)
 	}
@@ -151,9 +176,11 @@ func TestHTBBudgetIsolatedKernel(t *testing.T) {
 	}
 	check(down, 1000000, "1:5", "1:6")
 	apply(10000, 1000)
+	checkTiers([3]uint64{44, 12, 8})
 	check(down, 10000, "1:5", "1:6")
 	check(up, 1000, "1:5", "1:6")
 	apply(0, 1000000)
+	checkTiers(unshared)
 	check(down, 0, "1:5", "1:6")
 	check(up, 1000000, "1:5", "1:6")
 	if err := resetGlobalShaperOnActor(actor, dir); err != nil {

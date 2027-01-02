@@ -478,6 +478,25 @@ echo restore >> "$HNC_DIR/ipc.log"
 if [ -e "$HNC_DIR/fail" ]; then echo ERR:EPERM; else echo OK:OK; fi
 EOF_IPC
 chmod +x "$HNC_DIR/bin/hnc_ipc"
+# 这个用例隔离 IPC 和进程。按正式卸载接口提供规则恢复助手，
+# 只接受本轮的独立候选。真实二进制和损坏样本由 tools/test_uninstall.py 覆盖。
+_ctl_helper="$HNC_DIR/daemon/hnc_httpd/hnc_httpd"
+mkdir -p "${_ctl_helper%/*}"
+printf '#!%s\n' "$HNC_TEST_SH" > "$_ctl_helper"
+cat >> "$_ctl_helper" <<'EOF_RESTORE'
+[ "$#" -eq 3 ] && [ "$1" = -hnc-dir ] && [ "$2" = "$HNC_DIR" ] && [ "$3" = -recover-backup ] || exit 2
+[ ! -e "$2/data/rules.json" ] || exit 1
+set -- "$2/data"/.json_backups/rules.json.*.bak
+[ "$#" -eq 1 ] && [ "$(cat "$1")" = '{"hotspot_auto":true}' ] || exit 1
+cp "$1" "$HNC_DIR/data/rules.json" && echo recovered >> "$MOCK_LOG"
+EOF_RESTORE
+chmod +x "$_ctl_helper"
+# 正式包只允许清单记录的恢复助手。登记本用例实际执行的脚本。
+(
+    . "$HNC_DIR/bin/hnc_manifest.sh" &&
+        _digest=$(hnc_manifest_sha256 < "$_ctl_helper") &&
+        printf '%s %s daemon/hnc_httpd/hnc_httpd\n' "$(wc -c < "$_ctl_helper")" "${_digest%% *}" > "$HNC_DIR/bin/hnc_runtime.manifest"
+) || exit 1
 touch "$HNC_DIR/fail" "$HNC_DIR/run/offload_guard.ipc" "$HNC_DIR/run/hotspotd.sock"
 echo '1 0 0:1 / / rw - ext4 /dev/fake rw' > "$HNC_DIR/mountinfo"
 sed 's|/proc/self/mountinfo|"$HNC_DIR/mountinfo"|g;s|/proc/mounts|"$HNC_DIR/mountinfo"|g' \
@@ -488,8 +507,10 @@ ipc_uninstall() {
 if ! ipc_uninstall && [ "$(wc -l < "$HNC_DIR/ipc.log")" -eq 2 ] &&
     [ -f "$HNC_DIR/run/hotspotd.sock" ] && [ -f "$HNC_DIR/run/offload_guard.ipc" ] &&
     [ -f "$HNC_DIR/data/hnc.paused" ] && [ ! -e "$HNC_DIR/backup/rules.json.last" ] &&
+    ! grep -qx recovered "$MOCK_LOG" &&
     rm "$HNC_DIR/fail" && ipc_uninstall && [ "$(wc -l < "$HNC_DIR/ipc.log")" -eq 3 ] &&
     [ ! -e "$HNC_DIR/run/hotspotd.sock" ] && [ ! -e "$HNC_DIR/run/offload_guard.ipc" ] &&
+    [ "$(grep -cx recovered "$MOCK_LOG")" = 1 ] &&
     [ ! -e "$HNC_DIR/data/hnc.paused" ] && cmp -s "$HNC_DIR/data/rules.json" "$HNC_DIR/backup/rules.json.last"; then
     test_pass
 else

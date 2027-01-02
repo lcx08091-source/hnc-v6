@@ -62,7 +62,10 @@ func (c *limitCtl) refreshHistoryLocked(p *policyPeriod, want bool) {
 			c.devState(mac)
 		}
 	}
-	tags := historySources(ownership.legacy)
+	tags := ownership.sources
+	if tags == nil && !aliasFailed {
+		tags = historySources(ownership.legacy)
+	}
 	for mac := range c.policies {
 		if !limitSkipMAC(mac) {
 			c.devState(mac)
@@ -75,14 +78,10 @@ func (c *limitCtl) refreshHistoryLocked(p *policyPeriod, want bool) {
 		u := &s.Usage
 		prev := *u
 		u.rollover(p.dayKey, p.monthKey, ds, c.histMonStart)
-		tag := tags[mac]
-		if !aliasFailed && (u.HistSources != tag || resolveMACAlias(ownership.legacy, mac) != mac) {
-			u.HistDay, u.HistMonthRx, u.HistMonthTx = 0, 0, 0
-			u.HistDayStart, u.HistMonthStart = 0, 0
-			u.HistMonthLast, u.HistEarlier = 0, nil
-			u.HistSources = tag
+		if !aliasFailed && resolveMACAlias(ownership.legacy, mac) != mac {
+			u.resetHistorySources("")
 		}
-		u.mergePeriodHistory(history, mac, ds, c.histMonStart)
+		u.mergePeriodHistory(history, mac, tags, ds, c.histMonStart)
 		_, hasMonth := history.month[mac]
 		if (u.monthFloorOutside(c.histMonStart) || u.monthCounterUnverified(c.histMonStart) && !hasMonth) && c.histIssue == "" {
 			c.histIssue = unverifiedPeriod
@@ -95,6 +94,13 @@ func (c *limitCtl) refreshHistoryLocked(p *policyPeriod, want bool) {
 	for mac, v := range c.histMonSplit {
 		c.histMon[mac] = v.RX + v.TX
 	}
+}
+
+func (u *usageAcc) resetHistorySources(tag string) {
+	u.HistDay, u.HistMonthRx, u.HistMonthTx = 0, 0, 0
+	u.HistDayStart, u.HistMonthStart = 0, 0
+	u.HistMonthLast, u.HistEarlier = 0, nil
+	u.HistSources = tag
 }
 
 // 旧状态只保留日期标签，无法追溯当时的时区。首次见到同名日期时保留
@@ -127,15 +133,20 @@ func (c *limitCtl) historyMonthCurrent(key string, start time.Time) bool {
 // 跨时区后日期标签可能相同，实际覆盖时段却不同。已读到新时段完整记录
 // （包括实测零）时按新记录重建。缺失或损坏时保留旧凭据供重试和确认
 // 既有限制，不把旧量写进本期的月账、配额判定或告警。
-func (u *usageAcc) mergePeriodHistory(h policyHistory, mac string, ds time.Time, month int64) {
+func (u *usageAcc) mergePeriodHistory(h policyHistory, mac string, sources map[string]string, ds time.Time, month int64) {
+	// 别名表不可读时保留原凭据。新增别名只有实际计入后才属于下限的来源。
+	tag := sources[mac]
+	if sources != nil && !u.historySourcesWithin(tag) {
+		u.resetHistorySources(tag)
+	}
 	day := ds.Unix()
 	total, hasDay := h.day[mac]
 	if u.dayFloorOutside(day) {
 		if hasDay && !h.dayIssue {
-			u.HistDay, u.HistDayStart = total, day
+			u.HistDay, u.HistDayStart, u.HistSources = total, day, tag
 		}
 	} else if total > u.HistDay {
-		u.HistDay, u.HistDayStart = total, day
+		u.HistDay, u.HistDayStart, u.HistSources = total, day, tag
 	} else if total < u.HistDay {
 		h.day[mac] = u.HistDay
 	}
@@ -152,6 +163,7 @@ func (u *usageAcc) mergePeriodHistory(h policyHistory, mac string, ds time.Time,
 		next.HistMonthRx, next.HistMonthTx, next.HistMonthStart, next.HistMonthLast = split.RX, split.TX, first, h.last[mac]
 		candidate := next.historyAt(month, 0)
 		if outside || candidate.RX+candidate.TX > floor.RX+floor.TX {
+			next.HistSources = tag
 			*u, floor = next, candidate
 		}
 	}

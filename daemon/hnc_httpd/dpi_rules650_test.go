@@ -73,3 +73,38 @@ func TestDPIRuleImportReceipt650(t *testing.T) {
 		t.Fatalf("导入脚本不应写入采集器状态，错误 %v", err)
 	}
 }
+
+// 旧版自定义规则仍在本机生效。单独下载的文件应能直接恢复，普通上传仍只接收对象。
+func TestDPIRulesLegacyDownloadRestore(t *testing.T) {
+	from, to := t.TempDir(), t.TempDir()
+	for _, dir := range []string{from, to} {
+		for _, script := range []string{"dpi_rules_import.sh", "json_guard.sh", "dpi_rebind.sh"} {
+			writeFileT(t, filepath.Join(dir, "bin", script), string(packRead(t, filepath.Join("../../bin", script))))
+		}
+	}
+	const legacy = `[{"id":"reader","app":"阅读","category":"reading","suffixes":["reader.example"]}]`
+	rpWrite(t, userRulesPath(from), legacy)
+	w := httptest.NewRecorder()
+	newServer(from).apiDPIRules(w, httptest.NewRequest("GET", "/api/dpi_rules?download=1", nil))
+	if w.Code != 200 || string(packRead(t, userRulesPath(from))) != legacy {
+		t.Fatalf("下载失败或改写了旧库 HTTP %d", w.Code)
+	}
+	b := newServer(to)
+	post := func(raw string, want int) {
+		t.Helper()
+		body, _ := json.Marshal(map[string]string{"rules": raw})
+		req := httptest.NewRequest("POST", "/api/dpi_rules", strings.NewReader(string(body)))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-HNC-CSRF", "1")
+		reply := httptest.NewRecorder()
+		b.apiDPIRules(reply, req)
+		if reply.Code != want {
+			t.Fatalf("恢复 HTTP %d，期待 %d，结果 %s", reply.Code, want, reply.Body)
+		}
+	}
+	post(legacy, 400)
+	post(w.Body.String(), 200)
+	if got := b.userRules(); len(got) != 1 || got[0]["id"] != "reader" || strings.Join(got[0]["suffixes"].([]string), ",") != "reader.example" {
+		t.Fatalf("旧规则未恢复 %+v", got)
+	}
+}

@@ -15,8 +15,10 @@ import time
 
 if __package__:
     from .ci_runtime import LinuxHTTPD
+    from .runtime_manifest import HTTPD, REQUIRED, build_manifest
 else:
     from ci_runtime import LinuxHTTPD
+    from runtime_manifest import HTTPD, REQUIRED, build_manifest
 
 
 class Sandbox:
@@ -31,6 +33,7 @@ class Sandbox:
         self.native = self.home / "daemon/hnc_httpd/hnc_httpd"
         self.native.parent.mkdir(parents=True)
         shutil.copy2(binary, self.native)
+        shutil.copy2("bin/hnc_rollback.sh", self.mod / "bin/hnc_rollback.sh")
         self.trace.write_text("")
         (root / "setting").write_text("1\n")
         (self.data / "rules.json").write_text('{"devices":{}}\n')
@@ -161,8 +164,7 @@ def exercise(box, case):
         # 提交收尾的两处中断都不应永久拦截卸载。未知目录和未决记录保持原状。
         for applet in ("id", "flock"):
             (box.shim / applet).symlink_to(shutil.which(applet))
-        for helper in ("hnc_rollback.sh", "hnc_runtime_sync.sh"):
-            shutil.copy2("bin/" + helper, box.mod / "bin" / helper)
+        shutil.copy2("bin/hnc_runtime_sync.sh", box.mod / "bin/hnc_runtime_sync.sh")
         stage = home / ".hnc-sync-v1"
         stage.mkdir(mode=0o700)
         if case != "empty-sync":
@@ -241,14 +243,67 @@ def exercise(box, case):
 exec {shutil.which("mv")} "$@"
 """)
             (backup / "remote_tokens.json.last").write_text("previous-remote")
-        box.call(1, FAIL_COPY="1" if case == "copy-failed" else "0")
+        _, err = box.call(1, FAIL_COPY="1" if case == "copy-failed" else "0")
+        if case == "copy-failed":
+            assert b"rules.json" in err, err
         assert config.read_text() == "prior" and not list(backup.glob(".hnc-uninstall.*"))
         if case.startswith("rename-"):
             assert (backup / "remote_tokens.json.last").read_text() == "previous-remote"
         assert target.read_text() == "foreign" and target.stat().st_mode & 0o777 == 0o640
         box.preserved()
+    elif case in RULES_CHECK_CASES:
+        prior = b'{"devices":{},"blacklist":["aa:bb:cc:dd:ee:01"]}\n'
+        config.write_bytes(prior)
+        history = data / ".json_backups/rules.json.1.bak"
+        history.parent.mkdir()
+        history.write_bytes(prior)
+        current = RULES_CHECK_CASES[case]
+        (data / "rules.json").write_bytes(current)
+        if case == "no-verifier":
+            box.helper(box.native, "exit 0")
+        out, err = box.call(1)
+        assert b"rules.json" in err and b"Verified backups" not in out
+        assert config.read_bytes() == history.read_bytes() == prior
+        assert (data / "rules.json").read_bytes() == current
+        assert not (backup / "remote_tokens.json.last").exists() and not list(backup.glob(".hnc-uninstall.*"))
+        box.preserved()
+    elif case in ("matched-verifier", "old-verifier", "old-history-verifier"):
+        (box.shim / "sha256sum").symlink_to(shutil.which("sha256sum"))
+        shutil.copy2("bin/hnc_manifest.sh", box.mod / "bin/hnc_manifest.sh")
+        files = dict.fromkeys(REQUIRED, b"fixture")
+        files.update({HTTPD: box.native.read_bytes(), "module.prop": Path("module.prop").read_bytes(),
+                      "bin/hnc_pkg_abi": b"arm64-v8a\n"})
+        (box.mod / "bin/hnc_runtime.manifest").write_bytes(build_manifest(files, files.__getitem__))
+        if case == "matched-verifier":
+            box.call(0)
+            assert config.read_bytes() == (data / "rules.json").read_bytes()
+            return
+        prior = b'{"devices":{},"blacklist":["aa:bb:cc:dd:ee:01"]}\n'
+        config.write_bytes(prior)
+        current = data / "rules.json"
+        history = data / ".json_backups/rules.json.1.bak"
+        history.parent.mkdir()
+        if case == "old-history-verifier":
+            (box.mod / HTTPD).parent.mkdir(parents=True)
+            shutil.copy2(box.native, box.mod / HTTPD)
+            current.unlink()
+            history.write_bytes(RULES_CHECK_CASES["duplicate-rules"])
+        else:
+            current.write_bytes(RULES_CHECK_CASES["duplicate-rules"])
+            history.write_bytes(prior)
+        before = history.read_bytes()
+        # 旧解码器接受重复键，并把前一项的设备丢掉。
+        box.helper(box.native, """echo '{"devices":{}}' > "$2/data/rules.json" """)
+        out, _ = box.call(1)
+        assert b"Verified backups" not in out and config.read_bytes() == prior
+        assert history.read_bytes() == before and not (backup / "remote_tokens.json.last").exists()
+        assert not list(backup.glob(".hnc-uninstall.*"))
+        if case == "old-history-verifier":
+            assert not current.exists()
+        else:
+            assert current.read_bytes() == RULES_CHECK_CASES["duplicate-rules"]
+        box.preserved()
     elif case in ("recover-rules", "invalid-rules"):
-        shutil.copy2("bin/hnc_rollback.sh", box.mod / "bin/hnc_rollback.sh")
         (data / "rules.json").unlink()
         (data / ".json_backups").mkdir()
         prior = data / ".json_backups/rules.json.1.bak"
@@ -311,12 +366,21 @@ exec {shutil.which("mv")} "$@"
                 assert "put" not in log.read_text() and "delete" not in log.read_text()
 
 
+RULES_CHECK_CASES = {
+    "empty-rules": b"",
+    "truncated-rules": b'{"devices":',
+    "wrong-rules-type": b'{"devices":{},"auth_required":"false"}',
+    "duplicate-rules": b'{"devices":{"aa:bb:cc:dd:ee:01":{"down_mbps":1.5}},"devices":{}}',
+    "no-verifier": b'{"devices":{}}',
+}
+
 UNINSTALL_CASES = (
     "plain", "tmpfs", "module-fallback", "relative", "busy", "recovery", "missing-helper",
     "empty-sync", "owner-only-sync", "unknown-sync",
     "child", "binding", "unknown", "bad", "ambiguous", "umount-fail", "umount-lie", "mount-change", "mount-replaced",
     "cleanup-failed", "unresolved-tun", "unresolved-tc", "unresolved-hwnat", "source-link", "target-link",
     "source-fifo", "directory-link", "copy-failed", "rename-failed", "rename-lie", "recover-rules", "invalid-rules",
+    *RULES_CHECK_CASES, "matched-verifier", "old-verifier", "old-history-verifier",
     "migrate", "conflict", "zero", "one", "null",
     "external", "mirror-only", "invalid", "denied", "empty", "ignored", "rejected", "retry-ready",
     "retry-replaced", "retry-edited", "retry-restarted", "retry-resumed"

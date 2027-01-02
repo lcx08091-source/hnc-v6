@@ -53,6 +53,7 @@ type historySample struct {
 	RX            uint64 `json:"rx,omitempty"`
 	EventTime     bool   `json:"event_time,omitempty"`
 	TimeUncertain bool   `json:"time_uncertain,omitempty"`
+	checked       bool
 }
 
 // 只在 Writer.mu 下修改。每个应用对象有自己的未采字节，DNS 和握手
@@ -61,6 +62,7 @@ type historyDelta struct {
 	at        int64
 	tx, rx    uint64
 	uncertain bool
+	checked   bool
 }
 
 type historyCapture struct {
@@ -75,6 +77,9 @@ func (c *historyCapture) record(mac string, app *labelStat, now int64, bytes uin
 	if bytes > ^uint64(0)-d.tx-d.rx {
 		// 单个方向或总和将回卷时，保留两笔原始增量，交给读者检查累计上限。
 		c.seal(mac, app)
+	} else if d.checked && (d.uncertain || !validHistoryTime(now, c.watermark, c.loc)) {
+		// 已在受阻采样中核过时间。回拨后即使秒值相同也要分开记账。
+		c.seal(mac, app)
 	} else if (d.tx != 0 || d.rx != 0) && d.at != now && mac != "" {
 		_, a := time.Unix(d.at, 0).In(c.loc).Zone()
 		_, b := time.Unix(now, 0).In(c.loc).Zone()
@@ -85,6 +90,7 @@ func (c *historyCapture) record(mac string, app *labelStat, now int64, bytes uin
 			c.seal(mac, app)
 		}
 	}
+	d.checked = false
 	d.at = now
 	if tx {
 		d.tx += bytes
@@ -102,7 +108,7 @@ func (c *historyCapture) seal(mac string, app *labelStat) {
 	}
 	if len(c.sealed) >= historyRetryRows {
 		app.history.uncertain = true
-		if c.gapAt.IsZero() {
+		if c.gapAt.IsZero() || app.history.at < c.gapAt.Unix() {
 			c.gapAt = time.Unix(app.history.at, 0).In(c.loc)
 		}
 		return
@@ -113,7 +119,7 @@ func (c *historyCapture) seal(mac string, app *labelStat) {
 func (app *labelStat) takeHistory(mac string) historySample {
 	d := app.history
 	app.history = historyDelta{}
-	return historySample{Ts: d.at, MAC: mac, AppID: app.ID, App: app.Name, Cat: app.Category, TX: d.tx, RX: d.rx, EventTime: true, TimeUncertain: d.uncertain}
+	return historySample{Ts: d.at, MAC: mac, AppID: app.ID, App: app.Name, Cat: app.Category, TX: d.tx, RX: d.rx, EventTime: true, TimeUncertain: d.uncertain, checked: d.checked}
 }
 
 // 追加重试缓存不随故障时长无限增长。
@@ -125,8 +131,9 @@ type HistorySampler struct {
 	dir       string
 	mu        sync.Mutex
 	enabled   bool
-	startedAt time.Time
+	started   bool
 	loaded    bool
+	blocked   *[2]int64
 	lastGood  int64
 	pending   []historySample
 	pendingAt time.Time
@@ -156,8 +163,8 @@ func (h *HistorySampler) Tick(now time.Time) {
 		return
 	}
 	tick := h.sampleClock(now)
-	if h.startedAt.IsZero() {
-		h.startedAt = now
+	if !h.started {
+		h.started = true
 		h.w.mu.Lock()
 		h.w.history.loc = now.Location()
 		h.w.history.watermark = tick.watermark
@@ -165,37 +172,46 @@ func (h *HistorySampler) Tick(now time.Time) {
 	}
 	if !h.loaded {
 		if err := h.loadPending(now.Location()); err != nil {
-			h.warn(h.startedAt, now, err)
+			h.updateBlocked(tick, true)
+			log.Printf("DPI 历史待补写：%v", err)
 			return
 		}
 		if err := h.preserveInterrupted(); err != nil {
 			// 在缺口持久化之前保留原提示，下次再试。
+			h.updateBlocked(tick, true)
 			log.Printf("DPI 历史中断提示未转存：%v", err)
 			return
 		}
+		if h.blocked == nil {
+			if err := h.setBlocked(nil); err != nil {
+				log.Printf("DPI 历史受阻时段未转存：%v", err)
+			}
+		}
 		h.loaded = true
 	}
-	approximate := false
 	if len(h.pending) > 0 || h.saved != nil {
 		if err := h.retry(now); err != nil {
 			if len(h.pending) == 0 {
+				h.updateBlocked(tick, true)
 				h.warn(h.pendingAt, h.pendingAt, err)
 				return
 			}
-			if more := h.collect(tick, true, false); len(more) > 0 {
+			more, blocked := h.collect(tick, true)
+			if len(more) > 0 {
 				h.pending = append(h.pending, more...)
 				h.dirty = true
 			}
 			h.warn(h.pendingAt, h.pendingAt, errors.Join(err, h.savePending(h.pendingSize())))
+			h.updateBlocked(tick, blocked)
 			return
 		}
 		if !h.gapAt.IsZero() {
 			h.warn(h.gapAt, now, errors.New("重试缓存已满，后续增量无法精确分时"))
 			h.gapAt = time.Time{}
-			approximate = true
 		}
 	}
-	if rows := h.collect(tick, false, approximate); len(rows) > 0 {
+	rows, blocked := h.collect(tick, false)
+	if len(rows) > 0 {
 		if err := h.append(rows, time.Unix(rows[0].Ts, 0).In(now.Location())); err != nil {
 			if h.position == nil {
 				err = errors.Join(err, h.savePending(h.pendingSize()))
@@ -203,6 +219,7 @@ func (h *HistorySampler) Tick(now time.Time) {
 			h.warn(h.pendingAt, h.pendingAt, err)
 		}
 	}
+	h.updateBlocked(tick, blocked)
 	h.trimOldFiles(now)
 }
 
@@ -286,10 +303,6 @@ func (h *HistorySampler) warn(from, through time.Time, err error) {
 	if e != nil && !os.IsNotExist(e) {
 		return
 	}
-	if !h.loaded && st != nil {
-		// 读待补文件失败时，重启前留下的中断证据尚未核对。
-		return
-	}
 	rows := h.pending
 	var suffix string
 	if h.saved != nil && h.dirty && h.journaled < len(rows) {
@@ -342,21 +355,76 @@ func (h *HistorySampler) sampleClock(now time.Time) historyTick {
 	return historyTick{at: now, trusted: trusted, watermark: max(h.lastGood, st.Unix)}
 }
 
-func (h *HistorySampler) collect(tick historyTick, limited, approximate bool) []historySample {
+// 旧待补无法加载或重试队列已满时，扫描仍留在采集端的增量，不消费它们。
+func (h *HistorySampler) updateBlocked(tick historyTick, blocked bool) {
+	if !blocked {
+		// 日文件仍被占用时，只有整批已进入可核实的待补文件才可撤销提示。
+		if h.blocked != nil && (len(h.pending) == 0 || !h.dirty && h.journaled == len(h.pending)) {
+			if err := h.setBlocked(nil); err != nil {
+				log.Printf("DPI 历史受阻时段未清除：%v", err)
+			}
+		}
+		return
+	}
+	w := h.w
+	w.mu.Lock()
+	var span *[2]int64
+	include := func(at int64) {
+		if span == nil {
+			span = &[2]int64{at, at}
+		}
+		span[0] = max(1, min(span[0], at))
+		span[1] = max(1, span[1], at)
+	}
+	if !w.history.gapAt.IsZero() {
+		// 只有已淘汰的增量缺少结束点，仍须保守覆盖到采样时刻。
+		include(w.history.gapAt.Unix())
+		include(tick.at.Unix())
+	}
+	for i := range w.history.sealed {
+		row := &w.history.sealed[i]
+		include(row.Ts)
+		if !row.checked {
+			row.TimeUncertain = row.TimeUncertain || !tick.validEvent(row.Ts, w.history.watermark)
+			row.checked = true
+		}
+	}
+	for _, client := range w.clients {
+		if client == nil || normalizeHistMAC(client.ClientMAC) == "" {
+			continue
+		}
+		for _, app := range client.Apps {
+			if app != nil && (app.history.tx != 0 || app.history.rx != 0) {
+				d := &app.history
+				include(d.at)
+				if !d.checked {
+					d.uncertain = d.uncertain || !tick.validEvent(d.at, w.history.watermark)
+					d.checked = true
+				}
+			}
+		}
+	}
+	w.history.watermark = tick.watermark
+	w.mu.Unlock()
+	if span != nil {
+		if err := h.setBlocked(span); err != nil {
+			log.Printf("DPI 历史受阻时段未保存：%v", err)
+		}
+	}
+}
+
+func (h *HistorySampler) collect(tick historyTick, limited bool) ([]historySample, bool) {
 	now := tick.at
 	w := h.w
 	w.mu.Lock()
 	c := &w.history
 	c.loc = now.Location()
 	previous := c.watermark
-	if limited && (!h.gapAt.IsZero() || len(h.pending)+len(c.sealed) > historyRetryRows) {
-		if h.gapAt.IsZero() {
-			h.gapAt = now
-			h.dirty = true
-		}
+	if limited && len(h.pending)+len(c.sealed) > historyRetryRows {
 		w.mu.Unlock()
-		return nil
+		return nil, true
 	}
+	blocked := false
 	out := c.sealed
 	c.sealed = nil
 	gap := c.gapAt
@@ -374,27 +442,26 @@ func (h *HistorySampler) collect(tick historyTick, limited, approximate bool) []
 				continue
 			}
 			if limited && len(h.pending)+len(out) >= historyRetryRows {
-				h.gapAt = now
-				h.dirty = true
+				blocked = true
 				break
 			}
-			row := app.takeHistory(mac)
-			if approximate {
-				row.Ts = now.Unix()
-				row.EventTime = false
-				row.TimeUncertain = true
-			}
-			out = append(out, row)
+			out = append(out, app.takeHistory(mac))
+		}
+		if blocked {
+			break
 		}
 		if isLocallyAdministeredHistMAC(mac) && client.LastSeen > 0 && now.Unix()-client.LastSeen > histStaleRandMACAgeSec {
 			w.removeClientLocked(key)
 		}
 	}
-	c.watermark = tick.watermark
+	if !blocked {
+		c.watermark = tick.watermark
+	}
 	w.mu.Unlock()
 	if !gap.IsZero() {
 		err := h.saveGap(gap.Unix(), now.Unix())
 		if err != nil {
+			blocked = true
 			w.mu.Lock()
 			if c.gapAt.IsZero() || gap.Before(c.gapAt) {
 				c.gapAt = gap
@@ -403,15 +470,18 @@ func (h *HistorySampler) collect(tick historyTick, limited, approximate bool) []
 		}
 		h.warn(gap, now, errors.Join(errors.New("历史缓存已满，部分时段或已淘汰设备的用量不完整"), err))
 	}
-	// 前次可信采样、事件、本次采样之间的回拨容差只适用于同一天。
-	// 事件曾短暂跳到明天、本次采样前已校正时，也不能预扣明天的用量。
 	for i := range out {
-		if !tick.trusted || !validHistoryTime(out[i].Ts, previous, now.Location()) || !validHistoryTime(now.Unix(), out[i].Ts, now.Location()) {
+		if !out[i].checked && !tick.validEvent(out[i].Ts, previous) {
 			out[i].TimeUncertain = true
 		}
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].Ts < out[j].Ts })
-	return out
+	return out, blocked
+}
+
+// 以事件首次经过的采样窗口为准，不能等写盘解除后再用恢复时刻重判。
+func (t historyTick) validEvent(ts, previous int64) bool {
+	return t.trusted && validHistoryTime(ts, previous, t.at.Location()) && validHistoryTime(t.at.Unix(), ts, t.at.Location())
 }
 
 // 已确认过午夜后，即使回拨仍在校时容差内，也不能重新扣到昨天。

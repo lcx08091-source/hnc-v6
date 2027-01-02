@@ -57,7 +57,8 @@ func TestUsageRebuildFirstFrame620(t *testing.T) {
 func TestUsageJumpCached620(t *testing.T) {
 	for _, same := range []bool{true, false} {
 		t.Run(fmt.Sprint(same), func(t *testing.T) {
-			dir, s, now, set := usageSessionFixture(t)
+			// 同日跳变应重建基线。跨日还受日期可信度约束，单独验证。
+			dir, s, now, set := usageSessionFixtureAt(t, time.Date(2028, 2, 29, 12, 0, 0, 0, time.UTC))
 			if !same {
 				set(usageSessionB, "")
 			}
@@ -71,6 +72,32 @@ func TestUsageJumpCached620(t *testing.T) {
 				t.Errorf("跨跳变缓存不可作新基线，实际 %d/%d，期望 0/20", first, next)
 			}
 		})
+	}
+}
+
+func TestUsageJumpCachedAcrossUnconfirmedMidnight(t *testing.T) {
+	mono := fakeMono(t)
+	dir, s, now, _ := usageSessionFixtureAt(t, time.Date(2028, 2, 29, 21, 0, 0, 0, time.UTC))
+	jump := now.Add(3 * time.Hour)
+	if got := s.appUsageTick(jump); got != 0 {
+		t.Fatalf("未确认跨日不能计入缓存 %d", got)
+	}
+	for i := 1; i <= 2; i++ {
+		step := time.Duration(i) * 10 * time.Second
+		*mono += 10 * time.Second
+		if got := usageFeed620(t, dir, s, jump.Add(step), usageCT620(usageTarget, 1000, 10008+20*i)); got != 0 {
+			t.Fatalf("日期未确认时提前计量 %d", got)
+		}
+	}
+	// 开机时间已足以佐证新日。长间隔后只取新基线，再计新增字节。
+	*mono += 3 * time.Hour
+	baseline := jump.Add(20 * time.Second)
+	if got := usageFeed620(t, dir, s, baseline, usageCT620(usageTarget, 1000, 10100)); got != 0 {
+		t.Fatalf("跨日恢复错误地计入了存量 %d", got)
+	}
+	*mono += 10 * time.Second
+	if got := usageFeed620(t, dir, s, baseline.Add(10*time.Second), usageCT620(usageTarget, 1000, 10120)); got != 20 {
+		t.Fatalf("跨日恢复后实测 %d，期望 20", got)
 	}
 }
 

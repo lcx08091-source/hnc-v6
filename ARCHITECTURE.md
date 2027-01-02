@@ -135,7 +135,7 @@ HNC 使用 Go 1.27 实现控制与分析，C 和 eBPF 负责部分内核交互�
    - 通过 Linux `pidfd` 与 `run/*.pid` 心跳时间戳巡检各守护进程存活状态；监听热点启停与上下行接口切换，驱动数据面规则重放与自愈。
    - 内嵌 `m4_owner.go`（调用 `src/dpid/devscan` 与 `src/dpid/devname`）订阅 `RTNLGRP_NEIGH` 内核邻居事件（配 `500ms` 读取超时、`512KiB` 缓冲、`ENOBUFS` `1 Hz` 限流全量重同步与 `1s..30s` 指数退避重连），作为全系统唯一合法写盘者原子更新 `/data/local/hnc/data/devices.json`。
    - `m4_ports.go` 对照接口编号、队列归属和 Wi-Fi 共享角色，确认本次会话的额外下游。接口更换后重新核实。设备表可包含这些下游，抓包仍有自己的接口范围。应用标签只在采集证据对应当前地址时采用。
-   - `devices.json` 发布成功后，`m4_stats_hint.go` 合并新增归属和 IPv6 地址通知，异步调用 `iptables_manager.sh ensure_stats_online add_only`。该路径只补规则。普通采样保持 300 秒，无客户端时按活动证据放宽到 900 秒。退役地址结转、离线清理和重复项回收由完整维护处理。
+   - `devices.json` 发布成功后，`m4_stats_hint.go` 合并新增归属和 IPv6 地址通知，异步调用 `iptables_manager.sh ensure_stats_online add_only`。增补时若 IPv6 地址在两台在线设备间换主，先将已读到的旧计数结转给原设备，确认旧规则删除并重装后才发布新归属。邻居通知前的流量无法从同一个累计值中精确分拆。普通采样保持 300 秒，无客户端时按活动证据放宽到 900 秒。其余退役地址结转、离线清理和重复项回收由完整维护处理。
    - `src/dpid/devscan/stats.go` 的 `stats_binding` 区分地址绑定代次。`stats_families` 按 IPv4 下载、IPv4 上传、IPv6 下载、IPv6 上传保存累计字节，已包括退役地址结转。新旧绑定之间不能直接做差。复用读数要区分采样时间和发布时间。既有读数无法还原采样间隔内未被观察到的复位。
 4. **`hnc_launcher` + `fork_probe`（C 原生启动器）**：
    - 现有基准环境观察到 Go 的进程创建调用可能返回 `EPERM`。`./service.sh` 用 `hnc_launcher` 守护 `hnc_dpid`。C 启动器在 `run/dpid_guard.pid` 持有单实例锁，并登记 `run/dpid.child.pid`。只有取得 `run/dpid.lock` 的 dpid 实例发布 `run/dpid.pid`。停止时核验进程身份，等待子进程退出并回收。单独看到 PID 文件不足以证明服务存活。

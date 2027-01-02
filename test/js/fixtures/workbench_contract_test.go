@@ -40,6 +40,10 @@ func TestWebUIWorkbenchContract(t *testing.T) {
 				synctest.Wait()
 			case "seed":
 				mustOK(t, actionAppLimitSet(s.hncDir, map[string]string{"mac": mac, "app_id": "video", "down_mbps": in.Rate}), "外部修改")
+			case "quota":
+				row := map[string]any{"mac": mac, "status": "allowed", "online": true}
+				s.limitCtl.annotateDevices([]map[string]any{row}, true)
+				out["row"] = row
 			case "read":
 				f, err := readAppLimits(s.hncDir)
 				if err != nil {
@@ -66,7 +70,12 @@ func TestWebUIWorkbenchContract(t *testing.T) {
 					s.apiAppLimits(w, req)
 				case "/api/action":
 					var a actionReq
-					if err := json.Unmarshal([]byte(in.Body), &a); err != nil || (a.Action != "app_limit_set" && a.Action != "app_limit_clear" && a.Action != "self_studio_start") {
+					if err := json.Unmarshal([]byte(in.Body), &a); err != nil {
+						t.Fatal(err)
+					}
+					switch a.Action {
+					case "app_limit_set", "app_limit_clear", "self_studio_start", "quota_set", "quota_clear":
+					default:
 						t.Fatal(in.Body)
 					}
 					s.handleAction(w, req)

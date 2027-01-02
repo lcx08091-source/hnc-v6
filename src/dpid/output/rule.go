@@ -257,12 +257,19 @@ type externalGT struct {
 // ValidateRuleSubset 与常驻进程共用解析器和编译器。元说明、行为观察等
 // 无匹配器的条目允许跟随正式规则，但不能拿空包替换现有规则。
 func ValidateRuleSubset(raw []byte) error {
+	return validateRuleSubset(raw, false)
+}
+
+func validateRuleSubset(raw []byte, allowEmpty bool) error {
 	if len(raw) == 0 || len(raw) > externalRulesSubsetMaxBytes {
 		return errors.New("规则文件必须非空且不超过 1 MiB")
 	}
 	var subset externalRuleFile
 	if err := json.Unmarshal(raw, &subset); err != nil {
 		return fmt.Errorf("规则格式无效: %w", err)
+	}
+	if allowEmpty && subset.Rules != nil && len(subset.Rules) == 0 {
+		return nil
 	}
 	if len(subset.Rules) == 0 || len(compileExternalRules(subset.Rules)) == 0 {
 		return errors.New("没有可识别应用的有效规则")
@@ -277,6 +284,15 @@ func CheckRuleFile(path string) error {
 		return err
 	}
 	return ValidateRuleSubset(raw)
+}
+
+// CheckRuleMergeBase 允许向已删空的本机规则库追加。新上传和合并结果仍须有有效匹配器。
+func CheckRuleMergeBase(path string) error {
+	raw, err := readRuleSubset(path)
+	if err != nil {
+		return err
+	}
+	return validateRuleSubset(raw, true)
 }
 
 func readRuleSubset(path string) ([]byte, error) {

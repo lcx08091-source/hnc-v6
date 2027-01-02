@@ -47,7 +47,7 @@ func hnc04WriteRulesPending(t *testing.T, f *ctlFixture, mac string, pending boo
 
 // HNC-04-1: 注入 c.apply 失败 → 超额仍为真、applied 不为真、错误可见; 下一轮成功后清除错误。
 func TestHNC04QuotaApplyFailureNotApplied(t *testing.T) {
-	f := newFixture(t)
+	f := scheduledFixture(t)
 	g := int64(bytesPerGB)
 	f.rules[tMAC] = limitRule{DownKbit: 10000}
 	f.writeRules()
@@ -135,7 +135,7 @@ func TestHNC04OfflinePendingThenOnlineOnce(t *testing.T) {
 
 // HNC-04-2: 动作层只存了离线预设(limit_pending_sync=true)时, 配置值虽已等于目标也不能算已生效。
 func TestHNC04PendingPresetInConfigNotCountedApplied(t *testing.T) {
-	f := newFixture(t)
+	f := scheduledFixture(t)
 	f.rules[tMAC] = limitRule{DownKbit: 10000}
 	f.writeRules()
 	f.writeDevices(map[string][2]int64{tMAC: {0, 0}})
@@ -200,7 +200,7 @@ func TestHNC04PartialNotCountedAsApplied(t *testing.T) {
 
 // HNC-04: 失败重试有上限和退避, 达到上限后退到慢速探测(不永久放弃策略)。
 func TestHNC04RetryBackoffHasCap(t *testing.T) {
-	f := newFixture(t)
+	f := scheduledFixture(t)
 	f.rules[tMAC] = limitRule{DownKbit: 10000}
 	f.writeRules()
 	f.writeDevices(map[string][2]int64{tMAC: {0, 0}})

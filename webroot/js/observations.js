@@ -129,8 +129,22 @@ function loadAppUsage(days, force) {
 function appHistoryReading(r) {
   var status = r && r.history_status;
   var reasons = { events_lost: '曾丢失连接事件，流量和时长可能少计', aliases_unavailable: '设备归属不可用', invalid_day: '日期记录异常', read_failed: '历史读取失败',
-    unknown_destinations_incomplete: '旧记录中部分去向无法区分模拟流量，已从列表省略' };
+    writer_failed: '日表写入失败，流量和时长可能少计', unknown_destinations_incomplete: '旧记录中部分去向无法区分模拟流量，已从列表省略' };
+  if (r && r.history_reason === 'events_lost' && Array.isArray(r.event_loss) && r.event_loss.length &&
+      r.event_loss.every(function (gap) { return gap && typeof gap.time_mac === 'string' && gap.time_mac; })) {
+    reasons.events_lost = '部分连接的活跃时长无法核实，时长可能少计';
+  }
   var reason = r && Object.prototype.hasOwnProperty.call(reasons, r.history_reason) ? ' · ' + reasons[r.history_reason] : '';
+  var commits = r && r.history_last_commit;
+  var dates = commits && typeof commits === 'object' ? Object.keys(commits).filter(function (d) { return /^\d{8}$/.test(d); }).sort() : [];
+  if (dates.length) {
+    if (r.history_reason !== 'writer_failed') reason += ' · ' + reasons.writer_failed;
+    var last = commits[dates[dates.length - 1]];
+    if (Number.isSafeInteger(last) && last > 0) {
+      var saved = new Date(last * 1000);
+      if (Number.isFinite(saved.getTime())) reason += ' · 上次保存于 ' + saved.toLocaleString();
+    }
+  }
   var c = r && r.coverage, coverage = '';
   if (c && Number.isInteger(c.total_days) && c.total_days > 0 && c.total_days <= 31 &&
       Number.isInteger(c.covered_days) && c.covered_days >= 0 && c.covered_days <= c.total_days &&
@@ -138,7 +152,14 @@ function appHistoryReading(r) {
     coverage = '样本覆盖 ' + c.covered_days + '/' + c.total_days + ' 天';
     if (Array.isArray(c.zero_dates) && c.zero_dates.length) coverage += ' · 零值 ' + c.zero_dates.length + ' 天';
     if (Array.isArray(c.missing_dates) && c.missing_dates.length) coverage += ' · 无样本 ' + c.missing_dates.length + ' 天';
-    if (Array.isArray(c.error_dates) && c.error_dates.length) coverage += ' · 读取异常 ' + c.error_dates.length + ' 天';
+    if (Array.isArray(c.error_dates) && c.error_dates.length) {
+      var writes = dates.filter(function (date) { return c.error_dates.indexOf(date) >= 0; }).length;
+      if (writes && r.history_reason !== 'writer_failed') {
+        coverage += ' · 异常 ' + c.error_dates.length + ' 天，其中写入异常 ' + writes + ' 天';
+      } else {
+        coverage += (r.history_reason === 'writer_failed' ? ' · 写入异常 ' : ' · 读取异常 ') + c.error_dates.length + ' 天';
+      }
+    }
   }
   var suffix = coverage ? ' · ' + coverage : '';
   if (!r || r.ok === false || (status && !/^(available|partial|empty)$/.test(status))) {

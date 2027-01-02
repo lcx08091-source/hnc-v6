@@ -661,7 +661,9 @@ func actionCleanupRules(hncDir string) actionResp {
 	rulesStore.Invalidate(hncDir)
 	InvalidateDataplaneReconcileNative(hncDir, "")
 	detail := strings.TrimSpace(out)
-	if err := finishTun0ShellCleanup(hncDir, rc, detail); err == nil {
+	err := finishTun0ShellCleanup(hncDir, rc, detail)
+	invalidateShaperAfterCleanup(hncDir, err == nil)
+	if err == nil {
 		return actionResp{OK: true, Status: actionStatusVerified}.withStep("cleanup", actionStepVerified)
 	} else {
 		log.Printf("cleanup rules incomplete: %v", err)

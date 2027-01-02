@@ -74,20 +74,20 @@ teardown_test_env() {
 
 # ─── 测试生命周期 ──────────────────────────────────
 # ./test/run_all.sh 提供实际的保存函数。每次登记立即保存，脚本可自行设置 EXIT 清理。
-if ! command -v _hnc_save_counts >/dev/null 2>&1; then
-    _hnc_save_counts() { :; }
+if ! command -v _hnc_record_test >/dev/null 2>&1; then
+    _hnc_record_test() { :; }
 fi
 
 test_start() {
     CURRENT_TEST="$1"
     TEST_TOTAL=$((TEST_TOTAL + 1))
-    _hnc_save_counts
+    _hnc_record_test start
     setup_test_env
 }
 
 test_pass() {
     TEST_PASS=$((TEST_PASS + 1))
-    _hnc_save_counts
+    _hnc_record_test pass
     printf "  ${C_GRN}✓${C_RST} %s\n" "$CURRENT_TEST"
     teardown_test_env
 }
@@ -98,7 +98,7 @@ test_fail() {
     local failure="
   - $CURRENT_TEST: $reason"
     TEST_FAILED_NAMES="$TEST_FAILED_NAMES$failure"
-    _hnc_save_counts "$failure"
+    _hnc_record_test fail "$failure"
     printf "  ${C_RED}✗${C_RST} %s\n    ${C_RED}%s${C_RST}\n" "$CURRENT_TEST" "$reason"
     teardown_test_env
 }
@@ -106,7 +106,7 @@ test_fail() {
 test_skip() {
     local reason="${1:-(no reason)}"
     TEST_SKIP=$((TEST_SKIP + 1))
-    _hnc_save_counts
+    _hnc_record_test skip
     printf "  ${C_YEL}⊘${C_RST} %s ${C_YEL}[SKIP: %s]${C_RST}\n" "$CURRENT_TEST" "$reason"
     teardown_test_env
 }

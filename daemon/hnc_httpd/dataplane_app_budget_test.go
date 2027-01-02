@@ -4,6 +4,7 @@ package main
 
 import (
 	"math"
+	"path/filepath"
 	"testing"
 )
 
@@ -138,5 +139,75 @@ func TestAppRestoreGuards650(t *testing.T) {
 	}
 	if _, e := appTierShares(500, math.MaxUint64, 0, math.MaxUint64); e == nil {
 		t.Fatal("tier weight overflow")
+	}
+}
+
+func TestAppBudgetUsesPublishedWeightsAcrossShaperSwitch(t *testing.T) {
+	dir := mockOwnedHTBLinks(t, 2, 3)
+	writeFileT(t, filepath.Join(dir, "run", "hnc_state"), "ACTIVE:wlan2\n")
+	q, f := nlBatchDumpQdiscsFn, nlBatchDumpFiltersFn
+	t.Cleanup(func() { nlBatchDumpQdiscsFn, nlBatchDumpFiltersFn = q, f })
+	nlBatchDumpQdiscsFn = func(_, idx int) ([]rtnlQdiscBrief, error) {
+		qs := mockHTBRootQdiscs(idx)
+		for i := range 3 {
+			qs = append(qs, rtnlQdiscBrief{ifIndex: idx, kind: "fq_codel", parent: 0x1a015 + uint32(i), handle: appQoSLeafMajor(5, i+1)})
+		}
+		return qs, nil
+	}
+	nlBatchDumpFiltersFn = func(int, int, uint32) ([]tcIngressFilter, error) {
+		return []tcIngressFilter{
+			{classID: 0x1a015, kind: "fw", protocol: rtnlEthPAll, priority: 5, handle: v6AppQoSTier1Mark, markMask: DefaultAppQoSMarkMask},
+			{classID: 0x1a016, kind: "matchall", protocol: rtnlEthPAll, priority: v6InnerPrioDefAll, handle: 1, matchAny: true},
+			{classID: 0x1a017, kind: "fw", protocol: rtnlEthPAll, priority: 5, handle: v6AppQoSTier3Mark, markMask: DefaultAppQoSMarkMask},
+		}, nil
+	}
+	dynamic := [3]uint64{875000, 250000, 125000}
+	for _, tc := range []struct {
+		name          string
+		idx, recorded int
+		port          string
+		want          [3]uint64
+	}{
+		{"primary", 2, 3, "wlan3", dynamic},
+		{"secondary", 3, 3, "wlan3", dynamic},
+		{"replaced", 3, 13, "wlan3", [3]uint64{625000, 437500, 187500}},
+		{"renamed", 3, 3, "wlan4", [3]uint64{625000, 437500, 187500}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			report := V6NativeRestoreReport{DownstreamIfaces: []string{"wlan2", tc.port}, QoSRatios: ComputeDynamicQoSRatios(60, 0)}
+			if err := publishAppQoSProfile(dir, report, []int{2, tc.recorded}); err != nil {
+				t.Fatal(err)
+			}
+			cs := mockHTBRootClasses()
+			p := HTBClassStat{HandleRaw: 0x10005, ParentRaw: rtnlHtbRootCls, RateBps: 1250000, CeilBps: 1250000}
+			ids := [3]string{"1:a015", "1:a016", "1:a017"}
+			for i, name := range ids {
+				cs[name] = HTBClassStat{HandleRaw: 0x1a015 + uint32(i), ParentRaw: p.HandleRaw, RateBps: dynamic[i], CeilBps: p.CeilBps, Prio: uint32(i)}
+			}
+			for _, limited := range []bool{true, false} {
+				p, _ = htbBudgetClass(p, limited, 15.625)
+				cs["1:5"] = p
+				changes, err := planHTBAppBudget(dir, -1, tc.idx, cs, limited, 15.625)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, x := range changes {
+					cs[formatTCHandle(x.after.HandleRaw)] = x.after
+				}
+				want := tc.want
+				if limited {
+					want = [3]uint64{44, 12, 8}
+				}
+				for i, name := range ids {
+					c := cs[name]
+					if c.RateBps != want[i] || c.CeilBps != 1250000 || c.Prio != uint32(i) {
+						t.Errorf("%s shared=%t rate=%d want=%d ceil=%d prio=%d", name, limited, c.RateBps, want[i], c.CeilBps, c.Prio)
+					}
+				}
+				if edits, err := planHTBAppBudget(dir, -1, tc.idx, cs, limited, 15.625); err != nil || len(edits) != 0 {
+					t.Fatalf("下一轮不应再修正 %v %v", edits, err)
+				}
+			}
+		})
 	}
 }

@@ -122,10 +122,11 @@ type actionResp struct {
 	Detail     string            `json:"detail,omitempty"`
 	JSONRepair *jsonRepairReport `json:"json_repair,omitempty"`
 	// v6.1.1 (HNC-01/03/04/08): 结构化结果, 旧客户端只读上面三个字段。
-	Status     string            `json:"status,omitempty"`
-	Steps      map[string]string `json:"steps,omitempty"`
-	UndoToken  string            `json:"undo_token,omitempty"`
-	ObservedAt int64             `json:"observed_at,omitempty"`
+	Status        string            `json:"status,omitempty"`
+	Steps         map[string]string `json:"steps,omitempty"`
+	UndoToken     string            `json:"undo_token,omitempty"`
+	ObservedAt    int64             `json:"observed_at,omitempty"`
+	QuotaRevision string            `json:"quota_revision,omitempty"`
 }
 
 // handleAction POST /api/action
@@ -544,7 +545,16 @@ func dispatchActionAt(s *server, action string, p map[string]string, isLoopback 
 	// BUG-002 (回移自 5.9.91 分叉): 手动清空膨胀的 self_attrib JSONL。
 	// 与 32MB 日封顶 + 签名去重配合, 给用户一个立即回收磁盘的入口。
 	case "alert_config_set":
-		return actionAlertConfigSet(hncDir, p)
+		res := actionAlertConfigSet(hncDir, p)
+		section := strings.TrimSpace(p["section"])
+		if res.OK && p["enabled"] == "true" && (section == "monthly_quota" || section == "master") {
+			if err := s.limitCtl.savePendingZeroBaselines(); err != nil {
+				res.Status = actionStatusPartial
+				res.Steps = map[string]string{"config": actionStepApplied, "quota_baseline": actionStepPending}
+				res.Detail = "提醒配置已保存，月度配额计量起点未能保存，将在下次检查时重试"
+			}
+		}
+		return res
 	case "phone_usage_set": // 本机流量: 计费日 / 每卡套餐 GB / 预警百分比
 		return actionPhoneUsageSet(hncDir, p)
 	case "self_attrib_purge":

@@ -14,6 +14,9 @@ import (
 
 const CompiledFPMaxBytes = 4 << 20
 
+// 沿用学习表的保留 ID。置信度为零的通用键只阻止继续回落，旧版也不会把它计为应用。
+const CompiledFPGeneric = "_other"
+
 var compiledForceReloadGen atomic.Uint64
 
 func BumpCompiledFPGen() {
@@ -166,17 +169,14 @@ func (r CompiledSPLTRule) matchesTLS(ja4, alpn string) bool {
 	return r.usable() && (r.Port == "" || r.Port == "443") && (r.JA4 == "" || r.JA4 == ja4) && matchesALPN
 }
 
-func MatchCompiledEncrypted(ja4, alpn, qtp, udpSig string, remoteIP net.IP, spltPrefix string, spltSig64 uint64) (CompiledSPLTRule, bool) {
-	c := defaultCompiledFP
-	c.ensureLoaded()
-	bundle := c.snap.Load()
-	if bundle == nil {
-		return CompiledSPLTRule{}, false
-	}
-
+func (bundle *CompiledFPBundle) matchTLS(ja4, alpn, qtp string) (CompiledSPLTRule, bool) {
 	if ja4 != "" && len(bundle.ExactFP) > 0 {
 		if qtp != "" {
-			if r, ok := bundle.ExactFP[ja4+"|"+alpn+"|"+qtp]; ok && r.matchesTLS(ja4, alpn) {
+			r, ok := bundle.ExactFP[ja4+"|"+alpn+"|"+qtp]
+			if ok && r.AppID == CompiledFPGeneric && r.Conf == 0 {
+				return CompiledSPLTRule{}, false
+			}
+			if ok && r.matchesTLS(ja4, alpn) {
 				return r, true
 			}
 			if alpn != "" {
@@ -185,7 +185,11 @@ func MatchCompiledEncrypted(ja4, alpn, qtp, udpSig string, remoteIP net.IP, splt
 				}
 			}
 		}
-		if r, ok := bundle.ExactFP[ja4+"|"+alpn]; ok && r.matchesTLS(ja4, alpn) {
+		r, ok := bundle.ExactFP[ja4+"|"+alpn]
+		if ok && r.AppID == CompiledFPGeneric && r.Conf == 0 {
+			return CompiledSPLTRule{}, false
+		}
+		if ok && r.matchesTLS(ja4, alpn) {
 			return r, true
 		}
 		if alpn != "" {
@@ -197,7 +201,20 @@ func MatchCompiledEncrypted(ja4, alpn, qtp, udpSig string, remoteIP net.IP, splt
 			return r, true
 		}
 	}
+	return CompiledSPLTRule{}, false
+}
 
+func MatchCompiledEncrypted(ja4, alpn, qtp, udpSig string, remoteIP net.IP, spltPrefix string, spltSig64 uint64) (CompiledSPLTRule, bool) {
+	c := defaultCompiledFP
+	c.ensureLoaded()
+	bundle := c.snap.Load()
+	if bundle == nil {
+		return CompiledSPLTRule{}, false
+	}
+
+	if r, ok := bundle.matchTLS(ja4, alpn, qtp); ok {
+		return r, true
+	}
 	ip24 := slash24Key(remoteIP)
 	if spltPrefix != "" && len(bundle.ExactSPLT) > 0 {
 		if ip24 != "" {

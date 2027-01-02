@@ -636,6 +636,8 @@ type ctlDevState struct {
 	LastApplyAt     int64             `json:"last_apply_at,omitempty"`
 	LastTried       limitRule         `json:"last_tried"`
 	RetryCount      int               `json:"retry_count,omitempty"`
+	lastApplyMono   time.Duration
+	lastApplyBoot   time.Duration
 }
 
 type ctlStateFile struct {
@@ -700,6 +702,7 @@ type limitCtl struct {
 	guard        clockGuard // v5.20: 时钟不可信/跳变检测(clock_guard.go)
 	dirty        bool
 	usageDirty   bool
+	pendingZero  bool
 	savedAt      time.Time
 	logged       map[string]string
 	quotaIssue   string
@@ -756,11 +759,11 @@ func (c *limitCtl) ReloadPoliciesFromDisk(replaceRules bool) {
 	c.Poke()
 }
 
-func (c *limitCtl) isZeroPasserbyDevLocked(mac string, s *ctlDevState) bool {
+func (c *limitCtl) isZeroPasserbyDevLocked(mac string, s *ctlDevState, globalOn bool) bool {
 	if s == nil {
 		return true
 	}
-	if c.policies[mac] != nil || s.Adopted {
+	if c.policies[mac] != nil || s.Adopted || globalOn && s.Usage.HavePrev {
 		return false
 	}
 	// 移交或归还后可能只剩差分基线。仍按每日离线清理和设备数上限回收。
@@ -839,10 +842,10 @@ func (c *limitCtl) pruneDailyRolloverLocked(p *policyPeriod, devs map[string]dev
 	}
 }
 
-func (c *limitCtl) enforceDeviceCapLocked(devs map[string]devObs) {
+func (c *limitCtl) enforceDeviceCapLocked(devs map[string]devObs, globalOn bool) {
 	if devs != nil {
 		for mac, s := range c.st.Devices {
-			if c.isZeroPasserbyDevLocked(mac, s) && !devs[mac].online {
+			if c.isZeroPasserbyDevLocked(mac, s, globalOn) && !devs[mac].online {
 				delete(c.st.Devices, mac)
 				delete(c.logged, mac)
 			}
@@ -937,9 +940,11 @@ func (c *limitCtl) saveStateLocked(now time.Time, force bool) error {
 	}
 	// 启用全局月度配额时，已见的零起点也是计费凭据。按原有容量上限随账本保存。
 	globalOn := c.globalQuotaOnCached(true)
+	var skippedZero bool
 	persistedDevs := make(map[string]*ctlDevState, len(c.st.Devices))
 	for mac, s := range c.st.Devices {
-		if c.isZeroPasserbyDevLocked(mac, s) && !(globalOn && s != nil && s.Usage.HavePrev) {
+		if c.isZeroPasserbyDevLocked(mac, s, globalOn) {
+			skippedZero = skippedZero || s != nil && s.Usage.HavePrev
 			continue
 		}
 		persistedDevs[mac] = s
@@ -958,8 +963,22 @@ func (c *limitCtl) saveStateLocked(now time.Time, force bool) error {
 		log.Printf("limitctl: save state: %v", err)
 		return err
 	}
+	c.pendingZero = skippedZero
 	c.dirty, c.usageDirty, c.savedAt = false, false, now
 	return nil
+}
+
+// 告警配置已提交。响应前保存已知起点，避免在下一轮调度之前重启漏计。
+func (c *limitCtl) savePendingZeroBaselines() error {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.pendingZero || !c.globalQuotaOnCached(true) {
+		return nil
+	}
+	return c.saveStateLocked(time.Now(), true)
 }
 
 // 定时循环和服务收尾均可调用。仅补存已核实的账本，不在停止时重新结算或触发策略。
@@ -976,7 +995,7 @@ func (c *limitCtl) flushUsage(now time.Time, wait bool) {
 		return
 	}
 	defer c.mu.Unlock()
-	if c.usageDirty || c.dirty {
+	if c.usageDirty || c.dirty || c.pendingZero && c.globalQuotaOnCached(true) {
 		if err := c.saveStateLocked(now, true); err != nil {
 			log.Printf("limitctl: 关停用量补存失败 %v", err)
 		}
@@ -1130,13 +1149,8 @@ func (c *limitCtl) deviceObservations(root map[string]any, st os.FileInfo, now t
 			} else if seen > 0 && stamp.Unix() > 0 {
 				o.observed = max(seen, stamp.Unix())
 			}
-			// 看门狗可在本轮取时后发布下一天的表。五秒容差只在当天有效，
-			// 跨日样本留给下一轮，不能提前推进本轮的差分基线。
-			at := o.observed
-			if at == 0 {
-				at = stamp.Unix()
-			}
-			if at > now.Unix() && at <= now.Unix()+5 && dayStart(time.Unix(at, 0).In(now.Location())).After(now) {
+			// 看门狗可能在本轮取时后发布次日的表，本轮不结算下一日的读数。
+			if o.observed > now.Unix() && dayStart(time.Unix(o.observed, 0).In(now.Location())).After(now) {
 				o.observed = -1
 			}
 		}
@@ -1413,6 +1427,9 @@ func (c *limitCtl) tickDevices(clock func() time.Time) (p policyPeriod, cached, 
 	}
 	idle := sameDay && !c.hasActivePolicyOrOverrideLocked()
 	globalOn := c.globalQuotaOnCached(idle)
+	if globalOn && c.pendingZero {
+		c.dirty = true
+	}
 	cached = idle && !globalOn
 	devs, _ := c.readDevices(cached, now) // 不可读时为 nil，有效空表为非 nil。
 	var cache *jsonFileCache
@@ -1511,6 +1528,14 @@ func (c *limitCtl) settleUsageLocked(p *policyPeriod, billing billingSnapshot, d
 		c.invalidateMovedIPsLocked(devs)
 	}
 	for mac, o := range devs {
+		// 旧表没有行级时间。已知起点和新文件分居日界两侧时，
+		// 把增量留给下一日，不用设备在线时限截断。首读只建立起点。
+		if o.observed == 0 && o.fileStamp > p.now.UnixNano() {
+			end := tzlocal.DayStart(p.now, 1).UnixNano()
+			if s := c.st.Devices[mac]; s != nil && s.Usage.HavePrev && s.Usage.PrevSampleNS < end && o.fileStamp >= end {
+				o.observed = -1
+			}
+		}
 		missing := !o.hasCnt || o.observed < 0
 		if limitSkipMAC(mac) || missing && (!o.online || o.binding == "") {
 			continue
@@ -1538,9 +1563,11 @@ func (c *limitCtl) settleUsageLocked(p *policyPeriod, billing billingSnapshot, d
 			continue
 		}
 		// 首轮零读数是差分的唯一起点。仅在首次建立时提交，不缩短常规写入间隔。
-		first := !before.HavePrev && u.HavePrev && (globalOn || c.policies[mac] != nil)
-		if first || u.needsCheckpoint(before, day) {
+		first := !before.HavePrev && u.HavePrev
+		if first && (globalOn || c.policies[mac] != nil) || u.needsCheckpoint(before, day) {
 			c.dirty = true
+		} else if first {
+			c.pendingZero = true
 		}
 		// 换区时设备表可能暂缺，旧区间的首笔增量晚于历史刷新。
 		if c.histIssue == "" && c.historyMonthCurrent(p.monthKey, p.month) && u.monthCounterUnverified(month) {
@@ -1560,7 +1587,7 @@ func (c *limitCtl) settleUsageLocked(p *policyPeriod, billing billingSnapshot, d
 		}
 	}
 	c.pruneDailyRolloverLocked(p, devs)
-	c.enforceDeviceCapLocked(devs)
+	c.enforceDeviceCapLocked(devs, globalOn)
 	want := len(c.policies) > 0 || globalOn || p.now.Sub(c.usageMonthAt) < limitUsageMonthKeep
 	c.refreshHistoryLocked(p, want)
 }
@@ -1811,14 +1838,20 @@ func applyRetryDelay(retryCount int) time.Duration {
 // retryAllowed 决定本轮是否还要为 desired 再下发一次。
 // 目标变了立即重试; 待同步只做轻量节流; 失败按退避, 快速重试有上限, 之后慢速探测。
 func (c *limitCtl) retryAllowed(s *ctlDevState, desired limitRule, now time.Time) bool {
-	if s.LastApplyStatus == "" || s.LastTried != desired || s.LastApplyAt <= 0 {
+	if s.LastApplyStatus == "" || appliedStatus(s.LastApplyStatus) || s.LastTried != desired || s.LastApplyAt <= 0 {
 		return true
 	}
-	since := now.Sub(time.Unix(s.LastApplyAt, 0))
-	switch s.LastApplyStatus {
-	case actionStatusApplied, actionStatusVerified:
-		return true // 已满足: 交给 reconcile 走幂等分支(不会重复写)
-	case actionStatusPendingSync:
+	// 同一进程按经过时长退避，开机时长还计入休眠。重启后只用可信墙钟重建一次。
+	since := max(c.guard.lastMono-s.lastApplyMono, c.guard.lastBoot-s.lastApplyBoot)
+	if s.lastApplyMono == 0 && s.lastApplyBoot == 0 {
+		since = max(0, now.Sub(time.Unix(s.LastApplyAt, 0)))
+		s.lastApplyMono, s.lastApplyBoot = c.guard.lastMono-since, c.guard.lastBoot-since
+	}
+	if s.LastApplyAt > now.Unix() {
+		s.LastApplyAt = now.Add(-since).Unix()
+		c.dirty = true
+	}
+	if s.LastApplyStatus == actionStatusPendingSync {
 		return since >= limitApplyPendingGap
 	}
 	if s.RetryCount >= limitApplyMaxRetries {
@@ -1923,6 +1956,7 @@ func (c *limitCtl) reconcile(mac string, s *ctlDevState, desired limitRule, obs 
 	switch {
 	case attempted:
 		s.LastApplyStatus, s.LastApplySteps, s.LastApplyAt = res.Status, res.Steps, now.Unix()
+		s.lastApplyMono, s.lastApplyBoot = c.guard.lastMono, c.guard.lastBoot
 		s.LastTried = desired
 	case res.Status == actionStatusPendingSync:
 		if s.LastApplyStatus == actionStatusPendingSync && s.LastTried == desired && s.LastErr == "" && s.LastApplySteps["retry_limit"] == res.Steps["retry_limit"] {
@@ -2286,8 +2320,12 @@ func (c *limitCtl) editPolicy(mac string, p map[string]string, quota bool, edit 
 		}
 		return actionResp{Error: "write failed", Detail: err.Error()}
 	}
-	c.policySavedLocked(mac)
-	return actionResp{OK: true, Detail: detail}
+	published := c.policySavedLocked(mac)
+	reply := actionResp{OK: true, Detail: detail}
+	if quota {
+		reply.QuotaRevision = editorRevision(published.quota)
+	}
+	return reply
 }
 
 // parseWindows 校验 schedule_set 的 windows JSON。

@@ -12,6 +12,7 @@
 #include "scheduler.h"
 #include "platform.h"
 #include "upstream.h"
+#include "runtime_files.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -113,26 +114,6 @@ static struct {
     .eempty_fast_credits      = 0,
     .force_global_disabled    = 0,
 };
-
-/* 控制文件必须是有界普通文件，拒绝管道、链接、短读和嵌入的 NUL。 */
-static int control_text(const char *path, char *buf, size_t cap)
-{
-    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
-    if (fd < 0) return 0;
-    struct stat st;
-    int ok = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0 &&
-             (uint64_t)st.st_size < cap && read(fd, buf, cap) == st.st_size &&
-             !memchr(buf, 0, (size_t)st.st_size);
-    if (ok) buf[st.st_size] = '\0';
-    close(fd);
-    return ok;
-}
-
-static const char *runtime_root(void)
-{
-    const char *root = getenv("HNC_DIR");
-    return root && *root ? root : "/data/local/hnc";
-}
 
 /* 旧 fallback 只能用于防止最后一条通知提前解限。它不授权新写入。 */
 static int guard_holds_restore(void)
@@ -513,12 +494,6 @@ static const char *policy_value(const char *p, enum policy_scope scope, int dept
 }
 #undef BIT_OF
 
-static int same_file(const struct stat *a, const struct stat *b)
-{
-    return a->st_dev == b->st_dev && a->st_ino == b->st_ino && a->st_size == b->st_size &&
-           a->st_mtim.tv_sec == b->st_mtim.tv_sec && a->st_mtim.tv_nsec == b->st_mtim.tv_nsec &&
-           a->st_ctim.tv_sec == b->st_ctim.tv_sec && a->st_ctim.tv_nsec == b->st_ctim.tv_nsec;
-}
 static int same_files(const struct policy_files *a, const struct policy_files *b)
 {
     return same_file(&a->rules, &b->rules) && same_file(&a->apps, &b->apps);

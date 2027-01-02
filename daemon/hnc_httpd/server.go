@@ -687,7 +687,8 @@ func (s *server) buildDevicesWithOwners() (int, map[string]any, map[string]strin
 		out = append(out, row)
 	}
 
-	out, controlsAvailable, controlsPending := s.appendConfiguredDevices(out, seen, &l, now)
+	controlAt, _ := clockReportAt(s.hncDir, now)
+	out, controlsAvailable, controlsPending := s.appendConfiguredDevices(out, seen, &l, controlAt)
 	onlineCount := s.finalizeDeviceListing(out, &l)
 	active := simLive || state.active(iface, ip, onlineCount)
 	if !active {
@@ -974,15 +975,28 @@ func (s *server) apiStats(w http.ResponseWriter, r *http.Request) {
 		if err := simMergeStats(views, now, span, macFilter, buckets); err != nil {
 			return http.StatusServiceUnavailable, statsUnavailableBody()
 		}
-		sampled, unverified := false, false
+		var preview Bucket
+		sampled, unverified, real := false, false, false
 		for _, b := range buckets {
 			sampled = sampled || b.Sampled
 			unverified = unverified || b.counterUnverified
+			real = real || b.Sampled && (b.StatsPreview == nil || !b.Sim)
+			if b.StatsPreview != nil {
+				if err := preview.add(b.SimRX, b.SimTX); err != nil {
+					return http.StatusServiceUnavailable, statsUnavailableBody()
+				}
+			}
 		}
 		body := map[string]any{
 			"ok": true, "available": true, "data_status": statsDataStatus(partial, sampled),
 			"range": span, "mac": macFilter, "source": sourceParam, "buckets": buckets,
 			"window_end": now.Format(time.DateOnly),
+		}
+		if preview.Sampled {
+			body["sim_included"], body["sim_rx"], body["sim_tx"] = true, preview.RX, preview.TX
+			if !real {
+				body["sim"] = true
+			}
 		}
 		if pending {
 			body["clock_pending"] = true

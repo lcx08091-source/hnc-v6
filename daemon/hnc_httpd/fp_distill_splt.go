@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -63,8 +64,16 @@ func buildNoPortFPKey(ja4, alpn, qtp string) string {
 // 手工蒸馏和来源变更共用发布锁，防止先开始的旧快照最后覆盖新文件。
 var compiledFPPublishMu sync.Mutex
 
+type compiledFPMode uint8
+
+const (
+	fpManual compiledFPMode = iota
+	fpSourceChanged
+	fpAtStartup
+)
+
 func exportCompiledFPForDPID(hncDir string, now time.Time) error {
-	return publishCompiledFP(hncDir, now, false)
+	return publishCompiledFP(hncDir, now, fpManual)
 }
 
 func savedFPChange(detail, note string) actionResp {
@@ -88,7 +97,7 @@ func refreshCorrectedFP(hncDir string, before, after []dpiUserRule) string {
 }
 
 func refreshCompiledFPIfPresent(hncDir string) string {
-	if err := publishCompiledFP(hncDir, time.Now(), true); err != nil {
+	if err := publishCompiledFP(hncDir, time.Now(), fpSourceChanged); err != nil {
 		note := "变更已保存，采集器仍可能使用旧指纹。请处理以下问题后点击「立即蒸馏并同步热点」：" + err.Error()
 		log.Print(note)
 		return note
@@ -96,12 +105,12 @@ func refreshCompiledFPIfPresent(hncDir string) string {
 	return ""
 }
 
-func publishCompiledFP(hncDir string, now time.Time, existingOnly bool) error {
+func publishCompiledFP(hncDir string, now time.Time, mode compiledFPMode) error {
 	compiledFPPublishMu.Lock()
 	defer compiledFPPublishMu.Unlock()
 	path := filepath.Join(hncDir, "run", "dpi_fp_compiled.json")
 	var bundle compiledFPBundleOut
-	if existingOnly {
+	if mode != fpManual {
 		// 自动更新只改 JA4，不覆盖旧版的 SPLT 或未知版本的编译文件。
 		raw, _, err := readBackupRegular(path, output.CompiledFPMaxBytes)
 		if os.IsNotExist(err) {
@@ -116,8 +125,6 @@ func publishCompiledFP(hncDir string, now time.Time, existingOnly bool) error {
 	}
 	nowUnix := now.Unix()
 	exactFP := make(map[string]compiledFPRuleOut)
-	genericFullKeys := make(map[string]bool)
-	genericNoPortKeys := make(map[string]bool)
 
 	// 1. 聚合本机蒸馏合格的专属 JA4/ALPN/Port/QTP 指纹
 	fpSt := fpFor(hncDir)
@@ -128,6 +135,11 @@ func publishCompiledFP(hncDir string, now time.Time, existingOnly bool) error {
 		fpSt.mu.Unlock()
 		return err
 	}
+	if mode == fpAtStartup && fpSt.revision == nil {
+		fpSt.mu.Unlock()
+		return nil
+	}
+	haveImports := fpSt.impFile.file != nil
 	for key, e := range fpSt.m {
 		if e == nil {
 			continue
@@ -140,20 +152,16 @@ func publishCompiledFP(hncDir string, now time.Time, existingOnly bool) error {
 		noPortKey := buildNoPortFPKey(ja4, alpn, qtp)
 		v := e.verdict(nowUnix)
 		if v.Generic {
-			genericFullKeys[fullKey] = true
-			if port == "443" {
-				genericNoPortKeys[noPortKey] = true
+			// 普通学习项可接管通用 QTP。只有会回落到导入项时，才需要给采集器保留该键的拒绝结果。
+			legacy := fpKeyOf(ja4, alpn, port)
+			if port == "443" && (imported[ja4].AppID != "" || qtp != "" && imported[legacy].AppID != "") {
+				if fallback, _, _ := fpSt.verdictForKeysLocked("", legacy, nowUnix); !fallback.Usable {
+					exactFP[noPortKey] = compiledFPRuleOut{AppID: output.CompiledFPGeneric, JA4: ja4}
+				}
 			}
 			continue
 		}
 		if !v.Usable || v.Top == "" || v.Top == fpOtherApp {
-			continue
-		}
-		if qtp == "" && fpSt.ja4GenericLocked(ja4, v.Top, nowUnix) {
-			genericFullKeys[fullKey] = true
-			if port == "443" {
-				genericNoPortKeys[noPortKey] = true
-			}
 			continue
 		}
 		appName := v.TopName
@@ -171,11 +179,11 @@ func publishCompiledFP(hncDir string, now time.Time, existingOnly bool) error {
 		}
 		exactFP[fullKey] = rule
 		// 仅标准 443 端口在非通用前提下同步写入无端口兼容键, 防止 other/80 非标端口规则污染标准 HTTPS
-		if port == "443" && !genericNoPortKeys[noPortKey] {
+		if port == "443" {
 			exactFP[noPortKey] = rule
 		}
 	}
-	// 2. 合并导入规则包中的高纯度指纹(严格保留端口类并阻断已被本机判为通用的 JA4)
+	// 仅不含传输参数的指纹按整个 JA4 判断通用性。带参数的条目按对应键判断。
 	for key, imp := range imported {
 		if imp.AppID == "" {
 			continue
@@ -191,10 +199,13 @@ func publishCompiledFP(hncDir string, now time.Time, existingOnly bool) error {
 			continue
 		}
 		fullKey := fpKeyQ(ja4, alpn, port, qtp)
-		if genericFullKeys[fullKey] {
-			continue
+		// 采集器先查细分键。导入前先按连接页的顺序核对本机细分键和普通键。
+		qKey := ""
+		if qtp != "" {
+			qKey = fullKey
 		}
-		if qtp == "" && fpSt.ja4GenericLocked(ja4, imp.AppID, nowUnix) {
+		v, _, qGeneric := fpSt.verdictForKeysLocked(qKey, fpKeyOf(ja4, alpn, port), nowUnix)
+		if v.Usable || v.Generic || qGeneric {
 			continue
 		}
 		appName := imp.App
@@ -215,10 +226,8 @@ func publishCompiledFP(hncDir string, now time.Time, existingOnly bool) error {
 		}
 		if port == "443" {
 			noPortKey := buildNoPortFPKey(ja4, alpn, qtp)
-			if !genericNoPortKeys[noPortKey] {
-				if _, exists := exactFP[noPortKey]; !exists {
-					exactFP[noPortKey] = rule
-				}
+			if _, exists := exactFP[noPortKey]; !exists {
+				exactFP[noPortKey] = rule
 			}
 		}
 	}
@@ -253,6 +262,18 @@ func publishCompiledFP(hncDir string, now time.Time, existingOnly bool) error {
 		}
 	}
 
+	if mode == fpAtStartup {
+		// 导入和纠正文件均可选。旧归属失去对应来源时，升级不能代用户清除它。
+		for key, old := range bundle.ExactFP {
+			if old.AppID == exactFP[key].AppID {
+				continue
+			}
+			if !haveImports || key == old.JA4 && corrections == nil && imported[key].AppID != old.AppID {
+				return errors.New("指纹来源不完整，请核对导入和纠正记录")
+			}
+		}
+	}
+	previous := bundle.ExactFP
 	bundle.Version, bundle.ExactFP = 1, exactFP
 	raw, err := json.Marshal(bundle)
 	if err != nil {
@@ -273,6 +294,9 @@ func publishCompiledFP(hncDir string, now time.Time, existingOnly bool) error {
 		if err != nil {
 			return err
 		}
+	}
+	if mode != fpManual && maps.Equal(previous, exactFP) {
+		return nil
 	}
 	return discoverWriteAtomic(path, raw)
 }

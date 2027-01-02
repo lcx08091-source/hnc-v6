@@ -1,8 +1,8 @@
 /* HNC WebUI · settings.js —— 设置页: VPN 检测 / 随机 MAC 合并、加密 DNS、统计健康、全部设置条目、模拟环境、外观与动效、自检报告、更新日志 */
 'use strict';
 
-var HNC_UI_VER = 'v6.5.0-rc.3';
-var HNC_UI_VC = '6049303';
+var HNC_UI_VER = 'v6.5.0-rc.4';
+var HNC_UI_VC = '6049304';
 var HNC_UI_CODE = HNC_UI_VC;
 var LG_VARIANT_FALLBACK_LABELS = { pure: '纯透无框', prism: '棱镜色散', dew: '凝脂水滴' };
 var LG_VARIANT_FALLBACK_DESCS = {
@@ -1144,17 +1144,45 @@ function rulepackSumTxt() {
   return '可导出 ' + num(ex.domain_rules) + ' 条域名规则 · ' + num(ex.fingerprints) + ' 个特征 · ' + num(ex.startup) + ' 个启动特征' + (num(im.domain_rules) + num(im.fingerprints) + num(im.startup) ? ' · 已导入 ' + num(im.suffixes) + ' 个域名' : '');
 }
 function rulepackFold() {
-  return sFold('rpack', ['green', 'down'], '我的规则包', '<span id="rpack-sum">' + esc(rulepackSumTxt()) + '</span>', '<div id="rpack-body"><div class="note">展开后加载</div></div>');
+  return sFold('rpack', ['green', 'down'], '我的规则包', '<span id="rpack-sum">' + esc(rulepackSumTxt()) + '</span>',
+    '<div id="rpack-body" data-keep><div id="rpack-error" class="note err" hidden></div><div id="rpack-editor"><div class="note">展开后加载</div></div></div>');
 }
-var rulepackReadSeq = 0;
-function loadRulepack() {
-  var seq = ++rulepackReadSeq;
+var rulepackReadSeq = 0, rulepackPending = 0, currentRulepackWrite;
+function rulepackHasEntries(counts) {
+  return !!counts && num(counts.domain_rules) + num(counts.suffixes) + num(counts.fingerprints) + num(counts.startup) > 0;
+}
+function validRulepackCounts(counts) {
+  return counts && typeof counts === 'object' && !Array.isArray(counts) &&
+    ['domain_rules', 'suffixes', 'fingerprints', 'startup'].every(function (key) {
+      return !(key in counts) || (Number.isSafeInteger(counts[key]) && counts[key] >= 0);
+    });
+}
+function loadRulepack(afterWrite) {
+  var seq = ++rulepackReadSeq, write = currentRulepackWrite;
   return api.get('/api/dpi_rulepack', { summary: 1 }, { timeout: 10000 })
     .catch(function (e) { return { err: errText(e) }; })
     .then(function (r) {
       if (seq !== rulepackReadSeq) return;
+      var broken = r && Object.keys(r.storage_errors || {}).length > 0;
+      if (!r || (!r.err && !broken && !validRulepackCounts(r.imported))) {
+        r = { err: '规则包摘要不完整' };
+      }
+      if (r.err || broken) {
+        if (afterWrite) toast('规则包数量未确认，请重新读取', 'warn');
+      } else if (write && write === currentRulepackWrite && write.overlap && write.expected != null &&
+          write.expected !== rulepackHasEntries(r.imported)) {
+        S.rpackRep = { err: '导入与清除操作冲突，请核对当前已导入的数量' };
+        toast(S.rpackRep.err, 'warn');
+        write.expected = null;
+      }
       S.rpack = r;
       paintRulepack();
+      if (write && write === currentRulepackWrite) {
+        var known = !r.err && !broken;
+        if (known && write.finish && !(S.rpackRep && S.rpackRep.err)) write.finish();
+        write.finish = null;
+        if (known && !rulepackPending) currentRulepackWrite = null;
+      }
     });
 }
 var RPK_SKIP = { bad_fp_scope: '无法确定指纹匹配范围', bad_matcher: '不支持的域名匹配方式', no_app: '禁止归属应用', id_conflict: '应用标识已占用', conflict: '和本机规则冲突', already_local: '本机已有', public_suffix: '公共后缀', shared_apex: '共享基础设施', bad_suffix: '域名不合法', bad_id: 'id 不合法', bad_category: '类别本机没有', bad_attach: '挂靠目标不合法', bad_ja4: '特征不合法', bad_qtp: 'QUIC 参数特征不合法', bad_port: '端口类不合法', bad_alpn: 'ALPN 不合法', bad_value: '数值不合法', bad_token: '启动特征不合法', too_few_tokens: '启动特征太少', bad_entry: '格式不对' };
@@ -1209,10 +1237,14 @@ function rulepackRepHtml(rep) {
     (Array.isArray(rep.conflicts) && rep.conflicts.length ? '<div class="note mono" style="font-size:11px;overflow-wrap:anywhere">' + esc(rep.conflicts.slice(0, 5).join(' · ')) + '</div>' : '');
 }
 function paintRulepack() {
-  var el = $('#rpack-body'), r = S.rpack; if (!el || !r) return;
-  el.setAttribute('data-keep', '');
+  var el = $('#rpack-editor'), error = $('#rpack-error'), r = S.rpack; if (!el || !r) return;
   var sm = $('#rpack-sum'); if (sm) sm.textContent = rulepackSumTxt();
-  if (r.err) { el.innerHTML = '<div class="note err">' + esc(r.err) + '（后端可能还不支持规则包）</div>'; return; }
+  el.hidden = !!r.err;
+  error.hidden = !r.err;
+  if (r.err) {
+    error.innerHTML = esc(r.err) + ' · 当前数量未确认 <button class="linkish" data-act="rpack-retry">重新读取</button>';
+    return;
+  }
   var src = r.sources || {}, ex = r.exportable || {}, im = r.imported || {}, uc = src.user_corrections || {};
   var pr = function (x) { return num((x || {}).rules); };
   var broken = Object.keys(r.storage_errors || {}).length > 0;
@@ -1225,7 +1257,7 @@ function paintRulepack() {
     '<div class="note" style="margin-bottom:-2px">导入</div>' +
     '<div class="row" data-mkey="rpack-file-row" style="padding:4px 0;min-height:0"><input data-keep id="rpack-file" type="file" accept=".json,application/json" style="flex:1;min-width:0"></div>' +
     '<textarea data-keep id="rpack-text" rows="3" placeholder="或者把规则包 JSON 粘贴到这里" style="width:100%;box-sizing:border-box;font-size:12px"></textarea>' +
-    '<div class="btns"><button class="btn sec press" data-act="rpack-import">导入</button>' +
+    '<div class="btns" data-mkey="rpack-actions"><button class="btn sec press" data-act="rpack-import">导入</button>' +
     (broken || num(im.domain_rules) + num(im.fingerprints) + num(im.startup) ? '<button class="btn sec danger press" data-act="rpack-clear">清除已导入</button>' : '') + '</div>' +
     '<div id="rpack-rep">' + rulepackRepHtml(S.rpackRep) + '</div>' +
     '<div class="note">只包含这台手机自己学到的和你自己加的规则，不含模块自带规则，也不含任何设备的 MAC / IP。导入的规则只用来给流量贴应用标签；和本机规则冲突的条目会被跳过。</div>';
@@ -1243,31 +1275,64 @@ function rulepackExport(btn) {
     downloadExport(name, '/api/exports/' + encodeURIComponent(name)); toast('规则包已生成 · ' + name);
   }).catch(function (e) { toast(errText(e), 'err'); }).then(function () { btn.disabled = false; });
 }
+// 回执顺序不能证明服务端执行顺序。迟到的写入只触发读回，不重放写入或覆盖新报告。
+function writeRulepack(btn, send, clearDraft) {
+  var write = currentRulepackWrite = { overlap: rulepackPending > 0 };
+  rulepackPending++;
+  var task = send(write).then(function (rep) {
+    if (write !== currentRulepackWrite) return;
+    if (!rep || rep.ok !== true) throw new Error(rep && rep.error || '规则包提交未确认');
+    if (clearDraft) {
+      if ([rep.added, rep.merged, rep.unchanged].some(rulepackHasEntries)) write.expected = true;
+      S.rpackRep = rep;
+    } else {
+      write.expected = false;
+      S.rpackRep = rep.status === 'partial' ? { warning: rep.detail } : null;
+    }
+    write.finish = function () {
+      if (clearDraft && !write.overlap) clearDraft();
+      if (S.rpackRep && S.rpackRep.warning) toast(S.rpackRep.warning, 'warn');
+      else if (rep.preview && rep.preview.inactive && rep.preview.inactive.length) toast('已保存，' + rep.preview.inactive.length + ' 条规则因容量限制未采用', 'warn');
+      else toast(clearDraft ? '规则包已保存，等待重载' : '已清除导入的规则');
+    };
+  }).catch(function (e) {
+    if (write !== currentRulepackWrite) return;
+    S.rpackRep = { err: errText(e) };
+    var rp = $('#rpack-rep'); if (rp) rp.innerHTML = rulepackRepHtml(S.rpackRep);
+    toast(S.rpackRep.err, 'err');
+  }).then(function () {
+    rulepackPending--;
+    if (write.sent) return loadRulepack(true);
+  });
+  return busyWhile(btn, task);
+}
+function rulepackClear(btn) {
+  return writeRulepack(btn, function (write) {
+    write.sent = true;
+    return api.action('dpi_rulepack_clear');
+  });
+}
 function rulepackImport(btn) {
   var f = $('#rpack-file'), ta = $('#rpack-text');
   var file = f && f.files && f.files[0], draft = ta ? ta.value : '';
   var readTxt = file ? new Promise(function (ok, no) {
     var fr = new FileReader(); fr.onload = function () { ok(String(fr.result || '')); }; fr.onerror = function () { no(new Error('读取文件失败')); }; fr.readAsText(file);
   }) : Promise.resolve(draft);
-  btn.disabled = true;
-  return readTxt.then(function (txt) {
-    txt = String(txt || '').trim();
-    if (!txt) throw new Error('先选择规则包文件，或把 JSON 粘贴进来');
-    var o; try { o = JSON.parse(txt); } catch (e) { throw new Error('JSON 格式错误：' + e.message); }
-    if (!o || o.format !== 'hnc-rulepack') throw new Error('这不是 HNC 规则包');
-    if (txt.length > 1258291 || new Blob([txt]).size > 1258291) throw new Error('规则包超过 1.2 MiB');
-    return api.post('/api/dpi_rulepack', { pack: txt }, { timeout: 30000, maxTime: 28 });
-  }).then(function (rep) {
-    if (!rep || rep.ok !== true) throw new Error(rep && rep.error || '导入失败');
+  return writeRulepack(btn, function (write) {
+    return readTxt.then(function (txt) {
+      if (write !== currentRulepackWrite) return;
+      txt = String(txt || '').trim();
+      if (!txt) throw new Error('先选择规则包文件，或把 JSON 粘贴进来');
+      var o; try { o = JSON.parse(txt); } catch (e) { throw new Error('JSON 格式错误：' + e.message); }
+      if (!o || o.format !== 'hnc-rulepack') throw new Error('这不是 HNC 规则包');
+      if (txt.length > 1258291 || new Blob([txt]).size > 1258291) throw new Error('规则包超过 1.2 MiB');
+      write.sent = true;
+      return api.post('/api/dpi_rulepack', { pack: txt }, { timeout: 30000, maxTime: 28 });
+    });
+  }, function () {
     if (file && f.files[0] === file) f.value = '';
     if (!file && ta && ta.value === draft) ta.value = '';
-    S.rpackRep = rep;
-    if (rep.warning) toast(rep.warning, 'warn');
-    else if (rep.preview && rep.preview.inactive && rep.preview.inactive.length) toast('已保存，' + rep.preview.inactive.length + ' 条规则因容量限制未采用', 'warn');
-    else toast('规则包已保存，等待重载');
-    return loadRulepack();
-  }).catch(function (e) { S.rpackRep = { err: errText(e) }; var rp = $('#rpack-rep'); if (rp) rp.innerHTML = rulepackRepHtml(S.rpackRep); toast(errText(e), 'err'); })
-    .then(function () { btn.disabled = false; });
+  });
 }
 /* 已掌握的应用启动特征列表(/api/dpi_startup) */
 S.startup = null; S.startupOpen = false;

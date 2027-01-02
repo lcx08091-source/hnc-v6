@@ -2319,6 +2319,12 @@ document.addEventListener('click', function (e) {
       var wasAuto = q.getAttribute('data-rmac-base') === 'true';
       S.rmacAutoDraft = nv === wasAuto ? null : { value: nv, base: wasAuto };
     }
+    if (q.matches('[data-local="sched-time"], [data-local="sched-charge"]')) {
+      var savedFlag = q.dataset.local === 'sched-time' ? S.cfg.hotspot_time_enable : S.cfg.hotspot_charging_only;
+      var savingSchedule = $('[data-act="sched-save"][aria-busy="true"]', q.closest('[data-foldkey]'));
+      if (!savingSchedule && nv === !!savedFlag) clearDirtyInputs(q);
+      else q.setAttribute('data-dirty', '1');
+    }
     if (q.hasAttribute('data-local')) return;   // 表单内开关, 点「保存」才提交
     if (ta === 'wl-mode') { setWhitelistMode(nv, q); return; }
     if (!tc.d) return;
@@ -2389,7 +2395,7 @@ document.addEventListener('click', function (e) {
     return;
   }
   if ((q = t.closest('[data-unign]'))) { api.action('discover_unignore', { id: q.getAttribute('data-unign') }).then(function () { toast('已撤销忽略'); return loadDisc(); }).catch(function (e2) { toast(errText(e2), 'err'); }); return; }
-  if ((q = t.closest('[data-urdel]'))) { var urid = q.getAttribute('data-urdel'), urn = q.getAttribute('data-name'); confirmSheet('删除规则「' + urn + '」？', '删除后这个应用又会变回「认不出」，可能重新出现在新发现列表里。', '删除').then(function (ok) { discSheet(); S.discManage = true; paintDiscSheet(); if (!ok) return; api.action('user_rule_del', { id: urid }).then(function () { toast('已删除'); return loadDisc(); }).catch(function (e2) { toast(errText(e2), 'err'); }); }); return; }
+  if ((q = t.closest('[data-urdel]'))) { var urid = q.getAttribute('data-urdel'), urn = q.getAttribute('data-name'); confirmSheet('删除规则「' + urn + '」？', '删除后这个应用又会变回「认不出」，可能重新出现在新发现列表里。', '删除').then(function (ok) { discSheet(); S.discManage = true; paintDiscSheet(); if (!ok) return; api.action('user_rule_del', { id: urid }).then(function () { rulesChangedElsewhere(); toast('已删除'); return loadDisc(); }).catch(function (e2) { toast(errText(e2), 'err'); }); }); return; }
   if ((q = t.closest('[data-disc]'))) { discOpenDetail(q.getAttribute('data-disc')); return; }
   if ((q = t.closest('[data-dcat]'))) { if (S.discForm) { S.discForm.cat = q.getAttribute('data-dcat'); $$('[data-dcat]').forEach(function (b) { b.classList.toggle('on', b === q); }); } return; }
   if ((q = t.closest('[data-dsuf]'))) { if (S.discForm) { var sx = q.getAttribute('data-dsuf'); S.discForm.sufs[sx] = !S.discForm.sufs[sx]; q.classList.toggle('on', S.discForm.sufs[sx]); } return; }
@@ -2620,7 +2626,7 @@ document.addEventListener('click', function (e) {
       break;
     case 'quota-save':
       if (!d || !box) break;
-      var qd = readNum(box, 'q-daily'), qm = readNum(box, 'q-month'), qt = mbsToMbps(readNum(box, 'q-thr')), qu = mbsToMbps(readNum(box, 'q-thr-up')), qab = $('[data-seg="q-act"] button.on', box), qa = qab ? qab.getAttribute('data-v') : 'throttle';
+      var qd = readNum(box, 'q-daily'), qm = readNum(box, 'q-month'), qt = mbsToMbps(readNum(box, 'q-thr')), qu = mbsToMbps(readNum(box, 'q-thr-up'));
       if (!isFinite(qd) || !isFinite(qm) || qd > 1000000 || qm > 10000000 ||
           (qd > 0 && qd * GB < 1) || (qm > 0 && qm * GB < 1)) {
         toast('配额应为 0 或至少 1 字节，每日不超过 100 万 GB，每月不超过 1000 万 GB', 'err'); break;
@@ -2628,18 +2634,11 @@ document.addEventListener('click', function (e) {
       if (!(qd > 0) && !(qm > 0)) { toast('每日或每月至少填一个上限', 'warn'); break; }
       var qi = rateIssue(qt, qu, 'policy');
       if (qi) { toast(qi, 'err'); break; }
-      var qScopeS = a.closest('[data-foldkey]') || box;
-      var qAck = acknowledgeInputs(qScopeS), qRevision = quotaFormRevision(qScopeS, d);
-      devAct(d.mac, function () {
-        var qp = { mac: d.mac, daily_gb: String(qd), monthly_gb: String(qm), action: qa };
-        if (qt > 0) qp.throttle_mbps = trim0(qt.toFixed(3));
-        if (qu > 0) qp.throttle_up_mbps = trim0(qu.toFixed(3));
-        return api.action('quota_set', policyParams(qp, qRevision)).then(function (res) {
-          if (res.status !== 'partial') qAck({ complete: true });
-          return res;
-        });
-      }, '已保存 ' + d.name + ' 的流量配额', a); break;
-    case 'quota-clear': if (!d || !box) break; (function () { var qScopeC = a.closest('[data-foldkey]') || box; devAct(d.mac, function () { return api.action('quota_clear', policyParams({ mac: d.mac }, quotaFormRevision(qScopeC, d))).then(function (res) { if (typeof clearDirtyInputs === 'function') clearDirtyInputs(qScopeC); return res; }); }, '已删除流量配额', a); })(); break;
+      var qp = { mac: d.mac, daily_gb: String(qd), monthly_gb: String(qm) };
+      if (qt > 0) qp.throttle_mbps = trim0(qt.toFixed(3));
+      if (qu > 0) qp.throttle_up_mbps = trim0(qu.toFixed(3));
+      changeQuota(d, box, a, qp); break;
+    case 'quota-clear': if (d && box) changeQuota(d, box, a); break;
     case 'sched-edit': if (!d || !box) break; schedSheet(d); break;
     case 'sched-clear': if (!d || !box) break; confirmSheet('清除分时段？', '删除 ' + esc(d.name) + ' 的全部时段，恢复手动限速。', '清除').then(function (ok) { if (ok) devAct(d.mac, function () { return api.action('schedule_clear', policyParams({ mac: d.mac }, d.scheduleRevision)); }, '已删除时段配置'); }); break;
     case 'pu-reload': busyWhile(a, refreshPU(true)); break;
@@ -2757,14 +2756,12 @@ document.addEventListener('click', function (e) {
     case 'studio-export': busyWhile(a, api.action('self_studio_export', { note: '本机真值自训练规则包' }, { timeout: 25000, maxTime: 22 })).then(function (r3) { var dj = detailJSON(r3), nm = String(dj.name || ''); if (nm && /^[A-Za-z0-9._-]+$/.test(nm)) { if (KSU) return shell('mkdir -p /sdcard/Download && cp ' + sq(HNC_DIR + '/exports/' + nm) + ' /sdcard/Download/ && echo ok').then(function () { toast('已蒸馏并存到 /sdcard/Download/' + nm); }); downloadExport(nm, '/api/exports/' + encodeURIComponent(nm)); toast('已蒸馏并导出 ' + nm); } else toast('规则包已生成'); }).catch(function (e2) { toast(errText(e2), 'err'); }); break;
     case 'startup-list': busyWhile(a, toggleStartupList()); break;
     case 'rpack-recover': downloadRuleFile(a, a.getAttribute('data-part')); break;
+    case 'rpack-retry': busyWhile(a, loadRulepack()); break;
     case 'rpack-export': rulepackExport(a); break;
     case 'rpack-import': rulepackImport(a); break;
-    case 'rpack-clear': confirmSheet('清除已导入的规则包？', '删除从别人那里导入的全部域名规则、指纹和启动指纹，含无法读取的分包。请先保留需要的原件。这台手机自己学到的和你自己加的不受影响。', '清除').then(function (ok) { if (ok) busyWhile(a, api.action('dpi_rulepack_clear')).then(function (r) {
-      S.rpackRep = r.status === 'partial' ? { warning: r.detail } : null;
-      if (S.rpackRep) toast(r.detail, 'warn');
-      else toast('已清除导入的规则');
-      return loadRulepack();
-    }).catch(function (e2) { toast(errText(e2), 'err'); }); }); break;
+    case 'rpack-clear': confirmSheet('清除已导入的规则包？', '删除从别人那里导入的全部域名规则、指纹和启动指纹，含无法读取的分包。请先保留需要的原件。这台手机自己学到的和你自己加的不受影响。', '清除').then(function (ok) {
+      if (ok) rulepackClear(a);
+    }); break;
     case 'eval-clear': clearEvalSamples(a); break;
     case 'rules-json': busyWhile(a, window.HNCSettingsPanel.exportRulesJson()); break;
     case 'json-health': location.href = 'json-health.html'; break;

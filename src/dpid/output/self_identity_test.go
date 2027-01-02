@@ -401,3 +401,190 @@ func TestSelfIdentityConcurrentSessionChanges(t *testing.T) {
 		t.Fatal("停采仍保留运行态数据")
 	}
 }
+
+func TestSelfIdentityPMProfiles(t *testing.T) {
+	a, dir := selfSocketFixture(t)
+	if err := os.Remove(packagesListPath); err != nil {
+		t.Fatal(err)
+	}
+	pm := `#!/bin/sh
+case "$*" in
+"list packages -U")
+  echo 'package:org.one uid:10101,1010101,1010101'
+  echo 'package:org.two uid:10101'
+  echo 'package:org.three uid:10102,bad,-1,1010102'
+  echo 'package:org.four uid:10103'
+  ;;
+"list packages -s") echo 'package:android' ;;
+*) exit 1 ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(dir, "pm"), []byte(pm), 0700); err != nil {
+		t.Fatal(err)
+	}
+	checkSelfProfiles(t, a, map[int]string{10101: "", 1010101: "org.one", 1020101: "org.one", 10102: "org.three", 1010102: "org.three", 10103: "org.four", 1010103: ""})
+}
+
+func TestSelfIdentityExplicitProfile(t *testing.T) {
+	a, _ := selfSocketFixture(t)
+	selfFixtureWrite(t, "packages.list", "org.home 10101\norg.work 1010102\n")
+	checkSelfProfiles(t, a, map[int]string{10101: "org.home", 1010101: "", 1020101: "", 1010102: "org.work", 1020102: "org.work", 1110101: "org.home"})
+}
+
+func checkSelfProfiles(t *testing.T, a *SelfAttribAggregator, want map[int]string) {
+	t.Helper()
+	labels := make(map[int]string)
+	a.SetLabelSink(func(in LabelSampleInput) { labels[in.UID] = in.Pkg })
+	body := "header\n"
+	port := uint16(50000)
+	for uid := range want {
+		body += selfSocketRow(fmt.Sprintf("0100007F:%04X", port), "017100CB:01BB", uid, int(port))
+		a.QueueSelfTLS("127.0.0.1", port, LabelSampleInput{RIP: "203.0.113.1", DPort: 443, SNI: "test.example"})
+		port++
+	}
+	selfFixtureWrite(t, "tcp", body)
+	if err := a.sampleOnce(); err != nil {
+		t.Fatal(err)
+	}
+	state := a.Snapshot()
+	for uid, pkg := range want {
+		app := state.AppsByUID[fmt.Sprint(uid)]
+		got, sent := labels[uid]
+		if app == nil || app.Pkg != pkg || got != pkg || sent != (pkg != "") {
+			t.Errorf("uid=%d want %q, app=%+v label=%q sent=%t", uid, pkg, app, got, sent)
+		}
+	}
+}
+
+func TestSelfIdentitySharedMembership(t *testing.T) {
+	for _, tc := range []struct {
+		name, next, pkg string
+		sampler         bool
+	}{
+		{"remaining", "com.one 10101\n", "com.one", true},
+		{"gap", "com.one 10101\n", "com.one", true},
+		{"reuse", "com.other 10101\n", "com.other", true},
+		{"shared", "com.one 10101\ncom.other 10101\n", "", true},
+		{"no_sampler", "com.one 10101\n", "com.one", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, dir := selfSocketFixture(t)
+			const uid = 10101
+			one := selfSocketRow("0100007F:C350", "017100CB:01BB", uid, 1)
+			two := selfSocketRow("0100007F:C351", "017100CB:01BB", uid, 2)
+			sample := func(packages, sockets string) *SelfApp {
+				t.Helper()
+				selfFixtureWrite(t, "next", packages+"com.control 10102\n")
+				if err := os.Rename(filepath.Join(dir, "next"), packagesListPath); err != nil {
+					t.Fatal(err)
+				}
+				selfFixtureWrite(t, "tcp", "header\n"+sockets)
+				if err := a.sampleOnce(); err != nil {
+					t.Fatal(err)
+				}
+				return a.Snapshot().AppsByUID["10101"]
+			}
+			a.SetLabelSink(func(in LabelSampleInput) { t.Errorf("旧共享连接被重标为 %q", in.Pkg) })
+			sample("com.one 10101\ncom.two 10101\n", one+two)
+			if tc.sampler {
+				a.RecordBytes(map[int]ByteSample{uid: {RxBytes: 8192, TxBytes: 256}}, "ebpf", 100)
+			}
+			a.RecordSNI(uid, "old.test", 100)
+			before := sample("com.two 10101\ncom.one 10101\ncom.one 10101\n", one)
+			if before == nil || before.Pkg != "" || before.TotalConns != 2 || len(before.TopSNIs) != 1 || tc.sampler && before.RxBytes != 8192 {
+				t.Fatalf("换序或重复行影响已确认的共享计数 %+v", before)
+			}
+			a.QueueSelfTLS("127.0.0.1", 50000, LabelSampleInput{RIP: "203.0.113.1", DPort: 443, SNI: "old.test"})
+			if tc.name == "gap" {
+				a.RecordBytes(nil, "ebpf", 101)
+				a.RecordBytes(nil, "ebpf", 102)
+				if got := a.Snapshot().AppsByUID["10101"]; got.ByteSamplerUpdatedAt != 0 || got.RxBytes != 0 {
+					t.Fatalf("缺帧后仍显示旧值 %+v", got)
+				}
+			}
+			after := sample(tc.next, one)
+			if after == nil || after.Pkg != tc.pkg || after.TotalConns != 1 || after.ActiveConns != 1 || after.RxBytes != 0 || after.TxBytes != 0 || after.ByteSamplerUpdatedAt != 0 || len(after.TopSNIs) != 0 {
+				t.Fatalf("新成员继承旧统计 %+v", after)
+			}
+			if !tc.sampler {
+				return
+			}
+			raw := ByteSample{RxBytes: 8224, TxBytes: 258}
+			if tc.name == "reuse" {
+				raw = ByteSample{RxBytes: 32, TxBytes: 2}
+			}
+			a.RecordBytes(map[int]ByteSample{uid: raw}, "ebpf", 105)
+			first := a.Snapshot().AppsByUID["10101"]
+			if first.RxBytes != 32 || first.TxBytes != 2 || first.RxBytesDelta != 0 || first.TxBytesDelta != 0 {
+				t.Fatalf("包变更后的首帧 %+v", first)
+			}
+			raw.RxBytes += 8
+			a.RecordBytes(map[int]ByteSample{uid: raw}, "ebpf", 110)
+			next := a.Snapshot().AppsByUID["10101"]
+			if next.RxBytes != 40 || next.RxBytesDelta != 8 {
+				t.Fatalf("后续差分错误 %+v", next)
+			}
+		})
+	}
+}
+
+func TestSelfIdentityPendingOwnerChange(t *testing.T) {
+	a, dir := selfSocketFixture(t)
+	selfFixtureWrite(t, "packages.list", "com.one 10101\ncom.two 10101\ncom.control 10102\n")
+	if err := a.sampleOnce(); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	a.SetLabelSink(func(in LabelSampleInput) { got = append(got, in.Pkg) })
+	queue := func(port uint16) {
+		a.QueueSelfTLS("127.0.0.1", port, LabelSampleInput{RIP: "203.0.113.1", DPort: 443, SNI: "demo.test"})
+	}
+	queue(50000)
+	queue(50001)
+	selfFixtureWrite(t, "next", "com.one 10101\ncom.control 10102\n")
+	if err := os.Rename(filepath.Join(dir, "next"), packagesListPath); err != nil {
+		t.Fatal(err)
+	}
+	selfFixtureWrite(t, "tcp", "header\n"+selfSocketRow("0100007F:C350", "017100CB:01BB", 10101, 1)+
+		selfSocketRow("0100007F:C351", "017100CB:01BB", 10102, 2))
+	if err := a.sampleOnce(); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0] != "com.control" {
+		t.Errorf("换包前待确认的共享连接不应发给单包，收到 %v", got)
+	}
+	got = nil
+	queue(50000)
+	if err := a.sampleOnce(); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0] != "com.one" {
+		t.Errorf("换包后新连接没有正常归属，收到 %v", got)
+	}
+}
+
+func TestSelfIdentityLateSampler(t *testing.T) {
+	a, dir := selfSocketFixture(t)
+	selfFixtureWrite(t, "packages.list", "com.one 10101\ncom.two 10101\ncom.control 10102\n")
+	selfFixtureWrite(t, "tcp", "header\n"+selfSocketRow("0100007F:C350", "017100CB:01BB", 10101, 1)+
+		selfSocketRow("0100007F:C351", "017100CB:01BB", 10102, 2))
+	if err := a.sampleOnce(); err != nil {
+		t.Fatal(err)
+	}
+	selfFixtureWrite(t, "next", "com.one 10101\ncom.control 10102\n")
+	if err := os.Rename(filepath.Join(dir, "next"), packagesListPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.sampleOnce(); err != nil {
+		t.Fatal(err)
+	}
+	a.RecordBytes(map[int]ByteSample{10101: {RxBytes: 8192}, 10102: {RxBytes: 256}}, "ebpf", 101)
+	apps := a.Snapshot().AppsByUID
+	if apps["10101"].RxBytes != 0 || apps["10102"].RxBytes != 256 {
+		t.Errorf("换包后首次读到开机累计，换包 UID %d，未变 UID %d", apps["10101"].RxBytes, apps["10102"].RxBytes)
+	}
+	a.RecordBytes(map[int]ByteSample{10101: {RxBytes: 8224}}, "ebpf", 102)
+	if r := a.Snapshot().AppsByUID["10101"]; r.RxBytes != 32 || r.RxBytesDelta != 32 {
+		t.Errorf("次帧收到 %d，增量 %d，期望均为 32", r.RxBytes, r.RxBytesDelta)
+	}
+}

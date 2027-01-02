@@ -125,7 +125,7 @@ func (s *server) replayBackupRoot(iface string, auto *autorateConfig) (err error
 		return errors.New("全局上行目标待同步")
 	}
 	if idx, e := resolveIfaceIndexForRestore(iface); e == nil && idx > 0 {
-		if mismatch, unavailable := verifyRootShaperReadbackInDir(s.hncDir, iface, idx, snap); mismatch != nil {
+		if mismatch, unavailable := arb.verifyApplied(iface, idx, snap); mismatch != nil {
 			return mismatch
 		} else if !unavailable {
 			return nil

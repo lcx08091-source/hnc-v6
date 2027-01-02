@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"maps"
 	"net"
 	"strings"
 	"time"
@@ -158,24 +159,48 @@ func (v filterSync) matchesSource(dir string, x connSources) bool {
 }
 
 func (s *server) effectiveBlocks(x connSources, now time.Time) (connBlockFile, error) {
-	f := connBlockFile{Items: make([]connBlock, 0, len(x.blocks.Items))}
-	for _, it := range x.blocks.Items {
-		if !dpiCtlSkipMAC(it.MAC) {
-			f.Items = append(f.Items, it)
+	blocks, _, err := s.connTargetsAt(x, now)
+	return blocks, err
+}
+
+// 跨日校时未确认时，限时目标与回执必须同用日表的可信日期。
+func (s *server) connTargetsAt(x connSources, now time.Time) (connBlockFile, time.Time, error) {
+	var derived []connBlock
+	if len(x.apps.TimeLimits) > 0 || len(x.apps.CategoryBlocks) > 0 {
+		now, _ = clockReportAt(s.hncDir, now)
+		var err error
+		derived, err = s.connBlockDerivedFrom(x, now)
+		if err != nil {
+			return connBlockFile{}, time.Time{}, err
 		}
 	}
-	if len(x.apps.TimeLimits) > 0 || len(x.apps.CategoryBlocks) > 0 {
-		derived, err := s.connBlockDerivedFrom(x, now)
-		if err != nil {
-			return connBlockFile{}, err
-		}
-		for _, it := range derived {
+	return x.withDerived(derived), now, nil
+}
+
+func (x connSources) withDerived(derived []connBlock) connBlockFile {
+	f := connBlockFile{Items: make([]connBlock, 0, len(x.blocks.Items)+len(derived))}
+	for _, group := range [][]connBlock{x.blocks.Items, derived} {
+		for _, it := range group {
 			if !dpiCtlSkipMAC(it.MAC) {
 				f.Items = append(f.Items, it)
 			}
 		}
 	}
-	return f, nil
+	return f
+}
+
+func (s *server) matchesConnTargets(prev filterSync, all connBlockFile) bool {
+	// 不同来源的地址可能重叠，合并后的地址摘要不能单独证明每条策略生效。
+	if !maps.Equal(prev.ActiveApps, derivedEvidence(all)) {
+		return false
+	}
+	lines, wait := s.expandConnBlockTargets(all)
+	if wait {
+		return false
+	}
+	ips := []byte(joinLines(lines))
+	dns := []byte(joinLines(expandConnBlockDomains(all)))
+	return prev.Target == filterDigest(ips, dns, []byte(prev.Iface))
 }
 
 func (s *server) blocksForAPI(mac string, now time.Time) ([]connBlock, bool, bool) {
@@ -197,10 +222,7 @@ func (s *server) blocksForAPI(mac string, now time.Time) ([]connBlock, bool, boo
 	pending := !prev.matchesSource(s.hncDir, x) && (prev.State != "" || len(out) > 0)
 	if !pending && prev.State == actionStepVerified {
 		// 反查表会在两次后台同步之间先变化。新展开的地址仍是期望目标，无法证明已封锁。
-		lines, wait := s.expandConnBlockTargets(all)
-		ips := []byte(joinLines(lines))
-		dns := []byte(joinLines(expandConnBlockDomains(all)))
-		pending = wait || prev.Target != filterDigest(ips, dns, []byte(prev.Iface))
+		pending = !s.matchesConnTargets(prev, all)
 	}
 	return out, true, pending
 }

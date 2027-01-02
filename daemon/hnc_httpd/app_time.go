@@ -284,33 +284,60 @@ func mergeTimeKeys(al map[string]string, used map[string]int) map[string]int {
 	return out
 }
 
+// 日表中断影响整天，计时歧义只影响原设备及其合并后的归属。
+// seconds 为 nil 时连下界也不可用；其余情况都保留可核实的秒数。
+type appTimeReading struct {
+	seconds  map[string]int
+	writeGap bool
+	timeGaps map[string]bool
+}
+
+func (r appTimeReading) complete(mac string) bool {
+	return dpiCtlSkipMAC(mac) || r.seconds != nil && !r.writeGap && !r.timeGaps["*"] && !r.timeGaps[mac]
+}
+
 // 冷启动和连接表不可读时，后台采样尚未载入日表，仍应使用已保存的当天时长。
-func appTimeUsedToday(dir string, now time.Time) (map[string]int, bool, error) {
+func appTimeUsedToday(dir string, now time.Time) (appTimeReading, bool, error) {
 	date := now.Format("20060102")
 	var d *appUsageDay
+	var reading appTimeReading
 	appUsage.mu.Lock()
 	d = currentAppDayLocked(dir, date)
 	rolled := appUsage.day.belongsTo(dir) && appUsage.day.Date > date
 	if d != nil {
 		defer appUsage.mu.Unlock()
+		// 本进程尚可重试写入，内存仍保有完整增量。只继承加载时已存在的缺口。
+		reading.writeGap = d.WriteGapAfter != nil
 	} else {
 		appUsage.mu.Unlock()
 		var err error
 		d, err = readAppUsageDay(dir, date)
 		if err != nil {
-			return nil, false, err
+			return appTimeReading{}, false, err
+		}
+		// 采样已切日，而调用者在午夜前取得的日期没有日表。用 nil 和 true 区分
+		// 这个已确认的换日与同日读回的有效空表，后者仍可能落后于达限回执。
+		if d == nil && rolled {
+			return appTimeReading{}, true, nil
+		}
+		reading.writeGap = appWriteGap(dir, date, d) != nil
+	}
+	reading.seconds = map[string]int{}
+	if !sumAppActive(d, reading.seconds) {
+		return appTimeReading{}, false, errAppDay
+	}
+	if d != nil {
+		for _, gap := range d.EventLoss {
+			if gap.TimeMAC == "" {
+				continue
+			}
+			if reading.timeGaps == nil {
+				reading.timeGaps = map[string]bool{}
+			}
+			reading.timeGaps[gap.TimeMAC] = true
 		}
 	}
-	// 采样已切日，而调用者在午夜前取得的日期没有日表。用 nil 和 true 区分
-	// 这个已确认的换日与同日读回的有效空表，后者仍可能落后于达限回执。
-	if d == nil && rolled {
-		return nil, true, nil
-	}
-	out := map[string]int{}
-	if !sumAppActive(d, out) {
-		return nil, false, errAppDay
-	}
-	return out, d != nil, nil
+	return reading, d != nil, nil
 }
 
 // 日表缺失，或可读的旧表落后于同日已确认的达限记录，均不能当成新的可用额度。
@@ -333,10 +360,24 @@ func (s *server) appHistoryGap(now time.Time, d *appUsageDay) string {
 	if err != nil && d != nil {
 		return "" // 按设备查询由 resolver 另报归属错误，未识别目的不依赖别名
 	}
-	return missingAppSource(x, prev, now, mergeTimeKeys(al, used), d != nil, al, present)
+	gap := missingAppSource(x, prev, now, mergeTimeKeys(al, used), d != nil, al, present)
+	// 首次提交失败时无旧表可等。保留写入缺口和同日达限回执，继续记录新样本。
+	date := now.Format("20060102")
+	switch gap {
+	case "read_failed":
+		if _, first := readAppWriteMarker(s.hncDir, date); first {
+			return ""
+		}
+	case "invalid_day":
+		if appWriteGap(s.hncDir, date, d) != nil {
+			return ""
+		}
+	}
+	return gap
 }
 
 func missingAppSource(x connSources, prev filterSync, now time.Time, used map[string]int, found bool, aliases map[string]string, present bool) string {
+	gap := ""
 	for _, l := range x.apps.TimeLimits {
 		if used[l.MAC+"|"+l.AppID] >= l.Minutes*60 || !confirmedAppTime(prev, l, now, aliases, present) {
 			continue
@@ -344,8 +385,9 @@ func missingAppSource(x connSources, prev filterSync, now time.Time, used map[st
 		if !found {
 			return "read_failed"
 		}
-		if !present {
-			// 热重启后若同一应用的记录仅在其它 MAC 下，缺少合并表不足以证明主动拆分。
+		// 从未合并过的设备没有别名文件。同日回执能证明独立归属时，
+		// 其他设备使用同一应用不能使它们的已确认用量失效。
+		if !present && prev.TimeBindings[appTimeRuleKey(l, now.Format("20060102"))] != appTimeOwnerKey(l.MAC, nil) {
 			for k := range used {
 				if strings.HasSuffix(k, "|"+l.AppID) && k != l.MAC+"|"+l.AppID {
 					return "aliases_unavailable"
@@ -353,32 +395,41 @@ func missingAppSource(x connSources, prev filterSync, now time.Time, used map[st
 			}
 		}
 		if prev.TimeBindings != nil || !present && prev.Source == x.digest() {
-			return "invalid_day"
+			gap = "invalid_day"
 		}
 	}
-	return ""
+	return gap
 }
 
-func (s *server) controlTimeUsage(x connSources, prev filterSync, now time.Time) (map[string]int, bool) {
+func (s *server) controlTimeUsage(x connSources, prev filterSync, now time.Time) appTimeReading {
 	if len(x.apps.TimeLimits) == 0 {
-		return map[string]int{}, true
+		return appTimeReading{seconds: map[string]int{}}
 	}
-	used, found, err := appTimeUsedToday(s.hncDir, now)
+	reading, found, err := appTimeUsedToday(s.hncDir, now)
 	if err != nil {
-		return nil, false
+		return appTimeReading{}
 	}
-	if found && used == nil {
-		return map[string]int{}, true // 已切日，不再以旧日回执重新激活
+	if found && reading.seconds == nil {
+		return appTimeReading{seconds: map[string]int{}} // 已切日，不再以旧日回执重新激活
 	}
 	al, present, err := appUsageAliases(s.hncDir)
 	if err != nil {
-		return nil, false
+		return appTimeReading{}
 	}
-	used = mergeTimeKeys(al, used)
-	if missingAppSource(x, prev, now, used, found, al, present) != "" {
-		return nil, false
+	reading.seconds = mergeTimeKeys(al, reading.seconds)
+	if len(al) > 0 && len(reading.timeGaps) > 0 {
+		owners := map[string]bool{}
+		for mac := range reading.timeGaps {
+			owners[resolveMACAlias(al, mac)] = true
+		}
+		reading.timeGaps = owners
 	}
-	return used, true
+	// 旧日表少于同日达限回执时，若有写入中断的证据，已保存的秒数仍是下界。
+	gap := missingAppSource(x, prev, now, reading.seconds, found, al, present)
+	if gap != "" && !(reading.writeGap && gap == "invalid_day") {
+		return appTimeReading{}
+	}
+	return reading
 }
 
 func nextLocalMidnight(now time.Time) time.Time {
@@ -820,19 +871,25 @@ func mergeBlockObservations(userRules []dpiUserRule, names map[string]ipName, ip
 	return outNames, outIPApps
 }
 
-func (s *server) connBlockDerivedFrom(x connSources, now time.Time) ([]connBlock, error) {
-	ctl := x.apps
-	prev := lastFilterSync(s.hncDir, connSyncFile)
-	used, available := s.controlTimeUsage(x, prev, now)
-	exh := appTimeExhausted(ctl, used)
-	if !available {
+// 读数不可用时可保留同日已确认的限时规则，不能把它当成新的计量结果。
+func (s *server) appLimitState(x connSources, prev filterSync, now time.Time) (appTimeReading, map[string]int) {
+	reading := s.controlTimeUsage(x, prev, now)
+	exh := appTimeExhausted(x.apps, reading.seconds)
+	if reading.seconds == nil || reading.writeGap || len(reading.timeGaps) > 0 {
 		al, present, _ := cachedMACAliases(s.hncDir)
-		for _, l := range ctl.TimeLimits {
-			if confirmedAppTime(prev, l, now, al, present) {
-				exh[l.MAC+"|"+l.AppID] = 0
+		for _, l := range x.apps.TimeLimits {
+			key := l.MAC + "|" + l.AppID
+			if !reading.complete(l.MAC) && exh[key] == 0 && confirmedAppTime(prev, l, now, al, present) {
+				exh[key] = 0
 			}
 		}
 	}
+	return reading, exh
+}
+
+func (s *server) connBlockDerivedFrom(x connSources, now time.Time) ([]connBlock, error) {
+	ctl := x.apps
+	_, exh := s.appLimitState(x, lastFilterSync(s.hncDir, connSyncFile), now)
 	if len(exh) == 0 && len(ctl.CategoryBlocks) == 0 {
 		return nil, nil
 	}
@@ -842,6 +899,10 @@ func (s *server) connBlockDerivedFrom(x connSources, now time.Time) ([]connBlock
 		return nil, err
 	}
 	cat := catalogWithUserRules(loadAppCatalog(s.hncDir), userRules, now)
+	return s.expandAppControls(ctl, exh, cat, userRules, now), nil
+}
+
+func (s *server) expandAppControls(ctl appControlsFile, exh map[string]int, cat *appCatalog, userRules []dpiUserRule, now time.Time) []connBlock {
 	owners := catalogDomainOwners(cat, userRules, now)
 	names, ipApps := s.currentAppEvidence()
 	names, ipApps = mergeBlockObservations(userRules, names, ipApps, now)
@@ -874,7 +935,7 @@ func (s *server) connBlockDerivedFrom(x connSources, now time.Time) ([]connBlock
 				return category == c
 			}, names, ipApps, appCatMaxDomains, owners)...)
 	}
-	return out, nil
+	return out
 }
 
 // connBlocksEffective 用户封锁项 + 派生项, 去掉模拟设备(永不下发 iptables)
@@ -1007,8 +1068,8 @@ func (s *server) appTimeEnforce(now time.Time) {
 	if !clockSane(s.hncDir, now) {
 		return
 	}
-	used, available := s.controlTimeUsage(x, prev, now)
-	if !available {
+	reading := s.controlTimeUsage(x, prev, now)
+	if reading.seconds == nil {
 		return
 	}
 	date := now.Format("20060102")
@@ -1034,7 +1095,7 @@ func (s *server) appTimeEnforce(now time.Time) {
 		if l.Minutes <= 0 {
 			continue
 		}
-		u := used[l.MAC+"|"+l.AppID]
+		u := reading.seconds[l.MAC+"|"+l.AppID]
 		lim := l.Minutes * 60
 		kind := ""
 		switch {
@@ -1057,9 +1118,14 @@ func (s *server) appTimeEnforce(now time.Time) {
 		if a := cat.apps[l.AppID]; a != nil {
 			name = a.Name
 		}
-		detail := "「" + name + "」今天已用 " + strconv.Itoa(u/60) + " 分钟, 达到上限 " + strconv.Itoa(l.Minutes) + " 分钟，封锁目标到今日 24:00，执行结果见设备页"
+		prefix, left := "今天已用 ", "还剩约 "
+		if !reading.complete(l.MAC) {
+			prefix, left = "今天至少已用 ", "最多还剩 "
+		}
+		usedText := "「" + name + "」" + prefix + strconv.Itoa(u/60) + " 分钟, "
+		detail := usedText + "达到上限 " + strconv.Itoa(l.Minutes) + " 分钟，封锁目标到今日 24:00，执行结果见设备页"
 		if kind == "app_time_warn" {
-			detail = "「" + name + "」今天已用 " + strconv.Itoa(u/60) + " 分钟, 还剩约 " + strconv.Itoa((lim-u+59)/60) + " 分钟达到上限"
+			detail = usedText + left + strconv.Itoa((lim-u+59)/60) + " 分钟达到上限"
 		}
 		a := alert.Alert{
 			ID:     appTimeEventID(l, kind, date),
@@ -1327,9 +1393,17 @@ func (s *server) appControlsView(now time.Time) (map[string]map[string]interface
 		current, pending = false, true
 	}
 	cat := catalogWithUserRules(loadAppCatalog(s.hncDir), userRules, now)
-	used, usageOK := s.controlTimeUsage(x, prev, now)
-	if !usageOK {
-		pending = true
+	reading, exh := s.appLimitState(x, prev, now)
+	// 纠正记录和地址归属可在策略不变时改变。按本次视图的同一份读数和目录
+	// 展开真实目标，避免把上一次的回执用于刚新增或撤销的封锁项。
+	if current && len(prev.ActiveApps) > 0 {
+		derived := s.expandAppControls(ctl, exh, cat, userRules, now)
+		if !s.matchesConnTargets(prev, x.withDerived(derived)) {
+			current, pending = false, true
+		}
+	}
+	used := reading.seconds
+	if used == nil {
 		used = map[string]int{}
 	}
 	s.simAddAppTimeUsed(used, now) // 模拟设备的已用量(只显示; 关闭时空操作)
@@ -1353,11 +1427,19 @@ func (s *server) appControlsView(now time.Time) (map[string]map[string]interface
 			}
 		}
 		exhausted := l.Minutes > 0 && u >= l.Minutes*60
+		usageOK := reading.complete(l.MAC)
 		it := map[string]interface{}{"app_id": l.AppID, "name": name, "category": category,
-			"minutes": l.Minutes, "usage_available": usageOK || dpiCtlSkipMAC(l.MAC), "used_sec": u, "used_min": u / 60, "exhausted": exhausted,
+			"minutes": l.Minutes, "usage_available": usageOK, "used_sec": u, "used_min": u / 60, "exhausted": exhausted,
 			"enforced": enforced(l.MAC, connBlockSrcAppTime, l.AppID, exhausted)}
 		if dpiCtlSkipMAC(l.MAC) {
 			it["sim"] = true
+		} else if !usageOK {
+			if reading.seconds == nil || reading.writeGap {
+				pending = true
+			}
+			if u > 0 {
+				it["usage_lower_bound"] = true
+			}
 		}
 		if exhausted {
 			it["until"] = until
@@ -1400,6 +1482,7 @@ func (s *server) apiAppTime(w http.ResponseWriter, r *http.Request) {
 	}
 	hist := appHistoryStatus{byMAC: mac != "", samples: make([]appDaySample, 0, days)}
 	resolve := hist.resolver(s.hncDir)
+	hist.timeMAC = resolve
 	if mac != "" {
 		mac = resolve(mac)
 		hist.selected = mac

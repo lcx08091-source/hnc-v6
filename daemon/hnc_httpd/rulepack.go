@@ -424,7 +424,8 @@ type rpSources struct {
 	startup                                            []startupPackEntry
 	impDomain                                          []rulepackDomain
 	impFP                                              []rulepackFP
-	importedFPCount                                    int
+	imported                                           rulepackCounts
+	impOrigins, relayConflicts, impTargets             map[string]string
 	impStartup                                         []startupPackEntry
 }
 
@@ -515,12 +516,38 @@ func rpCollect(hncDir string, now time.Time) rpSources {
 	}
 	defer release()
 	l := rpLoadLocal(hncDir)
+	var sourceErrors []string
+	now64 := now.Unix()
+	corrections, err := loadDPIUserRules(hncDir)
+	if err != nil {
+		sourceErrors = append(sourceErrors, err.Error())
+	}
+	src.userDomain = l.userDomains(corrections, now64)
+	// 分享后普通规则与纠正进入同一分包。纠正覆盖的精确域和子域不能再被旧声明抢走。
+	corrected := map[string]string{}
+	for _, d := range src.userDomain {
+		for _, h := range d.Suffixes {
+			if old := corrected[h]; old != "" && old != d.ID {
+				sourceErrors = append(sourceErrors, "域名纠正归属冲突 "+h)
+			}
+			corrected[h] = d.ID
+		}
+	}
+	uncovered := func(hosts []string) []string {
+		if len(corrected) == 0 {
+			return hosts
+		}
+		return slices.DeleteFunc(hosts, func(h string) bool {
+			_, ok := closestDomain(corrected, h)
+			return ok
+		})
+	}
 	readOwn := func(file, source string) []rulepackDomain {
 		path := filepath.Join(dir, file)
 		rules, ok := rpReadRuleFile(path)
 		if !ok {
 			if _, err := os.Lstat(path); !os.IsNotExist(err) {
-				src.sourceErr = file + " 无法读取，请先检查原件"
+				sourceErrors = append(sourceErrors, file+" 无法读取，请先检查原件")
 			}
 			return nil
 		}
@@ -532,6 +559,7 @@ func rpCollect(hncDir string, now time.Time) rpSources {
 			}
 			r.ID = id
 			sufs, exact := r.domains()
+			sufs, exact = uncovered(sufs), uncovered(exact)
 			attach := strings.ToLower(strings.TrimSpace(r.Parent))
 			if source == "user_custom" {
 				if fs, ok := l.factory[id]; ok && !r.NoApp && !r.NoUserApp {
@@ -563,19 +591,17 @@ func rpCollect(hncDir string, now time.Time) rpSources {
 	src.autoPromoted = readOwn(autoPromotedFileName, "auto_promoted")
 	src.userCustom = readOwn("99-user-custom.json", "user_custom")
 
-	// 用户纠正: domain / ja4(ip 不导出)
-	now64 := now.Unix()
-	corrections, err := loadDPIUserRules(hncDir)
-	if err != nil {
-		src.sourceErr = err.Error()
-	}
-	src.userDomain = l.userDomains(corrections, now64)
-
 	// 转发后所有指纹都进入导入表。按本机归属顺序保留有效的人工纠正和未被覆盖的学习项。
 	localFP := map[string]bool{}
 	st := fpFor(hncDir)
 	st.mu.Lock()
+	if st.loadErr != nil {
+		st.loaded = false
+	}
 	st.loadLocked()
+	if st.loadErr != nil {
+		sourceErrors = append(sourceErrors, st.loadErr.Error())
+	}
 	for _, f := range rpUserFingerprints(corrections, now64) {
 		if !st.ja4GenericLocked(f.JA4, f.AppID, now64) {
 			src.userJA4 = append(src.userJA4, f)
@@ -603,7 +629,18 @@ func rpCollect(hncDir string, now time.Time) rpSources {
 	sort.Slice(src.fps, func(i, j int) bool { return rpFPKey(src.fps[i]) < rpFPKey(src.fps[j]) })
 
 	// 启动指纹: 可用的应用, 只导出特征 token 及频率
-	learned, _ := startupFor(hncDir).learnedView(now)
+	starts := startupFor(hncDir)
+	starts.mu.Lock()
+	if starts.loadErr != nil {
+		starts.loaded = false
+	}
+	starts.loadLocked()
+	if starts.loadErr != nil {
+		sourceErrors = append(sourceErrors, starts.loadErr.Error())
+	}
+	learned, _ := starts.learnedViewLocked(now)
+	starts.mu.Unlock()
+	src.sourceErr = strings.Join(sourceErrors, "。")
 	cat := loadAppCatalog(hncDir)
 	for _, a := range learned {
 		if !a.Usable || a.Starts < startupMinStarts || !rpExportableApp(a.AppID) {
@@ -625,17 +662,39 @@ func rpCollect(hncDir string, now time.Time) rpSources {
 
 	// 已导入的(默认不导出)。超限旧件可以只读查看，但不得视为正常分包。
 	src.storageErrors = map[string]string{}
+	src.impTargets = map[string]string{}
 	domainPath := filepath.Join(dir, rulepackImportedFile)
 	if err := rpReadPart(domainPath, output.RuleSubsetMaxBytes, &rpImportedDomainFile{}); err != nil {
 		src.storageErrors["domains"] = err.Error()
 	}
 	if rules, ok := rpReadRuleFile(domainPath); ok {
+		src.impOrigins = make(map[string]string, len(rules))
+		src.relayConflicts = map[string]string{}
 		for _, r := range rules {
 			id := rpOriginalID(r.ID, r.OriginID)
 			if !rulepackIDRE.MatchString(id) {
 				continue
 			}
 			sufs, exact := r.domains()
+			if len(sufs)+len(exact) == 0 {
+				continue
+			}
+			src.imported.DomainRules++
+			src.imported.Suffixes += len(sufs) + len(exact)
+			if _, local := l.byID[r.ID]; !local && !r.NoApp && !r.NoUserApp {
+				src.impOrigins[r.ID] = id
+			}
+			src.impTargets[id] = l.importTarget(r.ID, r.Parent)
+			if local, ok := l.byID[id]; ok && src.impTargets[id] != l.root(id) {
+				// 同名短 ID 仍可代表两个独立应用。用未过滤的本机首域来稳定区分。
+				suffixes, exact := local.domains()
+				if len(suffixes) > 0 {
+					src.relayConflicts[id] = suffixes[0]
+				} else if len(exact) > 0 {
+					src.relayConflicts[id] = "=" + exact[0]
+				}
+			}
+			sufs, exact = uncovered(sufs), uncovered(exact)
 			if len(sufs)+len(exact) == 0 {
 				continue
 			}
@@ -648,13 +707,14 @@ func rpCollect(hncDir string, now time.Time) rpSources {
 		src.storageErrors["fingerprints"] = err.Error()
 		fp.Entries = nil
 	}
-	src.importedFPCount = len(fp.Entries)
+	src.imported.Fingerprints = len(fp.Entries)
 	for _, f := range fp.Entries {
 		// 本机学习会先试带 QTP 的键，再回落普通键，两者都排在导入项之前。
 		if localFP[f.JA4] || localFP[rpFPKey(f)] || f.QTP != "" && localFP[fpKeyOf(f.JA4, f.ALPN, f.Port)] {
 			continue
 		}
 		if f.OriginID != "" {
+			src.impTargets[f.OriginID] = f.AppID
 			f.AppID, f.OriginID = f.OriginID, ""
 		}
 		f.Source = "imported"
@@ -664,8 +724,10 @@ func rpCollect(hncDir string, now time.Time) rpSources {
 	if err := rpReadPart(startupImportedPath(hncDir), startupFileMaxBytes, &startup); err != nil {
 		src.storageErrors["startup"] = err.Error()
 	} else {
+		src.imported.Startup = len(startup.Startup)
 		for _, e := range startup.Startup {
 			if e.OriginID != "" {
+				src.impTargets[e.OriginID] = e.AppID
 				e.AppID, e.OriginID = e.OriginID, ""
 			}
 			src.impStartup = append(src.impStartup, e)
@@ -697,6 +759,8 @@ func rpAssemble(src rpSources, note string, includeImported bool, version string
 	p.Fingerprints = append(p.Fingerprints, src.userJA4...)
 	p.Fingerprints = append(p.Fingerprints, src.fps...)
 	p.Startup = append(p.Startup, src.startup...)
+	// 只分享本机纠正时也要沿用完整转发的来源 ID，避免切换导出范围后拆分同一应用。
+	p.restoreRelayIDs(src)
 	if includeImported {
 		p.DomainRules = append(p.DomainRules, src.impDomain...)
 		p.Fingerprints = append(p.Fingerprints, src.impFP...)
@@ -751,10 +815,9 @@ func rulepackSummary(hncDir string, now time.Time) map[string]interface{} {
 		"exportable": rulepackCounts{DomainRules: domain,
 			Suffixes:     rpSuffixCount(src.autoExpanded) + rpSuffixCount(src.autoPromoted) + rpSuffixCount(src.userCustom) + rpSuffixCount(src.userDomain),
 			Fingerprints: len(src.fps) + len(src.userJA4), Startup: len(src.startup)},
-		"imported": rulepackCounts{DomainRules: len(src.impDomain), Suffixes: rpSuffixCount(src.impDomain),
-			Fingerprints: src.importedFPCount, Startup: len(src.impStartup)},
+		"imported": src.imported,
 	}
-	if _, bad := src.storageErrors["domains"]; !bad && len(src.impDomain) > 0 {
+	if _, bad := src.storageErrors["domains"]; !bad && src.imported.DomainRules > 0 {
 		dir := rpRulesDir(hncDir)
 		plan, err := output.PreviewRuleDir(dir, "", nil)
 		if err != nil {

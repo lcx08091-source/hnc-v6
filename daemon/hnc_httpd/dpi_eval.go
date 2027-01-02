@@ -277,8 +277,7 @@ func fpPredict(hncDir, ja4, alpn string, dport int, qtp string, now time.Time) (
 	v, _, qGeneric := st.verdictForKeysLocked(qKey, fpKey, nowUnix)
 	var impID, impName string
 	if !v.Usable && !v.Generic && !qGeneric {
-		if ie, ok := st.importedForKeysLocked(ja4, qKey, fpKey, nowUnix); ok && ie.AppID != "" &&
-			(ie.MatchScope == "ja4" || qKey != "" || !st.ja4GenericLocked(ja4, ie.AppID, nowUnix)) {
+		if ie, ok := st.importedForKeysLocked(ja4, qKey, fpKey, nowUnix); ok && ie.AppID != "" {
 			impID, impName = ie.AppID, ie.App
 			if impName == "" {
 				impName = ie.AppID

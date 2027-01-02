@@ -29,13 +29,9 @@ func projectBackupRules(hncDir string, rules, definitions []byte) ([]byte, bool,
 	if !ok {
 		return nil, false, errors.New("rules.json: invalid device or blacklist")
 	}
-	var state ctlStateFile
-	raw, _, err := readBackupRegular(filepath.Join(hncDir, "data", backupLocalCtlState), v6BackupMaxBodyBytes)
-	if err == nil {
-		state, err = decodePolicyState(raw)
-	}
-	if err != nil && !os.IsNotExist(err) {
-		return nil, false, fmt.Errorf("%s: %w", backupLocalCtlState, err)
+	state, _, err := backupPolicyState(hncDir, nil)
+	if err != nil {
+		return nil, false, err
 	}
 	known := true
 	if len(definitions) > 0 {
@@ -118,16 +114,20 @@ func forgetPolicyOverrides(state *ctlStateFile) bool {
 	changed := false
 	for _, s := range state.Devices {
 		if s.Adopted || s.Applying != nil {
-			*s = ctlDevState{Usage: s.Usage, LastSeen: s.LastSeen, AlertedDay: s.AlertedDay, AlertedMonth: s.AlertedMonth}
+			*s = ctlDevState{
+				Usage: s.Usage, LastSeen: s.LastSeen, MergeBaseline: s.MergeBaseline,
+				AlertedDay: s.AlertedDay, AlertedMonth: s.AlertedMonth,
+			}
 			changed = true
 		}
 	}
 	return changed
 }
 
-// 导入规则即使碰巧与本地时段值相等，也属于新的手动配置。恢复事务同步
-// 清除本地旧基线，以免重启后恢复旧值。调用时若有在线控制器，先取其最新用量。
-func restoredLocalPolicyState(hncDir string, servers []*server) ([]byte, error) {
+// 在线恢复在配置锁外复制控制器的最新用量。导出和离线恢复读取本机账本。
+// 第二个返回值标识本机是否有尚未一并落盘的计量状态。
+func backupPolicyState(hncDir string, servers []*server) (ctlStateFile, bool, error) {
+	var pending bool
 	var raw []byte
 	var err error
 	for _, srv := range servers {
@@ -137,6 +137,7 @@ func restoredLocalPolicyState(hncDir string, servers []*server) ([]byte, error) 
 		c := srv.limitCtl
 		c.mu.Lock()
 		if c.stateLoaded {
+			pending = c.pendingZero || c.usageDirty || c.dirty
 			raw, err = json.Marshal(c.st)
 		}
 		c.mu.Unlock()
@@ -148,17 +149,14 @@ func restoredLocalPolicyState(hncDir string, servers []*server) ([]byte, error) 
 		raw, _, err = readBackupRegular(filepath.Join(hncDir, "data", backupLocalCtlState), v6BackupMaxBodyBytes)
 	}
 	if os.IsNotExist(err) {
-		return nil, nil
+		return ctlStateFile{}, false, nil
 	}
 	if err != nil {
-		return nil, err
+		return ctlStateFile{}, false, err
 	}
 	state, err := decodePolicyState(raw)
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", backupLocalCtlState, err)
+		return ctlStateFile{}, false, fmt.Errorf("%s: %w", backupLocalCtlState, err)
 	}
-	if !forgetPolicyOverrides(&state) {
-		return nil, nil
-	}
-	return json.Marshal(state)
+	return state, pending, nil
 }

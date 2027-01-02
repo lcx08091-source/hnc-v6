@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -100,12 +101,65 @@ func (s rootShaperScope) hasDownRoot() bool {
 	return false
 }
 
+func (s *rootShaperScope) confirmCoveredRoots(iface string) {
+	s.confirmed = map[string]int{iface: s.down.idx, "ifb0": s.up.idx}
+	for _, p := range s.ports {
+		s.confirmed[p.name] = p.down.idx
+	}
+}
+
+// 只检查已确认的活动方向。热点同名重建会丢失原上传入口，IFB 单独
+// 重建则不影响下行。仅在失配时复制确认表，避免修改其他读者的快照。
+func (s *rootShaperScope) checkPortIdentity(iface string, down, up int) {
+	if len(s.confirmed) == 0 || down == 0 && up == 0 {
+		return
+	}
+	var filtered map[string]int
+	check := func(name string, ingressIdx int, ingress bool) {
+		idx := s.confirmed[name]
+		if idx <= 0 {
+			if !ingress {
+				return
+			}
+			idx = ingressIdx
+		}
+		if current, err := resolveIfaceIndexForRestore(name); err == nil && current > 0 && current == idx {
+			return
+		}
+		if filtered == nil {
+			filtered = maps.Clone(s.confirmed)
+		}
+		delete(filtered, name)
+		if ingress {
+			delete(filtered, "ifb0")
+		}
+	}
+	upload := up > 0 && s.confirmed["ifb0"] > 0
+	if upload {
+		check("ifb0", 0, false)
+	}
+	if len(s.ports) == 0 {
+		check(iface, s.down.idx, upload)
+	} else {
+		for _, p := range s.ports {
+			check(p.name, p.idx, upload && !p.missingUp)
+		}
+	}
+	if filtered != nil {
+		s.portUnverified = true
+		s.confirmed = filtered
+	}
+}
+
 // 主口上的护航和默认类只分享本口预算；仲裁快照仍展示整组的总上限。
 func (s rootShaperScope) primaryRate(total int) int {
-	if total > 0 && len(s.ports) > 1 && s.ports[0].down.idx > 0 && s.ports[0].kbps > 0 {
-		return s.ports[0].kbps
+	if len(s.ports) == 0 || total <= 0 {
+		return total
 	}
-	return total
+	if s.ports[0].down.idx <= 0 {
+		return 0
+	}
+	return s.ports[0].kbps
 }
 
 func (s rootShaperScope) gaps() (down, up []string) {
@@ -137,7 +191,7 @@ func (s rootShaperScope) detail() string {
 	if len(s.ports) > 1 {
 		var limits []string
 		for _, p := range s.ports {
-			if p.kbps > 0 && p.down.idx > 0 {
+			if p.kbps > 0 && p.down.idx > 0 && (s.confirmed == nil || s.confirmed[p.name] > 0) {
 				limits = append(limits, p.name+" "+strconv.Itoa(p.kbps)+" kbit/s")
 			}
 		}

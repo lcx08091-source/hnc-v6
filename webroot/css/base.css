@@ -411,10 +411,11 @@ input[type=range]{accent-color:var(--ink-brand);width:100%;min-height:32px}
 @media(max-width:399px){
   .axis .axis-extra,.stk-ax .axis-extra,.fd-axis .axis-extra{display:none}
 }
-.bars,.axis{column-gap:3px;padding-left:30px;padding-right:12px}
+.chart-plot{padding-left:calc(5ch + 4px);font:600 10.5px var(--mono)}
+.bars,.axis{column-gap:3px;padding-right:12px}
 .bars{position:relative;align-items:end;height:150px}
-.gridl{position:absolute;left:30px;right:12px;border-top:1px dashed var(--stroke-2);pointer-events:none}
-.gridt{position:absolute;left:0;font:600 10.5px var(--mono);color:var(--text-2)}
+.gridl{position:absolute;left:0;right:12px;border-top:1px dashed var(--stroke-2);pointer-events:none}
+.gridt{position:absolute;right:calc(100% + 3px);white-space:nowrap;color:var(--text-2)}
 .bcol{height:100%;display:flex;flex-direction:column;justify-content:flex-end;gap:2px;cursor:pointer;position:relative;z-index:1;transition:opacity .2s}
 .bars.picking .bcol{opacity:.4}
 .bars.picking .bcol.pk{opacity:1}

@@ -747,6 +747,15 @@ func (s *server) apiDPIRules(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if r.URL.Query().Get("download") == "1" {
+			// 仅把本机旧数组封装为可直接恢复的文档。现行对象备份仍逐字节保留。
+			if raw := strings.TrimSpace(out); strings.HasPrefix(raw, "[") {
+				var doc bytes.Buffer
+				if err := json.Compact(&doc, []byte(`{"rules":`+raw+"}")); err != nil || doc.Len() > dpiRulesMaxJSONBytes {
+					writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "legacy rules exceed backup limit"})
+					return
+				}
+				out = doc.String()
+			}
 			setNoStore(w)
 			w.Header().Set("Content-Type", "application/json; charset=utf-8")
 			w.Header().Set("Content-Disposition", `attachment; filename="hnc-user-domains.json"`)

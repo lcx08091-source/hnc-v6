@@ -34,7 +34,7 @@ enum { COUNT = sizeof(samples) / sizeof(*samples) };
 static unsigned routes, route_gets, flow, second_flow, flow_fd, seq[COUNT], length, updates;
 static uint64_t values[COUNT];
 static const char *shared, *dump;
-static int lose_index, interrupt_scan, new_hotspot, renamed;
+static int lose_index, interrupt_scan, new_hotspot, renamed, switch_role;
 #define HNC_UPSTREAM_DUMP "/bin/true"
 
 static int changed_name(void)
@@ -54,6 +54,10 @@ static unsigned by_name(const char *name)
 static char *by_index(unsigned i, char out[IFNAMSIZ])
 {
     if (!i || i >= COUNT) return NULL;
+    if (switch_role && access("run/offload_quota.state", F_OK) == 0) {
+        assert(!rename("run/iface.next", "run/iface_detect.json"));
+        switch_role = 0;
+    }
     if (lose_index && i == 1 && access("run/offload_quota.state", F_OK) == 0)
         i = by_name("tailscale0");
     snprintf(out, IFNAMSIZ, "%s", changed_name() && i == 1 ? "rmnet0" : samples[i].name);
@@ -417,6 +421,75 @@ static void test_ambiguous(void)
     bpf_shutdown();
 }
 
+static void publish_roles(const char *roles, int age)
+{
+    char json[512];
+    int n = snprintf(json, sizeof(json),
+        "{\"schema\":1,\"ts\":%lld,\"iface\":\"wlan1\",\"ifindex\":4,%s}\n",
+        (long long)time(NULL) - age, roles);
+    assert(n > 0 && (size_t)n < sizeof(json));
+    fixture("run/iface.next", json);
+    if (!switch_role) assert(!rename("run/iface.next", "run/iface_detect.json"));
+}
+
+static void test_downstream_roles(void)
+{
+    const struct { const char *name, *roles; } cases[] = {
+        {"wlan0", "\"tethered\":[\"wlan1\",\"wlan0\"],\"local_only\":[]"},
+        {"wlan0", "\"tethered\":[\"wlan1\"],\"local_only\":[\"wlan0\"]"},
+        {"eth0", "\"tethered\":[\"wlan1\",\"eth0\"],\"local_only\":[],\"eth_tether\":[\"eth0\"]"}
+    };
+    for (size_t i = 0; i < sizeof(cases)/sizeof(*cases); ++i) {
+        unsigned other = by_name(cases[i].name);
+        unsigned current = by_name("ccmni0");
+        shared = "[ccmni0]";
+        flow = second_flow = 0;
+        for (unsigned keys = 1; keys <= 2; ++keys) {
+            publish_roles(cases[i].roles, keys == 1 ? 0 : 1200);
+            // 仅剩下游键时，手机自身默认路由仍在另一张卡。
+            routes = keys == 1 ? by_name("ccmni1") : current;
+            length = keys;
+            seq[0] = other;
+            seq[1] = current;
+            values[other] = 321;
+            values[current] = 654;
+            updates = 0;
+            assert(!hnc_scheduler_init());
+            unsigned selected = primary(0);
+            assert(hnc_scheduler_force_disable_global() == OFFLOAD_OK);
+            printf("downstream=%s keys=%u selected=%s quota=%llu updates=%u\n",
+                   cases[i].name, keys, samples[selected].name,
+                   (unsigned long long)values[other], updates);
+            assert(selected == current && values[other] == 321 && !values[current] && updates == 1);
+            assert(hnc_scheduler_force_restore_global() == OFFLOAD_OK);
+            hnc_scheduler_shutdown();
+            assert(length == keys && values[other] == 321 && (keys == 1 || values[current] == 654));
+        }
+        // 同一编号在配额日志写入时由上游转为下游，主热点保持 wlan1。
+        shared = NULL;
+        length = 1;
+        routes = other;
+        publish_roles("\"tethered\":[\"wlan1\"],\"local_only\":[],"
+                      "\"default_route_ifaces\":[\"eth0\",\"wlan0\"]", 1200);
+        assert(!hnc_scheduler_init() && primary(0) == other && !values[other]);
+        assert(hnc_scheduler_force_restore_global() == OFFLOAD_OK && values[other] == 321);
+        hnc_scheduler_shutdown();
+        switch_role = 1;
+        publish_roles(cases[i].roles, 0);
+        updates = 0;
+        assert(!hnc_scheduler_init());
+        assert(!switch_role && !updates && values[other] == 321);
+        hnc_scheduler_shutdown();
+        assert(access("run/offload_quota.state", F_OK) != 0);
+    }
+    assert(!unlink("run/iface_detect.json"));
+    assert(!upstream_is_current((int)by_name("eth0"), "eth0"));
+    assert(!mkfifo("run/iface_detect.json", 0600));
+    assert(!upstream_is_current((int)by_name("wlan0"), "wlan0"));
+    assert(upstream_is_current((int)by_name("ccmni0"), "ccmni0"));
+    assert(!unlink("run/iface_detect.json"));
+}
+
 int main(int argc, char **argv)
 {
     alarm(10);
@@ -434,6 +507,7 @@ int main(int argc, char **argv)
     if (argc == 1 || !strcmp(argv[1], "switch")) test_switch();
     if (argc == 1 || !strcmp(argv[1], "filters")) test_filters();
     if (argc == 1 || !strcmp(argv[1], "ambiguous")) test_ambiguous();
+    if (argc == 1 || !strcmp(argv[1], "roles")) test_downstream_roles();
     puts("C checks OK");
     return 0;
 }
